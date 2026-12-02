@@ -3,6 +3,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/dispatch.c");
+    println!("cargo:rerun-if-changed=src/dispatch_abi.h");
 
     let mut build = cc::Build::new();
     build.file("src/dispatch.c");

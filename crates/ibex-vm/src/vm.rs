@@ -64,6 +64,7 @@ pub struct Intrinsics {
     pub uint8_array_ctor: HeapPtr32,
     pub int32_array_ctor: HeapPtr32,
     pub float64_array_ctor: HeapPtr32,
+    pub typeof_strs: [HeapPtr32; 8],
 }
 
 impl Intrinsics {
@@ -106,6 +107,9 @@ impl Intrinsics {
             &mut self.float64_array_ctor,
         ] {
             v.visit_ptr(ptr);
+        }
+        for s in &mut self.typeof_strs {
+            v.visit_ptr(s);
         }
     }
 }
@@ -307,6 +311,7 @@ impl Vm {
             pad0: 0,
             cur_ip: core::ptr::null(),
             consts: core::ptr::null(),
+            typeof_strs: [HeapPtr32::NULL; 8],
         });
 
         let mut atoms = AtomTable::new();
@@ -399,6 +404,7 @@ impl Vm {
         self.state.array_proto = self.roots.intrinsics.array_proto;
         self.state.function_proto = self.roots.intrinsics.function_proto;
         self.state.proto_epoch = self.shapes.proto_epoch;
+        self.state.typeof_strs = self.roots.intrinsics.typeof_strs;
     }
 
     /// GC-safe allocation synchronized with `VmState`.

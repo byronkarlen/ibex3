@@ -322,5 +322,22 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.global_obj, "parseFloat", BuiltinId::ParseFloat)?;
     def_method(vm, vm.roots.intrinsics.global_obj, "isNaN", BuiltinId::GlobalIsNaN)?;
     def_method(vm, vm.roots.intrinsics.global_obj, "isFinite", BuiltinId::GlobalIsFinite)?;
+
+    // Pre-intern the 8 static `typeof` strings for zero-alloc inline `TypeOf`
+    for (i, name) in [
+        "undefined",
+        "object",
+        "boolean",
+        "number",
+        "string",
+        "symbol",
+        "bigint",
+        "function",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        vm.roots.intrinsics.typeof_strs[i] = vm.alloc_ascii(name.as_bytes())?;
+    }
     Ok(())
 }

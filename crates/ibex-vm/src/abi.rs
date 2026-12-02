@@ -193,6 +193,9 @@ pub struct VmState {
     pub cur_ip: *const u8,
     /// Module string table / f64 consts pointers.
     pub consts: *const f64,
+    /// Pre-interned `typeof` result string pointers (zero-alloc inline `TypeOf`!).
+    /// Order: 0=undefined, 1=object, 2=boolean, 3=number, 4=string, 5=symbol, 6=bigint, 7=function.
+    pub typeof_strs: [HeapPtr32; 8],
 }
 
 const _: () = {
