@@ -1,0 +1,116 @@
+#!/usr/bin/env node
+// Comprehensive ES2024 + TypeScript differential conformance suite:
+// compiles each program with `ibex3c`, runs on `ibex3`, and compares exact stdout
+// against `node` (with TypeScript stripped via `ibex3c` or expected literal)!
+
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const ROOT = resolve(import.meta.dirname, '..');
+const IBEX3 = process.env.IBEX3_BIN || join(ROOT, 'target/release/ibex3');
+const IBEX3C = process.env.IBEX3C_BIN || join(ROOT, 'target/release/ibex3c');
+
+const CASES = [
+  // 1. Core primitives, arithmetic, bitwise, control flow
+  { name: 'arith-ops', src: `console.log(1 + 2 * 3, (10 - 3) % 4, 2 ** 10, -5 >> 1, -1 >>> 24);` },
+  { name: 'bigint-ops', src: `const a = BigInt("12345678901234567890"); const b = BigInt(100); console.log((a + b).toString(), BigInt(255).toString(16), BigInt(10) === BigInt("10"), BigInt(5) < BigInt(6));` },
+  { name: 'typeof-all', src: `console.log(typeof undefined, typeof null, typeof true, typeof 1, typeof "a", typeof Symbol(), typeof BigInt(1), typeof {}, typeof (() => {}));` },
+  { name: 'closures-let-loop', src: `const fns = []; for (let i = 0; i < 5; i++) fns.push(() => i * i); console.log(fns.map(f => f()).join(","));` },
+  { name: 'try-catch-finally', src: `function f(x) { try { if (x) throw new Error("boom"); return "ok"; } catch (e) { return "caught:" + e.message; } finally { } } console.log(f(false), f(true));` },
+  { name: 'optional-nullish', src: `const o = { a: { b: 42 }, z: 0, e: "" }; console.log(o?.a?.b, o?.missing?.x, o.z ?? 99, o.e ?? "fb", null ?? "ok");` },
+  { name: 'logical-assign', src: `let a = null; a ??= 5; let b = 1; b &&= 7; let c = 0; c ||= 9; console.log(a, b, c);` },
+
+  // 2. Objects, arrays, spread, rest, destructuring
+  { name: 'destructure-defaults', src: `const [a, b = 10, ...rest] = [1, undefined, 3, 4]; const { x, y = 20 } = { x: 2 }; console.log(a, b, rest.join(":"), x, y);` },
+  { name: 'spread-calls-arrays-objs', src: `function sum(a, b, c) { return a + b + c; } const arr = [1, 2]; const arr2 = [0, ...arr, 3]; const o = { a: 1, ...{ b: 2, a: 9 } }; console.log(sum(...arr, 10), arr2.join(","), o.a, o.b);` },
+  { name: 'array-es2024', src: `const a = [3, 1, 4, 1, 5]; console.log(a.at(-1), a.toReversed().join(","), a.toSorted((x,y)=>x-y).join(","), a.join(","), [[1,[2]],3].flat(2).join(","), a.findLast(x => x < 4), a.findLastIndex(x => x === 1));` },
+  { name: 'array-splice-unshift', src: `const a = [2, 3, 4]; a.unshift(0, 1); const rem = a.splice(2, 2, 99); console.log(a.join(","), rem.join(","));` },
+  { name: 'object-es2024', src: `const o = Object.fromEntries([["a", 1], ["b", 2]]); console.log(Object.keys(o).join(","), Object.values(o).join(","), Object.is(NaN, NaN), Object.is(+0, -0), Object.hasOwn(o, "a"), Object.hasOwn(o, "c"));` },
+  { name: 'function-bind', src: `function add(a, b, c) { return this.base + a + b + c; } const bound = add.bind({ base: 100 }, 10); console.log(bound(20, 3));` },
+
+  // 3. Strings & Pure-Rust UTF-16/Latin-1 RegExp
+  { name: 'string-es2024', src: `console.log("  hi  ".trimStart(), "|", "  hi  ".trimEnd(), "5".padStart(3, "0"), "a".padEnd(3, "."), "abc".at(-1), "a-b-a".replaceAll("a", "X"), "hello".lastIndexOf("l"));` },
+  { name: 'regexp-exec-groups', src: `const re = new RegExp("(?<key>[a-z]+)=([0-9]+)", "g"); const m1 = re.exec("a=10 b=20"); const m2 = re.exec("a=10 b=20"); console.log(m1[0], m1[1], m1[2], m1.groups.key, m1.index, m2[0], m2.groups.key, re.lastIndex);` },
+  { name: 'regexp-literal-replace', src: `const s = "foo-12 bar-34 baz-56"; console.log(s.replace(/([a-z]+)-(\\d+)/g, "$2:$1"), s.match(/\\d+/g).join(","), s.search(/bar/), "a, b;  c".split(/[,;]\\s*/).join("|"));` },
+  { name: 'regexp-lookaround-backref', src: `console.log("10em 42px".match(/\\d+(?=px)/)[0], "EUR50 $199".match(/(?<=\\$)\\d+/)[0], /(\\w+)=\\1/i.test("Foo=foo"), /^##\\s+(.+)$/m.exec("x\\n## Title\\ny")[1]);` },
+  { name: 'regexp-sticky-zero-width', src: `const ry = /[a-z]+/y; ry.lastIndex = 3; console.log(ry.exec("123abc")[0], ry.lastIndex, ry.exec("123abc"), ry.lastIndex, /(a*)*b/.test("aaab"));` },
+
+  // 4. Classes, inheritance, super, getters/setters, private fields
+  { name: 'class-extends-super', src: `class Base { constructor(x) { this.x = x; } describe() { return "B:" + this.x; } static kind() { return "base"; } } class Sub extends Base { constructor(x, y) { super(x); this.y = y; } describe() { return super.describe() + "+S:" + this.y; } } const s = new Sub(3, 4); console.log(s.describe(), s instanceof Base, s instanceof Sub, Base.kind());` },
+  { name: 'class-private-fields', src: `class Counter { #n = 0; inc(d) { this.#n += d; return this.#n; } value() { return this.#n; } } const c = new Counter(); console.log(c.inc(5), c.inc(7), c.value(), Object.keys(c).length);` },
+
+  // 5. Generators, Iterators, for..of
+  { name: 'generators', src: `function* range(n) { for (let i = 0; i < n; i++) yield i * 2; return "done"; } const g = range(4); const out = []; while (true) { const r = g.next(); if (r.done) { out.push(r.value); break; } out.push(r.value); } console.log(out.join(","));` },
+  { name: 'for-of-iterables', src: `let s = 0; for (const x of [10, 20, 30]) s += x; const m = new Map([["a", 1], ["b", 2]]); const keys = []; for (const [k, v] of m) keys.push(k + ":" + v); const set = new Set([5, 6, 5, 7]); let ss = 0; for (const v of set) ss += v; console.log(s, keys.join(","), ss);` },
+
+  // 6. Promises & async/await
+  { name: 'promise-chain-combinators', src: `const log = []; Promise.resolve(10).then(x => x * 2).then(x => log.push("p1:" + x)); Promise.all([Promise.resolve(1), 2, Promise.resolve(3)]).then(a => log.push("all:" + a.join(","))); Promise.race([Promise.resolve("fast"), new Promise(() => {})]).then(v => log.push("race:" + v)); Promise.resolve("err").then(() => { throw new Error("oops"); }).catch(e => log.push("catch:" + e.message)).finally(() => console.log(log.join("|")));` },
+  { name: 'async-await', src: `async function doubleAsync(x) { const a = await Promise.resolve(x); const b = await Promise.resolve(a * 2); return b + 1; } async function main() { const r1 = await doubleAsync(20); let r2 = ""; try { await Promise.reject(new Error("fail")); } catch (e) { r2 = e.message; } console.log(r1, r2); } main();` },
+  { name: 'promise-with-resolvers', src: `const { promise, resolve } = Promise.withResolvers(); promise.then(v => console.log("wr:" + v)); resolve(123);` },
+
+  // 7. Map, Set, WeakMap, WeakSet, Symbol, Proxy, Reflect
+  { name: 'map-set-samevaluezero', src: `const m = new Map(); m.set(NaN, "nan"); m.set(-0, "zero"); console.log(m.get(NaN), m.get(+0), m.size, m.delete(NaN), m.size); const s = new Set([1, 2, 2, NaN, NaN]); console.log(s.size, s.has(NaN), s.delete(2), s.size);` },
+  { name: 'weakmap-weakset', src: `const wm = new WeakMap(); const ws = new WeakSet(); const k = { id: 1 }; wm.set(k, "secret"); ws.add(k); console.log(wm.has(k), wm.get(k), ws.has(k), wm.delete(k), wm.has(k));` },
+  { name: 'symbol-registry', src: `const s1 = Symbol("x"); const s2 = Symbol("x"); const g1 = Symbol.for("shared"); const g2 = Symbol.for("shared"); const o = { a: 1 }; o[s1] = 42; console.log(s1 === s2, g1 === g2, Symbol.keyFor(g1), Symbol.keyFor(s1), o[s1], Object.keys(o).join(","), Object.getOwnPropertySymbols(o).length);` },
+  { name: 'proxy-reflect', src: `const target = { a: 1, b: 2 }; const p = new Proxy(target, { get(t, k, r) { return k === "a" ? 99 : Reflect.get(t, k, r); }, set(t, k, v, r) { return Reflect.set(t, k, v * 10, r); }, has(t, k) { return k === "ghost" || Reflect.has(t, k); } }); p.c = 3; console.log(p.a, p.b, p.c, target.c, "ghost" in p, Reflect.ownKeys(target).join(","));` },
+  { name: 'proxy-revocable', src: `const { proxy, revoke } = Proxy.revocable({ x: 7 }, {}); const before = proxy.x; revoke(); let threw = false; try { void proxy.x; } catch (e) { threw = true; } console.log(before, threw);` },
+
+  // 8. JSON, TypedArrays, Date, URI, Math, structuredClone
+  { name: 'json-roundtrip', src: `const obj = { s: "hi\\n\\"q\\"", n: [1, -2.5, 0], b: [true, false, null] }; const j = JSON.stringify(obj); console.log(j, JSON.parse(j).n[1]);` },
+  { name: 'typed-arrays-all', src: `const u8 = new Uint8Array([1, 255]); const i16 = new Int16Array([-10, 300]); const f32 = new Float32Array([1.5]); const f64 = new Float64Array([3.25]); console.log(u8[1], i16[0], f32[0], f64[0], ArrayBuffer.isView(u8), ArrayBuffer.isView([]));` },
+  { name: 'date-uri-clone', src: `const d = new Date(0); console.log(d.getTime(), d.toISOString(), encodeURIComponent("a b&c=1"), decodeURIComponent("a%20b%26c%3D1"), structuredClone({ k: [1, 2] }).k[1]);` },
+
+  // 9. TypeScript erasure, interfaces, generics, enums
+  { name: 'typescript-full', ts: true, expected: '42 ok 2', src: `interface Box<T> { value: T; } enum Status { Idle = 0, Running = 1, Done = 2 } function unwrap<T>(b: Box<T>): T { return b.value; } const b: Box<number> = { value: 42 }; const label: string = "ok"; console.log(unwrap(b), label, Status.Done);` },
+
+  // 10. Capability lockdown security
+  { name: 'capsec-lockdown', expected: 'true ok', src: `let blocked = false; try { Object.prototype.polluted = 1; } catch (e) { blocked = true; } const derived = {}; derived.toString = () => "ok"; console.log(blocked, derived.toString());` },
+];
+
+const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+try {
+  for (const c of CASES) {
+    const ext = c.ts ? '.ts' : '.js';
+    const srcPath = join(workDir, c.name + ext);
+    const ibcPath = join(workDir, c.name + '.ibc');
+    writeFileSync(srcPath, c.src);
+
+    let expected;
+    if (c.expected !== undefined) {
+      expected = c.expected;
+    } else {
+      expected = execFileSync('node', [srcPath], { encoding: 'utf8' }).trim();
+    }
+
+    try {
+      const cArgs = [srcPath, '-o', ibcPath];
+      if (c.ts) cArgs.push('--typescript');
+      execFileSync(IBEX3C, cArgs, { encoding: 'utf8', stdio: 'pipe' });
+      const actual = execFileSync(IBEX3, [ibcPath], { encoding: 'utf8', stdio: 'pipe' }).trim();
+      if (actual === expected) {
+        passed++;
+        console.log(`  PASS  ${c.name}`);
+      } else {
+        failed++;
+        failures.push({ name: c.name, expected, actual });
+        console.log(`  FAIL  ${c.name}\n        expected: ${JSON.stringify(expected)}\n        actual:   ${JSON.stringify(actual)}`);
+      }
+    } catch (err) {
+      failed++;
+      const msg = (err.stderr || err.stdout || err.message || String(err)).toString().trim();
+      failures.push({ name: c.name, expected, actual: `ERROR: ${msg}` });
+      console.log(`  ERROR ${c.name}: ${msg.split('\n')[0]}`);
+    }
+  }
+} finally {
+  rmSync(workDir, { recursive: true, force: true });
+}
+
+console.log(`\nConformance summary: ${passed}/${CASES.length} passed, ${failed} failed.`);
+if (failed > 0) process.exit(1);

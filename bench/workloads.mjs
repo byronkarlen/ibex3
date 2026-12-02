@@ -193,6 +193,44 @@ function benchMain() {
   return { src, expected: String(acc) };
 }
 
+function j6MarkedBody() {
+  const src = `"use strict";
+const DOC_LINES = [];
+for (let i = 0; i < 400; i++) {
+  DOC_LINES.push("## Section " + i + " — Overview");
+  DOC_LINES.push("This has **bold_" + i + "** and *italic_" + i + "* and \`code_" + i + "\` plus [link](https://expo.dev/" + i + ").");
+  DOC_LINES.push("- item " + i + " value=" + (i * 7));
+}
+const MD = DOC_LINES.join("\\n");
+const RE_HEADING = /^##\\s+(.+)$/gm;
+const RE_BOLD = /\\*\\*([^*]+)\\*\\*/g;
+const RE_ITALIC = /\\*([^*]+)\\*/g;
+const RE_CODE = /\`([^\`]+)\`/g;
+const RE_LINK = /\\[([^\\]]+)\\]\\(([^)]+)\\)/g;
+function benchMain() {
+  let html = MD.replace(RE_HEADING, "<h2>$1</h2>");
+  html = html.replace(RE_BOLD, "<strong>$1</strong>");
+  html = html.replace(RE_ITALIC, "<em>$1</em>");
+  html = html.replace(RE_CODE, "<code>$1</code>");
+  html = html.replace(RE_LINK, '<a href="$2">$1</a>');
+  return html.length;
+}
+`;
+  const lines = [];
+  for (let i = 0; i < 400; i++) {
+    lines.push("## Section " + i + " — Overview");
+    lines.push("This has **bold_" + i + "** and *italic_" + i + "* and `code_" + i + "` plus [link](https://expo.dev/" + i + ").");
+    lines.push("- item " + i + " value=" + (i * 7));
+  }
+  const md = lines.join("\n");
+  let html = md.replace(/^##\s+(.+)$/gm, "<h2>$1</h2>");
+  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+  html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+  return { src, expected: String(html.length) };
+}
+
 function j7TypedArrayBody() {
   const src = `"use strict";
 function benchMain() {
@@ -233,6 +271,7 @@ export function allWorkloads() {
     { id: 'j3-json-1m', kind: 'exec', ...j3JsonBody(1) },
     { id: 'j4-schema', kind: 'exec', ...j4SchemaBody() },
     { id: 'j5-gen', kind: 'exec', ...j5GenBody() },
+    { id: 'j6-marked', kind: 'exec', ...j6MarkedBody() },
     { id: 'j7-u8-16m', kind: 'exec', ...j7TypedArrayBody() },
     { id: 'm-loop', kind: 'micro', src: microBody('', 's += i & 1'), expected: String(HALF) },
     { id: 'm-call0', kind: 'micro', src: microBody('const f = opaque(function () { return 1; });', 's += f()'), expected: String(N) },

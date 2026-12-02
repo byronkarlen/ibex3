@@ -17,6 +17,7 @@ pub mod object;
 pub mod promise;
 pub mod regexp;
 pub mod regexp_js;
+pub mod regexp_parse;
 pub mod shape;
 pub mod slow;
 pub mod snapshot;
