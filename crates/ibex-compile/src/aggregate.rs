@@ -90,16 +90,17 @@ impl<'a> Lower<'_, '_, 'a> {
                         }
                     }
                     ObjectPropertyKind::MethodProperty(p) => {
-                        if p.kind != ObjectMethodKind::Method {
-                            return Err(CompileError::new("object accessors are unsupported"));
-                        }
                         let key = self.property_key(&p.key)?;
                         let value = self.alloc()?;
                         self.closure(
                             value,
                             self.analysis.function_ids[&p.value.scope_id.get().unwrap()],
                         )?;
-                        self.put_key(dst, &key, value);
+                        if p.kind == ObjectMethodKind::Method {
+                            self.put_key(dst, &key, value);
+                        } else {
+                            self.define_accessor(dst, key, value, p.kind == ObjectMethodKind::Get)?;
+                        }
                     }
                     ObjectPropertyKind::SpreadProperty(p) => {
                         let value = self.expr(&p.argument)?;
@@ -114,6 +115,32 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.release(mark);
             }
         }
+        Ok(())
+    }
+
+    fn define_accessor(&mut self, dst: u8, key: Key, value: u8, get: bool) -> Result<()> {
+        let object = self.alloc()?;
+        self.get_global(object, "Object")?;
+        let define = self.alloc()?;
+        self.get_id(define, object, "defineProperty")?;
+        let key = match key {
+            Key::Register(reg) => reg,
+            Key::Id(atom) => {
+                let reg = self.alloc()?;
+                let [a, b] = atom.to_le_bytes();
+                self.emit(Opcode::LoadStr, &[reg, a, b, 0, 0]);
+                reg
+            }
+        };
+        let descriptor = self.alloc()?;
+        self.emit(Opcode::NewObject, &[descriptor, 3]);
+        self.put_id(descriptor, if get { "get" } else { "set" }, value)?;
+        let flag = self.alloc()?;
+        self.emit(Opcode::LoadTrue, &[flag]);
+        self.put_id(descriptor, "enumerable", flag)?;
+        self.put_id(descriptor, "configurable", flag)?;
+        let ignored = self.alloc()?;
+        self.call_registers(ignored, define, Some(object), &[dst, key, descriptor])?;
         Ok(())
     }
 
@@ -136,39 +163,38 @@ impl<'a> Lower<'_, '_, 'a> {
             .elements
             .iter()
             .any(|e| matches!(e, ArrayExpressionElement::Elision(_)));
-        if holes
-            && array
-                .elements
-                .iter()
-                .any(|e| matches!(e, ArrayExpressionElement::SpreadElement(_)))
-        {
-            return Err(CompileError::new(
-                "array literals combining holes and spread are unsupported",
-            ));
+        let spread = array
+            .elements
+            .iter()
+            .any(|e| matches!(e, ArrayExpressionElement::SpreadElement(_)));
+        if spread {
+            for element in &array.elements {
+                let mark = self.mark();
+                match element {
+                    ArrayExpressionElement::Elision(_) => {
+                        let length = self.alloc()?;
+                        self.emit(Opcode::GetLength, &[length, dst]);
+                        self.emit(Opcode::AddI8N, &[length, length, 1]);
+                        self.put_id(dst, "length", length)?;
+                    }
+                    ArrayExpressionElement::SpreadElement(e) => {
+                        let value = self.expr(&e.argument)?;
+                        self.append_iterable(dst, value)?;
+                    }
+                    e => {
+                        let value = self.expr(e.to_expression())?;
+                        self.emit(Opcode::ArrayPush, &[dst, value]);
+                    }
+                }
+                self.release(mark);
+            }
+            return Ok(());
         }
         for (index, element) in array.elements.iter().enumerate() {
             let mark = self.mark();
             match element {
                 ArrayExpressionElement::Elision(_) => {}
-                ArrayExpressionElement::SpreadElement(e) => {
-                    let source = self.expr(&e.argument)?;
-                    let length = self.alloc()?;
-                    self.emit(Opcode::GetLength, &[length, source]);
-                    let index = self.alloc()?;
-                    self.number(index, 0.0)?;
-                    let top = self.ir.label();
-                    let body = self.ir.label();
-                    let end = self.ir.label();
-                    self.ir.bind(top);
-                    self.ir.branch(Opcode::JLess, &[index, length], body);
-                    self.ir.jump(end);
-                    self.ir.bind(body);
-                    let value = self.alloc()?;
-                    self.emit(Opcode::GetByVal, &[value, source, index]);
-                    self.emit(Opcode::ArrayPush, &[dst, value]);
-                    self.ir.branch(Opcode::IncAndJLessN, &[index, length], body);
-                    self.ir.bind(end);
-                }
+                ArrayExpressionElement::SpreadElement(_) => unreachable!(),
                 expression => {
                     let value = self.expr(expression.to_expression())?;
                     if holes {

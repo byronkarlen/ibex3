@@ -100,6 +100,13 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Statement::TSTypeAliasDeclaration(_) | Statement::TSInterfaceDeclaration(_) => {}
             Statement::ExportNamedDeclaration(_) => {}
+            Statement::ImportDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
+            | Statement::ExportAllDeclaration(_) => {
+                return Err(CompileError::new(
+                    "static imports and re-exports require compile_file with a file resolver",
+                ));
+            }
             Statement::ExportDeclaration(e) => self.declaration(&e.declaration)?,
             Statement::ExportDefaultDeclaration(e) => match &e.declaration {
                 ExportDefaultDeclarationKind::FunctionDeclaration(f) => {

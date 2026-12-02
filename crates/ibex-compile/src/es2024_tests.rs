@@ -1,0 +1,498 @@
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+};
+
+use ibex_bc::Opcode;
+
+use crate::{CompileOptions, compile_source, syntax};
+
+fn node(script: &str) -> String {
+    let mut child = Command::new("node")
+        .arg("--input-type=commonjs")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn check(source: &str, expected: &str) {
+    check_options(source, expected, &CompileOptions::default());
+    let script = format!(
+        "{source}\nPromise.resolve(benchMain()).then(v=>process.stdout.write(String(v)));\n"
+    );
+    assert_eq!(node(&script), expected, "Node reference: {source}");
+}
+
+fn check_options(source: &str, expected: &str, options: &CompileOptions) {
+    let bytes = compile_source(source, options).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    check_bytes(&bytes, expected);
+}
+
+pub(super) fn check_bytes(bytes: &[u8], expected: &str) {
+    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let widths = (0..=255)
+        .map(|b| Opcode::from_u8(b).map_or(0, |o| o.byte_len()).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "{}\nPromise.resolve(executeIbc(Buffer.from({},'hex'),[{widths}])).then(v=>process.stdout.write(String(v)));",
+        include_str!("node_oracle.js"),
+        syntax::quote(&hex)
+    );
+    assert_eq!(node(&script), expected, "compiled bytecode");
+}
+
+#[test]
+fn async_values_arrows_and_rejected_awaits() {
+    for (body, expected) in [
+        (
+            "async function f(){return 7;}async function benchMain(){return await f();}",
+            "7",
+        ),
+        (
+            "const f=async(x)=>1+await Promise.resolve(x);async function benchMain(){return await f(4);}",
+            "5",
+        ),
+        (
+            "async function benchMain(){try{return await Promise.reject(3);}catch(e){return e+4;}}",
+            "7",
+        ),
+        (
+            "let x=0;async function f(){try{return await Promise.resolve(4);}finally{x=3;}}async function benchMain(){return (await f())+x;}",
+            "7",
+        ),
+        (
+            "async function benchMain(){let x=0;for(let i=0;i<3;i++){x+=await Promise.resolve(i);}return x;}",
+            "3",
+        ),
+        (
+            "async function benchMain(){let x=1;return x+(x=await Promise.resolve(4));}",
+            "5",
+        ),
+    ] {
+        check(body, expected);
+    }
+}
+
+#[test]
+fn for_of_protocol_close_and_iteration_bindings() {
+    for (source, expected) in [
+        (
+            "function benchMain(){let n=0;for(const x of [1,2,3]){n+=x;if(x===2)break;}return n;}",
+            "3",
+        ),
+        (
+            "function benchMain(){let n=0;for(const x of 'a😀b')n++;return n;}",
+            "3",
+        ),
+        (
+            "function benchMain(){let n=0;for(const x of new Set([1,2,2]))n+=x;for(const x of new Map([[3,4]]))n+=x[1];return n;}",
+            "7",
+        ),
+        (
+            "function benchMain(){let closed=0;const o={[Symbol.iterator](){return {next(){return {value:2,done:false};},return(){closed++;return {};}};}};for(const x of o)break;return closed;}",
+            "1",
+        ),
+        (
+            "function benchMain(){const a=[];for(let x of [1,2,3])a.push(()=>x);return a[0]()+a[1]()+a[2]();}",
+            "6",
+        ),
+        (
+            "function* f(){yield 2;yield 3;}function benchMain(){let n=0;for(const x of f())n+=x;return n;}",
+            "5",
+        ),
+        (
+            "function benchMain(){let n=0;for(const x of new Uint8Array([2,3]))n+=x;return n;}",
+            "5",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn classes_inherit_initialize_and_keep_receivers() {
+    for (source, expected) in [
+        (
+            "class A{constructor(x){this.x=x;}m(){return this.x;}}class B extends A{constructor(x){super(x+1);}m(){return super.m()+2;}static s(){return 3;}}function benchMain(){return new B(4).m()+B.s();}",
+            "10",
+        ),
+        (
+            "class A{#x=1;get x(){return this.#x;}set x(v){this.#x=v;}static y=3;}function benchMain(){const a=new A();a.x=4;return a.x+A.y;}",
+            "7",
+        ),
+        (
+            "let n=0;class A{[++n]=4;static [++n]=5;}function benchMain(){const a=new A(),b=new A();return a[1]+b[1]+A[2]+n;}",
+            "15",
+        ),
+        (
+            "class A{constructor(x){return {x};}}class B extends A{y=2;constructor(){super(3);this.z=4;}}function benchMain(){const b=new B();return b.x+b.y+b.z;}",
+            "9",
+        ),
+        (
+            "class A{constructor(x){this.x=x;}}class B extends A{}function benchMain(){return new B(6).x;}",
+            "6",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn optional_chains_preserve_the_boundary_and_receiver() {
+    for (source, expected) in [
+        (
+            "function benchMain(){let n=0;const a=null;return +(a?.b.c(n++)===undefined)+n;}",
+            "1",
+        ),
+        (
+            "function benchMain(){let n=0;const a=null;return +(a?.[n++]?.(n++)===undefined)+n;}",
+            "1",
+        ),
+        (
+            "function benchMain(){const a={x:3,m(){return this.x;}};return a.m?.()+a?.m();}",
+            "6",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn regexp_bigint_and_exponentiation() {
+    for (source, expected) in [
+        (
+            "function benchMain(){const r=/a+/gi;return r.test('AA')+r.lastIndex;}",
+            "3",
+        ),
+        (
+            "function benchMain(){return String(123n+0xffn+1_000n);}",
+            "1378",
+        ),
+        ("function benchMain(){let x=2;x**=3;return x+3**2;}", "17"),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn logical_assignment_evaluates_references_once() {
+    check(
+        "function benchMain(){let n=0;const o={x:null};function key(){n++;return 'x';}o[key()]??=3;o[key()]&&=4;o[key()]||=9;return o.x+n;}",
+        "7",
+    );
+    check(
+        "let value=null;function benchMain(){value??=2;value&&=3;value||=4;return value;}",
+        "3",
+    );
+}
+
+#[test]
+fn spread_calls_arrays_and_objects() {
+    for (source, expected) in [
+        (
+            "function add(a,b,c){return a+b+c;}function benchMain(){return add(...[1,2],3);}",
+            "6",
+        ),
+        (
+            "function benchMain(){const o={x:4,m(a,b){return this.x+a+b;}};return o.m(...new Set([2,3]));}",
+            "9",
+        ),
+        (
+            "function benchMain(){const a=[,...new Set([2,3]),4,...'ab'];return a.length+ +(0 in a)+a[2];}",
+            "9",
+        ),
+        (
+            "function benchMain(){const o={...{a:1,b:2},a:4,...{c:3}};return o.a+o.b+o.c;}",
+            "9",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn destructuring_defaults_and_rest() {
+    for (source, expected) in [
+        (
+            "function benchMain(){const {a=1,...r}={b:3,c:4};return a+r.b+r.c;}",
+            "8",
+        ),
+        (
+            "function benchMain(){const [a=1,...r]=[undefined,2,3];return a+r[1];}",
+            "4",
+        ),
+        (
+            "function benchMain(){let a,r;({a=1,...r}={b:4});return a+r.b;}",
+            "5",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn export_stripping_and_typescript_extensions() {
+    let options = CompileOptions {
+        is_typescript: true,
+        filename: "input.ts".into(),
+    };
+    check_options(
+        "export interface Box<T>{value:T};export enum E{A=2,B};export const get=<T>(x:Box<T>):T=>x.value;export default function benchMain():number{return (get<number>({value:E.B}) as number)+(<number>2);}",
+        "5",
+        &options,
+    );
+    check_options(
+        "export default class C{#x=3;get x(){return this.#x;}}function benchMain(){return new C().x;}",
+        "3",
+        &options,
+    );
+    check_options(
+        "export class A{y=2;}export default class C extends A{x=3;}function benchMain(){return new C().x+new C().y;}",
+        "5",
+        &options,
+    );
+}
+
+#[test]
+fn async_nested_completions_and_evaluation_order() {
+    for (source, expected) in [
+        (
+            "async function benchMain(){try{return await Promise.reject(2);}catch(e){return e+await Promise.resolve(3);}finally{await Promise.resolve(1);}}",
+            "5",
+        ),
+        (
+            "async function benchMain(){try{return await Promise.resolve(2);}finally{return await Promise.resolve(4);}}",
+            "4",
+        ),
+        (
+            "async function benchMain(){try{try{return await Promise.reject(2);}finally{await Promise.resolve(1);}}catch(e){return e+4;}}",
+            "6",
+        ),
+        (
+            "async function benchMain(){return await (await Promise.resolve(3));}",
+            "3",
+        ),
+        (
+            "async function benchMain(){let x=1;for(const y of [2,3]){x+=await Promise.resolve(y);if(x>2)break;}return x;}",
+            "3",
+        ),
+        (
+            "async function benchMain(){let n=0;const o={x:4,m(v){return this.x+v;}};return o.m(await Promise.resolve(++n))+n;}",
+            "6",
+        ),
+        (
+            "async function benchMain(){let n=0;return (false&&(await Promise.resolve(++n)))+n;}",
+            "0",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn iterator_close_handles_returns_throws_and_custom_array_iterators() {
+    for (source, expected) in [
+        (
+            "function benchMain(){let n=0;const a=[1,2];a[Symbol.iterator]=function(){return {next(){return {value:4,done:false};},return(){n++;return {};}};};for(const x of a){n+=x;break;}return n;}",
+            "5",
+        ),
+        (
+            "function benchMain(){let n=0;const a={[Symbol.iterator](){return {next(){return {value:4,done:false};},return(){n++;throw 7;}};}};try{for(const x of a)throw 3;}catch(e){return e+n;}}",
+            "4",
+        ),
+        (
+            "function benchMain(){let n=0;const a={[Symbol.iterator](){return {next(){throw 3;},return(){n++;return {};}};}};try{for(const x of a)n++;}catch(e){return e+n;}}",
+            "3",
+        ),
+        (
+            "function benchMain(){let n=0;function* f(){try{yield 2;yield 3;}finally{n=4;}}function g(){for(const x of f())return x;}return g()+n;}",
+            "6",
+        ),
+        (
+            "function benchMain(){let n=0;outer:for(const x of [1,2]){for(const y of [3,4]){n++;continue outer;}}return n;}",
+            "2",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn accessors_are_effectful_and_private_names_are_lexical() {
+    for (source, expected) in [
+        (
+            "class A{#n=0;get x(){return ++this.#n;}}function benchMain(){const a=new A();return a.x+a.x;}",
+            "3",
+        ),
+        (
+            "function benchMain(){let n=0;const o={get x(){return ++n;},set x(v){n=v;}};o.x=3;return o.x+o.x;}",
+            "9",
+        ),
+        (
+            "class A{static #x=3;static f(){return this.#x;}}class B extends A{static f(){return super.f.call(A)+2;}}function benchMain(){return B.f();}",
+            "5",
+        ),
+        (
+            "class A{#x=3;make(){return class{get(o){return o.#x;}};}}function benchMain(){const a=new A();const B=a.make();return new B().get(a);}",
+            "3",
+        ),
+        (
+            "class A{static x=1;static{this.x+=3;}y=2;}function benchMain(){return A.x+new A().y;}",
+            "6",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn bigint_power_errors_and_compound_member_assignment() {
+    for (source, expected) in [
+        (
+            "function benchMain(){let x=3n;x**=5n;return String(x+2n**0n);}",
+            "244",
+        ),
+        (
+            "function benchMain(){try{return 2n**(-1n);}catch(e){return +(e instanceof RangeError);}}",
+            "1",
+        ),
+        (
+            "function benchMain(){try{return 2n**2;}catch(e){return +(e instanceof TypeError);}}",
+            "1",
+        ),
+        (
+            "function benchMain(){let n=0;const a={x:2};function key(){n++;return 'x';}a[key()]**=3;return a.x+n;}",
+            "9",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn awaits_preserve_argument_key_and_spread_side_effects() {
+    for (source, expected) in [
+        (
+            "async function benchMain(){let n=0;const o={x:null};function key(){n++;return 'x';}o[key()]??=await Promise.resolve(3);o[key()]||=await Promise.resolve(9);o[key()]&&=await Promise.resolve(4);return o.x+n;}",
+            "7",
+        ),
+        (
+            "async function benchMain(){const a=2;const o={a,b:await Promise.resolve(3)};return o.a+o.b;}",
+            "5",
+        ),
+        (
+            "let n=0;const a={*[Symbol.iterator](){n=3;yield 2;}};function f(a,b){return a+b;}async function benchMain(){return f(...a,await Promise.resolve(n));}",
+            "5",
+        ),
+        (
+            "let n=0;const a={*[Symbol.iterator](){n=3;yield 2;}};async function benchMain(){const b=[...a,await Promise.resolve(n)];return b[0]+b[1];}",
+            "5",
+        ),
+        (
+            "let n=0;const a={get x(){n=3;return 2;}};async function benchMain(){const b={...a,y:await Promise.resolve(n)};return b.x+b.y;}",
+            "5",
+        ),
+        (
+            "let n=0;const a={toString(){n=3;return 'a';}};async function benchMain(){return `${a}${await Promise.resolve(n)}`;}",
+            "a3",
+        ),
+        (
+            "function fail(){throw 4;}async function f(a=fail()){return a;}function benchMain(){return f().then(x=>x,e=>e);}",
+            "4",
+        ),
+        (
+            "const o={x:3,async f(n){return this.x+await Promise.resolve(n);}};async function benchMain(){return await o.f(4);}",
+            "7",
+        ),
+        (
+            "class A{*[Symbol.iterator](){yield 2;yield 3;}}function benchMain(){return [...new A()].length;}",
+            "2",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn spread_rejects_noniterables_and_checks_iterator_results() {
+    for (source, expected) in [
+        (
+            "function benchMain(){try{return [...{0:2,length:1}].length;}catch(e){return +(e instanceof TypeError);}}",
+            "1",
+        ),
+        (
+            "function benchMain(){const a={[Symbol.iterator](){return {next(){return 1;}};}};try{return [...a].length;}catch(e){return +(e instanceof TypeError);}}",
+            "1",
+        ),
+        (
+            "function benchMain(){let n=0;const a={get [Symbol.iterator](){n++;return function(){let i=0;return {next(){return {done:i++>0,value:2};}};};}};return [...a].length+n;}",
+            "2",
+        ),
+        (
+            "function f(a,b){this.x=a+b;}function benchMain(){return new f(...[2,3]).x;}",
+            "5",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn derived_constructor_initialization_and_return_rules() {
+    for (source, expected) in [
+        (
+            "class A{}class B extends A{constructor(){const x=this;super();}}function benchMain(){try{return new B();}catch(e){return +(e instanceof ReferenceError);}}",
+            "1",
+        ),
+        (
+            "class A{}class B extends A{constructor(){super();super();}}function benchMain(){try{return new B();}catch(e){return +(e instanceof ReferenceError);}}",
+            "1",
+        ),
+        (
+            "class A{}class B extends A{constructor(){super();return 1;}}function benchMain(){try{return new B();}catch(e){return +(e instanceof TypeError);}}",
+            "1",
+        ),
+        (
+            "class A{}class B extends A{constructor(){return {x:4};}}function benchMain(){return new B().x;}",
+            "4",
+        ),
+        (
+            "class A{}class B extends A{constructor(){super();const f=()=>{return 3;};this.x=f();}}function benchMain(){return new B().x;}",
+            "3",
+        ),
+        (
+            "class A{get x(){return this.y;}}class B extends A{y=4;m(){return super.x;}}function benchMain(){return new B().m();}",
+            "4",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn generator_abrupt_resumes_preserve_pending_completion() {
+    check(
+        "function* f(){try{yield 1;}finally{yield 2;}}function benchMain(){const g=f();g.next();const a=g.return(5);const b=g.next(9);return a.value+b.value;}",
+        "7",
+    );
+    check(
+        "function* f(){try{yield 1;}catch(e){return 7;}}function benchMain(){const g=f();try{g.throw(3);}catch(e){return e+ +g.next().done;}return 0;}",
+        "4",
+    );
+}

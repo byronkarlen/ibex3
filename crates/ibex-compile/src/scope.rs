@@ -52,6 +52,7 @@ pub(crate) struct Analysis<'a> {
     pub writes: HashMap<SymbolId, Vec<Span>>,
     pub facts: Facts<'a>,
     atoms: Vec<String>,
+    pub effectful_properties: bool,
 }
 
 impl<'a> Analysis<'a> {
@@ -87,6 +88,15 @@ impl<'a> Analysis<'a> {
             writes: HashMap::new(),
             facts: Facts::default(),
             atoms: Vec::new(),
+            effectful_properties: nodes.iter().any(|n| match n.kind() {
+                AstKind::IdentifierName(id) => matches!(
+                    id.name.as_str(),
+                    "defineProperty" | "defineProperties" | "__defineGetter__" | "__defineSetter__"
+                ),
+                AstKind::IdentifierReference(id) => id.name == "Proxy",
+                AstKind::ObjectMethodProperty(p) => p.kind != ObjectMethodKind::Method,
+                _ => false,
+            }),
         };
         for symbol in result.scoping.symbol_ids() {
             let scope = result.scoping.symbol_scope_id(symbol);
@@ -193,6 +203,19 @@ impl<'a> Analysis<'a> {
                     }
                 }
                 AstKind::ObjectMethodProperty(p) => {
+                    if p.kind != ObjectMethodKind::Method {
+                        result.atoms.extend(
+                            [
+                                "Object",
+                                "defineProperty",
+                                "get",
+                                "set",
+                                "enumerable",
+                                "configurable",
+                            ]
+                            .map(str::to_string),
+                        );
+                    }
                     if let Some(key) = crate::aggregate::static_key(&p.key) {
                         result.atoms.push(key);
                     }
@@ -238,13 +261,45 @@ impl<'a> Analysis<'a> {
                     .map(str::to_string),
                 ),
                 AstKind::BindingRestElement(_) | AstKind::AssignmentTargetRest(_) => {
-                    result.atoms.push("slice".into())
+                    result.atoms.extend(
+                        [
+                            "slice",
+                            "Reflect",
+                            "ownKeys",
+                            "Object",
+                            "getOwnPropertyDescriptor",
+                            "defineProperty",
+                            "value",
+                            "enumerable",
+                            "configurable",
+                            "writable",
+                        ]
+                        .map(str::to_string),
+                    )
                 }
-                AstKind::BinaryExpression(e) if e.operator.as_str() == "**" => {
-                    result.atoms.extend(["Math", "pow"].map(str::to_string))
-                }
+                AstKind::BigIntLiteral(_) => result.atoms.push("BigInt".into()),
+                AstKind::RegExpLiteral(_) => result.atoms.push("RegExp".into()),
+                AstKind::SpreadElement(_) => result.atoms.extend(
+                    [
+                        "Symbol",
+                        "iterator",
+                        "next",
+                        "done",
+                        "value",
+                        "TypeError",
+                        "apply",
+                        "Reflect",
+                        "construct",
+                    ]
+                    .map(str::to_string),
+                ),
+                AstKind::BinaryExpression(e) if e.operator.as_str() == "**" => result.atoms.extend(
+                    ["Math", "pow", "BigInt", "TypeError", "RangeError"].map(str::to_string),
+                ),
                 AstKind::AssignmentExpression(e) if e.operator.as_str() == "**=" => {
-                    result.atoms.extend(["Math", "pow"].map(str::to_string))
+                    result.atoms.extend(
+                        ["Math", "pow", "BigInt", "TypeError", "RangeError"].map(str::to_string),
+                    )
                 }
                 _ => {}
             }

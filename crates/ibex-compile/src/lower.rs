@@ -103,6 +103,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             finalizers: Vec::new(),
             pending_labels: Vec::new(),
         };
+        result.ir.effectful_properties = analysis.effectful_properties;
         if let Some(params) = unit.params() {
             for (index, param) in params.items.iter().enumerate() {
                 if let BindingPattern::BindingIdentifier(binding) = &param.pattern
