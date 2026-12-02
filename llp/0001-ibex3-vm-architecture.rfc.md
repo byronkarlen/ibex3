@@ -5,7 +5,7 @@
 **Systems:** Core, VM, Heap, Bytecode, Compiler, Seam, CapSec
 **Author:** Charlie Cheever
 **Date:** 2026-12-02
-**Revised:** 2026-12-02 (incorporates Panel Pass 1 findings from Astra, Fable, Grok 4.7, and blind Gemini: iOS-safe sized `base + offset32` cage, 32-bit `SmallValue` heap slots from Phase 1, override-safe immutable intrinsics with kept prototype epoch checks, single Clang `musttail` + `preserve_none` dispatch kernel, eager pre-shaped flat rows + arena-owned zero-copy strings/buffers, Oxc + compiler moved into Phase 1 with split Phase 2 gates, STW generational GC, ported RegExp, and pinned Hermes comparator + fork disqualifier)
+**Revised:** 2026-12-02 (Pass 2 finalization from Astra, Fable, and blind Gemini: in-cage headers + 64-bit external backing pointers for >16 KiB payloads and dropped segment fallback; single C interpreter source with macro-selected `musttail`/`switch` dispatch; minimal flat CFG/SSA IR from Phase 1 with split op-count/dispatch gate attribution; lazy per-function `.ibc` verification on first call; `HostArena` copy-on-promotion lifecycle; strictly 1-byte ASCII/Latin-1 + 2-byte UTF-16 strings; complete shared intrinsic-graph hardening; unified resource-budget contract across interpreter, native built-ins, and `libregexp` port. Earlier: Pass 1 revisions from Astra, Fable, Grok 4.7, and blind Gemini.)
 **Related:** LLP 0000
 
 ## Summary
@@ -16,13 +16,13 @@ This RFC specifies the proposed architecture for **ibex3**, Exact3's JavaScript 
 
 Core design choices:
 
-1. **Interpreter-first (no JIT now, zero-cost JIT seam); AOT `.ibc` bytecode + single `musttail` dispatch kernel.** Compact variable-width wire bytecode (mmap-able, OTA-shippable, verified at load, executed directly without predecoding) driven by one thin C dispatch kernel compiled with Clang `[[clang::musttail]]` + `preserve_none` (pinning hot VM state in registers on both `arm64` and `x86-64` from one readable source), backed by a portable Rust `match` oracle (`wasm32`/Miri/differential testing). Targeted `global_asm!` is used only for individual hot handlers if Phase 2 profiling proves the C kernel loses to Hermes.
+1. **Interpreter-first (no JIT now, zero-cost JIT seam); AOT `.ibc` bytecode + single C dispatch kernel.** Compact variable-width wire bytecode (mmap-able, OTA-shippable, header-validated eagerly at load and instruction-verified lazily per function on first call, executed directly without predecoding) driven by **one single C interpreter source** whose dispatch macro compiles to Clang `[[clang::musttail]]` (with `#if __has_attribute(preserve_none)`) on `arm64`/`x86-64` and to a portable `switch` loop for `wasm32`/reference builds — zero dual-language hot-path duplication, checked directly with `static_assert` layout parity, Clang ASan/UBSan, `IBEX_GC_STRESS=1`, and Lean 4 differential testing.
 2. **64-bit NaN-boxed register `Value` + 32-bit `SmallValue` heap slots from Phase 1.** Registers hold uniform `f64`/NaN-boxed 64-bit values; heap slots hold 32-bit `SmallValue` (compressed pointer / 29-bit Smi / immediates / boxed double, matching Hermes's default 64-bit `HermesValue32` layout) paired with unboxed `PackedDouble` arrays. Baking 32-bit slots and store GC-safepoints in from Phase 1 avoids a Phase 2 VM rewrite to hit Hermes RSS.
-3. **iOS-safe compressed-pointer cage (`cage_base + offset32`, sized to heap cap) + stop-the-world generational GC.** No mandatory 4 GiB aligned VA reservation (which fails iOS default entitlements). A page-aligned reservation sized to the configured heap cap (or Hermes-style segments) holds a small per-realm intrinsic template region, a contiguous bump-pointer nursery (Cheney copying minor GC), and a compacting/mark-sweep old gen with a single-compare write barrier.
-4. **Hidden classes + 4-entry polymorphic inline caches + override-safe immutable intrinsics.** Built-in prototypes are instantiated from a small immutable template and locked down with an `immutable_prototype` shape flag that rejects direct mutations on the prototype itself while still allowing derived objects to assign shadowing own properties (avoiding the ECMAScript override mistake that breaks Zod/Effect/TS under raw `Object.freeze`). Prototype-chain PICs **keep** their epoch check so intermediate mutable prototypes remain sound.
-5. **Simple, fast Exact3 Contract/Rust seam.** Eagerly materialize small flat Contract rows (e.g., J2's 4,096 six-field rows) into bump-allocated, pre-shaped ordinary JS objects (~50 µs, native `GetById` ICs, ordinary mutation, zero COW/finalizer complexity). Keep **zero-copy** where bytes are large (strings and `ArrayBuffer`s) using **batch/arena-level `HostArena` ownership** (one Rust refcount per batch/window — zero per-cell nursery finalizers), and keep laziness at the cursor boundary.
-6. **Oxc frontend + real bytecode compiler in Phase 1.** Compiler and interpreter evolve together from Phase 1, gated on identical JS/TS source fed to `ibex-compile` and `hermesc -O` (including an allocation-heavy workload), with split Phase 2 gates (compiler, seam, built-ins).
-7. **Proven RegExp, link-by-use optional units, and deferred `eval`.** Adopt/port a proven JS-compatible RegExp engine (`regress` or Rust port of QuickJS `libregexp`) with SIMD literal prefiltering rather than writing one from scratch; link `RegExp`, `Intl`, and later runtime `eval` (sharing `ibex-compile`) only when used.
+3. **Contiguous iOS-safe compressed-pointer cage (`cage_base + offset32`, required heap cap) + external backing for >16 KiB payloads + STW generational GC.** A page-aligned reservation sized to the realm's required `max_heap_size` (64–256 MiB, no mandatory 4 GiB VA reservation and no incompatible non-contiguous 4 MiB segment fallback) holds GC cell headers and small objects (≤ 16 KiB). All >16 KiB payloads (`ArrayBuffer`, large strings, large tables) are small in-cage GC header cells pointing via 64-bit pointer to GC-swept external Rust allocations (never copied, serialized by content in snapshots).
+4. **Hidden classes + 4-entry PICs + complete override-safe intrinsic hardening.** Lockdown hardens the **entire shared intrinsic graph** (global bindings, constructors, namespace objects like `Math`/`JSON`, and prototypes) with an `immutable_prototype` flag that rejects direct prototype mutation while allowing derived objects to assign shadowing own properties (avoiding the ECMAScript override mistake). Prototype-chain PICs always keep their epoch check.
+5. **Memory-safe Exact3 Contract/Rust seam + 1-byte/2-byte strings.** Eagerly materialize small flat Contract rows into bump-allocated, pre-shaped ordinary JS objects. Keep strings strictly **1-byte (ASCII/Latin-1) or 2-byte (UTF-16)** inside the VM (SIMD ASCII scan wraps pure-ASCII Rust UTF-8 strings zero-copy via `HostArena`, transcoding only non-ASCII UTF-8 to UTF-16). `HostArena` uses **copy-on-promotion**: zero-copy `(ptr, len)` with zero finalizers in the nursery, copying surviving strings into old-gen GC storage (and promoting surviving large `ArrayBuffer`s to owned external-payload handles) at minor GC / turn end so arenas release deterministically with zero UAF and zero pinning leaks.
+6. **Oxc frontend + minimal flat CFG/SSA IR compiler from Phase 1.** Compiler and interpreter evolve together from Phase 1 on a minimal flat CFG/SSA IR (basic blocks, Mem2Reg, local/loop numeric & TDZ propagation, copy-prop/DCE, linear-scan coalescing regalloc), avoiding a Phase 2 middle-end rewrite; Phase 1 exit gate attributes compiler op-count ratio and interpreter speed separately.
+7. **Unified resource-budget contract + ported `libregexp` + deferred `eval`.** One resource-budget contract covers the interpreter, native built-ins, register stacks, shape/IC tables, external payloads, and RegExp (via a Rust port of QuickJS `libregexp` with cooperative polling/allocator hooks + SIMD `memchr` literal prefilter, link-by-use). Runtime `eval` shares `ibex-compile` behind an optional feature flag in Phase 3.
 
 ## 1. Lessons from prior art
 
@@ -76,21 +76,21 @@ The product bar in [rules/RULES.md](../rules/RULES.md) is **≤ 1.0× Hermes** o
 
 ### 3.2 iOS-safe heap cage and stop-the-world generational GC
 
-**iOS-safe virtual address cage (`cage_base + offset32`):**
-- Reserve a contiguous, **page-aligned** virtual address range sized to the realm's configured `max_heap_size` (e.g., 64–256 MiB, committing physical pages on demand) — **never** a mandatory 4 GiB aligned reservation, which fails iOS default virtual-address entitlements (and on `wasm32` maps cleanly to a linear `Vec` / allocator buffer).
+**iOS-safe contiguous virtual address cage (`cage_base + offset32`):**
+- Reserve a contiguous, **page-aligned** virtual address range sized to the realm's **required** `max_heap_size` (e.g., 64–256 MiB, committing physical pages on demand) — **never** a mandatory 4 GiB aligned reservation (which fails iOS default VA entitlements) and **no** non-contiguous 4 MiB segment fallback (which breaks single-instruction decompression).
 - Decompression is **one instruction** using addition (`add x0, x_base, w1, uxtw` on `arm64`; `lea rax, [r_base + rcx]` on `x86-64`), with `cage_base` pinned in a register by the `musttail` kernel.
-- If a workload requires heaps larger than a single initial reservation on constrained iOS devices, fallback to Hermes-style 4 MiB segments is explicitly tested during Phase 0/1 iOS validation before locking the ABI.
+- **Large payloads (> 16 KiB):** All >16 KiB variable payloads (`ArrayBuffer` backing stores, large strings, large `Array`/`Map`/`Set`/dictionary buffers) are represented by a small **in-cage GC header cell** holding a 64-bit pointer to an external Rust allocation, tracked on a GC-swept external-payload list (never copied, never fragmenting the cage, serialized by content in snapshots).
 - Fixed cage regions:
   - `[0, TEMPLATE_END)`: small per-realm intrinsic template block (~16–32 KiB copied from a static template at realm creation in ~2–5 µs, trivially supporting per-realm identity, optional host shim window, and Test262 mutable mode).
   - `[TEMPLATE_END, NURSERY_END)`: contiguous bump-pointer **young generation (nursery)** (e.g., 512 KiB–2 MiB).
-  - `[NURSERY_END, cap)`: **old generation** (segmented/compacting regions) + out-of-band large-object list (> 16 KiB, never copied).
+  - `[NURSERY_END, cap)`: **old generation** (mark-sweep-compact regions for small ≤ 16 KiB cells).
 
-**Stop-the-world generational GC:**
+**Stop-the-world generational GC & unified memory accounting:**
 - **Minor GC (nursery):** Fast bump allocation (`ptr = bump; bump += size; if bump > limit { slow_alloc() }`). Precise Cheney copying evacuation into old gen; dead short-lived objects cost zero work.
-- **Major GC (old gen):** Stop-the-world mark-sweep-compact when old-gen live bytes pass `max(2 × live, live + 512 KiB)` or before exceeding the hard byte cap. Off-UI-thread execution in Exact3 makes STW simpler, faster, smaller, and deterministic vs. concurrent Hades barriers.
+- **Major GC (old gen):** Stop-the-world mark-sweep-compact when old-gen live bytes pass `max(2 × live, live + 512 KiB)` or before exceeding the hard byte cap; sweeps unmarked external >16 KiB payloads.
 - **Write barrier:** Single unsigned range check on the container offset: `if unlikely((obj_off - TEMPLATE_END) >= NURSERY_SIZE && is_nursery_ptr(val)) { record_remembered(obj_off); }`. Writes to young-gen objects never fire the barrier.
-- **Rooting:** Contiguous JS register stack scanned directly; Rust slow paths use a lightweight `HandleScope` stack verified continuously by `IBEX_GC_STRESS=1` (collect at every allocation) and Miri on the portable backend.
-- **Hard byte cap & snapshots:** Committed cage pages + large allocations + `HostArena` bytes count against the realm cap (clean `OutOfMemory` containment). Turn-boundary snapshots evacuate the nursery, serialize live cage bytes + realm tables, and flatten any live `HostArena` strings/buffers by content — portable across `arm64` and `x86-64`.
+- **Rooting:** Contiguous JS register stack scanned directly; Rust slow paths use a lightweight `HandleScope` stack verified continuously by `IBEX_GC_STRESS=1` (collect at every allocation) and Clang ASan/UBSan on the shipping C kernel.
+- **Unified byte cap & snapshots:** **All** realm-attributable memory — committed cage pages, external >16 KiB payloads, register stack, shape/IC tables, `HostArena` live bytes, and native built-in / `libregexp` working memory — counts against one hard realm byte cap (clean `OutOfMemory` containment). Turn-boundary snapshots evacuate the nursery (promoting/flattening any `HostArena` strings), serialize live cage bytes + realm tables, and serialize external payloads by content.
 
 ### 3.3 Object model, hidden classes, and inline caches
 
@@ -103,50 +103,52 @@ The product bar in [rules/RULES.md](../rules/RULES.md) is **≤ 1.0× Hermes** o
   - **Prototype-chain hits ALWAYS validate `proto_epoch`** (one load + compare): even when the cached holder is an immutable intrinsic, an intermediate mutable prototype could acquire a shadowing property, so holder immutability never skips the epoch check.
   - Absent-property reads cache `(receiver_shape, proto_epoch)`.
 - **Arrays (`ElementsKind`):** `PackedDouble` (raw unboxed `f64`s), `PackedValues` (`SmallValue`), `HoleyValues`, `Dictionary`.
-- **Strings:** Compact header (`is_ascii`, UTF-16 length, cached hash) + inline bytes, rope/cons concatenation (flattened lazily), or `HostArena`-backed external slice; SIMD (`NEON` / `SSE2` / `AVX2`) for ASCII check, UTF-8↔UTF-16 indexing, search, and JSON.
+- **Strings (strictly 1-byte ASCII/Latin-1 or 2-byte UTF-16):** Compact header (`is_two_byte`, length in code units, cached hash) + inline bytes (≤ 16 KiB), external >16 KiB payload pointer, rope/cons concatenation (flattened lazily), or nursery `HostArena` 1-byte ASCII slice. Keeping strictly 1-byte and 2-byte encodings inside the VM guarantees $O(1)$ UTF-16 indexing, matches `libregexp` directly, and avoids $O(N^2)$ UTF-8 indexing cliffs; SIMD (`NEON` / `SSE2` / `AVX2`) accelerates ASCII checks, UTF-8→UTF-16 transcoding at the seam, search, and JSON.
 
 ### 3.4 Bytecode ISA and `musttail` dispatch
 
-- **Wire & execution format (`.ibc`, direct variable-width execution):**
+- **Wire & execution format (`.ibc`, direct variable-width execution, lazy per-function verification):**
   - Compact variable-width register bytecode (8-bit opcode + 8-bit registers + `Long` wide variants, deduplicated string/atom table, `NewObjectWithBuffer` / `NewArrayWithBuffer` templates, exception tables, optional stripped debug info).
-  - Mmap-able directly with zero parsing and zero load-time decoding (protecting cold boot and code RAM).
-  - **Load-time verifier** checks magic/version, jump targets, register bounds, constant/function indices, and handler ranges before running.
-- **Single fast dispatch kernel (`[[clang::musttail]]` + `preserve_none`) + Rust oracle:**
-  - **One opcode table** generates both backends so semantics cannot drift:
-    1. **Primary fast backend (`arm64` & `x86-64`):** One thin C translation unit compiled with Clang `[[clang::musttail]]` + `preserve_none` (linked via `cc`), pinning `PC`, `frame_regs`, `cage_base`, `ic_table`, and `vm` in hardware registers across handlers without LLVM register spills — giving ~95–100% of hand-written assembly speed from a single agent-legible file.
-    2. **Portable reference/oracle backend:** Clean Rust `match` loop (`wasm32`, Miri, differential oracle).
-    3. **Targeted `global_asm!` only by measurement:** Only rewrite an individual hot handler in assembly if Phase 2 profiling proves the C `musttail` kernel loses to Hermes on a real workload.
-- **Zero-copy call frames:** Contiguous register stack with guard page; caller places arguments at the top of its live register window so callee's `frame_regs` starts directly on the arguments; fixed 32-byte `CallFrame` header.
+  - Mmap-able directly with zero parsing and zero load-time instruction decoding (protecting cold boot and code RAM).
+  - **Two-stage verifier:** File header, section bounds, and table sizes are verified eagerly at load (`O(1)`). Each function's instruction stream (jump targets, register bounds, constant/IC/function indices, handler ranges) is verified **lazily on first call** via a `verified` flag on `FunctionCode` (or verified eagerly at OTA install time) so cold boot pays zero cost for uncalled functions.
+- **Single-sourced C dispatch kernel (`musttail` / `switch` macro) — zero dual-language hot-path duplication:**
+  - **One C interpreter source** (`ibex-dispatch`) owns the hot-path handlers (PIC lookup, `SmallValue` unpack/pack, bump alloc, write barrier, register-window calls, `ElementsKind` fast paths), with `static_assert` compile-time checks verifying exact struct/offset parity with Rust's `#[repr(C)]` types:
+    - On Clang `arm64` & `x86-64`: dispatch macro expands to `[[clang::musttail]]` (with `#if __has_attribute(preserve_none)` on Clang 19+ / Apple Clang 16+, and 6 register-passed arguments on Clang 18 — measured at **1.42 ms** on J1-4shape vs. Hermes's **6.20 ms** in Phase 0!).
+    - On `wasm32` / portable builds: the exact same C source compiles with the dispatch macro expanding to a standard `switch` loop.
+    - Verified directly with Clang ASan/UBSan, `IBEX_GC_STRESS=1`, Hermes/Test262 differential testing, and Lean 4 executable core-ISA differential testing ([LLP 0002](./0002-formal-verification-with-aristotle.rfc.md)).
+    - Targeted `global_asm!` is reached for only if a specific hot handler loses to Hermes in Phase 2 profiling.
+- **Zero-copy call frames:** Contiguous register stack (accounted against the realm's resource budget, with explicit depth limit); caller places arguments at the top of its live register window so callee's `frame_regs` starts directly on the arguments; fixed 32-byte `CallFrame` header.
 - **Specialized opcodes:** `AddN`/`SubN`/`MulN`/`DivN`, fused compare-and-branch (`JLess`, `JLessN`, `JStrictEq`, `JNotStrictEq`, `IncAndJLess`), short calls (`Call0`–`Call4`), `GetById`/`PutById` with 8-bit IC slot index, `NewObjectWithBuffer`/`NewArrayWithBuffer`, `GetEnv`/`PutEnv`.
-- **Interruption / fuel:** Single decremented budget counter checked at loop back-edges and call entries (~1 cycle/iteration).
+- **Unified resource-budget contract (interpreter + native built-ins + RegExp):** Back-edge and call-entry checks decrement a budget register (~1 cycle/iteration), **and** expensive native built-ins (loops in `Array`/`String`/`JSON`, `libregexp` execution, and optional runtime `eval`) cooperatively poll the same interrupt/budget hook and charge temporary working allocations to the realm's byte cap.
 - **Zero-cost door open for a future JIT (or native AOT tier):** No JIT, W^X, OSR, or deopt is built now. Four choices already required by the `musttail` interpreter — uniform `CallFrame` header + register window, immutable `.ibc` separated from mutable `IcSlot` side tables + callable `entry_ptr` on `FunctionCode`, clean 3-address register opcodes with no hidden cross-instruction state, and C-ABI slow-path helpers — keep a future Sparkplug-style baseline JIT or native AOT backend straightforward at zero cost today.
 
 ### 3.5 TypeScript frontend and AOT compiler (`ibex-compile`)
 
 - **Oxc frontend from Phase 1:** `oxc_parser`, `oxc_semantic`, and `oxc_transformer` parse full ES2024+ and strip/lower TypeScript in pure Rust.
-- **Compiler evolution (start simple in Phase 1, add passes by profile):**
-  - **Phase 1 compiler:** Direct AST/HIR → register bytecode with scope/capture analysis (flat closures, lazy `arguments`, direct-`eval` tainting so non-`eval` functions stay pure register), constant folding, `NewObjectWithBuffer`/`NewArrayWithBuffer` packing, local number specialization (`AddN`/`JLessN`), and call-window register allocation.
-  - **Phase 2+ passes (added as J1/J4/J5 profiling demands):** Lightweight SSA IR (like `HermesIR`) for copy propagation, CSE, DCE, and tighter register coalescing.
+- **Minimal flat CFG/SSA IR from Phase 1 (no throwaway AST-only emitter):**
+  - **Phase 1 IR & passes:** Lower Oxc AST directly into a compact, flat CFG/SSA IR (basic blocks, Mem2Reg, scope/capture analysis for flat closures + lazy `arguments` + direct-`eval` tainting, constant folding, copy propagation, DCE, local/loop numeric & TDZ propagation emitting `AddN`/`JLessN`, `NewObjectWithBuffer`/`NewArrayWithBuffer` literal packing, and linear-scan call-window coalescing regalloc).
+  - **Phase 2+ passes (layered onto the same IR as J4/J5 profiling demands):** CSE, LICM, small-function inlining, and generator/`async` state-machine lowering.
 - **Optional runtime `eval` (Phase 3):** Linked behind a Cargo feature (`eval`) invoking the same pure-Rust `ibex-compile` crate; apps that don't use `eval` link zero compiler bytes.
 
 ## 4. Contract and Rust data-sharing seam
 
-Exact3's Contract data layer (`exact_plan::Value` / `Shape` — `Number`, `Bool`, `String`, `Unit`, `Option<T>`, `List<T>`, `Record<Vec<(String, Shape)>>`) crosses into `ibex3` without JSON serialization and without breaking the copying nursery:
+Exact3's Contract data layer (`exact_plan::Value` / `Shape` — `Number`, `Bool`, `String`, `Unit`, `Option<T>`, `List<T>`, `Record<Vec<(String, Shape)>>`) crosses into `ibex3` without JSON serialization and with memory-safe lifetimes:
 
-- **Batch/arena-level ownership (`HostArena`):** A Contract call or collection window registers one `HostArena` handle on the realm/turn holding the Rust refcount for that batch's backing strings and byte buffers. Individual GC cells hold plain non-owning `(ptr, len)` references into the pinned `HostArena` — **zero per-cell `Arc`s, zero nursery finalizers, zero atomic refcount churn**. When a turn snapshot is encoded, live `HostArena`-backed strings and buffers are serialized by content.
-- **Eager pre-shaped flat rows (default for small records like J2):** Registering a Contract `Shape::Record` pre-builds its `ShapeId` in the realm. Incoming flat rows (e.g., J2's 4,096 six-field rows) bump-allocate directly into ordinary nursery JS objects with that `ShapeId` (~50 µs total!) and `HostArena`-backed zero-copy strings. This gives true native `GetById` PICs, ordinary mutation with zero COW machinery, and zero GC-allocating property reads.
-- **Zero-copy for large bytes & strings:** Immutable Rust UTF-8 strings wrap as `HostArena`-backed external `String` cells (with SIMD ASCII bit); immutable byte slices wrap as copy-on-write `ArrayBuffer`s copied to GC storage only on first JS write.
-- **Laziness at the cursor boundary:** Windowed collection cursors yield pre-shaped row objects on demand per step rather than materializing an entire table up front. *(A lazy `RecordView` with a dedicated GC-safe IC kind is deferred and added only if wide/deep unread-field workloads actually measure slow.)*
+- **Batch/arena-level ownership (`HostArena`) with copy-on-promotion:** A Contract call or collection window registers one `HostArena` on the turn holding the Rust refcount for that batch's backing strings and byte buffers.
+  - At the seam, a SIMD ASCII scan (~20+ GB/s) wraps pure-ASCII Rust UTF-8 strings **zero-copy** as 1-byte external nursery cells pointing into `HostArena` (**zero per-cell `Arc`s, zero nursery finalizers**), while transcoding only non-ASCII UTF-8 strings directly into 2-byte UTF-16 GC strings.
+  - **Copy-on-promotion (eliminating UAF and whole-arena pinning):** When minor GC evacuates the nursery (or at turn end before releasing the turn's `HostArena`), any *surviving* `HostArena`-backed string is copied into normal old-gen GC string storage, and any *surviving* large `ArrayBuffer` is promoted to an owned external-payload handle. The `HostArena` then releases deterministically at turn end with zero dangling pointers and zero memory pinning!
+- **Eager pre-shaped flat rows (default for small records like J2):** Registering a Contract `Shape::Record` pre-builds its `ShapeId` in the realm. Incoming flat rows (e.g., J2's 4,096 six-field rows) bump-allocate directly into ordinary nursery JS objects with that `ShapeId` (~50 µs total!) and `HostArena` zero-copy ASCII strings. This gives true native `GetById` PICs, ordinary mutation, and zero COW machinery.
+- **Laziness at the cursor boundary:** Windowed collection cursors yield pre-shaped row objects on demand per step rather than materializing an entire table up front. *(Lazy `RecordView` is in `NOT-DOING.md` unless a wide unread-field workload measures slow.)*
 - **Answers back to Rust:** Read directly by slot index from the JS object's known `ShapeId` (falling back to property lookup if shape changed), validating types by field path with zero JSON text.
 
 ## 5. Capability security invariants (Phase 1)
 
 Designed into the VM core from day one with **0% overhead** on normal JS execution:
 
-1. **Override-safe immutable built-in prototypes (hardened Exact3 profile):**
+1. **Complete shared intrinsic-graph hardening (override-safe Exact3 profile):**
    - Realms initialize intrinsics from a tiny (~16–32 KiB) static template into `[0, TEMPLATE_END)`.
-   - After any optional host shim/polyfill window, the host calls `lockdown_intrinsics()`, setting an `immutable_prototype` flag on built-in prototypes.
-   - `immutable_prototype` **rejects all direct writes, definitions, deletions, and prototype changes on the built-in prototype itself** (full prototype-pollution defense), while **`[[Set]]` on derived objects creates shadowing own properties** (avoiding the ECMAScript `OrdinarySetWithOwnDescriptor` override mistake so `this.name = "ZodError"`, `obj.toString = fn`, and `proto.constructor = Sub` work in strict modules without slow SES accessor shims).
+   - After any optional host shim/polyfill window, `lockdown_intrinsics()` hardens the **entire shared intrinsic graph** — built-in global bindings (e.g., `Object`, `Array`, `Error`, `Promise`, `JSON`, `Math`, `Reflect`), constructors and their static methods (e.g., `Object.freeze`, `Object.defineProperty`), namespace objects, and built-in prototypes — so one module cannot replace `Object.freeze` or monkey-patch a constructor to intercept another module's genuine capabilities.
+   - Built-in prototypes carry an `immutable_prototype` flag that **rejects all direct writes, definitions, deletions, and prototype changes on the prototype itself**, while **`[[Set]]` on derived objects creates shadowing own properties** (avoiding the ECMAScript `OrdinarySetWithOwnDescriptor` override mistake so `this.name = "ZodError"`, `obj.toString = fn`, and `proto.constructor = Sub` work in strict modules without slow SES accessor shims).
    - User-frozen objects (`Object.freeze`) retain standard ECMAScript `writable: false` semantics; an explicit mutable-intrinsics mode supports Test262 runs that mutate globals. **All Exact3 library benchmarks (Zod, Effect, Marked) run and are tested in the shipped hardened profile.**
 2. **Capability-free `globalThis` + unforgeable `HostCap` values:** No I/O, network, storage, or secret API sits on `globalThis`. Capabilities enter modules solely as lexical/parameter bindings carrying opaque, unforgeable `HostCap(u32)` handles owned by the Rust host; permission checks happen once at the Rust host-call boundary.
 3. **No ambient mutable built-in state:** Exclude legacy mutable statics (`RegExp.$1`–`$9`, `Function.prototype.caller`) and route clock/PRNG/locale through the realm's host trait.
@@ -156,37 +158,41 @@ Exact3's grant manifest format and host capability families stay outside the VM 
 
 ## 6. Verifiability and agent-friendliness
 
-- **Always-on (zero or near-zero hot-path cost):** Load-time `.ibc` verifier; hard heap byte cap with clean `OutOfMemory` containment; back-edge/call-site budget check; deterministic host trait (clock/PRNG/locale); relocatable `offset32` cage snapshots.
+- **Always-on (zero or near-zero hot-path cost):** Lazy per-function `.ibc` bytecode verifier; unified realm resource budget (cage + external payloads + stacks + tables + native/RegExp polling); deterministic host trait (clock/PRNG/locale); relocatable `offset32` cage snapshots.
+- **Formal verification in Lean 4 + Aristotle ([LLP 0002](./0002-formal-verification-with-aristotle.rfc.md)):** Machine-checked proofs (asynchronous, off the 60s gate) for `Value`/`SmallValue` tag disjointness, `.ibc` verifier soundness, `HostCap` unforgeability & `immutable_prototype` soundness, generational GC/write-barrier completeness, and PIC equivalence, plus executable Lean 4 core-ISA differential testing.
 - **Test / agent / debug modes (off in production hot paths):**
-  - **Dual-backend differential testing:** Every test runs on both the Clang `musttail` kernel and the portable Rust `match` oracle, asserting identical results.
-  - **Oracle differential testing:** Test262 and Exact3 workloads run differentially against pinned Hermes / Bun / V8.
-  - **GC stress & Miri:** `IBEX_GC_STRESS=1` collects at every allocation (proving every `SmallValue` store and slow-path root is sound); Miri checks the portable layers.
+  - **Direct C kernel sanitization:** Clang ASan/UBSan + `IBEX_GC_STRESS=1` + `static_assert` Rust↔C layout checks on the shipping C kernel.
+  - **Oracle differential testing:** Test262 and Exact3 workloads run differentially against pinned Hermes, QuickJS-ng, Bun (JSC), and Node (V8).
   - **Structured VM inspection:** Machine-readable JSON diagnostics (`disasm`, `inspect-heap`, `profile-ic`, `bench-compare`) for autonomous agents.
 
 ## 7. Phased implementation plan and exit gates
 
 ### Phase 0 — Benchmark harness & architecture lock (now)
-- Stand up the Rust workspace (`Cargo.toml`) and a reproducible benchmark harness (`bench/`) comparing against pinned Hermes (`hermes-v260318099.0.4`, `hermesc -O`, compressed pointers on) on pinned CPU cores.
-- Validate the page-aligned sized `cage_base + offset32` reservation on target iOS entitlement constraints and record baseline Hermes numbers for boot, J1, J2, J3, J4–J7, and micro-ops.
+- Stand up the Rust workspace (`Cargo.toml`) + Lean 4 `formal/` package and reproducible benchmark harness (`bench/`) comparing against pinned Hermes (`hermes-v260318099.0.4`, `hermesc -O`), QuickJS-ng, Bun (JSC), and Node (V8) on idle pinned hardware (`expo-build-450a`).
+- Validate the page-aligned sized `cage_base + offset32` reservation on iOS entitlement constraints and lock the `musttail` dispatch kernel design.
 
-### Phase 1 — Prove the core + real compiler beats Hermes
+### Phase 1 — Prove the core + CFG/SSA compiler beats Hermes
 - Build together so the ISA is shaped by real compiled code:
-  - Sized `cage_base + offset32` heap + STW generational GC (`ibex-heap`)
-  - 64-bit register `Value`, 32-bit `SmallValue` heap slots (with store safepoints), `PackedDouble` arrays, hidden classes, 4-entry PICs (with kept epoch checks), override-safe immutable intrinsics (`ibex-vm`)
-  - Compact `.ibc` wire format + load-time verifier (`ibex-bc`)
-  - Single Clang `[[clang::musttail]]` + `preserve_none` dispatch kernel + portable Rust `match` oracle
-  - Oxc frontend + initial `ibex-compile` (scoping, flat closures, literal buffers, numeric ops, call-window regalloc)
-- **Phase 1 Exit Gate (real JS/TS source, same source into `ibex-compile` and `hermesc -O`):**
-  - Cold boot from `.ibc`, J1 (1/2/4 shapes), object/call/closure/array allocation kernels, and **one representative allocation-heavy schema/validator workload** (in the shipped hardened profile) all measure **≤ 1.0× Hermes** on boot & execution time and **≤ 1.2× Hermes** peak RSS, with `IBEX_GC_STRESS=1` passing and zero mismatch against the Rust oracle.
+  - Sized `cage_base + offset32` heap + external >16 KiB payload list + STW generational GC (`ibex-heap`)
+  - 64-bit register `Value`, 32-bit `SmallValue` heap slots (with store safepoints), `PackedDouble` arrays, 1-byte/2-byte strings, hidden classes, 4-entry PICs (with kept epoch checks), complete override-safe intrinsic hardening (`ibex-vm`)
+  - Compact `.ibc` wire format + lazy per-function verifier (`ibex-bc`)
+  - Single C interpreter source (`musttail` / `switch` macro) with `static_assert` Rust↔C parity + unified resource-budget helper hooks
+  - Oxc frontend + minimal flat CFG/SSA IR compiler (`ibex-compile`)
+  - Lean 4 + Aristotle Targets 1, 2, 4 (`formal/`)
+- **Phase 1 Exit Gate (real JS/TS source, same source into `ibex3c` and `hermesc -O`, with separate compiler vs. interpreter attribution):**
+  - **Cold boot:** `boot-empty`, `boot-512str`, `boot-1400str` ≤ 1.0× Hermes HBC (target < 3.0 ms, < 5 MiB RSS).
+  - **Runtime binary size (`ibex3`, stripped):** < 1.5 MiB (vs. Hermes 6.94 MiB).
+  - **Dynamic op-count ratio vs. `hermesc -O`:** ≤ 1.25× on J1 and core micro-ops (attributing compiler quality explicitly).
+  - **Execution & RSS:** J1 (1/2/4 shapes), core micro-ops (`m-loop`, `m-call*`, `m-alloc-*`), and `j4-schema` (in the shipped hardened profile) all pass **≤ 1.0× Hermes** execution time and **≤ 1.2× Hermes** peak RSS, with `IBEX_GC_STRESS=1` and ASan/UBSan green.
 
 ### Phase 2 — Split gates for compiler, Contract seam, and core JS
 Split into three independent gates so each subsystem can fail and be fixed on its own:
-- **Gate 2A (Compiler & Core JS):** Complete core ES built-ins (`Object`, `Array`, `String` with SIMD, `Number`, `Math`, `Map`, `Set`, `Error`, `Promise`, generators, `async`/`await`, modules) + targeted compiler optimization passes; **J1, J4 (Zod), and J5 (Effect)** pass in the hardened profile at **≤ 1.0× Hermes** time and **≤ 1.2× Hermes** RSS.
-- **Gate 2B (Contract/Rust Seam):** Build `ibex-seam` (`HostArena`, eager pre-shaped rows, zero-copy strings/COW `ArrayBuffer`s, cursors); **J2** beats Hermes HostObject and clears **< 1.0 ms** each way at 4,096 rows.
-- **Gate 2C (SIMD Built-ins & Core Conformance):** SIMD `JSON`, `TypedArray`/`ArrayBuffer`, and Test262 runner; **J3 (JSON)** and **J7 (TypedArray)** hit **≤ 1.0× Hermes** and core Test262 ledger is green on Linux x86-64 and Apple arm64.
+- **Gate 2A (Compiler & Core JS):** Complete core ES built-ins (`Object`, `Array`, `String` with SIMD, `Number`, `Math`, `Map`, `Set`, `Error`, `Promise`, generators, `async`/`await`, modules) + SSA optimization passes (CSE, LICM, generator lowering); **J1, J4 (real Zod), and J5 (Effect)** pass in the hardened profile at **≤ 1.0× Hermes** time and **≤ 1.2× Hermes** RSS.
+- **Gate 2B (Contract/Rust Seam):** Build `ibex-seam` (`HostArena` with copy-on-promotion, eager pre-shaped rows, zero-copy ASCII strings / COW `ArrayBuffer`s, cursors); **J2** beats Hermes HostObject and clears **< 1.0 ms** each way at 4,096 rows.
+- **Gate 2C (SIMD Built-ins & Core Conformance):** SIMD `JSON`, `TypedArray`/`ArrayBuffer`, Test262 runner, and Lean 4 Targets 3, 5, 6; **J3 (JSON)** and **J7 (TypedArray)** hit **≤ 1.0× Hermes** and core Test262 ledger is green on Linux x86-64 and Apple arm64.
 
-### Phase 3 — Spec tail, ported RegExp, optional `eval`, snapshots, and Exact3 integration
-- Integrate a proven JS-compatible RegExp engine (`regress` or Rust port of QuickJS `libregexp`) + SIMD `memchr` literal prefilter as a link-by-use unit (**J6 Marked ≤ 1.0× Hermes**).
+### Phase 3 — Spec tail, ported `libregexp`, optional `eval`, snapshots, and Exact3 integration
+- Integrate a Rust port of QuickJS `libregexp` (with cooperative poll/allocator hooks matching the unified resource-budget contract) + SIMD `memchr` literal prefilter as a link-by-use unit (**J6 Marked ≤ 1.0× Hermes**).
 - Complete remaining ES spec features (`Proxy`/`Reflect`, `BigInt`, `WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`, `Date`, link-by-use `Intl`) and push Test262 conformance.
 - Wire optional, link-by-use runtime `eval` / `new Function` sharing `ibex-compile`.
 - Wire turn-boundary snapshots, build-time launch snapshots, and Exact3's capability-grant host layer onto the Phase 1 `HostCap` hooks.

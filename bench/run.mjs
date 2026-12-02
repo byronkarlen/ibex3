@@ -53,6 +53,7 @@ function detectEngines() {
   const bunBin = process.env.BUN_BIN || which('bun');
   const nodeBin = process.env.NODE_BIN || which('node');
   const ibexBin = process.env.IBEX3_BIN || resolve('target/release/ibex3');
+  const ibexCompiler = process.env.IBEX3C_BIN || resolve('target/release/ibex3c');
 
   const engines = {};
   if (existsSync(hermesBin) && existsSync(hermescBin)) {
@@ -67,26 +68,26 @@ function detectEngines() {
   if (nodeBin && existsSync(nodeBin)) {
     engines.node = { bin: nodeBin };
   }
-  if (existsSync(ibexBin)) {
-    engines.ibex3 = { bin: ibexBin };
+  if (existsSync(ibexBin) && existsSync(ibexCompiler)) {
+    engines.ibex3 = { bin: ibexBin, compiler: ibexCompiler };
   }
   return engines;
 }
 
 function wrapBoot(src, engine) {
-  const emit = engine === 'hermes' || engine === 'quickjs'
+  const emit = engine === 'hermes' || engine === 'quickjs' || engine === 'ibex3'
     ? 'print("OK " + benchMain());'
     : 'console.log("OK " + benchMain());';
   return `${src}\n${emit}\n`;
 }
 
 function wrapWarm(src, engine, warmup, runs) {
-  const now = engine === 'hermes'
+  const now = engine === 'hermes' || engine === 'quickjs'
     ? 'Date.now()'
-    : engine === 'quickjs'
-      ? 'Date.now()'
+    : engine === 'ibex3'
+      ? '(typeof __ibex_now_ms === "function" ? __ibex_now_ms() : Date.now())'
       : '(typeof performance !== "undefined" ? performance.now() : Date.now())';
-  const emit = engine === 'hermes' || engine === 'quickjs'
+  const emit = engine === 'hermes' || engine === 'quickjs' || engine === 'ibex3'
     ? 'print'
     : 'console.log';
   return `${src}
@@ -100,26 +101,28 @@ ${emit}("OK " + _ans + " " + ((_t1 - _t0) / ${runs}));
 }
 
 function runTimed(cmd, args, cpu) {
-  // Use /usr/bin/time -f "%M" via python3 resource.getrusage for accurate wall ns + peak RSS KiB.
-  const py = `
-import json, resource, subprocess, sys, time
-cmd = json.loads(sys.argv[1])
-t0 = time.perf_counter_ns()
-p = subprocess.run(cmd, capture_output=True, text=True)
-t1 = time.perf_counter_ns()
-ru = resource.getrusage(resource.RUSAGE_CHILDREN)
-print(json.dumps({
-  "code": p.returncode,
-  "stdout": p.stdout,
-  "stderr": p.stderr,
-  "wall_ms": (t1 - t0) / 1e6,
-  "rss_kib": ru.ru_maxrss
-}))
-`;
-  const fullCmd = cpu !== null ? ['taskset', '-c', String(cpu), cmd, ...args] : [cmd, ...args];
-  const r = spawnSync('python3', ['-c', py, JSON.stringify(fullCmd)], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-  if (r.status !== 0) throw new Error(`runner failed: ${r.stderr}`);
-  return JSON.parse(r.stdout);
+  // /usr/bin/time has ~1.5 MiB RSS so Linux fork() doesn't impose a high maxrss floor.
+  const baseArgs = cpu !== null ? ['taskset', '-c', String(cpu), cmd, ...args] : [cmd, ...args];
+  const t0 = process.hrtime.bigint();
+  const r = spawnSync('/usr/bin/time', ['-f', '__IBEX_RSS__ %M', ...baseArgs], {
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const t1 = process.hrtime.bigint();
+  let rssKib = 0;
+  const errLines = [];
+  for (const line of (r.stderr || '').split('\n')) {
+    const m = /^__IBEX_RSS__\s+(\d+)/.exec(line);
+    if (m) rssKib = Number(m[1]);
+    else if (line) errLines.push(line);
+  }
+  return {
+    code: r.status ?? 1,
+    stdout: r.stdout || '',
+    stderr: errLines.join('\n'),
+    wall_ms: Number(t1 - t0) / 1e6,
+    rss_kib: rssKib,
+  };
 }
 
 function median(vals) {
@@ -186,9 +189,9 @@ function main() {
         artifactBytes = statSync(hbcFile).size;
       } else if (eng === 'ibex3') {
         const ibcFile = join(workDir, `${w.id}.ibc`);
-        const c = spawnSync(e.bin, ['compile', jsFile, '-o', ibcFile], { encoding: 'utf8' });
-        if (c.status !== 0) throw new Error(`ibex3 compile failed on ${w.id}: ${c.stderr}`);
-        runArgs = ['run', ibcFile];
+        const c = spawnSync(e.compiler, [jsFile, '-o', ibcFile], { encoding: 'utf8' });
+        if (c.status !== 0) throw new Error(`ibex3c compile failed on ${w.id}: ${c.stderr}`);
+        runArgs = [ibcFile];
         artifactBytes = statSync(ibcFile).size;
       }
 

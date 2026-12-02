@@ -29,3 +29,21 @@ I would **revise before architecture lock** (confidence: **0.95**). Three fundam
    These assumptions affect the language contract and the property-access performance argument.
 
    **I would choose** an explicitly specified hardened Exact3 profile, with compatibility and performance measured in that actual profile. Keep full ECMAScript mode separately supported, and retain prototype-chain guards or dependency invalidation unless the entire relevant lookup path is proven stable. **Confidence: 0.99.**
+
+---
+
+## Pass 2 — 2026-12-02
+
+**Reviewer family:** GPT (gpt-6-astra, reasoning effort max)
+**Provider / runtime:** codex CLI (`codex exec -m gpt-6-astra -c model_reasoning_effort="max"`)
+**Date:** 2026-12-02
+**Redacted:** no
+**Method:** cli-runner (panel pass 2 on revised LLP 0001)
+
+1. **Prototype lockdown does not establish the proposed module capability boundary (§5).** Constructors, namespace objects and global bindings remain mutable under the stated rules. A module can replace `Object.freeze`, for example, and intercept a capability-bearing record another module subsequently freezes. The intercepted capability is genuine, so unforgeability does not help. This matters whenever differently trusted modules share a realm. Established hardening designs protect the complete shared intrinsic graph. [Endo hardening model](https://docs.endojs.org/documents/guide.html)
+
+   **I would choose:** complete hardening of shared intrinsics and built-in global bindings, retaining the proposed override-safe behavior where needed. Define module loading and shared globals as part of that security boundary before claiming module-level capability isolation. **Confidence: 0.96.**
+
+2. **The containment boundary stops short of native execution and allocation (§§3.2, 3.4, 6).** Back-edge and call-entry checks cannot enforce an execution budget while one native operation is running. A backtracking regexp can exhaust that budget without returning to dispatch; `regress` explicitly provides no linear-time guarantee. Similarly, the stated memory accounting does not establish bounds for register stacks, shape/IC tables or imported libraries’ working memory. These are fundamental embedding guarantees, and they constrain dependency selection and helper APIs. [Regress architecture](https://docs.rs/regress/latest/regress/#comparison-to-regex-crate)
+
+   **I would choose:** one resource-budget contract covering the interpreter, native built-ins and optional compiler: cooperative polling inside expensive native operations, explicit stack limits, and allocation accounting for all realm-attributable memory. Require imported engines to support that contract; QuickJS’s RegExp interface already exposes timeout and allocator hooks. Design this into the Phase 1 helper boundary. **Confidence: 0.97.** [QuickJS RegExp interface](https://raw.githubusercontent.com/bellard/quickjs/master/libregexp.h)

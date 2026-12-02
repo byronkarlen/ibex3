@@ -25,6 +25,10 @@ without JSON serialization. Everything not required by that does not exist.
   blocking the core engine.
 - **A Contract interpreter.** Open as a future question with low confidence; do not design
   or complicate the JS VM for Contract execution unless proven worthwhile.
+- **Lazy `RecordView` proxy objects for Contract rows.** Eagerly materialize small flat rows
+  into pre-shaped ordinary JS objects (~50 µs for 4,096 rows), keeping zero-copy for strings
+  and `ArrayBuffer`s and laziness at the cursor boundary. Unblocked only if a measured wide
+  or deeply nested unread-field Contract workload proves eager materialization misses budget.
 - **Browser-engine replacement on the web.** Web targets already have the browser's JS engine.
 
 ## Process not doing
