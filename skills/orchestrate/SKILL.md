@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: Run a multi-lane program to completion across the machine fleet — route coding to codex, reviews to two blind model families, supervise on a 20-minute judgment tick, and report milestone/percent/ETA with a program total. Use when the user hands over a body of work and wants it driven rather than discussed.
+description: Run a multi-lane program to completion across the machine fleet — route work across the latest frontier models (Neon for coding/planning, Fable for supervising/orchestrating, Opus as a solid all-rounder, Astra for reviews/well-defined code, Sol/Grok for utility work and second reviews), run blind two-family reviews, supervise on a 20-minute judgment tick, and report milestone/percent/ETA with a program total. Use when the user hands over a body of work and wants it driven rather than discussed.
 ---
 
 # orchestrate
@@ -22,12 +22,17 @@ unsafe or would waste the work if wrong.
 
 ## Model routing
 
+Use the latest frontier models (**Neon**, **Fable**, **Opus**, **Astra**, **Sol**, **Grok**), matching each to its strength:
+
 | Work | Model |
 |---|---|
-| Implementation | codex `gpt-6.1-sol` — pick high / xhigh / ultra per task |
-| Code review | **both** grok `4.7` **and** codex `gpt-6.1-sol xhigh` |
+| Coding & planning | **Neon** (best for coding and planning); **Opus** (`claude-opus-5-5`) is solid and good; **Astra** (`gpt-6.2-astra`) for well-defined code |
+| Supervising & orchestrating | **Fable** (`claude-fable-5-2 xhigh`) — best for supervising and orchestrating; **Opus** (`claude-opus-5-5`) is a solid fallback |
+| Code review (two blind families) | Primary review from **Astra** (`gpt-6.2-astra max`) or **Fable** (`claude-fable-5-2 xhigh`) / **Neon**, paired blindly with **Grok** (`grok-4.7 xhigh`) or **Sol** (`gpt-6.1-sol xhigh`) as a second review |
 | Hard directional decisions, RFC/LLP refinement | **the panel** — see the `panel` skill; it replaces super-refine |
-| Everything else | your call |
+| Utility tasks & quick second opinions | **Sol** (`gpt-6.1-sol`) and **Grok** (`grok-4.7`) |
+
+Skip **Muse Wonder Full** in the default rotation right now — it is not useful for general coding, planning, or reviews unless a very narrow case calls for it.
 
 Reviews are **mutually blind**: two families, neither shown the other's findings, both on
 the same revision. Agreement across families is signal; a finding only one family raises

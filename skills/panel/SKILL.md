@@ -10,16 +10,18 @@ to the panel to get the **direction** right — not to finish the design.
 
 ## Who sits on it
 
-| Seat | Command |
-|---|---|
-| Astra, max | `codex exec -m gpt-6-astra -c model_reasoning_effort="max" "<prompt>"` |
-| Fable, xhigh | `claude -p --model claude-fable-5-2 --effort xhigh "<prompt>"` |
-| Grok 4.7, xhigh | `grok -p "<prompt>" -m grok-4.7 --effort xhigh` |
-| Muse Wonder Full, xhigh | `muse exec --model muse-wonder-full --effort xhigh --trust-workspace "<prompt>"` |
+Use the latest frontier models across four distinct families:
 
-Muse sits **if available**. If it fails to start, the panel is three and the report says so —
-do not stall the decision waiting on a seat. The other three are required; if one is down,
-say which and ask whether to proceed short.
+| Seat | Strength | Command |
+|---|---|---|
+| Neon, xhigh | Best for coding & planning | `agy -p --effort xhigh "<prompt>"` |
+| Fable, xhigh | Best for supervising & orchestrating (`claude-opus-5-5` is a solid fallback) | `claude -p --model claude-fable-5-2 --effort xhigh "<prompt>"` |
+| Astra, max | Strong for reviews & well-defined code (`gpt-6.1-sol` for utility/second review) | `codex exec -m gpt-6.2-astra -c model_reasoning_effort="max" "<prompt>"` |
+| Grok 4.7, xhigh | Utility & independent second review | `grok -p "<prompt>" -m grok-4.7 --effort xhigh` |
+
+**Muse Wonder Full** (`muse-wonder-full`) is omitted from the default panel right now — it is not useful enough in general review rotation unless a very specific niche case calls for it.
+
+If one seat fails to start or is unavailable, run with the remaining three and state which seat was down — do not stall a decision waiting on one CLI. If two or more are down, stop and ask whether to proceed short.
 
 Run all seats in parallel, as harness-tracked background tasks, on the same revision of the
 same text. No seat sees another's answer.
