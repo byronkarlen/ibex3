@@ -1,0 +1,499 @@
+//! Single-source declarative `.ibc` ISA descriptor table.
+//!
+//! Drives `Opcode` metadata (`from_u8`, `byte_len`, `name`, `is_terminator`),
+//! `verify.rs` Pass-1/Pass-2 operand bounds checks, unified bytecode decoding
+//! (`crate::decode`), `ibex-compile` register def/use liveness, `ibex-aot` analysis,
+//! `ibex-vm/build.rs` (`OUT_DIR/ibex_isa_gen.h`), and boundary differential tests
+//! against the independent Lean 4 verifier.
+//!
+//! @ref LLP 0005.002#step-1--const-rust-isa-descriptor-table--unified-decodeencode-in-cratesibex-bc — single-source ISA table
+
+use crate::opcode::Opcode;
+
+/// Declarative classification of a single `.ibc` instruction operand.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum OperandKind {
+    /// Destination register (`u8`, `< num_regs`).
+    RegDst,
+    /// Source register (`u8`, `< num_regs`).
+    RegSrc,
+    /// Read-modify-write register (`u8`, `< num_regs`, e.g. `IncAndJLessN`).
+    RegInOut,
+    /// Verified `UpvalCell` register (`u8`, `< num_regs`).
+    RegCell,
+    /// Verified `Closure` register (`u8`, `< num_regs`).
+    RegClosure,
+    /// Base register of a `Call`/`Construct` register window (`base + 2 + argc <= num_regs`).
+    CallBase,
+    /// Base register of a `CallBuiltin` register window (`base + argc <= num_regs`).
+    BuiltinBase,
+    /// Unsigned 8-bit immediate (`cap`, `slot`, `idx`, `nuv`, `argc`).
+    U8,
+    /// Signed 8-bit immediate (`LoadI8`, `AddI8N`, `BitAndI8N`).
+    I8,
+    /// Unsigned 16-bit immediate (`cap` in `NewArray`, `bid` in `CallBuiltin`).
+    U16,
+    /// Signed 32-bit immediate (`LoadI32`).
+    I32,
+    /// 32-bit string table index (`LoadStr`, `< header.num_strings`).
+    StrU32,
+    /// 16-bit string/property atom index (`< header.num_strings`).
+    AtomU16,
+    /// 16-bit f64 constant pool index (`< header.num_consts`).
+    ConstU16,
+    /// 16-bit object literal template index (`< header.num_obj_tmpls`).
+    ObjTmplU16,
+    /// 16-bit array literal template index (`< header.num_arr_tmpls`).
+    ArrTmplU16,
+    /// 16-bit function table index (`< header.num_functions`).
+    FuncU16,
+    /// 8-bit per-function IC slot index (`< meta.num_ics`).
+    IcU8,
+    /// 8-bit per-function upvalue index (`< meta.num_upvalues`).
+    UpvalU8,
+    /// Signed 16-bit PC-relative branch offset.
+    Rel16,
+    /// Signed 32-bit PC-relative branch offset.
+    Rel32,
+}
+
+impl OperandKind {
+    /// Byte width of this operand in the encoded `.ibc` instruction stream.
+    #[inline]
+    pub const fn byte_width(self) -> u8 {
+        match self {
+            Self::RegDst
+            | Self::RegSrc
+            | Self::RegInOut
+            | Self::RegCell
+            | Self::RegClosure
+            | Self::CallBase
+            | Self::BuiltinBase
+            | Self::U8
+            | Self::I8
+            | Self::IcU8
+            | Self::UpvalU8 => 1,
+            Self::U16
+            | Self::AtomU16
+            | Self::ConstU16
+            | Self::ObjTmplU16
+            | Self::ArrTmplU16
+            | Self::FuncU16
+            | Self::Rel16 => 2,
+            Self::I32 | Self::StrU32 | Self::Rel32 => 4,
+        }
+    }
+
+    /// True if this operand reads a register index directly (for liveness/forwarding).
+    #[inline]
+    pub const fn is_reg_read(self) -> bool {
+        matches!(
+            self,
+            Self::RegSrc | Self::RegInOut | Self::RegCell | Self::RegClosure | Self::CallBase
+        )
+    }
+
+    /// True if this operand writes a register index (for liveness/forwarding).
+    #[inline]
+    pub const fn is_reg_write(self) -> bool {
+        matches!(self, Self::RegDst | Self::RegInOut)
+    }
+
+    /// True if this operand is a single register validated with `reg < num_regs`.
+    #[inline]
+    pub const fn is_single_reg(self) -> bool {
+        matches!(
+            self,
+            Self::RegDst | Self::RegSrc | Self::RegInOut | Self::RegCell | Self::RegClosure
+        )
+    }
+}
+
+/// Descriptor for a single operand within an `.ibc` instruction.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct OperandSpec {
+    pub name: &'static str,
+    pub kind: OperandKind,
+    pub byte_offset: u8,
+}
+
+const fn opnd(name: &'static str, kind: OperandKind, byte_offset: u8) -> OperandSpec {
+    OperandSpec {
+        name,
+        kind,
+        byte_offset,
+    }
+}
+
+/// Behavioral flags for an `.ibc` opcode.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct OpcodeFlags {
+    pub terminator: bool,
+    pub has_fuel_check: bool,
+    pub may_throw: bool,
+    pub may_gc: bool,
+    pub call_width: Option<u8>,
+}
+
+impl OpcodeFlags {
+    pub const NONE: Self = Self {
+        terminator: false,
+        has_fuel_check: false,
+        may_throw: false,
+        may_gc: false,
+        call_width: None,
+    };
+    pub const fn terminator(mut self) -> Self { self.terminator = true; self }
+    pub const fn fuel(mut self) -> Self { self.has_fuel_check = true; self }
+    pub const fn may_throw(mut self) -> Self { self.may_throw = true; self }
+    pub const fn may_gc(mut self) -> Self { self.may_gc = true; self }
+    pub const fn call_width(mut self, w: u8) -> Self { self.call_width = Some(w); self }
+}
+
+/// Complete declarative specification of one `.ibc` opcode.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct OpcodeSpec {
+    pub op: Opcode,
+    pub byte: u8,
+    pub name: &'static str,
+    /// Uppercase C identifier suffix for `#define OP_<C_CONST>` / `OP_LEN_<C_CONST>`.
+    pub c_const: &'static str,
+    /// Computed-goto label name in `dispatch*.inc.c` (may alias another opcode, e.g. `L_sub`).
+    pub c_label: &'static str,
+    pub byte_len: u8,
+    pub operands: &'static [OperandSpec],
+    pub flags: OpcodeFlags,
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn spec(
+    op: Opcode,
+    byte: u8,
+    name: &'static str,
+    c_const: &'static str,
+    c_label: &'static str,
+    byte_len: u8,
+    operands: &'static [OperandSpec],
+    flags: OpcodeFlags,
+) -> OpcodeSpec {
+    OpcodeSpec { op, byte, name, c_const, c_label, byte_len, operands, flags }
+}
+
+const F_NONE: OpcodeFlags = OpcodeFlags::NONE;
+const F_TERM: OpcodeFlags = OpcodeFlags::NONE.terminator();
+const F_GC: OpcodeFlags = OpcodeFlags::NONE.may_gc();
+const F_THROW_GC: OpcodeFlags = OpcodeFlags::NONE.may_throw().may_gc();
+const F_FUEL: OpcodeFlags = OpcodeFlags::NONE.fuel();
+const F_TERM_FUEL: OpcodeFlags = OpcodeFlags::NONE.terminator().fuel();
+const F_FUEL_THROW_GC: OpcodeFlags = OpcodeFlags::NONE.fuel().may_throw().may_gc();
+
+const BINOP_OPS: &[OperandSpec] = &[
+    opnd("dst", OperandKind::RegDst, 1),
+    opnd("a", OperandKind::RegSrc, 2),
+    opnd("b", OperandKind::RegSrc, 3),
+];
+const UNOP_OPS: &[OperandSpec] = &[
+    opnd("dst", OperandKind::RegDst, 1),
+    opnd("src", OperandKind::RegSrc, 2),
+];
+const DST_ONLY_OPS: &[OperandSpec] = &[opnd("dst", OperandKind::RegDst, 1)];
+const IMM8_BINOP_OPS: &[OperandSpec] = &[
+    opnd("dst", OperandKind::RegDst, 1),
+    opnd("src", OperandKind::RegSrc, 2),
+    opnd("imm", OperandKind::I8, 3),
+];
+const JCOND1_OPS: &[OperandSpec] = &[
+    opnd("cond", OperandKind::RegSrc, 1),
+    opnd("rel", OperandKind::Rel16, 2),
+];
+const JCOND2_OPS: &[OperandSpec] = &[
+    opnd("a", OperandKind::RegSrc, 1),
+    opnd("b", OperandKind::RegSrc, 2),
+    opnd("rel", OperandKind::Rel16, 3),
+];
+const CALL_WIN_OPS: &[OperandSpec] = &[
+    opnd("dst", OperandKind::RegDst, 1),
+    opnd("base", OperandKind::CallBase, 2),
+    opnd("argc", OperandKind::U8, 3),
+];
+
+/// Authoritative table of all 87 valid `.ibc` opcodes.
+pub const OPCODE_SPECS: &[OpcodeSpec] = &[
+    // Returns & moves (0x00..0x0D)
+    spec(Opcode::Ret, 0x00, "Ret", "RET", "L_ret", 2, &[opnd("val", OperandKind::RegSrc, 1)], F_TERM),
+    spec(Opcode::RetUndef, 0x01, "RetUndef", "RET_UNDEF", "L_ret_undef", 1, &[], F_TERM),
+    spec(Opcode::Mov, 0x02, "Mov", "MOV", "L_mov", 3, UNOP_OPS, F_NONE),
+    spec(Opcode::LoadUndef, 0x03, "LoadUndef", "LOAD_UNDEF", "L_load_undef", 2, DST_ONLY_OPS, F_NONE),
+    spec(Opcode::LoadNull, 0x04, "LoadNull", "LOAD_NULL", "L_load_null", 2, DST_ONLY_OPS, F_NONE),
+    spec(Opcode::LoadTrue, 0x05, "LoadTrue", "LOAD_TRUE", "L_load_true", 2, DST_ONLY_OPS, F_NONE),
+    spec(Opcode::LoadFalse, 0x06, "LoadFalse", "LOAD_FALSE", "L_load_false", 2, DST_ONLY_OPS, F_NONE),
+    spec(Opcode::LoadZero, 0x07, "LoadZero", "LOAD_ZERO", "L_load_zero", 2, DST_ONLY_OPS, F_NONE),
+    spec(Opcode::LoadI8, 0x08, "LoadI8", "LOAD_I8", "L_load_i8", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("imm", OperandKind::I8, 2)], F_NONE),
+    spec(Opcode::LoadI32, 0x09, "LoadI32", "LOAD_I32", "L_load_i32", 6, &[opnd("dst", OperandKind::RegDst, 1), opnd("imm", OperandKind::I32, 2)], F_NONE),
+    spec(Opcode::LoadConstF64, 0x0A, "LoadConstF64", "LOAD_CONST_F64", "L_load_const_f64", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("idx", OperandKind::ConstU16, 2)], F_NONE),
+    spec(Opcode::LoadStr, 0x0B, "LoadStr", "LOAD_STR", "L_load_str", 6, &[opnd("dst", OperandKind::RegDst, 1), opnd("sid", OperandKind::StrU32, 2)], F_GC),
+    spec(Opcode::LoadGlobal, 0x0C, "LoadGlobal", "LOAD_GLOBAL", "L_load_global", 2, DST_ONLY_OPS, F_NONE),
+    spec(Opcode::LoadThis, 0x0D, "LoadThis", "LOAD_THIS", "L_load_this", 2, DST_ONLY_OPS, F_NONE),
+    // Arithmetic & unary (0x10..0x24)
+    spec(Opcode::Add, 0x10, "Add", "ADD", "L_add", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::AddN, 0x11, "AddN", "ADD_N", "L_add_n", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::Sub, 0x12, "Sub", "SUB", "L_sub", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::SubN, 0x13, "SubN", "SUB_N", "L_sub", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::Mul, 0x14, "Mul", "MUL", "L_mul", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::MulN, 0x15, "MulN", "MUL_N", "L_mul", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::Div, 0x16, "Div", "DIV", "L_div", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::DivN, 0x17, "DivN", "DIV_N", "L_div", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::Mod, 0x18, "Mod", "MOD", "L_mod", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::Neg, 0x19, "Neg", "NEG", "L_neg", 3, UNOP_OPS, F_THROW_GC),
+    spec(Opcode::BitAnd, 0x1A, "BitAnd", "BIT_AND", "L_bit_and", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::BitOr, 0x1B, "BitOr", "BIT_OR", "L_bit_or", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::BitXor, 0x1C, "BitXor", "BIT_XOR", "L_bit_xor", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::BitNot, 0x1D, "BitNot", "BIT_NOT", "L_bit_not", 3, UNOP_OPS, F_THROW_GC),
+    spec(Opcode::Shl, 0x1E, "Shl", "SHL", "L_shl", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::Shr, 0x1F, "Shr", "SHR", "L_shr", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::UShr, 0x20, "UShr", "USHR", "L_ushr", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::Not, 0x21, "Not", "NOT", "L_not_op", 3, UNOP_OPS, F_NONE),
+    spec(Opcode::TypeOf, 0x22, "TypeOf", "TYPEOF", "L_typeof_op", 3, UNOP_OPS, F_NONE),
+    spec(Opcode::AddI8N, 0x23, "AddI8N", "ADD_I8_N", "L_add_i8_n", 4, IMM8_BINOP_OPS, F_THROW_GC),
+    spec(Opcode::BitAndI8N, 0x24, "BitAndI8N", "BIT_AND_I8_N", "L_bit_and_i8_n", 4, IMM8_BINOP_OPS, F_THROW_GC),
+    // Comparisons (0x28..0x2F)
+    spec(Opcode::Eq, 0x28, "Eq", "EQ", "L_eq", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::Neq, 0x29, "Neq", "NEQ", "L_neq", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::StrictEq, 0x2A, "StrictEq", "STRICT_EQ", "L_strict_eq", 4, BINOP_OPS, F_NONE),
+    spec(Opcode::StrictNeq, 0x2B, "StrictNeq", "STRICT_NEQ", "L_strict_neq", 4, BINOP_OPS, F_NONE),
+    spec(Opcode::Lt, 0x2C, "Lt", "LT", "L_lt", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::Le, 0x2D, "Le", "LE", "L_le", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::Gt, 0x2E, "Gt", "GT", "L_gt", 4, BINOP_OPS, F_THROW_GC),
+    spec(Opcode::Ge, 0x2F, "Ge", "GE", "L_ge", 4, BINOP_OPS, F_THROW_GC),
+    // Control flow (0x30..0x39)
+    spec(Opcode::Jmp, 0x30, "Jmp", "JMP", "L_jmp", 3, &[opnd("rel", OperandKind::Rel16, 1)], F_TERM_FUEL),
+    spec(Opcode::Jmp32, 0x31, "Jmp32", "JMP32", "L_jmp32", 5, &[opnd("rel", OperandKind::Rel32, 1)], F_TERM_FUEL),
+    spec(Opcode::JTrue, 0x32, "JTrue", "JTRUE", "L_jtrue", 4, JCOND1_OPS, F_FUEL),
+    spec(Opcode::JFalse, 0x33, "JFalse", "JFALSE", "L_jfalse", 4, JCOND1_OPS, F_FUEL),
+    spec(Opcode::JLess, 0x34, "JLess", "JLESS", "L_jless", 5, JCOND2_OPS, F_FUEL_THROW_GC),
+    spec(Opcode::JLessN, 0x35, "JLessN", "JLESS_N", "L_jless", 5, JCOND2_OPS, F_FUEL_THROW_GC),
+    spec(Opcode::JLeN, 0x36, "JLeN", "JLE_N", "L_jle_n", 5, JCOND2_OPS, F_FUEL_THROW_GC),
+    spec(Opcode::JStrictEq, 0x37, "JStrictEq", "JSTRICT_EQ", "L_jstrict_eq", 5, JCOND2_OPS, F_FUEL),
+    spec(Opcode::JStrictNeq, 0x38, "JStrictNeq", "JSTRICT_NEQ", "L_jstrict_neq", 5, JCOND2_OPS, F_FUEL),
+    spec(Opcode::IncAndJLessN, 0x39, "IncAndJLessN", "INC_AND_JLESS_N", "L_inc_and_jless_n", 5, &[opnd("ra", OperandKind::RegInOut, 1), opnd("rb", OperandKind::RegSrc, 2), opnd("rel", OperandKind::Rel16, 3)], F_FUEL_THROW_GC),
+    // Objects, shapes, arrays & PICs (0x40..0x4F)
+    spec(Opcode::NewObject, 0x40, "NewObject", "NEW_OBJECT", "L_new_object", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("cap", OperandKind::U8, 2)], F_GC),
+    spec(Opcode::NewObjectWithBuffer, 0x41, "NewObjectWithBuffer", "NEW_OBJECT_WITH_BUFFER", "L_new_object_buf", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("tid", OperandKind::ObjTmplU16, 2)], F_GC),
+    spec(Opcode::GetById, 0x42, "GetById", "GET_BY_ID", "L_get_by_id", 6, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2), opnd("atom", OperandKind::AtomU16, 3), opnd("ic", OperandKind::IcU8, 5)], F_THROW_GC),
+    spec(Opcode::PutById, 0x43, "PutById", "PUT_BY_ID", "L_put_by_id", 6, &[opnd("obj", OperandKind::RegSrc, 1), opnd("val", OperandKind::RegSrc, 2), opnd("atom", OperandKind::AtomU16, 3), opnd("ic", OperandKind::IcU8, 5)], F_THROW_GC),
+    spec(Opcode::GetGlobalById, 0x44, "GetGlobalById", "GET_GLOBAL_BY_ID", "L_get_global_by_id", 5, &[opnd("dst", OperandKind::RegDst, 1), opnd("atom", OperandKind::AtomU16, 2), opnd("ic", OperandKind::IcU8, 4)], F_THROW_GC),
+    spec(Opcode::PutGlobalById, 0x45, "PutGlobalById", "PUT_GLOBAL_BY_ID", "L_put_global_by_id", 5, &[opnd("val", OperandKind::RegSrc, 1), opnd("atom", OperandKind::AtomU16, 2), opnd("ic", OperandKind::IcU8, 4)], F_THROW_GC),
+    spec(Opcode::GetByVal, 0x46, "GetByVal", "GET_BY_VAL", "L_get_by_val", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2), opnd("key", OperandKind::RegSrc, 3)], F_THROW_GC),
+    spec(Opcode::PutByVal, 0x47, "PutByVal", "PUT_BY_VAL", "L_put_by_val", 4, &[opnd("obj", OperandKind::RegSrc, 1), opnd("key", OperandKind::RegSrc, 2), opnd("val", OperandKind::RegSrc, 3)], F_THROW_GC),
+    spec(Opcode::NewArray, 0x48, "NewArray", "NEW_ARRAY", "L_new_array", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("cap", OperandKind::U16, 2)], F_GC),
+    spec(Opcode::NewArrayWithBuffer, 0x49, "NewArrayWithBuffer", "NEW_ARRAY_WITH_BUFFER", "L_new_array_buf", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("tid", OperandKind::ArrTmplU16, 2)], F_GC),
+    spec(Opcode::ArrayPush, 0x4A, "ArrayPush", "ARRAY_PUSH", "L_array_push", 3, &[opnd("arr", OperandKind::RegSrc, 1), opnd("val", OperandKind::RegSrc, 2)], F_THROW_GC),
+    spec(Opcode::GetLength, 0x4B, "GetLength", "GET_LENGTH", "L_get_length", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2)], F_THROW_GC),
+    spec(Opcode::PutOwnBySlot, 0x4C, "PutOwnBySlot", "PUT_OWN_BY_SLOT", "L_put_own_slot", 4, &[opnd("obj", OperandKind::RegSrc, 1), opnd("slot", OperandKind::U8, 2), opnd("val", OperandKind::RegSrc, 3)], F_GC),
+    spec(Opcode::NewObjectWithProto, 0x4D, "NewObjectWithProto", "NEW_OBJECT_WITH_PROTO", "L_new_object_proto", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("proto", OperandKind::RegSrc, 2), opnd("cap", OperandKind::U8, 3)], F_THROW_GC),
+    spec(Opcode::DeleteById, 0x4E, "DeleteById", "DELETE_BY_ID", "L_delete_by_id", 5, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2), opnd("atom", OperandKind::AtomU16, 3)], F_THROW_GC),
+    spec(Opcode::DeleteByVal, 0x4F, "DeleteByVal", "DELETE_BY_VAL", "L_delete_by_val", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2), opnd("key", OperandKind::RegSrc, 3)], F_THROW_GC),
+    // Closures, cells, calls (0x50..0x5E)
+    spec(Opcode::NewClosure, 0x50, "NewClosure", "NEW_CLOSURE", "L_new_closure", 5, &[opnd("dst", OperandKind::RegDst, 1), opnd("fn_id", OperandKind::FuncU16, 2), opnd("nuv", OperandKind::U8, 4)], F_GC),
+    spec(Opcode::SetClosureUpval, 0x51, "SetClosureUpval", "SET_CLOSURE_UPVAL", "L_set_closure_upval", 4, &[opnd("cl", OperandKind::RegClosure, 1), opnd("idx", OperandKind::U8, 2), opnd("val", OperandKind::RegSrc, 3)], F_GC),
+    spec(Opcode::GetUpval, 0x52, "GetUpval", "GET_UPVAL", "L_get_upval", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("idx", OperandKind::UpvalU8, 2)], F_NONE),
+    spec(Opcode::NewCell, 0x53, "NewCell", "NEW_CELL", "L_new_cell", 3, UNOP_OPS, F_GC),
+    spec(Opcode::LoadCell, 0x54, "LoadCell", "LOAD_CELL", "L_load_cell", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("cell", OperandKind::RegCell, 2)], F_NONE),
+    spec(Opcode::StoreCell, 0x55, "StoreCell", "STORE_CELL", "L_store_cell", 3, &[opnd("cell", OperandKind::RegCell, 1), opnd("val", OperandKind::RegSrc, 2)], F_GC),
+    spec(Opcode::Call, 0x56, "Call", "CALL", "L_call", 4, CALL_WIN_OPS, F_FUEL_THROW_GC),
+    spec(Opcode::Construct, 0x57, "Construct", "CONSTRUCT", "L_construct", 4, CALL_WIN_OPS, F_FUEL_THROW_GC),
+    spec(Opcode::CallBuiltin, 0x58, "CallBuiltin", "CALL_BUILTIN", "L_call_builtin", 6, &[opnd("dst", OperandKind::RegDst, 1), opnd("bid", OperandKind::U16, 2), opnd("base", OperandKind::BuiltinBase, 4), opnd("argc", OperandKind::U8, 5)], F_FUEL_THROW_GC),
+    spec(Opcode::NewClosure1, 0x59, "NewClosure1", "NEW_CLOSURE1", "L_new_closure1", 5, &[opnd("dst", OperandKind::RegDst, 1), opnd("fn_id", OperandKind::FuncU16, 2), opnd("uv", OperandKind::RegSrc, 4)], F_GC),
+    spec(Opcode::Call0, 0x5A, "Call0", "CALL0", "L_call0", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("callee", OperandKind::RegSrc, 2)], F_FUEL_THROW_GC.call_width(0)),
+    spec(Opcode::Call1, 0x5B, "Call1", "CALL1", "L_call1", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("callee", OperandKind::RegSrc, 2), opnd("a0", OperandKind::RegSrc, 3)], F_FUEL_THROW_GC.call_width(1)),
+    spec(Opcode::Call2, 0x5C, "Call2", "CALL2", "L_call2", 5, &[opnd("dst", OperandKind::RegDst, 1), opnd("callee", OperandKind::RegSrc, 2), opnd("a0", OperandKind::RegSrc, 3), opnd("a1", OperandKind::RegSrc, 4)], F_FUEL_THROW_GC.call_width(2)),
+    spec(Opcode::Call3, 0x5D, "Call3", "CALL3", "L_call3", 6, &[opnd("dst", OperandKind::RegDst, 1), opnd("callee", OperandKind::RegSrc, 2), opnd("a0", OperandKind::RegSrc, 3), opnd("a1", OperandKind::RegSrc, 4), opnd("a2", OperandKind::RegSrc, 5)], F_FUEL_THROW_GC.call_width(3)),
+    spec(Opcode::CallProp0, 0x5E, "CallProp0", "CALL_PROP0", "L_call_prop0", 6, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2), opnd("atom", OperandKind::AtomU16, 3), opnd("ic", OperandKind::IcU8, 5)], F_FUEL_THROW_GC.call_width(0)),
+    // Exceptions & misc operators (0x60..0x62)
+    spec(Opcode::Throw, 0x60, "Throw", "THROW", "L_throw_op", 2, &[opnd("val", OperandKind::RegSrc, 1)], F_TERM.may_throw()),
+    spec(Opcode::InstanceOf, 0x61, "InstanceOf", "INSTANCE_OF", "L_instanceof_op", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("lhs", OperandKind::RegSrc, 2), opnd("rhs", OperandKind::RegSrc, 3)], F_THROW_GC),
+    spec(Opcode::In, 0x62, "In", "IN", "L_in_op", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("key", OperandKind::RegSrc, 2), opnd("obj", OperandKind::RegSrc, 3)], F_THROW_GC),
+];
+
+/// Exhaustive index mapping guaranteeing at compile time that every `Opcode`
+/// enum variant is registered in `OPCODE_SPECS`.
+const fn opcode_spec_index(op: Opcode) -> usize {
+    match op {
+        Opcode::Ret => 0,
+        Opcode::RetUndef => 1,
+        Opcode::Mov => 2,
+        Opcode::LoadUndef => 3,
+        Opcode::LoadNull => 4,
+        Opcode::LoadTrue => 5,
+        Opcode::LoadFalse => 6,
+        Opcode::LoadZero => 7,
+        Opcode::LoadI8 => 8,
+        Opcode::LoadI32 => 9,
+        Opcode::LoadConstF64 => 10,
+        Opcode::LoadStr => 11,
+        Opcode::LoadGlobal => 12,
+        Opcode::LoadThis => 13,
+        Opcode::Add => 14,
+        Opcode::AddN => 15,
+        Opcode::Sub => 16,
+        Opcode::SubN => 17,
+        Opcode::Mul => 18,
+        Opcode::MulN => 19,
+        Opcode::Div => 20,
+        Opcode::DivN => 21,
+        Opcode::Mod => 22,
+        Opcode::Neg => 23,
+        Opcode::BitAnd => 24,
+        Opcode::BitOr => 25,
+        Opcode::BitXor => 26,
+        Opcode::BitNot => 27,
+        Opcode::Shl => 28,
+        Opcode::Shr => 29,
+        Opcode::UShr => 30,
+        Opcode::Not => 31,
+        Opcode::TypeOf => 32,
+        Opcode::AddI8N => 33,
+        Opcode::BitAndI8N => 34,
+        Opcode::Eq => 35,
+        Opcode::Neq => 36,
+        Opcode::StrictEq => 37,
+        Opcode::StrictNeq => 38,
+        Opcode::Lt => 39,
+        Opcode::Le => 40,
+        Opcode::Gt => 41,
+        Opcode::Ge => 42,
+        Opcode::Jmp => 43,
+        Opcode::Jmp32 => 44,
+        Opcode::JTrue => 45,
+        Opcode::JFalse => 46,
+        Opcode::JLess => 47,
+        Opcode::JLessN => 48,
+        Opcode::JLeN => 49,
+        Opcode::JStrictEq => 50,
+        Opcode::JStrictNeq => 51,
+        Opcode::IncAndJLessN => 52,
+        Opcode::NewObject => 53,
+        Opcode::NewObjectWithBuffer => 54,
+        Opcode::GetById => 55,
+        Opcode::PutById => 56,
+        Opcode::GetGlobalById => 57,
+        Opcode::PutGlobalById => 58,
+        Opcode::GetByVal => 59,
+        Opcode::PutByVal => 60,
+        Opcode::NewArray => 61,
+        Opcode::NewArrayWithBuffer => 62,
+        Opcode::ArrayPush => 63,
+        Opcode::GetLength => 64,
+        Opcode::PutOwnBySlot => 65,
+        Opcode::NewObjectWithProto => 66,
+        Opcode::DeleteById => 67,
+        Opcode::DeleteByVal => 68,
+        Opcode::NewClosure => 69,
+        Opcode::SetClosureUpval => 70,
+        Opcode::GetUpval => 71,
+        Opcode::NewCell => 72,
+        Opcode::LoadCell => 73,
+        Opcode::StoreCell => 74,
+        Opcode::Call => 75,
+        Opcode::Construct => 76,
+        Opcode::CallBuiltin => 77,
+        Opcode::NewClosure1 => 78,
+        Opcode::Call0 => 79,
+        Opcode::Call1 => 80,
+        Opcode::Call2 => 81,
+        Opcode::Call3 => 82,
+        Opcode::CallProp0 => 83,
+        Opcode::Throw => 84,
+        Opcode::InstanceOf => 85,
+        Opcode::In => 86,
+    }
+}
+
+const fn build_by_byte() -> [Option<&'static OpcodeSpec>; 256] {
+    let mut table: [Option<&'static OpcodeSpec>; 256] = [None; 256];
+    let mut i = 0;
+    while i < OPCODE_SPECS.len() {
+        let s = &OPCODE_SPECS[i];
+        assert!(s.byte == s.op as u8, "OpcodeSpec byte != Opcode discriminant");
+        assert!(opcode_spec_index(s.op) == i, "OpcodeSpec index mismatch");
+        assert!(table[s.byte as usize].is_none(), "Duplicate opcode byte");
+        let mut off = 1u8;
+        let mut j = 0;
+        while j < s.operands.len() {
+            let o = &s.operands[j];
+            assert!(o.byte_offset == off, "Operand byte_offset not contiguous");
+            off += o.kind.byte_width();
+            j += 1;
+        }
+        assert!(off == s.byte_len, "OpcodeSpec byte_len != 1 + sum(operand widths)");
+        table[s.byte as usize] = Some(s);
+        i += 1;
+    }
+    assert!(OPCODE_SPECS.len() == 87, "Update OPCODE_SPECS count when adding/removing opcodes");
+    table
+}
+
+const BY_BYTE: [Option<&'static OpcodeSpec>; 256] = build_by_byte();
+
+/// Precomputed register-operand byte offsets (reads and optional write) for O(1) liveness.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct RegOffsets {
+    reads: [usize; 4],
+    read_len: usize,
+    write: Option<usize>,
+}
+
+const fn build_reg_offsets() -> [RegOffsets; 256] {
+    let empty = RegOffsets { reads: [0; 4], read_len: 0, write: None };
+    let mut table = [empty; 256];
+    let mut i = 0;
+    while i < OPCODE_SPECS.len() {
+        let s = &OPCODE_SPECS[i];
+        let mut reads = [0usize; 4];
+        let mut read_len = 0usize;
+        let mut write = None;
+        let mut j = 0;
+        while j < s.operands.len() {
+            let o = &s.operands[j];
+            let pos = o.byte_offset as usize;
+            if o.kind.is_reg_read() {
+                assert!(read_len < 4, "More than 4 read registers in opcode");
+                reads[read_len] = pos;
+                read_len += 1;
+            }
+            if o.kind.is_reg_write() {
+                assert!(write.is_none(), "More than 1 write register in opcode");
+                write = Some(pos);
+            }
+            j += 1;
+        }
+        table[s.byte as usize] = RegOffsets { reads, read_len, write };
+        i += 1;
+    }
+    table
+}
+
+static REG_OFFSETS: [RegOffsets; 256] = build_reg_offsets();
+
+/// Look up an `OpcodeSpec` by its wire opcode byte.
+#[inline]
+pub const fn spec_for_byte(b: u8) -> Option<&'static OpcodeSpec> {
+    BY_BYTE[b as usize]
+}
+
+/// Look up the `OpcodeSpec` for a known `Opcode` in O(1).
+#[inline]
+pub const fn spec_for_op(op: Opcode) -> &'static OpcodeSpec {
+    &OPCODE_SPECS[opcode_spec_index(op)]
+}
+
+/// Return `(read_byte_offsets, write_byte_offset)` for register operands of `op`,
+/// derived directly from `OPCODE_SPECS`.
+///
+/// Note: for `Call`/`Construct` and `CallBuiltin`, the caller still accounts for the
+/// contiguous register window (`base..base+2+argc` or `base..base+argc`).
+#[inline]
+pub fn reg_offsets(op: Opcode) -> (&'static [usize], Option<usize>) {
+    let entry = &REG_OFFSETS[op as usize];
+    (&entry.reads[..entry.read_len], entry.write)
+}

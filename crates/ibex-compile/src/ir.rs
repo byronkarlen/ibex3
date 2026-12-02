@@ -238,6 +238,13 @@ impl Ir {
                             unsafe_move = true;
                             break;
                         }
+                        if Opcode::from_u8(b[0]) == Some(Opcode::CallBuiltin)
+                            && (b[4] as usize..b[4] as usize + b[5] as usize)
+                                .contains(&(dst as usize))
+                        {
+                            unsafe_move = true;
+                            break;
+                        }
                         let (reads, write) = operands(b);
                         if reads.iter().any(|&p| b[p] == dst) {
                             if crossed_edge {
@@ -436,6 +443,12 @@ impl Ir {
                             {
                                 next.insert(register as u8);
                             }
+                        } else if Opcode::from_u8(bytes[0]) == Some(Opcode::CallBuiltin) {
+                            for register in
+                                bytes[4] as usize..bytes[4] as usize + bytes[5] as usize
+                            {
+                                next.insert(register as u8);
+                            }
                         }
                     }
                     _ => {}
@@ -473,30 +486,120 @@ impl Registers {
     }
 }
 
-/// Byte positions of reads and the optional write. Immediates are never registers.
+/// Byte positions of register reads and the optional register write, derived
+/// directly from [`ibex_bc::spec::OPCODE_SPECS`] with zero catch-all fallback.
+///
+/// @ref LLP 0005.002#step-1--const-rust-isa-descriptor-table--unified-decodeencode-in-cratesibex-bc — spec-derived liveness operands
 pub(crate) fn operands(b: &[u8]) -> (&'static [usize], Option<usize>) {
-    use Opcode::*;
-    match Opcode::from_u8(b[0]).unwrap() {
-        RetUndef => (&[], None),
-        Ret | Throw | PutGlobalById => (&[1], None),
-        PutById | ArrayPush | StoreCell => (&[1, 2], None),
-        PutOwnBySlot | SetClosureUpval => (&[1, 3], None),
-        PutByVal => (&[1, 2, 3], None),
-        Call | Construct => {
-            // Return byte positions for explicit operands only. Call window membership
-            // is checked separately below by treating its slots as reads in forwarding.
-            (&[2], Some(1))
+    let op = Opcode::from_u8(b[0]).expect("valid opcode byte in IR");
+    ibex_bc::spec::reg_offsets(op)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CompileOptions, compile_source};
+    use ibex_bc::spec::{OPCODE_SPECS, OperandKind};
+    use ibex_bc::verify_module_header;
+
+    #[test]
+    fn ir_operands_covers_every_opcode_without_catchall() {
+        for spec in OPCODE_SPECS {
+            let mut buf = vec![0u8; spec.byte_len as usize];
+            buf[0] = spec.byte;
+            let (reads, write) = operands(&buf);
+            let expected_reads: Vec<usize> = spec
+                .operands
+                .iter()
+                .filter(|o| o.kind.is_reg_read())
+                .map(|o| o.byte_offset as usize)
+                .collect();
+            let expected_write = spec
+                .operands
+                .iter()
+                .find(|o| o.kind.is_reg_write())
+                .map(|o| o.byte_offset as usize);
+            assert_eq!(reads, expected_reads.as_slice(), "{}", spec.name);
+            assert_eq!(write, expected_write, "{}", spec.name);
         }
-        NewClosure1 => (&[4], Some(1)),
-        Call0 | CallProp0 => (&[2], Some(1)),
-        Call1 => (&[2, 3], Some(1)),
-        Call2 => (&[2, 3, 4], Some(1)),
-        Call3 => (&[2, 3, 4, 5], Some(1)),
-        Mov | Neg | BitNot | Not | TypeOf | GetLength | NewCell | LoadCell | AddI8N | BitAndI8N
-        | GetById | DeleteById | NewObjectWithProto => (&[2], Some(1)),
-        Add | AddN | Sub | SubN | Mul | MulN | Div | DivN | Mod | BitAnd | BitOr | BitXor | Shl
-        | Shr | UShr | Eq | Neq | StrictEq | StrictNeq | Lt | Le | Gt | Ge | GetByVal
-        | DeleteByVal | InstanceOf | In => (&[2, 3], Some(1)),
-        _ => (&[], Some(1)),
+        // Non-writing control-flow ops must never default to `Some(1)`.
+        assert_eq!(operands(&[Opcode::Jmp as u8, 0, 0]), (&[] as &[usize], None));
+        assert_eq!(operands(&[Opcode::JTrue as u8, 0, 0, 0]), (&[1][..], None));
+        assert_eq!(
+            operands(&[Opcode::JLess as u8, 0, 0, 0, 0]),
+            (&[1, 2][..], None)
+        );
+    }
+
+    #[test]
+    fn canonical_benchmarks_isa_headroom_telemetry() {
+        let output = std::process::Command::new("node")
+            .args([
+                "--input-type=module",
+                "-e",
+                "import {allWorkloads} from './bench/workloads.mjs';for(const w of allWorkloads()){process.stdout.write(w.id+' '+Buffer.byteLength(w.src)+'\\n');process.stdout.write(w.src);}",
+            ])
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut remaining = output.stdout.as_slice();
+        let mut max_strings = 0u32;
+        let mut max_atoms = 0u16;
+        let mut max_consts = 0u32;
+        let mut max_regs = 0u16;
+        let mut workloads = 0usize;
+
+        while !remaining.is_empty() {
+            let newline = remaining.iter().position(|&b| b == b'\n').unwrap();
+            let header = std::str::from_utf8(&remaining[..newline]).unwrap();
+            let (id, len_str) = header.split_once(' ').unwrap();
+            let length = len_str.parse::<usize>().unwrap();
+            let source =
+                std::str::from_utf8(&remaining[newline + 1..newline + 1 + length]).unwrap();
+            let bytes = compile_source(
+                source,
+                &CompileOptions {
+                    filename: format!("{id}.js"),
+                    is_typescript: false,
+                },
+            )
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+            let module = verify_module_header(&bytes).unwrap();
+            max_strings = max_strings.max(module.header.num_strings);
+            max_consts = max_consts.max(module.header.num_consts);
+            for fn_id in 0..module.header.num_functions {
+                let meta = module.function_meta(fn_id).unwrap();
+                max_regs = max_regs.max(meta.num_regs);
+                let code = module.function_code(&meta).unwrap();
+                let mut pc = 0usize;
+                while pc < code.len() {
+                    let op = Opcode::from_u8(code[pc]).unwrap();
+                    let spec = op.spec();
+                    let ins = &code[pc..pc + spec.byte_len as usize];
+                    for opnd in spec.operands {
+                        if opnd.kind == OperandKind::AtomU16 {
+                            let off = opnd.byte_offset as usize;
+                            let atom = u16::from_le_bytes([ins[off], ins[off + 1]]);
+                            max_atoms = max_atoms.max(atom.saturating_add(1));
+                        }
+                    }
+                    pc += spec.byte_len as usize;
+                }
+            }
+            workloads += 1;
+            remaining = &remaining[newline + 1 + length..];
+        }
+
+        println!(
+            "ISA headroom telemetry ({workloads} canonical workloads): max_strings={max_strings}, max_atom_id+1={max_atoms}, max_consts={max_consts}, max_regs_per_fn={max_regs}"
+        );
+        assert!(workloads >= 21);
+        assert!(max_regs <= 256);
+        assert!(max_consts <= u16::MAX as u32);
     }
 }

@@ -2,17 +2,21 @@
 //!
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — .ibc wire format and lazy per-function verification
 
+pub mod decode;
 pub mod disasm;
 pub mod format;
 pub mod opcode;
+pub mod spec;
 pub mod verify;
 
+pub use decode::{DecodeError, DecodedInst, DecodedOp, decode_all, decode_inst};
 pub use disasm::disassemble_module;
 pub use format::{
     Emitter, ExceptionHandler, FuncBuild, FunctionMeta, IBC_FLAG_HAS_DEBUG, IbcHeader,
     LINE_ENTRY_SIZE, LineEntry, LiteralConst, ModuleBuilder, ModuleView, StringEntry, fnv1a_str,
 };
 pub use opcode::Opcode;
+pub use spec::{OPCODE_SPECS, OpcodeFlags, OpcodeSpec, OperandKind, OperandSpec};
 pub use verify::{VerifyError, verify_function, verify_module_header};
 
 #[cfg(test)]
@@ -150,5 +154,61 @@ mod tests {
         // Truncating the debug section must be rejected by Stage 1 verifier.
         let truncated = &bytes[..bytes.len() - 4];
         assert_eq!(verify_module_header(truncated).err().unwrap().kind, "debug.bounds");
+    }
+
+    #[test]
+    fn opcode_specs_decode_and_reg_offsets_are_consistent() {
+        let mut seen = [false; 256];
+        for spec in OPCODE_SPECS {
+            assert!(!seen[spec.byte as usize], "duplicate byte 0x{:02x}", spec.byte);
+            seen[spec.byte as usize] = true;
+            assert_eq!(Opcode::from_u8(spec.byte), Some(spec.op));
+            assert_eq!(spec.op.byte_len(), spec.byte_len as usize);
+            assert_eq!(spec.op.name(), spec.name);
+            assert_eq!(spec.op.is_terminator(), spec.flags.terminator);
+
+            // Verify reg_offsets agrees with spec.operands.
+            let (reads, write) = spec::reg_offsets(spec.op);
+            let expected_reads: Vec<usize> = spec
+                .operands
+                .iter()
+                .filter(|o| o.kind.is_reg_read())
+                .map(|o| o.byte_offset as usize)
+                .collect();
+            let expected_write: Option<usize> = spec
+                .operands
+                .iter()
+                .find(|o| o.kind.is_reg_write())
+                .map(|o| o.byte_offset as usize);
+            assert_eq!(reads, expected_reads.as_slice(), "read regs for {}", spec.name);
+            assert_eq!(write, expected_write, "write reg for {}", spec.name);
+
+            // Decode synthetic instruction & check truncated decode error.
+            let mut buf = vec![0u8; spec.byte_len as usize];
+            buf[0] = spec.byte;
+            for (idx, b) in buf.iter_mut().enumerate().skip(1) {
+                *b = (idx as u8) * 3;
+            }
+            let inst = decode_inst(&buf, 0).expect("decode synthetic inst");
+            assert_eq!(inst.opcode, spec.op);
+            assert_eq!(inst.len, spec.byte_len as usize);
+            if spec.byte_len > 1 {
+                assert_eq!(
+                    decode_inst(&buf[..spec.byte_len as usize - 1], 0),
+                    Err(DecodeError::Truncated { pc: 0, op: spec.op })
+                );
+            }
+        }
+
+        // All other bytes must return None.
+        for b in 0u8..=255u8 {
+            if !seen[b as usize] {
+                assert_eq!(Opcode::from_u8(b), None);
+                assert_eq!(
+                    decode_inst(&[b], 0),
+                    Err(DecodeError::UnknownOpcode { pc: 0, byte: b })
+                );
+            }
+        }
     }
 }

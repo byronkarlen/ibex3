@@ -4,9 +4,12 @@
 //!
 //! @ref LLP 0002#1-core-principle-verify-what-justifies-unsafe-and-security-not-the-entire-js-library — Target 6 differential oracle
 
+use ibex_bc::spec::{OPCODE_SPECS, OpcodeSpec, OperandKind};
 use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
 use ibex_value::Value;
 use ibex_vm::{Vm, VmConfig};
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -409,6 +412,746 @@ fn lean_and_rust_verifiers_agree_on_entire_production_opcode_inventory() {
         assert_eq!(
             lean_ok, expect,
             "Lean verifier mismatch on opcode byte 0x{b:02x} (got `{lean_out}`)"
+        );
+    }
+}
+
+/// Static lockstep check: verifies that every `OP_LABEL(...)`, aliased `case OP_...:`
+/// in portable-switch mode, and every `NEXT_AT(ip + ...)` / `NUM_BINOP` / `NUM_UNOP` /
+/// `TRY_CALL_CLOSURE` instruction-length advance in `dispatch.c` and `dispatch_*.inc.c`
+/// matches `ibex_bc::spec::OPCODE_SPECS`.
+///
+/// @ref LLP 0005.002#step-2--build-time-c-header-generation-cratesibex-vmbuildrs---out_diribex_isa_genh — dispatch length check
+#[test]
+fn dispatch_c_handlers_match_opcode_specs_lengths_and_labels() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dispatch_c = fs::read_to_string(manifest_dir.join("src/dispatch.c")).unwrap();
+    assert!(
+        dispatch_c.contains("#include \"ibex_isa_gen.h\""),
+        "dispatch.c must include generated ibex_isa_gen.h"
+    );
+    assert!(
+        dispatch_c.contains("IBEX_DISPATCH_TABLE_INIT"),
+        "dispatch.c must use generated IBEX_DISPATCH_TABLE_INIT"
+    );
+    // Verify macro helper lengths in dispatch.c.
+    assert!(
+        dispatch_c.contains("#define NUM_BINOP(") && dispatch_c.contains("NEXT_AT(ip + 4);"),
+        "NUM_BINOP must advance by 4 bytes"
+    );
+    assert!(
+        dispatch_c.contains("#define NUM_UNOP(") && dispatch_c.contains("NEXT_AT(ip + 3);"),
+        "NUM_UNOP must advance by 3 bytes"
+    );
+
+    let mut combined = String::new();
+    for slice in [
+        "src/dispatch_arith.inc.c",
+        "src/dispatch_obj.inc.c",
+        "src/dispatch_call.inc.c",
+    ] {
+        let src = fs::read_to_string(manifest_dir.join(slice)).unwrap();
+        combined.push_str(&src);
+        combined.push('\n');
+    }
+
+    let by_const: HashMap<&str, &OpcodeSpec> =
+        OPCODE_SPECS.iter().map(|s| (s.c_const, s)).collect();
+    let mut len_by_macro: HashMap<String, u8> = HashMap::new();
+    for spec in OPCODE_SPECS {
+        len_by_macro.insert(format!("OP_LEN_{}", spec.c_const), spec.byte_len);
+    }
+
+    // Parse all `OP_LABEL(OP_<CONST>, <suffix>)` handlers and slice their bodies.
+    let mut handler_starts: Vec<(usize, String, String)> = Vec::new();
+    let mut search_from = 0;
+    while let Some(pos) = combined[search_from..].find("OP_LABEL(") {
+        let abs = search_from + pos;
+        let rest = &combined[abs + "OP_LABEL(".len()..];
+        let close = rest.find(')').expect("closing paren on OP_LABEL");
+        let args: Vec<&str> = rest[..close].split(',').map(|s| s.trim()).collect();
+        assert_eq!(args.len(), 2, "OP_LABEL expects 2 args, got {:?}", args);
+        handler_starts.push((abs, args[0].to_string(), args[1].to_string()));
+        search_from = abs + "OP_LABEL(".len() + close + 1;
+    }
+
+    let mut seen_labels: HashSet<String> = HashSet::new();
+    for i in 0..handler_starts.len() {
+        let (start, op_macro, label_suffix) = &handler_starts[i];
+        let end = handler_starts
+            .get(i + 1)
+            .map(|(p, _, _)| *p)
+            .unwrap_or(combined.len());
+        let body = &combined[*start..end];
+
+        let op_const = op_macro
+            .strip_prefix("OP_")
+            .unwrap_or_else(|| panic!("OP_LABEL first arg must start with OP_, got {op_macro}"));
+        let spec = by_const
+            .get(op_const)
+            .unwrap_or_else(|| panic!("unknown OP_{op_const} in OP_LABEL"));
+        let full_label = format!("L_{label_suffix}");
+        assert_eq!(
+            full_label, spec.c_label,
+            "OP_LABEL label mismatch for {}",
+            spec.name
+        );
+        seen_labels.insert(full_label);
+
+        // Verify every `NEXT_AT(ip + ...)` in this handler matches `spec.byte_len`.
+        let mut cursor = 0;
+        while let Some(p) = body[cursor..].find("NEXT_AT(") {
+            let arg_start = cursor + p + "NEXT_AT(".len();
+            let arg_end = body[arg_start..].find(')').unwrap() + arg_start;
+            let expr = body[arg_start..arg_end].trim();
+            if let Some(rhs) = expr.strip_prefix("ip +") {
+                let rhs = rhs.trim();
+                if rhs != "rel" {
+                    let actual_len = if let Some(&l) = len_by_macro.get(rhs) {
+                        assert_eq!(
+                            rhs,
+                            format!("OP_LEN_{}", spec.c_const),
+                            "handler {} used wrong length macro {rhs}",
+                            spec.name
+                        );
+                        l
+                    } else {
+                        rhs.trim_end_matches('u')
+                            .parse::<u8>()
+                            .unwrap_or_else(|_| panic!("unparseable NEXT_AT(ip + {rhs}) in {}", spec.name))
+                    };
+                    assert_eq!(
+                        actual_len, spec.byte_len,
+                        "NEXT_AT length mismatch in handler {}: got {actual_len}, expected {}",
+                        spec.name, spec.byte_len
+                    );
+                }
+            }
+            cursor = arg_end + 1;
+        }
+
+        if body.contains("NUM_BINOP(") {
+            assert_eq!(
+                spec.byte_len, 4,
+                "NUM_BINOP handler {} must have byte_len == 4",
+                spec.name
+            );
+        }
+        if body.contains("NUM_UNOP(") {
+            assert_eq!(
+                spec.byte_len, 3,
+                "NUM_UNOP handler {} must have byte_len == 3",
+                spec.name
+            );
+        }
+        let expected_len_macro = format!("OP_LEN_{}", spec.c_const);
+        // Verify every `OP_LEN_*` identifier token in this handler body matches this opcode's macro
+        // (covers `NEXT_AT(ip + OP_LEN_*)`, `TRY_CALL_CLOSURE(...)`, and `slow_ret_ip = ip + OP_LEN_*`).
+        let mut tok_pos = 0usize;
+        while let Some(rel) = body[tok_pos..].find("OP_LEN_") {
+            let start = tok_pos + rel;
+            let end = body[start..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map_or(body.len(), |off| start + off);
+            let token = &body[start..end];
+            assert_eq!(
+                token, expected_len_macro,
+                "handler {} referenced mismatched length macro `{token}` (expected `{expected_len_macro}`)",
+                spec.name
+            );
+            tok_pos = end;
+        }
+        if body.contains("TRY_CALL_CLOSURE(") {
+            assert!(
+                body.contains(&format!("ip + {expected_len_macro},"))
+                    || body.contains(&format!("ip + {expected_len_macro})")),
+                "TRY_CALL_CLOSURE in {} must pass exact `ip + {expected_len_macro}`",
+                spec.name
+            );
+        }
+    }
+
+    // Verify every spec's c_label exists, and aliased opcodes have portable-switch `case OP_<NAME>:`.
+    let mut primary_for_label: HashMap<&str, &OpcodeSpec> = HashMap::new();
+    for spec in OPCODE_SPECS {
+        assert!(
+            seen_labels.contains(spec.c_label),
+            "c_label `{}` for {} missing from dispatch*.inc.c",
+            spec.c_label,
+            spec.name
+        );
+        if let Some(primary) = primary_for_label.get(spec.c_label) {
+            assert_eq!(
+                spec.byte_len, primary.byte_len,
+                "aliased opcode {} must match byte_len of {}",
+                spec.name, primary.name
+            );
+            let switch_case = format!("case OP_{}:", spec.c_const);
+            assert!(
+                combined.contains(&switch_case),
+                "aliased opcode {} sharing {} must have `{switch_case}` for portable switch",
+                spec.name,
+                spec.c_label
+            );
+        } else {
+            primary_for_label.insert(spec.c_label, spec);
+        }
+    }
+}
+
+/// Generated boundary-vector differential test against the independently handwritten
+/// Lean 4 verifier (`formal/IbexFormal/Verifier.lean`), closing the all-zero blind spot.
+///
+/// For EVERY opcode in `OPCODE_SPECS` and EVERY operand slot (register, call/builtin window,
+/// jump target, const/string/atom/template/func/IC/upvalue index), tests both maximum-valid
+/// and out-of-bounds (`+1`) boundary values plus instruction truncation.
+///
+/// @ref LLP 0005.002#step-3--generated-boundary-vectors-against-the-independent-lean-4-oracle — boundary differential vectors
+#[test]
+fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
+    let oracle = oracle_path();
+    assert!(
+        oracle.exists(),
+        "Lean 4 oracle binary missing at {} (run `cd formal && lake build`)",
+        oracle.display()
+    );
+
+    const NUM_REGS: u16 = 10;
+    const NUM_CONSTS: u16 = 5;
+    const NUM_STRINGS: u16 = 7;
+    const NUM_OBJ_TMPLS: u16 = 4;
+    const NUM_ARR_TMPLS: u16 = 3;
+    const NUM_HELPER_FUNCS: u16 = 5; // fn#0..fn#4 (0 upvals); fn#5 is test target (total 6 funcs)
+    const NUM_ICS: u16 = 9;
+    const NUM_UPVALS: u16 = 4;
+
+    // Build a valid instruction sequence for `spec`, applying `(byte_offset, bytes)` overrides
+    // to the target instruction and emitting any required typed-heap preamble when operands
+    // are in bounds for `NUM_REGS`.
+    let build_stream = |spec: &OpcodeSpec, overrides: &[(usize, Vec<u8>)]| -> Vec<u8> {
+        let len = spec.byte_len as usize;
+        let mut ins = vec![0u8; len];
+        ins[0] = spec.byte;
+
+        // Baseline valid values for non-zero requirements:
+        // - NewClosure allocates 1 upval slot so SetClosureUpval/valid targets work
+        // - Typed-heap source operands default to r1 (populated by preamble below)
+        // - Rel16 / Rel32 default to jumping cleanly to trailing RetUndef (`rel = len`)
+        if spec.op == Opcode::NewClosure {
+            ins[4] = 1;
+        }
+        for opnd in spec.operands {
+            let off = opnd.byte_offset as usize;
+            match opnd.kind {
+                OperandKind::RegCell | OperandKind::RegClosure => {
+                    ins[off] = 1;
+                }
+                OperandKind::Rel16 => {
+                    let rel = (len as i16).to_le_bytes();
+                    ins[off] = rel[0];
+                    ins[off + 1] = rel[1];
+                }
+                OperandKind::Rel32 => {
+                    let rel = (len as i32).to_le_bytes();
+                    ins[off..off + 4].copy_from_slice(&rel);
+                }
+                _ => {}
+            }
+        }
+        if spec.op == Opcode::PutOwnBySlot {
+            ins[1] = 1;
+        }
+        for (off, bytes) in overrides {
+            ins[*off..*off + bytes.len()].copy_from_slice(bytes);
+        }
+
+        let mut code = Vec::new();
+        // Pre-populate statically typed heap registers when the target register is in-bounds
+        // so Rust's Pass-4 type analysis accepts valid boundary vectors.
+        match spec.op {
+            Opcode::LoadCell => {
+                let cell_r = ins[2];
+                if (cell_r as u16) < NUM_REGS {
+                    code.extend_from_slice(&[Opcode::NewCell as u8, cell_r, 0]);
+                }
+            }
+            Opcode::StoreCell => {
+                let cell_r = ins[1];
+                if (cell_r as u16) < NUM_REGS {
+                    let val_src = if ins[2] == cell_r { 0 } else { ins[2] };
+                    let init_r = if (val_src as u16) < NUM_REGS && val_src != cell_r {
+                        val_src
+                    } else {
+                        0
+                    };
+                    code.extend_from_slice(&[Opcode::NewCell as u8, cell_r, init_r]);
+                }
+            }
+            Opcode::PutOwnBySlot => {
+                let obj_r = ins[1];
+                if (obj_r as u16) < NUM_REGS {
+                    code.extend_from_slice(&[Opcode::NewObject as u8, obj_r, 2]);
+                }
+            }
+            Opcode::SetClosureUpval => {
+                let cl_r = ins[1];
+                if (cl_r as u16) < NUM_REGS {
+                    code.extend_from_slice(&[Opcode::NewClosure as u8, cl_r, 0, 0, 1]);
+                }
+            }
+            _ => {}
+        }
+        code.extend_from_slice(&ins);
+        if !spec.flags.terminator || matches!(spec.op, Opcode::Jmp | Opcode::Jmp32) {
+            code.push(Opcode::RetUndef as u8);
+        }
+        code
+    };
+
+    // Rust verifier harness with distinct non-trivial table sizes.
+    let rust_verify = |code: Vec<u8>| -> Result<(), String> {
+        let mut mb = ModuleBuilder::new();
+        let mut s_ids = Vec::new();
+        for i in 0..NUM_STRINGS {
+            s_ids.push(mb.intern_string(&format!("s{i}")));
+        }
+        for i in 0..NUM_CONSTS {
+            let _ = mb.add_const_f64(i as f64 + 0.5);
+        }
+        for _ in 0..NUM_OBJ_TMPLS {
+            let _ = mb.add_obj_template(vec![]);
+        }
+        for _ in 0..NUM_ARR_TMPLS {
+            let _ = mb.add_arr_template(vec![]);
+        }
+        for i in 0..NUM_HELPER_FUNCS {
+            let _ = mb.add_function(FuncBuild {
+                name_str: s_ids[(i as usize) % s_ids.len()],
+                num_regs: 1,
+                num_params: 0,
+                num_ics: 0,
+                num_upvalues: 0,
+                flags: 0,
+                code: vec![Opcode::RetUndef as u8],
+                handlers: vec![],
+            });
+        }
+        let target_fn = mb.add_function(FuncBuild {
+            name_str: s_ids[0],
+            num_regs: NUM_REGS,
+            num_params: 0,
+            num_ics: NUM_ICS,
+            num_upvalues: NUM_UPVALS,
+            flags: 0,
+            code,
+            handlers: vec![],
+        });
+        mb.set_entry(0);
+        let bytes = mb.finish();
+        let view = ibex_bc::verify_module_header(&bytes).unwrap();
+        ibex_bc::verify_function(&view, target_fn as u32).map_err(|e| e.kind.to_string())
+    };
+
+    struct LeanCase {
+        desc: String,
+        code: Vec<u8>,
+        expect_rust_ok: bool,
+        expect_lean_ok: bool,
+        expect_rust_err_kind: Option<&'static str>,
+    }
+
+    let mut cases: Vec<LeanCase> = Vec::new();
+
+    for spec in OPCODE_SPECS {
+        let max_reg = (NUM_REGS - 1) as u8;
+        let oob_reg = NUM_REGS as u8;
+
+        for opnd in spec.operands {
+            let off = opnd.byte_offset as usize;
+            match opnd.kind {
+                OperandKind::RegDst
+                | OperandKind::RegSrc
+                | OperandKind::RegInOut
+                | OperandKind::RegCell
+                | OperandKind::RegClosure => {
+                    // For StoreCell(cell, val): ensure val != cell when testing cell=max_reg or val=max_reg
+                    // (val cannot be a Cell, and cell must be a Cell!).
+                    let mut max_overrides = vec![(off, vec![max_reg])];
+                    if spec.op == Opcode::StoreCell && off == 2 {
+                        // cell defaults to r1, val = max_reg (r9) -> distinct, valid!
+                    } else if spec.op == Opcode::LoadCell && off == 1 {
+                        // dst = r9, cell = r1 -> valid!
+                    } else if spec.op == Opcode::PutOwnBySlot && off == 3 {
+                        // obj = r1, val = r9 -> valid!
+                    } else if spec.op == Opcode::SetClosureUpval && off == 3 {
+                        // cl = r1, val = r9 -> valid!
+                    }
+                    // For NewClosure1(dst, fn_id, uv) or StoreCell(cell, val), no collision occurs because default other regs are 0/1 != 9.
+                    cases.push(LeanCase {
+                        desc: format!("{}.{}_reg_max", spec.name, opnd.name),
+                        code: build_stream(spec, &max_overrides),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    max_overrides[0].1 = vec![oob_reg];
+                    cases.push(LeanCase {
+                        desc: format!("{}.{}_reg_oob", spec.name, opnd.name),
+                        code: build_stream(spec, &max_overrides),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.reg"),
+                    });
+                }
+                OperandKind::CallBase => {
+                    // Window: base + 2 + argc <= NUM_REGS (10)
+                    cases.push(LeanCase {
+                        desc: format!("{}.window_argc0_max", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_REGS - 2) as u8, 0])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.window_argc0_oob", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_REGS - 1) as u8, 0])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.call_window"),
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.window_argc3_max", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_REGS - 5) as u8, 3])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.window_argc3_oob", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_REGS - 5) as u8, 4])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.call_window"),
+                    });
+                }
+                OperandKind::BuiltinBase => {
+                    // Window: base + argc <= NUM_REGS (10)
+                    cases.push(LeanCase {
+                        desc: format!("{}.window_argc0_max", spec.name),
+                        code: build_stream(spec, &[(off, vec![NUM_REGS as u8, 0])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.window_argc0_oob", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_REGS + 1) as u8, 0])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.builtin_window"),
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.window_argc3_max", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_REGS - 3) as u8, 3])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.window_argc3_oob", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_REGS - 3) as u8, 4])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.builtin_window"),
+                    });
+                }
+                OperandKind::Rel16 => {
+                    let len = spec.byte_len as i16;
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel16_valid", spec.name),
+                        code: build_stream(spec, &[(off, len.to_le_bytes().to_vec())]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel16_mid_inst", spec.name),
+                        code: build_stream(spec, &[(off, 1i16.to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.jump_target"),
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel16_past_end", spec.name),
+                        code: build_stream(spec, &[(off, (len + 1).to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.jump_target"),
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel16_negative", spec.name),
+                        code: build_stream(spec, &[(off, (-1i16).to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.jump_target"),
+                    });
+                }
+                OperandKind::Rel32 => {
+                    let len = spec.byte_len as i32;
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel32_valid", spec.name),
+                        code: build_stream(spec, &[(off, len.to_le_bytes().to_vec())]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel32_mid_inst", spec.name),
+                        code: build_stream(spec, &[(off, 1i32.to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.jump_target"),
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel32_past_end", spec.name),
+                        code: build_stream(spec, &[(off, (len + 1).to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.jump_target"),
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel32_negative", spec.name),
+                        code: build_stream(spec, &[(off, (-1i32).to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.jump_target"),
+                    });
+                }
+                OperandKind::ConstU16 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.const_max", spec.name),
+                        code: build_stream(spec, &[(off, (NUM_CONSTS - 1).to_le_bytes().to_vec())]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.const_oob", spec.name),
+                        code: build_stream(spec, &[(off, NUM_CONSTS.to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true, // Lean verifyStream checks stream/regs/jumps only
+                        expect_rust_err_kind: Some("inst.const"),
+                    });
+                }
+                OperandKind::StrU32 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.str_max", spec.name),
+                        code: build_stream(
+                            spec,
+                            &[(off, ((NUM_STRINGS - 1) as u32).to_le_bytes().to_vec())],
+                        ),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.str_oob", spec.name),
+                        code: build_stream(spec, &[(off, (NUM_STRINGS as u32).to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.str"),
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.str_high_u32_oob", spec.name),
+                        code: build_stream(spec, &[(off, 0x0001_0000u32.to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.str"),
+                    });
+                }
+                OperandKind::AtomU16 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.atom_max", spec.name),
+                        code: build_stream(spec, &[(off, (NUM_STRINGS - 1).to_le_bytes().to_vec())]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.atom_oob", spec.name),
+                        code: build_stream(spec, &[(off, NUM_STRINGS.to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.atom"),
+                    });
+                }
+                OperandKind::ObjTmplU16 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.obj_tmpl_max", spec.name),
+                        code: build_stream(
+                            spec,
+                            &[(off, (NUM_OBJ_TMPLS - 1).to_le_bytes().to_vec())],
+                        ),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.obj_tmpl_oob", spec.name),
+                        code: build_stream(spec, &[(off, NUM_OBJ_TMPLS.to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.obj_tmpl"),
+                    });
+                }
+                OperandKind::ArrTmplU16 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.arr_tmpl_max", spec.name),
+                        code: build_stream(
+                            spec,
+                            &[(off, (NUM_ARR_TMPLS - 1).to_le_bytes().to_vec())],
+                        ),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.arr_tmpl_oob", spec.name),
+                        code: build_stream(spec, &[(off, NUM_ARR_TMPLS.to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.arr_tmpl"),
+                    });
+                }
+                OperandKind::FuncU16 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.fn_max_helper", spec.name),
+                        code: build_stream(
+                            spec,
+                            &[(off, (NUM_HELPER_FUNCS - 1).to_le_bytes().to_vec())],
+                        ),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.fn_oob", spec.name),
+                        code: build_stream(
+                            spec,
+                            &[(off, (NUM_HELPER_FUNCS + 1).to_le_bytes().to_vec())],
+                        ),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.fn"),
+                    });
+                }
+                OperandKind::IcU8 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.ic_max", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_ICS - 1) as u8])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.ic_oob", spec.name),
+                        code: build_stream(spec, &[(off, vec![NUM_ICS as u8])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.ic"),
+                    });
+                }
+                OperandKind::UpvalU8 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.upval_max", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_UPVALS - 1) as u8])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.upval_oob", spec.name),
+                        code: build_stream(spec, &[(off, vec![NUM_UPVALS as u8])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.upval"),
+                    });
+                }
+                OperandKind::U8 | OperandKind::I8 | OperandKind::U16 | OperandKind::I32 => {}
+            }
+        }
+
+        // Truncated instruction check for every multi-byte opcode!
+        if spec.byte_len > 1 {
+            let mut trunc = vec![0u8; spec.byte_len as usize - 1];
+            trunc[0] = spec.byte;
+            cases.push(LeanCase {
+                desc: format!("{}.truncated", spec.name),
+                code: trunc,
+                expect_rust_ok: false,
+                expect_lean_ok: false,
+                expect_rust_err_kind: Some("inst.truncated"),
+            });
+        }
+    }
+
+    assert!(
+        cases.len() > 400,
+        "expected comprehensive boundary vector suite (>400 vectors), got {}",
+        cases.len()
+    );
+
+    // Batch every boundary vector through the independent Lean 4 oracle in one invocation!
+    let mut stdin_payload = String::new();
+    for c in &cases {
+        stdin_payload.push_str(&format!(
+            "--verify-only {} {}\n",
+            NUM_REGS,
+            hex_encode(&c.code)
+        ));
+    }
+    let mut child = Command::new(&oracle)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn Lean 4 ibex-isa-oracle");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lean_lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|s| s.trim().to_string())
+        .collect();
+    assert_eq!(lean_lines.len(), cases.len());
+
+    for (c, lean_out) in cases.into_iter().zip(lean_lines) {
+        let rust_res = rust_verify(c.code);
+        let lean_ok = lean_out == "OK verified";
+        assert_eq!(
+            rust_res.is_ok(),
+            c.expect_rust_ok,
+            "Rust verifier boundary mismatch on {}: got {:?}",
+            c.desc,
+            rust_res
+        );
+        if let Some(expected_kind) = c.expect_rust_err_kind {
+            assert_eq!(
+                rust_res.as_ref().err().map(String::as_str),
+                Some(expected_kind),
+                "Rust verifier error kind mismatch on {}",
+                c.desc
+            );
+        }
+        assert_eq!(
+            lean_ok, c.expect_lean_ok,
+            "Lean 4 verifier boundary mismatch on {} (got `{lean_out}`)",
+            c.desc
         );
     }
 }

@@ -10,6 +10,7 @@ use crate::format::{
     LINE_ENTRY_SIZE, ModuleView, rd_u16, rd_u32,
 };
 use crate::opcode::Opcode;
+use crate::spec::OperandKind;
 use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -230,7 +231,8 @@ fn verify_function_structure(
                 format!("fn {func_id} pc {pc}: unknown opcode 0x{:02x}", code[pc]),
             )
         })?;
-        let len = op.byte_len();
+        let spec = op.spec();
+        let len = spec.byte_len as usize;
         if pc + len > code.len() {
             return Err(VerifyError::new(
                 "inst.truncated",
@@ -238,248 +240,114 @@ fn verify_function_structure(
             ));
         }
         let ins = &code[pc..pc + len];
-        match op {
-            Opcode::RetUndef => {}
-            Opcode::Ret
-            | Opcode::LoadUndef
-            | Opcode::LoadNull
-            | Opcode::LoadTrue
-            | Opcode::LoadFalse
-            | Opcode::LoadZero
-            | Opcode::LoadGlobal
-            | Opcode::LoadThis
-            | Opcode::Throw => chk_reg(ins[1], pc)?,
-
-            Opcode::Mov
-            | Opcode::Neg
-            | Opcode::BitNot
-            | Opcode::Not
-            | Opcode::TypeOf
-            | Opcode::ArrayPush
-            | Opcode::GetLength
-            | Opcode::NewCell
-            | Opcode::LoadCell
-            | Opcode::StoreCell => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-            }
-            Opcode::LoadI8 | Opcode::NewObject => chk_reg(ins[1], pc)?,
-            Opcode::LoadI32 => chk_reg(ins[1], pc)?,
-            Opcode::LoadConstF64 => {
-                chk_reg(ins[1], pc)?;
-                let idx = rd_u16(ins, 2) as u32;
-                if idx >= module.header.num_consts {
-                    return Err(VerifyError::new("inst.const", "f64 const out of bounds"));
+        // @ref LLP 0005.002#step-1--const-rust-isa-descriptor-table--unified-decodeencode-in-cratesibex-bc — spec-driven Pass 1 bounds checks
+        for operand in spec.operands {
+            let off = operand.byte_offset as usize;
+            match operand.kind {
+                OperandKind::RegDst
+                | OperandKind::RegSrc
+                | OperandKind::RegInOut
+                | OperandKind::RegCell
+                | OperandKind::RegClosure => {
+                    chk_reg(ins[off], pc)?;
                 }
-            }
-            Opcode::LoadStr => {
-                chk_reg(ins[1], pc)?;
-                let id = rd_u32(ins, 2);
-                if id >= module.header.num_strings {
-                    return Err(VerifyError::new("inst.str", "string id out of bounds"));
+                OperandKind::CallBase => {
+                    let base = ins[off] as usize;
+                    let argc = ins[off + 1] as usize;
+                    // Call window uses base (callee), base+1 (this), base+2..base+2+argc (args)
+                    if base + 2 + argc > nr {
+                        return Err(VerifyError::new(
+                            "inst.call_window",
+                            format!("fn {func_id} pc {pc}: call window overflows num_regs {nr}"),
+                        ));
+                    }
                 }
-            }
-            Opcode::Add
-            | Opcode::AddN
-            | Opcode::Sub
-            | Opcode::SubN
-            | Opcode::Mul
-            | Opcode::MulN
-            | Opcode::Div
-            | Opcode::DivN
-            | Opcode::Mod
-            | Opcode::BitAnd
-            | Opcode::BitOr
-            | Opcode::BitXor
-            | Opcode::Shl
-            | Opcode::Shr
-            | Opcode::UShr
-            | Opcode::Eq
-            | Opcode::Neq
-            | Opcode::StrictEq
-            | Opcode::StrictNeq
-            | Opcode::Lt
-            | Opcode::Le
-            | Opcode::Gt
-            | Opcode::Ge
-            | Opcode::GetByVal
-            | Opcode::PutByVal
-            | Opcode::DeleteByVal
-            | Opcode::InstanceOf
-            | Opcode::In => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-                chk_reg(ins[3], pc)?;
-            }
-            Opcode::AddI8N | Opcode::BitAndI8N => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-            }
-            Opcode::Jmp => {
-                let rel = i16::from_le_bytes([ins[1], ins[2]]) as isize;
-                jumps.push((pc, rel));
-            }
-            Opcode::Jmp32 => {
-                let rel = i32::from_le_bytes([ins[1], ins[2], ins[3], ins[4]]) as isize;
-                jumps.push((pc, rel));
-            }
-            Opcode::JTrue | Opcode::JFalse => {
-                chk_reg(ins[1], pc)?;
-                let rel = i16::from_le_bytes([ins[2], ins[3]]) as isize;
-                jumps.push((pc, rel));
-            }
-            Opcode::JLess
-            | Opcode::JLessN
-            | Opcode::JLeN
-            | Opcode::JStrictEq
-            | Opcode::JStrictNeq
-            | Opcode::IncAndJLessN => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-                let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
-                jumps.push((pc, rel));
-            }
-            Opcode::NewObjectWithBuffer => {
-                chk_reg(ins[1], pc)?;
-                if (rd_u16(ins, 2) as u32) >= module.header.num_obj_tmpls {
-                    return Err(VerifyError::new("inst.obj_tmpl", "obj template out of bounds"));
+                OperandKind::BuiltinBase => {
+                    let base = ins[off] as usize;
+                    let argc = ins[off + 1] as usize;
+                    if base + argc > nr {
+                        return Err(VerifyError::new(
+                            "inst.builtin_window",
+                            "builtin args overflow",
+                        ));
+                    }
                 }
-            }
-            Opcode::NewArray => chk_reg(ins[1], pc)?,
-            Opcode::NewArrayWithBuffer => {
-                chk_reg(ins[1], pc)?;
-                if (rd_u16(ins, 2) as u32) >= module.header.num_arr_tmpls {
-                    return Err(VerifyError::new("inst.arr_tmpl", "arr template out of bounds"));
+                OperandKind::ConstU16 => {
+                    if (rd_u16(ins, off) as u32) >= module.header.num_consts {
+                        return Err(VerifyError::new("inst.const", "f64 const out of bounds"));
+                    }
                 }
-            }
-            Opcode::GetById | Opcode::PutById => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-                if (rd_u16(ins, 3) as u32) >= module.header.num_strings {
-                    return Err(VerifyError::new("inst.atom", "property atom out of bounds"));
+                OperandKind::StrU32 => {
+                    if rd_u32(ins, off) >= module.header.num_strings {
+                        return Err(VerifyError::new("inst.str", "string id out of bounds"));
+                    }
                 }
-                if (ins[5] as u16) >= meta.num_ics {
-                    return Err(VerifyError::new("inst.ic", "IC slot out of bounds"));
+                OperandKind::AtomU16 => {
+                    if (rd_u16(ins, off) as u32) >= module.header.num_strings {
+                        return Err(VerifyError::new("inst.atom", "property atom out of bounds"));
+                    }
                 }
-            }
-            Opcode::GetGlobalById | Opcode::PutGlobalById => {
-                chk_reg(ins[1], pc)?;
-                if (rd_u16(ins, 2) as u32) >= module.header.num_strings {
-                    return Err(VerifyError::new("inst.atom", "global atom out of bounds"));
+                OperandKind::ObjTmplU16 => {
+                    if (rd_u16(ins, off) as u32) >= module.header.num_obj_tmpls {
+                        return Err(VerifyError::new(
+                            "inst.obj_tmpl",
+                            "obj template out of bounds",
+                        ));
+                    }
                 }
-                if (ins[4] as u16) >= meta.num_ics {
-                    return Err(VerifyError::new("inst.ic", "global IC slot out of bounds"));
+                OperandKind::ArrTmplU16 => {
+                    if (rd_u16(ins, off) as u32) >= module.header.num_arr_tmpls {
+                        return Err(VerifyError::new(
+                            "inst.arr_tmpl",
+                            "arr template out of bounds",
+                        ));
+                    }
                 }
-            }
-            Opcode::PutOwnBySlot => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[3], pc)?;
-            }
-            Opcode::NewObjectWithProto => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-            }
-            Opcode::DeleteById => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-                if (rd_u16(ins, 3) as u32) >= module.header.num_strings {
-                    return Err(VerifyError::new("inst.atom", "delete atom out of bounds"));
+                OperandKind::FuncU16 => {
+                    let target_fn = rd_u16(ins, off) as u32;
+                    let target_meta = module.function_meta(target_fn).ok_or_else(|| {
+                        VerifyError::new("inst.fn", "closure function id out of bounds")
+                    })?;
+                    match op {
+                        Opcode::NewClosure if (ins[off + 2] as u16) < target_meta.num_upvalues => {
+                            return Err(VerifyError::new(
+                                "inst.upval",
+                                "NewClosure allocates fewer upvalues than target requires",
+                            ));
+                        }
+                        Opcode::NewClosure1 if target_meta.num_upvalues > 1 => {
+                            return Err(VerifyError::new(
+                                "inst.upval",
+                                "NewClosure1 target requires more than 1 upvalue",
+                            ));
+                        }
+                        _ => {}
+                    }
+                    if target_meta.num_upvalues > 0 {
+                        closure_targets.push(target_fn);
+                    }
                 }
-            }
-            Opcode::NewClosure => {
-                chk_reg(ins[1], pc)?;
-                let target_fn = rd_u16(ins, 2) as u32;
-                let target_meta = module.function_meta(target_fn).ok_or_else(|| {
-                    VerifyError::new("inst.fn", "closure function id out of bounds")
-                })?;
-                if (ins[4] as u16) < target_meta.num_upvalues {
-                    return Err(VerifyError::new(
-                        "inst.upval",
-                        "NewClosure allocates fewer upvalues than target requires",
-                    ));
+                OperandKind::IcU8 => {
+                    if (ins[off] as u16) >= meta.num_ics {
+                        return Err(VerifyError::new("inst.ic", "IC slot out of bounds"));
+                    }
                 }
-                if target_meta.num_upvalues > 0 {
-                    closure_targets.push(target_fn);
+                OperandKind::UpvalU8 => {
+                    if (ins[off] as u16) >= meta.num_upvalues {
+                        return Err(VerifyError::new("inst.upval", "upvalue index out of bounds"));
+                    }
                 }
-            }
-            Opcode::NewClosure1 => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[4], pc)?;
-                let target_fn = rd_u16(ins, 2) as u32;
-                let target_meta = module.function_meta(target_fn).ok_or_else(|| {
-                    VerifyError::new("inst.fn", "closure function id out of bounds")
-                })?;
-                if target_meta.num_upvalues > 1 {
-                    return Err(VerifyError::new(
-                        "inst.upval",
-                        "NewClosure1 target requires more than 1 upvalue",
-                    ));
+                OperandKind::Rel16 => {
+                    let rel = i16::from_le_bytes([ins[off], ins[off + 1]]) as isize;
+                    jumps.push((pc, rel));
                 }
-                if target_meta.num_upvalues > 0 {
-                    closure_targets.push(target_fn);
+                OperandKind::Rel32 => {
+                    let rel =
+                        i32::from_le_bytes([ins[off], ins[off + 1], ins[off + 2], ins[off + 3]])
+                            as isize;
+                    jumps.push((pc, rel));
                 }
-            }
-            Opcode::SetClosureUpval => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[3], pc)?;
-            }
-            Opcode::GetUpval => {
-                chk_reg(ins[1], pc)?;
-                if (ins[2] as u16) >= meta.num_upvalues {
-                    return Err(VerifyError::new("inst.upval", "upvalue index out of bounds"));
-                }
-            }
-            Opcode::Call | Opcode::Construct => {
-                chk_reg(ins[1], pc)?;
-                let base = ins[2] as usize;
-                let argc = ins[3] as usize;
-                // Call window uses base (callee), base+1 (this), base+2..base+2+argc (args)
-                if base + 2 + argc > nr {
-                    return Err(VerifyError::new(
-                        "inst.call_window",
-                        format!("fn {func_id} pc {pc}: call window overflows num_regs {nr}"),
-                    ));
-                }
-            }
-            Opcode::Call0 => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-            }
-            Opcode::Call1 => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-                chk_reg(ins[3], pc)?;
-            }
-            Opcode::Call2 => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-                chk_reg(ins[3], pc)?;
-                chk_reg(ins[4], pc)?;
-            }
-            Opcode::Call3 => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-                chk_reg(ins[3], pc)?;
-                chk_reg(ins[4], pc)?;
-                chk_reg(ins[5], pc)?;
-            }
-            Opcode::CallProp0 => {
-                chk_reg(ins[1], pc)?;
-                chk_reg(ins[2], pc)?;
-                if (rd_u16(ins, 3) as u32) >= module.header.num_strings {
-                    return Err(VerifyError::new("inst.atom", "property atom out of bounds"));
-                }
-                if (ins[5] as u16) >= meta.num_ics {
-                    return Err(VerifyError::new("inst.ic", "IC slot out of bounds"));
-                }
-            }
-            Opcode::CallBuiltin => {
-                chk_reg(ins[1], pc)?;
-                let base = ins[4] as usize;
-                let argc = ins[5] as usize;
-                if base + argc > nr {
-                    return Err(VerifyError::new("inst.builtin_window", "builtin args overflow"));
-                }
+                OperandKind::U8 | OperandKind::I8 | OperandKind::U16 | OperandKind::I32 => {}
             }
         }
         last_op = op;
@@ -487,10 +355,7 @@ fn verify_function_structure(
     }
 
     // Check function ends in a terminating instruction so dispatch cannot fall off end.
-    if !matches!(
-        last_op,
-        Opcode::Ret | Opcode::RetUndef | Opcode::Throw | Opcode::Jmp | Opcode::Jmp32
-    ) {
+    if !last_op.is_terminator() {
         return Err(VerifyError::new(
             "func.fallthrough",
             format!("fn {func_id} falls off end without terminator"),

@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use ibex_bc::{LiteralConst, ModuleView, Opcode, verify_module_header};
+use ibex_bc::{DecodedOp, LiteralConst, ModuleView, decode_inst, verify_module_header};
 
 #[derive(Clone, Debug)]
 enum Value {
@@ -400,91 +400,133 @@ impl<'a> Oracle<'a> {
                 "oracle exhausted fuel in function {function}"
             );
             self.fuel -= 1;
-            let op = Opcode::from_u8(code[pc]).unwrap();
-            let ins = &code[pc..pc + op.byte_len()];
-            let u16_at = |at| u16::from_le_bytes([ins[at], ins[at + 1]]);
-            let u32_at = |at| u32::from_le_bytes([ins[at], ins[at + 1], ins[at + 2], ins[at + 3]]);
-            let mut next = pc + op.byte_len();
-            use Opcode::*;
+            let inst = decode_inst(code, pc).unwrap();
+            let mut next = pc + inst.len;
+            use DecodedOp::*;
             let operation: Result<Option<Value>, Value> = (|| {
-                let r = |index: usize| regs[ins[index] as usize].clone();
-                let assign = match op {
-                    Ret => return Ok(Some(r(1))),
+                let r = |reg: u8| regs[reg as usize].clone();
+                let assign: Option<(u8, Value)> = match inst.op {
+                    Ret(reg) => return Ok(Some(r(reg))),
                     RetUndef => return Ok(Some(Value::Undefined)),
-                    Throw => return Err(r(1)),
-                    Mov => Some(r(2)),
-                    LoadUndef => Some(Value::Undefined),
-                    LoadNull => Some(Value::Null),
-                    LoadTrue => Some(Value::Bool(true)),
-                    LoadFalse => Some(Value::Bool(false)),
-                    LoadZero => Some(Value::Number(0.0)),
-                    LoadI8 => Some(Value::Number(ins[2] as i8 as f64)),
-                    LoadI32 => Some(Value::Number(u32_at(2) as i32 as f64)),
-                    LoadConstF64 => Some(Value::Number(self.module.const_f64(u16_at(2)).unwrap())),
-                    LoadStr => Some(Value::String(self.string(u32_at(2)))),
-                    LoadThis => Some(this.clone()),
-                    LoadGlobal => Some(self.globals.clone()),
-                    GetGlobalById => Some(Self::get(&self.globals, &self.string(u16_at(2) as u32))),
-                    PutGlobalById => {
-                        Self::put(&self.globals, &self.string(u16_at(2) as u32), r(1));
+                    Throw(reg) => return Err(r(reg)),
+                    Mov { dst, src } => Some((dst, r(src))),
+                    LoadUndef(dst) => Some((dst, Value::Undefined)),
+                    LoadNull(dst) => Some((dst, Value::Null)),
+                    LoadTrue(dst) => Some((dst, Value::Bool(true))),
+                    LoadFalse(dst) => Some((dst, Value::Bool(false))),
+                    LoadZero(dst) => Some((dst, Value::Number(0.0))),
+                    LoadI8 { dst, imm } => Some((dst, Value::Number(imm as f64))),
+                    LoadI32 { dst, imm } => Some((dst, Value::Number(imm as f64))),
+                    LoadConstF64 { dst, idx } => {
+                        Some((dst, Value::Number(self.module.const_f64(idx).unwrap())))
+                    }
+                    LoadStr { dst, sid } => Some((dst, Value::String(self.string(sid)))),
+                    LoadThis(dst) => Some((dst, this.clone())),
+                    LoadGlobal(dst) => Some((dst, self.globals.clone())),
+                    GetGlobalById { dst, atom, .. } => {
+                        Some((dst, Self::get(&self.globals, &self.string(atom as u32))))
+                    }
+                    PutGlobalById { val, atom, .. } => {
+                        Self::put(&self.globals, &self.string(atom as u32), r(val));
                         None
                     }
-                    Neg => Some(Value::Number(-r(2).number())),
-                    BitNot => Some(Value::Number((!(r(2).number() as i32)) as f64)),
-                    Not => Some(Value::Bool(!r(2).truthy())),
-                    TypeOf => Some(Value::String(
-                        match r(2) {
-                            Value::Undefined => "undefined",
-                            Value::Number(_) => "number",
-                            Value::Bool(_) => "boolean",
-                            Value::String(_) => "string",
-                            Value::Closure(_) | Value::Native(_) => "function",
-                            _ => "object",
-                        }
-                        .into(),
-                    )),
-                    AddI8N | BitAndI8N => {
-                        assert!(
-                            matches!(r(2), Value::Number(_)),
-                            "invalid numeric specialization {op:?}"
-                        );
-                        Some(Value::Number(if op == AddI8N {
-                            r(2).number() + ins[3] as i8 as f64
-                        } else {
-                            ((r(2).number() as i32) & ins[3] as i8 as i32) as f64
-                        }))
+                    Neg { dst, src } => Some((dst, Value::Number(-r(src).number()))),
+                    BitNot { dst, src } => {
+                        Some((dst, Value::Number((!(r(src).number() as i32)) as f64)))
                     }
-                    Add | AddN | Sub | SubN | Mul | MulN | Div | DivN | Mod | BitAnd | BitOr
-                    | BitXor | Shl | Shr | UShr | Eq | Neq | StrictEq | StrictNeq | Lt | Le
-                    | Gt | Ge | In | InstanceOf => {
-                        let (a, b) = (r(2), r(3));
+                    Not { dst, src } => Some((dst, Value::Bool(!r(src).truthy()))),
+                    TypeOf { dst, src } => Some((
+                        dst,
+                        Value::String(
+                            match r(src) {
+                                Value::Undefined => "undefined",
+                                Value::Number(_) => "number",
+                                Value::Bool(_) => "boolean",
+                                Value::String(_) => "string",
+                                Value::Closure(_) | Value::Native(_) => "function",
+                                _ => "object",
+                            }
+                            .into(),
+                        ),
+                    )),
+                    AddI8N { dst, src, imm } => {
+                        let v = r(src);
+                        assert!(
+                            matches!(v, Value::Number(_)),
+                            "invalid numeric specialization {:?}",
+                            inst.opcode
+                        );
+                        Some((dst, Value::Number(v.number() + imm as f64)))
+                    }
+                    BitAndI8N { dst, src, imm } => {
+                        let v = r(src);
+                        assert!(
+                            matches!(v, Value::Number(_)),
+                            "invalid numeric specialization {:?}",
+                            inst.opcode
+                        );
+                        Some((dst, Value::Number(((v.number() as i32) & imm as i32) as f64)))
+                    }
+                    Add { dst, a, b }
+                    | AddN { dst, a, b }
+                    | Sub { dst, a, b }
+                    | SubN { dst, a, b }
+                    | Mul { dst, a, b }
+                    | MulN { dst, a, b }
+                    | Div { dst, a, b }
+                    | DivN { dst, a, b }
+                    | Mod { dst, a, b }
+                    | BitAnd { dst, a, b }
+                    | BitOr { dst, a, b }
+                    | BitXor { dst, a, b }
+                    | Shl { dst, a, b }
+                    | Shr { dst, a, b }
+                    | UShr { dst, a, b }
+                    | Eq { dst, a, b }
+                    | Neq { dst, a, b }
+                    | StrictEq { dst, a, b }
+                    | StrictNeq { dst, a, b }
+                    | Lt { dst, a, b }
+                    | Le { dst, a, b }
+                    | Gt { dst, a, b }
+                    | Ge { dst, a, b }
+                    | In { dst, key: a, obj: b }
+                    | InstanceOf { dst, lhs: a, rhs: b } => {
+                        let (a, b) = (r(a), r(b));
                         let (na, nb) = (a.number(), b.number());
-                        if matches!(op, AddN | SubN | MulN | DivN) {
+                        if matches!(
+                            inst.op,
+                            AddN { .. } | SubN { .. } | MulN { .. } | DivN { .. }
+                        ) {
                             assert!(
                                 matches!((&a, &b), (Value::Number(_), Value::Number(_))),
-                                "invalid {op:?}: {a:?}, {b:?}"
+                                "invalid {:?}: {a:?}, {b:?}",
+                                inst.opcode
                             );
                         }
-                        Some(match op {
-                            Add if matches!(a, Value::String(_))
-                                || matches!(b, Value::String(_)) =>
+                        let val = match inst.op {
+                            Add { .. }
+                                if matches!(a, Value::String(_))
+                                    || matches!(b, Value::String(_)) =>
                             {
                                 Value::String(a.text() + &b.text())
                             }
-                            Add | AddN => Value::Number(na + nb),
-                            Sub | SubN => Value::Number(na - nb),
-                            Mul | MulN => Value::Number(na * nb),
-                            Div | DivN => Value::Number(na / nb),
-                            Mod => Value::Number(na % nb),
-                            BitAnd => Value::Number(((na as i32) & (nb as i32)) as f64),
-                            BitOr => Value::Number(((na as i32) | (nb as i32)) as f64),
-                            BitXor => Value::Number(((na as i32) ^ (nb as i32)) as f64),
-                            Shl => Value::Number((na as i32).wrapping_shl(nb as u32 & 31) as f64),
-                            Shr => Value::Number(((na as i32) >> (nb as u32 & 31)) as f64),
-                            UShr => Value::Number(((na as u32) >> (nb as u32 & 31)) as f64),
-                            StrictEq => Value::Bool(a.same(&b)),
-                            StrictNeq => Value::Bool(!a.same(&b)),
-                            Eq | Neq => {
+                            Add { .. } | AddN { .. } => Value::Number(na + nb),
+                            Sub { .. } | SubN { .. } => Value::Number(na - nb),
+                            Mul { .. } | MulN { .. } => Value::Number(na * nb),
+                            Div { .. } | DivN { .. } => Value::Number(na / nb),
+                            Mod { .. } => Value::Number(na % nb),
+                            BitAnd { .. } => Value::Number(((na as i32) & (nb as i32)) as f64),
+                            BitOr { .. } => Value::Number(((na as i32) | (nb as i32)) as f64),
+                            BitXor { .. } => Value::Number(((na as i32) ^ (nb as i32)) as f64),
+                            Shl { .. } => {
+                                Value::Number((na as i32).wrapping_shl(nb as u32 & 31) as f64)
+                            }
+                            Shr { .. } => Value::Number(((na as i32) >> (nb as u32 & 31)) as f64),
+                            UShr { .. } => Value::Number(((na as u32) >> (nb as u32 & 31)) as f64),
+                            StrictEq { .. } => Value::Bool(a.same(&b)),
+                            StrictNeq { .. } => Value::Bool(!a.same(&b)),
+                            Eq { .. } | Neq { .. } => {
                                 let eq = a.same(&b)
                                     || matches!(
                                         (&a, &b),
@@ -492,14 +534,14 @@ impl<'a> Oracle<'a> {
                                             | (Value::Undefined, Value::Null)
                                     )
                                     || na == nb;
-                                Value::Bool(if op == Eq { eq } else { !eq })
+                                Value::Bool(if matches!(inst.op, Eq { .. }) { eq } else { !eq })
                             }
-                            Lt => Value::Bool(na < nb),
-                            Le => Value::Bool(na <= nb),
-                            Gt => Value::Bool(na > nb),
-                            Ge => Value::Bool(na >= nb),
-                            In => Value::Bool(Self::has(&b, &a.text())),
-                            InstanceOf => {
+                            Lt { .. } => Value::Bool(na < nb),
+                            Le { .. } => Value::Bool(na <= nb),
+                            Gt { .. } => Value::Bool(na > nb),
+                            Ge { .. } => Value::Bool(na >= nb),
+                            In { .. } => Value::Bool(Self::has(&b, &a.text())),
+                            InstanceOf { .. } => {
                                 let prototype = Self::get(&b, "prototype");
                                 let mut current = a;
                                 let mut found = false;
@@ -518,174 +560,222 @@ impl<'a> Oracle<'a> {
                                 Value::Bool(found)
                             }
                             _ => unreachable!(),
-                        })
+                        };
+                        Some((dst, val))
                     }
-                    Jmp => {
-                        next = (pc as isize + u16_at(1) as i16 as isize) as usize;
+                    Jmp { target } | Jmp32 { target } => {
+                        next = target;
                         None
                     }
-                    Jmp32 => {
-                        next = (pc as isize + u32_at(1) as i32 as isize) as usize;
-                        None
-                    }
-                    JTrue | JFalse => {
-                        if r(1).truthy() == (op == JTrue) {
-                            next = (pc as isize + u16_at(2) as i16 as isize) as usize;
+                    JTrue { cond, target } => {
+                        if r(cond).truthy() {
+                            next = target;
                         }
                         None
                     }
-                    JLess | JLessN | JLeN | JStrictEq | JStrictNeq | IncAndJLessN => {
-                        let mut a = r(1);
-                        let b = r(2);
-                        if op == IncAndJLessN {
-                            a = Value::Number(a.number() + 1.0);
-                            regs[ins[1] as usize] = a.clone();
+                    JFalse { cond, target } => {
+                        if !r(cond).truthy() {
+                            next = target;
                         }
-                        if matches!(op, JLessN | JLeN | IncAndJLessN) {
-                            assert!(matches!((&a, &b), (Value::Number(_), Value::Number(_))));
+                        None
+                    }
+                    JLess { a, b, target }
+                    | JLessN { a, b, target }
+                    | JLeN { a, b, target }
+                    | JStrictEq { a, b, target }
+                    | JStrictNeq { a, b, target }
+                    | IncAndJLessN { ra: a, rb: b, target } => {
+                        let mut va = r(a);
+                        let vb = r(b);
+                        if matches!(inst.op, IncAndJLessN { .. }) {
+                            va = Value::Number(va.number() + 1.0);
+                            regs[a as usize] = va.clone();
                         }
-                        let take = match op {
-                            JStrictEq => a.same(&b),
-                            JStrictNeq => !a.same(&b),
-                            JLeN => a.number() <= b.number(),
-                            _ => a.number() < b.number(),
+                        if matches!(
+                            inst.op,
+                            JLessN { .. } | JLeN { .. } | IncAndJLessN { .. }
+                        ) {
+                            assert!(matches!((&va, &vb), (Value::Number(_), Value::Number(_))));
+                        }
+                        let take = match inst.op {
+                            JStrictEq { .. } => va.same(&vb),
+                            JStrictNeq { .. } => !va.same(&vb),
+                            JLeN { .. } => va.number() <= vb.number(),
+                            _ => va.number() < vb.number(),
                         };
                         if take {
-                            next = (pc as isize + u16_at(3) as i16 as isize) as usize;
+                            next = target;
                         }
                         None
                     }
-                    NewObject => Some(Value::Object(Rc::default())),
-                    NewObjectWithProto => Some(Value::Object(Rc::new(RefCell::new(Object {
-                        properties: Vec::new(),
-                        prototype: Some(r(2)),
-                    })))),
-                    NewObjectWithBuffer => {
+                    NewObject { dst, .. } => Some((dst, Value::Object(Rc::default()))),
+                    NewObjectWithProto { dst, proto, .. } => Some((
+                        dst,
+                        Value::Object(Rc::new(RefCell::new(Object {
+                            properties: Vec::new(),
+                            prototype: Some(r(proto)),
+                        }))),
+                    )),
+                    NewObjectWithBuffer { dst, tid } => {
                         let properties = self
                             .module
-                            .obj_template(u16_at(2))
+                            .obj_template(tid)
                             .unwrap()
                             .into_iter()
                             .map(|(k, v)| (self.string(k), self.literal(v)))
                             .collect();
-                        Some(Value::Object(Rc::new(RefCell::new(Object {
-                            properties,
-                            prototype: None,
-                        }))))
+                        Some((
+                            dst,
+                            Value::Object(Rc::new(RefCell::new(Object {
+                                properties,
+                                prototype: None,
+                            }))),
+                        ))
                     }
-                    PutOwnBySlot => {
-                        let Value::Object(object) = r(1) else {
+                    PutOwnBySlot { obj, slot, val } => {
+                        let Value::Object(object) = r(obj) else {
                             panic!("not an object")
                         };
-                        object.borrow_mut().properties[ins[2] as usize].1 = r(3);
+                        object.borrow_mut().properties[slot as usize].1 = r(val);
                         None
                     }
-                    GetById => Some(Self::get(&r(2), &self.string(u16_at(3) as u32))),
-                    GetByVal => Some(Self::get(&r(2), &r(3).text())),
-                    GetLength => Some(Self::get(&r(2), "length")),
-                    PutById => {
-                        Self::put(&r(1), &self.string(u16_at(3) as u32), r(2));
+                    GetById { dst, obj, atom, .. } => {
+                        Some((dst, Self::get(&r(obj), &self.string(atom as u32))))
+                    }
+                    GetByVal { dst, obj, key } => Some((dst, Self::get(&r(obj), &r(key).text()))),
+                    GetLength { dst, obj } => Some((dst, Self::get(&r(obj), "length"))),
+                    PutById { obj, val, atom, .. } => {
+                        Self::put(&r(obj), &self.string(atom as u32), r(val));
                         None
                     }
-                    PutByVal => {
-                        Self::put(&r(1), &r(2).text(), r(3));
+                    PutByVal { obj, key, val } => {
+                        Self::put(&r(obj), &r(key).text(), r(val));
                         None
                     }
-                    DeleteById | DeleteByVal => {
-                        let key = if op == DeleteById {
-                            self.string(u16_at(3) as u32)
-                        } else {
-                            r(3).text()
-                        };
-                        Self::delete(&r(2), &key);
-                        Some(Value::Bool(true))
+                    DeleteById { dst, obj, atom } => {
+                        let key = self.string(atom as u32);
+                        Self::delete(&r(obj), &key);
+                        Some((dst, Value::Bool(true)))
                     }
-                    NewArray => Some(Value::Array(Rc::default())),
-                    NewArrayWithBuffer => Some(Value::Array(Rc::new(RefCell::new(
-                        self.module
-                            .arr_template(u16_at(2))
-                            .unwrap()
-                            .into_iter()
-                            .map(|v| self.literal(v))
-                            .collect(),
-                    )))),
-                    ArrayPush => {
-                        let Value::Array(array) = r(1) else {
+                    DeleteByVal { dst, obj, key } => {
+                        let k = r(key).text();
+                        Self::delete(&r(obj), &k);
+                        Some((dst, Value::Bool(true)))
+                    }
+                    NewArray { dst, .. } => Some((dst, Value::Array(Rc::default()))),
+                    NewArrayWithBuffer { dst, tid } => Some((
+                        dst,
+                        Value::Array(Rc::new(RefCell::new(
+                            self.module
+                                .arr_template(tid)
+                                .unwrap()
+                                .into_iter()
+                                .map(|v| self.literal(v))
+                                .collect(),
+                        ))),
+                    )),
+                    ArrayPush { arr, val } => {
+                        let Value::Array(array) = r(arr) else {
                             panic!("not an array")
                         };
-                        array.borrow_mut().push(r(2));
+                        array.borrow_mut().push(r(val));
                         None
                     }
-                    NewClosure => Some(Value::Closure(Rc::new(RefCell::new(Closure {
-                        function: u16_at(2) as u32,
-                        upvalues: vec![Value::Undefined; ins[4] as usize],
-                        properties: HashMap::new(),
-                    })))),
-                    NewClosure1 => Some(Value::Closure(Rc::new(RefCell::new(Closure {
-                        function: u16_at(2) as u32,
-                        upvalues: vec![r(4)],
-                        properties: HashMap::new(),
-                    })))),
-                    SetClosureUpval => {
-                        let Value::Closure(closure) = r(1) else {
+                    NewClosure { dst, fn_id, nuv } => Some((
+                        dst,
+                        Value::Closure(Rc::new(RefCell::new(Closure {
+                            function: fn_id as u32,
+                            upvalues: vec![Value::Undefined; nuv as usize],
+                            properties: HashMap::new(),
+                        }))),
+                    )),
+                    NewClosure1 { dst, fn_id, uv } => Some((
+                        dst,
+                        Value::Closure(Rc::new(RefCell::new(Closure {
+                            function: fn_id as u32,
+                            upvalues: vec![r(uv)],
+                            properties: HashMap::new(),
+                        }))),
+                    )),
+                    SetClosureUpval { cl, idx, val } => {
+                        let Value::Closure(closure) = r(cl) else {
                             panic!("not a closure")
                         };
-                        closure.borrow_mut().upvalues[ins[2] as usize] = r(3);
+                        closure.borrow_mut().upvalues[idx as usize] = r(val);
                         None
                     }
-                    GetUpval => Some(upvalues[ins[2] as usize].clone()),
-                    NewCell => Some(Value::Cell(Rc::new(RefCell::new(r(2))))),
-                    LoadCell => {
-                        let Value::Cell(cell) = r(2) else {
-                            panic!("not a cell")
-                        };
-                        Some(cell.borrow().clone())
+                    GetUpval { dst, idx } => Some((dst, upvalues[idx as usize].clone())),
+                    NewCell { dst, src } => {
+                        Some((dst, Value::Cell(Rc::new(RefCell::new(r(src))))))
                     }
-                    StoreCell => {
-                        let Value::Cell(cell) = r(1) else {
+                    LoadCell { dst, cell } => {
+                        let Value::Cell(cell) = r(cell) else {
                             panic!("not a cell")
                         };
-                        *cell.borrow_mut() = r(2);
+                        Some((dst, cell.borrow().clone()))
+                    }
+                    StoreCell { cell, val } => {
+                        let Value::Cell(cell) = r(cell) else {
+                            panic!("not a cell")
+                        };
+                        *cell.borrow_mut() = r(val);
                         None
                     }
-                    Call0 => Some(self.call(r(2), Value::Undefined, &[])?),
-                    Call1 => Some(self.call(r(2), Value::Undefined, &[r(3)])?),
-                    Call2 => Some(self.call(r(2), Value::Undefined, &[r(3), r(4)])?),
-                    Call3 => Some(self.call(r(2), Value::Undefined, &[r(3), r(4), r(5)])?),
-                    CallProp0 => {
-                        let obj = r(2);
-                        let callee = Self::get(&obj, &self.string(u16_at(3) as u32));
-                        Some(self.call(callee, obj, &[])?)
+                    Call0 { dst, callee } => {
+                        Some((dst, self.call(r(callee), Value::Undefined, &[])?))
                     }
-                    Call | Construct => {
-                        let base = ins[2] as usize;
+                    Call1 { dst, callee, a0 } => {
+                        Some((dst, self.call(r(callee), Value::Undefined, &[r(a0)])?))
+                    }
+                    Call2 { dst, callee, a0, a1 } => Some((
+                        dst,
+                        self.call(r(callee), Value::Undefined, &[r(a0), r(a1)])?,
+                    )),
+                    Call3 {
+                        dst,
+                        callee,
+                        a0,
+                        a1,
+                        a2,
+                    } => Some((
+                        dst,
+                        self.call(r(callee), Value::Undefined, &[r(a0), r(a1), r(a2)])?,
+                    )),
+                    CallProp0 { dst, obj, atom, .. } => {
+                        let obj = r(obj);
+                        let callee = Self::get(&obj, &self.string(atom as u32));
+                        Some((dst, self.call(callee, obj, &[])?))
+                    }
+                    Call { dst, base, argc } | Construct { dst, base, argc } => {
+                        let base = base as usize;
                         let callee = regs[base].clone();
-                        let args = regs[base + 2..base + 2 + ins[3] as usize].to_vec();
-                        if op == Construct && matches!(callee, Value::Closure(_)) {
+                        let args = regs[base + 2..base + 2 + argc as usize].to_vec();
+                        let res = if matches!(inst.op, Construct { .. })
+                            && matches!(callee, Value::Closure(_))
+                        {
                             let prototype = Self::get(&callee, "prototype");
                             let receiver = Value::Object(Rc::new(RefCell::new(Object {
                                 properties: Vec::new(),
                                 prototype: Some(prototype),
                             })));
                             let value = self.call(callee, receiver.clone(), &args)?;
-                            Some(
-                                if matches!(
-                                    value,
-                                    Value::Object(_) | Value::Array(_) | Value::Closure(_)
-                                ) {
-                                    value
-                                } else {
-                                    receiver
-                                },
-                            )
+                            if matches!(
+                                value,
+                                Value::Object(_) | Value::Array(_) | Value::Closure(_)
+                            ) {
+                                value
+                            } else {
+                                receiver
+                            }
                         } else {
-                            Some(self.call(callee, regs[base + 1].clone(), &args)?)
-                        }
+                            self.call(callee, regs[base + 1].clone(), &args)?
+                        };
+                        Some((dst, res))
                     }
-                    CallBuiltin => panic!("oracle has no implicit runtime builtins"),
+                    CallBuiltin { .. } => panic!("oracle has no implicit runtime builtins"),
                 };
-                if let Some(value) = assign {
-                    regs[ins[1] as usize] = value;
+                if let Some((dst, value)) = assign {
+                    regs[dst as usize] = value;
                 }
                 Ok(None)
             })();
