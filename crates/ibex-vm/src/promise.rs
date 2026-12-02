@@ -304,12 +304,7 @@ pub fn perform_promise_then(
 /// Drain the realm's FIFO microtask queue while cooperatively consuming VM fuel.
 pub fn drain_microtasks(vm: &mut Vm) -> Result<(), VmError> {
     while let Some(job) = vm.roots.microtasks.pop_front() {
-        if vm.state.fuel_remaining != u32::MAX {
-            if vm.state.fuel_remaining == 0 {
-                return Err(VmError::BudgetExceeded);
-            }
-            vm.state.fuel_remaining -= 1;
-        }
+        vm.charge_fuel(1)?;
         let saved = vm.roots.handles.len();
         vm.push_root(job.callback);
         vm.push_root(job.arg);

@@ -196,6 +196,13 @@ pub struct VmState {
     /// Pre-interned `typeof` result string pointers (zero-alloc inline `TypeOf`!).
     /// Order: 0=undefined, 1=object, 2=boolean, 3=number, 4=string, 5=symbol, 6=bigint, 7=function.
     pub typeof_strs: [HeapPtr32; 8],
+    /// Deterministic fuel accounting & resumable pause state.
+    pub fuel_remaining_u64: u64,
+    pub fuel_spent: u64,
+    pub fuel_slice_granted: u32,
+    pub fuel_budget_left: u32,
+    pub paused_regs: *mut u64,
+    pub paused_ics: *mut Pic4,
 }
 
 const _: () = {

@@ -26,7 +26,7 @@ pub mod vm;
 
 pub use builtins::make_host_cap_fn;
 pub use snapshot::{restore_snapshot, save_snapshot};
-pub use vm::{Vm, VmConfig, VmError};
+pub use vm::{RunOutcome, Vm, VmConfig, VmError};
 
 #[cfg(test)]
 mod tests {
@@ -362,5 +362,59 @@ mod tests {
         let cap_fn = make_host_cap_fn(&mut vm2, "secretCap", HostCap(7)).unwrap();
         vm2.set_global("secretCap", cap_fn).unwrap();
         assert!(save_snapshot(&mut vm2).is_err());
+    }
+
+    #[test]
+    fn deterministic_fuel_accounting_and_resumable_pause_resume() {
+        // Build sum_{i=0}^{9999} i = 49_995_000 (9,999 backward jumps!)
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("main");
+        let mut e = Emitter::new();
+        e.emit_u8(Opcode::LoadZero, 0);
+        e.emit_u8(Opcode::LoadZero, 1);
+        e.emit_u8_i32(Opcode::LoadI32, 2, 10_000);
+        let top = e.pos();
+        e.emit_u8_u8_u8(Opcode::AddN, 0, 0, 1);
+        let (js, jp) = e.emit_jcond2(Opcode::IncAndJLessN, 1, 2);
+        e.patch_i16(js, jp, top);
+        e.emit_u8(Opcode::Ret, 0);
+        let fid = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 4,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(fid as u32);
+        let bytes = mb.finish();
+
+        // 1. Unpaused run with unlimited fuel -> exact deterministic fuel_spent == 9_999
+        let mut vm_unpaused = Vm::new(VmConfig::default()).unwrap();
+        let unpaused_res = vm_unpaused.run_module(bytes.clone()).unwrap();
+        assert_eq!(unpaused_res.as_f64(), Some(49_995_000.0));
+        assert_eq!(vm_unpaused.fuel_spent(), 9_999);
+
+        // 2. Stepped run pausing every 500 fuel units -> exact same answer AND exact same total fuel_spent!
+        let cfg = VmConfig {
+            fuel_budget: 500,
+            ..VmConfig::default()
+        };
+        let mut vm_stepped = Vm::new(cfg).unwrap();
+        let mut pauses = 0u32;
+        let mut outcome = vm_stepped.run_module_stepped(bytes).unwrap();
+        while matches!(outcome, RunOutcome::OutOfFuel) {
+            pauses += 1;
+            outcome = vm_stepped.resume_with_fuel(500).unwrap();
+        }
+        let RunOutcome::Completed(stepped_val) = outcome else {
+            panic!("expected completion");
+        };
+        assert_eq!(pauses, 19); // 19 pauses * 500 = 9,500 + final 499 = 9,999!
+        assert_eq!(stepped_val.as_f64(), Some(49_995_000.0));
+        assert_eq!(vm_stepped.fuel_spent(), vm_unpaused.fuel_spent());
+        assert_eq!(vm_stepped.fuel_remaining(), 1);
     }
 }

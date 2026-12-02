@@ -13,6 +13,8 @@ fn main() {
     let mut load_snap: Option<String> = None;
     let mut save_snap: Option<String> = None;
     let mut print_result = false;
+    let mut print_fuel = false;
+    let mut fuel_budget: Option<u64> = None;
     let mut no_lockdown = false;
     let mut allow_eval = false;
     let mut print_stats = false;
@@ -21,9 +23,14 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--print-result" => print_result = true,
+            "--print-fuel" => print_fuel = true,
             "--no-lockdown" => no_lockdown = true,
             "--allow-eval" => allow_eval = true,
             "--stats" => print_stats = true,
+            "--fuel" if i + 1 < args.len() => {
+                i += 1;
+                fuel_budget = args[i].parse::<u64>().ok();
+            }
             "--snapshot" if i + 1 < args.len() => {
                 i += 1;
                 load_snap = Some(args[i].clone());
@@ -67,6 +74,9 @@ fn main() {
     if allow_eval {
         cfg.allow_eval = true;
     }
+    if let Some(f) = fuel_budget {
+        cfg.fuel_budget = f;
+    }
 
     let mut vm = if let Some(ref snap_path) = load_snap {
         let snap_bytes = match fs::read(snap_path) {
@@ -107,6 +117,9 @@ fn main() {
         Ok(val) => {
             if print_result {
                 println!("{}", vm.format_value(val));
+            }
+            if print_fuel {
+                eprintln!("fuel_spent={}", vm.fuel_spent());
             }
             if let Some(ref out_snap) = save_snap {
                 match save_snapshot(&mut vm).and_then(|b| {

@@ -44,15 +44,23 @@ pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_
 pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
     let vm = unsafe { vm_from_state(state) };
     vm.slow_budget_cnt += 1;
-    if vm.state.fuel_remaining == u32::MAX {
+    // The previous slice just reached zero — record exact spent fuel!
+    vm.state.fuel_spent = vm
+        .state
+        .fuel_spent
+        .saturating_add(vm.state.fuel_slice_granted as u64);
+    if vm.state.fuel_remaining_u64 == u64::MAX {
+        vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
         return DEFAULT_FUEL_SLICE;
     }
-    if vm.state.fuel_remaining == 0 {
+    if vm.state.fuel_remaining_u64 == 0 {
+        vm.state.fuel_slice_granted = 0;
         vm.state.status = DISPATCH_BUDGET;
         return 0;
     }
-    let grant = vm.state.fuel_remaining.min(DEFAULT_FUEL_SLICE);
-    vm.state.fuel_remaining -= grant;
+    let grant = vm.state.fuel_remaining_u64.min(DEFAULT_FUEL_SLICE as u64) as u32;
+    vm.state.fuel_remaining_u64 -= grant as u64;
+    vm.state.fuel_slice_granted = grant;
     grant
 }
 

@@ -153,6 +153,12 @@ typedef struct {
     const uint8_t *cur_ip;
     const double *consts;
     uint32_t typeof_strs[8];
+    uint64_t fuel_remaining_u64;
+    uint64_t fuel_spent;
+    uint32_t fuel_slice_granted;
+    uint32_t fuel_budget_left;
+    uint64_t *paused_regs;
+    Pic4 *paused_ics;
 } VmState;
 
 _Static_assert(sizeof(PicEntry) == 16, "PicEntry size mismatch");

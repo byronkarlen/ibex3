@@ -38,6 +38,19 @@
         cage = vm->cage_base; \
         if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { \
             if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception); \
+            vm->fuel_budget_left = budget; \
+            return vm->status; \
+        } \
+    } while (0)
+
+#define REFILL_BUDGET_AT(target_ip) \
+    do { \
+        budget = ibex_slow_budget(vm); \
+        if (__builtin_expect(budget == 0u, 0)) { \
+            vm->cur_ip = (target_ip); \
+            vm->paused_regs = regs; \
+            vm->paused_ics = ics; \
+            vm->fuel_budget_left = 0u; \
             return vm->status; \
         } \
     } while (0)
@@ -146,6 +159,7 @@ int32_t ibex_dispatch_enter(
         CallFrame *cur = vm->fp;
         if (__builtin_expect(cur == vm->entry_fp, 0)) {
             vm->return_val = ret_v;
+            vm->fuel_budget_left = budget;
             return DISPATCH_OK;
         }
         const uint8_t *nip = cur->saved_ip;
@@ -162,6 +176,7 @@ int32_t ibex_dispatch_enter(
         CallFrame *cur = vm->fp;
         if (__builtin_expect(cur == vm->entry_fp, 0)) {
             vm->return_val = ETAG_UNDEFINED;
+            vm->fuel_budget_left = budget;
             return DISPATCH_OK;
         }
         const uint8_t *nip = cur->saved_ip;
@@ -480,16 +495,14 @@ int32_t ibex_dispatch_enter(
     OP_LABEL(0x30, jmp) {
         int16_t rel = rd_i16(ip + 1);
         if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
-            budget = ibex_slow_budget(vm);
-            if (budget == 0u) return vm->status;
+            REFILL_BUDGET_AT(ip + rel);
         }
         NEXT_AT(ip + rel);
     }
     OP_LABEL(0x31, jmp32) {
         int32_t rel = rd_i32(ip + 1);
         if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
-            budget = ibex_slow_budget(vm);
-            if (budget == 0u) return vm->status;
+            REFILL_BUDGET_AT(ip + rel);
         }
         NEXT_AT(ip + rel);
     }
@@ -497,8 +510,7 @@ int32_t ibex_dispatch_enter(
         if (inline_truthy(vm, cage, regs[ip[1]])) {
             int16_t rel = rd_i16(ip + 2);
             if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
-                budget = ibex_slow_budget(vm);
-                if (budget == 0u) return vm->status;
+                REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
         }
@@ -508,8 +520,7 @@ int32_t ibex_dispatch_enter(
         if (!inline_truthy(vm, cage, regs[ip[1]])) {
             int16_t rel = rd_i16(ip + 2);
             if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
-                budget = ibex_slow_budget(vm);
-                if (budget == 0u) return vm->status;
+                REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
         }
@@ -526,8 +537,7 @@ int32_t ibex_dispatch_enter(
         if (cond) {
             int16_t rel = rd_i16(ip + 3);
             if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
-                budget = ibex_slow_budget(vm);
-                if (budget == 0u) return vm->status;
+                REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
         }
@@ -541,8 +551,7 @@ int32_t ibex_dispatch_enter(
         if (cond) {
             int16_t rel = rd_i16(ip + 3);
             if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
-                budget = ibex_slow_budget(vm);
-                if (budget == 0u) return vm->status;
+                REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
         }
@@ -559,8 +568,7 @@ int32_t ibex_dispatch_enter(
         if (eq) {
             int16_t rel = rd_i16(ip + 3);
             if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
-                budget = ibex_slow_budget(vm);
-                if (budget == 0u) return vm->status;
+                REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
         }
@@ -577,8 +585,7 @@ int32_t ibex_dispatch_enter(
         if (!eq) {
             int16_t rel = rd_i16(ip + 3);
             if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
-                budget = ibex_slow_budget(vm);
-                if (budget == 0u) return vm->status;
+                REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
         }
@@ -593,8 +600,7 @@ int32_t ibex_dispatch_enter(
             if (__builtin_expect(da < u64_to_f64(b), 1)) {
                 int16_t rel = rd_i16(ip + 3);
                 if (__builtin_expect(--budget == 0u, 0)) {
-                    budget = ibex_slow_budget(vm);
-                    if (budget == 0u) return vm->status;
+                    REFILL_BUDGET_AT(ip + rel);
                 }
                 NEXT_AT(ip + rel);
             }
@@ -606,8 +612,7 @@ int32_t ibex_dispatch_enter(
         if (da < db) {
             int16_t rel = rd_i16(ip + 3);
             if (__builtin_expect(--budget == 0u, 0)) {
-                budget = ibex_slow_budget(vm);
-                if (budget == 0u) return vm->status;
+                REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
         }
@@ -1244,8 +1249,7 @@ int32_t ibex_dispatch_enter(
                     regs = new_regs;
                     ics = fm->ics;
                     if (__builtin_expect(--budget == 0u, 0)) {
-                        budget = ibex_slow_budget(vm);
-                        if (budget == 0u) return vm->status;
+                        REFILL_BUDGET_AT(code);
                     }
                     NEXT_AT(code);
                 }
