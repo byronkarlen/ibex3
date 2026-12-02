@@ -1,6 +1,7 @@
 # Restoring a launch snapshot restarts the realm’s deterministic random sequence
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Persist and restore Vm::rng_state in IBS0 v3 snapshots so Math.random() continues deterministically.
 **Systems:** VM, Snapshots, Determinism
 **Severity:** P2
 **Author:** Codex

@@ -10,6 +10,7 @@ use crate::format::{
     rd_u32,
 };
 use crate::opcode::Opcode;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct VerifyError {
@@ -114,8 +115,28 @@ fn check_range(
 /// - Every register index is `< num_regs` (and call argument windows stay in bounds).
 /// - Every jump target lands on a valid instruction boundary inside `code`.
 /// - Every string/const/template/function/IC/upvalue index is in bounds.
+/// - Every typed heap operand (`LoadCell`, `StoreCell`, `SetClosureUpval`, `PutOwnBySlot`)
+///   receives a statically proved cell/closure/object operand and matching capture layout.
 /// - The last instruction terminates control flow (`Ret`, `RetUndef`, `Throw`, `Jmp`, `Jmp32`).
 pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), VerifyError> {
+    let decoded = verify_function_structure(module, func_id)?;
+    verify_heap_operands(module, func_id, &decoded)?;
+    Ok(())
+}
+
+struct DecodedFunction {
+    num_regs: usize,
+    num_upvalues: u16,
+    inst_pcs: Vec<usize>,
+    pc_to_idx: HashMap<usize, usize>,
+    closure_targets: Vec<u32>,
+    handlers: Vec<(usize, usize, usize, u8)>, // (try_start, try_end, handler_idx, exc_reg)
+}
+
+fn verify_function_structure(
+    module: &ModuleView<'_>,
+    func_id: u32,
+) -> Result<DecodedFunction, VerifyError> {
     let meta = module
         .function_meta(func_id)
         .ok_or_else(|| VerifyError::new("func.id", format!("bad function id {func_id}")))?;
@@ -124,6 +145,12 @@ pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), Veri
     }
     if meta.num_params > meta.num_regs {
         return Err(VerifyError::new("func.params", "num_params exceeds num_regs"));
+    }
+    if func_id == module.header.entry_func && meta.num_upvalues != 0 {
+        return Err(VerifyError::new(
+            "func.entry_upvals",
+            "entry function cannot declare upvalues",
+        ));
     }
     let code = module
         .function_code(&meta)
@@ -134,6 +161,9 @@ pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), Veri
 
     // Pass 1: record valid instruction boundaries and verify operands.
     let mut is_boundary = vec![false; code.len()];
+    let mut inst_pcs = Vec::new();
+    let mut pc_to_idx = HashMap::new();
+    let mut closure_targets = Vec::new();
     let mut jumps: Vec<(usize, isize)> = Vec::new();
     let mut pc = 0usize;
     let mut last_op = Opcode::RetUndef;
@@ -152,6 +182,8 @@ pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), Veri
 
     while pc < code.len() {
         is_boundary[pc] = true;
+        pc_to_idx.insert(pc, inst_pcs.len());
+        inst_pcs.push(pc);
         let op = Opcode::from_u8(code[pc]).ok_or_else(|| {
             VerifyError::new(
                 "inst.opcode",
@@ -317,8 +349,17 @@ pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), Veri
             Opcode::NewClosure => {
                 chk_reg(ins[1], pc)?;
                 let target_fn = rd_u16(ins, 2) as u32;
-                if target_fn >= module.header.num_functions {
-                    return Err(VerifyError::new("inst.fn", "closure function id out of bounds"));
+                let target_meta = module.function_meta(target_fn).ok_or_else(|| {
+                    VerifyError::new("inst.fn", "closure function id out of bounds")
+                })?;
+                if (ins[4] as u16) < target_meta.num_upvalues {
+                    return Err(VerifyError::new(
+                        "inst.upval",
+                        "NewClosure allocates fewer upvalues than target requires",
+                    ));
+                }
+                if target_meta.num_upvalues > 0 {
+                    closure_targets.push(target_fn);
                 }
             }
             Opcode::NewClosure1 => {
@@ -333,6 +374,9 @@ pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), Veri
                         "inst.upval",
                         "NewClosure1 target requires more than 1 upvalue",
                     ));
+                }
+                if target_meta.num_upvalues > 0 {
+                    closure_targets.push(target_fn);
                 }
             }
             Opcode::SetClosureUpval => {
@@ -429,6 +473,7 @@ pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), Veri
     if exc_end > (module.header.num_exc as u64) {
         return Err(VerifyError::new("func.exc", "exception handler range out of bounds"));
     }
+    let mut handlers = Vec::with_capacity(meta.exc_count as usize);
     for i in 0..meta.exc_count {
         let h = module
             .exception_handler(meta.exc_start + (i as u32))
@@ -442,7 +487,833 @@ pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), Veri
         if (h.exc_reg as usize) >= nr {
             return Err(VerifyError::new("func.exc", "exception register out of bounds"));
         }
+        handlers.push((s, e, pc_to_idx[&hp], h.exc_reg as u8));
     }
 
+    Ok(DecodedFunction {
+        num_regs: nr,
+        num_upvalues: meta.num_upvalues,
+        inst_pcs,
+        pc_to_idx,
+        closure_targets,
+        handlers,
+    })
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct UpvalMask([u64; 4]);
+
+impl UpvalMask {
+    #[inline]
+    fn set(&mut self, idx: u8) {
+        self.0[(idx as usize) >> 6] |= 1u64 << ((idx as usize) & 63);
+    }
+    #[inline]
+    fn contains(self, idx: u8) -> bool {
+        (self.0[(idx as usize) >> 6] & (1u64 << ((idx as usize) & 63))) != 0
+    }
+    #[inline]
+    fn is_subset_of(self, other: Self) -> bool {
+        (self.0[0] & !other.0[0]) == 0
+            && (self.0[1] & !other.0[1]) == 0
+            && (self.0[2] & !other.0[2]) == 0
+            && (self.0[3] & !other.0[3]) == 0
+    }
+    #[inline]
+    fn bitand(self, other: Self) -> Self {
+        Self([
+            self.0[0] & other.0[0],
+            self.0[1] & other.0[1],
+            self.0[2] & other.0[2],
+            self.0[3] & other.0[3],
+        ])
+    }
+    #[inline]
+    fn bitor(self, other: Self) -> Self {
+        Self([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+        ])
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct UpvalDemands {
+    cell: UpvalMask,
+    value: UpvalMask,
+}
+
+impl UpvalDemands {
+    fn union(self, other: Self) -> Self {
+        Self {
+            cell: self.cell.bitor(other.cell),
+            value: self.value.bitor(other.value),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum RegType {
+    Any,
+    Cell,
+    Upval(u8),
+    Object,
+    Closure {
+        fn_id: u32,
+        nuv: u8,
+        cell_init: UpvalMask,
+    },
+    UninitClosure,
+}
+
+fn is_closure_initialized(
+    fn_id: u32,
+    cell_init: UpvalMask,
+    child_demands: &HashMap<u32, UpvalDemands>,
+) -> bool {
+    let req = child_demands.get(&fn_id).copied().unwrap_or_default().cell;
+    req.is_subset_of(cell_init)
+}
+
+fn join_reg_type(
+    a: RegType,
+    b: RegType,
+    child_demands: &HashMap<u32, UpvalDemands>,
+) -> RegType {
+    if a == b {
+        return a;
+    }
+    match (a, b) {
+        (RegType::UninitClosure, _) | (_, RegType::UninitClosure) => RegType::UninitClosure,
+        (
+            RegType::Closure {
+                fn_id: f1,
+                nuv: n1,
+                cell_init: c1,
+            },
+            RegType::Closure {
+                fn_id: f2,
+                nuv: n2,
+                cell_init: c2,
+            },
+        ) => {
+            if f1 == f2 && n1 == n2 {
+                RegType::Closure {
+                    fn_id: f1,
+                    nuv: n1,
+                    cell_init: c1.bitand(c2),
+                }
+            } else if is_closure_initialized(f1, c1, child_demands)
+                && is_closure_initialized(f2, c2, child_demands)
+            {
+                RegType::Object
+            } else {
+                RegType::UninitClosure
+            }
+        }
+        (RegType::Closure { fn_id, cell_init, .. }, RegType::Object)
+        | (RegType::Object, RegType::Closure { fn_id, cell_init, .. }) => {
+            if is_closure_initialized(fn_id, cell_init, child_demands) {
+                RegType::Object
+            } else {
+                RegType::UninitClosure
+            }
+        }
+        (RegType::Closure { fn_id, cell_init, .. }, _)
+        | (_, RegType::Closure { fn_id, cell_init, .. }) => {
+            if is_closure_initialized(fn_id, cell_init, child_demands) {
+                RegType::Any
+            } else {
+                RegType::UninitClosure
+            }
+        }
+        _ => RegType::Any,
+    }
+}
+
+/// Pass 4: Prove heap-operand and closure-layout invariants across all reachable paths.
+fn verify_heap_operands(
+    module: &ModuleView<'_>,
+    func_id: u32,
+    decoded: &DecodedFunction,
+) -> Result<(), VerifyError> {
+    let mut child_demands: HashMap<u32, UpvalDemands> = HashMap::new();
+    if !decoded.closure_targets.is_empty() {
+        // Discover reachable closure targets that declare upvalues and compute their
+        // upvalue-kind demands to a monotone fixpoint.
+        let mut target_decoded: HashMap<u32, DecodedFunction> = HashMap::new();
+        let mut queue: VecDeque<u32> = decoded.closure_targets.iter().copied().collect();
+        while let Some(tid) = queue.pop_front() {
+            if tid == func_id || target_decoded.contains_key(&tid) {
+                continue;
+            }
+            let td = verify_function_structure(module, tid)?;
+            for &sub in &td.closure_targets {
+                if sub != func_id && !target_decoded.contains_key(&sub) {
+                    queue.push_back(sub);
+                }
+            }
+            target_decoded.insert(tid, td);
+        }
+
+        // Fixed-point propagation of UpvalDemands across target functions (and func_id if recursive).
+        let mut ids: Vec<u32> = target_decoded.keys().copied().collect();
+        ids.sort_unstable();
+        if decoded.num_upvalues > 0 {
+            ids.push(func_id);
+        }
+        loop {
+            let mut changed = false;
+            for &id in &ids {
+                let d = if id == func_id {
+                    decoded
+                } else {
+                    &target_decoded[&id]
+                };
+                let cur = analyze_fn_types(module, id, d, &child_demands, false)?;
+                let prev = child_demands.get(&id).copied().unwrap_or_default();
+                let next = prev.union(cur);
+                if next != prev {
+                    child_demands.insert(id, next);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    let _ = analyze_fn_types(module, func_id, decoded, &child_demands, true)?;
     Ok(())
+}
+
+fn analyze_fn_types(
+    module: &ModuleView<'_>,
+    func_id: u32,
+    decoded: &DecodedFunction,
+    child_demands: &HashMap<u32, UpvalDemands>,
+    enforce_complete: bool,
+) -> Result<UpvalDemands, VerifyError> {
+    let meta = module
+        .function_meta(func_id)
+        .ok_or_else(|| VerifyError::new("func.id", format!("bad function id {func_id}")))?;
+    let code = module
+        .function_code(&meta)
+        .ok_or_else(|| VerifyError::new("func.code", "code range out of bounds"))?;
+
+    let n_insts = decoded.inst_pcs.len();
+    let mut in_states: Vec<Option<Vec<RegType>>> = vec![None; n_insts];
+    in_states[0] = Some(vec![RegType::Any; decoded.num_regs]);
+    let mut worklist = VecDeque::new();
+    worklist.push_back(0usize);
+    let mut my_demands = UpvalDemands::default();
+
+    let join_into = |target_idx: usize,
+                         incoming: &[RegType],
+                         in_states: &mut [Option<Vec<RegType>>],
+                         worklist: &mut VecDeque<usize>| {
+        match &mut in_states[target_idx] {
+            None => {
+                in_states[target_idx] = Some(incoming.to_vec());
+                worklist.push_back(target_idx);
+            }
+            Some(existing) => {
+                let mut changed = false;
+                for (slot, &inc) in existing.iter_mut().zip(incoming.iter()) {
+                    let joined = join_reg_type(*slot, inc, child_demands);
+                    if joined != *slot {
+                        *slot = joined;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    worklist.push_back(target_idx);
+                }
+            }
+        }
+    };
+
+    while let Some(idx) = worklist.pop_front() {
+        let pre_state = in_states[idx].as_ref().unwrap().clone();
+        let pc = decoded.inst_pcs[idx];
+        let op = Opcode::from_u8(code[pc]).unwrap();
+        let len = op.byte_len();
+        let ins = &code[pc..pc + len];
+
+        // Propagate exception edges from pre-instruction state.
+        for &(ts, te, hidx, exc_reg) in &decoded.handlers {
+            if pc >= ts && pc < te {
+                let mut exc_state = pre_state.clone();
+                exc_state[exc_reg as usize] = RegType::Any;
+                join_into(hidx, &exc_state, &mut in_states, &mut worklist);
+            }
+        }
+
+        let mut state = pre_state;
+
+        let check_js_val = |ty: RegType, demands: &mut UpvalDemands| -> Result<(), VerifyError> {
+            match ty {
+                RegType::Any | RegType::Object => Ok(()),
+                RegType::Upval(u) => {
+                    demands.value.set(u);
+                    if demands.cell.contains(u) {
+                        return Err(VerifyError::new(
+                            "inst.upval_type",
+                            format!("fn {func_id} pc {pc}: upval {u} used as both cell and value"),
+                        ));
+                    }
+                    Ok(())
+                }
+                RegType::Cell => Err(VerifyError::new(
+                    "inst.cell_escape",
+                    format!("fn {func_id} pc {pc}: UpvalCell cannot be used as a JS value"),
+                )),
+                RegType::UninitClosure => Err(VerifyError::new(
+                    "inst.closure_uninit",
+                    format!("fn {func_id} pc {pc}: uninitialized closure escaped"),
+                )),
+                RegType::Closure {
+                    fn_id: cfn,
+                    cell_init,
+                    ..
+                } => {
+                    if enforce_complete && !is_closure_initialized(cfn, cell_init, child_demands) {
+                        return Err(VerifyError::new(
+                            "inst.closure_uninit",
+                            format!("fn {func_id} pc {pc}: closure for fn {cfn} missing cell upvalues"),
+                        ));
+                    }
+                    Ok(())
+                }
+            }
+        };
+
+        let check_cell = |ty: RegType, demands: &mut UpvalDemands| -> Result<(), VerifyError> {
+            match ty {
+                RegType::Cell => Ok(()),
+                RegType::Upval(u) => {
+                    demands.cell.set(u);
+                    if demands.value.contains(u) {
+                        return Err(VerifyError::new(
+                            "inst.upval_type",
+                            format!("fn {func_id} pc {pc}: upval {u} used as both cell and value"),
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Err(VerifyError::new(
+                    "inst.cell_type",
+                    format!("fn {func_id} pc {pc}: expected UpvalCell operand"),
+                )),
+            }
+        };
+
+        let check_not_uninit = |ty: RegType| -> Result<(), VerifyError> {
+            match ty {
+                RegType::UninitClosure => Err(VerifyError::new(
+                    "inst.closure_uninit",
+                    format!("fn {func_id} pc {pc}: uninitialized closure escaped"),
+                )),
+                RegType::Closure {
+                    fn_id: cfn,
+                    cell_init,
+                    ..
+                } if enforce_complete && !is_closure_initialized(cfn, cell_init, child_demands) => {
+                    Err(VerifyError::new(
+                        "inst.closure_uninit",
+                        format!("fn {func_id} pc {pc}: closure for fn {cfn} missing cell upvalues"),
+                    ))
+                }
+                _ => Ok(()),
+            }
+        };
+
+        let mut jump_target: Option<usize> = None;
+        let mut falls_through = true;
+
+        match op {
+            Opcode::RetUndef => {
+                falls_through = false;
+            }
+            Opcode::Ret | Opcode::Throw => {
+                check_js_val(state[ins[1] as usize], &mut my_demands)?;
+                falls_through = false;
+            }
+            Opcode::LoadUndef
+            | Opcode::LoadNull
+            | Opcode::LoadTrue
+            | Opcode::LoadFalse
+            | Opcode::LoadZero
+            | Opcode::LoadThis
+            | Opcode::LoadI8
+            | Opcode::LoadI32
+            | Opcode::LoadConstF64
+            | Opcode::LoadStr
+            | Opcode::GetGlobalById => {
+                state[ins[1] as usize] = RegType::Any;
+            }
+            Opcode::LoadGlobal
+            | Opcode::NewObject
+            | Opcode::NewObjectWithBuffer
+            | Opcode::NewArray
+            | Opcode::NewArrayWithBuffer => {
+                state[ins[1] as usize] = RegType::Object;
+            }
+            Opcode::NewObjectWithProto => {
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                state[ins[1] as usize] = RegType::Object;
+            }
+            Opcode::Mov => {
+                let src_ty = state[ins[2] as usize];
+                state[ins[1] as usize] = src_ty;
+            }
+            Opcode::Neg
+            | Opcode::BitNot
+            | Opcode::Not
+            | Opcode::TypeOf
+            | Opcode::GetLength
+            | Opcode::AddI8N
+            | Opcode::BitAndI8N
+            | Opcode::GetById
+            | Opcode::DeleteById => {
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                state[ins[1] as usize] = RegType::Any;
+            }
+            Opcode::ArrayPush | Opcode::PutById => {
+                check_js_val(state[ins[1] as usize], &mut my_demands)?;
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+            }
+            Opcode::PutGlobalById => {
+                check_js_val(state[ins[1] as usize], &mut my_demands)?;
+            }
+            Opcode::PutOwnBySlot => {
+                let obj_ty = state[ins[1] as usize];
+                match obj_ty {
+                    RegType::Object => {}
+                    RegType::Closure {
+                        fn_id: cfn,
+                        cell_init,
+                        ..
+                    } => {
+                        if enforce_complete
+                            && !is_closure_initialized(cfn, cell_init, child_demands)
+                        {
+                            return Err(VerifyError::new(
+                                "inst.closure_uninit",
+                                format!("fn {func_id} pc {pc}: uninitialized closure in PutOwnBySlot"),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(VerifyError::new(
+                            "inst.object_type",
+                            format!("fn {func_id} pc {pc}: PutOwnBySlot requires verified object"),
+                        ));
+                    }
+                }
+                check_js_val(state[ins[3] as usize], &mut my_demands)?;
+            }
+            Opcode::Add
+            | Opcode::AddN
+            | Opcode::Sub
+            | Opcode::SubN
+            | Opcode::Mul
+            | Opcode::MulN
+            | Opcode::Div
+            | Opcode::DivN
+            | Opcode::Mod
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::Shr
+            | Opcode::UShr
+            | Opcode::Eq
+            | Opcode::Neq
+            | Opcode::StrictEq
+            | Opcode::StrictNeq
+            | Opcode::Lt
+            | Opcode::Le
+            | Opcode::Gt
+            | Opcode::Ge
+            | Opcode::GetByVal
+            | Opcode::DeleteByVal
+            | Opcode::InstanceOf
+            | Opcode::In => {
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                check_js_val(state[ins[3] as usize], &mut my_demands)?;
+                state[ins[1] as usize] = RegType::Any;
+            }
+            Opcode::PutByVal => {
+                check_js_val(state[ins[1] as usize], &mut my_demands)?;
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                check_js_val(state[ins[3] as usize], &mut my_demands)?;
+            }
+            Opcode::Jmp => {
+                let rel = i16::from_le_bytes([ins[1], ins[2]]) as isize;
+                let tgt = ((pc as isize) + rel) as usize;
+                jump_target = Some(decoded.pc_to_idx[&tgt]);
+                falls_through = false;
+            }
+            Opcode::Jmp32 => {
+                let rel = i32::from_le_bytes([ins[1], ins[2], ins[3], ins[4]]) as isize;
+                let tgt = ((pc as isize) + rel) as usize;
+                jump_target = Some(decoded.pc_to_idx[&tgt]);
+                falls_through = false;
+            }
+            Opcode::JTrue | Opcode::JFalse => {
+                check_js_val(state[ins[1] as usize], &mut my_demands)?;
+                let rel = i16::from_le_bytes([ins[2], ins[3]]) as isize;
+                let tgt = ((pc as isize) + rel) as usize;
+                jump_target = Some(decoded.pc_to_idx[&tgt]);
+            }
+            Opcode::JLess
+            | Opcode::JLessN
+            | Opcode::JLeN
+            | Opcode::JStrictEq
+            | Opcode::JStrictNeq => {
+                check_js_val(state[ins[1] as usize], &mut my_demands)?;
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
+                let tgt = ((pc as isize) + rel) as usize;
+                jump_target = Some(decoded.pc_to_idx[&tgt]);
+            }
+            Opcode::IncAndJLessN => {
+                check_js_val(state[ins[1] as usize], &mut my_demands)?;
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                state[ins[1] as usize] = RegType::Any;
+                let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
+                let tgt = ((pc as isize) + rel) as usize;
+                jump_target = Some(decoded.pc_to_idx[&tgt]);
+            }
+            Opcode::NewCell => {
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                state[ins[1] as usize] = RegType::Cell;
+            }
+            Opcode::LoadCell => {
+                check_cell(state[ins[2] as usize], &mut my_demands)?;
+                state[ins[1] as usize] = RegType::Any;
+            }
+            Opcode::StoreCell => {
+                check_cell(state[ins[1] as usize], &mut my_demands)?;
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+            }
+            Opcode::GetUpval => {
+                state[ins[1] as usize] = RegType::Upval(ins[2]);
+            }
+            Opcode::NewClosure => {
+                let target_fn = rd_u16(ins, 2) as u32;
+                let nuv = ins[4];
+                state[ins[1] as usize] = RegType::Closure {
+                    fn_id: target_fn,
+                    nuv,
+                    cell_init: UpvalMask::default(),
+                };
+            }
+            Opcode::NewClosure1 => {
+                let target_fn = rd_u16(ins, 2) as u32;
+                let uv_ty = state[ins[4] as usize];
+                let req = child_demands.get(&target_fn).copied().unwrap_or_default();
+                let mut cell_init = UpvalMask::default();
+                if req.cell.contains(0) {
+                    check_cell(uv_ty, &mut my_demands)?;
+                    cell_init.set(0);
+                } else if req.value.contains(0) {
+                    check_js_val(uv_ty, &mut my_demands)?;
+                } else {
+                    check_not_uninit(uv_ty)?;
+                    if matches!(uv_ty, RegType::Cell) {
+                        cell_init.set(0);
+                    }
+                }
+                state[ins[1] as usize] = RegType::Closure {
+                    fn_id: target_fn,
+                    nuv: 1,
+                    cell_init,
+                };
+            }
+            Opcode::SetClosureUpval => {
+                let cl_r = ins[1] as usize;
+                let uv_idx = ins[2];
+                let val_ty = state[ins[3] as usize];
+                match state[cl_r] {
+                    RegType::Closure {
+                        fn_id: target_fn,
+                        nuv,
+                        mut cell_init,
+                    } => {
+                        if uv_idx >= nuv {
+                            return Err(VerifyError::new(
+                                "inst.upval",
+                                format!(
+                                    "fn {func_id} pc {pc}: SetClosureUpval slot {uv_idx} >= closure upvals {nuv}"
+                                ),
+                            ));
+                        }
+                        let req = child_demands.get(&target_fn).copied().unwrap_or_default();
+                        if req.cell.contains(uv_idx) {
+                            check_cell(val_ty, &mut my_demands)?;
+                            cell_init.set(uv_idx);
+                        } else if req.value.contains(uv_idx) {
+                            check_js_val(val_ty, &mut my_demands)?;
+                        } else {
+                            check_not_uninit(val_ty)?;
+                            if matches!(val_ty, RegType::Cell) {
+                                cell_init.set(uv_idx);
+                            }
+                        }
+                        state[cl_r] = RegType::Closure {
+                            fn_id: target_fn,
+                            nuv,
+                            cell_init,
+                        };
+                    }
+                    _ => {
+                        return Err(VerifyError::new(
+                            "inst.closure_type",
+                            format!("fn {func_id} pc {pc}: SetClosureUpval requires verified closure"),
+                        ));
+                    }
+                }
+            }
+            Opcode::Call | Opcode::Construct => {
+                let base = ins[2] as usize;
+                let argc = ins[3] as usize;
+                for &ty in &state[base..base + 2 + argc] {
+                    check_js_val(ty, &mut my_demands)?;
+                }
+                state[ins[1] as usize] = RegType::Any;
+            }
+            Opcode::Call0 => {
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                state[ins[1] as usize] = RegType::Any;
+            }
+            Opcode::Call1 => {
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                check_js_val(state[ins[3] as usize], &mut my_demands)?;
+                state[ins[1] as usize] = RegType::Any;
+            }
+            Opcode::Call2 => {
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                check_js_val(state[ins[3] as usize], &mut my_demands)?;
+                check_js_val(state[ins[4] as usize], &mut my_demands)?;
+                state[ins[1] as usize] = RegType::Any;
+            }
+            Opcode::Call3 => {
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                check_js_val(state[ins[3] as usize], &mut my_demands)?;
+                check_js_val(state[ins[4] as usize], &mut my_demands)?;
+                check_js_val(state[ins[5] as usize], &mut my_demands)?;
+                state[ins[1] as usize] = RegType::Any;
+            }
+            Opcode::CallProp0 => {
+                check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                state[ins[1] as usize] = RegType::Any;
+            }
+            Opcode::CallBuiltin => {
+                let base = ins[4] as usize;
+                let argc = ins[5] as usize;
+                for &ty in &state[base..base + argc] {
+                    check_js_val(ty, &mut my_demands)?;
+                }
+                state[ins[1] as usize] = RegType::Any;
+            }
+        }
+
+        if falls_through && idx + 1 < n_insts {
+            join_into(idx + 1, &state, &mut in_states, &mut worklist);
+        }
+        if let Some(tidx) = jump_target {
+            join_into(tidx, &state, &mut in_states, &mut worklist);
+        }
+    }
+
+    Ok(my_demands)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{Emitter, FuncBuild, ModuleBuilder};
+
+    fn build_single_fn(num_regs: u16, num_upvalues: u16, code: Vec<u8>) -> Vec<u8> {
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("main");
+        let fid = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues,
+            flags: 0,
+            code,
+            handlers: vec![],
+        });
+        mb.set_entry(fid as u32);
+        mb.finish()
+    }
+
+    #[test]
+    fn rejects_non_cell_operands_for_load_and_store_cell() {
+        // LoadCell on plain integer register
+        let mut e = Emitter::new();
+        e.emit_u8_i8(Opcode::LoadI8, 0, 42);
+        e.emit_u8_u8(Opcode::LoadCell, 1, 0);
+        e.emit_u8(Opcode::Ret, 1);
+        let bytes = build_single_fn(2, 0, e.finish());
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.cell_type");
+
+        // StoreCell on plain integer register
+        let mut e2 = Emitter::new();
+        e2.emit_u8_i8(Opcode::LoadI8, 0, 7);
+        e2.emit_u8_u8(Opcode::StoreCell, 0, 0);
+        e2.emit_u8(Opcode::Ret, 0);
+        let bytes2 = build_single_fn(2, 0, e2.finish());
+        let view2 = verify_module_header(&bytes2).unwrap();
+        assert_eq!(verify_function(&view2, 0).unwrap_err().kind, "inst.cell_type");
+
+        // Cell leaking directly to Ret
+        let mut e3 = Emitter::new();
+        e3.emit_u8_i8(Opcode::LoadI8, 0, 7);
+        e3.emit_u8_u8(Opcode::NewCell, 1, 0);
+        e3.emit_u8(Opcode::Ret, 1);
+        let bytes3 = build_single_fn(2, 0, e3.finish());
+        let view3 = verify_module_header(&bytes3).unwrap();
+        assert_eq!(verify_function(&view3, 0).unwrap_err().kind, "inst.cell_escape");
+    }
+
+    #[test]
+    fn rejects_invalid_closure_and_put_own_by_slot_operands() {
+        // SetClosureUpval on non-closure
+        let mut e = Emitter::new();
+        e.emit_u8_i8(Opcode::LoadI8, 0, 1);
+        e.emit_u8_u8_u8(Opcode::SetClosureUpval, 0, 0, 0);
+        e.emit_u8(Opcode::Ret, 0);
+        let bytes = build_single_fn(2, 0, e.finish());
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.closure_type");
+
+        // PutOwnBySlot on non-object
+        let mut e2 = Emitter::new();
+        e2.emit_u8_i8(Opcode::LoadI8, 0, 1);
+        e2.emit_u8_u8_u8(Opcode::PutOwnBySlot, 0, 0, 0);
+        e2.emit_u8(Opcode::Ret, 0);
+        let bytes2 = build_single_fn(2, 0, e2.finish());
+        let view2 = verify_module_header(&bytes2).unwrap();
+        assert_eq!(verify_function(&view2, 0).unwrap_err().kind, "inst.object_type");
+
+        // Entry function declaring upvalues
+        let mut e3 = Emitter::new();
+        e3.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        e3.emit_u8(Opcode::Ret, 0);
+        let bytes3 = build_single_fn(1, 1, e3.finish());
+        let view3 = verify_module_header(&bytes3).unwrap();
+        assert_eq!(
+            verify_function(&view3, 0).unwrap_err().kind,
+            "func.entry_upvals"
+        );
+    }
+
+    #[test]
+    fn enforces_closure_capture_layout_and_cell_upvalue_initialization() {
+        let make_mod = |outer_builder: &dyn Fn(&mut Emitter, u16)| -> Vec<u8> {
+            let mut mb = ModuleBuilder::new();
+            let s_inner = mb.intern_string("inner");
+            let s_main = mb.intern_string("main");
+            // inner reads upval 0 as an UpvalCell
+            let mut ei = Emitter::new();
+            ei.emit_u8_u8(Opcode::GetUpval, 0, 0);
+            ei.emit_u8_u8(Opcode::LoadCell, 1, 0);
+            ei.emit_u8(Opcode::Ret, 1);
+            let inner = mb.add_function(FuncBuild {
+                name_str: s_inner,
+                num_regs: 2,
+                num_params: 0,
+                num_ics: 0,
+                num_upvalues: 1,
+                flags: 0,
+                code: ei.finish(),
+                handlers: vec![],
+            });
+            let mut em = Emitter::new();
+            outer_builder(&mut em, inner);
+            let main = mb.add_function(FuncBuild {
+                name_str: s_main,
+                num_regs: 4,
+                num_params: 0,
+                num_ics: 0,
+                num_upvalues: 0,
+                flags: 0,
+                code: em.finish(),
+                handlers: vec![],
+            });
+            mb.set_entry(main as u32);
+            mb.finish()
+        };
+
+        // 1. NewClosure allocates 0 slots for 1-upvalue target -> rejected.
+        let b1 = make_mod(&|em, inner| {
+            em.emit_u8_u16_u8(Opcode::NewClosure, 0, inner, 0);
+            em.emit_u8(Opcode::Ret, 0);
+        });
+        let v1 = verify_module_header(&b1).unwrap();
+        assert_eq!(verify_function(&v1, 1).unwrap_err().kind, "inst.upval");
+
+        // 2. SetClosureUpval writes slot 1 into 1-slot closure -> rejected.
+        let b2 = make_mod(&|em, inner| {
+            em.emit_u8_i8(Opcode::LoadI8, 0, 1);
+            em.emit_u8_u8(Opcode::NewCell, 1, 0);
+            em.emit_u8_u16_u8(Opcode::NewClosure, 2, inner, 1);
+            em.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 1, 1);
+            em.emit_u8(Opcode::Ret, 2);
+        });
+        let v2 = verify_module_header(&b2).unwrap();
+        assert_eq!(verify_function(&v2, 1).unwrap_err().kind, "inst.upval");
+
+        // 3. SetClosureUpval writes non-cell into cell-demanding upvalue 0 -> rejected.
+        let b3 = make_mod(&|em, inner| {
+            em.emit_u8_i8(Opcode::LoadI8, 0, 99);
+            em.emit_u8_u16_u8(Opcode::NewClosure, 1, inner, 1);
+            em.emit_u8_u8_u8(Opcode::SetClosureUpval, 1, 0, 0);
+            em.emit_u8(Opcode::Ret, 1);
+        });
+        let v3 = verify_module_header(&b3).unwrap();
+        assert_eq!(verify_function(&v3, 1).unwrap_err().kind, "inst.cell_type");
+
+        // 4. NewClosure1 passes non-cell into cell-demanding upvalue 0 -> rejected.
+        let b4 = make_mod(&|em, inner| {
+            em.emit_u8_i8(Opcode::LoadI8, 0, 99);
+            em.emit_raw(&[Opcode::NewClosure1 as u8, 1, inner as u8, (inner >> 8) as u8, 0]);
+            em.emit_u8(Opcode::Ret, 1);
+        });
+        let v4 = verify_module_header(&b4).unwrap();
+        assert_eq!(verify_function(&v4, 1).unwrap_err().kind, "inst.cell_type");
+
+        // 5. Closure escapes before required cell upvalue 0 is initialized -> rejected.
+        let b5 = make_mod(&|em, inner| {
+            em.emit_u8_u16_u8(Opcode::NewClosure, 0, inner, 1);
+            em.emit_u8(Opcode::Ret, 0);
+        });
+        let v5 = verify_module_header(&b5).unwrap();
+        assert_eq!(
+            verify_function(&v5, 1).unwrap_err().kind,
+            "inst.closure_uninit"
+        );
+
+        // 6. Valid NewCell + NewClosure + SetClosureUpval -> accepted!
+        let b6 = make_mod(&|em, inner| {
+            em.emit_u8_i8(Opcode::LoadI8, 0, 7);
+            em.emit_u8_u8(Opcode::NewCell, 1, 0);
+            em.emit_u8_u16_u8(Opcode::NewClosure, 2, inner, 1);
+            em.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 0, 1);
+            em.emit_u8(Opcode::Ret, 2);
+        });
+        let v6 = verify_module_header(&b6).unwrap();
+        verify_function(&v6, 1).expect("valid closure must pass");
+        verify_function(&v6, 0).expect("valid inner must pass");
+    }
 }

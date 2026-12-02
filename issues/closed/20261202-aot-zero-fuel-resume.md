@@ -1,6 +1,7 @@
 # The standalone AOT driver repeatedly resumes with zero fuel and never completes
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Reject --step-fuel 0 before execution in ibex_aot_main instead of looping forever on zero fuel grants.
 **Systems:** AOT runtime, Fuel, CLI
 **Severity:** P2
 **Author:** Codex

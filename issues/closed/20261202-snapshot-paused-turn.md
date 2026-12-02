@@ -1,6 +1,7 @@
 # Saving a fuel-paused VM silently drops the suspended turn
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Reject save_snapshot when call frames or fuel-paused state are active before compaction, leaving continuation resumable.
 **Systems:** Snapshots, VM, Fuel
 **Severity:** P1
 **Author:** Codex

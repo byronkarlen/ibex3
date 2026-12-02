@@ -1,6 +1,7 @@
 # Launch snapshots discard the state of bound functions and iterator callbacks
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Persist and validate VmRoots bound_callbacks, promise_settled, and combinator_remaining across IBS0 save/restore.
 **Systems:** Snapshots, VM, Collections
 **Severity:** P1
 **Author:** Codex

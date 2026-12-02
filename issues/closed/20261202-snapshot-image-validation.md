@@ -1,6 +1,7 @@
 # Snapshot restore installs heap data before validating the complete image
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Emit FNV-1a checksum in IBS0 v3 and validate all cell extents, kinds, view ranges, and roots before heap install.
 **Systems:** Snapshots, Heap, Verification
 **Severity:** P1
 **Author:** Codex

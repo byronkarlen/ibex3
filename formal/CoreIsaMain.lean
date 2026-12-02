@@ -39,31 +39,41 @@ private def parseHexBytes (raw : String) : Except String (Array UInt8) := do
   go chars #[]
 
 private def runTokens (tokens : List String) : Except String String := do
-  let (doVerify, rest) :=
-    match tokens with
-    | "--verify" :: xs => (true, xs)
-    | xs => (false, xs)
-  match rest with
-  | [numRegsStr, hexStr] =>
+  match tokens with
+  | ["--verify-only", numRegsStr, hexStr] =>
     let some numRegs := numRegsStr.toNat?
       | throw s!"invalid numRegs '{numRegsStr}'"
     let code ← parseHexBytes hexStr
-    if doVerify && !verifyStream code numRegs then
-      pure "ERR verify_failed"
+    if verifyStream code numRegs then
+      pure "OK verified"
     else
-      pure (evalCore code numRegs 100000).format
-  | [numRegsStr, hexStr, fuelStr] =>
-    let some numRegs := numRegsStr.toNat?
-      | throw s!"invalid numRegs '{numRegsStr}'"
-    let some fuel := fuelStr.toNat?
-      | throw s!"invalid fuel '{fuelStr}'"
-    let code ← parseHexBytes hexStr
-    if doVerify && !verifyStream code numRegs then
       pure "ERR verify_failed"
-    else
-      pure (evalCore code numRegs fuel).format
   | _ =>
-    throw "usage: ibex-isa-oracle [--verify] <numRegs> <hexBytecode> [fuel]"
+    let (doVerify, rest) :=
+      match tokens with
+      | "--verify" :: xs => (true, xs)
+      | xs => (false, xs)
+    match rest with
+    | [numRegsStr, hexStr] =>
+      let some numRegs := numRegsStr.toNat?
+        | throw s!"invalid numRegs '{numRegsStr}'"
+      let code ← parseHexBytes hexStr
+      if doVerify && !verifyStream code numRegs then
+        pure "ERR verify_failed"
+      else
+        pure (evalCore code numRegs 100000).format
+    | [numRegsStr, hexStr, fuelStr] =>
+      let some numRegs := numRegsStr.toNat?
+        | throw s!"invalid numRegs '{numRegsStr}'"
+      let some fuel := fuelStr.toNat?
+        | throw s!"invalid fuel '{fuelStr}'"
+      let code ← parseHexBytes hexStr
+      if doVerify && !verifyStream code numRegs then
+        pure "ERR verify_failed"
+      else
+        pure (evalCore code numRegs fuel).format
+    | _ =>
+      throw "usage: ibex-isa-oracle [--verify|--verify-only] <numRegs> <hexBytecode> [fuel]"
 
 private def processStdin : IO UInt32 := do
   let stdin ← IO.getStdin

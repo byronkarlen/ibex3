@@ -12,8 +12,11 @@ pub mod loop_opt;
 
 use ibex_bc::{verify_function, verify_module_header};
 use std::fmt::Write;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Embedded `dispatch_abi.h` shared verbatim with `ibex-vm`.
 pub const DISPATCH_ABI_H: &str = include_str!("../../ibex-vm/src/dispatch_abi.h");
@@ -210,6 +213,46 @@ pub fn compile_aot_binary(
     compile_aot_binary_with_emit(ibc_bytes, output, opts, &EmitOptions::default())
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn create_unique_temp_c(hash: u64, c_src: &str) -> Result<(PathBuf, TempFileGuard), String> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    for _ in 0..1024 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("ibex_aot_{pid}_{hash:016x}_{seq}.c"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                let guard = TempFileGuard(Some(candidate.clone()));
+                f.write_all(c_src.as_bytes())
+                    .map_err(|e| format!("failed to write {}: {e}", candidate.display()))?;
+                return Ok((candidate, guard));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp C source {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err("failed to allocate unique temporary C source file".to_owned())
+}
+
 /// Compile an `.ibc` module to a standalone native executable with custom `EmitOptions`
 /// (e.g. `compile_mask` for mixed-mode AOT + interpreted execution).
 pub fn compile_aot_binary_with_emit(
@@ -219,19 +262,6 @@ pub fn compile_aot_binary_with_emit(
     emit_opts: &EmitOptions,
 ) -> Result<(), String> {
     let c_src = emit_c_module_with_options(ibc_bytes, emit_opts)?;
-    let (c_path, remove_temp) = if let Some(ref p) = opts.emit_c_path {
-        (p.clone(), false)
-    } else {
-        let tmp = std::env::temp_dir().join(format!(
-            "ibex_aot_{}_{}.c",
-            std::process::id(),
-            fnv1a64(ibc_bytes)
-        ));
-        (tmp, true)
-    };
-    std::fs::write(&c_path, &c_src)
-        .map_err(|e| format!("failed to write {}: {e}", c_path.display()))?;
-
     let rt_lib = opts
         .rt_lib_path
         .clone()
@@ -239,6 +269,14 @@ pub fn compile_aot_binary_with_emit(
         .ok_or_else(|| {
             "cannot locate libibex_aot_rt.a (build with `cargo build --release -p ibex-aot-rt` or set IBEX_AOT_RT_LIB)".to_owned()
         })?;
+
+    let (c_path, _temp_guard) = if let Some(ref p) = opts.emit_c_path {
+        std::fs::write(p, &c_src)
+            .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+        (p.clone(), TempFileGuard(None))
+    } else {
+        create_unique_temp_c(fnv1a64(ibc_bytes), &c_src)?
+    };
 
     let cc = opts.cc.as_deref().unwrap_or("clang");
     let mut cmd = Command::new(cc);
@@ -273,13 +311,9 @@ pub fn compile_aot_binary_with_emit(
         cmd.args(["-lm", "-lpthread"]);
     }
 
-    let res = cmd
+    let out = cmd
         .output()
-        .map_err(|e| format!("failed to invoke `{cc}`: {e}"));
-    if remove_temp {
-        let _ = std::fs::remove_file(&c_path);
-    }
-    let out = res?;
+        .map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));

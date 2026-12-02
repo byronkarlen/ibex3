@@ -424,3 +424,147 @@ fn aot_register_verification_rejects_mismatches() {
             .is_ok()
     );
 }
+
+#[test]
+fn aot_concurrent_builds_same_bytecode_do_not_delete_each_others_temp_source() {
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("concurrent");
+    let ibc = compile_js("function f(x) { return x * 3 + 1; } console.log(f(13));");
+
+    // Wrapper `cc` script for thread 1: signals it started, waits for thread 2 to finish,
+    // then invokes real `clang` on its own temporary `.c` input.
+    let started_flag = dir.path().join("t1_started");
+    let release_flag = dir.path().join("t1_release");
+    let wrapper = dir.path().join("slow_cc.sh");
+    let script = format!(
+        "#!/bin/sh\nset -e\ntouch \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\nexec clang \"$@\"\n",
+        started_flag.display(),
+        release_flag.display()
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bin1 = dir.path().join("out_one");
+    let bin2 = dir.path().join("out_two");
+    let ibc1 = ibc.clone();
+    let rt1 = rt.clone();
+    let bin1_c = bin1.clone();
+    let wrapper_c = wrapper.to_string_lossy().into_owned();
+    let handle = std::thread::spawn(move || {
+        compile_aot_binary(
+            &ibc1,
+            &bin1_c,
+            &CompileAotOptions {
+                rt_lib_path: Some(rt1),
+                cc: Some(wrapper_c),
+                ..Default::default()
+            },
+        )
+    });
+
+    // Wait until build 1 has created its temp file and entered the compiler wrapper.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !started_flag.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for thread 1 cc wrapper to start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Run build 2 with the exact same bytecode to completion while build 1 is paused.
+    compile_aot_binary(
+        &ibc,
+        &bin2,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("second concurrent build must succeed");
+
+    // Release build 1 — its private temp file must still exist!
+    std::fs::write(&release_flag, b"go").unwrap();
+    handle
+        .join()
+        .unwrap()
+        .expect("first concurrent build must still find its temp C input");
+
+    for bin in [&bin1, &bin2] {
+        let out = Command::new(bin).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "40");
+    }
+
+    // Also verify failing compiler invocation cleans up its temp file.
+    let bad_bin = dir.path().join("out_bad");
+    let err = compile_aot_binary(
+        &ibc,
+        &bad_bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            cc: Some("/nonexistent/ibex-missing-cc".to_owned()),
+            ..Default::default()
+        },
+    );
+    assert!(err.is_err());
+    let prefix = format!("ibex_aot_{}_{:016x}_", std::process::id(), fnv1a64(&ibc));
+    let leaked: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .collect();
+    assert!(leaked.is_empty(), "leaked temp C files: {leaked:?}");
+}
+
+#[test]
+fn aot_step_fuel_zero_rejected_and_step_fuel_one_completes() {
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("step_fuel_zero");
+    let ibc = compile_js(
+        "function seven(n) { let s = 0; for (let i = 0; i < n; i++) s += 1; return s; } console.log(seven(7));",
+    );
+    let bin = dir.path().join("seven_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // `--step-fuel 0` must fail immediately instead of looping forever.
+    let zero_out = Command::new(&bin)
+        .args(["--step-fuel", "0"])
+        .output()
+        .unwrap();
+    assert!(
+        !zero_out.status.success(),
+        "--step-fuel 0 must exit non-zero"
+    );
+    let zero_err = String::from_utf8_lossy(&zero_out.stderr);
+    assert!(
+        zero_err.contains("--step-fuel"),
+        "expected diagnostic on stderr, got: {zero_err}"
+    );
+
+    // `--step-fuel 1` must print 7, report at least 1 pause, and exit 0.
+    let one_out = Command::new(&bin)
+        .args(["--step-fuel", "1", "--print-fuel"])
+        .output()
+        .unwrap();
+    assert!(
+        one_out.status.success(),
+        "--step-fuel 1 failed: {}",
+        String::from_utf8_lossy(&one_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&one_out.stdout).trim(), "7");
+    let (_, pauses) = parse_fuel_from_stderr(&String::from_utf8_lossy(&one_out.stderr));
+    assert!(pauses.unwrap_or(0) >= 1, "expected at least one pause, got {pauses:?}");
+}

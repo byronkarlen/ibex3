@@ -1,6 +1,7 @@
 # Concurrent AOT builds of the same module delete one another’s compiler input
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Allocate unique create_new temp C sources per AOT invocation with RAII TempFileGuard cleanup.
 **Systems:** AOT compiler, Build, Concurrency
 **Severity:** P2
 **Author:** Codex

@@ -116,8 +116,65 @@ impl Vm {
     }
 }
 
+struct AotCliArgs {
+    print_result: bool,
+    print_fuel: bool,
+    print_stats: bool,
+    step_fuel: Option<u64>,
+    cfg: VmConfig,
+}
+
+fn parse_aot_cli_args(args: &[String]) -> Result<AotCliArgs, String> {
+    let mut print_result = false;
+    let mut print_fuel = false;
+    let mut print_stats = false;
+    let mut step_fuel: Option<u64> = None;
+    let mut cfg = VmConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--print-result" => print_result = true,
+            "--print-fuel" => print_fuel = true,
+            "--no-lockdown" => cfg.lockdown = false,
+            "--stats" => print_stats = true,
+            "--fuel" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return Err("--fuel requires a non-negative integer".to_owned());
+                };
+                cfg.fuel_budget = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --fuel value '{raw}'"))?;
+            }
+            "--step-fuel" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return Err("--step-fuel requires a positive integer (> 0)".to_owned());
+                };
+                let f = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --step-fuel value '{raw}'"))?;
+                if f == 0 {
+                    return Err("--step-fuel must be a positive integer (> 0)".to_owned());
+                }
+                step_fuel = Some(f);
+                cfg.fuel_budget = f;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(AotCliArgs {
+        print_result,
+        print_fuel,
+        print_stats,
+        step_fuel,
+        cfg,
+    })
+}
+
 /// Standalone C-ABI entry point linked into AOT-compiled native binaries.
-/// Supports `--print-result`, `--print-fuel`, `--fuel <N>`, `--no-lockdown`, `--stats` CLI flags.
+/// Supports `--print-result`, `--print-fuel`, `--fuel <N>`, `--step-fuel <N>`, `--no-lockdown`, `--stats` CLI flags.
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ibex_aot_main(
@@ -139,38 +196,16 @@ pub unsafe extern "C" fn ibex_aot_main(
         unsafe { core::slice::from_raw_parts(fns_ptr, num_fns) }
     };
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut print_result = false;
-    let mut print_fuel = false;
-    let mut print_stats = false;
-    let mut step_fuel: Option<u64> = None;
-    let mut cfg = VmConfig::default();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--print-result" => print_result = true,
-            "--print-fuel" => print_fuel = true,
-            "--no-lockdown" => cfg.lockdown = false,
-            "--stats" => print_stats = true,
-            "--fuel" if i + 1 < args.len() => {
-                i += 1;
-                if let Ok(f) = args[i].parse::<u64>() {
-                    cfg.fuel_budget = f;
-                }
-            }
-            "--step-fuel" if i + 1 < args.len() => {
-                i += 1;
-                if let Ok(f) = args[i].parse::<u64>() {
-                    step_fuel = Some(f);
-                    cfg.fuel_budget = f;
-                }
-            }
-            _ => {}
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = match parse_aot_cli_args(&raw_args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ibex3-aot: {e}");
+            return 1;
         }
-        i += 1;
-    }
+    };
 
-    let mut vm = match Vm::new(cfg) {
+    let mut vm = match Vm::new(cli.cfg) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ibex3-aot: failed to initialize VM: {e}");
@@ -178,9 +213,14 @@ pub unsafe extern "C" fn ibex_aot_main(
         }
     };
 
-    let run_res = if let Some(slice) = step_fuel {
+    let run_res = if let Some(slice) = cli.step_fuel {
         let mut pauses = 0u64;
         let res = (|| -> Result<Value, VmError> {
+            if slice == 0 {
+                return Err(VmError::Verify(
+                    "--step-fuel must be a positive integer (> 0)".into(),
+                ));
+            }
             vm.load_module(ibc_bytes)?;
             vm.register_aot_functions(expected_hash, abi_version, fns)
                 .map_err(VmError::Verify)?;
@@ -194,7 +234,7 @@ pub unsafe extern "C" fn ibex_aot_main(
                 RunOutcome::OutOfFuel => Err(VmError::BudgetExceeded),
             }
         })();
-        if print_fuel {
+        if cli.print_fuel {
             eprintln!("pauses={pauses}");
         }
         res
@@ -204,13 +244,13 @@ pub unsafe extern "C" fn ibex_aot_main(
 
     match run_res {
         Ok(val) => {
-            if print_result {
+            if cli.print_result {
                 println!("{}", vm.format_value(val));
             }
-            if print_fuel {
+            if cli.print_fuel {
                 eprintln!("fuel_spent={}", vm.fuel_spent());
             }
-            if print_stats {
+            if cli.print_stats {
                 eprintln!(
                     "stats: minor_gcs={} major_gcs={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={}",
                     vm.heap.minor_gcs,
@@ -228,5 +268,29 @@ pub unsafe extern "C" fn ibex_aot_main(
             eprintln!("ibex3-aot: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_aot_cli_rejects_zero_step_fuel_and_accepts_positive() {
+        let zero = vec!["--step-fuel".to_owned(), "0".to_owned()];
+        assert!(parse_aot_cli_args(&zero).is_err());
+
+        let missing = vec!["--step-fuel".to_owned()];
+        assert!(parse_aot_cli_args(&missing).is_err());
+
+        let one = vec![
+            "--step-fuel".to_owned(),
+            "1".to_owned(),
+            "--print-result".to_owned(),
+        ];
+        let parsed = parse_aot_cli_args(&one).expect("--step-fuel 1 must succeed");
+        assert_eq!(parsed.step_fuel, Some(1));
+        assert_eq!(parsed.cfg.fuel_budget, 1);
+        assert!(parsed.print_result);
     }
 }

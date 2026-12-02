@@ -1,6 +1,7 @@
 # The snapshot capability check omits persisted value-bearing cell fields
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Exhaustively scan all value-bearing GC cell kinds and bound callbacks for HostCap before snapshot save.
 **Systems:** Snapshots, Heap, Capabilities
 **Severity:** P1
 **Author:** Codex

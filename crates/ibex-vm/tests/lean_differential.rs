@@ -230,3 +230,185 @@ fn differential_ibex_vm_matches_lean4_verified_oracle() {
         }
     }
 }
+
+#[test]
+fn lean_and_rust_verifiers_agree_on_entire_production_opcode_inventory() {
+    let oracle = oracle_path();
+    assert!(
+        oracle.exists(),
+        "Lean 4 oracle binary missing at {} (run `cd formal && lake build`)",
+        oracle.display()
+    );
+
+    // Build a single module containing one well-typed minimal function per production opcode
+    // (including NewClosure1, Call0..Call3, CallProp0) plus invalid-register variants.
+    // Compact call0 exact repro from issue 20261202-verifier-opcode-model-drift:
+    // `function call(f) { return f(); }` -> `Call0 r1, r0; Ret r1`
+    // Plus compact call1..call3, callProp0, newClosure1.
+    let cases: Vec<(&'static str, u16, Vec<u8>, bool)> = vec![
+        ("call0_valid", 2, vec![Opcode::Call0 as u8, 1, 0, Opcode::Ret as u8, 1], true),
+        ("call0_oob", 1, vec![Opcode::Call0 as u8, 1, 0, Opcode::Ret as u8, 0], false),
+        ("call1_valid", 3, vec![Opcode::Call1 as u8, 1, 0, 2, Opcode::Ret as u8, 1], true),
+        ("call1_oob", 2, vec![Opcode::Call1 as u8, 1, 0, 2, Opcode::Ret as u8, 1], false),
+        ("call2_valid", 4, vec![Opcode::Call2 as u8, 1, 0, 2, 3, Opcode::Ret as u8, 1], true),
+        ("call2_oob", 3, vec![Opcode::Call2 as u8, 1, 0, 2, 3, Opcode::Ret as u8, 1], false),
+        ("call3_valid", 5, vec![Opcode::Call3 as u8, 1, 0, 2, 3, 4, Opcode::Ret as u8, 1], true),
+        ("call3_oob", 4, vec![Opcode::Call3 as u8, 1, 0, 2, 3, 4, Opcode::Ret as u8, 1], false),
+        ("callprop0_valid", 2, vec![Opcode::CallProp0 as u8, 1, 0, 0, 0, 0, Opcode::Ret as u8, 1], true),
+        ("callprop0_oob", 1, vec![Opcode::CallProp0 as u8, 1, 0, 0, 0, 0, Opcode::Ret as u8, 0], false),
+        ("newclosure1_valid", 2, vec![Opcode::NewClosure1 as u8, 1, 0, 0, 0, Opcode::Ret as u8, 1], true),
+        ("newclosure1_oob", 1, vec![Opcode::NewClosure1 as u8, 0, 0, 0, 1, Opcode::Ret as u8, 0], false),
+    ];
+
+    // Cover every single valid opcode byte in 0x00..=0xFF!
+    let mut all_valid_op_cases: Vec<(u8, u16, Vec<u8>, bool)> = Vec::new();
+    for b in 0u8..=255u8 {
+        match Opcode::from_u8(b) {
+            Some(op) => {
+                let mut code = Vec::new();
+                // Pre-populate typed operands for typed-heap opcodes so Rust verifier accepts too.
+                match op {
+                    Opcode::LoadCell => {
+                        code.extend_from_slice(&[Opcode::NewCell as u8, 1, 0]);
+                        code.extend_from_slice(&[b, 2, 1]);
+                        code.extend_from_slice(&[Opcode::Ret as u8, 2]);
+                    }
+                    Opcode::StoreCell => {
+                        code.extend_from_slice(&[Opcode::NewCell as u8, 1, 0]);
+                        code.extend_from_slice(&[b, 1, 0]);
+                        code.extend_from_slice(&[Opcode::RetUndef as u8]);
+                    }
+                    Opcode::PutOwnBySlot => {
+                        code.extend_from_slice(&[Opcode::NewObject as u8, 1, 2]);
+                        code.extend_from_slice(&[b, 1, 0, 0]);
+                        code.extend_from_slice(&[Opcode::Ret as u8, 1]);
+                    }
+                    Opcode::SetClosureUpval => {
+                        code.extend_from_slice(&[Opcode::NewClosure as u8, 1, 0, 0, 1]);
+                        code.extend_from_slice(&[b, 1, 0, 0]);
+                        code.extend_from_slice(&[Opcode::Ret as u8, 1]);
+                    }
+                    Opcode::Jmp => {
+                        code.extend_from_slice(&[b, 3, 0, Opcode::RetUndef as u8]);
+                    }
+                    Opcode::Jmp32 => {
+                        code.extend_from_slice(&[b, 5, 0, 0, 0, Opcode::RetUndef as u8]);
+                    }
+                    Opcode::JTrue | Opcode::JFalse => {
+                        code.extend_from_slice(&[b, 0, 4, 0, Opcode::RetUndef as u8]);
+                    }
+                    Opcode::JLess
+                    | Opcode::JLessN
+                    | Opcode::JLeN
+                    | Opcode::JStrictEq
+                    | Opcode::JStrictNeq
+                    | Opcode::IncAndJLessN => {
+                        code.extend_from_slice(&[b, 0, 1, 5, 0, Opcode::RetUndef as u8]);
+                    }
+                    Opcode::Ret | Opcode::RetUndef | Opcode::Throw => {
+                        let mut ins = vec![0u8; op.byte_len()];
+                        ins[0] = b;
+                        code.extend_from_slice(&ins);
+                    }
+                    _ => {
+                        let mut ins = vec![0u8; op.byte_len()];
+                        ins[0] = b;
+                        // Keep all operands valid (0) and terminate with RetUndef.
+                        code.extend_from_slice(&ins);
+                        code.push(Opcode::RetUndef as u8);
+                    }
+                }
+                all_valid_op_cases.push((b, 6, code, true));
+            }
+            None => {
+                // Invalid opcode byte MUST be rejected by BOTH verifiers!
+                all_valid_op_cases.push((b, 4, vec![b, Opcode::RetUndef as u8], false));
+            }
+        }
+    }
+
+    // Batch all `--verify-only` queries through Lean 4 oracle.
+    let mut stdin_payload = String::new();
+    for (_, nr, code, _) in &cases {
+        stdin_payload.push_str(&format!("--verify-only {} {}\n", nr, hex_encode(code)));
+    }
+    for (_, nr, code, _) in &all_valid_op_cases {
+        stdin_payload.push_str(&format!("--verify-only {} {}\n", nr, hex_encode(code)));
+    }
+    let mut child = Command::new(&oracle)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn Lean 4 ibex-isa-oracle");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lean_lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|s| s.trim().to_string())
+        .collect();
+    assert_eq!(lean_lines.len(), cases.len() + all_valid_op_cases.len());
+
+    let rust_verify = |num_regs: u16, code: Vec<u8>, num_upvalues: u16| -> bool {
+        let mut mb = ModuleBuilder::new();
+        let s0 = mb.intern_string("k");
+        let _ = mb.add_const_f64(1.0);
+        let _ = mb.add_obj_template(vec![]);
+        let _ = mb.add_arr_template(vec![]);
+        // fn#0: helper target with 0 upvalues (so NewClosure(..., 0, 0/1) & NewClosure1(..., 0, ...) succeed)
+        let f0 = mb.add_function(FuncBuild {
+            name_str: s0,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: vec![Opcode::RetUndef as u8],
+            handlers: vec![],
+        });
+        let f1 = mb.add_function(FuncBuild {
+            name_str: s0,
+            num_regs,
+            num_params: 0,
+            num_ics: 1,
+            num_upvalues,
+            flags: 0,
+            code,
+            handlers: vec![],
+        });
+        mb.set_entry(f0 as u32);
+        let bytes = mb.finish();
+        let view = ibex_bc::verify_module_header(&bytes).unwrap();
+        ibex_bc::verify_function(&view, f1 as u32).is_ok()
+    };
+
+    let num_cases = cases.len();
+    for ((name, nr, code, expect), lean_out) in cases.into_iter().zip(&lean_lines[..num_cases]) {
+        let rust_ok = rust_verify(nr, code, 0);
+        let lean_ok = lean_out == "OK verified";
+        assert_eq!(rust_ok, expect, "Rust verifier mismatch on {name}");
+        assert_eq!(lean_ok, expect, "Lean verifier mismatch on {name} (got `{lean_out}`)");
+    }
+    for ((b, nr, code, expect), lean_out) in all_valid_op_cases
+        .into_iter()
+        .zip(&lean_lines[num_cases..])
+    {
+        let num_uv = if b == Opcode::GetUpval as u8 { 1 } else { 0 };
+        let rust_ok = rust_verify(nr, code, num_uv);
+        let lean_ok = lean_out == "OK verified";
+        assert_eq!(
+            rust_ok, expect,
+            "Rust verifier mismatch on opcode byte 0x{b:02x}"
+        );
+        assert_eq!(
+            lean_ok, expect,
+            "Lean verifier mismatch on opcode byte 0x{b:02x} (got `{lean_out}`)"
+        );
+    }
+}

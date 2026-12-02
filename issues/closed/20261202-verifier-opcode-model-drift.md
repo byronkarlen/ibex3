@@ -1,6 +1,7 @@
 # The Lean verifier rejects compact call bytecode emitted and accepted by Rust
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Add NewClosure1, Call0-Call3, and CallProp0 to Lean 4 Verifier/CoreIsa proofs and verify 256-opcode parity with Rust.
 **Systems:** Formal verification, Bytecode, Compiler
 **Severity:** P1
 **Author:** Codex

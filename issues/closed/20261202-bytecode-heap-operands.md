@@ -1,6 +1,7 @@
 # Bytecode verification leaves heap operand types and capture layouts unproved
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Add CFG type-state and closure upvalue-layout verification in verify_function for cells, closures, and PutOwnBySlot.
 **Systems:** Bytecode, VM, Verification
 **Severity:** P1
 **Author:** Codex

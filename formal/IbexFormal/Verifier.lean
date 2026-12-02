@@ -86,7 +86,7 @@ inductive Opcode where
   | newObjectWithProto
   | deleteById
   | deleteByVal
-  -- Closures, cells, calls (0x50..0x58)
+  -- Closures, cells, calls (0x50..0x5E)
   | newClosure
   | setClosureUpval
   | getUpval
@@ -96,6 +96,12 @@ inductive Opcode where
   | call
   | construct
   | callBuiltin
+  | newClosure1
+  | call0
+  | call1
+  | call2
+  | call3
+  | callProp0
   -- Exceptions & misc operators (0x60..0x62)
   | throw
   | instanceOf
@@ -183,6 +189,12 @@ def Opcode.fromUInt8 (b : UInt8) : Option Opcode :=
   | 0x56 => some .call
   | 0x57 => some .construct
   | 0x58 => some .callBuiltin
+  | 0x59 => some .newClosure1
+  | 0x5A => some .call0
+  | 0x5B => some .call1
+  | 0x5C => some .call2
+  | 0x5D => some .call3
+  | 0x5E => some .callProp0
   | 0x60 => some .throw
   | 0x61 => some .instanceOf
   | 0x62 => some .inOp
@@ -194,16 +206,19 @@ def Opcode.byteLen : Opcode → Nat
   | .ret | .loadUndef | .loadNull | .loadTrue | .loadFalse | .loadZero
   | .loadGlobal | .loadThis | .throw => 2
   | .mov | .loadI8 | .neg | .bitNot | .not | .typeOf | .jmp | .newObject
-  | .arrayPush | .getLength | .getUpval | .newCell | .loadCell | .storeCell => 3
+  | .arrayPush | .getLength | .getUpval | .newCell | .loadCell | .storeCell
+  | .call0 => 3
   | .loadConstF64 | .add | .addN | .sub | .subN | .mul | .mulN | .div | .divN
   | .mod | .bitAnd | .bitOr | .bitXor | .shl | .shr | .ushr | .addI8N
   | .bitAndI8N | .eq | .neq | .strictEq | .strictNeq | .lt | .le | .gt | .ge
   | .jtrue | .jfalse | .newObjectWithBuffer | .getByVal | .putByVal | .newArray
   | .newArrayWithBuffer | .putOwnBySlot | .newObjectWithProto | .deleteByVal
-  | .setClosureUpval | .call | .construct | .instanceOf | .inOp => 4
+  | .setClosureUpval | .call | .call1 | .construct | .instanceOf | .inOp => 4
   | .jmp32 | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN
-  | .getGlobalById | .putGlobalById | .deleteById | .newClosure => 5
-  | .loadI32 | .loadStr | .getById | .putById | .callBuiltin => 6
+  | .getGlobalById | .putGlobalById | .deleteById | .newClosure
+  | .newClosure1 | .call2 => 5
+  | .loadI32 | .loadStr | .getById | .putById | .callBuiltin
+  | .call3 | .callProp0 => 6
 
 /-- Instructions that do not fall through to `pc + op.byteLen`. -/
 def Opcode.isTerminator : Opcode → Bool
@@ -222,7 +237,10 @@ inductive RegPattern where
   | r1
   | r12
   | r13
+  | r14
   | r123
+  | r1234
+  | r12345
   | callWin
   | builtinWin
   deriving DecidableEq, Repr
@@ -237,12 +255,17 @@ def Opcode.regPattern : Opcode → RegPattern
   | .mov | .neg | .bitNot | .not | .typeOf | .arrayPush | .getLength
   | .newCell | .loadCell | .storeCell | .addI8N | .bitAndI8N
   | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN
-  | .getById | .putById | .newObjectWithProto | .deleteById => .r12
+  | .getById | .putById | .newObjectWithProto | .deleteById
+  | .call0 | .callProp0 => .r12
   | .putOwnBySlot | .setClosureUpval => .r13
+  | .newClosure1 => .r14
   | .add | .addN | .sub | .subN | .mul | .mulN | .div | .divN | .mod
   | .bitAnd | .bitOr | .bitXor | .shl | .shr | .ushr
   | .eq | .neq | .strictEq | .strictNeq | .lt | .le | .gt | .ge
-  | .getByVal | .putByVal | .deleteByVal | .instanceOf | .inOp => .r123
+  | .getByVal | .putByVal | .deleteByVal | .instanceOf | .inOp
+  | .call1 => .r123
+  | .call2 => .r1234
+  | .call3 => .r12345
   | .call | .construct => .callWin
   | .callBuiltin => .builtinWin
 
@@ -274,7 +297,13 @@ def decodedRegs (code : Array UInt8) (pc : Nat) (op : Opcode) : List Nat :=
   | .r1 => [byteAt code (pc + 1)]
   | .r12 => [byteAt code (pc + 1), byteAt code (pc + 2)]
   | .r13 => [byteAt code (pc + 1), byteAt code (pc + 3)]
+  | .r14 => [byteAt code (pc + 1), byteAt code (pc + 4)]
   | .r123 => [byteAt code (pc + 1), byteAt code (pc + 2), byteAt code (pc + 3)]
+  | .r1234 =>
+      [byteAt code (pc + 1), byteAt code (pc + 2), byteAt code (pc + 3), byteAt code (pc + 4)]
+  | .r12345 =>
+      [byteAt code (pc + 1), byteAt code (pc + 2), byteAt code (pc + 3),
+       byteAt code (pc + 4), byteAt code (pc + 5)]
   | .callWin =>
       let dst := byteAt code (pc + 1)
       let base := byteAt code (pc + 2)
@@ -293,10 +322,22 @@ def checkInstRegs (code : Array UInt8) (pc : Nat) (op : Opcode) (numRegs : Nat) 
   | .r1 => byteAt code (pc + 1) < numRegs
   | .r12 => byteAt code (pc + 1) < numRegs && byteAt code (pc + 2) < numRegs
   | .r13 => byteAt code (pc + 1) < numRegs && byteAt code (pc + 3) < numRegs
+  | .r14 => byteAt code (pc + 1) < numRegs && byteAt code (pc + 4) < numRegs
   | .r123 =>
       byteAt code (pc + 1) < numRegs &&
       byteAt code (pc + 2) < numRegs &&
       byteAt code (pc + 3) < numRegs
+  | .r1234 =>
+      byteAt code (pc + 1) < numRegs &&
+      byteAt code (pc + 2) < numRegs &&
+      byteAt code (pc + 3) < numRegs &&
+      byteAt code (pc + 4) < numRegs
+  | .r12345 =>
+      byteAt code (pc + 1) < numRegs &&
+      byteAt code (pc + 2) < numRegs &&
+      byteAt code (pc + 3) < numRegs &&
+      byteAt code (pc + 4) < numRegs &&
+      byteAt code (pc + 5) < numRegs
   | .callWin =>
       byteAt code (pc + 1) < numRegs &&
       byteAt code (pc + 2) + 2 + byteAt code (pc + 3) ≤ numRegs
@@ -328,11 +369,26 @@ theorem checkInstRegs_sound (code : Array UInt8) (pc : Nat) (op : Opcode) (numRe
     simp only [Bool.and_eq_true, decide_eq_true_eq] at h
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
     rcases hr with rfl | rfl <;> omega
+  | r14 =>
+    intro h r hr
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
+    rcases hr with rfl | rfl <;> omega
   | r123 =>
     intro h r hr
     simp only [Bool.and_eq_true, decide_eq_true_eq] at h
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
     rcases hr with rfl | rfl | rfl <;> omega
+  | r1234 =>
+    intro h r hr
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
+    rcases hr with rfl | rfl | rfl | rfl <;> omega
+  | r12345 =>
+    intro h r hr
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
+    rcases hr with rfl | rfl | rfl | rfl | rfl <;> omega
   | callWin =>
     intro h r hr
     simp only [Bool.and_eq_true, decide_eq_true_eq] at h
@@ -856,13 +912,30 @@ def sampleMidInstructionJump : Array UInt8 :=
 def sampleCallWindowOverflow : Array UInt8 :=
   #[0x56, 0x00, 0x01, 0x01, 0x01]
 
+/-- Compact call and closure opcodes (`NewClosure1`, `Call0`..`Call3`, `CallProp0`). -/
+def sampleCompactCall0 : Array UInt8 :=
+  #[0x5A, 0x01, 0x00, 0x00, 0x01]
+
+def sampleCompactAll : Array UInt8 :=
+  #[0x59, 0x01, 0x00, 0x00, 0x00,             -- NewClosure1 r1, fn0, r0
+    0x5A, 0x01, 0x00,                         -- Call0 r1, r0
+    0x5B, 0x01, 0x00, 0x02,                   -- Call1 r1, r0, r2
+    0x5C, 0x01, 0x00, 0x02, 0x03,             -- Call2 r1, r0, r2, r3
+    0x5D, 0x01, 0x00, 0x02, 0x03, 0x04,       -- Call3 r1, r0, r2, r3, r4
+    0x5E, 0x01, 0x00, 0x00, 0x00, 0x00,       -- CallProp0 r1, r0, atom0, ic0
+    0x00, 0x01]                               -- Ret r1
+
 theorem sample_verifier_checks :
     verifyStream sampleValidLoop 2 = true ∧
     verifyStream sampleValidLoop 1 = false ∧
     verifyStream sampleMissingTerminator 2 = false ∧
     verifyStream sampleMidInstructionJump 2 = false ∧
     verifyStream sampleCallWindowOverflow 3 = false ∧
-    verifyStream sampleCallWindowOverflow 4 = true := by
+    verifyStream sampleCallWindowOverflow 4 = true ∧
+    verifyStream sampleCompactCall0 2 = true ∧
+    verifyStream sampleCompactCall0 1 = false ∧
+    verifyStream sampleCompactAll 5 = true ∧
+    verifyStream sampleCompactAll 4 = false := by
   decide
 
 end IbexFormal.Verifier
