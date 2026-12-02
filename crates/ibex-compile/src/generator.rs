@@ -78,14 +78,20 @@ pub(crate) fn lower(source: &str, source_type: SourceType) -> Result<String> {
     Err(CompileError::new("generator nesting exceeds 64 levels"))
 }
 
-struct Machine<'a> {
-    source: &'a str,
-    prefix: String,
-    edits: Vec<(Span, String)>,
-    locals: Vec<String>,
-    hoisted: Vec<String>,
-    states: Vec<String>,
-    yields: Vec<Span>,
+pub(super) struct Machine<'a> {
+    pub(super) source: &'a str,
+    pub(super) prefix: String,
+    pub(super) edits: Vec<(Span, String)>,
+    pub(super) locals: Vec<String>,
+    pub(super) hoisted: Vec<String>,
+    pub(super) states: Vec<String>,
+    pub(super) yields: Vec<Span>,
+    pub(super) enhanced: bool,
+    pub(super) handlers: Vec<Option<usize>>,
+    pub(super) handler: Option<usize>,
+    pub(super) finalizers: Vec<(&'a BlockStatement<'a>, Option<usize>)>,
+    pub(super) returns: Vec<(usize, usize)>,
+    pub(super) iterable: bool,
 }
 
 impl<'a> Machine<'a> {
@@ -184,10 +190,30 @@ impl<'a> Machine<'a> {
             hoisted: Vec::new(),
             states: Vec::new(),
             yields,
+            enhanced: source.contains("__ibex_async_")
+                || semantic.nodes().iter().any(|n| {
+                    let s = n.kind().span();
+                    s.start >= function.span.start
+                        && s.end <= function.span.end
+                        && (matches!(n.kind(), AstKind::TryStatement(_))
+                            || matches!(n.kind(), AstKind::YieldExpression(_))
+                                && !matches!(
+                                    semantic.nodes().parent_kind(n.id()),
+                                    AstKind::ExpressionStatement(_)
+                                        | AstKind::VariableDeclarator(_)
+                                        | AstKind::AssignmentExpression(_)
+                                        | AstKind::ReturnStatement(_)
+                                ))
+                }),
+            handlers: Vec::new(),
+            handler: None,
+            finalizers: Vec::new(),
+            returns: Vec::new(),
+            iterable: source.contains("Symbol.iterator") || source.contains("..."),
         })
     }
 
-    fn text(&self, span: Span) -> String {
+    pub(super) fn text(&self, span: Span) -> String {
         let mut output = String::new();
         let mut cursor = span.start as usize;
         for (edit, replacement) in &self.edits {
@@ -201,8 +227,16 @@ impl<'a> Machine<'a> {
         output
     }
 
-    fn expression(&self, expression: &Expression<'_>) -> Result<String> {
+    pub(super) fn expression(&self, expression: &Expression<'_>) -> Result<String> {
         let span = expression.span();
+        if matches!(expression, Expression::Identifier(_))
+            && let Some((_, text)) = self.edits.iter().find(|(s, _)| *s == span)
+        {
+            return Ok(text
+                .split_once(": ")
+                .map_or(text.as_str(), |(_, name)| name)
+                .into());
+        }
         if self
             .yields
             .iter()
@@ -215,24 +249,28 @@ impl<'a> Machine<'a> {
         Ok(self.text(span))
     }
 
-    fn reserve(&mut self) -> usize {
+    pub(super) fn reserve(&mut self) -> usize {
         let id = self.states.len();
         self.states.push(String::new());
+        self.handlers.push(self.handler);
         id
     }
-    fn state(&mut self, code: String) -> usize {
+    pub(super) fn state(&mut self, code: String) -> usize {
         let id = self.reserve();
         self.states[id] = code;
         id
     }
-    fn goto(&self, target: usize) -> String {
+    pub(super) fn goto(&self, target: usize) -> String {
         format!("{}state={target};continue;", self.prefix)
     }
-    fn step(&mut self, code: String, next: usize) -> usize {
+    pub(super) fn step(&mut self, code: String, next: usize) -> usize {
         self.state(format!("{code};{}", self.goto(next)))
     }
 
-    fn build(mut self, function: &Function<'a>) -> Result<String> {
+    fn build(mut self, function: &'a Function<'a>) -> Result<String> {
+        if self.enhanced {
+            return self.build_enhanced(function);
+        }
         let finish = self.state(format!(
             "{}state=-1;return {{value:void 0,done:true}};",
             self.prefix
@@ -243,6 +281,7 @@ impl<'a> Machine<'a> {
             None,
             None,
         )?;
+        self.compact_states(first);
         let params = self.text(function.params.span);
         let params = if params.starts_with('(') {
             params
@@ -263,18 +302,29 @@ impl<'a> Machine<'a> {
             .states
             .iter()
             .enumerate()
+            .filter(|(_, body)| !body.is_empty())
             .map(|(id, body)| format!("case {id}:{{{body}}}"))
             .collect::<String>();
         let p = &self.prefix;
         self.hoisted.reverse();
         let hoisted = self.hoisted.join("\n");
-        Ok(format!(
+        let iterator_start = if self.iterable {
+            format!("const {p}iterator =")
+        } else {
+            "return".into()
+        };
+        let iterator_finish = if self.iterable {
+            format!("{p}iterator[Symbol.iterator]=function(){{return this;}};return {p}iterator;")
+        } else {
+            String::new()
+        };
+        let result = format!(
             r#"function {name}{params} {{
                 {locals}
                 {hoisted}
                 const {p}this = this;
                 let {p}state = {first}, {p}running = false;
-                return {{
+                {iterator_start} {{
                     next: function({p}input) {{
                         if ({p}running) throw new TypeError("Generator is already running");
                         {p}running = true;
@@ -303,8 +353,51 @@ impl<'a> Machine<'a> {
                         throw {p}error;
                     }}
                 }};
+                {iterator_finish}
             }}"#
-        ))
+        );
+        Ok(result)
+    }
+
+    // @ref LLP 0003#3-compiler-lowering-for-full-es2024--typescript-ibex-compile — avoid dispatch between straight-line generator steps
+    fn compact_states(&mut self, entry: usize) {
+        let assignment = format!("{}state=", self.prefix);
+        for _ in 0..self.states.len() {
+            let mut incoming = vec![0usize; self.states.len()];
+            incoming[entry] += 1;
+            for body in &self.states {
+                for (offset, _) in body.match_indices(&assignment) {
+                    let tail = &body[offset + assignment.len()..];
+                    let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+                    if let Ok(target) = tail[..digits].parse::<usize>() {
+                        incoming[target] += 1;
+                    }
+                }
+            }
+            let mut merged = false;
+            for (target, &count) in incoming.iter().enumerate() {
+                if count != 1 || self.states[target].is_empty() {
+                    continue;
+                }
+                let edge = self.goto(target);
+                let Some(from) = self.states.iter().position(|body| body.contains(&edge)) else {
+                    continue;
+                };
+                if from == target {
+                    continue;
+                }
+                // Suspension edges end in return, so only a continue edge can
+                // disappear. Enhanced machines keep their exception-region states.
+                let body = self.states[target].clone();
+                self.states[from] = self.states[from].replace(&edge, &body);
+                self.states[target].clear();
+                merged = true;
+                break;
+            }
+            if !merged {
+                break;
+            }
+        }
     }
 
     fn sequence(

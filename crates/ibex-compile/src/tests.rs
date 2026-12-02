@@ -379,7 +379,7 @@ fn typescript_enums_and_tsx_parse_and_verify() {
 fn syntax_and_unsupported_constructs_return_errors() {
     for source in [
         "function (",
-        "async function f(){await x;}",
+        "async function* f(){yield 1;}",
         "function f(...a){return a;} f(1); f(1,2);",
         "const f=()=>import('x');",
     ] {

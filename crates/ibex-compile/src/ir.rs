@@ -26,6 +26,7 @@ pub(crate) struct Ir {
     pub(crate) instructions: Vec<Instruction>,
     labels: usize,
     handlers: Vec<(Label, Label, Label, u8)>,
+    pub(crate) effectful_properties: bool,
 }
 
 impl Ir {
@@ -91,7 +92,9 @@ impl Ir {
         temp_start: u16,
         max_regs: &mut u16,
     ) -> Result<(Vec<u8>, Vec<ExceptionHandler>)> {
-        crate::opt::property_cse(&mut self, max_regs);
+        if !self.effectful_properties {
+            crate::opt::property_cse(&mut self, max_regs);
+        }
         self.forward_moves(temp_start);
         if self.handlers.is_empty() {
             crate::opt::peephole(&mut self, temp_start);

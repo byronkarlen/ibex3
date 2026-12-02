@@ -32,6 +32,30 @@ fn count(code: &[u8], opcode: Opcode) -> usize {
 }
 
 pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
+    // Phase 1 ceilings; j5 is tightened after folding continuation dispatch.
+    let budget = match id {
+        "boot-empty" => 6,
+        "boot-512str" | "boot-1400str" => 17,
+        "j1-1shape" | "j1-2shape" | "j1-4shape" => 191,
+        "j3-json-1m" => 69,
+        "j4-schema" => 236,
+        "j5-gen" => 222,
+        "j7-u8-16m" => 24,
+        "m-loop" => 29,
+        "m-call0" | "m-call1" => 39,
+        "m-call3" => 41,
+        "m-call-method" => 49,
+        "m-alloc-obj0" => 34,
+        "m-alloc-obj4" => 42,
+        "m-alloc-arr4" => 50,
+        "m-alloc-closure" => 43,
+        "m-alloc-concat" => 44,
+        _ => panic!("missing Phase 1 instruction budget for {id}"),
+    };
+    assert!(
+        opcodes(bytes).len() <= budget,
+        "{id}: instruction count exceeds {budget}"
+    );
     let bench = code(bytes, "benchMain");
     if id.starts_with("j1-") {
         assert_eq!(count(&bench, Opcode::GetById), 3, "{id}: inlined dot CSE");

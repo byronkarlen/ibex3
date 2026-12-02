@@ -3,26 +3,37 @@
 //! @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — Oxc frontend and AOT compiler
 
 mod aggregate;
+mod async_fn;
+mod class_lower;
 mod expr;
 mod facts;
 mod generator;
+mod generator_expr;
+mod generator_flow;
 mod ir;
+mod iter_lower;
 mod loops;
 mod lower;
+mod modules;
+mod object_rest;
 mod opt;
 mod pattern;
 mod pool;
+mod power;
 mod scope;
+mod spread;
 mod stmt;
+mod syntax;
 
-use std::{fmt, path::Path};
+use std::fmt;
 
 use ibex_bc::{ModuleBuilder, verify_function, verify_module_header};
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
-use oxc_transformer::{JsxRuntime, TransformOptions, Transformer};
+
+pub use modules::compile_file;
 
 #[derive(Clone, Debug)]
 pub struct CompileOptions {
@@ -65,8 +76,8 @@ pub(crate) type Result<T> = std::result::Result<T, CompileError>;
 /// Returns a complete artifact only after both verifier stages accept every function.
 ///
 /// Rest parameters currently require nonescaping direct calls of one known arity.
-/// Structured synchronous generators support direct yields and `.next`/`.return`/`.throw`;
-/// delegated yields and suspension through try/finally require further lowering.
+/// Generators and async functions share closure-backed suspension and exception
+/// states. Delegated yields, async generators and top-level await are not lowered.
 pub fn compile_source(
     source: &str,
     opts: &CompileOptions,
@@ -80,7 +91,7 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
     if opts.is_typescript {
         source_type = source_type.with_typescript(true);
     }
-    let source = generator::lower(source, source_type)?;
+    let source = lower_syntax(source, source_type, &opts.filename)?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &source, source_type).parse();
     if !parsed.diagnostics.is_empty() {
@@ -97,23 +108,7 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
                 .join("\n"),
         ));
     }
-    let mut program = parsed.program;
-    if source_type.is_typescript() || source_type.is_jsx() {
-        let semantic = SemanticBuilder::new().with_enum_eval(true).build(&program);
-        if !semantic.diagnostics.is_empty() {
-            return Err(CompileError::new(format!("{:?}", semantic.diagnostics)));
-        }
-        let mut options = TransformOptions::default();
-        options.jsx.runtime = JsxRuntime::Classic;
-        let transformed = Transformer::new(&allocator, Path::new(&opts.filename), &options)
-            .build_with_scoping(semantic.semantic.into_scoping(), &mut program);
-        if !transformed.diagnostics.is_empty() {
-            return Err(CompileError::new(format!(
-                "TypeScript transform: {:?}",
-                transformed.diagnostics
-            )));
-        }
-    }
+    let program = parsed.program;
     let semantic = SemanticBuilder::new()
         .with_build_nodes(true)
         .with_check_syntax_error(true)
@@ -158,6 +153,17 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn lower_syntax(source: &str, ty: SourceType, filename: &str) -> Result<String> {
+    let source = syntax::normalize(source, ty, filename)?;
+    let source = class_lower::lower(&source, ty)?;
+    let source = syntax::methods(&source, ty)?;
+    let source = iter_lower::lower(&source, ty)?;
+    let source = async_fn::lower(&source, ty)?;
+    generator::lower(&source, ty)
+}
+
+#[cfg(test)]
+mod es2024_tests;
 #[cfg(test)]
 mod optimization_tests;
 #[cfg(test)]

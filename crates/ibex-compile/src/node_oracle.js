@@ -1,0 +1,111 @@
+// Test-only .ibc interpreter. Native values and globals are supplied by Node,
+// independently of the VM, so compiler extensions can be tested before runtime lanes land.
+function executeIbc(blob, widths) {
+  const u16 = p => blob.readUInt16LE(p), u32 = p => blob.readUInt32LE(p);
+  const globals = Object.create(globalThis);
+  const strings = Array.from({length:u32(20)}, (_,i) => {
+    const p=u32(16)+i*16, start=u32(p);
+    return blob.subarray(start,start+u32(p+4)).toString(blob[p+8]?'utf16le':'utf8');
+  });
+  function literal(p) {
+    switch(blob[p]) {
+      case 0:return undefined; case 1:return null; case 2:return !!blob[p+1];
+      case 3:return blob.readDoubleLE(p+1); case 4:return strings[u32(p+1)];
+      default:throw Error('bad literal');
+    }
+  }
+  const functions = Array.from({length:u32(8)}, (_,i) => {
+    const p=u32(48)+i*28;
+    return {start:u32(52)+u32(p),end:u32(p+4),regs:u16(p+18),handlers:Array.from({length:u16(p+16)},(_,j)=>{
+      const e=u32(60)+(u32(p+12)+j)*16;
+      return {start:u32(e),end:u32(e+4),target:u32(e+8),reg:u16(e+12)};
+    })};
+  });
+  function closure(id, upvalues=[]) {
+    const f=function(...args) {return frame(id,args,this,upvalues);};
+    f.upvalues=upvalues;
+    return f;
+  }
+  function frame(id,args,receiver,upvalues) {
+    const f=functions[id],r=Array(f.regs).fill(undefined);
+    for(let i=0;i<args.length && i<r.length;i++)r[i]=args[i];
+    let pc=0,fuel=1000000;
+    while(pc<f.end) {
+      if(--fuel===0)throw Error('oracle fuel exhausted');
+      const p=f.start+pc,op=blob[p],a=blob[p+1],b=blob[p+2],c=blob[p+3];
+      let next=pc+widths[op];
+      try {
+        switch(op) {
+          case 0x00:return r[a]; case 0x01:return;
+          case 0x02:r[a]=r[b];break; case 0x03:r[a]=undefined;break;
+          case 0x04:r[a]=null;break; case 0x05:r[a]=true;break;case 0x06:r[a]=false;break;
+          case 0x07:r[a]=0;break;case 0x08:r[a]=blob.readInt8(p+2);break;
+          case 0x09:r[a]=blob.readInt32LE(p+2);break;
+          case 0x0a:r[a]=blob.readDoubleLE(u32(24)+u16(p+2)*8);break;
+          case 0x0b:r[a]=strings[u32(p+2)];break;
+          case 0x0c:r[a]=globals;break;case 0x0d:r[a]=receiver;break;
+          case 0x10:case 0x11:r[a]=r[b]+r[c];break;
+          case 0x12:case 0x13:r[a]=r[b]-r[c];break;
+          case 0x14:case 0x15:r[a]=r[b]*r[c];break;
+          case 0x16:case 0x17:r[a]=r[b]/r[c];break;
+          case 0x18:r[a]=r[b]%r[c];break;case 0x19:r[a]=-r[b];break;
+          case 0x1a:r[a]=r[b]&r[c];break;case 0x1b:r[a]=r[b]|r[c];break;
+          case 0x1c:r[a]=r[b]^r[c];break;case 0x1d:r[a]=~r[b];break;
+          case 0x1e:r[a]=r[b]<<r[c];break;case 0x1f:r[a]=r[b]>>r[c];break;
+          case 0x20:r[a]=r[b]>>>r[c];break;case 0x21:r[a]=!r[b];break;
+          case 0x22:r[a]=typeof r[b];break;
+          case 0x23:r[a]=r[b]+blob.readInt8(p+3);break;
+          case 0x24:r[a]=r[b]&blob.readInt8(p+3);break;
+          case 0x28:r[a]=r[b]==r[c];break;case 0x29:r[a]=r[b]!=r[c];break;
+          case 0x2a:r[a]=r[b]===r[c];break;case 0x2b:r[a]=r[b]!==r[c];break;
+          case 0x2c:r[a]=r[b]<r[c];break;case 0x2d:r[a]=r[b]<=r[c];break;
+          case 0x2e:r[a]=r[b]>r[c];break;case 0x2f:r[a]=r[b]>=r[c];break;
+          case 0x30:next=pc+blob.readInt16LE(p+1);break;
+          case 0x31:next=pc+blob.readInt32LE(p+1);break;
+          case 0x32:if(r[a])next=pc+blob.readInt16LE(p+2);break;
+          case 0x33:if(!r[a])next=pc+blob.readInt16LE(p+2);break;
+          case 0x34:case 0x35:if(r[a]<r[b])next=pc+blob.readInt16LE(p+3);break;
+          case 0x36:if(r[a]<=r[b])next=pc+blob.readInt16LE(p+3);break;
+          case 0x37:if(r[a]===r[b])next=pc+blob.readInt16LE(p+3);break;
+          case 0x38:if(r[a]!==r[b])next=pc+blob.readInt16LE(p+3);break;
+          case 0x39:if(++r[a]<r[b])next=pc+blob.readInt16LE(p+3);break;
+          case 0x40:r[a]={};break;
+          case 0x41:{
+            const t=u32(u32(32)+u16(p+2)*4);r[a]={};
+            for(let i=0;i<u16(t);i++){const k=t+2+i*13;Object.defineProperty(r[a],strings[u32(k)],{value:literal(k+4),writable:true,enumerable:true,configurable:true});}
+            break;
+          }
+          case 0x42:r[a]=r[b][strings[u16(p+3)]];break;
+          case 0x43:r[a][strings[u16(p+3)]]=r[b];break;
+          case 0x44:r[a]=globals[strings[u16(p+2)]];break;
+          case 0x45:globals[strings[u16(p+2)]]=r[a];break;
+          case 0x46:r[a]=r[b][r[c]];break;case 0x47:r[a][r[b]]=r[c];break;
+          case 0x48:r[a]=[];break;
+          case 0x49:{const t=u32(u32(40)+u16(p+2)*4);r[a]=Array.from({length:u32(t)},(_,i)=>literal(t+4+i*9));break;}
+          case 0x4a:r[a].push(r[b]);break;case 0x4b:r[a]=r[b].length;break;
+          case 0x4c:r[a][Reflect.ownKeys(r[a])[b]]=r[c];break;
+          case 0x4d:r[a]=Object.create(r[b]);break;
+          case 0x4e:r[a]=delete r[b][strings[u16(p+3)]];break;
+          case 0x4f:r[a]=delete r[b][r[c]];break;
+          case 0x50:r[a]=closure(u16(p+2),Array(blob[p+4]).fill(undefined));break;
+          case 0x51:r[a].upvalues[b]=r[c];break;case 0x52:r[a]=upvalues[b];break;
+          case 0x53:r[a]={value:r[b]};break;case 0x54:r[a]=r[b].value;break;
+          case 0x55:r[a].value=r[b];break;
+          case 0x56:r[a]=Reflect.apply(r[b],r[b+1],r.slice(b+2,b+2+c));break;
+          case 0x57:r[a]=Reflect.construct(r[b],r.slice(b+2,b+2+c));break;
+          case 0x60:throw r[a];case 0x61:r[a]=r[b] instanceof r[c];break;
+          case 0x62:r[a]=r[b] in r[c];break;
+          default:throw Error('unsupported opcode '+op);
+        }
+        pc=next;
+      } catch(error) {
+        const handler=f.handlers.find(h=>pc>=h.start && pc<h.end);
+        if(!handler)throw error;
+        r[handler.reg]=error;pc=handler.target;
+      }
+    }
+    throw Error('fell off bytecode');
+  }
+  frame(u32(12),[],undefined,[]);
+  return globals.benchMain();
+}

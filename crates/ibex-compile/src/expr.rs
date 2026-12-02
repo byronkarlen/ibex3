@@ -138,6 +138,21 @@ impl<'a> Lower<'_, '_, 'a> {
             ),
             Expression::NullLiteral(_) => self.emit(Opcode::LoadNull, &[dst]),
             Expression::StringLiteral(s) => self.string(dst, &s.value.display().to_string()),
+            Expression::BigIntLiteral(n) => {
+                let base = self.alloc_n(3)?;
+                self.get_global(base, "BigInt")?;
+                self.emit(Opcode::LoadUndef, &[base + 1]);
+                self.string(base + 2, n.value.as_str());
+                self.emit(Opcode::Call, &[dst, base, 1]);
+            }
+            Expression::RegExpLiteral(r) => {
+                let base = self.alloc_n(4)?;
+                self.get_global(base, "RegExp")?;
+                self.emit(Opcode::LoadUndef, &[base + 1]);
+                self.string(base + 2, r.regex.pattern.text.as_str());
+                self.string(base + 3, &r.regex.flags.to_string());
+                self.emit(Opcode::Construct, &[dst, base, 2]);
+            }
             Expression::Identifier(id) => {
                 self.load_binding(dst, self.analysis.symbol(id), id.name.as_str())?
             }
@@ -287,11 +302,7 @@ impl<'a> Lower<'_, '_, 'a> {
         if let Some(opcode) = opt::binary_opcode(op, numeric) {
             self.emit(opcode, &[dst, a, b]);
         } else if op == "**" {
-            let math = self.alloc()?;
-            self.get_global(math, "Math")?;
-            let pow = self.alloc()?;
-            self.get_id(pow, math, "pow")?;
-            self.call_registers(dst, pow, Some(math), &[a, b])?;
+            self.power(dst, a, b)?;
         } else {
             return Err(CompileError::new(format!("unsupported operator {op}")));
         }
@@ -456,9 +467,7 @@ impl<'a> Lower<'_, '_, 'a> {
         optional: bool,
     ) -> Result<()> {
         if arguments.iter().any(|a| a.as_expression().is_none()) {
-            return Err(CompileError::new(
-                "spread arguments require a dynamic call-window ABI",
-            ));
+            return self.spread_call(callee, arguments, dst, construct);
         }
         let callee = callee.without_parentheses();
         if !construct && !optional && self.inline_call(callee, arguments, dst)? {

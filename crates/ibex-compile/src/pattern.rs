@@ -3,7 +3,10 @@
 use ibex_bc::Opcode;
 use oxc_ast::ast::*;
 
-use crate::{CompileError, Result, lower::Lower};
+use crate::{
+    Result,
+    lower::{Key, Lower},
+};
 
 impl<'a> Lower<'_, '_, 'a> {
     pub fn default_value(&mut self, value: u8, default: &Expression<'a>) -> Result<()> {
@@ -47,17 +50,19 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
             }
             BindingPattern::ObjectPattern(p) => {
-                if p.rest.is_some() {
-                    return Err(CompileError::new(
-                        "object rest destructuring is unsupported",
-                    ));
-                }
+                let mut excluded = Vec::new();
                 for property in &p.properties {
-                    let key = self.property_key(&property.key)?;
+                    let key = self.rest_key(&property.key, p.rest.is_some())?;
+                    let property_mark = self.mark();
                     let item = self.alloc()?;
                     self.get_key(item, value, &key);
                     self.bind_pattern(&property.value, item)?;
-                    self.release(mark);
+                    self.release(property_mark);
+                    excluded.push(key);
+                }
+                if let Some(rest) = &p.rest {
+                    let object = self.object_rest(value, &excluded)?;
+                    self.bind_pattern(&rest.argument, object)?;
                 }
             }
         }
@@ -95,14 +100,22 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
             }
             AssignmentTarget::ObjectAssignmentTarget(p) => {
-                if p.rest.is_some() {
-                    return Err(CompileError::new("object rest assignment is unsupported"));
-                }
+                let mut excluded = Vec::new();
+                let has_rest = p.rest.is_some();
                 for property in &p.properties {
+                    let key = match property {
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                            Key::Id(self.atom(p.binding.name.as_str())?)
+                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                            self.rest_key(&p.name, has_rest)?
+                        }
+                    };
+                    let property_mark = self.mark();
                     let item = self.alloc()?;
+                    self.get_key(item, value, &key);
                     match property {
                         AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
-                            self.get_id(item, value, p.binding.name.as_str())?;
                             if let Some(init) = &p.init {
                                 self.default_value(item, init)?;
                             }
@@ -113,12 +126,15 @@ impl<'a> Lower<'_, '_, 'a> {
                             )?;
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
-                            let key = self.property_key(&p.name)?;
-                            self.get_key(item, value, &key);
                             self.assign_default(&p.binding, item)?;
                         }
                     }
-                    self.release(mark);
+                    self.release(property_mark);
+                    excluded.push(key);
+                }
+                if let Some(rest) = &p.rest {
+                    let object = self.object_rest(value, &excluded)?;
+                    self.assign_pattern(&rest.target, object)?;
                 }
             }
             _ => {
@@ -128,6 +144,30 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         self.release(mark);
         Ok(())
+    }
+
+    fn rest_key(&mut self, key: &PropertyKey<'a>, rest: bool) -> Result<Key> {
+        let key = self.property_key(key)?;
+        if !rest {
+            return Ok(key);
+        }
+        if let Key::Register(reg) = key {
+            let object = self.alloc()?;
+            self.emit(Opcode::NewObject, &[object, 1]);
+            let zero = self.alloc()?;
+            self.number(zero, 0.0)?;
+            self.emit(Opcode::PutByVal, &[object, reg, zero]);
+            let reflect = self.alloc()?;
+            self.get_global(reflect, "Reflect")?;
+            let method = self.alloc()?;
+            self.get_id(method, reflect, "ownKeys")?;
+            let keys = self.alloc()?;
+            self.call_registers(keys, method, Some(reflect), &[object])?;
+            self.emit(Opcode::GetByVal, &[reg, keys, zero]);
+            Ok(Key::Register(reg))
+        } else {
+            Ok(key)
+        }
     }
 
     fn assign_default(

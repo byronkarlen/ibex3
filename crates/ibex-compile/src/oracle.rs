@@ -21,6 +21,8 @@ enum Value {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Native {
     Array,
+    ArrayIterator,
+    IteratorNext,
     Push,
     Slice,
     ObjectKeys,
@@ -137,6 +139,9 @@ impl<'a> Oracle<'a> {
             Self::put(&object, name, Value::Native(native));
         }
         globals.insert("Object".into(), object);
+        let symbol = Value::Object(Rc::default());
+        Self::put(&symbol, "iterator", Value::String("@@iterator".into()));
+        globals.insert("Symbol".into(), symbol);
         let math = Value::Object(Rc::default());
         Self::put(&math, "pow", Value::Native(Native::Pow));
         globals.insert("Math".into(), math);
@@ -200,6 +205,7 @@ impl<'a> Oracle<'a> {
                 "length" => Value::Number(array.borrow().len() as f64),
                 "push" => Value::Native(Native::Push),
                 "slice" => Value::Native(Native::Slice),
+                "@@iterator" => Value::Native(Native::ArrayIterator),
                 _ => key
                     .parse::<usize>()
                     .ok()
@@ -276,6 +282,23 @@ impl<'a> Oracle<'a> {
             Value::Native(native) => {
                 let argument = args.first().cloned().unwrap_or(Value::Undefined);
                 Ok(match native {
+                    Native::ArrayIterator => {
+                        let iterator = Value::Object(Rc::default());
+                        Self::put(&iterator, "source", this);
+                        Self::put(&iterator, "index", Value::Number(0.0));
+                        Self::put(&iterator, "next", Value::Native(Native::IteratorNext));
+                        iterator
+                    }
+                    Native::IteratorNext => {
+                        let source = Self::get(&this, "source");
+                        let index = Self::get(&this, "index").number();
+                        let length = Self::get(&source, "length").number();
+                        let result = Value::Object(Rc::default());
+                        Self::put(&result, "done", Value::Bool(index >= length));
+                        Self::put(&result, "value", Self::get(&source, &index.to_string()));
+                        Self::put(&this, "index", Value::Number(index + 1.0));
+                        result
+                    }
                     Native::Array => {
                         if args.len() == 1 && matches!(argument, Value::Number(_)) {
                             Value::Array(Rc::new(RefCell::new(vec![

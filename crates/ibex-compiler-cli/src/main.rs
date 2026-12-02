@@ -2,7 +2,7 @@
 
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
-use ibex_compile::{CompileOptions, compile_source};
+use ibex_compile::{CompileOptions, compile_file};
 
 const USAGE: &str = "Usage: ibex3c <input.js|mjs|ts|tsx> -o <output.ibc> [--disasm] [--typescript]";
 
@@ -51,13 +51,11 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
 }
 
 fn run(args: Arguments) -> Result<(), String> {
-    let source = std::fs::read_to_string(&args.input)
-        .map_err(|e| format!("{}: {e}", args.input.display()))?;
     let options = CompileOptions {
         is_typescript: args.typescript,
         filename: args.input.to_string_lossy().into_owned(),
     };
-    let bytes = compile_source(&source, &options).map_err(|e| e.to_string())?;
+    let bytes = compile_file(&args.input, &options).map_err(|e| e.to_string())?;
     let module = ibex_bc::verify_module_header(&bytes).map_err(|e| e.to_string())?;
     std::fs::write(&args.output, &bytes).map_err(|e| format!("{}: {e}", args.output.display()))?;
     if args.disasm {
@@ -155,6 +153,44 @@ mod tests {
         std::fs::write(&input, "function (").unwrap();
         let error = run(config()).unwrap_err();
         assert!(error.contains("input.ts"));
+        assert_eq!(std::fs::read(&output).unwrap(), bytes);
+    }
+
+    #[test]
+    fn links_relative_imports_and_preserves_artifact_on_dependency_error() {
+        let directory =
+            std::env::temp_dir().join(format!("ibex3c-test-{}-imports", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let dependency = directory.join("dependency.ts");
+        let input = directory.join("input.mjs");
+        let output = directory.join("output.ibc");
+        std::fs::write(&dependency, "export const value:number=3;").unwrap();
+        std::fs::write(
+            &input,
+            "import {value} from './dependency.ts';globalThis.answer=value;",
+        )
+        .unwrap();
+        let config = || Arguments {
+            input: input.clone(),
+            output: output.clone(),
+            disasm: false,
+            typescript: false,
+        };
+        run(config()).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        let module = ibex_bc::verify_module_header(&bytes).unwrap();
+        for id in 0..module.header.num_functions {
+            ibex_bc::verify_function(&module, id).unwrap();
+        }
+        std::fs::write(&dependency, "function (").unwrap();
+        assert!(run(config()).unwrap_err().contains("dependency.ts"));
         assert_eq!(std::fs::read(&output).unwrap(), bytes);
     }
 }
