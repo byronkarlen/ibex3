@@ -16,11 +16,13 @@ use crate::{
 
 impl<'a> Lower<'_, '_, 'a> {
     pub fn push_loop(&mut self, end: Label, step: Label, labels: Vec<String>) {
+        let depth = self.finalizers.len();
         self.controls.push(Control {
             labels,
             break_to: end,
             continue_to: Some(step),
-            finally_depth: self.finalizers.len(),
+            break_finally_depth: depth,
+            continue_finally_depth: depth,
             unlabeled_break: true,
         });
     }

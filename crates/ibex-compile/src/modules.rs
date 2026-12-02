@@ -1,48 +1,60 @@
-//! Static file linking with isolated module scopes and live getter-backed bindings.
+//! Per-file AST-direct ES module compilation with static `ResolveExport` validation,
+//! cell-backed live-export getters, and per-function `source_file_str` debug attribution.
+//!
+//! Zero source concatenation and zero `Codegen` round-trips: each file is parsed once
+//! into a shared arena with its true `SourceType` and its own original `LineIndex`.
 //!
 //! @ref LLP 0003#3-compiler-lowering-for-full-es2024--typescript-ibex-compile — static modules and standalone exports
+//! @ref LLP 0005.003#step-0--delete-syntaxnormalize-codegen-round-trip--add-per-function-file-attribution — per-file AST module compilation
 
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
+use ibex_bc::{FuncBuild, ModuleBuilder, Opcode, verify_function, verify_module_header};
 use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, ast::*};
 use oxc_parser::Parser;
-use oxc_semantic::{SemanticBuilder, SymbolId};
-use oxc_span::{GetSpan, SourceType, Span};
+use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
+use oxc_span::{GetSpan, SourceType};
 
-use crate::{CompileError, CompileOptions, Result, compile_source, syntax};
+use crate::{
+    CompileError, CompileOptions, Result,
+    debug_info::LineIndex,
+    ir::Ir,
+    lower::Lower,
+    pool::Pools,
+    scope::{Analysis, ImportTarget, ModuleExport, ModulePlan, Unit},
+};
 
-/// Compile an entry file and its relative static imports. Package resolution,
-/// dynamic import, and cyclic module evaluation require a host module loader.
+/// Compile an entry file and its relative static imports directly from per-file Oxc ASTs.
+/// Package resolution, dynamic import, and cyclic module evaluation require a host module loader.
 pub fn compile_file(path: &Path, options: &CompileOptions) -> Result<Vec<u8>> {
-    let mut graph = Graph::default();
+    let allocator = Allocator::default();
+    let mut graph = Graph::new(&allocator);
     let entry = graph.load(path, options.is_typescript)?;
-    let source = if graph.files.len() == 1 && graph.files[entry].dependencies.is_empty() {
-        graph.files[entry].source.clone()
-    } else {
-        graph.link()?
-    };
-    compile_source(
-        &source,
-        &CompileOptions {
-            is_typescript: false,
-            filename: path.to_string_lossy().into_owned(),
-        },
-    )
+    if graph.files.len() == 1 && graph.files[entry].dependencies.is_empty() {
+        let file = graph.files.pop().unwrap();
+        let entry_name = path.to_string_lossy().into_owned();
+        return crate::compile_parsed(file.source, file.program, file.semantic, &entry_name)
+            .map_err(|e| CompileError::new(format!("{entry_name}: {e}")));
+    }
+    graph.compile_bundle(path, entry)
 }
 
-#[derive(Default)]
-struct Graph {
-    files: Vec<File>,
+struct Graph<'a> {
+    allocator: &'a Allocator,
+    files: Vec<File<'a>>,
     ids: HashMap<PathBuf, usize>,
     visiting: HashSet<PathBuf>,
 }
-struct File {
+
+struct File<'a> {
     path: PathBuf,
-    source: String,
+    source: &'a str,
+    program: &'a Program<'a>,
+    semantic: Semantic<'a>,
     dependencies: HashMap<String, usize>,
 }
 
@@ -50,7 +62,16 @@ fn io_error(path: &Path, error: impl std::fmt::Display) -> CompileError {
     CompileError::new(format!("{}: {error}", path.display()))
 }
 
-impl Graph {
+impl<'a> Graph<'a> {
+    fn new(allocator: &'a Allocator) -> Self {
+        Self {
+            allocator,
+            files: Vec::new(),
+            ids: HashMap::new(),
+            visiting: HashSet::new(),
+        }
+    }
+
     fn load(&mut self, path: &Path, typescript: bool) -> Result<usize> {
         let path = path.canonicalize().map_err(|e| io_error(path, e))?;
         if self.visiting.contains(&path) {
@@ -63,7 +84,8 @@ impl Graph {
             return Ok(id);
         }
         self.visiting.insert(path.clone());
-        let source = std::fs::read_to_string(&path).map_err(|e| io_error(&path, e))?;
+        let raw = std::fs::read_to_string(&path).map_err(|e| io_error(&path, e))?;
+        let source: &'a str = self.allocator.alloc_str(&raw);
         let ty = SourceType::from_path(&path)
             .unwrap_or_default()
             .with_module(true);
@@ -72,19 +94,40 @@ impl Graph {
         } else {
             ty
         };
-        let source = syntax::normalize(&source, ty, &path.to_string_lossy())
-            .map_err(|e| io_error(&path, e))?;
-        let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, &source, SourceType::mjs()).parse();
+        let parsed = Parser::new(self.allocator, source, ty).parse();
         if !parsed.diagnostics.is_empty() {
-            return Err(io_error(&path, format!("{:?}", parsed.diagnostics)));
+            return Err(io_error(
+                &path,
+                parsed
+                    .diagnostics
+                    .iter()
+                    .map(|d| d.clone().render_with_source_code(source).to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ));
+        }
+        let program: &'a Program<'a> = self.allocator.alloc(parsed.program);
+        let built = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .with_check_syntax_error(true)
+            .build(program);
+        if !built.diagnostics.is_empty() {
+            return Err(io_error(
+                &path,
+                built
+                    .diagnostics
+                    .iter()
+                    .map(|d| d.clone().render_with_source_code(source).to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ));
         }
         let mut dependencies = HashMap::new();
-        for statement in &parsed.program.body {
+        for statement in &program.body {
             let specifier = match statement {
-                Statement::ImportDeclaration(d) => Some(&d.source),
-                Statement::ExportFromDeclaration(d) => Some(&d.source),
-                Statement::ExportAllDeclaration(d) => Some(&d.source),
+                Statement::ImportDeclaration(d) if !d.import_kind.is_type() => Some(&d.source),
+                Statement::ExportFromDeclaration(d) if !d.export_kind.is_type() => Some(&d.source),
+                Statement::ExportAllDeclaration(d) if !d.export_kind.is_type() => Some(&d.source),
                 _ => None,
             };
             if let Some(specifier) = specifier {
@@ -108,35 +151,237 @@ impl Graph {
         self.files.push(File {
             path,
             source,
+            program,
+            semantic: built.semantic,
             dependencies,
         });
         Ok(id)
     }
 
-    fn link(&self) -> Result<String> {
-        let meta = self
+    fn compile_bundle(self, entry_path: &Path, entry_idx: usize) -> Result<Vec<u8>> {
+        let num_files = self.files.len();
+        // 1. Validate static export/import graph (Lane C ResolveExport).
+        let meta: Vec<ModuleMeta> = self
             .files
             .iter()
             .enumerate()
             .map(|(id, file)| analyze_module(file, id))
             .collect::<Result<Vec<_>>>()?;
         validate_graph(&self.files, &meta)?;
-        let all = self
-            .files
-            .iter()
-            .map(|f| f.source.as_str())
-            .collect::<String>();
-        let p = syntax::prefix(&all, "module");
-        let mut output = String::new();
-        for id in 0..self.files.len() {
-            output.push_str(&format!("const {p}{id}={{}};\n"));
-        }
+
+        // 2. Detect whether any module references unresolved `arguments`.
+        let any_uses_arguments = self.files.iter().any(|file| {
+            let scoping = file.semantic.scoping();
+            file.semantic.nodes().iter().any(|n| {
+                if let AstKind::IdentifierReference(id) = n.kind()
+                    && id.name == "arguments"
+                    && id
+                        .reference_id
+                        .get()
+                        .and_then(|r| scoping.get_reference(r).symbol_id())
+                        .is_none()
+                {
+                    scoping
+                        .scope_ancestors(n.scope_id())
+                        .any(|s| scoping.scope_flags(s).is_function() && !scoping.scope_flags(s).is_arrow())
+                } else {
+                    false
+                }
+            })
+        });
+
+        // 3. Build per-file ModulePlans.
+        let mut plans = Vec::with_capacity(num_files);
         for (id, file) in self.files.iter().enumerate() {
             let star_bindings = resolved_star_exports(&meta, id);
-            output.push_str(&link_file(file, id, &p, &star_bindings)?);
+            plans.push(build_module_plan(
+                file,
+                id,
+                &star_bindings,
+                any_uses_arguments,
+            )?);
         }
-        Ok(output)
+
+        let mut sources = Vec::with_capacity(num_files);
+        let mut paths = Vec::with_capacity(num_files);
+        let mut file_programs = Vec::with_capacity(num_files);
+        let mut semantics = Vec::with_capacity(num_files);
+        for file in self.files {
+            sources.push(file.source);
+            paths.push(file.path);
+            file_programs.push(file.program);
+            semantics.push(file.semantic);
+        }
+
+        // 4. Analyze each module AST independently.
+        let mut analyses = Vec::with_capacity(num_files);
+        for ((prog, sem), plan) in file_programs
+            .into_iter()
+            .zip(semantics)
+            .zip(plans)
+        {
+            analyses.push(Analysis::new_with_module(prog, sem, Some(plan))?);
+        }
+
+        // 5. Reserve ALL atoms across ALL modules before arbitrary string literals.
+        let mut module = ModuleBuilder::new();
+        let mut pools = Pools::default();
+        let mut all_atoms = Vec::<String>::new();
+        if any_uses_arguments {
+            all_atoms.extend(
+                ["Function", "prototype", "call", "apply", "Reflect"].map(str::to_string),
+            );
+        }
+        for analysis in &analyses {
+            all_atoms.extend(analysis.atom_names());
+        }
+        all_atoms.sort();
+        all_atoms.dedup();
+        for name in all_atoms {
+            if module.intern_string(&name) > u16::MAX as u32 {
+                return Err(CompileError::new(
+                    "more than 65536 identifier/property atoms",
+                ));
+            }
+        }
+
+        let entry_name = entry_path.to_string_lossy().into_owned();
+        let entry_file_str = module.set_source_file(&entry_name);
+
+        // 6. Compute function ID bases:
+        //    fn#0 = bundle bootstrap
+        //    fn#1 = shared ArgsPrepare (only if any_uses_arguments)
+        //    then each module's functions contiguously.
+        let args_prep_fn_id: Option<u16> = any_uses_arguments.then_some(1);
+        let mut cursor: usize = if any_uses_arguments { 2 } else { 1 };
+        let mut fn_bases = Vec::with_capacity(num_files);
+        for analysis in &analyses {
+            if cursor + analysis.functions.len() > u16::MAX as usize + 1 {
+                return Err(CompileError::new("more than 65536 functions across modules"));
+            }
+            fn_bases.push(cursor as u16);
+            cursor += analysis.functions.len();
+        }
+
+        // 7. Emit fn#0: bundle bootstrap entry function.
+        let bootstrap = build_bundle_entry(&mut module, &mut pools, &fn_bases, args_prep_fn_id)?;
+        let boot_id = module.add_function(bootstrap);
+        debug_assert_eq!(boot_id, 0);
+        module.set_func_source_file_id(boot_id, entry_file_str);
+
+        // 8. Emit fn#1: shared ArgsPrepare helper (if any module uses `arguments`).
+        if any_uses_arguments {
+            let empty_line_index = LineIndex::new("");
+            let prep_fn = build_shared_args_prepare(&mut module, &mut pools, &empty_line_index)?;
+            let prep_id = module.add_function(prep_fn);
+            debug_assert_eq!(prep_id, 1);
+            module.set_func_source_file_id(prep_id, entry_file_str);
+        }
+
+        // 9. Compile each module directly from its own AST, LineIndex, and source_file_str.
+        for mod_idx in 0..num_files {
+            let line_index = LineIndex::new(sources[mod_idx]);
+            let file_label = if mod_idx == entry_idx {
+                entry_name.clone()
+            } else {
+                paths[mod_idx].to_string_lossy().into_owned()
+            };
+            let file_str_id = module.intern_string(&file_label);
+            let fn_base = fn_bases[mod_idx];
+            let analysis = &analyses[mod_idx];
+            for (local_id, unit) in analysis.functions.iter().enumerate() {
+                let (function, lines) =
+                    Lower::new_with_base(&mut module, &mut pools, analysis, local_id as u16, fn_base)?
+                        .compile(*unit, &line_index)?;
+                let actual_id = module.add_function(function);
+                debug_assert_eq!(actual_id, fn_base + local_id as u16);
+                module.set_func_source_file_id(actual_id, file_str_id);
+                if !lines.is_empty() {
+                    module.set_func_line_table(actual_id, lines);
+                }
+            }
+        }
+
+        module.set_entry(0);
+        let bytes = module.finish();
+        let view = verify_module_header(&bytes).map_err(|e| CompileError::new(e.to_string()))?;
+        for id in 0..view.header.num_functions {
+            verify_function(&view, id).map_err(|e| CompileError::new(e.to_string()))?;
+        }
+        Ok(bytes)
     }
+}
+
+fn build_bundle_entry(
+    module: &mut ModuleBuilder,
+    _pools: &mut Pools,
+    fn_bases: &[u16],
+    args_prep_fn_id: Option<u16>,
+) -> Result<FuncBuild> {
+    let mut ir = Ir::default();
+    // r0 = modules_arr, r1 = args_state (if needed), r2 = scratch1, r3 = scratch2
+    let mods_arr = 0u8;
+    let args_state = 1u8;
+    let tmp = 2u8;
+    let ign = 3u8;
+
+    let [lo, hi] = (fn_bases.len() as u16).to_le_bytes();
+    ir.emit(Opcode::NewArray, &[mods_arr, lo, hi]);
+    for _ in 0..fn_bases.len() {
+        ir.emit(Opcode::NewObject, &[tmp, 4]);
+        ir.emit(Opcode::ArrayPush, &[mods_arr, tmp]);
+    }
+    if let Some(prep_id) = args_prep_fn_id {
+        let [lo, hi] = 3u16.to_le_bytes();
+        ir.emit(Opcode::NewArray, &[args_state, lo, hi]);
+        ir.emit(Opcode::LoadUndef, &[tmp]);
+        ir.emit(Opcode::ArrayPush, &[args_state, tmp]);
+        ir.emit(Opcode::ArrayPush, &[args_state, tmp]);
+        let [pa, pb] = prep_id.to_le_bytes();
+        ir.emit(Opcode::NewClosure, &[tmp, pa, pb, 0]);
+        ir.emit(Opcode::ArrayPush, &[args_state, tmp]);
+    }
+    for &base in fn_bases {
+        let [a, b] = base.to_le_bytes();
+        ir.emit(Opcode::NewClosure, &[tmp, a, b, 0]);
+        if args_prep_fn_id.is_some() {
+            ir.emit(Opcode::Call2, &[ign, tmp, mods_arr, args_state]);
+        } else {
+            ir.emit(Opcode::Call1, &[ign, tmp, mods_arr]);
+        }
+    }
+    ir.emit(Opcode::RetUndef, &[]);
+    let mut max_regs = 4u16;
+    let empty = LineIndex::new("");
+    let (code, handlers, _) = ir.finish(0, 0, &mut max_regs, &empty)?;
+    Ok(FuncBuild {
+        name_str: module.intern_string("<ibex-module-graph>"),
+        num_regs: max_regs.max(1),
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code,
+        handlers,
+    })
+}
+
+fn build_shared_args_prepare(
+    module: &mut ModuleBuilder,
+    pools: &mut Pools,
+    line_index: &LineIndex<'_>,
+) -> Result<FuncBuild> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, "", SourceType::mjs()).parse();
+    let semantic = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .build(&parsed.program)
+        .semantic;
+    let mut analysis = Analysis::new(&parsed.program, semantic)?;
+    let prep_local = analysis.push_helper_unit(Unit::ArgsPrepare);
+    let (func, _) =
+        Lower::new(module, pools, &analysis, prep_local)?.compile(Unit::ArgsPrepare, line_index)?;
+    Ok(func)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,20 +412,45 @@ struct ModuleMeta {
     indirects_to_check: Vec<(usize, String)>,
 }
 
-fn analyze_module(file: &File, id: usize) -> Result<ModuleMeta> {
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &file.source, SourceType::mjs()).parse();
-    if !parsed.diagnostics.is_empty() {
-        return Err(io_error(&file.path, format!("{:?}", parsed.diagnostics)));
+fn is_value_declaration(decl: &Declaration<'_>) -> bool {
+    match decl {
+        Declaration::VariableDeclaration(d) => !d.declare,
+        Declaration::FunctionDeclaration(f) => f.body.is_some(),
+        Declaration::ClassDeclaration(c) => !c.declare,
+        Declaration::TSEnumDeclaration(e) => !e.declare,
+        Declaration::TSNamespaceDeclaration(m) => !m.declare,
+        Declaration::TSTypeAliasDeclaration(_)
+        | Declaration::TSInterfaceDeclaration(_)
+        | Declaration::TSImportEqualsDeclaration(_)
+        | Declaration::TSExternalModuleDeclaration(_)
+        | Declaration::TSGlobalDeclaration(_) => false,
     }
-    let built = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_check_syntax_error(true)
-        .build(&parsed.program);
-    if !built.diagnostics.is_empty() {
-        return Err(io_error(&file.path, format!("{:?}", built.diagnostics)));
+}
+
+fn declaration_root_symbols(
+    decl: &Declaration<'_>,
+    semantic: &Semantic<'_>,
+) -> Vec<(String, SymbolId)> {
+    if !is_value_declaration(decl) {
+        return Vec::new();
     }
-    let semantic = built.semantic;
+    let span = decl.span();
+    let root = semantic.scoping().root_scope_id();
+    let mut out = Vec::new();
+    for symbol in semantic.scoping().symbol_ids() {
+        let s = semantic.scoping().symbol_span(symbol);
+        if semantic.scoping().symbol_scope_id(symbol) == root
+            && s.start >= span.start
+            && s.end <= span.end
+        {
+            out.push((semantic.scoping().symbol_name(symbol).to_string(), symbol));
+        }
+    }
+    out
+}
+
+fn analyze_module(file: &File<'_>, id: usize) -> Result<ModuleMeta> {
+    let semantic = &file.semantic;
     let mut meta = ModuleMeta::default();
     let mut local_imports = HashMap::<SymbolId, ExportEntry>::new();
     let mut root_symbols = HashMap::<String, SymbolId>::new();
@@ -201,12 +471,18 @@ fn analyze_module(file: &File, id: usize) -> Result<ModuleMeta> {
         }
         Ok(())
     };
-    for statement in &parsed.program.body {
+    for statement in &file.program.body {
         if let Statement::ImportDeclaration(d) = statement {
+            if d.import_kind.is_type() {
+                continue;
+            }
             let dep = file.dependencies[&d.source.value.display().to_string()];
             for specifier in d.specifiers.iter().flatten() {
                 match specifier {
                     ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                        if s.import_kind.is_type() {
+                            continue;
+                        }
                         let imported = export_name(&s.imported);
                         meta.imports_to_check.push((dep, imported.clone()));
                         local_imports.insert(
@@ -231,24 +507,21 @@ fn analyze_module(file: &File, id: usize) -> Result<ModuleMeta> {
             }
         }
     }
-    for statement in &parsed.program.body {
+    for statement in &file.program.body {
         match statement {
             Statement::ExportDeclaration(d) => {
-                let span = d.declaration.span();
-                for symbol in semantic.scoping().symbol_ids() {
-                    let s = semantic.scoping().symbol_span(symbol);
-                    if semantic.scoping().symbol_scope_id(symbol)
-                        == semantic.scoping().root_scope_id()
-                        && s.start >= span.start
-                        && s.end <= span.end
-                    {
-                        let name = semantic.scoping().symbol_name(symbol).to_string();
-                        insert_export(&mut meta, name.clone(), ExportEntry::Local(id, name))?;
-                    }
+                for (name, _) in declaration_root_symbols(&d.declaration, semantic) {
+                    insert_export(&mut meta, name.clone(), ExportEntry::Local(id, name))?;
                 }
             }
             Statement::ExportNamedDeclaration(d) => {
+                if d.export_kind.is_type() {
+                    continue;
+                }
                 for s in &d.specifiers {
+                    if s.export_kind.is_type() {
+                        continue;
+                    }
                     let local = export_name(&s.local);
                     let exported = export_name(&s.exported);
                     let Some(&symbol) = root_symbols.get(&local) else {
@@ -257,6 +530,11 @@ fn analyze_module(file: &File, id: usize) -> Result<ModuleMeta> {
                             format!("SyntaxError: export {local:?} is not defined"),
                         ));
                     };
+                    if semantic.scoping().symbol_flags(symbol).is_type()
+                        && !semantic.scoping().symbol_flags(symbol).is_value()
+                    {
+                        continue;
+                    }
                     let entry = local_imports
                         .get(&symbol)
                         .cloned()
@@ -264,7 +542,13 @@ fn analyze_module(file: &File, id: usize) -> Result<ModuleMeta> {
                     insert_export(&mut meta, exported, entry)?;
                 }
             }
-            Statement::ExportDefaultDeclaration(_) => {
+            Statement::ExportDefaultDeclaration(d) => {
+                if matches!(
+                    d.declaration,
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+                ) {
+                    continue;
+                }
                 insert_export(
                     &mut meta,
                     "default".into(),
@@ -272,8 +556,14 @@ fn analyze_module(file: &File, id: usize) -> Result<ModuleMeta> {
                 )?;
             }
             Statement::ExportFromDeclaration(d) => {
+                if d.export_kind.is_type() {
+                    continue;
+                }
                 let dep = file.dependencies[&d.source.value.display().to_string()];
                 for s in &d.specifiers {
+                    if s.export_kind.is_type() {
+                        continue;
+                    }
                     let local = export_name(&s.local);
                     let exported = export_name(&s.exported);
                     meta.indirects_to_check.push((dep, local.clone()));
@@ -281,6 +571,9 @@ fn analyze_module(file: &File, id: usize) -> Result<ModuleMeta> {
                 }
             }
             Statement::ExportAllDeclaration(d) => {
+                if d.export_kind.is_type() {
+                    continue;
+                }
                 let dep = file.dependencies[&d.source.value.display().to_string()];
                 if let Some(name) = &d.exported {
                     insert_export(&mut meta, export_name(name), ExportEntry::Namespace(dep))?;
@@ -292,6 +585,191 @@ fn analyze_module(file: &File, id: usize) -> Result<ModuleMeta> {
         }
     }
     Ok(meta)
+}
+
+fn build_module_plan(
+    file: &File<'_>,
+    id: usize,
+    star_bindings: &[(String, usize)],
+    shared_args_state: bool,
+) -> Result<ModulePlan> {
+    let semantic = &file.semantic;
+    let root = semantic.scoping().root_scope_id();
+    let mut root_symbols = HashMap::<String, SymbolId>::new();
+    for symbol in semantic.scoping().symbol_ids() {
+        if semantic.scoping().symbol_scope_id(symbol) == root {
+            root_symbols.insert(
+                semantic.scoping().symbol_name(symbol).to_string(),
+                symbol,
+            );
+        }
+    }
+    let mut imports = HashMap::<SymbolId, ImportTarget>::new();
+    let mut exports = Vec::<ModuleExport>::new();
+
+    for statement in &file.program.body {
+        let Statement::ImportDeclaration(d) = statement else {
+            continue;
+        };
+        if d.import_kind.is_type() {
+            continue;
+        }
+        let dep = file.dependencies[&d.source.value.display().to_string()];
+        for specifier in d.specifiers.iter().flatten() {
+            match specifier {
+                ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                    if s.import_kind.is_type() {
+                        continue;
+                    }
+                    imports.insert(
+                        s.local.symbol_id.get().unwrap(),
+                        ImportTarget::Named {
+                            dep_mod: dep,
+                            remote_name: export_name(&s.imported),
+                        },
+                    );
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                    imports.insert(
+                        s.local.symbol_id.get().unwrap(),
+                        ImportTarget::Named {
+                            dep_mod: dep,
+                            remote_name: "default".into(),
+                        },
+                    );
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                    imports.insert(
+                        s.local.symbol_id.get().unwrap(),
+                        ImportTarget::Namespace { dep_mod: dep },
+                    );
+                }
+            }
+        }
+    }
+
+    for statement in &file.program.body {
+        match statement {
+            Statement::ExportDeclaration(d) => {
+                for (name, symbol) in declaration_root_symbols(&d.declaration, semantic) {
+                    exports.push(ModuleExport::Local {
+                        exported_name: name,
+                        symbol,
+                    });
+                }
+            }
+            Statement::ExportNamedDeclaration(d) => {
+                if d.export_kind.is_type() {
+                    continue;
+                }
+                for s in &d.specifiers {
+                    if s.export_kind.is_type() {
+                        continue;
+                    }
+                    let local = export_name(&s.local);
+                    let exported_name = export_name(&s.exported);
+                    let symbol = root_symbols[&local];
+                    if semantic.scoping().symbol_flags(symbol).is_type()
+                        && !semantic.scoping().symbol_flags(symbol).is_value()
+                    {
+                        continue;
+                    }
+                    if let Some(target) = imports.get(&symbol) {
+                        match target {
+                            ImportTarget::Named {
+                                dep_mod,
+                                remote_name,
+                            } => exports.push(ModuleExport::Indirect {
+                                exported_name,
+                                dep_mod: *dep_mod,
+                                remote_name: remote_name.clone(),
+                            }),
+                            ImportTarget::Namespace { dep_mod } => {
+                                exports.push(ModuleExport::Namespace {
+                                    exported_name,
+                                    dep_mod: *dep_mod,
+                                })
+                            }
+                        }
+                    } else {
+                        exports.push(ModuleExport::Local {
+                            exported_name,
+                            symbol,
+                        });
+                    }
+                }
+            }
+            Statement::ExportDefaultDeclaration(d) => {
+                if matches!(
+                    d.declaration,
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+                ) {
+                    continue;
+                }
+                let local_sym = match &d.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        f.id.as_ref().and_then(|i| i.symbol_id.get())
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                        c.id.as_ref().and_then(|i| i.symbol_id.get())
+                    }
+                    _ => None,
+                };
+                if let Some(symbol) = local_sym {
+                    exports.push(ModuleExport::Local {
+                        exported_name: "default".into(),
+                        symbol,
+                    });
+                } else {
+                    exports.push(ModuleExport::DefaultExpr);
+                }
+            }
+            Statement::ExportFromDeclaration(d) => {
+                if d.export_kind.is_type() {
+                    continue;
+                }
+                let dep_mod = file.dependencies[&d.source.value.display().to_string()];
+                for s in &d.specifiers {
+                    if s.export_kind.is_type() {
+                        continue;
+                    }
+                    exports.push(ModuleExport::Indirect {
+                        exported_name: export_name(&s.exported),
+                        dep_mod,
+                        remote_name: export_name(&s.local),
+                    });
+                }
+            }
+            Statement::ExportAllDeclaration(d) => {
+                if d.export_kind.is_type() {
+                    continue;
+                }
+                let dep_mod = file.dependencies[&d.source.value.display().to_string()];
+                if let Some(name) = &d.exported {
+                    exports.push(ModuleExport::Namespace {
+                        exported_name: export_name(name),
+                        dep_mod,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (key, dep_mod) in star_bindings {
+        exports.push(ModuleExport::Indirect {
+            exported_name: key.clone(),
+            dep_mod: *dep_mod,
+            remote_name: key.clone(),
+        });
+    }
+
+    Ok(ModulePlan {
+        mod_id: id,
+        imports,
+        exports,
+        shared_args_state,
+    })
 }
 
 fn resolve_export(modules: &[ModuleMeta], id: usize, name: &str) -> Resolution {
@@ -361,7 +839,7 @@ fn resolved_star_exports(modules: &[ModuleMeta], id: usize) -> Vec<(String, usiz
     out
 }
 
-fn validate_graph(files: &[File], modules: &[ModuleMeta]) -> Result<()> {
+fn validate_graph(files: &[File<'_>], modules: &[ModuleMeta]) -> Result<()> {
     for (id, meta) in modules.iter().enumerate() {
         for (dep, imported) in meta
             .imports_to_check
@@ -419,174 +897,6 @@ fn export_name(name: &ModuleExportName<'_>) -> String {
         ModuleExportName::IdentifierReference(i) => i.name.to_string(),
         ModuleExportName::StringLiteral(s) => s.value.display().to_string(),
     }
-}
-
-fn link_file(
-    file: &File,
-    id: usize,
-    p: &str,
-    star_bindings: &[(String, usize)],
-) -> Result<String> {
-    let source = &file.source;
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
-    let built = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .with_check_syntax_error(true)
-        .build(&parsed.program);
-    if !built.diagnostics.is_empty() {
-        return Err(io_error(&file.path, format!("{:?}", built.diagnostics)));
-    }
-    let semantic = built.semantic;
-    let mut imports = HashMap::<SymbolId, String>::new();
-    let mut edits = Vec::new();
-    let mut exports = Vec::<(String, String)>::new();
-    let statements = parsed
-        .program
-        .body
-        .iter()
-        .filter(|s| matches!(s, Statement::ImportDeclaration(_)))
-        .chain(
-            parsed
-                .program
-                .body
-                .iter()
-                .filter(|s| !matches!(s, Statement::ImportDeclaration(_))),
-        );
-    for statement in statements {
-        match statement {
-            Statement::ImportDeclaration(d) => {
-                let dep = file.dependencies[&d.source.value.display().to_string()];
-                for specifier in d.specifiers.iter().flatten() {
-                    let (binding, value) = match specifier {
-                        ImportDeclarationSpecifier::ImportSpecifier(s) => (
-                            &s.local,
-                            format!("{p}{dep}[{}]", syntax::quote(&export_name(&s.imported))),
-                        ),
-                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                            (&s.local, format!("{p}{dep}.default"))
-                        }
-                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                            (&s.local, format!("{p}{dep}"))
-                        }
-                    };
-                    imports.insert(binding.symbol_id.get().unwrap(), value);
-                }
-                edits.push((d.span, String::new()));
-            }
-            Statement::ExportDeclaration(d) => {
-                let span = d.declaration.span();
-                edits.push((Span::new(d.span.start, span.start), String::new()));
-                for symbol in semantic.scoping().symbol_ids() {
-                    let s = semantic.scoping().symbol_span(symbol);
-                    if semantic.scoping().symbol_scope_id(symbol)
-                        == semantic.scoping().root_scope_id()
-                        && s.start >= span.start
-                        && s.end <= span.end
-                    {
-                        let name = semantic.scoping().symbol_name(symbol).to_string();
-                        exports.push((name.clone(), name));
-                    }
-                }
-            }
-            Statement::ExportNamedDeclaration(d) => {
-                for s in &d.specifiers {
-                    let local = export_name(&s.local);
-                    let value = semantic
-                        .scoping()
-                        .symbol_ids()
-                        .find(|&s| {
-                            semantic.scoping().symbol_scope_id(s)
-                                == semantic.scoping().root_scope_id()
-                                && semantic.scoping().symbol_name(s) == local
-                        })
-                        .and_then(|s| imports.get(&s))
-                        .cloned()
-                        .unwrap_or(local);
-                    exports.push((export_name(&s.exported), value));
-                }
-                edits.push((d.span, String::new()));
-            }
-            Statement::ExportDefaultDeclaration(d) => {
-                let declaration = d.declaration.span();
-                let name = match &d.declaration {
-                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                        f.id.as_ref().map(|i| i.name.to_string())
-                    }
-                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
-                        c.id.as_ref().map(|i| i.name.to_string())
-                    }
-                    _ => None,
-                };
-                if let Some(name) = name {
-                    edits.push((Span::new(d.span.start, declaration.start), String::new()));
-                    exports.push(("default".into(), name));
-                } else {
-                    let name = format!("{p}default_{id}");
-                    edits.push((
-                        Span::new(d.span.start, declaration.start),
-                        format!("const {name}="),
-                    ));
-                    edits.push((Span::new(declaration.end, declaration.end), ";".into()));
-                    exports.push(("default".into(), name));
-                }
-            }
-            Statement::ExportFromDeclaration(d) => {
-                let dep = file.dependencies[&d.source.value.display().to_string()];
-                for s in &d.specifiers {
-                    exports.push((
-                        export_name(&s.exported),
-                        format!("{p}{dep}[{}]", syntax::quote(&export_name(&s.local))),
-                    ));
-                }
-                edits.push((d.span, String::new()));
-            }
-            Statement::ExportAllDeclaration(d) => {
-                let dep = file.dependencies[&d.source.value.display().to_string()];
-                if let Some(name) = &d.exported {
-                    exports.push((export_name(name), format!("{p}{dep}")));
-                }
-                edits.push((d.span, String::new()));
-            }
-            _ => {}
-        }
-    }
-    for node in semantic.nodes().iter() {
-        let AstKind::IdentifierReference(reference) = node.kind() else {
-            continue;
-        };
-        let Some(value) = reference
-            .reference_id
-            .get()
-            .and_then(|r| semantic.scoping().get_reference(r).symbol_id())
-            .and_then(|s| imports.get(&s))
-        else {
-            continue;
-        };
-        let parent = semantic.nodes().parent_kind(node.id());
-        let value = match parent {
-            AstKind::ObjectProperty(o) if o.shorthand => format!("{}:{value}", reference.name),
-            AstKind::CallExpression(c) if c.callee.span() == reference.span => {
-                format!("(0,{value})")
-            }
-            _ => value.clone(),
-        };
-        edits.push((reference.span, value));
-    }
-    let stars = star_bindings
-        .iter()
-        .map(|(key, dep)| {
-            let quoted = syntax::quote(key);
-            format!(
-                "Object.defineProperty({p}{id},{quoted},{{enumerable:true,get:function(){{return {p}{dep}[{quoted}];}}}});"
-            )
-        })
-        .collect::<String>();
-    let descriptors=exports.into_iter().map(|(key,value)|format!("Object.defineProperty({p}{id},{},{{enumerable:true,get:function(){{return {value};}}}});",syntax::quote(&key))).collect::<String>();
-    Ok(format!(
-        "(function(){{{descriptors}{stars}\n{}\n}})();\n",
-        syntax::replace(source, &edits)
-    ))
 }
 
 #[cfg(test)]

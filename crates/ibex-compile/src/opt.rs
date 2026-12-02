@@ -321,6 +321,11 @@ fn number_expression(
         Expression::NumericLiteral(_) => true,
         Expression::Identifier(id) => analysis.symbol(id).is_some_and(|s| numbers.contains(&s)),
         Expression::ParenthesizedExpression(e) => number(&e.expression),
+        Expression::TSAsExpression(e) => number(&e.expression),
+        Expression::TSSatisfiesExpression(e) => number(&e.expression),
+        Expression::TSTypeAssertion(e) => number(&e.expression),
+        Expression::TSNonNullExpression(e) => number(&e.expression),
+        Expression::TSInstantiationExpression(e) => number(&e.expression),
         Expression::UnaryExpression(e) => matches!(e.operator.as_str(), "+" | "-" | "~"),
         Expression::BinaryExpression(e) => match e.operator.as_str() {
             "+" => number(&e.left) && number(&e.right),
@@ -382,6 +387,11 @@ pub(crate) fn numeric_constant(e: &Expression<'_>) -> Option<f64> {
     match e {
         Expression::NumericLiteral(n) => Some(n.value),
         Expression::ParenthesizedExpression(e) => numeric_constant(&e.expression),
+        Expression::TSAsExpression(e) => numeric_constant(&e.expression),
+        Expression::TSSatisfiesExpression(e) => numeric_constant(&e.expression),
+        Expression::TSTypeAssertion(e) => numeric_constant(&e.expression),
+        Expression::TSNonNullExpression(e) => numeric_constant(&e.expression),
+        Expression::TSInstantiationExpression(e) => numeric_constant(&e.expression),
         Expression::UnaryExpression(e) => {
             let n = numeric_constant(&e.argument)?;
             match e.operator.as_str() {

@@ -3,17 +3,13 @@
 //! @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — Oxc frontend and AOT compiler
 
 mod aggregate;
-mod arguments_lower;
-mod async_fn;
-mod class_lower;
+mod arguments;
+mod class;
+mod class_scope;
 mod debug_info;
 mod expr;
 mod facts;
-mod generator;
-mod generator_expr;
-mod generator_flow;
 mod ir;
-mod iter_lower;
 mod loops;
 mod lower;
 mod modules;
@@ -22,17 +18,19 @@ mod opt;
 mod pattern;
 mod pool;
 mod power;
+mod resumable;
 mod scope;
 mod spread;
 mod stmt;
-mod syntax;
+mod ts;
 
 use std::fmt;
 
 use ibex_bc::{ModuleBuilder, verify_function, verify_module_header};
 use oxc_allocator::Allocator;
+use oxc_ast::ast::Program;
 use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
+use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::SourceType;
 
 pub use modules::compile_file;
@@ -93,19 +91,14 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
     if opts.is_typescript {
         source_type = source_type.with_typescript(true);
     }
-    let source = lower_syntax(source, source_type, &opts.filename)?;
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, &source, source_type).parse();
+    let parsed = Parser::new(&allocator, source, source_type).parse();
     if !parsed.diagnostics.is_empty() {
         return Err(CompileError::new(
             parsed
                 .diagnostics
                 .iter()
-                .map(|d| {
-                    d.clone()
-                        .render_with_source_code(source.as_str())
-                        .to_string()
-                })
+                .map(|d| d.clone().render_with_source_code(source).to_string())
                 .collect::<Vec<_>>()
                 .join("\n"),
         ));
@@ -120,17 +113,22 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
             semantic
                 .diagnostics
                 .iter()
-                .map(|d| {
-                    d.clone()
-                        .render_with_source_code(source.as_str())
-                        .to_string()
-                })
+                .map(|d| d.clone().render_with_source_code(source).to_string())
                 .collect::<Vec<_>>()
                 .join("\n"),
         ));
     }
-    let line_index = debug_info::LineIndex::new(&source);
-    let analysis = scope::Analysis::new(&program, semantic.semantic)?;
+    compile_parsed(source, &program, semantic.semantic, &opts.filename)
+}
+
+pub(crate) fn compile_parsed<'a>(
+    source: &str,
+    program: &'a Program<'a>,
+    semantic: Semantic<'a>,
+    filename: &str,
+) -> Result<Vec<u8>> {
+    let line_index = debug_info::LineIndex::new(source);
+    let analysis = scope::Analysis::new(program, semantic)?;
     let mut module = ModuleBuilder::new();
     let mut pools = pool::Pools::default();
     // Atom operands have only 16 bits. Reserve all names before arbitrary string literals.
@@ -141,7 +139,7 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
             ));
         }
     }
-    module.set_source_file(&opts.filename);
+    module.set_source_file(filename);
     for (id, unit) in analysis.functions.iter().enumerate() {
         let (function, lines) =
             lower::Lower::new(&mut module, &mut pools, &analysis, id as u16)?
@@ -159,16 +157,6 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
         verify_function(&view, id).map_err(|e| CompileError::new(e.to_string()))?;
     }
     Ok(bytes)
-}
-
-fn lower_syntax(source: &str, ty: SourceType, filename: &str) -> Result<String> {
-    let source = syntax::normalize(source, ty, filename)?;
-    let source = class_lower::lower(&source, ty)?;
-    let source = syntax::methods(&source, ty)?;
-    let source = iter_lower::lower(&source, ty)?;
-    let source = async_fn::lower(&source, ty)?;
-    let source = generator::lower(&source, ty)?;
-    arguments_lower::lower(&source, ty)
 }
 
 #[cfg(test)]

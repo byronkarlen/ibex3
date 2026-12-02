@@ -66,6 +66,11 @@ impl<'a> Lower<'_, '_, 'a> {
                 let key = self.expr(&m.expression)?;
                 self.emit(Opcode::GetByVal, &[function, receiver, key]);
             }
+            Expression::PrivateFieldExpression(m) if !construct => {
+                self.expr_into(&m.object, receiver)?;
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                self.emit_private_get(function, receiver, class_id, priv_idx)?;
+            }
             _ => {
                 self.expr_into(callee, function)?;
                 self.emit(Opcode::LoadUndef, &[receiver]);
@@ -87,15 +92,19 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             self.release(mark);
         }
-        let method = self.alloc()?;
-        if construct {
-            let reflect = self.alloc()?;
-            self.get_global(reflect, "Reflect")?;
-            self.get_id(method, reflect, "construct")?;
-            self.call_registers(dst, method, Some(reflect), &[function, args])?;
+        if self.analysis.uses_arguments {
+            self.emit_tracked_spread_call(dst, function, receiver, args, construct)?;
         } else {
-            self.get_id(method, function, "apply")?;
-            self.call_registers(dst, method, Some(function), &[receiver, args])?;
+            let method = self.alloc()?;
+            if construct {
+                let reflect = self.alloc()?;
+                self.get_global(reflect, "Reflect")?;
+                self.get_id(method, reflect, "construct")?;
+                self.call_registers(dst, method, Some(reflect), &[function, args])?;
+            } else {
+                self.get_id(method, function, "apply")?;
+                self.call_registers(dst, method, Some(function), &[receiver, args])?;
+            }
         }
         Ok(())
     }

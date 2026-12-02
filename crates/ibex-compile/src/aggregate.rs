@@ -8,6 +8,7 @@ use oxc_ast::ast::*;
 use crate::{
     CompileError, Result,
     lower::{Key, Lower},
+    resumable::{array_suspends, object_suspends},
 };
 
 pub(crate) fn static_key(key: &PropertyKey<'_>) -> Option<String> {
@@ -31,6 +32,9 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     pub fn object(&mut self, object: &ObjectExpression<'a>, dst: u8) -> Result<()> {
+        if self.is_resumable() && object_suspends(object) {
+            return self.resumable_object(object, dst);
+        }
         let mut keys = HashSet::new();
         let pack = object.properties.len() <= 64
             && object.properties.iter().all(|property| {
@@ -118,7 +122,7 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    fn define_accessor(&mut self, dst: u8, key: Key, value: u8, get: bool) -> Result<()> {
+    pub(crate) fn define_accessor(&mut self, dst: u8, key: Key, value: u8, get: bool) -> Result<()> {
         let object = self.alloc()?;
         self.get_global(object, "Object")?;
         let define = self.alloc()?;
@@ -145,6 +149,9 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     pub fn array(&mut self, array: &ArrayExpression<'a>, dst: u8) -> Result<()> {
+        if self.is_resumable() && array_suspends(array) {
+            return self.resumable_array(array, dst);
+        }
         let values = array
             .elements
             .iter()
@@ -253,63 +260,6 @@ impl<'a> Lower<'_, '_, 'a> {
             let length = self.alloc()?;
             self.number(length, array.elements.len() as f64)?;
             self.put_id(dst, "length", length)?;
-            self.release(mark);
-        }
-        Ok(())
-    }
-
-    pub fn class(&mut self, class: &Class<'a>, dst: u8) -> Result<()> {
-        if !class.decorators.is_empty() {
-            return Err(CompileError::new("class decorators are unsupported"));
-        }
-        if class.heritage.is_some() {
-            return Err(CompileError::new(
-                "class inheritance requires super/new.target lowering",
-            ));
-        }
-        let id = self.analysis.constructors[&class.span.start];
-        self.closure(dst, id)?;
-        if let Some(binding) = &class.id {
-            self.init_binding(binding.symbol_id.get(), binding.name.as_str(), dst)?;
-        }
-        let prototype = self.alloc()?;
-        self.emit(Opcode::NewObject, &[prototype, 4]);
-        self.put_id(dst, "prototype", prototype)?;
-        self.put_id(prototype, "constructor", dst)?;
-        let mark = self.mark();
-        for element in &class.body.body {
-            match element {
-                ClassElement::MethodDefinition(method)
-                    if method.kind == MethodDefinitionKind::Constructor => {}
-                ClassElement::MethodDefinition(method) => {
-                    if method.kind != MethodDefinitionKind::Method {
-                        return Err(CompileError::new("class accessors are unsupported"));
-                    }
-                    let key = self.property_key(&method.key)?;
-                    let closure = self.alloc()?;
-                    self.closure(
-                        closure,
-                        self.analysis.function_ids[&method.value.scope_id.get().unwrap()],
-                    )?;
-                    self.put_key(if method.r#static { dst } else { prototype }, &key, closure)?;
-                }
-                ClassElement::PropertyDefinition(field) if field.r#static => {
-                    let key = self.property_key(&field.key)?;
-                    let value = self.alloc()?;
-                    if let Some(init) = &field.value {
-                        self.expr_into(init, value)?;
-                    } else {
-                        self.emit(Opcode::LoadUndef, &[value]);
-                    }
-                    self.put_key(dst, &key, value)?;
-                }
-                ClassElement::TSIndexSignature(_) => {}
-                _ => {
-                    return Err(CompileError::new(
-                        "instance fields and class static blocks are unsupported",
-                    ));
-                }
-            }
             self.release(mark);
         }
         Ok(())

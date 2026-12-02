@@ -402,3 +402,28 @@ fn immutable_captures_and_specialized_calls_preserve_semantics() {
         assert_number(body, expected);
     }
 }
+
+#[test]
+fn async_await_state_machine_stays_compact() {
+    // Mirrors j5-gen's loop-with-suspension structure for async/await so regressions in the
+    // unified AST-direct resumable lowerer are caught immediately.
+    let src = "\
+async function asyncSum(n) {
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    acc += await Promise.resolve(i);
+  }
+  return acc;
+}
+function benchMain() {
+  return asyncSum(10);
+}
+";
+    let bytes = compile(src);
+    let total = opcodes(&bytes).len();
+    assert!(
+        total <= 180,
+        "asyncSum instruction count regressed to {total} (ceiling 180)"
+    );
+    crate::es2024_tests::check_bytes(&bytes, "45");
+}

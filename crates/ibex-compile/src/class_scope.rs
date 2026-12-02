@@ -1,0 +1,662 @@
+//! Whole-module class analysis: private member resolution, heritage/super context,
+//! static blocks, and field initializer capture propagation.
+
+use std::collections::{HashMap, HashSet};
+
+use oxc_ast::{AstKind, ast::*};
+use oxc_span::GetSpan;
+
+use crate::{
+    CompileError, Result,
+    aggregate::static_key,
+    scope::{Analysis, ClassInfo, MethodClassCtx, PrivateKind, PrivateMember, SynthId, Unit},
+};
+
+impl<'a> Analysis<'a> {
+    /// Register class IDs and `StaticBlock` scopes before `owners` computation so variables
+    /// inside `static { ... }` are owned by their `Unit::ClassStaticBlock` function.
+    pub(crate) fn register_static_blocks(
+        &mut self,
+        nodes: &oxc_semantic::AstNodes<'a>,
+    ) -> Result<()> {
+        let mut class_count = 0u16;
+        for node in nodes.iter() {
+            let AstKind::Class(c) = node.kind() else {
+                continue;
+            };
+            let class_id = class_count;
+            class_count += 1;
+            self.class_ids.insert(c.span.start, class_id);
+            let mut block_idx = 0u16;
+            for element in &c.body.body {
+                if let ClassElement::StaticBlock(b) = element {
+                    let fn_id = self.push_helper_unit(Unit::ClassStaticBlock(class_id, block_idx));
+                    if let Some(scope) = b.scope_id.get() {
+                        self.function_ids.insert(scope, fn_id);
+                    }
+                    block_idx += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Analyze every `Class` in the AST: build `ClassInfo`, allocate synthetic cells,
+    /// propagate `super` & derived-`this` context, and resolve all `#private` references.
+    pub(crate) fn analyze_classes(&mut self, nodes: &oxc_semantic::AstNodes<'a>) -> Result<()> {
+        let mut has_any_class = false;
+        let mut has_non_simple = false;
+        let mut has_any_priv = false;
+        let mut has_any_heritage = false;
+
+        for node in nodes.iter() {
+            let AstKind::Class(c) = node.kind() else {
+                continue;
+            };
+            has_any_class = true;
+            let class_id = self.class_ids[&c.span.start];
+            debug_assert_eq!(self.classes.len() as u16, class_id);
+            let owner_fn = self.owner(node.scope_id());
+            let has_heritage = c.heritage.is_some();
+            if has_heritage {
+                has_any_heritage = true;
+            }
+
+            // 1. Collect private members (merging get/set pairs).
+            let mut privates = Vec::<PrivateMember>::new();
+            let mut priv_index = HashMap::<String, usize>::new();
+            let mut next_priv_slot = 0u16;
+            let mut has_instance_privates = false;
+            let mut has_static_privates = false;
+            for element in &c.body.body {
+                match element {
+                    ClassElement::PropertyDefinition(p)
+                        if !p.declare && !p.r#type.is_abstract() =>
+                    {
+                        if let PropertyKey::PrivateIdentifier(id) = &p.key {
+                            let name = id.name.to_string();
+                            self.add_atom(name.clone());
+                            let slot = if p.r#static {
+                                has_static_privates = true;
+                                let s = next_priv_slot;
+                                next_priv_slot += 1;
+                                Some(s)
+                            } else {
+                                has_instance_privates = true;
+                                None
+                            };
+                            let idx = privates.len();
+                            priv_index.insert(name.clone(), idx);
+                            privates.push(PrivateMember {
+                                name,
+                                is_static: p.r#static,
+                                kind: PrivateKind::Field,
+                                getter_slot: slot,
+                                setter_slot: None,
+                            });
+                        }
+                    }
+                    ClassElement::MethodDefinition(m) if m.value.body.is_some() => {
+                        if let PropertyKey::PrivateIdentifier(id) = &m.key {
+                            let name = id.name.to_string();
+                            if m.r#static {
+                                has_static_privates = true;
+                            } else {
+                                has_instance_privates = true;
+                            }
+                            let slot = next_priv_slot;
+                            next_priv_slot += 1;
+                            if let Some(&idx) = priv_index.get(&name) {
+                                let existing = &mut privates[idx];
+                                match m.kind {
+                                    MethodDefinitionKind::Get => {
+                                        existing.getter_slot = Some(slot);
+                                        existing.kind = PrivateKind::Accessor;
+                                    }
+                                    MethodDefinitionKind::Set => {
+                                        existing.setter_slot = Some(slot);
+                                        existing.kind = PrivateKind::Accessor;
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                let idx = privates.len();
+                                priv_index.insert(name.clone(), idx);
+                                let (kind, getter_slot, setter_slot) = match m.kind {
+                                    MethodDefinitionKind::Get => {
+                                        (PrivateKind::Getter, Some(slot), None)
+                                    }
+                                    MethodDefinitionKind::Set => {
+                                        (PrivateKind::Setter, None, Some(slot))
+                                    }
+                                    _ => (PrivateKind::Method, Some(slot), None),
+                                };
+                                privates.push(PrivateMember {
+                                    name,
+                                    is_static: m.r#static,
+                                    kind,
+                                    getter_slot,
+                                    setter_slot,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_instance_privates || has_static_privates {
+                has_any_priv = true;
+            }
+
+            // 2. Determine whether class qualifies for compact Phase 1 fast path.
+            let has_param_props = c.body.body.iter().any(|e| match e {
+                ClassElement::MethodDefinition(m)
+                    if m.kind == MethodDefinitionKind::Constructor =>
+                {
+                    m.value
+                        .params
+                        .items
+                        .iter()
+                        .any(|p| p.accessibility.is_some() || p.readonly || p.r#override)
+                }
+                _ => false,
+            });
+            let is_simple = !has_heritage
+                && !has_param_props
+                && c.body.body.iter().all(|e| match e {
+                    ClassElement::MethodDefinition(m) => {
+                        matches!(
+                            m.kind,
+                            MethodDefinitionKind::Method | MethodDefinitionKind::Constructor
+                        ) && static_key(&m.key).is_some()
+                    }
+                    ClassElement::TSIndexSignature(_) => true,
+                    _ => false,
+                });
+            if !is_simple {
+                has_non_simple = true;
+            }
+
+            // 3. Collect pre-registered static blocks.
+            let mut static_blocks = Vec::new();
+            for element in &c.body.body {
+                if let ClassElement::StaticBlock(b) = element
+                    && let Some(scope) = b.scope_id.get()
+                {
+                    static_blocks.push(self.function_ids[&scope]);
+                }
+            }
+
+            // 4. Find or synthesize constructor.
+            let explicit_ctor = c.body.body.iter().find_map(|e| match e {
+                ClassElement::MethodDefinition(m)
+                    if m.kind == MethodDefinitionKind::Constructor && m.value.body.is_some() =>
+                {
+                    m.value.scope_id.get().map(|s| self.function_ids[&s])
+                }
+                _ => None,
+            });
+            let (ctor_fn, has_explicit_ctor) = if let Some(id) = explicit_ctor {
+                if let Some(name) = &c.id {
+                    self.fn_names.insert(id, name.name.to_string());
+                }
+                (id, true)
+            } else if has_heritage {
+                (
+                    self.push_helper_unit(Unit::DerivedEmptyConstructor(class_id)),
+                    false,
+                )
+            } else {
+                (self.push_helper_unit(Unit::EmptyConstructor(c)), false)
+            };
+            self.ctor_class.insert(ctor_fn, class_id);
+
+            // 5. Computed key slots for non-simple classes.
+            let mut computed_key_slots = HashMap::new();
+            if !is_simple {
+                let mut next_k = 0u16;
+                for (elem_idx, element) in c.body.body.iter().enumerate() {
+                    let key = match element {
+                        ClassElement::MethodDefinition(m)
+                            if m.kind != MethodDefinitionKind::Constructor
+                                && m.value.body.is_some() =>
+                        {
+                            &m.key
+                        }
+                        ClassElement::PropertyDefinition(p)
+                            if !p.declare && !p.r#type.is_abstract() =>
+                        {
+                            &p.key
+                        }
+                        _ => continue,
+                    };
+                    if !matches!(key, PropertyKey::PrivateIdentifier(_))
+                        && static_key(key).is_none()
+                    {
+                        computed_key_slots.insert(elem_idx, next_k);
+                        self.add_synth(SynthId::ClassComputedKey(class_id, next_k), owner_fn, true);
+                        next_k += 1;
+                    }
+                }
+            }
+
+            // 6. Instance field initializer & static field initializer functions.
+            let has_instance_fields = c.body.body.iter().any(|e| {
+                matches!(e, ClassElement::PropertyDefinition(p) if !p.r#static && !p.declare && !p.r#type.is_abstract())
+            });
+            let init_fn = if has_instance_fields || has_instance_privates {
+                let id = self.push_helper_unit(Unit::ClassFieldInit(class_id));
+                self.add_synth(SynthId::ClassInit(class_id), owner_fn, true);
+                Some(id)
+            } else {
+                None
+            };
+
+            let mut static_field_fns = HashMap::new();
+            for (elem_idx, element) in c.body.body.iter().enumerate() {
+                if let ClassElement::PropertyDefinition(p) = element
+                    && p.r#static
+                    && !p.declare
+                    && !p.r#type.is_abstract()
+                    && p.value.is_some()
+                {
+                    let sf_id =
+                        self.push_helper_unit(Unit::ClassStaticField(class_id, elem_idx as u16));
+                    static_field_fns.insert(elem_idx, sf_id);
+                }
+            }
+
+            // 7. Register class-level synthetic cells.
+            if has_heritage {
+                self.add_synth(SynthId::ClassBase(class_id), owner_fn, true);
+                if has_explicit_ctor {
+                    self.add_synth(SynthId::DerivedThis(ctor_fn), ctor_fn, true);
+                    self.derived_this_target.insert(ctor_fn, ctor_fn);
+                }
+            }
+            if has_instance_privates {
+                self.add_synth(SynthId::ClassBrand(class_id), owner_fn, true);
+            }
+            if has_static_privates {
+                self.add_synth(SynthId::ClassCtor(class_id), owner_fn, true);
+            }
+            for slot in 0..next_priv_slot {
+                self.add_synth(SynthId::ClassPrivate(class_id, slot), owner_fn, true);
+            }
+
+            self.classes.push(ClassInfo {
+                class: c,
+                owner_fn,
+                ctor_fn,
+                has_heritage,
+                init_fn,
+                static_field_fns,
+                static_blocks,
+                privates,
+                has_instance_privates,
+                has_static_privates,
+                computed_key_slots,
+                is_simple,
+            });
+        }
+
+        // 8. Wire captures for heritage, init_fn, computed keys, methods, static blocks, static fields.
+        for class_id in 0..self.classes.len() as u16 {
+            let has_heritage = self.classes[class_id as usize].has_heritage;
+            let ctor_fn = self.classes[class_id as usize].ctor_fn;
+            let init_fn = self.classes[class_id as usize].init_fn;
+            let has_inst_priv = self.classes[class_id as usize].has_instance_privates;
+            let static_blocks = self.classes[class_id as usize].static_blocks.clone();
+            let static_field_fns: Vec<u16> = self.classes[class_id as usize]
+                .static_field_fns
+                .values()
+                .copied()
+                .collect();
+            let computed_slots = self.classes[class_id as usize].computed_key_slots.clone();
+            let class = self.classes[class_id as usize].class;
+
+            if has_heritage {
+                self.capture_synth(ctor_fn, SynthId::ClassBase(class_id));
+                self.fn_class_ctx.insert(
+                    ctor_fn,
+                    MethodClassCtx {
+                        class_id,
+                        is_static: false,
+                    },
+                );
+            }
+            if let Some(init_id) = init_fn {
+                self.capture_synth(ctor_fn, SynthId::ClassInit(class_id));
+                if has_inst_priv {
+                    self.capture_synth(init_id, SynthId::ClassBrand(class_id));
+                }
+                if has_heritage {
+                    self.capture_synth(init_id, SynthId::ClassBase(class_id));
+                    self.fn_class_ctx.insert(
+                        init_id,
+                        MethodClassCtx {
+                            class_id,
+                            is_static: false,
+                        },
+                    );
+                }
+                for (elem_idx, element) in class.body.body.iter().enumerate() {
+                    if matches!(element, ClassElement::PropertyDefinition(p) if !p.r#static && !p.declare && !p.r#type.is_abstract())
+                        && let Some(&kslot) = computed_slots.get(&elem_idx)
+                    {
+                        self.capture_synth(init_id, SynthId::ClassComputedKey(class_id, kslot));
+                    }
+                }
+            }
+            for element in &class.body.body {
+                if let ClassElement::MethodDefinition(m) = element
+                    && m.kind != MethodDefinitionKind::Constructor
+                    && m.value.body.is_some()
+                    && let Some(scope) = m.value.scope_id.get()
+                {
+                    let m_fn = self.function_ids[&scope];
+                    if has_heritage {
+                        self.capture_synth(m_fn, SynthId::ClassBase(class_id));
+                        self.fn_class_ctx.insert(
+                            m_fn,
+                            MethodClassCtx {
+                                class_id,
+                                is_static: m.r#static,
+                            },
+                        );
+                    }
+                }
+            }
+            for sb_fn in static_blocks {
+                if has_heritage {
+                    self.capture_synth(sb_fn, SynthId::ClassBase(class_id));
+                    self.fn_class_ctx.insert(
+                        sb_fn,
+                        MethodClassCtx {
+                            class_id,
+                            is_static: true,
+                        },
+                    );
+                }
+            }
+            for sf_fn in static_field_fns {
+                if has_heritage {
+                    self.capture_synth(sf_fn, SynthId::ClassBase(class_id));
+                    self.fn_class_ctx.insert(
+                        sf_fn,
+                        MethodClassCtx {
+                            class_id,
+                            is_static: true,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 9. Propagate `fn_class_ctx` and `derived_this_target` into nested arrows.
+        for id in 0..self.functions.len() as u16 {
+            if !self.functions[id as usize].is_arrow() {
+                continue;
+            }
+            let mut cur = id;
+            while let Some(parent) = self.parent_function(cur) {
+                if let Some(&ctor_fn) = self.derived_this_target.get(&parent) {
+                    self.derived_this_target.insert(id, ctor_fn);
+                    self.capture_synth(id, SynthId::DerivedThis(ctor_fn));
+                }
+                if let Some(&ctx) = self.fn_class_ctx.get(&parent) {
+                    self.fn_class_ctx.insert(id, ctx);
+                    self.capture_synth(id, SynthId::ClassBase(ctx.class_id));
+                }
+                if !self.functions[parent as usize].is_arrow() {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+
+        // 10. Resolve every `PrivateFieldExpression` and `PrivateInExpression`.
+        for node in nodes.iter() {
+            let (span, name) = match node.kind() {
+                AstKind::PrivateFieldExpression(e) => (e.span, e.field.name.as_str()),
+                AstKind::PrivateInExpression(e) => (e.span, e.left.name.as_str()),
+                _ => continue,
+            };
+            let (owner_cid, priv_idx) = self
+                .classes
+                .iter()
+                .enumerate()
+                .filter_map(|(cid, info)| {
+                    if info.class.span.start <= span.start && info.class.span.end >= span.end {
+                        info.privates
+                            .iter()
+                            .position(|p| p.name == name)
+                            .map(|pidx| (cid as u16, pidx as u16, info.class.span.end - info.class.span.start))
+                    } else {
+                        None
+                    }
+                })
+                .min_by_key(|&(_, _, len)| len)
+                .map(|(cid, pidx, _)| (cid, pidx))
+                .ok_or_else(|| CompileError::new(format!("unresolved private member #{name}")))?;
+
+            self.private_refs.insert(span.start, (owner_cid, priv_idx));
+            let ref_fn = self.effective_owner_for_span(node.scope_id(), span);
+            let member = &self.classes[owner_cid as usize].privates[priv_idx as usize];
+            let is_static = member.is_static;
+            let getter_slot = member.getter_slot;
+            let setter_slot = member.setter_slot;
+            if is_static {
+                self.capture_synth(ref_fn, SynthId::ClassCtor(owner_cid));
+            } else {
+                self.capture_synth(ref_fn, SynthId::ClassBrand(owner_cid));
+            }
+            if let Some(s) = getter_slot {
+                self.capture_synth(ref_fn, SynthId::ClassPrivate(owner_cid, s));
+            }
+            if let Some(s) = setter_slot {
+                self.capture_synth(ref_fn, SynthId::ClassPrivate(owner_cid, s));
+            }
+        }
+
+        // 11. Reserve atoms for class runtime helpers.
+        if has_any_class {
+            self.add_atoms(["prototype", "constructor"]);
+        }
+        if has_non_simple {
+            self.add_atoms([
+                "Object",
+                "defineProperty",
+                "value",
+                "get",
+                "set",
+                "enumerable",
+                "configurable",
+                "writable",
+                "Reflect",
+                "ownKeys",
+                "TypeError",
+            ]);
+        }
+        if has_any_heritage {
+            self.add_atoms([
+                "Object",
+                "setPrototypeOf",
+                "Reflect",
+                "get",
+                "set",
+                "apply",
+                "ReferenceError",
+                "TypeError",
+            ]);
+        }
+        if has_any_priv {
+            self.add_atoms(["WeakMap", "has", "get", "set", "TypeError"]);
+        }
+        Ok(())
+    }
+
+    /// Returns the effective lowering function for an AST node: if the node lies directly
+    /// inside an instance/static `PropertyDefinition.value` (not inside a deeper function),
+    /// returns `ClassFieldInit` or `ClassStaticField` instead of `class.owner_fn`.
+    fn effective_owner_for_span(
+        &self,
+        scope_id: oxc_semantic::ScopeId,
+        span: oxc_span::Span,
+    ) -> u16 {
+        let base_owner = self.owner(scope_id);
+        // Find the innermost PropertyDefinition whose value contains `span` and whose class
+        // is owned by `base_owner`.
+        let mut best: Option<(u32, u16)> = None;
+        for info in &self.classes {
+            if info.owner_fn != base_owner {
+                continue;
+            }
+            for (elem_idx, element) in info.class.body.body.iter().enumerate() {
+                let ClassElement::PropertyDefinition(p) = element else {
+                    continue;
+                };
+                let Some(init) = &p.value else { continue };
+                let init_span = init.span();
+                if init_span.start <= span.start && span.end <= init_span.end {
+                    let field_fn = if p.r#static {
+                        info.static_field_fns.get(&elem_idx).copied()
+                    } else {
+                        info.init_fn
+                    };
+                    if let Some(fn_id) = field_fn {
+                        let len = init_span.end - init_span.start;
+                        if best.is_none_or(|(b_len, _)| len < b_len) {
+                            best = Some((len, fn_id));
+                        }
+                    }
+                }
+            }
+        }
+        best.map_or(base_owner, |(_, fn_id)| fn_id)
+    }
+
+    /// Ensure `ClassFieldInit` and `ClassStaticField` capture all user symbols, `ArgsState`,
+    /// and nested closure upvalues referenced inside `PropertyDefinition.value` initializers.
+    pub(crate) fn finalize_class_field_captures(
+        &mut self,
+        nodes: &oxc_semantic::AstNodes<'a>,
+    ) -> Result<()> {
+        if self.classes.is_empty() {
+            return Ok(());
+        }
+        // Build list of (field_fn_id, class_owner_fn, init_span).
+        let mut field_spans = Vec::<(u16, u16, oxc_span::Span)>::new();
+        for info in &self.classes {
+            for (elem_idx, element) in info.class.body.body.iter().enumerate() {
+                let ClassElement::PropertyDefinition(p) = element else {
+                    continue;
+                };
+                let Some(init) = &p.value else { continue };
+                let field_fn = if p.r#static {
+                    info.static_field_fns.get(&elem_idx).copied()
+                } else {
+                    info.init_fn
+                };
+                if let Some(fn_id) = field_fn {
+                    field_spans.push((fn_id, info.owner_fn, init.span()));
+                }
+            }
+        }
+        if field_spans.is_empty() {
+            return Ok(());
+        }
+
+        let mut sym_captures = Vec::<(u16, u16, oxc_semantic::SymbolId)>::new();
+        let mut args_state_fns = HashSet::<u16>::new();
+        let mut modules_arr_fns = HashSet::<u16>::new();
+        let mut nested_fns_in_fields = Vec::<(u16, u16)>::new(); // (field_fn, nested_fn)
+
+        for node in nodes.iter() {
+            let span = node.kind().span();
+            // Find innermost field initializer containing `span`.
+            let Some(&(field_fn, class_owner, _)) = field_spans
+                .iter()
+                .filter(|(_, _, s)| s.start <= span.start && span.end <= s.end)
+                .min_by_key(|(_, _, s)| s.end - s.start)
+            else {
+                continue;
+            };
+            match node.kind() {
+                AstKind::IdentifierReference(id) => {
+                    if let Some(sym) = self.symbol(id) {
+                        if self.module_imports.contains_key(&sym) {
+                            modules_arr_fns.insert(field_fn);
+                        } else if let Some(&sym_owner) = self.owners.get(&sym) {
+                            let ref_owner = self.owner(node.scope_id());
+                            if ref_owner == class_owner || sym_owner == class_owner {
+                                sym_captures.push((field_fn, class_owner, sym));
+                            }
+                        }
+                    }
+                }
+                AstKind::CallExpression(_) | AstKind::NewExpression(_) if self.uses_arguments => {
+                    if self.owner(node.scope_id()) == class_owner {
+                        args_state_fns.insert(field_fn);
+                    }
+                }
+                AstKind::Function(f) if f.body.is_some() => {
+                    if let Some(scope) = f.scope_id.get()
+                        && let Some(&nested_id) = self.function_ids.get(&scope)
+                        && self.parent_function(nested_id) == Some(class_owner)
+                    {
+                        nested_fns_in_fields.push((field_fn, nested_id));
+                    }
+                }
+                AstKind::ArrowFunctionExpression(f) => {
+                    if let Some(scope) = f.scope_id.get()
+                        && let Some(&nested_id) = self.function_ids.get(&scope)
+                        && self.parent_function(nested_id) == Some(class_owner)
+                    {
+                        nested_fns_in_fields.push((field_fn, nested_id));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (field_fn, class_owner, sym) in sym_captures {
+            self.captured.insert(sym);
+            let uvs = &mut self.upvalues[field_fn as usize];
+            if !uvs.contains(&sym) {
+                uvs.push(sym);
+            }
+            if self.owners[&sym] != class_owner {
+                self.capture_pub(class_owner, sym);
+            }
+        }
+        for field_fn in args_state_fns {
+            self.capture_synth(field_fn, SynthId::ArgsState);
+        }
+        for field_fn in modules_arr_fns {
+            self.capture_synth(field_fn, SynthId::ModulesArray);
+        }
+        for (field_fn, nested_id) in nested_fns_in_fields {
+            let class_owner = self.parent_function(field_fn).unwrap_or(0);
+            let nested_uvs = self.upvalues[nested_id as usize].clone();
+            for sym in nested_uvs {
+                let uvs = &mut self.upvalues[field_fn as usize];
+                if !uvs.contains(&sym) {
+                    uvs.push(sym);
+                }
+                if self.owners.get(&sym) != Some(&class_owner) {
+                    self.capture_pub(class_owner, sym);
+                }
+            }
+            let nested_synths = self.synth_upvalues[nested_id as usize].clone();
+            for synth in nested_synths {
+                if synth == SynthId::SelfClosure(nested_id) {
+                    self.synth_owners.insert(synth, field_fn);
+                } else {
+                    self.capture_synth(field_fn, synth);
+                }
+            }
+        }
+        Ok(())
+    }
+}

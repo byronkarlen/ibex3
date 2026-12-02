@@ -74,13 +74,24 @@ pub fn format_stack_trace(
                 break;
             };
             let view = verify_module_header(&module.bytes).ok();
-            let source_file = view.as_ref().and_then(|v| v.debug_source_file());
             let fn_id = frame.fn_id;
+            let source_file = view
+                .as_ref()
+                .and_then(|v| v.debug_func_source_file(fn_id));
             let raw_name = module
                 .func_metas
                 .get(fn_id as usize)
                 .and_then(|meta| view.as_ref().and_then(|v| v.string_to_rust(meta.name_str)))
                 .unwrap_or_default();
+            if raw_name == "<ibex-module-graph>" && !is_innermost {
+                if cur_fp == vm.state.frames_base {
+                    break;
+                }
+                cur_fp = unsafe { cur_fp.sub(1) };
+                frame_ip = caller_saved_ip;
+                is_innermost = false;
+                continue;
+            }
             let fn_name = match raw_name.as_str() {
                 "<script>" => "<module>",
                 "<arrow>" | "" => {

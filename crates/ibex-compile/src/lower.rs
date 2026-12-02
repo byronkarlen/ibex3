@@ -11,7 +11,8 @@ use crate::{
     debug_info::LineIndex,
     ir::{Ir, Label},
     pool::Pools,
-    scope::{Analysis, Unit},
+    resumable::ResumableCtx,
+    scope::{Analysis, ImportTarget, ModuleExport, SynthId, Unit},
 };
 
 #[derive(Clone)]
@@ -24,6 +25,8 @@ pub(crate) enum Key {
 pub(crate) enum Place {
     Binding(Option<SymbolId>, String),
     Property(u8, Key),
+    PrivateField(u8, u16, u16),
+    SuperProperty(Key),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,6 +39,8 @@ pub(crate) struct Finally {
     pub entry: Label,
     pub kind: u8,
     pub value: u8,
+    pub kind_slot: Option<u32>,
+    pub value_slot: Option<u32>,
     pub actions: Vec<Abrupt>,
 }
 
@@ -43,7 +48,8 @@ pub(crate) struct Control {
     pub labels: Vec<String>,
     pub break_to: Label,
     pub continue_to: Option<Label>,
-    pub finally_depth: usize,
+    pub break_finally_depth: usize,
+    pub continue_finally_depth: usize,
     pub unlabeled_break: bool,
 }
 
@@ -52,27 +58,33 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub pools: &'m mut Pools,
     pub analysis: &'s Analysis<'a>,
     pub id: u16,
+    pub fn_base: u16,
     pub ir: Ir,
     pub locals: HashMap<SymbolId, u8>,
     pub tdz_regs: HashMap<SymbolId, u8>,
     pub bindings: HashMap<SymbolId, u8>,
     pub numbers: HashSet<SymbolId>,
     upvalue_regs: HashMap<SymbolId, u8>,
+    pub synth_locals: HashMap<SynthId, u8>,
+    synth_upvalues: HashMap<SynthId, u8>,
     pub this_upvalue: Option<u8>,
     pub next_reg: u16,
     max_regs: u16,
     local_top: u16,
-    num_params: u16,
+    pub num_params: u16,
     num_ics: u16,
     pub controls: Vec<Control>,
     pub finalizers: Vec<Finally>,
     pub pending_labels: Vec<String>,
+    pub resumable: Option<ResumableCtx>,
 }
 
+#[derive(Clone, Copy)]
 enum CaptureSlot {
     Binding(SymbolId),
     TdzCell(SymbolId),
     ArrowThis,
+    Synth(SynthId),
 }
 
 fn capture_slots(analysis: &Analysis<'_>, id: u16) -> Vec<CaptureSlot> {
@@ -86,6 +98,9 @@ fn capture_slots(analysis: &Analysis<'_>, id: u16) -> Vec<CaptureSlot> {
     if analysis.facts.arrow_this[id as usize] {
         slots.push(CaptureSlot::ArrowThis);
     }
+    for &synth in &analysis.synth_upvalues[id as usize] {
+        slots.push(CaptureSlot::Synth(synth));
+    }
     slots
 }
 
@@ -96,12 +111,36 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         analysis: &'s Analysis<'a>,
         id: u16,
     ) -> Result<Self> {
+        Self::new_with_base(module, pools, analysis, id, 0)
+    }
+
+    pub fn new_with_base(
+        module: &'m mut ModuleBuilder,
+        pools: &'m mut Pools,
+        analysis: &'s Analysis<'a>,
+        id: u16,
+        fn_base: u16,
+    ) -> Result<Self> {
         let unit = analysis.functions[id as usize];
-        let num_params = analysis
-            .rest_arity
-            .get(&id)
-            .copied()
-            .unwrap_or_else(|| unit.params().map_or(0, |p| p.items.len()));
+        let num_params = if let Some((p, _)) = unit.fixed_signature() {
+            p as usize
+        } else if matches!(unit, Unit::ResumableDriver(_)) {
+            2
+        } else if matches!(unit, Unit::Script(_)) && analysis.is_module {
+            if analysis.shared_args_state { 2 } else { 1 }
+        } else if matches!(unit, Unit::DerivedEmptyConstructor(_)) {
+            if analysis.uses_arguments {
+                0
+            } else {
+                analysis.max_ctor_arity
+            }
+        } else {
+            analysis
+                .rest_arity
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| unit.params().map_or(0, |p| p.items.len()))
+        };
         if num_params > 256 {
             return Err(CompileError::new("more than 256 incoming parameters"));
         }
@@ -110,12 +149,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             pools,
             analysis,
             id,
+            fn_base,
             ir: Ir::default(),
             locals: HashMap::new(),
             tdz_regs: HashMap::new(),
             bindings: HashMap::new(),
             numbers: analysis.numeric.clone(),
             upvalue_regs: HashMap::new(),
+            synth_locals: HashMap::new(),
+            synth_upvalues: HashMap::new(),
             this_upvalue: None,
             next_reg: num_params as u16,
             max_regs: (num_params as u16).max(1),
@@ -125,8 +167,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             controls: Vec::new(),
             finalizers: Vec::new(),
             pending_labels: Vec::new(),
+            resumable: None,
         };
         result.ir.effectful_properties = analysis.effectful_properties;
+        if unit.fixed_signature().is_some() {
+            result.local_top = result.next_reg;
+            return Ok(result);
+        }
         if let Some(params) = unit.params() {
             for (index, param) in params.items.iter().enumerate() {
                 if let BindingPattern::BindingIdentifier(binding) = &param.pattern
@@ -149,6 +196,22 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 }
             }
         }
+        let mut owned_synths: Vec<SynthId> = analysis
+            .synth_owners
+            .iter()
+            .filter_map(|(&synth, &owner)| (owner == id).then_some(synth))
+            .collect();
+        owned_synths.sort();
+        for synth in owned_synths {
+            if synth == SynthId::ModulesArray && analysis.is_module && id == 0 {
+                result.synth_locals.insert(synth, 0);
+            } else if synth == SynthId::ArgsState && analysis.shared_args_state && id == 0 {
+                result.synth_locals.insert(synth, 1);
+            } else {
+                let reg = result.alloc()?;
+                result.synth_locals.insert(synth, reg);
+            }
+        }
         let slots = capture_slots(analysis, id);
         if slots.len() > 255 {
             return Err(CompileError::new("more than 255 closure upvalues"));
@@ -166,6 +229,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 CaptureSlot::ArrowThis => {
                     result.this_upvalue = Some(reg);
                 }
+                CaptureSlot::Synth(synth) => {
+                    result.synth_upvalues.insert(synth, reg);
+                }
             }
         }
         result.local_top = result.next_reg;
@@ -177,14 +243,104 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         unit: Unit<'a>,
         line_index: &LineIndex<'_>,
     ) -> Result<(FuncBuild, Vec<LineEntry>)> {
+        if let Some((_, fixed_upvals)) = unit.fixed_signature() {
+            self.ir.set_span(None);
+            match unit {
+                Unit::ArgsPrepare => self.compile_args_prepare()?,
+                Unit::IterSelf | Unit::GenReturn | Unit::GenThrow => {
+                    self.compile_gen_helper(unit)?
+                }
+                Unit::AsyncRun
+                | Unit::AsyncExecutor
+                | Unit::AsyncStep
+                | Unit::AsyncFulfilled
+                | Unit::AsyncRejected => self.compile_async_helper(unit)?,
+                _ => unreachable!(),
+            }
+            let (code, handlers, lines) = self.ir.finish(
+                self.local_top,
+                self.num_params,
+                &mut self.max_regs,
+                line_index,
+            )?;
+            return Ok((
+                FuncBuild {
+                    name_str: self.module.intern_string(self.analysis.unit_name(self.id)),
+                    num_regs: self.max_regs.max(1),
+                    num_params: self.num_params,
+                    num_ics: self.num_ics,
+                    num_upvalues: fixed_upvals,
+                    flags: 0,
+                    code,
+                    handlers,
+                },
+                lines,
+            ));
+        }
         let unit_start = match unit {
-            Unit::Script(p) => p.span.start,
-            Unit::Function(f) => f.span.start,
-            Unit::Arrow(f) => f.span.start,
-            Unit::EmptyConstructor(c) => c.span.start,
+            Unit::Script(p) => Some(p.span.start),
+            Unit::Function(f) => Some(f.span.start),
+            Unit::Arrow(f) => Some(f.span.start),
+            Unit::EmptyConstructor(c) => Some(c.span.start),
+            Unit::DerivedEmptyConstructor(cid) => {
+                Some(self.analysis.classes[cid as usize].class.span.start)
+            }
+            Unit::ClassFieldInit(cid) => {
+                Some(self.analysis.classes[cid as usize].class.span.start)
+            }
+            Unit::ClassStaticField(cid, idx) => {
+                use oxc_span::GetSpan;
+                Some(
+                    self.analysis.classes[cid as usize].class.body.body[idx as usize]
+                        .span()
+                        .start,
+                )
+            }
+            Unit::ClassStaticBlock(cid, idx) => self.analysis.classes[cid as usize]
+                .class
+                .body
+                .body
+                .iter()
+                .filter_map(|e| match e {
+                    ClassElement::StaticBlock(b) => Some(b.span.start),
+                    _ => None,
+                })
+                .nth(idx as usize),
+            Unit::ResumableDriver(outer_id) => match self.analysis.functions[outer_id as usize] {
+                Unit::Function(f) => Some(f.span.start),
+                Unit::Arrow(f) => Some(f.span.start),
+                _ => None,
+            },
+            _ => None,
         };
-        self.ir.set_span(Some(unit_start));
+        self.ir.set_span(unit_start);
         let mark = self.mark();
+        let mut owned_synths: Vec<(SynthId, u8)> =
+            self.synth_locals.iter().map(|(&s, &r)| (s, r)).collect();
+        owned_synths.sort_by_key(|(s, _)| *s);
+        for (synth, reg) in owned_synths {
+            if matches!(
+                synth,
+                SynthId::ArgsState
+                    | SynthId::ModulesArray
+                    | SynthId::SelfClosure(_)
+                    | SynthId::ResumableSpill(_)
+                    | SynthId::ResumableThis(_)
+                    | SynthId::AsyncRawParam(_, _)
+                    | SynthId::AsyncRawRest(_)
+            ) {
+                continue;
+            }
+            if self.analysis.is_synth_cell(synth) {
+                let undefined = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[undefined]);
+                self.emit(Opcode::NewCell, &[reg, undefined]);
+                self.release(mark);
+            } else {
+                self.emit(Opcode::LoadUndef, &[reg]);
+            }
+        }
+        self.init_args_state()?;
         let locals = self
             .analysis
             .scoping
@@ -211,48 +367,78 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 }
             }
         }
-        if let Some(params) = unit.params() {
-            for (index, param) in params.items.iter().enumerate() {
-                let input = index as u8;
-                if let Some(default) = &param.initializer {
-                    self.default_value(input, default)?;
+        if let Unit::ResumableDriver(outer_id) = unit {
+            self.compile_resumable_driver(outer_id)?;
+        } else if self.analysis.resumable.contains_key(&self.id) {
+            self.compile_resumable_outer(unit)?;
+        } else if let Unit::DerivedEmptyConstructor(cid) = unit {
+            self.compile_derived_empty_ctor(cid)?;
+        } else if let Unit::ClassFieldInit(cid) = unit {
+            self.compile_class_field_init(cid)?;
+        } else if let Unit::ClassStaticField(cid, idx) = unit {
+            self.compile_class_static_field(cid, idx)?;
+        } else if let Unit::ClassStaticBlock(cid, idx) = unit {
+            self.compile_class_static_block(cid, idx)?;
+        } else if let Unit::ModuleExportGetter(idx) = unit {
+            self.compile_module_export_getter(idx)?;
+        } else {
+            self.init_fn_arguments(unit)?;
+            if let Some(params) = unit.params() {
+                for (index, param) in params.items.iter().enumerate() {
+                    let input = index as u8;
+                    if let Some(default) = &param.initializer {
+                        self.default_value(input, default)?;
+                    }
+                    self.bind_pattern(&param.pattern, input)?;
+                    self.release(mark);
                 }
-                self.bind_pattern(&param.pattern, input)?;
-                self.release(mark);
+                if let Some(rest) = &params.rest {
+                    let array = self.alloc()?;
+                    self.emit_u16(
+                        Opcode::NewArray,
+                        array,
+                        self.num_params - params.items.len() as u16,
+                    );
+                    for index in params.items.len()..self.num_params as usize {
+                        self.emit(Opcode::ArrayPush, &[array, index as u8]);
+                    }
+                    self.bind_pattern(&rest.rest.argument, array)?;
+                    self.release(mark);
+                }
             }
-            if let Some(rest) = &params.rest {
-                let array = self.alloc()?;
-                self.emit_u16(
-                    Opcode::NewArray,
-                    array,
-                    self.num_params - params.items.len() as u16,
-                );
-                for index in params.items.len()..self.num_params as usize {
-                    self.emit(Opcode::ArrayPush, &[array, index as u8]);
+            self.emit_base_ctor_prologue(unit)?;
+            match unit {
+                Unit::Script(program) => {
+                    if self.analysis.is_module {
+                        self.emit_module_export_defs()?;
+                    }
+                    self.statements(&program.body)?;
                 }
-                self.bind_pattern(&rest.rest.argument, array)?;
-                self.release(mark);
+                Unit::Function(f) => self.statements(&f.body.as_ref().unwrap().statements)?,
+                Unit::Arrow(f) => match &f.body {
+                    ArrowFunctionBody::FunctionBody(body) => self.statements(&body.statements)?,
+                    expression => {
+                        let value = self.expr(expression.to_expression())?;
+                        self.emit(Opcode::Ret, &[value]);
+                    }
+                },
+                Unit::EmptyConstructor(_) => {}
+                _ => unreachable!(),
+            }
+            if self.analysis.is_derived_ctor(self.id) {
+                let self_val = self.alloc()?;
+                self.emit_derived_this(self_val, self.id)?;
+                self.emit(Opcode::Ret, &[self_val]);
+            } else {
+                self.emit(Opcode::RetUndef, &[]);
             }
         }
-        match unit {
-            Unit::Script(program) => self.statements(&program.body)?,
-            Unit::Function(f) => self.statements(&f.body.as_ref().unwrap().statements)?,
-            Unit::Arrow(f) => match &f.body {
-                ArrowFunctionBody::FunctionBody(body) => self.statements(&body.statements)?,
-                expression => {
-                    let value = self.expr(expression.to_expression())?;
-                    self.emit(Opcode::Ret, &[value]);
-                }
-            },
-            Unit::EmptyConstructor(_) => {}
-        }
-        self.emit(Opcode::RetUndef, &[]);
         let (code, handlers, lines) =
             self.ir
                 .finish(self.local_top, self.num_params, &mut self.max_regs, line_index)?;
         Ok((
             FuncBuild {
-                name_str: self.module.intern_string(unit.name()),
+                name_str: self.module.intern_string(self.analysis.unit_name(self.id)),
                 num_regs: self.max_regs.max(1),
                 num_params: self.num_params,
                 num_ics: self.num_ics,
@@ -419,6 +605,34 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .ok_or_else(|| CompileError::new("missing captured binding"))
     }
 
+    pub fn synth_reg(&self, synth: SynthId) -> Result<u8> {
+        self.synth_locals
+            .get(&synth)
+            .or_else(|| self.synth_upvalues.get(&synth))
+            .copied()
+            .ok_or_else(|| CompileError::new(format!("missing synthetic binding {synth:?}")))
+    }
+
+    pub fn load_synth(&mut self, dst: u8, synth: SynthId) -> Result<()> {
+        let reg = self.synth_reg(synth)?;
+        if self.analysis.is_synth_cell(synth) {
+            self.emit(Opcode::LoadCell, &[dst, reg]);
+        } else {
+            self.mov(dst, reg);
+        }
+        Ok(())
+    }
+
+    pub fn store_synth(&mut self, synth: SynthId, value: u8) -> Result<()> {
+        let reg = self.synth_reg(synth)?;
+        if self.analysis.is_synth_cell(synth) {
+            self.emit(Opcode::StoreCell, &[reg, value]);
+        } else {
+            self.mov(reg, value);
+        }
+        Ok(())
+    }
+
     pub fn mark_initialized(&mut self, symbol: SymbolId) -> Result<()> {
         if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
             if self.analysis.is_cell(symbol) {
@@ -461,6 +675,30 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             return Ok(());
         }
         if let Some(symbol) = symbol
+            && let Some(target) = self.analysis.module_imports.get(&symbol).cloned()
+        {
+            let mark = self.mark();
+            let mods = self.synth_reg(SynthId::ModulesArray)?;
+            let idx = self.alloc()?;
+            match target {
+                ImportTarget::Namespace { dep_mod } => {
+                    self.number(idx, dep_mod as f64)?;
+                    self.emit(Opcode::GetByVal, &[dst, mods, idx]);
+                }
+                ImportTarget::Named {
+                    dep_mod,
+                    remote_name,
+                } => {
+                    self.number(idx, dep_mod as f64)?;
+                    let ns = self.alloc()?;
+                    self.emit(Opcode::GetByVal, &[ns, mods, idx]);
+                    self.get_id(dst, ns, &remote_name)?;
+                }
+            }
+            self.release(mark);
+            return Ok(());
+        }
+        if let Some(symbol) = symbol
             && self.analysis.owners.contains_key(&symbol)
         {
             let reg = self.cell(symbol)?;
@@ -470,6 +708,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             } else {
                 self.mov(dst, reg);
             }
+        } else if name == "arguments"
+            && symbol.is_none()
+            && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
+        {
+            self.load_synth(dst, SynthId::FnArguments(target_fn))?;
         } else if name == "globalThis" && symbol.is_none() {
             self.emit(Opcode::LoadGlobal, &[dst]);
         } else if name == "undefined" && symbol.is_none() {
@@ -492,13 +735,24 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
             self.mark_initialized(symbol)?;
         } else {
-            self.put_global(value, name)?;
+            if symbol.is_none()
+            && name == "arguments"
+            && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
+        {
+            self.store_synth(SynthId::FnArguments(target_fn), value)?;
+            return Ok(());
+        }
+        self.put_global(value, name)?;
         }
         Ok(())
     }
 
     pub fn store_binding(&mut self, symbol: Option<SymbolId>, name: &str, value: u8) -> Result<()> {
         if let Some(symbol) = symbol {
+            if self.analysis.module_imports.contains_key(&symbol) {
+                self.throw_error("TypeError", "Assignment to constant variable.")?;
+                return Ok(());
+            }
             if self.analysis.owners.contains_key(&symbol) && self.analysis.needs_tdz(symbol) {
                 self.check_tdz(symbol, name)?;
             }
@@ -516,6 +770,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 return Ok(());
             }
         }
+        if symbol.is_none()
+            && name == "arguments"
+            && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
+        {
+            self.store_synth(SynthId::FnArguments(target_fn), value)?;
+            return Ok(());
+        }
         self.put_global(value, name)?;
         Ok(())
     }
@@ -524,6 +785,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         match place {
             Place::Binding(symbol, name) => self.load_binding(dst, *symbol, name),
             Place::Property(obj, key) => self.get_key(dst, *obj, key),
+            Place::PrivateField(obj, class_id, priv_idx) => {
+                self.emit_private_get(dst, *obj, *class_id, *priv_idx)
+            }
+            Place::SuperProperty(key) => self.emit_super_get(dst, key),
         }
     }
 
@@ -531,6 +796,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         match place {
             Place::Binding(symbol, name) => self.store_binding(*symbol, name, value),
             Place::Property(obj, key) => self.put_key(*obj, key, value),
+            Place::PrivateField(obj, class_id, priv_idx) => {
+                self.emit_private_set(*obj, *class_id, *priv_idx, value)
+            }
+            Place::SuperProperty(key) => self.emit_super_set(key, value),
         }
     }
 
@@ -545,28 +814,37 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .collect::<Vec<_>>();
         symbols.sort_by_key(|s| self.analysis.scoping.symbol_span(*s).start);
         for symbol in symbols {
-            if self.locals.contains_key(&symbol)
-                && !self
-                    .analysis
-                    .scoping
-                    .symbol_flags(symbol)
-                    .is_function_scoped_declaration()
+            if !self
+                .analysis
+                .scoping
+                .symbol_flags(symbol)
+                .is_function_scoped_declaration()
             {
-                if self.analysis.is_cell(symbol) {
-                    let undefined = self.alloc()?;
-                    self.emit(Opcode::LoadUndef, &[undefined]);
-                    self.emit(Opcode::NewCell, &[self.locals[&symbol], undefined]);
-                    self.release(mark);
-                }
-                if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
+                if self.locals.contains_key(&symbol) {
                     if self.analysis.is_cell(symbol) {
-                        let flag = self.alloc()?;
-                        self.emit(Opcode::LoadFalse, &[flag]);
-                        self.emit(Opcode::NewCell, &[tdz_reg, flag]);
+                        let undefined = self.alloc()?;
+                        self.emit(Opcode::LoadUndef, &[undefined]);
+                        self.emit(Opcode::NewCell, &[self.locals[&symbol], undefined]);
                         self.release(mark);
-                    } else {
-                        self.emit(Opcode::LoadFalse, &[tdz_reg]);
                     }
+                    if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
+                        if self.analysis.is_cell(symbol) {
+                            let flag = self.alloc()?;
+                            self.emit(Opcode::LoadFalse, &[flag]);
+                            self.emit(Opcode::NewCell, &[tdz_reg, flag]);
+                            self.release(mark);
+                        } else {
+                            self.emit(Opcode::LoadFalse, &[tdz_reg]);
+                        }
+                    }
+                } else if self.is_resumable()
+                    && let Some(&tdz_reg) = self.tdz_regs.get(&symbol)
+                    && self.analysis.is_cell(symbol)
+                {
+                    let flag = self.alloc()?;
+                    self.emit(Opcode::LoadFalse, &[flag]);
+                    self.emit(Opcode::StoreCell, &[tdz_reg, flag]);
+                    self.release(mark);
                 }
             }
         }
@@ -616,12 +894,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         }
     }
 
-    pub fn load_this(&mut self, dst: u8) {
+    pub fn load_this(&mut self, dst: u8) -> Result<()> {
+        if let Some(&ctor_fn_id) = self.analysis.derived_this_target.get(&self.id) {
+            return self.emit_derived_this(dst, ctor_fn_id);
+        }
         if let Some(reg) = self.this_upvalue {
             self.mov(dst, reg);
         } else {
             self.emit(Opcode::LoadThis, &[dst]);
         }
+        Ok(())
     }
 
     pub fn closure(&mut self, dst: u8, id: u16) -> Result<()> {
@@ -632,67 +914,100 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
             _ => None,
         };
-        if let Some(symbol) = self_binding {
+        let outer_mark = self.mark();
+        let fresh_self_binding_cell = if let Some(symbol) = self_binding {
+            if let Some(&local_reg) = self.locals.get(&symbol) {
+                let mark = self.mark();
+                let undefined = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[undefined]);
+                self.emit(Opcode::NewCell, &[local_reg, undefined]);
+                self.release(mark);
+                None
+            } else {
+                // Inside a resumable driver, allocate a fresh temp cell so we never
+                // overwrite an Upval register (preserving Pass 4 verifier invariants).
+                let cell = self.alloc()?;
+                let mark = self.mark();
+                let undefined = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[undefined]);
+                self.emit(Opcode::NewCell, &[cell, undefined]);
+                self.release(mark);
+                Some((symbol, cell))
+            }
+        } else {
+            None
+        };
+        let self_synth = SynthId::SelfClosure(id);
+        let has_self_synth = self.synth_locals.contains_key(&self_synth);
+        let fresh_self_synth_cell = if has_self_synth {
+            let cell = self.alloc()?;
             let mark = self.mark();
             let undefined = self.alloc()?;
             self.emit(Opcode::LoadUndef, &[undefined]);
-            self.emit(Opcode::NewCell, &[self.cell(symbol)?, undefined]);
+            self.emit(Opcode::NewCell, &[cell, undefined]);
             self.release(mark);
-        }
+            Some(cell)
+        } else {
+            None
+        };
         let slots = capture_slots(self.analysis, id);
         let count = slots.len();
-        let [a, b] = id.to_le_bytes();
-        if count == 1 {
-            match slots[0] {
+        let [a, b] = (self.fn_base + id).to_le_bytes();
+        let resolve_slot = |this: &mut Self, slot: CaptureSlot| -> Result<(u8, u16)> {
+            let m = this.mark();
+            let reg = match slot {
                 CaptureSlot::Binding(symbol) => {
-                    let uv0 = self.cell(symbol)?;
-                    self.emit(Opcode::NewClosure1, &[dst, a, b, uv0]);
+                    if let Some((sb, cell)) = fresh_self_binding_cell
+                        && sb == symbol
+                    {
+                        cell
+                    } else {
+                        this.cell(symbol)?
+                    }
                 }
-                CaptureSlot::TdzCell(symbol) => {
-                    let uv0 = *self
-                        .tdz_regs
-                        .get(&symbol)
-                        .ok_or_else(|| CompileError::new("missing TDZ cell"))?;
-                    self.emit(Opcode::NewClosure1, &[dst, a, b, uv0]);
-                }
+                CaptureSlot::TdzCell(symbol) => *this
+                    .tdz_regs
+                    .get(&symbol)
+                    .ok_or_else(|| CompileError::new("missing TDZ cell"))?,
                 CaptureSlot::ArrowThis => {
-                    let mark = self.mark();
-                    let this = self.alloc()?;
-                    self.load_this(this);
-                    self.emit(Opcode::NewClosure1, &[dst, a, b, this]);
-                    self.release(mark);
+                    let this_reg = this.alloc()?;
+                    this.load_this(this_reg)?;
+                    this_reg
                 }
-            }
+                CaptureSlot::Synth(synth) => {
+                    if synth == self_synth
+                        && let Some(cell) = fresh_self_synth_cell
+                    {
+                        cell
+                    } else {
+                        this.synth_reg(synth)?
+                    }
+                }
+            };
+            Ok((reg, m))
+        };
+        if count == 1 {
+            let (uv0, m) = resolve_slot(self, slots[0])?;
+            self.emit(Opcode::NewClosure1, &[dst, a, b, uv0]);
+            self.release(m);
         } else {
             self.emit(Opcode::NewClosure, &[dst, a, b, count as u8]);
             for (index, slot) in slots.into_iter().enumerate() {
-                match slot {
-                    CaptureSlot::Binding(symbol) => {
-                        self.emit(
-                            Opcode::SetClosureUpval,
-                            &[dst, index as u8, self.cell(symbol)?],
-                        );
-                    }
-                    CaptureSlot::TdzCell(symbol) => {
-                        let uv = *self
-                            .tdz_regs
-                            .get(&symbol)
-                            .ok_or_else(|| CompileError::new("missing TDZ cell"))?;
-                        self.emit(Opcode::SetClosureUpval, &[dst, index as u8, uv]);
-                    }
-                    CaptureSlot::ArrowThis => {
-                        let mark = self.mark();
-                        let this = self.alloc()?;
-                        self.load_this(this);
-                        self.emit(Opcode::SetClosureUpval, &[dst, index as u8, this]);
-                        self.release(mark);
-                    }
-                }
+                let (uv, m) = resolve_slot(self, slot)?;
+                self.emit(Opcode::SetClosureUpval, &[dst, index as u8, uv]);
+                self.release(m);
             }
         }
         if let Some(symbol) = self_binding {
-            self.emit(Opcode::StoreCell, &[self.cell(symbol)?, dst]);
+            let target = fresh_self_binding_cell
+                .map(|(_, cell)| cell)
+                .unwrap_or(self.cell(symbol)?);
+            self.emit(Opcode::StoreCell, &[target, dst]);
         }
+        if let Some(cell) = fresh_self_synth_cell {
+            self.emit(Opcode::StoreCell, &[cell, dst]);
+        }
+        self.release(outer_mark);
         Ok(())
     }
 
@@ -726,6 +1041,82 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         }
         self.emit(Opcode::Call, &[dst, base, args.len() as u8]);
         self.release(mark);
+        Ok(())
+    }
+
+    fn emit_module_export_defs(&mut self) -> Result<()> {
+        if self.analysis.module_exports.is_empty() {
+            return Ok(());
+        }
+        let mark = self.mark();
+        let mods = self.synth_reg(SynthId::ModulesArray)?;
+        let idx = self.alloc()?;
+        self.number(idx, self.analysis.module_id as f64)?;
+        let ns = self.alloc()?;
+        self.emit(Opcode::GetByVal, &[ns, mods, idx]);
+        let obj = self.alloc()?;
+        self.get_global(obj, "Object")?;
+        let def = self.alloc()?;
+        self.get_id(def, obj, "defineProperty")?;
+
+        let exports = self.analysis.module_exports.clone();
+        let item_mark = self.mark();
+        for (exp, getter_fn) in exports {
+            let exported_name = match &exp {
+                ModuleExport::Local { exported_name, .. } => exported_name.as_str(),
+                ModuleExport::DefaultExpr => "default",
+                ModuleExport::Indirect { exported_name, .. } => exported_name.as_str(),
+                ModuleExport::Namespace { exported_name, .. } => exported_name.as_str(),
+            };
+            let key = self.alloc()?;
+            self.string(key, exported_name);
+            let getter = self.alloc()?;
+            self.closure(getter, getter_fn)?;
+            let desc = self.alloc()?;
+            self.emit(Opcode::NewObject, &[desc, 2]);
+            let t = self.alloc()?;
+            self.emit(Opcode::LoadTrue, &[t]);
+            self.put_id(desc, "enumerable", t)?;
+            self.put_id(desc, "get", getter)?;
+            let ign = self.alloc()?;
+            self.call_registers(ign, def, Some(obj), &[ns, key, desc])?;
+            self.release(item_mark);
+        }
+        self.release(mark);
+        Ok(())
+    }
+
+    fn compile_module_export_getter(&mut self, idx: u16) -> Result<()> {
+        let exp = self.analysis.module_exports[idx as usize].0.clone();
+        let dst = self.alloc()?;
+        match exp {
+            ModuleExport::Local { symbol, .. } => {
+                let name = self.analysis.scoping.symbol_name(symbol).to_string();
+                self.load_binding(dst, Some(symbol), &name)?;
+            }
+            ModuleExport::DefaultExpr => {
+                self.load_synth(dst, SynthId::ModuleDefault)?;
+            }
+            ModuleExport::Indirect {
+                dep_mod,
+                remote_name,
+                ..
+            } => {
+                let mods = self.synth_reg(SynthId::ModulesArray)?;
+                let i = self.alloc()?;
+                self.number(i, dep_mod as f64)?;
+                let ns = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[ns, mods, i]);
+                self.get_id(dst, ns, &remote_name)?;
+            }
+            ModuleExport::Namespace { dep_mod, .. } => {
+                let mods = self.synth_reg(SynthId::ModulesArray)?;
+                let i = self.alloc()?;
+                self.number(i, dep_mod as f64)?;
+                self.emit(Opcode::GetByVal, &[dst, mods, i]);
+            }
+        }
+        self.emit(Opcode::Ret, &[dst]);
         Ok(())
     }
 }

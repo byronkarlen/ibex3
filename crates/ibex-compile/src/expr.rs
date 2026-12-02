@@ -8,6 +8,7 @@ use crate::{
     CompileError, Result,
     lower::{Key, Lower, Place},
     opt,
+    resumable::{args_suspend, expr_suspends, target_suspends},
 };
 
 impl<'a> Lower<'_, '_, 'a> {
@@ -174,7 +175,7 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::Identifier(id) => {
                 self.load_binding(dst, self.analysis.symbol(id), id.name.as_str())?
             }
-            Expression::ThisExpression(_) => self.load_this(dst),
+            Expression::ThisExpression(_) => self.load_this(dst)?,
             Expression::ParenthesizedExpression(e) => self.expr_into(&e.expression, dst)?,
             Expression::BinaryExpression(e) => {
                 self.binary(e.operator.as_str(), &e.left, &e.right, dst)?
@@ -216,13 +217,42 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::UpdateExpression(e) => self.update(e, dst)?,
             Expression::AssignmentExpression(e) => self.assignment(e, dst)?,
             Expression::StaticMemberExpression(e) => {
-                let obj = self.expr(&e.object)?;
-                self.get_id(dst, obj, e.property.name.as_str())?;
+                if matches!(e.object, Expression::Super(_)) {
+                    let key = Key::Id(self.atom(e.property.name.as_str())?);
+                    self.emit_super_get(dst, &key)?;
+                } else {
+                    let obj = self.expr(&e.object)?;
+                    self.get_id(dst, obj, e.property.name.as_str())?;
+                }
             }
             Expression::ComputedMemberExpression(e) => {
+                if matches!(e.object, Expression::Super(_)) {
+                    let key = self.expr(&e.expression)?;
+                    self.emit_super_get(dst, &Key::Register(key))?;
+                } else if self.is_resumable() && expr_suspends(&e.expression) {
+                    let spill_mark = self.spill_mark();
+                    let obj = self.expr(&e.object)?;
+                    let obj_slot = self.spill(obj)?;
+                    let key = self.expr(&e.expression)?;
+                    let obj2 = self.alloc()?;
+                    self.load_spill(obj2, obj_slot)?;
+                    self.emit(Opcode::GetByVal, &[dst, obj2, key]);
+                    self.release_spill(spill_mark);
+                } else {
+                    let obj = self.expr(&e.object)?;
+                    let key = self.expr(&e.expression)?;
+                    self.emit(Opcode::GetByVal, &[dst, obj, key]);
+                }
+            }
+            Expression::PrivateFieldExpression(e) => {
                 let obj = self.expr(&e.object)?;
-                let key = self.expr(&e.expression)?;
-                self.emit(Opcode::GetByVal, &[dst, obj, key]);
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                self.emit_private_get(dst, obj, class_id, priv_idx)?;
+            }
+            Expression::PrivateInExpression(e) => {
+                let obj = self.expr(&e.right)?;
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                self.emit_private_in(dst, obj, class_id, priv_idx)?;
             }
             Expression::CallExpression(e) => {
                 self.call(&e.callee, &e.arguments, dst, false, e.optional)?
@@ -238,30 +268,43 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::ArrayExpression(a) => self.array(a, dst)?,
             Expression::ClassExpression(c) => self.class(c, dst)?,
             Expression::TemplateLiteral(t) => {
-                self.string(
-                    dst,
-                    &t.quasis[0]
-                        .value
-                        .cooked
-                        .map(|s| s.display().to_string())
-                        .unwrap_or_else(|| t.quasis[0].value.raw.to_string()),
-                );
-                for (index, expression) in t.expressions.iter().enumerate() {
-                    let value = self.expr(expression)?;
-                    self.emit(Opcode::Add, &[dst, dst, value]);
-                    self.release(mark);
-                    let text = t.quasis[index + 1]
-                        .value
-                        .cooked
-                        .map(|s| s.display().to_string())
-                        .unwrap_or_else(|| t.quasis[index + 1].value.raw.to_string());
-                    if !text.is_empty() {
-                        let text_reg = self.alloc()?;
-                        self.string(text_reg, &text);
-                        self.emit(Opcode::Add, &[dst, dst, text_reg]);
+                if self.is_resumable() && t.expressions.iter().any(expr_suspends) {
+                    self.resumable_template(t, dst)?;
+                } else {
+                    self.string(
+                        dst,
+                        &t.quasis[0]
+                            .value
+                            .cooked
+                            .map(|s| s.display().to_string())
+                            .unwrap_or_else(|| t.quasis[0].value.raw.to_string()),
+                    );
+                    for (index, expression) in t.expressions.iter().enumerate() {
+                        let value = self.expr(expression)?;
+                        self.emit(Opcode::Add, &[dst, dst, value]);
                         self.release(mark);
+                        let text = t.quasis[index + 1]
+                            .value
+                            .cooked
+                            .map(|s| s.display().to_string())
+                            .unwrap_or_else(|| t.quasis[index + 1].value.raw.to_string());
+                        if !text.is_empty() {
+                            let text_reg = self.alloc()?;
+                            self.string(text_reg, &text);
+                            self.emit(Opcode::Add, &[dst, dst, text_reg]);
+                            self.release(mark);
+                        }
                     }
                 }
+            }
+            Expression::YieldExpression(y) => {
+                if y.delegate {
+                    return Err(CompileError::new("yield* is unsupported"));
+                }
+                self.emit_suspend(y.argument.as_ref(), dst, y.span.start)?;
+            }
+            Expression::AwaitExpression(a) => {
+                self.emit_suspend(Some(&a.argument), dst, a.span.start)?;
             }
             Expression::TSAsExpression(e) => self.expr_into(&e.expression, dst)?,
             Expression::TSSatisfiesExpression(e) => self.expr_into(&e.expression, dst)?,
@@ -269,6 +312,8 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::TSNonNullExpression(e) => self.expr_into(&e.expression, dst)?,
             Expression::TSInstantiationExpression(e) => self.expr_into(&e.expression, dst)?,
             Expression::ChainExpression(e) => self.chain(&e.expression, dst)?,
+            Expression::JSXElement(e) => self.jsx_element(e, dst)?,
+            Expression::JSXFragment(e) => self.jsx_fragment(e, dst)?,
             _ => {
                 return Err(CompileError::new(format!(
                     "unsupported expression at byte {}",
@@ -289,6 +334,17 @@ impl<'a> Lower<'_, '_, 'a> {
     ) -> Result<()> {
         let numeric = opt::is_number(left, self.analysis, &self.numbers)
             && opt::is_number(right, self.analysis, &self.numbers);
+        if self.is_resumable() && expr_suspends(right) {
+            let spill_mark = self.spill_mark();
+            let a = self.expr(left)?;
+            let a_slot = self.spill(a)?;
+            let b = self.expr(right)?;
+            let a2 = self.alloc()?;
+            self.load_spill(a2, a_slot)?;
+            self.binary_regs(op, dst, a2, b, numeric)?;
+            self.release_spill(spill_mark);
+            return Ok(());
+        }
         let a = if self.is_temp(dst) {
             self.expr_into(left, dst)?;
             dst
@@ -344,6 +400,9 @@ impl<'a> Lower<'_, '_, 'a> {
                     let key = self.expr(&e.expression)?;
                     self.emit(Opcode::DeleteByVal, &[dst, obj, key]);
                 }
+                Expression::ChainExpression(e) => {
+                    self.delete_chain(&e.expression, dst)?;
+                }
                 _ => {
                     self.expr(&expression.argument)?;
                     self.emit(Opcode::LoadTrue, &[dst]);
@@ -396,22 +455,84 @@ impl<'a> Lower<'_, '_, 'a> {
                 id.name.to_string(),
             )),
             SimpleAssignmentTarget::StaticMemberExpression(e) => {
-                let obj = self.expr(&e.object)?;
-                Ok(Place::Property(
-                    obj,
-                    Key::Id(self.atom(e.property.name.as_str())?),
-                ))
+                if matches!(e.object, Expression::Super(_)) {
+                    Ok(Place::SuperProperty(Key::Id(
+                        self.atom(e.property.name.as_str())?,
+                    )))
+                } else {
+                    let obj = self.expr(&e.object)?;
+                    Ok(Place::Property(
+                        obj,
+                        Key::Id(self.atom(e.property.name.as_str())?),
+                    ))
+                }
             }
             SimpleAssignmentTarget::ComputedMemberExpression(e) => {
+                if matches!(e.object, Expression::Super(_)) {
+                    let key = self.expr(&e.expression)?;
+                    Ok(Place::SuperProperty(Key::Register(key)))
+                } else {
+                    let obj = self.expr(&e.object)?;
+                    let key = self.expr(&e.expression)?;
+                    Ok(Place::Property(obj, Key::Register(key)))
+                }
+            }
+            SimpleAssignmentTarget::PrivateFieldExpression(e) => {
                 let obj = self.expr(&e.object)?;
-                let key = self.expr(&e.expression)?;
-                Ok(Place::Property(obj, Key::Register(key)))
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                Ok(Place::PrivateField(obj, class_id, priv_idx))
+            }
+            SimpleAssignmentTarget::TSAsExpression(e) => self.expr_as_place(&e.expression),
+            SimpleAssignmentTarget::TSSatisfiesExpression(e) => self.expr_as_place(&e.expression),
+            SimpleAssignmentTarget::TSTypeAssertion(e) => self.expr_as_place(&e.expression),
+            SimpleAssignmentTarget::TSNonNullExpression(e) => self.expr_as_place(&e.expression),
+        }
+    }
+
+    fn expr_as_place(&mut self, expr: &Expression<'a>) -> Result<Place> {
+        match crate::ts::unwrap_parens_and_ts(expr) {
+            Expression::Identifier(id) => Ok(Place::Binding(
+                self.analysis.symbol(id),
+                id.name.to_string(),
+            )),
+            Expression::StaticMemberExpression(e) => {
+                if matches!(e.object, Expression::Super(_)) {
+                    Ok(Place::SuperProperty(Key::Id(
+                        self.atom(e.property.name.as_str())?,
+                    )))
+                } else {
+                    let obj = self.expr(&e.object)?;
+                    Ok(Place::Property(
+                        obj,
+                        Key::Id(self.atom(e.property.name.as_str())?),
+                    ))
+                }
+            }
+            Expression::ComputedMemberExpression(e) => {
+                if matches!(e.object, Expression::Super(_)) {
+                    let key = self.expr(&e.expression)?;
+                    Ok(Place::SuperProperty(Key::Register(key)))
+                } else {
+                    let obj = self.expr(&e.object)?;
+                    let key = self.expr(&e.expression)?;
+                    Ok(Place::Property(obj, Key::Register(key)))
+                }
+            }
+            Expression::PrivateFieldExpression(e) => {
+                let obj = self.expr(&e.object)?;
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                Ok(Place::PrivateField(obj, class_id, priv_idx))
             }
             _ => Err(CompileError::new("unsupported assignment reference")),
         }
     }
 
     fn assignment(&mut self, expression: &AssignmentExpression<'a>, dst: u8) -> Result<()> {
+        if self.is_resumable()
+            && (expr_suspends(&expression.right) || target_suspends(&expression.left))
+        {
+            return self.resumable_assignment(expression, dst);
+        }
         if expression.operator.as_str() == "=" {
             if expression.left.as_simple_assignment_target().is_some() {
                 let place = self.place(&expression.left)?;
@@ -488,14 +609,34 @@ impl<'a> Lower<'_, '_, 'a> {
         construct: bool,
         optional: bool,
     ) -> Result<()> {
+        let callee = crate::ts::unwrap_parens_and_ts(callee);
+        if !construct && !optional {
+            if matches!(callee, Expression::Super(_)) {
+                return self.emit_super_call(arguments, dst);
+            }
+            if let Expression::StaticMemberExpression(e) = callee
+                && matches!(e.object, Expression::Super(_))
+            {
+                let key = Key::Id(self.atom(e.property.name.as_str())?);
+                return self.emit_super_method_call(&key, arguments, dst);
+            }
+            if let Expression::ComputedMemberExpression(e) = callee
+                && matches!(e.object, Expression::Super(_))
+            {
+                let key = self.expr(&e.expression)?;
+                return self.emit_super_method_call(&Key::Register(key), arguments, dst);
+            }
+        }
+        if self.is_resumable() && (expr_suspends(callee) || args_suspend(arguments)) {
+            return self.resumable_call(callee, arguments, dst, construct, optional);
+        }
         if arguments.iter().any(|a| a.as_expression().is_none()) {
             return self.spread_call(callee, arguments, dst, construct);
         }
-        let callee = callee.without_parentheses();
         if !construct && !optional && self.inline_call(callee, arguments, dst)? {
             return Ok(());
         }
-        if !construct && !optional {
+        if !construct && !optional && !self.analysis.uses_arguments {
             match callee {
                 Expression::StaticMemberExpression(e)
                     if arguments.is_empty() && e.property.name != "length" =>
@@ -513,8 +654,9 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.release(mark);
                     return Ok(());
                 }
-                Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
-                }
+                Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::PrivateFieldExpression(_) => {}
                 _ if arguments.len() <= 3 => {
                     let mark = self.mark();
                     let callee_reg = self.expr(callee)?;
@@ -552,6 +694,11 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.emit(Opcode::GetByVal, &[base, base + 1, key]);
                     self.release(mark);
                 }
+                Expression::PrivateFieldExpression(e) => {
+                    self.expr_into(&e.object, base + 1)?;
+                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                    self.emit_private_get(base, base + 1, class_id, priv_idx)?;
+                }
                 _ => {
                     self.expr_into(callee, base)?;
                     self.emit(Opcode::LoadUndef, &[base + 1]);
@@ -569,14 +716,18 @@ impl<'a> Lower<'_, '_, 'a> {
         for (index, argument) in arguments.iter().enumerate() {
             self.expr_into(argument.to_expression(), base + 2 + index as u8)?;
         }
-        self.emit(
-            if construct {
-                Opcode::Construct
-            } else {
-                Opcode::Call
-            },
-            &[dst, base, arguments.len() as u8],
-        );
+        if self.analysis.uses_arguments {
+            self.emit_tracked_call_window(dst, base, arguments.len(), construct)?;
+        } else {
+            self.emit(
+                if construct {
+                    Opcode::Construct
+                } else {
+                    Opcode::Call
+                },
+                &[dst, base, arguments.len() as u8],
+            );
+        }
         if optional {
             self.ir.jump(end);
             self.ir.bind(skip);
@@ -584,43 +735,5 @@ impl<'a> Lower<'_, '_, 'a> {
             self.ir.bind(end);
         }
         Ok(())
-    }
-
-    fn chain(&mut self, expression: &ChainElement<'a>, dst: u8) -> Result<()> {
-        match expression {
-            ChainElement::CallExpression(e) => {
-                self.call(&e.callee, &e.arguments, dst, false, e.optional)
-            }
-            ChainElement::StaticMemberExpression(e) => {
-                let obj = self.expr(&e.object)?;
-                let skip = self.ir.label();
-                let end = self.ir.label();
-                if e.optional {
-                    self.branch_nullish(obj, skip)?;
-                }
-                self.get_id(dst, obj, e.property.name.as_str())?;
-                self.ir.jump(end);
-                self.ir.bind(skip);
-                self.emit(Opcode::LoadUndef, &[dst]);
-                self.ir.bind(end);
-                Ok(())
-            }
-            ChainElement::ComputedMemberExpression(e) => {
-                let obj = self.expr(&e.object)?;
-                let skip = self.ir.label();
-                let end = self.ir.label();
-                if e.optional {
-                    self.branch_nullish(obj, skip)?;
-                }
-                let key = self.expr(&e.expression)?;
-                self.emit(Opcode::GetByVal, &[dst, obj, key]);
-                self.ir.jump(end);
-                self.ir.bind(skip);
-                self.emit(Opcode::LoadUndef, &[dst]);
-                self.ir.bind(end);
-                Ok(())
-            }
-            _ => Err(CompileError::new("unsupported optional chain")),
-        }
     }
 }

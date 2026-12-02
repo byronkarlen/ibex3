@@ -5,7 +5,7 @@ use std::{
 
 use ibex_bc::Opcode;
 
-use crate::{CompileOptions, compile_source, syntax};
+use crate::{CompileOptions, compile_source};
 
 fn node(script: &str) -> String {
     let mut child = Command::new("node")
@@ -50,9 +50,8 @@ pub(super) fn check_bytes(bytes: &[u8], expected: &str) {
         .collect::<Vec<_>>()
         .join(",");
     let script = format!(
-        "{}\nPromise.resolve(executeIbc(Buffer.from({},'hex'),[{widths}])).then(v=>process.stdout.write(String(v)));",
+        "{}\nPromise.resolve(executeIbc(Buffer.from(\"{hex}\",'hex'),[{widths}])).then(v=>process.stdout.write(String(v)));",
         include_str!("node_oracle.js"),
-        syntax::quote(&hex)
     );
     assert_eq!(node(&script), expected, "compiled bytecode");
 }
@@ -495,4 +494,37 @@ fn generator_abrupt_resumes_preserve_pending_completion() {
         "function* f(){try{yield 1;}catch(e){return 7;}}function benchMain(){const g=f();try{g.throw(3);}catch(e){return e+ +g.next().done;}return 0;}",
         "4",
     );
+}
+
+#[test]
+fn composed_es2024_lowering_matches_node() {
+    for (source, expected) in [
+        // 1. async class methods using super + #private fields/methods/accessors
+        (
+            "class Base{#n=10;async #bump(d){const x=await Promise.resolve(d);this.#n+=x;return this.#n;}async step(d){return await this.#bump(d);}}class Sub extends Base{#mul=2;async step(d){const v=await super.step(d);return v*this.#mul;}}async function benchMain(){const s=new Sub();return await s.step(5)+await s.step(2);}",
+            "64",
+        ),
+        // 2. for (const x of xs) await f(x) including break + IteratorClose
+        (
+            "async function benchMain(){let closed=0;const xs={[Symbol.iterator](){let i=0;return {next(){return i<5?{done:false,value:++i}:{done:true,value:undefined};},return(){closed++;return {done:true,value:undefined};}};}};let sum=0;for(const x of xs){const v=await Promise.resolve(x*10);sum+=v;if(x===3)break;}return sum*10+closed;}",
+            "601",
+        ),
+        // 3. for (const x of xs) await f(x) where throwing inside body closes iterator, while throwing .value does not
+        (
+            "async function benchMain(){let c1=0;const a={[Symbol.iterator](){let i=0;return {next(){return i++<3?{done:false,value:i}:{done:true};},return(){c1++;return {done:true};}};}};try{for(const x of a){await Promise.resolve(x);if(x===2)throw 7;}}catch(e){}let c2=0;const b={[Symbol.iterator](){return {next(){return {done:false,get value(){throw 9;}};},return(){c2++;return {done:true};}};}};try{for(const x of b){await Promise.resolve(x);}}catch(e){}return c1*10+c2;}",
+            "10",
+        ),
+        // 4. generators with arguments + default parameters + for..of + await
+        (
+            "function* gen(a=10,b=a+5){yield arguments.length;yield a+b;for(let i=0;i<arguments.length;i++)yield arguments[i];}async function benchMain(){let s=0;for(const v of gen(3)){s+=await Promise.resolve(v);}for(const v of gen(2,4,6)){s+=await Promise.resolve(v);}return s;}",
+            "36",
+        ),
+        // 5. #private fields/methods/static privates are completely non-reflectable
+        (
+            "class C{#a=1;static #s=2;p=3;#m(){return this.#a+C.#s;}read(){return this.#m()+this.p;}}function benchMain(){const c=new C();return c.read()*1000+Object.getOwnPropertyNames(c).length*100+Object.getOwnPropertySymbols(c).length*10+Reflect.ownKeys(c).length;}",
+            "6101",
+        ),
+    ] {
+        check(source, expected);
+    }
 }

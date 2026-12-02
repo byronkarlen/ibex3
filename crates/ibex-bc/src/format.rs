@@ -77,6 +77,7 @@ pub struct LineEntry {
 }
 
 pub const LINE_ENTRY_SIZE: usize = 12;
+pub const FUNC_DEBUG_ENTRY_SIZE: usize = 12;
 
 /// Constant value stored in literal templates (`NewObjectWithBuffer` / `NewArrayWithBuffer`).
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -142,6 +143,7 @@ pub struct ModuleBuilder {
     entry_func: u32,
     source_file: Option<u32>,
     func_lines: Vec<Vec<LineEntry>>,
+    func_source_files: Vec<Option<u32>>,
 }
 
 pub struct FuncBuild {
@@ -199,6 +201,10 @@ impl ModuleBuilder {
         idx
     }
 
+    pub fn num_functions(&self) -> usize {
+        self.funcs.len()
+    }
+
     pub fn set_entry(&mut self, fn_id: u32) {
         self.entry_func = fn_id;
     }
@@ -218,6 +224,24 @@ impl ModuleBuilder {
         }
         entries.sort_by_key(|e| e.pc);
         self.func_lines[idx] = entries;
+    }
+
+    /// Record the source filename for a specific function in the optional `.ibc` debug section.
+    ///
+    /// @ref LLP 0005.003#step-0--delete-syntaxnormalize-codegen-round-trip--add-per-function-file-attribution — per-function source file attribution
+    pub fn set_func_source_file(&mut self, fn_id: u16, filename: &str) -> u32 {
+        let id = self.intern_string(filename);
+        self.set_func_source_file_id(fn_id, id);
+        id
+    }
+
+    /// Record an already-interned source filename string ID for `fn_id`.
+    pub fn set_func_source_file_id(&mut self, fn_id: u16, str_id: u32) {
+        let idx = fn_id as usize;
+        if self.func_source_files.len() <= idx {
+            self.func_source_files.resize(idx + 1, None);
+        }
+        self.func_source_files[idx] = Some(str_id);
     }
 
     pub fn finish(&self) -> Vec<u8> {
@@ -328,9 +352,12 @@ impl ModuleBuilder {
         }
 
         // 8. Optional trailing debug section: [u32 source_file_str, u32 num_entries,
-        //    (u32 start, u32 count)[num_functions], LineEntry[num_entries]]
-        let has_debug =
-            self.source_file.is_some() || self.func_lines.iter().any(|lines| !lines.is_empty());
+        //    (u32 start, u32 count, u32 func_source_file_plus_1)[num_functions],
+        //    LineEntry[num_entries]]
+        // @ref LLP 0005.003#step-0--delete-syntaxnormalize-codegen-round-trip--add-per-function-file-attribution — per-function source_file_str in debug section
+        let has_debug = self.source_file.is_some()
+            || self.func_lines.iter().any(|lines| !lines.is_empty())
+            || self.func_source_files.iter().any(Option::is_some);
         let hdr_flags: u16 = if has_debug { IBC_FLAG_HAS_DEBUG } else { 0 };
         if has_debug {
             let total_entries: u32 = self
@@ -348,8 +375,15 @@ impl ModuleBuilder {
             let mut cursor: u32 = 0;
             for i in 0..self.funcs.len() {
                 let count = self.func_lines.get(i).map_or(0, Vec::len) as u32;
+                let fn_src = self
+                    .func_source_files
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map_or(0, |id| id + 1);
                 out.extend_from_slice(&cursor.to_le_bytes());
                 out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&fn_src.to_le_bytes());
                 cursor += count;
             }
             for i in 0..self.funcs.len() {
@@ -688,6 +722,29 @@ impl<'a> ModuleView<'a> {
         self.string_to_rust(src_id)
     }
 
+    /// Source filename recorded for a specific function in the optional debug section,
+    /// falling back to the module-level [`Self::debug_source_file`] if unset (0).
+    ///
+    /// @ref LLP 0005.003#step-0--delete-syntaxnormalize-codegen-round-trip--add-per-function-file-attribution — per-function file lookup
+    pub fn debug_func_source_file(&self, func_id: u32) -> Option<String> {
+        if func_id >= self.header.num_functions {
+            return None;
+        }
+        let off = self.debug_section_off()?;
+        let idx_off = off.checked_add(8)?;
+        let fn_idx_off =
+            idx_off.checked_add((func_id as usize).checked_mul(FUNC_DEBUG_ENTRY_SIZE)?)?;
+        let idx_bytes = self
+            .bytes
+            .get(fn_idx_off..fn_idx_off.checked_add(FUNC_DEBUG_ENTRY_SIZE)?)?;
+        let raw_src = rd_u32(idx_bytes, 8);
+        if raw_src == 0 {
+            self.debug_source_file()
+        } else {
+            self.string_to_rust(raw_src - 1)
+        }
+    }
+
     /// Look up the 1-based `(line, col)` for `(func_id, pc)` via binary search over the
     /// function's sorted `LineEntry` table (returning the greatest entry with `entry.pc <= pc`).
     pub fn lookup_line(&self, func_id: u32, pc: u32) -> Option<(u32, u32)> {
@@ -698,14 +755,19 @@ impl<'a> ModuleView<'a> {
         let hdr = self.bytes.get(off..off.checked_add(8)?)?;
         let num_entries = rd_u32(hdr, 4) as usize;
         let idx_off = off.checked_add(8)?;
-        let fn_idx_off = idx_off.checked_add((func_id as usize).checked_mul(8)?)?;
-        let idx_bytes = self.bytes.get(fn_idx_off..fn_idx_off.checked_add(8)?)?;
+        let fn_idx_off =
+            idx_off.checked_add((func_id as usize).checked_mul(FUNC_DEBUG_ENTRY_SIZE)?)?;
+        let idx_bytes = self
+            .bytes
+            .get(fn_idx_off..fn_idx_off.checked_add(FUNC_DEBUG_ENTRY_SIZE)?)?;
         let start = rd_u32(idx_bytes, 0) as usize;
         let count = rd_u32(idx_bytes, 4) as usize;
         if count == 0 || start.checked_add(count)? > num_entries {
             return None;
         }
-        let entries_off = idx_off.checked_add((self.header.num_functions as usize).checked_mul(8)?)?;
+        let entries_off = idx_off.checked_add(
+            (self.header.num_functions as usize).checked_mul(FUNC_DEBUG_ENTRY_SIZE)?,
+        )?;
         let slice_off = entries_off.checked_add(start.checked_mul(LINE_ENTRY_SIZE)?)?;
         let slice_len = count.checked_mul(LINE_ENTRY_SIZE)?;
         let table = self.bytes.get(slice_off..slice_off.checked_add(slice_len)?)?;

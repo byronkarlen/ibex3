@@ -62,6 +62,9 @@ impl<'a> Facts<'a> {
             if matches!(node.kind(), AstKind::ThisExpression(_)) {
                 let mut owner = analysis.owner(node.scope_id());
                 while analysis.functions[owner as usize].is_arrow() {
+                    if analysis.derived_this_target.contains_key(&owner) {
+                        break;
+                    }
                     facts.arrow_this[owner as usize] = true;
                     let Unit::Arrow(arrow) = analysis.functions[owner as usize] else {
                         unreachable!()
@@ -126,7 +129,11 @@ impl<'a> Facts<'a> {
             let Unit::Function(f) = analysis.functions[id as usize] else {
                 continue;
             };
-            if f.r#type != FunctionType::FunctionDeclaration || f.params.rest.is_some() {
+            if f.r#type != FunctionType::FunctionDeclaration
+                || f.params.rest.is_some()
+                || f.r#async
+                || f.generator
+            {
                 continue;
             }
             let params = f
@@ -226,7 +233,10 @@ impl<'a> Facts<'a> {
             }
             if matches!(
                 nodes.parent_kind(decl_node.id()),
-                AstKind::SwitchCase(_) | AstKind::ForStatement(_)
+                AstKind::SwitchCase(_)
+                    | AstKind::ForStatement(_)
+                    | AstKind::ForInStatement(_)
+                    | AstKind::ForOfStatement(_)
             ) {
                 continue;
             }
@@ -664,8 +674,8 @@ fn ambient_object(e: &Expression<'_>, analysis: &Analysis<'_>) -> bool {
 
 fn single_return<'a>(unit: Unit<'a>) -> Option<&'a Expression<'a>> {
     let statements = match unit {
-        Unit::Function(f) => &f.body.as_ref()?.statements,
-        Unit::Arrow(f) => match &f.body {
+        Unit::Function(f) if !f.r#async && !f.generator => &f.body.as_ref()?.statements,
+        Unit::Arrow(f) if !f.r#async => match &f.body {
             ArrowFunctionBody::FunctionBody(body) => &body.statements,
             e => return Some(e.to_expression()),
         },

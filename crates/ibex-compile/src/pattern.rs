@@ -91,7 +91,7 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    fn require_object(&mut self, value: u8, message: &str) -> Result<()> {
+    pub(crate) fn require_object(&mut self, value: u8, message: &str) -> Result<()> {
         let mark = self.mark();
         let valid = self.ir.label();
         let invalid = self.ir.label();
@@ -111,7 +111,7 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    fn open_iterator(&mut self, value: u8) -> Result<(u8, u8, u8)> {
+    pub(crate) fn open_iterator(&mut self, value: u8) -> Result<(u8, u8, u8)> {
         let iterator = self.alloc()?;
         let next = self.alloc()?;
         let done = self.alloc()?;
@@ -186,7 +186,12 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(array)
     }
 
-    fn iterator_close(&mut self, iterator: u8, done: u8, suppress_errors: bool) -> Result<()> {
+    pub(crate) fn iterator_close(
+        &mut self,
+        iterator: u8,
+        done: u8,
+        suppress_errors: bool,
+    ) -> Result<()> {
         let skip = self.ir.label();
         self.ir.branch(Opcode::JTrue, &[done], skip);
         let mark = self.mark();

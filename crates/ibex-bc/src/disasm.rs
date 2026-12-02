@@ -27,9 +27,13 @@ pub fn disassemble_module(module: &ModuleView<'_>) -> String {
                 .string_entry(meta.name_str)
                 .map(|s| String::from_utf8_lossy(s.raw).into_owned())
                 .unwrap_or_else(|| format!("fn_{id}"));
+            let file_suffix = module
+                .debug_func_source_file(id)
+                .map(|f| format!(" [{f}]"))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "\nfn#{id} \"{name}\" (regs={}, params={}, ics={}, upvals={}, bytes={}):",
+                "\nfn#{id} \"{name}\"{file_suffix} (regs={}, params={}, ics={}, upvals={}, bytes={}):",
                 meta.num_regs, meta.num_params, meta.num_ics, meta.num_upvalues, meta.code_len
             );
             if let Some(code) = module.function_code(&meta) {

@@ -12,8 +12,9 @@ pub mod verify;
 pub use decode::{DecodeError, DecodedInst, DecodedOp, decode_all, decode_inst};
 pub use disasm::disassemble_module;
 pub use format::{
-    Emitter, ExceptionHandler, FuncBuild, FunctionMeta, IBC_FLAG_HAS_DEBUG, IbcHeader,
-    LINE_ENTRY_SIZE, LineEntry, LiteralConst, ModuleBuilder, ModuleView, StringEntry, fnv1a_str,
+    Emitter, ExceptionHandler, FUNC_DEBUG_ENTRY_SIZE, FuncBuild, FunctionMeta, IBC_FLAG_HAS_DEBUG,
+    IbcHeader, LINE_ENTRY_SIZE, LineEntry, LiteralConst, ModuleBuilder, ModuleView, StringEntry,
+    fnv1a_str,
 };
 pub use opcode::Opcode;
 pub use spec::{OPCODE_SPECS, OpcodeFlags, OpcodeSpec, OperandKind, OperandSpec};
@@ -130,7 +131,18 @@ mod tests {
             code: e.finish(),
             handlers: vec![],
         });
+        let fn_id1 = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: vec![Opcode::RetUndef as u8],
+            handlers: vec![],
+        });
         mb.set_source_file("app.js");
+        mb.set_func_source_file(fn_id1, "helper.ts");
         mb.set_func_line_table(
             fn_id,
             vec![
@@ -144,12 +156,17 @@ mod tests {
 
         let view = verify_module_header(&bytes).expect("valid header with debug");
         assert_eq!(view.debug_source_file().as_deref(), Some("app.js"));
+        assert_eq!(view.debug_func_source_file(0).as_deref(), Some("app.js"));
+        assert_eq!(view.debug_func_source_file(1).as_deref(), Some("helper.ts"));
+        assert_eq!(view.debug_func_source_file(2), None);
         assert_eq!(view.lookup_line(0, pc0), Some((2, 5)));
         assert_eq!(view.lookup_line(0, pc0 + 1), Some((2, 5)));
         assert_eq!(view.lookup_line(0, pc1), Some((4, 9)));
         assert_eq!(view.lookup_line(0, pc2), Some((7, 3)));
         assert_eq!(view.lookup_line(0, pc2 + 10), Some((7, 3)));
         assert_eq!(view.lookup_line(1, 0), None);
+        let asm = disassemble_module(&view);
+        assert!(asm.contains("[helper.ts]"));
 
         // Truncating the debug section must be rejected by Stage 1 verifier.
         let truncated = &bytes[..bytes.len() - 4];

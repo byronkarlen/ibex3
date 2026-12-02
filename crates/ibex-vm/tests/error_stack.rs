@@ -3,7 +3,7 @@
 //! and AOT-compiled native binary stack traces.
 
 use ibex_aot::{CompileAotOptions, EmitOptions, compile_aot_binary, compile_aot_binary_with_emit};
-use ibex_compile::{CompileOptions, compile_source};
+use ibex_compile::{CompileOptions, compile_file, compile_source};
 use ibex_vm::{Vm, VmConfig};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -338,4 +338,376 @@ try {
         assert!(aot_out.contains("    at boomType (aot_test.js:11:10)"));
         assert!(aot_out.contains("RangeError|RangeError: Maximum call stack size exceeded|    at rec (aot_test.js:8:10)"));
     }
+}
+
+fn compile_ts_named(filename: &str, src: &str) -> Vec<u8> {
+    compile_source(
+        src,
+        &CompileOptions {
+            is_typescript: true,
+            filename: filename.to_owned(),
+        },
+    )
+    .expect("TS compilation failed")
+}
+
+#[test]
+fn typescript_exact_original_file_line_col() {
+    // Multi-line TS declarations, interfaces, generics, enums, `as`, `!`, `satisfies`,
+    // and parameter properties — zero Codegen re-printing means original line:col are exact!
+    let src = "\
+interface Config {
+  label: string;
+  limit: number;
+}
+
+type Id = string | number;
+
+enum Level {
+  Low = 1,
+  High = 2,
+}
+
+class Worker<T extends Config> {
+  constructor(
+    public readonly cfg: T,
+    private tag: Id,
+  ) {}
+
+  check(level: Level): number {
+    const label = (this.cfg.label as string)! satisfies string;
+    if (level === Level.High && label.length > 0) {
+      throw new Error(\"ts-boom:\" + this.tag);
+    }
+    return 0;
+  }
+}
+
+function runWorker(): void {
+  const w = new Worker<Config>({ label: \"ok\", limit: 3 }, \"w1\");
+  w.check(Level.High);
+}
+
+try {
+  runWorker();
+} catch (e) {
+  console.log((e as Error).stack);
+}
+";
+    let ibc = compile_ts_named("app.ts", src);
+    let stack = run_capture(&ibc);
+    let expected = [
+        "Error: ts-boom:w1",
+        "    at check (app.ts:22:13)",
+        "    at runWorker (app.ts:30:3)",
+        "    at <module> (app.ts:34:3)",
+    ]
+    .join("\n");
+    assert_eq!(stack, expected);
+}
+
+#[test]
+fn async_await_generators_for_of_classes_private_exact_stacks() {
+    // 1. async/await (before and after await)
+    let src_async = "\
+async function stepBefore() {
+  throw new Error(\"async-before\");
+}
+async function stepAfter(v) {
+  const x = await Promise.resolve(v);
+  if (x > 0) {
+    throw new Error(\"async-after:\" + x);
+  }
+}
+stepBefore().catch((e) => console.log(\"BEFORE\\n\" + e.stack));
+stepAfter(7).catch((e) => console.log(\"AFTER\\n\" + e.stack));
+";
+    let out_async = run_capture(&compile_named("async.js", src_async));
+    assert!(
+        out_async.contains("Error: async-before\n    at stepBefore (async.js:2:9)"),
+        "got:\n{out_async}"
+    );
+    assert!(
+        out_async.contains("Error: async-after:7\n    at stepAfter (async.js:7:11)"),
+        "got:\n{out_async}"
+    );
+
+    // 2. Generators (before and after yield)
+    let src_gen = "\
+function* genFlow() {
+  yield 1;
+  throw new Error(\"gen-after-yield\");
+}
+function driveGen() {
+  const g = genFlow();
+  g.next();
+  g.next();
+}
+try {
+  driveGen();
+} catch (e) {
+  console.log(e.stack);
+}
+";
+    let out_gen = run_capture(&compile_named("gen.js", src_gen));
+    let expected_gen = [
+        "Error: gen-after-yield",
+        "    at genFlow (gen.js:3:9)",
+        "    at driveGen (gen.js:8:3)",
+        "    at <module> (gen.js:11:3)",
+    ]
+    .join("\n");
+    assert_eq!(out_gen, expected_gen);
+
+    // 3. Classes, derived constructors, #private fields/methods, and brand checks
+    let src_class = "\
+class Base {
+  #secret = 10;
+  #boom() {
+    throw new Error(\"priv:\" + this.#secret);
+  }
+  trigger() {
+    return this.#boom();
+  }
+  static probe(obj) {
+    return obj.#secret;
+  }
+}
+class Child extends Base {
+  run() {
+    return super.trigger();
+  }
+}
+try {
+  new Child().run();
+} catch (e) {
+  console.log(e.stack);
+}
+console.log(\"---BRAND---\");
+try {
+  Base.probe({});
+} catch (e) {
+  console.log(e.name + \"\\n\" + e.stack);
+}
+";
+    let out_class = run_capture(&compile_named("cls.js", src_class));
+    let priv_part = out_class.split("\n---BRAND---\n").next().unwrap();
+    let expected_priv = [
+        "Error: priv:10",
+        "    at #boom (cls.js:4:11)",
+        "    at trigger (cls.js:7:12)",
+        "    at run (cls.js:15:12)",
+        "    at <module> (cls.js:19:3)",
+    ]
+    .join("\n");
+    assert_eq!(priv_part, expected_priv);
+    let brand_part = out_class.split("\n---BRAND---\n").nth(1).unwrap();
+    assert!(brand_part.starts_with("TypeError\nTypeError:"), "got:\n{brand_part}");
+    assert!(
+        brand_part.contains("    at probe (cls.js:10:12)"),
+        "got:\n{brand_part}"
+    );
+    assert!(
+        brand_part.contains("    at <module> (cls.js:25:3)"),
+        "got:\n{brand_part}"
+    );
+
+    // 4. for..of loop body throw
+    let src_for_of = "\
+function scan(items) {
+  for (const x of items) {
+    if (x === 3) {
+      throw new Error(\"bad-item:\" + x);
+    }
+  }
+}
+try {
+  scan([1, 2, 3]);
+} catch (e) {
+  console.log(e.stack);
+}
+";
+    let out_for_of = run_capture(&compile_named("iter.js", src_for_of));
+    let expected_for_of = [
+        "Error: bad-item:3",
+        "    at scan (iter.js:4:13)",
+        "    at <module> (iter.js:9:3)",
+    ]
+    .join("\n");
+    assert_eq!(out_for_of, expected_for_of);
+}
+
+#[test]
+fn multi_file_typescript_es_modules_exact_per_file_stacks() {
+    let dir = TempDir::new("ts-modules");
+    let types_path = dir.path().join("types.ts");
+    let format_path = dir.path().join("format.ts");
+    let store_path = dir.path().join("store.ts");
+    let main_path = dir.path().join("main.ts");
+
+    std::fs::write(
+        &types_path,
+        "\
+export interface RecordItem {
+  id: number;
+  title: string;
+}
+
+export enum Severity {
+  Warn = 1,
+  Fatal = 2,
+}
+",
+    )
+    .unwrap();
+
+    std::fs::write(
+        &format_path,
+        "\
+import { Severity, type RecordItem } from './types.ts';
+
+export function formatFailure(item: RecordItem, sev: Severity): string {
+  if (sev === Severity.Fatal) {
+    throw new Error('fatal:' + item.title);
+  }
+  return item.title;
+}
+",
+    )
+    .unwrap();
+
+    std::fs::write(
+        &store_path,
+        "\
+import { Severity, type RecordItem } from './types.ts';
+import { formatFailure } from './format.ts';
+
+export class Store<T extends RecordItem> {
+  #items: T[] = [];
+
+  add(item: T): void {
+    this.#items.push(item);
+  }
+
+  inspectAll(): string {
+    for (const item of this.#items) {
+      formatFailure(item, Severity.Fatal);
+    }
+    return 'ok';
+  }
+}
+",
+    )
+    .unwrap();
+
+    std::fs::write(
+        &main_path,
+        "\
+import { Store } from './store.ts';
+import { type RecordItem } from './types.ts';
+
+function runApp(): void {
+  const s = new Store<RecordItem>();
+  s.add({ id: 1, title: 'disk-full' });
+  s.inspectAll();
+}
+
+try {
+  runApp();
+} catch (e) {
+  console.log((e as Error).stack);
+}
+",
+    )
+    .unwrap();
+
+    let ibc = compile_file(&main_path, &CompileOptions::default())
+        .expect("multi-file TS compilation failed");
+    let stack = run_capture(&ibc);
+
+    let format_file = format_path.canonicalize().unwrap();
+    let store_file = store_path.canonicalize().unwrap();
+    let main_file = main_path.canonicalize().unwrap();
+
+    let expected = [
+        "Error: fatal:disk-full".to_string(),
+        format!("    at formatFailure ({}:5:11)", format_file.display()),
+        format!("    at inspectAll ({}:13:7)", store_file.display()),
+        format!("    at runApp ({}:7:3)", main_file.display()),
+        format!("    at <module> ({}:11:3)", main_file.display()),
+    ]
+    .join("\n");
+    assert_eq!(stack, expected);
+}
+
+#[test]
+fn private_fields_and_methods_are_non_reflectable() {
+    let src = "\
+class Base {
+  #x = 1;
+  #y = 2;
+  static #s = 99;
+  pub = 10;
+  #inc() {
+    this.#x += 1;
+    return this.#x;
+  }
+  get #sum() {
+    return this.#x + this.#y;
+  }
+  read() {
+    return this.#inc() + this.#sum + Base.#staticRead();
+  }
+  static #staticRead() {
+    return Base.#s;
+  }
+}
+class Sub extends Base {
+  #z = 3;
+  subPub = 20;
+  readSub() {
+    return this.read() + this.#z;
+  }
+}
+const b = new Base();
+const s = new Sub();
+console.log('val=' + s.readSub());
+console.log('b.keys=' + JSON.stringify(Object.keys(b)));
+console.log('b.names=' + JSON.stringify(Object.getOwnPropertyNames(b)));
+console.log('b.syms=' + Object.getOwnPropertySymbols(b).length);
+console.log('b.reflect=' + JSON.stringify(Reflect.ownKeys(b)));
+console.log('s.keys=' + JSON.stringify(Object.keys(s)));
+console.log('s.names=' + JSON.stringify(Object.getOwnPropertyNames(s)));
+console.log('s.syms=' + Object.getOwnPropertySymbols(s).length);
+console.log('s.reflect=' + JSON.stringify(Reflect.ownKeys(s)));
+const baseCtorKeys = Reflect.ownKeys(Base).filter(
+  (k) => typeof k === 'symbol' || String(k).indexOf('priv') !== -1 || String(k).indexOf('#') !== -1
+);
+console.log('Base.ctorLeak=' + baseCtorKeys.length);
+const subCtorKeys = Reflect.ownKeys(Sub).filter(
+  (k) => typeof k === 'symbol' || String(k).indexOf('priv') !== -1 || String(k).indexOf('#') !== -1
+);
+console.log('Sub.ctorLeak=' + subCtorKeys.length);
+const protoKeys = Reflect.ownKeys(Base.prototype).filter(
+  (k) => typeof k === 'symbol' || String(k).indexOf('priv') !== -1 || String(k).indexOf('#') !== -1
+);
+console.log('Base.protoLeak=' + protoKeys.length);
+";
+    let out = run_capture(&compile_named("priv.js", src));
+    let expected = [
+        "val=108",
+        "b.keys=[\"pub\"]",
+        "b.names=[\"pub\"]",
+        "b.syms=0",
+        "b.reflect=[\"pub\"]",
+        "s.keys=[\"pub\",\"subPub\"]",
+        "s.names=[\"pub\",\"subPub\"]",
+        "s.syms=0",
+        "s.reflect=[\"pub\",\"subPub\"]",
+        "Base.ctorLeak=0",
+        "Sub.ctorLeak=0",
+        "Base.protoLeak=0",
+    ]
+    .join("\n");
+    assert_eq!(out, expected);
 }
