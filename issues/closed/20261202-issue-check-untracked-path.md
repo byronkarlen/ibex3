@@ -1,6 +1,7 @@
 # The issue checker reports success for an explicitly named file it never opens
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** resolve explicitly passed issue paths against the filesystem so untracked files are validated and missing explicit paths fail
 **Systems:** Filesystem issues, Tooling
 **Severity:** P3
 **Author:** Codex

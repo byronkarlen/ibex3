@@ -271,6 +271,7 @@ dependencies = [
 name = "ibex-seam"
 version = "0.1.0"
 dependencies = [
+ "ibex-compile",
  "ibex-heap",
  "ibex-value",
  "ibex-vm",

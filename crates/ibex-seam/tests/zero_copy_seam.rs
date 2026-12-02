@@ -556,3 +556,256 @@ fn bench_4096_rows_contract_value_vs_zero_copy() {
         legacy_total / zc_total,
     );
 }
+
+#[test]
+fn seam_nested_records_direct_option_and_list_materialize_and_roundtrip() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_seam::{
+        SeamError, materialize_record_row, push_contract_value, read_contract_value,
+    };
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let inner_fields = vec![
+        ("n".to_owned(), ContractShape::Number),
+        ("label".to_owned(), ContractShape::String),
+    ];
+    let outer_fields = vec![
+        (
+            "nested".to_owned(),
+            ContractShape::Record(vec![("n".to_owned(), ContractShape::Number)]),
+        ),
+        (
+            "opt_some".to_owned(),
+            ContractShape::Option(Box::new(ContractShape::Record(inner_fields.clone()))),
+        ),
+        (
+            "opt_none".to_owned(),
+            ContractShape::Option(Box::new(ContractShape::Record(inner_fields.clone()))),
+        ),
+        (
+            "items".to_owned(),
+            ContractShape::List(Box::new(ContractShape::Record(inner_fields.clone()))),
+        ),
+    ];
+    let reg = register_record_shape(&mut vm, &outer_fields);
+
+    let expected_row = vec![
+        ContractValue::Record(vec![ContractValue::Number(3.0)]),
+        ContractValue::Option(Some(Box::new(ContractValue::Record(vec![
+            ContractValue::Number(7.0),
+            ContractValue::String("alpha".into()),
+        ])))),
+        ContractValue::Option(None),
+        ContractValue::List(vec![
+            ContractValue::Record(vec![
+                ContractValue::Number(10.0),
+                ContractValue::String("first".into()),
+            ]),
+            ContractValue::Record(vec![
+                ContractValue::Number(20.0),
+                ContractValue::String("second".into()),
+            ]),
+        ]),
+    ];
+
+    let row_val = materialize_record_row(&mut vm, &reg, &expected_row).unwrap();
+    let root = vm.push_root(row_val);
+    end_seam_turn(&mut vm).unwrap();
+    let live_row = vm.root_at(root);
+
+    // Expose to JS and verify nested fields are real JS objects/arrays.
+    vm.set_global("row", live_row).unwrap();
+    let ibc = compile_source(
+        "globalThis.sum = row.nested.n + row.opt_some.n + row.items[0].n + row.items[1].n + (row.opt_none === null ? 1 : 0);",
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(ibc).unwrap();
+    let sum = vm.get_global("sum");
+    assert_eq!(sum.as_f64(), Some(41.0));
+
+    let live_row = vm.root_at(root);
+    let roundtrip_fast = read_record_row(&mut vm, &reg, live_row).unwrap();
+    assert_eq!(roundtrip_fast, expected_row);
+    let roundtrip_generic = read_contract_value(
+        &mut vm,
+        &ContractShape::Record(outer_fields),
+        live_row,
+        "row",
+    )
+    .unwrap();
+    assert_eq!(roundtrip_generic, ContractValue::Record(expected_row));
+    vm.pop_roots(root);
+
+    // Passing a Record to push_contract_value with record_shape = None must return SeamError, not panic!
+    let handles_before = vm.roots.handles.len();
+    let err = push_contract_value(
+        &mut vm,
+        &ContractValue::Record(vec![ContractValue::Number(3.0)]),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        SeamError::TypeMismatch {
+            path: "value".to_owned(),
+            expected: "registered record shape",
+        }
+    );
+    assert_eq!(vm.roots.handles.len(), handles_before);
+
+    // Type mismatch inside a nested list-contained record returns a typed field-path error without leaking roots.
+    let bad_row = vec![
+        ContractValue::Record(vec![ContractValue::Number(3.0)]),
+        ContractValue::Option(None),
+        ContractValue::Option(None),
+        ContractValue::List(vec![ContractValue::Record(vec![
+            ContractValue::String("not-a-number".into()),
+            ContractValue::String("first".into()),
+        ])]),
+    ];
+    let bad_err = materialize_record_row(&mut vm, &reg, &bad_row).unwrap_err();
+    assert_eq!(
+        bad_err,
+        SeamError::TypeMismatch {
+            path: "row.items[0].n".to_owned(),
+            expected: "number",
+        }
+    );
+    assert_eq!(vm.roots.handles.len(), handles_before);
+}
+
+#[test]
+fn seam_read_record_row_rejects_non_boolean_after_js_mutation() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_heap::CellHeader;
+    use ibex_seam::{SeamError, materialize_record_row, read_contract_value};
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let schema = vec![("ok".to_owned(), ContractShape::Bool)];
+    let reg = register_record_shape(&mut vm, &schema);
+    let record_shape = ContractShape::Record(schema);
+
+    let row_val = materialize_record_row(&mut vm, &reg, &[ContractValue::Bool(false)]).unwrap();
+    let root = vm.push_root(row_val);
+    vm.set_global("row", row_val).unwrap();
+
+    // Mutate `row.ok = 1` in JS — changes the value's runtime type while preserving the object's ShapeId!
+    let ibc = compile_source("row.ok = 1;", &CompileOptions::default()).unwrap();
+    vm.run_module(ibc).unwrap();
+
+    let mutated = vm.root_at(root);
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(mutated.as_ptr().unwrap()) as *const CellHeader) };
+    assert_eq!(
+        hdr.extra, reg.shape_id,
+        "mutation must preserve ShapeId to exercise read_record_row fast path"
+    );
+
+    let expected_err = SeamError::TypeMismatch {
+        path: "row.ok".to_owned(),
+        expected: "boolean",
+    };
+    assert_eq!(read_record_row(&mut vm, &reg, mutated), Err(expected_err.clone()));
+    assert_eq!(
+        read_contract_value(&mut vm, &record_shape, mutated, "row"),
+        Err(expected_err.clone())
+    );
+
+    // Also verify falsy non-booleans and slow-path shape mutations produce the exact same error.
+    for js in ["row.ok = 0;", "row.ok = 'true';", "row.ok = null;", "row.extra = 9; row.ok = 1;"] {
+        let ibc = compile_source(js, &CompileOptions::default()).unwrap();
+        vm.run_module(ibc).unwrap();
+        let cur = vm.root_at(root);
+        assert_eq!(
+            read_record_row(&mut vm, &reg, cur),
+            Err(expected_err.clone()),
+            "js={js}"
+        );
+        assert_eq!(
+            read_contract_value(&mut vm, &record_shape, cur, "row"),
+            Err(expected_err.clone()),
+            "js={js}"
+        );
+    }
+
+    // Restoring a real boolean succeeds again on both APIs.
+    let ibc = compile_source("row.ok = true;", &CompileOptions::default()).unwrap();
+    vm.run_module(ibc).unwrap();
+    let cur = vm.root_at(root);
+    assert_eq!(
+        read_record_row(&mut vm, &reg, cur),
+        Ok(vec![ContractValue::Bool(true)])
+    );
+    vm.pop_roots(root);
+}
+
+#[test]
+fn seam_turn_promotion_oom_poisons_vm_and_rejects_subsequent_access() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL};
+    use ibex_seam::{SeamError, intern_host_string, materialize_record_row};
+    use ibex_vm::VmError;
+
+    let cfg = VmConfig {
+        max_heap_bytes: 4 * 1024 * 1024,
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(cfg).unwrap();
+    vm.heap.gc_stress = false;
+
+    let reg = register_record_shape(&mut vm, &[("n".to_owned(), ContractShape::Number)]);
+    let row = materialize_record_row(&mut vm, &reg, &[ContractValue::Number(1.0)]).unwrap();
+    let row_root = vm.push_root(row);
+
+    // Hold a 2 MiB live external ArrayBuffer + a 1.5 MiB HostArena string rooted across turn end
+    // so copy-on-promotion at `gc.rs:930` hits OutOfMemory inside `collect_major`.
+    let (ext_id, ext_ptr) = vm
+        .alloc_external_gc(vec![0x42u8; 2 * 1024 * 1024].into_boxed_slice())
+        .unwrap();
+    let ab = vm
+        .alloc_gc(core::mem::size_of::<ArrayBufferCell>())
+        .unwrap();
+    unsafe {
+        let c = vm.heap.ptr_to_raw(ab) as *mut ArrayBufferCell;
+        (*c).header = CellHeader::new(
+            CellKind::ArrayBuffer,
+            FLAG_EXTERNAL,
+            0,
+            (2 * 1024 * 1024) as u32,
+        );
+        (*c).ext_id = ext_id;
+        (*c).pad = 0;
+        (*c).data_ptr = ext_ptr as *mut u8;
+    }
+    let ab_root = vm.push_root(Value::from_object(ab));
+
+    let big_str = "x".repeat(1536 * 1024);
+    let s_val = intern_host_string(&mut vm, &big_str).unwrap();
+    let s_root = vm.push_root(s_val);
+
+    assert_eq!(end_seam_turn(&mut vm), Err(SeamError::OutOfMemory));
+    assert!(vm.heap.is_poisoned());
+    assert!(
+        vm.heap.external_slice(ext_id).is_some(),
+        "live external payload must remain intact after aborted evacuation"
+    );
+
+    // Subsequent VM and seam accesses fail closed instead of touching partially evacuated state.
+    assert!(vm.alloc_gc(16).is_err());
+    assert!(vm.alloc_ascii_fast(b"hello").is_err());
+    let ibc = compile_source("1 + 2", &CompileOptions::default()).unwrap();
+    assert!(matches!(vm.run_module(ibc), Err(VmError::OutOfMemory)));
+    assert_eq!(
+        materialize_record_row(&mut vm, &reg, &[ContractValue::Number(2.0)]),
+        Err(SeamError::OutOfMemory)
+    );
+    let row_val = vm.root_at(row_root);
+    assert_eq!(
+        read_record_row(&mut vm, &reg, row_val),
+        Err(SeamError::OutOfMemory)
+    );
+    assert!(RecordView::new(&vm, row_val, &reg).is_none());
+
+    let _ = (ab_root, s_root);
+    vm.pop_roots(row_root);
+}

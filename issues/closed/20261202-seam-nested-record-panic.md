@@ -1,6 +1,7 @@
 # Materializing a nested Contract record panics in the embedding process
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** thread field ContractShape through materialize_record_row for direct, optional, and list-contained nested records and return typed SeamError instead of panicking
 **Systems:** Contract seam, Error handling
 **Severity:** P1
 **Author:** Codex

@@ -33,8 +33,8 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
 
 const REQUIRED_FIELDS = ['Status', 'Systems', 'Author', 'Date'];
 const SCORE_FIELDS = ['Impact', 'Urgency', 'Ease', 'Confidence', 'Score reviewed', 'Score rationale'];
@@ -666,11 +666,33 @@ export function trackedIssuePaths(root) {
 export function runFormatCheck(root, { fix = false, liftResolution = false, paths = null } = {}) {
   const problems = [];
   const fixed = [];
-  const all = trackedIssuePaths(root);
   const scoped = Array.isArray(paths) && paths.length > 0;
-  const selected = scoped ? all.filter((path) => paths.includes(path)) : all;
-  for (const path of selected) {
-    const absolute = resolve(root, path);
+  let selected;
+  if (scoped) {
+    const seen = new Set();
+    selected = [];
+    for (const given of paths) {
+      const absolute = resolve(root, given);
+      const rel = relative(root, absolute).replace(/\\/g, '/');
+      const displayPath = rel && !rel.startsWith('..') ? rel : given;
+      if (seen.has(displayPath)) continue;
+      seen.add(displayPath);
+      if (!existsSync(absolute) || !statSync(absolute).isFile()) {
+        problems.push({
+          path: displayPath,
+          code: 'missing:file',
+          message: 'Explicitly requested issue file does not exist.',
+          found: given,
+          fixable: false,
+        });
+        continue;
+      }
+      selected.push({ path: displayPath, absolute });
+    }
+  } else {
+    selected = trackedIssuePaths(root).map((path) => ({ path, absolute: resolve(root, path) }));
+  }
+  for (const { path, absolute } of selected) {
     let text = readFileSync(absolute, 'utf8');
     if (fix) {
       const result = fixIssue(path, text, { liftResolution });

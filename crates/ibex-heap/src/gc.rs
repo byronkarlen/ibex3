@@ -118,10 +118,24 @@ pub struct Heap {
     aux_bytes: usize,
     /// Turn-scoped HostArena bytes currently active.
     host_arena: Option<HostArena>,
+    /// Set if a major GC evacuation aborts mid-flight on OOM; makes subsequent heap operations terminal.
+    poisoned: bool,
+    /// Test-only deterministic allocator fault injection during GC evacuation.
+    #[cfg(test)]
+    pub(crate) evac_fault: Option<EvacFault>,
     /// Debug stress mode: collect on every allocation check.
     pub gc_stress: bool,
     pub minor_gcs: u64,
     pub major_gcs: u64,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EvacFault {
+    /// Fail a single evacuation allocation after `remaining` successes (exercises minor -> major fallback).
+    OnceAfter(usize),
+    /// Fail every evacuation allocation after `remaining` successes (exercises terminal major GC OOM).
+    StickyAfter(usize),
 }
 
 impl Heap {
@@ -156,10 +170,55 @@ impl Heap {
             external_bytes: 0,
             aux_bytes: 0,
             host_arena: None,
+            poisoned: false,
+            #[cfg(test)]
+            evac_fault: None,
             gc_stress,
             minor_gcs: 0,
             major_gcs: 0,
         })
+    }
+
+    /// Returns `true` if a major GC evacuation failed mid-flight and terminally poisoned this heap.
+    #[inline(always)]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    #[inline(always)]
+    fn active_old_bounds(&self) -> (u32, u32) {
+        let start = if self.old_in_b {
+            self.old_b_start
+        } else {
+            self.old_a_start
+        };
+        (start, start + self.old_space_size)
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
+        // Clamp nursery_ptr to nursery_end so inline bump allocators immediately miss and hit alloc_gc.
+        self.nursery_ptr = self.nursery_end;
+    }
+
+    #[cfg(test)]
+    fn consume_evac_fault(&mut self) -> Result<(), OutOfMemory> {
+        match self.evac_fault {
+            None => Ok(()),
+            Some(EvacFault::OnceAfter(0)) => {
+                self.evac_fault = None;
+                Err(OutOfMemory)
+            }
+            Some(EvacFault::OnceAfter(n)) => {
+                self.evac_fault = Some(EvacFault::OnceAfter(n - 1));
+                Ok(())
+            }
+            Some(EvacFault::StickyAfter(0)) => Err(OutOfMemory),
+            Some(EvacFault::StickyAfter(n)) => {
+                self.evac_fault = Some(EvacFault::StickyAfter(n - 1));
+                Ok(())
+            }
+        }
     }
 
     #[inline(always)]
@@ -200,7 +259,7 @@ impl Heap {
     }
 
     pub fn charge_aux(&mut self, delta: usize) -> Result<(), OutOfMemory> {
-        if self.charged_bytes().saturating_add(delta) > self.max_heap_bytes {
+        if self.poisoned || self.charged_bytes().saturating_add(delta) > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
         self.aux_bytes += delta;
@@ -243,6 +302,9 @@ impl Heap {
 
     /// Allocate in the immutable/template region `[8, TEMPLATE_END)` during realm boot.
     pub fn alloc_template(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
+        if self.poisoned {
+            return Err(OutOfMemory);
+        }
         let size = align8(size) as u32;
         let next = self.template_ptr.checked_add(size).ok_or(OutOfMemory)?;
         if next > TEMPLATE_END {
@@ -259,7 +321,7 @@ impl Heap {
     /// Fast-path nursery bump allocation. Returns `None` if nursery is full (caller must collect).
     #[inline(always)]
     pub fn try_alloc_nursery(&mut self, size: usize) -> Option<HeapPtr32> {
-        if self.gc_stress {
+        if self.poisoned || self.gc_stress {
             return None;
         }
         let size = align8(size) as u32;
@@ -294,6 +356,9 @@ impl Heap {
         data: Box<[u8]>,
         roots: &mut dyn RootVisitor,
     ) -> Result<(u32, *mut u8), OutOfMemory> {
+        if self.poisoned {
+            return Err(OutOfMemory);
+        }
         let high_water = (self.max_heap_bytes / 2).min(24 * 1024 * 1024);
         if self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes
             || (self.external_bytes > 0
@@ -306,7 +371,7 @@ impl Heap {
 
     /// Allocate an external >16 KiB payload tracked against the realm cap.
     pub fn alloc_external(&mut self, data: Box<[u8]>) -> Result<(u32, *mut u8), OutOfMemory> {
-        if self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
+        if self.poisoned || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
         let len = data.len();
@@ -337,6 +402,9 @@ impl Heap {
     /// End the turn's `HostArena` safely: triggers a minor GC so any surviving `HostArena`
     /// strings copy-on-promote into old gen, then drops the arena cleanly.
     pub fn end_host_arena(&mut self, roots: &mut dyn RootVisitor) -> Result<(), OutOfMemory> {
+        if self.poisoned {
+            return Err(OutOfMemory);
+        }
         if self.host_arena.is_some() {
             self.collect_minor(roots)?;
             self.host_arena = None;
@@ -354,6 +422,9 @@ impl Heap {
         size: usize,
         roots: &mut dyn RootVisitor,
     ) -> Result<HeapPtr32, OutOfMemory> {
+        if self.poisoned {
+            return Err(OutOfMemory);
+        }
         let aligned = align8(size);
         let nursery_size = (self.nursery_end - self.nursery_start) as usize;
         if aligned > self.max_heap_bytes {
@@ -406,6 +477,9 @@ impl Heap {
     /// Stop-the-world Cheney copying minor GC: evacuates all reachable nursery cells into old gen.
     /// Surviving `HostArena` strings copy-on-promote into regular old-gen strings!
     pub fn collect_minor(&mut self, roots: &mut dyn RootVisitor) -> Result<(), OutOfMemory> {
+        if self.poisoned {
+            return Err(OutOfMemory);
+        }
         self.minor_gcs += 1;
         let scan_start = self.old_ptr;
         let mut oom = false;
@@ -649,6 +723,9 @@ impl Heap {
     /// Stop-the-world compacting major GC: evacuates all reachable cells (nursery + from-space old)
     /// into the alternate old semi-space, sweeps unmarked external payloads, and advises OS on freed pages.
     pub fn collect_major(&mut self, roots: &mut dyn RootVisitor) -> Result<(), OutOfMemory> {
+        if self.poisoned {
+            return Err(OutOfMemory);
+        }
         self.major_gcs += 1;
         let (to_start, from_start) = if self.old_in_b {
             (self.old_a_start, self.old_b_start)
@@ -762,13 +839,25 @@ impl Heap {
                             } else {
                                 let kh = unsafe { *(self.cage.base_ptr().add(kp.0 as usize) as *const CellHeader) };
                                 if kh.is_forwarded() {
-                                    let fwd = HeapPtr32::new(kh.extra);
-                                    unsafe {
-                                        *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
-                                            as *mut SmallValue)
-                                            .add(i) = SmallValue(fwd.0 | k.tag());
+                                    let mut fwd = HeapPtr32::new(kh.extra);
+                                    if !(fwd.0 >= to_start && fwd.0 < to_end) {
+                                        let fh = unsafe {
+                                            *(self.cage.base_ptr().add(fwd.0 as usize) as *const CellHeader)
+                                        };
+                                        if fh.is_forwarded() {
+                                            fwd = HeapPtr32::new(fh.extra);
+                                        }
                                     }
-                                    true
+                                    if fwd.0 >= to_start && fwd.0 < to_end {
+                                        unsafe {
+                                            *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
+                                                as *mut SmallValue)
+                                                .add(i) = SmallValue(fwd.0 | k.tag());
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 } else {
                                     false
                                 }
@@ -864,6 +953,14 @@ impl Heap {
             }
         }
 
+        if oom {
+            // Evacuation aborted mid-flight after flipping spaces and forwarding earlier roots.
+            // Preserve source state (do not sweep externals, advise from-space away, or rewind
+            // nursery_ptr) and terminally poison this heap before returning OutOfMemory.
+            self.poison();
+            return Err(OutOfMemory);
+        }
+
         // Sweep unmarked external >16 KiB payloads.
         let mut new_ext_bytes = 0usize;
         for ext in &mut self.externals {
@@ -885,19 +982,33 @@ impl Heap {
         }
         self.nursery_ptr = self.nursery_start;
 
-        if oom || self.charged_bytes() > self.max_heap_bytes {
+        if self.charged_bytes() > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
         Ok(())
     }
 
     fn evacuate_cell(&mut self, ptr: HeapPtr32) -> Result<HeapPtr32, OutOfMemory> {
+        let (to_start, to_end) = self.active_old_bounds();
         let base = self.cage.base_ptr();
         let src = unsafe { base.add(ptr.0 as usize) };
         let hdr = unsafe { *(src as *const CellHeader) };
         if hdr.is_forwarded() {
-            return Ok(HeapPtr32::new(hdr.extra));
+            let fwd = HeapPtr32::new(hdr.extra);
+            if fwd.0 >= to_start && fwd.0 < to_end {
+                return Ok(fwd);
+            }
+            // Forwarded to old from-space during an aborted minor GC; follow into to-space.
+            let final_dst = self.evacuate_cell(fwd)?;
+            unsafe {
+                let fwd_hdr = base.add(ptr.0 as usize) as *mut CellHeader;
+                (*fwd_hdr).extra = final_dst.0;
+            }
+            return Ok(final_dst);
         }
+
+        #[cfg(test)]
+        self.consume_evac_fault()?;
 
         // Copy-on-promotion for HostArena-backed nursery strings!
         if hdr.kind() == Some(CellKind::StringExternal) && (hdr.flags() & FLAG_HOST_ARENA) != 0 {
@@ -926,6 +1037,10 @@ impl Heap {
                 dst
             } else {
                 // Large >16 KiB HostArena string promotes to an owned external payload.
+                let cell_sz = align8(core::mem::size_of::<StringExternalCell>()) as u32;
+                if self.old_ptr.checked_add(cell_sz).is_none_or(|n| n > self.old_limit) {
+                    return Err(OutOfMemory);
+                }
                 let slice = unsafe { core::slice::from_raw_parts(ext.data_ptr, byte_len) };
                 let (ext_id, owned_ptr) = self.alloc_external(slice.to_vec().into_boxed_slice())?;
                 self.externals[ext_id as usize].marked = true;
@@ -1063,6 +1178,9 @@ impl Heap {
         old_bytes: &[u8],
         externals: Vec<ExternalPayload>,
     ) -> Result<(), OutOfMemory> {
+        if self.poisoned {
+            return Err(OutOfMemory);
+        }
         if template.len() > TEMPLATE_END as usize || old_bytes.len() > self.old_space_size as usize {
             return Err(OutOfMemory);
         }

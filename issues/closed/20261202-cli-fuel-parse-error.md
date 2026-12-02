@@ -1,6 +1,7 @@
 # An invalid explicit fuel budget silently becomes an unlimited run
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** distinguish omitted, valid (including 0), and invalid --fuel arguments in ibex-cli and exit with code 2 before loading modules or snapshots
 **Systems:** CLI, Fuel
 **Severity:** P2
 **Author:** Codex

@@ -686,7 +686,7 @@ impl Vm {
     pub fn alloc_external_gc(&mut self, data: Box<[u8]>) -> Result<(u32, *const u8), OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let res = self.heap.alloc_external_gc(data, &mut self.roots)?;
+        let res = self.heap.alloc_external_gc(data, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -698,7 +698,7 @@ impl Vm {
     pub fn alloc_gc(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = self.heap.alloc_gc(size, &mut self.roots)?;
+        let ptr = self.heap.alloc_gc(size, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             // Invalidate any prototype-holder PIC entries whose HeapPtr32 moved during GC.
             self.shapes.bump_proto_epoch();
@@ -743,7 +743,7 @@ impl Vm {
     pub fn alloc_str(&mut self, s: &str) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = alloc_rust_string(&mut self.heap, s, &mut self.roots)?;
+        let ptr = alloc_rust_string(&mut self.heap, s, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -754,7 +754,7 @@ impl Vm {
     pub fn alloc_ascii(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = alloc_ascii_string(&mut self.heap, bytes, &mut self.roots)?;
+        let ptr = alloc_ascii_string(&mut self.heap, bytes, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -767,7 +767,7 @@ impl Vm {
     #[inline]
     pub fn alloc_ascii_fast(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
         let len = bytes.len();
-        if !self.heap.gc_stress && len <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
+        if !self.heap.gc_stress && !self.heap.is_poisoned() && len <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
             let sz = ibex_heap::string_inline_size(len) as u32;
             let next = self.state.nursery_ptr.wrapping_add(sz);
             if next <= self.state.nursery_end {
@@ -796,7 +796,7 @@ impl Vm {
     pub fn alloc_ascii_owned(&mut self, bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = alloc_ascii_owned(&mut self.heap, bytes, &mut self.roots)?;
+        let ptr = alloc_ascii_owned(&mut self.heap, bytes, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -807,7 +807,7 @@ impl Vm {
     pub fn alloc_utf16_raw(&mut self, raw_bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = alloc_utf16_raw_bytes(&mut self.heap, raw_bytes, &mut self.roots)?;
+        let ptr = alloc_utf16_raw_bytes(&mut self.heap, raw_bytes, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -818,7 +818,7 @@ impl Vm {
     pub fn alloc_utf16(&mut self, units: &[u16]) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = alloc_utf16_string(&mut self.heap, units, &mut self.roots)?;
+        let ptr = alloc_utf16_string(&mut self.heap, units, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -911,6 +911,9 @@ impl Vm {
 
     /// Stage 1 load: O(1) header verification + lazy function metadata table (zero eager verify or string interning!).
     pub fn load_module(&mut self, ibc_bytes: Vec<u8>) -> Result<(), VmError> {
+        if self.heap.is_poisoned() {
+            return Err(VmError::OutOfMemory);
+        }
         let bytes = ibc_bytes.into_boxed_slice();
         let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
         let nf = view.header.num_functions as usize;
@@ -1243,6 +1246,9 @@ impl Vm {
         args: &[Value],
         allow_pause: bool,
     ) -> Result<RunOutcome, VmError> {
+        if self.heap.is_poisoned() {
+            return Err(VmError::OutOfMemory);
+        }
         let (num_regs, ics_ptr, aot_fn) = {
             let m = self.module.as_ref().unwrap();
             let fm = &m.funcs[fn_id as usize];

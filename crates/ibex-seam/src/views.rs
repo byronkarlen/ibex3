@@ -20,7 +20,7 @@ use std::iter::FusedIterator;
 
 #[inline]
 fn string_cell_parts(vm: &Vm, val: Value) -> Option<(&[u8], bool)> {
-    if !val.is_string() {
+    if vm.heap.is_poisoned() || !val.is_string() {
         return None;
     }
     let ptr = val.as_ptr()?;
@@ -101,7 +101,7 @@ pub fn as_str_cow<'a>(vm: &'a Vm, val: Value) -> Option<Cow<'a, str>> {
 /// Returns `None` if `val` is not a `PackedDouble` array or has holes (`array.length != da.len`).
 #[inline]
 pub fn as_f64_slice(vm: &Vm, val: Value) -> Option<&[f64]> {
-    if !val.is_object() {
+    if vm.heap.is_poisoned() || !val.is_object() {
         return None;
     }
     let ptr = val.as_ptr()?;
@@ -144,7 +144,7 @@ pub fn as_f64_slice(vm: &Vm, val: Value) -> Option<&[f64]> {
 /// or `ArrayBuffer` backing byte slice.
 #[inline]
 pub fn as_bytes(vm: &Vm, val: Value) -> Option<&[u8]> {
-    if !val.is_object() {
+    if vm.heap.is_poisoned() || !val.is_object() {
         return None;
     }
     let ptr = val.as_ptr()?;
@@ -276,7 +276,7 @@ impl<'a> RecordView<'a> {
     /// Construct a `RecordView<'a>` if `val` is a JS object.
     #[inline]
     pub fn new(vm: &'a Vm, val: Value, reg: &'a RegisteredRecordShape) -> Option<Self> {
-        if !val.is_object() {
+        if vm.heap.is_poisoned() || !val.is_object() {
             return None;
         }
         let ptr = val.as_ptr()?;
@@ -399,7 +399,7 @@ impl<'a> ArrayView<'a> {
     /// Construct an `ArrayView<'a>` if `val` is a JS `Array`.
     #[inline]
     pub fn new(vm: &'a Vm, val: Value) -> Option<Self> {
-        if !val.is_object() {
+        if vm.heap.is_poisoned() || !val.is_object() {
             return None;
         }
         let ptr = val.as_ptr()?;

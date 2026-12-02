@@ -33,7 +33,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--cpu') opts.cpu = argv[++i];
     else if (a === '--samples') opts.samples = Number(argv[++i]);
-    else if (a === '--engines') opts.engines = argv[++i].split(',').filter(Boolean);
+    else if (a === '--engines') opts.engines = (argv[++i] ?? '').split(',').filter(Boolean);
     else if (a === '--filter') opts.filter = argv[++i];
     else if (a === '--out') opts.out = argv[++i];
   }
@@ -155,16 +155,42 @@ function median(vals) {
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const detected = detectEngines();
-  const names = opts.engines ? opts.engines.filter((e) => detected[e]) : Object.keys(detected);
-  if (names.length === 0) {
-    console.error('No engines found.');
+  const errors = [];
+  let names = [];
+  if (opts.engines !== null) {
+    if (opts.engines.length === 0) {
+      errors.push('--engines requires at least one engine name.');
+    } else {
+      const missing = opts.engines.filter((e) => !detected[e]);
+      if (missing.length > 0) {
+        const available = Object.keys(detected).join(', ') || 'none';
+        errors.push(`Requested engine(s) not available: ${missing.join(', ')} (available: ${available})`);
+      }
+      names = opts.engines;
+    }
+  } else {
+    names = Object.keys(detected);
+    if (names.length === 0) {
+      errors.push('No engines found.');
+    }
+  }
+
+  const workloads = allWorkloads().filter((w) => !opts.filter || w.id.includes(opts.filter));
+  if (workloads.length === 0) {
+    errors.push(
+      opts.filter
+        ? `No workloads matched filter "${opts.filter}".`
+        : 'No workloads selected.',
+    );
+  }
+
+  if (errors.length > 0) {
+    for (const err of errors) console.error(err);
     process.exit(1);
   }
 
   const workDir = join(tmpdir(), `ibex3-bench-${process.pid}`);
   mkdirSync(workDir, { recursive: true });
-
-  const workloads = allWorkloads().filter((w) => !opts.filter || w.id.includes(opts.filter));
   const results = {
     meta: {
       date: new Date().toISOString(),

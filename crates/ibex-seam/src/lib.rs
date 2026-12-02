@@ -24,7 +24,7 @@ use ibex_vm::object::{
     read_own_slot,
 };
 use ibex_vm::shape::PROP_DEFAULT;
-use ibex_vm::string::{heap_string_to_rust, value_to_bool};
+use ibex_vm::string::heap_string_to_rust;
 use ibex_vm::Vm;
 
 /// Contract schema mirrored from Exact3 (`exact_plan::Shape`).
@@ -86,30 +86,40 @@ impl From<OutOfMemory> for SeamError {
     }
 }
 
-/// Register a `ContractShape::Record` once on a `Vm`, pre-building its hidden class (`ShapeId`).
-pub fn register_record_shape(vm: &mut Vm, fields: &[(String, ContractShape)]) -> RegisteredRecordShape {
+fn try_register_record_shape(
+    vm: &mut Vm,
+    fields: &[(String, ContractShape)],
+    path: &str,
+) -> Result<RegisteredRecordShape, SeamError> {
     let mut shape_id = vm.shapes.root_shape_id();
     let mut compiled = Vec::with_capacity(fields.len());
     for (name, fshape) in fields {
         let atom = vm.roots.atoms.intern(name);
-        let (next_shape, slot) = vm
-            .shapes
-            .transition_add(shape_id, atom, PROP_DEFAULT)
-            .expect("record fields fit within shape threshold");
+        let Some((next_shape, slot)) = vm.shapes.transition_add(shape_id, atom, PROP_DEFAULT) else {
+            return Err(SeamError::TypeMismatch {
+                path: path.to_owned(),
+                expected: "record within shape threshold",
+            });
+        };
         shape_id = next_shape;
         compiled.push((atom, slot, name.clone(), fshape.clone()));
     }
     let inline_cap = (fields.len() as u16).max(4);
-    RegisteredRecordShape {
+    Ok(RegisteredRecordShape {
         shape_id,
         inline_cap,
         fields: compiled,
-    }
+    })
+}
+
+/// Register a `ContractShape::Record` once on a `Vm`, pre-building its hidden class (`ShapeId`).
+pub fn register_record_shape(vm: &mut Vm, fields: &[(String, ContractShape)]) -> RegisteredRecordShape {
+    try_register_record_shape(vm, fields, "row").expect("record fields fit within shape threshold")
 }
 
 #[inline(always)]
 fn alloc_nursery_fast(vm: &mut Vm, size: usize) -> Result<HeapPtr32, SeamError> {
-    if !vm.heap.gc_stress {
+    if !vm.heap.gc_stress && !vm.heap.is_poisoned() {
         let sz = ibex_heap::align8(size) as u32;
         let next = vm.state.nursery_ptr.wrapping_add(sz);
         if next <= vm.state.nursery_end {
@@ -251,6 +261,9 @@ unsafe fn is_ascii_neon(bytes: &[u8]) -> bool {
 /// Wrap a Rust string into the VM using the turn's `HostArena` zero-copy fast path for ASCII strings.
 /// Non-ASCII strings transcode cleanly into 2-byte UTF-16 GC strings.
 pub fn intern_host_string(vm: &mut Vm, s: &str) -> Result<Value, SeamError> {
+    if vm.heap.is_poisoned() {
+        return Err(SeamError::OutOfMemory);
+    }
     if is_ascii_simd(s.as_bytes()) {
         let bytes = s.as_bytes();
         let len = bytes.len();
@@ -296,6 +309,9 @@ pub fn intern_host_string(vm: &mut Vm, s: &str) -> Result<Value, SeamError> {
 ///   have been evacuated or collected is undefined behavior.
 #[inline]
 pub unsafe fn intern_borrowed_ascii(vm: &mut Vm, bytes: &[u8]) -> Result<Value, SeamError> {
+    if vm.heap.is_poisoned() {
+        return Err(SeamError::OutOfMemory);
+    }
     if is_ascii_simd(bytes) {
         let len = bytes.len();
         if len > u32::MAX as usize {
@@ -634,52 +650,181 @@ where
     Ok(res)
 }
 
-/// Push a single `ContractValue` into the VM heap without JSON serialization.
-pub fn push_contract_value(
+fn shape_expected_name(shape: &ContractShape) -> &'static str {
+    match shape {
+        ContractShape::Number => "number",
+        ContractShape::Bool => "boolean",
+        ContractShape::String => "string",
+        ContractShape::Unit => "unit",
+        ContractShape::Option(_) => "option",
+        ContractShape::List(_) => "list",
+        ContractShape::Record(_) => "record",
+    }
+}
+
+fn push_contract_value_with_shape(
     vm: &mut Vm,
     val: &ContractValue,
+    shape: Option<&ContractShape>,
     record_shape: Option<&RegisteredRecordShape>,
+    path: &str,
 ) -> Result<Value, SeamError> {
+    if vm.heap.is_poisoned() {
+        return Err(SeamError::OutOfMemory);
+    }
+    if let Some(expected) = shape {
+        return match (val, expected) {
+            (ContractValue::Number(n), ContractShape::Number) => Ok(Value::from_f64(*n)),
+            (ContractValue::Bool(b), ContractShape::Bool) => Ok(Value::from_bool(*b)),
+            (ContractValue::Unit, ContractShape::Unit) => Ok(Value::UNDEFINED),
+            (ContractValue::String(s), ContractShape::String) => intern_host_string(vm, s),
+            (ContractValue::Option(None), ContractShape::Option(_)) => Ok(Value::NULL),
+            (ContractValue::Option(Some(inner)), ContractShape::Option(inner_shape)) => {
+                push_contract_value_with_shape(vm, inner, Some(inner_shape), None, path)
+            }
+            (ContractValue::List(items), ContractShape::List(elem_shape)) => {
+                let kind = if matches!(elem_shape.as_ref(), ContractShape::Number) {
+                    ElementsKind::PackedDouble
+                } else {
+                    ElementsKind::PackedValues
+                };
+                let arr = alloc_array(vm, items.len(), kind)?;
+                let saved = vm.push_root(Value::from_object(arr));
+                for (idx, item) in items.iter().enumerate() {
+                    let elem_path = format!("{path}[{idx}]");
+                    let jv = match push_contract_value_with_shape(
+                        vm,
+                        item,
+                        Some(elem_shape),
+                        None,
+                        &elem_path,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            vm.pop_roots(saved);
+                            return Err(e);
+                        }
+                    };
+                    let arr_live = vm.root_at(saved).as_ptr().unwrap();
+                    if let Err(e) = array_push(vm, arr_live, jv) {
+                        vm.pop_roots(saved);
+                        return Err(e.into());
+                    }
+                }
+                let res = vm.root_at(saved);
+                vm.pop_roots(saved);
+                Ok(res)
+            }
+            (ContractValue::Record(fields), ContractShape::Record(field_shapes)) => {
+                if fields.len() != field_shapes.len() {
+                    return Err(SeamError::TypeMismatch {
+                        path: path.to_owned(),
+                        expected: "record",
+                    });
+                }
+                let child_reg = try_register_record_shape(vm, field_shapes, path)?;
+                materialize_record_row_at(vm, &child_reg, fields, path)
+            }
+            _ => Err(SeamError::TypeMismatch {
+                path: path.to_owned(),
+                expected: shape_expected_name(expected),
+            }),
+        };
+    }
+
     match val {
         ContractValue::Number(n) => Ok(Value::from_f64(*n)),
         ContractValue::Bool(b) => Ok(Value::from_bool(*b)),
         ContractValue::Unit => Ok(Value::UNDEFINED),
         ContractValue::String(s) => intern_host_string(vm, s),
         ContractValue::Option(None) => Ok(Value::NULL),
-        ContractValue::Option(Some(inner)) => push_contract_value(vm, inner, None),
+        ContractValue::Option(Some(inner)) => {
+            push_contract_value_with_shape(vm, inner, None, record_shape, path)
+        }
         ContractValue::List(items) => {
             let arr = alloc_array(vm, items.len(), ElementsKind::PackedDouble)?;
             let saved = vm.push_root(Value::from_object(arr));
-            for item in items {
-                let jv = push_contract_value(vm, item, None)?;
+            for (idx, item) in items.iter().enumerate() {
+                let elem_path = format!("{path}[{idx}]");
+                let jv = match push_contract_value_with_shape(
+                    vm,
+                    item,
+                    None,
+                    record_shape,
+                    &elem_path,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                };
                 let arr_live = vm.root_at(saved).as_ptr().unwrap();
-                array_push(vm, arr_live, jv)?;
+                if let Err(e) = array_push(vm, arr_live, jv) {
+                    vm.pop_roots(saved);
+                    return Err(e.into());
+                }
             }
             let res = vm.root_at(saved);
             vm.pop_roots(saved);
             Ok(res)
         }
         ContractValue::Record(fields) => {
-            let reg = record_shape.expect("record_shape required for ContractValue::Record");
-            materialize_record_row(vm, reg, fields)
+            let Some(reg) = record_shape else {
+                return Err(SeamError::TypeMismatch {
+                    path: path.to_owned(),
+                    expected: "registered record shape",
+                });
+            };
+            materialize_record_row_at(vm, reg, fields, path)
         }
     }
 }
 
-/// Eagerly materialize one pre-shaped flat record row directly into an ordinary nursery `ObjectCell`
-/// with `reg.shape_id` — zero shape transitions, native `GetById` PIC hits!
-pub fn materialize_record_row(
+/// Push a single `ContractValue` into the VM heap without JSON serialization.
+pub fn push_contract_value(
+    vm: &mut Vm,
+    val: &ContractValue,
+    record_shape: Option<&RegisteredRecordShape>,
+) -> Result<Value, SeamError> {
+    push_contract_value_with_shape(vm, val, None, record_shape, "value")
+}
+
+fn materialize_record_row_at(
     vm: &mut Vm,
     reg: &RegisteredRecordShape,
     fields: &[ContractValue],
+    path: &str,
 ) -> Result<Value, SeamError> {
+    if vm.heap.is_poisoned() {
+        return Err(SeamError::OutOfMemory);
+    }
+    if fields.len() != reg.fields.len() {
+        return Err(SeamError::TypeMismatch {
+            path: path.to_owned(),
+            expected: "record",
+        });
+    }
     let saved = vm.roots.handles.len();
-    // Convert all field values first (holding them rooted across allocations)
-    for fval in fields {
-        let jv = push_contract_value(vm, fval, None)?;
+    // Convert and validate all field values first (holding them rooted across allocations).
+    for (fval, (_, _, fname, fshape)) in fields.iter().zip(&reg.fields) {
+        let field_path = format!("{path}.{fname}");
+        let jv = match push_contract_value_with_shape(vm, fval, Some(fshape), None, &field_path) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        };
         vm.push_root(jv);
     }
-    let obj_ptr = alloc_nursery_fast(vm, object_size(reg.inline_cap))?;
+    let obj_ptr = match alloc_nursery_fast(vm, object_size(reg.inline_cap)) {
+        Ok(p) => p,
+        Err(e) => {
+            vm.pop_roots(saved);
+            return Err(e);
+        }
+    };
     let obj_root = vm.push_root(Value::from_object(obj_ptr));
     let proto = vm.roots.intrinsics.object_proto;
     unsafe {
@@ -695,7 +840,13 @@ pub fn materialize_record_row(
         let v = vm.root_at(saved + i);
         let sv = match SmallValue::try_pack_inline(v) {
             Ok(s) => s,
-            Err(_) => vm.pack_small_value(v)?,
+            Err(_) => match vm.pack_small_value(v) {
+                Ok(s) => s,
+                Err(e) => {
+                    vm.pop_roots(saved);
+                    return Err(e.into());
+                }
+            },
         };
         let cur_obj = vm.root_at(obj_root).as_ptr().unwrap();
         unsafe {
@@ -709,17 +860,36 @@ pub fn materialize_record_row(
     Ok(res)
 }
 
+/// Eagerly materialize one pre-shaped record row directly into an ordinary nursery `ObjectCell`
+/// with `reg.shape_id` — zero shape transitions, native `GetById` PIC hits!
+pub fn materialize_record_row(
+    vm: &mut Vm,
+    reg: &RegisteredRecordShape,
+    fields: &[ContractValue],
+) -> Result<Value, SeamError> {
+    materialize_record_row_at(vm, reg, fields, "row")
+}
+
 /// Eagerly materialize a batch of flat rows into a JS `Array` of pre-shaped objects.
 pub fn materialize_record_batch(
     vm: &mut Vm,
     reg: &RegisteredRecordShape,
     rows: &[Vec<ContractValue>],
 ) -> Result<Value, SeamError> {
+    if vm.heap.is_poisoned() {
+        return Err(SeamError::OutOfMemory);
+    }
     let n = rows.len();
     let arr = alloc_array(vm, n, ElementsKind::PackedValues)?;
     let saved = vm.push_root(Value::from_object(arr));
     for (idx, row) in rows.iter().enumerate() {
-        let obj_val = materialize_record_row(vm, reg, row)?;
+        let obj_val = match materialize_record_row(vm, reg, row) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        };
         let arr_live = vm.root_at(saved).as_ptr().unwrap();
         let sv = SmallValue::from_object(obj_val.as_ptr().unwrap());
         let st_off = unsafe {
@@ -768,6 +938,9 @@ pub fn read_contract_value(
     val: Value,
     path: &str,
 ) -> Result<ContractValue, SeamError> {
+    if vm.heap.is_poisoned() {
+        return Err(SeamError::OutOfMemory);
+    }
     match shape {
         ContractShape::Number => val.as_f64().map(ContractValue::Number).ok_or_else(|| {
             SeamError::TypeMismatch {
@@ -825,7 +998,7 @@ pub fn read_contract_value(
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 let elem = array_get(vm, ptr, i);
-                out.push(read_contract_value(vm, elem_shape, elem, path)?);
+                out.push(read_contract_value(vm, elem_shape, elem, &format!("{path}[{i}]"))?);
             }
             Ok(ContractValue::List(out))
         }
@@ -854,6 +1027,9 @@ pub fn read_record_row(
     reg: &RegisteredRecordShape,
     val: Value,
 ) -> Result<Vec<ContractValue>, SeamError> {
+    if vm.heap.is_poisoned() {
+        return Err(SeamError::OutOfMemory);
+    }
     if !val.is_object() {
         return Err(SeamError::TypeMismatch {
             path: "row".to_owned(),
@@ -873,14 +1049,16 @@ pub fn read_record_row(
         let cv = match fshape {
             ContractShape::Number => fv.as_f64().map(ContractValue::Number).ok_or_else(|| {
                 SeamError::TypeMismatch {
-                    path: name.clone(),
+                    path: format!("row.{name}"),
                     expected: "number",
                 }
             })?,
-            ContractShape::Bool => {
-                let b = fv.as_bool().unwrap_or_else(|| unsafe { value_to_bool(vm.heap.cage_base(), fv) });
-                ContractValue::Bool(b)
-            }
+            ContractShape::Bool => fv.as_bool().map(ContractValue::Bool).ok_or_else(|| {
+                SeamError::TypeMismatch {
+                    path: format!("row.{name}"),
+                    expected: "boolean",
+                }
+            })?,
             ContractShape::String => {
                 if fv.is_string() {
                     ContractValue::String(unsafe {
@@ -888,12 +1066,12 @@ pub fn read_record_row(
                     })
                 } else {
                     return Err(SeamError::TypeMismatch {
-                        path: name.clone(),
+                        path: format!("row.{name}"),
                         expected: "string",
                     });
                 }
             }
-            _ => read_contract_value(vm, fshape, fv, name)?,
+            _ => read_contract_value(vm, fshape, fv, &format!("row.{name}"))?,
         };
         out.push(cv);
     }
@@ -903,7 +1081,10 @@ pub fn read_record_row(
 /// Release the turn's `HostArena` cleanly, triggering copy-on-promotion for any surviving strings.
 pub fn end_seam_turn(vm: &mut Vm) -> Result<(), SeamError> {
     vm.sync_heap_from_state();
-    vm.heap.end_host_arena(&mut vm.roots)?;
+    if let Err(e) = vm.heap.end_host_arena(&mut vm.roots) {
+        vm.state.nursery_ptr = vm.heap.nursery_ptr;
+        return Err(e.into());
+    }
     vm.shapes.bump_proto_epoch();
     vm.sync_state_from_heap();
     Ok(())

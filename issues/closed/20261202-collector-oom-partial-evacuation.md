@@ -1,6 +1,7 @@
 # Failed evacuation discards source state before reporting out of memory
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** preserve source state and terminally poison Heap on aborted major evacuation; fix aborted minor-GC forwarding chains and add fault-injection tests
 **Systems:** Heap, Seam, VM
 **Severity:** P1
 **Author:** Codex

@@ -1,6 +1,7 @@
 # PGO training reuses old bytecode after a workload changes
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** key PGO training bytecode cache by SHA-256 of wrapped source, compilation flags, and compiler binary while preserving cross-pass reuse
 **Systems:** Benchmarks, PGO, Build
 **Severity:** P2
 **Author:** Codex

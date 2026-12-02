@@ -13,62 +13,124 @@ fn usage() -> &'static str {
     "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--no-lockdown] [--allow-eval] [--fuel <n>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [<file.ibc>]"
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let mut path: Option<String> = None;
-    let mut load_snap: Option<String> = None;
-    let mut save_snap: Option<String> = None;
-    let mut call_entry: Option<String> = None;
-    let mut print_result = false;
-    let mut print_boot_ms = false;
-    let mut print_fuel = false;
-    let mut fuel_budget: Option<u64> = None;
-    let mut no_lockdown = false;
-    let mut allow_eval = false;
-    let mut print_stats = false;
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliOptions {
+    path: Option<String>,
+    load_snap: Option<String>,
+    save_snap: Option<String>,
+    call_entry: Option<String>,
+    print_result: bool,
+    print_boot_ms: bool,
+    print_fuel: bool,
+    fuel_budget: Option<u64>,
+    no_lockdown: bool,
+    allow_eval: bool,
+    print_stats: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Run(CliOptions),
+}
+
+fn parse_fuel_value(raw: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .map_err(|e| format!("invalid --fuel value {raw:?}: {e}"))
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
+    let mut opts = CliOptions::default();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--print-result" => print_result = true,
-            "--print-boot-ms" => print_boot_ms = true,
-            "--print-fuel" => print_fuel = true,
-            "--no-lockdown" => no_lockdown = true,
-            "--allow-eval" => allow_eval = true,
-            "--stats" => print_stats = true,
-            "--fuel" if i + 1 < args.len() => {
+            "--print-result" => opts.print_result = true,
+            "--print-boot-ms" => opts.print_boot_ms = true,
+            "--print-fuel" => opts.print_fuel = true,
+            "--no-lockdown" => opts.no_lockdown = true,
+            "--allow-eval" => opts.allow_eval = true,
+            "--stats" => opts.print_stats = true,
+            "--fuel" => {
+                if i + 1 >= args.len() {
+                    return Err("--fuel requires an unsigned integer value".to_string());
+                }
                 i += 1;
-                fuel_budget = args[i].parse::<u64>().ok();
+                opts.fuel_budget = Some(parse_fuel_value(&args[i])?);
             }
-            "--load-snapshot" | "--snapshot" if i + 1 < args.len() => {
+            arg if arg.starts_with("--fuel=") => {
+                let raw = &arg["--fuel=".len()..];
+                opts.fuel_budget = Some(parse_fuel_value(raw)?);
+            }
+            "--load-snapshot" | "--snapshot" => {
+                if i + 1 >= args.len() {
+                    return Err(format!("{} requires a snapshot file path", args[i]));
+                }
                 i += 1;
-                load_snap = Some(args[i].clone());
+                opts.load_snap = Some(args[i].clone());
             }
-            "--save-snapshot" if i + 1 < args.len() => {
+            "--save-snapshot" => {
+                if i + 1 >= args.len() {
+                    return Err("--save-snapshot requires a snapshot file path".to_string());
+                }
                 i += 1;
-                save_snap = Some(args[i].clone());
+                opts.save_snap = Some(args[i].clone());
             }
-            "--call" if i + 1 < args.len() => {
+            "--call" => {
+                if i + 1 >= args.len() {
+                    return Err("--call requires a global function name".to_string());
+                }
                 i += 1;
-                call_entry = Some(args[i].clone());
+                opts.call_entry = Some(args[i].clone());
             }
-            "-h" | "--help" => {
-                eprintln!("{}", usage());
-                process::exit(0);
-            }
+            "-h" | "--help" => return Ok(CliAction::Help),
             other => {
-                if path.is_none() {
-                    path = Some(other.to_string());
+                if opts.path.is_none() {
+                    opts.path = Some(other.to_string());
                 }
             }
         }
         i += 1;
     }
 
-    if path.is_none() && load_snap.is_none() {
-        eprintln!("{}", usage());
-        process::exit(2);
+    if opts.path.is_none() && opts.load_snap.is_none() {
+        return Err(usage().to_string());
     }
+    Ok(CliAction::Run(opts))
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let opts = match parse_cli_args(&args) {
+        Ok(CliAction::Help) => {
+            eprintln!("{}", usage());
+            process::exit(0);
+        }
+        Ok(CliAction::Run(opts)) => opts,
+        Err(msg) => {
+            if msg == usage() {
+                eprintln!("{msg}");
+            } else {
+                eprintln!("ibex3: {msg}");
+                eprintln!("{}", usage());
+            }
+            process::exit(2);
+        }
+    };
+
+    let CliOptions {
+        path,
+        load_snap,
+        save_snap,
+        call_entry,
+        print_result,
+        print_boot_ms,
+        print_fuel,
+        fuel_budget,
+        no_lockdown,
+        allow_eval,
+        print_stats,
+    } = opts;
 
     let mut cfg = VmConfig::default();
     if no_lockdown {
@@ -181,5 +243,62 @@ fn main() {
             vm.slow_call_cnt,
             vm.slow_budget_cnt
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn cli_fuel_omitted_keeps_default_none() {
+        let action = parse_cli_args(&s(&["mod.ibc"])).unwrap();
+        match action {
+            CliAction::Run(opts) => {
+                assert_eq!(opts.path.as_deref(), Some("mod.ibc"));
+                assert_eq!(opts.fuel_budget, None);
+            }
+            CliAction::Help => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn cli_fuel_accepts_zero_and_valid_u64() {
+        for (argv, expected) in [
+            (s(&["--fuel", "0", "mod.ibc"]), 0u64),
+            (s(&["--fuel", "42", "mod.ibc"]), 42u64),
+            (s(&["--fuel=0", "mod.ibc"]), 0u64),
+            (s(&["--fuel=18446744073709551615", "mod.ibc"]), u64::MAX),
+        ] {
+            let action = parse_cli_args(&argv).unwrap();
+            match action {
+                CliAction::Run(opts) => assert_eq!(opts.fuel_budget, Some(expected)),
+                CliAction::Help => panic!("expected Run"),
+            }
+        }
+    }
+
+    #[test]
+    fn cli_fuel_rejects_invalid_or_missing_values() {
+        let bad_cases = [
+            s(&["--fuel", "not-a-number", "mod.ibc"]),
+            s(&["--fuel", "-1", "mod.ibc"]),
+            s(&["--fuel", "99999999999999999999999999", "mod.ibc"]),
+            s(&["--fuel", "", "mod.ibc"]),
+            s(&["--fuel=abc", "mod.ibc"]),
+            s(&["--fuel=", "mod.ibc"]),
+            s(&["mod.ibc", "--fuel"]),
+        ];
+        for argv in bad_cases {
+            let err = parse_cli_args(&argv).expect_err(&format!("expected error for {argv:?}"));
+            assert!(
+                err.contains("--fuel"),
+                "error should mention --fuel, got: {err}"
+            );
+        }
     }
 }

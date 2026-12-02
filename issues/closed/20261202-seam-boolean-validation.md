@@ -1,6 +1,7 @@
 # The fast Contract record reader accepts numbers as booleans
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** enforce strict boolean tag validation and row.<field> error paths in read_record_row to match read_contract_value
 **Systems:** Contract seam, Type validation
 **Severity:** P1
 **Author:** Codex

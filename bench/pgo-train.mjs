@@ -12,7 +12,8 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { allWorkloads } from './workloads.mjs';
@@ -105,7 +106,7 @@ function benchMain(): number {
   };
 }
 
-function wrapTraining(w) {
+export function wrapTraining(w) {
   if (w.kind === 'boot') {
     return `${w.src}\nprint("OK " + benchMain());\n`;
   }
@@ -117,44 +118,84 @@ print("OK " + _ans);
 `;
 }
 
-function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  if (!existsSync(opts.bin)) {
-    console.error(`pgo-train: ibex3 binary not found: ${opts.bin}`);
-    process.exit(1);
-  }
-  if (!existsSync(opts.compiler)) {
-    console.error(`pgo-train: ibex3c binary not found: ${opts.compiler}`);
-    process.exit(1);
+export function hashFile(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+export function computeArtifactKey({ compilerHash, id, ext, flags, wrappedSource }) {
+  return createHash('sha256')
+    .update(JSON.stringify({ v: 1, compilerHash, id, ext, flags, wrappedSource }))
+    .digest('hex');
+}
+
+export function ensureTrainingArtifact({ workDir, workload, compiler, compilerHash }) {
+  const ext = workload.ts ? '.ts' : '.js';
+  const srcPath = join(workDir, `${workload.id}${ext}`);
+  const ibcPath = join(workDir, `${workload.id}.ibc`);
+  const keyPath = join(workDir, `${workload.id}.key`);
+  const wrappedSource = wrapTraining(workload);
+  const flags = workload.ts ? ['--typescript'] : [];
+  const expectedKey = computeArtifactKey({
+    compilerHash,
+    id: workload.id,
+    ext,
+    flags,
+    wrappedSource,
+  });
+
+  if (
+    existsSync(ibcPath) &&
+    existsSync(keyPath) &&
+    readFileSync(keyPath, 'utf8').trim() === expectedKey
+  ) {
+    return { ibcPath, key: expectedKey, cached: true };
   }
 
-  const ownsCache = !opts.cacheDir;
-  const workDir = opts.cacheDir || mkdtempSync(join(tmpdir(), 'ibex3-pgo-train-'));
+  rmSync(keyPath, { force: true });
+  writeFileSync(srcPath, wrappedSource);
+  const cArgs = [srcPath, '-o', ibcPath, ...flags];
+  const c = spawnSync(compiler, cArgs, { encoding: 'utf8' });
+  if (c.status !== 0) {
+    rmSync(ibcPath, { force: true });
+    throw new Error(`ibex3c failed on ${workload.id}: ${c.stderr || c.stdout}`);
+  }
+  writeFileSync(keyPath, `${expectedKey}\n`);
+  return { ibcPath, key: expectedKey, cached: false };
+}
+
+export function runTraining({ bin, compiler, cacheDir = null, workloads = null, quiet = false }) {
+  if (!existsSync(bin)) {
+    throw new Error(`pgo-train: ibex3 binary not found: ${bin}`);
+  }
+  if (!existsSync(compiler)) {
+    throw new Error(`pgo-train: ibex3c binary not found: ${compiler}`);
+  }
+
+  const ownsCache = !cacheDir;
+  const workDir = cacheDir || mkdtempSync(join(tmpdir(), 'ibex3-pgo-train-'));
   mkdirSync(workDir, { recursive: true });
 
-  const workloads = [...allWorkloads(), tsFeatureMixWorkload()];
+  const selected = workloads ?? [...allWorkloads(), tsFeatureMixWorkload()];
+  const compilerHash = hashFile(compiler);
   const t0 = Date.now();
   let runsExecuted = 0;
+  let cacheHits = 0;
+  let compiled = 0;
 
   try {
-    for (const w of workloads) {
-      const ext = w.ts ? '.ts' : '.js';
-      const srcPath = join(workDir, `${w.id}${ext}`);
-      const ibcPath = join(workDir, `${w.id}.ibc`);
-
-      if (!existsSync(ibcPath)) {
-        writeFileSync(srcPath, wrapTraining(w));
-        const cArgs = [srcPath, '-o', ibcPath];
-        if (w.ts) cArgs.push('--typescript');
-        const c = spawnSync(opts.compiler, cArgs, { encoding: 'utf8' });
-        if (c.status !== 0) {
-          throw new Error(`ibex3c failed on ${w.id}: ${c.stderr || c.stdout}`);
-        }
-      }
+    for (const w of selected) {
+      const { ibcPath, cached } = ensureTrainingArtifact({
+        workDir,
+        workload: w,
+        compiler,
+        compilerHash,
+      });
+      if (cached) cacheHits++;
+      else compiled++;
 
       const procs = w.kind === 'boot' ? 3 : 1;
       for (let p = 0; p < procs; p++) {
-        const r = spawnSync(opts.bin, [ibcPath], {
+        const r = spawnSync(bin, [ibcPath], {
           encoding: 'utf8',
           maxBuffer: 16 * 1024 * 1024,
         });
@@ -175,9 +216,24 @@ function main() {
   }
 
   const elapsedSec = ((Date.now() - t0) / 1000).toFixed(2);
-  if (!opts.quiet) {
-    console.log(`pgo-train: completed ${workloads.length} workloads (${runsExecuted} runs) in ${elapsedSec}s`);
+  if (!quiet) {
+    console.log(
+      `pgo-train: completed ${selected.length} workloads (${runsExecuted} runs, ${compiled} compiled, ${cacheHits} cached) in ${elapsedSec}s`,
+    );
+  }
+  return { workloads: selected.length, runsExecuted, compiled, cacheHits };
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  try {
+    runTraining(opts);
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
   }
 }
 
-main();
+if (import.meta.main) {
+  main();
+}

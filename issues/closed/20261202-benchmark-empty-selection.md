@@ -1,6 +1,7 @@
 # A benchmark run can succeed after dropping requested engines and every workload
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** fail fast with clear diagnostics and skip writing --out when explicitly requested engines are missing or --filter matches zero workloads
 **Systems:** Benchmarks, Tooling
 **Severity:** P3
 **Author:** Codex

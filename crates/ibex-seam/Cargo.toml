@@ -8,3 +8,6 @@ license.workspace = true
 ibex-value = { path = "../ibex-value" }
 ibex-heap = { path = "../ibex-heap" }
 ibex-vm = { path = "../ibex-vm" }
+
+[dev-dependencies]
+ibex-compile = { path = "../ibex-compile" }
