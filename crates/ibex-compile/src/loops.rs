@@ -179,6 +179,41 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    fn collect_const_globals(&self, statement: &Statement<'a>) -> Vec<(SymbolId, String)> {
+        let mut out: Vec<(SymbolId, String)> = Vec::new();
+        if self.id == 0 || self.analysis.facts.dynamic_globals {
+            return out;
+        }
+        let root_scope = self.analysis.scoping.root_scope_id();
+        let span = statement.span();
+        for symbol in self.analysis.scoping.symbol_ids() {
+            if out.len() >= 4 {
+                break;
+            }
+            if self.analysis.scoping.symbol_scope_id(symbol) != root_scope
+                || self.locals.contains_key(&symbol)
+                || self.bindings.contains_key(&symbol)
+                || self.analysis.owners.contains_key(&symbol)
+                || !self.analysis.scoping.symbol_flags(symbol).is_const_variable()
+                || self
+                    .analysis
+                    .writes
+                    .get(&symbol)
+                    .is_some_and(|w| !w.is_empty())
+            {
+                continue;
+            }
+            let used_in_body = self.analysis.all_refs.get(&symbol).is_some_and(|refs| {
+                refs.iter()
+                    .any(|r| r.start >= span.start && r.end <= span.end)
+            });
+            if used_in_body {
+                out.push((symbol, self.analysis.scoping.symbol_name(symbol).to_string()));
+            }
+        }
+        out
+    }
+
     fn fused_loop(
         &mut self,
         statement: &ForStatement<'a>,
@@ -187,10 +222,30 @@ impl<'a> Lower<'_, '_, 'a> {
         end: Label,
         labels: Vec<String>,
     ) -> Result<()> {
+        let preheader = self.ir.label();
         let body = self.ir.label();
         let step = self.ir.label();
-        self.ir.branch(Opcode::JLessN, &[counter, limit], body);
+        let hoist_globals = self.collect_const_globals(&statement.body);
+        self.ir.branch(
+            Opcode::JLessN,
+            &[counter, limit],
+            if hoist_globals.is_empty() {
+                body
+            } else {
+                preheader
+            },
+        );
         self.ir.jump(end);
+        let mark = self.mark();
+        let mut saved_bindings = Vec::with_capacity(hoist_globals.len());
+        if !hoist_globals.is_empty() {
+            self.ir.bind(preheader);
+            for (symbol, name) in hoist_globals {
+                let reg = self.alloc()?;
+                self.get_global(reg, &name)?;
+                saved_bindings.push((symbol, self.bindings.insert(symbol, reg)));
+            }
+        }
         self.ir.bind(body);
         self.push_loop(end, step, labels);
         self.stmt(&statement.body)?;
@@ -202,6 +257,14 @@ impl<'a> Lower<'_, '_, 'a> {
             .branch(Opcode::IncAndJLessN, &[counter, limit], body);
         self.ir.jump(end);
         self.controls.pop();
+        for (symbol, prev) in saved_bindings.into_iter().rev() {
+            if let Some(reg) = prev {
+                self.bindings.insert(symbol, reg);
+            } else {
+                self.bindings.remove(&symbol);
+            }
+        }
+        self.release(mark);
         Ok(())
     }
 

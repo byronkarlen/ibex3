@@ -278,19 +278,23 @@ impl<'a> Lower<'_, '_, 'a> {
             self.expr(left)?
         };
         if numeric
-            && matches!(op, "+" | "&")
+            && matches!(op, "+" | "-" | "&")
             && let Some(n) = opt::numeric_constant(right)
             && n.fract() == 0.0
-            && (-128.0..=127.0).contains(&n)
-            && !(op == "+" && n == 0.0 && n.is_sign_negative())
+            && if op == "-" {
+                (-127.0..=127.0).contains(&n) && n != 0.0
+            } else {
+                (-128.0..=127.0).contains(&n) && !(op == "+" && n == 0.0 && n.is_sign_negative())
+            }
         {
+            let imm = if op == "-" { -(n as i8) } else { n as i8 };
             self.emit(
-                if op == "+" {
-                    Opcode::AddI8N
-                } else {
+                if op == "&" {
                     Opcode::BitAndI8N
+                } else {
+                    Opcode::AddI8N
                 },
-                &[dst, a, n as i8 as u8],
+                &[dst, a, imm as u8],
             );
             return Ok(());
         }

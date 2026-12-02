@@ -116,6 +116,14 @@ typedef struct {
 } ObjTmplEntry;
 
 typedef struct {
+    const double *doubles;
+    uint32_t elem_count;
+    uint32_t cap;
+    uint32_t da_bytes;
+    uint32_t ready;
+} ArrTmplEntry;
+
+typedef struct {
     const uint8_t *saved_ip;
     uint64_t *saved_regs;
     Pic4 *saved_ics;
@@ -171,6 +179,9 @@ typedef struct {
     uint32_t pad1;
     ByValEntry *by_val_get;
     ByValEntry *by_val_put;
+    ArrTmplEntry *arr_tmpls;
+    uint32_t num_arr_tmpls;
+    uint32_t pad2;
 } VmState;
 
 _Static_assert(sizeof(PicEntry) == 16, "PicEntry size mismatch");
@@ -178,6 +189,7 @@ _Static_assert(sizeof(Pic4) == 64, "Pic4 size mismatch");
 _Static_assert(sizeof(ByValEntry) == 16, "ByValEntry size mismatch");
 _Static_assert(sizeof(FuncExecMeta) == 32, "FuncExecMeta size mismatch");
 _Static_assert(sizeof(ObjTmplEntry) == 24, "ObjTmplEntry size mismatch");
+_Static_assert(sizeof(ArrTmplEntry) == 24, "ArrTmplEntry size mismatch");
 _Static_assert(sizeof(CallFrame) == 56, "CallFrame size mismatch");
 
 #if defined(__clang__) || defined(__GNUC__)

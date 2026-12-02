@@ -110,7 +110,32 @@ impl Default for ObjTmplEntry {
     }
 }
 
-/// Uniform call frame header (48 bytes) — preserved cleanly for a future JIT seam.
+/// Pre-materialized all-numeric array literal template for inline `NewArrayWithBuffer` (24 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct ArrTmplEntry {
+    /// Pointer to pre-materialized `f64` elements (`elem_count` entries).
+    pub doubles: *const f64,
+    pub elem_count: u32,
+    pub cap: u32,
+    pub da_bytes: u32,
+    /// `1` = inline PackedDouble template ready; `2` = fallback to slow path (mixed/large).
+    pub ready: u32,
+}
+
+impl Default for ArrTmplEntry {
+    fn default() -> Self {
+        Self {
+            doubles: core::ptr::null(),
+            elem_count: 0,
+            cap: 0,
+            da_bytes: 0,
+            ready: 0,
+        }
+    }
+}
+
+/// Uniform call frame header (56 bytes) — preserved cleanly for a future JIT seam.
 ///
 /// @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — uniform CallFrame seam
 #[repr(C)]
@@ -126,6 +151,25 @@ pub struct CallFrame {
     pub num_regs: u16,
     pub dst_reg: u8,
     pub is_construct: u8,
+}
+
+impl CallFrame {
+    /// All-zero inactive frame so `vec![CallFrame::zeroed(); N]` uses OS demand-zeroed pages!
+    #[inline(always)]
+    pub const fn zeroed() -> Self {
+        Self {
+            saved_ip: core::ptr::null(),
+            saved_regs: core::ptr::null_mut(),
+            saved_ics: core::ptr::null_mut(),
+            regs: core::ptr::null_mut(),
+            closure: Value(0),
+            this_val: Value(0),
+            fn_id: 0,
+            num_regs: 0,
+            dst_reg: 0,
+            is_construct: 0,
+        }
+    }
 }
 
 impl Default for CallFrame {
@@ -222,6 +266,10 @@ pub struct VmState {
     /// 64-entry direct-mapped dynamic `obj[str_key]` caches (cleared on GC / proto_epoch bump).
     pub by_val_get: *mut ByValEntry,
     pub by_val_put: *mut ByValEntry,
+    /// Pre-materialized numeric array literal templates for inline `NewArrayWithBuffer`.
+    pub arr_tmpls: *mut ArrTmplEntry,
+    pub num_arr_tmpls: u32,
+    pub pad2: u32,
 }
 
 const _: () = {
@@ -230,5 +278,6 @@ const _: () = {
     assert!(core::mem::size_of::<ByValEntry>() == 16);
     assert!(core::mem::size_of::<FuncExecMeta>() == 32);
     assert!(core::mem::size_of::<ObjTmplEntry>() == 24);
+    assert!(core::mem::size_of::<ArrTmplEntry>() == 24);
     assert!(core::mem::size_of::<CallFrame>() == 56);
 };

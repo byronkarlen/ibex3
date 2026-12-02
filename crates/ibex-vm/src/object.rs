@@ -7,9 +7,7 @@
 use crate::abi::{
     PIC_ABSENT, PIC_ADD_INLINE, PIC_OWN_INLINE, PIC_OWN_OVERFLOW, PIC_PROTO_INLINE, Pic4, PicEntry,
 };
-use crate::shape::{
-    PROP_DEFAULT, PROP_WRITABLE, SHAPE_FLAG_FROZEN, SHAPE_FLAG_IMMUTABLE_PROTO,
-};
+use crate::shape::{PROP_DEFAULT, PROP_WRITABLE, SHAPE_FLAG_FROZEN};
 use crate::string::{heap_string_to_rust, heap_strings_equal, js_str_to_f64};
 use crate::vm::Vm;
 use ibex_heap::{
@@ -104,11 +102,7 @@ pub fn freeze_intrinsic(vm: &mut Vm, ptr: HeapPtr32) {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::Object) => {
-            let new_shape = vm.shapes.derive_with_flags(
-                hdr.extra,
-                SHAPE_FLAG_IMMUTABLE_PROTO | SHAPE_FLAG_FROZEN,
-                true,
-            );
+            let new_shape = vm.shapes.freeze_intrinsic_shape(hdr.extra);
             unsafe {
                 let obj = vm.heap.ptr_to_raw(ptr) as *mut ObjectCell;
                 (*obj).header.extra = new_shape;

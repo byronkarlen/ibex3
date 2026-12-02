@@ -270,15 +270,16 @@ int32_t ibex_dispatch_enter(
                     uint8_t *out = dst + 16;
                     const uint8_t *sa = pa + 16;
                     const uint8_t *sb = pb + 16;
-                    /* Inline byte copy without calling libc memcpy@PLT! */
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) unroll(disable)
-#endif
-                    for (uint32_t _i = 0; _i < la; _i++) out[_i] = sa[_i];
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) unroll(disable)
-#endif
-                    for (uint32_t _i = 0; _i < lb; _i++) out[la + _i] = sb[_i];
+                    if (__builtin_expect((la == 2u) & (lb == 2u), 0)) {
+                        uint16_t a16, b16;
+                        memcpy(&a16, sa, 2);
+                        memcpy(&b16, sb, 2);
+                        memcpy(out, &a16, 2);
+                        memcpy(out + 2, &b16, 2);
+                    } else {
+                        for (uint32_t _i = 0; _i < la; _i++) out[_i] = sa[_i];
+                        for (uint32_t _i = 0; _i < lb; _i++) out[la + _i] = sb[_i];
+                    }
                     regs[ip[1]] = PTAG_STRING | (uint64_t)off;
                     NEXT_AT(ip + 4);
                 }
@@ -861,8 +862,9 @@ int32_t ibex_dispatch_enter(
             uint32_t meta; memcpy(&meta, obj, 4);
             uint32_t kind = meta & 0xffu;
             double kd = u64_to_f64(kv);
-            uint32_t idx = (uint32_t)kd;
-            if (__builtin_expect((double)idx == kd, 1)) {
+            int32_t sidx = (int32_t)kd;
+            if (__builtin_expect(sidx >= 0 && (double)sidx == kd, 1)) {
+                uint32_t idx = (uint32_t)sidx;
                 uint32_t len; memcpy(&len, obj + 4, 4);
                 if (kind == CELL_ARRAY && idx < len) {
                     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
@@ -924,8 +926,9 @@ int32_t ibex_dispatch_enter(
             uint32_t meta; memcpy(&meta, obj, 4);
             uint32_t kind = meta & 0xffu;
             double kd = u64_to_f64(kv);
-            uint32_t idx = (uint32_t)kd;
-            if (__builtin_expect((double)idx == kd, 1)) {
+            int32_t sidx = (int32_t)kd;
+            if (__builtin_expect(sidx >= 0 && (double)sidx == kd, 1)) {
+                uint32_t idx = (uint32_t)sidx;
                 uint32_t len; memcpy(&len, obj + 4, 4);
                 if (kind == CELL_TYPED_ARRAY && idx < len && (meta >> 16) == 0u && vv < FIRST_TAG_BITS) {
                     uint8_t *dp; memcpy(&dp, obj + 24, 8);
@@ -1034,10 +1037,43 @@ int32_t ibex_dispatch_enter(
     }
 
     OP_LABEL(0x49, new_array_buf) {
+        uint8_t dst = ip[1];
+        uint16_t tid = rd_u16(ip + 2);
+        ArrTmplEntry *ae = &vm->arr_tmpls[tid];
+        if (__builtin_expect(!vm->gc_stress && ae->ready == 1u && vm->nursery_ptr + ae->da_bytes + 24u <= vm->nursery_end, 1)) {
+            uint32_t da_off = vm->nursery_ptr;
+            uint32_t arr_off = da_off + ae->da_bytes;
+            vm->nursery_ptr = arr_off + 24u;
+            uint8_t *da = cage + da_off;
+            uint32_t count = ae->elem_count;
+            uint64_t dw0 = (uint64_t)CELL_DOUBLE_ARRAY | ((uint64_t)ae->cap << 32);
+            uint64_t dw1 = (uint64_t)count;
+            memcpy(da, &dw0, 8);
+            memcpy(da + 8, &dw1, 8);
+            double *ddata = (double *)(da + 16);
+            const double *sdata = ae->doubles;
+            if (__builtin_expect(count == 4u, 1)) {
+                ddata[0] = sdata[0];
+                ddata[1] = sdata[1];
+                ddata[2] = sdata[2];
+                ddata[3] = sdata[3];
+            } else {
+                for (uint32_t _i = 0; _i < count; _i++) ddata[_i] = sdata[_i];
+            }
+            uint8_t *ar = cage + arr_off;
+            uint64_t aw0 = (uint64_t)CELL_ARRAY | ((uint64_t)count << 32);
+            uint64_t aw1 = (uint64_t)vm->array_proto | ((uint64_t)da_off << 32);
+            uint64_t aw2 = (uint64_t)vm->empty_shape_id << 32;
+            memcpy(ar, &aw0, 8);
+            memcpy(ar + 8, &aw1, 8);
+            memcpy(ar + 16, &aw2, 8);
+            regs[dst] = PTAG_OBJECT | (uint64_t)arr_off;
+            NEXT_AT(ip + 4);
+        }
         PREP_SLOW();
-        uint64_t r = ibex_slow_new_array_buf(vm, rd_u16(ip + 2));
+        uint64_t r = ibex_slow_new_array_buf(vm, tid);
         CHECK_SLOW_STATUS();
-        regs[ip[1]] = r;
+        regs[dst] = r;
         NEXT_AT(ip + 4);
     }
 
@@ -1270,9 +1306,11 @@ int32_t ibex_dispatch_enter(
                 uint16_t nregs = fm->num_regs;
                 if (__builtin_expect(nxt < vm->frames_end && new_regs + nregs <= vm->reg_stack_end, 1)) {
                     uint32_t ncopy = argc < nregs ? argc : nregs;
-                    if (__builtin_expect(nregs <= 4u, 1)) {
-                        if (nregs >= 1u) new_regs[0] = (ncopy >= 1u) ? regs[base + 2] : ETAG_UNDEFINED;
-                        if (nregs >= 2u) new_regs[1] = (ncopy >= 2u) ? regs[base + 3] : ETAG_UNDEFINED;
+                    if (__builtin_expect(nregs == 1u, 1)) {
+                        new_regs[0] = ncopy ? regs[base + 2] : ETAG_UNDEFINED;
+                    } else if (__builtin_expect(nregs <= 4u, 1)) {
+                        new_regs[0] = (ncopy >= 1u) ? regs[base + 2] : ETAG_UNDEFINED;
+                        new_regs[1] = (ncopy >= 2u) ? regs[base + 3] : ETAG_UNDEFINED;
                         if (nregs >= 3u) new_regs[2] = (ncopy >= 3u) ? regs[base + 4] : ETAG_UNDEFINED;
                         if (nregs >= 4u) new_regs[3] = (ncopy >= 4u) ? regs[base + 5] : ETAG_UNDEFINED;
                     } else {

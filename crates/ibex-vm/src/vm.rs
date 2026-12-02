@@ -5,8 +5,8 @@
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — lazy per-function verify_function
 
 use crate::abi::{
-    ByValEntry, CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW,
-    DISPATCH_VERIFY_ERR, FuncExecMeta, ObjTmplEntry, Pic4, VmState,
+    ArrTmplEntry, ByValEntry, CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM,
+    DISPATCH_THROW, DISPATCH_VERIFY_ERR, FuncExecMeta, ObjTmplEntry, Pic4, VmState,
 };
 use crate::builtins::BuiltinId;
 use crate::collections::SymbolTable;
@@ -15,8 +15,8 @@ use crate::object;
 use crate::regexp::RegExpCache;
 use crate::shape::ShapeTable;
 use crate::string::{
-    AtomTable, alloc_ascii_string, alloc_rust_string, alloc_utf16_raw_bytes, alloc_utf16_string,
-    heap_string_to_rust,
+    AtomTable, alloc_ascii_owned, alloc_ascii_string, alloc_rust_string, alloc_utf16_raw_bytes,
+    alloc_utf16_string, heap_string_to_rust,
 };
 use std::collections::VecDeque;
 use ibex_bc::{
@@ -390,6 +390,8 @@ pub struct LoadedModule {
     pub consts: Box<[f64]>,
     pub mod_str_atoms: Vec<u32>,
     pub obj_tmpls: Box<[ObjTmplEntry]>,
+    pub arr_tmpls: Box<[ArrTmplEntry]>,
+    pub arr_tmpl_doubles: Vec<Box<[f64]>>,
     pub verified: Vec<bool>,
     pub entry_func: u32,
 }
@@ -488,7 +490,7 @@ impl Vm {
         let heap = Heap::new(cfg.max_heap_bytes)
             .map_err(|e| VmError::Internal(e.to_owned()))?;
         let mut reg_stack = vec![Value(0); DEFAULT_REG_STACK_LEN].into_boxed_slice();
-        let mut frames = vec![CallFrame::default(); DEFAULT_MAX_FRAMES].into_boxed_slice();
+        let mut frames = vec![CallFrame::zeroed(); DEFAULT_MAX_FRAMES].into_boxed_slice();
         let cage_base = heap.cage_base();
         let nursery_start = heap.nursery_start;
         let nursery_end = heap.nursery_end;
@@ -541,6 +543,9 @@ impl Vm {
             pad1: 0,
             by_val_get: by_val_get.as_mut_ptr(),
             by_val_put: by_val_put.as_mut_ptr(),
+            arr_tmpls: core::ptr::null_mut(),
+            num_arr_tmpls: 0,
+            pad2: 0,
         });
 
         let mut atoms = AtomTable::new();
@@ -758,6 +763,17 @@ impl Vm {
         self.alloc_ascii(bytes)
     }
 
+    pub fn alloc_ascii_owned(&mut self, bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {
+        self.sync_heap_from_state();
+        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let ptr = alloc_ascii_owned(&mut self.heap, bytes, &mut self.roots)?;
+        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
+            self.shapes.bump_proto_epoch();
+        }
+        self.sync_state_from_heap();
+        Ok(ptr)
+    }
+
     pub fn alloc_utf16_raw(&mut self, raw_bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
@@ -871,6 +887,7 @@ impl Vm {
         let ns = view.header.num_strings as usize;
         let nc = view.header.num_consts as usize;
         let no = view.header.num_obj_tmpls as usize;
+        let na = view.header.num_arr_tmpls as usize;
         let entry_func = view.header.entry_func;
 
         let mut consts = Vec::with_capacity(nc);
@@ -903,6 +920,7 @@ impl Vm {
         }
         let mut funcs = funcs.into_boxed_slice();
         let mut obj_tmpls = vec![ObjTmplEntry::default(); no].into_boxed_slice();
+        let mut arr_tmpls = vec![ArrTmplEntry::default(); na].into_boxed_slice();
 
         self.roots.mod_strings = vec![HeapPtr32::NULL; ns];
         self.roots.obj_tmpl_slots = vec![Vec::new().into_boxed_slice(); no];
@@ -911,6 +929,8 @@ impl Vm {
         self.state.num_funcs = nf as u32;
         self.state.obj_tmpls = obj_tmpls.as_mut_ptr();
         self.state.num_obj_tmpls = no as u32;
+        self.state.arr_tmpls = arr_tmpls.as_mut_ptr();
+        self.state.num_arr_tmpls = na as u32;
         self.state.consts = consts_ptr;
         self.state.mod_strings = self.roots.mod_strings.as_ptr();
         self.state.num_mod_strings = ns as u32;
@@ -923,6 +943,8 @@ impl Vm {
             consts,
             mod_str_atoms: vec![u32::MAX; ns],
             obj_tmpls,
+            arr_tmpls,
+            arr_tmpl_doubles: vec![Vec::new().into_boxed_slice(); na],
             verified: vec![false; nf],
             entry_func,
         });
@@ -1078,6 +1100,43 @@ impl Vm {
             ready: 1,
         };
         Ok(())
+    }
+
+    /// Lazily materialize an all-numeric array literal template for inline `NewArrayWithBuffer`.
+    pub fn ensure_arr_template(&mut self, tmpl_id: u16) {
+        let idx = tmpl_id as usize;
+        if self.module.as_ref().unwrap().arr_tmpls[idx].ready != 0 {
+            return;
+        }
+        let entries = {
+            let m = self.module.as_ref().unwrap();
+            let view = verify_module_header(&m.bytes).expect("verified header");
+            view.arr_template(tmpl_id).expect("verified arr tmpl")
+        };
+        let m = self.module.as_mut().unwrap();
+        if entries.len() <= 16 && entries.iter().all(|e| matches!(e, LiteralConst::F64(_))) {
+            let mut doubles = Vec::with_capacity(entries.len());
+            for e in entries {
+                if let LiteralConst::F64(n) = e {
+                    doubles.push(n);
+                }
+            }
+            let elem_count = doubles.len() as u32;
+            let cap = elem_count.max(4);
+            let da_bytes = ((16u32 + cap * 8u32) + 7u32) & !7u32;
+            let boxed = doubles.into_boxed_slice();
+            let ptr = boxed.as_ptr();
+            m.arr_tmpl_doubles[idx] = boxed;
+            m.arr_tmpls[idx] = ArrTmplEntry {
+                doubles: ptr,
+                elem_count,
+                cap,
+                da_bytes,
+                ready: 1,
+            };
+        } else {
+            m.arr_tmpls[idx].ready = 2;
+        }
     }
 
     /// Load and execute an `.ibc` module's entry function, returning its result `Value`.

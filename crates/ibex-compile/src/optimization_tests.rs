@@ -38,7 +38,7 @@ pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
         "boot-512str" | "boot-1400str" => 17,
         "j1-1shape" | "j1-2shape" | "j1-4shape" => 191,
         "j3-json-1m" => 69,
-        "j4-schema" => 236,
+        "j4-schema" => 238,
         "j5-gen" => 222,
         "j6-marked" => 120,
         "j7-u8-16m" => 24,

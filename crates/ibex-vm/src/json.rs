@@ -8,7 +8,7 @@
 //! @ref LLP 0001#3-core-vm-architecture — fast JSON parser & serializer
 
 use crate::object::{
-    alloc_array, alloc_object_with_proto, array_get, array_len, array_push, object_inline_slots_mut,
+    alloc_array, alloc_object_with_proto, array_get, array_push, object_inline_slots_mut,
     put_own_prop_unchecked, read_own_slot,
 };
 use crate::shape::{PROP_DEFAULT, PROP_ENUMERABLE};
@@ -16,7 +16,6 @@ use crate::string::{fnv1a_bytes, heap_string_to_rust, js_f64_to_string, string_p
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell};
 use ibex_value::{HeapPtr32, Value};
-use std::collections::HashMap;
 
 pub fn json_parse(vm: &mut Vm, input: &str) -> Result<Value, Value> {
     json_parse_bytes(vm, input.as_bytes())
@@ -438,16 +437,16 @@ impl<'a> Parser<'a> {
     }
 }
 
-type ShapeKeyCache = HashMap<u32, Vec<(Vec<u8>, u16)>>;
+type ShapeKeyCache = Vec<Option<Vec<(Vec<u8>, u16)>>>;
 
 pub fn json_stringify(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     let mut buf = Vec::with_capacity(4096);
-    let mut cache: ShapeKeyCache = HashMap::new();
+    let mut cache: ShapeKeyCache = Vec::new();
     if !stringify_val(vm, val, &mut buf, &mut cache, 0)? {
         return Ok(Value::UNDEFINED);
     }
     let ptr = if crate::string::is_all_ascii(&buf) {
-        vm.alloc_ascii_fast(&buf)
+        vm.alloc_ascii_owned(buf)
     } else {
         let s = String::from_utf8_lossy(&buf);
         vm.alloc_str(&s)
@@ -510,14 +509,43 @@ fn stringify_val(
         match hdr.kind() {
             Some(CellKind::Array) => {
                 out.push(b'[');
-                let len = array_len(vm, ptr);
-                for i in 0..len {
-                    if i > 0 {
-                        out.push(b',');
+                let len = hdr.extra as usize;
+                let ek = (hdr.meta >> 16) as u16;
+                let storage = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).storage };
+                let base = vm.heap.cage_base();
+                if ek == 0 {
+                    // Fast PackedDouble array loop (zero per-element header dispatch!)
+                    let da_len = unsafe { (*(base.add(storage.0 as usize) as *const ibex_heap::DoubleArrayCell)).len as usize };
+                    let data_ptr = unsafe { base.add(storage.0 as usize + 16) as *const f64 };
+                    for i in 0..len {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        if i < da_len {
+                            let n = unsafe { *data_ptr.add(i) };
+                            if n.is_finite() {
+                                let iv = n as i64;
+                                if (iv as f64) == n && iv.abs() < 1_000_000_000_000_000 {
+                                    write_i64(out, iv);
+                                } else {
+                                    out.extend_from_slice(js_f64_to_string(n).as_bytes());
+                                }
+                            } else {
+                                out.extend_from_slice(b"null");
+                            }
+                        } else {
+                            out.extend_from_slice(b"null");
+                        }
                     }
-                    let elem = array_get(vm, ptr, i);
-                    if !stringify_val(vm, elem, out, cache, depth + 1)? {
-                        out.extend_from_slice(b"null");
+                } else {
+                    for i in 0..len {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        let elem = array_get(vm, ptr, i);
+                        if !stringify_val(vm, elem, out, cache, depth + 1)? {
+                            out.extend_from_slice(b"null");
+                        }
                     }
                 }
                 out.push(b']');
@@ -526,7 +554,11 @@ fn stringify_val(
             Some(CellKind::Object) => {
                 out.push(b'{');
                 let shape_id = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
-                if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(shape_id) {
+                let sid = shape_id as usize;
+                if sid >= cache.len() {
+                    cache.resize_with(sid + 1, || None);
+                }
+                if cache[sid].is_none() {
                     let keys = vm.shapes.own_keys_in_order(shape_id);
                     let mut entry = Vec::with_capacity(keys.len());
                     for (atom, desc) in keys {
@@ -540,14 +572,12 @@ fn stringify_val(
                         prefix.push(b':');
                         entry.push((prefix, desc.slot));
                     }
-                    e.insert(entry);
+                    cache[sid] = Some(entry);
                 }
-                // Safety/borrow: read slot count & iterate by index via raw slice or small cloned header?
-                // Zero-clone: temporarily remove? No, just index `cache[&shape_id]` using `let len`!
-                let n = cache[&shape_id].len();
+                let n = cache[sid].as_ref().unwrap().len();
                 let mut first = true;
                 for idx in 0..n {
-                    let slot = cache[&shape_id][idx].1;
+                    let slot = cache[sid].as_ref().unwrap()[idx].1;
                     let v = read_own_slot(vm, ptr, slot);
                     if v.is_undefined() || v.is_symbol() {
                         continue;
@@ -562,7 +592,7 @@ fn stringify_val(
                         out.push(b',');
                     }
                     first = false;
-                    out.extend_from_slice(&cache[&shape_id][idx].0);
+                    out.extend_from_slice(&cache[sid].as_ref().unwrap()[idx].0);
                     stringify_val(vm, v, out, cache, depth + 1)?;
                 }
                 out.push(b'}');
@@ -610,22 +640,46 @@ fn write_escaped_ascii(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'"');
 }
 
+const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
 #[inline]
-fn write_i64(out: &mut Vec<u8>, mut n: i64) {
+fn write_i64(out: &mut Vec<u8>, n: i64) {
     if n == 0 {
         out.push(b'0');
         return;
     }
-    if n < 0 {
+    let mut u: u64 = if n < 0 {
         out.push(b'-');
-        n = -n;
-    }
+        n.wrapping_neg() as u64
+    } else {
+        n as u64
+    };
     let mut tmp = [0u8; 20];
     let mut i = 20;
-    while n > 0 {
+    while u >= 100 {
+        let d = ((u % 100) * 2) as usize;
+        u /= 100;
+        i -= 2;
+        tmp[i] = DIGIT_PAIRS[d];
+        tmp[i + 1] = DIGIT_PAIRS[d + 1];
+    }
+    if u < 10 {
         i -= 1;
-        tmp[i] = b'0' + (n % 10) as u8;
-        n /= 10;
+        tmp[i] = b'0' + u as u8;
+    } else {
+        let d = (u * 2) as usize;
+        i -= 2;
+        tmp[i] = DIGIT_PAIRS[d];
+        tmp[i + 1] = DIGIT_PAIRS[d + 1];
     }
     out.extend_from_slice(&tmp[i..]);
 }

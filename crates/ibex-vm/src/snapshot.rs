@@ -329,6 +329,7 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
     let shapes = ShapeTable {
         shapes: shapes_vec,
         proto_epoch,
+        frozen_empty_shape: 0,
     };
 
     // 5. Heap regions + externals

@@ -50,6 +50,7 @@ pub(crate) struct Analysis<'a> {
     pub numeric: HashSet<SymbolId>,
     pub rest_arity: HashMap<u16, usize>,
     pub writes: HashMap<SymbolId, Vec<Span>>,
+    pub all_refs: HashMap<SymbolId, Vec<Span>>,
     pub facts: Facts<'a>,
     atoms: Vec<String>,
     pub effectful_properties: bool,
@@ -86,6 +87,7 @@ impl<'a> Analysis<'a> {
             numeric: HashSet::new(),
             rest_arity: HashMap::new(),
             writes: HashMap::new(),
+            all_refs: HashMap::new(),
             facts: Facts::default(),
             atoms: Vec::new(),
             effectful_properties: nodes.iter().any(|n| match n.kind() {
@@ -310,13 +312,17 @@ impl<'a> Analysis<'a> {
         result.atoms.sort();
         result.atoms.dedup();
         for symbol in result.scoping.symbol_ids() {
-            let writes = result
-                .scoping
-                .get_resolved_references(symbol)
-                .filter(|r| r.is_write())
-                .map(|r| nodes.kind(r.node_id()).span())
-                .collect();
+            let mut writes = Vec::new();
+            let mut all_refs = Vec::new();
+            for r in result.scoping.get_resolved_references(symbol) {
+                let span = nodes.kind(r.node_id()).span();
+                all_refs.push(span);
+                if r.is_write() {
+                    writes.push(span);
+                }
+            }
             result.writes.insert(symbol, writes);
+            result.all_refs.insert(symbol, all_refs);
         }
         // Seed index types before proving array accesses, then propagate the richer
         // call-result and length facts through accumulators.

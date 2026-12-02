@@ -156,9 +156,6 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit_u16(Opcode::NewArrayWithBuffer, dst, template);
             return Ok(());
         }
-        let capacity = u16::try_from(array.elements.len())
-            .map_err(|_| CompileError::new("dynamic array literal exceeds 65535 elements"))?;
-        self.emit_u16(Opcode::NewArray, dst, capacity);
         let holes = array
             .elements
             .iter()
@@ -167,6 +164,49 @@ impl<'a> Lower<'_, '_, 'a> {
             .elements
             .iter()
             .any(|e| matches!(e, ArrayExpressionElement::SpreadElement(_)));
+        if !holes && !spread && array.elements.len() >= 2 && array.elements.len() <= 16 {
+            let mut const_count = 0usize;
+            let mut all_const_nums = true;
+            let mut parsed = Vec::with_capacity(array.elements.len());
+            for elem in &array.elements {
+                let expr = elem.to_expression();
+                if let Some(lit) = self.literal(expr) {
+                    const_count += 1;
+                    if !matches!(lit, LiteralConst::F64(_)) {
+                        all_const_nums = false;
+                    }
+                    parsed.push(Ok(lit));
+                } else {
+                    parsed.push(Err(expr));
+                }
+            }
+            if const_count >= 2 && all_const_nums {
+                let template_vals: Vec<LiteralConst> = parsed
+                    .iter()
+                    .map(|entry| match entry {
+                        Ok(lit) => *lit,
+                        Err(_) => LiteralConst::F64(0.0),
+                    })
+                    .collect();
+                self.pools.array()?;
+                let template = self.module.add_arr_template(template_vals);
+                self.emit_u16(Opcode::NewArrayWithBuffer, dst, template);
+                for (index, entry) in parsed.into_iter().enumerate() {
+                    if let Err(expr) = entry {
+                        let mark = self.mark();
+                        let value = self.expr(expr)?;
+                        let key = self.alloc()?;
+                        self.number(key, index as f64)?;
+                        self.emit(Opcode::PutByVal, &[dst, key, value]);
+                        self.release(mark);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        let capacity = u16::try_from(array.elements.len())
+            .map_err(|_| CompileError::new("dynamic array literal exceeds 65535 elements"))?;
+        self.emit_u16(Opcode::NewArray, dst, capacity);
         if spread {
             for element in &array.elements {
                 let mark = self.mark();

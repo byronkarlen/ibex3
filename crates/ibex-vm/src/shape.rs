@@ -52,12 +52,15 @@ pub struct ShapeTable {
     pub(crate) shapes: Vec<Shape>,
     /// Monotonic epoch bumped whenever any prototype object is mutated.
     pub proto_epoch: u32,
+    /// Cached frozen empty shape ID (created lazily on first empty intrinsic freeze).
+    pub(crate) frozen_empty_shape: u32,
 }
 
 impl ShapeTable {
     pub fn new() -> Self {
+        let mut shapes = Vec::with_capacity(512);
         // Index 0: dummy invalid sentinel
-        let sentinel = Shape {
+        shapes.push(Shape {
             id: 0,
             parent: 0,
             key: u32::MAX,
@@ -67,9 +70,9 @@ impl ShapeTable {
             flags: 0,
             transitions: Vec::new(),
             prop_map: None,
-        };
+        });
         // Index 1: root empty object shape
-        let root = Shape {
+        shapes.push(Shape {
             id: 1,
             parent: 0,
             key: u32::MAX,
@@ -79,10 +82,11 @@ impl ShapeTable {
             flags: 0,
             transitions: Vec::new(),
             prop_map: None,
-        };
+        });
         Self {
-            shapes: vec![sentinel, root],
+            shapes,
             proto_epoch: 1,
+            frozen_empty_shape: 0,
         }
     }
 
@@ -220,6 +224,59 @@ impl ShapeTable {
             .transitions
             .push((key, attrs, new_id));
         Some((new_id, slot))
+    }
+
+    /// Fast boot-time freeze for intrinsic shapes during `lockdown_intrinsics` (before any user objects exist).
+    /// Mutates unshared linear chains in-place to avoid duplicating ~240 shapes & 55 HashMaps on every cold boot!
+    pub fn freeze_intrinsic_shape(&mut self, base_id: u32) -> u32 {
+        let extra_flags = SHAPE_FLAG_IMMUTABLE_PROTO | SHAPE_FLAG_FROZEN;
+        if base_id == 1 {
+            if self.frozen_empty_shape == 0 {
+                let id = self.shapes.len() as u32;
+                self.shapes.push(Shape {
+                    id,
+                    parent: 0,
+                    key: u32::MAX,
+                    slot: 0,
+                    prop_count: 0,
+                    attrs: 0,
+                    flags: extra_flags,
+                    transitions: Vec::new(),
+                    prop_map: None,
+                });
+                self.frozen_empty_shape = id;
+            }
+            return self.frozen_empty_shape;
+        }
+        if (self.shapes[base_id as usize].flags & extra_flags) == extra_flags {
+            return base_id;
+        }
+        // Verify no other shape branches from this chain so in-place freeze is 100% isolated.
+        let mut unique = self.shapes[base_id as usize].transitions.is_empty();
+        let mut cur = self.shapes[base_id as usize].parent;
+        while unique && cur > 1 {
+            if self.shapes[cur as usize].transitions.len() > 1 {
+                unique = false;
+                break;
+            }
+            cur = self.shapes[cur as usize].parent;
+        }
+        if !unique {
+            return self.derive_with_flags(base_id, extra_flags, true);
+        }
+        self.shapes[base_id as usize].flags |= extra_flags;
+        let mut c = base_id;
+        while c > 1 {
+            let sh = &mut self.shapes[c as usize];
+            sh.attrs &= !(PROP_WRITABLE | PROP_CONFIGURABLE);
+            if let Some(ref mut map) = sh.prop_map {
+                for desc in map.values_mut() {
+                    desc.attrs &= !(PROP_WRITABLE | PROP_CONFIGURABLE);
+                }
+            }
+            c = sh.parent;
+        }
+        base_id
     }
 
     /// Create a fresh shape inheriting all properties of `base_id` with additional `extra_flags`

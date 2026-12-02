@@ -154,8 +154,26 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         for variable in &declaration.declarations {
             if let Some(initializer) = &variable.init {
-                let value = self.expr(initializer)?;
-                self.bind_pattern(&variable.id, value)?;
+                let direct_reg = if declaration.kind != VariableDeclarationKind::Var
+                    && let BindingPattern::BindingIdentifier(id) = &variable.id
+                    && let Some(symbol) = id.symbol_id.get()
+                    && let Some(&reg) = self.locals.get(&symbol)
+                    && !self.analysis.is_cell(symbol)
+                    && !self.analysis.all_refs.get(&symbol).is_some_and(|refs| {
+                        let span = initializer.span();
+                        refs.iter()
+                            .any(|r| r.start >= span.start && r.end <= span.end)
+                    }) {
+                    Some(reg)
+                } else {
+                    None
+                };
+                if let Some(reg) = direct_reg {
+                    self.expr_into(initializer, reg)?;
+                } else {
+                    let value = self.expr(initializer)?;
+                    self.bind_pattern(&variable.id, value)?;
+                }
             } else if declaration.kind != VariableDeclarationKind::Var {
                 let value = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[value]);

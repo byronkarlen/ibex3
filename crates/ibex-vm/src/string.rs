@@ -151,6 +151,30 @@ pub unsafe fn heap_strings_cmp(cage_base: *const u8, a: HeapPtr32, b: HeapPtr32)
     len_a.cmp(&len_b)
 }
 
+/// Allocate a 1-byte ASCII/Latin-1 string taking ownership of `bytes` (zero-copy for external strings >16 KiB!).
+pub fn alloc_ascii_owned(
+    heap: &mut Heap,
+    bytes: Vec<u8>,
+    roots: &mut dyn RootVisitor,
+) -> Result<HeapPtr32, OutOfMemory> {
+    let len = bytes.len();
+    if len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
+        return alloc_ascii_string(heap, &bytes, roots);
+    }
+    let (ext_id, data_ptr) = heap.alloc_external(bytes.into_boxed_slice())?;
+    let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
+    unsafe {
+        let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
+        (*cell).header = CellHeader::new(CellKind::StringExternal, FLAG_EXTERNAL, 0, len as u32);
+        (*cell).hash = 0;
+        (*cell).ext_id = ext_id;
+        (*cell).data_ptr = data_ptr;
+        (*cell).byte_len = len as u32;
+        (*cell).pad = 0;
+    }
+    Ok(ptr)
+}
+
 /// Allocate a 1-byte ASCII/Latin-1 string on the heap (inline if <= 16 KiB, external if > 16 KiB).
 pub fn alloc_ascii_string(
     heap: &mut Heap,

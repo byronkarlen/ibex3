@@ -365,6 +365,29 @@ pub unsafe extern "C" fn ibex_slow_new_array(state: *mut VmState, cap: u32) -> u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_new_array_buf(state: *mut VmState, tmpl_id: u32) -> u64 {
     let vm = unsafe { vm_from_state(state) };
+    vm.ensure_arr_template(tmpl_id as u16);
+    let m_entry = vm.module.as_ref().unwrap().arr_tmpls[tmpl_id as usize];
+    if m_entry.ready == 1 {
+        let count = m_entry.elem_count as usize;
+        let Ok(arr) = alloc_array(vm, m_entry.cap as usize, ElementsKind::PackedDouble) else {
+            vm.state.status = DISPATCH_OOM;
+            return Value::UNDEFINED.raw();
+        };
+        unsafe {
+            let base = vm.heap.cage_base();
+            let ac = base.add(arr.0 as usize) as *mut ibex_heap::ArrayCell;
+            (*ac).header.extra = count as u32;
+            let da_off = (*ac).storage.0 as usize;
+            let da = base.add(da_off) as *mut ibex_heap::DoubleArrayCell;
+            (*da).len = count as u32;
+            core::ptr::copy_nonoverlapping(
+                m_entry.doubles,
+                base.add(da_off + 16) as *mut f64,
+                count,
+            );
+        }
+        return Value::from_object(arr).raw();
+    }
     let entries = {
         let m = vm.module.as_ref().unwrap();
         let view = ibex_bc::verify_module_header(&m.bytes).unwrap();
