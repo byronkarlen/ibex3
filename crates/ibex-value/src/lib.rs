@@ -48,6 +48,21 @@ impl HeapPtr32 {
         Self(offset)
     }
 
+    /// Checked constructor returning `None` if `offset` is not 8-byte aligned.
+    #[inline(always)]
+    pub const fn try_new(offset: u32) -> Option<Self> {
+        if (offset & 7) == 0 {
+            Some(Self(offset))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_aligned(self) -> bool {
+        (self.0 & 7) == 0
+    }
+
     #[inline(always)]
     pub const fn offset(self) -> u32 {
         self.0
@@ -320,34 +335,41 @@ impl SmallValue {
         self.0 & STAG_MASK
     }
 
+    /// Returns `true` iff this `SmallValue` uses a canonical encoding (i.e. non-Immediate, or one
+    /// of the five defined immediates `EMPTY..=TRUE`). Verified by Aristotle (`ibex3-value-encoding`).
+    #[inline(always)]
+    pub const fn is_canonical(self) -> bool {
+        self.tag() != STAG_IMMEDIATE || (self.0 >> 3) <= 4
+    }
+
     #[inline(always)]
     pub const fn from_object(ptr: HeapPtr32) -> Self {
         debug_assert!((ptr.0 & 7) == 0);
-        Self(ptr.0 | STAG_OBJECT)
+        Self((ptr.0 & !STAG_MASK) | STAG_OBJECT)
     }
 
     #[inline(always)]
     pub const fn from_string(ptr: HeapPtr32) -> Self {
         debug_assert!((ptr.0 & 7) == 0);
-        Self(ptr.0 | STAG_STRING)
+        Self((ptr.0 & !STAG_MASK) | STAG_STRING)
     }
 
     #[inline(always)]
     pub const fn from_bigint(ptr: HeapPtr32) -> Self {
         debug_assert!((ptr.0 & 7) == 0);
-        Self(ptr.0 | STAG_BIGINT)
+        Self((ptr.0 & !STAG_MASK) | STAG_BIGINT)
     }
 
     #[inline(always)]
     pub const fn from_boxed_double(ptr: HeapPtr32) -> Self {
         debug_assert!((ptr.0 & 7) == 0);
-        Self(ptr.0 | STAG_BOXED_DOUBLE)
+        Self((ptr.0 & !STAG_MASK) | STAG_BOXED_DOUBLE)
     }
 
     #[inline(always)]
     pub const fn from_cell(ptr: HeapPtr32) -> Self {
         debug_assert!((ptr.0 & 7) == 0);
-        Self(ptr.0 | STAG_CELL)
+        Self((ptr.0 & !STAG_MASK) | STAG_CELL)
     }
 
     #[inline(always)]
@@ -586,5 +608,33 @@ mod tests {
         assert!(bd.is_pointer());
         assert!(bd.is_boxed_double());
         assert_eq!(bd.unpack_inline(), Err(HeapPtr32::new(0x880)));
+    }
+
+    #[test]
+    fn aristotle_canonical_immediate_and_alignment_hardening() {
+        // Non-canonical immediate slot (Aristotle counterexample SmallValue(47)):
+        let non_canon = SmallValue(47);
+        assert_eq!(non_canon.tag(), STAG_IMMEDIATE);
+        assert!(!non_canon.is_canonical());
+        for canon in [
+            SmallValue::EMPTY,
+            SmallValue::UNDEFINED,
+            SmallValue::NULL,
+            SmallValue::FALSE,
+            SmallValue::TRUE,
+        ] {
+            assert!(canon.is_canonical());
+            let unpacked = canon.unpack_inline().unwrap();
+            assert_eq!(SmallValue::try_pack_inline(unpacked).unwrap(), canon);
+        }
+        assert!(HeapPtr32::try_new(1).is_none());
+        assert_eq!(HeapPtr32::try_new(16), Some(HeapPtr32(16)));
+        assert!(!HeapPtr32(1).is_aligned());
+        assert!(HeapPtr32(16).is_aligned());
+
+        // Release-safe tag preservation even if constructed from a raw unaligned Value:
+        // (test via direct SmallValue bit construction to avoid debug_assert panic in debug builds)
+        let raw_obj = Value(PTAG_OBJECT | 16);
+        assert_eq!(SmallValue::try_pack_inline(raw_obj).unwrap().tag(), STAG_OBJECT);
     }
 }

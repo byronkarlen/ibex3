@@ -330,10 +330,10 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
         return 0;
     }
     uint64_t ptag = v & PTAG_MASK;
-    if (ptag == PTAG_OBJECT) { *out_sv = ((uint32_t)v) | STAG_OBJECT; return 1; }
-    if (ptag == PTAG_STRING) { *out_sv = ((uint32_t)v) | STAG_STRING; return 1; }
-    if (ptag == PTAG_BIGINT) { *out_sv = ((uint32_t)v) | STAG_BIGINT; return 1; }
-    if (ptag == PTAG_CELL)   { *out_sv = ((uint32_t)v) | STAG_CELL;   return 1; }
+    if (ptag == PTAG_OBJECT) { *out_sv = (((uint32_t)v) & ~7u) | STAG_OBJECT; return 1; }
+    if (ptag == PTAG_STRING) { *out_sv = (((uint32_t)v) & ~7u) | STAG_STRING; return 1; }
+    if (ptag == PTAG_BIGINT) { *out_sv = (((uint32_t)v) & ~7u) | STAG_BIGINT; return 1; }
+    if (ptag == PTAG_CELL)   { *out_sv = (((uint32_t)v) & ~7u) | STAG_CELL;   return 1; }
     if (v == ETAG_UNDEFINED) { *out_sv = SV_UNDEFINED; return 1; }
     if (v == ETAG_NULL)      { *out_sv = SV_NULL;      return 1; }
     if (v == ETAG_FALSE)     { *out_sv = SV_FALSE;     return 1; }

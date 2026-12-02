@@ -13,7 +13,7 @@ to the panel to get the **direction** right — not to finish the design.
 | Seat | Command |
 |---|---|
 | Astra, max | `codex exec -m gpt-6-astra -c model_reasoning_effort="max" "<prompt>"` |
-| Fable, xhigh | `claude -p --model claude-fable-5-1 --effort xhigh "<prompt>"` |
+| Fable, xhigh | `claude -p --model claude-fable-5-2 --effort xhigh "<prompt>"` |
 | Grok 4.7, xhigh | `grok -p "<prompt>" -m grok-4.7 --effort xhigh` |
 | Muse Wonder Full, xhigh | `muse exec --model muse-wonder-full --effort xhigh --trust-workspace "<prompt>"` |
 
