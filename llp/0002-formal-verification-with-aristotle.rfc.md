@@ -1,0 +1,57 @@
+# LLP 0002: Formal Verification with Lean 4 and Aristotle
+
+**Type:** RFC
+**Status:** Draft
+**Systems:** Verification, Value, Bytecode, Heap, VM, CapSec
+**Author:** Charlie Cheever
+**Date:** 2026-12-02
+**Related:** LLP 0000, LLP 0001
+
+## Summary
+
+**ibex3** uses `unsafe` Rust, a C `musttail` dispatch kernel, compressed 32-bit heap pointers, generational copying GC, and capability-security invariants to beat Hermes on speed and memory. Those are precisely the components where subtle bugs are catastrophic (memory unsafety, GC corruption, tag confusion, prototype-chain IC unsoundness, or capability forgery).
+
+This RFC lays out how we formally verify ibex3's load-bearing invariants in **Lean 4** (pinned via `lean-toolchain`, matching Exact3's Lean workflow) using **Aristotle** (Harmonic's automated Lean 4 prover) to synthesize machine-checked proofs — **with zero runtime cost on the VM hot path** and **without adding to the 60-second blocking gate**.
+
+## 1. Core principle: verify what justifies `unsafe` and security, not the entire JS library
+
+Trying to formally verify every line of ECMAScript built-ins (`Intl`, `Date`, `RegExp`, `Array.prototype.sort`) would stall the project and duplicate Test262. Instead, formal verification targets the **small, high-leverage kernel** whose correctness underpins memory safety, security, and fast-path optimizations:
+
+| Target | What is proved in Lean 4 | Why it pays off |
+|---|---|---|
+| **1. `Value` & `SmallValue` encoding** | Bit-level disjointness of all NaN-boxed `Value` tags (`f64`, immediates, `HostCap`, `HeapPtr32`) and 32-bit `SmallValue` tags (`Smi`, compressed pointers, `BoxedDouble`, immediates); canonical NaN and `-0.0` preservation; round-trip `pack`/`unpack` bijection; **no arithmetic or coercion can forge a `HeapPtr32` or `HostCap`**. | Justifies branch-free tag checks and `unsafe` pointer/double bitcasts in the hot loop and proves type-confusion/capability-forgery impossibility. |
+| **2. `.ibc` bytecode verifier soundness** | Any `.ibc` function accepted by `verify()` has valid opcode boundaries, in-bounds jump targets, register indices `< frame_regs`, valid constant/IC/function indices, and well-formed exception-handler ranges. | Formally justifies eliding per-instruction register/jump bounds checks in the fast `musttail` dispatch kernel. |
+| **3. Generational GC & write-barrier completeness** | On the cage model (`[0, TEMPLATE_END)`, nursery `[TEMPLATE_END, NURSERY_END)`, old gen): Cheney evacuation preserves reachability with zero dangling pointers; the single-compare write barrier `(obj_off - TEMPLATE_END) >= NURSERY_SIZE && is_nursery_ptr(val)` captures every old→young edge; hard byte-cap accounting never silently overflows. | Eliminates the hardest-to-reproduce class of VM bugs (missing barriers, forwarding bugs, GC corruption). |
+| **4. Capability security invariants** | `HostCap` values are unforgeable (cannot be synthesized by any bytecode op or value conversion); `immutable_prototype` shapes reject all direct prototype mutations while allowing derived-object shadowing `[[Set]]` without mutating the prototype; capability-free `globalThis` and scoped `eval` cannot escalate authority. | Turns capability security from "hoped-for discipline" into a machine-checked theorem. |
+| **5. Shape transitions & 4-entry PIC equivalence** | A polymorphic inline cache hit (matching receiver `ShapeId` and `proto_epoch`, including absent-property and prototype-holder entries) yields the exact same result as full ECMAScript `OrdinaryGet` / `OrdinarySet` lookup — including when intermediate prototypes are mutated. | Proves the fastest property-access path cannot silently diverge from JS semantics. |
+| **6. Executable Lean 4 core ISA semantics** | A small executable Lean 4 step function for the core `.ibc` register machine compiled natively via `lake build`, run differentially against **both** the Clang `musttail` kernel and the Rust `match` oracle (following Exact3's `semantics/` pattern). | Anchors both fast and reference interpreters to one mathematical specification. |
+
+## 2. How Lean 4, Aristotle, and Rust fit together
+
+1. **Specifications & theorem statements live in `formal/`** (a self-contained Lean 4 package with `lakefile.toml` and `lean-toolchain`, zero heavy external proof dependencies unless needed).
+2. **Aristotle discharges proofs automatically:**
+   - Authors and coding agents write the Lean 4 definitions and theorem statements (starting with `sorry` stubs) alongside the corresponding Rust/C design.
+   - **Aristotle** is invoked to synthesize full Lean 4 proof terms for each theorem.
+   - **Local machine verification is the only trust root:** every proof returned by Aristotle is checked locally by `lake build` with `#print axioms` asserting **zero `sorry` and zero custom axioms** (only Lean's standard kernel axioms). A proof is never trusted until the local Lean 4 kernel accepts it.
+3. **Bridging Lean 4 to the Rust implementation (two complementary mechanisms):**
+   - **Direct extraction (Charon → Aeneas → Lean 4)** for pure-Rust, `unsafe`-free core modules (specifically the `Value`/`SmallValue` bit-twiddling module, `.ibc` bytecode verifier, and shape/IC state-machine logic), following the Charon/Aeneas extraction pattern already used in Exact3's `semantics/vm-extract/`.
+   - **Executable differential checking** for the `unsafe` C `musttail` kernel and generational GC (comparing `lake`-compiled Lean 4 semantics against the Rust `match` oracle and C `musttail` kernel on randomized + corpus test programs, alongside `IBEX_GC_STRESS=1` and Miri).
+4. **Loop budget discipline (`rules/RULES.md`):**
+   - Formal proof verification (`lake build` + Aristotle proof runs) runs **asynchronously** — never as a sixth blocking check and never slowing down the 60-second local edit-verify gate.
+   - Recorded proof verdicts and theorem checklists are tracked beside the code so regressions are caught per commit without blocking inner-loop speed.
+
+## 3. Phasing
+
+- **Phase 1 (alongside core VM & compiler):**
+  - Initialize `formal/` (`lean-toolchain` pinned to `leanprover/lean4:v4.34.1`, matching this machine).
+  - Formalize and prove **Target 1 (`Value` / `SmallValue` encoding)**, **Target 2 (`.ibc` verifier soundness)**, and **Target 4 (`HostCap` unforgeability & `immutable_prototype` soundness)** with Lean 4 + Aristotle.
+- **Phase 2 (alongside compiler/seam/core JS):**
+  - Formalize and prove **Target 3 (GC & write-barrier completeness)** and **Target 5 (Shape/PIC equivalence)**.
+  - Wire **Target 6 (executable Lean 4 core ISA differential checker)** against the Rust oracle and C `musttail` kernel.
+- **Phase 3 (hardening):**
+  - Add Charon/Aeneas extraction checks for the pure-Rust verifier and value-encoding crates where toolchain support is clean, and verify snapshot encode/decode round-trip invariants.
+
+## 4. Non-goals
+
+- Do not block Phase 1/2 speed milestones on proving properties of full ECMAScript built-ins (`Intl`, `Date`, `RegExp`, etc.) — Test262 and Hermes/Bun/V8 differential testing govern those.
+- Do not constrain the hot `musttail` / SIMD runtime paths to be pure-extractable Rust; keep the extractable/provable boundary clean so proofs *justify* the fast paths rather than handicapping them.
