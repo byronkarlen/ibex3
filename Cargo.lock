@@ -200,6 +200,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5286b48a73829e3541cd9f533359c01150f7879e2716796eda0631ad5fe7e668"
 
 [[package]]
+name = "ibex-aot"
+version = "0.1.0"
+dependencies = [
+ "ibex-bc",
+ "ibex-compile",
+ "ibex-value",
+ "ibex-vm",
+]
+
+[[package]]
+name = "ibex-aot-rt"
+version = "0.1.0"
+dependencies = [
+ "ibex-vm",
+]
+
+[[package]]
 name = "ibex-bc"
 version = "0.1.0"
 dependencies = [
@@ -237,6 +254,7 @@ dependencies = [
 name = "ibex-compiler-cli"
 version = "0.1.0"
 dependencies = [
+ "ibex-aot",
  "ibex-bc",
  "ibex-compile",
 ]

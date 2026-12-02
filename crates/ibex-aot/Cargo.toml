@@ -1,0 +1,13 @@
+[package]
+name = "ibex-aot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ibex-bc = { path = "../ibex-bc" }
+
+[dev-dependencies]
+ibex-compile = { path = "../ibex-compile" }
+ibex-vm = { path = "../ibex-vm" }
+ibex-value = { path = "../ibex-value" }

@@ -1068,3 +1068,75 @@ pub unsafe extern "C" fn ibex_slow_throw(state: *mut VmState, exc_raw: u64) -> *
         fp = unsafe { fp.sub(1) };
     }
 }
+
+/// Single-frame exception handler lookup for AOT-compiled frames.
+/// Returns the matching `handler_pc` and writes `exc_reg` into `out_exc_reg`, or `u32::MAX`
+/// if no handler in `fn_id` covers `bc_pc`. Never allocates or triggers GC.
+///
+/// @ref LLP 0004#settled-decisions-post-blind-panel — single-frame AOT exception lookup
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_find_handler_in_frame(
+    state: *mut VmState,
+    fn_id: u32,
+    bc_pc: u32,
+    out_exc_reg: *mut u32,
+) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    if let Some(h) = vm.lookup_exception_handler(fn_id, bc_pc) {
+        if !out_exc_reg.is_null() {
+            unsafe { *out_exc_reg = h.exc_reg as u32 };
+        }
+        vm.state.status = DISPATCH_OK;
+        return h.handler_pc;
+    }
+    u32::MAX
+}
+
+/// Allocate and install a `RangeError` for native AOT / call-stack overflow.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_stack_overflow(state: *mut VmState) -> i32 {
+    let vm = unsafe { vm_from_state(state) };
+    let err = vm.make_range_error("Maximum call stack size exceeded");
+    set_throw(vm, err);
+    DISPATCH_THROW
+}
+
+/// Invoke an interpreted `.ibc` callee from an AOT-compiled caller, establishing an
+/// `entry_fp = nxt` boundary so `L_ret` and `ibex_slow_throw` stop cleanly at the AOT caller.
+///
+/// @ref LLP 0004#settled-decisions-post-blind-panel — AOT-to-interpreter entry_fp boundary
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_dispatch_interpreted(
+    state: *mut VmState,
+    nxt: *mut crate::abi::CallFrame,
+    fn_id: u32,
+    out_ret: *mut u64,
+) -> i32 {
+    let vm = unsafe { vm_from_state(state) };
+    let code_ptr = match vm.ensure_verified(fn_id) {
+        Ok(p) => p,
+        Err(_) => {
+            vm.state.status = DISPATCH_VERIFY_ERR;
+            return DISPATCH_VERIFY_ERR;
+        }
+    };
+    let ics_ptr = unsafe { (*vm.state.funcs.add(fn_id as usize)).ics };
+    let regs_ptr = unsafe { (*nxt).regs };
+    let budget = vm.state.fuel_budget_left;
+    let prev_entry_fp = vm.state.entry_fp;
+    vm.state.entry_fp = nxt;
+    vm.state.fp = nxt;
+    vm.state.status = DISPATCH_OK;
+    let cage_ptr = vm.state.cage_base;
+    let status = unsafe {
+        crate::vm::ibex_dispatch_enter(state, code_ptr, regs_ptr, cage_ptr, ics_ptr, budget)
+    };
+    // Always restore `entry_fp`: on DISPATCH_OK/THROW/OOM the AOT caller resumes; on
+    // DISPATCH_BUDGET, `resume_with_fuel` needs the original outer `entry_fp` so OSR
+    // returns seamlessly through the spilled AOT caller frames!
+    vm.state.entry_fp = prev_entry_fp;
+    if status == DISPATCH_OK && !out_ret.is_null() {
+        unsafe { *out_ret = vm.state.return_val.raw() };
+    }
+    status
+}

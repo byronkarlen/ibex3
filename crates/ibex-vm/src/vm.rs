@@ -545,7 +545,7 @@ impl Vm {
             by_val_put: by_val_put.as_mut_ptr(),
             arr_tmpls: core::ptr::null_mut(),
             num_arr_tmpls: 0,
-            pad2: 0,
+            aot_depth: 0,
         });
 
         let atoms = AtomTable {
@@ -940,6 +940,7 @@ impl Vm {
                 code: core::ptr::null(), // verified lazily on first call!
                 ics: ics_ptr,
                 consts: consts_ptr,
+                aot_fn: None,
                 num_regs: meta.num_regs,
                 num_params: meta.num_params,
                 num_upvalues: meta.num_upvalues,
@@ -1242,10 +1243,10 @@ impl Vm {
         args: &[Value],
         allow_pause: bool,
     ) -> Result<RunOutcome, VmError> {
-        let (num_regs, ics_ptr) = {
+        let (num_regs, ics_ptr, aot_fn) = {
             let m = self.module.as_ref().unwrap();
             let fm = &m.funcs[fn_id as usize];
-            (fm.num_regs as usize, fm.ics)
+            (fm.num_regs as usize, fm.ics, fm.aot_fn)
         };
 
         // Sync fp -> active_frames first so re-entrant native calls from depth >= 2
@@ -1325,8 +1326,24 @@ impl Vm {
 
         let state_ptr: *mut VmState = &mut *self.state;
         let cage_ptr = self.state.cage_base;
-        let status = unsafe {
-            ibex_dispatch_enter(state_ptr, code_ptr, regs_ptr, cage_ptr, ics_ptr, budget)
+        let status = if let Some(aot) = aot_fn {
+            if self.state.aot_depth >= crate::abi::AOT_MAX_DEPTH {
+                let err = self.make_range_error("Maximum call stack size exceeded");
+                self.state.exception = err;
+                self.state.status = DISPATCH_THROW;
+                DISPATCH_THROW
+            } else {
+                self.state.aot_depth += 1;
+                let mut ret_raw = Value::UNDEFINED.raw();
+                let st = unsafe { aot(state_ptr, frame_ptr, &mut ret_raw) };
+                self.state.aot_depth -= 1;
+                if st == DISPATCH_OK {
+                    self.state.return_val = Value(ret_raw);
+                }
+                st
+            }
+        } else {
+            unsafe { ibex_dispatch_enter(state_ptr, code_ptr, regs_ptr, cage_ptr, ics_ptr, budget) }
         };
         self.settle_fuel_slice();
         self.sync_heap_from_state();

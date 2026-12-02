@@ -4,12 +4,15 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use ibex_compile::{CompileOptions, compile_file};
 
-const USAGE: &str = "Usage: ibex3c <input.js|mjs|ts|tsx> -o <output.ibc> [--disasm] [--typescript]";
+const USAGE: &str = "Usage: ibex3c <input.js|mjs|ts|tsx> -o <output.ibc|bin> [--aot] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript]";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Arguments {
     input: PathBuf,
-    output: PathBuf,
+    output: Option<PathBuf>,
+    emit_c: Option<PathBuf>,
+    aot: bool,
+    ubsan: bool,
     disasm: bool,
     typescript: bool,
 }
@@ -18,6 +21,9 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     let mut args = args.into_iter();
     let mut input = None;
     let mut output = None;
+    let mut emit_c = None;
+    let mut aot = false;
+    let mut ubsan = false;
     let mut disasm = false;
     let mut typescript = false;
     while let Some(argument) = args.next() {
@@ -31,6 +37,16 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                     args.next().ok_or("-o requires an output path")?,
                 ));
             }
+            Some("--emit-c") => {
+                if emit_c.is_some() {
+                    return Err("--emit-c specified twice".into());
+                }
+                emit_c = Some(PathBuf::from(
+                    args.next().ok_or("--emit-c requires an output path")?,
+                ));
+            }
+            Some("--aot") => aot = true,
+            Some("--ubsan") => ubsan = true,
             Some("--disasm") => disasm = true,
             Some("--typescript") => typescript = true,
             Some(flag) if flag.starts_with('-') => return Err(format!("unknown option {flag}")),
@@ -42,9 +58,19 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
             }
         }
     }
+    let input = input.ok_or("missing input file")?;
+    if aot && output.is_none() {
+        return Err("--aot requires -o <output_bin>".into());
+    }
+    if output.is_none() && emit_c.is_none() {
+        return Err("missing -o <output.ibc>".into());
+    }
     Ok(Some(Arguments {
-        input: input.ok_or("missing input file")?,
-        output: output.ok_or("missing -o <output.ibc>")?,
+        input,
+        output,
+        emit_c,
+        aot,
+        ubsan,
         disasm,
         typescript,
     }))
@@ -57,7 +83,23 @@ fn run(args: Arguments) -> Result<(), String> {
     };
     let bytes = compile_file(&args.input, &options).map_err(|e| e.to_string())?;
     let module = ibex_bc::verify_module_header(&bytes).map_err(|e| e.to_string())?;
-    std::fs::write(&args.output, &bytes).map_err(|e| format!("{}: {e}", args.output.display()))?;
+    if args.aot {
+        let out_bin = args.output.as_ref().ok_or("--aot requires -o <output_bin>")?;
+        let aot_opts = ibex_aot::CompileAotOptions {
+            emit_c_path: args.emit_c.clone(),
+            ubsan: args.ubsan,
+            ..ibex_aot::CompileAotOptions::default()
+        };
+        ibex_aot::compile_aot_binary(&bytes, out_bin, &aot_opts)?;
+    } else {
+        if let Some(ref out_ibc) = args.output {
+            std::fs::write(out_ibc, &bytes).map_err(|e| format!("{}: {e}", out_ibc.display()))?;
+        }
+        if let Some(ref c_path) = args.emit_c {
+            let c_src = ibex_aot::emit_c_module(&bytes)?;
+            std::fs::write(c_path, c_src).map_err(|e| format!("{}: {e}", c_path.display()))?;
+        }
+    }
     if args.disasm {
         print!("{}", ibex_bc::disassemble_module(&module));
     }
@@ -98,8 +140,23 @@ mod tests {
             parse(&["file name.ts", "--disasm", "-o", "file.ibc"]).unwrap(),
             Some(Arguments {
                 input: "file name.ts".into(),
-                output: "file.ibc".into(),
+                output: Some("file.ibc".into()),
+                emit_c: None,
+                aot: false,
+                ubsan: false,
                 disasm: true,
+                typescript: false,
+            })
+        );
+        assert_eq!(
+            parse(&["--aot", "app.js", "-o", "app", "--emit-c", "app.c"]).unwrap(),
+            Some(Arguments {
+                input: "app.js".into(),
+                output: Some("app".into()),
+                emit_c: Some("app.c".into()),
+                aot: true,
+                ubsan: false,
+                disasm: false,
                 typescript: false,
             })
         );
@@ -140,7 +197,10 @@ mod tests {
         .unwrap();
         let config = || Arguments {
             input: input.clone(),
-            output: output.clone(),
+            output: Some(output.clone()),
+            emit_c: None,
+            aot: false,
+            ubsan: false,
             disasm: false,
             typescript: false,
         };
@@ -179,7 +239,10 @@ mod tests {
         .unwrap();
         let config = || Arguments {
             input: input.clone(),
-            output: output.clone(),
+            output: Some(output.clone()),
+            emit_c: None,
+            aot: false,
+            ubsan: false,
             disasm: false,
             typescript: false,
         };

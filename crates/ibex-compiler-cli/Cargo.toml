@@ -9,5 +9,6 @@ name = "ibex3c"
 path = "src/main.rs"
 
 [dependencies]
+ibex-aot = { path = "../ibex-aot" }
 ibex-bc = { path = "../ibex-bc" }
 ibex-compile = { path = "../ibex-compile" }

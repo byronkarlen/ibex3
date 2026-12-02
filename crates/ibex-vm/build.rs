@@ -10,6 +10,7 @@ fn main() {
     let mut build = cc::Build::new();
     build.file("src/dispatch.c");
     build.flag_if_supported("-O3");
+    build.flag_if_supported("-ffp-contract=off");
     build.flag_if_supported("-Wall");
     build.flag_if_supported("-Wextra");
     build.flag_if_supported("-Wno-unused-parameter");

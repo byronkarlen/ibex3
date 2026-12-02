@@ -1,7 +1,7 @@
 # LLP 0004: Ahead-of-Time (AOT) Native Compilation for ibex3
 
 **Type:** RFC
-**Status:** Draft
+**Status:** Active
 **Systems:** Compiler, VM, Bytecode, Heap, CapSec, AOT
 **Author:** Charlie Cheever
 **Date:** 2026-12-02
@@ -101,3 +101,11 @@ All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on t
 4. **Deterministic Resumable Fuel & OSR Exit:** On `DISPATCH_BUDGET`, the pausing AOT frame spills all regs to `fp->regs`, sets `vm->fp = fp`, `vm->cur_ip = &fm->code[resume_bc_pc]`, `vm->paused_regs = fp->regs`, `vm->paused_ics = fm->ics`, `vm->fuel_budget_left = 0`, and returns `DISPATCH_BUDGET`. Outer AOT callers preserve `vm->fp`/`cur_ip`/`paused_*` untouched as `DISPATCH_BUDGET` unwinds, and because every caller populated `nxt->saved_ip` (post-call bytecode PC), `saved_regs`, `saved_ics`, and `dst_reg`, `resume_with_fuel()` seamlessly resumes the full stack in `dispatch.c`.
 5. **Sound Specializations (Fork 4):** Never treat opcode names (`AddN`, etc.) as unconditional type proofs—guard `< FIRST_TAG_BITS` or prove via reaching definitions. Always canonicalize NaN via `f64_to_u64`, preserve `-0.0`, avoid signed `int32_t` overflow UB, check `Uint8Array` / `PackedDouble` bounds and aliasing across safepoint-free loop bodies, and chunk counted numeric loops by `min(trip, budget)` so Clang auto-vectorizes while charging exact 1-unit-per-backedge fuel.
 6. **Interpreter Prerequisite Fixes:** Guard `(int32_t)` range in `pack_sv` (`dispatch_abi.h`) and `L_get_by_val`/`L_put_by_val` (`dispatch.c`), and ensure slow `ibex_slow_to_number` paths in `dispatch.c` call `PREP_SLOW()` + `CHECK_SLOW_STATUS()`.
+
+## Implementation Status (2026-12-02)
+
+Implemented in `crates/ibex-aot`, `crates/ibex-aot-rt`, `crates/ibex-vm/src/aot_rt.rs`, and `ibex3c --aot` / `--emit-c` / `--ubsan`:
+
+- **Coverage:** Full GNU C11 transpilation for all `.ibc` opcodes (including `NewClosure1`, `Call0..Call3`, `CallProp0`), fuel-chunked vectorizable `Uint8Array` and unboxed numeric loops, flat 4-entry `Pic4` and bump-pointer fast paths, `entry_fp` mixed-mode interpreter interop, single-frame `ibex_slow_find_handler_in_frame`, `aot_depth >= 256` stack guard, and exact OSR-to-interpreter `DISPATCH_BUDGET` pause/resume.
+- **Verification:** `IBEX3_AOT=1` **39/39** differential conformance vs Node, `IBEX3_AOT=1 IBEX3_AOT_UBSAN=1` **39/39** pass with zero C UB, 6/6 integration tests (`aot_integration.rs`) including `--step-fuel 300` OSR parity across mixed AOT/interpreted stacks and `IBEX_GC_STRESS=1`.
+- **Performance (local x86-64):** `j7-u8-16m` **11.25 ms** (**8.66×** faster than `ibex3` interpreter, **1.77×** faster than Node V8), `m-loop` **0.80 ms** (**5.51×**), `m-call0` **3.21 ms** (**3.58×**), `m-call3` **4.36 ms** (**2.97×**), `j5-gen` **0.66 ms** (**2.36×**), `j1-4shape` **1.30 ms** (**1.39×**); standalone stripped binaries **925–1,077 KiB**.

@@ -78,6 +78,14 @@
 #define DISPATCH_BUDGET     3
 #define DISPATCH_VERIFY_ERR 4
 
+/* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
+#define IBEX_AOT_ABI_VERSION 1u
+#define IBEX_AOT_MAX_DEPTH   256u
+
+typedef struct VmState VmState;
+typedef struct CallFrame CallFrame;
+typedef int32_t (*IbexAotFn)(VmState *vm, CallFrame *fp, uint64_t *out_ret);
+
 typedef struct {
     uint32_t shape_id;
     uint32_t aux_u32;
@@ -100,6 +108,7 @@ typedef struct {
     const uint8_t *code;
     Pic4 *ics;
     const double *consts;
+    IbexAotFn aot_fn;
     uint16_t num_regs;
     uint16_t num_params;
     uint16_t num_upvalues;
@@ -123,7 +132,7 @@ typedef struct {
     uint32_t ready;
 } ArrTmplEntry;
 
-typedef struct {
+struct CallFrame {
     const uint8_t *saved_ip;
     uint64_t *saved_regs;
     Pic4 *saved_ics;
@@ -134,9 +143,9 @@ typedef struct {
     uint16_t num_regs;
     uint8_t dst_reg;
     uint8_t is_construct;
-} CallFrame;
+};
 
-typedef struct {
+struct VmState {
     void *vm_ptr;
     uint8_t *cage_base;
     uint32_t nursery_ptr;
@@ -181,17 +190,19 @@ typedef struct {
     ByValEntry *by_val_put;
     ArrTmplEntry *arr_tmpls;
     uint32_t num_arr_tmpls;
-    uint32_t pad2;
-} VmState;
+    uint32_t aot_depth;
+};
 
 _Static_assert(sizeof(PicEntry) == 16, "PicEntry size mismatch");
 _Static_assert(sizeof(Pic4) == 64, "Pic4 size mismatch");
 _Static_assert(sizeof(ByValEntry) == 16, "ByValEntry size mismatch");
 #if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(FuncExecMeta) == 32, "FuncExecMeta size mismatch");
+_Static_assert(sizeof(FuncExecMeta) == 40, "FuncExecMeta size mismatch");
+_Static_assert(offsetof(FuncExecMeta, aot_fn) == 24, "FuncExecMeta aot_fn offset mismatch");
 _Static_assert(sizeof(ObjTmplEntry) == 24, "ObjTmplEntry size mismatch");
 _Static_assert(sizeof(ArrTmplEntry) == 24, "ArrTmplEntry size mismatch");
 _Static_assert(sizeof(CallFrame) == 56, "CallFrame size mismatch");
+_Static_assert(offsetof(VmState, aot_depth) == 292, "VmState aot_depth offset mismatch");
 #endif
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -240,6 +251,17 @@ extern uint64_t ibex_slow_call_native(VmState *vm, uint64_t callee, uint64_t thi
 extern uint64_t ibex_slow_construct(VmState *vm, uint64_t callee, const uint64_t *args, uint32_t argc) IBEX_COLD;
 extern uint64_t ibex_slow_call_builtin(VmState *vm, uint32_t builtin_id, const uint64_t *args, uint32_t argc) IBEX_COLD;
 extern const uint8_t *ibex_slow_throw(VmState *vm, uint64_t exc) IBEX_COLD;
+extern uint32_t ibex_slow_find_handler_in_frame(VmState *vm, uint32_t fn_id, uint32_t bc_pc, uint32_t *out_exc_reg) IBEX_COLD;
+extern int32_t ibex_slow_stack_overflow(VmState *vm) IBEX_COLD;
+extern int32_t ibex_aot_dispatch_interpreted(VmState *vm, CallFrame *nxt, uint32_t fn_id, uint64_t *out_ret) IBEX_COLD;
+extern int32_t ibex_aot_main(
+    const uint8_t *ibc_ptr,
+    size_t ibc_len,
+    uint64_t expected_hash,
+    uint32_t abi_version,
+    const IbexAotFn *fns_ptr,
+    size_t num_fns
+);
 
 IBEX_ALWAYS_INLINE uint16_t rd_u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 IBEX_ALWAYS_INLINE int16_t rd_i16(const uint8_t *p) { int16_t v; memcpy(&v, p, 2); return v; }
@@ -298,11 +320,12 @@ IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
 IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
     if (v < FIRST_TAG_BITS) {
         double d = u64_to_f64(v);
-        int32_t i = (int32_t)d;
-        if (__builtin_expect((double)i == d && !(i == 0 && (v >> 63)) &&
-                             i >= -(1 << 28) && i <= ((1 << 28) - 1), 1)) {
-            *out_sv = (((uint32_t)i) << 3) | STAG_SMI;
-            return 1;
+        if (__builtin_expect(d >= -268435456.0 && d <= 268435455.0, 1)) {
+            int32_t i = (int32_t)d;
+            if (__builtin_expect((double)i == d && !(i == 0 && (v >> 63)), 1)) {
+                *out_sv = (((uint32_t)i) << 3) | STAG_SMI;
+                return 1;
+            }
         }
         return 0;
     }
@@ -323,22 +346,66 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
     return 1;
 }
 
-IBEX_ALWAYS_INLINE uint32_t pack_sv(VmState *vm, CallFrame *fp, uint8_t **cage_io, uint64_t v) {
-    uint32_t sv;
-    if (__builtin_expect(pack_sv_noalloc(v, &sv), 1)) return sv;
+IBEX_ALWAYS_INLINE int try_pack_sv_fast(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv) {
+    if (__builtin_expect(pack_sv_noalloc(v, out_sv), 1)) return 1;
     if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 16u <= vm->nursery_end, 1)) {
         uint32_t off = vm->nursery_ptr;
         vm->nursery_ptr = off + 16u;
-        uint8_t *p = (*cage_io) + off;
+        uint8_t *p = cage + off;
         uint64_t hdr64 = (uint64_t)CELL_BOXED_DOUBLE;
         memcpy(p, &hdr64, 8);
         memcpy(p + 8, &v, 8);
-        return off | STAG_BOXED_DOUBLE;
+        *out_sv = off | STAG_BOXED_DOUBLE;
+        return 1;
+    }
+    return 0;
+}
+
+IBEX_ALWAYS_INLINE uint32_t pack_sv(VmState *vm, CallFrame *fp, uint8_t **cage_io, uint64_t v) {
+    uint32_t sv;
+    if (__builtin_expect(try_pack_sv_fast(vm, *cage_io, v, &sv), 1)) {
+        return sv;
     }
     vm->fp = fp;
     sv = ibex_slow_box_double(vm, u64_to_f64(v));
     *cage_io = vm->cage_base;
     return sv;
+}
+
+IBEX_ALWAYS_INLINE int32_t ibex_dispatch_call_aot(
+    VmState *vm,
+    CallFrame *caller_fp,
+    CallFrame *nxt,
+    const uint8_t *code,
+    IbexAotFn aot_fn,
+    uint32_t *budget_io,
+    uint64_t *out_ret
+) {
+    if (__builtin_expect(--(*budget_io) == 0u, 0)) {
+        vm->fp = nxt;
+        *budget_io = ibex_slow_budget(vm);
+        if (__builtin_expect(*budget_io == 0u, 0)) {
+            vm->cur_ip = code;
+            vm->paused_regs = nxt->regs;
+            vm->paused_ics = vm->funcs[nxt->fn_id].ics;
+            vm->fuel_budget_left = 0u;
+            return vm->status;
+        }
+    }
+    if (__builtin_expect(vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {
+        vm->fp = caller_fp;
+        vm->fuel_budget_left = *budget_io;
+        ibex_slow_stack_overflow(vm);
+        return DISPATCH_THROW;
+    }
+    vm->fp = nxt;
+    vm->fuel_budget_left = *budget_io;
+    vm->aot_depth++;
+    int32_t st = aot_fn(vm, nxt, out_ret);
+    vm->aot_depth--;
+    if (__builtin_expect(st == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;
+    *budget_io = vm->fuel_budget_left;
+    return st;
 }
 
 IBEX_ALWAYS_INLINE void check_write_barrier(VmState *vm, uint8_t *cage, uint32_t container_off, uint32_t sv) {

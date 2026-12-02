@@ -6,6 +6,7 @@
 //! @ref LLP 0001#3-core-vm-architecture — ibex3 VM runtime
 
 pub mod abi;
+pub mod aot_rt;
 pub mod bigint;
 pub mod builtin_ids;
 pub mod builtins;

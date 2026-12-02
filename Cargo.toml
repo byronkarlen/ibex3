@@ -5,6 +5,8 @@ members = [
     "crates/ibex-bc",
     "crates/ibex-heap",
     "crates/ibex-vm",
+    "crates/ibex-aot",
+    "crates/ibex-aot-rt",
     "crates/ibex-compile",
     "crates/ibex-seam",
     "crates/ibex-cli",

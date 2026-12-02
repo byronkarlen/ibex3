@@ -54,7 +54,18 @@ pub struct ByValEntry {
     pub new_shape_id: u32,
 }
 
-/// Compact runtime descriptor for one compiled `.ibc` function (32 bytes).
+/// Native AOT function signature compiled by `ibex-aot` and invoked via `FuncExecMeta::aot_fn`.
+///
+/// @ref LLP 0004#settled-decisions-post-blind-panel — IbexAotFn calling convention
+pub type IbexAotFn = unsafe extern "C" fn(*mut VmState, *mut CallFrame, *mut u64) -> i32;
+
+/// Current AOT ABI version verified at module registration time.
+pub const IBEX_AOT_ABI_VERSION: u32 = 1;
+
+/// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
+pub const AOT_MAX_DEPTH: u32 = 256;
+
+/// Compact runtime descriptor for one compiled `.ibc` function (40 bytes on 64-bit).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct FuncExecMeta {
@@ -64,6 +75,8 @@ pub struct FuncExecMeta {
     pub ics: *mut Pic4,
     /// Pointer to this function's f64 constant pool (module-wide).
     pub consts: *const f64,
+    /// Optional ahead-of-time compiled native entry point (`None` = interpreted `.ibc`).
+    pub aot_fn: Option<IbexAotFn>,
     pub num_regs: u16,
     pub num_params: u16,
     pub num_upvalues: u16,
@@ -76,6 +89,7 @@ impl Default for FuncExecMeta {
             code: core::ptr::null(),
             ics: core::ptr::null_mut(),
             consts: core::ptr::null(),
+            aot_fn: None,
             num_regs: 0,
             num_params: 0,
             num_upvalues: 0,
@@ -269,7 +283,8 @@ pub struct VmState {
     /// Pre-materialized numeric array literal templates for inline `NewArrayWithBuffer`.
     pub arr_tmpls: *mut ArrTmplEntry,
     pub num_arr_tmpls: u32,
-    pub pad2: u32,
+    /// Current native AOT recursion depth (guarded at `AOT_MAX_DEPTH = 256` -> `RangeError`).
+    pub aot_depth: u32,
 }
 
 const _: () = {
@@ -278,9 +293,11 @@ const _: () = {
     assert!(core::mem::size_of::<ByValEntry>() == 16);
     #[cfg(target_pointer_width = "64")]
     {
-        assert!(core::mem::size_of::<FuncExecMeta>() == 32);
+        assert!(core::mem::size_of::<FuncExecMeta>() == 40);
+        assert!(core::mem::offset_of!(FuncExecMeta, aot_fn) == 24);
         assert!(core::mem::size_of::<ObjTmplEntry>() == 24);
         assert!(core::mem::size_of::<ArrTmplEntry>() == 24);
         assert!(core::mem::size_of::<CallFrame>() == 56);
+        assert!(core::mem::offset_of!(VmState, aot_depth) == 292);
     }
 };
