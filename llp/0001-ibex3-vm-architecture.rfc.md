@@ -13,7 +13,7 @@ This RFC specifies the proposed architecture for **ibex3**, Exact3's JavaScript 
 
 Core design choices:
 
-1. **No JIT; AOT bytecode + assembly-tuned register interpreter.** Compact variable-width wire bytecode (mmap-able, OTA-shippable, verified at load) executed by a tail-call / assembly-threaded interpreter on `arm64` and `x86-64` (with a portable Rust dispatch fallback).
+1. **Interpreter-first (no JIT now, zero-cost JIT seam); AOT bytecode + assembly-tuned register interpreter.** Compact variable-width wire bytecode (mmap-able, OTA-shippable, verified at load) executed by a tail-call / assembly-threaded interpreter on `arm64` and `x86-64` (with a portable Rust dispatch fallback), keeping frame layout, IC side tables, and C-ABI slow paths clean so an optional baseline JIT or native AOT tier fits later at zero cost today.
 2. **64-bit NaN-boxed register values + 32-bit compressed heap pointers in a contiguous 4 GiB cage.** Eliminates hot-path handle-table indirection while keeping the heap relocatable, snapshotable, and hard-capped in bytes.
 3. **Generational bump-allocated GC** (copying nursery + mark-sweep/compact old gen, inspired by Hermes Hades/GenGC) with a single-instruction address-range write barrier so short-lived JS allocations die cheaply without bloating RSS.
 4. **Hidden classes + polymorphic inline caches (2–4 entries) + immutable ROM built-in prototypes.** Directly beats Hermes's monomorphic property cache on polymorphic code while giving faster boot and the frozen-intrinsics half of capability security for zero runtime cost.
@@ -129,6 +129,11 @@ Why uniform `f64` in registers (no separate `Int32` tag in Phase 1):
     - Specialized numeric ops (`AddN`, `SubN`, `MulN`, `DivN`) and fused compare-and-branch (`JLess`, `JLessN`, `JStrictEq`, `JNotStrictEq`, `IncAndJLess`).
     - Specialized short calls (`Call0`–`Call4`), `GetById` / `PutById` with inline 8-bit IC slot index, `NewObjectWithBuffer` / `NewArrayWithBuffer`, `GetEnv` / `PutEnv` for flat closure captures.
   - **Interruption / fuel:** Back-edge and call-site check on a single decremented counter/flag register (`if unlikely(--budget == 0) { check_interrupt(); }`), giving exact bounded execution and optional deterministic fuel metering with ~1 cycle overhead on loops (never checked on every straight-line instruction).
+  - **Zero-cost door open for a future JIT (or native AOT tier):** We do not build a JIT now, reserve no W^X memory, and add no deopt/OSR machinery. However, four choices we already make for the assembly interpreter happen to be the exact seams JSC (LLInt → Baseline) and V8 (Ignition → Sparkplug) use to tier up cleanly later:
+    1. A uniform, fixed-layout `CallFrame` header + register window so interpreted and future compiled functions can share the same stack seamlessly.
+    2. Immutable `.ibc` bytecode separated from mutable per-function IC side tables (`IcSlot`), plus a callable entry slot on `FunctionCode` (defaulting to the interpreter trampoline).
+    3. Clean 3-address register opcodes with no hidden cross-instruction interpreter state (making a template/baseline JIT straightforward if ever wanted).
+    4. Slow-path helpers (`rt_get_by_id_slow`, `rt_put_by_id_slow`, `rt_add_slow`, etc.) behind a clean C-ABI boundary shared by assembly dispatch and any future code generator.
 
 ### 3.5 TypeScript frontend and AOT compiler (`ibex-compile`)
 

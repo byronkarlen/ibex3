@@ -10,8 +10,10 @@ without JSON serialization. Everything not required by that does not exist.
 
 ## Not building
 
-- **A JIT compiler.** iOS forbids writable-executable memory, mobile apps care more about
+- **A JIT compiler (for now).** iOS forbids writable-executable memory, mobile apps care more about
   startup and binary size than JIT warmup, and hot compute belongs in AOT compilation or Rust.
+  Keep the VM's frame, IC, and slow-path seams clean so a future JIT isn't foreclosed, but do
+  not build one or spend runtime/size budget on it.
 - **Exact2 or legacy Ibex compatibility.** Clean break for Exact3 (`expo/exact3`) only; no
   Hermes/JSI shims or legacy Ibex runtime APIs.
 - **A standalone Node or Bun CLI replacement.** ibex3 is an embeddable VM for Exact3, not a
