@@ -69,9 +69,29 @@ pub fn disassemble_module(module: &ModuleView<'_>) -> String {
                             let sid = rd_u32(ins, 2);
                             let _ = write!(out, " r{}, s#{sid}", ins[1]);
                         }
-                        Opcode::GetById | Opcode::PutById => {
+                        Opcode::GetById | Opcode::PutById | Opcode::CallProp0 => {
                             let atom = rd_u16(ins, 3);
                             let _ = write!(out, " r{}, r{}, a#{atom}, ic#{}", ins[1], ins[2], ins[5]);
+                        }
+                        Opcode::NewClosure1 => {
+                            let fn_id = rd_u16(ins, 2);
+                            let _ = write!(out, " r{}, fn#{fn_id}, r{}", ins[1], ins[4]);
+                        }
+                        Opcode::Call0 => {
+                            let _ = write!(out, " r{}, r{}", ins[1], ins[2]);
+                        }
+                        Opcode::Call1 => {
+                            let _ = write!(out, " r{}, r{}, r{}", ins[1], ins[2], ins[3]);
+                        }
+                        Opcode::Call2 => {
+                            let _ = write!(out, " r{}, r{}, r{}, r{}", ins[1], ins[2], ins[3], ins[4]);
+                        }
+                        Opcode::Call3 => {
+                            let _ = write!(
+                                out,
+                                " r{}, r{}, r{}, r{}, r{}",
+                                ins[1], ins[2], ins[3], ins[4], ins[5]
+                            );
                         }
                         Opcode::Call | Opcode::Construct => {
                             let _ = write!(out, " r{}, base=r{}, argc={}", ins[1], ins[2], ins[3]);

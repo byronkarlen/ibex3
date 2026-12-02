@@ -193,7 +193,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             Unit::EmptyConstructor(_) => {}
         }
         self.emit(Opcode::RetUndef, &[]);
-        let (code, handlers) = self.ir.finish(self.local_top, &mut self.max_regs)?;
+        let (code, handlers) = self.ir.finish(self.local_top, self.num_params, &mut self.max_regs)?;
         Ok(FuncBuild {
             name_str: self.module.intern_string(unit.name()),
             num_regs: self.max_regs.max(1),
@@ -255,7 +255,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         })
     }
 
-    fn ic(&mut self) -> u8 {
+    pub fn ic(&mut self) -> u8 {
         let slot = self.num_ics.min(255) as u8;
         self.num_ics = (self.num_ics + 1).min(256);
         slot
@@ -477,21 +477,35 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.release(mark);
         }
         let captures = self.analysis.upvalues[id as usize].clone();
-        let count = captures.len() + usize::from(self.analysis.facts.arrow_this[id as usize]);
+        let arrow_this = self.analysis.facts.arrow_this[id as usize];
+        let count = captures.len() + usize::from(arrow_this);
         let [a, b] = id.to_le_bytes();
-        self.emit(Opcode::NewClosure, &[dst, a, b, count as u8]);
-        for (index, symbol) in captures.iter().enumerate() {
-            self.emit(
-                Opcode::SetClosureUpval,
-                &[dst, index as u8, self.cell(*symbol)?],
-            );
-        }
-        if self.analysis.facts.arrow_this[id as usize] {
-            let mark = self.mark();
-            let this = self.alloc()?;
-            self.load_this(this);
-            self.emit(Opcode::SetClosureUpval, &[dst, captures.len() as u8, this]);
-            self.release(mark);
+        if count == 1 {
+            if captures.len() == 1 {
+                let uv0 = self.cell(captures[0])?;
+                self.emit(Opcode::NewClosure1, &[dst, a, b, uv0]);
+            } else {
+                let mark = self.mark();
+                let this = self.alloc()?;
+                self.load_this(this);
+                self.emit(Opcode::NewClosure1, &[dst, a, b, this]);
+                self.release(mark);
+            }
+        } else {
+            self.emit(Opcode::NewClosure, &[dst, a, b, count as u8]);
+            for (index, symbol) in captures.iter().enumerate() {
+                self.emit(
+                    Opcode::SetClosureUpval,
+                    &[dst, index as u8, self.cell(*symbol)?],
+                );
+            }
+            if arrow_this {
+                let mark = self.mark();
+                let this = self.alloc()?;
+                self.load_this(this);
+                self.emit(Opcode::SetClosureUpval, &[dst, captures.len() as u8, this]);
+                self.release(mark);
+            }
         }
         if let Some(symbol) = self_binding {
             self.emit(Opcode::StoreCell, &[self.cell(symbol)?, dst]);
@@ -506,6 +520,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         receiver: Option<u8>,
         args: &[u8],
     ) -> Result<()> {
+        if receiver.is_none() && args.len() <= 3 {
+            match args.len() {
+                0 => self.emit(Opcode::Call0, &[dst, callee]),
+                1 => self.emit(Opcode::Call1, &[dst, callee, args[0]]),
+                2 => self.emit(Opcode::Call2, &[dst, callee, args[0], args[1]]),
+                3 => self.emit(Opcode::Call3, &[dst, callee, args[0], args[1], args[2]]),
+                _ => unreachable!(),
+            }
+            return Ok(());
+        }
         let mark = self.mark();
         let base = self.alloc_n(args.len() + 2)?;
         self.mov(base, callee);

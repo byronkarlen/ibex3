@@ -96,6 +96,12 @@ pub enum Opcode {
     Call = 0x56,
     Construct = 0x57,
     CallBuiltin = 0x58,
+    NewClosure1 = 0x59,
+    Call0 = 0x5A,
+    Call1 = 0x5B,
+    Call2 = 0x5C,
+    Call3 = 0x5D,
+    CallProp0 = 0x5E,
 
     // Exceptions & misc operators
     Throw = 0x60,
@@ -185,6 +191,12 @@ impl Opcode {
             0x56 => Some(Self::Call),
             0x57 => Some(Self::Construct),
             0x58 => Some(Self::CallBuiltin),
+            0x59 => Some(Self::NewClosure1),
+            0x5A => Some(Self::Call0),
+            0x5B => Some(Self::Call1),
+            0x5C => Some(Self::Call2),
+            0x5D => Some(Self::Call3),
+            0x5E => Some(Self::CallProp0),
             0x60 => Some(Self::Throw),
             0x61 => Some(Self::InstanceOf),
             0x62 => Some(Self::In),
@@ -219,7 +231,8 @@ impl Opcode {
             | Self::GetUpval
             | Self::NewCell
             | Self::LoadCell
-            | Self::StoreCell => 3,
+            | Self::StoreCell
+            | Self::Call0 => 3,
             Self::LoadConstF64
             | Self::Add
             | Self::AddN
@@ -258,6 +271,7 @@ impl Opcode {
             | Self::DeleteByVal
             | Self::SetClosureUpval
             | Self::Call
+            | Self::Call1
             | Self::Construct
             | Self::InstanceOf
             | Self::In => 4,
@@ -271,12 +285,16 @@ impl Opcode {
             | Self::GetGlobalById
             | Self::PutGlobalById
             | Self::DeleteById
-            | Self::NewClosure => 5,
+            | Self::NewClosure
+            | Self::NewClosure1
+            | Self::Call2 => 5,
             Self::LoadI32
             | Self::LoadStr
             | Self::GetById
             | Self::PutById
-            | Self::CallBuiltin => 6,
+            | Self::CallBuiltin
+            | Self::Call3
+            | Self::CallProp0 => 6,
         }
     }
 }

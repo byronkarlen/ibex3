@@ -421,4 +421,116 @@ mod tests {
         assert_eq!(vm_stepped.fuel_spent(), vm_unpaused.fuel_spent());
         assert_eq!(vm_stepped.fuel_remaining(), 1);
     }
+
+    #[test]
+    fn fast_closure1_and_specialized_calls_gc_and_ubsan_safe() {
+        let mut mb = ModuleBuilder::new();
+        let s_main = mb.intern_string("main");
+        let s_uv = mb.intern_string("read_uv");
+        let s_add3 = mb.intern_string("add3");
+        let s_method = mb.intern_string("method");
+        let s_m = mb.intern_string("m");
+        let s_x = mb.intern_string("x");
+        let c_pi = mb.add_const_f64(3.25);
+
+        // fn#0: () => upval[0]
+        let mut e_uv = Emitter::new();
+        e_uv.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        e_uv.emit_u8(Opcode::Ret, 0);
+        let f_uv = mb.add_function(FuncBuild {
+            name_str: s_uv,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: e_uv.finish(),
+            handlers: vec![],
+        });
+
+        // fn#1: (a, b, c) => a + b + c
+        let mut e_add3 = Emitter::new();
+        e_add3.emit_u8_u8_u8(Opcode::AddN, 0, 0, 1);
+        e_add3.emit_u8_u8_u8(Opcode::AddN, 0, 0, 2);
+        e_add3.emit_u8(Opcode::Ret, 0);
+        let f_add3 = mb.add_function(FuncBuild {
+            name_str: s_add3,
+            num_regs: 3,
+            num_params: 3,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e_add3.finish(),
+            handlers: vec![],
+        });
+
+        // fn#2: method() { return this.x; }
+        let mut e_meth = Emitter::new();
+        e_meth.emit_u8(Opcode::LoadThis, 0);
+        e_meth.emit_u8_u8_u16_u8(Opcode::GetById, 0, 0, s_x as u16, 0);
+        e_meth.emit_u8(Opcode::Ret, 0);
+        let f_meth = mb.add_function(FuncBuild {
+            name_str: s_method,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 1,
+            num_upvalues: 0,
+            flags: 0,
+            code: e_meth.finish(),
+            handlers: vec![],
+        });
+
+        // fn#3: main — exercises NewClosure1 (SMI, non-SMI boxed double, dst==uv aliasing),
+        // Call0, Call1, Call2, Call3, and CallProp0 (miss + PIC hit)!
+        let mut em = Emitter::new();
+        // 1. NewClosure1 with SMI (10) + dst==uv aliasing
+        em.emit_u8_i8(Opcode::LoadI8, 0, 10);
+        em.emit_raw(&[Opcode::NewClosure1 as u8, 0, f_uv as u8, (f_uv >> 8) as u8, 0]);
+        em.emit_u8_u8(Opcode::Call0, 1, 0); // r1 = 10
+        // 2. NewClosure1 with non-SMI double (3.25) -> boxes double cleanly
+        em.emit_u8_u16(Opcode::LoadConstF64, 7, c_pi);
+        em.emit_raw(&[Opcode::NewClosure1 as u8, 2, f_uv as u8, (f_uv >> 8) as u8, 7]);
+        em.emit_u8_u8(Opcode::Call0, 3, 2); // r3 = 3.25
+        em.emit_u8_u8_u8(Opcode::AddN, 1, 1, 3); // r1 = 13.25
+        // 3. Call3 on f_add3(1, 2, 4) -> 7
+        em.emit_u8_u16_u8(Opcode::NewClosure, 4, f_add3, 0);
+        em.emit_u8_i8(Opcode::LoadI8, 5, 1);
+        em.emit_u8_i8(Opcode::LoadI8, 6, 2);
+        em.emit_u8_i8(Opcode::LoadI8, 7, 4);
+        em.emit_raw(&[Opcode::Call3 as u8, 3, 4, 5, 6, 7]);
+        em.emit_u8_u8_u8(Opcode::AddN, 1, 1, 3); // r1 = 20.25
+        // 4. CallProp0 on own method twice (miss + PIC_OWN_INLINE hit): o = { x: 5, m: f_meth }
+        em.emit_u8_u8(Opcode::NewObject, 4, 4);
+        em.emit_u8_i8(Opcode::LoadI8, 5, 5);
+        em.emit_u8_u8_u16_u8(Opcode::PutById, 4, 5, s_x as u16, 0);
+        em.emit_u8_u16_u8(Opcode::NewClosure, 6, f_meth, 0);
+        em.emit_u8_u8_u16_u8(Opcode::PutById, 4, 6, s_m as u16, 1);
+        em.emit_u8_u8_u16_u8(Opcode::CallProp0, 3, 4, s_m as u16, 2);
+        em.emit_u8_u8_u8(Opcode::AddN, 1, 1, 3); // 25.25
+        em.emit_u8_u8_u16_u8(Opcode::CallProp0, 3, 4, s_m as u16, 2);
+        em.emit_u8_u8_u8(Opcode::AddN, 1, 1, 3); // 30.25
+        // 5. Call1 & Call2 (passing extra/fewer args to f_uv)
+        em.emit_raw(&[Opcode::Call1 as u8, 3, 0, 5]); // f_uv(5) -> 10
+        em.emit_u8_u8_u8(Opcode::AddN, 1, 1, 3); // 40.25
+        em.emit_raw(&[Opcode::Call2 as u8, 3, 0, 5, 6]); // f_uv(5, 6) -> 10
+        em.emit_u8_u8_u8(Opcode::AddN, 1, 1, 3); // 50.25
+        em.emit_u8(Opcode::Ret, 1);
+
+        let f_main = mb.add_function(FuncBuild {
+            name_str: s_main,
+            num_regs: 8,
+            num_params: 0,
+            num_ics: 3,
+            num_upvalues: 0,
+            flags: 0,
+            code: em.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(f_main as u32);
+        let bytes = mb.finish();
+
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let res = vm.run_module(bytes).unwrap();
+        assert_eq!(res.as_f64(), Some(50.25));
+    }
 }

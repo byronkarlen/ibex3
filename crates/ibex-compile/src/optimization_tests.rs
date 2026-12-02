@@ -31,6 +31,23 @@ fn count(code: &[u8], opcode: Opcode) -> usize {
         .count()
 }
 
+fn call_count(code: &[u8]) -> usize {
+    instructions(code)
+        .iter()
+        .filter(|(_, op)| {
+            matches!(
+                op,
+                Opcode::Call
+                    | Opcode::Call0
+                    | Opcode::Call1
+                    | Opcode::Call2
+                    | Opcode::Call3
+                    | Opcode::CallProp0
+            )
+        })
+        .count()
+}
+
 pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
     // Phase 1 ceilings; j5 is tightened after folding continuation dispatch.
     let budget = match id {
@@ -60,7 +77,7 @@ pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
     let bench = code(bytes, "benchMain");
     if id.starts_with("j1-") {
         assert_eq!(count(&bench, Opcode::GetById), 3, "{id}: inlined dot CSE");
-        assert_eq!(count(&bench, Opcode::Call), 0, "{id}: direct dot inlines");
+        assert_eq!(call_count(&bench), 0, "{id}: direct dot inlines");
         assert_eq!(
             count(&bench, Opcode::IncAndJLessN),
             2,
@@ -83,7 +100,8 @@ pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
     if id == "m-alloc-closure" {
         assert_eq!(count(&bench, Opcode::NewCell), 0);
         assert_eq!(count(&bench, Opcode::LoadThis), 0);
-        assert_eq!(count(&bench, Opcode::SetClosureUpval), 1);
+        assert_eq!(count(&bench, Opcode::NewClosure1), 1);
+        assert_eq!(count(&bench, Opcode::SetClosureUpval), 0);
         assert_eq!(count(&bench, Opcode::IncAndJLessN), 1);
         let arrow = code(bytes, "<arrow>");
         assert_eq!(count(&arrow, Opcode::GetUpval), 1);
@@ -107,7 +125,7 @@ pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
     ) {
         assert!(count(&bench, Opcode::AddN) > 0, "{id}: numeric sum");
         if id.starts_with("m-call") {
-            assert_eq!(count(&bench, Opcode::Call), 1, "{id}: preserve opaque call");
+            assert_eq!(call_count(&bench), 1, "{id}: preserve opaque call");
         }
     }
 }
@@ -119,7 +137,7 @@ fn dot_inlines_and_cses_to_three_property_reads() {
     );
     assert_eq!(count(&code(&bytes, "dot"), Opcode::GetById), 3);
     assert_eq!(count(&code(&bytes, "benchMain"), Opcode::GetById), 3);
-    assert_eq!(count(&code(&bytes, "benchMain"), Opcode::Call), 0);
+    assert_eq!(call_count(&code(&bytes, "benchMain")), 0);
     assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 26.0);
     assert_eq!(
         bytes,
@@ -322,7 +340,7 @@ fn inlining_keeps_argument_order_and_rejects_replaced_bindings() {
     }
     let bytes =
         compile("function f(){return 1;}f=function(){return 2;};function benchMain(){return f();}");
-    assert_eq!(count(&code(&bytes, "benchMain"), Opcode::Call), 1);
+    assert_eq!(call_count(&code(&bytes, "benchMain")), 1);
 }
 
 #[test]
@@ -338,4 +356,49 @@ fn dead_initialization_and_moves_fold_into_the_destination() {
         "let x=0;const a={length:'x'};return +(x+a.length==='0x');",
         1.0,
     );
+}
+
+#[test]
+fn immutable_captures_and_specialized_calls_preserve_semantics() {
+    let bytes = compile(
+        "function make(a,b){const c=a+b;return ()=>a+b+c;}function benchMain(){const f=make(2,3);return f();}",
+    );
+    assert!(!opcodes(&bytes).contains(&Opcode::NewCell));
+    assert!(!opcodes(&bytes).contains(&Opcode::LoadCell));
+    assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 10.0);
+
+    let loop_const = compile(
+        "function benchMain(){const a=[];for(let i=0;i<3;i++){const x=i*10;a.push(()=>x);}return a[0]()+a[1]()+a[2]();}",
+    );
+    assert!(!opcodes(&loop_const).contains(&Opcode::NewCell));
+    assert_eq!(crate::oracle::evaluate(&loop_const, "benchMain"), 30.0);
+
+    for (body, expected) in [
+        (
+            "const a=[];for(var i=0;i<3;i++){var x=i*10;a.push(()=>x);}return a[0]()+a[1]()+a[2]();",
+            60.0,
+        ),
+        (
+            "function f(a,b){if(a)b=9;return ()=>b;}return f(true,1)()+f(false,2)();",
+            11.0,
+        ),
+        (
+            "function f(a=()=>b,b=5){return a();}return f();",
+            5.0,
+        ),
+        (
+            "const fact=function self(n){return n<=1?1:n*self(n-1);};return fact(5);",
+            120.0,
+        ),
+        (
+            "function outer(){function g(){return x;}const x=7;return g();}return outer();",
+            7.0,
+        ),
+        (
+            "let o={x:1,m(){return this.x;}};return o.m();",
+            1.0,
+        ),
+    ] {
+        assert_number(body, expected);
+    }
 }

@@ -321,6 +321,20 @@ pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), Veri
                     return Err(VerifyError::new("inst.fn", "closure function id out of bounds"));
                 }
             }
+            Opcode::NewClosure1 => {
+                chk_reg(ins[1], pc)?;
+                chk_reg(ins[4], pc)?;
+                let target_fn = rd_u16(ins, 2) as u32;
+                let target_meta = module.function_meta(target_fn).ok_or_else(|| {
+                    VerifyError::new("inst.fn", "closure function id out of bounds")
+                })?;
+                if target_meta.num_upvalues > 1 {
+                    return Err(VerifyError::new(
+                        "inst.upval",
+                        "NewClosure1 target requires more than 1 upvalue",
+                    ));
+                }
+            }
             Opcode::SetClosureUpval => {
                 chk_reg(ins[1], pc)?;
                 chk_reg(ins[3], pc)?;
@@ -341,6 +355,38 @@ pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), Veri
                         "inst.call_window",
                         format!("fn {func_id} pc {pc}: call window overflows num_regs {nr}"),
                     ));
+                }
+            }
+            Opcode::Call0 => {
+                chk_reg(ins[1], pc)?;
+                chk_reg(ins[2], pc)?;
+            }
+            Opcode::Call1 => {
+                chk_reg(ins[1], pc)?;
+                chk_reg(ins[2], pc)?;
+                chk_reg(ins[3], pc)?;
+            }
+            Opcode::Call2 => {
+                chk_reg(ins[1], pc)?;
+                chk_reg(ins[2], pc)?;
+                chk_reg(ins[3], pc)?;
+                chk_reg(ins[4], pc)?;
+            }
+            Opcode::Call3 => {
+                chk_reg(ins[1], pc)?;
+                chk_reg(ins[2], pc)?;
+                chk_reg(ins[3], pc)?;
+                chk_reg(ins[4], pc)?;
+                chk_reg(ins[5], pc)?;
+            }
+            Opcode::CallProp0 => {
+                chk_reg(ins[1], pc)?;
+                chk_reg(ins[2], pc)?;
+                if (rd_u16(ins, 3) as u32) >= module.header.num_strings {
+                    return Err(VerifyError::new("inst.atom", "property atom out of bounds"));
+                }
+                if (ins[5] as u16) >= meta.num_ics {
+                    return Err(VerifyError::new("inst.ic", "IC slot out of bounds"));
                 }
             }
             Opcode::CallBuiltin => {

@@ -21,6 +21,11 @@ pub(crate) fn property_cse(ir: &mut Ir, max_regs: &mut u16) {
             Instruction::Bytes(b) if !b.is_empty() => matches!(
                 Opcode::from_u8(b[0]).unwrap(),
                 Opcode::Call
+                    | Opcode::Call0
+                    | Opcode::Call1
+                    | Opcode::Call2
+                    | Opcode::Call3
+                    | Opcode::CallProp0
                     | Opcode::Construct
                     | Opcode::CallBuiltin
                     | Opcode::PutById

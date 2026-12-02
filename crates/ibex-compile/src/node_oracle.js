@@ -93,6 +93,12 @@ function executeIbc(blob, widths) {
           case 0x55:r[a].value=r[b];break;
           case 0x56:r[a]=Reflect.apply(r[b],r[b+1],r.slice(b+2,b+2+c));break;
           case 0x57:r[a]=Reflect.construct(r[b],r.slice(b+2,b+2+c));break;
+          case 0x59:r[a]=closure(u16(p+2),[r[blob[p+4]]]);break;
+          case 0x5a:r[a]=Reflect.apply(r[b],undefined,[]);break;
+          case 0x5b:r[a]=Reflect.apply(r[b],undefined,[r[c]]);break;
+          case 0x5c:r[a]=Reflect.apply(r[b],undefined,[r[c],r[blob[p+4]]]);break;
+          case 0x5d:r[a]=Reflect.apply(r[b],undefined,[r[c],r[blob[p+4]],r[blob[p+5]]]);break;
+          case 0x5e:{const o=r[b];r[a]=Reflect.apply(o[strings[u16(p+3)]],o,[]);break;}
           case 0x60:throw r[a];case 0x61:r[a]=r[b] instanceof r[c];break;
           case 0x62:r[a]=r[b] in r[c];break;
           default:throw Error('unsupported opcode '+op);

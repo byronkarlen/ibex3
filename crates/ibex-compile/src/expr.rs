@@ -477,6 +477,44 @@ impl<'a> Lower<'_, '_, 'a> {
         if !construct && !optional && self.inline_call(callee, arguments, dst)? {
             return Ok(());
         }
+        if !construct && !optional {
+            match callee {
+                Expression::StaticMemberExpression(e)
+                    if arguments.is_empty() && e.property.name != "length" =>
+                {
+                    let mark = self.mark();
+                    let obj = self.expr(&e.object)?;
+                    let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
+                    let ic = self.ic();
+                    self.emit(Opcode::CallProp0, &[dst, obj, a, b, ic]);
+                    self.release(mark);
+                    return Ok(());
+                }
+                Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
+                }
+                _ if arguments.len() <= 3 => {
+                    let mark = self.mark();
+                    let callee_reg = self.expr(callee)?;
+                    let mut arg_regs = [0u8; 3];
+                    for (index, argument) in arguments.iter().enumerate() {
+                        arg_regs[index] = self.expr(argument.to_expression())?;
+                    }
+                    match arguments.len() {
+                        0 => self.emit(Opcode::Call0, &[dst, callee_reg]),
+                        1 => self.emit(Opcode::Call1, &[dst, callee_reg, arg_regs[0]]),
+                        2 => self.emit(Opcode::Call2, &[dst, callee_reg, arg_regs[0], arg_regs[1]]),
+                        3 => self.emit(
+                            Opcode::Call3,
+                            &[dst, callee_reg, arg_regs[0], arg_regs[1], arg_regs[2]],
+                        ),
+                        _ => unreachable!(),
+                    }
+                    self.release(mark);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let base = self.alloc_n(arguments.len() + 2)?;
         if !construct {
             match callee {

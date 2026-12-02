@@ -149,9 +149,102 @@ impl<'a> Facts<'a> {
                 facts.inline.insert(symbol, id);
             }
         }
+        facts.immutable_captures(analysis, nodes, &declarations);
         facts.array_facts(analysis, nodes, &declarations);
         facts.wrapped_callables(analysis, nodes, &declarations);
         facts
+    }
+
+    fn immutable_captures(
+        &mut self,
+        analysis: &Analysis<'a>,
+        nodes: &AstNodes<'a>,
+        declarations: &HashMap<SymbolId, usize>,
+    ) {
+        let mut self_bindings = HashSet::new();
+        for &unit in &analysis.functions {
+            if let Unit::Function(f) = unit
+                && f.r#type == FunctionType::FunctionExpression
+                && let Some(sym) = f.id.as_ref().and_then(|id| id.symbol_id.get())
+            {
+                self_bindings.insert(sym);
+            }
+        }
+        // Unmutated simple formal parameters (no default/rest initializers).
+        for &unit in &analysis.functions {
+            let Some(params) = unit.params() else {
+                continue;
+            };
+            if params.rest.is_some() || params.items.iter().any(|p| p.initializer.is_some()) {
+                continue;
+            }
+            for param in &params.items {
+                if let BindingPattern::BindingIdentifier(id) = &param.pattern
+                    && let Some(sym) = id.symbol_id.get()
+                    && analysis.captured.contains(&sym)
+                    && !self.by_value.contains(&sym)
+                    && !self_bindings.contains(&sym)
+                    && analysis.writes[&sym].is_empty()
+                    && declarations.get(&sym) == Some(&1)
+                {
+                    self.by_value.insert(sym);
+                }
+            }
+        }
+        // Unmutated const/let declarators where every capturing closure is non-hoisted
+        // and starts strictly after the declarator finishes.
+        for node in nodes.iter() {
+            let AstKind::VariableDeclarator(d) = node.kind() else {
+                continue;
+            };
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                continue;
+            };
+            let (Some(sym), Some(_init)) = (id.symbol_id.get(), &d.init) else {
+                continue;
+            };
+            if !analysis.captured.contains(&sym)
+                || self.by_value.contains(&sym)
+                || self_bindings.contains(&sym)
+                || !analysis.owners.contains_key(&sym)
+                || !analysis.writes[&sym].is_empty()
+                || declarations.get(&sym) != Some(&1)
+            {
+                continue;
+            }
+            let decl_node = nodes.parent_node(node.id());
+            let AstKind::VariableDeclaration(decl) = decl_node.kind() else {
+                continue;
+            };
+            if !matches!(
+                decl.kind,
+                VariableDeclarationKind::Const | VariableDeclarationKind::Let
+            ) {
+                continue;
+            }
+            if matches!(
+                nodes.parent_kind(decl_node.id()),
+                AstKind::SwitchCase(_) | AstKind::ForStatement(_)
+            ) {
+                continue;
+            }
+            let decl_end = d.span.end;
+            let all_after = analysis
+                .upvalues
+                .iter()
+                .enumerate()
+                .filter(|(_, uvs)| uvs.contains(&sym))
+                .all(|(fn_id, _)| match analysis.functions[fn_id] {
+                    Unit::Arrow(f) => f.span.start >= decl_end,
+                    Unit::Function(f) if f.r#type == FunctionType::FunctionExpression => {
+                        f.span.start >= decl_end
+                    }
+                    _ => false,
+                });
+            if all_after {
+                self.by_value.insert(sym);
+            }
+        }
     }
 
     fn loop_captures(

@@ -90,6 +90,7 @@ impl Ir {
     pub fn finish(
         mut self,
         temp_start: u16,
+        num_params: u16,
         max_regs: &mut u16,
     ) -> Result<(Vec<u8>, Vec<ExceptionHandler>)> {
         if !self.effectful_properties {
@@ -100,6 +101,7 @@ impl Ir {
             crate::opt::peephole(&mut self, temp_start);
         }
         self.remove_fallthrough_jumps();
+        *max_regs = self.compute_max_regs(num_params);
         loop {
             let (positions, labels) = self.positions();
             let mut changed = false;
@@ -329,6 +331,42 @@ impl Ir {
         }
     }
 
+    fn compute_max_regs(&self, num_params: u16) -> u16 {
+        let mut needed = num_params.max(1);
+        for instruction in &self.instructions {
+            match instruction {
+                Instruction::Bytes(b) if !b.is_empty() => {
+                    let (reads, write) = operands(b);
+                    for &pos in reads {
+                        needed = needed.max(b[pos] as u16 + 1);
+                    }
+                    if let Some(pos) = write {
+                        needed = needed.max(b[pos] as u16 + 1);
+                    }
+                    match Opcode::from_u8(b[0]) {
+                        Some(Opcode::Call | Opcode::Construct) => {
+                            needed = needed.max(b[2] as u16 + 2 + b[3] as u16);
+                        }
+                        Some(Opcode::CallBuiltin) => {
+                            needed = needed.max(b[4] as u16 + b[5] as u16);
+                        }
+                        _ => {}
+                    }
+                }
+                Instruction::Branch { regs, .. } => {
+                    for &r in regs {
+                        needed = needed.max(r as u16 + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &(_, _, _, exc_reg) in &self.handlers {
+            needed = needed.max(exc_reg as u16 + 1);
+        }
+        needed.min(256)
+    }
+
     pub(crate) fn liveness(&self) -> Vec<Registers> {
         let mut labels = vec![0; self.labels];
         for (index, instruction) in self.instructions.iter().enumerate() {
@@ -438,6 +476,11 @@ pub(crate) fn operands(b: &[u8]) -> (&'static [usize], Option<usize>) {
             // is checked separately below by treating its slots as reads in forwarding.
             (&[2], Some(1))
         }
+        NewClosure1 => (&[4], Some(1)),
+        Call0 | CallProp0 => (&[2], Some(1)),
+        Call1 => (&[2, 3], Some(1)),
+        Call2 => (&[2, 3, 4], Some(1)),
+        Call3 => (&[2, 3, 4, 5], Some(1)),
         Mov | Neg | BitNot | Not | TypeOf | GetLength | NewCell | LoadCell | AddI8N | BitAndI8N
         | GetById | DeleteById | NewObjectWithProto => (&[2], Some(1)),
         Add | AddN | Sub | SubN | Mul | MulN | Div | DivN | Mod | BitAnd | BitOr | BitXor | Shl

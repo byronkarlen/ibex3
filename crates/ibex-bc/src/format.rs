@@ -344,6 +344,10 @@ impl Emitter {
         self.code.push(op as u8);
     }
 
+    pub fn emit_raw(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
     pub fn emit_u8(&mut self, op: Opcode, a: u8) {
         self.code.extend_from_slice(&[op as u8, a]);
     }

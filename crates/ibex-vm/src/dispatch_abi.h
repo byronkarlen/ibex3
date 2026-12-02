@@ -223,6 +223,7 @@ extern uint64_t ibex_slow_new_array_buf(VmState *vm, uint32_t tmpl_id) IBEX_COLD
 extern int32_t ibex_slow_array_push(VmState *vm, uint64_t arr, uint64_t val) IBEX_COLD;
 extern uint64_t ibex_slow_get_length(VmState *vm, uint64_t obj) IBEX_COLD;
 extern uint64_t ibex_slow_get_by_id(VmState *vm, uint64_t obj, uint32_t mod_str_id, Pic4 *pic) IBEX_COLD;
+extern uint64_t ibex_slow_get_prop_for_call(VmState *vm, uint64_t *obj_io, uint32_t mod_str_id, Pic4 *pic) IBEX_COLD;
 extern int32_t ibex_slow_put_by_id(VmState *vm, uint64_t obj, uint64_t val, uint32_t mod_str_id, Pic4 *pic) IBEX_COLD;
 extern int32_t ibex_slow_put_own_slot(VmState *vm, uint64_t obj, uint32_t slot, uint64_t val) IBEX_COLD;
 extern uint64_t ibex_slow_get_by_val(VmState *vm, uint64_t obj, uint64_t key) IBEX_COLD;
@@ -230,6 +231,7 @@ extern int32_t ibex_slow_put_by_val(VmState *vm, uint64_t obj, uint64_t key, uin
 extern uint32_t ibex_slow_delete_by_id(VmState *vm, uint64_t obj, uint32_t mod_str_id) IBEX_COLD;
 extern uint32_t ibex_slow_delete_by_val(VmState *vm, uint64_t obj, uint64_t key) IBEX_COLD;
 extern uint64_t ibex_slow_new_closure(VmState *vm, uint32_t fn_id, uint32_t num_upvals) IBEX_COLD;
+extern uint64_t ibex_slow_new_closure1(VmState *vm, uint32_t fn_id, uint64_t uv0) IBEX_COLD;
 extern uint64_t ibex_slow_new_cell(VmState *vm, uint64_t init_val) IBEX_COLD;
 extern int32_t ibex_slow_store_cell(VmState *vm, uint64_t cell, uint64_t val) IBEX_COLD;
 extern uint32_t ibex_slow_box_double(VmState *vm, double val) IBEX_COLD;
@@ -293,42 +295,50 @@ IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
     }
 }
 
-IBEX_ALWAYS_INLINE uint32_t pack_sv(VmState *vm, CallFrame *fp, uint8_t **cage_io, uint64_t v) {
+IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
     if (v < FIRST_TAG_BITS) {
         double d = u64_to_f64(v);
         int32_t i = (int32_t)d;
         if (__builtin_expect((double)i == d && !(i == 0 && (v >> 63)) &&
                              i >= -(1 << 28) && i <= ((1 << 28) - 1), 1)) {
-            return (((uint32_t)i) << 3) | STAG_SMI;
+            *out_sv = (((uint32_t)i) << 3) | STAG_SMI;
+            return 1;
         }
-        if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 16u <= vm->nursery_end, 1)) {
-            uint32_t off = vm->nursery_ptr;
-            vm->nursery_ptr = off + 16u;
-            uint8_t *p = (*cage_io) + off;
-            uint64_t hdr64 = (uint64_t)CELL_BOXED_DOUBLE;
-            memcpy(p, &hdr64, 8);
-            memcpy(p + 8, &v, 8);
-            return off | STAG_BOXED_DOUBLE;
-        }
-        vm->fp = fp;
-        uint32_t sv = ibex_slow_box_double(vm, d);
-        *cage_io = vm->cage_base;
-        return sv;
+        return 0;
     }
     uint64_t ptag = v & PTAG_MASK;
-    if (ptag == PTAG_OBJECT) return ((uint32_t)v) | STAG_OBJECT;
-    if (ptag == PTAG_STRING) return ((uint32_t)v) | STAG_STRING;
-    if (ptag == PTAG_BIGINT) return ((uint32_t)v) | STAG_BIGINT;
-    if (ptag == PTAG_CELL)   return ((uint32_t)v) | STAG_CELL;
-    if (v == ETAG_UNDEFINED) return SV_UNDEFINED;
-    if (v == ETAG_NULL)      return SV_NULL;
-    if (v == ETAG_FALSE)     return SV_FALSE;
-    if (v == ETAG_TRUE)      return SV_TRUE;
-    if (v == ETAG_EMPTY)     return SV_EMPTY;
+    if (ptag == PTAG_OBJECT) { *out_sv = ((uint32_t)v) | STAG_OBJECT; return 1; }
+    if (ptag == PTAG_STRING) { *out_sv = ((uint32_t)v) | STAG_STRING; return 1; }
+    if (ptag == PTAG_BIGINT) { *out_sv = ((uint32_t)v) | STAG_BIGINT; return 1; }
+    if (ptag == PTAG_CELL)   { *out_sv = ((uint32_t)v) | STAG_CELL;   return 1; }
+    if (v == ETAG_UNDEFINED) { *out_sv = SV_UNDEFINED; return 1; }
+    if (v == ETAG_NULL)      { *out_sv = SV_NULL;      return 1; }
+    if (v == ETAG_FALSE)     { *out_sv = SV_FALSE;     return 1; }
+    if (v == ETAG_TRUE)      { *out_sv = SV_TRUE;      return 1; }
+    if (v == ETAG_EMPTY)     { *out_sv = SV_EMPTY;     return 1; }
     uint64_t etag = v & ETAG_MASK;
-    if (etag == ETAG_SYMBOL)   return (((uint32_t)v) << 4) | STAG_SYM_OR_CAP;
-    if (etag == ETAG_HOST_CAP) return (((uint32_t)v) << 4) | 8u | STAG_SYM_OR_CAP;
-    return SV_UNDEFINED;
+    if (etag == ETAG_SYMBOL)   { *out_sv = (((uint32_t)v) << 4) | STAG_SYM_OR_CAP; return 1; }
+    if (etag == ETAG_HOST_CAP) { *out_sv = (((uint32_t)v) << 4) | 8u | STAG_SYM_OR_CAP; return 1; }
+    *out_sv = SV_UNDEFINED;
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE uint32_t pack_sv(VmState *vm, CallFrame *fp, uint8_t **cage_io, uint64_t v) {
+    uint32_t sv;
+    if (__builtin_expect(pack_sv_noalloc(v, &sv), 1)) return sv;
+    if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 16u <= vm->nursery_end, 1)) {
+        uint32_t off = vm->nursery_ptr;
+        vm->nursery_ptr = off + 16u;
+        uint8_t *p = (*cage_io) + off;
+        uint64_t hdr64 = (uint64_t)CELL_BOXED_DOUBLE;
+        memcpy(p, &hdr64, 8);
+        memcpy(p + 8, &v, 8);
+        return off | STAG_BOXED_DOUBLE;
+    }
+    vm->fp = fp;
+    sv = ibex_slow_box_double(vm, u64_to_f64(v));
+    *cage_io = vm->cage_base;
+    return sv;
 }
 
 IBEX_ALWAYS_INLINE void check_write_barrier(VmState *vm, uint8_t *cage, uint32_t container_off, uint32_t sv) {
@@ -360,6 +370,187 @@ IBEX_ALWAYS_INLINE uint32_t inline_truthy(VmState *vm, const uint8_t *cage, uint
         return len != 0u;
     }
     return ibex_slow_to_bool(vm, v);
+}
+
+IBEX_ALWAYS_INLINE uint64_t inline_typeof_val(const VmState *vm, const uint8_t *cage, uint64_t v) {
+    uint32_t sid;
+    if (v < FIRST_TAG_BITS) sid = vm->typeof_strs[3];
+    else if ((v & PTAG_MASK) == PTAG_STRING) sid = vm->typeof_strs[4];
+    else if ((v & ETAG_MASK) == ETAG_BOOL) sid = vm->typeof_strs[2];
+    else if (v == ETAG_UNDEFINED || v == ETAG_EMPTY) sid = vm->typeof_strs[0];
+    else if (v == ETAG_NULL) sid = vm->typeof_strs[1];
+    else if ((v & PTAG_MASK) == PTAG_OBJECT) {
+        uint32_t meta; memcpy(&meta, cage + (uint32_t)v, 4);
+        uint32_t k = meta & 0xffu;
+        sid = (k == CELL_CLOSURE || k == CELL_NATIVE_FN) ? vm->typeof_strs[7] : vm->typeof_strs[1];
+    } else if ((v & ETAG_MASK) == ETAG_SYMBOL) sid = vm->typeof_strs[5];
+    else if ((v & PTAG_MASK) == PTAG_BIGINT) sid = vm->typeof_strs[6];
+    else sid = vm->typeof_strs[1];
+    return PTAG_STRING | (uint64_t)sid;
+}
+
+IBEX_ALWAYS_INLINE int inline_short_ascii_concat(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t a,
+    uint64_t b,
+    uint64_t *out_val
+) {
+    if (!(((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING) & !vm->gc_stress)) {
+        return 0;
+    }
+    uint8_t *pa = cage + (uint32_t)a;
+    uint8_t *pb = cage + (uint32_t)b;
+    uint32_t ma, mb;
+    memcpy(&ma, pa, 4);
+    memcpy(&mb, pb, 4);
+    if ((ma & 0x05ffu) != CELL_STRING_INLINE || (mb & 0x05ffu) != CELL_STRING_INLINE) return 0;
+    uint32_t la, lb;
+    memcpy(&la, pa + 12, 4);
+    memcpy(&lb, pb + 12, 4);
+    uint32_t total = la + lb;
+    uint32_t sz = (16u + total + 7u) & ~7u;
+    if (total > 64u || vm->nursery_ptr + sz > vm->nursery_end) return 0;
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + sz;
+    uint8_t *dst = cage + off;
+    uint64_t hdr0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)total << 32);
+    uint64_t hdr1 = (uint64_t)total << 32;
+    memcpy(dst, &hdr0, 8);
+    memcpy(dst + 8, &hdr1, 8);
+    uint8_t *out = dst + 16;
+    const uint8_t *sa = pa + 16;
+    const uint8_t *sb = pb + 16;
+    if (__builtin_expect((la == 2u) & (lb == 2u), 0)) {
+        uint16_t a16, b16;
+        memcpy(&a16, sa, 2);
+        memcpy(&b16, sb, 2);
+        memcpy(out, &a16, 2);
+        memcpy(out + 2, &b16, 2);
+    } else {
+        for (uint32_t _i = 0; _i < la; _i++) out[_i] = sa[_i];
+        for (uint32_t _i = 0; _i < lb; _i++) out[la + _i] = sb[_i];
+    }
+    *out_val = PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE void fill_undef_regs(uint64_t *dst, uint32_t from, uint32_t to) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+    for (uint32_t _i = from; _i < to; _i++) dst[_i] = ETAG_UNDEFINED;
+}
+
+IBEX_ALWAYS_INLINE int inline_pic_get_obj(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t ov,
+    const Pic4 *pic,
+    uint64_t *out_callee
+) {
+    if (__builtin_expect((ov & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    const uint8_t *obj = cage + (uint32_t)ov;
+    uint64_t ohdr; memcpy(&ohdr, obj, 8);
+    uint32_t meta = (uint32_t)ohdr;
+    if (__builtin_expect((meta & 0xffu) != CELL_OBJECT, 0)) return 0;
+    uint32_t sh = (uint32_t)(ohdr >> 32);
+    for (int _k = 0; _k < 4; _k++) {
+        if (pic->entries[_k].shape_id == sh) {
+            uint32_t ke = pic->entries[_k].kind_epoch, kind = ke & 0xffu, sv;
+            if (kind == PIC_PROTO_INLINE && __builtin_expect((ke >> 8) == vm->proto_epoch, 1)) {
+                memcpy(&sv, cage + pic->entries[_k].aux_u32 + 16 + pic->entries[_k].slot * 4u, 4);
+                if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
+                    *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
+                    return 1;
+                }
+            } else if (kind == PIC_OWN_INLINE && __builtin_expect(pic->entries[_k].slot < (meta >> 16), 1)) {
+                memcpy(&sv, obj + 16 + pic->entries[_k].slot * 4u, 4);
+                if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
+                    *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+IBEX_ALWAYS_INLINE int inline_new_object_buf_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint16_t tid,
+    uint64_t *out_val
+) {
+    ObjTmplEntry *te = &vm->obj_tmpls[tid];
+    if (__builtin_expect(vm->gc_stress || !te->ready || vm->nursery_ptr + te->alloc_bytes > vm->nursery_end, 0)) {
+        return 0;
+    }
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + te->alloc_bytes;
+    uint8_t *p = cage + off;
+    uint16_t icap = te->inline_cap;
+    uint32_t meta = CELL_OBJECT | ((uint32_t)icap << 16);
+    uint32_t zero = 0u;
+    uint32_t proto = vm->object_proto;
+    memcpy(p, &meta, 4);
+    memcpy(p + 4, &te->shape_id, 4);
+    memcpy(p + 8, &zero, 4);
+    memcpy(p + 12, &proto, 4);
+    uint32_t *dslots = (uint32_t *)(p + 16);
+    const uint32_t *sslots = te->slots;
+    if (__builtin_expect(icap == 4u, 1)) {
+        uint64_t w0, w1;
+        memcpy(&w0, sslots, 8);
+        memcpy(&w1, sslots + 2, 8);
+        memcpy(dslots, &w0, 8);
+        memcpy(dslots + 2, &w1, 8);
+    } else {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+        for (uint16_t _i = 0; _i < icap; _i++) dslots[_i] = sslots[_i];
+    }
+    *out_val = PTAG_OBJECT | (uint64_t)off;
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE int inline_new_array_buf_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint16_t tid,
+    uint64_t *out_val
+) {
+    ArrTmplEntry *ae = &vm->arr_tmpls[tid];
+    if (__builtin_expect(vm->gc_stress || ae->ready != 1u || vm->nursery_ptr + ae->da_bytes + 24u > vm->nursery_end, 0)) {
+        return 0;
+    }
+    uint32_t da_off = vm->nursery_ptr;
+    uint32_t arr_off = da_off + ae->da_bytes;
+    vm->nursery_ptr = arr_off + 24u;
+    uint8_t *da = cage + da_off;
+    uint32_t count = ae->elem_count;
+    uint64_t dw0 = (uint64_t)CELL_DOUBLE_ARRAY | ((uint64_t)ae->cap << 32);
+    uint64_t dw1 = (uint64_t)count;
+    memcpy(da, &dw0, 8);
+    memcpy(da + 8, &dw1, 8);
+    double *ddata = (double *)(da + 16);
+    const double *sdata = ae->doubles;
+    if (__builtin_expect(count == 4u, 1)) {
+        ddata[0] = sdata[0]; ddata[1] = sdata[1]; ddata[2] = sdata[2]; ddata[3] = sdata[3];
+    } else {
+        for (uint32_t _i = 0; _i < count; _i++) ddata[_i] = sdata[_i];
+    }
+    uint8_t *ar = cage + arr_off;
+    uint64_t aw0 = (uint64_t)CELL_ARRAY | ((uint64_t)count << 32);
+    uint64_t aw1 = (uint64_t)vm->array_proto | ((uint64_t)da_off << 32);
+    uint64_t aw2 = (uint64_t)vm->empty_shape_id << 32;
+    memcpy(ar, &aw0, 8);
+    memcpy(ar + 8, &aw1, 8);
+    memcpy(ar + 16, &aw2, 8);
+    *out_val = PTAG_OBJECT | (uint64_t)arr_off;
+    return 1;
 }
 
 #endif

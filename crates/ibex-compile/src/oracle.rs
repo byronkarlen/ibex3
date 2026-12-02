@@ -621,6 +621,11 @@ impl<'a> Oracle<'a> {
                         upvalues: vec![Value::Undefined; ins[4] as usize],
                         properties: HashMap::new(),
                     })))),
+                    NewClosure1 => Some(Value::Closure(Rc::new(RefCell::new(Closure {
+                        function: u16_at(2) as u32,
+                        upvalues: vec![r(4)],
+                        properties: HashMap::new(),
+                    })))),
                     SetClosureUpval => {
                         let Value::Closure(closure) = r(1) else {
                             panic!("not a closure")
@@ -642,6 +647,15 @@ impl<'a> Oracle<'a> {
                         };
                         *cell.borrow_mut() = r(2);
                         None
+                    }
+                    Call0 => Some(self.call(r(2), Value::Undefined, &[])?),
+                    Call1 => Some(self.call(r(2), Value::Undefined, &[r(3)])?),
+                    Call2 => Some(self.call(r(2), Value::Undefined, &[r(3), r(4)])?),
+                    Call3 => Some(self.call(r(2), Value::Undefined, &[r(3), r(4), r(5)])?),
+                    CallProp0 => {
+                        let obj = r(2);
+                        let callee = Self::get(&obj, &self.string(u16_at(3) as u32));
+                        Some(self.call(callee, obj, &[])?)
                     }
                     Call | Construct => {
                         let base = ins[2] as usize;

@@ -473,6 +473,31 @@ pub unsafe extern "C" fn ibex_slow_get_by_id(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_get_prop_for_call(
+    state: *mut VmState,
+    obj_io: *mut u64,
+    mod_str_id: u32,
+    pic: *mut Pic4,
+) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    vm.slow_get_by_id_cnt += 1;
+    let obj = Value(unsafe { *obj_io });
+    let saved = vm.push_root(obj);
+    let atom = vm.resolve_mod_atom(mod_str_id);
+    let pic_ref = if pic.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *pic })
+    };
+    let res = get_prop_with_ic(vm, obj, atom, pic_ref);
+    unsafe {
+        *obj_io = vm.root_at(saved).raw();
+    }
+    vm.pop_roots(saved);
+    res.raw()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_put_by_id(
     state: *mut VmState,
     obj_raw: u64,
@@ -725,6 +750,50 @@ pub unsafe extern "C" fn ibex_slow_new_closure(
         uvs.fill(SmallValue::UNDEFINED);
     }
     Value::from_object(ptr).raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_new_closure1(
+    state: *mut VmState,
+    fn_id: u32,
+    uv0_raw: u64,
+) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let saved = vm.push_root(Value(uv0_raw));
+    let Ok(ptr) = vm.alloc_gc(closure_size(1)) else {
+        vm.pop_roots(saved);
+        vm.state.status = DISPATCH_OOM;
+        return Value::UNDEFINED.raw();
+    };
+    let fproto = vm.roots.intrinsics.function_proto;
+    unsafe {
+        let raw = vm.heap.ptr_to_raw(ptr);
+        let cl = raw as *mut ClosureCell;
+        (*cl).header = CellHeader::new(CellKind::Closure, 0, 1, fn_id);
+        (*cl).proto = fproto;
+        (*cl).instance_shape = 0;
+        (*cl).props = HeapPtr32::NULL;
+        (*cl).module_id = 0;
+        *(raw.add(core::mem::size_of::<ClosureCell>()) as *mut SmallValue) = SmallValue::UNDEFINED;
+    }
+    vm.push_root(Value::from_object(ptr));
+    let uv0_live = vm.root_at(saved);
+    let sv_live = match vm.pack_small_value(uv0_live) {
+        Ok(s) => s,
+        Err(_) => {
+            vm.pop_roots(saved);
+            vm.state.status = DISPATCH_OOM;
+            return Value::UNDEFINED.raw();
+        }
+    };
+    let ptr_live = vm.root_at(saved + 1).as_ptr().unwrap();
+    vm.pop_roots(saved);
+    unsafe {
+        let raw = vm.heap.ptr_to_raw(ptr_live);
+        *(raw.add(core::mem::size_of::<ClosureCell>()) as *mut SmallValue) = sv_live;
+    }
+    vm.heap.write_barrier_sv(ptr_live, sv_live);
+    Value::from_object(ptr_live).raw()
 }
 
 #[unsafe(no_mangle)]
