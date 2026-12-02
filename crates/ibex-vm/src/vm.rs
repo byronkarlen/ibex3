@@ -475,7 +475,7 @@ impl Vm {
     pub fn new_empty(cfg: VmConfig) -> Result<Self, VmError> {
         let heap = Heap::new(cfg.max_heap_bytes)
             .map_err(|e| VmError::Internal(e.to_owned()))?;
-        let mut reg_stack = vec![Value::UNDEFINED; DEFAULT_REG_STACK_LEN].into_boxed_slice();
+        let mut reg_stack = vec![Value(0); DEFAULT_REG_STACK_LEN].into_boxed_slice();
         let mut frames = vec![CallFrame::default(); DEFAULT_MAX_FRAMES].into_boxed_slice();
         let cage_base = heap.cage_base();
         let nursery_start = heap.nursery_start;
