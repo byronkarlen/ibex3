@@ -11,6 +11,9 @@ pub const FLAG_EXTERNAL: u32 = 1 << 11;
 pub const FLAG_HOST_ARENA: u32 = 1 << 12;
 pub const FLAG_COW: u32 = 1 << 13;
 pub const FLAG_REMEMBERED: u32 = 1 << 14;
+/// Marks a `SmallValueArrayCell` owned by a `WeakMap` / `WeakSet` so Cheney scanning skips
+/// strongly tracing its entries (handled exclusively by the ephemeron fixpoint pass).
+pub const FLAG_WEAK_ENTRIES: u32 = 1 << 15;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -28,6 +31,14 @@ pub enum CellKind {
     ArrayBuffer = 11,
     TypedArray = 12,
     DictStorage = 13,
+    BigInt = 14,
+    Promise = 15,
+    Map = 16,
+    Set = 17,
+    WeakMap = 18,
+    WeakSet = 19,
+    RegExp = 20,
+    Proxy = 21,
 }
 
 impl CellKind {
@@ -47,6 +58,14 @@ impl CellKind {
             11 => Some(Self::ArrayBuffer),
             12 => Some(Self::TypedArray),
             13 => Some(Self::DictStorage),
+            14 => Some(Self::BigInt),
+            15 => Some(Self::Promise),
+            16 => Some(Self::Map),
+            17 => Some(Self::Set),
+            18 => Some(Self::WeakMap),
+            19 => Some(Self::WeakSet),
+            20 => Some(Self::RegExp),
+            21 => Some(Self::Proxy),
             _ => None,
         }
     }
@@ -220,6 +239,64 @@ pub struct TypedArrayCell {
     pub data_ptr: *mut u8,
 }
 
+/// Arbitrary-precision BigInt cell (inline i64 when `aux == 0`, external limbs via `Heap::externals` when `aux == 1`).
+///
+/// @ref LLP 0003#1-gc-cell-extensions-ibex-heap--ibex-vm — BigInt cell layout
+#[repr(C)]
+pub struct BigIntCell {
+    pub header: CellHeader, // aux = 0 (inline i64) or 1 (external limbs), extra = sign_neg (bit31) | limb_count
+    pub inline_i64: i64,    // holds inline i64 when aux==0, or ext_id in low 32 bits when aux==1
+    pub data_ptr: *const u8,
+}
+
+/// ES Promise cell (`aux`: 0=Pending, 1=Fulfilled, 2=Rejected).
+///
+/// @ref LLP 0003#1-gc-cell-extensions-ibex-heap--ibex-vm — Promise cell layout
+#[repr(C)]
+pub struct PromiseCell {
+    pub header: CellHeader, // aux = state (0/1/2)
+    pub proto: HeapPtr32,
+    pub result: SmallValue,
+    pub reactions: HeapPtr32, // SmallValueArray of triples [onFulfilled, onRejected, childPromise]
+    pub pad: u32,
+}
+
+/// Insertion-ordered Map / Set / WeakMap / WeakSet cell.
+///
+/// @ref LLP 0003#1-gc-cell-extensions-ibex-heap--ibex-vm — Collection & ephemeron cells
+#[repr(C)]
+pub struct CollectionCell {
+    pub header: CellHeader, // extra = live_count
+    pub proto: HeapPtr32,
+    pub entries: HeapPtr32, // SmallValueArray of [k, v, ...] (Map/WeakMap) or [k, ...] (Set/WeakSet)
+    pub props: HeapPtr32,
+    pub pad: u32,
+}
+
+/// ES RegExp cell with writable `SmallValue` `last_index`.
+///
+/// @ref LLP 0003#1-gc-cell-extensions-ibex-heap--ibex-vm — RegExp cell layout
+#[repr(C)]
+pub struct RegExpCell {
+    pub header: CellHeader, // extra = compiled_id
+    pub proto: HeapPtr32,
+    pub source: HeapPtr32,
+    pub flags: u32,
+    pub last_index: SmallValue,
+    pub props: HeapPtr32,
+    pub pad: u32,
+}
+
+/// ES Proxy cell (checked strictly on slow paths — 0% overhead on ordinary objects).
+///
+/// @ref LLP 0003#1-gc-cell-extensions-ibex-heap--ibex-vm — Proxy cell layout
+#[repr(C)]
+pub struct ProxyCell {
+    pub header: CellHeader, // extra = revoked (0/1)
+    pub target: HeapPtr32,
+    pub handler: HeapPtr32,
+}
+
 /// Align byte size up to 8-byte GC cell boundary.
 #[inline(always)]
 pub const fn align8(n: usize) -> usize {
@@ -273,6 +350,13 @@ pub unsafe fn cell_byte_size(cell_ptr: *const u8) -> usize {
         CellKind::NativeFn => core::mem::size_of::<NativeFnCell>(),
         CellKind::ArrayBuffer => core::mem::size_of::<ArrayBufferCell>(),
         CellKind::TypedArray => core::mem::size_of::<TypedArrayCell>(),
+        CellKind::BigInt => core::mem::size_of::<BigIntCell>(),
+        CellKind::Promise => core::mem::size_of::<PromiseCell>(),
+        CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet => {
+            core::mem::size_of::<CollectionCell>()
+        }
+        CellKind::RegExp => core::mem::size_of::<RegExpCell>(),
+        CellKind::Proxy => core::mem::size_of::<ProxyCell>(),
     }
 }
 
@@ -290,4 +374,9 @@ const _: () = {
     assert!(core::mem::size_of::<NativeFnCell>() == 24);
     assert!(core::mem::size_of::<ArrayBufferCell>() == 24);
     assert!(core::mem::size_of::<TypedArrayCell>() == 32);
+    assert!(core::mem::size_of::<BigIntCell>() == 24);
+    assert!(core::mem::size_of::<PromiseCell>() == 24);
+    assert!(core::mem::size_of::<CollectionCell>() == 24);
+    assert!(core::mem::size_of::<RegExpCell>() == 32);
+    assert!(core::mem::size_of::<ProxyCell>() == 16);
 };
