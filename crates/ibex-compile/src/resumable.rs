@@ -44,7 +44,6 @@ pub(crate) fn expr_suspends(expr: &Expression<'_>) -> bool {
         Expression::YieldExpression(_) | Expression::AwaitExpression(_) => true,
         Expression::FunctionExpression(_)
         | Expression::ArrowFunctionExpression(_)
-        | Expression::ClassExpression(_)
         | Expression::NumericLiteral(_)
         | Expression::BooleanLiteral(_)
         | Expression::NullLiteral(_)
@@ -54,6 +53,9 @@ pub(crate) fn expr_suspends(expr: &Expression<'_>) -> bool {
         | Expression::Identifier(_)
         | Expression::ThisExpression(_)
         | Expression::Super(_) => false,
+        Expression::ClassExpression(c) => class_suspends(c),
+        Expression::JSXElement(e) => jsx_element_suspends(e),
+        Expression::JSXFragment(f) => jsx_children_suspend(&f.children),
         Expression::ParenthesizedExpression(e) => expr_suspends(&e.expression),
         Expression::TSAsExpression(e) => expr_suspends(&e.expression),
         Expression::TSSatisfiesExpression(e) => expr_suspends(&e.expression),
@@ -177,6 +179,68 @@ fn maybe_default_suspends(t: &AssignmentTargetMaybeDefault<'_>) -> bool {
         }
         other => target_suspends(other.to_assignment_target()),
     }
+}
+
+pub(crate) fn pattern_suspends(p: &BindingPattern<'_>) -> bool {
+    match p {
+        BindingPattern::BindingIdentifier(_) => false,
+        BindingPattern::AssignmentPattern(a) => {
+            pattern_suspends(&a.left) || expr_suspends(&a.right)
+        }
+        BindingPattern::ArrayPattern(a) => {
+            a.elements.iter().flatten().any(pattern_suspends)
+                || a.rest.as_ref().is_some_and(|r| pattern_suspends(&r.argument))
+        }
+        BindingPattern::ObjectPattern(o) => {
+            o.properties.iter().any(|prop| {
+                prop.key.as_expression().is_some_and(expr_suspends)
+                    || pattern_suspends(&prop.value)
+            }) || o.rest.as_ref().is_some_and(|r| pattern_suspends(&r.argument))
+        }
+    }
+}
+
+fn class_suspends(c: &Class<'_>) -> bool {
+    c.heritage
+        .as_ref()
+        .is_some_and(|h| expr_suspends(&h.expression))
+        || c.body.body.iter().any(|el| match el {
+            ClassElement::MethodDefinition(m) => {
+                m.key.as_expression().is_some_and(expr_suspends)
+            }
+            ClassElement::PropertyDefinition(p) => {
+                p.key.as_expression().is_some_and(expr_suspends)
+            }
+            _ => false,
+        })
+}
+
+pub(crate) fn jsx_element_suspends(e: &JSXElement<'_>) -> bool {
+    e.opening_element.attributes.iter().any(|attr| match attr {
+        JSXAttributeItem::Attribute(a) => match &a.value {
+            Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                !matches!(c.expression, JSXExpression::EmptyExpression(_))
+                    && expr_suspends(c.expression.to_expression())
+            }
+            Some(JSXAttributeValue::Element(inner)) => jsx_element_suspends(inner),
+            Some(JSXAttributeValue::Fragment(f)) => jsx_children_suspend(&f.children),
+            _ => false,
+        },
+        JSXAttributeItem::SpreadAttribute(s) => expr_suspends(&s.argument),
+    }) || jsx_children_suspend(&e.children)
+}
+
+pub(crate) fn jsx_children_suspend(children: &[JSXChild<'_>]) -> bool {
+    children.iter().any(|child| match child {
+        JSXChild::Text(_) => false,
+        JSXChild::ExpressionContainer(c) => {
+            !matches!(c.expression, JSXExpression::EmptyExpression(_))
+                && expr_suspends(c.expression.to_expression())
+        }
+        JSXChild::Element(e) => jsx_element_suspends(e),
+        JSXChild::Fragment(f) => jsx_children_suspend(&f.children),
+        JSXChild::Spread(s) => expr_suspends(&s.expression),
+    })
 }
 
 impl<'a> Lower<'_, '_, 'a> {
@@ -867,6 +931,11 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.emit_private_get(fn_reg, obj, class_id, priv_idx)?;
                     callee_slot = self.spill(fn_reg)?;
                 }
+                Expression::ChainExpression(ch) => {
+                    let (fn_reg, recv_reg) = self.chain_with_receiver(&ch.expression)?;
+                    callee_slot = self.spill(fn_reg)?;
+                    recv_slot = self.spill(recv_reg)?;
+                }
                 _ => {
                     let fn_reg = self.expr(callee)?;
                     callee_slot = self.spill(fn_reg)?;
@@ -893,6 +962,30 @@ impl<'a> Lower<'_, '_, 'a> {
             self.release(mark);
         }
 
+        self.resumable_finish_call(callee_slot, recv_slot, arguments, dst, construct, has_spread)?;
+
+        if optional {
+            self.ir.jump(end);
+            self.ir.bind(skip);
+            self.emit(Opcode::LoadUndef, &[dst]);
+            self.ir.bind(end);
+        }
+        self.release(mark);
+        self.release_spill(spill_mark);
+        Ok(())
+    }
+
+    pub(crate) fn resumable_finish_call(
+        &mut self,
+        callee_slot: u32,
+        recv_slot: u32,
+        arguments: &[Argument<'a>],
+        dst: u8,
+        construct: bool,
+        has_spread: bool,
+    ) -> Result<()> {
+        let spill_mark = self.spill_mark();
+        let mark = self.mark();
         if has_spread {
             let arr = self.alloc()?;
             self.emit_u16(Opcode::NewArray, arr, 0);
@@ -960,13 +1053,6 @@ impl<'a> Lower<'_, '_, 'a> {
                     &[dst, base, arguments.len() as u8],
                 );
             }
-        }
-
-        if optional {
-            self.ir.jump(end);
-            self.ir.bind(skip);
-            self.emit(Opcode::LoadUndef, &[dst]);
-            self.ir.bind(end);
         }
         self.release(mark);
         self.release_spill(spill_mark);

@@ -59,22 +59,17 @@ impl<'a> Facts<'a> {
             ..Self::default()
         };
         for node in nodes.iter() {
-            if matches!(node.kind(), AstKind::ThisExpression(_)) {
+            if matches!(node.kind(), AstKind::ThisExpression(_) | AstKind::Super(_)) {
                 let mut owner = analysis.owner(node.scope_id());
                 while analysis.functions[owner as usize].is_arrow() {
                     if analysis.derived_this_target.contains_key(&owner) {
                         break;
                     }
                     facts.arrow_this[owner as usize] = true;
-                    let Unit::Arrow(arrow) = analysis.functions[owner as usize] else {
-                        unreachable!()
+                    let Some(parent) = analysis.effective_parent_function(owner) else {
+                        break;
                     };
-                    owner = analysis.owner(
-                        analysis
-                            .scoping
-                            .scope_parent_id(arrow.scope_id.get().unwrap())
-                            .unwrap(),
-                    );
+                    owner = parent;
                 }
             }
             if let AstKind::ForStatement(statement) = node.kind() {

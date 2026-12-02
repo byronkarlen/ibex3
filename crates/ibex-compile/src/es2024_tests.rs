@@ -528,3 +528,103 @@ fn composed_es2024_lowering_matches_node() {
         check(source, expected);
     }
 }
+
+#[test]
+fn review_blocker_and_major_regressions_match_node() {
+    for (source, expected) in [
+        // B1: static block with local variables, `this`, and `super`
+        (
+            "class A{static {let t=10;this.v=t+5;}}class B extends A{static {let d=7;this.w=super.v+d;}}function benchMain(){return A.v*100+B.w;}",
+            "1522",
+        ),
+        // B3: super.m() / super.x in arrows, async methods, and generator methods WITHOUT `this`
+        (
+            "class A{m(){return this.val*2;}get g(){return this.val+1;}}class B extends A{val=5;async n(){await Promise.resolve();return super.m()+super.g;}*gen(){yield super.m();return super.g;}k(){return [1].map(()=>super.m())[0];}}async function benchMain(){const b=new B();const a=await b.n();const it=b.gen();const g1=it.next().value;const g2=it.next().value;return a*1000+g1*10+g2+b.k();}",
+            "16116",
+        ),
+        // B4.1: super.m(await x) and super[yield k](yield x)
+        (
+            "class A{add(a,b){return this.base+a+b;}}class B extends A{base=100;async f(){return super.add(await Promise.resolve(4),await Promise.resolve(5));}*g(){return yield super[yield 'k'](yield 2,yield 3);}}async function benchMain(){const b=new B();const r1=await b.f();const it=b.g();it.next();it.next('add');it.next(10);it.next(20);const r2=it.next(99).value;return r1*1000+r2;}",
+            "109099",
+        ),
+        // B4.2: Optional chains suspending across live temporaries (`o?.[await k]`, `o?.a[await k]`,
+        // `delete o?.[await k]`, `o?.m(await x)`, `f?.(await x)`) + `(o?.m)()` receiver preservation
+        (
+            "async function benchMain(){const o={a:{x:3},y:4,k:5,m(v){return this.y+v;}};const f=v=>v*2;const r1=o?.[await Promise.resolve('y')];const r2=o?.a[await Promise.resolve('x')];const r3=o?.m(await Promise.resolve(6));const r4=f?.(await Promise.resolve(7));const d=delete o?.[await Promise.resolve('k')];const r5=(o?.m)(2);let bad=0;try{(null?.m)();}catch(e){bad=+(e instanceof TypeError);}return r1+r2+r3+r4+r5+ +d+('k' in o?100:0)+bad;}",
+            "39",
+        ),
+        // B4.3: `delete obj[yield k]` and `delete obj[await k]`
+        (
+            "async function fa(o){return delete o[await Promise.resolve('a')];}function* fg(o){return delete o[yield 1];}async function benchMain(){const o={a:1,b:2};const d1=await fa(o);const g=fg(o);g.next();const d2=g.next('b').value;return +d1*100+ +d2*10+Object.keys(o).length;}",
+            "110",
+        ),
+        // B4.4: `++`/`--` on computed/static/private targets when operand suspends
+        (
+            "class C{#f=10;async run(){const o={p:1,k:5};const getO=async()=>o;const getK=async()=>'k';const getSelf=async()=>this;const a=o[await getK()]++;const b=++(await getO())[await getK()];const c=(await getO()).p++;const d=(await getSelf()).#f++;return a*1000+b*100+c*10+d+this.#f;}}async function benchMain(){return await new C().run();}",
+            "5731",
+        ),
+        // B4.5: Destructuring defaults containing `await`/`yield` (array, object, for..of, assignment)
+        (
+            "function* fg(xs){const [a=yield 10,b=yield 20]=xs;return a+b;}async function benchMain(){const g=fg([undefined,3]);g.next();const r1=g.next(7).value;const {x=await Promise.resolve(4),y=await Promise.resolve(5)}={x:undefined,y:2};let sum=0;for(const [p=await Promise.resolve(9),q] of [[undefined,1],[2,3]]){sum+=p+q;}let u=0;([u=await Promise.resolve(8)]=[undefined]);return r1*1000+(x+y)*100+sum*10+u;}",
+            "10758",
+        ),
+        // M1: Loop/factory-evaluated classes keep distinct `super` bases and `#private` brands
+        (
+            "class B1{tag(){return 10;}}class B2{tag(){return 20;}}function makeLoop(){const out=[];for(const B of [B1,B2]){out.push(class extends B{#v=0;constructor(v){super();this.#v=v;}read(){return this.#v+super.tag();}static peek(o){return o.#v;}});}return out;}function benchMain(){const [C1,C2]=makeLoop();const i1=new C1(1),i2=new C2(2);let cross=0;try{C1.peek(i2);}catch(e){cross=+(e instanceof TypeError);}return i1.read()*100+i2.read()+cross*10000;}",
+            "11122",
+        ),
+        // M3: Per-iteration `let` bindings captured by closures inside async & generator loops
+        (
+            "async function fa(){const fs=[];for(let i=0;i<3;i++){fs.push(()=>i);await Promise.resolve();}return fs[0]()*100+fs[1]()*10+fs[2]();}function* fg(){const fs=[];for(const x of [4,5,6]){fs.push(()=>x);yield x;}return fs[0]()*100+fs[1]()*10+fs[2]();}async function benchMain(){const a=await fa();const g=fg();g.next();g.next();g.next();const b=g.next().value;return a*1000+b;}",
+            "12456",
+        ),
+        // M9: Field-initializer arrow using `super.m()` + base-class `super.toString()` without `extends`
+        (
+            "class A{m(){return this.v+1;}}class B extends A{v=9;fn=()=>super.m();}class Plain{m(){return typeof super.toString;}static s(){return typeof super.call;}}function benchMain(){const b=new B();return b.fn()*100+(new Plain().m()==='function'?10:0)+(Plain.s()==='function'?1:0);}",
+            "1011",
+        ),
+        // Minor: `#toString` / `#__proto__` on null-prototype private record + re-entrant iterator_close
+        (
+            "class C{#toString=7;#__proto__=8;sum(){return this.#toString+this.#__proto__;}}function benchMain(){let closes=0;const it={[Symbol.iterator](){return {next(){return {done:false,value:1};},return(){closes++;return {done:true};}};}};for(const x of it){break;}return new C().sum()*10+closes;}",
+            "151",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn typescript_enums_namespaces_and_jsx_regressions() {
+    let ts_opts = CompileOptions {
+        is_typescript: true,
+        filename: "test.ts".into(),
+    };
+    let tsx_opts = CompileOptions {
+        is_typescript: true,
+        filename: "test.tsx".into(),
+    };
+
+    // M5: TS enums — sibling references (`AB = A | B`), auto-increment after constant expr,
+    // runtime reverse mapping for computed numeric members, and declaration merging
+    check_options(
+        "enum F{A=1,B=2,AB=A|B,Next}enum F{Extra=10}function getN(){return 42;}function getS(){return 'hi';}enum D{N=getN(),S=getS()}function benchMain(){return F.AB*1000+F.Next*100+F.Extra+(F[3]==='AB'?1:0)+(D[42]==='N'?2:0)+(D['hi']===undefined?4:0);}",
+        "3417",
+        &ts_opts,
+    );
+
+    // M6: TS namespaces — declaration merging (namespace+namespace, function+namespace,
+    // nested `namespace A.B` merging)
+    check_options(
+        "namespace NS{export const a=1;}namespace NS{export const b=2;}function Fn(){return 5;}namespace Fn{export const k=7;}namespace A.B{export const x=10;}namespace A.B{export const y=20;}function benchMain(){return NS.a+NS.b+Fn()+Fn.k+A.B.x+A.B.y;}",
+        "45",
+        &ts_opts,
+    );
+
+    // M4 + B4.6: JSX lexical `React`, inline whitespace preservation, multi-line whitespace
+    // collapsing, HTML entity decoding, spread children, and async suspending props/children
+    check_options(
+        "async function benchMain(){const React={Fragment:'FRAG',createElement(tag,props){const kids=[];for(let i=2;i<arguments.length;i++)kids.push(arguments[i]);return JSON.stringify([tag,props,kids]);}};const items=['x','y'];const a=<div>Hello {await Promise.resolve('world')} &amp; &#65;</div>;const b=<span a={await Promise.resolve(1)} b={await Promise.resolve(2)}>{...items}</span>;const c=<>\n  foo\n  bar\n</>;return a+'|'+b+'|'+c;}",
+        "[\"div\",null,[\"Hello \",\"world\",\" & A\"]]|[\"span\",{\"a\":1,\"b\":2},[\"x\",\"y\"]]|[\"FRAG\",null,[\"foo bar\"]]",
+        &tsx_opts,
+    );
+}

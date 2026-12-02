@@ -164,6 +164,64 @@ impl<'a> Lower<'_, '_, 'a> {
         let ctor_fn = info.ctor_fn;
         let init_fn = info.init_fn;
 
+        // Allocate fresh synthetic cells per class evaluation so repeated evaluations of a class
+        // in a loop/factory never overwrite an earlier class's `super` base, brand, or privates.
+        let mut class_synths: Vec<SynthId> = self
+            .analysis
+            .synth_owners
+            .keys()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    *s,
+                    SynthId::ClassBase(cid)
+                        | SynthId::ClassCtor(cid)
+                        | SynthId::ClassInit(cid)
+                        | SynthId::ClassBrand(cid)
+                        | SynthId::ClassPrivate(cid, _)
+                        | SynthId::ClassComputedKey(cid, _)
+                        if cid == class_id
+                ) && self.analysis.is_synth_cell(*s)
+            })
+            .collect();
+        class_synths.sort();
+        let class_header_suspends = self.is_resumable()
+            && (class
+                .heritage
+                .as_ref()
+                .is_some_and(|h| crate::resumable::expr_suspends(&h.expression))
+                || class.body.body.iter().any(|el| match el {
+                    ClassElement::MethodDefinition(m) => {
+                        m.key.as_expression().is_some_and(crate::resumable::expr_suspends)
+                    }
+                    ClassElement::PropertyDefinition(p) => {
+                        p.key.as_expression().is_some_and(crate::resumable::expr_suspends)
+                    }
+                    _ => false,
+                }));
+        let mut swapped_upvals: Vec<(SynthId, u8)> = Vec::new();
+        for synth in class_synths {
+            if let Some(&reg) = self.synth_locals.get(&synth) {
+                let m = self.mark();
+                let undef = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[undef]);
+                self.emit(Opcode::NewCell, &[reg, undef]);
+                self.release(m);
+            } else if self.is_resumable()
+                && !class_header_suspends
+                && let Some(&old_reg) = self.synth_upvalues.get(&synth)
+            {
+                let fresh = self.alloc()?;
+                let m = self.mark();
+                let undef = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[undef]);
+                self.emit(Opcode::NewCell, &[fresh, undef]);
+                self.release(m);
+                self.synth_upvalues.insert(synth, fresh);
+                swapped_upvals.push((synth, old_reg));
+            }
+        }
+
         // 1. Evaluate heritage (superclass) expression if present.
         let base_reg = if let Some(heritage) = &class.heritage {
             let b = self.expr(&heritage.expression)?;
@@ -358,6 +416,9 @@ impl<'a> Lower<'_, '_, 'a> {
         }
 
         let _ = has_heritage;
+        for (synth, old_reg) in swapped_upvals {
+            self.synth_upvalues.insert(synth, old_reg);
+        }
         self.release(mark);
         Ok(())
     }
@@ -388,8 +449,16 @@ impl<'a> Lower<'_, '_, 'a> {
                 "Cannot initialize private fields twice on the same object",
             )?;
             self.ir.bind(ok);
+            // Use a null-prototype object so private names like `#toString` or `#__proto__`
+            // never collide with Object.prototype properties.
+            let obj_ctor = self.alloc()?;
+            self.get_global(obj_ctor, "Object")?;
+            let create_fn = self.alloc()?;
+            self.get_id(create_fn, obj_ctor, "create")?;
+            let null_reg = self.alloc()?;
+            self.emit(Opcode::LoadNull, &[null_reg]);
             let rec = self.alloc()?;
-            self.emit(Opcode::NewObject, &[rec, 4]);
+            self.call_registers(rec, create_fn, Some(obj_ctor), &[null_reg])?;
             let set_fn = self.alloc()?;
             self.get_id(set_fn, wm, "set")?;
             let ign = self.alloc()?;
@@ -686,13 +755,24 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     fn super_target_and_receiver(&mut self, ctx: MethodClassCtx) -> Result<(u8, u8)> {
+        let has_heritage = self.analysis.classes[ctx.class_id as usize].has_heritage;
         let target = self.alloc()?;
-        let base = self.alloc()?;
-        self.load_synth(base, SynthId::ClassBase(ctx.class_id))?;
-        if ctx.is_static {
-            self.mov(target, base);
+        if has_heritage {
+            let base = self.alloc()?;
+            self.load_synth(base, SynthId::ClassBase(ctx.class_id))?;
+            if ctx.is_static {
+                self.mov(target, base);
+            } else {
+                self.get_id(target, base, "prototype")?;
+            }
+        } else if ctx.is_static {
+            let fn_ctor = self.alloc()?;
+            self.get_global(fn_ctor, "Function")?;
+            self.get_id(target, fn_ctor, "prototype")?;
         } else {
-            self.get_id(target, base, "prototype")?;
+            let obj_ctor = self.alloc()?;
+            self.get_global(obj_ctor, "Object")?;
+            self.get_id(target, obj_ctor, "prototype")?;
         }
         let recv = self.alloc()?;
         self.load_this(recv)?;

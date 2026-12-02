@@ -315,30 +315,30 @@ impl<'a> Analysis<'a> {
             let computed_slots = self.classes[class_id as usize].computed_key_slots.clone();
             let class = self.classes[class_id as usize].class;
 
+            self.fn_class_ctx.insert(
+                ctor_fn,
+                MethodClassCtx {
+                    class_id,
+                    is_static: false,
+                },
+            );
             if has_heritage {
                 self.capture_synth(ctor_fn, SynthId::ClassBase(class_id));
-                self.fn_class_ctx.insert(
-                    ctor_fn,
-                    MethodClassCtx {
-                        class_id,
-                        is_static: false,
-                    },
-                );
             }
             if let Some(init_id) = init_fn {
                 self.capture_synth(ctor_fn, SynthId::ClassInit(class_id));
                 if has_inst_priv {
                     self.capture_synth(init_id, SynthId::ClassBrand(class_id));
                 }
+                self.fn_class_ctx.insert(
+                    init_id,
+                    MethodClassCtx {
+                        class_id,
+                        is_static: false,
+                    },
+                );
                 if has_heritage {
                     self.capture_synth(init_id, SynthId::ClassBase(class_id));
-                    self.fn_class_ctx.insert(
-                        init_id,
-                        MethodClassCtx {
-                            class_id,
-                            is_static: false,
-                        },
-                    );
                 }
                 for (elem_idx, element) in class.body.body.iter().enumerate() {
                     if matches!(element, ClassElement::PropertyDefinition(p) if !p.r#static && !p.declare && !p.r#type.is_abstract())
@@ -355,58 +355,61 @@ impl<'a> Analysis<'a> {
                     && let Some(scope) = m.value.scope_id.get()
                 {
                     let m_fn = self.function_ids[&scope];
+                    self.fn_class_ctx.insert(
+                        m_fn,
+                        MethodClassCtx {
+                            class_id,
+                            is_static: m.r#static,
+                        },
+                    );
                     if has_heritage {
                         self.capture_synth(m_fn, SynthId::ClassBase(class_id));
-                        self.fn_class_ctx.insert(
-                            m_fn,
-                            MethodClassCtx {
-                                class_id,
-                                is_static: m.r#static,
-                            },
-                        );
                     }
                 }
             }
             for sb_fn in static_blocks {
+                self.fn_class_ctx.insert(
+                    sb_fn,
+                    MethodClassCtx {
+                        class_id,
+                        is_static: true,
+                    },
+                );
                 if has_heritage {
                     self.capture_synth(sb_fn, SynthId::ClassBase(class_id));
-                    self.fn_class_ctx.insert(
-                        sb_fn,
-                        MethodClassCtx {
-                            class_id,
-                            is_static: true,
-                        },
-                    );
                 }
             }
             for sf_fn in static_field_fns {
+                self.fn_class_ctx.insert(
+                    sf_fn,
+                    MethodClassCtx {
+                        class_id,
+                        is_static: true,
+                    },
+                );
                 if has_heritage {
                     self.capture_synth(sf_fn, SynthId::ClassBase(class_id));
-                    self.fn_class_ctx.insert(
-                        sf_fn,
-                        MethodClassCtx {
-                            class_id,
-                            is_static: true,
-                        },
-                    );
                 }
             }
         }
 
-        // 9. Propagate `fn_class_ctx` and `derived_this_target` into nested arrows.
+        // 9. Propagate `fn_class_ctx` and `derived_this_target` into nested arrows
+        // (including arrows inside instance/static field initializers).
         for id in 0..self.functions.len() as u16 {
             if !self.functions[id as usize].is_arrow() {
                 continue;
             }
             let mut cur = id;
-            while let Some(parent) = self.parent_function(cur) {
+            while let Some(parent) = self.effective_parent_function(cur) {
                 if let Some(&ctor_fn) = self.derived_this_target.get(&parent) {
                     self.derived_this_target.insert(id, ctor_fn);
                     self.capture_synth(id, SynthId::DerivedThis(ctor_fn));
                 }
                 if let Some(&ctx) = self.fn_class_ctx.get(&parent) {
                     self.fn_class_ctx.insert(id, ctx);
-                    self.capture_synth(id, SynthId::ClassBase(ctx.class_id));
+                    if self.classes[ctx.class_id as usize].has_heritage {
+                        self.capture_synth(id, SynthId::ClassBase(ctx.class_id));
+                    }
                 }
                 if !self.functions[parent as usize].is_arrow() {
                     break;
@@ -478,9 +481,11 @@ impl<'a> Analysis<'a> {
                 "TypeError",
             ]);
         }
-        if has_any_heritage {
+        if has_any_heritage || nodes.iter().any(|n| matches!(n.kind(), AstKind::Super(_))) {
             self.add_atoms([
                 "Object",
+                "Function",
+                "prototype",
                 "setPrototypeOf",
                 "Reflect",
                 "get",
@@ -491,7 +496,7 @@ impl<'a> Analysis<'a> {
             ]);
         }
         if has_any_priv {
-            self.add_atoms(["WeakMap", "has", "get", "set", "TypeError"]);
+            self.add_atoms(["WeakMap", "Object", "create", "has", "get", "set", "TypeError"]);
         }
         Ok(())
     }
@@ -499,7 +504,7 @@ impl<'a> Analysis<'a> {
     /// Returns the effective lowering function for an AST node: if the node lies directly
     /// inside an instance/static `PropertyDefinition.value` (not inside a deeper function),
     /// returns `ClassFieldInit` or `ClassStaticField` instead of `class.owner_fn`.
-    fn effective_owner_for_span(
+    pub(crate) fn effective_owner_for_span(
         &self,
         scope_id: oxc_semantic::ScopeId,
         span: oxc_span::Span,

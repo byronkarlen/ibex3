@@ -528,6 +528,21 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.emit(Opcode::LoadCell, &[value, cell]);
                     self.emit(Opcode::NewCell, &[cell, value]);
                     self.release(mark);
+                } else if self.is_resumable()
+                    && self.analysis.resumable_boxed_lets.contains(&symbol)
+                {
+                    let cell = self.cell(symbol)?;
+                    let old_box = self.alloc()?;
+                    let zero = self.alloc()?;
+                    let value = self.alloc()?;
+                    let new_box = self.alloc()?;
+                    self.emit(Opcode::LoadCell, &[old_box, cell]);
+                    self.emit(Opcode::LoadZero, &[zero]);
+                    self.emit(Opcode::GetByVal, &[value, old_box, zero]);
+                    self.emit_u16(Opcode::NewArray, new_box, 1);
+                    self.emit(Opcode::PutByVal, &[new_box, zero, value]);
+                    self.emit(Opcode::StoreCell, &[cell, new_box]);
+                    self.release(mark);
                 }
             }
         }

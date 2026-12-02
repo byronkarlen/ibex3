@@ -6,8 +6,9 @@
 //! @ref LLP 0002#1-core-principle-verify-what-justifies-unsafe-and-security-not-the-entire-js-library — Target 2 verifier soundness
 
 use crate::format::{
-    EXC_SIZE, FUNC_DEBUG_ENTRY_SIZE, FUNC_META_SIZE, HEADER_SIZE, IBC_FLAG_HAS_DEBUG, IBC_MAGIC,
-    IBC_VERSION, IbcHeader, LINE_ENTRY_SIZE, ModuleView, rd_u16, rd_u32,
+    EXC_SIZE, FUNC_DEBUG_ENTRY_SIZE, FUNC_META_SIZE, HEADER_SIZE, IBC_FLAG_DEBUG_FUNC_FILE,
+    IBC_FLAG_HAS_DEBUG, IBC_MAGIC, IBC_VERSION, IbcHeader, LEGACY_FUNC_DEBUG_ENTRY_SIZE,
+    LINE_ENTRY_SIZE, ModuleView, rd_u16, rd_u32,
 };
 use crate::opcode::Opcode;
 use crate::spec::OperandKind;
@@ -84,7 +85,15 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
     check_range(bytes.len(), header.code_off, header.code_len, 1, "code")?;
     check_range(bytes.len(), header.exc_off, header.num_exc, EXC_SIZE, "exc")?;
 
-    if (header.flags & IBC_FLAG_HAS_DEBUG) != 0 {
+    let has_debug = (header.flags & IBC_FLAG_HAS_DEBUG) != 0;
+    let has_func_file = (header.flags & IBC_FLAG_DEBUG_FUNC_FILE) != 0;
+    if has_func_file && !has_debug {
+        return Err(VerifyError::new(
+            "debug.flags",
+            "IBC_FLAG_DEBUG_FUNC_FILE requires IBC_FLAG_HAS_DEBUG",
+        ));
+    }
+    if has_debug {
         let debug_off = (header.funcs_off as usize)
             .checked_add(
                 (header.num_functions as usize)
@@ -103,9 +112,14 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
                 "debug source file string id out of bounds",
             ));
         }
+        let stride = if has_func_file {
+            FUNC_DEBUG_ENTRY_SIZE
+        } else {
+            LEGACY_FUNC_DEBUG_ENTRY_SIZE
+        };
         let idx_off = debug_off + 8;
         let idx_len = (header.num_functions as usize)
-            .checked_mul(FUNC_DEBUG_ENTRY_SIZE)
+            .checked_mul(stride)
             .ok_or_else(|| VerifyError::new("debug.overflow", "debug index size overflow"))?;
         let entries_off = idx_off
             .checked_add(idx_len)
@@ -122,14 +136,16 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
                 "debug line table exceeds file length",
             ));
         }
-        for fn_id in 0..header.num_functions as usize {
-            let entry_off = idx_off + fn_id * FUNC_DEBUG_ENTRY_SIZE;
-            let raw_src = rd_u32(bytes, entry_off + 8);
-            if raw_src > header.num_strings {
-                return Err(VerifyError::new(
-                    "debug.func_source_file",
-                    "debug per-function source file string id out of bounds",
-                ));
+        if has_func_file {
+            for fn_id in 0..header.num_functions as usize {
+                let entry_off = idx_off + fn_id * FUNC_DEBUG_ENTRY_SIZE;
+                let raw_src = rd_u32(bytes, entry_off + 8);
+                if raw_src > header.num_strings {
+                    return Err(VerifyError::new(
+                        "debug.func_source_file",
+                        "debug per-function source file string id out of bounds",
+                    ));
+                }
             }
         }
     }

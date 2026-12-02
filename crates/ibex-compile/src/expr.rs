@@ -389,16 +389,27 @@ impl<'a> Lower<'_, '_, 'a> {
 
     fn unary(&mut self, expression: &UnaryExpression<'a>, dst: u8) -> Result<()> {
         if expression.operator.as_str() == "delete" {
-            match &expression.argument {
+            match crate::ts::unwrap_parens_and_ts(&expression.argument) {
                 Expression::StaticMemberExpression(e) => {
                     let obj = self.expr(&e.object)?;
                     let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
                     self.emit(Opcode::DeleteById, &[dst, obj, a, b]);
                 }
                 Expression::ComputedMemberExpression(e) => {
-                    let obj = self.expr(&e.object)?;
-                    let key = self.expr(&e.expression)?;
-                    self.emit(Opcode::DeleteByVal, &[dst, obj, key]);
+                    if self.is_resumable() && expr_suspends(&e.expression) {
+                        let sm = self.spill_mark();
+                        let obj = self.expr(&e.object)?;
+                        let obj_slot = self.spill(obj)?;
+                        let key = self.expr(&e.expression)?;
+                        let obj2 = self.alloc()?;
+                        self.load_spill(obj2, obj_slot)?;
+                        self.emit(Opcode::DeleteByVal, &[dst, obj2, key]);
+                        self.release_spill(sm);
+                    } else {
+                        let obj = self.expr(&e.object)?;
+                        let key = self.expr(&e.expression)?;
+                        self.emit(Opcode::DeleteByVal, &[dst, obj, key]);
+                    }
                 }
                 Expression::ChainExpression(e) => {
                     self.delete_chain(&e.expression, dst)?;
@@ -471,6 +482,15 @@ impl<'a> Lower<'_, '_, 'a> {
                 if matches!(e.object, Expression::Super(_)) {
                     let key = self.expr(&e.expression)?;
                     Ok(Place::SuperProperty(Key::Register(key)))
+                } else if self.is_resumable() && expr_suspends(&e.expression) {
+                    let sm = self.spill_mark();
+                    let obj = self.expr(&e.object)?;
+                    let obj_slot = self.spill(obj)?;
+                    let key = self.expr(&e.expression)?;
+                    let obj2 = self.alloc()?;
+                    self.load_spill(obj2, obj_slot)?;
+                    self.release_spill(sm);
+                    Ok(Place::Property(obj2, Key::Register(key)))
                 } else {
                     let obj = self.expr(&e.object)?;
                     let key = self.expr(&e.expression)?;
@@ -512,6 +532,15 @@ impl<'a> Lower<'_, '_, 'a> {
                 if matches!(e.object, Expression::Super(_)) {
                     let key = self.expr(&e.expression)?;
                     Ok(Place::SuperProperty(Key::Register(key)))
+                } else if self.is_resumable() && expr_suspends(&e.expression) {
+                    let sm = self.spill_mark();
+                    let obj = self.expr(&e.object)?;
+                    let obj_slot = self.spill(obj)?;
+                    let key = self.expr(&e.expression)?;
+                    let obj2 = self.alloc()?;
+                    self.load_spill(obj2, obj_slot)?;
+                    self.release_spill(sm);
+                    Ok(Place::Property(obj2, Key::Register(key)))
                 } else {
                     let obj = self.expr(&e.object)?;
                     let key = self.expr(&e.expression)?;
@@ -610,10 +639,13 @@ impl<'a> Lower<'_, '_, 'a> {
         optional: bool,
     ) -> Result<()> {
         let callee = crate::ts::unwrap_parens_and_ts(callee);
+        if !construct && !optional && matches!(callee, Expression::Super(_)) {
+            return self.emit_super_call(arguments, dst);
+        }
+        if self.is_resumable() && (expr_suspends(callee) || args_suspend(arguments)) {
+            return self.resumable_call(callee, arguments, dst, construct, optional);
+        }
         if !construct && !optional {
-            if matches!(callee, Expression::Super(_)) {
-                return self.emit_super_call(arguments, dst);
-            }
             if let Expression::StaticMemberExpression(e) = callee
                 && matches!(e.object, Expression::Super(_))
             {
@@ -626,9 +658,6 @@ impl<'a> Lower<'_, '_, 'a> {
                 let key = self.expr(&e.expression)?;
                 return self.emit_super_method_call(&Key::Register(key), arguments, dst);
             }
-        }
-        if self.is_resumable() && (expr_suspends(callee) || args_suspend(arguments)) {
-            return self.resumable_call(callee, arguments, dst, construct, optional);
         }
         if arguments.iter().any(|a| a.as_expression().is_none()) {
             return self.spread_call(callee, arguments, dst, construct);
@@ -656,7 +685,8 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 Expression::StaticMemberExpression(_)
                 | Expression::ComputedMemberExpression(_)
-                | Expression::PrivateFieldExpression(_) => {}
+                | Expression::PrivateFieldExpression(_)
+                | Expression::ChainExpression(_) => {}
                 _ if arguments.len() <= 3 => {
                     let mark = self.mark();
                     let callee_reg = self.expr(callee)?;
@@ -698,6 +728,11 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.expr_into(&e.object, base + 1)?;
                     let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
                     self.emit_private_get(base, base + 1, class_id, priv_idx)?;
+                }
+                Expression::ChainExpression(ch) => {
+                    let (fn_reg, recv_reg) = self.chain_with_receiver(&ch.expression)?;
+                    self.mov(base, fn_reg);
+                    self.mov(base + 1, recv_reg);
                 }
                 _ => {
                     self.expr_into(callee, base)?;

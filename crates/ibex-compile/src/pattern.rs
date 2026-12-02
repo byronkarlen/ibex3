@@ -6,6 +6,7 @@ use oxc_ast::ast::*;
 use crate::{
     Result,
     lower::{Key, Lower},
+    resumable::{pattern_suspends, target_suspends},
 };
 
 impl<'a> Lower<'_, '_, 'a> {
@@ -34,10 +35,17 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.bind_pattern(&p.left, temp)?;
             }
             BindingPattern::ArrayPattern(p) => {
+                let spill_iter = self.is_resumable() && pattern_suspends(pattern);
+                let sm = self.spill_mark();
                 let (iterator, next, done) = self.open_iterator(value)?;
                 if p.elements.is_empty() && p.rest.is_none() {
                     self.iterator_close(iterator, done, false)?;
                 } else {
+                    let slots = if spill_iter {
+                        Some((self.spill(iterator)?, self.spill(next)?, self.spill(done)?))
+                    } else {
+                        None
+                    };
                     let exc = self.alloc()?;
                     let try_start = self.ir.label();
                     let try_end = self.ir.label();
@@ -46,44 +54,142 @@ impl<'a> Lower<'_, '_, 'a> {
                     let body_mark = self.mark();
                     self.ir.bind(try_start);
                     for binding in &p.elements {
+                        let (it, nx, dn) = if let Some((is, ns, ds)) = slots {
+                            let (it, nx, dn) = (self.alloc()?, self.alloc()?, self.alloc()?);
+                            self.load_spill(it, is)?;
+                            self.load_spill(nx, ns)?;
+                            self.load_spill(dn, ds)?;
+                            (it, nx, dn)
+                        } else {
+                            (iterator, next, done)
+                        };
                         if let Some(binding) = binding {
                             let item = self.alloc()?;
-                            self.iterator_step(iterator, next, done, Some(item))?;
+                            self.iterator_step(it, nx, dn, Some(item))?;
+                            if let Some((_, _, ds)) = slots {
+                                self.store_spill(ds, dn)?;
+                            }
                             self.bind_pattern(binding, item)?;
                         } else {
-                            self.iterator_step(iterator, next, done, None)?;
+                            self.iterator_step(it, nx, dn, None)?;
+                            if let Some((_, _, ds)) = slots {
+                                self.store_spill(ds, dn)?;
+                            }
                         }
                         self.release(body_mark);
                     }
                     if let Some(rest) = &p.rest {
-                        let array = self.iterator_rest(iterator, next, done)?;
+                        let (it, nx, dn) = if let Some((is, ns, ds)) = slots {
+                            let (it, nx, dn) = (self.alloc()?, self.alloc()?, self.alloc()?);
+                            self.load_spill(it, is)?;
+                            self.load_spill(nx, ns)?;
+                            self.load_spill(dn, ds)?;
+                            (it, nx, dn)
+                        } else {
+                            (iterator, next, done)
+                        };
+                        let array = self.iterator_rest(it, nx, dn)?;
+                        if let Some((_, _, ds)) = slots {
+                            self.store_spill(ds, dn)?;
+                        }
                         self.bind_pattern(&rest.argument, array)?;
                         self.release(body_mark);
                     }
                     self.ir.bind(try_end);
-                    self.iterator_close(iterator, done, false)?;
+                    let (it, dn) = if let Some((is, _, ds)) = slots {
+                        let (it, dn) = (self.alloc()?, self.alloc()?);
+                        self.load_spill(it, is)?;
+                        self.load_spill(dn, ds)?;
+                        (it, dn)
+                    } else {
+                        (iterator, done)
+                    };
+                    self.iterator_close(it, dn, false)?;
+                    if let Some((_, _, ds)) = slots {
+                        self.store_spill(ds, dn)?;
+                    }
                     self.ir.jump(end);
                     self.ir.bind(catch_label);
                     self.ir.handler(try_start, try_end, catch_label, exc);
-                    self.iterator_close(iterator, done, true)?;
+                    let (it, dn) = if let Some((is, _, ds)) = slots {
+                        let (it, dn) = (self.alloc()?, self.alloc()?);
+                        self.load_spill(it, is)?;
+                        self.load_spill(dn, ds)?;
+                        (it, dn)
+                    } else {
+                        (iterator, done)
+                    };
+                    self.iterator_close(it, dn, true)?;
+                    if let Some((_, _, ds)) = slots {
+                        self.store_spill(ds, dn)?;
+                    }
                     self.emit(Opcode::Throw, &[exc]);
                     self.ir.bind(end);
                 }
+                if spill_iter {
+                    self.release_spill(sm);
+                }
             }
             BindingPattern::ObjectPattern(p) => {
+                let spill_obj = self.is_resumable() && pattern_suspends(pattern);
+                let sm = self.spill_mark();
+                let val_slot = if spill_obj {
+                    Some(self.spill(value)?)
+                } else {
+                    None
+                };
+                enum SavedKey {
+                    Id(u16),
+                    Reg(u8),
+                    Spill(u32),
+                }
                 let mut excluded = Vec::new();
                 for property in &p.properties {
                     let key = self.rest_key(&property.key, p.rest.is_some())?;
+                    let saved = match key {
+                        Key::Id(a) => SavedKey::Id(a),
+                        Key::Register(r) if spill_obj => SavedKey::Spill(self.spill(r)?),
+                        Key::Register(r) => SavedKey::Reg(r),
+                    };
                     let property_mark = self.mark();
+                    let src_val = if let Some(vs) = val_slot {
+                        let r = self.alloc()?;
+                        self.load_spill(r, vs)?;
+                        r
+                    } else {
+                        value
+                    };
                     let item = self.alloc()?;
-                    self.get_key(item, value, &key)?;
+                    self.get_key(item, src_val, &key)?;
                     self.bind_pattern(&property.value, item)?;
                     self.release(property_mark);
-                    excluded.push(key);
+                    excluded.push(saved);
                 }
                 if let Some(rest) = &p.rest {
-                    let object = self.object_rest(value, &excluded)?;
+                    let src_val = if let Some(vs) = val_slot {
+                        let r = self.alloc()?;
+                        self.load_spill(r, vs)?;
+                        r
+                    } else {
+                        value
+                    };
+                    let mut excl_keys = Vec::with_capacity(excluded.len());
+                    for k in excluded {
+                        match k {
+                            SavedKey::Id(a) => excl_keys.push(Key::Id(a)),
+                            SavedKey::Reg(r) => excl_keys.push(Key::Register(r)),
+                            SavedKey::Spill(slot) => {
+                                let r = self.alloc()?;
+                                self.load_spill(r, slot)?;
+                                excl_keys.push(Key::Register(r));
+                            }
+                        }
+                    }
+                    let object = self.object_rest(src_val, &excl_keys)?;
                     self.bind_pattern(&rest.argument, object)?;
+                }
+                if spill_obj {
+                    self.release_spill(sm);
                 }
             }
         }
@@ -194,6 +300,8 @@ impl<'a> Lower<'_, '_, 'a> {
     ) -> Result<()> {
         let skip = self.ir.label();
         self.ir.branch(Opcode::JTrue, &[done], skip);
+        // Mark done BEFORE invoking `.return()` so re-entrant closes cannot run twice.
+        self.emit(Opcode::LoadTrue, &[done]);
         let mark = self.mark();
         let close_start = self.ir.label();
         let close_end = self.ir.label();
@@ -235,10 +343,17 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         match target {
             AssignmentTarget::ArrayAssignmentTarget(p) => {
+                let spill_iter = self.is_resumable() && target_suspends(target);
+                let sm = self.spill_mark();
                 let (iterator, next, done) = self.open_iterator(value)?;
                 if p.elements.is_empty() && p.rest.is_none() {
                     self.iterator_close(iterator, done, false)?;
                 } else {
+                    let slots = if spill_iter {
+                        Some((self.spill(iterator)?, self.spill(next)?, self.spill(done)?))
+                    } else {
+                        None
+                    };
                     let exc = self.alloc()?;
                     let try_start = self.ir.label();
                     let try_end = self.ir.label();
@@ -247,31 +362,95 @@ impl<'a> Lower<'_, '_, 'a> {
                     let body_mark = self.mark();
                     self.ir.bind(try_start);
                     for binding in &p.elements {
+                        let (it, nx, dn) = if let Some((is, ns, ds)) = slots {
+                            let (it, nx, dn) = (self.alloc()?, self.alloc()?, self.alloc()?);
+                            self.load_spill(it, is)?;
+                            self.load_spill(nx, ns)?;
+                            self.load_spill(dn, ds)?;
+                            (it, nx, dn)
+                        } else {
+                            (iterator, next, done)
+                        };
                         if let Some(binding) = binding {
                             let item = self.alloc()?;
-                            self.iterator_step(iterator, next, done, Some(item))?;
+                            self.iterator_step(it, nx, dn, Some(item))?;
+                            if let Some((_, _, ds)) = slots {
+                                self.store_spill(ds, dn)?;
+                            }
                             self.assign_default(binding, item)?;
                         } else {
-                            self.iterator_step(iterator, next, done, None)?;
+                            self.iterator_step(it, nx, dn, None)?;
+                            if let Some((_, _, ds)) = slots {
+                                self.store_spill(ds, dn)?;
+                            }
                         }
                         self.release(body_mark);
                     }
                     if let Some(rest) = &p.rest {
-                        let array = self.iterator_rest(iterator, next, done)?;
+                        let (it, nx, dn) = if let Some((is, ns, ds)) = slots {
+                            let (it, nx, dn) = (self.alloc()?, self.alloc()?, self.alloc()?);
+                            self.load_spill(it, is)?;
+                            self.load_spill(nx, ns)?;
+                            self.load_spill(dn, ds)?;
+                            (it, nx, dn)
+                        } else {
+                            (iterator, next, done)
+                        };
+                        let array = self.iterator_rest(it, nx, dn)?;
+                        if let Some((_, _, ds)) = slots {
+                            self.store_spill(ds, dn)?;
+                        }
                         self.assign_pattern(&rest.target, array)?;
                         self.release(body_mark);
                     }
                     self.ir.bind(try_end);
-                    self.iterator_close(iterator, done, false)?;
+                    let (it, dn) = if let Some((is, _, ds)) = slots {
+                        let (it, dn) = (self.alloc()?, self.alloc()?);
+                        self.load_spill(it, is)?;
+                        self.load_spill(dn, ds)?;
+                        (it, dn)
+                    } else {
+                        (iterator, done)
+                    };
+                    self.iterator_close(it, dn, false)?;
+                    if let Some((_, _, ds)) = slots {
+                        self.store_spill(ds, dn)?;
+                    }
                     self.ir.jump(end);
                     self.ir.bind(catch_label);
                     self.ir.handler(try_start, try_end, catch_label, exc);
-                    self.iterator_close(iterator, done, true)?;
+                    let (it, dn) = if let Some((is, _, ds)) = slots {
+                        let (it, dn) = (self.alloc()?, self.alloc()?);
+                        self.load_spill(it, is)?;
+                        self.load_spill(dn, ds)?;
+                        (it, dn)
+                    } else {
+                        (iterator, done)
+                    };
+                    self.iterator_close(it, dn, true)?;
+                    if let Some((_, _, ds)) = slots {
+                        self.store_spill(ds, dn)?;
+                    }
                     self.emit(Opcode::Throw, &[exc]);
                     self.ir.bind(end);
                 }
+                if spill_iter {
+                    self.release_spill(sm);
+                }
             }
             AssignmentTarget::ObjectAssignmentTarget(p) => {
+                let spill_obj = self.is_resumable() && target_suspends(target);
+                let sm = self.spill_mark();
+                let val_slot = if spill_obj {
+                    Some(self.spill(value)?)
+                } else {
+                    None
+                };
+                enum SavedKey {
+                    Id(u16),
+                    Reg(u8),
+                    Spill(u32),
+                }
                 let mut excluded = Vec::new();
                 let has_rest = p.rest.is_some();
                 for property in &p.properties {
@@ -283,9 +462,21 @@ impl<'a> Lower<'_, '_, 'a> {
                             self.rest_key(&p.name, has_rest)?
                         }
                     };
+                    let saved = match key {
+                        Key::Id(a) => SavedKey::Id(a),
+                        Key::Register(r) if spill_obj => SavedKey::Spill(self.spill(r)?),
+                        Key::Register(r) => SavedKey::Reg(r),
+                    };
                     let property_mark = self.mark();
+                    let src_val = if let Some(vs) = val_slot {
+                        let r = self.alloc()?;
+                        self.load_spill(r, vs)?;
+                        r
+                    } else {
+                        value
+                    };
                     let item = self.alloc()?;
-                    self.get_key(item, value, &key)?;
+                    self.get_key(item, src_val, &key)?;
                     match property {
                         AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
                             if let Some(init) = &p.init {
@@ -302,16 +493,48 @@ impl<'a> Lower<'_, '_, 'a> {
                         }
                     }
                     self.release(property_mark);
-                    excluded.push(key);
+                    excluded.push(saved);
                 }
                 if let Some(rest) = &p.rest {
-                    let object = self.object_rest(value, &excluded)?;
+                    let src_val = if let Some(vs) = val_slot {
+                        let r = self.alloc()?;
+                        self.load_spill(r, vs)?;
+                        r
+                    } else {
+                        value
+                    };
+                    let mut excl_keys = Vec::with_capacity(excluded.len());
+                    for k in excluded {
+                        match k {
+                            SavedKey::Id(a) => excl_keys.push(Key::Id(a)),
+                            SavedKey::Reg(r) => excl_keys.push(Key::Register(r)),
+                            SavedKey::Spill(slot) => {
+                                let r = self.alloc()?;
+                                self.load_spill(r, slot)?;
+                                excl_keys.push(Key::Register(r));
+                            }
+                        }
+                    }
+                    let object = self.object_rest(src_val, &excl_keys)?;
                     self.assign_pattern(&rest.target, object)?;
+                }
+                if spill_obj {
+                    self.release_spill(sm);
                 }
             }
             _ => {
-                let place = self.place(target)?;
-                self.store_place(&place, value)?;
+                if self.is_resumable() && target_suspends(target) {
+                    let sm = self.spill_mark();
+                    let val_slot = self.spill(value)?;
+                    let place = self.place(target)?;
+                    let val = self.alloc()?;
+                    self.load_spill(val, val_slot)?;
+                    self.store_place(&place, val)?;
+                    self.release_spill(sm);
+                } else {
+                    let place = self.place(target)?;
+                    self.store_place(&place, value)?;
+                }
             }
         }
         self.release(mark);

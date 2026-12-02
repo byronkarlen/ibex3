@@ -225,6 +225,7 @@ pub(crate) struct Analysis<'a> {
     pub fn_class_ctx: HashMap<u16, MethodClassCtx>,
     pub derived_this_target: HashMap<u16, u16>,
     pub private_refs: HashMap<u32, (u16, u16)>,
+    pub jsx_react_symbols: HashMap<u32, SymbolId>,
     pub max_ctor_arity: usize,
     pub is_module: bool,
     pub module_id: usize,
@@ -243,6 +244,7 @@ pub(crate) struct Analysis<'a> {
     pub uses_arguments: bool,
     pub args_prepare_fn: Option<u16>,
     pub resumable: HashMap<u16, ResumableInfo>,
+    pub resumable_boxed_lets: HashSet<SymbolId>,
     pub gen_helpers: Option<GenHelpers>,
     pub async_helpers: Option<AsyncHelpers>,
     pub numeric: HashSet<SymbolId>,
@@ -251,7 +253,7 @@ pub(crate) struct Analysis<'a> {
     pub all_refs: HashMap<SymbolId, Vec<Span>>,
     pub tdz: HashSet<SymbolId>,
     pub facts: Facts<'a>,
-    atoms: Vec<String>,
+    pub(crate) atoms: Vec<String>,
     pub effectful_properties: bool,
 }
 
@@ -332,6 +334,7 @@ impl<'a> Analysis<'a> {
             uses_arguments: false,
             args_prepare_fn: None,
             resumable: HashMap::new(),
+            resumable_boxed_lets: HashSet::new(),
             gen_helpers: None,
             async_helpers: None,
             functions,
@@ -343,6 +346,7 @@ impl<'a> Analysis<'a> {
             fn_class_ctx: HashMap::new(),
             derived_this_target: HashMap::new(),
             private_refs: HashMap::new(),
+            jsx_react_symbols: HashMap::new(),
             max_ctor_arity: nodes
                 .iter()
                 .filter_map(|n| match n.kind() {
@@ -583,9 +587,20 @@ impl<'a> Analysis<'a> {
                     result.atoms.push(m.id.name.to_string());
                 }
                 AstKind::JSXElement(el) => {
-                    result
-                        .atoms
-                        .extend(["React", "createElement", "Object", "assign"].map(str::to_string));
+                    result.atoms.extend(
+                        ["React", "createElement", "Object", "assign", "apply"]
+                            .map(str::to_string),
+                    );
+                    if let Some(sym) = result.scoping.find_binding(node.scope_id(), "React".into()) {
+                        result.jsx_react_symbols.insert(el.span.start, sym);
+                        if result.owners.contains_key(&sym) {
+                            let f = result.owner(node.scope_id());
+                            if result.owners.get(&sym) != Some(&f) {
+                                result.captured.insert(sym);
+                                result.capture(f, sym);
+                            }
+                        }
+                    }
                     for attr in &el.opening_element.attributes {
                         if let JSXAttributeItem::Attribute(a) = attr {
                             match &a.name {
@@ -601,10 +616,20 @@ impl<'a> Analysis<'a> {
                         }
                     }
                 }
-                AstKind::JSXFragment(_) => {
-                    result
-                        .atoms
-                        .extend(["React", "createElement", "Fragment"].map(str::to_string));
+                AstKind::JSXFragment(frag) => {
+                    result.atoms.extend(
+                        ["React", "createElement", "Fragment", "apply"].map(str::to_string),
+                    );
+                    if let Some(sym) = result.scoping.find_binding(node.scope_id(), "React".into()) {
+                        result.jsx_react_symbols.insert(frag.span.start, sym);
+                        if result.owners.contains_key(&sym) {
+                            let f = result.owner(node.scope_id());
+                            if result.owners.get(&sym) != Some(&f) {
+                                result.captured.insert(sym);
+                                result.capture(f, sym);
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -616,7 +641,6 @@ impl<'a> Analysis<'a> {
         if result.functions.len() > u16::MAX as usize + 1 {
             return Err(CompileError::new("more than 65536 functions"));
         }
-        result.register_static_blocks(&nodes)?;
         for symbol in result.scoping.symbol_ids() {
             let mut writes = Vec::new();
             let mut all_refs = Vec::new();
@@ -856,7 +880,10 @@ impl<'a> Analysis<'a> {
         for node in nodes.iter() {
             if matches!(
                 node.kind(),
-                AstKind::CallExpression(_) | AstKind::NewExpression(_)
+                AstKind::CallExpression(_)
+                    | AstKind::NewExpression(_)
+                    | AstKind::JSXElement(_)
+                    | AstKind::JSXFragment(_)
             ) {
                 callers.insert(self.owner(node.scope_id()));
             }
@@ -895,292 +922,13 @@ impl<'a> Analysis<'a> {
         Ok(())
     }
 
-    fn register_resumables(&mut self, nodes: &oxc_semantic::AstNodes<'a>) -> Result<()> {
-        let mut found = Vec::<(u16, ResumableKind, bool)>::new();
-        for (id, &unit) in self.functions.iter().enumerate() {
-            match unit {
-                Unit::Function(f) if f.r#async && f.generator => {
-                    return Err(CompileError::new("async generators are unsupported"));
-                }
-                Unit::Function(f) if f.generator => {
-                    found.push((id as u16, ResumableKind::Generator, false));
-                }
-                Unit::Function(f) if f.r#async => {
-                    let defer = f.params.items.iter().any(|p| {
-                        p.initializer.is_some()
-                            || !matches!(p.pattern, BindingPattern::BindingIdentifier(_))
-                    }) || f.params.rest.is_some();
-                    found.push((id as u16, ResumableKind::Async, defer));
-                }
-                Unit::Arrow(f) if f.r#async => {
-                    let defer = f.params.items.iter().any(|p| {
-                        p.initializer.is_some()
-                            || !matches!(p.pattern, BindingPattern::BindingIdentifier(_))
-                    }) || f.params.rest.is_some();
-                    found.push((id as u16, ResumableKind::Async, defer));
-                }
-                _ => {}
+    pub(crate) fn effective_parent_function(&self, id: u16) -> Option<u16> {
+        match self.functions[id as usize] {
+            Unit::Arrow(arrow) => {
+                let parent_scope = self.scoping.scope_parent_id(arrow.scope_id.get()?)?;
+                Some(self.effective_owner_for_span(parent_scope, arrow.span))
             }
-        }
-        if found.is_empty() {
-            return Ok(());
-        }
-
-        let mut uses_this_set = HashSet::<u16>::new();
-        let mut needs_spill_set = HashSet::<u16>::new();
-        let resumable_ids: HashSet<u16> = found.iter().map(|&(id, _, _)| id).collect();
-        for node in nodes.iter() {
-            let owner = self.owner(node.scope_id());
-            if matches!(node.kind(), AstKind::ThisExpression(_)) {
-                let mut cur = owner;
-                loop {
-                    if resumable_ids.contains(&cur) {
-                        uses_this_set.insert(cur);
-                        break;
-                    }
-                    if !self.functions[cur as usize].is_arrow() {
-                        break;
-                    }
-                    let Some(p) = self.parent_function(cur) else {
-                        break;
-                    };
-                    cur = p;
-                }
-            }
-            if !resumable_ids.contains(&owner) {
-                continue;
-            }
-            match node.kind() {
-                AstKind::TryStatement(t) if t.finalizer.is_some() => {
-                    needs_spill_set.insert(owner);
-                }
-                AstKind::ForInStatement(_)
-                | AstKind::ForOfStatement(_)
-                | AstKind::SwitchStatement(_) => {
-                    needs_spill_set.insert(owner);
-                }
-                AstKind::YieldExpression(_) | AstKind::AwaitExpression(_) => {
-                    let parent = nodes.parent_node(node.id());
-                    let simple_parent = match parent.kind() {
-                        AstKind::ExpressionStatement(_) | AstKind::ReturnStatement(_) => true,
-                        AstKind::VariableDeclarator(d) => {
-                            matches!(d.id, BindingPattern::BindingIdentifier(_))
-                        }
-                        AstKind::AssignmentExpression(a) => {
-                            a.operator.as_str() == "="
-                                && matches!(a.left, AssignmentTarget::AssignmentTargetIdentifier(_))
-                                && matches!(
-                                    nodes.parent_kind(parent.id()),
-                                    AstKind::ExpressionStatement(_)
-                                )
-                        }
-                        _ => false,
-                    };
-                    if !simple_parent {
-                        needs_spill_set.insert(owner);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let mut has_gen = false;
-        let mut has_async = false;
-        for (outer_id, kind, defer_params) in found {
-            match kind {
-                ResumableKind::Generator => has_gen = true,
-                ResumableKind::Async => has_async = true,
-            }
-            let driver_id = self.push_helper_unit(Unit::ResumableDriver(outer_id));
-            let uses_this = uses_this_set.contains(&outer_id);
-            let needs_spill = needs_spill_set.contains(&outer_id);
-            self.resumable.insert(
-                outer_id,
-                ResumableInfo {
-                    kind,
-                    driver_id,
-                    uses_this,
-                    needs_spill,
-                    defer_params,
-                },
-            );
-            // Every local symbol owned by a resumable function must be cell-backed so
-            // it persists across suspensions and is shared with the driver closure.
-            let owned_syms: Vec<SymbolId> = self
-                .owners
-                .iter()
-                .filter_map(|(&sym, &owner)| (owner == outer_id).then_some(sym))
-                .collect();
-            for sym in owned_syms {
-                self.captured.insert(sym);
-            }
-            self.add_synth(SynthId::ResumableState(outer_id), outer_id, true);
-            if kind == ResumableKind::Generator {
-                self.add_synth(SynthId::ResumableRunning(outer_id), outer_id, true);
-            }
-            if needs_spill {
-                self.add_synth(SynthId::ResumableSpill(outer_id), outer_id, false);
-            }
-            if uses_this && !self.functions[outer_id as usize].is_arrow() {
-                self.add_synth(SynthId::ResumableThis(outer_id), outer_id, false);
-            }
-            if kind == ResumableKind::Async
-                && defer_params
-                && let Some(params) = self.functions[outer_id as usize].params()
-            {
-                for i in 0..params.items.len() {
-                    self.add_synth(SynthId::AsyncRawParam(outer_id, i as u16), outer_id, false);
-                }
-                if params.rest.is_some() {
-                    self.add_synth(SynthId::AsyncRawRest(outer_id), outer_id, false);
-                }
-            }
-        }
-
-        if has_gen {
-            let iter_self = self.push_helper_unit(Unit::IterSelf);
-            let gen_return = self.push_helper_unit(Unit::GenReturn);
-            let gen_throw = self.push_helper_unit(Unit::GenThrow);
-            self.gen_helpers = Some(GenHelpers {
-                iter_self,
-                gen_return,
-                gen_throw,
-            });
-            self.atoms.extend(
-                [
-                    "next",
-                    "return",
-                    "throw",
-                    "value",
-                    "done",
-                    "Symbol",
-                    "iterator",
-                    "TypeError",
-                ]
-                .map(str::to_string),
-            );
-        }
-        if has_async {
-            let run = self.push_helper_unit(Unit::AsyncRun);
-            let executor = self.push_helper_unit(Unit::AsyncExecutor);
-            let step = self.push_helper_unit(Unit::AsyncStep);
-            let fulfilled = self.push_helper_unit(Unit::AsyncFulfilled);
-            let rejected = self.push_helper_unit(Unit::AsyncRejected);
-            self.async_helpers = Some(AsyncHelpers {
-                run,
-                executor,
-                step,
-                fulfilled,
-                rejected,
-            });
-            self.atoms
-                .extend(["Promise", "resolve", "then", "value", "done"].map(str::to_string));
-        }
-        if has_gen || has_async {
-            self.atoms.extend(
-                ["Reflect", "ownKeys", "Object", "assign", "setPrototypeOf"].map(str::to_string),
-            );
-        }
-        Ok(())
-    }
-
-    fn finalize_resumables(&mut self) {
-        let mut pairs: Vec<(u16, ResumableInfo)> =
-            self.resumable.iter().map(|(&k, &v)| (k, v)).collect();
-        pairs.sort_by_key(|(k, _)| *k);
-        for (outer_id, info) in pairs {
-            let driver_id = info.driver_id;
-            // Forward outer's symbol upvalues + all symbols owned by outer.
-            let mut driver_uvs = self.upvalues[outer_id as usize].clone();
-            let mut owned_syms: Vec<SymbolId> = self
-                .owners
-                .iter()
-                .filter_map(|(&sym, &owner)| (owner == outer_id).then_some(sym))
-                .collect();
-            owned_syms.sort_unstable();
-            for sym in owned_syms {
-                if !driver_uvs.contains(&sym) {
-                    driver_uvs.push(sym);
-                }
-            }
-            self.upvalues[driver_id as usize] = driver_uvs;
-
-            // Forward arrow_this if outer is an async arrow.
-            if self.facts.arrow_this[outer_id as usize] {
-                self.facts.arrow_this[driver_id as usize] = true;
-            }
-
-            // Forward outer's synthetic upvalues (except SelfClosure(outer_id)).
-            let mut driver_synths: Vec<SynthId> = self.synth_upvalues[outer_id as usize]
-                .iter()
-                .copied()
-                .filter(|&s| s != SynthId::SelfClosure(outer_id))
-                .collect();
-
-            // Capture outer's own synthetic slots needed by driver.
-            let mut push_synth = |s: SynthId| {
-                if !driver_synths.contains(&s) {
-                    driver_synths.push(s);
-                }
-            };
-            push_synth(SynthId::ResumableState(outer_id));
-            if info.kind == ResumableKind::Generator {
-                push_synth(SynthId::ResumableRunning(outer_id));
-            }
-            if info.needs_spill {
-                push_synth(SynthId::ResumableSpill(outer_id));
-            }
-            if info.uses_this && !self.functions[outer_id as usize].is_arrow() {
-                push_synth(SynthId::ResumableThis(outer_id));
-            }
-            if info.kind == ResumableKind::Async
-                && info.defer_params
-                && let Some(params) = self.functions[outer_id as usize].params()
-            {
-                for i in 0..params.items.len() {
-                    push_synth(SynthId::AsyncRawParam(outer_id, i as u16));
-                }
-                if params.rest.is_some() {
-                    push_synth(SynthId::AsyncRawRest(outer_id));
-                }
-            }
-            if let Some(&arg_target) = self.fn_arguments_target.get(&outer_id) {
-                self.fn_arguments_target.insert(driver_id, arg_target);
-                let arg_synth = SynthId::FnArguments(arg_target);
-                if self.synth_owners.get(&arg_synth) == Some(&outer_id) {
-                    self.synth_cells.insert(arg_synth);
-                    push_synth(arg_synth);
-                }
-            }
-            if let Some(&ctx) = self.fn_class_ctx.get(&outer_id) {
-                self.fn_class_ctx.insert(driver_id, ctx);
-            }
-            if let Some(&ctor_target) = self.derived_this_target.get(&outer_id) {
-                self.derived_this_target.insert(driver_id, ctor_target);
-            }
-            // Forward any SynthIds owned by outer_id that represent class metadata (class defined inside async/gen).
-            let mut outer_class_synths: Vec<SynthId> = self
-                .synth_owners
-                .iter()
-                .filter_map(|(&s, &o)| {
-                    (o == outer_id
-                        && matches!(
-                            s,
-                            SynthId::ClassBase(_)
-                                | SynthId::ClassCtor(_)
-                                | SynthId::ClassInit(_)
-                                | SynthId::ClassBrand(_)
-                                | SynthId::ClassPrivate(_, _)
-                                | SynthId::ClassComputedKey(_, _)
-                        ))
-                    .then_some(s)
-                })
-                .collect();
-            outer_class_synths.sort();
-            for s in outer_class_synths {
-                push_synth(s);
-            }
-            self.synth_upvalues[driver_id as usize] = driver_synths;
+            _ => self.parent_function(id),
         }
     }
 
@@ -1208,14 +956,38 @@ impl<'a> Analysis<'a> {
         // Any function referencing an imported binding needs `SynthId::ModulesArray`.
         let mut import_users = HashSet::<u16>::new();
         for node in nodes.iter() {
-            if let AstKind::IdentifierReference(id) = node.kind()
-                && let Some(sym) = self.symbol(id)
-                && self.module_imports.contains_key(&sym)
-            {
-                let f = self.owner(node.scope_id());
-                if f != 0 {
-                    import_users.insert(f);
+            match node.kind() {
+                AstKind::IdentifierReference(id) => {
+                    if let Some(sym) = self.symbol(id)
+                        && self.module_imports.contains_key(&sym)
+                    {
+                        let f = self.owner(node.scope_id());
+                        if f != 0 {
+                            import_users.insert(f);
+                        }
+                    }
                 }
+                AstKind::JSXElement(el) => {
+                    if let Some(sym) = self.jsx_react_symbols.get(&el.span.start)
+                        && self.module_imports.contains_key(sym)
+                    {
+                        let f = self.owner(node.scope_id());
+                        if f != 0 {
+                            import_users.insert(f);
+                        }
+                    }
+                }
+                AstKind::JSXFragment(frag) => {
+                    if let Some(sym) = self.jsx_react_symbols.get(&frag.span.start)
+                        && self.module_imports.contains_key(sym)
+                    {
+                        let f = self.owner(node.scope_id());
+                        if f != 0 {
+                            import_users.insert(f);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let mut import_users: Vec<u16> = import_users.into_iter().collect();

@@ -7,7 +7,7 @@
 
 use crate::object;
 use crate::vm::Vm;
-use ibex_bc::verify_module_header;
+use ibex_bc::{ModuleView, verify_module_header};
 use ibex_heap::{CellHeader, CellKind, ClosureCell};
 use ibex_value::{HeapPtr32, Value};
 use std::fmt::Write;
@@ -46,6 +46,7 @@ pub fn format_stack_trace(
     let mut is_innermost = true;
     let mut skipping = skip_until_closure.is_some();
     let mut emitted = 0usize;
+    let mut cached_views: Vec<Option<Option<ModuleView<'_>>>> = vec![None; vm.modules.len()];
 
     loop {
         let frame = unsafe { &*cur_fp };
@@ -73,15 +74,15 @@ pub fn format_stack_trace(
             let Some(module) = vm.modules.get(mod_id) else {
                 break;
             };
-            let view = verify_module_header(&module.bytes).ok();
+            let view = cached_views[mod_id]
+                .get_or_insert_with(|| verify_module_header(&module.bytes).ok())
+                .as_ref();
             let fn_id = frame.fn_id;
-            let source_file = view
-                .as_ref()
-                .and_then(|v| v.debug_func_source_file(fn_id));
+            let source_file = view.and_then(|v| v.debug_func_source_file(fn_id));
             let raw_name = module
                 .func_metas
                 .get(fn_id as usize)
-                .and_then(|meta| view.as_ref().and_then(|v| v.string_to_rust(meta.name_str)))
+                .and_then(|meta| view.and_then(|v| v.string_to_rust(meta.name_str)))
                 .unwrap_or_default();
             if raw_name == "<ibex-module-graph>" && !is_innermost {
                 if cur_fp == vm.state.frames_base {
@@ -105,7 +106,7 @@ pub fn format_stack_trace(
             };
 
             let pc = resolve_frame_pc(module, fn_id, frame_ip, is_innermost);
-            let loc = pc.and_then(|p| view.as_ref()?.lookup_line(fn_id, p));
+            let loc = pc.and_then(|p| view?.lookup_line(fn_id, p));
 
             match (source_file.as_deref(), loc) {
                 (Some(file), Some((line, col))) => {

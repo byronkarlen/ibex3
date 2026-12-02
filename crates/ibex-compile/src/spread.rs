@@ -71,6 +71,11 @@ impl<'a> Lower<'_, '_, 'a> {
                 let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
                 self.emit_private_get(function, receiver, class_id, priv_idx)?;
             }
+            Expression::ChainExpression(ch) if !construct => {
+                let (fn_reg, recv_reg) = self.chain_with_receiver(&ch.expression)?;
+                self.mov(function, fn_reg);
+                self.mov(receiver, recv_reg);
+            }
             _ => {
                 self.expr_into(callee, function)?;
                 self.emit(Opcode::LoadUndef, &[receiver]);

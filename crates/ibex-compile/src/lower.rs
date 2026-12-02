@@ -66,7 +66,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub numbers: HashSet<SymbolId>,
     upvalue_regs: HashMap<SymbolId, u8>,
     pub synth_locals: HashMap<SynthId, u8>,
-    synth_upvalues: HashMap<SynthId, u8>,
+    pub synth_upvalues: HashMap<SynthId, u8>,
     pub this_upvalue: Option<u8>,
     pub next_reg: u16,
     max_regs: u16,
@@ -77,6 +77,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub finalizers: Vec<Finally>,
     pub pending_labels: Vec<String>,
     pub resumable: Option<ResumableCtx>,
+    pub active_enum: Option<(u8, HashSet<String>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -168,6 +169,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             finalizers: Vec::new(),
             pending_labels: Vec::new(),
             resumable: None,
+            active_enum: None,
         };
         result.ir.effectful_properties = analysis.effectful_properties;
         if unit.fixed_signature().is_some() {
@@ -348,7 +350,12 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .filter_map(|s| self.locals.get(&s).map(|&r| (s, r)))
             .collect::<Vec<_>>();
         for (symbol, reg) in locals {
-            if self.analysis.is_cell(symbol) {
+            if self.analysis.resumable_boxed_lets.contains(&symbol) {
+                let box_reg = self.alloc()?;
+                self.emit_u16(Opcode::NewArray, box_reg, 1);
+                self.emit(Opcode::NewCell, &[reg, box_reg]);
+                self.release(mark);
+            } else if self.analysis.is_cell(symbol) {
                 let undefined = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[undefined]);
                 self.emit(Opcode::NewCell, &[reg, undefined]);
@@ -670,6 +677,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub fn load_binding(&mut self, dst: u8, symbol: Option<SymbolId>, name: &str) -> Result<()> {
+        if let Some((enum_obj, members)) = &self.active_enum
+            && members.contains(name)
+        {
+            let obj = *enum_obj;
+            self.get_id(dst, obj, name)?;
+            return Ok(());
+        }
         if let Some(reg) = symbol.and_then(|s| self.bindings.get(&s).copied()) {
             self.mov(dst, reg);
             return Ok(());
@@ -703,7 +717,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         {
             let reg = self.cell(symbol)?;
             self.check_tdz(symbol, name)?;
-            if self.analysis.is_cell(symbol) {
+            if self.analysis.resumable_boxed_lets.contains(&symbol) {
+                self.load_boxed_let(dst, symbol, reg)?;
+            } else if self.analysis.is_cell(symbol) {
                 self.emit(Opcode::LoadCell, &[dst, reg]);
             } else {
                 self.mov(dst, reg);
@@ -728,7 +744,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             && self.analysis.owners.contains_key(&symbol)
         {
             let reg = self.cell(symbol)?;
-            if self.analysis.is_cell(symbol) {
+            if self.analysis.resumable_boxed_lets.contains(&symbol) {
+                self.store_boxed_let(symbol, reg, value)?;
+            } else if self.analysis.is_cell(symbol) {
                 self.emit(Opcode::StoreCell, &[reg, value]);
             } else {
                 self.mov(reg, value);
@@ -762,7 +780,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
             if self.analysis.owners.contains_key(&symbol) {
                 let reg = self.cell(symbol)?;
-                if self.analysis.is_cell(symbol) {
+                if self.analysis.resumable_boxed_lets.contains(&symbol) {
+                    self.store_boxed_let(symbol, reg, value)?;
+                } else if self.analysis.is_cell(symbol) {
                     self.emit(Opcode::StoreCell, &[reg, value]);
                 } else {
                     self.mov(reg, value);
@@ -837,17 +857,69 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                             self.emit(Opcode::LoadFalse, &[tdz_reg]);
                         }
                     }
-                } else if self.is_resumable()
-                    && let Some(&tdz_reg) = self.tdz_regs.get(&symbol)
-                    && self.analysis.is_cell(symbol)
-                {
-                    let flag = self.alloc()?;
-                    self.emit(Opcode::LoadFalse, &[flag]);
-                    self.emit(Opcode::StoreCell, &[tdz_reg, flag]);
-                    self.release(mark);
+                } else if self.is_resumable() {
+                    if self.analysis.resumable_boxed_lets.contains(&symbol) {
+                        let cell = self.cell(symbol)?;
+                        let box_reg = self.alloc()?;
+                        self.emit_u16(Opcode::NewArray, box_reg, 1);
+                        self.emit(Opcode::StoreCell, &[cell, box_reg]);
+                        self.release(mark);
+                    }
+                    if let Some(&tdz_reg) = self.tdz_regs.get(&symbol)
+                        && self.analysis.is_cell(symbol)
+                    {
+                        let flag = self.alloc()?;
+                        self.emit(Opcode::LoadFalse, &[flag]);
+                        self.emit(Opcode::StoreCell, &[tdz_reg, flag]);
+                        self.release(mark);
+                    }
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn is_resumable_boxed_owner_or_driver(&self, symbol: SymbolId) -> bool {
+        let Some(&owner) = self.analysis.owners.get(&symbol) else {
+            return false;
+        };
+        self.id == owner
+            || self
+                .analysis
+                .resumable
+                .get(&owner)
+                .is_some_and(|info| info.driver_id == self.id)
+    }
+
+    fn load_boxed_let(&mut self, dst: u8, symbol: SymbolId, reg: u8) -> Result<()> {
+        let mark = self.mark();
+        let box_reg = if self.is_resumable_boxed_owner_or_driver(symbol) {
+            let b = self.alloc()?;
+            self.emit(Opcode::LoadCell, &[b, reg]);
+            b
+        } else {
+            reg
+        };
+        let zero = self.alloc()?;
+        self.emit(Opcode::LoadZero, &[zero]);
+        self.emit(Opcode::GetByVal, &[dst, box_reg, zero]);
+        self.release(mark);
+        Ok(())
+    }
+
+    fn store_boxed_let(&mut self, symbol: SymbolId, reg: u8, value: u8) -> Result<()> {
+        let mark = self.mark();
+        let box_reg = if self.is_resumable_boxed_owner_or_driver(symbol) {
+            let b = self.alloc()?;
+            self.emit(Opcode::LoadCell, &[b, reg]);
+            b
+        } else {
+            reg
+        };
+        let zero = self.alloc()?;
+        self.emit(Opcode::LoadZero, &[zero]);
+        self.emit(Opcode::PutByVal, &[box_reg, zero, value]);
+        self.release(mark);
         Ok(())
     }
 
@@ -961,6 +1033,19 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         && sb == symbol
                     {
                         cell
+                    } else if this.analysis.resumable_boxed_lets.contains(&symbol)
+                        && this.is_resumable_boxed_owner_or_driver(symbol)
+                        && this
+                            .analysis
+                            .owners
+                            .get(&symbol)
+                            .and_then(|o| this.analysis.resumable.get(o))
+                            .is_none_or(|info| info.driver_id != id)
+                    {
+                        let cell = this.cell(symbol)?;
+                        let box_reg = this.alloc()?;
+                        this.emit(Opcode::LoadCell, &[box_reg, cell]);
+                        box_reg
                     } else {
                         this.cell(symbol)?
                     }

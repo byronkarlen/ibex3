@@ -19,6 +19,7 @@ mod pattern;
 mod pool;
 mod power;
 mod resumable;
+mod resumable_scope;
 mod scope;
 mod spread;
 mod stmt;

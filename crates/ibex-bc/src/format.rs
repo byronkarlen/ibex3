@@ -8,6 +8,11 @@ pub const IBC_MAGIC: [u8; 4] = *b"IBC0";
 pub const IBC_VERSION: u16 = 1;
 /// Header flag indicating an optional trailing debug source/line section after the function table.
 pub const IBC_FLAG_HAS_DEBUG: u16 = 1 << 0;
+/// Header flag indicating 12-byte per-function debug entries `(start, count, func_source_file_plus_1)`.
+/// When unset with `IBC_FLAG_HAS_DEBUG`, legacy v1 8-byte `(start, count)` entries are used.
+///
+/// @ref LLP 0005.003#step-0--delete-syntaxnormalize-codegen-round-trip--add-per-function-file-attribution — backward-compatible debug entry stride flag
+pub const IBC_FLAG_DEBUG_FUNC_FILE: u16 = 1 << 1;
 
 /// Fixed 64-byte header at offset 0 of every `.ibc` artifact.
 #[repr(C)]
@@ -77,6 +82,7 @@ pub struct LineEntry {
 }
 
 pub const LINE_ENTRY_SIZE: usize = 12;
+pub const LEGACY_FUNC_DEBUG_ENTRY_SIZE: usize = 8;
 pub const FUNC_DEBUG_ENTRY_SIZE: usize = 12;
 
 /// Constant value stored in literal templates (`NewObjectWithBuffer` / `NewArrayWithBuffer`).
@@ -358,7 +364,11 @@ impl ModuleBuilder {
         let has_debug = self.source_file.is_some()
             || self.func_lines.iter().any(|lines| !lines.is_empty())
             || self.func_source_files.iter().any(Option::is_some);
-        let hdr_flags: u16 = if has_debug { IBC_FLAG_HAS_DEBUG } else { 0 };
+        let hdr_flags: u16 = if has_debug {
+            IBC_FLAG_HAS_DEBUG | IBC_FLAG_DEBUG_FUNC_FILE
+        } else {
+            0
+        };
         if has_debug {
             let total_entries: u32 = self
                 .funcs
@@ -722,13 +732,28 @@ impl<'a> ModuleView<'a> {
         self.string_to_rust(src_id)
     }
 
+    /// Per-function debug directory stride: 12 bytes when `IBC_FLAG_DEBUG_FUNC_FILE` is set,
+    /// or 8 bytes for legacy v1 `.ibc` modules without per-function source files.
+    #[inline]
+    pub fn func_debug_entry_size(&self) -> usize {
+        if (self.header.flags & IBC_FLAG_DEBUG_FUNC_FILE) != 0 {
+            FUNC_DEBUG_ENTRY_SIZE
+        } else {
+            LEGACY_FUNC_DEBUG_ENTRY_SIZE
+        }
+    }
+
     /// Source filename recorded for a specific function in the optional debug section,
-    /// falling back to the module-level [`Self::debug_source_file`] if unset (0).
+    /// falling back to the module-level [`Self::debug_source_file`] if unset (0) or
+    /// when reading a legacy v1 image without `IBC_FLAG_DEBUG_FUNC_FILE`.
     ///
     /// @ref LLP 0005.003#step-0--delete-syntaxnormalize-codegen-round-trip--add-per-function-file-attribution — per-function file lookup
     pub fn debug_func_source_file(&self, func_id: u32) -> Option<String> {
         if func_id >= self.header.num_functions {
             return None;
+        }
+        if (self.header.flags & IBC_FLAG_DEBUG_FUNC_FILE) == 0 {
+            return self.debug_source_file();
         }
         let off = self.debug_section_off()?;
         let idx_off = off.checked_add(8)?;
@@ -755,19 +780,16 @@ impl<'a> ModuleView<'a> {
         let hdr = self.bytes.get(off..off.checked_add(8)?)?;
         let num_entries = rd_u32(hdr, 4) as usize;
         let idx_off = off.checked_add(8)?;
-        let fn_idx_off =
-            idx_off.checked_add((func_id as usize).checked_mul(FUNC_DEBUG_ENTRY_SIZE)?)?;
-        let idx_bytes = self
-            .bytes
-            .get(fn_idx_off..fn_idx_off.checked_add(FUNC_DEBUG_ENTRY_SIZE)?)?;
+        let stride = self.func_debug_entry_size();
+        let fn_idx_off = idx_off.checked_add((func_id as usize).checked_mul(stride)?)?;
+        let idx_bytes = self.bytes.get(fn_idx_off..fn_idx_off.checked_add(stride)?)?;
         let start = rd_u32(idx_bytes, 0) as usize;
         let count = rd_u32(idx_bytes, 4) as usize;
         if count == 0 || start.checked_add(count)? > num_entries {
             return None;
         }
-        let entries_off = idx_off.checked_add(
-            (self.header.num_functions as usize).checked_mul(FUNC_DEBUG_ENTRY_SIZE)?,
-        )?;
+        let entries_off =
+            idx_off.checked_add((self.header.num_functions as usize).checked_mul(stride)?)?;
         let slice_off = entries_off.checked_add(start.checked_mul(LINE_ENTRY_SIZE)?)?;
         let slice_len = count.checked_mul(LINE_ENTRY_SIZE)?;
         let table = self.bytes.get(slice_off..slice_off.checked_add(slice_len)?)?;

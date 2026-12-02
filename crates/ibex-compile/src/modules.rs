@@ -197,6 +197,7 @@ impl<'a> Graph<'a> {
             plans.push(build_module_plan(
                 file,
                 id,
+                &meta,
                 &star_bindings,
                 any_uses_arguments,
             )?);
@@ -213,7 +214,8 @@ impl<'a> Graph<'a> {
             semantics.push(file.semantic);
         }
 
-        // 4. Analyze each module AST independently.
+        // 4. Analyze each module AST independently, then share bundle-wide `max_ctor_arity`
+        //    so implicit derived constructors exported across modules forward all arguments.
         let mut analyses = Vec::with_capacity(num_files);
         for ((prog, sem), plan) in file_programs
             .into_iter()
@@ -221,6 +223,14 @@ impl<'a> Graph<'a> {
             .zip(plans)
         {
             analyses.push(Analysis::new_with_module(prog, sem, Some(plan))?);
+        }
+        let bundle_max_ctor_arity = analyses
+            .iter()
+            .map(|a| a.max_ctor_arity)
+            .max()
+            .unwrap_or(0);
+        for analysis in &mut analyses {
+            analysis.max_ctor_arity = bundle_max_ctor_arity;
         }
 
         // 5. Reserve ALL atoms across ALL modules before arbitrary string literals.
@@ -279,12 +289,13 @@ impl<'a> Graph<'a> {
         }
 
         // 9. Compile each module directly from its own AST, LineIndex, and source_file_str.
+        let entry_canon = &paths[entry_idx];
         for mod_idx in 0..num_files {
             let line_index = LineIndex::new(sources[mod_idx]);
             let file_label = if mod_idx == entry_idx {
                 entry_name.clone()
             } else {
-                paths[mod_idx].to_string_lossy().into_owned()
+                display_module_path(entry_path, entry_canon, &paths[mod_idx])
             };
             let file_str_id = module.intern_string(&file_label);
             let fn_base = fn_bases[mod_idx];
@@ -407,9 +418,27 @@ enum Resolution {
 #[derive(Default)]
 struct ModuleMeta {
     exports: HashMap<String, ExportEntry>,
+    type_exports: HashMap<String, ExportEntry>,
     star_exports: Vec<usize>,
     imports_to_check: Vec<(usize, String)>,
     indirects_to_check: Vec<(usize, String)>,
+}
+
+fn type_declaration_name(decl: &Declaration<'_>) -> Option<String> {
+    match decl {
+        Declaration::TSTypeAliasDeclaration(t) => Some(t.id.name.to_string()),
+        Declaration::TSInterfaceDeclaration(i) => Some(i.id.name.to_string()),
+        Declaration::VariableDeclaration(d) if d.declare => d.declarations.first().and_then(|v| {
+            match &v.id {
+                BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+                _ => None,
+            }
+        }),
+        Declaration::ClassDeclaration(c) if c.declare => c.id.as_ref().map(|i| i.name.to_string()),
+        Declaration::TSEnumDeclaration(e) if e.declare => Some(e.id.name.to_string()),
+        Declaration::TSNamespaceDeclaration(m) if m.declare => Some(m.id.name.to_string()),
+        _ => None,
+    }
 }
 
 fn is_value_declaration(decl: &Declaration<'_>) -> bool {
@@ -510,20 +539,31 @@ fn analyze_module(file: &File<'_>, id: usize) -> Result<ModuleMeta> {
     for statement in &file.program.body {
         match statement {
             Statement::ExportDeclaration(d) => {
-                for (name, _) in declaration_root_symbols(&d.declaration, semantic) {
-                    insert_export(&mut meta, name.clone(), ExportEntry::Local(id, name))?;
+                let syms = declaration_root_symbols(&d.declaration, semantic);
+                if syms.is_empty() {
+                    if let Some(name) = type_declaration_name(&d.declaration) {
+                        meta.type_exports
+                            .insert(name.clone(), ExportEntry::Local(id, name));
+                    }
+                } else {
+                    for (name, _) in syms {
+                        insert_export(&mut meta, name.clone(), ExportEntry::Local(id, name))?;
+                    }
                 }
             }
             Statement::ExportNamedDeclaration(d) => {
-                if d.export_kind.is_type() {
-                    continue;
-                }
                 for s in &d.specifiers {
-                    if s.export_kind.is_type() {
-                        continue;
-                    }
                     let local = export_name(&s.local);
                     let exported = export_name(&s.exported);
+                    if d.export_kind.is_type() || s.export_kind.is_type() {
+                        let entry = root_symbols
+                            .get(&local)
+                            .and_then(|sym| local_imports.get(sym))
+                            .cloned()
+                            .unwrap_or(ExportEntry::Local(id, local));
+                        meta.type_exports.insert(exported, entry);
+                        continue;
+                    }
                     let Some(&symbol) = root_symbols.get(&local) else {
                         return Err(io_error(
                             &file.path,
@@ -533,6 +573,8 @@ fn analyze_module(file: &File<'_>, id: usize) -> Result<ModuleMeta> {
                     if semantic.scoping().symbol_flags(symbol).is_type()
                         && !semantic.scoping().symbol_flags(symbol).is_value()
                     {
+                        meta.type_exports
+                            .insert(exported, ExportEntry::Local(id, local));
                         continue;
                     }
                     let entry = local_imports
@@ -547,6 +589,8 @@ fn analyze_module(file: &File<'_>, id: usize) -> Result<ModuleMeta> {
                     d.declaration,
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
                 ) {
+                    meta.type_exports
+                        .insert("default".into(), ExportEntry::Local(id, "default".into()));
                     continue;
                 }
                 insert_export(
@@ -556,16 +600,28 @@ fn analyze_module(file: &File<'_>, id: usize) -> Result<ModuleMeta> {
                 )?;
             }
             Statement::ExportFromDeclaration(d) => {
+                let source = d.source.value.display().to_string();
                 if d.export_kind.is_type() {
+                    for s in &d.specifiers {
+                        let exported = export_name(&s.exported);
+                        let entry = file
+                            .dependencies
+                            .get(&source)
+                            .map(|&dep| ExportEntry::Indirect(dep, export_name(&s.local)))
+                            .unwrap_or_else(|| ExportEntry::Local(id, exported.clone()));
+                        meta.type_exports.insert(exported, entry);
+                    }
                     continue;
                 }
-                let dep = file.dependencies[&d.source.value.display().to_string()];
+                let dep = file.dependencies[&source];
                 for s in &d.specifiers {
-                    if s.export_kind.is_type() {
-                        continue;
-                    }
                     let local = export_name(&s.local);
                     let exported = export_name(&s.exported);
+                    if s.export_kind.is_type() {
+                        meta.type_exports
+                            .insert(exported, ExportEntry::Indirect(dep, local));
+                        continue;
+                    }
                     meta.indirects_to_check.push((dep, local.clone()));
                     insert_export(&mut meta, exported, ExportEntry::Indirect(dep, local))?;
                 }
@@ -590,6 +646,7 @@ fn analyze_module(file: &File<'_>, id: usize) -> Result<ModuleMeta> {
 fn build_module_plan(
     file: &File<'_>,
     id: usize,
+    meta: &[ModuleMeta],
     star_bindings: &[(String, usize)],
     shared_args_state: bool,
 ) -> Result<ModulePlan> {
@@ -605,6 +662,7 @@ fn build_module_plan(
         }
     }
     let mut imports = HashMap::<SymbolId, ImportTarget>::new();
+    let mut elided_type_imports = HashSet::<SymbolId>::new();
     let mut exports = Vec::<ModuleExport>::new();
 
     for statement in &file.program.body {
@@ -621,17 +679,28 @@ fn build_module_plan(
                     if s.import_kind.is_type() {
                         continue;
                     }
+                    let remote_name = export_name(&s.imported);
+                    let local_sym = s.local.symbol_id.get().unwrap();
+                    if !matches!(resolve_export(meta, dep, &remote_name), Resolution::Resolved(_)) {
+                        elided_type_imports.insert(local_sym);
+                        continue;
+                    }
                     imports.insert(
-                        s.local.symbol_id.get().unwrap(),
+                        local_sym,
                         ImportTarget::Named {
                             dep_mod: dep,
-                            remote_name: export_name(&s.imported),
+                            remote_name,
                         },
                     );
                 }
                 ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                    let local_sym = s.local.symbol_id.get().unwrap();
+                    if !matches!(resolve_export(meta, dep, "default"), Resolution::Resolved(_)) {
+                        elided_type_imports.insert(local_sym);
+                        continue;
+                    }
                     imports.insert(
-                        s.local.symbol_id.get().unwrap(),
+                        local_sym,
                         ImportTarget::Named {
                             dep_mod: dep,
                             remote_name: "default".into(),
@@ -669,8 +738,9 @@ fn build_module_plan(
                     let local = export_name(&s.local);
                     let exported_name = export_name(&s.exported);
                     let symbol = root_symbols[&local];
-                    if semantic.scoping().symbol_flags(symbol).is_type()
-                        && !semantic.scoping().symbol_flags(symbol).is_value()
+                    if elided_type_imports.contains(&symbol)
+                        || (semantic.scoping().symbol_flags(symbol).is_type()
+                            && !semantic.scoping().symbol_flags(symbol).is_value())
                     {
                         continue;
                     }
@@ -733,10 +803,17 @@ fn build_module_plan(
                     if s.export_kind.is_type() {
                         continue;
                     }
+                    let remote_name = export_name(&s.local);
+                    if !matches!(
+                        resolve_export(meta, dep_mod, &remote_name),
+                        Resolution::Resolved(_)
+                    ) {
+                        continue;
+                    }
                     exports.push(ModuleExport::Indirect {
                         exported_name: export_name(&s.exported),
                         dep_mod,
-                        remote_name: export_name(&s.local),
+                        remote_name,
                     });
                 }
             }
@@ -839,6 +916,30 @@ fn resolved_star_exports(modules: &[ModuleMeta], id: usize) -> Vec<(String, usiz
     out
 }
 
+fn resolve_type_export(modules: &[ModuleMeta], id: usize, name: &str) -> bool {
+    if let Some(entry) = modules[id].type_exports.get(name) {
+        return match entry {
+            ExportEntry::Local(_, _) | ExportEntry::Namespace(_) => true,
+            ExportEntry::Indirect(dep, remote) => {
+                matches!(resolve_export(modules, *dep, remote), Resolution::Resolved(_))
+                    || resolve_type_export(modules, *dep, remote)
+            }
+        };
+    }
+    if let Some(ExportEntry::Indirect(dep, remote)) = modules[id].exports.get(name)
+        && resolve_type_export(modules, *dep, remote)
+    {
+        return true;
+    }
+    if name == "default" {
+        return false;
+    }
+    modules[id]
+        .star_exports
+        .iter()
+        .any(|&dep| resolve_type_export(modules, dep, name))
+}
+
 fn validate_graph(files: &[File<'_>], modules: &[ModuleMeta]) -> Result<()> {
     for (id, meta) in modules.iter().enumerate() {
         for (dep, imported) in meta
@@ -849,6 +950,9 @@ fn validate_graph(files: &[File<'_>], modules: &[ModuleMeta]) -> Result<()> {
             match resolve_export(modules, *dep, imported) {
                 Resolution::Resolved(_) => {}
                 Resolution::NotFound => {
+                    if resolve_type_export(modules, *dep, imported) {
+                        continue;
+                    }
                     return Err(io_error(
                         &files[id].path,
                         format!(
@@ -870,6 +974,61 @@ fn validate_graph(files: &[File<'_>], modules: &[ModuleMeta]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Format a dependency module path for debug metadata matching the style of `entry_path`
+/// (relative when `entry_path` is relative, preserving `entry_path`'s directory prefix).
+fn display_module_path(entry_path: &Path, entry_canon: &Path, mod_canon: &Path) -> String {
+    let Some(entry_canon_dir) = entry_canon.parent() else {
+        return mod_canon.to_string_lossy().into_owned();
+    };
+    let rel = relative_path(entry_canon_dir, mod_canon);
+    let joined = match entry_path.parent() {
+        Some(base) if !base.as_os_str().is_empty() => normalize_rel(base.join(&rel)),
+        _ => normalize_rel(rel),
+    };
+    joined.to_string_lossy().into_owned()
+}
+
+fn relative_path(from_dir: &Path, to: &Path) -> PathBuf {
+    use std::path::Component;
+    let from_c: Vec<Component<'_>> = from_dir.components().collect();
+    let to_c: Vec<Component<'_>> = to.components().collect();
+    let mut common = 0;
+    while common < from_c.len() && common < to_c.len() && from_c[common] == to_c[common] {
+        common += 1;
+    }
+    let mut out = PathBuf::new();
+    for _ in common..from_c.len() {
+        out.push("..");
+    }
+    for comp in &to_c[common..] {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+fn normalize_rel(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if !matches!(stack.last(), Some(Component::RootDir)) {
+                    stack.push(comp);
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    out
 }
 
 fn resolve(path: &Path) -> Option<PathBuf> {
@@ -937,6 +1096,81 @@ mod tests {
                 .unwrap_err()
                 .message
                 .contains("host module resolver")
+        );
+    }
+
+    #[test]
+    fn ts_type_only_imports_elide_and_cross_module_derived_ctor_forwards_args() {
+        let directory = std::env::temp_dir().join(format!(
+            "ibex-modules-ts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+
+        // B2: `types.ts` exports interfaces + type aliases + values; `reexport.ts` re-exports
+        // them without `type` keyword; `main.ts` imports them without `type` keyword.
+        // M2: `sub.ts` defines `export class Sub extends Base {}` with ZERO `new` calls in `sub.ts`,
+        // while `main.ts` constructs `new Sub(10, 20, 30)`.
+        std::fs::write(
+            directory.join("types.ts"),
+            "export interface User { id: number; }\nexport type Tag = string;\nexport const VER = 7;\nexport class Base { sum: number; constructor(a: number, b: number, c: number) { this.sum = a + b + c; } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("reexport.ts"),
+            "export { User, VER } from './types';\nexport type { Tag } from './types';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("sub.ts"),
+            "import { Base } from './types';\nexport class Sub extends Base {}\n",
+        )
+        .unwrap();
+        let main = directory.join("main.ts");
+        std::fs::write(
+            &main,
+            "import { User, Tag, VER } from './reexport';\nimport { Sub } from './sub';\nconst u: User = { id: 3 };\nconst t: Tag = 'ok';\nconst s = new Sub(10, 20, 30);\nglobalThis.benchMain = function () { return u.id + VER + s.sum + (t === 'ok' ? 1 : 0); };\n",
+        )
+        .unwrap();
+
+        let bytes = compile_file(&main, &CompileOptions::default()).unwrap();
+        crate::es2024_tests::check_bytes(&bytes, "71");
+
+        // Relative entry path must produce relative dependency debug paths (no build-machine abs leak).
+        let view = verify_module_header(&bytes).unwrap();
+        assert!(view.debug_func_source_file(0).is_some());
+        let rel_display = display_module_path(
+            Path::new("src/main.ts"),
+            Path::new("/repo/src/main.ts"),
+            Path::new("/repo/src/sub.ts"),
+        );
+        assert_eq!(rel_display, "src/sub.ts");
+        let sibling_display = display_module_path(
+            Path::new("src/main.ts"),
+            Path::new("/repo/src/main.ts"),
+            Path::new("/repo/lib/util.ts"),
+        );
+        assert_eq!(sibling_display, "lib/util.ts");
+
+        // Genuinely missing export must STILL be rejected!
+        std::fs::write(
+            &main,
+            "import { DoesNotExist } from './reexport';\nconsole.log(DoesNotExist);\n",
+        )
+        .unwrap();
+        assert!(
+            compile_file(&main, &CompileOptions::default())
+                .unwrap_err()
+                .message
+                .contains("does not provide an export named \"DoesNotExist\"")
         );
     }
 }
