@@ -710,11 +710,8 @@ fn stringify_val(
                     if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
                         continue;
                     }
-                    if v.is_object() {
-                        let kh = unsafe { *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader) };
-                        if matches!(kh.kind(), Some(CellKind::Closure | CellKind::NativeFn)) {
-                            continue;
-                        }
+                    if crate::proxy::is_callable(vm, v) {
+                        continue;
                     }
                     if !first {
                         out.push(b',');
@@ -729,6 +726,7 @@ fn stringify_val(
                 return Ok(true);
             }
             Some(CellKind::Closure | CellKind::NativeFn) => return Ok(false),
+            Some(CellKind::Proxy) if crate::proxy::is_callable(vm, val) => return Ok(false),
             _ => {
                 out.extend_from_slice(b"{}");
                 return Ok(true);

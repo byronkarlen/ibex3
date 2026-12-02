@@ -12,10 +12,10 @@ use crate::builtins::{BuiltinId, call_builtin};
 use crate::object::{
     alloc_array, alloc_object_with_proto, array_delete, array_get, array_has, array_push,
     array_set, delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic, has_prop_by_atom,
-    js_abstract_eq, js_strict_eq, prototype_of, put_prop_with_ic, typed_array_get, typed_array_set,
-    value_to_array_index, value_to_number, write_own_slot,
+    js_strict_eq, prototype_of, put_prop_with_ic, typed_array_get, typed_array_set,
+    value_to_array_index, write_own_slot,
 };
-use crate::string::{heap_string_to_rust, heap_strings_cmp, string_parts, value_to_bool};
+use crate::string::{heap_string_to_rust, value_to_bool};
 use crate::vm::{DEFAULT_FUEL_SLICE, Vm};
 use ibex_bc::LiteralConst;
 use ibex_heap::{
@@ -79,65 +79,54 @@ pub unsafe extern "C" fn ibex_slow_load_str(state: *mut VmState, str_id: u32) ->
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_add(state: *mut VmState, a_raw: u64, b_raw: u64) -> u64 {
     let vm = unsafe { vm_from_state(state) };
-    let a = Value(a_raw);
-    let b = Value(b_raw);
-    if a.is_bigint() && b.is_bigint() {
-        let va = crate::bigint::read_bigint(vm, a.as_ptr().unwrap());
-        let vb = crate::bigint::read_bigint(vm, b.as_ptr().unwrap());
-        return match crate::bigint::alloc_bigint(vm, &va.add(&vb)) {
-            Ok(v) => v.raw(),
-            Err(_) => {
-                vm.state.status = DISPATCH_OOM;
-                Value::UNDEFINED.raw()
-            }
-        };
-    }
-    if a.is_string() || b.is_string() {
-        // Fast 1-byte ASCII + 1-byte ASCII string concatenation without intermediate String!
-        if a.is_string() && b.is_string() {
-            let saved = vm.push_root(a);
-            vm.push_root(b);
-            let (ra, tb_a, _, _) =
-                unsafe { string_parts(vm.heap.cage_base(), a.as_ptr().unwrap()) };
-            let (rb, tb_b, _, _) =
-                unsafe { string_parts(vm.heap.cage_base(), b.as_ptr().unwrap()) };
-            if !tb_a && !tb_b {
-                let mut buf = Vec::with_capacity(ra.len() + rb.len());
-                buf.extend_from_slice(ra);
-                buf.extend_from_slice(rb);
-                vm.pop_roots(saved);
-                return match vm.alloc_ascii(&buf) {
-                    Ok(ptr) => Value::from_string(ptr).raw(),
-                    Err(_) => {
-                        vm.state.status = DISPATCH_OOM;
-                        Value::UNDEFINED.raw()
-                    }
-                };
-            }
-            vm.pop_roots(saved);
+    match crate::coerce::js_add(vm, Value(a_raw), Value(b_raw)) {
+        Ok(v) => v.raw(),
+        Err(exc) => {
+            set_throw(vm, exc);
+            Value::UNDEFINED.raw()
         }
-        let sa = vm.format_value(a);
-        let sb = vm.format_value(b);
-        let mut combined = String::with_capacity(sa.len() + sb.len());
-        combined.push_str(&sa);
-        combined.push_str(&sb);
-        return match vm.alloc_str(&combined) {
-            Ok(ptr) => Value::from_string(ptr).raw(),
-            Err(_) => {
-                vm.state.status = DISPATCH_OOM;
-                Value::UNDEFINED.raw()
-            }
-        };
     }
-    let na = value_to_number(vm, a);
-    let nb = value_to_number(vm, b);
-    Value::from_f64(na + nb).raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_num_binop(
+    state: *mut VmState,
+    op: u32,
+    a_raw: u64,
+    b_raw: u64,
+) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    match crate::coerce::js_num_binop(vm, op, Value(a_raw), Value(b_raw)) {
+        Ok(v) => v.raw(),
+        Err(exc) => {
+            set_throw(vm, exc);
+            Value::UNDEFINED.raw()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_num_unop(state: *mut VmState, op: u32, a_raw: u64) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    match crate::coerce::js_num_unop(vm, op, Value(a_raw)) {
+        Ok(v) => v.raw(),
+        Err(exc) => {
+            set_throw(vm, exc);
+            Value::UNDEFINED.raw()
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_to_number(state: *mut VmState, v_raw: u64) -> f64 {
     let vm = unsafe { vm_from_state(state) };
-    value_to_number(vm, Value(v_raw))
+    match crate::coerce::to_number(vm, Value(v_raw)) {
+        Ok(n) => n,
+        Err(exc) => {
+            set_throw(vm, exc);
+            f64::NAN
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -155,43 +144,61 @@ pub unsafe extern "C" fn ibex_slow_strict_eq(state: *mut VmState, a: u64, b: u64
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_abstract_eq(state: *mut VmState, a: u64, b: u64) -> u32 {
     let vm = unsafe { vm_from_state(state) };
-    js_abstract_eq(vm, Value(a), Value(b)) as u32
+    match crate::coerce::js_abstract_eq_eval(vm, Value(a), Value(b)) {
+        Ok(b) => b as u32,
+        Err(exc) => {
+            set_throw(vm, exc);
+            0
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_lt(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
     let vm = unsafe { vm_from_state(state) };
-    let a = Value(a_raw);
-    let b = Value(b_raw);
-    if a.is_string() && b.is_string() {
-        return unsafe {
-            (heap_strings_cmp(vm.heap.cage_base(), a.as_ptr().unwrap(), b.as_ptr().unwrap())
-                == core::cmp::Ordering::Less) as u32
-        };
+    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Lt) {
+        Ok(b) => b as u32,
+        Err(exc) => {
+            set_throw(vm, exc);
+            0
+        }
     }
-    if a.is_bigint() && b.is_bigint() {
-        return (crate::bigint::bigint_cmp(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap())
-            == core::cmp::Ordering::Less) as u32;
-    }
-    (value_to_number(vm, a) < value_to_number(vm, b)) as u32
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_le(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
     let vm = unsafe { vm_from_state(state) };
-    let a = Value(a_raw);
-    let b = Value(b_raw);
-    if a.is_string() && b.is_string() {
-        return unsafe {
-            (heap_strings_cmp(vm.heap.cage_base(), a.as_ptr().unwrap(), b.as_ptr().unwrap())
-                != core::cmp::Ordering::Greater) as u32
-        };
+    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Le) {
+        Ok(b) => b as u32,
+        Err(exc) => {
+            set_throw(vm, exc);
+            0
+        }
     }
-    if a.is_bigint() && b.is_bigint() {
-        return (crate::bigint::bigint_cmp(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap())
-            != core::cmp::Ordering::Greater) as u32;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_gt(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Gt) {
+        Ok(b) => b as u32,
+        Err(exc) => {
+            set_throw(vm, exc);
+            0
+        }
     }
-    (value_to_number(vm, a) <= value_to_number(vm, b)) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_ge(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Ge) {
+        Ok(b) => b as u32,
+        Err(exc) => {
+            set_throw(vm, exc);
+            0
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -215,10 +222,10 @@ pub unsafe extern "C" fn ibex_slow_typeof(state: *mut VmState, v_raw: u64) -> u6
     } else if v.is_host_cap() {
         "object"
     } else if v.is_object() {
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader) };
-        match hdr.kind() {
-            Some(CellKind::Closure | CellKind::NativeFn) => "function",
-            _ => "object",
+        if crate::proxy::is_callable(vm, v) {
+            "function"
+        } else {
+            "object"
         }
     } else {
         "undefined"
@@ -335,7 +342,8 @@ pub unsafe extern "C" fn ibex_slow_new_object_buf(state: *mut VmState, tmpl_id: 
         vm.state.status = DISPATCH_OOM;
         return Value::UNDEFINED.raw();
     }
-    let entry = vm.module.as_ref().unwrap().obj_tmpls[tmpl_id as usize];
+    let mid = vm.active_module as usize;
+    let entry = vm.modules[mid].obj_tmpls[tmpl_id as usize];
     let proto = vm.roots.intrinsics.object_proto;
     let Ok(ptr) = alloc_object_with_proto(vm, proto, entry.inline_cap) else {
         vm.state.status = DISPATCH_OOM;
@@ -349,7 +357,7 @@ pub unsafe extern "C" fn ibex_slow_new_object_buf(state: *mut VmState, tmpl_id: 
             raw.add(core::mem::size_of::<ibex_heap::ObjectCell>()) as *mut SmallValue,
             entry.inline_cap as usize,
         );
-        let src = &vm.roots.obj_tmpl_slots[tmpl_id as usize];
+        let src = &vm.roots.obj_tmpl_slots[mid][tmpl_id as usize];
         dst.copy_from_slice(src);
     }
     if !vm.heap.is_nursery(ptr) {
@@ -374,7 +382,7 @@ pub unsafe extern "C" fn ibex_slow_new_array(state: *mut VmState, cap: u32) -> u
 pub unsafe extern "C" fn ibex_slow_new_array_buf(state: *mut VmState, tmpl_id: u32) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     vm.ensure_arr_template(tmpl_id as u16);
-    let m_entry = vm.module.as_ref().unwrap().arr_tmpls[tmpl_id as usize];
+    let m_entry = vm.current_module().unwrap().arr_tmpls[tmpl_id as usize];
     if m_entry.ready == 1 {
         let count = m_entry.elem_count as usize;
         let Ok(arr) = alloc_array(vm, m_entry.cap as usize, ElementsKind::PackedDouble) else {
@@ -397,7 +405,7 @@ pub unsafe extern "C" fn ibex_slow_new_array_buf(state: *mut VmState, tmpl_id: u
         return Value::from_object(arr).raw();
     }
     let entries = {
-        let m = vm.module.as_ref().unwrap();
+        let m = vm.current_module().unwrap();
         let view = ibex_bc::verify_module_header(&m.bytes).unwrap();
         view.arr_template(tmpl_id as u16).unwrap()
     };
@@ -759,7 +767,7 @@ pub unsafe extern "C" fn ibex_slow_new_closure(
         (*cl).proto = fproto;
         (*cl).instance_shape = 0;
         (*cl).props = HeapPtr32::NULL;
-        (*cl).module_id = 0;
+        (*cl).module_id = vm.active_module;
         let uvs = core::slice::from_raw_parts_mut(
             raw.add(core::mem::size_of::<ClosureCell>()) as *mut SmallValue,
             num_upvals as usize,
@@ -790,7 +798,7 @@ pub unsafe extern "C" fn ibex_slow_new_closure1(
         (*cl).proto = fproto;
         (*cl).instance_shape = 0;
         (*cl).props = HeapPtr32::NULL;
-        (*cl).module_id = 0;
+        (*cl).module_id = vm.active_module;
         *(raw.add(core::mem::size_of::<ClosureCell>()) as *mut SmallValue) = SmallValue::UNDEFINED;
     }
     vm.push_root(Value::from_object(ptr));
@@ -913,47 +921,47 @@ pub unsafe extern "C" fn ibex_slow_call_native(
     vm.slow_call_cnt += 1;
     let callee = Value(callee_raw);
     let this_val = Value(this_raw);
-    let args: Vec<Value> = if argc == 0 || args_ptr.is_null() {
-        Vec::new()
-    } else {
-        unsafe { core::slice::from_raw_parts(args_ptr as *const Value, argc as usize).to_vec() }
-    };
-
-    if callee.is_object() {
-        let ptr = callee.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if hdr.kind() == Some(CellKind::NativeFn) {
-            let (extra, bound_cap) = unsafe {
-                let nf = &*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell);
-                (nf.header.extra, nf.bound_cap)
-            };
-            let bid = BuiltinId::from_u32(extra);
-            return match call_builtin(vm, bid, this_val, &args, bound_cap) {
-                Ok(v) => v.raw(),
-                Err(exc) => {
-                    set_throw(vm, exc);
-                    Value::UNDEFINED.raw()
-                }
-            };
-        }
-        if hdr.kind() == Some(CellKind::Closure) {
-            let err = vm.make_range_error("Maximum call stack size exceeded");
-            set_throw(vm, err);
-            return Value::UNDEFINED.raw();
-        }
-        if hdr.kind() == Some(CellKind::Proxy) {
-            return match crate::collections::proxy_apply(vm, ptr, this_val, &args) {
-                Ok(v) => v.raw(),
-                Err(exc) => {
-                    set_throw(vm, exc);
-                    Value::UNDEFINED.raw()
-                }
-            };
+    let saved = vm.push_root(callee);
+    vm.push_root(this_val);
+    let arg_base = vm.roots.handles.len();
+    let n = argc as usize;
+    if n > 0 && !args_ptr.is_null() {
+        let slice = unsafe { core::slice::from_raw_parts(args_ptr as *const Value, n) };
+        for &a in slice {
+            vm.push_root(a);
         }
     }
-    let err = vm.make_type_error("value is not a function");
-    set_throw(vm, err);
-    Value::UNDEFINED.raw()
+
+    let live_callee = vm.root_at(saved);
+    let live_this = vm.root_at(saved + 1);
+    let live_args: Vec<Value> = (0..n).map(|i| vm.root_at(arg_base + i)).collect();
+    let res = if live_callee.is_object() {
+        let ptr = live_callee.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        match hdr.kind() {
+            Some(CellKind::NativeFn) => {
+                let (extra, bound_cap) = unsafe {
+                    let nf = &*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell);
+                    (nf.header.extra, nf.bound_cap)
+                };
+                let bid = BuiltinId::from_u32(extra);
+                call_builtin(vm, bid, live_this, &live_args, bound_cap)
+            }
+            Some(CellKind::Proxy) => crate::collections::proxy_apply(vm, ptr, live_this, &live_args),
+            Some(CellKind::Closure) => vm.call_value(live_callee, live_this, &live_args),
+            _ => Err(vm.make_type_error("value is not a function")),
+        }
+    } else {
+        Err(vm.make_type_error("value is not a function"))
+    };
+    vm.pop_roots(saved);
+    match res {
+        Ok(v) => v.raw(),
+        Err(exc) => {
+            set_throw(vm, exc);
+            Value::UNDEFINED.raw()
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -965,17 +973,23 @@ pub unsafe extern "C" fn ibex_slow_construct(
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     let callee = Value(callee_raw);
-    let args: Vec<Value> = if argc == 0 || args_ptr.is_null() {
-        Vec::new()
-    } else {
-        unsafe { core::slice::from_raw_parts(args_ptr as *const Value, argc as usize).to_vec() }
-    };
-    if !callee.is_object() {
+    let saved = vm.push_root(callee);
+    let arg_base = vm.roots.handles.len();
+    let n = argc as usize;
+    if n > 0 && !args_ptr.is_null() {
+        let slice = unsafe { core::slice::from_raw_parts(args_ptr as *const Value, n) };
+        for &a in slice {
+            vm.push_root(a);
+        }
+    }
+    let live_callee = vm.root_at(saved);
+    if !live_callee.is_object() {
+        vm.pop_roots(saved);
         let err = vm.make_type_error("constructor is not a function");
         set_throw(vm, err);
         return Value::UNDEFINED.raw();
     }
-    let ptr = callee.as_ptr().unwrap();
+    let ptr = live_callee.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() == Some(CellKind::NativeFn) {
         let (extra, bound_cap) = unsafe {
@@ -983,7 +997,10 @@ pub unsafe extern "C" fn ibex_slow_construct(
             (nf.header.extra, nf.bound_cap)
         };
         let bid = BuiltinId::from_u32(extra);
-        return match call_builtin(vm, bid, Value::UNDEFINED, &args, bound_cap) {
+        let live_args: Vec<Value> = (0..n).map(|i| vm.root_at(arg_base + i)).collect();
+        let res = call_builtin(vm, bid, Value::UNDEFINED, &live_args, bound_cap);
+        vm.pop_roots(saved);
+        return match res {
             Ok(v) => v.raw(),
             Err(exc) => {
                 set_throw(vm, exc);
@@ -992,11 +1009,6 @@ pub unsafe extern "C" fn ibex_slow_construct(
         };
     }
     if hdr.kind() == Some(CellKind::Closure) {
-        let saved = vm.push_root(callee);
-        let arg_base = vm.roots.handles.len();
-        for &a in &args {
-            vm.push_root(a);
-        }
         let proto_val = get_prop_by_atom(vm, vm.root_at(saved), vm.wk.prototype);
         let proto = if proto_val.is_object() {
             proto_val.as_ptr().unwrap()
@@ -1011,7 +1023,7 @@ pub unsafe extern "C" fn ibex_slow_construct(
         let inst_v = Value::from_object(inst);
         let inst_root = vm.push_root(inst_v);
         let callee_live = vm.root_at(saved);
-        let live_args: Vec<Value> = (0..args.len()).map(|i| vm.root_at(arg_base + i)).collect();
+        let live_args: Vec<Value> = (0..n).map(|i| vm.root_at(arg_base + i)).collect();
         let res = vm.call_value(callee_live, inst_v, &live_args);
         let inst_live = vm.root_at(inst_root);
         vm.pop_roots(saved);
@@ -1024,6 +1036,7 @@ pub unsafe extern "C" fn ibex_slow_construct(
             }
         };
     }
+    vm.pop_roots(saved);
     let err = vm.make_type_error("constructor is not a function");
     set_throw(vm, err);
     Value::UNDEFINED.raw()
@@ -1037,13 +1050,19 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
     argc: u32,
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
-    let args: Vec<Value> = if argc == 0 || args_ptr.is_null() {
-        Vec::new()
-    } else {
-        unsafe { core::slice::from_raw_parts(args_ptr as *const Value, argc as usize).to_vec() }
-    };
+    let saved = vm.roots.handles.len();
+    let n = argc as usize;
+    if n > 0 && !args_ptr.is_null() {
+        let slice = unsafe { core::slice::from_raw_parts(args_ptr as *const Value, n) };
+        for &a in slice {
+            vm.push_root(a);
+        }
+    }
+    let live_args: Vec<Value> = (0..n).map(|i| vm.root_at(saved + i)).collect();
     let bid = BuiltinId::from_u32(builtin_id);
-    match call_builtin(vm, bid, Value::UNDEFINED, &args, 0) {
+    let res = call_builtin(vm, bid, Value::UNDEFINED, &live_args, 0);
+    vm.pop_roots(saved);
+    match res {
         Ok(v) => v.raw(),
         Err(exc) => {
             set_throw(vm, exc);
@@ -1084,9 +1103,18 @@ pub unsafe extern "C" fn ibex_slow_throw(state: *mut VmState, exc_raw: u64) -> *
             vm.state.status = DISPATCH_THROW;
             return core::ptr::null();
         }
-        // Unwind to caller frame: caller's `saved_ip` points to the instruction AFTER `Call`,
-        // so subtract 4 bytes (Call instruction length) to check the `try` range containing `Call`.
-        throw_ip = unsafe { frame.saved_ip.sub(4) };
+        // Unwind to caller frame: use exact calling instruction byte length (`call_len`),
+        // falling back to 1 byte inside the calling instruction for AOT/OSR frames (`call_len == 0`).
+        let back = if frame.call_len > 0 {
+            frame.call_len as usize
+        } else {
+            1
+        };
+        throw_ip = if !frame.saved_ip.is_null() && (frame.saved_ip as usize) >= back {
+            unsafe { frame.saved_ip.sub(back) }
+        } else {
+            core::ptr::null()
+        };
         fp = unsafe { fp.sub(1) };
     }
 }

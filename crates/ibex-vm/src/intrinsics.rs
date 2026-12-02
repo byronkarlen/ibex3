@@ -81,6 +81,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     // Object.prototype & Object
     def_method(vm, vm.roots.intrinsics.object_proto, "hasOwnProperty", BuiltinId::ObjectProtoHasOwn)?;
     def_method(vm, vm.roots.intrinsics.object_proto, "toString", BuiltinId::ObjectProtoToString)?;
+    def_method(vm, vm.roots.intrinsics.object_proto, "valueOf", BuiltinId::ReturnThis)?;
     vm.roots.intrinsics.object_ctor = alloc_native_fn(vm, BuiltinId::ObjectCtor as u32, "Object", 0)?;
     let op = vm.roots.intrinsics.object_proto;
     def_val(vm, vm.roots.intrinsics.object_ctor, "prototype", Value::from_object(op))?;
@@ -471,6 +472,12 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
             };
             def_method(vm, p, n, id)?;
         }
+        let p = match idx {
+            0 => vm.roots.intrinsics.uint8_array_proto,
+            1 => vm.roots.intrinsics.int32_array_proto,
+            _ => vm.roots.intrinsics.float64_array_proto,
+        };
+        def_method(vm, p, &iter_sym_key, BuiltinId::ArrayValues)?;
     }
     vm.roots.intrinsics.array_buffer_ctor =
         alloc_native_fn(vm, BuiltinId::ArrayBufferCtor as u32, "ArrayBuffer", 0)?;

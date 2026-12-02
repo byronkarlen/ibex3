@@ -1,6 +1,7 @@
 # An exception from a three-byte Call0 can miss its caller’s catch handler
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Recorded exact call instruction byte length (call_len) per CallFrame for Call/Call0/Call1/Call2/Call3/CallProp0/Construct so unwinding lands at the exact call PC.
 **Systems:** VM, Bytecode, Exceptions
 **Severity:** P1
 **Author:** Codex

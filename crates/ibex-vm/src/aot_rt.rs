@@ -35,8 +35,7 @@ impl Vm {
         }
         let (actual_hash, num_funcs) = {
             let m = self
-                .module
-                .as_ref()
+                .current_module()
                 .ok_or_else(|| "no module loaded before register_aot_functions".to_owned())?;
             (fnv1a64(&m.bytes), m.funcs.len())
         };
@@ -57,7 +56,7 @@ impl Vm {
                     .map_err(|e| format!("failed to verify fn#{idx}: {e}"))?;
             }
         }
-        let m = self.module.as_mut().unwrap();
+        let m = self.current_module_mut().unwrap();
         for (idx, &f) in fns.iter().enumerate() {
             m.funcs[idx].aot_fn = f;
         }
@@ -67,12 +66,12 @@ impl Vm {
     /// Execute the entry function of an already-loaded module (with optional AOT functions bound)
     /// using resumable fuel stepping.
     pub fn run_loaded_module_stepped(&mut self) -> Result<RunOutcome, VmError> {
+        let mod_id = self.active_module;
         let entry_fn = self
-            .module
-            .as_ref()
+            .current_module()
             .ok_or_else(|| VmError::Internal("no module loaded".into()))?
             .entry_func;
-        let code_ptr = self.ensure_verified(entry_fn)?;
+        let code_ptr = self.ensure_verified_in(mod_id, entry_fn)?;
         let cl_ptr = self
             .alloc_gc(ibex_heap::closure_size(0))
             .map_err(|_| VmError::OutOfMemory)?;
@@ -82,11 +81,11 @@ impl Vm {
             (*cl).proto = self.roots.intrinsics.function_proto;
             (*cl).instance_shape = 0;
             (*cl).props = HeapPtr32::NULL;
-            (*cl).module_id = 0;
+            (*cl).module_id = mod_id;
         }
         let closure_val = Value::from_object(cl_ptr);
         let this_val = Value::from_object(self.roots.intrinsics.global_obj);
-        match self.enter_closure_inner(entry_fn, code_ptr, closure_val, this_val, &[], true)? {
+        match self.enter_closure_inner(mod_id, entry_fn, code_ptr, closure_val, this_val, &[], true)? {
             RunOutcome::OutOfFuel => Ok(RunOutcome::OutOfFuel),
             RunOutcome::Completed(res) => {
                 let saved = self.push_root(res);

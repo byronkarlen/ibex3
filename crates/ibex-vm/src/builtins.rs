@@ -79,8 +79,8 @@ pub fn call_builtin(
             let s = vm.format_value(arg0);
             Ok(Value::from_f64(js_str_to_f64(&s)))
         }
-        BuiltinId::GlobalIsNaN => Ok(Value::from_bool(value_to_number(vm, arg0).is_nan())),
-        BuiltinId::GlobalIsFinite => Ok(Value::from_bool(value_to_number(vm, arg0).is_finite())),
+        BuiltinId::GlobalIsNaN => Ok(Value::from_bool(crate::coerce::to_number(vm, arg0)?.is_nan())),
+        BuiltinId::GlobalIsFinite => Ok(Value::from_bool(crate::coerce::to_number(vm, arg0)?.is_finite())),
         BuiltinId::InvokeHostCap => {
             let cap = HostCap(bound_cap);
             let Some(mut handler) = vm.host_cap_handler.take() else {
@@ -112,11 +112,16 @@ pub fn call_builtin(
                 return Err(vm.make_type_error("Object.assign target must be an object"));
             }
             let saved = vm.push_root(arg0);
+            let src_base = vm.roots.handles.len();
+            let src_count = args.len().saturating_sub(1);
             for &src in &args[1..] {
+                vm.push_root(src);
+            }
+            for si in 0..src_count {
+                let src = vm.root_at(src_base + si);
                 if !src.is_object() {
                     continue;
                 }
-                let src_idx = vm.push_root(src);
                 let sp = src.as_ptr().unwrap();
                 let hdr = unsafe { *(vm.heap.ptr_to_raw(sp) as *const CellHeader) };
                 if hdr.kind() == Some(CellKind::Object) {
@@ -130,26 +135,37 @@ pub fn call_builtin(
                         {
                             continue;
                         }
-                        let src_v = vm.root_at(src_idx);
+                        let src_v = vm.root_at(src_base + si);
                         let src_live = src_v.as_ptr().unwrap();
-                        let v = crate::descriptor::read_own_prop_value(vm, src_v, src_live, desc)?;
+                        let v = match crate::descriptor::read_own_prop_value(vm, src_v, src_live, desc) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                vm.pop_roots(saved);
+                                return Err(e);
+                            }
+                        };
                         let tgt_live = vm.root_at(saved);
-                        crate::object::put_prop_with_ic(vm, tgt_live, atom, v, None)?;
+                        if let Err(e) = crate::object::put_prop_with_ic(vm, tgt_live, atom, v, None) {
+                            vm.pop_roots(saved);
+                            return Err(e);
+                        }
                     }
                 } else if hdr.kind() == Some(CellKind::Array) {
                     let len = array_len(vm, sp);
                     for i in 0..len {
-                        let src_live = vm.root_at(src_idx).as_ptr().unwrap();
+                        let src_live = vm.root_at(src_base + si).as_ptr().unwrap();
                         if !array_has(vm, src_live, i) {
                             continue;
                         }
                         let v = array_get(vm, src_live, i);
                         let atom = vm.roots.atoms.intern(&i.to_string());
                         let tgt_live = vm.root_at(saved);
-                        crate::object::put_prop_with_ic(vm, tgt_live, atom, v, None)?;
+                        if let Err(e) = crate::object::put_prop_with_ic(vm, tgt_live, atom, v, None) {
+                            vm.pop_roots(saved);
+                            return Err(e);
+                        }
                     }
                 }
-                vm.pop_roots(src_idx);
             }
             let res = vm.root_at(saved);
             vm.pop_roots(saved);
@@ -201,10 +217,12 @@ pub fn call_builtin(
                 "[object Boolean]"
             } else if this_val.is_object() {
                 let hdr = unsafe { *(vm.heap.ptr_to_raw(this_val.as_ptr().unwrap()) as *const CellHeader) };
-                match hdr.kind() {
-                    Some(CellKind::Array) => "[object Array]",
-                    Some(CellKind::Closure | CellKind::NativeFn) => "[object Function]",
-                    _ => "[object Object]",
+                if crate::proxy::is_callable(vm, this_val) {
+                    "[object Function]"
+                } else if hdr.kind() == Some(CellKind::Array) {
+                    "[object Array]"
+                } else {
+                    "[object Object]"
                 }
             } else {
                 "[object Object]"
@@ -253,40 +271,24 @@ pub fn call_builtin(
                     == Some(CellKind::Array);
             Ok(Value::from_bool(is_arr))
         }
-        BuiltinId::ArrayFrom => {
-            let saved = vm.push_root(arg0);
-            let arr = alloc_array(vm, 4, ElementsKind::PackedDouble).map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("oom")
-            })?;
-            let arr_slot = vm.push_root(Value::from_object(arr));
-            let src = vm.root_at(saved);
-            if src.is_object() {
-                let ptr = src.as_ptr().unwrap();
-                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-                if hdr.kind() == Some(CellKind::Array) {
-                    let len = array_len(vm, ptr);
-                    for i in 0..len {
-                        let src_live = vm.root_at(saved).as_ptr().unwrap();
-                        let v = array_get(vm, src_live, i);
-                        let a_live = vm.root_at(arr_slot).as_ptr().unwrap();
-                        let _ = array_push(vm, a_live, v);
-                    }
-                }
-            }
-            let res = vm.root_at(arr_slot);
-            vm.pop_roots(saved);
-            Ok(res)
-        }
+        BuiltinId::ArrayFrom => crate::builtins_extra::builtin_array_from(vm, args),
         BuiltinId::ArrayPush => {
             if !this_val.is_object() {
                 return Err(vm.make_type_error("Array.prototype.push called on non-object"));
             }
             let saved = vm.push_root(this_val);
-            let mut new_len = array_len(vm, this_val.as_ptr().unwrap());
+            let arg_base = vm.roots.handles.len();
             for &v in args {
+                vm.push_root(v);
+            }
+            let mut new_len = array_len(vm, vm.root_at(saved).as_ptr().unwrap());
+            for i in 0..args.len() {
                 let a = vm.root_at(saved).as_ptr().unwrap();
-                new_len = array_push(vm, a, v).map_err(|_| vm.make_range_error("oom"))?;
+                let v = vm.root_at(arg_base + i);
+                new_len = array_push(vm, a, v).map_err(|_| {
+                    vm.pop_roots(saved);
+                    vm.make_range_error("oom")
+                })?;
             }
             vm.pop_roots(saved);
             Ok(Value::from_f64(new_len as f64))
@@ -431,6 +433,9 @@ pub fn call_builtin(
             if !this_val.is_object() {
                 return Err(vm.make_type_error("array method on non-object"));
             }
+            if !crate::proxy::is_callable(vm, arg0) {
+                return Err(vm.make_type_error("callback is not a function"));
+            }
             let saved = vm.push_root(this_val);
             vm.push_root(arg0); // callback
             vm.push_root(arg1); // thisArg
@@ -506,6 +511,9 @@ pub fn call_builtin(
             if !this_val.is_object() {
                 return Err(vm.make_type_error("reduce on non-object"));
             }
+            if !crate::proxy::is_callable(vm, arg0) {
+                return Err(vm.make_type_error("callback is not a function"));
+            }
             let len = array_len(vm, this_val.as_ptr().unwrap());
             let saved = vm.push_root(this_val);
             vm.push_root(arg0); // cb
@@ -558,15 +566,18 @@ pub fn call_builtin(
         }
         BuiltinId::ArrayConcat => {
             let saved = vm.push_root(this_val);
-            let out = alloc_array(vm, 8, ElementsKind::PackedDouble)
-                .map_err(|_| vm.make_range_error("oom"))?;
+            for &a in args {
+                vm.push_root(a);
+            }
+            let item_count = 1 + args.len();
+            let out = alloc_array(vm, 8, ElementsKind::PackedDouble).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("oom")
+            })?;
             let out_idx = vm.push_root(Value::from_object(out));
-            let mut items = Vec::with_capacity(1 + args.len());
-            items.push(this_val);
-            items.extend_from_slice(args);
             let mut out_len = 0usize;
-            for item in items {
-                let item_idx = vm.push_root(item);
+            for item_i in 0..item_count {
+                let item = vm.root_at(saved + item_i);
                 let is_arr = item.is_object()
                     && unsafe { *(vm.heap.ptr_to_raw(item.as_ptr().unwrap()) as *const CellHeader) }
                         .kind()
@@ -574,7 +585,7 @@ pub fn call_builtin(
                 if is_arr {
                     let len = array_len(vm, item.as_ptr().unwrap());
                     for i in 0..len {
-                        let src = vm.root_at(item_idx).as_ptr().unwrap();
+                        let src = vm.root_at(saved + item_i).as_ptr().unwrap();
                         if array_has(vm, src, i) {
                             let v = array_get(vm, src, i);
                             let o = vm.root_at(out_idx).as_ptr().unwrap();
@@ -586,12 +597,11 @@ pub fn call_builtin(
                         out_len += 1;
                     }
                 } else {
-                    let v = vm.root_at(item_idx);
+                    let v = vm.root_at(saved + item_i);
                     let o = vm.root_at(out_idx).as_ptr().unwrap();
                     let _ = array_set(vm, o, out_len, v);
                     out_len += 1;
                 }
-                vm.pop_roots(item_idx);
             }
             let res = vm.root_at(out_idx);
             vm.pop_roots(saved);
@@ -648,31 +658,55 @@ pub fn call_builtin(
             Ok(this_val)
         }
         BuiltinId::ArraySort => {
+            if !arg0.is_undefined() && !crate::proxy::is_callable(vm, arg0) {
+                return Err(vm.make_type_error("The comparison function must be either a function or undefined"));
+            }
             if this_val.is_object() {
                 let ptr = this_val.as_ptr().unwrap();
                 let len = array_len(vm, ptr);
-                let mut vals: Vec<Value> = (0..len).map(|i| array_get(vm, ptr, i)).collect();
+                let saved = vm.push_root(this_val);
+                vm.push_root(arg0);
+                let mut arr_roots = Vec::with_capacity(len);
+                for i in 0..len {
+                    let v = array_get(vm, ptr, i);
+                    arr_roots.push(vm.push_root(v));
+                }
                 if arg0.is_undefined() {
-                    let mut keyed: Vec<(String, Value)> =
-                        vals.into_iter().map(|v| (vm.format_value(v), v)).collect();
+                    let mut keyed: Vec<(String, usize)> = arr_roots
+                        .iter()
+                        .map(|&r| {
+                            let v = vm.root_at(r);
+                            (vm.format_value(v), r)
+                        })
+                        .collect();
                     keyed.sort_by(|a, b| a.0.cmp(&b.0));
-                    vals = keyed.into_iter().map(|(_, v)| v).collect();
-                } else {
-                    // Insertion sort using JS comparator callback (safe with re-entrant calls!)
-                    let saved = vm.push_root(this_val);
-                    vm.push_root(arg0);
-                    let mut arr_roots = Vec::with_capacity(len);
-                    for v in &vals {
-                        arr_roots.push(vm.push_root(*v));
+                    for (i, (_, r)) in keyed.into_iter().enumerate() {
+                        let p = vm.root_at(saved).as_ptr().unwrap();
+                        let v = vm.root_at(r);
+                        let _ = array_set(vm, p, i, v);
                     }
+                } else {
                     for i in 1..len {
                         let mut j = i;
                         while j > 0 {
                             let a = vm.root_at(arr_roots[j - 1]);
                             let b = vm.root_at(arr_roots[j]);
                             let cb = vm.root_at(saved + 1);
-                            let cmp = vm.call_value(cb, Value::UNDEFINED, &[a, b])?;
-                            if value_to_number(vm, cmp) > 0.0 {
+                            let cmp = match vm.call_value(cb, Value::UNDEFINED, &[a, b]) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    vm.pop_roots(saved);
+                                    return Err(e);
+                                }
+                            };
+                            let cmp_n = match crate::coerce::to_number(vm, cmp) {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    vm.pop_roots(saved);
+                                    return Err(e);
+                                }
+                            };
+                            if cmp_n > 0.0 {
                                 let a2 = vm.root_at(arr_roots[j - 1]);
                                 let b2 = vm.root_at(arr_roots[j]);
                                 vm.set_root(arr_roots[j - 1], b2);
@@ -688,14 +722,6 @@ pub fn call_builtin(
                         let v = vm.root_at(root_idx);
                         let _ = array_set(vm, p, i, v);
                     }
-                    let res = vm.root_at(saved);
-                    vm.pop_roots(saved);
-                    return Ok(res);
-                }
-                let saved = vm.push_root(this_val);
-                for (i, v) in vals.into_iter().enumerate() {
-                    let p = vm.root_at(saved).as_ptr().unwrap();
-                    let _ = array_set(vm, p, i, v);
                 }
                 let res = vm.root_at(saved);
                 vm.pop_roots(saved);
@@ -940,8 +966,10 @@ pub fn call_builtin(
         BuiltinId::NumberCtor => {
             let n = if args.is_empty() {
                 0.0
+            } else if arg0.is_bigint() {
+                crate::bigint::read_bigint(vm, arg0.as_ptr().unwrap()).to_f64()
             } else {
-                value_to_number(vm, arg0)
+                crate::coerce::to_number(vm, arg0)?
             };
             Ok(Value::from_f64(n))
         }
@@ -975,26 +1003,36 @@ pub fn call_builtin(
         }
 
         // Math
-        BuiltinId::MathAbs => Ok(Value::from_f64(value_to_number(vm, arg0).abs())),
-        BuiltinId::MathFloor => Ok(Value::from_f64(value_to_number(vm, arg0).floor())),
-        BuiltinId::MathCeil => Ok(Value::from_f64(value_to_number(vm, arg0).ceil())),
-        BuiltinId::MathRound => Ok(Value::from_f64((value_to_number(vm, arg0) + 0.5).floor())),
-        BuiltinId::MathTrunc => Ok(Value::from_f64(value_to_number(vm, arg0).trunc())),
-        BuiltinId::MathSqrt => Ok(Value::from_f64(value_to_number(vm, arg0).sqrt())),
+        BuiltinId::MathAbs => Ok(Value::from_f64(crate::coerce::to_number(vm, arg0)?.abs())),
+        BuiltinId::MathFloor => Ok(Value::from_f64(crate::coerce::to_number(vm, arg0)?.floor())),
+        BuiltinId::MathCeil => Ok(Value::from_f64(crate::coerce::to_number(vm, arg0)?.ceil())),
+        BuiltinId::MathRound => Ok(Value::from_f64((crate::coerce::to_number(vm, arg0)? + 0.5).floor())),
+        BuiltinId::MathTrunc => Ok(Value::from_f64(crate::coerce::to_number(vm, arg0)?.trunc())),
+        BuiltinId::MathSqrt => Ok(Value::from_f64(crate::coerce::to_number(vm, arg0)?.sqrt())),
         BuiltinId::MathPow => {
-            Ok(Value::from_f64(value_to_number(vm, arg0).powf(value_to_number(vm, arg1))))
+            let saved = vm.push_root(arg1);
+            let a = crate::coerce::to_number(vm, arg0);
+            let b_val = vm.root_at(saved);
+            vm.pop_roots(saved);
+            let a = a?;
+            let b = crate::coerce::to_number(vm, b_val)?;
+            Ok(Value::from_f64(a.powf(b)))
         }
-        BuiltinId::MathSin => Ok(Value::from_f64(value_to_number(vm, arg0).sin())),
-        BuiltinId::MathCos => Ok(Value::from_f64(value_to_number(vm, arg0).cos())),
-        BuiltinId::MathLog => Ok(Value::from_f64(value_to_number(vm, arg0).ln())),
-        BuiltinId::MathExp => Ok(Value::from_f64(value_to_number(vm, arg0).exp())),
+        BuiltinId::MathSin => Ok(Value::from_f64(crate::coerce::to_number(vm, arg0)?.sin())),
+        BuiltinId::MathCos => Ok(Value::from_f64(crate::coerce::to_number(vm, arg0)?.cos())),
+        BuiltinId::MathLog => Ok(Value::from_f64(crate::coerce::to_number(vm, arg0)?.ln())),
+        BuiltinId::MathExp => Ok(Value::from_f64(crate::coerce::to_number(vm, arg0)?.exp())),
         BuiltinId::MathImul => {
-            let a = to_int32(value_to_number(vm, arg0));
-            let b = to_int32(value_to_number(vm, arg1));
+            let saved = vm.push_root(arg1);
+            let a_res = crate::coerce::to_number(vm, arg0);
+            let b_val = vm.root_at(saved);
+            vm.pop_roots(saved);
+            let a = to_int32(a_res?);
+            let b = to_int32(crate::coerce::to_number(vm, b_val)?);
             Ok(Value::from_i32(a.wrapping_mul(b)))
         }
         BuiltinId::MathClz32 => {
-            let a = to_int32(value_to_number(vm, arg0)) as u32;
+            let a = to_int32(crate::coerce::to_number(vm, arg0)?) as u32;
             Ok(Value::from_f64(a.leading_zeros() as f64))
         }
         BuiltinId::MathRandom => {
@@ -1007,31 +1045,33 @@ pub fn call_builtin(
             let r = ((x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64) * (1.0 / 9007199254740992.0);
             Ok(Value::from_f64(r))
         }
-        BuiltinId::MathMin => {
-            let mut m = f64::INFINITY;
+        BuiltinId::MathMin | BuiltinId::MathMax => {
+            let is_min = id == BuiltinId::MathMin;
+            let saved = vm.roots.handles.len();
             for &a in args {
-                let n = value_to_number(vm, a);
+                vm.push_root(a);
+            }
+            let mut m = if is_min { f64::INFINITY } else { f64::NEG_INFINITY };
+            let mut saw_nan = false;
+            for i in 0..args.len() {
+                let n = match crate::coerce::to_number(vm, vm.root_at(saved + i)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                };
                 if n.is_nan() {
-                    return Ok(Value::NAN);
-                }
-                if n < m {
+                    saw_nan = true;
+                } else if !saw_nan
+                    && ((is_min && (n < m || (n == 0.0 && m == 0.0 && n.is_sign_negative())))
+                        || (!is_min && (n > m || (n == 0.0 && m == 0.0 && n.is_sign_positive()))))
+                {
                     m = n;
                 }
             }
-            Ok(Value::from_f64(m))
-        }
-        BuiltinId::MathMax => {
-            let mut m = f64::NEG_INFINITY;
-            for &a in args {
-                let n = value_to_number(vm, a);
-                if n.is_nan() {
-                    return Ok(Value::NAN);
-                }
-                if n > m {
-                    m = n;
-                }
-            }
-            Ok(Value::from_f64(m))
+            vm.pop_roots(saved);
+            Ok(if saw_nan { Value::NAN } else { Value::from_f64(m) })
         }
 
         // JSON
@@ -1089,10 +1129,7 @@ pub fn call_builtin(
         BuiltinId::ErrorToString => crate::stack_trace::builtin_error_to_string(vm, this_val),
 
         // Function
-        BuiltinId::FunctionCtor => {
-            // Capability security: runtime Function() constructor is disabled unless eval feature is enabled!
-            Err(vm.make_type_error("Function constructor is disabled in capability-safe mode"))
-        }
+        BuiltinId::FunctionCtor => crate::builtins_extra::builtin_function_ctor(vm, args),
         BuiltinId::FunctionCall => {
             let rest = if args.len() > 1 { &args[1..] } else { &[] };
             vm.call_value(this_val, arg0, rest)

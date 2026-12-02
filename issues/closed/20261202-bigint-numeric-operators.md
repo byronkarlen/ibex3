@@ -1,6 +1,7 @@
 # BigInt arithmetic loses its type and mixed comparisons lose precision
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Implemented full BigInt arithmetic, bitwise shifts, spec TypeError/RangeError guards, and exact mixed BigInt/Number relational and == comparisons across 2^53.
 **Systems:** VM, BigInt, Numeric operators
 **Severity:** P1
 **Author:** Codex

@@ -31,10 +31,42 @@ pub fn is_proxy(vm: &Vm, val: Value) -> bool {
     false
 }
 
+/// Unified ECMAScript `IsCallable` check: true for `Closure`, `NativeFn`, and callable `Proxy`
+/// (including revoked proxies whose original target was callable; safely handles nested proxies).
+#[inline]
+pub fn is_callable(vm: &Vm, val: Value) -> bool {
+    let mut cur = val;
+    for _ in 0..64 {
+        let Some(p) = cur.as_ptr() else {
+            return false;
+        };
+        if !cur.is_object() {
+            return false;
+        }
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
+        match hdr.kind() {
+            Some(CellKind::Closure | CellKind::NativeFn) => return true,
+            Some(CellKind::Proxy) => {
+                if hdr.aux() != 0 {
+                    return true;
+                }
+                let cell = unsafe { &*(vm.heap.ptr_to_raw(p) as *const ProxyCell) };
+                if cell.header.extra != 0 || cell.target.is_null() {
+                    return false;
+                }
+                cur = Value::from_object(cell.target);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub fn alloc_proxy(vm: &mut Vm, target: Value, handler: Value) -> Result<HeapPtr32, Value> {
     if !target.is_object() || !handler.is_object() {
         return Err(vm.make_type_error("Cannot create proxy with a non-object as target or handler"));
     }
+    let callable_flag = u16::from(is_callable(vm, target));
     let saved = vm.push_root(target);
     vm.push_root(handler);
     let ptr = vm
@@ -45,7 +77,7 @@ pub fn alloc_proxy(vm: &mut Vm, target: Value, handler: Value) -> Result<HeapPtr
     vm.pop_roots(saved);
     unsafe {
         let cell = vm.heap.ptr_to_raw(ptr) as *mut ProxyCell;
-        (*cell).header = CellHeader::new(CellKind::Proxy, 0, 0, 0);
+        (*cell).header = CellHeader::new(CellKind::Proxy, 0, callable_flag, 0);
         (*cell).target = t_live;
         (*cell).handler = h_live;
     }
@@ -178,6 +210,9 @@ pub fn proxy_delete(vm: &mut Vm, proxy_ptr: HeapPtr32, atom: u32) -> Result<bool
 }
 
 pub fn proxy_apply(vm: &mut Vm, proxy_ptr: HeapPtr32, this_arg: Value, args: &[Value]) -> Result<Value, Value> {
+    if !is_callable(vm, Value::from_object(proxy_ptr)) {
+        return Err(vm.make_type_error("value is not a function"));
+    }
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
     let saved = vm.push_root(Value::from_object(target));
     vm.push_root(Value::from_object(handler));
@@ -224,9 +259,10 @@ pub fn builtin_proxy_revocable(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     let h = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let p = alloc_proxy(vm, t, h)?;
     let saved = vm.push_root(Value::from_object(p));
-    let cb_id = vm.register_bound_callback(BoundCallback::ProxyRevoke { proxy: p });
-    let rev_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "revoke", cb_id)
+    let rev_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "revoke", u32::MAX)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let p_live = vm.root_at(saved).as_ptr().unwrap();
+    vm.attach_bound_callback(rev_fn, BoundCallback::ProxyRevoke { proxy: p_live });
     let rr = vm.push_root(Value::from_object(rev_fn));
     let op = vm.roots.intrinsics.object_proto;
     let obj = alloc_object_with_proto(vm, op, 2).map_err(|_| vm.make_range_error("Out of memory"))?;

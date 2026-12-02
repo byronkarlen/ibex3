@@ -370,7 +370,7 @@ fn emit_inst(
             let _ = writeln!(out, "      else if ((_v & ETAG_MASK) == ETAG_BOOL) _sid = vm->typeof_strs[2];");
             let _ = writeln!(out, "      else if (_v == ETAG_UNDEFINED || _v == ETAG_EMPTY) _sid = vm->typeof_strs[0];");
             let _ = writeln!(out, "      else if (_v == ETAG_NULL) _sid = vm->typeof_strs[1];");
-            let _ = writeln!(out, "      else if ((_v & PTAG_MASK) == PTAG_OBJECT) {{ uint32_t _m; memcpy(&_m, cage + (uint32_t)_v, 4); uint32_t _k = _m & 0xffu; _sid = (_k == CELL_CLOSURE || _k == CELL_NATIVE_FN) ? vm->typeof_strs[7] : vm->typeof_strs[1]; }}");
+            let _ = writeln!(out, "      else if ((_v & PTAG_MASK) == PTAG_OBJECT) {{ uint32_t _m; memcpy(&_m, cage + (uint32_t)_v, 4); uint32_t _k = _m & 0xffu; _sid = (_k == CELL_CLOSURE || _k == CELL_NATIVE_FN || (_k == CELL_PROXY && (_m >> 16) != 0u)) ? vm->typeof_strs[7] : vm->typeof_strs[1]; }}");
             let _ = writeln!(out, "      else if ((_v & ETAG_MASK) == ETAG_SYMBOL) _sid = vm->typeof_strs[5];");
             let _ = writeln!(out, "      else if ((_v & PTAG_MASK) == PTAG_BIGINT) _sid = vm->typeof_strs[6];");
             let _ = writeln!(out, "      else _sid = vm->typeof_strs[1];");

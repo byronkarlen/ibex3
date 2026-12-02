@@ -5,12 +5,14 @@
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — lazy per-function verify_function
 
 use crate::abi::{
-    ArrTmplEntry, ByValEntry, CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM,
-    DISPATCH_THROW, DISPATCH_VERIFY_ERR, FuncExecMeta, ObjTmplEntry, Pic4, VmState,
+    ByValEntry, CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW,
+    DISPATCH_VERIFY_ERR, Pic4, VmState,
 };
 use crate::builtins::BuiltinId;
+pub use crate::callbacks::{BoundCallback, IterKind, MajorCallbackGc};
 use crate::collections::SymbolTable;
 use crate::intrinsics::init_intrinsics;
+pub use crate::modules_rt::LoadedModule;
 use crate::object;
 use crate::regexp::RegExpCache;
 use crate::shape::ShapeTable;
@@ -18,15 +20,12 @@ use crate::string::{
     AtomTable, alloc_ascii_owned, alloc_ascii_string, alloc_rust_string, alloc_utf16_raw_bytes,
     alloc_utf16_string, heap_string_to_rust,
 };
-use std::collections::VecDeque;
-use ibex_bc::{
-    ExceptionHandler, FunctionMeta, LiteralConst, verify_function, verify_module_header,
-};
 use ibex_heap::{
-    BoxedDoubleCell, CellHeader, CellKind, DEFAULT_MAX_HEAP_BYTES, Heap, OutOfMemory, RootVisitor,
-    SlotVisitor,
+    BoxedDoubleCell, CellHeader, CellKind, ClosureCell, DEFAULT_MAX_HEAP_BYTES, Heap, OutOfMemory,
+    RootVisitor, SlotVisitor,
 };
 use ibex_value::{HeapPtr32, HostCap, SmallValue, Value};
+use std::collections::VecDeque;
 
 pub const DEFAULT_REG_STACK_LEN: usize = 65_536;
 pub const DEFAULT_MAX_FRAMES: usize = 4_096;
@@ -233,59 +232,6 @@ pub struct MicrotaskJob {
     pub is_reject: bool,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum IterKind {
-    ArrayValues,
-    ArrayKeys,
-    ArrayEntries,
-    StringChars,
-    MapKeys,
-    MapValues,
-    MapEntries,
-    SetValues,
-    SetEntries,
-}
-
-/// GC-traced state for internal native callbacks (`Promise` resolvers, `Function.bind`,
-/// `Proxy.revocable`, and built-in iterators).
-#[derive(Clone, Debug)]
-pub enum BoundCallback {
-    PromiseResolve {
-        promise: HeapPtr32,
-        settled_id: u32,
-    },
-    PromiseReject {
-        promise: HeapPtr32,
-        settled_id: u32,
-    },
-    PromiseFinally {
-        on_finally: Value,
-        is_reject: bool,
-    },
-    PromiseCombStep {
-        kind: u8,
-        is_reject: bool,
-        index: u32,
-        out_promise: HeapPtr32,
-        results_arr: HeapPtr32,
-        counter_id: u32,
-        settled_id: u32,
-    },
-    BoundFn {
-        target: Value,
-        this_arg: Value,
-        preset_args: Vec<Value>,
-    },
-    ProxyRevoke {
-        proxy: HeapPtr32,
-    },
-    IteratorNext {
-        kind: IterKind,
-        target: Value,
-        index: u32,
-    },
-}
-
 /// All GC roots owned by a `Vm`, separated from `Heap` for borrow-clean GC tracing.
 pub struct VmRoots {
     pub reg_stack: Box<[Value]>,
@@ -294,13 +240,16 @@ pub struct VmRoots {
     pub handles: Vec<Value>,
     pub intrinsics: Intrinsics,
     pub atoms: AtomTable,
-    pub mod_strings: Vec<HeapPtr32>,
-    pub obj_tmpl_slots: Vec<Box<[SmallValue]>>,
+    pub mod_strings: Vec<Vec<HeapPtr32>>,
+    pub obj_tmpl_slots: Vec<Vec<Box<[SmallValue]>>>,
     pub pending_exception: Value,
     pub microtasks: VecDeque<MicrotaskJob>,
     pub bound_callbacks: Vec<BoundCallback>,
     pub promise_settled: Vec<bool>,
     pub combinator_remaining: Vec<u32>,
+    pub(crate) settled_pins: Vec<u32>,
+    pub(crate) counter_pins: Vec<u32>,
+    pub(crate) callback_gc: MajorCallbackGc,
     pub proto_root_shapes: Vec<(HeapPtr32, u32)>,
 }
 
@@ -334,14 +283,18 @@ impl RootVisitor for VmRoots {
         for c in &mut self.atoms.cells {
             v.visit_ptr(c);
         }
-        // 5. Lazily materialized module string cells.
-        for s in &mut self.mod_strings {
-            v.visit_ptr(s);
+        // 5. Lazily materialized module string cells across all loaded modules.
+        for ms in &mut self.mod_strings {
+            for s in ms {
+                v.visit_ptr(s);
+            }
         }
-        // 6. Pre-materialized object template slots.
-        for tmpl in &mut self.obj_tmpl_slots {
-            for sv in tmpl.iter_mut() {
-                v.visit_small_value(sv);
+        // 6. Pre-materialized object template slots across all loaded modules.
+        for mod_tmpls in &mut self.obj_tmpl_slots {
+            for tmpl in mod_tmpls {
+                for sv in tmpl.iter_mut() {
+                    v.visit_small_value(sv);
+                }
             }
         }
         // 7. Pending exception.
@@ -352,52 +305,46 @@ impl RootVisitor for VmRoots {
             v.visit_value(&mut job.arg);
             v.visit_ptr(&mut job.child);
         }
-        // 9. Bound native callbacks (Promise resolvers, bind, Proxy revoke, iterators).
-        for cb in &mut self.bound_callbacks {
-            match cb {
-                BoundCallback::PromiseResolve { promise, .. }
-                | BoundCallback::PromiseReject { promise, .. } => v.visit_ptr(promise),
-                BoundCallback::PromiseFinally { on_finally, .. } => v.visit_value(on_finally),
-                BoundCallback::PromiseCombStep {
-                    out_promise,
-                    results_arr,
-                    ..
-                } => {
-                    v.visit_ptr(out_promise);
-                    v.visit_ptr(results_arr);
-                }
-                BoundCallback::BoundFn {
-                    target,
-                    this_arg,
-                    preset_args,
-                } => {
-                    v.visit_value(target);
-                    v.visit_value(this_arg);
-                    for a in preset_args {
-                        v.visit_value(a);
-                    }
-                }
-                BoundCallback::ProxyRevoke { proxy } => v.visit_ptr(proxy),
-                BoundCallback::IteratorNext { target, .. } => v.visit_value(target),
+        // 9. Bound native callbacks: visited on minor GC to evacuate nursery captures;
+        //    during major GC, tracing and retention are driven strictly by live NativeFnCells!
+        if !self.callback_gc.active {
+            for cb in &mut self.bound_callbacks {
+                cb.visit_slots(v);
             }
         }
-        for (p, _) in &mut self.proto_root_shapes { v.visit_ptr(p); }
+        for (p, _) in &mut self.proto_root_shapes {
+            v.visit_ptr(p);
+        }
     }
-}
 
-/// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.
-pub struct LoadedModule {
-    pub bytes: Box<[u8]>,
-    pub funcs: Box<[FuncExecMeta]>,
-    pub func_metas: Vec<FunctionMeta>,
-    pub ics_storage: Vec<Box<[Pic4]>>,
-    pub consts: Box<[f64]>,
-    pub mod_str_atoms: Vec<u32>,
-    pub obj_tmpls: Box<[ObjTmplEntry]>,
-    pub arr_tmpls: Box<[ArrTmplEntry]>,
-    pub arr_tmpl_doubles: Vec<Box<[f64]>>,
-    pub verified: Vec<bool>,
-    pub entry_func: u32,
+    fn begin_major_gc(&mut self) {
+        self.callback_gc.begin(
+            &mut self.bound_callbacks,
+            &mut self.promise_settled,
+            &mut self.combinator_remaining,
+            &mut self.settled_pins,
+            &mut self.counter_pins,
+        );
+    }
+
+    fn on_live_native_fn(
+        &mut self,
+        builtin_id: u32,
+        bound_cap: &mut u32,
+        visitor: &mut dyn SlotVisitor,
+    ) {
+        self.callback_gc
+            .on_live_native_fn(builtin_id, bound_cap, visitor);
+    }
+
+    fn finish_major_gc(&mut self, commit: bool) {
+        self.callback_gc.finish(
+            commit,
+            &mut self.bound_callbacks,
+            &mut self.promise_settled,
+            &mut self.combinator_remaining,
+        );
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -473,7 +420,8 @@ pub struct Vm {
     pub state: Box<VmState>,
     pub by_val_get: Box<[ByValEntry; 64]>,
     pub by_val_put: Box<[ByValEntry; 64]>,
-    pub module: Option<LoadedModule>,
+    pub modules: Vec<LoadedModule>,
+    pub active_module: u32,
     pub host_cap_handler: Option<HostCapFn>,
     pub eval_compiler: Option<EvalCompilerFn>,
     pub locked_down: bool,
@@ -551,6 +499,7 @@ impl Vm {
             arr_tmpls: core::ptr::null_mut(),
             num_arr_tmpls: 0,
             aot_depth: 0,
+            cur_module_id: 0,
         });
 
         let atoms = AtomTable {
@@ -576,6 +525,9 @@ impl Vm {
                 bound_callbacks: Vec::new(),
                 promise_settled: Vec::new(),
                 combinator_remaining: Vec::new(),
+                settled_pins: Vec::new(),
+                counter_pins: Vec::new(),
+                callback_gc: MajorCallbackGc::default(),
                 proto_root_shapes: Vec::new(),
             },
             shapes: ShapeTable {
@@ -589,7 +541,8 @@ impl Vm {
             state,
             by_val_get,
             by_val_put,
-            module: None,
+            modules: Vec::new(),
+            active_module: 0,
             host_cap_handler: None,
             eval_compiler: None,
             locked_down: false,
@@ -627,6 +580,52 @@ impl Vm {
         let id = self.roots.bound_callbacks.len() as u32;
         self.roots.bound_callbacks.push(cb);
         id
+    }
+
+    /// Register `cb` and bind it onto an already-allocated `NativeFnCell` with zero intervening allocations.
+    pub fn attach_bound_callback(&mut self, nf_ptr: HeapPtr32, cb: BoundCallback) -> u32 {
+        let id = self.register_bound_callback(cb);
+        unsafe {
+            let nf = self.heap.ptr_to_raw(nf_ptr) as *mut ibex_heap::NativeFnCell;
+            (*nf).bound_cap = id;
+        }
+        id
+    }
+
+    pub(crate) fn pin_promise_settled(&mut self, initial: bool) -> usize {
+        let id = self.roots.promise_settled.len() as u32;
+        self.roots.promise_settled.push(initial);
+        let pin = self.roots.settled_pins.len();
+        self.roots.settled_pins.push(id);
+        pin
+    }
+
+    #[inline]
+    pub(crate) fn pinned_settled(&self, pin: usize) -> u32 {
+        self.roots.settled_pins[pin]
+    }
+
+    #[inline]
+    pub(crate) fn unpin_settled(&mut self, pin: usize) {
+        self.roots.settled_pins.truncate(pin);
+    }
+
+    pub(crate) fn pin_combinator_remaining(&mut self, count: u32) -> usize {
+        let id = self.roots.combinator_remaining.len() as u32;
+        self.roots.combinator_remaining.push(count);
+        let pin = self.roots.counter_pins.len();
+        self.roots.counter_pins.push(id);
+        pin
+    }
+
+    #[inline]
+    pub(crate) fn pinned_counter(&self, pin: usize) -> u32 {
+        self.roots.counter_pins[pin]
+    }
+
+    #[inline]
+    pub(crate) fn unpin_counter(&mut self, pin: usize) {
+        self.roots.counter_pins.truncate(pin);
     }
 
     pub fn drain_microtasks(&mut self) -> Result<(), VmError> {
@@ -688,8 +687,13 @@ impl Vm {
         self.state.function_proto = self.roots.intrinsics.function_proto;
         self.sync_epoch_and_caches();
         self.state.typeof_strs = self.roots.intrinsics.typeof_strs;
-        self.state.mod_strings = self.roots.mod_strings.as_ptr();
-        self.state.num_mod_strings = self.roots.mod_strings.len() as u32;
+        if let Some(ms) = self.roots.mod_strings.get(self.active_module as usize) {
+            self.state.mod_strings = ms.as_ptr();
+            self.state.num_mod_strings = ms.len() as u32;
+        } else {
+            self.state.mod_strings = core::ptr::null();
+            self.state.num_mod_strings = 0;
+        }
     }
 
     /// GC-safe external payload allocation synchronized with `VmState` (syncs `fp` and `nursery_ptr`!).
@@ -919,274 +923,6 @@ impl Vm {
         object::get_prop_by_atom(self, Value::from_object(g), atom)
     }
 
-    /// Stage 1 load: O(1) header verification + lazy function metadata table (zero eager verify or string interning!).
-    pub fn load_module(&mut self, ibc_bytes: Vec<u8>) -> Result<(), VmError> {
-        if self.heap.is_poisoned() {
-            return Err(VmError::OutOfMemory);
-        }
-        let bytes = ibc_bytes.into_boxed_slice();
-        let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
-        let nf = view.header.num_functions as usize;
-        let ns = view.header.num_strings as usize;
-        let nc = view.header.num_consts as usize;
-        let no = view.header.num_obj_tmpls as usize;
-        let na = view.header.num_arr_tmpls as usize;
-        let entry_func = view.header.entry_func;
-
-        let mut consts = Vec::with_capacity(nc);
-        for i in 0..nc {
-            consts.push(view.const_f64(i as u16).unwrap_or(f64::NAN));
-        }
-        let consts = consts.into_boxed_slice();
-        let consts_ptr = consts.as_ptr();
-
-        let mut func_metas = Vec::with_capacity(nf);
-        let mut funcs = Vec::with_capacity(nf);
-        let mut ics_storage = Vec::with_capacity(nf);
-        for i in 0..nf {
-            let meta = view
-                .function_meta(i as u32)
-                .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
-            let mut ics = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
-            let ics_ptr = ics.as_mut_ptr();
-            funcs.push(FuncExecMeta {
-                code: core::ptr::null(), // verified lazily on first call!
-                ics: ics_ptr,
-                consts: consts_ptr,
-                aot_fn: None,
-                num_regs: meta.num_regs,
-                num_params: meta.num_params,
-                num_upvalues: meta.num_upvalues,
-                num_ics: meta.num_ics,
-            });
-            func_metas.push(meta);
-            ics_storage.push(ics);
-        }
-        let mut funcs = funcs.into_boxed_slice();
-        let mut obj_tmpls = vec![ObjTmplEntry::default(); no].into_boxed_slice();
-        let mut arr_tmpls = vec![ArrTmplEntry::default(); na].into_boxed_slice();
-
-        self.roots.mod_strings = vec![HeapPtr32::NULL; ns];
-        self.roots.obj_tmpl_slots = vec![Vec::new().into_boxed_slice(); no];
-
-        self.state.funcs = funcs.as_mut_ptr();
-        self.state.num_funcs = nf as u32;
-        self.state.obj_tmpls = obj_tmpls.as_mut_ptr();
-        self.state.num_obj_tmpls = no as u32;
-        self.state.arr_tmpls = arr_tmpls.as_mut_ptr();
-        self.state.num_arr_tmpls = na as u32;
-        self.state.consts = consts_ptr;
-        self.state.mod_strings = self.roots.mod_strings.as_ptr();
-        self.state.num_mod_strings = ns as u32;
-
-        self.module = Some(LoadedModule {
-            bytes,
-            funcs,
-            func_metas,
-            ics_storage,
-            consts,
-            mod_str_atoms: vec![u32::MAX; ns],
-            obj_tmpls,
-            arr_tmpls,
-            arr_tmpl_doubles: vec![Vec::new().into_boxed_slice(); na],
-            verified: vec![false; nf],
-            entry_func,
-        });
-        Ok(())
-    }
-
-    /// Stage 2 lazy verification on first invocation of `fn_id`.
-    pub fn ensure_verified(&mut self, fn_id: u32) -> Result<*const u8, VmError> {
-        let m = self
-            .module
-            .as_mut()
-            .ok_or_else(|| VmError::Internal("no module loaded".into()))?;
-        let idx = fn_id as usize;
-        if idx >= m.funcs.len() {
-            return Err(VmError::Verify(format!("fn_id {fn_id} out of bounds")));
-        }
-        if m.verified[idx] {
-            return Ok(m.funcs[idx].code);
-        }
-        let view = verify_module_header(&m.bytes).map_err(|e| VmError::Verify(e.to_string()))?;
-        verify_function(&view, fn_id).map_err(|e| VmError::Verify(e.to_string()))?;
-        let code = view
-            .function_code(&m.func_metas[idx])
-            .ok_or_else(|| VmError::Verify("code out of bounds".into()))?;
-        let ptr = code.as_ptr();
-        m.funcs[idx].code = ptr;
-        m.verified[idx] = true;
-        Ok(ptr)
-    }
-
-    /// Lazily resolve a module string ID into a realm `AtomId`.
-    pub fn resolve_mod_atom(&mut self, mod_str_id: u32) -> u32 {
-        let m = self.module.as_mut().expect("module loaded");
-        let idx = mod_str_id as usize;
-        if m.mod_str_atoms[idx] != u32::MAX {
-            return m.mod_str_atoms[idx];
-        }
-        let view = verify_module_header(&m.bytes).expect("verified header");
-        let se = view.string_entry(mod_str_id).expect("verified str id");
-        let atom = if !se.is_two_byte {
-            let s = core::str::from_utf8(se.raw).unwrap_or("");
-            self.roots.atoms.intern(s)
-        } else {
-            let units: Vec<u16> = se
-                .raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_le_bytes(c))
-                .collect();
-            let s = String::from_utf16_lossy(&units);
-            self.roots.atoms.intern(&s)
-        };
-        m.mod_str_atoms[idx] = atom;
-        atom
-    }
-
-    /// Lazily materialize a module string ID into a heap string `HeapPtr32` (cached across calls).
-    pub fn get_mod_string(&mut self, mod_str_id: u32) -> Result<HeapPtr32, OutOfMemory> {
-        let idx = mod_str_id as usize;
-        if !self.roots.mod_strings[idx].is_null() {
-            return Ok(self.roots.mod_strings[idx]);
-        }
-        let (raw_copy, is_two_byte) = {
-            let m = self.module.as_ref().expect("module loaded");
-            let view = verify_module_header(&m.bytes).expect("verified header");
-            let se = view.string_entry(mod_str_id).expect("verified str id");
-            (se.raw.to_vec(), se.is_two_byte)
-        };
-        let ptr = if !is_two_byte {
-            // Reuse pre-interned `typeof` strings so `typeof x === "string"` hits pointer equality!
-            let matched_typeof = match raw_copy.as_slice() {
-                b"undefined" => Some(0),
-                b"object" => Some(1),
-                b"boolean" => Some(2),
-                b"number" => Some(3),
-                b"string" => Some(4),
-                b"symbol" => Some(5),
-                b"bigint" => Some(6),
-                b"function" => Some(7),
-                _ => None,
-            };
-            if let Some(ti) = matched_typeof
-                && !self.roots.intrinsics.typeof_strs[ti].is_null()
-            {
-                self.roots.intrinsics.typeof_strs[ti]
-            } else {
-                self.alloc_ascii(&raw_copy)?
-            }
-        } else {
-            let units: Vec<u16> = raw_copy
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_le_bytes(c))
-                .collect();
-            self.alloc_utf16(&units)?
-        };
-        self.roots.mod_strings[idx] = ptr;
-        Ok(ptr)
-    }
-
-    /// Lazily materialize an object literal template for inline `NewObjectWithBuffer`.
-    pub fn ensure_obj_template(&mut self, tmpl_id: u16) -> Result<(), OutOfMemory> {
-        let idx = tmpl_id as usize;
-        if self.module.as_ref().unwrap().obj_tmpls[idx].ready != 0 {
-            return Ok(());
-        }
-        let entries = {
-            let m = self.module.as_ref().unwrap();
-            let view = verify_module_header(&m.bytes).expect("verified header");
-            view.obj_template(tmpl_id).expect("verified obj tmpl")
-        };
-        let mut shape_id = self.shapes.root_shape_id();
-        let slot_count = entries.len() as u16;
-        let inline_cap = slot_count.max(4);
-        let alloc_bytes = ibex_heap::object_size(inline_cap) as u32;
-        // Pass 1: resolve all property values and keep them rooted across string allocations.
-        let saved = self.roots.handles.len();
-        for (str_id, lit) in entries {
-            let atom = self.resolve_mod_atom(str_id);
-            if let Some((next_shape, _slot)) =
-                self.shapes.transition_add(shape_id, atom, crate::shape::PROP_DEFAULT)
-            {
-                shape_id = next_shape;
-            }
-            let val = match lit {
-                LiteralConst::Undefined => Value::UNDEFINED,
-                LiteralConst::Null => Value::NULL,
-                LiteralConst::Bool(b) => Value::from_bool(b),
-                LiteralConst::F64(n) => Value::from_f64(n),
-                LiteralConst::Str(sid) => {
-                    let sptr = self.get_mod_string(sid)?;
-                    Value::from_string(sptr)
-                }
-            };
-            self.push_root(val);
-        }
-        // Pass 2: install the boxed SmallValue slice in `self.roots.obj_tmpl_slots[idx]` BEFORE
-        // packing so GC traces and updates every previously packed SmallValue (including BoxedDoubles)!
-        let boxed = vec![SmallValue::EMPTY; inline_cap as usize].into_boxed_slice();
-        let slots_ptr = boxed.as_ptr();
-        self.roots.obj_tmpl_slots[idx] = boxed;
-        for i in 0..(slot_count as usize) {
-            let val = self.root_at(saved + i);
-            let sv = self.pack_small_value(val)?;
-            self.roots.obj_tmpl_slots[idx][i] = sv;
-        }
-        self.pop_roots(saved);
-        let m = self.module.as_mut().unwrap();
-        m.obj_tmpls[idx] = ObjTmplEntry {
-            slots: slots_ptr,
-            shape_id,
-            inline_cap,
-            slot_count,
-            alloc_bytes,
-            ready: 1,
-        };
-        Ok(())
-    }
-
-    /// Lazily materialize an all-numeric array literal template for inline `NewArrayWithBuffer`.
-    pub fn ensure_arr_template(&mut self, tmpl_id: u16) {
-        let idx = tmpl_id as usize;
-        if self.module.as_ref().unwrap().arr_tmpls[idx].ready != 0 {
-            return;
-        }
-        let entries = {
-            let m = self.module.as_ref().unwrap();
-            let view = verify_module_header(&m.bytes).expect("verified header");
-            view.arr_template(tmpl_id).expect("verified arr tmpl")
-        };
-        let m = self.module.as_mut().unwrap();
-        if entries.len() <= 16 && entries.iter().all(|e| matches!(e, LiteralConst::F64(_))) {
-            let mut doubles = Vec::with_capacity(entries.len());
-            for e in entries {
-                if let LiteralConst::F64(n) = e {
-                    doubles.push(n);
-                }
-            }
-            let elem_count = doubles.len() as u32;
-            let cap = elem_count.max(4);
-            let da_bytes = ((16u32 + cap * 8u32) + 7u32) & !7u32;
-            let boxed = doubles.into_boxed_slice();
-            let ptr = boxed.as_ptr();
-            m.arr_tmpl_doubles[idx] = boxed;
-            m.arr_tmpls[idx] = ArrTmplEntry {
-                doubles: ptr,
-                elem_count,
-                cap,
-                da_bytes,
-                ready: 1,
-            };
-        } else {
-            m.arr_tmpls[idx].ready = 2;
-        }
-    }
-
     /// Load and execute an `.ibc` module's entry function, returning its result `Value`.
     pub fn run_module(&mut self, ibc_bytes: Vec<u8>) -> Result<Value, VmError> {
         match self.run_module_stepped(ibc_bytes)? {
@@ -1195,7 +931,7 @@ impl Vm {
         }
     }
 
-    /// Invoke any callable JS `Value` (JS closure or native builtin) — supports re-entrant calls from builtins like `Array.prototype.map`!
+    /// Invoke any callable JS `Value` (JS closure, native builtin, or callable Proxy) — GC-safe!
     pub fn call_value(
         &mut self,
         callee: Value,
@@ -1205,16 +941,33 @@ impl Vm {
         if !callee.is_object() {
             return Err(self.make_type_error("value is not a function"));
         }
-        let ptr = callee.as_ptr().unwrap();
+        let saved = self.push_root(callee);
+        self.push_root(this_val);
+        let arg_base = self.roots.handles.len();
+        for &a in args {
+            self.push_root(a);
+        }
+        let ptr = self.root_at(saved).as_ptr().unwrap();
         let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        match hdr.kind() {
+        let res = match hdr.kind() {
             Some(CellKind::Closure) => {
-                let fn_id = hdr.extra;
-                let code_ptr = match self.ensure_verified(fn_id) {
-                    Ok(p) => p,
-                    Err(e) => return Err(self.make_type_error(&e.to_string())),
+                let (fn_id, mod_id) = unsafe {
+                    let cl = &*(self.heap.ptr_to_raw(ptr) as *const ClosureCell);
+                    (cl.header.extra, cl.module_id)
                 };
-                match self.enter_closure(fn_id, code_ptr, callee, this_val, args) {
+                let code_ptr = match self.ensure_verified_in(mod_id, fn_id) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.pop_roots(saved);
+                        return Err(self.make_type_error(&e.to_string()));
+                    }
+                };
+                let live_callee = self.root_at(saved);
+                let live_this = self.root_at(saved + 1);
+                let live_args: Vec<Value> =
+                    (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
+                match self.enter_closure_in(mod_id, fn_id, code_ptr, live_callee, live_this, &live_args)
+                {
                     Ok(v) => Ok(v),
                     Err(VmError::Thrown(_)) => Err(self.roots.pending_exception),
                     Err(e) => Err(self.make_type_error(&e.to_string())),
@@ -1226,29 +979,43 @@ impl Vm {
                     (nf.header.extra, nf.bound_cap)
                 };
                 let bid = BuiltinId::from_u32(extra);
-                crate::builtins::call_builtin(self, bid, this_val, args, bound_cap)
+                let live_this = self.root_at(saved + 1);
+                let live_args: Vec<Value> =
+                    (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
+                crate::builtins::call_builtin(self, bid, live_this, &live_args, bound_cap)
             }
-            Some(CellKind::Proxy) => crate::collections::proxy_apply(self, ptr, this_val, args),
+            Some(CellKind::Proxy) => {
+                let live_this = self.root_at(saved + 1);
+                let live_args: Vec<Value> =
+                    (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
+                crate::collections::proxy_apply(self, ptr, live_this, &live_args)
+            }
             _ => Err(self.make_type_error("value is not a function")),
-        }
+        };
+        self.pop_roots(saved);
+        res
     }
 
-    fn enter_closure(
+    fn enter_closure_in(
         &mut self,
+        mod_id: u32,
         fn_id: u32,
         code_ptr: *const u8,
         closure_val: Value,
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, VmError> {
-        match self.enter_closure_inner(fn_id, code_ptr, closure_val, this_val, args, false)? {
+        match self.enter_closure_inner(mod_id, fn_id, code_ptr, closure_val, this_val, args, false)?
+        {
             RunOutcome::Completed(v) => Ok(v),
             RunOutcome::OutOfFuel => Err(VmError::BudgetExceeded),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn enter_closure_inner(
         &mut self,
+        mod_id: u32,
         fn_id: u32,
         code_ptr: *const u8,
         closure_val: Value,
@@ -1260,21 +1027,21 @@ impl Vm {
             return Err(VmError::OutOfMemory);
         }
         let (num_regs, ics_ptr, aot_fn) = {
-            let m = self.module.as_ref().unwrap();
+            let m = self
+                .modules
+                .get(mod_id as usize)
+                .ok_or_else(|| VmError::Internal(format!("module #{mod_id} not loaded")))?;
             let fm = &m.funcs[fn_id as usize];
             (fm.num_regs as usize, fm.ics, fm.aot_fn)
         };
 
-        // Sync fp -> active_frames first so re-entrant native calls from depth >= 2
-        // (e.g. Function.prototype.call, Array.map, Promise executor, Proxy traps)
-        // place the nested frame strictly ABOVE all active C-dispatch frames!
         self.sync_heap_from_state();
 
-        // Compute disjoint register base above any currently active frame (for re-entrant calls!)
         let prev_active = self.roots.active_frames;
         let prev_entry_fp = self.state.entry_fp;
         let prev_fp = self.state.fp;
         let prev_cur_ip = self.state.cur_ip;
+        let prev_mod = self.active_module;
         let reg_offset = if prev_active == 0 {
             0
         } else {
@@ -1291,7 +1058,6 @@ impl Vm {
             return Err(VmError::Thrown("RangeError: Maximum call stack size exceeded".into()));
         }
 
-        // Copy arguments and clear remaining registers to Undefined.
         let copy_n = args.len().min(num_regs);
         self.roots.reg_stack[reg_offset..reg_offset + copy_n].copy_from_slice(&args[..copy_n]);
         for r in &mut self.roots.reg_stack[reg_offset + copy_n..reg_offset + num_regs] {
@@ -1316,7 +1082,7 @@ impl Vm {
                 fn_id,
                 num_regs: num_regs as u16,
                 dst_reg: 0,
-                is_construct: 0,
+                call_len: 0,
             };
         }
         self.roots.active_frames = prev_active + 1;
@@ -1325,10 +1091,9 @@ impl Vm {
         self.state.cur_ip = code_ptr;
         self.state.status = DISPATCH_OK;
         self.state.vm_ptr = (self as *mut Vm) as *mut core::ffi::c_void;
+        self.activate_module(mod_id);
         self.sync_state_from_heap();
 
-        // For re-entrant JS calls (`prev_active > 0`), settle the outer slice back into
-        // `fuel_remaining_u64` before taking the inner slice, then restore an outer slice on exit!
         if prev_active > 0 {
             self.settle_fuel_slice();
         }
@@ -1343,6 +1108,7 @@ impl Vm {
             self.roots.active_frames = prev_active;
             self.state.entry_fp = prev_entry_fp;
             self.state.fp = prev_fp;
+            self.activate_module(prev_mod);
             if prev_active > 0 {
                 let _ = self.take_fuel_slice();
             }
@@ -1374,7 +1140,6 @@ impl Vm {
         self.sync_heap_from_state();
 
         if status == DISPATCH_BUDGET && allow_pause && prev_active == 0 {
-            // Keep frames & reg_stack live so `resume_with_fuel` continues seamlessly!
             return Ok(RunOutcome::OutOfFuel);
         }
 
@@ -1382,8 +1147,8 @@ impl Vm {
         self.state.entry_fp = prev_entry_fp;
         self.state.fp = prev_fp;
         self.state.cur_ip = prev_cur_ip;
+        self.activate_module(prev_mod);
         if prev_active > 0 {
-            // Re-grant a slice for the returning outer `ibex_dispatch_enter` frame.
             let _ = self.take_fuel_slice();
         }
 
@@ -1478,14 +1243,5 @@ impl Vm {
             return "[object Object]".into();
         }
         "undefined".into()
-    }
-
-    pub fn lookup_exception_handler(&self, fn_id: u32, pc: u32) -> Option<ExceptionHandler> {
-        let m = self.module.as_ref()?;
-        let meta = m.func_metas.get(fn_id as usize)?;
-        let view = verify_module_header(&m.bytes).ok()?;
-        (0..meta.exc_count)
-            .filter_map(|i| view.exception_handler(meta.exc_start + (i as u32)))
-            .find(|h| pc >= h.try_start && pc < h.try_end)
     }
 }

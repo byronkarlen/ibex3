@@ -1,6 +1,7 @@
 # Collection iterators can restart after exhaustion or miss insertions after clear
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Marked exhausted built-in iterators permanently done and tracked CollectionCell.clear_epoch so live Map/Set iterators and forEach observe post-clear insertions.
 **Systems:** VM, Collections, Iterators
 **Severity:** P2
 **Author:** Codex

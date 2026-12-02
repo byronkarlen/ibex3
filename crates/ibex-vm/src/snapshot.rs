@@ -30,7 +30,7 @@ use ibex_value::{
 use std::collections::{HashMap, HashSet};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IBS0";
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 4;
 const HEADER_LEN: usize = 16; // 4-byte magic + 4-byte version + 8-byte checksum
 
 struct Writer(Vec<u8>);
@@ -416,16 +416,16 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
         w.u32(ptr.0);
     }
 
-    // 7. Loaded `.ibc` launch module + already-materialized module string cache
-    if let Some(ref m) = vm.module {
-        w.u8(1);
+    // 7. Loaded `.ibc` modules + already-materialized per-module string caches
+    w.u32(vm.modules.len() as u32);
+    w.u32(vm.active_module);
+    for (idx, m) in vm.modules.iter().enumerate() {
         w.bytes(&m.bytes);
-        w.u32(vm.roots.mod_strings.len() as u32);
-        for &ptr in &vm.roots.mod_strings {
+        let ms = &vm.roots.mod_strings[idx];
+        w.u32(ms.len() as u32);
+        for &ptr in ms {
             w.u32(ptr.0);
         }
-    } else {
-        w.u8(0);
     }
 
     // 8. Bound callbacks + promise resolver/combinator tables
@@ -490,11 +490,19 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
                 w.u8(5);
                 w.u32(proxy.0);
             }
-            BoundCallback::IteratorNext { kind, target, index } => {
+            BoundCallback::IteratorNext {
+                kind,
+                target,
+                index,
+                clear_epoch,
+                exhausted,
+            } => {
                 w.u8(6);
                 w.u8(iter_kind_to_u8(*kind));
                 w.u64(target.raw());
                 w.u32(*index);
+                w.u32(*clear_epoch);
+                w.u8(u8::from(*exhausted));
             }
         }
     }
@@ -668,7 +676,8 @@ fn validate_snapshot_image(
     atoms: &AtomTable,
     shapes: &ShapeTable,
     regexp_ptrs: &[HeapPtr32],
-    saved_module: Option<(&[u8], &[HeapPtr32])>,
+    saved_modules: &[(&[u8], Vec<HeapPtr32>)],
+    active_module: u32,
     promise_settled: &[bool],
     combinator_remaining: &[u32],
     bound_callbacks: &[BoundCallback],
@@ -704,17 +713,17 @@ fn validate_snapshot_image(
         }
     }
 
-    let mod_view = if let Some((mod_bytes, mod_strings)) = saved_module {
+    if !saved_modules.is_empty() && (active_module as usize) >= saved_modules.len() {
+        return Err(verr("IBS0 snapshot active_module out of bounds"));
+    }
+    let mut mod_views = Vec::with_capacity(saved_modules.len());
+    for (mod_bytes, mod_strings) in saved_modules {
         let view = verify_module_header(mod_bytes).map_err(|e| VmError::Verify(e.to_string()))?;
         if mod_strings.len() != view.header.num_strings as usize {
-            return Err(VmError::Verify(
-                "IBS0 snapshot mod_strings length mismatch".into(),
-            ));
+            return Err(verr("IBS0 snapshot mod_strings length mismatch"));
         }
-        Some(view)
-    } else {
-        None
-    };
+        mod_views.push(view);
+    }
 
     // Pass A: walk every cell in tpl[8..] and old_bytes[0..] on bounded slices before heap install.
     let mut cells: HashMap<u32, ValidCell> = HashMap::new();
@@ -986,12 +995,16 @@ fn validate_snapshot_image(
                 let proto = rd_ptr(buf, off + 8)?;
                 let inst_shape = rd_u32_le(buf, off + 12);
                 let props = rd_ptr(buf, off + 16)?;
+                let mod_id = rd_u32_le(buf, off + 20) as usize;
                 validate_ptr_kind(&cells, proto, true, is_object_family, "Closure.proto")?;
                 validate_ptr_kind(&cells, props, true, |k| k == CellKind::Object, "Closure.props")?;
                 if inst_shape != 0 && (inst_shape as usize) >= shapes.shapes.len() {
                     return Err(verr("IBS0 Closure instance_shape out of bounds"));
                 }
-                if let Some(ref view) = mod_view {
+                if !mod_views.is_empty() {
+                    let view = mod_views
+                        .get(mod_id)
+                        .ok_or_else(|| verr("IBS0 Closure module_id out of bounds"))?;
                     let meta = view
                         .function_meta(cell.extra)
                         .ok_or_else(|| verr("IBS0 Closure fn_id out of bounds"))?;
@@ -1081,7 +1094,7 @@ fn validate_snapshot_image(
     if regexp_ptrs.len() != regexp_count {
         return Err(verr("IBS0 RegExp offset table does not cover all live RegExpCells"));
     }
-    if let Some((_, mod_strings)) = saved_module {
+    for (_, mod_strings) in saved_modules {
         for &p in mod_strings {
             validate_ptr_kind(&cells, p, true, is_string_kind, "mod_strings")?;
         }
@@ -1274,19 +1287,19 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         regexp_ptrs.push(r.ptr()?);
     }
 
-    // 7. Optional embedded `.ibc` launch module + materialized string cache
-    let has_module = r.bool_u8()?;
-    let saved_module = if has_module {
+    // 7. Embedded `.ibc` modules + materialized per-module string caches
+    let mod_count = r.u32()? as usize;
+    let active_module = r.u32()?;
+    let mut saved_modules = Vec::with_capacity(mod_count.min(64));
+    for _ in 0..mod_count {
         let mod_bytes = r.bytes()?;
         let ms_len = r.u32()? as usize;
         let mut mod_strings = Vec::with_capacity(ms_len.min(4096));
         for _ in 0..ms_len {
             mod_strings.push(r.ptr()?);
         }
-        Some((mod_bytes, mod_strings))
-    } else {
-        None
-    };
+        saved_modules.push((mod_bytes, mod_strings));
+    }
 
     // 8. Bound callbacks + promise tables
     let ps_len = r.u32()? as usize;
@@ -1344,6 +1357,8 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
                 kind: iter_kind_from_u8(r.u8()?)?,
                 target: Value(r.u64()?),
                 index: r.u32()?,
+                clear_epoch: r.u32()?,
+                exhausted: r.bool_u8()?,
             },
             _ => {
                 return Err(VmError::Verify(format!(
@@ -1368,7 +1383,8 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         &atoms,
         &shapes,
         &regexp_ptrs,
-        saved_module.as_ref().map(|(mb, ms)| (*mb, ms.as_slice())),
+        &saved_modules,
+        active_module,
         &promise_settled,
         &combinator_remaining,
         &bound_callbacks,
@@ -1414,9 +1430,12 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         }
     }
 
-    if let Some((mod_bytes, mod_strings)) = saved_module {
-        vm.load_module(mod_bytes.to_vec())?;
-        vm.roots.mod_strings = mod_strings;
+    if !saved_modules.is_empty() {
+        for (mod_bytes, mod_strings) in saved_modules {
+            let mid = vm.load_module_id(mod_bytes.to_vec())? as usize;
+            vm.roots.mod_strings[mid] = mod_strings;
+        }
+        vm.activate_module(active_module);
     }
 
     if want_lockdown && !vm.locked_down {

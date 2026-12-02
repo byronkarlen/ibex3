@@ -1,6 +1,7 @@
 # Arithmetic on objects skips valueOf and returns NaN
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Added ECMAScript ToPrimitive/ToNumber/ToNumeric/ToString in coerce.rs with [Symbol.toPrimitive], valueOf, and toString hint order wired across operators and builtins.
 **Systems:** VM, Numeric operators, Objects
 **Severity:** P2
 **Author:** Codex

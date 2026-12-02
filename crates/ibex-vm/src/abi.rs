@@ -164,7 +164,7 @@ pub struct CallFrame {
     pub fn_id: u32,
     pub num_regs: u16,
     pub dst_reg: u8,
-    pub is_construct: u8,
+    pub call_len: u8,
 }
 
 impl CallFrame {
@@ -181,7 +181,7 @@ impl CallFrame {
             fn_id: 0,
             num_regs: 0,
             dst_reg: 0,
-            is_construct: 0,
+            call_len: 0,
         }
     }
 }
@@ -198,7 +198,7 @@ impl Default for CallFrame {
             fn_id: 0,
             num_regs: 0,
             dst_reg: 0,
-            is_construct: 0,
+            call_len: 0,
         }
     }
 }
@@ -285,6 +285,8 @@ pub struct VmState {
     pub num_arr_tmpls: u32,
     /// Current native AOT recursion depth (guarded at `AOT_MAX_DEPTH = 256` -> `RangeError`).
     pub aot_depth: u32,
+    /// Active loaded module index (`ClosureCell::module_id`) bound into `funcs`/`consts`/`mod_strings`.
+    pub cur_module_id: u32,
 }
 
 const _: () = {
@@ -299,5 +301,6 @@ const _: () = {
         assert!(core::mem::size_of::<ArrTmplEntry>() == 24);
         assert!(core::mem::size_of::<CallFrame>() == 56);
         assert!(core::mem::offset_of!(VmState, aot_depth) == 292);
+        assert!(core::mem::offset_of!(VmState, cur_module_id) == 296);
     }
 };

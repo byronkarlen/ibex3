@@ -178,8 +178,10 @@ fn main() {
         vm.eval_compiler = Some(Box::new(|vm, src| {
             let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default())
                 .map_err(|e| vm.make_syntax_error(&e.to_string()))?;
-            vm.run_module(ibc)
-                .map_err(|e| vm.make_type_error(&e.to_string()))
+            vm.run_module(ibc).map_err(|e| match e {
+                ibex_vm::VmError::Thrown(_) => vm.roots.pending_exception,
+                other => vm.make_type_error(&other.to_string()),
+            })
         }));
     }
 

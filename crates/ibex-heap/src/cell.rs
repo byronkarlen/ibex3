@@ -270,7 +270,7 @@ pub struct CollectionCell {
     pub proto: HeapPtr32,
     pub entries: HeapPtr32, // SmallValueArray of [k, v, ...] (Map/WeakMap) or [k, ...] (Set/WeakSet)
     pub props: HeapPtr32,
-    pub pad: u32,
+    pub clear_epoch: u32,
 }
 
 /// ES RegExp cell with writable `SmallValue` `last_index`.
@@ -292,7 +292,7 @@ pub struct RegExpCell {
 /// @ref LLP 0003#1-gc-cell-extensions-ibex-heap--ibex-vm — Proxy cell layout
 #[repr(C)]
 pub struct ProxyCell {
-    pub header: CellHeader, // extra = revoked (0/1)
+    pub header: CellHeader, // aux = is_callable (0/1), extra = revoked (0/1)
     pub target: HeapPtr32,
     pub handler: HeapPtr32,
 }

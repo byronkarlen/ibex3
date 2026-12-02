@@ -749,26 +749,23 @@ impl Heap {
         }
 
         let mut oom = false;
+        roots.begin_major_gc();
         {
-            let mut evac = MajorEvac {
-                heap: self,
-                oom: &mut oom,
-            };
+            let mut evac = MajorEvac { heap: self, oom: &mut oom };
             roots.visit_roots(&mut evac);
         }
 
         // Also scan the template region `[8, template_ptr)` since templates can hold pointers to old-gen objects.
         let mut tscan = 8u32;
         while tscan < self.template_ptr && !oom {
-            let cell_sz = unsafe { cell_byte_size(self.cage.base_ptr().add(tscan as usize)) };
-            {
-                let mut evac = MajorEvac {
-                    heap: self,
-                    oom: &mut oom,
-                };
-                unsafe {
-                    scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(tscan), &mut evac);
-                }
+            let p = unsafe { self.cage.base_ptr().add(tscan as usize) };
+            let hdr = unsafe { *(p as *const CellHeader) };
+            let cell_sz = unsafe { cell_byte_size(p) };
+            let mut evac = MajorEvac { heap: self, oom: &mut oom };
+            unsafe { scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(tscan), &mut evac) };
+            if hdr.kind() == Some(CellKind::NativeFn) {
+                let nf = unsafe { &mut *(p as *mut NativeFnCell) };
+                roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
             }
             tscan += align8(cell_sz) as u32;
         }
@@ -782,10 +779,7 @@ impl Heap {
             let cell_sz = unsafe { cell_byte_size(p) };
             if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
                 weak_cells.push(scan);
-                let mut evac = MajorEvac {
-                    heap: self,
-                    oom: &mut oom,
-                };
+                let mut evac = MajorEvac { heap: self, oom: &mut oom };
                 unsafe {
                     let c = &mut *(p as *mut CollectionCell);
                     evac.visit_ptr(&mut c.proto);
@@ -797,12 +791,11 @@ impl Heap {
                     }
                 }
             } else {
-                let mut evac = MajorEvac {
-                    heap: self,
-                    oom: &mut oom,
-                };
-                unsafe {
-                    scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(scan), &mut evac);
+                let mut evac = MajorEvac { heap: self, oom: &mut oom };
+                unsafe { scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(scan), &mut evac) };
+                if hdr.kind() == Some(CellKind::NativeFn) {
+                    let nf = unsafe { &mut *(p as *mut NativeFnCell) };
+                    roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
                 }
             }
             scan += align8(cell_sz) as u32;
@@ -909,12 +902,11 @@ impl Heap {
                         }
                         changed = true;
                     } else {
-                        let mut evac = MajorEvac {
-                            heap: self,
-                            oom: &mut oom,
-                        };
-                        unsafe {
-                            scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(scan), &mut evac);
+                        let mut evac = MajorEvac { heap: self, oom: &mut oom };
+                        unsafe { scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(scan), &mut evac) };
+                        if hdr.kind() == Some(CellKind::NativeFn) {
+                            let nf = unsafe { &mut *(p as *mut NativeFnCell) };
+                            roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
                         }
                     }
                     scan += align8(cell_sz) as u32;
@@ -957,9 +949,11 @@ impl Heap {
             // Evacuation aborted mid-flight after flipping spaces and forwarding earlier roots.
             // Preserve source state (do not sweep externals, advise from-space away, or rewind
             // nursery_ptr) and terminally poison this heap before returning OutOfMemory.
+            roots.finish_major_gc(false);
             self.poison();
             return Err(OutOfMemory);
         }
+        roots.finish_major_gc(true);
 
         // Sweep unmarked external >16 KiB payloads.
         let mut new_ext_bytes = 0usize;
@@ -1314,6 +1308,9 @@ pub trait SlotVisitor {
 
 pub trait RootVisitor {
     fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor);
+    fn begin_major_gc(&mut self) {}
+    fn on_live_native_fn(&mut self, _builtin_id: u32, _bound_cap: &mut u32, _visitor: &mut dyn SlotVisitor) {}
+    fn finish_major_gc(&mut self, _commit: bool) {}
 }
 
 struct MinorEvac<'a> {

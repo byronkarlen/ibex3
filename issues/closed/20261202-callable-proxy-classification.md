@@ -1,6 +1,7 @@
 # Callable proxies are classified as objects and silently skipped by promise handlers
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Added unified proxy::is_callable (handling nested and revoked proxies) and ProxyCell aux flag used in typeof, AOT, Promise, RegExp, Array HOFs, bind, and descriptors.
 **Systems:** VM, Proxies, Promises
 **Severity:** P2
 **Author:** Codex

@@ -50,42 +50,75 @@
 #define REFILL_BUDGET_AT(target_ip) \
     do { ip = (target_ip); goto L_refill_budget; } while (0)
 
-#define TRY_CALL_CLOSURE(callee_v_, this_v_, ret_ip_, dst_, allow_retry_, init_regs_) \
+#define TRY_CALL_CLOSURE(callee_v_, this_v_, ret_ip_, dst_, call_len_, allow_retry_, init_regs_) \
     do { \
         if (__builtin_expect(((callee_v_) & PTAG_MASK) == PTAG_OBJECT, 1)) { \
             uint64_t _cl_hdr; memcpy(&_cl_hdr, cage + (uint32_t)(callee_v_), 8); \
             if (__builtin_expect((uint8_t)_cl_hdr == CELL_CLOSURE, 1)) { \
-                uint32_t _fn_id = (uint32_t)(_cl_hdr >> 32); \
-                FuncExecMeta *_fm = &vm->funcs[_fn_id]; \
-                const uint8_t *_code = _fm->code; \
-                if (__builtin_expect(_code == NULL, 0)) { \
-                    if (allow_retry_) { slow_fn_id = _fn_id; goto L_verify_and_retry; } \
-                    PREP_SLOW(); _code = ibex_slow_verify_fn(vm, _fn_id); \
-                    if (!_code) return vm->status; cage = vm->cage_base; \
-                } \
-                CallFrame *_nxt = fp + 1; \
-                uint64_t *new_regs = regs + fp->num_regs; \
-                uint16_t nregs = _fm->num_regs; \
-                if (__builtin_expect((_nxt < vm->frames_end) & ((size_t)(vm->reg_stack_end - new_regs) >= (size_t)nregs), 1)) { \
-                    init_regs_; \
-                    _nxt->saved_ip = (ret_ip_); \
-                    _nxt->saved_regs = regs; \
-                    _nxt->saved_ics = ics; \
-                    _nxt->regs = new_regs; \
-                    _nxt->closure = (callee_v_); \
-                    _nxt->this_val = (this_v_); \
-                    uint64_t _fmeta = (uint64_t)_fn_id | ((uint64_t)nregs << 32) | ((uint64_t)(dst_) << 48); \
-                    memcpy(&_nxt->fn_id, &_fmeta, 8); \
-                    if (__builtin_expect(_fm->aot_fn != NULL, 0)) { \
-                        slow_aot_fn = _fm->aot_fn; slow_aot_nxt = _nxt; slow_aot_code = _code; \
-                        goto L_call_aot_slow; \
+                uint32_t _cl_mod; memcpy(&_cl_mod, cage + (uint32_t)(callee_v_) + 20, 4); \
+                if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) { \
+                    uint32_t _fn_id = (uint32_t)(_cl_hdr >> 32); \
+                    FuncExecMeta *_fm = &vm->funcs[_fn_id]; \
+                    const uint8_t *_code = _fm->code; \
+                    if (__builtin_expect(_code == NULL, 0)) { \
+                        if (allow_retry_) { slow_fn_id = _fn_id; goto L_verify_and_retry; } \
+                        PREP_SLOW(); _code = ibex_slow_verify_fn(vm, _fn_id); \
+                        if (!_code) return vm->status; cage = vm->cage_base; \
                     } \
-                    fp = _nxt; regs = new_regs; ics = _fm->ics; \
-                    if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(_code); } \
-                    NEXT_AT(_code); \
+                    CallFrame *_nxt = fp + 1; \
+                    uint64_t *new_regs = regs + fp->num_regs; \
+                    uint16_t nregs = _fm->num_regs; \
+                    if (__builtin_expect((_nxt < vm->frames_end) & ((size_t)(vm->reg_stack_end - new_regs) >= (size_t)nregs), 1)) { \
+                        init_regs_; \
+                        _nxt->saved_ip = (ret_ip_); \
+                        _nxt->saved_regs = regs; \
+                        _nxt->saved_ics = ics; \
+                        _nxt->regs = new_regs; \
+                        _nxt->closure = (callee_v_); \
+                        _nxt->this_val = (this_v_); \
+                        uint64_t _fmeta = (uint64_t)_fn_id | ((uint64_t)nregs << 32) | ((uint64_t)(dst_) << 48) | ((uint64_t)(call_len_) << 56); \
+                        memcpy(&_nxt->fn_id, &_fmeta, 8); \
+                        if (__builtin_expect(_fm->aot_fn != NULL, 0)) { \
+                            slow_aot_fn = _fm->aot_fn; slow_aot_nxt = _nxt; slow_aot_code = _code; \
+                            goto L_call_aot_slow; \
+                        } \
+                        fp = _nxt; regs = new_regs; ics = _fm->ics; \
+                        if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(_code); } \
+                        NEXT_AT(_code); \
+                    } \
                 } \
             } \
         } \
+    } while (0)
+
+#define NUM_BINOP(op_id_, expr_) \
+    do { \
+        uint64_t _a = regs[ip[2]], _b = regs[ip[3]]; \
+        if (__builtin_expect((_a < FIRST_TAG_BITS) & (_b < FIRST_TAG_BITS), 1)) { \
+            double da = u64_to_f64(_a), db = u64_to_f64(_b); \
+            regs[ip[1]] = f64_to_u64(expr_); \
+        } else { \
+            PREP_SLOW(); \
+            uint64_t _r = ibex_slow_num_binop(vm, (op_id_), _a, _b); \
+            CHECK_SLOW_STATUS(); \
+            regs[ip[1]] = _r; \
+        } \
+        NEXT_AT(ip + 4); \
+    } while (0)
+
+#define NUM_UNOP(op_id_, expr_) \
+    do { \
+        uint64_t _a = regs[ip[2]]; \
+        if (__builtin_expect(_a < FIRST_TAG_BITS, 1)) { \
+            double da = u64_to_f64(_a); \
+            regs[ip[1]] = f64_to_u64(expr_); \
+        } else { \
+            PREP_SLOW(); \
+            uint64_t _r = ibex_slow_num_unop(vm, (op_id_), _a); \
+            CHECK_SLOW_STATUS(); \
+            regs[ip[1]] = _r; \
+        } \
+        NEXT_AT(ip + 3); \
     } while (0)
 
 #define TO_NUM(out_d, v_expr) \
@@ -314,113 +347,28 @@ int32_t ibex_dispatch_enter(
         NEXT_AT(ip + 4);
     }
 
-    OP_LABEL(0x11, add_n) {
-        uint64_t a = regs[ip[2]], b = regs[ip[3]];
-        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
-            regs[ip[1]] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
-            NEXT_AT(ip + 4);
-        }
-        double da, db;
-        TO_NUM(da, regs[ip[2]]);
-        TO_NUM(db, regs[ip[3]]);
-        regs[ip[1]] = f64_to_u64(da + db);
-        NEXT_AT(ip + 4);
-    }
-
+    OP_LABEL(0x11, add_n) { NUM_BINOP(0u, da + db); }
 #ifdef IBEX_PORTABLE_SWITCH
     case 0x13:
 #endif
-    OP_LABEL(0x12, sub) {
-        double da, db;
-        TO_NUM(da, regs[ip[2]]);
-        TO_NUM(db, regs[ip[3]]);
-        regs[ip[1]] = f64_to_u64(da - db);
-        NEXT_AT(ip + 4);
-    }
-
+    OP_LABEL(0x12, sub) { NUM_BINOP(1u, da - db); }
 #ifdef IBEX_PORTABLE_SWITCH
     case 0x15:
 #endif
-    OP_LABEL(0x14, mul) {
-        double da, db;
-        TO_NUM(da, regs[ip[2]]);
-        TO_NUM(db, regs[ip[3]]);
-        regs[ip[1]] = f64_to_u64(da * db);
-        NEXT_AT(ip + 4);
-    }
-
+    OP_LABEL(0x14, mul) { NUM_BINOP(2u, da * db); }
 #ifdef IBEX_PORTABLE_SWITCH
     case 0x17:
 #endif
-    OP_LABEL(0x16, div) {
-        double da, db;
-        TO_NUM(da, regs[ip[2]]);
-        TO_NUM(db, regs[ip[3]]);
-        regs[ip[1]] = f64_to_u64(da / db);
-        NEXT_AT(ip + 4);
-    }
-
-    OP_LABEL(0x18, mod) {
-        double da, db;
-        TO_NUM(da, regs[ip[2]]);
-        TO_NUM(db, regs[ip[3]]);
-        regs[ip[1]] = f64_to_u64(fmod(da, db));
-        NEXT_AT(ip + 4);
-    }
-    OP_LABEL(0x19, neg) {
-        double da;
-        TO_NUM(da, regs[ip[2]]);
-        regs[ip[1]] = f64_to_u64(-da);
-        NEXT_AT(ip + 3);
-    }
-    OP_LABEL(0x1A, bit_and) {
-        double da, db;
-        TO_NUM(da, regs[ip[2]]);
-        TO_NUM(db, regs[ip[3]]);
-        regs[ip[1]] = f64_to_u64((double)(js_to_i32(da) & js_to_i32(db)));
-        NEXT_AT(ip + 4);
-    }
-    OP_LABEL(0x1B, bit_or) {
-        double da, db;
-        TO_NUM(da, regs[ip[2]]);
-        TO_NUM(db, regs[ip[3]]);
-        regs[ip[1]] = f64_to_u64((double)(js_to_i32(da) | js_to_i32(db)));
-        NEXT_AT(ip + 4);
-    }
-    OP_LABEL(0x1C, bit_xor) {
-        double da, db;
-        TO_NUM(da, regs[ip[2]]);
-        TO_NUM(db, regs[ip[3]]);
-        regs[ip[1]] = f64_to_u64((double)(js_to_i32(da) ^ js_to_i32(db)));
-        NEXT_AT(ip + 4);
-    }
-    OP_LABEL(0x1D, bit_not) {
-        double da;
-        TO_NUM(da, regs[ip[2]]);
-        regs[ip[1]] = f64_to_u64((double)(~js_to_i32(da)));
-        NEXT_AT(ip + 3);
-    }
-    OP_LABEL(0x1E, shl) {
-        double da, db;
-        TO_NUM(da, regs[ip[2]]);
-        TO_NUM(db, regs[ip[3]]);
-        regs[ip[1]] = f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(da) << ((uint32_t)js_to_i32(db) & 31u)));
-        NEXT_AT(ip + 4);
-    }
-    OP_LABEL(0x1F, shr) {
-        double da, db;
-        TO_NUM(da, regs[ip[2]]);
-        TO_NUM(db, regs[ip[3]]);
-        regs[ip[1]] = f64_to_u64((double)(js_to_i32(da) >> ((uint32_t)js_to_i32(db) & 31u)));
-        NEXT_AT(ip + 4);
-    }
-    OP_LABEL(0x20, ushr) {
-        double da, db;
-        TO_NUM(da, regs[ip[2]]);
-        TO_NUM(db, regs[ip[3]]);
-        regs[ip[1]] = f64_to_u64((double)(((uint32_t)js_to_i32(da)) >> ((uint32_t)js_to_i32(db) & 31u)));
-        NEXT_AT(ip + 4);
-    }
+    OP_LABEL(0x16, div) { NUM_BINOP(3u, da / db); }
+    OP_LABEL(0x18, mod) { NUM_BINOP(4u, fmod(da, db)); }
+    OP_LABEL(0x19, neg) { NUM_UNOP(0u, -da); }
+    OP_LABEL(0x1A, bit_and) { NUM_BINOP(5u, (double)(js_to_i32(da) & js_to_i32(db))); }
+    OP_LABEL(0x1B, bit_or) { NUM_BINOP(6u, (double)(js_to_i32(da) | js_to_i32(db))); }
+    OP_LABEL(0x1C, bit_xor) { NUM_BINOP(7u, (double)(js_to_i32(da) ^ js_to_i32(db))); }
+    OP_LABEL(0x1D, bit_not) { NUM_UNOP(1u, (double)(~js_to_i32(da))); }
+    OP_LABEL(0x1E, shl) { NUM_BINOP(8u, (double)(int32_t)((uint32_t)js_to_i32(da) << ((uint32_t)js_to_i32(db) & 31u))); }
+    OP_LABEL(0x1F, shr) { NUM_BINOP(9u, (double)(js_to_i32(da) >> ((uint32_t)js_to_i32(db) & 31u))); }
+    OP_LABEL(0x20, ushr) { NUM_BINOP(10u, (double)(((uint32_t)js_to_i32(da)) >> ((uint32_t)js_to_i32(db) & 31u))); }
     OP_LABEL(0x21, not_op) {
         regs[ip[1]] = inline_truthy(vm, cage, regs[ip[2]]) ? ETAG_FALSE : ETAG_TRUE;
         NEXT_AT(ip + 3);
@@ -449,17 +397,23 @@ int32_t ibex_dispatch_enter(
 
     OP_LABEL(0x28, eq) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
-        uint32_t r = ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS))
-            ? (uint32_t)(u64_to_f64(a) == u64_to_f64(b))
-            : ibex_slow_abstract_eq(vm, a, b);
+        uint32_t r;
+        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+            r = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
+        } else {
+            PREP_SLOW(); r = ibex_slow_abstract_eq(vm, a, b); CHECK_SLOW_STATUS();
+        }
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + 4);
     }
     OP_LABEL(0x29, neq) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
-        uint32_t r = ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS))
-            ? (uint32_t)(u64_to_f64(a) != u64_to_f64(b))
-            : (ibex_slow_abstract_eq(vm, a, b) ^ 1u);
+        uint32_t r;
+        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+            r = (uint32_t)(u64_to_f64(a) != u64_to_f64(b));
+        } else {
+            PREP_SLOW(); r = ibex_slow_abstract_eq(vm, a, b) ^ 1u; CHECK_SLOW_STATUS();
+        }
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + 4);
     }
@@ -487,33 +441,33 @@ int32_t ibex_dispatch_enter(
     }
     OP_LABEL(0x2C, lt) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
-        uint32_t r = __builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)
-            ? (uint32_t)(u64_to_f64(a) < u64_to_f64(b))
-            : ibex_slow_lt(vm, a, b);
+        uint32_t r;
+        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) r = (uint32_t)(u64_to_f64(a) < u64_to_f64(b));
+        else { PREP_SLOW(); r = ibex_slow_lt(vm, a, b); CHECK_SLOW_STATUS(); }
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + 4);
     }
     OP_LABEL(0x2D, le) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
-        uint32_t r = __builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)
-            ? (uint32_t)(u64_to_f64(a) <= u64_to_f64(b))
-            : ibex_slow_le(vm, a, b);
+        uint32_t r;
+        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) r = (uint32_t)(u64_to_f64(a) <= u64_to_f64(b));
+        else { PREP_SLOW(); r = ibex_slow_le(vm, a, b); CHECK_SLOW_STATUS(); }
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + 4);
     }
     OP_LABEL(0x2E, gt) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
-        uint32_t r = __builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)
-            ? (uint32_t)(u64_to_f64(a) > u64_to_f64(b))
-            : ibex_slow_lt(vm, b, a);
+        uint32_t r;
+        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) r = (uint32_t)(u64_to_f64(a) > u64_to_f64(b));
+        else { PREP_SLOW(); r = ibex_slow_gt(vm, a, b); CHECK_SLOW_STATUS(); }
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + 4);
     }
     OP_LABEL(0x2F, ge) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
-        uint32_t r = __builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)
-            ? (uint32_t)(u64_to_f64(a) >= u64_to_f64(b))
-            : ibex_slow_le(vm, b, a);
+        uint32_t r;
+        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) r = (uint32_t)(u64_to_f64(a) >= u64_to_f64(b));
+        else { PREP_SLOW(); r = ibex_slow_ge(vm, a, b); CHECK_SLOW_STATUS(); }
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + 4);
     }
@@ -557,9 +511,9 @@ int32_t ibex_dispatch_enter(
 #endif
     OP_LABEL(0x34, jless) {
         uint64_t a = regs[ip[1]], b = regs[ip[2]];
-        uint32_t cond = __builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)
-            ? (uint32_t)(u64_to_f64(a) < u64_to_f64(b))
-            : ibex_slow_lt(vm, a, b);
+        uint32_t cond;
+        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) cond = (uint32_t)(u64_to_f64(a) < u64_to_f64(b));
+        else { PREP_SLOW(); cond = ibex_slow_lt(vm, a, b); CHECK_SLOW_STATUS(); }
         if (cond) {
             int16_t rel = rd_i16(ip + 3);
             if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
@@ -571,9 +525,9 @@ int32_t ibex_dispatch_enter(
     }
     OP_LABEL(0x36, jle_n) {
         uint64_t a = regs[ip[1]], b = regs[ip[2]];
-        uint32_t cond = __builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)
-            ? (uint32_t)(u64_to_f64(a) <= u64_to_f64(b))
-            : ibex_slow_le(vm, a, b);
+        uint32_t cond;
+        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) cond = (uint32_t)(u64_to_f64(a) <= u64_to_f64(b));
+        else { PREP_SLOW(); cond = ibex_slow_le(vm, a, b); CHECK_SLOW_STATUS(); }
         if (cond) {
             int16_t rel = rd_i16(ip + 3);
             if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
@@ -1198,7 +1152,7 @@ int32_t ibex_dispatch_enter(
             uint8_t *p = cage + off;
             uint64_t w0 = (uint64_t)(CELL_CLOSURE | ((uint32_t)nuv << 16)) | ((uint64_t)fn_id << 32);
             uint64_t w1 = (uint64_t)vm->function_proto;
-            uint64_t w2 = 0u;
+            uint64_t w2 = ((uint64_t)vm->cur_module_id) << 32;
             memcpy(p, &w0, 8);
             memcpy(p + 8, &w1, 8);
             memcpy(p + 16, &w2, 8);
@@ -1281,7 +1235,7 @@ int32_t ibex_dispatch_enter(
     OP_LABEL(0x56, call) {
         uint8_t dst = ip[1], base = ip[2], argc = ip[3];
         uint64_t callee_v = regs[base];
-        TRY_CALL_CLOSURE(callee_v, regs[base + 1], ip + 4, dst, 1, {
+        TRY_CALL_CLOSURE(callee_v, regs[base + 1], ip + 4, dst, 4u, 1, {
             uint32_t ncopy = argc < nregs ? argc : nregs;
             if (__builtin_expect(ncopy <= 3u, 1)) {
                 if (ncopy >= 1u) new_regs[0] = regs[base + 2];
@@ -1323,7 +1277,7 @@ int32_t ibex_dispatch_enter(
             vm->nursery_ptr = off + 32u;
             uint8_t *p = cage + off;
             uint64_t w0 = (uint64_t)(CELL_CLOSURE | (1u << 16)) | ((uint64_t)fn_id << 32);
-            uint64_t w1 = (uint64_t)vm->function_proto, w2 = 0u, w3 = (uint64_t)sv;
+            uint64_t w1 = (uint64_t)vm->function_proto, w2 = ((uint64_t)vm->cur_module_id) << 32, w3 = (uint64_t)sv;
             memcpy(p, &w0, 8); memcpy(p + 8, &w1, 8);
             memcpy(p + 16, &w2, 8); memcpy(p + 24, &w3, 8);
             regs[dst] = PTAG_OBJECT | (uint64_t)off;
@@ -1338,7 +1292,7 @@ int32_t ibex_dispatch_enter(
     OP_LABEL(0x5A, call0) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
-        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + 3, dst, 1, {
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + 3, dst, 3u, 1, {
             if (nregs == 1u) { new_regs[0] = ETAG_UNDEFINED; }
             else if (nregs == 2u) { new_regs[0] = ETAG_UNDEFINED; new_regs[1] = ETAG_UNDEFINED; }
             else { fill_undef_regs(new_regs, 0, nregs); }
@@ -1352,7 +1306,7 @@ int32_t ibex_dispatch_enter(
     OP_LABEL(0x5B, call1) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
-        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + 4, dst, 1, {
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + 4, dst, 4u, 1, {
             new_regs[0] = regs[ip[3]];
             if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
         });
@@ -1365,7 +1319,7 @@ int32_t ibex_dispatch_enter(
     OP_LABEL(0x5C, call2) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
-        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + 5, dst, 1, {
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + 5, dst, 5u, 1, {
             new_regs[0] = regs[ip[3]];
             if (__builtin_expect(nregs >= 2u, 1)) {
                 new_regs[1] = regs[ip[4]];
@@ -1382,7 +1336,7 @@ int32_t ibex_dispatch_enter(
     OP_LABEL(0x5D, call3) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
-        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + 6, dst, 1, {
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + 6, dst, 6u, 1, {
             if (__builtin_expect(nregs >= 3u, 1)) {
                 new_regs[0] = regs[ip[3]]; new_regs[1] = regs[ip[4]]; new_regs[2] = regs[ip[5]];
                 if (nregs > 3u) fill_undef_regs(new_regs, 3u, nregs);
@@ -1408,7 +1362,7 @@ int32_t ibex_dispatch_enter(
             ov = ov_tmp;
             CHECK_SLOW_STATUS();
         }
-        TRY_CALL_CLOSURE(callee_v, ov, ip + 6, dst, 0, {
+        TRY_CALL_CLOSURE(callee_v, ov, ip + 6, dst, 6u, 0, {
             if (nregs == 1u) { new_regs[0] = ETAG_UNDEFINED; }
             else if (nregs == 2u) { new_regs[0] = ETAG_UNDEFINED; new_regs[1] = ETAG_UNDEFINED; }
             else { fill_undef_regs(new_regs, 0, nregs); }

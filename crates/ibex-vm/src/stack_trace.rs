@@ -8,6 +8,7 @@
 use crate::object;
 use crate::vm::Vm;
 use ibex_bc::verify_module_header;
+use ibex_heap::{CellHeader, CellKind, ClosureCell};
 use ibex_value::{HeapPtr32, Value};
 use std::fmt::Write;
 
@@ -36,11 +37,9 @@ pub fn format_stack_trace(
         return out;
     }
 
-    let Some(module) = vm.module.as_ref() else {
+    if vm.modules.is_empty() {
         return out;
-    };
-    let view = verify_module_header(&module.bytes).ok();
-    let source_file = view.as_ref().and_then(|v| v.debug_source_file());
+    }
 
     let mut cur_fp = vm.state.fp;
     let mut frame_ip = vm.state.cur_ip;
@@ -57,6 +56,25 @@ pub fn format_stack_trace(
                 skipping = false;
             }
         } else {
+            let mod_id = frame
+                .closure
+                .as_ptr()
+                .and_then(|ptr| {
+                    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+                    if hdr.kind() == Some(CellKind::Closure) {
+                        let cl = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell) };
+                        Some(cl.module_id as usize)
+                    } else {
+                        None
+                    }
+                })
+                .filter(|&id| id < vm.modules.len())
+                .unwrap_or(vm.active_module as usize);
+            let Some(module) = vm.modules.get(mod_id) else {
+                break;
+            };
+            let view = verify_module_header(&module.bytes).ok();
+            let source_file = view.as_ref().and_then(|v| v.debug_source_file());
             let fn_id = frame.fn_id;
             let raw_name = module
                 .func_metas

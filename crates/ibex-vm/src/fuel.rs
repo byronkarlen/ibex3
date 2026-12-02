@@ -130,25 +130,57 @@ impl Vm {
     /// Returns `Ok(RunOutcome::OutOfFuel)` if budget expires mid-execution or while draining
     /// microtasks; call `resume_with_fuel(extra)` to continue cleanly until `Completed`.
     pub fn run_module_stepped(&mut self, ibc_bytes: Vec<u8>) -> Result<RunOutcome, VmError> {
-        self.clear_paused_turn();
-        self.load_module(ibc_bytes)?;
-        let entry_fn = self.module.as_ref().unwrap().entry_func;
-        let code_ptr = self.ensure_verified(entry_fn)?;
+        self.sync_heap_from_state();
+        let reentrant = self.roots.active_frames > 0;
+        if !reentrant {
+            self.clear_paused_turn();
+        }
+        let prev_mod = self.active_module;
+        let mod_id = self.load_module_id(ibc_bytes)?;
+        let entry_fn = self.modules[mod_id as usize].entry_func;
+        let code_ptr = match self.ensure_verified_in(mod_id, entry_fn) {
+            Ok(p) => p,
+            Err(e) => {
+                if reentrant {
+                    self.activate_module(prev_mod);
+                }
+                return Err(e);
+            }
+        };
 
-        let cl_ptr = self
-            .alloc_gc(ibex_heap::closure_size(0))
-            .map_err(|_| VmError::OutOfMemory)?;
+        let cl_ptr = match self.alloc_gc(ibex_heap::closure_size(0)) {
+            Ok(p) => p,
+            Err(_) => {
+                if reentrant {
+                    self.activate_module(prev_mod);
+                }
+                return Err(VmError::OutOfMemory);
+            }
+        };
         unsafe {
             let cl = self.heap.ptr_to_raw(cl_ptr) as *mut ClosureCell;
             (*cl).header = CellHeader::new(CellKind::Closure, 0, 0, entry_fn);
             (*cl).proto = self.roots.intrinsics.function_proto;
             (*cl).instance_shape = 0;
             (*cl).props = HeapPtr32::NULL;
-            (*cl).module_id = 0;
+            (*cl).module_id = mod_id;
         }
         let closure_val = Value::from_object(cl_ptr);
         let this_val = Value::from_object(self.roots.intrinsics.global_obj);
-        match self.enter_closure_inner(entry_fn, code_ptr, closure_val, this_val, &[], true)? {
+        let outcome = self.enter_closure_inner(
+            mod_id,
+            entry_fn,
+            code_ptr,
+            closure_val,
+            this_val,
+            &[],
+            !reentrant,
+        );
+        if reentrant {
+            self.activate_module(prev_mod);
+            return outcome;
+        }
+        match outcome? {
             RunOutcome::OutOfFuel => {
                 self.state.pad0 = TURN_PAUSED_MODULE;
                 Ok(RunOutcome::OutOfFuel)
@@ -194,6 +226,13 @@ impl Vm {
                 }
                 self.state.status = DISPATCH_OK;
                 self.state.vm_ptr = (self as *mut Vm) as *mut core::ffi::c_void;
+                if !self.state.fp.is_null() {
+                    let cl_v = unsafe { (*self.state.fp).closure };
+                    if let Some(p) = cl_v.as_ptr() {
+                        let mid = unsafe { (*(self.heap.ptr_to_raw(p) as *const ClosureCell)).module_id };
+                        self.activate_module(mid);
+                    }
+                }
                 self.sync_state_from_heap();
 
                 let state_ptr: *mut VmState = &mut *self.state;

@@ -154,41 +154,56 @@ pub fn call_builtin_extra(
         }
         BuiltinId::ObjectGetOwnPropNames => {
             let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let saved = vm.push_root(obj);
             let names = crate::descriptor::collect_own_property_names(vm, obj);
-            let arr = alloc_array(vm, names.len(), ElementsKind::PackedValues)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let saved = vm.push_root(Value::from_object(arr));
+            let arr = alloc_array(vm, names.len(), ElementsKind::PackedValues).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("Out of memory")
+            })?;
+            let ar = vm.push_root(Value::from_object(arr));
             for name in names {
-                let sp = vm
-                    .alloc_str(&name)
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
-                array_push(vm, vm.root_at(saved).as_ptr().unwrap(), Value::from_string(sp))
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                let sp = vm.alloc_str(&name).map_err(|_| {
+                    vm.pop_roots(saved);
+                    vm.make_range_error("Out of memory")
+                })?;
+                array_push(vm, vm.root_at(ar).as_ptr().unwrap(), Value::from_string(sp)).map_err(
+                    |_| {
+                        vm.pop_roots(saved);
+                        vm.make_range_error("Out of memory")
+                    },
+                )?;
             }
-            let out = vm.root_at(saved);
+            let out = vm.root_at(ar);
             vm.pop_roots(saved);
             Ok(out)
         }
         BuiltinId::ObjectGetOwnPropSymbols => {
             let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let saved = vm.push_root(Value::from_object(arr));
-            if obj.is_object() {
-                let ptr = obj.as_ptr().unwrap();
+            let saved = vm.push_root(obj);
+            let arr = alloc_array(vm, 4, ElementsKind::PackedValues).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("Out of memory")
+            })?;
+            let ar = vm.push_root(Value::from_object(arr));
+            let obj_live = vm.root_at(saved);
+            if obj_live.is_object() {
+                let ptr = obj_live.as_ptr().unwrap();
                 let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
                 if hdr.kind() == Some(CellKind::Object) {
                     let props = vm.shapes.own_keys_in_order(hdr.extra);
                     for (atom, _) in props {
                         let name = vm.roots.atoms.get_str(atom).to_string();
                         if let Some(sym) = parse_symbol_prop_key(&name) {
-                            array_push(vm, vm.root_at(saved).as_ptr().unwrap(), Value::from_symbol(sym))
-                                .map_err(|_| vm.make_range_error("Out of memory"))?;
+                            array_push(vm, vm.root_at(ar).as_ptr().unwrap(), Value::from_symbol(sym))
+                                .map_err(|_| {
+                                    vm.pop_roots(saved);
+                                    vm.make_range_error("Out of memory")
+                                })?;
                         }
                     }
                 }
             }
-            let out = vm.root_at(saved);
+            let out = vm.root_at(ar);
             vm.pop_roots(saved);
             Ok(out)
         }
@@ -261,22 +276,31 @@ pub fn call_builtin_extra(
             }
         }
         BuiltinId::FunctionBind => {
+            if !crate::proxy::is_callable(vm, this) {
+                return Err(vm.make_type_error("Bind must be called on a function"));
+            }
             let this_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let preset_args = if args.len() > 1 { args[1..].to_vec() } else { Vec::new() };
+            let preset_len = args.len().saturating_sub(1);
             let saved = vm.push_root(this);
             vm.push_root(this_arg);
             let pbase = vm.roots.handles.len();
-            for &pa in &preset_args {
+            for &pa in args.iter().skip(1) {
                 vm.push_root(pa);
             }
-            let live_preset: Vec<Value> = (0..preset_args.len()).map(|i| vm.root_at(pbase + i)).collect();
-            let cb_id = vm.register_bound_callback(BoundCallback::BoundFn {
-                target: vm.root_at(saved),
-                this_arg: vm.root_at(saved + 1),
-                preset_args: live_preset,
-            });
-            let f = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "bound", cb_id)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            let f = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "bound", u32::MAX)
+                .map_err(|_| {
+                    vm.pop_roots(saved);
+                    vm.make_range_error("Out of memory")
+                })?;
+            let live_preset: Vec<Value> = (0..preset_len).map(|i| vm.root_at(pbase + i)).collect();
+            vm.attach_bound_callback(
+                f,
+                BoundCallback::BoundFn {
+                    target: vm.root_at(saved),
+                    this_arg: vm.root_at(saved + 1),
+                    preset_args: live_preset,
+                },
+            );
             vm.pop_roots(saved);
             Ok(Value::from_object(f))
         }
@@ -398,7 +422,7 @@ pub fn call_builtin_extra(
             let out_arr = alloc_array(vm, 4, ElementsKind::PackedValues)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let out_root = vm.push_root(Value::from_object(out_arr));
-            flatten_into(vm, this, out_root, depth)?;
+            flatten_into(vm, vm.root_at(saved), out_root, depth)?;
             let out = vm.root_at(out_root);
             vm.pop_roots(saved);
             Ok(out)
@@ -409,6 +433,9 @@ pub fn call_builtin_extra(
             let Some(ptr) = this.as_ptr().filter(|_| this.is_object()) else {
                 return Err(vm.make_type_error("flatMap called on non-array"));
             };
+            if !crate::proxy::is_callable(vm, cb) {
+                return Err(vm.make_type_error("callback is not a function"));
+            }
             let len = array_len(vm, ptr);
             let saved = vm.push_root(this);
             vm.push_root(cb);
@@ -443,6 +470,9 @@ pub fn call_builtin_extra(
                     Value::from_f64(-1.0)
                 });
             };
+            if !crate::proxy::is_callable(vm, cb) {
+                return Err(vm.make_type_error("callback is not a function"));
+            }
             let len = array_len(vm, ptr);
             let saved = vm.push_root(this);
             vm.push_root(cb);
@@ -508,30 +538,42 @@ pub fn call_builtin_extra(
             Ok(res)
         }
         BuiltinId::ArrayToSorted => {
-            // Clone then sort via Array.prototype.sort
+            // Clone then sort via Array.prototype.sort (rooting comparator args across clone alloc!)
             let Some(ptr) = this.as_ptr().filter(|_| this.is_object()) else {
                 return Err(vm.make_type_error("toSorted called on non-array"));
             };
             let len = array_len(vm, ptr);
             let saved = vm.push_root(this);
-            let out = alloc_array(vm, len, ElementsKind::PackedValues)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            let arg_base = vm.roots.handles.len();
+            for &a in args {
+                vm.push_root(a);
+            }
+            let out = alloc_array(vm, len, ElementsKind::PackedValues).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("Out of memory")
+            })?;
             let or = vm.push_root(Value::from_object(out));
             for i in 0..len {
                 let v = array_get(vm, vm.root_at(saved).as_ptr().unwrap(), i);
-                array_push(vm, vm.root_at(or).as_ptr().unwrap(), v)
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                array_push(vm, vm.root_at(or).as_ptr().unwrap(), v).map_err(|_| {
+                    vm.pop_roots(saved);
+                    vm.make_range_error("Out of memory")
+                })?;
             }
             let cloned = vm.root_at(or);
-            let res = crate::builtins::call_builtin(vm, BuiltinId::ArraySort, cloned, args, 0)?;
+            let live_args: Vec<Value> = (0..args.len()).map(|i| vm.root_at(arg_base + i)).collect();
+            let res = crate::builtins::call_builtin(vm, BuiltinId::ArraySort, cloned, &live_args, 0);
             vm.pop_roots(saved);
-            Ok(res)
+            res
         }
         BuiltinId::ArrayReduceRight => {
             let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
             let Some(ptr) = this.as_ptr().filter(|_| this.is_object()) else {
                 return Err(vm.make_type_error("reduceRight called on non-array"));
             };
+            if !crate::proxy::is_callable(vm, cb) {
+                return Err(vm.make_type_error("callback is not a function"));
+            }
             let len = array_len(vm, ptr);
             let saved = vm.push_root(this);
             vm.push_root(cb);
@@ -945,4 +987,243 @@ fn builtin_eval(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     } else {
         Err(vm.make_type_error("eval() requires linking the optional 'eval' compiler feature"))
     }
+}
+
+/// Opt-in `Function(...params, body)` / `new Function(...)` gated on `--allow-eval` + `eval` compiler hook.
+pub fn builtin_function_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    if !vm.allow_eval {
+        return Err(vm.make_type_error("Function constructor is disabled in capability-safe mode"));
+    }
+    if vm.eval_compiler.is_none() {
+        return Err(vm.make_type_error(
+            "Function constructor requires linking the optional 'eval' compiler feature",
+        ));
+    }
+    let saved = vm.roots.handles.len();
+    for &a in args {
+        vm.push_root(a);
+    }
+    let tmp_name = "__ibex_fn_ctor__";
+    let src = if args.is_empty() {
+        format!("globalThis.{tmp_name} = (function anonymous(\n) {{\n\n}});")
+    } else {
+        let mut params = String::new();
+        for i in 0..(args.len() - 1) {
+            if i > 0 {
+                params.push(',');
+            }
+            match crate::coerce::to_string_val(vm, vm.root_at(saved + i)) {
+                Ok(p) => params.push_str(&p),
+                Err(e) => {
+                    vm.pop_roots(saved);
+                    return Err(e);
+                }
+            }
+        }
+        let body = match crate::coerce::to_string_val(vm, vm.root_at(saved + args.len() - 1)) {
+            Ok(b) => b,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        };
+        format!("globalThis.{tmp_name} = (function anonymous({params}\n) {{\n{body}\n}});")
+    };
+    vm.pop_roots(saved);
+
+    let g = Value::from_object(vm.roots.intrinsics.global_obj);
+    let tmp_atom = vm.roots.atoms.intern(tmp_name);
+    let had_prev = crate::object::has_prop_by_atom(vm, g, tmp_atom);
+    let prev_val = if had_prev {
+        crate::object::get_prop_by_atom(vm, g, tmp_atom)
+    } else {
+        Value::UNDEFINED
+    };
+    let r_prev = vm.push_root(prev_val);
+
+    let res = if let Some(mut hook) = vm.eval_compiler.take() {
+        let r = hook(vm, &src);
+        vm.eval_compiler = Some(hook);
+        r
+    } else {
+        vm.pop_roots(r_prev);
+        return Err(vm.make_type_error(
+            "Function constructor requires linking the optional 'eval' compiler feature",
+        ));
+    };
+
+    let g2 = Value::from_object(vm.roots.intrinsics.global_obj);
+    let out = match res {
+        Ok(v) if crate::proxy::is_callable(vm, v) => Ok(v),
+        Ok(_) => Ok(crate::object::get_prop_by_atom(vm, g2, tmp_atom)),
+        Err(e) => Err(e),
+    };
+    let is_ok = out.is_ok();
+    let r_out = vm.push_root(match out {
+        Ok(v) | Err(v) => v,
+    });
+    let g3 = Value::from_object(vm.roots.intrinsics.global_obj);
+    if had_prev {
+        let pv = vm.root_at(r_prev);
+        let _ = crate::object::put_own_prop_unchecked(vm, g3.as_ptr().unwrap(), tmp_atom, pv);
+    } else {
+        crate::object::delete_prop_by_atom(vm, g3, tmp_atom);
+    }
+    let live_out = vm.root_at(r_out);
+    vm.pop_roots(r_prev);
+    if is_ok { Ok(live_out) } else { Err(live_out) }
+}
+
+/// ECMA-262 `Array.from(items, mapFn?, thisArg?)`: consults `[Symbol.iterator]` first
+/// (using guarded fast paths only for unmodified intrinsics) and falls back to array-like `length`.
+pub fn builtin_array_from(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let items = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if items.is_null() || items.is_undefined() {
+        return Err(vm.make_type_error("Cannot convert undefined or null to object"));
+    }
+    let map_fn = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let this_arg = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    let has_map = !map_fn.is_undefined();
+    if has_map && !crate::proxy::is_callable(vm, map_fn) {
+        return Err(vm.make_type_error("Array.from mapFn is not a function"));
+    }
+
+    let saved = vm.push_root(items);
+    let map_root = vm.push_root(map_fn);
+    let this_root = vm.push_root(this_arg);
+
+    let a_iter = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_ITERATOR));
+    let iter_fn = match crate::object::get_prop_result(vm, vm.root_at(saved), a_iter, None) {
+        Ok(f) => f,
+        Err(e) => {
+            vm.pop_roots(saved);
+            return Err(e);
+        }
+    };
+
+    if !iter_fn.is_undefined() && !iter_fn.is_null() {
+        let collected =
+            match crate::collections::collect_iterable_with_method(vm, vm.root_at(saved), iter_fn) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.pop_roots(saved);
+                    return Err(e);
+                }
+            };
+        let elem_base = vm.roots.handles.len();
+        for &v in &collected {
+            vm.push_root(v);
+        }
+        let arr = alloc_array(vm, collected.len().max(4), ElementsKind::PackedValues).map_err(|_| {
+            vm.pop_roots(saved);
+            vm.make_range_error("Out of memory")
+        })?;
+        let arr_root = vm.push_root(Value::from_object(arr));
+        for i in 0..collected.len() {
+            let mut v = vm.root_at(elem_base + i);
+            if has_map {
+                v = match vm.call_value(
+                    vm.root_at(map_root),
+                    vm.root_at(this_root),
+                    &[v, Value::from_f64(i as f64)],
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                };
+            }
+            if array_push(vm, vm.root_at(arr_root).as_ptr().unwrap(), v).is_err() {
+                vm.pop_roots(saved);
+                return Err(vm.make_range_error("Out of memory"));
+            }
+        }
+        let out = vm.root_at(arr_root);
+        vm.pop_roots(saved);
+        return Ok(out);
+    }
+
+    // Array-like fallback when `[Symbol.iterator]` is undefined or null.
+    let len_val = match crate::object::get_prop_result(vm, vm.root_at(saved), vm.wk.length, None) {
+        Ok(v) => v,
+        Err(e) => {
+            vm.pop_roots(saved);
+            return Err(e);
+        }
+    };
+    let len_num = match crate::coerce::to_number(vm, len_val) {
+        Ok(n) => n,
+        Err(e) => {
+            vm.pop_roots(saved);
+            return Err(e);
+        }
+    };
+    let len = if len_num.is_nan() || len_num <= 0.0 {
+        0usize
+    } else {
+        len_num.trunc().min(10_000_000.0) as usize
+    };
+    let arr = alloc_array(vm, len.clamp(4, 64), ElementsKind::PackedValues).map_err(|_| {
+        vm.pop_roots(saved);
+        vm.make_range_error("Out of memory")
+    })?;
+    let arr_root = vm.push_root(Value::from_object(arr));
+    for k in 0..len {
+        let src = vm.root_at(saved);
+        let mut kval = if src.is_object() {
+            let ptr = src.as_ptr().unwrap();
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+            match hdr.kind() {
+                Some(CellKind::Array) => array_get(vm, ptr, k),
+                Some(CellKind::TypedArray) => crate::object::typed_array_get(vm, ptr, k),
+                _ => {
+                    let atom = vm.roots.atoms.intern(&k.to_string());
+                    match crate::object::get_prop_result(vm, src, atom, None) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            vm.pop_roots(saved);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        } else if src.is_string() {
+            let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), src.as_ptr().unwrap()) };
+            if let Some(u) = s.encode_utf16().nth(k) {
+                let ch = String::from_utf16_lossy(&[u]);
+                match vm.alloc_str(&ch) {
+                    Ok(p) => Value::from_string(p),
+                    Err(_) => {
+                        vm.pop_roots(saved);
+                        return Err(vm.make_range_error("Out of memory"));
+                    }
+                }
+            } else {
+                Value::UNDEFINED
+            }
+        } else {
+            Value::UNDEFINED
+        };
+        if has_map {
+            kval = match vm.call_value(
+                vm.root_at(map_root),
+                vm.root_at(this_root),
+                &[kval, Value::from_f64(k as f64)],
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    vm.pop_roots(saved);
+                    return Err(e);
+                }
+            };
+        }
+        if array_push(vm, vm.root_at(arr_root).as_ptr().unwrap(), kval).is_err() {
+            vm.pop_roots(saved);
+            return Err(vm.make_range_error("Out of memory"));
+        }
+    }
+    let out = vm.root_at(arr_root);
+    vm.pop_roots(saved);
+    Ok(out)
 }

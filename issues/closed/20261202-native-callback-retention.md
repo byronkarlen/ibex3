@@ -1,6 +1,7 @@
 # Discarded iterators and callbacks keep their targets alive for the lifetime of the VM
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Tied BoundCallback, promise_settled, and combinator_remaining tracing and compaction to live NativeFn cells during major GC with snapshot consistency.
 **Systems:** VM, Heap, Collections
 **Severity:** P1
 **Author:** Codex

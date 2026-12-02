@@ -196,7 +196,7 @@ mod tests {
             (*wc).proto = HeapPtr32::NULL;
             (*wc).entries = entries;
             (*wc).props = HeapPtr32::NULL;
-            (*wc).pad = 0;
+            (*wc).clear_epoch = 0;
         }
 
         // Run both minor and major GC!

@@ -61,36 +61,33 @@ pub fn is_promise(vm: &Vm, val: Value) -> bool {
     false
 }
 
-fn is_callable(vm: &Vm, val: Value) -> bool {
-    if let Some(p) = val.as_ptr()
-        && val.is_object()
-    {
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
-        return matches!(hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn));
-    }
-    false
-}
+use crate::proxy::is_callable;
 
 /// Create a `(resolve, reject)` pair sharing a single one-shot `settled` flag.
 pub fn make_resolver_pair(vm: &mut Vm, promise: HeapPtr32) -> Result<(Value, Value), OutOfMemory> {
     let saved = vm.push_root(Value::from_object(promise));
+    let res_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "resolve", u32::MAX)?;
+    let res_root = vm.push_root(Value::from_object(res_fn));
+    let rej_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "reject", u32::MAX)?;
+
     let settled_id = vm.roots.promise_settled.len() as u32;
     vm.roots.promise_settled.push(false);
-
-    let p1 = vm.root_at(saved).as_ptr().unwrap();
-    let res_cb_id = vm.register_bound_callback(BoundCallback::PromiseResolve {
-        promise: p1,
-        settled_id,
-    });
-    let res_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "resolve", res_cb_id)?;
-    let res_root = vm.push_root(Value::from_object(res_fn));
-
-    let p2 = vm.root_at(saved).as_ptr().unwrap();
-    let rej_cb_id = vm.register_bound_callback(BoundCallback::PromiseReject {
-        promise: p2,
-        settled_id,
-    });
-    let rej_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "reject", rej_cb_id)?;
+    let p_live = vm.root_at(saved).as_ptr().unwrap();
+    let res_live = vm.root_at(res_root).as_ptr().unwrap();
+    vm.attach_bound_callback(
+        res_live,
+        BoundCallback::PromiseResolve {
+            promise: p_live,
+            settled_id,
+        },
+    );
+    vm.attach_bound_callback(
+        rej_fn,
+        BoundCallback::PromiseReject {
+            promise: p_live,
+            settled_id,
+        },
+    );
 
     let r1 = vm.root_at(res_root);
     let r2 = Value::from_object(rej_fn);
@@ -194,16 +191,21 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
             let res_root = vm.push_root(res_fn);
             let rej_root = vm.push_root(rej_fn);
             let helper_fn = alloc_native_fn(vm, BuiltinId::PromiseResolve as u32, "", 1)?;
+            let helper_root = vm.push_root(Value::from_object(helper_fn));
+            let job_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", u32::MAX)?;
+            let h_live = vm.root_at(helper_root);
             let v_live = vm.root_at(saved + 1);
             let tf_live = vm.root_at(saved + 2);
             let res_live = vm.root_at(res_root);
             let rej_live = vm.root_at(rej_root);
-            let cb_id = vm.register_bound_callback(BoundCallback::BoundFn {
-                target: Value::from_object(helper_fn),
-                this_arg: v_live,
-                preset_args: vec![tf_live, res_live, rej_live],
-            });
-            let job_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", cb_id)?;
+            vm.attach_bound_callback(
+                job_fn,
+                BoundCallback::BoundFn {
+                    target: h_live,
+                    this_arg: v_live,
+                    preset_args: vec![tf_live, res_live, rej_live],
+                },
+            );
             vm.roots.microtasks.push_back(MicrotaskJob {
                 callback: Value::from_object(job_fn),
                 arg: Value::UNDEFINED,
@@ -424,15 +426,18 @@ pub(crate) fn drain_microtasks_stepped(
             let cb_ptr = cb.as_ptr().unwrap();
             let hdr = unsafe { *(vm.heap.ptr_to_raw(cb_ptr) as *const CellHeader) };
             if hdr.kind() == Some(CellKind::Closure) {
-                let fn_id = hdr.extra;
-                let code_ptr = match vm.ensure_verified(fn_id) {
+                let (fn_id, mod_id) = unsafe {
+                    let cl = &*(vm.heap.ptr_to_raw(cb_ptr) as *const ibex_heap::ClosureCell);
+                    (cl.header.extra, cl.module_id)
+                };
+                let code_ptr = match vm.ensure_verified_in(mod_id, fn_id) {
                     Ok(p) => p,
                     Err(e) => {
                         vm.pop_roots(saved);
                         return Err(e);
                     }
                 };
-                match vm.enter_closure_inner(fn_id, code_ptr, cb, Value::UNDEFINED, &[arg], allow_pause) {
+                match vm.enter_closure_inner(mod_id, fn_id, code_ptr, cb, Value::UNDEFINED, &[arg], allow_pause) {
                     Ok(RunOutcome::OutOfFuel) => {
                         let child_live = if !job.child.is_null() {
                             vm.root_at(saved + 2).as_ptr().unwrap()
@@ -627,20 +632,25 @@ pub fn builtin_promise_finally(
     }
     let saved = vm.push_root(this);
     vm.push_root(on_fin);
-    let f_id = vm.register_bound_callback(BoundCallback::PromiseFinally {
-        on_finally: on_fin,
-        is_reject: false,
-    });
-    let f_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", f_id)
+    let f_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", u32::MAX)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
+    vm.attach_bound_callback(
+        f_fn,
+        BoundCallback::PromiseFinally {
+            on_finally: vm.root_at(saved + 1),
+            is_reject: false,
+        },
+    );
     let f_root = vm.push_root(Value::from_object(f_fn));
-    let on_fin2 = vm.root_at(saved + 1);
-    let r_id = vm.register_bound_callback(BoundCallback::PromiseFinally {
-        on_finally: on_fin2,
-        is_reject: true,
-    });
-    let r_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", r_id)
+    let r_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", u32::MAX)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
+    vm.attach_bound_callback(
+        r_fn,
+        BoundCallback::PromiseFinally {
+            on_finally: vm.root_at(saved + 1),
+            is_reject: true,
+        },
+    );
     let t_live = vm.root_at(saved);
     let f_live = vm.root_at(f_root);
     let res = builtin_promise_then(vm, t_live, &[f_live, Value::from_object(r_fn)])?;
@@ -689,19 +699,22 @@ pub fn try_invoke_promise_finally_cb(
             return Some(Err(vm.make_range_error("Out of memory")));
         }
     };
-    let orig_live = vm.root_at(saved);
-    let cont_id = vm.register_bound_callback(BoundCallback::BoundFn {
-        target: Value::from_object(thunk_fn),
-        this_arg: orig_live,
-        preset_args: Vec::new(),
-    });
-    let cont_fn = match alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", cont_id) {
+    let thunk_root = vm.push_root(Value::from_object(thunk_fn));
+    let cont_fn = match alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", u32::MAX) {
         Ok(f) => f,
         Err(_) => {
             vm.pop_roots(saved);
             return Some(Err(vm.make_range_error("Out of memory")));
         }
     };
+    vm.attach_bound_callback(
+        cont_fn,
+        BoundCallback::BoundFn {
+            target: vm.root_at(thunk_root),
+            this_arg: vm.root_at(saved),
+            preset_args: Vec::new(),
+        },
+    );
     let p_live = vm.root_at(p_root);
     let out = builtin_promise_then(vm, p_live, &[Value::from_object(cont_fn)]);
     vm.pop_roots(saved);
@@ -768,51 +781,91 @@ pub fn builtin_promise_combinator(vm: &mut Vm, kind: u8, args: &[Value]) -> Resu
         array_set(vm, vm.root_at(res_arr_root).as_ptr().unwrap(), i, Value::UNDEFINED)
             .map_err(|_| vm.make_range_error("Out of memory"))?;
     }
-    let counter_id = vm.roots.combinator_remaining.len() as u32;
-    vm.roots.combinator_remaining.push(count as u32);
-    let settled_id = vm.roots.promise_settled.len() as u32;
-    vm.roots.promise_settled.push(false);
+    let counter_pin = vm.pin_combinator_remaining(count as u32);
+    let settled_pin = vm.pin_promise_settled(false);
 
     for i in 0..count {
         let item = vm.root_at(saved + i);
-        let p_val = builtin_promise_resolve(vm, &[item])?;
+        let p_val = match builtin_promise_resolve(vm, &[item]) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.unpin_settled(settled_pin);
+                vm.unpin_counter(counter_pin);
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        };
         let p_root = vm.push_root(p_val);
 
+        let ful_fn = match alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", u32::MAX) {
+            Ok(f) => f,
+            Err(_) => {
+                vm.unpin_settled(settled_pin);
+                vm.unpin_counter(counter_pin);
+                vm.pop_roots(saved);
+                return Err(vm.make_range_error("Out of memory"));
+            }
+        };
         let out_live = vm.root_at(out_root).as_ptr().unwrap();
         let arr_live = vm.root_at(res_arr_root).as_ptr().unwrap();
-        let ful_id = vm.register_bound_callback(BoundCallback::PromiseCombStep {
-            kind,
-            is_reject: false,
-            index: i as u32,
-            out_promise: out_live,
-            results_arr: arr_live,
-            counter_id,
-            settled_id,
-        });
-        let ful_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", ful_id)
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        vm.attach_bound_callback(
+            ful_fn,
+            BoundCallback::PromiseCombStep {
+                kind,
+                is_reject: false,
+                index: i as u32,
+                out_promise: out_live,
+                results_arr: arr_live,
+                counter_id: vm.pinned_counter(counter_pin),
+                settled_id: vm.pinned_settled(settled_pin),
+            },
+        );
         let ful_root = vm.push_root(Value::from_object(ful_fn));
 
+        let rej_fn = match alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", u32::MAX) {
+            Ok(f) => f,
+            Err(_) => {
+                vm.unpin_settled(settled_pin);
+                vm.unpin_counter(counter_pin);
+                vm.pop_roots(saved);
+                return Err(vm.make_range_error("Out of memory"));
+            }
+        };
         let out_live = vm.root_at(out_root).as_ptr().unwrap();
         let arr_live = vm.root_at(res_arr_root).as_ptr().unwrap();
-        let rej_id = vm.register_bound_callback(BoundCallback::PromiseCombStep {
-            kind,
-            is_reject: true,
-            index: i as u32,
-            out_promise: out_live,
-            results_arr: arr_live,
-            counter_id,
-            settled_id,
-        });
-        let rej_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", rej_id)
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        vm.attach_bound_callback(
+            rej_fn,
+            BoundCallback::PromiseCombStep {
+                kind,
+                is_reject: true,
+                index: i as u32,
+                out_promise: out_live,
+                results_arr: arr_live,
+                counter_id: vm.pinned_counter(counter_pin),
+                settled_id: vm.pinned_settled(settled_pin),
+            },
+        );
 
         let p_ptr = vm.root_at(p_root).as_ptr().unwrap();
-        perform_promise_then(vm, p_ptr, vm.root_at(ful_root), Value::from_object(rej_fn), HeapPtr32::NULL)
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        if perform_promise_then(
+            vm,
+            p_ptr,
+            vm.root_at(ful_root),
+            Value::from_object(rej_fn),
+            HeapPtr32::NULL,
+        )
+        .is_err()
+        {
+            vm.unpin_settled(settled_pin);
+            vm.unpin_counter(counter_pin);
+            vm.pop_roots(saved);
+            return Err(vm.make_range_error("Out of memory"));
+        }
         vm.pop_roots(p_root);
     }
 
+    vm.unpin_settled(settled_pin);
+    vm.unpin_counter(counter_pin);
     let res = vm.root_at(out_root);
     vm.pop_roots(saved);
     Ok(res)
@@ -884,14 +937,19 @@ pub fn invoke_comb_step(
             if is_reject {
                 vm.roots.promise_settled[settled_id as usize] = true;
                 let p = vm.root_at(saved).as_ptr().unwrap();
-                settle_promise(vm, p, PROMISE_REJECTED, val)
+                settle_promise(vm, p, PROMISE_REJECTED, vm.root_at(saved + 2))
                     .map_err(|_| vm.make_range_error("Out of memory"))?;
             } else {
-                let arr = vm.root_at(saved + 1).as_ptr().unwrap();
-                array_set(vm, arr, index as usize, val).map_err(|_| vm.make_range_error("Out of memory"))?;
+                // Decrement counter & mark settled BEFORE allocating in array_set (safe across major GC).
                 vm.roots.combinator_remaining[counter_id as usize] -= 1;
-                if vm.roots.combinator_remaining[counter_id as usize] == 0 {
+                let done = vm.roots.combinator_remaining[counter_id as usize] == 0;
+                if done {
                     vm.roots.promise_settled[settled_id as usize] = true;
+                }
+                let arr = vm.root_at(saved + 1).as_ptr().unwrap();
+                array_set(vm, arr, index as usize, vm.root_at(saved + 2))
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                if done {
                     let p = vm.root_at(saved).as_ptr().unwrap();
                     let a = vm.root_at(saved + 1);
                     settle_promise(vm, p, PROMISE_FULFILLED, a)
@@ -901,6 +959,11 @@ pub fn invoke_comb_step(
         }
         2 => {
             // Promise.allSettled
+            vm.roots.combinator_remaining[counter_id as usize] -= 1;
+            let done = vm.roots.combinator_remaining[counter_id as usize] == 0;
+            if done {
+                vm.roots.promise_settled[settled_id as usize] = true;
+            }
             let op = vm.roots.intrinsics.object_proto;
             let entry = alloc_object_with_proto(vm, op, 2)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -917,9 +980,7 @@ pub fn invoke_comb_step(
             let arr = vm.root_at(saved + 1).as_ptr().unwrap();
             array_set(vm, arr, index as usize, vm.root_at(e_root))
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
-            vm.roots.combinator_remaining[counter_id as usize] -= 1;
-            if vm.roots.combinator_remaining[counter_id as usize] == 0 {
-                vm.roots.promise_settled[settled_id as usize] = true;
+            if done {
                 let p = vm.root_at(saved).as_ptr().unwrap();
                 let a = vm.root_at(saved + 1);
                 settle_promise(vm, p, PROMISE_FULFILLED, a)
@@ -931,13 +992,18 @@ pub fn invoke_comb_step(
             if !is_reject {
                 vm.roots.promise_settled[settled_id as usize] = true;
                 let p = vm.root_at(saved).as_ptr().unwrap();
-                resolve_promise(vm, p, val).map_err(|_| vm.make_range_error("Out of memory"))?;
+                resolve_promise(vm, p, vm.root_at(saved + 2))
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
             } else {
-                let arr = vm.root_at(saved + 1).as_ptr().unwrap();
-                array_set(vm, arr, index as usize, val).map_err(|_| vm.make_range_error("Out of memory"))?;
                 vm.roots.combinator_remaining[counter_id as usize] -= 1;
-                if vm.roots.combinator_remaining[counter_id as usize] == 0 {
+                let done = vm.roots.combinator_remaining[counter_id as usize] == 0;
+                if done {
                     vm.roots.promise_settled[settled_id as usize] = true;
+                }
+                let arr = vm.root_at(saved + 1).as_ptr().unwrap();
+                array_set(vm, arr, index as usize, vm.root_at(saved + 2))
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                if done {
                     let err = vm.make_type_error("All promises were rejected");
                     let p = vm.root_at(saved).as_ptr().unwrap();
                     settle_promise(vm, p, PROMISE_REJECTED, err)

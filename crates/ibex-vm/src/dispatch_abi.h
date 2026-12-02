@@ -61,6 +61,7 @@
 #define CELL_NATIVE_FN      10u
 #define CELL_ARRAY_BUFFER   11u
 #define CELL_TYPED_ARRAY    12u
+#define CELL_PROXY          21u
 #define FLAG_REMEMBERED     (1u << 14)
 
 /* PIC kinds (exact lockstep with crates/ibex-vm/src/abi.rs) */
@@ -142,7 +143,7 @@ struct CallFrame {
     uint32_t fn_id;
     uint16_t num_regs;
     uint8_t dst_reg;
-    uint8_t is_construct;
+    uint8_t call_len;
 };
 
 struct VmState {
@@ -191,6 +192,7 @@ struct VmState {
     ArrTmplEntry *arr_tmpls;
     uint32_t num_arr_tmpls;
     uint32_t aot_depth;
+    uint32_t cur_module_id;
 };
 
 _Static_assert(sizeof(PicEntry) == 16, "PicEntry size mismatch");
@@ -203,6 +205,7 @@ _Static_assert(sizeof(ObjTmplEntry) == 24, "ObjTmplEntry size mismatch");
 _Static_assert(sizeof(ArrTmplEntry) == 24, "ArrTmplEntry size mismatch");
 _Static_assert(sizeof(CallFrame) == 56, "CallFrame size mismatch");
 _Static_assert(offsetof(VmState, aot_depth) == 292, "VmState aot_depth offset mismatch");
+_Static_assert(offsetof(VmState, cur_module_id) == 296, "VmState cur_module_id offset mismatch");
 #endif
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -217,12 +220,16 @@ extern void ibex_slow_write_barrier(VmState *vm, uint32_t container_off) IBEX_CO
 extern uint32_t ibex_slow_budget(VmState *vm) IBEX_COLD;
 extern uint64_t ibex_slow_load_str(VmState *vm, uint32_t str_id) IBEX_COLD;
 extern uint64_t ibex_slow_add(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
+extern uint64_t ibex_slow_num_binop(VmState *vm, uint32_t op, uint64_t a, uint64_t b) IBEX_COLD;
+extern uint64_t ibex_slow_num_unop(VmState *vm, uint32_t op, uint64_t a) IBEX_COLD;
 extern double ibex_slow_to_number(VmState *vm, uint64_t v) IBEX_COLD;
 extern uint32_t ibex_slow_to_bool(VmState *vm, uint64_t v) IBEX_COLD;
 extern uint32_t ibex_slow_strict_eq(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint32_t ibex_slow_abstract_eq(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint32_t ibex_slow_lt(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint32_t ibex_slow_le(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
+extern uint32_t ibex_slow_gt(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
+extern uint32_t ibex_slow_ge(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint64_t ibex_slow_typeof(VmState *vm, uint64_t v) IBEX_COLD;
 extern uint32_t ibex_slow_instanceof(VmState *vm, uint64_t lhs, uint64_t rhs) IBEX_COLD;
 extern uint32_t ibex_slow_in(VmState *vm, uint64_t key, uint64_t obj) IBEX_COLD;
@@ -449,7 +456,8 @@ IBEX_ALWAYS_INLINE uint64_t inline_typeof_val(const VmState *vm, const uint8_t *
     else if ((v & PTAG_MASK) == PTAG_OBJECT) {
         uint32_t meta; memcpy(&meta, cage + (uint32_t)v, 4);
         uint32_t k = meta & 0xffu;
-        sid = (k == CELL_CLOSURE || k == CELL_NATIVE_FN) ? vm->typeof_strs[7] : vm->typeof_strs[1];
+        int is_fn = (k == CELL_CLOSURE) || (k == CELL_NATIVE_FN) || (k == CELL_PROXY && (meta >> 16) != 0u);
+        sid = is_fn ? vm->typeof_strs[7] : vm->typeof_strs[1];
     } else if ((v & ETAG_MASK) == ETAG_SYMBOL) sid = vm->typeof_strs[5];
     else if ((v & PTAG_MASK) == PTAG_BIGINT) sid = vm->typeof_strs[6];
     else sid = vm->typeof_strs[1];

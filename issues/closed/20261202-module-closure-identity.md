@@ -1,6 +1,7 @@
 # Loading a second module makes existing closures call the second module’s code
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Stored loaded modules in Vm::modules keyed by ClosureCell.module_id, guarded fast closure dispatch on cur_module_id, and persisted the module table in IBS0 v4 snapshots.
 **Systems:** VM, Bytecode, Snapshots
 **Severity:** P1
 **Author:** Codex

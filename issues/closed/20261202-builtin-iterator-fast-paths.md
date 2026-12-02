@@ -1,6 +1,7 @@
 # Array.from and collection constructors bypass iterable inputs or custom iterators
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Updated Array.from and Map/Set/WeakMap/WeakSet constructors to consult [Symbol.iterator] first, taking dense fast paths only for unmodified intrinsics.
 **Systems:** VM, Arrays, Collections, Iterators
 **Severity:** P2
 **Author:** Codex

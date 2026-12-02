@@ -1378,12 +1378,12 @@ pub fn js_abstract_eq(vm: &Vm, a: Value, b: Value) -> bool {
         return crate::bigint::bigint_eq(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap());
     }
     if a.is_bigint() && b.is_number() {
-        let n = b.as_f64_unchecked();
-        return n.is_finite() && n.fract() == 0.0 && crate::bigint::read_bigint(vm, a.as_ptr().unwrap()).to_f64() == n;
+        return crate::bigint::read_bigint(vm, a.as_ptr().unwrap()).cmp_f64(b.as_f64_unchecked())
+            == Some(core::cmp::Ordering::Equal);
     }
     if a.is_number() && b.is_bigint() {
-        let n = a.as_f64_unchecked();
-        return n.is_finite() && n.fract() == 0.0 && crate::bigint::read_bigint(vm, b.as_ptr().unwrap()).to_f64() == n;
+        return crate::bigint::read_bigint(vm, b.as_ptr().unwrap()).cmp_f64(a.as_f64_unchecked())
+            == Some(core::cmp::Ordering::Equal);
     }
     if a.raw() == b.raw() {
         return true;

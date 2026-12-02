@@ -1,6 +1,7 @@
 # The opt-in eval build still rejects every Function constructor call
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Wired Function(...) / new Function(...) to the opt-in eval compiler hook gated on --features eval and --allow-eval while preserving default capability-safe denial.
 **Systems:** VM, CLI, Optional features
 **Severity:** P2
 **Author:** Codex

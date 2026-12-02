@@ -895,15 +895,7 @@ fn build_unit_to_byte(s: &str) -> Vec<usize> {
     map
 }
 
-fn is_callable(vm: &Vm, v: Value) -> bool {
-    if let Some(p) = v.as_ptr()
-        && v.is_object()
-    {
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
-        return matches!(hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn));
-    }
-    false
-}
+use crate::proxy::is_callable;
 
 /// `String.prototype.replace(regexp, replacer)` (also used by `replaceAll`).
 pub fn string_replace_regexp(

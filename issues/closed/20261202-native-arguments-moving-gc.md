@@ -1,6 +1,7 @@
 # Native builtins read stale arguments after moving GC
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Rooted native callee, this, and arguments across slow paths, builtins, and collection constructors; 39/39 conformance passes under IBEX_GC_STRESS=1.
 **Systems:** VM, Heap, Collections
 **Severity:** P1
 **Author:** Codex

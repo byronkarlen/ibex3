@@ -548,6 +548,111 @@ impl BigIntVal {
         Ok(acc)
     }
 
+    pub fn shr_checked(&self, shift: i64) -> Result<Self, &'static str> {
+        if shift < 0 {
+            let neg = shift
+                .checked_neg()
+                .ok_or("BigInt maximum size exceeded")?;
+            return self.shl(neg);
+        }
+        Ok(self.shr(shift))
+    }
+
+    pub fn shl_bigint(&self, rhs: &Self) -> Result<Self, &'static str> {
+        if let Some(s) = rhs.to_i64_exact() {
+            if s == i64::MIN {
+                return Ok(if self.neg { Self::from_i64(-1) } else { Self::zero() });
+            }
+            return self.shl(s);
+        }
+        if rhs.neg {
+            Ok(if self.neg { Self::from_i64(-1) } else { Self::zero() })
+        } else if self.is_zero() {
+            Ok(Self::zero())
+        } else {
+            Err("BigInt maximum size exceeded")
+        }
+    }
+
+    pub fn shr_bigint(&self, rhs: &Self) -> Result<Self, &'static str> {
+        if let Some(s) = rhs.to_i64_exact() {
+            return self.shr_checked(s);
+        }
+        if !rhs.neg {
+            Ok(if self.neg { Self::from_i64(-1) } else { Self::zero() })
+        } else if self.is_zero() {
+            Ok(Self::zero())
+        } else {
+            Err("BigInt maximum size exceeded")
+        }
+    }
+
+    /// Exact mathematical comparison between an arbitrary-precision `BigIntVal` and an IEEE-754 `f64`.
+    /// Returns `None` if `n` is `NaN`.
+    pub fn cmp_f64(&self, n: f64) -> Option<Ordering> {
+        if n.is_nan() {
+            return None;
+        }
+        if n == f64::INFINITY {
+            return Some(Ordering::Less);
+        }
+        if n == f64::NEG_INFINITY {
+            return Some(Ordering::Greater);
+        }
+        if n == 0.0 {
+            return Some(if self.is_zero() {
+                Ordering::Equal
+            } else if self.neg {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            });
+        }
+        if self.is_zero() {
+            return Some(if n > 0.0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            });
+        }
+        let n_neg = n.is_sign_negative();
+        if self.neg != n_neg {
+            return Some(if self.neg {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            });
+        }
+        let bits = n.to_bits();
+        let exp_raw = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & ((1u64 << 52) - 1);
+        let mag_ord = if exp_raw == 0 {
+            // Subnormal: 0 < |n| < 1 <= |self|
+            Ordering::Greater
+        } else {
+            let unbiased = exp_raw - 1023;
+            let mantissa = (1u64 << 52) | frac;
+            if unbiased < 0 {
+                Ordering::Greater
+            } else if unbiased >= 52 {
+                let n_mag = Self::from_u64(mantissa)
+                    .shl((unbiased - 52) as i64)
+                    .expect("f64 shift <= 971");
+                Self::cmp_mag(&self.limbs, &n_mag.limbs)
+            } else {
+                let frac_bits = 52 - unbiased;
+                let int_part = mantissa >> frac_bits;
+                let rem = mantissa & ((1u64 << frac_bits) - 1);
+                let int_bi = Self::from_u64(int_part);
+                match Self::cmp_mag(&self.limbs, &int_bi.limbs) {
+                    Ordering::Equal if rem != 0 => Ordering::Less,
+                    other => other,
+                }
+            }
+        };
+        Some(if n_neg { mag_ord.reverse() } else { mag_ord })
+    }
+
     pub fn to_f64(&self) -> f64 {
         if self.is_zero() {
             return 0.0;
@@ -643,7 +748,8 @@ pub fn bigint_cmp(vm: &Vm, a: HeapPtr32, b: HeapPtr32) -> Ordering {
 
 /// Builtin `BigInt(value)`.
 pub fn builtin_bigint_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let raw_v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let v = crate::coerce::to_primitive(vm, raw_v, crate::coerce::PrimHint::Number)?;
     let bi = if v.is_bigint() {
         return Ok(v);
     } else if let Some(b) = v.as_bool() {

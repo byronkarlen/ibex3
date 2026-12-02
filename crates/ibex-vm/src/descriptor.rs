@@ -20,17 +20,7 @@ use ibex_heap::{
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
-#[inline]
-pub fn is_callable(vm: &Vm, v: Value) -> bool {
-    if !v.is_object() {
-        return false;
-    }
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader) };
-    matches!(
-        hdr.kind(),
-        Some(CellKind::Closure | CellKind::NativeFn | CellKind::Proxy)
-    )
-}
+pub use crate::proxy::is_callable;
 
 /// Allocate a GC-traced 2-slot `SmallValueArrayCell` holding `[getter, setter]`.
 pub fn alloc_accessor_pair(
@@ -366,7 +356,7 @@ fn parse_descriptor(vm: &mut Vm, desc_root: usize) -> Result<ParsedDesc, Value> 
 /// Clear all `PIC_ADD_INLINE` entries across loaded functions (called when an accessor is
 /// installed on a prototype so derived objects cannot bypass the inherited setter via PIC).
 pub fn invalidate_add_ics(vm: &mut Vm) {
-    if let Some(ref mut m) = vm.module {
+    for m in &mut vm.modules {
         for pic_slice in &mut m.ics_storage {
             for pic in pic_slice.iter_mut() {
                 for e in &mut pic.entries {
