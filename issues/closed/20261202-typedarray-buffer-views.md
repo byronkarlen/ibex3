@@ -1,6 +1,7 @@
 # TypedArray construction and subarray lose the requested shared buffer window
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Implemented shared ArrayBuffer window views in TypedArray constructors and TypedArray.prototype.subarray preserving buffer aliasing, alignment/bounds checks, byteOffset, byteLength, and length.
 **Systems:** VM, Typed arrays, Data seam
 **Severity:** P1
 **Author:** Codex

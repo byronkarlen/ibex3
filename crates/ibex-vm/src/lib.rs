@@ -7,11 +7,13 @@
 
 pub mod abi;
 pub mod aot_rt;
+pub mod array;
 pub mod bigint;
 pub mod builtin_ids;
 pub mod builtins;
 pub mod builtins_extra;
 pub mod collections;
+pub mod descriptor;
 pub mod fuel;
 pub mod intrinsics;
 pub mod json;
@@ -27,7 +29,11 @@ pub mod simd;
 pub mod slow;
 pub mod snapshot;
 pub mod string;
+pub mod typed_array;
 pub mod vm;
+
+#[cfg(test)]
+mod object_tests;
 
 pub use builtins::make_host_cap_fn;
 pub use snapshot::{restore_snapshot, save_snapshot};

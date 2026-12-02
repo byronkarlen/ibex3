@@ -1,6 +1,7 @@
 # Prototype updates accept cycles and lookup stops early on valid deep chains
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Added direct and indirect prototype cycle rejection (TypeError) in set_prototype_of and removed the depth-64 walk cap from prototype lookup, has, and instanceof.
 **Systems:** VM, Objects
 **Severity:** P2
 **Author:** Codex

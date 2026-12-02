@@ -1,6 +1,7 @@
 # Growing a truncated packed array resurrects values and sparse holes count as present
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Enforced PackedDouble length/storage invariant by transitioning to HoleyValues on growth or deletion, and updated in, hasOwnProperty, Object.hasOwn, and array methods to distinguish holes from stored undefined.
 **Systems:** VM, Arrays
 **Severity:** P1
 **Author:** Codex

@@ -273,7 +273,7 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 let recv = args.get(2).copied().unwrap_or(target);
                 return proxy_get(vm, target.as_ptr().unwrap(), atom, recv);
             }
-            Ok(get_prop_by_atom(vm, target, atom))
+            crate::object::get_prop_result(vm, target, atom, None)
         }
         1 => {
             // Reflect.set(target, prop, value, receiver?)
@@ -333,28 +333,36 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             })
         }
         6 => {
-            // Reflect.ownKeys(target) — own string keys + own symbol keys (NEVER private `\0#priv_`!)
+            // Reflect.ownKeys(target) — own string keys (indices asc, then insertion) + own symbols
             let saved = vm.push_root(target);
-            let ptr = target.as_ptr().unwrap();
-            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-            let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
+            let names = crate::descriptor::collect_own_property_names(vm, target);
+            let arr = alloc_array(vm, names.len().max(4), ElementsKind::PackedValues)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let ar = vm.push_root(Value::from_object(arr));
+            for name in names {
+                let sp = vm
+                    .alloc_str(&name)
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                array_push(vm, vm.root_at(ar).as_ptr().unwrap(), Value::from_string(sp))
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+            }
+            let ptr = vm.root_at(saved).as_ptr().unwrap();
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
             if hdr.kind() == Some(CellKind::Object) {
                 let props = vm.shapes.own_keys_in_order(hdr.extra);
                 for (atom, _) in props {
-                    let name = vm.roots.atoms.get_str(atom).to_string();
+                    let name = vm.roots.atoms.get_str(atom);
                     if name.starts_with(PRIVATE_KEY_PREFIX) {
                         continue;
                     }
-                    let kv = if let Some(sym) = parse_symbol_prop_key(&name) {
-                        Value::from_symbol(sym)
-                    } else {
-                        let sp = vm.alloc_str(&name).map_err(|_| vm.make_range_error("Out of memory"))?;
-                        Value::from_string(sp)
-                    };
-                    array_push(vm, vm.root_at(ar).as_ptr().unwrap(), kv)
+                    if let Some(sym) = parse_symbol_prop_key(name) {
+                        array_push(
+                            vm,
+                            vm.root_at(ar).as_ptr().unwrap(),
+                            Value::from_symbol(sym),
+                        )
                         .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    }
                 }
             }
             let _ = read_own_slot;

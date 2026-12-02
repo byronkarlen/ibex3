@@ -5,9 +5,9 @@
 
 use crate::json::{json_parse, json_stringify};
 use crate::object::{
-    alloc_array, alloc_array_buffer, alloc_native_fn, alloc_object_with_proto,
-    array_get, array_len, array_pop, array_push, array_set, array_set_length, freeze_object,
-    get_prop_by_atom, is_object_frozen, prototype_of, read_own_slot, to_int32, value_to_number,
+    alloc_array, alloc_array_buffer, alloc_native_fn, alloc_object_with_proto, array_delete,
+    array_get, array_has, array_len, array_pop, array_push, array_set, array_set_length,
+    freeze_object, get_prop_by_atom, is_object_frozen, prototype_of, to_int32, value_to_number,
 };
 use crate::string::{heap_string_to_rust, js_f64_to_string, js_str_to_f64, value_to_bool};
 use crate::vm::Vm;
@@ -100,56 +100,12 @@ pub fn call_builtin(
                 .map_err(|_| vm.make_range_error("out of memory"))?;
             Ok(Value::from_object(obj))
         }
-        BuiltinId::ObjectKeys | BuiltinId::ObjectValues | BuiltinId::ObjectEntries => {
-            let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
-                .map_err(|_| vm.make_range_error("out of memory"))?;
-            let saved = vm.push_root(Value::from_object(arr));
-            if arg0.is_object() {
-                let ptr = arg0.as_ptr().unwrap();
-                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-                if hdr.kind() == Some(CellKind::Object) {
-                    let keys = vm.shapes.own_keys_in_order(hdr.extra);
-                    vm.push_root(arg0);
-                    for (atom, desc) in keys {
-                        if (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0
-                            || crate::collections::is_hidden_prop_key(vm.roots.atoms.get_str(atom))
-                        {
-                            continue;
-                        }
-                        let obj_live = vm.root_at(saved + 1).as_ptr().unwrap();
-                        let val = read_own_slot(vm, obj_live, desc.slot);
-                        let item = match id {
-                            BuiltinId::ObjectKeys => {
-                                let name = vm.roots.atoms.get_str(atom).to_owned();
-                                let sp = vm.alloc_str(&name).map_err(|_| vm.make_range_error("oom"))?;
-                                Value::from_string(sp)
-                            }
-                            BuiltinId::ObjectValues => val,
-                            _ => {
-                                let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
-                                    .map_err(|_| vm.make_range_error("oom"))?;
-                                let ps = vm.push_root(Value::from_object(pair));
-                                vm.push_root(val);
-                                let name = vm.roots.atoms.get_str(atom).to_owned();
-                                let sp = vm.alloc_str(&name).map_err(|_| vm.make_range_error("oom"))?;
-                                let p_live = vm.root_at(ps).as_ptr().unwrap();
-                                let v_live = vm.root_at(ps + 1);
-                                let _ = array_push(vm, p_live, Value::from_string(sp));
-                                let p_live = vm.root_at(ps).as_ptr().unwrap();
-                                let _ = array_push(vm, p_live, v_live);
-                                let out_pair = vm.root_at(ps);
-                                vm.pop_roots(ps);
-                                out_pair
-                            }
-                        };
-                        let arr_live = vm.root_at(saved).as_ptr().unwrap();
-                        let _ = array_push(vm, arr_live, item);
-                    }
-                }
-            }
-            let res = vm.root_at(saved);
-            vm.pop_roots(saved);
-            Ok(res)
+        BuiltinId::ObjectKeys => crate::descriptor::builtin_object_keys_values_entries(vm, arg0, 0),
+        BuiltinId::ObjectValues => {
+            crate::descriptor::builtin_object_keys_values_entries(vm, arg0, 1)
+        }
+        BuiltinId::ObjectEntries => {
+            crate::descriptor::builtin_object_keys_values_entries(vm, arg0, 2)
         }
         BuiltinId::ObjectAssign => {
             if !arg0.is_object() {
@@ -164,15 +120,31 @@ pub fn call_builtin(
                 let sp = src.as_ptr().unwrap();
                 let hdr = unsafe { *(vm.heap.ptr_to_raw(sp) as *const CellHeader) };
                 if hdr.kind() == Some(CellKind::Object) {
-                    let keys = vm.shapes.own_keys_in_order(hdr.extra);
+                    let keys = crate::descriptor::order_own_prop_keys(
+                        &vm.roots.atoms,
+                        vm.shapes.own_keys_in_order(hdr.extra),
+                    );
                     for (atom, desc) in keys {
                         if (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0
                             || crate::collections::is_hidden_prop_key(vm.roots.atoms.get_str(atom))
                         {
                             continue;
                         }
+                        let src_v = vm.root_at(src_idx);
+                        let src_live = src_v.as_ptr().unwrap();
+                        let v = crate::descriptor::read_own_prop_value(vm, src_v, src_live, desc)?;
+                        let tgt_live = vm.root_at(saved);
+                        crate::object::put_prop_with_ic(vm, tgt_live, atom, v, None)?;
+                    }
+                } else if hdr.kind() == Some(CellKind::Array) {
+                    let len = array_len(vm, sp);
+                    for i in 0..len {
                         let src_live = vm.root_at(src_idx).as_ptr().unwrap();
-                        let v = read_own_slot(vm, src_live, desc.slot);
+                        if !array_has(vm, src_live, i) {
+                            continue;
+                        }
+                        let v = array_get(vm, src_live, i);
+                        let atom = vm.roots.atoms.intern(&i.to_string());
                         let tgt_live = vm.root_at(saved);
                         crate::object::put_prop_with_ic(vm, tgt_live, atom, v, None)?;
                     }
@@ -210,30 +182,12 @@ pub fn call_builtin(
             let p = prototype_of(vm, arg0);
             Ok(if p.is_null() { Value::NULL } else { Value::from_object(p) })
         }
-        BuiltinId::ObjectHasOwn => {
-            let key = vm.format_value(arg1);
-            let atom = vm.roots.atoms.intern(&key);
-            if arg0.is_object() {
-                let ptr = arg0.as_ptr().unwrap();
-                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-                if hdr.kind() == Some(CellKind::Object) {
-                    return Ok(Value::from_bool(vm.shapes.lookup(hdr.extra, atom).is_some()));
-                }
-            }
-            Ok(Value::FALSE)
-        }
-        BuiltinId::ObjectProtoHasOwn => {
-            let key = vm.format_value(arg0);
-            let atom = vm.roots.atoms.intern(&key);
-            if this_val.is_object() {
-                let ptr = this_val.as_ptr().unwrap();
-                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-                if hdr.kind() == Some(CellKind::Object) {
-                    return Ok(Value::from_bool(vm.shapes.lookup(hdr.extra, atom).is_some()));
-                }
-            }
-            Ok(Value::FALSE)
-        }
+        BuiltinId::ObjectHasOwn => Ok(Value::from_bool(crate::descriptor::has_own_property(
+            vm, arg0, arg1,
+        ))),
+        BuiltinId::ObjectProtoHasOwn => Ok(Value::from_bool(crate::descriptor::has_own_property(
+            vm, this_val, arg0,
+        ))),
         BuiltinId::ObjectProtoToString => {
             let tag = if this_val.is_undefined() {
                 "[object Undefined]"
@@ -264,7 +218,7 @@ pub fn call_builtin(
             if args.len() == 1 && arg0.is_number() {
                 let n = arg0.as_f64_unchecked();
                 if n >= 0.0 && (n as u32 as f64) == n {
-                    let arr = alloc_array(vm, n as usize, ElementsKind::HoleyValues)
+                    let arr = alloc_array(vm, (n as usize).min(64), ElementsKind::HoleyValues)
                         .map_err(|_| vm.make_range_error("oom"))?;
                     array_set_length(vm, arr, n as u32);
                     return Ok(Value::from_object(arr));
@@ -357,8 +311,12 @@ pub fn call_builtin(
             vm.push_root(first);
             for i in 1..len {
                 let p = vm.root_at(saved).as_ptr().unwrap();
-                let v = array_get(vm, p, i);
-                let _ = array_set(vm, p, i - 1, v);
+                if array_has(vm, p, i) {
+                    let v = array_get(vm, p, i);
+                    let _ = array_set(vm, p, i - 1, v);
+                } else {
+                    let _ = array_delete(vm, p, i - 1);
+                }
             }
             let p = vm.root_at(saved).as_ptr().unwrap();
             array_set_length(vm, p, (len - 1) as u32);
@@ -386,14 +344,18 @@ pub fn call_builtin(
             };
             let count = (end - start).max(0) as usize;
             let saved = vm.push_root(this_val);
-            let out = alloc_array(vm, count, ElementsKind::PackedDouble)
+            let out = alloc_array(vm, count, ElementsKind::HoleyValues)
                 .map_err(|_| vm.make_range_error("oom"))?;
+            array_set_length(vm, out, count as u32);
             vm.push_root(Value::from_object(out));
             for i in 0..count {
                 let src = vm.root_at(saved).as_ptr().unwrap();
-                let v = array_get(vm, src, (start as usize) + i);
-                let dst = vm.root_at(saved + 1).as_ptr().unwrap();
-                let _ = array_push(vm, dst, v);
+                let src_i = (start as usize) + i;
+                if array_has(vm, src, src_i) {
+                    let v = array_get(vm, src, src_i);
+                    let dst = vm.root_at(saved + 1).as_ptr().unwrap();
+                    let _ = array_set(vm, dst, i, v);
+                }
             }
             let res = vm.root_at(saved + 1);
             vm.pop_roots(saved);
@@ -435,6 +397,9 @@ pub fn call_builtin(
             let ptr = this_val.as_ptr().unwrap();
             let len = array_len(vm, ptr);
             for i in 0..len {
+                if id == BuiltinId::ArrayIndexOf && !array_has(vm, ptr, i) {
+                    continue;
+                }
                 let v = array_get(vm, ptr, i);
                 let eq = if id == BuiltinId::ArrayIncludes && arg0.is_number() && v.is_number() {
                     let a = arg0.as_f64_unchecked();
@@ -468,20 +433,32 @@ pub fn call_builtin(
             }
             let saved = vm.push_root(this_val);
             vm.push_root(arg0); // callback
+            vm.push_root(arg1); // thisArg
             let len = array_len(vm, this_val.as_ptr().unwrap());
-            let out_idx = if matches!(id, BuiltinId::ArrayMap | BuiltinId::ArrayFilter) {
-                let out = alloc_array(vm, len, ElementsKind::PackedDouble)
+            let out_idx = if id == BuiltinId::ArrayMap {
+                let out = alloc_array(vm, len.min(64), ElementsKind::HoleyValues)
+                    .map_err(|_| vm.make_range_error("oom"))?;
+                array_set_length(vm, out, len as u32);
+                Some(vm.push_root(Value::from_object(out)))
+            } else if id == BuiltinId::ArrayFilter {
+                let out = alloc_array(vm, len.min(64), ElementsKind::PackedValues)
                     .map_err(|_| vm.make_range_error("oom"))?;
                 Some(vm.push_root(Value::from_object(out)))
             } else {
                 None
             };
+            let skip_holes = id != BuiltinId::ArrayFind;
             for i in 0..len {
                 let arr_live = vm.root_at(saved);
+                if skip_holes && !array_has(vm, arr_live.as_ptr().unwrap(), i) {
+                    continue;
+                }
                 let cb_live = vm.root_at(saved + 1);
+                let this_arg = vm.root_at(saved + 2);
                 let elem = array_get(vm, arr_live.as_ptr().unwrap(), i);
                 let elem_root = vm.push_root(elem);
-                let cb_res = vm.call_value(cb_live, Value::UNDEFINED, &[elem, Value::from_f64(i as f64), arr_live]);
+                let cb_res =
+                    vm.call_value(cb_live, this_arg, &[elem, Value::from_f64(i as f64), arr_live]);
                 let elem_live = vm.root_at(elem_root);
                 vm.pop_roots(elem_root);
                 let r = match cb_res {
@@ -495,7 +472,7 @@ pub fn call_builtin(
                 match id {
                     BuiltinId::ArrayMap => {
                         let o = vm.root_at(out_idx.unwrap()).as_ptr().unwrap();
-                        let _ = array_push(vm, o, r);
+                        let _ = array_set(vm, o, i, r);
                     }
                     BuiltinId::ArrayFilter if truthy => {
                         let o = vm.root_at(out_idx.unwrap()).as_ptr().unwrap();
@@ -534,15 +511,30 @@ pub fn call_builtin(
             vm.push_root(arg0); // cb
             let (mut start_i, init_acc) = if args.len() >= 2 {
                 (0, arg1)
-            } else if len > 0 {
-                (1, array_get(vm, this_val.as_ptr().unwrap(), 0))
             } else {
-                vm.pop_roots(saved);
-                return Err(vm.make_type_error("Reduce of empty array with no initial value"));
+                let p = this_val.as_ptr().unwrap();
+                let mut found = None;
+                for i in 0..len {
+                    if array_has(vm, p, i) {
+                        found = Some((i + 1, array_get(vm, p, i)));
+                        break;
+                    }
+                }
+                match found {
+                    Some(pair) => pair,
+                    None => {
+                        vm.pop_roots(saved);
+                        return Err(vm.make_type_error("Reduce of empty array with no initial value"));
+                    }
+                }
             };
             let acc_idx = vm.push_root(init_acc);
             while start_i < len {
                 let arr_live = vm.root_at(saved);
+                if !array_has(vm, arr_live.as_ptr().unwrap(), start_i) {
+                    start_i += 1;
+                    continue;
+                }
                 let cb_live = vm.root_at(saved + 1);
                 let acc_live = vm.root_at(acc_idx);
                 let elem = array_get(vm, arr_live.as_ptr().unwrap(), start_i);
@@ -572,6 +564,7 @@ pub fn call_builtin(
             let mut items = Vec::with_capacity(1 + args.len());
             items.push(this_val);
             items.extend_from_slice(args);
+            let mut out_len = 0usize;
             for item in items {
                 let item_idx = vm.push_root(item);
                 let is_arr = item.is_object()
@@ -582,14 +575,21 @@ pub fn call_builtin(
                     let len = array_len(vm, item.as_ptr().unwrap());
                     for i in 0..len {
                         let src = vm.root_at(item_idx).as_ptr().unwrap();
-                        let v = array_get(vm, src, i);
-                        let o = vm.root_at(out_idx).as_ptr().unwrap();
-                        let _ = array_push(vm, o, v);
+                        if array_has(vm, src, i) {
+                            let v = array_get(vm, src, i);
+                            let o = vm.root_at(out_idx).as_ptr().unwrap();
+                            let _ = array_set(vm, o, out_len, v);
+                        } else {
+                            let o = vm.root_at(out_idx).as_ptr().unwrap();
+                            array_set_length(vm, o, (out_len + 1) as u32);
+                        }
+                        out_len += 1;
                     }
                 } else {
                     let v = vm.root_at(item_idx);
                     let o = vm.root_at(out_idx).as_ptr().unwrap();
-                    let _ = array_push(vm, o, v);
+                    let _ = array_set(vm, o, out_len, v);
+                    out_len += 1;
                 }
                 vm.pop_roots(item_idx);
             }
@@ -603,14 +603,25 @@ pub fn call_builtin(
                 let len = array_len(vm, ptr);
                 let saved = vm.push_root(this_val);
                 for i in 0..(len / 2) {
+                    let j = len - 1 - i;
                     let p = vm.root_at(saved).as_ptr().unwrap();
-                    let a = array_get(vm, p, i);
-                    let b = array_get(vm, p, len - 1 - i);
+                    let has_a = array_has(vm, p, i);
+                    let has_b = array_has(vm, p, j);
+                    let a = if has_a { array_get(vm, p, i) } else { Value::UNDEFINED };
+                    let b = if has_b { array_get(vm, p, j) } else { Value::UNDEFINED };
                     let r_a = vm.push_root(a);
-                    let _ = array_set(vm, p, i, b);
+                    if has_b {
+                        let _ = array_set(vm, p, i, b);
+                    } else {
+                        let _ = array_delete(vm, p, i);
+                    }
                     let p2 = vm.root_at(saved).as_ptr().unwrap();
                     let a_live = vm.root_at(r_a);
-                    let _ = array_set(vm, p2, len - 1 - i, a_live);
+                    if has_a {
+                        let _ = array_set(vm, p2, j, a_live);
+                    } else {
+                        let _ = array_delete(vm, p2, j);
+                    }
                     vm.pop_roots(r_a);
                 }
                 let res = vm.root_at(saved);
@@ -1109,46 +1120,15 @@ pub fn call_builtin(
                 BuiltinId::Float64ArrayCtor => TypedArrayKind::Float64,
                 _ => TypedArrayKind::Uint8,
             };
-            crate::builtins_extra::alloc_ta_from_arg(vm, kind, args)
+            crate::typed_array::alloc_ta_from_arg(vm, kind, args)
         }
         BuiltinId::TypedArrayFill => {
-            if this_val.is_object() {
-                let ptr = this_val.as_ptr().unwrap();
-                let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::TypedArrayCell) };
-                let len = ta.header.extra as usize;
-                let v = to_int32(value_to_number(vm, arg0)) as u8;
-                if ta.header.aux() == (TypedArrayKind::Uint8 as u16) {
-                    unsafe { core::ptr::write_bytes(ta.data_ptr, v, len) };
-                } else {
-                    for i in 0..len {
-                        crate::object::typed_array_set(vm, ptr, i, arg0);
-                    }
-                }
-            }
-            Ok(this_val)
+            crate::typed_array::builtin_typed_array_fill(vm, this_val, args)
         }
-        BuiltinId::TypedArraySubarray => Ok(this_val),
-        BuiltinId::TypedArraySet => {
-            if this_val.is_object() && arg0.is_object() {
-                let dst = this_val.as_ptr().unwrap();
-                let src = arg0.as_ptr().unwrap();
-                let offset = if arg1.is_undefined() {
-                    0usize
-                } else {
-                    to_int32(value_to_number(vm, arg1)).max(0) as usize
-                };
-                let src_hdr = unsafe { *(vm.heap.ptr_to_raw(src) as *const CellHeader) };
-                if src_hdr.kind() == Some(CellKind::TypedArray) {
-                    let s = unsafe { &*(vm.heap.ptr_to_raw(src) as *const ibex_heap::TypedArrayCell) };
-                    let d = unsafe { &*(vm.heap.ptr_to_raw(dst) as *const ibex_heap::TypedArrayCell) };
-                    if s.header.aux() == d.header.aux() && s.header.aux() == (TypedArrayKind::Uint8 as u16) {
-                        let n = (s.header.extra as usize).min((d.header.extra as usize).saturating_sub(offset));
-                        unsafe { core::ptr::copy(s.data_ptr, d.data_ptr.add(offset), n) };
-                    }
-                }
-            }
-            Ok(Value::UNDEFINED)
+        BuiltinId::TypedArraySubarray => {
+            crate::typed_array::builtin_typed_array_subarray(vm, this_val, args)
         }
+        BuiltinId::TypedArraySet => crate::typed_array::builtin_typed_array_set(vm, this_val, args),
         BuiltinId::BoundCallback => {
             if let Some(res) = crate::promise::try_invoke_promise_finally_cb(vm, bound_cap, args) {
                 res

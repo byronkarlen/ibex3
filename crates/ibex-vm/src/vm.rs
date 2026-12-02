@@ -299,6 +299,7 @@ pub struct VmRoots {
     pub bound_callbacks: Vec<BoundCallback>,
     pub promise_settled: Vec<bool>,
     pub combinator_remaining: Vec<u32>,
+    pub proto_root_shapes: Vec<(HeapPtr32, u32)>,
 }
 
 impl RootVisitor for VmRoots {
@@ -378,6 +379,7 @@ impl RootVisitor for VmRoots {
                 BoundCallback::IteratorNext { target, .. } => v.visit_value(target),
             }
         }
+        for (p, _) in &mut self.proto_root_shapes { v.visit_ptr(p); }
     }
 }
 
@@ -482,6 +484,7 @@ pub struct Vm {
     pub slow_new_obj_cnt: u64,
     pub slow_call_cnt: u64,
     pub slow_budget_cnt: u64,
+    pub(crate) null_proto_root_shape: u32,
 }
 
 impl Vm {
@@ -571,6 +574,7 @@ impl Vm {
                 bound_callbacks: Vec::new(),
                 promise_settled: Vec::new(),
                 combinator_remaining: Vec::new(),
+                proto_root_shapes: Vec::new(),
             },
             shapes: ShapeTable {
                 shapes: Vec::new(),
@@ -596,6 +600,7 @@ impl Vm {
             slow_new_obj_cnt: 0,
             slow_call_cnt: 0,
             slow_budget_cnt: 0,
+            null_proto_root_shape: 0,
         })
     }
 
@@ -608,6 +613,9 @@ impl Vm {
         init_intrinsics(&mut vm).map_err(|_| VmError::OutOfMemory)?;
         if lockdown {
             vm.lockdown_intrinsics();
+        } else {
+            let op = vm.roots.intrinsics.object_proto;
+            object::mark_as_prototype_chain(&mut vm, op);
         }
         vm.sync_state_from_heap();
         Ok(vm)
@@ -1465,11 +1473,7 @@ impl Vm {
                 let mut parts = Vec::with_capacity(len.min(32));
                 for i in 0..len {
                     let elem = object::array_get(self, ptr, i);
-                    if elem.is_undefined() || elem.is_null() {
-                        parts.push(String::new());
-                    } else {
-                        parts.push(self.format_value(elem));
-                    }
+                    parts.push(if elem.is_undefined() || elem.is_null() { String::new() } else { self.format_value(elem) });
                 }
                 return parts.join(",");
             }
@@ -1482,12 +1486,8 @@ impl Vm {
         let m = self.module.as_ref()?;
         let meta = m.func_metas.get(fn_id as usize)?;
         let view = verify_module_header(&m.bytes).ok()?;
-        for i in 0..meta.exc_count {
-            let h = view.exception_handler(meta.exc_start + (i as u32))?;
-            if pc >= h.try_start && pc < h.try_end {
-                return Some(h);
-            }
-        }
-        None
+        (0..meta.exc_count)
+            .filter_map(|i| view.exception_handler(meta.exc_start + (i as u32)))
+            .find(|h| pc >= h.try_start && pc < h.try_end)
     }
 }

@@ -1,6 +1,7 @@
 # TypedArray.set silently discards writes from ordinary arrays and non-byte views
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Implemented TypedArray.prototype.set for TypedArrays (all element types and overlapping same-buffer views), ordinary JS arrays, and array-like sources with range checks.
 **Systems:** VM, Typed arrays
 **Severity:** P2
 **Author:** Codex

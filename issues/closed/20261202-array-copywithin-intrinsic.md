@@ -1,6 +1,7 @@
 # Array.prototype.copyWithin is missing from the installed array methods
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Implemented and installed Array.prototype.copyWithin with bidirectional overlap handling, hole preservation, and receiver return.
 **Systems:** VM, Array intrinsics
 **Severity:** P2
 **Author:** Codex

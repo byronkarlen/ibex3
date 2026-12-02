@@ -1,6 +1,7 @@
 # Own-key enumeration drops arrays’ properties and misorders integer keys
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Added shared OrdinaryOwnPropertyKeys ordering (canonical array indices ascending then insertion order) and array element/extra-property enumeration across Object.keys/values/entries/getOwnPropertyNames, Reflect.ownKeys, and JSON.stringify.
 **Systems:** VM, Objects, Arrays, JSON
 **Severity:** P2
 **Author:** Codex

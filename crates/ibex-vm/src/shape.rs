@@ -12,13 +12,16 @@ pub const SHAPE_FLAG_FROZEN: u16 = 1 << 1;
 pub const SHAPE_FLAG_SEALED: u16 = 1 << 2;
 pub const SHAPE_FLAG_DICT: u16 = 1 << 3;
 pub const SHAPE_FLAG_HAS_ACCESSOR: u16 = 1 << 4;
+pub const SHAPE_FLAG_NON_EXTENSIBLE: u16 = 1 << 5;
+pub const SHAPE_FLAG_IS_PROTO: u16 = 1 << 6;
 
 pub const DICT_PROPERTY_THRESHOLD: u16 = 64;
 
-/// Property attributes (writable / enumerable / configurable).
+/// Property attributes (writable / enumerable / configurable / accessor).
 pub const PROP_WRITABLE: u8 = 1 << 0;
 pub const PROP_ENUMERABLE: u8 = 1 << 1;
 pub const PROP_CONFIGURABLE: u8 = 1 << 2;
+pub const PROP_ACCESSOR: u8 = 1 << 3;
 pub const PROP_DEFAULT: u8 = PROP_WRITABLE | PROP_ENUMERABLE | PROP_CONFIGURABLE;
 pub const PROP_NON_ENUM: u8 = PROP_WRITABLE | PROP_CONFIGURABLE;
 pub const PROP_READONLY: u8 = PROP_ENUMERABLE;
@@ -116,8 +119,45 @@ impl ShapeTable {
     }
 
     #[inline(always)]
+    pub fn is_sealed(&self, id: u32) -> bool {
+        (self.shapes[id as usize].flags & (SHAPE_FLAG_SEALED | SHAPE_FLAG_FROZEN)) != 0
+    }
+
+    #[inline(always)]
+    pub fn is_non_extensible(&self, id: u32) -> bool {
+        (self.shapes[id as usize].flags
+            & (SHAPE_FLAG_NON_EXTENSIBLE
+                | SHAPE_FLAG_SEALED
+                | SHAPE_FLAG_FROZEN
+                | SHAPE_FLAG_IMMUTABLE_PROTO))
+            != 0
+    }
+
+    #[inline(always)]
+    pub fn is_proto(&self, id: u32) -> bool {
+        (self.shapes[id as usize].flags & SHAPE_FLAG_IS_PROTO) != 0
+    }
+
+    #[inline(always)]
     pub fn is_dict(&self, id: u32) -> bool {
         (self.shapes[id as usize].flags & SHAPE_FLAG_DICT) != 0
+    }
+
+    /// Allocate a fresh empty root shape (used to segregate non-default prototypes).
+    pub fn new_root_shape(&mut self) -> u32 {
+        let id = self.shapes.len() as u32;
+        self.shapes.push(Shape {
+            id,
+            parent: 0,
+            key: u32::MAX,
+            slot: 0,
+            prop_count: 0,
+            attrs: 0,
+            flags: 0,
+            transitions: Vec::new(),
+            prop_map: None,
+        });
+        id
     }
 
     #[inline]
@@ -195,7 +235,10 @@ impl ShapeTable {
         if parent_count >= DICT_PROPERTY_THRESHOLD {
             return None;
         }
-        let parent_flags = self.shapes[parent_id as usize].flags;
+        let mut parent_flags = self.shapes[parent_id as usize].flags;
+        if (attrs & PROP_ACCESSOR) != 0 {
+            parent_flags |= SHAPE_FLAG_HAS_ACCESSOR;
+        }
         let new_id = self.shapes.len() as u32;
         let slot = parent_count;
 
@@ -296,10 +339,34 @@ impl ShapeTable {
     }
 
     /// Create a fresh shape inheriting all properties of `base_id` with additional `extra_flags`
-    /// (used for `Object.freeze`, `lockdown_intrinsics`, or `immutable_prototype`).
-    pub fn derive_with_flags(&mut self, base_id: u32, extra_flags: u16, make_readonly: bool) -> u32 {
+    /// (used for `Object.freeze`, `Object.seal`, `lockdown_intrinsics`, `IS_PROTO`, etc.).
+    /// `clear_attr_mask` clears specified property attribute bits on every copied property.
+    pub fn derive_with_attrs_cleared(
+        &mut self,
+        base_id: u32,
+        extra_flags: u16,
+        clear_attr_mask: u8,
+    ) -> u32 {
         let keys = self.own_keys_in_order(base_id);
-        let new_flags = self.shapes[base_id as usize].flags | extra_flags;
+        let old_flags = self.shapes[base_id as usize].flags;
+        let new_flags = old_flags | extra_flags;
+        if (old_flags & SHAPE_FLAG_DICT) != 0 {
+            let dict_id = self.new_dict_shape(new_flags);
+            let mut max_slot = 0u16;
+            {
+                let sh = &mut self.shapes[dict_id as usize];
+                let map = sh.prop_map.as_mut().unwrap();
+                for (k, mut desc) in keys {
+                    desc.attrs &= !clear_attr_mask;
+                    if desc.slot >= max_slot {
+                        max_slot = desc.slot + 1;
+                    }
+                    map.insert(k, desc);
+                }
+                sh.prop_count = max_slot;
+            }
+            return dict_id;
+        }
         let mut map = HashMap::with_capacity(keys.len());
         let mut cur = self.shapes.len() as u32;
         if keys.is_empty() {
@@ -318,9 +385,7 @@ impl ShapeTable {
         }
         let mut parent = 0u32;
         for (idx, (k, mut desc)) in keys.into_iter().enumerate() {
-            if make_readonly {
-                desc.attrs &= !(PROP_WRITABLE | PROP_CONFIGURABLE);
-            }
+            desc.attrs &= !clear_attr_mask;
             map.insert(k, desc);
             cur = self.shapes.len() as u32;
             self.shapes.push(Shape {
@@ -338,6 +403,84 @@ impl ShapeTable {
         }
         self.shapes[cur as usize].prop_map = Some(Box::new(map));
         cur
+    }
+
+    pub fn derive_with_flags(&mut self, base_id: u32, extra_flags: u16, make_readonly: bool) -> u32 {
+        let clear = if make_readonly {
+            PROP_WRITABLE | PROP_CONFIGURABLE
+        } else {
+            0
+        };
+        self.derive_with_attrs_cleared(base_id, extra_flags, clear)
+    }
+
+    /// Derive a fresh unshared dict shape with `key`'s attributes updated to `new_attrs`.
+    pub fn derive_with_updated_attr(
+        &mut self,
+        base_id: u32,
+        key: u32,
+        new_attrs: u8,
+        extra_flags: u16,
+    ) -> u32 {
+        let keys = self.own_keys_in_order(base_id);
+        let old_flags = self.shapes[base_id as usize].flags;
+        let dict_id = self.new_dict_shape(old_flags | extra_flags);
+        let mut max_slot = 0u16;
+        {
+            let sh = &mut self.shapes[dict_id as usize];
+            let map = sh.prop_map.as_mut().unwrap();
+            for (k, mut d) in keys {
+                if k == key {
+                    d.attrs = new_attrs;
+                }
+                if d.slot >= max_slot {
+                    max_slot = d.slot + 1;
+                }
+                map.insert(k, d);
+            }
+            sh.prop_count = max_slot;
+        }
+        dict_id
+    }
+
+    /// Re-root `base_id` onto `new_root` (preserving exact property slots, attrs, and flags).
+    pub fn reroot_shape(&mut self, base_id: u32, new_root: u32) -> u32 {
+        let keys = self.own_keys_in_order(base_id);
+        let flags = self.shapes[base_id as usize].flags;
+        if keys.is_empty() && flags == 0 {
+            return new_root;
+        }
+        let contiguous = (flags & SHAPE_FLAG_DICT) == 0
+            && (flags & !(SHAPE_FLAG_HAS_ACCESSOR)) == 0
+            && keys.iter().enumerate().all(|(i, (_, d))| d.slot as usize == i);
+        if contiguous {
+            let mut cur = new_root;
+            for (k, d) in &keys {
+                if let Some((next, slot)) = self.transition_add(cur, *k, d.attrs) {
+                    debug_assert_eq!(slot, d.slot);
+                    cur = next;
+                } else {
+                    break;
+                }
+            }
+            if self.shapes[cur as usize].prop_count as usize == keys.len() {
+                return cur;
+            }
+        }
+        let dict_id = self.new_dict_shape(flags);
+        let mut max_slot = 0u16;
+        {
+            let sh = &mut self.shapes[dict_id as usize];
+            let map = sh.prop_map.as_mut().unwrap();
+            for (k, d) in keys {
+                if d.slot >= max_slot {
+                    max_slot = d.slot + 1;
+                }
+                map.insert(k, d);
+            }
+            sh.prop_count = max_slot;
+        }
+        dict_id
     }
 
     /// Create an unshared dictionary-mode shape for objects exceeding 64 properties or deleting keys.

@@ -1,6 +1,7 @@
 # Property definitions lose descriptor flags and seal freezes writable data properties
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Implemented full ECMAScript descriptor flag preservation and validation in Object.defineProperty/getOwnPropertyDescriptor and separated Object.seal/isSealed from Object.freeze/isFrozen.
 **Systems:** VM, Object descriptors
 **Severity:** P1
 **Author:** Codex

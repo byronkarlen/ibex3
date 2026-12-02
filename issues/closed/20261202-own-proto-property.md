@@ -1,6 +1,7 @@
 # Reading an own __proto__ data property returns the prototype
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Prioritized own-property lookup before inherited Object.prototype.__proto__ accessor semantics for reads, writes, and deletion.
 **Systems:** VM, Objects, JSON
 **Severity:** P2
 **Author:** Codex

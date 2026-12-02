@@ -10,9 +10,9 @@ use crate::abi::{
 };
 use crate::builtins::{BuiltinId, call_builtin};
 use crate::object::{
-    alloc_array, alloc_object_with_proto, array_get, array_len, array_push, array_set,
-    delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic, has_prop_by_atom, js_abstract_eq,
-    js_strict_eq, prototype_of, put_prop_with_ic, typed_array_get, typed_array_set,
+    alloc_array, alloc_object_with_proto, array_delete, array_get, array_has, array_push,
+    array_set, delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic, has_prop_by_atom,
+    js_abstract_eq, js_strict_eq, prototype_of, put_prop_with_ic, typed_array_get, typed_array_set,
     value_to_array_index, value_to_number, write_own_slot,
 };
 use crate::string::{heap_string_to_rust, heap_strings_cmp, string_parts, value_to_bool};
@@ -246,13 +246,11 @@ pub unsafe extern "C" fn ibex_slow_instanceof(state: *mut VmState, lhs: u64, rhs
     }
     let target = proto_val.as_ptr().unwrap();
     let mut cur = prototype_of(vm, l);
-    let mut depth = 0;
-    while !cur.is_null() && depth < 64 {
+    while !cur.is_null() {
         if cur == target {
             return 1;
         }
         cur = prototype_of(vm, Value::from_object(cur));
-        depth += 1;
     }
     0
 }
@@ -271,7 +269,14 @@ pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw
         let ptr = obj.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         if hdr.kind() == Some(CellKind::Array) {
-            return (idx < array_len(vm, ptr)) as u32;
+            if array_has(vm, ptr, idx) {
+                return 1;
+            }
+            let atom = crate::collections::prop_key_to_atom(vm, key);
+            return has_prop_by_atom(vm, obj, atom) as u32;
+        }
+        if hdr.kind() == Some(CellKind::TypedArray) {
+            return (idx < hdr.extra as usize) as u32;
         }
     }
     let atom = crate::collections::prop_key_to_atom(vm, key);
@@ -588,7 +593,9 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64,
                 return res.raw();
             }
             Some(CellKind::Array) => {
-                if let Some(idx) = value_to_array_index(vm, key) {
+                if let Some(idx) = value_to_array_index(vm, key)
+                    && array_has(vm, ptr, idx)
+                {
                     return array_get(vm, ptr, idx).raw();
                 }
             }
@@ -710,7 +717,17 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
 ) -> u32 {
     let vm = unsafe { vm_from_state(state) };
     let obj = Value(obj_raw);
-    let atom = crate::collections::prop_key_to_atom(vm, Value(key_raw));
+    let key = Value(key_raw);
+    if obj.is_object() {
+        let ptr = obj.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Array)
+            && let Some(idx) = value_to_array_index(vm, key)
+        {
+            return array_delete(vm, ptr, idx).unwrap_or(true) as u32;
+        }
+    }
+    let atom = crate::collections::prop_key_to_atom(vm, key);
     if crate::collections::is_proxy(vm, obj) {
         return match crate::collections::proxy_delete(vm, obj.as_ptr().unwrap(), atom) {
             Ok(b) => b as u32,

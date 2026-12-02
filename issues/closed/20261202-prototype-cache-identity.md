@@ -1,6 +1,7 @@
 # Inherited property caches return another receiver’s value and preserve stale misses
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Segregated non-default prototypes onto per-prototype root shapes and marked prototype chains with SHAPE_FLAG_IS_PROTO to invalidate proto/absent PICs on structural mutations.
 **Systems:** VM, Object model
 **Severity:** P1
 **Author:** Codex

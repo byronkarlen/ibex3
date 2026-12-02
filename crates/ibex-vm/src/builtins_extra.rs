@@ -7,14 +7,13 @@
 
 use crate::builtins::BuiltinId;
 use crate::collections::{
-    PRIVATE_KEY_PREFIX, SYM_ITERATOR, collect_iterable, is_hidden_prop_key, make_iterator_obj,
-    parse_symbol_prop_key, prop_key_to_atom, same_value, step_iterator, symbol_to_prop_key,
+    PRIVATE_KEY_PREFIX, SYM_ITERATOR, collect_iterable, make_iterator_obj, parse_symbol_prop_key,
+    prop_key_to_atom, same_value, step_iterator, symbol_to_prop_key,
 };
 use crate::object::{
-    alloc_array, alloc_native_fn, alloc_object_with_proto, alloc_typed_array, array_get, array_len,
-    array_push, array_set_length, freeze_object, get_prop_by_atom, prototype_of,
-    put_own_prop_unchecked, put_prop_with_ic, read_own_slot, set_prototype_of, to_int32,
-    value_to_number,
+    alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_has, array_len,
+    array_push, array_set_length, get_prop_by_atom, prototype_of, put_own_prop_unchecked,
+    put_prop_with_ic, set_prototype_of, to_int32, value_to_number,
 };
 use crate::promise::{
     PROMISE_REJECTED, builtin_promise_resolve, invoke_comb_step, resolve_promise, settle_promise,
@@ -146,108 +145,25 @@ pub fn call_builtin_extra(
             let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
             let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
             let desc = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-            if !obj.is_object() || !desc.is_object() {
-                return Err(vm.make_type_error("Object.defineProperty requires objects"));
-            }
-            let saved = vm.push_root(obj);
-            vm.push_root(desc);
-            let atom = prop_key_to_atom(vm, key);
-            let a_get = vm.roots.atoms.intern("get");
-            let a_set = vm.roots.atoms.intern("set");
-            let a_val = vm.roots.atoms.intern("value");
-            let getter = get_prop_by_atom(vm, vm.root_at(saved + 1), a_get);
-            let setter = get_prop_by_atom(vm, vm.root_at(saved + 1), a_set);
-            if getter.is_object() || setter.is_object() {
-                // Store accessor descriptor on `vm.roots.accessors` keyed by `(obj_shape_or_prop)` or
-                // store hidden `\0@get:<key>` / `\0@set:<key>` slots on the object!
-                let key_name = vm.roots.atoms.get_str(atom).to_string();
-                if getter.is_object() {
-                    let ga = vm.roots.atoms.intern(&format!("\0@get:{key_name}"));
-                    put_prop_with_ic(vm, vm.root_at(saved), ga, getter, None)?;
-                }
-                if setter.is_object() {
-                    let sa = vm.roots.atoms.intern(&format!("\0@set:{key_name}"));
-                    put_prop_with_ic(vm, vm.root_at(saved), sa, setter, None)?;
-                }
-                // Mark property present with a sentinel empty/undefined slot if absent.
-                let _ = put_prop_with_ic(vm, vm.root_at(saved), atom, Value::UNDEFINED, None);
-            } else {
-                let val = get_prop_by_atom(vm, vm.root_at(saved + 1), a_val);
-                put_prop_with_ic(vm, vm.root_at(saved), atom, val, None)?;
-            }
-            let out = vm.root_at(saved);
-            vm.pop_roots(saved);
-            Ok(out)
+            crate::descriptor::builtin_define_property(vm, obj, key, desc)
         }
         BuiltinId::ObjectGetOwnPropDesc => {
             let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
             let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            if !obj.is_object() {
-                return Ok(Value::UNDEFINED);
-            }
-            let atom = prop_key_to_atom(vm, key);
-            let ptr = obj.as_ptr().unwrap();
-            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-            if hdr.kind() != Some(CellKind::Object) {
-                return Ok(Value::UNDEFINED);
-            }
-            let Some(slot) = vm.shapes.lookup(hdr.extra, atom) else {
-                return Ok(Value::UNDEFINED);
-            };
-            let val = read_own_slot(vm, ptr, slot.slot);
-            let saved = vm.push_root(val);
-            let op = vm.roots.intrinsics.object_proto;
-            let d = alloc_object_with_proto(vm, op, 4).map_err(|_| vm.make_range_error("Out of memory"))?;
-            let dr = vm.push_root(Value::from_object(d));
-            let a_val = vm.roots.atoms.intern("value");
-            let a_w = vm.roots.atoms.intern("writable");
-            let a_e = vm.roots.atoms.intern("enumerable");
-            let a_c = vm.roots.atoms.intern("configurable");
-            let w = (slot.attrs & crate::shape::PROP_WRITABLE) != 0;
-            let e = (slot.attrs & crate::shape::PROP_ENUMERABLE) != 0;
-            let c = (slot.attrs & crate::shape::PROP_CONFIGURABLE) != 0;
-            put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_val, vm.root_at(saved))
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_w, Value::from_bool(w))
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_e, Value::from_bool(e))
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_c, Value::from_bool(c))
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let out = vm.root_at(dr);
-            vm.pop_roots(saved);
-            Ok(out)
+            crate::descriptor::builtin_get_own_property_descriptor(vm, obj, key)
         }
         BuiltinId::ObjectGetOwnPropNames => {
             let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
+            let names = crate::descriptor::collect_own_property_names(vm, obj);
+            let arr = alloc_array(vm, names.len(), ElementsKind::PackedValues)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let saved = vm.push_root(Value::from_object(arr));
-            if obj.is_object() {
-                let ptr = obj.as_ptr().unwrap();
-                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-                if hdr.kind() == Some(CellKind::Object) {
-                    let props = vm.shapes.own_keys_in_order(hdr.extra);
-                    for (atom, _) in props {
-                        let name = vm.roots.atoms.get_str(atom).to_string();
-                        if is_hidden_prop_key(&name) {
-                            continue;
-                        }
-                        let sp = vm.alloc_str(&name).map_err(|_| vm.make_range_error("Out of memory"))?;
-                        array_push(vm, vm.root_at(saved).as_ptr().unwrap(), Value::from_string(sp))
-                            .map_err(|_| vm.make_range_error("Out of memory"))?;
-                    }
-                } else if hdr.kind() == Some(CellKind::Array) {
-                    let len = array_len(vm, ptr);
-                    for i in 0..len {
-                        let sp = vm.alloc_str(&i.to_string()).map_err(|_| vm.make_range_error("Out of memory"))?;
-                        array_push(vm, vm.root_at(saved).as_ptr().unwrap(), Value::from_string(sp))
-                            .map_err(|_| vm.make_range_error("Out of memory"))?;
-                    }
-                    let lp = vm.alloc_str("length").map_err(|_| vm.make_range_error("Out of memory"))?;
-                    array_push(vm, vm.root_at(saved).as_ptr().unwrap(), Value::from_string(lp))
-                        .map_err(|_| vm.make_range_error("Out of memory"))?;
-                }
+            for name in names {
+                let sp = vm
+                    .alloc_str(&name)
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                array_push(vm, vm.root_at(saved).as_ptr().unwrap(), Value::from_string(sp))
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
             }
             let out = vm.root_at(saved);
             vm.pop_roots(saved);
@@ -311,9 +227,38 @@ pub fn call_builtin_extra(
         BuiltinId::ObjectSeal => {
             let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
             if obj.is_object() {
-                freeze_object(vm, obj.as_ptr().unwrap());
+                crate::descriptor::seal_object(vm, obj.as_ptr().unwrap());
             }
             Ok(obj)
+        }
+        BuiltinId::ObjectIsSealed => {
+            let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
+            if obj.is_object() {
+                Ok(Value::from_bool(crate::descriptor::is_object_sealed(
+                    vm,
+                    obj.as_ptr().unwrap(),
+                )))
+            } else {
+                Ok(Value::TRUE)
+            }
+        }
+        BuiltinId::ObjectPreventExtensions => {
+            let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
+            if obj.is_object() {
+                crate::descriptor::prevent_extensions(vm, obj.as_ptr().unwrap());
+            }
+            Ok(obj)
+        }
+        BuiltinId::ObjectIsExtensible => {
+            let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
+            if obj.is_object() {
+                Ok(Value::from_bool(crate::descriptor::is_object_extensible(
+                    vm,
+                    obj.as_ptr().unwrap(),
+                )))
+            } else {
+                Ok(Value::FALSE)
+            }
         }
         BuiltinId::FunctionBind => {
             let this_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
@@ -472,7 +417,11 @@ pub fn call_builtin_extra(
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let out_root = vm.push_root(Value::from_object(out_arr));
             for i in 0..len {
-                let elem = array_get(vm, vm.root_at(saved).as_ptr().unwrap(), i);
+                let p = vm.root_at(saved).as_ptr().unwrap();
+                if !array_has(vm, p, i) {
+                    continue;
+                }
+                let elem = array_get(vm, p, i);
                 let mapped = vm.call_value(
                     vm.root_at(saved + 1),
                     vm.root_at(saved + 2),
@@ -589,15 +538,29 @@ pub fn call_builtin_extra(
             let (mut acc, mut idx) = if args.len() >= 2 {
                 (args[1], len as i64 - 1)
             } else {
-                if len == 0 {
-                    vm.pop_roots(saved);
-                    return Err(vm.make_type_error("Reduce of empty array with no initial value"));
+                let mut found = None;
+                for i in (0..len).rev() {
+                    if array_has(vm, ptr, i) {
+                        found = Some((array_get(vm, ptr, i), i as i64 - 1));
+                        break;
+                    }
                 }
-                (array_get(vm, ptr, len - 1), len as i64 - 2)
+                match found {
+                    Some(pair) => pair,
+                    None => {
+                        vm.pop_roots(saved);
+                        return Err(vm.make_type_error("Reduce of empty array with no initial value"));
+                    }
+                }
             };
             let acc_r = vm.push_root(acc);
             while idx >= 0 {
-                let elem = array_get(vm, vm.root_at(saved).as_ptr().unwrap(), idx as usize);
+                let p = vm.root_at(saved).as_ptr().unwrap();
+                if !array_has(vm, p, idx as usize) {
+                    idx -= 1;
+                    continue;
+                }
+                let elem = array_get(vm, p, idx as usize);
                 let cur_acc = vm.root_at(acc_r);
                 acc = vm.call_value(
                     vm.root_at(saved + 1),
@@ -620,6 +583,7 @@ pub fn call_builtin_extra(
         BuiltinId::ArrayEntries => {
             make_iterator_obj(vm, IterKind::ArrayEntries, this).map_err(|_| vm.make_range_error("Out of memory"))
         }
+        BuiltinId::ArrayCopyWithin => crate::array::builtin_array_copy_within(vm, this, args),
         // String extensions
         BuiltinId::StringLastIndexOf => {
             let s = vm.format_value(this);
@@ -829,12 +793,22 @@ pub fn call_builtin_extra(
             Ok(Value::from_string(p))
         }
         // Additional TypedArray constructors
-        BuiltinId::Int8ArrayCtor => alloc_ta_from_arg(vm, TypedArrayKind::Int8, args),
-        BuiltinId::Uint8ClampedArrayCtor => alloc_ta_from_arg(vm, TypedArrayKind::Uint8Clamped, args),
-        BuiltinId::Int16ArrayCtor => alloc_ta_from_arg(vm, TypedArrayKind::Int16, args),
-        BuiltinId::Uint16ArrayCtor => alloc_ta_from_arg(vm, TypedArrayKind::Uint16, args),
-        BuiltinId::Uint32ArrayCtor => alloc_ta_from_arg(vm, TypedArrayKind::Uint32, args),
-        BuiltinId::Float32ArrayCtor => alloc_ta_from_arg(vm, TypedArrayKind::Float32, args),
+        BuiltinId::Int8ArrayCtor => crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Int8, args),
+        BuiltinId::Uint8ClampedArrayCtor => {
+            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Uint8Clamped, args)
+        }
+        BuiltinId::Int16ArrayCtor => {
+            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Int16, args)
+        }
+        BuiltinId::Uint16ArrayCtor => {
+            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Uint16, args)
+        }
+        BuiltinId::Uint32ArrayCtor => {
+            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Uint32, args)
+        }
+        BuiltinId::Float32ArrayCtor => {
+            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Float32, args)
+        }
         BuiltinId::ArrayBufferIsView => {
             let v = args.first().copied().unwrap_or(Value::UNDEFINED);
             let is_view = v.is_object()
@@ -871,34 +845,6 @@ pub fn call_builtin_extra(
     }
 }
 
-pub(crate) fn alloc_ta_from_arg(vm: &mut Vm, kind: TypedArrayKind, args: &[Value]) -> Result<Value, Value> {
-    let first = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let len = if first.is_number() {
-        (value_to_number(vm, first) as i64).max(0) as usize
-    } else if first.is_object() {
-        let ptr = first.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if hdr.kind() == Some(CellKind::Array) {
-            let n = array_len(vm, ptr);
-            let saved = vm.push_root(first);
-            let ta = alloc_typed_array(vm, kind, n).map_err(|_| vm.make_range_error("Out of memory"))?;
-            let tr = vm.push_root(Value::from_object(ta));
-            for i in 0..n {
-                let elem = array_get(vm, vm.root_at(saved).as_ptr().unwrap(), i);
-                crate::object::typed_array_set(vm, vm.root_at(tr).as_ptr().unwrap(), i, elem);
-            }
-            let out = vm.root_at(tr);
-            vm.pop_roots(saved);
-            return Ok(out);
-        }
-        0
-    } else {
-        0
-    };
-    let ta = alloc_typed_array(vm, kind, len).map_err(|_| vm.make_range_error("Out of memory"))?;
-    Ok(Value::from_object(ta))
-}
-
 fn flatten_into(vm: &mut Vm, val: Value, out_root: usize, depth: i32) -> Result<(), Value> {
     if depth > 0 && val.is_object() {
         let ptr = val.as_ptr().unwrap();
@@ -907,7 +853,11 @@ fn flatten_into(vm: &mut Vm, val: Value, out_root: usize, depth: i32) -> Result<
             let saved = vm.push_root(val);
             let len = array_len(vm, ptr);
             for i in 0..len {
-                let elem = array_get(vm, vm.root_at(saved).as_ptr().unwrap(), i);
+                let p = vm.root_at(saved).as_ptr().unwrap();
+                if !array_has(vm, p, i) {
+                    continue;
+                }
+                let elem = array_get(vm, p, i);
                 flatten_into(vm, elem, out_root, depth - 1)?;
             }
             vm.pop_roots(saved);

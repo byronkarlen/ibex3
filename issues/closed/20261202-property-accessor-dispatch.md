@@ -1,6 +1,7 @@
 # Ordinary property loads skip getters on objects and class instances
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Implemented PROP_ACCESSOR pair-cell storage and getter/setter dispatch with receiver propagation across own/inherited lookups without PIC data caching, enabling ES module live bindings.
 **Systems:** VM, Object descriptors, Conformance
 **Severity:** P1
 **Author:** Codex

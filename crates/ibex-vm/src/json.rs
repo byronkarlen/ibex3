@@ -9,7 +9,7 @@
 
 use crate::object::{
     alloc_array, alloc_object_with_proto, array_push, object_inline_slots_mut,
-    put_own_prop_unchecked, read_own_slot,
+    put_own_prop_unchecked,
 };
 use crate::shape::{PROP_DEFAULT, PROP_ENUMERABLE};
 use crate::string::{heap_string_to_rust, js_f64_to_string, string_parts};
@@ -527,7 +527,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-type ShapeKeyCache = Vec<Option<Vec<(Vec<u8>, u16)>>>;
+type ShapeKeyCache = Vec<Option<Vec<(Vec<u8>, u16, u8)>>>;
 
 pub fn json_stringify(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     let mut buf = Vec::with_capacity(65_536);
@@ -673,7 +673,10 @@ fn stringify_val(
                     cache.resize_with(sid + 1, || None);
                 }
                 if cache[sid].is_none() {
-                    let keys = vm.shapes.own_keys_in_order(shape_id);
+                    let keys = crate::descriptor::order_own_prop_keys(
+                        &vm.roots.atoms,
+                        vm.shapes.own_keys_in_order(shape_id),
+                    );
                     let mut entry = Vec::with_capacity(keys.len());
                     for (atom, desc) in keys {
                         if (desc.attrs & PROP_ENUMERABLE) == 0
@@ -684,15 +687,26 @@ fn stringify_val(
                         let mut prefix = Vec::with_capacity(16);
                         write_escaped_ascii(&mut prefix, vm.roots.atoms.get_str(atom).as_bytes());
                         prefix.push(b':');
-                        entry.push((prefix, desc.slot));
+                        entry.push((prefix, desc.slot, desc.attrs));
                     }
                     cache[sid] = Some(entry);
                 }
                 let n = cache[sid].as_ref().unwrap().len();
                 let mut first = true;
+                let obj_root = vm.push_root(val);
                 for idx in 0..n {
-                    let slot = cache[sid].as_ref().unwrap()[idx].1;
-                    let v = read_own_slot(vm, ptr, slot);
+                    let (slot, attrs) = {
+                        let e = &cache[sid].as_ref().unwrap()[idx];
+                        (e.1, e.2)
+                    };
+                    let cur_v = vm.root_at(obj_root);
+                    let cur_p = cur_v.as_ptr().unwrap();
+                    let v = crate::descriptor::read_own_prop_value(
+                        vm,
+                        cur_v,
+                        cur_p,
+                        crate::shape::PropDesc { slot, attrs },
+                    )?;
                     if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
                         continue;
                     }
@@ -709,6 +723,7 @@ fn stringify_val(
                     out.extend_from_slice(&cache[sid].as_ref().unwrap()[idx].0);
                     stringify_val(vm, v, out, cache, visiting)?;
                 }
+                vm.pop_roots(obj_root);
                 visiting.pop();
                 out.push(b'}');
                 return Ok(true);

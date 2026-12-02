@@ -102,7 +102,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("getOwnPropertySymbols", BuiltinId::ObjectGetOwnPropSymbols),
         ("fromEntries", BuiltinId::ObjectFromEntries),
         ("seal", BuiltinId::ObjectSeal),
-        ("isSealed", BuiltinId::ObjectIsFrozen),
+        ("isSealed", BuiltinId::ObjectIsSealed),
+        ("preventExtensions", BuiltinId::ObjectPreventExtensions),
+        ("isExtensible", BuiltinId::ObjectIsExtensible),
     ] {
         def_method(vm, vm.roots.intrinsics.object_ctor, n, id)?;
     }
@@ -150,6 +152,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("values", BuiltinId::ArrayValues),
         ("keys", BuiltinId::ArrayKeys),
         ("entries", BuiltinId::ArrayEntries),
+        ("copyWithin", BuiltinId::ArrayCopyWithin),
     ] {
         def_method(vm, vm.roots.intrinsics.array_proto, n, id)?;
     }

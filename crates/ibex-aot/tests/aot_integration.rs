@@ -18,8 +18,11 @@ fn ensure_aot_rt_lib() -> PathBuf {
     static RT_LIB: OnceLock<PathBuf> = OnceLock::new();
     RT_LIB
         .get_or_init(|| {
-            if let Some(p) = ibex_aot::find_aot_rt_lib() {
-                return p;
+            if let Ok(p) = std::env::var("IBEX_AOT_RT_LIB") {
+                let pb = PathBuf::from(p);
+                if pb.is_file() {
+                    return pb;
+                }
             }
             let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let root = manifest_dir.parent().unwrap().parent().unwrap();
