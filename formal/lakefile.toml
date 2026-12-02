@@ -1,5 +1,9 @@
 name = "ibex-formal"
-defaultTargets = ["IbexFormal"]
+defaultTargets = ["IbexFormal", "ibex-isa-oracle"]
 
 [[lean_lib]]
 name = "IbexFormal"
+
+[[lean_exe]]
+name = "ibex-isa-oracle"
+root = "CoreIsaMain"

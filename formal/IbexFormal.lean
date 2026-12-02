@@ -11,6 +11,7 @@ import IbexFormal.Verifier
 import IbexFormal.Gc
 import IbexFormal.CapSec
 import IbexFormal.ShapePic
+import IbexFormal.CoreIsa
 
 namespace IbexFormal
 
