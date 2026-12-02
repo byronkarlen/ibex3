@@ -515,6 +515,27 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64,
         let ptr = obj.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
+            Some(CellKind::Object) if key.is_string() => {
+                let sh = hdr.extra;
+                let key_ptr = key.as_ptr().unwrap();
+                let epoch_before = vm.shapes.proto_epoch;
+                let atom = crate::collections::prop_key_to_atom(vm, key);
+                let mut tmp = Pic4::default();
+                let res = get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
+                if vm.shapes.proto_epoch == epoch_before {
+                    let e = tmp.entries[0];
+                    if e.shape_id == sh && (e.kind_epoch & 0xff) == crate::abi::PIC_OWN_INLINE {
+                        let h = ((sh.wrapping_mul(2654435761)) ^ (key_ptr.0.wrapping_mul(40503))) & 63;
+                        vm.by_val_get[h as usize] = crate::abi::ByValEntry {
+                            shape_id: sh,
+                            key_str: key_ptr.0,
+                            slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | (e.slot & 0x00ff_ffff),
+                            new_shape_id: 0,
+                        };
+                    }
+                }
+                return res.raw();
+            }
             Some(CellKind::Array) => {
                 if let Some(idx) = value_to_array_index(vm, key) {
                     return array_get(vm, ptr, idx).raw();
@@ -547,6 +568,40 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
         let ptr = obj.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
+            Some(CellKind::Object) if key.is_string() => {
+                let sh = hdr.extra;
+                let key_ptr = key.as_ptr().unwrap();
+                let epoch_before = vm.shapes.proto_epoch;
+                let atom = crate::collections::prop_key_to_atom(vm, key);
+                let mut tmp = Pic4::default();
+                return match put_prop_with_ic(vm, obj, atom, val, Some(&mut tmp)) {
+                    Ok(()) => {
+                        if vm.shapes.proto_epoch == epoch_before {
+                            let e = tmp.entries[0];
+                            let kind = e.kind_epoch & 0xff;
+                            if e.shape_id == sh
+                                && (kind == crate::abi::PIC_OWN_INLINE
+                                    || kind == crate::abi::PIC_ADD_INLINE)
+                            {
+                                let h = ((sh.wrapping_mul(2654435761))
+                                    ^ (key_ptr.0.wrapping_mul(40503)))
+                                    & 63;
+                                vm.by_val_put[h as usize] = crate::abi::ByValEntry {
+                                    shape_id: sh,
+                                    key_str: key_ptr.0,
+                                    slot_kind: (kind << 24) | (e.slot & 0x00ff_ffff),
+                                    new_shape_id: e.aux_u32,
+                                };
+                            }
+                        }
+                        0
+                    }
+                    Err(exc) => {
+                        set_throw(vm, exc);
+                        1
+                    }
+                };
+            }
             Some(CellKind::Array) => {
                 if let Some(idx) = value_to_array_index(vm, key) {
                     if array_set(vm, ptr, idx, val).is_err() {

@@ -157,8 +157,8 @@ pub fn alloc_ascii_string(
     bytes: &[u8],
     roots: &mut dyn RootVisitor,
 ) -> Result<HeapPtr32, OutOfMemory> {
-    let hash = fnv1a_bytes(bytes);
     let len = bytes.len();
+    let hash = if len <= 128 { fnv1a_bytes(bytes) } else { 0 };
     if len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
         let sz = string_inline_size(len);
         let ptr = heap.alloc_gc(sz, roots)?;
@@ -204,18 +204,15 @@ pub fn alloc_rust_string(
     alloc_utf16_string(heap, &units, roots)
 }
 
-/// Allocate a 2-byte UTF-16 string on the heap.
-pub fn alloc_utf16_string(
+/// Allocate a 2-byte UTF-16 string on the heap from owned little-endian UTF-16 bytes.
+pub fn alloc_utf16_raw_bytes(
     heap: &mut Heap,
-    units: &[u16],
+    raw_bytes: Vec<u8>,
     roots: &mut dyn RootVisitor,
 ) -> Result<HeapPtr32, OutOfMemory> {
-    let mut raw_bytes = Vec::with_capacity(units.len() * 2);
-    for &u in units {
-        raw_bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    let hash = fnv1a_bytes(&raw_bytes);
     let byte_len = raw_bytes.len();
+    let unit_len = byte_len / 2;
+    let hash = if byte_len <= 256 { fnv1a_bytes(&raw_bytes) } else { 0 };
     if byte_len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
         let sz = string_inline_size(byte_len);
         let ptr = heap.alloc_gc(sz, roots)?;
@@ -226,7 +223,7 @@ pub fn alloc_utf16_string(
                 CellKind::StringInline,
                 FLAG_TWO_BYTE,
                 0,
-                units.len() as u32,
+                unit_len as u32,
             );
             (*cell).hash = hash;
             (*cell).byte_len = byte_len as u32;
@@ -246,7 +243,7 @@ pub fn alloc_utf16_string(
                 CellKind::StringExternal,
                 FLAG_TWO_BYTE | FLAG_EXTERNAL,
                 0,
-                units.len() as u32,
+                unit_len as u32,
             );
             (*cell).hash = hash;
             (*cell).ext_id = ext_id;
@@ -256,6 +253,19 @@ pub fn alloc_utf16_string(
         }
         Ok(ptr)
     }
+}
+
+/// Allocate a 2-byte UTF-16 string on the heap.
+pub fn alloc_utf16_string(
+    heap: &mut Heap,
+    units: &[u16],
+    roots: &mut dyn RootVisitor,
+) -> Result<HeapPtr32, OutOfMemory> {
+    let mut raw_bytes = Vec::with_capacity(units.len() * 2);
+    for &u in units {
+        raw_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    alloc_utf16_raw_bytes(heap, raw_bytes, roots)
 }
 
 /// Format an `f64` following JS `Number.prototype.toString(10)` rules.

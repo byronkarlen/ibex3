@@ -1380,6 +1380,14 @@ pub fn prop_key_to_atom(vm: &mut Vm, key: Value) -> u32 {
     if let Some(sym) = key.as_symbol() {
         return vm.roots.atoms.intern(&symbol_to_prop_key(sym));
     }
+    if key.is_string() {
+        let (raw, is_two_byte, _, _) =
+            unsafe { crate::string::string_parts(vm.heap.cage_base(), key.as_ptr().unwrap()) };
+        if !is_two_byte && crate::string::is_all_ascii(raw) {
+            let s = unsafe { core::str::from_utf8_unchecked(raw) };
+            return vm.roots.atoms.intern(s);
+        }
+    }
     let s = vm.format_value(key);
     vm.roots.atoms.intern(&s)
 }

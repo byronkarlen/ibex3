@@ -90,6 +90,13 @@ typedef struct __attribute__((aligned(64))) {
 } Pic4;
 
 typedef struct {
+    uint32_t shape_id;
+    uint32_t key_str;
+    uint32_t slot_kind;
+    uint32_t new_shape_id;
+} ByValEntry;
+
+typedef struct {
     const uint8_t *code;
     Pic4 *ics;
     const double *consts;
@@ -159,10 +166,16 @@ typedef struct {
     uint32_t fuel_budget_left;
     uint64_t *paused_regs;
     Pic4 *paused_ics;
+    const uint32_t *mod_strings;
+    uint32_t num_mod_strings;
+    uint32_t pad1;
+    ByValEntry *by_val_get;
+    ByValEntry *by_val_put;
 } VmState;
 
 _Static_assert(sizeof(PicEntry) == 16, "PicEntry size mismatch");
 _Static_assert(sizeof(Pic4) == 64, "Pic4 size mismatch");
+_Static_assert(sizeof(ByValEntry) == 16, "ByValEntry size mismatch");
 _Static_assert(sizeof(FuncExecMeta) == 32, "FuncExecMeta size mismatch");
 _Static_assert(sizeof(ObjTmplEntry) == 24, "ObjTmplEntry size mismatch");
 _Static_assert(sizeof(CallFrame) == 56, "CallFrame size mismatch");
@@ -266,7 +279,7 @@ IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
     }
 }
 
-IBEX_ALWAYS_INLINE uint32_t pack_sv(VmState *vm, uint8_t **cage_io, uint64_t v) {
+IBEX_ALWAYS_INLINE uint32_t pack_sv(VmState *vm, CallFrame *fp, uint8_t **cage_io, uint64_t v) {
     if (v < FIRST_TAG_BITS) {
         double d = u64_to_f64(v);
         int32_t i = (int32_t)d;
@@ -278,13 +291,12 @@ IBEX_ALWAYS_INLINE uint32_t pack_sv(VmState *vm, uint8_t **cage_io, uint64_t v) 
             uint32_t off = vm->nursery_ptr;
             vm->nursery_ptr = off + 16u;
             uint8_t *p = (*cage_io) + off;
-            uint32_t hdr_meta = CELL_BOXED_DOUBLE;
-            uint32_t hdr_extra = 0;
-            memcpy(p, &hdr_meta, 4);
-            memcpy(p + 4, &hdr_extra, 4);
+            uint64_t hdr64 = (uint64_t)CELL_BOXED_DOUBLE;
+            memcpy(p, &hdr64, 8);
             memcpy(p + 8, &v, 8);
             return off | STAG_BOXED_DOUBLE;
         }
+        vm->fp = fp;
         uint32_t sv = ibex_slow_box_double(vm, d);
         *cage_io = vm->cage_base;
         return sv;

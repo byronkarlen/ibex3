@@ -42,6 +42,18 @@ pub struct Pic4 {
     pub entries: [PicEntry; 4],
 }
 
+/// Direct-mapped dynamic `obj[str_key]` cache entry (16 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ByValEntry {
+    pub shape_id: u32,
+    pub key_str: u32,
+    /// Low 24 bits = inline slot index; upper 8 bits = `PIC_OWN_INLINE` (1) or `PIC_ADD_INLINE` (5).
+    pub slot_kind: u32,
+    /// For `PIC_ADD_INLINE`: target `shape_id`.
+    pub new_shape_id: u32,
+}
+
 /// Compact runtime descriptor for one compiled `.ibc` function (32 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -203,11 +215,19 @@ pub struct VmState {
     pub fuel_budget_left: u32,
     pub paused_regs: *mut u64,
     pub paused_ics: *mut Pic4,
+    /// Cached materialized module string pointers (`HeapPtr32::NULL` if not yet allocated).
+    pub mod_strings: *const HeapPtr32,
+    pub num_mod_strings: u32,
+    pub pad1: u32,
+    /// 64-entry direct-mapped dynamic `obj[str_key]` caches (cleared on GC / proto_epoch bump).
+    pub by_val_get: *mut ByValEntry,
+    pub by_val_put: *mut ByValEntry,
 }
 
 const _: () = {
     assert!(core::mem::size_of::<PicEntry>() == 16);
     assert!(core::mem::size_of::<Pic4>() == 64);
+    assert!(core::mem::size_of::<ByValEntry>() == 16);
     assert!(core::mem::size_of::<FuncExecMeta>() == 32);
     assert!(core::mem::size_of::<ObjTmplEntry>() == 24);
     assert!(core::mem::size_of::<CallFrame>() == 56);
