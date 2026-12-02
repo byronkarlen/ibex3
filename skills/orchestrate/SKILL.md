@@ -31,8 +31,9 @@ Use the latest frontier models (**Neon**, **Fable**, **Opus**, **Astra**, **Sol*
 | Code review (two blind families) | Primary review from **Astra** (`gpt-6.2-astra max`) or **Fable** (`claude-fable-5-2 xhigh`) / **Neon**, paired blindly with **Grok** (`grok-4.7 xhigh`) or **Sol** (`gpt-6.1-sol xhigh`) as a second review |
 | Hard directional decisions, RFC/LLP refinement | **the panel** — see the `panel` skill; it replaces super-refine |
 | Utility tasks & quick second opinions | **Sol** (`gpt-6.1-sol`) and **Grok** (`grok-4.7`) |
+| Large-scale / high-volume batch work | **Muse Spark Contributor** (`muse-spark-contributor`) — extremely cheap for high-volume or large-scale runs |
 
-Skip **Muse Wonder Full** in the default rotation right now — it is not useful for general coding, planning, or reviews unless a very narrow case calls for it.
+Skip **Muse Wonder Full** in the default rotation right now — reserve it for very important decisions where you want a very wide panel of opinions.
 
 Reviews are **mutually blind**: two families, neither shown the other's findings, both on
 the same revision. Agreement across families is signal; a finding only one family raises

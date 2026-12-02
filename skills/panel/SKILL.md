@@ -19,7 +19,7 @@ Use the latest frontier models across four distinct families:
 | Astra, max | Strong for reviews & well-defined code (`gpt-6.1-sol` for utility/second review) | `codex exec -m gpt-6.2-astra -c model_reasoning_effort="max" "<prompt>"` |
 | Grok 4.7, xhigh | Utility & independent second review | `grok -p "<prompt>" -m grok-4.7 --effort xhigh` |
 
-**Muse Wonder Full** (`muse-wonder-full`) is omitted from the default panel right now — it is not useful enough in general review rotation unless a very specific niche case calls for it.
+**Muse Wonder Full** (`muse-wonder-full`) is omitted from the default panel right now — only add it as an extra seat for very important decisions where you want a very extensive, wide panel of opinions. (**Muse Spark Contributor** is extremely cheap and useful for large-scale/high-volume work, though not a panel seat.)
 
 If one seat fails to start or is unavailable, run with the remaining three and state which seat was down — do not stall a decision waiting on one CLI. If two or more are down, stop and ask whether to proceed short.
 
