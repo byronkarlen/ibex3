@@ -5,7 +5,7 @@
 
 use crate::json::{json_parse, json_stringify};
 use crate::object::{
-    alloc_array, alloc_array_buffer, alloc_native_fn, alloc_object_with_proto, alloc_typed_array,
+    alloc_array, alloc_array_buffer, alloc_native_fn, alloc_object_with_proto,
     array_get, array_len, array_pop, array_push, array_set, array_set_length, freeze_object,
     get_prop_by_atom, is_object_frozen, prototype_of, read_own_slot, to_int32, value_to_number,
 };
@@ -1039,9 +1039,7 @@ pub fn call_builtin(
                 BuiltinId::Float64ArrayCtor => TypedArrayKind::Float64,
                 _ => TypedArrayKind::Uint8,
             };
-            let len = to_int32(value_to_number(vm, arg0)).max(0) as usize;
-            let ta = alloc_typed_array(vm, kind, len).map_err(|_| vm.make_range_error("oom"))?;
-            Ok(Value::from_object(ta))
+            crate::builtins_extra::alloc_ta_from_arg(vm, kind, args)
         }
         BuiltinId::TypedArrayFill => {
             if this_val.is_object() {

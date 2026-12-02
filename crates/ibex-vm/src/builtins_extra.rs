@@ -871,7 +871,7 @@ pub fn call_builtin_extra(
     }
 }
 
-fn alloc_ta_from_arg(vm: &mut Vm, kind: TypedArrayKind, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn alloc_ta_from_arg(vm: &mut Vm, kind: TypedArrayKind, args: &[Value]) -> Result<Value, Value> {
     let first = args.first().copied().unwrap_or(Value::UNDEFINED);
     let len = if first.is_number() {
         (value_to_number(vm, first) as i64).max(0) as usize

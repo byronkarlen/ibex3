@@ -427,7 +427,8 @@ int32_t ibex_dispatch_enter(
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) r = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
         else if (a == b) r = 1u;
-        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = ibex_slow_strict_eq(vm, a, b);
+        else if ((((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING))
+              || (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT))) r = ibex_slow_strict_eq(vm, a, b);
         else r = 0u;
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + 4);
@@ -437,7 +438,8 @@ int32_t ibex_dispatch_enter(
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) r = (uint32_t)(u64_to_f64(a) != u64_to_f64(b));
         else if (a == b) r = 0u;
-        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = ibex_slow_strict_eq(vm, a, b) ^ 1u;
+        else if ((((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING))
+              || (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT))) r = ibex_slow_strict_eq(vm, a, b) ^ 1u;
         else r = 1u;
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + 4);
@@ -551,7 +553,8 @@ int32_t ibex_dispatch_enter(
         uint32_t eq;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) eq = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
         else if (a == b) eq = 1u;
-        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) eq = ibex_slow_strict_eq(vm, a, b);
+        else if ((((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING))
+              || (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT))) eq = ibex_slow_strict_eq(vm, a, b);
         else eq = 0u;
         if (eq) {
             int16_t rel = rd_i16(ip + 3);
@@ -568,7 +571,8 @@ int32_t ibex_dispatch_enter(
         uint32_t eq;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) eq = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
         else if (a == b) eq = 1u;
-        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) eq = ibex_slow_strict_eq(vm, a, b);
+        else if ((((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING))
+              || (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT))) eq = ibex_slow_strict_eq(vm, a, b);
         else eq = 0u;
         if (!eq) {
             int16_t rel = rd_i16(ip + 3);
@@ -856,12 +860,21 @@ int32_t ibex_dispatch_enter(
                         regs[dst] = (sv == SV_EMPTY) ? ETAG_UNDEFINED : unpack_sv(cage, sv);
                         NEXT_AT(ip + 4);
                     }
-                } else if (kind == CELL_TYPED_ARRAY && idx < len && (meta >> 16) == 0u) {
+                } else if (kind == CELL_TYPED_ARRAY && idx < len) {
+                    uint16_t tk = (uint16_t)(meta >> 16);
                     uint8_t *dp; memcpy(&dp, obj + 24, 8);
-                    double dv = (double)dp[idx];
-                    uint64_t u; memcpy(&u, &dv, 8);
-                    regs[dst] = u;
-                    NEXT_AT(ip + 4);
+                    if (tk == 0u) {
+                        regs[dst] = f64_to_u64((double)dp[idx]);
+                        NEXT_AT(ip + 4);
+                    } else if (tk == 5u) {
+                        int32_t iv; memcpy(&iv, dp + (size_t)idx * 4u, 4);
+                        regs[dst] = f64_to_u64((double)iv);
+                        NEXT_AT(ip + 4);
+                    } else if (tk == 8u) {
+                        double dv; memcpy(&dv, dp + (size_t)idx * 8u, 8);
+                        regs[dst] = f64_to_u64(dv);
+                        NEXT_AT(ip + 4);
+                    }
                 }
             }
         }

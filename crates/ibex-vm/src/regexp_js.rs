@@ -732,14 +732,38 @@ pub fn string_replace_regexp(
         return Ok(orig);
     }
 
-    let full_str = unsafe { heap_string_to_rust(vm.heap.cage_base(), vm.root_at(saved).as_ptr().unwrap()) };
-    let u2b = build_unit_to_byte(&full_str);
     let repl_is_fn = is_callable(vm, vm.root_at(saved + 2));
     let repl_str = if repl_is_fn {
         String::new()
     } else {
         vm.format_value(vm.root_at(saved + 2))
     };
+
+    // Zero-copy Latin-1 fast path (no UTF-8 conversion, no unit_to_byte vector, no per-match String!)
+    let (is_two_byte, raw_bytes_copy) = {
+        let s_live = vm.root_at(saved).as_ptr().unwrap();
+        let (r, tb, _, _) = unsafe { string_parts(vm.heap.cage_base(), s_live) };
+        (tb, if !tb && !repl_is_fn && repl_str.is_ascii() { r.to_vec() } else { Vec::new() })
+    };
+    if !is_two_byte && !repl_is_fn && repl_str.is_ascii() {
+        let mut out = Vec::with_capacity(raw_bytes_copy.len() + 64);
+        let rbytes = repl_str.as_bytes();
+        let mut last_end = 0usize;
+        for m in &matches {
+            out.extend_from_slice(&raw_bytes_copy[last_end..m.start]);
+            expand_replacement_bytes(rbytes, &raw_bytes_copy, &compiled, m, &mut out);
+            last_end = m.end;
+        }
+        out.extend_from_slice(&raw_bytes_copy[last_end..]);
+        let p = vm
+            .alloc_ascii_fast(&out)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        vm.pop_roots(saved);
+        return Ok(Value::from_string(p));
+    }
+
+    let full_str = unsafe { heap_string_to_rust(vm.heap.cage_base(), vm.root_at(saved).as_ptr().unwrap()) };
+    let u2b = build_unit_to_byte(&full_str);
 
     let mut out = String::with_capacity(full_str.len() + 32);
     let mut last_end = 0usize;
@@ -769,6 +793,88 @@ pub fn string_replace_regexp(
     let p = vm.alloc_str(&out).map_err(|_| vm.make_range_error("Out of memory"))?;
     vm.pop_roots(saved);
     Ok(Value::from_string(p))
+}
+
+fn expand_replacement_bytes(
+    template: &[u8],
+    full: &[u8],
+    compiled: &CompiledRegExp,
+    m: &RegExpMatch,
+    out: &mut Vec<u8>,
+) {
+    let mut i = 0;
+    while i < template.len() {
+        if template[i] != b'$' || i + 1 >= template.len() {
+            let start = i;
+            i += 1;
+            while i < template.len() && template[i] != b'$' {
+                i += 1;
+            }
+            out.extend_from_slice(&template[start..i]);
+            continue;
+        }
+        match template[i + 1] {
+            b'$' => {
+                out.push(b'$');
+                i += 2;
+            }
+            b'&' => {
+                out.extend_from_slice(&full[m.start..m.end]);
+                i += 2;
+            }
+            b'`' => {
+                out.extend_from_slice(&full[..m.start]);
+                i += 2;
+            }
+            b'\'' => {
+                out.extend_from_slice(&full[m.end..]);
+                i += 2;
+            }
+            b'<' => {
+                if let Some(rel) = template[i + 2..].iter().position(|&b| b == b'>') {
+                    if let Ok(gname) = core::str::from_utf8(&template[i + 2..i + 2 + rel])
+                        && let Some(&(_, gidx)) = compiled.named_groups.iter().find(|(n, _)| n == gname)
+                        && let Some((s, e)) = m.captures.get(gidx).copied().flatten()
+                    {
+                        out.extend_from_slice(&full[s..e]);
+                    }
+                    i += 2 + rel + 1;
+                } else {
+                    out.push(b'$');
+                    i += 1;
+                }
+            }
+            b'0'..=b'9' => {
+                let d1 = (template[i + 1] - b'0') as usize;
+                let (idx, adv) = if i + 2 < template.len() && template[i + 2].is_ascii_digit() {
+                    let d2 = d1 * 10 + (template[i + 2] - b'0') as usize;
+                    if d2 >= 1 && d2 < m.captures.len() {
+                        (d2, 3)
+                    } else if d1 >= 1 && d1 < m.captures.len() {
+                        (d1, 2)
+                    } else {
+                        (0, 2)
+                    }
+                } else if d1 >= 1 && d1 < m.captures.len() {
+                    (d1, 2)
+                } else {
+                    (0, 2)
+                };
+                if idx > 0 {
+                    if let Some((s, e)) = m.captures[idx] {
+                        out.extend_from_slice(&full[s..e]);
+                    }
+                } else {
+                    out.extend_from_slice(&template[i..i + adv]);
+                }
+                i += adv;
+            }
+            _ => {
+                out.push(b'$');
+                i += 1;
+            }
+        }
+    }
 }
 
 /// `String.prototype.split(regexp, limit)`

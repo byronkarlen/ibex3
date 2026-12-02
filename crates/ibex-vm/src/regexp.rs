@@ -221,6 +221,12 @@ enum Op {
     CheckProgress(u16),
     /// Lookahead/lookbehind sub-program `(sub_idx, positive, behind)`.
     Lookaround(u16, bool, bool),
+    /// Fast greedy single-atom repeats (forward only): tight loop + single lazy range BT entry!
+    GreedyClass(u16, usize),
+    GreedyDot(usize),
+    GreedyDigit(bool, usize),
+    GreedyWord(bool, usize),
+    GreedySpace(bool, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +240,7 @@ pub struct CompiledRegExp {
     sub_progs: Vec<SubProg>,
     num_progress_slots: usize,
     anchored_start: bool,
+    multiline_anchored_start: bool,
     literal_prefix: Vec<u8>, // case-sensitive ASCII prefix for fast scanning
 }
 
@@ -463,6 +470,34 @@ impl Compiler {
                 max,
                 greedy,
             } => {
+                // Fast greedy single-atom unbounded repeat (`+` or `*`) in forward direction!
+                if !reverse && *greedy && max.is_none() {
+                    match inner.as_ref() {
+                        Ast::Class(cc) => {
+                            let id = self.classes.len() as u16;
+                            self.classes.push(cc.clone());
+                            ops.push(Op::GreedyClass(id, *min));
+                            return;
+                        }
+                        Ast::Dot => {
+                            ops.push(Op::GreedyDot(*min));
+                            return;
+                        }
+                        Ast::Digit(neg) => {
+                            ops.push(Op::GreedyDigit(*neg, *min));
+                            return;
+                        }
+                        Ast::Word(neg) => {
+                            ops.push(Op::GreedyWord(*neg, *min));
+                            return;
+                        }
+                        Ast::Space(neg) => {
+                            ops.push(Op::GreedySpace(*neg, *min));
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let cap_range = capture_range(inner);
                 // Bounded fixed minimum repetitions (unroll up to 16; beyond that use compact loop).
                 let unroll_min = (*min).min(64);
@@ -570,6 +605,7 @@ fn extract_literal_prefix(ast: &Ast, icase: bool, out: &mut Vec<u8>) {
             for it in items {
                 let before = out.len();
                 match it {
+                    Ast::AnchorStart if out.is_empty() => continue,
                     Ast::Lit(u) if *u < 128 => out.push(*u as u8),
                     Ast::Group { inner, .. } => {
                         extract_literal_prefix(inner, icase, out);
@@ -607,7 +643,10 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
     if parser.pos != parser.units.len() {
         return Err("Unmatched ')' in RegExp".into());
     }
-    let anchored_start = is_anchored_start(&ast, (flags & FLAG_M) != 0);
+    let has_start_anchor = is_anchored_start(&ast, false);
+    let multiline = (flags & FLAG_M) != 0;
+    let anchored_start = has_start_anchor && !multiline;
+    let multiline_anchored_start = has_start_anchor && multiline;
     let mut literal_prefix = Vec::new();
     extract_literal_prefix(&ast, (flags & FLAG_I) != 0, &mut literal_prefix);
 
@@ -634,19 +673,59 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         sub_progs: compiler.sub_progs,
         num_progress_slots: compiler.num_progress_slots,
         anchored_start,
+        multiline_anchored_start,
         literal_prefix,
     })
 }
 
 // =============================================================================
-// Backtracking NFA Virtual Machine (heap-allocated stack, fuel-bounded)
+// Backtracking NFA Virtual Machine (flat-slab zero-alloc stack, fuel-bounded)
 // =============================================================================
 
-struct BtState {
-    pc: usize,
-    sp: usize,
+#[derive(Copy, Clone)]
+enum BtEntry {
+    Branch {
+        pc: usize,
+        sp: usize,
+        caps_off: usize,
+        prog_off: usize,
+    },
+    Range {
+        pc: usize,
+        sp_cur: usize,
+        sp_min: usize,
+        caps_off: usize,
+        prog_off: usize,
+    },
+}
+
+struct ExecScratch {
     caps: Vec<usize>,
     prog: Vec<usize>,
+    bt: Vec<BtEntry>,
+    bt_caps: Vec<usize>,
+    bt_prog: Vec<usize>,
+}
+
+impl ExecScratch {
+    fn new(num_cap_slots: usize, num_prog_slots: usize) -> Self {
+        Self {
+            caps: vec![UNSET; num_cap_slots],
+            prog: vec![UNSET; num_prog_slots],
+            bt: Vec::with_capacity(32),
+            bt_caps: Vec::with_capacity(num_cap_slots * 8),
+            bt_prog: Vec::with_capacity(num_prog_slots * 8),
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.caps.fill(UNSET);
+        self.prog.fill(UNSET);
+        self.bt.clear();
+        self.bt_caps.clear();
+        self.bt_prog.clear();
+    }
 }
 
 const UNSET: usize = usize::MAX;
@@ -674,7 +753,43 @@ impl CompiledRegExp {
         };
 
         let mut steps_left = MAX_BACKTRACK_STEPS;
+        let mut scratch = ExecScratch::new(self.num_captures * 2, self.num_progress_slots);
         let mut pos = start_index;
+
+        // Fast multiline `^` line-start scanner on Latin-1 inputs!
+        if !sticky
+            && self.multiline_anchored_start
+            && let RegExpInput::Latin1(bytes) = input
+        {
+            let plen = self.literal_prefix.len();
+            // Advance to next line start if pos > 0 and previous char isn't a line terminator.
+            if pos > 0 && bytes[pos - 1] != b'\n' && bytes[pos - 1] != b'\r' {
+                if let Some(rel) = bytes[pos..].iter().position(|&b| b == b'\n' || b == b'\r') {
+                    pos += rel + 1;
+                } else {
+                    return Ok(None);
+                }
+            }
+            while pos <= len {
+                let prefix_ok = plen == 0
+                    || (pos + plen <= len && bytes[pos..pos + plen] == self.literal_prefix[..]);
+                if prefix_ok
+                    && let Some(m) =
+                        self.run_program_with(&self.ops, input, pos, false, &mut scratch, &mut steps_left)?
+                {
+                    return Ok(Some(m));
+                }
+                if pos >= len {
+                    break;
+                }
+                if let Some(rel) = bytes[pos..].iter().position(|&b| b == b'\n' || b == b'\r') {
+                    pos += rel + 1;
+                } else {
+                    break;
+                }
+            }
+            return Ok(None);
+        }
 
         // Fast literal-prefix scan on Latin-1 inputs!
         if !sticky
@@ -693,7 +808,8 @@ impl CompiledRegExp {
                     return Ok(None);
                 }
                 if bytes[pos..pos + plen] == self.literal_prefix[..]
-                    && let Some(m) = self.run_program(&self.ops, input, pos, false, &mut steps_left)?
+                    && let Some(m) =
+                        self.run_program_with(&self.ops, input, pos, false, &mut scratch, &mut steps_left)?
                 {
                     return Ok(Some(m));
                 }
@@ -703,7 +819,9 @@ impl CompiledRegExp {
         }
 
         while pos <= max_start {
-            if let Some(m) = self.run_program(&self.ops, input, pos, false, &mut steps_left)? {
+            if let Some(m) =
+                self.run_program_with(&self.ops, input, pos, false, &mut scratch, &mut steps_left)?
+            {
                 return Ok(Some(m));
             }
             pos += 1;
@@ -711,23 +829,23 @@ impl CompiledRegExp {
         Ok(None)
     }
 
-    fn run_program(
+    fn run_program_with(
         &self,
         ops: &[Op],
         input: RegExpInput<'_>,
         start_sp: usize,
         reverse: bool,
+        scratch: &mut ExecScratch,
         steps_left: &mut usize,
     ) -> Result<Option<RegExpMatch>, RegExpError> {
-        let mut caps = vec![UNSET; self.num_captures * 2];
-        let mut prog = vec![UNSET; self.num_progress_slots];
-        if self.exec_ops(ops, input, start_sp, reverse, &mut caps, &mut prog, steps_left)? {
-            let start = if caps[0] == UNSET { start_sp } else { caps[0] };
-            let end = if caps[1] == UNSET { start_sp } else { caps[1] };
+        scratch.reset();
+        if self.exec_ops(ops, input, start_sp, reverse, scratch, steps_left)? {
+            let start = if scratch.caps[0] == UNSET { start_sp } else { scratch.caps[0] };
+            let end = if scratch.caps[1] == UNSET { start_sp } else { scratch.caps[1] };
             let mut captures = Vec::with_capacity(self.num_captures);
             for i in 0..self.num_captures {
-                let s = caps[i * 2];
-                let e = caps[i * 2 + 1];
+                let s = scratch.caps[i * 2];
+                let e = scratch.caps[i * 2 + 1];
                 if s != UNSET && e != UNSET {
                     captures.push(Some((s, e)));
                 } else {
@@ -744,15 +862,13 @@ impl CompiledRegExp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn exec_ops(
         &self,
         ops: &[Op],
         input: RegExpInput<'_>,
         start_sp: usize,
         reverse: bool,
-        caps: &mut Vec<usize>,
-        prog: &mut Vec<usize>,
+        scratch: &mut ExecScratch,
         steps_left: &mut usize,
     ) -> Result<bool, RegExpError> {
         let len = input.len();
@@ -760,9 +876,10 @@ impl CompiledRegExp {
         let multiline = (self.flags & FLAG_M) != 0;
         let dot_all = (self.flags & FLAG_S) != 0;
 
-        let mut stack: Vec<BtState> = Vec::with_capacity(32);
         let mut pc = 0usize;
         let mut sp = start_sp;
+        let cap_len = scratch.caps.len();
+        let prog_len = scratch.prog.len();
 
         loop {
             if *steps_left == 0 {
@@ -842,6 +959,185 @@ impl CompiledRegExp {
                         true
                     } else {
                         false
+                    }
+                }
+                Op::GreedyClass(cid, min) => {
+                    let cc = &self.classes[*cid as usize];
+                    let start = sp;
+                    match input {
+                        RegExpInput::Latin1(b) if !icase && cc.specials == 0 => {
+                            let bits = cc.ascii_bits;
+                            let neg = cc.negated;
+                            while sp < len {
+                                let ch = b[sp];
+                                let mut hit = if ch < 128 {
+                                    ((bits[(ch >> 6) as usize] >> (ch & 63)) & 1) != 0
+                                } else {
+                                    cc.matches(ch as u16, false)
+                                };
+                                if neg {
+                                    hit = !hit;
+                                }
+                                if !hit {
+                                    break;
+                                }
+                                sp += 1;
+                            }
+                        }
+                        _ => {
+                            while sp < len && cc.matches(input.unit(sp), icase) {
+                                sp += 1;
+                            }
+                        }
+                    }
+                    let count = sp - start;
+                    if count < *min {
+                        false
+                    } else {
+                        if count > *min {
+                            if scratch.bt.len() >= MAX_BT_STACK {
+                                return Err(RegExpError::BudgetExceeded);
+                            }
+                            let caps_off = scratch.bt_caps.len();
+                            let prog_off = scratch.bt_prog.len();
+                            scratch.bt_caps.extend_from_slice(&scratch.caps);
+                            scratch.bt_prog.extend_from_slice(&scratch.prog);
+                            scratch.bt.push(BtEntry::Range {
+                                pc: pc + 1,
+                                sp_cur: sp - 1,
+                                sp_min: start + *min,
+                                caps_off,
+                                prog_off,
+                            });
+                        }
+                        pc += 1;
+                        true
+                    }
+                }
+                Op::GreedyDot(min) => {
+                    let start = sp;
+                    if dot_all {
+                        sp = len;
+                    } else if let RegExpInput::Latin1(b) = input {
+                        if let Some(rel) = b[sp..].iter().position(|&c| c == b'\n' || c == b'\r') {
+                            sp += rel;
+                        } else {
+                            sp = len;
+                        }
+                    } else {
+                        while sp < len && !is_line_term(input.unit(sp)) {
+                            sp += 1;
+                        }
+                    }
+                    let count = sp - start;
+                    if count < *min {
+                        false
+                    } else {
+                        if count > *min {
+                            if scratch.bt.len() >= MAX_BT_STACK {
+                                return Err(RegExpError::BudgetExceeded);
+                            }
+                            let caps_off = scratch.bt_caps.len();
+                            let prog_off = scratch.bt_prog.len();
+                            scratch.bt_caps.extend_from_slice(&scratch.caps);
+                            scratch.bt_prog.extend_from_slice(&scratch.prog);
+                            scratch.bt.push(BtEntry::Range {
+                                pc: pc + 1,
+                                sp_cur: sp - 1,
+                                sp_min: start + *min,
+                                caps_off,
+                                prog_off,
+                            });
+                        }
+                        pc += 1;
+                        true
+                    }
+                }
+                Op::GreedyDigit(neg, min) => {
+                    let start = sp;
+                    while sp < len && (is_digit(input.unit(sp)) != *neg) {
+                        sp += 1;
+                    }
+                    let count = sp - start;
+                    if count < *min {
+                        false
+                    } else {
+                        if count > *min {
+                            if scratch.bt.len() >= MAX_BT_STACK {
+                                return Err(RegExpError::BudgetExceeded);
+                            }
+                            let caps_off = scratch.bt_caps.len();
+                            let prog_off = scratch.bt_prog.len();
+                            scratch.bt_caps.extend_from_slice(&scratch.caps);
+                            scratch.bt_prog.extend_from_slice(&scratch.prog);
+                            scratch.bt.push(BtEntry::Range {
+                                pc: pc + 1,
+                                sp_cur: sp - 1,
+                                sp_min: start + *min,
+                                caps_off,
+                                prog_off,
+                            });
+                        }
+                        pc += 1;
+                        true
+                    }
+                }
+                Op::GreedyWord(neg, min) => {
+                    let start = sp;
+                    while sp < len && (is_word(input.unit(sp)) != *neg) {
+                        sp += 1;
+                    }
+                    let count = sp - start;
+                    if count < *min {
+                        false
+                    } else {
+                        if count > *min {
+                            if scratch.bt.len() >= MAX_BT_STACK {
+                                return Err(RegExpError::BudgetExceeded);
+                            }
+                            let caps_off = scratch.bt_caps.len();
+                            let prog_off = scratch.bt_prog.len();
+                            scratch.bt_caps.extend_from_slice(&scratch.caps);
+                            scratch.bt_prog.extend_from_slice(&scratch.prog);
+                            scratch.bt.push(BtEntry::Range {
+                                pc: pc + 1,
+                                sp_cur: sp - 1,
+                                sp_min: start + *min,
+                                caps_off,
+                                prog_off,
+                            });
+                        }
+                        pc += 1;
+                        true
+                    }
+                }
+                Op::GreedySpace(neg, min) => {
+                    let start = sp;
+                    while sp < len && (is_space(input.unit(sp)) != *neg) {
+                        sp += 1;
+                    }
+                    let count = sp - start;
+                    if count < *min {
+                        false
+                    } else {
+                        if count > *min {
+                            if scratch.bt.len() >= MAX_BT_STACK {
+                                return Err(RegExpError::BudgetExceeded);
+                            }
+                            let caps_off = scratch.bt_caps.len();
+                            let prog_off = scratch.bt_prog.len();
+                            scratch.bt_caps.extend_from_slice(&scratch.caps);
+                            scratch.bt_prog.extend_from_slice(&scratch.prog);
+                            scratch.bt.push(BtEntry::Range {
+                                pc: pc + 1,
+                                sp_cur: sp - 1,
+                                sp_min: start + *min,
+                                caps_off,
+                                prog_off,
+                            });
+                        }
+                        pc += 1;
+                        true
                     }
                 }
                 Op::Digit(neg) => {
@@ -924,10 +1220,9 @@ impl CompiledRegExp {
                         pc += 1;
                         true
                     } else {
-                        let s = caps[gi * 2];
-                        let e = caps[gi * 2 + 1];
+                        let s = scratch.caps[gi * 2];
+                        let e = scratch.caps[gi * 2 + 1];
                         if s == UNSET || e == UNSET {
-                            // Unmatched capture group matches empty string in JS!
                             pc += 1;
                             true
                         } else {
@@ -963,14 +1258,14 @@ impl CompiledRegExp {
                     }
                 }
                 Op::Save(slot) => {
-                    caps[*slot as usize] = sp;
+                    scratch.caps[*slot as usize] = sp;
                     pc += 1;
                     true
                 }
                 Op::ClearCaptures(lo, hi) => {
                     for g in (*lo as usize)..=(*hi as usize) {
-                        caps[g * 2] = UNSET;
-                        caps[g * 2 + 1] = UNSET;
+                        scratch.caps[g * 2] = UNSET;
+                        scratch.caps[g * 2 + 1] = UNSET;
                     }
                     pc += 1;
                     true
@@ -980,26 +1275,30 @@ impl CompiledRegExp {
                     true
                 }
                 Op::Split(first, second) => {
-                    if stack.len() >= MAX_BT_STACK {
+                    if scratch.bt.len() >= MAX_BT_STACK {
                         return Err(RegExpError::BudgetExceeded);
                     }
-                    stack.push(BtState {
+                    let caps_off = scratch.bt_caps.len();
+                    let prog_off = scratch.bt_prog.len();
+                    scratch.bt_caps.extend_from_slice(&scratch.caps);
+                    scratch.bt_prog.extend_from_slice(&scratch.prog);
+                    scratch.bt.push(BtEntry::Branch {
                         pc: *second,
                         sp,
-                        caps: caps.clone(),
-                        prog: prog.clone(),
+                        caps_off,
+                        prog_off,
                     });
                     pc = *first;
                     true
                 }
                 Op::MarkProgress(slot) => {
-                    prog[*slot as usize] = sp;
+                    scratch.prog[*slot as usize] = sp;
                     pc += 1;
                     true
                 }
                 Op::CheckProgress(slot) => {
-                    if prog[*slot as usize] == sp {
-                        false // Zero-width iteration -> exit loop via backtrack!
+                    if scratch.prog[*slot as usize] == sp {
+                        false
                     } else {
                         pc += 1;
                         true
@@ -1007,20 +1306,20 @@ impl CompiledRegExp {
                 }
                 Op::Lookaround(sub_id, positive, behind) => {
                     let sub = &self.sub_progs[*sub_id as usize];
-                    let mut sub_caps = caps.clone();
-                    let mut sub_prog = vec![UNSET; self.num_progress_slots];
+                    let mut sub_scratch =
+                        ExecScratch::new(self.num_captures * 2, self.num_progress_slots);
+                    sub_scratch.caps.copy_from_slice(&scratch.caps);
                     let hit = self.exec_ops(
                         &sub.ops,
                         input,
                         sp,
                         *behind,
-                        &mut sub_caps,
-                        &mut sub_prog,
+                        &mut sub_scratch,
                         steps_left,
                     )?;
                     if hit == *positive {
                         if *positive {
-                            *caps = sub_caps;
+                            scratch.caps.copy_from_slice(&sub_scratch.caps);
                         }
                         pc += 1;
                         true
@@ -1031,11 +1330,54 @@ impl CompiledRegExp {
             };
 
             if !matched {
-                if let Some(st) = stack.pop() {
-                    pc = st.pc;
-                    sp = st.sp;
-                    *caps = st.caps;
-                    *prog = st.prog;
+                if let Some(entry) = scratch.bt.pop() {
+                    match entry {
+                        BtEntry::Branch {
+                            pc: bpc,
+                            sp: bsp,
+                            caps_off,
+                            prog_off,
+                        } => {
+                            pc = bpc;
+                            sp = bsp;
+                            scratch
+                                .caps
+                                .copy_from_slice(&scratch.bt_caps[caps_off..caps_off + cap_len]);
+                            scratch
+                                .prog
+                                .copy_from_slice(&scratch.bt_prog[prog_off..prog_off + prog_len]);
+                            scratch.bt_caps.truncate(caps_off);
+                            scratch.bt_prog.truncate(prog_off);
+                        }
+                        BtEntry::Range {
+                            pc: bpc,
+                            sp_cur,
+                            sp_min,
+                            caps_off,
+                            prog_off,
+                        } => {
+                            pc = bpc;
+                            sp = sp_cur;
+                            scratch
+                                .caps
+                                .copy_from_slice(&scratch.bt_caps[caps_off..caps_off + cap_len]);
+                            scratch
+                                .prog
+                                .copy_from_slice(&scratch.bt_prog[prog_off..prog_off + prog_len]);
+                            if sp_cur > sp_min {
+                                scratch.bt.push(BtEntry::Range {
+                                    pc: bpc,
+                                    sp_cur: sp_cur - 1,
+                                    sp_min,
+                                    caps_off,
+                                    prog_off,
+                                });
+                            } else {
+                                scratch.bt_caps.truncate(caps_off);
+                                scratch.bt_prog.truncate(prog_off);
+                            }
+                        }
+                    }
                 } else {
                     return Ok(false);
                 }
