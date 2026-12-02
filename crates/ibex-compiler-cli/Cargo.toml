@@ -1,0 +1,13 @@
+[package]
+name = "ibex-compiler-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ibex3c"
+path = "src/main.rs"
+
+[dependencies]
+ibex-bc = { path = "../ibex-bc" }
+ibex-compile = { path = "../ibex-compile" }

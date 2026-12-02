@@ -1,0 +1,15 @@
+[package]
+name = "ibex-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ibex3"
+path = "src/main.rs"
+
+[dependencies]
+ibex-value = { path = "../ibex-value" }
+ibex-bc = { path = "../ibex-bc" }
+ibex-heap = { path = "../ibex-heap" }
+ibex-vm = { path = "../ibex-vm" }

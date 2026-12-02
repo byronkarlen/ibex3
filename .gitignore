@@ -1,2 +1,5 @@
 .DS_Store
 .llp/adopt-run.md
+/target/
+/formal/.lake/
+/bench/tmp/

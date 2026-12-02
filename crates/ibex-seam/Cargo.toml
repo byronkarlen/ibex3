@@ -1,0 +1,10 @@
+[package]
+name = "ibex-seam"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ibex-value = { path = "../ibex-value" }
+ibex-heap = { path = "../ibex-heap" }
+ibex-vm = { path = "../ibex-vm" }

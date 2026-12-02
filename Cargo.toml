@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ibex-value",
+    "crates/ibex-bc",
+    "crates/ibex-heap",
+    "crates/ibex-vm",
+    "crates/ibex-compile",
+    "crates/ibex-seam",
+    "crates/ibex-cli",
+    "crates/ibex-compiler-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release-size]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

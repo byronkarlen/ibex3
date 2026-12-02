@@ -1,0 +1,15 @@
+[package]
+name = "ibex-compile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ibex-value = { path = "../ibex-value" }
+ibex-bc = { path = "../ibex-bc" }
+oxc_allocator = "0.161"
+oxc_ast = "0.161"
+oxc_parser = "0.161"
+oxc_semantic = "0.161"
+oxc_span = "0.161"
+oxc_transformer = "0.161"

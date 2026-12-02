@@ -1,0 +1,5 @@
+name = "ibex-formal"
+defaultTargets = ["IbexFormal"]
+
+[[lean_lib]]
+name = "IbexFormal"

@@ -1,0 +1,13 @@
+[package]
+name = "ibex-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ibex-value = { path = "../ibex-value" }
+ibex-bc = { path = "../ibex-bc" }
+ibex-heap = { path = "../ibex-heap" }
+
+[build-dependencies]
+cc = "1"
