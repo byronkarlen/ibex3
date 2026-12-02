@@ -76,6 +76,13 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     pub fn discard_expression(&mut self, expression: &Expression<'a>) -> Result<()> {
+        let prev_span = self.ir.set_span(Some(expression.span().start));
+        let result = self.discard_expression_inner(expression);
+        self.ir.set_span(prev_span);
+        result
+    }
+
+    fn discard_expression_inner(&mut self, expression: &Expression<'a>) -> Result<()> {
         match expression.without_parentheses() {
             Expression::AssignmentExpression(e)
                 if e.operator.to_binary_operator().is_some()
@@ -125,6 +132,13 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     pub fn expr_into(&mut self, expression: &Expression<'a>, dst: u8) -> Result<()> {
+        let prev_span = self.ir.set_span(Some(expression.span().start));
+        let result = self.expr_into_inner(expression, dst);
+        self.ir.set_span(prev_span);
+        result
+    }
+
+    fn expr_into_inner(&mut self, expression: &Expression<'a>, dst: u8) -> Result<()> {
         let mark = self.mark();
         if let Some(number) = opt::numeric_constant(expression) {
             self.number(dst, number)?;

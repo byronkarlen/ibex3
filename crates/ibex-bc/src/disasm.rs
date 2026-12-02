@@ -15,6 +15,9 @@ pub fn disassemble_module(module: &ModuleView<'_>) -> String {
         module.header.num_consts,
         module.header.entry_func
     );
+    if let Some(src) = module.debug_source_file() {
+        let _ = writeln!(out, "; source: {src}");
+    }
     for id in 0..module.header.num_functions {
         if let Some(meta) = module.function_meta(id) {
             let name = module

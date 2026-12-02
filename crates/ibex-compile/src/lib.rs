@@ -6,6 +6,7 @@ mod aggregate;
 mod arguments_lower;
 mod async_fn;
 mod class_lower;
+mod debug_info;
 mod expr;
 mod facts;
 mod generator;
@@ -128,6 +129,7 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
                 .join("\n"),
         ));
     }
+    let line_index = debug_info::LineIndex::new(&source);
     let analysis = scope::Analysis::new(&program, semantic.semantic)?;
     let mut module = ModuleBuilder::new();
     let mut pools = pool::Pools::default();
@@ -139,11 +141,16 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
             ));
         }
     }
+    module.set_source_file(&opts.filename);
     for (id, unit) in analysis.functions.iter().enumerate() {
-        let function =
-            lower::Lower::new(&mut module, &mut pools, &analysis, id as u16)?.compile(*unit)?;
+        let (function, lines) =
+            lower::Lower::new(&mut module, &mut pools, &analysis, id as u16)?
+                .compile(*unit, &line_index)?;
         let actual_id = module.add_function(function);
         debug_assert_eq!(actual_id as usize, id);
+        if !lines.is_empty() {
+            module.set_func_line_table(actual_id, lines);
+        }
     }
     module.set_entry(0);
     let bytes = module.finish();

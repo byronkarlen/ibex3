@@ -2,9 +2,9 @@
 //!
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — instruction-relative branches
 
-use ibex_bc::{ExceptionHandler, Opcode};
+use ibex_bc::{ExceptionHandler, LineEntry, Opcode};
 
-use crate::{CompileError, Result};
+use crate::{CompileError, Result, debug_info::{LineIndex, build_line_table}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Label(usize);
@@ -24,12 +24,18 @@ pub(crate) enum Instruction {
 #[derive(Default)]
 pub(crate) struct Ir {
     pub(crate) instructions: Vec<Instruction>,
+    pub(crate) spans: Vec<Option<u32>>,
+    pub(crate) current_span: Option<u32>,
     labels: usize,
     handlers: Vec<(Label, Label, Label, u8)>,
     pub(crate) effectful_properties: bool,
 }
 
 impl Ir {
+    pub fn set_span(&mut self, span: Option<u32>) -> Option<u32> {
+        std::mem::replace(&mut self.current_span, span)
+    }
+
     pub fn label(&mut self) -> Label {
         let label = Label(self.labels);
         self.labels += 1;
@@ -38,6 +44,7 @@ impl Ir {
 
     pub fn bind(&mut self, label: Label) {
         self.instructions.push(Instruction::Label(label));
+        self.spans.push(self.current_span);
     }
 
     pub fn emit(&mut self, op: Opcode, operands: &[u8]) {
@@ -45,6 +52,7 @@ impl Ir {
         let mut bytes = vec![op as u8];
         bytes.extend_from_slice(operands);
         self.instructions.push(Instruction::Bytes(bytes));
+        self.spans.push(self.current_span);
     }
 
     pub fn branch(&mut self, op: Opcode, regs: &[u8], target: Label) {
@@ -54,6 +62,7 @@ impl Ir {
             target,
             wide: false,
         });
+        self.spans.push(self.current_span);
     }
 
     pub fn jump(&mut self, target: Label) {
@@ -92,7 +101,8 @@ impl Ir {
         temp_start: u16,
         num_params: u16,
         max_regs: &mut u16,
-    ) -> Result<(Vec<u8>, Vec<ExceptionHandler>)> {
+        line_index: &LineIndex<'_>,
+    ) -> Result<(Vec<u8>, Vec<ExceptionHandler>, Vec<LineEntry>)> {
         if !self.effectful_properties {
             crate::opt::property_cse(&mut self, max_regs);
         }
@@ -183,7 +193,8 @@ impl Ir {
                 pad: 0,
             })
             .collect();
-        Ok((code, handlers))
+        let lines = build_line_table(&positions, &self.instructions, &self.spans, line_index);
+        Ok((code, handlers, lines))
     }
 
     fn forward_moves(&mut self, temp_start: u16) {

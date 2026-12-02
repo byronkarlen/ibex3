@@ -28,6 +28,7 @@ pub mod shape;
 pub mod simd;
 pub mod slow;
 pub mod snapshot;
+pub mod stack_trace;
 pub mod string;
 pub mod typed_array;
 pub mod vm;

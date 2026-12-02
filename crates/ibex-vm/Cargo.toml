@@ -11,3 +11,7 @@ ibex-heap = { path = "../ibex-heap" }
 
 [build-dependencies]
 cc = "1"
+
+[dev-dependencies]
+ibex-compile = { path = "../ibex-compile" }
+ibex-aot = { path = "../ibex-aot" }

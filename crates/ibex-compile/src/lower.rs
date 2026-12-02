@@ -2,12 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ibex_bc::{FuncBuild, LiteralConst, ModuleBuilder, Opcode};
+use ibex_bc::{FuncBuild, LineEntry, LiteralConst, ModuleBuilder, Opcode};
 use oxc_ast::ast::*;
 use oxc_semantic::{ScopeId, SymbolId};
 
 use crate::{
     CompileError, Result,
+    debug_info::LineIndex,
     ir::{Ir, Label},
     pool::Pools,
     scope::{Analysis, Unit},
@@ -171,7 +172,18 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(result)
     }
 
-    pub fn compile(mut self, unit: Unit<'a>) -> Result<FuncBuild> {
+    pub fn compile(
+        mut self,
+        unit: Unit<'a>,
+        line_index: &LineIndex<'_>,
+    ) -> Result<(FuncBuild, Vec<LineEntry>)> {
+        let unit_start = match unit {
+            Unit::Script(p) => p.span.start,
+            Unit::Function(f) => f.span.start,
+            Unit::Arrow(f) => f.span.start,
+            Unit::EmptyConstructor(c) => c.span.start,
+        };
+        self.ir.set_span(Some(unit_start));
         let mark = self.mark();
         let locals = self
             .analysis
@@ -235,17 +247,22 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             Unit::EmptyConstructor(_) => {}
         }
         self.emit(Opcode::RetUndef, &[]);
-        let (code, handlers) = self.ir.finish(self.local_top, self.num_params, &mut self.max_regs)?;
-        Ok(FuncBuild {
-            name_str: self.module.intern_string(unit.name()),
-            num_regs: self.max_regs.max(1),
-            num_params: self.num_params,
-            num_ics: self.num_ics,
-            num_upvalues: capture_slots(self.analysis, self.id).len() as u16,
-            flags: 0,
-            code,
-            handlers,
-        })
+        let (code, handlers, lines) =
+            self.ir
+                .finish(self.local_top, self.num_params, &mut self.max_regs, line_index)?;
+        Ok((
+            FuncBuild {
+                name_str: self.module.intern_string(unit.name()),
+                num_regs: self.max_regs.max(1),
+                num_params: self.num_params,
+                num_ics: self.num_ics,
+                num_upvalues: capture_slots(self.analysis, self.id).len() as u16,
+                flags: 0,
+                code,
+                handlers,
+            },
+            lines,
+        ))
     }
 
     pub fn alloc(&mut self) -> Result<u8> {

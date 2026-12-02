@@ -9,8 +9,8 @@ pub mod verify;
 
 pub use disasm::disassemble_module;
 pub use format::{
-    Emitter, ExceptionHandler, FuncBuild, FunctionMeta, IbcHeader, LiteralConst, ModuleBuilder,
-    ModuleView, StringEntry, fnv1a_str,
+    Emitter, ExceptionHandler, FuncBuild, FunctionMeta, IBC_FLAG_HAS_DEBUG, IbcHeader,
+    LINE_ENTRY_SIZE, LineEntry, LiteralConst, ModuleBuilder, ModuleView, StringEntry, fnv1a_str,
 };
 pub use opcode::Opcode;
 pub use verify::{VerifyError, verify_function, verify_module_header};
@@ -103,5 +103,52 @@ mod tests {
         assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.reg");
         assert_eq!(verify_function(&view, 1).unwrap_err().kind, "inst.jump_target");
         assert_eq!(verify_function(&view, 2).unwrap_err().kind, "func.fallthrough");
+    }
+
+    #[test]
+    fn debug_line_table_round_trip_and_verification() {
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("demo");
+        let mut e = Emitter::new();
+        let pc0 = e.pos() as u32;
+        e.emit_u8_i8(Opcode::LoadI8, 0, 1);
+        let pc1 = e.pos() as u32;
+        e.emit_u8_i8(Opcode::LoadI8, 1, 2);
+        let pc2 = e.pos() as u32;
+        e.emit_u8(Opcode::Ret, 0);
+        let fn_id = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_source_file("app.js");
+        mb.set_func_line_table(
+            fn_id,
+            vec![
+                LineEntry { pc: pc0, line: 2, col: 5 },
+                LineEntry { pc: pc1, line: 4, col: 9 },
+                LineEntry { pc: pc2, line: 7, col: 3 },
+            ],
+        );
+        mb.set_entry(fn_id as u32);
+        let bytes = mb.finish();
+
+        let view = verify_module_header(&bytes).expect("valid header with debug");
+        assert_eq!(view.debug_source_file().as_deref(), Some("app.js"));
+        assert_eq!(view.lookup_line(0, pc0), Some((2, 5)));
+        assert_eq!(view.lookup_line(0, pc0 + 1), Some((2, 5)));
+        assert_eq!(view.lookup_line(0, pc1), Some((4, 9)));
+        assert_eq!(view.lookup_line(0, pc2), Some((7, 3)));
+        assert_eq!(view.lookup_line(0, pc2 + 10), Some((7, 3)));
+        assert_eq!(view.lookup_line(1, 0), None);
+
+        // Truncating the debug section must be rejected by Stage 1 verifier.
+        let truncated = &bytes[..bytes.len() - 4];
+        assert_eq!(verify_module_header(truncated).err().unwrap().kind, "debug.bounds");
     }
 }

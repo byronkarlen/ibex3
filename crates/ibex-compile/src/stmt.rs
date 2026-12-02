@@ -42,6 +42,13 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     pub fn stmt(&mut self, statement: &Statement<'a>) -> Result<()> {
+        let prev_span = self.ir.set_span(Some(statement.span().start));
+        let result = self.stmt_inner(statement);
+        self.ir.set_span(prev_span);
+        result
+    }
+
+    fn stmt_inner(&mut self, statement: &Statement<'a>) -> Result<()> {
         let mark = self.mark();
         match statement {
             Statement::EmptyStatement(_) | Statement::DebuggerStatement(_) => {}

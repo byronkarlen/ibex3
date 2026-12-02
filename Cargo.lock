@@ -286,7 +286,9 @@ name = "ibex-vm"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "ibex-aot",
  "ibex-bc",
+ "ibex-compile",
  "ibex-heap",
  "ibex-value",
 ]

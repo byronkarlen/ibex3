@@ -13,10 +13,13 @@ use crate::scope::Analysis;
 // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — local data-property CSE
 pub(crate) fn property_cse(ir: &mut Ir, max_regs: &mut u16) {
     let original = std::mem::take(&mut ir.instructions);
+    let orig_spans = std::mem::take(&mut ir.spans);
     let mut output = Vec::with_capacity(original.len());
+    let mut out_spans = Vec::with_capacity(orig_spans.len());
     let base = *max_regs;
-    let mut block = Vec::new();
-    for instruction in original {
+    let mut block: Vec<(Instruction, Option<u32>)> = Vec::new();
+    for (index, instruction) in original.into_iter().enumerate() {
+        let span = orig_spans.get(index).copied().flatten();
         let barrier = match &instruction {
             Instruction::Bytes(b) if !b.is_empty() => matches!(
                 Opcode::from_u8(b[0]).unwrap(),
@@ -45,25 +48,28 @@ pub(crate) fn property_cse(ir: &mut Ir, max_regs: &mut u16) {
             _ => true,
         };
         if barrier {
-            cse_block(&mut block, &mut output, base, max_regs);
+            cse_block(&mut block, &mut output, &mut out_spans, base, max_regs);
             output.push(instruction);
+            out_spans.push(span);
         } else {
-            block.push(instruction);
+            block.push((instruction, span));
         }
     }
-    cse_block(&mut block, &mut output, base, max_regs);
+    cse_block(&mut block, &mut output, &mut out_spans, base, max_regs);
     ir.instructions = output;
+    ir.spans = out_spans;
 }
 
 fn cse_block(
-    block: &mut Vec<Instruction>,
+    block: &mut Vec<(Instruction, Option<u32>)>,
     output: &mut Vec<Instruction>,
+    out_spans: &mut Vec<Option<u32>>,
     base: u16,
     max_regs: &mut u16,
 ) {
     let mut values: [usize; 256] = std::array::from_fn(|i| i);
     let mut properties = HashMap::<(usize, u16), Vec<usize>>::new();
-    for (index, instruction) in block.iter().enumerate() {
+    for (index, (instruction, _)) in block.iter().enumerate() {
         let Instruction::Bytes(b) = instruction else {
             unreachable!()
         };
@@ -99,7 +105,7 @@ fn cse_block(
             replacements.insert(index, (reg, nth == 0));
         }
     }
-    for (index, mut instruction) in block.drain(..).enumerate() {
+    for (index, (mut instruction, span)) in block.drain(..).enumerate() {
         if let Some(&(reg, first)) = replacements.get(&index) {
             let Instruction::Bytes(b) = &mut instruction else {
                 unreachable!()
@@ -108,10 +114,13 @@ fn cse_block(
             if first {
                 b[1] = reg;
                 output.push(instruction);
+                out_spans.push(span);
             }
             output.push(Instruction::Bytes(vec![Opcode::Mov as u8, dst, reg]));
+            out_spans.push(span);
         } else {
             output.push(instruction);
+            out_spans.push(span);
         }
     }
 }

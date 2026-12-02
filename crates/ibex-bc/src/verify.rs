@@ -6,8 +6,8 @@
 //! @ref LLP 0002#1-core-principle-verify-what-justifies-unsafe-and-security-not-the-entire-js-library — Target 2 verifier soundness
 
 use crate::format::{
-    EXC_SIZE, FUNC_META_SIZE, HEADER_SIZE, IBC_MAGIC, IBC_VERSION, IbcHeader, ModuleView, rd_u16,
-    rd_u32,
+    EXC_SIZE, FUNC_META_SIZE, HEADER_SIZE, IBC_FLAG_HAS_DEBUG, IBC_MAGIC, IBC_VERSION, IbcHeader,
+    LINE_ENTRY_SIZE, ModuleView, rd_u16, rd_u32,
 };
 use crate::opcode::Opcode;
 use std::collections::{HashMap, VecDeque};
@@ -82,6 +82,46 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
     check_range(bytes.len(), header.funcs_off, header.num_functions, FUNC_META_SIZE, "funcs")?;
     check_range(bytes.len(), header.code_off, header.code_len, 1, "code")?;
     check_range(bytes.len(), header.exc_off, header.num_exc, EXC_SIZE, "exc")?;
+
+    if (header.flags & IBC_FLAG_HAS_DEBUG) != 0 {
+        let debug_off = (header.funcs_off as usize)
+            .checked_add(
+                (header.num_functions as usize)
+                    .checked_mul(FUNC_META_SIZE)
+                    .ok_or_else(|| VerifyError::new("debug.overflow", "debug offset overflow"))?,
+            )
+            .ok_or_else(|| VerifyError::new("debug.overflow", "debug offset overflow"))?;
+        let debug_hdr = bytes.get(debug_off..debug_off.saturating_add(8)).ok_or_else(|| {
+            VerifyError::new("debug.truncated", "debug header exceeds file length")
+        })?;
+        let src_id = rd_u32(debug_hdr, 0);
+        let num_entries = rd_u32(debug_hdr, 4);
+        if src_id != u32::MAX && src_id >= header.num_strings {
+            return Err(VerifyError::new(
+                "debug.source_file",
+                "debug source file string id out of bounds",
+            ));
+        }
+        let idx_off = debug_off + 8;
+        let idx_len = (header.num_functions as usize)
+            .checked_mul(8)
+            .ok_or_else(|| VerifyError::new("debug.overflow", "debug index size overflow"))?;
+        let entries_off = idx_off
+            .checked_add(idx_len)
+            .ok_or_else(|| VerifyError::new("debug.overflow", "debug entries offset overflow"))?;
+        let entries_len = (num_entries as usize)
+            .checked_mul(LINE_ENTRY_SIZE)
+            .ok_or_else(|| VerifyError::new("debug.overflow", "debug entries size overflow"))?;
+        let debug_end = entries_off
+            .checked_add(entries_len)
+            .ok_or_else(|| VerifyError::new("debug.overflow", "debug section end overflow"))?;
+        if debug_end > bytes.len() {
+            return Err(VerifyError::new(
+                "debug.bounds",
+                "debug line table exceeds file length",
+            ));
+        }
+    }
 
     Ok(ModuleView { bytes, header })
 }

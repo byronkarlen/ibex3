@@ -6,6 +6,8 @@ use crate::opcode::Opcode;
 
 pub const IBC_MAGIC: [u8; 4] = *b"IBC0";
 pub const IBC_VERSION: u16 = 1;
+/// Header flag indicating an optional trailing debug source/line section after the function table.
+pub const IBC_FLAG_HAS_DEBUG: u16 = 1 << 0;
 
 /// Fixed 64-byte header at offset 0 of every `.ibc` artifact.
 #[repr(C)]
@@ -64,6 +66,17 @@ pub struct ExceptionHandler {
 }
 
 pub const EXC_SIZE: usize = 16;
+
+/// Compact bytecode-PC to 1-based `(line, col)` source mapping entry (12 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LineEntry {
+    pub pc: u32,
+    pub line: u32,
+    pub col: u32,
+}
+
+pub const LINE_ENTRY_SIZE: usize = 12;
 
 /// Constant value stored in literal templates (`NewObjectWithBuffer` / `NewArrayWithBuffer`).
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -127,6 +140,8 @@ pub struct ModuleBuilder {
     arr_tmpls: Vec<Vec<LiteralConst>>,
     funcs: Vec<FuncBuild>,
     entry_func: u32,
+    source_file: Option<u32>,
+    func_lines: Vec<Vec<LineEntry>>,
 }
 
 pub struct FuncBuild {
@@ -186,6 +201,23 @@ impl ModuleBuilder {
 
     pub fn set_entry(&mut self, fn_id: u32) {
         self.entry_func = fn_id;
+    }
+
+    /// Record the source filename for stack traces in the optional `.ibc` debug section.
+    pub fn set_source_file(&mut self, filename: &str) -> u32 {
+        let id = self.intern_string(filename);
+        self.source_file = Some(id);
+        id
+    }
+
+    /// Attach a sorted `(pc -> line, col)` table for `fn_id` in the optional `.ibc` debug section.
+    pub fn set_func_line_table(&mut self, fn_id: u16, mut entries: Vec<LineEntry>) {
+        let idx = fn_id as usize;
+        if self.func_lines.len() <= idx {
+            self.func_lines.resize_with(idx + 1, Vec::new);
+        }
+        entries.sort_by_key(|e| e.pc);
+        self.func_lines[idx] = entries;
     }
 
     pub fn finish(&self) -> Vec<u8> {
@@ -295,11 +327,47 @@ impl ModuleBuilder {
             out.extend_from_slice(&f.flags.to_le_bytes());
         }
 
+        // 8. Optional trailing debug section: [u32 source_file_str, u32 num_entries,
+        //    (u32 start, u32 count)[num_functions], LineEntry[num_entries]]
+        let has_debug =
+            self.source_file.is_some() || self.func_lines.iter().any(|lines| !lines.is_empty());
+        let hdr_flags: u16 = if has_debug { IBC_FLAG_HAS_DEBUG } else { 0 };
+        if has_debug {
+            let total_entries: u32 = self
+                .funcs
+                .len()
+                .checked_sub(0)
+                .map(|n| {
+                    (0..n)
+                        .map(|i| self.func_lines.get(i).map_or(0, Vec::len) as u32)
+                        .sum()
+                })
+                .unwrap_or(0);
+            out.extend_from_slice(&self.source_file.unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(&total_entries.to_le_bytes());
+            let mut cursor: u32 = 0;
+            for i in 0..self.funcs.len() {
+                let count = self.func_lines.get(i).map_or(0, Vec::len) as u32;
+                out.extend_from_slice(&cursor.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                cursor += count;
+            }
+            for i in 0..self.funcs.len() {
+                if let Some(lines) = self.func_lines.get(i) {
+                    for entry in lines {
+                        out.extend_from_slice(&entry.pc.to_le_bytes());
+                        out.extend_from_slice(&entry.line.to_le_bytes());
+                        out.extend_from_slice(&entry.col.to_le_bytes());
+                    }
+                }
+            }
+        }
+
         // Write header at 0
         let mut hdr = Vec::with_capacity(HEADER_SIZE);
         hdr.extend_from_slice(&IBC_MAGIC);
         hdr.extend_from_slice(&IBC_VERSION.to_le_bytes());
-        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&hdr_flags.to_le_bytes());
         hdr.extend_from_slice(&(self.funcs.len() as u32).to_le_bytes());
         hdr.extend_from_slice(&self.entry_func.to_le_bytes());
         hdr.extend_from_slice(&strings_off.to_le_bytes());
@@ -582,6 +650,82 @@ impl<'a> ModuleView<'a> {
             exc_reg: rd_u16(b, 12),
             pad: rd_u16(b, 14),
         })
+    }
+
+    /// Decode a module string entry (ASCII or UTF-16LE) into a Rust `String`.
+    pub fn string_to_rust(&self, id: u32) -> Option<String> {
+        let entry = self.string_entry(id)?;
+        if !entry.is_two_byte {
+            return Some(String::from_utf8_lossy(entry.raw).into_owned());
+        }
+        let units: Vec<u16> = entry
+            .raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+
+    /// Byte offset of the optional trailing debug section, if `IBC_FLAG_HAS_DEBUG` is set.
+    pub fn debug_section_off(&self) -> Option<usize> {
+        if (self.header.flags & IBC_FLAG_HAS_DEBUG) == 0 {
+            return None;
+        }
+        let funcs_bytes = (self.header.num_functions as usize).checked_mul(FUNC_META_SIZE)?;
+        (self.header.funcs_off as usize).checked_add(funcs_bytes)
+    }
+
+    /// Source filename recorded in the optional debug section, if present.
+    pub fn debug_source_file(&self) -> Option<String> {
+        let off = self.debug_section_off()?;
+        let hdr = self.bytes.get(off..off.checked_add(8)?)?;
+        let src_id = rd_u32(hdr, 0);
+        if src_id == u32::MAX {
+            return None;
+        }
+        self.string_to_rust(src_id)
+    }
+
+    /// Look up the 1-based `(line, col)` for `(func_id, pc)` via binary search over the
+    /// function's sorted `LineEntry` table (returning the greatest entry with `entry.pc <= pc`).
+    pub fn lookup_line(&self, func_id: u32, pc: u32) -> Option<(u32, u32)> {
+        if func_id >= self.header.num_functions {
+            return None;
+        }
+        let off = self.debug_section_off()?;
+        let hdr = self.bytes.get(off..off.checked_add(8)?)?;
+        let num_entries = rd_u32(hdr, 4) as usize;
+        let idx_off = off.checked_add(8)?;
+        let fn_idx_off = idx_off.checked_add((func_id as usize).checked_mul(8)?)?;
+        let idx_bytes = self.bytes.get(fn_idx_off..fn_idx_off.checked_add(8)?)?;
+        let start = rd_u32(idx_bytes, 0) as usize;
+        let count = rd_u32(idx_bytes, 4) as usize;
+        if count == 0 || start.checked_add(count)? > num_entries {
+            return None;
+        }
+        let entries_off = idx_off.checked_add((self.header.num_functions as usize).checked_mul(8)?)?;
+        let slice_off = entries_off.checked_add(start.checked_mul(LINE_ENTRY_SIZE)?)?;
+        let slice_len = count.checked_mul(LINE_ENTRY_SIZE)?;
+        let table = self.bytes.get(slice_off..slice_off.checked_add(slice_len)?)?;
+
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let entry_pc = rd_u32(table, mid * LINE_ENTRY_SIZE);
+            if entry_pc <= pc {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return None;
+        }
+        let best = (lo - 1) * LINE_ENTRY_SIZE;
+        Some((rd_u32(table, best + 4), rd_u32(table, best + 8)))
     }
 }
 

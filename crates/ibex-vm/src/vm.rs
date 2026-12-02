@@ -196,6 +196,7 @@ pub struct WellKnownAtoms {
     pub constructor: u32,
     pub name: u32,
     pub message: u32,
+    pub stack: u32,
     pub to_string: u32,
     pub value_of: u32,
     pub byte_length: u32,
@@ -212,6 +213,7 @@ impl WellKnownAtoms {
             constructor: atoms.intern("constructor"),
             name: atoms.intern("name"),
             message: atoms.intern("message"),
+            stack: atoms.intern("stack"),
             to_string: atoms.intern("toString"),
             value_of: atoms.intern("valueOf"),
             byte_length: atoms.intern("byteLength"),
@@ -1272,6 +1274,7 @@ impl Vm {
         let prev_active = self.roots.active_frames;
         let prev_entry_fp = self.state.entry_fp;
         let prev_fp = self.state.fp;
+        let prev_cur_ip = self.state.cur_ip;
         let reg_offset = if prev_active == 0 {
             0
         } else {
@@ -1283,7 +1286,9 @@ impl Vm {
         if reg_offset + num_regs > self.roots.reg_stack.len()
             || prev_active >= self.roots.frames.len()
         {
-            return Err(VmError::Thrown("RangeError: maximum call stack size exceeded".into()));
+            let err = self.make_range_error("Maximum call stack size exceeded");
+            self.roots.pending_exception = err;
+            return Err(VmError::Thrown("RangeError: Maximum call stack size exceeded".into()));
         }
 
         // Copy arguments and clear remaining registers to Undefined.
@@ -1295,9 +1300,14 @@ impl Vm {
 
         let regs_ptr = unsafe { self.roots.reg_stack.as_mut_ptr().add(reg_offset) as *mut u64 };
         let frame_ptr = unsafe { self.roots.frames.as_mut_ptr().add(prev_active) };
+        let saved_caller_ip = if prev_active > 0 && !prev_cur_ip.is_null() {
+            unsafe { prev_cur_ip.add(1) }
+        } else {
+            core::ptr::null()
+        };
         unsafe {
             *frame_ptr = CallFrame {
-                saved_ip: core::ptr::null(),
+                saved_ip: saved_caller_ip,
                 saved_regs: core::ptr::null_mut(),
                 saved_ics: core::ptr::null_mut(),
                 regs: regs_ptr,
@@ -1312,6 +1322,7 @@ impl Vm {
         self.roots.active_frames = prev_active + 1;
         self.state.fp = frame_ptr;
         self.state.entry_fp = frame_ptr;
+        self.state.cur_ip = code_ptr;
         self.state.status = DISPATCH_OK;
         self.state.vm_ptr = (self as *mut Vm) as *mut core::ffi::c_void;
         self.sync_state_from_heap();
@@ -1370,6 +1381,7 @@ impl Vm {
         self.roots.active_frames = prev_active;
         self.state.entry_fp = prev_entry_fp;
         self.state.fp = prev_fp;
+        self.state.cur_ip = prev_cur_ip;
         if prev_active > 0 {
             // Re-grant a slice for the returning outer `ibex_dispatch_enter` frame.
             let _ = self.take_fuel_slice();
@@ -1406,21 +1418,7 @@ impl Vm {
     }
 
     pub fn make_error_with_proto(&mut self, proto: HeapPtr32, name: &str, msg: &str) -> Value {
-        let Ok(obj) = object::alloc_object_with_proto(self, proto, 4) else {
-            return Value::UNDEFINED;
-        };
-        let saved = self.push_root(Value::from_object(obj));
-        if let Ok(ns) = self.alloc_str(name) {
-            let cur_obj = self.root_at(saved).as_ptr().unwrap();
-            let _ = object::put_own_prop_unchecked(self, cur_obj, self.wk.name, Value::from_string(ns));
-        }
-        if let Ok(ms) = self.alloc_str(msg) {
-            let cur_obj = self.root_at(saved).as_ptr().unwrap();
-            let _ = object::put_own_prop_unchecked(self, cur_obj, self.wk.message, Value::from_string(ms));
-        }
-        let res = self.root_at(saved);
-        self.pop_roots(saved);
-        res
+        crate::stack_trace::make_error_with_proto(self, proto, name, msg)
     }
 
     /// Format any JS `Value` to a human-readable string (for exceptions, `print`, `toString`).

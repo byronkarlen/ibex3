@@ -98,6 +98,8 @@ pub enum BuiltinId {
     RangeErrorCtor = 122,
     ReferenceErrorCtor = 123,
     SyntaxErrorCtor = 124,
+    ErrorCaptureStackTrace = 125,
+    ErrorToString = 126,
     // Function
     FunctionCtor = 130,
     FunctionCall = 131,
@@ -337,6 +339,8 @@ impl BuiltinId {
             122 => Self::RangeErrorCtor,
             123 => Self::ReferenceErrorCtor,
             124 => Self::SyntaxErrorCtor,
+            125 => Self::ErrorCaptureStackTrace,
+            126 => Self::ErrorToString,
             130 => Self::FunctionCtor,
             131 => Self::FunctionCall,
             132 => Self::FunctionApply,

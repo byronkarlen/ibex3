@@ -936,6 +936,11 @@ pub unsafe extern "C" fn ibex_slow_call_native(
                 }
             };
         }
+        if hdr.kind() == Some(CellKind::Closure) {
+            let err = vm.make_range_error("Maximum call stack size exceeded");
+            set_throw(vm, err);
+            return Value::UNDEFINED.raw();
+        }
         if hdr.kind() == Some(CellKind::Proxy) {
             return match crate::collections::proxy_apply(vm, ptr, this_val, &args) {
                 Ok(v) => v.raw(),

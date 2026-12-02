@@ -1083,6 +1083,10 @@ pub fn call_builtin(
             };
             Ok(vm.make_error_with_proto(proto, name, &msg))
         }
+        BuiltinId::ErrorCaptureStackTrace => {
+            crate::stack_trace::builtin_error_capture_stack_trace(vm, args)
+        }
+        BuiltinId::ErrorToString => crate::stack_trace::builtin_error_to_string(vm, this_val),
 
         // Function
         BuiltinId::FunctionCtor => {
