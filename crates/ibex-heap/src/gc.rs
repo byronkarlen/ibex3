@@ -461,8 +461,12 @@ impl Heap {
 
     #[inline]
     pub fn host_arena_bytes(&self) -> usize { self.host_arena.as_ref().map_or(0, |a| a.total_bytes) }
-    #[inline]
-    pub fn aux_bytes(&self) -> usize { self.aux_bytes }
+    pub fn is_in_host_arena(&self, ptr: *const u8) -> bool {
+        let Some(a) = self.host_arena.as_ref() else { return false; };
+        let p = ptr as usize;
+        a.bytes.iter().any(|b| p >= b.as_ptr() as usize && p < b.as_ptr() as usize + b.len())
+            || a.slabs.iter().any(|s| p >= s.as_ptr() as usize && p < s.as_ptr() as usize + s.len())
+    }
 
     #[inline]
     pub fn begin_host_arena(&mut self) -> &mut HostArena {

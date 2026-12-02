@@ -54,20 +54,16 @@ pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
         .saturating_add(vm.state.fuel_slice_granted as u64);
     vm.overdraw_slice_active = false;
     if vm.profiler.is_some() {
-        vm.state.fuel_slice_granted = 0;
-        vm.state.fuel_budget_left = 0;
-        vm.notify_profiler_js_boundary(crate::inspect_hooks::JsBoundaryKind::SliceRefill);
+        vm.notify_profiler_slice_refill();
     }
     if vm.state.fuel_remaining_u64 == u64::MAX {
         vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
-        vm.state.fuel_budget_left = DEFAULT_FUEL_SLICE;
         return DEFAULT_FUEL_SLICE;
     }
     if vm.state.fuel_remaining_u64 > 0 {
         let grant = vm.state.fuel_remaining_u64.min(DEFAULT_FUEL_SLICE as u64) as u32;
         vm.state.fuel_remaining_u64 -= grant as u64;
         vm.state.fuel_slice_granted = grant;
-        vm.state.fuel_budget_left = grant;
         return grant;
     }
     if vm.nested_rust_depth > 0 {

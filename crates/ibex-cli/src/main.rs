@@ -144,6 +144,18 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 opts.heap_snapshot = Some(raw.to_string());
             }
+            #[cfg(not(feature = "inspect"))]
+            flag @ ("--cpu-profile" | "--fuel-profile" | "--heap-snapshot") => {
+                return Err(format!("{flag} requires building ibex3 with `--features inspect`"));
+            }
+            #[cfg(not(feature = "inspect"))]
+            arg if arg.starts_with("--cpu-profile=")
+                || arg.starts_with("--fuel-profile=")
+                || arg.starts_with("--heap-snapshot=") =>
+            {
+                let flag = arg.split('=').next().unwrap_or(arg);
+                return Err(format!("{flag} requires building ibex3 with `--features inspect`"));
+            }
             "-h" | "--help" => return Ok(CliAction::Help),
             other => {
                 if opts.path.is_none() {
@@ -267,6 +279,7 @@ fn main() {
     }
 
     let mut last_val = ibex_value::Value::UNDEFINED;
+    let mut exit_code = 0i32;
     if let Some(ref file_path) = path {
         let bytes = match fs::read(file_path) {
             Ok(b) => b,
@@ -279,18 +292,20 @@ fn main() {
             Ok(v) => last_val = v,
             Err(e) => {
                 eprintln!("ibex3: {e}");
-                process::exit(1);
+                exit_code = 1;
             }
         }
     }
     let boot_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
 
-    if let Some(ref fn_name) = call_entry {
+    if exit_code == 0
+        && let Some(ref fn_name) = call_entry
+    {
         match vm.call_global(fn_name, &[]) {
             Ok(v) => last_val = v,
             Err(e) => {
                 eprintln!("ibex3: {e}");
-                process::exit(1);
+                exit_code = 1;
             }
         }
     }
@@ -299,48 +314,41 @@ fn main() {
     {
         if let Some(mut prof) = ibex_inspect::Profiler::detach(&mut vm) {
             if let Some(ref cpu_path) = cpu_profile {
-                let mut f = match fs::File::create(cpu_path) {
-                    Ok(f) => f,
+                match fs::File::create(cpu_path).and_then(|mut f| prof.write_cpuprofile(&mut f)) {
+                    Ok(()) => {}
                     Err(e) => {
-                        eprintln!("ibex3: failed to create {cpu_path}: {e}");
-                        process::exit(1);
+                        eprintln!("ibex3: failed to write CPU profile {cpu_path}: {e}");
+                        exit_code = 1;
                     }
-                };
-                if let Err(e) = prof.write_cpuprofile(&mut f) {
-                    eprintln!("ibex3: failed to write CPU profile {cpu_path}: {e}");
-                    process::exit(1);
                 }
             }
             if let Some(ref fuel_path) = fuel_profile {
-                let mut f = match fs::File::create(fuel_path) {
-                    Ok(f) => f,
+                match fs::File::create(fuel_path).and_then(|mut f| prof.write_folded_fuel(&mut f)) {
+                    Ok(()) => {}
                     Err(e) => {
-                        eprintln!("ibex3: failed to create {fuel_path}: {e}");
-                        process::exit(1);
+                        eprintln!("ibex3: failed to write fuel profile {fuel_path}: {e}");
+                        exit_code = 1;
                     }
-                };
-                if let Err(e) = prof.write_folded_fuel(&mut f) {
-                    eprintln!("ibex3: failed to write fuel profile {fuel_path}: {e}");
-                    process::exit(1);
                 }
             }
         }
         if let Some(ref snap_path) = heap_snapshot {
-            let mut f = match fs::File::create(snap_path) {
-                Ok(f) => f,
+            match fs::File::create(snap_path) {
+                Ok(mut f) => {
+                    if let Err(e) = ibex_inspect::write_heap_snapshot(&mut vm, &mut f) {
+                        eprintln!("ibex3: failed to write heap snapshot {snap_path}: {e}");
+                        exit_code = 1;
+                    }
+                }
                 Err(e) => {
                     eprintln!("ibex3: failed to create {snap_path}: {e}");
-                    process::exit(1);
+                    exit_code = 1;
                 }
-            };
-            if let Err(e) = ibex_inspect::write_heap_snapshot(&mut vm, &mut f) {
-                eprintln!("ibex3: failed to write heap snapshot {snap_path}: {e}");
-                process::exit(1);
             }
         }
     }
 
-    if print_result {
+    if exit_code == 0 && print_result {
         println!("{}", vm.format_value(last_val));
     }
     if print_boot_ms {
@@ -349,14 +357,16 @@ fn main() {
     if print_fuel {
         eprintln!("fuel_spent={}", vm.fuel_spent());
     }
-    if let Some(ref out_snap) = save_snap {
+    if exit_code == 0
+        && let Some(ref out_snap) = save_snap
+    {
         match save_snapshot(&mut vm).and_then(|b| {
             fs::write(out_snap, b).map_err(|e| ibex_vm::VmError::Internal(e.to_string()))
         }) {
             Ok(()) => {}
             Err(e) => {
                 eprintln!("ibex3: failed to save snapshot {out_snap}: {e}");
-                process::exit(1);
+                exit_code = 1;
             }
         }
     }
@@ -371,6 +381,9 @@ fn main() {
             vm.slow_call_cnt,
             vm.slow_budget_cnt
         );
+    }
+    if exit_code != 0 {
+        process::exit(exit_code);
     }
 }
 
@@ -454,5 +467,21 @@ mod tests {
         assert!(parse_cli_args(&s(&["mod.ibc", "--cpu-profile"])).is_err());
         assert!(parse_cli_args(&s(&["mod.ibc", "--fuel-profile"])).is_err());
         assert!(parse_cli_args(&s(&["mod.ibc", "--heap-snapshot"])).is_err());
+    }
+
+    #[cfg(not(feature = "inspect"))]
+    #[test]
+    fn cli_non_inspect_build_rejects_inspect_flags() {
+        for argv in [
+            s(&["--cpu-profile", "a.cpuprofile", "mod.ibc"]),
+            s(&["--fuel-profile=a.folded", "mod.ibc"]),
+            s(&["--heap-snapshot", "a.heapsnapshot", "mod.ibc"]),
+        ] {
+            let err = parse_cli_args(&argv).expect_err("expected error without inspect feature");
+            assert!(
+                err.contains("--features inspect"),
+                "error should guide rebuilding with --features inspect, got: {err}"
+            );
+        }
     }
 }

@@ -1,7 +1,8 @@
 //! Dual-mode profiler for `ibex3`:
 //! - **Wall-clock CPU profiler (`.cpuprofile`)**: samples JS stacks via a profiler-owned deadline
-//!   without mutating `DEFAULT_FUEL_SLICE`, and explicitly measures native/`HostCap` entry-exit
-//!   durations so slow native/host calls are attributed to their own named frames.
+//!   without mutating `DEFAULT_FUEL_SLICE`, explicitly measures native/`HostCap` entry-exit
+//!   durations, excludes profiler bookkeeping overhead, and emits Chrome DevTools / speedscope
+//!   forward-interval `samples` + `timeDeltas` + `endTime`.
 //! - **Deterministic fuel profiler (`.folded`)**: weights stacks strictly by deterministic fuel
 //!   units for reproducible CI diffs across runs.
 //!
@@ -9,7 +10,8 @@
 
 use crate::json_util::write_json_str;
 use ibex_vm::Vm;
-use ibex_vm::inspect_hooks::{JsBoundaryKind, ProfilerSink, RawFrame, ResolvedFrame};
+use ibex_vm::builtins::BuiltinId;
+use ibex_vm::inspect_hooks::{JsBoundaryKind, NativeCallee, ProfilerSink, RawFrame, ResolvedFrame};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufWriter, Write};
 use std::time::{Duration, Instant};
@@ -89,6 +91,13 @@ struct ActiveNative {
     js_depth: usize,
 }
 
+/// Forward-interval sample entry: `node_id` ran for `duration_us` microseconds.
+#[derive(Copy, Clone)]
+struct SampleInterval {
+    node_id: u32,
+    duration_us: u64,
+}
+
 /// Opt-in dual-mode CPU + deterministic fuel profiler implementing [`ProfilerSink`].
 pub struct Profiler {
     config: ProfilerConfig,
@@ -97,12 +106,15 @@ pub struct Profiler {
     next_sample_ts: Instant,
     last_fuel: u64,
     pending_js_ns: u64,
+    last_js_node_idx: Option<usize>,
     raw_stack_buf: Vec<RawFrame>,
     resolved_cache: HashMap<RawFrame, ResolvedFrame>,
     native_stack: Vec<ActiveNative>,
     nodes: Vec<CallTreeNode>,
-    samples: Vec<u32>,
-    time_deltas_us: Vec<u64>,
+    /// Ordered execution intervals `(node_id, duration_us)`. Encoded into Chrome DevTools
+    /// forward-interval format (`timeDeltas[0] = 0`, `timeDeltas[i] = intervals[i-1].duration_us`,
+    /// `endTime = sum(intervals.duration_us)`) during serialization.
+    intervals: Vec<SampleInterval>,
     fuel_stacks: BTreeMap<String, u64>,
     finalized: bool,
 }
@@ -125,16 +137,15 @@ impl Profiler {
             config,
             sample_interval,
             last_ts: now,
-            // Start deadline at `now` so the very first back-edge refill always captures a sample.
             next_sample_ts: now,
             last_fuel: initial_fuel,
             pending_js_ns: 0,
+            last_js_node_idx: None,
             raw_stack_buf: Vec::with_capacity(32),
             resolved_cache: HashMap::with_capacity(64),
             native_stack: Vec::with_capacity(8),
             nodes: vec![root],
-            samples: Vec::with_capacity(256),
-            time_deltas_us: Vec::with_capacity(256),
+            intervals: Vec::with_capacity(256),
             fuel_stacks: BTreeMap::new(),
             finalized: false,
         }
@@ -146,8 +157,16 @@ impl Profiler {
         vm.set_profiler(Some(Box::new(Self::new(config, initial_fuel))));
     }
 
-    /// Detach and return the active [`Profiler`] from `vm`, if one is attached.
+    /// Detach and return the active [`Profiler`] from `vm`.
+    /// If another custom [`ProfilerSink`] is attached, leaves it intact and returns `None`.
     pub fn detach(vm: &mut Vm) -> Option<Self> {
+        let is_self = vm
+            .profiler
+            .as_deref()
+            .is_some_and(|s| s.as_any().is::<Self>());
+        if !is_self {
+            return None;
+        }
         let sink = vm.take_profiler()?;
         sink.into_any().downcast::<Self>().ok().map(|b| *b)
     }
@@ -187,11 +206,12 @@ impl Profiler {
         w.flush()
     }
 
-    /// Flush residual wall-clock accounting and stream Chrome DevTools `.cpuprofile` JSON.
+    /// Flush residual wall-clock accounting and stream Chrome DevTools `.cpuprofile` JSON
+    /// using forward-interval `samples` / `timeDeltas` / `endTime` conventions.
     pub fn write_cpuprofile(&mut self, writer: &mut impl Write) -> io::Result<()> {
         self.finalize_cpu_samples();
         let mut w = BufWriter::new(writer);
-        let total_us: u64 = self.time_deltas_us.iter().copied().sum();
+        let total_us: u64 = self.intervals.iter().map(|iv| iv.duration_us).sum();
 
         w.write_all(b"{\"nodes\":[")?;
         for (idx, node) in self.nodes.iter().enumerate() {
@@ -240,17 +260,26 @@ impl Profiler {
             w.write_all(b"}")?;
         }
         write!(w, "],\"startTime\":0,\"endTime\":{total_us},\"samples\":[")?;
-        for (i, &sid) in self.samples.iter().enumerate() {
+        for (i, iv) in self.intervals.iter().enumerate() {
             if i > 0 {
                 w.write_all(b",")?;
             }
-            write!(w, "{sid}")?;
+            write!(w, "{}", iv.node_id)?;
         }
+        // Chrome DevTools / speedscope forward-interval encoding:
+        //   ts[0] = startTime + timeDeltas[0] = 0
+        //   ts[i] = ts[i-1] + timeDeltas[i]   => duration(sample[i-1]) = timeDeltas[i] = intervals[i-1].duration_us
+        //   endTime = ts[n-1] + intervals[n-1].duration_us => duration(sample[n-1]) = intervals[n-1].duration_us
         w.write_all(b"],\"timeDeltas\":[")?;
-        for (i, &dt) in self.time_deltas_us.iter().enumerate() {
+        for i in 0..self.intervals.len() {
             if i > 0 {
                 w.write_all(b",")?;
             }
+            let dt = if i == 0 {
+                0
+            } else {
+                self.intervals[i - 1].duration_us
+            };
             write!(w, "{dt}")?;
         }
         w.write_all(b"]}")?;
@@ -263,6 +292,18 @@ impl Profiler {
         }
         self.finalized = true;
 
+        // Flush any open `pending_js_ns` interval cleanly to the last observed JS node.
+        if self.pending_js_ns > 0 {
+            let pending = self.pending_js_ns;
+            self.pending_js_ns = 0;
+            if let Some(idx) = self.last_js_node_idx
+                && idx > 0
+                && idx < self.nodes.len()
+            {
+                self.record_wall_ns(idx, pending, false);
+            }
+        }
+
         // Flush any remaining pending nanoseconds >= 1 µs on individual nodes.
         for idx in 1..self.nodes.len() {
             let pending = self.nodes[idx].pending_ns;
@@ -270,15 +311,17 @@ impl Profiler {
                 let us = pending / 1000;
                 self.nodes[idx].pending_ns %= 1000;
                 let node_id = self.nodes[idx].id;
-                self.samples.push(node_id);
-                self.time_deltas_us.push(us);
+                self.intervals.push(SampleInterval {
+                    node_id,
+                    duration_us: us,
+                });
                 self.nodes[idx].hit_count += 1;
             }
         }
 
         // If the entire profiled execution completed in < 1 µs per node, emit a single
         // representative sample on the heaviest non-root node so the profile is non-empty.
-        if self.samples.is_empty() {
+        if self.intervals.is_empty() {
             let best = self
                 .nodes
                 .iter()
@@ -290,8 +333,10 @@ impl Profiler {
             {
                 let us = (node.total_self_ns / 1000).max(1);
                 let node_id = node.id;
-                self.samples.push(node_id);
-                self.time_deltas_us.push(us);
+                self.intervals.push(SampleInterval {
+                    node_id,
+                    duration_us: us,
+                });
                 self.nodes[idx].hit_count += 1;
             }
         }
@@ -359,7 +404,11 @@ impl Profiler {
     }
 
     fn record_fuel_stack(&mut self, stack: &[CallFrameKey], delta_fuel: u64) {
-        if !self.config.record_fuel || delta_fuel == 0 || stack.is_empty() {
+        if !self.config.record_fuel || delta_fuel == 0 {
+            return;
+        }
+        if stack.is_empty() {
+            *self.fuel_stacks.entry("(runtime)".to_owned()).or_insert(0) += delta_fuel;
             return;
         }
         let mut folded = String::new();
@@ -385,15 +434,58 @@ impl Profiler {
             let us = self.nodes[node_idx].pending_ns / 1000;
             self.nodes[node_idx].pending_ns %= 1000;
             let node_id = self.nodes[node_idx].id;
-            if !force_new_sample && self.samples.last() == Some(&node_id) {
-                if let Some(last_dt) = self.time_deltas_us.last_mut() {
-                    *last_dt = last_dt.saturating_add(us);
-                }
+            if !force_new_sample
+                && let Some(last) = self.intervals.last_mut()
+                && last.node_id == node_id
+            {
+                last.duration_us = last.duration_us.saturating_add(us);
             } else {
-                self.samples.push(node_id);
-                self.time_deltas_us.push(us);
+                self.intervals.push(SampleInterval {
+                    node_id,
+                    duration_us: us,
+                });
                 self.nodes[node_idx].hit_count += 1;
             }
+        }
+    }
+}
+
+fn format_native_callee(vm: &Vm, callee: NativeCallee) -> String {
+    match callee.builtin_id {
+        BuiltinId::InvokeHostCap => {
+            if let Some(s) = vm.read_heap_string(callee.name_str)
+                && !s.is_empty()
+            {
+                return format!("HostCap:{s}");
+            }
+            format!("HostCap#{}", callee.bound_cap)
+        }
+        BuiltinId::JsonParse => "JSON.parse".to_owned(),
+        BuiltinId::JsonStringify => "JSON.stringify".to_owned(),
+        BuiltinId::RegExpExec => "RegExp.prototype.exec".to_owned(),
+        BuiltinId::RegExpTest => "RegExp.prototype.test".to_owned(),
+        BuiltinId::ArrayMap => "Array.prototype.map".to_owned(),
+        BuiltinId::ArrayFilter => "Array.prototype.filter".to_owned(),
+        BuiltinId::ArrayReduce => "Array.prototype.reduce".to_owned(),
+        BuiltinId::ArrayForEach => "Array.prototype.forEach".to_owned(),
+        BuiltinId::ArraySort => "Array.prototype.sort".to_owned(),
+        BuiltinId::ArrayPush => "Array.prototype.push".to_owned(),
+        BuiltinId::ArrayJoin => "Array.prototype.join".to_owned(),
+        BuiltinId::ObjectKeys => "Object.keys".to_owned(),
+        BuiltinId::ObjectValues => "Object.values".to_owned(),
+        BuiltinId::ObjectEntries => "Object.entries".to_owned(),
+        BuiltinId::ObjectAssign => "Object.assign".to_owned(),
+        BuiltinId::StringReplace => "String.prototype.replace".to_owned(),
+        BuiltinId::StringSplit => "String.prototype.split".to_owned(),
+        BuiltinId::StringMatch => "String.prototype.match".to_owned(),
+        BuiltinId::DateNow => "Date.now".to_owned(),
+        other => {
+            if let Some(s) = vm.read_heap_string(callee.name_str)
+                && !s.is_empty()
+            {
+                return s;
+            }
+            format!("{other:?}")
         }
     }
 }
@@ -401,16 +493,27 @@ impl Profiler {
 impl ProfilerSink for Profiler {
     fn on_js_boundary(&mut self, vm: &Vm, kind: JsBoundaryKind, now: Instant, total_fuel: u64) {
         let delta_ns = now.saturating_duration_since(self.last_ts).as_nanos() as u64;
-        self.last_ts = now;
         let delta_fuel = total_fuel.saturating_sub(self.last_fuel);
         self.last_fuel = total_fuel;
 
         match kind {
+            JsBoundaryKind::TopLevelEnter => {
+                // Attribute any pre-entry host/runtime fuel without charging host setup wall-time
+                // (e.g., `fs::read`, module loading) to JS execution.
+                if delta_fuel > 0 {
+                    self.record_fuel_stack(&[], delta_fuel);
+                }
+                self.pending_js_ns = 0;
+                let after = Instant::now();
+                self.last_ts = after;
+                self.next_sample_ts = after;
+            }
             JsBoundaryKind::SliceRefill => {
                 let due = self.config.record_cpu && now >= self.next_sample_ts;
                 let need_fuel = self.config.record_fuel && delta_fuel > 0;
                 self.pending_js_ns = self.pending_js_ns.saturating_add(delta_ns);
                 if !due && !need_fuel {
+                    self.last_ts = Instant::now();
                     return;
                 }
                 let stack = self.build_current_stack(vm);
@@ -420,9 +523,14 @@ impl ProfilerSink for Profiler {
                 if due {
                     let ns = self.pending_js_ns;
                     self.pending_js_ns = 0;
-                    self.next_sample_ts = now + self.sample_interval;
                     let idx = self.intern_stack_node(&stack);
+                    self.last_js_node_idx = Some(idx);
                     self.record_wall_ns(idx, ns, true);
+                    let after = Instant::now();
+                    self.last_ts = after;
+                    self.next_sample_ts = after + self.sample_interval;
+                } else {
+                    self.last_ts = Instant::now();
                 }
             }
             JsBoundaryKind::FrameExit | JsBoundaryKind::ReentrantEnter => {
@@ -435,18 +543,17 @@ impl ProfilerSink for Profiler {
                     self.record_fuel_stack(&stack, delta_fuel);
                     if self.config.record_cpu && flush_ns > 0 {
                         let idx = self.intern_stack_node(&stack);
+                        self.last_js_node_idx = Some(idx);
                         self.record_wall_ns(idx, flush_ns, false);
                     }
                 }
+                self.last_ts = Instant::now();
             }
         }
     }
 
-    fn on_native_enter(&mut self, vm: &Vm, callee_name: &str, now: Instant, total_fuel: u64) {
-        // Flush any elapsed JS time and fuel to the caller JS stack BEFORE entering native code
-        // so the native/host callee gets a clean wall-clock starting timestamp.
+    fn on_native_enter(&mut self, vm: &Vm, callee: NativeCallee, now: Instant, total_fuel: u64) {
         let delta_ns = now.saturating_duration_since(self.last_ts).as_nanos() as u64;
-        self.last_ts = now;
         let delta_fuel = total_fuel.saturating_sub(self.last_fuel);
         self.last_fuel = total_fuel;
 
@@ -460,22 +567,21 @@ impl ProfilerSink for Profiler {
         }
         if self.config.record_cpu && flush_ns > 0 {
             let idx = self.intern_stack_node(&stack);
+            self.last_js_node_idx = Some(idx);
             self.record_wall_ns(idx, flush_ns, false);
         }
 
-        self.native_stack.push(ActiveNative {
-            name: callee_name.to_owned(),
-            js_depth,
-        });
+        let name = format_native_callee(vm, callee);
+        self.native_stack.push(ActiveNative { name, js_depth });
+        // Re-read clock at end of hook so profiler bookkeeping is excluded from callee time.
+        self.last_ts = Instant::now();
     }
 
-    fn on_native_exit(&mut self, vm: &Vm, _callee_name: &str, now: Instant, total_fuel: u64) {
+    fn on_native_exit(&mut self, vm: &Vm, _callee: NativeCallee, now: Instant, total_fuel: u64) {
         let delta_ns = now.saturating_duration_since(self.last_ts).as_nanos() as u64;
-        self.last_ts = now;
         let delta_fuel = total_fuel.saturating_sub(self.last_fuel);
         self.last_fuel = total_fuel;
         self.pending_js_ns = 0;
-        self.next_sample_ts = now + self.sample_interval;
 
         if (self.config.record_cpu && delta_ns > 0) || (self.config.record_fuel && delta_fuel > 0) {
             let stack = self.build_current_stack(vm);
@@ -486,6 +592,14 @@ impl ProfilerSink for Profiler {
             }
         }
         let _ = self.native_stack.pop();
+        // Re-read clock at end of hook so profiler bookkeeping is excluded from caller JS time.
+        let after = Instant::now();
+        self.last_ts = after;
+        self.next_sample_ts = after + self.sample_interval;
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> {

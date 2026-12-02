@@ -1,25 +1,30 @@
 //! Comprehensive integration tests for `ibex-inspect` (LLP 0005.004):
-//! - Chrome DevTools `.cpuprofile` schema & exact `file:line:col` in interpreter AND AOT
-//! - Native `JSON.parse` & `HostCap` entry-exit wall-clock attribution (zero misattribution to JS loops)
-//! - Deterministic `.folded` fuel profiles (byte-identical across repeated runs)
-//! - Streaming Chrome DevTools `.heapsnapshot` structural validation:
-//!   exact node/edge counts, real JS property names (inline + overflow), `"weak"` edges for
-//!   `WeakMap`/`WeakSet`, distinct `ExternalPayload` `"native"` nodes with zero double-counting,
-//!   `HostArena` byte accounting, and live `HostRoot` vs reclaimed garbage visibility.
+//! - Chrome DevTools / speedscope forward-interval `.cpuprofile` schema & exact `file:line:col`
+//! - Real Clang/GCC-compiled AOT native code (both `AOT_BACKEDGE` and `loop_opt.rs` chunked loops)
+//! - Native `JSON.parse` & `HostCap` entry-exit attribution (verified via forward intervals)
+//! - Deterministic fuel parity (profiler on vs off, including getter/setter re-entry)
+//! - Streaming `.heapsnapshot`: Node 0 `(root)` + `(GC roots)` + user-root `globalThis`, stable IDs,
+//!   real JS property names, WeakMap `"weak"` + strong `key -> value` ephemeron edges (both
+//!   `collect_first: true` and `false`), bound-callback non-rooting, distinct `ExternalPayload`
+//!   nodes with zero double-counting, and `HostArena` slab vs caller-borrowed + post-promotion checks.
 
-use ibex_aot::{IBEX_AOT_ABI_VERSION, emit_c_module, fnv1a64};
+use ibex_aot::{EmitOptions, IBEX_AOT_ABI_VERSION, emit_c_module_with_options, fnv1a64};
 use ibex_compile::{CompileOptions, compile_source};
-use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL, FLAG_HOST_ARENA, StringExternalCell};
+use ibex_heap::{
+    ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL, FLAG_HOST_ARENA, StringExternalCell,
+};
 use ibex_inspect::{
     HeapSnapshotOptions, Profiler, ProfilerConfig, write_heap_snapshot,
     write_heap_snapshot_with_options,
 };
 use ibex_value::{HostCap, Value};
-use ibex_vm::abi::{CallFrame, DISPATCH_BUDGET, DISPATCH_OK, VmState};
+use ibex_vm::abi::IbexAotFn;
+use ibex_vm::inspect_hooks::{JsBoundaryKind, NativeCallee, ProfilerSink};
 use ibex_vm::{Vm, VmConfig, make_host_cap_fn};
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Minimal strict RFC 8259 JSON parser for validating streamed profiles/snapshots
@@ -78,17 +83,14 @@ impl<'a> JsonParser<'a> {
         assert_eq!(p.pos, p.bytes.len(), "trailing bytes in JSON");
         v
     }
-
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
             self.pos += 1;
         }
     }
-
     fn peek(&self) -> u8 {
         self.bytes[self.pos]
     }
-
     fn parse_val(&mut self) -> JsonVal {
         self.skip_ws();
         match self.peek() {
@@ -114,9 +116,8 @@ impl<'a> JsonParser<'a> {
             other => panic!("unexpected byte 0x{other:02x} at pos {}", self.pos),
         }
     }
-
     fn parse_obj(&mut self) -> JsonVal {
-        self.pos += 1; // '{'
+        self.pos += 1;
         let mut map = HashMap::new();
         self.skip_ws();
         if self.peek() == b'}' {
@@ -138,14 +139,13 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     break;
                 }
-                c => panic!("expected ',' or '}}' in object, got {}", c as char),
+                c => panic!("expected ',' or '}}', got {}", c as char),
             }
         }
         JsonVal::Obj(map)
     }
-
     fn parse_arr(&mut self) -> JsonVal {
-        self.pos += 1; // '['
+        self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == b']' {
@@ -161,12 +161,11 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     break;
                 }
-                c => panic!("expected ',' or ']' in array, got {}", c as char),
+                c => panic!("expected ',' or ']', got {}", c as char),
             }
         }
         JsonVal::Arr(items)
     }
-
     fn parse_str(&mut self) -> String {
         assert_eq!(self.bytes[self.pos], b'"');
         self.pos += 1;
@@ -195,10 +194,9 @@ impl<'a> JsonParser<'a> {
                         self.pos += 4;
                         out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                     }
-                    other => panic!("invalid JSON escape \\{}", other as char),
+                    other => panic!("invalid escape \\{}", other as char),
                 }
             } else {
-                // Handle UTF-8 sequences cleanly.
                 let start = self.pos - 1;
                 while self.pos < self.bytes.len()
                     && self.bytes[self.pos] != b'"'
@@ -211,7 +209,6 @@ impl<'a> JsonParser<'a> {
         }
         panic!("unterminated JSON string");
     }
-
     fn parse_int(&mut self) -> i64 {
         let start = self.pos;
         if self.bytes[self.pos] == b'-' {
@@ -238,6 +235,7 @@ fn compile_named(filename: &str, src: &str) -> Vec<u8> {
     .expect("JS compilation failed")
 }
 
+/// Strict Chrome DevTools / speedscope forward-interval `.cpuprofile` validator.
 fn validate_cpuprofile_schema(json_str: &str) -> JsonVal {
     let root = JsonParser::parse(json_str);
     let obj = root.as_obj();
@@ -266,38 +264,36 @@ fn validate_cpuprofile_schema(json_str: &str) -> JsonVal {
     for n in nodes {
         if let Some(children) = n.as_obj().get("children") {
             for c in children.as_arr() {
-                assert!(
-                    all_ids.contains(&c.as_i64()),
-                    "child id {} missing from nodes",
-                    c.as_i64()
-                );
+                assert!(all_ids.contains(&c.as_i64()), "child id missing from nodes");
             }
         }
     }
 
     let mut actual_hits = HashMap::<i64, i64>::new();
-    let mut sum_deltas = 0i64;
-    for (s, d) in samples.iter().zip(deltas.iter()) {
+    let mut ts = start_time;
+    for (i, (s, d)) in samples.iter().zip(deltas.iter()).enumerate() {
         let sid = s.as_i64();
         let dt = d.as_i64();
         assert!(all_ids.contains(&sid), "sample id {sid} missing from nodes");
         assert!(dt >= 0, "timeDelta must be non-negative");
+        if i == 0 {
+            assert_eq!(dt, 0, "first forward-interval timeDelta must be 0");
+        }
+        ts += dt;
         *actual_hits.entry(sid).or_insert(0) += 1;
-        sum_deltas += dt;
     }
+    assert!(end_time >= ts, "endTime ({end_time}) must be >= last sample timestamp ({ts})");
     for (&id, &declared) in &id_to_hit {
         let actual = actual_hits.get(&id).copied().unwrap_or(0);
-        assert_eq!(
-            declared, actual,
-            "node {id} hitCount mismatch: declared={declared}, actual={actual}"
-        );
+        assert_eq!(declared, actual, "node {id} hitCount mismatch");
     }
-    assert_eq!(end_time, start_time + sum_deltas, "endTime must equal startTime + sum(timeDeltas)");
 
     root
 }
 
-fn cpuprofile_time_by_fn(profile: &JsonVal) -> HashMap<String, i64> {
+/// Compute per-function wall time using exact Chrome DevTools / speedscope FORWARD intervals:
+/// sample `i` runs from `ts[i]` to `ts[i+1]` (and final sample runs from `ts[n-1]` to `endTime`).
+fn cpuprofile_forward_time_by_fn(profile: &JsonVal) -> HashMap<String, i64> {
     let obj = profile.as_obj();
     let mut id_to_fn = HashMap::new();
     for n in obj["nodes"].as_arr() {
@@ -306,10 +302,28 @@ fn cpuprofile_time_by_fn(profile: &JsonVal) -> HashMap<String, i64> {
         let fname = no["callFrame"].as_obj()["functionName"].as_str().to_owned();
         id_to_fn.insert(id, fname);
     }
+    let samples = obj["samples"].as_arr();
+    let deltas = obj["timeDeltas"].as_arr();
+    let start_time = obj["startTime"].as_i64();
+    let end_time = obj["endTime"].as_i64();
+
+    let mut timestamps = Vec::with_capacity(samples.len());
+    let mut ts = start_time;
+    for d in deltas {
+        ts += d.as_i64();
+        timestamps.push(ts);
+    }
+
     let mut totals = HashMap::new();
-    for (s, d) in obj["samples"].as_arr().iter().zip(obj["timeDeltas"].as_arr().iter()) {
-        let fname = &id_to_fn[&s.as_i64()];
-        *totals.entry(fname.clone()).or_insert(0) += d.as_i64();
+    for i in 0..samples.len() {
+        let next_ts = if i + 1 < samples.len() {
+            timestamps[i + 1]
+        } else {
+            end_time
+        };
+        let dur = next_ts - timestamps[i];
+        let fname = &id_to_fn[&samples[i].as_i64()];
+        *totals.entry(fname.clone()).or_insert(0) += dur;
     }
     totals
 }
@@ -351,62 +365,122 @@ globalThis.out = driver();
     let mut prof = Profiler::detach(&mut vm).expect("profiler attached");
     let mut cpu_bytes = Vec::new();
     prof.write_cpuprofile(&mut cpu_bytes).unwrap();
-    let cpu_json = String::from_utf8(cpu_bytes).unwrap();
-    let parsed = validate_cpuprofile_schema(&cpu_json);
+    let parsed = validate_cpuprofile_schema(&String::from_utf8(cpu_bytes).unwrap());
 
-    let nodes = parsed.as_obj()["nodes"].as_arr();
-    let hot_node = nodes
+    let hot_node = parsed.as_obj()["nodes"]
+        .as_arr()
         .iter()
         .find(|n| n.as_obj()["callFrame"].as_obj()["functionName"].as_str() == "hotLoop")
         .expect("expected hotLoop frame in .cpuprofile");
     let cf = hot_node.as_obj()["callFrame"].as_obj();
     assert_eq!(cf["url"].as_str(), "workload.js");
-    // Loop body is on 1-based lines 4..=6 -> 0-based lines 3..=5 in Chrome DevTools `.cpuprofile`!
     let line0 = cf["lineNumber"].as_i64();
     let col0 = cf["columnNumber"].as_i64();
-    assert!(
-        (3..=5).contains(&line0),
-        "expected hotLoop 0-based lineNumber in 3..=5, got {line0} (col {col0})"
-    );
+    assert!((3..=5).contains(&line0), "expected hotLoop 0-based lineNumber in 3..=5, got {line0}");
     assert!(col0 >= 0, "expected valid 0-based columnNumber, got {col0}");
 }
 
 // ---------------------------------------------------------------------------
-// 2. CPU Profile & Fuel Profile in AOT mode with exact file:line:col
+// 2. Real End-to-End Compiled AOT Profiler Test (`emit.rs` + `loop_opt.rs`)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn cpuprofile_aot_exact_file_line_col_and_emitted_cur_ip() {
+fn cpuprofile_real_compiled_aot_counted_and_backedge_loops_exact_line_col() {
+    // Exercise BOTH:
+    // 1. `countedLoop` -> lowered by `loop_opt.rs` (`emit_pure_numeric_loop` chunked refill)
+    // 2. `branchyLoop` -> lowered by `emit.rs` (`AOT_BACKEDGE` macro refill, branch defeats counted-loop opt)
     let src = "\
 // line 1
-function aotHotLoop(n) {
+function countedLoop(n) {
   let s = 0;
   for (let i = 0; i < n; i++) {
     s += i;
   }
   return s;
 }
-aotHotLoop(50000);
+function branchyLoop(n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    if ((i & 1) === 0) s += 1;
+    else s += 2;
+  }
+  return s;
+}
+globalThis.aotRes = countedLoop(40000) + branchyLoop(40000);
 ";
-    let ibc = compile_named("aot_bench.js", src);
+    let ibc = compile_named("real_aot.js", src);
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let mut compile_mask = vec![false; view.header.num_functions as usize];
+    for fid in 0..view.header.num_functions {
+        let meta = view.function_meta(fid).unwrap();
+        let name = view.string_to_rust(meta.name_str).unwrap_or_default();
+        if name == "countedLoop" || name == "branchyLoop" {
+            compile_mask[fid as usize] = true;
+        }
+    }
+    assert_eq!(compile_mask.iter().filter(|&&b| b).count(), 2);
 
-    // 1. Verify ibex-aot emits cold `vm->fp = fp; vm->cur_ip = fm->code + ...` in both
-    //    AOT_BACKEDGE and counted-loop chunk refills, and compiles cleanly with Clang/GCC.
-    let c_src = emit_c_module(&ibc).expect("emit_c_module failed");
-    assert!(
-        c_src.contains("vm->fp = fp; vm->cur_ip = fm->code + (target_pc); budget = ibex_slow_budget(vm);"),
-        "AOT_BACKEDGE must publish vm->fp and vm->cur_ip before ibex_slow_budget"
-    );
-    assert!(
-        c_src.contains("vm->fp = fp; vm->cur_ip = fm->code + "),
-        "loop_opt refill must publish vm->fp and vm->cur_ip before ibex_slow_budget"
+    let mut c_src = emit_c_module_with_options(
+        &ibc,
+        &EmitOptions {
+            emit_main: false,
+            embed_abi_header: true,
+            symbol_prefix: "real_aot".to_owned(),
+            compile_mask: Some(compile_mask),
+        },
+    )
+    .expect("emit_c_module_with_options failed");
+
+    // Append tiny C shim binding the real VM `ibex_slow_budget` + slow helpers via function pointers
+    // so the compiled `.so` invokes our in-process `Vm` + `Profiler` directly!
+    c_src.push_str(
+        r#"
+static uint32_t (*g_slow_budget)(VmState *) = NULL;
+static uint64_t (*g_slow_add)(VmState *, uint64_t, uint64_t) = NULL;
+static uint64_t (*g_slow_num_binop)(VmState *, uint32_t, uint64_t, uint64_t) = NULL;
+static uint32_t (*g_slow_lt)(VmState *, uint64_t, uint64_t) = NULL;
+static double (*g_slow_to_number)(VmState *, uint64_t) = NULL;
+static uint32_t (*g_slow_strict_eq)(VmState *, uint64_t, uint64_t) = NULL;
+static uint32_t (*g_slow_to_bool)(VmState *, uint64_t) = NULL;
+static uint64_t (*g_slow_load_str)(VmState *, uint32_t) = NULL;
+
+uint32_t ibex_slow_budget(VmState *vm) { return g_slow_budget(vm); }
+uint64_t ibex_slow_add(VmState *vm, uint64_t a, uint64_t b) { return g_slow_add(vm, a, b); }
+uint64_t ibex_slow_num_binop(VmState *vm, uint32_t op, uint64_t a, uint64_t b) { return g_slow_num_binop(vm, op, a, b); }
+uint32_t ibex_slow_lt(VmState *vm, uint64_t a, uint64_t b) { return g_slow_lt(vm, a, b); }
+double ibex_slow_to_number(VmState *vm, uint64_t v) { return g_slow_to_number(vm, v); }
+uint32_t ibex_slow_strict_eq(VmState *vm, uint64_t a, uint64_t b) { return g_slow_strict_eq(vm, a, b); }
+uint32_t ibex_slow_to_bool(VmState *vm, uint64_t v) { return g_slow_to_bool(vm, v); }
+uint64_t ibex_slow_load_str(VmState *vm, uint32_t sid) { return g_slow_load_str(vm, sid); }
+
+void real_aot_bind_rt(
+    uint32_t (*budget_fn)(VmState *),
+    uint64_t (*add_fn)(VmState *, uint64_t, uint64_t),
+    uint64_t (*binop_fn)(VmState *, uint32_t, uint64_t, uint64_t),
+    uint32_t (*lt_fn)(VmState *, uint64_t, uint64_t),
+    double (*to_num_fn)(VmState *, uint64_t),
+    uint32_t (*seq_fn)(VmState *, uint64_t, uint64_t),
+    uint32_t (*to_bool_fn)(VmState *, uint64_t),
+    uint64_t (*load_str_fn)(VmState *, uint32_t)
+) {
+    g_slow_budget = budget_fn;
+    g_slow_add = add_fn;
+    g_slow_num_binop = binop_fn;
+    g_slow_lt = lt_fn;
+    g_slow_to_number = to_num_fn;
+    g_slow_strict_eq = seq_fn;
+    g_slow_to_bool = to_bool_fn;
+    g_slow_load_str = load_str_fn;
+}
+"#,
     );
 
-    let tmp_dir = std::env::temp_dir().join(format!("ibex-inspect-aot-{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!("ibex-inspect-real-aot-{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    let c_path = tmp_dir.join("aot_bench.c");
-    let obj_path = tmp_dir.join("aot_bench.o");
+    let c_path = tmp_dir.join("real_aot.c");
+    let so_path = tmp_dir.join("libreal_aot.so");
     std::fs::write(&c_path, &c_src).unwrap();
+
     let cc_bin = if Command::new("clang").arg("--version").output().is_ok() {
         "clang"
     } else {
@@ -414,99 +488,81 @@ aotHotLoop(50000);
     };
     let status = Command::new(cc_bin)
         .args([
-            "-c",
             "-O2",
+            "-shared",
+            "-fPIC",
             "-std=gnu11",
             "-Wall",
             "-Wextra",
             "-Wno-unused-function",
             "-Werror",
             "-o",
-            obj_path.to_str().unwrap(),
+            so_path.to_str().unwrap(),
             c_path.to_str().unwrap(),
+            "-lm",
         ])
         .status()
         .expect("failed to invoke C compiler");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    assert!(status.success(), "emitted AOT C code must compile cleanly with -Wall -Wextra -Werror");
+    assert!(status.success(), "real AOT shared object build failed");
 
-    // 2. Execute a registered AOT function in-process that follows the exact AOT refill protocol
-    //    (publishing `vm->fp = fp; vm->cur_ip = fm->code + loop_pc; ibex_slow_budget(vm)`)
-    //    and verify the profiler captures exact `aot_bench.js:<line>:<col>`!
-    unsafe extern "C" {
-        fn ibex_slow_budget(state: *mut VmState) -> u32;
-    }
-
-    // Locate aotHotLoop's fn_id and loop-top bytecode PC from the compiled .ibc debug table.
-    let view = ibex_bc::verify_module_header(&ibc).unwrap();
-    let mut aot_fn_id = None;
-    for fid in 0..view.header.num_functions {
-        let meta = view.function_meta(fid).unwrap();
-        if view.string_to_rust(meta.name_str).as_deref() == Some("aotHotLoop") {
-            aot_fn_id = Some(fid);
-            break;
-        }
-    }
-    let aot_fn_id = aot_fn_id.expect("aotHotLoop function not found");
-    // Find a PC inside aotHotLoop mapped to 1-based line 4 or 5 (the loop).
-    let meta = view.function_meta(aot_fn_id).unwrap();
-    let mut loop_pc = 0u32;
-    for pc in 0..meta.code_len {
-        if let Some((line, _)) = view.lookup_line(aot_fn_id, pc)
-            && (line == 4 || line == 5)
-        {
-            loop_pc = pc;
-            break;
-        }
-    }
-    assert!(loop_pc > 0, "expected non-zero loop PC in aotHotLoop");
-    static TARGET_LOOP_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    TARGET_LOOP_PC.store(loop_pc, std::sync::atomic::Ordering::Relaxed);
-
-    unsafe extern "C" fn mock_aot_hot_loop(
-        vm: *mut VmState,
-        fp: *mut CallFrame,
-        out_ret: *mut u64,
-    ) -> i32 {
-        unsafe {
-            let n = f64::from_bits(*(*fp).regs) as u64;
-            let mut budget = (*vm).fuel_budget_left;
-            let fm = (*vm).funcs.add((*fp).fn_id as usize);
-            let target_pc = TARGET_LOOP_PC.load(std::sync::atomic::Ordering::Relaxed) as usize;
-            let mut sum = 0u64;
-            for i in 0..n {
-                sum += i;
-                if i + 1 < n {
-                    budget -= 1;
-                    if budget == 0 {
-                        (*vm).fp = fp;
-                        (*vm).cur_ip = (*fm).code.add(target_pc);
-                        budget = ibex_slow_budget(vm);
-                        if budget == 0 {
-                            (*vm).fuel_budget_left = 0;
-                            return DISPATCH_BUDGET;
-                        }
-                    }
-                }
+    let c_so_path = CString::new(so_path.to_str().unwrap()).unwrap();
+    let dl = unsafe { libc::dlopen(c_so_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if dl.is_null() {
+        let err = unsafe {
+            let p = libc::dlerror();
+            if p.is_null() {
+                "unknown dlopen error".to_owned()
+            } else {
+                std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
             }
-            (*vm).fuel_budget_left = budget;
-            *out_ret = (sum as f64).to_bits();
-            DISPATCH_OK
-        }
+        };
+        panic!("dlopen failed for real AOT .so: {err}");
     }
 
-    let mut fns = vec![None; view.header.num_functions as usize];
-    fns[aot_fn_id as usize] = Some(mock_aot_hot_loop as ibex_vm::abi::IbexAotFn);
-    let hash = fnv1a64(&ibc);
+    type BindRtFn = unsafe extern "C" fn(
+        unsafe extern "C" fn(*mut ibex_vm::abi::VmState) -> u32,
+        unsafe extern "C" fn(*mut ibex_vm::abi::VmState, u64, u64) -> u64,
+        unsafe extern "C" fn(*mut ibex_vm::abi::VmState, u32, u64, u64) -> u64,
+        unsafe extern "C" fn(*mut ibex_vm::abi::VmState, u64, u64) -> u32,
+        unsafe extern "C" fn(*mut ibex_vm::abi::VmState, u64) -> f64,
+        unsafe extern "C" fn(*mut ibex_vm::abi::VmState, u64, u64) -> u32,
+        unsafe extern "C" fn(*mut ibex_vm::abi::VmState, u64) -> u32,
+        unsafe extern "C" fn(*mut ibex_vm::abi::VmState, u32) -> u64,
+    );
 
-    // Run without profiler first to record baseline exact fuel.
+    let bind_sym = CString::new("real_aot_bind_rt").unwrap();
+    let fns_sym = CString::new("real_aot_fns").unwrap();
+    let num_sym = CString::new("real_aot_num_fns").unwrap();
+
+    let fns_vec: Vec<Option<IbexAotFn>> = unsafe {
+        let bind_ptr = libc::dlsym(dl, bind_sym.as_ptr());
+        assert!(!bind_ptr.is_null());
+        let bind_fn: BindRtFn = core::mem::transmute(bind_ptr);
+        bind_fn(
+            ibex_vm::slow::ibex_slow_budget,
+            ibex_vm::slow::ibex_slow_add,
+            ibex_vm::slow::ibex_slow_num_binop,
+            ibex_vm::slow::ibex_slow_lt,
+            ibex_vm::slow::ibex_slow_to_number,
+            ibex_vm::slow::ibex_slow_strict_eq,
+            ibex_vm::slow::ibex_slow_to_bool,
+            ibex_vm::slow::ibex_slow_load_str,
+        );
+        let num_fns = *(libc::dlsym(dl, num_sym.as_ptr()) as *const usize);
+        let fns_ptr = libc::dlsym(dl, fns_sym.as_ptr()) as *const Option<IbexAotFn>;
+        core::slice::from_raw_parts(fns_ptr, num_fns).to_vec()
+    };
+
+    let hash = fnv1a64(&ibc);
+    // Baseline run without profiler
     let mut vm_base = Vm::new(VmConfig::default()).unwrap();
-    let base_res = vm_base
-        .run_aot_module(ibc.clone(), hash, IBEX_AOT_ABI_VERSION, &fns)
+    vm_base
+        .run_aot_module(ibc.clone(), hash, IBEX_AOT_ABI_VERSION, &fns_vec)
         .unwrap();
+    let base_res = vm_base.get_global("aotRes").as_f64();
     let base_fuel = vm_base.fuel_spent();
 
-    // Run WITH profiler attached — exact fuel must be untouched (DEFAULT_FUEL_SLICE unmutated!).
+    // Profiled run with REAL compiled AOT functions!
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     Profiler::attach(
         &mut vm,
@@ -516,40 +572,53 @@ aotHotLoop(50000);
             record_fuel: true,
         },
     );
-    let aot_res = vm
-        .run_aot_module(ibc, hash, IBEX_AOT_ABI_VERSION, &fns)
+    vm.run_aot_module(ibc, hash, IBEX_AOT_ABI_VERSION, &fns_vec)
         .unwrap();
-    assert_eq!(aot_res.as_f64(), base_res.as_f64());
-    assert_eq!(vm.fuel_spent(), base_fuel, "profiler must NEVER alter deterministic fuel");
+    assert_eq!(vm.get_global("aotRes").as_f64(), base_res);
+    assert_eq!(vm.fuel_spent(), base_fuel, "AOT profiler must preserve exact fuel");
 
     let mut prof = Profiler::detach(&mut vm).unwrap();
     let mut cpu_bytes = Vec::new();
     prof.write_cpuprofile(&mut cpu_bytes).unwrap();
-    let cpu_json = String::from_utf8(cpu_bytes).unwrap();
-    let parsed = validate_cpuprofile_schema(&cpu_json);
+    let parsed = validate_cpuprofile_schema(&String::from_utf8(cpu_bytes).unwrap());
 
-    let aot_node = parsed.as_obj()["nodes"]
-        .as_arr()
+    let nodes = parsed.as_obj()["nodes"].as_arr();
+    let counted_node = nodes
         .iter()
-        .find(|n| n.as_obj()["callFrame"].as_obj()["functionName"].as_str() == "aotHotLoop")
-        .expect("expected aotHotLoop in AOT .cpuprofile");
-    let cf = aot_node.as_obj()["callFrame"].as_obj();
-    assert_eq!(cf["url"].as_str(), "aot_bench.js");
-    let line0 = cf["lineNumber"].as_i64();
+        .find(|n| n.as_obj()["callFrame"].as_obj()["functionName"].as_str() == "countedLoop")
+        .expect("expected real AOT countedLoop in .cpuprofile");
+    let counted_cf = counted_node.as_obj()["callFrame"].as_obj();
+    assert_eq!(counted_cf["url"].as_str(), "real_aot.js");
+    let counted_line0 = counted_cf["lineNumber"].as_i64();
     assert!(
-        line0 == 3 || line0 == 4,
-        "expected AOT aotHotLoop 0-based line 3 or 4, got {line0}"
+        (3..=5).contains(&counted_line0),
+        "countedLoop 0-based lineNumber should be in 3..=5, got {counted_line0}"
     );
+
+    let branchy_node = nodes
+        .iter()
+        .find(|n| n.as_obj()["callFrame"].as_obj()["functionName"].as_str() == "branchyLoop")
+        .expect("expected real AOT branchyLoop in .cpuprofile");
+    let branchy_cf = branchy_node.as_obj()["callFrame"].as_obj();
+    assert_eq!(branchy_cf["url"].as_str(), "real_aot.js");
+    let branchy_line0 = branchy_cf["lineNumber"].as_i64();
+    assert!(
+        (10..=13).contains(&branchy_line0),
+        "branchyLoop 0-based lineNumber should be in 10..=13, got {branchy_line0}"
+    );
+
+    unsafe {
+        libc::dlclose(dl);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 // ---------------------------------------------------------------------------
-// 3. Slow JSON.parse & HostCap wall-clock attribution (no misattribution!)
+// 3. Forward-Interval Slow JSON.parse & HostCap Attribution (M1 & M5)
 // ---------------------------------------------------------------------------
 
 #[test]
 fn cpuprofile_attributes_slow_json_parse_and_host_cap_to_own_frames() {
-    // Build a substantial JSON string so JSON.parse takes measurable wall time,
-    // plus a HostCap that sleeps 15ms, followed immediately by a short JS loop `postLoop`.
     let src = r#"
 function postLoop() {
   let x = 0;
@@ -567,7 +636,6 @@ function runAll(bigJson) {
     let ibc = compile_named("native_attr.js", src);
     let mut vm = Vm::new(VmConfig::default()).unwrap();
 
-    // Register a HostCap that sleeps 15ms to simulate a slow Rust/host I/O or DB call.
     vm.host_cap_handler = Some(Box::new(|_vm, cap, args| {
         assert_eq!(cap.0, 99);
         std::thread::sleep(Duration::from_millis(15));
@@ -577,7 +645,6 @@ function runAll(bigJson) {
     let cap_fn = make_host_cap_fn(&mut vm, "slowHostWork", HostCap(99)).unwrap();
     vm.set_global("slowHostWork", cap_fn).unwrap();
 
-    // Build a JSON payload with 2,500 objects.
     let mut big_json = String::from("{\"items\":[");
     for i in 0..2500 {
         if i > 0 {
@@ -588,7 +655,11 @@ function runAll(bigJson) {
     big_json.push_str("]}");
     let json_val = Value::from_string(vm.alloc_str(&big_json).unwrap());
 
+    // Sleep 20ms AFTER attaching profiler but BEFORE JS execution to verify TopLevelEnter
+    // resets the host gap and does NOT charge host setup time to JS!
     Profiler::attach(&mut vm, ProfilerConfig::default());
+    std::thread::sleep(Duration::from_millis(20));
+
     vm.run_module(ibc).unwrap();
     let res = vm.call_global("runAll", &[json_val]).unwrap();
     assert!(res.as_f64().unwrap() > 2500.0);
@@ -596,84 +667,112 @@ function runAll(bigJson) {
     let mut prof = Profiler::detach(&mut vm).unwrap();
     let mut cpu_bytes = Vec::new();
     prof.write_cpuprofile(&mut cpu_bytes).unwrap();
-    let cpu_json = String::from_utf8(cpu_bytes).unwrap();
-    let parsed = validate_cpuprofile_schema(&cpu_json);
-    let by_fn = cpuprofile_time_by_fn(&parsed);
+    let parsed = validate_cpuprofile_schema(&String::from_utf8(cpu_bytes).unwrap());
+    let by_fn = cpuprofile_forward_time_by_fn(&parsed);
 
     let host_us = by_fn.get("HostCap:slowHostWork").copied().unwrap_or(0);
     let json_us = by_fn.get("JSON.parse").copied().unwrap_or(0);
+    let run_all_us = by_fn.get("runAll").copied().unwrap_or(0);
     let post_us = by_fn.get("postLoop").copied().unwrap_or(0);
+    let mod_us = by_fn.get("<module>").copied().unwrap_or(0);
 
     assert!(
         host_us >= 10_000,
-        "HostCap:slowHostWork should be attributed >= 10ms, got {host_us}us (all: {by_fn:?})"
+        "HostCap:slowHostWork must receive >= 10ms via forward intervals, got {host_us}us (all: {by_fn:?})"
     );
     assert!(
         json_us > 0,
-        "JSON.parse should be attributed positive wall time in its own frame (all: {by_fn:?})"
+        "JSON.parse must receive positive forward-interval time (all: {by_fn:?})"
+    );
+    assert!(
+        run_all_us < host_us / 2,
+        "JS caller runAll ({run_all_us}us) must NOT steal HostCap ({host_us}us) wall time!"
     );
     assert!(
         post_us < host_us / 2,
-        "postLoop ({post_us}us) must NOT inherit HostCap:slowHostWork ({host_us}us) wall time!"
+        "postLoop ({post_us}us) must NOT inherit HostCap ({host_us}us) wall time!"
+    );
+    assert!(
+        mod_us < 10_000,
+        "<module> ({mod_us}us) must NOT inherit the 20ms pre-execution host sleep!"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 4. Native-to-JS re-entry (Array.prototype.map) attribution
+// 4. Deterministic Fuel Parity with Getter/Setter Re-Entry (M2) + Custom Sink Safety
 // ---------------------------------------------------------------------------
 
 #[test]
-fn cpuprofile_reentrant_array_map_callback_attributed() {
+fn deterministic_fuel_parity_with_getter_setter_reentry_profiler_on_vs_off() {
     let src = r#"
+let backing = 0;
+const box = {};
+Object.defineProperty(box, "val", {
+  get() { return backing + 1; },
+  set(v) { backing = v; }
+});
+let total = 0;
+for (let i = 0; i < 20000; i++) {
+  if ((i & 511) === 0) {
+    box.val = i;
+    total += box.val;
+  } else {
+    total += i & 3;
+  }
+}
+globalThis.out = total;
+"#;
+    let ibc = compile_named("getter_fuel.js", src);
+
+    let mut vm_off = Vm::new(VmConfig::default()).unwrap();
+    vm_off.run_module(ibc.clone()).unwrap();
+    let off_res = vm_off.get_global("out").as_f64();
+    let off_fuel = vm_off.fuel_spent();
+
+    let mut vm_on = Vm::new(VmConfig::default()).unwrap();
+    Profiler::attach(&mut vm_on, ProfilerConfig::default());
+    vm_on.run_module(ibc).unwrap();
+    let on_res = vm_on.get_global("out").as_f64();
+    let on_fuel = vm_on.fuel_spent();
+
+    assert_eq!(on_res, off_res);
+    assert_eq!(
+        on_fuel, off_fuel,
+        "profiler must have ZERO fuel drift even across slice refills + getter/setter re-entry"
+    );
+
+    // Also verify `Profiler::detach` leaves a custom non-`Profiler` sink untouched!
+    struct DummySink;
+    impl ProfilerSink for DummySink {
+        fn on_js_boundary(&mut self, _: &Vm, _: JsBoundaryKind, _: Instant, _: u64) {}
+        fn on_native_enter(&mut self, _: &Vm, _: NativeCallee, _: Instant, _: u64) {}
+        fn on_native_exit(&mut self, _: &Vm, _: NativeCallee, _: Instant, _: u64) {}
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> {
+            self
+        }
+    }
+    let _ = Profiler::detach(&mut vm_on).unwrap();
+    vm_on.set_profiler(Some(Box::new(DummySink)));
+    assert!(Profiler::detach(&mut vm_on).is_none());
+    assert!(
+        vm_on.profiler.is_some(),
+        "Profiler::detach must preserve non-Profiler custom sinks"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Re-entrant Array.prototype.map & Deterministic `.folded` Fuel Profile
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cpuprofile_reentrant_array_map_and_deterministic_folded_fuel() {
+    let src = "\
 function doubleVal(x) {
   return x * 2 + 1;
 }
-function runMap() {
-  const arr = [];
-  for (let i = 0; i < 200; i++) arr.push(i);
-  return arr.map(doubleVal).length;
-}
-globalThis.out = runMap();
-"#;
-    let ibc = compile_named("reentry.js", src);
-    let mut vm = Vm::new(VmConfig::default()).unwrap();
-    Profiler::attach(
-        &mut vm,
-        ProfilerConfig {
-            sample_interval_us: 0,
-            record_cpu: true,
-            record_fuel: true,
-        },
-    );
-    vm.run_module(ibc).unwrap();
-    assert_eq!(vm.get_global("out").as_f64(), Some(200.0));
-
-    let mut prof = Profiler::detach(&mut vm).unwrap();
-    let mut cpu_bytes = Vec::new();
-    prof.write_cpuprofile(&mut cpu_bytes).unwrap();
-    let parsed = validate_cpuprofile_schema(&String::from_utf8(cpu_bytes).unwrap());
-    let fn_names: HashSet<String> = parsed.as_obj()["nodes"]
-        .as_arr()
-        .iter()
-        .map(|n| n.as_obj()["callFrame"].as_obj()["functionName"].as_str().to_owned())
-        .collect();
-    assert!(
-        fn_names.contains("Array.prototype.map"),
-        "expected Array.prototype.map in nodes: {fn_names:?}"
-    );
-    assert!(
-        fn_names.contains("doubleVal"),
-        "expected re-entrant JS callback doubleVal in nodes: {fn_names:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// 5. Deterministic `.folded` fuel profile byte-identical across runs
-// ---------------------------------------------------------------------------
-
-#[test]
-fn fuel_profile_folded_is_byte_identical_across_runs() {
-    let src = "\
 function inner(k) {
   let acc = 0;
   for (let i = 0; i < k; i++) {
@@ -681,47 +780,63 @@ function inner(k) {
   }
   return acc;
 }
-function outer() {
-  let total = 0;
-  for (let j = 0; j < 3; j++) {
-    total += inner(20000);
-  }
-  return total;
+function runAll() {
+  const arr = [];
+  for (let i = 0; i < 200; i++) arr.push(i);
+  return arr.map(doubleVal).length + inner(20000);
 }
-globalThis.out = outer();
+globalThis.out = runAll();
 ";
     let ibc = compile_named("det.js", src);
 
-    let run_once = |bytes: Vec<u8>| -> (String, u64) {
+    let run_once = |bytes: Vec<u8>| -> (String, String, u64) {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
-        Profiler::attach(&mut vm, ProfilerConfig::default());
+        Profiler::attach(
+            &mut vm,
+            ProfilerConfig {
+                sample_interval_us: 0,
+                record_cpu: true,
+                record_fuel: true,
+            },
+        );
         vm.run_module(bytes).unwrap();
-        assert!(vm.get_global("out").as_f64().unwrap() > 0.0);
-        let prof = Profiler::detach(&mut vm).unwrap();
-        let mut out = Vec::new();
-        prof.write_folded_fuel(&mut out).unwrap();
-        (String::from_utf8(out).unwrap(), vm.fuel_spent())
+        assert!(vm.get_global("out").as_f64().unwrap() > 200.0);
+        let mut prof = Profiler::detach(&mut vm).unwrap();
+        let mut folded = Vec::new();
+        prof.write_folded_fuel(&mut folded).unwrap();
+        let mut cpu = Vec::new();
+        prof.write_cpuprofile(&mut cpu).unwrap();
+        (
+            String::from_utf8(folded).unwrap(),
+            String::from_utf8(cpu).unwrap(),
+            vm.fuel_spent(),
+        )
     };
 
-    let (folded1, fuel1) = run_once(ibc.clone());
-    let (folded2, fuel2) = run_once(ibc);
+    let (folded1, cpu1, fuel1) = run_once(ibc.clone());
+    let (folded2, _cpu2, fuel2) = run_once(ibc);
 
     assert_eq!(fuel1, fuel2);
     assert_eq!(folded1, folded2, "deterministic .folded fuel profiles must be byte-identical");
-    assert!(!folded1.is_empty(), "folded fuel profile must not be empty");
-    assert!(
-        folded1.contains("inner (det.js:"),
-        "folded stack should contain inner with file:line:col, got:\n{folded1}"
-    );
+    assert!(folded1.contains("inner (det.js:"));
     let recorded_sum: u64 = folded1
         .lines()
         .map(|l| l.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap())
         .sum();
     assert_eq!(recorded_sum, fuel1, "folded fuel sum must equal exact vm.fuel_spent()");
+
+    let parsed = validate_cpuprofile_schema(&cpu1);
+    let fn_names: HashSet<String> = parsed.as_obj()["nodes"]
+        .as_arr()
+        .iter()
+        .map(|n| n.as_obj()["callFrame"].as_obj()["functionName"].as_str().to_owned())
+        .collect();
+    assert!(fn_names.contains("Array.prototype.map"));
+    assert!(fn_names.contains("doubleVal"));
 }
 
 // ---------------------------------------------------------------------------
-// 6. Streaming `.heapsnapshot` structural validator & semantic retention tests
+// 6. Streaming `.heapsnapshot` Validator, Ephemeron, Bound Callbacks, HostArena
 // ---------------------------------------------------------------------------
 
 struct ValidatedSnapshot {
@@ -742,10 +857,8 @@ impl ValidatedSnapshot {
         let snap = ro["snapshot"].as_obj();
         let meta = snap["meta"].as_obj();
 
-        let node_fields = meta["node_fields"].as_arr();
-        let edge_fields = meta["edge_fields"].as_arr();
-        assert_eq!(node_fields.len(), 7, "expected 7 V8 node_fields");
-        assert_eq!(edge_fields.len(), 3, "expected 3 V8 edge_fields");
+        assert_eq!(meta["node_fields"].as_arr().len(), 7);
+        assert_eq!(meta["edge_fields"].as_arr().len(), 3);
 
         let node_types_meta: Vec<String> = meta["node_types"].as_arr()[0]
             .as_arr()
@@ -768,16 +881,8 @@ impl ValidatedSnapshot {
             .map(|v| v.as_str().to_owned())
             .collect();
 
-        assert_eq!(
-            nodes.len(),
-            node_count * 7,
-            "nodes.len() must equal node_count * node_fields.len()"
-        );
-        assert_eq!(
-            edges.len(),
-            edge_count * 3,
-            "edges.len() must equal edge_count * edge_fields.len()"
-        );
+        assert_eq!(nodes.len(), node_count * 7);
+        assert_eq!(edges.len(), edge_count * 3);
 
         let mut seen_ids = HashSet::new();
         let mut cursor = 0usize;
@@ -789,29 +894,26 @@ impl ValidatedSnapshot {
             let id = nodes[base + 2];
             let self_size = nodes[base + 3];
             let ec = nodes[base + 4] as usize;
-            assert!(ntype < node_types_meta.len(), "invalid node type {ntype}");
-            assert!(name_idx < strings.len(), "invalid node name string index {name_idx}");
-            assert!(id > 0 && seen_ids.insert(id), "node id {id} must be unique & positive");
-            assert!(self_size >= 0, "negative self_size");
+            assert!(ntype < node_types_meta.len());
+            assert!(name_idx < strings.len());
+            assert!(id > 0 && seen_ids.insert(id), "duplicate/invalid node id {id}");
+            assert!(self_size >= 0);
             node_edge_ranges.push((cursor, cursor + ec));
             cursor += ec;
         }
-        assert_eq!(cursor, edge_count, "sum of per-node edge_count must equal snapshot.edge_count");
+        assert_eq!(cursor, edge_count);
 
         for ei in 0..edge_count {
             let base = ei * 3;
             let etype = edges[base] as usize;
             let name_or_idx = edges[base + 1] as usize;
             let to_node = edges[base + 2] as usize;
-            assert!(etype < edge_types_meta.len(), "invalid edge type {etype}");
-            assert_eq!(to_node % 7, 0, "edge to_node {to_node} must be a multiple of 7");
-            assert!(to_node < nodes.len(), "edge to_node {to_node} out of bounds");
+            assert!(etype < edge_types_meta.len());
+            assert_eq!(to_node % 7, 0);
+            assert!(to_node < nodes.len());
             let etype_name = &edge_types_meta[etype];
             if etype_name != "element" && etype_name != "hidden" {
-                assert!(
-                    name_or_idx < strings.len(),
-                    "edge string index {name_or_idx} out of bounds (type={etype_name})"
-                );
+                assert!(name_or_idx < strings.len());
             }
         }
 
@@ -856,9 +958,8 @@ impl ValidatedSnapshot {
 }
 
 #[test]
-fn heapsnapshot_structural_props_weak_externals_host_roots_and_gc() {
+fn heapsnapshot_roots_ephemerons_bound_callbacks_externals_and_gc() {
     let src = r#"
-// Live global object with inline AND overflow (>4) named properties
 globalThis.rootHolder = {
   mySecretKey: { tag: "inline_val" },
   p2: { v: 2 },
@@ -868,23 +969,28 @@ globalThis.rootHolder = {
   overflowProp9: { tag: "overflow_val" }
 };
 
-// WeakMap & WeakSet with a live key and a dead key
+// WeakMap & WeakSet: live key holds a private value reachable ONLY via WeakMap ephemeron!
 globalThis.liveKey = { k: 1 };
 globalThis.wm = new WeakMap();
-globalThis.wm.set(globalThis.liveKey, { secretWeakVal: "kept" });
-globalThis.wm.set({ ephemeralKey: true }, { deadWeakVal: "gone" });
-
+globalThis.wm.set(globalThis.liveKey, { secretWeakVal: "ephemeron_" + "private_" + "val" });
+globalThis.wm.set({ ephemeralKey: true }, { deadWeakVal: "dead_" + "ephemeron_" + "val" });
 globalThis.ws = new WeakSet();
 globalThis.ws.add(globalThis.liveKey);
-globalThis.ws.add({ ephemeralSetKey: true });
+
+// Bound callback: one live (retained by globalThis.liveBound), one dead (unreferenced!)
+function greet(a) { return a; }
+globalThis.liveBound = greet.bind(null, { liveBoundProp: "live_" + "bound_" + "cap" });
+(function makeDeadBound() {
+  const dead = greet.bind(null, { deadBoundProp: "dead_" + "bound_" + "cap" });
+  return typeof dead;
+})();
 
 // Large ArrayBuffer (>16 KiB ExternalPayload) shared by two TypedArray views
 globalThis.sharedBuf = new ArrayBuffer(32768);
 globalThis.viewA = new Uint8Array(globalThis.sharedBuf, 0, 16384);
 globalThis.viewB = new Uint8Array(globalThis.sharedBuf, 16384, 16384);
 
-// Unrooted garbage that MUST be reclaimed by the compacting snapshot
-// (constructed dynamically so it is not pinned in the module's literal string pool!)
+// Unrooted garbage
 (function allocGarbage() {
   const trash = { reclaimedGarbageProp: "reclaimed_" + "garbage_" + "sentinel" };
   return trash.reclaimedGarbageProp.length;
@@ -894,17 +1000,46 @@ globalThis.viewB = new Uint8Array(globalThis.sharedBuf, 16384, 16384);
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     vm.run_module(ibc).unwrap();
 
-    // Also attach a second ArrayBufferCell sharing the exact same ExternalPayload ext_id
-    // to prove zero double-counting when two JS wrappers share one backing buffer!
+    // Verify `collect_first: false` BEFORE major GC:
+    // 1. WeakMap ephemeron fixpoint keeps `ephemeron_private_val` reachable via strong `key -> value` edge!
+    // 2. Dead bound callback's `dead_bound_cap` is NOT pulled in as a GC root (M3)!
+    {
+        let mut non_compacting = Vec::new();
+        write_heap_snapshot_with_options(
+            &mut vm,
+            &HeapSnapshotOptions {
+                collect_first: false,
+            },
+            &mut non_compacting,
+        )
+        .unwrap();
+        let vs_nc = ValidatedSnapshot::parse_and_validate(&String::from_utf8(non_compacting).unwrap());
+        let has_ephem_val = (0..vs_nc.node_count)
+            .any(|ni| vs_nc.node_name(ni) == "ephemeron_private_val");
+        let has_dead_bound = (0..vs_nc.node_count)
+            .any(|ni| vs_nc.node_name(ni) == "dead_bound_cap");
+        let has_ephem_strong_edge = (0..vs_nc.node_count).any(|ni| {
+            vs_nc
+                .edges_of(ni)
+                .iter()
+                .any(|(t, l, _)| *t == "internal" && l.starts_with("weakmap_value@"))
+        });
+        assert!(has_ephem_val, "collect_first: false BFS must retain WeakMap ephemeron value");
+        assert!(has_ephem_strong_edge, "WeakMap live key must emit strong key -> value edge");
+        assert!(
+            !has_dead_bound,
+            "collect_first: false must NOT treat bound_callbacks as GC roots (dead capture leaked!)"
+        );
+    }
+
+    // Add second ArrayBuffer wrapper sharing the same ExternalPayload ext_id (zero double-counting).
     let shared_ab_ptr = vm.get_global("sharedBuf").as_ptr().unwrap();
     let (ext_id, ext_data_ptr) = unsafe {
         let ab = &*(vm.heap.ptr_to_raw(shared_ab_ptr) as *const ArrayBufferCell);
         assert_ne!(ab.header.flags() & FLAG_EXTERNAL, 0);
         (ab.ext_id, ab.data_ptr)
     };
-    let alias_ab = vm
-        .alloc_gc(core::mem::size_of::<ArrayBufferCell>())
-        .unwrap();
+    let alias_ab = vm.alloc_gc(core::mem::size_of::<ArrayBufferCell>()).unwrap();
     unsafe {
         let ab = vm.heap.ptr_to_raw(alias_ab) as *mut ArrayBufferCell;
         (*ab).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 32768);
@@ -915,176 +1050,212 @@ globalThis.viewB = new Uint8Array(globalThis.sharedBuf, 16384, 16384);
     vm.set_global("sharedBufAlias", Value::from_object(alias_ab))
         .unwrap();
 
-    // Pin a persistent Tier-3 HostRoot (NOT reachable from globalThis!)
+    // Pin a persistent Tier-3 HostRoot
     let obj_proto = vm.roots.intrinsics.object_proto;
     let host_obj_ptr = ibex_vm::object::alloc_object_with_proto(&mut vm, obj_proto, 4).unwrap();
-    let host_obj_val = Value::from_object(host_obj_ptr);
-    let h_root = vm.pin_host_root(host_obj_val, 7);
+    let h_root = vm.pin_host_root(Value::from_object(host_obj_ptr), 7);
     let sentinel_str = Value::from_string(vm.alloc_str("pinned_by_host_sentinel").unwrap());
     let prop_atom = vm.roots.atoms.intern("pinnedByHost");
     let live_host_ptr = vm.read_host_root(&h_root).unwrap().as_ptr().unwrap();
     ibex_vm::object::put_own_prop_unchecked(&mut vm, live_host_ptr, prop_atom, sentinel_str)
         .unwrap();
 
-    // Stream compacting .heapsnapshot directly into Vec<u8>
+    // Compacting snapshot (`collect_first: true`)
     let mut snap_bytes = Vec::new();
     let stats = write_heap_snapshot(&mut vm, &mut snap_bytes).unwrap();
-    let snap_json = String::from_utf8(snap_bytes).unwrap();
-    let vs = ValidatedSnapshot::parse_and_validate(&snap_json);
-
+    let vs = ValidatedSnapshot::parse_and_validate(&String::from_utf8(snap_bytes).unwrap());
     assert_eq!(vs.node_count, stats.node_count);
     assert_eq!(vs.edge_count, stats.edge_count);
 
-    // 1. Verify real JS property names on both inline (`mySecretKey`) and overflow (`overflowProp9`)!
-    let mut found_inline_prop = false;
-    let mut found_overflow_prop = false;
-    let mut found_weak_edge = false;
+    // Verify V8 DevTools root structure: Node 0 has `(GC roots)` AND direct user-root `globalThis`!
+    let root0_targets: Vec<&str> = vs
+        .edges_of(0)
+        .into_iter()
+        .map(|(_, _, t)| vs.node_name(t))
+        .collect();
+    assert!(root0_targets.contains(&"(GC roots)"));
+    assert!(
+        root0_targets.contains(&"globalThis"),
+        "Node 0 must have direct user-root edge to globalThis, got {root0_targets:?}"
+    );
+
+    let mut found_inline = false;
+    let mut found_overflow = false;
+    let mut found_weak = false;
+    let mut found_ephem_strong = false;
     let mut found_host_prop = false;
-    let mut found_reclaimed_garbage = false;
+    let mut found_garbage = false;
+    let mut found_dead_ephem = false;
 
     for ni in 0..vs.node_count {
-        if vs.node_name(ni).contains("reclaimed_garbage_sentinel") {
-            found_reclaimed_garbage = true;
+        let name = vs.node_name(ni);
+        if name.contains("reclaimed_garbage_sentinel") {
+            found_garbage = true;
+        }
+        if name.contains("dead_ephemeron_val") {
+            found_dead_ephem = true;
         }
         for (etype, label, _target) in vs.edges_of(ni) {
             if etype == "property" && label == "mySecretKey" {
-                found_inline_prop = true;
+                found_inline = true;
             }
             if etype == "property" && label == "overflowProp9" {
-                found_overflow_prop = true;
+                found_overflow = true;
             }
             if etype == "property" && label == "pinnedByHost" {
                 found_host_prop = true;
             }
             if etype == "weak" {
-                found_weak_edge = true;
+                found_weak = true;
+            }
+            if etype == "internal" && label.starts_with("weakmap_value@") {
+                found_ephem_strong = true;
             }
         }
     }
-    assert!(found_inline_prop, "expected real JS property edge 'mySecretKey'");
-    assert!(found_overflow_prop, "expected real JS overflow property edge 'overflowProp9'");
-    assert!(found_weak_edge, "expected 'weak' edge type for WeakMap/WeakSet entries");
-    assert!(found_host_prop, "expected live HostRoot object property 'pinnedByHost'");
-    assert!(
-        !found_reclaimed_garbage,
-        "unrooted garbage string must be reclaimed and absent from compacting snapshot"
-    );
+    assert!(found_inline && found_overflow && found_host_prop);
+    assert!(found_weak, "WeakMap/WeakSet table must emit 'weak' edges");
+    assert!(found_ephem_strong, "live WeakMap key must emit strong ephemeron edge to value");
+    assert!(!found_garbage, "unrooted garbage must be reclaimed");
+    assert!(!found_dead_ephem, "dead WeakMap key's value must be reclaimed");
 
-    // 2. Verify live HostRoot is explicitly rooted under synthetic `(Host roots)` node!
-    let host_roots_node = (0..vs.node_count)
-        .find(|&ni| vs.node_name(ni) == "(Host roots)")
-        .expect("expected '(Host roots)' synthetic root node");
-    let host_root_edges = vs.edges_of(host_roots_node);
-    assert!(
-        host_root_edges.iter().any(|(_, label, _)| label.starts_with("host_root[")),
-        "expected host_root[...] edge under '(Host roots)', got {host_root_edges:?}"
-    );
+    // Verify `(Other roots)` does NOT hold bound_callbacks captures!
+    if let Some(other_ni) = (0..vs.node_count).find(|&ni| vs.node_name(ni) == "(Other roots)") {
+        for (_, label, target) in vs.edges_of(other_ni) {
+            assert!(
+                !vs.node_name(target).contains("live_bound_cap"),
+                "bound callback capture must not be rooted under (Other roots): {label}"
+            );
+        }
+    }
 
-    // 3. Verify distinct ExternalPayload native node with ZERO double-counting!
+    // Verify single distinct ExternalPayload native node with zero double-counting!
     let ext_nodes: Vec<usize> = (0..vs.node_count)
         .filter(|&ni| vs.node_type(ni) == "native" && vs.node_name(ni) == format!("ExternalPayload#{ext_id}"))
         .collect();
-    assert_eq!(
-        ext_nodes.len(),
-        1,
-        "shared ExternalPayload must appear as EXACTLY ONE distinct 'native' node"
-    );
+    assert_eq!(ext_nodes.len(), 1);
     let ext_ni = ext_nodes[0];
     assert_eq!(vs.node_self_size(ext_ni), 32768);
-
-    // Both ArrayBuffer wrappers must point to the SAME ExternalPayload node and have small cell self_size (24)!
-    let mut backing_edges_to_ext = 0usize;
+    let mut backing_edges = 0usize;
     for ni in 0..vs.node_count {
         if vs.node_name(ni) == "ArrayBuffer" {
             for (etype, label, target) in vs.edges_of(ni) {
                 if etype == "internal" && label == "backing_store" && target == ext_ni {
-                    backing_edges_to_ext += 1;
-                    assert_eq!(
-                        vs.node_self_size(ni),
-                        core::mem::size_of::<ArrayBufferCell>(),
-                        "ArrayBuffer wrapper must NOT double-count external payload bytes in its own self_size"
-                    );
+                    backing_edges += 1;
+                    assert_eq!(vs.node_self_size(ni), core::mem::size_of::<ArrayBufferCell>());
                 }
             }
         }
     }
-    assert_eq!(
-        backing_edges_to_ext, 2,
-        "both ArrayBuffer wrappers must point to the single shared ExternalPayload node"
-    );
+    assert_eq!(backing_edges, 2);
 
-    // Clean up host root.
     assert!(vm.unpin_host_root(h_root));
 }
 
 #[test]
-fn heapsnapshot_non_compacting_accounts_host_arena_bytes_explicitly() {
+fn heapsnapshot_host_arena_slab_vs_borrowed_and_post_promotion_accounting() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
 
-    // Open a turn-scoped HostArena and allocate two FLAG_HOST_ARENA strings backed by it.
-    let payload = vec![b'x'; 4096];
-    let (ptr1, len1) = vm.heap.begin_host_arena().push_slice(&payload);
-    let (ptr2, len2) = vm.heap.begin_host_arena().push_slice(&payload);
+    // 1. Mix TWO slab-backed HostArena strings (4096B each = 8192B arena) AND ONE caller-borrowed
+    //    FLAG_HOST_ARENA string (1024B owned outside Heap.host_arena, like `intern_borrowed_ascii`).
+    let slab_payload = vec![b's'; 4096];
+    let borrowed_payload = vec![b'b'; 1024];
+    let (ptr1, len1) = vm.heap.begin_host_arena().push_slice(&slab_payload);
+    let (ptr2, len2) = vm.heap.begin_host_arena().push_slice(&slab_payload);
     assert_eq!(vm.heap.host_arena_bytes(), 8192);
 
-    let s1 = vm
-        .alloc_gc(core::mem::size_of::<StringExternalCell>())
-        .unwrap();
-    unsafe {
-        let c = vm.heap.ptr_to_raw(s1) as *mut StringExternalCell;
-        (*c).header = CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, len1 as u32);
-        (*c).hash = 0;
-        (*c).ext_id = 0;
-        (*c).data_ptr = ptr1;
-        (*c).byte_len = len1 as u32;
-        (*c).pad = 0;
-    }
-    vm.set_global("arenaStr1", Value::from_string(s1)).unwrap();
+    let alloc_ext_str = |vm: &mut Vm, p: *const u8, len: usize, global_name: &str| {
+        let s = vm.alloc_gc(core::mem::size_of::<StringExternalCell>()).unwrap();
+        unsafe {
+            let c = vm.heap.ptr_to_raw(s) as *mut StringExternalCell;
+            (*c).header = CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, len as u32);
+            (*c).hash = 0;
+            (*c).ext_id = 0;
+            (*c).data_ptr = p;
+            (*c).byte_len = len as u32;
+            (*c).pad = 0;
+        }
+        vm.set_global(global_name, Value::from_string(s)).unwrap();
+    };
+    alloc_ext_str(&mut vm, ptr1, len1, "slabStr1");
+    alloc_ext_str(&mut vm, ptr2, len2, "slabStr2");
+    alloc_ext_str(&mut vm, borrowed_payload.as_ptr(), borrowed_payload.len(), "borrowedStr");
 
-    let s2 = vm
-        .alloc_gc(core::mem::size_of::<StringExternalCell>())
-        .unwrap();
-    unsafe {
-        let c = vm.heap.ptr_to_raw(s2) as *mut StringExternalCell;
-        (*c).header = CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, len2 as u32);
-        (*c).hash = 0;
-        (*c).ext_id = 0;
-        (*c).data_ptr = ptr2;
-        (*c).byte_len = len2 as u32;
-        (*c).pad = 0;
-    }
-    vm.set_global("arenaStr2", Value::from_string(s2)).unwrap();
-
-    // Take a non-compacting snapshot (`collect_first: false`) while the HostArena is still active.
-    let mut snap_bytes = Vec::new();
+    // 2. Non-compacting snapshot (`collect_first: false`):
+    //    - Slab strings point to `HostArena` (self_size == 8192) with cell self_size == 32
+    //    - Borrowed string has NO `host_arena` edge and accounts its own 1024B directly!
+    let mut nc_bytes = Vec::new();
     write_heap_snapshot_with_options(
         &mut vm,
         &HeapSnapshotOptions {
             collect_first: false,
         },
-        &mut snap_bytes,
+        &mut nc_bytes,
     )
     .unwrap();
-    let vs = ValidatedSnapshot::parse_and_validate(&String::from_utf8(snap_bytes).unwrap());
+    let vs_nc = ValidatedSnapshot::parse_and_validate(&String::from_utf8(nc_bytes).unwrap());
 
-    let arena_nodes: Vec<usize> = (0..vs.node_count)
-        .filter(|&ni| vs.node_type(ni) == "native" && vs.node_name(ni) == "HostArena")
-        .collect();
-    assert_eq!(arena_nodes.len(), 1, "expected exactly one HostArena native node");
-    let arena_ni = arena_nodes[0];
-    assert_eq!(vs.node_self_size(arena_ni), 8192);
+    let arena_ni = (0..vs_nc.node_count)
+        .find(|&ni| vs_nc.node_type(ni) == "native" && vs_nc.node_name(ni) == "HostArena")
+        .expect("expected HostArena node in non-compacting snapshot");
+    assert_eq!(vs_nc.node_self_size(arena_ni), 8192);
 
-    let mut arena_edges = 0usize;
-    for ni in 0..vs.node_count {
-        for (etype, label, target) in vs.edges_of(ni) {
-            if etype == "internal" && label == "host_arena" && target == arena_ni {
-                arena_edges += 1;
+    let mut string_edges_to_arena = 0usize;
+    let mut found_borrowed = false;
+    for ni in 0..vs_nc.node_count {
+        if vs_nc.node_type(ni) == "string" {
+            let has_arena_edge = vs_nc
+                .edges_of(ni)
+                .iter()
+                .any(|(t, l, target)| *t == "internal" && l == "host_arena" && *target == arena_ni);
+            if has_arena_edge {
+                string_edges_to_arena += 1;
+                assert_eq!(vs_nc.node_self_size(ni), core::mem::size_of::<StringExternalCell>());
+            } else if vs_nc.node_name(ni).contains("borrowed string len=1024") {
+                found_borrowed = true;
+                assert_eq!(
+                    vs_nc.node_self_size(ni),
+                    core::mem::size_of::<StringExternalCell>() + 1024,
+                    "caller-borrowed FLAG_HOST_ARENA string must account its own byte_len"
+                );
             }
         }
     }
-    // 2 HostArena strings + 1 root edge from (Other roots)
+    assert_eq!(string_edges_to_arena, 2, "only the 2 slab-backed strings should link to HostArena");
+    assert!(found_borrowed, "caller-borrowed string must be accounted without false arena edge");
+
+    // 3. Compacting snapshot (`collect_first: true`) while HostArena is still open:
+    //    `collect_major()` promotes all surviving strings; zero strings link to HostArena;
+    //    still-unfreed slabs are explicitly labeled `HostArena (unfreed slabs)` under `(Host roots)`.
+    let mut c_bytes = Vec::new();
+    write_heap_snapshot(&mut vm, &mut c_bytes).unwrap();
+    let vs_c = ValidatedSnapshot::parse_and_validate(&String::from_utf8(c_bytes).unwrap());
+    let unfreed_ni = (0..vs_c.node_count)
+        .find(|&ni| {
+            vs_c.node_type(ni) == "native" && vs_c.node_name(ni) == "HostArena (unfreed slabs)"
+        })
+        .expect("expected 'HostArena (unfreed slabs)' when HostArena is open post-compaction");
+    assert_eq!(vs_c.node_self_size(unfreed_ni), 8192);
+    let post_promo_str_edges = (0..vs_c.node_count)
+        .filter(|&ni| vs_c.node_type(ni) == "string")
+        .filter(|&ni| {
+            vs_c.edges_of(ni)
+                .iter()
+                .any(|(_, _, target)| *target == unfreed_ni)
+        })
+        .count();
+    assert_eq!(post_promo_str_edges, 0, "promoted strings must not link to unfreed HostArena slabs");
+
+    // 4. After `end_host_arena()`, no HostArena node exists at all!
+    vm.heap.end_host_arena(&mut vm.roots).unwrap();
+    vm.sync_state_from_heap();
+    let mut end_bytes = Vec::new();
+    write_heap_snapshot(&mut vm, &mut end_bytes).unwrap();
+    let vs_end = ValidatedSnapshot::parse_and_validate(&String::from_utf8(end_bytes).unwrap());
     assert!(
-        arena_edges >= 2,
-        "expected both FLAG_HOST_ARENA strings to reference the HostArena node, got {arena_edges}"
+        !(0..vs_end.node_count).any(|ni| vs_end.node_name(ni).starts_with("HostArena")),
+        "HostArena node must vanish once end_host_arena() frees the slabs"
     );
+
+    drop(borrowed_payload);
 }

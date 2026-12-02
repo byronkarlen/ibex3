@@ -13,3 +13,4 @@ ibex-vm = { path = "../ibex-vm" }
 ibex-bc = { path = "../ibex-bc" }
 ibex-compile = { path = "../ibex-compile" }
 ibex-aot = { path = "../ibex-aot" }
+libc = "0.2"

@@ -390,9 +390,9 @@ IBEX_ALWAYS_INLINE int32_t ibex_dispatch_call_aot(
 ) {
     if (__builtin_expect(--(*budget_io) == 0u, 0)) {
         vm->fp = nxt;
+        vm->cur_ip = code;
         *budget_io = ibex_slow_budget(vm);
         if (__builtin_expect(*budget_io == 0u, 0)) {
-            vm->cur_ip = code;
             vm->paused_regs = nxt->regs;
             vm->paused_ics = vm->funcs[nxt->fn_id].ics;
             vm->fuel_budget_left = 0u;

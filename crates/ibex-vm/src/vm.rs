@@ -1133,8 +1133,13 @@ impl Vm {
                 call_len: 0,
             };
         }
-        if prev_active > 0 && self.profiler.is_some() {
-            self.notify_profiler_js_boundary(crate::inspect_hooks::JsBoundaryKind::ReentrantEnter);
+        if self.profiler.is_some() {
+            let kind = if prev_active > 0 {
+                crate::inspect_hooks::JsBoundaryKind::ReentrantEnter
+            } else {
+                crate::inspect_hooks::JsBoundaryKind::TopLevelEnter
+            };
+            self.notify_profiler_js_boundary(kind);
         }
         self.roots.active_frames = prev_active + 1;
         self.state.fp = frame_ptr;

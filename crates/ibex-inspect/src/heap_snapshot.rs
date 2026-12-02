@@ -2,8 +2,9 @@
 //!
 //! Drives graph construction directly through [`Vm::visit_heap_graph`] (`VmRoots::visit_roots` +
 //! `Heap::scan_cell_pointers`), overlaying real JS property names from `ShapeTable`, marking
-//! `FLAG_WEAK_ENTRIES` edges as `"weak"`, modeling every `ExternalPayload` as a distinct `"native"`
-//! node (zero double-counting), and streaming JSON directly to `impl std::io::Write`.
+//! `FLAG_WEAK_ENTRIES` edges as `"weak"`, emitting V8-style strong `key -> value` ephemeron edges,
+//! modeling every `ExternalPayload` as a distinct `"native"` node (zero double-counting), and
+//! streaming JSON directly to `impl std::io::Write`.
 //!
 //! @ref LLP 0005.004#3-gc-derived-streaming-heapsnapshot-exporter-cratesibex-inspectsrcheap_snapshotrs — streaming Chrome .heapsnapshot exporter
 
@@ -84,6 +85,21 @@ struct EncodedEdge {
     to_node_idx: usize,
 }
 
+/// Stable, non-colliding positive node ID derived from node identity (V8 odd/even scheme):
+/// - Synthetic root `(root)` = `1`
+/// - Synthetic `(GC roots)` = `3`
+/// - Synthetic root category `cat` = `5 + 2 * (cat as u64)` (5..=25)
+/// - `HostArena` = `27`
+/// - In-cage cell `ptr` = `((ptr.0 as u64) + 1024) * 2 + 1` (odd >= 2049)
+/// - `ExternalPayload#ext_id` = `((ext_id as u64) + 1) * 2` (even >= 2, disjoint from all odd IDs)
+fn stable_node_id(node_ref: HeapNodeRef) -> u64 {
+    match node_ref {
+        HeapNodeRef::Cell(ptr) => ((ptr.0 as u64) + 1024) * 2 + 1,
+        HeapNodeRef::External(ext_id) => ((ext_id as u64) + 1) * 2,
+        HeapNodeRef::HostArena => 27,
+    }
+}
+
 struct SnapshotBuilder {
     strings: Vec<String>,
     string_map: HashMap<String, u32>,
@@ -91,6 +107,8 @@ struct SnapshotBuilder {
     edges_by_node: Vec<Vec<EncodedEdge>>,
     node_map: HashMap<HeapNodeRef, usize>,
     root_cat_nodes: HashMap<RootCategory, usize>,
+    gc_roots_idx: usize,
+    user_root_added: bool,
 }
 
 impl SnapshotBuilder {
@@ -102,12 +120,23 @@ impl SnapshotBuilder {
             edges_by_node: Vec::with_capacity(512),
             node_map: HashMap::with_capacity(512),
             root_cat_nodes: HashMap::with_capacity(12),
+            gc_roots_idx: 1,
+            user_root_added: false,
         };
         // String index 0 is conventionally empty string "".
-        b.intern_str("");
-        // Node 0 is the synthetic Chrome DevTools root "(GC roots)".
-        let root_name = b.intern_str("(GC roots)");
-        b.push_node(HeapNodeKind::Synthetic as u32, root_name, 0);
+        let empty_idx = b.intern_str("");
+        // Node 0: V8 synthetic root (holds `(GC roots)` at edge 0 and user-root `globalThis` at edge 1
+        // so Chrome DevTools computes real retainer distances instead of "–").
+        b.push_node(HeapNodeKind::Synthetic as u32, empty_idx, 1, 0);
+        // Node 1: `(GC roots)` synthetic container.
+        let gc_roots_name = b.intern_str("(GC roots)");
+        let gc_roots_idx = b.push_node(HeapNodeKind::Synthetic as u32, gc_roots_name, 3, 0);
+        b.gc_roots_idx = gc_roots_idx;
+        b.edges_by_node[0].push(EncodedEdge {
+            kind: HeapEdgeKind::Element as u32,
+            name_or_index: 0,
+            to_node_idx: gc_roots_idx,
+        });
         b
     }
 
@@ -121,9 +150,8 @@ impl SnapshotBuilder {
         idx
     }
 
-    fn push_node(&mut self, kind: u32, name_str_idx: u32, self_size: usize) -> usize {
+    fn push_node(&mut self, kind: u32, name_str_idx: u32, id: u64, self_size: usize) -> usize {
         let idx = self.nodes.len();
-        let id = (idx + 1) as u64;
         self.nodes.push(NodeRecord {
             kind,
             name_str_idx,
@@ -151,9 +179,10 @@ impl SnapshotBuilder {
             RootCategory::Other => "(Other roots)",
         };
         let name_idx = self.intern_str(label);
-        let cat_idx = self.push_node(HeapNodeKind::Synthetic as u32, name_idx, 0);
-        let edge_idx = self.edges_by_node[0].len() as u32;
-        self.edges_by_node[0].push(EncodedEdge {
+        let id = 5 + 2 * (cat as u64);
+        let cat_idx = self.push_node(HeapNodeKind::Synthetic as u32, name_idx, id, 0);
+        let edge_idx = self.edges_by_node[self.gc_roots_idx].len() as u32;
+        self.edges_by_node[self.gc_roots_idx].push(EncodedEdge {
             kind: HeapEdgeKind::Element as u32,
             name_or_index: edge_idx,
             to_node_idx: cat_idx,
@@ -208,7 +237,6 @@ impl SnapshotBuilder {
         let edge_count: usize = self.edges_by_node.iter().map(|v| v.len()).sum();
         let total_self_bytes: usize = self.nodes.iter().map(|n| n.self_size).sum();
 
-        // 1. Stream `snapshot.meta` + counts.
         w.write_all(
             br#"{"snapshot":{"meta":{"node_fields":["type","name","id","self_size","edge_count","trace_node_id","detachedness"],"node_types":[["hidden","array","string","object","code","closure","regexp","number","native","synthetic","concatenated string","sliced string","symbol","bigint"],"string","number","number","number","number","number"],"edge_fields":["type","name_or_index","to_node"],"edge_types":[["context","element","property","internal","hidden","shortcut","weak"],"string_or_number","node"],"trace_function_info_fields":["function_id","name","script_name","script_id","line","column"],"trace_node_fields":["id","function_info_index","count","size","children"],"sample_fields":["timestamp_us","last_assigned_id"],"location_fields":["object_index","script_id","line","column"]},"node_count":"#,
         )?;
@@ -217,7 +245,6 @@ impl SnapshotBuilder {
             "{node_count},\"edge_count\":{edge_count},\"trace_function_count\":0}},\"nodes\":["
         )?;
 
-        // 2. Stream flat `nodes` array (7 integers per node).
         for (idx, node) in self.nodes.iter().enumerate() {
             if idx > 0 {
                 w.write_all(b",")?;
@@ -230,7 +257,6 @@ impl SnapshotBuilder {
             )?;
         }
 
-        // 3. Stream flat `edges` array (3 integers per edge; `to_node = target_idx * NODE_FIELDS_LEN`).
         w.write_all(b"],\"edges\":[")?;
         let mut first_edge = true;
         for edges in &self.edges_by_node {
@@ -244,7 +270,6 @@ impl SnapshotBuilder {
             }
         }
 
-        // 4. Empty optional sections + interned `strings` table.
         w.write_all(
             b"],\"trace_function_infos\":[],\"trace_tree\":[],\"samples\":[],\"locations\":[],\"strings\":[",
         )?;
@@ -272,7 +297,8 @@ impl HeapGraphVisitor for SnapshotBuilder {
             return;
         }
         let name_idx = self.intern_str(&info.name);
-        let idx = self.push_node(info.kind as u32, name_idx, info.self_size);
+        let id = stable_node_id(info.node_ref);
+        let idx = self.push_node(info.kind as u32, name_idx, id, info.self_size);
         self.node_map.insert(info.node_ref, idx);
     }
 
@@ -280,6 +306,17 @@ impl HeapGraphVisitor for SnapshotBuilder {
         let Some(&to_idx) = self.node_map.get(&target) else {
             return;
         };
+        // V8 convention: attach `globalThis` as a direct user-root child of node 0 so DevTools
+        // computes real retainer distances (distance 1 for `globalThis`) instead of "–".
+        if category == RootCategory::Globals && !self.user_root_added {
+            self.user_root_added = true;
+            let root_edge_idx = self.edges_by_node[0].len() as u32;
+            self.edges_by_node[0].push(EncodedEdge {
+                kind: HeapEdgeKind::Element as u32,
+                name_or_index: root_edge_idx,
+                to_node_idx: to_idx,
+            });
+        }
         let cat_idx = self.root_category_node(category);
         let edge = self.encode_edge(HeapEdgeKind::Internal, label, to_idx);
         self.edges_by_node[cat_idx].push(edge);

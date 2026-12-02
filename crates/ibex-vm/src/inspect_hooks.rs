@@ -13,7 +13,7 @@ use ibex_heap::{
     ArrayBufferCell, ArrayCell, BigIntCell, CellHeader, CellKind, ClosureCell, CollectionCell,
     FLAG_EXTERNAL, FLAG_HOST_ARENA, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell,
     ProxyCell, RegExpCell, RootVisitor, SlotVisitor, SmallValueArrayCell, StringExternalCell,
-    TypedArrayCell, TypedArrayKind, UpvalCell, cell_byte_size, gc::scan_cell_pointers,
+    TypedArrayCell, TypedArrayKind, UpvalCell, align8, cell_byte_size, gc::scan_cell_pointers,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -39,9 +39,20 @@ pub struct ResolvedFrame {
     pub pc: u32,
 }
 
+/// Compact descriptor passed to [`ProfilerSink`] on native/`HostCap` entry and exit,
+/// keeping `BuiltinId` debug name formatting out of default `ibex-vm` builds.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct NativeCallee {
+    pub builtin_id: BuiltinId,
+    pub bound_cap: u32,
+    pub name_str: HeapPtr32,
+}
+
 /// Cold JS execution boundary reported to [`ProfilerSink`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum JsBoundaryKind {
+    /// Entry into a top-level JS invocation (`prev_active == 0`) — resets host-gap clock.
+    TopLevelEnter,
     /// `ibex_slow_budget` back-edge or call slice refill.
     SliceRefill,
     /// `enter_closure_inner` exit settle (outermost or re-entrant JS closure return).
@@ -53,8 +64,9 @@ pub enum JsBoundaryKind {
 /// Rust-side profiler sink attached optionally to [`Vm::profiler`] (`None` by default).
 pub trait ProfilerSink {
     fn on_js_boundary(&mut self, vm: &Vm, kind: JsBoundaryKind, now: Instant, total_fuel: u64);
-    fn on_native_enter(&mut self, vm: &Vm, callee_name: &str, now: Instant, total_fuel: u64);
-    fn on_native_exit(&mut self, vm: &Vm, callee_name: &str, now: Instant, total_fuel: u64);
+    fn on_native_enter(&mut self, vm: &Vm, callee: NativeCallee, now: Instant, total_fuel: u64);
+    fn on_native_exit(&mut self, vm: &Vm, callee: NativeCallee, now: Instant, total_fuel: u64);
+    fn as_any(&self) -> &dyn core::any::Any;
     fn into_any(self: Box<Self>) -> Box<dyn core::any::Any>;
 }
 
@@ -118,16 +130,16 @@ pub struct HeapNodeInfo {
 /// Root category under `(GC roots)`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum RootCategory {
-    Globals,
-    HostRoots,
-    Stack,
-    Handles,
-    Intrinsics,
-    Atoms,
-    ModuleStrings,
-    Templates,
-    Microtasks,
-    Other,
+    Globals = 0,
+    HostRoots = 1,
+    Stack = 2,
+    Handles = 3,
+    Intrinsics = 4,
+    Atoms = 5,
+    ModuleStrings = 6,
+    Templates = 7,
+    Microtasks = 8,
+    Other = 9,
 }
 
 /// Generic read-only visitor driven directly by `VmRoots::visit_roots` and `Heap::scan_cell_pointers`.
@@ -166,6 +178,20 @@ impl Vm {
         self.profiler.take()
     }
 
+    /// Read a heap string cell safely as a Rust `String` (for inspection tools).
+    pub fn read_heap_string(&self, ptr: HeapPtr32) -> Option<String> {
+        if ptr.is_null() || self.heap.is_poisoned() {
+            return None;
+        }
+        let raw = self.heap.ptr_to_raw(ptr);
+        let hdr = unsafe { *(raw as *const CellHeader) };
+        if matches!(hdr.kind(), Some(CellKind::StringInline | CellKind::StringExternal)) {
+            Some(unsafe { heap_string_to_rust(self.heap.cage_base(), ptr) })
+        } else {
+            None
+        }
+    }
+
     /// Exact cumulative deterministic fuel spent including the currently executing dispatch slice.
     #[inline]
     pub fn live_fuel_spent(&self) -> u64 {
@@ -174,12 +200,29 @@ impl Vm {
         self.state.fuel_spent.saturating_add(in_flight)
     }
 
-    /// Notify active profiler at a cold JS boundary (`ibex_slow_budget` or `enter_closure_inner`).
+    /// Notify active profiler on `ibex_slow_budget` slice refill (in-flight fuel is exactly 0,
+    /// so we pass `self.state.fuel_spent` directly without touching `fuel_budget_left`).
+    #[inline]
+    pub(crate) fn notify_profiler_slice_refill(&mut self) {
+        if let Some(mut sink) = self.profiler.take() {
+            let now = Instant::now();
+            let fuel = self.state.fuel_spent;
+            sink.on_js_boundary(self, JsBoundaryKind::SliceRefill, now, fuel);
+            self.profiler = Some(sink);
+        }
+    }
+
+    /// Notify active profiler at a cold JS boundary (`enter_closure_inner` entry/exit).
     #[inline]
     pub(crate) fn notify_profiler_js_boundary(&mut self, kind: JsBoundaryKind) {
         if let Some(mut sink) = self.profiler.take() {
             let now = Instant::now();
-            let fuel = self.live_fuel_spent();
+            let fuel = match kind {
+                JsBoundaryKind::FrameExit | JsBoundaryKind::SliceRefill => self.state.fuel_spent,
+                JsBoundaryKind::TopLevelEnter | JsBoundaryKind::ReentrantEnter => {
+                    self.live_fuel_spent()
+                }
+            };
             sink.on_js_boundary(self, kind, now, fuel);
             self.profiler = Some(sink);
         }
@@ -309,67 +352,137 @@ impl Vm {
         collect_first: bool,
         visitor: &mut dyn HeapGraphVisitor,
     ) -> Result<(), VmError> {
+        if self.heap.is_poisoned() {
+            return Err(VmError::OutOfMemory);
+        }
         self.sync_heap_from_state();
         if collect_first {
-            self.heap
-                .collect_major(&mut self.roots)
-                .map_err(|_| VmError::OutOfMemory)?;
+            let gc_res = self.heap.collect_major(&mut self.roots);
             self.shapes.bump_proto_epoch();
             self.sync_state_from_heap();
+            gc_res.map_err(|_| VmError::OutOfMemory)?;
         }
 
-        // 1. Collect exact GC roots via VmRoots::visit_roots (single source of truth).
+        // 1. Collect exact GC roots via `VmRoots::visit_roots`, excluding `bound_callbacks`
+        //    (just like major GC) because live `NativeFnCell`s already own and emit their
+        //    bound-callback capture edges.
         let mut root_ptrs = Vec::with_capacity(256);
+        let prev_cb_gc_active = self.roots.callback_gc.active;
+        self.roots.callback_gc.active = true;
         {
             let mut rc = ReadOnlyPtrCollector { out: &mut root_ptrs };
             self.roots.visit_roots(&mut rc);
         }
+        self.roots.callback_gc.active = prev_cb_gc_active;
 
         let cage_base = self.heap.cage_base();
 
-        // 2. Discover exact live cell set.
+        // Collect all cells in the immutable template region `[8, template_ptr)` (matching gc.rs).
+        let mut template_cells = Vec::new();
+        {
+            let mut tscan = 8u32;
+            while tscan < self.heap.template_ptr {
+                let p = unsafe { cage_base.add(tscan as usize) };
+                let hdr = unsafe { *(p as *const CellHeader) };
+                if hdr.kind().is_none() || hdr.is_forwarded() {
+                    break;
+                }
+                template_cells.push(HeapPtr32::new(tscan));
+                let sz = unsafe { cell_byte_size(p) };
+                tscan += align8(sz) as u32;
+            }
+        }
+
+        // 2. Discover exact live cell set (including WeakMap ephemeron fixpoint in BFS mode).
         let mut live_set: HashSet<HeapPtr32> = HashSet::with_capacity(512);
         let mut live_cells: Vec<HeapPtr32> = Vec::with_capacity(512);
         if collect_first {
-            self.heap.for_each_live_cell(|ptr, _hdr, _raw| {
-                if live_set.insert(ptr) {
+            self.heap.for_each_live_cell(|ptr, hdr, _raw| {
+                if hdr.kind().is_some() && !hdr.is_forwarded() && live_set.insert(ptr) {
                     live_cells.push(ptr);
                 }
             });
-            for &p in &root_ptrs {
-                if !p.is_null() && live_set.insert(p) {
+            for &p in root_ptrs.iter().chain(template_cells.iter()) {
+                if self.is_valid_cell(p) && live_set.insert(p) {
                     live_cells.push(p);
                 }
             }
         } else {
             let mut queue: VecDeque<HeapPtr32> = VecDeque::new();
-            for &p in &root_ptrs {
-                if !p.is_null() && live_set.insert(p) {
+            for &p in root_ptrs.iter().chain(template_cells.iter()) {
+                if self.is_valid_cell(p) && live_set.insert(p) {
                     live_cells.push(p);
                     queue.push_back(p);
                 }
             }
             let mut scratch = Vec::with_capacity(32);
-            while let Some(cell) = queue.pop_front() {
-                scratch.clear();
-                {
-                    let mut sc = ReadOnlyPtrCollector { out: &mut scratch };
-                    unsafe { scan_cell_pointers(cage_base, cell, &mut sc) };
-                    self.visit_native_bound_captures(cell, &mut sc);
-                }
-                for &t in &scratch {
-                    if !t.is_null() && live_set.insert(t) {
-                        live_cells.push(t);
-                        queue.push_back(t);
+            loop {
+                while let Some(cell) = queue.pop_front() {
+                    scratch.clear();
+                    {
+                        let mut sc = ReadOnlyPtrCollector { out: &mut scratch };
+                        unsafe { scan_cell_pointers(cage_base, cell, &mut sc) };
+                        self.visit_native_bound_captures(cell, &mut sc);
                     }
+                    for &t in &scratch {
+                        if self.is_valid_cell(t) && live_set.insert(t) {
+                            live_cells.push(t);
+                            queue.push_back(t);
+                        }
+                    }
+                }
+                // Ephemeron fixpoint for live WeakMaps (matching gc.rs:783-875).
+                let mut progressed = false;
+                let wm_cells: Vec<HeapPtr32> = live_cells
+                    .iter()
+                    .copied()
+                    .filter(|&p| {
+                        let raw = self.heap.ptr_to_raw(p);
+                        unsafe { (*(raw as *const CellHeader)).kind() == Some(CellKind::WeakMap) }
+                    })
+                    .collect();
+                for wm_ptr in wm_cells {
+                    let entries = unsafe { (*(self.heap.ptr_to_raw(wm_ptr) as *const CollectionCell)).entries };
+                    if !self.is_valid_cell(entries) || !live_set.contains(&entries) {
+                        continue;
+                    }
+                    let eraw = self.heap.ptr_to_raw(entries);
+                    let arr = unsafe { &*(eraw as *const SmallValueArrayCell) };
+                    let len = (arr.len as usize) & !1;
+                    let elems = unsafe {
+                        core::slice::from_raw_parts(
+                            eraw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
+                            len,
+                        )
+                    };
+                    for pair in elems.as_chunks::<2>().0 {
+                        if let Some(k) = pair[0].as_ptr()
+                            && live_set.contains(&k)
+                            && let Some(v) = pair[1].as_ptr()
+                            && self.is_valid_cell(v)
+                            && live_set.insert(v)
+                        {
+                            live_cells.push(v);
+                            queue.push_back(v);
+                            progressed = true;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
                 }
             }
         }
         live_cells.sort_unstable_by_key(|p| p.0);
 
-        // 3. Build auxiliary semantic maps (object overflow owners, weak map entry arrays).
+        // 3. Build auxiliary semantic maps: overflow owners, WeakMap entries, reachable externals,
+        //    ephemeron strong `key -> val` edges, and slab-backed HostArena string detection.
         let mut overflow_owners: HashMap<HeapPtr32, (u32, u16)> = HashMap::new();
         let mut weak_map_entries: HashSet<HeapPtr32> = HashSet::new();
+        let mut ephemeron_edges: Vec<(HeapPtr32, HeapPtr32, HeapPtr32)> = Vec::new();
+        let mut reachable_externals: HashSet<u32> = HashSet::new();
+        let mut has_slab_backed_arena_str = false;
+
         for &ptr in &live_cells {
             let raw = self.heap.ptr_to_raw(ptr);
             let hdr = unsafe { *(raw as *const CellHeader) };
@@ -382,9 +495,46 @@ impl Vm {
                 }
                 Some(CellKind::WeakMap) => {
                     let col = unsafe { &*(raw as *const CollectionCell) };
-                    if !col.entries.is_null() {
+                    if !col.entries.is_null() && live_set.contains(&col.entries) {
                         weak_map_entries.insert(col.entries);
+                        let eraw = self.heap.ptr_to_raw(col.entries);
+                        let arr = unsafe { &*(eraw as *const SmallValueArrayCell) };
+                        let len = (arr.len as usize) & !1;
+                        let elems = unsafe {
+                            core::slice::from_raw_parts(
+                                eraw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
+                                len,
+                            )
+                        };
+                        for pair in elems.as_chunks::<2>().0 {
+                            if let Some(k) = pair[0].as_ptr()
+                                && live_set.contains(&k)
+                                && let Some(v) = pair[1].as_ptr()
+                                && live_set.contains(&v)
+                            {
+                                ephemeron_edges.push((k, v, ptr));
+                            }
+                        }
                     }
+                }
+                Some(CellKind::ArrayBuffer) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
+                    let cell = unsafe { &*(raw as *const ArrayBufferCell) };
+                    reachable_externals.insert(cell.ext_id);
+                }
+                Some(CellKind::StringExternal) => {
+                    let cell = unsafe { &*(raw as *const StringExternalCell) };
+                    if (hdr.flags() & FLAG_EXTERNAL) != 0 {
+                        reachable_externals.insert(cell.ext_id);
+                    } else if (hdr.flags() & FLAG_HOST_ARENA) != 0
+                        && !cell.data_ptr.is_null()
+                        && self.heap.is_in_host_arena(cell.data_ptr)
+                    {
+                        has_slab_backed_arena_str = true;
+                    }
+                }
+                Some(CellKind::BigInt) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
+                    let cell = unsafe { &*(raw as *const BigIntCell) };
+                    reachable_externals.insert(cell.inline_i64 as u32);
                 }
                 _ => {}
             }
@@ -396,8 +546,18 @@ impl Vm {
         for &ptr in &live_cells {
             let raw = self.heap.ptr_to_raw(ptr);
             let hdr = unsafe { *(raw as *const CellHeader) };
+            let Some(cell_kind) = hdr.kind() else {
+                continue;
+            };
             let mut self_size = unsafe { cell_byte_size(raw) };
-            let (kind, name) = self.describe_cell(ptr, hdr, raw, &overflow_owners, host_arena_bytes, &mut self_size);
+            let (kind, name) = self.describe_cell(
+                ptr,
+                cell_kind,
+                hdr,
+                raw,
+                &overflow_owners,
+                &mut self_size,
+            );
             visitor.on_node(HeapNodeInfo {
                 node_ref: HeapNodeRef::Cell(ptr),
                 kind,
@@ -406,11 +566,11 @@ impl Vm {
             });
         }
 
-        // 5. Emit distinct ExternalPayload nodes (zero double-counting for shared backing stores).
+        // 5. Emit distinct ExternalPayload nodes (reachable only; zero double-counting).
         let mut live_externals: HashSet<u32> = HashSet::new();
         for (ext_id, ext) in self.heap.externals_ref().iter().enumerate() {
-            if ext.live {
-                let id = ext_id as u32;
+            let id = ext_id as u32;
+            if ext.live && (collect_first || reachable_externals.contains(&id)) {
                 live_externals.insert(id);
                 visitor.on_node(HeapNodeInfo {
                     node_ref: HeapNodeRef::External(id),
@@ -421,20 +581,32 @@ impl Vm {
             }
         }
 
-        // 6. Emit HostArena node if active.
-        if host_arena_bytes > 0 {
+        // 6. Emit HostArena node when active (distinguishing unpromoted vs unfreed slabs).
+        let emit_host_arena = host_arena_bytes > 0;
+        if emit_host_arena {
+            let name = if has_slab_backed_arena_str {
+                "HostArena"
+            } else {
+                "HostArena (unfreed slabs)"
+            };
             visitor.on_node(HeapNodeInfo {
                 node_ref: HeapNodeRef::HostArena,
                 kind: HeapNodeKind::Native,
-                name: "HostArena".to_owned(),
+                name: name.to_owned(),
                 self_size: host_arena_bytes,
             });
         }
 
-        // 7. Emit categorized GC root edges + completeness fallback from VmRoots::visit_roots.
-        self.emit_root_edges(&root_ptrs, &live_set, host_arena_bytes, visitor);
+        // 7. Emit categorized GC root edges + template region roots + completeness fallback.
+        self.emit_root_edges(
+            &root_ptrs,
+            &template_cells,
+            &live_set,
+            emit_host_arena,
+            visitor,
+        );
 
-        // 8. Emit all cell edges (semantic overlay + weak entries + externals + GC completeness check).
+        // 8. Emit all cell edges (semantic overlay + weak entries + externals + GC completeness).
         let mut gc_edges = Vec::with_capacity(32);
         let mut emitted_counts: HashMap<HeapPtr32, usize> = HashMap::new();
         for &ptr in &live_cells {
@@ -450,11 +622,10 @@ impl Vm {
                 &live_externals,
                 &overflow_owners,
                 &weak_map_entries,
-                host_arena_bytes,
+                emit_host_arena,
                 &mut emitted_counts,
                 visitor,
             );
-            // Guarantee every pointer traced by `scan_cell_pointers` has an edge!
             let mut seen_gc: HashMap<HeapPtr32, usize> = HashMap::new();
             let mut fallback_idx = 0u32;
             for &target in &gc_edges {
@@ -476,7 +647,27 @@ impl Vm {
             }
         }
 
+        // 9. Emit V8-style strong ephemeron edges (`live key -> value`) so WeakMap-held values
+        //    are properly accounted as retained by their live keys in dominator trees.
+        for (key, val, wm_ptr) in ephemeron_edges {
+            visitor.on_edge(
+                HeapNodeRef::Cell(key),
+                HeapEdgeKind::Internal,
+                HeapEdgeLabel::Owned(format!("weakmap_value@0x{:x}", wm_ptr.0)),
+                HeapNodeRef::Cell(val),
+            );
+        }
+
         Ok(())
+    }
+
+    fn is_valid_cell(&self, ptr: HeapPtr32) -> bool {
+        if ptr.is_null() || (ptr.0 & 7) != 0 || self.heap.is_poisoned() {
+            return false;
+        }
+        let raw = self.heap.ptr_to_raw(ptr);
+        let hdr = unsafe { *(raw as *const CellHeader) };
+        hdr.kind().is_some() && !hdr.is_forwarded()
     }
 
     fn visit_native_bound_captures(&mut self, cell: HeapPtr32, v: &mut dyn SlotVisitor) {
@@ -493,13 +684,13 @@ impl Vm {
     fn describe_cell(
         &self,
         ptr: HeapPtr32,
+        cell_kind: CellKind,
         hdr: CellHeader,
         raw: *const u8,
         overflow_owners: &HashMap<HeapPtr32, (u32, u16)>,
-        host_arena_bytes: usize,
         self_size: &mut usize,
     ) -> (HeapNodeKind, String) {
-        match hdr.kind().expect("valid CellKind") {
+        match cell_kind {
             CellKind::Object => {
                 if ptr == self.roots.intrinsics.global_obj {
                     (HeapNodeKind::Object, "globalThis".to_owned())
@@ -514,13 +705,20 @@ impl Vm {
             }
             CellKind::StringExternal => {
                 let cell = unsafe { &*(raw as *const StringExternalCell) };
-                if (hdr.flags() & FLAG_HOST_ARENA) != 0 && host_arena_bytes == 0 {
+                let in_arena = (hdr.flags() & FLAG_HOST_ARENA) != 0
+                    && !cell.data_ptr.is_null()
+                    && self.heap.is_in_host_arena(cell.data_ptr);
+                // Caller-borrowed strings (`intern_borrowed_ascii`) have FLAG_HOST_ARENA set but
+                // live outside `Heap::host_arena`, so account their bytes directly on the string.
+                if (hdr.flags() & FLAG_HOST_ARENA) != 0 && !in_arena {
                     *self_size = self_size.saturating_add(cell.byte_len as usize);
                 }
                 let s = if !cell.data_ptr.is_null() && cell.byte_len <= 128 {
                     unsafe { heap_string_to_rust(self.heap.cage_base(), ptr) }
-                } else if (hdr.flags() & FLAG_HOST_ARENA) != 0 {
+                } else if in_arena {
                     format!("(host-arena string len={})", cell.byte_len)
+                } else if (hdr.flags() & FLAG_HOST_ARENA) != 0 {
+                    format!("(borrowed string len={})", cell.byte_len)
                 } else {
                     format!("(external string len={})", cell.byte_len)
                 };
@@ -537,8 +735,20 @@ impl Vm {
             }
             CellKind::NativeFn => {
                 let nf = unsafe { &*(raw as *const NativeFnCell) };
-                let bid = BuiltinId::from_u32(hdr.extra);
-                let name = resolve_native_name(self, bid, nf.name_str, nf.bound_cap);
+                let name = if !nf.name_str.is_null() {
+                    let s = unsafe { heap_string_to_rust(self.heap.cage_base(), nf.name_str) };
+                    if hdr.extra == BuiltinId::InvokeHostCap as u32 {
+                        format!("HostCap:{s}")
+                    } else if !s.is_empty() {
+                        s
+                    } else {
+                        format!("builtin#{}", hdr.extra)
+                    }
+                } else if hdr.extra == BuiltinId::InvokeHostCap as u32 {
+                    format!("HostCap#{}", nf.bound_cap)
+                } else {
+                    format!("builtin#{}", hdr.extra)
+                };
                 (HeapNodeKind::Closure, name)
             }
             CellKind::BoxedDouble => (HeapNodeKind::Number, "number".to_owned()),
@@ -592,8 +802,9 @@ impl Vm {
     fn emit_root_edges(
         &self,
         all_root_ptrs: &[HeapPtr32],
+        template_cells: &[HeapPtr32],
         live_set: &HashSet<HeapPtr32>,
-        host_arena_bytes: usize,
+        emit_host_arena: bool,
         visitor: &mut dyn HeapGraphVisitor,
     ) {
         let mut emitted: HashSet<HeapPtr32> = HashSet::new();
@@ -604,14 +815,12 @@ impl Vm {
             }
         };
 
-        // 1. globalThis
         emit(
             RootCategory::Globals,
             HeapEdgeLabel::Name("globalThis"),
             self.roots.intrinsics.global_obj,
         );
 
-        // 2. Persistent Tier-3 HostRoot / HostPromise handles (LLP 0005.001)
         for (idx, slot) in self.roots.host_roots.iter().enumerate() {
             if slot.live
                 && let Some(ptr) = slot.value.as_ptr()
@@ -625,7 +834,6 @@ impl Vm {
             }
         }
 
-        // 3. Active call frames & live register stack
         let mut reg_high_water = 0usize;
         let base_addr = self.roots.reg_stack.as_ptr() as usize;
         for (fi, f) in self.roots.frames[..self.roots.active_frames].iter().enumerate() {
@@ -650,14 +858,12 @@ impl Vm {
             }
         }
 
-        // 4. Rust-side temporary handles
         for (hi, h) in self.roots.handles.iter().enumerate() {
             if let Some(p) = h.as_ptr() {
                 emit(RootCategory::Handles, HeapEdgeLabel::Owned(format!("handle[{hi}]")), p);
             }
         }
 
-        // 5. Intrinsics
         for (ii, raw_ptr) in self.roots.intrinsics.to_u32_vec().into_iter().enumerate() {
             let p = HeapPtr32::new(raw_ptr);
             if p != self.roots.intrinsics.global_obj {
@@ -665,14 +871,12 @@ impl Vm {
             }
         }
 
-        // 6. Atoms
         for (ai, &p) in self.roots.atoms.cells.iter().enumerate() {
             if !p.is_null() {
                 emit(RootCategory::Atoms, HeapEdgeLabel::Owned(format!("atom[{ai}]")), p);
             }
         }
 
-        // 7. Module strings & templates
         for (mi, ms) in self.roots.mod_strings.iter().enumerate() {
             for (si, &p) in ms.iter().enumerate() {
                 if !p.is_null() {
@@ -697,8 +901,6 @@ impl Vm {
                 }
             }
         }
-
-        // 8. Microtasks & pending exception
         if let Some(p) = self.roots.pending_exception.as_ptr() {
             emit(RootCategory::Other, HeapEdgeLabel::Name("pending_exception"), p);
         }
@@ -712,7 +914,18 @@ impl Vm {
             emit(RootCategory::Microtasks, HeapEdgeLabel::Owned(format!("job[{ji}].child")), job.child);
         }
 
-        // 9. Completeness guarantee: every single pointer reported by `VmRoots::visit_roots`!
+        drop(emit);
+
+        for (ti, &p) in template_cells.iter().enumerate() {
+            if !p.is_null() && live_set.contains(&p) && emitted.insert(p) {
+                visitor.on_root_edge(
+                    RootCategory::Templates,
+                    HeapEdgeLabel::Owned(format!("template_cell[{ti}]")),
+                    HeapNodeRef::Cell(p),
+                );
+            }
+        }
+
         let mut extra_idx = 0u32;
         for &p in all_root_ptrs {
             if !p.is_null() && live_set.contains(&p) && !emitted.contains(&p) {
@@ -726,10 +939,9 @@ impl Vm {
             }
         }
 
-        // 10. Active HostArena root
-        if host_arena_bytes > 0 {
+        if emit_host_arena {
             visitor.on_root_edge(
-                RootCategory::Other,
+                RootCategory::HostRoots,
                 HeapEdgeLabel::Name("host_arena"),
                 HeapNodeRef::HostArena,
             );
@@ -744,13 +956,16 @@ impl Vm {
         live_externals: &HashSet<u32>,
         overflow_owners: &HashMap<HeapPtr32, (u32, u16)>,
         weak_map_entries: &HashSet<HeapPtr32>,
-        host_arena_bytes: usize,
+        emit_host_arena: bool,
         emitted_counts: &mut HashMap<HeapPtr32, usize>,
         visitor: &mut dyn HeapGraphVisitor,
     ) {
         let from = HeapNodeRef::Cell(ptr);
         let raw = self.heap.ptr_to_raw(ptr);
         let hdr = unsafe { *(raw as *const CellHeader) };
+        let Some(cell_kind) = hdr.kind() else {
+            return;
+        };
 
         let mut emit_cell = |kind: HeapEdgeKind, label: HeapEdgeLabel<'_>, target: HeapPtr32| {
             if !target.is_null() && live_set.contains(&target) {
@@ -759,7 +974,7 @@ impl Vm {
             }
         };
 
-        match hdr.kind().expect("valid CellKind") {
+        match cell_kind {
             CellKind::BoxedDouble | CellKind::StringInline | CellKind::DoubleArray => {}
             CellKind::StringExternal => {
                 let cell = unsafe { &*(raw as *const StringExternalCell) };
@@ -770,7 +985,11 @@ impl Vm {
                         HeapEdgeLabel::Name("backing_store"),
                         HeapNodeRef::External(cell.ext_id),
                     );
-                } else if (hdr.flags() & FLAG_HOST_ARENA) != 0 && host_arena_bytes > 0 {
+                } else if (hdr.flags() & FLAG_HOST_ARENA) != 0
+                    && emit_host_arena
+                    && !cell.data_ptr.is_null()
+                    && self.heap.is_in_host_arena(cell.data_ptr)
+                {
                     visitor.on_edge(
                         from,
                         HeapEdgeKind::Internal,
@@ -984,7 +1203,24 @@ impl Vm {
     }
 }
 
-/// Dispatch a native builtin with optional entry/exit wall-time and fuel measurement.
+struct NativeProfileGuard {
+    vm: *mut Vm,
+    callee: NativeCallee,
+}
+
+impl Drop for NativeProfileGuard {
+    fn drop(&mut self) {
+        let vm = unsafe { &mut *self.vm };
+        if let Some(mut sink) = vm.profiler.take() {
+            let now = Instant::now();
+            let fuel = vm.live_fuel_spent();
+            sink.on_native_exit(vm, self.callee, now, fuel);
+            vm.profiler = Some(sink);
+        }
+    }
+}
+
+/// Dispatch a native builtin with optional panic-safe entry/exit wall-time and fuel measurement.
 /// When `vm.profiler` is `None`, executes a single branch and delegates directly to `call_builtin`.
 ///
 /// @ref LLP 0005.004#2-dual-mode-profiler-cratesibex-inspectsrcprofilerrs — native/HostCap entry-exit profiling
@@ -1000,63 +1236,22 @@ pub(crate) fn call_native_profiled(
     if vm.profiler.is_none() {
         return crate::builtins::call_builtin(vm, bid, this_val, args, bound_cap);
     }
-    let callee_name = resolve_native_name(vm, bid, name_str, bound_cap);
+    let callee = NativeCallee {
+        builtin_id: bid,
+        bound_cap,
+        name_str,
+    };
     if let Some(mut sink) = vm.profiler.take() {
         let now = Instant::now();
         let fuel = vm.live_fuel_spent();
-        sink.on_native_enter(vm, &callee_name, now, fuel);
+        sink.on_native_enter(vm, callee, now, fuel);
         vm.profiler = Some(sink);
     }
-    let res = crate::builtins::call_builtin(vm, bid, this_val, args, bound_cap);
-    if let Some(mut sink) = vm.profiler.take() {
-        let now = Instant::now();
-        let fuel = vm.live_fuel_spent();
-        sink.on_native_exit(vm, &callee_name, now, fuel);
-        vm.profiler = Some(sink);
-    }
-    res
-}
-
-fn resolve_native_name(vm: &Vm, bid: BuiltinId, name_str: HeapPtr32, bound_cap: u32) -> String {
-    match bid {
-        BuiltinId::InvokeHostCap => {
-            if !name_str.is_null() {
-                let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), name_str) };
-                if !s.is_empty() {
-                    return format!("HostCap:{s}");
-                }
-            }
-            format!("HostCap#{bound_cap}")
-        }
-        BuiltinId::JsonParse => "JSON.parse".to_owned(),
-        BuiltinId::JsonStringify => "JSON.stringify".to_owned(),
-        BuiltinId::RegExpExec => "RegExp.prototype.exec".to_owned(),
-        BuiltinId::RegExpTest => "RegExp.prototype.test".to_owned(),
-        BuiltinId::ArrayMap => "Array.prototype.map".to_owned(),
-        BuiltinId::ArrayFilter => "Array.prototype.filter".to_owned(),
-        BuiltinId::ArrayReduce => "Array.prototype.reduce".to_owned(),
-        BuiltinId::ArrayForEach => "Array.prototype.forEach".to_owned(),
-        BuiltinId::ArraySort => "Array.prototype.sort".to_owned(),
-        BuiltinId::ArrayPush => "Array.prototype.push".to_owned(),
-        BuiltinId::ArrayJoin => "Array.prototype.join".to_owned(),
-        BuiltinId::ObjectKeys => "Object.keys".to_owned(),
-        BuiltinId::ObjectValues => "Object.values".to_owned(),
-        BuiltinId::ObjectEntries => "Object.entries".to_owned(),
-        BuiltinId::ObjectAssign => "Object.assign".to_owned(),
-        BuiltinId::StringReplace => "String.prototype.replace".to_owned(),
-        BuiltinId::StringSplit => "String.prototype.split".to_owned(),
-        BuiltinId::StringMatch => "String.prototype.match".to_owned(),
-        BuiltinId::DateNow => "Date.now".to_owned(),
-        _ => {
-            if !name_str.is_null() {
-                let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), name_str) };
-                if !s.is_empty() {
-                    return s;
-                }
-            }
-            format!("{bid:?}")
-        }
-    }
+    let _guard = NativeProfileGuard {
+        vm: vm as *mut Vm,
+        callee,
+    };
+    crate::builtins::call_builtin(vm, bid, this_val, args, bound_cap)
 }
 
 fn resolve_frame_pc(
