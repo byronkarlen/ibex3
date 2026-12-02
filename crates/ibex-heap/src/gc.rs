@@ -262,13 +262,18 @@ impl Heap {
     }
 
     /// Allocate an external >16 KiB payload tracked against the realm cap,
-    /// triggering a major GC to sweep dead external buffers before failing with OOM.
+    /// triggering a major GC to sweep dead external buffers before failing with OOM
+    /// or letting dead large buffers inflate RSS past 24 MiB.
     pub fn alloc_external_gc(
         &mut self,
         data: Box<[u8]>,
         roots: &mut dyn RootVisitor,
     ) -> Result<(u32, *mut u8), OutOfMemory> {
-        if self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
+        let high_water = (self.max_heap_bytes / 2).min(24 * 1024 * 1024);
+        if self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes
+            || (self.external_bytes > 0
+                && self.external_bytes.saturating_add(data.len()) > high_water)
+        {
             self.collect_major(roots)?;
         }
         self.alloc_external(data)

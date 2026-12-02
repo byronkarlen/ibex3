@@ -1162,11 +1162,27 @@ pub fn call_builtin(
 
         // JSON
         BuiltinId::JsonParse => {
-            let s = if arg0.is_string() {
-                unsafe { heap_string_to_rust(vm.heap.cage_base(), arg0.as_ptr().unwrap()) }
-            } else {
-                vm.format_value(arg0)
-            };
+            if arg0.is_string() {
+                let ptr = arg0.as_ptr().unwrap();
+                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+                if hdr.kind() == Some(CellKind::StringExternal)
+                    && (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) == 0
+                {
+                    // Pinned external 1-byte string: root arg0 and parse zero-copy!
+                    let saved = vm.push_root(arg0);
+                    let (data_ptr, byte_len) = unsafe {
+                        let s = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::StringExternalCell);
+                        (s.data_ptr, s.byte_len as usize)
+                    };
+                    let bytes = unsafe { core::slice::from_raw_parts(data_ptr, byte_len) };
+                    let res = crate::json::json_parse_bytes(vm, bytes);
+                    vm.pop_roots(saved);
+                    return res;
+                }
+                let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), ptr) };
+                return json_parse(vm, &s);
+            }
+            let s = vm.format_value(arg0);
             json_parse(vm, &s)
         }
         BuiltinId::JsonStringify => json_stringify(vm, arg0),

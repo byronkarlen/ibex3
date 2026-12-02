@@ -485,6 +485,37 @@ impl Vm {
         Ok(ptr)
     }
 
+    /// Fast nursery-first ASCII string allocation with deferred hash (`hash = 0`),
+    /// avoiding per-byte FNV-1a hashing in `JSON.parse` / `JSON.stringify` / `concat`.
+    #[inline]
+    pub fn alloc_ascii_fast(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
+        let len = bytes.len();
+        if !self.heap.gc_stress && len <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
+            let sz = ibex_heap::string_inline_size(len) as u32;
+            let next = self.state.nursery_ptr.wrapping_add(sz);
+            if next <= self.state.nursery_end {
+                let off = self.state.nursery_ptr;
+                self.state.nursery_ptr = next;
+                self.heap.nursery_ptr = next;
+                let ptr = HeapPtr32::new(off);
+                unsafe {
+                    let raw = self.state.cage_base.add(off as usize);
+                    let cell = raw as *mut ibex_heap::StringInlineCell;
+                    (*cell).header = CellHeader::new(CellKind::StringInline, 0, 0, len as u32);
+                    (*cell).hash = 0;
+                    (*cell).byte_len = len as u32;
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>()),
+                        len,
+                    );
+                }
+                return Ok(ptr);
+            }
+        }
+        self.alloc_ascii(bytes)
+    }
+
     pub fn alloc_utf16(&mut self, units: &[u16]) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;

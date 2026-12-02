@@ -19,10 +19,15 @@ use ibex_value::{HeapPtr32, Value};
 use std::collections::HashMap;
 
 pub fn json_parse(vm: &mut Vm, input: &str) -> Result<Value, Value> {
+    json_parse_bytes(vm, input.as_bytes())
+}
+
+pub fn json_parse_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
     let mut p = Parser {
-        bytes: input.as_bytes(),
+        bytes,
         pos: 0,
         key_cache: [(0, 0, 0); 64],
+        trans_cache: [(0, 0, 0, 0); 64],
     };
     let val = p.parse_value(vm)?;
     p.skip_ws();
@@ -41,6 +46,8 @@ struct Parser<'a> {
     pos: usize,
     /// Open-addressed cache mapping `(start, len)` of a previously seen JSON key slice -> `atom_id`.
     key_cache: [(usize, usize, u32); 64],
+    /// Open-addressed shape transition cache `(cur_shape, atom) -> (next_shape, slot)`.
+    trans_cache: [(u32, u32, u32, u16); 64],
 }
 
 impl<'a> Parser<'a> {
@@ -133,31 +140,58 @@ impl<'a> Parser<'a> {
                     return Err(e);
                 }
             };
-            if fast_inline
-                && vm.shapes.lookup(cur_shape, atom).is_none()
-                && let Some((next_shape, slot)) = vm.shapes.transition_add(cur_shape, atom, PROP_DEFAULT)
-                && slot < 8
-            {
-                let vroot = vm.push_root(val);
-                let sv = match vm.pack_small_value(val) {
-                    Ok(s) => s,
-                    Err(_) => {
+            if fast_inline {
+                let tslot = ((cur_shape.wrapping_mul(31) ^ atom) as usize) & 63;
+                let (cs, ca, ns, sl) = self.trans_cache[tslot];
+                let hit = if cs == cur_shape && ca == atom && ns != 0 {
+                    Some((ns, sl))
+                } else if vm.shapes.lookup(cur_shape, atom).is_none() {
+                    if let Some((next_shape, slot)) =
+                        vm.shapes.transition_add(cur_shape, atom, PROP_DEFAULT)
+                        && slot < 8
+                    {
+                        self.trans_cache[tslot] = (cur_shape, atom, next_shape, slot);
+                        Some((next_shape, slot))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((next_shape, slot)) = hit {
+                    let sv = match ibex_value::SmallValue::try_pack_inline(val) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let vroot = vm.push_root(val);
+                            let s = match vm.pack_small_value(val) {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    vm.pop_roots(saved);
+                                    return Err(vm.make_range_error("out of memory"));
+                                }
+                            };
+                            vm.pop_roots(vroot);
+                            s
+                        }
+                    };
+                    let cur_obj = vm.root_at(saved).as_ptr().unwrap();
+                    unsafe {
+                        let raw = vm.heap.ptr_to_raw(cur_obj);
+                        (*(raw as *mut ObjectCell)).header.extra = next_shape;
+                        let slots = object_inline_slots_mut(vm.heap.cage_base(), cur_obj);
+                        slots[slot as usize] = sv;
+                    }
+                    vm.heap.write_barrier_sv(cur_obj, sv);
+                    cur_shape = next_shape;
+                } else {
+                    fast_inline = false;
+                    let cur_obj = vm.root_at(saved).as_ptr().unwrap();
+                    if put_own_prop_unchecked(vm, cur_obj, atom, val).is_err() {
                         vm.pop_roots(saved);
                         return Err(vm.make_range_error("out of memory"));
                     }
-                };
-                vm.pop_roots(vroot);
-                let cur_obj = vm.root_at(saved).as_ptr().unwrap();
-                unsafe {
-                    let raw = vm.heap.ptr_to_raw(cur_obj);
-                    (*(raw as *mut ObjectCell)).header.extra = next_shape;
-                    let slots = object_inline_slots_mut(vm.heap.cage_base(), cur_obj);
-                    slots[slot as usize] = sv;
                 }
-                vm.heap.write_barrier_sv(cur_obj, sv);
-                cur_shape = next_shape;
             } else {
-                fast_inline = false;
                 let cur_obj = vm.root_at(saved).as_ptr().unwrap();
                 if put_own_prop_unchecked(vm, cur_obj, atom, val).is_err() {
                     vm.pop_roots(saved);
@@ -264,7 +298,7 @@ impl<'a> Parser<'a> {
                 let slice = &self.bytes[start..self.pos];
                 self.pos += 1;
                 return if ascii {
-                    vm.alloc_ascii(slice)
+                    vm.alloc_ascii_fast(slice)
                         .map_err(|_| vm.make_range_error("out of memory"))
                 } else {
                     let s = core::str::from_utf8(slice)
@@ -407,13 +441,13 @@ impl<'a> Parser<'a> {
 type ShapeKeyCache = HashMap<u32, Vec<(Vec<u8>, u16)>>;
 
 pub fn json_stringify(vm: &mut Vm, val: Value) -> Result<Value, Value> {
-    let mut buf = Vec::with_capacity(512);
+    let mut buf = Vec::with_capacity(4096);
     let mut cache: ShapeKeyCache = HashMap::new();
     if !stringify_val(vm, val, &mut buf, &mut cache, 0)? {
         return Ok(Value::UNDEFINED);
     }
     let ptr = if crate::string::is_all_ascii(&buf) {
-        vm.alloc_ascii(&buf)
+        vm.alloc_ascii_fast(&buf)
     } else {
         let s = String::from_utf8_lossy(&buf);
         vm.alloc_str(&s)
