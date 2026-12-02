@@ -25,7 +25,9 @@ use ibex_value::{HeapPtr32, SmallValue, Value};
 
 #[inline(always)]
 unsafe fn vm_from_state<'a>(state: *mut VmState) -> &'a mut Vm {
-    unsafe { &mut *((*state).vm_ptr as *mut Vm) }
+    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
+    vm.heap.nursery_ptr = vm.state.nursery_ptr;
+    vm
 }
 
 #[inline(always)]
@@ -49,19 +51,26 @@ pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
         .state
         .fuel_spent
         .saturating_add(vm.state.fuel_slice_granted as u64);
+    vm.overdraw_slice_active = false;
     if vm.state.fuel_remaining_u64 == u64::MAX {
         vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
         return DEFAULT_FUEL_SLICE;
     }
-    if vm.state.fuel_remaining_u64 == 0 {
-        vm.state.fuel_slice_granted = 0;
-        vm.state.status = DISPATCH_BUDGET;
-        return 0;
+    if vm.state.fuel_remaining_u64 > 0 {
+        let grant = vm.state.fuel_remaining_u64.min(DEFAULT_FUEL_SLICE as u64) as u32;
+        vm.state.fuel_remaining_u64 -= grant as u64;
+        vm.state.fuel_slice_granted = grant;
+        return grant;
     }
-    let grant = vm.state.fuel_remaining_u64.min(DEFAULT_FUEL_SLICE as u64) as u32;
-    vm.state.fuel_remaining_u64 -= grant as u64;
-    vm.state.fuel_slice_granted = grant;
-    grant
+    if vm.nested_rust_depth > 0 {
+        let grant = vm.take_overdraw_slice();
+        if grant > 0 {
+            return grant;
+        }
+    }
+    vm.state.fuel_slice_granted = 0;
+    vm.state.status = DISPATCH_BUDGET;
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -419,32 +428,29 @@ pub unsafe extern "C" fn ibex_slow_new_array_buf(state: *mut VmState, tmpl_id: u
         vm.state.status = DISPATCH_OOM;
         return Value::UNDEFINED.raw();
     };
-    let saved = vm.push_root(Value::from_object(arr));
+    let mut scope = vm.root_scope();
+    let h_arr = scope.root(Value::from_object(arr));
     for lit in entries {
         let v = match lit {
             LiteralConst::Undefined => Value::UNDEFINED,
             LiteralConst::Null => Value::NULL,
             LiteralConst::Bool(b) => Value::from_bool(b),
             LiteralConst::F64(n) => Value::from_f64(n),
-            LiteralConst::Str(sid) => match vm.get_mod_string(sid) {
+            LiteralConst::Str(sid) => match scope.vm().get_mod_string(sid) {
                 Ok(p) => Value::from_string(p),
                 Err(_) => {
-                    vm.pop_roots(saved);
-                    vm.state.status = DISPATCH_OOM;
+                    scope.vm().state.status = DISPATCH_OOM;
                     return Value::UNDEFINED.raw();
                 }
             },
         };
-        let a_live = vm.root_at(saved).as_ptr().unwrap();
-        if array_push(vm, a_live, v).is_err() {
-            vm.pop_roots(saved);
-            vm.state.status = DISPATCH_OOM;
+        let a_live = scope.get_ptr(h_arr);
+        if array_push(scope.vm(), a_live, v).is_err() {
+            scope.vm().state.status = DISPATCH_OOM;
             return Value::UNDEFINED.raw();
         }
     }
-    let res = vm.root_at(saved);
-    vm.pop_roots(saved);
-    res.raw()
+    scope.get(h_arr).raw()
 }
 
 #[unsafe(no_mangle)]
@@ -495,18 +501,18 @@ pub unsafe extern "C" fn ibex_slow_get_prop_for_call(
     let vm = unsafe { vm_from_state(state) };
     vm.slow_get_by_id_cnt += 1;
     let obj = Value(unsafe { *obj_io });
-    let saved = vm.push_root(obj);
-    let atom = vm.resolve_mod_atom(mod_str_id);
+    let mut scope = vm.root_scope();
+    let h_obj = scope.root(obj);
+    let atom = scope.vm().resolve_mod_atom(mod_str_id);
     let pic_ref = if pic.is_null() {
         None
     } else {
         Some(unsafe { &mut *pic })
     };
-    let res = get_prop_with_ic(vm, obj, atom, pic_ref);
+    let res = get_prop_with_ic(scope.vm(), obj, atom, pic_ref);
     unsafe {
-        *obj_io = vm.root_at(saved).raw();
+        *obj_io = scope.get(h_obj).raw();
     }
-    vm.pop_roots(saved);
     res.raw()
 }
 
@@ -784,75 +790,72 @@ pub unsafe extern "C" fn ibex_slow_new_closure1(
     uv0_raw: u64,
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
-    let saved = vm.push_root(Value(uv0_raw));
-    let Ok(ptr) = vm.alloc_gc(closure_size(1)) else {
-        vm.pop_roots(saved);
-        vm.state.status = DISPATCH_OOM;
+    let mut scope = vm.root_scope();
+    let h_uv0 = scope.root(Value(uv0_raw));
+    let Ok(ptr) = scope.vm().alloc_gc(closure_size(1)) else {
+        scope.vm().state.status = DISPATCH_OOM;
         return Value::UNDEFINED.raw();
     };
-    let fproto = vm.roots.intrinsics.function_proto;
+    let fproto = scope.vm_ref().roots.intrinsics.function_proto;
+    let active_mod = scope.vm_ref().active_module;
     unsafe {
-        let raw = vm.heap.ptr_to_raw(ptr);
+        let raw = scope.vm_ref().heap.ptr_to_raw(ptr);
         let cl = raw as *mut ClosureCell;
         (*cl).header = CellHeader::new(CellKind::Closure, 0, 1, fn_id);
         (*cl).proto = fproto;
         (*cl).instance_shape = 0;
         (*cl).props = HeapPtr32::NULL;
-        (*cl).module_id = vm.active_module;
+        (*cl).module_id = active_mod;
         *(raw.add(core::mem::size_of::<ClosureCell>()) as *mut SmallValue) = SmallValue::UNDEFINED;
     }
-    vm.push_root(Value::from_object(ptr));
-    let uv0_live = vm.root_at(saved);
-    let sv_live = match vm.pack_small_value(uv0_live) {
+    let h_cl = scope.root(Value::from_object(ptr));
+    let uv0_live = scope.get(h_uv0);
+    let sv_live = match scope.vm().pack_small_value(uv0_live) {
         Ok(s) => s,
         Err(_) => {
-            vm.pop_roots(saved);
-            vm.state.status = DISPATCH_OOM;
+            scope.vm().state.status = DISPATCH_OOM;
             return Value::UNDEFINED.raw();
         }
     };
-    let ptr_live = vm.root_at(saved + 1).as_ptr().unwrap();
-    vm.pop_roots(saved);
+    let ptr_live = scope.get_ptr(h_cl);
     unsafe {
-        let raw = vm.heap.ptr_to_raw(ptr_live);
+        let raw = scope.vm_ref().heap.ptr_to_raw(ptr_live);
         *(raw.add(core::mem::size_of::<ClosureCell>()) as *mut SmallValue) = sv_live;
     }
-    vm.heap.write_barrier_sv(ptr_live, sv_live);
+    scope.vm().heap.write_barrier_sv(ptr_live, sv_live);
     Value::from_object(ptr_live).raw()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_new_cell(state: *mut VmState, init_raw: u64) -> u64 {
     let vm = unsafe { vm_from_state(state) };
-    let saved = vm.push_root(Value(init_raw));
-    let Ok(ptr) = vm.alloc_gc(core::mem::size_of::<UpvalCell>()) else {
-        vm.pop_roots(saved);
-        vm.state.status = DISPATCH_OOM;
+    let mut scope = vm.root_scope();
+    let h_init = scope.root(Value(init_raw));
+    let Ok(ptr) = scope.vm().alloc_gc(core::mem::size_of::<UpvalCell>()) else {
+        scope.vm().state.status = DISPATCH_OOM;
         return Value::UNDEFINED.raw();
     };
     unsafe {
-        let cell = vm.heap.ptr_to_raw(ptr) as *mut UpvalCell;
+        let cell = scope.vm_ref().heap.ptr_to_raw(ptr) as *mut UpvalCell;
         (*cell).header = CellHeader::new(CellKind::UpvalCell, 0, 0, 0);
         (*cell).value = SmallValue::UNDEFINED;
         (*cell).pad = 0;
     }
-    vm.push_root(Value::from_cell(ptr));
-    let init_live = vm.root_at(saved);
-    let sv_live = match vm.pack_small_value(init_live) {
+    let h_cell = scope.root(Value::from_cell(ptr));
+    let init_live = scope.get(h_init);
+    let sv_live = match scope.vm().pack_small_value(init_live) {
         Ok(s) => s,
         Err(_) => {
-            vm.pop_roots(saved);
-            vm.state.status = DISPATCH_OOM;
+            scope.vm().state.status = DISPATCH_OOM;
             return Value::UNDEFINED.raw();
         }
     };
-    let ptr_live = vm.root_at(saved + 1).as_ptr().unwrap();
-    vm.pop_roots(saved);
+    let ptr_live = scope.get_ptr(h_cell);
     unsafe {
-        let cell = vm.heap.ptr_to_raw(ptr_live) as *mut UpvalCell;
+        let cell = scope.vm_ref().heap.ptr_to_raw(ptr_live) as *mut UpvalCell;
         (*cell).value = sv_live;
     }
-    vm.heap.write_barrier_sv(ptr_live, sv_live);
+    scope.vm().heap.write_barrier_sv(ptr_live, sv_live);
     Value::from_cell(ptr_live).raw()
 }
 
@@ -868,20 +871,19 @@ pub unsafe extern "C" fn ibex_slow_store_cell(
     let Some(_ptr) = cell_v.as_ptr() else {
         return 0;
     };
-    let saved = vm.push_root(cell_v);
-    vm.push_root(val_v);
-    let Ok(sv) = vm.pack_small_value(val_v) else {
-        vm.pop_roots(saved);
-        vm.state.status = DISPATCH_OOM;
+    let mut scope = vm.root_scope();
+    let h_cell = scope.root(cell_v);
+    let _h_val = scope.root(val_v);
+    let Ok(sv) = scope.vm().pack_small_value(val_v) else {
+        scope.vm().state.status = DISPATCH_OOM;
         return 1;
     };
-    let ptr_live = vm.root_at(saved).as_ptr().unwrap();
-    vm.pop_roots(saved);
+    let ptr_live = scope.get_ptr(h_cell);
     unsafe {
-        let cell = vm.heap.ptr_to_raw(ptr_live) as *mut UpvalCell;
+        let cell = scope.vm_ref().heap.ptr_to_raw(ptr_live) as *mut UpvalCell;
         (*cell).value = sv;
     }
-    vm.heap.write_barrier_sv(ptr_live, sv);
+    scope.vm().heap.write_barrier_sv(ptr_live, sv);
     0
 }
 
@@ -909,6 +911,7 @@ pub unsafe extern "C" fn ibex_slow_verify_fn(state: *mut VmState, fn_id: u32) ->
     }
 }
 
+/// @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — RootScope on native call slow paths
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_call_native(
     state: *mut VmState,
@@ -919,46 +922,48 @@ pub unsafe extern "C" fn ibex_slow_call_native(
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     vm.slow_call_cnt += 1;
-    let callee = Value(callee_raw);
-    let this_val = Value(this_raw);
-    let saved = vm.push_root(callee);
-    vm.push_root(this_val);
-    let arg_base = vm.roots.handles.len();
+    let mut scope = vm.root_scope();
+    let h_callee = scope.root(Value(callee_raw));
+    let h_this = scope.root(Value(this_raw));
     let n = argc as usize;
-    if n > 0 && !args_ptr.is_null() {
+    let h_args = if n > 0 && !args_ptr.is_null() {
         let slice = unsafe { core::slice::from_raw_parts(args_ptr as *const Value, n) };
-        for &a in slice {
-            vm.push_root(a);
-        }
-    }
+        scope.root_slice(slice)
+    } else {
+        scope.root_slice(&[])
+    };
 
-    let live_callee = vm.root_at(saved);
-    let live_this = vm.root_at(saved + 1);
-    let live_args: Vec<Value> = (0..n).map(|i| vm.root_at(arg_base + i)).collect();
+    let live_callee = scope.get(h_callee);
+    let live_this = scope.get(h_this);
+    let live_args = scope.slice_to_vec(h_args);
     let res = if live_callee.is_object() {
         let ptr = live_callee.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
             Some(CellKind::NativeFn) => {
                 let (extra, bound_cap) = unsafe {
-                    let nf = &*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell);
+                    let nf = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const NativeFnCell);
                     (nf.header.extra, nf.bound_cap)
                 };
                 let bid = BuiltinId::from_u32(extra);
-                call_builtin(vm, bid, live_this, &live_args, bound_cap)
+                call_builtin(scope.vm(), bid, live_this, &live_args, bound_cap)
             }
-            Some(CellKind::Proxy) => crate::collections::proxy_apply(vm, ptr, live_this, &live_args),
-            Some(CellKind::Closure) => vm.call_value(live_callee, live_this, &live_args),
-            _ => Err(vm.make_type_error("value is not a function")),
+            Some(CellKind::Proxy) => crate::collections::proxy_apply(scope.vm(), ptr, live_this, &live_args),
+            Some(CellKind::Closure) => scope.vm().call_value(live_callee, live_this, &live_args),
+            _ => Err(scope.vm().make_type_error("value is not a function")),
         }
     } else {
-        Err(vm.make_type_error("value is not a function"))
+        Err(scope.vm().make_type_error("value is not a function"))
     };
-    vm.pop_roots(saved);
     match res {
         Ok(v) => v.raw(),
         Err(exc) => {
-            set_throw(vm, exc);
+            let vm = scope.vm();
+            if vm.overdraw_exceeded || vm.state.status == DISPATCH_BUDGET {
+                vm.state.status = DISPATCH_BUDGET;
+            } else if vm.state.status != DISPATCH_OOM {
+                set_throw(vm, exc);
+            }
             Value::UNDEFINED.raw()
         }
     }
@@ -972,73 +977,79 @@ pub unsafe extern "C" fn ibex_slow_construct(
     argc: u32,
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
-    let callee = Value(callee_raw);
-    let saved = vm.push_root(callee);
-    let arg_base = vm.roots.handles.len();
+    let mut scope = vm.root_scope();
+    let h_callee = scope.root(Value(callee_raw));
     let n = argc as usize;
-    if n > 0 && !args_ptr.is_null() {
+    let h_args = if n > 0 && !args_ptr.is_null() {
         let slice = unsafe { core::slice::from_raw_parts(args_ptr as *const Value, n) };
-        for &a in slice {
-            vm.push_root(a);
-        }
-    }
-    let live_callee = vm.root_at(saved);
+        scope.root_slice(slice)
+    } else {
+        scope.root_slice(&[])
+    };
+    let live_callee = scope.get(h_callee);
     if !live_callee.is_object() {
-        vm.pop_roots(saved);
-        let err = vm.make_type_error("constructor is not a function");
-        set_throw(vm, err);
+        let err = scope.vm().make_type_error("constructor is not a function");
+        set_throw(scope.vm(), err);
         return Value::UNDEFINED.raw();
     }
     let ptr = live_callee.as_ptr().unwrap();
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() == Some(CellKind::NativeFn) {
         let (extra, bound_cap) = unsafe {
-            let nf = &*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell);
+            let nf = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const NativeFnCell);
             (nf.header.extra, nf.bound_cap)
         };
         let bid = BuiltinId::from_u32(extra);
-        let live_args: Vec<Value> = (0..n).map(|i| vm.root_at(arg_base + i)).collect();
-        let res = call_builtin(vm, bid, Value::UNDEFINED, &live_args, bound_cap);
-        vm.pop_roots(saved);
+        let live_args = scope.slice_to_vec(h_args);
+        let res = call_builtin(scope.vm(), bid, Value::UNDEFINED, &live_args, bound_cap);
         return match res {
             Ok(v) => v.raw(),
             Err(exc) => {
-                set_throw(vm, exc);
+                let vm = scope.vm();
+                if vm.overdraw_exceeded || vm.state.status == DISPATCH_BUDGET {
+                    vm.state.status = DISPATCH_BUDGET;
+                } else if vm.state.status != DISPATCH_OOM {
+                    set_throw(vm, exc);
+                }
                 Value::UNDEFINED.raw()
             }
         };
     }
     if hdr.kind() == Some(CellKind::Closure) {
-        let proto_val = get_prop_by_atom(vm, vm.root_at(saved), vm.wk.prototype);
+        let callee_v = scope.get(h_callee);
+        let proto_atom = scope.vm_ref().wk.prototype;
+        let proto_val = get_prop_by_atom(scope.vm(), callee_v, proto_atom);
         let proto = if proto_val.is_object() {
             proto_val.as_ptr().unwrap()
         } else {
-            vm.roots.intrinsics.object_proto
+            scope.vm_ref().roots.intrinsics.object_proto
         };
-        let Ok(inst) = alloc_object_with_proto(vm, proto, 4) else {
-            vm.pop_roots(saved);
-            vm.state.status = DISPATCH_OOM;
+        let Ok(inst) = alloc_object_with_proto(scope.vm(), proto, 4) else {
+            scope.vm().state.status = DISPATCH_OOM;
             return Value::UNDEFINED.raw();
         };
         let inst_v = Value::from_object(inst);
-        let inst_root = vm.push_root(inst_v);
-        let callee_live = vm.root_at(saved);
-        let live_args: Vec<Value> = (0..n).map(|i| vm.root_at(arg_base + i)).collect();
-        let res = vm.call_value(callee_live, inst_v, &live_args);
-        let inst_live = vm.root_at(inst_root);
-        vm.pop_roots(saved);
+        let h_inst = scope.root(inst_v);
+        let callee_live = scope.get(h_callee);
+        let live_args = scope.slice_to_vec(h_args);
+        let res = scope.vm().call_value(callee_live, inst_v, &live_args);
+        let inst_live = scope.get(h_inst);
         return match res {
             Ok(v) if v.is_object() => v.raw(),
             Ok(_) => inst_live.raw(),
             Err(exc) => {
-                set_throw(vm, exc);
+                let vm = scope.vm();
+                if vm.overdraw_exceeded || vm.state.status == DISPATCH_BUDGET {
+                    vm.state.status = DISPATCH_BUDGET;
+                } else if vm.state.status != DISPATCH_OOM {
+                    set_throw(vm, exc);
+                }
                 Value::UNDEFINED.raw()
             }
         };
     }
-    vm.pop_roots(saved);
-    let err = vm.make_type_error("constructor is not a function");
-    set_throw(vm, err);
+    let err = scope.vm().make_type_error("constructor is not a function");
+    set_throw(scope.vm(), err);
     Value::UNDEFINED.raw()
 }
 
@@ -1050,22 +1061,26 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
     argc: u32,
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
-    let saved = vm.roots.handles.len();
+    let mut scope = vm.root_scope();
     let n = argc as usize;
-    if n > 0 && !args_ptr.is_null() {
+    let h_args = if n > 0 && !args_ptr.is_null() {
         let slice = unsafe { core::slice::from_raw_parts(args_ptr as *const Value, n) };
-        for &a in slice {
-            vm.push_root(a);
-        }
-    }
-    let live_args: Vec<Value> = (0..n).map(|i| vm.root_at(saved + i)).collect();
+        scope.root_slice(slice)
+    } else {
+        scope.root_slice(&[])
+    };
+    let live_args = scope.slice_to_vec(h_args);
     let bid = BuiltinId::from_u32(builtin_id);
-    let res = call_builtin(vm, bid, Value::UNDEFINED, &live_args, 0);
-    vm.pop_roots(saved);
+    let res = call_builtin(scope.vm(), bid, Value::UNDEFINED, &live_args, 0);
     match res {
         Ok(v) => v.raw(),
         Err(exc) => {
-            set_throw(vm, exc);
+            let vm = scope.vm();
+            if vm.overdraw_exceeded || vm.state.status == DISPATCH_BUDGET {
+                vm.state.status = DISPATCH_BUDGET;
+            } else if vm.state.status != DISPATCH_OOM {
+                set_throw(vm, exc);
+            }
             Value::UNDEFINED.raw()
         }
     }

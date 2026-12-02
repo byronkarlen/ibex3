@@ -305,6 +305,12 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
             "cannot save IBS0 snapshot with pending microtasks; drain first".into(),
         ));
     }
+    if vm.roots.live_host_roots > 0 {
+        return Err(VmError::Verify(
+            "cannot save IBS0 snapshot with live HostRoot handles; unpin or cancel turns first"
+                .into(),
+        ));
+    }
     if vm.roots.active_frames > 0
         || !vm.state.paused_regs.is_null()
         || !vm.state.paused_ics.is_null()
@@ -846,15 +852,18 @@ fn validate_snapshot_image(
                         return Err(VmError::Verify("truncated IBS0 ArrayBuffer".into()));
                     }
                     if (flags & FLAG_EXTERNAL) == 0 {
-                        return Err(VmError::Verify("IBS0 ArrayBuffer missing FLAG_EXTERNAL".into()));
-                    }
-                    let ext_id = rd_u32_le(buf, off + 8) as usize;
-                    let ext = externals
-                        .get(ext_id)
-                        .filter(|e| e.live)
-                        .ok_or_else(|| VmError::Verify("IBS0 ArrayBuffer invalid ext_id".into()))?;
-                    if (extra as usize) > ext.data.len() {
-                        return Err(VmError::Verify("IBS0 ArrayBuffer byte_len exceeds external payload".into()));
+                        if extra != 0 || rd_i64_le(buf, off + 16) != 0 {
+                            return Err(VmError::Verify("IBS0 ArrayBuffer missing FLAG_EXTERNAL".into()));
+                        }
+                    } else {
+                        let ext_id = rd_u32_le(buf, off + 8) as usize;
+                        let ext = externals
+                            .get(ext_id)
+                            .filter(|e| e.live)
+                            .ok_or_else(|| VmError::Verify("IBS0 ArrayBuffer invalid ext_id".into()))?;
+                        if (extra as usize) > ext.data.len() {
+                            return Err(VmError::Verify("IBS0 ArrayBuffer byte_len exceeds external payload".into()));
+                        }
                     }
                     core::mem::size_of::<ArrayBufferCell>()
                 }

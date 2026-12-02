@@ -413,12 +413,16 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     }
 
     // Errors
-    let ep = vm.roots.intrinsics.error_proto;
     let err_name = vm.alloc_ascii(b"Error")?;
-    let empty_str = vm.alloc_ascii(b"")?;
+    let ep = vm.roots.intrinsics.error_proto;
     def_val(vm, ep, "name", Value::from_string(err_name))?;
+    let empty_str = vm.alloc_ascii(b"")?;
+    let ep = vm.roots.intrinsics.error_proto;
     def_val(vm, ep, "message", Value::from_string(empty_str))?;
+    let empty_str = vm.alloc_ascii(b"")?;
+    let ep = vm.roots.intrinsics.error_proto;
     def_val(vm, ep, "stack", Value::from_string(empty_str))?;
+    let ep = vm.roots.intrinsics.error_proto;
     def_method(vm, ep, "toString", BuiltinId::ErrorToString)?;
     for (name, id, proto_field) in [
         ("Error", BuiltinId::ErrorCtor, 0),
@@ -428,34 +432,34 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("SyntaxError", BuiltinId::SyntaxErrorCtor, 4),
     ] {
         let ctor = alloc_native_fn(vm, id as u32, name, 0)?;
-        let proto = match proto_field {
+        match proto_field {
             0 => {
                 vm.roots.intrinsics.error_ctor = ctor;
                 def_method(vm, ctor, "captureStackTrace", BuiltinId::ErrorCaptureStackTrace)?;
-                vm.roots.intrinsics.error_proto
             }
-            1 => {
-                vm.roots.intrinsics.type_error_ctor = ctor;
-                vm.roots.intrinsics.type_error_proto
-            }
-            2 => {
-                vm.roots.intrinsics.range_error_ctor = ctor;
-                vm.roots.intrinsics.range_error_proto
-            }
-            3 => {
-                vm.roots.intrinsics.reference_error_ctor = ctor;
-                vm.roots.intrinsics.reference_error_proto
-            }
-            _ => {
-                vm.roots.intrinsics.syntax_error_ctor = ctor;
-                vm.roots.intrinsics.syntax_error_proto
-            }
-        };
+            1 => vm.roots.intrinsics.type_error_ctor = ctor,
+            2 => vm.roots.intrinsics.range_error_ctor = ctor,
+            3 => vm.roots.intrinsics.reference_error_ctor = ctor,
+            _ => vm.roots.intrinsics.syntax_error_ctor = ctor,
+        }
         if proto_field != 0 {
             let sub_name = vm.alloc_ascii(name.as_bytes())?;
+            let proto = match proto_field {
+                1 => vm.roots.intrinsics.type_error_proto,
+                2 => vm.roots.intrinsics.range_error_proto,
+                3 => vm.roots.intrinsics.reference_error_proto,
+                _ => vm.roots.intrinsics.syntax_error_proto,
+            };
             def_val(vm, proto, "name", Value::from_string(sub_name))?;
         }
-        def_val(vm, ctor, "prototype", Value::from_object(proto))?;
+        let (ctor_live, proto_live) = match proto_field {
+            0 => (vm.roots.intrinsics.error_ctor, vm.roots.intrinsics.error_proto),
+            1 => (vm.roots.intrinsics.type_error_ctor, vm.roots.intrinsics.type_error_proto),
+            2 => (vm.roots.intrinsics.range_error_ctor, vm.roots.intrinsics.range_error_proto),
+            3 => (vm.roots.intrinsics.reference_error_ctor, vm.roots.intrinsics.reference_error_proto),
+            _ => (vm.roots.intrinsics.syntax_error_ctor, vm.roots.intrinsics.syntax_error_proto),
+        };
+        def_val(vm, ctor_live, "prototype", Value::from_object(proto_live))?;
     }
 
     // TypedArrays & ArrayBuffer

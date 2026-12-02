@@ -477,3 +477,29 @@ fn snapshot_preserves_deterministic_rng_sequence() {
     assert_ne!(seq2[0], first);
     assert_eq!(seq1, seq2);
 }
+
+#[test]
+fn snapshot_refuses_live_host_roots_and_succeeds_after_unpin() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let s = Value::from_string(vm.alloc_str("pinned").unwrap());
+    let root = vm.pin_host_root(s, 7);
+
+    // Must refuse serialization while any live HostRoot exists!
+    let err = vm.save_snapshot().unwrap_err();
+    assert!(
+        matches!(err, ibex_vm::VmError::Verify(ref msg) if msg.contains("HostRoot")),
+        "expected Verify error mentioning HostRoot, got {err:?}"
+    );
+
+    // Also refuses live HostPromise!
+    assert!(vm.unpin_host_root(root));
+    let (_pv, hp) = vm.create_host_promise(8).unwrap();
+    let err2 = save_snapshot(&mut vm).unwrap_err();
+    assert!(matches!(err2, ibex_vm::VmError::Verify(_)));
+
+    // After unpinning / cancelling, save_snapshot succeeds cleanly!
+    vm.resolve_host_promise(hp, Value::from_f64(1.0)).unwrap();
+    vm.drain_microtasks().unwrap();
+    let snap = vm.save_snapshot().unwrap();
+    assert!(Vm::from_snapshot(&snap, DEFAULT_MAX_HEAP_BYTES).is_ok());
+}

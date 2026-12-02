@@ -25,6 +25,7 @@ use ibex_vm::object::{
 };
 use ibex_vm::shape::PROP_DEFAULT;
 use ibex_vm::string::heap_string_to_rust;
+pub use ibex_vm::{Handle, HandleSlice, HostPromise, HostRoot, RootScope, RunOutcome};
 use ibex_vm::Vm;
 
 /// Contract schema mirrored from Exact3 (`exact_plan::Shape`).
@@ -126,6 +127,11 @@ fn alloc_nursery_fast(vm: &mut Vm, size: usize) -> Result<HeapPtr32, SeamError> 
             let off = vm.state.nursery_ptr;
             vm.state.nursery_ptr = next;
             vm.heap.nursery_ptr = next;
+            if cfg!(debug_assertions) {
+                unsafe {
+                    *(vm.state.cage_base.add(off as usize) as *mut u64) = 0;
+                }
+            }
             return Ok(HeapPtr32::new(off));
         }
     }

@@ -84,7 +84,9 @@ pub fn alloc_typed_array_view(
     let ab_live = vm.root_at(saved).as_ptr().unwrap();
     vm.pop_roots(saved);
     let base_ptr = unsafe { (*(vm.heap.ptr_to_raw(ab_live) as *const ArrayBufferCell)).data_ptr };
-    let data_ptr = if byte_offset == 0 {
+    let data_ptr = if base_ptr.is_null() {
+        core::ptr::null_mut()
+    } else if byte_offset == 0 {
         base_ptr
     } else {
         unsafe { base_ptr.add(byte_offset) }
@@ -114,10 +116,31 @@ pub fn alloc_typed_array(
     alloc_typed_array_view(vm, kind, ab, 0, elem_len)
 }
 
+#[inline(always)]
+pub fn is_typed_array_detached(vm: &Vm, ta: &TypedArrayCell) -> bool {
+    if ta.data_ptr.is_null() {
+        return true;
+    }
+    if !ta.buffer.is_null() {
+        let ab = unsafe { &*(vm.heap.ptr_to_raw(ta.buffer) as *const ArrayBufferCell) };
+        return ab.data_ptr.is_null();
+    }
+    false
+}
+
+#[inline(always)]
+pub fn typed_array_effective_len(vm: &Vm, ta: &TypedArrayCell) -> usize {
+    if is_typed_array_detached(vm, ta) {
+        0
+    } else {
+        ta.header.extra as usize
+    }
+}
+
 #[inline]
 pub fn typed_array_get_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> f64 {
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
-    if idx >= ta.header.extra as usize {
+    if idx >= typed_array_effective_len(vm, ta) {
         return f64::NAN;
     }
     unsafe {
@@ -138,7 +161,7 @@ pub fn typed_array_get_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> f64 {
 #[inline]
 pub fn typed_array_get(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> Value {
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
-    if idx >= ta.header.extra as usize {
+    if idx >= typed_array_effective_len(vm, ta) {
         return Value::UNDEFINED;
     }
     Value::from_f64(typed_array_get_f64(vm, ta_ptr, idx))
@@ -147,7 +170,7 @@ pub fn typed_array_get(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> Value {
 #[inline]
 pub fn typed_array_set_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize, n: f64) {
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
-    if idx >= ta.header.extra as usize {
+    if idx >= typed_array_effective_len(vm, ta) {
         return;
     }
     unsafe {
@@ -357,7 +380,11 @@ pub fn builtin_typed_array_subarray(
     };
     let (src_len, src_byte_offset, src_buf) = unsafe {
         let ta = &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell);
-        (ta.header.extra as i64, ta.byte_offset as usize, ta.buffer)
+        if is_typed_array_detached(vm, ta) {
+            (0i64, 0usize, ta.buffer)
+        } else {
+            (ta.header.extra as i64, ta.byte_offset as usize, ta.buffer)
+        }
     };
     let begin = relative_index(vm, args.first().copied(), 0, src_len);
     let end = relative_index(vm, args.get(1).copied(), src_len, src_len);
@@ -403,13 +430,19 @@ pub fn builtin_typed_array_set(
     if source.is_null() || source.is_undefined() {
         return Err(vm.make_type_error("Cannot convert undefined or null to object"));
     }
-    let dst_len = dst_hdr.extra as usize;
+    let dst_len = unsafe {
+        let ta = &*(vm.heap.ptr_to_raw(dst) as *const TypedArrayCell);
+        typed_array_effective_len(vm, ta)
+    };
     if source.is_object() {
         let src = source.as_ptr().unwrap();
         let src_hdr = unsafe { *(vm.heap.ptr_to_raw(src) as *const CellHeader) };
         match src_hdr.kind() {
             Some(CellKind::TypedArray) => {
-                let src_len = src_hdr.extra as usize;
+                let src_len = unsafe {
+                    let ta = &*(vm.heap.ptr_to_raw(src) as *const TypedArrayCell);
+                    typed_array_effective_len(vm, ta)
+                };
                 if offset > dst_len || src_len > dst_len - offset {
                     return Err(vm.make_range_error("offset is out of bounds"));
                 }
@@ -512,7 +545,11 @@ pub fn builtin_typed_array_fill(
     if let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) {
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         if hdr.kind() == Some(CellKind::TypedArray) {
-            let len = hdr.extra as i64;
+            let ta_len = unsafe {
+                let ta = &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell);
+                typed_array_effective_len(vm, ta)
+            };
+            let len = ta_len as i64;
             let val = args.first().copied().unwrap_or(Value::UNDEFINED);
             let start = relative_index(vm, args.get(1).copied(), 0, len) as usize;
             let end = relative_index(vm, args.get(2).copied(), len, len) as usize;

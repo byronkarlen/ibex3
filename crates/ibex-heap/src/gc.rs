@@ -21,6 +21,7 @@ pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 pub const TEMPLATE_END: u32 = 64 * 1024;
 pub const DEFAULT_NURSERY_BYTES: u32 = 2 * 1024 * 1024; // 2 MiB fast bump nursery
 pub const LARGE_PAYLOAD_THRESHOLD: usize = 16 * 1024;
+const POISON_BYTE: u8 = 0xDE;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct OutOfMemory;
@@ -186,12 +187,13 @@ impl Heap {
     }
 
     #[inline(always)]
+    fn active_old_start(&self) -> u32 {
+        if self.old_in_b { self.old_b_start } else { self.old_a_start }
+    }
+
+    #[inline(always)]
     fn active_old_bounds(&self) -> (u32, u32) {
-        let start = if self.old_in_b {
-            self.old_b_start
-        } else {
-            self.old_a_start
-        };
+        let start = self.active_old_start();
         (start, start + self.old_space_size)
     }
 
@@ -233,8 +235,61 @@ impl Heap {
     }
 
     #[inline(always)]
-    pub fn ptr_to_raw(&self, ptr: HeapPtr32) -> *mut u8 {
+    pub(crate) fn raw_unchecked(&self, ptr: HeapPtr32) -> *mut u8 {
         debug_assert!(!ptr.is_null() && (ptr.0 as usize) < self.cage.len());
+        unsafe { self.cage.base_ptr().add(ptr.0 as usize) }
+    }
+
+    #[inline(always)]
+    fn clear_fresh_header(&self, off: u32) {
+        if cfg!(debug_assertions) || self.gc_stress {
+            unsafe {
+                *(self.cage.base_ptr().add(off as usize) as *mut u64) = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn poison_range(&self, start: u32, end: u32) {
+        if end > start {
+            unsafe {
+                core::ptr::write_bytes(
+                    self.cage.base_ptr().add(start as usize),
+                    POISON_BYTE,
+                    (end - start) as usize,
+                );
+            }
+        }
+    }
+
+    /// @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — active-region & poison assertions
+    #[inline(always)]
+    pub fn ptr_to_raw(&self, ptr: HeapPtr32) -> *mut u8 {
+        if cfg!(debug_assertions) || self.gc_stress {
+            let off = ptr.0;
+            let old_start = self.active_old_start();
+            let in_active = (off >= 8 && off < self.template_ptr)
+                || (off >= self.nursery_start && off < self.nursery_ptr)
+                || (off >= old_start && off < self.old_ptr);
+            assert!(
+                !ptr.is_null() && (off & 7) == 0 && in_active,
+                "stale or invalid HeapPtr32(0x{off:x}): template=[8..0x{:x}), nursery=[0x{:x}..0x{:x}), old=[0x{:x}..0x{:x})",
+                self.template_ptr,
+                self.nursery_start,
+                self.nursery_ptr,
+                old_start,
+                self.old_ptr,
+            );
+            let raw = unsafe { self.cage.base_ptr().add(off as usize) };
+            let hdr = unsafe { *(raw as *const CellHeader) };
+            assert!(
+                (hdr.meta & 0xFF) != POISON_BYTE as u32 && !hdr.is_forwarded(),
+                "stale read of poisoned/forwarded cell at HeapPtr32(0x{off:x}): meta=0x{:08x}, extra=0x{:08x}",
+                hdr.meta,
+                hdr.extra,
+            );
+            return raw;
+        }
         // SAFETY: Valid in-cage offset.
         unsafe { self.cage.base_ptr().add(ptr.0 as usize) }
     }
@@ -243,11 +298,7 @@ impl Heap {
     #[inline]
     pub fn charged_bytes(&self) -> usize {
         let nursery_used = (self.nursery_ptr - self.nursery_start) as usize;
-        let old_start = if self.old_in_b {
-            self.old_b_start
-        } else {
-            self.old_a_start
-        };
+        let old_start = self.active_old_start();
         let old_used = (self.old_ptr - old_start) as usize;
         let arena_bytes = self.host_arena.as_ref().map_or(0, |a| a.total_bytes);
         (self.template_ptr as usize)
@@ -329,6 +380,7 @@ impl Heap {
         if next <= self.nursery_end {
             let off = self.nursery_ptr;
             self.nursery_ptr = next;
+            self.clear_fresh_header(off);
             Some(HeapPtr32::new(off))
         } else {
             None
@@ -342,6 +394,7 @@ impl Heap {
         if next <= self.old_limit {
             let off = self.old_ptr;
             self.old_ptr = next;
+            self.clear_fresh_header(off);
             Some(HeapPtr32::new(off))
         } else {
             None
@@ -392,6 +445,18 @@ impl Heap {
             .get(id as usize)
             .filter(|e| e.live)
             .map(|e| &*e.data)
+    }
+
+    /// Deterministically release an owned external payload (e.g. on `ArrayBuffer` detach).
+    pub fn release_external(&mut self, id: u32) {
+        if let Some(ext) = self.externals.get_mut(id as usize)
+            && ext.live
+        {
+            self.external_bytes = self.external_bytes.saturating_sub(ext.data.len());
+            ext.live = false;
+            ext.marked = false;
+            ext.data = Box::new([]);
+        }
     }
 
     #[inline]
@@ -460,6 +525,7 @@ impl Heap {
         {
             let off = self.nursery_ptr;
             self.nursery_ptr += aligned as u32;
+            self.clear_fresh_header(off);
             return Ok(HeapPtr32::new(off));
         }
         // Still over budget -> run major compacting GC.
@@ -469,6 +535,7 @@ impl Heap {
         {
             let off = self.nursery_ptr;
             self.nursery_ptr += aligned as u32;
+            self.clear_fresh_header(off);
             return Ok(HeapPtr32::new(off));
         }
         Err(OutOfMemory)
@@ -502,34 +569,8 @@ impl Heap {
                 (*p).meta &= !FLAG_REMEMBERED;
                 *p
             };
-            if oom {
-                continue;
-            }
-            if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
-                weak_cells.push(old_off);
-                let p = unsafe { self.cage.base_ptr().add(old_off as usize) };
-                let mut evac = MinorEvac {
-                    heap: self,
-                    oom: &mut oom,
-                };
-                unsafe {
-                    let c = &mut *(p as *mut CollectionCell);
-                    evac.visit_ptr(&mut c.proto);
-                    evac.visit_ptr(&mut c.props);
-                    if !c.entries.is_null() {
-                        let ep = evac.heap.cage_base().add(c.entries.0 as usize) as *mut CellHeader;
-                        (*ep).meta |= FLAG_WEAK_ENTRIES;
-                        evac.visit_ptr(&mut c.entries);
-                    }
-                }
-            } else {
-                let mut evac = MinorEvac {
-                    heap: self,
-                    oom: &mut oom,
-                };
-                unsafe {
-                    scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(old_off), &mut evac);
-                }
+            if !oom {
+                self.scan_minor_cell(old_off, hdr, &mut weak_cells, &mut oom);
             }
         }
 
@@ -540,31 +581,7 @@ impl Heap {
             let p = unsafe { self.cage.base_ptr().add(scan as usize) };
             let hdr = unsafe { *(p as *const CellHeader) };
             let cell_sz = unsafe { cell_byte_size(p) };
-            if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
-                weak_cells.push(scan);
-                let mut evac = MinorEvac {
-                    heap: self,
-                    oom: &mut oom,
-                };
-                unsafe {
-                    let c = &mut *(p as *mut CollectionCell);
-                    evac.visit_ptr(&mut c.proto);
-                    evac.visit_ptr(&mut c.props);
-                    if !c.entries.is_null() {
-                        let ep = evac.heap.cage_base().add(c.entries.0 as usize) as *mut CellHeader;
-                        (*ep).meta |= FLAG_WEAK_ENTRIES;
-                        evac.visit_ptr(&mut c.entries);
-                    }
-                }
-            } else {
-                let mut evac = MinorEvac {
-                    heap: self,
-                    oom: &mut oom,
-                };
-                unsafe {
-                    scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(scan), &mut evac);
-                }
-            }
+            self.scan_minor_cell(scan, hdr, &mut weak_cells, &mut oom);
             scan += align8(cell_sz) as u32;
         }
 
@@ -643,71 +660,14 @@ impl Heap {
                     let p = unsafe { self.cage.base_ptr().add(scan as usize) };
                     let hdr = unsafe { *(p as *const CellHeader) };
                     let cell_sz = unsafe { cell_byte_size(p) };
-                    if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
-                        weak_cells.push(scan);
-                        let mut evac = MinorEvac {
-                            heap: self,
-                            oom: &mut oom,
-                        };
-                        unsafe {
-                            let c = &mut *(p as *mut CollectionCell);
-                            evac.visit_ptr(&mut c.proto);
-                            evac.visit_ptr(&mut c.props);
-                            if !c.entries.is_null() {
-                                let ep = evac.heap.cage_base().add(c.entries.0 as usize)
-                                    as *mut CellHeader;
-                                (*ep).meta |= FLAG_WEAK_ENTRIES;
-                                evac.visit_ptr(&mut c.entries);
-                            }
-                        }
+                    if self.scan_minor_cell(scan, hdr, &mut weak_cells, &mut oom) {
                         changed = true;
-                    } else {
-                        let mut evac = MinorEvac {
-                            heap: self,
-                            oom: &mut oom,
-                        };
-                        unsafe {
-                            scan_cell_pointers(
-                                evac.heap.cage_base(),
-                                HeapPtr32::new(scan),
-                                &mut evac,
-                            );
-                        }
                     }
                     scan += align8(cell_sz) as u32;
                 }
             }
             // Clear dead nursery keys from WeakMap/WeakSet entries before resetting nursery!
-            for &w_off in &weak_cells {
-                let wp = unsafe { self.cage.base_ptr().add(w_off as usize) };
-                let is_map = unsafe { (*(wp as *const CellHeader)).kind() } == Some(CellKind::WeakMap);
-                let entries_ptr = unsafe { (*(wp as *const CollectionCell)).entries };
-                if entries_ptr.is_null() {
-                    continue;
-                }
-                let ep = unsafe { self.cage.base_ptr().add(entries_ptr.0 as usize) };
-                let elen = unsafe { (*(ep as *const SmallValueArrayCell)).len as usize };
-                let step = if is_map { 2 } else { 1 };
-                let mut i = 0;
-                while i + step <= elen {
-                    let slots = unsafe {
-                        core::slice::from_raw_parts_mut(
-                            ep.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
-                            elen,
-                        )
-                    };
-                    if let Some(kp) = slots[i].as_ptr()
-                        && !kp.is_null()
-                        && self.is_nursery(kp)
-                    {
-                        slots[i] = SmallValue::EMPTY;
-                        if is_map {
-                            slots[i + 1] = SmallValue::EMPTY;
-                        }
-                    }
-                    i += step;
-                }
-            }
+            self.clear_dead_weak_entries(&weak_cells, |kp| self.is_nursery(kp));
         }
 
         if oom {
@@ -716,8 +676,42 @@ impl Heap {
         }
 
         // Reset nursery bump pointer! Dead nursery cells cost zero work.
+        // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — poison evacuated nursery
+        let old_nursery_ptr = self.nursery_ptr;
         self.nursery_ptr = self.nursery_start;
+        if cfg!(debug_assertions) || self.gc_stress {
+            self.poison_range(self.nursery_start, old_nursery_ptr);
+        }
         Ok(())
+    }
+
+    fn scan_minor_cell(
+        &mut self,
+        off: u32,
+        hdr: CellHeader,
+        weak_cells: &mut Vec<u32>,
+        oom: &mut bool,
+    ) -> bool {
+        if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
+            weak_cells.push(off);
+            let p = unsafe { self.cage.base_ptr().add(off as usize) };
+            let mut evac = MinorEvac { heap: self, oom };
+            unsafe {
+                let c = &mut *(p as *mut CollectionCell);
+                evac.visit_ptr(&mut c.proto);
+                evac.visit_ptr(&mut c.props);
+                if !c.entries.is_null() {
+                    let ep = evac.heap.cage_base().add(c.entries.0 as usize) as *mut CellHeader;
+                    (*ep).meta |= FLAG_WEAK_ENTRIES;
+                    evac.visit_ptr(&mut c.entries);
+                }
+            }
+            true
+        } else {
+            let mut evac = MinorEvac { heap: self, oom };
+            unsafe { scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(off), &mut evac) };
+            false
+        }
     }
 
     /// Stop-the-world compacting major GC: evacuates all reachable cells (nursery + from-space old)
@@ -777,27 +771,7 @@ impl Heap {
             let p = unsafe { self.cage.base_ptr().add(scan as usize) };
             let hdr = unsafe { *(p as *const CellHeader) };
             let cell_sz = unsafe { cell_byte_size(p) };
-            if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
-                weak_cells.push(scan);
-                let mut evac = MajorEvac { heap: self, oom: &mut oom };
-                unsafe {
-                    let c = &mut *(p as *mut CollectionCell);
-                    evac.visit_ptr(&mut c.proto);
-                    evac.visit_ptr(&mut c.props);
-                    if !c.entries.is_null() {
-                        let ep = evac.heap.cage_base().add(c.entries.0 as usize) as *mut CellHeader;
-                        (*ep).meta |= FLAG_WEAK_ENTRIES;
-                        evac.visit_ptr(&mut c.entries);
-                    }
-                }
-            } else {
-                let mut evac = MajorEvac { heap: self, oom: &mut oom };
-                unsafe { scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(scan), &mut evac) };
-                if hdr.kind() == Some(CellKind::NativeFn) {
-                    let nf = unsafe { &mut *(p as *mut NativeFnCell) };
-                    roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
-                }
-            }
+            self.scan_major_cell(scan, hdr, roots, &mut weak_cells, &mut oom);
             scan += align8(cell_sz) as u32;
         }
 
@@ -888,61 +862,16 @@ impl Heap {
                     let p = unsafe { self.cage.base_ptr().add(scan as usize) };
                     let hdr = unsafe { *(p as *const CellHeader) };
                     let cell_sz = unsafe { cell_byte_size(p) };
-                    if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
-                        weak_cells.push(scan);
-                        let mut evac = MajorEvac {
-                            heap: self,
-                            oom: &mut oom,
-                        };
-                        unsafe {
-                            let c = &mut *(p as *mut CollectionCell);
-                            evac.visit_ptr(&mut c.proto);
-                            evac.visit_ptr(&mut c.props);
-                            evac.visit_ptr(&mut c.entries);
-                        }
+                    if self.scan_major_cell(scan, hdr, roots, &mut weak_cells, &mut oom) {
                         changed = true;
-                    } else {
-                        let mut evac = MajorEvac { heap: self, oom: &mut oom };
-                        unsafe { scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(scan), &mut evac) };
-                        if hdr.kind() == Some(CellKind::NativeFn) {
-                            let nf = unsafe { &mut *(p as *mut NativeFnCell) };
-                            roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
-                        }
                     }
                     scan += align8(cell_sz) as u32;
                 }
             }
             // Clear dead entries whose keys were never forwarded to to-space!
-            for &w_off in &weak_cells {
-                let wp = unsafe { self.cage.base_ptr().add(w_off as usize) };
-                let is_map = unsafe { (*(wp as *const CellHeader)).kind() } == Some(CellKind::WeakMap);
-                let entries_ptr = unsafe { (*(wp as *const CollectionCell)).entries };
-                if entries_ptr.is_null() {
-                    continue;
-                }
-                let ep = unsafe { self.cage.base_ptr().add(entries_ptr.0 as usize) };
-                let elen = unsafe { (*(ep as *const SmallValueArrayCell)).len as usize };
-                let step = if is_map { 2 } else { 1 };
-                let mut i = 0;
-                while i + step <= elen {
-                    let slots = unsafe {
-                        core::slice::from_raw_parts_mut(
-                            ep.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
-                            elen,
-                        )
-                    };
-                    if let Some(kp) = slots[i].as_ptr()
-                        && !kp.is_null()
-                        && !(kp.0 < TEMPLATE_END || (kp.0 >= to_start && kp.0 < to_end))
-                    {
-                        slots[i] = SmallValue::EMPTY;
-                        if is_map {
-                            slots[i + 1] = SmallValue::EMPTY;
-                        }
-                    }
-                    i += step;
-                }
-            }
+            self.clear_dead_weak_entries(&weak_cells, |kp| {
+                !(kp.0 < TEMPLATE_END || (kp.0 >= to_start && kp.0 < to_end))
+            });
         }
 
         if oom {
@@ -969,12 +898,17 @@ impl Heap {
         }
         self.external_bytes = new_ext_bytes;
 
-        // Release physical pages of the abandoned from-space back to the OS!
-        if prev_old_ptr > from_start {
+        // Poison retired from-space & nursery in debug/stress mode; release OS pages in release!
+        // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — poison retired semi-space
+        let old_nursery_ptr = self.nursery_ptr;
+        self.nursery_ptr = self.nursery_start;
+        if cfg!(debug_assertions) || self.gc_stress {
+            self.poison_range(from_start, prev_old_ptr);
+            self.poison_range(self.nursery_start, old_nursery_ptr);
+        } else if prev_old_ptr > from_start {
             self.cage
                 .advise_dontneed(from_start as usize, (prev_old_ptr - from_start) as usize);
         }
-        self.nursery_ptr = self.nursery_start;
 
         if self.charged_bytes() > self.max_heap_bytes {
             return Err(OutOfMemory);
@@ -982,10 +916,78 @@ impl Heap {
         Ok(())
     }
 
+    fn clear_dead_weak_entries<F: Fn(HeapPtr32) -> bool>(&self, weak_cells: &[u32], is_dead: F) {
+        let base = self.cage.base_ptr();
+        for &w_off in weak_cells {
+            let wp = unsafe { base.add(w_off as usize) };
+            let is_map = unsafe { (*(wp as *const CellHeader)).kind() } == Some(CellKind::WeakMap);
+            let entries_ptr = unsafe { (*(wp as *const CollectionCell)).entries };
+            if entries_ptr.is_null() {
+                continue;
+            }
+            let ep = unsafe { base.add(entries_ptr.0 as usize) };
+            let elen = unsafe { (*(ep as *const SmallValueArrayCell)).len as usize };
+            let step = if is_map { 2 } else { 1 };
+            let slots = unsafe {
+                core::slice::from_raw_parts_mut(
+                    ep.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+                    elen,
+                )
+            };
+            let mut i = 0;
+            while i + step <= elen {
+                if let Some(kp) = slots[i].as_ptr()
+                    && !kp.is_null()
+                    && is_dead(kp)
+                {
+                    slots[i] = SmallValue::EMPTY;
+                    if is_map {
+                        slots[i + 1] = SmallValue::EMPTY;
+                    }
+                }
+                i += step;
+            }
+        }
+    }
+
+    fn scan_major_cell(
+        &mut self,
+        off: u32,
+        hdr: CellHeader,
+        roots: &mut dyn RootVisitor,
+        weak_cells: &mut Vec<u32>,
+        oom: &mut bool,
+    ) -> bool {
+        let p = unsafe { self.cage.base_ptr().add(off as usize) };
+        if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
+            weak_cells.push(off);
+            let mut evac = MajorEvac { heap: self, oom };
+            unsafe {
+                let c = &mut *(p as *mut CollectionCell);
+                evac.visit_ptr(&mut c.proto);
+                evac.visit_ptr(&mut c.props);
+                if !c.entries.is_null() {
+                    let ep = evac.heap.cage_base().add(c.entries.0 as usize) as *mut CellHeader;
+                    (*ep).meta |= FLAG_WEAK_ENTRIES;
+                    evac.visit_ptr(&mut c.entries);
+                }
+            }
+            true
+        } else {
+            let mut evac = MajorEvac { heap: self, oom };
+            unsafe { scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(off), &mut evac) };
+            if hdr.kind() == Some(CellKind::NativeFn) {
+                let nf = unsafe { &mut *(p as *mut NativeFnCell) };
+                roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
+            }
+            false
+        }
+    }
+
     fn evacuate_cell(&mut self, ptr: HeapPtr32) -> Result<HeapPtr32, OutOfMemory> {
         let (to_start, to_end) = self.active_old_bounds();
         let base = self.cage.base_ptr();
-        let src = unsafe { base.add(ptr.0 as usize) };
+        let src = self.raw_unchecked(ptr);
         let hdr = unsafe { *(src as *const CellHeader) };
         if hdr.is_forwarded() {
             let fwd = HeapPtr32::new(hdr.extra);
@@ -1120,11 +1122,7 @@ impl Heap {
     ///
     /// @ref LLP 0003#5-relocatable-offset32-snapshots-cratesibex-vmsrcsnapshotrs — compacted old-gen export
     pub fn old_space_snapshot(&self) -> (u32, bool, &[u8]) {
-        let start = if self.old_in_b {
-            self.old_b_start
-        } else {
-            self.old_a_start
-        };
+        let start = self.active_old_start();
         let len = (self.old_ptr - start) as usize;
         let bytes = unsafe { core::slice::from_raw_parts(self.cage.base_ptr().add(start as usize), len) };
         (start, self.old_in_b, bytes)
@@ -1133,6 +1131,30 @@ impl Heap {
     /// External payload table for `IBS0` snapshot serialization.
     pub fn externals_ref(&self) -> &[ExternalPayload] {
         &self.externals
+    }
+
+    /// Zero out every live `TypedArrayCell` viewing `ab_ptr` across template, nursery, and active old space.
+    pub fn detach_typed_arrays_for_buffer(&mut self, ab_ptr: HeapPtr32) {
+        let base = self.cage.base_ptr();
+        let old_start = if self.old_in_b { self.old_b_start } else { self.old_a_start };
+        for (start, end) in [(8u32, self.template_ptr), (self.nursery_start, self.nursery_ptr), (old_start, self.old_ptr)] {
+            let mut off = start;
+            while off < end {
+                let p = unsafe { base.add(off as usize) };
+                let hdr = unsafe { *(p as *const CellHeader) };
+                let sz = unsafe { cell_byte_size(p) };
+                if hdr.kind() == Some(CellKind::TypedArray) {
+                    let ta = unsafe { &mut *(p as *mut TypedArrayCell) };
+                    if ta.buffer == ab_ptr {
+                        ta.header = CellHeader::new(CellKind::TypedArray, 0, hdr.aux(), 0);
+                        ta.byte_offset = 0;
+                        ta.byte_len = 0;
+                        ta.data_ptr = core::ptr::null_mut();
+                    }
+                }
+                off += align8(sz) as u32;
+            }
+        }
     }
 
     /// Walk all live cells in template `[8..template_ptr)` and active old semi-space `[old_start..old_ptr)`.
@@ -1146,11 +1168,7 @@ impl Heap {
             f(HeapPtr32::new(off), hdr, p);
             off += align8(sz) as u32;
         }
-        let old_start = if self.old_in_b {
-            self.old_b_start
-        } else {
-            self.old_a_start
-        };
+        let old_start = self.active_old_start();
         let mut o = old_start;
         while o < self.old_ptr {
             let p = unsafe { base.add(o as usize) };
@@ -1216,11 +1234,7 @@ impl Heap {
 
     fn rebind_external_ptrs(&mut self) -> Result<(), OutOfMemory> {
         let base = self.cage.base_ptr();
-        let old_start = if self.old_in_b {
-            self.old_b_start
-        } else {
-            self.old_a_start
-        };
+        let old_start = self.active_old_start();
         let ranges = [(8u32, self.template_ptr), (old_start, self.old_ptr)];
         // Pass 1: rebind StringExternal, ArrayBuffer, and external BigInt cells from ext_id.
         for &(start, end) in &ranges {
@@ -1274,7 +1288,11 @@ impl Heap {
                     let ta = unsafe { &mut *(p as *mut TypedArrayCell) };
                     if !ta.buffer.is_null() {
                         let ab = unsafe { &*(base.add(ta.buffer.0 as usize) as *const ArrayBufferCell) };
-                        ta.data_ptr = unsafe { ab.data_ptr.add(ta.byte_offset as usize) };
+                        ta.data_ptr = if ab.data_ptr.is_null() {
+                            core::ptr::null_mut()
+                        } else {
+                            unsafe { ab.data_ptr.add(ta.byte_offset as usize) }
+                        };
                     }
                 }
                 off += align8(sz) as u32;

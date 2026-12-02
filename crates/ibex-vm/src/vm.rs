@@ -11,6 +11,7 @@ use crate::abi::{
 use crate::builtins::BuiltinId;
 pub use crate::callbacks::{BoundCallback, IterKind, MajorCallbackGc};
 use crate::collections::SymbolTable;
+use crate::host::HostRootSlot;
 use crate::intrinsics::init_intrinsics;
 pub use crate::modules_rt::LoadedModule;
 use crate::object;
@@ -30,6 +31,7 @@ use std::collections::VecDeque;
 pub const DEFAULT_REG_STACK_LEN: usize = 65_536;
 pub const DEFAULT_MAX_FRAMES: usize = 4_096;
 pub const DEFAULT_FUEL_SLICE: u32 = 16_384;
+pub const DEFAULT_NESTED_OVERDRAW_CAP: u64 = 65_536;
 
 /// All intrinsic GC object roots held by a realm.
 #[derive(Copy, Clone, Debug, Default)]
@@ -251,6 +253,9 @@ pub struct VmRoots {
     pub(crate) counter_pins: Vec<u32>,
     pub(crate) callback_gc: MajorCallbackGc,
     pub proto_root_shapes: Vec<(HeapPtr32, u32)>,
+    pub host_roots: Vec<HostRootSlot>,
+    pub host_root_free: Vec<u32>,
+    pub live_host_roots: usize,
 }
 
 impl RootVisitor for VmRoots {
@@ -314,6 +319,12 @@ impl RootVisitor for VmRoots {
         }
         for (p, _) in &mut self.proto_root_shapes {
             v.visit_ptr(p);
+        }
+        // 10. Persistent Tier-3 HostRoot / HostPromise handles.
+        for slot in &mut self.host_roots {
+            if slot.live {
+                v.visit_value(&mut slot.value);
+            }
         }
     }
 
@@ -384,6 +395,7 @@ pub enum RunOutcome {
 pub struct VmConfig {
     pub max_heap_bytes: usize,
     pub fuel_budget: u64,
+    pub nested_overdraw_cap: u64,
     pub lockdown: bool,
     pub allow_eval: bool,
 }
@@ -393,6 +405,7 @@ impl Default for VmConfig {
         Self {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
             fuel_budget: u64::MAX,
+            nested_overdraw_cap: DEFAULT_NESTED_OVERDRAW_CAP,
             lockdown: true,
             allow_eval: false,
         }
@@ -434,6 +447,12 @@ pub struct Vm {
     pub slow_new_obj_cnt: u64,
     pub slow_call_cnt: u64,
     pub slow_budget_cnt: u64,
+    pub pause_pending: bool,
+    pub nested_overdraw_used: u64,
+    pub nested_overdraw_cap: u64,
+    pub(crate) nested_rust_depth: u32,
+    pub(crate) overdraw_slice_active: bool,
+    pub(crate) overdraw_exceeded: bool,
     pub(crate) null_proto_root_shape: u32,
 }
 
@@ -529,6 +548,9 @@ impl Vm {
                 counter_pins: Vec::new(),
                 callback_gc: MajorCallbackGc::default(),
                 proto_root_shapes: Vec::new(),
+                host_roots: Vec::new(),
+                host_root_free: Vec::new(),
+                live_host_roots: 0,
             },
             shapes: ShapeTable {
                 shapes: Vec::new(),
@@ -555,6 +577,12 @@ impl Vm {
             slow_new_obj_cnt: 0,
             slow_call_cnt: 0,
             slow_budget_cnt: 0,
+            pause_pending: false,
+            nested_overdraw_used: 0,
+            nested_overdraw_cap: cfg.nested_overdraw_cap,
+            nested_rust_depth: 0,
+            overdraw_slice_active: false,
+            overdraw_exceeded: false,
             null_proto_root_shape: 0,
         })
     }
@@ -970,6 +998,14 @@ impl Vm {
                 {
                     Ok(v) => Ok(v),
                     Err(VmError::Thrown(_)) => Err(self.roots.pending_exception),
+                    Err(VmError::BudgetExceeded) => {
+                        self.state.status = DISPATCH_BUDGET;
+                        Err(Value::UNDEFINED)
+                    }
+                    Err(VmError::OutOfMemory) => {
+                        self.state.status = DISPATCH_OOM;
+                        Err(Value::UNDEFINED)
+                    }
                     Err(e) => Err(self.make_type_error(&e.to_string())),
                 }
             }
@@ -1096,21 +1132,35 @@ impl Vm {
 
         if prev_active > 0 {
             self.settle_fuel_slice();
+            self.nested_rust_depth += 1;
         }
-        let budget = self.take_fuel_slice();
+        let mut budget = self.take_fuel_slice();
+        if budget == 0 && self.nested_rust_depth > 0 {
+            budget = self.take_overdraw_slice();
+        }
         if budget == 0 {
-            if allow_pause && prev_active == 0 {
+            if allow_pause && prev_active == 0 && !self.overdraw_exceeded {
                 self.state.cur_ip = code_ptr;
                 self.state.paused_regs = regs_ptr;
                 self.state.paused_ics = ics_ptr;
                 return Ok(RunOutcome::OutOfFuel);
             }
+            if prev_active > 0 {
+                self.nested_rust_depth -= 1;
+            }
             self.roots.active_frames = prev_active;
             self.state.entry_fp = prev_entry_fp;
             self.state.fp = prev_fp;
+            self.state.cur_ip = prev_cur_ip;
             self.activate_module(prev_mod);
-            if prev_active > 0 {
-                let _ = self.take_fuel_slice();
+            if self.overdraw_exceeded {
+                self.state.status = DISPATCH_BUDGET;
+            } else if prev_active > 0 && self.take_fuel_slice() == 0 {
+                if self.nested_rust_depth > 0 {
+                    let _ = self.take_overdraw_slice();
+                } else {
+                    self.install_unwind_sentinel_slice();
+                }
             }
             return Err(VmError::BudgetExceeded);
         }
@@ -1138,8 +1188,12 @@ impl Vm {
         };
         self.settle_fuel_slice();
         self.sync_heap_from_state();
+        if prev_active > 0 {
+            self.nested_rust_depth -= 1;
+        }
 
-        if status == DISPATCH_BUDGET && allow_pause && prev_active == 0 {
+        if status == DISPATCH_BUDGET && allow_pause && prev_active == 0 && !self.overdraw_exceeded {
+            self.pause_pending = false;
             return Ok(RunOutcome::OutOfFuel);
         }
 
@@ -1149,7 +1203,15 @@ impl Vm {
         self.state.cur_ip = prev_cur_ip;
         self.activate_module(prev_mod);
         if prev_active > 0 {
-            let _ = self.take_fuel_slice();
+            if status == DISPATCH_BUDGET || self.overdraw_exceeded {
+                self.state.status = DISPATCH_BUDGET;
+            } else if self.take_fuel_slice() == 0 {
+                if self.nested_rust_depth > 0 {
+                    let _ = self.take_overdraw_slice();
+                } else {
+                    self.install_unwind_sentinel_slice();
+                }
+            }
         }
 
         match status {
@@ -1161,7 +1223,13 @@ impl Vm {
                 Err(VmError::Thrown(msg))
             }
             DISPATCH_OOM => Err(VmError::OutOfMemory),
-            DISPATCH_BUDGET => Err(VmError::BudgetExceeded),
+            DISPATCH_BUDGET => {
+                if prev_active == 0 {
+                    self.overdraw_exceeded = false;
+                    self.pause_pending = false;
+                }
+                Err(VmError::BudgetExceeded)
+            }
             DISPATCH_VERIFY_ERR => Err(VmError::Verify("bytecode verification failed".into())),
             other => Err(VmError::Internal(format!("unexpected dispatch status {other}"))),
         }

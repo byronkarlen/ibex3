@@ -17,6 +17,7 @@ pub mod coerce;
 pub mod collections;
 pub mod descriptor;
 pub mod fuel;
+pub mod host;
 pub mod intrinsics;
 pub mod json;
 pub mod modules_rt;
@@ -27,6 +28,7 @@ pub mod regexp;
 pub mod regexp_exec;
 pub mod regexp_js;
 pub mod regexp_parse;
+pub mod root;
 pub mod shape;
 pub mod simd;
 pub mod slow;
@@ -40,6 +42,8 @@ pub mod vm;
 mod object_tests;
 
 pub use builtins::make_host_cap_fn;
+pub use host::{HostPromise, HostRoot, HostRootSlot};
+pub use root::{Handle, HandleSlice, RootScope};
 pub use snapshot::{restore_snapshot, save_snapshot};
 pub use vm::{RunOutcome, Vm, VmConfig, VmError};
 

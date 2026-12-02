@@ -809,3 +809,131 @@ fn seam_turn_promotion_oom_poisons_vm_and_rejects_subsequent_access() {
     let _ = (ab_root, s_root);
     vm.pop_roots(row_root);
 }
+
+#[test]
+fn exact3_host_promise_row_writer_idle_drain_cancel_detach_and_snapshot() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_heap::DEFAULT_MAX_HEAP_BYTES;
+    use ibex_seam::{RunOutcome, as_bytes, push_rows_array_with};
+    use ibex_vm::{VmError, object};
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+
+    // 1. Register Contract row schema and create a HostPromise for async query turn #1.
+    let reg = register_record_shape(
+        &mut vm,
+        &[
+            ("id".to_owned(), ContractShape::Number),
+            ("station".to_owned(), ContractShape::String),
+            ("express".to_owned(), ContractShape::Bool),
+        ],
+    );
+    let (p_val, hp) = vm.create_host_promise(1).unwrap();
+    vm.set_global("queryPromise", p_val).unwrap();
+
+    // Attach JS `.then` pipeline that iterates the zero-copy rows and runs a loop (needs stepped fuel).
+    let ibc = compile_source(
+        r#"
+        globalThis.summary = "";
+        globalThis.cancelledReason = "";
+        queryPromise
+            .then((rows) => {
+                let total = 0;
+                for (let i = 0; i < rows.length; i++) {
+                    total += rows[i].id;
+                }
+                return rows[0].station + ":" + rows[1].station + ":" + total;
+            })
+            .then((text) => {
+                let pad = 0;
+                for (let k = 0; k < 12; k++) pad += k;
+                globalThis.summary = text + ":" + pad;
+            });
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(ibc).unwrap();
+
+    // 2. save_snapshot MUST refuse while HostPromise (HostRoot) is live!
+    assert!(matches!(vm.save_snapshot(), Err(VmError::Verify(_))));
+
+    // 3. Force minor AND major GC while HostPromise is pending!
+    vm.sync_heap_from_state();
+    vm.heap.collect_minor(&mut vm.roots).unwrap();
+    vm.heap.collect_major(&mut vm.roots).unwrap();
+    vm.sync_state_from_heap();
+
+    // 4. Materialize zero-copy rows with RowWriter and resolve the HostPromise!
+    let rows_val = push_rows_array_with(&mut vm, &reg, 2, |i, w| match i {
+        0 => {
+            w.set_f64(0, 10.0)?;
+            w.set_str_copied(1, "SanFrancisco")?;
+            w.set_bool(2, true);
+            Ok(())
+        }
+        _ => {
+            w.set_f64(0, 25.0)?;
+            w.set_str_copied(1, "PaloAlto")?;
+            w.set_bool(2, false);
+            Ok(())
+        }
+    })
+    .unwrap();
+    vm.resolve_host_promise(hp, rows_val).unwrap();
+    assert_eq!(vm.live_host_root_count(), 0);
+
+    // 5. End seam turn (copy-on-promotes HostArena strings) and drain microtasks with stepped fuel!
+    end_seam_turn(&mut vm).unwrap();
+    let mut out = vm.drain_microtasks_stepped_with_fuel(4).unwrap();
+    assert!(matches!(out, RunOutcome::OutOfFuel));
+    let mut steps = 0u32;
+    while matches!(out, RunOutcome::OutOfFuel) {
+        steps += 1;
+        assert!(steps < 32);
+        out = vm.drain_microtasks_stepped_with_fuel(4).unwrap();
+    }
+    assert!(matches!(out, RunOutcome::Completed(_)));
+    let summary = vm.get_global("summary");
+    assert_eq!(vm.format_value(summary), "SanFrancisco:PaloAlto:35:66");
+
+    // 6. Test turn cancellation: create turn #2 promise + pinned root, cancel_turn rejects & unpins!
+    let (_p2_val, hp2) = vm.create_host_promise(2).unwrap();
+    let extra = Value::from_string(vm.alloc_str("turn2-ctx").unwrap());
+    let extra_root = vm.pin_host_root(extra, 2);
+    let p2_live = vm.read_host_root(hp2.host_root()).unwrap();
+    vm.set_global("p2", p2_live).unwrap();
+    let watch_p2 = compile_source(
+        "p2.catch((e) => { globalThis.cancelledReason = String(e); });",
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.set_fuel_budget(u64::MAX);
+    vm.run_module(watch_p2).unwrap();
+
+    let reason = Value::from_string(vm.alloc_str("client-abort").unwrap());
+    assert_eq!(vm.cancel_turn(2, reason).unwrap(), 2);
+    assert!(vm.read_host_root(&extra_root).is_none());
+    vm.drain_microtasks().unwrap();
+    let cr = vm.get_global("cancelledReason");
+    assert_eq!(vm.format_value(cr), "client-abort");
+
+    // 7. Test deterministic detach_array_buffer across both seam views and JS!
+    let ab = object::alloc_array_buffer(&mut vm, 12).unwrap();
+    let ab_v = Value::from_object(ab);
+    assert_eq!(as_bytes(&vm, ab_v).map(|b| b.len()), Some(12));
+    vm.set_global("extBuf", ab_v).unwrap();
+    let ab_live = vm.get_global("extBuf");
+    vm.detach_array_buffer(ab_live).unwrap();
+    let ab_live2 = vm.get_global("extBuf");
+    assert_eq!(as_bytes(&vm, ab_live2).map(|b| b.len()), Some(0));
+    let check_ab = compile_source("globalThis.abLen = extBuf.byteLength;", &CompileOptions::default()).unwrap();
+    vm.run_module(check_ab).unwrap();
+    assert_eq!(vm.get_global("abLen").as_f64(), Some(0.0));
+
+    // 8. With all HostRoots unpinned/cancelled and microtasks drained, save_snapshot succeeds!
+    let snap = vm.save_snapshot().unwrap();
+    let mut vm2 = Vm::from_snapshot(&snap, DEFAULT_MAX_HEAP_BYTES).unwrap();
+    let s2 = vm2.get_global("summary");
+    assert_eq!(vm2.format_value(s2), "SanFrancisco:PaloAlto:35:66");
+}

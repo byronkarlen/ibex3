@@ -174,29 +174,29 @@ pub fn can_be_held_weakly(vm: &Vm, v: Value) -> bool {
 // Map, Set, WeakMap, WeakSet
 // =============================================================================
 
+/// @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — RootScope in collection allocations
 pub fn alloc_collection(vm: &mut Vm, kind: CellKind, proto: HeapPtr32) -> Result<HeapPtr32, OutOfMemory> {
-    let saved = vm.push_root(Value::from_object(proto));
+    let mut scope = vm.root_scope();
+    let h_proto = scope.root(Value::from_object(proto));
     let flags = if matches!(kind, CellKind::WeakMap | CellKind::WeakSet) {
         FLAG_WEAK_ENTRIES
     } else {
         0
     };
     let cap = 8u32;
-    let entries = vm.alloc_gc(sv_array_size(cap))?;
+    let entries = scope.vm().alloc_gc(sv_array_size(cap))?;
     unsafe {
-        let ea = vm.heap.ptr_to_raw(entries) as *mut SmallValueArrayCell;
+        let ea = scope.vm_ref().heap.ptr_to_raw(entries) as *mut SmallValueArrayCell;
         (*ea).header = CellHeader::new(CellKind::SmallValueArray, flags, 0, cap);
         (*ea).len = 0;
         (*ea).pad = 0;
     }
-    let e_root = vm.push_root(Value::from_cell(entries));
-    let ptr = vm.alloc_gc(core::mem::size_of::<CollectionCell>())?;
-    let proto_live = vm.root_at(saved).as_ptr().unwrap();
-    let entries_live = vm.root_at(e_root).as_ptr().unwrap();
-    vm.pop_roots(saved);
-
+    let h_entries = scope.root(Value::from_cell(entries));
+    let ptr = scope.vm().alloc_gc(core::mem::size_of::<CollectionCell>())?;
+    let proto_live = scope.get_ptr(h_proto);
+    let entries_live = scope.get_ptr(h_entries);
     unsafe {
-        let c = vm.heap.ptr_to_raw(ptr) as *mut CollectionCell;
+        let c = scope.vm_ref().heap.ptr_to_raw(ptr) as *mut CollectionCell;
         (*c).header = CellHeader::new(kind, 0, 0, 0);
         (*c).proto = proto_live;
         (*c).entries = entries_live;
@@ -207,9 +207,10 @@ pub fn alloc_collection(vm: &mut Vm, kind: CellKind, proto: HeapPtr32) -> Result
 }
 
 fn ensure_entries_cap(vm: &mut Vm, col_ptr: HeapPtr32, need: u32) -> Result<HeapPtr32, OutOfMemory> {
-    let saved = vm.push_root(Value::from_object(col_ptr));
+    let mut scope = vm.root_scope();
+    let h_col = scope.root(Value::from_object(col_ptr));
     let (entries, is_weak) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell);
+        let c = &*(scope.vm_ref().heap.ptr_to_raw(col_ptr) as *const CollectionCell);
         let w = matches!(c.header.kind(), Some(CellKind::WeakMap | CellKind::WeakSet));
         (c.entries, w)
     };
@@ -217,17 +218,17 @@ fn ensure_entries_cap(vm: &mut Vm, col_ptr: HeapPtr32, need: u32) -> Result<Heap
         (0u32, 0u32)
     } else {
         unsafe {
-            let ea = &*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell);
+            let ea = &*(scope.vm_ref().heap.ptr_to_raw(entries) as *const SmallValueArrayCell);
             (ea.len, ea.header.extra)
         }
     };
     if need <= cap {
-        vm.pop_roots(saved);
         return Ok(entries);
     }
     let new_cap = (cap * 2).max(8).max(need);
-    let new_entries = vm.alloc_gc(sv_array_size(new_cap))?;
-    let col_live = vm.root_at(saved).as_ptr().unwrap();
+    let new_entries = scope.vm().alloc_gc(sv_array_size(new_cap))?;
+    let col_live = scope.get_ptr(h_col);
+    let vm = scope.vm();
     let old_entries = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
     let flags = if is_weak { FLAG_WEAK_ENTRIES } else { 0 };
     unsafe {
@@ -247,7 +248,6 @@ fn ensure_entries_cap(vm: &mut Vm, col_ptr: HeapPtr32, need: u32) -> Result<Heap
         (*c).entries = new_entries;
     }
     vm.heap.write_barrier_ptr(col_live, new_entries);
-    vm.pop_roots(saved);
     Ok(new_entries)
 }
 
@@ -294,29 +294,34 @@ pub fn map_get(vm: &Vm, col_ptr: HeapPtr32, key: Value) -> Option<Value> {
 }
 
 pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak: bool) -> Result<(), OutOfMemory> {
-    let saved = vm.push_root(Value::from_object(col_ptr));
-    vm.push_root(key);
-    vm.push_root(val);
+    let mut scope = vm.root_scope();
+    let h_col = scope.root(Value::from_object(col_ptr));
+    let h_key = scope.root(key);
+    let h_val = scope.root(val);
 
-    let col_live = vm.root_at(saved).as_ptr().unwrap();
-    let entries = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
+    let col_live = scope.get_ptr(h_col);
+    let entries = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
     if !entries.is_null() {
-        let len = unsafe { (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len as usize };
+        let len = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len as usize };
         let mut found_idx: Option<usize> = None;
         let mut i = 0;
         while i + 2 <= len {
             let sv_k = unsafe {
-                *((vm.heap.ptr_to_raw(entries).add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(i))
+                *((scope.vm_ref().heap.ptr_to_raw(entries).add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(i))
             };
-            if sv_k != SmallValue::EMPTY && same_value_zero(vm, vm.unpack_small_value(sv_k), key) {
+            if sv_k != SmallValue::EMPTY
+                && same_value_zero(scope.vm_ref(), scope.vm_ref().unpack_small_value(sv_k), key)
+            {
                 found_idx = Some(i);
                 break;
             }
             i += 2;
         }
         if let Some(hit) = found_idx {
-            let val_sv = vm.pack_small_value(vm.root_at(saved + 2))?;
-            let col_now = vm.root_at(saved).as_ptr().unwrap();
+            let v = scope.get(h_val);
+            let val_sv = scope.vm().pack_small_value(v)?;
+            let col_now = scope.get_ptr(h_col);
+            let vm = scope.vm();
             let ent_now = unsafe { (*(vm.heap.ptr_to_raw(col_now) as *const CollectionCell)).entries };
             unsafe {
                 let slots = vm.heap.ptr_to_raw(ent_now).add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue;
@@ -326,7 +331,6 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
             if is_weak {
                 vm.heap.write_barrier_sv(col_now, val_sv);
             }
-            vm.pop_roots(saved);
             return Ok(());
         }
     }
@@ -334,19 +338,24 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
     let cur_len = if entries.is_null() {
         0u32
     } else {
-        unsafe { (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len }
+        unsafe { (*(scope.vm_ref().heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len }
     };
-    let _ = ensure_entries_cap(vm, col_live, cur_len + 2)?;
-    let key_sv = vm.pack_small_value(vm.root_at(saved + 1))?;
-    let key_box_root = key_sv.is_boxed_double().then(|| vm.push_root(Value::from_cell(key_sv.as_ptr().unwrap())));
-    let val_sv = vm.pack_small_value(vm.root_at(saved + 2))?;
+    let _ = ensure_entries_cap(scope.vm(), col_live, cur_len + 2)?;
+    let kv = scope.get(h_key);
+    let key_sv = scope.vm().pack_small_value(kv)?;
+    let key_box_root = key_sv
+        .is_boxed_double()
+        .then(|| scope.root(Value::from_cell(key_sv.as_ptr().unwrap())));
+    let vv = scope.get(h_val);
+    let val_sv = scope.vm().pack_small_value(vv)?;
     let key_sv = if let Some(kr) = key_box_root {
-        SmallValue::from_boxed_double(vm.root_at(kr).as_ptr().unwrap())
+        SmallValue::from_boxed_double(scope.get_ptr(kr))
     } else {
         // Re-pack from rooted key in case val_sv boxing triggered a moving GC!
-        SmallValue::try_pack_inline(vm.root_at(saved + 1)).unwrap()
+        SmallValue::try_pack_inline(scope.get(h_key)).unwrap()
     };
-    let col_live = vm.root_at(saved).as_ptr().unwrap();
+    let col_live = scope.get_ptr(h_col);
+    let vm = scope.vm();
     let e_ptr = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
     unsafe {
         let raw = vm.heap.ptr_to_raw(e_ptr);
@@ -365,7 +374,6 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
         vm.heap.write_barrier_sv(col_live, key_sv);
         vm.heap.write_barrier_sv(col_live, val_sv);
     }
-    vm.pop_roots(saved);
     Ok(())
 }
 
@@ -426,17 +434,20 @@ pub fn set_add(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, is_weak: bool) -> Re
     if set_has(vm, col_ptr, key) {
         return Ok(());
     }
-    let saved = vm.push_root(Value::from_object(col_ptr));
-    vm.push_root(key);
-    let entries = unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
+    let mut scope = vm.root_scope();
+    let h_col = scope.root(Value::from_object(col_ptr));
+    let h_key = scope.root(key);
+    let entries = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
     let cur_len = if entries.is_null() {
         0u32
     } else {
-        unsafe { (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len }
+        unsafe { (*(scope.vm_ref().heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len }
     };
-    let _ = ensure_entries_cap(vm, col_ptr, cur_len + 1)?;
-    let key_sv = vm.pack_small_value(vm.root_at(saved + 1))?;
-    let col_live = vm.root_at(saved).as_ptr().unwrap();
+    let _ = ensure_entries_cap(scope.vm(), col_ptr, cur_len + 1)?;
+    let kv = scope.get(h_key);
+    let key_sv = scope.vm().pack_small_value(kv)?;
+    let col_live = scope.get_ptr(h_col);
+    let vm = scope.vm();
     let e_ptr = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
     unsafe {
         let raw = vm.heap.ptr_to_raw(e_ptr);
@@ -452,7 +463,6 @@ pub fn set_add(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, is_weak: bool) -> Re
     if is_weak {
         vm.heap.write_barrier_sv(col_live, key_sv);
     }
-    vm.pop_roots(saved);
     Ok(())
 }
 

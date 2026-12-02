@@ -1,0 +1,328 @@
+//! Tier 3 host execution contract: persistent GC-traced `HostRoot`, host-settled `HostPromise`,
+//! resumable idle microtask draining, turn-scoped cancellation, and deterministic `ArrayBuffer`
+//! detachment.
+//!
+//! @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — Exact3 host execution contract
+
+use crate::fuel::{TURN_IDLE, TURN_PAUSED_DRAIN_FRAME, TURN_PAUSED_DRAIN_QUEUE, TURN_PAUSED_MODULE};
+use crate::promise::{PROMISE_REJECTED, alloc_promise, resolve_promise, settle_promise};
+use crate::vm::{RunOutcome, Vm, VmError};
+use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL};
+use ibex_value::Value;
+
+/// Backing slot inside `VmRoots::host_roots`, traced on every minor and major GC.
+#[derive(Copy, Clone, Debug)]
+pub struct HostRootSlot {
+    pub value: Value,
+    pub generation: u32,
+    pub turn_id: u32,
+    pub live: bool,
+    pub is_promise: bool,
+}
+
+/// Persistent, GC-traced, non-`Copy` handle to a JS value owned by the Rust host across turns.
+///
+/// Unpin explicitly via [`Vm::unpin_host_root`] or bulk-clear via [`Vm::unpin_turn_roots`] /
+/// [`Vm::cancel_turn`]. Stale handles (e.g. after turn cancellation or unpinning) are detected
+/// deterministically by generation counter checks.
+///
+/// @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — persistent HostRoot
+#[derive(Debug, Eq, PartialEq)]
+pub struct HostRoot {
+    pub index: u32,
+    pub generation: u32,
+    pub turn_id: u32,
+}
+
+impl HostRoot {
+    #[inline]
+    pub fn turn_id(&self) -> u32 {
+        self.turn_id
+    }
+}
+
+/// Host-owned handle to a pending JS `Promise` created via [`Vm::create_host_promise`].
+///
+/// Consumed (one-shot) by [`Vm::resolve_host_promise`] or [`Vm::reject_host_promise`],
+/// delegating directly to `promise::resolve_promise` / `promise::settle_promise` so thenable
+/// adoption, cycle checks, and microtask enqueuing match JS promises identically.
+///
+/// @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — HostPromise
+#[derive(Debug, Eq, PartialEq)]
+pub struct HostPromise {
+    root: HostRoot,
+}
+
+impl HostPromise {
+    #[inline]
+    pub fn turn_id(&self) -> u32 {
+        self.root.turn_id
+    }
+
+    /// Borrow the underlying [`HostRoot`] (e.g., to inspect the pinned Promise value).
+    #[inline]
+    pub fn host_root(&self) -> &HostRoot {
+        &self.root
+    }
+}
+
+impl Vm {
+    fn pin_host_root_inner(&mut self, val: Value, turn_id: u32, is_promise: bool) -> HostRoot {
+        if let Some(idx) = self.roots.host_root_free.pop() {
+            let slot = &mut self.roots.host_roots[idx as usize];
+            debug_assert!(!slot.live);
+            slot.value = val;
+            slot.turn_id = turn_id;
+            slot.live = true;
+            slot.is_promise = is_promise;
+            self.roots.live_host_roots += 1;
+            HostRoot {
+                index: idx,
+                generation: slot.generation,
+                turn_id,
+            }
+        } else {
+            let idx = self.roots.host_roots.len() as u32;
+            self.roots.host_roots.push(HostRootSlot {
+                value: val,
+                generation: 1,
+                turn_id,
+                live: true,
+                is_promise,
+            });
+            self.roots.live_host_roots += 1;
+            HostRoot {
+                index: idx,
+                generation: 1,
+                turn_id,
+            }
+        }
+    }
+
+    pub(crate) fn unpin_host_root_slot(&mut self, idx: usize) -> bool {
+        let Some(slot) = self.roots.host_roots.get_mut(idx) else {
+            return false;
+        };
+        if !slot.live {
+            return false;
+        }
+        slot.live = false;
+        slot.is_promise = false;
+        slot.value = Value::UNDEFINED;
+        slot.generation = slot.generation.wrapping_add(1);
+        self.roots.host_root_free.push(idx as u32);
+        self.roots.live_host_roots -= 1;
+        true
+    }
+
+    /// Number of currently live persistent `HostRoot` entries (including pending `HostPromise`s).
+    #[inline]
+    pub fn live_host_root_count(&self) -> usize {
+        self.roots.live_host_roots
+    }
+
+    /// Pin a JS `Value` as a persistent GC-traced [`HostRoot`] associated with `turn_id`.
+    #[must_use]
+    pub fn pin_host_root(&mut self, val: Value, turn_id: u32) -> HostRoot {
+        self.pin_host_root_inner(val, turn_id, false)
+    }
+
+    /// Read the current (possibly GC-relocated) `Value` of a live [`HostRoot`].
+    /// Returns `None` if the root was already unpinned or invalidated by turn cancellation.
+    #[inline]
+    pub fn read_host_root(&self, root: &HostRoot) -> Option<Value> {
+        let slot = self.roots.host_roots.get(root.index as usize)?;
+        if slot.live && slot.generation == root.generation {
+            Some(slot.value)
+        } else {
+            None
+        }
+    }
+
+    /// Explicitly unpin a [`HostRoot`], returning `true` if it was live and `false` if already
+    /// invalidated (e.g., by [`Vm::unpin_turn_roots`] or [`Vm::cancel_turn`]).
+    pub fn unpin_host_root(&mut self, root: HostRoot) -> bool {
+        let idx = root.index as usize;
+        let matches = self
+            .roots
+            .host_roots
+            .get(idx)
+            .is_some_and(|s| s.live && s.generation == root.generation);
+        if matches {
+            self.unpin_host_root_slot(idx)
+        } else {
+            false
+        }
+    }
+
+    /// Bulk-unpin all live [`HostRoot`] entries tagged with `turn_id`.
+    /// Returns the number of unpinned roots.
+    pub fn unpin_turn_roots(&mut self, turn_id: u32) -> usize {
+        let mut count = 0usize;
+        let len = self.roots.host_roots.len();
+        for idx in 0..len {
+            if self.roots.host_roots[idx].live && self.roots.host_roots[idx].turn_id == turn_id {
+                self.unpin_host_root_slot(idx);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Allocate a real JS `Promise` cell and pin it with a host-owned [`HostPromise`] handle.
+    #[must_use = "HostPromise must be resolved, rejected, or cancelled"]
+    pub fn create_host_promise(&mut self, turn_id: u32) -> Result<(Value, HostPromise), VmError> {
+        let ptr = alloc_promise(self).map_err(|_| VmError::OutOfMemory)?;
+        let val = Value::from_object(ptr);
+        let root = self.pin_host_root_inner(val, turn_id, true);
+        Ok((val, HostPromise { root }))
+    }
+
+    /// Fulfill/adopt `val` into a host-owned [`HostPromise`], automatically unpinning it.
+    ///
+    /// Refuses settlement if the VM is mid-paused inside a JS module frame (`TURN_PAUSED_MODULE`).
+    /// Delegates directly to `promise::resolve_promise` to preserve thenable adoption, one-shot
+    /// semantics, and self-resolution cycle checks.
+    pub fn resolve_host_promise(&mut self, hp: HostPromise, val: Value) -> Result<(), VmError> {
+        if self.state.pad0 == TURN_PAUSED_MODULE {
+            self.unpin_host_root(hp.root);
+            return Err(VmError::Internal(
+                "cannot settle HostPromise while JS module frame is fuel-paused".into(),
+            ));
+        }
+        let Some(p_val) = self.read_host_root(&hp.root) else {
+            return Ok(());
+        };
+        let mut scope = self.root_scope();
+        let h_p = scope.root(p_val);
+        let h_val = scope.root(val);
+        scope.vm().unpin_host_root(hp.root);
+        let p_ptr = scope.get_ptr(h_p);
+        let val_live = scope.get(h_val);
+        resolve_promise(scope.vm(), p_ptr, val_live).map_err(|_| VmError::OutOfMemory)
+    }
+
+    /// Reject a host-owned [`HostPromise`] with `err`, automatically unpinning it.
+    ///
+    /// Refuses settlement if the VM is mid-paused inside a JS module frame (`TURN_PAUSED_MODULE`).
+    pub fn reject_host_promise(&mut self, hp: HostPromise, err: Value) -> Result<(), VmError> {
+        if self.state.pad0 == TURN_PAUSED_MODULE {
+            self.unpin_host_root(hp.root);
+            return Err(VmError::Internal(
+                "cannot settle HostPromise while JS module frame is fuel-paused".into(),
+            ));
+        }
+        let Some(p_val) = self.read_host_root(&hp.root) else {
+            return Ok(());
+        };
+        let mut scope = self.root_scope();
+        let h_p = scope.root(p_val);
+        let h_err = scope.root(err);
+        scope.vm().unpin_host_root(hp.root);
+        let p_ptr = scope.get_ptr(h_p);
+        let err_live = scope.get(h_err);
+        settle_promise(scope.vm(), p_ptr, PROMISE_REJECTED, err_live)
+            .map_err(|_| VmError::OutOfMemory)
+    }
+
+    /// Drain queued microtasks on an idle (or drain-paused) VM with resumable deterministic fuel.
+    ///
+    /// Reuses `fuel.rs`'s `begin_drain_phase` / `continue_drain_phase` state machine so host-settled
+    /// `HostPromise` reactions step cleanly across `RunOutcome::OutOfFuel` boundaries.
+    pub fn drain_microtasks_stepped_with_fuel(&mut self, fuel: u64) -> Result<RunOutcome, VmError> {
+        match self.state.pad0 {
+            TURN_PAUSED_MODULE => Err(VmError::Internal(
+                "cannot drain microtasks while JS module frame is fuel-paused".into(),
+            )),
+            TURN_PAUSED_DRAIN_QUEUE | TURN_PAUSED_DRAIN_FRAME => self.resume_with_fuel(fuel),
+            TURN_IDLE => {
+                self.reset_overdraw_turn_state();
+                if fuel == u64::MAX {
+                    self.set_fuel_budget(u64::MAX);
+                } else if self.state.fuel_remaining_u64 == u64::MAX {
+                    self.set_fuel_budget(fuel);
+                } else {
+                    let next = self.state.fuel_remaining_u64.saturating_add(fuel);
+                    self.set_fuel_budget(next);
+                }
+                self.begin_drain_phase(Value::UNDEFINED)
+            }
+            _ => Err(VmError::Internal("invalid VM turn phase".into())),
+        }
+    }
+
+    /// Cancel all host-owned state for `turn_id`: rejects every pending [`HostPromise`] tagged
+    /// with `turn_id` using `reason`, and unpins all remaining [`HostRoot`]s for `turn_id`.
+    /// Returns the total number of host roots cleaned up.
+    pub fn cancel_turn(&mut self, turn_id: u32, reason: Value) -> Result<usize, VmError> {
+        let mut scope = self.root_scope();
+        let h_reason = scope.root(reason);
+        let mut count = 0usize;
+        let len = scope.vm_ref().roots.host_roots.len();
+        for idx in 0..len {
+            let (matches, is_promise, val) = {
+                let s = &scope.vm_ref().roots.host_roots[idx];
+                (s.live && s.turn_id == turn_id, s.is_promise, s.value)
+            };
+            if !matches {
+                continue;
+            }
+            scope.vm().unpin_host_root_slot(idx);
+            count += 1;
+            if is_promise
+                && val.is_object()
+                && let Some(p_ptr) = val.as_ptr()
+            {
+                let r = scope.get(h_reason);
+                settle_promise(scope.vm(), p_ptr, PROMISE_REJECTED, r)
+                    .map_err(|_| VmError::OutOfMemory)?;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Deterministically detach an `ArrayBuffer` (zeroing its `byteLength`, clearing `data_ptr`,
+    /// and releasing any owned external payload so subsequent JS/TypedArray/seam reads safely
+    /// observe a 0-length detached buffer).
+    pub fn detach_array_buffer(&mut self, ab_val: Value) -> Result<(), VmError> {
+        if self.heap.is_poisoned() {
+            return Err(VmError::OutOfMemory);
+        }
+        let Some(ptr) = ab_val.as_ptr().filter(|_| ab_val.is_object()) else {
+            return Err(VmError::Internal(
+                "detach_array_buffer requires an ArrayBuffer object".into(),
+            ));
+        };
+        let (is_ab, is_ext, ext_id) = unsafe {
+            let ab = &*(self.heap.ptr_to_raw(ptr) as *const ArrayBufferCell);
+            (
+                ab.header.kind() == Some(CellKind::ArrayBuffer),
+                (ab.header.flags() & FLAG_EXTERNAL) != 0,
+                ab.ext_id,
+            )
+        };
+        if !is_ab {
+            return Err(VmError::Internal(
+                "detach_array_buffer requires an ArrayBuffer object".into(),
+            ));
+        }
+        unsafe {
+            let ab = self.heap.ptr_to_raw(ptr) as *mut ArrayBufferCell;
+            (*ab).header = CellHeader::new(CellKind::ArrayBuffer, 0, 0, 0);
+            (*ab).ext_id = 0;
+            (*ab).pad = 0;
+            (*ab).data_ptr = core::ptr::null_mut();
+        }
+        self.sync_heap_from_state();
+        self.heap.detach_typed_arrays_for_buffer(ptr);
+        if is_ext {
+            self.heap.release_external(ext_id);
+        }
+        Ok(())
+    }
+
+    /// Convenience method forwarding to [`crate::snapshot::save_snapshot`].
+    pub fn save_snapshot(&mut self) -> Result<Vec<u8>, VmError> {
+        crate::snapshot::save_snapshot(self)
+    }
+}

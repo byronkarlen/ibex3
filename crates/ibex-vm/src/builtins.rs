@@ -111,65 +111,55 @@ pub fn call_builtin(
             if !arg0.is_object() {
                 return Err(vm.make_type_error("Object.assign target must be an object"));
             }
-            let saved = vm.push_root(arg0);
-            let src_base = vm.roots.handles.len();
-            let src_count = args.len().saturating_sub(1);
-            for &src in &args[1..] {
-                vm.push_root(src);
-            }
-            for si in 0..src_count {
-                let src = vm.root_at(src_base + si);
+            let mut scope = vm.root_scope();
+            let h_tgt = scope.root(arg0);
+            let h_srcs = scope.root_slice(&args[1..]);
+            for si in 0..scope.slice_len(h_srcs) {
+                let src = scope.slice_get(h_srcs, si);
                 if !src.is_object() {
                     continue;
                 }
                 let sp = src.as_ptr().unwrap();
-                let hdr = unsafe { *(vm.heap.ptr_to_raw(sp) as *const CellHeader) };
+                let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(sp) as *const CellHeader) };
                 if hdr.kind() == Some(CellKind::Object) {
                     let keys = crate::descriptor::order_own_prop_keys(
-                        &vm.roots.atoms,
-                        vm.shapes.own_keys_in_order(hdr.extra),
+                        &scope.vm_ref().roots.atoms,
+                        scope.vm_ref().shapes.own_keys_in_order(hdr.extra),
                     );
                     for (atom, desc) in keys {
                         if (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0
-                            || crate::collections::is_hidden_prop_key(vm.roots.atoms.get_str(atom))
+                            || crate::collections::is_hidden_prop_key(
+                                scope.vm_ref().roots.atoms.get_str(atom),
+                            )
                         {
                             continue;
                         }
-                        let src_v = vm.root_at(src_base + si);
+                        let src_v = scope.slice_get(h_srcs, si);
                         let src_live = src_v.as_ptr().unwrap();
-                        let v = match crate::descriptor::read_own_prop_value(vm, src_v, src_live, desc) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                vm.pop_roots(saved);
-                                return Err(e);
-                            }
-                        };
-                        let tgt_live = vm.root_at(saved);
-                        if let Err(e) = crate::object::put_prop_with_ic(vm, tgt_live, atom, v, None) {
-                            vm.pop_roots(saved);
-                            return Err(e);
-                        }
+                        let v = crate::descriptor::read_own_prop_value(
+                            scope.vm(),
+                            src_v,
+                            src_live,
+                            desc,
+                        )?;
+                        let tgt_live = scope.get(h_tgt);
+                        crate::object::put_prop_with_ic(scope.vm(), tgt_live, atom, v, None)?;
                     }
                 } else if hdr.kind() == Some(CellKind::Array) {
-                    let len = array_len(vm, sp);
+                    let len = array_len(scope.vm_ref(), sp);
                     for i in 0..len {
-                        let src_live = vm.root_at(src_base + si).as_ptr().unwrap();
-                        if !array_has(vm, src_live, i) {
+                        let src_live = scope.slice_get(h_srcs, si).as_ptr().unwrap();
+                        if !array_has(scope.vm_ref(), src_live, i) {
                             continue;
                         }
-                        let v = array_get(vm, src_live, i);
-                        let atom = vm.roots.atoms.intern(&i.to_string());
-                        let tgt_live = vm.root_at(saved);
-                        if let Err(e) = crate::object::put_prop_with_ic(vm, tgt_live, atom, v, None) {
-                            vm.pop_roots(saved);
-                            return Err(e);
-                        }
+                        let v = array_get(scope.vm_ref(), src_live, i);
+                        let atom = scope.vm().roots.atoms.intern(&i.to_string());
+                        let tgt_live = scope.get(h_tgt);
+                        crate::object::put_prop_with_ic(scope.vm(), tgt_live, atom, v, None)?;
                     }
                 }
             }
-            let res = vm.root_at(saved);
-            vm.pop_roots(saved);
-            Ok(res)
+            Ok(scope.get(h_tgt))
         }
         BuiltinId::ObjectCreate => {
             let proto = if arg0.is_object() {
@@ -424,6 +414,7 @@ pub fn call_builtin(
                 Value::from_f64(-1.0)
             })
         }
+        // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — RootScope in re-entrant array callbacks
         BuiltinId::ArrayMap
         | BuiltinId::ArrayFilter
         | BuiltinId::ArrayForEach
@@ -436,75 +427,60 @@ pub fn call_builtin(
             if !crate::proxy::is_callable(vm, arg0) {
                 return Err(vm.make_type_error("callback is not a function"));
             }
-            let saved = vm.push_root(this_val);
-            vm.push_root(arg0); // callback
-            vm.push_root(arg1); // thisArg
             let len = array_len(vm, this_val.as_ptr().unwrap());
-            let out_idx = if id == BuiltinId::ArrayMap {
-                let out = alloc_array(vm, len.min(64), ElementsKind::HoleyValues)
-                    .map_err(|_| vm.make_range_error("oom"))?;
-                array_set_length(vm, out, len as u32);
-                Some(vm.push_root(Value::from_object(out)))
+            let mut scope = vm.root_scope();
+            let h_arr = scope.root(this_val);
+            let h_cb = scope.root(arg0);
+            let h_this_arg = scope.root(arg1);
+            let h_out = if id == BuiltinId::ArrayMap {
+                let out = alloc_array(scope.vm(), len.min(64), ElementsKind::HoleyValues)
+                    .map_err(|_| scope.vm().make_range_error("oom"))?;
+                array_set_length(scope.vm(), out, len as u32);
+                Some(scope.root(Value::from_object(out)))
             } else if id == BuiltinId::ArrayFilter {
-                let out = alloc_array(vm, len.min(64), ElementsKind::PackedValues)
-                    .map_err(|_| vm.make_range_error("oom"))?;
-                Some(vm.push_root(Value::from_object(out)))
+                let out = alloc_array(scope.vm(), len.min(64), ElementsKind::PackedValues)
+                    .map_err(|_| scope.vm().make_range_error("oom"))?;
+                Some(scope.root(Value::from_object(out)))
             } else {
                 None
             };
             let skip_holes = id != BuiltinId::ArrayFind;
             for i in 0..len {
-                let arr_live = vm.root_at(saved);
-                if skip_holes && !array_has(vm, arr_live.as_ptr().unwrap(), i) {
+                let mut iter = scope.sub_scope();
+                let arr_live = iter.get(h_arr);
+                if skip_holes && !array_has(iter.vm_ref(), arr_live.as_ptr().unwrap(), i) {
                     continue;
                 }
-                let cb_live = vm.root_at(saved + 1);
-                let this_arg = vm.root_at(saved + 2);
-                let elem = array_get(vm, arr_live.as_ptr().unwrap(), i);
-                let elem_root = vm.push_root(elem);
-                let cb_res =
-                    vm.call_value(cb_live, this_arg, &[elem, Value::from_f64(i as f64), arr_live]);
-                let elem_live = vm.root_at(elem_root);
-                vm.pop_roots(elem_root);
-                let r = match cb_res {
-                    Ok(v) => v,
-                    Err(e) => {
-                        vm.pop_roots(saved);
-                        return Err(e);
-                    }
-                };
-                let truthy = unsafe { value_to_bool(vm.heap.cage_base(), r) };
+                let cb_live = iter.get(h_cb);
+                let this_arg = iter.get(h_this_arg);
+                let elem = array_get(iter.vm_ref(), arr_live.as_ptr().unwrap(), i);
+                let h_elem = iter.root(elem);
+                let r = iter
+                    .vm()
+                    .call_value(cb_live, this_arg, &[elem, Value::from_f64(i as f64), arr_live])?;
+                let elem_live = iter.get(h_elem);
+                let truthy = unsafe { value_to_bool(iter.vm_ref().heap.cage_base(), r) };
                 match id {
                     BuiltinId::ArrayMap => {
-                        let o = vm.root_at(out_idx.unwrap()).as_ptr().unwrap();
-                        let _ = array_set(vm, o, i, r);
+                        let o = iter.get_ptr(h_out.unwrap());
+                        let _ = array_set(iter.vm(), o, i, r);
                     }
                     BuiltinId::ArrayFilter if truthy => {
-                        let o = vm.root_at(out_idx.unwrap()).as_ptr().unwrap();
-                        let _ = array_push(vm, o, elem_live);
+                        let o = iter.get_ptr(h_out.unwrap());
+                        let _ = array_push(iter.vm(), o, elem_live);
                     }
-                    BuiltinId::ArraySome if truthy => {
-                        vm.pop_roots(saved);
-                        return Ok(Value::TRUE);
-                    }
-                    BuiltinId::ArrayEvery if !truthy => {
-                        vm.pop_roots(saved);
-                        return Ok(Value::FALSE);
-                    }
-                    BuiltinId::ArrayFind if truthy => {
-                        vm.pop_roots(saved);
-                        return Ok(elem_live);
-                    }
+                    BuiltinId::ArraySome if truthy => return Ok(Value::TRUE),
+                    BuiltinId::ArrayEvery if !truthy => return Ok(Value::FALSE),
+                    BuiltinId::ArrayFind if truthy => return Ok(elem_live),
                     _ => {}
                 }
             }
             let res = match id {
-                BuiltinId::ArrayMap | BuiltinId::ArrayFilter => vm.root_at(out_idx.unwrap()),
+                BuiltinId::ArrayMap | BuiltinId::ArrayFilter => scope.get(h_out.unwrap()),
                 BuiltinId::ArraySome => Value::FALSE,
                 BuiltinId::ArrayEvery => Value::TRUE,
                 _ => Value::UNDEFINED,
             };
-            vm.pop_roots(saved);
             Ok(res)
         }
         BuiltinId::ArrayReduce => {
@@ -515,54 +491,48 @@ pub fn call_builtin(
                 return Err(vm.make_type_error("callback is not a function"));
             }
             let len = array_len(vm, this_val.as_ptr().unwrap());
-            let saved = vm.push_root(this_val);
-            vm.push_root(arg0); // cb
+            let mut scope = vm.root_scope();
+            let h_arr = scope.root(this_val);
+            let h_cb = scope.root(arg0);
             let (mut start_i, init_acc) = if args.len() >= 2 {
                 (0, arg1)
             } else {
-                let p = this_val.as_ptr().unwrap();
+                let p = scope.get_ptr(h_arr);
                 let mut found = None;
                 for i in 0..len {
-                    if array_has(vm, p, i) {
-                        found = Some((i + 1, array_get(vm, p, i)));
+                    if array_has(scope.vm_ref(), p, i) {
+                        found = Some((i + 1, array_get(scope.vm_ref(), p, i)));
                         break;
                     }
                 }
                 match found {
                     Some(pair) => pair,
                     None => {
-                        vm.pop_roots(saved);
-                        return Err(vm.make_type_error("Reduce of empty array with no initial value"));
+                        return Err(scope
+                            .vm()
+                            .make_type_error("Reduce of empty array with no initial value"));
                     }
                 }
             };
-            let acc_idx = vm.push_root(init_acc);
+            let h_acc = scope.root(init_acc);
             while start_i < len {
-                let arr_live = vm.root_at(saved);
-                if !array_has(vm, arr_live.as_ptr().unwrap(), start_i) {
+                let arr_live = scope.get(h_arr);
+                if !array_has(scope.vm_ref(), arr_live.as_ptr().unwrap(), start_i) {
                     start_i += 1;
                     continue;
                 }
-                let cb_live = vm.root_at(saved + 1);
-                let acc_live = vm.root_at(acc_idx);
-                let elem = array_get(vm, arr_live.as_ptr().unwrap(), start_i);
-                let r = match vm.call_value(
+                let cb_live = scope.get(h_cb);
+                let acc_live = scope.get(h_acc);
+                let elem = array_get(scope.vm_ref(), arr_live.as_ptr().unwrap(), start_i);
+                let r = scope.vm().call_value(
                     cb_live,
                     Value::UNDEFINED,
                     &[acc_live, elem, Value::from_f64(start_i as f64), arr_live],
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        vm.pop_roots(saved);
-                        return Err(e);
-                    }
-                };
-                vm.set_root(acc_idx, r);
+                )?;
+                scope.set(h_acc, r);
                 start_i += 1;
             }
-            let res = vm.root_at(acc_idx);
-            vm.pop_roots(saved);
-            Ok(res)
+            Ok(scope.get(h_acc))
         }
         BuiltinId::ArrayConcat => {
             let saved = vm.push_root(this_val);

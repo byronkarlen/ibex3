@@ -60,8 +60,14 @@ impl Vm {
             self.settle_fuel_slice();
         }
         let res = self.charge_fuel(units);
-        if in_slice && res.is_ok() {
-            let _ = self.take_fuel_slice();
+        if in_slice && res.is_ok() && self.take_fuel_slice() == 0 {
+            if self.nested_rust_depth > 0 {
+                if self.take_overdraw_slice() == 0 {
+                    return Err(VmError::BudgetExceeded);
+                }
+            } else {
+                self.install_unwind_sentinel_slice();
+            }
         }
         res
     }
@@ -87,21 +93,77 @@ impl Vm {
             self.state.fuel_spent = self.state.fuel_spent.saturating_add(units);
             return Ok(());
         }
-        if self.state.fuel_remaining_u64 < units {
-            self.state.fuel_spent = self
-                .state
-                .fuel_spent
-                .saturating_add(self.state.fuel_remaining_u64);
-            self.state.fuel_remaining_u64 = 0;
-            return Err(VmError::BudgetExceeded);
+        if self.state.fuel_remaining_u64 >= units {
+            self.state.fuel_remaining_u64 -= units;
+            self.state.fuel_spent = self.state.fuel_spent.saturating_add(units);
+            return Ok(());
         }
-        self.state.fuel_remaining_u64 -= units;
-        self.state.fuel_spent = self.state.fuel_spent.saturating_add(units);
-        Ok(())
+        if self.nested_rust_depth > 0 {
+            let rem = self.state.fuel_remaining_u64;
+            let need = units - rem;
+            if self.nested_overdraw_used.saturating_add(need) <= self.nested_overdraw_cap {
+                self.pause_pending = true;
+                self.state.fuel_remaining_u64 = 0;
+                self.nested_overdraw_used += need;
+                self.state.fuel_spent = self.state.fuel_spent.saturating_add(units);
+                return Ok(());
+            }
+            self.overdraw_exceeded = true;
+        }
+        self.state.fuel_spent = self
+            .state
+            .fuel_spent
+            .saturating_add(self.state.fuel_remaining_u64);
+        self.state.fuel_remaining_u64 = 0;
+        Err(VmError::BudgetExceeded)
+    }
+
+    /// Grant a bounded overdraw slice while unwinding a synchronous Rust reentrant frame.
+    ///
+    /// @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — bounded nested-frame fuel overdraw
+    #[inline]
+    pub(crate) fn take_overdraw_slice(&mut self) -> u32 {
+        let avail = self
+            .nested_overdraw_cap
+            .saturating_sub(self.nested_overdraw_used);
+        if avail == 0 {
+            self.overdraw_exceeded = true;
+            self.state.fuel_slice_granted = 0;
+            self.state.fuel_budget_left = 0;
+            return 0;
+        }
+        let grant = avail.min(DEFAULT_FUEL_SLICE as u64) as u32;
+        self.pause_pending = true;
+        self.nested_overdraw_used += grant as u64;
+        self.overdraw_slice_active = true;
+        self.state.fuel_slice_granted = grant;
+        self.state.fuel_budget_left = grant;
+        grant
+    }
+
+    /// Install a 1-unit sentinel slice when returning `DISPATCH_OK` from a nested frame back to an
+    /// outer `dispatch.c` frame at fuel 0, so `dispatch.c` commits the call result and pauses on
+    /// the next fuel check instead of underflowing `--budget`.
+    #[inline]
+    pub(crate) fn install_unwind_sentinel_slice(&mut self) {
+        self.pause_pending = true;
+        self.overdraw_slice_active = true;
+        self.nested_overdraw_used = self.nested_overdraw_used.saturating_add(1);
+        self.state.fuel_slice_granted = 1;
+        self.state.fuel_budget_left = 1;
+    }
+
+    #[inline]
+    pub(crate) fn reset_overdraw_turn_state(&mut self) {
+        self.pause_pending = false;
+        self.nested_overdraw_used = 0;
+        self.overdraw_slice_active = false;
+        self.overdraw_exceeded = false;
     }
 
     #[inline]
     pub(crate) fn take_fuel_slice(&mut self) -> u32 {
+        self.overdraw_slice_active = false;
         if self.state.fuel_remaining_u64 == u64::MAX {
             self.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
             self.state.fuel_budget_left = DEFAULT_FUEL_SLICE;
@@ -119,7 +181,10 @@ impl Vm {
         let left = self.state.fuel_budget_left.min(self.state.fuel_slice_granted);
         let spent = (self.state.fuel_slice_granted - left) as u64;
         self.state.fuel_spent = self.state.fuel_spent.saturating_add(spent);
-        if self.state.fuel_remaining_u64 != u64::MAX {
+        if self.overdraw_slice_active {
+            self.nested_overdraw_used = self.nested_overdraw_used.saturating_sub(left as u64);
+            self.overdraw_slice_active = false;
+        } else if self.state.fuel_remaining_u64 != u64::MAX {
             self.state.fuel_remaining_u64 = self.state.fuel_remaining_u64.saturating_add(left as u64);
         }
         self.state.fuel_slice_granted = 0;
@@ -134,6 +199,7 @@ impl Vm {
         let reentrant = self.roots.active_frames > 0;
         if !reentrant {
             self.clear_paused_turn();
+            self.reset_overdraw_turn_state();
         }
         let prev_mod = self.active_module;
         let mod_id = self.load_module_id(ibc_bytes)?;
@@ -205,6 +271,7 @@ impl Vm {
         match phase {
             TURN_IDLE => Err(VmError::Internal("no paused execution to resume".into())),
             TURN_PAUSED_DRAIN_QUEUE => {
+                self.reset_overdraw_turn_state();
                 if self.state.fuel_remaining_u64 != u64::MAX {
                     self.state.fuel_remaining_u64 =
                         self.state.fuel_remaining_u64.saturating_add(extra_fuel);
@@ -216,6 +283,7 @@ impl Vm {
                     self.clear_paused_turn();
                     return Err(VmError::Internal("no paused execution to resume".into()));
                 }
+                self.reset_overdraw_turn_state();
                 if self.state.fuel_remaining_u64 != u64::MAX {
                     self.state.fuel_remaining_u64 =
                         self.state.fuel_remaining_u64.saturating_add(extra_fuel);
@@ -249,6 +317,12 @@ impl Vm {
                 if phase == TURN_PAUSED_MODULE {
                     match status {
                         DISPATCH_BUDGET => {
+                            if self.overdraw_exceeded {
+                                self.clear_paused_turn();
+                                self.reset_overdraw_turn_state();
+                                return Err(VmError::BudgetExceeded);
+                            }
+                            self.pause_pending = false;
                             self.state.pad0 = TURN_PAUSED_MODULE;
                             Ok(RunOutcome::OutOfFuel)
                         }
@@ -286,6 +360,12 @@ impl Vm {
                     // Resuming a paused microtask JS closure frame!
                     match status {
                         DISPATCH_BUDGET => {
+                            if self.overdraw_exceeded {
+                                self.clear_paused_turn();
+                                self.reset_overdraw_turn_state();
+                                return Err(VmError::BudgetExceeded);
+                            }
+                            self.pause_pending = false;
                             self.state.pad0 = TURN_PAUSED_DRAIN_FRAME;
                             Ok(RunOutcome::OutOfFuel)
                         }
@@ -348,8 +428,8 @@ impl Vm {
         }
     }
 
-    fn begin_drain_phase(&mut self, res: Value) -> Result<RunOutcome, VmError> {
-        if self.roots.microtasks.is_empty() {
+    pub(crate) fn begin_drain_phase(&mut self, res: Value) -> Result<RunOutcome, VmError> {
+        if self.roots.microtasks.is_empty() && !self.pause_pending {
             self.state.pad0 = TURN_IDLE;
             return Ok(RunOutcome::Completed(res));
         }
@@ -357,10 +437,15 @@ impl Vm {
         self.state.pad1 = base as u32;
         self.push_root(res);
         self.push_root(Value::UNDEFINED); // slot for active microtask child promise
+        if self.pause_pending {
+            self.pause_pending = false;
+            self.state.pad0 = TURN_PAUSED_DRAIN_QUEUE;
+            return Ok(RunOutcome::OutOfFuel);
+        }
         self.continue_drain_phase()
     }
 
-    fn continue_drain_phase(&mut self) -> Result<RunOutcome, VmError> {
+    pub(crate) fn continue_drain_phase(&mut self) -> Result<RunOutcome, VmError> {
         match drain_microtasks_stepped(self, true) {
             Ok(DrainStepOutcome::Done) => {
                 let base = self.state.pad1 as usize;

@@ -130,23 +130,19 @@ pub fn mark_as_prototype_chain(vm: &mut Vm, mut cur: HeapPtr32) {
 }
 
 /// Allocate an empty `ObjectCell` with given prototype and inline slot capacity.
+///
+/// @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — RootScope in object allocation
 pub fn alloc_object_with_proto(
     vm: &mut Vm,
     proto: HeapPtr32,
     inline_cap: u16,
 ) -> Result<HeapPtr32, OutOfMemory> {
-    let saved = vm.roots.handles.len();
-    if !proto.is_null() {
-        vm.push_root(Value::from_object(proto));
-    }
+    let mut scope = vm.root_scope();
+    let h_proto = (!proto.is_null()).then(|| scope.root(Value::from_object(proto)));
     let sz = object_size(inline_cap);
-    let ptr = vm.alloc_gc(sz)?;
-    let proto_live = if !proto.is_null() {
-        vm.root_at(saved).as_ptr().unwrap()
-    } else {
-        HeapPtr32::NULL
-    };
-    vm.pop_roots(saved);
+    let ptr = scope.vm().alloc_gc(sz)?;
+    let proto_live = h_proto.map_or(HeapPtr32::NULL, |h| scope.get_ptr(h));
+    let vm = scope.vm();
 
     let root_shape = root_shape_for_proto(vm, proto_live);
     if !proto_live.is_null() && proto_live != vm.roots.intrinsics.object_proto {
@@ -174,12 +170,12 @@ pub fn alloc_native_fn(
     name: &str,
     bound_cap: u32,
 ) -> Result<HeapPtr32, OutOfMemory> {
-    let saved = vm.roots.handles.len();
-    let name_ptr = vm.alloc_str(name)?;
-    vm.push_root(Value::from_string(name_ptr));
-    let ptr = vm.alloc_gc(core::mem::size_of::<NativeFnCell>())?;
-    let name_live = vm.root_at(saved).as_ptr().unwrap();
-    vm.pop_roots(saved);
+    let mut scope = vm.root_scope();
+    let name_ptr = scope.vm().alloc_str(name)?;
+    let h_name = scope.root(Value::from_string(name_ptr));
+    let ptr = scope.vm().alloc_gc(core::mem::size_of::<NativeFnCell>())?;
+    let name_live = scope.get_ptr(h_name);
+    let vm = scope.vm();
     let fproto = vm.roots.intrinsics.function_proto;
     unsafe {
         let cell = vm.heap.ptr_to_raw(ptr) as *mut NativeFnCell;
@@ -257,36 +253,37 @@ pub fn write_own_slot(
     slot: u16,
     val: Value,
 ) -> Result<(), OutOfMemory> {
-    let saved = vm.roots.handles.len();
-    vm.push_root(Value::from_object(obj_ptr));
-    vm.push_root(val);
+    let mut scope = vm.root_scope();
+    let h_obj = scope.root(Value::from_object(obj_ptr));
+    let h_val = scope.root(val);
 
-    let sv = vm.pack_small_value(val)?;
-    let obj_live = vm.root_at(saved).as_ptr().unwrap();
-    let inline_cap = unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *const ObjectCell)).header.aux() };
+    let sv = scope.vm().pack_small_value(val)?;
+    let obj_live = scope.get_ptr(h_obj);
+    let inline_cap = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(obj_live) as *const ObjectCell)).header.aux() };
 
     if slot < inline_cap {
+        let vm = scope.vm();
         unsafe {
             let slots = object_inline_slots_mut(vm.heap.cage_base(), obj_live);
             slots[slot as usize] = sv;
         }
         vm.heap.write_barrier_sv(obj_live, sv);
-        vm.pop_roots(saved);
         return Ok(());
     }
 
     let ov_idx = (slot - inline_cap) as usize;
-    let cur_ov = unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *const ObjectCell)).overflow };
+    let cur_ov = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(obj_live) as *const ObjectCell)).overflow };
     let cur_cap = if cur_ov.is_null() {
         0
     } else {
-        unsafe { (*(vm.heap.ptr_to_raw(cur_ov) as *const SmallValueArrayCell)).header.extra as usize }
+        unsafe { (*(scope.vm_ref().heap.ptr_to_raw(cur_ov) as *const SmallValueArrayCell)).header.extra as usize }
     };
 
     if ov_idx >= cur_cap {
         let new_cap = (ov_idx + 1).next_power_of_two().max(4) as u32;
-        let new_ov = vm.alloc_gc(sv_array_size(new_cap))?;
-        let obj_live = vm.root_at(saved).as_ptr().unwrap();
+        let new_ov = scope.vm().alloc_gc(sv_array_size(new_cap))?;
+        let obj_live = scope.get_ptr(h_obj);
+        let vm = scope.vm();
         let old_ov = unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *const ObjectCell)).overflow };
         unsafe {
             let dst_raw = vm.heap.ptr_to_raw(new_ov);
@@ -317,9 +314,10 @@ pub fn write_own_slot(
         vm.heap.write_barrier_ptr(obj_live, new_ov);
     }
 
-    let val_live = vm.root_at(saved + 1);
-    let sv_live = vm.pack_small_value(val_live)?;
-    let obj_live = vm.root_at(saved).as_ptr().unwrap();
+    let val_live = scope.get(h_val);
+    let sv_live = scope.vm().pack_small_value(val_live)?;
+    let obj_live = scope.get_ptr(h_obj);
+    let vm = scope.vm();
     let ov_ptr = unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *const ObjectCell)).overflow };
     unsafe {
         let ov_raw = vm.heap.ptr_to_raw(ov_ptr);
@@ -334,7 +332,6 @@ pub fn write_own_slot(
         elems[ov_idx] = sv_live;
     }
     vm.heap.write_barrier_sv(ov_ptr, sv_live);
-    vm.pop_roots(saved);
     Ok(())
 }
 
@@ -356,10 +353,11 @@ pub fn ensure_aux_props(vm: &mut Vm, fn_ptr: HeapPtr32) -> Result<HeapPtr32, Out
     if !existing.is_null() {
         return Ok(existing);
     }
-    let saved = vm.push_root(Value::from_object(fn_ptr));
-    let props = alloc_object_with_proto(vm, HeapPtr32::NULL, 4)?;
-    let fn_live = vm.root_at(saved).as_ptr().unwrap();
-    vm.pop_roots(saved);
+    let mut scope = vm.root_scope();
+    let h_fn = scope.root(Value::from_object(fn_ptr));
+    let props = alloc_object_with_proto(scope.vm(), HeapPtr32::NULL, 4)?;
+    let fn_live = scope.get_ptr(h_fn);
+    let vm = scope.vm();
     unsafe {
         let raw = vm.heap.ptr_to_raw(fn_live);
         match hdr.kind() {
@@ -384,11 +382,11 @@ pub fn put_own_prop_unchecked(
     let obj_ptr = match hdr.kind() {
         Some(CellKind::Object) => target,
         Some(CellKind::NativeFn | CellKind::Closure | CellKind::Array) => {
-            let saved = vm.push_root(val);
-            let p = ensure_aux_props(vm, target)?;
-            let v_live = vm.root_at(saved);
-            vm.pop_roots(saved);
-            return put_own_prop_unchecked(vm, p, atom, v_live);
+            let mut scope = vm.root_scope();
+            let h_val = scope.root(val);
+            let p = ensure_aux_props(scope.vm(), target)?;
+            let v_live = scope.get(h_val);
+            return put_own_prop_unchecked(scope.vm(), p, atom, v_live);
         }
         _ => return Ok(()),
     };
@@ -413,10 +411,11 @@ pub fn put_own_prop_unchecked(
         return Ok(());
     }
     if let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, PROP_DEFAULT) {
-        let saved = vm.push_root(Value::from_object(obj_ptr));
-        write_own_slot(vm, obj_ptr, slot, val)?;
-        let obj_live = vm.root_at(saved).as_ptr().unwrap();
-        vm.pop_roots(saved);
+        let mut scope = vm.root_scope();
+        let h_obj = scope.root(Value::from_object(obj_ptr));
+        write_own_slot(scope.vm(), obj_ptr, slot, val)?;
+        let obj_live = scope.get_ptr(h_obj);
+        let vm = scope.vm();
         unsafe {
             (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.extra = new_shape;
         }
@@ -443,10 +442,11 @@ pub fn put_own_prop_unchecked(
             map.insert(atom, crate::shape::PropDesc { slot: next_slot, attrs: PROP_DEFAULT });
             sh.prop_count = next_slot + 1;
         }
-        let saved = vm.push_root(Value::from_object(obj_ptr));
-        write_own_slot(vm, obj_ptr, next_slot, val)?;
-        let obj_live = vm.root_at(saved).as_ptr().unwrap();
-        vm.pop_roots(saved);
+        let mut scope = vm.root_scope();
+        let h_obj = scope.root(Value::from_object(obj_ptr));
+        write_own_slot(scope.vm(), obj_ptr, next_slot, val)?;
+        let obj_live = scope.get_ptr(h_obj);
+        let vm = scope.vm();
         unsafe {
             (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.extra = dict_id;
         }
@@ -661,14 +661,15 @@ pub fn get_prop_result(
         }
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(raw as *const ibex_heap::TypedArrayCell) };
+            let detached = crate::typed_array::is_typed_array_detached(vm, ta);
             if atom == vm.wk.length {
-                return Ok(Value::from_f64(hdr.extra as f64));
+                return Ok(Value::from_f64(if detached { 0.0 } else { hdr.extra as f64 }));
             }
             if atom == vm.wk.byte_length {
-                return Ok(Value::from_f64(ta.byte_len as f64));
+                return Ok(Value::from_f64(if detached { 0.0 } else { ta.byte_len as f64 }));
             }
             if atom == vm.wk.byte_offset {
-                return Ok(Value::from_f64(ta.byte_offset as f64));
+                return Ok(Value::from_f64(if detached { 0.0 } else { ta.byte_offset as f64 }));
             }
             if atom == vm.wk.buffer {
                 return Ok(Value::from_object(ta.buffer));

@@ -335,26 +335,20 @@ fn module_closure_identity_sequential_and_snapshot() {
     let snap_a = save_snapshot(&mut vm).unwrap();
 
     vm.run_module(mod_b.clone()).unwrap();
-    let fn_a = vm.get_global("a");
-    let fn_b = vm.get_global("b");
-    assert_eq!(vm.call_value(fn_a, Value::UNDEFINED, &[]).unwrap().as_f64(), Some(11.0));
-    assert_eq!(vm.call_value(fn_b, Value::UNDEFINED, &[]).unwrap().as_f64(), Some(22.0));
+    assert_eq!(vm.call_global("a", &[]).unwrap().as_f64(), Some(11.0));
+    assert_eq!(vm.call_global("b", &[]).unwrap().as_f64(), Some(22.0));
     // Re-calling a() after b() must still invoke module A's helper (10 + 1 = 11, not 20 + 1 = 21!).
-    assert_eq!(vm.call_value(fn_a, Value::UNDEFINED, &[]).unwrap().as_f64(), Some(11.0));
+    assert_eq!(vm.call_global("a", &[]).unwrap().as_f64(), Some(11.0));
 
     // 2. Restore snapshot of A, then load B
     let mut vm2 = Vm::from_snapshot(&snap_a, DEFAULT_MAX_HEAP_BYTES).unwrap();
     vm2.run_module(mod_b).unwrap();
-    let fn_a2 = vm2.get_global("a");
-    let fn_b2 = vm2.get_global("b");
-    assert_eq!(vm2.call_value(fn_a2, Value::UNDEFINED, &[]).unwrap().as_f64(), Some(11.0));
-    assert_eq!(vm2.call_value(fn_b2, Value::UNDEFINED, &[]).unwrap().as_f64(), Some(22.0));
+    assert_eq!(vm2.call_global("a", &[]).unwrap().as_f64(), Some(11.0));
+    assert_eq!(vm2.call_global("b", &[]).unwrap().as_f64(), Some(22.0));
 
     // 3. Save multi-module snapshot containing both A and B, restore in a third VM
     let snap_ab = save_snapshot(&mut vm2).unwrap();
     let mut vm3 = Vm::from_snapshot(&snap_ab, DEFAULT_MAX_HEAP_BYTES).unwrap();
-    let fn_a3 = vm3.get_global("a");
-    let fn_b3 = vm3.get_global("b");
-    assert_eq!(vm3.call_value(fn_a3, Value::UNDEFINED, &[]).unwrap().as_f64(), Some(11.0));
-    assert_eq!(vm3.call_value(fn_b3, Value::UNDEFINED, &[]).unwrap().as_f64(), Some(22.0));
+    assert_eq!(vm3.call_global("a", &[]).unwrap().as_f64(), Some(11.0));
+    assert_eq!(vm3.call_global("b", &[]).unwrap().as_f64(), Some(22.0));
 }
