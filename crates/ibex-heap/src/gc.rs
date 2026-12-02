@@ -290,16 +290,38 @@ impl Heap {
     }
 
     /// Allocate `size` bytes with automatic minor/major GC and hard byte-cap enforcement.
+    ///
+    /// Small cells (`<= nursery_size / 4`) bump-allocate in the fast young nursery.
+    /// Large GC-traced arrays (`SmallValueArray` / `DoubleArray` > nursery_size / 4) allocate
+    /// directly in old gen while staying strictly inside the unified `max_heap_bytes` cap.
     pub fn alloc_gc(
         &mut self,
         size: usize,
         roots: &mut dyn RootVisitor,
     ) -> Result<HeapPtr32, OutOfMemory> {
         let aligned = align8(size);
-        if aligned > LARGE_PAYLOAD_THRESHOLD {
-            // In-cage objects must stay <= 16 KiB; larger buffers use external payloads.
+        let nursery_size = (self.nursery_end - self.nursery_start) as usize;
+        if aligned > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
+
+        // Large in-cage GC cells (e.g. 8K–100K element arrays) allocate directly in old gen.
+        if aligned > nursery_size / 4 {
+            if !self.gc_stress
+                && self.charged_bytes().saturating_add(aligned) <= self.max_heap_bytes
+                && let Some(p) = self.alloc_old_raw(aligned)
+            {
+                return Ok(p);
+            }
+            self.collect_major(roots)?;
+            if self.charged_bytes().saturating_add(aligned) <= self.max_heap_bytes
+                && let Some(p) = self.alloc_old_raw(aligned)
+            {
+                return Ok(p);
+            }
+            return Err(OutOfMemory);
+        }
+
         if !self.gc_stress
             && let Some(p) = self.try_alloc_nursery(aligned)
         {
