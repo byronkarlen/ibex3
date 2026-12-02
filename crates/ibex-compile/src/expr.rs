@@ -11,20 +11,84 @@ use crate::{
 };
 
 impl<'a> Lower<'_, '_, 'a> {
+    // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — stable leaf inlining
+    fn inline_call(
+        &mut self,
+        callee: &Expression<'a>,
+        arguments: &[Argument<'a>],
+        dst: u8,
+    ) -> Result<bool> {
+        let Expression::Identifier(id) = callee else {
+            return Ok(false);
+        };
+        let Some(&function) = self
+            .analysis
+            .symbol(id)
+            .and_then(|s| self.analysis.facts.inline.get(&s))
+        else {
+            return Ok(false);
+        };
+        let unit = self.analysis.functions[function as usize];
+        let params = unit.params().unwrap();
+        if self.next_reg as usize + arguments.len().max(params.items.len()) + 24 > 256 {
+            return Ok(false);
+        }
+        let mark = self.mark();
+        let mut values = Vec::new();
+        // All arguments, including unused extras, must run before the inlined body.
+        for argument in arguments {
+            values.push(self.expr(argument.to_expression())?);
+        }
+        let saved_numbers = self.numbers.clone();
+        let mut saved_bindings = Vec::new();
+        for (index, param) in params.items.iter().enumerate() {
+            let BindingPattern::BindingIdentifier(id) = &param.pattern else {
+                unreachable!()
+            };
+            let symbol = id.symbol_id.get().unwrap();
+            let value = if let Some(&reg) = values.get(index) {
+                if opt::is_number(
+                    arguments[index].to_expression(),
+                    self.analysis,
+                    &saved_numbers,
+                ) {
+                    self.numbers.insert(symbol);
+                }
+                reg
+            } else {
+                let reg = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[reg]);
+                reg
+            };
+            saved_bindings.push((symbol, self.bindings.insert(symbol, value)));
+        }
+        self.expr_into(self.analysis.facts.returns[function as usize].unwrap(), dst)?;
+        for (symbol, previous) in saved_bindings.into_iter().rev() {
+            if let Some(reg) = previous {
+                self.bindings.insert(symbol, reg);
+            } else {
+                self.bindings.remove(&symbol);
+            }
+        }
+        self.numbers = saved_numbers;
+        self.release(mark);
+        Ok(true)
+    }
+
     pub fn discard_expression(&mut self, expression: &Expression<'a>) -> Result<()> {
         match expression.without_parentheses() {
             Expression::AssignmentExpression(e)
                 if e.operator.to_binary_operator().is_some()
                     && let AssignmentTarget::AssignmentTargetIdentifier(id) = &e.left
                     && let Some(symbol) = self.analysis.symbol(id)
-                    && !self.analysis.captured.contains(&symbol)
+                    && !self.analysis.is_cell(symbol)
                     && let Some(&local) = self.locals.get(&symbol) =>
             {
                 let old = self.alloc()?;
                 self.mov(old, local);
                 let right = self.expr(&e.right)?;
-                let numeric = self.analysis.numeric.contains(&symbol)
-                    && opt::is_number(&e.right, self.analysis, &self.analysis.numeric);
+                let numeric = self.numbers.contains(&symbol)
+                    && opt::is_number(&e.right, self.analysis, &self.numbers);
                 self.binary_regs(
                     e.operator.to_binary_operator().unwrap().as_str(),
                     local,
@@ -36,7 +100,8 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::UpdateExpression(e)
                 if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &e.argument
                     && let Some(symbol) = self.analysis.symbol(id)
-                    && self.analysis.numeric.contains(&symbol)
+                    && self.numbers.contains(&symbol)
+                    && !self.analysis.is_cell(symbol)
                     && let Some(&local) = self.locals.get(&symbol) =>
             {
                 let delta: i8 = if e.operator.as_str() == "++" { 1 } else { -1 };
@@ -101,8 +166,7 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::ConditionalExpression(e) => {
                 let otherwise = self.ir.label();
                 let end = self.ir.label();
-                let condition = self.expr(&e.test)?;
-                self.ir.branch(Opcode::JFalse, &[condition], otherwise);
+                self.branch_condition(&e.test, otherwise, false)?;
                 self.release(mark);
                 self.expr_into(&e.consequent, dst)?;
                 self.ir.jump(end);
@@ -190,8 +254,8 @@ impl<'a> Lower<'_, '_, 'a> {
         right: &Expression<'a>,
         dst: u8,
     ) -> Result<()> {
-        let numeric = opt::is_number(left, self.analysis, &self.analysis.numeric)
-            && opt::is_number(right, self.analysis, &self.analysis.numeric);
+        let numeric = opt::is_number(left, self.analysis, &self.numbers)
+            && opt::is_number(right, self.analysis, &self.numbers);
         let a = if self.is_temp(dst) {
             self.expr_into(left, dst)?;
             dst
@@ -348,8 +412,8 @@ impl<'a> Lower<'_, '_, 'a> {
             self.ir.bind(end);
         } else {
             let right = self.expr(&expression.right)?;
-            let numeric = matches!(&place, Place::Binding(Some(symbol), _) if self.analysis.numeric.contains(symbol))
-                && opt::is_number(&expression.right, self.analysis, &self.analysis.numeric);
+            let numeric = matches!(&place, Place::Binding(Some(symbol), _) if self.numbers.contains(symbol))
+                && opt::is_number(&expression.right, self.analysis, &self.numbers);
             let operator = expression.operator.to_binary_operator().unwrap();
             self.binary_regs(operator.as_str(), dst, old, right, numeric)?;
             self.store_place(&place, dst)?;
@@ -367,7 +431,8 @@ impl<'a> Lower<'_, '_, 'a> {
         } else {
             -1
         };
-        let numeric = matches!(&place, Place::Binding(Some(symbol), _) if self.analysis.numeric.contains(symbol));
+        let numeric =
+            matches!(&place, Place::Binding(Some(symbol), _) if self.numbers.contains(symbol));
         if numeric {
             self.emit(Opcode::AddI8N, &[value, old, delta as u8]);
         } else {
@@ -395,8 +460,11 @@ impl<'a> Lower<'_, '_, 'a> {
                 "spread arguments require a dynamic call-window ABI",
             ));
         }
-        let base = self.alloc_n(arguments.len() + 2)?;
         let callee = callee.without_parentheses();
+        if !construct && !optional && self.inline_call(callee, arguments, dst)? {
+            return Ok(());
+        }
+        let base = self.alloc_n(arguments.len() + 2)?;
         if !construct {
             match callee {
                 Expression::StaticMemberExpression(e) => {

@@ -10,7 +10,7 @@ use crate::{CompileError, Result};
 pub(crate) struct Label(usize);
 
 #[derive(Clone)]
-enum Instruction {
+pub(crate) enum Instruction {
     Bytes(Vec<u8>),
     Branch {
         op: Opcode,
@@ -23,7 +23,7 @@ enum Instruction {
 
 #[derive(Default)]
 pub(crate) struct Ir {
-    instructions: Vec<Instruction>,
+    pub(crate) instructions: Vec<Instruction>,
     labels: usize,
     handlers: Vec<(Label, Label, Label, u8)>,
 }
@@ -86,8 +86,17 @@ impl Ir {
         (positions, labels)
     }
 
-    pub fn finish(mut self, temp_start: u16) -> Result<(Vec<u8>, Vec<ExceptionHandler>)> {
+    pub fn finish(
+        mut self,
+        temp_start: u16,
+        max_regs: &mut u16,
+    ) -> Result<(Vec<u8>, Vec<ExceptionHandler>)> {
+        crate::opt::property_cse(&mut self, max_regs);
         self.forward_moves(temp_start);
+        if self.handlers.is_empty() {
+            crate::opt::peephole(&mut self, temp_start);
+        }
+        self.remove_fallthrough_jumps();
         loop {
             let (positions, labels) = self.positions();
             let mut changed = false;
@@ -179,6 +188,12 @@ impl Ir {
             return;
         }
         let live = self.liveness();
+        let mut labels = vec![0; self.labels];
+        for (index, instruction) in self.instructions.iter().enumerate() {
+            if let Instruction::Label(Label(label)) = instruction {
+                labels[*label] = index;
+            }
+        }
         for i in 0..self.instructions.len() {
             let (dst, src) = match &self.instructions[i] {
                 Instruction::Bytes(b)
@@ -239,9 +254,20 @@ impl Ir {
                         }
                     }
                     Instruction::Bytes(_) => {}
-                    Instruction::Branch { regs, .. } => {
-                        if regs.contains(&dst) || live_at.contains(dst) {
+                    Instruction::Branch {
+                        op,
+                        regs,
+                        target: Label(target),
+                        ..
+                    } => {
+                        let writes_dst = *op == Opcode::IncAndJLessN && regs[0] == dst;
+                        let live_after = live[labels[*target]].contains(dst)
+                            || (*op != Opcode::Jmp
+                                && live.get(j + 1).is_some_and(|l| l.contains(dst)));
+                        if live_after || writes_dst || (regs.contains(&dst) && crossed_edge) {
                             unsafe_move = true;
+                        } else if regs.contains(&dst) {
+                            uses.push(j);
                         }
                         break;
                     }
@@ -264,13 +290,43 @@ impl Ir {
                             b[position] = src;
                         }
                     }
+                } else if let Instruction::Branch { regs, .. } = &mut self.instructions[j] {
+                    for reg in regs {
+                        if *reg == dst {
+                            *reg = src;
+                        }
+                    }
                 }
             }
             self.instructions[i] = Instruction::Bytes(Vec::new());
         }
     }
 
-    fn liveness(&self) -> Vec<Registers> {
+    fn remove_fallthrough_jumps(&mut self) {
+        for i in 0..self.instructions.len() {
+            let Instruction::Branch {
+                op: Opcode::Jmp,
+                target,
+                ..
+            } = self.instructions[i]
+            else {
+                continue;
+            };
+            for next in &self.instructions[i + 1..] {
+                match next {
+                    Instruction::Bytes(b) if b.is_empty() => {}
+                    Instruction::Label(label) if *label == target => {
+                        self.instructions[i] = Instruction::Bytes(Vec::new());
+                        break;
+                    }
+                    Instruction::Label(_) => {}
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn liveness(&self) -> Vec<Registers> {
         let mut labels = vec![0; self.labels];
         for (index, instruction) in self.instructions.iter().enumerate() {
             if let Instruction::Label(Label(label)) = instruction {
@@ -346,7 +402,7 @@ impl Ir {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct Registers([u64; 4]);
+pub(crate) struct Registers([u64; 4]);
 
 impl Registers {
     fn insert(&mut self, register: u8) {
@@ -355,7 +411,7 @@ impl Registers {
     fn remove(&mut self, register: u8) {
         self.0[register as usize / 64] &= !(1 << (register % 64));
     }
-    fn contains(self, register: u8) -> bool {
+    pub(crate) fn contains(self, register: u8) -> bool {
         self.0[register as usize / 64] & (1 << (register % 64)) != 0
     }
     fn union(&mut self, other: Self) {
@@ -366,7 +422,7 @@ impl Registers {
 }
 
 /// Byte positions of reads and the optional write. Immediates are never registers.
-fn operands(b: &[u8]) -> (&'static [usize], Option<usize>) {
+pub(crate) fn operands(b: &[u8]) -> (&'static [usize], Option<usize>) {
     use Opcode::*;
     match Opcode::from_u8(b[0]).unwrap() {
         RetUndef => (&[], None),

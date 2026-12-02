@@ -1,6 +1,6 @@
 //! Frame layout, binding access, and common instruction construction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ibex_bc::{FuncBuild, LiteralConst, ModuleBuilder, Opcode};
 use oxc_ast::ast::*;
@@ -53,6 +53,8 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub id: u16,
     pub ir: Ir,
     pub locals: HashMap<SymbolId, u8>,
+    pub bindings: HashMap<SymbolId, u8>,
+    pub numbers: HashSet<SymbolId>,
     upvalue_regs: HashMap<SymbolId, u8>,
     pub this_upvalue: Option<u8>,
     pub next_reg: u16,
@@ -88,6 +90,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             id,
             ir: Ir::default(),
             locals: HashMap::new(),
+            bindings: HashMap::new(),
+            numbers: analysis.numeric.clone(),
             upvalue_regs: HashMap::new(),
             this_upvalue: None,
             next_reg: num_params as u16,
@@ -103,7 +107,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             for (index, param) in params.items.iter().enumerate() {
                 if let BindingPattern::BindingIdentifier(binding) = &param.pattern
                     && let Some(symbol) = binding.symbol_id.get()
-                    && !analysis.captured.contains(&symbol)
+                    && !analysis.is_cell(symbol)
                 {
                     result.locals.insert(symbol, index as u8);
                 }
@@ -116,7 +120,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         }
         let captures = &analysis.upvalues[id as usize];
-        let count = captures.len() + usize::from(unit.is_arrow());
+        let count = captures.len() + usize::from(analysis.facts.arrow_this[id as usize]);
         if count > 255 {
             return Err(CompileError::new("more than 255 closure upvalues"));
         }
@@ -125,7 +129,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             result.upvalue_regs.insert(symbol, reg);
             result.emit(Opcode::GetUpval, &[reg, index as u8]);
         }
-        if unit.is_arrow() {
+        if analysis.facts.arrow_this[id as usize] {
             let reg = result.alloc()?;
             result.emit(Opcode::GetUpval, &[reg, captures.len() as u8]);
             result.this_upvalue = Some(reg);
@@ -143,7 +147,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .filter_map(|s| self.locals.get(&s).map(|&r| (s, r)))
             .collect::<Vec<_>>();
         for (symbol, reg) in locals {
-            if self.analysis.captured.contains(&symbol) {
+            if self.analysis.is_cell(symbol) {
                 let undefined = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[undefined]);
                 self.emit(Opcode::NewCell, &[reg, undefined]);
@@ -188,14 +192,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             Unit::EmptyConstructor(_) => {}
         }
         self.emit(Opcode::RetUndef, &[]);
-        let (code, handlers) = self.ir.finish(self.local_top)?;
+        let (code, handlers) = self.ir.finish(self.local_top, &mut self.max_regs)?;
         Ok(FuncBuild {
             name_str: self.module.intern_string(unit.name()),
             num_regs: self.max_regs.max(1),
             num_params: self.num_params,
             num_ics: self.num_ics,
             num_upvalues: (self.analysis.upvalues[self.id as usize].len()
-                + usize::from(unit.is_arrow())) as u16,
+                + usize::from(self.analysis.facts.arrow_this[self.id as usize]))
+                as u16,
             flags: 0,
             code,
             handlers,
@@ -317,11 +322,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub fn load_binding(&mut self, dst: u8, symbol: Option<SymbolId>, name: &str) -> Result<()> {
+        if let Some(reg) = symbol.and_then(|s| self.bindings.get(&s).copied()) {
+            self.mov(dst, reg);
+            return Ok(());
+        }
         if let Some(symbol) = symbol
             && self.analysis.owners.contains_key(&symbol)
         {
             let reg = self.cell(symbol)?;
-            if self.analysis.captured.contains(&symbol) {
+            if self.analysis.is_cell(symbol) {
                 self.emit(Opcode::LoadCell, &[dst, reg]);
             } else {
                 self.mov(dst, reg);
@@ -341,7 +350,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             && self.analysis.owners.contains_key(&symbol)
         {
             let reg = self.cell(symbol)?;
-            if self.analysis.captured.contains(&symbol) {
+            if self.analysis.is_cell(symbol) {
                 self.emit(Opcode::StoreCell, &[reg, value]);
             } else {
                 self.mov(reg, value);
@@ -383,7 +392,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .collect::<Vec<_>>();
         symbols.sort_by_key(|s| self.analysis.scoping.symbol_span(*s).start);
         for symbol in symbols {
-            if self.analysis.captured.contains(&symbol)
+            if self.analysis.is_cell(symbol)
                 && self.locals.contains_key(&symbol)
                 && !self
                     .analysis
@@ -467,7 +476,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.release(mark);
         }
         let captures = self.analysis.upvalues[id as usize].clone();
-        let count = captures.len() + usize::from(unit.is_arrow());
+        let count = captures.len() + usize::from(self.analysis.facts.arrow_this[id as usize]);
         let [a, b] = id.to_le_bytes();
         self.emit(Opcode::NewClosure, &[dst, a, b, count as u8]);
         for (index, symbol) in captures.iter().enumerate() {
@@ -476,7 +485,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 &[dst, index as u8, self.cell(*symbol)?],
             );
         }
-        if unit.is_arrow() {
+        if self.analysis.facts.arrow_this[id as usize] {
             let mark = self.mark();
             let this = self.alloc()?;
             self.load_this(this);

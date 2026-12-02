@@ -13,3 +13,6 @@ oxc_parser = "0.161"
 oxc_semantic = "0.161"
 oxc_span = "0.161"
 oxc_transformer = "0.161"
+
+[dev-dependencies]
+ibex-vm = { path = "../ibex-vm" }
