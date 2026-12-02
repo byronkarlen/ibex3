@@ -27,13 +27,12 @@ fn main() {
                 .unwrap_or(false)
         });
 
-    if has_clang {
-        if env::var("CC").is_err() {
-            build.compiler("clang");
-        }
-        if target_arch == "x86_64" || target_arch == "aarch64" {
-            build.define("IBEX_USE_MUSTTAIL", "1");
-        }
+    if has_clang && env::var("CC").is_err() {
+        build.compiler("clang");
+    }
+    if target_arch == "x86_64" || target_arch == "aarch64" {
+        // Computed goto keeps vm/ip/regs/cage/ics/budget in registers with ZERO per-op prologue/epilogue!
+        build.define("IBEX_USE_CGOTO", "1");
     }
 
     build.compile("ibex_dispatch");

@@ -58,7 +58,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     vm.roots.intrinsics.float64_array_proto = alloc_object_with_proto(vm, op, 4)?;
 
     let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.global_obj = alloc_object_with_proto(vm, op, 32)?;
+    vm.roots.intrinsics.global_obj = alloc_object_with_proto(vm, op, 64)?;
 
     // Object.prototype & Object
     def_method(vm, vm.roots.intrinsics.object_proto, "hasOwnProperty", BuiltinId::ObjectProtoHasOwn)?;

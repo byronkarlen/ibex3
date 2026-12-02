@@ -8,7 +8,9 @@
 
 import Std.Tactic.BVDecide
 import IbexFormal.Verifier
+import IbexFormal.Gc
 import IbexFormal.CapSec
+import IbexFormal.ShapePic
 
 namespace IbexFormal
 

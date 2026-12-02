@@ -37,9 +37,7 @@ fn set_throw(vm: &mut Vm, exc: Value) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_off: u32) {
     let vm = unsafe { vm_from_state(state) };
-    // Remember container in old gen -> nursery write barrier.
-    vm.heap
-        .write_barrier_ptr(HeapPtr32::new(container_off), HeapPtr32::new(vm.heap.nursery_start));
+    vm.heap.remember_container(HeapPtr32::new(container_off));
 }
 
 #[unsafe(no_mangle)]

@@ -10,6 +10,7 @@ pub const FLAG_TWO_BYTE: u32 = 1 << 10;
 pub const FLAG_EXTERNAL: u32 = 1 << 11;
 pub const FLAG_HOST_ARENA: u32 = 1 << 12;
 pub const FLAG_COW: u32 = 1 << 13;
+pub const FLAG_REMEMBERED: u32 = 1 << 14;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

@@ -10,15 +10,15 @@
 use crate::cage::Cage;
 use crate::cell::{
     ArrayBufferCell, ArrayCell, CellHeader, CellKind, ClosureCell, FLAG_EXTERNAL, FLAG_FORWARDED,
-    FLAG_HOST_ARENA, FLAG_MARKED, FLAG_TWO_BYTE, NativeFnCell, ObjectCell, SmallValueArrayCell,
-    StringExternalCell, StringInlineCell, TypedArrayCell, UpvalCell, align8, cell_byte_size,
-    string_inline_size,
+    FLAG_HOST_ARENA, FLAG_MARKED, FLAG_REMEMBERED, FLAG_TWO_BYTE, NativeFnCell, ObjectCell,
+    SmallValueArrayCell, StringExternalCell, StringInlineCell, TypedArrayCell, UpvalCell, align8,
+    cell_byte_size, string_inline_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
 pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 pub const TEMPLATE_END: u32 = 64 * 1024;
-pub const DEFAULT_NURSERY_BYTES: u32 = 1024 * 1024; // 1 MiB fast bump nursery
+pub const DEFAULT_NURSERY_BYTES: u32 = 2 * 1024 * 1024; // 2 MiB fast bump nursery
 pub const LARGE_PAYLOAD_THRESHOLD: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -186,7 +186,7 @@ impl Heap {
         self.aux_bytes = self.aux_bytes.saturating_sub(delta);
     }
 
-    /// Generational write barrier: record old-gen container if storing a nursery pointer.
+    /// Generational write barrier: record old-gen container once per minor GC cycle.
     #[inline(always)]
     pub fn write_barrier_sv(&mut self, container: HeapPtr32, val: SmallValue) {
         if !self.is_nursery(container)
@@ -194,14 +194,25 @@ impl Heap {
             && let Some(p) = val.as_ptr()
             && self.is_nursery(p)
         {
-            self.remembered.push(container.0);
+            self.remember_container(container);
         }
     }
 
     #[inline(always)]
     pub fn write_barrier_ptr(&mut self, container: HeapPtr32, target: HeapPtr32) {
         if !self.is_nursery(container) && !target.is_null() && self.is_nursery(target) {
-            self.remembered.push(container.0);
+            self.remember_container(container);
+        }
+    }
+
+    #[inline(always)]
+    pub fn remember_container(&mut self, container: HeapPtr32) {
+        unsafe {
+            let hdr = self.cage.base_ptr().add(container.0 as usize) as *mut CellHeader;
+            if ((*hdr).meta & FLAG_REMEMBERED) == 0 {
+                (*hdr).meta |= FLAG_REMEMBERED;
+                self.remembered.push(container.0);
+            }
         }
     }
 
@@ -380,8 +391,12 @@ impl Heap {
         // 2. Evacuate nursery pointers referenced by remembered old-gen containers.
         let remembered = core::mem::take(&mut self.remembered);
         for old_off in remembered {
+            unsafe {
+                let hdr = self.cage.base_ptr().add(old_off as usize) as *mut CellHeader;
+                (*hdr).meta &= !FLAG_REMEMBERED;
+            }
             if oom {
-                break;
+                continue;
             }
             let mut evac = MinorEvac {
                 heap: self,
@@ -431,6 +446,13 @@ impl Heap {
         self.old_in_b = !self.old_in_b;
         self.old_ptr = to_start;
         self.old_limit = to_start + self.old_space_size;
+        // Clear FLAG_REMEMBERED on any remaining remembered entries before wiping the list.
+        for &old_off in &self.remembered {
+            unsafe {
+                let hdr = self.cage.base_ptr().add(old_off as usize) as *mut CellHeader;
+                (*hdr).meta &= !FLAG_REMEMBERED;
+            }
+        }
         self.remembered.clear();
         for ext in &mut self.externals {
             ext.marked = false;

@@ -61,6 +61,7 @@
 #define CELL_NATIVE_FN      10u
 #define CELL_ARRAY_BUFFER   11u
 #define CELL_TYPED_ARRAY    12u
+#define FLAG_REMEMBERED     (1u << 14)
 
 /* PIC kinds (exact lockstep with crates/ibex-vm/src/abi.rs) */
 #define PIC_EMPTY           0u
@@ -290,13 +291,17 @@ static inline uint32_t pack_sv(VmState *vm, uint8_t **cage_io, uint64_t v) {
     return SV_UNDEFINED;
 }
 
-static inline void check_write_barrier(VmState *vm, uint32_t container_off, uint32_t sv) {
+static inline void check_write_barrier(VmState *vm, uint8_t *cage, uint32_t container_off, uint32_t sv) {
     uint32_t tag = sv & STAG_MASK;
     if (__builtin_expect((container_off - vm->nursery_start) >= vm->nursery_size, 0)) {
         if (tag <= STAG_BOXED_DOUBLE || tag == STAG_CELL) {
             uint32_t target = sv & ~7u;
             if (target != 0 && (target - vm->nursery_start) < vm->nursery_size) {
-                ibex_slow_write_barrier(vm, container_off);
+                uint32_t meta;
+                memcpy(&meta, cage + container_off, 4);
+                if (__builtin_expect((meta & FLAG_REMEMBERED) == 0u, 0)) {
+                    ibex_slow_write_barrier(vm, container_off);
+                }
             }
         }
     }

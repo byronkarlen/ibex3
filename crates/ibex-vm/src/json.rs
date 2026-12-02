@@ -1,20 +1,28 @@
 //! Fast ASCII-first `JSON.parse` and `JSON.stringify` built directly on `ibex-vm` heap objects.
 //!
+//! - `JSON.parse`: 64-entry open-addressed key-slice -> `atom` cache + direct inline-slot
+//!   object construction with zero per-key `String` allocations.
+//! - `JSON.stringify`: per-call `shape_id -> pre-escaped key bytes + slot` cache eliminating
+//!   per-object `own_keys_in_order` allocations and redundant key escaping!
+//!
 //! @ref LLP 0001#3-core-vm-architecture — fast JSON parser & serializer
 
 use crate::object::{
-    alloc_array, alloc_object_with_proto, array_get, array_len, array_push, put_own_prop_unchecked,
-    read_own_slot,
+    alloc_array, alloc_object_with_proto, array_get, array_len, array_push, object_inline_slots_mut,
+    put_own_prop_unchecked, read_own_slot,
 };
-use crate::string::{heap_string_to_rust, js_f64_to_string, string_parts};
+use crate::shape::{PROP_DEFAULT, PROP_ENUMERABLE};
+use crate::string::{fnv1a_bytes, heap_string_to_rust, js_f64_to_string, string_parts};
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell};
 use ibex_value::{HeapPtr32, Value};
+use std::collections::HashMap;
 
 pub fn json_parse(vm: &mut Vm, input: &str) -> Result<Value, Value> {
     let mut p = Parser {
         bytes: input.as_bytes(),
         pos: 0,
+        key_cache: [(0, 0, 0); 64],
     };
     let val = p.parse_value(vm)?;
     p.skip_ws();
@@ -31,6 +39,8 @@ pub fn json_parse(vm: &mut Vm, input: &str) -> Result<Value, Value> {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    /// Open-addressed cache mapping `(start, len)` of a previously seen JSON key slice -> `atom_id`.
+    key_cache: [(usize, usize, u32); 64],
 }
 
 impl<'a> Parser<'a> {
@@ -101,6 +111,8 @@ impl<'a> Parser<'a> {
             vm.pop_roots(saved);
             return Ok(res);
         }
+        let mut cur_shape = vm.shapes.root_shape_id();
+        let mut fast_inline = true;
         loop {
             self.skip_ws();
             if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'"' {
@@ -121,10 +133,36 @@ impl<'a> Parser<'a> {
                     return Err(e);
                 }
             };
-            let cur_obj = vm.root_at(saved).as_ptr().unwrap();
-            if put_own_prop_unchecked(vm, cur_obj, atom, val).is_err() {
-                vm.pop_roots(saved);
-                return Err(vm.make_range_error("out of memory"));
+            if fast_inline
+                && vm.shapes.lookup(cur_shape, atom).is_none()
+                && let Some((next_shape, slot)) = vm.shapes.transition_add(cur_shape, atom, PROP_DEFAULT)
+                && slot < 8
+            {
+                let vroot = vm.push_root(val);
+                let sv = match vm.pack_small_value(val) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        vm.pop_roots(saved);
+                        return Err(vm.make_range_error("out of memory"));
+                    }
+                };
+                vm.pop_roots(vroot);
+                let cur_obj = vm.root_at(saved).as_ptr().unwrap();
+                unsafe {
+                    let raw = vm.heap.ptr_to_raw(cur_obj);
+                    (*(raw as *mut ObjectCell)).header.extra = next_shape;
+                    let slots = object_inline_slots_mut(vm.heap.cage_base(), cur_obj);
+                    slots[slot as usize] = sv;
+                }
+                vm.heap.write_barrier_sv(cur_obj, sv);
+                cur_shape = next_shape;
+            } else {
+                fast_inline = false;
+                let cur_obj = vm.root_at(saved).as_ptr().unwrap();
+                if put_own_prop_unchecked(vm, cur_obj, atom, val).is_err() {
+                    vm.pop_roots(saved);
+                    return Err(vm.make_range_error("out of memory"));
+                }
             }
             self.skip_ws();
             if self.pos < self.bytes.len() && self.bytes[self.pos] == b',' {
@@ -185,7 +223,8 @@ impl<'a> Parser<'a> {
         Ok(res)
     }
 
-    /// Fast path: scan unescaped ASCII string directly without intermediate Rust `String` allocation!
+    /// Fast path: open-addressed key-slice cache avoids HashMap lookups on repeated JSON keys!
+    #[inline]
     fn parse_key_atom(&mut self, vm: &mut Vm) -> Result<u32, Value> {
         self.pos += 1; // opening '"'
         let start = self.pos;
@@ -193,9 +232,17 @@ impl<'a> Parser<'a> {
             let b = self.bytes[self.pos];
             if b == b'"' {
                 let slice = &self.bytes[start..self.pos];
+                let len = slice.len();
                 self.pos += 1;
+                let slot = (fnv1a_bytes(slice) as usize) & 63;
+                let (cs, cl, catom) = self.key_cache[slot];
+                if cl == len && cl > 0 && &self.bytes[cs..cs + cl] == slice {
+                    return Ok(catom);
+                }
                 let s = core::str::from_utf8(slice).unwrap_or("");
-                return Ok(vm.roots.atoms.intern(s));
+                let atom = vm.roots.atoms.intern(s);
+                self.key_cache[slot] = (start, len, atom);
+                return Ok(atom);
             }
             if b == b'\\' || b < 0x20 {
                 self.pos = start - 1;
@@ -286,7 +333,6 @@ impl<'a> Parser<'a> {
             } else if b < 0x80 {
                 out.push(b as char);
             } else {
-                // Multi-byte UTF-8 sequence
                 let rest = &self.bytes[self.pos - 1..];
                 let s = core::str::from_utf8(rest)
                     .map_err(|_| self.syntax_err(vm, "JSON.parse: bad UTF-8"))?;
@@ -298,6 +344,7 @@ impl<'a> Parser<'a> {
         Err(self.syntax_err(vm, "JSON.parse: unterminated string"))
     }
 
+    #[inline]
     fn parse_number(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         let start = self.pos;
         let mut is_int = true;
@@ -357,9 +404,12 @@ impl<'a> Parser<'a> {
     }
 }
 
+type ShapeKeyCache = HashMap<u32, Vec<(Vec<u8>, u16)>>;
+
 pub fn json_stringify(vm: &mut Vm, val: Value) -> Result<Value, Value> {
-    let mut buf = Vec::with_capacity(256);
-    if !stringify_val(vm, val, &mut buf, 0)? {
+    let mut buf = Vec::with_capacity(512);
+    let mut cache: ShapeKeyCache = HashMap::new();
+    if !stringify_val(vm, val, &mut buf, &mut cache, 0)? {
         return Ok(Value::UNDEFINED);
     }
     let ptr = if crate::string::is_all_ascii(&buf) {
@@ -372,7 +422,13 @@ pub fn json_stringify(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     Ok(Value::from_string(ptr))
 }
 
-fn stringify_val(vm: &mut Vm, val: Value, out: &mut Vec<u8>, depth: usize) -> Result<bool, Value> {
+fn stringify_val(
+    vm: &mut Vm,
+    val: Value,
+    out: &mut Vec<u8>,
+    cache: &mut ShapeKeyCache,
+    depth: usize,
+) -> Result<bool, Value> {
     if depth > 256 {
         return Err(vm.make_type_error("JSON.stringify: circular or deeply nested structure"));
     }
@@ -423,7 +479,7 @@ fn stringify_val(vm: &mut Vm, val: Value, out: &mut Vec<u8>, depth: usize) -> Re
                         out.push(b',');
                     }
                     let elem = array_get(vm, ptr, i);
-                    if !stringify_val(vm, elem, out, depth + 1)? {
+                    if !stringify_val(vm, elem, out, cache, depth + 1)? {
                         out.extend_from_slice(b"null");
                     }
                 }
@@ -433,13 +489,27 @@ fn stringify_val(vm: &mut Vm, val: Value, out: &mut Vec<u8>, depth: usize) -> Re
             Some(CellKind::Object) => {
                 out.push(b'{');
                 let shape_id = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
-                let keys = vm.shapes.own_keys_in_order(shape_id);
-                let mut first = true;
-                for (atom, desc) in keys {
-                    if (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0 {
-                        continue;
+                if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(shape_id) {
+                    let keys = vm.shapes.own_keys_in_order(shape_id);
+                    let mut entry = Vec::with_capacity(keys.len());
+                    for (atom, desc) in keys {
+                        if (desc.attrs & PROP_ENUMERABLE) == 0 {
+                            continue;
+                        }
+                        let mut prefix = Vec::with_capacity(16);
+                        write_escaped_ascii(&mut prefix, vm.roots.atoms.get_str(atom).as_bytes());
+                        prefix.push(b':');
+                        entry.push((prefix, desc.slot));
                     }
-                    let v = read_own_slot(vm, ptr, desc.slot);
+                    e.insert(entry);
+                }
+                // Safety/borrow: read slot count & iterate by index via raw slice or small cloned header?
+                // Zero-clone: temporarily remove? No, just index `cache[&shape_id]` using `let len`!
+                let n = cache[&shape_id].len();
+                let mut first = true;
+                for idx in 0..n {
+                    let slot = cache[&shape_id][idx].1;
+                    let v = read_own_slot(vm, ptr, slot);
                     if v.is_undefined() || v.is_symbol() {
                         continue;
                     }
@@ -453,10 +523,8 @@ fn stringify_val(vm: &mut Vm, val: Value, out: &mut Vec<u8>, depth: usize) -> Re
                         out.push(b',');
                     }
                     first = false;
-                    let key_bytes = vm.roots.atoms.get_str(atom).as_bytes().to_vec();
-                    write_escaped_ascii(out, &key_bytes);
-                    out.push(b':');
-                    stringify_val(vm, v, out, depth + 1)?;
+                    out.extend_from_slice(&cache[&shape_id][idx].0);
+                    stringify_val(vm, v, out, cache, depth + 1)?;
                 }
                 out.push(b'}');
                 return Ok(true);
@@ -476,25 +544,24 @@ fn write_escaped_ascii(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'"');
     let mut start = 0;
     for (i, &b) in bytes.iter().enumerate() {
-        let esc: Option<&[u8]> = match b {
-            b'"' => Some(b"\\\""),
-            b'\\' => Some(b"\\\\"),
-            b'\n' => Some(b"\\n"),
-            b'\r' => Some(b"\\r"),
-            b'\t' => Some(b"\\t"),
-            0x08 => Some(b"\\b"),
-            0x0c => Some(b"\\f"),
-            0..=0x1f => None,
-            _ => continue,
-        };
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
         if i > start {
             out.extend_from_slice(&bytes[start..i]);
         }
-        if let Some(e) = esc {
-            out.extend_from_slice(e);
-        } else {
-            let hex = format!("\\u{:04x}", b);
-            out.extend_from_slice(hex.as_bytes());
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            _ => {
+                let hex = format!("\\u{:04x}", b);
+                out.extend_from_slice(hex.as_bytes());
+            }
         }
         start = i + 1;
     }

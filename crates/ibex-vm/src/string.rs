@@ -102,7 +102,7 @@ pub unsafe fn heap_strings_equal(cage_base: *const u8, a: HeapPtr32, b: HeapPtr3
     }
     let (ra, tb_a, len_a, ha) = unsafe { string_parts(cage_base, a) };
     let (rb, tb_b, len_b, hb) = unsafe { string_parts(cage_base, b) };
-    if len_a != len_b || ha != hb {
+    if len_a != len_b || (ha != 0 && hb != 0 && ha != hb) {
         return false;
     }
     if tb_a == tb_b {
