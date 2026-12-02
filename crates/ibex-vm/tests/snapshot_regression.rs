@@ -498,7 +498,7 @@ fn snapshot_refuses_live_host_roots_and_succeeds_after_unpin() {
     assert!(matches!(err2, ibex_vm::VmError::Verify(_)));
 
     // After unpinning / cancelling, save_snapshot succeeds cleanly!
-    vm.resolve_host_promise(hp, Value::from_f64(1.0)).unwrap();
+    vm.resolve_host_promise(&hp, Value::from_f64(1.0)).unwrap();
     vm.drain_microtasks().unwrap();
     let snap = vm.save_snapshot().unwrap();
     assert!(Vm::from_snapshot(&snap, DEFAULT_MAX_HEAP_BYTES).is_ok());

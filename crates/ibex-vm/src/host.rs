@@ -178,75 +178,92 @@ impl Vm {
         Ok((val, HostPromise { root }))
     }
 
-    /// Fulfill/adopt `val` into a host-owned [`HostPromise`], automatically unpinning it.
+    /// Returns `true` if a JS module or frame is currently active or fuel-paused.
+    #[inline]
+    pub(crate) fn is_module_paused_or_active(&self) -> bool {
+        self.state.pad0 == TURN_PAUSED_MODULE
+            || !self.state.paused_regs.is_null()
+            || self.roots.active_frames > 0
+    }
+
+    /// Fulfill/adopt `val` into a host-owned [`HostPromise`], unpinning its root only on success.
     ///
-    /// Refuses settlement if the VM is mid-paused inside a JS module frame (`TURN_PAUSED_MODULE`).
+    /// Refuses settlement if a JS frame is active or fuel-paused without unpinning so the caller
+    /// may retry after resuming. Returns `Err` if `hp` was already settled or cancelled.
     /// Delegates directly to `promise::resolve_promise` to preserve thenable adoption, one-shot
     /// semantics, and self-resolution cycle checks.
-    pub fn resolve_host_promise(&mut self, hp: HostPromise, val: Value) -> Result<(), VmError> {
-        if self.state.pad0 == TURN_PAUSED_MODULE {
-            self.unpin_host_root(hp.root);
+    pub fn resolve_host_promise(&mut self, hp: &HostPromise, val: Value) -> Result<(), VmError> {
+        if self.is_module_paused_or_active() {
             return Err(VmError::Internal(
-                "cannot settle HostPromise while JS module frame is fuel-paused".into(),
+                "cannot settle HostPromise while JS module frame is active or fuel-paused".into(),
             ));
         }
         let Some(p_val) = self.read_host_root(&hp.root) else {
-            return Ok(());
+            return Err(VmError::Internal(
+                "host promise already settled or cancelled".into(),
+            ));
         };
         let mut scope = self.root_scope();
         let h_p = scope.root(p_val);
         let h_val = scope.root(val);
-        scope.vm().unpin_host_root(hp.root);
         let p_ptr = scope.get_ptr(h_p);
         let val_live = scope.get(h_val);
-        resolve_promise(scope.vm(), p_ptr, val_live).map_err(|_| VmError::OutOfMemory)
+        resolve_promise(scope.vm(), p_ptr, val_live).map_err(|_| VmError::OutOfMemory)?;
+        scope.vm().unpin_host_root_slot(hp.root.index as usize);
+        Ok(())
     }
 
-    /// Reject a host-owned [`HostPromise`] with `err`, automatically unpinning it.
+    /// Reject a host-owned [`HostPromise`] with `err`, unpinning its root only on success.
     ///
-    /// Refuses settlement if the VM is mid-paused inside a JS module frame (`TURN_PAUSED_MODULE`).
-    pub fn reject_host_promise(&mut self, hp: HostPromise, err: Value) -> Result<(), VmError> {
-        if self.state.pad0 == TURN_PAUSED_MODULE {
-            self.unpin_host_root(hp.root);
+    /// Refuses settlement if a JS frame is active or fuel-paused without unpinning so the caller
+    /// may retry after resuming. Returns `Err` if `hp` was already settled or cancelled.
+    pub fn reject_host_promise(&mut self, hp: &HostPromise, err: Value) -> Result<(), VmError> {
+        if self.is_module_paused_or_active() {
             return Err(VmError::Internal(
-                "cannot settle HostPromise while JS module frame is fuel-paused".into(),
+                "cannot settle HostPromise while JS module frame is active or fuel-paused".into(),
             ));
         }
         let Some(p_val) = self.read_host_root(&hp.root) else {
-            return Ok(());
+            return Err(VmError::Internal(
+                "host promise already settled or cancelled".into(),
+            ));
         };
         let mut scope = self.root_scope();
         let h_p = scope.root(p_val);
         let h_err = scope.root(err);
-        scope.vm().unpin_host_root(hp.root);
         let p_ptr = scope.get_ptr(h_p);
         let err_live = scope.get(h_err);
         settle_promise(scope.vm(), p_ptr, PROMISE_REJECTED, err_live)
-            .map_err(|_| VmError::OutOfMemory)
+            .map_err(|_| VmError::OutOfMemory)?;
+        scope.vm().unpin_host_root_slot(hp.root.index as usize);
+        Ok(())
     }
 
     /// Drain queued microtasks on an idle (or drain-paused) VM with resumable deterministic fuel.
     ///
     /// Reuses `fuel.rs`'s `begin_drain_phase` / `continue_drain_phase` state machine so host-settled
-    /// `HostPromise` reactions step cleanly across `RunOutcome::OutOfFuel` boundaries.
+    /// `HostPromise` reactions step cleanly across `RunOutcome::OutOfFuel` boundaries. If the VM
+    /// started with an unlimited (`u64::MAX`) fuel budget, unlimited budget is restored once the
+    /// stepped drain completes (or aborts).
     pub fn drain_microtasks_stepped_with_fuel(&mut self, fuel: u64) -> Result<RunOutcome, VmError> {
         match self.state.pad0 {
-            TURN_PAUSED_MODULE => Err(VmError::Internal(
-                "cannot drain microtasks while JS module frame is fuel-paused".into(),
-            )),
             TURN_PAUSED_DRAIN_QUEUE | TURN_PAUSED_DRAIN_FRAME => self.resume_with_fuel(fuel),
-            TURN_IDLE => {
-                self.reset_overdraw_turn_state();
+            TURN_IDLE if !self.is_module_paused_or_active() => {
+                self.clear_overdraw_state();
                 if fuel == u64::MAX {
                     self.set_fuel_budget(u64::MAX);
                 } else if self.state.fuel_remaining_u64 == u64::MAX {
                     self.set_fuel_budget(fuel);
+                    self.restore_unlimited_after_drain = true;
                 } else {
                     let next = self.state.fuel_remaining_u64.saturating_add(fuel);
                     self.set_fuel_budget(next);
                 }
                 self.begin_drain_phase(Value::UNDEFINED)
             }
+            TURN_PAUSED_MODULE | TURN_IDLE => Err(VmError::Internal(
+                "cannot drain microtasks while JS module frame is active or fuel-paused".into(),
+            )),
             _ => Err(VmError::Internal("invalid VM turn phase".into())),
         }
     }

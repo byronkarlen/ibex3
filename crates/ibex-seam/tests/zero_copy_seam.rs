@@ -880,7 +880,7 @@ fn exact3_host_promise_row_writer_idle_drain_cancel_detach_and_snapshot() {
         }
     })
     .unwrap();
-    vm.resolve_host_promise(hp, rows_val).unwrap();
+    vm.resolve_host_promise(&hp, rows_val).unwrap();
     assert_eq!(vm.live_host_root_count(), 0);
 
     // 5. End seam turn (copy-on-promotes HostArena strings) and drain microtasks with stepped fuel!
@@ -894,6 +894,8 @@ fn exact3_host_promise_row_writer_idle_drain_cancel_detach_and_snapshot() {
         out = vm.drain_microtasks_stepped_with_fuel(4).unwrap();
     }
     assert!(matches!(out, RunOutcome::Completed(_)));
+    // Unlimited budget must be restored automatically after stepped drain completes!
+    assert_eq!(vm.fuel_remaining(), u64::MAX);
     let summary = vm.get_global("summary");
     assert_eq!(vm.format_value(summary), "SanFrancisco:PaloAlto:35:66");
 
@@ -908,12 +910,12 @@ fn exact3_host_promise_row_writer_idle_drain_cancel_detach_and_snapshot() {
         &CompileOptions::default(),
     )
     .unwrap();
-    vm.set_fuel_budget(u64::MAX);
     vm.run_module(watch_p2).unwrap();
 
     let reason = Value::from_string(vm.alloc_str("client-abort").unwrap());
     assert_eq!(vm.cancel_turn(2, reason).unwrap(), 2);
     assert!(vm.read_host_root(&extra_root).is_none());
+    assert!(vm.resolve_host_promise(&hp2, Value::from_f64(1.0)).is_err());
     vm.drain_microtasks().unwrap();
     let cr = vm.get_global("cancelledReason");
     assert_eq!(vm.format_value(cr), "client-abort");

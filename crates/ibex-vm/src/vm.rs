@@ -453,6 +453,7 @@ pub struct Vm {
     pub(crate) nested_rust_depth: u32,
     pub(crate) overdraw_slice_active: bool,
     pub(crate) overdraw_exceeded: bool,
+    pub(crate) restore_unlimited_after_drain: bool,
     pub(crate) null_proto_root_shape: u32,
 }
 
@@ -583,6 +584,7 @@ impl Vm {
             nested_rust_depth: 0,
             overdraw_slice_active: false,
             overdraw_exceeded: false,
+            restore_unlimited_after_drain: false,
             null_proto_root_shape: 0,
         })
     }

@@ -175,7 +175,10 @@ fn exec_compiled_on_str(
     } else {
         steps_used as u64
     };
-    if vm.charge_runtime_fuel(charge).is_err() {
+    if vm.charge_runtime_fuel(charge).is_err() || host_exhausted {
+        if host_exhausted && vm.nested_rust_depth > 0 {
+            vm.overdraw_exceeded = true;
+        }
         vm.mark_budget_exceeded();
         return Err(vm.make_range_error("execution budget exceeded"));
     }
@@ -219,7 +222,10 @@ fn exec_all_flat_on_str(
     } else {
         steps_used as u64
     };
-    if vm.charge_runtime_fuel(charge).is_err() {
+    if vm.charge_runtime_fuel(charge).is_err() || host_exhausted {
+        if host_exhausted && vm.nested_rust_depth > 0 {
+            vm.overdraw_exceeded = true;
+        }
         vm.mark_budget_exceeded();
         return Err(vm.make_range_error("execution budget exceeded"));
     }

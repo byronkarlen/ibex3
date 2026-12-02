@@ -331,8 +331,10 @@ fn host_root_generation_checks_and_host_promise_lifecycle_with_gc_and_idle_drain
     assert_eq!(vm.live_host_root_count(), 1);
 
     // Resolve HostPromise -> automatically unpins HostRoot and enqueues microtasks!
-    vm.resolve_host_promise(hp, Value::from_f64(100.0)).unwrap();
+    vm.resolve_host_promise(&hp, Value::from_f64(100.0)).unwrap();
     assert_eq!(vm.live_host_root_count(), 0);
+    // Second settlement on the same token MUST return Err (already settled)!
+    assert!(vm.resolve_host_promise(&hp, Value::from_f64(200.0)).is_err());
 
     // Drain microtasks with tiny fuel slices (5 units per step) -> pauses and resumes cleanly!
     let mut out = vm.drain_microtasks_stepped_with_fuel(5).unwrap();
@@ -345,25 +347,46 @@ fn host_root_generation_checks_and_host_promise_lifecycle_with_gc_and_idle_drain
     }
     assert!(matches!(out, RunOutcome::Completed(_)));
     assert!(pauses >= 2);
+    // VM started with unlimited fuel (u64::MAX) -> restored after stepped drain completes!
+    assert_eq!(vm.fuel_remaining(), u64::MAX);
     assert_eq!(vm.get_global("chainResult").as_f64(), Some(130.0));
 }
 
 #[test]
 fn host_promise_refuses_settlement_while_paused_and_preserves_thenable_and_cycle_checks() {
-    // 1. Refuse settlement while TURN_PAUSED_MODULE!
+    // 1. Refuse settlement while TURN_PAUSED_MODULE without unpinning, so retry after resume succeeds!
     let mut vm = Vm::new(VmConfig {
         fuel_budget: 2,
         ..VmConfig::default()
     })
     .unwrap();
-    let (_p_val, hp) = vm.create_host_promise(1).unwrap();
-    let ibc = compile_js("let s = 0; for (let i = 0; i < 50; i++) s += i; globalThis.sum = s;");
+    let (p_val, hp) = vm.create_host_promise(1).unwrap();
+    vm.set_global("deferred", p_val).unwrap();
+    let ibc = compile_js(
+        r#"
+        globalThis.deferredVal = 0;
+        deferred.then((v) => { globalThis.deferredVal = v; });
+        let s = 0;
+        for (let i = 0; i < 50; i++) s += i;
+        globalThis.sum = s;
+        "#,
+    );
     assert!(matches!(vm.run_module_stepped(ibc).unwrap(), RunOutcome::OutOfFuel));
     assert!(
-        vm.resolve_host_promise(hp, Value::from_f64(1.0)).is_err(),
+        vm.resolve_host_promise(&hp, Value::from_f64(77.0)).is_err(),
         "must refuse HostPromise settlement while JS module is fuel-paused"
     );
-    assert_eq!(vm.live_host_root_count(), 0);
+    assert!(
+        vm.reject_host_promise(&hp, Value::from_f64(77.0)).is_err(),
+        "must refuse HostPromise rejection while JS module is fuel-paused"
+    );
+    assert!(
+        vm.drain_microtasks_stepped_with_fuel(10).is_err(),
+        "must refuse idle microtask drain while JS module is fuel-paused"
+    );
+    // Token MUST remain pinned after refusal!
+    assert_eq!(vm.live_host_root_count(), 1);
+
     // Resume module to completion cleanly.
     let mut out = vm.resume_with_fuel(100).unwrap();
     while matches!(out, RunOutcome::OutOfFuel) {
@@ -372,7 +395,34 @@ fn host_promise_refuses_settlement_while_paused_and_preserves_thenable_and_cycle
     assert!(matches!(out, RunOutcome::Completed(_)));
     assert_eq!(vm.get_global("sum").as_f64(), Some(1225.0));
 
-    // 2. Self-resolution cycle detection & thenable adoption via resolve_host_promise!
+    // Retry settlement now that the VM is idle -> MUST SUCCEED and unpin!
+    vm.resolve_host_promise(&hp, Value::from_f64(77.0)).unwrap();
+    assert_eq!(vm.live_host_root_count(), 0);
+    vm.set_fuel_budget(u64::MAX);
+    vm.drain_microtasks().unwrap();
+    assert_eq!(vm.get_global("deferredVal").as_f64(), Some(77.0));
+
+    // 2. Refuse settlement while active_frames > 0 (inside synchronous HostCap callback)!
+    let (_p_active, hp_active) = vm.create_host_promise(11).unwrap();
+    let hp_holder = std::sync::Arc::new(std::sync::Mutex::new(Some(hp_active)));
+    let hp_holder_c = hp_holder.clone();
+    vm.host_cap_handler = Some(Box::new(move |vm, _cap, _args| {
+        let guard = hp_holder_c.lock().unwrap();
+        let hp_ref = guard.as_ref().unwrap();
+        let res = vm.resolve_host_promise(hp_ref, Value::from_f64(1.0));
+        Ok(Value::from_bool(res.is_err()))
+    }));
+    let try_settle = make_host_cap_fn(&mut vm, "trySettle", HostCap(5)).unwrap();
+    vm.set_global("trySettle", try_settle).unwrap();
+    let ibc_active = compile_js("globalThis.refusedInCap = trySettle();");
+    vm.run_module(ibc_active).unwrap();
+    assert_eq!(vm.get_global("refusedInCap"), Value::TRUE);
+    assert_eq!(vm.live_host_root_count(), 1, "refused settlement inside active frame must preserve pin");
+    let hp_active = hp_holder.lock().unwrap().take().unwrap();
+    vm.resolve_host_promise(&hp_active, Value::from_f64(1.0)).unwrap();
+    assert_eq!(vm.live_host_root_count(), 0);
+
+    // 3. Self-resolution cycle detection & thenable adoption via resolve_host_promise!
     let (p_self, hp_self) = vm.create_host_promise(2).unwrap();
     vm.set_global("pSelf", p_self).unwrap();
     let ibc_watch = compile_js(
@@ -383,12 +433,12 @@ fn host_promise_refuses_settlement_while_paused_and_preserves_thenable_and_cycle
     );
     vm.run_module(ibc_watch).unwrap();
     let p_self_live = vm.get_global("pSelf");
-    vm.resolve_host_promise(hp_self, p_self_live).unwrap();
+    vm.resolve_host_promise(&hp_self, p_self_live).unwrap();
     vm.drain_microtasks().unwrap();
     let err_name = vm.get_global("selfErr");
     assert_eq!(vm.format_value(err_name), "TypeError");
 
-    // 3. Thenable adoption via resolve_host_promise!
+    // 4. Thenable adoption via resolve_host_promise!
     let (p_then, hp_then) = vm.create_host_promise(3).unwrap();
     vm.set_global("pThen", p_then).unwrap();
     let ibc_then = compile_js(
@@ -400,7 +450,7 @@ fn host_promise_refuses_settlement_while_paused_and_preserves_thenable_and_cycle
     );
     vm.run_module(ibc_then).unwrap();
     let thenable = vm.get_global("myThenable");
-    vm.resolve_host_promise(hp_then, thenable).unwrap();
+    vm.resolve_host_promise(&hp_then, thenable).unwrap();
     vm.drain_microtasks().unwrap();
     assert_eq!(vm.get_global("adopted").as_f64(), Some(777.0));
 }
@@ -441,8 +491,14 @@ fn cancel_turn_rejects_pending_promises_and_unpins_roots_without_affecting_other
     assert_eq!(vm.format_value(p1_err), "turn-cancelled");
     assert_eq!(vm.get_global("p2Val").as_f64(), Some(0.0));
 
+    // Turn 100's cancelled HostPromise must reject late settlement with Err!
+    assert!(
+        vm.resolve_host_promise(&hp1, Value::from_f64(999.0)).is_err(),
+        "resolving a cancelled HostPromise must return Err"
+    );
+
     // Turn 200's HostPromise still resolves cleanly!
-    vm.resolve_host_promise(hp2, Value::from_f64(55.0)).unwrap();
+    vm.resolve_host_promise(&hp2, Value::from_f64(55.0)).unwrap();
     vm.drain_microtasks().unwrap();
     assert_eq!(vm.get_global("p2Val").as_f64(), Some(55.0));
     assert_eq!(vm.live_host_root_count(), 0);
@@ -517,4 +573,159 @@ fn tier2_major_gc_reclaims_discarded_callbacks_under_gc_stress() {
     );
     assert_eq!(vm.roots.promise_settled.len(), 0);
     assert_eq!(vm.roots.combinator_remaining.len(), 0);
+}
+
+#[test]
+fn nested_fuel_overdraw_debt_is_repaid_on_resume_with_fuel() {
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 5,
+        nested_overdraw_cap: 1_024,
+        ..VmConfig::default()
+    })
+    .unwrap();
+
+    let ibc = compile_js(
+        r#"
+        globalThis.after = 0;
+        const arr = [1, 2, 3].map((x) => {
+            let s = 0;
+            for (let i = 0; i < 15; i++) s += x;
+            return s;
+        });
+        for (let j = 0; j < 5; j++) globalThis.after += 1;
+        globalThis.sum = arr[0] + arr[1] + arr[2];
+        "#,
+    );
+
+    let out = vm.run_module_stepped(ibc).unwrap();
+    assert!(matches!(out, RunOutcome::OutOfFuel));
+    let debt = vm.nested_overdraw_used;
+    assert!(debt >= 30, "expected substantial overdraw debt, got {debt}");
+    let after_at_pause = vm.get_global("after").as_f64().unwrap();
+    let spent_at_pause = vm.fuel_spent();
+    assert!(after_at_pause < 5.0);
+
+    // Granting 1 fuel unit must repay 1 unit of debt without executing any JS!
+    assert!(matches!(vm.resume_with_fuel(1).unwrap(), RunOutcome::OutOfFuel));
+    assert_eq!(vm.nested_overdraw_used, debt - 1);
+    assert_eq!(vm.get_global("after").as_f64(), Some(after_at_pause));
+    assert_eq!(vm.fuel_spent(), spent_at_pause);
+
+    // Paying off the exact remaining debt leaves debt == 0 and still executes zero JS!
+    assert!(matches!(
+        vm.resume_with_fuel(debt - 1).unwrap(),
+        RunOutcome::OutOfFuel
+    ));
+    assert_eq!(vm.nested_overdraw_used, 0);
+    assert_eq!(vm.get_global("after").as_f64(), Some(after_at_pause));
+    assert_eq!(vm.fuel_spent(), spent_at_pause);
+
+    // Now granting fresh fuel runs the remaining loop to completion!
+    let done = vm.resume_with_fuel(20).unwrap();
+    assert!(matches!(done, RunOutcome::Completed(_)));
+    assert_eq!(vm.get_global("after").as_f64(), Some(5.0));
+    assert_eq!(vm.get_global("sum").as_f64(), Some(90.0));
+}
+
+#[test]
+fn regexp_inside_nested_overdraw_respects_overdraw_and_never_throws_catchable_range_error() {
+    // 1. Small regex inside Array.map that exceeds regular fuel (2) but fits in overdraw cap (1000)
+    //    must succeed cleanly via overdraw and pause at outer boundary (never spurious RangeError!).
+    let mut vm1 = Vm::new(VmConfig {
+        fuel_budget: 2,
+        nested_overdraw_cap: 1_000,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let ibc_ok = compile_js(
+        r#"
+        const out = ["alpha", "beta"].map((s) => /[a-z]+/.exec(s)[0]);
+        let tail = 0;
+        for (let i = 0; i < 4; i++) tail += 1;
+        globalThis.res = out.join(",") + ":" + tail;
+        "#,
+    );
+    let mut out = vm1.run_module_stepped(ibc_ok).unwrap();
+    assert!(matches!(out, RunOutcome::OutOfFuel));
+    while matches!(out, RunOutcome::OutOfFuel) {
+        out = vm1.resume_with_fuel(100).unwrap();
+    }
+    assert!(matches!(out, RunOutcome::Completed(_)));
+    let res = vm1.get_global("res");
+    assert_eq!(vm1.format_value(res), "alpha,beta:4");
+
+    // 2. Backtracking regex inside Array.map exceeding nested_overdraw_cap must abort with
+    //    uncatchable VmError::BudgetExceeded (NEVER caught by guest try/catch as RangeError!).
+    let mut vm2 = Vm::new(VmConfig {
+        fuel_budget: 10,
+        nested_overdraw_cap: 50,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let ibc_fail = compile_js(
+        r#"
+        globalThis.caught = "none";
+        [1].map(() => {
+            try {
+                /(a+)+b/.exec("aaaaaaaaaaaaaaaaaaaaaaaa!");
+                return 1;
+            } catch (e) {
+                globalThis.caught = e.name;
+                return 2;
+            }
+        });
+        "#,
+    );
+    let err = vm2.run_module_stepped(ibc_fail).unwrap_err();
+    assert!(
+        matches!(err, VmError::BudgetExceeded),
+        "expected uncatchable BudgetExceeded, got {err:?}"
+    );
+    let caught = vm2.get_global("caught");
+    assert_eq!(vm2.format_value(caught), "none");
+}
+
+#[test]
+fn first_pass_drain_error_frees_roots_and_terminal_budget_clears_microtasks() {
+    // 1. First-pass uncaught microtask throw must NOT leak the 2 drain handle roots!
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let handles_before = vm.roots.handles.len();
+    let ibc_throw = compile_js(r#"queueMicrotask(() => { throw new Error("boom"); });"#);
+    let err = vm.run_module_stepped(ibc_throw).unwrap_err();
+    assert!(matches!(err, VmError::Thrown(_)));
+    assert_eq!(
+        vm.roots.handles.len(),
+        handles_before,
+        "first-pass drain error must pop drain handle slots"
+    );
+
+    // 2. Terminal BudgetExceeded inside a microtask must clear remaining microtasks so script B
+    //    does not execute stranded tail jobs from aborted script A!
+    let mut vm2 = Vm::new(VmConfig {
+        fuel_budget: 20,
+        nested_overdraw_cap: 128,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let handles_before2 = vm2.roots.handles.len();
+    let script_a = compile_js(
+        r#"
+        queueMicrotask(() => { [1].map(() => { while (true) {} }); });
+        queueMicrotask(() => { globalThis.leakedFromA = 999; });
+        "#,
+    );
+    let err2 = vm2.run_module_stepped(script_a).unwrap_err();
+    assert!(matches!(err2, VmError::BudgetExceeded));
+    assert!(
+        vm2.roots.microtasks.is_empty(),
+        "terminal BudgetExceeded must clear stranded microtasks"
+    );
+    assert_eq!(vm2.roots.handles.len(), handles_before2);
+
+    // Unrelated script B runs cleanly without seeing script A's stranded microtask!
+    vm2.set_fuel_budget(u64::MAX);
+    let script_b = compile_js("globalThis.scriptB = 42;");
+    vm2.run_module(script_b).unwrap();
+    assert_eq!(vm2.get_global("scriptB").as_f64(), Some(42.0));
+    assert_eq!(vm2.get_global("leakedFromA"), Value::UNDEFINED);
 }

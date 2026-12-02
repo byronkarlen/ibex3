@@ -355,11 +355,14 @@ pub fn perform_promise_then(
 
 /// Drain the realm's FIFO microtask queue while cooperatively consuming VM fuel.
 pub fn drain_microtasks(vm: &mut Vm) -> Result<(), VmError> {
-    match drain_microtasks_stepped(vm, false)? {
-        DrainStepOutcome::Done => Ok(()),
-        DrainStepOutcome::PausedQueue | DrainStepOutcome::PausedFrame(_) => {
+    match drain_microtasks_stepped(vm, false) {
+        Ok(DrainStepOutcome::Done) => Ok(()),
+        Ok(DrainStepOutcome::PausedQueue | DrainStepOutcome::PausedFrame(_))
+        | Err(VmError::BudgetExceeded) => {
+            vm.roots.microtasks.clear();
             Err(VmError::BudgetExceeded)
         }
+        Err(e) => Err(e),
     }
 }
 
