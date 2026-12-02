@@ -1117,15 +1117,19 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) {
                 }
             } else {
                 let sva = &mut *(st_raw as *mut SmallValueArrayCell);
+                let cap = sva.header.extra;
                 if sva.len > new_len {
                     let elems = core::slice::from_raw_parts_mut(
                         st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
-                        sva.header.extra as usize,
+                        cap as usize,
                     );
                     for s in &mut elems[new_len as usize..sva.len as usize] {
                         *s = SmallValue::EMPTY;
                     }
                     sva.len = new_len;
+                } else if new_len > sva.len {
+                    // Expose pre-filled SmallValue::EMPTY slots up to cap so GC scans writes!
+                    sva.len = new_len.min(cap);
                 }
             }
         }
@@ -1138,7 +1142,13 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) {
 
 pub fn alloc_array_buffer(vm: &mut Vm, byte_len: usize) -> Result<HeapPtr32, OutOfMemory> {
     let data = vec![0u8; byte_len].into_boxed_slice();
-    let (ext_id, data_ptr) = vm.heap.alloc_external(data)?;
+    vm.sync_heap_from_state();
+    let prev_gcs = vm.heap.minor_gcs + vm.heap.major_gcs;
+    let (ext_id, data_ptr) = vm.heap.alloc_external_gc(data, &mut vm.roots)?;
+    if vm.heap.minor_gcs + vm.heap.major_gcs != prev_gcs {
+        vm.shapes.bump_proto_epoch();
+    }
+    vm.sync_state_from_heap();
     let ptr = vm.alloc_gc(core::mem::size_of::<ArrayBufferCell>())?;
     unsafe {
         let ab = vm.heap.ptr_to_raw(ptr) as *mut ArrayBufferCell;

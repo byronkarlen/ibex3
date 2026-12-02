@@ -278,17 +278,27 @@ static const OpHandler g_dispatch[256];
                 uint32_t st_off; memcpy(&st_off, obj + 12, 4); \
                 uint16_t ek = (uint16_t)(meta >> 16); \
                 if (ek == 0u && vv < FIRST_TAG_BITS) { \
-                    double dv = u64_to_f64(vv); \
-                    memcpy(cage + st_off + 16 + (size_t)idx * 8u, &dv, 8); \
-                    NEXT_AT(ip + 4); \
+                    uint32_t da_len; memcpy(&da_len, cage + st_off + 8, 4); \
+                    if (idx < da_len) { \
+                        double dv = u64_to_f64(vv); \
+                        memcpy(cage + st_off + 16 + (size_t)idx * 8u, &dv, 8); \
+                        NEXT_AT(ip + 4); \
+                    } \
                 } else if (ek != 0u) { \
-                    uint32_t sv = pack_sv(vm, &cage, vv); \
-                    if (__builtin_expect(vm->status != DISPATCH_OK, 0)) return vm->status; \
-                    uint8_t *obj2 = cage + (uint32_t)regs[obj_r]; \
-                    memcpy(&st_off, obj2 + 12, 4); \
-                    memcpy(cage + st_off + 16 + (size_t)idx * 4u, &sv, 4); \
-                    check_write_barrier(vm, st_off, sv); \
-                    NEXT_AT(ip + 4); \
+                    uint32_t sv_cap, sv_len; \
+                    memcpy(&sv_cap, cage + st_off + 4, 4); \
+                    memcpy(&sv_len, cage + st_off + 8, 4); \
+                    if (idx < sv_cap) { \
+                        uint32_t sv = pack_sv(vm, &cage, vv); \
+                        if (__builtin_expect(vm->status != DISPATCH_OK, 0)) return vm->status; \
+                        uint8_t *obj2 = cage + (uint32_t)regs[obj_r]; \
+                        memcpy(&st_off, obj2 + 12, 4); \
+                        uint8_t *sva = cage + st_off; \
+                        memcpy(sva + 16 + (size_t)idx * 4u, &sv, 4); \
+                        if (idx >= sv_len) { uint32_t nl = idx + 1u; memcpy(sva + 8, &nl, 4); } \
+                        check_write_barrier(vm, st_off, sv); \
+                        NEXT_AT(ip + 4); \
+                    } \
                 } \
             } \
         } \
