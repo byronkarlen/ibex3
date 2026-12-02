@@ -296,7 +296,7 @@ pub fn intern_host_string(vm: &mut Vm, s: &str) -> Result<Value, SeamError> {
 ///   have been evacuated or collected is undefined behavior.
 #[inline]
 pub unsafe fn intern_borrowed_ascii(vm: &mut Vm, bytes: &[u8]) -> Result<Value, SeamError> {
-    if is_all_ascii(bytes) {
+    if is_ascii_simd(bytes) {
         let len = bytes.len();
         if len > u32::MAX as usize {
             return Err(SeamError::OutOfMemory);
@@ -497,7 +497,7 @@ impl<'a> RowWriter<'a> {
             "RowWriter slot {slot} out of bounds (inline_cap = {})",
             self.inline_cap
         );
-        let sptr = if is_all_ascii(s.as_bytes()) {
+        let sptr = if is_ascii_simd(s.as_bytes()) {
             self.vm.alloc_ascii_fast(s.as_bytes())?
         } else {
             self.vm.alloc_str(s)?
