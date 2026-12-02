@@ -329,6 +329,7 @@ impl Heap {
             .map(|e| &*e.data)
     }
 
+    #[inline]
     pub fn begin_host_arena(&mut self) -> &mut HostArena {
         self.host_arena.get_or_insert_with(HostArena::new)
     }

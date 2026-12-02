@@ -1,13 +1,21 @@
 //! Zero-copy Contract / Rust data-sharing seam (`ibex-seam`):
 //! - Pre-built Contract `Shape`s (`ShapeId` + slot indices registered once per realm)
-//! - `HostArena` zero-copy ASCII nursery strings with automatic copy-on-promotion
+//! - `HostArena` zero-copy ASCII nursery strings and zero-copy borrowed Contract strings
+//!   (`intern_borrowed_ascii`) with automatic copy-on-promotion
+//! - Streaming pre-shaped `RowWriter` / `push_record_with` / `push_rows_array_with`
+//! - Compile-time borrow-checked zero-copy JS -> Rust views (`views` module)
 //! - Eager pre-shaped flat record rows & lazy `RowCursor`
-//! - Fast slot-indexed JS -> Rust readout with fallback to property lookup
 //!
 //! @ref LLP 0001#4-contract-and-rust-data-sharing-seam — Contract data-sharing seam
 
+pub mod views;
+pub use views::{
+    ArrayView, ArrayViewIter, RecordArrayIter, RecordView, as_ascii_str, as_bytes, as_f64_slice,
+    as_latin1_bytes, as_str_cow, as_utf16_bytes,
+};
+
 use ibex_heap::{
-    CellHeader, CellKind, ElementsKind, FLAG_HOST_ARENA, ObjectCell, OutOfMemory,
+    BoxedDoubleCell, CellHeader, CellKind, ElementsKind, FLAG_HOST_ARENA, ObjectCell, OutOfMemory,
     StringExternalCell, object_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
@@ -99,7 +107,7 @@ pub fn register_record_shape(vm: &mut Vm, fields: &[(String, ContractShape)]) ->
     }
 }
 
-#[inline]
+#[inline(always)]
 fn alloc_nursery_fast(vm: &mut Vm, size: usize) -> Result<HeapPtr32, SeamError> {
     if !vm.heap.gc_stress {
         let sz = ibex_heap::align8(size) as u32;
@@ -267,6 +275,363 @@ pub fn intern_host_string(vm: &mut Vm, s: &str) -> Result<Value, SeamError> {
         let ptr = vm.alloc_str(s)?;
         Ok(Value::from_string(ptr))
     }
+}
+
+/// Wrap a caller-owned byte slice into a JS string without copying into `HostArena`.
+///
+/// For pure ASCII (`is_all_ascii(bytes)`), allocates ONLY a `StringExternalCell` in the nursery
+/// tagged with `FLAG_HOST_ARENA` pointing directly at `bytes.as_ptr()` (zero `HostArena::push_slice`
+/// memcpy!). For non-ASCII UTF-8 bytes, falls back safely to `vm.alloc_str(...)`.
+///
+/// Because the cell is tagged with `FLAG_HOST_ARENA`, any string that *survives* the next minor
+/// or major GC (including [`end_seam_turn`] / `vm.heap.end_host_arena`) is automatically
+/// copy-on-promoted into old-gen GC storage (`StringInlineCell` for `<= 16 KiB` or an owned
+/// external payload for `> 16 KiB`), after which `bytes` may be safely dropped.
+///
+/// # Safety
+/// - The caller MUST guarantee that `bytes` remains valid, pinned at the same memory address,
+///   and immutable until the next minor/major GC completes or [`end_seam_turn`] (which calls
+///   `vm.heap.end_host_arena`) returns.
+/// - Dropping or mutating `bytes` before all nursery `FLAG_HOST_ARENA` cells pointing into it
+///   have been evacuated or collected is undefined behavior.
+#[inline]
+pub unsafe fn intern_borrowed_ascii(vm: &mut Vm, bytes: &[u8]) -> Result<Value, SeamError> {
+    if is_all_ascii(bytes) {
+        let len = bytes.len();
+        if len > u32::MAX as usize {
+            return Err(SeamError::OutOfMemory);
+        }
+        // Ensure `end_seam_turn` / `vm.heap.end_host_arena` knows there may be `FLAG_HOST_ARENA`
+        // nursery cells to copy-on-promote, without performing any heap allocation.
+        let _ = vm.heap.begin_host_arena();
+        let cell_ptr = alloc_nursery_fast(vm, core::mem::size_of::<StringExternalCell>())?;
+        unsafe {
+            let cell = vm.heap.ptr_to_raw(cell_ptr) as *mut StringExternalCell;
+            (*cell).header = CellHeader::new(
+                CellKind::StringExternal,
+                FLAG_HOST_ARENA,
+                0,
+                len as u32,
+            );
+            (*cell).hash = 0;
+            (*cell).ext_id = 0;
+            (*cell).data_ptr = bytes.as_ptr();
+            (*cell).byte_len = len as u32;
+            (*cell).pad = 0;
+        }
+        Ok(Value::from_string(cell_ptr))
+    } else {
+        let ptr = match core::str::from_utf8(bytes) {
+            Ok(s) => vm.alloc_str(s)?,
+            Err(_) => {
+                let lossy = String::from_utf8_lossy(bytes);
+                vm.alloc_str(&lossy)?
+            }
+        };
+        Ok(Value::from_string(ptr))
+    }
+}
+
+/// Streaming zero-intermediate-allocation writer for a single pre-shaped JS record object.
+///
+/// Allocates ONE nursery `ObjectCell` with `reg.shape_id`, initializes all inline slots to
+/// `SmallValue::UNDEFINED`, roots the object in `vm.roots.handles`, and lets the caller stamp
+/// fields directly by slot index with zero `ContractValue` enum trees and zero `Vec`/`String`
+/// allocations.
+///
+/// Sound under `IBEX_GC_STRESS=1`: every allocating setter reloads the live `HeapPtr32` from
+/// the GC root handle and invokes generational write barriers, and `Drop` pops the root handle
+/// cleanly even on early error return.
+pub struct RowWriter<'a> {
+    vm: &'a mut Vm,
+    root_idx: usize,
+    obj_ptr: HeapPtr32,
+    inline_cap: u16,
+    owns_root: bool,
+    finished: bool,
+}
+
+impl<'a> RowWriter<'a> {
+    /// Allocate one pre-shaped `ObjectCell` with `reg.shape_id` and root it for streaming writes.
+    #[inline]
+    pub fn new(vm: &'a mut Vm, reg: &RegisteredRecordShape) -> Result<Self, SeamError> {
+        let obj_ptr = Self::alloc_and_init_object(vm, reg)?;
+        let root_idx = vm.push_root(Value::from_object(obj_ptr));
+        Ok(Self {
+            vm,
+            root_idx,
+            obj_ptr,
+            inline_cap: reg.inline_cap,
+            owns_root: true,
+            finished: false,
+        })
+    }
+
+    #[inline(always)]
+    fn new_with_root_slot(
+        vm: &'a mut Vm,
+        reg: &RegisteredRecordShape,
+        root_idx: usize,
+    ) -> Result<Self, SeamError> {
+        let obj_ptr = Self::alloc_and_init_object(vm, reg)?;
+        vm.set_root(root_idx, Value::from_object(obj_ptr));
+        Ok(Self {
+            vm,
+            root_idx,
+            obj_ptr,
+            inline_cap: reg.inline_cap,
+            owns_root: false,
+            finished: false,
+        })
+    }
+
+    #[inline(always)]
+    fn alloc_and_init_object(
+        vm: &mut Vm,
+        reg: &RegisteredRecordShape,
+    ) -> Result<HeapPtr32, SeamError> {
+        let obj_ptr = alloc_nursery_fast(vm, object_size(reg.inline_cap))?;
+        let proto = vm.roots.intrinsics.object_proto;
+        unsafe {
+            let raw = vm.heap.ptr_to_raw(obj_ptr);
+            let obj = raw as *mut ObjectCell;
+            (*obj).header = CellHeader::new(CellKind::Object, 0, reg.inline_cap, reg.shape_id);
+            (*obj).overflow = HeapPtr32::NULL;
+            (*obj).proto = proto;
+            let slots = core::slice::from_raw_parts_mut(
+                raw.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue,
+                reg.inline_cap as usize,
+            );
+            slots.fill(SmallValue::UNDEFINED);
+        }
+        vm.heap.write_barrier_ptr(obj_ptr, proto);
+        Ok(obj_ptr)
+    }
+
+    #[inline(always)]
+    fn reload_obj_ptr(&mut self) -> HeapPtr32 {
+        let live = HeapPtr32(self.vm.root_at(self.root_idx).raw() as u32);
+        self.obj_ptr = live;
+        live
+    }
+
+    #[inline(always)]
+    fn write_inline_sv_immediate(&mut self, slot: usize, sv: SmallValue) {
+        assert!(
+            slot < self.inline_cap as usize,
+            "RowWriter slot {slot} out of bounds (inline_cap = {})",
+            self.inline_cap
+        );
+        unsafe {
+            let raw = self.vm.heap.ptr_to_raw(self.obj_ptr);
+            *(raw.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue).add(slot) = sv;
+        }
+    }
+
+    #[inline(always)]
+    fn write_inline_sv_ptr_after_alloc(&mut self, slot: usize, sv: SmallValue) {
+        assert!(
+            slot < self.inline_cap as usize,
+            "RowWriter slot {slot} out of bounds (inline_cap = {})",
+            self.inline_cap
+        );
+        let obj = self.reload_obj_ptr();
+        unsafe {
+            let raw = self.vm.heap.ptr_to_raw(obj);
+            *(raw.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue).add(slot) = sv;
+        }
+        self.vm.heap.write_barrier_sv(obj, sv);
+    }
+
+    /// Write a JS `number` into `slot` (29-bit SMIs inline with zero allocation; other doubles
+    /// boxed into a nursery `BoxedDoubleCell`).
+    #[inline(always)]
+    pub fn set_f64(&mut self, slot: usize, val: f64) -> Result<(), SeamError> {
+        if let Some(sv) = SmallValue::try_from_f64_smi(val) {
+            self.write_inline_sv_immediate(slot, sv);
+            return Ok(());
+        }
+        assert!(
+            slot < self.inline_cap as usize,
+            "RowWriter slot {slot} out of bounds (inline_cap = {})",
+            self.inline_cap
+        );
+        let ptr = alloc_nursery_fast(self.vm, core::mem::size_of::<BoxedDoubleCell>())?;
+        unsafe {
+            let cell = self.vm.heap.ptr_to_raw(ptr) as *mut BoxedDoubleCell;
+            (*cell).header = CellHeader::new(CellKind::BoxedDouble, 0, 0, 0);
+            (*cell).value = if val.is_nan() {
+                f64::from_bits(ibex_value::CANONICAL_NAN_BITS)
+            } else {
+                val
+            };
+        }
+        self.write_inline_sv_ptr_after_alloc(slot, SmallValue::from_boxed_double(ptr));
+        Ok(())
+    }
+
+    /// Write a JS `boolean` into `slot` with zero allocation.
+    #[inline(always)]
+    pub fn set_bool(&mut self, slot: usize, val: bool) {
+        self.write_inline_sv_immediate(slot, if val { SmallValue::TRUE } else { SmallValue::FALSE });
+    }
+
+    /// Write JS `null` into `slot` with zero allocation.
+    #[inline(always)]
+    pub fn set_null(&mut self, slot: usize) {
+        self.write_inline_sv_immediate(slot, SmallValue::NULL);
+    }
+
+    /// Write JS `undefined` into `slot` with zero allocation.
+    #[inline(always)]
+    pub fn set_undefined(&mut self, slot: usize) {
+        self.write_inline_sv_immediate(slot, SmallValue::UNDEFINED);
+    }
+
+    /// Copy a Rust `&str` directly into a GC heap string (`StringInlineCell` for ASCII,
+    /// UTF-16 for non-ASCII) and stamp it into `slot`.
+    #[inline]
+    pub fn set_str_copied(&mut self, slot: usize, s: &str) -> Result<(), SeamError> {
+        assert!(
+            slot < self.inline_cap as usize,
+            "RowWriter slot {slot} out of bounds (inline_cap = {})",
+            self.inline_cap
+        );
+        let sptr = if is_all_ascii(s.as_bytes()) {
+            self.vm.alloc_ascii_fast(s.as_bytes())?
+        } else {
+            self.vm.alloc_str(s)?
+        };
+        self.write_inline_sv_ptr_after_alloc(slot, SmallValue::from_string(sptr));
+        Ok(())
+    }
+
+    /// Stamp a zero-copy borrowed ASCII string into `slot` via [`intern_borrowed_ascii`].
+    /// Non-ASCII UTF-8 bytes automatically fall back to copying via `vm.alloc_str`.
+    ///
+    /// # Safety
+    /// Same lifetime contract as [`intern_borrowed_ascii`]: `bytes` must remain valid, pinned,
+    /// and immutable until the next minor/major GC or [`end_seam_turn`].
+    #[inline(always)]
+    pub unsafe fn set_str_borrowed(&mut self, slot: usize, bytes: &[u8]) -> Result<(), SeamError> {
+        assert!(
+            slot < self.inline_cap as usize,
+            "RowWriter slot {slot} out of bounds (inline_cap = {})",
+            self.inline_cap
+        );
+        let val = unsafe { intern_borrowed_ascii(self.vm, bytes)? };
+        self.write_inline_sv_ptr_after_alloc(slot, SmallValue::from_string(val.as_ptr().unwrap()));
+        Ok(())
+    }
+
+    /// Stamp an arbitrary JS `Value` into `slot` (packing inline or boxing doubles as needed).
+    #[inline]
+    pub fn set_value(&mut self, slot: usize, val: Value) -> Result<(), SeamError> {
+        if val.is_empty() {
+            self.set_undefined(slot);
+            return Ok(());
+        }
+        match SmallValue::try_pack_inline(val) {
+            Ok(sv) => {
+                if sv.is_pointer() {
+                    self.write_inline_sv_immediate(slot, sv);
+                    self.vm.heap.write_barrier_sv(self.obj_ptr, sv);
+                } else {
+                    self.write_inline_sv_immediate(slot, sv);
+                }
+                Ok(())
+            }
+            Err(n) => self.set_f64(slot, n),
+        }
+    }
+
+    /// Finish writing this row, release its temporary GC root handle, and return the live object `Value`.
+    #[inline(always)]
+    pub fn finish(mut self) -> Value {
+        let val = Value::from_object(self.obj_ptr);
+        if self.owns_root {
+            self.vm.pop_roots(self.root_idx);
+        } else {
+            self.vm.set_root(self.root_idx, Value::UNDEFINED);
+        }
+        self.finished = true;
+        val
+    }
+}
+
+impl Drop for RowWriter<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if !self.finished {
+            if self.owns_root {
+                self.vm.pop_roots(self.root_idx);
+            } else {
+                self.vm.set_root(self.root_idx, Value::UNDEFINED);
+            }
+        }
+    }
+}
+
+/// Allocate and populate a single pre-shaped record object with a [`RowWriter`].
+#[inline]
+pub fn push_record_with<F>(
+    vm: &mut Vm,
+    reg: &RegisteredRecordShape,
+    f: F,
+) -> Result<Value, SeamError>
+where
+    F: FnOnce(&mut RowWriter<'_>) -> Result<(), SeamError>,
+{
+    let mut writer = RowWriter::new(vm, reg)?;
+    f(&mut writer)?;
+    Ok(writer.finish())
+}
+
+/// Allocate a `PackedValues` JS `Array` once with exact capacity `len` and stream `len`
+/// pre-shaped record rows directly into it using [`RowWriter`] with zero intermediate allocations.
+pub fn push_rows_array_with<F>(
+    vm: &mut Vm,
+    reg: &RegisteredRecordShape,
+    len: usize,
+    mut write_row: F,
+) -> Result<Value, SeamError>
+where
+    F: FnMut(usize, &mut RowWriter<'_>) -> Result<(), SeamError>,
+{
+    let arr = alloc_array(vm, len, ElementsKind::PackedValues)?;
+    let saved = vm.push_root(Value::from_object(arr));
+    let row_root = vm.push_root(Value::UNDEFINED);
+    for idx in 0..len {
+        let row_res: Result<Value, SeamError> = (|| {
+            let mut writer = RowWriter::new_with_root_slot(vm, reg, row_root)?;
+            write_row(idx, &mut writer)?;
+            Ok(writer.finish())
+        })();
+        let obj_val = match row_res {
+            Ok(v) => v,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        };
+        let arr_live = vm.root_at(saved).as_ptr().unwrap();
+        let sv = SmallValue::from_object(obj_val.as_ptr().unwrap());
+        let st_off = unsafe {
+            let ac = vm.heap.ptr_to_raw(arr_live) as *mut ibex_heap::ArrayCell;
+            (*ac).header.extra = (idx + 1) as u32;
+            let st = (*ac).storage;
+            let sva = vm.heap.ptr_to_raw(st) as *mut ibex_heap::SmallValueArrayCell;
+            (*sva).len = (idx + 1) as u32;
+            let slots = (sva as *mut u8).add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                as *mut SmallValue;
+            *slots.add(idx) = sv;
+            st
+        };
+        vm.heap.write_barrier_sv(st_off, sv);
+    }
+    let res = vm.root_at(saved);
+    vm.pop_roots(saved);
+    Ok(res)
 }
 
 /// Push a single `ContractValue` into the VM heap without JSON serialization.
