@@ -18,6 +18,7 @@ pub mod collections;
 pub mod descriptor;
 pub mod fuel;
 pub mod host;
+pub mod inspect_hooks;
 pub mod intrinsics;
 pub mod json;
 pub mod modules_rt;

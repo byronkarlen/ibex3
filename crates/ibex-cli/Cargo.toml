@@ -11,6 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 eval = ["dep:ibex-compile"]
+inspect = ["dep:ibex-inspect"]
 
 [dependencies]
 ibex-value = { path = "../ibex-value" }
@@ -18,6 +19,7 @@ ibex-bc = { path = "../ibex-bc" }
 ibex-heap = { path = "../ibex-heap" }
 ibex-vm = { path = "../ibex-vm" }
 ibex-compile = { path = "../ibex-compile", optional = true }
+ibex-inspect = { path = "../ibex-inspect", optional = true }
 
 [dev-dependencies]
 ibex-compile = { path = "../ibex-compile" }

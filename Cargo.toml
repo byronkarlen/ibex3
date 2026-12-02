@@ -9,6 +9,7 @@ members = [
     "crates/ibex-aot-rt",
     "crates/ibex-compile",
     "crates/ibex-seam",
+    "crates/ibex-inspect",
     "crates/ibex-cli",
     "crates/ibex-compiler-cli",
 ]

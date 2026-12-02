@@ -8,7 +8,8 @@
 use crate::abi::{
     DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR, Pic4, VmState,
 };
-use crate::builtins::{BuiltinId, call_builtin};
+use crate::builtins::BuiltinId;
+use crate::inspect_hooks::call_native_profiled;
 use crate::object::{
     alloc_array, alloc_object_with_proto, array_delete, array_get, array_has, array_push,
     array_set, delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic, has_prop_by_atom,
@@ -52,14 +53,21 @@ pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
         .fuel_spent
         .saturating_add(vm.state.fuel_slice_granted as u64);
     vm.overdraw_slice_active = false;
+    if vm.profiler.is_some() {
+        vm.state.fuel_slice_granted = 0;
+        vm.state.fuel_budget_left = 0;
+        vm.notify_profiler_js_boundary(crate::inspect_hooks::JsBoundaryKind::SliceRefill);
+    }
     if vm.state.fuel_remaining_u64 == u64::MAX {
         vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
+        vm.state.fuel_budget_left = DEFAULT_FUEL_SLICE;
         return DEFAULT_FUEL_SLICE;
     }
     if vm.state.fuel_remaining_u64 > 0 {
         let grant = vm.state.fuel_remaining_u64.min(DEFAULT_FUEL_SLICE as u64) as u32;
         vm.state.fuel_remaining_u64 -= grant as u64;
         vm.state.fuel_slice_granted = grant;
+        vm.state.fuel_budget_left = grant;
         return grant;
     }
     if vm.nested_rust_depth > 0 {
@@ -941,12 +949,12 @@ pub unsafe extern "C" fn ibex_slow_call_native(
         let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
             Some(CellKind::NativeFn) => {
-                let (extra, bound_cap) = unsafe {
+                let (extra, bound_cap, name_str) = unsafe {
                     let nf = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const NativeFnCell);
-                    (nf.header.extra, nf.bound_cap)
+                    (nf.header.extra, nf.bound_cap, nf.name_str)
                 };
                 let bid = BuiltinId::from_u32(extra);
-                call_builtin(scope.vm(), bid, live_this, &live_args, bound_cap)
+                call_native_profiled(scope.vm(), bid, name_str, live_this, &live_args, bound_cap)
             }
             Some(CellKind::Proxy) => crate::collections::proxy_apply(scope.vm(), ptr, live_this, &live_args),
             Some(CellKind::Closure) => scope.vm().call_value(live_callee, live_this, &live_args),
@@ -995,13 +1003,13 @@ pub unsafe extern "C" fn ibex_slow_construct(
     let ptr = live_callee.as_ptr().unwrap();
     let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() == Some(CellKind::NativeFn) {
-        let (extra, bound_cap) = unsafe {
+        let (extra, bound_cap, name_str) = unsafe {
             let nf = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const NativeFnCell);
-            (nf.header.extra, nf.bound_cap)
+            (nf.header.extra, nf.bound_cap, nf.name_str)
         };
         let bid = BuiltinId::from_u32(extra);
         let live_args = scope.slice_to_vec(h_args);
-        let res = call_builtin(scope.vm(), bid, Value::UNDEFINED, &live_args, bound_cap);
+        let res = call_native_profiled(scope.vm(), bid, name_str, Value::UNDEFINED, &live_args, bound_cap);
         return match res {
             Ok(v) => v.raw(),
             Err(exc) => {
@@ -1071,7 +1079,14 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
     };
     let live_args = scope.slice_to_vec(h_args);
     let bid = BuiltinId::from_u32(builtin_id);
-    let res = call_builtin(scope.vm(), bid, Value::UNDEFINED, &live_args, 0);
+    let res = call_native_profiled(
+        scope.vm(),
+        bid,
+        HeapPtr32::NULL,
+        Value::UNDEFINED,
+        &live_args,
+        0,
+    );
     match res {
         Ok(v) => v.raw(),
         Err(exc) => {

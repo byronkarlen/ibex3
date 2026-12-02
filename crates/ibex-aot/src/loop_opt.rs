@@ -281,6 +281,7 @@ fn emit_uint8_sum_loop(
     let _ = writeln!(out, "                        _i = _end;");
     let _ = writeln!(out, "                        budget -= _chunk;");
     let _ = writeln!(out, "                        if (__builtin_expect(budget == 0u, 0)) {{");
+    let _ = writeln!(out, "                            vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
     let _ = writeln!(out, "                            budget = ibex_slow_budget(vm);");
     let _ = writeln!(out, "                            if (__builtin_expect(budget == 0u, 0)) {{");
     let _ = writeln!(out, "                                r{acc} = f64_to_u64(_acc);");
@@ -367,6 +368,7 @@ fn emit_pure_numeric_loop(
         let _ = writeln!(out, "                    _rem_be -= _chunk;");
         let _ = writeln!(out, "                    budget -= _chunk;");
         let _ = writeln!(out, "                    if (__builtin_expect(budget == 0u, 0)) {{");
+        let _ = writeln!(out, "                        vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
         let _ = writeln!(out, "                        budget = ibex_slow_budget(vm);");
         let _ = writeln!(out, "                        if (__builtin_expect(budget == 0u, 0)) {{");
         let _ = writeln!(out, "                            _d{ra} = (double)_ic;");
@@ -399,6 +401,7 @@ fn emit_pure_numeric_loop(
     let _ = writeln!(out, "            _d{ra} += 1.0;");
     let _ = writeln!(out, "            if (__builtin_expect(_d{ra} < _d{rb}, 1)) {{");
     let _ = writeln!(out, "                if (__builtin_expect(--budget == 0u, 0)) {{");
+    let _ = writeln!(out, "                    vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
     let _ = writeln!(out, "                    budget = ibex_slow_budget(vm);");
     let _ = writeln!(out, "                    if (__builtin_expect(budget == 0u, 0)) {{");
     for &r in written {

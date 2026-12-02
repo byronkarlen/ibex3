@@ -9,6 +9,7 @@
         uint64_t ret_v = regs[ip[1]];
         if (__builtin_expect(fp == vm->entry_fp, 0)) {
             vm->fp = fp;
+            vm->cur_ip = ip;
             vm->return_val = ret_v;
             vm->fuel_budget_left = budget;
             return DISPATCH_OK;
@@ -26,6 +27,7 @@
     OP_LABEL(OP_RET_UNDEF, ret_undef) {
         if (__builtin_expect(fp == vm->entry_fp, 0)) {
             vm->fp = fp;
+            vm->cur_ip = ip;
             vm->return_val = ETAG_UNDEFINED;
             vm->fuel_budget_left = budget;
             return DISPATCH_OK;

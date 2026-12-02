@@ -460,6 +460,11 @@ impl Heap {
     }
 
     #[inline]
+    pub fn host_arena_bytes(&self) -> usize { self.host_arena.as_ref().map_or(0, |a| a.total_bytes) }
+    #[inline]
+    pub fn aux_bytes(&self) -> usize { self.aux_bytes }
+
+    #[inline]
     pub fn begin_host_arena(&mut self) -> &mut HostArena {
         self.host_arena.get_or_insert_with(HostArena::new)
     }
@@ -1379,7 +1384,7 @@ impl SlotVisitor for MajorEvac<'_> {
 ///
 /// # Safety
 /// `cell` must point to a valid live cell inside `cage_base`.
-unsafe fn scan_cell_pointers(cage_base: *mut u8, cell: HeapPtr32, v: &mut dyn SlotVisitor) {
+pub unsafe fn scan_cell_pointers(cage_base: *mut u8, cell: HeapPtr32, v: &mut dyn SlotVisitor) {
     let p = unsafe { cage_base.add(cell.0 as usize) };
     let hdr = unsafe { *(p as *const CellHeader) };
     let _ = FLAG_MARKED;

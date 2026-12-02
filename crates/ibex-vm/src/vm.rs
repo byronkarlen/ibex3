@@ -437,6 +437,8 @@ pub struct Vm {
     pub active_module: u32,
     pub host_cap_handler: Option<HostCapFn>,
     pub eval_compiler: Option<EvalCompilerFn>,
+    /// Optional opt-in profiler sink (LLP 0005.004); `None` by default with zero hot-path overhead.
+    pub profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
     pub locked_down: bool,
     pub allow_eval: bool,
     pub start_instant: std::time::Instant,
@@ -568,6 +570,7 @@ impl Vm {
             active_module: 0,
             host_cap_handler: None,
             eval_compiler: None,
+            profiler: None,
             locked_down: false,
             allow_eval: cfg.allow_eval,
             start_instant: std::time::Instant::now(),
@@ -1012,15 +1015,22 @@ impl Vm {
                 }
             }
             Some(CellKind::NativeFn) => {
-                let (extra, bound_cap) = unsafe {
+                let (extra, bound_cap, name_str) = unsafe {
                     let nf = &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::NativeFnCell);
-                    (nf.header.extra, nf.bound_cap)
+                    (nf.header.extra, nf.bound_cap, nf.name_str)
                 };
                 let bid = BuiltinId::from_u32(extra);
                 let live_this = self.root_at(saved + 1);
                 let live_args: Vec<Value> =
                     (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
-                crate::builtins::call_builtin(self, bid, live_this, &live_args, bound_cap)
+                crate::inspect_hooks::call_native_profiled(
+                    self,
+                    bid,
+                    name_str,
+                    live_this,
+                    &live_args,
+                    bound_cap,
+                )
             }
             Some(CellKind::Proxy) => {
                 let live_this = self.root_at(saved + 1);
@@ -1123,6 +1133,9 @@ impl Vm {
                 call_len: 0,
             };
         }
+        if prev_active > 0 && self.profiler.is_some() {
+            self.notify_profiler_js_boundary(crate::inspect_hooks::JsBoundaryKind::ReentrantEnter);
+        }
         self.roots.active_frames = prev_active + 1;
         self.state.fp = frame_ptr;
         self.state.entry_fp = frame_ptr;
@@ -1190,6 +1203,9 @@ impl Vm {
         };
         self.settle_fuel_slice();
         self.sync_heap_from_state();
+        if self.profiler.is_some() {
+            self.notify_profiler_js_boundary(crate::inspect_hooks::JsBoundaryKind::FrameExit);
+        }
         if prev_active > 0 {
             self.nested_rust_depth -= 1;
         }

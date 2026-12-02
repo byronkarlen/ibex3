@@ -10,7 +10,14 @@ use std::process;
 use std::time::Instant;
 
 fn usage() -> &'static str {
-    "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--no-lockdown] [--allow-eval] [--fuel <n>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [<file.ibc>]"
+    #[cfg(feature = "inspect")]
+    {
+        "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--no-lockdown] [--allow-eval] [--fuel <n>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [--cpu-profile <out.cpuprofile>] [--fuel-profile <out.folded>] [--heap-snapshot <out.heapsnapshot>] [<file.ibc>]"
+    }
+    #[cfg(not(feature = "inspect"))]
+    {
+        "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--no-lockdown] [--allow-eval] [--fuel <n>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [<file.ibc>]"
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -26,6 +33,12 @@ struct CliOptions {
     no_lockdown: bool,
     allow_eval: bool,
     print_stats: bool,
+    #[cfg(feature = "inspect")]
+    cpu_profile: Option<String>,
+    #[cfg(feature = "inspect")]
+    fuel_profile: Option<String>,
+    #[cfg(feature = "inspect")]
+    heap_snapshot: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,6 +96,54 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 i += 1;
                 opts.call_entry = Some(args[i].clone());
             }
+            #[cfg(feature = "inspect")]
+            "--cpu-profile" => {
+                if i + 1 >= args.len() {
+                    return Err("--cpu-profile requires an output file path".to_string());
+                }
+                i += 1;
+                opts.cpu_profile = Some(args[i].clone());
+            }
+            #[cfg(feature = "inspect")]
+            arg if arg.starts_with("--cpu-profile=") => {
+                let raw = &arg["--cpu-profile=".len()..];
+                if raw.is_empty() {
+                    return Err("--cpu-profile requires an output file path".to_string());
+                }
+                opts.cpu_profile = Some(raw.to_string());
+            }
+            #[cfg(feature = "inspect")]
+            "--fuel-profile" => {
+                if i + 1 >= args.len() {
+                    return Err("--fuel-profile requires an output file path".to_string());
+                }
+                i += 1;
+                opts.fuel_profile = Some(args[i].clone());
+            }
+            #[cfg(feature = "inspect")]
+            arg if arg.starts_with("--fuel-profile=") => {
+                let raw = &arg["--fuel-profile=".len()..];
+                if raw.is_empty() {
+                    return Err("--fuel-profile requires an output file path".to_string());
+                }
+                opts.fuel_profile = Some(raw.to_string());
+            }
+            #[cfg(feature = "inspect")]
+            "--heap-snapshot" => {
+                if i + 1 >= args.len() {
+                    return Err("--heap-snapshot requires an output file path".to_string());
+                }
+                i += 1;
+                opts.heap_snapshot = Some(args[i].clone());
+            }
+            #[cfg(feature = "inspect")]
+            arg if arg.starts_with("--heap-snapshot=") => {
+                let raw = &arg["--heap-snapshot=".len()..];
+                if raw.is_empty() {
+                    return Err("--heap-snapshot requires an output file path".to_string());
+                }
+                opts.heap_snapshot = Some(raw.to_string());
+            }
             "-h" | "--help" => return Ok(CliAction::Help),
             other => {
                 if opts.path.is_none() {
@@ -130,6 +191,12 @@ fn main() {
         no_lockdown,
         allow_eval,
         print_stats,
+        #[cfg(feature = "inspect")]
+        cpu_profile,
+        #[cfg(feature = "inspect")]
+        fuel_profile,
+        #[cfg(feature = "inspect")]
+        heap_snapshot,
     } = opts;
 
     let mut cfg = VmConfig::default();
@@ -185,6 +252,20 @@ fn main() {
         }));
     }
 
+    #[cfg(feature = "inspect")]
+    {
+        if cpu_profile.is_some() || fuel_profile.is_some() {
+            ibex_inspect::Profiler::attach(
+                &mut vm,
+                ibex_inspect::ProfilerConfig {
+                    record_cpu: cpu_profile.is_some(),
+                    record_fuel: fuel_profile.is_some(),
+                    ..ibex_inspect::ProfilerConfig::default()
+                },
+            );
+        }
+    }
+
     let mut last_val = ibex_value::Value::UNDEFINED;
     if let Some(ref file_path) = path {
         let bytes = match fs::read(file_path) {
@@ -209,6 +290,51 @@ fn main() {
             Ok(v) => last_val = v,
             Err(e) => {
                 eprintln!("ibex3: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    #[cfg(feature = "inspect")]
+    {
+        if let Some(mut prof) = ibex_inspect::Profiler::detach(&mut vm) {
+            if let Some(ref cpu_path) = cpu_profile {
+                let mut f = match fs::File::create(cpu_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("ibex3: failed to create {cpu_path}: {e}");
+                        process::exit(1);
+                    }
+                };
+                if let Err(e) = prof.write_cpuprofile(&mut f) {
+                    eprintln!("ibex3: failed to write CPU profile {cpu_path}: {e}");
+                    process::exit(1);
+                }
+            }
+            if let Some(ref fuel_path) = fuel_profile {
+                let mut f = match fs::File::create(fuel_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("ibex3: failed to create {fuel_path}: {e}");
+                        process::exit(1);
+                    }
+                };
+                if let Err(e) = prof.write_folded_fuel(&mut f) {
+                    eprintln!("ibex3: failed to write fuel profile {fuel_path}: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        if let Some(ref snap_path) = heap_snapshot {
+            let mut f = match fs::File::create(snap_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("ibex3: failed to create {snap_path}: {e}");
+                    process::exit(1);
+                }
+            };
+            if let Err(e) = ibex_inspect::write_heap_snapshot(&mut vm, &mut f) {
+                eprintln!("ibex3: failed to write heap snapshot {snap_path}: {e}");
                 process::exit(1);
             }
         }
@@ -302,5 +428,31 @@ mod tests {
                 "error should mention --fuel, got: {err}"
             );
         }
+    }
+
+    #[cfg(feature = "inspect")]
+    #[test]
+    fn cli_inspect_flags_parse_correctly() {
+        let action = parse_cli_args(&s(&[
+            "--cpu-profile",
+            "out.cpuprofile",
+            "--fuel-profile=out.folded",
+            "--heap-snapshot",
+            "out.heapsnapshot",
+            "mod.ibc",
+        ]))
+        .unwrap();
+        match action {
+            CliAction::Run(opts) => {
+                assert_eq!(opts.cpu_profile.as_deref(), Some("out.cpuprofile"));
+                assert_eq!(opts.fuel_profile.as_deref(), Some("out.folded"));
+                assert_eq!(opts.heap_snapshot.as_deref(), Some("out.heapsnapshot"));
+                assert_eq!(opts.path.as_deref(), Some("mod.ibc"));
+            }
+            CliAction::Help => panic!("expected Run"),
+        }
+        assert!(parse_cli_args(&s(&["mod.ibc", "--cpu-profile"])).is_err());
+        assert!(parse_cli_args(&s(&["mod.ibc", "--fuel-profile"])).is_err());
+        assert!(parse_cli_args(&s(&["mod.ibc", "--heap-snapshot"])).is_err());
     }
 }

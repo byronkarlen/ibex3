@@ -230,6 +230,7 @@ dependencies = [
  "ibex-bc",
  "ibex-compile",
  "ibex-heap",
+ "ibex-inspect",
  "ibex-value",
  "ibex-vm",
 ]
@@ -265,6 +266,18 @@ version = "0.1.0"
 dependencies = [
  "ibex-value",
  "libc",
+]
+
+[[package]]
+name = "ibex-inspect"
+version = "0.1.0"
+dependencies = [
+ "ibex-aot",
+ "ibex-bc",
+ "ibex-compile",
+ "ibex-heap",
+ "ibex-value",
+ "ibex-vm",
 ]
 
 [[package]]

@@ -188,9 +188,10 @@ L_handle_throw: {
     NEXT_AT(_hip);
 }
 L_refill_budget: {
-    vm->fp = fp; budget = ibex_slow_budget(vm);
+    /* @ref LLP 0005.004#1-zero-abi-change-vm-hooks-cratesibex-vm — cold cur_ip publication at slice refill */
+    vm->fp = fp; vm->cur_ip = ip; budget = ibex_slow_budget(vm);
     if (__builtin_expect(budget == 0u, 0)) {
-        vm->cur_ip = ip; vm->paused_regs = regs; vm->paused_ics = ics; vm->fuel_budget_left = 0u;
+        vm->paused_regs = regs; vm->paused_ics = ics; vm->fuel_budget_left = 0u;
         return vm->status;
     }
     NEXT_AT(ip);

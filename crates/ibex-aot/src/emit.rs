@@ -177,9 +177,10 @@ pub fn emit_function(
             out,
             "#define AOT_PACK_SV(out_sv, val_v, pc_u32) do {{ if (__builtin_expect(!try_pack_sv_fast(vm, cage, (val_v), &(out_sv)), 0)) {{ SPILL_ALL(pc_u32); (out_sv) = ibex_slow_box_double(vm, u64_to_f64(val_v)); CHECK_AOT_SLOW(pc_u32); }} }} while (0)"
         );
+        // @ref LLP 0005.004#1-zero-abi-change-vm-hooks-cratesibex-vm — cold cur_ip publication at AOT_BACKEDGE refill
         let _ = writeln!(
             out,
-            "#define AOT_BACKEDGE(target_pc) do {{ if (__builtin_expect(--budget == 0u, 0)) {{ budget = ibex_slow_budget(vm); if (__builtin_expect(budget == 0u, 0)) {{ SPILL_ALL(target_pc); vm->paused_regs = fp->regs; vm->paused_ics = fm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET; }} }} }} while (0)"
+            "#define AOT_BACKEDGE(target_pc) do {{ if (__builtin_expect(--budget == 0u, 0)) {{ vm->fp = fp; vm->cur_ip = fm->code + (target_pc); budget = ibex_slow_budget(vm); if (__builtin_expect(budget == 0u, 0)) {{ SPILL_ALL(target_pc); vm->paused_regs = fp->regs; vm->paused_ics = fm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET; }} }} }} while (0)"
         );
     }
 
@@ -942,9 +943,10 @@ fn emit_call(
     let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_nregs << 32) | ((uint64_t){dst}u << 48);");
     let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8);");
     let _ = writeln!(out, "              if (__builtin_expect(--budget == 0u, 0)) {{");
+    let _ = writeln!(out, "                  vm->fp = _nxt; vm->cur_ip = _cfm->code;");
     let _ = writeln!(out, "                  budget = ibex_slow_budget(vm);");
     let _ = writeln!(out, "                  if (__builtin_expect(budget == 0u, 0)) {{");
-    let _ = writeln!(out, "                      vm->fp = _nxt; vm->cur_ip = _cfm->code; vm->paused_regs = _nr; vm->paused_ics = _cfm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET;");
+    let _ = writeln!(out, "                      vm->paused_regs = _nr; vm->paused_ics = _cfm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET;");
     let _ = writeln!(out, "                  }}");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              vm->fp = _nxt; vm->fuel_budget_left = budget;");
@@ -1023,9 +1025,10 @@ fn emit_direct_call(
     let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_nregs << 32) | ((uint64_t){dst}u << 48);");
     let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8);");
     let _ = writeln!(out, "              if (__builtin_expect(--budget == 0u, 0)) {{");
+    let _ = writeln!(out, "                  vm->fp = _nxt; vm->cur_ip = _cfm->code;");
     let _ = writeln!(out, "                  budget = ibex_slow_budget(vm);");
     let _ = writeln!(out, "                  if (__builtin_expect(budget == 0u, 0)) {{");
-    let _ = writeln!(out, "                      vm->fp = _nxt; vm->cur_ip = _cfm->code; vm->paused_regs = _nr; vm->paused_ics = _cfm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET;");
+    let _ = writeln!(out, "                      vm->paused_regs = _nr; vm->paused_ics = _cfm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET;");
     let _ = writeln!(out, "                  }}");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              vm->fp = _nxt; vm->fuel_budget_left = budget;");
