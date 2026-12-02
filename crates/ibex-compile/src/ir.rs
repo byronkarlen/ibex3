@@ -1,0 +1,389 @@
+//! Flat control flow with symbolic labels. Byte offsets exist only after relaxation.
+//!
+//! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — instruction-relative branches
+
+use ibex_bc::{ExceptionHandler, Opcode};
+
+use crate::{CompileError, Result};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Label(usize);
+
+#[derive(Clone)]
+enum Instruction {
+    Bytes(Vec<u8>),
+    Branch {
+        op: Opcode,
+        regs: Vec<u8>,
+        target: Label,
+        wide: bool,
+    },
+    Label(Label),
+}
+
+#[derive(Default)]
+pub(crate) struct Ir {
+    instructions: Vec<Instruction>,
+    labels: usize,
+    handlers: Vec<(Label, Label, Label, u8)>,
+}
+
+impl Ir {
+    pub fn label(&mut self) -> Label {
+        let label = Label(self.labels);
+        self.labels += 1;
+        label
+    }
+
+    pub fn bind(&mut self, label: Label) {
+        self.instructions.push(Instruction::Label(label));
+    }
+
+    pub fn emit(&mut self, op: Opcode, operands: &[u8]) {
+        debug_assert_eq!(op.byte_len(), operands.len() + 1, "{op:?}");
+        let mut bytes = vec![op as u8];
+        bytes.extend_from_slice(operands);
+        self.instructions.push(Instruction::Bytes(bytes));
+    }
+
+    pub fn branch(&mut self, op: Opcode, regs: &[u8], target: Label) {
+        self.instructions.push(Instruction::Branch {
+            op,
+            regs: regs.to_vec(),
+            target,
+            wide: false,
+        });
+    }
+
+    pub fn jump(&mut self, target: Label) {
+        self.branch(Opcode::Jmp, &[], target);
+    }
+
+    pub fn handler(&mut self, start: Label, end: Label, handler: Label, reg: u8) {
+        self.handlers.push((start, end, handler, reg));
+    }
+
+    fn positions(&self) -> (Vec<usize>, Vec<usize>) {
+        let mut labels = vec![usize::MAX; self.labels];
+        let mut positions = Vec::with_capacity(self.instructions.len());
+        let mut offset = 0;
+        for instruction in &self.instructions {
+            positions.push(offset);
+            match instruction {
+                Instruction::Label(Label(id)) => labels[*id] = offset,
+                Instruction::Bytes(bytes) => offset += bytes.len(),
+                Instruction::Branch { op, wide, .. } => {
+                    offset += if !wide {
+                        op.byte_len()
+                    } else if *op == Opcode::Jmp {
+                        5
+                    } else {
+                        op.byte_len() + 8
+                    };
+                }
+            }
+        }
+        (positions, labels)
+    }
+
+    pub fn finish(mut self, temp_start: u16) -> Result<(Vec<u8>, Vec<ExceptionHandler>)> {
+        self.forward_moves(temp_start);
+        loop {
+            let (positions, labels) = self.positions();
+            let mut changed = false;
+            for (index, instruction) in self.instructions.iter_mut().enumerate() {
+                if let Instruction::Branch {
+                    target: Label(target),
+                    wide,
+                    ..
+                } = instruction
+                {
+                    if labels[*target] == usize::MAX {
+                        return Err(CompileError::new("unbound control-flow label"));
+                    }
+                    let delta = labels[*target] as i64 - positions[index] as i64;
+                    if !*wide && i16::try_from(delta).is_err() {
+                        *wide = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let (positions, labels) = self.positions();
+        let mut code = Vec::new();
+        for (index, instruction) in self.instructions.iter().enumerate() {
+            match instruction {
+                Instruction::Label(_) => {}
+                Instruction::Bytes(bytes) => code.extend_from_slice(bytes),
+                Instruction::Branch {
+                    op,
+                    regs,
+                    target: Label(target),
+                    wide,
+                } => {
+                    let start = positions[index];
+                    if !wide {
+                        code.push(*op as u8);
+                        code.extend_from_slice(regs);
+                        code.extend_from_slice(
+                            &((labels[*target] as i64 - start as i64) as i16).to_le_bytes(),
+                        );
+                    } else {
+                        // Conditional branches have no wide encoding. A nearby trampoline
+                        // preserves even the side effect of IncAndJLessN exactly once.
+                        let long_start = if *op == Opcode::Jmp {
+                            start
+                        } else {
+                            code.push(*op as u8);
+                            code.extend_from_slice(regs);
+                            code.extend_from_slice(&((op.byte_len() + 3) as i16).to_le_bytes());
+                            code.extend_from_slice(&[Opcode::Jmp as u8, 8, 0]);
+                            start + op.byte_len() + 3
+                        };
+                        let delta = i32::try_from(labels[*target] as i64 - long_start as i64)
+                            .map_err(|_| {
+                                CompileError::new("function jump exceeds signed 32-bit range")
+                            })?;
+                        code.push(Opcode::Jmp32 as u8);
+                        code.extend_from_slice(&delta.to_le_bytes());
+                    }
+                }
+            }
+        }
+        if self.handlers.len() > u16::MAX as usize {
+            return Err(CompileError::new(
+                "more than 65535 exception handlers in a function",
+            ));
+        }
+        let handlers = self
+            .handlers
+            .iter()
+            .map(|(start, end, handler, reg)| ExceptionHandler {
+                try_start: labels[start.0] as u32,
+                try_end: labels[end.0] as u32,
+                handler_pc: labels[handler.0] as u32,
+                exc_reg: *reg as u16,
+                pad: 0,
+            })
+            .collect();
+        Ok((code, handlers))
+    }
+
+    fn forward_moves(&mut self, temp_start: u16) {
+        // Landing pads have implicit exception edges. Leave their saved completion
+        // values pinned; normal CFG liveness below covers explicit edges only.
+        if !self.handlers.is_empty() {
+            return;
+        }
+        let live = self.liveness();
+        for i in 0..self.instructions.len() {
+            let (dst, src) = match &self.instructions[i] {
+                Instruction::Bytes(b)
+                    if b.first() == Some(&(Opcode::Mov as u8)) && b[1] as u16 >= temp_start =>
+                {
+                    (b[1], b[2])
+                }
+                _ => continue,
+            };
+            if dst == src {
+                self.instructions[i] = Instruction::Bytes(Vec::new());
+                continue;
+            }
+            let mut uses = Vec::new();
+            let mut crossed_edge = false;
+            let mut unsafe_move = false;
+            for (j, live_at) in live.iter().enumerate().skip(i + 1) {
+                match &self.instructions[j] {
+                    Instruction::Bytes(b) if !b.is_empty() => {
+                        if matches!(
+                            Opcode::from_u8(b[0]),
+                            Some(Opcode::Call | Opcode::Construct)
+                        ) && (b[2] as usize..b[2] as usize + 2 + b[3] as usize)
+                            .contains(&(dst as usize))
+                        {
+                            unsafe_move = true;
+                            break;
+                        }
+                        let (reads, write) = operands(b);
+                        if reads.iter().any(|&p| b[p] == dst) {
+                            if crossed_edge {
+                                unsafe_move = true;
+                                break;
+                            }
+                            // Calls read an implicit contiguous window; its layout is pinned.
+                            if matches!(
+                                Opcode::from_u8(b[0]),
+                                Some(Opcode::Call | Opcode::Construct)
+                            ) {
+                                unsafe_move = true;
+                                break;
+                            }
+                            uses.push(j);
+                        }
+                        if let Some(position) = write {
+                            if b[position] == dst {
+                                break;
+                            }
+                            if b[position] == src {
+                                crossed_edge = true;
+                            }
+                        }
+                        if matches!(
+                            Opcode::from_u8(b[0]),
+                            Some(Opcode::Ret | Opcode::RetUndef | Opcode::Throw)
+                        ) {
+                            break;
+                        }
+                    }
+                    Instruction::Bytes(_) => {}
+                    Instruction::Branch { regs, .. } => {
+                        if regs.contains(&dst) || live_at.contains(dst) {
+                            unsafe_move = true;
+                        }
+                        break;
+                    }
+                    Instruction::Label(_) => {
+                        if live_at.contains(dst) {
+                            unsafe_move = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if unsafe_move {
+                continue;
+            }
+            for j in uses {
+                if let Instruction::Bytes(b) = &mut self.instructions[j] {
+                    let (reads, _) = operands(b);
+                    for &position in reads {
+                        if b[position] == dst {
+                            b[position] = src;
+                        }
+                    }
+                }
+            }
+            self.instructions[i] = Instruction::Bytes(Vec::new());
+        }
+    }
+
+    fn liveness(&self) -> Vec<Registers> {
+        let mut labels = vec![0; self.labels];
+        for (index, instruction) in self.instructions.iter().enumerate() {
+            if let Instruction::Label(Label(label)) = instruction {
+                labels[*label] = index;
+            }
+        }
+        let count = self.instructions.len();
+        let mut live = vec![Registers::default(); count];
+        loop {
+            let mut changed = false;
+            for index in (0..count).rev() {
+                let mut next = Registers::default();
+                let fallthrough = match &self.instructions[index] {
+                    Instruction::Bytes(bytes) if !bytes.is_empty() => !matches!(
+                        Opcode::from_u8(bytes[0]),
+                        Some(Opcode::Ret | Opcode::RetUndef | Opcode::Throw)
+                    ),
+                    Instruction::Branch {
+                        op: Opcode::Jmp, ..
+                    } => false,
+                    _ => true,
+                };
+                if fallthrough && index + 1 < count {
+                    next.union(live[index + 1]);
+                }
+                match &self.instructions[index] {
+                    Instruction::Branch {
+                        op,
+                        regs,
+                        target: Label(target),
+                        ..
+                    } => {
+                        next.union(live[labels[*target]]);
+                        if *op == Opcode::IncAndJLessN {
+                            next.remove(regs[0]);
+                        }
+                        for &reg in regs {
+                            next.insert(reg);
+                        }
+                    }
+                    Instruction::Bytes(bytes) if !bytes.is_empty() => {
+                        let (reads, write) = operands(bytes);
+                        if let Some(position) = write {
+                            next.remove(bytes[position]);
+                        }
+                        for &position in reads {
+                            next.insert(bytes[position]);
+                        }
+                        if matches!(
+                            Opcode::from_u8(bytes[0]),
+                            Some(Opcode::Call | Opcode::Construct)
+                        ) {
+                            for register in
+                                bytes[2] as usize..bytes[2] as usize + 2 + bytes[3] as usize
+                            {
+                                next.insert(register as u8);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if next != live[index] {
+                    live[index] = next;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        live
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Registers([u64; 4]);
+
+impl Registers {
+    fn insert(&mut self, register: u8) {
+        self.0[register as usize / 64] |= 1 << (register % 64);
+    }
+    fn remove(&mut self, register: u8) {
+        self.0[register as usize / 64] &= !(1 << (register % 64));
+    }
+    fn contains(self, register: u8) -> bool {
+        self.0[register as usize / 64] & (1 << (register % 64)) != 0
+    }
+    fn union(&mut self, other: Self) {
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            *a |= b;
+        }
+    }
+}
+
+/// Byte positions of reads and the optional write. Immediates are never registers.
+fn operands(b: &[u8]) -> (&'static [usize], Option<usize>) {
+    use Opcode::*;
+    match Opcode::from_u8(b[0]).unwrap() {
+        RetUndef => (&[], None),
+        Ret | Throw | PutGlobalById => (&[1], None),
+        PutById | ArrayPush | StoreCell => (&[1, 2], None),
+        PutOwnBySlot | SetClosureUpval => (&[1, 3], None),
+        PutByVal => (&[1, 2, 3], None),
+        Call | Construct => {
+            // Return byte positions for explicit operands only. Call window membership
+            // is checked separately below by treating its slots as reads in forwarding.
+            (&[2], Some(1))
+        }
+        Mov | Neg | BitNot | Not | TypeOf | GetLength | NewCell | LoadCell | AddI8N | BitAndI8N
+        | GetById | DeleteById | NewObjectWithProto => (&[2], Some(1)),
+        Add | AddN | Sub | SubN | Mul | MulN | Div | DivN | Mod | BitAnd | BitOr | BitXor | Shl
+        | Shr | UShr | Eq | Neq | StrictEq | StrictNeq | Lt | Le | Gt | Ge | GetByVal
+        | DeleteByVal | InstanceOf | In => (&[2, 3], Some(1)),
+        _ => (&[], Some(1)),
+    }
+}
