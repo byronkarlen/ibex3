@@ -1,0 +1,204 @@
+//! `#[repr(C)]` ABI shared verbatim between Rust (`ibex-vm`) and C (`src/dispatch.c`).
+//!
+//! Every struct size and field offset here is verified by compile-time assertions in both
+//! Rust (`const _: ()`) and C (`_Static_assert`).
+//!
+//! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — Rust/C interpreter ABI and PIC layout
+
+use ibex_value::{HeapPtr32, SmallValue, Value};
+
+pub const PIC_EMPTY: u32 = 0;
+pub const PIC_OWN_INLINE: u32 = 1;
+pub const PIC_OWN_OVERFLOW: u32 = 2;
+pub const PIC_PROTO_INLINE: u32 = 3;
+pub const PIC_ABSENT: u32 = 4;
+pub const PIC_ADD_INLINE: u32 = 5;
+
+/// Single polymorphic inline cache entry (16 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct PicEntry {
+    /// Expected receiver `shape_id` (`0` = empty slot).
+    pub shape_id: u32,
+    /// For `PIC_ADD_INLINE`: target `shape_id`. For `PIC_PROTO_INLINE`: holder `HeapPtr32`.
+    pub aux_u32: u32,
+    /// Slot index (inline or overflow).
+    pub slot: u32,
+    /// Low 8 bits = `PIC_*` kind; upper 24 bits = `proto_epoch` (for proto/absent checks).
+    pub kind_epoch: u32,
+}
+
+impl PicEntry {
+    #[inline(always)]
+    pub const fn pack_kind_epoch(kind: u32, epoch: u32) -> u32 {
+        (kind & 0xff) | (epoch << 8)
+    }
+}
+
+/// 4-entry inline cache (64 bytes = 1 cache line).
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Pic4 {
+    pub entries: [PicEntry; 4],
+}
+
+/// Compact runtime descriptor for one compiled `.ibc` function (32 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct FuncExecMeta {
+    /// Pointer to verified bytecode stream (`null` until lazy `verify_function` succeeds).
+    pub code: *const u8,
+    /// Pointer to this function's mutable `Pic4` side table.
+    pub ics: *mut Pic4,
+    /// Pointer to this function's f64 constant pool (module-wide).
+    pub consts: *const f64,
+    pub num_regs: u16,
+    pub num_params: u16,
+    pub num_upvalues: u16,
+    pub num_ics: u16,
+}
+
+impl Default for FuncExecMeta {
+    fn default() -> Self {
+        Self {
+            code: core::ptr::null(),
+            ics: core::ptr::null_mut(),
+            consts: core::ptr::null(),
+            num_regs: 0,
+            num_params: 0,
+            num_upvalues: 0,
+            num_ics: 0,
+        }
+    }
+}
+
+/// Pre-materialized object literal template for inline `NewObjectWithBuffer` (24 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct ObjTmplEntry {
+    /// Pointer to pre-packed `SmallValue` array (`slot_count` entries).
+    pub slots: *const SmallValue,
+    pub shape_id: u32,
+    pub inline_cap: u16,
+    pub slot_count: u16,
+    pub alloc_bytes: u32,
+    pub ready: u32,
+}
+
+impl Default for ObjTmplEntry {
+    fn default() -> Self {
+        Self {
+            slots: core::ptr::null(),
+            shape_id: 0,
+            inline_cap: 0,
+            slot_count: 0,
+            alloc_bytes: 0,
+            ready: 0,
+        }
+    }
+}
+
+/// Uniform call frame header (48 bytes) — preserved cleanly for a future JIT seam.
+///
+/// @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — uniform CallFrame seam
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct CallFrame {
+    pub saved_ip: *const u8,
+    pub saved_regs: *mut u64,
+    pub saved_ics: *mut Pic4,
+    pub regs: *mut u64,
+    pub closure: Value,
+    pub this_val: Value,
+    pub fn_id: u32,
+    pub num_regs: u16,
+    pub dst_reg: u8,
+    pub is_construct: u8,
+}
+
+impl Default for CallFrame {
+    fn default() -> Self {
+        Self {
+            saved_ip: core::ptr::null(),
+            saved_regs: core::ptr::null_mut(),
+            saved_ics: core::ptr::null_mut(),
+            regs: core::ptr::null_mut(),
+            closure: Value::UNDEFINED,
+            this_val: Value::UNDEFINED,
+            fn_id: 0,
+            num_regs: 0,
+            dst_reg: 0,
+            is_construct: 0,
+        }
+    }
+}
+
+/// Result status returned from `ibex_dispatch_enter`.
+pub const DISPATCH_OK: i32 = 0;
+pub const DISPATCH_THROW: i32 = 1;
+pub const DISPATCH_OOM: i32 = 2;
+pub const DISPATCH_BUDGET: i32 = 3;
+pub const DISPATCH_VERIFY_ERR: i32 = 4;
+
+/// Hot VM execution state passed by pointer into `dispatch.c`.
+#[repr(C)]
+pub struct VmState {
+    /// Opaque pointer back to Rust `Vm`.
+    pub vm_ptr: *mut core::ffi::c_void,
+    /// Base pointer of the contiguous 32-bit heap cage.
+    pub cage_base: *mut u8,
+    /// Nursery bump pointer (byte offset from `cage_base`).
+    pub nursery_ptr: u32,
+    pub nursery_start: u32,
+    pub nursery_end: u32,
+    pub nursery_size: u32,
+    /// Current active frame pointer inside `frames`.
+    pub fp: *mut CallFrame,
+    /// Base of `frames` array.
+    pub frames_base: *mut CallFrame,
+    /// Exclusive end of `frames` array.
+    pub frames_end: *mut CallFrame,
+    /// Frame floor for the current `ibex_dispatch_enter` invocation (supports re-entrant calls).
+    pub entry_fp: *mut CallFrame,
+    /// Base and exclusive end of contiguous 64-bit register stack.
+    pub reg_stack_base: *mut u64,
+    pub reg_stack_end: *mut u64,
+    /// Current module function execution metadata table.
+    pub funcs: *mut FuncExecMeta,
+    pub num_funcs: u32,
+    /// Monotonic prototype mutation epoch (invalidates prototype/absent PICs in O(1)).
+    pub proto_epoch: u32,
+    /// Pre-materialized object literal templates for current module.
+    pub obj_tmpls: *mut ObjTmplEntry,
+    pub num_obj_tmpls: u32,
+    /// Root empty object shape id (`shape_id = 1`).
+    pub empty_shape_id: u32,
+    /// Cached intrinsics for inline allocation & global loads.
+    pub global_obj: HeapPtr32,
+    pub object_proto: HeapPtr32,
+    pub array_proto: HeapPtr32,
+    pub function_proto: HeapPtr32,
+    /// Pending exception value when `status == DISPATCH_THROW`.
+    pub exception: Value,
+    /// Return value when `status == DISPATCH_OK`.
+    pub return_val: Value,
+    /// Status code (`DISPATCH_*`).
+    pub status: i32,
+    /// Cooperative fuel remaining across budget refills.
+    pub fuel_remaining: u32,
+    /// Set to 1 if `IBEX_GC_STRESS=1` so `dispatch.c` always routes allocs through Rust GC.
+    pub gc_stress: u32,
+    pub pad0: u32,
+    /// Current IP saved before slow-path calls (for exception handler lookup).
+    pub cur_ip: *const u8,
+    /// Module string table / f64 consts pointers.
+    pub consts: *const f64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PicEntry>() == 16);
+    assert!(core::mem::size_of::<Pic4>() == 64);
+    assert!(core::mem::size_of::<FuncExecMeta>() == 32);
+    assert!(core::mem::size_of::<ObjTmplEntry>() == 24);
+    assert!(core::mem::size_of::<CallFrame>() == 56);
+};

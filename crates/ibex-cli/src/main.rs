@@ -1,4 +1,69 @@
-//! `ibex3` runtime-only VM CLI (links zero parser/Oxc code; stripped binary size target < 1.3 MiB).
+//! `ibex3` — minimal, high-speed AOT bytecode runtime binary (zero parser/compiler linked).
+//!
+//! @ref LLP 0001#3-core-vm-architecture — minimal runtime binary
+
+use ibex_vm::{Vm, VmConfig};
+use std::env;
+use std::fs;
+use std::process;
+
 fn main() {
-    println!("ibex3 runtime v0.1.0");
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut path: Option<String> = None;
+    let mut print_result = false;
+    let mut no_lockdown = false;
+
+    for a in &args {
+        match a.as_str() {
+            "--print-result" => print_result = true,
+            "--no-lockdown" => no_lockdown = true,
+            "-h" | "--help" => {
+                eprintln!("Usage: ibex3 [--print-result] [--no-lockdown] <file.ibc>");
+                process::exit(0);
+            }
+            _ => {
+                if path.is_none() {
+                    path = Some(a.clone());
+                }
+            }
+        }
+    }
+
+    let Some(file_path) = path else {
+        eprintln!("Usage: ibex3 <file.ibc>");
+        process::exit(2);
+    };
+
+    let bytes = match fs::read(&file_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("ibex3: failed to read {file_path}: {e}");
+            process::exit(1);
+        }
+    };
+
+    let mut cfg = VmConfig::default();
+    if no_lockdown {
+        cfg.lockdown = false;
+    }
+
+    let mut vm = match Vm::new(cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ibex3: failed to initialize VM: {e}");
+            process::exit(1);
+        }
+    };
+
+    match vm.run_module(bytes) {
+        Ok(val) => {
+            if print_result {
+                println!("{}", vm.format_value(val));
+            }
+        }
+        Err(e) => {
+            eprintln!("ibex3: {e}");
+            process::exit(1);
+        }
+    }
 }

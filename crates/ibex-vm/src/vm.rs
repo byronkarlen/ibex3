@@ -1,0 +1,981 @@
+//! Core `Vm`, `VmRoots`, `Intrinsics`, module loading, lazy function verification,
+//! and GC-synchronized allocation & execution entrypoints.
+//!
+//! @ref LLP 0001#32-ios-safe-heap-cage-and-stop-the-world-generational-gc — exact root tracing
+//! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — lazy per-function verify_function
+
+use crate::abi::{
+    CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR,
+    FuncExecMeta, ObjTmplEntry, Pic4, VmState,
+};
+use crate::builtins::BuiltinId;
+use crate::intrinsics::init_intrinsics;
+use crate::object;
+use crate::shape::ShapeTable;
+use crate::string::{AtomTable, alloc_ascii_string, alloc_rust_string, alloc_utf16_string, heap_string_to_rust};
+use ibex_bc::{
+    ExceptionHandler, FunctionMeta, LiteralConst, verify_function, verify_module_header,
+};
+use ibex_heap::{
+    BoxedDoubleCell, CellHeader, CellKind, ClosureCell, DEFAULT_MAX_HEAP_BYTES, Heap, OutOfMemory,
+    RootVisitor, SlotVisitor,
+};
+use ibex_value::{HeapPtr32, HostCap, SmallValue, Value};
+
+pub const DEFAULT_REG_STACK_LEN: usize = 65_536;
+pub const DEFAULT_MAX_FRAMES: usize = 4_096;
+pub const DEFAULT_FUEL_SLICE: u32 = 16_384;
+
+/// All intrinsic GC object roots held by a realm.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Intrinsics {
+    pub global_obj: HeapPtr32,
+    pub object_proto: HeapPtr32,
+    pub array_proto: HeapPtr32,
+    pub function_proto: HeapPtr32,
+    pub string_proto: HeapPtr32,
+    pub number_proto: HeapPtr32,
+    pub boolean_proto: HeapPtr32,
+    pub error_proto: HeapPtr32,
+    pub type_error_proto: HeapPtr32,
+    pub range_error_proto: HeapPtr32,
+    pub reference_error_proto: HeapPtr32,
+    pub syntax_error_proto: HeapPtr32,
+    pub array_buffer_proto: HeapPtr32,
+    pub uint8_array_proto: HeapPtr32,
+    pub int32_array_proto: HeapPtr32,
+    pub float64_array_proto: HeapPtr32,
+    pub object_ctor: HeapPtr32,
+    pub array_ctor: HeapPtr32,
+    pub function_ctor: HeapPtr32,
+    pub string_ctor: HeapPtr32,
+    pub number_ctor: HeapPtr32,
+    pub boolean_ctor: HeapPtr32,
+    pub error_ctor: HeapPtr32,
+    pub type_error_ctor: HeapPtr32,
+    pub range_error_ctor: HeapPtr32,
+    pub reference_error_ctor: HeapPtr32,
+    pub syntax_error_ctor: HeapPtr32,
+    pub math_obj: HeapPtr32,
+    pub json_obj: HeapPtr32,
+    pub date_obj: HeapPtr32,
+    pub console_obj: HeapPtr32,
+    pub array_buffer_ctor: HeapPtr32,
+    pub uint8_array_ctor: HeapPtr32,
+    pub int32_array_ctor: HeapPtr32,
+    pub float64_array_ctor: HeapPtr32,
+}
+
+impl Intrinsics {
+    fn visit(&mut self, v: &mut dyn SlotVisitor) {
+        for ptr in [
+            &mut self.global_obj,
+            &mut self.object_proto,
+            &mut self.array_proto,
+            &mut self.function_proto,
+            &mut self.string_proto,
+            &mut self.number_proto,
+            &mut self.boolean_proto,
+            &mut self.error_proto,
+            &mut self.type_error_proto,
+            &mut self.range_error_proto,
+            &mut self.reference_error_proto,
+            &mut self.syntax_error_proto,
+            &mut self.array_buffer_proto,
+            &mut self.uint8_array_proto,
+            &mut self.int32_array_proto,
+            &mut self.float64_array_proto,
+            &mut self.object_ctor,
+            &mut self.array_ctor,
+            &mut self.function_ctor,
+            &mut self.string_ctor,
+            &mut self.number_ctor,
+            &mut self.boolean_ctor,
+            &mut self.error_ctor,
+            &mut self.type_error_ctor,
+            &mut self.range_error_ctor,
+            &mut self.reference_error_ctor,
+            &mut self.syntax_error_ctor,
+            &mut self.math_obj,
+            &mut self.json_obj,
+            &mut self.date_obj,
+            &mut self.console_obj,
+            &mut self.array_buffer_ctor,
+            &mut self.uint8_array_ctor,
+            &mut self.int32_array_ctor,
+            &mut self.float64_array_ctor,
+        ] {
+            v.visit_ptr(ptr);
+        }
+    }
+}
+
+/// Pre-interned common property atoms for O(1) builtin and VM access.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct WellKnownAtoms {
+    pub length: u32,
+    pub prototype: u32,
+    pub constructor: u32,
+    pub name: u32,
+    pub message: u32,
+    pub to_string: u32,
+    pub value_of: u32,
+    pub byte_length: u32,
+    pub byte_offset: u32,
+    pub buffer: u32,
+    pub proto_key: u32,
+}
+
+/// All GC roots owned by a `Vm`, separated from `Heap` for borrow-clean GC tracing.
+pub struct VmRoots {
+    pub reg_stack: Box<[Value]>,
+    pub frames: Box<[CallFrame]>,
+    pub active_frames: usize,
+    pub handles: Vec<Value>,
+    pub intrinsics: Intrinsics,
+    pub atoms: AtomTable,
+    pub mod_strings: Vec<HeapPtr32>,
+    pub obj_tmpl_slots: Vec<Box<[SmallValue]>>,
+    pub pending_exception: Value,
+}
+
+impl RootVisitor for VmRoots {
+    fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
+        // 1. Visit active call frames and the contiguous live prefix of reg_stack.
+        let mut reg_high_water = 0usize;
+        let base_addr = self.reg_stack.as_ptr() as usize;
+        for f in &mut self.frames[..self.active_frames] {
+            v.visit_value(&mut f.closure);
+            v.visit_value(&mut f.this_val);
+            if !f.regs.is_null() {
+                let start = (f.regs as usize - base_addr) / core::mem::size_of::<Value>();
+                let end = start + (f.num_regs as usize);
+                if end > reg_high_water {
+                    reg_high_water = end;
+                }
+            }
+        }
+        let limit = reg_high_water.min(self.reg_stack.len());
+        for slot in &mut self.reg_stack[..limit] {
+            v.visit_value(slot);
+        }
+        // 2. Rust-side temporary GC handles.
+        for h in &mut self.handles {
+            v.visit_value(h);
+        }
+        // 3. Realm intrinsics.
+        self.intrinsics.visit(v);
+        // 4. Cached atom string cells.
+        for c in &mut self.atoms.cells {
+            v.visit_ptr(c);
+        }
+        // 5. Lazily materialized module string cells.
+        for s in &mut self.mod_strings {
+            v.visit_ptr(s);
+        }
+        // 6. Pre-materialized object template slots.
+        for tmpl in &mut self.obj_tmpl_slots {
+            for sv in tmpl.iter_mut() {
+                v.visit_small_value(sv);
+            }
+        }
+        // 7. Pending exception.
+        v.visit_value(&mut self.pending_exception);
+    }
+}
+
+/// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.
+pub struct LoadedModule {
+    pub bytes: Box<[u8]>,
+    pub funcs: Box<[FuncExecMeta]>,
+    pub func_metas: Vec<FunctionMeta>,
+    pub ics_storage: Vec<Box<[Pic4]>>,
+    pub consts: Box<[f64]>,
+    pub mod_str_atoms: Vec<u32>,
+    pub obj_tmpls: Box<[ObjTmplEntry]>,
+    pub verified: Vec<bool>,
+    pub entry_func: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum VmError {
+    Verify(String),
+    Thrown(String),
+    OutOfMemory,
+    BudgetExceeded,
+    Internal(String),
+}
+
+impl core::fmt::Display for VmError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Verify(s) => write!(f, "verify error: {s}"),
+            Self::Thrown(s) => write!(f, "uncaught exception: {s}"),
+            Self::OutOfMemory => write!(f, "out of memory"),
+            Self::BudgetExceeded => write!(f, "execution budget exceeded"),
+            Self::Internal(s) => write!(f, "internal error: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for VmError {}
+
+pub type HostCapFn = Box<dyn FnMut(&mut Vm, HostCap, &[Value]) -> Result<Value, Value>>;
+pub type PrintSinkFn = Box<dyn FnMut(&str)>;
+
+pub struct VmConfig {
+    pub max_heap_bytes: usize,
+    pub fuel_budget: u32,
+    pub lockdown: bool,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            fuel_budget: u32::MAX,
+            lockdown: true,
+        }
+    }
+}
+
+unsafe extern "C" {
+    pub(crate) fn ibex_dispatch_enter(
+        state: *mut VmState,
+        ip: *const u8,
+        regs: *mut u64,
+        cage: *mut u8,
+        ics: *mut Pic4,
+        budget: u32,
+    ) -> i32;
+}
+
+pub struct Vm {
+    pub heap: Heap,
+    pub roots: VmRoots,
+    pub shapes: ShapeTable,
+    pub wk: WellKnownAtoms,
+    pub state: Box<VmState>,
+    pub module: Option<LoadedModule>,
+    pub host_cap_handler: Option<HostCapFn>,
+    pub locked_down: bool,
+    pub start_instant: std::time::Instant,
+    pub rng_state: u64,
+    pub print_sink: Option<PrintSinkFn>,
+}
+
+impl Vm {
+    pub fn new(cfg: VmConfig) -> Result<Self, VmError> {
+        let heap = Heap::new(cfg.max_heap_bytes)
+            .map_err(|e| VmError::Internal(e.to_owned()))?;
+        let mut reg_stack = vec![Value::UNDEFINED; DEFAULT_REG_STACK_LEN].into_boxed_slice();
+        let mut frames = vec![CallFrame::default(); DEFAULT_MAX_FRAMES].into_boxed_slice();
+        let cage_base = heap.cage_base();
+        let nursery_start = heap.nursery_start;
+        let nursery_end = heap.nursery_end;
+        let nursery_ptr = heap.nursery_ptr;
+        let gc_stress = if heap.gc_stress { 1 } else { 0 };
+
+        let state = Box::new(VmState {
+            vm_ptr: core::ptr::null_mut(),
+            cage_base,
+            nursery_ptr,
+            nursery_start,
+            nursery_end,
+            nursery_size: nursery_end - nursery_start,
+            fp: frames.as_mut_ptr(),
+            frames_base: frames.as_mut_ptr(),
+            frames_end: unsafe { frames.as_mut_ptr().add(frames.len()) },
+            entry_fp: frames.as_mut_ptr(),
+            reg_stack_base: reg_stack.as_mut_ptr() as *mut u64,
+            reg_stack_end: unsafe { (reg_stack.as_mut_ptr() as *mut u64).add(reg_stack.len()) },
+            funcs: core::ptr::null_mut(),
+            num_funcs: 0,
+            proto_epoch: 1,
+            obj_tmpls: core::ptr::null_mut(),
+            num_obj_tmpls: 0,
+            empty_shape_id: 1,
+            global_obj: HeapPtr32::NULL,
+            object_proto: HeapPtr32::NULL,
+            array_proto: HeapPtr32::NULL,
+            function_proto: HeapPtr32::NULL,
+            exception: Value::UNDEFINED,
+            return_val: Value::UNDEFINED,
+            status: DISPATCH_OK,
+            fuel_remaining: cfg.fuel_budget,
+            gc_stress,
+            pad0: 0,
+            cur_ip: core::ptr::null(),
+            consts: core::ptr::null(),
+        });
+
+        let mut atoms = AtomTable::new();
+        let wk = WellKnownAtoms {
+            length: atoms.intern("length"),
+            prototype: atoms.intern("prototype"),
+            constructor: atoms.intern("constructor"),
+            name: atoms.intern("name"),
+            message: atoms.intern("message"),
+            to_string: atoms.intern("toString"),
+            value_of: atoms.intern("valueOf"),
+            byte_length: atoms.intern("byteLength"),
+            byte_offset: atoms.intern("byteOffset"),
+            buffer: atoms.intern("buffer"),
+            proto_key: atoms.intern("__proto__"),
+        };
+
+        let mut vm = Self {
+            heap,
+            roots: VmRoots {
+                reg_stack,
+                frames,
+                active_frames: 0,
+                handles: Vec::with_capacity(64),
+                intrinsics: Intrinsics::default(),
+                atoms,
+                mod_strings: Vec::new(),
+                obj_tmpl_slots: Vec::new(),
+                pending_exception: Value::UNDEFINED,
+            },
+            shapes: ShapeTable::new(),
+            wk,
+            state,
+            module: None,
+            host_cap_handler: None,
+            locked_down: false,
+            start_instant: std::time::Instant::now(),
+            rng_state: 0x9e37_79b9_7f4a_7c15,
+            print_sink: None,
+        };
+
+        init_intrinsics(&mut vm).map_err(|_| VmError::OutOfMemory)?;
+        if cfg.lockdown {
+            vm.lockdown_intrinsics();
+        }
+        vm.sync_state_from_heap();
+        Ok(vm)
+    }
+
+    #[inline(always)]
+    pub fn push_root(&mut self, v: Value) -> usize {
+        let idx = self.roots.handles.len();
+        self.roots.handles.push(v);
+        idx
+    }
+
+    #[inline(always)]
+    pub fn root_at(&self, idx: usize) -> Value {
+        self.roots.handles[idx]
+    }
+
+    #[inline(always)]
+    pub fn set_root(&mut self, idx: usize, v: Value) {
+        self.roots.handles[idx] = v;
+    }
+
+    #[inline(always)]
+    pub fn pop_roots(&mut self, saved_len: usize) {
+        self.roots.handles.truncate(saved_len);
+    }
+
+    #[inline(always)]
+    pub fn sync_heap_from_state(&mut self) {
+        self.heap.nursery_ptr = self.state.nursery_ptr;
+        if self.state.fp >= self.state.frames_base {
+            let depth = (self.state.fp as usize - self.state.frames_base as usize)
+                / core::mem::size_of::<CallFrame>();
+            if self.roots.active_frames > 0 || depth > 0 {
+                self.roots.active_frames = (depth + 1).min(self.roots.frames.len());
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn sync_state_from_heap(&mut self) {
+        self.state.nursery_ptr = self.heap.nursery_ptr;
+        self.state.cage_base = self.heap.cage_base();
+        self.state.global_obj = self.roots.intrinsics.global_obj;
+        self.state.object_proto = self.roots.intrinsics.object_proto;
+        self.state.array_proto = self.roots.intrinsics.array_proto;
+        self.state.function_proto = self.roots.intrinsics.function_proto;
+        self.state.proto_epoch = self.shapes.proto_epoch;
+    }
+
+    /// GC-safe allocation synchronized with `VmState`.
+    pub fn alloc_gc(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
+        self.sync_heap_from_state();
+        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let ptr = self.heap.alloc_gc(size, &mut self.roots)?;
+        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
+            // Invalidate any prototype-holder PIC entries whose HeapPtr32 moved during GC.
+            self.shapes.bump_proto_epoch();
+        }
+        self.sync_state_from_heap();
+        Ok(ptr)
+    }
+
+    /// Pack a 64-bit `Value` into a 32-bit `SmallValue`, allocating a `BoxedDouble` if needed.
+    #[inline]
+    pub fn pack_small_value(&mut self, v: Value) -> Result<SmallValue, OutOfMemory> {
+        match SmallValue::try_pack_inline(v) {
+            Ok(sv) => Ok(sv),
+            Err(n) => {
+                let ptr = self.alloc_gc(core::mem::size_of::<BoxedDoubleCell>())?;
+                unsafe {
+                    let cell = self.heap.ptr_to_raw(ptr) as *mut BoxedDoubleCell;
+                    (*cell).header = CellHeader::new(CellKind::BoxedDouble, 0, 0, 0);
+                    (*cell).value = if n.is_nan() {
+                        f64::from_bits(ibex_value::CANONICAL_NAN_BITS)
+                    } else {
+                        n
+                    };
+                }
+                Ok(SmallValue::from_boxed_double(ptr))
+            }
+        }
+    }
+
+    /// Unpack a 32-bit `SmallValue` into a 64-bit `Value`.
+    #[inline(always)]
+    pub fn unpack_small_value(&self, sv: SmallValue) -> Value {
+        match sv.unpack_inline() {
+            Ok(v) => v,
+            Err(ptr) => unsafe {
+                let cell = &*(self.heap.ptr_to_raw(ptr) as *const BoxedDoubleCell);
+                Value(cell.value.to_bits())
+            },
+        }
+    }
+
+    pub fn alloc_str(&mut self, s: &str) -> Result<HeapPtr32, OutOfMemory> {
+        self.sync_heap_from_state();
+        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let ptr = alloc_rust_string(&mut self.heap, s, &mut self.roots)?;
+        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
+            self.shapes.bump_proto_epoch();
+        }
+        self.sync_state_from_heap();
+        Ok(ptr)
+    }
+
+    pub fn alloc_ascii(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
+        self.sync_heap_from_state();
+        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let ptr = alloc_ascii_string(&mut self.heap, bytes, &mut self.roots)?;
+        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
+            self.shapes.bump_proto_epoch();
+        }
+        self.sync_state_from_heap();
+        Ok(ptr)
+    }
+
+    pub fn alloc_utf16(&mut self, units: &[u16]) -> Result<HeapPtr32, OutOfMemory> {
+        self.sync_heap_from_state();
+        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let ptr = alloc_utf16_string(&mut self.heap, units, &mut self.roots)?;
+        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
+            self.shapes.bump_proto_epoch();
+        }
+        self.sync_state_from_heap();
+        Ok(ptr)
+    }
+
+    /// Complete shared intrinsic-graph hardening (`immutable_prototype` + frozen intrinsics).
+    ///
+    /// @ref LLP 0001#5-capability-security-invariants-phase-1 — complete shared intrinsic-graph hardening
+    pub fn lockdown_intrinsics(&mut self) {
+        let protos = [
+            self.roots.intrinsics.object_proto,
+            self.roots.intrinsics.array_proto,
+            self.roots.intrinsics.function_proto,
+            self.roots.intrinsics.string_proto,
+            self.roots.intrinsics.number_proto,
+            self.roots.intrinsics.boolean_proto,
+            self.roots.intrinsics.error_proto,
+            self.roots.intrinsics.type_error_proto,
+            self.roots.intrinsics.range_error_proto,
+            self.roots.intrinsics.reference_error_proto,
+            self.roots.intrinsics.syntax_error_proto,
+            self.roots.intrinsics.array_buffer_proto,
+            self.roots.intrinsics.uint8_array_proto,
+            self.roots.intrinsics.int32_array_proto,
+            self.roots.intrinsics.float64_array_proto,
+            self.roots.intrinsics.math_obj,
+            self.roots.intrinsics.json_obj,
+            self.roots.intrinsics.date_obj,
+            self.roots.intrinsics.object_ctor,
+            self.roots.intrinsics.array_ctor,
+            self.roots.intrinsics.function_ctor,
+            self.roots.intrinsics.string_ctor,
+            self.roots.intrinsics.number_ctor,
+            self.roots.intrinsics.boolean_ctor,
+            self.roots.intrinsics.error_ctor,
+            self.roots.intrinsics.type_error_ctor,
+            self.roots.intrinsics.range_error_ctor,
+            self.roots.intrinsics.reference_error_ctor,
+            self.roots.intrinsics.syntax_error_ctor,
+            self.roots.intrinsics.array_buffer_ctor,
+            self.roots.intrinsics.uint8_array_ctor,
+            self.roots.intrinsics.int32_array_ctor,
+            self.roots.intrinsics.float64_array_ctor,
+        ];
+        for ptr in protos {
+            if !ptr.is_null() {
+                object::freeze_intrinsic(self, ptr);
+            }
+        }
+        self.shapes.bump_proto_epoch();
+        self.locked_down = true;
+        self.sync_state_from_heap();
+    }
+
+    /// Expose a global property on `globalThis` (used by host/tests to inject a `HostCap` or API).
+    pub fn set_global(&mut self, name: &str, val: Value) -> Result<(), VmError> {
+        let atom = self.roots.atoms.intern(name);
+        let g = self.roots.intrinsics.global_obj;
+        object::put_own_prop_unchecked(self, g, atom, val).map_err(|_| VmError::OutOfMemory)
+    }
+
+    pub fn get_global(&mut self, name: &str) -> Value {
+        let Some(atom) = self.roots.atoms.lookup(name) else {
+            return Value::UNDEFINED;
+        };
+        let g = self.roots.intrinsics.global_obj;
+        object::get_prop_by_atom(self, Value::from_object(g), atom)
+    }
+
+    /// Stage 1 load: O(1) header verification + lazy function metadata table (zero eager verify or string interning!).
+    pub fn load_module(&mut self, ibc_bytes: Vec<u8>) -> Result<(), VmError> {
+        let bytes = ibc_bytes.into_boxed_slice();
+        let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        let nf = view.header.num_functions as usize;
+        let ns = view.header.num_strings as usize;
+        let nc = view.header.num_consts as usize;
+        let no = view.header.num_obj_tmpls as usize;
+        let entry_func = view.header.entry_func;
+
+        let mut consts = Vec::with_capacity(nc);
+        for i in 0..nc {
+            consts.push(view.const_f64(i as u16).unwrap_or(f64::NAN));
+        }
+        let consts = consts.into_boxed_slice();
+        let consts_ptr = consts.as_ptr();
+
+        let mut func_metas = Vec::with_capacity(nf);
+        let mut funcs = Vec::with_capacity(nf);
+        let mut ics_storage = Vec::with_capacity(nf);
+        for i in 0..nf {
+            let meta = view
+                .function_meta(i as u32)
+                .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
+            let mut ics = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
+            let ics_ptr = ics.as_mut_ptr();
+            funcs.push(FuncExecMeta {
+                code: core::ptr::null(), // verified lazily on first call!
+                ics: ics_ptr,
+                consts: consts_ptr,
+                num_regs: meta.num_regs,
+                num_params: meta.num_params,
+                num_upvalues: meta.num_upvalues,
+                num_ics: meta.num_ics,
+            });
+            func_metas.push(meta);
+            ics_storage.push(ics);
+        }
+        let mut funcs = funcs.into_boxed_slice();
+        let mut obj_tmpls = vec![ObjTmplEntry::default(); no].into_boxed_slice();
+
+        self.roots.mod_strings = vec![HeapPtr32::NULL; ns];
+        self.roots.obj_tmpl_slots = vec![Vec::new().into_boxed_slice(); no];
+
+        self.state.funcs = funcs.as_mut_ptr();
+        self.state.num_funcs = nf as u32;
+        self.state.obj_tmpls = obj_tmpls.as_mut_ptr();
+        self.state.num_obj_tmpls = no as u32;
+        self.state.consts = consts_ptr;
+
+        self.module = Some(LoadedModule {
+            bytes,
+            funcs,
+            func_metas,
+            ics_storage,
+            consts,
+            mod_str_atoms: vec![u32::MAX; ns],
+            obj_tmpls,
+            verified: vec![false; nf],
+            entry_func,
+        });
+        Ok(())
+    }
+
+    /// Stage 2 lazy verification on first invocation of `fn_id`.
+    pub fn ensure_verified(&mut self, fn_id: u32) -> Result<*const u8, VmError> {
+        let m = self
+            .module
+            .as_mut()
+            .ok_or_else(|| VmError::Internal("no module loaded".into()))?;
+        let idx = fn_id as usize;
+        if idx >= m.funcs.len() {
+            return Err(VmError::Verify(format!("fn_id {fn_id} out of bounds")));
+        }
+        if m.verified[idx] {
+            return Ok(m.funcs[idx].code);
+        }
+        let view = verify_module_header(&m.bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        verify_function(&view, fn_id).map_err(|e| VmError::Verify(e.to_string()))?;
+        let code = view
+            .function_code(&m.func_metas[idx])
+            .ok_or_else(|| VmError::Verify("code out of bounds".into()))?;
+        let ptr = code.as_ptr();
+        m.funcs[idx].code = ptr;
+        m.verified[idx] = true;
+        Ok(ptr)
+    }
+
+    /// Lazily resolve a module string ID into a realm `AtomId`.
+    pub fn resolve_mod_atom(&mut self, mod_str_id: u32) -> u32 {
+        let m = self.module.as_mut().expect("module loaded");
+        let idx = mod_str_id as usize;
+        if m.mod_str_atoms[idx] != u32::MAX {
+            return m.mod_str_atoms[idx];
+        }
+        let view = verify_module_header(&m.bytes).expect("verified header");
+        let se = view.string_entry(mod_str_id).expect("verified str id");
+        let atom = if !se.is_two_byte {
+            let s = core::str::from_utf8(se.raw).unwrap_or("");
+            self.roots.atoms.intern(s)
+        } else {
+            let units: Vec<u16> = se
+                .raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            let s = String::from_utf16_lossy(&units);
+            self.roots.atoms.intern(&s)
+        };
+        m.mod_str_atoms[idx] = atom;
+        atom
+    }
+
+    /// Lazily materialize a module string ID into a heap string `HeapPtr32` (cached across calls).
+    pub fn get_mod_string(&mut self, mod_str_id: u32) -> Result<HeapPtr32, OutOfMemory> {
+        let idx = mod_str_id as usize;
+        if !self.roots.mod_strings[idx].is_null() {
+            return Ok(self.roots.mod_strings[idx]);
+        }
+        let (raw_copy, is_two_byte) = {
+            let m = self.module.as_ref().expect("module loaded");
+            let view = verify_module_header(&m.bytes).expect("verified header");
+            let se = view.string_entry(mod_str_id).expect("verified str id");
+            (se.raw.to_vec(), se.is_two_byte)
+        };
+        let ptr = if !is_two_byte {
+            self.alloc_ascii(&raw_copy)?
+        } else {
+            let units: Vec<u16> = raw_copy
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            self.alloc_utf16(&units)?
+        };
+        self.roots.mod_strings[idx] = ptr;
+        Ok(ptr)
+    }
+
+    /// Lazily materialize an object literal template for inline `NewObjectWithBuffer`.
+    pub fn ensure_obj_template(&mut self, tmpl_id: u16) -> Result<(), OutOfMemory> {
+        let idx = tmpl_id as usize;
+        if self.module.as_ref().unwrap().obj_tmpls[idx].ready != 0 {
+            return Ok(());
+        }
+        let entries = {
+            let m = self.module.as_ref().unwrap();
+            let view = verify_module_header(&m.bytes).expect("verified header");
+            view.obj_template(tmpl_id).expect("verified obj tmpl")
+        };
+        let mut shape_id = self.shapes.root_shape_id();
+        let mut slots = Vec::with_capacity(entries.len());
+        let saved = self.roots.handles.len();
+        for (str_id, lit) in entries {
+            let atom = self.resolve_mod_atom(str_id);
+            if let Some((next_shape, _slot)) =
+                self.shapes.transition_add(shape_id, atom, crate::shape::PROP_DEFAULT)
+            {
+                shape_id = next_shape;
+            }
+            let val = match lit {
+                LiteralConst::Undefined => Value::UNDEFINED,
+                LiteralConst::Null => Value::NULL,
+                LiteralConst::Bool(b) => Value::from_bool(b),
+                LiteralConst::F64(n) => Value::from_f64(n),
+                LiteralConst::Str(sid) => {
+                    let sptr = self.get_mod_string(sid)?;
+                    Value::from_string(sptr)
+                }
+            };
+            self.push_root(val);
+            let sv = self.pack_small_value(val)?;
+            slots.push(sv);
+        }
+        self.pop_roots(saved);
+        let slot_count = slots.len() as u16;
+        let inline_cap = slot_count.max(4);
+        let alloc_bytes = ibex_heap::object_size(inline_cap) as u32;
+        let boxed = slots.into_boxed_slice();
+        let slots_ptr = boxed.as_ptr();
+        self.roots.obj_tmpl_slots[idx] = boxed;
+        let m = self.module.as_mut().unwrap();
+        m.obj_tmpls[idx] = ObjTmplEntry {
+            slots: slots_ptr,
+            shape_id,
+            inline_cap,
+            slot_count,
+            alloc_bytes,
+            ready: 1,
+        };
+        Ok(())
+    }
+
+    /// Load and execute an `.ibc` module's entry function, returning its result `Value`.
+    pub fn run_module(&mut self, ibc_bytes: Vec<u8>) -> Result<Value, VmError> {
+        self.load_module(ibc_bytes)?;
+        let entry_fn = self.module.as_ref().unwrap().entry_func;
+        let code_ptr = self.ensure_verified(entry_fn)?;
+
+        // Allocate entry closure cell
+        let cl_ptr = self
+            .alloc_gc(ibex_heap::closure_size(0))
+            .map_err(|_| VmError::OutOfMemory)?;
+        unsafe {
+            let cl = self.heap.ptr_to_raw(cl_ptr) as *mut ClosureCell;
+            (*cl).header = CellHeader::new(CellKind::Closure, 0, 0, entry_fn);
+            (*cl).proto = self.roots.intrinsics.function_proto;
+            (*cl).instance_shape = 0;
+            (*cl).props = HeapPtr32::NULL;
+            (*cl).module_id = 0;
+        }
+        let closure_val = Value::from_object(cl_ptr);
+        let this_val = Value::from_object(self.roots.intrinsics.global_obj);
+        self.enter_closure(entry_fn, code_ptr, closure_val, this_val, &[])
+    }
+
+    /// Invoke any callable JS `Value` (JS closure or native builtin) — supports re-entrant calls from builtins like `Array.prototype.map`!
+    pub fn call_value(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, Value> {
+        if !callee.is_object() {
+            return Err(self.make_type_error("value is not a function"));
+        }
+        let ptr = callee.as_ptr().unwrap();
+        let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        match hdr.kind() {
+            Some(CellKind::Closure) => {
+                let fn_id = hdr.extra;
+                let code_ptr = match self.ensure_verified(fn_id) {
+                    Ok(p) => p,
+                    Err(e) => return Err(self.make_type_error(&e.to_string())),
+                };
+                match self.enter_closure(fn_id, code_ptr, callee, this_val, args) {
+                    Ok(v) => Ok(v),
+                    Err(VmError::Thrown(_)) => Err(self.roots.pending_exception),
+                    Err(e) => Err(self.make_type_error(&e.to_string())),
+                }
+            }
+            Some(CellKind::NativeFn) => {
+                let (extra, bound_cap) = unsafe {
+                    let nf = &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::NativeFnCell);
+                    (nf.header.extra, nf.bound_cap)
+                };
+                let bid = BuiltinId::from_u32(extra);
+                crate::builtins::call_builtin(self, bid, this_val, args, bound_cap)
+            }
+            _ => Err(self.make_type_error("value is not a function")),
+        }
+    }
+
+    fn enter_closure(
+        &mut self,
+        fn_id: u32,
+        code_ptr: *const u8,
+        closure_val: Value,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, VmError> {
+        let (num_regs, ics_ptr) = {
+            let m = self.module.as_ref().unwrap();
+            let fm = &m.funcs[fn_id as usize];
+            (fm.num_regs as usize, fm.ics)
+        };
+
+        // Compute disjoint register base above any currently active frame (for re-entrant calls!)
+        let prev_active = self.roots.active_frames;
+        let prev_entry_fp = self.state.entry_fp;
+        let prev_fp = self.state.fp;
+        let reg_offset = if prev_active == 0 {
+            0
+        } else {
+            let top = &self.roots.frames[prev_active - 1];
+            let base_addr = self.roots.reg_stack.as_ptr() as usize;
+            ((top.regs as usize - base_addr) / core::mem::size_of::<Value>())
+                + (top.num_regs as usize)
+        };
+        if reg_offset + num_regs > self.roots.reg_stack.len()
+            || prev_active >= self.roots.frames.len()
+        {
+            return Err(VmError::Thrown("RangeError: maximum call stack size exceeded".into()));
+        }
+
+        // Copy arguments and clear remaining registers to Undefined.
+        let copy_n = args.len().min(num_regs);
+        self.roots.reg_stack[reg_offset..reg_offset + copy_n].copy_from_slice(&args[..copy_n]);
+        for r in &mut self.roots.reg_stack[reg_offset + copy_n..reg_offset + num_regs] {
+            *r = Value::UNDEFINED;
+        }
+
+        let regs_ptr = unsafe { self.roots.reg_stack.as_mut_ptr().add(reg_offset) as *mut u64 };
+        let frame_ptr = unsafe { self.roots.frames.as_mut_ptr().add(prev_active) };
+        unsafe {
+            *frame_ptr = CallFrame {
+                saved_ip: core::ptr::null(),
+                saved_regs: core::ptr::null_mut(),
+                saved_ics: core::ptr::null_mut(),
+                regs: regs_ptr,
+                closure: closure_val,
+                this_val,
+                fn_id,
+                num_regs: num_regs as u16,
+                dst_reg: 0,
+                is_construct: 0,
+            };
+        }
+        self.roots.active_frames = prev_active + 1;
+        self.state.fp = frame_ptr;
+        self.state.entry_fp = frame_ptr;
+        self.state.status = DISPATCH_OK;
+        self.state.vm_ptr = (self as *mut Vm) as *mut core::ffi::c_void;
+        self.sync_state_from_heap();
+
+        let state_ptr: *mut VmState = &mut *self.state;
+        let cage_ptr = self.state.cage_base;
+        let budget = self.state.fuel_remaining.clamp(1, DEFAULT_FUEL_SLICE);
+        let status = unsafe {
+            ibex_dispatch_enter(state_ptr, code_ptr, regs_ptr, cage_ptr, ics_ptr, budget)
+        };
+
+        self.sync_heap_from_state();
+        self.roots.active_frames = prev_active;
+        self.state.entry_fp = prev_entry_fp;
+        self.state.fp = prev_fp;
+
+        match status {
+            DISPATCH_OK => Ok(self.state.return_val),
+            DISPATCH_THROW => {
+                let exc = self.state.exception;
+                self.roots.pending_exception = exc;
+                let msg = self.format_value(exc);
+                Err(VmError::Thrown(msg))
+            }
+            DISPATCH_OOM => Err(VmError::OutOfMemory),
+            DISPATCH_BUDGET => Err(VmError::BudgetExceeded),
+            DISPATCH_VERIFY_ERR => Err(VmError::Verify("bytecode verification failed".into())),
+            other => Err(VmError::Internal(format!("unexpected dispatch status {other}"))),
+        }
+    }
+
+    pub fn make_type_error(&mut self, msg: &str) -> Value {
+        let proto = self.roots.intrinsics.type_error_proto;
+        self.make_error_with_proto(proto, "TypeError", msg)
+    }
+
+    pub fn make_range_error(&mut self, msg: &str) -> Value {
+        let proto = self.roots.intrinsics.range_error_proto;
+        self.make_error_with_proto(proto, "RangeError", msg)
+    }
+
+    pub fn make_error_with_proto(&mut self, proto: HeapPtr32, name: &str, msg: &str) -> Value {
+        let Ok(obj) = object::alloc_object_with_proto(self, proto, 4) else {
+            return Value::UNDEFINED;
+        };
+        let saved = self.push_root(Value::from_object(obj));
+        if let Ok(ns) = self.alloc_str(name) {
+            let cur_obj = self.root_at(saved).as_ptr().unwrap();
+            let _ = object::put_own_prop_unchecked(self, cur_obj, self.wk.name, Value::from_string(ns));
+        }
+        if let Ok(ms) = self.alloc_str(msg) {
+            let cur_obj = self.root_at(saved).as_ptr().unwrap();
+            let _ = object::put_own_prop_unchecked(self, cur_obj, self.wk.message, Value::from_string(ms));
+        }
+        let res = self.root_at(saved);
+        self.pop_roots(saved);
+        res
+    }
+
+    /// Format any JS `Value` to a human-readable string (for exceptions, `print`, `toString`).
+    pub fn format_value(&mut self, v: Value) -> String {
+        if let Some(n) = v.as_f64() {
+            return crate::string::js_f64_to_string(n);
+        }
+        if v.is_undefined() {
+            return "undefined".into();
+        }
+        if v.is_null() {
+            return "null".into();
+        }
+        if let Some(b) = v.as_bool() {
+            return if b { "true" } else { "false" }.into();
+        }
+        if v.is_string() {
+            return unsafe { heap_string_to_rust(self.heap.cage_base(), v.as_ptr().unwrap()) };
+        }
+        if let Some(cap) = v.as_host_cap() {
+            return format!("[HostCap#{}]", cap.0);
+        }
+        if v.is_object() {
+            let ptr = v.as_ptr().unwrap();
+            let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
+            if hdr.kind() == Some(CellKind::Object) {
+                let name = object::get_prop_by_atom(self, v, self.wk.name);
+                let msg = object::get_prop_by_atom(self, v, self.wk.message);
+                if name.is_string() && msg.is_string() {
+                    let ns = unsafe { heap_string_to_rust(self.heap.cage_base(), name.as_ptr().unwrap()) };
+                    let ms = unsafe { heap_string_to_rust(self.heap.cage_base(), msg.as_ptr().unwrap()) };
+                    return format!("{ns}: {ms}");
+                }
+            } else if hdr.kind() == Some(CellKind::Array) {
+                let len = hdr.extra as usize;
+                let mut parts = Vec::with_capacity(len.min(32));
+                for i in 0..len {
+                    let elem = object::array_get(self, ptr, i);
+                    if elem.is_undefined() || elem.is_null() {
+                        parts.push(String::new());
+                    } else {
+                        parts.push(self.format_value(elem));
+                    }
+                }
+                return parts.join(",");
+            }
+            return "[object Object]".into();
+        }
+        "undefined".into()
+    }
+
+    pub fn lookup_exception_handler(&self, fn_id: u32, pc: u32) -> Option<ExceptionHandler> {
+        let m = self.module.as_ref()?;
+        let meta = m.func_metas.get(fn_id as usize)?;
+        let view = verify_module_header(&m.bytes).ok()?;
+        for i in 0..meta.exc_count {
+            let h = view.exception_handler(meta.exc_start + (i as u32))?;
+            if pc >= h.try_start && pc < h.try_end {
+                return Some(h);
+            }
+        }
+        None
+    }
+}

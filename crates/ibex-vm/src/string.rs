@@ -1,0 +1,371 @@
+//! 1-byte ASCII/Latin-1 and 2-byte UTF-16 heap strings, interned property atoms,
+//! and SIMD-accelerated ASCII validation/comparison helpers.
+//!
+//! @ref LLP 0001#3-core-vm-architecture — 1-byte/2-byte strings and SIMD ASCII
+
+use ibex_heap::{
+    CellHeader, CellKind, FLAG_EXTERNAL, FLAG_TWO_BYTE, Heap, LARGE_PAYLOAD_THRESHOLD, OutOfMemory,
+    RootVisitor, StringExternalCell, StringInlineCell, string_inline_size,
+};
+use ibex_value::{HeapPtr32, Value};
+use std::collections::HashMap;
+
+/// Fast FNV-1a 32-bit hash matching `ibex_bc::format::fnv1a_str`.
+#[inline]
+pub fn fnv1a_bytes(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Fast ASCII check using portable SWAR (64-bit word mask) — auto-vectorizes cleanly to SSE2/AVX2/NEON.
+#[inline]
+pub fn is_all_ascii(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let len = bytes.len();
+    while i + 8 <= len {
+        let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+        if (w & 0x8080_8080_8080_8080) != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    while i < len {
+        if (bytes[i] & 0x80) != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Read the raw payload slice, `is_two_byte`, `utf16_len`, and `hash` of any heap string cell.
+///
+/// # Safety
+/// `ptr` must point to a valid `StringInline` or `StringExternal` cell inside `cage_base`.
+#[inline]
+pub unsafe fn string_parts<'a>(cage_base: *const u8, ptr: HeapPtr32) -> (&'a [u8], bool, u32, u32) {
+    let p = unsafe { cage_base.add(ptr.0 as usize) };
+    let hdr = unsafe { *(p as *const CellHeader) };
+    let is_two_byte = (hdr.flags() & FLAG_TWO_BYTE) != 0;
+    let utf16_len = hdr.extra;
+    if hdr.kind() == Some(CellKind::StringInline) {
+        let s = unsafe { &*(p as *const StringInlineCell) };
+        let raw = unsafe {
+            core::slice::from_raw_parts(
+                p.add(core::mem::size_of::<StringInlineCell>()),
+                s.byte_len as usize,
+            )
+        };
+        (raw, is_two_byte, utf16_len, s.hash)
+    } else {
+        let s = unsafe { &*(p as *const StringExternalCell) };
+        let raw = unsafe { core::slice::from_raw_parts(s.data_ptr, s.byte_len as usize) };
+        (raw, is_two_byte, utf16_len, s.hash)
+    }
+}
+
+/// Convert a heap string cell to an owned Rust `String`.
+///
+/// # Safety
+/// `ptr` must point to a valid string cell inside `cage_base`.
+pub unsafe fn heap_string_to_rust(cage_base: *const u8, ptr: HeapPtr32) -> String {
+    let (raw, is_two_byte, _, _) = unsafe { string_parts(cage_base, ptr) };
+    if !is_two_byte {
+        if is_all_ascii(raw) {
+            // SAFETY: all bytes < 0x80 are valid UTF-8.
+            return unsafe { String::from_utf8_unchecked(raw.to_vec()) };
+        }
+        // Latin-1 bytes 0..=255 -> UTF-8
+        return raw.iter().map(|&b| b as char).collect();
+    }
+    let units: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Compare two heap strings for exact JS equality (`===`).
+///
+/// # Safety
+/// Both `a` and `b` must point to valid string cells inside `cage_base`.
+#[inline]
+pub unsafe fn heap_strings_equal(cage_base: *const u8, a: HeapPtr32, b: HeapPtr32) -> bool {
+    if a == b {
+        return true;
+    }
+    let (ra, tb_a, len_a, ha) = unsafe { string_parts(cage_base, a) };
+    let (rb, tb_b, len_b, hb) = unsafe { string_parts(cage_base, b) };
+    if len_a != len_b || ha != hb {
+        return false;
+    }
+    if tb_a == tb_b {
+        return ra == rb;
+    }
+    // Cross 1-byte vs 2-byte comparison
+    let (one, two) = if !tb_a { (ra, rb) } else { (rb, ra) };
+    for (i, &b1) in one.iter().enumerate() {
+        let u = u16::from_le_bytes([two[i * 2], two[i * 2 + 1]]);
+        if (b1 as u16) != u {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lexicographical UTF-16 code-unit ordering for JS `<` / `>` string comparisons.
+///
+/// # Safety
+/// Both `a` and `b` must point to valid string cells inside `cage_base`.
+pub unsafe fn heap_strings_cmp(cage_base: *const u8, a: HeapPtr32, b: HeapPtr32) -> core::cmp::Ordering {
+    if a == b {
+        return core::cmp::Ordering::Equal;
+    }
+    let (ra, tb_a, len_a, _) = unsafe { string_parts(cage_base, a) };
+    let (rb, tb_b, len_b, _) = unsafe { string_parts(cage_base, b) };
+    if !tb_a && !tb_b {
+        return ra.cmp(rb);
+    }
+    let min_len = len_a.min(len_b) as usize;
+    for i in 0..min_len {
+        let ua = if tb_a {
+            u16::from_le_bytes([ra[i * 2], ra[i * 2 + 1]])
+        } else {
+            ra[i] as u16
+        };
+        let ub = if tb_b {
+            u16::from_le_bytes([rb[i * 2], rb[i * 2 + 1]])
+        } else {
+            rb[i] as u16
+        };
+        if ua != ub {
+            return ua.cmp(&ub);
+        }
+    }
+    len_a.cmp(&len_b)
+}
+
+/// Allocate a 1-byte ASCII/Latin-1 string on the heap (inline if <= 16 KiB, external if > 16 KiB).
+pub fn alloc_ascii_string(
+    heap: &mut Heap,
+    bytes: &[u8],
+    roots: &mut dyn RootVisitor,
+) -> Result<HeapPtr32, OutOfMemory> {
+    let hash = fnv1a_bytes(bytes);
+    let len = bytes.len();
+    if len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
+        let sz = string_inline_size(len);
+        let ptr = heap.alloc_gc(sz, roots)?;
+        unsafe {
+            let raw = heap.ptr_to_raw(ptr);
+            let cell = raw as *mut StringInlineCell;
+            (*cell).header = CellHeader::new(CellKind::StringInline, 0, 0, len as u32);
+            (*cell).hash = hash;
+            (*cell).byte_len = len as u32;
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                raw.add(core::mem::size_of::<StringInlineCell>()),
+                len,
+            );
+        }
+        Ok(ptr)
+    } else {
+        let (ext_id, data_ptr) = heap.alloc_external(bytes.to_vec().into_boxed_slice())?;
+        let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
+        unsafe {
+            let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
+            (*cell).header = CellHeader::new(CellKind::StringExternal, FLAG_EXTERNAL, 0, len as u32);
+            (*cell).hash = hash;
+            (*cell).ext_id = ext_id;
+            (*cell).data_ptr = data_ptr;
+            (*cell).byte_len = len as u32;
+            (*cell).pad = 0;
+        }
+        Ok(ptr)
+    }
+}
+
+/// Allocate a Rust `&str` as either 1-byte ASCII or 2-byte UTF-16 string on the heap.
+pub fn alloc_rust_string(
+    heap: &mut Heap,
+    s: &str,
+    roots: &mut dyn RootVisitor,
+) -> Result<HeapPtr32, OutOfMemory> {
+    if is_all_ascii(s.as_bytes()) {
+        return alloc_ascii_string(heap, s.as_bytes(), roots);
+    }
+    let units: Vec<u16> = s.encode_utf16().collect();
+    alloc_utf16_string(heap, &units, roots)
+}
+
+/// Allocate a 2-byte UTF-16 string on the heap.
+pub fn alloc_utf16_string(
+    heap: &mut Heap,
+    units: &[u16],
+    roots: &mut dyn RootVisitor,
+) -> Result<HeapPtr32, OutOfMemory> {
+    let mut raw_bytes = Vec::with_capacity(units.len() * 2);
+    for &u in units {
+        raw_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let hash = fnv1a_bytes(&raw_bytes);
+    let byte_len = raw_bytes.len();
+    if byte_len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
+        let sz = string_inline_size(byte_len);
+        let ptr = heap.alloc_gc(sz, roots)?;
+        unsafe {
+            let raw = heap.ptr_to_raw(ptr);
+            let cell = raw as *mut StringInlineCell;
+            (*cell).header = CellHeader::new(
+                CellKind::StringInline,
+                FLAG_TWO_BYTE,
+                0,
+                units.len() as u32,
+            );
+            (*cell).hash = hash;
+            (*cell).byte_len = byte_len as u32;
+            core::ptr::copy_nonoverlapping(
+                raw_bytes.as_ptr(),
+                raw.add(core::mem::size_of::<StringInlineCell>()),
+                byte_len,
+            );
+        }
+        Ok(ptr)
+    } else {
+        let (ext_id, data_ptr) = heap.alloc_external(raw_bytes.into_boxed_slice())?;
+        let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
+        unsafe {
+            let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
+            (*cell).header = CellHeader::new(
+                CellKind::StringExternal,
+                FLAG_TWO_BYTE | FLAG_EXTERNAL,
+                0,
+                units.len() as u32,
+            );
+            (*cell).hash = hash;
+            (*cell).ext_id = ext_id;
+            (*cell).data_ptr = data_ptr;
+            (*cell).byte_len = byte_len as u32;
+            (*cell).pad = 0;
+        }
+        Ok(ptr)
+    }
+}
+
+/// Format an `f64` following JS `Number.prototype.toString(10)` rules.
+pub fn js_f64_to_string(n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".to_owned();
+    }
+    if n == 0.0 {
+        return "0".to_owned();
+    }
+    if n.is_infinite() {
+        return if n.is_sign_positive() {
+            "Infinity".to_owned()
+        } else {
+            "-Infinity".to_owned()
+        };
+    }
+    let i = n as i64;
+    if (i as f64) == n && i.abs() < 1_000_000_000_000_000 {
+        return i.to_string();
+    }
+    format!("{n}")
+}
+
+/// Parse a string into a JS `f64` (`ToNumber(string)`).
+pub fn js_str_to_f64(s: &str) -> f64 {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    if trimmed == "Infinity" || trimmed == "+Infinity" {
+        return f64::INFINITY;
+    }
+    if trimmed == "-Infinity" {
+        return f64::NEG_INFINITY;
+    }
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16)
+            .map(|v| v as f64)
+            .unwrap_or(f64::NAN);
+    }
+    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// Convert any primitive `Value` to JS boolean (`ToBoolean`).
+///
+/// # Safety
+/// If `v` is a string pointer, it must point to a valid string cell inside `cage_base`.
+#[inline(always)]
+pub unsafe fn value_to_bool(cage_base: *const u8, v: Value) -> bool {
+    if v.is_number() {
+        let n = v.as_f64_unchecked();
+        return n != 0.0 && !n.is_nan();
+    }
+    if let Some(b) = v.as_bool() {
+        return b;
+    }
+    if v.is_undefined() || v.is_null() || v.is_empty() {
+        return false;
+    }
+    if v.is_string() {
+        let ptr = v.as_ptr().unwrap();
+        let (_, _, utf16_len, _) = unsafe { string_parts(cage_base, ptr) };
+        return utf16_len != 0;
+    }
+    // Objects, symbols, host caps, bigints (non-zero) are truthy
+    true
+}
+
+/// Interned realm atom table (`AtomId = u32`), mapping property names <-> compact IDs.
+pub struct AtomTable {
+    names: Vec<String>,
+    by_name: HashMap<String, u32>,
+    /// Cached heap string cells for atoms that have been materialized into JS values.
+    /// Visited by GC `RootVisitor`!
+    pub cells: Vec<HeapPtr32>,
+}
+
+impl AtomTable {
+    pub fn new() -> Self {
+        Self {
+            names: Vec::with_capacity(128),
+            by_name: HashMap::with_capacity(128),
+            cells: Vec::with_capacity(128),
+        }
+    }
+
+    pub fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.by_name.get(s) {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(s.to_owned());
+        self.by_name.insert(s.to_owned(), id);
+        self.cells.push(HeapPtr32::NULL);
+        id
+    }
+
+    #[inline]
+    pub fn get_str(&self, id: u32) -> &str {
+        &self.names[id as usize]
+    }
+
+    pub fn lookup(&self, s: &str) -> Option<u32> {
+        self.by_name.get(s).copied()
+    }
+}
+
+impl Default for AtomTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}

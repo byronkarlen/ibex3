@@ -7,6 +7,8 @@
 -/
 
 import Std.Tactic.BVDecide
+import IbexFormal.Verifier
+import IbexFormal.CapSec
 
 namespace IbexFormal
 

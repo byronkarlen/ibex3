@@ -1,0 +1,852 @@
+//! `extern "C"` slow paths invoked by `src/dispatch.c` for allocation/GC, PIC misses,
+//! string operations, native calls, constructors, lazy verification, and exception unwinding.
+//!
+//! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — C-ABI slow paths
+
+#![allow(clippy::missing_safety_doc)]
+
+use crate::abi::{
+    DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR, Pic4, VmState,
+};
+use crate::builtins::{BuiltinId, call_builtin};
+use crate::object::{
+    alloc_array, alloc_object_with_proto, array_get, array_len, array_push, array_set,
+    delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic, has_prop_by_atom, js_abstract_eq,
+    js_strict_eq, prototype_of, put_prop_with_ic, typed_array_get, typed_array_set,
+    value_to_array_index, value_to_number, write_own_slot,
+};
+use crate::string::{heap_string_to_rust, heap_strings_cmp, string_parts, value_to_bool};
+use crate::vm::{DEFAULT_FUEL_SLICE, Vm};
+use ibex_bc::LiteralConst;
+use ibex_heap::{
+    CellHeader, CellKind, ClosureCell, ElementsKind, NativeFnCell, UpvalCell, closure_size,
+};
+use ibex_value::{HeapPtr32, SmallValue, Value};
+
+#[inline(always)]
+unsafe fn vm_from_state<'a>(state: *mut VmState) -> &'a mut Vm {
+    unsafe { &mut *((*state).vm_ptr as *mut Vm) }
+}
+
+#[inline(always)]
+fn set_throw(vm: &mut Vm, exc: Value) {
+    vm.state.exception = exc;
+    vm.state.status = DISPATCH_THROW;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_off: u32) {
+    let vm = unsafe { vm_from_state(state) };
+    // Remember container in old gen -> nursery write barrier.
+    vm.heap
+        .write_barrier_ptr(HeapPtr32::new(container_off), HeapPtr32::new(vm.heap.nursery_start));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    if vm.state.fuel_remaining == u32::MAX {
+        return DEFAULT_FUEL_SLICE;
+    }
+    if vm.state.fuel_remaining == 0 {
+        vm.state.status = DISPATCH_BUDGET;
+        return 0;
+    }
+    let grant = vm.state.fuel_remaining.min(DEFAULT_FUEL_SLICE);
+    vm.state.fuel_remaining -= grant;
+    grant
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_load_str(state: *mut VmState, str_id: u32) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    match vm.get_mod_string(str_id) {
+        Ok(ptr) => Value::from_string(ptr).raw(),
+        Err(_) => {
+            vm.state.status = DISPATCH_OOM;
+            Value::UNDEFINED.raw()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_add(state: *mut VmState, a_raw: u64, b_raw: u64) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let a = Value(a_raw);
+    let b = Value(b_raw);
+    if a.is_string() || b.is_string() {
+        // Fast 1-byte ASCII + 1-byte ASCII string concatenation without intermediate String!
+        if a.is_string() && b.is_string() {
+            let saved = vm.push_root(a);
+            vm.push_root(b);
+            let (ra, tb_a, _, _) =
+                unsafe { string_parts(vm.heap.cage_base(), a.as_ptr().unwrap()) };
+            let (rb, tb_b, _, _) =
+                unsafe { string_parts(vm.heap.cage_base(), b.as_ptr().unwrap()) };
+            if !tb_a && !tb_b {
+                let mut buf = Vec::with_capacity(ra.len() + rb.len());
+                buf.extend_from_slice(ra);
+                buf.extend_from_slice(rb);
+                vm.pop_roots(saved);
+                return match vm.alloc_ascii(&buf) {
+                    Ok(ptr) => Value::from_string(ptr).raw(),
+                    Err(_) => {
+                        vm.state.status = DISPATCH_OOM;
+                        Value::UNDEFINED.raw()
+                    }
+                };
+            }
+            vm.pop_roots(saved);
+        }
+        let sa = vm.format_value(a);
+        let sb = vm.format_value(b);
+        let mut combined = String::with_capacity(sa.len() + sb.len());
+        combined.push_str(&sa);
+        combined.push_str(&sb);
+        return match vm.alloc_str(&combined) {
+            Ok(ptr) => Value::from_string(ptr).raw(),
+            Err(_) => {
+                vm.state.status = DISPATCH_OOM;
+                Value::UNDEFINED.raw()
+            }
+        };
+    }
+    let na = value_to_number(vm, a);
+    let nb = value_to_number(vm, b);
+    Value::from_f64(na + nb).raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_to_number(state: *mut VmState, v_raw: u64) -> f64 {
+    let vm = unsafe { vm_from_state(state) };
+    value_to_number(vm, Value(v_raw))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_to_bool(state: *mut VmState, v_raw: u64) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    unsafe { value_to_bool(vm.heap.cage_base(), Value(v_raw)) as u32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_strict_eq(state: *mut VmState, a: u64, b: u64) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    js_strict_eq(vm, Value(a), Value(b)) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_abstract_eq(state: *mut VmState, a: u64, b: u64) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    js_abstract_eq(vm, Value(a), Value(b)) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_lt(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    let a = Value(a_raw);
+    let b = Value(b_raw);
+    if a.is_string() && b.is_string() {
+        return unsafe {
+            (heap_strings_cmp(vm.heap.cage_base(), a.as_ptr().unwrap(), b.as_ptr().unwrap())
+                == core::cmp::Ordering::Less) as u32
+        };
+    }
+    (value_to_number(vm, a) < value_to_number(vm, b)) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_le(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    let a = Value(a_raw);
+    let b = Value(b_raw);
+    if a.is_string() && b.is_string() {
+        return unsafe {
+            (heap_strings_cmp(vm.heap.cage_base(), a.as_ptr().unwrap(), b.as_ptr().unwrap())
+                != core::cmp::Ordering::Greater) as u32
+        };
+    }
+    (value_to_number(vm, a) <= value_to_number(vm, b)) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_typeof(state: *mut VmState, v_raw: u64) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let v = Value(v_raw);
+    let tag = if v.is_number() {
+        "number"
+    } else if v.is_undefined() || v.is_empty() {
+        "undefined"
+    } else if v.is_null() {
+        "object"
+    } else if v.is_bool() {
+        "boolean"
+    } else if v.is_string() {
+        "string"
+    } else if v.is_symbol() {
+        "symbol"
+    } else if v.is_bigint() {
+        "bigint"
+    } else if v.is_host_cap() {
+        "object"
+    } else if v.is_object() {
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader) };
+        match hdr.kind() {
+            Some(CellKind::Closure | CellKind::NativeFn) => "function",
+            _ => "object",
+        }
+    } else {
+        "undefined"
+    };
+    match vm.alloc_str(tag) {
+        Ok(p) => Value::from_string(p).raw(),
+        Err(_) => {
+            vm.state.status = DISPATCH_OOM;
+            Value::UNDEFINED.raw()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_instanceof(state: *mut VmState, lhs: u64, rhs: u64) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    let l = Value(lhs);
+    let r = Value(rhs);
+    if !l.is_object() || !r.is_object() {
+        return 0;
+    }
+    let proto_val = get_prop_by_atom(vm, r, vm.wk.prototype);
+    if !proto_val.is_object() {
+        return 0;
+    }
+    let target = proto_val.as_ptr().unwrap();
+    let mut cur = prototype_of(vm, l);
+    let mut depth = 0;
+    while !cur.is_null() && depth < 64 {
+        if cur == target {
+            return 1;
+        }
+        cur = prototype_of(vm, Value::from_object(cur));
+        depth += 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw: u64) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    let key = Value(key_raw);
+    let obj = Value(obj_raw);
+    if !obj.is_object() {
+        let err = vm.make_type_error("Cannot use 'in' operator on non-object");
+        set_throw(vm, err);
+        return 0;
+    }
+    if let Some(idx) = value_to_array_index(vm, key) {
+        let ptr = obj.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Array) {
+            return (idx < array_len(vm, ptr)) as u32;
+        }
+    }
+    let kstr = vm.format_value(key);
+    let atom = vm.roots.atoms.intern(&kstr);
+    has_prop_by_atom(vm, obj, atom) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_new_object(state: *mut VmState, inline_cap: u32) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let proto = vm.roots.intrinsics.object_proto;
+    match alloc_object_with_proto(vm, proto, (inline_cap as u16).max(4)) {
+        Ok(ptr) => Value::from_object(ptr).raw(),
+        Err(_) => {
+            vm.state.status = DISPATCH_OOM;
+            Value::UNDEFINED.raw()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_new_object_proto(
+    state: *mut VmState,
+    proto_raw: u64,
+    inline_cap: u32,
+) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let pv = Value(proto_raw);
+    let proto = if pv.is_object() {
+        pv.as_ptr().unwrap()
+    } else {
+        HeapPtr32::NULL
+    };
+    match alloc_object_with_proto(vm, proto, (inline_cap as u16).max(4)) {
+        Ok(ptr) => Value::from_object(ptr).raw(),
+        Err(_) => {
+            vm.state.status = DISPATCH_OOM;
+            Value::UNDEFINED.raw()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_new_object_buf(state: *mut VmState, tmpl_id: u32) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    if vm.ensure_obj_template(tmpl_id as u16).is_err() {
+        vm.state.status = DISPATCH_OOM;
+        return Value::UNDEFINED.raw();
+    }
+    let entry = vm.module.as_ref().unwrap().obj_tmpls[tmpl_id as usize];
+    let proto = vm.roots.intrinsics.object_proto;
+    let Ok(ptr) = alloc_object_with_proto(vm, proto, entry.inline_cap) else {
+        vm.state.status = DISPATCH_OOM;
+        return Value::UNDEFINED.raw();
+    };
+    unsafe {
+        let raw = vm.heap.ptr_to_raw(ptr);
+        let obj = raw as *mut ibex_heap::ObjectCell;
+        (*obj).header.extra = entry.shape_id;
+        let dst = core::slice::from_raw_parts_mut(
+            raw.add(core::mem::size_of::<ibex_heap::ObjectCell>()) as *mut SmallValue,
+            entry.slot_count as usize,
+        );
+        let src = &vm.roots.obj_tmpl_slots[tmpl_id as usize];
+        dst.copy_from_slice(src);
+    }
+    Value::from_object(ptr).raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_new_array(state: *mut VmState, cap: u32) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    match alloc_array(vm, cap as usize, ElementsKind::PackedDouble) {
+        Ok(ptr) => Value::from_object(ptr).raw(),
+        Err(_) => {
+            vm.state.status = DISPATCH_OOM;
+            Value::UNDEFINED.raw()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_new_array_buf(state: *mut VmState, tmpl_id: u32) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let entries = {
+        let m = vm.module.as_ref().unwrap();
+        let view = ibex_bc::verify_module_header(&m.bytes).unwrap();
+        view.arr_template(tmpl_id as u16).unwrap()
+    };
+    let all_nums = entries.iter().all(|e| matches!(e, LiteralConst::F64(_)));
+    let kind = if all_nums {
+        ElementsKind::PackedDouble
+    } else {
+        ElementsKind::PackedValues
+    };
+    let Ok(arr) = alloc_array(vm, entries.len(), kind) else {
+        vm.state.status = DISPATCH_OOM;
+        return Value::UNDEFINED.raw();
+    };
+    let saved = vm.push_root(Value::from_object(arr));
+    for lit in entries {
+        let v = match lit {
+            LiteralConst::Undefined => Value::UNDEFINED,
+            LiteralConst::Null => Value::NULL,
+            LiteralConst::Bool(b) => Value::from_bool(b),
+            LiteralConst::F64(n) => Value::from_f64(n),
+            LiteralConst::Str(sid) => match vm.get_mod_string(sid) {
+                Ok(p) => Value::from_string(p),
+                Err(_) => {
+                    vm.pop_roots(saved);
+                    vm.state.status = DISPATCH_OOM;
+                    return Value::UNDEFINED.raw();
+                }
+            },
+        };
+        let a_live = vm.root_at(saved).as_ptr().unwrap();
+        if array_push(vm, a_live, v).is_err() {
+            vm.pop_roots(saved);
+            vm.state.status = DISPATCH_OOM;
+            return Value::UNDEFINED.raw();
+        }
+    }
+    let res = vm.root_at(saved);
+    vm.pop_roots(saved);
+    res.raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_array_push(state: *mut VmState, arr_raw: u64, val_raw: u64) -> i32 {
+    let vm = unsafe { vm_from_state(state) };
+    let arr = Value(arr_raw);
+    if !arr.is_object() {
+        return 0;
+    }
+    if array_push(vm, arr.as_ptr().unwrap(), Value(val_raw)).is_err() {
+        vm.state.status = DISPATCH_OOM;
+        return 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_get_length(state: *mut VmState, obj_raw: u64) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    get_prop_by_atom(vm, Value(obj_raw), vm.wk.length).raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_get_by_id(
+    state: *mut VmState,
+    obj_raw: u64,
+    mod_str_id: u32,
+    pic: *mut Pic4,
+) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let atom = vm.resolve_mod_atom(mod_str_id);
+    let pic_ref = if pic.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *pic })
+    };
+    get_prop_with_ic(vm, Value(obj_raw), atom, pic_ref).raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_put_by_id(
+    state: *mut VmState,
+    obj_raw: u64,
+    val_raw: u64,
+    mod_str_id: u32,
+    pic: *mut Pic4,
+) -> i32 {
+    let vm = unsafe { vm_from_state(state) };
+    let atom = vm.resolve_mod_atom(mod_str_id);
+    let pic_ref = if pic.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *pic })
+    };
+    match put_prop_with_ic(vm, Value(obj_raw), atom, Value(val_raw), pic_ref) {
+        Ok(()) => 0,
+        Err(exc) => {
+            set_throw(vm, exc);
+            1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_put_own_slot(
+    state: *mut VmState,
+    obj_raw: u64,
+    slot: u32,
+    val_raw: u64,
+) -> i32 {
+    let vm = unsafe { vm_from_state(state) };
+    let obj = Value(obj_raw);
+    if !obj.is_object() {
+        return 0;
+    }
+    if write_own_slot(vm, obj.as_ptr().unwrap(), slot as u16, Value(val_raw)).is_err() {
+        vm.state.status = DISPATCH_OOM;
+        return 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64, key_raw: u64) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let obj = Value(obj_raw);
+    let key = Value(key_raw);
+    if obj.is_string()
+        && let Some(idx) = value_to_array_index(vm, key)
+    {
+        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), obj.as_ptr().unwrap()) };
+        if let Some(u) = s.encode_utf16().nth(idx) {
+            let ch = String::from_utf16_lossy(&[u]);
+            return match vm.alloc_str(&ch) {
+                Ok(p) => Value::from_string(p).raw(),
+                Err(_) => {
+                    vm.state.status = DISPATCH_OOM;
+                    Value::UNDEFINED.raw()
+                }
+            };
+        }
+        return Value::UNDEFINED.raw();
+    }
+    if obj.is_object() {
+        let ptr = obj.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        match hdr.kind() {
+            Some(CellKind::Array) => {
+                if let Some(idx) = value_to_array_index(vm, key) {
+                    return array_get(vm, ptr, idx).raw();
+                }
+            }
+            Some(CellKind::TypedArray) => {
+                if let Some(idx) = value_to_array_index(vm, key) {
+                    return typed_array_get(vm, ptr, idx).raw();
+                }
+            }
+            _ => {}
+        }
+    }
+    let kstr = vm.format_value(key);
+    let atom = vm.roots.atoms.intern(&kstr);
+    get_prop_by_atom(vm, obj, atom).raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_put_by_val(
+    state: *mut VmState,
+    obj_raw: u64,
+    key_raw: u64,
+    val_raw: u64,
+) -> i32 {
+    let vm = unsafe { vm_from_state(state) };
+    let obj = Value(obj_raw);
+    let key = Value(key_raw);
+    let val = Value(val_raw);
+    if obj.is_object() {
+        let ptr = obj.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        match hdr.kind() {
+            Some(CellKind::Array) => {
+                if let Some(idx) = value_to_array_index(vm, key) {
+                    if array_set(vm, ptr, idx, val).is_err() {
+                        vm.state.status = DISPATCH_OOM;
+                        return 1;
+                    }
+                    return 0;
+                }
+            }
+            Some(CellKind::TypedArray) => {
+                if let Some(idx) = value_to_array_index(vm, key) {
+                    typed_array_set(vm, ptr, idx, val);
+                    return 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    let kstr = vm.format_value(key);
+    let atom = vm.roots.atoms.intern(&kstr);
+    match put_prop_with_ic(vm, obj, atom, val, None) {
+        Ok(()) => 0,
+        Err(exc) => {
+            set_throw(vm, exc);
+            1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_delete_by_id(
+    state: *mut VmState,
+    obj_raw: u64,
+    mod_str_id: u32,
+) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    let atom = vm.resolve_mod_atom(mod_str_id);
+    delete_prop_by_atom(vm, Value(obj_raw), atom) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_delete_by_val(
+    state: *mut VmState,
+    obj_raw: u64,
+    key_raw: u64,
+) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    let kstr = vm.format_value(Value(key_raw));
+    let atom = vm.roots.atoms.intern(&kstr);
+    delete_prop_by_atom(vm, Value(obj_raw), atom) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_new_closure(
+    state: *mut VmState,
+    fn_id: u32,
+    num_upvals: u32,
+) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let Ok(ptr) = vm.alloc_gc(closure_size(num_upvals as u16)) else {
+        vm.state.status = DISPATCH_OOM;
+        return Value::UNDEFINED.raw();
+    };
+    let fproto = vm.roots.intrinsics.function_proto;
+    unsafe {
+        let raw = vm.heap.ptr_to_raw(ptr);
+        let cl = raw as *mut ClosureCell;
+        (*cl).header = CellHeader::new(CellKind::Closure, 0, num_upvals as u16, fn_id);
+        (*cl).proto = fproto;
+        (*cl).instance_shape = 0;
+        (*cl).props = HeapPtr32::NULL;
+        (*cl).module_id = 0;
+        let uvs = core::slice::from_raw_parts_mut(
+            raw.add(core::mem::size_of::<ClosureCell>()) as *mut SmallValue,
+            num_upvals as usize,
+        );
+        uvs.fill(SmallValue::UNDEFINED);
+    }
+    Value::from_object(ptr).raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_new_cell(state: *mut VmState, init_raw: u64) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let saved = vm.push_root(Value(init_raw));
+    let Ok(sv) = vm.pack_small_value(Value(init_raw)) else {
+        vm.pop_roots(saved);
+        vm.state.status = DISPATCH_OOM;
+        return Value::UNDEFINED.raw();
+    };
+    let Ok(ptr) = vm.alloc_gc(core::mem::size_of::<UpvalCell>()) else {
+        vm.pop_roots(saved);
+        vm.state.status = DISPATCH_OOM;
+        return Value::UNDEFINED.raw();
+    };
+    // Re-pack in case alloc_gc moved a nursery BoxedDouble/Object/String
+    let init_live = vm.root_at(saved);
+    let sv_live = match vm.pack_small_value(init_live) {
+        Ok(s) => s,
+        Err(_) => {
+            vm.pop_roots(saved);
+            vm.state.status = DISPATCH_OOM;
+            return Value::UNDEFINED.raw();
+        }
+    };
+    let _ = sv;
+    vm.pop_roots(saved);
+    unsafe {
+        let cell = vm.heap.ptr_to_raw(ptr) as *mut UpvalCell;
+        (*cell).header = CellHeader::new(CellKind::UpvalCell, 0, 0, 0);
+        (*cell).value = sv_live;
+        (*cell).pad = 0;
+    }
+    vm.heap.write_barrier_sv(ptr, sv_live);
+    Value::from_cell(ptr).raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_store_cell(
+    state: *mut VmState,
+    cell_raw: u64,
+    val_raw: u64,
+) -> i32 {
+    let vm = unsafe { vm_from_state(state) };
+    let cell_v = Value(cell_raw);
+    let val_v = Value(val_raw);
+    let Some(_ptr) = cell_v.as_ptr() else {
+        return 0;
+    };
+    let saved = vm.push_root(cell_v);
+    vm.push_root(val_v);
+    let Ok(sv) = vm.pack_small_value(val_v) else {
+        vm.pop_roots(saved);
+        vm.state.status = DISPATCH_OOM;
+        return 1;
+    };
+    let ptr_live = vm.root_at(saved).as_ptr().unwrap();
+    vm.pop_roots(saved);
+    unsafe {
+        let cell = vm.heap.ptr_to_raw(ptr_live) as *mut UpvalCell;
+        (*cell).value = sv;
+    }
+    vm.heap.write_barrier_sv(ptr_live, sv);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_box_double(state: *mut VmState, val: f64) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    match vm.pack_small_value(Value::from_f64(val)) {
+        Ok(sv) => sv.0,
+        Err(_) => {
+            vm.state.status = DISPATCH_OOM;
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_verify_fn(state: *mut VmState, fn_id: u32) -> *const u8 {
+    let vm = unsafe { vm_from_state(state) };
+    match vm.ensure_verified(fn_id) {
+        Ok(ptr) => ptr,
+        Err(_) => {
+            vm.state.status = DISPATCH_VERIFY_ERR;
+            core::ptr::null()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_call_native(
+    state: *mut VmState,
+    callee_raw: u64,
+    this_raw: u64,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let callee = Value(callee_raw);
+    let this_val = Value(this_raw);
+    let args: Vec<Value> = if argc == 0 || args_ptr.is_null() {
+        Vec::new()
+    } else {
+        unsafe { core::slice::from_raw_parts(args_ptr as *const Value, argc as usize).to_vec() }
+    };
+
+    if callee.is_object() {
+        let ptr = callee.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::NativeFn) {
+            let (extra, bound_cap) = unsafe {
+                let nf = &*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell);
+                (nf.header.extra, nf.bound_cap)
+            };
+            let bid = BuiltinId::from_u32(extra);
+            return match call_builtin(vm, bid, this_val, &args, bound_cap) {
+                Ok(v) => v.raw(),
+                Err(exc) => {
+                    set_throw(vm, exc);
+                    Value::UNDEFINED.raw()
+                }
+            };
+        }
+    }
+    let err = vm.make_type_error("value is not a function");
+    set_throw(vm, err);
+    Value::UNDEFINED.raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_construct(
+    state: *mut VmState,
+    callee_raw: u64,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let callee = Value(callee_raw);
+    let args: Vec<Value> = if argc == 0 || args_ptr.is_null() {
+        Vec::new()
+    } else {
+        unsafe { core::slice::from_raw_parts(args_ptr as *const Value, argc as usize).to_vec() }
+    };
+    if !callee.is_object() {
+        let err = vm.make_type_error("constructor is not a function");
+        set_throw(vm, err);
+        return Value::UNDEFINED.raw();
+    }
+    let ptr = callee.as_ptr().unwrap();
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::NativeFn) {
+        let (extra, bound_cap) = unsafe {
+            let nf = &*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell);
+            (nf.header.extra, nf.bound_cap)
+        };
+        let bid = BuiltinId::from_u32(extra);
+        return match call_builtin(vm, bid, Value::UNDEFINED, &args, bound_cap) {
+            Ok(v) => v.raw(),
+            Err(exc) => {
+                set_throw(vm, exc);
+                Value::UNDEFINED.raw()
+            }
+        };
+    }
+    if hdr.kind() == Some(CellKind::Closure) {
+        let saved = vm.push_root(callee);
+        let proto_val = get_prop_by_atom(vm, callee, vm.wk.prototype);
+        let proto = if proto_val.is_object() {
+            proto_val.as_ptr().unwrap()
+        } else {
+            vm.roots.intrinsics.object_proto
+        };
+        let Ok(inst) = alloc_object_with_proto(vm, proto, 4) else {
+            vm.pop_roots(saved);
+            vm.state.status = DISPATCH_OOM;
+            return Value::UNDEFINED.raw();
+        };
+        let inst_v = Value::from_object(inst);
+        vm.push_root(inst_v);
+        let callee_live = vm.root_at(saved);
+        let res = vm.call_value(callee_live, inst_v, &args);
+        let inst_live = vm.root_at(saved + 1);
+        vm.pop_roots(saved);
+        return match res {
+            Ok(v) if v.is_object() => v.raw(),
+            Ok(_) => inst_live.raw(),
+            Err(exc) => {
+                set_throw(vm, exc);
+                Value::UNDEFINED.raw()
+            }
+        };
+    }
+    let err = vm.make_type_error("constructor is not a function");
+    set_throw(vm, err);
+    Value::UNDEFINED.raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_call_builtin(
+    state: *mut VmState,
+    builtin_id: u32,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    let args: Vec<Value> = if argc == 0 || args_ptr.is_null() {
+        Vec::new()
+    } else {
+        unsafe { core::slice::from_raw_parts(args_ptr as *const Value, argc as usize).to_vec() }
+    };
+    let bid = BuiltinId::from_u32(builtin_id);
+    match call_builtin(vm, bid, Value::UNDEFINED, &args, 0) {
+        Ok(v) => v.raw(),
+        Err(exc) => {
+            set_throw(vm, exc);
+            Value::UNDEFINED.raw()
+        }
+    }
+}
+
+/// Unwind call frames looking for a matching `ExceptionHandler` in `[entry_fp ..= fp]`.
+/// If found: updates `state->fp`, stores `exc` into `handler.exc_reg`, sets `state->status = DISPATCH_OK`,
+/// and returns the handler's bytecode IP. If uncaught: sets `state->exception = exc`, `state->status = DISPATCH_THROW`,
+/// and returns NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_throw(state: *mut VmState, exc_raw: u64) -> *const u8 {
+    let vm = unsafe { vm_from_state(state) };
+    let exc = Value(exc_raw);
+    let mut fp = vm.state.fp;
+    let entry_fp = vm.state.entry_fp;
+    let mut throw_ip = vm.state.cur_ip;
+
+    loop {
+        let frame = unsafe { &*fp };
+        let fn_id = frame.fn_id;
+        let code_base = unsafe { (*vm.state.funcs.add(fn_id as usize)).code };
+        if !code_base.is_null() && !throw_ip.is_null() && throw_ip >= code_base {
+            let pc = (throw_ip as usize - code_base as usize) as u32;
+            if let Some(h) = vm.lookup_exception_handler(fn_id, pc) {
+                vm.state.fp = fp;
+                vm.state.status = DISPATCH_OK;
+                unsafe {
+                    *frame.regs.add(h.exc_reg as usize) = exc.raw();
+                    return code_base.add(h.handler_pc as usize);
+                }
+            }
+        }
+        if fp == entry_fp {
+            vm.state.exception = exc;
+            vm.state.status = DISPATCH_THROW;
+            return core::ptr::null();
+        }
+        // Unwind to caller frame: caller's `saved_ip` points to the instruction AFTER `Call`,
+        // so subtract 4 bytes (Call instruction length) to check the `try` range containing `Call`.
+        throw_ip = unsafe { frame.saved_ip.sub(4) };
+        fp = unsafe { fp.sub(1) };
+    }
+}

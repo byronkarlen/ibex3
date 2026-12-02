@@ -36,7 +36,7 @@ pub const FIRST_PTR_BITS: u64 = PTAG_STRING;
 
 /// 32-bit compressed byte offset inside a realm's contiguous heap cage (8-byte aligned).
 #[repr(transparent)]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct HeapPtr32(pub u32);
 
 impl HeapPtr32 {
