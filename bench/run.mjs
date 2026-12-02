@@ -49,21 +49,30 @@ function detectEngines() {
   const home = homedir();
   const hermesBin = process.env.HERMES_BIN || join(home, '.cache/exact/hermes-linux/install/bin/hermes');
   const hermescBin = process.env.HERMESC_BIN || join(home, '.cache/exact/hermes-linux/install/bin/hermesc');
+  const shermesBin = process.env.SHERMES_BIN
+    || (existsSync(join(home, '.cache/ibex3-bench/shermes-build/bin/shermes'))
+      ? join(home, '.cache/ibex3-bench/shermes-build/bin/shermes')
+      : join(home, '.cache/exact/hermes-linux/build/bin/shermes'));
   const qjsBin = process.env.QJS_BIN || which('qjs');
   const bunBin = process.env.BUN_BIN || which('bun');
   const nodeBin = process.env.NODE_BIN || which('node');
   const ibexBin = process.env.IBEX3_BIN || resolve('target/release/ibex3');
   const ibexCompiler = process.env.IBEX3C_BIN || resolve('target/release/ibex3c');
+  const ibexAotRt = process.env.IBEX_AOT_RT_LIB || resolve('target/release/libibex_aot_rt.a');
 
   const engines = {};
   if (existsSync(hermesBin) && existsSync(hermescBin)) {
     engines.hermes = { bin: hermesBin, compiler: hermescBin };
+  }
+  if (existsSync(shermesBin)) {
+    engines['static-hermes'] = { bin: shermesBin, compiler: shermesBin };
   }
   if (qjsBin && existsSync(qjsBin)) {
     engines.quickjs = { bin: qjsBin };
   }
   if (bunBin && existsSync(bunBin)) {
     engines.bun = { bin: bunBin };
+    engines['bun-aot'] = { bin: bunBin, compiler: bunBin };
   }
   if (nodeBin && existsSync(nodeBin)) {
     engines.node = { bin: nodeBin };
@@ -71,23 +80,26 @@ function detectEngines() {
   if (existsSync(ibexBin) && existsSync(ibexCompiler)) {
     engines.ibex3 = { bin: ibexBin, compiler: ibexCompiler };
   }
+  if (existsSync(ibexCompiler) && existsSync(ibexAotRt)) {
+    engines['ibex3-aot'] = { bin: ibexBin, compiler: ibexCompiler };
+  }
   return engines;
 }
 
 function wrapBoot(src, engine) {
-  const emit = engine === 'hermes' || engine === 'quickjs' || engine === 'ibex3'
+  const emit = engine === 'hermes' || engine === 'static-hermes' || engine === 'quickjs' || engine === 'ibex3' || engine === 'ibex3-aot'
     ? 'print("OK " + benchMain());'
     : 'console.log("OK " + benchMain());';
   return `${src}\n${emit}\n`;
 }
 
 function wrapWarm(src, engine, warmup, runs) {
-  const now = engine === 'hermes' || engine === 'quickjs'
+  const now = engine === 'hermes' || engine === 'static-hermes' || engine === 'quickjs'
     ? 'Date.now()'
-    : engine === 'ibex3'
+    : (engine === 'ibex3' || engine === 'ibex3-aot')
       ? '(typeof __ibex_now_ms === "function" ? __ibex_now_ms() : Date.now())'
       : '(typeof performance !== "undefined" ? performance.now() : Date.now())';
-  const emit = engine === 'hermes' || engine === 'quickjs' || engine === 'ibex3'
+  const emit = engine === 'hermes' || engine === 'static-hermes' || engine === 'quickjs' || engine === 'ibex3' || engine === 'ibex3-aot'
     ? 'print'
     : 'console.log';
   return `${src}
@@ -203,6 +215,27 @@ function main() {
         if (c.status !== 0) throw new Error(`ibex3c compile failed on ${w.id}: ${c.stderr}`);
         runArgs = [ibcFile];
         artifactBytes = statSync(ibcFile).size;
+      } else if (eng === 'ibex3-aot') {
+        const aotBin = join(workDir, `${w.id}.ibex3-aot`);
+        const c = spawnSync(e.compiler, ['--aot', jsFile, '-o', aotBin], { encoding: 'utf8' });
+        if (c.status !== 0) throw new Error(`ibex3c --aot failed on ${w.id}: ${c.stderr}`);
+        runCmd = aotBin;
+        runArgs = [];
+        artifactBytes = statSync(aotBin).size;
+      } else if (eng === 'static-hermes') {
+        const shBin = join(workDir, `${w.id}.shermes`);
+        const c = spawnSync(e.compiler, ['-O', '-o', shBin, jsFile], { encoding: 'utf8' });
+        if (c.status !== 0) throw new Error(`shermes failed on ${w.id}: ${c.stderr}`);
+        runCmd = shBin;
+        runArgs = [];
+        artifactBytes = statSync(shBin).size;
+      } else if (eng === 'bun-aot') {
+        const bunOut = join(workDir, `${w.id}.bun-aot`);
+        const c = spawnSync(e.compiler, ['build', '--compile', jsFile, '--outfile', bunOut], { encoding: 'utf8' });
+        if (c.status !== 0) throw new Error(`bun build --compile failed on ${w.id}: ${c.stderr}`);
+        runCmd = bunOut;
+        runArgs = [];
+        artifactBytes = statSync(bunOut).size;
       }
 
       const wallSamples = [];
