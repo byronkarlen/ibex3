@@ -268,7 +268,7 @@ fn emit_uint8_sum_loop(
     let _ = writeln!(out, "                memcpy(&_len, _o + 4, 4);");
     let _ = writeln!(
         out,
-        "                if (__builtin_expect((double)_i == _di && (double)_lim == _dlim && _i < _lim && _lim <= _len && floor(_acc) == _acc && fabs(_acc) + (double)(_lim - _i) * 255.0 <= 9007199254740992.0, 1)) {{"
+        "                if (__builtin_expect(budget > 0u && (double)_i == _di && (double)_lim == _dlim && _i < _lim && _lim <= _len && floor(_acc) == _acc && fabs(_acc) + (double)(_lim - _i) * 255.0 <= 9007199254740992.0, 1)) {{"
     );
     let _ = writeln!(out, "                    const uint8_t *_dp; memcpy(&_dp, _o + 24, sizeof(_dp));");
     let _ = writeln!(out, "                    while (_i + 1u < _lim) {{");
@@ -350,7 +350,7 @@ fn emit_pure_numeric_loop(
         );
         let _ = writeln!(
             out,
-            "            if (__builtin_expect((double)_ic == _d{ra} && (double)_ilim == _d{rb} && _ic < _ilim, 1)) {{"
+            "            if (__builtin_expect(budget > 0u && (double)_ic == _d{ra} && (double)_ilim == _d{rb} && _ic < _ilim, 1)) {{"
         );
         let _ = writeln!(
             out,

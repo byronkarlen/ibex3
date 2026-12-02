@@ -921,7 +921,7 @@ fn emit_call(
     let _ = writeln!(out, "                  RELOAD_ALL(); _cv = r{base}; _cfm = &vm->funcs[_cfid];");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              CallFrame *_nxt = fp + 1; uint64_t *_nr = fp->regs + fp->num_regs; uint16_t _nregs = _cfm->num_regs;");
-    let _ = writeln!(out, "              if (__builtin_expect(_nxt >= vm->frames_end || _nr + _nregs > vm->reg_stack_end || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {{");
+    let _ = writeln!(out, "              if (__builtin_expect(_nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - _nr) < (size_t)_nregs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {{");
     let _ = writeln!(out, "                  SPILL_ALL({pc}u); SAVE_BUDGET(); (void)ibex_slow_stack_overflow(vm); RELOAD_ALL(); AOT_THROW_AT({pc}u);");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              SPILL_ALL({pc}u);");
