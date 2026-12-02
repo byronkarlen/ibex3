@@ -2,14 +2,11 @@
 
 use ibex_bc::Opcode;
 use oxc_ast::ast::*;
-use oxc_semantic::SymbolId;
-use oxc_span::{GetSpan, Span};
+use oxc_span::GetSpan;
 
 use crate::{
     CompileError, Result,
-    ir::Label,
     lower::{Abrupt, Control, Finally, Lower},
-    opt,
 };
 
 impl<'a> Lower<'_, '_, 'a> {
@@ -74,8 +71,7 @@ impl<'a> Lower<'_, '_, 'a> {
             Statement::IfStatement(e) => {
                 let otherwise = self.ir.label();
                 let end = self.ir.label();
-                let test = self.expr(&e.test)?;
-                self.ir.branch(Opcode::JFalse, &[test], otherwise);
+                self.branch_condition(&e.test, otherwise, false)?;
                 self.release(mark);
                 self.stmt(&e.consequent)?;
                 self.ir.jump(end);
@@ -144,7 +140,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
     }
 
-    fn variable(&mut self, declaration: &VariableDeclaration<'a>) -> Result<()> {
+    pub fn variable(&mut self, declaration: &VariableDeclaration<'a>) -> Result<()> {
         if declaration.declare {
             return Ok(());
         }
@@ -168,248 +164,6 @@ impl<'a> Lower<'_, '_, 'a> {
             self.enter_scope(scope)?;
         }
         self.statements(&block.body)
-    }
-
-    fn push_loop(&mut self, end: Label, step: Label, labels: Vec<String>) {
-        self.controls.push(Control {
-            labels,
-            break_to: end,
-            continue_to: Some(step),
-            finally_depth: self.finalizers.len(),
-            unlabeled_break: true,
-        });
-    }
-
-    fn while_loop(
-        &mut self,
-        test: &Expression<'a>,
-        body: &Statement<'a>,
-        do_first: bool,
-    ) -> Result<()> {
-        let mark = self.mark();
-        let top = self.ir.label();
-        let step = self.ir.label();
-        let end = self.ir.label();
-        let labels = std::mem::take(&mut self.pending_labels);
-        self.push_loop(end, step, labels);
-        if !do_first {
-            self.ir.jump(step);
-        }
-        self.ir.bind(top);
-        self.stmt(body)?;
-        self.ir.bind(step);
-        let value = self.expr(test)?;
-        self.ir.branch(Opcode::JTrue, &[value], top);
-        self.ir.bind(end);
-        self.controls.pop();
-        self.release(mark);
-        Ok(())
-    }
-
-    fn writes_within(&self, symbol: SymbolId, span: Span) -> bool {
-        self.analysis.writes.get(&symbol).is_some_and(|writes| {
-            writes
-                .iter()
-                .any(|w| w.start >= span.start && w.end <= span.end)
-        })
-    }
-
-    fn fusion<'b>(
-        &self,
-        statement: &'b ForStatement<'a>,
-    ) -> Option<(u8, &'b Expression<'a>, bool)> {
-        let Expression::BinaryExpression(test) = statement.test.as_ref()? else {
-            return None;
-        };
-        if test.operator.as_str() != "<" {
-            return None;
-        }
-        let Expression::Identifier(counter) = &test.left else {
-            return None;
-        };
-        let symbol = self.analysis.symbol(counter)?;
-        if !self.analysis.numeric.contains(&symbol)
-            || self.analysis.captured.contains(&symbol)
-            || self.writes_within(symbol, statement.body.span())
-        {
-            return None;
-        }
-        let Expression::UpdateExpression(update) = statement.update.as_ref()? else {
-            return None;
-        };
-        let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &update.argument else {
-            return None;
-        };
-        if update.operator.as_str() != "++" || self.analysis.symbol(id) != Some(symbol) {
-            return None;
-        }
-        let known_number = opt::is_number(&test.right, self.analysis, &self.analysis.numeric);
-        if opt::numeric_constant(&test.right).is_none() {
-            let Expression::Identifier(limit) = &test.right else {
-                return None;
-            };
-            let limit = self.analysis.symbol(limit)?;
-            if limit == symbol
-                || !self.locals.contains_key(&limit)
-                || self.analysis.captured.contains(&limit)
-                || self.writes_within(limit, statement.span)
-            {
-                return None;
-            }
-        }
-        Some((*self.locals.get(&symbol)?, &test.right, known_number))
-    }
-
-    fn for_loop(&mut self, statement: &ForStatement<'a>) -> Result<()> {
-        let mark = self.mark();
-        if let Some(scope) = statement.scope_id.get() {
-            self.enter_scope(scope)?;
-        }
-        if let Some(init) = &statement.init {
-            match init {
-                ForStatementInit::VariableDeclaration(d) => self.variable(d)?,
-                expression => {
-                    self.expr(expression.to_expression())?;
-                }
-            }
-            self.release(mark);
-        }
-        self.clone_loop_cells(statement)?;
-        let labels = std::mem::take(&mut self.pending_labels);
-        let end = self.ir.label();
-        if let Some((counter, limit, known_number)) = self.fusion(statement) {
-            let limit_reg = self.expr(limit)?;
-            let slow = self.ir.label();
-            if !known_number {
-                let temp_mark = self.mark();
-                let ty = self.alloc()?;
-                let number = self.alloc()?;
-                self.emit(Opcode::TypeOf, &[ty, limit_reg]);
-                self.string(number, "number");
-                self.ir.branch(Opcode::JStrictNeq, &[ty, number], slow);
-                self.release(temp_mark);
-            }
-            self.fused_loop(statement, counter, limit_reg, end, labels.clone())?;
-            if !known_number {
-                self.ir.bind(slow);
-                self.generic_for(statement, end, labels)?;
-            }
-        } else {
-            self.generic_for(statement, end, labels)?;
-        }
-        self.ir.bind(end);
-        self.release(mark);
-        Ok(())
-    }
-
-    fn fused_loop(
-        &mut self,
-        statement: &ForStatement<'a>,
-        counter: u8,
-        limit: u8,
-        end: Label,
-        labels: Vec<String>,
-    ) -> Result<()> {
-        let body = self.ir.label();
-        let step = self.ir.label();
-        self.ir.branch(Opcode::JLessN, &[counter, limit], body);
-        self.ir.jump(end);
-        self.ir.bind(body);
-        self.push_loop(end, step, labels);
-        self.stmt(&statement.body)?;
-        self.ir.bind(step);
-        self.ir
-            .branch(Opcode::IncAndJLessN, &[counter, limit], body);
-        self.ir.jump(end);
-        self.controls.pop();
-        Ok(())
-    }
-
-    fn generic_for(
-        &mut self,
-        statement: &ForStatement<'a>,
-        end: Label,
-        labels: Vec<String>,
-    ) -> Result<()> {
-        let mark = self.mark();
-        let test = self.ir.label();
-        let body = self.ir.label();
-        let step = self.ir.label();
-        self.push_loop(end, step, labels);
-        self.ir.bind(test);
-        if let Some(condition) = &statement.test {
-            self.condition(condition, body, end)?;
-            self.release(mark);
-        } else {
-            self.ir.jump(body);
-        }
-        self.ir.bind(body);
-        self.stmt(&statement.body)?;
-        self.ir.bind(step);
-        self.clone_loop_cells(statement)?;
-        if let Some(update) = &statement.update {
-            self.discard_expression(update)?;
-            self.release(mark);
-        }
-        self.ir.jump(test);
-        self.controls.pop();
-        Ok(())
-    }
-
-    fn condition(&mut self, condition: &Expression<'a>, yes: Label, no: Label) -> Result<()> {
-        if let Expression::BinaryExpression(test) = condition {
-            let numeric = opt::is_number(&test.left, self.analysis, &self.analysis.numeric)
-                && opt::is_number(&test.right, self.analysis, &self.analysis.numeric);
-            let opcode = match test.operator.as_str() {
-                "<" => Some(if numeric {
-                    Opcode::JLessN
-                } else {
-                    Opcode::JLess
-                }),
-                "<=" if numeric => Some(Opcode::JLeN),
-                "===" => Some(Opcode::JStrictEq),
-                "!==" => Some(Opcode::JStrictNeq),
-                _ => None,
-            };
-            if let Some(opcode) = opcode {
-                let a = self.expr(&test.left)?;
-                let b = self.expr(&test.right)?;
-                self.ir.branch(opcode, &[a, b], yes);
-                self.ir.jump(no);
-                return Ok(());
-            }
-        }
-        let value = self.expr(condition)?;
-        self.ir.branch(Opcode::JTrue, &[value], yes);
-        self.ir.jump(no);
-        Ok(())
-    }
-
-    fn clone_loop_cells(&mut self, statement: &ForStatement<'a>) -> Result<()> {
-        if let Some(ForStatementInit::VariableDeclaration(d)) = &statement.init
-            && d.kind != VariableDeclarationKind::Var
-            && let Some(scope) = statement.scope_id.get()
-        {
-            let mark = self.mark();
-            let mut symbols = self
-                .analysis
-                .scoping
-                .get_bindings(scope)
-                .values()
-                .copied()
-                .collect::<Vec<_>>();
-            symbols.sort_by_key(|s| self.analysis.scoping.symbol_span(*s).start);
-            for symbol in symbols {
-                if self.analysis.captured.contains(&symbol) && self.locals.contains_key(&symbol) {
-                    let cell = self.cell(symbol)?;
-                    let value = self.alloc()?;
-                    self.emit(Opcode::LoadCell, &[value, cell]);
-                    self.emit(Opcode::NewCell, &[cell, value]);
-                    self.release(mark);
-                }
-            }
-        }
-        Ok(())
     }
 
     fn labeled(&mut self, statement: &LabeledStatement<'a>) -> Result<()> {

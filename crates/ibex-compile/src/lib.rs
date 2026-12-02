@@ -4,8 +4,10 @@
 
 mod aggregate;
 mod expr;
+mod facts;
 mod generator;
 mod ir;
+mod loops;
 mod lower;
 mod opt;
 mod pattern;
@@ -156,6 +158,8 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
+mod optimization_tests;
 #[cfg(test)]
 mod oracle;
 #[cfg(test)]

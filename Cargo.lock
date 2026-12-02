@@ -206,6 +206,7 @@ version = "0.1.0"
 dependencies = [
  "ibex-bc",
  "ibex-value",
+ "ibex-vm",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",

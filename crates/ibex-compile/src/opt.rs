@@ -7,7 +7,182 @@ use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{AstNodes, SymbolId};
 use oxc_span::GetSpan;
 
+use crate::ir::{Instruction, Ir, operands};
 use crate::scope::Analysis;
+
+// @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — local data-property CSE
+pub(crate) fn property_cse(ir: &mut Ir, max_regs: &mut u16) {
+    let original = std::mem::take(&mut ir.instructions);
+    let mut output = Vec::with_capacity(original.len());
+    let base = *max_regs;
+    let mut block = Vec::new();
+    for instruction in original {
+        let barrier = match &instruction {
+            Instruction::Bytes(b) if !b.is_empty() => matches!(
+                Opcode::from_u8(b[0]).unwrap(),
+                Opcode::Call
+                    | Opcode::Construct
+                    | Opcode::CallBuiltin
+                    | Opcode::PutById
+                    | Opcode::PutByVal
+                    | Opcode::PutOwnBySlot
+                    | Opcode::PutGlobalById
+                    | Opcode::StoreCell
+                    | Opcode::ArrayPush
+                    | Opcode::DeleteById
+                    | Opcode::DeleteByVal
+                    | Opcode::SetClosureUpval
+                    | Opcode::Ret
+                    | Opcode::RetUndef
+                    | Opcode::Throw
+            ),
+            Instruction::Bytes(_) => false,
+            _ => true,
+        };
+        if barrier {
+            cse_block(&mut block, &mut output, base, max_regs);
+            output.push(instruction);
+        } else {
+            block.push(instruction);
+        }
+    }
+    cse_block(&mut block, &mut output, base, max_regs);
+    ir.instructions = output;
+}
+
+fn cse_block(
+    block: &mut Vec<Instruction>,
+    output: &mut Vec<Instruction>,
+    base: u16,
+    max_regs: &mut u16,
+) {
+    let mut values: [usize; 256] = std::array::from_fn(|i| i);
+    let mut properties = HashMap::<(usize, u16), Vec<usize>>::new();
+    for (index, instruction) in block.iter().enumerate() {
+        let Instruction::Bytes(b) = instruction else {
+            unreachable!()
+        };
+        if b.is_empty() {
+            continue;
+        }
+        let op = Opcode::from_u8(b[0]).unwrap();
+        if op == Opcode::GetById {
+            properties
+                .entry((values[b[2] as usize], u16::from_le_bytes([b[3], b[4]])))
+                .or_default()
+                .push(index);
+        }
+        if let (_, Some(write)) = operands(b) {
+            values[b[write] as usize] = if op == Opcode::Mov {
+                values[b[2] as usize]
+            } else {
+                256 + index
+            };
+        }
+    }
+    let mut replacements = HashMap::new();
+    // Keep allocation deterministic; HashMap iteration order must not affect artifacts.
+    let mut repeated = properties
+        .into_values()
+        .filter(|uses| uses.len() > 1)
+        .collect::<Vec<_>>();
+    repeated.sort_by_key(|uses| uses[0]);
+    for (slot, uses) in repeated.into_iter().take((256 - base) as usize).enumerate() {
+        let reg = (base + slot as u16) as u8;
+        *max_regs = (*max_regs).max(reg as u16 + 1);
+        for (nth, index) in uses.into_iter().enumerate() {
+            replacements.insert(index, (reg, nth == 0));
+        }
+    }
+    for (index, mut instruction) in block.drain(..).enumerate() {
+        if let Some(&(reg, first)) = replacements.get(&index) {
+            let Instruction::Bytes(b) = &mut instruction else {
+                unreachable!()
+            };
+            let dst = b[1];
+            if first {
+                b[1] = reg;
+                output.push(instruction);
+            }
+            output.push(Instruction::Bytes(vec![Opcode::Mov as u8, dst, reg]));
+        } else {
+            output.push(instruction);
+        }
+    }
+}
+
+pub(crate) fn peephole(ir: &mut Ir, temp_start: u16) {
+    let live = ir.liveness();
+    for i in 1..ir.instructions.len() {
+        let (before, after) = ir.instructions.split_at_mut(i);
+        let Instruction::Bytes(mov) = &mut after[0] else {
+            continue;
+        };
+        if mov.first() != Some(&(Opcode::Mov as u8)) || (mov[2] as u16) < temp_start {
+            continue;
+        }
+        let Instruction::Bytes(producer) = &mut before[i - 1] else {
+            continue;
+        };
+        if producer.is_empty() || producer[1] != mov[2] {
+            continue;
+        }
+        let (reads, write) = operands(producer);
+        if write != Some(1) || reads.contains(&1) {
+            continue;
+        }
+        if live.get(i + 1).is_some_and(|l| l.contains(mov[2])) {
+            continue;
+        }
+        producer[1] = mov[1];
+        mov.clear();
+    }
+    let live = ir.liveness();
+    for i in 0..ir.instructions.len() {
+        let Instruction::Bytes(b) = &mut ir.instructions[i] else {
+            continue;
+        };
+        if b.is_empty() {
+            continue;
+        }
+        let op = Opcode::from_u8(b[0]).unwrap();
+        if pure(op)
+            && let (_, Some(write)) = operands(b)
+            && !live.get(i + 1).is_some_and(|l| l.contains(b[write]))
+        {
+            b.clear();
+        }
+    }
+}
+
+fn pure(op: Opcode) -> bool {
+    use Opcode::*;
+    matches!(
+        op,
+        Mov | LoadZero
+            | LoadI8
+            | LoadI32
+            | LoadConstF64
+            | LoadUndef
+            | LoadNull
+            | LoadTrue
+            | LoadFalse
+            | LoadStr
+            | AddN
+            | SubN
+            | MulN
+            | DivN
+            | AddI8N
+            | BitAndI8N
+            | StrictEq
+            | StrictNeq
+            | Not
+            | TypeOf
+            | GetUpval
+            | LoadThis
+            | LoadGlobal
+    )
+}
 
 pub(crate) fn number_locals(analysis: &Analysis<'_>, nodes: &AstNodes<'_>) -> HashSet<SymbolId> {
     let mut initializers = HashMap::new();
@@ -16,7 +191,6 @@ pub(crate) fn number_locals(analysis: &Analysis<'_>, nodes: &AstNodes<'_>) -> Ha
             && let BindingPattern::BindingIdentifier(id) = &d.id
             && let (Some(symbol), Some(init)) = (id.symbol_id.get(), &d.init)
             && analysis.owners.contains_key(&symbol)
-            && !analysis.captured.contains(&symbol)
         {
             let declaration = nodes.parent_node(node.id());
             if matches!(declaration.kind(), AstKind::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Var)
@@ -116,19 +290,75 @@ pub(crate) fn is_number(
     analysis: &Analysis<'_>,
     numbers: &HashSet<SymbolId>,
 ) -> bool {
+    number_expression(e, analysis, numbers, 0)
+}
+
+fn number_expression(
+    e: &Expression<'_>,
+    analysis: &Analysis<'_>,
+    numbers: &HashSet<SymbolId>,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let number = |e: &Expression<'_>| number_expression(e, analysis, numbers, depth + 1);
     match e {
         Expression::NumericLiteral(_) => true,
         Expression::Identifier(id) => analysis.symbol(id).is_some_and(|s| numbers.contains(&s)),
-        Expression::ParenthesizedExpression(e) => is_number(&e.expression, analysis, numbers),
+        Expression::ParenthesizedExpression(e) => number(&e.expression),
         Expression::UnaryExpression(e) => matches!(e.operator.as_str(), "+" | "-" | "~"),
         Expression::BinaryExpression(e) => match e.operator.as_str() {
-            "+" => is_number(&e.left, analysis, numbers) && is_number(&e.right, analysis, numbers),
+            "+" => number(&e.left) && number(&e.right),
             "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => true,
             _ => false,
         },
-        Expression::ConditionalExpression(e) => {
-            is_number(&e.consequent, analysis, numbers)
-                && is_number(&e.alternate, analysis, numbers)
+        Expression::ConditionalExpression(e) => number(&e.consequent) && number(&e.alternate),
+        Expression::StaticMemberExpression(e) if e.property.name == "length" => {
+            matches!(&e.object, Expression::Identifier(id) if analysis.symbol(id).is_some_and(|s| analysis.facts.arrays.contains(&s)))
+        }
+        Expression::CallExpression(call) => {
+            let function = match call.callee.without_parentheses() {
+                Expression::Identifier(id) => analysis
+                    .symbol(id)
+                    .and_then(|s| analysis.facts.callables.get(&s)),
+                Expression::StaticMemberExpression(m) => match &m.object {
+                    Expression::Identifier(id) => analysis.symbol(id).and_then(|s| {
+                        analysis
+                            .facts
+                            .methods
+                            .get(&(s, m.property.name.to_string()))
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(&function) = function else {
+                return false;
+            };
+            let Some(body) = analysis.facts.returns[function as usize] else {
+                return false;
+            };
+            let mut callee_numbers = numbers.clone();
+            if let Some(params) = analysis.functions[function as usize].params() {
+                for (index, param) in params.items.iter().enumerate() {
+                    if let BindingPattern::BindingIdentifier(id) = &param.pattern
+                        && let Some(symbol) = id.symbol_id.get()
+                    {
+                        callee_numbers.remove(&symbol);
+                        if call
+                            .arguments
+                            .get(index)
+                            .and_then(|a| a.as_expression())
+                            .is_some_and(number)
+                            && param.initializer.is_none()
+                        {
+                            callee_numbers.insert(symbol);
+                        }
+                    }
+                }
+            }
+            number_expression(body, analysis, &callee_numbers, depth + 1)
         }
         _ => false,
     }

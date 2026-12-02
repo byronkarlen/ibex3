@@ -6,7 +6,7 @@ use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{ScopeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
 
-use crate::{CompileError, Result, opt};
+use crate::{CompileError, Result, facts::Facts, opt};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Unit<'a> {
@@ -50,6 +50,7 @@ pub(crate) struct Analysis<'a> {
     pub numeric: HashSet<SymbolId>,
     pub rest_arity: HashMap<u16, usize>,
     pub writes: HashMap<SymbolId, Vec<Span>>,
+    pub facts: Facts<'a>,
     atoms: Vec<String>,
 }
 
@@ -84,6 +85,7 @@ impl<'a> Analysis<'a> {
             numeric: HashSet::new(),
             rest_arity: HashMap::new(),
             writes: HashMap::new(),
+            facts: Facts::default(),
             atoms: Vec::new(),
         };
         for symbol in result.scoping.symbol_ids() {
@@ -252,7 +254,6 @@ impl<'a> Analysis<'a> {
         }
         result.atoms.sort();
         result.atoms.dedup();
-        result.numeric = opt::number_locals(&result, &nodes);
         for symbol in result.scoping.symbol_ids() {
             let writes = result
                 .scoping
@@ -262,6 +263,11 @@ impl<'a> Analysis<'a> {
                 .collect();
             result.writes.insert(symbol, writes);
         }
+        // Seed index types before proving array accesses, then propagate the richer
+        // call-result and length facts through accumulators.
+        result.numeric = opt::number_locals(&result, &nodes);
+        result.facts = Facts::new(&result, &nodes);
+        result.numeric = opt::number_locals(&result, &nodes);
         for (index, unit) in result.functions.iter().enumerate() {
             let Some(params) = unit.params().filter(|p| p.rest.is_some()) else {
                 continue;
@@ -345,6 +351,10 @@ impl<'a> Analysis<'a> {
         id.reference_id
             .get()
             .and_then(|r| self.scoping.get_reference(r).symbol_id())
+    }
+
+    pub fn is_cell(&self, symbol: SymbolId) -> bool {
+        self.captured.contains(&symbol) && !self.facts.by_value.contains(&symbol)
     }
 
     pub fn atom_names(&self) -> impl Iterator<Item = String> + '_ {

@@ -2,7 +2,7 @@ use ibex_bc::{Opcode, verify_function, verify_module_header};
 
 use crate::{CompileOptions, compile_source};
 
-fn assert_number(body: &str, expected: f64) {
+pub(super) fn assert_number(body: &str, expected: f64) {
     let bytes = compile(&format!("function benchMain(){{{body}}}"));
     let actual = crate::oracle::evaluate(&bytes, "benchMain");
     assert_eq!(
@@ -13,7 +13,7 @@ fn assert_number(body: &str, expected: f64) {
     );
 }
 
-fn compile(source: &str) -> Vec<u8> {
+pub(super) fn compile(source: &str) -> Vec<u8> {
     let bytes = compile_source(source, &CompileOptions::default()).unwrap();
     let module = verify_module_header(&bytes).unwrap();
     for id in 0..module.header.num_functions {
@@ -22,7 +22,7 @@ fn compile(source: &str) -> Vec<u8> {
     bytes
 }
 
-fn opcodes(bytes: &[u8]) -> Vec<Opcode> {
+pub(super) fn opcodes(bytes: &[u8]) -> Vec<Opcode> {
     let module = verify_module_header(bytes).unwrap();
     let mut ops = Vec::new();
     for id in 0..module.header.num_functions {
@@ -404,7 +404,7 @@ fn module_function_declarations_are_hoisted() {
 #[test]
 fn every_canonical_benchmark_verifies() {
     let output = std::process::Command::new("node").args(["--input-type=module", "-e",
-        "import {allWorkloads} from './bench/workloads.mjs';for(const w of allWorkloads()){process.stdout.write(w.id+' '+Buffer.byteLength(w.src)+'\\n');process.stdout.write(w.src);}"])
+        "import {allWorkloads} from './bench/workloads.mjs';for(const w of allWorkloads()){process.stdout.write(w.id+' '+w.expected+' '+Buffer.byteLength(w.src)+'\\n');process.stdout.write(w.src);}"])
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).output().unwrap();
     assert!(
         output.status.success(),
@@ -417,7 +417,8 @@ fn every_canonical_benchmark_verifies() {
     while !remaining.is_empty() {
         let newline = remaining.iter().position(|&b| b == b'\n').unwrap();
         let header = std::str::from_utf8(&remaining[..newline]).unwrap();
-        let (id, length) = header.split_once(' ').unwrap();
+        let (id, rest) = header.split_once(' ').unwrap();
+        let (expected, length) = rest.split_once(' ').unwrap();
         let length = length.parse::<usize>().unwrap();
         let source = std::str::from_utf8(&remaining[newline + 1..newline + 1 + length]).unwrap();
         match compile_source(
@@ -434,7 +435,10 @@ fn every_canonical_benchmark_verifies() {
                         failures.push(format!("{id} fn#{function}: {error}"));
                     }
                 }
-                if matches!(id, "m-loop" | "j1-4shape") {
+                if matches!(
+                    id,
+                    "m-loop" | "j1-4shape" | "m-alloc-obj4" | "m-alloc-closure"
+                ) {
                     let mut instructions = 0;
                     let mut fused = 0;
                     let mut max_regs = 0;
@@ -457,6 +461,18 @@ fn every_canonical_benchmark_verifies() {
                         module.header.num_functions
                     );
                 }
+                let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig::default()).unwrap();
+                vm.run_module(bytes.clone()).unwrap();
+                let bench = vm.get_global("benchMain");
+                let answer = vm
+                    .call_value(bench, ibex_value::Value::UNDEFINED, &[])
+                    .unwrap();
+                assert_eq!(
+                    vm.format_value(answer),
+                    expected,
+                    "{id}: full canonical answer"
+                );
+                crate::optimization_tests::assert_workload_shape(id, &bytes);
                 if !matches!(id, "j3-json-1m" | "j7-u8-16m") {
                     let reduced = source
                         .replace("i < 1000000", "i < 32")
