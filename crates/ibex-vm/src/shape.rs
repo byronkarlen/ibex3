@@ -153,7 +153,16 @@ impl ShapeTable {
 
     /// Collect all own property `(key, PropDesc)` in insertion order.
     pub fn own_keys_in_order(&self, id: u32) -> Vec<(u32, PropDesc)> {
-        let mut out = Vec::with_capacity(self.shapes[id as usize].prop_count as usize);
+        let s = &self.shapes[id as usize];
+        if (s.flags & SHAPE_FLAG_DICT) != 0 {
+            if let Some(ref map) = s.prop_map {
+                let mut out: Vec<(u32, PropDesc)> = map.iter().map(|(&k, &d)| (k, d)).collect();
+                out.sort_by_key(|&(_, d)| d.slot);
+                return out;
+            }
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(s.prop_count as usize);
         let mut cur = id;
         while cur > 1 {
             let sh = &self.shapes[cur as usize];
@@ -253,17 +262,24 @@ impl ShapeTable {
         }
         // Verify no other shape branches from this chain so in-place freeze is 100% isolated.
         let mut unique = self.shapes[base_id as usize].transitions.is_empty();
+        let mut first_child = base_id;
         let mut cur = self.shapes[base_id as usize].parent;
         while unique && cur > 1 {
             if self.shapes[cur as usize].transitions.len() > 1 {
                 unique = false;
                 break;
             }
+            first_child = cur;
             cur = self.shapes[cur as usize].parent;
         }
         if !unique {
             return self.derive_with_flags(base_id, extra_flags, true);
         }
+        // Detach the root transition edge so user objects never follow `shapes[1].transitions`
+        // into a frozen/read-only intrinsic chain!
+        self.shapes[1]
+            .transitions
+            .retain(|&(_, _, child)| child != first_child);
         self.shapes[base_id as usize].flags |= extra_flags;
         let mut c = base_id;
         while c > 1 {

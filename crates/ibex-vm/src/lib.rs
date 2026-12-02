@@ -16,6 +16,7 @@ pub mod intrinsics;
 pub mod json;
 pub mod object;
 pub mod promise;
+pub mod proxy;
 pub mod regexp;
 pub mod regexp_exec;
 pub mod regexp_js;

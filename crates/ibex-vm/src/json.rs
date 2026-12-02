@@ -25,6 +25,7 @@ pub fn json_parse_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
     let mut p = Parser {
         bytes,
         pos: 0,
+        depth: 0,
         key_cache: [(0, 0, 0); 64],
         trans_cache: [(0, 0, 0, 0); 64],
     };
@@ -43,6 +44,7 @@ pub fn json_parse_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
     /// Open-addressed cache mapping `(start, len)` of a previously seen JSON key slice -> `atom_id`.
     key_cache: [(usize, usize, u32); 64],
     /// Open-addressed shape transition cache `(cur_shape, atom) -> (next_shape, slot)`.
@@ -70,8 +72,24 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_err(vm, "JSON.parse: unexpected end of input"));
         }
         match self.bytes[self.pos] {
-            b'{' => self.parse_object(vm),
-            b'[' => self.parse_array(vm),
+            b'{' => {
+                if self.depth >= 512 {
+                    return Err(vm.make_range_error("JSON.parse: maximum nesting depth exceeded"));
+                }
+                self.depth += 1;
+                let r = self.parse_object(vm);
+                self.depth -= 1;
+                r
+            }
+            b'[' => {
+                if self.depth >= 512 {
+                    return Err(vm.make_range_error("JSON.parse: maximum nesting depth exceeded"));
+                }
+                self.depth += 1;
+                let r = self.parse_array(vm);
+                self.depth -= 1;
+                r
+            }
             b'"' => {
                 let s = self.parse_string_val(vm)?;
                 Ok(Value::from_string(s))
@@ -125,7 +143,13 @@ impl<'a> Parser<'a> {
                 vm.pop_roots(saved);
                 return Err(self.syntax_err(vm, "JSON.parse: expected string key"));
             }
-            let atom = self.parse_key_atom(vm)?;
+            let atom = match self.parse_key_atom(vm) {
+                Ok(a) => a,
+                Err(e) => {
+                    vm.pop_roots(saved);
+                    return Err(e);
+                }
+            };
             self.skip_ws();
             if self.pos >= self.bytes.len() || self.bytes[self.pos] != b':' {
                 vm.pop_roots(saved);
@@ -364,15 +388,40 @@ impl<'a> Parser<'a> {
                         }
                         let hex = core::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                             .map_err(|_| self.syntax_err(vm, "JSON.parse: bad \\u escape"))?;
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(self.syntax_err(vm, "JSON.parse: bad \\u hex"));
+                        }
                         let code = u32::from_str_radix(hex, 16)
                             .map_err(|_| self.syntax_err(vm, "JSON.parse: bad \\u hex"))?;
                         self.pos += 4;
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && self.pos + 6 <= self.bytes.len()
+                            && self.bytes[self.pos] == b'\\'
+                            && self.bytes[self.pos + 1] == b'u'
+                        {
+                            let lo_hex = core::str::from_utf8(&self.bytes[self.pos + 2..self.pos + 6]).unwrap_or("");
+                            if lo_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                                && let Ok(lo) = u32::from_str_radix(lo_hex, 16)
+                                && (0xDC00..=0xDFFF).contains(&lo)
+                            {
+                                self.pos += 6;
+                                let combined = 0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00);
+                                if let Some(ch) = char::from_u32(combined) {
+                                    out.push(ch);
+                                }
+                                continue;
+                            }
+                        }
                         if let Some(ch) = char::from_u32(code) {
                             out.push(ch);
+                        } else {
+                            out.push('\u{FFFD}');
                         }
                     }
                     _ => return Err(self.syntax_err(vm, "JSON.parse: invalid escape")),
                 }
+            } else if b < 0x20 {
+                return Err(self.syntax_err(vm, "JSON.parse: unescaped control character"));
             } else if b < 0x80 {
                 out.push(b as char);
             } else {
@@ -409,11 +458,18 @@ impl<'a> Parser<'a> {
         if self.pos == digit_start {
             return Err(self.syntax_err(vm, "JSON.parse: invalid number"));
         }
+        if self.bytes[digit_start] == b'0' && self.pos > digit_start + 1 {
+            return Err(self.syntax_err(vm, "JSON.parse: leading zero not allowed"));
+        }
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
             is_int = false;
             self.pos += 1;
+            let frac_start = self.pos;
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
                 self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(self.syntax_err(vm, "JSON.parse: missing digits after decimal point"));
             }
         }
         if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
@@ -452,7 +508,8 @@ type ShapeKeyCache = Vec<Option<Vec<(Vec<u8>, u16)>>>;
 pub fn json_stringify(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     let mut buf = Vec::with_capacity(65_536);
     let mut cache: ShapeKeyCache = vec![None; vm.shapes.shapes.len()];
-    if !stringify_val(vm, val, &mut buf, &mut cache, 0)? {
+    let mut visiting: Vec<HeapPtr32> = Vec::with_capacity(16);
+    if !stringify_val(vm, val, &mut buf, &mut cache, &mut visiting)? {
         return Ok(Value::UNDEFINED);
     }
     let ptr = if crate::string::is_all_ascii(&buf) {
@@ -470,10 +527,10 @@ fn stringify_val(
     val: Value,
     out: &mut Vec<u8>,
     cache: &mut ShapeKeyCache,
-    depth: usize,
+    visiting: &mut Vec<HeapPtr32>,
 ) -> Result<bool, Value> {
-    if depth > 256 {
-        return Err(vm.make_type_error("JSON.stringify: circular or deeply nested structure"));
+    if visiting.len() > 512 {
+        return Err(vm.make_range_error("JSON.stringify: maximum nesting depth exceeded"));
     }
     if let Some(n) = val.as_f64() {
         if n.is_finite() {
@@ -518,6 +575,10 @@ fn stringify_val(
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
             Some(CellKind::Array) => {
+                if visiting.contains(&ptr) {
+                    return Err(vm.make_type_error("Converting circular structure to JSON"));
+                }
+                visiting.push(ptr);
                 out.push(b'[');
                 let len = hdr.extra as usize;
                 let ek = (hdr.meta >> 16) as u16;
@@ -567,15 +628,20 @@ fn stringify_val(
                         } else {
                             Value::UNDEFINED
                         };
-                        if !stringify_val(vm, elem, out, cache, depth + 1)? {
+                        if !stringify_val(vm, elem, out, cache, visiting)? {
                             out.extend_from_slice(b"null");
                         }
                     }
                 }
+                visiting.pop();
                 out.push(b']');
                 return Ok(true);
             }
             Some(CellKind::Object) => {
+                if visiting.contains(&ptr) {
+                    return Err(vm.make_type_error("Converting circular structure to JSON"));
+                }
+                visiting.push(ptr);
                 out.push(b'{');
                 let shape_id = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
                 let sid = shape_id as usize;
@@ -603,7 +669,7 @@ fn stringify_val(
                 for idx in 0..n {
                     let slot = cache[sid].as_ref().unwrap()[idx].1;
                     let v = read_own_slot(vm, ptr, slot);
-                    if v.is_undefined() || v.is_symbol() {
+                    if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
                         continue;
                     }
                     if v.is_object() {
@@ -617,8 +683,9 @@ fn stringify_val(
                     }
                     first = false;
                     out.extend_from_slice(&cache[sid].as_ref().unwrap()[idx].0);
-                    stringify_val(vm, v, out, cache, depth + 1)?;
+                    stringify_val(vm, v, out, cache, visiting)?;
                 }
+                visiting.pop();
                 out.push(b'}');
                 return Ok(true);
             }

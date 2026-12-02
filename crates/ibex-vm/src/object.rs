@@ -134,7 +134,7 @@ pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
             (*obj).header.extra = new_shape;
         }
         vm.shapes.bump_proto_epoch();
-        vm.sync_state_from_heap();
+        vm.sync_epoch_and_caches();
     }
 }
 
@@ -430,7 +430,7 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
             }
             vm.heap.write_barrier_ptr(obj_ptr, new_proto);
             vm.shapes.bump_proto_epoch();
-            vm.sync_state_from_heap();
+            vm.sync_epoch_and_caches();
         }
         Some(CellKind::Closure) => {
             unsafe {
@@ -438,7 +438,7 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
             }
             vm.heap.write_barrier_ptr(obj_ptr, new_proto);
             vm.shapes.bump_proto_epoch();
-            vm.sync_state_from_heap();
+            vm.sync_epoch_and_caches();
         }
         _ => {}
     }
@@ -504,7 +504,7 @@ pub fn get_prop_with_ic(vm: &mut Vm, receiver: Value, atom: u32, pic: Option<&mu
                         p,
                         PicEntry {
                             shape_id,
-                            aux_u32: 0,
+                            aux_u32: if kind == PIC_OWN_OVERFLOW { inline_cap as u32 } else { 0 },
                             slot,
                             kind_epoch: PicEntry::pack_kind_epoch(kind, 0),
                         },
@@ -718,7 +718,7 @@ pub fn put_prop_with_ic(
                 }
                 vm.heap.write_barrier_ptr(ptr, new_proto);
                 vm.shapes.bump_proto_epoch();
-                vm.sync_state_from_heap();
+                vm.sync_epoch_and_caches();
                 return Ok(());
             }
 
@@ -742,7 +742,7 @@ pub fn put_prop_with_ic(
                         p,
                         PicEntry {
                             shape_id,
-                            aux_u32: 0,
+                            aux_u32: if kind == PIC_OWN_OVERFLOW { inline_cap as u32 } else { 0 },
                             slot,
                             kind_epoch: PicEntry::pack_kind_epoch(kind, 0),
                         },
@@ -1153,6 +1153,9 @@ pub fn array_set(vm: &mut Vm, arr_ptr: HeapPtr32, idx: usize, val: Value) -> Res
             (*(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell)).storage = new_st;
         }
         vm.heap.write_barrier_ptr(arr_live, new_st);
+        if !vm.heap.is_nursery(new_st) {
+            vm.heap.remember_container(new_st);
+        }
     }
 
     let val_live = vm.root_at(saved + 1);

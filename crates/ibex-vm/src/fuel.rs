@@ -137,9 +137,7 @@ impl Vm {
         match status {
             DISPATCH_BUDGET => Ok(RunOutcome::OutOfFuel),
             DISPATCH_OK => {
-                self.roots.active_frames = 0;
-                self.state.paused_regs = core::ptr::null_mut();
-                self.state.paused_ics = core::ptr::null_mut();
+                self.reset_paused_frames();
                 let res = self.state.return_val;
                 let saved = self.push_root(res);
                 self.drain_microtasks()?;
@@ -148,24 +146,34 @@ impl Vm {
                 Ok(RunOutcome::Completed(final_res))
             }
             DISPATCH_THROW => {
-                self.roots.active_frames = 0;
-                self.state.paused_regs = core::ptr::null_mut();
-                self.state.paused_ics = core::ptr::null_mut();
+                self.reset_paused_frames();
                 let exc = self.state.exception;
                 self.roots.pending_exception = exc;
                 let msg = self.format_value(exc);
                 Err(VmError::Thrown(msg))
             }
             DISPATCH_OOM => {
-                self.roots.active_frames = 0;
-                self.state.paused_regs = core::ptr::null_mut();
+                self.reset_paused_frames();
                 Err(VmError::OutOfMemory)
             }
             DISPATCH_VERIFY_ERR => {
-                self.roots.active_frames = 0;
+                self.reset_paused_frames();
                 Err(VmError::Verify("bytecode verification failed".into()))
             }
-            other => Err(VmError::Internal(format!("unexpected dispatch status {other}"))),
+            other => {
+                self.reset_paused_frames();
+                Err(VmError::Internal(format!("unexpected dispatch status {other}")))
+            }
         }
+    }
+
+    #[inline]
+    fn reset_paused_frames(&mut self) {
+        self.roots.active_frames = 0;
+        self.state.fp = self.state.frames_base;
+        self.state.entry_fp = self.state.frames_base;
+        self.state.cur_ip = core::ptr::null();
+        self.state.paused_regs = core::ptr::null_mut();
+        self.state.paused_ics = core::ptr::null_mut();
     }
 }

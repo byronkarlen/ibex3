@@ -67,6 +67,12 @@ const CASES = [
 
   // 10. Capability lockdown security
   { name: 'capsec-lockdown', expected: 'true ok', src: `let blocked = false; try { Object.prototype.polluted = 1; } catch (e) { blocked = true; } const derived = {}; derived.toString = () => "ok"; console.log(blocked, derived.toString());` },
+
+  // 11. Blind code-review regression tests (GC, inline_cap, freeze isolation, dict JSON, RegExp, BitAndI8N)
+  { name: 'audit-shapes-inline-cap', src: `const o1 = { toString: 1 }; o1.x = 2; const a = JSON.parse('{"a":1,"b":2,"c":3,"d":4}'); const b = {}; b.a = 1; b.b = 2; b.c = 3; b.d = 4; const k = "e"; a[k] = 5; b[k] = 6; const d = { p: 1, q: 2 }; delete d.p; console.log(Object.isFrozen(o1), o1.x, a.e, b.e, JSON.stringify(d));` },
+  { name: 'audit-json-surrogates-cycles', src: `const emo = JSON.parse('"\\\\ud83d\\\\ude00"'); let bad0 = false; try { JSON.parse("01"); } catch (e) { bad0 = true; } let cyc = false; try { const c = {}; c.x = c; c.y = c; JSON.stringify(c); } catch (e) { cyc = true; } console.log(emo.length, bad0, cyc);` },
+  { name: 'audit-regexp-bitwise-edge', src: `const ry = /a/y; ry.lastIndex = 2; const r1 = "xxa".replace(ry, "B"); const x = 3000000001; const nan = 0 / 0; console.log(/(?:https?):\\/\\//.test("https://a"), /(a.)b/.exec("axb")[1], "abc".split(/\\s*/).join("|"), "".split(/(?:)/).length, "hello".replace(/hello/, "$<tag>"), r1, ry.lastIndex, x & 1, nan & -1);` },
+  { name: 'audit-gc-freeze-holes-weakmap', src: `const a = [1, 2]; a.length = 10; const hole = a[5]; const o1 = { v: 111 }; Object.freeze(o1); const o2 = { v: 222 }; const wm = new WeakMap(); const sym = Symbol("k"); wm.set(sym, { tag: "ok" }); for (let i = 0; i < 4000; i++) { const t = { i, s: "x" + i }; } console.log(hole === undefined, o1.v, o2.v, wm.get(sym).tag);` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

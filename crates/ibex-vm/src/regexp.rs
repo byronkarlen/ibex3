@@ -373,6 +373,7 @@ struct Compiler {
     sub_progs: Vec<SubProg>,
     named_groups: Vec<(String, usize)>,
     num_progress_slots: usize,
+    error: Option<String>,
 }
 
 impl Compiler {
@@ -507,8 +508,12 @@ impl Compiler {
                     }
                 }
                 let cap_range = capture_range(inner);
-                // Bounded fixed minimum repetitions (unroll up to 16; beyond that use compact loop).
-                let unroll_min = (*min).min(64);
+                // Bounded repetitions: unroll up to 256 (error cleanly above to prevent silent miscompilation).
+                let unroll_min = *min;
+                if unroll_min > 256 {
+                    self.error = Some(format!("RegExp quantifier minimum {unroll_min} exceeds limit (256)"));
+                    return;
+                }
                 for _ in 0..unroll_min {
                     if let Some((lo, hi)) = cap_range {
                         ops.push(Op::ClearCaptures(lo, hi));
@@ -518,7 +523,11 @@ impl Compiler {
                 match *max {
                     Some(mx) if mx <= unroll_min => {}
                     Some(mx) => {
-                        let extra = (mx - unroll_min).min(64);
+                        let extra = mx - unroll_min;
+                        if extra > 256 {
+                            self.error = Some(format!("RegExp quantifier range {extra} exceeds limit (256)"));
+                            return;
+                        }
                         for _ in 0..extra {
                             let split_idx = ops.len();
                             ops.push(Op::Split(0, 0));
@@ -602,33 +611,32 @@ fn capture_range(ast: &Ast) -> Option<(u16, u16)> {
     }
 }
 
-fn extract_literal_prefix(ast: &Ast, icase: bool, out: &mut Vec<u8>) {
-    if icase {
-        return;
+/// Extract a guaranteed literal ASCII prefix from `ast`.
+/// Returns `true` iff the entire `ast` was consumed as literals (safe to continue appending).
+fn extract_literal_prefix(ast: &Ast, icase: bool, out: &mut Vec<u8>) -> bool {
+    if icase || out.len() >= 16 {
+        return false;
     }
     match ast {
-        Ast::Lit(u) if *u < 128 => out.push(*u as u8),
+        Ast::Empty => true,
+        Ast::AnchorStart => out.is_empty(),
+        Ast::Lit(u) if *u < 128 => {
+            out.push(*u as u8);
+            true
+        }
         Ast::Group { inner, .. } => extract_literal_prefix(inner, icase, out),
         Ast::Seq(items) => {
             for it in items {
-                let before = out.len();
-                match it {
-                    Ast::AnchorStart if out.is_empty() => continue,
-                    Ast::Lit(u) if *u < 128 => out.push(*u as u8),
-                    Ast::Group { inner, .. } => {
-                        extract_literal_prefix(inner, icase, out);
-                        if out.len() == before {
-                            break;
-                        }
-                    }
-                    _ => break,
+                if !extract_literal_prefix(it, icase, out) {
+                    return false;
                 }
                 if out.len() >= 16 {
-                    break;
+                    return false;
                 }
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -664,10 +672,14 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         sub_progs: Vec::new(),
         named_groups: parser.named_groups.clone(),
         num_progress_slots: 0,
+        error: None,
     };
     let mut ops = Vec::new();
     ops.push(Op::Save(0));
     compiler.emit(&mut ops, &ast, false);
+    if let Some(err) = compiler.error {
+        return Err(err);
+    }
     ops.push(Op::Save(1));
     ops.push(Op::Match);
     optimize_possessive(&mut ops, &compiler.classes, flags);

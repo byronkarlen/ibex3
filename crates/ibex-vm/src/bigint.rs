@@ -593,7 +593,7 @@ pub fn alloc_bigint(vm: &mut Vm, val: &BigIntVal) -> Result<Value, OutOfMemory> 
     for &w in &val.limbs {
         bytes.extend_from_slice(&w.to_le_bytes());
     }
-    let (ext_id, data_ptr) = vm.heap.alloc_external_gc(bytes.into_boxed_slice(), &mut vm.roots)?;
+    let (ext_id, data_ptr) = vm.alloc_external_gc(bytes.into_boxed_slice())?;
     let ptr = vm.alloc_gc(core::mem::size_of::<BigIntCell>())?;
     let sign_bit = if val.neg { 0x8000_0000u32 } else { 0u32 };
     let extra = sign_bit | (val.limbs.len() as u32 & 0x7FFF_FFFF);

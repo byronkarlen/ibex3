@@ -32,7 +32,7 @@ impl<'a> Lower<'_, '_, 'a> {
 
     pub fn object(&mut self, object: &ObjectExpression<'a>, dst: u8) -> Result<()> {
         let mut keys = HashSet::new();
-        let pack = object.properties.len() <= 256
+        let pack = object.properties.len() <= 64
             && object.properties.iter().all(|property| {
                 let ObjectPropertyKind::ObjectProperty(p) = property else {
                     return false;

@@ -276,8 +276,11 @@ const _: () = {
     assert!(core::mem::size_of::<PicEntry>() == 16);
     assert!(core::mem::size_of::<Pic4>() == 64);
     assert!(core::mem::size_of::<ByValEntry>() == 16);
-    assert!(core::mem::size_of::<FuncExecMeta>() == 32);
-    assert!(core::mem::size_of::<ObjTmplEntry>() == 24);
-    assert!(core::mem::size_of::<ArrTmplEntry>() == 24);
-    assert!(core::mem::size_of::<CallFrame>() == 56);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(core::mem::size_of::<FuncExecMeta>() == 32);
+        assert!(core::mem::size_of::<ObjTmplEntry>() == 24);
+        assert!(core::mem::size_of::<ArrTmplEntry>() == 24);
+        assert!(core::mem::size_of::<CallFrame>() == 56);
+    }
 };

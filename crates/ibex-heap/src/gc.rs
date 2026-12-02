@@ -516,10 +516,10 @@ impl Heap {
                             *(ep.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
                                 .add(i)
                         };
-                        if let Some(kp) = k.as_ptr()
+                        let key_live = if let Some(kp) = k.as_ptr()
                             && !kp.is_null()
                         {
-                            let live_kp = if self.is_nursery(kp) {
+                            if self.is_nursery(kp) {
                                 let kh = unsafe { *(self.cage.base_ptr().add(kp.0 as usize) as *const CellHeader) };
                                 if kh.is_forwarded() {
                                     let fwd = HeapPtr32::new(kh.extra);
@@ -528,35 +528,37 @@ impl Heap {
                                             as *mut SmallValue)
                                             .add(i) = SmallValue(fwd.0 | k.tag());
                                     }
-                                    Some(fwd)
+                                    true
                                 } else {
-                                    None
+                                    false
                                 }
                             } else {
-                                Some(kp)
+                                true
+                            }
+                        } else {
+                            k.is_symbol()
+                        };
+                        if key_live && is_map {
+                            let mut v = unsafe {
+                                *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
+                                    as *const SmallValue)
+                                    .add(i + 1)
                             };
-                            if live_kp.is_some() && is_map {
-                                let mut v = unsafe {
-                                    *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
-                                        as *const SmallValue)
-                                        .add(i + 1)
+                            let before = self.old_ptr;
+                            {
+                                let mut evac = MinorEvac {
+                                    heap: self,
+                                    oom: &mut oom,
                                 };
-                                let before = self.old_ptr;
-                                {
-                                    let mut evac = MinorEvac {
-                                        heap: self,
-                                        oom: &mut oom,
-                                    };
-                                    evac.visit_small_value(&mut v);
-                                }
-                                unsafe {
-                                    *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
-                                        as *mut SmallValue)
-                                        .add(i + 1) = v;
-                                }
-                                if self.old_ptr != before {
-                                    changed = true;
-                                }
+                                evac.visit_small_value(&mut v);
+                            }
+                            unsafe {
+                                *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
+                                    as *mut SmallValue)
+                                    .add(i + 1) = v;
+                            }
+                            if self.old_ptr != before {
+                                changed = true;
                             }
                         }
                         i += step;
@@ -750,12 +752,12 @@ impl Heap {
                             *(ep.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
                                 .add(i)
                         };
-                        if let Some(kp) = k.as_ptr()
+                        let key_live = if let Some(kp) = k.as_ptr()
                             && !kp.is_null()
                         {
                             let already_live = kp.0 < TEMPLATE_END || (kp.0 >= to_start && kp.0 < to_end);
-                            let live_kp = if already_live {
-                                Some(kp)
+                            if already_live {
+                                true
                             } else {
                                 let kh = unsafe { *(self.cage.base_ptr().add(kp.0 as usize) as *const CellHeader) };
                                 if kh.is_forwarded() {
@@ -765,33 +767,35 @@ impl Heap {
                                             as *mut SmallValue)
                                             .add(i) = SmallValue(fwd.0 | k.tag());
                                     }
-                                    Some(fwd)
+                                    true
                                 } else {
-                                    None
+                                    false
                                 }
+                            }
+                        } else {
+                            k.is_symbol()
+                        };
+                        if key_live && is_map {
+                            let mut v = unsafe {
+                                *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
+                                    as *const SmallValue)
+                                    .add(i + 1)
                             };
-                            if live_kp.is_some() && is_map {
-                                let mut v = unsafe {
-                                    *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
-                                        as *const SmallValue)
-                                        .add(i + 1)
+                            let before = self.old_ptr;
+                            {
+                                let mut evac = MajorEvac {
+                                    heap: self,
+                                    oom: &mut oom,
                                 };
-                                let before = self.old_ptr;
-                                {
-                                    let mut evac = MajorEvac {
-                                        heap: self,
-                                        oom: &mut oom,
-                                    };
-                                    evac.visit_small_value(&mut v);
-                                }
-                                unsafe {
-                                    *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
-                                        as *mut SmallValue)
-                                        .add(i + 1) = v;
-                                }
-                                if self.old_ptr != before {
-                                    changed = true;
-                                }
+                                evac.visit_small_value(&mut v);
+                            }
+                            unsafe {
+                                *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
+                                    as *mut SmallValue)
+                                    .add(i + 1) = v;
+                            }
+                            if self.old_ptr != before {
+                                changed = true;
                             }
                         }
                         i += step;
@@ -991,6 +995,15 @@ impl Heap {
     /// @ref LLP 0003#5-relocatable-offset32-snapshots-cratesibex-vmsrcsnapshotrs — template region export
     pub fn template_snapshot(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.cage.base_ptr(), self.template_ptr as usize) }
+    }
+
+    /// Starting offset of the specified old semi-space (`old_b_start` if `old_in_b`, else `old_a_start`).
+    pub fn old_start_for(&self, old_in_b: bool) -> u32 {
+        if old_in_b {
+            self.old_b_start
+        } else {
+            self.old_a_start
+        }
     }
 
     /// Active old semi-space snapshot `(old_start, old_in_b, bytes)` (call after `collect_major`).

@@ -646,6 +646,17 @@ impl Vm {
         }
     }
 
+    /// Update only `proto_epoch` and invalidate `ByVal` caches without touching `nursery_ptr`
+    /// (prevents non-allocating epoch bumps like `Object.freeze` from rewinding C's bump cursor!).
+    #[inline(always)]
+    pub fn sync_epoch_and_caches(&mut self) {
+        if self.state.proto_epoch != self.shapes.proto_epoch {
+            self.by_val_get.fill(ByValEntry::default());
+            self.by_val_put.fill(ByValEntry::default());
+            self.state.proto_epoch = self.shapes.proto_epoch;
+        }
+    }
+
     #[inline(always)]
     pub fn sync_state_from_heap(&mut self) {
         self.state.nursery_ptr = self.heap.nursery_ptr;
@@ -654,14 +665,22 @@ impl Vm {
         self.state.object_proto = self.roots.intrinsics.object_proto;
         self.state.array_proto = self.roots.intrinsics.array_proto;
         self.state.function_proto = self.roots.intrinsics.function_proto;
-        if self.state.proto_epoch != self.shapes.proto_epoch {
-            self.by_val_get.fill(ByValEntry::default());
-            self.by_val_put.fill(ByValEntry::default());
-            self.state.proto_epoch = self.shapes.proto_epoch;
-        }
+        self.sync_epoch_and_caches();
         self.state.typeof_strs = self.roots.intrinsics.typeof_strs;
         self.state.mod_strings = self.roots.mod_strings.as_ptr();
         self.state.num_mod_strings = self.roots.mod_strings.len() as u32;
+    }
+
+    /// GC-safe external payload allocation synchronized with `VmState` (syncs `fp` and `nursery_ptr`!).
+    pub fn alloc_external_gc(&mut self, data: Box<[u8]>) -> Result<(u32, *const u8), OutOfMemory> {
+        self.sync_heap_from_state();
+        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let res = self.heap.alloc_external_gc(data, &mut self.roots)?;
+        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
+            self.shapes.bump_proto_epoch();
+        }
+        self.sync_state_from_heap();
+        Ok((res.0, res.1 as *const u8))
     }
 
     /// GC-safe allocation synchronized with `VmState`.
@@ -1059,7 +1078,10 @@ impl Vm {
             view.obj_template(tmpl_id).expect("verified obj tmpl")
         };
         let mut shape_id = self.shapes.root_shape_id();
-        let mut slots = Vec::with_capacity(entries.len());
+        let slot_count = entries.len() as u16;
+        let inline_cap = slot_count.max(4);
+        let alloc_bytes = ibex_heap::object_size(inline_cap) as u32;
+        // Pass 1: resolve all property values and keep them rooted across string allocations.
         let saved = self.roots.handles.len();
         for (str_id, lit) in entries {
             let atom = self.resolve_mod_atom(str_id);
@@ -1079,17 +1101,18 @@ impl Vm {
                 }
             };
             self.push_root(val);
-            let sv = self.pack_small_value(val)?;
-            slots.push(sv);
         }
-        self.pop_roots(saved);
-        let slot_count = slots.len() as u16;
-        let inline_cap = slot_count.max(4);
-        slots.resize(inline_cap as usize, SmallValue::EMPTY);
-        let alloc_bytes = ibex_heap::object_size(inline_cap) as u32;
-        let boxed = slots.into_boxed_slice();
+        // Pass 2: install the boxed SmallValue slice in `self.roots.obj_tmpl_slots[idx]` BEFORE
+        // packing so GC traces and updates every previously packed SmallValue (including BoxedDoubles)!
+        let boxed = vec![SmallValue::EMPTY; inline_cap as usize].into_boxed_slice();
         let slots_ptr = boxed.as_ptr();
         self.roots.obj_tmpl_slots[idx] = boxed;
+        for i in 0..(slot_count as usize) {
+            let val = self.root_at(saved + i);
+            let sv = self.pack_small_value(val)?;
+            self.roots.obj_tmpl_slots[idx][i] = sv;
+        }
+        self.pop_roots(saved);
         let m = self.module.as_mut().unwrap();
         m.obj_tmpls[idx] = ObjTmplEntry {
             slots: slots_ptr,
@@ -1267,6 +1290,11 @@ impl Vm {
         self.state.vm_ptr = (self as *mut Vm) as *mut core::ffi::c_void;
         self.sync_state_from_heap();
 
+        // For re-entrant JS calls (`prev_active > 0`), settle the outer slice back into
+        // `fuel_remaining_u64` before taking the inner slice, then restore an outer slice on exit!
+        if prev_active > 0 {
+            self.settle_fuel_slice();
+        }
         let budget = self.take_fuel_slice();
         if budget == 0 {
             if allow_pause && prev_active == 0 {
@@ -1278,6 +1306,9 @@ impl Vm {
             self.roots.active_frames = prev_active;
             self.state.entry_fp = prev_entry_fp;
             self.state.fp = prev_fp;
+            if prev_active > 0 {
+                let _ = self.take_fuel_slice();
+            }
             return Err(VmError::BudgetExceeded);
         }
 
@@ -1297,6 +1328,10 @@ impl Vm {
         self.roots.active_frames = prev_active;
         self.state.entry_fp = prev_entry_fp;
         self.state.fp = prev_fp;
+        if prev_active > 0 {
+            // Re-grant a slice for the returning outer `ibex_dispatch_enter` frame.
+            let _ = self.take_fuel_slice();
+        }
 
         match status {
             DISPATCH_OK => Ok(RunOutcome::Completed(self.state.return_val)),

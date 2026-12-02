@@ -187,10 +187,12 @@ typedef struct {
 _Static_assert(sizeof(PicEntry) == 16, "PicEntry size mismatch");
 _Static_assert(sizeof(Pic4) == 64, "Pic4 size mismatch");
 _Static_assert(sizeof(ByValEntry) == 16, "ByValEntry size mismatch");
+#if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(FuncExecMeta) == 32, "FuncExecMeta size mismatch");
 _Static_assert(sizeof(ObjTmplEntry) == 24, "ObjTmplEntry size mismatch");
 _Static_assert(sizeof(ArrTmplEntry) == 24, "ArrTmplEntry size mismatch");
 _Static_assert(sizeof(CallFrame) == 56, "CallFrame size mismatch");
+#endif
 
 #if defined(__clang__) || defined(__GNUC__)
 #  define IBEX_ALWAYS_INLINE static __attribute__((always_inline)) inline

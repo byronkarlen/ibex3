@@ -6,13 +6,12 @@ use crate::bigint::bigint_eq;
 use crate::builtins::BuiltinId;
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_len, array_push,
-    delete_prop_by_atom, get_prop_by_atom, has_prop_by_atom, is_object_frozen, prototype_of,
-    put_own_prop_unchecked, put_prop_with_ic, read_own_slot, typed_array_get,
+    get_prop_by_atom, put_own_prop_unchecked, typed_array_get,
 };
 use crate::string::{heap_string_to_rust, heap_strings_equal, value_to_bool};
 use crate::vm::{BoundCallback, IterKind, Vm};
 use ibex_heap::{
-    CellHeader, CellKind, CollectionCell, ElementsKind, FLAG_WEAK_ENTRIES, OutOfMemory, ProxyCell,
+    CellHeader, CellKind, CollectionCell, ElementsKind, FLAG_WEAK_ENTRIES, OutOfMemory,
     SmallValueArrayCell, TypedArrayCell, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, SymbolId, Value};
@@ -299,36 +298,36 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
     vm.push_root(key);
     vm.push_root(val);
 
-    let key_sv = vm.pack_small_value(key)?;
-    let val_sv = vm.pack_small_value(vm.root_at(saved + 2))?;
     let col_live = vm.root_at(saved).as_ptr().unwrap();
-    let key_live = vm.root_at(saved + 1);
-
     let entries = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
     if !entries.is_null() {
-        let raw = vm.heap.ptr_to_raw(entries);
-        let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
-        let slots = unsafe {
-            core::slice::from_raw_parts_mut(
-                raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
-                len,
-            )
-        };
+        let len = unsafe { (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len as usize };
+        let mut found_idx: Option<usize> = None;
         let mut i = 0;
         while i + 2 <= len {
-            if slots[i] != SmallValue::EMPTY {
-                let k = vm.unpack_small_value(slots[i]);
-                if same_value_zero(vm, k, key_live) {
-                    slots[i + 1] = val_sv;
-                    vm.heap.write_barrier_sv(entries, val_sv);
-                    if is_weak {
-                        vm.heap.write_barrier_sv(col_live, val_sv);
-                    }
-                    vm.pop_roots(saved);
-                    return Ok(());
-                }
+            let sv_k = unsafe {
+                *((vm.heap.ptr_to_raw(entries).add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(i))
+            };
+            if sv_k != SmallValue::EMPTY && same_value_zero(vm, vm.unpack_small_value(sv_k), key) {
+                found_idx = Some(i);
+                break;
             }
             i += 2;
+        }
+        if let Some(hit) = found_idx {
+            let val_sv = vm.pack_small_value(vm.root_at(saved + 2))?;
+            let col_now = vm.root_at(saved).as_ptr().unwrap();
+            let ent_now = unsafe { (*(vm.heap.ptr_to_raw(col_now) as *const CollectionCell)).entries };
+            unsafe {
+                let slots = vm.heap.ptr_to_raw(ent_now).add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue;
+                *slots.add(hit + 1) = val_sv;
+            }
+            vm.heap.write_barrier_sv(ent_now, val_sv);
+            if is_weak {
+                vm.heap.write_barrier_sv(col_now, val_sv);
+            }
+            vm.pop_roots(saved);
+            return Ok(());
         }
     }
 
@@ -337,8 +336,18 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
     } else {
         unsafe { (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len }
     };
-    let e_ptr = ensure_entries_cap(vm, col_live, cur_len + 2)?;
+    let _ = ensure_entries_cap(vm, col_live, cur_len + 2)?;
+    let key_sv = vm.pack_small_value(vm.root_at(saved + 1))?;
+    let key_box_root = key_sv.is_boxed_double().then(|| vm.push_root(Value::from_cell(key_sv.as_ptr().unwrap())));
+    let val_sv = vm.pack_small_value(vm.root_at(saved + 2))?;
+    let key_sv = if let Some(kr) = key_box_root {
+        SmallValue::from_boxed_double(vm.root_at(kr).as_ptr().unwrap())
+    } else {
+        // Re-pack from rooted key in case val_sv boxing triggered a moving GC!
+        SmallValue::try_pack_inline(vm.root_at(saved + 1)).unwrap()
+    };
     let col_live = vm.root_at(saved).as_ptr().unwrap();
+    let e_ptr = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
     unsafe {
         let raw = vm.heap.ptr_to_raw(e_ptr);
         let ea = raw as *mut SmallValueArrayCell;
@@ -419,16 +428,16 @@ pub fn set_add(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, is_weak: bool) -> Re
     }
     let saved = vm.push_root(Value::from_object(col_ptr));
     vm.push_root(key);
-    let key_sv = vm.pack_small_value(key)?;
-    let col_live = vm.root_at(saved).as_ptr().unwrap();
-    let entries = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
+    let entries = unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
     let cur_len = if entries.is_null() {
         0u32
     } else {
         unsafe { (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len }
     };
-    let e_ptr = ensure_entries_cap(vm, col_live, cur_len + 1)?;
+    let _ = ensure_entries_cap(vm, col_ptr, cur_len + 1)?;
+    let key_sv = vm.pack_small_value(vm.root_at(saved + 1))?;
     let col_live = vm.root_at(saved).as_ptr().unwrap();
+    let e_ptr = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
     unsafe {
         let raw = vm.heap.ptr_to_raw(e_ptr);
         let ea = raw as *mut SmallValueArrayCell;
@@ -1150,341 +1159,4 @@ pub fn builtin_symbol_key_for(vm: &mut Vm, args: &[Value]) -> Result<Value, Valu
     }
 }
 
-// =============================================================================
-// Proxy & Reflect (checked exclusively on slow paths; 0% overhead on normal PICs)
-// =============================================================================
-
-#[inline]
-pub fn is_proxy(vm: &Vm, val: Value) -> bool {
-    if let Some(p) = val.as_ptr()
-        && val.is_object()
-    {
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
-        return hdr.kind() == Some(CellKind::Proxy);
-    }
-    false
-}
-
-pub fn alloc_proxy(vm: &mut Vm, target: Value, handler: Value) -> Result<HeapPtr32, Value> {
-    if !target.is_object() || !handler.is_object() {
-        return Err(vm.make_type_error("Cannot create proxy with a non-object as target or handler"));
-    }
-    let saved = vm.push_root(target);
-    vm.push_root(handler);
-    let ptr = vm
-        .alloc_gc(core::mem::size_of::<ProxyCell>())
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let t_live = vm.root_at(saved).as_ptr().unwrap();
-    let h_live = vm.root_at(saved + 1).as_ptr().unwrap();
-    vm.pop_roots(saved);
-    unsafe {
-        let cell = vm.heap.ptr_to_raw(ptr) as *mut ProxyCell;
-        (*cell).header = CellHeader::new(CellKind::Proxy, 0, 0, 0);
-        (*cell).target = t_live;
-        (*cell).handler = h_live;
-    }
-    Ok(ptr)
-}
-
-fn proxy_parts(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<(HeapPtr32, HeapPtr32), Value> {
-    let (revoked, target, handler) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ProxyCell);
-        (c.header.extra, c.target, c.handler)
-    };
-    if revoked != 0 || target.is_null() || handler.is_null() {
-        return Err(vm.make_type_error("Cannot perform operation on a proxy that has been revoked"));
-    }
-    Ok((target, handler))
-}
-
-fn key_val_from_atom(vm: &mut Vm, atom: u32) -> Result<Value, Value> {
-    let name = vm.roots.atoms.get_str(atom).to_string();
-    if let Some(sym) = parse_symbol_prop_key(&name) {
-        return Ok(Value::from_symbol(sym));
-    }
-    let p = vm.alloc_str(&name).map_err(|_| vm.make_range_error("Out of memory"))?;
-    Ok(Value::from_string(p))
-}
-
-pub fn proxy_get(vm: &mut Vm, proxy_ptr: HeapPtr32, atom: u32, receiver: Value) -> Result<Value, Value> {
-    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
-    let saved = vm.push_root(Value::from_object(target));
-    vm.push_root(Value::from_object(handler));
-    vm.push_root(receiver);
-    let a_get = vm.roots.atoms.intern("get");
-    let trap = get_prop_by_atom(vm, vm.root_at(saved + 1), a_get);
-    if trap.is_undefined() || trap.is_null() {
-        let t = vm.root_at(saved);
-        vm.pop_roots(saved);
-        return Ok(get_prop_by_atom(vm, t, atom));
-    }
-    let tr = vm.push_root(trap);
-    let key_v = key_val_from_atom(vm, atom)?;
-    let res = vm.call_value(
-        vm.root_at(tr),
-        vm.root_at(saved + 1),
-        &[vm.root_at(saved), key_v, vm.root_at(saved + 2)],
-    )?;
-    vm.pop_roots(saved);
-    Ok(res)
-}
-
-pub fn proxy_set(
-    vm: &mut Vm,
-    proxy_ptr: HeapPtr32,
-    atom: u32,
-    val: Value,
-    receiver: Value,
-) -> Result<bool, Value> {
-    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
-    let saved = vm.push_root(Value::from_object(target));
-    vm.push_root(Value::from_object(handler));
-    vm.push_root(val);
-    vm.push_root(receiver);
-    let a_set = vm.roots.atoms.intern("set");
-    let trap = get_prop_by_atom(vm, vm.root_at(saved + 1), a_set);
-    if trap.is_undefined() || trap.is_null() {
-        let t = vm.root_at(saved);
-        let v = vm.root_at(saved + 2);
-        vm.pop_roots(saved);
-        return match put_prop_with_ic(vm, t, atom, v, None) {
-            Ok(()) => Ok(true),
-            Err(e) => Err(e),
-        };
-    }
-    let tr = vm.push_root(trap);
-    let key_v = key_val_from_atom(vm, atom)?;
-    let res = vm.call_value(
-        vm.root_at(tr),
-        vm.root_at(saved + 1),
-        &[vm.root_at(saved), key_v, vm.root_at(saved + 2), vm.root_at(saved + 3)],
-    )?;
-    let ok = unsafe { value_to_bool(vm.heap.cage_base(), res) };
-    // Enforce frozen invariant on target!
-    let t_ptr = vm.root_at(saved).as_ptr().unwrap();
-    if ok && is_object_frozen(vm, t_ptr) {
-        let existing = get_prop_by_atom(vm, vm.root_at(saved), atom);
-        if !same_value(vm, existing, vm.root_at(saved + 2)) {
-            vm.pop_roots(saved);
-            return Err(vm.make_type_error("'set' on proxy: trap returned truish for non-writable frozen property"));
-        }
-    }
-    vm.pop_roots(saved);
-    Ok(ok)
-}
-
-pub fn proxy_has(vm: &mut Vm, proxy_ptr: HeapPtr32, atom: u32) -> Result<bool, Value> {
-    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
-    let saved = vm.push_root(Value::from_object(target));
-    vm.push_root(Value::from_object(handler));
-    let a_has = vm.roots.atoms.intern("has");
-    let trap = get_prop_by_atom(vm, vm.root_at(saved + 1), a_has);
-    if trap.is_undefined() || trap.is_null() {
-        let t = vm.root_at(saved);
-        vm.pop_roots(saved);
-        return Ok(has_prop_by_atom(vm, t, atom));
-    }
-    let tr = vm.push_root(trap);
-    let key_v = key_val_from_atom(vm, atom)?;
-    let res = vm.call_value(vm.root_at(tr), vm.root_at(saved + 1), &[vm.root_at(saved), key_v])?;
-    let ok = unsafe { value_to_bool(vm.heap.cage_base(), res) };
-    vm.pop_roots(saved);
-    Ok(ok)
-}
-
-pub fn proxy_delete(vm: &mut Vm, proxy_ptr: HeapPtr32, atom: u32) -> Result<bool, Value> {
-    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
-    let saved = vm.push_root(Value::from_object(target));
-    vm.push_root(Value::from_object(handler));
-    let a_del = vm.roots.atoms.intern("deleteProperty");
-    let trap = get_prop_by_atom(vm, vm.root_at(saved + 1), a_del);
-    if trap.is_undefined() || trap.is_null() {
-        let t = vm.root_at(saved);
-        vm.pop_roots(saved);
-        return Ok(delete_prop_by_atom(vm, t, atom));
-    }
-    let tr = vm.push_root(trap);
-    let key_v = key_val_from_atom(vm, atom)?;
-    let res = vm.call_value(vm.root_at(tr), vm.root_at(saved + 1), &[vm.root_at(saved), key_v])?;
-    let ok = unsafe { value_to_bool(vm.heap.cage_base(), res) };
-    vm.pop_roots(saved);
-    Ok(ok)
-}
-
-pub fn proxy_apply(vm: &mut Vm, proxy_ptr: HeapPtr32, this_arg: Value, args: &[Value]) -> Result<Value, Value> {
-    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
-    let saved = vm.push_root(Value::from_object(target));
-    vm.push_root(Value::from_object(handler));
-    vm.push_root(this_arg);
-    let args_base = vm.roots.handles.len();
-    for &a in args {
-        vm.push_root(a);
-    }
-    let a_apply = vm.roots.atoms.intern("apply");
-    let trap = get_prop_by_atom(vm, vm.root_at(saved + 1), a_apply);
-    if trap.is_undefined() || trap.is_null() {
-        let t = vm.root_at(saved);
-        let th = vm.root_at(saved + 2);
-        let live_args: Vec<Value> = (0..args.len()).map(|i| vm.root_at(args_base + i)).collect();
-        vm.pop_roots(saved);
-        return vm.call_value(t, th, &live_args);
-    }
-    let tr = vm.push_root(trap);
-    let arr = alloc_array(vm, args.len(), ElementsKind::PackedValues)
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let ar = vm.push_root(Value::from_object(arr));
-    for i in 0..args.len() {
-        array_push(vm, vm.root_at(ar).as_ptr().unwrap(), vm.root_at(args_base + i))
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
-    }
-    let res = vm.call_value(
-        vm.root_at(tr),
-        vm.root_at(saved + 1),
-        &[vm.root_at(saved), vm.root_at(saved + 2), vm.root_at(ar)],
-    )?;
-    vm.pop_roots(saved);
-    Ok(res)
-}
-
-pub fn builtin_proxy_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let t = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let h = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    let p = alloc_proxy(vm, t, h)?;
-    Ok(Value::from_object(p))
-}
-
-pub fn builtin_proxy_revocable(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let t = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let h = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    let p = alloc_proxy(vm, t, h)?;
-    let saved = vm.push_root(Value::from_object(p));
-    let cb_id = vm.register_bound_callback(BoundCallback::ProxyRevoke { proxy: p });
-    let rev_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "revoke", cb_id)
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let rr = vm.push_root(Value::from_object(rev_fn));
-    let op = vm.roots.intrinsics.object_proto;
-    let obj = alloc_object_with_proto(vm, op, 2).map_err(|_| vm.make_range_error("Out of memory"))?;
-    let or = vm.push_root(Value::from_object(obj));
-    let a_p = vm.roots.atoms.intern("proxy");
-    let a_r = vm.roots.atoms.intern("revoke");
-    put_own_prop_unchecked(vm, vm.root_at(or).as_ptr().unwrap(), a_p, vm.root_at(saved))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    put_own_prop_unchecked(vm, vm.root_at(or).as_ptr().unwrap(), a_r, vm.root_at(rr))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let out = vm.root_at(or);
-    vm.pop_roots(saved);
-    Ok(out)
-}
-
-pub fn prop_key_to_atom(vm: &mut Vm, key: Value) -> u32 {
-    if let Some(sym) = key.as_symbol() {
-        return vm.roots.atoms.intern(&symbol_to_prop_key(sym));
-    }
-    if key.is_string() {
-        let (raw, is_two_byte, _, _) =
-            unsafe { crate::string::string_parts(vm.heap.cage_base(), key.as_ptr().unwrap()) };
-        if !is_two_byte && crate::string::is_all_ascii(raw) {
-            let s = unsafe { core::str::from_utf8_unchecked(raw) };
-            return vm.roots.atoms.intern(s);
-        }
-    }
-    let s = vm.format_value(key);
-    vm.roots.atoms.intern(&s)
-}
-
-/// Builtin `Reflect.*` dispatch.
-pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Value> {
-    let target = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if !target.is_object() {
-        return Err(vm.make_type_error("Reflect target must be an object"));
-    }
-    let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    match op {
-        0 => {
-            // Reflect.get(target, prop, receiver?)
-            let atom = prop_key_to_atom(vm, key);
-            if is_proxy(vm, target) {
-                let recv = args.get(2).copied().unwrap_or(target);
-                return proxy_get(vm, target.as_ptr().unwrap(), atom, recv);
-            }
-            Ok(get_prop_by_atom(vm, target, atom))
-        }
-        1 => {
-            // Reflect.set(target, prop, value, receiver?)
-            let val = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-            let atom = prop_key_to_atom(vm, key);
-            if is_proxy(vm, target) {
-                let recv = args.get(3).copied().unwrap_or(target);
-                return Ok(Value::from_bool(proxy_set(vm, target.as_ptr().unwrap(), atom, val, recv)?));
-            }
-            Ok(Value::from_bool(put_prop_with_ic(vm, target, atom, val, None).is_ok()))
-        }
-        2 => {
-            // Reflect.has(target, prop)
-            let atom = prop_key_to_atom(vm, key);
-            if is_proxy(vm, target) {
-                return Ok(Value::from_bool(proxy_has(vm, target.as_ptr().unwrap(), atom)?));
-            }
-            Ok(Value::from_bool(has_prop_by_atom(vm, target, atom)))
-        }
-        3 => {
-            // Reflect.deleteProperty(target, prop)
-            let atom = prop_key_to_atom(vm, key);
-            if is_proxy(vm, target) {
-                return Ok(Value::from_bool(proxy_delete(vm, target.as_ptr().unwrap(), atom)?));
-            }
-            Ok(Value::from_bool(delete_prop_by_atom(vm, target, atom)))
-        }
-        4 => {
-            // Reflect.apply(target, thisArg, argList)
-            let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let list = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-            let call_args = if list.is_undefined() || list.is_null() {
-                Vec::new()
-            } else {
-                collect_iterable(vm, list)?
-            };
-            vm.call_value(target, this_arg, &call_args)
-        }
-        5 => {
-            // Reflect.getPrototypeOf(target)
-            let p = prototype_of(vm, target);
-            Ok(if p.is_null() {
-                Value::NULL
-            } else {
-                Value::from_object(p)
-            })
-        }
-        6 => {
-            // Reflect.ownKeys(target) — own string keys + own symbol keys (NEVER private `\0#priv_`!)
-            let saved = vm.push_root(target);
-            let ptr = target.as_ptr().unwrap();
-            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-            let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let ar = vm.push_root(Value::from_object(arr));
-            if hdr.kind() == Some(CellKind::Object) {
-                let props = vm.shapes.own_keys_in_order(hdr.extra);
-                for (atom, _) in props {
-                    let name = vm.roots.atoms.get_str(atom).to_string();
-                    if name.starts_with(PRIVATE_KEY_PREFIX) {
-                        continue;
-                    }
-                    let kv = if let Some(sym) = parse_symbol_prop_key(&name) {
-                        Value::from_symbol(sym)
-                    } else {
-                        let sp = vm.alloc_str(&name).map_err(|_| vm.make_range_error("Out of memory"))?;
-                        Value::from_string(sp)
-                    };
-                    array_push(vm, vm.root_at(ar).as_ptr().unwrap(), kv)
-                        .map_err(|_| vm.make_range_error("Out of memory"))?;
-                }
-            }
-            let _ = read_own_slot;
-            let out = vm.root_at(ar);
-            vm.pop_roots(saved);
-            Ok(out)
-        }
-        _ => Ok(Value::UNDEFINED),
-    }
-}
+pub use crate::proxy::*;

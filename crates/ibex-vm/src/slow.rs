@@ -347,6 +347,9 @@ pub unsafe extern "C" fn ibex_slow_new_object_buf(state: *mut VmState, tmpl_id: 
         let src = &vm.roots.obj_tmpl_slots[tmpl_id as usize];
         dst.copy_from_slice(src);
     }
+    if !vm.heap.is_nursery(ptr) {
+        vm.heap.remember_container(ptr);
+    }
     Value::from_object(ptr).raw()
 }
 
@@ -728,17 +731,18 @@ pub unsafe extern "C" fn ibex_slow_new_closure(
 pub unsafe extern "C" fn ibex_slow_new_cell(state: *mut VmState, init_raw: u64) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     let saved = vm.push_root(Value(init_raw));
-    let Ok(sv) = vm.pack_small_value(Value(init_raw)) else {
-        vm.pop_roots(saved);
-        vm.state.status = DISPATCH_OOM;
-        return Value::UNDEFINED.raw();
-    };
     let Ok(ptr) = vm.alloc_gc(core::mem::size_of::<UpvalCell>()) else {
         vm.pop_roots(saved);
         vm.state.status = DISPATCH_OOM;
         return Value::UNDEFINED.raw();
     };
-    // Re-pack in case alloc_gc moved a nursery BoxedDouble/Object/String
+    unsafe {
+        let cell = vm.heap.ptr_to_raw(ptr) as *mut UpvalCell;
+        (*cell).header = CellHeader::new(CellKind::UpvalCell, 0, 0, 0);
+        (*cell).value = SmallValue::UNDEFINED;
+        (*cell).pad = 0;
+    }
+    vm.push_root(Value::from_cell(ptr));
     let init_live = vm.root_at(saved);
     let sv_live = match vm.pack_small_value(init_live) {
         Ok(s) => s,
@@ -748,16 +752,14 @@ pub unsafe extern "C" fn ibex_slow_new_cell(state: *mut VmState, init_raw: u64) 
             return Value::UNDEFINED.raw();
         }
     };
-    let _ = sv;
+    let ptr_live = vm.root_at(saved + 1).as_ptr().unwrap();
     vm.pop_roots(saved);
     unsafe {
-        let cell = vm.heap.ptr_to_raw(ptr) as *mut UpvalCell;
-        (*cell).header = CellHeader::new(CellKind::UpvalCell, 0, 0, 0);
+        let cell = vm.heap.ptr_to_raw(ptr_live) as *mut UpvalCell;
         (*cell).value = sv_live;
-        (*cell).pad = 0;
     }
-    vm.heap.write_barrier_sv(ptr, sv_live);
-    Value::from_cell(ptr).raw()
+    vm.heap.write_barrier_sv(ptr_live, sv_live);
+    Value::from_cell(ptr_live).raw()
 }
 
 #[unsafe(no_mangle)]
@@ -900,7 +902,11 @@ pub unsafe extern "C" fn ibex_slow_construct(
     }
     if hdr.kind() == Some(CellKind::Closure) {
         let saved = vm.push_root(callee);
-        let proto_val = get_prop_by_atom(vm, callee, vm.wk.prototype);
+        let arg_base = vm.roots.handles.len();
+        for &a in &args {
+            vm.push_root(a);
+        }
+        let proto_val = get_prop_by_atom(vm, vm.root_at(saved), vm.wk.prototype);
         let proto = if proto_val.is_object() {
             proto_val.as_ptr().unwrap()
         } else {
@@ -912,10 +918,11 @@ pub unsafe extern "C" fn ibex_slow_construct(
             return Value::UNDEFINED.raw();
         };
         let inst_v = Value::from_object(inst);
-        vm.push_root(inst_v);
+        let inst_root = vm.push_root(inst_v);
         let callee_live = vm.root_at(saved);
-        let res = vm.call_value(callee_live, inst_v, &args);
-        let inst_live = vm.root_at(saved + 1);
+        let live_args: Vec<Value> = (0..args.len()).map(|i| vm.root_at(arg_base + i)).collect();
+        let res = vm.call_value(callee_live, inst_v, &live_args);
+        let inst_live = vm.root_at(inst_root);
         vm.pop_roots(saved);
         return match res {
             Ok(v) if v.is_object() => v.raw(),

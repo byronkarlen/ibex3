@@ -157,9 +157,11 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
             "cannot save IBS0 snapshot with pending microtasks; drain first".into(),
         ));
     }
+    vm.sync_heap_from_state();
     vm.heap
         .collect_major(&mut vm.roots)
         .map_err(|_| VmError::OutOfMemory)?;
+    vm.shapes.bump_proto_epoch();
     vm.sync_state_from_heap();
     check_no_host_caps(vm)?;
 
@@ -220,7 +222,8 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
 
     // 5. Template + compacted old semi-space + externals
     w.bytes(vm.heap.template_snapshot());
-    let (_old_start, old_in_b, old_bytes) = vm.heap.old_space_snapshot();
+    let (old_start, old_in_b, old_bytes) = vm.heap.old_space_snapshot();
+    w.u32(old_start);
     w.u8(if old_in_b { 1 } else { 0 });
     w.bytes(old_bytes);
 
@@ -334,6 +337,7 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
 
     // 5. Heap regions + externals
     let tpl = r.bytes()?;
+    let saved_old_start = r.u32()?;
     let old_in_b = r.u8()? != 0;
     let old_bytes = r.bytes()?;
     let ext_len = r.u32()? as usize;
@@ -354,6 +358,12 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
 
     // Construct fresh VM shell and inject restored regions + tables!
     let mut vm = Vm::new_empty(config)?;
+    if vm.heap.old_start_for(old_in_b) != saved_old_start {
+        return Err(VmError::Verify(format!(
+            "IBS0 snapshot heap geometry mismatch: expected old_start={saved_old_start}, got {}",
+            vm.heap.old_start_for(old_in_b)
+        )));
+    }
     vm.locked_down = locked_down;
     vm.roots.intrinsics = intrinsics;
     vm.roots.atoms = atoms;

@@ -19,7 +19,7 @@
 #else
 #  define IBEX_PORTABLE_SWITCH 1
 #  define OP_LABEL(code, name) case code:
-#  define NEXT_AT(next_ip) do { ip = (next_ip); continue; } while (0)
+#  define NEXT_AT(next_ip) do { ip = (next_ip); goto dispatch_top; } while (0)
 #endif
 
 #define PREP_SLOW() do { vm->cur_ip = ip; vm->fp = fp; } while (0)
@@ -28,6 +28,7 @@
     do { \
         vm->cur_ip = ip; \
         vm->fp = fp; \
+        vm->fuel_budget_left = budget; \
         const uint8_t *_hip = ibex_slow_throw(vm, (exc_val)); \
         if (!_hip) return vm->status; \
         fp = vm->fp; \
@@ -157,6 +158,7 @@ int32_t ibex_dispatch_enter(
     };
     goto *jt[*ip];
 #else
+    dispatch_top:
     for (;;) {
         switch (*ip) {
 #endif
@@ -428,7 +430,10 @@ int32_t ibex_dispatch_enter(
     }
     OP_LABEL(0x24, bit_and_i8_n) {
         uint64_t a = regs[ip[2]];
-        int32_t ia = __builtin_expect(a < FIRST_TAG_BITS, 1) ? (int32_t)u64_to_f64(a) : js_to_i32(ibex_slow_to_number(vm, a));
+        double da = __builtin_expect(a < FIRST_TAG_BITS, 1) ? u64_to_f64(a) : ibex_slow_to_number(vm, a);
+        int32_t ia = __builtin_expect(da >= -2147483648.0 && da <= 2147483647.0, 1)
+            ? (int32_t)da
+            : js_to_i32(da);
         regs[ip[1]] = f64_to_u64((double)(ia & (int32_t)(int8_t)ip[3]));
         NEXT_AT(ip + 4);
     }
@@ -506,14 +511,14 @@ int32_t ibex_dispatch_enter(
 
     OP_LABEL(0x30, jmp) {
         int16_t rel = rd_i16(ip + 1);
-        if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
+        if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + rel);
         }
         NEXT_AT(ip + rel);
     }
     OP_LABEL(0x31, jmp32) {
         int32_t rel = rd_i32(ip + 1);
-        if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
+        if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + rel);
         }
         NEXT_AT(ip + rel);
@@ -521,7 +526,7 @@ int32_t ibex_dispatch_enter(
     OP_LABEL(0x32, jtrue) {
         if (inline_truthy(vm, cage, regs[ip[1]])) {
             int16_t rel = rd_i16(ip + 2);
-            if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
+            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
                 REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
@@ -531,7 +536,7 @@ int32_t ibex_dispatch_enter(
     OP_LABEL(0x33, jfalse) {
         if (!inline_truthy(vm, cage, regs[ip[1]])) {
             int16_t rel = rd_i16(ip + 2);
-            if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
+            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
                 REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
@@ -548,7 +553,7 @@ int32_t ibex_dispatch_enter(
             : ibex_slow_lt(vm, a, b);
         if (cond) {
             int16_t rel = rd_i16(ip + 3);
-            if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
+            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
                 REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
@@ -562,7 +567,7 @@ int32_t ibex_dispatch_enter(
             : ibex_slow_le(vm, a, b);
         if (cond) {
             int16_t rel = rd_i16(ip + 3);
-            if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
+            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
                 REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
@@ -579,7 +584,7 @@ int32_t ibex_dispatch_enter(
         else eq = 0u;
         if (eq) {
             int16_t rel = rd_i16(ip + 3);
-            if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
+            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
                 REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
@@ -596,7 +601,7 @@ int32_t ibex_dispatch_enter(
         else eq = 0u;
         if (!eq) {
             int16_t rel = rd_i16(ip + 3);
-            if (rel < 0 && __builtin_expect(--budget == 0u, 0)) {
+            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
                 REFILL_BUDGET_AT(ip + rel);
             }
             NEXT_AT(ip + rel);
@@ -714,10 +719,13 @@ int32_t ibex_dispatch_enter(
                         uint32_t ke = pic->entries[_k].kind_epoch;
                         uint32_t kind = ke & 0xffu;
                         if (__builtin_expect(kind == PIC_OWN_INLINE, 1)) {
-                            uint32_t sv; memcpy(&sv, obj + 16 + pic->entries[_k].slot * 4u, 4);
-                            regs[dst] = unpack_sv(cage, sv);
-                            NEXT_AT(ip + 6);
-                        } else if (kind == PIC_OWN_OVERFLOW) {
+                            uint32_t sl = pic->entries[_k].slot;
+                            if (__builtin_expect(sl < (meta >> 16), 1)) {
+                                uint32_t sv; memcpy(&sv, obj + 16 + sl * 4u, 4);
+                                regs[dst] = unpack_sv(cage, sv);
+                                NEXT_AT(ip + 6);
+                            }
+                        } else if (kind == PIC_OWN_OVERFLOW && __builtin_expect((meta >> 16) == pic->entries[_k].aux_u32, 1)) {
                             uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
                             uint32_t sv; memcpy(&sv, cage + ov_off + 16 + pic->entries[_k].slot * 4u, 4);
                             regs[dst] = unpack_sv(cage, sv);
@@ -757,20 +765,21 @@ int32_t ibex_dispatch_enter(
                 for (int _k = 0; _k < 4; _k++) {
                     if (pic->entries[_k].shape_id == sh) {
                         uint32_t kind = pic->entries[_k].kind_epoch & 0xffu;
-                        if (kind == PIC_OWN_INLINE) {
+                        uint32_t sl = pic->entries[_k].slot;
+                        if (kind == PIC_OWN_INLINE && __builtin_expect(sl < (meta >> 16), 1)) {
                             uint32_t sv = pack_sv(vm, fp, &cage, vv);
-                            if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
+                            if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
                             obj_off = (uint32_t)regs[obj_r];
-                            memcpy(cage + obj_off + 16 + pic->entries[_k].slot * 4u, &sv, 4);
+                            memcpy(cage + obj_off + 16 + sl * 4u, &sv, 4);
                             check_write_barrier(vm, cage, obj_off, sv);
                             NEXT_AT(ip + 6);
-                        } else if (kind == PIC_ADD_INLINE) {
+                        } else if (kind == PIC_ADD_INLINE && __builtin_expect(sl < (meta >> 16), 1)) {
                             uint32_t sv = pack_sv(vm, fp, &cage, vv);
-                            if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
+                            if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
                             obj_off = (uint32_t)regs[obj_r];
                             uint8_t *obj2 = cage + obj_off;
                             uint32_t new_sh = pic->entries[_k].aux_u32;
-                            memcpy(obj2 + 16 + pic->entries[_k].slot * 4u, &sv, 4);
+                            memcpy(obj2 + 16 + sl * 4u, &sv, 4);
                             memcpy(obj2 + 4, &new_sh, 4);
                             check_write_barrier(vm, cage, obj_off, sv);
                             NEXT_AT(ip + 6);
@@ -870,17 +879,23 @@ int32_t ibex_dispatch_enter(
                     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
                     uint16_t ek = (uint16_t)(meta >> 16);
                     if (ek == 0u) {
-                        double dv; memcpy(&dv, cage + st_off + 16 + (size_t)idx * 8u, 8);
-                        regs[dst] = f64_to_u64(dv);
-                        NEXT_AT(ip + 4);
+                        uint32_t da_len; memcpy(&da_len, cage + st_off + 8, 4);
+                        if (__builtin_expect(idx < da_len, 1)) {
+                            double dv; memcpy(&dv, cage + st_off + 16 + (size_t)idx * 8u, 8);
+                            regs[dst] = f64_to_u64(dv);
+                            NEXT_AT(ip + 4);
+                        }
                     } else {
-                        uint32_t sv; memcpy(&sv, cage + st_off + 16 + (size_t)idx * 4u, 4);
-                        regs[dst] = (sv == SV_EMPTY) ? ETAG_UNDEFINED : unpack_sv(cage, sv);
-                        NEXT_AT(ip + 4);
+                        uint32_t sv_len; memcpy(&sv_len, cage + st_off + 8, 4);
+                        if (__builtin_expect(idx < sv_len, 1)) {
+                            uint32_t sv; memcpy(&sv, cage + st_off + 16 + (size_t)idx * 4u, 4);
+                            regs[dst] = (sv == SV_EMPTY) ? ETAG_UNDEFINED : unpack_sv(cage, sv);
+                            NEXT_AT(ip + 4);
+                        }
                     }
                 } else if (kind == CELL_TYPED_ARRAY && idx < len) {
                     uint16_t tk = (uint16_t)(meta >> 16);
-                    uint8_t *dp; memcpy(&dp, obj + 24, 8);
+                    uint8_t *dp; memcpy(&dp, obj + 24, sizeof(dp));
                     if (tk == 0u) {
                         regs[dst] = f64_to_u64((double)dp[idx]);
                         NEXT_AT(ip + 4);
@@ -905,9 +920,11 @@ int32_t ibex_dispatch_enter(
                 ByValEntry *be = &vm->by_val_get[h];
                 if (__builtin_expect(be->shape_id == sh && be->key_str == kptr, 1)) {
                     uint32_t slot = be->slot_kind & 0x00ffffffu;
-                    uint32_t sv; memcpy(&sv, obj + 16 + (size_t)slot * 4u, 4);
-                    regs[dst] = unpack_sv(cage, sv);
-                    NEXT_AT(ip + 4);
+                    if (__builtin_expect(slot < (meta >> 16), 1)) {
+                        uint32_t sv; memcpy(&sv, obj + 16 + (size_t)slot * 4u, 4);
+                        regs[dst] = unpack_sv(cage, sv);
+                        NEXT_AT(ip + 4);
+                    }
                 }
             }
         }
@@ -931,8 +948,12 @@ int32_t ibex_dispatch_enter(
                 uint32_t idx = (uint32_t)sidx;
                 uint32_t len; memcpy(&len, obj + 4, 4);
                 if (kind == CELL_TYPED_ARRAY && idx < len && (meta >> 16) == 0u && vv < FIRST_TAG_BITS) {
-                    uint8_t *dp; memcpy(&dp, obj + 24, 8);
-                    dp[idx] = (uint8_t)(int32_t)u64_to_f64(vv);
+                    uint8_t *dp; memcpy(&dp, obj + 24, sizeof(dp));
+                    double dv = u64_to_f64(vv);
+                    int32_t iv = __builtin_expect(dv >= -2147483648.0 && dv <= 2147483647.0, 1)
+                        ? (int32_t)dv
+                        : js_to_i32(dv);
+                    dp[idx] = (uint8_t)iv;
                     NEXT_AT(ip + 4);
                 } else if (kind == CELL_ARRAY && idx < len) {
                     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
@@ -974,18 +995,20 @@ int32_t ibex_dispatch_enter(
                 if (__builtin_expect(be->shape_id == sh && be->key_str == kptr, 1)) {
                     uint32_t sk = be->slot_kind;
                     uint32_t slot = sk & 0x00ffffffu;
-                    uint32_t bkind = sk >> 24;
-                    uint32_t new_sh = be->new_shape_id;
-                    uint32_t sv = pack_sv(vm, fp, &cage, vv);
-                    if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
-                    obj_off = (uint32_t)regs[obj_r];
-                    uint8_t *obj2 = cage + obj_off;
-                    memcpy(obj2 + 16 + (size_t)slot * 4u, &sv, 4);
-                    if (bkind == PIC_ADD_INLINE) {
-                        memcpy(obj2 + 4, &new_sh, 4);
+                    if (__builtin_expect(slot < (meta >> 16), 1)) {
+                        uint32_t bkind = sk >> 24;
+                        uint32_t new_sh = be->new_shape_id;
+                        uint32_t sv = pack_sv(vm, fp, &cage, vv);
+                        if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
+                        obj_off = (uint32_t)regs[obj_r];
+                        uint8_t *obj2 = cage + obj_off;
+                        memcpy(obj2 + 16 + (size_t)slot * 4u, &sv, 4);
+                        if (bkind == PIC_ADD_INLINE) {
+                            memcpy(obj2 + 4, &new_sh, 4);
+                        }
+                        check_write_barrier(vm, cage, obj_off, sv);
+                        NEXT_AT(ip + 4);
                     }
-                    check_write_barrier(vm, cage, obj_off, sv);
-                    NEXT_AT(ip + 4);
                 }
             }
         }
@@ -1350,7 +1373,9 @@ int32_t ibex_dispatch_enter(
             }
         }
         PREP_SLOW();
+        vm->fuel_budget_left = budget;
         uint64_t res = ibex_slow_call_native(vm, callee_v, regs[base + 1], &regs[base + 2], argc);
+        budget = vm->fuel_budget_left;
         CHECK_SLOW_STATUS();
         regs[dst] = res;
         NEXT_AT(ip + 4);
@@ -1359,7 +1384,9 @@ int32_t ibex_dispatch_enter(
     OP_LABEL(0x57, construct) {
         uint8_t dst = ip[1], base = ip[2], argc = ip[3];
         PREP_SLOW();
+        vm->fuel_budget_left = budget;
         uint64_t r = ibex_slow_construct(vm, regs[base], &regs[base + 2], argc);
+        budget = vm->fuel_budget_left;
         CHECK_SLOW_STATUS();
         regs[dst] = r;
         NEXT_AT(ip + 4);
@@ -1368,7 +1395,9 @@ int32_t ibex_dispatch_enter(
     OP_LABEL(0x58, call_builtin) {
         uint8_t dst = ip[1], base = ip[4], argc = ip[5];
         PREP_SLOW();
+        vm->fuel_budget_left = budget;
         uint64_t r = ibex_slow_call_builtin(vm, rd_u16(ip + 2), &regs[base], argc);
+        budget = vm->fuel_budget_left;
         CHECK_SLOW_STATUS();
         regs[dst] = r;
         NEXT_AT(ip + 6);

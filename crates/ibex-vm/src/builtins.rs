@@ -271,14 +271,24 @@ pub fn call_builtin(
                 }
                 return Err(vm.make_range_error("Invalid array length"));
             }
-            let arr = alloc_array(vm, args.len(), ElementsKind::PackedDouble)
-                .map_err(|_| vm.make_range_error("oom"))?;
-            let saved = vm.push_root(Value::from_object(arr));
+            let saved = vm.roots.handles.len();
             for &v in args {
-                let a = vm.root_at(saved).as_ptr().unwrap();
-                array_push(vm, a, v).map_err(|_| vm.make_range_error("oom"))?;
+                vm.push_root(v);
             }
-            let res = vm.root_at(saved);
+            let arr = alloc_array(vm, args.len(), ElementsKind::PackedDouble).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("oom")
+            })?;
+            let arr_slot = vm.push_root(Value::from_object(arr));
+            for i in 0..args.len() {
+                let a = vm.root_at(arr_slot).as_ptr().unwrap();
+                let v = vm.root_at(saved + i);
+                if array_push(vm, a, v).is_err() {
+                    vm.pop_roots(saved);
+                    return Err(vm.make_range_error("oom"));
+                }
+            }
+            let res = vm.root_at(arr_slot);
             vm.pop_roots(saved);
             Ok(res)
         }
@@ -290,24 +300,27 @@ pub fn call_builtin(
             Ok(Value::from_bool(is_arr))
         }
         BuiltinId::ArrayFrom => {
-            let arr = alloc_array(vm, 4, ElementsKind::PackedDouble)
-                .map_err(|_| vm.make_range_error("oom"))?;
-            let saved = vm.push_root(Value::from_object(arr));
-            if arg0.is_object() {
-                let ptr = arg0.as_ptr().unwrap();
+            let saved = vm.push_root(arg0);
+            let arr = alloc_array(vm, 4, ElementsKind::PackedDouble).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("oom")
+            })?;
+            let arr_slot = vm.push_root(Value::from_object(arr));
+            let src = vm.root_at(saved);
+            if src.is_object() {
+                let ptr = src.as_ptr().unwrap();
                 let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
                 if hdr.kind() == Some(CellKind::Array) {
                     let len = array_len(vm, ptr);
-                    vm.push_root(arg0);
                     for i in 0..len {
-                        let src_live = vm.root_at(saved + 1).as_ptr().unwrap();
+                        let src_live = vm.root_at(saved).as_ptr().unwrap();
                         let v = array_get(vm, src_live, i);
-                        let a_live = vm.root_at(saved).as_ptr().unwrap();
+                        let a_live = vm.root_at(arr_slot).as_ptr().unwrap();
                         let _ = array_push(vm, a_live, v);
                     }
                 }
             }
-            let res = vm.root_at(saved);
+            let res = vm.root_at(arr_slot);
             vm.pop_roots(saved);
             Ok(res)
         }

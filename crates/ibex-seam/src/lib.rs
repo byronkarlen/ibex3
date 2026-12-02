@@ -224,12 +224,24 @@ pub fn materialize_record_batch(
     reg: &RegisteredRecordShape,
     rows: &[Vec<ContractValue>],
 ) -> Result<Value, SeamError> {
-    let arr = alloc_array(vm, rows.len(), ElementsKind::PackedValues)?;
+    let n = rows.len();
+    let arr = alloc_array(vm, n, ElementsKind::PackedValues)?;
     let saved = vm.push_root(Value::from_object(arr));
-    for row in rows {
+    for (idx, row) in rows.iter().enumerate() {
         let obj_val = materialize_record_row(vm, reg, row)?;
         let arr_live = vm.root_at(saved).as_ptr().unwrap();
-        array_push(vm, arr_live, obj_val)?;
+        let sv = SmallValue::from_object(obj_val.as_ptr().unwrap());
+        let st_off = unsafe {
+            let ac = vm.heap.ptr_to_raw(arr_live) as *mut ibex_heap::ArrayCell;
+            (*ac).header.extra = (idx + 1) as u32;
+            let st = (*ac).storage;
+            let sva = vm.heap.ptr_to_raw(st) as *mut ibex_heap::SmallValueArrayCell;
+            (*sva).len = (idx + 1) as u32;
+            let slots = (sva as *mut u8).add(16) as *mut SmallValue;
+            *slots.add(idx) = sv;
+            st
+        };
+        vm.heap.write_barrier_sv(st_off, sv);
     }
     let res = vm.root_at(saved);
     vm.pop_roots(saved);

@@ -394,6 +394,11 @@ impl SmallValue {
     }
 
     #[inline(always)]
+    pub const fn is_symbol(self) -> bool {
+        self.tag() == STAG_SYM_OR_CAP && (self.0 & 0b1000) == 0
+    }
+
+    #[inline(always)]
     pub const fn as_ptr(self) -> Option<HeapPtr32> {
         if self.is_pointer() {
             Some(HeapPtr32(self.0 & !STAG_MASK))
