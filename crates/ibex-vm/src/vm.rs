@@ -548,8 +548,12 @@ impl Vm {
             pad2: 0,
         });
 
-        let mut atoms = AtomTable::new();
-        let wk = WellKnownAtoms::intern_all(&mut atoms);
+        let atoms = AtomTable {
+            names: Vec::new(),
+            by_name: std::collections::HashMap::new(),
+            cells: Vec::new(),
+        };
+        let wk = WellKnownAtoms::default();
 
         Ok(Self {
             heap,
@@ -568,7 +572,11 @@ impl Vm {
                 promise_settled: Vec::new(),
                 combinator_remaining: Vec::new(),
             },
-            shapes: ShapeTable::new(),
+            shapes: ShapeTable {
+                shapes: Vec::new(),
+                proto_epoch: 1,
+                frozen_empty_shape: 0,
+            },
             wk,
             regexps: RegExpCache::default(),
             symbols: SymbolTable::default(),
@@ -594,6 +602,9 @@ impl Vm {
     pub fn new(cfg: VmConfig) -> Result<Self, VmError> {
         let lockdown = cfg.lockdown;
         let mut vm = Self::new_empty(cfg)?;
+        vm.roots.atoms = AtomTable::new();
+        vm.wk = WellKnownAtoms::intern_all(&mut vm.roots.atoms);
+        vm.shapes = ShapeTable::new();
         init_intrinsics(&mut vm).map_err(|_| VmError::OutOfMemory)?;
         if lockdown {
             vm.lockdown_intrinsics();

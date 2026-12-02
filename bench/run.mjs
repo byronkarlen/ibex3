@@ -101,10 +101,12 @@ ${emit}("OK " + _ans + " " + ((_t1 - _t0) / ${runs}));
 }
 
 function runTimed(cmd, args, cpu) {
-  // /usr/bin/time has ~1.5 MiB RSS so Linux fork() doesn't impose a high maxrss floor.
-  const baseArgs = cpu !== null ? ['taskset', '-c', String(cpu), cmd, ...args] : [cmd, ...args];
+  const isDarwin = process.platform === 'darwin';
+  // /usr/bin/time has ~1.5 MiB RSS so fork() doesn't impose a high maxrss floor.
+  const baseArgs = (!isDarwin && cpu !== null) ? ['taskset', '-c', String(cpu), cmd, ...args] : [cmd, ...args];
+  const timeArgs = isDarwin ? ['-l', ...baseArgs] : ['-f', '__IBEX_RSS__ %M', ...baseArgs];
   const t0 = process.hrtime.bigint();
-  const r = spawnSync('/usr/bin/time', ['-f', '__IBEX_RSS__ %M', ...baseArgs], {
+  const r = spawnSync('/usr/bin/time', timeArgs, {
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
   });
@@ -112,9 +114,17 @@ function runTimed(cmd, args, cpu) {
   let rssKib = 0;
   const errLines = [];
   for (const line of (r.stderr || '').split('\n')) {
-    const m = /^__IBEX_RSS__\s+(\d+)/.exec(line);
-    if (m) rssKib = Number(m[1]);
-    else if (line) errLines.push(line);
+    if (isDarwin) {
+      const m = /^\s*(\d+)\s+maximum resident set size/.exec(line);
+      if (m) rssKib = Math.round(Number(m[1]) / 1024);
+      else if (line && !/^\s*[\d.]+\s+(real|user|sys)\b/.test(line) && !/^\s*\d+\s+(average|peak|page|swap|block|messages|signals|voluntary|involuntary|instructions|cycles)/.test(line)) {
+        errLines.push(line);
+      }
+    } else {
+      const m = /^__IBEX_RSS__\s+(\d+)/.exec(line);
+      if (m) rssKib = Number(m[1]);
+      else if (line) errLines.push(line);
+    }
   }
   return {
     code: r.status ?? 1,

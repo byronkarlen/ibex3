@@ -1095,7 +1095,9 @@ impl Heap {
         self.remembered.clear();
         self.externals = externals;
         self.external_bytes = ext_bytes;
-        self.rebind_external_ptrs()?;
+        if !self.externals.is_empty() {
+            self.rebind_external_ptrs()?;
+        }
         Ok(())
     }
 
