@@ -16,7 +16,7 @@ use ibex_vm::object::{
     read_own_slot,
 };
 use ibex_vm::shape::PROP_DEFAULT;
-use ibex_vm::string::{fnv1a_bytes, heap_string_to_rust, is_all_ascii, value_to_bool};
+use ibex_vm::string::{heap_string_to_rust, is_all_ascii, value_to_bool};
 use ibex_vm::Vm;
 
 /// Contract schema mirrored from Exact3 (`exact_plan::Shape`).
@@ -99,18 +99,29 @@ pub fn register_record_shape(vm: &mut Vm, fields: &[(String, ContractShape)]) ->
     }
 }
 
+#[inline]
+fn alloc_nursery_fast(vm: &mut Vm, size: usize) -> Result<HeapPtr32, SeamError> {
+    if !vm.heap.gc_stress {
+        let sz = ibex_heap::align8(size) as u32;
+        let next = vm.state.nursery_ptr.wrapping_add(sz);
+        if next <= vm.state.nursery_end {
+            let off = vm.state.nursery_ptr;
+            vm.state.nursery_ptr = next;
+            vm.heap.nursery_ptr = next;
+            return Ok(HeapPtr32::new(off));
+        }
+    }
+    Ok(vm.alloc_gc(size)?)
+}
+
 /// Wrap a Rust string into the VM using the turn's `HostArena` zero-copy fast path for ASCII strings.
 /// Non-ASCII strings transcode cleanly into 2-byte UTF-16 GC strings.
 pub fn intern_host_string(vm: &mut Vm, s: &str) -> Result<Value, SeamError> {
     if is_all_ascii(s.as_bytes()) {
         let bytes = s.as_bytes();
-        let hash = fnv1a_bytes(bytes);
         let len = bytes.len();
-        let (data_ptr, byte_len) = vm
-            .heap
-            .begin_host_arena()
-            .push_bytes(bytes.to_vec().into_boxed_slice());
-        let cell_ptr = vm.alloc_gc(core::mem::size_of::<StringExternalCell>())?;
+        let (data_ptr, byte_len) = vm.heap.begin_host_arena().push_slice(bytes);
+        let cell_ptr = alloc_nursery_fast(vm, core::mem::size_of::<StringExternalCell>())?;
         unsafe {
             let cell = vm.heap.ptr_to_raw(cell_ptr) as *mut StringExternalCell;
             (*cell).header = CellHeader::new(
@@ -119,7 +130,7 @@ pub fn intern_host_string(vm: &mut Vm, s: &str) -> Result<Value, SeamError> {
                 0,
                 len as u32,
             );
-            (*cell).hash = hash;
+            (*cell).hash = 0;
             (*cell).ext_id = 0;
             (*cell).data_ptr = data_ptr;
             (*cell).byte_len = byte_len as u32;
@@ -177,7 +188,7 @@ pub fn materialize_record_row(
         let jv = push_contract_value(vm, fval, None)?;
         vm.push_root(jv);
     }
-    let obj_ptr = vm.alloc_gc(object_size(reg.inline_cap))?;
+    let obj_ptr = alloc_nursery_fast(vm, object_size(reg.inline_cap))?;
     let obj_root = vm.push_root(Value::from_object(obj_ptr));
     let proto = vm.roots.intrinsics.object_proto;
     unsafe {
@@ -191,7 +202,10 @@ pub fn materialize_record_row(
     }
     for i in 0..fields.len() {
         let v = vm.root_at(saved + i);
-        let sv = vm.pack_small_value(v)?;
+        let sv = match SmallValue::try_pack_inline(v) {
+            Ok(s) => s,
+            Err(_) => vm.pack_small_value(v)?,
+        };
         let cur_obj = vm.root_at(obj_root).as_ptr().unwrap();
         unsafe {
             let slots = object_inline_slots_mut(vm.heap.cage_base(), cur_obj);
@@ -423,7 +437,9 @@ mod tests {
             })
             .collect();
 
+        let t0 = std::time::Instant::now();
         let arr_val = materialize_record_batch(&mut vm, &reg, &rows).unwrap();
+        let to_js_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let root_idx = vm.push_root(arr_val);
 
         // End the seam turn -> triggers minor GC + copy-on-promotion of surviving HostArena strings!
@@ -431,11 +447,14 @@ mod tests {
 
         let live_arr = vm.root_at(root_idx).as_ptr().unwrap();
         assert_eq!(array_len(&vm, live_arr), 4096);
+        let t1 = std::time::Instant::now();
         for (i, expected) in rows.iter().enumerate() {
             let row_val = array_get(&vm, live_arr, i);
             let got = read_record_row(&mut vm, &reg, row_val).unwrap();
             assert_eq!(&got, expected, "row {i} mismatch after copy-on-promotion");
         }
+        let to_rust_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("ibex-seam 4096 rows: Contract->JS={to_js_ms:.3}ms, JS->Rust={to_rust_ms:.3}ms");
         vm.pop_roots(root_idx);
     }
 

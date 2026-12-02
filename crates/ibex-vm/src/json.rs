@@ -8,11 +8,11 @@
 //! @ref LLP 0001#3-core-vm-architecture — fast JSON parser & serializer
 
 use crate::object::{
-    alloc_array, alloc_object_with_proto, array_get, array_push, object_inline_slots_mut,
+    alloc_array, alloc_object_with_proto, array_push, object_inline_slots_mut,
     put_own_prop_unchecked, read_own_slot,
 };
 use crate::shape::{PROP_DEFAULT, PROP_ENUMERABLE};
-use crate::string::{fnv1a_bytes, heap_string_to_rust, js_f64_to_string, string_parts};
+use crate::string::{heap_string_to_rust, js_f64_to_string, string_parts};
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell};
 use ibex_value::{HeapPtr32, Value};
@@ -107,7 +107,7 @@ impl<'a> Parser<'a> {
 
     fn parse_object(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.pos += 1; // '{'
-        let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
+        let obj = alloc_object_fast(vm, vm.roots.intrinsics.object_proto, 8)
             .map_err(|_| vm.make_range_error("out of memory"))?;
         let saved = vm.push_root(Value::from_object(obj));
         self.skip_ws();
@@ -216,16 +216,23 @@ impl<'a> Parser<'a> {
 
     fn parse_array(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.pos += 1; // '['
-        let arr = alloc_array(vm, 8, ElementsKind::PackedDouble)
-            .map_err(|_| vm.make_range_error("out of memory"))?;
-        let saved = vm.push_root(Value::from_object(arr));
         self.skip_ws();
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b']' {
             self.pos += 1;
-            let res = vm.root_at(saved);
-            vm.pop_roots(saved);
-            return Ok(res);
+            let arr = alloc_array(vm, 0, ElementsKind::PackedDouble)
+                .map_err(|_| vm.make_range_error("out of memory"))?;
+            return Ok(Value::from_object(arr));
         }
+        let first_is_num = self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b'-' | b'0'..=b'9');
+        let init_kind = if first_is_num {
+            ElementsKind::PackedDouble
+        } else {
+            ElementsKind::PackedValues
+        };
+        let arr = alloc_array(vm, 8, init_kind)
+            .map_err(|_| vm.make_range_error("out of memory"))?;
+        let saved = vm.push_root(Value::from_object(arr));
         loop {
             let val = match self.parse_value(vm) {
                 Ok(v) => v,
@@ -261,13 +268,14 @@ impl<'a> Parser<'a> {
     fn parse_key_atom(&mut self, vm: &mut Vm) -> Result<u32, Value> {
         self.pos += 1; // opening '"'
         let start = self.pos;
+        let mut h: u32 = 0x811c_9dc5;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
                 let slice = &self.bytes[start..self.pos];
                 let len = slice.len();
                 self.pos += 1;
-                let slot = (fnv1a_bytes(slice) as usize) & 63;
+                let slot = (h as usize) & 63;
                 let (cs, cl, catom) = self.key_cache[slot];
                 if cl == len && cl > 0 && &self.bytes[cs..cs + cl] == slice {
                     return Ok(catom);
@@ -282,6 +290,8 @@ impl<'a> Parser<'a> {
                 let unescaped = self.parse_escaped_string(vm)?;
                 return Ok(vm.roots.atoms.intern(&unescaped));
             }
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
             self.pos += 1;
         }
         Err(self.syntax_err(vm, "JSON.parse: unterminated string"))
@@ -440,8 +450,8 @@ impl<'a> Parser<'a> {
 type ShapeKeyCache = Vec<Option<Vec<(Vec<u8>, u16)>>>;
 
 pub fn json_stringify(vm: &mut Vm, val: Value) -> Result<Value, Value> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut cache: ShapeKeyCache = Vec::new();
+    let mut buf = Vec::with_capacity(65_536);
+    let mut cache: ShapeKeyCache = vec![None; vm.shapes.shapes.len()];
     if !stringify_val(vm, val, &mut buf, &mut cache, 0)? {
         return Ok(Value::UNDEFINED);
     }
@@ -538,11 +548,25 @@ fn stringify_val(
                         }
                     }
                 } else {
+                    let sv_len = unsafe {
+                        (*(base.add(storage.0 as usize) as *const ibex_heap::SmallValueArrayCell))
+                            .len as usize
+                    };
+                    let sv_ptr = unsafe { base.add(storage.0 as usize + 16) as *const ibex_value::SmallValue };
                     for i in 0..len {
                         if i > 0 {
                             out.push(b',');
                         }
-                        let elem = array_get(vm, ptr, i);
+                        let elem = if i < sv_len {
+                            let sv = unsafe { *sv_ptr.add(i) };
+                            if sv == ibex_value::SmallValue::EMPTY {
+                                Value::UNDEFINED
+                            } else {
+                                vm.unpack_small_value(sv)
+                            }
+                        } else {
+                            Value::UNDEFINED
+                        };
                         if !stringify_val(vm, elem, out, cache, depth + 1)? {
                             out.extend_from_slice(b"null");
                         }
@@ -606,6 +630,38 @@ fn stringify_val(
         }
     }
     Ok(false)
+}
+
+#[inline]
+fn alloc_object_fast(
+    vm: &mut Vm,
+    proto: HeapPtr32,
+    inline_cap: u16,
+) -> Result<HeapPtr32, ibex_heap::OutOfMemory> {
+    if !vm.heap.gc_stress {
+        let sz = ibex_heap::object_size(inline_cap) as u32;
+        let next = vm.state.nursery_ptr.wrapping_add(sz);
+        if next <= vm.state.nursery_end {
+            let off = vm.state.nursery_ptr;
+            vm.state.nursery_ptr = next;
+            vm.heap.nursery_ptr = next;
+            let ptr = HeapPtr32::new(off);
+            unsafe {
+                let raw = vm.state.cage_base.add(off as usize);
+                let obj = raw as *mut ObjectCell;
+                (*obj).header = CellHeader::new(CellKind::Object, 0, inline_cap, 1);
+                (*obj).overflow = HeapPtr32::NULL;
+                (*obj).proto = proto;
+                let slots = core::slice::from_raw_parts_mut(
+                    raw.add(16) as *mut ibex_value::SmallValue,
+                    inline_cap as usize,
+                );
+                slots.fill(ibex_value::SmallValue::EMPTY);
+            }
+            return Ok(ptr);
+        }
+    }
+    alloc_object_with_proto(vm, proto, inline_cap)
 }
 
 #[inline]

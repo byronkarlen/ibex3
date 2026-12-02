@@ -159,7 +159,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.ir.branch(Opcode::JStrictNeq, &[ty, number], slow);
                 self.release(temp_mark);
             }
-            self.fused_loop(statement, counter, limit_reg, end, labels.clone())?;
+            self.fused_loop(statement, counter, limit_reg, limit, end, labels.clone())?;
             if !known_number {
                 self.ir.bind(slow);
                 self.generic_for(statement, end, labels)?;
@@ -214,11 +214,99 @@ impl<'a> Lower<'_, '_, 'a> {
         out
     }
 
+    fn is_unrollable_pure_expr(&self, expr: &Expression<'a>) -> bool {
+        match expr {
+            Expression::NumericLiteral(_) => true,
+            Expression::ParenthesizedExpression(p) => self.is_unrollable_pure_expr(&p.expression),
+            Expression::Identifier(id) => self.analysis.symbol(id).is_some_and(|s| {
+                (self.locals.contains_key(&s) || self.bindings.contains_key(&s))
+                    && !self.analysis.is_cell(s)
+            }),
+            Expression::UnaryExpression(u) => {
+                matches!(u.operator.as_str(), "-" | "~" | "+")
+                    && self.is_unrollable_pure_expr(&u.argument)
+            }
+            Expression::BinaryExpression(b) => {
+                matches!(
+                    b.operator.as_str(),
+                    "+" | "-" | "*" | "&" | "|" | "^" | "<<" | ">>" | ">>>"
+                ) && self.is_unrollable_pure_expr(&b.left)
+                    && self.is_unrollable_pure_expr(&b.right)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let Expression::Identifier(obj) = &m.object else {
+                    return false;
+                };
+                self.analysis.symbol(obj).is_some_and(|s| {
+                    (self.locals.contains_key(&s) || self.bindings.contains_key(&s))
+                        && !self.analysis.is_cell(s)
+                }) && self.is_unrollable_pure_expr(&m.expression)
+            }
+            _ => false,
+        }
+    }
+
+    fn can_unroll_4x(&self, statement: &ForStatement<'a>, limit_expr: &Expression<'a>) -> bool {
+        let bounded = match limit_expr {
+            Expression::StaticMemberExpression(m) if m.property.name == "length" => true,
+            _ => opt::numeric_constant(limit_expr)
+                .is_some_and(|n| n.fract() == 0.0 && (0.0..=1_000_000_000.0).contains(&n)),
+        };
+        if !bounded {
+            return false;
+        }
+        // Must have no loop-header captured cells to clone.
+        if let Some(ForStatementInit::VariableDeclaration(d)) = &statement.init
+            && d.declarations.iter().any(|decl| {
+                matches!(&decl.id, BindingPattern::BindingIdentifier(id) if id.symbol_id.get().is_some_and(|s| self.analysis.is_cell(s)))
+            })
+        {
+            return false;
+        }
+        let Expression::BinaryExpression(test) = statement.test.as_ref().unwrap() else {
+            return false;
+        };
+        let Expression::Identifier(counter_id) = &test.left else {
+            return false;
+        };
+        let Some(counter_sym) = self.analysis.symbol(counter_id) else {
+            return false;
+        };
+        let single_stmt = match &statement.body {
+            Statement::BlockStatement(b) if b.body.len() == 1 => &b.body[0],
+            other => other,
+        };
+        let Statement::ExpressionStatement(es) = single_stmt else {
+            return false;
+        };
+        let Expression::AssignmentExpression(assign) = &es.expression else {
+            return false;
+        };
+        if assign.operator.as_str() != "+=" {
+            return false;
+        }
+        let AssignmentTarget::AssignmentTargetIdentifier(lhs) = &assign.left else {
+            return false;
+        };
+        let Some(lhs_sym) = self.analysis.symbol(lhs) else {
+            return false;
+        };
+        if lhs_sym == counter_sym
+            || !self.locals.contains_key(&lhs_sym)
+            || self.analysis.is_cell(lhs_sym)
+            || !self.numbers.contains(&lhs_sym)
+        {
+            return false;
+        }
+        self.is_unrollable_pure_expr(&assign.right)
+    }
+
     fn fused_loop(
         &mut self,
         statement: &ForStatement<'a>,
         counter: u8,
         limit: u8,
+        limit_expr: &Expression<'a>,
         end: Label,
         labels: Vec<String>,
     ) -> Result<()> {
@@ -226,10 +314,11 @@ impl<'a> Lower<'_, '_, 'a> {
         let body = self.ir.label();
         let step = self.ir.label();
         let hoist_globals = self.collect_const_globals(&statement.body);
+        let unroll4 = labels.is_empty() && self.can_unroll_4x(statement, limit_expr);
         self.ir.branch(
             Opcode::JLessN,
             &[counter, limit],
-            if hoist_globals.is_empty() {
+            if hoist_globals.is_empty() && !unroll4 {
                 body
             } else {
                 preheader
@@ -238,13 +327,36 @@ impl<'a> Lower<'_, '_, 'a> {
         self.ir.jump(end);
         let mark = self.mark();
         let mut saved_bindings = Vec::with_capacity(hoist_globals.len());
-        if !hoist_globals.is_empty() {
+        if !hoist_globals.is_empty() || unroll4 {
             self.ir.bind(preheader);
             for (symbol, name) in hoist_globals {
                 let reg = self.alloc()?;
                 self.get_global(reg, &name)?;
                 saved_bindings.push((symbol, self.bindings.insert(symbol, reg)));
             }
+        }
+        if unroll4 {
+            let body4 = self.ir.label();
+            let tail_check = self.ir.label();
+            let limit4 = self.alloc()?;
+            self.emit(Opcode::AddI8N, &[limit4, limit, (-3i8) as u8]);
+            self.ir.branch(Opcode::JLessN, &[counter, limit4], body4);
+            self.ir.jump(tail_check);
+            self.ir.bind(body4);
+            self.push_loop(end, step, Vec::new());
+            self.stmt(&statement.body)?;
+            self.emit(Opcode::AddI8N, &[counter, counter, 1]);
+            self.stmt(&statement.body)?;
+            self.emit(Opcode::AddI8N, &[counter, counter, 1]);
+            self.stmt(&statement.body)?;
+            self.emit(Opcode::AddI8N, &[counter, counter, 1]);
+            self.stmt(&statement.body)?;
+            self.ir
+                .branch(Opcode::IncAndJLessN, &[counter, limit4], body4);
+            self.controls.pop();
+            self.ir.bind(tail_check);
+            self.ir.branch(Opcode::JLessN, &[counter, limit], body);
+            self.ir.jump(end);
         }
         self.ir.bind(body);
         self.push_loop(end, step, labels);

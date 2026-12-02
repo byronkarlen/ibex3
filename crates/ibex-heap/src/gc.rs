@@ -43,6 +43,7 @@ pub struct ExternalPayload {
 /// Turn-scoped host arena backing zero-copy ASCII nursery strings and COW buffers.
 pub struct HostArena {
     pub bytes: Vec<Box<[u8]>>,
+    slabs: Vec<Vec<u8>>,
     pub total_bytes: usize,
 }
 
@@ -50,6 +51,7 @@ impl HostArena {
     pub fn new() -> Self {
         Self {
             bytes: Vec::new(),
+            slabs: Vec::new(),
             total_bytes: 0,
         }
     }
@@ -60,6 +62,28 @@ impl HostArena {
         self.total_bytes += len;
         self.bytes.push(data);
         (ptr, len)
+    }
+
+    /// Copy `data` into a contiguous 64 KiB arena slab without per-string `malloc` overhead.
+    /// Returned pointer stays pinned for the lifetime of this `HostArena` (slabs never reallocate).
+    #[inline]
+    pub fn push_slice(&mut self, data: &[u8]) -> (*const u8, usize) {
+        let len = data.len();
+        if len > 32 * 1024 {
+            return self.push_bytes(data.to_vec().into_boxed_slice());
+        }
+        let need_new = self
+            .slabs
+            .last()
+            .is_none_or(|s| s.capacity() - s.len() < len);
+        if need_new {
+            self.slabs.push(Vec::with_capacity(64 * 1024));
+        }
+        let slab = self.slabs.last_mut().unwrap();
+        let off = slab.len();
+        slab.extend_from_slice(data);
+        self.total_bytes += len;
+        (unsafe { slab.as_ptr().add(off) }, len)
     }
 }
 
