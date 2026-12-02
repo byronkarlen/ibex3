@@ -789,6 +789,7 @@ int32_t ibex_dispatch_enter(
             }
         }
         vm->cur_ip = ip;
+        pic->entries[0].shape_id = 0;
         uint64_t r = ibex_slow_get_by_id(vm, PTAG_OBJECT | (uint64_t)g_off, rd_u16(ip + 2), pic);
         CHECK_SLOW_STATUS();
         regs[dst] = r;
@@ -822,6 +823,7 @@ int32_t ibex_dispatch_enter(
             }
         }
         vm->cur_ip = ip;
+        pic->entries[0].shape_id = 0;
         int32_t err = ibex_slow_put_by_id(vm, PTAG_OBJECT | (uint64_t)g_off, vv, rd_u16(ip + 2), pic);
         cage = vm->cage_base;
         if (__builtin_expect(err != 0, 0)) {
