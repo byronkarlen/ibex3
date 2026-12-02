@@ -43,6 +43,7 @@ pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_budget_cnt += 1;
     if vm.state.fuel_remaining == u32::MAX {
         return DEFAULT_FUEL_SLICE;
     }
@@ -289,6 +290,7 @@ pub unsafe extern "C" fn ibex_slow_new_object_proto(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_new_object_buf(state: *mut VmState, tmpl_id: u32) -> u64 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_new_obj_cnt += 1;
     if vm.ensure_obj_template(tmpl_id as u16).is_err() {
         vm.state.status = DISPATCH_OOM;
         return Value::UNDEFINED.raw();
@@ -305,7 +307,7 @@ pub unsafe extern "C" fn ibex_slow_new_object_buf(state: *mut VmState, tmpl_id: 
         (*obj).header.extra = entry.shape_id;
         let dst = core::slice::from_raw_parts_mut(
             raw.add(core::mem::size_of::<ibex_heap::ObjectCell>()) as *mut SmallValue,
-            entry.slot_count as usize,
+            entry.inline_cap as usize,
         );
         let src = &vm.roots.obj_tmpl_slots[tmpl_id as usize];
         dst.copy_from_slice(src);
@@ -399,6 +401,7 @@ pub unsafe extern "C" fn ibex_slow_get_by_id(
     pic: *mut Pic4,
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_get_by_id_cnt += 1;
     let atom = vm.resolve_mod_atom(mod_str_id);
     let pic_ref = if pic.is_null() {
         None
@@ -417,6 +420,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
     pic: *mut Pic4,
 ) -> i32 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_put_by_id_cnt += 1;
     let atom = vm.resolve_mod_atom(mod_str_id);
     let pic_ref = if pic.is_null() {
         None
@@ -688,6 +692,7 @@ pub unsafe extern "C" fn ibex_slow_call_native(
     argc: u32,
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_call_cnt += 1;
     let callee = Value(callee_raw);
     let this_val = Value(this_raw);
     let args: Vec<Value> = if argc == 0 || args_ptr.is_null() {

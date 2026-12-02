@@ -231,7 +231,7 @@ int32_t ibex_dispatch_enter(
                 memcpy(&lb, pb + 12, 4);
                 uint32_t total = la + lb;
                 uint32_t sz = (16u + total + 7u) & ~7u;
-                if (total <= 256u && vm->nursery_ptr + sz <= vm->nursery_end) {
+                if (total <= 64u && vm->nursery_ptr + sz <= vm->nursery_end) {
                     uint32_t off = vm->nursery_ptr;
                     vm->nursery_ptr = off + sz;
                     uint8_t *dst = cage + off;
@@ -241,8 +241,18 @@ int32_t ibex_dispatch_enter(
                     memcpy(dst + 4, &total, 4);
                     memcpy(dst + 8, &zero_hash, 4);
                     memcpy(dst + 12, &total, 4);
-                    memcpy(dst + 16, pa + 16, la);
-                    memcpy(dst + 16 + la, pb + 16, lb);
+                    uint8_t *out = dst + 16;
+                    const uint8_t *sa = pa + 16;
+                    const uint8_t *sb = pb + 16;
+                    /* Inline byte copy without calling libc memcpy@PLT! */
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+                    for (uint32_t _i = 0; _i < la; _i++) out[_i] = sa[_i];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+                    for (uint32_t _i = 0; _i < lb; _i++) out[la + _i] = sb[_i];
                     regs[ip[1]] = PTAG_STRING | (uint64_t)off;
                     NEXT_AT(ip + 4);
                 }
@@ -636,16 +646,29 @@ int32_t ibex_dispatch_enter(
             uint32_t off = vm->nursery_ptr;
             vm->nursery_ptr = off + te->alloc_bytes;
             uint8_t *p = cage + off;
-            uint32_t meta = CELL_OBJECT | ((uint32_t)te->inline_cap << 16);
+            uint16_t icap = te->inline_cap;
+            uint32_t meta = CELL_OBJECT | ((uint32_t)icap << 16);
             uint32_t zero = 0u;
             uint32_t proto = vm->object_proto;
             memcpy(p, &meta, 4);
             memcpy(p + 4, &te->shape_id, 4);
             memcpy(p + 8, &zero, 4);
             memcpy(p + 12, &proto, 4);
-            memcpy(p + 16, te->slots, (size_t)te->slot_count * 4u);
-            uint32_t *slots = (uint32_t *)(p + 16);
-            for (uint16_t _i = te->slot_count; _i < te->inline_cap; _i++) slots[_i] = SV_EMPTY;
+            /* Inline word copy (zero libc memcpy@PLT calls!) — te->slots is pre-padded to inline_cap. */
+            uint32_t *dslots = (uint32_t *)(p + 16);
+            const uint32_t *sslots = te->slots;
+            if (__builtin_expect(icap == 4u, 1)) {
+                uint64_t w0, w1;
+                memcpy(&w0, sslots, 8);
+                memcpy(&w1, sslots + 2, 8);
+                memcpy(dslots, &w0, 8);
+                memcpy(dslots + 2, &w1, 8);
+            } else {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+                for (uint16_t _i = 0; _i < icap; _i++) dslots[_i] = sslots[_i];
+            }
             regs[dst] = PTAG_OBJECT | (uint64_t)off;
             NEXT_AT(ip + 4);
         }
@@ -1173,18 +1196,33 @@ int32_t ibex_dispatch_enter(
                 CallFrame *cur = vm->fp;
                 CallFrame *nxt = cur + 1;
                 uint64_t *new_regs = regs + cur->num_regs;
-                if (__builtin_expect(nxt < vm->frames_end && new_regs + fm->num_regs <= vm->reg_stack_end, 1)) {
-                    uint32_t ncopy = argc < fm->num_regs ? argc : fm->num_regs;
-                    for (uint32_t _i = 0; _i < ncopy; _i++) new_regs[_i] = regs[base + 2 + _i];
-                    for (uint32_t _i = ncopy; _i < fm->num_regs; _i++) new_regs[_i] = ETAG_UNDEFINED;
+                uint16_t nregs = fm->num_regs;
+                if (__builtin_expect(nxt < vm->frames_end && new_regs + nregs <= vm->reg_stack_end, 1)) {
+                    uint32_t ncopy = argc < nregs ? argc : nregs;
+                    if (__builtin_expect(ncopy <= 3u, 1)) {
+                        if (ncopy >= 1u) new_regs[0] = regs[base + 2];
+                        if (ncopy >= 2u) new_regs[1] = regs[base + 3];
+                        if (ncopy >= 3u) new_regs[2] = regs[base + 4];
+                    } else {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+                        for (uint32_t _i = 0; _i < ncopy; _i++) new_regs[_i] = regs[base + 2 + _i];
+                    }
+                    if (ncopy < nregs) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+                        for (uint32_t _i = ncopy; _i < nregs; _i++) new_regs[_i] = ETAG_UNDEFINED;
+                    }
                     nxt->saved_ip = ip + 4;
                     nxt->saved_regs = regs;
                     nxt->saved_ics = ics;
                     nxt->regs = new_regs;
-                    nxt->closure = regs[base];
+                    nxt->closure = callee_v;
                     nxt->this_val = regs[base + 1];
                     nxt->fn_id = fn_id;
-                    nxt->num_regs = fm->num_regs;
+                    nxt->num_regs = nregs;
                     nxt->dst_reg = dst;
                     nxt->is_construct = 0;
                     vm->fp = nxt;

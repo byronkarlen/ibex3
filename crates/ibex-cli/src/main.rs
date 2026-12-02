@@ -12,11 +12,13 @@ fn main() {
     let mut path: Option<String> = None;
     let mut print_result = false;
     let mut no_lockdown = false;
+    let mut print_stats = false;
 
     for a in &args {
         match a.as_str() {
             "--print-result" => print_result = true,
             "--no-lockdown" => no_lockdown = true,
+            "--stats" => print_stats = true,
             "-h" | "--help" => {
                 eprintln!("Usage: ibex3 [--print-result] [--no-lockdown] <file.ibc>");
                 process::exit(0);
@@ -59,6 +61,18 @@ fn main() {
         Ok(val) => {
             if print_result {
                 println!("{}", vm.format_value(val));
+            }
+            if print_stats {
+                eprintln!(
+                    "stats: minor_gcs={} major_gcs={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={}",
+                    vm.heap.minor_gcs,
+                    vm.heap.major_gcs,
+                    vm.slow_get_by_id_cnt,
+                    vm.slow_put_by_id_cnt,
+                    vm.slow_new_obj_cnt,
+                    vm.slow_call_cnt,
+                    vm.slow_budget_cnt
+                );
             }
         }
         Err(e) => {

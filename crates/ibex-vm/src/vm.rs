@@ -266,6 +266,11 @@ pub struct Vm {
     pub start_instant: std::time::Instant,
     pub rng_state: u64,
     pub print_sink: Option<PrintSinkFn>,
+    pub slow_get_by_id_cnt: u64,
+    pub slow_put_by_id_cnt: u64,
+    pub slow_new_obj_cnt: u64,
+    pub slow_call_cnt: u64,
+    pub slow_budget_cnt: u64,
 }
 
 impl Vm {
@@ -351,6 +356,11 @@ impl Vm {
             start_instant: std::time::Instant::now(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
             print_sink: None,
+            slow_get_by_id_cnt: 0,
+            slow_put_by_id_cnt: 0,
+            slow_new_obj_cnt: 0,
+            slow_call_cnt: 0,
+            slow_budget_cnt: 0,
         };
 
         init_intrinsics(&mut vm).map_err(|_| VmError::OutOfMemory)?;
@@ -730,6 +740,7 @@ impl Vm {
         self.pop_roots(saved);
         let slot_count = slots.len() as u16;
         let inline_cap = slot_count.max(4);
+        slots.resize(inline_cap as usize, SmallValue::EMPTY);
         let alloc_bytes = ibex_heap::object_size(inline_cap) as u32;
         let boxed = slots.into_boxed_slice();
         let slots_ptr = boxed.as_ptr();
