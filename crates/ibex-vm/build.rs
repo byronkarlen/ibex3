@@ -19,9 +19,13 @@ fn main() {
     // Prefer clang so we get `[[clang::musttail]]` guaranteed tail-call threaded dispatch!
     // @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — Clang musttail dispatch with portable switch fallback
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let has_clang = env::var("CC")
+    let target_triple = env::var("TARGET").unwrap_or_default();
+    let target_cc_var = format!("CC_{}", target_triple.replace('-', "_"));
+    let explicit_cc = env::var(&target_cc_var).or_else(|_| env::var("CC")).ok();
+    let has_clang = explicit_cc
+        .as_deref()
         .map(|c| c.contains("clang"))
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             Command::new("clang")
                 .arg("--version")
                 .output()
@@ -29,7 +33,7 @@ fn main() {
                 .unwrap_or(false)
         });
 
-    if has_clang && env::var("CC").is_err() {
+    if has_clang && explicit_cc.is_none() {
         build.compiler("clang");
     }
     if target_arch == "x86_64" || target_arch == "aarch64" {

@@ -1,0 +1,402 @@
+{
+  "meta": {
+    "date": "2026-12-02T18:52:22.681Z",
+    "device": "Pixel 5 (aarch64-linux-android)",
+    "os": "Android 14 (Linux 4.19.278-g7b0944645172-ab10812814)",
+    "cpu": "cpu7 (Kryo 475 Prime, 2.40 GHz, pinned via sched_setaffinity)",
+    "samples": 5,
+    "commit": "ce00904",
+    "hermes_upstream_ref": "hermes-v260318099.0.4 (libhermesvmlean_a, MinSizeRel, stripped)",
+    "timing_method": "on-device timewrap (vfork+execv+wait4 CLOCK_MONOTONIC wall_ms + kernel ru_maxrss KiB); inner JS loop timing for exec/micro matching bench/run.mjs",
+    "engines": {
+      "ibex3": {
+        "bin": "target/aarch64-linux-android/release/ibex3 (stripped)",
+        "bin_bytes": 835088
+      },
+      "hermes": {
+        "bin": "hermes_android (libhermesvmlean_a, stripped)",
+        "bin_bytes": 5507728
+      }
+    }
+  },
+  "workloads": {
+    "boot-empty": {
+      "kind": "boot",
+      "expected": "42",
+      "engines": {
+        "ibex3": {
+          "ms": 4.927,
+          "wall_ms": 4.927,
+          "rss_kib": 3704,
+          "artifact_bytes": 256
+        },
+        "hermes": {
+          "ms": 8.566,
+          "wall_ms": 8.566,
+          "rss_kib": 5656,
+          "artifact_bytes": 429
+        }
+      }
+    },
+    "boot-512str": {
+      "kind": "boot",
+      "expected": "62976",
+      "engines": {
+        "ibex3": {
+          "ms": 5.311,
+          "wall_ms": 5.311,
+          "rss_kib": 3780,
+          "artifact_bytes": 76128
+        },
+        "hermes": {
+          "ms": 8.5,
+          "wall_ms": 8.5,
+          "rss_kib": 5816,
+          "artifact_bytes": 66646
+        }
+      }
+    },
+    "boot-1400str": {
+      "kind": "boot",
+      "expected": "172200",
+      "engines": {
+        "ibex3": {
+          "ms": 5.803,
+          "wall_ms": 5.803,
+          "rss_kib": 3908,
+          "artifact_bytes": 207552
+        },
+        "hermes": {
+          "ms": 9.075,
+          "wall_ms": 9.075,
+          "rss_kib": 6096,
+          "artifact_bytes": 181200
+        }
+      }
+    },
+    "j1-1shape": {
+      "kind": "exec",
+      "expected": "82862080",
+      "engines": {
+        "ibex3": {
+          "ms": 4.023,
+          "wall_ms": 34.508,
+          "rss_kib": 3960,
+          "artifact_bytes": 2148
+        },
+        "hermes": {
+          "ms": 7.2,
+          "wall_ms": 61.108,
+          "rss_kib": 6600,
+          "artifact_bytes": 1566
+        }
+      }
+    },
+    "j1-2shape": {
+      "kind": "exec",
+      "expected": "82862080",
+      "engines": {
+        "ibex3": {
+          "ms": 3.975,
+          "wall_ms": 34.641,
+          "rss_kib": 4028,
+          "artifact_bytes": 2148
+        },
+        "hermes": {
+          "ms": 10.4,
+          "wall_ms": 85.112,
+          "rss_kib": 6388,
+          "artifact_bytes": 1566
+        }
+      }
+    },
+    "j1-4shape": {
+      "kind": "exec",
+      "expected": "82862080",
+      "engines": {
+        "ibex3": {
+          "ms": 4.126,
+          "wall_ms": 35.565,
+          "rss_kib": 4020,
+          "artifact_bytes": 2148
+        },
+        "hermes": {
+          "ms": 11,
+          "wall_ms": 88.198,
+          "rss_kib": 6712,
+          "artifact_bytes": 1566
+        }
+      }
+    },
+    "j3-json-1m": {
+      "kind": "exec",
+      "expected": "4096",
+      "engines": {
+        "ibex3": {
+          "ms": 5.883,
+          "wall_ms": 39.548,
+          "rss_kib": 11884,
+          "artifact_bytes": 1460
+        },
+        "hermes": {
+          "ms": 13.333,
+          "wall_ms": 78.869,
+          "rss_kib": 16428,
+          "artifact_bytes": 1176
+        }
+      }
+    },
+    "j4-schema": {
+      "kind": "exec",
+      "expected": "1000050040000",
+      "engines": {
+        "ibex3": {
+          "ms": 11.49,
+          "wall_ms": 74.569,
+          "rss_kib": 6904,
+          "artifact_bytes": 2696
+        },
+        "hermes": {
+          "ms": 41,
+          "wall_ms": 223.755,
+          "rss_kib": 11992,
+          "artifact_bytes": 2375
+        }
+      }
+    },
+    "j5-gen": {
+      "kind": "exec",
+      "expected": "50000",
+      "engines": {
+        "ibex3": {
+          "ms": 3.471,
+          "wall_ms": 23.5,
+          "rss_kib": 5560,
+          "artifact_bytes": 2068
+        },
+        "hermes": {
+          "ms": 4.333,
+          "wall_ms": 32.943,
+          "rss_kib": 9688,
+          "artifact_bytes": 1644
+        }
+      }
+    },
+    "j6-marked": {
+      "kind": "exec",
+      "expected": "73179",
+      "engines": {
+        "ibex3": {
+          "ms": 0.816,
+          "wall_ms": 12.65,
+          "rss_kib": 7644,
+          "artifact_bytes": 1996
+        },
+        "hermes": {
+          "ms": 5.667,
+          "wall_ms": 37.929,
+          "rss_kib": 10064,
+          "artifact_bytes": 1774
+        }
+      }
+    },
+    "j7-u8-16m": {
+      "kind": "exec",
+      "expected": "50331652",
+      "engines": {
+        "ibex3": {
+          "ms": 194.166,
+          "wall_ms": 782.552,
+          "rss_kib": 20068,
+          "artifact_bytes": 752
+        },
+        "hermes": {
+          "ms": 1429.333,
+          "wall_ms": 5725.592,
+          "rss_kib": 38440,
+          "artifact_bytes": 792
+        }
+      }
+    },
+    "m-loop": {
+      "kind": "micro",
+      "expected": "500000",
+      "engines": {
+        "ibex3": {
+          "ms": 9.771,
+          "wall_ms": 54.104,
+          "rss_kib": 3728,
+          "artifact_bytes": 900
+        },
+        "hermes": {
+          "ms": 15,
+          "wall_ms": 83.902,
+          "rss_kib": 5608,
+          "artifact_bytes": 782
+        }
+      }
+    },
+    "m-call0": {
+      "kind": "micro",
+      "expected": "1000000",
+      "engines": {
+        "ibex3": {
+          "ms": 16.975,
+          "wall_ms": 90.13,
+          "rss_kib": 3788,
+          "artifact_bytes": 928
+        },
+        "hermes": {
+          "ms": 28.667,
+          "wall_ms": 151.32,
+          "rss_kib": 5628,
+          "artifact_bytes": 891
+        }
+      }
+    },
+    "m-call1": {
+      "kind": "micro",
+      "expected": "500000",
+      "engines": {
+        "ibex3": {
+          "ms": 19.377,
+          "wall_ms": 102.162,
+          "rss_kib": 3692,
+          "artifact_bytes": 928
+        },
+        "hermes": {
+          "ms": 33.333,
+          "wall_ms": 176.296,
+          "rss_kib": 5620,
+          "artifact_bytes": 895
+        }
+      }
+    },
+    "m-call3": {
+      "kind": "micro",
+      "expected": "500000",
+      "engines": {
+        "ibex3": {
+          "ms": 20.789,
+          "wall_ms": 108.828,
+          "rss_kib": 3756,
+          "artifact_bytes": 936
+        },
+        "hermes": {
+          "ms": 33,
+          "wall_ms": 174.404,
+          "rss_kib": 5712,
+          "artifact_bytes": 899
+        }
+      }
+    },
+    "m-call-method": {
+      "kind": "micro",
+      "expected": "1000000",
+      "engines": {
+        "ibex3": {
+          "ms": 23.134,
+          "wall_ms": 121.225,
+          "rss_kib": 3748,
+          "artifact_bytes": 1088
+        },
+        "hermes": {
+          "ms": 32.667,
+          "wall_ms": 171.99,
+          "rss_kib": 5716,
+          "artifact_bytes": 1034
+        }
+      }
+    },
+    "m-alloc-obj0": {
+      "kind": "micro",
+      "expected": "1000000",
+      "engines": {
+        "ibex3": {
+          "ms": 20.475,
+          "wall_ms": 109.628,
+          "rss_kib": 5620,
+          "artifact_bytes": 876
+        },
+        "hermes": {
+          "ms": 44,
+          "wall_ms": 231.284,
+          "rss_kib": 9576,
+          "artifact_bytes": 820
+        }
+      }
+    },
+    "m-alloc-obj4": {
+      "kind": "micro",
+      "expected": "500000",
+      "engines": {
+        "ibex3": {
+          "ms": 52.6,
+          "wall_ms": 270.494,
+          "rss_kib": 5588,
+          "artifact_bytes": 1032
+        },
+        "hermes": {
+          "ms": 127,
+          "wall_ms": 647.137,
+          "rss_kib": 9684,
+          "artifact_bytes": 982
+        }
+      }
+    },
+    "m-alloc-arr4": {
+      "kind": "micro",
+      "expected": "500000",
+      "engines": {
+        "ibex3": {
+          "ms": 60.366,
+          "wall_ms": 308.296,
+          "rss_kib": 5580,
+          "artifact_bytes": 948
+        },
+        "hermes": {
+          "ms": 95.333,
+          "wall_ms": 487.966,
+          "rss_kib": 9728,
+          "artifact_bytes": 922
+        }
+      }
+    },
+    "m-alloc-closure": {
+      "kind": "micro",
+      "expected": "500000",
+      "engines": {
+        "ibex3": {
+          "ms": 42.282,
+          "wall_ms": 218.533,
+          "rss_kib": 5580,
+          "artifact_bytes": 936
+        },
+        "hermes": {
+          "ms": 71,
+          "wall_ms": 366.84,
+          "rss_kib": 9556,
+          "artifact_bytes": 891
+        }
+      }
+    },
+    "m-alloc-concat": {
+      "kind": "micro",
+      "expected": "1000000",
+      "engines": {
+        "ibex3": {
+          "ms": 53.313,
+          "wall_ms": 274.294,
+          "rss_kib": 5572,
+          "artifact_bytes": 1016
+        },
+        "hermes": {
+          "ms": 129,
+          "wall_ms": 655.84,
+          "rss_kib": 9524,
+          "artifact_bytes": 955
+        }
+      }
+    }
+  }
+}
