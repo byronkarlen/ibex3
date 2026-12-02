@@ -195,6 +195,7 @@ name = "ibex-cli"
 version = "0.1.0"
 dependencies = [
  "ibex-bc",
+ "ibex-compile",
  "ibex-heap",
  "ibex-value",
  "ibex-vm",
