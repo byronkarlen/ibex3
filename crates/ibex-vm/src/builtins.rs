@@ -14,224 +14,7 @@ use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell, OutOfMemory, TypedArrayKind};
 use ibex_value::{HeapPtr32, HostCap, Value};
 
-#[repr(u32)]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum BuiltinId {
-    Noop = 0,
-    // Global functions
-    Print = 1,
-    NowMs = 2,
-    ParseInt = 3,
-    ParseFloat = 4,
-    GlobalIsNaN = 5,
-    GlobalIsFinite = 6,
-    InvokeHostCap = 7,
-    // Object
-    ObjectCtor = 10,
-    ObjectKeys = 11,
-    ObjectValues = 12,
-    ObjectEntries = 13,
-    ObjectAssign = 14,
-    ObjectCreate = 15,
-    ObjectFreeze = 16,
-    ObjectIsFrozen = 17,
-    ObjectGetProto = 18,
-    ObjectHasOwn = 19,
-    ObjectProtoHasOwn = 20,
-    ObjectProtoToString = 21,
-    // Array
-    ArrayCtor = 30,
-    ArrayIsArray = 31,
-    ArrayFrom = 32,
-    ArrayPush = 33,
-    ArrayPop = 34,
-    ArraySlice = 35,
-    ArrayJoin = 36,
-    ArrayIndexOf = 37,
-    ArrayIncludes = 38,
-    ArrayMap = 39,
-    ArrayFilter = 40,
-    ArrayReduce = 41,
-    ArrayForEach = 42,
-    ArraySome = 43,
-    ArrayEvery = 44,
-    ArrayFind = 45,
-    ArrayConcat = 46,
-    ArrayReverse = 47,
-    ArrayFill = 48,
-    ArrayShift = 49,
-    ArraySort = 50,
-    // String
-    StringCtor = 60,
-    StringFromCharCode = 61,
-    StringSlice = 62,
-    StringSubstring = 63,
-    StringIndexOf = 64,
-    StringIncludes = 65,
-    StringStartsWith = 66,
-    StringEndsWith = 67,
-    StringSplit = 68,
-    StringTrim = 69,
-    StringToLower = 70,
-    StringToUpper = 71,
-    StringCharAt = 72,
-    StringCharCodeAt = 73,
-    StringRepeat = 74,
-    StringReplace = 75,
-    // Number & Boolean
-    NumberCtor = 80,
-    NumberIsNaN = 81,
-    NumberIsFinite = 82,
-    NumberIsInteger = 83,
-    NumberToFixed = 84,
-    NumberToString = 85,
-    BooleanCtor = 86,
-    // Math
-    MathAbs = 90,
-    MathFloor = 91,
-    MathCeil = 92,
-    MathRound = 93,
-    MathTrunc = 94,
-    MathMin = 95,
-    MathMax = 96,
-    MathSqrt = 97,
-    MathPow = 98,
-    MathSin = 99,
-    MathCos = 100,
-    MathLog = 101,
-    MathExp = 102,
-    MathImul = 103,
-    MathClz32 = 104,
-    MathRandom = 105,
-    // JSON
-    JsonParse = 110,
-    JsonStringify = 111,
-    // Errors
-    ErrorCtor = 120,
-    TypeErrorCtor = 121,
-    RangeErrorCtor = 122,
-    ReferenceErrorCtor = 123,
-    SyntaxErrorCtor = 124,
-    // Function
-    FunctionCtor = 130,
-    FunctionCall = 131,
-    FunctionApply = 132,
-    // Date
-    DateNow = 140,
-    // TypedArrays & ArrayBuffer
-    ArrayBufferCtor = 150,
-    Uint8ArrayCtor = 151,
-    Int32ArrayCtor = 152,
-    Float64ArrayCtor = 153,
-    TypedArrayFill = 154,
-    TypedArraySubarray = 155,
-    TypedArraySet = 156,
-}
-
-impl BuiltinId {
-    pub fn from_u32(v: u32) -> Self {
-        match v {
-            1 => Self::Print,
-            2 => Self::NowMs,
-            3 => Self::ParseInt,
-            4 => Self::ParseFloat,
-            5 => Self::GlobalIsNaN,
-            6 => Self::GlobalIsFinite,
-            7 => Self::InvokeHostCap,
-            10 => Self::ObjectCtor,
-            11 => Self::ObjectKeys,
-            12 => Self::ObjectValues,
-            13 => Self::ObjectEntries,
-            14 => Self::ObjectAssign,
-            15 => Self::ObjectCreate,
-            16 => Self::ObjectFreeze,
-            17 => Self::ObjectIsFrozen,
-            18 => Self::ObjectGetProto,
-            19 => Self::ObjectHasOwn,
-            20 => Self::ObjectProtoHasOwn,
-            21 => Self::ObjectProtoToString,
-            30 => Self::ArrayCtor,
-            31 => Self::ArrayIsArray,
-            32 => Self::ArrayFrom,
-            33 => Self::ArrayPush,
-            34 => Self::ArrayPop,
-            35 => Self::ArraySlice,
-            36 => Self::ArrayJoin,
-            37 => Self::ArrayIndexOf,
-            38 => Self::ArrayIncludes,
-            39 => Self::ArrayMap,
-            40 => Self::ArrayFilter,
-            41 => Self::ArrayReduce,
-            42 => Self::ArrayForEach,
-            43 => Self::ArraySome,
-            44 => Self::ArrayEvery,
-            45 => Self::ArrayFind,
-            46 => Self::ArrayConcat,
-            47 => Self::ArrayReverse,
-            48 => Self::ArrayFill,
-            49 => Self::ArrayShift,
-            50 => Self::ArraySort,
-            60 => Self::StringCtor,
-            61 => Self::StringFromCharCode,
-            62 => Self::StringSlice,
-            63 => Self::StringSubstring,
-            64 => Self::StringIndexOf,
-            65 => Self::StringIncludes,
-            66 => Self::StringStartsWith,
-            67 => Self::StringEndsWith,
-            68 => Self::StringSplit,
-            69 => Self::StringTrim,
-            70 => Self::StringToLower,
-            71 => Self::StringToUpper,
-            72 => Self::StringCharAt,
-            73 => Self::StringCharCodeAt,
-            74 => Self::StringRepeat,
-            75 => Self::StringReplace,
-            80 => Self::NumberCtor,
-            81 => Self::NumberIsNaN,
-            82 => Self::NumberIsFinite,
-            83 => Self::NumberIsInteger,
-            84 => Self::NumberToFixed,
-            85 => Self::NumberToString,
-            86 => Self::BooleanCtor,
-            90 => Self::MathAbs,
-            91 => Self::MathFloor,
-            92 => Self::MathCeil,
-            93 => Self::MathRound,
-            94 => Self::MathTrunc,
-            95 => Self::MathMin,
-            96 => Self::MathMax,
-            97 => Self::MathSqrt,
-            98 => Self::MathPow,
-            99 => Self::MathSin,
-            100 => Self::MathCos,
-            101 => Self::MathLog,
-            102 => Self::MathExp,
-            103 => Self::MathImul,
-            104 => Self::MathClz32,
-            105 => Self::MathRandom,
-            110 => Self::JsonParse,
-            111 => Self::JsonStringify,
-            120 => Self::ErrorCtor,
-            121 => Self::TypeErrorCtor,
-            122 => Self::RangeErrorCtor,
-            123 => Self::ReferenceErrorCtor,
-            124 => Self::SyntaxErrorCtor,
-            130 => Self::FunctionCtor,
-            131 => Self::FunctionCall,
-            132 => Self::FunctionApply,
-            140 => Self::DateNow,
-            150 => Self::ArrayBufferCtor,
-            151 => Self::Uint8ArrayCtor,
-            152 => Self::Int32ArrayCtor,
-            153 => Self::Float64ArrayCtor,
-            154 => Self::TypedArrayFill,
-            155 => Self::TypedArraySubarray,
-            156 => Self::TypedArraySet,
-            _ => Self::Noop,
-        }
-    }
-}
+pub use crate::builtin_ids::BuiltinId;
 
 pub fn call_builtin(
     vm: &mut Vm,
@@ -328,7 +111,9 @@ pub fn call_builtin(
                     let keys = vm.shapes.own_keys_in_order(hdr.extra);
                     vm.push_root(arg0);
                     for (atom, desc) in keys {
-                        if (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0 {
+                        if (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0
+                            || crate::collections::is_hidden_prop_key(vm.roots.atoms.get_str(atom))
+                        {
                             continue;
                         }
                         let obj_live = vm.root_at(saved + 1).as_ptr().unwrap();
@@ -381,7 +166,9 @@ pub fn call_builtin(
                 if hdr.kind() == Some(CellKind::Object) {
                     let keys = vm.shapes.own_keys_in_order(hdr.extra);
                     for (atom, desc) in keys {
-                        if (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0 {
+                        if (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0
+                            || crate::collections::is_hidden_prop_key(vm.roots.atoms.get_str(atom))
+                        {
                             continue;
                         }
                         let src_live = vm.root_at(src_idx).as_ptr().unwrap();
@@ -982,6 +769,9 @@ pub fn call_builtin(
             Ok(Value::from_bool(s.ends_with(&needle)))
         }
         BuiltinId::StringSplit => {
+            if crate::regexp_js::is_regexp(vm, arg0) {
+                return crate::regexp_js::string_split_regexp(vm, this_val, arg0, arg1);
+            }
             let s = vm.format_value(this_val);
             let sep = vm.format_value(arg0);
             let parts: Vec<&str> = if arg0.is_undefined() {
@@ -1054,6 +844,9 @@ pub fn call_builtin(
             Ok(Value::from_string(sp))
         }
         BuiltinId::StringReplace => {
+            if crate::regexp_js::is_regexp(vm, arg0) {
+                return crate::regexp_js::string_replace_regexp(vm, this_val, arg0, arg1, false);
+            }
             let s = vm.format_value(this_val);
             let from = vm.format_value(arg0);
             let to = vm.format_value(arg1);
@@ -1288,6 +1081,90 @@ pub fn call_builtin(
             }
             Ok(Value::UNDEFINED)
         }
+        BuiltinId::BoundCallback => {
+            crate::builtins_extra::invoke_bound_callback(vm, bound_cap, this_val, args)
+        }
+        BuiltinId::RegExpCtor => crate::regexp_js::builtin_regexp_ctor(vm, args),
+        BuiltinId::RegExpExec => crate::regexp_js::builtin_regexp_exec(vm, this_val, args),
+        BuiltinId::RegExpTest => crate::regexp_js::builtin_regexp_test(vm, this_val, args),
+        BuiltinId::RegExpToString => crate::regexp_js::builtin_regexp_to_string(vm, this_val),
+        BuiltinId::StringMatch => crate::regexp_js::string_match_regexp(vm, this_val, arg0),
+        BuiltinId::StringMatchAll => crate::regexp_js::string_match_all_regexp(vm, this_val, arg0),
+        BuiltinId::StringSearch => crate::regexp_js::string_search_regexp(vm, this_val, arg0),
+        BuiltinId::BigIntCtor => crate::bigint::builtin_bigint_ctor(vm, args),
+        BuiltinId::BigIntToString => {
+            if !this_val.is_bigint() {
+                return Err(vm.make_type_error("BigInt.prototype.toString requires a BigInt"));
+            }
+            let radix = if arg0.is_undefined() {
+                10
+            } else {
+                to_int32(value_to_number(vm, arg0)) as u32
+            };
+            if !(2..=36).contains(&radix) {
+                return Err(vm.make_range_error("toString() radix must be between 2 and 36"));
+            }
+            let s = crate::bigint::bigint_to_string(vm, this_val.as_ptr().unwrap(), radix);
+            let p = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
+            Ok(Value::from_string(p))
+        }
+        BuiltinId::PromiseCtor => crate::promise::builtin_promise_ctor(vm, args),
+        BuiltinId::PromiseResolve => crate::promise::builtin_promise_resolve(vm, args),
+        BuiltinId::PromiseReject => crate::promise::builtin_promise_reject(vm, args),
+        BuiltinId::PromiseAll => crate::promise::builtin_promise_combinator(vm, 0, args),
+        BuiltinId::PromiseRace => crate::promise::builtin_promise_combinator(vm, 1, args),
+        BuiltinId::PromiseAllSettled => crate::promise::builtin_promise_combinator(vm, 2, args),
+        BuiltinId::PromiseAny => crate::promise::builtin_promise_combinator(vm, 3, args),
+        BuiltinId::PromiseWithResolvers => crate::promise::builtin_promise_with_resolvers(vm),
+        BuiltinId::PromiseThen => crate::promise::builtin_promise_then(vm, this_val, args),
+        BuiltinId::PromiseCatch => crate::promise::builtin_promise_catch(vm, this_val, args),
+        BuiltinId::PromiseFinally => crate::promise::builtin_promise_finally(vm, this_val, args),
+        BuiltinId::QueueMicrotask => crate::promise::builtin_queue_microtask(vm, args),
+        BuiltinId::MapCtor => crate::collections::builtin_map_ctor(vm, args),
+        BuiltinId::MapGet => crate::collections::builtin_map_method(vm, this_val, args, 0),
+        BuiltinId::MapSet => crate::collections::builtin_map_method(vm, this_val, args, 1),
+        BuiltinId::MapHas => crate::collections::builtin_map_method(vm, this_val, args, 2),
+        BuiltinId::MapDelete => crate::collections::builtin_map_method(vm, this_val, args, 3),
+        BuiltinId::MapClear => crate::collections::builtin_map_method(vm, this_val, args, 4),
+        BuiltinId::MapForEach => crate::collections::builtin_map_method(vm, this_val, args, 5),
+        BuiltinId::MapKeys => crate::collections::builtin_map_method(vm, this_val, args, 6),
+        BuiltinId::MapValues => crate::collections::builtin_map_method(vm, this_val, args, 7),
+        BuiltinId::MapEntries => crate::collections::builtin_map_method(vm, this_val, args, 8),
+        BuiltinId::SetCtor => crate::collections::builtin_set_ctor(vm, args),
+        BuiltinId::SetAdd => crate::collections::builtin_set_method(vm, this_val, args, 0),
+        BuiltinId::SetHas => crate::collections::builtin_set_method(vm, this_val, args, 1),
+        BuiltinId::SetDelete => crate::collections::builtin_set_method(vm, this_val, args, 2),
+        BuiltinId::SetClear => crate::collections::builtin_set_method(vm, this_val, args, 3),
+        BuiltinId::SetForEach => crate::collections::builtin_set_method(vm, this_val, args, 4),
+        BuiltinId::SetValues => crate::collections::builtin_set_method(vm, this_val, args, 5),
+        BuiltinId::SetEntries => crate::collections::builtin_set_method(vm, this_val, args, 6),
+        BuiltinId::WeakMapCtor => crate::collections::builtin_weakmap_ctor(vm, args),
+        BuiltinId::WeakMapGet => crate::collections::builtin_weakmap_method(vm, this_val, args, 0),
+        BuiltinId::WeakMapSet => crate::collections::builtin_weakmap_method(vm, this_val, args, 1),
+        BuiltinId::WeakMapHas => crate::collections::builtin_weakmap_method(vm, this_val, args, 2),
+        BuiltinId::WeakMapDelete => crate::collections::builtin_weakmap_method(vm, this_val, args, 3),
+        BuiltinId::WeakSetCtor => crate::collections::builtin_weakset_ctor(vm, args),
+        BuiltinId::WeakSetAdd => crate::collections::builtin_weakset_method(vm, this_val, args, 0),
+        BuiltinId::WeakSetHas => crate::collections::builtin_weakset_method(vm, this_val, args, 1),
+        BuiltinId::WeakSetDelete => crate::collections::builtin_weakset_method(vm, this_val, args, 2),
+        BuiltinId::SymbolCtor => crate::collections::builtin_symbol_ctor(vm, args),
+        BuiltinId::SymbolFor => crate::collections::builtin_symbol_for(vm, args),
+        BuiltinId::SymbolKeyFor => crate::collections::builtin_symbol_key_for(vm, args),
+        BuiltinId::SymbolToString => {
+            let s = vm.format_value(this_val);
+            let p = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
+            Ok(Value::from_string(p))
+        }
+        BuiltinId::ProxyCtor => crate::collections::builtin_proxy_ctor(vm, args),
+        BuiltinId::ProxyRevocable => crate::collections::builtin_proxy_revocable(vm, args),
+        BuiltinId::ReflectGet => crate::collections::builtin_reflect(vm, 0, args),
+        BuiltinId::ReflectSet => crate::collections::builtin_reflect(vm, 1, args),
+        BuiltinId::ReflectHas => crate::collections::builtin_reflect(vm, 2, args),
+        BuiltinId::ReflectDelete => crate::collections::builtin_reflect(vm, 3, args),
+        BuiltinId::ReflectApply => crate::collections::builtin_reflect(vm, 4, args),
+        BuiltinId::ReflectGetProto => crate::collections::builtin_reflect(vm, 5, args),
+        BuiltinId::ReflectOwnKeys => crate::collections::builtin_reflect(vm, 6, args),
+        other => crate::builtins_extra::call_builtin_extra(vm, other, this_val, args),
     }
 }
 

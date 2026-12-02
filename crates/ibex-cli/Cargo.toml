@@ -8,8 +8,13 @@ license.workspace = true
 name = "ibex3"
 path = "src/main.rs"
 
+[features]
+default = []
+eval = ["dep:ibex-compile"]
+
 [dependencies]
 ibex-value = { path = "../ibex-value" }
 ibex-bc = { path = "../ibex-bc" }
 ibex-heap = { path = "../ibex-heap" }
 ibex-vm = { path = "../ibex-vm" }
+ibex-compile = { path = "../ibex-compile", optional = true }

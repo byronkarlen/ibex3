@@ -391,6 +391,12 @@ pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
     if val.is_bool() {
         return vm.roots.intrinsics.boolean_proto;
     }
+    if val.is_bigint() {
+        return vm.roots.intrinsics.bigint_proto;
+    }
+    if val.is_symbol() {
+        return vm.roots.intrinsics.symbol_proto;
+    }
     if !val.is_object() {
         return HeapPtr32::NULL;
     }
@@ -404,8 +410,34 @@ pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
         Some(CellKind::NativeFn) => unsafe { (*(raw as *const NativeFnCell)).proto },
         Some(CellKind::ArrayBuffer) => vm.roots.intrinsics.array_buffer_proto,
         Some(CellKind::TypedArray) => unsafe { (*(raw as *const TypedArrayCell)).proto },
+        Some(CellKind::RegExp) => unsafe { (*(raw as *const ibex_heap::RegExpCell)).proto },
+        Some(CellKind::Promise) => unsafe { (*(raw as *const ibex_heap::PromiseCell)).proto },
+        Some(CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet) => {
+            unsafe { (*(raw as *const ibex_heap::CollectionCell)).proto }
+        }
+        Some(CellKind::Proxy) => {
+            let t = unsafe { (*(raw as *const ibex_heap::ProxyCell)).target };
+            if t.is_null() { HeapPtr32::NULL } else { prototype_of(vm, Value::from_object(t)) }
+        }
         _ => HeapPtr32::NULL,
     }
+}
+
+/// Set prototype of an object (`Object.setPrototypeOf`), respecting `immutable_prototype` / `frozen`.
+pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -> Result<(), Value> {
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(obj_ptr) as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::Object) {
+        if vm.shapes.is_frozen(hdr.extra) || vm.shapes.is_immutable_proto(hdr.extra) {
+            return Err(vm.make_type_error("Cannot set prototype of frozen or immutable object"));
+        }
+        unsafe {
+            (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ObjectCell)).proto = new_proto;
+        }
+        vm.heap.write_barrier_ptr(obj_ptr, new_proto);
+        vm.shapes.bump_proto_epoch();
+        vm.sync_state_from_heap();
+    }
+    Ok(())
 }
 
 /// Lookup property `atom` on `receiver`, optionally populating a 4-entry `Pic4`.
@@ -423,6 +455,18 @@ pub fn get_prop_with_ic(vm: &mut Vm, receiver: Value, atom: u32, pic: Option<&mu
     }
     if receiver.is_bool() {
         return lookup_proto_chain(vm, vm.roots.intrinsics.boolean_proto, atom, None, 0);
+    }
+    if receiver.is_bigint() {
+        return lookup_proto_chain(vm, vm.roots.intrinsics.bigint_proto, atom, None, 0);
+    }
+    if let Some(sym) = receiver.as_symbol() {
+        if vm.roots.atoms.get_str(atom) == "description" {
+            return match vm.symbols.description(sym).map(|s| s.to_string()) {
+                Some(d) => vm.alloc_str(&d).map(Value::from_string).unwrap_or(Value::UNDEFINED),
+                None => Value::UNDEFINED,
+            };
+        }
+        return lookup_proto_chain(vm, vm.roots.intrinsics.symbol_proto, atom, None, 0);
     }
     if !receiver.is_object() {
         return Value::UNDEFINED;
@@ -536,6 +580,34 @@ pub fn get_prop_with_ic(vm: &mut Vm, receiver: Value, atom: u32, pic: Option<&mu
             }
             lookup_proto_chain(vm, nf.proto, atom, None, 0)
         }
+        Some(CellKind::RegExp) => {
+            if let Some(v) = crate::regexp_js::get_regexp_prop(vm, ptr, atom) {
+                return v;
+            }
+            let proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).proto };
+            lookup_proto_chain(vm, proto, atom, None, 0)
+        }
+        Some(CellKind::Promise) => {
+            let proto = unsafe { (*(raw as *const ibex_heap::PromiseCell)).proto };
+            lookup_proto_chain(vm, proto, atom, None, 0)
+        }
+        Some(CellKind::Map | CellKind::Set) => {
+            if vm.roots.atoms.get_str(atom) == "size" {
+                return Value::from_f64(crate::collections::collection_size(vm, ptr) as f64);
+            }
+            let proto = unsafe { (*(raw as *const ibex_heap::CollectionCell)).proto };
+            lookup_proto_chain(vm, proto, atom, None, 0)
+        }
+        Some(CellKind::WeakMap | CellKind::WeakSet) => {
+            let proto = unsafe { (*(raw as *const ibex_heap::CollectionCell)).proto };
+            lookup_proto_chain(vm, proto, atom, None, 0)
+        }
+        Some(CellKind::Proxy) => crate::collections::proxy_get(vm, ptr, atom, receiver)
+            .unwrap_or_else(|e| {
+                vm.state.exception = e;
+                vm.state.status = crate::abi::DISPATCH_THROW;
+                Value::UNDEFINED
+            }),
         _ => Value::UNDEFINED,
     }
 }
@@ -726,6 +798,17 @@ pub fn put_prop_with_ic(
         }
         Some(CellKind::Closure) => put_own_prop_unchecked(vm, ptr, atom, val)
             .map_err(|_| vm.make_range_error("out of memory")),
+        Some(CellKind::RegExp) => {
+            if vm.roots.atoms.get_str(atom) == "lastIndex" {
+                crate::regexp_js::set_regexp_last_index(vm, ptr, val)
+                    .map_err(|_| vm.make_range_error("out of memory"))?;
+            }
+            Ok(())
+        }
+        Some(CellKind::Proxy) => {
+            let _ = crate::collections::proxy_set(vm, ptr, atom, val, receiver)?;
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1206,8 +1289,11 @@ pub fn typed_array_get(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> Value {
             0 => Value::from_f64(*ta.data_ptr.add(idx) as f64),
             1 => Value::from_f64(*(ta.data_ptr.add(idx) as *const i8) as f64),
             2 => Value::from_f64(*ta.data_ptr.add(idx) as f64),
+            3 => Value::from_f64(*(ta.data_ptr as *const i16).add(idx) as f64),
+            4 => Value::from_f64(*(ta.data_ptr as *const u16).add(idx) as f64),
             5 => Value::from_f64(*(ta.data_ptr as *const i32).add(idx) as f64),
             6 => Value::from_f64(*(ta.data_ptr as *const u32).add(idx) as f64),
+            7 => Value::from_f64(*(ta.data_ptr as *const f32).add(idx) as f64),
             8 => Value::from_f64(*(ta.data_ptr as *const f64).add(idx)),
             _ => Value::UNDEFINED,
         }
@@ -1226,8 +1312,11 @@ pub fn typed_array_set(vm: &Vm, ta_ptr: HeapPtr32, idx: usize, val: Value) {
             0 => *ta.data_ptr.add(idx) = to_int32(n) as u8,
             1 => *(ta.data_ptr.add(idx) as *mut i8) = to_int32(n) as i8,
             2 => *ta.data_ptr.add(idx) = n.clamp(0.0, 255.0).round() as u8,
+            3 => *(ta.data_ptr as *mut i16).add(idx) = to_int32(n) as i16,
+            4 => *(ta.data_ptr as *mut u16).add(idx) = to_int32(n) as u16,
             5 => *(ta.data_ptr as *mut i32).add(idx) = to_int32(n),
             6 => *(ta.data_ptr as *mut u32).add(idx) = to_int32(n) as u32,
+            7 => *(ta.data_ptr as *mut f32).add(idx) = n as f32,
             8 => *(ta.data_ptr as *mut f64).add(idx) = n,
             _ => {}
         }
@@ -1280,6 +1369,9 @@ pub fn js_strict_eq(vm: &Vm, a: Value, b: Value) -> bool {
     if a.is_string() && b.is_string() {
         return unsafe { heap_strings_equal(vm.heap.cage_base(), a.as_ptr().unwrap(), b.as_ptr().unwrap()) };
     }
+    if a.is_bigint() && b.is_bigint() {
+        return crate::bigint::bigint_eq(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap());
+    }
     false
 }
 
@@ -1292,6 +1384,17 @@ pub fn js_abstract_eq(vm: &Vm, a: Value, b: Value) -> bool {
     }
     if a.is_string() && b.is_string() {
         return unsafe { heap_strings_equal(vm.heap.cage_base(), a.as_ptr().unwrap(), b.as_ptr().unwrap()) };
+    }
+    if a.is_bigint() && b.is_bigint() {
+        return crate::bigint::bigint_eq(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap());
+    }
+    if a.is_bigint() && b.is_number() {
+        let n = b.as_f64_unchecked();
+        return n.is_finite() && n.fract() == 0.0 && crate::bigint::read_bigint(vm, a.as_ptr().unwrap()).to_f64() == n;
+    }
+    if a.is_number() && b.is_bigint() {
+        let n = a.as_f64_unchecked();
+        return n.is_finite() && n.fract() == 0.0 && crate::bigint::read_bigint(vm, b.as_ptr().unwrap()).to_f64() == n;
     }
     if a.raw() == b.raw() {
         return true;

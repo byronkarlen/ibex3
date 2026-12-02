@@ -498,6 +498,9 @@ fn stringify_val(
         }
         return Ok(true);
     }
+    if val.is_bigint() {
+        return Err(vm.make_type_error("Do not know how to serialize a BigInt"));
+    }
     if val.is_undefined() || val.is_symbol() || val.is_host_cap() {
         return Ok(false);
     }
@@ -527,7 +530,9 @@ fn stringify_val(
                     let keys = vm.shapes.own_keys_in_order(shape_id);
                     let mut entry = Vec::with_capacity(keys.len());
                     for (atom, desc) in keys {
-                        if (desc.attrs & PROP_ENUMERABLE) == 0 {
+                        if (desc.attrs & PROP_ENUMERABLE) == 0
+                            || crate::collections::is_hidden_prop_key(vm.roots.atoms.get_str(atom))
+                        {
                             continue;
                         }
                         let mut prefix = Vec::with_capacity(16);

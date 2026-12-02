@@ -9,10 +9,13 @@ use crate::abi::{
     FuncExecMeta, ObjTmplEntry, Pic4, VmState,
 };
 use crate::builtins::BuiltinId;
+use crate::collections::SymbolTable;
 use crate::intrinsics::init_intrinsics;
 use crate::object;
+use crate::regexp::RegExpCache;
 use crate::shape::ShapeTable;
 use crate::string::{AtomTable, alloc_ascii_string, alloc_rust_string, alloc_utf16_string, heap_string_to_rust};
+use std::collections::VecDeque;
 use ibex_bc::{
     ExceptionHandler, FunctionMeta, LiteralConst, verify_function, verify_module_header,
 };
@@ -45,6 +48,15 @@ pub struct Intrinsics {
     pub uint8_array_proto: HeapPtr32,
     pub int32_array_proto: HeapPtr32,
     pub float64_array_proto: HeapPtr32,
+    pub regexp_proto: HeapPtr32,
+    pub promise_proto: HeapPtr32,
+    pub map_proto: HeapPtr32,
+    pub set_proto: HeapPtr32,
+    pub weakmap_proto: HeapPtr32,
+    pub weakset_proto: HeapPtr32,
+    pub symbol_proto: HeapPtr32,
+    pub bigint_proto: HeapPtr32,
+    pub date_proto: HeapPtr32,
     pub object_ctor: HeapPtr32,
     pub array_ctor: HeapPtr32,
     pub function_ctor: HeapPtr32,
@@ -64,12 +76,22 @@ pub struct Intrinsics {
     pub uint8_array_ctor: HeapPtr32,
     pub int32_array_ctor: HeapPtr32,
     pub float64_array_ctor: HeapPtr32,
+    pub regexp_ctor: HeapPtr32,
+    pub promise_ctor: HeapPtr32,
+    pub map_ctor: HeapPtr32,
+    pub set_ctor: HeapPtr32,
+    pub weakmap_ctor: HeapPtr32,
+    pub weakset_ctor: HeapPtr32,
+    pub symbol_ctor: HeapPtr32,
+    pub bigint_ctor: HeapPtr32,
+    pub proxy_ctor: HeapPtr32,
+    pub reflect_obj: HeapPtr32,
     pub typeof_strs: [HeapPtr32; 8],
 }
 
 impl Intrinsics {
-    fn visit(&mut self, v: &mut dyn SlotVisitor) {
-        for ptr in [
+    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; 54] {
+        [
             &mut self.global_obj,
             &mut self.object_proto,
             &mut self.array_proto,
@@ -86,6 +108,15 @@ impl Intrinsics {
             &mut self.uint8_array_proto,
             &mut self.int32_array_proto,
             &mut self.float64_array_proto,
+            &mut self.regexp_proto,
+            &mut self.promise_proto,
+            &mut self.map_proto,
+            &mut self.set_proto,
+            &mut self.weakmap_proto,
+            &mut self.weakset_proto,
+            &mut self.symbol_proto,
+            &mut self.bigint_proto,
+            &mut self.date_proto,
             &mut self.object_ctor,
             &mut self.array_ctor,
             &mut self.function_ctor,
@@ -105,7 +136,47 @@ impl Intrinsics {
             &mut self.uint8_array_ctor,
             &mut self.int32_array_ctor,
             &mut self.float64_array_ctor,
-        ] {
+            &mut self.regexp_ctor,
+            &mut self.promise_ctor,
+            &mut self.map_ctor,
+            &mut self.set_ctor,
+            &mut self.weakmap_ctor,
+            &mut self.weakset_ctor,
+            &mut self.symbol_ctor,
+            &mut self.bigint_ctor,
+            &mut self.proxy_ctor,
+            &mut self.reflect_obj,
+        ]
+    }
+
+    pub fn to_u32_vec(&self) -> Vec<u32> {
+        let mut copy = *self;
+        let mut out = Vec::with_capacity(62);
+        for p in copy.all_ptrs_mut() {
+            out.push(p.0);
+        }
+        for s in self.typeof_strs {
+            out.push(s.0);
+        }
+        out
+    }
+
+    pub fn from_u32_slice(slice: &[u32]) -> Option<Self> {
+        if slice.len() != 62 {
+            return None;
+        }
+        let mut intr = Self::default();
+        for (dst, &v) in intr.all_ptrs_mut().into_iter().zip(slice.iter()) {
+            *dst = HeapPtr32::new(v);
+        }
+        for (i, &v) in slice[54..62].iter().enumerate() {
+            intr.typeof_strs[i] = HeapPtr32::new(v);
+        }
+        Some(intr)
+    }
+
+    fn visit(&mut self, v: &mut dyn SlotVisitor) {
+        for ptr in self.all_ptrs_mut() {
             v.visit_ptr(ptr);
         }
         for s in &mut self.typeof_strs {
@@ -130,6 +201,86 @@ pub struct WellKnownAtoms {
     pub proto_key: u32,
 }
 
+impl WellKnownAtoms {
+    pub fn intern_all(atoms: &mut AtomTable) -> Self {
+        Self {
+            length: atoms.intern("length"),
+            prototype: atoms.intern("prototype"),
+            constructor: atoms.intern("constructor"),
+            name: atoms.intern("name"),
+            message: atoms.intern("message"),
+            to_string: atoms.intern("toString"),
+            value_of: atoms.intern("valueOf"),
+            byte_length: atoms.intern("byteLength"),
+            byte_offset: atoms.intern("byteOffset"),
+            buffer: atoms.intern("buffer"),
+            proto_key: atoms.intern("__proto__"),
+        }
+    }
+}
+
+/// Queued FIFO microtask job (traced by GC via `VmRoots`).
+#[derive(Copy, Clone, Debug)]
+pub struct MicrotaskJob {
+    pub callback: Value,
+    pub arg: Value,
+    pub child: HeapPtr32,
+    pub is_reject: bool,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum IterKind {
+    ArrayValues,
+    ArrayKeys,
+    ArrayEntries,
+    StringChars,
+    MapKeys,
+    MapValues,
+    MapEntries,
+    SetValues,
+    SetEntries,
+}
+
+/// GC-traced state for internal native callbacks (`Promise` resolvers, `Function.bind`,
+/// `Proxy.revocable`, and built-in iterators).
+#[derive(Clone, Debug)]
+pub enum BoundCallback {
+    PromiseResolve {
+        promise: HeapPtr32,
+        settled_id: u32,
+    },
+    PromiseReject {
+        promise: HeapPtr32,
+        settled_id: u32,
+    },
+    PromiseFinally {
+        on_finally: Value,
+        is_reject: bool,
+    },
+    PromiseCombStep {
+        kind: u8,
+        is_reject: bool,
+        index: u32,
+        out_promise: HeapPtr32,
+        results_arr: HeapPtr32,
+        counter_id: u32,
+        settled_id: u32,
+    },
+    BoundFn {
+        target: Value,
+        this_arg: Value,
+        preset_args: Vec<Value>,
+    },
+    ProxyRevoke {
+        proxy: HeapPtr32,
+    },
+    IteratorNext {
+        kind: IterKind,
+        target: Value,
+        index: u32,
+    },
+}
+
 /// All GC roots owned by a `Vm`, separated from `Heap` for borrow-clean GC tracing.
 pub struct VmRoots {
     pub reg_stack: Box<[Value]>,
@@ -141,6 +292,10 @@ pub struct VmRoots {
     pub mod_strings: Vec<HeapPtr32>,
     pub obj_tmpl_slots: Vec<Box<[SmallValue]>>,
     pub pending_exception: Value,
+    pub microtasks: VecDeque<MicrotaskJob>,
+    pub bound_callbacks: Vec<BoundCallback>,
+    pub promise_settled: Vec<bool>,
+    pub combinator_remaining: Vec<u32>,
 }
 
 impl RootVisitor for VmRoots {
@@ -185,6 +340,41 @@ impl RootVisitor for VmRoots {
         }
         // 7. Pending exception.
         v.visit_value(&mut self.pending_exception);
+        // 8. Queued microtasks.
+        for job in &mut self.microtasks {
+            v.visit_value(&mut job.callback);
+            v.visit_value(&mut job.arg);
+            v.visit_ptr(&mut job.child);
+        }
+        // 9. Bound native callbacks (Promise resolvers, bind, Proxy revoke, iterators).
+        for cb in &mut self.bound_callbacks {
+            match cb {
+                BoundCallback::PromiseResolve { promise, .. }
+                | BoundCallback::PromiseReject { promise, .. } => v.visit_ptr(promise),
+                BoundCallback::PromiseFinally { on_finally, .. } => v.visit_value(on_finally),
+                BoundCallback::PromiseCombStep {
+                    out_promise,
+                    results_arr,
+                    ..
+                } => {
+                    v.visit_ptr(out_promise);
+                    v.visit_ptr(results_arr);
+                }
+                BoundCallback::BoundFn {
+                    target,
+                    this_arg,
+                    preset_args,
+                } => {
+                    v.visit_value(target);
+                    v.visit_value(this_arg);
+                    for a in preset_args {
+                        v.visit_value(a);
+                    }
+                }
+                BoundCallback::ProxyRevoke { proxy } => v.visit_ptr(proxy),
+                BoundCallback::IteratorNext { target, .. } => v.visit_value(target),
+            }
+        }
     }
 }
 
@@ -226,11 +416,13 @@ impl std::error::Error for VmError {}
 
 pub type HostCapFn = Box<dyn FnMut(&mut Vm, HostCap, &[Value]) -> Result<Value, Value>>;
 pub type PrintSinkFn = Box<dyn FnMut(&str)>;
+pub type EvalCompilerFn = Box<dyn FnMut(&mut Vm, &str) -> Result<Value, Value>>;
 
 pub struct VmConfig {
     pub max_heap_bytes: usize,
     pub fuel_budget: u32,
     pub lockdown: bool,
+    pub allow_eval: bool,
 }
 
 impl Default for VmConfig {
@@ -239,6 +431,7 @@ impl Default for VmConfig {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
             fuel_budget: u32::MAX,
             lockdown: true,
+            allow_eval: false,
         }
     }
 }
@@ -259,10 +452,14 @@ pub struct Vm {
     pub roots: VmRoots,
     pub shapes: ShapeTable,
     pub wk: WellKnownAtoms,
+    pub regexps: RegExpCache,
+    pub symbols: SymbolTable,
     pub state: Box<VmState>,
     pub module: Option<LoadedModule>,
     pub host_cap_handler: Option<HostCapFn>,
+    pub eval_compiler: Option<EvalCompilerFn>,
     pub locked_down: bool,
+    pub allow_eval: bool,
     pub start_instant: std::time::Instant,
     pub rng_state: u64,
     pub print_sink: Option<PrintSinkFn>,
@@ -274,7 +471,8 @@ pub struct Vm {
 }
 
 impl Vm {
-    pub fn new(cfg: VmConfig) -> Result<Self, VmError> {
+    /// Allocate an uninitialized VM shell (used by `snapshot::restore_snapshot`).
+    pub fn new_empty(cfg: VmConfig) -> Result<Self, VmError> {
         let heap = Heap::new(cfg.max_heap_bytes)
             .map_err(|e| VmError::Internal(e.to_owned()))?;
         let mut reg_stack = vec![Value::UNDEFINED; DEFAULT_REG_STACK_LEN].into_boxed_slice();
@@ -320,21 +518,9 @@ impl Vm {
         });
 
         let mut atoms = AtomTable::new();
-        let wk = WellKnownAtoms {
-            length: atoms.intern("length"),
-            prototype: atoms.intern("prototype"),
-            constructor: atoms.intern("constructor"),
-            name: atoms.intern("name"),
-            message: atoms.intern("message"),
-            to_string: atoms.intern("toString"),
-            value_of: atoms.intern("valueOf"),
-            byte_length: atoms.intern("byteLength"),
-            byte_offset: atoms.intern("byteOffset"),
-            buffer: atoms.intern("buffer"),
-            proto_key: atoms.intern("__proto__"),
-        };
+        let wk = WellKnownAtoms::intern_all(&mut atoms);
 
-        let mut vm = Self {
+        Ok(Self {
             heap,
             roots: VmRoots {
                 reg_stack,
@@ -346,13 +532,21 @@ impl Vm {
                 mod_strings: Vec::new(),
                 obj_tmpl_slots: Vec::new(),
                 pending_exception: Value::UNDEFINED,
+                microtasks: VecDeque::new(),
+                bound_callbacks: Vec::new(),
+                promise_settled: Vec::new(),
+                combinator_remaining: Vec::new(),
             },
             shapes: ShapeTable::new(),
             wk,
+            regexps: RegExpCache::default(),
+            symbols: SymbolTable::default(),
             state,
             module: None,
             host_cap_handler: None,
+            eval_compiler: None,
             locked_down: false,
+            allow_eval: cfg.allow_eval,
             start_instant: std::time::Instant::now(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
             print_sink: None,
@@ -361,14 +555,28 @@ impl Vm {
             slow_new_obj_cnt: 0,
             slow_call_cnt: 0,
             slow_budget_cnt: 0,
-        };
+        })
+    }
 
+    pub fn new(cfg: VmConfig) -> Result<Self, VmError> {
+        let lockdown = cfg.lockdown;
+        let mut vm = Self::new_empty(cfg)?;
         init_intrinsics(&mut vm).map_err(|_| VmError::OutOfMemory)?;
-        if cfg.lockdown {
+        if lockdown {
             vm.lockdown_intrinsics();
         }
         vm.sync_state_from_heap();
         Ok(vm)
+    }
+
+    pub fn register_bound_callback(&mut self, cb: BoundCallback) -> u32 {
+        let id = self.roots.bound_callbacks.len() as u32;
+        self.roots.bound_callbacks.push(cb);
+        id
+    }
+
+    pub fn drain_microtasks(&mut self) -> Result<(), VmError> {
+        crate::promise::drain_microtasks(self)
     }
 
     #[inline(always)]
@@ -565,6 +773,25 @@ impl Vm {
             self.roots.intrinsics.uint8_array_ctor,
             self.roots.intrinsics.int32_array_ctor,
             self.roots.intrinsics.float64_array_ctor,
+            self.roots.intrinsics.regexp_proto,
+            self.roots.intrinsics.promise_proto,
+            self.roots.intrinsics.map_proto,
+            self.roots.intrinsics.set_proto,
+            self.roots.intrinsics.weakmap_proto,
+            self.roots.intrinsics.weakset_proto,
+            self.roots.intrinsics.symbol_proto,
+            self.roots.intrinsics.bigint_proto,
+            self.roots.intrinsics.date_proto,
+            self.roots.intrinsics.regexp_ctor,
+            self.roots.intrinsics.promise_ctor,
+            self.roots.intrinsics.map_ctor,
+            self.roots.intrinsics.set_ctor,
+            self.roots.intrinsics.weakmap_ctor,
+            self.roots.intrinsics.weakset_ctor,
+            self.roots.intrinsics.symbol_ctor,
+            self.roots.intrinsics.bigint_ctor,
+            self.roots.intrinsics.proxy_ctor,
+            self.roots.intrinsics.reflect_obj,
         ];
         for ptr in protos {
             if !ptr.is_null() {
@@ -808,7 +1035,12 @@ impl Vm {
         }
         let closure_val = Value::from_object(cl_ptr);
         let this_val = Value::from_object(self.roots.intrinsics.global_obj);
-        self.enter_closure(entry_fn, code_ptr, closure_val, this_val, &[])
+        let res = self.enter_closure(entry_fn, code_ptr, closure_val, this_val, &[])?;
+        let saved = self.push_root(res);
+        self.drain_microtasks()?;
+        let final_res = self.root_at(saved);
+        self.pop_roots(saved);
+        Ok(final_res)
     }
 
     /// Invoke any callable JS `Value` (JS closure or native builtin) — supports re-entrant calls from builtins like `Array.prototype.map`!
@@ -844,6 +1076,7 @@ impl Vm {
                 let bid = BuiltinId::from_u32(extra);
                 crate::builtins::call_builtin(self, bid, this_val, args, bound_cap)
             }
+            Some(CellKind::Proxy) => crate::collections::proxy_apply(self, ptr, this_val, args),
             _ => Err(self.make_type_error("value is not a function")),
         }
     }
@@ -947,6 +1180,11 @@ impl Vm {
         self.make_error_with_proto(proto, "RangeError", msg)
     }
 
+    pub fn make_syntax_error(&mut self, msg: &str) -> Value {
+        let proto = self.roots.intrinsics.syntax_error_proto;
+        self.make_error_with_proto(proto, "SyntaxError", msg)
+    }
+
     pub fn make_error_with_proto(&mut self, proto: HeapPtr32, name: &str, msg: &str) -> Value {
         let Ok(obj) = object::alloc_object_with_proto(self, proto, 4) else {
             return Value::UNDEFINED;
@@ -982,12 +1220,26 @@ impl Vm {
         if v.is_string() {
             return unsafe { heap_string_to_rust(self.heap.cage_base(), v.as_ptr().unwrap()) };
         }
+        if v.is_bigint() {
+            return crate::bigint::bigint_to_string(self, v.as_ptr().unwrap(), 10);
+        }
+        if let Some(sym) = v.as_symbol() {
+            return self.symbols.format_symbol(sym);
+        }
         if let Some(cap) = v.as_host_cap() {
             return format!("[HostCap#{}]", cap.0);
         }
         if v.is_object() {
             let ptr = v.as_ptr().unwrap();
             let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
+            if hdr.kind() == Some(CellKind::RegExp) {
+                let (src_ptr, flags) = unsafe {
+                    let c = &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell);
+                    (c.source, c.flags)
+                };
+                let s = unsafe { heap_string_to_rust(self.heap.cage_base(), src_ptr) };
+                return format!("/{}/{}", s, crate::regexp::flags_to_string(flags));
+            }
             if hdr.kind() == Some(CellKind::Object) {
                 let name = object::get_prop_by_atom(self, v, self.wk.name);
                 let msg = object::get_prop_by_atom(self, v, self.wk.message);

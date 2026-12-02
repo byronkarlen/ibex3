@@ -321,14 +321,23 @@ pub unsafe fn value_to_bool(cage_base: *const u8, v: Value) -> bool {
         let (_, _, utf16_len, _) = unsafe { string_parts(cage_base, ptr) };
         return utf16_len != 0;
     }
-    // Objects, symbols, host caps, bigints (non-zero) are truthy
+    if v.is_bigint() {
+        let ptr = v.as_ptr().unwrap();
+        let cell = unsafe { &*(cage_base.add(ptr.0 as usize) as *const ibex_heap::BigIntCell) };
+        return if cell.header.aux() == 0 {
+            cell.inline_i64 != 0
+        } else {
+            (cell.header.extra & 0x7FFF_FFFF) != 0
+        };
+    }
+    // Objects, symbols, host caps are truthy
     true
 }
 
 /// Interned realm atom table (`AtomId = u32`), mapping property names <-> compact IDs.
 pub struct AtomTable {
-    names: Vec<String>,
-    by_name: HashMap<String, u32>,
+    pub(crate) names: Vec<String>,
+    pub(crate) by_name: HashMap<String, u32>,
     /// Cached heap string cells for atoms that have been materialized into JS values.
     /// Visited by GC `RootVisitor`!
     pub cells: Vec<HeapPtr32>,

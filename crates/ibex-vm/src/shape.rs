@@ -11,6 +11,7 @@ pub const SHAPE_FLAG_IMMUTABLE_PROTO: u16 = 1 << 0;
 pub const SHAPE_FLAG_FROZEN: u16 = 1 << 1;
 pub const SHAPE_FLAG_SEALED: u16 = 1 << 2;
 pub const SHAPE_FLAG_DICT: u16 = 1 << 3;
+pub const SHAPE_FLAG_HAS_ACCESSOR: u16 = 1 << 4;
 
 pub const DICT_PROPERTY_THRESHOLD: u16 = 64;
 
@@ -48,7 +49,7 @@ pub struct Shape {
 /// Realm-wide immutable shape table. Shape ID 0 is reserved as invalid/empty PIC sentinel.
 /// Shape ID 1 is the root empty object shape.
 pub struct ShapeTable {
-    shapes: Vec<Shape>,
+    pub(crate) shapes: Vec<Shape>,
     /// Monotonic epoch bumped whenever any prototype object is mutated.
     pub proto_epoch: u32,
 }

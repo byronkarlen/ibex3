@@ -73,6 +73,17 @@ pub unsafe extern "C" fn ibex_slow_add(state: *mut VmState, a_raw: u64, b_raw: u
     let vm = unsafe { vm_from_state(state) };
     let a = Value(a_raw);
     let b = Value(b_raw);
+    if a.is_bigint() && b.is_bigint() {
+        let va = crate::bigint::read_bigint(vm, a.as_ptr().unwrap());
+        let vb = crate::bigint::read_bigint(vm, b.as_ptr().unwrap());
+        return match crate::bigint::alloc_bigint(vm, &va.add(&vb)) {
+            Ok(v) => v.raw(),
+            Err(_) => {
+                vm.state.status = DISPATCH_OOM;
+                Value::UNDEFINED.raw()
+            }
+        };
+    }
     if a.is_string() || b.is_string() {
         // Fast 1-byte ASCII + 1-byte ASCII string concatenation without intermediate String!
         if a.is_string() && b.is_string() {
@@ -150,6 +161,10 @@ pub unsafe extern "C" fn ibex_slow_lt(state: *mut VmState, a_raw: u64, b_raw: u6
                 == core::cmp::Ordering::Less) as u32
         };
     }
+    if a.is_bigint() && b.is_bigint() {
+        return (crate::bigint::bigint_cmp(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap())
+            == core::cmp::Ordering::Less) as u32;
+    }
     (value_to_number(vm, a) < value_to_number(vm, b)) as u32
 }
 
@@ -163,6 +178,10 @@ pub unsafe extern "C" fn ibex_slow_le(state: *mut VmState, a_raw: u64, b_raw: u6
             (heap_strings_cmp(vm.heap.cage_base(), a.as_ptr().unwrap(), b.as_ptr().unwrap())
                 != core::cmp::Ordering::Greater) as u32
         };
+    }
+    if a.is_bigint() && b.is_bigint() {
+        return (crate::bigint::bigint_cmp(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap())
+            != core::cmp::Ordering::Greater) as u32;
     }
     (value_to_number(vm, a) <= value_to_number(vm, b)) as u32
 }
@@ -247,8 +266,16 @@ pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw
             return (idx < array_len(vm, ptr)) as u32;
         }
     }
-    let kstr = vm.format_value(key);
-    let atom = vm.roots.atoms.intern(&kstr);
+    let atom = crate::collections::prop_key_to_atom(vm, key);
+    if crate::collections::is_proxy(vm, obj) {
+        return match crate::collections::proxy_has(vm, obj.as_ptr().unwrap(), atom) {
+            Ok(b) => b as u32,
+            Err(exc) => {
+                set_throw(vm, exc);
+                0
+            }
+        };
+    }
     has_prop_by_atom(vm, obj, atom) as u32
 }
 
@@ -493,8 +520,7 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64,
             _ => {}
         }
     }
-    let kstr = vm.format_value(key);
-    let atom = vm.roots.atoms.intern(&kstr);
+    let atom = crate::collections::prop_key_to_atom(vm, key);
     get_prop_by_atom(vm, obj, atom).raw()
 }
 
@@ -531,8 +557,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
             _ => {}
         }
     }
-    let kstr = vm.format_value(key);
-    let atom = vm.roots.atoms.intern(&kstr);
+    let atom = crate::collections::prop_key_to_atom(vm, key);
     match put_prop_with_ic(vm, obj, atom, val, None) {
         Ok(()) => 0,
         Err(exc) => {
@@ -549,8 +574,18 @@ pub unsafe extern "C" fn ibex_slow_delete_by_id(
     mod_str_id: u32,
 ) -> u32 {
     let vm = unsafe { vm_from_state(state) };
+    let obj = Value(obj_raw);
     let atom = vm.resolve_mod_atom(mod_str_id);
-    delete_prop_by_atom(vm, Value(obj_raw), atom) as u32
+    if crate::collections::is_proxy(vm, obj) {
+        return match crate::collections::proxy_delete(vm, obj.as_ptr().unwrap(), atom) {
+            Ok(b) => b as u32,
+            Err(exc) => {
+                set_throw(vm, exc);
+                0
+            }
+        };
+    }
+    delete_prop_by_atom(vm, obj, atom) as u32
 }
 
 #[unsafe(no_mangle)]
@@ -560,9 +595,18 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
     key_raw: u64,
 ) -> u32 {
     let vm = unsafe { vm_from_state(state) };
-    let kstr = vm.format_value(Value(key_raw));
-    let atom = vm.roots.atoms.intern(&kstr);
-    delete_prop_by_atom(vm, Value(obj_raw), atom) as u32
+    let obj = Value(obj_raw);
+    let atom = crate::collections::prop_key_to_atom(vm, Value(key_raw));
+    if crate::collections::is_proxy(vm, obj) {
+        return match crate::collections::proxy_delete(vm, obj.as_ptr().unwrap(), atom) {
+            Ok(b) => b as u32,
+            Err(exc) => {
+                set_throw(vm, exc);
+                0
+            }
+        };
+    }
+    delete_prop_by_atom(vm, obj, atom) as u32
 }
 
 #[unsafe(no_mangle)]
@@ -711,6 +755,15 @@ pub unsafe extern "C" fn ibex_slow_call_native(
             };
             let bid = BuiltinId::from_u32(extra);
             return match call_builtin(vm, bid, this_val, &args, bound_cap) {
+                Ok(v) => v.raw(),
+                Err(exc) => {
+                    set_throw(vm, exc);
+                    Value::UNDEFINED.raw()
+                }
+            };
+        }
+        if hdr.kind() == Some(CellKind::Proxy) {
+            return match crate::collections::proxy_apply(vm, ptr, this_val, &args) {
                 Ok(v) => v.raw(),
                 Err(exc) => {
                     set_throw(vm, exc);

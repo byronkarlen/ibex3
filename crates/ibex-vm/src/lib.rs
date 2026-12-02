@@ -6,16 +6,25 @@
 //! @ref LLP 0001#3-core-vm-architecture — ibex3 VM runtime
 
 pub mod abi;
+pub mod bigint;
+pub mod builtin_ids;
 pub mod builtins;
+pub mod builtins_extra;
+pub mod collections;
 pub mod intrinsics;
 pub mod json;
 pub mod object;
+pub mod promise;
+pub mod regexp;
+pub mod regexp_js;
 pub mod shape;
 pub mod slow;
+pub mod snapshot;
 pub mod string;
 pub mod vm;
 
 pub use builtins::make_host_cap_fn;
+pub use snapshot::{restore_snapshot, save_snapshot};
 pub use vm::{Vm, VmConfig, VmError};
 
 #[cfg(test)]
@@ -260,5 +269,97 @@ mod tests {
         let parsed = json::json_parse(&mut vm, src).unwrap();
         let out = json::json_stringify(&mut vm, parsed).unwrap();
         assert_eq!(vm.format_value(out), src);
+    }
+
+    #[test]
+    fn es2024_regexp_bigint_promise_collections_proxy_and_snapshot() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+
+        // 1. RegExp exec + String.replace with named group
+        let re = regexp_js::alloc_regexp(&mut vm, r"(?<w>[a-z]+)-(\d+)", "g").unwrap();
+        let r_re = vm.push_root(re);
+        let s = Value::from_string(vm.alloc_str("foo-12 bar-34").unwrap());
+        let r_s = vm.push_root(s);
+        let repl = Value::from_string(vm.alloc_str("$2:$<w>").unwrap());
+        let s_live = vm.root_at(r_s);
+        let re_live = vm.root_at(r_re);
+        let replaced = regexp_js::string_replace_regexp(&mut vm, s_live, re_live, repl, false).unwrap();
+        assert_eq!(vm.format_value(replaced), "12:foo 34:bar");
+        vm.pop_roots(r_re);
+
+        // 2. BigInt arbitrary precision (> 64 bits)
+        let big = bigint::BigIntVal::from_i64(2)
+            .pow(&bigint::BigIntVal::from_i64(100))
+            .unwrap();
+        let bi_val = bigint::alloc_bigint(&mut vm, &big).unwrap();
+        let r_bi = vm.push_root(bi_val);
+        let bi_cur = vm.root_at(r_bi);
+        assert_eq!(vm.format_value(bi_cur), "1267650600228229401496703205376");
+
+        // 3. Map & Set SameValueZero + Symbol
+        let m = collections::builtin_map_ctor(&mut vm, &[]).unwrap();
+        let r_m = vm.push_root(m);
+        let m1 = vm.root_at(r_m);
+        let _ = collections::builtin_map_method(&mut vm, m1, &[Value::NAN, Value::from_f64(77.0)], 1)
+            .unwrap();
+        let m2 = vm.root_at(r_m);
+        let got = collections::builtin_map_method(&mut vm, m2, &[Value::NAN], 0).unwrap();
+        assert_eq!(got.as_f64(), Some(77.0));
+        assert_eq!(collections::collection_size(&vm, vm.root_at(r_m).as_ptr().unwrap()), 1);
+
+        // 4. Promise.resolve + .then + microtask drain
+        let p = promise::builtin_promise_resolve(&mut vm, &[Value::from_f64(21.0)]).unwrap();
+        let p2 = promise::builtin_promise_then(&mut vm, p, &[]).unwrap();
+        let r_p2 = vm.push_root(p2);
+        vm.drain_microtasks().unwrap();
+        let state = unsafe {
+            (*(vm.heap.ptr_to_raw(vm.root_at(r_p2).as_ptr().unwrap()) as *const ibex_heap::PromiseCell))
+                .header
+                .aux()
+        };
+        assert_eq!(state, promise::PROMISE_FULFILLED);
+
+        // 5. IBS0 snapshot roundtrip preserves globals, RegExp, BigInt, Map, TypedArray!
+        let bi_live = vm.root_at(r_bi);
+        vm.set_global("savedBig", bi_live).unwrap();
+        let m_live = vm.root_at(r_m);
+        vm.set_global("savedMap", m_live).unwrap();
+        vm.pop_roots(r_bi);
+
+        let re2 = regexp_js::alloc_regexp(&mut vm, r"^hello\s+(\w+)$", "i").unwrap();
+        vm.set_global("savedRe", re2).unwrap();
+        let ta = object::alloc_typed_array(&mut vm, ibex_heap::TypedArrayKind::Uint8, 4).unwrap();
+        object::typed_array_set(&vm, ta, 2, Value::from_f64(99.0));
+        vm.set_global("savedTa", Value::from_object(ta)).unwrap();
+
+        let snap = save_snapshot(&mut vm).unwrap();
+        drop(vm); // Original heap & external buffers are completely freed!
+
+        let mut vm2 = restore_snapshot(&snap, VmConfig::default()).unwrap();
+        let sb = vm2.get_global("savedBig");
+        assert_eq!(vm2.format_value(sb), "1267650600228229401496703205376");
+        let sm = vm2.get_global("savedMap");
+        assert_eq!(
+            collections::builtin_map_method(&mut vm2, sm, &[Value::NAN], 0)
+                .unwrap()
+                .as_f64(),
+            Some(77.0)
+        );
+        let sta = vm2.get_global("savedTa").as_ptr().unwrap();
+        assert_eq!(object::typed_array_get(&vm2, sta, 2).as_f64(), Some(99.0));
+        let sre = vm2.get_global("savedRe");
+        let r_sre = vm2.push_root(sre);
+        let test_s = Value::from_string(vm2.alloc_str("HELLO ibex3").unwrap());
+        let sre_live = vm2.root_at(r_sre);
+        assert_eq!(
+            regexp_js::builtin_regexp_test(&mut vm2, sre_live, &[test_s]).unwrap(),
+            Value::TRUE
+        );
+        vm2.pop_roots(r_sre);
+
+        // 6. Snapshot MUST reject any realm holding a live HostCap!
+        let cap_fn = make_host_cap_fn(&mut vm2, "secretCap", HostCap(7)).unwrap();
+        vm2.set_global("secretCap", cap_fn).unwrap();
+        assert!(save_snapshot(&mut vm2).is_err());
     }
 }

@@ -1,0 +1,851 @@
+//! JS runtime bindings for `RegExp` cells, `RegExp.prototype.{exec,test,toString}`,
+//! and `String.prototype.{match,matchAll,search,replace,replaceAll,split}` RegExp support.
+//!
+//! @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — RegExp JS runtime
+
+use crate::object::{
+    alloc_array, alloc_object_with_proto, array_push, put_own_prop_unchecked, value_to_number,
+};
+use crate::regexp::{
+    CompiledRegExp, FLAG_D, FLAG_G, FLAG_I, FLAG_M, FLAG_S, FLAG_U, FLAG_Y, RegExpError,
+    RegExpInput, RegExpMatch, flags_to_string, parse_flags,
+};
+use crate::string::{heap_string_to_rust, string_parts};
+use crate::vm::Vm;
+use ibex_heap::{CellHeader, CellKind, ElementsKind, OutOfMemory, RegExpCell};
+use ibex_value::{HeapPtr32, SmallValue, Value};
+use std::sync::Arc;
+
+/// Allocate a `RegExpCell` for `(source, flags)` using the realm's compiled RegExp cache.
+pub fn alloc_regexp(vm: &mut Vm, source: &str, flags_str: &str) -> Result<Value, Value> {
+    let flags = parse_flags(flags_str).map_err(|e| vm.make_syntax_error(&e))?;
+    let canonical_source = if source.is_empty() { "(?:)" } else { source };
+    let (compiled_id, _) = vm
+        .regexps
+        .compile_or_get(canonical_source, flags)
+        .map_err(|e| vm.make_syntax_error(&e))?;
+
+    let saved = vm.roots.handles.len();
+    let src_ptr = vm
+        .alloc_str(canonical_source)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    vm.push_root(Value::from_string(src_ptr));
+    let ptr = vm
+        .alloc_gc(core::mem::size_of::<RegExpCell>())
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let src_live = vm.root_at(saved).as_ptr().unwrap();
+    vm.pop_roots(saved);
+
+    let proto = vm.roots.intrinsics.regexp_proto;
+    unsafe {
+        let cell = vm.heap.ptr_to_raw(ptr) as *mut RegExpCell;
+        (*cell).header = CellHeader::new(CellKind::RegExp, 0, 0, compiled_id);
+        (*cell).proto = proto;
+        (*cell).source = src_live;
+        (*cell).flags = flags;
+        (*cell).last_index = SmallValue::from_smi(0).unwrap();
+        (*cell).props = HeapPtr32::NULL;
+        (*cell).pad = 0;
+    }
+    Ok(Value::from_object(ptr))
+}
+
+#[inline]
+pub fn is_regexp(vm: &Vm, val: Value) -> bool {
+    if let Some(p) = val.as_ptr()
+        && val.is_object()
+    {
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
+        return hdr.kind() == Some(CellKind::RegExp);
+    }
+    false
+}
+
+/// Read dynamic RegExp properties (`source`, `flags`, `lastIndex`, `global`, etc.).
+pub fn get_regexp_prop(vm: &mut Vm, re_ptr: HeapPtr32, atom: u32) -> Option<Value> {
+    let name = vm.roots.atoms.get_str(atom).to_string();
+    let (src_ptr, flags, last_idx_sv) = unsafe {
+        let cell = &*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell);
+        (cell.source, cell.flags, cell.last_index)
+    };
+    match name.as_str() {
+        "source" => Some(Value::from_string(src_ptr)),
+        "flags" => {
+            let fs = flags_to_string(flags);
+            vm.alloc_str(&fs).ok().map(Value::from_string)
+        }
+        "lastIndex" => Some(vm.unpack_small_value(last_idx_sv)),
+        "global" => Some(Value::from_bool((flags & FLAG_G) != 0)),
+        "ignoreCase" => Some(Value::from_bool((flags & FLAG_I) != 0)),
+        "multiline" => Some(Value::from_bool((flags & FLAG_M) != 0)),
+        "dotAll" => Some(Value::from_bool((flags & FLAG_S) != 0)),
+        "unicode" => Some(Value::from_bool((flags & FLAG_U) != 0)),
+        "sticky" => Some(Value::from_bool((flags & FLAG_Y) != 0)),
+        "hasIndices" => Some(Value::from_bool((flags & FLAG_D) != 0)),
+        _ => None,
+    }
+}
+
+/// Write `lastIndex` on a `RegExpCell` (stored as `SmallValue` with write barrier!).
+pub fn set_regexp_last_index(vm: &mut Vm, re_ptr: HeapPtr32, val: Value) -> Result<(), OutOfMemory> {
+    let saved = vm.push_root(Value::from_object(re_ptr));
+    let sv = vm.pack_small_value(val)?;
+    let re_live = vm.root_at(saved).as_ptr().unwrap();
+    vm.pop_roots(saved);
+    unsafe {
+        let cell = vm.heap.ptr_to_raw(re_live) as *mut RegExpCell;
+        (*cell).last_index = sv;
+    }
+    vm.heap.write_barrier_sv(re_live, sv);
+    Ok(())
+}
+
+fn get_compiled(vm: &Vm, re_ptr: HeapPtr32) -> Arc<CompiledRegExp> {
+    let id = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).header.extra };
+    vm.regexps
+        .get(id)
+        .expect("compiled RegExp must exist in cache")
+        .clone()
+}
+
+fn slice_heap_string(vm: &mut Vm, str_ptr: HeapPtr32, start: usize, end: usize) -> Result<Value, Value> {
+    let (raw, is_two_byte, len) = unsafe {
+        let (r, tb, l, _) = string_parts(vm.heap.cage_base(), str_ptr);
+        (r.to_vec(), tb, l as usize)
+    };
+    let s = start.min(len);
+    let e = end.min(len).max(s);
+    let ptr = if !is_two_byte {
+        vm.alloc_ascii(&raw[s..e])
+    } else {
+        let units: Vec<u16> = raw[s * 2..e * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        vm.alloc_utf16(&units)
+    }
+    .map_err(|_| vm.make_range_error("Out of memory"))?;
+    Ok(Value::from_string(ptr))
+}
+
+fn exec_compiled_on_str(
+    vm: &mut Vm,
+    compiled: &CompiledRegExp,
+    str_ptr: HeapPtr32,
+    start_index: usize,
+) -> Result<Option<RegExpMatch>, Value> {
+    let (raw, is_two_byte) = unsafe {
+        let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_ptr);
+        (r, tb)
+    };
+    let input = if is_two_byte {
+        RegExpInput::Utf16(raw)
+    } else {
+        RegExpInput::Latin1(raw)
+    };
+    match compiled.exec_at(input, start_index) {
+        Ok(m) => Ok(m),
+        Err(RegExpError::Syntax(s)) => Err(vm.make_syntax_error(&s)),
+        Err(RegExpError::BudgetExceeded) => Err(vm.make_range_error("RegExp execution budget exceeded")),
+    }
+}
+
+fn build_match_array(
+    vm: &mut Vm,
+    compiled: &CompiledRegExp,
+    str_ptr: HeapPtr32,
+    m: &RegExpMatch,
+) -> Result<Value, Value> {
+    let saved = vm.roots.handles.len();
+    vm.push_root(Value::from_string(str_ptr));
+
+    let arr = alloc_array(vm, m.captures.len(), ElementsKind::PackedValues)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    vm.push_root(Value::from_object(arr));
+
+    for cap in &m.captures {
+        let s_live = vm.root_at(saved).as_ptr().unwrap();
+        let val = match cap {
+            Some((s, e)) => slice_heap_string(vm, s_live, *s, *e)?,
+            None => Value::UNDEFINED,
+        };
+        let arr_live = vm.root_at(saved + 1).as_ptr().unwrap();
+        array_push(vm, arr_live, val).map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
+
+    // Attach `.index`, `.input`, `.groups`, and (if `/d`) `.indices` onto the array's `props`!
+    let s_live = vm.root_at(saved).as_ptr().unwrap();
+    let idx_atom = vm.roots.atoms.intern("index");
+    let inp_atom = vm.roots.atoms.intern("input");
+    let grp_atom = vm.roots.atoms.intern("groups");
+
+    let groups_val = if compiled.named_groups.is_empty() {
+        Value::UNDEFINED
+    } else {
+        let gobj = alloc_object_with_proto(vm, HeapPtr32::NULL, compiled.named_groups.len().min(16) as u16)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let g_slot = vm.push_root(Value::from_object(gobj));
+        for (gname, gidx) in &compiled.named_groups {
+            let s_cur = vm.root_at(saved).as_ptr().unwrap();
+            let gval = match m.captures.get(*gidx).copied().flatten() {
+                Some((s, e)) => slice_heap_string(vm, s_cur, s, e)?,
+                None => Value::UNDEFINED,
+            };
+            let g_live = vm.root_at(g_slot).as_ptr().unwrap();
+            let ga = vm.roots.atoms.intern(gname);
+            put_own_prop_unchecked(vm, g_live, ga, gval)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+        }
+        vm.root_at(g_slot)
+    };
+    let g_root = vm.push_root(groups_val);
+
+    let props_obj = alloc_object_with_proto(vm, HeapPtr32::NULL, 4)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let p_root = vm.push_root(Value::from_object(props_obj));
+    let p_live = vm.root_at(p_root).as_ptr().unwrap();
+    put_own_prop_unchecked(vm, p_live, idx_atom, Value::from_f64(m.start as f64))
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let p_live = vm.root_at(p_root).as_ptr().unwrap();
+    let s_live2 = vm.root_at(saved).as_ptr().unwrap();
+    put_own_prop_unchecked(vm, p_live, inp_atom, Value::from_string(s_live2))
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let p_live = vm.root_at(p_root).as_ptr().unwrap();
+    let g_live_val = vm.root_at(g_root);
+    put_own_prop_unchecked(vm, p_live, grp_atom, g_live_val)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+
+    if (compiled.flags & FLAG_D) != 0 {
+        let ind_arr = alloc_array(vm, m.captures.len(), ElementsKind::PackedValues)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let ind_root = vm.push_root(Value::from_object(ind_arr));
+        for cap in &m.captures {
+            let entry = match cap {
+                Some((s, e)) => {
+                    let pair = alloc_array(vm, 2, ElementsKind::PackedDouble)
+                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    let pr = vm.push_root(Value::from_object(pair));
+                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), Value::from_f64(*s as f64))
+                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), Value::from_f64(*e as f64))
+                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    let v = vm.root_at(pr);
+                    vm.pop_roots(pr);
+                    v
+                }
+                None => Value::UNDEFINED,
+            };
+            array_push(vm, vm.root_at(ind_root).as_ptr().unwrap(), entry)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+        }
+        let ind_atom = vm.roots.atoms.intern("indices");
+        let p_live = vm.root_at(p_root).as_ptr().unwrap();
+        let ind_val = vm.root_at(ind_root);
+        put_own_prop_unchecked(vm, p_live, ind_atom, ind_val)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
+
+    let arr_final = vm.root_at(saved + 1).as_ptr().unwrap();
+    let p_final = vm.root_at(p_root).as_ptr().unwrap();
+    unsafe {
+        let ac = vm.heap.ptr_to_raw(arr_final) as *mut ibex_heap::ArrayCell;
+        (*ac).props = p_final;
+    }
+    vm.heap.write_barrier_ptr(arr_final, p_final);
+    let _ = s_live;
+    vm.pop_roots(saved);
+    Ok(Value::from_object(arr_final))
+}
+
+fn to_length(vm: &mut Vm, val: Value) -> usize {
+    let n = value_to_number(vm, val);
+    if n.is_nan() || n <= 0.0 {
+        0
+    } else if n.is_infinite() {
+        usize::MAX
+    } else {
+        (n.trunc() as u64).min(usize::MAX as u64) as usize
+    }
+}
+
+/// Builtin `new RegExp(pattern, flags)` / `RegExp(pattern, flags)`.
+pub fn builtin_regexp_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let p = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let f = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let (source, default_flags) = if is_regexp(vm, p) {
+        let ptr = p.as_ptr().unwrap();
+        let (src_ptr, flags) = unsafe {
+            let c = &*(vm.heap.ptr_to_raw(ptr) as *const RegExpCell);
+            (c.source, c.flags)
+        };
+        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), src_ptr) };
+        (s, flags_to_string(flags))
+    } else if p.is_undefined() {
+        (String::new(), String::new())
+    } else {
+        (vm.format_value(p), String::new())
+    };
+    let flags_str = if f.is_undefined() {
+        default_flags
+    } else {
+        vm.format_value(f)
+    };
+    alloc_regexp(vm, &source, &flags_str)
+}
+
+/// Core `RegExpBuiltinExec`: updates `lastIndex` per ECMA-262 §22.2.5.2.2.
+pub fn regexp_builtin_exec(
+    vm: &mut Vm,
+    re_ptr: HeapPtr32,
+    str_ptr: HeapPtr32,
+) -> Result<Option<(Arc<CompiledRegExp>, RegExpMatch)>, Value> {
+    let saved = vm.roots.handles.len();
+    vm.push_root(Value::from_object(re_ptr));
+    vm.push_root(Value::from_string(str_ptr));
+
+    let compiled = get_compiled(vm, re_ptr);
+    let global_or_sticky = (compiled.flags & (FLAG_G | FLAG_Y)) != 0;
+    let last_idx = if global_or_sticky {
+        let sv = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).last_index };
+        let v = vm.unpack_small_value(sv);
+        to_length(vm, v)
+    } else {
+        0
+    };
+
+    let s_live = vm.root_at(saved + 1).as_ptr().unwrap();
+    let res = exec_compiled_on_str(vm, &compiled, s_live, last_idx)?;
+    let re_live = vm.root_at(saved).as_ptr().unwrap();
+
+    match res {
+        Some(m) => {
+            if global_or_sticky {
+                set_regexp_last_index(vm, re_live, Value::from_f64(m.end as f64))
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+            }
+            vm.pop_roots(saved);
+            Ok(Some((compiled, m)))
+        }
+        None => {
+            if global_or_sticky {
+                set_regexp_last_index(vm, re_live, Value::from_f64(0.0))
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+            }
+            vm.pop_roots(saved);
+            Ok(None)
+        }
+    }
+}
+
+/// `RegExp.prototype.exec(str)`
+pub fn builtin_regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if !is_regexp(vm, this) {
+        return Err(vm.make_type_error("RegExp.prototype.exec called on non-RegExp"));
+    }
+    let saved = vm.push_root(this);
+    let s = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let str_ptr = if s.is_string() {
+        s.as_ptr().unwrap()
+    } else {
+        let rs = vm.format_value(s);
+        vm.alloc_str(&rs).map_err(|_| vm.make_range_error("Out of memory"))?
+    };
+    vm.push_root(Value::from_string(str_ptr));
+    let re_live = vm.root_at(saved).as_ptr().unwrap();
+    let str_live = vm.root_at(saved + 1).as_ptr().unwrap();
+    let result = match regexp_builtin_exec(vm, re_live, str_live)? {
+        Some((compiled, m)) => {
+            let s2 = vm.root_at(saved + 1).as_ptr().unwrap();
+            build_match_array(vm, &compiled, s2, &m)?
+        }
+        None => Value::NULL,
+    };
+    vm.pop_roots(saved);
+    Ok(result)
+}
+
+/// `RegExp.prototype.test(str)`
+pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if !is_regexp(vm, this) {
+        return Err(vm.make_type_error("RegExp.prototype.test called on non-RegExp"));
+    }
+    let saved = vm.push_root(this);
+    let s = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let str_ptr = if s.is_string() {
+        s.as_ptr().unwrap()
+    } else {
+        let rs = vm.format_value(s);
+        vm.alloc_str(&rs).map_err(|_| vm.make_range_error("Out of memory"))?
+    };
+    vm.push_root(Value::from_string(str_ptr));
+    let re_live = vm.root_at(saved).as_ptr().unwrap();
+    let str_live = vm.root_at(saved + 1).as_ptr().unwrap();
+    let hit = regexp_builtin_exec(vm, re_live, str_live)?.is_some();
+    vm.pop_roots(saved);
+    Ok(Value::from_bool(hit))
+}
+
+/// `RegExp.prototype.toString()`
+pub fn builtin_regexp_to_string(vm: &mut Vm, this: Value) -> Result<Value, Value> {
+    if !is_regexp(vm, this) {
+        return Err(vm.make_type_error("RegExp.prototype.toString called on non-RegExp"));
+    }
+    let ptr = this.as_ptr().unwrap();
+    let (src_ptr, flags) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(ptr) as *const RegExpCell);
+        (c.source, c.flags)
+    };
+    let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), src_ptr) };
+    let out = format!("/{}/{}", s, flags_to_string(flags));
+    let p = vm.alloc_str(&out).map_err(|_| vm.make_range_error("Out of memory"))?;
+    Ok(Value::from_string(p))
+}
+
+fn ensure_str_ptr(vm: &mut Vm, val: Value) -> Result<HeapPtr32, Value> {
+    if val.is_string() {
+        Ok(val.as_ptr().unwrap())
+    } else {
+        let s = vm.format_value(val);
+        vm.alloc_str(&s).map_err(|_| vm.make_range_error("Out of memory"))
+    }
+}
+
+fn advance_str_index(vm: &Vm, str_ptr: HeapPtr32, idx: usize, unicode: bool) -> usize {
+    let (raw, tb) = unsafe {
+        let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_ptr);
+        (r, tb)
+    };
+    let inp = if tb {
+        RegExpInput::Utf16(raw)
+    } else {
+        RegExpInput::Latin1(raw)
+    };
+    inp.advance_index(idx, unicode)
+}
+
+/// `String.prototype.match(regexp)`
+pub fn string_match_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value, Value> {
+    let saved = vm.roots.handles.len();
+    let str_ptr = ensure_str_ptr(vm, this)?;
+    vm.push_root(Value::from_string(str_ptr));
+    let re_val = if is_regexp(vm, arg) {
+        arg
+    } else {
+        let pat = if arg.is_undefined() {
+            String::new()
+        } else {
+            vm.format_value(arg)
+        };
+        alloc_regexp(vm, &pat, "")?
+    };
+    vm.push_root(re_val);
+
+    let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
+    let compiled = get_compiled(vm, re_ptr);
+    if (compiled.flags & FLAG_G) == 0 {
+        let s_live = vm.root_at(saved).as_ptr().unwrap();
+        let res = match regexp_builtin_exec(vm, re_ptr, s_live)? {
+            Some((c, m)) => {
+                let s2 = vm.root_at(saved).as_ptr().unwrap();
+                build_match_array(vm, &c, s2, &m)?
+            }
+            None => Value::NULL,
+        };
+        vm.pop_roots(saved);
+        return Ok(res);
+    }
+
+    // Global match: collect all match substrings into an Array (or null if 0 matches).
+    set_regexp_last_index(vm, re_ptr, Value::from_f64(0.0))
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let unicode = (compiled.flags & FLAG_U) != 0;
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    let str_len = unsafe { string_parts(vm.heap.cage_base(), vm.root_at(saved).as_ptr().unwrap()).2 as usize };
+    while pos <= str_len {
+        let s_live = vm.root_at(saved).as_ptr().unwrap();
+        let Some(m) = exec_compiled_on_str(vm, &compiled, s_live, pos)? else {
+            break;
+        };
+        matches.push((m.start, m.end));
+        if m.start == m.end {
+            pos = advance_str_index(vm, s_live, m.end, unicode);
+        } else {
+            pos = m.end;
+        }
+    }
+    if matches.is_empty() {
+        vm.pop_roots(saved);
+        return Ok(Value::NULL);
+    }
+    let arr = alloc_array(vm, matches.len(), ElementsKind::PackedValues)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let arr_root = vm.push_root(Value::from_object(arr));
+    for (s, e) in matches {
+        let s_live = vm.root_at(saved).as_ptr().unwrap();
+        let sub = slice_heap_string(vm, s_live, s, e)?;
+        array_push(vm, vm.root_at(arr_root).as_ptr().unwrap(), sub)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
+    let out = vm.root_at(arr_root);
+    vm.pop_roots(saved);
+    Ok(out)
+}
+
+/// `String.prototype.matchAll(regexp)` — returns an Array (iterable!) of match objects.
+pub fn string_match_all_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value, Value> {
+    let saved = vm.roots.handles.len();
+    let str_ptr = ensure_str_ptr(vm, this)?;
+    vm.push_root(Value::from_string(str_ptr));
+    let re_val = if is_regexp(vm, arg) {
+        let flags = unsafe { (*(vm.heap.ptr_to_raw(arg.as_ptr().unwrap()) as *const RegExpCell)).flags };
+        if (flags & FLAG_G) == 0 {
+            vm.pop_roots(saved);
+            return Err(vm.make_type_error("String.prototype.matchAll called with a non-global RegExp"));
+        }
+        arg
+    } else {
+        let pat = if arg.is_undefined() {
+            String::new()
+        } else {
+            vm.format_value(arg)
+        };
+        alloc_regexp(vm, &pat, "g")?
+    };
+    vm.push_root(re_val);
+
+    let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
+    let compiled = get_compiled(vm, re_ptr);
+    let unicode = (compiled.flags & FLAG_U) != 0;
+    let start_sv = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).last_index };
+    let mut pos = to_length(vm, vm.unpack_small_value(start_sv));
+    let str_len = unsafe { string_parts(vm.heap.cage_base(), vm.root_at(saved).as_ptr().unwrap()).2 as usize };
+
+    let out_arr = alloc_array(vm, 4, ElementsKind::PackedValues)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let out_root = vm.push_root(Value::from_object(out_arr));
+
+    while pos <= str_len {
+        let s_live = vm.root_at(saved).as_ptr().unwrap();
+        let Some(m) = exec_compiled_on_str(vm, &compiled, s_live, pos)? else {
+            break;
+        };
+        let s_live2 = vm.root_at(saved).as_ptr().unwrap();
+        let marr = build_match_array(vm, &compiled, s_live2, &m)?;
+        array_push(vm, vm.root_at(out_root).as_ptr().unwrap(), marr)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        if m.start == m.end {
+            pos = advance_str_index(vm, vm.root_at(saved).as_ptr().unwrap(), m.end, unicode);
+        } else {
+            pos = m.end;
+        }
+    }
+    let out = vm.root_at(out_root);
+    vm.pop_roots(saved);
+    Ok(out)
+}
+
+/// `String.prototype.search(regexp)`
+pub fn string_search_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value, Value> {
+    let saved = vm.roots.handles.len();
+    let str_ptr = ensure_str_ptr(vm, this)?;
+    vm.push_root(Value::from_string(str_ptr));
+    let re_val = if is_regexp(vm, arg) {
+        arg
+    } else {
+        let pat = if arg.is_undefined() {
+            String::new()
+        } else {
+            vm.format_value(arg)
+        };
+        alloc_regexp(vm, &pat, "")?
+    };
+    vm.push_root(re_val);
+
+    let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
+    let compiled = get_compiled(vm, re_ptr);
+    let s_live = vm.root_at(saved).as_ptr().unwrap();
+    let idx = match exec_compiled_on_str(vm, &compiled, s_live, 0)? {
+        Some(m) => m.start as f64,
+        None => -1.0,
+    };
+    vm.pop_roots(saved);
+    Ok(Value::from_f64(idx))
+}
+
+fn expand_replacement(
+    template: &str,
+    full_str: &str,
+    compiled: &CompiledRegExp,
+    m: &RegExpMatch,
+    unit_to_byte: &[usize],
+) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' || i + 1 >= bytes.len() {
+            let ch = template[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        match bytes[i + 1] {
+            b'$' => {
+                out.push('$');
+                i += 2;
+            }
+            b'&' => {
+                out.push_str(&full_str[unit_to_byte[m.start]..unit_to_byte[m.end]]);
+                i += 2;
+            }
+            b'`' => {
+                out.push_str(&full_str[..unit_to_byte[m.start]]);
+                i += 2;
+            }
+            b'\'' => {
+                out.push_str(&full_str[unit_to_byte[m.end]..]);
+                i += 2;
+            }
+            b'<' => {
+                if let Some(rel) = template[i + 2..].find('>') {
+                    let gname = &template[i + 2..i + 2 + rel];
+                    if let Some(&(_, gidx)) = compiled.named_groups.iter().find(|(n, _)| n == gname)
+                        && let Some((s, e)) = m.captures.get(gidx).copied().flatten()
+                    {
+                        out.push_str(&full_str[unit_to_byte[s]..unit_to_byte[e]]);
+                    }
+                    i += 2 + rel + 1;
+                } else {
+                    out.push('$');
+                    i += 1;
+                }
+            }
+            b'0'..=b'9' => {
+                let d1 = (bytes[i + 1] - b'0') as usize;
+                let (idx, adv) = if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                    let d2 = d1 * 10 + (bytes[i + 2] - b'0') as usize;
+                    if d2 >= 1 && d2 < m.captures.len() {
+                        (d2, 3)
+                    } else if d1 >= 1 && d1 < m.captures.len() {
+                        (d1, 2)
+                    } else {
+                        (0, 2)
+                    }
+                } else if d1 >= 1 && d1 < m.captures.len() {
+                    (d1, 2)
+                } else {
+                    (0, 2)
+                };
+                if idx > 0 {
+                    if let Some((s, e)) = m.captures[idx] {
+                        out.push_str(&full_str[unit_to_byte[s]..unit_to_byte[e]]);
+                    }
+                } else {
+                    out.push_str(&template[i..i + adv]);
+                }
+                i += adv;
+            }
+            _ => {
+                out.push('$');
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn build_unit_to_byte(s: &str) -> Vec<usize> {
+    let mut map = Vec::with_capacity(s.len() + 1);
+    for (byte_idx, ch) in s.char_indices() {
+        for _ in 0..ch.len_utf16() {
+            map.push(byte_idx);
+        }
+    }
+    map.push(s.len());
+    map
+}
+
+fn is_callable(vm: &Vm, v: Value) -> bool {
+    if let Some(p) = v.as_ptr()
+        && v.is_object()
+    {
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
+        return matches!(hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn));
+    }
+    false
+}
+
+/// `String.prototype.replace(regexp, replacer)` (also used by `replaceAll`).
+pub fn string_replace_regexp(
+    vm: &mut Vm,
+    this: Value,
+    re_val: Value,
+    replacer: Value,
+    require_global: bool,
+) -> Result<Value, Value> {
+    let saved = vm.roots.handles.len();
+    let str_ptr = ensure_str_ptr(vm, this)?;
+    vm.push_root(Value::from_string(str_ptr));
+    vm.push_root(re_val);
+    vm.push_root(replacer);
+
+    let re_ptr = re_val.as_ptr().unwrap();
+    let compiled = get_compiled(vm, re_ptr);
+    let global = (compiled.flags & FLAG_G) != 0;
+    if require_global && !global {
+        vm.pop_roots(saved);
+        return Err(vm.make_type_error("String.prototype.replaceAll called with a non-global RegExp"));
+    }
+    let unicode = (compiled.flags & FLAG_U) != 0;
+    let str_len = unsafe { string_parts(vm.heap.cage_base(), str_ptr).2 as usize };
+
+    let mut matches: Vec<RegExpMatch> = Vec::new();
+    let mut pos = 0usize;
+    while pos <= str_len {
+        let s_live = vm.root_at(saved).as_ptr().unwrap();
+        let Some(m) = exec_compiled_on_str(vm, &compiled, s_live, pos)? else {
+            break;
+        };
+        let end = m.end;
+        let empty = m.start == m.end;
+        matches.push(m);
+        if !global {
+            break;
+        }
+        if empty {
+            pos = advance_str_index(vm, s_live, end, unicode);
+        } else {
+            pos = end;
+        }
+    }
+    if global {
+        let re_live = vm.root_at(saved + 1).as_ptr().unwrap();
+        set_regexp_last_index(vm, re_live, Value::from_f64(0.0))
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
+    if matches.is_empty() {
+        let orig = vm.root_at(saved);
+        vm.pop_roots(saved);
+        return Ok(orig);
+    }
+
+    let full_str = unsafe { heap_string_to_rust(vm.heap.cage_base(), vm.root_at(saved).as_ptr().unwrap()) };
+    let u2b = build_unit_to_byte(&full_str);
+    let repl_is_fn = is_callable(vm, vm.root_at(saved + 2));
+    let repl_str = if repl_is_fn {
+        String::new()
+    } else {
+        vm.format_value(vm.root_at(saved + 2))
+    };
+
+    let mut out = String::with_capacity(full_str.len() + 32);
+    let mut last_end = 0usize;
+    for m in &matches {
+        out.push_str(&full_str[u2b[last_end]..u2b[m.start]]);
+        if repl_is_fn {
+            let mut call_args = Vec::with_capacity(m.captures.len() + 2);
+            for cap in &m.captures {
+                let s_live = vm.root_at(saved).as_ptr().unwrap();
+                let v = match cap {
+                    Some((s, e)) => slice_heap_string(vm, s_live, *s, *e)?,
+                    None => Value::UNDEFINED,
+                };
+                call_args.push(v);
+            }
+            call_args.push(Value::from_f64(m.start as f64));
+            call_args.push(vm.root_at(saved));
+            let cb = vm.root_at(saved + 2);
+            let res = vm.call_value(cb, Value::UNDEFINED, &call_args)?;
+            out.push_str(&vm.format_value(res));
+        } else {
+            out.push_str(&expand_replacement(&repl_str, &full_str, &compiled, m, &u2b));
+        }
+        last_end = m.end;
+    }
+    out.push_str(&full_str[u2b[last_end]..]);
+    let p = vm.alloc_str(&out).map_err(|_| vm.make_range_error("Out of memory"))?;
+    vm.pop_roots(saved);
+    Ok(Value::from_string(p))
+}
+
+/// `String.prototype.split(regexp, limit)`
+pub fn string_split_regexp(
+    vm: &mut Vm,
+    this: Value,
+    re_val: Value,
+    limit_val: Value,
+) -> Result<Value, Value> {
+    let saved = vm.roots.handles.len();
+    let str_ptr = ensure_str_ptr(vm, this)?;
+    vm.push_root(Value::from_string(str_ptr));
+    vm.push_root(re_val);
+
+    let limit = if limit_val.is_undefined() {
+        u32::MAX as usize
+    } else {
+        (value_to_number(vm, limit_val) as i64).max(0) as usize
+    };
+    let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let arr_root = vm.push_root(Value::from_object(arr));
+    if limit == 0 {
+        let out = vm.root_at(arr_root);
+        vm.pop_roots(saved);
+        return Ok(out);
+    }
+
+    let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
+    let compiled = get_compiled(vm, re_ptr);
+    let unicode = (compiled.flags & FLAG_U) != 0;
+    let str_len = unsafe { string_parts(vm.heap.cage_base(), vm.root_at(saved).as_ptr().unwrap()).2 as usize };
+
+    let mut count = 0usize;
+    let mut last_end = 0usize;
+    let mut pos = 0usize;
+    while pos <= str_len && count < limit {
+        let s_live = vm.root_at(saved).as_ptr().unwrap();
+        let Some(m) = exec_compiled_on_str(vm, &compiled, s_live, pos)? else {
+            break;
+        };
+        if m.end == last_end && m.start == m.end {
+            pos = advance_str_index(vm, s_live, pos, unicode);
+            continue;
+        }
+        let part = slice_heap_string(vm, vm.root_at(saved).as_ptr().unwrap(), last_end, m.start)?;
+        array_push(vm, vm.root_at(arr_root).as_ptr().unwrap(), part)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        count += 1;
+        if count >= limit {
+            break;
+        }
+        for cap in m.captures.iter().skip(1) {
+            let v = match cap {
+                Some((cs, ce)) => slice_heap_string(vm, vm.root_at(saved).as_ptr().unwrap(), *cs, *ce)?,
+                None => Value::UNDEFINED,
+            };
+            array_push(vm, vm.root_at(arr_root).as_ptr().unwrap(), v)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            count += 1;
+            if count >= limit {
+                break;
+            }
+        }
+        last_end = m.end;
+        pos = if m.start == m.end {
+            advance_str_index(vm, vm.root_at(saved).as_ptr().unwrap(), m.end, unicode)
+        } else {
+            m.end
+        };
+    }
+    if count < limit {
+        let tail = slice_heap_string(vm, vm.root_at(saved).as_ptr().unwrap(), last_end, str_len)?;
+        array_push(vm, vm.root_at(arr_root).as_ptr().unwrap(), tail)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
+    let out = vm.root_at(arr_root);
+    vm.pop_roots(saved);
+    Ok(out)
+}
