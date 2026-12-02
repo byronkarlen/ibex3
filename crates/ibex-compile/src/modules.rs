@@ -114,6 +114,13 @@ impl Graph {
     }
 
     fn link(&self) -> Result<String> {
+        let meta = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(id, file)| analyze_module(file, id))
+            .collect::<Result<Vec<_>>>()?;
+        validate_graph(&self.files, &meta)?;
         let all = self
             .files
             .iter()
@@ -125,10 +132,266 @@ impl Graph {
             output.push_str(&format!("const {p}{id}={{}};\n"));
         }
         for (id, file) in self.files.iter().enumerate() {
-            output.push_str(&link_file(file, id, &p)?);
+            let star_bindings = resolved_star_exports(&meta, id);
+            output.push_str(&link_file(file, id, &p, &star_bindings)?);
         }
         Ok(output)
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ExportEntry {
+    Local(usize, String),
+    Namespace(usize),
+    Indirect(usize, String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ResolvedBinding {
+    Local(usize, String),
+    Namespace(usize),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Resolution {
+    Resolved(ResolvedBinding),
+    Ambiguous,
+    NotFound,
+}
+
+#[derive(Default)]
+struct ModuleMeta {
+    exports: HashMap<String, ExportEntry>,
+    star_exports: Vec<usize>,
+    imports_to_check: Vec<(usize, String)>,
+    indirects_to_check: Vec<(usize, String)>,
+}
+
+fn analyze_module(file: &File, id: usize) -> Result<ModuleMeta> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &file.source, SourceType::mjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err(io_error(&file.path, format!("{:?}", parsed.diagnostics)));
+    }
+    let built = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .with_check_syntax_error(true)
+        .build(&parsed.program);
+    if !built.diagnostics.is_empty() {
+        return Err(io_error(&file.path, format!("{:?}", built.diagnostics)));
+    }
+    let semantic = built.semantic;
+    let mut meta = ModuleMeta::default();
+    let mut local_imports = HashMap::<SymbolId, ExportEntry>::new();
+    let mut root_symbols = HashMap::<String, SymbolId>::new();
+    for symbol in semantic.scoping().symbol_ids() {
+        if semantic.scoping().symbol_scope_id(symbol) == semantic.scoping().root_scope_id() {
+            root_symbols.insert(
+                semantic.scoping().symbol_name(symbol).to_string(),
+                symbol,
+            );
+        }
+    }
+    let insert_export = |meta: &mut ModuleMeta, name: String, entry: ExportEntry| -> Result<()> {
+        if meta.exports.insert(name.clone(), entry).is_some() {
+            return Err(io_error(
+                &file.path,
+                format!("SyntaxError: duplicate export {name:?}"),
+            ));
+        }
+        Ok(())
+    };
+    for statement in &parsed.program.body {
+        if let Statement::ImportDeclaration(d) = statement {
+            let dep = file.dependencies[&d.source.value.display().to_string()];
+            for specifier in d.specifiers.iter().flatten() {
+                match specifier {
+                    ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                        let imported = export_name(&s.imported);
+                        meta.imports_to_check.push((dep, imported.clone()));
+                        local_imports.insert(
+                            s.local.symbol_id.get().unwrap(),
+                            ExportEntry::Indirect(dep, imported),
+                        );
+                    }
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                        meta.imports_to_check.push((dep, "default".into()));
+                        local_imports.insert(
+                            s.local.symbol_id.get().unwrap(),
+                            ExportEntry::Indirect(dep, "default".into()),
+                        );
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                        local_imports.insert(
+                            s.local.symbol_id.get().unwrap(),
+                            ExportEntry::Namespace(dep),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for statement in &parsed.program.body {
+        match statement {
+            Statement::ExportDeclaration(d) => {
+                let span = d.declaration.span();
+                for symbol in semantic.scoping().symbol_ids() {
+                    let s = semantic.scoping().symbol_span(symbol);
+                    if semantic.scoping().symbol_scope_id(symbol)
+                        == semantic.scoping().root_scope_id()
+                        && s.start >= span.start
+                        && s.end <= span.end
+                    {
+                        let name = semantic.scoping().symbol_name(symbol).to_string();
+                        insert_export(&mut meta, name.clone(), ExportEntry::Local(id, name))?;
+                    }
+                }
+            }
+            Statement::ExportNamedDeclaration(d) => {
+                for s in &d.specifiers {
+                    let local = export_name(&s.local);
+                    let exported = export_name(&s.exported);
+                    let Some(&symbol) = root_symbols.get(&local) else {
+                        return Err(io_error(
+                            &file.path,
+                            format!("SyntaxError: export {local:?} is not defined"),
+                        ));
+                    };
+                    let entry = local_imports
+                        .get(&symbol)
+                        .cloned()
+                        .unwrap_or(ExportEntry::Local(id, local));
+                    insert_export(&mut meta, exported, entry)?;
+                }
+            }
+            Statement::ExportDefaultDeclaration(_) => {
+                insert_export(
+                    &mut meta,
+                    "default".into(),
+                    ExportEntry::Local(id, "default".into()),
+                )?;
+            }
+            Statement::ExportFromDeclaration(d) => {
+                let dep = file.dependencies[&d.source.value.display().to_string()];
+                for s in &d.specifiers {
+                    let local = export_name(&s.local);
+                    let exported = export_name(&s.exported);
+                    meta.indirects_to_check.push((dep, local.clone()));
+                    insert_export(&mut meta, exported, ExportEntry::Indirect(dep, local))?;
+                }
+            }
+            Statement::ExportAllDeclaration(d) => {
+                let dep = file.dependencies[&d.source.value.display().to_string()];
+                if let Some(name) = &d.exported {
+                    insert_export(&mut meta, export_name(name), ExportEntry::Namespace(dep))?;
+                } else {
+                    meta.star_exports.push(dep);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(meta)
+}
+
+fn resolve_export(modules: &[ModuleMeta], id: usize, name: &str) -> Resolution {
+    if let Some(entry) = modules[id].exports.get(name) {
+        return match entry {
+            ExportEntry::Local(m, local) => {
+                Resolution::Resolved(ResolvedBinding::Local(*m, local.clone()))
+            }
+            ExportEntry::Namespace(m) => Resolution::Resolved(ResolvedBinding::Namespace(*m)),
+            ExportEntry::Indirect(dep, remote) => resolve_export(modules, *dep, remote),
+        };
+    }
+    if name == "default" {
+        return Resolution::NotFound;
+    }
+    let mut star: Option<ResolvedBinding> = None;
+    for &dep in &modules[id].star_exports {
+        match resolve_export(modules, dep, name) {
+            Resolution::NotFound => {}
+            Resolution::Ambiguous => return Resolution::Ambiguous,
+            Resolution::Resolved(binding) => {
+                if let Some(existing) = &star {
+                    if *existing != binding {
+                        return Resolution::Ambiguous;
+                    }
+                } else {
+                    star = Some(binding);
+                }
+            }
+        }
+    }
+    star.map_or(Resolution::NotFound, Resolution::Resolved)
+}
+
+fn exported_names(modules: &[ModuleMeta], id: usize) -> Vec<String> {
+    let mut names = HashSet::new();
+    for key in modules[id].exports.keys() {
+        names.insert(key.clone());
+    }
+    for &dep in &modules[id].star_exports {
+        for key in exported_names(modules, dep) {
+            if key != "default" {
+                names.insert(key);
+            }
+        }
+    }
+    let mut list = names.into_iter().collect::<Vec<_>>();
+    list.sort();
+    list
+}
+
+fn resolved_star_exports(modules: &[ModuleMeta], id: usize) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for name in exported_names(modules, id) {
+        if modules[id].exports.contains_key(&name) {
+            continue;
+        }
+        if let Resolution::Resolved(_) = resolve_export(modules, id, &name)
+            && let Some(&dep) = modules[id]
+                .star_exports
+                .iter()
+                .find(|&&dep| matches!(resolve_export(modules, dep, &name), Resolution::Resolved(_)))
+        {
+            out.push((name, dep));
+        }
+    }
+    out
+}
+
+fn validate_graph(files: &[File], modules: &[ModuleMeta]) -> Result<()> {
+    for (id, meta) in modules.iter().enumerate() {
+        for (dep, imported) in meta
+            .imports_to_check
+            .iter()
+            .chain(meta.indirects_to_check.iter())
+        {
+            match resolve_export(modules, *dep, imported) {
+                Resolution::Resolved(_) => {}
+                Resolution::NotFound => {
+                    return Err(io_error(
+                        &files[id].path,
+                        format!(
+                            "SyntaxError: module {:?} does not provide an export named {imported:?}",
+                            files[*dep].path.file_name().unwrap_or_default()
+                        ),
+                    ));
+                }
+                Resolution::Ambiguous => {
+                    return Err(io_error(
+                        &files[id].path,
+                        format!(
+                            "SyntaxError: module {:?} has ambiguous star export {imported:?}",
+                            files[*dep].path.file_name().unwrap_or_default()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve(path: &Path) -> Option<PathBuf> {
@@ -158,7 +421,12 @@ fn export_name(name: &ModuleExportName<'_>) -> String {
     }
 }
 
-fn link_file(file: &File, id: usize, p: &str) -> Result<String> {
+fn link_file(
+    file: &File,
+    id: usize,
+    p: &str,
+    star_bindings: &[(String, usize)],
+) -> Result<String> {
     let source = &file.source;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
@@ -173,7 +441,6 @@ fn link_file(file: &File, id: usize, p: &str) -> Result<String> {
     let mut imports = HashMap::<SymbolId, String>::new();
     let mut edits = Vec::new();
     let mut exports = Vec::<(String, String)>::new();
-    let mut stars = String::new();
     let statements = parsed
         .program
         .body
@@ -278,8 +545,6 @@ fn link_file(file: &File, id: usize, p: &str) -> Result<String> {
                 let dep = file.dependencies[&d.source.value.display().to_string()];
                 if let Some(name) = &d.exported {
                     exports.push((export_name(name), format!("{p}{dep}")));
-                } else {
-                    stars.push_str(&format!("Object.keys({p}{dep}).forEach(function(key){{if(key!==\"default\"&&!Object.hasOwn({p}{id},key))Object.defineProperty({p}{id},key,{{enumerable:true,get:function(){{return {p}{dep}[key];}}}});}});"));
                 }
                 edits.push((d.span, String::new()));
             }
@@ -308,6 +573,15 @@ fn link_file(file: &File, id: usize, p: &str) -> Result<String> {
         };
         edits.push((reference.span, value));
     }
+    let stars = star_bindings
+        .iter()
+        .map(|(key, dep)| {
+            let quoted = syntax::quote(key);
+            format!(
+                "Object.defineProperty({p}{id},{quoted},{{enumerable:true,get:function(){{return {p}{dep}[{quoted}];}}}});"
+            )
+        })
+        .collect::<String>();
     let descriptors=exports.into_iter().map(|(key,value)|format!("Object.defineProperty({p}{id},{},{{enumerable:true,get:function(){{return {value};}}}});",syntax::quote(&key))).collect::<String>();
     Ok(format!(
         "(function(){{{descriptors}{stars}\n{}\n}})();\n",

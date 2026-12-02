@@ -3,6 +3,7 @@
 //! @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — Oxc frontend and AOT compiler
 
 mod aggregate;
+mod arguments_lower;
 mod async_fn;
 mod class_lower;
 mod expr;
@@ -159,11 +160,14 @@ fn lower_syntax(source: &str, ty: SourceType, filename: &str) -> Result<String> 
     let source = syntax::methods(&source, ty)?;
     let source = iter_lower::lower(&source, ty)?;
     let source = async_fn::lower(&source, ty)?;
-    generator::lower(&source, ty)
+    let source = generator::lower(&source, ty)?;
+    arguments_lower::lower(&source, ty)
 }
 
 #[cfg(test)]
 mod es2024_tests;
+#[cfg(test)]
+mod hardening_tests;
 #[cfg(test)]
 mod optimization_tests;
 #[cfg(test)]

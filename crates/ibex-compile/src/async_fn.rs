@@ -55,13 +55,51 @@ pub(crate) fn lower(source: &str, ty: SourceType) -> Result<String> {
                 ));
             }
             let mut edits = Vec::new();
+            let mut uses_arguments = false;
+            let arg_name = format!("{p}args_{}", span.start);
+            let scoping = built.semantic.scoping();
+            let outer_non_arrow = if let Some(f) = function {
+                f.scope_id.get()
+            } else {
+                let arrow_scope = arrow.unwrap().scope_id.get().unwrap();
+                scoping
+                    .scope_ancestors(arrow_scope)
+                    .find(|&s| scoping.scope_flags(s).is_function() && !scoping.scope_flags(s).is_arrow())
+            };
             for node in nodes.iter().collect::<Vec<_>>().into_iter().rev() {
-                if let AstKind::AwaitExpression(a) = node.kind()
-                    && a.span.start >= span.start
-                    && a.span.end <= span.end
-                {
-                    let argument = syntax::edit(&source, a.argument.span(), &edits);
-                    edits.push((a.span, format!("(yield ({argument}))")));
+                match node.kind() {
+                    AstKind::AwaitExpression(a)
+                        if a.span.start >= span.start && a.span.end <= span.end =>
+                    {
+                        let argument = syntax::edit(&source, a.argument.span(), &edits);
+                        edits.push((a.span, format!("(yield ({argument}))")));
+                    }
+                    AstKind::IdentifierReference(id)
+                        if id.name == "arguments"
+                            && id.span.start >= span.start
+                            && id.span.end <= span.end
+                            && id
+                                .reference_id
+                                .get()
+                                .and_then(|r| scoping.get_reference(r).symbol_id())
+                                .is_none()
+                            && scoping.scope_ancestors(node.scope_id()).find(|&s| {
+                                scoping.scope_flags(s).is_function()
+                                    && !scoping.scope_flags(s).is_arrow()
+                            }) == outer_non_arrow =>
+                    {
+                        uses_arguments = true;
+                        let replacement = if matches!(
+                            nodes.parent_kind(node.id()),
+                            AstKind::ObjectProperty(prop) if prop.shorthand
+                        ) {
+                            format!("arguments:{arg_name}")
+                        } else {
+                            arg_name.clone()
+                        };
+                        edits.push((id.span, replacement));
+                    }
+                    _ => {}
                 }
             }
             let (mut params, mut body) = if let Some(f) = function {
@@ -100,7 +138,7 @@ pub(crate) fn lower(source: &str, ty: SourceType) -> Result<String> {
                     let value = if let Some(default) = &param.initializer {
                         format!(
                             "{name}===void 0?({}):{name}",
-                            syntax::text(&source, default.span())
+                            syntax::edit(&source, default.span(), &edits)
                         )
                     } else {
                         name.clone()
@@ -126,9 +164,14 @@ pub(crate) fn lower(source: &str, ty: SourceType) -> Result<String> {
             } else {
                 format!("{params}=>")
             };
+            let args_bind = if uses_arguments {
+                format!("const {arg_name}=arguments;")
+            } else {
+                String::new()
+            };
             replacements.push((
                 span,
-                format!("{outer}{{return {p}run((function*(){body}).call(this));}}"),
+                format!("{outer}{{{args_bind}return {p}run((function*(){body}).call(this));}}"),
             ));
         }
         source = syntax::replace(&source, &replacements);

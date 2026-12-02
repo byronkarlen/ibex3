@@ -43,21 +43,21 @@ pub(crate) fn lower(source: &str, ty: SourceType) -> Result<String> {
         let binding = match &f.left {
             ForStatementLeft::VariableDeclaration(d) => {
                 format!(
-                    "{} {} = {p}result.value;",
+                    "{} {} = {p}value;",
                     d.kind.as_str(),
-                    syntax::text(source, d.declarations[0].id.span())
+                    syntax::edit(source, d.declarations[0].id.span(), &edits)
                 )
             }
             target => format!(
-                "({} = {p}result.value);",
-                syntax::text(source, target.span())
+                "({} = {p}value);",
+                syntax::edit(source, target.span(), &edits)
             ),
         };
         let body = syntax::edit(source, f.body.span(), &edits);
         let iterable = syntax::edit(source, f.right.span(), &edits);
-        // Mark the iterator done while executing next()/done, since failures there
-        // do not close it. A body/binding failure must close it, preserving the
-        // original exception even if return() or its getter throws.
+        // Mark the iterator done while executing next()/done/value, since failures
+        // there do not close it. A body/binding failure must close it, preserving
+        // the original exception even if return() or its getter throws.
         let replacement = format!(
             r#"{{
             const {p}iterator = ({iterable})[Symbol.iterator]();
@@ -70,6 +70,7 @@ pub(crate) fn lower(source: &str, ty: SourceType) -> Result<String> {
                     if ({p}result === null || (typeof {p}result !== "object" && typeof {p}result !== "function"))
                         throw new TypeError("Iterator result is not an object");
                     if ({p}result.done) break;
+                    const {p}value = {p}result.value;
                     {p}done = false;
                     {binding}
                     {body}

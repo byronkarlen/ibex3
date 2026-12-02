@@ -25,7 +25,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         match pattern {
             BindingPattern::BindingIdentifier(id) => {
-                self.store_binding(id.symbol_id.get(), id.name.as_str(), value)?
+                self.init_binding(id.symbol_id.get(), id.name.as_str(), value)?
             }
             BindingPattern::AssignmentPattern(p) => {
                 let temp = self.alloc()?;
@@ -34,19 +34,40 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.bind_pattern(&p.left, temp)?;
             }
             BindingPattern::ArrayPattern(p) => {
-                for (index, binding) in p.elements.iter().enumerate() {
-                    if let Some(binding) = binding {
-                        let key = self.alloc()?;
-                        self.number(key, index as f64)?;
-                        let item = self.alloc()?;
-                        self.emit(Opcode::GetByVal, &[item, value, key]);
-                        self.bind_pattern(binding, item)?;
-                        self.release(mark);
+                let (iterator, next, done) = self.open_iterator(value)?;
+                if p.elements.is_empty() && p.rest.is_none() {
+                    self.iterator_close(iterator, done, false)?;
+                } else {
+                    let exc = self.alloc()?;
+                    let try_start = self.ir.label();
+                    let try_end = self.ir.label();
+                    let catch_label = self.ir.label();
+                    let end = self.ir.label();
+                    let body_mark = self.mark();
+                    self.ir.bind(try_start);
+                    for binding in &p.elements {
+                        if let Some(binding) = binding {
+                            let item = self.alloc()?;
+                            self.iterator_step(iterator, next, done, Some(item))?;
+                            self.bind_pattern(binding, item)?;
+                        } else {
+                            self.iterator_step(iterator, next, done, None)?;
+                        }
+                        self.release(body_mark);
                     }
-                }
-                if let Some(rest) = &p.rest {
-                    let array = self.array_rest(value, p.elements.len())?;
-                    self.bind_pattern(&rest.argument, array)?;
+                    if let Some(rest) = &p.rest {
+                        let array = self.iterator_rest(iterator, next, done)?;
+                        self.bind_pattern(&rest.argument, array)?;
+                        self.release(body_mark);
+                    }
+                    self.ir.bind(try_end);
+                    self.iterator_close(iterator, done, false)?;
+                    self.ir.jump(end);
+                    self.ir.bind(catch_label);
+                    self.ir.handler(try_start, try_end, catch_label, exc);
+                    self.iterator_close(iterator, done, true)?;
+                    self.emit(Opcode::Throw, &[exc]);
+                    self.ir.bind(end);
                 }
             }
             BindingPattern::ObjectPattern(p) => {
@@ -55,7 +76,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     let key = self.rest_key(&property.key, p.rest.is_some())?;
                     let property_mark = self.mark();
                     let item = self.alloc()?;
-                    self.get_key(item, value, &key);
+                    self.get_key(item, value, &key)?;
                     self.bind_pattern(&property.value, item)?;
                     self.release(property_mark);
                     excluded.push(key);
@@ -70,33 +91,179 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    fn array_rest(&mut self, value: u8, start: usize) -> Result<u8> {
-        let result = self.alloc()?;
+    fn require_object(&mut self, value: u8, message: &str) -> Result<()> {
+        let mark = self.mark();
+        let valid = self.ir.label();
+        let invalid = self.ir.label();
+        let temp = self.alloc()?;
+        let tag = self.alloc()?;
+        self.emit(Opcode::LoadNull, &[temp]);
+        self.ir.branch(Opcode::JStrictEq, &[value, temp], invalid);
+        self.emit(Opcode::TypeOf, &[tag, value]);
+        self.string(temp, "object");
+        self.ir.branch(Opcode::JStrictEq, &[tag, temp], valid);
+        self.string(temp, "function");
+        self.ir.branch(Opcode::JStrictEq, &[tag, temp], valid);
+        self.ir.bind(invalid);
+        self.throw_error("TypeError", message)?;
+        self.ir.bind(valid);
+        self.release(mark);
+        Ok(())
+    }
+
+    fn open_iterator(&mut self, value: u8) -> Result<(u8, u8, u8)> {
+        let iterator = self.alloc()?;
+        let next = self.alloc()?;
+        let done = self.alloc()?;
+        let mark = self.mark();
+        let symbol = self.alloc()?;
+        self.get_global(symbol, "Symbol")?;
+        let key = self.alloc()?;
+        self.get_id(key, symbol, "iterator")?;
         let method = self.alloc()?;
-        self.get_id(method, value, "slice")?;
-        let start_reg = self.alloc()?;
-        self.number(start_reg, start as f64)?;
-        self.call_registers(result, method, Some(value), &[start_reg])?;
-        Ok(result)
+        self.emit(Opcode::GetByVal, &[method, value, key]);
+        self.call_registers(iterator, method, Some(value), &[])?;
+        self.require_object(
+            iterator,
+            "Result of the Symbol.iterator method is not an object",
+        )?;
+        self.get_id(next, iterator, "next")?;
+        self.emit(Opcode::LoadFalse, &[done]);
+        self.release(mark);
+        Ok((iterator, next, done))
+    }
+
+    fn iterator_step(
+        &mut self,
+        iterator: u8,
+        next: u8,
+        done: u8,
+        value_dst: Option<u8>,
+    ) -> Result<()> {
+        if let Some(dst) = value_dst {
+            self.emit(Opcode::LoadUndef, &[dst]);
+        }
+        let after = self.ir.label();
+        self.ir.branch(Opcode::JTrue, &[done], after);
+        let mark = self.mark();
+        self.emit(Opcode::LoadTrue, &[done]);
+        let result = self.alloc()?;
+        self.call_registers(result, next, Some(iterator), &[])?;
+        self.require_object(result, "Iterator result is not an object")?;
+        let is_done = self.alloc()?;
+        self.get_id(is_done, result, "done")?;
+        self.ir.branch(Opcode::JTrue, &[is_done], after);
+        if let Some(dst) = value_dst {
+            self.get_id(dst, result, "value")?;
+        }
+        self.emit(Opcode::LoadFalse, &[done]);
+        self.release(mark);
+        self.ir.bind(after);
+        Ok(())
+    }
+
+    fn iterator_rest(&mut self, iterator: u8, next: u8, done: u8) -> Result<u8> {
+        let array = self.alloc()?;
+        self.emit_u16(Opcode::NewArray, array, 0);
+        let top = self.ir.label();
+        let end = self.ir.label();
+        let mark = self.mark();
+        let result = self.alloc()?;
+        let temp = self.alloc()?;
+        self.ir.bind(top);
+        self.ir.branch(Opcode::JTrue, &[done], end);
+        self.emit(Opcode::LoadTrue, &[done]);
+        self.call_registers(result, next, Some(iterator), &[])?;
+        self.require_object(result, "Iterator result is not an object")?;
+        self.get_id(temp, result, "done")?;
+        self.ir.branch(Opcode::JTrue, &[temp], end);
+        self.get_id(temp, result, "value")?;
+        self.emit(Opcode::LoadFalse, &[done]);
+        self.emit(Opcode::ArrayPush, &[array, temp]);
+        self.ir.jump(top);
+        self.ir.bind(end);
+        self.release(mark);
+        Ok(array)
+    }
+
+    fn iterator_close(&mut self, iterator: u8, done: u8, suppress_errors: bool) -> Result<()> {
+        let skip = self.ir.label();
+        self.ir.branch(Opcode::JTrue, &[done], skip);
+        let mark = self.mark();
+        let close_start = self.ir.label();
+        let close_end = self.ir.label();
+        let close_catch = self.ir.label();
+        let close_exc = if suppress_errors {
+            Some(self.alloc()?)
+        } else {
+            None
+        };
+        if suppress_errors {
+            self.ir.bind(close_start);
+        }
+        let close_fn = self.alloc()?;
+        self.get_id(close_fn, iterator, "return")?;
+        self.branch_nullish(close_fn, close_end)?;
+        let tag = self.alloc()?;
+        let func_str = self.alloc()?;
+        let ok = self.ir.label();
+        self.emit(Opcode::TypeOf, &[tag, close_fn]);
+        self.string(func_str, "function");
+        self.ir.branch(Opcode::JStrictEq, &[tag, func_str], ok);
+        self.throw_error("TypeError", "Iterator return is not callable")?;
+        self.ir.bind(ok);
+        let closed = self.alloc()?;
+        self.call_registers(closed, close_fn, Some(iterator), &[])?;
+        self.require_object(closed, "Iterator return result is not an object")?;
+        self.ir.bind(close_end);
+        if let Some(exc) = close_exc {
+            self.ir.jump(skip);
+            self.ir.bind(close_catch);
+            self.ir.handler(close_start, close_end, close_catch, exc);
+        }
+        self.release(mark);
+        self.ir.bind(skip);
+        Ok(())
     }
 
     pub fn assign_pattern(&mut self, target: &AssignmentTarget<'a>, value: u8) -> Result<()> {
         let mark = self.mark();
         match target {
             AssignmentTarget::ArrayAssignmentTarget(p) => {
-                for (index, binding) in p.elements.iter().enumerate() {
-                    if let Some(binding) = binding {
-                        let key = self.alloc()?;
-                        self.number(key, index as f64)?;
-                        let item = self.alloc()?;
-                        self.emit(Opcode::GetByVal, &[item, value, key]);
-                        self.assign_default(binding, item)?;
-                        self.release(mark);
+                let (iterator, next, done) = self.open_iterator(value)?;
+                if p.elements.is_empty() && p.rest.is_none() {
+                    self.iterator_close(iterator, done, false)?;
+                } else {
+                    let exc = self.alloc()?;
+                    let try_start = self.ir.label();
+                    let try_end = self.ir.label();
+                    let catch_label = self.ir.label();
+                    let end = self.ir.label();
+                    let body_mark = self.mark();
+                    self.ir.bind(try_start);
+                    for binding in &p.elements {
+                        if let Some(binding) = binding {
+                            let item = self.alloc()?;
+                            self.iterator_step(iterator, next, done, Some(item))?;
+                            self.assign_default(binding, item)?;
+                        } else {
+                            self.iterator_step(iterator, next, done, None)?;
+                        }
+                        self.release(body_mark);
                     }
-                }
-                if let Some(rest) = &p.rest {
-                    let array = self.array_rest(value, p.elements.len())?;
-                    self.assign_pattern(&rest.target, array)?;
+                    if let Some(rest) = &p.rest {
+                        let array = self.iterator_rest(iterator, next, done)?;
+                        self.assign_pattern(&rest.target, array)?;
+                        self.release(body_mark);
+                    }
+                    self.ir.bind(try_end);
+                    self.iterator_close(iterator, done, false)?;
+                    self.ir.jump(end);
+                    self.ir.bind(catch_label);
+                    self.ir.handler(try_start, try_end, catch_label, exc);
+                    self.iterator_close(iterator, done, true)?;
+                    self.emit(Opcode::Throw, &[exc]);
+                    self.ir.bind(end);
                 }
             }
             AssignmentTarget::ObjectAssignmentTarget(p) => {
@@ -113,7 +280,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     };
                     let property_mark = self.mark();
                     let item = self.alloc()?;
-                    self.get_key(item, value, &key);
+                    self.get_key(item, value, &key)?;
                     match property {
                         AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
                             if let Some(init) = &p.init {

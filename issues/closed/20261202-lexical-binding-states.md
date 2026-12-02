@@ -1,6 +1,7 @@
 # Lexical bindings allow reads before initialization and writes to const
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Track lexical TDZ uninitialized state for locals and cells and throw TypeError on writes to const bindings
 **Systems:** Compiler, Lexical bindings
 **Severity:** P1
 **Author:** Codex

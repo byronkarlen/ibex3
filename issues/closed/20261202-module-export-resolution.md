@@ -1,6 +1,7 @@
 # The module linker accepts missing named exports and exposes ambiguous star exports
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Resolve ES module exports statically in modules.rs, rejecting missing/ambiguous imports and omitting ambiguous star exports from namespaces
 **Systems:** Compiler, ES modules
 **Severity:** P1
 **Author:** Codex

@@ -182,6 +182,7 @@ impl<'a> Facts<'a> {
                 if let BindingPattern::BindingIdentifier(id) = &param.pattern
                     && let Some(sym) = id.symbol_id.get()
                     && analysis.captured.contains(&sym)
+                    && !analysis.needs_tdz(sym)
                     && !self.by_value.contains(&sym)
                     && !self_bindings.contains(&sym)
                     && analysis.writes[&sym].is_empty()
@@ -204,6 +205,7 @@ impl<'a> Facts<'a> {
                 continue;
             };
             if !analysis.captured.contains(&sym)
+                || analysis.needs_tdz(sym)
                 || self.by_value.contains(&sym)
                 || self_bindings.contains(&sym)
                 || !analysis.owners.contains_key(&sym)
@@ -266,7 +268,7 @@ impl<'a> Facts<'a> {
             let Some(symbol) = id.symbol_id.get() else {
                 continue;
             };
-            if !analysis.captured.contains(&symbol) {
+            if !analysis.captured.contains(&symbol) || analysis.needs_tdz(symbol) {
                 continue;
             }
             let owner = analysis.owners[&symbol];

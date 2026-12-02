@@ -82,6 +82,8 @@ impl<'a> Lower<'_, '_, 'a> {
                     && let AssignmentTarget::AssignmentTargetIdentifier(id) = &e.left
                     && let Some(symbol) = self.analysis.symbol(id)
                     && !self.analysis.is_cell(symbol)
+                    && !self.analysis.needs_tdz(symbol)
+                    && !self.analysis.scoping.symbol_flags(symbol).is_const_variable()
                     && let Some(&local) = self.locals.get(&symbol) =>
             {
                 let old = self.alloc()?;
@@ -102,6 +104,8 @@ impl<'a> Lower<'_, '_, 'a> {
                     && let Some(symbol) = self.analysis.symbol(id)
                     && self.numbers.contains(&symbol)
                     && !self.analysis.is_cell(symbol)
+                    && !self.analysis.needs_tdz(symbol)
+                    && !self.analysis.scoping.symbol_flags(symbol).is_const_variable()
                     && let Some(&local) = self.locals.get(&symbol) =>
             {
                 let delta: i8 = if e.operator.as_str() == "++" { 1 } else { -1 };
@@ -484,9 +488,14 @@ impl<'a> Lower<'_, '_, 'a> {
                 {
                     let mark = self.mark();
                     let obj = self.expr(&e.object)?;
-                    let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
-                    let ic = self.ic();
-                    self.emit(Opcode::CallProp0, &[dst, obj, a, b, ic]);
+                    if let Some(ic) = self.try_ic() {
+                        let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
+                        self.emit(Opcode::CallProp0, &[dst, obj, a, b, ic]);
+                    } else {
+                        let callee_reg = self.alloc()?;
+                        self.get_id(callee_reg, obj, e.property.name.as_str())?;
+                        self.call_registers(dst, callee_reg, Some(obj), &[])?;
+                    }
                     self.release(mark);
                     return Ok(());
                 }

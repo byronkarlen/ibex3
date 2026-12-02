@@ -2,6 +2,8 @@
 //!
 //! @ref LLP 0003#3-compiler-lowering-for-full-es2024--typescript-ibex-compile — classes use ordinary functions and property descriptors
 
+use std::collections::HashMap;
+
 use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, ast::*};
 use oxc_parser::Parser;
@@ -36,7 +38,15 @@ pub(crate) fn lower(source: &str, ty: SourceType) -> Result<String> {
     for &class in classes.iter().rev() {
         // Keep the compact Phase 1 path for classes consisting only of ordinary
         // methods. Fields, accessors and inheritance need lexical source lowering.
-        if class.heritage.is_none()
+        let has_arguments_ref = built.semantic.nodes().iter().any(|n| {
+            matches!(n.kind(), AstKind::IdentifierReference(id)
+                if id.name == "arguments"
+                    && id.span.start >= class.span.start
+                    && id.span.end <= class.span.end
+                    && id.reference_id.get().and_then(|r| built.semantic.scoping().get_reference(r).symbol_id()).is_none())
+        });
+        if !has_arguments_ref
+            && class.heritage.is_none()
             && class.body.body.iter().all(|e| match e {
                 ClassElement::MethodDefinition(m) => {
                     matches!(
@@ -66,8 +76,44 @@ pub(crate) fn lower(source: &str, ty: SourceType) -> Result<String> {
     Ok(syntax::replace(source, &edits))
 }
 
-fn private_key(class: &Class<'_>, name: &str) -> String {
-    syntax::quote(&format!("\0#priv_{}_{}", class.span.start, name))
+fn class_prefix(source: &str, class: &Class<'_>) -> String {
+    format!("{}{}_", syntax::prefix(source, "class"), class.span.start)
+}
+
+fn class_name(source: &str, class: &Class<'_>) -> String {
+    class
+        .id
+        .as_ref()
+        .map(|id| id.name.to_string())
+        .unwrap_or_else(|| format!("{}Ctor", class_prefix(source, class)))
+}
+
+fn collect_privates(class: &Class<'_>) -> Vec<(String, bool)> {
+    let mut seen = HashMap::<String, usize>::new();
+    let mut out = Vec::new();
+    for element in &class.body.body {
+        let (key, is_static) = match element {
+            ClassElement::MethodDefinition(m) => (&m.key, m.r#static),
+            ClassElement::PropertyDefinition(f) if !f.declare => (&f.key, f.r#static),
+            _ => continue,
+        };
+        if let PropertyKey::PrivateIdentifier(id) = key {
+            let name = id.name.to_string();
+            if !seen.contains_key(&name) {
+                let idx = out.len();
+                seen.insert(name.clone(), idx);
+                out.push((name, is_static));
+            }
+        }
+    }
+    out
+}
+
+fn private_symbol_info(class: &Class<'_>, name: &str) -> Option<(usize, bool)> {
+    collect_privates(class)
+        .into_iter()
+        .enumerate()
+        .find_map(|(idx, (n, is_static))| (n == name).then_some((idx, is_static)))
 }
 
 fn emit(
@@ -80,12 +126,8 @@ fn emit(
     if !class.decorators.is_empty() {
         return Err(CompileError::new("class decorators are unsupported"));
     }
-    let p = format!("{}{}_", syntax::prefix(source, "class"), class.span.start);
-    let name = class
-        .id
-        .as_ref()
-        .map(|id| id.name.to_string())
-        .unwrap_or_else(|| format!("{p}Ctor"));
+    let p = class_prefix(source, class);
+    let name = class_name(source, class);
     let base = class
         .heritage
         .as_ref()
@@ -96,6 +138,35 @@ fn emit(
     let mut fields = String::new();
     let mut statics = String::new();
     let mut constructor = None;
+    let privates = collect_privates(class);
+    let mut private_indices = HashMap::<String, usize>::new();
+    let mut has_instance_private = false;
+    let mut has_static_private = false;
+    for (idx, (priv_name, is_static)) in privates.iter().enumerate() {
+        private_indices.insert(priv_name.clone(), idx);
+        keys.push_str(&format!(
+            "const {p}priv_{idx}=Symbol({});",
+            syntax::quote(&format!("#{priv_name}"))
+        ));
+        if *is_static {
+            has_static_private = true;
+        } else {
+            has_instance_private = true;
+        }
+    }
+    if has_instance_private {
+        keys.push_str(&format!(
+            "const {p}brand=new WeakSet();function {p}check(o){{if(!{p}brand.has(o))throw new TypeError(\"Cannot read private member from an object whose class did not declare it\");return o;}}"
+        ));
+        fields.push_str(&format!(
+            "if({p}brand.has(this))throw new TypeError(\"Cannot initialize private fields twice on the same object\");{p}brand.add(this);"
+        ));
+    }
+    if has_static_private {
+        keys.push_str(&format!(
+            "function {p}scheck(o){{if(o!=={name})throw new TypeError(\"Cannot read static private member from an object whose class did not declare it\");return o;}}"
+        ));
+    }
     for (index, element) in class.body.body.iter().enumerate() {
         let (key, is_static) = match element {
             ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor => {
@@ -115,7 +186,7 @@ fn emit(
             _ => continue,
         };
         let key = if let PropertyKey::PrivateIdentifier(id) = key {
-            private_key(class, id.name.as_str())
+            format!("{p}priv_{}", private_indices[id.name.as_str()])
         } else if let Some(key) = static_key(key) {
             syntax::quote(&key)
         } else {
@@ -309,14 +380,48 @@ fn rewrite(
                 == ctor_scope;
         match node.kind() {
             AstKind::PrivateFieldExpression(e) => {
-                let owner = classes.iter().filter(|c| c.span.start <= e.span.start && c.span.end >= e.span.end && c.body.body.iter().any(|m| {
-                    let key = match m { ClassElement::PropertyDefinition(f) => &f.key, ClassElement::MethodDefinition(m) => &m.key, _ => return false };
-                    matches!(key, PropertyKey::PrivateIdentifier(id) if id.name == e.field.name)
-                })).min_by_key(|c| c.span.end-c.span.start).ok_or_else(|| CompileError::new("unresolved private class member"))?;
+                let owner = classes
+                    .iter()
+                    .filter(|c| {
+                        c.span.start <= e.span.start
+                            && c.span.end >= e.span.end
+                            && private_symbol_info(c, e.field.name.as_str()).is_some()
+                    })
+                    .min_by_key(|c| c.span.end - c.span.start)
+                    .ok_or_else(|| CompileError::new("unresolved private class member"))?;
+                let (idx, is_static) = private_symbol_info(owner, e.field.name.as_str()).unwrap();
+                let owner_p = class_prefix(source, owner);
+                let check = if is_static {
+                    format!("{owner_p}scheck")
+                } else {
+                    format!("{owner_p}check")
+                };
                 let obj = syntax::edit(source, e.object.span(), &edits);
+                edits.push((e.span, format!("({check}({obj}))[{owner_p}priv_{idx}]")));
+            }
+            AstKind::PrivateInExpression(e) => {
+                let owner = classes
+                    .iter()
+                    .filter(|c| {
+                        c.span.start <= e.span.start
+                            && c.span.end >= e.span.end
+                            && private_symbol_info(c, e.left.name.as_str()).is_some()
+                    })
+                    .min_by_key(|c| c.span.end - c.span.start)
+                    .ok_or_else(|| CompileError::new("unresolved private class member"))?;
+                let (_, is_static) = private_symbol_info(owner, e.left.name.as_str()).unwrap();
+                let owner_p = class_prefix(source, owner);
+                let obj = syntax::edit(source, e.right.span(), &edits);
+                let test = if is_static {
+                    format!("o==={}", class_name(source, owner))
+                } else {
+                    format!("{owner_p}brand.has(o)")
+                };
                 edits.push((
                     e.span,
-                    format!("({obj})[{}]", private_key(owner, e.field.name.as_str())),
+                    format!(
+                        "(function(o){{if(o===null||(typeof o!==\"object\"&&typeof o!==\"function\"))throw new TypeError(\"Right-hand side of 'in' is not an object\");return {test};}})({obj})"
+                    ),
                 ));
             }
             AstKind::ThisExpression(e) if constructor && class.heritage.is_some() => {

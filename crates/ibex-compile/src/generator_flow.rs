@@ -50,16 +50,21 @@ impl<'a> Machine<'a> {
             .iter()
             .map(|(i, r)| format!("case {i}:{p}state={r};break;"))
             .collect::<String>();
-        let iterator = if self.iterable {
-            format!("{p}iterator[Symbol.iterator]=function(){{return this;}};")
+        let hoisted = self.hoisted.join("\n");
+        let this_bind = if self.uses_this {
+            format!("const {p}this=this;")
         } else {
             String::new()
         };
-        let hoisted = self.hoisted.join("\n");
+        let args_bind = if self.uses_arguments {
+            format!("const {p}arguments=arguments;")
+        } else {
+            String::new()
+        };
         Ok(format!(
             r#"function {name}{params} {{
             {locals}{hoisted}
-            const {p}this=this;
+            {this_bind}{args_bind}
             let {p}state={first}, {p}running=false, {p}started=false, {p}exception;
             function {p}next({p}input,{p}mode) {{
                 if({p}running) throw new TypeError("Generator is already running");
@@ -82,12 +87,11 @@ impl<'a> Machine<'a> {
                     }}
                 }} finally {{ {p}running=false; }}
             }}
-            const {p}iterator={{next:function(value){{return {p}next(value,0);}},
+            return {{next:function(value){{return {p}next(value,0);}},
                 throw:function(error){{return {p}next(error,1);}},
-                return:function(value){{return {p}next(value,2);}}
+                return:function(value){{return {p}next(value,2);}},
+                [Symbol.iterator]:function(){{return this;}}
             }};
-            {iterator}
-            return {p}iterator;
         }}"#
         ))
     }

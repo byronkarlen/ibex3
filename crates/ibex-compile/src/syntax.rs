@@ -115,7 +115,14 @@ pub(crate) fn methods(source: &str, ty: SourceType) -> Result<String> {
             continue;
         };
         let f = &method.value;
-        if !f.r#async && !f.generator {
+        let uses_arguments = built.semantic.nodes().iter().any(|n| {
+            matches!(n.kind(), AstKind::IdentifierReference(id)
+                if id.name == "arguments"
+                    && id.span.start >= f.span.start
+                    && id.span.end <= f.span.end
+                    && id.reference_id.get().and_then(|r| built.semantic.scoping().get_reference(r).symbol_id()).is_none())
+        });
+        if !f.r#async && !f.generator && !uses_arguments {
             continue;
         }
         let key = if let Some(key) = crate::aggregate::static_key(&method.key) {

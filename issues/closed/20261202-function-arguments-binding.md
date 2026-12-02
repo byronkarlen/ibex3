@@ -1,6 +1,7 @@
 # Functions read the global arguments property in place of their own arguments
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Lower implicit arguments bindings for functions, arrows, constructors, async functions, and generators across suspension
 **Systems:** Compiler, Calls, Generators
 **Severity:** P2
 **Author:** Codex

@@ -12,7 +12,9 @@ use oxc_span::{GetSpan, SourceType, Span};
 use crate::{CompileError, Result};
 
 pub(crate) fn lower(source: &str, source_type: SourceType) -> Result<String> {
+    let helper_prefix = crate::syntax::prefix(source, "gen");
     let mut source = source.to_string();
+    let mut used = false;
     // Each pass consumes the innermost generators, so nested functions keep their scopes.
     for _ in 0..64 {
         let allocator = Allocator::default();
@@ -55,8 +57,14 @@ pub(crate) fn lower(source: &str, source_type: SourceType) -> Result<String> {
             })
             .collect::<Vec<_>>();
         if functions.is_empty() {
+            if used {
+                source.push_str(&format!(
+                    "\nfunction {helper_prefix}busy(){{throw new TypeError(\"Generator is already running\");}}"
+                ));
+            }
             return Ok(source);
         }
+        used = true;
         let mut replacements = Vec::new();
         for &function in &functions {
             if functions.iter().any(|other| {
@@ -67,7 +75,7 @@ pub(crate) fn lower(source: &str, source_type: SourceType) -> Result<String> {
             if function.r#async {
                 return Err(CompileError::new("async generators are unsupported"));
             }
-            let machine = Machine::new(&source, function, &built.semantic)?;
+            let machine = Machine::new(&source, function, &built.semantic, &helper_prefix)?;
             replacements.push((function.span, machine.build(function)?));
         }
         replacements.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
@@ -91,11 +99,18 @@ pub(super) struct Machine<'a> {
     pub(super) handler: Option<usize>,
     pub(super) finalizers: Vec<(&'a BlockStatement<'a>, Option<usize>)>,
     pub(super) returns: Vec<(usize, usize)>,
-    pub(super) iterable: bool,
+    pub(super) uses_this: bool,
+    pub(super) uses_arguments: bool,
+    pub(super) helper_prefix: String,
 }
 
 impl<'a> Machine<'a> {
-    fn new(source: &'a str, function: &Function<'a>, semantic: &Semantic<'a>) -> Result<Self> {
+    fn new(
+        source: &'a str,
+        function: &Function<'a>,
+        semantic: &Semantic<'a>,
+        helper_prefix: &str,
+    ) -> Result<Self> {
         let mut prefix = format!("__ibex_gen_{}_", function.span.start);
         while source.contains(&prefix) {
             prefix.push('_');
@@ -136,20 +151,35 @@ impl<'a> Machine<'a> {
         }
         let mut edits = Vec::new();
         let mut yields = Vec::new();
+        let mut uses_this = false;
+        let mut uses_arguments = false;
         for node in semantic.nodes().iter() {
             match node.kind() {
                 AstKind::IdentifierReference(id) => {
-                    if let Some(name) = id
+                    let sym = id
                         .reference_id
                         .get()
-                        .and_then(|r| scoping.get_reference(r).symbol_id())
-                        .and_then(|s| names.get(&s))
-                    {
+                        .and_then(|r| scoping.get_reference(r).symbol_id());
+                    if let Some(name) = sym.and_then(|s| names.get(&s)) {
                         let name = if matches!(semantic.nodes().parent_kind(node.id()), AstKind::ObjectProperty(p) if p.shorthand)
                         {
                             format!("{}: {name}", id.name)
                         } else {
                             name.clone()
+                        };
+                        edits.push((id.span, name));
+                    } else if sym.is_none()
+                        && id.name == "arguments"
+                        && scoping.scope_ancestors(node.scope_id()).find(|&s| {
+                            scoping.scope_flags(s).is_function() && !scoping.scope_flags(s).is_arrow()
+                        }) == Some(scope)
+                    {
+                        uses_arguments = true;
+                        let name = if matches!(semantic.nodes().parent_kind(node.id()), AstKind::ObjectProperty(p) if p.shorthand)
+                        {
+                            format!("arguments: {prefix}arguments")
+                        } else {
+                            format!("{prefix}arguments")
                         };
                         edits.push((id.span, name));
                     }
@@ -175,6 +205,7 @@ impl<'a> Machine<'a> {
                         scoping.scope_flags(s).is_function() && !scoping.scope_flags(s).is_arrow()
                     }) == Some(scope) =>
                 {
+                    uses_this = true;
                     edits.push((e.span, format!("{prefix}this")))
                 }
                 _ => {}
@@ -209,7 +240,9 @@ impl<'a> Machine<'a> {
             handler: None,
             finalizers: Vec::new(),
             returns: Vec::new(),
-            iterable: source.contains("Symbol.iterator") || source.contains("..."),
+            uses_this,
+            uses_arguments,
+            helper_prefix: helper_prefix.to_string(),
         })
     }
 
@@ -271,10 +304,7 @@ impl<'a> Machine<'a> {
         if self.enhanced {
             return self.build_enhanced(function);
         }
-        let finish = self.state(format!(
-            "{}state=-1;return {{value:void 0,done:true}};",
-            self.prefix
-        ));
+        let finish = self.state(format!("{}state=-1;continue;", self.prefix));
         let first = self.sequence(
             &function.body.as_ref().unwrap().statements,
             finish,
@@ -308,25 +338,27 @@ impl<'a> Machine<'a> {
         let p = &self.prefix;
         self.hoisted.reverse();
         let hoisted = self.hoisted.join("\n");
-        let iterator_start = if self.iterable {
-            format!("const {p}iterator =")
-        } else {
-            "return".into()
-        };
-        let iterator_finish = if self.iterable {
-            format!("{p}iterator[Symbol.iterator]=function(){{return this;}};return {p}iterator;")
+        let this_bind = if self.uses_this {
+            format!("const {p}this = this;")
         } else {
             String::new()
         };
+        let args_bind = if self.uses_arguments {
+            format!("const {p}arguments = arguments;")
+        } else {
+            String::new()
+        };
+        let busy = format!("{}busy", self.helper_prefix);
         let result = format!(
             r#"function {name}{params} {{
                 {locals}
                 {hoisted}
-                const {p}this = this;
+                {this_bind}
+                {args_bind}
                 let {p}state = {first}, {p}running = false;
-                {iterator_start} {{
+                const {p}iterator = {{
                     next: function({p}input) {{
-                        if ({p}running) throw new TypeError("Generator is already running");
+                        if ({p}running) {busy}();
                         {p}running = true;
                         try {{
                             while (true) {{
@@ -343,17 +375,18 @@ impl<'a> Machine<'a> {
                         }}
                     }},
                     return: function({p}value) {{
-                        if ({p}running) throw new TypeError("Generator is already running");
+                        if ({p}running) {busy}();
                         {p}state = -1;
                         return {{value: {p}value, done: true}};
                     }},
                     throw: function({p}error) {{
-                        if ({p}running) throw new TypeError("Generator is already running");
+                        if ({p}running) {busy}();
                         {p}state = -1;
                         throw {p}error;
                     }}
                 }};
-                {iterator_finish}
+                {p}iterator[Symbol.iterator] = function() {{ return this; }};
+                return {p}iterator;
             }}"#
         );
         Ok(result)
@@ -376,7 +409,15 @@ impl<'a> Machine<'a> {
             }
             let mut merged = false;
             for (target, &count) in incoming.iter().enumerate() {
-                if count != 1 || self.states[target].is_empty() {
+                if self.states[target].is_empty() {
+                    continue;
+                }
+                if count == 0 {
+                    self.states[target].clear();
+                    merged = true;
+                    break;
+                }
+                if count != 1 {
                     continue;
                 }
                 let edge = self.goto(target);

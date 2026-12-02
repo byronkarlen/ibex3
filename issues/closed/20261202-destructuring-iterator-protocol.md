@@ -1,6 +1,7 @@
 # Array destructuring reads numbered properties and calls slice on arbitrary iterables
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Lower array binding and assignment destructuring via the iterator protocol with elisions, rest, and IteratorClose
 **Systems:** Compiler, Destructuring, Iterators
 **Severity:** P2
 **Author:** Codex

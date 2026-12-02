@@ -1,6 +1,7 @@
 # Reading a private field on an unbranded receiver returns undefined
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Use per-class Symbol keys and WeakSet/constructor brand checks for private fields, methods, and private-in
 **Systems:** Compiler, Classes
 **Severity:** P2
 **Author:** Codex

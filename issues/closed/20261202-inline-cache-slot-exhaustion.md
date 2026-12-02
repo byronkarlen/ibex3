@@ -1,6 +1,7 @@
 # Functions with more than 256 property sites reuse a cache for unrelated names
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Fall back to uncached LoadStr + GetByVal/PutByVal beyond 256 inline cache slots per function
 **Systems:** Compiler, VM, Property caches
 **Severity:** P1
 **Author:** Codex

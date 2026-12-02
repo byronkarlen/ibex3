@@ -1,6 +1,7 @@
 # for-of closes the iterator when fetching the next value throws
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Read IteratorResult.value before marking for-of iteration active so throwing value getters do not close the iterator
 **Systems:** Compiler, Iterators, Exceptions
 **Severity:** P2
 **Author:** Codex

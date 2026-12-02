@@ -1,6 +1,7 @@
 # A generator exposes Symbol.iterator only when a source-text heuristic matches
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Unconditionally install [Symbol.iterator] returning this on all lowered generator iterators
 **Systems:** Compiler, Generators, Iterators
 **Severity:** P2
 **Author:** Codex

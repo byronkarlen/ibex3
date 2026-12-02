@@ -53,6 +53,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub id: u16,
     pub ir: Ir,
     pub locals: HashMap<SymbolId, u8>,
+    pub tdz_regs: HashMap<SymbolId, u8>,
     pub bindings: HashMap<SymbolId, u8>,
     pub numbers: HashSet<SymbolId>,
     upvalue_regs: HashMap<SymbolId, u8>,
@@ -65,6 +66,26 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub controls: Vec<Control>,
     pub finalizers: Vec<Finally>,
     pub pending_labels: Vec<String>,
+}
+
+enum CaptureSlot {
+    Binding(SymbolId),
+    TdzCell(SymbolId),
+    ArrowThis,
+}
+
+fn capture_slots(analysis: &Analysis<'_>, id: u16) -> Vec<CaptureSlot> {
+    let mut slots = Vec::new();
+    for &symbol in &analysis.upvalues[id as usize] {
+        slots.push(CaptureSlot::Binding(symbol));
+        if analysis.is_cell(symbol) && analysis.needs_tdz(symbol) {
+            slots.push(CaptureSlot::TdzCell(symbol));
+        }
+    }
+    if analysis.facts.arrow_this[id as usize] {
+        slots.push(CaptureSlot::ArrowThis);
+    }
+    slots
 }
 
 impl<'m, 's, 'a> Lower<'m, 's, 'a> {
@@ -90,6 +111,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             id,
             ir: Ir::default(),
             locals: HashMap::new(),
+            tdz_regs: HashMap::new(),
             bindings: HashMap::new(),
             numbers: analysis.numeric.clone(),
             upvalue_regs: HashMap::new(),
@@ -115,25 +137,35 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         }
         for symbol in analysis.scoping.symbol_ids() {
-            if analysis.owners.get(&symbol) == Some(&id) && !result.locals.contains_key(&symbol) {
-                let reg = result.alloc()?;
-                result.locals.insert(symbol, reg);
+            if analysis.owners.get(&symbol) == Some(&id) {
+                if !result.locals.contains_key(&symbol) {
+                    let reg = result.alloc()?;
+                    result.locals.insert(symbol, reg);
+                }
+                if analysis.needs_tdz(symbol) {
+                    let reg = result.alloc()?;
+                    result.tdz_regs.insert(symbol, reg);
+                }
             }
         }
-        let captures = &analysis.upvalues[id as usize];
-        let count = captures.len() + usize::from(analysis.facts.arrow_this[id as usize]);
-        if count > 255 {
+        let slots = capture_slots(analysis, id);
+        if slots.len() > 255 {
             return Err(CompileError::new("more than 255 closure upvalues"));
         }
-        for (index, &symbol) in captures.iter().enumerate() {
+        for (index, slot) in slots.into_iter().enumerate() {
             let reg = result.alloc()?;
-            result.upvalue_regs.insert(symbol, reg);
             result.emit(Opcode::GetUpval, &[reg, index as u8]);
-        }
-        if analysis.facts.arrow_this[id as usize] {
-            let reg = result.alloc()?;
-            result.emit(Opcode::GetUpval, &[reg, captures.len() as u8]);
-            result.this_upvalue = Some(reg);
+            match slot {
+                CaptureSlot::Binding(symbol) => {
+                    result.upvalue_regs.insert(symbol, reg);
+                }
+                CaptureSlot::TdzCell(symbol) => {
+                    result.tdz_regs.insert(symbol, reg);
+                }
+                CaptureSlot::ArrowThis => {
+                    result.this_upvalue = Some(reg);
+                }
+            }
         }
         result.local_top = result.next_reg;
         Ok(result)
@@ -155,6 +187,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.release(mark);
             } else if reg as u16 >= self.num_params {
                 self.emit(Opcode::LoadUndef, &[reg]);
+            }
+            if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
+                if self.analysis.is_cell(symbol) {
+                    let flag = self.alloc()?;
+                    self.emit(Opcode::LoadFalse, &[flag]);
+                    self.emit(Opcode::NewCell, &[tdz_reg, flag]);
+                    self.release(mark);
+                } else {
+                    self.emit(Opcode::LoadFalse, &[tdz_reg]);
+                }
             }
         }
         if let Some(params) = unit.params() {
@@ -199,9 +241,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             num_regs: self.max_regs.max(1),
             num_params: self.num_params,
             num_ics: self.num_ics,
-            num_upvalues: (self.analysis.upvalues[self.id as usize].len()
-                + usize::from(self.analysis.facts.arrow_this[self.id as usize]))
-                as u16,
+            num_upvalues: capture_slots(self.analysis, self.id).len() as u16,
             flags: 0,
             code,
             handlers,
@@ -255,23 +295,48 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         })
     }
 
-    pub fn ic(&mut self) -> u8 {
-        let slot = self.num_ics.min(255) as u8;
-        self.num_ics = (self.num_ics + 1).min(256);
-        slot
+    pub fn try_ic(&mut self) -> Option<u8> {
+        if self.num_ics >= 256 {
+            return None;
+        }
+        let slot = self.num_ics as u8;
+        self.num_ics += 1;
+        Some(slot)
     }
 
     pub fn get_global(&mut self, dst: u8, name: &str) -> Result<()> {
-        let [a, b] = self.atom(name)?.to_le_bytes();
-        let ic = self.ic();
-        self.emit(Opcode::GetGlobalById, &[dst, a, b, ic]);
+        let atom = self.atom(name)?;
+        if let Some(ic) = self.try_ic() {
+            let [a, b] = atom.to_le_bytes();
+            self.emit(Opcode::GetGlobalById, &[dst, a, b, ic]);
+        } else {
+            let mark = self.mark();
+            let global = self.alloc()?;
+            let key = self.alloc()?;
+            self.emit(Opcode::LoadGlobal, &[global]);
+            let [a, b, c, d] = (atom as u32).to_le_bytes();
+            self.emit(Opcode::LoadStr, &[key, a, b, c, d]);
+            self.emit(Opcode::GetByVal, &[dst, global, key]);
+            self.release(mark);
+        }
         Ok(())
     }
 
     pub fn put_global(&mut self, value: u8, name: &str) -> Result<()> {
-        let [a, b] = self.atom(name)?.to_le_bytes();
-        let ic = self.ic();
-        self.emit(Opcode::PutGlobalById, &[value, a, b, ic]);
+        let atom = self.atom(name)?;
+        if let Some(ic) = self.try_ic() {
+            let [a, b] = atom.to_le_bytes();
+            self.emit(Opcode::PutGlobalById, &[value, a, b, ic]);
+        } else {
+            let mark = self.mark();
+            let global = self.alloc()?;
+            let key = self.alloc()?;
+            self.emit(Opcode::LoadGlobal, &[global]);
+            let [a, b, c, d] = (atom as u32).to_le_bytes();
+            self.emit(Opcode::LoadStr, &[key, a, b, c, d]);
+            self.emit(Opcode::PutByVal, &[global, key, value]);
+            self.release(mark);
+        }
         Ok(())
     }
 
@@ -280,38 +345,53 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.emit(Opcode::GetLength, &[dst, obj]);
             return Ok(());
         }
-        let [a, b] = self.atom(name)?.to_le_bytes();
-        let ic = self.ic();
-        self.emit(Opcode::GetById, &[dst, obj, a, b, ic]);
-        Ok(())
+        let key = Key::Id(self.atom(name)?);
+        self.get_key(dst, obj, &key)
     }
 
-    pub fn get_key(&mut self, dst: u8, obj: u8, key: &Key) {
+    pub fn get_key(&mut self, dst: u8, obj: u8, key: &Key) -> Result<()> {
         match *key {
             Key::Register(key) => self.emit(Opcode::GetByVal, &[dst, obj, key]),
             Key::Id(atom) => {
-                let [a, b] = atom.to_le_bytes();
-                let ic = self.ic();
-                self.emit(Opcode::GetById, &[dst, obj, a, b, ic]);
+                if let Some(ic) = self.try_ic() {
+                    let [a, b] = atom.to_le_bytes();
+                    self.emit(Opcode::GetById, &[dst, obj, a, b, ic]);
+                } else {
+                    let mark = self.mark();
+                    let key = self.alloc()?;
+                    let [a, b, c, d] = (atom as u32).to_le_bytes();
+                    self.emit(Opcode::LoadStr, &[key, a, b, c, d]);
+                    self.emit(Opcode::GetByVal, &[dst, obj, key]);
+                    self.release(mark);
+                }
             }
         }
+        Ok(())
     }
 
-    pub fn put_key(&mut self, obj: u8, key: &Key, value: u8) {
+    pub fn put_key(&mut self, obj: u8, key: &Key, value: u8) -> Result<()> {
         match *key {
             Key::Register(key) => self.emit(Opcode::PutByVal, &[obj, key, value]),
             Key::Id(atom) => {
-                let [a, b] = atom.to_le_bytes();
-                let ic = self.ic();
-                self.emit(Opcode::PutById, &[obj, value, a, b, ic]);
+                if let Some(ic) = self.try_ic() {
+                    let [a, b] = atom.to_le_bytes();
+                    self.emit(Opcode::PutById, &[obj, value, a, b, ic]);
+                } else {
+                    let mark = self.mark();
+                    let key = self.alloc()?;
+                    let [a, b, c, d] = (atom as u32).to_le_bytes();
+                    self.emit(Opcode::LoadStr, &[key, a, b, c, d]);
+                    self.emit(Opcode::PutByVal, &[obj, key, value]);
+                    self.release(mark);
+                }
             }
         }
+        Ok(())
     }
 
     pub fn put_id(&mut self, obj: u8, name: &str, value: u8) -> Result<()> {
         let key = Key::Id(self.atom(name)?);
-        self.put_key(obj, &key, value);
-        Ok(())
+        self.put_key(obj, &key, value)
     }
 
     pub fn cell(&self, symbol: SymbolId) -> Result<u8> {
@@ -320,6 +400,42 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .or_else(|| self.upvalue_regs.get(&symbol))
             .copied()
             .ok_or_else(|| CompileError::new("missing captured binding"))
+    }
+
+    pub fn mark_initialized(&mut self, symbol: SymbolId) -> Result<()> {
+        if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
+            if self.analysis.is_cell(symbol) {
+                let mark = self.mark();
+                let flag = self.alloc()?;
+                self.emit(Opcode::LoadTrue, &[flag]);
+                self.emit(Opcode::StoreCell, &[tdz_reg, flag]);
+                self.release(mark);
+            } else {
+                self.emit(Opcode::LoadTrue, &[tdz_reg]);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_tdz(&mut self, symbol: SymbolId, name: &str) -> Result<()> {
+        if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
+            let ok = self.ir.label();
+            if self.analysis.is_cell(symbol) {
+                let mark = self.mark();
+                let flag = self.alloc()?;
+                self.emit(Opcode::LoadCell, &[flag, tdz_reg]);
+                self.ir.branch(Opcode::JTrue, &[flag], ok);
+                self.release(mark);
+            } else {
+                self.ir.branch(Opcode::JTrue, &[tdz_reg], ok);
+            }
+            self.throw_error(
+                "ReferenceError",
+                &format!("Cannot access '{name}' before initialization"),
+            )?;
+            self.ir.bind(ok);
+        }
+        Ok(())
     }
 
     pub fn load_binding(&mut self, dst: u8, symbol: Option<SymbolId>, name: &str) -> Result<()> {
@@ -331,6 +447,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             && self.analysis.owners.contains_key(&symbol)
         {
             let reg = self.cell(symbol)?;
+            self.check_tdz(symbol, name)?;
             if self.analysis.is_cell(symbol) {
                 self.emit(Opcode::LoadCell, &[dst, reg]);
             } else {
@@ -346,7 +463,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(())
     }
 
-    pub fn store_binding(&mut self, symbol: Option<SymbolId>, name: &str, value: u8) -> Result<()> {
+    pub fn init_binding(&mut self, symbol: Option<SymbolId>, name: &str, value: u8) -> Result<()> {
         if let Some(symbol) = symbol
             && self.analysis.owners.contains_key(&symbol)
         {
@@ -356,29 +473,47 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             } else {
                 self.mov(reg, value);
             }
+            self.mark_initialized(symbol)?;
         } else {
             self.put_global(value, name)?;
         }
         Ok(())
     }
 
+    pub fn store_binding(&mut self, symbol: Option<SymbolId>, name: &str, value: u8) -> Result<()> {
+        if let Some(symbol) = symbol {
+            if self.analysis.owners.contains_key(&symbol) && self.analysis.needs_tdz(symbol) {
+                self.check_tdz(symbol, name)?;
+            }
+            if self.analysis.scoping.symbol_flags(symbol).is_const_variable() {
+                self.throw_error("TypeError", "Assignment to constant variable.")?;
+                return Ok(());
+            }
+            if self.analysis.owners.contains_key(&symbol) {
+                let reg = self.cell(symbol)?;
+                if self.analysis.is_cell(symbol) {
+                    self.emit(Opcode::StoreCell, &[reg, value]);
+                } else {
+                    self.mov(reg, value);
+                }
+                return Ok(());
+            }
+        }
+        self.put_global(value, name)?;
+        Ok(())
+    }
+
     pub fn load_place(&mut self, dst: u8, place: &Place) -> Result<()> {
         match place {
             Place::Binding(symbol, name) => self.load_binding(dst, *symbol, name),
-            Place::Property(obj, key) => {
-                self.get_key(dst, *obj, key);
-                Ok(())
-            }
+            Place::Property(obj, key) => self.get_key(dst, *obj, key),
         }
     }
 
     pub fn store_place(&mut self, place: &Place, value: u8) -> Result<()> {
         match place {
             Place::Binding(symbol, name) => self.store_binding(*symbol, name, value),
-            Place::Property(obj, key) => {
-                self.put_key(*obj, key, value);
-                Ok(())
-            }
+            Place::Property(obj, key) => self.put_key(*obj, key, value),
         }
     }
 
@@ -393,18 +528,29 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .collect::<Vec<_>>();
         symbols.sort_by_key(|s| self.analysis.scoping.symbol_span(*s).start);
         for symbol in symbols {
-            if self.analysis.is_cell(symbol)
-                && self.locals.contains_key(&symbol)
+            if self.locals.contains_key(&symbol)
                 && !self
                     .analysis
                     .scoping
                     .symbol_flags(symbol)
                     .is_function_scoped_declaration()
             {
-                let undefined = self.alloc()?;
-                self.emit(Opcode::LoadUndef, &[undefined]);
-                self.emit(Opcode::NewCell, &[self.locals[&symbol], undefined]);
-                self.release(mark);
+                if self.analysis.is_cell(symbol) {
+                    let undefined = self.alloc()?;
+                    self.emit(Opcode::LoadUndef, &[undefined]);
+                    self.emit(Opcode::NewCell, &[self.locals[&symbol], undefined]);
+                    self.release(mark);
+                }
+                if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
+                    if self.analysis.is_cell(symbol) {
+                        let flag = self.alloc()?;
+                        self.emit(Opcode::LoadFalse, &[flag]);
+                        self.emit(Opcode::NewCell, &[tdz_reg, flag]);
+                        self.release(mark);
+                    } else {
+                        self.emit(Opcode::LoadFalse, &[tdz_reg]);
+                    }
+                }
             }
         }
         Ok(())
@@ -476,35 +622,55 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.emit(Opcode::NewCell, &[self.cell(symbol)?, undefined]);
             self.release(mark);
         }
-        let captures = self.analysis.upvalues[id as usize].clone();
-        let arrow_this = self.analysis.facts.arrow_this[id as usize];
-        let count = captures.len() + usize::from(arrow_this);
+        let slots = capture_slots(self.analysis, id);
+        let count = slots.len();
         let [a, b] = id.to_le_bytes();
         if count == 1 {
-            if captures.len() == 1 {
-                let uv0 = self.cell(captures[0])?;
-                self.emit(Opcode::NewClosure1, &[dst, a, b, uv0]);
-            } else {
-                let mark = self.mark();
-                let this = self.alloc()?;
-                self.load_this(this);
-                self.emit(Opcode::NewClosure1, &[dst, a, b, this]);
-                self.release(mark);
+            match slots[0] {
+                CaptureSlot::Binding(symbol) => {
+                    let uv0 = self.cell(symbol)?;
+                    self.emit(Opcode::NewClosure1, &[dst, a, b, uv0]);
+                }
+                CaptureSlot::TdzCell(symbol) => {
+                    let uv0 = *self
+                        .tdz_regs
+                        .get(&symbol)
+                        .ok_or_else(|| CompileError::new("missing TDZ cell"))?;
+                    self.emit(Opcode::NewClosure1, &[dst, a, b, uv0]);
+                }
+                CaptureSlot::ArrowThis => {
+                    let mark = self.mark();
+                    let this = self.alloc()?;
+                    self.load_this(this);
+                    self.emit(Opcode::NewClosure1, &[dst, a, b, this]);
+                    self.release(mark);
+                }
             }
         } else {
             self.emit(Opcode::NewClosure, &[dst, a, b, count as u8]);
-            for (index, symbol) in captures.iter().enumerate() {
-                self.emit(
-                    Opcode::SetClosureUpval,
-                    &[dst, index as u8, self.cell(*symbol)?],
-                );
-            }
-            if arrow_this {
-                let mark = self.mark();
-                let this = self.alloc()?;
-                self.load_this(this);
-                self.emit(Opcode::SetClosureUpval, &[dst, captures.len() as u8, this]);
-                self.release(mark);
+            for (index, slot) in slots.into_iter().enumerate() {
+                match slot {
+                    CaptureSlot::Binding(symbol) => {
+                        self.emit(
+                            Opcode::SetClosureUpval,
+                            &[dst, index as u8, self.cell(symbol)?],
+                        );
+                    }
+                    CaptureSlot::TdzCell(symbol) => {
+                        let uv = *self
+                            .tdz_regs
+                            .get(&symbol)
+                            .ok_or_else(|| CompileError::new("missing TDZ cell"))?;
+                        self.emit(Opcode::SetClosureUpval, &[dst, index as u8, uv]);
+                    }
+                    CaptureSlot::ArrowThis => {
+                        let mark = self.mark();
+                        let this = self.alloc()?;
+                        self.load_this(this);
+                        self.emit(Opcode::SetClosureUpval, &[dst, index as u8, this]);
+                        self.release(mark);
+                    }
+                }
             }
         }
         if let Some(symbol) = self_binding {

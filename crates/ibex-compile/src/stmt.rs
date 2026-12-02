@@ -36,7 +36,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.analysis.function_ids[&function.scope_id.get().unwrap()],
         )?;
         if let Some(binding) = &function.id {
-            self.store_binding(binding.symbol_id.get(), binding.name.as_str(), value)?;
+            self.init_binding(binding.symbol_id.get(), binding.name.as_str(), value)?;
         }
         Ok(())
     }
@@ -164,12 +164,13 @@ impl<'a> Lower<'_, '_, 'a> {
                         refs.iter()
                             .any(|r| r.start >= span.start && r.end <= span.end)
                     }) {
-                    Some(reg)
+                    Some((symbol, reg))
                 } else {
                     None
                 };
-                if let Some(reg) = direct_reg {
+                if let Some((symbol, reg)) = direct_reg {
                     self.expr_into(initializer, reg)?;
+                    self.mark_initialized(symbol)?;
                 } else {
                     let value = self.expr(initializer)?;
                     self.bind_pattern(&variable.id, value)?;

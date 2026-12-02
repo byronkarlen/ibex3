@@ -86,7 +86,7 @@ impl<'a> Lower<'_, '_, 'a> {
                                 &[dst, value],
                             )?;
                         } else {
-                            self.put_key(dst, &key, value);
+                            self.put_key(dst, &key, value)?;
                         }
                     }
                     ObjectPropertyKind::MethodProperty(p) => {
@@ -97,7 +97,7 @@ impl<'a> Lower<'_, '_, 'a> {
                             self.analysis.function_ids[&p.value.scope_id.get().unwrap()],
                         )?;
                         if p.kind == ObjectMethodKind::Method {
-                            self.put_key(dst, &key, value);
+                            self.put_key(dst, &key, value)?;
                         } else {
                             self.define_accessor(dst, key, value, p.kind == ObjectMethodKind::Get)?;
                         }
@@ -270,7 +270,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let id = self.analysis.constructors[&class.span.start];
         self.closure(dst, id)?;
         if let Some(binding) = &class.id {
-            self.store_binding(binding.symbol_id.get(), binding.name.as_str(), dst)?;
+            self.init_binding(binding.symbol_id.get(), binding.name.as_str(), dst)?;
         }
         let prototype = self.alloc()?;
         self.emit(Opcode::NewObject, &[prototype, 4]);
@@ -291,7 +291,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         closure,
                         self.analysis.function_ids[&method.value.scope_id.get().unwrap()],
                     )?;
-                    self.put_key(if method.r#static { dst } else { prototype }, &key, closure);
+                    self.put_key(if method.r#static { dst } else { prototype }, &key, closure)?;
                 }
                 ClassElement::PropertyDefinition(field) if field.r#static => {
                     let key = self.property_key(&field.key)?;
@@ -301,7 +301,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     } else {
                         self.emit(Opcode::LoadUndef, &[value]);
                     }
-                    self.put_key(dst, &key, value);
+                    self.put_key(dst, &key, value)?;
                 }
                 ClassElement::TSIndexSignature(_) => {}
                 _ => {
