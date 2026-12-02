@@ -21,25 +21,163 @@ pub fn fnv1a_bytes(bytes: &[u8]) -> u32 {
     h
 }
 
-/// Fast ASCII check using portable SWAR (64-bit word mask) — auto-vectorizes cleanly to SSE2/AVX2/NEON.
+/// Fast SIMD-accelerated ASCII check (SSE2/AVX2 on x86_64, NEON on aarch64, SWAR fallback).
 #[inline]
 pub fn is_all_ascii(bytes: &[u8]) -> bool {
-    let mut i = 0;
-    let len = bytes.len();
-    while i + 8 <= len {
-        let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
-        if (w & 0x8080_8080_8080_8080) != 0 {
-            return false;
-        }
-        i += 8;
+    crate::simd::is_ascii_simd(bytes)
+}
+
+/// SIMD-accelerated substring search over 1-byte Latin-1 / ASCII buffers.
+#[inline]
+pub fn find_bytes_index_of(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let hlen = haystack.len();
+    let nlen = needle.len();
+    let start = from.min(hlen);
+    if nlen == 0 {
+        return Some(start);
     }
-    while i < len {
-        if (bytes[i] & 0x80) != 0 {
-            return false;
-        }
-        i += 1;
+    if nlen > hlen || start > hlen - nlen {
+        return None;
     }
-    true
+    let first = needle[0];
+    if nlen == 1 {
+        return crate::simd::find_byte_simd(&haystack[start..], first).map(|r| start + r);
+    }
+    let limit = hlen - nlen + 1;
+    let mut pos = start;
+    while pos < limit {
+        let rel = crate::simd::find_byte_simd(&haystack[pos..limit], first)?;
+        pos += rel;
+        if &haystack[pos..pos + nlen] == needle {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// SIMD-accelerated substring search over UTF-16 slices (`&[u16]`).
+#[inline]
+pub fn find_u16_index_of(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> {
+    let hlen = haystack.len();
+    let nlen = needle.len();
+    let start = from.min(hlen);
+    if nlen == 0 {
+        return Some(start);
+    }
+    if nlen > hlen || start > hlen - nlen {
+        return None;
+    }
+    let first = needle[0];
+    if nlen == 1 {
+        return crate::simd::find_u16_simd(&haystack[start..], first).map(|r| start + r);
+    }
+    let limit = hlen - nlen + 1;
+    let mut pos = start;
+    while pos < limit {
+        let rel = crate::simd::find_u16_simd(&haystack[pos..limit], first)?;
+        pos += rel;
+        if &haystack[pos..pos + nlen] == needle {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Zero-copy SIMD-accelerated `indexOf` / `includes` directly on heap string cells
+/// (handles all 1-byte/2-byte combinations in UTF-16 code-unit offsets).
+///
+/// # Safety
+/// Both `haystack` and `needle` must point to valid string cells inside `cage_base`.
+pub unsafe fn heap_string_index_of(
+    cage_base: *const u8,
+    haystack: HeapPtr32,
+    needle: HeapPtr32,
+    from: usize,
+) -> Option<usize> {
+    let (rh, tb_h, hlen_u32, _) = unsafe { string_parts(cage_base, haystack) };
+    let (rn, tb_n, nlen_u32, _) = unsafe { string_parts(cage_base, needle) };
+    let hlen = hlen_u32 as usize;
+    let nlen = nlen_u32 as usize;
+    let start = from.min(hlen);
+    if nlen == 0 {
+        return Some(start);
+    }
+    if nlen > hlen || start > hlen - nlen {
+        return None;
+    }
+    let limit = hlen - nlen + 1;
+    match (tb_h, tb_n) {
+        (false, false) => find_bytes_index_of(rh, rn, start),
+        (true, true) => {
+            let first = u16::from_le_bytes([rn[0], rn[1]]);
+            if nlen == 1 {
+                return crate::simd::find_u16_le_bytes_simd(&rh[start * 2..], first)
+                    .map(|r| start + r);
+            }
+            let mut pos = start;
+            while pos < limit {
+                let rel = crate::simd::find_u16_le_bytes_simd(&rh[pos * 2..limit * 2], first)?;
+                pos += rel;
+                if &rh[pos * 2..(pos + nlen) * 2] == rn {
+                    return Some(pos);
+                }
+                pos += 1;
+            }
+            None
+        }
+        (true, false) => {
+            let first = rn[0] as u16;
+            if nlen == 1 {
+                return crate::simd::find_u16_le_bytes_simd(&rh[start * 2..], first)
+                    .map(|r| start + r);
+            }
+            let mut pos = start;
+            while pos < limit {
+                let rel = crate::simd::find_u16_le_bytes_simd(&rh[pos * 2..limit * 2], first)?;
+                pos += rel;
+                let mut ok = true;
+                for (k, &nb) in rn.iter().enumerate().skip(1) {
+                    let off = (pos + k) * 2;
+                    if u16::from_le_bytes([rh[off], rh[off + 1]]) != nb as u16 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return Some(pos);
+                }
+                pos += 1;
+            }
+            None
+        }
+        (false, true) => {
+            let first = u16::from_le_bytes([rn[0], rn[1]]);
+            if first > 0xFF {
+                return None;
+            }
+            let first_b = first as u8;
+            let mut pos = start;
+            while pos < limit {
+                let rel = crate::simd::find_byte_simd(&rh[pos..limit], first_b)?;
+                pos += rel;
+                let mut ok = true;
+                for k in 1..nlen {
+                    let u = u16::from_le_bytes([rn[k * 2], rn[k * 2 + 1]]);
+                    if (rh[pos + k] as u16) != u {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return Some(pos);
+                }
+                pos += 1;
+            }
+            None
+        }
+    }
 }
 
 /// Read the raw payload slice, `is_two_byte`, `utf16_len`, and `hash` of any heap string cell.
@@ -410,5 +548,60 @@ impl AtomTable {
 impl Default for AtomTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::{Vm, VmConfig};
+
+    #[test]
+    fn simd_string_index_of_all_encodings() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let hay_ascii = vm
+            .alloc_str("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_needle_end")
+            .unwrap();
+        let r_ha = vm.push_root(Value::from_string(hay_ascii));
+        let n_single = vm.alloc_str("Z").unwrap();
+        let r_ns = vm.push_root(Value::from_string(n_single));
+        let n_multi = vm.alloc_str("_needle_").unwrap();
+        let r_nm = vm.push_root(Value::from_string(n_multi));
+        let n_empty = vm.alloc_str("").unwrap();
+        let r_ne = vm.push_root(Value::from_string(n_empty));
+        let n_miss = vm.alloc_str("MISSING").unwrap();
+        let r_nmiss = vm.push_root(Value::from_string(n_miss));
+
+        // 2-byte UTF-16 haystack containing ASCII + non-ASCII + surrogate pair
+        let hay_u16 = vm
+            .alloc_str("prefix_0123456789_café_日本語_0123456789_needle_🚀_end")
+            .unwrap();
+        let r_hu = vm.push_root(Value::from_string(hay_u16));
+        let n_u16 = vm.alloc_str("日本語").unwrap();
+        let r_nu = vm.push_root(Value::from_string(n_u16));
+        let n_u16_single = vm.alloc_str("語").unwrap();
+        let r_nus = vm.push_root(Value::from_string(n_u16_single));
+        let n_ascii_in_u16 = vm.alloc_str("needle").unwrap();
+        let r_nau = vm.push_root(Value::from_string(n_ascii_in_u16));
+
+        let base = vm.heap.cage_base();
+        let p = |idx| vm.root_at(idx).as_ptr().unwrap();
+        unsafe {
+            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_ns), 0), Some(61));
+            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_ns), 62), None);
+            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_nm), 0), Some(62));
+            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_ne), 5), Some(5));
+            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_ne), 999), Some(73));
+            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_nmiss), 0), None);
+            // 1-byte haystack, 2-byte non-Latin1 needle -> None
+            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_nu), 0), None);
+            // 2-byte haystack, 2-byte needle (multi & single)
+            assert_eq!(heap_string_index_of(base, p(r_hu), p(r_nu), 0), Some(23));
+            assert_eq!(heap_string_index_of(base, p(r_hu), p(r_nus), 0), Some(25));
+            assert_eq!(heap_string_index_of(base, p(r_hu), p(r_nu), 24), None);
+            // 2-byte haystack, 1-byte ASCII needle
+            assert_eq!(heap_string_index_of(base, p(r_hu), p(r_nau), 0), Some(38));
+        }
+        vm.pop_roots(r_ha);
     }
 }

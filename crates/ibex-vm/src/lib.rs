@@ -22,6 +22,7 @@ pub mod regexp_exec;
 pub mod regexp_js;
 pub mod regexp_parse;
 pub mod shape;
+pub mod simd;
 pub mod slow;
 pub mod snapshot;
 pub mod string;

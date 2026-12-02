@@ -324,13 +324,17 @@ impl<'a> Parser<'a> {
     fn parse_string_val(&mut self, vm: &mut Vm) -> Result<HeapPtr32, Value> {
         self.pos += 1; // opening '"'
         let start = self.pos;
-        let mut ascii = true;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                let slice = &self.bytes[start..self.pos];
-                self.pos += 1;
-                return if ascii {
+        let rel = crate::simd::find_json_special(&self.bytes[start..]);
+        let end = start + rel;
+        if end >= self.bytes.len() {
+            self.pos = self.bytes.len();
+            return Err(self.syntax_err(vm, "JSON.parse: unterminated string"));
+        }
+        match self.bytes[end] {
+            b'"' => {
+                let slice = &self.bytes[start..end];
+                self.pos = end + 1;
+                if crate::simd::is_ascii_simd(slice) {
                     vm.alloc_ascii_fast(slice)
                         .map_err(|_| vm.make_range_error("out of memory"))
                 } else {
@@ -338,30 +342,36 @@ impl<'a> Parser<'a> {
                         .map_err(|_| self.syntax_err(vm, "JSON.parse: invalid UTF-8"))?;
                     vm.alloc_str(s)
                         .map_err(|_| vm.make_range_error("out of memory"))
-                };
+                }
             }
-            if b == b'\\' {
+            b'\\' => {
                 self.pos = start - 1;
                 let unescaped = self.parse_escaped_string(vm)?;
-                return vm
-                    .alloc_str(&unescaped)
-                    .map_err(|_| vm.make_range_error("out of memory"));
+                vm.alloc_str(&unescaped)
+                    .map_err(|_| vm.make_range_error("out of memory"))
             }
-            if b < 0x20 {
-                return Err(self.syntax_err(vm, "JSON.parse: unescaped control character"));
+            _ => {
+                self.pos = end;
+                Err(self.syntax_err(vm, "JSON.parse: unescaped control character"))
             }
-            if b >= 0x80 {
-                ascii = false;
-            }
-            self.pos += 1;
         }
-        Err(self.syntax_err(vm, "JSON.parse: unterminated string"))
     }
 
     fn parse_escaped_string(&mut self, vm: &mut Vm) -> Result<String, Value> {
         self.pos += 1; // opening '"'
         let mut out = String::new();
         while self.pos < self.bytes.len() {
+            let rel = crate::simd::find_json_special(&self.bytes[self.pos..]);
+            if rel > 0 {
+                let chunk = &self.bytes[self.pos..self.pos + rel];
+                let s = core::str::from_utf8(chunk)
+                    .map_err(|_| self.syntax_err(vm, "JSON.parse: bad UTF-8"))?;
+                out.push_str(s);
+                self.pos += rel;
+            }
+            if self.pos >= self.bytes.len() {
+                break;
+            }
             let b = self.bytes[self.pos];
             self.pos += 1;
             if b == b'"' {
@@ -420,17 +430,8 @@ impl<'a> Parser<'a> {
                     }
                     _ => return Err(self.syntax_err(vm, "JSON.parse: invalid escape")),
                 }
-            } else if b < 0x20 {
-                return Err(self.syntax_err(vm, "JSON.parse: unescaped control character"));
-            } else if b < 0x80 {
-                out.push(b as char);
             } else {
-                let rest = &self.bytes[self.pos - 1..];
-                let s = core::str::from_utf8(rest)
-                    .map_err(|_| self.syntax_err(vm, "JSON.parse: bad UTF-8"))?;
-                let ch = s.chars().next().unwrap();
-                out.push(ch);
-                self.pos += ch.len_utf8() - 1;
+                return Err(self.syntax_err(vm, "JSON.parse: unescaped control character"));
             }
         }
         Err(self.syntax_err(vm, "JSON.parse: unterminated string"))
@@ -438,20 +439,30 @@ impl<'a> Parser<'a> {
 
     #[inline]
     fn parse_number(&mut self, vm: &mut Vm) -> Result<Value, Value> {
+        /// Exact IEEE-754 binary64 powers of 10 (`10^0..=10^22` are all exactly representable).
+        const POW10: [f64; 23] = [
+            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+            1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+        ];
         let start = self.pos;
-        let mut is_int = true;
+        let mut fast_ok = true;
         let mut neg = false;
         if self.bytes[self.pos] == b'-' {
             neg = true;
             self.pos += 1;
         }
         let digit_start = self.pos;
-        let mut int_acc: i64 = 0;
+        let mut mant: u64 = 0;
+        let mut sig_digits: usize = 0;
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-            if is_int && (self.pos - digit_start) < 15 {
-                int_acc = int_acc * 10 + ((self.bytes[self.pos] - b'0') as i64);
-            } else {
-                is_int = false;
+            let d = (self.bytes[self.pos] - b'0') as u64;
+            if fast_ok && (mant != 0 || d != 0) {
+                if sig_digits < 15 {
+                    mant = mant * 10 + d;
+                    sig_digits += 1;
+                } else {
+                    fast_ok = false;
+                }
             }
             self.pos += 1;
         }
@@ -461,19 +472,32 @@ impl<'a> Parser<'a> {
         if self.bytes[digit_start] == b'0' && self.pos > digit_start + 1 {
             return Err(self.syntax_err(vm, "JSON.parse: leading zero not allowed"));
         }
+        let mut frac_digits: usize = 0;
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
-            is_int = false;
             self.pos += 1;
             let frac_start = self.pos;
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                let d = (self.bytes[self.pos] - b'0') as u64;
+                if fast_ok && (mant != 0 || d != 0) {
+                    if sig_digits < 15 {
+                        mant = mant * 10 + d;
+                        sig_digits += 1;
+                    } else {
+                        fast_ok = false;
+                    }
+                }
                 self.pos += 1;
             }
-            if self.pos == frac_start {
+            frac_digits = self.pos - frac_start;
+            if frac_digits == 0 {
                 return Err(self.syntax_err(vm, "JSON.parse: missing digits after decimal point"));
+            }
+            if frac_digits > 22 {
+                fast_ok = false;
             }
         }
         if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
-            is_int = false;
+            fast_ok = false;
             self.pos += 1;
             if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
                 self.pos += 1;
@@ -482,16 +506,16 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
         }
-        if is_int {
-            let n = if neg {
-                if int_acc == 0 {
-                    -0.0f64
-                } else {
-                    (-int_acc) as f64
-                }
-            } else {
-                int_acc as f64
-            };
+        if fast_ok {
+            // Both `mant` (< 10^15 < 2^53) and `POW10[frac_digits]` (0..=22) are exact f64s,
+            // so a single IEEE-754 division yields bit-exact round-to-nearest-even.
+            let mut n = mant as f64;
+            if frac_digits > 0 {
+                n /= POW10[frac_digits];
+            }
+            if neg {
+                n = -n;
+            }
             return Ok(Value::from_f64(n));
         }
         let s = core::str::from_utf8(&self.bytes[start..self.pos])
@@ -733,15 +757,19 @@ fn alloc_object_fast(
 
 #[inline]
 fn write_escaped_ascii(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(b'"');
     let mut start = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b >= 0x20 && b != b'"' && b != b'\\' {
-            continue;
-        }
+    while start < bytes.len() {
+        let rel = crate::simd::find_json_special(&bytes[start..]);
+        let i = start + rel;
         if i > start {
             out.extend_from_slice(&bytes[start..i]);
         }
+        if i >= bytes.len() {
+            break;
+        }
+        let b = bytes[i];
         match b {
             b'"' => out.extend_from_slice(b"\\\""),
             b'\\' => out.extend_from_slice(b"\\\\"),
@@ -750,15 +778,16 @@ fn write_escaped_ascii(out: &mut Vec<u8>, bytes: &[u8]) {
             b'\t' => out.extend_from_slice(b"\\t"),
             0x08 => out.extend_from_slice(b"\\b"),
             0x0c => out.extend_from_slice(b"\\f"),
-            _ => {
-                let hex = format!("\\u{:04x}", b);
-                out.extend_from_slice(hex.as_bytes());
-            }
+            _ => out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[(b >> 4) as usize],
+                HEX[(b & 0xf) as usize],
+            ]),
         }
         start = i + 1;
-    }
-    if start < bytes.len() {
-        out.extend_from_slice(&bytes[start..]);
     }
     out.push(b'"');
 }
@@ -805,4 +834,71 @@ fn write_i64(out: &mut Vec<u8>, n: i64) {
         tmp[i + 1] = DIGIT_PAIRS[d + 1];
     }
     out.extend_from_slice(&tmp[i..]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::VmConfig;
+
+    #[test]
+    fn json_parse_number_fast_path_matches_ieee754_exact() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let cases = [
+            "0",
+            "-0",
+            "0.0",
+            "-0.0",
+            "1",
+            "-1",
+            "42",
+            "3.14159265358979",
+            "-3.14159265358979",
+            "3.141592653589793",
+            "3.14159265358979323846",
+            "0.1",
+            "0.2",
+            "0.3",
+            "0.000000123456789",
+            "0.0000000000000000000001",
+            "0.00000000000000000000001",
+            "999999999999999",
+            "-999999999999999",
+            "999999999999999.0",
+            "9007199254740991",
+            "9007199254740992",
+            "123456789012345.6",
+            "1.000000000000000",
+            "1.0000000000000001",
+            "123.456789",
+            "-0.0001",
+            "1e10",
+            "-2.5e-7",
+            "1.7976931348623157e308",
+        ];
+        for s in cases {
+            let parsed = json_parse(&mut vm, s).unwrap().as_f64().unwrap();
+            let expected = s.parse::<f64>().unwrap();
+            assert_eq!(
+                parsed.to_bits(),
+                expected.to_bits(),
+                "mismatch for {s}: got {parsed} vs expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_simd_string_roundtrip_escapes_and_utf8() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let long_ascii = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(4);
+        let input = format!(
+            r#"{{"long":"{long_ascii}","esc":"hello \"world\" \\ \n\t\r\b\f\u0001 end","utf8":"café 日本語 🚀 {long_ascii}"}}"#
+        );
+        let val = json_parse(&mut vm, &input).unwrap();
+        let out = json_stringify(&mut vm, val).unwrap();
+        let out_str = vm.format_value(out);
+        let val2 = json_parse(&mut vm, &out_str).unwrap();
+        let out2 = json_stringify(&mut vm, val2).unwrap();
+        assert_eq!(out_str, vm.format_value(out2));
+    }
 }

@@ -16,7 +16,7 @@ use ibex_vm::object::{
     read_own_slot,
 };
 use ibex_vm::shape::PROP_DEFAULT;
-use ibex_vm::string::{heap_string_to_rust, is_all_ascii, value_to_bool};
+use ibex_vm::string::{heap_string_to_rust, value_to_bool};
 use ibex_vm::Vm;
 
 /// Contract schema mirrored from Exact3 (`exact_plan::Shape`).
@@ -114,10 +114,136 @@ fn alloc_nursery_fast(vm: &mut Vm, size: usize) -> Result<HeapPtr32, SeamError> 
     Ok(vm.alloc_gc(size)?)
 }
 
+/// Vectorized ASCII validation directly inside `ibex-seam` (SSE2/AVX2 on x86_64,
+/// NEON on aarch64, portable SWAR fallback) so Contract -> JS string checks stay inlined.
+#[inline]
+pub fn is_ascii_simd(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { is_ascii_avx2(bytes) };
+        }
+        if len >= 16 {
+            return unsafe { is_ascii_sse2(bytes) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            return unsafe { is_ascii_neon(bytes) };
+        }
+    }
+    is_ascii_swar(bytes)
+}
+
+#[inline]
+fn is_ascii_swar(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len >= 8 {
+        let mut i = 0;
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if (w & 0x8080_8080_8080_8080) != 0 {
+                return false;
+            }
+            i += 8;
+        }
+        if i < len {
+            let w = u64::from_ne_bytes(bytes[len - 8..len].try_into().unwrap());
+            if (w & 0x8080_8080_8080_8080) != 0 {
+                return false;
+            }
+        }
+        return true;
+    }
+    if len >= 4 {
+        let a = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+        let b = u32::from_ne_bytes(bytes[len - 4..len].try_into().unwrap());
+        return ((a | b) & 0x8080_8080) == 0;
+    }
+    for &b in bytes {
+        if (b & 0x80) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn is_ascii_sse2(bytes: &[u8]) -> bool {
+    use core::arch::x86_64::*;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    unsafe {
+        let mut i = 0;
+        while i + 16 <= len {
+            let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+            if _mm_movemask_epi8(v) != 0 {
+                return false;
+            }
+            i += 16;
+        }
+        if i < len {
+            let v = _mm_loadu_si128(ptr.add(len - 16) as *const __m128i);
+            if _mm_movemask_epi8(v) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn is_ascii_avx2(bytes: &[u8]) -> bool {
+    use core::arch::x86_64::*;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    unsafe {
+        let mut i = 0;
+        while i + 32 <= len {
+            let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            if _mm256_movemask_epi8(v) != 0 {
+                return false;
+            }
+            i += 32;
+        }
+        if i < len {
+            let v = _mm256_loadu_si256(ptr.add(len - 32) as *const __m256i);
+            if _mm256_movemask_epi8(v) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn is_ascii_neon(bytes: &[u8]) -> bool {
+    use core::arch::aarch64::*;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    unsafe {
+        let mut acc = vdupq_n_u8(0);
+        let mut i = 0;
+        while i + 16 <= len {
+            acc = vorrq_u8(acc, vld1q_u8(ptr.add(i)));
+            i += 16;
+        }
+        if i < len {
+            acc = vorrq_u8(acc, vld1q_u8(ptr.add(len - 16)));
+        }
+        (vmaxvq_u8(acc) & 0x80) == 0
+    }
+}
+
 /// Wrap a Rust string into the VM using the turn's `HostArena` zero-copy fast path for ASCII strings.
 /// Non-ASCII strings transcode cleanly into 2-byte UTF-16 GC strings.
 pub fn intern_host_string(vm: &mut Vm, s: &str) -> Result<Value, SeamError> {
-    if is_all_ascii(s.as_bytes()) {
+    if is_ascii_simd(s.as_bytes()) {
         let bytes = s.as_bytes();
         let len = bytes.len();
         let (data_ptr, byte_len) = vm.heap.begin_host_arena().push_slice(bytes);
@@ -491,5 +617,27 @@ mod tests {
         assert_eq!(read_record_row(&mut vm, &reg, r1).unwrap(), rows[1]);
         assert!(cursor.next_row(&mut vm).unwrap().is_none());
         end_seam_turn(&mut vm).unwrap();
+    }
+
+    #[test]
+    fn seam_is_ascii_simd_handles_all_lengths_and_alignments() {
+        assert!(is_ascii_simd(b""));
+        let mut backing = [b'z'; 160];
+        for align in 0..32 {
+            for len in 0..=72 {
+                let slice = &mut backing[align..align + len];
+                slice.fill(0x7f);
+                assert!(is_ascii_simd(slice));
+                assert!(is_ascii_swar(slice));
+                if len > 0 {
+                    for pos in [0, len / 2, len - 1] {
+                        slice[pos] = 0x80;
+                        assert!(!is_ascii_simd(slice));
+                        assert!(!is_ascii_swar(slice));
+                        slice[pos] = 0x7f;
+                    }
+                }
+            }
+        }
     }
 }

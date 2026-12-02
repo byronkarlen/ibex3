@@ -115,36 +115,19 @@ fn read_u16_le(bytes: &[u8], unit_idx: usize) -> u16 {
 
 #[inline]
 fn find_line_term_latin1(bytes: &[u8], start: usize) -> Option<usize> {
-    bytes[start..]
-        .iter()
-        .position(|&b| b == b'\n' || b == b'\r')
-        .map(|rel| start + rel)
+    crate::simd::find_byte2_simd(&bytes[start..], b'\n', b'\r').map(|rel| start + rel)
 }
 
 #[inline]
 fn find_line_term_utf16(bytes: &[u8], start_unit: usize, len_units: usize) -> Option<usize> {
-    let mut i = start_unit;
-    while i < len_units {
-        let u = read_u16_le(bytes, i);
-        if u == 0x000A || u == 0x000D || u == 0x2028 || u == 0x2029 {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    crate::simd::find_u16_line_term_le_bytes_simd(&bytes[start_unit * 2..len_units * 2])
+        .map(|rel| start_unit + rel)
 }
 
 #[inline]
 fn find_ascii_unit_utf16(bytes: &[u8], start_unit: usize, len_units: usize, needle: u8) -> Option<usize> {
-    let target = needle as u16;
-    let mut i = start_unit;
-    while i < len_units {
-        if read_u16_le(bytes, i) == target {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    crate::simd::find_u16_le_bytes_simd(&bytes[start_unit * 2..len_units * 2], needle as u16)
+        .map(|rel| start_unit + rel)
 }
 
 #[inline]
@@ -315,7 +298,7 @@ impl CompiledRegExp {
             match input {
                 RegExpInput::Latin1(bytes) => {
                     while pos + plen <= len {
-                        let Some(rel) = bytes[pos..].iter().position(|&b| b == first) else {
+                        let Some(rel) = crate::simd::find_byte_simd(&bytes[pos..], first) else {
                             return Ok(false);
                         };
                         pos += rel;

@@ -751,25 +751,82 @@ pub fn call_builtin(
             Ok(Value::from_string(sp))
         }
         BuiltinId::StringIndexOf => {
-            let s = vm.format_value(this_val);
-            let needle = vm.format_value(arg0);
             let from = if arg1.is_undefined() {
                 0usize
             } else {
-                (to_int32(value_to_number(vm, arg1)).max(0)) as usize
+                let n = value_to_number(vm, arg1);
+                if n.is_nan() || n <= 0.0 {
+                    0
+                } else if n >= usize::MAX as f64 {
+                    usize::MAX
+                } else {
+                    n as usize
+                }
             };
-            if from > s.len() {
-                return Ok(Value::from_f64(-1.0));
+            if this_val.is_string() && arg0.is_string() {
+                let idx = unsafe {
+                    crate::string::heap_string_index_of(
+                        vm.heap.cage_base(),
+                        this_val.as_ptr().unwrap(),
+                        arg0.as_ptr().unwrap(),
+                        from,
+                    )
+                };
+                return Ok(Value::from_f64(idx.map(|i| i as f64).unwrap_or(-1.0)));
             }
-            match s[from..].find(&needle) {
-                Some(idx) => Ok(Value::from_f64((from + idx) as f64)),
-                None => Ok(Value::from_f64(-1.0)),
-            }
-        }
-        BuiltinId::StringIncludes => {
             let s = vm.format_value(this_val);
             let needle = vm.format_value(arg0);
-            Ok(Value::from_bool(s.contains(&needle)))
+            if crate::simd::is_ascii_simd(s.as_bytes())
+                && crate::simd::is_ascii_simd(needle.as_bytes())
+            {
+                let idx = crate::string::find_bytes_index_of(s.as_bytes(), needle.as_bytes(), from);
+                return Ok(Value::from_f64(idx.map(|i| i as f64).unwrap_or(-1.0)));
+            }
+            let su: Vec<u16> = s.encode_utf16().collect();
+            let nu: Vec<u16> = needle.encode_utf16().collect();
+            let idx = crate::string::find_u16_index_of(&su, &nu, from);
+            Ok(Value::from_f64(idx.map(|i| i as f64).unwrap_or(-1.0)))
+        }
+        BuiltinId::StringIncludes => {
+            let from = if arg1.is_undefined() {
+                0usize
+            } else {
+                let n = value_to_number(vm, arg1);
+                if n.is_nan() || n <= 0.0 {
+                    0
+                } else if n >= usize::MAX as f64 {
+                    usize::MAX
+                } else {
+                    n as usize
+                }
+            };
+            if this_val.is_string() && arg0.is_string() {
+                let hit = unsafe {
+                    crate::string::heap_string_index_of(
+                        vm.heap.cage_base(),
+                        this_val.as_ptr().unwrap(),
+                        arg0.as_ptr().unwrap(),
+                        from,
+                    )
+                }
+                .is_some();
+                return Ok(Value::from_bool(hit));
+            }
+            let s = vm.format_value(this_val);
+            let needle = vm.format_value(arg0);
+            if crate::simd::is_ascii_simd(s.as_bytes())
+                && crate::simd::is_ascii_simd(needle.as_bytes())
+            {
+                return Ok(Value::from_bool(
+                    crate::string::find_bytes_index_of(s.as_bytes(), needle.as_bytes(), from)
+                        .is_some(),
+                ));
+            }
+            let su: Vec<u16> = s.encode_utf16().collect();
+            let nu: Vec<u16> = needle.encode_utf16().collect();
+            Ok(Value::from_bool(
+                crate::string::find_u16_index_of(&su, &nu, from).is_some(),
+            ))
         }
         BuiltinId::StringStartsWith => {
             let s = vm.format_value(this_val);
