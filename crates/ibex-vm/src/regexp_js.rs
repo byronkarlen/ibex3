@@ -3,12 +3,16 @@
 //!
 //! @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — RegExp JS runtime
 
+use crate::abi::DISPATCH_BUDGET;
+use crate::builtins::BuiltinId;
+use crate::collections::{SYM_ITERATOR, symbol_to_prop_key};
 use crate::object::{
-    alloc_array, alloc_object_with_proto, array_push, put_own_prop_unchecked, value_to_number,
+    alloc_array, alloc_native_fn, alloc_object_with_proto, array_push, get_prop_by_atom,
+    put_own_prop_unchecked, put_prop_with_ic, value_to_number,
 };
 use crate::regexp::{
-    CompiledRegExp, FLAG_D, FLAG_G, FLAG_I, FLAG_M, FLAG_S, FLAG_U, FLAG_Y, RegExpError,
-    RegExpInput, RegExpMatch, flags_to_string, parse_flags,
+    CompiledRegExp, FLAG_D, FLAG_G, FLAG_I, FLAG_M, FLAG_S, FLAG_U, FLAG_Y, MAX_BACKTRACK_STEPS,
+    RegExpError, RegExpInput, RegExpMatch, flags_to_string, parse_flags,
 };
 use crate::regexp_exec::FlatMatches;
 use crate::string::{heap_string_to_rust, string_parts};
@@ -131,25 +135,100 @@ fn slice_heap_string(vm: &mut Vm, str_ptr: HeapPtr32, start: usize, end: usize) 
     Ok(Value::from_string(ptr))
 }
 
+#[inline]
+fn finish_regexp_builtin(vm: &Vm, res: Result<Value, Value>) -> Result<Value, Value> {
+    if vm.state.status == DISPATCH_BUDGET && vm.roots.active_frames > 0 {
+        Ok(Value::UNDEFINED)
+    } else {
+        res
+    }
+}
+
 fn exec_compiled_on_str(
     vm: &mut Vm,
     compiled: &CompiledRegExp,
     str_ptr: HeapPtr32,
     start_index: usize,
 ) -> Result<Option<RegExpMatch>, Value> {
-    let (raw, is_two_byte) = unsafe {
-        let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_ptr);
-        (r, tb)
-    };
-    let input = if is_two_byte {
-        RegExpInput::Utf16(raw)
+    let avail = vm.available_fuel();
+    let host_bounded = avail != u64::MAX && avail <= MAX_BACKTRACK_STEPS as u64;
+    let step_budget = if avail == u64::MAX {
+        MAX_BACKTRACK_STEPS
     } else {
-        RegExpInput::Latin1(raw)
+        avail.min(MAX_BACKTRACK_STEPS as u64) as usize
     };
-    match compiled.exec_at(input, start_index) {
+    let (res, steps_used) = {
+        let (raw, is_two_byte) = unsafe {
+            let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_ptr);
+            (r, tb)
+        };
+        let input = if is_two_byte {
+            RegExpInput::Utf16(raw)
+        } else {
+            RegExpInput::Latin1(raw)
+        };
+        compiled.exec_at_budgeted(input, start_index, step_budget)
+    };
+    let host_exhausted = matches!(res, Err(RegExpError::BudgetExceeded)) && host_bounded;
+    let charge = if host_exhausted {
+        (steps_used as u64).saturating_add(1)
+    } else {
+        steps_used as u64
+    };
+    if vm.charge_runtime_fuel(charge).is_err() {
+        vm.mark_budget_exceeded();
+        return Err(vm.make_range_error("execution budget exceeded"));
+    }
+    match res {
         Ok(m) => Ok(m),
         Err(RegExpError::Syntax(s)) => Err(vm.make_syntax_error(&s)),
-        Err(RegExpError::BudgetExceeded) => Err(vm.make_range_error("RegExp execution budget exceeded")),
+        Err(RegExpError::BudgetExceeded | RegExpError::StackOverflow) => {
+            Err(vm.make_range_error("RegExp execution budget exceeded"))
+        }
+    }
+}
+
+fn exec_all_flat_on_str(
+    vm: &mut Vm,
+    compiled: &CompiledRegExp,
+    str_ptr: HeapPtr32,
+    global: bool,
+) -> Result<FlatMatches, Value> {
+    let avail = vm.available_fuel();
+    let host_bounded = avail != u64::MAX && avail <= MAX_BACKTRACK_STEPS as u64;
+    let step_budget = if avail == u64::MAX {
+        MAX_BACKTRACK_STEPS
+    } else {
+        avail.min(MAX_BACKTRACK_STEPS as u64) as usize
+    };
+    let (res, steps_used) = {
+        let (raw, is_two_byte) = unsafe {
+            let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_ptr);
+            (r, tb)
+        };
+        let input = if is_two_byte {
+            RegExpInput::Utf16(raw)
+        } else {
+            RegExpInput::Latin1(raw)
+        };
+        compiled.exec_all_flat_budgeted(input, global, step_budget)
+    };
+    let host_exhausted = matches!(res, Err(RegExpError::BudgetExceeded)) && host_bounded;
+    let charge = if host_exhausted {
+        (steps_used as u64).saturating_add(1)
+    } else {
+        steps_used as u64
+    };
+    if vm.charge_runtime_fuel(charge).is_err() {
+        vm.mark_budget_exceeded();
+        return Err(vm.make_range_error("execution budget exceeded"));
+    }
+    match res {
+        Ok(flat) => Ok(flat),
+        Err(RegExpError::Syntax(s)) => Err(vm.make_syntax_error(&s)),
+        Err(RegExpError::BudgetExceeded | RegExpError::StackOverflow) => {
+            Err(vm.make_range_error("RegExp execution budget exceeded"))
+        }
     }
 }
 
@@ -356,15 +435,16 @@ pub fn builtin_regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
     vm.push_root(Value::from_string(str_ptr));
     let re_live = vm.root_at(saved).as_ptr().unwrap();
     let str_live = vm.root_at(saved + 1).as_ptr().unwrap();
-    let result = match regexp_builtin_exec(vm, re_live, str_live)? {
-        Some((compiled, m)) => {
+    let result = match regexp_builtin_exec(vm, re_live, str_live) {
+        Ok(Some((compiled, m))) => {
             let s2 = vm.root_at(saved + 1).as_ptr().unwrap();
-            build_match_array(vm, &compiled, s2, &m)?
+            build_match_array(vm, &compiled, s2, &m)
         }
-        None => Value::NULL,
+        Ok(None) => Ok(Value::NULL),
+        Err(e) => Err(e),
     };
     vm.pop_roots(saved);
-    Ok(result)
+    finish_regexp_builtin(vm, result)
 }
 
 /// `RegExp.prototype.test(str)`
@@ -383,9 +463,9 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
     vm.push_root(Value::from_string(str_ptr));
     let re_live = vm.root_at(saved).as_ptr().unwrap();
     let str_live = vm.root_at(saved + 1).as_ptr().unwrap();
-    let hit = regexp_builtin_exec(vm, re_live, str_live)?.is_some();
+    let res = regexp_builtin_exec(vm, re_live, str_live).map(|opt| Value::from_bool(opt.is_some()));
     vm.pop_roots(saved);
-    Ok(Value::from_bool(hit))
+    finish_regexp_builtin(vm, res)
 }
 
 /// `RegExp.prototype.toString()`
@@ -449,33 +529,30 @@ pub fn string_match_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value
     let compiled = get_compiled(vm, re_ptr);
     if (compiled.flags & FLAG_G) == 0 {
         let s_live = vm.root_at(saved).as_ptr().unwrap();
-        let res = match regexp_builtin_exec(vm, re_ptr, s_live)? {
-            Some((c, m)) => {
+        let res = match regexp_builtin_exec(vm, re_ptr, s_live) {
+            Ok(Some((c, m))) => {
                 let s2 = vm.root_at(saved).as_ptr().unwrap();
-                build_match_array(vm, &c, s2, &m)?
+                build_match_array(vm, &c, s2, &m)
             }
-            None => Value::NULL,
+            Ok(None) => Ok(Value::NULL),
+            Err(e) => Err(e),
         };
         vm.pop_roots(saved);
-        return Ok(res);
+        return finish_regexp_builtin(vm, res);
     }
 
-    // Global match: collect all match spans in one zero-alloc pass.
-    set_regexp_last_index(vm, re_ptr, Value::from_f64(0.0))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let flat = {
-        let s_live = vm.root_at(saved).as_ptr().unwrap();
-        let (raw, is_two_byte, _, _) = unsafe { string_parts(vm.heap.cage_base(), s_live) };
-        let input = if is_two_byte {
-            RegExpInput::Utf16(raw)
-        } else {
-            RegExpInput::Latin1(raw)
-        };
-        compiled.exec_all_flat(input, true).map_err(|e| match e {
-            RegExpError::Syntax(s) => vm.make_syntax_error(&s),
-            RegExpError::BudgetExceeded => vm.make_range_error("RegExp execution budget exceeded"),
-        })?
+    // Global match: collect all match spans in one zero-alloc pass under VM fuel.
+    let s_live = vm.root_at(saved).as_ptr().unwrap();
+    let flat = match exec_all_flat_on_str(vm, &compiled, s_live, true) {
+        Ok(f) => f,
+        Err(e) => {
+            vm.pop_roots(saved);
+            return finish_regexp_builtin(vm, Err(e));
+        }
     };
+    let re_live = vm.root_at(saved + 1).as_ptr().unwrap();
+    set_regexp_last_index(vm, re_live, Value::from_f64(0.0))
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
     if flat.is_empty() {
         vm.pop_roots(saved);
         return Ok(Value::NULL);
@@ -495,71 +572,216 @@ pub fn string_match_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value
     Ok(out)
 }
 
-/// `String.prototype.matchAll(regexp)` — returns an Array (iterable!) of match objects.
+/// `String.prototype.matchAll(regexp)` — returns a lazy `RegExpStringIterator` with `.next()`
+/// and `[Symbol.iterator]()`, producing one match per step with terminal exhausted state.
 pub fn string_match_all_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value, Value> {
     let saved = vm.roots.handles.len();
+    vm.push_root(arg);
     let str_ptr = ensure_str_ptr(vm, this)?;
-    vm.push_root(Value::from_string(str_ptr));
-    let re_val = if is_regexp(vm, arg) {
-        let flags = unsafe { (*(vm.heap.ptr_to_raw(arg.as_ptr().unwrap()) as *const RegExpCell)).flags };
+    let arg_live = vm.root_at(saved);
+    vm.set_root(saved, Value::from_string(str_ptr));
+
+    // Clone RegExp (preserving initial `lastIndex`) so iteration never mutates the caller's RegExp.
+    let matcher_val = if is_regexp(vm, arg_live) {
+        let re_ptr = arg_live.as_ptr().unwrap();
+        let (compiled_id, src_ptr, flags, start_sv) = unsafe {
+            let c = &*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell);
+            (c.header.extra, c.source, c.flags, c.last_index)
+        };
         if (flags & FLAG_G) == 0 {
             vm.pop_roots(saved);
             return Err(vm.make_type_error("String.prototype.matchAll called with a non-global RegExp"));
         }
-        arg
+        let start_idx = to_length(vm, vm.unpack_small_value(start_sv));
+        let src_root = vm.push_root(Value::from_string(src_ptr));
+        let clone_ptr = vm
+            .alloc_gc(core::mem::size_of::<RegExpCell>())
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let src_live = vm.root_at(src_root).as_ptr().unwrap();
+        let proto = vm.roots.intrinsics.regexp_proto;
+        unsafe {
+            let cell = vm.heap.ptr_to_raw(clone_ptr) as *mut RegExpCell;
+            (*cell).header = CellHeader::new(CellKind::RegExp, 0, 0, compiled_id);
+            (*cell).proto = proto;
+            (*cell).source = src_live;
+            (*cell).flags = flags;
+            (*cell).last_index = SmallValue::from_smi(0).unwrap();
+            (*cell).props = HeapPtr32::NULL;
+            (*cell).pad = 0;
+        }
+        vm.pop_roots(src_root);
+        let clone_val = Value::from_object(clone_ptr);
+        let c_root = vm.push_root(clone_val);
+        set_regexp_last_index(vm, clone_ptr, Value::from_f64(start_idx as f64))
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        vm.root_at(c_root)
     } else {
-        let pat = if arg.is_undefined() {
+        let pat = if arg_live.is_undefined() {
             String::new()
         } else {
-            vm.format_value(arg)
+            vm.format_value(arg_live)
         };
-        alloc_regexp(vm, &pat, "g")?
+        let re_v = alloc_regexp(vm, &pat, "g")?;
+        vm.push_root(re_v);
+        re_v
     };
-    vm.push_root(re_val);
+    let _ = matcher_val;
+    // Stack: saved = str, saved + 1 = matcher_re
 
-    let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
-    let compiled = get_compiled(vm, re_ptr);
-    let unicode = (compiled.flags & FLAG_U) != 0;
-    let start_sv = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).last_index };
-    let mut pos = to_length(vm, vm.unpack_small_value(start_sv));
-    let str_len = unsafe { string_parts(vm.heap.cage_base(), vm.root_at(saved).as_ptr().unwrap()).2 as usize };
-
-    let out_arr = alloc_array(vm, 4, ElementsKind::PackedValues)
+    let op = vm.roots.intrinsics.object_proto;
+    let iter_obj = alloc_object_with_proto(vm, op, 6)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let out_root = vm.push_root(Value::from_object(out_arr));
+    let iter_root = vm.push_root(Value::from_object(iter_obj));
 
-    while pos <= str_len {
-        let s_live = vm.root_at(saved).as_ptr().unwrap();
-        let Some(m) = exec_compiled_on_str(vm, &compiled, s_live, pos)? else {
-            break;
-        };
-        let s_live2 = vm.root_at(saved).as_ptr().unwrap();
-        let marr = build_match_array(vm, &compiled, s_live2, &m)?;
-        array_push(vm, vm.root_at(out_root).as_ptr().unwrap(), marr)
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
-        if m.start == m.end {
-            pos = advance_str_index(vm, vm.root_at(saved).as_ptr().unwrap(), m.end, unicode);
-        } else {
-            pos = m.end;
-        }
-    }
-    let out = vm.root_at(out_root);
+    let next_fn = alloc_native_fn(vm, BuiltinId::StringMatchAll as u32, "next", 1)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let a_next = vm.roots.atoms.intern("next");
+    put_own_prop_unchecked(
+        vm,
+        vm.root_at(iter_root).as_ptr().unwrap(),
+        a_next,
+        Value::from_object(next_fn),
+    )
+    .map_err(|_| vm.make_range_error("Out of memory"))?;
+
+    let self_fn = alloc_native_fn(vm, BuiltinId::ReturnThis as u32, "[Symbol.iterator]", 0)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let a_iter = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_ITERATOR));
+    put_own_prop_unchecked(
+        vm,
+        vm.root_at(iter_root).as_ptr().unwrap(),
+        a_iter,
+        Value::from_object(self_fn),
+    )
+    .map_err(|_| vm.make_range_error("Out of memory"))?;
+
+    let a_re = vm.roots.atoms.intern("\0@ma_re");
+    let a_str = vm.roots.atoms.intern("\0@ma_str");
+    let a_done = vm.roots.atoms.intern("\0@ma_done");
+    put_own_prop_unchecked(
+        vm,
+        vm.root_at(iter_root).as_ptr().unwrap(),
+        a_re,
+        vm.root_at(saved + 1),
+    )
+    .map_err(|_| vm.make_range_error("Out of memory"))?;
+    put_own_prop_unchecked(
+        vm,
+        vm.root_at(iter_root).as_ptr().unwrap(),
+        a_str,
+        vm.root_at(saved),
+    )
+    .map_err(|_| vm.make_range_error("Out of memory"))?;
+    put_own_prop_unchecked(
+        vm,
+        vm.root_at(iter_root).as_ptr().unwrap(),
+        a_done,
+        Value::FALSE,
+    )
+    .map_err(|_| vm.make_range_error("Out of memory"))?;
+
+    let out = vm.root_at(iter_root);
     vm.pop_roots(saved);
     Ok(out)
+}
+
+fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, Value> {
+    let saved = vm.push_root(value);
+    let op = vm.roots.intrinsics.object_proto;
+    let res_obj = alloc_object_with_proto(vm, op, 2)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let r_root = vm.push_root(Value::from_object(res_obj));
+    let a_val = vm.roots.atoms.intern("value");
+    let a_done = vm.roots.atoms.intern("done");
+    put_own_prop_unchecked(
+        vm,
+        vm.root_at(r_root).as_ptr().unwrap(),
+        a_val,
+        vm.root_at(saved),
+    )
+    .map_err(|_| vm.make_range_error("Out of memory"))?;
+    put_own_prop_unchecked(
+        vm,
+        vm.root_at(r_root).as_ptr().unwrap(),
+        a_done,
+        Value::from_bool(done),
+    )
+    .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let out = vm.root_at(r_root);
+    vm.pop_roots(saved);
+    Ok(out)
+}
+
+/// `%RegExpStringIteratorPrototype%.next()`
+pub fn regexp_match_all_iter_next(vm: &mut Vm, this: Value) -> Result<Value, Value> {
+    if !this.is_object() {
+        return Err(vm.make_type_error("RegExpStringIterator.prototype.next requires an object"));
+    }
+    let a_done = vm.roots.atoms.intern("\0@ma_done");
+    let done_val = get_prop_by_atom(vm, this, a_done);
+    if !done_val.is_bool() {
+        return Err(
+            vm.make_type_error("RegExpStringIterator.prototype.next requires a RegExpStringIterator"),
+        );
+    }
+    if done_val == Value::TRUE {
+        return make_iter_result(vm, Value::UNDEFINED, true);
+    }
+    let a_re = vm.roots.atoms.intern("\0@ma_re");
+    let a_str = vm.roots.atoms.intern("\0@ma_str");
+    let re_val = get_prop_by_atom(vm, this, a_re);
+    let str_val = get_prop_by_atom(vm, this, a_str);
+    if !is_regexp(vm, re_val) || !str_val.is_string() {
+        return Err(
+            vm.make_type_error("RegExpStringIterator.prototype.next requires a RegExpStringIterator"),
+        );
+    }
+
+    let saved = vm.push_root(this);
+    vm.push_root(re_val);
+    vm.push_root(str_val);
+
+    let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
+    let str_ptr = vm.root_at(saved + 2).as_ptr().unwrap();
+    let res = match regexp_builtin_exec(vm, re_ptr, str_ptr) {
+        Ok(Some((compiled, m))) => {
+            if m.start == m.end {
+                let unicode = (compiled.flags & FLAG_U) != 0;
+                let s_live = vm.root_at(saved + 2).as_ptr().unwrap();
+                let next_idx = advance_str_index(vm, s_live, m.end, unicode);
+                let re_live = vm.root_at(saved + 1).as_ptr().unwrap();
+                set_regexp_last_index(vm, re_live, Value::from_f64(next_idx as f64))
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+            }
+            let s_live = vm.root_at(saved + 2).as_ptr().unwrap();
+            let marr = build_match_array(vm, &compiled, s_live, &m)?;
+            make_iter_result(vm, marr, false)
+        }
+        Ok(None) => {
+            let this_live = vm.root_at(saved);
+            put_prop_with_ic(vm, this_live, a_done, Value::TRUE, None)?;
+            make_iter_result(vm, Value::UNDEFINED, true)
+        }
+        Err(e) => Err(e),
+    };
+    vm.pop_roots(saved);
+    finish_regexp_builtin(vm, res)
 }
 
 /// `String.prototype.search(regexp)`
 pub fn string_search_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value, Value> {
     let saved = vm.roots.handles.len();
+    vm.push_root(arg);
     let str_ptr = ensure_str_ptr(vm, this)?;
-    vm.push_root(Value::from_string(str_ptr));
-    let re_val = if is_regexp(vm, arg) {
-        arg
+    let arg_live = vm.root_at(saved);
+    vm.set_root(saved, Value::from_string(str_ptr));
+    let re_val = if is_regexp(vm, arg_live) {
+        arg_live
     } else {
-        let pat = if arg.is_undefined() {
+        let pat = if arg_live.is_undefined() {
             String::new()
         } else {
-            vm.format_value(arg)
+            vm.format_value(arg_live)
         };
         alloc_regexp(vm, &pat, "")?
     };
@@ -568,12 +790,14 @@ pub fn string_search_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Valu
     let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
     let compiled = get_compiled(vm, re_ptr);
     let s_live = vm.root_at(saved).as_ptr().unwrap();
-    let idx = match exec_compiled_on_str(vm, &compiled, s_live, 0)? {
-        Some(m) => m.start as f64,
-        None => -1.0,
-    };
+    let res = exec_compiled_on_str(vm, &compiled, s_live, 0).map(|opt| {
+        Value::from_f64(match opt {
+            Some(m) => m.start as f64,
+            None => -1.0,
+        })
+    });
     vm.pop_roots(saved);
-    Ok(Value::from_f64(idx))
+    finish_regexp_builtin(vm, res)
 }
 
 fn expand_replacement(
@@ -708,7 +932,13 @@ pub fn string_replace_regexp(
         let start_sv = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).last_index };
         let start_pos = to_length(vm, vm.unpack_small_value(start_sv));
         let s_live = vm.root_at(saved).as_ptr().unwrap();
-        let m_opt = exec_compiled_on_str(vm, &compiled, s_live, start_pos)?;
+        let m_opt = match exec_compiled_on_str(vm, &compiled, s_live, start_pos) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return finish_regexp_builtin(vm, Err(e));
+            }
+        };
         let re_live = vm.root_at(saved + 1).as_ptr().unwrap();
         let new_li = m_opt.as_ref().map_or(0, |m| m.end);
         set_regexp_last_index(vm, re_live, Value::from_f64(new_li as f64))
@@ -734,16 +964,13 @@ pub fn string_replace_regexp(
         }
     } else {
         let s_live = vm.root_at(saved).as_ptr().unwrap();
-        let (raw, is_two_byte, _, _) = unsafe { string_parts(vm.heap.cage_base(), s_live) };
-        let input = if is_two_byte {
-            RegExpInput::Utf16(raw)
-        } else {
-            RegExpInput::Latin1(raw)
-        };
-        compiled.exec_all_flat(input, global).map_err(|e| match e {
-            RegExpError::Syntax(s) => vm.make_syntax_error(&s),
-            RegExpError::BudgetExceeded => vm.make_range_error("RegExp execution budget exceeded"),
-        })?
+        match exec_all_flat_on_str(vm, &compiled, s_live, global) {
+            Ok(f) => f,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return finish_regexp_builtin(vm, Err(e));
+            }
+        }
     };
     if global {
         let re_live = vm.root_at(saved + 1).as_ptr().unwrap();
@@ -840,7 +1067,13 @@ pub fn string_replace_regexp(
             let cb = vm.root_at(saved + 2);
             let res = vm.call_value(cb, Value::UNDEFINED, &call_args);
             vm.pop_roots(arg_base);
-            let res = res?;
+            let res = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.pop_roots(saved);
+                    return finish_regexp_builtin(vm, Err(e));
+                }
+            };
             out.push_str(&vm.format_value(res));
         } else {
             out.push_str(&expand_replacement(&repl_str, &full_str, &compiled, &m, &u2b));
@@ -1076,7 +1309,14 @@ pub fn string_split_regexp(
     let str_len = unsafe { string_parts(vm.heap.cage_base(), vm.root_at(saved).as_ptr().unwrap()).2 as usize };
     if str_len == 0 {
         let s_live = vm.root_at(saved).as_ptr().unwrap();
-        if exec_compiled_on_str(vm, &compiled, s_live, 0)?.is_none() {
+        let hit = match exec_compiled_on_str(vm, &compiled, s_live, 0) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return finish_regexp_builtin(vm, Err(e));
+            }
+        };
+        if hit.is_none() {
             let empty_s = vm.root_at(saved);
             array_push(vm, vm.root_at(arr_root).as_ptr().unwrap(), empty_s)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -1091,7 +1331,13 @@ pub fn string_split_regexp(
     let mut pos = 0usize;
     while pos < str_len && count < limit {
         let s_live = vm.root_at(saved).as_ptr().unwrap();
-        let Some(m) = exec_compiled_on_str(vm, &compiled, s_live, pos)? else {
+        let Some(m) = (match exec_compiled_on_str(vm, &compiled, s_live, pos) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return finish_regexp_builtin(vm, Err(e));
+            }
+        }) else {
             break;
         };
         if m.start >= str_len {

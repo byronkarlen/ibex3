@@ -1,6 +1,7 @@
 # Promise.finally discards the promise returned by cleanup
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Updated Promise.prototype.finally to adopt and await Promise.resolve(onFinally()) before forwarding the original outcome or cleanup rejection.
 **Systems:** VM, Promises
 **Severity:** P2
 **Author:** Codex

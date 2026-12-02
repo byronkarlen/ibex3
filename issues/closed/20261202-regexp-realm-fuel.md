@@ -1,6 +1,7 @@
 # RegExp matching never charges the embedding VM’s fuel budget
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Threaded host VM fuel through RegExp exec/test/match/matchAll/search/replace/split with exact step accounting and DISPATCH_BUDGET exhaustion.
 **Systems:** VM, RegExp, Fuel
 **Severity:** P1
 **Author:** Codex

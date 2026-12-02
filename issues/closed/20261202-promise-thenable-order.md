@@ -1,6 +1,7 @@
 # Promise resolution invokes a thenable before the current job finishes
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Enqueued thenable .then invocation as an async PromiseResolveThenableJob preserving one-shot resolver state and property-read ordering.
 **Systems:** VM, Promises
 **Severity:** P1
 **Author:** Codex

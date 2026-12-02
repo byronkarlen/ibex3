@@ -1,6 +1,7 @@
 # String.matchAll returns an eager array without the iterator next method
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Replaced eager array matchAll with a lazy RegExpStringIterator implementing .next(), [Symbol.iterator](), terminal exhaustion, and Unicode empty advances.
 **Systems:** VM, RegExp, Iterators
 **Severity:** P2
 **Author:** Codex

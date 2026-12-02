@@ -1,6 +1,7 @@
 # Number-to-string formatting uses Rust’s exponent thresholds
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Implemented ECMA-262 shortest round-tripping Number::toString(10) exponent thresholds in js_f64_to_string.
 **Systems:** VM, Strings, Numbers
 **Severity:** P2
 **Author:** Codex

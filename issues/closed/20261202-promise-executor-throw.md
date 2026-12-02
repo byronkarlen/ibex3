@@ -1,6 +1,7 @@
 # An executor exception escapes new Promise and bypasses first-resolution semantics
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Consumed handled DISPATCH_THROW in new Promise and routed executor exceptions through the original one-shot reject callback.
 **Systems:** VM, Promises, Exceptions
 **Severity:** P1
 **Author:** Codex

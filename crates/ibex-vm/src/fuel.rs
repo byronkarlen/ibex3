@@ -5,9 +5,17 @@
 use crate::abi::{
     DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR, VmState,
 };
+use crate::promise::{
+    DrainStepOutcome, PROMISE_REJECTED, drain_microtasks_stepped, resolve_promise, settle_promise,
+};
 use crate::vm::{DEFAULT_FUEL_SLICE, RunOutcome, Vm, VmError, ibex_dispatch_enter};
 use ibex_heap::{CellHeader, CellKind, ClosureCell};
 use ibex_value::{HeapPtr32, Value};
+
+pub(crate) const TURN_IDLE: u32 = 0;
+pub(crate) const TURN_PAUSED_MODULE: u32 = 1;
+pub(crate) const TURN_PAUSED_DRAIN_QUEUE: u32 = 2;
+pub(crate) const TURN_PAUSED_DRAIN_FRAME: u32 = 3;
 
 impl Vm {
     /// Exact deterministic fuel units spent in this VM so far (identical across x86_64 and arm64).
@@ -26,6 +34,50 @@ impl Vm {
     pub fn set_fuel_budget(&mut self, budget: u64) {
         self.state.fuel_remaining_u64 = budget;
         self.state.fuel_remaining = budget.min(u32::MAX as u64) as u32;
+    }
+
+    /// Total fuel currently available (active dispatch slice + reserve), or `u64::MAX` if unlimited.
+    #[inline]
+    pub(crate) fn available_fuel(&self) -> u64 {
+        if self.state.fuel_remaining_u64 == u64::MAX {
+            u64::MAX
+        } else {
+            let slice_left = self.state.fuel_budget_left.min(self.state.fuel_slice_granted) as u64;
+            self.state.fuel_remaining_u64.saturating_add(slice_left)
+        }
+    }
+
+    /// Charge `units` of fuel from a Rust runtime helper that may be invoked either
+    /// directly or from inside an active `dispatch.c` fuel slice (e.g. RegExp builtins).
+    #[inline]
+    pub(crate) fn charge_runtime_fuel(&mut self, units: u64) -> Result<(), VmError> {
+        if self.state.fuel_remaining_u64 == u64::MAX {
+            self.state.fuel_spent = self.state.fuel_spent.saturating_add(units);
+            return Ok(());
+        }
+        let in_slice = self.state.fuel_slice_granted > 0;
+        if in_slice {
+            self.settle_fuel_slice();
+        }
+        let res = self.charge_fuel(units);
+        if in_slice && res.is_ok() {
+            let _ = self.take_fuel_slice();
+        }
+        res
+    }
+
+    /// Record `DISPATCH_BUDGET` pause state when a native runtime helper exhausts host fuel.
+    pub(crate) fn mark_budget_exceeded(&mut self) {
+        self.state.status = DISPATCH_BUDGET;
+        self.state.fuel_budget_left = 0;
+        self.state.fuel_slice_granted = 0;
+        if self.roots.active_frames > 0 && !self.state.fp.is_null() && !self.state.funcs.is_null() {
+            unsafe {
+                let fp = &*self.state.fp;
+                self.state.paused_regs = fp.regs;
+                self.state.paused_ics = (*self.state.funcs.add(fp.fn_id as usize)).ics;
+            }
+        }
     }
 
     /// Charge `units` of deterministic fuel from Rust runtime helpers (microtasks, RegExp, JSON).
@@ -75,9 +127,10 @@ impl Vm {
     }
 
     /// Load and execute an `.ibc` module with resumable fuel stepping.
-    /// Returns `Ok(RunOutcome::OutOfFuel)` if budget expires mid-execution; call
-    /// `resume_with_fuel(extra)` to continue from the exact paused bytecode instruction!
+    /// Returns `Ok(RunOutcome::OutOfFuel)` if budget expires mid-execution or while draining
+    /// microtasks; call `resume_with_fuel(extra)` to continue cleanly until `Completed`.
     pub fn run_module_stepped(&mut self, ibc_bytes: Vec<u8>) -> Result<RunOutcome, VmError> {
+        self.clear_paused_turn();
         self.load_module(ibc_bytes)?;
         let entry_fn = self.module.as_ref().unwrap().entry_func;
         let code_ptr = self.ensure_verified(entry_fn)?;
@@ -96,75 +149,223 @@ impl Vm {
         let closure_val = Value::from_object(cl_ptr);
         let this_val = Value::from_object(self.roots.intrinsics.global_obj);
         match self.enter_closure_inner(entry_fn, code_ptr, closure_val, this_val, &[], true)? {
-            RunOutcome::OutOfFuel => Ok(RunOutcome::OutOfFuel),
-            RunOutcome::Completed(res) => {
-                let saved = self.push_root(res);
-                self.drain_microtasks()?;
-                let final_res = self.root_at(saved);
-                self.pop_roots(saved);
-                Ok(RunOutcome::Completed(final_res))
+            RunOutcome::OutOfFuel => {
+                self.state.pad0 = TURN_PAUSED_MODULE;
+                Ok(RunOutcome::OutOfFuel)
             }
+            RunOutcome::Completed(res) => self.begin_drain_phase(res),
         }
     }
 
     /// Resume a module previously paused with `RunOutcome::OutOfFuel`, adding `extra_fuel` units.
     pub fn resume_with_fuel(&mut self, extra_fuel: u64) -> Result<RunOutcome, VmError> {
-        if self.state.paused_regs.is_null() || self.state.cur_ip.is_null() {
-            return Err(VmError::Internal("no paused execution to resume".into()));
-        }
-        if self.state.fuel_remaining_u64 != u64::MAX {
-            self.state.fuel_remaining_u64 = self.state.fuel_remaining_u64.saturating_add(extra_fuel);
-        }
-        let slice = self.take_fuel_slice();
-        if slice == 0 {
-            return Ok(RunOutcome::OutOfFuel);
-        }
-        self.state.status = DISPATCH_OK;
-        self.state.vm_ptr = (self as *mut Vm) as *mut core::ffi::c_void;
-        self.sync_state_from_heap();
-
-        let state_ptr: *mut VmState = &mut *self.state;
-        let ip = self.state.cur_ip;
-        let regs_ptr = self.state.paused_regs;
-        let cage_ptr = self.state.cage_base;
-        let ics_ptr = self.state.paused_ics;
-        let status = unsafe {
-            ibex_dispatch_enter(state_ptr, ip, regs_ptr, cage_ptr, ics_ptr, slice)
+        let phase = if self.state.pad0 == TURN_IDLE
+            && !self.state.paused_regs.is_null()
+            && !self.state.cur_ip.is_null()
+        {
+            // Compatibility with callers (e.g. AOT stepped entry) that pause directly via
+            // `enter_closure_inner(..., true)` without setting `pad0`.
+            TURN_PAUSED_MODULE
+        } else {
+            self.state.pad0
         };
-        self.settle_fuel_slice();
-        self.sync_heap_from_state();
 
-        match status {
-            DISPATCH_BUDGET => Ok(RunOutcome::OutOfFuel),
-            DISPATCH_OK => {
-                self.reset_paused_frames();
-                let res = self.state.return_val;
-                let saved = self.push_root(res);
-                self.drain_microtasks()?;
-                let final_res = self.root_at(saved);
-                self.pop_roots(saved);
+        match phase {
+            TURN_IDLE => Err(VmError::Internal("no paused execution to resume".into())),
+            TURN_PAUSED_DRAIN_QUEUE => {
+                if self.state.fuel_remaining_u64 != u64::MAX {
+                    self.state.fuel_remaining_u64 =
+                        self.state.fuel_remaining_u64.saturating_add(extra_fuel);
+                }
+                self.continue_drain_phase()
+            }
+            TURN_PAUSED_MODULE | TURN_PAUSED_DRAIN_FRAME => {
+                if self.state.paused_regs.is_null() || self.state.cur_ip.is_null() {
+                    self.clear_paused_turn();
+                    return Err(VmError::Internal("no paused execution to resume".into()));
+                }
+                if self.state.fuel_remaining_u64 != u64::MAX {
+                    self.state.fuel_remaining_u64 =
+                        self.state.fuel_remaining_u64.saturating_add(extra_fuel);
+                }
+                let slice = self.take_fuel_slice();
+                if slice == 0 {
+                    return Ok(RunOutcome::OutOfFuel);
+                }
+                self.state.status = DISPATCH_OK;
+                self.state.vm_ptr = (self as *mut Vm) as *mut core::ffi::c_void;
+                self.sync_state_from_heap();
+
+                let state_ptr: *mut VmState = &mut *self.state;
+                let ip = self.state.cur_ip;
+                let regs_ptr = self.state.paused_regs;
+                let cage_ptr = self.state.cage_base;
+                let ics_ptr = self.state.paused_ics;
+                let status = unsafe {
+                    ibex_dispatch_enter(state_ptr, ip, regs_ptr, cage_ptr, ics_ptr, slice)
+                };
+                self.settle_fuel_slice();
+                self.sync_heap_from_state();
+
+                if phase == TURN_PAUSED_MODULE {
+                    match status {
+                        DISPATCH_BUDGET => {
+                            self.state.pad0 = TURN_PAUSED_MODULE;
+                            Ok(RunOutcome::OutOfFuel)
+                        }
+                        DISPATCH_OK => {
+                            self.reset_paused_frames();
+                            self.state.pad0 = TURN_IDLE;
+                            let res = self.state.return_val;
+                            self.begin_drain_phase(res)
+                        }
+                        DISPATCH_THROW => {
+                            self.reset_paused_frames();
+                            self.state.pad0 = TURN_IDLE;
+                            let exc = self.state.exception;
+                            self.roots.pending_exception = exc;
+                            let msg = self.format_value(exc);
+                            Err(VmError::Thrown(msg))
+                        }
+                        DISPATCH_OOM => {
+                            self.reset_paused_frames();
+                            self.state.pad0 = TURN_IDLE;
+                            Err(VmError::OutOfMemory)
+                        }
+                        DISPATCH_VERIFY_ERR => {
+                            self.reset_paused_frames();
+                            self.state.pad0 = TURN_IDLE;
+                            Err(VmError::Verify("bytecode verification failed".into()))
+                        }
+                        other => {
+                            self.reset_paused_frames();
+                            self.state.pad0 = TURN_IDLE;
+                            Err(VmError::Internal(format!("unexpected dispatch status {other}")))
+                        }
+                    }
+                } else {
+                    // Resuming a paused microtask JS closure frame!
+                    match status {
+                        DISPATCH_BUDGET => {
+                            self.state.pad0 = TURN_PAUSED_DRAIN_FRAME;
+                            Ok(RunOutcome::OutOfFuel)
+                        }
+                        DISPATCH_OK => {
+                            self.reset_paused_frames();
+                            let ret = self.state.return_val;
+                            let base = self.state.pad1 as usize;
+                            let child_val = self.root_at(base + 1);
+                            self.set_root(base + 1, Value::UNDEFINED);
+                            if child_val.is_object() {
+                                let child_ptr = child_val.as_ptr().unwrap();
+                                if resolve_promise(self, child_ptr, ret).is_err() {
+                                    self.clear_paused_turn();
+                                    return Err(VmError::OutOfMemory);
+                                }
+                            }
+                            self.continue_drain_phase()
+                        }
+                        DISPATCH_THROW => {
+                            self.reset_paused_frames();
+                            let exc = self.state.exception;
+                            self.state.status = DISPATCH_OK;
+                            self.state.exception = Value::UNDEFINED;
+                            let base = self.state.pad1 as usize;
+                            let child_val = self.root_at(base + 1);
+                            self.set_root(base + 1, Value::UNDEFINED);
+                            if child_val.is_object() {
+                                let child_ptr = child_val.as_ptr().unwrap();
+                                if settle_promise(self, child_ptr, PROMISE_REJECTED, exc).is_err() {
+                                    self.clear_paused_turn();
+                                    return Err(VmError::OutOfMemory);
+                                }
+                                self.continue_drain_phase()
+                            } else {
+                                self.roots.pending_exception = exc;
+                                let msg = self.format_value(exc);
+                                self.clear_paused_turn();
+                                Err(VmError::Thrown(msg))
+                            }
+                        }
+                        DISPATCH_OOM => {
+                            self.clear_paused_turn();
+                            Err(VmError::OutOfMemory)
+                        }
+                        DISPATCH_VERIFY_ERR => {
+                            self.clear_paused_turn();
+                            Err(VmError::Verify("bytecode verification failed".into()))
+                        }
+                        other => {
+                            self.clear_paused_turn();
+                            Err(VmError::Internal(format!("unexpected dispatch status {other}")))
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.clear_paused_turn();
+                Err(VmError::Internal("no paused execution to resume".into()))
+            }
+        }
+    }
+
+    fn begin_drain_phase(&mut self, res: Value) -> Result<RunOutcome, VmError> {
+        if self.roots.microtasks.is_empty() {
+            self.state.pad0 = TURN_IDLE;
+            return Ok(RunOutcome::Completed(res));
+        }
+        let base = self.roots.handles.len();
+        self.state.pad1 = base as u32;
+        self.push_root(res);
+        self.push_root(Value::UNDEFINED); // slot for active microtask child promise
+        self.continue_drain_phase()
+    }
+
+    fn continue_drain_phase(&mut self) -> Result<RunOutcome, VmError> {
+        match drain_microtasks_stepped(self, true) {
+            Ok(DrainStepOutcome::Done) => {
+                let base = self.state.pad1 as usize;
+                let final_res = self.root_at(base);
+                self.pop_roots(base);
+                self.state.pad0 = TURN_IDLE;
+                self.state.pad1 = 0;
                 Ok(RunOutcome::Completed(final_res))
             }
-            DISPATCH_THROW => {
-                self.reset_paused_frames();
-                let exc = self.state.exception;
-                self.roots.pending_exception = exc;
-                let msg = self.format_value(exc);
-                Err(VmError::Thrown(msg))
+            Ok(DrainStepOutcome::PausedQueue) => {
+                self.state.pad0 = TURN_PAUSED_DRAIN_QUEUE;
+                Ok(RunOutcome::OutOfFuel)
             }
-            DISPATCH_OOM => {
-                self.reset_paused_frames();
-                Err(VmError::OutOfMemory)
+            Ok(DrainStepOutcome::PausedFrame(child)) => {
+                let base = self.state.pad1 as usize;
+                let child_val = if child.is_null() {
+                    Value::UNDEFINED
+                } else {
+                    Value::from_object(child)
+                };
+                self.set_root(base + 1, child_val);
+                self.state.pad0 = TURN_PAUSED_DRAIN_FRAME;
+                Ok(RunOutcome::OutOfFuel)
             }
-            DISPATCH_VERIFY_ERR => {
-                self.reset_paused_frames();
-                Err(VmError::Verify("bytecode verification failed".into()))
-            }
-            other => {
-                self.reset_paused_frames();
-                Err(VmError::Internal(format!("unexpected dispatch status {other}")))
+            Err(e) => {
+                self.clear_paused_turn();
+                Err(e)
             }
         }
+    }
+
+    fn clear_paused_turn(&mut self) {
+        if matches!(
+            self.state.pad0,
+            TURN_PAUSED_DRAIN_QUEUE | TURN_PAUSED_DRAIN_FRAME
+        ) {
+            let base = self.state.pad1 as usize;
+            if base <= self.roots.handles.len() {
+                self.pop_roots(base);
+            }
+        }
+        self.state.pad0 = TURN_IDLE;
+        self.state.pad1 = 0;
+        self.reset_paused_frames();
     }
 
     #[inline]
@@ -175,5 +376,143 @@ impl Vm {
         self.state.cur_ip = core::ptr::null();
         self.state.paused_regs = core::ptr::null_mut();
         self.state.paused_ics = core::ptr::null_mut();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::VmConfig;
+    use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
+
+    /// Build bytecode for:
+    /// `globalThis.done = 0; queueMicrotask(() => { globalThis.done = 1 }); queueMicrotask(() => { globalThis.done = 2 });`
+    fn build_two_microtasks_module() -> Vec<u8> {
+        let mut mb = ModuleBuilder::new();
+        let s_main = mb.intern_string("main");
+        let s_cb1 = mb.intern_string("cb1");
+        let s_cb2 = mb.intern_string("cb2");
+        let s_done = mb.intern_string("done") as u16;
+        let s_qm = mb.intern_string("queueMicrotask") as u16;
+
+        // fn#0: () => { globalThis.done = 1; }
+        let mut e1 = Emitter::new();
+        e1.emit_u8_i32(Opcode::LoadI32, 0, 1);
+        e1.emit_u8_u16_u8(Opcode::PutGlobalById, 0, s_done, 0);
+        e1.emit_u8(Opcode::LoadUndef, 0);
+        e1.emit_u8(Opcode::Ret, 0);
+        let f1 = mb.add_function(FuncBuild {
+            name_str: s_cb1,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 1,
+            num_upvalues: 0,
+            flags: 0,
+            code: e1.finish(),
+            handlers: vec![],
+        });
+
+        // fn#1: () => { globalThis.done = 2; }
+        let mut e2 = Emitter::new();
+        e2.emit_u8_i32(Opcode::LoadI32, 0, 2);
+        e2.emit_u8_u16_u8(Opcode::PutGlobalById, 0, s_done, 0);
+        e2.emit_u8(Opcode::LoadUndef, 0);
+        e2.emit_u8(Opcode::Ret, 0);
+        let f2 = mb.add_function(FuncBuild {
+            name_str: s_cb2,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 1,
+            num_upvalues: 0,
+            flags: 0,
+            code: e2.finish(),
+            handlers: vec![],
+        });
+
+        // entry: globalThis.done = 0; queueMicrotask(f1); queueMicrotask(f2); return 42;
+        let mut em = Emitter::new();
+        em.emit_u8(Opcode::LoadZero, 0);
+        em.emit_u8_u16_u8(Opcode::PutGlobalById, 0, s_done, 0);
+        em.emit_u8_u16_u8(Opcode::GetGlobalById, 1, s_qm, 1);
+        em.emit_u8_u16_u8(Opcode::NewClosure, 2, f1, 0);
+        em.emit_u8_u8_u8(Opcode::Call1, 3, 1, 2);
+        em.emit_u8_u16_u8(Opcode::NewClosure, 2, f2, 0);
+        em.emit_u8_u8_u8(Opcode::Call1, 3, 1, 2);
+        em.emit_u8_i32(Opcode::LoadI32, 0, 42);
+        em.emit_u8(Opcode::Ret, 0);
+        let fm = mb.add_function(FuncBuild {
+            name_str: s_main,
+            num_regs: 4,
+            num_params: 0,
+            num_ics: 2,
+            num_upvalues: 0,
+            flags: 0,
+            code: em.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(fm as u32);
+        mb.finish()
+    }
+
+    #[test]
+    fn microtask_fuel_pause_and_resume_never_drops_jobs() {
+        let bytes = build_two_microtasks_module();
+
+        // Fuel = 1: pauses cleanly (OutOfFuel, NOT Err), then resume finishes BOTH jobs!
+        let mut vm1 = Vm::new(VmConfig {
+            fuel_budget: 1,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let out1 = vm1.run_module_stepped(bytes.clone()).unwrap();
+        assert!(matches!(out1, RunOutcome::OutOfFuel));
+        assert_eq!(vm1.get_global("done").as_f64(), Some(0.0));
+        let done1 = vm1.resume_with_fuel(8).unwrap();
+        assert!(matches!(done1, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
+        assert_eq!(vm1.get_global("done").as_f64(), Some(2.0));
+        assert!(vm1.roots.microtasks.is_empty());
+        // Calling resume after completion reports no paused execution.
+        assert!(vm1.resume_with_fuel(1).is_err());
+
+        // Fuel = 2: MUST pause before job2 completes (NOT return Completed with done=1!).
+        let mut vm2 = Vm::new(VmConfig {
+            fuel_budget: 2,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let out2 = vm2.run_module_stepped(bytes.clone()).unwrap();
+        assert!(matches!(out2, RunOutcome::OutOfFuel));
+        assert_eq!(vm2.get_global("done").as_f64(), Some(1.0));
+        let done2 = vm2.resume_with_fuel(1).unwrap();
+        assert!(matches!(done2, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
+        assert_eq!(vm2.get_global("done").as_f64(), Some(2.0));
+        assert!(vm2.roots.microtasks.is_empty());
+
+        // Fuel = 3: completes both jobs in one turn.
+        let mut vm3 = Vm::new(VmConfig {
+            fuel_budget: 3,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let out3 = vm3.run_module_stepped(bytes.clone()).unwrap();
+        assert!(matches!(out3, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
+        assert_eq!(vm3.get_global("done").as_f64(), Some(2.0));
+
+        // Fuel = 0 stepping 1 unit at a time finishes every queued job exactly once.
+        let mut vm0 = Vm::new(VmConfig {
+            fuel_budget: 0,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let mut out = vm0.run_module_stepped(bytes).unwrap();
+        let mut steps = 0u32;
+        while matches!(out, RunOutcome::OutOfFuel) {
+            steps += 1;
+            assert!(steps < 16);
+            out = vm0.resume_with_fuel(1).unwrap();
+        }
+        assert!(matches!(out, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
+        assert_eq!(vm0.get_global("done").as_f64(), Some(2.0));
+        assert!(vm0.roots.microtasks.is_empty());
     }
 }

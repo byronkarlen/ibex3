@@ -1150,14 +1150,24 @@ pub fn call_builtin(
             Ok(Value::UNDEFINED)
         }
         BuiltinId::BoundCallback => {
-            crate::builtins_extra::invoke_bound_callback(vm, bound_cap, this_val, args)
+            if let Some(res) = crate::promise::try_invoke_promise_finally_cb(vm, bound_cap, args) {
+                res
+            } else {
+                crate::builtins_extra::invoke_bound_callback(vm, bound_cap, this_val, args)
+            }
         }
         BuiltinId::RegExpCtor => crate::regexp_js::builtin_regexp_ctor(vm, args),
         BuiltinId::RegExpExec => crate::regexp_js::builtin_regexp_exec(vm, this_val, args),
         BuiltinId::RegExpTest => crate::regexp_js::builtin_regexp_test(vm, this_val, args),
         BuiltinId::RegExpToString => crate::regexp_js::builtin_regexp_to_string(vm, this_val),
         BuiltinId::StringMatch => crate::regexp_js::string_match_regexp(vm, this_val, arg0),
-        BuiltinId::StringMatchAll => crate::regexp_js::string_match_all_regexp(vm, this_val, arg0),
+        BuiltinId::StringMatchAll => {
+            if bound_cap == 1 {
+                crate::regexp_js::regexp_match_all_iter_next(vm, this_val)
+            } else {
+                crate::regexp_js::string_match_all_regexp(vm, this_val, arg0)
+            }
+        }
         BuiltinId::StringSearch => crate::regexp_js::string_search_regexp(vm, this_val, arg0),
         BuiltinId::BigIntCtor => crate::bigint::builtin_bigint_ctor(vm, args),
         BuiltinId::BigIntToString => {
@@ -1177,7 +1187,13 @@ pub fn call_builtin(
             Ok(Value::from_string(p))
         }
         BuiltinId::PromiseCtor => crate::promise::builtin_promise_ctor(vm, args),
-        BuiltinId::PromiseResolve => crate::promise::builtin_promise_resolve(vm, args),
+        BuiltinId::PromiseResolve => {
+            if bound_cap == 1 {
+                crate::promise::invoke_resolve_thenable_job(vm, this_val, args)
+            } else {
+                crate::promise::builtin_promise_resolve(vm, args)
+            }
+        }
         BuiltinId::PromiseReject => crate::promise::builtin_promise_reject(vm, args),
         BuiltinId::PromiseAll => crate::promise::builtin_promise_combinator(vm, 0, args),
         BuiltinId::PromiseRace => crate::promise::builtin_promise_combinator(vm, 1, args),
@@ -1186,7 +1202,9 @@ pub fn call_builtin(
         BuiltinId::PromiseWithResolvers => crate::promise::builtin_promise_with_resolvers(vm),
         BuiltinId::PromiseThen => crate::promise::builtin_promise_then(vm, this_val, args),
         BuiltinId::PromiseCatch => crate::promise::builtin_promise_catch(vm, this_val, args),
-        BuiltinId::PromiseFinally => crate::promise::builtin_promise_finally(vm, this_val, args),
+        BuiltinId::PromiseFinally => {
+            crate::promise::builtin_promise_finally(vm, this_val, args, bound_cap)
+        }
         BuiltinId::QueueMicrotask => crate::promise::builtin_queue_microtask(vm, args),
         BuiltinId::MapCtor => crate::collections::builtin_map_ctor(vm, args),
         BuiltinId::MapGet => crate::collections::builtin_map_method(vm, this_val, args, 0),

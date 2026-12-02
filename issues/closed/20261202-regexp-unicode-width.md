@@ -1,6 +1,7 @@
 # Unicode RegExp atoms consume half a supplementary character
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Added Unicode code-point decoding, advancement, and backtracking across Dot, Class, shorthands, and quantified ops in /u mode.
 **Systems:** VM, RegExp, Strings
 **Severity:** P2
 **Author:** Codex

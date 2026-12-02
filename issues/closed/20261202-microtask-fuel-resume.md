@@ -1,6 +1,7 @@
 # Fuel exhaustion can drop a microtask and report successful completion
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Added resumable microtask-drain turn states in fuel.rs and pausable drain_microtasks_stepped so fuel exhaustion never drops jobs or misreports completion.
 **Systems:** VM, Fuel, Promises
 **Severity:** P1
 **Author:** Codex

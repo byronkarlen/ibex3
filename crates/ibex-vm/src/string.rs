@@ -430,7 +430,7 @@ pub fn alloc_utf16_string(
     alloc_utf16_raw_bytes(heap, raw_bytes, roots)
 }
 
-/// Format an `f64` following JS `Number.prototype.toString(10)` rules.
+/// Format an `f64` following ECMAScript `Number::toString(x, 10)` rules (ECMA-262 §6.1.6.1.20).
 pub fn js_f64_to_string(n: f64) -> String {
     if n.is_nan() {
         return "NaN".to_owned();
@@ -449,7 +449,58 @@ pub fn js_f64_to_string(n: f64) -> String {
     if (i as f64) == n && i.abs() < 1_000_000_000_000_000 {
         return i.to_string();
     }
-    format!("{n}")
+
+    // Rust's `{:e}` formats the shortest round-tripping decimal representation
+    // with round-half-to-even tie-breaking; apply ECMA-262 exponent thresholds.
+    let neg = n.is_sign_negative();
+    let abs = n.abs();
+    let sci = format!("{abs:e}");
+    let (mantissa, exp_str) = sci.split_once('e').expect("scientific format contains 'e'");
+    let exp: i32 = exp_str.parse().expect("valid exponent");
+    let mut digits = String::with_capacity(24);
+    for b in mantissa.bytes() {
+        if b != b'.' {
+            digits.push(b as char);
+        }
+    }
+    let k = digits.len() as i32;
+    let dec_exp = exp + 1;
+
+    let mut out = String::with_capacity(32);
+    if neg {
+        out.push('-');
+    }
+    if k <= dec_exp && dec_exp <= 21 {
+        out.push_str(&digits);
+        for _ in 0..(dec_exp - k) {
+            out.push('0');
+        }
+    } else if dec_exp > 0 && dec_exp <= 21 {
+        let split = dec_exp as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else if dec_exp > -6 && dec_exp <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-dec_exp) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if exp >= 0 {
+            out.push('+');
+        } else {
+            out.push('-');
+        }
+        out.push_str(&exp.unsigned_abs().to_string());
+    }
+    out
 }
 
 /// Parse a string into a JS `f64` (`ToNumber(string)`).
@@ -603,5 +654,42 @@ mod tests {
             assert_eq!(heap_string_index_of(base, p(r_hu), p(r_nau), 0), Some(38));
         }
         vm.pop_roots(r_ha);
+    }
+
+    #[test]
+    fn ecmascript_number_to_string_formatting_and_keys() {
+        // Boundary exponents, signs, and shortest round-tripping values (Issue 8).
+        assert_eq!(js_f64_to_string(1e21), "1e+21");
+        assert_eq!(js_f64_to_string(-1e21), "-1e+21");
+        assert_eq!(js_f64_to_string(1e20), "100000000000000000000");
+        assert_eq!(js_f64_to_string(-1e20), "-100000000000000000000");
+        assert_eq!(js_f64_to_string(9.999_999_999_999_999e20), "999999999999999900000");
+        assert_eq!(js_f64_to_string(1.23e21), "1.23e+21");
+        assert_eq!(js_f64_to_string(1e-7), "1e-7");
+        assert_eq!(js_f64_to_string(-1e-7), "-1e-7");
+        assert_eq!(js_f64_to_string(1e-6), "0.000001");
+        assert_eq!(js_f64_to_string(-1e-6), "-0.000001");
+        assert_eq!(js_f64_to_string(1.23e-7), "1.23e-7");
+        assert_eq!(js_f64_to_string(1.23e-6), "0.00000123");
+        assert_eq!(js_f64_to_string(-0.0), "0");
+        assert_eq!(js_f64_to_string(0.0), "0");
+        assert_eq!(js_f64_to_string(f64::NAN), "NaN");
+        assert_eq!(js_f64_to_string(f64::INFINITY), "Infinity");
+        assert_eq!(js_f64_to_string(f64::NEG_INFINITY), "-Infinity");
+        assert_eq!(js_f64_to_string(f64::MAX), "1.7976931348623157e+308");
+        assert_eq!(js_f64_to_string(f64::from_bits(1)), "5e-324");
+        assert_eq!(js_f64_to_string(0.1 + 0.2), "0.30000000000000004");
+        assert_eq!(js_f64_to_string(9_007_199_254_740_991.0), "9007199254740991");
+
+        // Property keys and JSON serialization both inherit ECMAScript formatting.
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let a_big = crate::collections::prop_key_to_atom(&mut vm, Value::from_f64(1e21));
+        let a_small = crate::collections::prop_key_to_atom(&mut vm, Value::from_f64(1e-7));
+        assert_eq!(vm.roots.atoms.get_str(a_big), "1e+21");
+        assert_eq!(vm.roots.atoms.get_str(a_small), "1e-7");
+        let j_big = crate::json::json_stringify(&mut vm, Value::from_f64(1e21)).unwrap();
+        assert_eq!(vm.format_value(j_big), "1e+21");
+        let j_small = crate::json::json_stringify(&mut vm, Value::from_f64(1e-7)).unwrap();
+        assert_eq!(vm.format_value(j_small), "1e-7");
     }
 }
