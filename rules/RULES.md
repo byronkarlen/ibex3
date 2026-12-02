@@ -1,8 +1,6 @@
 # Rules
 
-<!-- TEMPLATE. Fill the bracketed values. Keep this file under 700 words, forever. -->
-
-**<What this project optimizes for, in one line.>**
+**ibex3 is Exact3's JS/TS VM: at least as fast as Hermes on boot and execution, with zero-copy Rust and Contract data sharing.**
 
 Speed is the constraint. Everything below exists to keep the edit-to-verified loop short
 and to stop this repository accreting apparatus faster than anyone can remove it.
@@ -47,11 +45,10 @@ building; tighten or loosen them deliberately, in this file, with a reason.
 | Test what you just changed | 30s |
 | Blocking gate suite | 60s |
 | Full build, warm cache | 5 min |
-| **<the product latency that actually matters>** | **required — you must name one** |
+| **Cold boot and execution vs Hermes (reference suite)** | **≤ 1.0× Hermes** |
 
-The last row has no default and cannot be left blank: `caps` fails until it names a real
-measurement. A stack that ships opinions about your build and none about your product is
-just vocabulary.
+The product row is measured against Hermes on the same pinned workloads and hardware.
+Tighten to absolute millisecond ceilings once the reference benchmark suite lands.
 
 ## Scope
 
