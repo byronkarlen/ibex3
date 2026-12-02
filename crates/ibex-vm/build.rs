@@ -4,6 +4,8 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=src/dispatch.c");
     println!("cargo:rerun-if-changed=src/dispatch_abi.h");
+    println!("cargo:rerun-if-env-changed=IBEX_PGO_GEN");
+    println!("cargo:rerun-if-env-changed=IBEX_PGO_USE");
 
     let mut build = cc::Build::new();
     build.file("src/dispatch.c");
@@ -33,6 +35,27 @@ fn main() {
     if target_arch == "x86_64" || target_arch == "aarch64" {
         // Computed goto keeps vm/ip/regs/cage/ics/budget in registers with ZERO per-op prologue/epilogue!
         build.define("IBEX_USE_CGOTO", "1");
+    }
+
+    // Optional Clang frontend PGO for dispatch.c (kept separate from Rust's LLVM PGO so
+    // mismatched system Clang vs rustc-bundled LLVM versions never collide).
+    let pgo_gen = env::var("IBEX_PGO_GEN").ok().filter(|s| !s.is_empty());
+    let pgo_use = env::var("IBEX_PGO_USE").ok().filter(|s| !s.is_empty());
+
+    if pgo_gen.is_some() && pgo_use.is_some() {
+        panic!("IBEX_PGO_GEN and IBEX_PGO_USE cannot both be set");
+    }
+    if let Some(gen_path) = pgo_gen {
+        if gen_path.ends_with(".profraw") {
+            build.flag(format!("-fprofile-instr-generate={gen_path}"));
+        } else {
+            build.flag(format!("-fprofile-instr-generate={gen_path}/c-%p-%m.profraw"));
+        }
+    } else if let Some(use_path) = pgo_use {
+        println!("cargo:rerun-if-changed={use_path}");
+        build.flag(format!("-fprofile-instr-use={use_path}"));
+        build.flag_if_supported("-Wno-profile-instr-unprofiled");
+        build.flag_if_supported("-Wno-profile-instr-out-of-date");
     }
 
     build.compile("ibex_dispatch");
