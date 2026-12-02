@@ -1,7 +1,7 @@
 # LLP 0003: Full ES2024 Runtime, RegExp Engine, Optional `eval`, and Snapshots
 
 **Type:** RFC
-**Status:** Draft
+**Status:** Active
 **Systems:** VM, Heap, Compiler, RegExp, CapSec, Snapshots
 **Author:** Charlie Cheever
 **Date:** 2026-12-02
@@ -82,3 +82,13 @@ Because `ibex-heap` stores every in-cage pointer as a relocatable 32-bit byte of
 - **Binary size gate:** Default `ibex3` (with `Promise`, `Map`, `Set`, `BigInt`, `Proxy`, `RegExp`, snapshots — no `eval`) stays **`< 1.0 MiB`** stripped (still >7× smaller than Hermes).
 - **Performance gate:** No regression on any of the 20 Phase 1 benchmarks (`<= 1.0×` Hermes on boot, execution, and RSS), plus `j6` (Markdown RegExp) beating Hermes.
 - **Correctness & safety gate:** Differential JS/TS conformance suite vs Node & Hermes (150+ tests), `IBEX_GC_STRESS=1`, Clang ASan/UBSan on `dispatch.c`, and all 6 Lean 4 targets (`formal/ lake build` with 0 `sorry`).
+
+## 7. Implementation & audit summary (2026-12-02)
+
+All five RFC subsystems are implemented, benchmarked, and hardened:
+
+- **GC cells (`ibex-heap` + `ibex-vm`):** `BigInt` (`bigint.rs`), `Promise` + microtask FIFO with fuel charging (`promise.rs`), `Map`/`Set`/`WeakMap`/`WeakSet` with ephemeron fixpoint in minor & major GC including Symbol keys (`collections.rs`, `gc.rs`), `Proxy`/`Reflect` (`proxy.rs`), and `RegExp` (`regexp.rs`, `regexp_exec.rs`, `regexp_js.rs`).
+- **Pure-Rust UTF-16/Latin-1 `RegExp` engine:** Full UTF-16 & Latin-1 fast paths (multiline `^`, literal prefix scan, `PossessiveClass`/`PossessiveDot`, `exec_all_flat`, zero-copy UTF-16 replacement), accelerating `j6-marked` from `8.27 ms` to **`0.69 ms`** (**3.87× faster than Hermes**, beating Bun).
+- **Optional link-by-use `eval` (`--features eval`):** Verified cleanly compiling with `cargo check -p ibex-cli --features eval`; default stripped `ibex3` binary links zero compiler bytes (**0.87 MiB**).
+- **Relocatable `IBS0` snapshots (`snapshot.rs`):** Compacts old-gen, verifies no reachable `HostCap`, checks `old_start` geometry, and rebinds external pointers on restore.
+- **Three-family blind code review:** Independently audited by Claude, Gemini, and Codex (`gpt-6.2-astra`) on `49f8a72`; all P0/P1 findings (GC rooting in RegExp/collections/constructors/templates, `inline_cap` PIC guards, `sync_epoch_and_caches` nursery safety, array-hole OOB check, JSON surrogate/cycle/depth hardening, WeakMap Symbol ephemerons, re-entrant fuel slice accounting, and C UB fixes) fixed and regression-tested (`tests/conformance.mjs` 39/39 pass, `IBEX_GC_STRESS=1` green, Clang UBSan green).

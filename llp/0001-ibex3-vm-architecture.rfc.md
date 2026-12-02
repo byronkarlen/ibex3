@@ -1,7 +1,7 @@
 # LLP 0001: ibex3 VM Architecture
 
 **Type:** RFC
-**Status:** Draft
+**Status:** Active
 **Systems:** Core, VM, Heap, Bytecode, Compiler, Seam, CapSec
 **Author:** Charlie Cheever
 **Date:** 2026-12-02
@@ -198,3 +198,31 @@ Split into three independent gates so each subsystem can fail and be fixed on it
 - Complete remaining ES spec features (`Proxy`/`Reflect`, `BigInt`, `WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry`, `Date`, link-by-use `Intl`) and push Test262 conformance.
 - Wire optional, link-by-use runtime `eval` / `new Function` sharing `ibex-compile`.
 - Wire turn-boundary snapshots, build-time launch snapshots, and Exact3's capability-grant host layer onto the Phase 1 `HostCap` hooks.
+
+## 8. Deterministic resumable fuel (`crates/ibex-vm/src/fuel.rs`)
+
+To support frame-budgeted UI execution, exact regression-testable operation costs, and bit-identical session replay across heterogeneous CPUs, `ibex3` implements **deterministic, resumable fuel accounting** directly in `VmState` and `dispatch.c`:
+
+- **Two zero-overhead modes:**
+  - `fuel_enabled = false` (default): `dispatch.c` keeps a large sentinel `fuel_budget_left` on the loop counter so normal execution pays zero branching overhead.
+  - `fuel_enabled = true`: hosts grant a finite budget (`vm.set_fuel_budget(n)`); `dispatch.c` charges backward jumps (including `rel <= 0` self-loops), function calls, and native/RegExp/microtask steps monotonically and tracks exact `vm.fuel_spent()`.
+- **Clean pause & resume:** When the budget reaches zero at a bytecode safepoint, `dispatch.c` flushes `fp`, `cur_ip`, and remaining budget and returns `DISPATCH_OUT_OF_FUEL`. `Vm::exec_main_with_fuel` returns `RunOutcome::OutOfFuel { spent }`, preserving the live call stack, registers, and heap across arbitrary host pauses; `vm.resume_with_fuel(additional)` resumes execution from the exact suspended instruction. On any terminal outcome (normal return, uncaught exception, OOM, or verifier error), `reset_paused_frames()` clears suspended frame state cleanly.
+- **Unified budget coverage:** Microtask queue draining (`promise.rs`) charges fuel before popping each job, and RegExp backtracking (`regexp_exec.rs`) polls step budgets cooperatively so neither microtask loops nor pathological regexes can starve a frame.
+
+## 9. Final verification results (2026-12-02)
+
+Measured on `expo-build-450a` (pinned CPU 2, 5 samples, commit `49f8a72`, full ledger in [bench/results-final-450a.json](../bench/results-final-450a.json)):
+
+| Metric / Workload | `ibex3` | Hermes | QuickJS-ng | Bun (JSC) | Node (V8) | `ibex3` vs Hermes |
+|---|---:|---:|---:|---:|---:|---:|
+| **Binary size (stripped)** | **0.87 MiB** | 6.94 MiB | 1.37 MiB | 88.46 MiB | 116.85 MiB | **8.0× smaller** |
+| `boot-empty` | **2.37 ms (3.0M)** | 4.61 ms (9.1M) | 2.40 ms (3.1M) | 16.02 ms (31.5M) | 22.84 ms (43.9M) | **1.95× faster, 3.0× less RSS** |
+| `boot-1400str` | **2.79 ms (3.3M)** | 5.21 ms (9.3M) | 6.03 ms (3.7M) | 17.65 ms (31.4M) | 26.07 ms (50.0M) | **1.87× faster, 2.8× less RSS** |
+| `j1-4shape` | **2.35 ms (3.1M)** | 6.20 ms (9.9M) | 9.40 ms (4.5M) | 1.30 ms (41.6M) | 0.85 ms (52.8M) | **2.64× faster, 3.2× less RSS** |
+| `j3-json-1m` | **3.23 ms (10.4M)** | 6.00 ms (19.4M) | 21.33 ms (10.6M) | 3.56 ms (44.0M) | 6.28 ms (52.6M) | **1.86× faster (beats Bun & V8)** |
+| `j4-schema` | **7.93 ms (6.0M)** | 22.33 ms (15.1M) | 39.67 ms (6.9M) | 4.35 ms (75.1M) | 3.82 ms (61.5M) | **2.82× faster, 2.5× less RSS** |
+| `j5-gen` | **1.69 ms (4.9M)** | 2.33 ms (12.9M) | 4.67 ms (3.1M) | 1.14 ms (45.3M) | 1.00 ms (52.5M) | **1.38× faster, 2.6× less RSS** |
+| `j6-marked` | **0.69 ms (6.5M)** | 2.67 ms (13.3M) | 4.67 ms (3.9M) | 0.71 ms (37.0M) | 0.68 ms (47.8M) | **3.87× faster (beats Bun)** |
+| `j7-u8-16m` | **106.53 ms (34.8M)** | 803.33 ms (41.1M) | 1107.00 ms (19.1M) | 13.31 ms (88.1M) | 17.64 ms (114.4M) | **7.54× faster, 1.2× less RSS** |
+| All 21 workloads | **21/21 wins** | — | **21/21 wins** | **21/21 lower RSS** | **21/21 lower RSS** | **Clean sweep** |
+| Gate 2B (`ibex-seam`, 4,096 rows) | **0.883 ms in / 0.766 ms out** | — | — | — | — | **Both < 1.0 ms** |

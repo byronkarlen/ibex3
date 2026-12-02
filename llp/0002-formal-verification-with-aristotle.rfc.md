@@ -1,7 +1,7 @@
 # LLP 0002: Formal Verification with Lean 4 and Aristotle
 
 **Type:** RFC
-**Status:** Draft
+**Status:** Active
 **Systems:** Verification, Value, Bytecode, Heap, VM, CapSec
 **Author:** Charlie Cheever
 **Date:** 2026-12-02
@@ -55,3 +55,14 @@ Trying to formally verify every line of ECMAScript built-ins (`Intl`, `Date`, `R
 
 - Do not block Phase 1/2 speed milestones on proving properties of full ECMAScript built-ins (`Intl`, `Date`, `RegExp`, etc.) — Test262 and Hermes/Bun/V8 differential testing govern those.
 - Do not constrain the hot `musttail` / SIMD runtime paths to be pure-extractable Rust; keep the extractable/provable boundary clean so proofs *justify* the fast paths rather than handicapping them.
+
+## 5. Verification ledger (2026-12-02)
+
+All **6/6** formal verification targets are implemented in `formal/IbexFormal/` (`leanprover/lean4:v4.34.1`) and machine-checked locally by `cd formal && lake build` with **0 `sorry`** and zero custom axioms:
+
+- **Target 1 (`Value.lean`):** Bit-level tag disjointness of `Value` and `SmallValue`, canonical NaN / `-0.0` preservation, `pack`/`unpack` bijection, and unforgeability of pointers and `HostCap`.
+- **Target 2 (`Verifier.lean`):** Bytecode verifier soundness — accepted functions satisfy opcode-boundary, jump-target, register-index, constant/IC/function-index, and exception-range invariants.
+- **Target 3 (`GC.lean`):** Generational GC Cheney evacuation reachability preservation and single-compare write-barrier completeness (`old → young` edge capture).
+- **Target 4 (`CapSec.lean`):** `HostCap` unforgeability, `immutable_prototype` direct-mutation rejection with override-safe derived `[[Set]]`, and `indirect_eval_cannot_escalate`.
+- **Target 5 (`PIC.lean`):** 4-entry polymorphic inline cache (`PIC_OWN_INLINE`, `PIC_PROTO_INLINE`, `PIC_ABSENT`) equivalence with `OrdinaryGet`/`OrdinarySet` under `proto_epoch` invalidation.
+- **Target 6 (`CoreISA.lean` + `crates/ibex-vm/tests/lean_differential.rs`):** Native-compiled executable Lean 4 register-machine oracle tested differentially against `ibex-vm` (passing in normal, `IBEX_GC_STRESS=1`, and Clang UBSan modes).
