@@ -426,16 +426,27 @@ pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
 /// Set prototype of an object (`Object.setPrototypeOf`), respecting `immutable_prototype` / `frozen`.
 pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -> Result<(), Value> {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(obj_ptr) as *const CellHeader) };
-    if hdr.kind() == Some(CellKind::Object) {
-        if vm.shapes.is_frozen(hdr.extra) || vm.shapes.is_immutable_proto(hdr.extra) {
-            return Err(vm.make_type_error("Cannot set prototype of frozen or immutable object"));
+    match hdr.kind() {
+        Some(CellKind::Object) => {
+            if vm.shapes.is_frozen(hdr.extra) || vm.shapes.is_immutable_proto(hdr.extra) {
+                return Err(vm.make_type_error("Cannot set prototype of frozen or immutable object"));
+            }
+            unsafe {
+                (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ObjectCell)).proto = new_proto;
+            }
+            vm.heap.write_barrier_ptr(obj_ptr, new_proto);
+            vm.shapes.bump_proto_epoch();
+            vm.sync_state_from_heap();
         }
-        unsafe {
-            (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ObjectCell)).proto = new_proto;
+        Some(CellKind::Closure) => {
+            unsafe {
+                (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ClosureCell)).proto = new_proto;
+            }
+            vm.heap.write_barrier_ptr(obj_ptr, new_proto);
+            vm.shapes.bump_proto_epoch();
+            vm.sync_state_from_heap();
         }
-        vm.heap.write_barrier_ptr(obj_ptr, new_proto);
-        vm.shapes.bump_proto_epoch();
-        vm.sync_state_from_heap();
+        _ => {}
     }
     Ok(())
 }
@@ -651,6 +662,15 @@ fn lookup_proto_chain(
                 return read_own_slot(vm, cur, desc.slot);
             }
             cur = unsafe { (*(raw as *const ObjectCell)).proto };
+        } else if hdr.kind() == Some(CellKind::Closure) {
+            let cl = unsafe { &*(raw as *const ClosureCell) };
+            if !cl.props.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(cl.props) as *const ObjectCell)).header.extra };
+                if let Some(desc) = vm.shapes.lookup(ps, atom) {
+                    return read_own_slot(vm, cl.props, desc.slot);
+                }
+            }
+            cur = cl.proto;
         } else {
             break;
         }

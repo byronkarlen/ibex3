@@ -40,6 +40,7 @@ pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
         "j3-json-1m" => 69,
         "j4-schema" => 236,
         "j5-gen" => 222,
+        "j6-marked" => 120,
         "j7-u8-16m" => 24,
         "m-loop" => 29,
         "m-call0" | "m-call1" => 39,

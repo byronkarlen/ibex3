@@ -473,7 +473,7 @@ fn every_canonical_benchmark_verifies() {
                     "{id}: full canonical answer"
                 );
                 crate::optimization_tests::assert_workload_shape(id, &bytes);
-                if !matches!(id, "j3-json-1m" | "j7-u8-16m") {
+                if !matches!(id, "j3-json-1m" | "j6-marked" | "j7-u8-16m") {
                     let reduced = source
                         .replace("i < 1000000", "i < 32")
                         .replace("i < 10000", "i < 32")
@@ -518,6 +518,6 @@ fn every_canonical_benchmark_verifies() {
         count += 1;
         remaining = &remaining[newline + 1 + length..];
     }
-    assert_eq!(count, 20, "canonical benchmark coverage changed");
+    assert_eq!(count, 21, "canonical benchmark coverage changed");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

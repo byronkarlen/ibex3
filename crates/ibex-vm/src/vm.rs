@@ -1095,6 +1095,11 @@ impl Vm {
             (fm.num_regs as usize, fm.ics)
         };
 
+        // Sync fp -> active_frames first so re-entrant native calls from depth >= 2
+        // (e.g. Function.prototype.call, Array.map, Promise executor, Proxy traps)
+        // place the nested frame strictly ABOVE all active C-dispatch frames!
+        self.sync_heap_from_state();
+
         // Compute disjoint register base above any currently active frame (for re-entrant calls!)
         let prev_active = self.roots.active_frames;
         let prev_entry_fp = self.state.entry_fp;
