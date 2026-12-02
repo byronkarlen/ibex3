@@ -309,7 +309,7 @@ pub const SMI_MAX: i32 = (1 << 28) - 1;
 pub const MAX_SMALL_ID: u32 = (1 << 28) - 1;
 
 impl SmallValue {
-    pub const EMPTY: Self = Self((0 << 3) | STAG_IMMEDIATE);
+    pub const EMPTY: Self = Self(STAG_IMMEDIATE);
     pub const UNDEFINED: Self = Self((1 << 3) | STAG_IMMEDIATE);
     pub const NULL: Self = Self((2 << 3) | STAG_IMMEDIATE);
     pub const FALSE: Self = Self((3 << 3) | STAG_IMMEDIATE);

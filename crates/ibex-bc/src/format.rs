@@ -1,0 +1,592 @@
+//! Binary `.ibc` AOT bytecode container: builder and zero-copy mmap-able `ModuleView`.
+//!
+//! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — zero-copy mmap-able .ibc format
+
+use crate::opcode::Opcode;
+
+pub const IBC_MAGIC: [u8; 4] = *b"IBC0";
+pub const IBC_VERSION: u16 = 1;
+
+/// Fixed 64-byte header at offset 0 of every `.ibc` artifact.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct IbcHeader {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub flags: u16,
+    pub num_functions: u32,
+    pub entry_func: u32,
+    pub strings_off: u32,
+    pub num_strings: u32,
+    pub consts_off: u32,
+    pub num_consts: u32,
+    pub obj_tmpls_off: u32,
+    pub num_obj_tmpls: u32,
+    pub arr_tmpls_off: u32,
+    pub num_arr_tmpls: u32,
+    pub funcs_off: u32,
+    pub code_off: u32,
+    pub code_len: u32,
+    pub exc_off: u32,
+    pub num_exc: u32,
+}
+
+pub const HEADER_SIZE: usize = 68;
+
+/// Metadata for one compiled function inside `.ibc` (28 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FunctionMeta {
+    pub code_off: u32,
+    pub code_len: u32,
+    pub name_str: u32,
+    pub exc_start: u32,
+    pub exc_count: u16,
+    pub num_regs: u16,
+    pub num_params: u16,
+    pub num_ics: u16,
+    pub num_upvalues: u16,
+    pub flags: u16,
+}
+
+pub const FUNC_META_SIZE: usize = 28;
+
+/// Exception handler entry (12 bytes): if throw happens in `[try_start, try_end)`, jump to
+/// `handler_pc` and store exception into `exc_reg`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ExceptionHandler {
+    pub try_start: u32,
+    pub try_end: u32,
+    pub handler_pc: u32,
+    pub exc_reg: u16,
+    pub pad: u16,
+}
+
+pub const EXC_SIZE: usize = 16;
+
+/// Constant value stored in literal templates (`NewObjectWithBuffer` / `NewArrayWithBuffer`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum LiteralConst {
+    Undefined,
+    Null,
+    Bool(bool),
+    F64(f64),
+    Str(u32),
+}
+
+impl LiteralConst {
+    fn encode(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::Undefined => {
+                out.push(0);
+                out.extend_from_slice(&0u64.to_le_bytes());
+            }
+            Self::Null => {
+                out.push(1);
+                out.extend_from_slice(&0u64.to_le_bytes());
+            }
+            Self::Bool(b) => {
+                out.push(2);
+                out.extend_from_slice(&(b as u64).to_le_bytes());
+            }
+            Self::F64(n) => {
+                out.push(3);
+                out.extend_from_slice(&n.to_bits().to_le_bytes());
+            }
+            Self::Str(id) => {
+                out.push(4);
+                out.extend_from_slice(&(id as u64).to_le_bytes());
+            }
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 9 {
+            return None;
+        }
+        let payload = u64::from_le_bytes(bytes[1..9].try_into().ok()?);
+        match bytes[0] {
+            0 => Some(Self::Undefined),
+            1 => Some(Self::Null),
+            2 => Some(Self::Bool(payload != 0)),
+            3 => Some(Self::F64(f64::from_bits(payload))),
+            4 => Some(Self::Str(payload as u32)),
+            _ => None,
+        }
+    }
+}
+
+/// Fluent builder for constructing a valid `.ibc` module artifact.
+#[derive(Default)]
+pub struct ModuleBuilder {
+    strings: Vec<(String, bool)>,
+    string_map: std::collections::HashMap<String, u32>,
+    consts: Vec<f64>,
+    obj_tmpls: Vec<Vec<(u32, LiteralConst)>>,
+    arr_tmpls: Vec<Vec<LiteralConst>>,
+    funcs: Vec<FuncBuild>,
+    entry_func: u32,
+}
+
+pub struct FuncBuild {
+    pub name_str: u32,
+    pub num_regs: u16,
+    pub num_params: u16,
+    pub num_ics: u16,
+    pub num_upvalues: u16,
+    pub flags: u16,
+    pub code: Vec<u8>,
+    pub handlers: Vec<ExceptionHandler>,
+}
+
+impl ModuleBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn intern_string(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.string_map.get(s) {
+            return id;
+        }
+        let id = self.strings.len() as u32;
+        let is_two_byte = !s.is_ascii();
+        self.strings.push((s.to_owned(), is_two_byte));
+        self.string_map.insert(s.to_owned(), id);
+        id
+    }
+
+    pub fn add_const_f64(&mut self, v: f64) -> u16 {
+        let bits = v.to_bits();
+        if let Some(pos) = self.consts.iter().position(|c| c.to_bits() == bits) {
+            return pos as u16;
+        }
+        let idx = self.consts.len() as u16;
+        self.consts.push(v);
+        idx
+    }
+
+    pub fn add_obj_template(&mut self, entries: Vec<(u32, LiteralConst)>) -> u16 {
+        let idx = self.obj_tmpls.len() as u16;
+        self.obj_tmpls.push(entries);
+        idx
+    }
+
+    pub fn add_arr_template(&mut self, entries: Vec<LiteralConst>) -> u16 {
+        let idx = self.arr_tmpls.len() as u16;
+        self.arr_tmpls.push(entries);
+        idx
+    }
+
+    pub fn add_function(&mut self, f: FuncBuild) -> u16 {
+        let idx = self.funcs.len() as u16;
+        self.funcs.push(f);
+        idx
+    }
+
+    pub fn set_entry(&mut self, fn_id: u32) {
+        self.entry_func = fn_id;
+    }
+
+    pub fn finish(&self) -> Vec<u8> {
+        let mut out = vec![0u8; HEADER_SIZE];
+
+        // 1. String table: directory of (u32 off, u32 byte_len, u8 is_two_byte, u8 pad[3], u32 hash)
+        let strings_off = out.len() as u32;
+        let dir_start = out.len();
+        out.resize(dir_start + self.strings.len() * 16, 0);
+        for (i, (s, is_two_byte)) in self.strings.iter().enumerate() {
+            let data_off = out.len() as u32;
+            let byte_len: u32;
+            let hash = fnv1a_str(s);
+            if *is_two_byte {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                byte_len = (units.len() * 2) as u32;
+                for u in units {
+                    out.extend_from_slice(&u.to_le_bytes());
+                }
+            } else {
+                byte_len = s.len() as u32;
+                out.extend_from_slice(s.as_bytes());
+            }
+            let entry = dir_start + i * 16;
+            out[entry..entry + 4].copy_from_slice(&data_off.to_le_bytes());
+            out[entry + 4..entry + 8].copy_from_slice(&byte_len.to_le_bytes());
+            out[entry + 8] = *is_two_byte as u8;
+            out[entry + 12..entry + 16].copy_from_slice(&hash.to_le_bytes());
+        }
+        pad4(&mut out);
+
+        // 2. f64 constant pool (8-byte aligned)
+        pad8(&mut out);
+        let consts_off = out.len() as u32;
+        for &c in &self.consts {
+            out.extend_from_slice(&c.to_bits().to_le_bytes());
+        }
+
+        // 3. Object literal templates: [u32 offset_table[N], entries...]
+        pad4(&mut out);
+        let obj_tmpls_off = out.len() as u32;
+        let obj_dir = out.len();
+        out.resize(obj_dir + self.obj_tmpls.len() * 4, 0);
+        for (i, tmpl) in self.obj_tmpls.iter().enumerate() {
+            let off = out.len() as u32;
+            out[obj_dir + i * 4..obj_dir + i * 4 + 4].copy_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&(tmpl.len() as u16).to_le_bytes());
+            for (k, v) in tmpl {
+                out.extend_from_slice(&k.to_le_bytes());
+                v.encode(&mut out);
+            }
+        }
+
+        // 4. Array literal templates
+        pad4(&mut out);
+        let arr_tmpls_off = out.len() as u32;
+        let arr_dir = out.len();
+        out.resize(arr_dir + self.arr_tmpls.len() * 4, 0);
+        for (i, tmpl) in self.arr_tmpls.iter().enumerate() {
+            let off = out.len() as u32;
+            out[arr_dir + i * 4..arr_dir + i * 4 + 4].copy_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&(tmpl.len() as u32).to_le_bytes());
+            for v in tmpl {
+                v.encode(&mut out);
+            }
+        }
+
+        // 5. Exception handlers table
+        pad4(&mut out);
+        let exc_off = out.len() as u32;
+        let mut exc_starts = Vec::with_capacity(self.funcs.len());
+        let mut total_exc: u32 = 0;
+        for f in &self.funcs {
+            exc_starts.push(total_exc);
+            for h in &f.handlers {
+                out.extend_from_slice(&h.try_start.to_le_bytes());
+                out.extend_from_slice(&h.try_end.to_le_bytes());
+                out.extend_from_slice(&h.handler_pc.to_le_bytes());
+                out.extend_from_slice(&h.exc_reg.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                total_exc += 1;
+            }
+        }
+
+        // 6. Code section
+        let code_off = out.len() as u32;
+        let mut code_offs = Vec::with_capacity(self.funcs.len());
+        for f in &self.funcs {
+            code_offs.push((out.len() as u32) - code_off);
+            out.extend_from_slice(&f.code);
+        }
+        let code_len = (out.len() as u32) - code_off;
+
+        // 7. Function metadata table
+        pad4(&mut out);
+        let funcs_off = out.len() as u32;
+        for (i, f) in self.funcs.iter().enumerate() {
+            out.extend_from_slice(&code_offs[i].to_le_bytes());
+            out.extend_from_slice(&(f.code.len() as u32).to_le_bytes());
+            out.extend_from_slice(&f.name_str.to_le_bytes());
+            out.extend_from_slice(&exc_starts[i].to_le_bytes());
+            out.extend_from_slice(&(f.handlers.len() as u16).to_le_bytes());
+            out.extend_from_slice(&f.num_regs.to_le_bytes());
+            out.extend_from_slice(&f.num_params.to_le_bytes());
+            out.extend_from_slice(&f.num_ics.to_le_bytes());
+            out.extend_from_slice(&f.num_upvalues.to_le_bytes());
+            out.extend_from_slice(&f.flags.to_le_bytes());
+        }
+
+        // Write header at 0
+        let mut hdr = Vec::with_capacity(HEADER_SIZE);
+        hdr.extend_from_slice(&IBC_MAGIC);
+        hdr.extend_from_slice(&IBC_VERSION.to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&(self.funcs.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&self.entry_func.to_le_bytes());
+        hdr.extend_from_slice(&strings_off.to_le_bytes());
+        hdr.extend_from_slice(&(self.strings.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&consts_off.to_le_bytes());
+        hdr.extend_from_slice(&(self.consts.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&obj_tmpls_off.to_le_bytes());
+        hdr.extend_from_slice(&(self.obj_tmpls.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&arr_tmpls_off.to_le_bytes());
+        hdr.extend_from_slice(&(self.arr_tmpls.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&funcs_off.to_le_bytes());
+        hdr.extend_from_slice(&code_off.to_le_bytes());
+        hdr.extend_from_slice(&code_len.to_le_bytes());
+        hdr.extend_from_slice(&exc_off.to_le_bytes());
+        hdr.extend_from_slice(&total_exc.to_le_bytes());
+        debug_assert_eq!(hdr.len(), HEADER_SIZE);
+        out[..HEADER_SIZE].copy_from_slice(&hdr);
+        out
+    }
+}
+
+/// Low-level instruction encoder writing into a function's byte buffer.
+#[derive(Default)]
+pub struct Emitter {
+    code: Vec<u8>,
+}
+
+impl Emitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pos(&self) -> usize {
+        self.code.len()
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        self.code
+    }
+
+    pub fn emit0(&mut self, op: Opcode) {
+        self.code.push(op as u8);
+    }
+
+    pub fn emit_u8(&mut self, op: Opcode, a: u8) {
+        self.code.extend_from_slice(&[op as u8, a]);
+    }
+
+    pub fn emit_u8_u8(&mut self, op: Opcode, a: u8, b: u8) {
+        self.code.extend_from_slice(&[op as u8, a, b]);
+    }
+
+    pub fn emit_u8_i8(&mut self, op: Opcode, a: u8, imm: i8) {
+        self.code.extend_from_slice(&[op as u8, a, imm as u8]);
+    }
+
+    pub fn emit_u8_u8_u8(&mut self, op: Opcode, a: u8, b: u8, c: u8) {
+        self.code.extend_from_slice(&[op as u8, a, b, c]);
+    }
+
+    pub fn emit_u8_u8_i8(&mut self, op: Opcode, a: u8, b: u8, imm: i8) {
+        self.code.extend_from_slice(&[op as u8, a, b, imm as u8]);
+    }
+
+    pub fn emit_u8_u16(&mut self, op: Opcode, a: u8, imm: u16) {
+        self.code.push(op as u8);
+        self.code.push(a);
+        self.code.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    pub fn emit_u8_u16_u8(&mut self, op: Opcode, a: u8, imm: u16, c: u8) {
+        self.code.push(op as u8);
+        self.code.push(a);
+        self.code.extend_from_slice(&imm.to_le_bytes());
+        self.code.push(c);
+    }
+
+    pub fn emit_u8_u8_u16_u8(&mut self, op: Opcode, a: u8, b: u8, imm: u16, c: u8) {
+        self.code.push(op as u8);
+        self.code.push(a);
+        self.code.push(b);
+        self.code.extend_from_slice(&imm.to_le_bytes());
+        self.code.push(c);
+    }
+
+    pub fn emit_u8_i32(&mut self, op: Opcode, a: u8, imm: i32) {
+        self.code.push(op as u8);
+        self.code.push(a);
+        self.code.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    pub fn emit_u8_u32(&mut self, op: Opcode, a: u8, imm: u32) {
+        self.code.push(op as u8);
+        self.code.push(a);
+        self.code.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    pub fn emit_u8_u16_u8_u8(&mut self, op: Opcode, a: u8, imm: u16, b: u8, c: u8) {
+        self.code.push(op as u8);
+        self.code.push(a);
+        self.code.extend_from_slice(&imm.to_le_bytes());
+        self.code.push(b);
+        self.code.push(c);
+    }
+
+    /// Emit a jump placeholder returning `(inst_start, patch_offset)` for `patch_i16`.
+    pub fn emit_jmp(&mut self, op: Opcode) -> (usize, usize) {
+        let start = self.code.len();
+        self.code.push(op as u8);
+        let patch = self.code.len();
+        self.code.extend_from_slice(&0i16.to_le_bytes());
+        (start, patch)
+    }
+
+    pub fn emit_jcond1(&mut self, op: Opcode, a: u8) -> (usize, usize) {
+        let start = self.code.len();
+        self.code.push(op as u8);
+        self.code.push(a);
+        let patch = self.code.len();
+        self.code.extend_from_slice(&0i16.to_le_bytes());
+        (start, patch)
+    }
+
+    pub fn emit_jcond2(&mut self, op: Opcode, a: u8, b: u8) -> (usize, usize) {
+        let start = self.code.len();
+        self.code.push(op as u8);
+        self.code.push(a);
+        self.code.push(b);
+        let patch = self.code.len();
+        self.code.extend_from_slice(&0i16.to_le_bytes());
+        (start, patch)
+    }
+
+    pub fn patch_i16(&mut self, inst_start: usize, patch_off: usize, target: usize) {
+        let rel = (target as isize) - (inst_start as isize);
+        let rel16 = i16::try_from(rel).expect("jump offset overflows i16");
+        self.code[patch_off..patch_off + 2].copy_from_slice(&rel16.to_le_bytes());
+    }
+}
+
+pub fn fnv1a_str(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in s.as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+fn pad4(v: &mut Vec<u8>) {
+    while !v.len().is_multiple_of(4) {
+        v.push(0);
+    }
+}
+
+fn pad8(v: &mut Vec<u8>) {
+    while !v.len().is_multiple_of(8) {
+        v.push(0);
+    }
+}
+
+/// Zero-copy view over a validated `.ibc` byte buffer.
+#[derive(Copy, Clone)]
+pub struct ModuleView<'a> {
+    pub bytes: &'a [u8],
+    pub header: IbcHeader,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct StringEntry<'a> {
+    pub raw: &'a [u8],
+    pub is_two_byte: bool,
+    pub hash: u32,
+}
+
+impl<'a> ModuleView<'a> {
+    pub fn function_meta(&self, id: u32) -> Option<FunctionMeta> {
+        if id >= self.header.num_functions {
+            return None;
+        }
+        let off = (self.header.funcs_off as usize) + (id as usize) * FUNC_META_SIZE;
+        let b = self.bytes.get(off..off + FUNC_META_SIZE)?;
+        Some(FunctionMeta {
+            code_off: rd_u32(b, 0),
+            code_len: rd_u32(b, 4),
+            name_str: rd_u32(b, 8),
+            exc_start: rd_u32(b, 12),
+            exc_count: rd_u16(b, 16),
+            num_regs: rd_u16(b, 18),
+            num_params: rd_u16(b, 20),
+            num_ics: rd_u16(b, 22),
+            num_upvalues: rd_u16(b, 24),
+            flags: rd_u16(b, 26),
+        })
+    }
+
+    pub fn function_code(&self, meta: &FunctionMeta) -> Option<&'a [u8]> {
+        let start = (self.header.code_off as usize).checked_add(meta.code_off as usize)?;
+        let end = start.checked_add(meta.code_len as usize)?;
+        self.bytes.get(start..end)
+    }
+
+    pub fn string_entry(&self, id: u32) -> Option<StringEntry<'a>> {
+        if id >= self.header.num_strings {
+            return None;
+        }
+        let off = (self.header.strings_off as usize) + (id as usize) * 16;
+        let b = self.bytes.get(off..off + 16)?;
+        let data_off = rd_u32(b, 0) as usize;
+        let byte_len = rd_u32(b, 4) as usize;
+        let is_two_byte = b[8] != 0;
+        let hash = rd_u32(b, 12);
+        let raw = self.bytes.get(data_off..data_off.checked_add(byte_len)?)?;
+        Some(StringEntry {
+            raw,
+            is_two_byte,
+            hash,
+        })
+    }
+
+    pub fn const_f64(&self, id: u16) -> Option<f64> {
+        if (id as u32) >= self.header.num_consts {
+            return None;
+        }
+        let off = (self.header.consts_off as usize) + (id as usize) * 8;
+        let b = self.bytes.get(off..off + 8)?;
+        Some(f64::from_bits(u64::from_le_bytes(b.try_into().ok()?)))
+    }
+
+    pub fn obj_template(&self, id: u16) -> Option<Vec<(u32, LiteralConst)>> {
+        if (id as u32) >= self.header.num_obj_tmpls {
+            return None;
+        }
+        let dir = (self.header.obj_tmpls_off as usize) + (id as usize) * 4;
+        let off = rd_u32(self.bytes.get(dir..dir + 4)?, 0) as usize;
+        let count = rd_u16(self.bytes.get(off..off + 2)?, 0) as usize;
+        let mut pos = off + 2;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let key = rd_u32(self.bytes.get(pos..pos + 4)?, 0);
+            pos += 4;
+            let val = LiteralConst::decode(self.bytes.get(pos..pos + 9)?)?;
+            pos += 9;
+            out.push((key, val));
+        }
+        Some(out)
+    }
+
+    pub fn arr_template(&self, id: u16) -> Option<Vec<LiteralConst>> {
+        if (id as u32) >= self.header.num_arr_tmpls {
+            return None;
+        }
+        let dir = (self.header.arr_tmpls_off as usize) + (id as usize) * 4;
+        let off = rd_u32(self.bytes.get(dir..dir + 4)?, 0) as usize;
+        let count = rd_u32(self.bytes.get(off..off + 4)?, 0) as usize;
+        let mut pos = off + 4;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let val = LiteralConst::decode(self.bytes.get(pos..pos + 9)?)?;
+            pos += 9;
+            out.push(val);
+        }
+        Some(out)
+    }
+
+    pub fn exception_handler(&self, idx: u32) -> Option<ExceptionHandler> {
+        if idx >= self.header.num_exc {
+            return None;
+        }
+        let off = (self.header.exc_off as usize) + (idx as usize) * EXC_SIZE;
+        let b = self.bytes.get(off..off + EXC_SIZE)?;
+        Some(ExceptionHandler {
+            try_start: rd_u32(b, 0),
+            try_end: rd_u32(b, 4),
+            handler_pc: rd_u32(b, 8),
+            exc_reg: rd_u16(b, 12),
+            pad: rd_u16(b, 14),
+        })
+    }
+}
+
+#[inline]
+pub(crate) fn rd_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+pub(crate) fn rd_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}

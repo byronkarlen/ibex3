@@ -1,0 +1,292 @@
+//! `#[repr(C)]` GC cell headers and heap object layouts shared between Rust and `dispatch.c`.
+//!
+//! @ref LLP 0001#32-ios-safe-heap-cage-and-stop-the-world-generational-gc — cell headers and layouts
+
+use ibex_value::{HeapPtr32, SmallValue};
+
+pub const FLAG_FORWARDED: u32 = 1 << 8;
+pub const FLAG_MARKED: u32 = 1 << 9;
+pub const FLAG_TWO_BYTE: u32 = 1 << 10;
+pub const FLAG_EXTERNAL: u32 = 1 << 11;
+pub const FLAG_HOST_ARENA: u32 = 1 << 12;
+pub const FLAG_COW: u32 = 1 << 13;
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CellKind {
+    BoxedDouble = 1,
+    Object = 2,
+    SmallValueArray = 3,
+    DoubleArray = 4,
+    Array = 5,
+    StringInline = 6,
+    StringExternal = 7,
+    Closure = 8,
+    UpvalCell = 9,
+    NativeFn = 10,
+    ArrayBuffer = 11,
+    TypedArray = 12,
+    DictStorage = 13,
+}
+
+impl CellKind {
+    #[inline(always)]
+    pub const fn from_meta(meta: u32) -> Option<Self> {
+        match (meta & 0xff) as u8 {
+            1 => Some(Self::BoxedDouble),
+            2 => Some(Self::Object),
+            3 => Some(Self::SmallValueArray),
+            4 => Some(Self::DoubleArray),
+            5 => Some(Self::Array),
+            6 => Some(Self::StringInline),
+            7 => Some(Self::StringExternal),
+            8 => Some(Self::Closure),
+            9 => Some(Self::UpvalCell),
+            10 => Some(Self::NativeFn),
+            11 => Some(Self::ArrayBuffer),
+            12 => Some(Self::TypedArray),
+            13 => Some(Self::DictStorage),
+            _ => None,
+        }
+    }
+}
+
+/// Array element specialization lattice (V8-style).
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ElementsKind {
+    PackedDouble = 0,
+    PackedValues = 1,
+    HoleyValues = 2,
+    Dictionary = 3,
+}
+
+/// TypedArray element kinds.
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TypedArrayKind {
+    Uint8 = 0,
+    Int8 = 1,
+    Uint8Clamped = 2,
+    Int16 = 3,
+    Uint16 = 4,
+    Int32 = 5,
+    Uint32 = 6,
+    Float32 = 7,
+    Float64 = 8,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct CellHeader {
+    pub meta: u32,
+    pub extra: u32,
+}
+
+impl CellHeader {
+    #[inline(always)]
+    pub const fn new(kind: CellKind, flags: u32, aux: u16, extra: u32) -> Self {
+        Self {
+            meta: (kind as u32) | (flags & 0xff00) | ((aux as u32) << 16),
+            extra,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn kind(self) -> Option<CellKind> {
+        CellKind::from_meta(self.meta)
+    }
+
+    #[inline(always)]
+    pub const fn flags(self) -> u32 {
+        self.meta & 0xff00
+    }
+
+    #[inline(always)]
+    pub const fn aux(self) -> u16 {
+        (self.meta >> 16) as u16
+    }
+
+    #[inline(always)]
+    pub const fn is_forwarded(self) -> bool {
+        (self.meta & FLAG_FORWARDED) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_marked(self) -> bool {
+        (self.meta & FLAG_MARKED) != 0
+    }
+}
+
+#[repr(C)]
+pub struct BoxedDoubleCell {
+    pub header: CellHeader,
+    pub value: f64,
+}
+
+#[repr(C)]
+pub struct ObjectCell {
+    pub header: CellHeader,
+    pub overflow: HeapPtr32,
+    pub proto: HeapPtr32,
+    // followed by `header.aux() as usize` inline `SmallValue` slots
+}
+
+#[repr(C)]
+pub struct SmallValueArrayCell {
+    pub header: CellHeader, // extra = cap
+    pub len: u32,
+    pub pad: u32,
+    // followed by `cap` `SmallValue` entries
+}
+
+#[repr(C)]
+pub struct DoubleArrayCell {
+    pub header: CellHeader, // extra = cap
+    pub len: u32,
+    pub pad: u32,
+    // followed by `cap` `f64` entries
+}
+
+#[repr(C)]
+pub struct ArrayCell {
+    pub header: CellHeader, // aux = ElementsKind, extra = length
+    pub proto: HeapPtr32,
+    pub storage: HeapPtr32,
+    pub props: HeapPtr32,
+    pub shape_id: u32,
+}
+
+#[repr(C)]
+pub struct StringInlineCell {
+    pub header: CellHeader, // flags & FLAG_TWO_BYTE, extra = utf16 code units
+    pub hash: u32,
+    pub byte_len: u32,
+    // followed by `byte_len` bytes
+}
+
+#[repr(C)]
+pub struct StringExternalCell {
+    pub header: CellHeader, // flags & (FLAG_TWO_BYTE | FLAG_EXTERNAL | FLAG_HOST_ARENA), extra = utf16 code units
+    pub hash: u32,
+    pub ext_id: u32, // index into external payload list or HostArena id
+    pub data_ptr: *const u8,
+    pub byte_len: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+pub struct ClosureCell {
+    pub header: CellHeader, // aux = num_upvals, extra = fn_id
+    pub proto: HeapPtr32,
+    pub instance_shape: u32,
+    pub props: HeapPtr32,
+    pub module_id: u32,
+    // followed by `num_upvals` `SmallValue` slots
+}
+
+#[repr(C)]
+pub struct UpvalCell {
+    pub header: CellHeader,
+    pub value: SmallValue,
+    pub pad: u32,
+}
+
+#[repr(C)]
+pub struct NativeFnCell {
+    pub header: CellHeader, // extra = builtin_id
+    pub proto: HeapPtr32,
+    pub bound_cap: u32,
+    pub props: HeapPtr32,
+    pub name_str: HeapPtr32,
+}
+
+#[repr(C)]
+pub struct ArrayBufferCell {
+    pub header: CellHeader, // flags & (FLAG_EXTERNAL | FLAG_COW), extra = byte_len
+    pub ext_id: u32,
+    pub pad: u32,
+    pub data_ptr: *mut u8,
+}
+
+#[repr(C)]
+pub struct TypedArrayCell {
+    pub header: CellHeader, // aux = TypedArrayKind, extra = elem_len
+    pub buffer: HeapPtr32,
+    pub byte_offset: u32,
+    pub byte_len: u32,
+    pub proto: HeapPtr32,
+    pub data_ptr: *mut u8,
+}
+
+/// Align byte size up to 8-byte GC cell boundary.
+#[inline(always)]
+pub const fn align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+#[inline(always)]
+pub const fn object_size(inline_cap: u16) -> usize {
+    align8(core::mem::size_of::<ObjectCell>() + (inline_cap as usize) * 4)
+}
+
+#[inline(always)]
+pub const fn sv_array_size(cap: u32) -> usize {
+    align8(core::mem::size_of::<SmallValueArrayCell>() + (cap as usize) * 4)
+}
+
+#[inline(always)]
+pub const fn double_array_size(cap: u32) -> usize {
+    align8(core::mem::size_of::<DoubleArrayCell>() + (cap as usize) * 8)
+}
+
+#[inline(always)]
+pub const fn string_inline_size(byte_len: usize) -> usize {
+    align8(core::mem::size_of::<StringInlineCell>() + byte_len)
+}
+
+#[inline(always)]
+pub const fn closure_size(num_upvals: u16) -> usize {
+    align8(core::mem::size_of::<ClosureCell>() + (num_upvals as usize) * 4)
+}
+
+/// Exact allocated byte size of any live in-cage cell (reading only its header + inline fields).
+///
+/// # Safety
+/// `cell_ptr` must point to a valid, initialized cell inside the cage.
+pub unsafe fn cell_byte_size(cell_ptr: *const u8) -> usize {
+    let hdr = unsafe { *(cell_ptr as *const CellHeader) };
+    match hdr.kind().expect("valid CellKind") {
+        CellKind::BoxedDouble => core::mem::size_of::<BoxedDoubleCell>(),
+        CellKind::Object => object_size(hdr.aux()),
+        CellKind::SmallValueArray | CellKind::DictStorage => sv_array_size(hdr.extra),
+        CellKind::DoubleArray => double_array_size(hdr.extra),
+        CellKind::Array => core::mem::size_of::<ArrayCell>(),
+        CellKind::StringInline => {
+            let s = unsafe { &*(cell_ptr as *const StringInlineCell) };
+            string_inline_size(s.byte_len as usize)
+        }
+        CellKind::StringExternal => core::mem::size_of::<StringExternalCell>(),
+        CellKind::Closure => closure_size(hdr.aux()),
+        CellKind::UpvalCell => core::mem::size_of::<UpvalCell>(),
+        CellKind::NativeFn => core::mem::size_of::<NativeFnCell>(),
+        CellKind::ArrayBuffer => core::mem::size_of::<ArrayBufferCell>(),
+        CellKind::TypedArray => core::mem::size_of::<TypedArrayCell>(),
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CellHeader>() == 8);
+    assert!(core::mem::size_of::<BoxedDoubleCell>() == 16);
+    assert!(core::mem::size_of::<ObjectCell>() == 16);
+    assert!(core::mem::size_of::<SmallValueArrayCell>() == 16);
+    assert!(core::mem::size_of::<DoubleArrayCell>() == 16);
+    assert!(core::mem::size_of::<ArrayCell>() == 24);
+    assert!(core::mem::size_of::<StringInlineCell>() == 16);
+    assert!(core::mem::size_of::<StringExternalCell>() == 32);
+    assert!(core::mem::size_of::<ClosureCell>() == 24);
+    assert!(core::mem::size_of::<UpvalCell>() == 16);
+    assert!(core::mem::size_of::<NativeFnCell>() == 24);
+    assert!(core::mem::size_of::<ArrayBufferCell>() == 24);
+    assert!(core::mem::size_of::<TypedArrayCell>() == 32);
+};
