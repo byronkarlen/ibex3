@@ -299,7 +299,7 @@ pub fn alloc_ascii_owned(
     if len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
         return alloc_ascii_string(heap, &bytes, roots);
     }
-    let (ext_id, data_ptr) = heap.alloc_external(bytes.into_boxed_slice())?;
+    let (ext_id, data_ptr) = heap.alloc_external_gc(bytes.into_boxed_slice(), roots)?;
     let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
     unsafe {
         let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
@@ -338,7 +338,7 @@ pub fn alloc_ascii_string(
         }
         Ok(ptr)
     } else {
-        let (ext_id, data_ptr) = heap.alloc_external(bytes.to_vec().into_boxed_slice())?;
+        let (ext_id, data_ptr) = heap.alloc_external_gc(bytes.to_vec().into_boxed_slice(), roots)?;
         let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
         unsafe {
             let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
@@ -397,7 +397,7 @@ pub fn alloc_utf16_raw_bytes(
         }
         Ok(ptr)
     } else {
-        let (ext_id, data_ptr) = heap.alloc_external(raw_bytes.into_boxed_slice())?;
+        let (ext_id, data_ptr) = heap.alloc_external_gc(raw_bytes.into_boxed_slice(), roots)?;
         let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
         unsafe {
             let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
