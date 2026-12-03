@@ -1,1 +1,0 @@
-../0002-formal-verification-with-aristotle.rfc.md
