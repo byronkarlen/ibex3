@@ -688,7 +688,14 @@ fn aot_selective_manifest_cpuprofile_and_text_budget() {
         const h = hotKernel(4000);
         console.log(h, coldOne(3), coldTwo(5), coldThree(2, 4, 6));
     "#;
-    let ibc = compile_js(src);
+    let ibc = compile_source(
+        src,
+        &CompileOptions {
+            filename: "app.js".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("JS compilation failed");
     let (interp_out, interp_fuel) = run_interpreted(&ibc);
     let opts = CompileAotOptions {
         rt_lib_path: Some(rt),
@@ -791,6 +798,139 @@ fn aot_selective_manifest_cpuprofile_and_text_budget() {
     assert_eq!(
         parse_fuel_from_stderr(&String::from_utf8_lossy(&out2.stderr)).0,
         interp_fuel
+    );
+
+    // 4. Fail-closed __TEXT cap: budget of 0 KiB must return Err and never link a binary.
+    let bin_zero = dir.path().join("sel_zero_fail");
+    let err_zero = ibex_aot::compile_selective_aot_binary(
+        &ibc,
+        &bin_zero,
+        &opts,
+        Some(&manifest),
+        Some(0),
+    );
+    assert!(err_zero.is_err(), "budget=0 KiB must fail closed");
+    assert!(!bin_zero.exists(), "failed budget build must not emit binary");
+
+    // 5. Unmatched selectors are surfaced cleanly on AotTextReport.
+    let unmatched_manifest =
+        ibex_aot::parse_selection_manifest(r#"["hotKernel", "doesNotExist"]"#).unwrap();
+    let rep_unmatched = ibex_aot::plan_selective_aot(
+        &ibc,
+        Some(&unmatched_manifest),
+        None,
+        &opts,
+        &EmitOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep_unmatched.unmatched_selectors, vec!["doesNotExist".to_owned()]);
+
+    // 6. `.cpuprofile` disambiguates two anonymous arrow functions by (url, lineNumber).
+    let anon_src = "const coldArrow = (x) => x + 1;\n\n\nconst hotArrow = (n) => {\n  let s = 0;\n  for (let i = 0; i < n; i++) s += i;\n  return s;\n};\nconsole.log(coldArrow(1), hotArrow(10));\n";
+    let anon_ibc = compile_source(
+        anon_src,
+        &CompileOptions {
+            filename: "anon.js".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Line 6 (1-based) => lineNumber 5 (0-based) is inside `hotArrow`, NOT `coldArrow` (line 1 / lineNumber 0).
+    let anon_prof = r#"{
+        "nodes": [
+            {"id": 1, "callFrame": {"functionName": "(root)", "url": "", "lineNumber": -1}, "hitCount": 0, "children": [2]},
+            {"id": 2, "callFrame": {"functionName": "<anonymous>", "url": "anon.js", "lineNumber": 5}, "hitCount": 50}
+        ],
+        "startTime": 0,
+        "endTime": 5000,
+        "samples": [2],
+        "timeDeltas": [0]
+    }"#;
+    let anon_manifest = ibex_aot::parse_selection_manifest(anon_prof).unwrap();
+    let anon_rep = ibex_aot::plan_selective_aot(
+        &anon_ibc,
+        Some(&anon_manifest),
+        None,
+        &opts,
+        &EmitOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        anon_rep.compiled_count(),
+        1,
+        "only the hot anonymous arrow at line 5 must match, not coldArrow at line 0"
+    );
+}
+
+#[test]
+fn aot_callprop0_getter_gc_stress_and_dead_root_reclamation() {
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("callprop0-b1");
+    let src = r#"
+        function mk() {
+            return {
+                get run() {
+                    return function () { return [1, 2, 3].length; };
+                }
+            };
+        }
+        function f() {
+            const o = mk();
+            return o.run();
+        }
+        let sum = 0;
+        for (let i = 0; i < 8; i++) sum += f();
+        console.log(sum);
+    "#;
+    let ibc = compile_js(src);
+    let (interp_out, interp_fuel) = run_interpreted(&ibc);
+    assert_eq!(interp_out, "24");
+
+    // Compile with full UBSan enabled and run under IBEX_GC_STRESS=1 (normal + --step-fuel 1).
+    let bin = dir.path().join("callprop0_ubsan");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .expect("UBSan compile failed");
+
+    let out_norm = Command::new(&bin)
+        .arg("--print-fuel")
+        .env("IBEX_GC_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out_norm.status.success(),
+        "CallProp0 getter AOT+UBSan+GC_STRESS failed:\n{}",
+        String::from_utf8_lossy(&out_norm.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_norm.stdout).trim(), interp_out);
+    assert_eq!(
+        parse_fuel_from_stderr(&String::from_utf8_lossy(&out_norm.stderr)).0,
+        interp_fuel
+    );
+
+    let out_step = Command::new(&bin)
+        .args(["--step-fuel", "1", "--print-fuel"])
+        .env("IBEX_GC_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out_step.status.success(),
+        "CallProp0 getter AOT+UBSan+GC_STRESS --step-fuel 1 failed:\n{}",
+        String::from_utf8_lossy(&out_step.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_step.stdout).trim(), interp_out);
+    assert!(
+        parse_fuel_from_stderr(&String::from_utf8_lossy(&out_step.stderr))
+            .1
+            .unwrap_or(0)
+            > 0
     );
 }
 

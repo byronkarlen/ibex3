@@ -92,6 +92,16 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     if aot && output.is_none() {
         return Err("--aot requires -o <output_bin>".into());
     }
+    if (aot_select.is_some() || aot_text_budget_kb.is_some())
+        && !aot
+        && emit_c.is_none()
+        && !aot_text_report
+    {
+        return Err(
+            "--aot-select and --aot-text-budget-kb require --aot, --emit-c, or --aot-text-report"
+                .into(),
+        );
+    }
     if output.is_none() && emit_c.is_none() && !aot_text_report {
         return Err("missing -o <output.ibc>".into());
     }
@@ -138,6 +148,9 @@ fn run(args: Arguments) -> Result<(), String> {
                 manifest.as_ref(),
                 args.aot_text_budget_kb,
             )?;
+            for sel in &report.unmatched_selectors {
+                eprintln!("ibex3c: warning: AOT selector \"{sel}\" matched no function in module");
+            }
             if args.aot_text_report {
                 print!("{}", report.format_report());
             }
@@ -171,6 +184,11 @@ fn run(args: Arguments) -> Result<(), String> {
             };
             let c_src = ibex_aot::emit_c_module_with_options(&bytes, &emit_opts)?;
             std::fs::write(c_path, c_src).map_err(|e| format!("{}: {e}", c_path.display()))?;
+        }
+        if let Some(ref report) = selective_report {
+            for sel in &report.unmatched_selectors {
+                eprintln!("ibex3c: warning: AOT selector \"{sel}\" matched no function in module");
+            }
         }
         if args.aot_text_report
             && let Some(report) = selective_report
@@ -271,6 +289,8 @@ mod tests {
             &["a.js", "-o", "a.ibc", "-o", "b.ibc"][..],
             &["a.js", "--aot-select"][..],
             &["a.js", "--aot-text-budget-kb", "nope"][..],
+            &["a.js", "-o", "a.ibc", "--aot-select", "hot.json"][..],
+            &["a.js", "-o", "a.ibc", "--aot-text-budget-kb", "16"][..],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }

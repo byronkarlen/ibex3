@@ -12,8 +12,8 @@ pub mod loop_opt;
 pub mod select;
 
 pub use select::{
-    AotTextReport, FnTextEntry, MeasuredObjectText, SelectionManifest, load_selection_manifest,
-    measure_aot_object_text, parse_selection_manifest, plan_selective_aot,
+    AotTextReport, FnTextEntry, MeasuredObjectText, ProfileFrameKey, SelectionManifest,
+    load_selection_manifest, measure_aot_object_text, parse_selection_manifest, plan_selective_aot,
 };
 
 use ibex_bc::{verify_function, verify_module_header};
@@ -90,23 +90,52 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
     }
 
     // Shared out-of-line helper wrappers used by large/cold functions to prevent
-    // `always_inline` expansion from blowing up `.text` size and Clang compile time.
-    // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers for large functions
+    // `always_inline` expansion from blowing up `.text` size and Clang compile time,
+    // plus precise-GC dead-slot clearing for liveness-filtered safepoints.
+    // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers & dead-slot clearing
     let _ = writeln!(out, "static __attribute__((noinline, unused)) uint64_t {prefix}_ool_unpack_sv(const uint8_t *cage, uint32_t sv) {{ return unpack_sv(cage, sv); }}");
     let _ = writeln!(out, "static __attribute__((noinline, unused)) int {prefix}_ool_try_pack_sv(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv) {{ return try_pack_sv_fast(vm, cage, v, out_sv); }}");
     let _ = writeln!(out, "static __attribute__((noinline, unused)) uint32_t {prefix}_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v) {{ return inline_truthy(vm, cage, v); }}");
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv) {{ check_write_barrier(vm, cage, off, sv); }}\n");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv) {{ check_write_barrier(vm, cage, off, sv); }}");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) uint64_t {prefix}_ool_get_upval(const uint8_t *cage, const CallFrame *fp, uint32_t idx) {{ uint32_t sv; memcpy(&sv, cage + (uint32_t)fp->closure + 24u + (size_t)idx * 4u, 4); return unpack_sv(cage, sv); }}");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) uint64_t {prefix}_ool_load_cell(const uint8_t *cage, uint64_t cell) {{ uint32_t sv; memcpy(&sv, cage + (uint32_t)cell + 8u, 4); return unpack_sv(cage, sv); }}");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_store_cell(VmState *vm, uint8_t *cage, uint64_t cell, uint32_t sv) {{ uint32_t off = (uint32_t)cell; memcpy(cage + off + 8u, &sv, 4); check_write_barrier(vm, cage, off, sv); }}");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_set_cl_upval(VmState *vm, uint8_t *cage, uint64_t cl, uint32_t idx, uint32_t sv) {{ uint32_t off = (uint32_t)cl; memcpy(cage + off + 24u + (size_t)idx * 4u, &sv, 4); check_write_barrier(vm, cage, off, sv); }}");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_clear_dead64(uint64_t *regs, uint32_t nregs, uint64_t keep) {{ for (uint32_t i = 0; i < nregs; i++) {{ if (((keep >> i) & UINT64_C(1)) == 0u) regs[i] = ETAG_UNDEFINED; }} }}");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_clear_dead256(uint64_t *regs, uint32_t nregs, uint64_t m0, uint64_t m1, uint64_t m2, uint64_t m3) {{ uint64_t m[4] = {{ m0, m1, m2, m3 }}; for (uint32_t i = 0; i < nregs; i++) {{ if (((m[i >> 6] >> (i & 63u)) & UINT64_C(1)) == 0u) regs[i] = ETAG_UNDEFINED; }} }}\n");
 
-    // Forward declarations for all compiled functions.
+    // Analyze candidate functions first so complexity-capped state machines fall back cleanly
+    // to `NULL` (interpreter dispatch) and pure-leaf helpers are emitted before callers.
     let mut compiled = Vec::with_capacity(nf as usize);
+    let mut analyses = Vec::with_capacity(nf as usize);
+    let mut pure_leaves = Vec::new();
     for id in 0..nf {
-        let do_compile = opts
+        let want_compile = opts
             .compile_mask
             .as_ref()
             .and_then(|m| m.get(id as usize).copied())
             .unwrap_or(true);
-        compiled.push(do_compile);
-        if do_compile {
+        if want_compile {
+            let fa = analyze::analyze_function(&view, id)?;
+            if analyze::is_aot_eligible(&fa) {
+                if fa.is_pure_leaf {
+                    pure_leaves.push(id);
+                }
+                compiled.push(true);
+                analyses.push(Some(fa));
+            } else {
+                compiled.push(false);
+                analyses.push(None);
+            }
+        } else {
+            compiled.push(false);
+            analyses.push(None);
+        }
+    }
+
+    // Forward declarations for all compiled functions.
+    for id in 0..nf {
+        if compiled[id as usize] {
             let _ = writeln!(
                 out,
                 "static int32_t {prefix}_fn_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret);"
@@ -114,21 +143,6 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
         }
     }
     out.push('\n');
-
-    // Analyze all compiled functions first so pure-leaf helpers can be emitted before callers.
-    let mut analyses = Vec::with_capacity(nf as usize);
-    let mut pure_leaves = Vec::new();
-    for id in 0..nf {
-        if compiled[id as usize] {
-            let fa = analyze::analyze_function(&view, id)?;
-            if fa.is_pure_leaf {
-                pure_leaves.push(id);
-            }
-            analyses.push(Some(fa));
-        } else {
-            analyses.push(None);
-        }
-    }
 
     // Emit always-inline pure-leaf helpers.
     for fa in analyses.iter().flatten() {
@@ -297,8 +311,7 @@ fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
         .arg("-Wno-unused-variable")
         .arg("-Wno-unused-but-set-variable")
         .arg("-Wno-unused-parameter")
-        .arg("-Wno-unused-function")
-        .arg("-Wno-uninitialized");
+        .arg("-Wno-unused-function");
     if opts.ubsan {
         cmd.arg("-fsanitize=undefined")
             .arg("-fsanitize-trap=undefined");

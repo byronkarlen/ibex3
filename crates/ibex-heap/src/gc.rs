@@ -648,7 +648,7 @@ impl Heap {
                             if self.is_nursery(kp) {
                                 let kh = unsafe { *(self.cage.base_ptr().add(kp.raw() as usize) as *const CellHeader) };
                                 if kh.is_forwarded() {
-                                    let fwd = HeapPtr32::new(kh.extra);
+                                    let fwd = HeapPtr32::try_new(kh.extra).unwrap_or_else(|| panic!("corrupt/poisoned forwarding ptr 0x{:08x} (meta=0x{:08x})", kh.extra, kh.meta));
                                     unsafe {
                                         *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
                                             as *mut SmallValue)
@@ -873,13 +873,13 @@ impl Heap {
                             } else {
                                 let kh = unsafe { *(self.cage.base_ptr().add(kp.raw() as usize) as *const CellHeader) };
                                 if kh.is_forwarded() {
-                                    let mut fwd = HeapPtr32::new(kh.extra);
+                                    let mut fwd = HeapPtr32::try_new(kh.extra).unwrap_or_else(|| panic!("corrupt/poisoned forwarding ptr 0x{:08x} (meta=0x{:08x})", kh.extra, kh.meta));
                                     if !(fwd.raw() >= to_start && fwd.raw() < to_end) {
                                         let fh = unsafe {
                                             *(self.cage.base_ptr().add(fwd.raw() as usize) as *const CellHeader)
                                         };
                                         if fh.is_forwarded() {
-                                            fwd = HeapPtr32::new(fh.extra);
+                                            fwd = HeapPtr32::try_new(fh.extra).unwrap_or_else(|| panic!("corrupt/poisoned forwarding ptr 0x{:08x} (meta=0x{:08x})", fh.extra, fh.meta));
                                         }
                                     }
                                     if fwd.raw() >= to_start && fwd.raw() < to_end {
@@ -1085,7 +1085,7 @@ impl Heap {
         let src = self.raw_unchecked(ptr);
         let hdr = unsafe { *(src as *const CellHeader) };
         if hdr.is_forwarded() {
-            let fwd = HeapPtr32::new(hdr.extra);
+            let fwd = HeapPtr32::try_new(hdr.extra).unwrap_or_else(|| panic!("corrupt/poisoned forwarding ptr 0x{:08x} (meta=0x{:08x})", hdr.extra, hdr.meta));
             if fwd.raw() >= to_start && fwd.raw() < to_end {
                 return Ok(fwd);
             }
@@ -1291,6 +1291,7 @@ impl Heap {
         if template.len() > TEMPLATE_END as usize || old_bytes.len() > self.old_space_size as usize {
             return Err(OutOfMemory);
         }
+        assert!((template.len() & 7) == 0 && (old_bytes.len() & 7) == 0, "snapshot regions must be 8-byte aligned");
         let ext_bytes: usize = externals
             .iter()
             .filter(|e| e.live)

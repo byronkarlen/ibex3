@@ -5,17 +5,42 @@
 
 use crate::{CompileAotOptions, EmitOptions, compile_c_to_object, emit_c_module_with_options};
 use ibex_bc::verify_module_header;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
+
+/// Call-frame key extracted from Chrome DevTools `.cpuprofile` so duplicate or anonymous
+/// functions are disambiguated by `(functionName, url, lineNumber)`.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ProfileFrameKey {
+    pub name: String,
+    pub url: String,
+    /// 0-based line number from `.cpuprofile` (`-1` if absent).
+    pub line_number: i64,
+}
 
 /// Parsed hot-function selection manifest (from explicit JSON list, weighted `hot` list,
 /// or Chrome DevTools `.cpuprofile` emitted by `ibex-inspect`).
 #[derive(Clone, Debug, Default)]
 pub struct SelectionManifest {
-    /// Function selector -> positive hotness weight (higher = hotter).
+    /// Explicit function selector -> positive hotness weight (higher = hotter).
     pub weights: BTreeMap<String, u64>,
+    /// Profile call-frame `(functionName, url, lineNumber)` -> positive hotness weight.
+    pub profile_weights: BTreeMap<ProfileFrameKey, u64>,
+}
+
+impl SelectionManifest {
+    /// Total profile/explicit weight accumulated for a given function name (helper for tests/diagnostics).
+    pub fn total_weight_for_name(&self, name: &str) -> u64 {
+        let mut total = self.weights.get(name).copied().unwrap_or(0);
+        for (k, &w) in &self.profile_weights {
+            if k.name == name {
+                total = total.saturating_add(w);
+            }
+        }
+        total
+    }
 }
 
 /// Per-function native `.text` breakdown entry.
@@ -36,6 +61,8 @@ pub struct AotTextReport {
     pub other_text_bytes: u64,
     pub total_text_bytes: u64,
     pub budget_bytes: Option<u64>,
+    /// Explicit manifest selectors that matched no function in the compiled module.
+    pub unmatched_selectors: Vec<String>,
 }
 
 impl AotTextReport {
@@ -127,6 +154,7 @@ pub fn load_selection_manifest(path: &Path) -> Result<SelectionManifest, String>
 pub fn parse_selection_manifest(json: &str) -> Result<SelectionManifest, String> {
     let val = parse_json(json)?;
     let mut weights = BTreeMap::new();
+    let mut profile_weights = BTreeMap::new();
 
     match val {
         JsonVal::Array(items) => {
@@ -134,7 +162,7 @@ pub fn parse_selection_manifest(json: &str) -> Result<SelectionManifest, String>
         }
         JsonVal::Object(map) => {
             if let Some(nodes_val) = map.get("nodes") {
-                parse_cpuprofile(&map, nodes_val, &mut weights)?;
+                parse_cpuprofile(&map, nodes_val, &mut profile_weights)?;
             } else if let Some(hot_val) = map.get("hot") {
                 let JsonVal::Array(items) = hot_val else {
                     return Err("\"hot\" must be a JSON array".to_owned());
@@ -152,15 +180,19 @@ pub fn parse_selection_manifest(json: &str) -> Result<SelectionManifest, String>
                                 .or_else(|| obj.get("functionName"))
                                 .and_then(JsonVal::as_str)
                                 .ok_or("entry in \"hot\" missing string \"name\"")?;
-                            let w = obj
+                            let w = match obj
                                 .get("weight")
                                 .or_else(|| obj.get("time_us"))
                                 .or_else(|| obj.get("fuel"))
                                 .or_else(|| obj.get("hits"))
                                 .or_else(|| obj.get("samples"))
-                                .and_then(JsonVal::as_u64)
-                                .unwrap_or((items.len() - idx) as u64)
-                                .max(1);
+                            {
+                                Some(v) => v.as_exact_u64().ok_or_else(|| {
+                                    format!("weight for \"{name}\" must be a non-negative integer")
+                                })?,
+                                None => (items.len() - idx) as u64,
+                            }
+                            .max(1);
                             *weights.entry(name.to_owned()).or_insert(0) += w;
                         }
                         _ => return Err("entries in \"hot\" must be strings or objects".to_owned()),
@@ -183,7 +215,10 @@ pub fn parse_selection_manifest(json: &str) -> Result<SelectionManifest, String>
         }
     }
 
-    Ok(SelectionManifest { weights })
+    Ok(SelectionManifest {
+        weights,
+        profile_weights,
+    })
 }
 
 fn add_function_list(weights: &mut BTreeMap<String, u64>, items: &[JsonVal]) -> Result<(), String> {
@@ -194,7 +229,12 @@ fn add_function_list(weights: &mut BTreeMap<String, u64>, items: &[JsonVal]) -> 
             JsonVal::Str(name) => {
                 *weights.entry(name.clone()).or_insert(0) += priority.max(1);
             }
-            JsonVal::Num(num) if *num >= 0.0 => {
+            JsonVal::Num(num) => {
+                if !num.is_finite() || *num < 0.0 || num.fract() != 0.0 || *num > (u32::MAX as f64) {
+                    return Err(format!(
+                        "function ID in manifest must be a non-negative integer, got {num}"
+                    ));
+                }
                 let id = *num as u32;
                 *weights.entry(format!("fn#{id}")).or_insert(0) += priority.max(1);
             }
@@ -209,19 +249,19 @@ fn add_function_list(weights: &mut BTreeMap<String, u64>, items: &[JsonVal]) -> 
 fn parse_cpuprofile(
     root: &BTreeMap<String, JsonVal>,
     nodes_val: &JsonVal,
-    weights: &mut BTreeMap<String, u64>,
+    profile_weights: &mut BTreeMap<ProfileFrameKey, u64>,
 ) -> Result<(), String> {
     let JsonVal::Array(nodes) = nodes_val else {
         return Err(".cpuprofile \"nodes\" must be an array".to_owned());
     };
-    let mut id_to_js_name: HashMap<u64, String> = HashMap::new();
-    let mut hit_weights: BTreeMap<String, u64> = BTreeMap::new();
+    let mut id_to_key: HashMap<u64, ProfileFrameKey> = HashMap::new();
+    let mut hit_weights: BTreeMap<ProfileFrameKey, u64> = BTreeMap::new();
 
     for node in nodes {
         let JsonVal::Object(obj) = node else {
             continue;
         };
-        let Some(id) = obj.get("id").and_then(JsonVal::as_u64) else {
+        let Some(id) = obj.get("id").and_then(JsonVal::as_exact_u64) else {
             continue;
         };
         let Some(JsonVal::Object(cf)) = obj.get("callFrame") else {
@@ -232,18 +272,27 @@ fn parse_cpuprofile(
             .and_then(JsonVal::as_str)
             .unwrap_or("");
         let url = cf.get("url").and_then(JsonVal::as_str).unwrap_or("");
-        if fn_name.is_empty() || fn_name == "(root)" || url == "[native]" {
+        let line_number = cf
+            .get("lineNumber")
+            .and_then(JsonVal::as_exact_i64)
+            .unwrap_or(-1);
+        if fn_name == "(root)" || url == "[native]" || (fn_name.is_empty() && line_number < 0) {
             continue;
         }
-        id_to_js_name.insert(id, fn_name.to_owned());
-        let hits = obj.get("hitCount").and_then(JsonVal::as_u64).unwrap_or(0);
+        let key = ProfileFrameKey {
+            name: fn_name.to_owned(),
+            url: url.to_owned(),
+            line_number,
+        };
+        id_to_key.insert(id, key.clone());
+        let hits = obj.get("hitCount").and_then(JsonVal::as_exact_u64).unwrap_or(0);
         if hits > 0 {
-            *hit_weights.entry(fn_name.to_owned()).or_insert(0) += hits;
+            *hit_weights.entry(key).or_insert(0) += hits;
         }
     }
 
     // Prefer Chrome DevTools / ibex-inspect forward-interval exclusive sample durations.
-    let mut interval_weights: BTreeMap<String, u64> = BTreeMap::new();
+    let mut interval_weights: BTreeMap<ProfileFrameKey, u64> = BTreeMap::new();
     if let (Some(JsonVal::Array(samples)), Some(JsonVal::Array(deltas))) =
         (root.get("samples"), root.get("timeDeltas"))
         && !samples.is_empty()
@@ -260,28 +309,28 @@ fn parse_cpuprofile(
             } else {
                 end_time.saturating_sub(elapsed).max(1)
             };
-            if let Some(node_id) = sample_val.as_u64()
-                && let Some(name) = id_to_js_name.get(&node_id)
+            if let Some(node_id) = sample_val.as_exact_u64()
+                && let Some(key) = id_to_key.get(&node_id)
             {
-                *interval_weights.entry(name.clone()).or_insert(0) += dur;
+                *interval_weights.entry(key.clone()).or_insert(0) += dur;
             }
         }
     }
 
     if !interval_weights.is_empty() {
-        for (name, w) in interval_weights {
-            *weights.entry(name).or_insert(0) += w;
+        for (key, w) in interval_weights {
+            *profile_weights.entry(key).or_insert(0) += w;
         }
     } else {
-        for (name, w) in hit_weights {
-            *weights.entry(name).or_insert(0) += w;
+        for (key, w) in hit_weights {
+            *profile_weights.entry(key).or_insert(0) += w;
         }
     }
     Ok(())
 }
 
 /// Compile `ibc_bytes` with `emit_opts` to a temporary `.o` object file and extract exact
-/// per-function `.text` symbol sizes via `nm -S --radix=d` (or `llvm-nm`).
+/// per-function `.text` symbol sizes via `nm -S --radix=d`, `llvm-nm`, or `objdump`.
 pub fn measure_aot_object_text(
     ibc_bytes: &[u8],
     compile_opts: &CompileAotOptions,
@@ -292,29 +341,20 @@ pub fn measure_aot_object_text(
     measure_object_symbols(&obj_path, &emit_opts.symbol_prefix)
 }
 
-/// Parse `.text` symbol sizes from an already-compiled ELF/Mach-O object file.
-pub(crate) fn measure_object_symbols(
-    obj_path: &Path,
-    symbol_prefix: &str,
-) -> Result<MeasuredObjectText, String> {
-    let output = Command::new("nm")
-        .args(["-S", "--radix=d"])
+fn try_nm_sizes(cmd: &str, args: &[&str], obj_path: &Path) -> Result<String, String> {
+    let out = Command::new(cmd)
+        .args(args)
         .arg(obj_path)
         .output()
-        .or_else(|_| {
-            Command::new("llvm-nm")
-                .args(["-S", "--radix=d"])
-                .arg(obj_path)
-                .output()
-        })
-        .map_err(|e| format!("failed to invoke `nm` / `llvm-nm`: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("`nm` failed on {}: {stderr}", obj_path.display()));
+        .map_err(|e| format!("{cmd}: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{cmd} exited {}: {}", out.status, stderr.trim()));
     }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+fn parse_nm_text_symbols(stdout: &str, symbol_prefix: &str) -> MeasuredObjectText {
     let fn_prefix = format!("{symbol_prefix}_fn_");
     let mut fn_sizes = BTreeMap::new();
     let mut other_text_bytes = 0u64;
@@ -347,30 +387,95 @@ pub(crate) fn measure_object_symbols(
         }
     }
 
-    Ok(MeasuredObjectText {
+    MeasuredObjectText {
         fn_sizes,
         other_text_bytes,
         total_text_bytes,
-    })
+    }
 }
 
-/// Match a manifest selector against a module function's raw name, normalized profiler name,
-/// and `fn#<id>` / `<entry>` aliases.
-fn match_manifest_weight(
-    manifest: &SelectionManifest,
-    fn_id: u32,
-    raw_name: &str,
-    entry_func: u32,
-) -> u64 {
-    let mut weight = 0u64;
-    if let Some(&w) = manifest.weights.get(raw_name) {
-        weight = weight.saturating_add(w);
+fn parse_objdump_text_symbols(stdout: &str, symbol_prefix: &str) -> MeasuredObjectText {
+    let fn_prefix = format!("{symbol_prefix}_fn_");
+    let mut fn_sizes = BTreeMap::new();
+    let mut other_text_bytes = 0u64;
+    let mut total_text_bytes = 0u64;
+
+    for line in stdout.lines() {
+        // GNU/LLVM `objdump -t`: `<addr> <flags...> <section> <hex_size> <name>`
+        if !line.contains(".text") && !line.contains("__text") {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let raw_name = parts[parts.len() - 1];
+        let size_hex = parts[parts.len() - 2];
+        let Ok(size) = u64::from_str_radix(size_hex, 16) else {
+            continue;
+        };
+        if size == 0 {
+            continue;
+        }
+        let name = raw_name.strip_prefix('_').unwrap_or(raw_name);
+        total_text_bytes = total_text_bytes.saturating_add(size);
+        if let Some(rest) = raw_name
+            .strip_prefix(&fn_prefix)
+            .or_else(|| name.strip_prefix(&fn_prefix))
+            && let Ok(id) = rest.parse::<u32>()
+        {
+            *fn_sizes.entry(id).or_insert(0) += size;
+        } else {
+            other_text_bytes = other_text_bytes.saturating_add(size);
+        }
     }
-    let id_key = format!("fn#{fn_id}");
-    if let Some(&w) = manifest.weights.get(&id_key) {
-        weight = weight.saturating_add(w);
+
+    MeasuredObjectText {
+        fn_sizes,
+        other_text_bytes,
+        total_text_bytes,
     }
-    let normalized = match raw_name {
+}
+
+/// Parse `.text` symbol sizes from an already-compiled ELF/Mach-O object file.
+/// Falls back cleanly across `nm`, `llvm-nm`, `xcrun llvm-nm` (macOS), and `objdump -t`.
+pub(crate) fn measure_object_symbols(
+    obj_path: &Path,
+    symbol_prefix: &str,
+) -> Result<MeasuredObjectText, String> {
+    let mut errors = Vec::new();
+    for (cmd, args) in [
+        ("nm", &["-S", "--radix=d"][..]),
+        ("llvm-nm", &["-S", "--radix=d"][..]),
+        ("xcrun", &["llvm-nm", "-S", "--radix=d"][..]),
+    ] {
+        match try_nm_sizes(cmd, args, obj_path) {
+            Ok(stdout) => return Ok(parse_nm_text_symbols(&stdout, symbol_prefix)),
+            Err(e) => errors.push(e),
+        }
+    }
+    for (cmd, args) in [
+        ("objdump", &["-t"][..]),
+        ("llvm-objdump", &["-t"][..]),
+    ] {
+        match try_nm_sizes(cmd, args, obj_path) {
+            Ok(stdout) => return Ok(parse_objdump_text_symbols(&stdout, symbol_prefix)),
+            Err(e) => errors.push(e),
+        }
+    }
+    Err(format!(
+        "failed to measure .text symbols on {} (tried nm, llvm-nm, xcrun llvm-nm, objdump): {}",
+        obj_path.display(),
+        errors.join("; ")
+    ))
+}
+
+fn is_anonymous_raw_name(raw_name: &str, fn_id: u32, entry_func: u32) -> bool {
+    raw_name == "<arrow>" || (raw_name.is_empty() && fn_id != entry_func)
+}
+
+fn normalize_fn_name(raw_name: &str, fn_id: u32, entry_func: u32) -> &str {
+    match raw_name {
         "<script>" => "<module>",
         "<arrow>" | "" => {
             if fn_id == entry_func && raw_name.is_empty() {
@@ -380,11 +485,53 @@ fn match_manifest_weight(
             }
         }
         other => other,
+    }
+}
+
+fn urls_match(profile_url: &str, module_source: Option<&str>) -> bool {
+    if profile_url.is_empty() {
+        return true;
+    }
+    let Some(sf) = module_source else {
+        return true;
     };
+    if sf.is_empty() || profile_url == sf {
+        return true;
+    }
+    Path::new(profile_url).file_name() == Path::new(sf).file_name()
+}
+
+/// Match explicit manifest selectors and `.cpuprofile` `(name, url, lineNumber)` entries
+/// against a module function, recording which explicit selectors matched.
+#[allow(clippy::too_many_arguments)]
+fn match_manifest_weight(
+    manifest: &SelectionManifest,
+    fn_id: u32,
+    raw_name: &str,
+    entry_func: u32,
+    source_file: Option<&str>,
+    fn_lines: &BTreeSet<i64>,
+    matched_explicit: &mut BTreeSet<String>,
+) -> u64 {
+    let mut weight = 0u64;
+    let normalized = normalize_fn_name(raw_name, fn_id, entry_func);
+    let is_anon = is_anonymous_raw_name(raw_name, fn_id, entry_func);
+
+    if let Some(&w) = manifest.weights.get(raw_name) {
+        weight = weight.saturating_add(w);
+        matched_explicit.insert(raw_name.to_owned());
+    }
+    let id_key = format!("fn#{fn_id}");
+    if let Some(&w) = manifest.weights.get(&id_key) {
+        weight = weight.saturating_add(w);
+        matched_explicit.insert(id_key);
+    }
     if normalized != raw_name
+        && !is_anon
         && let Some(&w) = manifest.weights.get(normalized)
     {
         weight = weight.saturating_add(w);
+        matched_explicit.insert(normalized.to_owned());
     }
     if fn_id == entry_func {
         for alias in ["<entry>", "<main>"] {
@@ -393,15 +540,39 @@ fn match_manifest_weight(
                 && let Some(&w) = manifest.weights.get(alias)
             {
                 weight = weight.saturating_add(w);
+                matched_explicit.insert(alias.to_owned());
             }
         }
     }
+
+    // Match .cpuprofile entries keyed by (functionName, url, lineNumber).
+    for (key, &w) in &manifest.profile_weights {
+        let name_matches = if is_anon {
+            key.name.is_empty() || key.name == "<arrow>" || key.name == "<anonymous>"
+        } else {
+            key.name == raw_name
+                || key.name == normalized
+                || (fn_id == entry_func && (key.name == "<script>" || key.name == "<module>"))
+        };
+        if !name_matches || !urls_match(&key.url, source_file) {
+            continue;
+        }
+        if key.line_number >= 0 && !fn_lines.is_empty() {
+            if fn_lines.contains(&key.line_number) {
+                weight = weight.saturating_add(w);
+            }
+        } else if !is_anon {
+            weight = weight.saturating_add(w);
+        }
+    }
+
     weight
 }
 
 /// Plan selective AOT compilation under an optional manifest and optional absolute `__TEXT`
 /// budget (`text_budget_kb * 1024` bytes), measuring real compiled `.text` sizes so the
-/// resulting `compile_mask` is guaranteed to stay strictly within budget.
+/// resulting `compile_mask` is guaranteed to stay strictly within budget (failing closed if
+/// the minimal AOT object itself exceeds the cap or if any compiled symbol measures 0 bytes).
 pub fn plan_selective_aot(
     ibc_bytes: &[u8],
     manifest: Option<&SelectionManifest>,
@@ -412,10 +583,12 @@ pub fn plan_selective_aot(
     let view = verify_module_header(ibc_bytes).map_err(|e| e.to_string())?;
     let nf = view.header.num_functions as usize;
     let entry_func = view.header.entry_func;
+    let source_file = view.debug_source_file();
 
     let mut fn_names = Vec::with_capacity(nf);
     let mut weights = vec![0u64; nf];
     let mut candidate_mask = vec![false; nf];
+    let mut matched_explicit = BTreeSet::new();
 
     for id in 0..nf {
         let meta = view
@@ -425,31 +598,76 @@ pub fn plan_selective_aot(
             .string_entry(meta.name_str)
             .map(|s| String::from_utf8_lossy(s.raw).into_owned())
             .unwrap_or_else(|| format!("fn_{id}"));
+        let fa = crate::analyze::analyze_function(&view, id as u32)?;
+        let eligible = crate::analyze::is_aot_eligible(&fa);
         if let Some(m) = manifest {
-            let w = match_manifest_weight(m, id as u32, &name, entry_func);
+            let mut fn_lines = BTreeSet::new();
+            if !m.profile_weights.is_empty() {
+                if let Some((line1, _)) = view.lookup_line(id as u32, 0)
+                    && line1 > 0
+                {
+                    fn_lines.insert((line1 - 1) as i64);
+                }
+                for inst in &fa.insts {
+                    if let Some((line1, _)) = view.lookup_line(id as u32, inst.pc as u32)
+                        && line1 > 0
+                    {
+                        fn_lines.insert((line1 - 1) as i64);
+                    }
+                }
+            }
+            let w = match_manifest_weight(
+                m,
+                id as u32,
+                &name,
+                entry_func,
+                source_file.as_deref(),
+                &fn_lines,
+                &mut matched_explicit,
+            );
             weights[id] = w;
-            candidate_mask[id] = w > 0;
+            candidate_mask[id] = w > 0 && eligible;
         } else {
-            // No manifest: all functions are candidates; rank loops highest, then bytecode size.
-            let fa = crate::analyze::analyze_function(&view, id as u32)?;
+            // No manifest: all eligible functions are candidates; rank loops highest, then bytecode size.
             let loop_bonus = if fa.has_loops { 1_000_000u64 } else { 0u64 };
             weights[id] = loop_bonus + (meta.code_len as u64).max(1);
-            candidate_mask[id] = true;
+            candidate_mask[id] = eligible;
         }
         fn_names.push(name);
     }
+
+    let unmatched_selectors: Vec<String> = manifest
+        .map(|m| {
+            m.weights
+                .keys()
+                .filter(|k| !matched_explicit.contains(*k))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut cand_emit = base_emit.clone();
     cand_emit.compile_mask = Some(candidate_mask.clone());
 
     let measured_cand = measure_aot_object_text(ibc_bytes, compile_opts, &cand_emit)?;
+    for (id, &is_cand) in candidate_mask.iter().enumerate() {
+        if is_cand {
+            let sz = measured_cand.fn_sizes.get(&(id as u32)).copied().unwrap_or(0);
+            if sz == 0 {
+                return Err(format!(
+                    "failed to measure non-zero .text size for compiled candidate fn#{id} (\"{}\")",
+                    fn_names[id]
+                ));
+            }
+        }
+    }
 
     let budget_bytes = text_budget_kb.map(|kb| kb.saturating_mul(1024));
     let mut final_mask = candidate_mask;
     let mut final_measured = measured_cand.clone();
 
     if let Some(cap) = budget_bytes {
-        // Rank candidates hottest-first (weight desc, fn_id asc).
+        // Rank candidates hottest-first (weight desc, fn_id asc) and pack a strict hotness prefix.
         let mut ranked: Vec<usize> = (0..nf).filter(|&i| final_mask[i]).collect();
         ranked.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
 
@@ -462,22 +680,34 @@ pub fn plan_selective_aot(
                 packed[id] = true;
                 used = used.saturating_add(sz);
                 chosen_order.push(id);
+            } else {
+                // Strict hottest-first prefix: stop packing once the next hottest function exceeds cap.
+                break;
             }
         }
 
-        // Measure the exact packed `.o` and shed lowest-priority functions if inlining pushed
-        // actual total `.text` over the strict cap.
+        // Measure the exact packed `.o` and shed lowest-priority functions if codegen/helpers pushed
+        // actual total `.text` over the strict cap; fail closed if even 0 compiled functions exceed cap.
         loop {
             let mut pack_emit = base_emit.clone();
             pack_emit.compile_mask = Some(packed.clone());
             let m = measure_aot_object_text(ibc_bytes, compile_opts, &pack_emit)?;
-            if m.total_text_bytes <= cap || chosen_order.is_empty() {
+            if m.total_text_bytes <= cap {
                 final_mask = packed;
                 final_measured = m;
                 break;
             }
-            let dropped = chosen_order.pop().unwrap();
-            packed[dropped] = false;
+            if let Some(dropped) = chosen_order.pop() {
+                packed[dropped] = false;
+            } else {
+                return Err(format!(
+                    "AOT __TEXT budget exceeded: minimal AOT object requires {} bytes ({:.2} KiB), exceeding --aot-text-budget-kb {} ({} bytes)",
+                    m.total_text_bytes,
+                    m.total_text_bytes as f64 / 1024.0,
+                    text_budget_kb.unwrap_or(0),
+                    cap
+                ));
+            }
         }
     }
 
@@ -485,7 +715,14 @@ pub fn plan_selective_aot(
     for id in 0..nf {
         let compiled = final_mask[id];
         let text_bytes = if compiled {
-            final_measured.fn_sizes.get(&(id as u32)).copied().unwrap_or(0)
+            let sz = final_measured.fn_sizes.get(&(id as u32)).copied().unwrap_or(0);
+            if sz == 0 {
+                return Err(format!(
+                    "failed to measure non-zero .text size for final compiled fn#{id} (\"{}\")",
+                    fn_names[id]
+                ));
+            }
+            sz
         } else {
             0
         };
@@ -504,6 +741,7 @@ pub fn plan_selective_aot(
         other_text_bytes: final_measured.other_text_bytes,
         total_text_bytes: final_measured.total_text_bytes,
         budget_bytes,
+        unmatched_selectors,
     })
 }
 
@@ -532,6 +770,20 @@ impl JsonVal {
     fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Num(n) if n.is_finite() && *n >= 0.0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+
+    fn as_exact_u64(&self) -> Option<u64> {
+        match self {
+            Self::Num(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+
+    fn as_exact_i64(&self) -> Option<i64> {
+        match self {
+            Self::Num(n) if n.is_finite() && n.fract() == 0.0 => Some(*n as i64),
             _ => None,
         }
     }
@@ -764,25 +1016,45 @@ mod tests {
         assert_eq!(m3.weights["hot"], 500);
         assert_eq!(m3.weights["cold"], 5);
 
-        // 4. Chrome DevTools .cpuprofile with forward-interval durations
+        // 4. Chrome DevTools .cpuprofile with forward-interval durations and (name, url, line) keying
         let cpu = r#"{
             "nodes": [
-                {"id": 1, "callFrame": {"functionName": "(root)", "url": ""}, "hitCount": 0, "children": [2, 3, 4]},
-                {"id": 2, "callFrame": {"functionName": "hotKernel", "url": "app.js"}, "hitCount": 10},
-                {"id": 3, "callFrame": {"functionName": "warmHelper", "url": "app.js"}, "hitCount": 2},
-                {"id": 4, "callFrame": {"functionName": "JSON.parse", "url": "[native]"}, "hitCount": 50}
+                {"id": 1, "callFrame": {"functionName": "(root)", "url": "", "lineNumber": -1}, "hitCount": 0, "children": [2, 3, 4, 5, 6]},
+                {"id": 2, "callFrame": {"functionName": "hotKernel", "url": "app.js", "lineNumber": 10}, "hitCount": 10},
+                {"id": 3, "callFrame": {"functionName": "warmHelper", "url": "app.js", "lineNumber": 25}, "hitCount": 2},
+                {"id": 4, "callFrame": {"functionName": "JSON.parse", "url": "[native]", "lineNumber": -1}, "hitCount": 50},
+                {"id": 5, "callFrame": {"functionName": "<anonymous>", "url": "app.js", "lineNumber": 40}, "hitCount": 3},
+                {"id": 6, "callFrame": {"functionName": "<anonymous>", "url": "app.js", "lineNumber": 55}, "hitCount": 1}
             ],
             "startTime": 0,
             "endTime": 10000,
-            "samples": [2, 3, 2, 4],
-            "timeDeltas": [0, 3000, 1000, 5000]
+            "samples": [2, 3, 2, 4, 5],
+            "timeDeltas": [0, 3000, 1000, 4000, 1000]
         }"#;
         let m4 = parse_selection_manifest(cpu).unwrap();
-        // sample 0 (hotKernel): 3000us, sample 1 (warmHelper): 1000us, sample 2 (hotKernel): 5000us,
-        // sample 3 (JSON.parse native): ignored!
-        assert_eq!(m4.weights.get("hotKernel"), Some(&8000));
-        assert_eq!(m4.weights.get("warmHelper"), Some(&1000));
-        assert!(!m4.weights.contains_key("JSON.parse"));
-        assert!(!m4.weights.contains_key("(root)"));
+        assert_eq!(m4.total_weight_for_name("hotKernel"), 7000);
+        assert_eq!(m4.total_weight_for_name("warmHelper"), 1000);
+        assert_eq!(m4.total_weight_for_name("JSON.parse"), 0);
+        assert_eq!(m4.total_weight_for_name("(root)"), 0);
+        // Distinct anonymous functions on different lines stay distinct in profile_weights!
+        assert_eq!(
+            m4.profile_weights.get(&ProfileFrameKey {
+                name: "<anonymous>".to_owned(),
+                url: "app.js".to_owned(),
+                line_number: 40,
+            }),
+            Some(&1000)
+        );
+        assert!(
+            !m4.profile_weights.contains_key(&ProfileFrameKey {
+                name: "<anonymous>".to_owned(),
+                url: "app.js".to_owned(),
+                line_number: 55,
+            })
+        );
+
+        // 5. Reject fractional function IDs and fractional weights
+        assert!(parse_selection_manifest(r#"[1.5]"#).is_err());
+        assert!(parse_selection_manifest(r#"{"hot": [{"name": "a", "weight": 1.5}]}"#).is_err());
     }
 }

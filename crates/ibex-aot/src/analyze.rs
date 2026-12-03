@@ -75,6 +75,21 @@ impl RegSet {
         ])
     }
 
+    #[inline(always)]
+    pub const fn words(self) -> [u64; 4] {
+        self.0
+    }
+
+    #[inline]
+    pub fn all_below(nregs: usize) -> Self {
+        let mut s = Self::EMPTY;
+        let limit = nregs.min(256);
+        for r in 0..limit {
+            s.insert(r as u8);
+        }
+        s
+    }
+
     pub fn iter(self) -> RegSetIter {
         RegSetIter {
             words: self.0,
@@ -104,6 +119,20 @@ impl Iterator for RegSetIter {
         }
         None
     }
+}
+
+/// Maximum single-function bytecode length eligible for AOT C emission. Larger synthetic
+/// state machines (e.g. async `for..of` drivers with >15 KiB bytecode and >500 labels)
+/// stay interpreted (`NULL` in `ibex_aot_fns[]`) to avoid pathological `.text` bloat and
+/// quadratic Clang frontend IRGen under full UBSan.
+pub const MAX_AOT_FN_CODE_LEN: u32 = 8192;
+
+/// Maximum CFG jump-label count eligible for AOT C emission.
+pub const MAX_AOT_FN_LABELS: usize = 256;
+
+/// Returns `true` when `fa` is within the complexity bounds for AOT C emission.
+pub fn is_aot_eligible(fa: &FuncAnalysis) -> bool {
+    fa.meta.code_len <= MAX_AOT_FN_CODE_LEN && fa.label_pcs.len() <= MAX_AOT_FN_LABELS
 }
 
 #[derive(Clone, Debug)]

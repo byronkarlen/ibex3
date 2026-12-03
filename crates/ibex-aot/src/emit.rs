@@ -19,10 +19,34 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 
 /// Threshold above which a function keeps virtual registers directly in `fp->regs`
-/// (`_fr[k]`) instead of scalar C locals. Beyond 24 registers, x86-64/ARM64 hardware
-/// registers are saturated anyway, and keeping state-machine locals directly in `fp->regs`
-/// eliminates both safepoint spill/reload code bloat and quadratic LLVM register-allocator blowups.
-const SCALAR_PROMOTE_MAX_REGS: usize = 24;
+/// (`_fr[k]`) instead of scalar C locals. Keeping the threshold at 48 ensures normal hot
+/// kernels stay fully scalar-promoted while giant async/generator state machines avoid
+/// safepoint spill bloat and quadratic Clang register-allocator blowups.
+const SCALAR_PROMOTE_MAX_REGS: usize = 48;
+
+/// Clear dead `fp->regs[0..nregs]` slots (not in `keep`) to `ETAG_UNDEFINED` for precise GC.
+/// @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — dead-slot GC root clearing
+pub(crate) fn emit_clear_dead(out: &mut String, regs_var: &str, nregs: usize, keep: RegSet, prefix: &str) {
+    if nregs == 0 {
+        return;
+    }
+    let dead = RegSet::all_below(nregs).difference(keep);
+    let dead_count = dead.len();
+    if dead_count == 0 {
+        return;
+    }
+    if dead_count <= 3 {
+        for r in dead.iter() {
+            let _ = write!(out, "{regs_var}[{r}] = ETAG_UNDEFINED; ");
+        }
+    } else if nregs <= 64 {
+        let w = keep.words()[0];
+        let _ = write!(out, "{prefix}_ool_clear_dead64({regs_var}, {nregs}u, UINT64_C(0x{w:x})); ");
+    } else {
+        let [w0, w1, w2, w3] = keep.words();
+        let _ = write!(out, "{prefix}_ool_clear_dead256({regs_var}, {nregs}u, UINT64_C(0x{w0:x}), UINT64_C(0x{w1:x}), UINT64_C(0x{w2:x}), UINT64_C(0x{w3:x})); ");
+    }
+}
 
 struct EmitCtx<'a> {
     view: &'a ModuleView<'a>,
@@ -30,19 +54,32 @@ struct EmitCtx<'a> {
     prefix: &'a str,
     pure_leaves: &'a [u32],
     frame_backed: bool,
+    use_ool_helpers: bool,
     compact_ics: bool,
 }
 
 impl EmitCtx<'_> {
-    /// Emit a liveness-filtered spill of `regs` to `fp->regs` plus `vm->fp` / `vm->cur_ip`.
+    /// Emit a liveness-filtered spill of `regs` to `fp->regs`, clear dead slots for precise GC,
+    /// and publish `vm->fp` / `vm->cur_ip`.
     fn spill(&self, out: &mut String, regs: RegSet, pc: usize) {
-        if self.frame_backed || regs.is_empty() {
+        let nregs = self.fa.meta.num_regs as usize;
+        if self.frame_backed {
+            let keep = regs.union(self.fa.live_in_at_pc(pc));
+            if RegSet::all_below(nregs).difference(keep).is_empty() {
+                let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
+            } else {
+                out.push_str("{ ");
+                emit_clear_dead(out, "fp->regs", nregs, keep, self.prefix);
+                let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; }}");
+            }
+        } else if nregs == 0 {
             let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
         } else {
             out.push_str("{ uint64_t *_sr = fp->regs; ");
             for r in regs.iter() {
                 let _ = write!(out, "_sr[{r}] = r{r}; ");
             }
+            emit_clear_dead(out, "_sr", nregs, regs, self.prefix);
             let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; }}");
         }
     }
@@ -50,55 +87,34 @@ impl EmitCtx<'_> {
     /// Emit a liveness-filtered reload of `regs` from `fp->regs` (plus `cage` if needed).
     fn reload(&self, out: &mut String, regs: RegSet) {
         if self.frame_backed || regs.is_empty() {
-            if self.fa.needs_cage {
-                out.push_str("cage = vm->cage_base;");
-            }
+            if self.fa.needs_cage { out.push_str("cage = vm->cage_base;"); }
         } else {
             out.push_str("{ const uint64_t *_rr = fp->regs; ");
-            for r in regs.iter() {
-                let _ = write!(out, "r{r} = _rr[{r}]; ");
-            }
-            if self.fa.needs_cage {
-                out.push_str("cage = vm->cage_base; ");
-            }
+            for r in regs.iter() { let _ = write!(out, "r{r} = _rr[{r}]; "); }
+            if self.fa.needs_cage { out.push_str("cage = vm->cage_base; "); }
             out.push('}');
         }
     }
 
-    /// Check slow-path error/throw status BEFORE reloading live registers so throwing edges into
-    /// `L_aot_throw` carry ZERO live scalar SSA variables (avoiding O(regs * safepoints) PHI webs).
+    /// Check slow-path status BEFORE reloading so `L_aot_throw` edges carry zero live scalar PHIs.
     fn check_slow(&self, out: &mut String, pc: usize, regs: RegSet) {
-        let _ = write!(
-            out,
-            "{{ if (__builtin_expect(vm->status != DISPATCH_OK, 0)) {{ if (vm->status == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return vm->status; }} "
-        );
+        let _ = write!(out, "{{ if (__builtin_expect(vm->status != DISPATCH_OK, 0)) {{ if (vm->status == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return vm->status; }} ");
         self.reload(out, regs);
         out.push_str(" }");
     }
 
-    /// Inline numeric check or slow `ibex_slow_to_number` with liveness-filtered spill/reload.
     fn to_num(&self, out: &mut String, out_d: &str, reg: u8, pc: usize, live: RegSet) {
-        let _ = write!(
-            out,
-            "if (__builtin_expect(r{reg} < FIRST_TAG_BITS, 1)) {{ {out_d} = u64_to_f64(r{reg}); }} else {{ "
-        );
+        let _ = write!(out, "if (__builtin_expect(r{reg} < FIRST_TAG_BITS, 1)) {{ {out_d} = u64_to_f64(r{reg}); }} else {{ uint64_t _tnv = r{reg}; ");
         self.spill(out, live, pc);
-        let _ = write!(out, " {out_d} = ibex_slow_to_number(vm, r{reg}); ");
+        let _ = write!(out, " {out_d} = ibex_slow_to_number(vm, _tnv); ");
         self.check_slow(out, pc, live);
         out.push_str(" }");
     }
 
-    /// Inline SmallValue pack or slow `ibex_slow_box_double` with liveness-filtered spill/reload.
     fn pack_sv(&self, out: &mut String, out_sv: &str, val_reg: u8, pc: usize, live: RegSet) {
-        let _ = write!(
-            out,
-            "if (__builtin_expect(!try_pack_sv_fast(vm, cage, r{val_reg}, &({out_sv})), 0)) {{ "
-        );
+        let _ = write!(out, "if (__builtin_expect(!try_pack_sv_fast(vm, cage, r{val_reg}, &({out_sv})), 0)) {{ ");
         self.spill(out, live, pc);
-        let _ = write!(
-            out,
-            " {out_sv} = ibex_slow_box_double(vm, u64_to_f64(r{val_reg})); "
-        );
+        let _ = write!(out, " {out_sv} = ibex_slow_box_double(vm, u64_to_f64(r{val_reg})); ");
         self.check_slow(out, pc, live);
         out.push_str(" }");
     }
@@ -225,25 +241,14 @@ pub fn emit_function(
     let nregs = fa.meta.num_regs as usize;
     let has_handlers = !fa.handlers.is_empty();
     let is_cold = !fa.has_loops && fa.meta.code_len > 256;
-    let is_huge = fa.meta.code_len > 4096;
-
-    // On huge (>4 KiB) compiler-generated state machines (e.g. async `for..of` with >200
-    // goto labels), Clang's per-pointer-deref UBSan checks rebuild DominatorTree O(B^2)
-    // in the frontend. Suppress only the 3 per-deref pointer checks on huge functions while
-    // keeping all arithmetic/cast/shift/bounds UBSan checks and full UBSan on OOL helpers.
-    let huge_attr = if is_huge {
-        "__attribute__((no_sanitize(\"alignment\", \"null\", \"pointer-overflow\"))) "
-    } else {
-        ""
-    };
     let cold_attr = if is_cold { "__attribute__((cold)) " } else { "" };
     let _ = writeln!(
         out,
-        "static {cold_attr}{huge_attr}int32_t {prefix}_fn_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
+        "static {cold_attr}int32_t {prefix}_fn_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
     );
 
-    let frame_backed = nregs > SCALAR_PROMOTE_MAX_REGS;
-    let use_ool_helpers = frame_backed || fa.meta.code_len > 512;
+    let frame_backed = nregs > SCALAR_PROMOTE_MAX_REGS || fa.label_pcs.len() > 32;
+    let use_ool_helpers = frame_backed || fa.meta.code_len > 2048;
     if use_ool_helpers {
         let _ = writeln!(out, "#define unpack_sv {prefix}_ool_unpack_sv");
         let _ = writeln!(out, "#define try_pack_sv_fast {prefix}_ool_try_pack_sv");
@@ -304,7 +309,8 @@ pub fn emit_function(
         prefix,
         pure_leaves,
         frame_backed,
-        compact_ics: fa.meta.code_len > 4096,
+        use_ool_helpers,
+        compact_ics: fa.label_pcs.len() > 32 || fa.meta.code_len > 8192,
     };
 
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
@@ -313,12 +319,7 @@ pub fn emit_function(
             let _ = writeln!(out, "L_pc_{pc}: ;");
         }
         if let Some(cl) = fa.counted_loops.get(&pc) {
-            let loop_spill = if frame_backed {
-                RegSet::EMPTY
-            } else {
-                fa.live_in[inst_idx]
-            };
-            emit_counted_loop(out, view, &fa.insts, cl, loop_spill);
+            emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix);
         }
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
     }
@@ -757,10 +758,18 @@ fn emit_inst(
         DecodedOp::SetClosureUpval { cl, idx, val } => {
             let _ = write!(out, "    {{ uint32_t _sv; ");
             ctx.pack_sv(out, "_sv", val, pc, live_in);
-            let _ = writeln!(out, " uint32_t _off = (uint32_t)r{cl}; memcpy(cage + _off + 24 + (size_t){idx}u * 4u, &_sv, 4); check_write_barrier(vm, cage, _off, _sv); }}");
+            if ctx.use_ool_helpers {
+                let _ = writeln!(out, " {}_ool_set_cl_upval(vm, cage, r{cl}, {idx}u, _sv); }}", ctx.prefix);
+            } else {
+                let _ = writeln!(out, " uint32_t _off = (uint32_t)r{cl}; memcpy(cage + _off + 24 + (size_t){idx}u * 4u, &_sv, 4); check_write_barrier(vm, cage, _off, _sv); }}");
+            }
         }
         DecodedOp::GetUpval { dst, idx } => {
-            let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); r{dst} = unpack_sv(cage, _sv); }}");
+            if ctx.use_ool_helpers {
+                let _ = writeln!(out, "    r{dst} = {}_ool_get_upval(cage, fp, {idx}u);", ctx.prefix);
+            } else {
+                let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); r{dst} = unpack_sv(cage, _sv); }}");
+            }
         }
         DecodedOp::NewCell { dst, src } => {
             // Reserve 32 bytes up-front so try_pack_sv_fast (at most 16B BoxedDouble) + 16B UpvalCell never triggers GC!
@@ -775,12 +784,20 @@ fn emit_inst(
             let _ = writeln!(out, " }}");
         }
         DecodedOp::LoadCell { dst, cell } => {
-            let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + 8, 4); r{dst} = unpack_sv(cage, _sv); }}");
+            if ctx.use_ool_helpers {
+                let _ = writeln!(out, "    r{dst} = {}_ool_load_cell(cage, r{cell});", ctx.prefix);
+            } else {
+                let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + 8, 4); r{dst} = unpack_sv(cage, _sv); }}");
+            }
         }
         DecodedOp::StoreCell { cell, val } => {
             let _ = write!(out, "    {{ uint32_t _sv; ");
             ctx.pack_sv(out, "_sv", val, pc, live_in);
-            let _ = writeln!(out, " uint32_t _off = (uint32_t)r{cell}; memcpy(cage + _off + 8, &_sv, 4); check_write_barrier(vm, cage, _off, _sv); }}");
+            if ctx.use_ool_helpers {
+                let _ = writeln!(out, " {}_ool_store_cell(vm, cage, r{cell}, _sv); }}", ctx.prefix);
+            } else {
+                let _ = writeln!(out, " uint32_t _off = (uint32_t)r{cell}; memcpy(cage + _off + 8, &_sv, 4); check_write_barrier(vm, cage, _off, _sv); }}");
+            }
         }
         DecodedOp::Call { dst, base, argc } => {
             emit_call(out, ctx, pc, len, dst, base, argc, live_in, live_after)
@@ -826,11 +843,11 @@ fn emit_inst(
             let _ = writeln!(out, "    {{ uint64_t _cp_ov = r{obj}, _cp_cv = ETAG_UNDEFINED;");
             let _ = writeln!(out, "      if (__builtin_expect(!inline_pic_get_obj(vm, cage, _cp_ov, &ics[{ic}u], &_cp_cv), 0)) {{");
             let _ = write!(out, "          ");
-            ctx.spill(out, live_after, pc);
+            ctx.spill(out, live_in, pc);
             let _ = writeln!(out, " uint64_t _ot = _cp_ov;");
             let _ = writeln!(out, "          _cp_cv = ibex_slow_get_prop_for_call(vm, &_ot, {atom}u, &ics[{ic}u]); _cp_ov = _ot;");
             let _ = write!(out, "          ");
-            ctx.check_slow(out, pc, live_after);
+            ctx.check_slow(out, pc, live_in);
             out.push('\n');
             let _ = writeln!(out, "      }}");
             emit_direct_call(out, ctx, pc, len, dst, "_cp_cv", "_cp_ov", &[], live_in, live_after);
@@ -1274,13 +1291,10 @@ fn emit_call(
         let _ = writeln!(out, "              if (!_called) {{");
     }
     let _ = writeln!(out, "              if (__builtin_expect(_cfm->code == NULL, 0)) {{");
-    let _ = write!(out, "                  ");
-    ctx.spill(out, live_in, pc);
-    let _ = writeln!(out, " const uint8_t *_vc = ibex_slow_verify_fn(vm, _cfid);");
+    let _ = writeln!(out, "                  vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
+    let _ = writeln!(out, "                  const uint8_t *_vc = ibex_slow_verify_fn(vm, _cfid);");
     let _ = writeln!(out, "                  if (!_vc) {{ SAVE_BUDGET(); return vm->status; }}");
-    let _ = write!(out, "                  ");
-    ctx.reload(out, live_in);
-    let _ = writeln!(out, " _cv = r{base}; _cfm = &vm->funcs[_cfid];");
+    let _ = writeln!(out, "                  _cfm = &vm->funcs[_cfid];");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              CallFrame *_nxt = fp + 1; uint64_t *_nr = fp->regs + fp->num_regs; uint16_t _nregs = _cfm->num_regs;");
     let _ = writeln!(out, "              if (__builtin_expect(_nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - _nr) < (size_t)_nregs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {{");
@@ -1290,7 +1304,7 @@ fn emit_call(
     let _ = writeln!(out, "              }}");
     let _ = write!(out, "              ");
     // For argc <= 3 we pass args from C scalars directly, so only live_after needs spilling;
-    // for argc > 3 we read fp->regs[base + 2 + i], so spill live_in.
+    // for argc > 3 we read fp->regs[base + 2 + i], so spill live_in and clear dead args after copy.
     ctx.spill(out, if argc <= 3 { live_after } else { live_in }, pc);
     out.push('\n');
     if argc <= 3 {
@@ -1306,6 +1320,11 @@ fn emit_call(
     }
     let _ = writeln!(out, "              _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "              _nxt->regs = _nr; _nxt->closure = _cv; _nxt->this_val = r{this_r};");
+    if (ctx.frame_backed || argc > 3) && live_in != live_after {
+        let _ = write!(out, "              ");
+        emit_clear_dead(out, "fp->regs", ctx.fa.meta.num_regs as usize, live_after, ctx.prefix);
+        out.push('\n');
+    }
     let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_nregs << 32) | ((uint64_t){dst}u << 48);");
     let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8);");
     let _ = writeln!(out, "              if (__builtin_expect(--budget == 0u, 0)) {{");
@@ -1383,13 +1402,10 @@ fn emit_direct_call(
         let _ = writeln!(out, "              if (!_called) {{");
     }
     let _ = writeln!(out, "              if (__builtin_expect(_cfm->code == NULL, 0)) {{");
-    let _ = write!(out, "                  ");
-    ctx.spill(out, live_in, pc);
-    let _ = writeln!(out, " const uint8_t *_vc = ibex_slow_verify_fn(vm, _cfid);");
+    let _ = writeln!(out, "                  vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
+    let _ = writeln!(out, "                  const uint8_t *_vc = ibex_slow_verify_fn(vm, _cfid);");
     let _ = writeln!(out, "                  if (!_vc) {{ SAVE_BUDGET(); return vm->status; }}");
-    let _ = write!(out, "                  ");
-    ctx.reload(out, live_in);
-    let _ = writeln!(out, " _cfm = &vm->funcs[_cfid];");
+    let _ = writeln!(out, "                  _cfm = &vm->funcs[_cfid];");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              CallFrame *_nxt = fp + 1; uint64_t *_nr = fp->regs + fp->num_regs; uint16_t _nregs = _cfm->num_regs;");
     let _ = writeln!(out, "              if (__builtin_expect(_nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - _nr) < (size_t)_nregs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {{");
@@ -1406,6 +1422,11 @@ fn emit_direct_call(
     let _ = writeln!(out, "              for (uint32_t _i = {argc}u; _i < _nregs; _i++) _nr[_i] = ETAG_UNDEFINED;");
     let _ = writeln!(out, "              _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "              _nxt->regs = _nr; _nxt->closure = _cv; _nxt->this_val = _tv;");
+    if ctx.frame_backed && live_in != live_after {
+        let _ = write!(out, "              ");
+        emit_clear_dead(out, "fp->regs", ctx.fa.meta.num_regs as usize, live_after, ctx.prefix);
+        out.push('\n');
+    }
     let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_nregs << 32) | ((uint64_t){dst}u << 48);");
     let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8);");
     let _ = writeln!(out, "              if (__builtin_expect(--budget == 0u, 0)) {{");
@@ -1433,7 +1454,7 @@ fn emit_direct_call(
     let _ = writeln!(out, "      }}");
     let _ = writeln!(out, "      if (__builtin_expect(!_called, 0)) {{");
     let _ = write!(out, "          ");
-    ctx.spill(out, live_after, pc);
+    ctx.spill(out, live_in, pc);
     let _ = writeln!(out, " SAVE_BUDGET();");
     if argc == 0 {
         let _ = writeln!(out, "          uint64_t _cret = ibex_slow_call_native(vm, _cv, _tv, NULL, 0u);");

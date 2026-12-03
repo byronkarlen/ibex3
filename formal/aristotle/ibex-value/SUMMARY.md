@@ -1,6 +1,7 @@
 # Aristotle Audit: `ibex3-value-encoding`
 
 - **Run ID:** `720f76f6-389a-4711-9d87-002305e64d4c` (internal run `c86e0784-f0ab-41f6-92f3-7e19e9d86a36`)
+- **Pinned Base Commit:** `4aad5cc` (pre-`LLP 0005.006` sealing)
 - **Artifact Audited:** Compiled `crates/ibex-value/src/lib.rs` (x86-64 release profile, `debug_assertions` off)
 - **Public Specs Archived:** [`Model.lean`](./Model.lean), [`Properties.lean`](./Properties.lean)
 - **Outcome:** **6 / 7 properties machine-proved** (including no-panic & zero-UB across `core::f64` bit ops and `as` casts); **1 property refuted** with concrete counterexample; **1 release-mode alignment gap** surfaced.
@@ -19,6 +20,9 @@
 1. **Refuted non-canonical immediate round-trip (`SmallValue(47)`):**
    - `SmallValue::unpack_inline` mapped any Immediate slot with `raw >> 3 >= 4` to `Value::TRUE`, collapsing corrupt slot `SmallValue(47)` into `SmallValue(39)`.
    - **Resolution (`ac263e7`):** Added `SmallValue::is_canonical()` (`tag() != STAG_IMMEDIATE || (raw >> 3) <= 4`) and enforced it in `IBS0` snapshot validation (`snapshot.rs::validate_small_value`) and unit tests.
-2. **Release-mode unaligned `HeapPtr32` packing (`repro/unaligned_pointer_pack`):**
-   - `HeapPtr32(pub u32)` previously exposed its inner `u32` publicly and checked alignment only via `debug_assert!`, allowing `Value::from_object(HeapPtr32(1))` in release builds to pack into a `STAG_STRING` slot.
-   - **Resolution (`LLP 0005.006`):** Sealed `HeapPtr32(u32)` private in `crates/ibex-value/src/lib.rs`, added release-checked `HeapPtr32::new` (`assert!((offset & 7) == 0)`) and `HeapPtr32::try_new`, exposed `unsafe fn new_unchecked` exclusively for mathematically 8-byte-aligned allocator bump paths, and enforced alignment in `Value::as_ptr` and `SmallValue::try_pack_inline` — making `repro/unaligned_pointer_pack` impossible by construction in safe Rust.
+2. **Release-mode unaligned `HeapPtr32` packing (`repro/unaligned_pointer_pack`) & C ABI parity:**
+   - `HeapPtr32(pub u32)` previously exposed its inner `u32` publicly and checked alignment only via `debug_assert!`, allowing `Value::from_object(HeapPtr32(1))` in release builds to pack into a `STAG_STRING` slot; meanwhile `crates/ibex-vm/src/dispatch_abi.h::pack_sv_noalloc` silently masked low bits (`& ~7u`).
+   - **Resolution (`LLP 0005.006`):**
+     - Sealed `HeapPtr32(u32)` private in `crates/ibex-value/src/lib.rs`, added release-checked `HeapPtr32::new` (`assert!((offset & 7) == 0)`) and `HeapPtr32::try_new`, exposed `unsafe fn new_unchecked` exclusively for mathematically 8-byte-aligned allocator bump paths, and enforced alignment in `Value::as_ptr` and `SmallValue::try_pack_inline`.
+     - Updated C `crates/ibex-vm/src/dispatch_abi.h::pack_sv_noalloc` to explicitly reject `((uint32_t)v & 7u) != 0u` (returning `0`, with `try_pack_sv_fast` trapping on forged non-double `v >= FIRST_TAG_BITS`) instead of silently masking `& ~7u`.
+     - Hardened `crates/ibex-heap/src/gc.rs` to assert 8-byte alignment in `restore_snapshot_regions` and decode forwarding pointers via `HeapPtr32::try_new` with explicit poison diagnostics.

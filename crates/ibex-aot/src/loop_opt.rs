@@ -200,12 +200,16 @@ fn analyze_pure_numeric_loop(
 
 /// Emit the guarded specialized fast loop right after `L_pc_{loop_top}:`.
 /// If the runtime guard fails, execution falls through seamlessly to the generic bytecode C body!
+#[allow(clippy::too_many_arguments)]
 pub fn emit_counted_loop(
     out: &mut String,
     view: &ModuleView<'_>,
     insts: &[Inst],
     cl: &CountedLoop,
     live_at_loop_top: RegSet,
+    nregs: usize,
+    frame_backed: bool,
+    prefix: &str,
 ) {
     match *cl {
         CountedLoop::Uint8Sum {
@@ -217,7 +221,20 @@ pub fn emit_counted_loop(
             acc,
             elem,
         } => {
-            emit_uint8_sum_loop(out, loop_top, after_pc, obj, ra, rb, acc, elem, live_at_loop_top);
+            emit_uint8_sum_loop(
+                out,
+                loop_top,
+                after_pc,
+                obj,
+                ra,
+                rb,
+                acc,
+                elem,
+                live_at_loop_top,
+                nregs,
+                frame_backed,
+                prefix,
+            );
         }
         CountedLoop::PureNumeric {
             loop_top,
@@ -245,21 +262,31 @@ pub fn emit_counted_loop(
                 written,
                 all_regs,
                 live_at_loop_top,
+                nregs,
+                frame_backed,
+                prefix,
             );
         }
     }
 }
 
-fn emit_live_spill_line(out: &mut String, ind: &str, regs: RegSet, pc: usize) {
-    if regs.is_empty() {
-        let _ = writeln!(out, "{ind}vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
-    } else {
-        let _ = write!(out, "{ind}{{ uint64_t *_sr = fp->regs; ");
+fn emit_live_spill_line(
+    out: &mut String,
+    ind: &str,
+    regs: RegSet,
+    pc: usize,
+    nregs: usize,
+    frame_backed: bool,
+    prefix: &str,
+) {
+    let _ = write!(out, "{ind}{{ uint64_t *_sr = fp->regs; ");
+    if !frame_backed {
         for r in regs.iter() {
             let _ = write!(out, "_sr[{r}] = r{r}; ");
         }
-        let _ = writeln!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; }}");
     }
+    crate::emit::emit_clear_dead(out, "_sr", nregs, regs, prefix);
+    let _ = writeln!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; }}");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -273,6 +300,9 @@ fn emit_uint8_sum_loop(
     acc: u8,
     elem: u8,
     live_at_loop_top: RegSet,
+    nregs: usize,
+    frame_backed: bool,
+    prefix: &str,
 ) {
     let _ = writeln!(
         out,
@@ -312,7 +342,15 @@ fn emit_uint8_sum_loop(
     let _ = writeln!(out, "                                r{acc} = f64_to_u64(_acc);");
     let _ = writeln!(out, "                                r{ra} = f64_to_u64((double)_i);");
     let _ = writeln!(out, "                                r{elem} = f64_to_u64((double)_dp[_i - 1u]);");
-    emit_live_spill_line(out, "                                ", live_at_loop_top, loop_top);
+    emit_live_spill_line(
+        out,
+        "                                ",
+        live_at_loop_top,
+        loop_top,
+        nregs,
+        frame_backed,
+        prefix,
+    );
     let _ = writeln!(out, "                                vm->paused_regs = fp->regs;");
     let _ = writeln!(out, "                                vm->paused_ics = fm->ics;");
     let _ = writeln!(out, "                                vm->fuel_budget_left = 0u;");
@@ -346,6 +384,9 @@ fn emit_pure_numeric_loop(
     written: &[u8],
     all_regs: &[u8],
     live_at_loop_top: RegSet,
+    nregs: usize,
+    frame_backed: bool,
+    prefix: &str,
 ) {
     // Guard that every live-in register is a NaN-boxed double (`< FIRST_TAG_BITS`).
     let mut guard = String::new();
@@ -401,7 +442,15 @@ fn emit_pure_numeric_loop(
         for &r in written {
             let _ = writeln!(out, "                            r{r} = f64_to_u64(_d{r});");
         }
-        emit_live_spill_line(out, "                            ", live_at_loop_top, loop_top);
+        emit_live_spill_line(
+            out,
+            "                            ",
+            live_at_loop_top,
+            loop_top,
+            nregs,
+            frame_backed,
+            prefix,
+        );
         let _ = writeln!(out, "                            vm->paused_regs = fp->regs;");
         let _ = writeln!(out, "                            vm->paused_ics = fm->ics;");
         let _ = writeln!(out, "                            vm->fuel_budget_left = 0u;");
@@ -433,7 +482,15 @@ fn emit_pure_numeric_loop(
     for &r in written {
         let _ = writeln!(out, "                        r{r} = f64_to_u64(_d{r});");
     }
-    emit_live_spill_line(out, "                        ", live_at_loop_top, loop_top);
+    emit_live_spill_line(
+        out,
+        "                        ",
+        live_at_loop_top,
+        loop_top,
+        nregs,
+        frame_backed,
+        prefix,
+    );
     let _ = writeln!(out, "                        vm->paused_regs = fp->regs;");
     let _ = writeln!(out, "                        vm->paused_ics = fm->ics;");
     let _ = writeln!(out, "                        vm->fuel_budget_left = 0u;");

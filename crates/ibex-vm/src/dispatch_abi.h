@@ -337,10 +337,10 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
         return 0;
     }
     uint64_t ptag = v & PTAG_MASK;
-    if (ptag == PTAG_OBJECT) { *out_sv = (((uint32_t)v) & ~7u) | STAG_OBJECT; return 1; }
-    if (ptag == PTAG_STRING) { *out_sv = (((uint32_t)v) & ~7u) | STAG_STRING; return 1; }
-    if (ptag == PTAG_BIGINT) { *out_sv = (((uint32_t)v) & ~7u) | STAG_BIGINT; return 1; }
-    if (ptag == PTAG_CELL)   { *out_sv = (((uint32_t)v) & ~7u) | STAG_CELL;   return 1; }
+    if (ptag == PTAG_OBJECT) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_OBJECT; return 1; }
+    if (ptag == PTAG_STRING) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_STRING; return 1; }
+    if (ptag == PTAG_BIGINT) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_BIGINT; return 1; }
+    if (ptag == PTAG_CELL)   { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_CELL;   return 1; }
     if (v == ETAG_UNDEFINED) { *out_sv = SV_UNDEFINED; return 1; }
     if (v == ETAG_NULL)      { *out_sv = SV_NULL;      return 1; }
     if (v == ETAG_FALSE)     { *out_sv = SV_FALSE;     return 1; }
@@ -355,6 +355,7 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
 
 IBEX_ALWAYS_INLINE int try_pack_sv_fast(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv) {
     if (__builtin_expect(pack_sv_noalloc(v, out_sv), 1)) return 1;
+    if (__builtin_expect(v >= FIRST_TAG_BITS, 0)) __builtin_trap();
     if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 16u <= vm->nursery_end, 1)) {
         uint32_t off = vm->nursery_ptr;
         vm->nursery_ptr = off + 16u;
