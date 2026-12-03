@@ -4,7 +4,7 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use ibex_compile::{CompileOptions, compile_file};
 
-const USAGE: &str = "Usage: ibex3c <input.js|mjs|ts|tsx> -o <output.ibc|bin> [--aot] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript]";
+const USAGE: &str = "Usage: ibex3c <input.js|mjs|ts|tsx> -o <output.ibc|bin> [--aot] [--aot-select <manifest.json|.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript]";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Arguments {
@@ -12,6 +12,9 @@ struct Arguments {
     output: Option<PathBuf>,
     emit_c: Option<PathBuf>,
     aot: bool,
+    aot_select: Option<PathBuf>,
+    aot_text_budget_kb: Option<u64>,
+    aot_text_report: bool,
     ubsan: bool,
     disasm: bool,
     typescript: bool,
@@ -23,6 +26,9 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     let mut output = None;
     let mut emit_c = None;
     let mut aot = false;
+    let mut aot_select = None;
+    let mut aot_text_budget_kb = None;
+    let mut aot_text_report = false;
     let mut ubsan = false;
     let mut disasm = false;
     let mut typescript = false;
@@ -46,6 +52,30 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                 ));
             }
             Some("--aot") => aot = true,
+            Some("--aot-select") => {
+                if aot_select.is_some() {
+                    return Err("--aot-select specified twice".into());
+                }
+                aot_select = Some(PathBuf::from(
+                    args.next().ok_or("--aot-select requires a manifest path")?,
+                ));
+            }
+            Some("--aot-text-budget-kb") => {
+                if aot_text_budget_kb.is_some() {
+                    return Err("--aot-text-budget-kb specified twice".into());
+                }
+                let raw = args
+                    .next()
+                    .ok_or("--aot-text-budget-kb requires a non-negative integer KiB budget")?;
+                let raw_str = raw
+                    .to_str()
+                    .ok_or("--aot-text-budget-kb value must be valid UTF-8")?;
+                let kb = raw_str
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --aot-text-budget-kb value '{raw_str}'"))?;
+                aot_text_budget_kb = Some(kb);
+            }
+            Some("--aot-text-report") => aot_text_report = true,
             Some("--ubsan") => ubsan = true,
             Some("--disasm") => disasm = true,
             Some("--typescript") => typescript = true,
@@ -62,7 +92,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     if aot && output.is_none() {
         return Err("--aot requires -o <output_bin>".into());
     }
-    if output.is_none() && emit_c.is_none() {
+    if output.is_none() && emit_c.is_none() && !aot_text_report {
         return Err("missing -o <output.ibc>".into());
     }
     Ok(Some(Arguments {
@@ -70,6 +100,9 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         output,
         emit_c,
         aot,
+        aot_select,
+        aot_text_budget_kb,
+        aot_text_report,
         ubsan,
         disasm,
         typescript,
@@ -83,21 +116,66 @@ fn run(args: Arguments) -> Result<(), String> {
     };
     let bytes = compile_file(&args.input, &options).map_err(|e| e.to_string())?;
     let module = ibex_bc::verify_module_header(&bytes).map_err(|e| e.to_string())?;
+    let ubsan = args.ubsan || std::env::var("IBEX3_AOT_UBSAN").as_deref() == Ok("1");
+    let manifest = match args.aot_select {
+        Some(ref path) => Some(ibex_aot::load_selection_manifest(path)?),
+        None => None,
+    };
+
     if args.aot {
         let out_bin = args.output.as_ref().ok_or("--aot requires -o <output_bin>")?;
         let aot_opts = ibex_aot::CompileAotOptions {
             emit_c_path: args.emit_c.clone(),
-            ubsan: args.ubsan,
+            ubsan,
             ..ibex_aot::CompileAotOptions::default()
         };
-        ibex_aot::compile_aot_binary(&bytes, out_bin, &aot_opts)?;
+        if manifest.is_some() || args.aot_text_budget_kb.is_some() || args.aot_text_report {
+            // @ref LLP 0005.006#1-selective-aot-cli-per-function-text-report--absolute-__text-cap — selective AOT CLI
+            let report = ibex_aot::compile_selective_aot_binary(
+                &bytes,
+                out_bin,
+                &aot_opts,
+                manifest.as_ref(),
+                args.aot_text_budget_kb,
+            )?;
+            if args.aot_text_report {
+                print!("{}", report.format_report());
+            }
+        } else {
+            ibex_aot::compile_aot_binary(&bytes, out_bin, &aot_opts)?;
+        }
     } else {
         if let Some(ref out_ibc) = args.output {
             std::fs::write(out_ibc, &bytes).map_err(|e| format!("{}: {e}", out_ibc.display()))?;
         }
+        let selective_report =
+            if manifest.is_some() || args.aot_text_budget_kb.is_some() || args.aot_text_report {
+                let aot_opts = ibex_aot::CompileAotOptions {
+                    ubsan,
+                    ..ibex_aot::CompileAotOptions::default()
+                };
+                Some(ibex_aot::plan_selective_aot(
+                    &bytes,
+                    manifest.as_ref(),
+                    args.aot_text_budget_kb,
+                    &aot_opts,
+                    &ibex_aot::EmitOptions::default(),
+                )?)
+            } else {
+                None
+            };
         if let Some(ref c_path) = args.emit_c {
-            let c_src = ibex_aot::emit_c_module(&bytes)?;
+            let emit_opts = ibex_aot::EmitOptions {
+                compile_mask: selective_report.as_ref().map(|r| r.compile_mask.clone()),
+                ..ibex_aot::EmitOptions::default()
+            };
+            let c_src = ibex_aot::emit_c_module_with_options(&bytes, &emit_opts)?;
             std::fs::write(c_path, c_src).map_err(|e| format!("{}: {e}", c_path.display()))?;
+        }
+        if args.aot_text_report
+            && let Some(report) = selective_report
+        {
+            print!("{}", report.format_report());
         }
     }
     if args.disasm {
@@ -143,18 +221,37 @@ mod tests {
                 output: Some("file.ibc".into()),
                 emit_c: None,
                 aot: false,
+                aot_select: None,
+                aot_text_budget_kb: None,
+                aot_text_report: false,
                 ubsan: false,
                 disasm: true,
                 typescript: false,
             })
         );
         assert_eq!(
-            parse(&["--aot", "app.js", "-o", "app", "--emit-c", "app.c"]).unwrap(),
+            parse(&[
+                "--aot",
+                "app.js",
+                "-o",
+                "app",
+                "--emit-c",
+                "app.c",
+                "--aot-select",
+                "hot.json",
+                "--aot-text-budget-kb",
+                "32",
+                "--aot-text-report",
+            ])
+            .unwrap(),
             Some(Arguments {
                 input: "app.js".into(),
                 output: Some("app".into()),
                 emit_c: Some("app.c".into()),
                 aot: true,
+                aot_select: Some("hot.json".into()),
+                aot_text_budget_kb: Some(32),
+                aot_text_report: true,
                 ubsan: false,
                 disasm: false,
                 typescript: false,
@@ -172,6 +269,8 @@ mod tests {
             &["a.js", "b.js", "-o", "out.ibc"][..],
             &["a.js", "--unknown"][..],
             &["a.js", "-o", "a.ibc", "-o", "b.ibc"][..],
+            &["a.js", "--aot-select"][..],
+            &["a.js", "--aot-text-budget-kb", "nope"][..],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
@@ -200,6 +299,9 @@ mod tests {
             output: Some(output.clone()),
             emit_c: None,
             aot: false,
+            aot_select: None,
+            aot_text_budget_kb: None,
+            aot_text_report: false,
             ubsan: false,
             disasm: false,
             typescript: false,
@@ -242,6 +344,9 @@ mod tests {
             output: Some(output.clone()),
             emit_c: None,
             aot: false,
+            aot_select: None,
+            aot_text_budget_kb: None,
+            aot_text_report: false,
             ubsan: false,
             disasm: false,
             typescript: false,

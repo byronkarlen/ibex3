@@ -610,8 +610,8 @@ fn stringify_val(
                 let base = vm.heap.cage_base();
                 if ek == 0 {
                     // Fast PackedDouble array loop (zero per-element header dispatch!)
-                    let da_len = unsafe { (*(base.add(storage.0 as usize) as *const ibex_heap::DoubleArrayCell)).len as usize };
-                    let data_ptr = unsafe { base.add(storage.0 as usize + 16) as *const f64 };
+                    let da_len = unsafe { (*(base.add(storage.raw() as usize) as *const ibex_heap::DoubleArrayCell)).len as usize };
+                    let data_ptr = unsafe { base.add(storage.raw() as usize + 16) as *const f64 };
                     for i in 0..len {
                         if i > 0 {
                             out.push(b',');
@@ -634,10 +634,10 @@ fn stringify_val(
                     }
                 } else {
                     let sv_len = unsafe {
-                        (*(base.add(storage.0 as usize) as *const ibex_heap::SmallValueArrayCell))
+                        (*(base.add(storage.raw() as usize) as *const ibex_heap::SmallValueArrayCell))
                             .len as usize
                     };
-                    let sv_ptr = unsafe { base.add(storage.0 as usize + 16) as *const ibex_value::SmallValue };
+                    let sv_ptr = unsafe { base.add(storage.raw() as usize + 16) as *const ibex_value::SmallValue };
                     for i in 0..len {
                         if i > 0 {
                             out.push(b',');

@@ -32,7 +32,7 @@ fn from_space_poisoning_catches_stale_nursery_and_old_space_reads() {
 
     // Verify evacuated nursery slot contains 0xDE poison bytes (active in debug or gc_stress builds).
     if cfg!(debug_assertions) || vm.heap.gc_stress {
-        let poison_byte = unsafe { *vm.heap.cage_base().add(nursery_obj.0 as usize) };
+        let poison_byte = unsafe { *vm.heap.cage_base().add(nursery_obj.raw() as usize) };
         assert_eq!(poison_byte, 0xDE, "evacuated nursery must be poisoned with 0xDE");
 
         let stale_catch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -53,7 +53,7 @@ fn from_space_poisoning_catches_stale_nursery_and_old_space_reads() {
     vm.sync_state_from_heap();
 
     if cfg!(debug_assertions) || vm.heap.gc_stress {
-        let poison_byte = unsafe { *vm.heap.cage_base().add(old_obj.0 as usize) };
+        let poison_byte = unsafe { *vm.heap.cage_base().add(old_obj.raw() as usize) };
         assert_eq!(
             poison_byte, 0xDE,
             "retired old-gen semi-space must be poisoned with 0xDE"

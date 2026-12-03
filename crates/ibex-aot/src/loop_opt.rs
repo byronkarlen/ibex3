@@ -2,7 +2,7 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — sound fuel-chunked hot-loop specialization
 
-use crate::analyze::{CountedLoop, DecodedOp, Inst};
+use crate::analyze::{CountedLoop, DecodedOp, Inst, RegSet};
 use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -205,6 +205,7 @@ pub fn emit_counted_loop(
     view: &ModuleView<'_>,
     insts: &[Inst],
     cl: &CountedLoop,
+    live_at_loop_top: RegSet,
 ) {
     match *cl {
         CountedLoop::Uint8Sum {
@@ -216,7 +217,7 @@ pub fn emit_counted_loop(
             acc,
             elem,
         } => {
-            emit_uint8_sum_loop(out, loop_top, after_pc, obj, ra, rb, acc, elem);
+            emit_uint8_sum_loop(out, loop_top, after_pc, obj, ra, rb, acc, elem, live_at_loop_top);
         }
         CountedLoop::PureNumeric {
             loop_top,
@@ -232,9 +233,32 @@ pub fn emit_counted_loop(
             let top_idx = insts.iter().position(|i| i.pc == loop_top).unwrap();
             let body = &insts[top_idx..inc_idx];
             emit_pure_numeric_loop(
-                out, view, body, loop_top, after_pc, ra, rb, step, live_in, written, all_regs,
+                out,
+                view,
+                body,
+                loop_top,
+                after_pc,
+                ra,
+                rb,
+                step,
+                live_in,
+                written,
+                all_regs,
+                live_at_loop_top,
             );
         }
+    }
+}
+
+fn emit_live_spill_line(out: &mut String, ind: &str, regs: RegSet, pc: usize) {
+    if regs.is_empty() {
+        let _ = writeln!(out, "{ind}vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
+    } else {
+        let _ = write!(out, "{ind}{{ uint64_t *_sr = fp->regs; ");
+        for r in regs.iter() {
+            let _ = write!(out, "_sr[{r}] = r{r}; ");
+        }
+        let _ = writeln!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; }}");
     }
 }
 
@@ -248,6 +272,7 @@ fn emit_uint8_sum_loop(
     rb: u8,
     acc: u8,
     elem: u8,
+    live_at_loop_top: RegSet,
 ) {
     let _ = writeln!(
         out,
@@ -287,7 +312,7 @@ fn emit_uint8_sum_loop(
     let _ = writeln!(out, "                                r{acc} = f64_to_u64(_acc);");
     let _ = writeln!(out, "                                r{ra} = f64_to_u64((double)_i);");
     let _ = writeln!(out, "                                r{elem} = f64_to_u64((double)_dp[_i - 1u]);");
-    let _ = writeln!(out, "                                SPILL_ALL({loop_top}u);");
+    emit_live_spill_line(out, "                                ", live_at_loop_top, loop_top);
     let _ = writeln!(out, "                                vm->paused_regs = fp->regs;");
     let _ = writeln!(out, "                                vm->paused_ics = fm->ics;");
     let _ = writeln!(out, "                                vm->fuel_budget_left = 0u;");
@@ -320,6 +345,7 @@ fn emit_pure_numeric_loop(
     live_in: &[u8],
     written: &[u8],
     all_regs: &[u8],
+    live_at_loop_top: RegSet,
 ) {
     // Guard that every live-in register is a NaN-boxed double (`< FIRST_TAG_BITS`).
     let mut guard = String::new();
@@ -375,7 +401,7 @@ fn emit_pure_numeric_loop(
         for &r in written {
             let _ = writeln!(out, "                            r{r} = f64_to_u64(_d{r});");
         }
-        let _ = writeln!(out, "                            SPILL_ALL({loop_top}u);");
+        emit_live_spill_line(out, "                            ", live_at_loop_top, loop_top);
         let _ = writeln!(out, "                            vm->paused_regs = fp->regs;");
         let _ = writeln!(out, "                            vm->paused_ics = fm->ics;");
         let _ = writeln!(out, "                            vm->fuel_budget_left = 0u;");
@@ -407,7 +433,7 @@ fn emit_pure_numeric_loop(
     for &r in written {
         let _ = writeln!(out, "                        r{r} = f64_to_u64(_d{r});");
     }
-    let _ = writeln!(out, "                        SPILL_ALL({loop_top}u);");
+    emit_live_spill_line(out, "                        ", live_at_loop_top, loop_top);
     let _ = writeln!(out, "                        vm->paused_regs = fp->regs;");
     let _ = writeln!(out, "                        vm->paused_ics = fm->ics;");
     let _ = writeln!(out, "                        vm->fuel_budget_left = 0u;");

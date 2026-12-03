@@ -404,9 +404,9 @@ pub unsafe extern "C" fn ibex_slow_new_array_buf(state: *mut VmState, tmpl_id: u
         };
         unsafe {
             let base = vm.heap.cage_base();
-            let ac = base.add(arr.0 as usize) as *mut ibex_heap::ArrayCell;
+            let ac = base.add(arr.raw() as usize) as *mut ibex_heap::ArrayCell;
             (*ac).header.extra = count as u32;
-            let da_off = (*ac).storage.0 as usize;
+            let da_off = (*ac).storage.raw() as usize;
             let da = base.add(da_off) as *mut ibex_heap::DoubleArrayCell;
             (*da).len = count as u32;
             core::ptr::copy_nonoverlapping(
@@ -599,10 +599,10 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64,
                 if vm.shapes.proto_epoch == epoch_before {
                     let e = tmp.entries[0];
                     if e.shape_id == sh && (e.kind_epoch & 0xff) == crate::abi::PIC_OWN_INLINE {
-                        let h = ((sh.wrapping_mul(2654435761)) ^ (key_ptr.0.wrapping_mul(40503))) & 63;
+                        let h = ((sh.wrapping_mul(2654435761)) ^ (key_ptr.raw().wrapping_mul(40503))) & 63;
                         vm.by_val_get[h as usize] = crate::abi::ByValEntry {
                             shape_id: sh,
-                            key_str: key_ptr.0,
+                            key_str: key_ptr.raw(),
                             slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | (e.slot & 0x00ff_ffff),
                             new_shape_id: 0,
                         };
@@ -660,11 +660,11 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                                     || kind == crate::abi::PIC_ADD_INLINE)
                             {
                                 let h = ((sh.wrapping_mul(2654435761))
-                                    ^ (key_ptr.0.wrapping_mul(40503)))
+                                    ^ (key_ptr.raw().wrapping_mul(40503)))
                                     & 63;
                                 vm.by_val_put[h as usize] = crate::abi::ByValEntry {
                                     shape_id: sh,
-                                    key_str: key_ptr.0,
+                                    key_str: key_ptr.raw(),
                                     slot_kind: (kind << 24) | (e.slot & 0x00ff_ffff),
                                     new_shape_id: e.aux_u32,
                                 };

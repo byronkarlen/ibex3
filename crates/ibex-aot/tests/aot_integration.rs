@@ -571,3 +571,353 @@ fn aot_step_fuel_zero_rejected_and_step_fuel_one_completes() {
     let (_, pauses) = parse_fuel_from_stderr(&String::from_utf8_lossy(&one_out.stderr));
     assert!(pauses.unwrap_or(0) >= 1, "expected at least one pause, got {pauses:?}");
 }
+
+#[test]
+fn aot_liveness_filtered_spills_shrink_and_preserve_parity() {
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("liveness_spills");
+
+    // Function with many dead temporaries across safepoints + try/catch where `keep`
+    // is assigned BEFORE a throwing call that also overwrites `keep` on non-throw paths.
+    let src = r#"
+        function mayThrow(flag, v) {
+            const box = { v, arr: [1, 2, v] };
+            if (flag) throw new Error("boom-" + box.v);
+            return box.v * 2;
+        }
+        function heavyTemps(n) {
+            let t0 = n + 1, t1 = n + 2, t2 = n + 3, t3 = n + 4;
+            let t4 = t0 + t1 + t2 + t3;
+            let o0 = { a: t4 }, o1 = { b: t4 + 1 }, o2 = { c: t4 + 2 };
+            let sum = o0.a + o1.b + o2.c;
+            // Dead temporaries above; only `sum` and `keep` survive into try/catch & calls.
+            let keep = { tag: "pre-throw", val: sum };
+            try {
+                keep = mayThrow(false, sum);
+                keep = mayThrow(true, keep);
+            } catch (e) {
+                return keep + ":" + e.message;
+            }
+            return "unreachable:" + keep;
+        }
+        let acc = "";
+        for (let i = 0; i < 4; i++) acc += heavyTemps(i) + "|";
+        console.log(acc);
+    "#;
+    let ibc = compile_js(src);
+    let (interp_out, interp_fuel) = run_interpreted(&ibc);
+
+    let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(
+        !c_src.contains("SPILL_ALL") && !c_src.contains("RELOAD_ALL"),
+        "emitted C must use liveness-filtered spills instead of SPILL_ALL/RELOAD_ALL"
+    );
+
+    // Measure actual spilled-register stores vs full num_regs * spill_sites.
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let mut total_live_spills = 0usize;
+    let mut total_all_spills = 0usize;
+    for id in 0..view.header.num_functions {
+        let fa = ibex_aot::analyze::analyze_function(&view, id).unwrap();
+        let nregs = fa.meta.num_regs as usize;
+        for &live in &fa.live_after {
+            total_live_spills += live.len();
+            total_all_spills += nregs;
+        }
+    }
+    assert!(
+        total_live_spills * 2 < total_all_spills,
+        "expected >50% reduction in register spill slots (live={total_live_spills}, all={total_all_spills})"
+    );
+
+    // Build with UBSan enabled and execute under --step-fuel 1 AND IBEX_GC_STRESS=1!
+    let bin = dir.path().join("liveness_ubsan_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let out = Command::new(&bin)
+        .args(["--step-fuel", "1", "--print-fuel"])
+        .env("IBEX_GC_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "liveness UBSan + GC stress + step-fuel 1 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let (aot_fuel, pauses) = parse_fuel_from_stderr(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout, interp_out);
+    assert_eq!(aot_fuel, interp_fuel);
+    assert!(pauses.unwrap_or(0) >= 5);
+}
+
+#[test]
+fn aot_selective_manifest_cpuprofile_and_text_budget() {
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("selective_aot");
+
+    let src = r#"
+        function hotKernel(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += (i & 7) + 1;
+            return s;
+        }
+        function coldOne(x) {
+            const o = { a: x + 1, b: x + 2, c: x + 3 };
+            return o.a + o.b + o.c + (x > 0 ? "pos" : "neg");
+        }
+        function coldTwo(x) {
+            const arr = [x, x + 1, x + 2, x + 3];
+            let acc = 0;
+            for (let i = 0; i < arr.length; i++) acc += arr[i];
+            return acc;
+        }
+        function coldThree(a, b, c) {
+            const obj = { k1: a, k2: b, k3: c };
+            return obj.k1 * 2 + obj.k2 * 3 + obj.k3 * 5;
+        }
+        const h = hotKernel(4000);
+        console.log(h, coldOne(3), coldTwo(5), coldThree(2, 4, 6));
+    "#;
+    let ibc = compile_js(src);
+    let (interp_out, interp_fuel) = run_interpreted(&ibc);
+    let opts = CompileAotOptions {
+        rt_lib_path: Some(rt),
+        ..Default::default()
+    };
+
+    // 1. Measure whole-program `.text` size first.
+    let full_report =
+        ibex_aot::plan_selective_aot(&ibc, None, None, &opts, &EmitOptions::default()).unwrap();
+    assert!(full_report.compiled_count() >= 5);
+    assert!(full_report.total_text_bytes > 0);
+
+    // 2. Explicit JSON manifest selecting only `hotKernel`.
+    let manifest =
+        ibex_aot::parse_selection_manifest(r#"{"functions": ["hotKernel"]}"#).unwrap();
+    let bin_manifest = dir.path().join("sel_manifest");
+    let rep_manifest =
+        ibex_aot::compile_selective_aot_binary(&ibc, &bin_manifest, &opts, Some(&manifest), None)
+            .unwrap();
+    assert_eq!(rep_manifest.compiled_count(), 1);
+    assert!(rep_manifest.total_text_bytes < full_report.total_text_bytes);
+    let formatted = rep_manifest.format_report();
+    assert!(formatted.contains("hotKernel"));
+    assert!(formatted.contains("[interpreted]"));
+
+    let out1 = Command::new(&bin_manifest)
+        .arg("--print-fuel")
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), interp_out);
+    assert_eq!(
+        parse_fuel_from_stderr(&String::from_utf8_lossy(&out1.stderr)).0,
+        interp_fuel
+    );
+
+    // 3. `.cpuprofile` input + strict `--aot-text-budget-kb` cap smaller than full `.text`.
+    let cpuprofile = r#"{
+        "nodes": [
+            {"id": 1, "callFrame": {"functionName": "(root)", "url": ""}, "hitCount": 0, "children": [2, 3, 4]},
+            {"id": 2, "callFrame": {"functionName": "hotKernel", "url": "app.js"}, "hitCount": 100},
+            {"id": 3, "callFrame": {"functionName": "coldOne", "url": "app.js"}, "hitCount": 2},
+            {"id": 4, "callFrame": {"functionName": "coldTwo", "url": "app.js"}, "hitCount": 1},
+            {"id": 5, "callFrame": {"functionName": "coldThree", "url": "app.js"}, "hitCount": 1}
+        ],
+        "startTime": 0,
+        "endTime": 10500,
+        "samples": [2, 3, 4, 5],
+        "timeDeltas": [0, 10000, 200, 150]
+    }"#;
+    let prof_manifest = ibex_aot::parse_selection_manifest(cpuprofile).unwrap();
+    // Pick a KiB budget strictly above hotKernel's size + other overhead, and strictly below full `.text`.
+    let hot_entry = rep_manifest
+        .entries
+        .iter()
+        .find(|e| e.name == "hotKernel")
+        .unwrap();
+    let min_for_hot = rep_manifest.other_text_bytes + hot_entry.text_bytes;
+    let budget_kb = min_for_hot.div_ceil(1024).max(1);
+    let cap_bytes = budget_kb * 1024;
+    assert!(
+        cap_bytes < full_report.total_text_bytes,
+        "test setup expects budget ({cap_bytes} B) < full ({} B)",
+        full_report.total_text_bytes
+    );
+
+    let bin_budget = dir.path().join("sel_budget");
+    let rep_budget = ibex_aot::compile_selective_aot_binary(
+        &ibc,
+        &bin_budget,
+        &opts,
+        Some(&prof_manifest),
+        Some(budget_kb),
+    )
+    .unwrap();
+    assert!(
+        rep_budget.total_text_bytes <= cap_bytes,
+        "packed AOT .text ({} B) exceeded budget ({cap_bytes} B)",
+        rep_budget.total_text_bytes
+    );
+    assert!(
+        rep_budget
+            .entries
+            .iter()
+            .any(|e| e.name == "hotKernel" && e.compiled),
+        "hottest function hotKernel must be packed first under budget"
+    );
+    assert!(
+        rep_budget.compiled_count() < full_report.compiled_count(),
+        "tight budget must leave cold functions interpreted"
+    );
+
+    let out2 = Command::new(&bin_budget)
+        .args(["--step-fuel", "500", "--print-fuel"])
+        .env("IBEX_GC_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), interp_out);
+    assert_eq!(
+        parse_fuel_from_stderr(&String::from_utf8_lossy(&out2.stderr)).0,
+        interp_fuel
+    );
+}
+
+#[test]
+fn fuzz_malformed_ibc_and_snapshot_corpus() {
+    // Deterministic xorshift64 PRNG so CI and local runs are 100% reproducible.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn usize(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() as usize) % bound
+            }
+        }
+    }
+
+    let mut rng = Rng(0x5eed_cafe_beef_0006);
+
+    // 1. Corpus fuzz `verify_module_header` + `verify_function` on mutated/truncated `.ibc` seeds.
+    let ibc_seeds = [
+        compile_js("function f(a, b) { try { return a + b; } catch (e) { return 0; } } f(1, 2);"),
+        compile_js("const arr = [1, 2, 3]; let s = 0; for (let i = 0; i < arr.length; i++) s += arr[i];"),
+        compile_js("class C { #x = 1; m() { return this.#x; } } new C().m();"),
+    ];
+
+    for seed in &ibc_seeds {
+        // Every prefix truncation must cleanly return Err (or valid Ok), never panic.
+        for cut in (0..seed.len()).step_by((seed.len() / 32).max(1)) {
+            if let Ok(view) = ibex_bc::verify_module_header(&seed[..cut]) {
+                for id in 0..view.header.num_functions {
+                    let _ = ibex_bc::verify_function(&view, id);
+                }
+            }
+        }
+        // 500 deterministic random mutations per seed.
+        for _ in 0..500 {
+            let mut buf = seed.clone();
+            let flips = 1 + rng.usize(6);
+            for _ in 0..flips {
+                let idx = rng.usize(buf.len());
+                buf[idx] ^= 1u8.wrapping_shl(rng.usize(8) as u32);
+            }
+            if rng.usize(4) == 0 && buf.len() > 8 {
+                let new_len = rng.usize(buf.len());
+                buf.truncate(new_len);
+            }
+            if let Ok(view) = ibex_bc::verify_module_header(&buf) {
+                for id in 0..view.header.num_functions {
+                    let _ = ibex_bc::verify_function(&view, id);
+                }
+            }
+        }
+    }
+    // Random garbage buffers.
+    for _ in 0..200 {
+        let len = rng.usize(256);
+        let mut buf = vec![0u8; len];
+        for b in &mut buf {
+            *b = rng.next() as u8;
+        }
+        if let Ok(view) = ibex_bc::verify_module_header(&buf) {
+            for id in 0..view.header.num_functions {
+                let _ = ibex_bc::verify_function(&view, id);
+            }
+        }
+    }
+
+    // 2. Corpus fuzz `Vm::from_snapshot` with recomputed IBS0 checksum so deep validation
+    //    (alignment, cell bounds, kind checks, SmallValue tags) is thoroughly exercised!
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let snap_ibc = compile_js(
+        r#"
+        globalThis.state = {
+            nums: [1, 2.5, -0],
+            str: "hello-snapshot",
+            re: /abc\d+/g,
+            map: new Map([["k", { v: 42 }]]),
+            fn: (x) => x + 1,
+        };
+        "#,
+    );
+    vm.run_module(snap_ibc).unwrap();
+    let snap_seed = vm.save_snapshot().expect("snapshot creation must succeed");
+    assert!(snap_seed.len() > 64);
+    let max_heap = VmConfig::default().max_heap_bytes;
+
+    // Helper: recompute IBS0 header FNV-1a checksum (`bytes[8..16] = fnv1a64(&bytes[16..])`).
+    let rehash = |buf: &mut [u8]| {
+        if buf.len() >= 16 {
+            let csum = fnv1a64(&buf[16..]);
+            buf[8..16].copy_from_slice(&csum.to_le_bytes());
+        }
+    };
+
+    // Truncations of valid snapshot (both raw and re-checksummed).
+    for cut in [0, 4, 8, 15, 16, 20, 64, 128, snap_seed.len() / 2, snap_seed.len() - 1] {
+        let mut trunc = snap_seed[..cut.min(snap_seed.len())].to_vec();
+        assert!(Vm::from_snapshot(&trunc, max_heap).is_err());
+        rehash(&mut trunc);
+        assert!(Vm::from_snapshot(&trunc, max_heap).is_err());
+    }
+
+    // 250 deterministic deep mutations with valid checksums (including unaligned-pointer bitflips!).
+    for iter in 0..250 {
+        let mut buf = snap_seed.clone();
+        if iter < 40 {
+            // Specifically target low 3 bits of u32s in header/root/cell tables to test unaligned HeapPtr32 rejection.
+            let off = 16 + rng.usize(buf.len() - 16);
+            buf[off] |= 1u8 << (rng.usize(3) as u32);
+        } else {
+            let flips = 1 + rng.usize(4);
+            for _ in 0..flips {
+                let off = 16 + rng.usize(buf.len() - 16);
+                buf[off] ^= (rng.next() as u8).max(1);
+            }
+        }
+        rehash(&mut buf);
+        // Must NEVER panic (either safely restored or cleanly rejected with Err).
+        let _ = Vm::from_snapshot(&buf, max_heap);
+    }
+}

@@ -94,7 +94,7 @@ struct EncodedEdge {
 /// - `ExternalPayload#ext_id` = `((ext_id as u64) + 1) * 2` (even >= 2, disjoint from all odd IDs)
 fn stable_node_id(node_ref: HeapNodeRef) -> u64 {
     match node_ref {
-        HeapNodeRef::Cell(ptr) => ((ptr.0 as u64) + 1024) * 2 + 1,
+        HeapNodeRef::Cell(ptr) => ((ptr.raw() as u64) + 1024) * 2 + 1,
         HeapNodeRef::External(ext_id) => ((ext_id as u64) + 1) * 2,
         HeapNodeRef::HostArena => 27,
     }

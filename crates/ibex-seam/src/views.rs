@@ -490,8 +490,10 @@ impl<'a> ArrayView<'a> {
         }
         if let ArrayStorage::Values(svs) = self.storage {
             let sv = *svs.get(idx)?;
-            if sv.tag() == ibex_value::STAG_OBJECT {
-                return RecordView::from_ptr(self.vm, HeapPtr32(sv.0 & !ibex_value::STAG_MASK), reg);
+            if sv.tag() == ibex_value::STAG_OBJECT
+                && let Some(ptr) = sv.as_ptr()
+            {
+                return RecordView::from_ptr(self.vm, ptr, reg);
             }
             return None;
         }

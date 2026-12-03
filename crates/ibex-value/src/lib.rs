@@ -35,16 +35,22 @@ pub const PTAG_MASK: u64 = 0xffff_0000_0000_0000;
 pub const FIRST_PTR_BITS: u64 = PTAG_STRING;
 
 /// 32-bit compressed byte offset inside a realm's contiguous heap cage (8-byte aligned).
+///
+/// The inner `u32` is private so unaligned heap offsets cannot be constructed in safe Rust.
+///
+/// @ref LLP 0005.006#3-sealed-heapptr32-invariant--async-code-level-assurance — sealed 8-byte aligned HeapPtr32
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub struct HeapPtr32(pub u32);
+pub struct HeapPtr32(u32);
 
 impl HeapPtr32 {
     pub const NULL: Self = Self(0);
 
+    /// Construct an 8-byte-aligned `HeapPtr32`, panicking in both debug and release builds
+    /// if `offset` is not 8-byte aligned.
     #[inline(always)]
     pub const fn new(offset: u32) -> Self {
-        debug_assert!((offset & 7) == 0, "HeapPtr32 must be 8-byte aligned");
+        assert!((offset & 7) == 0, "HeapPtr32 offset must be 8-byte aligned");
         Self(offset)
     }
 
@@ -58,9 +64,25 @@ impl HeapPtr32 {
         }
     }
 
+    /// Unchecked constructor for hot allocator bump sites that mathematically maintain
+    /// 8-byte alignment.
+    ///
+    /// # Safety
+    /// Caller must guarantee `(offset & 7) == 0`.
+    #[inline(always)]
+    pub const unsafe fn new_unchecked(offset: u32) -> Self {
+        debug_assert!((offset & 7) == 0, "HeapPtr32 offset must be 8-byte aligned");
+        Self(offset)
+    }
+
     #[inline(always)]
     pub const fn is_aligned(self) -> bool {
         (self.0 & 7) == 0
+    }
+
+    #[inline(always)]
+    pub const fn raw(self) -> u32 {
+        self.0
     }
 
     #[inline(always)]
@@ -259,7 +281,7 @@ impl Value {
     #[inline(always)]
     pub const fn as_ptr(self) -> Option<HeapPtr32> {
         if self.is_pointer() {
-            Some(HeapPtr32((self.0 & PAYLOAD_MASK_32) as u32))
+            HeapPtr32::try_new((self.0 & PAYLOAD_MASK_32) as u32)
         } else {
             None
         }
@@ -345,31 +367,31 @@ impl SmallValue {
     #[inline(always)]
     pub const fn from_object(ptr: HeapPtr32) -> Self {
         debug_assert!((ptr.0 & 7) == 0);
-        Self((ptr.0 & !STAG_MASK) | STAG_OBJECT)
+        Self(ptr.0 | STAG_OBJECT)
     }
 
     #[inline(always)]
     pub const fn from_string(ptr: HeapPtr32) -> Self {
         debug_assert!((ptr.0 & 7) == 0);
-        Self((ptr.0 & !STAG_MASK) | STAG_STRING)
+        Self(ptr.0 | STAG_STRING)
     }
 
     #[inline(always)]
     pub const fn from_bigint(ptr: HeapPtr32) -> Self {
         debug_assert!((ptr.0 & 7) == 0);
-        Self((ptr.0 & !STAG_MASK) | STAG_BIGINT)
+        Self(ptr.0 | STAG_BIGINT)
     }
 
     #[inline(always)]
     pub const fn from_boxed_double(ptr: HeapPtr32) -> Self {
         debug_assert!((ptr.0 & 7) == 0);
-        Self((ptr.0 & !STAG_MASK) | STAG_BOXED_DOUBLE)
+        Self(ptr.0 | STAG_BOXED_DOUBLE)
     }
 
     #[inline(always)]
     pub const fn from_cell(ptr: HeapPtr32) -> Self {
         debug_assert!((ptr.0 & 7) == 0);
-        Self((ptr.0 & !STAG_MASK) | STAG_CELL)
+        Self(ptr.0 | STAG_CELL)
     }
 
     #[inline(always)]
@@ -479,13 +501,13 @@ impl SmallValue {
                 Err(n)
             }
         } else if v.is_object() {
-            Ok(Self::from_object(HeapPtr32(v.0 as u32)))
+            Ok(Self::from_object(HeapPtr32::new(v.0 as u32)))
         } else if v.is_string() {
-            Ok(Self::from_string(HeapPtr32(v.0 as u32)))
+            Ok(Self::from_string(HeapPtr32::new(v.0 as u32)))
         } else if v.is_bigint() {
-            Ok(Self::from_bigint(HeapPtr32(v.0 as u32)))
+            Ok(Self::from_bigint(HeapPtr32::new(v.0 as u32)))
         } else if v.is_cell() {
-            Ok(Self::from_cell(HeapPtr32(v.0 as u32)))
+            Ok(Self::from_cell(HeapPtr32::new(v.0 as u32)))
         } else if v.is_undefined() {
             Ok(Self::UNDEFINED)
         } else if v.is_null() {
@@ -628,13 +650,33 @@ mod tests {
             assert_eq!(SmallValue::try_pack_inline(unpacked).unwrap(), canon);
         }
         assert!(HeapPtr32::try_new(1).is_none());
-        assert_eq!(HeapPtr32::try_new(16), Some(HeapPtr32(16)));
-        assert!(!HeapPtr32(1).is_aligned());
-        assert!(HeapPtr32(16).is_aligned());
+        assert!(HeapPtr32::try_new(7).is_none());
+        let p16 = HeapPtr32::try_new(16).expect("16 is 8-byte aligned");
+        assert_eq!(p16, HeapPtr32::new(16));
+        assert_eq!(p16.raw(), 16);
+        assert_eq!(p16.offset(), 16);
+        assert!(p16.is_aligned());
+        assert_eq!(unsafe { HeapPtr32::new_unchecked(24) }, HeapPtr32::new(24));
 
-        // Release-safe tag preservation even if constructed from a raw unaligned Value:
-        // (test via direct SmallValue bit construction to avoid debug_assert panic in debug builds)
+        // Forged unaligned pointer Value is rejected by Value::as_ptr.
+        assert!(Value(PTAG_OBJECT | 1).as_ptr().is_none());
+
+        // Valid aligned object Value packs and round-trips cleanly.
         let raw_obj = Value(PTAG_OBJECT | 16);
-        assert_eq!(SmallValue::try_pack_inline(raw_obj).unwrap().tag(), STAG_OBJECT);
+        let packed = SmallValue::try_pack_inline(raw_obj).unwrap();
+        assert_eq!(packed.tag(), STAG_OBJECT);
+        assert_eq!(packed.unpack_inline().unwrap(), raw_obj);
+    }
+
+    #[test]
+    #[should_panic(expected = "HeapPtr32 offset must be 8-byte aligned")]
+    fn heap_ptr32_new_panics_on_unaligned() {
+        let _ = HeapPtr32::new(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "HeapPtr32 offset must be 8-byte aligned")]
+    fn try_pack_inline_panics_on_forged_unaligned_pointer() {
+        let _ = SmallValue::try_pack_inline(Value(PTAG_OBJECT | 1));
     }
 }

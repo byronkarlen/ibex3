@@ -36,7 +36,7 @@ pub unsafe fn object_inline_slots_mut<'a>(
     cage_base: *mut u8,
     ptr: HeapPtr32,
 ) -> &'a mut [SmallValue] {
-    let raw = unsafe { cage_base.add(ptr.0 as usize) };
+    let raw = unsafe { cage_base.add(ptr.raw() as usize) };
     let hdr = unsafe { *(raw as *const CellHeader) };
     let cap = hdr.aux() as usize;
     unsafe {
@@ -219,7 +219,7 @@ pub fn freeze_intrinsic(vm: &mut Vm, ptr: HeapPtr32) {
 #[inline]
 pub fn read_own_slot(vm: &Vm, obj_ptr: HeapPtr32, slot: u16) -> Value {
     let base = vm.heap.cage_base();
-    let raw = unsafe { base.add(obj_ptr.0 as usize) };
+    let raw = unsafe { base.add(obj_ptr.raw() as usize) };
     let obj = unsafe { &*(raw as *const ObjectCell) };
     let inline_cap = obj.header.aux();
     let sv = if slot < inline_cap {
@@ -229,7 +229,7 @@ pub fn read_own_slot(vm: &Vm, obj_ptr: HeapPtr32, slot: u16) -> Value {
             return Value::UNDEFINED;
         }
         let ov_idx = (slot - inline_cap) as usize;
-        let ov_raw = unsafe { base.add(obj.overflow.0 as usize) };
+        let ov_raw = unsafe { base.add(obj.overflow.raw() as usize) };
         let ov = unsafe { &*(ov_raw as *const SmallValueArrayCell) };
         if ov_idx >= ov.len as usize {
             return Value::UNDEFINED;
@@ -820,7 +820,7 @@ fn lookup_proto_chain(
                         p,
                         PicEntry {
                             shape_id: receiver_shape,
-                            aux_u32: cur.0,
+                            aux_u32: cur.raw(),
                             slot: desc.slot as u32,
                             kind_epoch: PicEntry::pack_kind_epoch(
                                 PIC_PROTO_INLINE,

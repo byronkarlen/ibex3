@@ -432,7 +432,11 @@ impl<'a> RowWriter<'a> {
 
     #[inline(always)]
     fn reload_obj_ptr(&mut self) -> HeapPtr32 {
-        let live = HeapPtr32(self.vm.root_at(self.root_idx).raw() as u32);
+        let live = self
+            .vm
+            .root_at(self.root_idx)
+            .as_ptr()
+            .expect("RowWriter rooted object must be an aligned HeapPtr32");
         self.obj_ptr = live;
         live
     }

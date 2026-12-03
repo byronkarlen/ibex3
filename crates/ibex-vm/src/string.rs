@@ -186,7 +186,7 @@ pub unsafe fn heap_string_index_of(
 /// `ptr` must point to a valid `StringInline` or `StringExternal` cell inside `cage_base`.
 #[inline]
 pub unsafe fn string_parts<'a>(cage_base: *const u8, ptr: HeapPtr32) -> (&'a [u8], bool, u32, u32) {
-    let p = unsafe { cage_base.add(ptr.0 as usize) };
+    let p = unsafe { cage_base.add(ptr.raw() as usize) };
     let hdr = unsafe { *(p as *const CellHeader) };
     let is_two_byte = (hdr.flags() & FLAG_TWO_BYTE) != 0;
     let utf16_len = hdr.extra;
@@ -546,7 +546,7 @@ pub unsafe fn value_to_bool(cage_base: *const u8, v: Value) -> bool {
     }
     if v.is_bigint() {
         let ptr = v.as_ptr().unwrap();
-        let cell = unsafe { &*(cage_base.add(ptr.0 as usize) as *const ibex_heap::BigIntCell) };
+        let cell = unsafe { &*(cage_base.add(ptr.raw() as usize) as *const ibex_heap::BigIntCell) };
         return if cell.header.aux() == 0 {
             cell.inline_i64 != 0
         } else {

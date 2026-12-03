@@ -654,6 +654,7 @@ function runAll(bigJson) {
     }
     big_json.push_str("]}");
     let json_val = Value::from_string(vm.alloc_str(&big_json).unwrap());
+    let h_json = vm.pin_host_root(json_val, 1);
 
     // Sleep 20ms AFTER attaching profiler but BEFORE JS execution to verify TopLevelEnter
     // resets the host gap and does NOT charge host setup time to JS!
@@ -661,7 +662,9 @@ function runAll(bigJson) {
     std::thread::sleep(Duration::from_millis(20));
 
     vm.run_module(ibc).unwrap();
-    let res = vm.call_global("runAll", &[json_val]).unwrap();
+    let json_live = vm.read_host_root(&h_json).unwrap();
+    let res = vm.call_global("runAll", &[json_live]).unwrap();
+    assert!(vm.unpin_host_root(h_json));
     assert!(res.as_f64().unwrap() > 2500.0);
 
     let mut prof = Profiler::detach(&mut vm).unwrap();
@@ -1155,6 +1158,10 @@ globalThis.viewB = new Uint8Array(globalThis.sharedBuf, 16384, 16384);
 #[test]
 fn heapsnapshot_host_arena_slab_vs_borrowed_and_post_promotion_accounting() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
+    // Explicitly observes nursery HostArena strings BEFORE minor GC promotion
+    // (`collect_first: false`), so disable GC stress during the pre-promotion setup.
+    vm.heap.gc_stress = false;
+    vm.sync_state_from_heap();
 
     // 1. Mix TWO slab-backed HostArena strings (4096B each = 8192B arena) AND ONE caller-borrowed
     //    FLAG_HOST_ARENA string (1024B owned outside Heap.host_arena, like `intern_borrowed_ascii`).

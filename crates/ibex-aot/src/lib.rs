@@ -9,6 +9,12 @@
 pub mod analyze;
 pub mod emit;
 pub mod loop_opt;
+pub mod select;
+
+pub use select::{
+    AotTextReport, FnTextEntry, MeasuredObjectText, SelectionManifest, load_selection_manifest,
+    measure_aot_object_text, parse_selection_manifest, plan_selective_aot,
+};
 
 use ibex_bc::{verify_function, verify_module_header};
 use std::fmt::Write;
@@ -82,6 +88,14 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
     } else {
         out.push_str("#include \"dispatch_abi.h\"\n\n");
     }
+
+    // Shared out-of-line helper wrappers used by large/cold functions to prevent
+    // `always_inline` expansion from blowing up `.text` size and Clang compile time.
+    // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers for large functions
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) uint64_t {prefix}_ool_unpack_sv(const uint8_t *cage, uint32_t sv) {{ return unpack_sv(cage, sv); }}");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) int {prefix}_ool_try_pack_sv(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv) {{ return try_pack_sv_fast(vm, cage, v, out_sv); }}");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) uint32_t {prefix}_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v) {{ return inline_truthy(vm, cage, v); }}");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv) {{ check_write_barrier(vm, cage, off, sv); }}\n");
 
     // Forward declarations for all compiled functions.
     let mut compiled = Vec::with_capacity(nf as usize);
@@ -213,7 +227,7 @@ pub fn compile_aot_binary(
     compile_aot_binary_with_emit(ibc_bytes, output, opts, &EmitOptions::default())
 }
 
-struct TempFileGuard(Option<PathBuf>);
+pub(crate) struct TempFileGuard(Option<PathBuf>);
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
@@ -221,6 +235,20 @@ impl Drop for TempFileGuard {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+fn allocate_unique_temp_path(hash: u64, ext: &str) -> Result<PathBuf, String> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    for _ in 0..1024 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("ibex_aot_{pid}_{hash:016x}_{seq}.{ext}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("failed to allocate unique temporary .{ext} file"))
 }
 
 fn create_unique_temp_c(hash: u64, c_src: &str) -> Result<(PathBuf, TempFileGuard), String> {
@@ -253,6 +281,56 @@ fn create_unique_temp_c(hash: u64, c_src: &str) -> Result<(PathBuf, TempFileGuar
     Err("failed to allocate unique temporary C source file".to_owned())
 }
 
+fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
+    // Normal AOT builds compile at -O3; UBSan verification builds compile at -O0 so
+    // every Clang frontend UB trap check stays intact without quadratic RAGreedy/UBSan
+    // compile-time blowup on large async/generator state machines.
+    cmd.arg("-std=gnu11")
+        .arg(if opts.ubsan { "-O0" } else { "-O3" })
+        .arg("-ffp-contract=off")
+        .arg("-fno-fast-math")
+        .arg("-ffunction-sections")
+        .arg("-fdata-sections")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Wno-unused-label")
+        .arg("-Wno-unused-variable")
+        .arg("-Wno-unused-but-set-variable")
+        .arg("-Wno-unused-parameter")
+        .arg("-Wno-unused-function")
+        .arg("-Wno-uninitialized");
+    if opts.ubsan {
+        cmd.arg("-fsanitize=undefined")
+            .arg("-fsanitize-trap=undefined");
+    }
+}
+
+/// Compile emitted GNU C11 source to a temporary relocatable `.o` object file (for exact
+/// per-function `.text` symbol measurement before linking).
+pub(crate) fn compile_c_to_object(
+    c_src: &str,
+    hash: u64,
+    opts: &CompileAotOptions,
+) -> Result<(PathBuf, TempFileGuard), String> {
+    let (c_path, _c_guard) = create_unique_temp_c(hash, c_src)?;
+    let obj_path = allocate_unique_temp_path(hash, "o")?;
+    let obj_guard = TempFileGuard(Some(obj_path.clone()));
+
+    let cc = opts.cc.as_deref().unwrap_or("clang");
+    let mut cmd = Command::new(cc);
+    configure_cc_common(&mut cmd, opts);
+    cmd.arg("-c").arg(&c_path).arg("-o").arg(&obj_path);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));
+    }
+    Ok((obj_path, obj_guard))
+}
+
 /// Compile an `.ibc` module to a standalone native executable with custom `EmitOptions`
 /// (e.g. `compile_mask` for mixed-mode AOT + interpreted execution).
 pub fn compile_aot_binary_with_emit(
@@ -280,22 +358,7 @@ pub fn compile_aot_binary_with_emit(
 
     let cc = opts.cc.as_deref().unwrap_or("clang");
     let mut cmd = Command::new(cc);
-    cmd.arg("-std=gnu11")
-        .arg("-O3")
-        .arg("-ffp-contract=off")
-        .arg("-fno-fast-math")
-        .arg("-ffunction-sections")
-        .arg("-fdata-sections")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-Wno-unused-label")
-        .arg("-Wno-unused-variable")
-        .arg("-Wno-unused-but-set-variable")
-        .arg("-Wno-unused-parameter");
-    if opts.ubsan {
-        cmd.arg("-fsanitize=undefined")
-            .arg("-fsanitize-trap=undefined");
-    }
+    configure_cc_common(&mut cmd, opts);
     cmd.arg(&c_path).arg(&rt_lib).arg("-o").arg(output);
     #[cfg(target_os = "linux")]
     {
@@ -319,4 +382,25 @@ pub fn compile_aot_binary_with_emit(
         return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));
     }
     Ok(())
+}
+
+/// Plan selective AOT (with optional manifest + absolute `__TEXT` KiB cap), compile the
+/// final standalone binary, and return the exact measured [`AotTextReport`].
+///
+/// @ref LLP 0005.006#1-selective-aot-cli-per-function-text-report--absolute-__text-cap — selective AOT build
+pub fn compile_selective_aot_binary(
+    ibc_bytes: &[u8],
+    output: &Path,
+    opts: &CompileAotOptions,
+    manifest: Option<&SelectionManifest>,
+    text_budget_kb: Option<u64>,
+) -> Result<AotTextReport, String> {
+    let base_emit = EmitOptions::default();
+    let report = plan_selective_aot(ibc_bytes, manifest, text_budget_kb, opts, &base_emit)?;
+    let emit_opts = EmitOptions {
+        compile_mask: Some(report.compile_mask.clone()),
+        ..base_emit
+    };
+    compile_aot_binary_with_emit(ibc_bytes, output, opts, &emit_opts)?;
+    Ok(report)
 }

@@ -105,12 +105,9 @@ impl<'a> Reader<'a> {
     }
     fn ptr(&mut self) -> Result<HeapPtr32, VmError> {
         let off = self.u32()?;
-        if (off & 7) != 0 {
-            return Err(VmError::Verify(format!(
-                "unaligned IBS0 heap pointer 0x{off:x}"
-            )));
-        }
-        Ok(HeapPtr32::new(off))
+        HeapPtr32::try_new(off).ok_or_else(|| {
+            VmError::Verify(format!("unaligned IBS0 heap pointer 0x{off:x}"))
+        })
     }
     fn bytes(&mut self) -> Result<&'a [u8], VmError> {
         let len = self.u32()? as usize;
@@ -352,7 +349,7 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
     w.u32(vm.roots.atoms.names.len() as u32);
     for (s, c) in vm.roots.atoms.names.iter().zip(vm.roots.atoms.cells.iter()) {
         w.str(s);
-        w.u32(c.0);
+        w.u32(c.raw());
     }
 
     // 3. SymbolTable
@@ -423,7 +420,7 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
     // 6. Live RegExpCell offsets (O(#regexps) recompile on restore without full-heap scan)
     w.u32(regexp_ptrs.len() as u32);
     for ptr in regexp_ptrs {
-        w.u32(ptr.0);
+        w.u32(ptr.raw());
     }
 
     // 7. Loaded `.ibc` modules + already-materialized per-module string caches
@@ -434,7 +431,7 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
         let ms = &vm.roots.mod_strings[idx];
         w.u32(ms.len() as u32);
         for &ptr in ms {
-            w.u32(ptr.0);
+            w.u32(ptr.raw());
         }
     }
 
@@ -452,12 +449,12 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
         match cb {
             BoundCallback::PromiseResolve { promise, settled_id } => {
                 w.u8(0);
-                w.u32(promise.0);
+                w.u32(promise.raw());
                 w.u32(*settled_id);
             }
             BoundCallback::PromiseReject { promise, settled_id } => {
                 w.u8(1);
-                w.u32(promise.0);
+                w.u32(promise.raw());
                 w.u32(*settled_id);
             }
             BoundCallback::PromiseFinally { on_finally, is_reject } => {
@@ -478,8 +475,8 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
                 w.u8(*kind);
                 w.u8(if *is_reject { 1 } else { 0 });
                 w.u32(*index);
-                w.u32(out_promise.0);
-                w.u32(results_arr.0);
+                w.u32(out_promise.raw());
+                w.u32(results_arr.raw());
                 w.u32(*counter_id);
                 w.u32(*settled_id);
             }
@@ -498,7 +495,7 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
             }
             BoundCallback::ProxyRevoke { proxy } => {
                 w.u8(5);
-                w.u32(proxy.0);
+                w.u32(proxy.raw());
             }
             BoundCallback::IteratorNext {
                 kind,
@@ -590,10 +587,10 @@ fn validate_ptr_kind(
             Err(VmError::Verify(format!("null IBS0 pointer in {ctx}")))
         };
     }
-    if (ptr.0 & 7) != 0 {
+    if !ptr.is_aligned() {
         return Err(VmError::Verify(format!("unaligned IBS0 pointer in {ctx}")));
     }
-    let Some(info) = cells.get(&ptr.0) else {
+    let Some(info) = cells.get(&ptr.raw()) else {
         return Err(VmError::Verify(format!("dangling IBS0 pointer in {ctx}")));
     };
     if !pred(info.kind) {
@@ -1048,7 +1045,7 @@ fn validate_snapshot_image(
                     }
                 } else {
                     validate_ptr_kind(&cells, buffer, false, |k| k == CellKind::ArrayBuffer, "TypedArray.buffer")?;
-                    let ab = cells[&buffer.0];
+                    let ab = cells[&buffer.raw()];
                     if byte_offset.checked_add(byte_len).is_none_or(|e| e > ab.extra) {
                         return Err(verr("IBS0 TypedArray view exceeds ArrayBuffer bounds"));
                     }
@@ -1100,7 +1097,7 @@ fn validate_snapshot_image(
     }
     let mut seen_re = HashSet::with_capacity(regexp_ptrs.len());
     for &p in regexp_ptrs {
-        if !seen_re.insert(p.0) {
+        if !seen_re.insert(p.raw()) {
             return Err(verr("duplicate IBS0 RegExp offset"));
         }
         validate_ptr_kind(&cells, p, false, |k| k == CellKind::RegExp, "regexp_ptrs")?;
@@ -1176,7 +1173,7 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
     }
     let mut intr_vec = Vec::with_capacity(intr_len);
     for _ in 0..intr_len {
-        intr_vec.push(r.ptr()?.0);
+        intr_vec.push(r.ptr()?.raw());
     }
     let intrinsics = Intrinsics::from_u32_slice(&intr_vec)
         .ok_or_else(|| VmError::Verify("invalid IBS0 intrinsics table".into()))?;

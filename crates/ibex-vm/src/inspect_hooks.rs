@@ -474,7 +474,7 @@ impl Vm {
                 }
             }
         }
-        live_cells.sort_unstable_by_key(|p| p.0);
+        live_cells.sort_unstable_by_key(|p| p.raw());
 
         // 3. Build auxiliary semantic maps: overflow owners, WeakMap entries, reachable externals,
         //    ephemeron strong `key -> val` edges, and slab-backed HostArena string detection.
@@ -654,7 +654,7 @@ impl Vm {
             visitor.on_edge(
                 HeapNodeRef::Cell(key),
                 HeapEdgeKind::Internal,
-                HeapEdgeLabel::Owned(format!("weakmap_value@0x{:x}", wm_ptr.0)),
+                HeapEdgeLabel::Owned(format!("weakmap_value@0x{:x}", wm_ptr.raw())),
                 HeapNodeRef::Cell(val),
             );
         }
@@ -663,7 +663,7 @@ impl Vm {
     }
 
     fn is_valid_cell(&self, ptr: HeapPtr32) -> bool {
-        if ptr.is_null() || (ptr.0 & 7) != 0 || self.heap.is_poisoned() {
+        if ptr.is_null() || !ptr.is_aligned() || self.heap.is_poisoned() {
             return false;
         }
         let raw = self.heap.ptr_to_raw(ptr);
