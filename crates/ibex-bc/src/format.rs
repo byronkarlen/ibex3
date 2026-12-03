@@ -613,6 +613,10 @@ impl<'a> ModuleView<'a> {
     }
 
     pub fn function_code(&self, meta: &FunctionMeta) -> Option<&'a [u8]> {
+        let rel_end = meta.code_off.checked_add(meta.code_len)?;
+        if rel_end > self.header.code_len {
+            return None;
+        }
         let start = (self.header.code_off as usize).checked_add(meta.code_off as usize)?;
         let end = start.checked_add(meta.code_len as usize)?;
         self.bytes.get(start..end)

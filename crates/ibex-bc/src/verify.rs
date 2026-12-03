@@ -207,6 +207,15 @@ fn verify_function_structure(
     let meta = module
         .function_meta(func_id)
         .ok_or_else(|| VerifyError::new("func.id", format!("bad function id {func_id}")))?;
+    if meta.name_str >= module.header.num_strings {
+        return Err(VerifyError::new(
+            "func.name_str",
+            format!(
+                "function name_str {} out of bounds (num_strings={})",
+                meta.name_str, module.header.num_strings
+            ),
+        ));
+    }
     if meta.num_regs == 0 || meta.num_regs > 256 {
         return Err(VerifyError::new("func.regs", "num_regs must be in 1..=256"));
     }
@@ -412,7 +421,13 @@ fn verify_function_structure(
         let s = h.try_start as usize;
         let e = h.try_end as usize;
         let hp = h.handler_pc as usize;
-        if s >= e || e > code.len() || hp >= code.len() || !is_boundary[s] || !is_boundary[hp] {
+        if s >= e
+            || e > code.len()
+            || hp >= code.len()
+            || !is_boundary[s]
+            || (e < code.len() && !is_boundary[e])
+            || !is_boundary[hp]
+        {
             return Err(VerifyError::new("func.exc", "invalid exception handler offsets"));
         }
         if (h.exc_reg as usize) >= nr {
@@ -1246,5 +1261,76 @@ mod tests {
         let v6 = verify_module_header(&b6).unwrap();
         verify_function(&v6, 1).expect("valid closure must pass");
         verify_function(&v6, 0).expect("valid inner must pass");
+    }
+
+    #[test]
+    fn aristotle_bc_verifier_counterexamples() {
+        // Counterexample 1: exception handler try_end landing mid-instruction (pc 1 inside 3-byte LoadI8).
+        let mut mb1 = ModuleBuilder::new();
+        let s_main = mb1.intern_string("main");
+        let mut em1 = Emitter::new();
+        em1.emit_u8_i8(Opcode::LoadI8, 0, 1); // pc 0..3
+        let handler_pc = em1.pos() as u32; // pc 3
+        em1.emit_u8(Opcode::Ret, 0);
+        mb1.add_function(FuncBuild {
+            name_str: s_main,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: em1.finish(),
+            handlers: vec![crate::format::ExceptionHandler {
+                try_start: 0,
+                try_end: 1, // mid-instruction inside LoadI8!
+                handler_pc,
+                exc_reg: 0,
+                pad: 0,
+            }],
+        });
+        let b1 = mb1.finish();
+        let v1 = verify_module_header(&b1).unwrap();
+        assert_eq!(verify_function(&v1, 0).unwrap_err().kind, "func.exc");
+
+        // Counterexample 2: function code range exceeding header.code_len (even if bytes exist past code_off).
+        let mut mb2 = ModuleBuilder::new();
+        let s_main2 = mb2.intern_string("main");
+        let mut em2 = Emitter::new();
+        em2.emit_u8_i8(Opcode::LoadI8, 0, 1);
+        em2.emit_u8(Opcode::Ret, 0);
+        mb2.add_function(FuncBuild {
+            name_str: s_main2,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: em2.finish(),
+            handlers: vec![],
+        });
+        let mut b2 = mb2.finish();
+        // Patch header.code_len (at offset 56) to 0 while function meta still claims code_len > 0.
+        b2[56..60].copy_from_slice(&0u32.to_le_bytes());
+        let v2 = verify_module_header(&b2).unwrap();
+        assert_eq!(v2.header.code_len, 0);
+        assert_eq!(verify_function(&v2, 0).unwrap_err().kind, "func.code");
+
+        // Counterexample 3: meta.name_str out of bounds (>= header.num_strings).
+        let mut mb3 = ModuleBuilder::new();
+        let mut em3 = Emitter::new();
+        em3.emit0(Opcode::RetUndef);
+        mb3.add_function(FuncBuild {
+            name_str: 1_000_000,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: em3.finish(),
+            handlers: vec![],
+        });
+        let b3 = mb3.finish();
+        let v3 = verify_module_header(&b3).unwrap();
+        assert_eq!(verify_function(&v3, 0).unwrap_err().kind, "func.name_str");
     }
 }
