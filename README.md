@@ -188,6 +188,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Using `ibex3` from AI & Coding Agents
 
+### Why `ibex3` is a great JS/TS VM for agents
+- **Safe defaults with explicit, revocable tool powers:** Agents frequently generate and execute arbitrary JS/TS. `ibex3` ships with zero ambient authority (no `fs`, `fetch`, `process`, `node:*`, or `eval` by default), natively frozen primordials, and host-minted capabilities (`CapTable`) that can be revoked synchronously — even if agent-generated code stashed a closure. *(Until independently audited, still pair with an OS/process sandbox for hostile inputs.)*
+- **Uncatchable runaway & memory containment:** Agent-generated loops and allocations cannot hang or OOM the host: hard `max_heap_bytes` (covering JS heap, `ArrayBuffer`s, host strings, and atoms; uncatchable by `try/catch`), deterministic resumable `--fuel` budgets, and wall-clock deadlines preempt tight loops, `RegExp`, and `JSON` cleanly.
+- **~33 µs isolated resets & ~3 MiB RSS per sandbox:** Agents run dozens or hundreds of short code-execution turns per task. Pooled zero-`mmap` `RealmTemplate` resets (~33 µs) and tiny ~3 MiB memory overhead let an agent harness give every tool call a completely fresh JS realm without container or full-runtime startup latency.
+- **Deterministic replay & snapshots:** Host-controlled clock/RNG (`HostEnv`), exact fuel accounting, deterministic between-turn `WeakRef` clearing, and relocatable `IBS0` snapshots make agent runs reproducible and debuggable offline.
+- **Native TypeScript with exact `.ts` stack traces:** Models naturally write TypeScript; `ibex3c` compiles `.ts`/`.tsx` directly in a single Oxc parse and reports original `file:line:col` stack frames so agents can fix their own code without wiring up `tsc` or a bundler.
+
 ### 1. Running JS/TS as a bounded tool (CLI recipe)
 - **Always two steps:** `ibex3c <input.ts|tsx|js|mjs> -o <out.ibc>`, then `ibex3 [flags] <out.ibc>` (`ibex3` executes `.ibc` bytecode only, not raw JS/TS source).
 - **Put all limit flags *before* the `.ibc` path** (flags after the path are ignored):
