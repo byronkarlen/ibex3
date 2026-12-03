@@ -1,24 +1,24 @@
 # ibex3
 
-**A ~1.4 MiB, zero-JIT JavaScript & TypeScript virtual machine in Rust — beating Hermes on all 21 reference workloads on both Linux x86-64 and Android arm64 at ~5× smaller size and ~3× lower RSS, with ~33 µs isolated resets, capability sandboxing, and zero-copy Rust data sharing.**
+**A ~1.4 MiB JavaScript & TypeScript virtual machine in Rust built to share values directly across Rust, Contract, and JS/TS — tiny, zero-JIT, and very fast for its size.**
 
-`ibex3` is an embeddable, ahead-of-time (AOT) bytecode and native-AOT JS/TS runtime built primarily for Exact3 (`expo/exact3`) and usable by any Rust host that wants mobile-grade cold start, deterministic resource containment, and clean Rust integration without embedding a multi-megabyte C++ engine or serializing JSON across the host boundary. *(Pre-1.0: bytecode, snapshots, and crate APIs break freely.)*
+`ibex3` is an embeddable, ahead-of-time (AOT) bytecode and native-AOT JS/TS runtime built primarily for Exact3 (`expo/exact3`) and usable by any Rust host that wants direct Rust ↔ JS data sharing, minimal binary/memory footprint, deterministic resource containment, and fast startup without embedding a multi-megabyte C++ engine or paying JSON serialization taxes across the host boundary. *(Pre-1.0: bytecode, snapshots, and crate APIs break freely.)*
 
 ---
 
 ## Top 3 Reasons to Care
 
-### 1. Faster than Hermes 21/21 with zero JIT — ~1.4 MiB binary, ~3 MiB RSS
-- **Interpreter beats Hermes on all 21 reference workloads** on both Linux x86-64 (`2.01×` faster geomean) and Android Pixel 5 arm64 (`2.15×` faster geomean), while staying **~5× smaller** than Hermes (`1.37 MiB` stripped vs. `6.94 MiB`) and using **~3× less peak RSS** (`3.0 MiB` vs. `9.0 MiB`).
-- **No JIT means identical execution on iOS** and locked-down mobile targets, with optional **selective C11 native AOT (`ibex3c --aot`)** that compiles hot functions into standalone native code within a hard `__TEXT` budget — reaching JIT-class speed on application-shaped JS kernels at ~1/60 the binary size of Bun or Node.
+### 1. Shares values directly across Rust, Contract, and TypeScript/JavaScript
+- **Zero-JSON host seam (`ibex-seam`):** Pass pre-shaped records, immutable strings, and owned/detached byte buffers (`DetachedOnReturn`) directly across the Rust ↔ Contract ↔ JS boundary without serializing through JSON (`< 1 ms` for 4,096 rows).
+- **First-class TypeScript & JSX (`ibex3c`):** Single-parse Oxc AST-direct compiler lowers `.ts`, `.tsx`, `.js`, and `.mjs` straight to compact verified `.ibc` bytecode with exact original `file:line:col` stack traces, classic + automatic JSX, strict CJS interop, JSON/text/bytes assets, pluggable module resolution, and static admission (`AdmitPolicy`).
 
-### 2. Capability-secure by default, deterministic, and built for ~33 µs isolated resets
-- **Zero ambient authority:** No `eval` / `new Function`, no built-in HTTP/TLS stack, and no `std::fs`. Built-in prototypes and functions are natively frozen with override-safe subclassing, `#private` fields use internal VM intrinsics unreachable from `globalThis`, and host functions are granted explicitly via revocable, GC-reclaimed `CapTable` handles.
-- **Hard containment & fast reset:** Hard heap limits cover JS objects, external `ArrayBuffer`s, host strings, and property atoms (poisoning the heap on OOM so guest `try/catch` cannot swallow it). Deterministic resumable fuel (`--fuel`, `resume_with_fuel`), wall-clock deadlines, host-controlled clock/RNG, and **pooled zero-`mmap` `RealmTemplate` resets (~33 µs/reset)** let hosts run isolated turns back-to-back without remapping memory.
+### 2. Tiny — and you only pay for what you use
+- **~1.37 MiB stripped runtime binary, ~3 MiB cold-boot peak RSS:** The runtime (`ibex-vm`) is strictly separated from the compiler (`ibex-compile` / Oxc), has **zero JIT** (so it works identically on iOS and locked-down mobile devices), and ships no built-in HTTP/TLS stack, event loop, or ambient `std::fs`.
+- **Modular opt-in crates (0 bytes when omitted):** Pure-Rust Web primitives (`ibex-web-core`), `icu4x` `Intl` (`ibex-intl`), profiling/heap snapshots (`ibex-inspect`), the zero-copy seam (`ibex-seam`), and native AOT (`ibex-aot`) link **0 bytes** unless explicitly enabled — verified fail-closed at load time via `.ibc` `requires` manifests.
 
-### 3. First-class TypeScript/JSX, zero-copy Rust sharing, and "only pay for what you use"
-- **Single-parse Oxc TypeScript & JSX compiler (`ibex3c`):** Compiles `.ts`, `.tsx`, `.js`, and `.mjs` directly from the Oxc AST to verified `.ibc` bytecode with exact original `file:line:col` stack traces, classic + automatic JSX, strict CJS interop, JSON/text/bytes assets, pluggable module resolution, and static admission (`AdmitPolicy`). Strictly separated from the runtime so production binaries link **0 bytes** of compiler or Oxc.
-- **Zero-copy Rust data seam (`ibex-seam`) & opt-in crates:** Share strings, pre-shaped records, and `DetachedOnReturn` byte buffers directly across Rust ↔ JS without JSON serialization (`< 1 ms` for 4,096 rows). Optional Web primitives (`ibex-web-core`), `Intl` (`ibex-intl`), profiling (`ibex-inspect`), and AOT link **0 bytes** when unused.
+### 3. Very fast for its size
+- **High-speed interpreter + ~33 µs isolated resets:** 64-bit NaN-boxed registers, 32-bit compressed heap slots in a 4 GiB cage, generational copying GC, hidden-class shapes with 4-entry polymorphic inline caches, and a register-pinned C computed-goto dispatch kernel deliver **2×–10× higher throughput than comparably sized embeddable interpreters** (and ~2× faster geomean across 21 workloads than 5× larger bytecode VMs on both Linux x86-64 and Android arm64), plus **pooled zero-`mmap` `RealmTemplate` resets in ~33 µs**.
+- **Optional selective C11 native AOT (`ibex3c --aot`):** Compiles whole modules or profile-selected hot functions (within a hard `--aot-text-budget-kb` cap) to native machine code, reaching JIT-class speed on application-shaped JS kernels at ~1/60 the binary size of full JIT runtimes.
 
 ---
 
@@ -44,7 +44,11 @@ EOF
 
 ## Other Features & Capabilities
 
-- **ES2024 Language & Module Surface:** Classes, `#private` fields/methods, `async`/`await`, generators, static-bundle lazy `import()`, acyclic top-level `await`, `import.meta`, `BigInt`, `Proxy`/`Reflect`, `Map`/`Set`/`WeakMap`/`WeakSet`/`WeakRef` (with deterministic between-turn clearing), `TypedArray`s + `DataView`, `RegExp` (lookbehind, named groups, `/u` & `\p{...}` Unicode properties), `Date`, `JSON` (`replacer`/`reviver`/`space`/`toJSON`), `structuredClone`, `queueMicrotask`.
+- **Capability Security & Resource Containment:**
+  - Zero ambient authority by default (`eval`, `new Function`, HTTP, and `std::fs` are absent unless explicitly wired).
+  - Natively frozen built-in prototypes and functions with override-safe subclassing, internal VM `#private` intrinsics unreachable from `globalThis`, and per-package lexical capability injection backed by a generational, GC-reclaimed, synchronously revocable `CapTable`.
+  - Hard `max_heap_bytes` covering JS objects, external `ArrayBuffer`s, host strings, and property atoms (poisoning the heap on OOM so guest `try/catch` cannot swallow it), deterministic resumable fuel (`--fuel`, `resume_with_fuel`), wall-clock deadline preemption, and host-controlled clock/RNG (`HostEnv`).
+- **ES2024 Language & Module Surface:** Classes, `#private` fields/methods, `async`/`await`, generators, static-bundle lazy `import()`, acyclic top-level `await`, `import.meta`, `BigInt`, `Proxy`/`Reflect`, `Map`/`Set`/`WeakMap`/`WeakSet`/`WeakRef` (deterministic between-turn clearing), `TypedArray`s + `DataView`, `RegExp` (lookbehind, named groups, `/u` & `\p{...}` Unicode properties), `Date`, `JSON` (`replacer`/`reviver`/`space`/`toJSON`), `structuredClone`, `queueMicrotask`.
 - **Verification & Hardening Layers:**
   - **Continuously built Lean 4 semantic oracle (`formal/IbexFormal/`):** Independent Lean 4 models (`0 sorry`, built via `cd formal && lake build`) covering core ISA, verifier, GC, Shape/PIC, and CapSec, differentially tested against the live VM on every commit.
   - **Archived Harmonic Aristotle point-in-time audits (`formal/aristotle/`):** Three x86-64 release-binary code-level audits pinned to commit `4aad5cc` (archived historical audits, **not** CI gates and not built by `lake build`): `ibex-bc` verifier (6/6 core safety properties proved; 3 refuted counterexamples fixed & regression-tested in `9887d51`), `ibex-value` encoding (6/7 proved; 1 refuted non-canonical immediate fixed and sealed), and `ibex-aot` loops (3/3 concrete proofs prior to `LLP 0005.006` liveness-spill postcondition changes).
@@ -57,38 +61,28 @@ EOF
 
 ---
 
-## Benchmarks
+## Performance & Footprint
 
-### Linux x86-64 (8 Engines — committed [`bench/results-8engine-aot-450a.json`](./bench/results-8engine-aot-450a.json), 5 samples)
+### Linux x86-64 — 21-Workload Comparison (committed [`bench/results-8engine-aot-450a.json`](./bench/results-8engine-aot-450a.json), 5 samples)
 
-Ratios are geometric means relative to Hermes (`< 1.00×` = faster than Hermes):
+Relative execution time across 8 engines (normalized to `1.00×` baseline; lower is faster):
 
-| Suite | `ibex3` (interp) | `ibex3-aot` | `hermes` | `static-hermes` | `quickjs` | `bun` | `bun-aot` | `node` |
+| Metric | `ibex3` (interp) | `ibex3-aot` | `quickjs` | `static-hermes` | `hermes` | `bun` | `bun-aot` | `node` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Boot (3)** | **0.49× (2.02×)** | **0.49× (2.05×)** | 1.00× | 1.31× | 0.88× | 3.64× | 2.89× | 5.21× |
-| **App-shaped `J` kernels (8)** | **0.37× (2.71×)** | **0.20× (5.09×)** | 1.00× | 0.83× | 2.12× | 0.20× | 0.20× | 0.18× |
-| **Microbenchmarks (10)** | **0.63× (1.58×)** | **0.26× (3.86×)** | 1.00× | 0.62× | 3.17× | 0.06× | 0.06× | 0.07× |
-| **All 21 geomean** | **0.50× (2.01×)** | **0.25× (3.92×)** | 1.00× | 0.77× | 2.27× | 0.17× | 0.17× | 0.19× |
-| **Wins vs. Hermes** | **21 / 21** | **21 / 21** | — | 17 / 21 | 3 / 21 | 18 / 21 | 18 / 21 | 17 / 21 |
-| **`boot-empty` peak RSS** | **3.0 MiB** | **2.5 MiB** | 9.1 MiB | 10.5 MiB | 3.1 MiB | 31.6 MiB | 28.5 MiB | 43.5 MiB |
-| **Binary size (in run)** | 0.90 MiB* | 0.86–1.04 MiB/prog† | 6.94 MiB | 3.54 MiB | 1.37 MiB | 88.5 MiB | 88.5 MiB | 116.9 MiB |
+| **Binary size (in run)** | **0.90 MiB\*** | **0.86–1.04 MiB/prog†** | 1.37 MiB | 3.54 MiB | 6.94 MiB | 88.5 MiB | 88.5 MiB | 116.9 MiB |
+| **`boot-empty` peak RSS** | **3.0 MiB** | **2.5 MiB** | 3.1 MiB | 10.5 MiB | 9.1 MiB | 31.6 MiB | 28.5 MiB | 43.5 MiB |
+| **Boot (3)** | **0.49×** | **0.49×** | 0.88× | 1.31× | 1.00× | 3.64× | 2.89× | 5.21× |
+| **App-shaped `J` kernels (8)** | **0.37×** | **0.20×** | 2.12× | 0.83× | 1.00× | 0.20× | 0.20× | 0.18× |
+| **Microbenchmarks (10)** | **0.63×** | **0.26×** | 3.17× | 0.62× | 1.00× | 0.06× | 0.06× | 0.07× |
+| **All 21 geomean** | **0.50×** | **0.25×** | 2.27× | 0.77× | 1.00× | 0.17× | 0.17× | 0.19× |
 
-### Android arm64 (Pixel 5, Kryo 475 Prime — committed [`bench/results-android-pixel5.json`](./bench/results-android-pixel5.json), 5 samples)
+On **Android arm64** (Pixel 5, Kryo 475 Prime — committed [`bench/results-android-pixel5.json`](./bench/results-android-pixel5.json), 5 samples), `ibex3` ran **2.15× faster overall** (`0.47×`), **2.99× faster** on the 8 `J` kernels (`0.33×`), and **1.63× faster** on cold boot (`0.61×`) with **3.6 MiB** peak RSS vs. 5.5 MiB for the lean arm64 bytecode baseline.
 
-| Suite | `ibex3` (interp, arm64) | `hermes` (arm64 lean) |
-|---|---:|---:|
-| **Boot (3)** | **0.61× (1.63× faster)** | 1.00× |
-| **App-shaped `J` kernels (8)** | **0.33× (2.99× faster)** | 1.00× |
-| **Microbenchmarks (10)** | **0.56× (1.79× faster)** | 1.00× |
-| **All 21 geomean** | **0.47× (2.15× faster)** | 1.00× |
-| **Wins vs. Hermes** | **21 / 21** | — |
-| **`boot-empty` peak RSS** | **3.6 MiB** | 5.5 MiB |
-
-*Honesty notes on the benchmarks:*
+*Notes on the numbers:*
 - \* The committed 8-engine JSON ran on an earlier `0.90 MiB` (`939,680` B) build; current `HEAD` stripped `target/release/ibex3` is **`1.37 MiB`** (`1,432,512` B) after adding full ES2024 builtins (`DataView`, `JSON` replacer/reviver/space, `Object.groupBy`), `CapTable`, and `RealmTemplate`.
 - † `ibex3-aot` emits standalone per-program native executables linking `libibex_aot_rt.a` (`0.86–1.04 MiB` per workload in the committed run), not a shared runtime binary.
-- The 8 `J` workloads in [`bench/workloads.mjs`](./bench/workloads.mjs) are **compact application-shaped JS kernels** (10–40 lines each, with 1–2 warmup iterations), not full npm libraries. Both `ibex3` and `ibex3-aot` trail Bun and Node on numeric microbenchmarks, on the all-21 geomean, and on long-running JIT-warmed compute; `ibex3-aot` ties Bun on the 8 `J` kernels while trailing Node there.
-- To reproduce locally: `node bench/run.mjs --engines ibex3,ibex3-aot,node` (set `HERMES_BIN` and `HERMESC_BIN` to include Hermes).
+- The 8 `J` workloads in [`bench/workloads.mjs`](./bench/workloads.mjs) are **compact application-shaped JS kernels** (10–40 lines each, 1–2 warmup iterations), not full npm libraries. Both `ibex3` and `ibex3-aot` trail full JIT runtimes (Bun/Node) on numeric microbenchmarks, on the all-21 geomean, and on long-running JIT-warmed compute; `ibex3-aot` matches Bun on the 8 `J` kernels while trailing Node there.
+- Reproduce locally with `node bench/run.mjs --engines ibex3,ibex3-aot,node` (optionally set `HERMES_BIN`/`HERMESC_BIN` or `QJS_BIN` to include other engines).
 
 ---
 
@@ -110,7 +104,7 @@ Ratios are geometric means relative to Hermes (`< 1.00×` = faster than Hermes):
 
 ### Split build-time compilation from your runtime binary
 
-To keep your production binary free of `ibex-compile` / Oxc, compile `.ts`/`.js` to `.ibc` at build time (via `ibex3c` or a build script pinned to the **exact same `ibex3` git revision**) and link only `ibex-vm` + `ibex-value` into your runtime binary:
+To keep your production binary tiny and free of `ibex-compile` / Oxc, compile `.ts`/`.js` to `.ibc` at build time (via `ibex3c` or a build script pinned to the **exact same `ibex3` git revision**) and link only `ibex-vm` + `ibex-value` into your runtime binary:
 
 ```toml
 # Runtime Cargo.toml — links 0 bytes of Oxc / ibex-compile / web-core / intl
@@ -118,8 +112,8 @@ To keep your production binary free of `ibex-compile` / Oxc, compile `.ts`/`.js`
 ibex-vm = { git = "https://github.com/expo/ibex3.git", rev = "<pinned-rev>" }
 ibex-value = { git = "https://github.com/expo/ibex3.git", rev = "<pinned-rev>" }
 # Optional zero-cost-when-omitted crates:
-# ibex-web-core = { git = "https://github.com/expo/ibex3.git", rev = "<pinned-rev>" }
 # ibex-seam = { git = "https://github.com/expo/ibex3.git", rev = "<pinned-rev>" }
+# ibex-web-core = { git = "https://github.com/expo/ibex3.git", rev = "<pinned-rev>" }
 ```
 
 ```rust
