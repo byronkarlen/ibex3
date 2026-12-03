@@ -133,6 +133,32 @@ fn oom_via_js_objects_uint8array_host_arena_and_json_unique_atoms() {
             "expected OOM on giant JSON key, got {res:?}"
         );
     }
+
+    // (f) External string concat (>16 KiB) triggering major GC must bump proto_epoch so
+    // synthetic Array/String PICs never observe stale prototype pointers.
+    {
+        let mut vm = Vm::new(VmConfig {
+            max_heap_bytes: 4 * 1024 * 1024,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let res = run_js(
+            &mut vm,
+            r#"
+            for (let batch = 0; batch < 1000; batch++) {
+                let parts = [];
+                for (let i = 0; i < 500; i++) {
+                    parts.push(`"unique_key_${batch}_${i}_${"x".repeat(64)}":1`);
+                }
+                JSON.parse("{" + parts.join(",") + "}");
+            }
+            "#,
+        );
+        assert!(
+            matches!(res, Err(VmError::OutOfMemory)),
+            "expected clean OutOfMemory (no stale PIC TypeError), got {res:?}"
+        );
+    }
 }
 
 // ============================================================================

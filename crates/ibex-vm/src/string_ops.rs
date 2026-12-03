@@ -2,13 +2,11 @@
 //! operating directly on `ibex-vm`'s native 1-byte Latin-1 and 2-byte UTF-16 string cells.
 
 use crate::object::{to_int32, value_to_number};
-use crate::string::{
-    alloc_ascii_string, alloc_utf16_raw_bytes, fnv1a_bytes, heap_string_to_rust, string_parts,
-};
+use crate::string::{fnv1a_bytes, heap_string_to_rust, string_parts};
 use crate::vm::Vm;
 use ibex_heap::{
-    CellHeader, CellKind, FLAG_EXTERNAL, FLAG_TWO_BYTE, Heap, LARGE_PAYLOAD_THRESHOLD, OutOfMemory,
-    RootVisitor, StringExternalCell, StringInlineCell, string_inline_size,
+    CellHeader, CellKind, FLAG_EXTERNAL, FLAG_TWO_BYTE, LARGE_PAYLOAD_THRESHOLD, OutOfMemory,
+    StringExternalCell, StringInlineCell, string_inline_size,
 };
 use ibex_value::{HeapPtr32, Value};
 
@@ -99,46 +97,6 @@ impl Vm {
     }
 }
 
-/// Allocate a 2-byte UTF-16 string directly from borrowed little-endian UTF-16 bytes
-/// (zero intermediate `Vec<u8>` for inline strings <= 16 KiB).
-pub fn alloc_utf16_slice(
-    heap: &mut Heap,
-    raw_le_bytes: &[u8],
-    roots: &mut dyn RootVisitor,
-) -> Result<HeapPtr32, OutOfMemory> {
-    let byte_len = raw_le_bytes.len();
-    let unit_len = byte_len / 2;
-    let hash = if byte_len <= 256 {
-        fnv1a_bytes(raw_le_bytes)
-    } else {
-        0
-    };
-    if byte_len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
-        let sz = string_inline_size(byte_len);
-        let ptr = heap.alloc_gc(sz, roots)?;
-        unsafe {
-            let raw = heap.ptr_to_raw(ptr);
-            let cell = raw as *mut StringInlineCell;
-            (*cell).header = CellHeader::new(
-                CellKind::StringInline,
-                FLAG_TWO_BYTE,
-                0,
-                unit_len as u32,
-            );
-            (*cell).hash = hash;
-            (*cell).byte_len = byte_len as u32;
-            core::ptr::copy_nonoverlapping(
-                raw_le_bytes.as_ptr(),
-                raw.add(core::mem::size_of::<StringInlineCell>()),
-                byte_len,
-            );
-        }
-        Ok(ptr)
-    } else {
-        alloc_utf16_raw_bytes(heap, raw_le_bytes.to_vec(), roots)
-    }
-}
-
 /// Read a single UTF-16 code unit from a heap string at `idx` (`None` if out of bounds).
 ///
 /// # Safety
@@ -176,8 +134,20 @@ pub fn string_get_index(vm: &mut Vm, ptr: HeapPtr32, idx: usize) -> Result<Optio
         return Ok(Some(Value::from_string(p)));
     }
     let bytes = cu.to_le_bytes();
-    let p = alloc_utf16_slice(&mut vm.heap, &bytes, &mut vm.roots)?;
-    vm.sync_state_from_heap();
+    let sz = string_inline_size(2);
+    let p = vm.alloc_gc(sz)?;
+    unsafe {
+        let raw = vm.heap.ptr_to_raw(p);
+        let cell = raw as *mut StringInlineCell;
+        (*cell).header = CellHeader::new(CellKind::StringInline, FLAG_TWO_BYTE, 0, 1);
+        (*cell).hash = fnv1a_bytes(&bytes);
+        (*cell).byte_len = 2;
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            raw.add(core::mem::size_of::<StringInlineCell>()),
+            2,
+        );
+    }
     Ok(Some(Value::from_string(p)))
 }
 
@@ -347,16 +317,14 @@ pub fn string_slice(
                 }
             };
             let p = if is_two_byte {
-                alloc_utf16_raw_bytes(&mut vm.heap, owned, &mut vm.roots)
+                vm.alloc_utf16_raw(owned)
             } else {
-                alloc_ascii_string(&mut vm.heap, &owned, &mut vm.roots)
+                vm.alloc_ascii_owned(owned)
             }
             .map_err(|_| {
-                vm.sync_state_from_heap();
                 vm.pop_roots(saved);
                 vm.make_range_error("oom")
             })?;
-            vm.sync_state_from_heap();
             Ok(Value::from_string(p))
         };
         vm.pop_roots(saved);
@@ -841,17 +809,7 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         }
     }
     vm.pop_roots(saved);
-    let (ext_id, data_ptr) = match vm
-        .heap
-        .alloc_external_gc(owned.into_boxed_slice(), &mut vm.roots)
-    {
-        Ok(x) => x,
-        Err(e) => {
-            vm.sync_state_from_heap();
-            return Err(e);
-        }
-    };
-    vm.sync_state_from_heap();
+    let (ext_id, data_ptr) = vm.alloc_external_gc(owned.into_boxed_slice())?;
     let ptr = vm.alloc_gc(core::mem::size_of::<StringExternalCell>())?;
     unsafe {
         let cell = vm.heap.ptr_to_raw(ptr) as *mut StringExternalCell;
