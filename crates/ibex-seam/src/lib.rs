@@ -9,6 +9,8 @@
 //! @ref LLP 0001#4-contract-and-rust-data-sharing-seam — Contract data-sharing seam
 
 pub mod direct;
+pub mod slab;
+pub mod slab_publish;
 pub mod views;
 pub use direct::{
     BufferOwnership, DetachedBufferScope, DynamicValue, alloc_array_buffer_from_bytes,
@@ -16,6 +18,14 @@ pub use direct::{
     plain_object_entries, push_plain_array, read_dynamic_value, read_uint8_bytes, set_plain_prop,
     with_detached_buffers, write_dynamic_value,
 };
+pub use slab::{
+    DEFAULT_DECODE_BUDGET_BYTES, JS_MAX_SAFE_INT, JS_MIN_SAFE_INT, PublishOutcome,
+    RegisteredSlabShape, RowIdentityMode, RowMeta, SLAB_DIR_ENTRY_BYTES, SLAB_FLAG_ASCII_ONLY,
+    SLAB_FLAG_HAS_NULL_MASK, SLAB_FLAG_STRING_OFFSETS_UTF16_CU, SLAB_HEADER_BYTES, SLAB_MAGIC,
+    SLAB_VERSION, SharedBytes, SlabError, SlabFieldKind, SlabFieldSpec, SlabRowView,
+    StringOffsetMode, TypedSlab, TypedSlabBuilder, TypedSlabSchema,
+};
+pub use slab_publish::SlabPublishCache;
 pub use views::{
     ArrayView, ArrayViewIter, RecordArrayIter, RecordView, as_ascii_str, as_bytes, as_f64_slice,
     as_latin1_bytes, as_str_cow, as_utf16_bytes,
