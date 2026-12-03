@@ -5,6 +5,7 @@
 pub mod decode;
 pub mod disasm;
 pub mod format;
+pub mod manifest;
 pub mod opcode;
 pub mod spec;
 pub mod verify;
@@ -15,6 +16,10 @@ pub use format::{
     Emitter, ExceptionHandler, FUNC_DEBUG_ENTRY_SIZE, FuncBuild, FunctionMeta,
     IBC_FLAG_DEBUG_FUNC_FILE, IBC_FLAG_HAS_DEBUG, IbcHeader, LEGACY_FUNC_DEBUG_ENTRY_SIZE,
     LINE_ENTRY_SIZE, LineEntry, LiteralConst, ModuleBuilder, ModuleView, StringEntry, fnv1a_str,
+};
+pub use manifest::{
+    CapManifest, IBC_FLAG_CAP_MANIFEST, PROFILE_ALL_KNOWN, PROFILE_CRYPTO, PROFILE_FETCH,
+    PROFILE_FS, PROFILE_INTL, PROFILE_WEB_CORE, format_profile_bits,
 };
 pub use opcode::Opcode;
 pub use spec::{OPCODE_SPECS, OpcodeFlags, OpcodeSpec, OperandKind, OperandSpec};
@@ -258,5 +263,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cap_manifest_round_trip_and_verifier_bounds() {
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("main");
+        mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: vec![Opcode::RetUndef as u8],
+            handlers: vec![],
+        });
+        mb.set_source_file("app.ts");
+        mb.require_profile(PROFILE_FETCH | PROFILE_WEB_CORE);
+        mb.add_capability("pkg-a@1.0.0", "exact:http");
+        mb.add_capability("pkg-b@2.0.0", "exact:crypto");
+        mb.set_entry(0);
+        let bytes = mb.finish();
+
+        let view = verify_module_header(&bytes).expect("valid header + debug + cap manifest");
+        assert_eq!(view.debug_source_file().as_deref(), Some("app.ts"));
+        let manifest = view.cap_manifest().expect("cap manifest present");
+        assert_eq!(manifest.required_profiles, PROFILE_FETCH | PROFILE_WEB_CORE);
+        assert_eq!(
+            manifest.capabilities,
+            vec![
+                ("pkg-a@1.0.0".to_string(), "exact:http".to_string()),
+                ("pkg-b@2.0.0".to_string(), "exact:crypto".to_string()),
+            ]
+        );
+
+        // Truncated manifest must fail closed.
+        let truncated = &bytes[..bytes.len() - 3];
+        assert_eq!(
+            verify_module_header(truncated).err().unwrap().kind,
+            "manifest.bounds"
+        );
+
+        // Invalid UTF-8 in cap_spec must fail closed.
+        let mut bad_utf8 = bytes.clone();
+        let last = bad_utf8.len() - 1;
+        bad_utf8[last] = 0xFF;
+        assert_eq!(
+            verify_module_header(&bad_utf8).err().unwrap().kind,
+            "manifest.utf8"
+        );
+
+        // Unknown profile bit must fail closed.
+        let mut mb2 = ModuleBuilder::new();
+        let n2 = mb2.intern_string("m");
+        mb2.add_function(FuncBuild {
+            name_str: n2,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: vec![Opcode::RetUndef as u8],
+            handlers: vec![],
+        });
+        mb2.require_profile(1 << 30);
+        let bad_prof_bytes = mb2.finish();
+        assert_eq!(
+            verify_module_header(&bad_prof_bytes).err().unwrap().kind,
+            "manifest.profile"
+        );
     }
 }

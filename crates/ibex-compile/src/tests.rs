@@ -67,6 +67,7 @@ fn typescript_annotations_are_erased() {
     let options = CompileOptions {
         is_typescript: true,
         filename: "input.ts".into(),
+        ..Default::default()
     };
     let bytes = compile_source("interface X{x:number}; type N=number; function add(a: number, b: number): number { return a + b; }", &options).unwrap();
     let module = verify_module_header(&bytes).unwrap();
@@ -362,6 +363,7 @@ fn typescript_enums_and_tsx_parse_and_verify() {
             &CompileOptions {
                 is_typescript: false,
                 filename: filename.into(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -393,7 +395,7 @@ fn syntax_and_unsupported_constructs_return_errors() {
 #[test]
 fn module_function_declarations_are_hoisted() {
     let bytes = compile_source("const result=f();export function f(){return 7;}export default function benchMain(){return result;}",
-        &CompileOptions { is_typescript: false, filename: "input.mjs".into() }).unwrap();
+        &CompileOptions { is_typescript: false, filename: "input.mjs".into(), ..Default::default() }).unwrap();
     let module = verify_module_header(&bytes).unwrap();
     for id in 0..module.header.num_functions {
         verify_function(&module, id).unwrap();
@@ -426,6 +428,7 @@ fn every_canonical_benchmark_verifies() {
             &CompileOptions {
                 filename: format!("{id}.js"),
                 is_typescript: false,
+                ..Default::default()
             },
         ) {
             Ok(bytes) => {

@@ -312,7 +312,15 @@ pub enum BuiltinId {
     IntlDateTimeFormatFormat = 395,
     #[cfg(feature = "intl")]
     IntlDateTimeFormatResolvedOptions = 396,
-    // ES2024 DataView, Error subclasses, Object.groupBy, Array/TypedArray non-mutating, & external native dispatch (420..=459; 400..=415 reserved)
+    // Internal OCap #private, HostCapResolve & asset builtins (LLP 0006.004 / 0006.005, reserved 400..=415)
+    PrivateBrandNew = 400,
+    PrivateBrandInit = 401,
+    PrivateBrandGet = 402,
+    PrivateBrandHas = 403,
+    InternalThrowTypeError = 404,
+    HostCapResolve = 405,
+    InternalBytesFromHex = 406,
+    // ES2024 DataView, Error subclasses, Object.groupBy, Array/TypedArray non-mutating, & external native dispatch (420..=459)
     DataViewCtor = 420,
     DataViewGetBuffer = 421,
     DataViewGetByteLength = 422,
@@ -640,6 +648,13 @@ impl BuiltinId {
             395 => Self::IntlDateTimeFormatFormat,
             #[cfg(feature = "intl")]
             396 => Self::IntlDateTimeFormatResolvedOptions,
+            400 => Self::PrivateBrandNew,
+            401 => Self::PrivateBrandInit,
+            402 => Self::PrivateBrandGet,
+            403 => Self::PrivateBrandHas,
+            404 => Self::InternalThrowTypeError,
+            405 => Self::HostCapResolve,
+            406 => Self::InternalBytesFromHex,
             420 => Self::DataViewCtor,
             421 => Self::DataViewGetBuffer,
             422 => Self::DataViewGetByteLength,

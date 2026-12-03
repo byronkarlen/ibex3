@@ -120,6 +120,7 @@ fn emit_int(ir: &mut Ir, module: &mut ModuleBuilder, pools: &mut Pools, dst: u8,
 /// - Populates `init_fns = [closure(fn_bases[0]), ...]` WITHOUT invoking them (preserving lazy verification).
 /// - Tracks per-module `states`, `dep_promises`, `errors`, `is_async_arr`, and `import_promises`.
 /// - Invokes `run_dep(entry_idx)` and returns its result (undefined for sync entry, Promise for async TLA entry).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_bundle_entry(
     module: &mut ModuleBuilder,
     pools: &mut Pools,
@@ -128,6 +129,8 @@ pub(crate) fn build_bundle_entry(
     entry_idx: usize,
     args_prep_fn_id: Option<u16>,
     helpers: BundleHelperIds,
+    has_cjs: bool,
+    return_module_namespace: bool,
 ) -> Result<FuncBuild> {
     let mut ir = Ir::default();
     let mut num_ics = 0u16;
@@ -149,7 +152,8 @@ pub(crate) fn build_bundle_entry(
     let import_lazy = 13u8;
     let call_base = 14u8; // 14, 15, 16 for Object.create(null)
 
-    let [mlo, mhi] = ((m + 2) as u16).to_le_bytes();
+    let mods_cap = m + if has_cjs { 3 } else { 2 };
+    let [mlo, mhi] = (mods_cap as u16).to_le_bytes();
     ir.emit(Opcode::NewArray, &[mods_arr, mlo, mhi]);
     let [nlo, nhi] = (m as u16).to_le_bytes();
     ir.emit(Opcode::NewArray, &[init_fns, nlo, nhi]);
@@ -230,10 +234,40 @@ pub(crate) fn build_bundle_entry(
     ir.emit(Opcode::SetClosureUpval, &[import_lazy, 4, errors]);
     ir.emit(Opcode::ArrayPush, &[mods_arr, import_lazy]);
 
-    // Evaluate entry module via run_dep(entry_idx) and return its result (undefined or TLA Promise).
+    if has_cjs {
+        // mods_arr[m + 2] = cjs_mods array where cjs_mods[i] = { exports: {} }.
+        let cjs_arr = call_base;
+        let mod_obj = call_base + 1;
+        let exp_obj = call_base + 2;
+        ir.emit(Opcode::NewArray, &[cjs_arr, nlo, nhi]);
+        let exp_atom = atom_u16(module, "exports")?;
+        let [ea, eb] = exp_atom.to_le_bytes();
+        let exp_ic = num_ics as u8;
+        num_ics += 1;
+        for _ in 0..m {
+            ir.emit(Opcode::NewObject, &[mod_obj, 1]);
+            ir.emit(Opcode::NewObject, &[exp_obj, 4]);
+            ir.emit(Opcode::PutById, &[mod_obj, exp_obj, ea, eb, exp_ic]);
+            ir.emit(Opcode::ArrayPush, &[cjs_arr, mod_obj]);
+        }
+        ir.emit(Opcode::ArrayPush, &[mods_arr, cjs_arr]);
+    }
+
+    // Evaluate entry module and return either its exports namespace (LLP 0006.001) or undefined/Promise.
     emit_int(&mut ir, module, pools, tmp, entry_idx)?;
-    ir.emit(Opcode::Call1, &[null_reg, run_dep, tmp]);
-    ir.emit(Opcode::Ret, &[null_reg]);
+    if return_module_namespace {
+        if is_async[entry_idx] {
+            ir.emit(Opcode::Call1, &[null_reg, import_lazy, tmp]);
+            ir.emit(Opcode::Ret, &[null_reg]);
+        } else {
+            ir.emit(Opcode::Call1, &[null_reg, run_dep, tmp]);
+            ir.emit(Opcode::GetByVal, &[null_reg, mods_arr, tmp]);
+            ir.emit(Opcode::Ret, &[null_reg]);
+        }
+    } else {
+        ir.emit(Opcode::Call1, &[null_reg, run_dep, tmp]);
+        ir.emit(Opcode::Ret, &[null_reg]);
+    }
 
     let mut max_regs = 17u16;
     let empty = LineIndex::new("");

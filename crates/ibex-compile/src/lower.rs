@@ -439,10 +439,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         self.init_import_meta()?;
                     }
                     if self.analysis.is_module {
+                        if self.analysis.is_cjs {
+                            self.init_cjs_bindings()?;
+                        }
                         self.emit_module_export_defs()?;
                         self.emit_module_dep_prologue()?;
                     }
                     self.statements(&program.body)?;
+                    if self.analysis.is_cjs {
+                        self.emit_cjs_export_bridge()?;
+                    }
                 }
                 Unit::Function(f) => self.statements(&f.body.as_ref().unwrap().statements)?,
                 Unit::Arrow(f) => match &f.body {
@@ -731,6 +737,43 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     self.emit(Opcode::GetByVal, &[ns, mods, idx]);
                     self.get_id(dst, ns, &remote_name)?;
                 }
+                ImportTarget::CjsDefault { dep_mod } => {
+                    self.number(idx, (self.analysis.num_modules + 2) as f64)?;
+                    let cjs_arr = self.alloc()?;
+                    self.emit(Opcode::GetByVal, &[cjs_arr, mods, idx]);
+                    self.number(idx, dep_mod as f64)?;
+                    let mod_obj = self.alloc()?;
+                    self.emit(Opcode::GetByVal, &[mod_obj, cjs_arr, idx]);
+                    self.get_id(dst, mod_obj, "exports")?;
+                }
+                ImportTarget::CjsNamed { dep_mod, prop_name } => {
+                    self.number(idx, (self.analysis.num_modules + 2) as f64)?;
+                    let cjs_arr = self.alloc()?;
+                    self.emit(Opcode::GetByVal, &[cjs_arr, mods, idx]);
+                    self.number(idx, dep_mod as f64)?;
+                    let mod_obj = self.alloc()?;
+                    self.emit(Opcode::GetByVal, &[mod_obj, cjs_arr, idx]);
+                    let exp = self.alloc()?;
+                    self.get_id(exp, mod_obj, "exports")?;
+                    self.get_id(dst, exp, &prop_name)?;
+                }
+                ImportTarget::VirtualCapDefault { dep_mod } => {
+                    self.number(idx, dep_mod as f64)?;
+                    let cap_ns = self.alloc()?;
+                    self.emit(Opcode::GetByVal, &[cap_ns, mods, idx]);
+                    let def_v = self.alloc()?;
+                    self.get_id(def_v, cap_ns, "default")?;
+                    let undef = self.alloc()?;
+                    self.emit(Opcode::LoadUndef, &[undef]);
+                    let use_ns = self.ir.label();
+                    let done = self.ir.label();
+                    self.ir.branch(Opcode::JStrictEq, &[def_v, undef], use_ns);
+                    self.mov(dst, def_v);
+                    self.ir.jump(done);
+                    self.ir.bind(use_ns);
+                    self.mov(dst, cap_ns);
+                    self.ir.bind(done);
+                }
             }
             self.release(mark);
             return Ok(());
@@ -747,6 +790,21 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             } else {
                 self.mov(dst, reg);
             }
+        } else if symbol.is_none() && self.analysis.is_cjs && name == "module" {
+            self.load_synth(dst, SynthId::CjsModule)?;
+        } else if symbol.is_none() && self.analysis.is_cjs && name == "exports" {
+            self.load_synth(dst, SynthId::CjsExports)?;
+        } else if symbol.is_none()
+            && let Some((cap_mod, prop_name)) = self.analysis.injected_globals.get(name).cloned()
+        {
+            let mark = self.mark();
+            let mods = self.synth_reg(SynthId::ModulesArray)?;
+            let idx = self.alloc()?;
+            self.number(idx, cap_mod as f64)?;
+            let ns = self.alloc()?;
+            self.emit(Opcode::GetByVal, &[ns, mods, idx]);
+            self.get_id(dst, ns, &prop_name)?;
+            self.release(mark);
         } else if name == "arguments"
             && symbol.is_none()
             && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
@@ -776,7 +834,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
             self.mark_initialized(symbol)?;
         } else {
-            if symbol.is_none()
+            if symbol.is_none() && self.analysis.is_cjs && name == "exports" {
+            self.store_synth(SynthId::CjsExports, value)?;
+            return Ok(());
+        }
+        if symbol.is_none() && self.analysis.is_cjs && name == "module" {
+            self.store_synth(SynthId::CjsModule, value)?;
+            return Ok(());
+        }
+        if symbol.is_none()
             && name == "arguments"
             && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
         {
@@ -812,6 +878,14 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 }
                 return Ok(());
             }
+        }
+        if symbol.is_none() && self.analysis.is_cjs && name == "exports" {
+            self.store_synth(SynthId::CjsExports, value)?;
+            return Ok(());
+        }
+        if symbol.is_none() && self.analysis.is_cjs && name == "module" {
+            self.store_synth(SynthId::CjsModule, value)?;
+            return Ok(());
         }
         if symbol.is_none()
             && name == "arguments"
@@ -1274,6 +1348,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 ModuleExport::DefaultExpr => "default",
                 ModuleExport::Indirect { exported_name, .. } => exported_name.as_str(),
                 ModuleExport::Namespace { exported_name, .. } => exported_name.as_str(),
+                ModuleExport::CjsDefault { exported_name, .. } => exported_name.as_str(),
+                ModuleExport::CjsNamed { exported_name, .. } => exported_name.as_str(),
             };
             let key = self.alloc()?;
             self.string(key, exported_name);
@@ -1321,6 +1397,34 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 let i = self.alloc()?;
                 self.number(i, dep_mod as f64)?;
                 self.emit(Opcode::GetByVal, &[dst, mods, i]);
+            }
+            ModuleExport::CjsDefault { dep_mod, .. } => {
+                let mods = self.synth_reg(SynthId::ModulesArray)?;
+                let ci = self.alloc()?;
+                self.number(ci, (self.analysis.num_modules + 2) as f64)?;
+                let cjs_arr = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[cjs_arr, mods, ci]);
+                let i = self.alloc()?;
+                self.number(i, dep_mod as f64)?;
+                let mod_obj = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[mod_obj, cjs_arr, i]);
+                self.get_id(dst, mod_obj, "exports")?;
+            }
+            ModuleExport::CjsNamed {
+                dep_mod, prop_name, ..
+            } => {
+                let mods = self.synth_reg(SynthId::ModulesArray)?;
+                let ci = self.alloc()?;
+                self.number(ci, (self.analysis.num_modules + 2) as f64)?;
+                let cjs_arr = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[cjs_arr, mods, ci]);
+                let i = self.alloc()?;
+                self.number(i, dep_mod as f64)?;
+                let mod_obj = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[mod_obj, cjs_arr, i]);
+                let exp = self.alloc()?;
+                self.get_id(exp, mod_obj, "exports")?;
+                self.get_id(dst, exp, &prop_name)?;
             }
         }
         self.emit(Opcode::Ret, &[dst]);

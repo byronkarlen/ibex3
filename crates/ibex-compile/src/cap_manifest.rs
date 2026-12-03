@@ -1,0 +1,204 @@
+//! Compile-time capability manifest collection, package import-edge policy (`PackagePolicy`),
+//! per-package `exact:*` virtual capability module lowering, and `inject_globals` mapping.
+//!
+//! @ref LLP 0006.004#6-ota-safe-only-pay-for-what-you-use-versioned-native-profiles--ibc-requires — static .ibc requires & capability manifest
+//! @ref LLP 0006.005#2-compile-time-lexical-capability-binding--package-import-policy — per-package lexical capability binding & import-edge policy
+
+use std::collections::{HashMap, HashSet};
+
+use ibex_bc::{
+    CapManifest, FuncBuild, ModuleBuilder, Opcode, PROFILE_CRYPTO, PROFILE_FETCH, PROFILE_FS,
+    PROFILE_INTL, PROFILE_WEB_CORE,
+};
+
+use crate::{
+    CompileError, Result, class::BUILTIN_HOST_CAP_RESOLVE, debug_info::LineIndex, ir::Ir,
+    pool::Pools,
+};
+
+/// Build-time package-to-package import-edge and capability grant policy (`LLP 0006.005`).
+#[derive(Clone, Debug, Default)]
+pub struct PackagePolicy {
+    /// Map of `importer_package_id -> allowed target package_ids`.
+    /// Same-package imports (`importer == target`) are always permitted.
+    pub allowed_imports: HashMap<String, HashSet<String>>,
+    /// Map of `package_id -> allowed virtual capability specifiers` (e.g. `"exact:http"`).
+    pub allowed_capabilities: HashMap<String, HashSet<String>>,
+    /// When true, any cross-package import not explicitly listed in `allowed_imports` fails closed.
+    pub default_deny_imports: bool,
+    /// When true, any package not listed in `allowed_capabilities` has `{}` capabilities.
+    pub default_deny_capabilities: bool,
+}
+
+impl PackagePolicy {
+    pub fn allow_import(
+        &mut self,
+        importer_pkg: impl Into<String>,
+        target_pkg: impl Into<String>,
+    ) -> &mut Self {
+        self.allowed_imports
+            .entry(importer_pkg.into())
+            .or_default()
+            .insert(target_pkg.into());
+        self
+    }
+
+    pub fn allow_capability(
+        &mut self,
+        package_id: impl Into<String>,
+        cap_spec: impl Into<String>,
+    ) -> &mut Self {
+        self.allowed_capabilities
+            .entry(package_id.into())
+            .or_default()
+            .insert(cap_spec.into());
+        self
+    }
+
+    /// Check whether `importer_pkg` is permitted to import a module belonging to `target_pkg`.
+    pub fn check_import_edge(
+        &self,
+        importer_pkg: &str,
+        target_pkg: &str,
+        file: &str,
+        line: u32,
+        col: u32,
+    ) -> Result<()> {
+        if importer_pkg == target_pkg {
+            return Ok(());
+        }
+        if let Some(allowed) = self.allowed_imports.get(importer_pkg) {
+            if allowed.contains(target_pkg) {
+                return Ok(());
+            }
+            return Err(CompileError::new(format!(
+                "{file}:{line}:{col}: package {importer_pkg:?} is not allowed to import package {target_pkg:?}"
+            )));
+        }
+        if self.default_deny_imports {
+            return Err(CompileError::new(format!(
+                "{file}:{line}:{col}: package {importer_pkg:?} has no declared import permission for package {target_pkg:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check whether `package_id` is permitted to import virtual capability `cap_spec`.
+    pub fn check_capability(
+        &self,
+        package_id: &str,
+        cap_spec: &str,
+        file: &str,
+        line: u32,
+        col: u32,
+    ) -> Result<()> {
+        if let Some(allowed) = self.allowed_capabilities.get(package_id) {
+            if allowed.contains(cap_spec) {
+                return Ok(());
+            }
+            return Err(CompileError::new(format!(
+                "{file}:{line}:{col}: package {package_id:?} is not allowed to use capability {cap_spec:?}"
+            )));
+        }
+        if self.default_deny_capabilities {
+            return Err(CompileError::new(format!(
+                "{file}:{line}:{col}: package {package_id:?} has no capability grant for {cap_spec:?}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Map a virtual capability specifier (e.g. `"exact:http"`) to its required `.ibc` profile bit.
+pub fn profile_bit_for_cap(cap_spec: &str) -> u32 {
+    match cap_spec {
+        "exact:http" | "exact:fetch" => PROFILE_FETCH,
+        "exact:fs" => PROFILE_FS,
+        "exact:crypto" => PROFILE_CRYPTO,
+        "exact:intl" => PROFILE_INTL,
+        "exact:web-core" => PROFILE_WEB_CORE,
+        _ => 0,
+    }
+}
+
+/// Map a per-package `inject_globals` entry (e.g. `"fetch"`) to `(cap_spec, export_prop)`.
+pub fn map_injected_global(name: &str) -> (String, String) {
+    match name {
+        "fetch" => ("exact:http".to_string(), "fetch".to_string()),
+        "Headers" | "Request" | "Response" => ("exact:http".to_string(), name.to_string()),
+        "crypto" => ("exact:crypto".to_string(), "crypto".to_string()),
+        "fs" => ("exact:fs".to_string(), "fs".to_string()),
+        other => (format!("exact:{other}"), other.to_string()),
+    }
+}
+
+/// Build the compact module-init function for a per-package virtual capability module
+/// `(package_id, cap_spec)`:
+///   `mods_arr[mod_id] = CallBuiltin(HostCapResolve=405, package_id, cap_spec)`
+pub(crate) fn build_virtual_cap_init(
+    module: &mut ModuleBuilder,
+    pools: &mut Pools,
+    mod_id: usize,
+    package_id: &str,
+    cap_spec: &str,
+    has_args_state: bool,
+) -> Result<FuncBuild> {
+    let mut ir = Ir::default();
+    let mods_arr = 0u8;
+    let base = if has_args_state { 2u8 } else { 1u8 };
+    let pkg_reg = base;
+    let cap_reg = base + 1;
+    let res_reg = base + 2;
+    let idx_reg = base + 3;
+
+    let [pa, pb, pc, pd] = module.intern_string(package_id).to_le_bytes();
+    ir.emit(Opcode::LoadStr, &[pkg_reg, pa, pb, pc, pd]);
+    let [ca, cb, cc, cd] = module.intern_string(cap_spec).to_le_bytes();
+    ir.emit(Opcode::LoadStr, &[cap_reg, ca, cb, cc, cd]);
+
+    let [blo, bhi] = BUILTIN_HOST_CAP_RESOLVE.to_le_bytes();
+    ir.emit(Opcode::CallBuiltin, &[res_reg, blo, bhi, pkg_reg, 2]);
+
+    if mod_id == 0 {
+        ir.emit(Opcode::LoadZero, &[idx_reg]);
+    } else if mod_id <= i8::MAX as usize {
+        ir.emit(Opcode::LoadI8, &[idx_reg, mod_id as u8]);
+    } else {
+        let cid = pools.constant(module, mod_id as f64)?;
+        let [lo, hi] = cid.to_le_bytes();
+        ir.emit(Opcode::LoadConstF64, &[idx_reg, lo, hi]);
+    }
+    ir.emit(Opcode::PutByVal, &[mods_arr, idx_reg, res_reg]);
+    ir.emit(Opcode::RetUndef, &[]);
+
+    let num_params = if has_args_state { 2u16 } else { 1u16 };
+    let mut max_regs = (idx_reg as u16) + 1;
+    let empty = LineIndex::new("");
+    let (code, handlers, _) = ir.finish(num_params, num_params, &mut max_regs, &empty)?;
+    Ok(FuncBuild {
+        name_str: module.intern_string(&format!("<cap:{package_id}:{cap_spec}>")),
+        num_regs: max_regs.max(1),
+        num_params,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code,
+        handlers,
+    })
+}
+
+/// Helper to build a [`CapManifest`] from required profile bits and collected `(pkg, cap)` entries.
+pub(crate) fn assemble_manifest(
+    extra_profiles: u32,
+    caps: &[(String, String)],
+) -> CapManifest {
+    let mut manifest = CapManifest {
+        required_profiles: extra_profiles,
+        capabilities: Vec::new(),
+    };
+    for (pkg, cap) in caps {
+        manifest.require_profile(profile_bit_for_cap(cap));
+        manifest.add_capability(pkg.clone(), cap.clone());
+    }
+    manifest
+}

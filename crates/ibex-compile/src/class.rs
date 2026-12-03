@@ -1,7 +1,8 @@
 //! Direct AST/IR lowering for ES2024 classes, `super`, static blocks, accessors,
-//! TypeScript parameter properties, and non-reflectable `WeakMap`-backed `#private` members.
+//! TypeScript parameter properties, and unforgeable internal-builtin `#private` members.
 //!
-//! @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — AST-direct classes and WeakMap private fields
+//! @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — AST-direct classes and private fields
+//! @ref LLP 0006.005#phase-0-prerequisites-two-live-lockdown-gaps-in-ibex3-fix-first — OCap internal BuiltinId #private lowering
 
 use ibex_bc::Opcode;
 use oxc_ast::ast::*;
@@ -13,7 +14,47 @@ use crate::{
     scope::{MethodClassCtx, PrivateKind, SynthId},
 };
 
+pub(crate) const BUILTIN_OBJECT_ASSIGN: u16 = 14;
+pub(crate) const BUILTIN_REFLECT_OWN_KEYS: u16 = 256;
+pub(crate) const BUILTIN_OBJECT_SET_PROTO: u16 = 261;
+pub(crate) const BUILTIN_OBJECT_DEFINE_PROP: u16 = 262;
+pub(crate) const BUILTIN_PRIVATE_BRAND_NEW: u16 = 400;
+pub(crate) const BUILTIN_PRIVATE_BRAND_INIT: u16 = 401;
+pub(crate) const BUILTIN_PRIVATE_BRAND_GET: u16 = 402;
+pub(crate) const BUILTIN_PRIVATE_BRAND_HAS: u16 = 403;
+pub(crate) const BUILTIN_INTERNAL_THROW_TYPE_ERROR: u16 = 404;
+pub(crate) const BUILTIN_HOST_CAP_RESOLVE: u16 = 405;
+pub(crate) const BUILTIN_INTERNAL_BYTES_FROM_HEX: u16 = 406;
+
 impl<'a> Lower<'_, '_, 'a> {
+    /// Emit `Opcode::CallBuiltin` directly to an internal VM builtin ID (bypassing `globalThis`).
+    pub(crate) fn call_builtin(&mut self, dst: u8, bid: u16, args: &[u8]) -> Result<()> {
+        let [lo, hi] = bid.to_le_bytes();
+        if args.is_empty() {
+            self.emit(Opcode::CallBuiltin, &[dst, lo, hi, 0, 0]);
+        } else {
+            let mark = self.mark();
+            let base = self.alloc_n(args.len())?;
+            for (i, &arg) in args.iter().enumerate() {
+                self.mov(base + i as u8, arg);
+            }
+            self.emit(Opcode::CallBuiltin, &[dst, lo, hi, base, args.len() as u8]);
+            self.release(mark);
+        }
+        Ok(())
+    }
+
+    /// Throw a genuine internal `TypeError` via `BuiltinId::InternalThrowTypeError` (`404`),
+    /// completely independent of `globalThis.TypeError`.
+    pub(crate) fn throw_internal_type_error(&mut self, msg: &str) -> Result<()> {
+        let mark = self.mark();
+        let msg_reg = self.alloc()?;
+        self.string(msg_reg, msg);
+        let ign = self.alloc()?;
+        self.call_builtin(ign, BUILTIN_INTERNAL_THROW_TYPE_ERROR, &[msg_reg])?;
+        self.release(mark);
+        Ok(())
+    }
     /// Emit `if (is_object_or_fn(val)) goto is_obj` without clobbering `val`.
     pub(crate) fn branch_is_object_or_fn(
         &mut self,
@@ -58,18 +99,14 @@ impl<'a> Lower<'_, '_, 'a> {
         let zero = self.alloc()?;
         self.emit(Opcode::LoadZero, &[zero]);
         self.emit(Opcode::PutByVal, &[obj, raw, zero]);
-        let reflect = self.alloc()?;
-        self.get_global(reflect, "Reflect")?;
-        let own_keys = self.alloc()?;
-        self.get_id(own_keys, reflect, "ownKeys")?;
         let keys = self.alloc()?;
-        self.call_registers(keys, own_keys, Some(reflect), &[obj])?;
+        self.call_builtin(keys, BUILTIN_REFLECT_OWN_KEYS, &[obj])?;
         self.emit(Opcode::GetByVal, &[dst, keys, zero]);
         self.release(mark);
         Ok(())
     }
 
-    /// Define a property descriptor via `Object.defineProperty(target, key, desc)`.
+    /// Define a property descriptor via internal `ObjectDefineProp` (immune to `globalThis.Object` tampering).
     fn define_class_prop(
         &mut self,
         target: u8,
@@ -80,10 +117,6 @@ impl<'a> Lower<'_, '_, 'a> {
         writable: Option<bool>,
     ) -> Result<()> {
         let mark = self.mark();
-        let obj = self.alloc()?;
-        self.get_global(obj, "Object")?;
-        let def = self.alloc()?;
-        self.get_id(def, obj, "defineProperty")?;
         let desc = self.alloc()?;
         self.emit(Opcode::NewObject, &[desc, 4]);
         self.put_id(desc, field_name, value)?;
@@ -111,7 +144,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.put_id(desc, "writable", flag)?;
         }
         let ign = self.alloc()?;
-        self.call_registers(ign, def, Some(obj), &[target, key, desc])?;
+        self.call_builtin(ign, BUILTIN_OBJECT_DEFINE_PROP, &[target, key, desc])?;
         self.release(mark);
         Ok(())
     }
@@ -231,14 +264,11 @@ impl<'a> Lower<'_, '_, 'a> {
             None
         };
 
-        // 2. Allocate non-reflectable WeakMap brand storage if class has instance privates.
+        // 2. Allocate unforgeable internal brand storage if class has instance privates.
         if has_inst_priv {
             let wm_mark = self.mark();
-            let base = self.alloc_n(2)?;
-            self.get_global(base, "WeakMap")?;
-            self.emit(Opcode::LoadUndef, &[base + 1]);
             let wm = self.alloc()?;
-            self.emit(Opcode::Construct, &[wm, base, 0]);
+            self.call_builtin(wm, BUILTIN_PRIVATE_BRAND_NEW, &[])?;
             self.store_synth(SynthId::ClassBrand(class_id), wm)?;
             self.release(wm_mark);
         }
@@ -286,10 +316,6 @@ impl<'a> Lower<'_, '_, 'a> {
 
         if let Some(base) = base_reg {
             let hm = self.mark();
-            let obj_global = self.alloc()?;
-            self.get_global(obj_global, "Object")?;
-            let set_proto = self.alloc()?;
-            self.get_id(set_proto, obj_global, "setPrototypeOf")?;
             let base_proto = self.alloc()?;
             let null_reg = self.alloc()?;
             self.emit(Opcode::LoadNull, &[null_reg]);
@@ -302,8 +328,8 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit(Opcode::LoadNull, &[base_proto]);
             self.ir.bind(after_bp);
             let ign = self.alloc()?;
-            self.call_registers(ign, set_proto, Some(obj_global), &[prototype, base_proto])?;
-            self.call_registers(ign, set_proto, Some(obj_global), &[dst, base])?;
+            self.call_builtin(ign, BUILTIN_OBJECT_SET_PROTO, &[prototype, base_proto])?;
+            self.call_builtin(ign, BUILTIN_OBJECT_SET_PROTO, &[dst, base])?;
             self.release(hm);
         }
 
@@ -438,31 +464,8 @@ impl<'a> Lower<'_, '_, 'a> {
         let priv_rec = if has_inst_priv {
             let wm = self.alloc()?;
             self.load_synth(wm, SynthId::ClassBrand(class_id))?;
-            let has_fn = self.alloc()?;
-            self.get_id(has_fn, wm, "has")?;
-            let exists = self.alloc()?;
-            self.call_registers(exists, has_fn, Some(wm), &[this_reg])?;
-            let ok = self.ir.label();
-            self.ir.branch(Opcode::JFalse, &[exists], ok);
-            self.throw_error(
-                "TypeError",
-                "Cannot initialize private fields twice on the same object",
-            )?;
-            self.ir.bind(ok);
-            // Use a null-prototype object so private names like `#toString` or `#__proto__`
-            // never collide with Object.prototype properties.
-            let obj_ctor = self.alloc()?;
-            self.get_global(obj_ctor, "Object")?;
-            let create_fn = self.alloc()?;
-            self.get_id(create_fn, obj_ctor, "create")?;
-            let null_reg = self.alloc()?;
-            self.emit(Opcode::LoadNull, &[null_reg]);
             let rec = self.alloc()?;
-            self.call_registers(rec, create_fn, Some(obj_ctor), &[null_reg])?;
-            let set_fn = self.alloc()?;
-            self.get_id(set_fn, wm, "set")?;
-            let ign = self.alloc()?;
-            self.call_registers(ign, set_fn, Some(wm), &[this_reg, rec])?;
+            self.call_builtin(rec, BUILTIN_PRIVATE_BRAND_INIT, &[wm, this_reg])?;
             Some(rec)
         } else {
             None
@@ -747,7 +750,7 @@ impl<'a> Lower<'_, '_, 'a> {
 
         self.ir.bind(not_undef);
         self.branch_is_object_or_fn(value, is_obj)?;
-        self.throw_error("TypeError", "Derived constructor returned a primitive")?;
+        self.throw_internal_type_error("Derived constructor returned a primitive")?;
         self.ir.bind(is_obj);
         self.emit(Opcode::Ret, &[value]);
         self.release(mark);
@@ -890,8 +893,7 @@ impl<'a> Lower<'_, '_, 'a> {
         self.load_synth(ctor, SynthId::ClassCtor(class_id))?;
         let ok = self.ir.label();
         self.ir.branch(Opcode::JStrictEq, &[obj, ctor], ok);
-        self.throw_error(
-            "TypeError",
+        self.throw_internal_type_error(
             "Cannot read static private member from an object whose class did not declare it",
         )?;
         self.ir.bind(ok);
@@ -899,28 +901,17 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    /// Brand-check `obj` against instance `WeakMap` brand and return its private record object.
+    /// Brand-check `obj` against internal brand storage and return its private record object.
     fn get_instance_private_record(&mut self, dst: u8, obj: u8, class_id: u16) -> Result<()> {
         let mark = self.mark();
         let wm = self.alloc()?;
         self.load_synth(wm, SynthId::ClassBrand(class_id))?;
-        let get_fn = self.alloc()?;
-        self.get_id(get_fn, wm, "get")?;
-        self.call_registers(dst, get_fn, Some(wm), &[obj])?;
-        let undef = self.alloc()?;
-        self.emit(Opcode::LoadUndef, &[undef]);
-        let ok = self.ir.label();
-        self.ir.branch(Opcode::JStrictNeq, &[dst, undef], ok);
-        self.throw_error(
-            "TypeError",
-            "Cannot read private member from an object whose class did not declare it",
-        )?;
-        self.ir.bind(ok);
+        self.call_builtin(dst, BUILTIN_PRIVATE_BRAND_GET, &[wm, obj])?;
         self.release(mark);
         Ok(())
     }
 
-    /// Read `obj.#field` from non-reflectable `WeakMap` / static cell storage.
+    /// Read `obj.#field` from unforgeable internal brand / static cell storage.
     pub(crate) fn emit_private_get(
         &mut self,
         dst: u8,
@@ -947,7 +938,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.call_registers(dst, g, Some(obj), &[])?;
                 }
                 PrivateKind::Setter => {
-                    self.throw_error("TypeError", "Private property was defined without a getter")?;
+                    self.throw_internal_type_error("Private property was defined without a getter")?;
                 }
             }
         } else {
@@ -966,7 +957,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.call_registers(dst, g, Some(obj), &[])?;
                 }
                 PrivateKind::Setter => {
-                    self.throw_error("TypeError", "Private property was defined without a getter")?;
+                    self.throw_internal_type_error("Private property was defined without a getter")?;
                 }
             }
         }
@@ -974,7 +965,7 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    /// Write `obj.#field = value` into non-reflectable `WeakMap` / static cell storage.
+    /// Write `obj.#field = value` into unforgeable internal brand / static cell storage.
     pub(crate) fn emit_private_set(
         &mut self,
         obj: u8,
@@ -1003,7 +994,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.call_registers(ign, s, Some(obj), &[value])?;
                 }
                 PrivateKind::Method | PrivateKind::Getter => {
-                    self.throw_error("TypeError", "Private member is not writable")?;
+                    self.throw_internal_type_error("Private member is not writable")?;
                 }
             }
         } else {
@@ -1020,7 +1011,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.call_registers(ign, s, Some(obj), &[value])?;
                 }
                 PrivateKind::Method | PrivateKind::Getter => {
-                    self.throw_error("TypeError", "Private member is not writable")?;
+                    self.throw_internal_type_error("Private member is not writable")?;
                 }
             }
         }
@@ -1028,7 +1019,7 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    /// Lower `#field in obj` ergonomic brand check.
+    /// Lower `#field in obj` ergonomic brand check without touching `globalThis`.
     pub(crate) fn emit_private_in(
         &mut self,
         dst: u8,
@@ -1038,17 +1029,18 @@ impl<'a> Lower<'_, '_, 'a> {
     ) -> Result<()> {
         let is_static = self.analysis.classes[class_id as usize].privates[priv_idx as usize].is_static;
         let mark = self.mark();
-        self.require_object(obj, "Right-hand side of 'in' is not an object")?;
         if is_static {
+            let is_obj = self.ir.label();
+            self.branch_is_object_or_fn(obj, is_obj)?;
+            self.throw_internal_type_error("Right-hand side of 'in' is not an object")?;
+            self.ir.bind(is_obj);
             let ctor = self.alloc()?;
             self.load_synth(ctor, SynthId::ClassCtor(class_id))?;
             self.emit(Opcode::StrictEq, &[dst, obj, ctor]);
         } else {
             let wm = self.alloc()?;
             self.load_synth(wm, SynthId::ClassBrand(class_id))?;
-            let has_fn = self.alloc()?;
-            self.get_id(has_fn, wm, "has")?;
-            self.call_registers(dst, has_fn, Some(wm), &[obj])?;
+            self.call_builtin(dst, BUILTIN_PRIVATE_BRAND_HAS, &[wm, obj])?;
         }
         self.release(mark);
         Ok(())

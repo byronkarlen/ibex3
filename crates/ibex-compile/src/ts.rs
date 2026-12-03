@@ -108,6 +108,10 @@ fn eval_enum_const(
 /// Collapse JSXText whitespace per the React/JSX spec (preserving inline spaces on a single
 /// line while trimming leading/trailing horizontal whitespace across multi-line boundaries)
 /// and decode HTML character references.
+pub(crate) fn clean_jsx_text_pub(raw: &str) -> Option<String> {
+    clean_jsx_text(raw)
+}
+
 fn clean_jsx_text(raw: &str) -> Option<String> {
     let decoded = decode_html_entities(raw);
     if !decoded.contains('\n') && !decoded.contains('\r') {
@@ -880,8 +884,11 @@ impl<'a> Lower<'_, '_, 'a> {
         }
     }
 
-    /// Lower a classic JSX element (`<Tag ...>...</Tag>`) directly to `React.createElement(...)`.
+    /// Lower a JSX element (`<Tag ...>...</Tag>`), dispatching to Automatic or Classic runtime.
     pub(crate) fn jsx_element(&mut self, el: &JSXElement<'a>, dst: u8) -> Result<()> {
+        if let Some(rt_mod) = self.analysis.jsx_runtime_mod {
+            return self.jsx_element_automatic(el, rt_mod, dst);
+        }
         let suspends = self.is_resumable() && jsx_element_suspends(el);
         let sm = self.spill_mark();
         let mark = self.mark();
@@ -985,8 +992,11 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    /// Lower a JSX fragment (`<>...</>`) directly to `React.createElement(React.Fragment, null, ...)`.
+    /// Lower a JSX fragment (`<>...</>`), dispatching to Automatic or Classic runtime.
     pub(crate) fn jsx_fragment(&mut self, frag: &JSXFragment<'a>, dst: u8) -> Result<()> {
+        if let Some(rt_mod) = self.analysis.jsx_runtime_mod {
+            return self.jsx_fragment_automatic(frag, rt_mod, dst);
+        }
         let suspends = self.is_resumable() && jsx_children_suspend(&frag.children);
         let sm = self.spill_mark();
         let mark = self.mark();
@@ -1018,6 +1028,14 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         self.release(mark);
         Ok(())
+    }
+
+    pub(crate) fn jsx_attr_value_pub(
+        &mut self,
+        value: &Option<JSXAttributeValue<'a>>,
+        dst: u8,
+    ) -> Result<()> {
+        self.jsx_attr_value(value, dst)
     }
 
     fn jsx_attr_value(&mut self, value: &Option<JSXAttributeValue<'a>>, dst: u8) -> Result<()> {
@@ -1215,6 +1233,14 @@ impl<'a> Lower<'_, '_, 'a> {
         self.release(mark);
         self.release_spill(sm);
         Ok(())
+    }
+
+    pub(crate) fn jsx_element_name_pub(
+        &mut self,
+        name: &JSXElementName<'a>,
+        dst: u8,
+    ) -> Result<()> {
+        self.jsx_element_name(name, dst)
     }
 
     fn jsx_element_name(&mut self, name: &JSXElementName<'a>, dst: u8) -> Result<()> {

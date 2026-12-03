@@ -78,10 +78,20 @@ pub(crate) struct MethodClassCtx {
     pub is_static: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CjsDepKind {
+    Cjs,
+    AssetDefault,
+    EsmNamespace,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum ImportTarget {
     Named { dep_mod: usize, remote_name: String },
     Namespace { dep_mod: usize },
+    CjsDefault { dep_mod: usize },
+    CjsNamed { dep_mod: usize, prop_name: String },
+    VirtualCapDefault { dep_mod: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +100,8 @@ pub(crate) enum ModuleExport {
     DefaultExpr,
     Indirect { exported_name: String, dep_mod: usize, remote_name: String },
     Namespace { exported_name: String, dep_mod: usize },
+    CjsDefault { exported_name: String, dep_mod: usize },
+    CjsNamed { exported_name: String, dep_mod: usize, prop_name: String },
 }
 
 #[derive(Default)]
@@ -106,6 +118,14 @@ pub(crate) struct ModulePlan {
     /// True if this module has top-level `await` or transitively imports an async module.
     pub is_async: bool,
     pub shared_args_state: bool,
+    /// True if this module is lowered as strict CommonJS (`ModuleFormat::Cjs`).
+    pub is_cjs: bool,
+    /// Statically resolved CJS `require("spec")` call sites (`CallExpression` span.start -> `(dep_mod, kind)`).
+    pub cjs_requires: HashMap<u32, (usize, CjsDepKind)>,
+    /// Optional `<import_source>/jsx-runtime` dependency module ID for automatic JSX (`LLP 0006.003`).
+    pub jsx_runtime_mod: Option<usize>,
+    /// Per-package lexical global injections (`ident_name -> (cap_mod_id, prop_name)`) (`LLP 0006.005`).
+    pub injected_globals: HashMap<String, (usize, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -169,6 +189,10 @@ pub(crate) enum SynthId {
     ModuleDefault,
     /// Cached null-prototype `import.meta` object `{ url }` owned by function 0.
     ImportMeta,
+    /// Strict CJS `module` container object cell owned by function 0.
+    CjsModule,
+    /// Strict CJS `exports` local binding cell owned by function 0.
+    CjsExports,
 }
 
 impl<'a> Unit<'a> {
@@ -247,6 +271,10 @@ pub(crate) struct Analysis<'a> {
     pub uses_import_meta: bool,
     pub has_module_default_synth: bool,
     pub shared_args_state: bool,
+    pub is_cjs: bool,
+    pub cjs_requires: HashMap<u32, (usize, CjsDepKind)>,
+    pub jsx_runtime_mod: Option<usize>,
+    pub injected_globals: HashMap<String, (usize, String)>,
     pub owners: HashMap<SymbolId, u16>,
     pub captured: HashSet<SymbolId>,
     pub upvalues: Vec<Vec<SymbolId>>,
@@ -301,6 +329,10 @@ impl<'a> Analysis<'a> {
             module_dynamic_imports,
             plan_is_async,
             shared_args_state,
+            is_cjs,
+            cjs_requires,
+            jsx_runtime_mod,
+            injected_globals,
         ) = match module_plan {
             Some(p) => (
                 p.mod_id,
@@ -312,6 +344,10 @@ impl<'a> Analysis<'a> {
                 p.dynamic_imports,
                 p.is_async,
                 p.shared_args_state,
+                p.is_cjs,
+                p.cjs_requires,
+                p.jsx_runtime_mod,
+                p.injected_globals,
             ),
             None => (
                 0,
@@ -323,6 +359,10 @@ impl<'a> Analysis<'a> {
                 HashMap::new(),
                 false,
                 false,
+                false,
+                HashMap::new(),
+                None,
+                HashMap::new(),
             ),
         };
         let (scoping, nodes) = semantic.into_scoping_and_nodes();
@@ -422,6 +462,10 @@ impl<'a> Analysis<'a> {
             uses_import_meta: false,
             has_module_default_synth: false,
             shared_args_state,
+            is_cjs,
+            cjs_requires,
+            jsx_runtime_mod,
+            injected_globals,
             owners: HashMap::new(),
             captured: HashSet::new(),
             numeric: HashSet::new(),
@@ -1024,50 +1068,95 @@ impl<'a> Analysis<'a> {
             return;
         }
         self.add_synth(SynthId::ModulesArray, 0, false);
-        self.add_atoms(["Object", "defineProperty", "enumerable", "get", "TypeError"]);
+        self.add_atoms(["Object", "defineProperty", "enumerable", "get", "TypeError", "default", "exports"]);
+        if self.is_cjs {
+            self.add_synth(SynthId::CjsModule, 0, true);
+            self.add_synth(SynthId::CjsExports, 0, true);
+        }
+        if self.jsx_runtime_mod.is_some() {
+            self.add_atoms(["jsx", "jsxs", "Fragment", "children"]);
+        }
+        let injected_atoms: Vec<String> = self
+            .injected_globals
+            .values()
+            .map(|(_, prop)| prop.clone())
+            .collect();
+        for name in injected_atoms {
+            self.add_atom(name);
+        }
         let remote_atoms: Vec<String> = self
             .module_imports
             .values()
             .filter_map(|t| match t {
                 ImportTarget::Named { remote_name, .. } => Some(remote_name.clone()),
-                ImportTarget::Namespace { .. } => None,
+                ImportTarget::CjsNamed { prop_name, .. } => Some(prop_name.clone()),
+                ImportTarget::Namespace { .. }
+                | ImportTarget::CjsDefault { .. }
+                | ImportTarget::VirtualCapDefault { .. } => None,
             })
             .collect();
         for name in remote_atoms {
             self.add_atom(name);
         }
-        // Any function referencing an imported binding needs `SynthId::ModulesArray`.
+        // Any function referencing an imported binding, injected global, CJS require, or auto JSX needs `SynthId::ModulesArray`.
         let mut import_users = HashSet::<u16>::new();
+        let mut cjs_mod_users = HashSet::<u16>::new();
+        let mut cjs_exp_users = HashSet::<u16>::new();
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::IdentifierReference(id) => {
-                    if let Some(sym) = self.symbol(id)
-                        && self.module_imports.contains_key(&sym)
-                    {
+                    if let Some(sym) = self.symbol(id) {
+                        if self.module_imports.contains_key(&sym) {
+                            let f = self.owner(node.scope_id());
+                            if f != 0 {
+                                import_users.insert(f);
+                            }
+                        }
+                    } else {
+                        let name = id.name.as_str();
                         let f = self.owner(node.scope_id());
-                        if f != 0 {
+                        if f != 0 && self.injected_globals.contains_key(name) {
                             import_users.insert(f);
                         }
+                        if self.is_cjs && f != 0 {
+                            if name == "module" {
+                                cjs_mod_users.insert(f);
+                            } else if name == "exports" {
+                                cjs_exp_users.insert(f);
+                            }
+                        }
+                    }
+                }
+                AstKind::CallExpression(call)
+                    if self.cjs_requires.contains_key(&call.span.start) =>
+                {
+                    let f = self.owner(node.scope_id());
+                    if f != 0 {
+                        import_users.insert(f);
                     }
                 }
                 AstKind::JSXElement(el) => {
-                    if let Some(sym) = self.jsx_react_symbols.get(&el.span.start)
-                        && self.module_imports.contains_key(sym)
+                    let f = self.owner(node.scope_id());
+                    if f != 0
+                        && (self.jsx_runtime_mod.is_some()
+                            || self
+                                .jsx_react_symbols
+                                .get(&el.span.start)
+                                .is_some_and(|sym| self.module_imports.contains_key(sym)))
                     {
-                        let f = self.owner(node.scope_id());
-                        if f != 0 {
-                            import_users.insert(f);
-                        }
+                        import_users.insert(f);
                     }
                 }
                 AstKind::JSXFragment(frag) => {
-                    if let Some(sym) = self.jsx_react_symbols.get(&frag.span.start)
-                        && self.module_imports.contains_key(sym)
+                    let f = self.owner(node.scope_id());
+                    if f != 0
+                        && (self.jsx_runtime_mod.is_some()
+                            || self
+                                .jsx_react_symbols
+                                .get(&frag.span.start)
+                                .is_some_and(|sym| self.module_imports.contains_key(sym)))
                     {
-                        let f = self.owner(node.scope_id());
-                        if f != 0 {
-                            import_users.insert(f);
-                        }
+                        import_users.insert(f);
                     }
                 }
                 AstKind::ImportExpression(ie)
@@ -1085,6 +1174,16 @@ impl<'a> Analysis<'a> {
         import_users.sort_unstable();
         for f in import_users {
             self.capture_synth(f, SynthId::ModulesArray);
+        }
+        let mut cjs_mod_users: Vec<u16> = cjs_mod_users.into_iter().collect();
+        cjs_mod_users.sort_unstable();
+        for f in cjs_mod_users {
+            self.capture_synth(f, SynthId::CjsModule);
+        }
+        let mut cjs_exp_users: Vec<u16> = cjs_exp_users.into_iter().collect();
+        cjs_exp_users.sort_unstable();
+        for f in cjs_exp_users {
+            self.capture_synth(f, SynthId::CjsExports);
         }
         // Register getter functions for every module export.
         for (idx, exp) in raw_exports.into_iter().enumerate() {
@@ -1114,6 +1213,19 @@ impl<'a> Analysis<'a> {
                 }
                 ModuleExport::Namespace { exported_name, .. } => {
                     self.add_atom(exported_name.clone());
+                    self.synth_upvalues[getter_fn as usize].push(SynthId::ModulesArray);
+                }
+                ModuleExport::CjsDefault { exported_name, .. } => {
+                    self.add_atom(exported_name.clone());
+                    self.synth_upvalues[getter_fn as usize].push(SynthId::ModulesArray);
+                }
+                ModuleExport::CjsNamed {
+                    exported_name,
+                    prop_name,
+                    ..
+                } => {
+                    self.add_atom(exported_name.clone());
+                    self.add_atom(prop_name.clone());
                     self.synth_upvalues[getter_fn as usize].push(SynthId::ModulesArray);
                 }
             }

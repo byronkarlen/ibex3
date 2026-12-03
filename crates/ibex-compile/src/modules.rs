@@ -38,8 +38,10 @@ use crate::{
 pub fn compile_file(path: &Path, options: &CompileOptions) -> Result<Vec<u8>> {
     let allocator = Allocator::default();
     let mut graph = Graph::new(&allocator);
-    let entry = graph.load_graph(path, options.is_typescript)?;
-    if graph.files.len() == 1
+    let entry = graph.load_graph(path, options)?;
+    if !options.return_module_namespace
+        && options.required_profiles == 0
+        && graph.files.len() == 1
         && graph.files[entry].dependencies.is_empty()
         && graph.files[entry].dynamic_imports.is_empty()
     {
@@ -55,7 +57,7 @@ pub fn compile_file(path: &Path, options: &CompileOptions) -> Result<Vec<u8>> {
         )
         .map_err(|e| CompileError::new(format!("{entry_name}: {e}")));
     }
-    graph.compile_bundle(path, entry)
+    graph.compile_bundle(path, entry, options)
 }
 
 struct Graph<'a> {
@@ -121,16 +123,21 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn load_graph(&mut self, entry_path: &Path, typescript: bool) -> Result<usize> {
-        let entry = self.load(entry_path, typescript)?;
+    fn load_graph(&mut self, entry_path: &Path, options: &CompileOptions) -> Result<usize> {
+        let entry = self.load(entry_path, options.is_typescript, options.admit_policy.as_ref())?;
         while let Some((from_id, span_start, resolved)) = self.pending_dynamic.pop() {
-            let target_id = self.load(&resolved, false)?;
+            let target_id = self.load(&resolved, false, options.admit_policy.as_ref())?;
             self.files[from_id].dynamic_imports.insert(span_start, target_id);
         }
         Ok(entry)
     }
 
-    fn load(&mut self, path: &Path, typescript: bool) -> Result<usize> {
+    fn load(
+        &mut self,
+        path: &Path,
+        typescript: bool,
+        admit_policy: Option<&crate::admit::AdmitPolicy>,
+    ) -> Result<usize> {
         let path = path.canonicalize().map_err(|e| io_error(path, e))?;
         if self.visiting.contains(&path) {
             let cycle_start = self
@@ -187,6 +194,14 @@ impl<'a> Graph<'a> {
                     .join("\n"),
             ));
         }
+        if let Some(policy) = admit_policy {
+            let line_index = LineIndex::new(source);
+            let label = path.to_string_lossy();
+            let report = crate::admit::check_program(program, &built.semantic, &line_index, &label, policy);
+            if report.is_rejected() {
+                return Err(report.into_compile_error());
+            }
+        }
         let own_tla = has_top_level_await(&built.semantic);
         let dyn_literals = collect_literal_dynamic_imports(&built.semantic);
 
@@ -221,7 +236,7 @@ impl<'a> Graph<'a> {
                         return Err(io_error(&path, format!("cannot resolve {specifier:?}")));
                     }
                 };
-                let dep_id = self.load(&resolved, false)?;
+                let dep_id = self.load(&resolved, false, admit_policy)?;
                 dependencies.insert(specifier, dep_id);
                 if !static_dep_order.contains(&dep_id) {
                     static_dep_order.push(dep_id);
@@ -255,7 +270,12 @@ impl<'a> Graph<'a> {
         Ok(id)
     }
 
-    fn compile_bundle(self, entry_path: &Path, entry_idx: usize) -> Result<Vec<u8>> {
+    fn compile_bundle(
+        self,
+        entry_path: &Path,
+        entry_idx: usize,
+        options: &CompileOptions,
+    ) -> Result<Vec<u8>> {
         let num_files = self.files.len();
         // 1. Validate static export/import graph (Lane C ResolveExport).
         let meta: Vec<ModuleMeta> = self
@@ -419,6 +439,8 @@ impl<'a> Graph<'a> {
             entry_idx,
             args_prep_fn_id,
             helpers,
+            false,
+            options.return_module_namespace,
         )?;
         let boot_id = module.add_function(bootstrap);
         debug_assert_eq!(boot_id, 0);
@@ -474,6 +496,9 @@ impl<'a> Graph<'a> {
             }
         }
 
+        if options.required_profiles != 0 {
+            module.require_profile(options.required_profiles);
+        }
         module.set_entry(0);
         let bytes = module.finish();
         let view = verify_module_header(&bytes).map_err(|e| CompileError::new(e.to_string()))?;
@@ -482,6 +507,14 @@ impl<'a> Graph<'a> {
         }
         Ok(bytes)
     }
+}
+
+pub(crate) fn build_shared_args_prepare_pub(
+    module: &mut ModuleBuilder,
+    pools: &mut Pools,
+    line_index: &LineIndex<'_>,
+) -> Result<FuncBuild> {
+    build_shared_args_prepare(module, pools, line_index)
 }
 
 fn build_shared_args_prepare(
@@ -863,10 +896,24 @@ fn build_module_plan(
                                 dep_mod: *dep_mod,
                                 remote_name: remote_name.clone(),
                             }),
-                            ImportTarget::Namespace { dep_mod } => {
+                            ImportTarget::Namespace { dep_mod }
+                            | ImportTarget::VirtualCapDefault { dep_mod } => {
                                 exports.push(ModuleExport::Namespace {
                                     exported_name,
                                     dep_mod: *dep_mod,
+                                })
+                            }
+                            ImportTarget::CjsDefault { dep_mod } => {
+                                exports.push(ModuleExport::CjsDefault {
+                                    exported_name,
+                                    dep_mod: *dep_mod,
+                                })
+                            }
+                            ImportTarget::CjsNamed { dep_mod, prop_name } => {
+                                exports.push(ModuleExport::CjsNamed {
+                                    exported_name,
+                                    dep_mod: *dep_mod,
+                                    prop_name: prop_name.clone(),
                                 })
                             }
                         }
@@ -966,6 +1013,7 @@ fn build_module_plan(
         dynamic_imports: file.dynamic_imports.clone(),
         is_async: is_async_table[id],
         shared_args_state,
+        ..ModulePlan::default()
     })
 }
 

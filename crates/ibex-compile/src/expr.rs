@@ -255,7 +255,11 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit_private_in(dst, obj, class_id, priv_idx)?;
             }
             Expression::CallExpression(e) => {
-                self.call(&e.callee, &e.arguments, dst, false, e.optional)?
+                if let Some(&(dep_mod, dep_kind)) = self.analysis.cjs_requires.get(&e.span.start) {
+                    self.emit_cjs_require(dst, dep_mod, dep_kind)?;
+                } else {
+                    self.call(&e.callee, &e.arguments, dst, false, e.optional)?;
+                }
             }
             Expression::NewExpression(e) => self.call(&e.callee, &e.arguments, dst, true, false)?,
             Expression::FunctionExpression(f) => {

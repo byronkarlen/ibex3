@@ -46,7 +46,6 @@ impl<'a> Analysis<'a> {
     pub(crate) fn analyze_classes(&mut self, nodes: &oxc_semantic::AstNodes<'a>) -> Result<()> {
         let mut has_any_class = false;
         let mut has_non_simple = false;
-        let mut has_any_priv = false;
         let mut has_any_heritage = false;
 
         for node in nodes.iter() {
@@ -144,9 +143,7 @@ impl<'a> Analysis<'a> {
                     _ => {}
                 }
             }
-            if has_instance_privates || has_static_privates {
-                has_any_priv = true;
-            }
+            // Private members use internal CallBuiltin(400..=404); no global WeakMap/Object/TypeError atoms needed.
 
             // 2. Determine whether class qualifies for compact Phase 1 fast path.
             let has_param_props = c.body.body.iter().any(|e| match e {
@@ -468,17 +465,12 @@ impl<'a> Analysis<'a> {
         }
         if has_non_simple {
             self.add_atoms([
-                "Object",
-                "defineProperty",
                 "value",
                 "get",
                 "set",
                 "enumerable",
                 "configurable",
                 "writable",
-                "Reflect",
-                "ownKeys",
-                "TypeError",
             ]);
         }
         if has_any_heritage || nodes.iter().any(|n| matches!(n.kind(), AstKind::Super(_))) {
@@ -486,17 +478,12 @@ impl<'a> Analysis<'a> {
                 "Object",
                 "Function",
                 "prototype",
-                "setPrototypeOf",
                 "Reflect",
                 "get",
                 "set",
                 "apply",
                 "ReferenceError",
-                "TypeError",
             ]);
-        }
-        if has_any_priv {
-            self.add_atoms(["WeakMap", "Object", "create", "has", "get", "set", "TypeError"]);
         }
         Ok(())
     }
@@ -598,6 +585,8 @@ impl<'a> Analysis<'a> {
                                 sym_captures.push((field_fn, class_owner, sym));
                             }
                         }
+                    } else if self.injected_globals.contains_key(id.name.as_str()) {
+                        modules_arr_fns.insert(field_fn);
                     }
                 }
                 AstKind::CallExpression(_) | AstKind::NewExpression(_) if self.uses_arguments => {

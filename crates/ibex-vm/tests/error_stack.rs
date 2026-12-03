@@ -15,6 +15,7 @@ fn compile_named(filename: &str, src: &str) -> Vec<u8> {
         &CompileOptions {
             is_typescript: false,
             filename: filename.to_owned(),
+            ..Default::default()
         },
     )
     .expect("JS compilation failed")
@@ -346,6 +347,7 @@ fn compile_ts_named(filename: &str, src: &str) -> Vec<u8> {
         &CompileOptions {
             is_typescript: true,
             filename: filename.to_owned(),
+            ..Default::default()
         },
     )
     .expect("TS compilation failed")

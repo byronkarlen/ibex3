@@ -1371,6 +1371,17 @@ pub fn call_builtin(
         BuiltinId::ReflectApply => crate::collections::builtin_reflect(vm, 4, args),
         BuiltinId::ReflectGetProto => crate::collections::builtin_reflect(vm, 5, args),
         BuiltinId::ReflectOwnKeys => crate::collections::builtin_reflect(vm, 6, args),
+        BuiltinId::PrivateBrandNew => crate::modules_rt::builtin_private_brand_new(vm),
+        BuiltinId::PrivateBrandInit => crate::modules_rt::builtin_private_brand_init(vm, args),
+        BuiltinId::PrivateBrandGet => crate::modules_rt::builtin_private_brand_get(vm, args),
+        BuiltinId::PrivateBrandHas => crate::modules_rt::builtin_private_brand_has(vm, args),
+        BuiltinId::InternalThrowTypeError => {
+            crate::modules_rt::builtin_internal_throw_type_error(vm, args)
+        }
+        BuiltinId::HostCapResolve => crate::modules_rt::builtin_host_cap_resolve(vm, args),
+        BuiltinId::InternalBytesFromHex => {
+            crate::modules_rt::builtin_internal_bytes_from_hex(vm, args)
+        }
         other => crate::builtins_extra::call_builtin_extra(vm, other, this_val, args),
     }
 }

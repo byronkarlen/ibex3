@@ -589,6 +589,7 @@ mod tests {
                 &CompileOptions {
                     filename: format!("{id}.js"),
                     is_typescript: false,
+                    ..Default::default()
                 },
             )
             .unwrap_or_else(|e| panic!("{id}: {e}"));

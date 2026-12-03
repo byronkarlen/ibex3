@@ -10,6 +10,7 @@ use crate::format::{
     IBC_FLAG_HAS_DEBUG, IBC_MAGIC, IBC_VERSION, IbcHeader, LEGACY_FUNC_DEBUG_ENTRY_SIZE,
     LINE_ENTRY_SIZE, ModuleView, rd_u16, rd_u32,
 };
+use crate::manifest::{IBC_FLAG_CAP_MANIFEST, verify_cap_manifest};
 use crate::opcode::Opcode;
 use crate::spec::OperandKind;
 use std::collections::{HashMap, VecDeque};
@@ -21,7 +22,7 @@ pub struct VerifyError {
 }
 
 impl VerifyError {
-    fn new(kind: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: &'static str, detail: impl Into<String>) -> Self {
         Self {
             kind,
             detail: detail.into(),
@@ -87,20 +88,23 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
 
     let has_debug = (header.flags & IBC_FLAG_HAS_DEBUG) != 0;
     let has_func_file = (header.flags & IBC_FLAG_DEBUG_FUNC_FILE) != 0;
+    let has_cap_manifest = (header.flags & IBC_FLAG_CAP_MANIFEST) != 0;
     if has_func_file && !has_debug {
         return Err(VerifyError::new(
             "debug.flags",
             "IBC_FLAG_DEBUG_FUNC_FILE requires IBC_FLAG_HAS_DEBUG",
         ));
     }
+    let funcs_end = (header.funcs_off as usize)
+        .checked_add(
+            (header.num_functions as usize)
+                .checked_mul(FUNC_META_SIZE)
+                .ok_or_else(|| VerifyError::new("debug.overflow", "debug offset overflow"))?,
+        )
+        .ok_or_else(|| VerifyError::new("debug.overflow", "debug offset overflow"))?;
+    let mut section_end = funcs_end;
     if has_debug {
-        let debug_off = (header.funcs_off as usize)
-            .checked_add(
-                (header.num_functions as usize)
-                    .checked_mul(FUNC_META_SIZE)
-                    .ok_or_else(|| VerifyError::new("debug.overflow", "debug offset overflow"))?,
-            )
-            .ok_or_else(|| VerifyError::new("debug.overflow", "debug offset overflow"))?;
+        let debug_off = funcs_end;
         let debug_hdr = bytes.get(debug_off..debug_off.saturating_add(8)).ok_or_else(|| {
             VerifyError::new("debug.truncated", "debug header exceeds file length")
         })?;
@@ -148,6 +152,10 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
                 }
             }
         }
+        section_end = debug_end;
+    }
+    if has_cap_manifest {
+        verify_cap_manifest(bytes, section_end)?;
     }
 
     Ok(ModuleView { bytes, header })

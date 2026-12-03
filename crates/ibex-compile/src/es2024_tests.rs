@@ -250,6 +250,7 @@ fn export_stripping_and_typescript_extensions() {
     let options = CompileOptions {
         is_typescript: true,
         filename: "input.ts".into(),
+        ..Default::default()
     };
     check_options(
         "export interface Box<T>{value:T};export enum E{A=2,B};export const get=<T>(x:Box<T>):T=>x.value;export default function benchMain():number{return (get<number>({value:E.B}) as number)+(<number>2);}",
@@ -598,10 +599,12 @@ fn typescript_enums_namespaces_and_jsx_regressions() {
     let ts_opts = CompileOptions {
         is_typescript: true,
         filename: "test.ts".into(),
+        ..Default::default()
     };
     let tsx_opts = CompileOptions {
         is_typescript: true,
         filename: "test.tsx".into(),
+        ..Default::default()
     };
 
     // M5: TS enums — sibling references (`AB = A | B`), auto-increment after constant expr,

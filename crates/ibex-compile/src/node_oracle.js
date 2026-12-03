@@ -93,6 +93,24 @@ function executeIbc(blob, widths) {
           case 0x55:r[a].value=r[b];break;
           case 0x56:r[a]=Reflect.apply(r[b],r[b+1],r.slice(b+2,b+2+c));break;
           case 0x57:r[a]=Reflect.construct(r[b],r.slice(b+2,b+2+c));break;
+          case 0x58:{
+            const bid=u16(p+2),base=blob[p+4],argc=blob[p+5],ba=r.slice(base,base+argc);
+            switch(bid){
+              case 14:r[a]=Object.assign(...ba);break;
+              case 15:r[a]=Object.create(ba[0]??null);break;
+              case 256:r[a]=Reflect.ownKeys(ba[0]);break;
+              case 261:r[a]=Object.setPrototypeOf(ba[0],ba[1]);break;
+              case 262:r[a]=Object.defineProperty(ba[0],ba[1],ba[2]);break;
+              case 400:r[a]=new WeakMap();break;
+              case 401:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function'))throw new TypeError('Cannot initialize private fields on a non-object');if(bm.has(t))throw new TypeError('Cannot initialize private fields twice on the same object');const rec=Object.create(null);bm.set(t,rec);r[a]=rec;break;}
+              case 402:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function')||!bm.has(t))throw new TypeError('Cannot read private member from an object whose class did not declare it');r[a]=bm.get(t);break;}
+              case 403:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function'))throw new TypeError("Right-hand side of 'in' is not an object");r[a]=bm.has(t);break;}
+              case 404:throw new TypeError(String(ba[0]??'TypeError'));
+              case 406:r[a]=new Uint8Array(Buffer.from(String(ba[0]??''),'hex'));break;
+              default:throw Error('unsupported builtin '+bid);
+            }
+            break;
+          }
           case 0x59:r[a]=closure(u16(p+2),[r[blob[p+4]]]);break;
           case 0x5a:r[a]=Reflect.apply(r[b],undefined,[]);break;
           case 0x5b:r[a]=Reflect.apply(r[b],undefined,[r[c]]);break;

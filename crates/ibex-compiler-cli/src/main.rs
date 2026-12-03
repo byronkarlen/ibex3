@@ -123,6 +123,7 @@ fn run(args: Arguments) -> Result<(), String> {
     let options = CompileOptions {
         is_typescript: args.typescript,
         filename: args.input.to_string_lossy().into_owned(),
+        ..Default::default()
     };
     let bytes = compile_file(&args.input, &options).map_err(|e| e.to_string())?;
     let module = ibex_bc::verify_module_header(&bytes).map_err(|e| e.to_string())?;

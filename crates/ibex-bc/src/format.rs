@@ -2,6 +2,10 @@
 //!
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — zero-copy mmap-able .ibc format
 
+use crate::manifest::{
+    CapManifest, IBC_FLAG_CAP_MANIFEST, cap_manifest_offset, decode_cap_manifest,
+    encode_cap_manifest,
+};
 use crate::opcode::Opcode;
 
 pub const IBC_MAGIC: [u8; 4] = *b"IBC0";
@@ -150,6 +154,7 @@ pub struct ModuleBuilder {
     source_file: Option<u32>,
     func_lines: Vec<Vec<LineEntry>>,
     func_source_files: Vec<Option<u32>>,
+    cap_manifest: Option<CapManifest>,
 }
 
 pub struct FuncBuild {
@@ -248,6 +253,25 @@ impl ModuleBuilder {
             self.func_source_files.resize(idx + 1, None);
         }
         self.func_source_files[idx] = Some(str_id);
+    }
+
+    /// Attach a compact `.ibc` `requires` & capability manifest section.
+    pub fn set_cap_manifest(&mut self, manifest: CapManifest) {
+        self.cap_manifest = Some(manifest);
+    }
+
+    /// Add a native profile bitflag to the `.ibc` `requires` section.
+    pub fn require_profile(&mut self, profile_bit: u32) {
+        self.cap_manifest
+            .get_or_insert_with(CapManifest::default)
+            .require_profile(profile_bit);
+    }
+
+    /// Add a `(package_id, cap_spec)` entry to the `.ibc` capability manifest section.
+    pub fn add_capability(&mut self, package_id: impl Into<String>, cap_spec: impl Into<String>) {
+        self.cap_manifest
+            .get_or_insert_with(CapManifest::default)
+            .add_capability(package_id, cap_spec);
     }
 
     pub fn finish(&self) -> Vec<u8> {
@@ -364,11 +388,18 @@ impl ModuleBuilder {
         let has_debug = self.source_file.is_some()
             || self.func_lines.iter().any(|lines| !lines.is_empty())
             || self.func_source_files.iter().any(Option::is_some);
-        let hdr_flags: u16 = if has_debug {
+        let has_cap_manifest = self
+            .cap_manifest
+            .as_ref()
+            .is_some_and(|m| !m.is_empty());
+        let mut hdr_flags: u16 = if has_debug {
             IBC_FLAG_HAS_DEBUG | IBC_FLAG_DEBUG_FUNC_FILE
         } else {
             0
         };
+        if has_cap_manifest {
+            hdr_flags |= IBC_FLAG_CAP_MANIFEST;
+        }
         if has_debug {
             let total_entries: u32 = self
                 .funcs
@@ -405,6 +436,11 @@ impl ModuleBuilder {
                     }
                 }
             }
+        }
+
+        // 9. Optional trailing capability & required-profile manifest section.
+        if has_cap_manifest && let Some(ref manifest) = self.cap_manifest {
+            encode_cap_manifest(manifest, &mut out);
         }
 
         // Write header at 0
@@ -814,6 +850,12 @@ impl<'a> ModuleView<'a> {
         }
         let best = (lo - 1) * LINE_ENTRY_SIZE;
         Some((rd_u32(table, best + 4), rd_u32(table, best + 8)))
+    }
+
+    /// Decode the optional trailing `.ibc` `requires` & capability manifest section, if present.
+    pub fn cap_manifest(&self) -> Option<CapManifest> {
+        let off = cap_manifest_offset(self)?;
+        decode_cap_manifest(self.bytes, off)
     }
 }
 

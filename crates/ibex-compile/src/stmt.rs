@@ -70,6 +70,9 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.emit(Opcode::LoadUndef, &[value]);
                     value
                 };
+                if self.id == 0 && self.analysis.is_cjs {
+                    self.emit_cjs_export_bridge()?;
+                }
                 self.abrupt(Abrupt::Return, Some(value))?;
             }
             Statement::ThrowStatement(t) => {

@@ -15,6 +15,7 @@ fn run_js(src: &str, gc_stress: bool, step_fuel: Option<u64>) -> String {
         &CompileOptions {
             filename: "perf_b1_test.js".into(),
             is_typescript: false,
+            ..Default::default()
         },
     )
     .expect("compile_source");
@@ -361,6 +362,7 @@ globalThis.__write = () => { globalThis.__view[0] = 123; return String(globalThi
         &CompileOptions {
             filename: "detach_test.js".into(),
             is_typescript: false,
+            ..Default::default()
         },
     )
     .expect("compile");
