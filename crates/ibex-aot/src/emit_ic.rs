@@ -3,12 +3,12 @@
 //! Shape CSE and cold slow-path outlining.
 //!
 //! Soundness invariant for Same-Object `GetById` Shape CSE:
-//! - Cached `(obj_off, shape_id, inline_cap)` slots are tracked only within a straight-line
-//!   basic block (statically cleared at every label, call, construct, property/element/cell
-//!   store or delete, jump/return/throw, and whenever the object register is written).
+//! - Cached `(obj_off, obj_hdr)` slots are tracked only within a straight-line basic block
+//!   (statically cleared at every label, call, construct, property/element/cell store or
+//!   delete, jump/return/throw, and whenever the object register is written).
 //! - A CSE slot is populated ONLY on a fast PIC hit (never on slow path).
 //! - Every cold slow path (`EmitCtx::check_slow`) reachable while a CSE slot is live resets
-//!   `_cse_sh_{slot} = 0u`, so any getter, `valueOf`/`toString`, Proxy trap, or moving GC
+//!   `_cse_hdr_{slot} = 0u`, so any getter, `valueOf`/`toString`, Proxy trap, or moving GC
 //!   immediately invalidates the cache before the next consumer reads the object.
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — sound AOT IC codegen & CSE
@@ -24,11 +24,11 @@ const MAX_CSE_SLOTS: usize = 16;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CseRole {
     /// First `GetById` on `obj` in a straight-line trace that is reused by at least one
-    /// later `GetById` on the same `obj`. Resets `_cse_sh_{slot} = 0u` before probing and
-    /// populates `_cse_off_{slot}`, `_cse_sh_{slot}`, `_cse_ic_{slot}` on fast hit.
+    /// later `GetById` on the same `obj`. Resets `_cse_hdr_{slot} = 0u` before probing and
+    /// populates `_cse_off_{slot}` and `_cse_hdr_{slot}` on fast hit.
     Producer(u8),
     /// Subsequent `GetById` on the same `obj` in the same straight-line trace. Skips
-    /// `PTAG_OBJECT` / `CELL_OBJECT` / header loads when `_cse_sh_{slot} != 0u`.
+    /// `PTAG_OBJECT` / `CELL_OBJECT` / header loads when `_cse_hdr_{slot} != 0u`.
     Consumer(u8),
 }
 
@@ -36,7 +36,7 @@ pub(crate) struct GetByIdCsePlan {
     pub num_slots: usize,
     pub roles: Vec<Option<CseRole>>,
     /// Bitmask of CSE slots `(0..num_slots)` that are live across instruction `inst_idx`
-    /// and therefore must be invalidated (`_cse_sh_{s} = 0u`) if `inst_idx` takes a slow path.
+    /// and therefore must be invalidated (`_cse_hdr_{s} = 0u`) if `inst_idx` takes a slow path.
     pub active_slots_at: Vec<u16>,
 }
 

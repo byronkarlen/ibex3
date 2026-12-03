@@ -82,7 +82,7 @@ The product bar in [rules/RULES.md](../rules/RULES.md) is **≤ 1.0× Hermes** o
 - **Large payloads (> 16 KiB):** All >16 KiB variable payloads (`ArrayBuffer` backing stores, large strings, large `Array`/`Map`/`Set`/dictionary buffers) are represented by a small **in-cage GC header cell** holding a 64-bit pointer to an external Rust allocation, tracked on a GC-swept external-payload list (never copied, never fragmenting the cage, serialized by content in snapshots).
 - Fixed cage regions:
   - `[0, TEMPLATE_END)`: small per-realm intrinsic template block (~16–32 KiB copied from a static template at realm creation in ~2–5 µs, trivially supporting per-realm identity, optional host shim window, and Test262 mutable mode).
-  - `[TEMPLATE_END, NURSERY_END)`: contiguous bump-pointer **young generation (nursery)** (e.g., 512 KiB–2 MiB).
+  - `[TEMPLATE_END, NURSERY_END)`: contiguous bump-pointer **young generation (nursery)** (e.g., 512 KiB–4 MiB, demand-paged).
   - `[NURSERY_END, cap)`: **old generation** (two-semi-space compacting copy collector for small ≤ 16 KiB cells; see `crates/ibex-heap/src/gc.rs`).
 
 **Stop-the-world generational GC & unified memory accounting:**

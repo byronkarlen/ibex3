@@ -1,11 +1,13 @@
 //! Speculative zero-frame-overhead fast-leaf AOT call inlining.
 //!
 //! Generates `static __attribute__((always_inline)) inline int {prefix}_fast_leaf_{fn_id}(...)`
-//! for small, loop-free, exception-free, side-effect-free leaf functions (including arithmetic,
-//! bitwise ops, upvalue/cell reads, forward branches, comparisons, and read-only `GetById` PIC
-//! hits). Any non-fast operand or PIC miss immediately returns `0` with ZERO observable side
-//! effects (and without touching `budget` or `vm`), allowing the caller to fall through
-//! seamlessly to the exact standard `CallFrame` path.
+//! for small, loop-free, exception-free leaf functions (including arithmetic, bitwise ops,
+//! upvalue/cell reads, forward branches, comparisons, read-only `GetById` PIC hits, and
+//! bump-allocated nursery objects/closures initialized solely via `PutOwnBySlot` on fresh
+//! allocations). On any non-fast operand, PIC miss, or nursery/GC-stress fallback, `FL_BAIL()`
+//! rolls back `vm->nursery_ptr` to its entry watermark and returns `0` with ZERO observable
+//! side effects (never mutating pre-existing heap cells, `budget`, or `vm` state), allowing
+//! the caller to fall through seamlessly to the exact standard `CallFrame` path.
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — sound speculative AOT leaf inlining
 
@@ -123,14 +125,20 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
         }
         match inst.op {
             DecodedOp::NewObjectWithBuffer { dst, .. } => {
+                if dst >= 16 {
+                    return false;
+                }
                 fresh_mask |= 1u16 << dst;
             }
             DecodedOp::PutOwnBySlot { obj, .. } => {
-                if (fresh_mask & (1u16 << obj)) == 0 {
+                if obj >= 16 || (fresh_mask & (1u16 << obj)) == 0 {
                     return false;
                 }
             }
             DecodedOp::Mov { dst, src } => {
+                if dst >= 16 || src >= 16 {
+                    return false;
+                }
                 if (fresh_mask & (1u16 << src)) != 0 {
                     fresh_mask |= 1u16 << dst;
                 } else {
@@ -143,6 +151,9 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
             _ => {
                 let (_, defs) = op_use_def(inst.op, fa.meta.num_regs);
                 for r in defs.iter() {
+                    if r >= 16 {
+                        return false;
+                    }
                     fresh_mask &= !(1u16 << r);
                 }
             }
@@ -453,7 +464,7 @@ pub fn emit_fast_leaf_helper(
 
             DecodedOp::NewObjectWithBuffer { dst, tid } => {
                 let _ = writeln!(out, "    {{ ObjTmplEntry *_te = &vm->obj_tmpls[{tid}u];");
-                let _ = writeln!(out, "      if (__builtin_expect(vm->gc_stress || !_te->ready || vm->nursery_ptr + _te->alloc_bytes > vm->nursery_end, 0)) FL_BAIL();");
+                let _ = writeln!(out, "      if (__builtin_expect(vm->gc_stress || !_te->ready || (uint64_t)vm->nursery_ptr + (uint64_t)_te->alloc_bytes > (uint64_t)vm->nursery_end, 0)) FL_BAIL();");
                 let _ = writeln!(out, "      uint32_t _off = vm->nursery_ptr; vm->nursery_ptr = _off + _te->alloc_bytes;");
                 let _ = writeln!(out, "      uint8_t *_p = cage + _off; uint16_t _ic = _te->inline_cap;");
                 let _ = writeln!(out, "      uint32_t _m = CELL_OBJECT | ((uint32_t)_ic << 16), _z = 0u, _pr = vm->object_proto;");

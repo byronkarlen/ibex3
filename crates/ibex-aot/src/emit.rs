@@ -65,27 +65,28 @@ pub(crate) struct EmitCtx<'a> {
 
 impl EmitCtx<'_> {
     /// Emit a liveness-filtered spill of `regs` to `fp->regs`, clear dead slots for precise GC,
-    /// and publish `vm->fp` / `vm->cur_ip`.
+    /// and publish `vm->fp` / `vm->cur_ip` / `vm->fuel_budget_left` (so any re-entrant JS call
+    /// inside a slow path — getters, setters, `valueOf`, Proxy traps — settles exact fuel).
     pub(crate) fn spill(&self, out: &mut String, regs: RegSet, pc: usize) {
         let nregs = self.fa.meta.num_regs as usize;
         if self.frame_backed {
             let keep = regs.union(self.fa.live_in_at_pc(pc));
             if RegSet::all_below(nregs).difference(keep).is_empty() {
-                let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
+                let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET();");
             } else {
                 out.push_str("{ ");
                 emit_clear_dead(out, "fp->regs", nregs, keep, self.prefix);
-                let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; }}");
+                let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET(); }}");
             }
         } else if nregs == 0 {
-            let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
+            let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET();");
         } else {
             out.push_str("{ uint64_t *_sr = fp->regs; ");
             for r in regs.iter() {
                 let _ = write!(out, "_sr[{r}] = r{r}; ");
             }
             emit_clear_dead(out, "_sr", nregs, regs, self.prefix);
-            let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; }}");
+            let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET(); }}");
         }
     }
 
@@ -105,7 +106,7 @@ impl EmitCtx<'_> {
     /// and invalidate any live Same-Object `GetById` CSE slots (cold slow paths may invoke getters
     /// or moving GC).
     pub(crate) fn check_slow(&self, out: &mut String, inst_idx: usize, pc: usize, regs: RegSet) {
-        let _ = write!(out, "{{ if (__builtin_expect(vm->status != DISPATCH_OK, 0)) {{ if (vm->status == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return vm->status; }} ");
+        let _ = write!(out, "{{ RELOAD_BUDGET(); if (__builtin_expect(vm->status != DISPATCH_OK, 0)) {{ if (vm->status == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return vm->status; }} ");
         self.reload(out, regs);
         let mask = self.cse.active_slots_at[inst_idx];
         if mask != 0 {
@@ -228,11 +229,13 @@ pub fn emit_function(
         let _ = writeln!(out, "    uint32_t throw_pc = 0u;");
     }
 
-    // Function-local SAVE_BUDGET / AOT_THROW_AT macros (spills/reloads are emitted liveness-filtered).
+    // Function-local SAVE_BUDGET / RELOAD_BUDGET / AOT_THROW_AT macros (spills/reloads are liveness-filtered).
     if fa.needs_budget {
         let _ = writeln!(out, "#define SAVE_BUDGET() do {{ vm->fuel_budget_left = budget; }} while (0)");
+        let _ = writeln!(out, "#define RELOAD_BUDGET() do {{ budget = vm->fuel_budget_left; }} while (0)");
     } else {
         let _ = writeln!(out, "#define SAVE_BUDGET() do {{}} while (0)");
+        let _ = writeln!(out, "#define RELOAD_BUDGET() do {{}} while (0)");
     }
     if has_handlers {
         let _ = writeln!(out, "#define AOT_THROW_AT(pc_u32) do {{ throw_pc = (pc_u32); goto L_aot_throw; }} while (0)");
@@ -308,6 +311,7 @@ pub fn emit_function(
     }
 
     let _ = writeln!(out, "#undef SAVE_BUDGET");
+    let _ = writeln!(out, "#undef RELOAD_BUDGET");
     let _ = writeln!(out, "#undef AOT_THROW_AT");
     if use_ool_helpers {
         let _ = writeln!(out, "#undef unpack_sv");
@@ -912,13 +916,14 @@ fn emit_call(
     let _ = writeln!(out, "      if (__builtin_expect((_cv & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
     let _ = writeln!(out, "          uint8_t *_cl = cage + (uint32_t)_cv; uint64_t _cw0; memcpy(&_cw0, _cl, 8);");
     let _ = writeln!(out, "          if (__builtin_expect(((uint32_t)_cw0 & 0xffu) == CELL_CLOSURE, 1)) {{");
+    let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
+    let _ = writeln!(out, "              if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
     if !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES && argc <= 3 {
         let a0 = if argc >= 1 { format!("r{}", base + 2) } else { "ETAG_UNDEFINED".to_owned() };
         let a1 = if argc >= 2 { format!("r{}", base + 3) } else { "ETAG_UNDEFINED".to_owned() };
         let a2 = if argc >= 3 { format!("r{}", base + 4) } else { "ETAG_UNDEFINED".to_owned() };
-        let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
-        let _ = writeln!(out, "              if (__builtin_expect((budget > 1u) & (_cl_mod == vm->cur_module_id), 1)) {{");
+        let _ = writeln!(out, "              if (__builtin_expect((budget > 1u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH) & (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 16u), 1)) {{");
         let _ = writeln!(out, "                  uint64_t _fl_ret = ETAG_UNDEFINED;");
         let _ = writeln!(out, "                  switch (_cfid) {{");
         for &lid in fast_leaves {
@@ -991,6 +996,7 @@ fn emit_call(
     if !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES && argc <= 3 {
         let _ = writeln!(out, "              }}");
     }
+    let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "          }}");
     let _ = writeln!(out, "      }}");
     let _ = writeln!(out, "      if (__builtin_expect(!_called, 0)) {{");
@@ -1026,13 +1032,14 @@ fn emit_direct_call(
     let _ = writeln!(out, "      if (__builtin_expect((_cv & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
     let _ = writeln!(out, "          uint8_t *_cl = cage + (uint32_t)_cv; uint64_t _cw0; memcpy(&_cw0, _cl, 8);");
     let _ = writeln!(out, "          if (__builtin_expect(((uint32_t)_cw0 & 0xffu) == CELL_CLOSURE, 1)) {{");
+    let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
+    let _ = writeln!(out, "              if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
     if !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES {
         let a0 = args.first().map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
         let a1 = args.get(1).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
         let a2 = args.get(2).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
-        let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
-        let _ = writeln!(out, "              if (__builtin_expect((budget > 1u) & (_cl_mod == vm->cur_module_id), 1)) {{");
+        let _ = writeln!(out, "              if (__builtin_expect((budget > 1u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH) & (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 16u), 1)) {{");
         let _ = writeln!(out, "                  uint64_t _fl_ret = ETAG_UNDEFINED;");
         let _ = writeln!(out, "                  switch (_cfid) {{");
         for &lid in fast_leaves {
@@ -1096,6 +1103,7 @@ fn emit_direct_call(
     if !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES {
         let _ = writeln!(out, "              }}");
     }
+    let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "          }}");
     let _ = writeln!(out, "      }}");
     let _ = writeln!(out, "      if (__builtin_expect(!_called, 0)) {{");

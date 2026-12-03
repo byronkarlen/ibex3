@@ -1369,7 +1369,7 @@ fn aot_get_by_id_cse_and_cold_pic_soundness() {
         "expected outlined cold PutById polymorphic PIC helper in emitted C"
     );
 
-    let (interp_out, _) = run_interpreted(&ibc);
+    let (interp_out, interp_fuel) = run_interpreted(&ibc);
 
     let bin = dir.path().join("cse_pic_bin");
     ibex_aot::compile_aot_binary(
@@ -1392,6 +1392,7 @@ fn aot_get_by_id_cse_and_cold_pic_soundness() {
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
         let aot_fuel = parse_fuel_from_stderr(&String::from_utf8_lossy(&out.stderr)).0;
+        assert_eq!(aot_fuel, interp_fuel, "AOT vs interpreter fuel mismatch ({args:?})");
         if let Some(pf) = prev_fuel {
             assert_eq!(aot_fuel, pf, "AOT normal vs --step-fuel 1 fuel mismatch");
         }
@@ -1416,4 +1417,55 @@ fn aot_get_by_id_cse_and_cold_pic_soundness() {
         .unwrap();
     assert!(out_ub.status.success(), "{}", String::from_utf8_lossy(&out_ub.stderr));
     assert_eq!(String::from_utf8_lossy(&out_ub.stdout).trim(), interp_out);
+}
+
+#[test]
+fn aot_fast_leaf_post_alloc_rollback_and_depth_limit() {
+    let dir = TempDir::new("rollback_depth");
+    let rt = ensure_aot_rt_lib();
+    // Exercises non-stress post-allocation FL_BAIL() (single + nested alloc rollback on getter,
+    // 5th shape PIC miss, non-object) AND stack-overflow parity at depth 256 calling a fast leaf.
+    let src = r#"
+function mk(o) { return { a: 1, b: o.x }; }
+function mk2(o) { return { inner: { k: 7 }, b: o.x }; }
+function leaf(n) { return n + 1; }
+function rec(d) { return d === 0 ? leaf(41) : rec(d - 1); }
+
+const s1 = { x: 10 }, s2 = { a: 1, x: 20 }, s3 = { b: 1, x: 30 }, s4 = { c: 1, x: 40 }, s5 = { d: 1, x: 50 };
+let getterCalls = 0;
+const gObj = { get x() { getterCalls++; return 99; } };
+const vals = [s1, s2, s3, s4, s5, gObj, 42];
+let acc = 0;
+for (let i = 0; i < 40; i++) {
+  const o = vals[i % vals.length];
+  const r1 = mk(o);
+  const r2 = mk2(o);
+  acc += (r1.b || 0) + r2.inner.k + (r2.b || 0);
+}
+let depthHit = "ok";
+try { rec(256); } catch (e) { depthHit = e.name; }
+console.log(acc + "," + getterCalls + "," + depthHit);
+"#;
+    let ibc = compile_js(src);
+    let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c_src.contains("_fast_leaf_"), "expected fast-leaf helpers in emitted C");
+    let (interp_out, _) = run_interpreted(&ibc);
+    let bin = dir.path().join("rollback_depth_bin");
+    ibex_aot::compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let out = Command::new(&bin).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let actual = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert!(actual.ends_with(",RangeError"), "expected RangeError at AOT depth 256, got {actual}");
+    let expected_prefix = interp_out.rsplit_once(',').unwrap().0;
+    let actual_prefix = actual.rsplit_once(',').unwrap().0;
+    assert_eq!(actual_prefix, expected_prefix);
 }

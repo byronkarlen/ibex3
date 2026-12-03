@@ -141,6 +141,7 @@
         PREP_SLOW();
         int32_t err = ibex_slow_put_by_id(vm, ov, vv, rd_u16(ip + 3), &ics[ip[5]]);
         cage = vm->cage_base;
+        budget = vm->fuel_budget_left;
         if (__builtin_expect(err != 0, 0)) {
             if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
             return vm->status;
@@ -324,6 +325,7 @@
         PREP_SLOW();
         int32_t err = ibex_slow_put_by_val(vm, ov, kv, vv);
         cage = vm->cage_base;
+        budget = vm->fuel_budget_left;
         if (__builtin_expect(err != 0, 0)) {
             if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
             return vm->status;
@@ -428,6 +430,7 @@
         PREP_SLOW();
         int32_t err = ibex_slow_array_push(vm, av, vv);
         cage = vm->cage_base;
+        budget = vm->fuel_budget_left;
         if (err != 0) return vm->status;
         NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
     }
@@ -474,6 +477,7 @@
         PREP_SLOW();
         int32_t err = ibex_slow_put_own_slot(vm, ov, slot, vv);
         cage = vm->cage_base;
+        budget = vm->fuel_budget_left;
         if (err != 0) return vm->status;
         NEXT_AT(ip + OP_LEN_PUT_OWN_BY_SLOT);
     }

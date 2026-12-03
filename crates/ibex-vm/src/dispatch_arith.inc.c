@@ -113,6 +113,7 @@
         pic->entries[0].shape_id = 0;
         int32_t err = ibex_slow_put_by_id(vm, PTAG_OBJECT | (uint64_t)g_off, vv, rd_u16(ip + 2), pic);
         cage = vm->cage_base;
+        budget = vm->fuel_budget_left;
         if (__builtin_expect(err != 0, 0)) {
             if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
             return vm->status;

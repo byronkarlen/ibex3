@@ -23,7 +23,7 @@
 #  define NEXT_AT(next_ip) do { ip = (next_ip); goto dispatch_top; } while (0)
 #endif
 
-#define PREP_SLOW() do { vm->cur_ip = ip; vm->fp = fp; } while (0)
+#define PREP_SLOW() do { vm->cur_ip = ip; vm->fp = fp; vm->fuel_budget_left = budget; } while (0)
 
 #define HANDLE_THROW(exc_val) \
     do { \
@@ -37,6 +37,7 @@
 #define CHECK_SLOW_STATUS() \
     do { \
         cage = vm->cage_base; \
+        budget = vm->fuel_budget_left; \
         if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { \
             if (vm->status == DISPATCH_THROW) { \
                 vm->cur_ip = ip; vm->fp = fp; vm->fuel_budget_left = budget; \
