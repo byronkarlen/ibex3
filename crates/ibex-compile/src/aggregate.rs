@@ -14,8 +14,8 @@ use crate::{
 pub(crate) fn static_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
-        PropertyKey::StaticStringLiteral(s) => Some(s.value.display().to_string()),
-        PropertyKey::StaticNumericLiteral(n) => Some(n.value.to_string()),
+        PropertyKey::StringLiteral(s) => Some(s.value.display().to_string()),
+        PropertyKey::NumericLiteral(n) => Some(n.value.to_string()),
         _ => None,
     }
 }
@@ -41,7 +41,8 @@ impl<'a> Lower<'_, '_, 'a> {
                 let ObjectPropertyKind::ObjectProperty(p) = property else {
                     return false;
                 };
-                static_key(&p.key).is_some_and(|key| key != "__proto__" && keys.insert(key))
+                p.kind == PropertyKind::Init
+                    && static_key(&p.key).is_some_and(|key| key != "__proto__" && keys.insert(key))
             });
         if pack {
             let mut entries = Vec::new();
@@ -77,7 +78,10 @@ impl<'a> Lower<'_, '_, 'a> {
                     ObjectPropertyKind::ObjectProperty(p) => {
                         let key = self.property_key(&p.key)?;
                         let value = self.expr(&p.value)?;
-                        if static_key(&p.key).as_deref() == Some("__proto__") && !p.shorthand {
+                        if p.kind != PropertyKind::Init {
+                            self.define_accessor(dst, key, value, p.kind == PropertyKind::Get)?;
+                        } else if static_key(&p.key).as_deref() == Some("__proto__") && !p.shorthand
+                        {
                             let object_builtin = self.alloc()?;
                             self.get_global(object_builtin, "Object")?;
                             let setter = self.alloc()?;
@@ -91,19 +95,6 @@ impl<'a> Lower<'_, '_, 'a> {
                             )?;
                         } else {
                             self.put_key(dst, &key, value)?;
-                        }
-                    }
-                    ObjectPropertyKind::MethodProperty(p) => {
-                        let key = self.property_key(&p.key)?;
-                        let value = self.alloc()?;
-                        self.closure(
-                            value,
-                            self.analysis.function_ids[&p.value.scope_id.get().unwrap()],
-                        )?;
-                        if p.kind == ObjectMethodKind::Method {
-                            self.put_key(dst, &key, value)?;
-                        } else {
-                            self.define_accessor(dst, key, value, p.kind == ObjectMethodKind::Get)?;
                         }
                     }
                     ObjectPropertyKind::SpreadProperty(p) => {

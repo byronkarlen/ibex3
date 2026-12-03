@@ -687,7 +687,7 @@ impl Vm {
                 self, bid, name_str, this_val, args, bound_cap,
             ),
         };
-        if self.roots.atoms.is_oom() || self.sync_atom_aux_bytes().is_err() {
+        if self.heap.is_poisoned() || self.roots.atoms.is_oom() || self.sync_atom_aux_bytes().is_err() {
             self.state.status = crate::abi::DISPATCH_OOM;
             return Err(Value::UNDEFINED);
         }

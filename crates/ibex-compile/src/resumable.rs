@@ -115,9 +115,9 @@ pub(crate) fn array_suspends(a: &ArrayExpression<'_>) -> bool {
 pub(crate) fn object_suspends(o: &ObjectExpression<'_>) -> bool {
     o.properties.iter().any(|p| match p {
         ObjectPropertyKind::ObjectProperty(p) => {
-            p.key.as_expression().is_some_and(expr_suspends) || expr_suspends(&p.value)
+            p.key.as_expression().is_some_and(expr_suspends)
+                || (p.kind == PropertyKind::Init && !p.method && expr_suspends(&p.value))
         }
-        ObjectPropertyKind::MethodProperty(p) => p.key.as_expression().is_some_and(expr_suspends),
         ObjectPropertyKind::SpreadProperty(p) => expr_suspends(&p.argument),
     })
 }
@@ -1174,7 +1174,16 @@ impl<'a> Lower<'_, '_, 'a> {
                     let val = self.expr(&p.value)?;
                     let o = self.alloc()?;
                     self.load_spill(o, obj_slot)?;
-                    if static_k.as_deref() == Some("__proto__") && !p.shorthand {
+                    if p.kind != PropertyKind::Init {
+                        let key = if let Some(name) = static_k {
+                            crate::lower::Key::Id(self.atom(&name)?)
+                        } else {
+                            let k = self.alloc()?;
+                            self.load_spill(k, key_slot.unwrap())?;
+                            crate::lower::Key::Register(k)
+                        };
+                        self.define_accessor(o, key, val, p.kind == PropertyKind::Get)?;
+                    } else if static_k.as_deref() == Some("__proto__") && !p.shorthand {
                         let ob = self.alloc()?;
                         self.get_global(ob, "Object")?;
                         let set_proto = self.alloc()?;
@@ -1187,21 +1196,6 @@ impl<'a> Lower<'_, '_, 'a> {
                         let k = self.alloc()?;
                         self.load_spill(k, key_slot.unwrap())?;
                         self.emit(Opcode::PutByVal, &[o, k, val]);
-                    }
-                }
-                ObjectPropertyKind::MethodProperty(p) => {
-                    let key = self.property_key(&p.key)?;
-                    let o = self.alloc()?;
-                    self.load_spill(o, obj_slot)?;
-                    let val = self.alloc()?;
-                    self.closure(
-                        val,
-                        self.analysis.function_ids[&p.value.scope_id.get().unwrap()],
-                    )?;
-                    if p.kind == ObjectMethodKind::Method {
-                        self.put_key(o, &key, val)?;
-                    } else {
-                        self.define_accessor(o, key, val, p.kind == ObjectMethodKind::Get)?;
                     }
                 }
                 ObjectPropertyKind::SpreadProperty(p) => {

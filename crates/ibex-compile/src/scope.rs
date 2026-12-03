@@ -396,7 +396,7 @@ impl<'a> Analysis<'a> {
                                     fn_names.insert(id, format!("#{}", p.name));
                                 }
                             }
-                            AstKind::ObjectMethodProperty(m) => {
+                            AstKind::ObjectProperty(m) => {
                                 if let Some(k) = crate::aggregate::static_key(&m.key) {
                                     fn_names.insert(id, k);
                                 }
@@ -481,7 +481,7 @@ impl<'a> Analysis<'a> {
                     "defineProperty" | "defineProperties" | "__defineGetter__" | "__defineSetter__"
                 ),
                 AstKind::IdentifierReference(id) => id.name == "Proxy",
-                AstKind::ObjectMethodProperty(p) => p.kind != ObjectMethodKind::Method,
+                AstKind::ObjectProperty(p) => p.kind != PropertyKind::Init,
                 AstKind::MethodDefinition(m) => {
                     matches!(m.kind, MethodDefinitionKind::Get | MethodDefinitionKind::Set)
                 }
@@ -558,17 +558,7 @@ impl<'a> Analysis<'a> {
                     result.atoms.push(id.name.to_string())
                 }
                 AstKind::ObjectProperty(p) => {
-                    if let Some(key) = crate::aggregate::static_key(&p.key) {
-                        if key == "__proto__" && !p.shorthand {
-                            result
-                                .atoms
-                                .extend(["Object", "setPrototypeOf"].map(str::to_string));
-                        }
-                        result.atoms.push(key);
-                    }
-                }
-                AstKind::ObjectMethodProperty(p) => {
-                    if p.kind != ObjectMethodKind::Method {
+                    if p.kind != PropertyKind::Init {
                         result.atoms.extend(
                             [
                                 "Object",
@@ -582,6 +572,11 @@ impl<'a> Analysis<'a> {
                         );
                     }
                     if let Some(key) = crate::aggregate::static_key(&p.key) {
+                        if p.kind == PropertyKind::Init && key == "__proto__" && !p.shorthand {
+                            result
+                                .atoms
+                                .extend(["Object", "setPrototypeOf"].map(str::to_string));
+                        }
                         result.atoms.push(key);
                     }
                 }

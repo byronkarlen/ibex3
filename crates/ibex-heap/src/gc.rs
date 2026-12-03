@@ -224,7 +224,7 @@ impl Heap {
     #[inline(always)]
     fn active_old_bounds(&self) -> (u32, u32) { let s = self.active_old_start(); (s, s + self.old_space_size) }
 
-    fn poison(&mut self) {
+    pub fn poison(&mut self) {
         self.poisoned = true;
         // Clamp nursery_ptr to nursery_end so inline bump allocators immediately miss and hit alloc_gc.
         self.nursery_ptr = self.nursery_end;
@@ -455,6 +455,7 @@ impl Heap {
     /// Allocate an external >16 KiB payload tracked against the realm cap.
     pub fn alloc_external(&mut self, data: Box<[u8]>) -> Result<(u32, *mut u8), OutOfMemory> {
         if self.poisoned || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
+            self.poison();
             return Err(OutOfMemory);
         }
         let len = data.len();

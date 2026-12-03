@@ -50,6 +50,10 @@ fn proto_for_kind(vm: &Vm, kind: TypedArrayKind) -> HeapPtr32 {
 }
 
 pub fn alloc_array_buffer(vm: &mut Vm, byte_len: usize) -> Result<HeapPtr32, OutOfMemory> {
+    if vm.heap.is_poisoned() || byte_len > vm.heap.max_heap_bytes {
+        vm.heap.poison();
+        return Err(OutOfMemory);
+    }
     let data = vec![0u8; byte_len].into_boxed_slice();
     vm.sync_heap_from_state();
     let prev_gcs = vm.heap.minor_gcs + vm.heap.major_gcs;
