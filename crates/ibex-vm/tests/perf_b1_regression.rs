@@ -366,22 +366,26 @@ globalThis.__write = () => { globalThis.__view[0] = 123; return String(globalThi
     .expect("compile");
     let mut vm = Vm::new(VmConfig::default()).expect("Vm::new");
     vm.run_module(ibc).expect("setup");
-    let ab_val = vm.get_global("__ab");
-    let read_fn = vm.get_global("__read");
-    let write_fn = vm.get_global("__write");
-    let before = vm
-        .call_value(read_fn, ibex_value::Value::UNDEFINED, &[])
-        .expect("before");
+    let before = {
+        let read_fn = vm.get_global("__read");
+        vm.call_value(read_fn, ibex_value::Value::UNDEFINED, &[])
+            .expect("before")
+    };
     assert_eq!(vm.format_value(before), "8:42:77");
 
+    let ab_val = vm.get_global("__ab");
     vm.detach_array_buffer(ab_val).expect("detach");
 
-    let after = vm
-        .call_value(read_fn, ibex_value::Value::UNDEFINED, &[])
-        .expect("after");
+    let after = {
+        let read_fn = vm.get_global("__read");
+        vm.call_value(read_fn, ibex_value::Value::UNDEFINED, &[])
+            .expect("after")
+    };
     assert_eq!(vm.format_value(after), "0:undefined:undefined");
-    let wrote = vm
-        .call_value(write_fn, ibex_value::Value::UNDEFINED, &[])
-        .expect("write");
+    let wrote = {
+        let write_fn = vm.get_global("__write");
+        vm.call_value(write_fn, ibex_value::Value::UNDEFINED, &[])
+            .expect("write")
+    };
     assert_eq!(vm.format_value(wrote), "undefined");
 }
