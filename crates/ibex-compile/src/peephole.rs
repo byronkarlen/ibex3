@@ -33,6 +33,7 @@ enum Action {
 /// basic block. `private_cells` marks cell registers (distinct upvalue slots in
 /// a resumable driver) that no other live closure can observe or mutate.
 pub(crate) fn optimize_cells(ir: &mut Ir, private_cells: Registers, max_regs: &mut u16) {
+    let base_regs = *max_regs;
     let original = std::mem::take(&mut ir.instructions);
     let orig_spans = std::mem::take(&mut ir.spans);
     let mut output = Vec::with_capacity(original.len());
@@ -60,14 +61,14 @@ pub(crate) fn optimize_cells(ir: &mut Ir, private_cells: Registers, max_regs: &m
             Instruction::Branch { .. } | Instruction::Label(_) => true,
         };
         if is_block_end {
-            optimize_cell_block(&mut block, &mut output, &mut out_spans, private_cells, max_regs);
+            optimize_cell_block(&mut block, &mut output, &mut out_spans, private_cells, base_regs, max_regs);
             output.push(instruction);
             out_spans.push(span);
         } else {
             block.push((instruction, span));
         }
     }
-    optimize_cell_block(&mut block, &mut output, &mut out_spans, private_cells, max_regs);
+    optimize_cell_block(&mut block, &mut output, &mut out_spans, private_cells, base_regs, max_regs);
     ir.instructions = output;
     ir.spans = out_spans;
 }
@@ -114,12 +115,14 @@ fn optimize_cell_block(
     output: &mut Vec<Instruction>,
     out_spans: &mut Vec<Option<u32>>,
     private_cells: Registers,
+    base_regs: u16,
     max_regs: &mut u16,
 ) {
     if block.is_empty() {
         return;
     }
 
+    let mut next_cache_reg = base_regs;
     let mut reg_ver = [0usize; 256];
     let mut cells: HashMap<u8, CellState> = HashMap::new();
     // Maps first_idx of a LoadCell -> allocated cache register (if first_dst was clobbered before reuse).
@@ -146,7 +149,9 @@ fn optimize_cell_block(
                         if reg_ver[src_reg as usize] == src_ver =>
                     {
                         actions.insert(idx, Action::ReplaceMov { dst, src: src_reg });
-                        reg_ver[dst as usize] += 1;
+                        if dst != src_reg {
+                            reg_ver[dst as usize] += 1;
+                        }
                     }
                     Some(CellState::Loaded {
                         first_idx,
@@ -155,13 +160,20 @@ fn optimize_cell_block(
                     }) => {
                         if reg_ver[first_dst as usize] == first_ver {
                             actions.insert(idx, Action::ReplaceMov { dst, src: first_dst });
-                            reg_ver[dst as usize] += 1;
+                            if dst != first_dst {
+                                reg_ver[dst as usize] += 1;
+                            }
                         } else if let Some(&cached) = cached_loads.get(&first_idx) {
                             actions.insert(idx, Action::ReplaceMov { dst, src: cached });
-                            reg_ver[dst as usize] += 1;
-                        } else if *max_regs < 256 {
-                            let cached = *max_regs as u8;
-                            *max_regs += 1;
+                            if dst != cached {
+                                reg_ver[dst as usize] += 1;
+                            }
+                        } else if next_cache_reg < 256 {
+                            let cached = next_cache_reg as u8;
+                            next_cache_reg += 1;
+                            if next_cache_reg > *max_regs {
+                                *max_regs = next_cache_reg;
+                            }
                             cached_loads.insert(first_idx, cached);
                             actions.insert(
                                 first_idx,

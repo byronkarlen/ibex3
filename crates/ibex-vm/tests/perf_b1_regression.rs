@@ -326,3 +326,62 @@ globalThis.__out = out.join("|");
         assert_all_modes(src, &expected);
     }
 }
+
+#[test]
+fn b1_sparse_array_hole_walks_prototype_and_detached_typed_array() {
+    // 1. Sparse array hole (SV_EMPTY) and delete a[1] MUST walk the prototype chain on numeric fast path.
+    let sparse_src = r#"
+const proto = { 1: 99 };
+const a = [10, , 30];
+const b = ["x", "y", "z"];
+delete b[1];
+Object.setPrototypeOf(a, proto);
+Object.setPrototypeOf(b, proto);
+const r1 = a[1];
+const r2 = a["1"];
+const r3 = b[1];
+const r4 = b["1"];
+globalThis.__out = [r1, r2, r3, r4].join(",");
+"#;
+    assert_all_modes(sparse_src, "99,99,99,99");
+
+    // 2. Genuine Rust-side detach_array_buffer exercises OP_GET_BY_VAL & OP_PUT_BY_VAL detached path.
+    let setup = r#"
+const ab = new ArrayBuffer(8);
+const view = new Uint8Array(ab);
+view[0] = 42;
+view[1] = 77;
+globalThis.__ab = ab;
+globalThis.__view = view;
+globalThis.__read = () => [globalThis.__view.length, String(globalThis.__view[0]), String(globalThis.__view[1])].join(":");
+globalThis.__write = () => { globalThis.__view[0] = 123; return String(globalThis.__view[0]); };
+"#;
+    let ibc = compile_source(
+        setup,
+        &CompileOptions {
+            filename: "detach_test.js".into(),
+            is_typescript: false,
+        },
+    )
+    .expect("compile");
+    let mut vm = Vm::new(VmConfig::default()).expect("Vm::new");
+    vm.run_module(ibc).expect("setup");
+    let ab_val = vm.get_global("__ab");
+    let read_fn = vm.get_global("__read");
+    let write_fn = vm.get_global("__write");
+    let before = vm
+        .call_value(read_fn, ibex_value::Value::UNDEFINED, &[])
+        .expect("before");
+    assert_eq!(vm.format_value(before), "8:42:77");
+
+    vm.detach_array_buffer(ab_val).expect("detach");
+
+    let after = vm
+        .call_value(read_fn, ibex_value::Value::UNDEFINED, &[])
+        .expect("after");
+    assert_eq!(vm.format_value(after), "0:undefined:undefined");
+    let wrote = vm
+        .call_value(write_fn, ibex_value::Value::UNDEFINED, &[])
+        .expect("write");
+    assert_eq!(vm.format_value(wrote), "undefined");
+}

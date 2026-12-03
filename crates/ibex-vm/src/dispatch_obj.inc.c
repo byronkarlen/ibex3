@@ -155,10 +155,10 @@
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < UINT64_C(0x41e0000000000000)), 1)) {
             uint32_t idx;
             if (__builtin_expect(kv >= UINT64_C(0x3ff0000000000000), 1)) {
-                uint32_t exp = (uint32_t)(kv >> 52);
-                if (__builtin_expect((kv << (exp - 1011u)) != 0u, 0)) goto L_get_by_val_slow;
+                uint32_t fexp = (uint32_t)(kv >> 52);
+                if (__builtin_expect((kv << (fexp - 1011u)) != 0u, 0)) goto L_get_by_val_slow;
                 uint64_t mant = (kv & UINT64_C(0x000fffffffffffff)) | UINT64_C(0x0010000000000000);
-                idx = (uint32_t)(mant >> (1075u - exp));
+                idx = (uint32_t)(mant >> (1075u - fexp));
             } else if (__builtin_expect(kv == 0u, 1)) {
                 idx = 0u;
             } else {
@@ -182,7 +182,8 @@
                             NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                         } else {
                             uint32_t sv; memcpy(&sv, st + 16 + (size_t)idx * 4u, 4);
-                            regs[dst] = (sv == SV_EMPTY) ? ETAG_UNDEFINED : unpack_sv(cage, sv);
+                            if (__builtin_expect(sv == SV_EMPTY, 0)) goto L_get_by_val_slow;
+                            regs[dst] = unpack_sv(cage, sv);
                             NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                         }
                     }
@@ -239,10 +240,10 @@
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < UINT64_C(0x41e0000000000000)), 1)) {
             uint32_t idx;
             if (__builtin_expect(kv >= UINT64_C(0x3ff0000000000000), 1)) {
-                uint32_t exp = (uint32_t)(kv >> 52);
-                if (__builtin_expect((kv << (exp - 1011u)) != 0u, 0)) goto L_put_by_val_slow;
+                uint32_t fexp = (uint32_t)(kv >> 52);
+                if (__builtin_expect((kv << (fexp - 1011u)) != 0u, 0)) goto L_put_by_val_slow;
                 uint64_t mant = (kv & UINT64_C(0x000fffffffffffff)) | UINT64_C(0x0010000000000000);
-                idx = (uint32_t)(mant >> (1075u - exp));
+                idx = (uint32_t)(mant >> (1075u - fexp));
             } else if (__builtin_expect(kv == 0u, 1)) {
                 idx = 0u;
             } else {
