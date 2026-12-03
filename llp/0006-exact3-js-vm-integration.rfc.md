@@ -6,17 +6,19 @@
 **Author:** Charlie Cheever
 **Implementer:** Antigravity / Charlie Cheever
 **Date:** 2026-12-03
-**Related:** LLP 0000, LLP 0001, LLP 0003, LLP 0005, LLP 0005.001, LLP 0005.003, LLP 0005.005, LLP 0005.006, LLP 0006.001, LLP 0006.002, LLP 0006.003
+**Related:** LLP 0000, LLP 0001, LLP 0003, LLP 0005, LLP 0005.001, LLP 0005.003, LLP 0005.005, LLP 0005.006, LLP 0006.001, LLP 0006.002, LLP 0006.003, LLP 0006.004, LLP 0006.005
 
 ## Summary
 
 This RFC defines the end-to-end architecture for adopting `ibex3` as Exact3's native JavaScript / TypeScript VM — replacing Exact3's provisional `js/hermes` (`.hbc`) and interim `js/runtime` (QuickJS-NG `.qjsb`) carriers behind Exact3's existing `exact_js_api::JsEngine` boundary while unifying host-mediated I/O (`fetch` and filesystem) across Rust, Contract, and TypeScript.
 
-The design is decomposed into three focused sub-RFCs:
+The design is decomposed into five focused sub-RFCs:
 
 1. **[LLP 0006.001](./0006.001-exact3-carrier-and-zero-copy-seam.rfc.md) — `exact-js-ibex` Carrier, Containment, Prelude & Zero-Copy Value Seam:** Implements `exact_js_api::JsEngine` + `BytecodeFormat::Ibex3`, maps Exact3's `EngineConfig` and `RuntimeFault` containment contract onto `ibex3`, runs `js/prelude/src/prelude.js` unmodified, and bridges `exact_plan::Value` / `exact_js_value::Shape` zero-copy through `ibex-seam`.
-2. **[LLP 0006.002](./0006.002-unified-host-io-fetch-and-fs.rfc.md) — Unified Host-Mediated `fetch`, Filesystem, Session Capabilities & Pure-Compute Web Core:** Routes all privileged I/O (`fetch` and filesystem) from Rust, Contract, and TypeScript through **one** grant-gated host layer (`exact-grants` + platform networking like Apple's `URLSession` `URLCarrier` + Exact3's confined `exact-fs`), while keeping pure deterministic codecs (`URL`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `DOMException`, `DataView`) in a zero-OS-dependency core.
+2. **[LLP 0006.002](./0006.002-unified-host-io-fetch-and-fs.rfc.md) — Unified Host-Mediated `fetch`, Filesystem, Session Capabilities & Pure-Compute Web Core:** Routes all privileged I/O (`fetch` and filesystem) from Rust, Contract, and TypeScript through **one** grant-gated host layer (`exact-grants` + platform networking like Apple's `URLSession` `URLCarrier` + Exact3's confined `exact-fs`), enforces **only pay for what you use** modular linking, and keeps pure deterministic codecs (`URL`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `DOMException`, `DataView`) opt-in with zero OS dependencies.
 3. **[LLP 0006.003](./0006.003-oxc-typescript-and-module-pipeline.rfc.md) — Oxc TypeScript/JSX Pipeline, `js/admit` & Exact3 Build Integration:** Documents the already-completed single-parse Oxc AST-direct TypeScript/JSX lowering (`LLP 0005.003`) and specifies the remaining Exact3-specific deltas (automatic JSX runtime, `for await` / `async function*` for streaming `fetch`, cyclic static ES imports if required, and direct in-process `ibex-compile` integration without compiler subprocesses).
+4. **[LLP 0006.004](./0006.004-npm-packages-and-module-resolution.rfc.md) — NPM Packages, Module Resolution, CJS Interop & Pay-For-What-You-Use Bundling:** Build-time `oxc_resolver` NPM/ESM/CJS/JSON resolution, static `require()` interop, fail-closed `node:*` policy, tree-shaking, and static capability/stdlib manifest emission so unused stdlib & host bridges link 0 bytes.
+5. **[LLP 0006.005](./0006.005-capability-security-model.rfc.md) — Implementation of the Capability Security Model (OCap Containment + `exact-grants`):** Zero ambient authority, snapshot-baked frozen primordials, per-package/per-compartment capability isolation defeating NPM supply-chain abuse, unforgeable revocable `HostCap` handles, and five-layer defense-in-depth containment.
 
 ## Why `ibex3` Replaces Hermes & QuickJS-NG in Exact3
 
@@ -27,7 +29,9 @@ Exact3 currently carries two native JS backends (`js/runtime` on QuickJS-NG and 
 - **Single Rust/Contract/TS seam:** `ibex-seam` (`HostArena`, `RecordView`, `Handle<'scope>`, `HostRoot`, `HostPromise`) eliminates JSON/C-FFI double-serialization when `exact_plan::Value` crosses into JS.
 - **Native Oxc TypeScript pipeline:** `LLP 0005.003` already eliminated `oxc_codegen` and `oxc_transformer` — TypeScript compiles directly from one Oxc parse to `.ibc` with exact original `.ts` `file:line:col` stack traces (`ibex3c` is 2.8 MiB).
 
-## Core Architectural Principle: Host-Mediated Privileged I/O vs Pure-Compute Web Core
+## Core Architectural Principle: Host-Mediated Privileged I/O + Only Pay For What You Use
+
+Every optional capability bridge (`fetch`, `fs`, `crypto`, `intl`, `inspect`) and every pure-compute Web Core / heavy ES stdlib slice (`web-url`, `web-encoding`, `web-base64`, `web-fetch-types`, `web-streams`, `intl`, `regexp-unicode`, `eval`) is **strictly opt-in and independently linkable** (default OFF). If an Exact3 app does not grant or import `fetch`, `fs`, `Intl`, `URL`, or `ReadableStream` (as declared in `LLP 0006.004`'s static capability/stdlib manifest), **0 bytes** of that bridge or stdlib slice are linked into the shipped binary.
 
 | Category | Examples | Where It Lives | Why |
 |---|---|---|---|
