@@ -43,10 +43,11 @@ pub fn call_builtin(
             }
             Ok(Value::UNDEFINED)
         }
-        BuiltinId::NowMs | BuiltinId::DateNow => {
+        BuiltinId::NowMs => {
             let ms = vm.start_instant.elapsed().as_secs_f64() * 1000.0;
             Ok(Value::from_f64(ms))
         }
+        BuiltinId::DateNow => Ok(Value::from_f64(vm.host_env.clock.now_ms() as f64)),
         BuiltinId::ParseInt => {
             let s = vm.format_value(arg0);
             let radix = if arg1.is_undefined() {
@@ -1224,6 +1225,8 @@ pub fn call_builtin(
         BuiltinId::WeakSetAdd => crate::collections::builtin_weakset_method(vm, this_val, args, 0),
         BuiltinId::WeakSetHas => crate::collections::builtin_weakset_method(vm, this_val, args, 1),
         BuiltinId::WeakSetDelete => crate::collections::builtin_weakset_method(vm, this_val, args, 2),
+        BuiltinId::WeakRefCtor => crate::weakref::builtin_weakref_ctor(vm, args),
+        BuiltinId::WeakRefDeref => crate::weakref::builtin_weakref_deref(vm, this_val),
         BuiltinId::SymbolCtor => crate::collections::builtin_symbol_ctor(vm, args),
         BuiltinId::SymbolFor => crate::collections::builtin_symbol_for(vm, args),
         BuiltinId::SymbolKeyFor => crate::collections::builtin_symbol_key_for(vm, args),

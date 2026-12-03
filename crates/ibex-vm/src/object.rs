@@ -494,6 +494,9 @@ pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
         Some(CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet) => {
             unsafe { (*(raw as *const ibex_heap::CollectionCell)).proto }
         }
+        Some(CellKind::WeakRef) => {
+            unsafe { (*(raw as *const ibex_heap::WeakRefCell)).proto }
+        }
         Some(CellKind::Proxy) => {
             let t = unsafe { (*(raw as *const ibex_heap::ProxyCell)).target };
             if t.is_null() { HeapPtr32::NULL } else { prototype_of(vm, Value::from_object(t)) }
@@ -760,6 +763,10 @@ pub fn get_prop_result(
         }
         Some(CellKind::WeakMap | CellKind::WeakSet) => {
             let proto = unsafe { (*(raw as *const ibex_heap::CollectionCell)).proto };
+            lookup_proto_chain(vm, receiver, proto, atom, None, 0)
+        }
+        Some(CellKind::WeakRef) => {
+            let proto = unsafe { (*(raw as *const ibex_heap::WeakRefCell)).proto };
             lookup_proto_chain(vm, receiver, proto, atom, None, 0)
         }
         Some(CellKind::Proxy) => crate::collections::proxy_get(vm, ptr, atom, receiver),

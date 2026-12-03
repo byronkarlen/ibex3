@@ -15,10 +15,13 @@ pub mod builtins_extra;
 pub mod callbacks;
 pub mod coerce;
 pub mod collections;
+pub mod date;
 pub mod descriptor;
 pub mod fuel;
 pub mod host;
 pub mod inspect_hooks;
+#[cfg(feature = "intl")]
+pub mod intl_bridge;
 pub mod intrinsics;
 pub mod json;
 pub mod modules_rt;
@@ -29,6 +32,7 @@ pub mod regexp;
 pub mod regexp_exec;
 pub mod regexp_js;
 pub mod regexp_parse;
+pub mod regexp_unicode;
 pub mod root;
 pub mod shape;
 pub mod simd;
@@ -38,12 +42,14 @@ pub mod stack_trace;
 pub mod string;
 pub mod typed_array;
 pub mod vm;
+pub mod weakref;
 
 #[cfg(test)]
 mod object_tests;
 
 pub use builtins::make_host_cap_fn;
-pub use host::{HostPromise, HostRoot, HostRootSlot};
+pub use host::{HostClock, HostEnv, HostPromise, HostRoot, HostRootSlot};
+pub use ibex_heap::HeapStats;
 pub use root::{Handle, HandleSlice, RootScope};
 pub use snapshot::{restore_snapshot, save_snapshot};
 pub use vm::{RunOutcome, Vm, VmConfig, VmError};

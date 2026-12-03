@@ -92,6 +92,7 @@ pub(crate) fn expr_suspends(expr: &Expression<'_>) -> bool {
             expr_suspends(&t.tag) || t.quasi.expressions.iter().any(expr_suspends)
         }
         Expression::ChainExpression(e) => chain_suspends(&e.expression),
+        Expression::ImportExpression(e) => expr_suspends(&e.source),
         _ => false,
     }
 }
@@ -335,6 +336,14 @@ impl<'a> Lower<'_, '_, 'a> {
 
         // Capture `arguments` before defaults run.
         self.init_fn_arguments(unit)?;
+        if matches!(unit, Unit::Script(_)) {
+            if self.analysis.uses_import_meta {
+                self.init_import_meta()?;
+            }
+            if self.analysis.is_module {
+                self.emit_module_export_defs()?;
+            }
+        }
 
         // Bind parameters:
         // - Generators evaluate parameter defaults/destructuring synchronously in outer.
@@ -497,6 +506,12 @@ impl<'a> Lower<'_, '_, 'a> {
         }
 
         match outer_unit {
+            Unit::Script(program) => {
+                if self.analysis.is_module {
+                    self.emit_module_dep_prologue()?;
+                }
+                self.statements(&program.body)?;
+            }
             Unit::Function(f) => {
                 self.statements(&f.body.as_ref().unwrap().statements)?;
             }
@@ -633,12 +648,6 @@ impl<'a> Lower<'_, '_, 'a> {
         dst: u8,
         span_start: u32,
     ) -> Result<()> {
-        let (outer_id, kind) = {
-            let Some(r) = self.resumable.as_ref() else {
-                return Err(CompileError::new("yield/await outside resumable function"));
-            };
-            (r.outer_id, r.kind)
-        };
         let mark = self.mark();
         let val = self.alloc()?;
         if let Some(expr) = arg {
@@ -646,6 +655,19 @@ impl<'a> Lower<'_, '_, 'a> {
         } else {
             self.emit(Opcode::LoadUndef, &[val]);
         }
+        self.emit_suspend_reg(val, dst, span_start)?;
+        self.release(mark);
+        Ok(())
+    }
+
+    pub(crate) fn emit_suspend_reg(&mut self, val: u8, dst: u8, span_start: u32) -> Result<()> {
+        let (outer_id, kind) = {
+            let Some(r) = self.resumable.as_ref() else {
+                return Err(CompileError::new("yield/await outside resumable function"));
+            };
+            (r.outer_id, r.kind)
+        };
+        let mark = self.mark();
 
         let prev_span = self.ir.set_span(Some(span_start));
         let resume_label = self.ir.label();

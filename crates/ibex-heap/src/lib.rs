@@ -6,19 +6,22 @@
 pub mod cage;
 pub mod cell;
 pub mod gc;
+pub mod gc_telemetry;
 
 pub use cell::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
     CollectionCell, DoubleArrayCell, ElementsKind, FLAG_COW, FLAG_EXTERNAL, FLAG_FORWARDED,
     FLAG_HOST_ARENA, FLAG_MARKED, FLAG_REMEMBERED, FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES, NativeFnCell,
     ObjectCell, PromiseCell, ProxyCell, RegExpCell, SmallValueArrayCell, StringExternalCell,
-    StringInlineCell, TypedArrayCell, TypedArrayKind, UpvalCell, align8, cell_byte_size,
-    closure_size, double_array_size, object_size, string_inline_size, sv_array_size,
+    StringInlineCell, TypedArrayCell, TypedArrayKind, UpvalCell, WeakRefCell, align8,
+    cell_byte_size, closure_size, double_array_size, object_size, string_inline_size,
+    sv_array_size,
 };
 pub use gc::{
     DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, ExternalPayload, Heap, HostArena,
     LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, SlotVisitor, TEMPLATE_END,
 };
+pub use gc_telemetry::{HeapStats, scan_cell_pointers};
 
 #[cfg(test)]
 mod tests {

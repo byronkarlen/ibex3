@@ -7,6 +7,7 @@
 //!
 //! @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — UTF-16/Latin-1 RegExp VM
 
+use crate::regexp_unicode::UnicodeProperty;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -152,6 +153,7 @@ pub struct CharClass {
     pub ascii_bits: [u64; 2], // Fast 128-bit ASCII lookup table!
     pub ranges: Vec<(u16, u16)>,
     pub specials: u8, // bit0=\d, bit1=\D, bit2=\w, bit3=\W, bit4=\s, bit5=\S
+    pub unicode_props: Vec<(UnicodeProperty, bool)>,
 }
 
 impl CharClass {
@@ -161,6 +163,7 @@ impl CharClass {
             ascii_bits: [0, 0],
             ranges: Vec::new(),
             specials: 0,
+            unicode_props: Vec::new(),
         }
     }
 
@@ -228,7 +231,25 @@ impl CharClass {
                 || ((s & 16) != 0 && is_space(u))
                 || ((s & 32) != 0 && !is_space(u));
         }
+        if !hit && !self.unicode_props.is_empty() {
+            hit = self.matches_unicode_props(u as u32, icase);
+        }
         if self.negated { !hit } else { hit }
+    }
+
+    #[inline]
+    fn matches_unicode_props(&self, cp: u32, icase: bool) -> bool {
+        self.unicode_props.iter().any(|&(prop, neg)| {
+            let mut m = prop.matches(cp);
+            if icase && !m && let Some(ch) = char::from_u32(cp) {
+                if ch.is_lowercase() {
+                    m = ch.to_uppercase().any(|u| prop.matches(u as u32));
+                } else if ch.is_uppercase() {
+                    m = ch.to_lowercase().any(|l| prop.matches(l as u32));
+                }
+            }
+            m != neg
+        })
     }
 
     /// Match a decoded Unicode code point (BMP or supplementary `> 0xFFFF`).
@@ -238,8 +259,11 @@ impl CharClass {
             return self.matches(cp as u16, icase);
         }
         // Supplementary code points are never ASCII, never in BMP ranges, and never \d/\w/\s,
-        // so only \D (bit 1), \W (bit 3), \S (bit 5) match before class negation.
-        let hit = (self.specials & (2 | 8 | 32)) != 0;
+        // so only \D (bit 1), \W (bit 3), \S (bit 5) or Unicode properties match before negation.
+        let mut hit = (self.specials & (2 | 8 | 32)) != 0;
+        if !hit && !self.unicode_props.is_empty() {
+            hit = self.matches_unicode_props(cp, icase);
+        }
         if self.negated { !hit } else { hit }
     }
 }

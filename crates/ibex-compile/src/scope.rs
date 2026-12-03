@@ -95,8 +95,16 @@ pub(crate) enum ModuleExport {
 #[derive(Default)]
 pub(crate) struct ModulePlan {
     pub mod_id: usize,
+    pub num_modules: usize,
+    pub module_url: String,
     pub imports: HashMap<SymbolId, ImportTarget>,
     pub exports: Vec<ModuleExport>,
+    /// Ordered `(dep_mod_id, dep_is_async)` static dependencies for evaluation prologue.
+    pub static_deps: Vec<(usize, bool)>,
+    /// Statically resolvable relative literal `import("./spec")` (`ImportExpression` span.start -> target mod_id).
+    pub dynamic_imports: HashMap<u32, usize>,
+    /// True if this module has top-level `await` or transitively imports an async module.
+    pub is_async: bool,
     pub shared_args_state: bool,
 }
 
@@ -157,10 +165,12 @@ pub(crate) enum SynthId {
     ClassComputedKey(u16, u16),
     /// Checked `this` cell for derived constructor `ctor_fn_id`.
     DerivedThis(u16),
-    /// Multi-file module namespace array `[ns_0, ..., ns_{M-1}]` passed to `mod_init_m`.
+    /// Multi-file module namespace array `[ns_0, ..., ns_{M-1}, run_dep, import_lazy]` passed to `mod_init_m`.
     ModulesArray,
     /// Cell holding anonymous `export default <expr>` value in a multi-file module.
     ModuleDefault,
+    /// Cached null-prototype `import.meta` object `{ url }` owned by function 0.
+    ImportMeta,
 }
 
 impl<'a> Unit<'a> {
@@ -229,8 +239,14 @@ pub(crate) struct Analysis<'a> {
     pub max_ctor_arity: usize,
     pub is_module: bool,
     pub module_id: usize,
+    pub num_modules: usize,
+    pub module_url: String,
     pub module_imports: HashMap<SymbolId, ImportTarget>,
     pub module_exports: Vec<(ModuleExport, u16)>,
+    pub module_static_deps: Vec<(usize, bool)>,
+    pub module_dynamic_imports: HashMap<u32, usize>,
+    pub is_async_module: bool,
+    pub uses_import_meta: bool,
     pub has_module_default_synth: bool,
     pub shared_args_state: bool,
     pub owners: HashMap<SymbolId, u16>,
@@ -259,18 +275,57 @@ pub(crate) struct Analysis<'a> {
 
 impl<'a> Analysis<'a> {
     pub fn new(program: &'a Program<'a>, semantic: Semantic<'a>) -> Result<Self> {
-        Self::new_with_module(program, semantic, None)
+        Self::new_with_module(program, semantic, None, String::new())
+    }
+
+    pub fn new_single(
+        program: &'a Program<'a>,
+        semantic: Semantic<'a>,
+        module_url: String,
+    ) -> Result<Self> {
+        Self::new_with_module(program, semantic, None, module_url)
     }
 
     pub fn new_with_module(
         program: &'a Program<'a>,
         semantic: Semantic<'a>,
         module_plan: Option<ModulePlan>,
+        fallback_url: String,
     ) -> Result<Self> {
         let is_module = module_plan.is_some();
-        let (module_id, module_imports, raw_exports, shared_args_state) = match module_plan {
-            Some(p) => (p.mod_id, p.imports, p.exports, p.shared_args_state),
-            None => (0, HashMap::new(), Vec::new(), false),
+        let (
+            module_id,
+            num_modules,
+            module_url,
+            module_imports,
+            raw_exports,
+            module_static_deps,
+            module_dynamic_imports,
+            plan_is_async,
+            shared_args_state,
+        ) = match module_plan {
+            Some(p) => (
+                p.mod_id,
+                p.num_modules,
+                p.module_url,
+                p.imports,
+                p.exports,
+                p.static_deps,
+                p.dynamic_imports,
+                p.is_async,
+                p.shared_args_state,
+            ),
+            None => (
+                0,
+                0,
+                fallback_url,
+                HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+                HashMap::new(),
+                false,
+                false,
+            ),
         };
         let (scoping, nodes) = semantic.into_scoping_and_nodes();
         let root = scoping.root_scope_id();
@@ -359,8 +414,14 @@ impl<'a> Analysis<'a> {
             scoping,
             is_module,
             module_id,
+            num_modules,
+            module_url,
             module_imports,
             module_exports: Vec::new(),
+            module_static_deps,
+            module_dynamic_imports,
+            is_async_module: plan_is_async,
+            uses_import_meta: false,
             has_module_default_synth: false,
             shared_args_state,
             owners: HashMap::new(),
@@ -386,12 +447,20 @@ impl<'a> Analysis<'a> {
             }),
         };
         result.register_static_blocks(&nodes)?;
+        if !result.is_async_module
+            && nodes.iter().any(|n| {
+                matches!(n.kind(), AstKind::AwaitExpression(_))
+                    && result.owner(n.scope_id()) == 0
+            })
+        {
+            result.is_async_module = true;
+        }
         for symbol in result.scoping.symbol_ids() {
             if result.module_imports.contains_key(&symbol) {
                 continue;
             }
             let scope = result.scoping.symbol_scope_id(symbol);
-            if is_module || scope != root {
+            if is_module || result.is_async_module || scope != root {
                 result.owners.insert(symbol, result.owner(scope));
             }
         }
@@ -630,6 +699,22 @@ impl<'a> Analysis<'a> {
                             }
                         }
                     }
+                }
+                AstKind::ImportMeta(_) => {
+                    if !result.uses_import_meta {
+                        result.uses_import_meta = true;
+                        result.add_synth(SynthId::ImportMeta, 0, false);
+                        result.atoms.extend(["Object", "create", "url"].map(str::to_string));
+                    }
+                    let f = result.owner(node.scope_id());
+                    if f != 0 {
+                        result.capture_synth(f, SynthId::ImportMeta);
+                    }
+                }
+                AstKind::ImportExpression(_) => {
+                    result
+                        .atoms
+                        .extend(["Promise", "reject", "TypeError"].map(str::to_string));
                 }
                 _ => {}
             }
@@ -985,6 +1070,14 @@ impl<'a> Analysis<'a> {
                         if f != 0 {
                             import_users.insert(f);
                         }
+                    }
+                }
+                AstKind::ImportExpression(ie)
+                    if self.module_dynamic_imports.contains_key(&ie.span.start) =>
+                {
+                    let f = self.owner(node.scope_id());
+                    if f != 0 {
+                        import_users.insert(f);
                     }
                 }
                 _ => {}

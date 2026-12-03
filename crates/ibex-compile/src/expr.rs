@@ -306,6 +306,13 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::AwaitExpression(a) => {
                 self.emit_suspend(Some(&a.argument), dst, a.span.start)?;
             }
+            Expression::ImportMeta(_) => {
+                let meta_reg = self.synth_reg(crate::scope::SynthId::ImportMeta)?;
+                self.mov(dst, meta_reg);
+            }
+            Expression::ImportExpression(ie) => {
+                self.emit_import_expr(ie, dst)?;
+            }
             Expression::TSAsExpression(e) => self.expr_into(&e.expression, dst)?,
             Expression::TSSatisfiesExpression(e) => self.expr_into(&e.expression, dst)?,
             Expression::TSTypeAssertion(e) => self.expr_into(&e.expression, dst)?,

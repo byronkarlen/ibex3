@@ -12,6 +12,7 @@ path = "src/main.rs"
 default = []
 eval = ["dep:ibex-compile"]
 inspect = ["dep:ibex-inspect"]
+intl = ["ibex-vm/intl"]
 
 [dependencies]
 ibex-value = { path = "../ibex-value" }

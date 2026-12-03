@@ -9,6 +9,68 @@ use crate::promise::{PROMISE_REJECTED, alloc_promise, resolve_promise, settle_pr
 use crate::vm::{RunOutcome, Vm, VmError};
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL};
 use ibex_value::Value;
+use std::sync::Arc;
+
+/// Deterministic or wall-clock time source for `Date.now()`, `new Date()`, and `Intl`.
+///
+/// @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — deterministic HostEnv clock
+#[derive(Clone, Default)]
+pub enum HostClock {
+    /// Real wall clock (`SystemTime::now()`).
+    #[default]
+    System,
+    /// Fixed deterministic UTC epoch milliseconds (for replay and unit tests).
+    Fixed(i64),
+    /// Custom deterministic callback returning UTC epoch milliseconds.
+    Callback(Arc<dyn Fn() -> i64 + Send + Sync>),
+}
+
+impl core::fmt::Debug for HostClock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::System => f.write_str("HostClock::System"),
+            Self::Fixed(ms) => f.debug_tuple("HostClock::Fixed").field(ms).finish(),
+            Self::Callback(_) => f.write_str("HostClock::Callback(..)"),
+        }
+    }
+}
+
+impl HostClock {
+    /// Read current UTC epoch milliseconds according to this clock source.
+    pub fn now_ms(&self) -> i64 {
+        match self {
+            Self::System => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0),
+            Self::Fixed(ms) => *ms,
+            Self::Callback(cb) => cb(),
+        }
+    }
+}
+
+/// Deterministic realm host environment inputs (clock, default BCP 47 locale, and time zone
+/// offset) so replay runs are 100% bit-identical across machines and OS time zones.
+///
+/// @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — realm HostEnv contract
+#[derive(Clone, Debug)]
+pub struct HostEnv {
+    pub clock: HostClock,
+    pub default_locale: String,
+    /// Local time zone offset in minutes east of UTC (e.g. `0` for UTC, `-480` for UTC-8,
+    /// `+540` for UTC+9). JS `Date.prototype.getTimezoneOffset()` returns `-tz_offset_minutes`.
+    pub tz_offset_minutes: i32,
+}
+
+impl Default for HostEnv {
+    fn default() -> Self {
+        Self {
+            clock: HostClock::System,
+            default_locale: "en-US".to_string(),
+            tz_offset_minutes: 0,
+        }
+    }
+}
 
 /// Backing slot inside `VmRoots::host_roots`, traced on every minor and major GC.
 #[derive(Copy, Clone, Debug)]

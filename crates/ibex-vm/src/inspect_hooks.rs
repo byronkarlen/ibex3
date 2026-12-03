@@ -13,7 +13,8 @@ use ibex_heap::{
     ArrayBufferCell, ArrayCell, BigIntCell, CellHeader, CellKind, ClosureCell, CollectionCell,
     FLAG_EXTERNAL, FLAG_HOST_ARENA, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell,
     ProxyCell, RegExpCell, RootVisitor, SlotVisitor, SmallValueArrayCell, StringExternalCell,
-    TypedArrayCell, TypedArrayKind, UpvalCell, align8, cell_byte_size, gc::scan_cell_pointers,
+    TypedArrayCell, TypedArrayKind, UpvalCell, WeakRefCell, align8, cell_byte_size,
+    gc::scan_cell_pointers,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -796,6 +797,7 @@ impl Vm {
                 (HeapNodeKind::RegExp, truncate_label(&format!("/{pat}/"), 64))
             }
             CellKind::Proxy => (HeapNodeKind::Object, "Proxy".to_owned()),
+            CellKind::WeakRef => (HeapNodeKind::Object, "WeakRef".to_owned()),
         }
     }
 
@@ -1198,6 +1200,14 @@ impl Vm {
                 let px = unsafe { &*(raw as *const ProxyCell) };
                 emit_cell(HeapEdgeKind::Internal, HeapEdgeLabel::Name("target"), px.target);
                 emit_cell(HeapEdgeKind::Internal, HeapEdgeLabel::Name("handler"), px.handler);
+            }
+            CellKind::WeakRef => {
+                let wr = unsafe { &*(raw as *const WeakRefCell) };
+                emit_cell(HeapEdgeKind::Property, HeapEdgeLabel::Name("__proto__"), wr.proto);
+                if let Some(target) = wr.target.as_ptr() {
+                    emit_cell(HeapEdgeKind::Weak, HeapEdgeLabel::Name("target"), target);
+                }
+                emit_cell(HeapEdgeKind::Internal, HeapEdgeLabel::Name("properties"), wr.props);
             }
         }
     }

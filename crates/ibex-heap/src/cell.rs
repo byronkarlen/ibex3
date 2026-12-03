@@ -39,6 +39,7 @@ pub enum CellKind {
     WeakSet = 19,
     RegExp = 20,
     Proxy = 21,
+    WeakRef = 22,
 }
 
 impl CellKind {
@@ -66,6 +67,7 @@ impl CellKind {
             19 => Some(Self::WeakSet),
             20 => Some(Self::RegExp),
             21 => Some(Self::Proxy),
+            22 => Some(Self::WeakRef),
             _ => None,
         }
     }
@@ -297,6 +299,19 @@ pub struct ProxyCell {
     pub handler: HeapPtr32,
 }
 
+/// ES2024 deterministic `WeakRef` cell (traced strongly on allocation-triggered GC;
+/// cleared weakly ONLY during explicit between-turn `clear_weak_refs()` checkpoints).
+///
+/// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — WeakRef cell layout
+#[repr(C)]
+pub struct WeakRefCell {
+    pub header: CellHeader,
+    pub proto: HeapPtr32,
+    pub target: SmallValue,
+    pub props: HeapPtr32,
+    pub pad: u32,
+}
+
 /// Align byte size up to 8-byte GC cell boundary.
 #[inline(always)]
 pub const fn align8(n: usize) -> usize {
@@ -357,6 +372,7 @@ pub unsafe fn cell_byte_size(cell_ptr: *const u8) -> usize {
         }
         CellKind::RegExp => core::mem::size_of::<RegExpCell>(),
         CellKind::Proxy => core::mem::size_of::<ProxyCell>(),
+        CellKind::WeakRef => core::mem::size_of::<WeakRefCell>(),
     }
 }
 
@@ -379,4 +395,5 @@ const _: () = {
     assert!(core::mem::size_of::<CollectionCell>() == 24);
     assert!(core::mem::size_of::<RegExpCell>() == 32);
     assert!(core::mem::size_of::<ProxyCell>() == 16);
+    assert!(core::mem::size_of::<WeakRefCell>() == 24);
 };

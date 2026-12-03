@@ -1,0 +1,202 @@
+//! Always-on GC pause telemetry (`HeapStats`), cell pointer scanning, and deterministic
+//! post-fixpoint `WeakRef` clearing helpers.
+//!
+//! @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — GC pause telemetry & WeakRef clearing
+
+use crate::cell::{
+    ArrayCell, CellHeader, CellKind, ClosureCell, CollectionCell, FLAG_MARKED, FLAG_WEAK_ENTRIES,
+    NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell, SmallValueArrayCell,
+    TypedArrayCell, UpvalCell, WeakRefCell,
+};
+use crate::gc::{SlotVisitor, TEMPLATE_END};
+use ibex_value::{HeapPtr32, SmallValue};
+
+/// Always-on separate minor and major GC pause counters reported via `Heap::stats()`,
+/// `Vm::heap_stats()`, and `ibex3 --stats`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct HeapStats {
+    pub minor_gc_count: u64,
+    pub minor_gc_total_us: u64,
+    pub minor_gc_max_us: u64,
+    pub major_gc_count: u64,
+    pub major_gc_total_us: u64,
+    pub major_gc_max_us: u64,
+}
+
+/// Trace all in-cage pointer fields of a single cell.
+///
+/// Note: `CellKind::WeakRef` traces `target` **strongly** here so allocation-triggered minor/major
+/// GCs never clear `WeakRef` targets non-deterministically. Weak clearing runs ONLY in
+/// `Heap::collect_major_clearing_weak_refs`.
+///
+/// # Safety
+/// `cell` must point to a valid live cell inside `cage_base`.
+pub unsafe fn scan_cell_pointers(cage_base: *mut u8, cell: HeapPtr32, v: &mut dyn SlotVisitor) {
+    let p = unsafe { cage_base.add(cell.offset() as usize) };
+    let hdr = unsafe { *(p as *const CellHeader) };
+    let _ = FLAG_MARKED;
+    match hdr.kind().expect("valid cell kind") {
+        CellKind::BoxedDouble
+        | CellKind::StringInline
+        | CellKind::StringExternal
+        | CellKind::DoubleArray => {}
+        CellKind::Object => {
+            let obj = unsafe { &mut *(p as *mut ObjectCell) };
+            v.visit_ptr(&mut obj.overflow);
+            v.visit_ptr(&mut obj.proto);
+            let cap = hdr.aux() as usize;
+            let slots = unsafe {
+                core::slice::from_raw_parts_mut(
+                    p.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue,
+                    cap,
+                )
+            };
+            for s in slots {
+                v.visit_small_value(s);
+            }
+        }
+        CellKind::SmallValueArray | CellKind::DictStorage => {
+            if (hdr.flags() & FLAG_WEAK_ENTRIES) != 0 {
+                return;
+            }
+            let arr = unsafe { &*(p as *const SmallValueArrayCell) };
+            let len = arr.len as usize;
+            let elems = unsafe {
+                core::slice::from_raw_parts_mut(
+                    p.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+                    len,
+                )
+            };
+            for s in elems {
+                v.visit_small_value(s);
+            }
+        }
+        CellKind::Array => {
+            let arr = unsafe { &mut *(p as *mut ArrayCell) };
+            v.visit_ptr(&mut arr.proto);
+            v.visit_ptr(&mut arr.storage);
+            v.visit_ptr(&mut arr.props);
+        }
+        CellKind::Closure => {
+            let cl = unsafe { &mut *(p as *mut ClosureCell) };
+            v.visit_ptr(&mut cl.proto);
+            v.visit_ptr(&mut cl.props);
+            let n = hdr.aux() as usize;
+            let upvals = unsafe {
+                core::slice::from_raw_parts_mut(
+                    p.add(core::mem::size_of::<ClosureCell>()) as *mut SmallValue,
+                    n,
+                )
+            };
+            for u in upvals {
+                v.visit_small_value(u);
+            }
+        }
+        CellKind::UpvalCell => {
+            let uv = unsafe { &mut *(p as *mut UpvalCell) };
+            v.visit_small_value(&mut uv.value);
+        }
+        CellKind::NativeFn => {
+            let nf = unsafe { &mut *(p as *mut NativeFnCell) };
+            v.visit_ptr(&mut nf.proto);
+            v.visit_ptr(&mut nf.props);
+            v.visit_ptr(&mut nf.name_str);
+        }
+        CellKind::ArrayBuffer => {}
+        CellKind::TypedArray => {
+            let ta = unsafe { &mut *(p as *mut TypedArrayCell) };
+            v.visit_ptr(&mut ta.buffer);
+            v.visit_ptr(&mut ta.proto);
+        }
+        CellKind::BigInt => {}
+        CellKind::Promise => {
+            let pr = unsafe { &mut *(p as *mut PromiseCell) };
+            v.visit_ptr(&mut pr.proto);
+            v.visit_small_value(&mut pr.result);
+            v.visit_ptr(&mut pr.reactions);
+        }
+        CellKind::Map | CellKind::Set => {
+            let col = unsafe { &mut *(p as *mut CollectionCell) };
+            v.visit_ptr(&mut col.proto);
+            v.visit_ptr(&mut col.entries);
+            v.visit_ptr(&mut col.props);
+        }
+        CellKind::WeakMap | CellKind::WeakSet => {
+            let col = unsafe { &mut *(p as *mut CollectionCell) };
+            v.visit_ptr(&mut col.proto);
+            v.visit_ptr(&mut col.props);
+            // Note: entries keys are weak and traced exclusively by the ephemeron pass!
+            v.visit_ptr(&mut col.entries);
+        }
+        CellKind::RegExp => {
+            let re = unsafe { &mut *(p as *mut RegExpCell) };
+            v.visit_ptr(&mut re.proto);
+            v.visit_ptr(&mut re.source);
+            v.visit_small_value(&mut re.last_index);
+            v.visit_ptr(&mut re.props);
+        }
+        CellKind::Proxy => {
+            let px = unsafe { &mut *(p as *mut ProxyCell) };
+            v.visit_ptr(&mut px.target);
+            v.visit_ptr(&mut px.handler);
+        }
+        CellKind::WeakRef => {
+            let wr = unsafe { &mut *(p as *mut WeakRefCell) };
+            v.visit_ptr(&mut wr.proto);
+            v.visit_small_value(&mut wr.target);
+            v.visit_ptr(&mut wr.props);
+        }
+    }
+}
+
+/// Post-fixpoint pass for `Heap::collect_major_clearing_weak_refs`:
+/// - Surviving (template or evacuated to-space) `WeakRef` targets are updated to their new address.
+/// - Unmarked `WeakRef` targets are cleared to `SmallValue::UNDEFINED`.
+///
+/// Returns the number of `WeakRef` cells cleared during this checkpoint.
+///
+/// # Safety
+/// Must be called after the major GC strong + ephemeron fixpoint has converged and BEFORE
+/// from-space / nursery are poisoned or advised away.
+pub(crate) unsafe fn resolve_weak_refs_after_major(
+    cage_base: *mut u8,
+    weak_refs: &[u32],
+    to_start: u32,
+    to_end: u32,
+) -> usize {
+    let mut cleared = 0usize;
+    for &w_off in weak_refs {
+        let wr = unsafe { &mut *(cage_base.add(w_off as usize) as *mut WeakRefCell) };
+        let Some(tp) = wr.target.as_ptr() else {
+            // Non-pointer target (already UNDEFINED or a non-registered Symbol) stays untouched.
+            continue;
+        };
+        if tp.is_null() {
+            continue;
+        }
+        let off = tp.offset();
+        if off < TEMPLATE_END || (off >= to_start && off < to_end) {
+            // Target already resides in template space or to-space -> survives!
+            continue;
+        }
+        let hdr = unsafe { *(cage_base.add(off as usize) as *const CellHeader) };
+        if hdr.is_forwarded() {
+            let mut fwd = HeapPtr32::new(hdr.extra);
+            let foff = fwd.offset();
+            if !(foff >= to_start && foff < to_end) {
+                let fh = unsafe { *(cage_base.add(foff as usize) as *const CellHeader) };
+                if fh.is_forwarded() {
+                    fwd = HeapPtr32::new(fh.extra);
+                }
+            }
+            let final_off = fwd.offset();
+            if final_off >= to_start && final_off < to_end {
+                wr.target = SmallValue(final_off | wr.target.tag());
+                continue;
+            }
+        }
+        wr.target = SmallValue::UNDEFINED;
+        cleared += 1;
+    }
+    cleared
+}

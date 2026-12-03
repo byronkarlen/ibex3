@@ -17,6 +17,9 @@ impl<'a> Analysis<'a> {
         let mut found = Vec::<(u16, ResumableKind, bool)>::new();
         for (id, &unit) in self.functions.iter().enumerate() {
             match unit {
+                Unit::Script(_) if self.is_async_module => {
+                    found.push((id as u16, ResumableKind::Async, false));
+                }
                 Unit::Function(f) if f.r#async && f.generator => {
                     return Err(CompileError::new("async generators are unsupported"));
                 }
@@ -46,6 +49,9 @@ impl<'a> Analysis<'a> {
 
         let mut uses_this_set = HashSet::<u16>::new();
         let mut needs_spill_set = HashSet::<u16>::new();
+        if self.is_async_module && self.module_static_deps.iter().any(|&(_, is_async)| is_async) {
+            needs_spill_set.insert(0);
+        }
         let resumable_ids: HashSet<u16> = found.iter().map(|&(id, _, _)| id).collect();
         for node in nodes.iter() {
             let owner = self.owner(node.scope_id());
@@ -289,7 +295,7 @@ impl<'a> Analysis<'a> {
             if let Some(&ctor_target) = self.derived_this_target.get(&outer_id) {
                 self.derived_this_target.insert(driver_id, ctor_target);
             }
-            // Forward any SynthIds owned by outer_id that represent class metadata (class defined inside async/gen).
+            // Forward any SynthIds owned by outer_id that represent class or module metadata.
             let mut outer_class_synths: Vec<SynthId> = self
                 .synth_owners
                 .iter()
@@ -303,6 +309,9 @@ impl<'a> Analysis<'a> {
                                 | SynthId::ClassBrand(_)
                                 | SynthId::ClassPrivate(_, _)
                                 | SynthId::ClassComputedKey(_, _)
+                                | SynthId::ModulesArray
+                                | SynthId::ModuleDefault
+                                | SynthId::ImportMeta
                         ))
                     .then_some(s)
                 })

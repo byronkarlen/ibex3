@@ -69,6 +69,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.weakset_proto = alloc_object_with_proto(vm, op, 8)?;
     let op = vm.roots.intrinsics.object_proto;
+    vm.roots.intrinsics.weakref_proto = alloc_object_with_proto(vm, op, 4)?;
+    let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.symbol_proto = alloc_object_with_proto(vm, op, 4)?;
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.bigint_proto = alloc_object_with_proto(vm, op, 4)?;
@@ -154,6 +156,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("keys", BuiltinId::ArrayKeys),
         ("entries", BuiltinId::ArrayEntries),
         ("copyWithin", BuiltinId::ArrayCopyWithin),
+        ("toLocaleString", BuiltinId::ArrayToLocaleString),
     ] {
         def_method(vm, vm.roots.intrinsics.array_proto, n, id)?;
     }
@@ -194,6 +197,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("match", BuiltinId::StringMatch),
         ("matchAll", BuiltinId::StringMatchAll),
         ("search", BuiltinId::StringSearch),
+        ("localeCompare", BuiltinId::StringLocaleCompare),
     ] {
         def_method(vm, vm.roots.intrinsics.string_proto, n, id)?;
     }
@@ -207,6 +211,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     // Number & Boolean
     def_method(vm, vm.roots.intrinsics.number_proto, "toFixed", BuiltinId::NumberToFixed)?;
     def_method(vm, vm.roots.intrinsics.number_proto, "toString", BuiltinId::NumberToString)?;
+    def_method(vm, vm.roots.intrinsics.number_proto, "toLocaleString", BuiltinId::NumberToLocaleString)?;
     vm.roots.intrinsics.number_ctor = alloc_native_fn(vm, BuiltinId::NumberCtor as u32, "Number", 0)?;
     let np = vm.roots.intrinsics.number_proto;
     def_val(vm, vm.roots.intrinsics.number_ctor, "prototype", Value::from_object(np))?;
@@ -270,14 +275,59 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.json_obj, "stringify", BuiltinId::JsonStringify)?;
 
     // Date constructor & prototype
-    def_method(vm, vm.roots.intrinsics.date_proto, "getTime", BuiltinId::DateGetTime)?;
-    def_method(vm, vm.roots.intrinsics.date_proto, "valueOf", BuiltinId::DateGetTime)?;
-    def_method(vm, vm.roots.intrinsics.date_proto, "toISOString", BuiltinId::DateToISOString)?;
-    def_method(vm, vm.roots.intrinsics.date_proto, "toString", BuiltinId::DateToISOString)?;
+    for (n, id) in [
+        ("getTime", BuiltinId::DateGetTime),
+        ("valueOf", BuiltinId::DateGetTime),
+        ("getUTCFullYear", BuiltinId::DateGetUtcFullYear),
+        ("getUTCMonth", BuiltinId::DateGetUtcMonth),
+        ("getUTCDate", BuiltinId::DateGetUtcDate),
+        ("getUTCDay", BuiltinId::DateGetUtcDay),
+        ("getUTCHours", BuiltinId::DateGetUtcHours),
+        ("getUTCMinutes", BuiltinId::DateGetUtcMinutes),
+        ("getUTCSeconds", BuiltinId::DateGetUtcSeconds),
+        ("getUTCMilliseconds", BuiltinId::DateGetUtcMilliseconds),
+        ("getFullYear", BuiltinId::DateGetFullYear),
+        ("getMonth", BuiltinId::DateGetMonth),
+        ("getDate", BuiltinId::DateGetDate),
+        ("getDay", BuiltinId::DateGetDay),
+        ("getHours", BuiltinId::DateGetHours),
+        ("getMinutes", BuiltinId::DateGetMinutes),
+        ("getSeconds", BuiltinId::DateGetSeconds),
+        ("getMilliseconds", BuiltinId::DateGetMilliseconds),
+        ("getTimezoneOffset", BuiltinId::DateGetTimezoneOffset),
+        ("setTime", BuiltinId::DateSetTime),
+        ("setUTCMilliseconds", BuiltinId::DateSetUtcMilliseconds),
+        ("setUTCSeconds", BuiltinId::DateSetUtcSeconds),
+        ("setUTCMinutes", BuiltinId::DateSetUtcMinutes),
+        ("setUTCHours", BuiltinId::DateSetUtcHours),
+        ("setUTCDate", BuiltinId::DateSetUtcDate),
+        ("setUTCMonth", BuiltinId::DateSetUtcMonth),
+        ("setUTCFullYear", BuiltinId::DateSetUtcFullYear),
+        ("setMilliseconds", BuiltinId::DateSetMilliseconds),
+        ("setSeconds", BuiltinId::DateSetSeconds),
+        ("setMinutes", BuiltinId::DateSetMinutes),
+        ("setHours", BuiltinId::DateSetHours),
+        ("setDate", BuiltinId::DateSetDate),
+        ("setMonth", BuiltinId::DateSetMonth),
+        ("setFullYear", BuiltinId::DateSetFullYear),
+        ("toISOString", BuiltinId::DateToISOString),
+        ("toUTCString", BuiltinId::DateToUtcString),
+        ("toDateString", BuiltinId::DateToDateString),
+        ("toTimeString", BuiltinId::DateToTimeString),
+        ("toString", BuiltinId::DateToString),
+        ("toJSON", BuiltinId::DateToJson),
+        ("toLocaleString", BuiltinId::DateToLocaleString),
+        ("toLocaleDateString", BuiltinId::DateToLocaleDateString),
+        ("toLocaleTimeString", BuiltinId::DateToLocaleTimeString),
+    ] {
+        def_method(vm, vm.roots.intrinsics.date_proto, n, id)?;
+    }
     vm.roots.intrinsics.date_obj = alloc_native_fn(vm, BuiltinId::DateCtor as u32, "Date", 0)?;
     let dp = vm.roots.intrinsics.date_proto;
     def_val(vm, vm.roots.intrinsics.date_obj, "prototype", Value::from_object(dp))?;
     def_method(vm, vm.roots.intrinsics.date_obj, "now", BuiltinId::DateNow)?;
+    def_method(vm, vm.roots.intrinsics.date_obj, "UTC", BuiltinId::DateUtc)?;
+    def_method(vm, vm.roots.intrinsics.date_obj, "parse", BuiltinId::DateParse)?;
 
     // RegExp
     def_method(vm, vm.roots.intrinsics.regexp_proto, "exec", BuiltinId::RegExpExec)?;
@@ -364,6 +414,11 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     vm.roots.intrinsics.weakset_ctor = alloc_native_fn(vm, BuiltinId::WeakSetCtor as u32, "WeakSet", 0)?;
     let wsp = vm.roots.intrinsics.weakset_proto;
     def_val(vm, vm.roots.intrinsics.weakset_ctor, "prototype", Value::from_object(wsp))?;
+
+    def_method(vm, vm.roots.intrinsics.weakref_proto, "deref", BuiltinId::WeakRefDeref)?;
+    vm.roots.intrinsics.weakref_ctor = alloc_native_fn(vm, BuiltinId::WeakRefCtor as u32, "WeakRef", 0)?;
+    let wrp = vm.roots.intrinsics.weakref_proto;
+    def_val(vm, vm.roots.intrinsics.weakref_ctor, "prototype", Value::from_object(wrp))?;
 
     // Symbol
     def_method(vm, vm.roots.intrinsics.symbol_proto, "toString", BuiltinId::SymbolToString)?;
@@ -562,6 +617,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_val(vm, vm.roots.intrinsics.global_obj, "WeakMap", v)?;
     let v = Value::from_object(vm.roots.intrinsics.weakset_ctor);
     def_val(vm, vm.roots.intrinsics.global_obj, "WeakSet", v)?;
+    let v = Value::from_object(vm.roots.intrinsics.weakref_ctor);
+    def_val(vm, vm.roots.intrinsics.global_obj, "WeakRef", v)?;
     let v = Value::from_object(vm.roots.intrinsics.symbol_ctor);
     def_val(vm, vm.roots.intrinsics.global_obj, "Symbol", v)?;
     let v = Value::from_object(vm.roots.intrinsics.bigint_ctor);
@@ -598,6 +655,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.global_obj, "parseFloat", BuiltinId::ParseFloat)?;
     def_method(vm, vm.roots.intrinsics.global_obj, "isNaN", BuiltinId::GlobalIsNaN)?;
     def_method(vm, vm.roots.intrinsics.global_obj, "isFinite", BuiltinId::GlobalIsFinite)?;
+
+    #[cfg(feature = "intl")]
+    crate::intl_bridge::init_intl_intrinsics(vm)?;
 
     // Pre-intern the 8 static `typeof` strings for zero-alloc inline `TypeOf`
     for (i, name) in [

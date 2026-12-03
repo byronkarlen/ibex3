@@ -84,7 +84,11 @@ pub fn format_stack_trace(
                 .get(fn_id as usize)
                 .and_then(|meta| view.and_then(|v| v.string_to_rust(meta.name_str)))
                 .unwrap_or_default();
-            if raw_name == "<ibex-module-graph>" && !is_innermost {
+            if matches!(
+                raw_name.as_str(),
+                "<ibex-module-graph>" | "<mod_run_dep>" | "<mod_import_lazy>" | "<mod_resolve_ns>"
+            ) && !is_innermost
+            {
                 if cur_fp == vm.state.frames_base {
                     break;
                 }

@@ -11,7 +11,7 @@ use crate::abi::{
 use crate::builtins::BuiltinId;
 pub use crate::callbacks::{BoundCallback, IterKind, MajorCallbackGc};
 use crate::collections::SymbolTable;
-use crate::host::HostRootSlot;
+use crate::host::{HostEnv, HostRootSlot};
 use crate::intrinsics::init_intrinsics;
 pub use crate::modules_rt::LoadedModule;
 use crate::object;
@@ -58,6 +58,7 @@ pub struct Intrinsics {
     pub set_proto: HeapPtr32,
     pub weakmap_proto: HeapPtr32,
     pub weakset_proto: HeapPtr32,
+    pub weakref_proto: HeapPtr32,
     pub symbol_proto: HeapPtr32,
     pub bigint_proto: HeapPtr32,
     pub date_proto: HeapPtr32,
@@ -86,6 +87,7 @@ pub struct Intrinsics {
     pub set_ctor: HeapPtr32,
     pub weakmap_ctor: HeapPtr32,
     pub weakset_ctor: HeapPtr32,
+    pub weakref_ctor: HeapPtr32,
     pub symbol_ctor: HeapPtr32,
     pub bigint_ctor: HeapPtr32,
     pub proxy_ctor: HeapPtr32,
@@ -94,7 +96,7 @@ pub struct Intrinsics {
 }
 
 impl Intrinsics {
-    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; 54] {
+    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; 56] {
         [
             &mut self.global_obj,
             &mut self.object_proto,
@@ -118,6 +120,7 @@ impl Intrinsics {
             &mut self.set_proto,
             &mut self.weakmap_proto,
             &mut self.weakset_proto,
+            &mut self.weakref_proto,
             &mut self.symbol_proto,
             &mut self.bigint_proto,
             &mut self.date_proto,
@@ -146,6 +149,7 @@ impl Intrinsics {
             &mut self.set_ctor,
             &mut self.weakmap_ctor,
             &mut self.weakset_ctor,
+            &mut self.weakref_ctor,
             &mut self.symbol_ctor,
             &mut self.bigint_ctor,
             &mut self.proxy_ctor,
@@ -155,26 +159,26 @@ impl Intrinsics {
 
     pub fn to_u32_vec(&self) -> Vec<u32> {
         let mut copy = *self;
-        let mut out = Vec::with_capacity(62);
+        let mut out = Vec::with_capacity(64);
         for p in copy.all_ptrs_mut() {
-            out.push(p.0);
+            out.push(p.offset());
         }
         for s in self.typeof_strs {
-            out.push(s.0);
+            out.push(s.offset());
         }
         out
     }
 
     pub fn from_u32_slice(slice: &[u32]) -> Option<Self> {
-        if slice.len() != 62 {
+        if slice.len() != 64 {
             return None;
         }
         let mut intr = Self::default();
         for (dst, &v) in intr.all_ptrs_mut().into_iter().zip(slice.iter()) {
-            *dst = HeapPtr32::new(v);
+            *dst = HeapPtr32::try_new(v)?;
         }
-        for (i, &v) in slice[54..62].iter().enumerate() {
-            intr.typeof_strs[i] = HeapPtr32::new(v);
+        for (i, &v) in slice[56..64].iter().enumerate() {
+            intr.typeof_strs[i] = HeapPtr32::try_new(v)?;
         }
         Some(intr)
     }
@@ -398,6 +402,7 @@ pub struct VmConfig {
     pub nested_overdraw_cap: u64,
     pub lockdown: bool,
     pub allow_eval: bool,
+    pub host_env: HostEnv,
 }
 
 impl Default for VmConfig {
@@ -408,6 +413,7 @@ impl Default for VmConfig {
             nested_overdraw_cap: DEFAULT_NESTED_OVERDRAW_CAP,
             lockdown: true,
             allow_eval: false,
+            host_env: HostEnv::default(),
         }
     }
 }
@@ -441,6 +447,9 @@ pub struct Vm {
     pub profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
     pub locked_down: bool,
     pub allow_eval: bool,
+    pub host_env: HostEnv,
+    #[cfg(feature = "intl")]
+    pub(crate) intl_state: crate::intl_bridge::IntlState,
     pub start_instant: std::time::Instant,
     pub rng_state: u64,
     pub print_sink: Option<PrintSinkFn>,
@@ -573,6 +582,9 @@ impl Vm {
             profiler: None,
             locked_down: false,
             allow_eval: cfg.allow_eval,
+            host_env: cfg.host_env,
+            #[cfg(feature = "intl")]
+            intl_state: crate::intl_bridge::IntlState::default(),
             start_instant: std::time::Instant::now(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
             print_sink: None,
@@ -917,6 +929,7 @@ impl Vm {
             self.roots.intrinsics.set_proto,
             self.roots.intrinsics.weakmap_proto,
             self.roots.intrinsics.weakset_proto,
+            self.roots.intrinsics.weakref_proto,
             self.roots.intrinsics.symbol_proto,
             self.roots.intrinsics.bigint_proto,
             self.roots.intrinsics.date_proto,
@@ -926,6 +939,7 @@ impl Vm {
             self.roots.intrinsics.set_ctor,
             self.roots.intrinsics.weakmap_ctor,
             self.roots.intrinsics.weakset_ctor,
+            self.roots.intrinsics.weakref_ctor,
             self.roots.intrinsics.symbol_ctor,
             self.roots.intrinsics.bigint_ctor,
             self.roots.intrinsics.proxy_ctor,
@@ -936,9 +950,73 @@ impl Vm {
                 object::freeze_intrinsic(self, ptr);
             }
         }
+        #[cfg(feature = "intl")]
+        crate::intl_bridge::lockdown_intl_intrinsics(self);
         self.shapes.bump_proto_epoch();
         self.locked_down = true;
         self.sync_state_from_heap();
+    }
+
+    /// Read deterministic realm host environment (clock, default locale, time zone offset).
+    #[inline]
+    pub fn host_env(&self) -> &HostEnv {
+        &self.host_env
+    }
+
+    /// Mutably borrow the realm host environment (e.g., to advance a fixed replay clock).
+    #[inline]
+    pub fn host_env_mut(&mut self) -> &mut HostEnv {
+        &mut self.host_env
+    }
+
+    /// Read current UTC epoch milliseconds from the realm's `HostEnv::clock`.
+    #[inline]
+    pub fn now_ms(&self) -> i64 {
+        self.host_env.clock.now_ms()
+    }
+
+    /// If `val` is a rejected `Promise`, return its rejection reason `Value`.
+    pub fn promise_rejection(&self, val: Value) -> Option<Value> {
+        let ptr = val.as_ptr().filter(|_| val.is_object())?;
+        let pr = unsafe { &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::PromiseCell) };
+        if pr.header.kind() == Some(CellKind::Promise)
+            && pr.header.aux() == crate::promise::PROMISE_REJECTED
+        {
+            Some(self.unpack_small_value(pr.result))
+        } else {
+            None
+        }
+    }
+
+    /// Read always-on separate minor/major GC pause telemetry from this realm's heap.
+    ///
+    /// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — Vm::heap_stats()
+    #[inline]
+    pub fn heap_stats(&self) -> ibex_heap::HeapStats {
+        self.heap.stats()
+    }
+
+    /// Explicit deterministic between-turn `WeakRef` clearing checkpoint:
+    /// runs a compacting major GC treating `WeakRef` target slots as weak after the strong +
+    /// ephemeron fixpoint, clears unmarked targets to `undefined`, and rewrites surviving targets
+    /// to their evacuated addresses. Returns the number of cleared `WeakRef` cells.
+    ///
+    /// Refuses execution if a JS frame is currently active or fuel-paused.
+    ///
+    /// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — Vm::clear_weak_refs()
+    pub fn clear_weak_refs(&mut self) -> Result<usize, VmError> {
+        if self.is_module_paused_or_active() {
+            return Err(VmError::Internal(
+                "cannot clear WeakRefs while JS module frame is active or fuel-paused".into(),
+            ));
+        }
+        self.sync_heap_from_state();
+        let cleared = self
+            .heap
+            .collect_major_clearing_weak_refs(&mut self.roots)
+            .map_err(|_| VmError::OutOfMemory)?;
+        self.sync_state_from_heap();
+        Ok(cleared)
     }
 
     /// Expose a global property on `globalThis` (used by host/tests to inject a `HostCap` or API).

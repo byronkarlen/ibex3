@@ -427,7 +427,7 @@ impl CompiledRegExp {
         let len = input.len();
         let mut sp = start;
         match input {
-            RegExpInput::Latin1(b) if !icase && cc.specials == 0 => {
+            RegExpInput::Latin1(b) if !icase && cc.specials == 0 && cc.unicode_props.is_empty() => {
                 let bits = cc.ascii_bits;
                 let neg = cc.negated;
                 let has_ranges = !cc.ranges.is_empty();
@@ -449,7 +449,7 @@ impl CompiledRegExp {
                     sp += 1;
                 }
             }
-            RegExpInput::Utf16(b) if !icase && cc.specials == 0 => {
+            RegExpInput::Utf16(b) if !icase && cc.specials == 0 && cc.unicode_props.is_empty() => {
                 let bits = cc.ascii_bits;
                 let neg = cc.negated;
                 let has_ranges = !cc.ranges.is_empty();

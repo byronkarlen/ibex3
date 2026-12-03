@@ -13,6 +13,7 @@ mod ir;
 mod loops;
 mod lower;
 mod modules;
+mod modules_bundle;
 mod object_rest;
 mod opt;
 mod pattern;
@@ -128,8 +129,24 @@ pub(crate) fn compile_parsed<'a>(
     semantic: Semantic<'a>,
     filename: &str,
 ) -> Result<Vec<u8>> {
+    compile_parsed_with_url(
+        source,
+        program,
+        semantic,
+        filename,
+        modules_bundle::filename_to_url(filename),
+    )
+}
+
+pub(crate) fn compile_parsed_with_url<'a>(
+    source: &str,
+    program: &'a Program<'a>,
+    semantic: Semantic<'a>,
+    filename: &str,
+    module_url: String,
+) -> Result<Vec<u8>> {
     let line_index = debug_info::LineIndex::new(source);
-    let analysis = scope::Analysis::new(program, semantic)?;
+    let analysis = scope::Analysis::new_single(program, semantic, module_url)?;
     let mut module = ModuleBuilder::new();
     let mut pools = pool::Pools::default();
     // Atom operands have only 16 bits. Reserve all names before arbitrary string literals.
@@ -164,6 +181,8 @@ pub(crate) fn compile_parsed<'a>(
 mod es2024_tests;
 #[cfg(test)]
 mod hardening_tests;
+#[cfg(test)]
+mod modules_tests;
 #[cfg(test)]
 mod optimization_tests;
 #[cfg(test)]

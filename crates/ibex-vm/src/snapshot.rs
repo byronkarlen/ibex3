@@ -19,7 +19,7 @@ use ibex_heap::{
     CollectionCell, DoubleArrayCell, ExternalPayload, FLAG_EXTERNAL, FLAG_FORWARDED,
     FLAG_HOST_ARENA, FLAG_TWO_BYTE, NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell,
     SmallValueArrayCell, StringExternalCell, StringInlineCell, TEMPLATE_END, TypedArrayCell,
-    UpvalCell, align8,
+    UpvalCell, WeakRefCell, align8,
 };
 use ibex_value::{
     ETAG_BOOL, ETAG_EMPTY, ETAG_HOST_CAP, ETAG_MASK, ETAG_NULL, ETAG_SYMBOL, ETAG_UNDEFINED,
@@ -265,6 +265,10 @@ fn scan_live_cells_for_snapshot(vm: &Vm) -> Result<Vec<HeapPtr32>, VmError> {
             | CellKind::WeakMap
             | CellKind::WeakSet
             | CellKind::Proxy => {}
+            CellKind::WeakRef => {
+                let wr = unsafe { &*(p as *const WeakRefCell) };
+                check_sv(wr.target);
+            }
         }
     });
     if let Some(e) = err {
@@ -550,19 +554,10 @@ fn rd_i64_le(buf: &[u8], off: usize) -> i64 {
 fn is_object_family(kind: CellKind) -> bool {
     matches!(
         kind,
-        CellKind::Object
-            | CellKind::Array
-            | CellKind::Closure
-            | CellKind::NativeFn
-            | CellKind::ArrayBuffer
-            | CellKind::TypedArray
-            | CellKind::Promise
-            | CellKind::Map
-            | CellKind::Set
-            | CellKind::WeakMap
-            | CellKind::WeakSet
-            | CellKind::RegExp
-            | CellKind::Proxy
+        CellKind::Object | CellKind::Array | CellKind::Closure | CellKind::NativeFn
+            | CellKind::ArrayBuffer | CellKind::TypedArray | CellKind::Promise
+            | CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet
+            | CellKind::RegExp | CellKind::Proxy | CellKind::WeakRef
     )
 }
 
@@ -919,6 +914,7 @@ fn validate_snapshot_image(
                     core::mem::size_of::<RegExpCell>()
                 }
                 CellKind::Proxy => core::mem::size_of::<ProxyCell>(),
+                CellKind::WeakRef => core::mem::size_of::<WeakRefCell>(),
             };
             let sz = align8(raw_sz);
             if off.checked_add(sz).is_none_or(|e| e > buf.len()) {
@@ -1078,16 +1074,21 @@ fn validate_snapshot_image(
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 8)?, true, is_object_family, "Proxy.target")?;
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 12)?, true, is_object_family, "Proxy.handler")?;
             }
+            CellKind::WeakRef => {
+                validate_ptr_kind(&cells, rd_ptr(buf, off + 8)?, true, is_object_family, "WeakRef.proto")?;
+                validate_small_value(&cells, SmallValue(rd_u32_le(buf, off + 12)))?;
+                validate_ptr_kind(&cells, rd_ptr(buf, off + 16)?, true, |k| k == CellKind::Object, "WeakRef.props")?;
+            }
         }
     }
 
     // Pass C: validate all root offsets (intrinsics, atoms, regexps, mod_strings, bound_callbacks).
     validate_ptr_kind(&cells, intrinsics.global_obj, false, |k| k == CellKind::Object, "intrinsics.global_obj")?;
     let intr_all = intrinsics.to_u32_vec();
-    for &p in &intr_all[..54] {
+    for &p in &intr_all[..56] {
         validate_ptr_kind(&cells, HeapPtr32::new(p), true, is_object_family, "intrinsics")?;
     }
-    for &p in &intr_all[54..62] {
+    for &p in &intr_all[56..64] {
         validate_ptr_kind(&cells, HeapPtr32::new(p), true, is_string_kind, "intrinsics.typeof_strs")?;
     }
     for &c in &atoms.cells {
@@ -1166,7 +1167,7 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
 
     // 1. Intrinsics
     let intr_len = r.u32()? as usize;
-    if intr_len != 62 {
+    if intr_len != 64 {
         return Err(VmError::Verify("invalid IBS0 intrinsics table".into()));
     }
     let mut intr_vec = Vec::with_capacity(intr_len);

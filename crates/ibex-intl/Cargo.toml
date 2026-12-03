@@ -1,0 +1,14 @@
+[package]
+name = "ibex-intl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fixed_decimal = "0.7"
+icu_calendar = "2.3"
+icu_datetime = "2.3"
+icu_decimal = "2.3"
+icu_locale = "2.3"
+icu_time = "2.3"
+writeable = "0.6"

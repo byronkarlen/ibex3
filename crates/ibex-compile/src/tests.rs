@@ -381,7 +381,7 @@ fn syntax_and_unsupported_constructs_return_errors() {
         "function (",
         "async function* f(){yield 1;}",
         "function f(...a){return a;} f(1); f(1,2);",
-        "const f=()=>import('x');",
+        "function* g(){ yield* [1]; }",
     ] {
         assert!(
             compile_source(source, &CompileOptions::default()).is_err(),

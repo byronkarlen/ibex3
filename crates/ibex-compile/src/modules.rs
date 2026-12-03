@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ibex_bc::{FuncBuild, ModuleBuilder, Opcode, verify_function, verify_module_header};
+use ibex_bc::{FuncBuild, ModuleBuilder, verify_function, verify_module_header};
 use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, ast::*};
 use oxc_parser::Parser;
@@ -22,23 +22,38 @@ use oxc_span::{GetSpan, SourceType};
 use crate::{
     CompileError, CompileOptions, Result,
     debug_info::LineIndex,
-    ir::Ir,
     lower::Lower,
+    modules_bundle::{
+        BundleHelperIds, build_bundle_entry, build_import_lazy_fn, build_resolve_ns_fn,
+        build_run_dep_fn, path_to_file_url,
+    },
     pool::Pools,
     scope::{Analysis, ImportTarget, ModuleExport, ModulePlan, Unit},
 };
 
-/// Compile an entry file and its relative static imports directly from per-file Oxc ASTs.
-/// Package resolution, dynamic import, and cyclic module evaluation require a host module loader.
+/// Compile an entry file and its relative static & lazy-literal `import("./...")` dependencies
+/// directly from per-file Oxc ASTs into a single zero-duplication `.ibc` bundle.
+///
+/// @ref LLP 0005.005#1-static-bundle-lazy-import-acyclic-top-level-await-and-importmeta — static-bundle lazy import & acyclic TLA
 pub fn compile_file(path: &Path, options: &CompileOptions) -> Result<Vec<u8>> {
     let allocator = Allocator::default();
     let mut graph = Graph::new(&allocator);
-    let entry = graph.load(path, options.is_typescript)?;
-    if graph.files.len() == 1 && graph.files[entry].dependencies.is_empty() {
+    let entry = graph.load_graph(path, options.is_typescript)?;
+    if graph.files.len() == 1
+        && graph.files[entry].dependencies.is_empty()
+        && graph.files[entry].dynamic_imports.is_empty()
+    {
         let file = graph.files.pop().unwrap();
         let entry_name = path.to_string_lossy().into_owned();
-        return crate::compile_parsed(file.source, file.program, file.semantic, &entry_name)
-            .map_err(|e| CompileError::new(format!("{entry_name}: {e}")));
+        let url = path_to_file_url(&file.path);
+        return crate::compile_parsed_with_url(
+            file.source,
+            file.program,
+            file.semantic,
+            &entry_name,
+            url,
+        )
+        .map_err(|e| CompileError::new(format!("{entry_name}: {e}")));
     }
     graph.compile_bundle(path, entry)
 }
@@ -48,6 +63,8 @@ struct Graph<'a> {
     files: Vec<File<'a>>,
     ids: HashMap<PathBuf, usize>,
     visiting: HashSet<PathBuf>,
+    visiting_tla: Vec<(PathBuf, bool)>,
+    pending_dynamic: Vec<(usize, u32, PathBuf)>,
 }
 
 struct File<'a> {
@@ -56,6 +73,36 @@ struct File<'a> {
     program: &'a Program<'a>,
     semantic: Semantic<'a>,
     dependencies: HashMap<String, usize>,
+    static_dep_order: Vec<usize>,
+    dynamic_imports: HashMap<u32, usize>,
+    has_own_tla: bool,
+}
+
+fn has_top_level_await(semantic: &Semantic<'_>) -> bool {
+    let scoping = semantic.scoping();
+    semantic.nodes().iter().any(|n| {
+        if !matches!(n.kind(), AstKind::AwaitExpression(_)) {
+            return false;
+        }
+        !scoping
+            .scope_ancestors(n.scope_id())
+            .any(|s| {
+                let flags = scoping.scope_flags(s);
+                flags.is_function() || flags.is_class_static_block()
+            })
+    })
+}
+
+fn collect_literal_dynamic_imports(semantic: &Semantic<'_>) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for node in semantic.nodes().iter() {
+        if let AstKind::ImportExpression(ie) = node.kind()
+            && let Expression::StringLiteral(s) = &ie.source
+        {
+            out.push((ie.span.start, s.value.display().to_string()));
+        }
+    }
+    out
 }
 
 fn io_error(path: &Path, error: impl std::fmt::Display) -> CompileError {
@@ -69,21 +116,39 @@ impl<'a> Graph<'a> {
             files: Vec::new(),
             ids: HashMap::new(),
             visiting: HashSet::new(),
+            visiting_tla: Vec::new(),
+            pending_dynamic: Vec::new(),
         }
+    }
+
+    fn load_graph(&mut self, entry_path: &Path, typescript: bool) -> Result<usize> {
+        let entry = self.load(entry_path, typescript)?;
+        while let Some((from_id, span_start, resolved)) = self.pending_dynamic.pop() {
+            let target_id = self.load(&resolved, false)?;
+            self.files[from_id].dynamic_imports.insert(span_start, target_id);
+        }
+        Ok(entry)
     }
 
     fn load(&mut self, path: &Path, typescript: bool) -> Result<usize> {
         let path = path.canonicalize().map_err(|e| io_error(path, e))?;
         if self.visiting.contains(&path) {
-            return Err(io_error(
-                &path,
-                "cyclic static imports require a host module loader",
-            ));
+            let cycle_start = self
+                .visiting_tla
+                .iter()
+                .position(|(p, _)| *p == path)
+                .unwrap_or(0);
+            let cycle_has_tla = self.visiting_tla[cycle_start..].iter().any(|&(_, tla)| tla);
+            let msg = if cycle_has_tla {
+                "cyclic top-level await is not supported in static bundles"
+            } else {
+                "cyclic static imports require a host module loader"
+            };
+            return Err(io_error(&path, msg));
         }
         if let Some(&id) = self.ids.get(&path) {
             return Ok(id);
         }
-        self.visiting.insert(path.clone());
         let raw = std::fs::read_to_string(&path).map_err(|e| io_error(&path, e))?;
         let source: &'a str = self.allocator.alloc_str(&raw);
         let ty = SourceType::from_path(&path)
@@ -122,7 +187,14 @@ impl<'a> Graph<'a> {
                     .join("\n"),
             ));
         }
+        let own_tla = has_top_level_await(&built.semantic);
+        let dyn_literals = collect_literal_dynamic_imports(&built.semantic);
+
+        self.visiting.insert(path.clone());
+        self.visiting_tla.push((path.clone(), own_tla));
+
         let mut dependencies = HashMap::new();
+        let mut static_dep_order = Vec::new();
         for statement in &program.body {
             let specifier = match statement {
                 Statement::ImportDeclaration(d) if !d.import_kind.is_type() => Some(&d.source),
@@ -133,27 +205,52 @@ impl<'a> Graph<'a> {
             if let Some(specifier) = specifier {
                 let specifier = specifier.value.display().to_string();
                 if !specifier.starts_with('.') {
+                    self.visiting.remove(&path);
+                    self.visiting_tla.pop();
                     return Err(io_error(
                         &path,
                         format!("package import {specifier:?} requires a host module resolver"),
                     ));
                 }
                 let base = path.parent().unwrap().join(&specifier);
-                let resolved = resolve(&base)
-                    .ok_or_else(|| io_error(&path, format!("cannot resolve {specifier:?}")))?;
-                let id = self.load(&resolved, false)?;
-                dependencies.insert(specifier, id);
+                let resolved = match resolve(&base) {
+                    Some(r) => r,
+                    None => {
+                        self.visiting.remove(&path);
+                        self.visiting_tla.pop();
+                        return Err(io_error(&path, format!("cannot resolve {specifier:?}")));
+                    }
+                };
+                let dep_id = self.load(&resolved, false)?;
+                dependencies.insert(specifier, dep_id);
+                if !static_dep_order.contains(&dep_id) {
+                    static_dep_order.push(dep_id);
+                }
             }
         }
-        let id = self.files.len();
-        self.ids.insert(path.clone(), id);
         self.visiting.remove(&path);
+        self.visiting_tla.pop();
+
+        let id = self.files.len();
+        for (span_start, spec) in dyn_literals {
+            if spec.starts_with('.') {
+                let base = path.parent().unwrap().join(&spec);
+                let resolved = resolve(&base)
+                    .ok_or_else(|| io_error(&path, format!("cannot resolve {spec:?}")))?;
+                self.pending_dynamic.push((id, span_start, resolved));
+            }
+        }
+
+        self.ids.insert(path.clone(), id);
         self.files.push(File {
             path,
             source,
             program,
             semantic: built.semantic,
             dependencies,
+            static_dep_order,
+            dynamic_imports: HashMap::new(),
+            has_own_tla: own_tla,
         });
         Ok(id)
     }
@@ -190,6 +287,19 @@ impl<'a> Graph<'a> {
             })
         });
 
+        // 2b. Propagate async-module status across the static dependency DAG.
+        let mut is_async: Vec<bool> = self.files.iter().map(|f| f.has_own_tla).collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (id, file) in self.files.iter().enumerate() {
+                if !is_async[id] && file.static_dep_order.iter().any(|&dep| is_async[dep]) {
+                    is_async[id] = true;
+                    changed = true;
+                }
+            }
+        }
+
         // 3. Build per-file ModulePlans.
         let mut plans = Vec::with_capacity(num_files);
         for (id, file) in self.files.iter().enumerate() {
@@ -197,8 +307,10 @@ impl<'a> Graph<'a> {
             plans.push(build_module_plan(
                 file,
                 id,
+                num_files,
                 &meta,
                 &star_bindings,
+                &is_async,
                 any_uses_arguments,
             )?);
         }
@@ -222,7 +334,7 @@ impl<'a> Graph<'a> {
             .zip(semantics)
             .zip(plans)
         {
-            analyses.push(Analysis::new_with_module(prog, sem, Some(plan))?);
+            analyses.push(Analysis::new_with_module(prog, sem, Some(plan), String::new())?);
         }
         let bundle_max_ctor_arity = analyses
             .iter()
@@ -237,6 +349,22 @@ impl<'a> Graph<'a> {
         let mut module = ModuleBuilder::new();
         let mut pools = Pools::default();
         let mut all_atoms = Vec::<String>::new();
+        all_atoms.extend(
+            [
+                "Object",
+                "create",
+                "defineProperty",
+                "enumerable",
+                "get",
+                "Promise",
+                "resolve",
+                "reject",
+                "then",
+                "TypeError",
+                "url",
+            ]
+            .map(str::to_string),
+        );
         if any_uses_arguments {
             all_atoms.extend(
                 ["Function", "prototype", "call", "apply", "Reflect"].map(str::to_string),
@@ -261,9 +389,16 @@ impl<'a> Graph<'a> {
         // 6. Compute function ID bases:
         //    fn#0 = bundle bootstrap
         //    fn#1 = shared ArgsPrepare (only if any_uses_arguments)
+        //    next 3 = bundle runtime helpers (run_dep, import_lazy, resolve_ns)
         //    then each module's functions contiguously.
         let args_prep_fn_id: Option<u16> = any_uses_arguments.then_some(1);
-        let mut cursor: usize = if any_uses_arguments { 2 } else { 1 };
+        let helper_base: u16 = if any_uses_arguments { 2 } else { 1 };
+        let helpers = BundleHelperIds {
+            run_dep: helper_base,
+            import_lazy: helper_base + 1,
+            resolve_ns: helper_base + 2,
+        };
+        let mut cursor: usize = (helper_base + 3) as usize;
         let mut fn_bases = Vec::with_capacity(num_files);
         for analysis in &analyses {
             if cursor + analysis.functions.len() > u16::MAX as usize + 1 {
@@ -274,7 +409,14 @@ impl<'a> Graph<'a> {
         }
 
         // 7. Emit fn#0: bundle bootstrap entry function.
-        let bootstrap = build_bundle_entry(&mut module, &mut pools, &fn_bases, args_prep_fn_id)?;
+        let bootstrap = build_bundle_entry(
+            &mut module,
+            &mut pools,
+            &fn_bases,
+            entry_idx,
+            args_prep_fn_id,
+            helpers,
+        )?;
         let boot_id = module.add_function(bootstrap);
         debug_assert_eq!(boot_id, 0);
         module.set_func_source_file_id(boot_id, entry_file_str);
@@ -287,6 +429,22 @@ impl<'a> Graph<'a> {
             debug_assert_eq!(prep_id, 1);
             module.set_func_source_file_id(prep_id, entry_file_str);
         }
+
+        // 8b. Emit bundle module-loader helpers (run_dep, import_lazy, resolve_ns).
+        let run_dep_fn = build_run_dep_fn(&mut module, any_uses_arguments)?;
+        let run_dep_id = module.add_function(run_dep_fn);
+        debug_assert_eq!(run_dep_id, helpers.run_dep);
+        module.set_func_source_file_id(run_dep_id, entry_file_str);
+
+        let import_lazy_fn = build_import_lazy_fn(&mut module, helpers.resolve_ns)?;
+        let import_lazy_id = module.add_function(import_lazy_fn);
+        debug_assert_eq!(import_lazy_id, helpers.import_lazy);
+        module.set_func_source_file_id(import_lazy_id, entry_file_str);
+
+        let resolve_ns_fn = build_resolve_ns_fn(&mut module)?;
+        let resolve_ns_id = module.add_function(resolve_ns_fn);
+        debug_assert_eq!(resolve_ns_id, helpers.resolve_ns);
+        module.set_func_source_file_id(resolve_ns_id, entry_file_str);
 
         // 9. Compile each module directly from its own AST, LineIndex, and source_file_str.
         let entry_canon = &paths[entry_idx];
@@ -321,60 +479,6 @@ impl<'a> Graph<'a> {
         }
         Ok(bytes)
     }
-}
-
-fn build_bundle_entry(
-    module: &mut ModuleBuilder,
-    _pools: &mut Pools,
-    fn_bases: &[u16],
-    args_prep_fn_id: Option<u16>,
-) -> Result<FuncBuild> {
-    let mut ir = Ir::default();
-    // r0 = modules_arr, r1 = args_state (if needed), r2 = scratch1, r3 = scratch2
-    let mods_arr = 0u8;
-    let args_state = 1u8;
-    let tmp = 2u8;
-    let ign = 3u8;
-
-    let [lo, hi] = (fn_bases.len() as u16).to_le_bytes();
-    ir.emit(Opcode::NewArray, &[mods_arr, lo, hi]);
-    for _ in 0..fn_bases.len() {
-        ir.emit(Opcode::NewObject, &[tmp, 4]);
-        ir.emit(Opcode::ArrayPush, &[mods_arr, tmp]);
-    }
-    if let Some(prep_id) = args_prep_fn_id {
-        let [lo, hi] = 3u16.to_le_bytes();
-        ir.emit(Opcode::NewArray, &[args_state, lo, hi]);
-        ir.emit(Opcode::LoadUndef, &[tmp]);
-        ir.emit(Opcode::ArrayPush, &[args_state, tmp]);
-        ir.emit(Opcode::ArrayPush, &[args_state, tmp]);
-        let [pa, pb] = prep_id.to_le_bytes();
-        ir.emit(Opcode::NewClosure, &[tmp, pa, pb, 0]);
-        ir.emit(Opcode::ArrayPush, &[args_state, tmp]);
-    }
-    for &base in fn_bases {
-        let [a, b] = base.to_le_bytes();
-        ir.emit(Opcode::NewClosure, &[tmp, a, b, 0]);
-        if args_prep_fn_id.is_some() {
-            ir.emit(Opcode::Call2, &[ign, tmp, mods_arr, args_state]);
-        } else {
-            ir.emit(Opcode::Call1, &[ign, tmp, mods_arr]);
-        }
-    }
-    ir.emit(Opcode::RetUndef, &[]);
-    let mut max_regs = 4u16;
-    let empty = LineIndex::new("");
-    let (code, handlers, _) = ir.finish(0, 0, &mut max_regs, &empty)?;
-    Ok(FuncBuild {
-        name_str: module.intern_string("<ibex-module-graph>"),
-        num_regs: max_regs.max(1),
-        num_params: 0,
-        num_ics: 0,
-        num_upvalues: 0,
-        flags: 0,
-        code,
-        handlers,
-    })
 }
 
 fn build_shared_args_prepare(
@@ -646,8 +750,10 @@ fn analyze_module(file: &File<'_>, id: usize) -> Result<ModuleMeta> {
 fn build_module_plan(
     file: &File<'_>,
     id: usize,
+    num_modules: usize,
     meta: &[ModuleMeta],
     star_bindings: &[(String, usize)],
+    is_async_table: &[bool],
     shared_args_state: bool,
 ) -> Result<ModulePlan> {
     let semantic = &file.semantic;
@@ -841,10 +947,21 @@ fn build_module_plan(
         });
     }
 
+    let static_deps = file
+        .static_dep_order
+        .iter()
+        .map(|&dep| (dep, is_async_table[dep]))
+        .collect();
+
     Ok(ModulePlan {
         mod_id: id,
+        num_modules,
+        module_url: path_to_file_url(&file.path),
         imports,
         exports,
+        static_deps,
+        dynamic_imports: file.dynamic_imports.clone(),
+        is_async: is_async_table[id],
         shared_args_state,
     })
 }

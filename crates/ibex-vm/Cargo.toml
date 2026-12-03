@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+intl = ["dep:ibex-intl"]
+
 [dependencies]
 ibex-value = { path = "../ibex-value" }
 ibex-bc = { path = "../ibex-bc" }
 ibex-heap = { path = "../ibex-heap" }
+ibex-intl = { path = "../ibex-intl", optional = true }
 
 [build-dependencies]
 cc = "1"

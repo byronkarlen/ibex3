@@ -12,7 +12,7 @@ use crate::collections::{
 };
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_has, array_len,
-    array_push, array_set_length, get_prop_by_atom, prototype_of, put_own_prop_unchecked,
+    array_push, array_set_length, get_prop_by_atom, prototype_of,
     put_prop_with_ic, set_prototype_of, to_int32, value_to_number,
 };
 use crate::promise::{
@@ -780,40 +780,66 @@ pub fn call_builtin_extra(
             }
             Ok(Value::from_f64(sum.sqrt()))
         }
-        // Date constructor & methods
-        BuiltinId::DateCtor => {
-            let ms = if args.is_empty() {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as f64)
-                    .unwrap_or(0.0)
-            } else {
-                value_to_number(vm, args[0])
-            };
-            let dp = vm.roots.intrinsics.date_proto;
-            let obj = alloc_object_with_proto(vm, dp, 2).map_err(|_| vm.make_range_error("Out of memory"))?;
-            let r = vm.push_root(Value::from_object(obj));
-            let a_ms = vm.roots.atoms.intern("\0@date_ms");
-            put_own_prop_unchecked(vm, vm.root_at(r).as_ptr().unwrap(), a_ms, Value::from_f64(ms))
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let out = vm.root_at(r);
-            vm.pop_roots(r);
-            Ok(out)
+        // Complete Date constructor, static methods, UTC/local getters/setters, & ES-262 locale fallbacks
+        BuiltinId::DateCtor
+        | BuiltinId::DateGetTime
+        | BuiltinId::DateToISOString
+        | BuiltinId::DateUtc
+        | BuiltinId::DateParse
+        | BuiltinId::DateGetUtcFullYear
+        | BuiltinId::DateGetUtcMonth
+        | BuiltinId::DateGetUtcDate
+        | BuiltinId::DateGetUtcDay
+        | BuiltinId::DateGetUtcHours
+        | BuiltinId::DateGetUtcMinutes
+        | BuiltinId::DateGetUtcSeconds
+        | BuiltinId::DateGetUtcMilliseconds
+        | BuiltinId::DateGetFullYear
+        | BuiltinId::DateGetMonth
+        | BuiltinId::DateGetDate
+        | BuiltinId::DateGetDay
+        | BuiltinId::DateGetHours
+        | BuiltinId::DateGetMinutes
+        | BuiltinId::DateGetSeconds
+        | BuiltinId::DateGetMilliseconds
+        | BuiltinId::DateGetTimezoneOffset
+        | BuiltinId::DateSetTime
+        | BuiltinId::DateSetUtcMilliseconds
+        | BuiltinId::DateSetUtcSeconds
+        | BuiltinId::DateSetUtcMinutes
+        | BuiltinId::DateSetUtcHours
+        | BuiltinId::DateSetUtcDate
+        | BuiltinId::DateSetUtcMonth
+        | BuiltinId::DateSetUtcFullYear
+        | BuiltinId::DateSetMilliseconds
+        | BuiltinId::DateSetSeconds
+        | BuiltinId::DateSetMinutes
+        | BuiltinId::DateSetHours
+        | BuiltinId::DateSetDate
+        | BuiltinId::DateSetMonth
+        | BuiltinId::DateSetFullYear
+        | BuiltinId::DateToUtcString
+        | BuiltinId::DateToDateString
+        | BuiltinId::DateToTimeString
+        | BuiltinId::DateToString
+        | BuiltinId::DateToJson
+        | BuiltinId::DateToLocaleString
+        | BuiltinId::DateToLocaleDateString
+        | BuiltinId::DateToLocaleTimeString
+        | BuiltinId::StringLocaleCompare
+        | BuiltinId::NumberToLocaleString
+        | BuiltinId::ArrayToLocaleString => {
+            crate::date::dispatch_date_and_locale(vm, id, this, args)
         }
-        BuiltinId::DateGetTime => {
-            let a_ms = vm.roots.atoms.intern("\0@date_ms");
-            let v = get_prop_by_atom(vm, this, a_ms);
-            Ok(if v.is_number() { v } else { Value::NAN })
-        }
-        BuiltinId::DateToISOString => {
-            let a_ms = vm.roots.atoms.intern("\0@date_ms");
-            let ms = get_prop_by_atom(vm, this, a_ms).as_f64().unwrap_or(f64::NAN);
-            if !ms.is_finite() {
-                return Err(vm.make_range_error("Invalid time value"));
-            }
-            let iso = format_epoch_ms_iso(ms as i64);
-            let p = vm.alloc_str(&iso).map_err(|_| vm.make_range_error("Out of memory"))?;
-            Ok(Value::from_string(p))
+        #[cfg(feature = "intl")]
+        BuiltinId::IntlGetCanonicalLocales
+        | BuiltinId::IntlNumberFormatCtor
+        | BuiltinId::IntlNumberFormatFormat
+        | BuiltinId::IntlNumberFormatResolvedOptions
+        | BuiltinId::IntlDateTimeFormatCtor
+        | BuiltinId::IntlDateTimeFormatFormat
+        | BuiltinId::IntlDateTimeFormatResolvedOptions => {
+            crate::intl_bridge::dispatch_intl(vm, id, this, args)
         }
         // URI encoding / decoding
         BuiltinId::EncodeURIComponent => {
@@ -909,30 +935,6 @@ fn flatten_into(vm: &mut Vm, val: Value, out_root: usize, depth: i32) -> Result<
     array_push(vm, vm.root_at(out_root).as_ptr().unwrap(), val)
         .map(|_| ())
         .map_err(|_| vm.make_range_error("Out of memory"))
-}
-
-fn format_epoch_ms_iso(epoch_ms: i64) -> String {
-    let secs = epoch_ms.div_euclid(1000);
-    let ms = epoch_ms.rem_euclid(1000);
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hh = rem / 3600;
-    let mm = (rem % 3600) / 60;
-    let ss = rem % 60;
-    // Howard Hinnant civil_from_days algorithm (exact proleptic Gregorian calendar!)
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    if m <= 2 {
-        y += 1;
-    }
-    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{ms:03}Z")
 }
 
 fn percent_encode(s: &str, full_uri: bool) -> String {

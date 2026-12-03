@@ -1,6 +1,7 @@
 //! Recursive-descent ES2024 RegExp parser and AST.
 
-use crate::regexp::{CharClass, FLAG_I, MAX_CAPTURES};
+use crate::regexp::{CharClass, FLAG_I, FLAG_U, MAX_CAPTURES};
+use crate::regexp_unicode::UnicodeProperty;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Ast {
@@ -66,6 +67,34 @@ impl Parser {
 
     fn icase(&self) -> bool {
         (self.flags & FLAG_I) != 0
+    }
+
+    fn unicode(&self) -> bool {
+        (self.flags & FLAG_U) != 0
+    }
+
+    fn parse_unicode_property(&mut self, negated: bool) -> Result<(UnicodeProperty, bool), String> {
+        if !self.unicode() {
+            return Err("Unicode property escapes require the 'u' flag in RegExp".into());
+        }
+        if self.bump() != Some(b'{' as u16) {
+            return Err("Invalid Unicode property escape in RegExp: expected '{'".into());
+        }
+        let mut spec = String::new();
+        while let Some(u) = self.bump() {
+            if u == b'}' as u16 {
+                if spec.is_empty() {
+                    return Err("Empty Unicode property escape in RegExp".into());
+                }
+                let prop = UnicodeProperty::parse(&spec)?;
+                return Ok((prop, negated));
+            }
+            if u > 0x7F {
+                return Err("Invalid character in Unicode property escape".into());
+            }
+            spec.push(u as u8 as char);
+        }
+        Err("Unterminated Unicode property escape in RegExp".into())
     }
 
     pub(crate) fn parse_disjunction(&mut self) -> Result<Ast, String> {
@@ -306,6 +335,15 @@ impl Parser {
                 cc.specials |= 32;
                 Ok(None)
             }
+            c if c == b'p' as u16 || c == b'P' as u16 => {
+                if self.unicode() || self.peek() == Some(b'{' as u16) {
+                    let (prop, neg) = self.parse_unicode_property(c == b'P' as u16)?;
+                    cc.unicode_props.push((prop, neg));
+                    Ok(None)
+                } else {
+                    Ok(Some(c))
+                }
+            }
             c if c == b'b' as u16 => Ok(Some(0x0008)),
             _ => Ok(Some(self.decode_char_escape(esc)?)),
         }
@@ -323,6 +361,16 @@ impl Parser {
             c if c == b'S' as u16 => Ok(Ast::Space(true)),
             c if c == b'b' as u16 => Ok(Ast::WordBoundary(false)),
             c if c == b'B' as u16 => Ok(Ast::WordBoundary(true)),
+            c if c == b'p' as u16 || c == b'P' as u16 => {
+                if self.unicode() || self.peek() == Some(b'{' as u16) {
+                    let (prop, neg) = self.parse_unicode_property(c == b'P' as u16)?;
+                    let mut cc = CharClass::new(false);
+                    cc.unicode_props.push((prop, neg));
+                    Ok(Ast::Class(cc))
+                } else {
+                    Ok(Ast::Lit(c))
+                }
+            }
             c if c == b'k' as u16 && self.peek() == Some(b'<' as u16) => {
                 self.pos += 1;
                 let name = self.parse_group_name()?;

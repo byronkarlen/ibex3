@@ -30,6 +30,7 @@ struct CliOptions {
     print_boot_ms: bool,
     print_fuel: bool,
     fuel_budget: Option<u64>,
+    max_heap_mb: Option<usize>,
     no_lockdown: bool,
     allow_eval: bool,
     print_stats: bool,
@@ -74,6 +75,23 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             arg if arg.starts_with("--fuel=") => {
                 let raw = &arg["--fuel=".len()..];
                 opts.fuel_budget = Some(parse_fuel_value(raw)?);
+            }
+            "--max-heap-mb" => {
+                if i + 1 >= args.len() {
+                    return Err("--max-heap-mb requires a positive integer value".to_string());
+                }
+                i += 1;
+                let mb = args[i]
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-heap-mb value {:?}: {e}", args[i]))?;
+                opts.max_heap_mb = Some(mb);
+            }
+            arg if arg.starts_with("--max-heap-mb=") => {
+                let raw = &arg["--max-heap-mb=".len()..];
+                let mb = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-heap-mb value {raw:?}: {e}"))?;
+                opts.max_heap_mb = Some(mb);
             }
             "--load-snapshot" | "--snapshot" => {
                 if i + 1 >= args.len() {
@@ -200,6 +218,7 @@ fn main() {
         print_boot_ms,
         print_fuel,
         fuel_budget,
+        max_heap_mb,
         no_lockdown,
         allow_eval,
         print_stats,
@@ -220,6 +239,9 @@ fn main() {
     }
     if let Some(f) = fuel_budget {
         cfg.fuel_budget = f;
+    }
+    if let Some(mb) = max_heap_mb {
+        cfg.max_heap_bytes = mb.saturating_mul(1024 * 1024);
     }
 
     let boot_t0 = Instant::now();
@@ -289,7 +311,14 @@ fn main() {
             }
         };
         match vm.run_module(bytes) {
-            Ok(v) => last_val = v,
+            Ok(v) => {
+                if let Some(reason) = vm.promise_rejection(v) {
+                    eprintln!("ibex3: uncaught rejection: {}", vm.format_value(reason));
+                    exit_code = 1;
+                } else {
+                    last_val = v;
+                }
+            }
             Err(e) => {
                 eprintln!("ibex3: {e}");
                 exit_code = 1;
@@ -371,10 +400,15 @@ fn main() {
         }
     }
     if print_stats {
+        let gs = vm.heap_stats();
         eprintln!(
-            "stats: minor_gcs={} major_gcs={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={}",
-            vm.heap.minor_gcs,
-            vm.heap.major_gcs,
+            "stats: minor_gcs={} minor_gc_total_us={} minor_gc_max_us={} major_gcs={} major_gc_total_us={} major_gc_max_us={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={}",
+            gs.minor_gc_count,
+            gs.minor_gc_total_us,
+            gs.minor_gc_max_us,
+            gs.major_gc_count,
+            gs.major_gc_total_us,
+            gs.major_gc_max_us,
             vm.slow_get_by_id_cnt,
             vm.slow_put_by_id_cnt,
             vm.slow_new_obj_cnt,

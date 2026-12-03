@@ -112,6 +112,7 @@ function executeIbc(blob, widths) {
     }
     throw Error('fell off bytecode');
   }
-  frame(u32(12),[],undefined,[]);
+  const entryResult=frame(u32(12),[],undefined,[]);
+  if(entryResult && typeof entryResult.then==='function')return entryResult.then(()=>globals.benchMain());
   return globals.benchMain();
 }
