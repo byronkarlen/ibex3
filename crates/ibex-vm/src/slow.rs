@@ -32,6 +32,10 @@ unsafe fn vm_from_state<'a>(state: *mut VmState) -> &'a mut Vm {
 
 #[inline(always)]
 fn set_throw(vm: &mut Vm, exc: Value) {
+    if vm.heap.is_poisoned() || vm.roots.atoms.is_oom() {
+        vm.state.status = DISPATCH_OOM;
+        return;
+    }
     vm.state.exception = exc;
     vm.state.status = DISPATCH_THROW;
 }
