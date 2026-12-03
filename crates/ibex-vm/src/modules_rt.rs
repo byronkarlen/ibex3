@@ -14,9 +14,6 @@ use ibex_bc::{
 };
 use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayKind};
 use ibex_value::{HeapPtr32, SmallValue, Value};
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::time::Instant;
 
 /// Bitmask of native runtime profiles enabled on a `Vm` instance (`LLP 0006.004`).
 ///
@@ -110,62 +107,6 @@ where
     }
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-struct VmIdentity {
-    state_addr: usize,
-    start_instant: Instant,
-    cage_base: usize,
-}
-
-struct VmCapState {
-    identity: VmIdentity,
-    profile: RuntimeProfile,
-    resolver: Option<Box<dyn CapabilityResolver>>,
-}
-
-thread_local! {
-    static VM_CAP_STATES: RefCell<HashMap<usize, VmCapState>> = RefCell::new(HashMap::new());
-}
-
-fn vm_identity(vm: &Vm) -> VmIdentity {
-    VmIdentity {
-        state_addr: (&*vm.state as *const crate::abi::VmState) as usize,
-        start_instant: vm.start_instant,
-        cage_base: vm.heap.cage_base() as usize,
-    }
-}
-
-fn with_vm_cap_state<R>(vm: &Vm, f: impl FnOnce(Option<&VmCapState>) -> R) -> R {
-    let id = vm_identity(vm);
-    VM_CAP_STATES.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some(entry) = map.get(&id.state_addr)
-            && entry.identity != id
-        {
-            map.remove(&id.state_addr);
-        }
-        f(map.get(&id.state_addr))
-    })
-}
-
-fn with_vm_cap_state_mut<R>(vm: &Vm, f: impl FnOnce(&mut VmCapState) -> R) -> R {
-    let id = vm_identity(vm);
-    VM_CAP_STATES.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some(entry) = map.get(&id.state_addr)
-            && entry.identity != id
-        {
-            map.remove(&id.state_addr);
-        }
-        let entry = map.entry(id.state_addr).or_insert_with(|| VmCapState {
-            identity: id,
-            profile: RuntimeProfile::default(),
-            resolver: None,
-        });
-        f(entry)
-    })
-}
-
 /// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.
 pub struct LoadedModule {
     pub bytes: Box<[u8]>,
@@ -229,12 +170,12 @@ impl Vm {
     ///
     /// @ref LLP 0006.004#6-ota-safe-only-pay-for-what-you-use-versioned-native-profiles--ibc-requires — native runtime profile check
     pub fn set_runtime_profile(&mut self, profile: RuntimeProfile) {
-        with_vm_cap_state_mut(self, |s| s.profile = profile);
+        self.runtime_profile = profile;
     }
 
     /// Return the currently configured native runtime profile for this `Vm`.
     pub fn runtime_profile(&self) -> RuntimeProfile {
-        with_vm_cap_state(self, |s| s.map_or_else(RuntimeProfile::default, |e| e.profile))
+        self.runtime_profile
     }
 
     /// Install a per-package capability resolver checked at `.ibc` load time and invoked by
@@ -242,12 +183,12 @@ impl Vm {
     ///
     /// @ref LLP 0006.005#3-unforgeable-attenuated-revocable-hostcap--generational-captable — per-package capability resolver
     pub fn set_cap_resolver(&mut self, resolver: Box<dyn CapabilityResolver>) {
-        with_vm_cap_state_mut(self, |s| s.resolver = Some(resolver));
+        self.capability_resolver = Some(resolver);
     }
 
     /// Remove any installed capability resolver from this `Vm`.
     pub fn clear_cap_resolver(&mut self) {
-        with_vm_cap_state_mut(self, |s| s.resolver = None);
+        self.capability_resolver = None;
     }
 
     /// Stage 1 load: O(1) header verification + append to module table, preserving all
@@ -274,22 +215,19 @@ impl Vm {
                 )));
             }
             if !manifest.capabilities.is_empty() {
-                with_vm_cap_state(self, |state| {
-                    let resolver = state.and_then(|s| s.resolver.as_deref()).ok_or_else(|| {
-                        let (pkg, cap) = &manifest.capabilities[0];
-                        VmError::Verify(format!(
-                            "module requires capability {cap:?} for package {pkg:?} but no capability resolver is installed"
-                        ))
-                    })?;
-                    for (pkg, cap) in &manifest.capabilities {
-                        if !resolver.allows(pkg, cap) {
-                            return Err(VmError::Verify(format!(
-                                "capability {cap:?} denied for package {pkg:?}"
-                            )));
-                        }
-                    }
-                    Ok(())
+                let resolver = self.capability_resolver.as_deref().ok_or_else(|| {
+                    let (pkg, cap) = &manifest.capabilities[0];
+                    VmError::Verify(format!(
+                        "module requires capability {cap:?} for package {pkg:?} but no capability resolver is installed"
+                    ))
                 })?;
+                for (pkg, cap) in &manifest.capabilities {
+                    if !resolver.allows(pkg, cap) {
+                        return Err(VmError::Verify(format!(
+                            "capability {cap:?} denied for package {pkg:?}"
+                        )));
+                    }
+                }
             }
         }
         let nf = view.header.num_functions as usize;
@@ -672,31 +610,15 @@ pub(crate) fn builtin_internal_throw_type_error(
 pub(crate) fn builtin_host_cap_resolve(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let pkg_id = vm.format_value(args.first().copied().unwrap_or(Value::UNDEFINED));
     let cap_spec = vm.format_value(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let id = vm_identity(vm);
-    let maybe_resolver = VM_CAP_STATES.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some(entry) = map.get_mut(&id.state_addr)
-            && entry.identity == id
-        {
-            entry.resolver.take()
-        } else {
-            None
-        }
-    });
-    let Some(mut resolver) = maybe_resolver else {
+    let Some(mut resolver) = vm.capability_resolver.take() else {
         return Err(vm.make_type_error(&format!(
             "no capability resolver installed for package {pkg_id:?} capability {cap_spec:?}"
         )));
     };
     let res = resolver.resolve(vm, &pkg_id, &cap_spec);
-    VM_CAP_STATES.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some(entry) = map.get_mut(&id.state_addr)
-            && entry.identity == id
-        {
-            entry.resolver = Some(resolver);
-        }
-    });
+    if vm.capability_resolver.is_none() {
+        vm.capability_resolver = Some(resolver);
+    }
     res
 }
 
