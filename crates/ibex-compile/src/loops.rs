@@ -38,6 +38,16 @@ impl<'a> Lower<'_, '_, 'a> {
         let step = self.ir.label();
         let end = self.ir.label();
         let labels = std::mem::take(&mut self.pending_labels);
+        if opt::static_truthiness(test) == Some(true) {
+            self.push_loop(end, top, labels);
+            self.ir.bind(top);
+            self.stmt(body)?;
+            self.ir.jump(top);
+            self.ir.bind(end);
+            self.controls.pop();
+            self.release(mark);
+            return Ok(());
+        }
         self.push_loop(end, step, labels);
         if !do_first {
             self.ir.jump(step);
@@ -414,6 +424,10 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     fn condition(&mut self, condition: &Expression<'a>, yes: Label, no: Label) -> Result<()> {
+        if let Some(truthy) = opt::static_truthiness(condition) {
+            self.ir.jump(if truthy { yes } else { no });
+            return Ok(());
+        }
         self.branch_condition(condition, yes, true)?;
         self.ir.jump(no);
         Ok(())
@@ -426,6 +440,12 @@ impl<'a> Lower<'_, '_, 'a> {
         when_true: bool,
     ) -> Result<()> {
         let condition = condition.without_parentheses();
+        if let Some(truthy) = opt::static_truthiness(condition) {
+            if truthy == when_true {
+                self.ir.jump(target);
+            }
+            return Ok(());
+        }
         if let Expression::UnaryExpression(e) = condition
             && e.operator.as_str() == "!"
         {

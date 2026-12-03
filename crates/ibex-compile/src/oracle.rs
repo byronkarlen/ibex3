@@ -451,20 +451,10 @@ impl<'a> Oracle<'a> {
                     )),
                     AddI8N { dst, src, imm } => {
                         let v = r(src);
-                        assert!(
-                            matches!(v, Value::Number(_)),
-                            "invalid numeric specialization {:?}",
-                            inst.opcode
-                        );
                         Some((dst, Value::Number(v.number() + imm as f64)))
                     }
                     BitAndI8N { dst, src, imm } => {
                         let v = r(src);
-                        assert!(
-                            matches!(v, Value::Number(_)),
-                            "invalid numeric specialization {:?}",
-                            inst.opcode
-                        );
                         Some((dst, Value::Number(((v.number() as i32) & imm as i32) as f64)))
                     }
                     Add { dst, a, b }

@@ -237,6 +237,25 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         }
         result.local_top = result.next_reg;
+        if let Unit::ResumableDriver(outer_id) = unit {
+            if let Some(&state_reg) = result.synth_upvalues.get(&SynthId::ResumableState(outer_id)) {
+                result.ir.private_cells.insert(state_reg);
+            }
+            for (&sym, &reg) in &result.upvalue_regs {
+                if analysis.is_cell(sym)
+                    && analysis.owners.get(&sym) == Some(&outer_id)
+                    && !analysis.resumable_boxed_lets.contains(&sym)
+                    && !analysis.module_exports.iter().any(|(e, _)| {
+                        matches!(e, ModuleExport::Local { symbol, .. } if *symbol == sym)
+                    })
+                    && !analysis.upvalues.iter().enumerate().any(|(fid, uvs)| {
+                        fid != outer_id as usize && fid != id as usize && uvs.contains(&sym)
+                    })
+                {
+                    result.ir.private_cells.insert(reg);
+                }
+            }
+        }
         Ok(result)
     }
 

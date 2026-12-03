@@ -140,9 +140,6 @@ impl<'a> Analysis<'a> {
                 self.captured.insert(sym);
             }
             self.add_synth(SynthId::ResumableState(outer_id), outer_id, true);
-            if kind == ResumableKind::Generator {
-                self.add_synth(SynthId::ResumableRunning(outer_id), outer_id, true);
-            }
             if needs_spill {
                 self.add_synth(SynthId::ResumableSpill(outer_id), outer_id, false);
             }
@@ -261,9 +258,6 @@ impl<'a> Analysis<'a> {
                 }
             };
             push_synth(SynthId::ResumableState(outer_id));
-            if info.kind == ResumableKind::Generator {
-                push_synth(SynthId::ResumableRunning(outer_id));
-            }
             if info.needs_spill {
                 push_synth(SynthId::ResumableSpill(outer_id));
             }

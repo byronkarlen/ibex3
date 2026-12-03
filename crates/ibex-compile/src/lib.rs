@@ -17,6 +17,7 @@ mod modules_bundle;
 mod object_rest;
 mod opt;
 mod pattern;
+mod peephole;
 mod pool;
 mod power;
 mod resumable;

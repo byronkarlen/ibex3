@@ -427,3 +427,72 @@ function benchMain() {
     );
     crate::es2024_tests::check_bytes(&bytes, "45");
 }
+
+#[test]
+fn constant_condition_loops_and_general_imm8_lowering() {
+    let bytes = compile(
+        "function f(o){let s=0;while(true){if(o.done)break;s+=o.idx&1;s+=(1&o.idx);s+=o.x-3;o.done=true;}return s;}",
+    );
+    let f = code(&bytes, "f");
+    assert_eq!(count(&f, Opcode::JTrue), 0, "while(true) must not emit JTrue");
+    assert_eq!(count(&f, Opcode::BitAnd), 0, "x & 1 and 1 & x must lower to BitAndI8N");
+    assert_eq!(count(&f, Opcode::BitAndI8N), 2);
+    assert_eq!(count(&f, Opcode::Sub), 0, "x - 3 must lower to AddI8N");
+    assert_eq!(count(&f, Opcode::AddI8N), 1);
+
+    // Non-numeric discarded `obj & 1` and `obj - 1` must NOT be DCE'd because valueOf has side effects.
+    let side_effect = compile(
+        "function benchMain(){let hit=0;const o={valueOf(){hit++;return 3;}};o&1;o-1;return hit;}",
+    );
+    assert_eq!(count(&code(&side_effect, "benchMain"), Opcode::BitAndI8N), 1);
+    assert_eq!(count(&code(&side_effect, "benchMain"), Opcode::AddI8N), 1);
+
+    for (body, expected) in [
+        ("let i=0;while(true){i++;if(i===5)break;}return i;", 5.0),
+        ("let i=0;while(1){i++;if(i===3)break;}return i;", 3.0),
+        ("let i=0;while('x'){i++;if(i===2)break;}return i;", 2.0),
+        ("let i=0;while(false){i=99;}return i;", 0.0),
+        ("let i=0;do{i++;}while(false);return i;", 1.0),
+        ("let i=0;for(;true;){i++;if(i===4)break;}return i;", 4.0),
+        ("let i=0;while(true){i++;if(i<3)continue;break;}return i;", 3.0),
+        ("const o={idx:5,x:10};return (o.idx&1)+(1&o.idx)+(o.x-3);", 9.0),
+    ] {
+        assert_number(body, expected);
+    }
+}
+
+#[test]
+fn generator_dispatch_and_cell_peephole_preserve_semantics() {
+    let src = "\
+function* pipeline(n) {
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    const step = yield { delta: (i & 7) + 1, idx: i };
+    acc += step;
+  }
+  return acc;
+}
+";
+    let bytes = compile(src);
+    let module = verify_module_header(&bytes).unwrap();
+    // Find driver function (params == 2, name == "pipeline")
+    let driver_meta = (0..module.header.num_functions)
+        .map(|id| module.function_meta(id).unwrap())
+        .find(|m| {
+            m.num_params == 2
+                && module.string_entry(m.name_str).unwrap().raw == b"pipeline"
+        })
+        .expect("generator driver");
+    let driver = module.function_code(&driver_meta).unwrap();
+    // Merged state cell + by-value immutable param `n` => 5 upvals (n, acc, i, step, state), not 6.
+    assert_eq!(driver_meta.num_upvalues, 5);
+    assert!(driver_meta.num_regs <= 14, "tight driver regs: {}", driver_meta.num_regs);
+    // Resume block fast-skips mode === 1 / mode === 2 via JFalse.
+    assert!(count(driver, Opcode::JFalse) >= 1);
+    // Cell forwarding + LoadCell CSE eliminate redundant loads of `step` and `i`.
+    assert!(
+        count(driver, Opcode::LoadCell) <= 6,
+        "expected <= 6 LoadCell ops in pipeline driver, got {}",
+        count(driver, Opcode::LoadCell)
+    );
+}

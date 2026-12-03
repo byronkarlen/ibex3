@@ -352,32 +352,47 @@ impl<'a> Lower<'_, '_, 'a> {
             self.release_spill(spill_mark);
             return Ok(());
         }
+        // Commutative `imm8 & expr`: pure numeric left operand has no side effects,
+        // and BitAndI8N applies ToNumber (matching ToNumeric + TypeError on BigInt/Symbol).
+        if op == "&"
+            && let Some(n) = opt::numeric_constant(left)
+            && n.fract() == 0.0
+            && (-128.0..=127.0).contains(&n)
+        {
+            let b = if self.is_temp(dst) {
+                self.expr_into(right, dst)?;
+                dst
+            } else {
+                self.expr(right)?
+            };
+            self.emit(Opcode::BitAndI8N, &[dst, b, (n as i8) as u8]);
+            return Ok(());
+        }
         let a = if self.is_temp(dst) {
             self.expr_into(left, dst)?;
             dst
         } else {
             self.expr(left)?
         };
-        if numeric
-            && matches!(op, "+" | "-" | "&")
-            && let Some(n) = opt::numeric_constant(right)
+        if let Some(n) = opt::numeric_constant(right)
             && n.fract() == 0.0
-            && if op == "-" {
-                (-127.0..=127.0).contains(&n) && n != 0.0
-            } else {
-                (-128.0..=127.0).contains(&n) && !(op == "+" && n == 0.0 && n.is_sign_negative())
-            }
         {
-            let imm = if op == "-" { -(n as i8) } else { n as i8 };
-            self.emit(
-                if op == "&" {
-                    Opcode::BitAndI8N
-                } else {
-                    Opcode::AddI8N
-                },
-                &[dst, a, imm as u8],
-            );
-            return Ok(());
+            if op == "&" && (-128.0..=127.0).contains(&n) {
+                self.emit(Opcode::BitAndI8N, &[dst, a, (n as i8) as u8]);
+                return Ok(());
+            }
+            if op == "-" && (-127.0..=127.0).contains(&n) && n != 0.0 {
+                self.emit(Opcode::AddI8N, &[dst, a, (-(n as i8)) as u8]);
+                return Ok(());
+            }
+            if op == "+"
+                && numeric
+                && (-128.0..=127.0).contains(&n)
+                && !(n == 0.0 && n.is_sign_negative())
+            {
+                self.emit(Opcode::AddI8N, &[dst, a, (n as i8) as u8]);
+                return Ok(());
+            }
         }
         let b = self.expr(right)?;
         self.binary_regs(op, dst, a, b, numeric)

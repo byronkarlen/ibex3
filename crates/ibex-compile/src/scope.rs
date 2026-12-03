@@ -139,10 +139,8 @@ pub(crate) enum SynthId {
     SelfClosure(u16),
     /// Implicit `arguments` binding owned by non-arrow function `u16`.
     FnArguments(u16),
-    /// State-machine state cell for resumable function `u16`.
+    /// State-machine state cell for resumable function `u16` (`-2` = running, `-1` = done, `0` = initial, `1..` = resume point).
     ResumableState(u16),
-    /// Generator re-entrancy guard cell for generator `u16`.
-    ResumableRunning(u16),
     /// Persistent expression/finally spill array for resumable function `u16`.
     ResumableSpill(u16),
     /// Captured `this` value for non-arrow resumable function `u16`.
@@ -1130,15 +1128,30 @@ impl<'a> Analysis<'a> {
     }
 
     pub fn is_cell(&self, symbol: SymbolId) -> bool {
-        if self
-            .owners
-            .get(&symbol)
-            .is_some_and(|owner| self.resumable.contains_key(owner))
-        {
-            return true;
-        }
         if self.module_exports.iter().any(|(e, _)| matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol)) {
             return true;
+        }
+        if let Some(&owner) = self.owners.get(&symbol)
+            && let Some(info) = self.resumable.get(&owner)
+        {
+            // Immutable simple formal parameters of non-deferred resumables are bound in
+            // the outer factory before the driver closure is allocated, so they can be
+            // captured by value without a cell allocation or per-read LoadCell.
+            let is_by_value_param = !info.defer_params
+                && !self.resumable_boxed_lets.contains(&symbol)
+                && !self.fn_arguments_target.contains_key(&owner)
+                && self.facts.by_value.contains(&symbol)
+                && self.functions[owner as usize].params().is_some_and(|params| {
+                    params.rest.is_none()
+                        && params.items.iter().all(|p| p.initializer.is_none())
+                        && params.items.iter().any(|p| {
+                            matches!(
+                                &p.pattern,
+                                BindingPattern::BindingIdentifier(id) if id.symbol_id.get() == Some(symbol)
+                            )
+                        })
+                });
+            return !is_by_value_param;
         }
         self.captured.contains(&symbol) && !self.facts.by_value.contains(&symbol)
     }

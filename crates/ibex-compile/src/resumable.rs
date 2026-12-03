@@ -313,16 +313,10 @@ impl<'a> Lower<'_, '_, 'a> {
         let info = self.analysis.resumable[&self.id];
         let mark = self.mark();
 
-        // Initialize state cell = 0
+        // Initialize state cell = 0 (generators encode running as state = -2)
         let zero = self.alloc()?;
         self.emit(Opcode::LoadZero, &[zero]);
         self.store_synth(SynthId::ResumableState(self.id), zero)?;
-
-        if info.kind == ResumableKind::Generator {
-            let f_reg = self.alloc()?;
-            self.emit(Opcode::LoadFalse, &[f_reg]);
-            self.store_synth(SynthId::ResumableRunning(self.id), f_reg)?;
-        }
 
         if info.needs_spill {
             let spill_reg = self.synth_locals[&SynthId::ResumableSpill(self.id)];
@@ -454,33 +448,15 @@ impl<'a> Lower<'_, '_, 'a> {
 
         let input = 0u8;
         let mode = 1u8;
+        let prologue_end = self.ir.instructions.len();
+        let body_mark = self.mark();
 
-        // 1. Re-entrancy guard for generators
-        if info.kind == ResumableKind::Generator {
-            let mark = self.mark();
-            let running = self.alloc()?;
-            self.load_synth(running, SynthId::ResumableRunning(outer_id))?;
-            let ok = self.ir.label();
-            self.ir.branch(Opcode::JFalse, &[running], ok);
-            self.throw_error("TypeError", "Generator is already running")?;
-            self.ir.bind(ok);
-            let t = self.alloc()?;
-            self.emit(Opcode::LoadTrue, &[t]);
-            self.store_synth(SynthId::ResumableRunning(outer_id), t)?;
-            self.release(mark);
-        }
-
-        let dispatch = self.ir.label();
-        let entry = self.ir.label();
         let outer_try_start = self.ir.label();
         let outer_try_end = self.ir.label();
         let outer_catch = self.ir.label();
 
-        self.ir.jump(dispatch);
-
-        // 2. Body inside outer catch-all handler
+        // 1. Body inside outer catch-all handler
         self.ir.bind(outer_try_start);
-        self.ir.bind(entry);
 
         // Async deferred parameter defaults/destructuring
         if info.kind == ResumableKind::Async
@@ -529,25 +505,26 @@ impl<'a> Lower<'_, '_, 'a> {
         let undef = self.alloc()?;
         self.emit(Opcode::LoadUndef, &[undef]);
         self.emit_resumable_return(undef)?;
+        self.release(body_mark);
 
         self.ir.bind(outer_try_end);
 
-        // 3. Uncaught exception catch-all handler (pushed AFTER all inner try/catch/finally handlers!)
+        // 2. Uncaught exception catch-all handler (pushed AFTER all inner try/catch/finally handlers!)
         let exc = self.alloc()?;
         self.ir.bind(outer_catch);
         self.ir.handler(outer_try_start, outer_try_end, outer_catch, exc);
         let neg1 = self.alloc()?;
         self.number(neg1, -1.0)?;
         self.store_synth(SynthId::ResumableState(outer_id), neg1)?;
-        if info.kind == ResumableKind::Generator {
-            let f_reg = self.alloc()?;
-            self.emit(Opcode::LoadFalse, &[f_reg]);
-            self.store_synth(SynthId::ResumableRunning(outer_id), f_reg)?;
-        }
         self.emit(Opcode::Throw, &[exc]);
+        self.release(body_mark);
 
-        // 4. State dispatch table
-        self.ir.bind(dispatch);
+        // 3. State dispatch table (spliced right after GetUpval prologue so hot resumes
+        //    execute zero unconditional jumps and state == 0 falls through into body).
+        let dispatch_start = self.ir.instructions.len();
+        let entry_0 = self.ir.label();
+        let already_running = self.ir.label();
+
         let st = self.alloc()?;
         self.load_synth(st, SynthId::ResumableState(outer_id))?;
         let tag = self.alloc()?;
@@ -560,41 +537,20 @@ impl<'a> Lower<'_, '_, 'a> {
         }
 
         // Check state == 0 (initial entry, not yet started)
-        let check_done = self.ir.label();
         self.emit(Opcode::LoadZero, &[tag]);
-        self.ir.branch(Opcode::JStrictNeq, &[st, tag], check_done);
+        self.ir.branch(Opcode::JStrictEq, &[st, tag], entry_0);
+
+        // Check state == -2 (already running, generator re-entrancy guard)
         if info.kind == ResumableKind::Generator {
-            let not_throw = self.ir.label();
-            let not_ret = self.ir.label();
-            self.number(tag, 1.0)?;
-            self.ir.branch(Opcode::JStrictNeq, &[mode, tag], not_throw);
-            // throw() before first next() finishes generator and rethrows without entering try/catch
-            self.number(tag, -1.0)?;
-            self.store_synth(SynthId::ResumableState(outer_id), tag)?;
-            let f_reg = self.alloc()?;
-            self.emit(Opcode::LoadFalse, &[f_reg]);
-            self.store_synth(SynthId::ResumableRunning(outer_id), f_reg)?;
-            self.emit(Opcode::Throw, &[input]);
-
-            self.ir.bind(not_throw);
-            self.number(tag, 2.0)?;
-            self.ir.branch(Opcode::JStrictNeq, &[mode, tag], not_ret);
-            // return() before first next() finishes generator without entering finally
-            self.emit_resumable_return(input)?;
-
-            self.ir.bind(not_ret);
+            self.number(tag, -2.0)?;
+            self.ir.branch(Opcode::JStrictEq, &[st, tag], already_running);
         }
-        self.ir.jump(entry);
 
-        // Completed state (state == -1)
-        self.ir.bind(check_done);
+        // Completed state (state == -1): never mutates state_cell.
         if info.kind == ResumableKind::Generator {
-            let f_reg = self.alloc()?;
-            self.emit(Opcode::LoadFalse, &[f_reg]);
-            self.store_synth(SynthId::ResumableRunning(outer_id), f_reg)?;
-
             let not_throw = self.ir.label();
             let not_ret = self.ir.label();
+            self.ir.branch(Opcode::JFalse, &[mode], not_ret);
             self.number(tag, 1.0)?;
             self.ir.branch(Opcode::JStrictNeq, &[mode, tag], not_throw);
             self.emit(Opcode::Throw, &[input]);
@@ -613,6 +569,43 @@ impl<'a> Lower<'_, '_, 'a> {
         let res = self.alloc()?;
         self.emit_iter_result(res, u, true)?;
         self.emit(Opcode::Ret, &[res]);
+        self.release(body_mark);
+
+        if info.kind == ResumableKind::Generator {
+            self.ir.bind(already_running);
+            self.throw_error("TypeError", "Generator is already running")?;
+            self.release(body_mark);
+        }
+
+        self.ir.bind(entry_0);
+        if info.kind == ResumableKind::Generator {
+            let not_throw = self.ir.label();
+            let start_run = self.ir.label();
+            let tag = self.alloc()?;
+            self.ir.branch(Opcode::JFalse, &[mode], start_run);
+            self.number(tag, 1.0)?;
+            self.ir.branch(Opcode::JStrictNeq, &[mode, tag], not_throw);
+            // throw() before first next() finishes generator and rethrows without entering try/catch
+            self.number(tag, -1.0)?;
+            self.store_synth(SynthId::ResumableState(outer_id), tag)?;
+            self.emit(Opcode::Throw, &[input]);
+
+            self.ir.bind(not_throw);
+            self.number(tag, 2.0)?;
+            self.ir.branch(Opcode::JStrictNeq, &[mode, tag], start_run);
+            // return() before first next() finishes generator without entering finally
+            self.emit_resumable_return(input)?;
+
+            self.ir.bind(start_run);
+            self.number(tag, -2.0)?;
+            self.store_synth(SynthId::ResumableState(outer_id), tag)?;
+            self.release(body_mark);
+        }
+        // Falls straight through into `outer_try_start`!
+
+        let dispatch_len = self.ir.instructions.len() - dispatch_start;
+        self.ir.instructions[prologue_end..].rotate_right(dispatch_len);
+        self.ir.spans[prologue_end..].rotate_right(dispatch_len);
 
         self.resumable = None;
         Ok(())
@@ -620,19 +613,11 @@ impl<'a> Lower<'_, '_, 'a> {
 
     /// Emit completion return `{ value: val_reg, done: true }` from a resumable driver.
     pub(crate) fn emit_resumable_return(&mut self, val_reg: u8) -> Result<()> {
-        let (outer_id, kind) = {
-            let r = self.resumable.as_ref().unwrap();
-            (r.outer_id, r.kind)
-        };
+        let outer_id = self.resumable.as_ref().unwrap().outer_id;
         let mark = self.mark();
         let neg1 = self.alloc()?;
         self.number(neg1, -1.0)?;
         self.store_synth(SynthId::ResumableState(outer_id), neg1)?;
-        if kind == ResumableKind::Generator {
-            let f_reg = self.alloc()?;
-            self.emit(Opcode::LoadFalse, &[f_reg]);
-            self.store_synth(SynthId::ResumableRunning(outer_id), f_reg)?;
-        }
         let res = self.alloc()?;
         self.emit_iter_result(res, val_reg, true)?;
         self.emit(Opcode::Ret, &[res]);
@@ -681,30 +666,39 @@ impl<'a> Lower<'_, '_, 'a> {
         let st = self.alloc()?;
         self.number(st, state_num as f64)?;
         self.store_synth(SynthId::ResumableState(outer_id), st)?;
-        if kind == ResumableKind::Generator {
-            let f_reg = self.alloc()?;
-            self.emit(Opcode::LoadFalse, &[f_reg]);
-            self.store_synth(SynthId::ResumableRunning(outer_id), f_reg)?;
-        }
         let res = self.alloc()?;
         self.emit_iter_result(res, val, false)?;
         self.emit(Opcode::Ret, &[res]);
+        self.release(mark);
 
         // Resumption point (lexically inside any enclosing try/catch/finally!)
         self.ir.bind(resume_label);
         let input = 0u8;
         let mode = 1u8;
         let tag = self.alloc()?;
-        let check_ret = self.ir.label();
         let normal = self.ir.label();
 
+        if kind == ResumableKind::Generator {
+            self.number(tag, -2.0)?;
+            self.store_synth(SynthId::ResumableState(outer_id), tag)?;
+        }
+
+        // Fast-skip mode === 1 (throw) and mode === 2 (return) on normal .next() / await
+        // where mode is undefined or 0 (falsy; both 1 and 2 are truthy).
+        self.ir.branch(Opcode::JFalse, &[mode], normal);
+
+        let check_ret = if kind == ResumableKind::Generator {
+            self.ir.label()
+        } else {
+            normal
+        };
         self.number(tag, 1.0)?;
         self.ir.branch(Opcode::JStrictNeq, &[mode, tag], check_ret);
         self.emit(Opcode::LoadZero, &[mode]);
         self.emit(Opcode::Throw, &[input]);
 
-        self.ir.bind(check_ret);
         if kind == ResumableKind::Generator {
+            self.ir.bind(check_ret);
             self.number(tag, 2.0)?;
             self.ir.branch(Opcode::JStrictNeq, &[mode, tag], normal);
             self.emit(Opcode::LoadZero, &[mode]);

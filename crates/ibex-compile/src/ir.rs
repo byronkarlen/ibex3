@@ -29,6 +29,7 @@ pub(crate) struct Ir {
     labels: usize,
     handlers: Vec<(Label, Label, Label, u8)>,
     pub(crate) effectful_properties: bool,
+    pub(crate) private_cells: Registers,
 }
 
 impl Ir {
@@ -106,10 +107,10 @@ impl Ir {
         if !self.effectful_properties {
             crate::opt::property_cse(&mut self, max_regs);
         }
+        let private_cells = self.private_cells;
+        crate::peephole::optimize_cells(&mut self, private_cells, max_regs);
         self.forward_moves(temp_start);
-        if self.handlers.is_empty() {
-            crate::opt::peephole(&mut self, temp_start);
-        }
+        crate::opt::peephole(&mut self, temp_start);
         self.remove_fallthrough_jumps();
         *max_regs = self.compute_max_regs(num_params);
         loop {
@@ -198,11 +199,6 @@ impl Ir {
     }
 
     fn forward_moves(&mut self, temp_start: u16) {
-        // Landing pads have implicit exception edges. Leave their saved completion
-        // values pinned; normal CFG liveness below covers explicit edges only.
-        if !self.handlers.is_empty() {
-            return;
-        }
         let live = self.liveness();
         let mut labels = vec![0; self.labels];
         for (index, instruction) in self.instructions.iter().enumerate() {
@@ -210,6 +206,11 @@ impl Ir {
                 labels[*label] = index;
             }
         }
+        let handler_ranges: Vec<(usize, usize, usize, u8)> = self
+            .handlers
+            .iter()
+            .map(|(s, e, h, exc)| (labels[s.0], labels[e.0], labels[h.0], *exc))
+            .collect();
         for i in 0..self.instructions.len() {
             let (dst, src) = match &self.instructions[i] {
                 Instruction::Bytes(b)
@@ -227,6 +228,14 @@ impl Ir {
             let mut crossed_edge = false;
             let mut unsafe_move = false;
             for (j, live_at) in live.iter().enumerate().skip(i + 1) {
+                // If an enclosing exception handler reads `dst`, we cannot elide the Mov.
+                if handler_ranges
+                    .iter()
+                    .any(|&(s, e, h, exc)| j >= s && j < e && dst != exc && live[h].contains(dst))
+                {
+                    unsafe_move = true;
+                    break;
+                }
                 match &self.instructions[j] {
                     Instruction::Bytes(b) if !b.is_empty() => {
                         if matches!(
@@ -392,6 +401,11 @@ impl Ir {
                 labels[*label] = index;
             }
         }
+        let handler_ranges: Vec<(usize, usize, usize, u8)> = self
+            .handlers
+            .iter()
+            .map(|(s, e, h, exc)| (labels[s.0], labels[e.0], labels[h.0], *exc))
+            .collect();
         let count = self.instructions.len();
         let mut live = vec![Registers::default(); count];
         loop {
@@ -453,6 +467,15 @@ impl Ir {
                     }
                     _ => {}
                 }
+                // Exception edges: any register live at a covering catch/finally handler
+                // (except its overwritten exception register) is live before this instruction.
+                for &(start_idx, end_idx, handler_idx, exc_reg) in &handler_ranges {
+                    if index >= start_idx && index < end_idx {
+                        let mut h_live = live[handler_idx];
+                        h_live.remove(exc_reg);
+                        next.union(h_live);
+                    }
+                }
                 if next != live[index] {
                     live[index] = next;
                     changed = true;
@@ -470,7 +493,7 @@ impl Ir {
 pub(crate) struct Registers([u64; 4]);
 
 impl Registers {
-    fn insert(&mut self, register: u8) {
+    pub(crate) fn insert(&mut self, register: u8) {
         self.0[register as usize / 64] |= 1 << (register % 64);
     }
     fn remove(&mut self, register: u8) {

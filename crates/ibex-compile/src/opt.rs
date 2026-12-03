@@ -186,8 +186,6 @@ fn pure(op: Opcode) -> bool {
             | SubN
             | MulN
             | DivN
-            | AddI8N
-            | BitAndI8N
             | StrictEq
             | StrictNeq
             | Not
@@ -380,6 +378,16 @@ fn number_expression(
             number_expression(body, analysis, &callee_numbers, depth + 1)
         }
         _ => false,
+    }
+}
+
+pub(crate) fn static_truthiness(e: &Expression<'_>) -> Option<bool> {
+    match crate::ts::unwrap_parens_and_ts(e) {
+        Expression::BooleanLiteral(b) => Some(b.value),
+        Expression::NumericLiteral(n) => Some(n.value != 0.0 && !n.value.is_nan()),
+        Expression::StringLiteral(s) => Some(!s.value.is_empty()),
+        Expression::NullLiteral(_) => Some(false),
+        _ => None,
     }
 }
 
