@@ -205,6 +205,11 @@ pub fn proxy_delete(vm: &mut Vm, proxy_ptr: HeapPtr32, atom: u32) -> Result<bool
     let key_v = key_val_from_atom(vm, atom)?;
     let res = vm.call_value(vm.root_at(tr), vm.root_at(saved + 1), &[vm.root_at(saved), key_v])?;
     let ok = unsafe { value_to_bool(vm.heap.cage_base(), res) };
+    let t_ptr = vm.root_at(saved).as_ptr().unwrap();
+    if ok && is_object_frozen(vm, t_ptr) && has_prop_by_atom(vm, vm.root_at(saved), atom) {
+        vm.pop_roots(saved);
+        return Err(vm.make_type_error("'deleteProperty' on proxy: trap returned truish for non-configurable property"));
+    }
     vm.pop_roots(saved);
     Ok(ok)
 }

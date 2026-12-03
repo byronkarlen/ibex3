@@ -558,31 +558,132 @@ pub unsafe fn value_to_bool(cage_base: *const u8, v: Value) -> bool {
 }
 
 /// Interned realm atom table (`AtomId = u32`), mapping property names <-> compact IDs.
+/// Tracks its heap byte footprint so unbounded property-key creation (e.g. `JSON.parse` unique
+/// keys) is charged against `Heap::max_heap_bytes` via `Heap::charge_aux`.
+///
+/// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — cap-checked AtomTable
+#[derive(Clone)]
 pub struct AtomTable {
     pub(crate) names: Vec<String>,
     pub(crate) by_name: HashMap<String, u32>,
     /// Cached heap string cells for atoms that have been materialized into JS values.
     /// Visited by GC `RootVisitor`!
     pub cells: Vec<HeapPtr32>,
+    /// Estimated total byte footprint of `names` + `by_name` + `cells` overhead.
+    pub(crate) allocated_bytes: usize,
+    /// Bytes already charged to `Heap::charge_aux`.
+    pub(crate) charged_bytes: usize,
+    /// Hard upper bound synced from `Heap::max_heap_bytes` (`0` = unbounded before VM attach).
+    pub(crate) max_bytes: usize,
+    /// Sticky OOM latch set if an infallible `intern()` call hits `max_bytes`.
+    pub(crate) oom: bool,
 }
 
 impl AtomTable {
+    /// Conservative per-atom byte accounting: 2× string bytes (`names` + `by_name` key) +
+    /// `Vec<String>`/`HashMap` entry/`cells` overhead.
+    #[inline]
+    pub const fn entry_cost(byte_len: usize) -> usize {
+        byte_len.saturating_mul(2).saturating_add(96)
+    }
+
     pub fn new() -> Self {
+        Self::with_capacity(128)
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
         Self {
-            names: Vec::with_capacity(128),
-            by_name: HashMap::with_capacity(128),
-            cells: Vec::with_capacity(128),
+            names: Vec::with_capacity(cap),
+            by_name: HashMap::with_capacity(cap),
+            cells: Vec::with_capacity(cap),
+            allocated_bytes: 0,
+            charged_bytes: 0,
+            max_bytes: 0,
+            oom: false,
         }
+    }
+
+    /// Push an atom restored from a snapshot, preserving exact index and byte accounting.
+    pub(crate) fn push_restored(&mut self, s: String, cell: HeapPtr32) {
+        let id = self.names.len() as u32;
+        self.allocated_bytes = self.allocated_bytes.saturating_add(Self::entry_cost(s.len()));
+        self.by_name.insert(s.clone(), id);
+        self.names.push(s);
+        self.cells.push(cell);
+    }
+
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+
+    #[inline]
+    pub fn is_oom(&self) -> bool {
+        self.oom
+    }
+
+    #[inline]
+    pub fn set_limit(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+    }
+
+    /// Charge any uncharged `AtomTable` growth to `heap` via `Heap::charge_aux`.
+    pub fn sync_to_heap(&mut self, heap: &mut Heap) -> Result<(), OutOfMemory> {
+        if self.oom {
+            return Err(OutOfMemory);
+        }
+        if self.allocated_bytes > self.charged_bytes {
+            let delta = self.allocated_bytes - self.charged_bytes;
+            if let Err(e) = heap.charge_aux(delta) {
+                self.oom = true;
+                return Err(e);
+            }
+            self.charged_bytes = self.allocated_bytes;
+        }
+        Ok(())
+    }
+
+    /// Fallible, cap-checked atom interning charged directly to `heap.charge_aux(...)`.
+    pub fn try_intern(&mut self, heap: &mut Heap, s: &str) -> Result<u32, OutOfMemory> {
+        if let Some(&id) = self.by_name.get(s) {
+            self.sync_to_heap(heap)?;
+            return Ok(id);
+        }
+        if self.oom {
+            return Err(OutOfMemory);
+        }
+        let delta = Self::entry_cost(s.len());
+        let uncharged = self.allocated_bytes.saturating_sub(self.charged_bytes);
+        let total_charge = uncharged.saturating_add(delta);
+        if let Err(e) = heap.charge_aux(total_charge) {
+            self.oom = true;
+            return Err(e);
+        }
+        let id = self.names.len() as u32;
+        self.names.push(s.to_owned());
+        self.by_name.insert(s.to_owned(), id);
+        self.cells.push(HeapPtr32::NULL);
+        self.allocated_bytes = self.allocated_bytes.saturating_add(delta);
+        self.charged_bytes = self.allocated_bytes;
+        Ok(id)
     }
 
     pub fn intern(&mut self, s: &str) -> u32 {
         if let Some(&id) = self.by_name.get(s) {
             return id;
         }
+        let delta = Self::entry_cost(s.len());
+        if self.oom
+            || (self.max_bytes > 0 && self.allocated_bytes.saturating_add(delta) > self.max_bytes)
+        {
+            self.oom = true;
+            return 0;
+        }
         let id = self.names.len() as u32;
         self.names.push(s.to_owned());
         self.by_name.insert(s.to_owned(), id);
         self.cells.push(HeapPtr32::NULL);
+        self.allocated_bytes = self.allocated_bytes.saturating_add(delta);
         id
     }
 

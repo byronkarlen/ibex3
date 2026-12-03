@@ -9,7 +9,6 @@ use crate::abi::{
     DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR, Pic4, VmState,
 };
 use crate::builtins::BuiltinId;
-use crate::inspect_hooks::call_native_profiled;
 use crate::object::{
     alloc_array, alloc_object_with_proto, array_delete, array_get, array_has, array_push,
     array_set, delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic, has_prop_by_atom,
@@ -55,6 +54,11 @@ pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
     vm.overdraw_slice_active = false;
     if vm.profiler.is_some() {
         vm.notify_profiler_slice_refill();
+    }
+    if vm.check_deadline() {
+        vm.state.fuel_slice_granted = 0;
+        vm.state.status = DISPATCH_BUDGET;
+        return 0;
     }
     if vm.state.fuel_remaining_u64 == u64::MAX {
         vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
@@ -464,7 +468,14 @@ pub unsafe extern "C" fn ibex_slow_array_push(state: *mut VmState, arr_raw: u64,
     if !arr.is_object() {
         return 0;
     }
-    if array_push(vm, arr.as_ptr().unwrap(), Value(val_raw)).is_err() {
+    let ptr = arr.as_ptr().unwrap();
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.is_frozen_cell() {
+        let err = vm.make_type_error("Cannot mutate frozen array");
+        set_throw(vm, err);
+        return 1;
+    }
+    if array_push(vm, ptr, Value(val_raw)).is_err() {
         vm.state.status = DISPATCH_OOM;
         return 1;
     }
@@ -539,7 +550,9 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
     match put_prop_with_ic(vm, Value(obj_raw), atom, Value(val_raw), pic_ref) {
         Ok(()) => 0,
         Err(exc) => {
-            set_throw(vm, exc);
+            if vm.state.status != DISPATCH_OOM {
+                set_throw(vm, exc);
+            }
             1
         }
     }
@@ -673,12 +686,19 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                         0
                     }
                     Err(exc) => {
-                        set_throw(vm, exc);
+                        if vm.state.status != DISPATCH_OOM {
+                            set_throw(vm, exc);
+                        }
                         1
                     }
                 };
             }
             Some(CellKind::Array) => {
+                if hdr.is_frozen_cell() {
+                    let err = vm.make_type_error("Cannot mutate frozen array");
+                    set_throw(vm, err);
+                    return 1;
+                }
                 if let Some(idx) = value_to_array_index(vm, key) {
                     if array_set(vm, ptr, idx, val).is_err() {
                         vm.state.status = DISPATCH_OOM;
@@ -700,7 +720,9 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
     match put_prop_with_ic(vm, obj, atom, val, None) {
         Ok(()) => 0,
         Err(exc) => {
-            set_throw(vm, exc);
+            if vm.state.status != DISPATCH_OOM {
+                set_throw(vm, exc);
+            }
             1
         }
     }
@@ -742,6 +764,9 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
         if hdr.kind() == Some(CellKind::Array)
             && let Some(idx) = value_to_array_index(vm, key)
         {
+            if hdr.is_frozen_cell() {
+                return 0;
+            }
             return array_delete(vm, ptr, idx).unwrap_or(true) as u32;
         }
     }
@@ -945,12 +970,12 @@ pub unsafe extern "C" fn ibex_slow_call_native(
         let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
             Some(CellKind::NativeFn) => {
-                let (extra, bound_cap, name_str) = unsafe {
+                let (extra, aux, bound_cap, name_str) = unsafe {
                     let nf = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const NativeFnCell);
-                    (nf.header.extra, nf.bound_cap, nf.name_str)
+                    (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
                 };
                 let bid = BuiltinId::from_u32(extra);
-                call_native_profiled(scope.vm(), bid, name_str, live_this, &live_args, bound_cap)
+                scope.vm().dispatch_native(bid, aux, name_str, live_this, &live_args, bound_cap)
             }
             Some(CellKind::Proxy) => crate::collections::proxy_apply(scope.vm(), ptr, live_this, &live_args),
             Some(CellKind::Closure) => scope.vm().call_value(live_callee, live_this, &live_args),
@@ -963,7 +988,7 @@ pub unsafe extern "C" fn ibex_slow_call_native(
         Ok(v) => v.raw(),
         Err(exc) => {
             let vm = scope.vm();
-            if vm.overdraw_exceeded || vm.state.status == DISPATCH_BUDGET {
+            if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
                 vm.state.status = DISPATCH_BUDGET;
             } else if vm.state.status != DISPATCH_OOM {
                 set_throw(vm, exc);
@@ -999,18 +1024,18 @@ pub unsafe extern "C" fn ibex_slow_construct(
     let ptr = live_callee.as_ptr().unwrap();
     let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() == Some(CellKind::NativeFn) {
-        let (extra, bound_cap, name_str) = unsafe {
+        let (extra, aux, bound_cap, name_str) = unsafe {
             let nf = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const NativeFnCell);
-            (nf.header.extra, nf.bound_cap, nf.name_str)
+            (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
         };
         let bid = BuiltinId::from_u32(extra);
         let live_args = scope.slice_to_vec(h_args);
-        let res = call_native_profiled(scope.vm(), bid, name_str, Value::UNDEFINED, &live_args, bound_cap);
+        let res = scope.vm().dispatch_native(bid, aux, name_str, Value::UNDEFINED, &live_args, bound_cap);
         return match res {
             Ok(v) => v.raw(),
             Err(exc) => {
                 let vm = scope.vm();
-                if vm.overdraw_exceeded || vm.state.status == DISPATCH_BUDGET {
+                if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
                     vm.state.status = DISPATCH_BUDGET;
                 } else if vm.state.status != DISPATCH_OOM {
                     set_throw(vm, exc);
@@ -1043,7 +1068,7 @@ pub unsafe extern "C" fn ibex_slow_construct(
             Ok(_) => inst_live.raw(),
             Err(exc) => {
                 let vm = scope.vm();
-                if vm.overdraw_exceeded || vm.state.status == DISPATCH_BUDGET {
+                if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
                     vm.state.status = DISPATCH_BUDGET;
                 } else if vm.state.status != DISPATCH_OOM {
                     set_throw(vm, exc);
@@ -1075,9 +1100,9 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
     };
     let live_args = scope.slice_to_vec(h_args);
     let bid = BuiltinId::from_u32(builtin_id);
-    let res = call_native_profiled(
-        scope.vm(),
+    let res = scope.vm().dispatch_native(
         bid,
+        0,
         HeapPtr32::NULL,
         Value::UNDEFINED,
         &live_args,
@@ -1087,7 +1112,7 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
         Ok(v) => v.raw(),
         Err(exc) => {
             let vm = scope.vm();
-            if vm.overdraw_exceeded || vm.state.status == DISPATCH_BUDGET {
+            if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
                 vm.state.status = DISPATCH_BUDGET;
             } else if vm.state.status != DISPATCH_OOM {
                 set_throw(vm, exc);

@@ -15,8 +15,8 @@ use crate::string::{AtomTable, value_to_bool};
 use crate::typed_array::typed_array_get;
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayCell, CellHeader, CellKind, ClosureCell, ElementsKind, NativeFnCell, ObjectCell,
-    OutOfMemory, SmallValueArrayCell, sv_array_size,
+    ArrayCell, CellHeader, CellKind, ClosureCell, ElementsKind, FLAG_FROZEN, NativeFnCell,
+    ObjectCell, OutOfMemory, SmallValueArrayCell, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
@@ -132,19 +132,44 @@ pub fn read_own_prop_value(
 // ============================================================================
 
 pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() == Some(CellKind::Object) {
-        let new_shape = vm.shapes.derive_with_attrs_cleared(
-            hdr.extra,
-            SHAPE_FLAG_FROZEN | SHAPE_FLAG_SEALED | SHAPE_FLAG_NON_EXTENSIBLE,
-            PROP_WRITABLE | PROP_CONFIGURABLE,
-        );
-        unsafe {
-            let obj = vm.heap.ptr_to_raw(ptr) as *mut ObjectCell;
-            (*obj).header.extra = new_shape;
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    unsafe {
+        (*(raw as *mut CellHeader)).meta |= FLAG_FROZEN;
+    }
+    match hdr.kind() {
+        Some(CellKind::Object) => {
+            let new_shape = vm.shapes.derive_with_attrs_cleared(
+                hdr.extra,
+                SHAPE_FLAG_FROZEN | SHAPE_FLAG_SEALED | SHAPE_FLAG_NON_EXTENSIBLE,
+                PROP_WRITABLE | PROP_CONFIGURABLE,
+            );
+            unsafe {
+                let obj = vm.heap.ptr_to_raw(ptr) as *mut ObjectCell;
+                (*obj).header.extra = new_shape;
+            }
+            vm.shapes.bump_proto_epoch();
+            vm.sync_epoch_and_caches();
         }
-        vm.shapes.bump_proto_epoch();
-        vm.sync_epoch_and_caches();
+        Some(CellKind::NativeFn) => {
+            let props = unsafe { (*(raw as *const NativeFnCell)).props };
+            if !props.is_null() {
+                freeze_object(vm, props);
+            }
+        }
+        Some(CellKind::Closure) => {
+            let props = unsafe { (*(raw as *const ClosureCell)).props };
+            if !props.is_null() {
+                freeze_object(vm, props);
+            }
+        }
+        Some(CellKind::Array) => {
+            let props = unsafe { (*(raw as *const ArrayCell)).props };
+            if !props.is_null() {
+                freeze_object(vm, props);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -182,6 +207,9 @@ pub fn prevent_extensions(vm: &mut Vm, ptr: HeapPtr32) {
 
 pub fn is_object_extensible(vm: &Vm, ptr: HeapPtr32) -> bool {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.is_frozen_cell() {
+        return false;
+    }
     if hdr.kind() == Some(CellKind::Object) {
         !vm.shapes.is_non_extensible(hdr.extra)
     } else {
@@ -191,6 +219,9 @@ pub fn is_object_extensible(vm: &Vm, ptr: HeapPtr32) -> bool {
 
 pub fn is_object_sealed(vm: &Vm, ptr: HeapPtr32) -> bool {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.is_frozen_cell() {
+        return true;
+    }
     if hdr.kind() != Some(CellKind::Object) {
         return true;
     }
@@ -215,6 +246,9 @@ pub fn is_object_sealed(vm: &Vm, ptr: HeapPtr32) -> bool {
 
 pub fn is_object_frozen(vm: &Vm, ptr: HeapPtr32) -> bool {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.is_frozen_cell() {
+        return true;
+    }
     if hdr.kind() != Some(CellKind::Object) {
         return true;
     }
@@ -467,8 +501,16 @@ pub fn builtin_define_property(
     let key_live = vm.root_at(saved + 1);
     let ptr = obj_live.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if vm.sync_atom_aux_bytes().is_err() {
+        vm.pop_roots(saved);
+        return Err(vm.make_range_error("Out of memory"));
+    }
 
     if hdr.kind() == Some(CellKind::Array) {
+        if hdr.is_frozen_cell() {
+            vm.pop_roots(saved);
+            return Err(vm.make_type_error("Cannot define property, object is not extensible"));
+        }
         let atom = prop_key_to_atom(vm, key_live);
         if atom == vm.wk.length {
             if pd.has_value {
@@ -501,10 +543,21 @@ pub fn builtin_define_property(
     let target_ptr = match hdr.kind() {
         Some(CellKind::Object) => vm.root_at(saved).as_ptr().unwrap(),
         Some(CellKind::Closure | CellKind::NativeFn | CellKind::Array) => {
-            ensure_aux_props(vm, vm.root_at(saved).as_ptr().unwrap())
-                .map_err(|_| vm.make_range_error("Out of memory"))?
+            let live_ptr = vm.root_at(saved).as_ptr().unwrap();
+            let live_hdr = unsafe { *(vm.heap.ptr_to_raw(live_ptr) as *const CellHeader) };
+            let p = ensure_aux_props(vm, live_ptr)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            if p.is_null() || (live_hdr.is_frozen_cell() && p.is_null()) {
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error("Cannot define property, object is not extensible"));
+            }
+            p
         }
         _ => {
+            if hdr.is_frozen_cell() {
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error("Cannot define property, object is not extensible"));
+            }
             let out = vm.root_at(saved);
             vm.pop_roots(saved);
             return Ok(out);

@@ -156,6 +156,7 @@ fn pillar2_deterministic_host_env_and_complete_date_prototype() {
             clock: HostClock::Fixed(fixed_ms),
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
+            ..HostEnv::default()
         },
         ..VmConfig::default()
     };
@@ -227,6 +228,7 @@ globalThis.out = [
             clock: HostClock::Callback(Arc::new(move || tick_clone.fetch_add(1000, Ordering::SeqCst))),
             default_locale: "ja-JP".to_string(),
             tz_offset_minutes: 540,
+            ..HostEnv::default()
         },
         ..VmConfig::default()
     };
@@ -307,6 +309,7 @@ fn pillar2_opt_in_intl_goldens_and_cross_realm_bit_identity() {
                 clock: HostClock::Fixed(1_736_957_375_000),
                 default_locale: "en-US".to_string(),
                 tz_offset_minutes: 0,
+                ..HostEnv::default()
             },
             ..VmConfig::default()
         };
@@ -444,6 +447,7 @@ fn date_parse_utf8_overflow_and_calendar_validation_regressions() {
             clock: HostClock::Fixed(1_736_957_375_000),
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
+            ..HostEnv::default()
         },
         ..VmConfig::default()
     };
@@ -530,6 +534,7 @@ fn intl_ecma402_regressions_bounded_cache_and_snapshot_restore() {
             clock: HostClock::Fixed(1_736_957_375_000),
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
+            ..HostEnv::default()
         },
         ..VmConfig::default()
     };

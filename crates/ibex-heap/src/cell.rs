@@ -6,7 +6,17 @@ use ibex_value::{HeapPtr32, SmallValue};
 
 pub const FLAG_FORWARDED: u32 = 1 << 8;
 pub const FLAG_MARKED: u32 = 1 << 9;
+/// Object/callable/array cell is frozen: blocks property writes, definitions, deletions,
+/// and lazy `props` allocation (shares unused live bit 9 with GC-only `FLAG_MARKED`).
+///
+/// @ref LLP 0006.005#phase-0-prerequisites-two-live-lockdown-gaps-in-ibex3-fix-first — header FLAG_FROZEN
+pub const FLAG_FROZEN: u32 = 1 << 9;
 pub const FLAG_TWO_BYTE: u32 = 1 << 10;
+/// Object/callable/array cell has an immutable `[[Prototype]]` slot (`setPrototypeOf` forbidden).
+/// (Bit 10 is `FLAG_TWO_BYTE` on string cells only; unused on object-family cells.)
+///
+/// @ref LLP 0006.005#phase-0-prerequisites-two-live-lockdown-gaps-in-ibex3-fix-first — header FLAG_IMMUTABLE_PROTO
+pub const FLAG_IMMUTABLE_PROTO: u32 = 1 << 10;
 pub const FLAG_EXTERNAL: u32 = 1 << 11;
 pub const FLAG_HOST_ARENA: u32 = 1 << 12;
 pub const FLAG_COW: u32 = 1 << 13;
@@ -137,6 +147,16 @@ impl CellHeader {
     #[inline(always)]
     pub const fn is_marked(self) -> bool {
         (self.meta & FLAG_MARKED) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_frozen_cell(self) -> bool {
+        (self.meta & FLAG_FROZEN) != 0
+    }
+
+    #[inline(always)]
+    pub const fn has_immutable_proto(self) -> bool {
+        (self.meta & FLAG_IMMUTABLE_PROTO) != 0
     }
 }
 

@@ -8,7 +8,14 @@
 //!
 //! @ref LLP 0001#4-contract-and-rust-data-sharing-seam — Contract data-sharing seam
 
+pub mod direct;
 pub mod views;
+pub use direct::{
+    BufferOwnership, DetachedBufferScope, DynamicValue, alloc_array_buffer_from_bytes,
+    alloc_uint8_array_from_bytes, get_plain_prop, new_plain_array, new_plain_object,
+    plain_object_entries, push_plain_array, read_dynamic_value, read_uint8_bytes, set_plain_prop,
+    with_detached_buffers, write_dynamic_value,
+};
 pub use views::{
     ArrayView, ArrayViewIter, RecordArrayIter, RecordView, as_ascii_str, as_bytes, as_f64_slice,
     as_latin1_bytes, as_str_cow, as_utf16_bytes,
@@ -95,7 +102,7 @@ fn try_register_record_shape(
     let mut shape_id = vm.shapes.root_shape_id();
     let mut compiled = Vec::with_capacity(fields.len());
     for (name, fshape) in fields {
-        let atom = vm.roots.atoms.intern(name);
+        let atom = vm.try_intern_atom(name)?;
         let Some((next_shape, slot)) = vm.shapes.transition_add(shape_id, atom, PROP_DEFAULT) else {
             return Err(SeamError::TypeMismatch {
                 path: path.to_owned(),
@@ -273,7 +280,7 @@ pub fn intern_host_string(vm: &mut Vm, s: &str) -> Result<Value, SeamError> {
     if is_ascii_simd(s.as_bytes()) {
         let bytes = s.as_bytes();
         let len = bytes.len();
-        let (data_ptr, byte_len) = vm.heap.begin_host_arena().push_slice(bytes);
+        let (data_ptr, byte_len) = vm.heap.host_arena_push_slice(bytes)?;
         let cell_ptr = alloc_nursery_fast(vm, core::mem::size_of::<StringExternalCell>())?;
         unsafe {
             let cell = vm.heap.ptr_to_raw(cell_ptr) as *mut StringExternalCell;
@@ -1021,7 +1028,7 @@ pub fn read_contract_value(
             }
             let mut out = Vec::with_capacity(fields.len());
             for (name, fshape) in fields {
-                let atom = vm.roots.atoms.intern(name);
+                let atom = vm.try_intern_atom(name)?;
                 let fv = get_prop_by_atom(vm, val, atom);
                 out.push(read_contract_value(vm, fshape, fv, &format!("{path}.{name}"))?);
             }

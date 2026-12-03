@@ -62,6 +62,8 @@
 #define CELL_ARRAY_BUFFER   11u
 #define CELL_TYPED_ARRAY    12u
 #define CELL_PROXY          21u
+#define FLAG_FROZEN         (1u << 9)
+#define FLAG_IMMUTABLE_PROTO (1u << 10)
 #define FLAG_REMEMBERED     (1u << 14)
 
 /* PIC kinds (exact lockstep with crates/ibex-vm/src/abi.rs) */

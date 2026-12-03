@@ -37,10 +37,50 @@ impl Vm {
         self.state.fuel_remaining = budget.min(u32::MAX as u64) as u32;
     }
 
+    /// Install or clear an optional wall-clock preemption deadline.
+    ///
+    /// Checked at every `ibex_slow_budget` refill and inside `charge_fuel`/`charge_runtime_fuel`
+    /// (preempting tight loops, `JSON`, and `RegExp`). When `None`, execution is 100%
+    /// deterministic fuel-only stepping with zero clock syscalls.
+    ///
+    /// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — wall-clock deadline preemption
+    pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.deadline = deadline;
+        self.timed_out = false;
+    }
+
+    #[inline]
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        self.deadline
+    }
+
+    /// Returns `true` if the most recent execution was preempted by the wall-clock deadline.
+    #[inline]
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
+    }
+
+    #[inline]
+    pub(crate) fn check_deadline(&mut self) -> bool {
+        if self.timed_out {
+            return true;
+        }
+        if let Some(dl) = self.deadline
+            && std::time::Instant::now() >= dl
+        {
+            self.timed_out = true;
+            return true;
+        }
+        false
+    }
+
     /// Total fuel currently available (active dispatch slice + reserve + bounded nested overdraw
     /// if inside synchronous Rust reentrancy), or `u64::MAX` if unlimited.
     #[inline]
     pub(crate) fn available_fuel(&self) -> u64 {
+        if self.timed_out || self.deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return 0;
+        }
         if self.state.fuel_remaining_u64 == u64::MAX {
             u64::MAX
         } else {
@@ -61,6 +101,10 @@ impl Vm {
     /// directly or from inside an active `dispatch.c` fuel slice (e.g. RegExp builtins).
     #[inline]
     pub(crate) fn charge_runtime_fuel(&mut self, units: u64) -> Result<(), VmError> {
+        if self.check_deadline() {
+            self.mark_budget_exceeded();
+            return Err(VmError::BudgetExceeded);
+        }
         if self.state.fuel_remaining_u64 == u64::MAX {
             self.state.fuel_spent = self.state.fuel_spent.saturating_add(units);
             return Ok(());
@@ -99,6 +143,10 @@ impl Vm {
     /// Charge `units` of deterministic fuel from Rust runtime helpers (microtasks, RegExp, JSON).
     #[inline]
     pub fn charge_fuel(&mut self, units: u64) -> Result<(), VmError> {
+        if self.check_deadline() {
+            self.mark_budget_exceeded();
+            return Err(VmError::BudgetExceeded);
+        }
         if self.state.fuel_remaining_u64 == u64::MAX {
             self.state.fuel_spent = self.state.fuel_spent.saturating_add(units);
             return Ok(());
@@ -203,6 +251,11 @@ impl Vm {
     #[inline]
     pub(crate) fn take_fuel_slice(&mut self) -> u32 {
         self.overdraw_slice_active = false;
+        if self.check_deadline() {
+            self.state.fuel_slice_granted = 0;
+            self.state.fuel_budget_left = 0;
+            return 0;
+        }
         if self.state.fuel_remaining_u64 == u64::MAX {
             self.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
             self.state.fuel_budget_left = DEFAULT_FUEL_SLICE;
@@ -300,8 +353,154 @@ impl Vm {
         }
     }
 
+    /// Invoke any callable JS `Value` with resumable fuel stepping and optional wall-clock
+    /// deadline preemption, sharing `run_module_stepped`'s pause/resume and microtask drain state
+    /// machine (`allow_pause = true` at top-level `active_frames == 0`).
+    ///
+    /// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — Vm::call_value_stepped
+    pub fn call_value_stepped(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<RunOutcome, VmError> {
+        if self.heap.is_poisoned() {
+            return Err(VmError::OutOfMemory);
+        }
+        if self.check_deadline() {
+            return Err(VmError::BudgetExceeded);
+        }
+        self.sync_heap_from_state();
+        let reentrant = self.roots.active_frames > 0;
+        if !reentrant {
+            self.clear_paused_turn();
+            self.clear_overdraw_state();
+        }
+        if !callee.is_object() {
+            let err = self.make_type_error("value is not a function");
+            self.roots.pending_exception = err;
+            return Err(VmError::Thrown(self.format_value(err)));
+        }
+        let prev_mod = self.active_module;
+        let saved = self.push_root(callee);
+        self.push_root(this_val);
+        let arg_base = self.roots.handles.len();
+        for &a in args {
+            self.push_root(a);
+        }
+        let ptr = self.root_at(saved).as_ptr().unwrap();
+        let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        let outcome = match hdr.kind() {
+            Some(CellKind::Closure) => {
+                let (fn_id, mod_id) = unsafe {
+                    let cl = &*(self.heap.ptr_to_raw(ptr) as *const ClosureCell);
+                    (cl.header.extra, cl.module_id)
+                };
+                match self.ensure_verified_in(mod_id, fn_id) {
+                    Ok(code_ptr) => {
+                        let live_callee = self.root_at(saved);
+                        let live_this = self.root_at(saved + 1);
+                        let live_args: Vec<Value> =
+                            (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
+                        self.pop_roots(saved);
+                        self.enter_closure_inner(
+                            mod_id,
+                            fn_id,
+                            code_ptr,
+                            live_callee,
+                            live_this,
+                            &live_args,
+                            !reentrant,
+                        )
+                    }
+                    Err(e) => {
+                        self.pop_roots(saved);
+                        Err(e)
+                    }
+                }
+            }
+            Some(CellKind::NativeFn) => {
+                let (extra, aux, bound_cap, name_str) = unsafe {
+                    let nf = &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::NativeFnCell);
+                    (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
+                };
+                let bid = crate::builtins::BuiltinId::from_u32(extra);
+                let live_this = self.root_at(saved + 1);
+                let live_args: Vec<Value> =
+                    (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
+                self.pop_roots(saved);
+                match self.dispatch_native(bid, aux, name_str, live_this, &live_args, bound_cap) {
+                    Ok(v) => Ok(RunOutcome::Completed(v)),
+                    Err(exc) => {
+                        if self.timed_out || self.overdraw_exceeded || self.state.status == DISPATCH_BUDGET {
+                            Err(VmError::BudgetExceeded)
+                        } else if self.state.status == DISPATCH_OOM {
+                            Err(VmError::OutOfMemory)
+                        } else {
+                            self.roots.pending_exception = exc;
+                            Err(VmError::Thrown(self.format_value(exc)))
+                        }
+                    }
+                }
+            }
+            Some(CellKind::Proxy) => {
+                let live_this = self.root_at(saved + 1);
+                let live_args: Vec<Value> =
+                    (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
+                let res = crate::collections::proxy_apply(self, ptr, live_this, &live_args);
+                self.pop_roots(saved);
+                match res {
+                    Ok(v) => Ok(RunOutcome::Completed(v)),
+                    Err(exc) => {
+                        if self.timed_out || self.overdraw_exceeded || self.state.status == DISPATCH_BUDGET {
+                            Err(VmError::BudgetExceeded)
+                        } else if self.state.status == DISPATCH_OOM {
+                            Err(VmError::OutOfMemory)
+                        } else {
+                            self.roots.pending_exception = exc;
+                            Err(VmError::Thrown(self.format_value(exc)))
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.pop_roots(saved);
+                let err = self.make_type_error("value is not a function");
+                self.roots.pending_exception = err;
+                Err(VmError::Thrown(self.format_value(err)))
+            }
+        };
+        if reentrant {
+            self.activate_module(prev_mod);
+            return outcome;
+        }
+        match outcome {
+            Ok(RunOutcome::OutOfFuel) => {
+                self.state.pad0 = TURN_PAUSED_MODULE;
+                Ok(RunOutcome::OutOfFuel)
+            }
+            Ok(RunOutcome::Completed(res)) => self.begin_drain_phase(res),
+            Err(VmError::BudgetExceeded) => {
+                self.roots.microtasks.clear();
+                self.clear_overdraw_state();
+                Err(VmError::BudgetExceeded)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Resume a stepped call previously paused with `RunOutcome::OutOfFuel`, granting `extra_fuel`.
+    pub fn resume_call_stepped(&mut self, extra_fuel: u64) -> Result<RunOutcome, VmError> {
+        self.resume_with_fuel(extra_fuel)
+    }
+
     /// Resume a module previously paused with `RunOutcome::OutOfFuel`, adding `extra_fuel` units.
     pub fn resume_with_fuel(&mut self, extra_fuel: u64) -> Result<RunOutcome, VmError> {
+        if self.check_deadline() {
+            self.roots.microtasks.clear();
+            self.clear_paused_turn();
+            return Err(VmError::BudgetExceeded);
+        }
         let phase = if self.state.pad0 == TURN_IDLE
             && !self.state.paused_regs.is_null()
             && !self.state.cur_ip.is_null()
@@ -360,7 +559,7 @@ impl Vm {
                 if phase == TURN_PAUSED_MODULE {
                     match status {
                         DISPATCH_BUDGET => {
-                            if self.overdraw_exceeded {
+                            if self.overdraw_exceeded || self.timed_out {
                                 self.roots.microtasks.clear();
                                 self.clear_paused_turn();
                                 return Err(VmError::BudgetExceeded);
@@ -403,7 +602,7 @@ impl Vm {
                     // Resuming a paused microtask JS closure frame!
                     match status {
                         DISPATCH_BUDGET => {
-                            if self.overdraw_exceeded {
+                            if self.overdraw_exceeded || self.timed_out {
                                 self.roots.microtasks.clear();
                                 self.clear_paused_turn();
                                 return Err(VmError::BudgetExceeded);

@@ -1,0 +1,396 @@
+//! Immutable locked-down `RealmTemplate` capture and zero-`mmap` in-place `Vm` reset.
+//!
+//! Captures a compacted intrinsic realm once per process and resets pooled `Vm` shells in place
+//! via plain `memcpy` without unmapping or remapping `Cage`, `reg_stack`, or `frames`
+//! (compatible with any `max_heap_bytes >= tmpl.min_heap_bytes()`).
+//!
+//! @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — pooled RealmTemplate reset
+
+use crate::abi::{ByValEntry, DISPATCH_OK};
+use crate::builtins::BuiltinId;
+use crate::collections::SymbolTable;
+use crate::fuel::TURN_IDLE;
+use crate::regexp::RegExpCache;
+use crate::shape::ShapeTable;
+use crate::string::AtomTable;
+use crate::vm::{BoundCallback, Intrinsics, Vm, VmError, WellKnownAtoms};
+use ibex_heap::{
+    CellKind, ClosureCell, ExternalPayload, NativeFnCell, ObjectCell, PromiseCell, RegExpCell,
+    SlotVisitor, SmallValueArrayCell, UpvalCell, WeakRefCell,
+};
+use ibex_value::{HeapPtr32, SmallValue, SymbolId, Value};
+use std::collections::{HashMap, HashSet};
+
+/// Reusable, immutable snapshot of a compacted intrinsic realm for sub-millisecond, zero-`mmap`
+/// in-place [`Vm::reset_from_template`].
+#[derive(Clone)]
+pub struct RealmTemplate {
+    template_bytes: Vec<u8>,
+    old_start: u32,
+    old_bytes: Vec<u8>,
+    externals: Vec<Option<Vec<u8>>>,
+    intrinsics: Intrinsics,
+    wk: WellKnownAtoms,
+    shapes: ShapeTable,
+    atoms: AtomTable,
+    symbols_descriptions: Vec<Option<String>>,
+    symbols_global_for: HashMap<String, SymbolId>,
+    symbols_registered: HashSet<u32>,
+    bound_callbacks: Vec<BoundCallback>,
+    promise_settled: Vec<bool>,
+    combinator_remaining: Vec<u32>,
+    proto_root_shapes: Vec<(HeapPtr32, u32)>,
+    null_proto_root_shape: u32,
+    locked_down: bool,
+    allow_eval: bool,
+    rng_state: u64,
+    min_heap_bytes: usize,
+}
+
+impl RealmTemplate {
+    /// Minimum `max_heap_bytes` required by a target `Vm` shell to reset from this template.
+    #[inline]
+    pub fn min_heap_bytes(&self) -> usize {
+        self.min_heap_bytes
+    }
+
+    #[inline]
+    pub fn template_bytes_len(&self) -> usize {
+        self.template_bytes.len()
+    }
+
+    #[inline]
+    pub fn old_bytes_len(&self) -> usize {
+        self.old_bytes.len()
+    }
+
+    #[inline]
+    pub fn is_locked_down(&self) -> bool {
+        self.locked_down
+    }
+}
+
+struct RootRelocator {
+    src_start: u32,
+    src_end: u32,
+    dst_start: u32,
+}
+
+impl SlotVisitor for RootRelocator {
+    #[inline]
+    fn visit_ptr(&mut self, slot: &mut HeapPtr32) {
+        let raw = slot.raw();
+        if raw >= self.src_start && raw < self.src_end {
+            *slot = HeapPtr32::new(raw - self.src_start + self.dst_start);
+        }
+    }
+}
+
+fn verify_no_host_caps(vm: &Vm) -> Result<(), VmError> {
+    if vm.roots.cap_table.live_count() > 0 {
+        return Err(VmError::Verify(
+            "cannot capture RealmTemplate containing live HostCap handles".into(),
+        ));
+    }
+    let mut err: Option<VmError> = None;
+    let is_host_cap_sv = |sv: SmallValue| sv.unpack_inline().is_ok_and(|v| v.is_host_cap());
+    vm.heap.for_each_live_cell(|_ptr, hdr, p| {
+        if err.is_some() {
+            return;
+        }
+        let mut check_sv = |sv: SmallValue| {
+            if is_host_cap_sv(sv) {
+                err = Some(VmError::Verify(
+                    "cannot capture RealmTemplate containing live HostCap values".into(),
+                ));
+            }
+        };
+        match hdr.kind().expect("valid cell") {
+            CellKind::NativeFn => {
+                let nf = unsafe { &*(p as *const NativeFnCell) };
+                if nf.header.extra == BuiltinId::InvokeHostCap as u32 {
+                    err = Some(VmError::Verify(
+                        "cannot capture RealmTemplate containing live HostCap handles".into(),
+                    ));
+                }
+            }
+            CellKind::Object => {
+                let cap = hdr.aux() as usize;
+                let slots = unsafe {
+                    core::slice::from_raw_parts(
+                        p.add(core::mem::size_of::<ObjectCell>()) as *const SmallValue,
+                        cap,
+                    )
+                };
+                for &sv in slots {
+                    check_sv(sv);
+                }
+            }
+            CellKind::SmallValueArray | CellKind::DictStorage => {
+                let arr = unsafe { &*(p as *const SmallValueArrayCell) };
+                let slots = unsafe {
+                    core::slice::from_raw_parts(
+                        p.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
+                        arr.len as usize,
+                    )
+                };
+                for &sv in slots {
+                    check_sv(sv);
+                }
+            }
+            CellKind::Closure => {
+                let n = hdr.aux() as usize;
+                let slots = unsafe {
+                    core::slice::from_raw_parts(
+                        p.add(core::mem::size_of::<ClosureCell>()) as *const SmallValue,
+                        n,
+                    )
+                };
+                for &sv in slots {
+                    check_sv(sv);
+                }
+            }
+            CellKind::UpvalCell => check_sv(unsafe { (*(p as *const UpvalCell)).value }),
+            CellKind::Promise => check_sv(unsafe { (*(p as *const PromiseCell)).result }),
+            CellKind::RegExp => check_sv(unsafe { (*(p as *const RegExpCell)).last_index }),
+            CellKind::WeakRef => check_sv(unsafe { (*(p as *const WeakRefCell)).target }),
+            _ => {}
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+impl Vm {
+    /// Compact the realm via a clean major GC and capture an immutable [`RealmTemplate`] for
+    /// fast zero-`mmap` in-place resets across calls.
+    ///
+    /// Refuses capture if the VM is poisoned, has active/paused frames, pending microtasks,
+    /// live `HostRoot`s, loaded modules, or any live `HostCap`s.
+    ///
+    /// @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — Vm::capture_realm_template
+    pub fn capture_realm_template(&mut self) -> Result<RealmTemplate, VmError> {
+        if self.heap.is_poisoned() {
+            return Err(VmError::OutOfMemory);
+        }
+        if self.is_module_paused_or_active() || self.state.pad0 != TURN_IDLE {
+            return Err(VmError::Internal(
+                "cannot capture RealmTemplate while JS execution is active or paused".into(),
+            ));
+        }
+        if !self.roots.microtasks.is_empty() {
+            return Err(VmError::Internal(
+                "cannot capture RealmTemplate with pending microtasks".into(),
+            ));
+        }
+        if self.roots.live_host_roots > 0 {
+            return Err(VmError::Internal(
+                "cannot capture RealmTemplate with live HostRoots".into(),
+            ));
+        }
+        if !self.modules.is_empty() {
+            return Err(VmError::Internal(
+                "cannot capture RealmTemplate with loaded modules".into(),
+            ));
+        }
+        self.sync_heap_from_state();
+        self.heap
+            .end_host_arena(&mut self.roots)
+            .map_err(|_| VmError::OutOfMemory)?;
+        self.heap
+            .collect_major(&mut self.roots)
+            .map_err(|_| VmError::OutOfMemory)?;
+        // Always place the compacted snapshot in old semi-space A so every VM with matching
+        // nursery geometry (>= 32 MiB) takes the zero-relocation memcpy fast path!
+        if self.heap.old_space_snapshot().1 {
+            self.heap
+                .collect_major(&mut self.roots)
+                .map_err(|_| VmError::OutOfMemory)?;
+        }
+        self.sync_state_from_heap();
+        verify_no_host_caps(self)?;
+
+        let template_bytes = self.heap.template_snapshot().to_vec();
+        let (old_start, old_in_b, old_slice) = self.heap.old_space_snapshot();
+        debug_assert!(!old_in_b);
+        let old_bytes = old_slice.to_vec();
+        let mut ext_bytes = 0usize;
+        let externals: Vec<Option<Vec<u8>>> = self
+            .heap
+            .externals_ref()
+            .iter()
+            .map(|e| {
+                if e.live {
+                    ext_bytes += e.data.len();
+                    Some(e.data.to_vec())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let min_heap_bytes = template_bytes
+            .len()
+            .saturating_add(old_bytes.len())
+            .saturating_add(ext_bytes)
+            .saturating_add(self.roots.atoms.allocated_bytes());
+
+        Ok(RealmTemplate {
+            template_bytes,
+            old_start,
+            old_bytes,
+            externals,
+            intrinsics: self.roots.intrinsics,
+            wk: self.wk,
+            shapes: self.shapes.clone(),
+            atoms: self.roots.atoms.clone(),
+            symbols_descriptions: self.symbols.descriptions.clone(),
+            symbols_global_for: self.symbols.global_for.clone(),
+            symbols_registered: self.symbols.registered.clone(),
+            bound_callbacks: self.roots.bound_callbacks.clone(),
+            promise_settled: self.roots.promise_settled.clone(),
+            combinator_remaining: self.roots.combinator_remaining.clone(),
+            proto_root_shapes: self.roots.proto_root_shapes.clone(),
+            null_proto_root_shape: self.null_proto_root_shape,
+            locked_down: self.locked_down,
+            allow_eval: self.allow_eval,
+            rng_state: self.rng_state,
+            min_heap_bytes,
+        })
+    }
+
+    /// Reset this existing `Vm` shell IN PLACE from `tmpl` without unmapping or remapping
+    /// `Cage`, `reg_stack`, or `frames`.
+    ///
+    /// Compatible with any target VM whose `max_heap_bytes >= tmpl.min_heap_bytes()`.
+    /// Refuses reset if this VM's heap was terminally poisoned on a prior OOM.
+    ///
+    /// @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — Vm::reset_from_template
+    pub fn reset_from_template(&mut self, tmpl: &RealmTemplate) -> Result<(), VmError> {
+        if self.heap.is_poisoned() || self.heap.max_heap_bytes < tmpl.min_heap_bytes() {
+            return Err(VmError::OutOfMemory);
+        }
+        let externals: Vec<ExternalPayload> = tmpl
+            .externals
+            .iter()
+            .map(|slot| match slot {
+                Some(bytes) => ExternalPayload {
+                    data: bytes.clone().into_boxed_slice(),
+                    marked: true,
+                    live: true,
+                },
+                None => ExternalPayload {
+                    data: Box::new([]),
+                    marked: false,
+                    live: false,
+                },
+            })
+            .collect();
+
+        self.heap
+            .restore_template_regions(
+                &tmpl.template_bytes,
+                tmpl.old_start,
+                &tmpl.old_bytes,
+                externals,
+            )
+            .map_err(|_| VmError::OutOfMemory)?;
+
+        let dst_old_start = self.heap.old_start_for(false);
+        self.roots.intrinsics = tmpl.intrinsics;
+        self.wk = tmpl.wk;
+        self.shapes = tmpl.shapes.clone();
+        self.roots.atoms = tmpl.atoms.clone();
+        self.roots.atoms.charged_bytes = 0;
+        self.roots.atoms.oom = false;
+        self.roots.atoms.set_limit(self.heap.max_heap_bytes);
+        self.symbols = SymbolTable {
+            descriptions: tmpl.symbols_descriptions.clone(),
+            global_for: tmpl.symbols_global_for.clone(),
+            registered: tmpl.symbols_registered.clone(),
+        };
+        self.roots.bound_callbacks = tmpl.bound_callbacks.clone();
+        self.roots.promise_settled = tmpl.promise_settled.clone();
+        self.roots.combinator_remaining = tmpl.combinator_remaining.clone();
+        self.roots.proto_root_shapes = tmpl.proto_root_shapes.clone();
+        self.null_proto_root_shape = tmpl.null_proto_root_shape;
+
+        if dst_old_start != tmpl.old_start {
+            let mut reloc = RootRelocator {
+                src_start: tmpl.old_start,
+                src_end: tmpl.old_start + tmpl.old_bytes.len() as u32,
+                dst_start: dst_old_start,
+            };
+            self.roots.intrinsics.visit(&mut reloc);
+            for cell in &mut self.roots.atoms.cells {
+                reloc.visit_ptr(cell);
+            }
+            for (p, _) in &mut self.roots.proto_root_shapes {
+                reloc.visit_ptr(p);
+            }
+            for cb in &mut self.roots.bound_callbacks {
+                cb.visit_slots(&mut reloc);
+            }
+        }
+
+        // Charge cloned AtomTable footprint to Heap::aux_bytes.
+        self.sync_atom_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
+
+        // Clear all per-call transient state while reusing Cage, reg_stack, and frames in place!
+        self.roots.active_frames = 0;
+        self.roots.handles.clear();
+        self.roots.mod_strings.clear();
+        self.roots.obj_tmpl_slots.clear();
+        self.roots.pending_exception = Value::UNDEFINED;
+        self.roots.microtasks.clear();
+        self.roots.settled_pins.clear();
+        self.roots.counter_pins.clear();
+        self.roots.host_roots.clear();
+        self.roots.host_root_free.clear();
+        self.roots.live_host_roots = 0;
+        self.roots.cap_table.clear();
+        self.modules.clear();
+        self.active_module = 0;
+        self.regexps = RegExpCache::default();
+        self.by_val_get.fill(ByValEntry::default());
+        self.by_val_put.fill(ByValEntry::default());
+        self.locked_down = tmpl.locked_down;
+        self.allow_eval = tmpl.allow_eval;
+        self.rng_state = tmpl.rng_state;
+        self.entropy_draws = 0;
+        self.deadline = None;
+        self.timed_out = false;
+        self.clear_overdraw_state();
+        self.restore_unlimited_after_drain = false;
+
+        self.state.fp = self.state.frames_base;
+        self.state.entry_fp = self.state.frames_base;
+        self.state.cur_ip = core::ptr::null();
+        self.state.paused_regs = core::ptr::null_mut();
+        self.state.paused_ics = core::ptr::null_mut();
+        self.state.funcs = core::ptr::null_mut();
+        self.state.num_funcs = 0;
+        self.state.consts = core::ptr::null();
+        self.state.mod_strings = core::ptr::null();
+        self.state.num_mod_strings = 0;
+        self.state.obj_tmpls = core::ptr::null_mut();
+        self.state.num_obj_tmpls = 0;
+        self.state.arr_tmpls = core::ptr::null_mut();
+        self.state.num_arr_tmpls = 0;
+        self.state.exception = Value::UNDEFINED;
+        self.state.return_val = Value::UNDEFINED;
+        self.state.status = DISPATCH_OK;
+        self.state.pad0 = TURN_IDLE;
+        self.state.pad1 = 0;
+        self.state.aot_depth = 0;
+        self.state.cur_module_id = 0;
+        self.state.fuel_spent = 0;
+        self.state.fuel_slice_granted = 0;
+        self.state.fuel_budget_left = 0;
+        self.state.fuel_remaining_u64 = u64::MAX;
+        self.state.fuel_remaining = u32::MAX;
+        self.sync_state_from_heap();
+        Ok(())
+    }
+}

@@ -587,10 +587,14 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let f64p = vm.roots.intrinsics.float64_array_proto;
     def_val(vm, vm.roots.intrinsics.float64_array_ctor, "prototype", Value::from_object(f64p))?;
 
-    // console
+    // console (bound_cap selects ConsoleLevel: 0=Log, 1=Info, 2=Warn, 3=Error, 4=Debug)
     let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.console_obj = alloc_object_with_proto(vm, op, 4)?;
-    def_method(vm, vm.roots.intrinsics.console_obj, "log", BuiltinId::Print)?;
+    vm.roots.intrinsics.console_obj = alloc_object_with_proto(vm, op, 8)?;
+    for (name, level_cap) in [("log", 0u32), ("info", 1), ("warn", 2), ("error", 3), ("debug", 4)] {
+        let f = alloc_native_fn(vm, BuiltinId::Print as u32, name, level_cap)?;
+        let c = vm.roots.intrinsics.console_obj;
+        def_val(vm, c, name, Value::from_object(f))?;
+    }
 
     // Wire globalThis (capability-free: no fs, net, process, require, eval!)
     let gv = Value::from_object(vm.roots.intrinsics.global_obj);

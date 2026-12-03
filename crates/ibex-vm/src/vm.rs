@@ -10,6 +10,7 @@ use crate::abi::{
 };
 use crate::builtins::BuiltinId;
 pub use crate::callbacks::{BoundCallback, IterKind, MajorCallbackGc};
+use crate::cap_table::CapTable;
 use crate::collections::SymbolTable;
 use crate::host::{HostEnv, HostRootSlot};
 use crate::intrinsics::init_intrinsics;
@@ -183,7 +184,7 @@ impl Intrinsics {
         Some(intr)
     }
 
-    fn visit(&mut self, v: &mut dyn SlotVisitor) {
+    pub(crate) fn visit(&mut self, v: &mut dyn SlotVisitor) {
         for ptr in self.all_ptrs_mut() {
             v.visit_ptr(ptr);
         }
@@ -260,6 +261,7 @@ pub struct VmRoots {
     pub host_roots: Vec<HostRootSlot>,
     pub host_root_free: Vec<u32>,
     pub live_host_roots: usize,
+    pub cap_table: CapTable,
 }
 
 impl RootVisitor for VmRoots {
@@ -333,6 +335,7 @@ impl RootVisitor for VmRoots {
     }
 
     fn begin_major_gc(&mut self) {
+        self.cap_table.begin_gc_mark();
         self.callback_gc.begin(
             &mut self.bound_callbacks,
             &mut self.promise_settled,
@@ -352,7 +355,14 @@ impl RootVisitor for VmRoots {
             .on_live_native_fn(builtin_id, bound_cap, visitor);
     }
 
+    fn on_live_host_cap(&mut self, slot: u32, aux: u16) {
+        self.cap_table.mark_live(slot, aux);
+    }
+
     fn finish_major_gc(&mut self, commit: bool) {
+        if commit {
+            self.cap_table.sweep_unmarked();
+        }
         self.callback_gc.finish(
             commit,
             &mut self.bound_callbacks,
@@ -452,6 +462,9 @@ pub struct Vm {
     pub(crate) intl_state: crate::intl_bridge::IntlState,
     pub start_instant: std::time::Instant,
     pub rng_state: u64,
+    pub(crate) entropy_draws: u64,
+    pub(crate) deadline: Option<std::time::Instant>,
+    pub(crate) timed_out: bool,
     pub print_sink: Option<PrintSinkFn>,
     pub slow_get_by_id_cnt: u64,
     pub slow_put_by_id_cnt: u64,
@@ -533,11 +546,8 @@ impl Vm {
             cur_module_id: 0,
         });
 
-        let atoms = AtomTable {
-            names: Vec::new(),
-            by_name: std::collections::HashMap::new(),
-            cells: Vec::new(),
-        };
+        let mut atoms = AtomTable::with_capacity(0);
+        atoms.set_limit(heap.max_heap_bytes);
         let wk = WellKnownAtoms::default();
 
         Ok(Self {
@@ -563,6 +573,7 @@ impl Vm {
                 host_roots: Vec::new(),
                 host_root_free: Vec::new(),
                 live_host_roots: 0,
+                cap_table: CapTable::new(),
             },
             shapes: ShapeTable {
                 shapes: Vec::new(),
@@ -587,6 +598,9 @@ impl Vm {
             intl_state: crate::intl_bridge::IntlState::default(),
             start_instant: std::time::Instant::now(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
+            entropy_draws: 0,
+            deadline: None,
+            timed_out: false,
             print_sink: None,
             slow_get_by_id_cnt: 0,
             slow_put_by_id_cnt: 0,
@@ -608,6 +622,7 @@ impl Vm {
         let lockdown = cfg.lockdown;
         let mut vm = Self::new_empty(cfg)?;
         vm.roots.atoms = AtomTable::new();
+        vm.roots.atoms.set_limit(vm.heap.max_heap_bytes);
         vm.wk = WellKnownAtoms::intern_all(&mut vm.roots.atoms);
         vm.shapes = ShapeTable::new();
         init_intrinsics(&mut vm).map_err(|_| VmError::OutOfMemory)?;
@@ -617,6 +632,7 @@ impl Vm {
             let op = vm.roots.intrinsics.object_proto;
             object::mark_as_prototype_chain(&mut vm, op);
         }
+        vm.sync_atom_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
         vm.sync_state_from_heap();
         Ok(vm)
     }
@@ -753,9 +769,24 @@ impl Vm {
         Ok((res.0, res.1 as *const u8))
     }
 
+    /// Fallible, cap-checked atom interning charged to `Heap::charge_aux`.
+    #[inline]
+    pub fn try_intern_atom(&mut self, s: &str) -> Result<u32, OutOfMemory> {
+        self.roots.atoms.try_intern(&mut self.heap, s)
+    }
+
+    /// Charge any pending `AtomTable` growth to `Heap::charge_aux`, latching `DISPATCH_OOM` on failure.
+    #[inline]
+    pub(crate) fn sync_atom_aux_bytes(&mut self) -> Result<(), OutOfMemory> {
+        self.roots.atoms.sync_to_heap(&mut self.heap).inspect_err(|_| {
+            self.state.status = DISPATCH_OOM;
+        })
+    }
+
     /// GC-safe allocation synchronized with `VmState`.
     pub fn alloc_gc(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
+        self.sync_atom_aux_bytes()?;
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
         let ptr = self.heap.alloc_gc(size, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
@@ -885,10 +916,21 @@ impl Vm {
         Ok(ptr)
     }
 
-    /// Complete shared intrinsic-graph hardening (`immutable_prototype` + frozen intrinsics).
+    /// Complete shared intrinsic-graph hardening (`immutable_prototype` + frozen intrinsics,
+    /// leaving `globalThis` extensible while making all intrinsic global bindings non-writable /
+    /// non-configurable).
     ///
     /// @ref LLP 0001#5-capability-security-invariants-phase-1 — complete shared intrinsic-graph hardening
+    /// @ref LLP 0006.005#1-zero-ambient-authority--hardened-primordials-native-lockdown — native lockdown
     pub fn lockdown_intrinsics(&mut self) {
+        self.lockdown_intrinsics_with_options(false);
+    }
+
+    /// Harden all intrinsics, methods, and `console` (`FLAG_FROZEN | FLAG_IMMUTABLE_PROTO`),
+    /// mark all intrinsic bindings on `globalThis` as `writable: false, configurable: false`,
+    /// and optionally freeze `globalThis` itself when `freeze_global_this == true` (for
+    /// multi-package `JsSession`s).
+    pub fn lockdown_intrinsics_with_options(&mut self, freeze_global_this: bool) {
         let protos = [
             self.roots.intrinsics.object_proto,
             self.roots.intrinsics.array_proto,
@@ -908,6 +950,7 @@ impl Vm {
             self.roots.intrinsics.math_obj,
             self.roots.intrinsics.json_obj,
             self.roots.intrinsics.date_obj,
+            self.roots.intrinsics.console_obj,
             self.roots.intrinsics.object_ctor,
             self.roots.intrinsics.array_ctor,
             self.roots.intrinsics.function_ctor,
@@ -952,6 +995,33 @@ impl Vm {
         }
         #[cfg(feature = "intl")]
         crate::intl_bridge::lockdown_intl_intrinsics(self);
+
+        // Freeze all intrinsic callables/objects installed on globalThis, then harden globalThis bindings.
+        let g = self.roots.intrinsics.global_obj;
+        if !g.is_null() {
+            let g_shape = unsafe { (*(self.heap.ptr_to_raw(g) as *const ibex_heap::ObjectCell)).header.extra };
+            for (_, desc) in self.shapes.own_keys_in_order(g_shape) {
+                if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 { continue; }
+                let v = object::read_own_slot(self, g, desc.slot);
+                if v.is_object() && let Some(child) = v.as_ptr() && child != g {
+                    object::freeze_intrinsic(self, child);
+                }
+            }
+            if freeze_global_this {
+                object::freeze_intrinsic(self, g);
+            } else {
+                let new_g_shape = self.shapes.derive_with_attrs_cleared(
+                    g_shape,
+                    0,
+                    crate::shape::PROP_WRITABLE | crate::shape::PROP_CONFIGURABLE,
+                );
+                unsafe {
+                    let obj = self.heap.ptr_to_raw(g) as *mut ibex_heap::ObjectCell;
+                    (*obj).header.extra = new_g_shape;
+                    (*obj).header.meta |= ibex_heap::FLAG_IMMUTABLE_PROTO;
+                }
+            }
+        }
         self.shapes.bump_proto_epoch();
         self.locked_down = true;
         self.sync_state_from_heap();
@@ -1101,22 +1171,15 @@ impl Vm {
                 }
             }
             Some(CellKind::NativeFn) => {
-                let (extra, bound_cap, name_str) = unsafe {
+                let (extra, aux, bound_cap, name_str) = unsafe {
                     let nf = &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::NativeFnCell);
-                    (nf.header.extra, nf.bound_cap, nf.name_str)
+                    (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
                 };
                 let bid = BuiltinId::from_u32(extra);
                 let live_this = self.root_at(saved + 1);
                 let live_args: Vec<Value> =
                     (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
-                crate::inspect_hooks::call_native_profiled(
-                    self,
-                    bid,
-                    name_str,
-                    live_this,
-                    &live_args,
-                    bound_cap,
-                )
+                self.dispatch_native(bid, aux, name_str, live_this, &live_args, bound_cap)
             }
             Some(CellKind::Proxy) => {
                 let live_this = self.root_at(saved + 1);
@@ -1245,7 +1308,7 @@ impl Vm {
             budget = self.take_overdraw_slice();
         }
         if budget == 0 {
-            if allow_pause && prev_active == 0 && !self.overdraw_exceeded {
+            if allow_pause && prev_active == 0 && !self.overdraw_exceeded && !self.timed_out {
                 self.state.cur_ip = code_ptr;
                 self.state.paused_regs = regs_ptr;
                 self.state.paused_ics = ics_ptr;
@@ -1301,7 +1364,7 @@ impl Vm {
             self.nested_rust_depth -= 1;
         }
 
-        if status == DISPATCH_BUDGET && allow_pause && prev_active == 0 && !self.overdraw_exceeded {
+        if status == DISPATCH_BUDGET && allow_pause && prev_active == 0 && !self.overdraw_exceeded && !self.timed_out {
             self.pause_pending = false;
             return Ok(RunOutcome::OutOfFuel);
         }

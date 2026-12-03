@@ -13,8 +13,8 @@ use crate::shape::{
 use crate::string::{heap_string_to_rust, heap_strings_equal, js_str_to_f64};
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayCell, CellHeader, CellKind, ClosureCell, NativeFnCell, ObjectCell, OutOfMemory,
-    SmallValueArrayCell, object_size, sv_array_size,
+    ArrayCell, CellHeader, CellKind, ClosureCell, FLAG_FROZEN, FLAG_IMMUTABLE_PROTO, NativeFnCell,
+    ObjectCell, OutOfMemory, SmallValueArrayCell, object_size, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
@@ -188,28 +188,49 @@ pub fn alloc_native_fn(
     Ok(ptr)
 }
 
-/// Freeze an intrinsic object/function with `SHAPE_FLAG_IMMUTABLE_PROTO | SHAPE_FLAG_FROZEN`.
+/// Freeze an intrinsic object/function recursively with `FLAG_FROZEN | FLAG_IMMUTABLE_PROTO`
+/// on cell headers AND `SHAPE_FLAG_IMMUTABLE_PROTO | SHAPE_FLAG_FROZEN` on shapes.
+///
+/// @ref LLP 0006.005#phase-0-prerequisites-two-live-lockdown-gaps-in-ibex3-fix-first — header freeze on intrinsics
 pub fn freeze_intrinsic(vm: &mut Vm, ptr: HeapPtr32) {
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    let already_hdr = hdr.is_frozen_cell() && hdr.has_immutable_proto();
+    unsafe {
+        (*(raw as *mut CellHeader)).meta |= FLAG_FROZEN | FLAG_IMMUTABLE_PROTO;
+    }
     match hdr.kind() {
         Some(CellKind::Object) => {
+            if already_hdr && vm.shapes.is_frozen(hdr.extra) && vm.shapes.is_immutable_proto(hdr.extra) {
+                return;
+            }
             let new_shape = vm.shapes.freeze_intrinsic_shape(hdr.extra);
             unsafe {
-                let obj = vm.heap.ptr_to_raw(ptr) as *mut ObjectCell;
-                (*obj).header.extra = new_shape;
+                (*(vm.heap.ptr_to_raw(ptr) as *mut ObjectCell)).header.extra = new_shape;
+            }
+            let keys = vm.shapes.own_keys_in_order(new_shape);
+            for (_, desc) in keys {
+                if (desc.attrs & PROP_ACCESSOR) != 0 { continue; }
+                let v = read_own_slot(vm, ptr, desc.slot);
+                if v.is_object() && let Some(child) = v.as_ptr() && child != vm.roots.intrinsics.global_obj {
+                    let ch = unsafe { *(vm.heap.ptr_to_raw(child) as *const CellHeader) };
+                    if matches!(ch.kind(), Some(CellKind::NativeFn | CellKind::Closure | CellKind::Object | CellKind::Array)) {
+                        freeze_intrinsic(vm, child);
+                    }
+                }
             }
         }
         Some(CellKind::NativeFn) => {
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
-            if !props.is_null() {
-                freeze_intrinsic(vm, props);
-            }
+            if !props.is_null() { freeze_intrinsic(vm, props); }
         }
         Some(CellKind::Closure) => {
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
-            if !props.is_null() {
-                freeze_intrinsic(vm, props);
-            }
+            if !props.is_null() { freeze_intrinsic(vm, props); }
+        }
+        Some(CellKind::Array) => {
+            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
+            if !props.is_null() { freeze_intrinsic(vm, props); }
         }
         _ => {}
     }
@@ -353,6 +374,9 @@ pub fn ensure_aux_props(vm: &mut Vm, fn_ptr: HeapPtr32) -> Result<HeapPtr32, Out
     if !existing.is_null() {
         return Ok(existing);
     }
+    if hdr.is_frozen_cell() {
+        return Ok(HeapPtr32::NULL);
+    }
     let mut scope = vm.root_scope();
     let h_fn = scope.root(Value::from_object(fn_ptr));
     let props = alloc_object_with_proto(scope.vm(), HeapPtr32::NULL, 4)?;
@@ -378,6 +402,7 @@ pub fn put_own_prop_unchecked(
     atom: u32,
     val: Value,
 ) -> Result<(), OutOfMemory> {
+    vm.sync_atom_aux_bytes()?;
     let hdr = unsafe { *(vm.heap.ptr_to_raw(target) as *const CellHeader) };
     let obj_ptr = match hdr.kind() {
         Some(CellKind::Object) => target,
@@ -513,6 +538,9 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
         return Ok(());
     }
     let hdr = unsafe { *(vm.heap.ptr_to_raw(obj_ptr) as *const CellHeader) };
+    if hdr.is_frozen_cell() || hdr.has_immutable_proto() {
+        return Err(vm.make_type_error("Cannot set prototype of frozen or immutable object"));
+    }
     if hdr.kind() == Some(CellKind::Object) && vm.shapes.is_non_extensible(hdr.extra) {
         return Err(vm.make_type_error("Cannot set prototype of non-extensible or immutable object"));
     }
@@ -542,25 +570,17 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
             vm.shapes.bump_proto_epoch();
             vm.sync_epoch_and_caches();
         }
-        Some(CellKind::Closure) => {
+        Some(CellKind::Closure | CellKind::Array | CellKind::NativeFn) => {
             unsafe {
-                (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ClosureCell)).proto = new_proto;
+                let raw = vm.heap.ptr_to_raw(obj_ptr);
+                match hdr.kind() {
+                    Some(CellKind::Closure) => (*(raw as *mut ClosureCell)).proto = new_proto,
+                    Some(CellKind::Array) => (*(raw as *mut ArrayCell)).proto = new_proto,
+                    _ => (*(raw as *mut NativeFnCell)).proto = new_proto,
+                }
             }
             vm.heap.write_barrier_ptr(obj_ptr, new_proto);
-            if !new_proto.is_null() {
-                mark_as_prototype_chain(vm, new_proto);
-            }
-            vm.shapes.bump_proto_epoch();
-            vm.sync_epoch_and_caches();
-        }
-        Some(CellKind::Array) => {
-            unsafe {
-                (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ArrayCell)).proto = new_proto;
-            }
-            vm.heap.write_barrier_ptr(obj_ptr, new_proto);
-            if !new_proto.is_null() {
-                mark_as_prototype_chain(vm, new_proto);
-            }
+            if !new_proto.is_null() { mark_as_prototype_chain(vm, new_proto); }
             vm.shapes.bump_proto_epoch();
             vm.sync_epoch_and_caches();
         }
@@ -705,7 +725,7 @@ pub fn get_prop_result(
                     return crate::descriptor::read_own_prop_value(vm, receiver, cl_props, desc);
                 }
             }
-            if atom == vm.wk.prototype {
+            if atom == vm.wk.prototype && !hdr.is_frozen_cell() {
                 let saved = vm.push_root(receiver);
                 if let Ok(proto_obj) =
                     alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
@@ -919,12 +939,15 @@ pub fn put_prop_with_ic(
     if !receiver.is_object() {
         return Err(vm.make_type_error("cannot set property on non-object"));
     }
+    if vm.sync_atom_aux_bytes().is_err() {
+        return Err(vm.make_range_error("out of memory"));
+    }
     let ptr = receiver.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::Object) => {
             let shape_id = hdr.extra;
-            if vm.shapes.is_frozen(shape_id) || vm.shapes.is_immutable_proto(shape_id) {
+            if hdr.is_frozen_cell() || vm.shapes.is_frozen(shape_id) || vm.shapes.is_immutable_proto(shape_id) {
                 return Err(vm.make_type_error("cannot mutate frozen or immutable intrinsic object"));
             }
 
@@ -1069,6 +1092,9 @@ pub fn put_prop_with_ic(
                 .map_err(|_| vm.make_range_error("out of memory"))
         }
         Some(CellKind::Array) => {
+            if hdr.is_frozen_cell() {
+                return Err(vm.make_type_error("cannot mutate frozen array"));
+            }
             if atom == vm.wk.length {
                 let n = value_to_number(vm, val);
                 if n.is_finite() && n >= 0.0 && (n as u32 as f64) == n {
@@ -1103,10 +1129,13 @@ pub fn put_prop_with_ic(
                 .map_err(|_| vm.make_range_error("out of memory"))
         }
         Some(CellKind::NativeFn) => {
+            if hdr.is_frozen_cell() {
+                return Err(vm.make_type_error("cannot mutate frozen function"));
+            }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
             if !props.is_null() {
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-                if vm.locked_down && (vm.shapes.is_frozen(sh) || vm.shapes.is_immutable_proto(sh)) {
+                if vm.shapes.is_frozen(sh) || vm.shapes.is_immutable_proto(sh) {
                     return Err(vm.make_type_error("cannot mutate frozen intrinsic function"));
                 }
                 if let Some(desc) = vm.shapes.lookup(sh, atom) {
@@ -1119,10 +1148,22 @@ pub fn put_prop_with_ic(
                     }
                 }
             }
+            if atom == vm.wk.proto_key {
+                if val.is_null() {
+                    return set_prototype_of(vm, ptr, HeapPtr32::NULL);
+                } else if val.is_object() {
+                    return set_prototype_of(vm, ptr, val.as_ptr().unwrap());
+                } else {
+                    return Ok(());
+                }
+            }
             put_own_prop_unchecked(vm, ptr, atom, val)
                 .map_err(|_| vm.make_range_error("out of memory"))
         }
         Some(CellKind::Closure) => {
+            if hdr.is_frozen_cell() {
+                return Err(vm.make_type_error("cannot mutate frozen function"));
+            }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
             if !props.is_null() {
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
@@ -1159,7 +1200,12 @@ pub fn put_prop_with_ic(
             let _ = crate::collections::proxy_set(vm, ptr, atom, val, receiver)?;
             Ok(())
         }
-        _ => Ok(()),
+        _ => {
+            if hdr.is_frozen_cell() {
+                return Err(vm.make_type_error("cannot mutate frozen object"));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1236,6 +1282,9 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
     let ptr = receiver.as_ptr().unwrap();
     let raw = vm.heap.ptr_to_raw(ptr);
     let hdr = unsafe { *(raw as *const CellHeader) };
+    if hdr.is_frozen_cell() {
+        return false;
+    }
     let obj_ptr = match hdr.kind() {
         Some(CellKind::Object) => ptr,
         Some(CellKind::Array) => {

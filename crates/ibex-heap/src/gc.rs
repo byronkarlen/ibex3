@@ -48,14 +48,25 @@ pub struct HostArena {
     pub bytes: Vec<Box<[u8]>>,
     slabs: Vec<Vec<u8>>,
     pub total_bytes: usize,
+    allocated_bytes: usize,
 }
 
 impl HostArena {
     pub fn new() -> Self {
-        Self {
-            bytes: Vec::new(),
-            slabs: Vec::new(),
-            total_bytes: 0,
+        Self { bytes: Vec::new(), slabs: Vec::new(), total_bytes: 0, allocated_bytes: 0 }
+    }
+
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize { self.allocated_bytes }
+
+    #[inline]
+    fn additional_bytes_for_slice(&self, len: usize) -> usize {
+        if len > 32 * 1024 {
+            len
+        } else if self.slabs.last().is_none_or(|s| s.capacity() - s.len() < len) {
+            64 * 1024
+        } else {
+            0
         }
     }
 
@@ -63,6 +74,7 @@ impl HostArena {
         let ptr = data.as_ptr();
         let len = data.len();
         self.total_bytes += len;
+        self.allocated_bytes += len;
         self.bytes.push(data);
         (ptr, len)
     }
@@ -75,12 +87,9 @@ impl HostArena {
         if len > 32 * 1024 {
             return self.push_bytes(data.to_vec().into_boxed_slice());
         }
-        let need_new = self
-            .slabs
-            .last()
-            .is_none_or(|s| s.capacity() - s.len() < len);
-        if need_new {
+        if self.slabs.last().is_none_or(|s| s.capacity() - s.len() < len) {
             self.slabs.push(Vec::with_capacity(64 * 1024));
+            self.allocated_bytes += 64 * 1024;
         }
         let slab = self.slabs.last_mut().unwrap();
         let off = slab.len();
@@ -207,20 +216,13 @@ impl Heap {
 
     /// Returns `true` if a major GC evacuation failed mid-flight and terminally poisoned this heap.
     #[inline(always)]
-    pub fn is_poisoned(&self) -> bool {
-        self.poisoned
-    }
+    pub fn is_poisoned(&self) -> bool { self.poisoned }
 
     #[inline(always)]
-    fn active_old_start(&self) -> u32 {
-        if self.old_in_b { self.old_b_start } else { self.old_a_start }
-    }
+    fn active_old_start(&self) -> u32 { if self.old_in_b { self.old_b_start } else { self.old_a_start } }
 
     #[inline(always)]
-    fn active_old_bounds(&self) -> (u32, u32) {
-        let start = self.active_old_start();
-        (start, start + self.old_space_size)
-    }
+    fn active_old_bounds(&self) -> (u32, u32) { let s = self.active_old_start(); (s, s + self.old_space_size) }
 
     fn poison(&mut self) {
         self.poisoned = true;
@@ -325,7 +327,10 @@ impl Heap {
         let nursery_used = (self.nursery_ptr - self.nursery_start) as usize;
         let old_start = self.active_old_start();
         let old_used = (self.old_ptr - old_start) as usize;
-        let arena_bytes = self.host_arena.as_ref().map_or(0, |a| a.total_bytes);
+        let arena_bytes = self
+            .host_arena
+            .as_ref()
+            .map_or(0, |a| a.allocated_bytes.max(a.total_bytes));
         (self.template_ptr as usize)
             + nursery_used
             + old_used
@@ -496,6 +501,29 @@ impl Heap {
     #[inline]
     pub fn begin_host_arena(&mut self) -> &mut HostArena {
         self.host_arena.get_or_insert_with(HostArena::new)
+    }
+
+    /// Cap-checked `HostArena` slice push enforcing `max_heap_bytes` before OS allocation.
+    ///
+    /// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — cap-checked HostArena
+    pub fn host_arena_push_slice(&mut self, data: &[u8]) -> Result<(*const u8, usize), OutOfMemory> {
+        if self.poisoned { return Err(OutOfMemory); }
+        let need = self.host_arena.as_ref().map_or_else(
+            || if data.len() > 32 * 1024 { data.len() } else { 64 * 1024 },
+            |a| a.additional_bytes_for_slice(data.len()),
+        );
+        if self.charged_bytes().saturating_add(need) > self.max_heap_bytes {
+            return Err(OutOfMemory);
+        }
+        Ok(self.host_arena.get_or_insert_with(HostArena::new).push_slice(data))
+    }
+
+    /// Cap-checked `HostArena` owned-buffer push enforcing `max_heap_bytes`.
+    pub fn host_arena_push_bytes(&mut self, data: Box<[u8]>) -> Result<(*const u8, usize), OutOfMemory> {
+        if self.poisoned || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
+            return Err(OutOfMemory);
+        }
+        Ok(self.host_arena.get_or_insert_with(HostArena::new).push_bytes(data))
     }
 
     /// End the turn's `HostArena` safely: triggers a minor GC so any surviving `HostArena`
@@ -819,6 +847,7 @@ impl Heap {
             if hdr.kind() == Some(CellKind::NativeFn) {
                 let nf = unsafe { &mut *(p as *mut NativeFnCell) };
                 roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
+                if nf.header.aux() != 0 { roots.on_live_host_cap(nf.bound_cap, nf.header.aux()); }
             }
             tscan += align8(cell_sz) as u32;
         }
@@ -1074,6 +1103,7 @@ impl Heap {
             if hdr.kind() == Some(CellKind::NativeFn) {
                 let nf = unsafe { &mut *(p as *mut NativeFnCell) };
                 roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
+                if nf.header.aux() != 0 { roots.on_live_host_cap(nf.bound_cap, nf.header.aux()); }
             }
             false
         }
@@ -1206,11 +1236,7 @@ impl Heap {
 
     /// Starting offset of the specified old semi-space (`old_b_start` if `old_in_b`, else `old_a_start`).
     pub fn old_start_for(&self, old_in_b: bool) -> u32 {
-        if old_in_b {
-            self.old_b_start
-        } else {
-            self.old_a_start
-        }
+        if old_in_b { self.old_b_start } else { self.old_a_start }
     }
 
     /// Active old semi-space snapshot `(old_start, old_in_b, bytes)` (call after `collect_major`).
@@ -1255,27 +1281,19 @@ impl Heap {
     /// Walk all live cells in template `[8..template_ptr)` and active old semi-space `[old_start..old_ptr)`.
     pub fn for_each_live_cell<F: FnMut(HeapPtr32, CellHeader, *const u8)>(&self, mut f: F) {
         let base = self.cage.base_ptr();
-        let mut off = 8u32;
-        while off < self.template_ptr {
-            let p = unsafe { base.add(off as usize) };
-            let hdr = unsafe { *(p as *const CellHeader) };
-            let sz = unsafe { cell_byte_size(p) };
-            f(HeapPtr32::new(off), hdr, p);
-            off += align8(sz) as u32;
-        }
-        let old_start = self.active_old_start();
-        let mut o = old_start;
-        while o < self.old_ptr {
-            let p = unsafe { base.add(o as usize) };
-            let hdr = unsafe { *(p as *const CellHeader) };
-            let sz = unsafe { cell_byte_size(p) };
-            f(HeapPtr32::new(o), hdr, p);
-            o += align8(sz) as u32;
+        for (start, end) in [(8u32, self.template_ptr), (self.active_old_start(), self.old_ptr)] {
+            let mut off = start;
+            while off < end {
+                let p = unsafe { base.add(off as usize) };
+                let hdr = unsafe { *(p as *const CellHeader) };
+                let sz = unsafe { cell_byte_size(p) };
+                f(HeapPtr32::new(off), hdr, p);
+                off += align8(sz) as u32;
+            }
         }
     }
 
-    /// Restore compacted `IBS0` regions into this heap and rebind all raw `data_ptr` fields
-    /// (`StringExternalCell`, `ArrayBufferCell`, `BigIntCell`, `TypedArrayCell`) from `ext_id`.
+    /// Restore compacted `IBS0` regions into this heap and rebind all raw `data_ptr` fields.
     ///
     /// @ref LLP 0003#5-relocatable-offset32-snapshots-cratesibex-vmsrcsnapshotrs — snapshot restore & pointer rebinding
     pub fn restore_snapshot_regions(
@@ -1285,34 +1303,46 @@ impl Heap {
         old_bytes: &[u8],
         externals: Vec<ExternalPayload>,
     ) -> Result<(), OutOfMemory> {
-        if self.poisoned {
-            return Err(OutOfMemory);
-        }
-        if template.len() > TEMPLATE_END as usize || old_bytes.len() > self.old_space_size as usize {
+        let old_start = if old_in_b { self.old_b_start } else { self.old_a_start };
+        self.restore_regions_inner(template, old_in_b, old_start, old_bytes, externals, None)
+    }
+
+    /// In-place zero-`mmap` reset from a `RealmTemplate`, relocating old-gen offsets if geometry differs.
+    ///
+    /// @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — zero-mmap reset
+    pub fn restore_template_regions(
+        &mut self,
+        template: &[u8],
+        saved_old_start: u32,
+        old_bytes: &[u8],
+        externals: Vec<ExternalPayload>,
+    ) -> Result<(), OutOfMemory> {
+        let dst = self.old_a_start;
+        let reloc = (saved_old_start != dst).then_some(saved_old_start);
+        self.restore_regions_inner(template, false, dst, old_bytes, externals, reloc)
+    }
+
+    fn restore_regions_inner(
+        &mut self,
+        template: &[u8],
+        old_in_b: bool,
+        old_start: u32,
+        old_bytes: &[u8],
+        externals: Vec<ExternalPayload>,
+        relocate_from: Option<u32>,
+    ) -> Result<(), OutOfMemory> {
+        if self.poisoned || template.len() > TEMPLATE_END as usize || old_bytes.len() > self.old_space_size as usize {
             return Err(OutOfMemory);
         }
         assert!((template.len() & 7) == 0 && (old_bytes.len() & 7) == 0, "snapshot regions must be 8-byte aligned");
-        let ext_bytes: usize = externals
-            .iter()
-            .filter(|e| e.live)
-            .map(|e| e.data.len())
-            .sum();
-        let old_start = if old_in_b {
-            self.old_b_start
-        } else {
-            self.old_a_start
-        };
+        let ext_bytes: usize = externals.iter().filter(|e| e.live).map(|e| e.data.len()).sum();
         if template.len() + old_bytes.len() + ext_bytes > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
         unsafe {
             let base = self.cage.base_ptr();
             core::ptr::copy_nonoverlapping(template.as_ptr(), base, template.len());
-            core::ptr::copy_nonoverlapping(
-                old_bytes.as_ptr(),
-                base.add(old_start as usize),
-                old_bytes.len(),
-            );
+            core::ptr::copy_nonoverlapping(old_bytes.as_ptr(), base.add(old_start as usize), old_bytes.len());
         }
         self.template_ptr = template.len() as u32;
         self.old_in_b = old_in_b;
@@ -1320,15 +1350,31 @@ impl Heap {
         self.old_limit = old_start + self.old_space_size;
         self.nursery_ptr = self.nursery_start;
         self.remembered.clear();
+        self.host_arena = None;
+        self.aux_bytes = 0;
         self.externals = externals;
         self.external_bytes = ext_bytes;
+        if let Some(src_start) = relocate_from {
+            let src_end = src_start + old_bytes.len() as u32;
+            let base = self.cage.base_ptr();
+            let mut reloc = RelocateVisitor { src_start, src_end, dst_start: old_start };
+            for (start, end) in [(8u32, self.template_ptr), (old_start, self.old_ptr)] {
+                let mut off = start;
+                while off < end {
+                    let p = unsafe { base.add(off as usize) };
+                    let sz = unsafe { cell_byte_size(p) };
+                    unsafe { scan_cell_pointers(base, HeapPtr32::new(off), &mut reloc) };
+                    off += align8(sz) as u32;
+                }
+            }
+        }
         if !self.externals.is_empty() {
             self.rebind_external_ptrs()?;
         }
         Ok(())
     }
 
-    fn rebind_external_ptrs(&mut self) -> Result<(), OutOfMemory> {
+    pub fn rebind_external_ptrs(&mut self) -> Result<(), OutOfMemory> {
         let base = self.cage.base_ptr();
         let old_start = self.active_old_start();
         let ranges = [(8u32, self.template_ptr), (old_start, self.old_ptr)];
@@ -1342,30 +1388,17 @@ impl Heap {
                 match hdr.kind() {
                     Some(CellKind::StringExternal) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
                         let cell = unsafe { &mut *(p as *mut StringExternalCell) };
-                        let ext = self.externals.get(cell.ext_id as usize).ok_or(OutOfMemory)?;
-                        if !ext.live {
-                            return Err(OutOfMemory);
-                        }
+                        let ext = self.externals.get(cell.ext_id as usize).filter(|e| e.live).ok_or(OutOfMemory)?;
                         cell.data_ptr = ext.data.as_ptr();
                     }
                     Some(CellKind::ArrayBuffer) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
                         let cell = unsafe { &mut *(p as *mut ArrayBufferCell) };
-                        let ext = self
-                            .externals
-                            .get_mut(cell.ext_id as usize)
-                            .ok_or(OutOfMemory)?;
-                        if !ext.live {
-                            return Err(OutOfMemory);
-                        }
+                        let ext = self.externals.get_mut(cell.ext_id as usize).filter(|e| e.live).ok_or(OutOfMemory)?;
                         cell.data_ptr = ext.data.as_mut_ptr();
                     }
                     Some(CellKind::BigInt) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
                         let cell = unsafe { &mut *(p as *mut BigIntCell) };
-                        let ext_id = cell.inline_i64 as u32;
-                        let ext = self.externals.get(ext_id as usize).ok_or(OutOfMemory)?;
-                        if !ext.live {
-                            return Err(OutOfMemory);
-                        }
+                        let ext = self.externals.get(cell.inline_i64 as u32 as usize).filter(|e| e.live).ok_or(OutOfMemory)?;
                         cell.data_ptr = ext.data.as_ptr();
                     }
                     _ => {}
@@ -1384,11 +1417,7 @@ impl Heap {
                     let ta = unsafe { &mut *(p as *mut TypedArrayCell) };
                     if !ta.buffer.is_null() {
                         let ab = unsafe { &*(base.add(ta.buffer.raw() as usize) as *const ArrayBufferCell) };
-                        ta.data_ptr = if ab.data_ptr.is_null() {
-                            core::ptr::null_mut()
-                        } else {
-                            unsafe { ab.data_ptr.add(ta.byte_offset as usize) }
-                        };
+                        ta.data_ptr = if ab.data_ptr.is_null() { core::ptr::null_mut() } else { unsafe { ab.data_ptr.add(ta.byte_offset as usize) } };
                     }
                 }
                 off += align8(sz) as u32;
@@ -1424,19 +1453,24 @@ pub trait RootVisitor {
     fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor);
     fn begin_major_gc(&mut self) {}
     fn on_live_native_fn(&mut self, _builtin_id: u32, _bound_cap: &mut u32, _visitor: &mut dyn SlotVisitor) {}
+    fn on_live_host_cap(&mut self, _slot: u32, _aux: u16) {}
     fn finish_major_gc(&mut self, _commit: bool) {}
 }
 
-struct MinorEvac<'a> {
-    heap: &'a mut Heap,
-    oom: &'a mut bool,
+struct RelocateVisitor { src_start: u32, src_end: u32, dst_start: u32 }
+impl SlotVisitor for RelocateVisitor {
+    fn visit_ptr(&mut self, slot: &mut HeapPtr32) {
+        let raw = slot.raw();
+        if raw >= self.src_start && raw < self.src_end {
+            *slot = HeapPtr32::new(raw - self.src_start + self.dst_start);
+        }
+    }
 }
 
+struct MinorEvac<'a> { heap: &'a mut Heap, oom: &'a mut bool }
 impl SlotVisitor for MinorEvac<'_> {
     fn visit_ptr(&mut self, slot: &mut HeapPtr32) {
-        if *self.oom || slot.is_null() || !self.heap.is_nursery(*slot) {
-            return;
-        }
+        if *self.oom || slot.is_null() || !self.heap.is_nursery(*slot) { return; }
         match self.heap.evacuate_cell(*slot) {
             Ok(new_ptr) => *slot = new_ptr,
             Err(OutOfMemory) => *self.oom = true,
@@ -1444,26 +1478,12 @@ impl SlotVisitor for MinorEvac<'_> {
     }
 }
 
-struct MajorEvac<'a> {
-    heap: &'a mut Heap,
-    oom: &'a mut bool,
-}
-
+struct MajorEvac<'a> { heap: &'a mut Heap, oom: &'a mut bool }
 impl SlotVisitor for MajorEvac<'_> {
     fn visit_ptr(&mut self, slot: &mut HeapPtr32) {
-        if *self.oom || slot.is_null() || slot.raw() < TEMPLATE_END {
-            return;
-        }
-        // Only evacuate cells in nursery or old from-space (skip already-in-to-space cells).
-        let to_start = if self.heap.old_in_b {
-            self.heap.old_b_start
-        } else {
-            self.heap.old_a_start
-        };
-        let to_end = to_start + self.heap.old_space_size;
-        if slot.raw() >= to_start && slot.raw() < to_end {
-            return;
-        }
+        if *self.oom || slot.is_null() || slot.raw() < TEMPLATE_END { return; }
+        let to_start = if self.heap.old_in_b { self.heap.old_b_start } else { self.heap.old_a_start };
+        if slot.raw() >= to_start && slot.raw() < to_start + self.heap.old_space_size { return; }
         match self.heap.evacuate_cell(*slot) {
             Ok(new_ptr) => *slot = new_ptr,
             Err(OutOfMemory) => *self.oom = true,

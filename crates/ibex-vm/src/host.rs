@@ -49,10 +49,158 @@ impl HostClock {
     }
 }
 
-/// Deterministic realm host environment inputs (clock, default BCP 47 locale, and time zone
-/// offset) so replay runs are 100% bit-identical across machines and OS time zones.
+/// Structured console log level delivered to [`HostConsole`] callbacks.
+///
+/// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — structured console sink
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ConsoleLevel {
+    Log,
+    Info,
+    Warn,
+    Error,
+    Debug,
+}
+
+impl ConsoleLevel {
+    #[inline]
+    pub const fn from_bound_cap(tag: u32) -> Self {
+        match tag {
+            1 => Self::Info,
+            2 => Self::Warn,
+            3 => Self::Error,
+            4 => Self::Debug,
+            _ => Self::Log,
+        }
+    }
+
+    #[inline]
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Log => "[log]",
+            Self::Info => "[info]",
+            Self::Warn => "[warn]",
+            Self::Error => "[error]",
+            Self::Debug => "[debug]",
+        }
+    }
+}
+
+/// Pluggable host entropy source outside the GC heap (snapshot-safe).
+///
+/// Backed into both JS `Math.random()` and `Vm::host_random_bytes(...)` so Exact3's
+/// `SessionCrypto` and JS randomness share one deterministic, draw-counted entropy source.
+///
+/// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — unified HostEnv RNG
+pub trait HostRngSource: Send + Sync {
+    fn next_u64(&self) -> u64;
+    fn fill_bytes(&self, dest: &mut [u8]) {
+        let mut i = 0;
+        while i < dest.len() {
+            let word = self.next_u64().to_le_bytes();
+            let take = (dest.len() - i).min(8);
+            dest[i..i + take].copy_from_slice(&word[..take]);
+            i += take;
+        }
+    }
+}
+
+struct FnRngSource<F, G> {
+    next_u64_fn: F,
+    fill_bytes_fn: Option<G>,
+}
+
+impl<F, G> HostRngSource for FnRngSource<F, G>
+where
+    F: Fn() -> u64 + Send + Sync,
+    G: Fn(&mut [u8]) + Send + Sync,
+{
+    fn next_u64(&self) -> u64 {
+        (self.next_u64_fn)()
+    }
+    fn fill_bytes(&self, dest: &mut [u8]) {
+        if let Some(ref f) = self.fill_bytes_fn {
+            f(dest);
+        } else {
+            let mut i = 0;
+            while i < dest.len() {
+                let word = (self.next_u64_fn)().to_le_bytes();
+                let take = (dest.len() - i).min(8);
+                dest[i..i + take].copy_from_slice(&word[..take]);
+                i += take;
+            }
+        }
+    }
+}
+
+/// Cloneable, snapshot-safe host RNG handle attached to [`HostEnv`].
+#[derive(Clone)]
+pub struct HostRng(pub Arc<dyn HostRngSource>);
+
+impl core::fmt::Debug for HostRng {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("HostRng(..)")
+    }
+}
+
+impl HostRng {
+    pub fn from_next_u64<F: Fn() -> u64 + Send + Sync + 'static>(f: F) -> Self {
+        Self(Arc::new(FnRngSource::<F, fn(&mut [u8])> {
+            next_u64_fn: f,
+            fill_bytes_fn: None,
+        }))
+    }
+
+    pub fn from_callbacks<F, G>(next_u64_fn: F, fill_bytes_fn: G) -> Self
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+        G: Fn(&mut [u8]) + Send + Sync + 'static,
+    {
+        Self(Arc::new(FnRngSource {
+            next_u64_fn,
+            fill_bytes_fn: Some(fill_bytes_fn),
+        }))
+    }
+
+    #[inline]
+    pub fn rng_next_u64(&self) -> u64 {
+        self.0.next_u64()
+    }
+
+    #[inline]
+    pub fn rng_fill_bytes(&self, dest: &mut [u8]) {
+        self.0.fill_bytes(dest);
+    }
+}
+
+/// Callback type for structured `console.*` output.
+pub type HostConsoleCallback = Arc<dyn Fn(ConsoleLevel, &str) + Send + Sync>;
+
+/// Cloneable, snapshot-safe structured `console.*` sink attached to [`HostEnv`].
+#[derive(Clone)]
+pub struct HostConsole(pub HostConsoleCallback);
+
+impl core::fmt::Debug for HostConsole {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("HostConsole(..)")
+    }
+}
+
+impl HostConsole {
+    pub fn new<F: Fn(ConsoleLevel, &str) + Send + Sync + 'static>(f: F) -> Self {
+        Self(Arc::new(f))
+    }
+
+    #[inline]
+    pub fn emit(&self, level: ConsoleLevel, msg: &str) {
+        (self.0)(level, msg);
+    }
+}
+
+/// Deterministic realm host environment inputs (clock, RNG, structured console sink, default
+/// BCP 47 locale, and time zone offset) living strictly outside the GC heap (snapshot-safe).
 ///
 /// @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — realm HostEnv contract
+/// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — unified HostEnv outside the heap
 #[derive(Clone, Debug)]
 pub struct HostEnv {
     pub clock: HostClock,
@@ -60,6 +208,18 @@ pub struct HostEnv {
     /// Local time zone offset in minutes east of UTC (e.g. `0` for UTC, `-480` for UTC-8,
     /// `+540` for UTC+9). JS `Date.prototype.getTimezoneOffset()` returns `-tz_offset_minutes`.
     pub tz_offset_minutes: i32,
+    /// Optional pluggable RNG backing both `Math.random()` and `Vm::host_random_bytes`.
+    pub rng: Option<HostRng>,
+    /// Optional structured console callback capturing `console.{log,info,warn,error,debug}`.
+    pub console: Option<HostConsole>,
+}
+
+impl HostEnv {
+    /// Read current UTC epoch milliseconds from `self.clock`.
+    #[inline]
+    pub fn now_epoch_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
 }
 
 impl Default for HostEnv {
@@ -68,6 +228,8 @@ impl Default for HostEnv {
             clock: HostClock::System,
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
+            rng: None,
+            console: None,
         }
     }
 }
@@ -403,5 +565,136 @@ impl Vm {
     /// Convenience method forwarding to [`crate::snapshot::save_snapshot`].
     pub fn save_snapshot(&mut self) -> Result<Vec<u8>, VmError> {
         crate::snapshot::save_snapshot(self)
+    }
+
+    /// Total entropy draws performed across both JS `Math.random()` and `Vm::host_random_bytes`.
+    ///
+    /// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — entropy_draws accounting
+    #[inline]
+    pub fn entropy_draws(&self) -> u64 {
+        self.entropy_draws
+    }
+
+    /// Reset the per-turn `entropy_draws` counter (e.g. between turns).
+    #[inline]
+    pub fn reset_entropy_draws(&mut self) {
+        self.entropy_draws = 0;
+    }
+
+    #[inline]
+    fn xorshift_next_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
+
+    /// Draw one `u64` from `HostEnv::rng` (or default deterministic xorshift64) and increment `entropy_draws`.
+    pub fn host_random_u64(&mut self) -> u64 {
+        self.entropy_draws = self.entropy_draws.saturating_add(1);
+        if let Some(ref rng) = self.host_env.rng {
+            rng.rng_next_u64()
+        } else {
+            self.xorshift_next_u64()
+        }
+    }
+
+    /// Draw one uniform `[0, 1)` `f64` for `Math.random()`, incrementing `entropy_draws`.
+    pub fn host_random_f64(&mut self) -> f64 {
+        let x = self.host_random_u64();
+        ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// Fill `dest` with random bytes from `HostEnv::rng` (or default deterministic xorshift64),
+    /// incrementing `entropy_draws` by 1.
+    pub fn host_random_bytes(&mut self, dest: &mut [u8]) {
+        self.entropy_draws = self.entropy_draws.saturating_add(1);
+        if let Some(ref rng) = self.host_env.rng {
+            rng.rng_fill_bytes(dest);
+            return;
+        }
+        let mut i = 0;
+        while i < dest.len() {
+            let word = self.xorshift_next_u64().to_le_bytes();
+            let take = (dest.len() - i).min(8);
+            dest[i..i + take].copy_from_slice(&word[..take]);
+            i += take;
+        }
+    }
+
+    /// Unified native builtin dispatch routing `Math.random`, `console.*` / `print`, and
+    /// `CapTable`-backed `HostCap`s while enforcing wall-clock deadlines and `AtomTable` caps.
+    pub(crate) fn dispatch_native(
+        &mut self,
+        bid: crate::builtins::BuiltinId,
+        cell_aux: u16,
+        name_str: ibex_value::HeapPtr32,
+        this_val: Value,
+        args: &[Value],
+        bound_cap: u32,
+    ) -> Result<Value, Value> {
+        if self.check_deadline() {
+            self.mark_budget_exceeded();
+            return Err(Value::UNDEFINED);
+        }
+        let res = match bid {
+            crate::builtins::BuiltinId::MathRandom => Ok(Value::from_f64(self.host_random_f64())),
+            crate::builtins::BuiltinId::Print => {
+                let mut parts = Vec::with_capacity(args.len());
+                for &a in args {
+                    parts.push(self.format_value(a));
+                }
+                let line = parts.join(" ");
+                let level = ConsoleLevel::from_bound_cap(bound_cap);
+                if let Some(console) = self.host_env.console.clone() {
+                    console.emit(level, &line);
+                } else if let Some(mut sink) = self.print_sink.take() {
+                    sink(&line);
+                    self.print_sink = Some(sink);
+                } else {
+                    println!("{line}");
+                }
+                Ok(Value::UNDEFINED)
+            }
+            crate::builtins::BuiltinId::InvokeHostCap if cell_aux != 0 => {
+                if self.profiler.is_none() {
+                    self.invoke_host_cap(bound_cap, cell_aux, args)
+                } else {
+                    let callee = crate::inspect_hooks::NativeCallee {
+                        builtin_id: bid,
+                        bound_cap,
+                        name_str,
+                    };
+                    if let Some(mut sink) = self.profiler.take() {
+                        let now = std::time::Instant::now();
+                        let fuel = self.live_fuel_spent();
+                        sink.on_native_enter(self, callee, now, fuel);
+                        self.profiler = Some(sink);
+                    }
+                    let out = self.invoke_host_cap(bound_cap, cell_aux, args);
+                    if let Some(mut sink) = self.profiler.take() {
+                        let now = std::time::Instant::now();
+                        let fuel = self.live_fuel_spent();
+                        sink.on_native_exit(self, callee, now, fuel);
+                        self.profiler = Some(sink);
+                    }
+                    out
+                }
+            }
+            _ => crate::inspect_hooks::call_native_profiled(
+                self, bid, name_str, this_val, args, bound_cap,
+            ),
+        };
+        if self.roots.atoms.is_oom() || self.sync_atom_aux_bytes().is_err() {
+            self.state.status = crate::abi::DISPATCH_OOM;
+            return Err(Value::UNDEFINED);
+        }
+        if self.check_deadline() {
+            self.mark_budget_exceeded();
+            return Err(Value::UNDEFINED);
+        }
+        res
     }
 }

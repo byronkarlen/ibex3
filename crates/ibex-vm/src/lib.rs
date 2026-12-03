@@ -13,6 +13,7 @@ pub mod builtin_ids;
 pub mod builtins;
 pub mod builtins_extra;
 pub mod callbacks;
+pub mod cap_table;
 pub mod coerce;
 pub mod collections;
 pub mod dataview;
@@ -29,6 +30,7 @@ pub mod modules_rt;
 pub mod object;
 pub mod promise;
 pub mod proxy;
+pub mod realm_template;
 pub mod regexp;
 pub mod regexp_exec;
 pub mod regexp_js;
@@ -51,8 +53,13 @@ mod object_tests;
 pub use builtins::{
     ExternalNativeFn, alloc_external_native_fn, make_host_cap_fn, register_external_native,
 };
-pub use host::{HostClock, HostEnv, HostPromise, HostRoot, HostRootSlot};
+pub use cap_table::{CapCallback, CapSlot, CapTable, RevocationEpoch};
+pub use host::{
+    ConsoleLevel, HostClock, HostConsole, HostEnv, HostPromise, HostRng, HostRngSource, HostRoot,
+    HostRootSlot,
+};
 pub use ibex_heap::HeapStats;
+pub use realm_template::RealmTemplate;
 pub use root::{Handle, HandleSlice, RootScope};
 pub use snapshot::{restore_snapshot, save_snapshot};
 pub use vm::{RunOutcome, Vm, VmConfig, VmError};

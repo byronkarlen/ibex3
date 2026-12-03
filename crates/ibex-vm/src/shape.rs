@@ -51,6 +51,7 @@ pub struct Shape {
 
 /// Realm-wide immutable shape table. Shape ID 0 is reserved as invalid/empty PIC sentinel.
 /// Shape ID 1 is the root empty object shape.
+#[derive(Clone)]
 pub struct ShapeTable {
     pub(crate) shapes: Vec<Shape>,
     /// Monotonic epoch bumped whenever any prototype object is mutated.
@@ -303,11 +304,16 @@ impl ShapeTable {
         if (self.shapes[base_id as usize].flags & extra_flags) == extra_flags {
             return base_id;
         }
-        // Verify no other shape branches from this chain so in-place freeze is 100% isolated.
+        // Never mutate a shared root shape (parent == 0) in place!
+        if self.shapes[base_id as usize].parent == 0 {
+            return self.derive_with_flags(base_id, extra_flags, true);
+        }
+        // Verify no other shape branches from this chain up to its root shape (parent == 0)
+        // so in-place freeze is 100% isolated from future user instances sharing that root!
         let mut unique = self.shapes[base_id as usize].transitions.is_empty();
         let mut first_child = base_id;
         let mut cur = self.shapes[base_id as usize].parent;
-        while unique && cur > 1 {
+        while unique && cur != 0 && self.shapes[cur as usize].parent != 0 {
             if self.shapes[cur as usize].transitions.len() > 1 {
                 unique = false;
                 break;
@@ -318,14 +324,16 @@ impl ShapeTable {
         if !unique {
             return self.derive_with_flags(base_id, extra_flags, true);
         }
-        // Detach the root transition edge so user objects never follow `shapes[1].transitions`
-        // into a frozen/read-only intrinsic chain!
-        self.shapes[1]
-            .transitions
-            .retain(|&(_, _, child)| child != first_child);
+        // Detach `first_child` from its actual root shape (`cur`, e.g. shapes[1] or Error.prototype root)
+        // so user objects never transition into a frozen/read-only intrinsic chain!
+        if cur != 0 {
+            self.shapes[cur as usize]
+                .transitions
+                .retain(|&(_, _, child)| child != first_child);
+        }
         self.shapes[base_id as usize].flags |= extra_flags;
         let mut c = base_id;
-        while c > 1 {
+        while c != 0 && self.shapes[c as usize].parent != 0 {
             let sh = &mut self.shapes[c as usize];
             sh.attrs &= !(PROP_WRITABLE | PROP_CONFIGURABLE);
             if let Some(ref mut map) = sh.prop_map {

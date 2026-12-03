@@ -256,7 +256,7 @@
             uint32_t len = (uint32_t)(hdr >> 32);
             if (__builtin_expect(idx < len, 1)) {
                 uint32_t kind = meta & 0xffu;
-                if (kind == CELL_TYPED_ARRAY && (meta >> 16) == 0u && vv < FIRST_TAG_BITS) {
+                if (kind == CELL_TYPED_ARRAY && (meta & FLAG_FROZEN) == 0u && (meta >> 16) == 0u && vv < FIRST_TAG_BITS) {
                     uint8_t *dp; memcpy(&dp, obj + 24, sizeof(dp));
                     double dv = u64_to_f64(vv);
                     int32_t iv = __builtin_expect(dv >= -2147483648.0 && dv <= 2147483647.0, 1)
@@ -264,7 +264,7 @@
                         : js_to_i32(dv);
                     dp[idx] = (uint8_t)iv;
                     NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
-                } else if (kind == CELL_ARRAY) {
+                } else if (kind == CELL_ARRAY && (meta & FLAG_FROZEN) == 0u) {
                     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
                     uint16_t ek = (uint16_t)(meta >> 16);
                     if (ek == 0u && vv < FIRST_TAG_BITS) {
@@ -391,7 +391,7 @@
             uint32_t arr_off = (uint32_t)av;
             uint8_t *ar = cage + arr_off;
             uint32_t meta; memcpy(&meta, ar, 4);
-            if (__builtin_expect((meta & 0xffu) == CELL_ARRAY, 1)) {
+            if (__builtin_expect((meta & (0xffu | FLAG_FROZEN)) == CELL_ARRAY, 1)) {
                 uint32_t len, st_off;
                 memcpy(&len, ar + 4, 4);
                 memcpy(&st_off, ar + 12, 4);

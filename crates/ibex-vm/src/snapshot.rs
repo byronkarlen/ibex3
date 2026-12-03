@@ -1180,17 +1180,10 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
 
     // 2. AtomTable
     let atom_len = r.u32()? as usize;
-    let mut atoms = AtomTable {
-        names: Vec::with_capacity(atom_len.min(4096)),
-        by_name: HashMap::with_capacity(atom_len.min(4096)),
-        cells: Vec::with_capacity(atom_len.min(4096)),
-    };
-    for i in 0..atom_len {
+    let mut atoms = AtomTable::with_capacity(atom_len.min(4096));
+    for _ in 0..atom_len {
         let s = r.str()?;
-        let cell = r.ptr()?;
-        atoms.by_name.insert(s.clone(), i as u32);
-        atoms.names.push(s);
-        atoms.cells.push(cell);
+        atoms.push_restored(s, r.ptr()?);
     }
 
     // 3. SymbolTable
@@ -1418,7 +1411,9 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
     vm.rng_state = rng_state;
     vm.roots.intrinsics = intrinsics;
     vm.roots.atoms = atoms;
+    vm.roots.atoms.set_limit(vm.heap.max_heap_bytes);
     vm.wk = crate::vm::WellKnownAtoms::intern_all(&mut vm.roots.atoms);
+    vm.sync_atom_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
     vm.symbols = symbols;
     vm.shapes = shapes;
     vm.roots.promise_settled = promise_settled;
