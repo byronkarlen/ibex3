@@ -886,12 +886,44 @@ pub fn call_builtin(
         BuiltinId::StringStartsWith => {
             let s = vm.format_value(this_val);
             let needle = vm.format_value(arg0);
-            Ok(Value::from_bool(s.starts_with(&needle)))
+            let pos = if arg1.is_undefined() {
+                0usize
+            } else {
+                let n = crate::coerce::to_number(vm, arg1)?;
+                if n.is_nan() || n <= 0.0 { 0 } else if n.is_infinite() { usize::MAX } else { n.trunc() as usize }
+            };
+            if s.is_ascii() && needle.is_ascii() {
+                let sb = s.as_bytes();
+                let nb = needle.as_bytes();
+                let start = pos.min(sb.len());
+                Ok(Value::from_bool(sb[start..].starts_with(nb)))
+            } else {
+                let su: Vec<u16> = s.encode_utf16().collect();
+                let nu: Vec<u16> = needle.encode_utf16().collect();
+                let start = pos.min(su.len());
+                Ok(Value::from_bool(su[start..].starts_with(&nu)))
+            }
         }
         BuiltinId::StringEndsWith => {
             let s = vm.format_value(this_val);
             let needle = vm.format_value(arg0);
-            Ok(Value::from_bool(s.ends_with(&needle)))
+            let end_pos = if arg1.is_undefined() {
+                usize::MAX
+            } else {
+                let n = crate::coerce::to_number(vm, arg1)?;
+                if n.is_nan() || n <= 0.0 { 0 } else if n.is_infinite() { usize::MAX } else { n.trunc() as usize }
+            };
+            if s.is_ascii() && needle.is_ascii() {
+                let sb = s.as_bytes();
+                let nb = needle.as_bytes();
+                let end = end_pos.min(sb.len());
+                Ok(Value::from_bool(sb[..end].ends_with(nb)))
+            } else {
+                let su: Vec<u16> = s.encode_utf16().collect();
+                let nu: Vec<u16> = needle.encode_utf16().collect();
+                let end = end_pos.min(su.len());
+                Ok(Value::from_bool(su[..end].ends_with(&nu)))
+            }
         }
         BuiltinId::StringSplit => {
             if this_val.is_null() || this_val.is_undefined() {
