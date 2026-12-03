@@ -449,13 +449,18 @@ impl Heap {
         {
             self.collect_major(roots)?;
         }
-        self.alloc_external(data)
+        match self.alloc_external(data) {
+            Ok(v) => Ok(v),
+            Err(OutOfMemory) => {
+                self.poison();
+                Err(OutOfMemory)
+            }
+        }
     }
 
     /// Allocate an external >16 KiB payload tracked against the realm cap.
     pub fn alloc_external(&mut self, data: Box<[u8]>) -> Result<(u32, *mut u8), OutOfMemory> {
         if self.poisoned || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
-            self.poison();
             return Err(OutOfMemory);
         }
         let len = data.len();
