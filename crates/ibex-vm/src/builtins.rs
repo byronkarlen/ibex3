@@ -3,7 +3,7 @@
 //! @ref LLP 0001#3-core-vm-architecture — Phase 1 builtins
 //! @ref LLP 0001#5-capability-security-invariants-phase-1 — capability-free globalThis & HostCap
 
-use crate::json::{json_parse, json_stringify};
+use crate::json::{json_parse, json_parse_with_reviver, json_stringify_full};
 use crate::object::{
     alloc_array, alloc_array_buffer, alloc_native_fn, alloc_object_with_proto, array_delete,
     array_get, array_has, array_len, array_pop, array_push, array_set, array_set_length,
@@ -13,8 +13,42 @@ use crate::string::{heap_string_to_rust, js_f64_to_string, js_str_to_f64, value_
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell, OutOfMemory, TypedArrayKind};
 use ibex_value::{HeapPtr32, HostCap, Value};
+use std::sync::{OnceLock, RwLock};
 
 pub use crate::builtin_ids::BuiltinId;
+
+/// Opt-in external native function dispatcher registered by extension crates (e.g. `ibex-web-core`)
+/// so `ibex-vm` stays zero-dependency and adds 0 bytes when unused.
+pub type ExternalNativeFn = fn(&mut Vm, Value, &[Value], u16) -> Result<Value, Value>;
+
+fn external_native_registry() -> &'static RwLock<Vec<ExternalNativeFn>> {
+    static REG: OnceLock<RwLock<Vec<ExternalNativeFn>>> = OnceLock::new();
+    REG.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// Register a stateless external native dispatcher function and return its `u16` module ID.
+/// Idempotent: registering the same function pointer again returns its existing ID.
+pub fn register_external_native(f: ExternalNativeFn) -> u16 {
+    let mut reg = external_native_registry().write().unwrap();
+    if let Some(pos) = reg.iter().position(|&existing| existing as usize == f as usize) {
+        return pos as u16;
+    }
+    let id = reg.len();
+    assert!(id < u16::MAX as usize, "too many external native dispatchers registered");
+    reg.push(f);
+    id as u16
+}
+
+/// Allocate a `NativeFnCell` backed by a registered [`ExternalNativeFn`] dispatcher and `op_id`.
+pub fn alloc_external_native_fn(
+    vm: &mut Vm,
+    name: &str,
+    mod_id: u16,
+    op_id: u16,
+) -> Result<HeapPtr32, OutOfMemory> {
+    let packed = ((mod_id as u32) << 16) | (op_id as u32);
+    alloc_native_fn(vm, BuiltinId::InvokeExternalNative as u32, name, packed)
+}
 
 pub fn call_builtin(
     vm: &mut Vm,
@@ -93,6 +127,18 @@ pub fn call_builtin(
             let res = handler(vm, cap, args);
             vm.host_cap_handler = Some(handler);
             res
+        }
+        BuiltinId::InvokeExternalNative => {
+            let mod_id = (bound_cap >> 16) as usize;
+            let op_id = (bound_cap & 0xFFFF) as u16;
+            let func = {
+                let reg = external_native_registry().read().unwrap();
+                reg.get(mod_id).copied()
+            };
+            match func {
+                Some(f) => f(vm, this_val, args, op_id),
+                None => Err(vm.make_type_error("unregistered external native function")),
+            }
         }
 
         // Object builtins
@@ -199,6 +245,20 @@ pub fn call_builtin(
             vm, this_val, arg0,
         ))),
         BuiltinId::ObjectProtoToString => {
+            if this_val.is_object() {
+                let tag_atom = vm.roots.atoms.intern(
+                    &crate::collections::symbol_to_prop_key(crate::collections::SYM_TO_STRING_TAG),
+                );
+                let tag_v = get_prop_by_atom(vm, this_val, tag_atom);
+                if tag_v.is_string() {
+                    let custom = unsafe {
+                        heap_string_to_rust(vm.heap.cage_base(), tag_v.as_ptr().unwrap())
+                    };
+                    let formatted = format!("[object {custom}]");
+                    let s = vm.alloc_str(&formatted).map_err(|_| vm.make_range_error("oom"))?;
+                    return Ok(Value::from_string(s));
+                }
+            }
             let tag = if this_val.is_undefined() {
                 "[object Undefined]"
             } else if this_val.is_null() {
@@ -614,23 +674,7 @@ pub fn call_builtin(
             }
             Ok(this_val)
         }
-        BuiltinId::ArrayFill => {
-            if this_val.is_object() {
-                let ptr = this_val.as_ptr().unwrap();
-                let len = array_len(vm, ptr);
-                let saved = vm.push_root(this_val);
-                vm.push_root(arg0);
-                for i in 0..len {
-                    let p = vm.root_at(saved).as_ptr().unwrap();
-                    let v = vm.root_at(saved + 1);
-                    let _ = array_set(vm, p, i, v);
-                }
-                let res = vm.root_at(saved);
-                vm.pop_roots(saved);
-                return Ok(res);
-            }
-            Ok(this_val)
-        }
+        BuiltinId::ArrayFill => crate::array::builtin_array_fill(vm, this_val, args),
         BuiltinId::ArraySort => {
             if !arg0.is_undefined() && !crate::proxy::is_callable(vm, arg0) {
                 return Err(vm.make_type_error("The comparison function must be either a function or undefined"));
@@ -850,28 +894,74 @@ pub fn call_builtin(
             Ok(Value::from_bool(s.ends_with(&needle)))
         }
         BuiltinId::StringSplit => {
-            if crate::regexp_js::is_regexp(vm, arg0) {
-                return crate::regexp_js::string_split_regexp(vm, this_val, arg0, arg1);
+            if this_val.is_null() || this_val.is_undefined() {
+                return Err(vm.make_type_error("String.prototype.split called on null or undefined"));
             }
-            let s = vm.format_value(this_val);
-            let sep = vm.format_value(arg0);
-            let parts: Vec<&str> = if arg0.is_undefined() {
-                vec![s.as_str()]
-            } else if sep.is_empty() {
-                s.split("").filter(|p| !p.is_empty()).collect()
+            if crate::regexp_js::is_regexp(vm, arg0) {
+                let saved = vm.push_root(this_val);
+                let r_sep = vm.push_root(arg0);
+                let lim_val = if arg1.is_undefined() {
+                    Value::UNDEFINED
+                } else {
+                    let n = crate::coerce::to_number(vm, arg1)
+                        .inspect_err(|_| vm.pop_roots(saved))?;
+                    Value::from_f64((to_int32(n) as u32) as f64)
+                };
+                let t_live = vm.root_at(saved);
+                let sep_live = vm.root_at(r_sep);
+                vm.pop_roots(saved);
+                return crate::regexp_js::string_split_regexp(vm, t_live, sep_live, lim_val);
+            }
+            let saved = vm.push_root(this_val);
+            let r_sep = vm.push_root(arg0);
+            let r_lim = vm.push_root(arg1);
+            let s = crate::coerce::to_string_val(vm, vm.root_at(saved))
+                .inspect_err(|_| vm.pop_roots(saved))?;
+            let lim_arg = vm.root_at(r_lim);
+            let limit: usize = if lim_arg.is_undefined() {
+                u32::MAX as usize
             } else {
-                s.split(&sep).collect()
+                let n = crate::coerce::to_number(vm, lim_arg)
+                    .inspect_err(|_| vm.pop_roots(saved))?;
+                (to_int32(n) as u32) as usize
             };
-            let arr = alloc_array(vm, parts.len(), ElementsKind::PackedValues)
+            let sep_arg = vm.root_at(r_sep);
+            let sep_is_undef = sep_arg.is_undefined();
+            let sep = if sep_is_undef {
+                String::new()
+            } else {
+                crate::coerce::to_string_val(vm, sep_arg).inspect_err(|_| vm.pop_roots(saved))?
+            };
+            vm.pop_roots(saved);
+            if limit == 0 {
+                let arr = alloc_array(vm, 0, ElementsKind::PackedValues)
+                    .map_err(|_| vm.make_range_error("oom"))?;
+                return Ok(Value::from_object(arr));
+            }
+            let parts: Vec<String> = if sep_is_undef {
+                vec![s]
+            } else if sep.is_empty() {
+                let units: Vec<u16> = s.encode_utf16().take(limit).collect();
+                units
+                    .into_iter()
+                    .map(|u| String::from_utf16_lossy(&[u]))
+                    .collect()
+            } else {
+                s.split(&sep).take(limit).map(|p| p.to_owned()).collect()
+            };
+            let arr = alloc_array(vm, parts.len().max(4), ElementsKind::PackedValues)
                 .map_err(|_| vm.make_range_error("oom"))?;
-            let saved = vm.push_root(Value::from_object(arr));
+            let arr_saved = vm.push_root(Value::from_object(arr));
             for part in parts {
-                let sp = vm.alloc_str(part).map_err(|_| vm.make_range_error("oom"))?;
-                let a = vm.root_at(saved).as_ptr().unwrap();
+                let sp = vm.alloc_str(&part).map_err(|_| {
+                    vm.pop_roots(arr_saved);
+                    vm.make_range_error("oom")
+                })?;
+                let a = vm.root_at(arr_saved).as_ptr().unwrap();
                 let _ = array_push(vm, a, Value::from_string(sp));
             }
-            let res = vm.root_at(saved);
-            vm.pop_roots(saved);
+            let res = vm.root_at(arr_saved);
+            vm.pop_roots(arr_saved);
             Ok(res)
         }
         BuiltinId::StringTrim => {
@@ -1050,37 +1140,52 @@ pub fn call_builtin(
 
         // JSON
         BuiltinId::JsonParse => {
-            if arg0.is_string() {
+            let r_rev = vm.push_root(arg1);
+            let parsed = if arg0.is_string() {
                 let ptr = arg0.as_ptr().unwrap();
                 let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
                 if hdr.kind() == Some(CellKind::StringExternal)
                     && (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) == 0
                 {
-                    // Pinned external 1-byte string: root arg0 and parse zero-copy!
-                    let saved = vm.push_root(arg0);
+                    let r_s = vm.push_root(arg0);
                     let (data_ptr, byte_len) = unsafe {
                         let s = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::StringExternalCell);
                         (s.data_ptr, s.byte_len as usize)
                     };
                     let bytes = unsafe { core::slice::from_raw_parts(data_ptr, byte_len) };
                     let res = crate::json::json_parse_bytes(vm, bytes);
-                    vm.pop_roots(saved);
-                    return res;
+                    vm.pop_roots(r_s);
+                    res
+                } else {
+                    let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), ptr) };
+                    json_parse(vm, &s)
                 }
-                let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), ptr) };
-                return json_parse(vm, &s);
+            } else {
+                let s = vm.format_value(arg0);
+                json_parse(vm, &s)
+            };
+            let rev_live = vm.root_at(r_rev);
+            vm.pop_roots(r_rev);
+            let val = parsed?;
+            if rev_live.is_undefined() {
+                Ok(val)
+            } else {
+                json_parse_with_reviver(vm, val, rev_live)
             }
-            let s = vm.format_value(arg0);
-            json_parse(vm, &s)
         }
-        BuiltinId::JsonStringify => json_stringify(vm, arg0),
+        BuiltinId::JsonStringify => {
+            let arg2 = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+            json_stringify_full(vm, arg0, arg1, arg2)
+        }
 
         // Errors
         BuiltinId::ErrorCtor
         | BuiltinId::TypeErrorCtor
         | BuiltinId::RangeErrorCtor
         | BuiltinId::ReferenceErrorCtor
-        | BuiltinId::SyntaxErrorCtor => {
+        | BuiltinId::SyntaxErrorCtor
+        | BuiltinId::EvalErrorCtor
+        | BuiltinId::URIErrorCtor => {
             let (proto, name) = match id {
                 BuiltinId::TypeErrorCtor => (vm.roots.intrinsics.type_error_proto, "TypeError"),
                 BuiltinId::RangeErrorCtor => (vm.roots.intrinsics.range_error_proto, "RangeError"),
@@ -1088,6 +1193,25 @@ pub fn call_builtin(
                     (vm.roots.intrinsics.reference_error_proto, "ReferenceError")
                 }
                 BuiltinId::SyntaxErrorCtor => (vm.roots.intrinsics.syntax_error_proto, "SyntaxError"),
+                BuiltinId::EvalErrorCtor | BuiltinId::URIErrorCtor => {
+                    let err_name = if id == BuiltinId::EvalErrorCtor {
+                        "EvalError"
+                    } else {
+                        "URIError"
+                    };
+                    let g = Value::from_object(vm.roots.intrinsics.global_obj);
+                    let a_ctor = vm.roots.atoms.intern(err_name);
+                    let ctor_v = get_prop_by_atom(vm, g, a_ctor);
+                    let p = if ctor_v.is_object() {
+                        let pv = get_prop_by_atom(vm, ctor_v, vm.wk.prototype);
+                        pv.as_ptr()
+                            .filter(|_| pv.is_object())
+                            .unwrap_or(vm.roots.intrinsics.error_proto)
+                    } else {
+                        vm.roots.intrinsics.error_proto
+                    };
+                    (p, err_name)
+                }
                 _ => (vm.roots.intrinsics.error_proto, "Error"),
             };
             let msg = if arg0.is_undefined() {

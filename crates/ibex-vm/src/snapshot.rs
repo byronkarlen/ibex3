@@ -614,7 +614,7 @@ fn validate_small_value(cells: &HashMap<u32, ValidCell>, sv: SmallValue) -> Resu
         STAG_BOXED_DOUBLE => {
             validate_ptr_kind(cells, ptr, false, |k| k == CellKind::BoxedDouble, "SV::BoxedDouble")
         }
-        STAG_CELL => validate_ptr_kind(cells, ptr, false, |k| k == CellKind::UpvalCell, "SV::Cell"),
+        STAG_CELL => validate_ptr_kind(cells, ptr, false, |k| matches!(k, CellKind::UpvalCell | CellKind::SmallValueArray), "SV::Cell"),
         _ => Err(verr("invalid IBS0 SmallValue tag")),
     }
 }
@@ -658,7 +658,7 @@ fn validate_value(cells: &HashMap<u32, ValidCell>, v: Value) -> Result<(), VmErr
             validate_ptr_kind(cells, ptr, false, |k| k == CellKind::BigInt, "Value::BigInt")
         }
         PTAG_CELL => {
-            validate_ptr_kind(cells, ptr, false, |k| k == CellKind::UpvalCell, "Value::Cell")
+            validate_ptr_kind(cells, ptr, false, |k| matches!(k, CellKind::UpvalCell | CellKind::SmallValueArray), "Value::Cell")
         }
         _ => Err(VmError::Verify("unknown IBS0 Value tag".into())),
     }

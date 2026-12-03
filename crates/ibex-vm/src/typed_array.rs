@@ -569,3 +569,183 @@ pub fn builtin_typed_array_fill(
     }
     Ok(this_val)
 }
+
+fn require_typed_array(vm: &mut Vm, this_val: Value, method: &str) -> Result<(HeapPtr32, TypedArrayKind, usize), Value> {
+    let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
+        return Err(vm.make_type_error(&format!("TypedArray.prototype.{method} called on non-TypedArray")));
+    };
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::TypedArray) {
+        return Err(vm.make_type_error(&format!("TypedArray.prototype.{method} called on non-TypedArray")));
+    }
+    let Some(kind) = typed_array_kind_from_u16(hdr.aux()) else {
+        return Err(vm.make_type_error("Invalid TypedArray kind"));
+    };
+    let len = unsafe {
+        let ta = &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell);
+        if is_typed_array_detached(vm, ta) {
+            return Err(vm.make_type_error("Cannot perform TypedArray operation on a detached ArrayBuffer"));
+        }
+        ta.header.extra as usize
+    };
+    Ok((ptr, kind, len))
+}
+
+/// `TypedArray.prototype.slice(start?, end?)` — returns a newly allocated TypedArray copy.
+pub fn builtin_typed_array_slice(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let (_ptr, kind, len) = require_typed_array(vm, this_val, "slice")?;
+    let saved = vm.push_root(this_val);
+    let begin = relative_index(vm, args.first().copied(), 0, len as i64);
+    let end = relative_index(vm, args.get(1).copied(), len as i64, len as i64);
+    let count = (end - begin).max(0) as usize;
+    let out = alloc_typed_array(vm, kind, count).map_err(|_| {
+        vm.pop_roots(saved);
+        vm.make_range_error("Out of memory")
+    })?;
+    let r_out = vm.push_root(Value::from_object(out));
+    let src_live = vm.root_at(saved).as_ptr().unwrap();
+    let dst_live = vm.root_at(r_out).as_ptr().unwrap();
+    for i in 0..count {
+        let v = typed_array_get_f64(vm, src_live, begin as usize + i);
+        typed_array_set_f64(vm, dst_live, i, v);
+    }
+    let res = vm.root_at(r_out);
+    vm.pop_roots(saved);
+    Ok(res)
+}
+
+/// `TypedArray.prototype.toReversed()` — ES2023 non-mutating reversed TypedArray copy.
+pub fn builtin_typed_array_to_reversed(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
+    let (_ptr, kind, len) = require_typed_array(vm, this_val, "toReversed")?;
+    let saved = vm.push_root(this_val);
+    let out = alloc_typed_array(vm, kind, len).map_err(|_| {
+        vm.pop_roots(saved);
+        vm.make_range_error("Out of memory")
+    })?;
+    let r_out = vm.push_root(Value::from_object(out));
+    let src_live = vm.root_at(saved).as_ptr().unwrap();
+    let dst_live = vm.root_at(r_out).as_ptr().unwrap();
+    for i in 0..len {
+        let v = typed_array_get_f64(vm, src_live, len - 1 - i);
+        typed_array_set_f64(vm, dst_live, i, v);
+    }
+    let res = vm.root_at(r_out);
+    vm.pop_roots(saved);
+    Ok(res)
+}
+
+/// `TypedArray.prototype.with(index, value)` — ES2023 non-mutating replacement.
+pub fn builtin_typed_array_with(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let (_ptr, kind, len) = require_typed_array(vm, this_val, "with")?;
+    let saved = vm.push_root(this_val);
+    let r_idx = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let r_val = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let rel_n = crate::coerce::to_number(vm, vm.root_at(r_idx))
+        .inspect_err(|_| vm.pop_roots(saved))?;
+    let num_v = crate::coerce::to_number(vm, vm.root_at(r_val))
+        .inspect_err(|_| vm.pop_roots(saved))?;
+    if rel_n.is_infinite() {
+        vm.pop_roots(saved);
+        return Err(vm.make_range_error("Invalid index"));
+    }
+    let rel = if rel_n.is_nan() { 0i64 } else { rel_n.trunc() as i64 };
+    let actual = if rel >= 0 { rel } else { len as i64 + rel };
+    if actual < 0 || actual >= len as i64 {
+        vm.pop_roots(saved);
+        return Err(vm.make_range_error("Invalid index"));
+    }
+    let out = alloc_typed_array(vm, kind, len).map_err(|_| {
+        vm.pop_roots(saved);
+        vm.make_range_error("Out of memory")
+    })?;
+    let r_out = vm.push_root(Value::from_object(out));
+    let src_live = vm.root_at(saved).as_ptr().unwrap();
+    let dst_live = vm.root_at(r_out).as_ptr().unwrap();
+    for i in 0..len {
+        let v = if i == actual as usize {
+            num_v
+        } else {
+            typed_array_get_f64(vm, src_live, i)
+        };
+        typed_array_set_f64(vm, dst_live, i, v);
+    }
+    let res = vm.root_at(r_out);
+    vm.pop_roots(saved);
+    Ok(res)
+}
+
+/// `TypedArray.prototype.toSorted(compareFn?)` — ES2023 non-mutating numeric or comparator sort.
+pub fn builtin_typed_array_to_sorted(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let cmp_fn = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !cmp_fn.is_undefined() && !crate::proxy::is_callable(vm, cmp_fn) {
+        return Err(vm.make_type_error(
+            "The comparison function must be either a function or undefined",
+        ));
+    }
+    let (_ptr, kind, len) = require_typed_array(vm, this_val, "toSorted")?;
+    let saved = vm.push_root(this_val);
+    let r_cmp = vm.push_root(cmp_fn);
+    let src_live = vm.root_at(saved).as_ptr().unwrap();
+    let mut vals: Vec<f64> = (0..len).map(|i| typed_array_get_f64(vm, src_live, i)).collect();
+    if cmp_fn.is_undefined() {
+        // ECMA-262 CompareTypedArrayElements: -0 < +0, NaN sorts last.
+        vals.sort_by(|a, b| {
+            if a.is_nan() && b.is_nan() {
+                core::cmp::Ordering::Equal
+            } else if a.is_nan() {
+                core::cmp::Ordering::Greater
+            } else if b.is_nan() {
+                core::cmp::Ordering::Less
+            } else if *a == 0.0 && *b == 0.0 {
+                a.is_sign_positive().cmp(&b.is_sign_positive())
+            } else {
+                a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal)
+            }
+        });
+    } else {
+        for i in 1..vals.len() {
+            let mut j = i;
+            while j > 0 {
+                let cb = vm.root_at(r_cmp);
+                let r = vm
+                    .call_value(
+                        cb,
+                        Value::UNDEFINED,
+                        &[Value::from_f64(vals[j - 1]), Value::from_f64(vals[j])],
+                    )
+                    .inspect_err(|_| vm.pop_roots(saved))?;
+                let cn = crate::coerce::to_number(vm, r).inspect_err(|_| vm.pop_roots(saved))?;
+                if cn > 0.0 {
+                    vals.swap(j - 1, j);
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    let out = alloc_typed_array(vm, kind, len).map_err(|_| {
+        vm.pop_roots(saved);
+        vm.make_range_error("Out of memory")
+    })?;
+    let r_out = vm.push_root(Value::from_object(out));
+    let dst_live = vm.root_at(r_out).as_ptr().unwrap();
+    for (i, v) in vals.into_iter().enumerate() {
+        typed_array_set_f64(vm, dst_live, i, v);
+    }
+    let res = vm.root_at(r_out);
+    vm.pop_roots(saved);
+    Ok(res)
+}

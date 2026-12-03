@@ -108,6 +108,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("isSealed", BuiltinId::ObjectIsSealed),
         ("preventExtensions", BuiltinId::ObjectPreventExtensions),
         ("isExtensible", BuiltinId::ObjectIsExtensible),
+        ("groupBy", BuiltinId::ObjectGroupBy),
     ] {
         def_method(vm, vm.roots.intrinsics.object_ctor, n, id)?;
     }
@@ -151,6 +152,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("at", BuiltinId::ArrayAt),
         ("toReversed", BuiltinId::ArrayToReversed),
         ("toSorted", BuiltinId::ArrayToSorted),
+        ("toSpliced", BuiltinId::ArrayToSpliced),
+        ("with", BuiltinId::ArrayWith),
         ("reduceRight", BuiltinId::ArrayReduceRight),
         ("values", BuiltinId::ArrayValues),
         ("keys", BuiltinId::ArrayKeys),
@@ -516,6 +519,28 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         };
         def_val(vm, ctor_live, "prototype", Value::from_object(proto_live))?;
     }
+    // EvalError & URIError (subclasses of Error.prototype)
+    for (name, id) in [
+        ("EvalError", BuiltinId::EvalErrorCtor),
+        ("URIError", BuiltinId::URIErrorCtor),
+    ] {
+        let ep = vm.roots.intrinsics.error_proto;
+        let sub_proto = alloc_object_with_proto(vm, ep, 4)?;
+        let r_sp = vm.push_root(Value::from_object(sub_proto));
+        let sub_name = vm.alloc_ascii(name.as_bytes())?;
+        def_val(vm, vm.root_at(r_sp).as_ptr().unwrap(), "name", Value::from_string(sub_name))?;
+        let empty = vm.alloc_ascii(b"")?;
+        def_val(vm, vm.root_at(r_sp).as_ptr().unwrap(), "message", Value::from_string(empty))?;
+        let ctor = alloc_native_fn(vm, id as u32, name, 0)?;
+        let r_ctor = vm.push_root(Value::from_object(ctor));
+        let sp_val = vm.root_at(r_sp);
+        def_val(vm, vm.root_at(r_ctor).as_ptr().unwrap(), "prototype", sp_val)?;
+        let ctor_val = vm.root_at(r_ctor);
+        def_val(vm, vm.root_at(r_sp).as_ptr().unwrap(), "constructor", ctor_val)?;
+        let ctor_val = vm.root_at(r_ctor);
+        def_val(vm, vm.roots.intrinsics.global_obj, name, ctor_val)?;
+        vm.pop_roots(r_sp);
+    }
 
     // TypedArrays & ArrayBuffer
     for idx in 0..3 {
@@ -523,6 +548,10 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
             ("fill", BuiltinId::TypedArrayFill),
             ("subarray", BuiltinId::TypedArraySubarray),
             ("set", BuiltinId::TypedArraySet),
+            ("slice", BuiltinId::TypedArraySlice),
+            ("toSorted", BuiltinId::TypedArrayToSorted),
+            ("toReversed", BuiltinId::TypedArrayToReversed),
+            ("with", BuiltinId::TypedArrayWith),
         ] {
             let p = match idx {
                 0 => vm.roots.intrinsics.uint8_array_proto,
@@ -655,6 +684,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.global_obj, "parseFloat", BuiltinId::ParseFloat)?;
     def_method(vm, vm.roots.intrinsics.global_obj, "isNaN", BuiltinId::GlobalIsNaN)?;
     def_method(vm, vm.roots.intrinsics.global_obj, "isFinite", BuiltinId::GlobalIsFinite)?;
+
+    crate::dataview::init_dataview_intrinsics(vm)?;
 
     #[cfg(feature = "intl")]
     crate::intl_bridge::init_intl_intrinsics(vm)?;

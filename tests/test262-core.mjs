@@ -97,7 +97,6 @@ const CASES = [
   {
     name: 'obj-groupBy',
     src: `const g = Object.groupBy([1, 2, 3, 4, 5], n => n % 2 === 0 ? "even" : "odd"); console.log(g.even.join(","), g.odd.join(","));`,
-    pending: 'Object.groupBy builtin not yet implemented',
   },
   {
     name: 'obj-proto-chain-and-setPrototypeOf',
@@ -150,7 +149,6 @@ const CASES = [
   {
     name: 'array-toSpliced-and-with',
     src: `const a = [1, 2, 3, 4]; const b = a.toSpliced(1, 2, 99); const c = a.with(-1, 42); console.log(a.join(","), b.join(","), c.join(","));`,
-    pending: 'Array.prototype.toSpliced and Array.prototype.with not yet implemented',
   },
   {
     name: 'array-reduce-and-reduceRight',
@@ -171,7 +169,6 @@ const CASES = [
   {
     name: 'array-from-mapFn-and-fill-bounds',
     src: `const a = Array.from([1, 2, 3], x => x * 2); const b = new Array(4).fill(7, 1, 3); console.log(a.join(","), b.join(","));`,
-    pending: 'Array.from mapFn and Array.prototype.fill start/end bounds not yet implemented',
   },
   {
     name: 'array-sort-default-and-custom',
@@ -204,7 +201,6 @@ const CASES = [
   {
     name: 'string-split-limit',
     src: `console.log("one,two,three".split(",", 2).join("|"));`,
-    pending: 'String.prototype.split limit parameter not yet implemented',
   },
   {
     name: 'regexp-flags-g-i-m-s',
@@ -405,7 +401,6 @@ const CASES = [
   {
     name: 'dataview-read-write',
     src: `const buf = new ArrayBuffer(8); const dv = new DataView(buf); dv.setInt32(0, 0x01020304, false); dv.setUint16(4, 0x1234, true); console.log(dv.getUint8(0), dv.getUint8(3), dv.getUint16(4, true));`,
-    pending: 'DataView global constructor not yet implemented',
   },
 
   // =========================================================================
@@ -438,12 +433,10 @@ const CASES = [
   {
     name: 'json-stringify-toJSON-replacer-space',
     src: `const o = { a: 1, b: 2, c: { toJSON() { return "custom"; } } }; console.log(JSON.stringify(o, ["a", "c"], 2));`,
-    pending: 'JSON.stringify replacer/space/toJSON options not yet implemented',
   },
   {
     name: 'json-parse-reviver',
     src: `const o = JSON.parse('{"a":1,"b":2}', (k, v) => typeof v === "number" ? v * 10 : v); console.log(o.a, o.b);`,
-    pending: 'JSON.parse reviver parameter not yet implemented',
   },
   {
     name: 'error-stack-format-and-capture',

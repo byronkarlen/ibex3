@@ -15,6 +15,7 @@ pub mod builtins_extra;
 pub mod callbacks;
 pub mod coerce;
 pub mod collections;
+pub mod dataview;
 pub mod date;
 pub mod descriptor;
 pub mod fuel;
@@ -47,7 +48,9 @@ pub mod weakref;
 #[cfg(test)]
 mod object_tests;
 
-pub use builtins::make_host_cap_fn;
+pub use builtins::{
+    ExternalNativeFn, alloc_external_native_fn, make_host_cap_fn, register_external_native,
+};
 pub use host::{HostClock, HostEnv, HostPromise, HostRoot, HostRootSlot};
 pub use ibex_heap::HeapStats;
 pub use root::{Handle, HandleSlice, RootScope};
