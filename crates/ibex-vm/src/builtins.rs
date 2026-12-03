@@ -999,6 +999,10 @@ pub fn call_builtin(
         BuiltinId::NumberIsInteger => Ok(Value::from_bool(
             arg0.as_f64().is_some_and(|n| n.is_finite() && n.trunc() == n),
         )),
+        BuiltinId::NumberIsSafeInteger => Ok(Value::from_bool(
+            arg0.as_f64()
+                .is_some_and(|n| n.is_finite() && n.trunc() == n && n.abs() <= 9_007_199_254_740_991.0),
+        )),
         BuiltinId::NumberToFixed => {
             let n = value_to_number(vm, this_val);
             let d = if arg0.is_undefined() {
@@ -1240,6 +1244,16 @@ pub fn call_builtin(
             crate::typed_array::builtin_typed_array_subarray(vm, this_val, args)
         }
         BuiltinId::TypedArraySet => crate::typed_array::builtin_typed_array_set(vm, this_val, args),
+        BuiltinId::TypedArrayFrom => {
+            let kind = crate::typed_array::typed_array_kind_from_u16(bound_cap as u16)
+                .unwrap_or(TypedArrayKind::Uint8);
+            crate::typed_array::builtin_typed_array_from(vm, kind, args)
+        }
+        BuiltinId::TypedArrayOf => {
+            let kind = crate::typed_array::typed_array_kind_from_u16(bound_cap as u16)
+                .unwrap_or(TypedArrayKind::Uint8);
+            crate::typed_array::builtin_typed_array_of(vm, kind, args)
+        }
         BuiltinId::BoundCallback => {
             if let Some(res) = crate::promise::try_invoke_promise_finally_cb(vm, bound_cap, args) {
                 res

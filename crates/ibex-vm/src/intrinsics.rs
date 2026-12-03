@@ -221,6 +221,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.number_ctor, "isNaN", BuiltinId::NumberIsNaN)?;
     def_method(vm, vm.roots.intrinsics.number_ctor, "isFinite", BuiltinId::NumberIsFinite)?;
     def_method(vm, vm.roots.intrinsics.number_ctor, "isInteger", BuiltinId::NumberIsInteger)?;
+    def_method(vm, vm.roots.intrinsics.number_ctor, "isSafeInteger", BuiltinId::NumberIsSafeInteger)?;
     def_val(vm, vm.roots.intrinsics.number_ctor, "MAX_SAFE_INTEGER", Value::from_f64(9_007_199_254_740_991.0))?;
     def_val(vm, vm.roots.intrinsics.number_ctor, "MIN_SAFE_INTEGER", Value::from_f64(-9_007_199_254_740_991.0))?;
     def_val(vm, vm.roots.intrinsics.number_ctor, "NaN", Value::NAN)?;
@@ -576,16 +577,31 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         alloc_native_fn(vm, BuiltinId::Uint8ArrayCtor as u32, "Uint8Array", 0)?;
     let u8p = vm.roots.intrinsics.uint8_array_proto;
     def_val(vm, vm.roots.intrinsics.uint8_array_ctor, "prototype", Value::from_object(u8p))?;
+    let u8c = vm.roots.intrinsics.uint8_array_ctor;
+    let f = alloc_native_fn(vm, BuiltinId::TypedArrayFrom as u32, "from", 0)?;
+    def_val(vm, u8c, "from", Value::from_object(f))?;
+    let f = alloc_native_fn(vm, BuiltinId::TypedArrayOf as u32, "of", 0)?;
+    def_val(vm, u8c, "of", Value::from_object(f))?;
 
     vm.roots.intrinsics.int32_array_ctor =
         alloc_native_fn(vm, BuiltinId::Int32ArrayCtor as u32, "Int32Array", 0)?;
     let i32p = vm.roots.intrinsics.int32_array_proto;
     def_val(vm, vm.roots.intrinsics.int32_array_ctor, "prototype", Value::from_object(i32p))?;
+    let i32c = vm.roots.intrinsics.int32_array_ctor;
+    let f = alloc_native_fn(vm, BuiltinId::TypedArrayFrom as u32, "from", 5)?;
+    def_val(vm, i32c, "from", Value::from_object(f))?;
+    let f = alloc_native_fn(vm, BuiltinId::TypedArrayOf as u32, "of", 5)?;
+    def_val(vm, i32c, "of", Value::from_object(f))?;
 
     vm.roots.intrinsics.float64_array_ctor =
         alloc_native_fn(vm, BuiltinId::Float64ArrayCtor as u32, "Float64Array", 0)?;
     let f64p = vm.roots.intrinsics.float64_array_proto;
     def_val(vm, vm.roots.intrinsics.float64_array_ctor, "prototype", Value::from_object(f64p))?;
+    let f64c = vm.roots.intrinsics.float64_array_ctor;
+    let f = alloc_native_fn(vm, BuiltinId::TypedArrayFrom as u32, "from", 8)?;
+    def_val(vm, f64c, "from", Value::from_object(f))?;
+    let f = alloc_native_fn(vm, BuiltinId::TypedArrayOf as u32, "of", 8)?;
+    def_val(vm, f64c, "of", Value::from_object(f))?;
 
     // console (bound_cap selects ConsoleLevel: 0=Log, 1=Info, 2=Warn, 3=Error, 4=Debug)
     let op = vm.roots.intrinsics.object_proto;
@@ -661,13 +677,29 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let v = Value::from_object(vm.roots.intrinsics.reflect_obj);
     def_val(vm, vm.roots.intrinsics.global_obj, "Reflect", v)?;
     def_method(vm, vm.roots.intrinsics.array_buffer_ctor, "isView", BuiltinId::ArrayBufferIsView)?;
+    for (n, id, kind_cap) in [
+        ("Int8Array", BuiltinId::Int8ArrayCtor, 1u32),
+        ("Uint8ClampedArray", BuiltinId::Uint8ClampedArrayCtor, 2),
+        ("Int16Array", BuiltinId::Int16ArrayCtor, 3),
+        ("Uint16Array", BuiltinId::Uint16ArrayCtor, 4),
+        ("Uint32Array", BuiltinId::Uint32ArrayCtor, 6),
+        ("Float32Array", BuiltinId::Float32ArrayCtor, 7),
+    ] {
+        let ctor = alloc_native_fn(vm, id as u32, n, 0)?;
+        let saved = vm.push_root(Value::from_object(ctor));
+        let u8p = vm.roots.intrinsics.uint8_array_proto;
+        def_val(vm, ctor, "prototype", Value::from_object(u8p))?;
+        let f_from = alloc_native_fn(vm, BuiltinId::TypedArrayFrom as u32, "from", kind_cap)?;
+        let c_live = vm.root_at(saved).as_ptr().unwrap();
+        def_val(vm, c_live, "from", Value::from_object(f_from))?;
+        let f_of = alloc_native_fn(vm, BuiltinId::TypedArrayOf as u32, "of", kind_cap)?;
+        let c_live = vm.root_at(saved).as_ptr().unwrap();
+        def_val(vm, c_live, "of", Value::from_object(f_of))?;
+        let c_live = vm.root_at(saved);
+        vm.pop_roots(saved);
+        def_val(vm, vm.roots.intrinsics.global_obj, n, c_live)?;
+    }
     for (n, id) in [
-        ("Int8Array", BuiltinId::Int8ArrayCtor),
-        ("Uint8ClampedArray", BuiltinId::Uint8ClampedArrayCtor),
-        ("Int16Array", BuiltinId::Int16ArrayCtor),
-        ("Uint16Array", BuiltinId::Uint16ArrayCtor),
-        ("Uint32Array", BuiltinId::Uint32ArrayCtor),
-        ("Float32Array", BuiltinId::Float32ArrayCtor),
         ("queueMicrotask", BuiltinId::QueueMicrotask),
         ("encodeURI", BuiltinId::EncodeURI),
         ("decodeURI", BuiltinId::DecodeURI),

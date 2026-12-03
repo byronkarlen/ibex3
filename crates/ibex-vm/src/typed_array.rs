@@ -753,3 +753,120 @@ pub fn builtin_typed_array_to_sorted(
     vm.pop_roots(saved);
     Ok(res)
 }
+
+/// `TypedArray.from(source, mapFn?, thisArg?)`.
+pub fn builtin_typed_array_from(
+    vm: &mut Vm,
+    kind: TypedArrayKind,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let src = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let map_fn = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let this_arg = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    if !map_fn.is_undefined() && !crate::proxy::is_callable(vm, map_fn) {
+        return Err(vm.make_type_error("TypedArray.from mapFn is not a function"));
+    }
+    let saved = vm.push_root(src);
+    let r_map = vm.push_root(map_fn);
+    let r_this = vm.push_root(this_arg);
+    let items: Vec<Value> = if src.is_object() {
+        let ptr = src.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        match hdr.kind() {
+            Some(CellKind::Array) => {
+                let n = array_len(vm, ptr);
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    v.push(array_get(vm, vm.root_at(saved).as_ptr().unwrap(), i));
+                }
+                v
+            }
+            Some(CellKind::TypedArray) => {
+                let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+                let n = typed_array_effective_len(vm, ta);
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    v.push(typed_array_get(vm, vm.root_at(saved).as_ptr().unwrap(), i));
+                }
+                v
+            }
+            _ => {
+                let len_v = get_prop_result(vm, vm.root_at(saved), vm.wk.length, None)
+                    .inspect_err(|_| vm.pop_roots(saved))?;
+                let n = to_length_usize(value_to_number(vm, len_v));
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    let atom = vm.roots.atoms.intern(&i.to_string());
+                    let elem = get_prop_result(vm, vm.root_at(saved), atom, None)
+                        .inspect_err(|_| vm.pop_roots(saved))?;
+                    v.push(elem);
+                }
+                v
+            }
+        }
+    } else if src.is_string() {
+        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), src.as_ptr().unwrap()) };
+        let mut v = Vec::new();
+        for ch in s.chars() {
+            let cs = vm.alloc_str(&ch.to_string()).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("Out of memory")
+            })?;
+            v.push(Value::from_string(cs));
+        }
+        v
+    } else {
+        vm.pop_roots(saved);
+        return Err(vm.make_type_error("Cannot convert undefined or null to object"));
+    };
+    let n = items.len();
+    let item_base = vm.roots.handles.len();
+    for &v in &items {
+        vm.push_root(v);
+    }
+    let ta = alloc_typed_array(vm, kind, n).map_err(|_| {
+        vm.pop_roots(saved);
+        vm.make_range_error("Out of memory")
+    })?;
+    let r_out = vm.push_root(Value::from_object(ta));
+    for i in 0..n {
+        let mut val = vm.root_at(item_base + i);
+        let mf = vm.root_at(r_map);
+        if !mf.is_undefined() {
+            let th = vm.root_at(r_this);
+            val = vm
+                .call_value(mf, th, &[val, Value::from_f64(i as f64)])
+                .inspect_err(|_| vm.pop_roots(saved))?;
+        }
+        let num = crate::coerce::to_number(vm, val).inspect_err(|_| vm.pop_roots(saved))?;
+        typed_array_set_f64(vm, vm.root_at(r_out).as_ptr().unwrap(), i, num);
+    }
+    let res = vm.root_at(r_out);
+    vm.pop_roots(saved);
+    Ok(res)
+}
+
+/// `TypedArray.of(...items)`.
+pub fn builtin_typed_array_of(
+    vm: &mut Vm,
+    kind: TypedArrayKind,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let saved = vm.roots.handles.len();
+    for &v in args {
+        vm.push_root(v);
+    }
+    let ta = alloc_typed_array(vm, kind, args.len()).map_err(|_| {
+        vm.pop_roots(saved);
+        vm.make_range_error("Out of memory")
+    })?;
+    let r_out = vm.push_root(Value::from_object(ta));
+    for i in 0..args.len() {
+        let num = crate::coerce::to_number(vm, vm.root_at(saved + i))
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        typed_array_set_f64(vm, vm.root_at(r_out).as_ptr().unwrap(), i, num);
+    }
+    let res = vm.root_at(r_out);
+    vm.pop_roots(saved);
+    Ok(res)
+}

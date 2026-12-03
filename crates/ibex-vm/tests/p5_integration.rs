@@ -288,6 +288,16 @@ const checks = [
     /^\P{Nd}+$/u.test("abc!"),
     !/^\P{Nd}+$/u.test("a1"),
     /^[\p{Nd}\p{Script=Greek}]+$/u.test("12αβ34"),
+    /^\p{Extended_Pictographic}+$/u.test("😀🔥🚀🎉"),
+    !/\p{Extended_Pictographic}/u.test("hello123"),
+    Number.isSafeInteger(42),
+    Number.isSafeInteger(Number.MAX_SAFE_INTEGER),
+    !Number.isSafeInteger(Number.MAX_SAFE_INTEGER + 1),
+    !Number.isSafeInteger(1.5),
+    !Number.isSafeInteger("42"),
+    Array.from(Uint8Array.from([10, 20, 30])).join(",") === "10,20,30",
+    Array.from(Uint8Array.from([1, 2, 3], x => x * 10)).join(",") === "10,20,30",
+    Array.from(Int32Array.of(-1, 0, 7)).join(",") === "-1,0,7",
 ];
 let noURejected = false;
 try { new RegExp("\\p{L}"); } catch (e) { noURejected = e instanceof SyntaxError; }

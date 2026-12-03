@@ -354,6 +354,9 @@ pub enum BuiltinId {
     TypedArrayToReversed = 450,
     TypedArrayWith = 451,
     TypedArraySlice = 452,
+    NumberIsSafeInteger = 453,
+    TypedArrayFrom = 454,
+    TypedArrayOf = 455,
     InvokeExternalNative = 459,
 }
 
@@ -688,6 +691,9 @@ impl BuiltinId {
             450 => Self::TypedArrayToReversed,
             451 => Self::TypedArrayWith,
             452 => Self::TypedArraySlice,
+            453 => Self::NumberIsSafeInteger,
+            454 => Self::TypedArrayFrom,
+            455 => Self::TypedArrayOf,
             459 => Self::InvokeExternalNative,
             _ => Self::Noop,
         }
