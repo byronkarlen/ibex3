@@ -1060,6 +1060,7 @@ fn validate_snapshot_image(
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 8)?, true, is_object_family, "Collection.proto")?;
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 12)?, true, |k| k == CellKind::SmallValueArray, "Collection.entries")?;
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 16)?, true, |k| k == CellKind::Object, "Collection.props")?;
+                validate_ptr_kind(&cells, rd_ptr(buf, off + 24)?, true, |k| k == CellKind::SmallValueArray, "Collection.hash_table")?;
             }
             CellKind::RegExp => {
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 8)?, true, is_object_family, "RegExp.proto")?;
@@ -1261,6 +1262,7 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         shapes: shapes_vec,
         proto_epoch,
         frozen_empty_shape,
+        mutation_epoch: 0,
     };
 
     // 5. Heap regions + externals

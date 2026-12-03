@@ -288,11 +288,13 @@ pub struct PromiseCell {
 /// @ref LLP 0003#1-gc-cell-extensions-ibex-heap--ibex-vm — Collection & ephemeron cells
 #[repr(C)]
 pub struct CollectionCell {
-    pub header: CellHeader, // extra = live_count
+    pub header: CellHeader, // aux = 1 if any object key seen; extra = live_count
     pub proto: HeapPtr32,
     pub entries: HeapPtr32, // SmallValueArray of [k, v, ...] (Map/WeakMap) or [k, ...] (Set/WeakSet)
     pub props: HeapPtr32,
     pub clear_epoch: u32,
+    pub hash_table: HeapPtr32, // Optional open-addressed SMI bucket SmallValueArray (Map/Set)
+    pub pad: u32,
 }
 
 /// ES RegExp cell with writable `SmallValue` `last_index`.
@@ -412,7 +414,7 @@ const _: () = {
     assert!(core::mem::size_of::<TypedArrayCell>() == 32);
     assert!(core::mem::size_of::<BigIntCell>() == 24);
     assert!(core::mem::size_of::<PromiseCell>() == 24);
-    assert!(core::mem::size_of::<CollectionCell>() == 24);
+    assert!(core::mem::size_of::<CollectionCell>() == 32);
     assert!(core::mem::size_of::<RegExpCell>() == 32);
     assert!(core::mem::size_of::<ProxyCell>() == 16);
     assert!(core::mem::size_of::<WeakRefCell>() == 24);

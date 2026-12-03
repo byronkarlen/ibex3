@@ -203,6 +203,80 @@ L_verify_and_retry: {
     cage = vm->cage_base; NEXT_AT(ip);
 }
 L_call_native_slow: {
+    if (__builtin_expect((slow_callee & PTAG_MASK) == PTAG_OBJECT, 1)) {
+        const uint8_t *nf = cage + (uint32_t)slow_callee;
+        uint64_t nhdr; memcpy(&nhdr, nf, 8);
+        if (__builtin_expect(((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN, 1)) {
+            uint32_t bid = (uint32_t)(nhdr >> 32);
+            if (bid == 73u && (slow_this & PTAG_MASK) == PTAG_STRING) {
+                /* String.prototype.charCodeAt inline C fast path */
+                int32_t idx = 0;
+                int ok = 1;
+                if (slow_argc >= 1u) {
+                    uint64_t a0 = slow_args[0];
+                    if (__builtin_expect(a0 < FIRST_TAG_BITS, 1)) {
+                        double d = u64_to_f64(a0);
+                        idx = __builtin_expect(d >= -2147483648.0 && d <= 2147483647.0, 1)
+                            ? (int32_t)d : js_to_i32(d);
+                    } else if (a0 != ETAG_UNDEFINED) {
+                        ok = 0;
+                    }
+                }
+                if (ok) {
+                    const uint8_t *sc = cage + (uint32_t)slow_this;
+                    uint64_t shdr; memcpy(&shdr, sc, 8);
+                    uint32_t smeta = (uint32_t)shdr;
+                    uint32_t slen = (uint32_t)(shdr >> 32);
+                    const uint8_t *sdata;
+                    uint32_t sbytes;
+                    if (idx >= 0 && (uint32_t)idx < slen && str_raw_view(sc, smeta, &sdata, &sbytes)) {
+                        uint16_t cu;
+                        if ((smeta & FLAG_TWO_BYTE) == 0u) {
+                            cu = sdata[(uint32_t)idx];
+                        } else {
+                            memcpy(&cu, sdata + (size_t)(uint32_t)idx * 2u, 2);
+                        }
+                        double d = (double)cu;
+                        uint64_t u; memcpy(&u, &d, 8);
+                        regs[slow_dst] = u;
+                        NEXT_AT(slow_ret_ip);
+                    } else if (idx < 0 || (uint32_t)idx >= slen) {
+                        regs[slow_dst] = CANONICAL_NAN_BITS;
+                        NEXT_AT(slow_ret_ip);
+                    }
+                }
+            } else if (bid == 103u && slow_argc >= 2u
+                && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
+                /* Math.imul inline C fast path */
+                double da = u64_to_f64(slow_args[0]), db = u64_to_f64(slow_args[1]);
+                int32_t ia = (da >= -2147483648.0 && da <= 2147483647.0) ? (int32_t)da : js_to_i32(da);
+                int32_t ib = (db >= -2147483648.0 && db <= 2147483647.0) ? (int32_t)db : js_to_i32(db);
+                double d = (double)(int32_t)((uint32_t)ia * (uint32_t)ib);
+                uint64_t u; memcpy(&u, &d, 8);
+                regs[slow_dst] = u;
+                NEXT_AT(slow_ret_ip);
+            } else if (bid == 91u && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+                /* Math.floor inline C fast path */
+                regs[slow_dst] = f64_to_u64(floor(u64_to_f64(slow_args[0])));
+                NEXT_AT(slow_ret_ip);
+            } else if ((bid == 95u || bid == 96u) && slow_argc == 2u
+                && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
+                /* Math.min / Math.max 2-arg inline C fast path */
+                double da = u64_to_f64(slow_args[0]), db = u64_to_f64(slow_args[1]);
+                uint64_t out;
+                if (da != da || db != db) {
+                    out = CANONICAL_NAN_BITS;
+                } else if (da == 0.0 && db == 0.0) {
+                    out = (bid == 95u) ? (slow_args[0] | slow_args[1]) : (slow_args[0] & slow_args[1]);
+                } else {
+                    out = (bid == 95u) ? (da < db ? slow_args[0] : slow_args[1])
+                                       : (da > db ? slow_args[0] : slow_args[1]);
+                }
+                regs[slow_dst] = out;
+                NEXT_AT(slow_ret_ip);
+            }
+        }
+    }
     PREP_SLOW(); vm->fuel_budget_left = budget;
     uint64_t res = ibex_slow_call_native(vm, slow_callee, slow_this, slow_args, slow_argc);
     budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();

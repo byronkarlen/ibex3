@@ -202,6 +202,8 @@ pub fn alloc_collection(vm: &mut Vm, kind: CellKind, proto: HeapPtr32) -> Result
         (*c).entries = entries_live;
         (*c).props = HeapPtr32::NULL;
         (*c).clear_epoch = 0;
+        (*c).hash_table = HeapPtr32::NULL;
+        (*c).pad = 0;
     }
     Ok(ptr)
 }
@@ -268,6 +270,9 @@ pub fn collection_size(vm: &Vm, col_ptr: HeapPtr32) -> u32 {
 }
 
 pub fn map_get(vm: &Vm, col_ptr: HeapPtr32, key: Value) -> Option<Value> {
+    if let Some(hit) = crate::collection_hash::try_hashed_map_get(vm, col_ptr, key) {
+        return hit;
+    }
     let entries = unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
     if entries.is_null() {
         return None;
@@ -302,21 +307,28 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
     let col_live = scope.get_ptr(h_col);
     let entries = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
     if !entries.is_null() {
-        let len = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len as usize };
-        let mut found_idx: Option<usize> = None;
-        let mut i = 0;
-        while i + 2 <= len {
-            let sv_k = unsafe {
-                *((scope.vm_ref().heap.ptr_to_raw(entries).add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(i))
-            };
-            if sv_k != SmallValue::EMPTY
-                && same_value_zero(scope.vm_ref(), scope.vm_ref().unpack_small_value(sv_k), key)
-            {
-                found_idx = Some(i);
-                break;
+        let found_idx: Option<usize> = match crate::collection_hash::hash_probe(scope.vm_ref(), col_live, key) {
+            Some(Ok(idx)) => Some(idx),
+            Some(Err(_)) => None,
+            None => {
+                let len = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len as usize };
+                let mut hit: Option<usize> = None;
+                let mut i = 0;
+                while i + 2 <= len {
+                    let sv_k = unsafe {
+                        *((scope.vm_ref().heap.ptr_to_raw(entries).add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(i))
+                    };
+                    if sv_k != SmallValue::EMPTY
+                        && same_value_zero(scope.vm_ref(), scope.vm_ref().unpack_small_value(sv_k), key)
+                    {
+                        hit = Some(i);
+                        break;
+                    }
+                    i += 2;
+                }
+                hit
             }
-            i += 2;
-        }
+        };
         if let Some(hit) = found_idx {
             let v = scope.get(h_val);
             let val_sv = scope.vm().pack_small_value(v)?;
@@ -357,7 +369,7 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
     let col_live = scope.get_ptr(h_col);
     let vm = scope.vm();
     let e_ptr = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
-    unsafe {
+    let new_entry_idx = unsafe {
         let raw = vm.heap.ptr_to_raw(e_ptr);
         let ea = raw as *mut SmallValueArrayCell;
         let idx = (*ea).len as usize;
@@ -367,17 +379,25 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
         (*ea).len = (idx + 2) as u32;
         let c = vm.heap.ptr_to_raw(col_live) as *mut CollectionCell;
         (*c).header.extra += 1;
-    }
+        idx
+    };
     vm.heap.write_barrier_sv(e_ptr, key_sv);
     vm.heap.write_barrier_sv(e_ptr, val_sv);
     if is_weak {
         vm.heap.write_barrier_sv(col_live, key_sv);
         vm.heap.write_barrier_sv(col_live, val_sv);
+    } else {
+        let kv_live = scope.get(h_key);
+        let col_now = scope.get_ptr(h_col);
+        crate::collection_hash::hash_insert_after_append(scope.vm(), col_now, kv_live, new_entry_idx, 2)?;
     }
     Ok(())
 }
 
 pub fn map_delete(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> bool {
+    if let Some(deleted) = crate::collection_hash::try_hashed_delete(vm, col_ptr, key, 2) {
+        return deleted;
+    }
     let entries = unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
     if entries.is_null() {
         return false;
@@ -410,6 +430,9 @@ pub fn map_delete(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> bool {
 }
 
 pub fn set_has(vm: &Vm, col_ptr: HeapPtr32, key: Value) -> bool {
+    if let Some(probe) = crate::collection_hash::hash_probe(vm, col_ptr, key) {
+        return probe.is_ok();
+    }
     let entries = unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
     if entries.is_null() {
         return false;
@@ -449,7 +472,7 @@ pub fn set_add(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, is_weak: bool) -> Re
     let col_live = scope.get_ptr(h_col);
     let vm = scope.vm();
     let e_ptr = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
-    unsafe {
+    let new_entry_idx = unsafe {
         let raw = vm.heap.ptr_to_raw(e_ptr);
         let ea = raw as *mut SmallValueArrayCell;
         let idx = (*ea).len as usize;
@@ -458,15 +481,23 @@ pub fn set_add(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, is_weak: bool) -> Re
         (*ea).len = (idx + 1) as u32;
         let c = vm.heap.ptr_to_raw(col_live) as *mut CollectionCell;
         (*c).header.extra += 1;
-    }
+        idx
+    };
     vm.heap.write_barrier_sv(e_ptr, key_sv);
     if is_weak {
         vm.heap.write_barrier_sv(col_live, key_sv);
+    } else {
+        let kv_live = scope.get(h_key);
+        let col_now = scope.get_ptr(h_col);
+        crate::collection_hash::hash_insert_after_append(scope.vm(), col_now, kv_live, new_entry_idx, 1)?;
     }
     Ok(())
 }
 
 pub fn set_delete(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> bool {
+    if let Some(deleted) = crate::collection_hash::try_hashed_delete(vm, col_ptr, key, 1) {
+        return deleted;
+    }
     let entries = unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
     if entries.is_null() {
         return false;
@@ -495,8 +526,11 @@ pub fn set_delete(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> bool {
 pub fn collection_clear(vm: &mut Vm, col_ptr: HeapPtr32) {
     unsafe {
         let c = vm.heap.ptr_to_raw(col_ptr) as *mut CollectionCell;
-        (*c).header.extra = 0;
+        let kind = (*c).header.kind().unwrap();
+        let flags = (*c).header.flags();
+        (*c).header = CellHeader::new(kind, flags, 0, 0);
         (*c).clear_epoch = (*c).clear_epoch.wrapping_add(1);
+        (*c).hash_table = HeapPtr32::NULL;
         let entries = (*c).entries;
         if !entries.is_null() {
             let ea = vm.heap.ptr_to_raw(entries) as *mut SmallValueArrayCell;

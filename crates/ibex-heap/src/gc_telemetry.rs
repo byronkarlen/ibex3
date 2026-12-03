@@ -172,11 +172,13 @@ pub unsafe fn scan_cell_pointers(cage_base: *mut u8, cell: HeapPtr32, v: &mut dy
             v.visit_ptr(&mut col.proto);
             v.visit_ptr(&mut col.entries);
             v.visit_ptr(&mut col.props);
+            v.visit_ptr(&mut col.hash_table);
         }
         CellKind::WeakMap | CellKind::WeakSet => {
             let col = unsafe { &mut *(p as *mut CollectionCell) };
             v.visit_ptr(&mut col.proto);
             v.visit_ptr(&mut col.props);
+            v.visit_ptr(&mut col.hash_table);
             // Note: entries keys are weak and traced exclusively by the ephemeron pass!
             v.visit_ptr(&mut col.entries);
         }

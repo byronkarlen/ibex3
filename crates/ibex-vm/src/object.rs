@@ -601,7 +601,8 @@ pub fn get_prop_result(
             let hdr = unsafe { *(vm.heap.ptr_to_raw(receiver.as_ptr().unwrap()) as *const CellHeader) };
             return Ok(Value::from_f64(hdr.extra as f64));
         }
-        return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.string_proto, atom, None, 0);
+        let sp = vm.roots.intrinsics.string_proto;
+        return lookup_proto_chain(vm, receiver, sp, atom, pic, crate::abi::SYNTH_SHAPE_STRING);
     }
     if receiver.is_number() {
         return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.number_proto, atom, None, 0);
@@ -680,7 +681,8 @@ pub fn get_prop_result(
                     return crate::descriptor::read_own_prop_value(vm, receiver, arr_props, desc);
                 }
             }
-            lookup_proto_chain(vm, receiver, arr_proto, atom, None, 0)
+            let synth = if arr_props.is_null() && arr_proto == vm.roots.intrinsics.array_proto { crate::abi::SYNTH_SHAPE_ARRAY } else { 0 };
+            lookup_proto_chain(vm, receiver, arr_proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(raw as *const ibex_heap::TypedArrayCell) };
@@ -778,8 +780,13 @@ pub fn get_prop_result(
             if vm.roots.atoms.get_str(atom) == "size" {
                 return Ok(Value::from_f64(crate::collections::collection_size(vm, ptr) as f64));
             }
-            let proto = unsafe { (*(raw as *const ibex_heap::CollectionCell)).proto };
-            lookup_proto_chain(vm, receiver, proto, atom, None, 0)
+            let (proto, props) = unsafe { let c = &*(raw as *const ibex_heap::CollectionCell); (c.proto, c.props) };
+            let synth = match (props.is_null(), hdr.kind()) {
+                (true, Some(CellKind::Map)) if proto == vm.roots.intrinsics.map_proto => crate::abi::SYNTH_SHAPE_MAP,
+                (true, Some(CellKind::Set)) if proto == vm.roots.intrinsics.set_proto => crate::abi::SYNTH_SHAPE_SET,
+                _ => 0,
+            };
+            lookup_proto_chain(vm, receiver, proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::WeakMap | CellKind::WeakSet) => {
             let proto = unsafe { (*(raw as *const ibex_heap::CollectionCell)).proto };

@@ -14,6 +14,7 @@ use ibex_bc::{
 };
 use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayKind};
 use ibex_value::{HeapPtr32, SmallValue, Value};
+use std::sync::Arc;
 
 /// Bitmask of native runtime profiles enabled on a `Vm` instance (`LLP 0006.004`).
 ///
@@ -109,15 +110,15 @@ where
 
 /// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.
 pub struct LoadedModule {
-    pub bytes: Box<[u8]>,
+    pub bytes: Arc<[u8]>,
     pub funcs: Box<[FuncExecMeta]>,
-    pub func_metas: Vec<FunctionMeta>,
+    pub func_metas: Arc<[FunctionMeta]>,
     pub ics_storage: Vec<Box<[Pic4]>>,
-    pub consts: Box<[f64]>,
+    pub consts: Arc<[f64]>,
     pub mod_str_atoms: Vec<u32>,
     pub obj_tmpls: Box<[ObjTmplEntry]>,
     pub arr_tmpls: Box<[ArrTmplEntry]>,
-    pub arr_tmpl_doubles: Vec<Box<[f64]>>,
+    pub arr_tmpl_doubles: Vec<Arc<[f64]>>,
     pub verified: Vec<bool>,
     pub entry_func: u32,
 }
@@ -202,7 +203,7 @@ impl Vm {
         if self.heap.is_poisoned() {
             return Err(VmError::OutOfMemory);
         }
-        let bytes = ibc_bytes.into_boxed_slice();
+        let bytes: Arc<[u8]> = Arc::from(ibc_bytes.into_boxed_slice());
         let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
         if let Some(manifest) = view.cap_manifest() {
             let profile = self.runtime_profile();
@@ -241,7 +242,7 @@ impl Vm {
         for i in 0..nc {
             consts.push(view.const_f64(i as u16).unwrap_or(f64::NAN));
         }
-        let consts = consts.into_boxed_slice();
+        let consts: Arc<[f64]> = Arc::from(consts.into_boxed_slice());
         let consts_ptr = consts.as_ptr();
 
         let mut func_metas = Vec::with_capacity(nf);
@@ -267,6 +268,7 @@ impl Vm {
             ics_storage.push(ics);
         }
         let funcs = funcs.into_boxed_slice();
+        let func_metas: Arc<[FunctionMeta]> = Arc::from(func_metas.into_boxed_slice());
         let obj_tmpls = vec![ObjTmplEntry::default(); no].into_boxed_slice();
         let arr_tmpls = vec![ArrTmplEntry::default(); na].into_boxed_slice();
 
@@ -275,6 +277,7 @@ impl Vm {
         self.roots
             .obj_tmpl_slots
             .push(vec![Vec::new().into_boxed_slice(); no]);
+        let empty_doubles: Arc<[f64]> = Arc::from([]);
         self.modules.push(LoadedModule {
             bytes,
             funcs,
@@ -284,12 +287,25 @@ impl Vm {
             mod_str_atoms: vec![u32::MAX; ns],
             obj_tmpls,
             arr_tmpls,
-            arr_tmpl_doubles: vec![Vec::new().into_boxed_slice(); na],
+            arr_tmpl_doubles: vec![empty_doubles; na],
             verified: vec![false; nf],
             entry_func,
         });
         self.activate_module(mod_id);
         Ok(mod_id)
+    }
+
+    /// Eagerly verify all functions across every currently loaded module (useful before
+    /// capturing a module-warmed `RealmTemplate` so subsequent resets skip verification).
+    pub fn verify_all_modules(&mut self) -> Result<(), VmError> {
+        let num_mods = self.modules.len();
+        for mid in 0..num_mods {
+            let nf = self.modules[mid].funcs.len();
+            for fn_id in 0..nf {
+                self.ensure_verified_in(mid as u32, fn_id as u32)?;
+            }
+        }
+        Ok(())
     }
 
     /// Stage 2 lazy verification on first invocation of `fn_id` in the active module.
@@ -475,7 +491,7 @@ impl Vm {
             let elem_count = doubles.len() as u32;
             let cap = elem_count.max(4);
             let da_bytes = ((16u32 + cap * 8u32) + 7u32) & !7u32;
-            let boxed = doubles.into_boxed_slice();
+            let boxed: Arc<[f64]> = Arc::from(doubles.into_boxed_slice());
             let ptr = boxed.as_ptr();
             m.arr_tmpl_doubles[idx] = boxed;
             m.arr_tmpls[idx] = ArrTmplEntry {

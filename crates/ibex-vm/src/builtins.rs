@@ -704,41 +704,71 @@ pub fn call_builtin(
                         let _ = array_set(vm, p, i, v);
                     }
                 } else {
-                    for i in 1..len {
-                        let mut j = i;
-                        while j > 0 {
-                            let a = vm.root_at(arr_roots[j - 1]);
-                            let b = vm.root_at(arr_roots[j]);
-                            let cb = vm.root_at(saved + 1);
-                            let cmp = match vm.call_value(cb, Value::UNDEFINED, &[a, b]) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    vm.pop_roots(saved);
-                                    return Err(e);
+                    // O(N log N) stable bottom-up merge sort (insertion sort for <= 16).
+                    let cmp_roots = |vm: &mut Vm, ra: usize, rb: usize| -> Result<f64, Value> {
+                        let a = vm.root_at(ra);
+                        let b = vm.root_at(rb);
+                        let cb = vm.root_at(saved + 1);
+                        let cmp = vm.call_value(cb, Value::UNDEFINED, &[a, b])?;
+                        crate::coerce::to_number(vm, cmp)
+                    };
+                    let sort_res: Result<(), Value> = (|| {
+                        let mut order: Vec<usize> = arr_roots.clone();
+                        if len <= 16 {
+                            for i in 1..len {
+                                let key = order[i];
+                                let mut j = i;
+                                while j > 0 && cmp_roots(vm, order[j - 1], key)? > 0.0 {
+                                    order[j] = order[j - 1];
+                                    j -= 1;
                                 }
-                            };
-                            let cmp_n = match crate::coerce::to_number(vm, cmp) {
-                                Ok(n) => n,
-                                Err(e) => {
-                                    vm.pop_roots(saved);
-                                    return Err(e);
+                                order[j] = key;
+                            }
+                        } else {
+                            let mut scratch = vec![0usize; len];
+                            let mut width = 1usize;
+                            while width < len {
+                                let mut left = 0usize;
+                                while left < len {
+                                    let mid = (left + width).min(len);
+                                    let right = (left + 2 * width).min(len);
+                                    let (mut i, mut j, mut k) = (left, mid, left);
+                                    while i < mid && j < right {
+                                        if cmp_roots(vm, order[i], order[j])? <= 0.0 {
+                                            scratch[k] = order[i];
+                                            i += 1;
+                                        } else {
+                                            scratch[k] = order[j];
+                                            j += 1;
+                                        }
+                                        k += 1;
+                                    }
+                                    while i < mid {
+                                        scratch[k] = order[i];
+                                        i += 1;
+                                        k += 1;
+                                    }
+                                    while j < right {
+                                        scratch[k] = order[j];
+                                        j += 1;
+                                        k += 1;
+                                    }
+                                    order[left..right].copy_from_slice(&scratch[left..right]);
+                                    left += 2 * width;
                                 }
-                            };
-                            if cmp_n > 0.0 {
-                                let a2 = vm.root_at(arr_roots[j - 1]);
-                                let b2 = vm.root_at(arr_roots[j]);
-                                vm.set_root(arr_roots[j - 1], b2);
-                                vm.set_root(arr_roots[j], a2);
-                                j -= 1;
-                            } else {
-                                break;
+                                width *= 2;
                             }
                         }
-                    }
-                    for (i, &root_idx) in arr_roots.iter().enumerate().take(len) {
-                        let p = vm.root_at(saved).as_ptr().unwrap();
-                        let v = vm.root_at(root_idx);
-                        let _ = array_set(vm, p, i, v);
+                        for (i, root_idx) in order.into_iter().enumerate() {
+                            let p = vm.root_at(saved).as_ptr().unwrap();
+                            let v = vm.root_at(root_idx);
+                            let _ = array_set(vm, p, i, v);
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = sort_res {
+                        vm.pop_roots(saved);
+                        return Err(e);
                     }
                 }
                 let res = vm.root_at(saved);
@@ -767,43 +797,9 @@ pub fn call_builtin(
             let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
             Ok(Value::from_string(sp))
         }
-        BuiltinId::StringSlice | BuiltinId::StringSubstring => {
-            let s = vm.format_value(this_val);
-            let units: Vec<u16> = s.encode_utf16().collect();
-            let len = units.len() as i64;
-            let (mut a, b) = if id == BuiltinId::StringSlice {
-                let s0 = if arg0.is_undefined() {
-                    0
-                } else {
-                    let v = to_int32(value_to_number(vm, arg0)) as i64;
-                    if v < 0 { (len + v).max(0) } else { v.min(len) }
-                };
-                let e0 = if arg1.is_undefined() {
-                    len
-                } else {
-                    let v = to_int32(value_to_number(vm, arg1)) as i64;
-                    if v < 0 { (len + v).max(0) } else { v.min(len) }
-                };
-                (s0, e0)
-            } else {
-                let s0 = if arg0.is_undefined() {
-                    0
-                } else {
-                    (to_int32(value_to_number(vm, arg0)) as i64).clamp(0, len)
-                };
-                let e0 = if arg1.is_undefined() {
-                    len
-                } else {
-                    (to_int32(value_to_number(vm, arg1)) as i64).clamp(0, len)
-                };
-                if s0 > e0 { (e0, s0) } else { (s0, e0) }
-            };
-            if a > b {
-                a = b;
-            }
-            let sub = String::from_utf16_lossy(&units[a as usize..b as usize]);
-            let sp = vm.alloc_str(&sub).map_err(|_| vm.make_range_error("oom"))?;
-            Ok(Value::from_string(sp))
+        BuiltinId::StringSlice => crate::string_ops::string_slice(vm, this_val, arg0, arg1, true),
+        BuiltinId::StringSubstring => {
+            crate::string_ops::string_slice(vm, this_val, arg0, arg1, false)
         }
         BuiltinId::StringIndexOf => {
             let from = if arg1.is_undefined() {
@@ -884,47 +880,9 @@ pub fn call_builtin(
             ))
         }
         BuiltinId::StringStartsWith => {
-            let s = vm.format_value(this_val);
-            let needle = vm.format_value(arg0);
-            let pos = if arg1.is_undefined() {
-                0usize
-            } else {
-                let n = crate::coerce::to_number(vm, arg1)?;
-                if n.is_nan() || n <= 0.0 { 0 } else if n.is_infinite() { usize::MAX } else { n.trunc() as usize }
-            };
-            if s.is_ascii() && needle.is_ascii() {
-                let sb = s.as_bytes();
-                let nb = needle.as_bytes();
-                let start = pos.min(sb.len());
-                Ok(Value::from_bool(sb[start..].starts_with(nb)))
-            } else {
-                let su: Vec<u16> = s.encode_utf16().collect();
-                let nu: Vec<u16> = needle.encode_utf16().collect();
-                let start = pos.min(su.len());
-                Ok(Value::from_bool(su[start..].starts_with(&nu)))
-            }
+            crate::string_ops::string_starts_with(vm, this_val, arg0, arg1)
         }
-        BuiltinId::StringEndsWith => {
-            let s = vm.format_value(this_val);
-            let needle = vm.format_value(arg0);
-            let end_pos = if arg1.is_undefined() {
-                usize::MAX
-            } else {
-                let n = crate::coerce::to_number(vm, arg1)?;
-                if n.is_nan() || n <= 0.0 { 0 } else if n.is_infinite() { usize::MAX } else { n.trunc() as usize }
-            };
-            if s.is_ascii() && needle.is_ascii() {
-                let sb = s.as_bytes();
-                let nb = needle.as_bytes();
-                let end = end_pos.min(sb.len());
-                Ok(Value::from_bool(sb[..end].ends_with(nb)))
-            } else {
-                let su: Vec<u16> = s.encode_utf16().collect();
-                let nu: Vec<u16> = needle.encode_utf16().collect();
-                let end = end_pos.min(su.len());
-                Ok(Value::from_bool(su[..end].ends_with(&nu)))
-            }
-        }
+        BuiltinId::StringEndsWith => crate::string_ops::string_ends_with(vm, this_val, arg0, arg1),
         BuiltinId::StringSplit => {
             if this_val.is_null() || this_val.is_undefined() {
                 return Err(vm.make_type_error("String.prototype.split called on null or undefined"));
@@ -996,46 +954,11 @@ pub fn call_builtin(
             vm.pop_roots(arr_saved);
             Ok(res)
         }
-        BuiltinId::StringTrim => {
-            let s = vm.format_value(this_val);
-            let sp = vm.alloc_str(s.trim()).map_err(|_| vm.make_range_error("oom"))?;
-            Ok(Value::from_string(sp))
-        }
-        BuiltinId::StringToLower => {
-            let s = vm.format_value(this_val).to_lowercase();
-            let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
-            Ok(Value::from_string(sp))
-        }
-        BuiltinId::StringToUpper => {
-            let s = vm.format_value(this_val).to_uppercase();
-            let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
-            Ok(Value::from_string(sp))
-        }
-        BuiltinId::StringCharAt => {
-            let s = vm.format_value(this_val);
-            let idx = to_int32(value_to_number(vm, arg0));
-            let ch = if idx >= 0 {
-                s.encode_utf16()
-                    .nth(idx as usize)
-                    .map(|u| String::from_utf16_lossy(&[u]))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let sp = vm.alloc_str(&ch).map_err(|_| vm.make_range_error("oom"))?;
-            Ok(Value::from_string(sp))
-        }
-        BuiltinId::StringCharCodeAt => {
-            let s = vm.format_value(this_val);
-            let idx = to_int32(value_to_number(vm, arg0));
-            if idx < 0 {
-                return Ok(Value::NAN);
-            }
-            match s.encode_utf16().nth(idx as usize) {
-                Some(u) => Ok(Value::from_f64(u as f64)),
-                None => Ok(Value::NAN),
-            }
-        }
+        BuiltinId::StringTrim => crate::string_ops::string_trim(vm, this_val),
+        BuiltinId::StringToLower => crate::string_ops::string_to_lower(vm, this_val),
+        BuiltinId::StringToUpper => crate::string_ops::string_to_upper(vm, this_val),
+        BuiltinId::StringCharAt => crate::string_ops::string_char_at(vm, this_val, arg0),
+        BuiltinId::StringCharCodeAt => crate::string_ops::string_char_code_at(vm, this_val, arg0),
         BuiltinId::StringRepeat => {
             let s = vm.format_value(this_val);
             let count = to_int32(value_to_number(vm, arg0));

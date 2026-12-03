@@ -5,7 +5,7 @@ use crate::bigint::{BigIntVal, alloc_bigint, read_bigint};
 use crate::collections::{SYM_TO_PRIMITIVE, symbol_to_prop_key};
 use crate::object::{get_prop_result, js_strict_eq, to_int32};
 use crate::proxy::is_callable;
-use crate::string::{heap_string_to_rust, heap_strings_cmp, js_str_to_f64, string_parts};
+use crate::string::{heap_string_to_rust, heap_strings_cmp, js_str_to_f64};
 use crate::vm::Vm;
 use ibex_value::Value;
 use std::cmp::Ordering;
@@ -221,20 +221,9 @@ pub fn js_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
 
     if pa_live.is_string() || pb_live.is_string() {
         if pa_live.is_string() && pb_live.is_string() {
-            let (ra, tb_a, _, _) =
-                unsafe { string_parts(vm.heap.cage_base(), pa_live.as_ptr().unwrap()) };
-            let (rb, tb_b, _, _) =
-                unsafe { string_parts(vm.heap.cage_base(), pb_live.as_ptr().unwrap()) };
-            if !tb_a && !tb_b {
-                let mut buf = Vec::with_capacity(ra.len() + rb.len());
-                buf.extend_from_slice(ra);
-                buf.extend_from_slice(rb);
-                vm.pop_roots(saved);
-                let ptr = vm
-                    .alloc_ascii(&buf)
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
-                return Ok(Value::from_string(ptr));
-            }
+            vm.pop_roots(saved);
+            return crate::string_ops::string_concat_values(vm, pa_live, pb_live)
+                .map_err(|_| vm.make_range_error("Out of memory"));
         }
         let sa = match to_string_val(vm, pa_live) {
             Ok(s) => s,

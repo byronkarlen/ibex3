@@ -240,10 +240,13 @@ pub unsafe fn heap_strings_equal(cage_base: *const u8, a: HeapPtr32, b: HeapPtr3
     }
     let (ra, tb_a, len_a, ha) = unsafe { string_parts(cage_base, a) };
     let (rb, tb_b, len_b, hb) = unsafe { string_parts(cage_base, b) };
-    if len_a != len_b || (ha != 0 && hb != 0 && ha != hb) {
+    if len_a != len_b {
         return false;
     }
     if tb_a == tb_b {
+        if ha != 0 && hb != 0 && ha != hb {
+            return false;
+        }
         return ra == rb;
     }
     // Cross 1-byte vs 2-byte comparison
@@ -694,6 +697,21 @@ impl AtomTable {
 
     pub fn lookup(&self, s: &str) -> Option<u32> {
         self.by_name.get(s).copied()
+    }
+
+    /// Fast in-place rewind when `self` was initialized from `tmpl` (atoms are strictly append-only).
+    pub(crate) fn rewind_to(&mut self, tmpl: &AtomTable) {
+        let target = tmpl.names.len();
+        while self.names.len() > target {
+            if let Some(name) = self.names.pop() {
+                self.by_name.remove(&name);
+            }
+        }
+        self.cells.clear();
+        self.cells.extend_from_slice(&tmpl.cells);
+        self.allocated_bytes = tmpl.allocated_bytes;
+        self.charged_bytes = 0;
+        self.oom = false;
     }
 }
 

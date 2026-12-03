@@ -528,6 +528,68 @@ fn realm_template_zero_mmap_100_resets_isolation_and_cross_geometry() {
     small_vm.run_module(call_ibc).unwrap();
     assert_eq!(small_vm.get_global("answer").as_f64(), Some(42.0));
 
+    // Module-warmed RealmTemplate: preserves verified module & namespace root while isolating
+    // all mutable module-level state across resets (including cross-geometry relocation!).
+    let mod_ibc = compile_source(
+        r#"
+        let counter = 0;
+        const bag = new Map();
+        const WS = /\s+/;
+        export function bump(label) {
+            counter += 1;
+            bag.set(label, counter);
+            return counter + ":" + label.trim().split(WS).length + ":" + bag.size;
+        }
+        "#,
+        &CompileOptions {
+            return_module_namespace: true,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("compile ESM module");
+    let mut mod_tmpl_vm = Vm::new(VmConfig {
+        max_heap_bytes: 32 * 1024 * 1024,
+        lockdown: false,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    mod_tmpl_vm.lockdown_intrinsics_with_options(false);
+    let ns_val = mod_tmpl_vm.run_module(mod_ibc).unwrap();
+    mod_tmpl_vm.verify_all_modules().unwrap();
+    let mod_tmpl = mod_tmpl_vm.capture_realm_template_with_root(ns_val).unwrap();
+    assert_eq!(mod_tmpl.module_count(), 1);
+
+    let bump_atom_name = "bump";
+    for _ in 0..20 {
+        let ns = pool_vm.reset_from_template_with_root(&mod_tmpl).unwrap();
+        let a_bump = pool_vm.roots.atoms.intern(bump_atom_name);
+        let f = ibex_vm::object::get_prop_by_atom(&mut pool_vm, ns, a_bump);
+        let r_f = pool_vm.push_root(f);
+        let s1 = Value::from_string(pool_vm.alloc_str("  hello   world ").unwrap());
+        let out1 = match pool_vm.call_value(pool_vm.root_at(r_f), Value::UNDEFINED, &[s1]) {
+            Ok(v) => v,
+            Err(e) => panic!("call_value threw: {}", pool_vm.format_value(e)),
+        };
+        assert_eq!(pool_vm.format_value(out1), "1:2:1");
+        let s2 = Value::from_string(pool_vm.alloc_str("a b c").unwrap());
+        let out2 = pool_vm
+            .call_value(pool_vm.root_at(r_f), Value::UNDEFINED, &[s2])
+            .unwrap();
+        assert_eq!(pool_vm.format_value(out2), "2:3:2");
+        pool_vm.pop_roots(r_f);
+    }
+    // Cross-geometry relocation for module-warmed RealmTemplate (32 MiB -> 2 MiB)
+    let small_ns = small_vm.reset_from_template_with_root(&mod_tmpl).unwrap();
+    let a_bump = small_vm.roots.atoms.intern(bump_atom_name);
+    let f = ibex_vm::object::get_prop_by_atom(&mut small_vm, small_ns, a_bump);
+    let r_f = small_vm.push_root(f);
+    let s1 = Value::from_string(small_vm.alloc_str("x y").unwrap());
+    let out = small_vm
+        .call_value(small_vm.root_at(r_f), Value::UNDEFINED, &[s1])
+        .unwrap();
+    assert_eq!(small_vm.format_value(out), "1:2:1");
+    small_vm.pop_roots(r_f);
+
     // Refusal when paused frame exists
     let mut paused_vm = Vm::new(VmConfig {
         fuel_budget: 10,

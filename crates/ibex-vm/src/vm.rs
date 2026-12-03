@@ -20,7 +20,7 @@ use crate::regexp::RegExpCache;
 use crate::shape::ShapeTable;
 use crate::string::{
     AtomTable, alloc_ascii_owned, alloc_ascii_string, alloc_rust_string, alloc_utf16_raw_bytes,
-    alloc_utf16_string, heap_string_to_rust,
+    alloc_utf16_string,
 };
 use ibex_heap::{
     BoxedDoubleCell, CellHeader, CellKind, ClosureCell, DEFAULT_MAX_HEAP_BYTES, Heap, OutOfMemory,
@@ -262,6 +262,8 @@ pub struct VmRoots {
     pub host_root_free: Vec<u32>,
     pub live_host_roots: usize,
     pub cap_table: CapTable,
+    pub empty_str: HeapPtr32,
+    pub ascii_chars: Box<[HeapPtr32; 128]>,
 }
 
 impl RootVisitor for VmRoots {
@@ -290,8 +292,12 @@ impl RootVisitor for VmRoots {
         }
         // 3. Realm intrinsics.
         self.intrinsics.visit(v);
-        // 4. Cached atom string cells.
+        // 4. Cached atom string cells and single-char ASCII string singletons.
         for c in &mut self.atoms.cells {
+            v.visit_ptr(c);
+        }
+        v.visit_ptr(&mut self.empty_str);
+        for c in self.ascii_chars.iter_mut() {
             v.visit_ptr(c);
         }
         // 5. Lazily materialized module string cells across all loaded modules.
@@ -481,6 +487,7 @@ pub struct Vm {
     pub(crate) overdraw_exceeded: bool,
     pub(crate) restore_unlimited_after_drain: bool,
     pub(crate) null_proto_root_shape: u32,
+    pub(crate) last_template_id: u64,
 }
 
 impl Vm {
@@ -498,6 +505,8 @@ impl Vm {
 
         let mut by_val_get = Box::new([ByValEntry::default(); 64]);
         let mut by_val_put = Box::new([ByValEntry::default(); 64]);
+        let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
+        let ascii_chars_ptr = ascii_chars.as_ptr();
 
         let state = Box::new(VmState {
             vm_ptr: core::ptr::null_mut(),
@@ -546,6 +555,9 @@ impl Vm {
             num_arr_tmpls: 0,
             aot_depth: 0,
             cur_module_id: 0,
+            ascii_chars: ascii_chars_ptr,
+            map_proto: HeapPtr32::NULL,
+            set_proto: HeapPtr32::NULL,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -576,11 +588,14 @@ impl Vm {
                 host_root_free: Vec::new(),
                 live_host_roots: 0,
                 cap_table: CapTable::new(),
+                empty_str: HeapPtr32::NULL,
+                ascii_chars,
             },
             shapes: ShapeTable {
                 shapes: Vec::new(),
                 proto_epoch: 1,
                 frozen_empty_shape: 0,
+                mutation_epoch: 0,
             },
             wk,
             regexps: RegExpCache::default(),
@@ -619,6 +634,7 @@ impl Vm {
             overdraw_exceeded: false,
             restore_unlimited_after_drain: false,
             null_proto_root_shape: 0,
+            last_template_id: 0,
         })
     }
 
@@ -750,6 +766,8 @@ impl Vm {
         self.state.object_proto = self.roots.intrinsics.object_proto;
         self.state.array_proto = self.roots.intrinsics.array_proto;
         self.state.function_proto = self.roots.intrinsics.function_proto;
+        self.state.map_proto = self.roots.intrinsics.map_proto;
+        self.state.set_proto = self.roots.intrinsics.set_proto;
         self.sync_epoch_and_caches();
         self.state.typeof_strs = self.roots.intrinsics.typeof_strs;
         if let Some(ms) = self.roots.mod_strings.get(self.active_module as usize) {
@@ -1428,64 +1446,5 @@ impl Vm {
 
     pub fn make_error_with_proto(&mut self, proto: HeapPtr32, name: &str, msg: &str) -> Value {
         crate::stack_trace::make_error_with_proto(self, proto, name, msg)
-    }
-
-    /// Format any JS `Value` to a human-readable string (for exceptions, `print`, `toString`).
-    pub fn format_value(&mut self, v: Value) -> String {
-        if let Some(n) = v.as_f64() {
-            return crate::string::js_f64_to_string(n);
-        }
-        if v.is_undefined() {
-            return "undefined".into();
-        }
-        if v.is_null() {
-            return "null".into();
-        }
-        if let Some(b) = v.as_bool() {
-            return if b { "true" } else { "false" }.into();
-        }
-        if v.is_string() {
-            return unsafe { heap_string_to_rust(self.heap.cage_base(), v.as_ptr().unwrap()) };
-        }
-        if v.is_bigint() {
-            return crate::bigint::bigint_to_string(self, v.as_ptr().unwrap(), 10);
-        }
-        if let Some(sym) = v.as_symbol() {
-            return self.symbols.format_symbol(sym);
-        }
-        if let Some(cap) = v.as_host_cap() {
-            return format!("[HostCap#{}]", cap.0);
-        }
-        if v.is_object() {
-            let ptr = v.as_ptr().unwrap();
-            let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
-            if hdr.kind() == Some(CellKind::RegExp) {
-                let (src_ptr, flags) = unsafe {
-                    let c = &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell);
-                    (c.source, c.flags)
-                };
-                let s = unsafe { heap_string_to_rust(self.heap.cage_base(), src_ptr) };
-                return format!("/{}/{}", s, crate::regexp::flags_to_string(flags));
-            }
-            if hdr.kind() == Some(CellKind::Object) {
-                let name = object::get_prop_by_atom(self, v, self.wk.name);
-                let msg = object::get_prop_by_atom(self, v, self.wk.message);
-                if name.is_string() && msg.is_string() {
-                    let ns = unsafe { heap_string_to_rust(self.heap.cage_base(), name.as_ptr().unwrap()) };
-                    let ms = unsafe { heap_string_to_rust(self.heap.cage_base(), msg.as_ptr().unwrap()) };
-                    return format!("{ns}: {ms}");
-                }
-            } else if hdr.kind() == Some(CellKind::Array) {
-                let len = hdr.extra as usize;
-                let mut parts = Vec::with_capacity(len.min(32));
-                for i in 0..len {
-                    let elem = object::array_get(self, ptr, i);
-                    parts.push(if elem.is_undefined() || elem.is_null() { String::new() } else { self.format_value(elem) });
-                }
-                return parts.join(",");
-            }
-            return "[object Object]".into();
-        }
-        "undefined".into()
     }
 }

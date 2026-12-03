@@ -58,6 +58,8 @@ pub struct ShapeTable {
     pub proto_epoch: u32,
     /// Cached frozen empty shape ID (created lazily on first empty intrinsic freeze).
     pub(crate) frozen_empty_shape: u32,
+    /// Monotonic epoch bumped on any shape creation or mutation (for O(1) RealmTemplate reset check).
+    pub(crate) mutation_epoch: u64,
 }
 
 impl ShapeTable {
@@ -91,6 +93,7 @@ impl ShapeTable {
             shapes,
             proto_epoch: 1,
             frozen_empty_shape: 0,
+            mutation_epoch: 0,
         }
     }
 
@@ -106,6 +109,7 @@ impl ShapeTable {
 
     #[inline(always)]
     pub fn get_mut(&mut self, id: u32) -> &mut Shape {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         &mut self.shapes[id as usize]
     }
 
@@ -146,6 +150,7 @@ impl ShapeTable {
 
     /// Allocate a fresh empty root shape (used to segregate non-default prototypes).
     pub fn new_root_shape(&mut self) -> u32 {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let id = self.shapes.len() as u32;
         self.shapes.push(Shape {
             id,
@@ -163,6 +168,7 @@ impl ShapeTable {
 
     #[inline]
     pub fn bump_proto_epoch(&mut self) -> u32 {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         self.proto_epoch = self.proto_epoch.wrapping_add(1).max(1);
         self.proto_epoch
     }
@@ -262,6 +268,7 @@ impl ShapeTable {
             None
         };
 
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         self.shapes.push(Shape {
             id: new_id,
             parent: parent_id,
@@ -285,6 +292,7 @@ impl ShapeTable {
         let extra_flags = SHAPE_FLAG_IMMUTABLE_PROTO | SHAPE_FLAG_FROZEN;
         if base_id == 1 {
             if self.frozen_empty_shape == 0 {
+                self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
                 let id = self.shapes.len() as u32;
                 self.shapes.push(Shape {
                     id,
@@ -331,6 +339,7 @@ impl ShapeTable {
                 .transitions
                 .retain(|&(_, _, child)| child != first_child);
         }
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         self.shapes[base_id as usize].flags |= extra_flags;
         let mut c = base_id;
         while c != 0 && self.shapes[c as usize].parent != 0 {
@@ -376,6 +385,7 @@ impl ShapeTable {
             return dict_id;
         }
         let mut map = HashMap::with_capacity(keys.len());
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let mut cur = self.shapes.len() as u32;
         if keys.is_empty() {
             self.shapes.push(Shape {
@@ -493,6 +503,7 @@ impl ShapeTable {
 
     /// Create an unshared dictionary-mode shape for objects exceeding 64 properties or deleting keys.
     pub fn new_dict_shape(&mut self, flags: u16) -> u32 {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let id = self.shapes.len() as u32;
         self.shapes.push(Shape {
             id,

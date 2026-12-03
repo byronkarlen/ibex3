@@ -769,8 +769,7 @@ impl Heap {
             let mut evac = MinorEvac { heap: self, oom };
             unsafe {
                 let c = &mut *(p as *mut CollectionCell);
-                evac.visit_ptr(&mut c.proto);
-                evac.visit_ptr(&mut c.props);
+                evac.visit_ptr(&mut c.proto); evac.visit_ptr(&mut c.props); evac.visit_ptr(&mut c.hash_table);
                 if !c.entries.is_null() {
                     let ep = evac.heap.cage_base().add(c.entries.raw() as usize) as *mut CellHeader;
                     (*ep).meta |= FLAG_WEAK_ENTRIES;
@@ -1083,8 +1082,7 @@ impl Heap {
             let mut evac = MajorEvac { heap: self, oom };
             unsafe {
                 let c = &mut *(p as *mut CollectionCell);
-                evac.visit_ptr(&mut c.proto);
-                evac.visit_ptr(&mut c.props);
+                evac.visit_ptr(&mut c.proto); evac.visit_ptr(&mut c.props); evac.visit_ptr(&mut c.hash_table);
                 if !c.entries.is_null() {
                     let ep = evac.heap.cage_base().add(c.entries.offset() as usize) as *mut CellHeader;
                     (*ep).meta |= FLAG_WEAK_ENTRIES;

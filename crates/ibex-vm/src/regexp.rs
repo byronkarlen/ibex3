@@ -330,7 +330,7 @@ pub enum RegExpError {
 }
 
 /// Cache of compiled RegExp programs owned by a `Vm`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RegExpCache {
     pub programs: Vec<Arc<CompiledRegExp>>,
     pub by_key: HashMap<(String, u32), u32>,

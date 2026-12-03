@@ -1,30 +1,55 @@
 //! Immutable locked-down `RealmTemplate` capture and zero-`mmap` in-place `Vm` reset.
 //!
-//! Captures a compacted intrinsic realm once per process and resets pooled `Vm` shells in place
-//! via plain `memcpy` without unmapping or remapping `Cage`, `reg_stack`, or `frames`
-//! (compatible with any `max_heap_bytes >= tmpl.min_heap_bytes()`).
+//! Captures a compacted intrinsic (or module-warmed) realm once per process and resets pooled
+//! `Vm` shells in place via plain `memcpy` without unmapping or remapping `Cage`, `reg_stack`,
+//! or `frames` (compatible with any `max_heap_bytes >= tmpl.min_heap_bytes()`).
 //!
 //! @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — pooled RealmTemplate reset
 
-use crate::abi::{ByValEntry, DISPATCH_OK};
+use crate::abi::{ArrTmplEntry, ByValEntry, DISPATCH_OK, FuncExecMeta, ObjTmplEntry, Pic4};
 use crate::builtins::BuiltinId;
 use crate::collections::SymbolTable;
 use crate::fuel::TURN_IDLE;
+use crate::modules_rt::LoadedModule;
 use crate::regexp::RegExpCache;
 use crate::shape::ShapeTable;
 use crate::string::AtomTable;
 use crate::vm::{BoundCallback, Intrinsics, Vm, VmError, WellKnownAtoms};
+use ibex_bc::FunctionMeta;
 use ibex_heap::{
     CellKind, ClosureCell, ExternalPayload, NativeFnCell, ObjectCell, PromiseCell, RegExpCell,
     SlotVisitor, SmallValueArrayCell, UpvalCell, WeakRefCell,
 };
 use ibex_value::{HeapPtr32, SmallValue, SymbolId, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Reusable, immutable snapshot of a compacted intrinsic realm for sub-millisecond, zero-`mmap`
-/// in-place [`Vm::reset_from_template`].
+static NEXT_TEMPLATE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct ModuleTemplate {
+    bytes: Arc<[u8]>,
+    func_metas: Arc<[FunctionMeta]>,
+    consts: Arc<[f64]>,
+    mod_str_atoms: Vec<u32>,
+    /// `(shape_id, inline_cap, slot_count, alloc_bytes, ready)`
+    obj_tmpls_meta: Vec<(u32, u16, u16, u32, u32)>,
+    /// `(elem_count, cap, da_bytes, ready)`
+    arr_tmpls_meta: Vec<(u32, u32, u32, u32)>,
+    arr_tmpl_doubles: Vec<Arc<[f64]>>,
+    /// Verified bytecode start byte offset within `bytes` (`None` if not yet verified).
+    verified_code_offsets: Vec<Option<usize>>,
+    entry_func: u32,
+    mod_strings: Vec<HeapPtr32>,
+    obj_tmpl_slots: Vec<Box<[SmallValue]>>,
+}
+
+/// Reusable, immutable snapshot of a compacted intrinsic (or module-warmed) realm for
+/// sub-millisecond, zero-`mmap` in-place [`Vm::reset_from_template`].
 #[derive(Clone)]
 pub struct RealmTemplate {
+    id: u64,
     template_bytes: Vec<u8>,
     old_start: u32,
     old_bytes: Vec<u8>,
@@ -41,6 +66,12 @@ pub struct RealmTemplate {
     combinator_remaining: Vec<u32>,
     proto_root_shapes: Vec<(HeapPtr32, u32)>,
     null_proto_root_shape: u32,
+    empty_str: HeapPtr32,
+    ascii_chars: [HeapPtr32; 128],
+    regexps: RegExpCache,
+    modules: Vec<ModuleTemplate>,
+    active_module: u32,
+    root_value: Value,
     locked_down: bool,
     allow_eval: bool,
     rng_state: u64,
@@ -68,6 +99,11 @@ impl RealmTemplate {
     pub fn is_locked_down(&self) -> bool {
         self.locked_down
     }
+
+    #[inline]
+    pub fn module_count(&self) -> usize {
+        self.modules.len()
+    }
 }
 
 struct RootRelocator {
@@ -86,7 +122,12 @@ impl SlotVisitor for RootRelocator {
     }
 }
 
-fn verify_no_host_caps(vm: &Vm) -> Result<(), VmError> {
+fn verify_no_host_caps(vm: &Vm, root_value: Value) -> Result<(), VmError> {
+    if root_value.is_host_cap() {
+        return Err(VmError::Verify(
+            "cannot capture RealmTemplate containing live HostCap values".into(),
+        ));
+    }
     if vm.roots.cap_table.live_count() > 0 {
         return Err(VmError::Verify(
             "cannot capture RealmTemplate containing live HostCap handles".into(),
@@ -167,11 +208,24 @@ impl Vm {
     /// Compact the realm via a clean major GC and capture an immutable [`RealmTemplate`] for
     /// fast zero-`mmap` in-place resets across calls.
     ///
+    /// Supports both pure intrinsic realms and module-warmed realms (preserving verified
+    /// `.ibc` modules, pre-populated string/template caches, and compiled `RegExp`s while
+    /// restoring all mutable JS heap state cleanly on every reset).
+    ///
     /// Refuses capture if the VM is poisoned, has active/paused frames, pending microtasks,
-    /// live `HostRoot`s, loaded modules, or any live `HostCap`s.
+    /// live `HostRoot`s, or any live `HostCap`s.
     ///
     /// @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — Vm::capture_realm_template
     pub fn capture_realm_template(&mut self) -> Result<RealmTemplate, VmError> {
+        self.capture_realm_template_with_root(Value::UNDEFINED)
+    }
+
+    /// Capture an immutable [`RealmTemplate`] alongside one extra rooted `Value` (such as a
+    /// module's evaluated export namespace object) returned by [`Vm::reset_from_template_with_root`].
+    pub fn capture_realm_template_with_root(
+        &mut self,
+        root_value: Value,
+    ) -> Result<RealmTemplate, VmError> {
         if self.heap.is_poisoned() {
             return Err(VmError::OutOfMemory);
         }
@@ -190,12 +244,8 @@ impl Vm {
                 "cannot capture RealmTemplate with live HostRoots".into(),
             ));
         }
-        if !self.modules.is_empty() {
-            return Err(VmError::Internal(
-                "cannot capture RealmTemplate with loaded modules".into(),
-            ));
-        }
         self.sync_heap_from_state();
+        let saved_root = self.push_root(root_value);
         self.heap
             .end_host_arena(&mut self.roots)
             .map_err(|_| VmError::OutOfMemory)?;
@@ -209,8 +259,10 @@ impl Vm {
                 .collect_major(&mut self.roots)
                 .map_err(|_| VmError::OutOfMemory)?;
         }
+        let relocated_root = self.root_at(saved_root);
+        self.pop_roots(saved_root);
         self.sync_state_from_heap();
-        verify_no_host_caps(self)?;
+        verify_no_host_caps(self, relocated_root)?;
 
         let template_bytes = self.heap.template_snapshot().to_vec();
         let (old_start, old_in_b, old_slice) = self.heap.old_space_snapshot();
@@ -236,7 +288,52 @@ impl Vm {
             .saturating_add(ext_bytes)
             .saturating_add(self.roots.atoms.allocated_bytes());
 
+        let modules: Vec<ModuleTemplate> = self
+            .modules
+            .iter()
+            .enumerate()
+            .map(|(mid, m)| {
+                let base_ptr = m.bytes.as_ptr() as usize;
+                let verified_code_offsets = m
+                    .funcs
+                    .iter()
+                    .enumerate()
+                    .map(|(fi, f)| {
+                        if m.verified[fi] && !f.code.is_null() {
+                            Some((f.code as usize) - base_ptr)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let obj_tmpls_meta = m
+                    .obj_tmpls
+                    .iter()
+                    .map(|e| (e.shape_id, e.inline_cap, e.slot_count, e.alloc_bytes, e.ready))
+                    .collect();
+                let arr_tmpls_meta = m
+                    .arr_tmpls
+                    .iter()
+                    .map(|e| (e.elem_count, e.cap, e.da_bytes, e.ready))
+                    .collect();
+                ModuleTemplate {
+                    bytes: Arc::clone(&m.bytes),
+                    func_metas: Arc::clone(&m.func_metas),
+                    consts: Arc::clone(&m.consts),
+                    mod_str_atoms: m.mod_str_atoms.clone(),
+                    obj_tmpls_meta,
+                    arr_tmpls_meta,
+                    arr_tmpl_doubles: m.arr_tmpl_doubles.clone(),
+                    verified_code_offsets,
+                    entry_func: m.entry_func,
+                    mod_strings: self.roots.mod_strings[mid].clone(),
+                    obj_tmpl_slots: self.roots.obj_tmpl_slots[mid].clone(),
+                }
+            })
+            .collect();
+
         Ok(RealmTemplate {
+            id: NEXT_TEMPLATE_ID.fetch_add(1, Ordering::Relaxed),
             template_bytes,
             old_start,
             old_bytes,
@@ -253,6 +350,12 @@ impl Vm {
             combinator_remaining: self.roots.combinator_remaining.clone(),
             proto_root_shapes: self.roots.proto_root_shapes.clone(),
             null_proto_root_shape: self.null_proto_root_shape,
+            empty_str: self.roots.empty_str,
+            ascii_chars: *self.roots.ascii_chars,
+            regexps: self.regexps.clone(),
+            modules,
+            active_module: self.active_module,
+            root_value: relocated_root,
             locked_down: self.locked_down,
             allow_eval: self.allow_eval,
             rng_state: self.rng_state,
@@ -268,6 +371,15 @@ impl Vm {
     ///
     /// @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — Vm::reset_from_template
     pub fn reset_from_template(&mut self, tmpl: &RealmTemplate) -> Result<(), VmError> {
+        self.reset_from_template_with_root(tmpl).map(|_| ())
+    }
+
+    /// Reset this `Vm` shell IN PLACE from `tmpl` and return the relocated root `Value`
+    /// passed to [`Vm::capture_realm_template_with_root`] (`Value::UNDEFINED` for plain templates).
+    pub fn reset_from_template_with_root(
+        &mut self,
+        tmpl: &RealmTemplate,
+    ) -> Result<Value, VmError> {
         if self.heap.is_poisoned() || self.heap.max_heap_bytes < tmpl.min_heap_bytes() {
             return Err(VmError::OutOfMemory);
         }
@@ -298,24 +410,183 @@ impl Vm {
             .map_err(|_| VmError::OutOfMemory)?;
 
         let dst_old_start = self.heap.old_start_for(false);
+        let same_tmpl = self.last_template_id == tmpl.id;
+        let shapes_unchanged = same_tmpl
+            && self.shapes.mutation_epoch == tmpl.shapes.mutation_epoch
+            && self.shapes.proto_epoch == tmpl.shapes.proto_epoch;
+
         self.roots.intrinsics = tmpl.intrinsics;
         self.wk = tmpl.wk;
-        self.shapes = tmpl.shapes.clone();
-        self.roots.atoms = tmpl.atoms.clone();
-        self.roots.atoms.charged_bytes = 0;
-        self.roots.atoms.oom = false;
+        if !shapes_unchanged {
+            self.shapes = tmpl.shapes.clone();
+        }
+        if same_tmpl && self.roots.atoms.names.len() >= tmpl.atoms.names.len() {
+            self.roots.atoms.rewind_to(&tmpl.atoms);
+        } else {
+            self.roots.atoms = tmpl.atoms.clone();
+            self.roots.atoms.charged_bytes = 0;
+            self.roots.atoms.oom = false;
+        }
         self.roots.atoms.set_limit(self.heap.max_heap_bytes);
-        self.symbols = SymbolTable {
-            descriptions: tmpl.symbols_descriptions.clone(),
-            global_for: tmpl.symbols_global_for.clone(),
-            registered: tmpl.symbols_registered.clone(),
-        };
-        self.roots.bound_callbacks = tmpl.bound_callbacks.clone();
-        self.roots.promise_settled = tmpl.promise_settled.clone();
-        self.roots.combinator_remaining = tmpl.combinator_remaining.clone();
-        self.roots.proto_root_shapes = tmpl.proto_root_shapes.clone();
-        self.null_proto_root_shape = tmpl.null_proto_root_shape;
 
+        if !(same_tmpl
+            && self.symbols.descriptions.len() == tmpl.symbols_descriptions.len()
+            && self.symbols.global_for.len() == tmpl.symbols_global_for.len())
+        {
+            self.symbols = SymbolTable {
+                descriptions: tmpl.symbols_descriptions.clone(),
+                global_for: tmpl.symbols_global_for.clone(),
+                registered: tmpl.symbols_registered.clone(),
+            };
+        }
+        self.roots.bound_callbacks.clone_from(&tmpl.bound_callbacks);
+        self.roots.promise_settled.clone_from(&tmpl.promise_settled);
+        self.roots
+            .combinator_remaining
+            .clone_from(&tmpl.combinator_remaining);
+        self.roots
+            .proto_root_shapes
+            .clone_from(&tmpl.proto_root_shapes);
+        self.null_proto_root_shape = tmpl.null_proto_root_shape;
+        self.roots.empty_str = tmpl.empty_str;
+        *self.roots.ascii_chars = tmpl.ascii_chars;
+
+        if !(same_tmpl && self.regexps.programs.len() == tmpl.regexps.programs.len()) {
+            self.regexps = tmpl.regexps.clone();
+        }
+
+        // Restore or reuse loaded modules (preserving Arc-backed bytecode & verified code ptrs!).
+        let can_reuse_modules = same_tmpl
+            && self.modules.len() == tmpl.modules.len()
+            && self
+                .modules
+                .iter()
+                .zip(tmpl.modules.iter())
+                .all(|(cur, tm)| Arc::ptr_eq(&cur.bytes, &tm.bytes));
+
+        if can_reuse_modules {
+            let keep_ics = shapes_unchanged && dst_old_start == tmpl.old_start;
+            for (mid, tm) in tmpl.modules.iter().enumerate() {
+                let m = &mut self.modules[mid];
+                // Keep any functions verified during earlier turns on the same immutable Arc<[u8]>;
+                // reset mutable PICs whenever shapes/proto_epoch changed or heap relocated.
+                if !keep_ics {
+                    for slice in &mut m.ics_storage {
+                        slice.fill(Pic4::default());
+                    }
+                }
+                m.mod_str_atoms.copy_from_slice(&tm.mod_str_atoms);
+                self.roots.mod_strings[mid].copy_from_slice(&tm.mod_strings);
+                for (oid, slots) in tm.obj_tmpl_slots.iter().enumerate() {
+                    let (shape_id, inline_cap, slot_count, alloc_bytes, ready) =
+                        tm.obj_tmpls_meta[oid];
+                    if self.roots.obj_tmpl_slots[mid][oid].len() == slots.len() {
+                        self.roots.obj_tmpl_slots[mid][oid].copy_from_slice(slots);
+                    } else {
+                        self.roots.obj_tmpl_slots[mid][oid] = slots.clone();
+                    }
+                    let slots_ptr = self.roots.obj_tmpl_slots[mid][oid].as_ptr();
+                    m.obj_tmpls[oid] = ObjTmplEntry {
+                        slots: slots_ptr,
+                        shape_id,
+                        inline_cap,
+                        slot_count,
+                        alloc_bytes,
+                        ready,
+                    };
+                }
+            }
+        } else {
+            self.modules.clear();
+            self.roots.mod_strings.clear();
+            self.roots.obj_tmpl_slots.clear();
+            for tm in &tmpl.modules {
+                let nf = tm.func_metas.len();
+                let base_ptr = tm.bytes.as_ptr();
+                let consts_ptr = tm.consts.as_ptr();
+                let mut funcs = Vec::with_capacity(nf);
+                let mut ics_storage = Vec::with_capacity(nf);
+                let mut verified = Vec::with_capacity(nf);
+                for i in 0..nf {
+                    let meta = tm.func_metas[i];
+                    let mut ics =
+                        vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
+                    let ics_ptr = ics.as_mut_ptr();
+                    let (code, is_ver) = match tm.verified_code_offsets[i] {
+                        Some(off) => (unsafe { base_ptr.add(off) }, true),
+                        None => (core::ptr::null(), false),
+                    };
+                    funcs.push(FuncExecMeta {
+                        code,
+                        ics: ics_ptr,
+                        consts: consts_ptr,
+                        aot_fn: None,
+                        num_regs: meta.num_regs,
+                        num_params: meta.num_params,
+                        num_upvalues: meta.num_upvalues,
+                        num_ics: meta.num_ics,
+                    });
+                    ics_storage.push(ics);
+                    verified.push(is_ver);
+                }
+                let obj_slots = tm.obj_tmpl_slots.clone();
+                let obj_tmpls: Box<[ObjTmplEntry]> = tm
+                    .obj_tmpls_meta
+                    .iter()
+                    .enumerate()
+                    .map(|(oid, &(shape_id, inline_cap, slot_count, alloc_bytes, ready))| {
+                        ObjTmplEntry {
+                            slots: if ready != 0 {
+                                obj_slots[oid].as_ptr()
+                            } else {
+                                core::ptr::null()
+                            },
+                            shape_id,
+                            inline_cap,
+                            slot_count,
+                            alloc_bytes,
+                            ready,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                let arr_doubles = tm.arr_tmpl_doubles.clone();
+                let arr_tmpls: Box<[ArrTmplEntry]> = tm
+                    .arr_tmpls_meta
+                    .iter()
+                    .enumerate()
+                    .map(|(aid, &(elem_count, cap, da_bytes, ready))| ArrTmplEntry {
+                        doubles: if ready == 1 {
+                            arr_doubles[aid].as_ptr()
+                        } else {
+                            core::ptr::null()
+                        },
+                        elem_count,
+                        cap,
+                        da_bytes,
+                        ready,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                self.roots.mod_strings.push(tm.mod_strings.clone());
+                self.roots.obj_tmpl_slots.push(obj_slots);
+                self.modules.push(LoadedModule {
+                    bytes: Arc::clone(&tm.bytes),
+                    funcs: funcs.into_boxed_slice(),
+                    func_metas: Arc::clone(&tm.func_metas),
+                    ics_storage,
+                    consts: Arc::clone(&tm.consts),
+                    mod_str_atoms: tm.mod_str_atoms.clone(),
+                    obj_tmpls,
+                    arr_tmpls,
+                    arr_tmpl_doubles: arr_doubles,
+                    verified,
+                    entry_func: tm.entry_func,
+                });
+            }
+        }
+
+        let mut root_value = tmpl.root_value;
         if dst_old_start != tmpl.old_start {
             let mut reloc = RootRelocator {
                 src_start: tmpl.old_start,
@@ -326,22 +597,37 @@ impl Vm {
             for cell in &mut self.roots.atoms.cells {
                 reloc.visit_ptr(cell);
             }
+            reloc.visit_ptr(&mut self.roots.empty_str);
+            for cell in self.roots.ascii_chars.iter_mut() {
+                reloc.visit_ptr(cell);
+            }
             for (p, _) in &mut self.roots.proto_root_shapes {
                 reloc.visit_ptr(p);
             }
             for cb in &mut self.roots.bound_callbacks {
                 cb.visit_slots(&mut reloc);
             }
+            for ms in &mut self.roots.mod_strings {
+                for p in ms {
+                    reloc.visit_ptr(p);
+                }
+            }
+            for mod_slots in &mut self.roots.obj_tmpl_slots {
+                for boxed in mod_slots {
+                    for sv in boxed.iter_mut() {
+                        reloc.visit_small_value(sv);
+                    }
+                }
+            }
+            reloc.visit_value(&mut root_value);
         }
 
-        // Charge cloned AtomTable footprint to Heap::aux_bytes.
+        // Charge AtomTable footprint to Heap::aux_bytes.
         self.sync_atom_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
 
         // Clear all per-call transient state while reusing Cage, reg_stack, and frames in place!
         self.roots.active_frames = 0;
         self.roots.handles.clear();
-        self.roots.mod_strings.clear();
-        self.roots.obj_tmpl_slots.clear();
         self.roots.pending_exception = Value::UNDEFINED;
         self.roots.microtasks.clear();
         self.roots.settled_pins.clear();
@@ -350,9 +636,6 @@ impl Vm {
         self.roots.host_root_free.clear();
         self.roots.live_host_roots = 0;
         self.roots.cap_table.clear();
-        self.modules.clear();
-        self.active_module = 0;
-        self.regexps = RegExpCache::default();
         self.by_val_get.fill(ByValEntry::default());
         self.by_val_put.fill(ByValEntry::default());
         self.locked_down = tmpl.locked_down;
@@ -363,34 +646,40 @@ impl Vm {
         self.timed_out = false;
         self.clear_overdraw_state();
         self.restore_unlimited_after_drain = false;
+        self.last_template_id = tmpl.id;
 
         self.state.fp = self.state.frames_base;
         self.state.entry_fp = self.state.frames_base;
         self.state.cur_ip = core::ptr::null();
         self.state.paused_regs = core::ptr::null_mut();
         self.state.paused_ics = core::ptr::null_mut();
-        self.state.funcs = core::ptr::null_mut();
-        self.state.num_funcs = 0;
-        self.state.consts = core::ptr::null();
-        self.state.mod_strings = core::ptr::null();
-        self.state.num_mod_strings = 0;
-        self.state.obj_tmpls = core::ptr::null_mut();
-        self.state.num_obj_tmpls = 0;
-        self.state.arr_tmpls = core::ptr::null_mut();
-        self.state.num_arr_tmpls = 0;
         self.state.exception = Value::UNDEFINED;
         self.state.return_val = Value::UNDEFINED;
         self.state.status = DISPATCH_OK;
         self.state.pad0 = TURN_IDLE;
         self.state.pad1 = 0;
         self.state.aot_depth = 0;
-        self.state.cur_module_id = 0;
         self.state.fuel_spent = 0;
         self.state.fuel_slice_granted = 0;
         self.state.fuel_budget_left = 0;
         self.state.fuel_remaining_u64 = u64::MAX;
         self.state.fuel_remaining = u32::MAX;
+        if !self.modules.is_empty() {
+            self.activate_module(tmpl.active_module);
+        } else {
+            self.active_module = 0;
+            self.state.cur_module_id = 0;
+            self.state.funcs = core::ptr::null_mut();
+            self.state.num_funcs = 0;
+            self.state.consts = core::ptr::null();
+            self.state.mod_strings = core::ptr::null();
+            self.state.num_mod_strings = 0;
+            self.state.obj_tmpls = core::ptr::null_mut();
+            self.state.num_obj_tmpls = 0;
+            self.state.arr_tmpls = core::ptr::null_mut();
+            self.state.num_arr_tmpls = 0;
+        }
         self.sync_state_from_heap();
-        Ok(())
+        Ok(root_value)
     }
 }

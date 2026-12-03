@@ -87,6 +87,36 @@
                     regs[dst] = ETAG_UNDEFINED;
                     NEXT_AT(ip + OP_LEN_GET_BY_ID);
                 }
+            } else {
+                uint32_t ck = meta & 0xffu;
+                uint32_t synth = 0u;
+                if (ck == CELL_ARRAY) {
+                    uint32_t proto, props;
+                    memcpy(&proto, obj + 8, 4);
+                    memcpy(&props, obj + 16, 4);
+                    if (props == 0u && proto == vm->array_proto) synth = SYNTH_SHAPE_ARRAY;
+                } else if (ck == CELL_MAP) {
+                    uint32_t proto, props;
+                    memcpy(&proto, obj + 8, 4);
+                    memcpy(&props, obj + 16, 4);
+                    if (props == 0u && proto == vm->map_proto) synth = SYNTH_SHAPE_MAP;
+                } else if (ck == CELL_SET) {
+                    uint32_t proto, props;
+                    memcpy(&proto, obj + 8, 4);
+                    memcpy(&props, obj + 16, 4);
+                    if (props == 0u && proto == vm->set_proto) synth = SYNTH_SHAPE_SET;
+                }
+                uint64_t sv_val;
+                if (synth && inline_pic_get_proto_synth(vm, cage, synth, &ics[ip[5]], &sv_val)) {
+                    regs[dst] = sv_val;
+                    NEXT_AT(ip + OP_LEN_GET_BY_ID);
+                }
+            }
+        } else if ((ov & PTAG_MASK) == PTAG_STRING) {
+            uint64_t sv_val;
+            if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, &ics[ip[5]], &sv_val)) {
+                regs[dst] = sv_val;
+                NEXT_AT(ip + OP_LEN_GET_BY_ID);
             }
         }
     L_get_by_id_slow:
@@ -208,6 +238,44 @@
                         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     }
                 }
+            }
+        } else if (((ov & PTAG_MASK) == PTAG_STRING) & (kv < UINT64_C(0x41e0000000000000))) {
+            uint32_t idx;
+            if (__builtin_expect(kv >= UINT64_C(0x3ff0000000000000), 1)) {
+                uint32_t fexp = (uint32_t)(kv >> 52);
+                if (__builtin_expect((kv << (fexp - 1011u)) != 0u, 0)) goto L_get_by_val_slow;
+                uint64_t mant = (kv & UINT64_C(0x000fffffffffffff)) | UINT64_C(0x0010000000000000);
+                idx = (uint32_t)(mant >> (1075u - fexp));
+            } else if (__builtin_expect(kv == 0u, 1)) {
+                idx = 0u;
+            } else {
+                goto L_get_by_val_slow;
+            }
+            const uint8_t *sc = cage + (uint32_t)ov;
+            uint64_t shdr; memcpy(&shdr, sc, 8);
+            uint32_t smeta = (uint32_t)shdr;
+            uint32_t slen = (uint32_t)(shdr >> 32);
+            if (__builtin_expect(idx < slen, 1)) {
+                const uint8_t *sdata;
+                uint32_t sbytes;
+                if (__builtin_expect(str_raw_view(sc, smeta, &sdata, &sbytes), 1)) {
+                    uint16_t cu;
+                    if ((smeta & FLAG_TWO_BYTE) == 0u) {
+                        cu = sdata[idx];
+                    } else {
+                        memcpy(&cu, sdata + (size_t)idx * 2u, 2);
+                    }
+                    if (__builtin_expect(cu < 128u, 1)) {
+                        uint32_t cp = vm->ascii_chars[cu];
+                        if (__builtin_expect(cp != 0u, 1)) {
+                            regs[dst] = PTAG_STRING | (uint64_t)cp;
+                            NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                        }
+                    }
+                }
+            } else {
+                regs[dst] = ETAG_UNDEFINED;
+                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
             }
         } else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & PTAG_MASK) == PTAG_STRING)) {
             uint8_t *obj = cage + (uint32_t)ov;

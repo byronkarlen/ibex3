@@ -15,7 +15,7 @@ use crate::object::{
     js_strict_eq, prototype_of, put_prop_with_ic, typed_array_get, typed_array_set,
     value_to_array_index, write_own_slot,
 };
-use crate::string::{heap_string_to_rust, value_to_bool};
+use crate::string::value_to_bool;
 use crate::vm::{DEFAULT_FUEL_SLICE, Vm};
 use ibex_bc::LiteralConst;
 use ibex_heap::{
@@ -589,18 +589,14 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64,
     if obj.is_string()
         && let Some(idx) = value_to_array_index(vm, key)
     {
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), obj.as_ptr().unwrap()) };
-        if let Some(u) = s.encode_utf16().nth(idx) {
-            let ch = String::from_utf16_lossy(&[u]);
-            return match vm.alloc_str(&ch) {
-                Ok(p) => Value::from_string(p).raw(),
-                Err(_) => {
-                    vm.state.status = DISPATCH_OOM;
-                    Value::UNDEFINED.raw()
-                }
-            };
-        }
-        return Value::UNDEFINED.raw();
+        return match crate::string_ops::string_get_index(vm, obj.as_ptr().unwrap(), idx) {
+            Ok(Some(v)) => v.raw(),
+            Ok(None) => Value::UNDEFINED.raw(),
+            Err(_) => {
+                vm.state.status = DISPATCH_OOM;
+                Value::UNDEFINED.raw()
+            }
+        };
     }
     if obj.is_object() {
         let ptr = obj.as_ptr().unwrap();
