@@ -21,7 +21,7 @@ use std::time::Instant;
 
 pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 pub const TEMPLATE_END: u32 = 64 * 1024;
-pub const DEFAULT_NURSERY_BYTES: u32 = 2 * 1024 * 1024; // 2 MiB fast bump nursery
+pub const DEFAULT_NURSERY_BYTES: u32 = 4 * 1024 * 1024; // 4 MiB demand-paged fast bump nursery
 pub const LARGE_PAYLOAD_THRESHOLD: usize = 16 * 1024;
 const POISON_BYTE: u8 = 0xDE;
 

@@ -181,6 +181,7 @@ pub struct FuncAnalysis {
     pub needs_fm: bool,
     pub needs_ics: bool,
     pub is_pure_leaf: bool,
+    pub is_fast_leaf: bool,
     pub counted_loops: BTreeMap<usize, CountedLoop>,
     /// Exact registers live on entry to each instruction `insts[i]`.
     pub live_in: Vec<RegSet>,
@@ -366,7 +367,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         && meta.num_params <= 3
         && insts.len() <= 16;
 
-    Ok(FuncAnalysis {
+    let mut fa = FuncAnalysis {
         fn_id,
         meta,
         insts,
@@ -378,11 +379,14 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         needs_fm,
         needs_ics,
         is_pure_leaf,
+        is_fast_leaf: false,
         counted_loops,
         live_in,
         live_after,
         pc_to_idx,
-    })
+    };
+    fa.is_fast_leaf = crate::fast_leaf::is_fast_leaf_candidate(&fa);
+    Ok(fa)
 }
 
 /// Exact `(use, def)` register sets for every decoded `.ibc` instruction.

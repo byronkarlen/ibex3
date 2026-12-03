@@ -674,7 +674,7 @@ pub fn plan_selective_aot(
         let mut packed = vec![false; nf];
         let mut used = measured_cand.other_text_bytes;
         let mut chosen_order = Vec::new();
-        for id in ranked {
+        for &id in &ranked {
             let sz = measured_cand.fn_sizes.get(&(id as u32)).copied().unwrap_or(0);
             if used.saturating_add(sz) <= cap {
                 packed[id] = true;
@@ -684,6 +684,16 @@ pub fn plan_selective_aot(
                 // Strict hottest-first prefix: stop packing once the next hottest function exceeds cap.
                 break;
             }
+        }
+        // If `other_text_bytes` from the full candidate object included cold shared helpers
+        // that the hottest function does not reference, still try packing the hottest prefix
+        // whose own `.text` fits within `cap`; the exact measurement loop below enforces `cap`.
+        if chosen_order.is_empty()
+            && let Some(&hottest) = ranked.first()
+            && measured_cand.fn_sizes.get(&(hottest as u32)).copied().unwrap_or(0) <= cap
+        {
+            packed[hottest] = true;
+            chosen_order.push(hottest);
         }
 
         // Measure the exact packed `.o` and shed lowest-priority functions if codegen/helpers pushed

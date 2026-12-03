@@ -8,6 +8,8 @@
 
 pub mod analyze;
 pub mod emit;
+pub mod emit_ic;
+pub mod fast_leaf;
 pub mod loop_opt;
 pub mod select;
 
@@ -103,11 +105,13 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
     let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_set_cl_upval(VmState *vm, uint8_t *cage, uint64_t cl, uint32_t idx, uint32_t sv) {{ uint32_t off = (uint32_t)cl; memcpy(cage + off + 24u + (size_t)idx * 4u, &sv, 4); check_write_barrier(vm, cage, off, sv); }}");
     let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_clear_dead64(uint64_t *regs, uint32_t nregs, uint64_t keep) {{ for (uint32_t i = 0; i < nregs; i++) {{ if (((keep >> i) & UINT64_C(1)) == 0u) regs[i] = ETAG_UNDEFINED; }} }}");
     let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_clear_dead256(uint64_t *regs, uint32_t nregs, uint64_t m0, uint64_t m1, uint64_t m2, uint64_t m3) {{ uint64_t m[4] = {{ m0, m1, m2, m3 }}; for (uint32_t i = 0; i < nregs; i++) {{ if (((m[i >> 6] >> (i & 63u)) & UINT64_C(1)) == 0u) regs[i] = ETAG_UNDEFINED; }} }}\n");
+    emit_ic::emit_cold_ic_helpers(&mut out, prefix);
 
     // Analyze candidate functions first so complexity-capped state machines fall back cleanly
-    // to `NULL` (interpreter dispatch) and pure-leaf helpers are emitted before callers.
+    // to `NULL` (interpreter dispatch) and speculative fast-leaf helpers are emitted before callers.
     let mut compiled = Vec::with_capacity(nf as usize);
     let mut analyses = Vec::with_capacity(nf as usize);
+    let mut fast_leaves = Vec::new();
     let mut pure_leaves = Vec::new();
     for id in 0..nf {
         let want_compile = opts
@@ -118,6 +122,9 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
         if want_compile {
             let fa = analyze::analyze_function(&view, id)?;
             if analyze::is_aot_eligible(&fa) {
+                if fa.is_fast_leaf {
+                    fast_leaves.push(id);
+                }
                 if fa.is_pure_leaf {
                     pure_leaves.push(id);
                 }
@@ -132,6 +139,13 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
             analyses.push(None);
         }
     }
+    let inline_leaves: Vec<u32> = if fast_leaves.len() <= fast_leaf::MAX_INLINE_FAST_LEAVES {
+        fast_leaves
+    } else if pure_leaves.len() <= fast_leaf::MAX_INLINE_FAST_LEAVES {
+        pure_leaves
+    } else {
+        Vec::new()
+    };
 
     // Forward declarations for all compiled functions.
     for id in 0..nf {
@@ -144,16 +158,16 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
     }
     out.push('\n');
 
-    // Emit always-inline pure-leaf helpers.
-    for fa in analyses.iter().flatten() {
-        if fa.is_pure_leaf {
-            emit::emit_pure_leaf_helper(&mut out, &view, fa, prefix);
+    // Emit always-inline speculative fast-leaf helpers for selected leaf functions.
+    for &lid in &inline_leaves {
+        if let Some(fa) = analyses[lid as usize].as_ref() {
+            fast_leaf::emit_fast_leaf_helper(&mut out, &view, fa, prefix);
         }
     }
 
     // Emit each compiled function.
     for fa in analyses.iter().flatten() {
-        emit::emit_function(&mut out, &view, fa, prefix, &pure_leaves);
+        emit::emit_function(&mut out, &view, fa, prefix, &inline_leaves);
     }
 
     // Export function table, hash, ABI version, and embedded .ibc payload.
