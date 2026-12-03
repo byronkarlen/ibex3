@@ -765,12 +765,10 @@ pub fn get_prop_result(
             lookup_proto_chain(vm, receiver, nf_proto, atom, None, 0)
         }
         Some(CellKind::RegExp) => {
-            if let Some(v) = crate::regexp_js::get_regexp_prop(vm, ptr, atom) {
-                return Ok(v);
-            }
-            let proto =
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).proto };
-            lookup_proto_chain(vm, receiver, proto, atom, None, 0)
+            if let Some(v) = crate::regexp_js::get_regexp_prop(vm, ptr, atom) { return Ok(v); }
+            let (proto, props) = unsafe { let r = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell); (r.proto, r.props) };
+            let synth = if props.is_null() && proto == vm.roots.intrinsics.regexp_proto { crate::abi::SYNTH_SHAPE_REGEXP } else { 0 };
+            lookup_proto_chain(vm, receiver, proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::Promise) => {
             let proto = unsafe { (*(raw as *const ibex_heap::PromiseCell)).proto };

@@ -4,12 +4,32 @@ use ibex_bc::Opcode;
 
 use crate::{
     Result,
+    class::BUILTIN_OBJECT_REST,
     lower::{Key, Lower},
 };
 
 impl Lower<'_, '_, '_> {
     pub(super) fn object_rest(&mut self, source: u8, excluded: &[Key]) -> Result<u8> {
         let dst = self.alloc()?;
+        if excluded.len() <= 32 {
+            let mark = self.mark();
+            let mut args = Vec::with_capacity(1 + excluded.len());
+            args.push(source);
+            for ex in excluded {
+                match ex {
+                    Key::Register(reg) => args.push(*reg),
+                    Key::Id(atom) => {
+                        let tmp = self.alloc()?;
+                        let [a, b] = atom.to_le_bytes();
+                        self.emit(Opcode::LoadStr, &[tmp, a, b, 0, 0]);
+                        args.push(tmp);
+                    }
+                }
+            }
+            self.call_builtin(dst, BUILTIN_OBJECT_REST, &args)?;
+            self.release(mark);
+            return Ok(dst);
+        }
         self.emit(Opcode::NewObject, &[dst, 4]);
         let mark = self.mark();
         let reflect = self.alloc()?;

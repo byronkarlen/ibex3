@@ -264,6 +264,7 @@ pub struct VmRoots {
     pub cap_table: CapTable,
     pub empty_str: HeapPtr32,
     pub ascii_chars: Box<[HeapPtr32; 128]>,
+    pub iter_proto: HeapPtr32,
 }
 
 impl RootVisitor for VmRoots {
@@ -297,6 +298,7 @@ impl RootVisitor for VmRoots {
             v.visit_ptr(c);
         }
         v.visit_ptr(&mut self.empty_str);
+        v.visit_ptr(&mut self.iter_proto);
         for c in self.ascii_chars.iter_mut() {
             v.visit_ptr(c);
         }
@@ -487,7 +489,17 @@ pub struct Vm {
     pub(crate) overdraw_exceeded: bool,
     pub(crate) restore_unlimited_after_drain: bool,
     pub(crate) null_proto_root_shape: u32,
+    pub(crate) iter_obj_shape: u32,
+    pub(crate) iter_result_shape: u32,
+    pub(crate) match_props_shape: u32,
+    pub(crate) fast_array_iter_epoch: u32,
+    pub(crate) fast_array_iter_ok: bool,
+    pub(crate) regexp_test_epoch: u32,
+    pub(crate) regexp_test_ok: bool,
+    pub(crate) regexp_lit_cache: Box<[(u32, u32, u32, u32); 64]>,
+    pub(crate) regexp_lit_cache_gc: u64,
     pub(crate) last_template_id: u64,
+    pub(crate) regexp_scratch: Option<crate::regexp_exec::ExecScratch>,
 }
 
 impl Vm {
@@ -558,6 +570,7 @@ impl Vm {
             ascii_chars: ascii_chars_ptr,
             map_proto: HeapPtr32::NULL,
             set_proto: HeapPtr32::NULL,
+            regexp_proto: HeapPtr32::NULL,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -590,6 +603,7 @@ impl Vm {
                 cap_table: CapTable::new(),
                 empty_str: HeapPtr32::NULL,
                 ascii_chars,
+                iter_proto: HeapPtr32::NULL,
             },
             shapes: ShapeTable {
                 shapes: Vec::new(),
@@ -634,7 +648,17 @@ impl Vm {
             overdraw_exceeded: false,
             restore_unlimited_after_drain: false,
             null_proto_root_shape: 0,
+            iter_obj_shape: 0,
+            iter_result_shape: 0,
+            match_props_shape: 0,
+            fast_array_iter_epoch: 0,
+            fast_array_iter_ok: false,
+            regexp_test_epoch: 0,
+            regexp_test_ok: false,
+            regexp_lit_cache: Box::new([(0, 0, 0, 0); 64]),
+            regexp_lit_cache_gc: u64::MAX,
             last_template_id: 0,
+            regexp_scratch: Some(crate::regexp_exec::ExecScratch::default()),
         })
     }
 
@@ -768,6 +792,7 @@ impl Vm {
         self.state.function_proto = self.roots.intrinsics.function_proto;
         self.state.map_proto = self.roots.intrinsics.map_proto;
         self.state.set_proto = self.roots.intrinsics.set_proto;
+        self.state.regexp_proto = self.roots.intrinsics.regexp_proto;
         self.sync_epoch_and_caches();
         self.state.typeof_strs = self.roots.intrinsics.typeof_strs;
         if let Some(ms) = self.roots.mod_strings.get(self.active_module as usize) {
@@ -1160,6 +1185,18 @@ impl Vm {
         }
         let ptr = self.root_at(saved).as_ptr().unwrap();
         let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        let n = args.len();
+        let mut stack_args = [Value::UNDEFINED; 8];
+        let heap_args: Vec<Value>;
+        let live_args: &[Value] = if n <= 8 {
+            for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+                *slot = self.root_at(arg_base + i);
+            }
+            &stack_args[..n]
+        } else {
+            heap_args = (0..n).map(|i| self.root_at(arg_base + i)).collect();
+            &heap_args
+        };
         let res = match hdr.kind() {
             Some(CellKind::Closure) => {
                 let (fn_id, mod_id) = unsafe {
@@ -1175,9 +1212,7 @@ impl Vm {
                 };
                 let live_callee = self.root_at(saved);
                 let live_this = self.root_at(saved + 1);
-                let live_args: Vec<Value> =
-                    (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
-                match self.enter_closure_in(mod_id, fn_id, code_ptr, live_callee, live_this, &live_args)
+                match self.enter_closure_in(mod_id, fn_id, code_ptr, live_callee, live_this, live_args)
                 {
                     Ok(v) => Ok(v),
                     Err(VmError::Thrown(_)) => Err(self.roots.pending_exception),
@@ -1199,15 +1234,11 @@ impl Vm {
                 };
                 let bid = BuiltinId::from_u32(extra);
                 let live_this = self.root_at(saved + 1);
-                let live_args: Vec<Value> =
-                    (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
-                self.dispatch_native(bid, aux, name_str, live_this, &live_args, bound_cap)
+                self.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
             }
             Some(CellKind::Proxy) => {
                 let live_this = self.root_at(saved + 1);
-                let live_args: Vec<Value> =
-                    (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
-                crate::collections::proxy_apply(self, ptr, live_this, &live_args)
+                crate::collections::proxy_apply(self, ptr, live_this, live_args)
             }
             _ => Err(self.make_type_error("value is not a function")),
         };

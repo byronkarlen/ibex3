@@ -762,6 +762,31 @@ impl<'a> Oracle<'a> {
                         };
                         Some((dst, res))
                     }
+                    CallBuiltin { dst, bid: 408, .. } => Some((dst, Value::Bool(false))),
+                    CallBuiltin { dst, bid: 411, base, .. } => {
+                        let target = regs[base as usize].clone();
+                        let src = regs[base as usize + 1].clone();
+                        if let (Value::Array(da), Value::Array(sa)) = (&target, &src) {
+                            da.borrow_mut().extend(sa.borrow().iter().cloned());
+                        } else {
+                            let sym = Self::get(&self.globals, "Symbol");
+                            let key = Self::get(&sym, "iterator").text();
+                            let method = Self::get(&src, &key);
+                            let iter = self.call(method, src, &[])?;
+                            let next = Self::get(&iter, "next");
+                            loop {
+                                let res = self.call(next.clone(), iter.clone(), &[])?;
+                                if Self::get(&res, "done").truthy() {
+                                    break;
+                                }
+                                let v = Self::get(&res, "value");
+                                if let Value::Array(da) = &target {
+                                    da.borrow_mut().push(v);
+                                }
+                            }
+                        }
+                        Some((dst, Value::Undefined))
+                    }
                     CallBuiltin { .. } => panic!("oracle has no implicit runtime builtins"),
                 };
                 if let Some((dst, value)) = assign {

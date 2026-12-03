@@ -66,7 +66,10 @@ pub struct RealmTemplate {
     combinator_remaining: Vec<u32>,
     proto_root_shapes: Vec<(HeapPtr32, u32)>,
     null_proto_root_shape: u32,
+    iter_obj_shape: u32,
+    iter_result_shape: u32,
     empty_str: HeapPtr32,
+    iter_proto: HeapPtr32,
     ascii_chars: [HeapPtr32; 128],
     regexps: RegExpCache,
     modules: Vec<ModuleTemplate>,
@@ -350,7 +353,10 @@ impl Vm {
             combinator_remaining: self.roots.combinator_remaining.clone(),
             proto_root_shapes: self.roots.proto_root_shapes.clone(),
             null_proto_root_shape: self.null_proto_root_shape,
+            iter_obj_shape: self.iter_obj_shape,
+            iter_result_shape: self.iter_result_shape,
             empty_str: self.roots.empty_str,
+            iter_proto: self.roots.iter_proto,
             ascii_chars: *self.roots.ascii_chars,
             regexps: self.regexps.clone(),
             modules,
@@ -448,7 +454,16 @@ impl Vm {
             .proto_root_shapes
             .clone_from(&tmpl.proto_root_shapes);
         self.null_proto_root_shape = tmpl.null_proto_root_shape;
+        self.iter_obj_shape = tmpl.iter_obj_shape;
+        self.iter_result_shape = tmpl.iter_result_shape;
+        self.match_props_shape = 0;
+        self.fast_array_iter_epoch = 0;
+        self.fast_array_iter_ok = false;
+        self.regexp_test_epoch = 0;
+        self.regexp_test_ok = false;
+        self.regexp_lit_cache_gc = u64::MAX;
         self.roots.empty_str = tmpl.empty_str;
+        self.roots.iter_proto = tmpl.iter_proto;
         *self.roots.ascii_chars = tmpl.ascii_chars;
 
         if !(same_tmpl && self.regexps.programs.len() == tmpl.regexps.programs.len()) {
@@ -598,6 +613,7 @@ impl Vm {
                 reloc.visit_ptr(cell);
             }
             reloc.visit_ptr(&mut self.roots.empty_str);
+            reloc.visit_ptr(&mut self.roots.iter_proto);
             for cell in self.roots.ascii_chars.iter_mut() {
                 reloc.visit_ptr(cell);
             }

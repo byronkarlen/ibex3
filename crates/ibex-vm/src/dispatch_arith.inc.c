@@ -214,8 +214,8 @@
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) r = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
         else if (a == b) r = 1u;
-        else if ((((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING))
-              || (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT))) r = ibex_slow_strict_eq(vm, a, b);
+        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = inline_str_strict_eq(vm, cage, a, b);
+        else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) r = ibex_slow_strict_eq(vm, a, b);
         else r = 0u;
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_STRICT_EQ);
@@ -225,8 +225,8 @@
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) r = (uint32_t)(u64_to_f64(a) != u64_to_f64(b));
         else if (a == b) r = 0u;
-        else if ((((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING))
-              || (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT))) r = ibex_slow_strict_eq(vm, a, b) ^ 1u;
+        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = inline_str_strict_eq(vm, cage, a, b) ^ 1u;
+        else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) r = ibex_slow_strict_eq(vm, a, b) ^ 1u;
         else r = 1u;
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_STRICT_NEQ);
@@ -334,8 +334,8 @@
         uint32_t eq;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) eq = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
         else if (a == b) eq = 1u;
-        else if ((((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING))
-              || (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT))) eq = ibex_slow_strict_eq(vm, a, b);
+        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) eq = inline_str_strict_eq(vm, cage, a, b);
+        else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) eq = ibex_slow_strict_eq(vm, a, b);
         else eq = 0u;
         if (eq) {
             int16_t rel = rd_i16(ip + 3);
@@ -351,8 +351,8 @@
         uint32_t eq;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) eq = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
         else if (a == b) eq = 1u;
-        else if ((((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING))
-              || (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT))) eq = ibex_slow_strict_eq(vm, a, b);
+        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) eq = inline_str_strict_eq(vm, cage, a, b);
+        else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) eq = ibex_slow_strict_eq(vm, a, b);
         else eq = 0u;
         if (!eq) {
             int16_t rel = rd_i16(ip + 3);

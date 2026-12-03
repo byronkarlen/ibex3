@@ -5,7 +5,47 @@
 //! @ref LLP 0001#33-object-model-hidden-classes-and-inline-caches — shape transition tree
 //! @ref LLP 0001#5-capability-security-invariants-phase-1 — immutable_prototype & frozen shapes
 
+use core::hash::{BuildHasher, Hasher};
 use std::collections::HashMap;
+
+/// Fast non-cryptographic FxHash for integer/pre-hashed internal tables (`ShapeTable`, `RegExpCache`).
+#[derive(Copy, Clone, Default, Debug)]
+pub struct FxBuildHasher;
+
+pub struct FxHasher(u64);
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline(always)]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 pub const SHAPE_FLAG_IMMUTABLE_PROTO: u16 = 1 << 0;
 pub const SHAPE_FLAG_FROZEN: u16 = 1 << 1;
@@ -14,6 +54,7 @@ pub const SHAPE_FLAG_DICT: u16 = 1 << 3;
 pub const SHAPE_FLAG_HAS_ACCESSOR: u16 = 1 << 4;
 pub const SHAPE_FLAG_NON_EXTENSIBLE: u16 = 1 << 5;
 pub const SHAPE_FLAG_IS_PROTO: u16 = 1 << 6;
+pub const SHAPE_FLAG_ITERATOR: u16 = 1 << 7;
 
 pub const DICT_PROPERTY_THRESHOLD: u16 = 64;
 
@@ -46,7 +87,7 @@ pub struct Shape {
     /// Outgoing transitions: `(key, attrs) -> child_shape_id`.
     pub transitions: Vec<(u32, u8, u32)>,
     /// Lazy materialized `key -> PropDesc` map for O(1) lookup on wider shapes (stolen along linear chains).
-    pub prop_map: Option<Box<HashMap<u32, PropDesc>>>,
+    pub prop_map: Option<Box<FxHashMap<u32, PropDesc>>>,
 }
 
 /// Realm-wide immutable shape table. Shape ID 0 is reserved as invalid/empty PIC sentinel.
@@ -146,6 +187,34 @@ impl ShapeTable {
     #[inline(always)]
     pub fn is_dict(&self, id: u32) -> bool {
         (self.shapes[id as usize].flags & SHAPE_FLAG_DICT) != 0
+    }
+
+    #[inline(always)]
+    pub fn is_iterator(&self, id: u32) -> bool {
+        (self.shapes[id as usize].flags & SHAPE_FLAG_ITERATOR) != 0
+    }
+
+    #[inline(always)]
+    pub fn has_accessor(&self, id: u32) -> bool {
+        (self.shapes[id as usize].flags & SHAPE_FLAG_HAS_ACCESSOR) != 0
+    }
+
+    /// Allocate a fresh root shape with `reserved` hidden inline slots and `flags`.
+    pub fn new_root_shape_with_reserved(&mut self, reserved: u16, flags: u16) -> u32 {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        let id = self.shapes.len() as u32;
+        self.shapes.push(Shape {
+            id,
+            parent: 0,
+            key: u32::MAX,
+            slot: 0,
+            prop_count: reserved,
+            attrs: 0,
+            flags,
+            transitions: Vec::new(),
+            prop_map: None,
+        });
+        id
     }
 
     /// Allocate a fresh empty root shape (used to segregate non-default prototypes).
@@ -255,7 +324,7 @@ impl ShapeTable {
                 map.insert(key, PropDesc { slot, attrs });
                 Some(map)
             } else if parent_count >= 8 {
-                let mut map = HashMap::with_capacity((parent_count as usize) + 4);
+                let mut map = FxHashMap::with_capacity_and_hasher((parent_count as usize) + 4, FxBuildHasher);
                 for (k, d) in self.own_keys_in_order(parent_id) {
                     map.insert(k, d);
                 }
@@ -384,7 +453,7 @@ impl ShapeTable {
             }
             return dict_id;
         }
-        let mut map = HashMap::with_capacity(keys.len());
+        let mut map = FxHashMap::with_capacity_and_hasher(keys.len(), FxBuildHasher);
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let mut cur = self.shapes.len() as u32;
         if keys.is_empty() {
@@ -514,7 +583,7 @@ impl ShapeTable {
             attrs: 0,
             flags: flags | SHAPE_FLAG_DICT,
             transitions: Vec::new(),
-            prop_map: Some(Box::new(HashMap::new())),
+            prop_map: Some(Box::new(FxHashMap::with_hasher(FxBuildHasher))),
         });
         id
     }

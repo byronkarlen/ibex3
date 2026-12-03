@@ -35,6 +35,47 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.bind_pattern(&p.left, temp)?;
             }
             BindingPattern::ArrayPattern(p) => {
+                let fast_simple = !self.is_resumable()
+                    && p.rest.is_none()
+                    && !p.elements.is_empty()
+                    && p.elements.len() <= 8
+                    && p.elements.iter().all(|el| {
+                        matches!(el, None | Some(BindingPattern::BindingIdentifier(_)))
+                    });
+                let fast_end = if fast_simple {
+                    let fmark = self.mark();
+                    let packed_flag = self.alloc()?;
+                    self.emit(Opcode::LoadTrue, &[packed_flag]);
+                    let is_fast = self.alloc()?;
+                    self.call_builtin(
+                        is_fast,
+                        crate::class::BUILTIN_IS_FAST_ARRAY,
+                        &[value, packed_flag],
+                    )?;
+                    let slow_path = self.ir.label();
+                    let done_path = self.ir.label();
+                    self.ir.branch(Opcode::JFalse, &[is_fast], slow_path);
+                    let len = self.alloc()?;
+                    self.emit(Opcode::GetLength, &[len, value]);
+                    let need = self.alloc()?;
+                    self.number(need, p.elements.len() as f64)?;
+                    self.ir.branch(Opcode::JLessN, &[len, need], slow_path);
+                    let idx_reg = self.alloc()?;
+                    let item = self.alloc()?;
+                    for (i, binding) in p.elements.iter().enumerate() {
+                        if let Some(binding) = binding {
+                            self.number(idx_reg, i as f64)?;
+                            self.emit(Opcode::GetByVal, &[item, value, idx_reg]);
+                            self.bind_pattern(binding, item)?;
+                        }
+                    }
+                    self.ir.jump(done_path);
+                    self.ir.bind(slow_path);
+                    self.release(fmark);
+                    Some(done_path)
+                } else {
+                    None
+                };
                 let spill_iter = self.is_resumable() && pattern_suspends(pattern);
                 let sm = self.spill_mark();
                 let (iterator, next, done) = self.open_iterator(value)?;
@@ -128,6 +169,9 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 if spill_iter {
                     self.release_spill(sm);
+                }
+                if let Some(done_path) = fast_end {
+                    self.ir.bind(done_path);
                 }
             }
             BindingPattern::ObjectPattern(p) => {

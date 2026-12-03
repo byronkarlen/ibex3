@@ -5,8 +5,7 @@
 use crate::bigint::bigint_eq;
 use crate::builtins::BuiltinId;
 use crate::object::{
-    alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_len, array_push,
-    get_prop_result, put_own_prop_unchecked, typed_array_get,
+    alloc_array, array_get, array_len, array_push, get_prop_result, typed_array_get,
 };
 use crate::string::{heap_string_to_rust, heap_strings_equal, value_to_bool};
 use crate::vm::{BoundCallback, IterKind, Vm};
@@ -539,51 +538,9 @@ pub fn collection_clear(vm: &mut Vm, col_ptr: HeapPtr32) {
     }
 }
 
-/// Create a JS iterator object `{ next(), [Symbol.iterator]() { return this; } }`.
-pub fn make_iterator_obj(vm: &mut Vm, kind: IterKind, target: Value) -> Result<Value, OutOfMemory> {
-    let saved = vm.push_root(target);
-    let op = vm.roots.intrinsics.object_proto;
-    let obj = alloc_object_with_proto(vm, op, 4)?;
-    let o_root = vm.push_root(Value::from_object(obj));
+pub use crate::iter_ops::{make_iter_result_obj, make_iterator_obj};
 
-    let next_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "next", u32::MAX)?;
-    let t_live = vm.root_at(saved);
-    let clear_epoch = if matches!(
-        kind,
-        IterKind::MapKeys
-            | IterKind::MapValues
-            | IterKind::MapEntries
-            | IterKind::SetValues
-            | IterKind::SetEntries
-    ) && t_live.is_object()
-    {
-        unsafe { (*(vm.heap.ptr_to_raw(t_live.as_ptr().unwrap()) as *const CollectionCell)).clear_epoch }
-    } else {
-        0
-    };
-    vm.attach_bound_callback(
-        next_fn,
-        BoundCallback::IteratorNext {
-            kind,
-            target: t_live,
-            index: 0,
-            clear_epoch,
-            exhausted: false,
-        },
-    );
-    let a_next = vm.roots.atoms.intern("next");
-    put_own_prop_unchecked(vm, vm.root_at(o_root).as_ptr().unwrap(), a_next, Value::from_object(next_fn))?;
-
-    let self_fn = alloc_native_fn(vm, BuiltinId::ReturnThis as u32, "[Symbol.iterator]", 0)?;
-    let a_iter = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_ITERATOR));
-    put_own_prop_unchecked(vm, vm.root_at(o_root).as_ptr().unwrap(), a_iter, Value::from_object(self_fn))?;
-
-    let out = vm.root_at(o_root);
-    vm.pop_roots(saved);
-    Ok(out)
-}
-
-/// Step a built-in iterator (`Array`, `String`, `Map`, `Set`) and return `{ value, done }`.
+/// Legacy step for snapshot-restored `BoundCallback::IteratorNext` iterators.
 pub fn step_iterator(vm: &mut Vm, cb_id: u32) -> Result<Value, Value> {
     let (kind, target, mut idx, mut iter_epoch, exhausted) =
         match vm.roots.bound_callbacks[cb_id as usize] {
@@ -808,22 +765,6 @@ pub fn step_iterator(vm: &mut Vm, cb_id: u32) -> Result<Value, Value> {
     let out = make_iter_result_obj(vm, val, done);
     vm.pop_roots(saved);
     out
-}
-
-fn make_iter_result_obj(vm: &mut Vm, val: Value, done: bool) -> Result<Value, Value> {
-    let val_root = vm.push_root(val);
-    let op = vm.roots.intrinsics.object_proto;
-    let res_obj = alloc_object_with_proto(vm, op, 2).map_err(|_| vm.make_range_error("Out of memory"))?;
-    let r_root = vm.push_root(Value::from_object(res_obj));
-    let a_val = vm.roots.atoms.intern("value");
-    let a_done = vm.roots.atoms.intern("done");
-    put_own_prop_unchecked(vm, vm.root_at(r_root).as_ptr().unwrap(), a_val, vm.root_at(val_root))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    put_own_prop_unchecked(vm, vm.root_at(r_root).as_ptr().unwrap(), a_done, Value::from_bool(done))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let out = vm.root_at(r_root);
-    vm.pop_roots(val_root);
-    Ok(out)
 }
 
 #[inline]

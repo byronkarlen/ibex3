@@ -964,7 +964,17 @@ pub unsafe extern "C" fn ibex_slow_call_native(
 
     let live_callee = scope.get(h_callee);
     let live_this = scope.get(h_this);
-    let live_args = scope.slice_to_vec(h_args);
+    let mut stack_args = [Value::UNDEFINED; 8];
+    let heap_args: Vec<Value>;
+    let live_args: &[Value] = if n <= 8 {
+        for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+            *slot = scope.slice_get(h_args, i);
+        }
+        &stack_args[..n]
+    } else {
+        heap_args = scope.slice_to_vec(h_args);
+        &heap_args
+    };
     let res = if live_callee.is_object() {
         let ptr = live_callee.as_ptr().unwrap();
         let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
@@ -975,10 +985,10 @@ pub unsafe extern "C" fn ibex_slow_call_native(
                     (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
                 };
                 let bid = BuiltinId::from_u32(extra);
-                scope.vm().dispatch_native(bid, aux, name_str, live_this, &live_args, bound_cap)
+                scope.vm().dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
             }
-            Some(CellKind::Proxy) => crate::collections::proxy_apply(scope.vm(), ptr, live_this, &live_args),
-            Some(CellKind::Closure) => scope.vm().call_value(live_callee, live_this, &live_args),
+            Some(CellKind::Proxy) => crate::collections::proxy_apply(scope.vm(), ptr, live_this, live_args),
+            Some(CellKind::Closure) => scope.vm().call_value(live_callee, live_this, live_args),
             _ => Err(scope.vm().make_type_error("value is not a function")),
         }
     } else {
@@ -1029,8 +1039,18 @@ pub unsafe extern "C" fn ibex_slow_construct(
             (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
         };
         let bid = BuiltinId::from_u32(extra);
-        let live_args = scope.slice_to_vec(h_args);
-        let res = scope.vm().dispatch_native(bid, aux, name_str, Value::UNDEFINED, &live_args, bound_cap);
+        let mut stack_args = [Value::UNDEFINED; 8];
+        let heap_args: Vec<Value>;
+        let live_args: &[Value] = if n <= 8 {
+            for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+                *slot = scope.slice_get(h_args, i);
+            }
+            &stack_args[..n]
+        } else {
+            heap_args = scope.slice_to_vec(h_args);
+            &heap_args
+        };
+        let res = scope.vm().dispatch_native(bid, aux, name_str, Value::UNDEFINED, live_args, bound_cap);
         return match res {
             Ok(v) => v.raw(),
             Err(exc) => {
@@ -1060,8 +1080,18 @@ pub unsafe extern "C" fn ibex_slow_construct(
         let inst_v = Value::from_object(inst);
         let h_inst = scope.root(inst_v);
         let callee_live = scope.get(h_callee);
-        let live_args = scope.slice_to_vec(h_args);
-        let res = scope.vm().call_value(callee_live, inst_v, &live_args);
+        let mut stack_args = [Value::UNDEFINED; 8];
+        let heap_args: Vec<Value>;
+        let live_args: &[Value] = if n <= 8 {
+            for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+                *slot = scope.slice_get(h_args, i);
+            }
+            &stack_args[..n]
+        } else {
+            heap_args = scope.slice_to_vec(h_args);
+            &heap_args
+        };
+        let res = scope.vm().call_value(callee_live, inst_v, live_args);
         let inst_live = scope.get(h_inst);
         return match res {
             Ok(v) if v.is_object() => v.raw(),
@@ -1098,14 +1128,24 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
     } else {
         scope.root_slice(&[])
     };
-    let live_args = scope.slice_to_vec(h_args);
+    let mut stack_args = [Value::UNDEFINED; 8];
+    let heap_args: Vec<Value>;
+    let live_args: &[Value] = if n <= 8 {
+        for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+            *slot = scope.slice_get(h_args, i);
+        }
+        &stack_args[..n]
+    } else {
+        heap_args = scope.slice_to_vec(h_args);
+        &heap_args
+    };
     let bid = BuiltinId::from_u32(builtin_id);
     let res = scope.vm().dispatch_native(
         bid,
         0,
         HeapPtr32::NULL,
         Value::UNDEFINED,
-        &live_args,
+        live_args,
         0,
     );
     match res {

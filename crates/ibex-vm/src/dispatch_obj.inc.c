@@ -105,6 +105,11 @@
                     memcpy(&proto, obj + 8, 4);
                     memcpy(&props, obj + 16, 4);
                     if (props == 0u && proto == vm->set_proto) synth = SYNTH_SHAPE_SET;
+                } else if (ck == CELL_REGEXP) {
+                    uint32_t proto, props;
+                    memcpy(&proto, obj + 8, 4);
+                    memcpy(&props, obj + 24, 4);
+                    if (props == 0u && proto == vm->regexp_proto) synth = SYNTH_SHAPE_REGEXP;
                 }
                 uint64_t sv_val;
                 if (synth && inline_pic_get_proto_synth(vm, cage, synth, &ics[ip[5]], &sv_val)) {
@@ -232,6 +237,12 @@
                         uint64_t u; memcpy(&u, &dv, 8);
                         regs[dst] = u;
                         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                    } else if (tk == 6u) {
+                        uint32_t uv; memcpy(&uv, dp + (size_t)idx * 4u, 4);
+                        double dv = (double)uv;
+                        uint64_t u; memcpy(&u, &dv, 8);
+                        regs[dst] = u;
+                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     } else if (tk == 8u) {
                         double dv; memcpy(&dv, dp + (size_t)idx * 8u, 8);
                         regs[dst] = f64_to_u64(dv);
@@ -324,14 +335,32 @@
             uint32_t len = (uint32_t)(hdr >> 32);
             if (__builtin_expect(idx < len, 1)) {
                 uint32_t kind = meta & 0xffu;
-                if (kind == CELL_TYPED_ARRAY && (meta & FLAG_FROZEN) == 0u && (meta >> 16) == 0u && vv < FIRST_TAG_BITS) {
+                if (kind == CELL_TYPED_ARRAY && (meta & FLAG_FROZEN) == 0u && vv < FIRST_TAG_BITS) {
+                    uint16_t tk = (uint16_t)(meta >> 16);
                     uint8_t *dp; memcpy(&dp, obj + 24, sizeof(dp));
                     double dv = u64_to_f64(vv);
-                    int32_t iv = __builtin_expect(dv >= -2147483648.0 && dv <= 2147483647.0, 1)
-                        ? (int32_t)dv
-                        : js_to_i32(dv);
-                    dp[idx] = (uint8_t)iv;
-                    NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                    if (tk == 0u) {
+                        int32_t iv = __builtin_expect(dv >= -2147483648.0 && dv <= 2147483647.0, 1)
+                            ? (int32_t)dv
+                            : js_to_i32(dv);
+                        dp[idx] = (uint8_t)iv;
+                        NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                    } else if (tk == 6u) {
+                        uint32_t uv = __builtin_expect(dv >= 0.0 && dv <= 4294967295.0, 1)
+                            ? (uint32_t)dv
+                            : (uint32_t)js_to_i32(dv);
+                        memcpy(dp + (size_t)idx * 4u, &uv, 4);
+                        NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                    } else if (tk == 5u) {
+                        int32_t iv = __builtin_expect(dv >= -2147483648.0 && dv <= 2147483647.0, 1)
+                            ? (int32_t)dv
+                            : js_to_i32(dv);
+                        memcpy(dp + (size_t)idx * 4u, &iv, 4);
+                        NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                    } else if (tk == 8u) {
+                        memcpy(dp + (size_t)idx * 8u, &dv, 8);
+                        NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                    }
                 } else if (kind == CELL_ARRAY && (meta & FLAG_FROZEN) == 0u) {
                     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
                     uint16_t ek = (uint16_t)(meta >> 16);

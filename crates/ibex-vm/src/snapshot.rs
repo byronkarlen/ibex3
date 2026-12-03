@@ -1235,7 +1235,10 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         }
         let prop_map = if (flags & SHAPE_FLAG_DICT) != 0 {
             let mlen = r.u32()? as usize;
-            let mut map = HashMap::with_capacity(mlen.min(1024));
+            let mut map = crate::shape::FxHashMap::with_capacity_and_hasher(
+                mlen.min(1024),
+                crate::shape::FxBuildHasher,
+            );
             for _ in 0..mlen {
                 let k = r.u32()?;
                 let pslot = r.u16()?;

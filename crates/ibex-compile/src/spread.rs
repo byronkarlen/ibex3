@@ -8,41 +8,12 @@ use crate::{Result, lower::Lower};
 impl<'a> Lower<'_, '_, 'a> {
     pub(super) fn append_iterable(&mut self, dst: u8, value: u8) -> Result<()> {
         let mark = self.mark();
-        let symbol = self.alloc()?;
-        self.get_global(symbol, "Symbol")?;
-        let key = self.alloc()?;
-        self.get_id(key, symbol, "iterator")?;
-        let method = self.alloc()?;
-        self.emit(Opcode::GetByVal, &[method, value, key]);
-        let iterator = self.alloc()?;
-        self.call_registers(iterator, method, Some(value), &[])?;
-        let next = self.alloc()?;
-        self.get_id(next, iterator, "next")?;
-        let top = self.ir.label();
-        let end = self.ir.label();
-        let valid = self.ir.label();
-        let invalid = self.ir.label();
-        let result = self.alloc()?;
-        let temp = self.alloc()?;
-        let tag = self.alloc()?;
-        self.ir.bind(top);
-        self.call_registers(result, next, Some(iterator), &[])?;
-        self.emit(Opcode::LoadNull, &[temp]);
-        self.ir.branch(Opcode::JStrictEq, &[result, temp], invalid);
-        self.emit(Opcode::TypeOf, &[tag, result]);
-        self.string(temp, "object");
-        self.ir.branch(Opcode::JStrictEq, &[tag, temp], valid);
-        self.string(temp, "function");
-        self.ir.branch(Opcode::JStrictEq, &[tag, temp], valid);
-        self.ir.bind(invalid);
-        self.throw_error("TypeError", "Iterator result is not an object")?;
-        self.ir.bind(valid);
-        self.get_id(temp, result, "done")?;
-        self.ir.branch(Opcode::JTrue, &[temp], end);
-        self.get_id(temp, result, "value")?;
-        self.emit(Opcode::ArrayPush, &[dst, temp]);
-        self.ir.jump(top);
-        self.ir.bind(end);
+        let ign = self.alloc()?;
+        self.call_builtin(
+            ign,
+            crate::class::BUILTIN_ARRAY_APPEND_ITERABLE,
+            &[dst, value],
+        )?;
         self.release(mark);
         Ok(())
     }

@@ -98,6 +98,7 @@ function executeIbc(blob, widths) {
             switch(bid){
               case 14:r[a]=Object.assign(...ba);break;
               case 15:r[a]=Object.create(ba[0]??null);break;
+              case 170:r[a]=new RegExp(ba[0],ba[1]);break;
               case 256:r[a]=Reflect.ownKeys(ba[0]);break;
               case 261:r[a]=Object.setPrototypeOf(ba[0],ba[1]);break;
               case 262:r[a]=Object.defineProperty(ba[0],ba[1],ba[2]);break;
@@ -107,6 +108,10 @@ function executeIbc(blob, widths) {
               case 403:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function'))throw new TypeError("Right-hand side of 'in' is not an object");r[a]=bm.has(t);break;}
               case 404:throw new TypeError(String(ba[0]??'TypeError'));
               case 406:r[a]=new Uint8Array(Buffer.from(String(ba[0]??''),'hex'));break;
+              case 407:{const [s,...ex]=ba,dst={};if(s!=null){const o=Object(s);for(const k of Reflect.ownKeys(o)){if(ex.includes(k))continue;const d=Object.getOwnPropertyDescriptor(o,k);if(d&&d.enumerable)Object.defineProperty(dst,k,{value:o[k],writable:true,enumerable:true,configurable:true});}}r[a]=dst;break;}
+              case 408:r[a]=false;break;
+              case 410:r[a]=new RegExp(ba[0],ba[1]).test(ba[2]);break;
+              case 411:{for(const v of ba[1])ba[0].push(v);r[a]=undefined;break;}
               default:throw Error('unsupported builtin '+bid);
             }
             break;

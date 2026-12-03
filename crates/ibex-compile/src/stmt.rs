@@ -586,7 +586,36 @@ impl<'a> Lower<'_, '_, 'a> {
             self.enter_scope(scope)?;
         }
         let iterable = self.expr(&statement.right)?;
-        let (iterator, next, done) = self.open_iterator(iterable)?;
+        let (fast_arr, iterator, next, done) = if !self.is_resumable() {
+            let is_fast = self.alloc()?;
+            self.call_builtin(is_fast, crate::class::BUILTIN_IS_FAST_ARRAY, &[iterable])?;
+            let idx = self.alloc()?;
+            let one = self.alloc()?;
+            let iterator = self.alloc()?;
+            let next = self.alloc()?;
+            let done = self.alloc()?;
+            let init_slow = self.ir.label();
+            let init_done = self.ir.label();
+            self.ir.branch(Opcode::JFalse, &[is_fast], init_slow);
+            self.number(idx, 0.0)?;
+            self.number(one, 1.0)?;
+            self.emit(Opcode::LoadUndef, &[iterator]);
+            self.emit(Opcode::LoadUndef, &[next]);
+            self.emit(Opcode::LoadTrue, &[done]);
+            self.ir.jump(init_done);
+            self.ir.bind(init_slow);
+            let init_mark = self.mark();
+            let (it_r, nx_r, dn_r) = self.open_iterator(iterable)?;
+            self.mov(iterator, it_r);
+            self.mov(next, nx_r);
+            self.mov(done, dn_r);
+            self.release(init_mark);
+            self.ir.bind(init_done);
+            (Some((is_fast, idx, one)), iterator, next, done)
+        } else {
+            let (iterator, next, done) = self.open_iterator(iterable)?;
+            (None, iterator, next, done)
+        };
         let spilled_iter = if self.is_resumable() {
             Some((
                 self.spill(iterator)?,
@@ -637,40 +666,70 @@ impl<'a> Lower<'_, '_, 'a> {
         self.ir.bind(try_start);
         self.ir.bind(top);
         let step_mark = self.mark();
-        // Mark done = true while calling next() and reading .done / .value;
-        // errors there must NOT invoke IteratorClose.
-        let t_flag = self.alloc()?;
-        self.emit(Opcode::LoadTrue, &[t_flag]);
-        if let Some((_, _, done_s)) = spilled_iter {
-            self.store_spill(done_s, t_flag)?;
-        } else {
-            self.mov(done, t_flag);
-        }
-        let (cur_iter, cur_next) = if let Some((iter_s, next_s, _)) = spilled_iter {
-            let i = self.alloc()?;
-            let n = self.alloc()?;
-            self.load_spill(i, iter_s)?;
-            self.load_spill(n, next_s)?;
-            (i, n)
-        } else {
-            (iterator, next)
-        };
-        let result = self.alloc()?;
-        self.call_registers(result, cur_next, Some(cur_iter), &[])?;
-        self.require_object(result, "Iterator result is not an object")?;
-        let is_done = self.alloc()?;
-        self.get_id(is_done, result, "done")?;
-        self.ir.branch(Opcode::JTrue, &[is_done], normal);
         let value = self.alloc()?;
-        self.get_id(value, result, "value")?;
-
-        // From here on, iterator is open; abrupt exit in binding or body must close it.
-        let f_flag = self.alloc()?;
-        self.emit(Opcode::LoadFalse, &[f_flag]);
-        if let Some((_, _, done_s)) = spilled_iter {
-            self.store_spill(done_s, f_flag)?;
-        } else {
+        if let Some((is_fast, idx, one)) = fast_arr {
+            let slow_step = self.ir.label();
+            let fast_in_bounds = self.ir.label();
+            let bind_body = self.ir.label();
+            self.ir.branch(Opcode::JFalse, &[is_fast], slow_step);
+            let len = self.alloc()?;
+            self.emit(Opcode::GetLength, &[len, iterable]);
+            self.ir.branch(Opcode::JLessN, &[idx, len], fast_in_bounds);
+            self.ir.jump(end);
+            self.ir.bind(fast_in_bounds);
+            self.emit(Opcode::GetByVal, &[value, iterable, idx]);
+            self.emit(Opcode::AddN, &[idx, idx, one]);
+            self.ir.jump(bind_body);
+            self.ir.bind(slow_step);
+            let t_flag = self.alloc()?;
+            self.emit(Opcode::LoadTrue, &[t_flag]);
+            self.mov(done, t_flag);
+            let result = self.alloc()?;
+            self.call_registers(result, next, Some(iterator), &[])?;
+            self.require_object(result, "Iterator result is not an object")?;
+            let is_done = self.alloc()?;
+            self.get_id(is_done, result, "done")?;
+            self.ir.branch(Opcode::JTrue, &[is_done], normal);
+            self.get_id(value, result, "value")?;
+            let f_flag = self.alloc()?;
+            self.emit(Opcode::LoadFalse, &[f_flag]);
             self.mov(done, f_flag);
+            self.ir.bind(bind_body);
+        } else {
+            // Mark done = true while calling next() and reading .done / .value;
+            // errors there must NOT invoke IteratorClose.
+            let t_flag = self.alloc()?;
+            self.emit(Opcode::LoadTrue, &[t_flag]);
+            if let Some((_, _, done_s)) = spilled_iter {
+                self.store_spill(done_s, t_flag)?;
+            } else {
+                self.mov(done, t_flag);
+            }
+            let (cur_iter, cur_next) = if let Some((iter_s, next_s, _)) = spilled_iter {
+                let i = self.alloc()?;
+                let n = self.alloc()?;
+                self.load_spill(i, iter_s)?;
+                self.load_spill(n, next_s)?;
+                (i, n)
+            } else {
+                (iterator, next)
+            };
+            let result = self.alloc()?;
+            self.call_registers(result, cur_next, Some(cur_iter), &[])?;
+            self.require_object(result, "Iterator result is not an object")?;
+            let is_done = self.alloc()?;
+            self.get_id(is_done, result, "done")?;
+            self.ir.branch(Opcode::JTrue, &[is_done], normal);
+            self.get_id(value, result, "value")?;
+
+            // From here on, iterator is open; abrupt exit in binding or body must close it.
+            let f_flag = self.alloc()?;
+            self.emit(Opcode::LoadFalse, &[f_flag]);
+            if let Some((_, _, done_s)) = spilled_iter {
+                self.store_spill(done_s, f_flag)?;
+            } else {
+                self.mov(done, f_flag);
+            }
         }
         match &statement.left {
             ForStatementLeft::VariableDeclaration(d) => {

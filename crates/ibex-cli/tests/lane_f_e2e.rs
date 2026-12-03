@@ -123,12 +123,13 @@ fn issue_2_native_callback_reclamation_in_js() {
     vm.run_module(ibc).unwrap();
     vm.drain_microtasks().unwrap();
 
-    // Before major GC there are many callbacks; snapshot triggers major GC and reclaims unreachable ones.
+    // Built-in iterators are heap-resident (zero BoundCallback entries); snapshot triggers
+    // major GC and reclaims all discarded bound functions and revocable proxies down to `liveBound`.
     let snap = save_snapshot(&mut vm).unwrap();
     assert_eq!(
         vm.roots.bound_callbacks.len(),
-        2,
-        "only liveIter.next and liveBound should survive major GC"
+        1,
+        "only liveBound should survive in bound_callbacks after major GC"
     );
 
     let mut vm2 = Vm::from_snapshot(&snap, DEFAULT_MAX_HEAP_BYTES).unwrap();

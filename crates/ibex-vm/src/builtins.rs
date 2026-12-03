@@ -682,17 +682,20 @@ pub fn call_builtin(
             if this_val.is_object() {
                 let ptr = this_val.as_ptr().unwrap();
                 let len = array_len(vm, ptr);
+                if len <= 1 {
+                    return Ok(this_val);
+                }
                 let saved = vm.push_root(this_val);
                 vm.push_root(arg0);
-                let mut arr_roots = Vec::with_capacity(len);
+                let root_base = vm.roots.handles.len();
                 for i in 0..len {
                     let v = array_get(vm, ptr, i);
-                    arr_roots.push(vm.push_root(v));
+                    vm.push_root(v);
                 }
                 if arg0.is_undefined() {
-                    let mut keyed: Vec<(String, usize)> = arr_roots
-                        .iter()
-                        .map(|&r| {
+                    let mut keyed: Vec<(String, usize)> = (0..len)
+                        .map(|i| {
+                            let r = root_base + i;
                             let v = vm.root_at(r);
                             (vm.format_value(v), r)
                         })
@@ -704,7 +707,7 @@ pub fn call_builtin(
                         let _ = array_set(vm, p, i, v);
                     }
                 } else {
-                    // O(N log N) stable bottom-up merge sort (insertion sort for <= 16).
+                    // O(N log N) stable bottom-up merge sort (zero-alloc insertion sort for <= 16).
                     let cmp_roots = |vm: &mut Vm, ra: usize, rb: usize| -> Result<f64, Value> {
                         let a = vm.root_at(ra);
                         let b = vm.root_at(rb);
@@ -713,8 +716,11 @@ pub fn call_builtin(
                         crate::coerce::to_number(vm, cmp)
                     };
                     let sort_res: Result<(), Value> = (|| {
-                        let mut order: Vec<usize> = arr_roots.clone();
                         if len <= 16 {
+                            let mut order = [0usize; 16];
+                            for (i, slot) in order.iter_mut().enumerate().take(len) {
+                                *slot = root_base + i;
+                            }
                             for i in 1..len {
                                 let key = order[i];
                                 let mut j = i;
@@ -724,40 +730,46 @@ pub fn call_builtin(
                                 }
                                 order[j] = key;
                             }
-                        } else {
-                            let mut scratch = vec![0usize; len];
-                            let mut width = 1usize;
-                            while width < len {
-                                let mut left = 0usize;
-                                while left < len {
-                                    let mid = (left + width).min(len);
-                                    let right = (left + 2 * width).min(len);
-                                    let (mut i, mut j, mut k) = (left, mid, left);
-                                    while i < mid && j < right {
-                                        if cmp_roots(vm, order[i], order[j])? <= 0.0 {
-                                            scratch[k] = order[i];
-                                            i += 1;
-                                        } else {
-                                            scratch[k] = order[j];
-                                            j += 1;
-                                        }
-                                        k += 1;
-                                    }
-                                    while i < mid {
+                            for (i, &root_idx) in order.iter().enumerate().take(len) {
+                                let p = vm.root_at(saved).as_ptr().unwrap();
+                                let v = vm.root_at(root_idx);
+                                let _ = array_set(vm, p, i, v);
+                            }
+                            return Ok(());
+                        }
+                        let mut order: Vec<usize> = (root_base..root_base + len).collect();
+                        let mut scratch = vec![0usize; len];
+                        let mut width = 1usize;
+                        while width < len {
+                            let mut left = 0usize;
+                            while left < len {
+                                let mid = (left + width).min(len);
+                                let right = (left + 2 * width).min(len);
+                                let (mut i, mut j, mut k) = (left, mid, left);
+                                while i < mid && j < right {
+                                    if cmp_roots(vm, order[i], order[j])? <= 0.0 {
                                         scratch[k] = order[i];
                                         i += 1;
-                                        k += 1;
-                                    }
-                                    while j < right {
+                                    } else {
                                         scratch[k] = order[j];
                                         j += 1;
-                                        k += 1;
                                     }
-                                    order[left..right].copy_from_slice(&scratch[left..right]);
-                                    left += 2 * width;
+                                    k += 1;
                                 }
-                                width *= 2;
+                                while i < mid {
+                                    scratch[k] = order[i];
+                                    i += 1;
+                                    k += 1;
+                                }
+                                while j < right {
+                                    scratch[k] = order[j];
+                                    j += 1;
+                                    k += 1;
+                                }
+                                order[left..right].copy_from_slice(&scratch[left..right]);
+                                left += 2 * width;
                             }
+                            width *= 2;
                         }
                         for (i, root_idx) in order.into_iter().enumerate() {
                             let p = vm.root_at(saved).as_ptr().unwrap();
@@ -1209,18 +1221,26 @@ pub fn call_builtin(
             vm.call_value(this_val, arg0, rest)
         }
         BuiltinId::FunctionApply => {
-            let mut call_args = Vec::new();
             if arg1.is_object() {
                 let ptr = arg1.as_ptr().unwrap();
                 let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
                 if hdr.kind() == Some(CellKind::Array) {
                     let len = array_len(vm, ptr);
+                    if len <= 8 {
+                        let mut buf = [Value::UNDEFINED; 8];
+                        for (i, slot) in buf.iter_mut().enumerate().take(len) {
+                            *slot = array_get(vm, ptr, i);
+                        }
+                        return vm.call_value(this_val, arg0, &buf[..len]);
+                    }
+                    let mut call_args = Vec::with_capacity(len);
                     for i in 0..len {
                         call_args.push(array_get(vm, ptr, i));
                     }
+                    return vm.call_value(this_val, arg0, &call_args);
                 }
             }
-            vm.call_value(this_val, arg0, &call_args)
+            vm.call_value(this_val, arg0, &[])
         }
 
         // ArrayBuffer & TypedArrays
@@ -1368,6 +1388,11 @@ pub fn call_builtin(
         BuiltinId::InternalBytesFromHex => {
             crate::modules_rt::builtin_internal_bytes_from_hex(vm, args)
         }
+        BuiltinId::ObjectRest => crate::iter_ops::builtin_object_rest(vm, args),
+        BuiltinId::IsFastArray => Ok(crate::iter_ops::builtin_is_fast_array(vm, args)),
+        BuiltinId::IteratorNext => crate::iter_ops::step_iterator_obj(vm, this_val),
+        BuiltinId::RegExpLitTest => crate::iter_ops::builtin_regexp_lit_test(vm, args),
+        BuiltinId::ArrayAppendIterable => crate::iter_ops::builtin_array_append_iterable(vm, args),
         other => crate::builtins_extra::call_builtin_extra(vm, other, this_val, args),
     }
 }

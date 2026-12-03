@@ -77,6 +77,7 @@ enum BtEntry {
     },
 }
 
+#[derive(Default)]
 pub(crate) struct ExecScratch {
     pub(crate) caps: Vec<usize>,
     pub(crate) prog: Vec<usize>,
@@ -94,6 +95,17 @@ impl ExecScratch {
             bt_caps: Vec::with_capacity(num_cap_slots * 8),
             bt_prog: Vec::with_capacity(num_prog_slots * 8),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn prepare(&mut self, num_cap_slots: usize, num_prog_slots: usize) {
+        self.caps.clear();
+        self.caps.resize(num_cap_slots, UNSET);
+        self.prog.clear();
+        self.prog.resize(num_prog_slots, UNSET);
+        self.bt.clear();
+        self.bt_caps.clear();
+        self.bt_prog.clear();
     }
 
     #[inline(always)]
@@ -152,6 +164,146 @@ impl CompiledRegExp {
         self.exec_at_budgeted(input, start_index, MAX_BACKTRACK_STEPS).0
     }
 
+    /// Fast path for trivial 1-atom non-Unicode regexes (`/\w/`, `/\s/`, `/\d/`, `/[^...]/`).
+    /// Returns `Some(Ok(Some((start, end))))` on match, `Some(Ok(None))` on miss, or `None` if
+    /// the pattern is not a trivial single-atom regex.
+    #[inline]
+    fn try_fast_single_atom(
+        &self,
+        input: RegExpInput<'_>,
+        start_index: usize,
+    ) -> Option<Option<(usize, usize)>> {
+        if self.ops.len() != 4 || self.num_captures != 1 {
+            return None;
+        }
+        if (self.flags & FLAG_U) != 0
+            && (!matches!(input, RegExpInput::Latin1(_)) || (self.flags & FLAG_I) != 0)
+        {
+            return None;
+        }
+        if !matches!(
+            (&self.ops[0], &self.ops[2], &self.ops[3]),
+            (Op::Save(0), Op::Save(1), Op::Match)
+        ) {
+            return None;
+        }
+        let len = input.len();
+        if start_index >= len {
+            return Some(None);
+        }
+        let sticky = (self.flags & FLAG_Y) != 0;
+        let icase = (self.flags & FLAG_I) != 0;
+        let end_scan = if sticky { start_index + 1 } else { len };
+        match &self.ops[1] {
+            Op::Word(neg) => {
+                let neg = *neg;
+                match input {
+                    RegExpInput::Latin1(b) => {
+                        for (i, &ch) in b[start_index..end_scan].iter().enumerate() {
+                            if is_word(ch as u16) != neg {
+                                let p = start_index + i;
+                                return Some(Some((p, p + 1)));
+                            }
+                        }
+                    }
+                    RegExpInput::Utf16(b) => {
+                        for p in start_index..end_scan {
+                            if is_word(read_u16_le(b, p)) != neg {
+                                return Some(Some((p, p + 1)));
+                            }
+                        }
+                    }
+                }
+                Some(None)
+            }
+            Op::Space(neg) => {
+                let neg = *neg;
+                match input {
+                    RegExpInput::Latin1(b) => {
+                        for (i, &ch) in b[start_index..end_scan].iter().enumerate() {
+                            if is_space(ch as u16) != neg {
+                                let p = start_index + i;
+                                return Some(Some((p, p + 1)));
+                            }
+                        }
+                    }
+                    RegExpInput::Utf16(b) => {
+                        for p in start_index..end_scan {
+                            if is_space(read_u16_le(b, p)) != neg {
+                                return Some(Some((p, p + 1)));
+                            }
+                        }
+                    }
+                }
+                Some(None)
+            }
+            Op::Digit(neg) => {
+                let neg = *neg;
+                match input {
+                    RegExpInput::Latin1(b) => {
+                        for (i, &ch) in b[start_index..end_scan].iter().enumerate() {
+                            if is_digit(ch as u16) != neg {
+                                let p = start_index + i;
+                                return Some(Some((p, p + 1)));
+                            }
+                        }
+                    }
+                    RegExpInput::Utf16(b) => {
+                        for p in start_index..end_scan {
+                            if is_digit(read_u16_le(b, p)) != neg {
+                                return Some(Some((p, p + 1)));
+                            }
+                        }
+                    }
+                }
+                Some(None)
+            }
+            Op::Class(cid) => {
+                let cls = &self.classes[*cid as usize];
+                match input {
+                    RegExpInput::Latin1(b) => {
+                        for (i, &ch) in b[start_index..end_scan].iter().enumerate() {
+                            if cls.matches(ch as u16, icase) {
+                                let p = start_index + i;
+                                return Some(Some((p, p + 1)));
+                            }
+                        }
+                    }
+                    RegExpInput::Utf16(b) => {
+                        for p in start_index..end_scan {
+                            if cls.matches(read_u16_le(b, p), icase) {
+                                return Some(Some((p, p + 1)));
+                            }
+                        }
+                    }
+                }
+                Some(None)
+            }
+            Op::Lit(lit) => {
+                let lit = *lit;
+                match input {
+                    RegExpInput::Latin1(b) => {
+                        for (i, &ch) in b[start_index..end_scan].iter().enumerate() {
+                            if units_eq(ch as u16, lit, icase) {
+                                let p = start_index + i;
+                                return Some(Some((p, p + 1)));
+                            }
+                        }
+                    }
+                    RegExpInput::Utf16(b) => {
+                        for p in start_index..end_scan {
+                            if units_eq(read_u16_le(b, p), lit, icase) {
+                                return Some(Some((p, p + 1)));
+                            }
+                        }
+                    }
+                }
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
     /// Execute this RegExp with an explicit deterministic `step_budget`, returning both the
     /// match result and the exact number of steps consumed (even on early stop or error).
     pub fn exec_at_budgeted(
@@ -161,8 +313,38 @@ impl CompiledRegExp {
         step_budget: usize,
     ) -> (Result<Option<RegExpMatch>, RegExpError>, usize) {
         let mut scratch = ExecScratch::new(self.num_captures * 2, self.num_progress_slots);
+        self.exec_at_budgeted_with_scratch(input, start_index, step_budget, &mut scratch)
+    }
+
+    pub(crate) fn exec_at_budgeted_with_scratch(
+        &self,
+        input: RegExpInput<'_>,
+        start_index: usize,
+        step_budget: usize,
+        scratch: &mut ExecScratch,
+    ) -> (Result<Option<RegExpMatch>, RegExpError>, usize) {
+        if let Some(fast) = self.try_fast_single_atom(input, start_index) {
+            return (
+                Ok(fast.map(|(start, end)| RegExpMatch {
+                    start,
+                    end,
+                    captures: vec![Some((start, end))],
+                })),
+                1,
+            );
+        }
+        if self.has_first_ascii_mask && ((self.flags & FLAG_Y) != 0 || self.anchored_start) {
+            if (self.anchored_start && start_index > 0) || start_index >= input.len() {
+                return (Ok(None), 1);
+            }
+            let u = input.unit(start_index);
+            if u < 128 && !self.first_ascii_allows(u as u8) {
+                return (Ok(None), 1);
+            }
+        }
+        scratch.prepare(self.num_captures * 2, self.num_progress_slots);
         let mut steps_left = step_budget;
-        let res = match self.exec_next_into(input, start_index, &mut scratch, &mut steps_left) {
+        let res = match self.exec_next_into(input, start_index, scratch, &mut steps_left) {
             Ok(true) => {
                 let start = scratch.caps[0];
                 let end = scratch.caps[1];
@@ -188,6 +370,36 @@ impl CompiledRegExp {
         (res, step_budget.saturating_sub(steps_left))
     }
 
+    /// Zero-allocation test returning `Some(match_end)` on match (for `RegExp.prototype.test`).
+    pub(crate) fn test_at_budgeted_with_scratch(
+        &self,
+        input: RegExpInput<'_>,
+        start_index: usize,
+        step_budget: usize,
+        scratch: &mut ExecScratch,
+    ) -> (Result<Option<usize>, RegExpError>, usize) {
+        if let Some(fast) = self.try_fast_single_atom(input, start_index) {
+            return (Ok(fast.map(|(_, end)| end)), 1);
+        }
+        if self.has_first_ascii_mask && ((self.flags & FLAG_Y) != 0 || self.anchored_start) {
+            if (self.anchored_start && start_index > 0) || start_index >= input.len() {
+                return (Ok(None), 1);
+            }
+            let u = input.unit(start_index);
+            if u < 128 && !self.first_ascii_allows(u as u8) {
+                return (Ok(None), 1);
+            }
+        }
+        scratch.prepare(self.num_captures * 2, self.num_progress_slots);
+        let mut steps_left = step_budget;
+        let res = match self.exec_next_into(input, start_index, scratch, &mut steps_left) {
+            Ok(true) => Ok(Some(scratch.caps[1])),
+            Ok(false) => Ok(None),
+            Err(e) => Err(e),
+        };
+        (res, step_budget.saturating_sub(steps_left))
+    }
+
     /// Find all matches (or just the first if `!global`) into a flat capture buffer,
     /// reusing a single `ExecScratch` with zero per-match heap allocations!
     pub fn exec_all_flat(
@@ -206,16 +418,27 @@ impl CompiledRegExp {
         global: bool,
         step_budget: usize,
     ) -> (Result<FlatMatches, RegExpError>, usize) {
+        let mut scratch = ExecScratch::new(self.num_captures * 2, self.num_progress_slots);
+        self.exec_all_flat_budgeted_with_scratch(input, global, step_budget, &mut scratch)
+    }
+
+    pub(crate) fn exec_all_flat_budgeted_with_scratch(
+        &self,
+        input: RegExpInput<'_>,
+        global: bool,
+        step_budget: usize,
+        scratch: &mut ExecScratch,
+    ) -> (Result<FlatMatches, RegExpError>, usize) {
         let len = input.len();
         let unicode = (self.flags & FLAG_U) != 0;
         let stride = self.num_captures * 2;
-        let mut scratch = ExecScratch::new(stride, self.num_progress_slots);
-        let mut out_caps = Vec::with_capacity(if global { stride * 32 } else { stride });
+        scratch.prepare(stride, self.num_progress_slots);
+        let mut out_caps = Vec::with_capacity(if global { stride * 8 } else { stride });
         let mut pos = 0usize;
         let mut steps_left = step_budget;
 
         while pos <= len {
-            match self.exec_next_into(input, pos, &mut scratch, &mut steps_left) {
+            match self.exec_next_into(input, pos, scratch, &mut steps_left) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => return (Err(e), step_budget.saturating_sub(steps_left)),
@@ -388,6 +611,19 @@ impl CompiledRegExp {
         }
 
         while pos <= max_start {
+            if self.has_first_ascii_mask {
+                if pos >= len {
+                    break;
+                }
+                let u = input.unit(pos);
+                if u < 128 && !self.first_ascii_allows(u as u8) {
+                    if pos == max_start {
+                        break;
+                    }
+                    pos += 1;
+                    continue;
+                }
+            }
             if self.try_at(input, pos, scratch, steps_left)? {
                 return Ok(true);
             }

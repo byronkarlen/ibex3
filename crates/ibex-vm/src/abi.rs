@@ -19,6 +19,7 @@ pub const SYNTH_SHAPE_STRING: u32 = 0xFFFF_FF01;
 pub const SYNTH_SHAPE_ARRAY: u32 = 0xFFFF_FF02;
 pub const SYNTH_SHAPE_MAP: u32 = 0xFFFF_FF03;
 pub const SYNTH_SHAPE_SET: u32 = 0xFFFF_FF04;
+pub const SYNTH_SHAPE_REGEXP: u32 = 0xFFFF_FF05;
 
 /// Single polymorphic inline cache entry (16 bytes).
 #[repr(C)]
@@ -297,6 +298,7 @@ pub struct VmState {
     pub ascii_chars: *const HeapPtr32,
     pub map_proto: HeapPtr32,
     pub set_proto: HeapPtr32,
+    pub regexp_proto: HeapPtr32,
 }
 
 const _: () = {

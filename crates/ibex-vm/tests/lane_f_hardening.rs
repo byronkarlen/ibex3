@@ -223,25 +223,26 @@ fn native_callback_gc_reclamation_and_snapshot() {
     vm.pop_roots(rpt);
     vm.set_global("liveRev", live_rev).unwrap();
 
-    // Before major GC, bound_callbacks holds all 42 entries.
+    // Built-in iterators are heap-resident (zero BoundCallback entries); only the 16
+    // revocable proxies allocate BoundCallback slots (15 discarded + 1 live).
     assert!(
-        vm.roots.bound_callbacks.len() >= 42,
-        "expected >=42 callbacks before GC, got {}",
+        vm.roots.bound_callbacks.len() >= 16,
+        "expected >=16 proxy callbacks before GC, got {}",
         vm.roots.bound_callbacks.len()
     );
 
-    // save_snapshot triggers major GC; discarded callbacks must be reclaimed down to the 2 live ones!
+    // save_snapshot triggers major GC; discarded callbacks must be reclaimed down to the 1 live proxy!
     let snap = save_snapshot(&mut vm).unwrap();
     assert_eq!(
         vm.roots.bound_callbacks.len(),
-        2,
-        "expected exactly 2 surviving callbacks after major GC, got {}",
+        1,
+        "expected exactly 1 surviving proxy callback after major GC, got {}",
         vm.roots.bound_callbacks.len()
     );
 
     // Restore snapshot in a fresh VM and verify surviving callbacks still work.
     let mut vm2 = Vm::from_snapshot(&snap, DEFAULT_MAX_HEAP_BYTES).unwrap();
-    assert_eq!(vm2.roots.bound_callbacks.len(), 2);
+    assert_eq!(vm2.roots.bound_callbacks.len(), 1);
 
     let it2 = vm2.get_global("liveIter");
     let a_next2 = vm2.roots.atoms.intern("next");

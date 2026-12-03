@@ -308,6 +308,15 @@ pub struct CompiledRegExp {
     pub(crate) anchored_start: bool,
     pub(crate) multiline_anchored_start: bool,
     pub(crate) literal_prefix: Vec<u8>, // case-sensitive ASCII prefix for fast scanning
+    pub(crate) first_ascii_mask: [u64; 2],
+    pub(crate) has_first_ascii_mask: bool,
+}
+
+impl CompiledRegExp {
+    #[inline(always)]
+    pub(crate) fn first_ascii_allows(&self, b: u8) -> bool {
+        (self.first_ascii_mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -334,18 +343,36 @@ pub enum RegExpError {
 pub struct RegExpCache {
     pub programs: Vec<Arc<CompiledRegExp>>,
     pub by_key: HashMap<(String, u32), u32>,
+    /// Fast FNV-1a bucket index `(hash, flags) -> program ids` avoiding `String` alloc on cache hit.
+    pub by_hash: crate::shape::FxHashMap<(u64, u32), Vec<u32>>,
+}
+
+#[inline]
+fn fnv1a_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 impl RegExpCache {
     pub fn compile_or_get(&mut self, source: &str, flags: u32) -> Result<(u32, Arc<CompiledRegExp>), String> {
-        let key = (source.to_string(), flags);
-        if let Some(&id) = self.by_key.get(&key) {
-            return Ok((id, self.programs[id as usize].clone()));
+        let h = fnv1a_str(source);
+        if let Some(bucket) = self.by_hash.get(&(h, flags)) {
+            for &id in bucket {
+                let p = &self.programs[id as usize];
+                if p.flags == flags && p.source == source {
+                    return Ok((id, p.clone()));
+                }
+            }
         }
         let compiled = Arc::new(compile_regexp(source, flags)?);
         let id = self.programs.len() as u32;
         self.programs.push(compiled.clone());
-        self.by_key.insert(key, id);
+        self.by_key.insert((source.to_string(), flags), id);
+        self.by_hash.entry((h, flags)).or_default().push(id);
         Ok((id, compiled))
     }
 
@@ -731,6 +758,87 @@ fn is_anchored_start(ast: &Ast, multiline: bool) -> bool {
     }
 }
 
+fn set_mask_bit(m: &mut [u64; 2], b: u8) {
+    m[(b >> 6) as usize] |= 1u64 << (b & 63);
+}
+
+/// Conservative 128-bit ASCII start-byte mask: returns `Some(mask)` if every possible
+/// match MUST consume a first character whose ASCII byte (when `< 128`) is in `mask`.
+fn extract_first_ascii_mask(ast: &Ast, icase: bool, unicode: bool) -> Option<[u64; 2]> {
+    if icase && unicode {
+        return None;
+    }
+    match ast {
+        Ast::Lit(u) => {
+            if *u < 128 {
+                let mut m = [0u64; 2];
+                set_mask_bit(&mut m, *u as u8);
+                if icase {
+                    set_mask_bit(&mut m, ascii_flip_case(*u as u8));
+                }
+                Some(m)
+            } else {
+                Some([0, 0])
+            }
+        }
+        Ast::Digit(false) => {
+            let mut m = [0u64; 2];
+            for b in b'0'..=b'9' {
+                set_mask_bit(&mut m, b);
+            }
+            Some(m)
+        }
+        Ast::Word(false) => {
+            let mut m = [0u64; 2];
+            for b in 0..128u8 {
+                if is_word(b as u16) {
+                    set_mask_bit(&mut m, b);
+                }
+            }
+            Some(m)
+        }
+        Ast::Space(false) => {
+            let mut m = [0u64; 2];
+            for b in 0..128u8 {
+                if is_space(b as u16) {
+                    set_mask_bit(&mut m, b);
+                }
+            }
+            Some(m)
+        }
+        Ast::Class(cc) => {
+            let mut m = [0u64; 2];
+            for b in 0..128u8 {
+                if cc.matches(b as u16, icase) {
+                    set_mask_bit(&mut m, b);
+                }
+            }
+            Some(m)
+        }
+        Ast::Group { inner, .. } => extract_first_ascii_mask(inner, icase, unicode),
+        Ast::Repeat { inner, min, .. } if *min >= 1 => extract_first_ascii_mask(inner, icase, unicode),
+        Ast::Seq(items) => {
+            for it in items {
+                match it {
+                    Ast::Empty | Ast::AnchorStart | Ast::WordBoundary(_) => continue,
+                    _ => return extract_first_ascii_mask(it, icase, unicode),
+                }
+            }
+            None
+        }
+        Ast::Alt(alts) if !alts.is_empty() => {
+            let mut acc = [0u64; 2];
+            for a in alts {
+                let m = extract_first_ascii_mask(a, icase, unicode)?;
+                acc[0] |= m[0];
+                acc[1] |= m[1];
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
+}
+
 /// Compile a JS RegExp pattern and flag bitmask into a `CompiledRegExp`.
 pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String> {
     let mut parser = Parser::new(source, flags);
@@ -744,6 +852,11 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
     let multiline_anchored_start = has_start_anchor && multiline;
     let mut literal_prefix = Vec::new();
     extract_literal_prefix(&ast, (flags & FLAG_I) != 0, &mut literal_prefix);
+    let (first_ascii_mask, has_first_ascii_mask) =
+        match extract_first_ascii_mask(&ast, (flags & FLAG_I) != 0, (flags & FLAG_U) != 0) {
+            Some(m) if m != [u64::MAX, u64::MAX] => (m, true),
+            _ => ([u64::MAX, u64::MAX], false),
+        };
 
     let mut compiler = Compiler {
         flags,
@@ -775,6 +888,8 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         anchored_start,
         multiline_anchored_start,
         literal_prefix,
+        first_ascii_mask,
+        has_first_ascii_mask,
     })
 }
 

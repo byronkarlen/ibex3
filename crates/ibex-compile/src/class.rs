@@ -17,6 +17,7 @@ use crate::{
 pub(crate) const BUILTIN_OBJECT_ASSIGN: u16 = 14;
 pub(crate) const BUILTIN_REFLECT_OWN_KEYS: u16 = 256;
 pub(crate) const BUILTIN_OBJECT_SET_PROTO: u16 = 261;
+pub(crate) const BUILTIN_REGEXP_CTOR: u16 = 170;
 pub(crate) const BUILTIN_OBJECT_DEFINE_PROP: u16 = 262;
 pub(crate) const BUILTIN_PRIVATE_BRAND_NEW: u16 = 400;
 pub(crate) const BUILTIN_PRIVATE_BRAND_INIT: u16 = 401;
@@ -25,6 +26,10 @@ pub(crate) const BUILTIN_PRIVATE_BRAND_HAS: u16 = 403;
 pub(crate) const BUILTIN_INTERNAL_THROW_TYPE_ERROR: u16 = 404;
 pub(crate) const BUILTIN_HOST_CAP_RESOLVE: u16 = 405;
 pub(crate) const BUILTIN_INTERNAL_BYTES_FROM_HEX: u16 = 406;
+pub(crate) const BUILTIN_OBJECT_REST: u16 = 407;
+pub(crate) const BUILTIN_IS_FAST_ARRAY: u16 = 408;
+pub(crate) const BUILTIN_REGEXP_LIT_TEST: u16 = 410;
+pub(crate) const BUILTIN_ARRAY_APPEND_ITERABLE: u16 = 411;
 
 impl<'a> Lower<'_, '_, 'a> {
     /// Emit `Opcode::CallBuiltin` directly to an internal VM builtin ID (bypassing `globalThis`).

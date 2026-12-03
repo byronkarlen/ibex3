@@ -26,6 +26,7 @@ pub mod inspect_hooks;
 #[cfg(feature = "intl")]
 pub mod intl_bridge;
 pub mod intrinsics;
+pub mod iter_ops;
 pub mod json;
 pub mod modules_rt;
 pub mod object;

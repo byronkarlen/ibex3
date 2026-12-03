@@ -165,12 +165,13 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::Call, &[dst, base, 1]);
             }
             Expression::RegExpLiteral(r) => {
-                let base = self.alloc_n(4)?;
-                self.get_global(base, "RegExp")?;
-                self.emit(Opcode::LoadUndef, &[base + 1]);
-                self.string(base + 2, r.regex.pattern.text.as_str());
-                self.string(base + 3, &r.regex.flags.to_string());
-                self.emit(Opcode::Construct, &[dst, base, 2]);
+                let mark = self.mark();
+                let pat = self.alloc()?;
+                self.string(pat, r.regex.pattern.text.as_str());
+                let flg = self.alloc()?;
+                self.string(flg, &r.regex.flags.to_string());
+                self.call_builtin(dst, crate::class::BUILTIN_REGEXP_CTOR, &[pat, flg])?;
+                self.release(mark);
             }
             Expression::Identifier(id) => {
                 self.load_binding(dst, self.analysis.symbol(id), id.name.as_str())?
@@ -672,6 +673,30 @@ impl<'a> Lower<'_, '_, 'a> {
             return self.resumable_call(callee, arguments, dst, construct, optional);
         }
         if !construct && !optional {
+            if let Expression::StaticMemberExpression(e) = callee
+                && !e.optional
+                && e.property.name.as_str() == "test"
+                && arguments.len() == 1
+                && let Some(arg_expr) = arguments[0].as_expression()
+                && let Expression::RegExpLiteral(r) = crate::ts::unwrap_parens_and_ts(&e.object)
+            {
+                let flags_str = r.regex.flags.to_string();
+                if !flags_str.contains('g') && !flags_str.contains('y') {
+                    let mark = self.mark();
+                    let pat = self.alloc()?;
+                    self.string(pat, r.regex.pattern.text.as_str());
+                    let flg = self.alloc()?;
+                    self.string(flg, &flags_str);
+                    let inp = self.expr(arg_expr)?;
+                    self.call_builtin(
+                        dst,
+                        crate::class::BUILTIN_REGEXP_LIT_TEST,
+                        &[pat, flg, inp],
+                    )?;
+                    self.release(mark);
+                    return Ok(());
+                }
+            }
             if let Expression::StaticMemberExpression(e) = callee
                 && matches!(e.object, Expression::Super(_))
             {

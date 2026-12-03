@@ -63,10 +63,12 @@
 #define CELL_TYPED_ARRAY    12u
 #define CELL_MAP            16u
 #define CELL_SET            17u
+#define CELL_REGEXP         20u
 #define CELL_PROXY          21u
 #define FLAG_FROZEN         (1u << 9)
 #define FLAG_TWO_BYTE       (1u << 10)
 #define FLAG_IMMUTABLE_PROTO (1u << 10)
+#define FLAG_COW            (1u << 13)
 #define FLAG_REMEMBERED     (1u << 14)
 
 /* PIC kinds (exact lockstep with crates/ibex-vm/src/abi.rs) */
@@ -81,6 +83,7 @@
 #define SYNTH_SHAPE_ARRAY   0xffffff02u
 #define SYNTH_SHAPE_MAP     0xffffff03u
 #define SYNTH_SHAPE_SET     0xffffff04u
+#define SYNTH_SHAPE_REGEXP  0xffffff05u
 
 /* Dispatch statuses */
 #define DISPATCH_OK         0
@@ -206,6 +209,7 @@ struct VmState {
     const uint32_t *ascii_chars;
     uint32_t map_proto;
     uint32_t set_proto;
+    uint32_t regexp_proto;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -448,6 +452,48 @@ IBEX_ALWAYS_INLINE void check_write_barrier(VmState *vm, uint8_t *cage, uint32_t
     }
 }
 
+IBEX_ALWAYS_INLINE int str_raw_view(
+    const uint8_t *cell,
+    uint32_t meta,
+    const uint8_t **out_data,
+    uint32_t *out_bytes
+) {
+    uint32_t kind = meta & 0xffu;
+    if (__builtin_expect(kind == CELL_STRING_INLINE, 1)) {
+        *out_data = cell + 16;
+        memcpy(out_bytes, cell + 12, 4);
+        return 1;
+    }
+    if (kind == CELL_STRING_EXT) {
+        memcpy(out_data, cell + 16, sizeof(const uint8_t *));
+        memcpy(out_bytes, cell + 24, 4);
+        return 1;
+    }
+    return 0;
+}
+
+IBEX_ALWAYS_INLINE uint32_t inline_str_strict_eq(VmState *vm, const uint8_t *cage, uint64_t a, uint64_t b) {
+    const uint8_t *sa = cage + (uint32_t)a;
+    const uint8_t *sb = cage + (uint32_t)b;
+    uint64_t ha, hb;
+    memcpy(&ha, sa, 8);
+    memcpy(&hb, sb, 8);
+    uint32_t la = (uint32_t)(ha >> 32);
+    uint32_t lb = (uint32_t)(hb >> 32);
+    if (la != lb) return 0u;
+    if (la == 0u) return 1u;
+    uint32_t ma = (uint32_t)ha, mb = (uint32_t)hb;
+    if (__builtin_expect(((ma | mb) & FLAG_TWO_BYTE) == 0u, 1)) {
+        const uint8_t *da, *db;
+        uint32_t ba, bb;
+        if (__builtin_expect(str_raw_view(sa, ma, &da, &ba) && str_raw_view(sb, mb, &db, &bb), 1)) {
+            if (la == 1u) return (uint32_t)(da[0] == db[0]);
+            return (uint32_t)(memcmp(da, db, la) == 0);
+        }
+    }
+    return ibex_slow_strict_eq(vm, a, b);
+}
+
 IBEX_ALWAYS_INLINE uint32_t inline_truthy(VmState *vm, const uint8_t *cage, uint64_t v) {
     if (v < FIRST_TAG_BITS) {
         double d = u64_to_f64(v);
@@ -479,26 +525,6 @@ IBEX_ALWAYS_INLINE uint64_t inline_typeof_val(const VmState *vm, const uint8_t *
     else if ((v & PTAG_MASK) == PTAG_BIGINT) sid = vm->typeof_strs[6];
     else sid = vm->typeof_strs[1];
     return PTAG_STRING | (uint64_t)sid;
-}
-
-IBEX_ALWAYS_INLINE int str_raw_view(
-    const uint8_t *cell,
-    uint32_t meta,
-    const uint8_t **out_data,
-    uint32_t *out_bytes
-) {
-    uint32_t kind = meta & 0xffu;
-    if (__builtin_expect(kind == CELL_STRING_INLINE, 1)) {
-        *out_data = cell + 16;
-        memcpy(out_bytes, cell + 12, 4);
-        return 1;
-    }
-    if (kind == CELL_STRING_EXT) {
-        memcpy(out_data, cell + 16, sizeof(const uint8_t *));
-        memcpy(out_bytes, cell + 24, 4);
-        return 1;
-    }
-    return 0;
 }
 
 IBEX_ALWAYS_INLINE int inline_short_ascii_concat(
@@ -640,6 +666,11 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
             memcpy(&proto, obj + 8, 4);
             memcpy(&props, obj + 16, 4);
             if (props == 0u && proto == vm->set_proto) synth = SYNTH_SHAPE_SET;
+        } else if (kind == CELL_REGEXP) {
+            uint32_t proto, props;
+            memcpy(&proto, obj + 8, 4);
+            memcpy(&props, obj + 24, 4);
+            if (props == 0u && proto == vm->regexp_proto) synth = SYNTH_SHAPE_REGEXP;
         }
         return synth ? inline_pic_get_proto_synth(vm, cage, synth, pic, out_callee) : 0;
     }
