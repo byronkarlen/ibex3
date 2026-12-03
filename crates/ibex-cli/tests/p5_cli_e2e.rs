@@ -67,9 +67,11 @@ fn cli_stats_prints_separate_minor_and_major_gc_telemetry_and_runs_tla() {
     assert!(stderr.contains("minor_gcs="), "stderr: {stderr}");
     assert!(stderr.contains("minor_gc_total_us="), "stderr: {stderr}");
     assert!(stderr.contains("minor_gc_max_us="), "stderr: {stderr}");
+    assert!(stderr.contains("minor_gc_buckets="), "stderr: {stderr}");
     assert!(stderr.contains("major_gcs="), "stderr: {stderr}");
     assert!(stderr.contains("major_gc_total_us="), "stderr: {stderr}");
     assert!(stderr.contains("major_gc_max_us="), "stderr: {stderr}");
+    assert!(stderr.contains("major_gc_buckets="), "stderr: {stderr}");
 
     // Uncaught TLA rejection exits non-zero
     let bad = dir.write("bad.mjs", b"await Promise.reject(new Error('cli-tla-err'));\n");

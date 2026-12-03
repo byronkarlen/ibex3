@@ -11,16 +11,68 @@ use crate::cell::{
 use crate::gc::{SlotVisitor, TEMPLATE_END};
 use ibex_value::{HeapPtr32, SmallValue};
 
-/// Always-on separate minor and major GC pause counters reported via `Heap::stats()`,
-/// `Vm::heap_stats()`, and `ibex3 --stats`.
+/// Number of fixed log2 microsecond histogram buckets for GC pause telemetry.
+/// - Bucket `0`: `< 1 µs` (`0..1_000 ns`)
+/// - Bucket `k` (`1..=22`): `[2^(k-1), 2^k) µs`
+/// - Bucket `23`: `>= 2^22 µs` (`>= 4.194 s`)
+pub const GC_HIST_BUCKETS: usize = 24;
+
+/// Map a pause duration in whole microseconds to its fixed log2 histogram bucket (`0..24`).
+#[inline]
+pub const fn pause_bucket_index(us: u64) -> usize {
+    if us == 0 {
+        0
+    } else {
+        let idx = (64 - us.leading_zeros()) as usize;
+        if idx >= GC_HIST_BUCKETS {
+            GC_HIST_BUCKETS - 1
+        } else {
+            idx
+        }
+    }
+}
+
+/// Compact per-generation always-on GC pause accumulator (zero heap allocations).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PauseTelemetry {
+    pub count: u64,
+    pub total_ns: u64,
+    pub max_us: u64,
+    pub buckets: [u64; GC_HIST_BUCKETS],
+}
+
+impl PauseTelemetry {
+    #[inline]
+    pub fn record(&mut self, elapsed_ns: u64) {
+        let us = elapsed_ns / 1_000;
+        self.count = self.count.saturating_add(1);
+        self.total_ns = self.total_ns.saturating_add(elapsed_ns);
+        if us > self.max_us {
+            self.max_us = us;
+        }
+        self.buckets[pause_bucket_index(us)] += 1;
+    }
+
+    #[inline]
+    pub fn total_us(&self) -> u64 {
+        self.total_ns / 1_000
+    }
+}
+
+/// Always-on separate minor and major GC pause counters and log2 microsecond histograms
+/// reported via `Heap::stats()`, `Vm::heap_stats()`, and `ibex3 --stats`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct HeapStats {
     pub minor_gc_count: u64,
+    pub minor_gc_total_ns: u64,
     pub minor_gc_total_us: u64,
     pub minor_gc_max_us: u64,
+    pub minor_gc_buckets: [u64; GC_HIST_BUCKETS],
     pub major_gc_count: u64,
+    pub major_gc_total_ns: u64,
     pub major_gc_total_us: u64,
     pub major_gc_max_us: u64,
+    pub major_gc_buckets: [u64; GC_HIST_BUCKETS],
 }
 
 /// Trace all in-cage pointer fields of a single cell.

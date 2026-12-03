@@ -10,18 +10,91 @@ use crate::object::{
     alloc_native_fn, alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked,
     value_to_number,
 };
-use crate::vm::Vm;
+use crate::vm::{BoundCallback, Vm};
 use ibex_heap::OutOfMemory;
 use ibex_intl::{
-    DateTimeFormatOptions, DateTimeFormatter, NumberFormatOptions, NumberFormatter, NumberStyle,
-    StyleLength, get_canonical_locales,
+    DateTimeFormatOptions, DateTimeFormatter, IntlError, NumberFormatOptions, NumberFormatter,
+    NumberStyle, StyleLength, get_canonical_locales,
 };
 use ibex_value::{HeapPtr32, Value};
 
+/// Maximum number of cached `icu4x` formatters per kind on a `Vm`. Keeps host memory
+/// strictly bounded even if guest code creates thousands of distinct formatters.
+pub const MAX_INTL_CACHE: usize = 64;
+
 #[derive(Default)]
 pub struct IntlState {
-    pub number_formatters: Vec<NumberFormatter>,
-    pub datetime_formatters: Vec<DateTimeFormatter>,
+    nf_cache: Vec<(String, NumberFormatter)>,
+    dtf_cache: Vec<(String, DateTimeFormatter)>,
+}
+
+impl IntlState {
+    pub fn cache_len(&self) -> (usize, usize) {
+        (self.nf_cache.len(), self.dtf_cache.len())
+    }
+
+    pub fn insert_nf(&mut self, nf: NumberFormatter) -> String {
+        let key = nf.to_cache_key();
+        if let Some(pos) = self.nf_cache.iter().position(|(k, _)| k == &key) {
+            let entry = self.nf_cache.remove(pos);
+            self.nf_cache.push(entry);
+            return key;
+        }
+        if self.nf_cache.len() >= MAX_INTL_CACHE {
+            self.nf_cache.remove(0);
+        }
+        self.nf_cache.push((key.clone(), nf));
+        key
+    }
+
+    pub fn get_or_rebuild_nf(&mut self, key: &str) -> Result<&NumberFormatter, IntlError> {
+        if let Some(pos) = self.nf_cache.iter().position(|(k, _)| k == key) {
+            let entry = self.nf_cache.remove(pos);
+            self.nf_cache.push(entry);
+            return Ok(&self.nf_cache.last().unwrap().1);
+        }
+        let nf = NumberFormatter::from_cache_key(key)?;
+        if self.nf_cache.len() >= MAX_INTL_CACHE {
+            self.nf_cache.remove(0);
+        }
+        self.nf_cache.push((key.to_string(), nf));
+        Ok(&self.nf_cache.last().unwrap().1)
+    }
+
+    pub fn insert_dtf(&mut self, dtf: DateTimeFormatter) -> String {
+        let key = dtf.to_cache_key();
+        if let Some(pos) = self.dtf_cache.iter().position(|(k, _)| k == &key) {
+            let entry = self.dtf_cache.remove(pos);
+            self.dtf_cache.push(entry);
+            return key;
+        }
+        if self.dtf_cache.len() >= MAX_INTL_CACHE {
+            self.dtf_cache.remove(0);
+        }
+        self.dtf_cache.push((key.clone(), dtf));
+        key
+    }
+
+    pub fn get_or_rebuild_dtf(&mut self, key: &str) -> Result<&DateTimeFormatter, IntlError> {
+        if let Some(pos) = self.dtf_cache.iter().position(|(k, _)| k == key) {
+            let entry = self.dtf_cache.remove(pos);
+            self.dtf_cache.push(entry);
+            return Ok(&self.dtf_cache.last().unwrap().1);
+        }
+        let dtf = DateTimeFormatter::from_cache_key(key)?;
+        if self.dtf_cache.len() >= MAX_INTL_CACHE {
+            self.dtf_cache.remove(0);
+        }
+        self.dtf_cache.push((key.to_string(), dtf));
+        Ok(&self.dtf_cache.last().unwrap().1)
+    }
+}
+
+fn intl_err_to_vm(vm: &mut Vm, err: IntlError) -> Value {
+    match err {
+        IntlError::Type(msg) => vm.make_type_error(&msg),
+        IntlError::Range(msg) => vm.make_range_error(&msg),
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -302,8 +375,12 @@ pub(crate) fn format_number_locale(
     let locales = extract_locale_list(vm, args.first().copied())?;
     let opts = parse_nf_options(vm, args.get(1).copied())?;
     let nf = NumberFormatter::try_new(&locales, &vm.host_env.default_locale, opts)
-        .map_err(|e| vm.make_range_error(&e))?;
-    let out = nf.format(num);
+        .map_err(|e| intl_err_to_vm(vm, e))?;
+    let key = vm.intl_state.insert_nf(nf);
+    let out = match vm.intl_state.get_or_rebuild_nf(&key) {
+        Ok(f) => f.format(num),
+        Err(e) => return Err(intl_err_to_vm(vm, e)),
+    };
     let p = vm
         .alloc_str(&out)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -329,11 +406,15 @@ pub(crate) fn format_date_locale(
     if !has_any {
         match mode {
             LocaleDateMode::DateTime => {
-                opts.date_style = Some(StyleLength::Short);
-                opts.time_style = Some(StyleLength::Medium);
+                opts.year = Some("numeric".to_string());
+                opts.month = Some("numeric".to_string());
+                opts.day = Some("numeric".to_string());
+                opts.hour = Some("numeric".to_string());
+                opts.minute = Some("numeric".to_string());
+                opts.second = Some("numeric".to_string());
             }
             LocaleDateMode::DateOnly => {
-                opts.date_style = Some(StyleLength::Short);
+                // Default DateTimeFormat gives numeric 4-digit year/month/day (e.g. "1/15/2025")
             }
             LocaleDateMode::TimeOnly => {
                 opts.time_style = Some(StyleLength::Medium);
@@ -346,12 +427,55 @@ pub(crate) fn format_date_locale(
         vm.host_env.tz_offset_minutes,
         opts,
     )
-    .map_err(|e| vm.make_range_error(&e))?;
-    let out = dtf.format(ms).map_err(|e| vm.make_range_error(&e))?;
+    .map_err(|e| intl_err_to_vm(vm, e))?;
+    let key = vm.intl_state.insert_dtf(dtf);
+    let out = match vm.intl_state.get_or_rebuild_dtf(&key) {
+        Ok(f) => f.format(ms).map_err(|e| vm.make_range_error(&e))?,
+        Err(e) => return Err(intl_err_to_vm(vm, e)),
+    };
     let p = vm
         .alloc_str(&out)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::from_string(p))
+}
+
+fn attach_bound_format(
+    vm: &mut Vm,
+    obj_root: usize,
+    proto_root: usize,
+    fallback_id: BuiltinId,
+) -> Result<(), Value> {
+    let a_fmt = vm.roots.atoms.intern("format");
+    let proto_v = vm.root_at(proto_root);
+    let proto_fn = get_prop_by_atom(vm, proto_v, a_fmt);
+    let target_v = if proto_fn.is_object() {
+        proto_fn
+    } else {
+        let nf = alloc_native_fn(vm, fallback_id as u32, "format", 1)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        Value::from_object(nf)
+    };
+    let r_target = vm.push_root(target_v);
+    let bound = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "bound format", u32::MAX)
+        .map_err(|_| {
+            vm.pop_roots(r_target);
+            vm.make_range_error("Out of memory")
+        })?;
+    let target_live = vm.root_at(r_target);
+    let obj_live = vm.root_at(obj_root);
+    vm.attach_bound_callback(
+        bound,
+        BoundCallback::BoundFn {
+            target: target_live,
+            this_arg: obj_live,
+            preset_args: Vec::new(),
+        },
+    );
+    let obj_ptr = vm.root_at(obj_root).as_ptr().unwrap();
+    let res = put_own_prop_unchecked(vm, obj_ptr, a_fmt, Value::from_object(bound))
+        .map_err(|_| vm.make_range_error("Out of memory"));
+    vm.pop_roots(r_target);
+    res
 }
 
 fn put_str_prop(vm: &mut Vm, obj_root: usize, key: &str, val: &str) -> Result<(), Value> {
@@ -393,54 +517,57 @@ pub(crate) fn dispatch_intl(
             let locales = extract_locale_list(vm, args.first().copied())?;
             let opts = parse_nf_options(vm, args.get(1).copied())?;
             let nf = NumberFormatter::try_new(&locales, &vm.host_env.default_locale, opts)
-                .map_err(|e| vm.make_range_error(&e))?;
-            let idx = vm.intl_state.number_formatters.len();
-            vm.intl_state.number_formatters.push(nf);
+                .map_err(|e| intl_err_to_vm(vm, e))?;
+            let key = vm.intl_state.insert_nf(nf);
             let proto = lookup_intl_proto(vm, "NumberFormat");
-            let obj = alloc_object_with_proto(vm, proto, 2)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let r = vm.push_root(Value::from_object(obj));
-            let a_id = vm.roots.atoms.intern("\0@intl_nf_id");
-            put_own_prop_unchecked(
-                vm,
-                vm.root_at(r).as_ptr().unwrap(),
-                a_id,
-                Value::from_f64(idx as f64),
-            )
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let out = vm.root_at(r);
-            vm.pop_roots(r);
+            let r_proto = vm.push_root(Value::from_object(proto));
+            let obj = alloc_object_with_proto(vm, vm.root_at(r_proto).as_ptr().unwrap(), 4)
+                .map_err(|_| {
+                    vm.pop_roots(r_proto);
+                    vm.make_range_error("Out of memory")
+                })?;
+            let r_obj = vm.push_root(Value::from_object(obj));
+            if let Err(e) = put_str_prop(vm, r_obj, "\0@intl_nf_spec", &key) {
+                vm.pop_roots(r_proto);
+                return Err(e);
+            }
+            if let Err(e) =
+                attach_bound_format(vm, r_obj, r_proto, BuiltinId::IntlNumberFormatFormat)
+            {
+                vm.pop_roots(r_proto);
+                return Err(e);
+            }
+            let out = vm.root_at(r_obj);
+            vm.pop_roots(r_proto);
             Ok(out)
         }
         BuiltinId::IntlNumberFormatFormat => {
-            let a_id = vm.roots.atoms.intern("\0@intl_nf_id");
-            let id_v = get_prop_by_atom(vm, this, a_id);
-            let Some(idx) = id_v.as_f64().map(|n| n as usize) else {
+            let a_spec = vm.roots.atoms.intern("\0@intl_nf_spec");
+            let spec_v = get_prop_by_atom(vm, this, a_spec);
+            if !spec_v.is_string() {
                 return Err(vm.make_type_error("this is not an Intl.NumberFormat object"));
-            };
+            }
+            let key = vm.format_value(spec_v);
             let val = value_to_number(vm, args.first().copied().unwrap_or(Value::UNDEFINED));
-            let Some(nf) = vm.intl_state.number_formatters.get(idx) else {
-                return Err(vm.make_type_error("invalid Intl.NumberFormat handle"));
+            let s = match vm.intl_state.get_or_rebuild_nf(&key) {
+                Ok(f) => f.format(val),
+                Err(e) => return Err(intl_err_to_vm(vm, e)),
             };
-            let s = nf.format(val);
             let p = vm
                 .alloc_str(&s)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::from_string(p))
         }
         BuiltinId::IntlNumberFormatResolvedOptions => {
-            let a_id = vm.roots.atoms.intern("\0@intl_nf_id");
-            let id_v = get_prop_by_atom(vm, this, a_id);
-            let Some(idx) = id_v.as_f64().map(|n| n as usize) else {
+            let a_spec = vm.roots.atoms.intern("\0@intl_nf_spec");
+            let spec_v = get_prop_by_atom(vm, this, a_spec);
+            if !spec_v.is_string() {
                 return Err(vm.make_type_error("this is not an Intl.NumberFormat object"));
-            };
-            let Some(res) = vm
-                .intl_state
-                .number_formatters
-                .get(idx)
-                .map(|nf| nf.resolved_options().clone())
-            else {
-                return Err(vm.make_type_error("invalid Intl.NumberFormat handle"));
+            }
+            let key = vm.format_value(spec_v);
+            let res = match vm.intl_state.get_or_rebuild_nf(&key) {
+                Ok(f) => f.resolved_options().clone(),
+                Err(e) => return Err(intl_err_to_vm(vm, e)),
             };
             let op = vm.roots.intrinsics.object_proto;
             let obj = alloc_object_with_proto(vm, op, 8)
@@ -488,31 +615,37 @@ pub(crate) fn dispatch_intl(
                 vm.host_env.tz_offset_minutes,
                 opts,
             )
-            .map_err(|e| vm.make_range_error(&e))?;
-            let idx = vm.intl_state.datetime_formatters.len();
-            vm.intl_state.datetime_formatters.push(dtf);
+            .map_err(|e| intl_err_to_vm(vm, e))?;
+            let key = vm.intl_state.insert_dtf(dtf);
             let proto = lookup_intl_proto(vm, "DateTimeFormat");
-            let obj = alloc_object_with_proto(vm, proto, 2)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let r = vm.push_root(Value::from_object(obj));
-            let a_id = vm.roots.atoms.intern("\0@intl_dtf_id");
-            put_own_prop_unchecked(
-                vm,
-                vm.root_at(r).as_ptr().unwrap(),
-                a_id,
-                Value::from_f64(idx as f64),
-            )
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let out = vm.root_at(r);
-            vm.pop_roots(r);
+            let r_proto = vm.push_root(Value::from_object(proto));
+            let obj = alloc_object_with_proto(vm, vm.root_at(r_proto).as_ptr().unwrap(), 4)
+                .map_err(|_| {
+                    vm.pop_roots(r_proto);
+                    vm.make_range_error("Out of memory")
+                })?;
+            let r_obj = vm.push_root(Value::from_object(obj));
+            if let Err(e) = put_str_prop(vm, r_obj, "\0@intl_dtf_spec", &key) {
+                vm.pop_roots(r_proto);
+                return Err(e);
+            }
+            if let Err(e) =
+                attach_bound_format(vm, r_obj, r_proto, BuiltinId::IntlDateTimeFormatFormat)
+            {
+                vm.pop_roots(r_proto);
+                return Err(e);
+            }
+            let out = vm.root_at(r_obj);
+            vm.pop_roots(r_proto);
             Ok(out)
         }
         BuiltinId::IntlDateTimeFormatFormat => {
-            let a_id = vm.roots.atoms.intern("\0@intl_dtf_id");
-            let id_v = get_prop_by_atom(vm, this, a_id);
-            let Some(idx) = id_v.as_f64().map(|n| n as usize) else {
+            let a_spec = vm.roots.atoms.intern("\0@intl_dtf_spec");
+            let spec_v = get_prop_by_atom(vm, this, a_spec);
+            if !spec_v.is_string() {
                 return Err(vm.make_type_error("this is not an Intl.DateTimeFormat object"));
-            };
+            }
+            let key = vm.format_value(spec_v);
             let ms = match args.first().copied() {
                 None => vm.host_env.clock.now_ms() as f64,
                 Some(v) if v.is_undefined() => vm.host_env.clock.now_ms() as f64,
@@ -527,28 +660,26 @@ pub(crate) fn dispatch_intl(
                 }
                 Some(v) => value_to_number(vm, v),
             };
-            let Some(dtf) = vm.intl_state.datetime_formatters.get(idx) else {
-                return Err(vm.make_type_error("invalid Intl.DateTimeFormat handle"));
-            };
-            let s = dtf.format(ms).map_err(|e| vm.make_range_error(&e))?;
+            let s = match vm.intl_state.get_or_rebuild_dtf(&key) {
+                Ok(f) => f.format(ms),
+                Err(e) => return Err(intl_err_to_vm(vm, e)),
+            }
+            .map_err(|e| vm.make_range_error(&e))?;
             let p = vm
                 .alloc_str(&s)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::from_string(p))
         }
         BuiltinId::IntlDateTimeFormatResolvedOptions => {
-            let a_id = vm.roots.atoms.intern("\0@intl_dtf_id");
-            let id_v = get_prop_by_atom(vm, this, a_id);
-            let Some(idx) = id_v.as_f64().map(|n| n as usize) else {
+            let a_spec = vm.roots.atoms.intern("\0@intl_dtf_spec");
+            let spec_v = get_prop_by_atom(vm, this, a_spec);
+            if !spec_v.is_string() {
                 return Err(vm.make_type_error("this is not an Intl.DateTimeFormat object"));
-            };
-            let Some(res) = vm
-                .intl_state
-                .datetime_formatters
-                .get(idx)
-                .map(|dtf| dtf.resolved_options().clone())
-            else {
-                return Err(vm.make_type_error("invalid Intl.DateTimeFormat handle"));
+            }
+            let key = vm.format_value(spec_v);
+            let res = match vm.intl_state.get_or_rebuild_dtf(&key) {
+                Ok(f) => f.resolved_options().clone(),
+                Err(e) => return Err(intl_err_to_vm(vm, e)),
             };
             let op = vm.roots.intrinsics.object_proto;
             let obj = alloc_object_with_proto(vm, op, 10)

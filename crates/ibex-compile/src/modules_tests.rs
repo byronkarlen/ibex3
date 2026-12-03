@@ -322,3 +322,94 @@ globalThis.benchMain = () => globalThis.__metaOut;
     let ibc_out = run_ibc_in_oracle(&bytes);
     assert_eq!(ibc_out, node_out);
 }
+
+#[test]
+fn repro_a_transitive_sync_throw_caches_rejection_for_direct_import() {
+    let dir = TempDir::new("repro-a");
+    dir.write(
+        "bad.mjs",
+        r#"
+export const partial = 1;
+throw new Error("transitive-boom");
+"#,
+    );
+    dir.write(
+        "a.mjs",
+        r#"
+import { partial } from "./bad.mjs";
+export const x = partial + 1;
+"#,
+    );
+    let main = dir.write(
+        "main.mjs",
+        r#"
+let err1 = "none", err2 = "none";
+try { await import("./a.mjs"); } catch (e) { err1 = e.message; }
+try { await import("./bad.mjs"); } catch (e) { err2 = e.message; }
+const out = err1 + "|" + err2;
+globalThis.__resA = out;
+if (typeof process !== "undefined" && process.argv && process.argv[1]) process.stdout.write(out);
+globalThis.benchMain = () => globalThis.__resA;
+"#,
+    );
+    let node_out = run_node_esm(&main);
+    let bytes = compile_file(&main, &CompileOptions::default()).unwrap();
+    let ibc_out = run_ibc_in_oracle(&bytes);
+    assert_eq!(ibc_out, node_out);
+    assert_eq!(ibc_out, "transitive-boom|transitive-boom");
+}
+
+#[test]
+fn repro_b_reentrant_dynamic_import_of_evaluating_async_module_awaits_completion() {
+    let dir = TempDir::new("repro-b");
+    dir.write(
+        "b.mjs",
+        r#"
+export const p = import("./a.mjs").then((ns) => ns.x);
+"#,
+    );
+    dir.write(
+        "a.mjs",
+        r#"
+import { p } from "./b.mjs";
+await Promise.resolve();
+export const x = 77;
+export const fromB = p;
+"#,
+    );
+    let main = dir.write(
+        "main.mjs",
+        r#"
+import { fromB, x } from "./a.mjs";
+const v = await fromB;
+const out = x + "|" + v;
+globalThis.__resB = out;
+if (typeof process !== "undefined" && process.argv && process.argv[1]) process.stdout.write(out);
+globalThis.benchMain = () => globalThis.__resB;
+"#,
+    );
+    let node_out = run_node_esm(&main);
+    let bytes = compile_file(&main, &CompileOptions::default()).unwrap();
+    let ibc_out = run_ibc_in_oracle(&bytes);
+    assert_eq!(ibc_out, node_out);
+    assert_eq!(ibc_out, "77|77");
+}
+
+#[test]
+fn import_meta_url_percent_encodes_utf8_filename_like_node() {
+    let dir = TempDir::new("utf8-url");
+    let main = dir.write(
+        "café mod.mjs",
+        r#"
+const out = import.meta.url;
+globalThis.__u = out;
+if (typeof process !== "undefined" && process.argv && process.argv[1]) process.stdout.write(out);
+globalThis.benchMain = () => globalThis.__u;
+"#,
+    );
+    let node_out = run_node_esm(&main);
+    let bytes = compile_file(&main, &CompileOptions::default()).unwrap();
+    let ibc_out = run_ibc_in_oracle(&bytes);
+    assert_eq!(ibc_out, node_out);
+    assert!(ibc_out.ends_with("caf%C3%A9%20mod.mjs"));
+}

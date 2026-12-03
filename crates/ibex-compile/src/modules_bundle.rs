@@ -4,6 +4,13 @@
 //! unevaluated init functions sharing the exact same cell-backed live-export slots as static deps,
 //! preserving lazy per-function verification until first `import()` invocation.
 //!
+//! Module evaluation state machine (`states[id]`):
+//! - `0`: Unstarted
+//! - `1`: Evaluating (for async modules, `dep_promises[id]` is pre-allocated via `Promise.withResolvers()`
+//!   BEFORE calling init so re-entrant `import()` awaits true completion)
+//! - `2`: Fulfilled
+//! - `3`: Rejected (cached exception in `errors[id]`, rethrown/rejected on all subsequent imports)
+//!
 //! @ref LLP 0005.005#1-static-bundle-lazy-import-acyclic-top-level-await-and-importmeta — static-bundle lazy import & acyclic TLA bootstrap
 
 use std::path::Path;
@@ -13,7 +20,7 @@ use ibex_bc::{FuncBuild, ModuleBuilder, Opcode};
 use crate::{CompileError, Result, debug_info::LineIndex, ir::Ir, pool::Pools};
 
 /// Convert a filesystem path (canonicalized when available) into a canonical `file://` URL
-/// matching Node.js's `import.meta.url` format.
+/// matching Node.js's `import.meta.url` format with RFC 3986 UTF-8 percent-encoding.
 pub(crate) fn path_to_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     if raw.starts_with("file://") {
@@ -23,13 +30,21 @@ pub(crate) fn path_to_file_url(path: &Path) -> String {
     if !raw.starts_with('/') {
         out.push('/');
     }
-    for byte in raw.bytes() {
-        match byte {
-            b' ' => out.push_str("%20"),
-            b'#' => out.push_str("%23"),
-            b'?' => out.push_str("%3F"),
-            b'%' => out.push_str("%25"),
-            b => out.push(b as char),
+    for byte in raw.as_bytes() {
+        let b = *byte;
+        if b <= 0x20
+            || b >= 0x7F
+            || matches!(
+                b,
+                b'%' | b'#' | b'?' | b'[' | b']' | b'\\' | b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'|' | b'}'
+            )
+        {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        } else {
+            out.push(b as char);
         }
     }
     out
@@ -103,11 +118,13 @@ fn emit_int(ir: &mut Ir, module: &mut ModuleBuilder, pools: &mut Pools, dst: u8,
 /// Emit `fn#0` (`<ibex-module-graph>`):
 /// - Allocates `mods_arr = [ns_0, ..., ns_{M-1}, run_dep, import_lazy]` with null-prototype namespaces.
 /// - Populates `init_fns = [closure(fn_bases[0]), ...]` WITHOUT invoking them (preserving lazy verification).
+/// - Tracks per-module `states`, `dep_promises`, `errors`, `is_async_arr`, and `import_promises`.
 /// - Invokes `run_dep(entry_idx)` and returns its result (undefined for sync entry, Promise for async TLA entry).
 pub(crate) fn build_bundle_entry(
     module: &mut ModuleBuilder,
     pools: &mut Pools,
     fn_bases: &[u16],
+    is_async: &[bool],
     entry_idx: usize,
     args_prep_fn_id: Option<u16>,
     helpers: BundleHelperIds,
@@ -121,14 +138,16 @@ pub(crate) fn build_bundle_entry(
     let states = 2u8;
     let dep_promises = 3u8;
     let import_promises = 4u8;
-    let args_state = 5u8;
-    let obj_ctor = 6u8;
-    let create_fn = 7u8;
-    let null_reg = 8u8;
-    let tmp = 9u8;
-    let run_dep = 10u8;
-    let import_lazy = 11u8;
-    let call_base = 12u8; // 12, 13, 14 for Object.create(null)
+    let errors = 5u8;
+    let is_async_arr = 6u8;
+    let args_state = 7u8;
+    let obj_ctor = 8u8;
+    let create_fn = 9u8;
+    let null_reg = 10u8;
+    let tmp = 11u8;
+    let run_dep = 12u8;
+    let import_lazy = 13u8;
+    let call_base = 14u8; // 14, 15, 16 for Object.create(null)
 
     let [mlo, mhi] = ((m + 2) as u16).to_le_bytes();
     ir.emit(Opcode::NewArray, &[mods_arr, mlo, mhi]);
@@ -137,12 +156,14 @@ pub(crate) fn build_bundle_entry(
     ir.emit(Opcode::NewArray, &[states, nlo, nhi]);
     ir.emit(Opcode::NewArray, &[dep_promises, nlo, nhi]);
     ir.emit(Opcode::NewArray, &[import_promises, nlo, nhi]);
+    ir.emit(Opcode::NewArray, &[errors, nlo, nhi]);
+    ir.emit(Opcode::NewArray, &[is_async_arr, nlo, nhi]);
 
     emit_get_global(&mut ir, module, &mut num_ics, obj_ctor, "Object")?;
     emit_get_id(&mut ir, module, &mut num_ics, create_fn, obj_ctor, "create")?;
     ir.emit(Opcode::LoadNull, &[null_reg]);
 
-    for &base in fn_bases {
+    for (idx, &base) in fn_bases.iter().enumerate() {
         // mods_arr[i] = Object.create(null)
         ir.emit(Opcode::Mov, &[call_base, create_fn]);
         ir.emit(Opcode::Mov, &[call_base + 1, obj_ctor]);
@@ -155,14 +176,23 @@ pub(crate) fn build_bundle_entry(
         ir.emit(Opcode::NewClosure, &[tmp, a, b, 0]);
         ir.emit(Opcode::ArrayPush, &[init_fns, tmp]);
 
-        // states[i] = 0
+        // states[i] = 0 (Unstarted)
         ir.emit(Opcode::LoadZero, &[tmp]);
         ir.emit(Opcode::ArrayPush, &[states, tmp]);
 
-        // dep_promises[i] = undefined; import_promises[i] = undefined
+        // dep_promises[i] = undefined; import_promises[i] = undefined; errors[i] = undefined
         ir.emit(Opcode::LoadUndef, &[tmp]);
         ir.emit(Opcode::ArrayPush, &[dep_promises, tmp]);
         ir.emit(Opcode::ArrayPush, &[import_promises, tmp]);
+        ir.emit(Opcode::ArrayPush, &[errors, tmp]);
+
+        // is_async_arr[i] = is_async[idx]
+        if is_async[idx] {
+            ir.emit(Opcode::LoadTrue, &[tmp]);
+        } else {
+            ir.emit(Opcode::LoadFalse, &[tmp]);
+        }
+        ir.emit(Opcode::ArrayPush, &[is_async_arr, tmp]);
     }
 
     if let Some(prep_id) = args_prep_fn_id {
@@ -178,22 +208,26 @@ pub(crate) fn build_bundle_entry(
         ir.emit(Opcode::LoadUndef, &[args_state]);
     }
 
-    // run_dep = closure(helpers.run_dep, [mods_arr, init_fns, states, dep_promises, args_state])
+    // run_dep = closure(helpers.run_dep, [mods_arr, init_fns, states, dep_promises, args_state, errors, is_async_arr])
     let [ra, rb] = helpers.run_dep.to_le_bytes();
-    ir.emit(Opcode::NewClosure, &[run_dep, ra, rb, 5]);
+    ir.emit(Opcode::NewClosure, &[run_dep, ra, rb, 7]);
     ir.emit(Opcode::SetClosureUpval, &[run_dep, 0, mods_arr]);
     ir.emit(Opcode::SetClosureUpval, &[run_dep, 1, init_fns]);
     ir.emit(Opcode::SetClosureUpval, &[run_dep, 2, states]);
     ir.emit(Opcode::SetClosureUpval, &[run_dep, 3, dep_promises]);
     ir.emit(Opcode::SetClosureUpval, &[run_dep, 4, args_state]);
+    ir.emit(Opcode::SetClosureUpval, &[run_dep, 5, errors]);
+    ir.emit(Opcode::SetClosureUpval, &[run_dep, 6, is_async_arr]);
     ir.emit(Opcode::ArrayPush, &[mods_arr, run_dep]);
 
-    // import_lazy = closure(helpers.import_lazy, [mods_arr, run_dep, import_promises])
+    // import_lazy = closure(helpers.import_lazy, [mods_arr, run_dep, import_promises, states, errors])
     let [ia, ib] = helpers.import_lazy.to_le_bytes();
-    ir.emit(Opcode::NewClosure, &[import_lazy, ia, ib, 3]);
+    ir.emit(Opcode::NewClosure, &[import_lazy, ia, ib, 5]);
     ir.emit(Opcode::SetClosureUpval, &[import_lazy, 0, mods_arr]);
     ir.emit(Opcode::SetClosureUpval, &[import_lazy, 1, run_dep]);
     ir.emit(Opcode::SetClosureUpval, &[import_lazy, 2, import_promises]);
+    ir.emit(Opcode::SetClosureUpval, &[import_lazy, 3, states]);
+    ir.emit(Opcode::SetClosureUpval, &[import_lazy, 4, errors]);
     ir.emit(Opcode::ArrayPush, &[mods_arr, import_lazy]);
 
     // Evaluate entry module via run_dep(entry_idx) and return its result (undefined or TLA Promise).
@@ -201,7 +235,7 @@ pub(crate) fn build_bundle_entry(
     ir.emit(Opcode::Call1, &[null_reg, run_dep, tmp]);
     ir.emit(Opcode::Ret, &[null_reg]);
 
-    let mut max_regs = 15u16;
+    let mut max_regs = 17u16;
     let empty = LineIndex::new("");
     let (code, handlers, _) = ir.finish(0, 0, &mut max_regs, &empty)?;
     Ok(FuncBuild {
@@ -216,59 +250,143 @@ pub(crate) fn build_bundle_entry(
     })
 }
 
-/// Emit `<mod_run_dep>(id)`: idempotently evaluates module `id` once and returns its cached result
-/// (`undefined` for sync modules, evaluation `Promise` for async TLA modules).
+/// Emit `<mod_run_dep>(id)` with explicit 4-state evaluation machine:
+/// - `0` Unstarted -> transitions to `1` Evaluating (pre-registering a deferred Promise for async
+///   modules so re-entrant `import()` awaits true completion), then `2` Fulfilled or `3` Rejected.
+/// - `1` Evaluating / `2` Fulfilled -> returns cached `dep_promises[id]`.
+/// - `3` Rejected -> rethrows cached `errors[id]`.
 pub(crate) fn build_run_dep_fn(
     module: &mut ModuleBuilder,
     has_args_state: bool,
 ) -> Result<FuncBuild> {
     let mut ir = Ir::default();
+    let mut num_ics = 0u16;
+
     let id = 0u8;
     let mods_arr = 1u8;
     let init_fns = 2u8;
     let states = 3u8;
     let dep_promises = 4u8;
     let args_state = 5u8;
-    let st = 6u8;
-    let zero = 7u8;
-    let one = 8u8;
-    let init_fn = 9u8;
-    let res = 10u8;
+    let errors = 6u8;
+    let is_async_arr = 7u8;
+    let st = 8u8;
+    let tmp = 9u8;
+    let init_fn = 10u8;
+    let res = 11u8;
+    let err = 12u8;
+    let deferred = 13u8;
+    let p_ctor = 14u8;
+    let p_fn = 15u8;
+    let call_base = 16u8; // 16, 17, 18
 
     ir.emit(Opcode::GetUpval, &[mods_arr, 0]);
     ir.emit(Opcode::GetUpval, &[init_fns, 1]);
     ir.emit(Opcode::GetUpval, &[states, 2]);
     ir.emit(Opcode::GetUpval, &[dep_promises, 3]);
     ir.emit(Opcode::GetUpval, &[args_state, 4]);
+    ir.emit(Opcode::GetUpval, &[errors, 5]);
+    ir.emit(Opcode::GetUpval, &[is_async_arr, 6]);
 
     let do_eval = ir.label();
+    let not_rejected = ir.label();
     ir.emit(Opcode::GetByVal, &[st, states, id]);
-    ir.emit(Opcode::LoadZero, &[zero]);
-    ir.branch(Opcode::JStrictEq, &[st, zero], do_eval);
+    ir.emit(Opcode::LoadZero, &[tmp]);
+    ir.branch(Opcode::JStrictEq, &[st, tmp], do_eval);
+
+    // If state == 3 (Rejected): rethrow cached error!
+    ir.emit(Opcode::LoadI8, &[tmp, 3]);
+    ir.branch(Opcode::JStrictNeq, &[st, tmp], not_rejected);
+    ir.emit(Opcode::GetByVal, &[err, errors, id]);
+    ir.emit(Opcode::Throw, &[err]);
+
+    // State == 1 (Evaluating) or 2 (Fulfilled): return dep_promises[id].
+    ir.bind(not_rejected);
     ir.emit(Opcode::GetByVal, &[res, dep_promises, id]);
     ir.emit(Opcode::Ret, &[res]);
 
+    // State == 0 (Unstarted): mark Evaluating (1).
     ir.bind(do_eval);
-    ir.emit(Opcode::LoadI8, &[one, 1]);
-    ir.emit(Opcode::PutByVal, &[states, id, one]);
+    ir.emit(Opcode::LoadI8, &[tmp, 1]);
+    ir.emit(Opcode::PutByVal, &[states, id, tmp]);
     ir.emit(Opcode::GetByVal, &[init_fn, init_fns, id]);
+
+    let sync_branch = ir.label();
+    ir.emit(Opcode::GetByVal, &[tmp, is_async_arr, id]);
+    ir.branch(Opcode::JFalse, &[tmp], sync_branch);
+
+    // --- Async module path ---
+    // Pre-allocate `deferred = Promise.withResolvers()` and publish `deferred.promise`
+    // in `dep_promises[id]` BEFORE invoking `init_fn` so re-entrant `import()` awaits completion!
+    emit_get_global(&mut ir, module, &mut num_ics, p_ctor, "Promise")?;
+    emit_get_id(&mut ir, module, &mut num_ics, p_fn, p_ctor, "withResolvers")?;
+    ir.emit(Opcode::Mov, &[call_base, p_fn]);
+    ir.emit(Opcode::Mov, &[call_base + 1, p_ctor]);
+    ir.emit(Opcode::Call, &[deferred, call_base, 0]);
+    emit_get_id(&mut ir, module, &mut num_ics, res, deferred, "promise")?;
+    ir.emit(Opcode::PutByVal, &[dep_promises, id, res]);
+
+    let async_try_start = ir.label();
+    let async_try_end = ir.label();
+    let async_catch = ir.label();
+
+    ir.bind(async_try_start);
+    if has_args_state {
+        ir.emit(Opcode::Call2, &[tmp, init_fn, mods_arr, args_state]);
+    } else {
+        ir.emit(Opcode::Call1, &[tmp, init_fn, mods_arr]);
+    }
+    emit_get_id(&mut ir, module, &mut num_ics, p_fn, deferred, "resolve")?;
+    ir.emit(Opcode::Call1, &[err, p_fn, tmp]);
+    ir.emit(Opcode::LoadI8, &[tmp, 2]);
+    ir.emit(Opcode::PutByVal, &[states, id, tmp]);
+    ir.emit(Opcode::Ret, &[res]);
+    ir.bind(async_try_end);
+
+    ir.bind(async_catch);
+    ir.emit(Opcode::LoadI8, &[tmp, 3]);
+    ir.emit(Opcode::PutByVal, &[states, id, tmp]);
+    ir.emit(Opcode::PutByVal, &[errors, id, err]);
+    emit_get_id(&mut ir, module, &mut num_ics, p_fn, deferred, "reject")?;
+    ir.emit(Opcode::Call1, &[tmp, p_fn, err]);
+    ir.emit(Opcode::Ret, &[res]);
+
+    // --- Synchronous module path ---
+    ir.bind(sync_branch);
+    let sync_try_start = ir.label();
+    let sync_try_end = ir.label();
+    let sync_catch = ir.label();
+
+    ir.bind(sync_try_start);
     if has_args_state {
         ir.emit(Opcode::Call2, &[res, init_fn, mods_arr, args_state]);
     } else {
         ir.emit(Opcode::Call1, &[res, init_fn, mods_arr]);
     }
+    ir.emit(Opcode::LoadI8, &[tmp, 2]);
+    ir.emit(Opcode::PutByVal, &[states, id, tmp]);
     ir.emit(Opcode::PutByVal, &[dep_promises, id, res]);
     ir.emit(Opcode::Ret, &[res]);
+    ir.bind(sync_try_end);
 
-    let mut max_regs = 11u16;
+    ir.bind(sync_catch);
+    ir.emit(Opcode::LoadI8, &[tmp, 3]);
+    ir.emit(Opcode::PutByVal, &[states, id, tmp]);
+    ir.emit(Opcode::PutByVal, &[errors, id, err]);
+    ir.emit(Opcode::Throw, &[err]);
+
+    ir.handler(async_try_start, async_try_end, async_catch, err);
+    ir.handler(sync_try_start, sync_try_end, sync_catch, err);
+
+    let mut max_regs = 19u16;
     let empty = LineIndex::new("");
     let (code, handlers, _) = ir.finish(1, 1, &mut max_regs, &empty)?;
     Ok(FuncBuild {
         name_str: module.intern_string("<mod_run_dep>"),
         num_regs: max_regs.max(1),
         num_params: 1,
-        num_ics: 0,
-        num_upvalues: 5,
+        num_ics,
+        num_upvalues: 7,
         flags: 0,
         code,
         handlers,
@@ -288,20 +406,24 @@ pub(crate) fn build_import_lazy_fn(
     let mods_arr = 1u8;
     let run_dep = 2u8;
     let import_promises = 3u8;
-    let cached = 4u8;
-    let undef = 5u8;
-    let out = 6u8;
-    let err = 7u8;
-    let r = 8u8;
-    let p_ctor = 9u8;
-    let p_fn = 10u8;
-    let resolved = 11u8;
-    let cb = 12u8;
-    let call_base = 13u8; // 13, 14, 15
+    let states = 4u8;
+    let errors = 5u8;
+    let cached = 6u8;
+    let undef = 7u8;
+    let out = 8u8;
+    let err = 9u8;
+    let r = 10u8;
+    let p_ctor = 11u8;
+    let p_fn = 12u8;
+    let resolved = 13u8;
+    let cb = 14u8;
+    let call_base = 15u8; // 15, 16, 17
 
     ir.emit(Opcode::GetUpval, &[mods_arr, 0]);
     ir.emit(Opcode::GetUpval, &[run_dep, 1]);
     ir.emit(Opcode::GetUpval, &[import_promises, 2]);
+    ir.emit(Opcode::GetUpval, &[states, 3]);
+    ir.emit(Opcode::GetUpval, &[errors, 4]);
 
     let not_cached = ir.label();
     ir.emit(Opcode::GetByVal, &[cached, import_promises, id]);
@@ -325,9 +447,11 @@ pub(crate) fn build_import_lazy_fn(
     ir.emit(Opcode::Call, &[resolved, call_base, 1]);
 
     let [ra, rb] = resolve_ns_fn_id.to_le_bytes();
-    ir.emit(Opcode::NewClosure, &[cb, ra, rb, 2]);
+    ir.emit(Opcode::NewClosure, &[cb, ra, rb, 4]);
     ir.emit(Opcode::SetClosureUpval, &[cb, 0, mods_arr]);
     ir.emit(Opcode::SetClosureUpval, &[cb, 1, id]);
+    ir.emit(Opcode::SetClosureUpval, &[cb, 2, states]);
+    ir.emit(Opcode::SetClosureUpval, &[cb, 3, errors]);
 
     emit_get_id(&mut ir, module, &mut num_ics, p_fn, resolved, "then")?;
     ir.emit(Opcode::Mov, &[call_base, p_fn]);
@@ -351,7 +475,7 @@ pub(crate) fn build_import_lazy_fn(
 
     ir.handler(try_start, try_end, catch_lbl, err);
 
-    let mut max_regs = 16u16;
+    let mut max_regs = 18u16;
     let empty = LineIndex::new("");
     let (code, handlers, _) = ir.finish(1, 1, &mut max_regs, &empty)?;
     Ok(FuncBuild {
@@ -359,22 +483,42 @@ pub(crate) fn build_import_lazy_fn(
         num_regs: max_regs.max(1),
         num_params: 1,
         num_ics,
-        num_upvalues: 3,
+        num_upvalues: 5,
         flags: 0,
         code,
         handlers,
     })
 }
 
-/// Emit `<mod_resolve_ns>()`: returns `mods_arr[id]` from upvalues `[mods_arr, id]`.
+/// Emit `<mod_resolve_ns>()`: if module `id` ended in state 3 (Rejected), rethrow `errors[id]`;
+/// otherwise return `mods_arr[id]` from upvalues `[mods_arr, id, states, errors]`.
 pub(crate) fn build_resolve_ns_fn(module: &mut ModuleBuilder) -> Result<FuncBuild> {
     let mut ir = Ir::default();
-    ir.emit(Opcode::GetUpval, &[0, 0]); // mods_arr
-    ir.emit(Opcode::GetUpval, &[1, 1]); // id
-    ir.emit(Opcode::GetByVal, &[2, 0, 1]);
-    ir.emit(Opcode::Ret, &[2]);
+    let mods_arr = 0u8;
+    let id = 1u8;
+    let states = 2u8;
+    let errors = 3u8;
+    let st = 4u8;
+    let three = 5u8;
+    let out = 6u8;
 
-    let mut max_regs = 3u16;
+    ir.emit(Opcode::GetUpval, &[mods_arr, 0]);
+    ir.emit(Opcode::GetUpval, &[id, 1]);
+    ir.emit(Opcode::GetUpval, &[states, 2]);
+    ir.emit(Opcode::GetUpval, &[errors, 3]);
+
+    let ok_lbl = ir.label();
+    ir.emit(Opcode::GetByVal, &[st, states, id]);
+    ir.emit(Opcode::LoadI8, &[three, 3]);
+    ir.branch(Opcode::JStrictNeq, &[st, three], ok_lbl);
+    ir.emit(Opcode::GetByVal, &[out, errors, id]);
+    ir.emit(Opcode::Throw, &[out]);
+
+    ir.bind(ok_lbl);
+    ir.emit(Opcode::GetByVal, &[out, mods_arr, id]);
+    ir.emit(Opcode::Ret, &[out]);
+
+    let mut max_regs = 7u16;
     let empty = LineIndex::new("");
     let (code, handlers, _) = ir.finish(0, 0, &mut max_regs, &empty)?;
     Ok(FuncBuild {
@@ -382,7 +526,7 @@ pub(crate) fn build_resolve_ns_fn(module: &mut ModuleBuilder) -> Result<FuncBuil
         num_regs: max_regs.max(1),
         num_params: 0,
         num_ics: 0,
-        num_upvalues: 2,
+        num_upvalues: 4,
         flags: 0,
         code,
         handlers,

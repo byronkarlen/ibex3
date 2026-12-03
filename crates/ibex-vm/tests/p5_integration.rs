@@ -393,6 +393,14 @@ globalThis.preCheck = [
     assert!(stats.minor_gc_count > 0, "expected minor GCs under gc_stress");
     assert!(stats.minor_gc_max_us <= stats.minor_gc_total_us);
     assert!(stats.major_gc_max_us <= stats.major_gc_total_us);
+    assert_eq!(
+        stats.minor_gc_buckets.iter().sum::<u64>(),
+        stats.minor_gc_count
+    );
+    assert_eq!(
+        stats.major_gc_buckets.iter().sum::<u64>(),
+        stats.major_gc_count
+    );
 
     // Snapshot round-trip MUST preserve WeakRef targets deterministically!
     let snap = save_snapshot(&mut vm).unwrap();
@@ -423,4 +431,177 @@ globalThis.postCheck = [
     let stats2 = vm2.heap_stats();
     assert!(stats2.major_gc_count >= 2);
     assert!(stats2.major_gc_max_us <= stats2.major_gc_total_us);
+    assert_eq!(
+        stats2.major_gc_buckets.iter().sum::<u64>(),
+        stats2.major_gc_count
+    );
+}
+
+#[test]
+fn date_parse_utf8_overflow_and_calendar_validation_regressions() {
+    let cfg = VmConfig {
+        host_env: HostEnv {
+            clock: HostClock::Fixed(1_736_957_375_000),
+            default_locale: "en-US".to_string(),
+            tz_offset_minutes: 0,
+        },
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(cfg).unwrap();
+    let script = r#"
+const checks = [
+    Number.isNaN(Date.parse("éé 1 2 3")),
+    Number.isNaN(Date.parse("ééé 1 2 2020")),
+    Number.isNaN(Date.parse("1 Jan 400000000 00:00:00")),
+    Number.isNaN(Date.parse("2019-02-29")),
+    Number.isNaN(Date.parse("2019-02-31")),
+    Number.isNaN(Date.parse("2019-04-31")),
+    Number.isNaN(Date.parse("2025-13-01")),
+    new Date(Date.parse("2016-02-29")).toISOString() === "2016-02-29T00:00:00.000Z",
+    new Date(Date.parse("Jan 1 2000")).toISOString() === "2000-01-01T00:00:00.000Z",
+    new Date(Date.parse("Dec 25, 1995")).toISOString() === "1995-12-25T00:00:00.000Z",
+    __ibex_now_ms() === 1736957375000,
+];
+globalThis.dateRegOut = checks.every(Boolean) + ":" + checks.join(",");
+"#;
+    let out = eval_global_str(&mut vm, script, "dateRegOut");
+    assert!(out.starts_with("true:"), "got: {out}");
+}
+
+#[test]
+fn regexp_iu_complement_and_titlecase_matches_node() {
+    let script = r#"
+const res = [
+    /\P{Lu}/iu.test("A"),
+    /^\P{Lu}+$/iu.test("abc"),
+    /[^\p{Lu}]/iu.test("A"),
+    /[^\P{Lu}]/iu.test("A"),
+    /[^\P{Lu}]/iu.test("a"),
+    /\p{Ll}/iu.test("\u01C5"),
+    /\p{Lu}/iu.test("\u01C5"),
+    /\p{Lt}/iu.test("\u01C4"),
+    /\p{Lt}/iu.test("\u01C6"),
+    /\p{Lu}/iu.test("\u017F"),
+].join(",");
+"#;
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ibex_out = eval_global_str(&mut vm, &format!("{script}\nglobalThis.out = res;"), "out");
+    let node = std::process::Command::new("node")
+        .args(["-e", &format!("{script}\nprocess.stdout.write(res);")])
+        .output()
+        .unwrap();
+    assert!(node.status.success());
+    let node_out = String::from_utf8(node.stdout).unwrap();
+    assert_eq!(ibex_out, node_out, "ibex /iu must match Node/V8 exactly");
+    assert_eq!(ibex_out, "true,true,false,false,false,true,true,true,true,true");
+}
+
+#[test]
+fn pillar3_clear_weak_refs_rejects_pending_microtasks() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let src = r#"
+globalThis.done = false;
+globalThis.wr = new WeakRef({ k: 1 });
+globalThis.attach = function (p) {
+    p.then((v) => { globalThis.done = v; });
+};
+"#;
+    let ibc = compile_source(src, &CompileOptions::default()).unwrap();
+    vm.run_module(ibc).unwrap();
+    let (p_val, hp) = vm.create_host_promise(1).unwrap();
+    vm.call_global("attach", &[p_val]).unwrap();
+    // Resolving a host promise queues its `.then(...)` reaction into `roots.microtasks` without draining!
+    vm.resolve_host_promise(&hp, ibex_value::Value::TRUE).unwrap();
+    assert!(
+        vm.clear_weak_refs().is_err(),
+        "clear_weak_refs must refuse while microtasks are pending"
+    );
+    vm.drain_microtasks_stepped_with_fuel(u64::MAX).unwrap();
+    let done_v = vm.get_global("done");
+    assert_eq!(vm.format_value(done_v), "true");
+    assert_eq!(vm.clear_weak_refs().unwrap(), 1);
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn intl_ecma402_regressions_bounded_cache_and_snapshot_restore() {
+    let make_cfg = || VmConfig {
+        host_env: HostEnv {
+            clock: HostClock::Fixed(1_736_957_375_000),
+            default_locale: "en-US".to_string(),
+            tz_offset_minutes: 0,
+        },
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(make_cfg()).unwrap();
+    let script = r#"
+let utf8TzErr = "";
+try { new Intl.DateTimeFormat("en", { timeZone: "+1é1" }); } catch (e) { utf8TzErr = e.name; }
+let mixErr = "";
+try { new Intl.DateTimeFormat("en", { dateStyle: "short", year: "numeric" }); } catch (e) { mixErr = e.name; }
+
+const nfRound = new Intl.NumberFormat("en", { maximumFractionDigits: 0 });
+const nfUsd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const nfUsd0 = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+const dtfDef = new Intl.DateTimeFormat("en-US");
+const dtf2d = new Intl.DateTimeFormat("en-US", { year: "2-digit", month: "numeric", day: "numeric" });
+const dtfY2 = new Intl.DateTimeFormat("en-US", { year: "2-digit" });
+const dtfFull = new Intl.DateTimeFormat("en-US", { dateStyle: "full" });
+const dtfLong = new Intl.DateTimeFormat("en-US", { dateStyle: "long" });
+const d = new Date(1736957375000);
+
+// Bound `.format` passes `[1.5, 2.5].map(nf.format)` and detached `const f = dtf.format; f(d)`
+const boundNf = [1.5, 2.5].map(nfRound.format).join(",");
+const detDtf = dtfDef.format;
+const boundDtf = detDtf(d);
+
+// Stress cache eviction with 150 distinct formatters (cache must stay bounded <= 64)
+for (let i = 0; i < 150; i++) {
+    const frac = i % 20;
+    const loc = (i % 2 === 0) ? "en-US" : "de-DE";
+    new Intl.NumberFormat(loc, { minimumFractionDigits: frac, maximumFractionDigits: frac });
+    new Intl.DateTimeFormat(loc, { timeZone: "+" + String(i % 24).padStart(2, "0") + ":00" });
+}
+
+globalThis.savedNf = nfUsd;
+globalThis.savedDtf = dtfFull;
+globalThis.intlRegOut = [
+    utf8TzErr,
+    mixErr,
+    (2.5).toLocaleString("en", { maximumFractionDigits: 0 }),
+    (1.225).toLocaleString("en", { maximumFractionDigits: 2 }),
+    nfUsd.format(0.125),
+    nfUsd0.format(12.6),
+    dtfDef.format(d),
+    dtf2d.format(d),
+    dtfY2.format(d),
+    dtfFull.format(d),
+    dtfLong.format(d),
+    boundNf,
+    boundDtf,
+    nfRound.format === nfRound.format,
+].join("|");
+"#;
+    let out = eval_global_str(&mut vm, script, "intlRegOut");
+    assert_eq!(
+        out,
+        "RangeError|TypeError|3|1.23|$0.13|$13|1/15/2025|1/15/25|25|Wednesday, January 15, 2025|January 15, 2025|2,3|1/15/2025|true"
+    );
+    let (nf_len, dtf_len) = vm.intl_cache_len();
+    assert!(nf_len <= 64 && dtf_len <= 64, "Intl cache must stay bounded: ({nf_len}, {dtf_len})");
+
+    // Snapshot restore into a fresh VM (empty IntlState) must rebuild formatters cleanly!
+    let snap = save_snapshot(&mut vm).unwrap();
+    let mut vm2 = restore_snapshot(&snap, make_cfg()).unwrap();
+    assert_eq!(vm2.intl_cache_len(), (0, 0));
+    let post = eval_global_str(
+        &mut vm2,
+        r#"
+const d = new Date(1736957375000);
+const f = globalThis.savedNf.format;
+globalThis.postSnap = f(0.125) + "|" + globalThis.savedDtf.format(d) + "|" + globalThis.savedNf.resolvedOptions().currency;
+"#,
+        "postSnap",
+    );
+    assert_eq!(post, "$0.13|Wednesday, January 15, 2025|USD");
 }

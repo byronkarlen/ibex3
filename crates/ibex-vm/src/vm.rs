@@ -996,6 +996,11 @@ impl Vm {
         self.heap.stats()
     }
 
+    #[cfg(feature = "intl")]
+    pub fn intl_cache_len(&self) -> (usize, usize) {
+        self.intl_state.cache_len()
+    }
+
     /// Explicit deterministic between-turn `WeakRef` clearing checkpoint:
     /// runs a compacting major GC treating `WeakRef` target slots as weak after the strong +
     /// ephemeron fixpoint, clears unmarked targets to `undefined`, and rewrites surviving targets
@@ -1005,9 +1010,12 @@ impl Vm {
     ///
     /// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — Vm::clear_weak_refs()
     pub fn clear_weak_refs(&mut self) -> Result<usize, VmError> {
-        if self.is_module_paused_or_active() {
+        if self.is_module_paused_or_active()
+            || self.state.pad0 != crate::fuel::TURN_IDLE
+            || !self.roots.microtasks.is_empty()
+        {
             return Err(VmError::Internal(
-                "cannot clear WeakRefs while JS module frame is active or fuel-paused".into(),
+                "cannot clear WeakRefs while JS execution or microtasks are pending".into(),
             ));
         }
         self.sync_heap_from_state();

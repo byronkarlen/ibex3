@@ -21,7 +21,7 @@ pub use gc::{
     DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, ExternalPayload, Heap, HostArena,
     LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, SlotVisitor, TEMPLATE_END,
 };
-pub use gc_telemetry::{HeapStats, scan_cell_pointers};
+pub use gc_telemetry::{GC_HIST_BUCKETS, HeapStats, pause_bucket_index, scan_cell_pointers};
 
 #[cfg(test)]
 mod tests {

@@ -84,6 +84,71 @@ impl UnicodeProperty {
         }
     }
 
+    /// Match this property (with optional `\P` negation) under `/iu` Unicode simple case-folding:
+    /// per ES2024, `\P{X}` complements BEFORE case closure, so `cp` matches iff `cp` or any
+    /// simple-case-folding equivalent `x` satisfies `self.matches(x) != negated`.
+    #[inline]
+    pub fn matches_with_case(self, cp: u32, negated: bool, icase: bool) -> bool {
+        if self.matches(cp) != negated {
+            return true;
+        }
+        if !icase {
+            return false;
+        }
+        // Check multi-way Unicode Simple Case Folding equivalence classes first.
+        let special: &[u32] = match cp {
+            0x0053 | 0x0073 | 0x017F => &[0x0053, 0x0073, 0x017F],
+            0x004B | 0x006B | 0x212A => &[0x004B, 0x006B, 0x212A],
+            0x00C5 | 0x00E5 | 0x212B => &[0x00C5, 0x00E5, 0x212B],
+            0x01C4..=0x01C6 => &[0x01C4, 0x01C5, 0x01C6],
+            0x01C7..=0x01C9 => &[0x01C7, 0x01C8, 0x01C9],
+            0x01CA..=0x01CC => &[0x01CA, 0x01CB, 0x01CC],
+            0x01F1..=0x01F3 => &[0x01F1, 0x01F2, 0x01F3],
+            0x0392 | 0x03B2 | 0x03D0 => &[0x0392, 0x03B2, 0x03D0],
+            0x0395 | 0x03B5 | 0x03F5 => &[0x0395, 0x03B5, 0x03F5],
+            0x0398 | 0x03B8 | 0x03D1 | 0x03F4 => &[0x0398, 0x03B8, 0x03D1, 0x03F4],
+            0x0399 | 0x03B9 | 0x1FBE => &[0x0399, 0x03B9, 0x1FBE],
+            0x039A | 0x03BA | 0x03F0 => &[0x039A, 0x03BA, 0x03F0],
+            0x039C | 0x03BC | 0x00B5 => &[0x039C, 0x03BC, 0x00B5],
+            0x03A0 | 0x03C0 | 0x03D6 => &[0x03A0, 0x03C0, 0x03D6],
+            0x03A1 | 0x03C1 | 0x03F1 => &[0x03A1, 0x03C1, 0x03F1],
+            0x03A3 | 0x03C3 | 0x03C2 => &[0x03A3, 0x03C3, 0x03C2],
+            0x03A6 | 0x03C6 | 0x03D5 => &[0x03A6, 0x03C6, 0x03D5],
+            0x03A9 | 0x03C9 | 0x2126 => &[0x03A9, 0x03C9, 0x2126],
+            0x1E60 | 0x1E61 | 0x1E9B => &[0x1E60, 0x1E61, 0x1E9B],
+            _ => &[],
+        };
+        if !special.is_empty() {
+            return special.iter().any(|&v| self.matches(v) != negated);
+        }
+        // Greek extended prosgegrammeni / ypogegrammeni (Ll <-> Lt pairs)
+        if (0x1F80..=0x1FAF).contains(&cp) {
+            let peer = if ((cp - 0x1F80) & 0xF) < 8 { cp + 8 } else { cp - 8 };
+            if self.matches(peer) != negated {
+                return true;
+            }
+        }
+        let Some(ch) = char::from_u32(cp) else {
+            return false;
+        };
+        // Only single-code-point simple case mappings participate in ES2024 RegExp /iu!
+        let mut lo = ch.to_lowercase();
+        if let (Some(c1), None) = (lo.next(), lo.next()) {
+            let v = c1 as u32;
+            if v != cp && self.matches(v) != negated {
+                return true;
+            }
+        }
+        let mut up = ch.to_uppercase();
+        if let (Some(c1), None) = (up.next(), up.next()) {
+            let v = c1 as u32;
+            if v != cp && self.matches(v) != negated {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Test whether Unicode code point `cp` satisfies this property.
     #[inline]
     pub fn matches(self, cp: u32) -> bool {

@@ -26,7 +26,7 @@ function findBin(name) {
 
 function parseStats(stderr) {
   const m = stderr.match(
-    /minor_gcs=(\d+)\s+minor_gc_total_us=(\d+)\s+minor_gc_max_us=(\d+)\s+major_gcs=(\d+)\s+major_gc_total_us=(\d+)\s+major_gc_max_us=(\d+)/,
+    /minor_gcs=(\d+)\s+minor_gc_total_us=(\d+)\s+minor_gc_max_us=(\d+)\s+minor_gc_buckets=([0-9,]+)\s+major_gcs=(\d+)\s+major_gc_total_us=(\d+)\s+major_gc_max_us=(\d+)\s+major_gc_buckets=([0-9,]+)/,
   );
   if (!m) {
     throw new Error(`Could not parse --stats output from stderr:\n${stderr}`);
@@ -35,26 +35,43 @@ function parseStats(stderr) {
     minorCount: Number(m[1]),
     minorTotalUs: Number(m[2]),
     minorMaxUs: Number(m[3]),
-    majorCount: Number(m[4]),
-    majorTotalUs: Number(m[5]),
-    majorMaxUs: Number(m[6]),
+    minorBuckets: m[4].split(',').map(Number),
+    majorCount: Number(m[5]),
+    majorTotalUs: Number(m[6]),
+    majorMaxUs: Number(m[7]),
+    majorBuckets: m[8].split(',').map(Number),
   };
 }
 
-function percentile(sorted, p) {
-  if (sorted.length === 0) return 0;
-  const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
-  return sorted[idx];
+// Fixed log2 microsecond histogram buckets:
+// bucket 0: <1us; bucket k (1..22): [2^(k-1), 2^k) us; bucket 23: >=2^22 us.
+function bucketUpperUs(idx, observedMaxUs) {
+  if (idx === 0) return Math.min(1, observedMaxUs);
+  const upper = 2 ** idx;
+  return Math.min(upper, observedMaxUs);
 }
 
-function summarize(samples) {
-  const sorted = [...samples].sort((a, b) => a - b);
+function summarizeHistogram(buckets, totalUs, maxUs) {
+  const total = buckets.reduce((a, b) => a + b, 0);
+  if (total === 0) {
+    return { n: 0, avg: 0, p50: 0, p95: 0, p99: 0, max: 0 };
+  }
+  const pct = (p) => {
+    const target = Math.ceil((p / 100) * total);
+    let acc = 0;
+    for (let i = 0; i < buckets.length; i++) {
+      acc += buckets[i];
+      if (acc >= target) return bucketUpperUs(i, maxUs);
+    }
+    return maxUs;
+  };
   return {
-    n: sorted.length,
-    p50: percentile(sorted, 50),
-    p95: percentile(sorted, 95),
-    p99: percentile(sorted, 99),
-    max: sorted.length ? sorted[sorted.length - 1] : 0,
+    n: total,
+    avg: Math.round(totalUs / total),
+    p50: pct(50),
+    p95: pct(95),
+    p99: pct(99),
+    max: maxUs,
   };
 }
 
@@ -117,12 +134,12 @@ try {
     const c2 = spawnSync(ibex3c, [majorSrcPath, '-o', majorIbcPath], { encoding: 'utf8' });
     if (c2.status !== 0) throw new Error(`ibex3c failed: ${c2.stderr}`);
 
-    const minorAvgSamples = [];
-    const minorMaxSamples = [];
-    const majorAvgSamples = [];
-    const majorMaxSamples = [];
-    let totalMinorCount = 0;
-    let totalMajorCount = 0;
+    const minorBuckets = new Array(24).fill(0);
+    const majorBuckets = new Array(24).fill(0);
+    let totalMinorUs = 0;
+    let totalMajorUs = 0;
+    let maxMinorUs = 0;
+    let maxMajorUs = 0;
 
     const generousCapMb = Math.max(64, liveMiB * 4);
     for (let t = 0; t < trials; t++) {
@@ -133,11 +150,11 @@ try {
       );
       if (r1.status !== 0) throw new Error(`ibex3 minor run (${liveMiB} MiB) failed: ${r1.stderr}`);
       const s1 = parseStats(r1.stderr);
-      if (s1.minorCount > 0) {
-        totalMinorCount += s1.minorCount;
-        minorAvgSamples.push(Math.round(s1.minorTotalUs / s1.minorCount));
-        minorMaxSamples.push(s1.minorMaxUs);
+      for (let i = 0; i < minorBuckets.length; i++) {
+        minorBuckets[i] += s1.minorBuckets[i] || 0;
       }
+      totalMinorUs += s1.minorTotalUs;
+      if (s1.minorMaxUs > maxMinorUs) maxMinorUs = s1.minorMaxUs;
 
       const r2 = spawnSync(
         ibex3,
@@ -146,24 +163,22 @@ try {
       );
       if (r2.status !== 0) throw new Error(`ibex3 major run (${liveMiB} MiB) failed: ${r2.stderr}`);
       const s2 = parseStats(r2.stderr);
-      if (s2.majorCount > 0) {
-        totalMajorCount += s2.majorCount;
-        majorAvgSamples.push(Math.round(s2.majorTotalUs / s2.majorCount));
-        majorMaxSamples.push(s2.majorMaxUs);
+      for (let i = 0; i < majorBuckets.length; i++) {
+        majorBuckets[i] += s2.majorBuckets[i] || 0;
       }
+      totalMajorUs += s2.majorTotalUs;
+      if (s2.majorMaxUs > maxMajorUs) maxMajorUs = s2.majorMaxUs;
     }
 
-    const minorHist = summarize(minorMaxSamples);
-    const majorHist = summarize(majorMaxSamples);
-    const minorAvg = summarize(minorAvgSamples);
-    const majorAvg = summarize(majorAvgSamples);
+    const minorHist = summarizeHistogram(minorBuckets, totalMinorUs, maxMinorUs);
+    const majorHist = summarizeHistogram(majorBuckets, totalMajorUs, maxMajorUs);
 
-    results.push({ liveMiB, totalMinorCount, minorAvg, minorHist, totalMajorCount, majorAvg, majorHist });
+    results.push({ liveMiB, minorHist, majorHist });
     console.log(
-      `[live=${String(liveMiB).padStart(2)} MiB] MINOR (n=${String(totalMinorCount).padStart(4)}): avg_p50=${minorAvg.p50}us max_p50=${minorHist.p50}us max_p95=${minorHist.p95}us max_p99=${minorHist.p99}us max=${minorHist.max}us`,
+      `[live=${String(liveMiB).padStart(2)} MiB] MINOR (n=${String(minorHist.n).padStart(4)}): avg=${minorHist.avg}us p50<=${minorHist.p50}us p95<=${minorHist.p95}us p99<=${minorHist.p99}us max=${minorHist.max}us`,
     );
     console.log(
-      `[live=${String(liveMiB).padStart(2)} MiB] MAJOR (n=${String(totalMajorCount).padStart(4)}): avg_p50=${majorAvg.p50}us max_p50=${majorHist.p50}us max_p95=${majorHist.p95}us max_p99=${majorHist.p99}us max=${majorHist.max}us`,
+      `[live=${String(liveMiB).padStart(2)} MiB] MAJOR (n=${String(majorHist.n).padStart(4)}): avg=${majorHist.avg}us p50<=${majorHist.p50}us p95<=${majorHist.p95}us p99<=${majorHist.p99}us max=${majorHist.max}us`,
     );
   }
 } finally {

@@ -44,7 +44,10 @@ pub fn call_builtin(
             Ok(Value::UNDEFINED)
         }
         BuiltinId::NowMs => {
-            let ms = vm.start_instant.elapsed().as_secs_f64() * 1000.0;
+            let ms = match vm.host_env.clock {
+                crate::host::HostClock::System => vm.start_instant.elapsed().as_secs_f64() * 1000.0,
+                _ => vm.host_env.clock.now_ms() as f64,
+            };
             Ok(Value::from_f64(ms))
         }
         BuiltinId::DateNow => Ok(Value::from_f64(vm.host_env.clock.now_ms() as f64)),

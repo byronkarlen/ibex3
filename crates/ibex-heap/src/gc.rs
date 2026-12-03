@@ -15,7 +15,7 @@ use crate::cell::{
     WeakRefCell, align8, cell_byte_size, string_inline_size,
 };
 pub use crate::gc_telemetry::scan_cell_pointers;
-use crate::gc_telemetry::{HeapStats, resolve_weak_refs_after_major};
+use crate::gc_telemetry::{HeapStats, PauseTelemetry, resolve_weak_refs_after_major};
 use ibex_value::{HeapPtr32, SmallValue, Value};
 use std::time::Instant;
 
@@ -130,10 +130,8 @@ pub struct Heap {
     pub gc_stress: bool,
     pub minor_gcs: u64,
     pub major_gcs: u64,
-    pub minor_gc_total_us: u64,
-    pub minor_gc_max_us: u64,
-    pub major_gc_total_us: u64,
-    pub major_gc_max_us: u64,
+    minor_telemetry: PauseTelemetry,
+    major_telemetry: PauseTelemetry,
 }
 
 #[cfg(test)]
@@ -183,10 +181,8 @@ impl Heap {
             gc_stress,
             minor_gcs: 0,
             major_gcs: 0,
-            minor_gc_total_us: 0,
-            minor_gc_max_us: 0,
-            major_gc_total_us: 0,
-            major_gc_max_us: 0,
+            minor_telemetry: PauseTelemetry::default(),
+            major_telemetry: PauseTelemetry::default(),
         })
     }
 
@@ -196,12 +192,16 @@ impl Heap {
     #[inline]
     pub fn stats(&self) -> HeapStats {
         HeapStats {
-            minor_gc_count: self.minor_gcs,
-            minor_gc_total_us: self.minor_gc_total_us,
-            minor_gc_max_us: self.minor_gc_max_us,
-            major_gc_count: self.major_gcs,
-            major_gc_total_us: self.major_gc_total_us,
-            major_gc_max_us: self.major_gc_max_us,
+            minor_gc_count: self.minor_telemetry.count,
+            minor_gc_total_ns: self.minor_telemetry.total_ns,
+            minor_gc_total_us: self.minor_telemetry.total_us(),
+            minor_gc_max_us: self.minor_telemetry.max_us,
+            minor_gc_buckets: self.minor_telemetry.buckets,
+            major_gc_count: self.major_telemetry.count,
+            major_gc_total_ns: self.major_telemetry.total_ns,
+            major_gc_total_us: self.major_telemetry.total_us(),
+            major_gc_max_us: self.major_telemetry.max_us,
+            major_gc_buckets: self.major_telemetry.buckets,
         }
     }
 
@@ -582,7 +582,6 @@ impl Heap {
             return Err(OutOfMemory);
         }
         let t0 = Instant::now();
-        self.minor_gcs += 1;
         let scan_start = self.old_ptr;
         let mut oom = false;
 
@@ -706,13 +705,9 @@ impl Heap {
         }
 
         if oom {
-            let minor_us = t0.elapsed().as_micros() as u64;
-            self.minor_gc_total_us = self.minor_gc_total_us.saturating_add(minor_us);
-            if minor_us > self.minor_gc_max_us {
-                self.minor_gc_max_us = minor_us;
-            }
-            // Old gen filled during minor evacuation -> fall back to full major GC.
-            return self.collect_major(roots);
+            // Old gen filled during minor evacuation -> escalate to full major GC using the
+            // same pause start instant so the stop-the-world pause is recorded once (as major).
+            return self.collect_major_inner(roots, false, t0).map(|_| ());
         }
 
         // Reset nursery bump pointer! Dead nursery cells cost zero work.
@@ -722,11 +717,8 @@ impl Heap {
         if cfg!(debug_assertions) || self.gc_stress {
             self.poison_range(self.nursery_start, old_nursery_ptr);
         }
-        let minor_us = t0.elapsed().as_micros() as u64;
-        self.minor_gc_total_us = self.minor_gc_total_us.saturating_add(minor_us);
-        if minor_us > self.minor_gc_max_us {
-            self.minor_gc_max_us = minor_us;
-        }
+        self.minor_gcs += 1;
+        self.minor_telemetry.record(t0.elapsed().as_nanos() as u64);
         Ok(())
     }
 
@@ -763,7 +755,7 @@ impl Heap {
     /// into the alternate old semi-space, sweeps unmarked external payloads, and advises OS on freed pages.
     /// Live `WeakRef` targets are treated as strong roots for 100% deterministic execution.
     pub fn collect_major(&mut self, roots: &mut dyn RootVisitor) -> Result<(), OutOfMemory> {
-        self.collect_major_inner(roots, false).map(|_| ())
+        self.collect_major_inner(roots, false, Instant::now()).map(|_| ())
     }
 
     /// Explicit between-turn checkpoint major GC that traces `WeakRef` targets weakly after the
@@ -775,18 +767,18 @@ impl Heap {
         &mut self,
         roots: &mut dyn RootVisitor,
     ) -> Result<usize, OutOfMemory> {
-        self.collect_major_inner(roots, true)
+        self.collect_major_inner(roots, true, Instant::now())
     }
 
     fn collect_major_inner(
         &mut self,
         roots: &mut dyn RootVisitor,
         clear_weak_refs: bool,
+        t0: Instant,
     ) -> Result<usize, OutOfMemory> {
         if self.poisoned {
             return Err(OutOfMemory);
         }
-        let t0 = Instant::now();
         self.major_gcs += 1;
         let (to_start, from_start) = if self.old_in_b {
             (self.old_a_start, self.old_b_start)
@@ -964,11 +956,7 @@ impl Heap {
         };
 
         if oom {
-            let major_us = t0.elapsed().as_micros() as u64;
-            self.major_gc_total_us = self.major_gc_total_us.saturating_add(major_us);
-            if major_us > self.major_gc_max_us {
-                self.major_gc_max_us = major_us;
-            }
+            self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
             // Evacuation aborted mid-flight after flipping spaces and forwarding earlier roots.
             // Preserve source state (do not sweep externals, advise from-space away, or rewind
             // nursery_ptr) and terminally poison this heap before returning OutOfMemory.
@@ -1004,11 +992,7 @@ impl Heap {
                 .advise_dontneed(from_start as usize, (prev_old_ptr - from_start) as usize);
         }
 
-        let major_us = t0.elapsed().as_micros() as u64;
-        self.major_gc_total_us = self.major_gc_total_us.saturating_add(major_us);
-        if major_us > self.major_gc_max_us {
-            self.major_gc_max_us = major_us;
-        }
+        self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
         if self.charged_bytes() > self.max_heap_bytes {
             return Err(OutOfMemory);
         }

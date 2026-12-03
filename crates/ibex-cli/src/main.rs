@@ -53,6 +53,18 @@ fn parse_fuel_value(raw: &str) -> Result<u64, String> {
         .map_err(|e| format!("invalid --fuel value {raw:?}: {e}"))
 }
 
+fn parse_max_heap_mb(raw: &str) -> Result<usize, String> {
+    let mb = raw
+        .parse::<usize>()
+        .map_err(|e| format!("invalid --max-heap-mb value {raw:?}: {e}"))?;
+    if !(1..=2047).contains(&mb) {
+        return Err(format!(
+            "invalid --max-heap-mb value {mb}: must be in 1..=2047 (32-bit cage limit)"
+        ));
+    }
+    Ok(mb)
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut opts = CliOptions::default();
 
@@ -78,20 +90,14 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--max-heap-mb" => {
                 if i + 1 >= args.len() {
-                    return Err("--max-heap-mb requires a positive integer value".to_string());
+                    return Err("--max-heap-mb requires an integer in 1..=2047".to_string());
                 }
                 i += 1;
-                let mb = args[i]
-                    .parse::<usize>()
-                    .map_err(|e| format!("invalid --max-heap-mb value {:?}: {e}", args[i]))?;
-                opts.max_heap_mb = Some(mb);
+                opts.max_heap_mb = Some(parse_max_heap_mb(&args[i])?);
             }
             arg if arg.starts_with("--max-heap-mb=") => {
                 let raw = &arg["--max-heap-mb=".len()..];
-                let mb = raw
-                    .parse::<usize>()
-                    .map_err(|e| format!("invalid --max-heap-mb value {raw:?}: {e}"))?;
-                opts.max_heap_mb = Some(mb);
+                opts.max_heap_mb = Some(parse_max_heap_mb(raw)?);
             }
             "--load-snapshot" | "--snapshot" => {
                 if i + 1 >= args.len() {
@@ -401,14 +407,19 @@ fn main() {
     }
     if print_stats {
         let gs = vm.heap_stats();
+        let fmt_buckets = |b: &[u64]| -> String {
+            b.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
+        };
         eprintln!(
-            "stats: minor_gcs={} minor_gc_total_us={} minor_gc_max_us={} major_gcs={} major_gc_total_us={} major_gc_max_us={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={}",
+            "stats: minor_gcs={} minor_gc_total_us={} minor_gc_max_us={} minor_gc_buckets={} major_gcs={} major_gc_total_us={} major_gc_max_us={} major_gc_buckets={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={}",
             gs.minor_gc_count,
             gs.minor_gc_total_us,
             gs.minor_gc_max_us,
+            fmt_buckets(&gs.minor_gc_buckets),
             gs.major_gc_count,
             gs.major_gc_total_us,
             gs.major_gc_max_us,
+            fmt_buckets(&gs.major_gc_buckets),
             vm.slow_get_by_id_cnt,
             vm.slow_put_by_id_cnt,
             vm.slow_new_obj_cnt,
@@ -516,6 +527,30 @@ mod tests {
                 err.contains("--features inspect"),
                 "error should guide rebuilding with --features inspect, got: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn cli_max_heap_mb_validates_range() {
+        for (argv, expected) in [
+            (s(&["--max-heap-mb", "1", "mod.ibc"]), 1usize),
+            (s(&["--max-heap-mb=2047", "mod.ibc"]), 2047usize),
+        ] {
+            match parse_cli_args(&argv).unwrap() {
+                CliAction::Run(opts) => assert_eq!(opts.max_heap_mb, Some(expected)),
+                CliAction::Help => panic!("expected Run"),
+            }
+        }
+        for bad in [
+            s(&["--max-heap-mb", "0", "mod.ibc"]),
+            s(&["--max-heap-mb=0", "mod.ibc"]),
+            s(&["--max-heap-mb=2048", "mod.ibc"]),
+            s(&["--max-heap-mb", "999999", "mod.ibc"]),
+            s(&["--max-heap-mb", "abc", "mod.ibc"]),
+            s(&["mod.ibc", "--max-heap-mb"]),
+        ] {
+            let err = parse_cli_args(&bad).expect_err(&format!("expected error for {bad:?}"));
+            assert!(err.contains("--max-heap-mb"), "got: {err}");
         }
     }
 }

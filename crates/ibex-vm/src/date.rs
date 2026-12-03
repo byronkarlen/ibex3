@@ -270,10 +270,23 @@ pub(crate) fn parse_date_string(raw: &str, tz_min: i32) -> f64 {
     if let Some(ms) = parse_iso8601(s, tz_min) {
         return time_clip(ms);
     }
-    if let Some(ms) = parse_rfc2822_or_to_string(s) {
+    if let Some(ms) = parse_rfc2822_or_to_string(s, tz_min) {
         return time_clip(ms);
     }
     f64::NAN
+}
+
+#[inline]
+fn is_valid_civil_date(year: i64, month: i64, day: i64) -> bool {
+    if !(-1_000_000..=1_000_000).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
+        return false;
+    }
+    let d = days_from_civil(year, month, day);
+    let (ry, rm, rd) = civil_from_days(d);
+    (ry as i64) == year && (rm as i64) == month && (rd as i64) == day
 }
 
 fn parse_digits(bytes: &[u8], pos: &mut usize, count: usize) -> Option<i64> {
@@ -323,10 +336,14 @@ fn parse_iso8601(s: &str, tz_min: i32) -> Option<f64> {
         }
     }
 
+    if !is_valid_civil_date(year, month, day) {
+        return None;
+    }
+
     if pos == b.len() {
         // Date-only ISO form is ALWAYS UTC per ES262!
         let d = days_from_civil(year, month, day);
-        return Some((d * MS_PER_DAY) as f64);
+        return Some((d as f64) * (MS_PER_DAY as f64));
     }
 
     if !matches!(b[pos], b'T' | b't' | b' ') {
@@ -400,42 +417,37 @@ fn parse_iso8601(s: &str, tz_min: i32) -> Option<f64> {
     };
 
     let d = days_from_civil(year, month, day);
-    let utc = d * MS_PER_DAY
-        + hour * MS_PER_HOUR
-        + minute * MS_PER_MINUTE
-        + second * MS_PER_SECOND
-        + ms
-        - offset_ms;
-    Some(utc as f64)
+    let utc = make_date(
+        d as f64,
+        make_time(hour as f64, minute as f64, second as f64, ms as f64),
+    ) - (offset_ms as f64);
+    Some(utc)
 }
 
 fn month_name_to_num(s: &str) -> Option<i64> {
-    if s.len() < 3 {
-        return None;
-    }
-    let p = &s[..3];
+    let prefix = s.as_bytes().get(..3)?;
     for (idx, &m) in MONTHS.iter().enumerate() {
-        if p.eq_ignore_ascii_case(m) {
+        if prefix.eq_ignore_ascii_case(m.as_bytes()) {
             return Some((idx + 1) as i64);
         }
     }
     None
 }
 
-fn parse_rfc2822_or_to_string(s: &str) -> Option<f64> {
-    // Supports "Thu, 01 Jan 1970 00:00:00 GMT" and "Thu Jan 01 1970 00:00:00 GMT+0000 (...)"
+fn parse_rfc2822_or_to_string(s: &str, tz_min: i32) -> Option<f64> {
+    // Supports "Thu, 01 Jan 1970 00:00:00 GMT", "Thu Jan 01 1970 00:00:00 GMT+0000 (...)",
+    // and 3-token forms like "Jan 1 2000" / "Dec 25, 1995".
     let cleaned = s.split('(').next()?.trim();
     let tokens: Vec<&str> = cleaned
         .split(|c: char| c.is_ascii_whitespace() || c == ',')
         .filter(|t| !t.is_empty())
         .collect();
-    if tokens.len() < 4 {
+    if tokens.len() < 3 {
         return None;
     }
     let mut i = 0;
-    if WEEKDAYS
-        .iter()
-        .any(|w| tokens[0].len() >= 3 && tokens[0][..3].eq_ignore_ascii_case(w))
+    if let Some(prefix) = tokens[0].as_bytes().get(..3)
+        && WEEKDAYS.iter().any(|w| prefix.eq_ignore_ascii_case(w.as_bytes()))
     {
         i = 1;
     }
@@ -454,6 +466,9 @@ fn parse_rfc2822_or_to_string(s: &str) -> Option<f64> {
         let y: i64 = tokens[i + 2].parse().ok()?;
         (d, m, y)
     };
+    if !is_valid_civil_date(year, month, day) {
+        return None;
+    }
     i += 3;
     let (mut hour, mut min, mut sec) = (0i64, 0i64, 0i64);
     if i < tokens.len() && tokens[i].contains(':') {
@@ -463,9 +478,17 @@ fn parse_rfc2822_or_to_string(s: &str) -> Option<f64> {
         if let Some(sp) = parts.next() {
             sec = sp.parse().ok()?;
         }
+        if parts.next().is_some()
+            || !(0..=24).contains(&hour)
+            || !(0..=59).contains(&min)
+            || !(0..=59).contains(&sec)
+            || (hour == 24 && (min != 0 || sec != 0))
+        {
+            return None;
+        }
         i += 1;
     }
-    let mut offset_ms = 0i64;
+    let mut offset_ms = (tz_min as i64) * MS_PER_MINUTE;
     if i < tokens.len() {
         let tz = tokens[i];
         if tz.eq_ignore_ascii_case("GMT") || tz.eq_ignore_ascii_case("UTC") || tz == "Z" {
@@ -481,15 +504,23 @@ fn parse_rfc2822_or_to_string(s: &str) -> Option<f64> {
             if digits.len() == 4 {
                 let oh: i64 = digits[0..2].parse().ok()?;
                 let om: i64 = digits[2..4].parse().ok()?;
+                if oh > 23 || om > 59 {
+                    return None;
+                }
                 offset_ms = sign * (oh * 60 + om) * MS_PER_MINUTE;
+            } else {
+                return None;
             }
+        } else {
+            return None;
         }
     }
     let d = days_from_civil(year, month, day);
-    Some(
-        (d * MS_PER_DAY + hour * MS_PER_HOUR + min * MS_PER_MINUTE + sec * MS_PER_SECOND
-            - offset_ms) as f64,
-    )
+    let utc = make_date(
+        d as f64,
+        make_time(hour as f64, min as f64, sec as f64, 0.0),
+    ) - (offset_ms as f64);
+    Some(utc)
 }
 
 fn adjust_2digit_year(y: f64) -> f64 {

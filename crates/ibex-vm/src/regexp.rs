@@ -239,17 +239,9 @@ impl CharClass {
 
     #[inline]
     fn matches_unicode_props(&self, cp: u32, icase: bool) -> bool {
-        self.unicode_props.iter().any(|&(prop, neg)| {
-            let mut m = prop.matches(cp);
-            if icase && !m && let Some(ch) = char::from_u32(cp) {
-                if ch.is_lowercase() {
-                    m = ch.to_uppercase().any(|u| prop.matches(u as u32));
-                } else if ch.is_uppercase() {
-                    m = ch.to_lowercase().any(|l| prop.matches(l as u32));
-                }
-            }
-            m != neg
-        })
+        self.unicode_props
+            .iter()
+            .any(|&(prop, neg)| prop.matches_with_case(cp, neg, icase))
     }
 
     /// Match a decoded Unicode code point (BMP or supplementary `> 0xFFFF`).

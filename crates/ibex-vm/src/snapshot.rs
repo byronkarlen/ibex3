@@ -30,7 +30,7 @@ use ibex_value::{
 use std::collections::{HashMap, HashSet};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IBS0";
-pub const SNAPSHOT_VERSION: u32 = 4;
+pub const SNAPSHOT_VERSION: u32 = 5;
 const HEADER_LEN: usize = 16; // 4-byte magic + 4-byte version + 8-byte checksum
 
 struct Writer(Vec<u8>);
@@ -1076,7 +1076,11 @@ fn validate_snapshot_image(
             }
             CellKind::WeakRef => {
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 8)?, true, is_object_family, "WeakRef.proto")?;
-                validate_small_value(&cells, SmallValue(rd_u32_le(buf, off + 12)))?;
+                let tv = SmallValue(rd_u32_le(buf, off + 12));
+                if tv != SmallValue::UNDEFINED && !(tv.tag() == STAG_SYM_OR_CAP && !sv_is_host_cap(tv)) {
+                    if tv.tag() != STAG_OBJECT { return Err(verr("invalid IBS0 WeakRef.target kind")); }
+                    validate_ptr_kind(&cells, HeapPtr32::new(tv.0 & !7), false, is_object_family, "WeakRef.target")?;
+                }
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 16)?, true, |k| k == CellKind::Object, "WeakRef.props")?;
             }
         }
