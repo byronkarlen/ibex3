@@ -12,7 +12,7 @@ use crate::builtins::BuiltinId;
 pub use crate::callbacks::{BoundCallback, IterKind, MajorCallbackGc};
 use crate::cap_table::CapTable;
 use crate::collections::SymbolTable;
-use crate::host::{HostEnv, HostRootSlot};
+use crate::host::{AbortHookTable, HostEnv, HostRootSlot};
 use crate::intrinsics::init_intrinsics;
 pub use crate::modules_rt::LoadedModule;
 use crate::object;
@@ -265,6 +265,12 @@ pub struct VmRoots {
     pub empty_str: HeapPtr32,
     pub ascii_chars: Box<[HeapPtr32; 128]>,
     pub iter_proto: HeapPtr32,
+    /// GC-traced, template-relocated, snapshot-persisted internal Web Core realm bridge slots.
+    ///
+    /// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — web_slots realm bridges
+    pub web_slots: [Value; 4],
+    /// Private atom storing `(signal_id, aborted)` metadata on `AbortSignal` instances (`0` = uninstalled).
+    pub abort_signal_atom: u32,
 }
 
 impl RootVisitor for VmRoots {
@@ -339,6 +345,10 @@ impl RootVisitor for VmRoots {
             if slot.live {
                 v.visit_value(&mut slot.value);
             }
+        }
+        // 11. Internal Web Core realm bridge slots.
+        for slot in &mut self.web_slots {
+            v.visit_value(slot);
         }
     }
 
@@ -471,6 +481,9 @@ pub struct Vm {
     #[cfg(feature = "intl")]
     pub(crate) intl_state: crate::intl_bridge::IntlState,
     pub start_instant: std::time::Instant,
+    pub(crate) system_origin_ms: Option<f64>,
+    pub(crate) last_perf_now_ms: f64,
+    pub abort_hooks: std::sync::Arc<AbortHookTable>,
     pub rng_state: u64,
     pub(crate) entropy_draws: u64,
     pub(crate) deadline: Option<std::time::Instant>,
@@ -604,6 +617,8 @@ impl Vm {
                 empty_str: HeapPtr32::NULL,
                 ascii_chars,
                 iter_proto: HeapPtr32::NULL,
+                web_slots: [Value::UNDEFINED; 4],
+                abort_signal_atom: 0,
             },
             shapes: ShapeTable {
                 shapes: Vec::new(),
@@ -630,6 +645,9 @@ impl Vm {
             #[cfg(feature = "intl")]
             intl_state: crate::intl_bridge::IntlState::default(),
             start_instant: std::time::Instant::now(),
+            system_origin_ms: None,
+            last_perf_now_ms: 0.0,
+            abort_hooks: std::sync::Arc::new(AbortHookTable::default()),
             rng_state: 0x9e37_79b9_7f4a_7c15,
             entropy_draws: 0,
             deadline: None,
@@ -1092,19 +1110,6 @@ impl Vm {
         self.host_env.clock.now_ms()
     }
 
-    /// If `val` is a rejected `Promise`, return its rejection reason `Value`.
-    pub fn promise_rejection(&self, val: Value) -> Option<Value> {
-        let ptr = val.as_ptr().filter(|_| val.is_object())?;
-        let pr = unsafe { &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::PromiseCell) };
-        if pr.header.kind() == Some(CellKind::Promise)
-            && pr.header.aux() == crate::promise::PROMISE_REJECTED
-        {
-            Some(self.unpack_small_value(pr.result))
-        } else {
-            None
-        }
-    }
-
     /// Read always-on separate minor/major GC pause telemetry from this realm's heap.
     ///
     /// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — Vm::heap_stats()
@@ -1140,6 +1145,7 @@ impl Vm {
             .heap
             .collect_major_clearing_weak_refs(&mut self.roots)
             .map_err(|_| VmError::OutOfMemory)?;
+        self.shapes.bump_proto_epoch();
         self.sync_state_from_heap();
         Ok(cleared)
     }
@@ -1167,31 +1173,29 @@ impl Vm {
         }
     }
 
-    /// Invoke any callable JS `Value` (JS closure, native builtin, or callable Proxy) — GC-safe!
-    pub fn call_value(
-        &mut self,
-        callee: Value,
-        this_val: Value,
-        args: &[Value],
-    ) -> Result<Value, Value> {
-        if !callee.is_object() {
-            return Err(self.make_type_error("value is not a function"));
-        }
+    /// Invoke any callable JS `Value` via `[[Call]]` (rejecting class constructors).
+    #[inline]
+    pub fn call_value(&mut self, callee: Value, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+        self.call_value_inner(callee, this_val, args, false)
+    }
+    /// Invoke a constructor (`new` / `super()`) preserving `this_val` and allowing class constructors.
+    #[inline]
+    pub fn construct_closure(&mut self, callee: Value, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+        self.call_value_inner(callee, this_val, args, true)
+    }
+    fn call_value_inner(&mut self, callee: Value, this_val: Value, args: &[Value], allow_class_ctor: bool) -> Result<Value, Value> {
+        if !callee.is_object() { return Err(self.make_type_error("value is not a function")); }
         let saved = self.push_root(callee);
         self.push_root(this_val);
         let arg_base = self.roots.handles.len();
-        for &a in args {
-            self.push_root(a);
-        }
+        for &a in args { self.push_root(a); }
         let ptr = self.root_at(saved).as_ptr().unwrap();
         let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
         let n = args.len();
         let mut stack_args = [Value::UNDEFINED; 8];
         let heap_args: Vec<Value>;
         let live_args: &[Value] = if n <= 8 {
-            for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
-                *slot = self.root_at(arg_base + i);
-            }
+            for (i, slot) in stack_args.iter_mut().enumerate().take(n) { *slot = self.root_at(arg_base + i); }
             &stack_args[..n]
         } else {
             heap_args = (0..n).map(|i| self.root_at(arg_base + i)).collect();
@@ -1203,6 +1207,14 @@ impl Vm {
                     let cl = &*(self.heap.ptr_to_raw(ptr) as *const ClosureCell);
                     (cl.header.extra, cl.module_id)
                 };
+                if !allow_class_ctor
+                    && let Some(m) = self.modules.get(mod_id as usize)
+                    && let Some(fm) = m.func_metas.get(fn_id as usize)
+                    && (fm.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0
+                {
+                    self.pop_roots(saved);
+                    return Err(self.make_type_error("Class constructor cannot be invoked without 'new'"));
+                }
                 let code_ptr = match self.ensure_verified_in(mod_id, fn_id) {
                     Ok(p) => p,
                     Err(e) => {
@@ -1333,6 +1345,9 @@ impl Vm {
                 num_regs: num_regs as u16,
                 dst_reg: 0,
                 call_len: 0,
+                argc: args.len().min(u16::MAX as usize) as u16,
+                pad0: 0,
+                pad1: 0,
             };
         }
         if self.profiler.is_some() {

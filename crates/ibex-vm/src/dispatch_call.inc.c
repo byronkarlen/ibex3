@@ -136,7 +136,7 @@
     OP_LABEL(OP_CALL, call) {
         uint8_t dst = ip[1], base = ip[2], argc = ip[3];
         uint64_t callee_v = regs[base];
-        TRY_CALL_CLOSURE(callee_v, regs[base + 1], ip + OP_LEN_CALL, dst, OP_LEN_CALL, 1, {
+        TRY_CALL_CLOSURE(callee_v, regs[base + 1], ip + OP_LEN_CALL, dst, OP_LEN_CALL, argc, 1, {
             uint32_t ncopy = argc < nregs ? argc : nregs;
             if (__builtin_expect(ncopy <= 3u, 1)) {
                 if (ncopy >= 1u) new_regs[0] = regs[base + 2];
@@ -193,7 +193,7 @@
     OP_LABEL(OP_CALL0, call0) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
-        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL0, dst, OP_LEN_CALL0, 1, {
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL0, dst, OP_LEN_CALL0, 0u, 1, {
             if (nregs == 1u) { new_regs[0] = ETAG_UNDEFINED; }
             else if (nregs == 2u) { new_regs[0] = ETAG_UNDEFINED; new_regs[1] = ETAG_UNDEFINED; }
             else { fill_undef_regs(new_regs, 0, nregs); }
@@ -207,7 +207,7 @@
     OP_LABEL(OP_CALL1, call1) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
-        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL1, dst, OP_LEN_CALL1, 1, {
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL1, dst, OP_LEN_CALL1, 1u, 1, {
             new_regs[0] = regs[ip[3]];
             if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
         });
@@ -220,7 +220,7 @@
     OP_LABEL(OP_CALL2, call2) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
-        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL2, dst, OP_LEN_CALL2, 1, {
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL2, dst, OP_LEN_CALL2, 2u, 1, {
             new_regs[0] = regs[ip[3]];
             if (__builtin_expect(nregs >= 2u, 1)) {
                 new_regs[1] = regs[ip[4]];
@@ -237,7 +237,7 @@
     OP_LABEL(OP_CALL3, call3) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
-        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL3, dst, OP_LEN_CALL3, 1, {
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL3, dst, OP_LEN_CALL3, 3u, 1, {
             if (__builtin_expect(nregs >= 3u, 1)) {
                 new_regs[0] = regs[ip[3]]; new_regs[1] = regs[ip[4]]; new_regs[2] = regs[ip[5]];
                 if (nregs > 3u) fill_undef_regs(new_regs, 3u, nregs);
@@ -263,7 +263,7 @@
             ov = ov_tmp;
             CHECK_SLOW_STATUS();
         }
-        TRY_CALL_CLOSURE(callee_v, ov, ip + OP_LEN_CALL_PROP0, dst, OP_LEN_CALL_PROP0, 0, {
+        TRY_CALL_CLOSURE(callee_v, ov, ip + OP_LEN_CALL_PROP0, dst, OP_LEN_CALL_PROP0, 0u, 0, {
             if (nregs == 1u) { new_regs[0] = ETAG_UNDEFINED; }
             else if (nregs == 2u) { new_regs[0] = ETAG_UNDEFINED; new_regs[1] = ETAG_UNDEFINED; }
             else { fill_undef_regs(new_regs, 0, nregs); }

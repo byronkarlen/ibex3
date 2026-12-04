@@ -570,37 +570,60 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     }
     vm.roots.intrinsics.array_buffer_ctor =
         alloc_native_fn(vm, BuiltinId::ArrayBufferCtor as u32, "ArrayBuffer", 0)?;
-    let abp = vm.roots.intrinsics.array_buffer_proto;
-    def_val(vm, vm.roots.intrinsics.array_buffer_ctor, "prototype", Value::from_object(abp))?;
+    let (abc, abp) = (vm.roots.intrinsics.array_buffer_ctor, vm.roots.intrinsics.array_buffer_proto);
+    def_val(vm, abc, "prototype", Value::from_object(abp))?;
+    let (abc, abp) = (vm.roots.intrinsics.array_buffer_ctor, vm.roots.intrinsics.array_buffer_proto);
+    def_val(vm, abp, "constructor", Value::from_object(abc))?;
 
     vm.roots.intrinsics.uint8_array_ctor =
         alloc_native_fn(vm, BuiltinId::Uint8ArrayCtor as u32, "Uint8Array", 0)?;
-    let u8p = vm.roots.intrinsics.uint8_array_proto;
-    def_val(vm, vm.roots.intrinsics.uint8_array_ctor, "prototype", Value::from_object(u8p))?;
+    let (u8c, u8p) = (vm.roots.intrinsics.uint8_array_ctor, vm.roots.intrinsics.uint8_array_proto);
+    def_val(vm, u8c, "prototype", Value::from_object(u8p))?;
+    let (u8c, u8p) = (vm.roots.intrinsics.uint8_array_ctor, vm.roots.intrinsics.uint8_array_proto);
+    def_val(vm, u8p, "constructor", Value::from_object(u8c))?;
     let u8c = vm.roots.intrinsics.uint8_array_ctor;
+    def_val(vm, u8c, "BYTES_PER_ELEMENT", Value::from_f64(1.0))?;
+    let u8p = vm.roots.intrinsics.uint8_array_proto;
+    def_val(vm, u8p, "BYTES_PER_ELEMENT", Value::from_f64(1.0))?;
     let f = alloc_native_fn(vm, BuiltinId::TypedArrayFrom as u32, "from", 0)?;
+    let u8c = vm.roots.intrinsics.uint8_array_ctor;
     def_val(vm, u8c, "from", Value::from_object(f))?;
     let f = alloc_native_fn(vm, BuiltinId::TypedArrayOf as u32, "of", 0)?;
+    let u8c = vm.roots.intrinsics.uint8_array_ctor;
     def_val(vm, u8c, "of", Value::from_object(f))?;
 
     vm.roots.intrinsics.int32_array_ctor =
         alloc_native_fn(vm, BuiltinId::Int32ArrayCtor as u32, "Int32Array", 0)?;
-    let i32p = vm.roots.intrinsics.int32_array_proto;
-    def_val(vm, vm.roots.intrinsics.int32_array_ctor, "prototype", Value::from_object(i32p))?;
+    let (i32c, i32p) = (vm.roots.intrinsics.int32_array_ctor, vm.roots.intrinsics.int32_array_proto);
+    def_val(vm, i32c, "prototype", Value::from_object(i32p))?;
+    let (i32c, i32p) = (vm.roots.intrinsics.int32_array_ctor, vm.roots.intrinsics.int32_array_proto);
+    def_val(vm, i32p, "constructor", Value::from_object(i32c))?;
     let i32c = vm.roots.intrinsics.int32_array_ctor;
+    def_val(vm, i32c, "BYTES_PER_ELEMENT", Value::from_f64(4.0))?;
+    let i32p = vm.roots.intrinsics.int32_array_proto;
+    def_val(vm, i32p, "BYTES_PER_ELEMENT", Value::from_f64(4.0))?;
     let f = alloc_native_fn(vm, BuiltinId::TypedArrayFrom as u32, "from", 5)?;
+    let i32c = vm.roots.intrinsics.int32_array_ctor;
     def_val(vm, i32c, "from", Value::from_object(f))?;
     let f = alloc_native_fn(vm, BuiltinId::TypedArrayOf as u32, "of", 5)?;
+    let i32c = vm.roots.intrinsics.int32_array_ctor;
     def_val(vm, i32c, "of", Value::from_object(f))?;
 
     vm.roots.intrinsics.float64_array_ctor =
         alloc_native_fn(vm, BuiltinId::Float64ArrayCtor as u32, "Float64Array", 0)?;
-    let f64p = vm.roots.intrinsics.float64_array_proto;
-    def_val(vm, vm.roots.intrinsics.float64_array_ctor, "prototype", Value::from_object(f64p))?;
+    let (f64c, f64p) = (vm.roots.intrinsics.float64_array_ctor, vm.roots.intrinsics.float64_array_proto);
+    def_val(vm, f64c, "prototype", Value::from_object(f64p))?;
+    let (f64c, f64p) = (vm.roots.intrinsics.float64_array_ctor, vm.roots.intrinsics.float64_array_proto);
+    def_val(vm, f64p, "constructor", Value::from_object(f64c))?;
     let f64c = vm.roots.intrinsics.float64_array_ctor;
+    def_val(vm, f64c, "BYTES_PER_ELEMENT", Value::from_f64(8.0))?;
+    let f64p = vm.roots.intrinsics.float64_array_proto;
+    def_val(vm, f64p, "BYTES_PER_ELEMENT", Value::from_f64(8.0))?;
     let f = alloc_native_fn(vm, BuiltinId::TypedArrayFrom as u32, "from", 8)?;
+    let f64c = vm.roots.intrinsics.float64_array_ctor;
     def_val(vm, f64c, "from", Value::from_object(f))?;
     let f = alloc_native_fn(vm, BuiltinId::TypedArrayOf as u32, "of", 8)?;
+    let f64c = vm.roots.intrinsics.float64_array_ctor;
     def_val(vm, f64c, "of", Value::from_object(f))?;
 
     // console (bound_cap selects ConsoleLevel: 0=Log, 1=Info, 2=Warn, 3=Error, 4=Debug)

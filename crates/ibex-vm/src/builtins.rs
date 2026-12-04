@@ -13,42 +13,15 @@ use crate::string::{heap_string_to_rust, js_f64_to_string, js_str_to_f64, value_
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell, OutOfMemory, TypedArrayKind};
 use ibex_value::{HeapPtr32, HostCap, Value};
-use std::sync::{OnceLock, RwLock};
 
 pub use crate::builtin_ids::BuiltinId;
+pub use crate::host::{
+    alloc_external_native_fn, register_external_native, register_named_external_native,
+};
 
 /// Opt-in external native function dispatcher registered by extension crates (e.g. `ibex-web-core`)
 /// so `ibex-vm` stays zero-dependency and adds 0 bytes when unused.
 pub type ExternalNativeFn = fn(&mut Vm, Value, &[Value], u16) -> Result<Value, Value>;
-
-fn external_native_registry() -> &'static RwLock<Vec<ExternalNativeFn>> {
-    static REG: OnceLock<RwLock<Vec<ExternalNativeFn>>> = OnceLock::new();
-    REG.get_or_init(|| RwLock::new(Vec::new()))
-}
-
-/// Register a stateless external native dispatcher function and return its `u16` module ID.
-/// Idempotent: registering the same function pointer again returns its existing ID.
-pub fn register_external_native(f: ExternalNativeFn) -> u16 {
-    let mut reg = external_native_registry().write().unwrap();
-    if let Some(pos) = reg.iter().position(|&existing| existing as usize == f as usize) {
-        return pos as u16;
-    }
-    let id = reg.len();
-    assert!(id < u16::MAX as usize, "too many external native dispatchers registered");
-    reg.push(f);
-    id as u16
-}
-
-/// Allocate a `NativeFnCell` backed by a registered [`ExternalNativeFn`] dispatcher and `op_id`.
-pub fn alloc_external_native_fn(
-    vm: &mut Vm,
-    name: &str,
-    mod_id: u16,
-    op_id: u16,
-) -> Result<HeapPtr32, OutOfMemory> {
-    let packed = ((mod_id as u32) << 16) | (op_id as u32);
-    alloc_native_fn(vm, BuiltinId::InvokeExternalNative as u32, name, packed)
-}
 
 /// Out-of-line helper so the 4 KiB uninitialized stack buffer never enlarges `call_builtin`'s frame.
 #[inline(never)]
@@ -159,11 +132,7 @@ pub fn call_builtin(
         BuiltinId::InvokeExternalNative => {
             let mod_id = (bound_cap >> 16) as usize;
             let op_id = (bound_cap & 0xFFFF) as u16;
-            let func = {
-                let reg = external_native_registry().read().unwrap();
-                reg.get(mod_id).copied()
-            };
-            match func {
+            match crate::host::lookup_external_native(mod_id) {
                 Some(f) => f(vm, this_val, args, op_id),
                 None => Err(vm.make_type_error("unregistered external native function")),
             }
@@ -1420,6 +1389,10 @@ pub fn call_builtin(
         BuiltinId::InternalBytesFromHex => {
             crate::modules_rt::builtin_internal_bytes_from_hex(vm, args)
         }
+        BuiltinId::CallSuper => crate::modules_rt::builtin_call_super(vm, args),
+        BuiltinId::CallSuperSpread => crate::modules_rt::builtin_call_super_spread(vm, args),
+        BuiltinId::CallArgc => crate::modules_rt::builtin_call_argc(vm),
+        BuiltinId::CallSuperForward => crate::modules_rt::builtin_call_super_forward(vm, args),
         BuiltinId::ObjectRest => crate::iter_ops::builtin_object_rest(vm, args),
         BuiltinId::IsFastArray => Ok(crate::iter_ops::builtin_is_fast_array(vm, args)),
         BuiltinId::IteratorNext => crate::iter_ops::step_iterator_obj(vm, this_val),

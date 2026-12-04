@@ -119,6 +119,18 @@ fn for_of_protocol_close_and_iteration_bindings() {
             "function benchMain(){let n=0;for(const x of new Uint8Array([2,3]))n+=x;return n;}",
             "5",
         ),
+        (
+            "async function benchMain(){let s=0;const it={[Symbol.asyncIterator](){let i=0;return{next(){i++;return Promise.resolve(i<=3?{value:i*10,done:false}:{value:undefined,done:true});}};}};for await(const x of it)s+=x;return s;}",
+            "60",
+        ),
+        (
+            "async function benchMain(){let s=0;for await(const x of [Promise.resolve(2),3,Promise.resolve(5)])s+=x;return s;}",
+            "10",
+        ),
+        (
+            "async function benchMain(){let closed=0,s=0;const it={[Symbol.asyncIterator](){let i=0;return{next(){i++;return Promise.resolve({value:i,done:false});},return(){closed++;return Promise.resolve({done:true});}};}};for await(const x of it){s+=x;if(x===2)break;}return s*10+closed;}",
+            "31",
+        ),
     ] {
         check(source, expected);
     }

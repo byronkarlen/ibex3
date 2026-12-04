@@ -9,7 +9,11 @@ use crate::promise::{PROMISE_REJECTED, alloc_promise, resolve_promise, settle_pr
 use crate::vm::{RunOutcome, Vm, VmError};
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL};
 use ibex_value::Value;
-use std::sync::Arc;
+use crate::builtins::ExternalNativeFn;
+use crate::object::alloc_native_fn;
+use ibex_heap::OutOfMemory;
+use ibex_value::HeapPtr32;
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Deterministic or wall-clock time source for `Date.now()`, `new Date()`, and `Intl`.
 ///
@@ -204,6 +208,9 @@ impl HostConsole {
 #[derive(Clone, Debug)]
 pub struct HostEnv {
     pub clock: HostClock,
+    /// Optional explicit performance time origin in UTC epoch milliseconds (LLP 0010).
+    /// When `Some`, `performance.timeOrigin` returns this value and advancing `clock` does not reset it.
+    pub time_origin_ms: Option<f64>,
     pub default_locale: String,
     /// Local time zone offset in minutes east of UTC (e.g. `0` for UTC, `-480` for UTC-8,
     /// `+540` for UTC+9). JS `Date.prototype.getTimezoneOffset()` returns `-tz_offset_minutes`.
@@ -226,12 +233,259 @@ impl Default for HostEnv {
     fn default() -> Self {
         Self {
             clock: HostClock::System,
+            time_origin_ms: None,
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
             rng: None,
             console: None,
         }
     }
+}
+
+/// Concrete per-`Vm` host abort-cancellation hook registry (zero heap allocation when unused).
+/// Cleared unconditionally on `Vm::drop` and `Vm::reset_from_template_with_root`, and rejected by
+/// `capture_realm_template` / `save_snapshot` if non-empty.
+///
+/// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — per-VM abort hook registry
+pub type AbortHookCallback = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
+pub struct AbortHookTable {
+    inner: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<(u64, AbortHookCallback)>>>,
+    next_hook_id: std::sync::atomic::AtomicU64,
+    /// Optional per-VM opaque host extension (e.g. Tier 3 WebSocket action sink), dropped
+    /// automatically on `Vm::drop` and cleared on `Vm::reset_from_template_with_root`.
+    host_ext: std::sync::Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// Count of live external host resources (e.g. open WebSockets) that prevent snapshotting.
+    live_resources: std::sync::atomic::AtomicUsize,
+}
+
+impl AbortHookTable {
+    pub fn register(&self, signal_id: u64, cb: AbortHookCallback) -> u64 {
+        let hook_id = self
+            .next_hook_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.inner
+            .lock()
+            .unwrap()
+            .entry(signal_id)
+            .or_default()
+            .push((hook_id, cb));
+        hook_id
+    }
+
+    pub fn unregister(&self, signal_id: u64, hook_id: u64) -> bool {
+        let mut map = self.inner.lock().unwrap();
+        let Some(list) = map.get_mut(&signal_id) else {
+            return false;
+        };
+        let prev = list.len();
+        list.retain(|(hid, _)| *hid != hook_id);
+        let removed = list.len() != prev;
+        if list.is_empty() {
+            map.remove(&signal_id);
+        }
+        removed
+    }
+
+    pub fn fire(&self, signal_id: u64) {
+        let hooks = self.inner.lock().unwrap().remove(&signal_id);
+        if let Some(list) = hooks {
+            for (_, cb) in list {
+                cb();
+            }
+        }
+    }
+
+    pub fn set_host_ext(&self, ext: Option<Arc<dyn std::any::Any + Send + Sync>>) {
+        *self.host_ext.lock().unwrap() = ext;
+    }
+
+    pub fn host_ext(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.host_ext.lock().unwrap().clone()
+    }
+
+    pub fn inc_live_resources(&self) {
+        self.live_resources
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn dec_live_resources(&self) {
+        let _ = self.live_resources.try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |n| Some(n.saturating_sub(1)),
+        );
+    }
+
+    pub fn live_resource_count(&self) -> usize {
+        self.live_resources
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap().is_empty() && self.live_resource_count() == 0
+    }
+
+    pub fn clear(&self) {
+        self.inner.lock().unwrap().clear();
+        *self.host_ext.lock().unwrap() = None;
+        self.live_resources
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct ExternalNativeEntry {
+    name: Option<&'static str>,
+    func: ExternalNativeFn,
+}
+
+fn external_native_registry() -> &'static RwLock<Vec<ExternalNativeEntry>> {
+    static REG: OnceLock<RwLock<Vec<ExternalNativeEntry>>> = OnceLock::new();
+    REG.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// Register a stateless external native dispatcher function and return its `u16` module ID.
+/// Idempotent: registering the same function pointer again returns its existing ID.
+pub fn register_external_native(f: ExternalNativeFn) -> u16 {
+    let mut reg = external_native_registry().write().unwrap();
+    if let Some(pos) = reg.iter().position(|e| e.func as usize == f as usize) {
+        return pos as u16;
+    }
+    let id = reg.len();
+    assert!(id < u16::MAX as usize, "too many external native dispatchers registered");
+    reg.push(ExternalNativeEntry { name: None, func: f });
+    id as u16
+}
+
+/// Register a named external native dispatcher for portable `IBS0` snapshot rebinding.
+///
+/// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — stable named ExternalNative in IBS0
+pub fn register_named_external_native(name: &'static str, f: ExternalNativeFn) -> u16 {
+    let mut reg = external_native_registry().write().unwrap();
+    if let Some(pos) = reg
+        .iter()
+        .position(|e| e.name == Some(name) || e.func as usize == f as usize)
+    {
+        reg[pos].name = Some(name);
+        return pos as u16;
+    }
+    let id = reg.len();
+    assert!(id < u16::MAX as usize, "too many external native dispatchers registered");
+    reg.push(ExternalNativeEntry { name: Some(name), func: f });
+    id as u16
+}
+
+pub(crate) fn lookup_external_native(mod_id: usize) -> Option<ExternalNativeFn> {
+    external_native_registry()
+        .read()
+        .unwrap()
+        .get(mod_id)
+        .map(|e| e.func)
+}
+
+pub(crate) fn external_native_name(mod_id: u16) -> Option<&'static str> {
+    external_native_registry()
+        .read()
+        .unwrap()
+        .get(mod_id as usize)
+        .and_then(|e| e.name)
+}
+
+pub(crate) fn lookup_external_native_by_name(name: &str) -> Option<u16> {
+    external_native_registry()
+        .read()
+        .unwrap()
+        .iter()
+        .position(|e| e.name == Some(name))
+        .map(|i| i as u16)
+}
+
+/// Scan the compacted heap for `InvokeExternalNative` cells and build a portable `(mod_id, name)`
+/// table for `IBS0` snapshots; fails closed if any external native dispatcher is unnamed.
+pub(crate) fn collect_snapshot_ext_natives(vm: &Vm) -> Result<Vec<(u16, &'static str)>, VmError> {
+    let mut seen = std::collections::BTreeMap::<u16, &'static str>::new();
+    let mut err: Option<VmError> = None;
+    vm.heap.for_each_live_cell(|_ptr, hdr, p| {
+        if err.is_some() || hdr.kind() != Some(ibex_heap::CellKind::NativeFn) {
+            return;
+        }
+        let nf = unsafe { &*(p as *const ibex_heap::NativeFnCell) };
+        if nf.header.extra == crate::builtin_ids::BuiltinId::InvokeExternalNative as u32 {
+            let mod_id = (nf.bound_cap >> 16) as u16;
+            if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(mod_id) {
+                match external_native_name(mod_id) {
+                    Some(name) => {
+                        e.insert(name);
+                    }
+                    None => {
+                        err = Some(VmError::Verify(format!(
+                            "cannot save IBS0 snapshot with unnamed ExternalNative dispatcher {mod_id}"
+                        )));
+                    }
+                }
+            }
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(seen.into_iter().collect())
+}
+
+/// Rebind all `InvokeExternalNative` `NativeFnCell` module IDs in a restored `IBS0` VM using the
+/// serialized `(old_mod_id, name)` table; fails closed if any dispatcher is unregistered.
+pub(crate) fn rebind_snapshot_ext_natives(
+    vm: &mut Vm,
+    table: &[(u16, String)],
+) -> Result<(), VmError> {
+    let mut remap = std::collections::HashMap::<u16, u16>::with_capacity(table.len());
+    for (old_id, name) in table {
+        let new_id = lookup_external_native_by_name(name).ok_or_else(|| {
+            VmError::Verify(format!(
+                "IBS0 snapshot requires unregistered ExternalNative dispatcher '{name}'"
+            ))
+        })?;
+        remap.insert(*old_id, new_id);
+    }
+    let mut err: Option<VmError> = None;
+    vm.heap.for_each_live_cell(|_ptr, hdr, p| {
+        if err.is_some() || hdr.kind() != Some(ibex_heap::CellKind::NativeFn) {
+            return;
+        }
+        let nf = unsafe { &mut *(p as *mut ibex_heap::NativeFnCell) };
+        if nf.header.extra == crate::builtin_ids::BuiltinId::InvokeExternalNative as u32 {
+            let old_id = (nf.bound_cap >> 16) as u16;
+            if let Some(&new_id) = remap.get(&old_id) {
+                nf.bound_cap = ((new_id as u32) << 16) | (nf.bound_cap & 0xFFFF);
+            } else {
+                err = Some(VmError::Verify(format!(
+                    "IBS0 snapshot InvokeExternalNative mod_id {old_id} missing from dispatcher table"
+                )));
+            }
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Allocate a `NativeFnCell` backed by a registered [`ExternalNativeFn`] dispatcher and `op_id`.
+pub fn alloc_external_native_fn(
+    vm: &mut Vm,
+    name: &str,
+    mod_id: u16,
+    op_id: u16,
+) -> Result<HeapPtr32, OutOfMemory> {
+    let packed = ((mod_id as u32) << 16) | (op_id as u32);
+    alloc_native_fn(
+        vm,
+        crate::builtin_ids::BuiltinId::InvokeExternalNative as u32,
+        name,
+        packed,
+    )
 }
 
 /// Backing slot inside `VmRoots::host_roots`, traced on every minor and major GC.
@@ -291,6 +545,68 @@ impl HostPromise {
 }
 
 impl Vm {
+    /// Replace the realm's clock source (preserving explicit `host_env.time_origin_ms`).
+    #[inline]
+    pub fn set_host_clock(&mut self, clock: HostClock) {
+        self.host_env.clock = clock;
+    }
+
+    /// Read the realm's `performance.timeOrigin` in UTC epoch milliseconds (lazily latched on
+    /// first read for `HostClock::System`, or explicit `HostEnv::time_origin_ms` when provided).
+    ///
+    /// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — explicit HostEnv.time_origin_ms & monotonic perf_now_ms
+    pub fn time_origin_ms(&mut self) -> f64 {
+        if let Some(origin) = self.host_env.time_origin_ms {
+            return origin;
+        }
+        if let Some(origin) = self.system_origin_ms {
+            return origin;
+        }
+        let origin = self.host_env.clock.now_ms() as f64;
+        self.system_origin_ms = Some(origin);
+        origin
+    }
+
+    /// Read monotonically non-decreasing `performance.now()` milliseconds since `timeOrigin`.
+    pub fn perf_now_ms(&mut self) -> f64 {
+        let raw = match self.host_env.clock {
+            HostClock::System => {
+                let _ = self.time_origin_ms();
+                self.start_instant.elapsed().as_secs_f64() * 1000.0
+            }
+            _ => {
+                let origin = self.time_origin_ms();
+                (self.host_env.clock.now_ms() as f64 - origin).max(0.0)
+            }
+        };
+        if raw > self.last_perf_now_ms {
+            self.last_perf_now_ms = raw;
+        }
+        self.last_perf_now_ms
+    }
+
+    #[inline]
+    pub fn web_slot(&self, idx: usize) -> Value {
+        self.roots.web_slots[idx]
+    }
+
+    #[inline]
+    pub fn set_web_slot(&mut self, idx: usize, val: Value) {
+        self.roots.web_slots[idx] = val;
+    }
+
+    /// If `val` is a rejected `Promise`, return its rejection reason `Value`.
+    pub fn promise_rejection(&self, val: Value) -> Option<Value> {
+        let ptr = val.as_ptr().filter(|_| val.is_object())?;
+        let pr = unsafe { &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::PromiseCell) };
+        if pr.header.kind() == Some(ibex_heap::CellKind::Promise)
+            && pr.header.aux() == crate::promise::PROMISE_REJECTED
+        {
+            Some(self.unpack_small_value(pr.result))
+        } else {
+            None
+        }
+    }
     fn pin_host_root_inner(&mut self, val: Value, turn_id: u32, is_promise: bool) -> HostRoot {
         if let Some(idx) = self.roots.host_root_free.pop() {
             let slot = &mut self.roots.host_roots[idx as usize];

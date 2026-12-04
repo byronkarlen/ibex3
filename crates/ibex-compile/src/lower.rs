@@ -78,6 +78,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub pending_labels: Vec<String>,
     pub resumable: Option<ResumableCtx>,
     pub active_enum: Option<(u8, HashSet<String>)>,
+    pub needs_argc: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -170,6 +171,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             pending_labels: Vec::new(),
             resumable: None,
             active_enum: None,
+            needs_argc: false,
         };
         result.ir.effectful_properties = analysis.effectful_properties;
         if unit.fixed_signature().is_some() {
@@ -472,6 +474,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let (code, handlers, lines) =
             self.ir
                 .finish(self.local_top, self.num_params, &mut self.max_regs, line_index)?;
+        let mut fn_flags: u16 = 0;
+        if self.analysis.ctor_class.contains_key(&self.id)
+            || matches!(unit, Unit::EmptyConstructor(_) | Unit::DerivedEmptyConstructor(_))
+        {
+            fn_flags |= ibex_bc::FUNC_FLAG_CLASS_CTOR;
+        }
+        if self.needs_argc {
+            fn_flags |= ibex_bc::FUNC_FLAG_NEEDS_ARGC;
+        }
         Ok((
             FuncBuild {
                 name_str: self.module.intern_string(self.analysis.unit_name(self.id)),
@@ -479,7 +490,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 num_params: self.num_params,
                 num_ics: self.num_ics,
                 num_upvalues: capture_slots(self.analysis, self.id).len() as u16,
-                flags: 0,
+                flags: fn_flags,
                 code,
                 handlers,
             },

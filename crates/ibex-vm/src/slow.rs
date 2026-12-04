@@ -1091,7 +1091,7 @@ pub unsafe extern "C" fn ibex_slow_construct(
             heap_args = scope.slice_to_vec(h_args);
             &heap_args
         };
-        let res = scope.vm().call_value(callee_live, inst_v, live_args);
+        let res = scope.vm().construct_closure(callee_live, inst_v, live_args);
         let inst_live = scope.get(h_inst);
         return match res {
             Ok(v) if v.is_object() => v.raw(),

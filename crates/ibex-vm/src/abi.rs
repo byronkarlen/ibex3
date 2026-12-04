@@ -67,12 +67,12 @@ pub struct ByValEntry {
 pub type IbexAotFn = unsafe extern "C" fn(*mut VmState, *mut CallFrame, *mut u64) -> i32;
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 1;
+pub const IBEX_AOT_ABI_VERSION: u32 = 2;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
 
-/// Compact runtime descriptor for one compiled `.ibc` function (40 bytes on 64-bit).
+/// Compact runtime descriptor for one compiled `.ibc` function (48 bytes on 64-bit).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct FuncExecMeta {
@@ -88,6 +88,9 @@ pub struct FuncExecMeta {
     pub num_params: u16,
     pub num_upvalues: u16,
     pub num_ics: u16,
+    pub flags: u16,
+    pub pad0: u16,
+    pub pad1: u32,
 }
 
 impl Default for FuncExecMeta {
@@ -101,6 +104,9 @@ impl Default for FuncExecMeta {
             num_params: 0,
             num_upvalues: 0,
             num_ics: 0,
+            flags: 0,
+            pad0: 0,
+            pad1: 0,
         }
     }
 }
@@ -156,9 +162,10 @@ impl Default for ArrTmplEntry {
     }
 }
 
-/// Uniform call frame header (56 bytes) — preserved cleanly for a future JIT seam.
+/// Uniform call frame header (64 bytes) — preserved cleanly for a future JIT seam.
 ///
 /// @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — uniform CallFrame seam
+/// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — true CallFrame::argc
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct CallFrame {
@@ -172,6 +179,9 @@ pub struct CallFrame {
     pub num_regs: u16,
     pub dst_reg: u8,
     pub call_len: u8,
+    pub argc: u16,
+    pub pad0: u16,
+    pub pad1: u32,
 }
 
 impl CallFrame {
@@ -189,6 +199,9 @@ impl CallFrame {
             num_regs: 0,
             dst_reg: 0,
             call_len: 0,
+            argc: 0,
+            pad0: 0,
+            pad1: 0,
         }
     }
 }
@@ -206,6 +219,9 @@ impl Default for CallFrame {
             num_regs: 0,
             dst_reg: 0,
             call_len: 0,
+            argc: 0,
+            pad0: 0,
+            pad1: 0,
         }
     }
 }
@@ -307,11 +323,11 @@ const _: () = {
     assert!(core::mem::size_of::<ByValEntry>() == 16);
     #[cfg(target_pointer_width = "64")]
     {
-        assert!(core::mem::size_of::<FuncExecMeta>() == 40);
+        assert!(core::mem::size_of::<FuncExecMeta>() == 48);
         assert!(core::mem::offset_of!(FuncExecMeta, aot_fn) == 24);
         assert!(core::mem::size_of::<ObjTmplEntry>() == 24);
         assert!(core::mem::size_of::<ArrTmplEntry>() == 24);
-        assert!(core::mem::size_of::<CallFrame>() == 56);
+        assert!(core::mem::size_of::<CallFrame>() == 64);
         assert!(core::mem::offset_of!(VmState, aot_depth) == 292);
         assert!(core::mem::offset_of!(VmState, cur_module_id) == 296);
     }

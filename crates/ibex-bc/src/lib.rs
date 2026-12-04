@@ -13,13 +13,15 @@ pub mod verify;
 pub use decode::{DecodeError, DecodedInst, DecodedOp, decode_all, decode_inst};
 pub use disasm::disassemble_module;
 pub use format::{
-    Emitter, ExceptionHandler, FUNC_DEBUG_ENTRY_SIZE, FuncBuild, FunctionMeta,
-    IBC_FLAG_DEBUG_FUNC_FILE, IBC_FLAG_HAS_DEBUG, IbcHeader, LEGACY_FUNC_DEBUG_ENTRY_SIZE,
-    LINE_ENTRY_SIZE, LineEntry, LiteralConst, ModuleBuilder, ModuleView, StringEntry, fnv1a_str,
+    Emitter, ExceptionHandler, FUNC_DEBUG_ENTRY_SIZE, FUNC_FLAG_CLASS_CTOR, FUNC_FLAG_NEEDS_ARGC,
+    FuncBuild, FunctionMeta, IBC_FLAG_DEBUG_FUNC_FILE, IBC_FLAG_HAS_DEBUG, IbcHeader,
+    LEGACY_FUNC_DEBUG_ENTRY_SIZE, LINE_ENTRY_SIZE, LineEntry, LiteralConst, ModuleBuilder,
+    ModuleView, StringEntry, fnv1a_str,
 };
 pub use manifest::{
     CapManifest, IBC_FLAG_CAP_MANIFEST, PROFILE_ALL_KNOWN, PROFILE_CRYPTO, PROFILE_FETCH,
-    PROFILE_FS, PROFILE_INTL, PROFILE_WEB_CORE, format_profile_bits,
+    PROFILE_FS, PROFILE_INTL, PROFILE_WEB_CORE, PROFILE_WEB_FETCH, PROFILE_WS,
+    format_profile_bits,
 };
 pub use opcode::Opcode;
 pub use spec::{OPCODE_SPECS, OpcodeFlags, OpcodeSpec, OperandKind, OperandSpec};

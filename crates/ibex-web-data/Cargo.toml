@@ -1,0 +1,16 @@
+[package]
+name = "ibex-web-data"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Shared pure-Rust Web platform data structures, validators, and codecs (Headers, Blob, File, FormData, HTTP types, WebSocket types)"
+
+[features]
+default = ["headers", "blob", "form-data", "http-types", "ws-types"]
+headers = []
+blob = []
+form-data = ["blob"]
+http-types = ["headers", "blob", "form-data"]
+ws-types = []
+
+[dependencies]

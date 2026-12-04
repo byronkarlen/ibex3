@@ -52,7 +52,7 @@
 #define REFILL_BUDGET_AT(target_ip) \
     do { ip = (target_ip); goto L_refill_budget; } while (0)
 
-#define TRY_CALL_CLOSURE(callee_v_, this_v_, ret_ip_, dst_, call_len_, allow_retry_, init_regs_) \
+#define TRY_CALL_CLOSURE(callee_v_, this_v_, ret_ip_, dst_, call_len_, argc_, allow_retry_, init_regs_) \
     do { \
         if (__builtin_expect(((callee_v_) & PTAG_MASK) == PTAG_OBJECT, 1)) { \
             uint64_t _cl_hdr; memcpy(&_cl_hdr, cage + (uint32_t)(callee_v_), 8); \
@@ -61,6 +61,7 @@
                 if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) { \
                     uint32_t _fn_id = (uint32_t)(_cl_hdr >> 32); \
                     FuncExecMeta *_fm = &vm->funcs[_fn_id]; \
+                    if (__builtin_expect((_fm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) { \
                     const uint8_t *_code = _fm->code; \
                     if (__builtin_expect(_code == NULL, 0)) { \
                         if (allow_retry_) { slow_fn_id = _fn_id; goto L_verify_and_retry; } \
@@ -80,6 +81,7 @@
                         _nxt->this_val = (this_v_); \
                         uint64_t _fmeta = (uint64_t)_fn_id | ((uint64_t)nregs << 32) | ((uint64_t)(dst_) << 48) | ((uint64_t)(call_len_) << 56); \
                         memcpy(&_nxt->fn_id, &_fmeta, 8); \
+                        _nxt->argc = (uint16_t)(argc_); \
                         if (__builtin_expect(_fm->aot_fn != NULL, 0)) { \
                             slow_aot_fn = _fm->aot_fn; slow_aot_nxt = _nxt; slow_aot_code = _code; \
                             goto L_call_aot_slow; \
@@ -87,6 +89,7 @@
                         fp = _nxt; regs = new_regs; ics = _fm->ics; \
                         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(_code); } \
                         NEXT_AT(_code); \
+                    } \
                     } \
                 } \
             } \

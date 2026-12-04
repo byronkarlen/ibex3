@@ -30,6 +30,10 @@ pub(crate) const BUILTIN_OBJECT_REST: u16 = 407;
 pub(crate) const BUILTIN_IS_FAST_ARRAY: u16 = 408;
 pub(crate) const BUILTIN_REGEXP_LIT_TEST: u16 = 410;
 pub(crate) const BUILTIN_ARRAY_APPEND_ITERABLE: u16 = 411;
+pub(crate) const BUILTIN_CALL_SUPER: u16 = 412;
+pub(crate) const BUILTIN_CALL_SUPER_SPREAD: u16 = 413;
+pub(crate) const BUILTIN_CALL_ARGC: u16 = 414;
+pub(crate) const BUILTIN_CALL_SUPER_FORWARD: u16 = 415;
 
 impl<'a> Lower<'_, '_, 'a> {
     /// Emit `Opcode::CallBuiltin` directly to an internal VM builtin ID (bypassing `globalThis`).
@@ -565,11 +569,10 @@ impl<'a> Lower<'_, '_, 'a> {
             self.init_fn_arguments(crate::scope::Unit::DerivedEmptyConstructor(class_id))?;
             let args_reg = self.alloc()?;
             self.load_synth(args_reg, SynthId::FnArguments(self.id))?;
-            self.emit_tracked_spread_call(ret, base, raw_this, args_reg, false)?;
+            self.call_builtin(ret, BUILTIN_CALL_SUPER_SPREAD, &[base, raw_this, args_reg])?;
         } else {
-            let argc = self.num_params as usize;
-            let arg_regs: Vec<u8> = (0..argc as u8).collect();
-            self.call_registers(ret, base, Some(raw_this), &arg_regs)?;
+            self.needs_argc = true;
+            self.call_builtin(ret, BUILTIN_CALL_SUPER_FORWARD, &[base, raw_this])?;
         }
         let self_reg = self.alloc()?;
         let is_obj = self.ir.label();
@@ -684,25 +687,16 @@ impl<'a> Lower<'_, '_, 'a> {
                     }
                 }
             }
-            if self.analysis.uses_arguments {
-                self.emit_tracked_spread_call(ret, base, raw_this, arr, false)?;
-            } else {
-                let apply = self.alloc()?;
-                self.get_id(apply, base, "apply")?;
-                self.call_registers(ret, apply, Some(base), &[raw_this, arr])?;
-            }
+            self.call_builtin(ret, BUILTIN_CALL_SUPER_SPREAD, &[base, raw_this, arr])?;
         } else {
-            let call_base = self.alloc_n(arguments.len() + 2)?;
-            self.mov(call_base, base);
-            self.mov(call_base + 1, raw_this);
-            for (i, arg) in arguments.iter().enumerate() {
-                self.expr_into(arg.to_expression(), call_base + 2 + i as u8)?;
+            let mut call_args = Vec::with_capacity(arguments.len() + 2);
+            call_args.push(base);
+            call_args.push(raw_this);
+            for arg in arguments {
+                let r = self.expr(arg.to_expression())?;
+                call_args.push(r);
             }
-            if self.analysis.uses_arguments {
-                self.emit_tracked_call_window(ret, call_base, arguments.len(), false)?;
-            } else {
-                self.emit(Opcode::Call, &[ret, call_base, arguments.len() as u8]);
-            }
+            self.call_builtin(ret, BUILTIN_CALL_SUPER, &call_args)?;
         }
 
         // Check super() wasn't already called.

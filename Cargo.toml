@@ -11,7 +11,8 @@ members = [
     "crates/ibex-seam",
     "crates/ibex-inspect",
     "crates/ibex-intl",
-    "crates/ibex-web-core",
+    "crates/ibex-web-data",
+  "crates/ibex-web-core",
     "crates/ibex-cli",
     "crates/ibex-compiler-cli",
 ]

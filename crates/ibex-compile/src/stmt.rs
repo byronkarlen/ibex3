@@ -575,10 +575,15 @@ impl<'a> Lower<'_, '_, 'a> {
     ///
     /// @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — direct for..of IR lowering
     fn for_of(&mut self, statement: &ForOfStatement<'a>) -> Result<()> {
-        if statement.r#await {
-            return Err(CompileError::new(
-                "for await requires an async iterator driver",
-            ));
+        let is_await = statement.r#await;
+        if is_await {
+            let ok = matches!(
+                self.resumable.as_ref().map(|r| r.kind),
+                Some(crate::scope::ResumableKind::Async)
+            );
+            if !ok {
+                return Err(CompileError::new("for await requires an async function"));
+            }
         }
         let spill_mark = self.spill_mark();
         let mark = self.mark();
@@ -586,7 +591,10 @@ impl<'a> Lower<'_, '_, 'a> {
             self.enter_scope(scope)?;
         }
         let iterable = self.expr(&statement.right)?;
-        let (fast_arr, iterator, next, done) = if !self.is_resumable() {
+        let (fast_arr, iterator, next, done, is_sync_wrap) = if is_await {
+            let (iterator, next, done, is_sync) = self.open_async_iterator(iterable)?;
+            (None, iterator, next, done, Some(is_sync))
+        } else if !self.is_resumable() {
             let is_fast = self.alloc()?;
             self.call_builtin(is_fast, crate::class::BUILTIN_IS_FAST_ARRAY, &[iterable])?;
             let idx = self.alloc()?;
@@ -611,16 +619,21 @@ impl<'a> Lower<'_, '_, 'a> {
             self.mov(done, dn_r);
             self.release(init_mark);
             self.ir.bind(init_done);
-            (Some((is_fast, idx, one)), iterator, next, done)
+            (Some((is_fast, idx, one)), iterator, next, done, None)
         } else {
             let (iterator, next, done) = self.open_iterator(iterable)?;
-            (None, iterator, next, done)
+            (None, iterator, next, done, None)
         };
         let spilled_iter = if self.is_resumable() {
+            let sync_s = match is_sync_wrap {
+                Some(r) => Some(self.spill(r)?),
+                None => None,
+            };
             Some((
                 self.spill(iterator)?,
                 self.spill(next)?,
                 self.spill(done)?,
+                sync_s,
             ))
         } else {
             None
@@ -700,32 +713,63 @@ impl<'a> Lower<'_, '_, 'a> {
             // errors there must NOT invoke IteratorClose.
             let t_flag = self.alloc()?;
             self.emit(Opcode::LoadTrue, &[t_flag]);
-            if let Some((_, _, done_s)) = spilled_iter {
+            if let Some((_, _, done_s, _)) = spilled_iter {
                 self.store_spill(done_s, t_flag)?;
             } else {
                 self.mov(done, t_flag);
             }
-            let (cur_iter, cur_next) = if let Some((iter_s, next_s, _)) = spilled_iter {
+            let (cur_iter, cur_next, cur_sync_s) = if let Some((iter_s, next_s, _, sync_s)) = spilled_iter {
                 let i = self.alloc()?;
                 let n = self.alloc()?;
                 self.load_spill(i, iter_s)?;
                 self.load_spill(n, next_s)?;
-                (i, n)
+                (i, n, sync_s)
             } else {
-                (iterator, next)
+                (iterator, next, None)
             };
-            let result = self.alloc()?;
-            self.call_registers(result, cur_next, Some(cur_iter), &[])?;
+            let raw_result = self.alloc()?;
+            self.call_registers(raw_result, cur_next, Some(cur_iter), &[])?;
+            let result = if is_await {
+                let res_r = self.alloc()?;
+                let sync_flag = self.alloc()?;
+                self.load_spill(sync_flag, cur_sync_s.unwrap())?;
+                let skip_await_res = self.ir.label();
+                let have_res = self.ir.label();
+                self.ir.branch(Opcode::JTrue, &[sync_flag], skip_await_res);
+                self.emit_suspend_reg(raw_result, res_r, statement.span.start)?;
+                self.ir.jump(have_res);
+                self.ir.bind(skip_await_res);
+                self.mov(res_r, raw_result);
+                self.ir.bind(have_res);
+                res_r
+            } else {
+                raw_result
+            };
             self.require_object(result, "Iterator result is not an object")?;
             let is_done = self.alloc()?;
             self.get_id(is_done, result, "done")?;
             self.ir.branch(Opcode::JTrue, &[is_done], normal);
-            self.get_id(value, result, "value")?;
+            if is_await {
+                let raw_val = self.alloc()?;
+                self.get_id(raw_val, result, "value")?;
+                let sync_flag = self.alloc()?;
+                self.load_spill(sync_flag, cur_sync_s.unwrap())?;
+                let no_await_val = self.ir.label();
+                let have_val = self.ir.label();
+                self.ir.branch(Opcode::JFalse, &[sync_flag], no_await_val);
+                self.emit_suspend_reg(raw_val, value, statement.span.start)?;
+                self.ir.jump(have_val);
+                self.ir.bind(no_await_val);
+                self.mov(value, raw_val);
+                self.ir.bind(have_val);
+            } else {
+                self.get_id(value, result, "value")?;
+            }
 
             // From here on, iterator is open; abrupt exit in binding or body must close it.
             let f_flag = self.alloc()?;
             self.emit(Opcode::LoadFalse, &[f_flag]);
-            if let Some((_, _, done_s)) = spilled_iter {
+            if let Some((_, _, done_s, _)) = spilled_iter {
                 self.store_spill(done_s, f_flag)?;
             } else {
                 self.mov(done, f_flag);
@@ -777,7 +821,7 @@ impl<'a> Lower<'_, '_, 'a> {
         self.ir.bind(final_entry);
         self.controls.pop();
         let context = self.finalizers.pop().unwrap();
-        let (close_iter, close_done) = if let Some((iter_s, _, done_s)) = spilled_iter {
+        let (close_iter, close_done) = if let Some((iter_s, _, done_s, _)) = spilled_iter {
             let i = self.alloc()?;
             let d = self.alloc()?;
             self.load_spill(i, iter_s)?;
@@ -799,21 +843,36 @@ impl<'a> Lower<'_, '_, 'a> {
         self.ir.branch(Opcode::JStrictEq, &[kind_val, tag], on_throw);
 
         // Non-throw completion (normal, break, return, continue-outer): close without suppressing close errors.
-        self.iterator_close(close_iter, close_done, false)?;
+        if is_await {
+            self.async_iterator_close(close_iter, close_done, false, statement.span.start)?;
+        } else {
+            self.iterator_close(close_iter, close_done, false)?;
+        }
         let action_labels = context
             .actions
             .iter()
             .map(|_| self.ir.label())
             .collect::<Vec<_>>();
+        let kind_val2 = if is_await && let Some(slot) = kind_slot {
+            let r = self.alloc()?;
+            self.load_spill(r, slot)?;
+            r
+        } else {
+            kind_val
+        };
         for (index, &label) in action_labels.iter().enumerate() {
             self.number(tag, (index + 1) as f64)?;
-            self.ir.branch(Opcode::JStrictEq, &[kind_val, tag], label);
+            self.ir.branch(Opcode::JStrictEq, &[kind_val2, tag], label);
         }
         self.ir.jump(end);
 
         // Throw completion: close suppressing close errors, then rethrow original exception.
         self.ir.bind(on_throw);
-        self.iterator_close(close_iter, close_done, true)?;
+        if is_await {
+            self.async_iterator_close(close_iter, close_done, true, statement.span.start)?;
+        } else {
+            self.iterator_close(close_iter, close_done, true)?;
+        }
         let saved_exc = if let Some(slot) = value_slot {
             let r = self.alloc()?;
             self.load_spill(r, slot)?;

@@ -112,6 +112,10 @@ function executeIbc(blob, widths) {
               case 408:r[a]=false;break;
               case 410:r[a]=new RegExp(ba[0],ba[1]).test(ba[2]);break;
               case 411:{for(const v of ba[1])ba[0].push(v);r[a]=undefined;break;}
+              case 412:r[a]=Reflect.apply(ba[0],ba[1],ba.slice(2));break;
+              case 413:r[a]=Reflect.apply(ba[0],ba[1],ba[2]);break;
+              case 414:r[a]=args.length;break;
+              case 415:r[a]=Reflect.apply(ba[0],ba[1],args);break;
               default:throw Error('unsupported builtin '+bid);
             }
             break;

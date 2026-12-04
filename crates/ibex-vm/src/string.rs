@@ -591,12 +591,37 @@ impl AtomTable {
     }
 
     /// Push an atom restored from a snapshot, preserving exact index and byte accounting.
+    /// Private brand atoms (`\0#priv:...`) are intentionally omitted from `by_name` so JS
+    /// string lookups can never forge or resolve them.
     pub(crate) fn push_restored(&mut self, s: String, cell: HeapPtr32) {
         let id = self.names.len() as u32;
         self.allocated_bytes = self.allocated_bytes.saturating_add(Self::entry_cost(s.len()));
-        self.by_name.insert(s.clone(), id);
+        if !s.starts_with("\0#priv:") {
+            self.by_name.insert(s.clone(), id);
+        }
         self.names.push(s);
         self.cells.push(cell);
+    }
+
+    /// Allocate a unique, unforgeable private atom never inserted into `by_name`.
+    ///
+    /// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — O(1) unforgeable private atoms
+    pub fn alloc_private_atom(&mut self) -> u32 {
+        let id = self.names.len() as u32;
+        let s = format!("\0#priv:{id}");
+        self.allocated_bytes = self.allocated_bytes.saturating_add(Self::entry_cost(s.len()));
+        self.names.push(s);
+        self.cells.push(HeapPtr32::NULL);
+        id
+    }
+
+    /// Returns `true` iff `id` is an unforgeable private atom allocated via [`Self::alloc_private_atom`].
+    #[inline]
+    pub fn is_private_atom(&self, id: u32) -> bool {
+        let Some(name) = self.names.get(id as usize) else {
+            return false;
+        };
+        name.starts_with("\0#priv:") && self.by_name.get(name).copied() != Some(id)
     }
 
     #[inline]

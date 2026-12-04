@@ -1,0 +1,523 @@
+//! Tier 2 (`web-fetch`) Rust bridge delegating normative RFC 9110, MIME, multipart, URL-encoded,
+//! and HTTP method/status codecs to `crates/ibex-web-data` (`LLP 0010`).
+//!
+//! @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core — Tier 2 web-fetch Rust bridge
+
+use crate::{WEB_SLOT_CORE, WEB_SLOT_FETCH, def_method, web_fetch_mod_id};
+use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, ElementsKind, TypedArrayCell, TypedArrayKind};
+use ibex_value::{HeapPtr32, Value};
+use ibex_vm::array::{alloc_array, array_get, array_len, array_push};
+use ibex_vm::coerce::to_string_val;
+use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom};
+use ibex_vm::typed_array::{
+    alloc_array_buffer_from_box, alloc_typed_array_view, is_typed_array_detached,
+};
+use ibex_vm::{Vm, VmError};
+use ibex_web_data::{
+    Blob, File, FormData, FormValue, HttpMethod, HttpRequest, HttpResponse, RedirectMode,
+    SharedBytes, WebDataError, WebErrorKind, decode_multipart, decode_urlencoded, is_null_body_status,
+    normalize_header_value, normalize_line_endings, normalize_mime_type, validate_header_name,
+    validate_status_text,
+};
+
+const OP_VALIDATE_HEADER_NAME: u16 = 100;
+const OP_NORMALIZE_HEADER_VALUE: u16 = 101;
+const OP_NORMALIZE_MIME_TYPE: u16 = 102;
+const OP_NORMALIZE_LINE_ENDINGS: u16 = 103;
+const OP_ENCODE_MULTIPART: u16 = 104;
+const OP_DECODE_MULTIPART: u16 = 105;
+const OP_DECODE_URLENCODED: u16 = 106;
+const OP_PARSE_HTTP_METHOD: u16 = 107;
+const OP_VALIDATE_STATUS_TEXT: u16 = 108;
+const OP_IS_NULL_BODY_STATUS: u16 = 109;
+
+static WEB_FETCH_DATA_IBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/web_fetch_data.ibc"));
+static WEB_STREAMS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_streams.ibc"));
+static WEB_FETCH_HTTP_IBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/web_fetch_http.ibc"));
+
+fn web_data_err_to_js(vm: &mut Vm, err: WebDataError) -> Value {
+    let msg = err.to_string();
+    match err.kind() {
+        WebErrorKind::TypeError => vm.make_type_error(&msg),
+        WebErrorKind::RangeError => vm.make_range_error(&msg),
+        WebErrorKind::SyntaxError => vm.make_syntax_error(&msg),
+        WebErrorKind::InvalidAccessError => {
+            crate::make_dom_exception(vm, &msg, "InvalidAccessError").unwrap_or_else(|e| e)
+        }
+    }
+}
+
+fn alloc_u8_array(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let ab = alloc_array_buffer_from_box(scope.vm(), bytes.to_vec().into_boxed_slice())
+        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+    let h_ab = scope.root(Value::from_object(ab));
+    let ab_ptr = scope.get_ptr(h_ab);
+    let ta = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, bytes.len())
+        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+    Ok(Value::from_object(ta))
+}
+
+fn read_u8_bytes(vm: &Vm, val: Value) -> Option<Vec<u8>> {
+    let ptr = val.as_ptr().filter(|_| val.is_object())?;
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    match hdr.kind() {
+        Some(CellKind::TypedArray) => {
+            let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+            if is_typed_array_detached(vm, ta) || ta.data_ptr.is_null() {
+                return None;
+            }
+            Some(unsafe { core::slice::from_raw_parts(ta.data_ptr, ta.byte_len as usize) }.to_vec())
+        }
+        Some(CellKind::ArrayBuffer) => {
+            let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
+            if ab.data_ptr.is_null() {
+                return None;
+            }
+            Some(
+                unsafe { core::slice::from_raw_parts(ab.data_ptr, ab.header.extra as usize) }
+                    .to_vec(),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn form_data_to_js_entries(vm: &mut Vm, fd: &FormData) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let out = alloc_array(scope.vm(), fd.entries().len(), ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+    let h_out = scope.root(Value::from_object(out));
+    for (name, val) in fd.entries() {
+        let row = alloc_array(scope.vm(), 5, ElementsKind::PackedValues)
+            .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+        let h_row = scope.root(Value::from_object(row));
+        let k_s = scope
+            .vm()
+            .alloc_str(name)
+            .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+        let row_p = scope.get_ptr(h_row);
+        let _ = array_push(scope.vm(), row_p, Value::from_string(k_s));
+        match val {
+            FormValue::Text(t) => {
+                let row_p = scope.get_ptr(h_row);
+                let _ = array_push(scope.vm(), row_p, Value::FALSE);
+                let t_s = scope
+                    .vm()
+                    .alloc_str(t)
+                    .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+                let row_p = scope.get_ptr(h_row);
+                let _ = array_push(scope.vm(), row_p, Value::from_string(t_s));
+            }
+            FormValue::File(f) => {
+                let row_p = scope.get_ptr(h_row);
+                let _ = array_push(scope.vm(), row_p, Value::TRUE);
+                let fn_s = scope
+                    .vm()
+                    .alloc_str(f.name())
+                    .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+                let row_p = scope.get_ptr(h_row);
+                let _ = array_push(scope.vm(), row_p, Value::from_string(fn_s));
+                let ct_s = scope
+                    .vm()
+                    .alloc_str(f.content_type())
+                    .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+                let row_p = scope.get_ptr(h_row);
+                let _ = array_push(scope.vm(), row_p, Value::from_string(ct_s));
+                let u8_v = alloc_u8_array(scope.vm(), f.blob().bytes().as_slice())?;
+                let h_u8 = scope.root(u8_v);
+                let row_p = scope.get_ptr(h_row);
+                let u8_live = scope.get(h_u8);
+                let _ = array_push(scope.vm(), row_p, u8_live);
+            }
+        }
+        let out_p = scope.get_ptr(h_out);
+        let row_v = scope.get(h_row);
+        let _ = array_push(scope.vm(), out_p, row_v);
+    }
+    Ok(scope.get(h_out))
+}
+
+pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Result<Value, Value> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
+    match op {
+        OP_VALIDATE_HEADER_NAME => {
+            let s = to_string_val(vm, arg(0))?;
+            let normalized = validate_header_name(&s).map_err(|e| web_data_err_to_js(vm, e))?;
+            let p = vm
+                .alloc_str(&normalized)
+                .map_err(|_| vm.make_range_error("out of memory"))?;
+            Ok(Value::from_string(p))
+        }
+        OP_NORMALIZE_HEADER_VALUE => {
+            let s = to_string_val(vm, arg(0))?;
+            let normalized =
+                normalize_header_value(&s).map_err(|e| web_data_err_to_js(vm, e))?;
+            let p = vm
+                .alloc_str(&normalized)
+                .map_err(|_| vm.make_range_error("out of memory"))?;
+            Ok(Value::from_string(p))
+        }
+        OP_NORMALIZE_MIME_TYPE => {
+            let s = to_string_val(vm, arg(0))?;
+            let out = normalize_mime_type(&s);
+            let p = vm
+                .alloc_str(&out)
+                .map_err(|_| vm.make_range_error("out of memory"))?;
+            Ok(Value::from_string(p))
+        }
+        OP_NORMALIZE_LINE_ENDINGS => {
+            let s = to_string_val(vm, arg(0))?;
+            let native = arg(1).as_bool().unwrap_or(false);
+            let out = normalize_line_endings(&s, native);
+            let p = vm
+                .alloc_str(&out)
+                .map_err(|_| vm.make_range_error("out of memory"))?;
+            Ok(Value::from_string(p))
+        }
+        OP_ENCODE_MULTIPART => {
+            let arr_v = arg(0);
+            let Some(arr_ptr) = arr_v.as_ptr().filter(|_| arr_v.is_object()) else {
+                return Err(vm.make_type_error("encodeMultipart expects entries array"));
+            };
+            let mut scope = vm.root_scope();
+            let h_arr = scope.root(arr_v);
+            let n = array_len(scope.vm_ref(), arr_ptr);
+            let mut fd = FormData::new();
+            let now_ms = scope.vm_ref().now_ms();
+            for i in 0..n {
+                let row_v = array_get(scope.vm_ref(), scope.get_ptr(h_arr), i);
+                let Some(row_ptr) = row_v.as_ptr().filter(|_| row_v.is_object()) else {
+                    continue;
+                };
+                let h_row = scope.root(row_v);
+                let name_v = array_get(scope.vm_ref(), row_ptr, 0);
+                let name = to_string_val(scope.vm(), name_v)?;
+                let is_file = array_get(scope.vm_ref(), scope.get_ptr(h_row), 1)
+                    .as_bool()
+                    .unwrap_or(false);
+                if is_file {
+                    let fn_v = array_get(scope.vm_ref(), scope.get_ptr(h_row), 2);
+                    let fname = to_string_val(scope.vm(), fn_v)?;
+                    let ct_v = array_get(scope.vm_ref(), scope.get_ptr(h_row), 3);
+                    let ctype = to_string_val(scope.vm(), ct_v)?;
+                    let bytes_v = array_get(scope.vm_ref(), scope.get_ptr(h_row), 4);
+                    let bytes = read_u8_bytes(scope.vm_ref(), bytes_v).unwrap_or_default();
+                    let blob = Blob::new(SharedBytes::from_vec(bytes), &ctype);
+                    fd.append_file(name, File::new(blob, fname, now_ms));
+                } else {
+                    let t_v = array_get(scope.vm_ref(), scope.get_ptr(h_row), 2);
+                    let text = to_string_val(scope.vm(), t_v)?;
+                    fd.append_text(name, text);
+                }
+            }
+            let mut rnd = [0u8; 16];
+            scope.vm().host_random_bytes(&mut rnd);
+            let mut boundary = String::with_capacity(48);
+            boundary.push_str("----IbexFormBoundary");
+            for b in rnd {
+                use core::fmt::Write;
+                let _ = write!(&mut boundary, "{b:02x}");
+            }
+            let (ct, body) = fd.encode_multipart(&boundary);
+            let res = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+                .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+            let h_res = scope.root(Value::from_object(res));
+            let ct_s = scope
+                .vm()
+                .alloc_str(&ct)
+                .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+            let res_p = scope.get_ptr(h_res);
+            let _ = array_push(scope.vm(), res_p, Value::from_string(ct_s));
+            let u8_v = alloc_u8_array(scope.vm(), body.as_slice())?;
+            let h_u8 = scope.root(u8_v);
+            let u8_live = scope.get(h_u8);
+            let res_p = scope.get_ptr(h_res);
+            let _ = array_push(scope.vm(), res_p, u8_live);
+            Ok(scope.get(h_res))
+        }
+        OP_DECODE_MULTIPART => {
+            let ct = to_string_val(vm, arg(0))?;
+            let bytes = read_u8_bytes(vm, arg(1)).unwrap_or_default();
+            let now_ms = vm.now_ms();
+            let fd = decode_multipart(&ct, &bytes, now_ms)
+                .map_err(|e| web_data_err_to_js(vm, e))?;
+            form_data_to_js_entries(vm, &fd)
+        }
+        OP_DECODE_URLENCODED => {
+            let bytes = read_u8_bytes(vm, arg(0)).unwrap_or_default();
+            let fd = decode_urlencoded(&bytes);
+            form_data_to_js_entries(vm, &fd)
+        }
+        OP_PARSE_HTTP_METHOD => {
+            let s = to_string_val(vm, arg(0))?;
+            let m = HttpMethod::parse(&s).map_err(|e| web_data_err_to_js(vm, e))?;
+            let p = vm
+                .alloc_str(m.as_str())
+                .map_err(|_| vm.make_range_error("out of memory"))?;
+            Ok(Value::from_string(p))
+        }
+        OP_VALIDATE_STATUS_TEXT => {
+            let s = to_string_val(vm, arg(0))?;
+            let _ = validate_status_text(&s).map_err(|e| web_data_err_to_js(vm, e))?;
+            Ok(Value::UNDEFINED)
+        }
+        OP_IS_NULL_BODY_STATUS => {
+            let st = arg(0).as_f64().unwrap_or(0.0) as u16;
+            Ok(Value::from_bool(is_null_body_status(st)))
+        }
+        _ => Ok(Value::UNDEFINED),
+    }
+}
+
+/// Install Tier 2 (`PROFILE_WEB_FETCH`) globals onto `vm`: `Headers`, `Blob`, `File`, `FormData`,
+/// WHATWG `Streams` (`ReadableStream`, `WritableStream`, `TransformStream`, default + BYOB
+/// readers, queuing strategies), `Request`, and `Response`.
+///
+/// Automatically ensures Tier 1 (`core`) is installed first if not already present.
+pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.web_slot(WEB_SLOT_CORE).is_undefined() {
+        crate::install(vm)?;
+    }
+    let mod_id = web_fetch_mod_id();
+    let bridge = alloc_object_with_proto(vm, HeapPtr32::NULL, 12).map_err(|_| VmError::OutOfMemory)?;
+    let r_b = vm.push_root(Value::from_object(bridge));
+    for (name, op) in [
+        ("validateHeaderName", OP_VALIDATE_HEADER_NAME),
+        ("normalizeHeaderValue", OP_NORMALIZE_HEADER_VALUE),
+        ("normalizeMimeType", OP_NORMALIZE_MIME_TYPE),
+        ("normalizeLineEndings", OP_NORMALIZE_LINE_ENDINGS),
+        ("encodeMultipart", OP_ENCODE_MULTIPART),
+        ("decodeMultipart", OP_DECODE_MULTIPART),
+        ("decodeUrlencoded", OP_DECODE_URLENCODED),
+        ("parseHttpMethod", OP_PARSE_HTTP_METHOD),
+        ("validateStatusText", OP_VALIDATE_STATUS_TEXT),
+        ("isNullBodyStatus", OP_IS_NULL_BODY_STATUS),
+    ] {
+        def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), name, mod_id, op)?;
+    }
+    // 1. Streams tier (provides ReadableStream / WritableStream / TransformStream + byte stream helper)
+    let ns_st = vm.run_module(WEB_STREAMS_IBC.to_vec()).inspect_err(|_| vm.pop_roots(r_b))?;
+    let r_ns_st = vm.push_root(ns_st);
+    let a_init = vm.roots.atoms.intern("init");
+    let init_st = get_prop_by_atom(vm, vm.root_at(r_ns_st), a_init);
+    let b_live = vm.root_at(r_b);
+    let streams_internal = vm
+        .call_value(init_st, Value::UNDEFINED, &[b_live])
+        .map_err(|e| {
+            let msg = vm.format_value(e);
+            vm.pop_roots(r_b);
+            VmError::Thrown(msg)
+        })?;
+    let r_st = vm.push_root(streams_internal);
+
+    // 2. Data tier (Headers, Blob, File, FormData)
+    let ns_data = vm.run_module(WEB_FETCH_DATA_IBC.to_vec()).inspect_err(|_| vm.pop_roots(r_b))?;
+    let r_nd = vm.push_root(ns_data);
+    let init_data = get_prop_by_atom(vm, vm.root_at(r_nd), a_init);
+    let b_live = vm.root_at(r_b);
+    let st_live = vm.root_at(r_st);
+    let data_internal = vm
+        .call_value(init_data, Value::UNDEFINED, &[b_live, st_live])
+        .map_err(|e| {
+            let msg = vm.format_value(e);
+            vm.pop_roots(r_b);
+            VmError::Thrown(msg)
+        })?;
+    let r_di = vm.push_root(data_internal);
+
+    // 3. HTTP tier (Request, Response)
+    let ns_http = vm.run_module(WEB_FETCH_HTTP_IBC.to_vec()).inspect_err(|_| vm.pop_roots(r_b))?;
+    let r_nh = vm.push_root(ns_http);
+    let init_http = get_prop_by_atom(vm, vm.root_at(r_nh), a_init);
+    let b_live = vm.root_at(r_b);
+    let core_live = vm.web_slot(WEB_SLOT_CORE);
+    let di_live = vm.root_at(r_di);
+    let st_live = vm.root_at(r_st);
+    let fetch_internal = vm
+        .call_value(init_http, Value::UNDEFINED, &[b_live, core_live, di_live, st_live])
+        .map_err(|e| {
+            let msg = vm.format_value(e);
+            vm.pop_roots(r_b);
+            VmError::Thrown(msg)
+        })?;
+    vm.pop_roots(r_b);
+
+    vm.set_web_slot(WEB_SLOT_FETCH, fetch_internal);
+    vm.sync_state_from_heap();
+    Ok(())
+}
+
+/// Construct an immutable JS `Headers` instance from Rust `(name, value)` pairs.
+pub fn make_immutable_headers(vm: &mut Vm, pairs: &[(String, String)]) -> Result<Value, VmError> {
+    let slot = vm.web_slot(WEB_SLOT_FETCH);
+    if slot.is_undefined() {
+        return Err(VmError::Internal("install_web_fetch must be called before make_immutable_headers".into()));
+    }
+    let mut scope = vm.root_scope();
+    let arr = alloc_array(scope.vm(), pairs.len(), ElementsKind::PackedValues)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let h_arr = scope.root(Value::from_object(arr));
+    for (k, v) in pairs {
+        let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let h_pair = scope.root(Value::from_object(pair));
+        let ks = scope.vm().alloc_str(k).map_err(|_| VmError::OutOfMemory)?;
+        let pp = scope.get_ptr(h_pair);
+        let _ = array_push(scope.vm(), pp, Value::from_string(ks));
+        let vs = scope.vm().alloc_str(v).map_err(|_| VmError::OutOfMemory)?;
+        let pp = scope.get_ptr(h_pair);
+        let _ = array_push(scope.vm(), pp, Value::from_string(vs));
+        let pv = scope.get(h_pair);
+        let ap = scope.get_ptr(h_arr);
+        let _ = array_push(scope.vm(), ap, pv);
+    }
+    let a_fn = scope.vm().roots.atoms.intern("headersMakeImmutable");
+    let slot_v = scope.vm_ref().web_slot(WEB_SLOT_FETCH);
+    let func = get_prop_by_atom(scope.vm(), slot_v, a_fn);
+    let av = scope.get(h_arr);
+    scope
+        .vm()
+        .call_value(func, Value::UNDEFINED, &[av])
+        .map_err(|e| VmError::Thrown(scope.vm().format_value(e)))
+}
+
+/// Construct a full spec-compliant JS `Response` with `"immutable"` `Headers` and lazy
+/// `ReadableStream` body from an `ibex_web_data::HttpResponse`.
+pub fn make_fetch_response(vm: &mut Vm, resp: &HttpResponse) -> Result<Value, VmError> {
+    let slot = vm.web_slot(WEB_SLOT_FETCH);
+    if slot.is_undefined() {
+        return Err(VmError::Internal("install_web_fetch must be called before make_fetch_response".into()));
+    }
+    let mut scope = vm.root_scope();
+    let st_s = scope
+        .vm()
+        .alloc_str(&resp.status_text)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let h_st = scope.root(Value::from_string(st_s));
+    let url_s = scope
+        .vm()
+        .alloc_str(&resp.url)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let h_url = scope.root(Value::from_string(url_s));
+    let raw_hdrs = resp.headers.raw_entries();
+    let hdr_arr = alloc_array(scope.vm(), raw_hdrs.len(), ElementsKind::PackedValues)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let h_hdrs = scope.root(Value::from_object(hdr_arr));
+    for (k, v) in raw_hdrs {
+        let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let h_pair = scope.root(Value::from_object(pair));
+        let ks = scope.vm().alloc_str(k).map_err(|_| VmError::OutOfMemory)?;
+        let pp = scope.get_ptr(h_pair);
+        let _ = array_push(scope.vm(), pp, Value::from_string(ks));
+        let vs = scope.vm().alloc_str(v).map_err(|_| VmError::OutOfMemory)?;
+        let pp = scope.get_ptr(h_pair);
+        let _ = array_push(scope.vm(), pp, Value::from_string(vs));
+        let pv = scope.get(h_pair);
+        let hp = scope.get_ptr(h_hdrs);
+        let _ = array_push(scope.vm(), hp, pv);
+    }
+    let body_v = match &resp.body {
+        Some(sb) => alloc_u8_array(scope.vm(), sb.as_slice()).map_err(|_| VmError::OutOfMemory)?,
+        None => Value::NULL,
+    };
+    let h_body = scope.root(body_v);
+    let type_s = scope.vm().alloc_ascii(b"basic").map_err(|_| VmError::OutOfMemory)?;
+    let h_type = scope.root(Value::from_string(type_s));
+
+    let a_fn = scope.vm().roots.atoms.intern("responseMakeInternal");
+    let slot_v = scope.vm_ref().web_slot(WEB_SLOT_FETCH);
+    let func = get_prop_by_atom(scope.vm(), slot_v, a_fn);
+    let args = [
+        Value::from_f64(resp.status as f64),
+        scope.get(h_st),
+        scope.get(h_url),
+        Value::from_bool(resp.redirected),
+        scope.get(h_hdrs),
+        scope.get(h_body),
+        scope.get(h_type),
+    ];
+    scope
+        .vm()
+        .call_value(func, Value::UNDEFINED, &args)
+        .map_err(|e| VmError::Thrown(scope.vm().format_value(e)))
+}
+
+/// Extract an `ibex_web_data::HttpRequest` + optional `AbortSignal` from JS `fetch(input, init)` args.
+pub fn extract_fetch_request(
+    vm: &mut Vm,
+    args: &[Value],
+) -> Result<(HttpRequest, Option<Value>), Value> {
+    let slot = vm.web_slot(WEB_SLOT_FETCH);
+    if slot.is_undefined() {
+        return Err(vm.make_type_error("web-fetch tier is not installed"));
+    }
+    let a_fn = vm.roots.atoms.intern("requestExtractSync");
+    let func = get_prop_by_atom(vm, slot, a_fn);
+    let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let a1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let info = vm.call_value(func, Value::UNDEFINED, &[a0, a1])?;
+
+    let mut scope = vm.root_scope();
+    let h_info = scope.root(info);
+    let a_method = scope.vm().roots.atoms.intern("method");
+    let a_url = scope.vm().roots.atoms.intern("url");
+    let a_headers = scope.vm().roots.atoms.intern("headers");
+    let a_body = scope.vm().roots.atoms.intern("body");
+    let a_redirect = scope.vm().roots.atoms.intern("redirect");
+    let a_signal = scope.vm().roots.atoms.intern("signal");
+
+    let info_v = scope.get(h_info);
+    let method_v = get_prop_by_atom(scope.vm(), info_v, a_method);
+    let method_s = to_string_val(scope.vm(), method_v)?;
+    let info_v = scope.get(h_info);
+    let url_v = get_prop_by_atom(scope.vm(), info_v, a_url);
+    let url_s = to_string_val(scope.vm(), url_v)?;
+    let info_v = scope.get(h_info);
+    let redirect_v = get_prop_by_atom(scope.vm(), info_v, a_redirect);
+    let redirect_s = to_string_val(scope.vm(), redirect_v)?;
+    let redirect = match redirect_s.as_str() {
+        "error" => RedirectMode::Error,
+        "manual" => RedirectMode::Manual,
+        _ => RedirectMode::Follow,
+    };
+
+    let method = HttpMethod::parse(&method_s).map_err(|e| web_data_err_to_js(scope.vm(), e))?;
+    let mut req = HttpRequest::request(method, url_s);
+    req.redirect = redirect;
+
+    let info_v = scope.get(h_info);
+    let hdrs_v = get_prop_by_atom(scope.vm(), info_v, a_headers);
+    if let Some(hdrs_ptr) = hdrs_v.as_ptr().filter(|_| hdrs_v.is_object()) {
+        let h_hdrs = scope.root(hdrs_v);
+        let n = array_len(scope.vm_ref(), hdrs_ptr);
+        for i in 0..n {
+            let p_v = array_get(scope.vm_ref(), scope.get_ptr(h_hdrs), i);
+            let Some(p_ptr) = p_v.as_ptr().filter(|_| p_v.is_object()) else {
+                continue;
+            };
+            let h_p = scope.root(p_v);
+            let k_v = array_get(scope.vm_ref(), p_ptr, 0);
+            let k = to_string_val(scope.vm(), k_v)?;
+            let v_v = array_get(scope.vm_ref(), scope.get_ptr(h_p), 1);
+            let v = to_string_val(scope.vm(), v_v)?;
+            req.headers
+                .append(&k, &v)
+                .map_err(|e| web_data_err_to_js(scope.vm(), e))?;
+        }
+    }
+
+    let info_v = scope.get(h_info);
+    let body_v = get_prop_by_atom(scope.vm(), info_v, a_body);
+    if let Some(bytes) = read_u8_bytes(scope.vm_ref(), body_v) {
+        req.body = Some(SharedBytes::from_vec(bytes));
+    }
+
+    let info_v = scope.get(h_info);
+    let sig_v = get_prop_by_atom(scope.vm(), info_v, a_signal);
+    let signal = sig_v.is_object().then_some(sig_v);
+    Ok((req, signal))
+}

@@ -1,31 +1,79 @@
-//! Opt-in zero-policy pure-Rust Web Core primitives for `ibex-vm` (`+web-core`).
+//! Opt-in spec-closed Web platform tiers for `ibex-vm` (`LLP 0010`):
 //!
-//! Installs `DOMException`, `TextEncoder`, `TextDecoder`, `atob`, `btoa`, `URL`,
-//! `URLSearchParams`, `AbortController`, and `AbortSignal` onto a [`Vm`] via
-//! `ibex-vm`'s external native dispatcher — adding **0 bytes** to `ibex-vm` / `ibex3`
-//! when not linked.
+//! - **Tier 1 — `core` (`install`, default):** `DOMException`, `TextEncoder`/`TextDecoder`,
+//!   `atob`/`btoa`, `URL`/`URLSearchParams`, `Event`/`CustomEvent`/`EventTarget`,
+//!   `AbortController`/`AbortSignal`, and `Performance`/`performance`.
+//! - **Tier 2 — `web-fetch` (`install_web_fetch`, feature `web-fetch`):** `Headers`, `Blob`,
+//!   `File`, `FormData`, WHATWG `Streams` (`ReadableStream`, `WritableStream`, `TransformStream`,
+//!   default + BYOB readers, queuing strategies), `Request`, and `Response`.
+//! - **Tier 3 — `websocket` (`install_websocket`, feature `websocket`):** `MessageEvent`,
+//!   `CloseEvent`, and `WebSocket`.
+//!
+//! Adds **0 bytes** to `ibex-vm` / `ibex3` when not linked, and **0 bytes** for disabled tiers.
 //!
 //! @ref LLP 0006.002#1-ota-safe-modular-linking-only-pay-for-what-you-use — opt-in ibex-web-core crate
+//! @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core — spec-closed AOT Web Core tiers
 
 pub mod abort;
 pub mod dom_exception;
+#[cfg(feature = "web-fetch")]
+pub mod fetch_bridge;
 pub mod text_codec;
 pub mod url_api;
 pub mod url_parser;
+#[cfg(feature = "websocket")]
+pub mod ws_bridge;
 
 pub use abort::{AbortHookId, is_signal_aborted, register_abort_hook, unregister_abort_hook};
 pub use dom_exception::make_dom_exception;
+#[cfg(feature = "web-fetch")]
+pub use fetch_bridge::{
+    extract_fetch_request, install_web_fetch, make_fetch_response, make_immutable_headers,
+};
+#[cfg(feature = "websocket")]
+pub use ws_bridge::{
+    WsHostActions, install_websocket, install_websocket_with_options, set_websocket_host,
+    unregister_websocket_host, ws_create_instance, ws_deliver_binary, ws_deliver_close,
+    ws_deliver_error, ws_deliver_open, ws_deliver_text,
+};
 
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::descriptor::builtin_define_property;
-use ibex_vm::object::{alloc_object_with_proto, put_own_prop_unchecked};
-use ibex_vm::{Vm, VmError, alloc_external_native_fn, register_external_native};
+use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked};
+use ibex_vm::{Vm, VmError, alloc_external_native_fn, register_named_external_native};
 use std::sync::OnceLock;
 
-static WEB_CORE_MOD_ID: OnceLock<u16> = OnceLock::new();
+/// Internal `Vm::web_slots` index assignments (GC-traced, template-relocated, IBS0-persisted).
+pub(crate) const WEB_SLOT_CORE: usize = 0;
+#[cfg(feature = "web-fetch")]
+pub(crate) const WEB_SLOT_FETCH: usize = 1;
+#[cfg(feature = "websocket")]
+pub(crate) const WEB_SLOT_WS: usize = 2;
 
-fn web_core_mod_id() -> u16 {
-    *WEB_CORE_MOD_ID.get_or_init(|| register_external_native(dispatch_web_core))
+static WEB_CORE_MOD_ID: OnceLock<u16> = OnceLock::new();
+#[cfg(feature = "web-fetch")]
+static WEB_FETCH_MOD_ID: OnceLock<u16> = OnceLock::new();
+#[cfg(feature = "websocket")]
+static WEB_WS_MOD_ID: OnceLock<u16> = OnceLock::new();
+static WEB_CORE_CLASSES_IBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/web_core_classes.ibc"));
+
+pub(crate) fn web_core_mod_id() -> u16 {
+    *WEB_CORE_MOD_ID
+        .get_or_init(|| register_named_external_native("ibex-web-core", dispatch_web_core))
+}
+
+#[cfg(feature = "web-fetch")]
+pub(crate) fn web_fetch_mod_id() -> u16 {
+    *WEB_FETCH_MOD_ID.get_or_init(|| {
+        register_named_external_native("ibex-web-core/fetch", fetch_bridge::dispatch)
+    })
+}
+
+#[cfg(feature = "websocket")]
+pub(crate) fn web_ws_mod_id() -> u16 {
+    *WEB_WS_MOD_ID
+        .get_or_init(|| register_named_external_native("ibex-web-core/ws", ws_bridge::dispatch))
 }
 
 fn dispatch_web_core(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result<Value, Value> {
@@ -138,14 +186,45 @@ pub(crate) fn def_accessor(
     Ok(())
 }
 
-/// Install all zero-policy Web Core globals (`DOMException`, `TextEncoder`, `TextDecoder`,
-/// `atob`, `btoa`, `URL`, `URLSearchParams`, `AbortController`, `AbortSignal`) onto `vm`.
+/// Decode and run an AOT-compiled `.ibc` factory module (`export function init(bridge)`), passing
+/// `bridge_obj` privately and returning its internal bridge object.
+pub(crate) fn run_aot_init(vm: &mut Vm, ibc: &[u8], bridge: Value) -> Result<Value, VmError> {
+    let saved = vm.push_root(bridge);
+    let ns = vm.run_module(ibc.to_vec()).inspect_err(|_| vm.pop_roots(saved))?;
+    let r_ns = vm.push_root(ns);
+    let a_init = vm.roots.atoms.intern("init");
+    let ns_live = vm.root_at(r_ns);
+    let init_fn = get_prop_by_atom(vm, ns_live, a_init);
+    let bridge_live = vm.root_at(saved);
+    let res = vm.call_value(init_fn, Value::UNDEFINED, &[bridge_live]);
+    vm.pop_roots(saved);
+    res.map_err(|exc| VmError::Thrown(vm.format_value(exc)))
+}
+
+/// Install Tier 1 (`PROFILE_WEB_CORE`) globals onto `vm`: `DOMException`, `TextEncoder`,
+/// `TextDecoder`, `atob`, `btoa`, `URL`, `URLSearchParams`, `Event`, `CustomEvent`,
+/// `EventTarget`, `AbortController`, `AbortSignal`, `Performance`, and `performance`.
 pub fn install(vm: &mut Vm) -> Result<(), VmError> {
     let mod_id = web_core_mod_id();
     dom_exception::install_dom_exception(vm, mod_id)?;
     text_codec::install_text_codec(vm, mod_id)?;
     url_api::install_url_api(vm, mod_id)?;
-    abort::install_abort_api(vm, mod_id)?;
+
+    if vm.roots.abort_signal_atom == 0 {
+        vm.roots.abort_signal_atom = vm.roots.atoms.alloc_private_atom();
+    }
+    let bridge = alloc_object_with_proto(vm, HeapPtr32::NULL, 8).map_err(|_| VmError::OutOfMemory)?;
+    let r_b = vm.push_root(Value::from_object(bridge));
+    def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), "stampSignal", mod_id, abort::OP_CORE_STAMP_SIGNAL)?;
+    def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), "fireAbortHooks", mod_id, abort::OP_CORE_FIRE_ABORT_HOOKS)?;
+    def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), "perfNow", mod_id, abort::OP_CORE_PERF_NOW)?;
+    def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), "timeOrigin", mod_id, abort::OP_CORE_TIME_ORIGIN)?;
+    def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), "makeAbortError", mod_id, abort::OP_CORE_MAKE_ABORT_ERROR)?;
+    let b_live = vm.root_at(r_b);
+    vm.pop_roots(r_b);
+
+    let core_internal = run_aot_init(vm, WEB_CORE_CLASSES_IBC, b_live)?;
+    vm.set_web_slot(WEB_SLOT_CORE, core_internal);
     vm.sync_state_from_heap();
     Ok(())
 }

@@ -1,0 +1,11 @@
+I would hold implementation on five issues. This review is based on the supplied RFC because the local sandbox blocked source inspection.
+
+1. **The HTTP byte budget is optional (§6).** The default `execute_bounded` calls `execute(req)`, so a conforming transport can buffer the entire response before the host checks its size. Require every transport on the bounded path to enforce the cap as bytes are read or decoded. A transport that cannot enforce it must reject the request before I/O.
+
+2. **`AbortSignal.any()` can select the wrong reason (§3).** The RFC dispatches the source’s `abort` event before marking its dependents aborted. A source listener can synchronously abort a second source, causing the composite to take the second reason. DOM requires marking the source and all affected dependents with the first reason before running any abort hooks or listeners.
+
+3. **The event dispatcher breaks trust and listener ordering (§3).** Public `dispatchEvent` must clear `isTrusted` on entry. Under the proposed steps, a retained trusted abort event stays trusted when script redispatches it to another target. Host firing needs a private dispatch path. The underlying dispatcher also needs separate capture and non-capture listener snapshots, even at a standalone target. A non-capture listener added during capture is eligible to run in that same dispatch.
+
+4. **The callback clock cannot reproduce the proposed elapsed-time clock (§4).** A wall-clock correction makes `performance.now()` jump forward or freeze under the proposed epoch-difference formula. Replaying epoch milliseconds also loses sub-millisecond samples produced by the system branch. `HostEnv` needs a separately supplied or recorded monotonic tick source shared by `performance.now()` and `Event.timeStamp`, with epoch time sampled for `timeOrigin`.
+
+5. **Unconditional VM changes violate the zero-cost gate (§§2, 4).** Assigning every VM a new ID and sampling its clock on reset adds state and observable work to web-core-free builds. A host clock callback can observe the extra read. Gate the state and lifecycle code with the optional feature, or attach them when web core is installed, and verify the default binary against its baseline.
