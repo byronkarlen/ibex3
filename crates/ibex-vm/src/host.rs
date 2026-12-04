@@ -253,10 +253,10 @@ pub type AbortHookCallback = Box<dyn FnOnce() + Send + 'static>;
 pub struct AbortHookTable {
     inner: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<(u64, AbortHookCallback)>>>,
     next_hook_id: std::sync::atomic::AtomicU64,
-    /// Optional per-VM opaque host extension (e.g. Tier 3 WebSocket action sink), dropped
-    /// automatically on `Vm::drop` and cleared on `Vm::reset_from_template_with_root`.
-    host_ext: std::sync::Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
-    /// Count of live external host resources (e.g. open WebSockets) that prevent snapshotting.
+    /// Optional per-VM opaque host extension slots (0: WebSocket, 1: HTTP stream, 2: Compression,
+    /// 3: SubtleCrypto), dropped automatically on `Vm::drop` and cleared on template reset.
+    host_ext: std::sync::Mutex<[Option<Arc<dyn std::any::Any + Send + Sync>>; 4]>,
+    /// Count of live external host resources (e.g. open WebSockets / HTTP streams) that prevent snapshotting.
     live_resources: std::sync::atomic::AtomicUsize,
 }
 
@@ -299,11 +299,19 @@ impl AbortHookTable {
     }
 
     pub fn set_host_ext(&self, ext: Option<Arc<dyn std::any::Any + Send + Sync>>) {
-        *self.host_ext.lock().unwrap() = ext;
+        self.set_host_ext_slot(0, ext);
     }
 
     pub fn host_ext(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        self.host_ext.lock().unwrap().clone()
+        self.host_ext_slot(0)
+    }
+
+    pub fn set_host_ext_slot(&self, slot: usize, ext: Option<Arc<dyn std::any::Any + Send + Sync>>) {
+        self.host_ext.lock().unwrap()[slot] = ext;
+    }
+
+    pub fn host_ext_slot(&self, slot: usize) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.host_ext.lock().unwrap()[slot].clone()
     }
 
     pub fn inc_live_resources(&self) {
@@ -330,7 +338,7 @@ impl AbortHookTable {
 
     pub fn clear(&self) {
         self.inner.lock().unwrap().clear();
-        *self.host_ext.lock().unwrap() = None;
+        *self.host_ext.lock().unwrap() = Default::default();
         self.live_resources
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }

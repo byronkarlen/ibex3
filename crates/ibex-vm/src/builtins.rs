@@ -1409,6 +1409,7 @@ pub fn call_builtin(
             let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
             crate::descriptor::builtin_get_own_property_descriptors(vm, obj)
         }
+        BuiltinId::ArrayBufferSlice => crate::typed_array::builtin_array_buffer_slice(vm, this_val, args),
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
         }

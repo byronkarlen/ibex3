@@ -94,6 +94,11 @@ Standalone crate (zero `ibex-vm`, `ibex-heap`, TLS, HTTP, or `std::fs` deps) wit
    - **`Request` & `Response`:** Full WHATWG Fetch Standard classes with real `body: ReadableStream | null` (backed by lazy `ReadableStream` over `ArrayBuffer`/bytes or passed-in `ReadableStream`), `bodyUsed`, `clone()` (using `tee()` when unread), `arrayBuffer()`, `bytes()`, `text()`, `json()`, `blob()`, `formData()`, `status`, `statusText`, `ok`, `url`, `redirected`, `type`, `Response.json()`, `Response.error()`, `Response.redirect()`.
 3. **Tier 3 — `websocket` (`install_websocket(vm)` -> `PROFILE_WS`, Cargo feature `websocket`):**
    - `MessageEvent extends Event`, `CloseEvent extends Event`, `WebSocket extends EventTarget` (`CONNECTING=0`, `OPEN=1`, `CLOSING=2`, `CLOSED=3`, `url`, `readyState`, `bufferedAmount`, `protocol`, `extensions`, `binaryType`, `onopen`/`onmessage`/`onerror`/`onclose`, `send(...)`, `close(code?, reason?)`) validated by `ibex-web-data::ws`, wired to host transport callbacks.
+4. **Tier 4 — `compression` (`install_compression(vm)`, Cargo feature `compression`):**
+   - WHATWG Compression Streams (`CompressionStream`, `DecompressionStream`) for `"gzip"`, `"deflate"`, and `"deflate-raw"`, backed by incremental `flate2` (`rust_backend` / pure-Rust `miniz_oxide`) stored in per-VM `AbortHookTable::host_ext_slot(2)` and gated by `live_resources` so snapshots fail closed mid-stream.
+5. **Tier 5 — `subtle-crypto` (`install_subtle_crypto(vm)` -> `PROFILE_CRYPTO`, Cargo feature `subtle-crypto`):**
+   - W3C Web Cryptography (`Crypto`, `SubtleCrypto`, `CryptoKey`, `globalThis.crypto`): `getRandomValues`, RFC 4122 v4 `randomUUID`, `digest` (`SHA-1`/`256`/`384`/`512`), `HMAC` (`importKey`/`exportKey` raw+JWK, `generateKey`, `sign`/`verify`), NIST SP 800-38D `AES-GCM` (128/192/256-bit, 12-byte & arbitrary IVs, AAD, tag lengths 32–128, constant-time tag verification), `PBKDF2`, and `HKDF` (`deriveBits`/`deriveKey`), backed by a pluggable per-VM `SubtleCryptoBackend` (`host_ext_slot(3)`) with `PureRustCryptoBackend` as default.
+6. **Streaming & Core Completions:** `ArrayBuffer.prototype.slice` (`ibex-vm`), stateful WHATWG `TextDecoder.decode(input, { stream: true })` (0..3 pending UTF-8 bytes + split BOM handling), `AbortSignal.timeout(ms)`, and host-backed streaming `Response` (`make_streaming_fetch_response`, `HttpStreamHostActions`, incremental UTF-8 `resp.text()`).
 
 ---
 
@@ -110,6 +115,10 @@ Standalone crate (zero `ibex-vm`, `ibex-heap`, TLS, HTTP, or `std::fs` deps) wit
    - Expose `readFile`, `readText`, `writeFile`, `stat`, `readdir`, `remove`, `mkdir`, `rename`, `copyFile`, `appendFile`, `atomicWriteFile`, `access` asynchronously over `exact-fs` + `exact-grants` + `AbortSignal` + replay journal.
 4. **`ExactWsHost` (`+ws`, independent Cargo feature, 0 bytes when OFF):**
    - Non-blocking, event-polling `WsTransport` trait (`connect`, `send`, `close`, `poll_events`, `open_count`), origin authorization via `exact-grants`, `(turn_id, ws_id, seq)` replay journal framing, bound to `RevocationEpoch` so `revoke_package_caps()` / session retirement closes all open sockets immediately, and off-thread safety (events only queued and drained on the session thread between turns).
+5. **Wire-Level Streaming `fetch()` (`ExactHttpStreamHost`, `expo/exact#3219`):**
+   - Non-blocking `HttpStreamTransport` (`start_hop`, `request_pull`, `cancel`, `poll_events`, `open_count`) resolves `fetch()` as soon as headers arrive (before EOF) so `resp.body.getReader()` can read & acknowledge first bytes while the server holds the tail (16 KiB pull budget, incremental UTF-8 `resp.text()`).
+   - Enforces a bounded open-body window (`DEFAULT_MAX_OPEN_RESPONSE_BODIES = 32`): full window refuses new network GETs before connecting while cache hits still succeed; cancelling/closing/aborting immediately frees the slot.
+   - `Cache-Control: no-store` and redirects invalidate prior cache entries on headers arrival; cacheable streamed bodies publish only at clean EOF; aborting between pulls rejects `reader.closed` with the exact original `signal.reason` and releases the socket even when the caller retains `signal`; full `DeliveryJournal` offline replay.
 
 ---
 

@@ -425,6 +425,62 @@ pub fn builtin_typed_array_subarray(
     Ok(Value::from_object(view))
 }
 
+/// `ArrayBuffer.prototype.slice(begin, end)` (ES2015 §24.1.4.3).
+pub fn builtin_array_buffer_slice(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
+        return Err(vm.make_type_error("ArrayBuffer.prototype.slice called on incompatible receiver"));
+    };
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::ArrayBuffer) {
+        return Err(vm.make_type_error("ArrayBuffer.prototype.slice called on incompatible receiver"));
+    }
+    let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
+    if ab.data_ptr.is_null() {
+        return Err(vm.make_type_error("Cannot slice a detached ArrayBuffer"));
+    }
+    let len = hdr.extra as i64;
+    let clamp = |v: Value, default: i64| -> i64 {
+        if v.is_undefined() {
+            return default;
+        }
+        let n = value_to_number(vm, v);
+        let rel = if n.is_nan() || n == 0.0 {
+            0i64
+        } else if n == f64::INFINITY {
+            len
+        } else if n == f64::NEG_INFINITY {
+            0
+        } else {
+            n.trunc() as i64
+        };
+        if rel < 0 {
+            (len + rel).max(0)
+        } else {
+            rel.min(len)
+        }
+    };
+    let first = clamp(args.first().copied().unwrap_or(Value::UNDEFINED), 0);
+    let final_idx = clamp(args.get(1).copied().unwrap_or(Value::UNDEFINED), len);
+    let new_len = (final_idx - first).max(0) as usize;
+    let mut copy = vec![0u8; new_len];
+    if new_len > 0 {
+        let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
+        if ab.data_ptr.is_null() {
+            return Err(vm.make_type_error("Cannot slice a detached ArrayBuffer"));
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(ab.data_ptr.add(first as usize), copy.as_mut_ptr(), new_len);
+        }
+    }
+    let new_ab = alloc_array_buffer_from_box(vm, copy.into_boxed_slice())
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    Ok(Value::from_object(new_ab))
+}
+
 /// `TypedArray.prototype.set(source, offset = 0)` — supports TypedArrays (including overlapping
 /// same-buffer views and cross-type conversions), ordinary Arrays, and array-like objects.
 pub fn builtin_typed_array_set(

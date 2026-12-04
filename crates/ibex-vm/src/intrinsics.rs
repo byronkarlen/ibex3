@@ -605,6 +605,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_val(vm, abc, "prototype", Value::from_object(abp))?;
     let (abc, abp) = (vm.roots.intrinsics.array_buffer_ctor, vm.roots.intrinsics.array_buffer_proto);
     def_val(vm, abp, "constructor", Value::from_object(abc))?;
+    let abp = vm.roots.intrinsics.array_buffer_proto;
+    def_method(vm, abp, "slice", BuiltinId::ArrayBufferSlice)?;
 
     vm.roots.intrinsics.uint8_array_ctor =
         alloc_native_fn(vm, BuiltinId::Uint8ArrayCtor as u32, "Uint8Array", 0)?;
