@@ -60,7 +60,7 @@ pub use builtins::{
     ExternalNativeFn, alloc_external_native_fn, make_host_cap_fn, register_external_native,
     register_named_external_native,
 };
-pub use cap_table::{CapCallback, CapSlot, CapTable, RevocationEpoch};
+pub use cap_table::{CapCallback, CapSlot, CapTable, MethodCapCallback, RevocationEpoch};
 pub use host::{
     AbortHookCallback, AbortHookTable, ConsoleLevel, HostClock, HostConsole, HostEnv, HostPromise,
     HostRng, HostRngSource, HostRoot, HostRootSlot,

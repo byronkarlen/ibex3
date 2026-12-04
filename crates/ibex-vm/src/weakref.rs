@@ -69,3 +69,25 @@ pub(crate) fn builtin_weakref_deref(vm: &mut Vm, this: Value) -> Result<Value, V
     }
     Ok(vm.unpack_small_value(target_sv))
 }
+
+impl Vm {
+    /// Allocate a deterministic ES2024 `WeakRef` targeting `target` (immune to JS global tampering).
+    pub fn alloc_weak_ref(&mut self, target: Value) -> Result<Value, Value> {
+        builtin_weakref_ctor(self, &[target])
+    }
+
+    /// Read the target of a `WeakRef` without throwing (`None` if not a WeakRef or already cleared).
+    pub fn deref_weak_ref(&self, wr: Value) -> Option<Value> {
+        let ptr = wr.as_ptr().filter(|_| wr.is_object())?;
+        let cell = unsafe { &*(self.heap.ptr_to_raw(ptr) as *const WeakRefCell) };
+        if cell.header.kind() != Some(CellKind::WeakRef) {
+            return None;
+        }
+        let target = self.unpack_small_value(cell.target);
+        if target.is_undefined() {
+            None
+        } else {
+            Some(target)
+        }
+    }
+}

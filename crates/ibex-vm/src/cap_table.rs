@@ -24,13 +24,22 @@ pub struct CapSlot {
 /// Rust capability invocation callback invoked when guest JS calls a minted `HostCap`.
 pub type CapCallback = Box<dyn FnMut(&mut Vm, CapSlot, &[Value]) -> Result<Value, Value>>;
 
+/// Rust capability invocation callback that also receives the JS `this` receiver (for prototype methods).
+pub type MethodCapCallback =
+    Box<dyn FnMut(&mut Vm, CapSlot, Value, &[Value]) -> Result<Value, Value>>;
+
+pub(crate) enum CapHandler {
+    Fn(CapCallback),
+    Method(MethodCapCallback),
+}
+
 struct CapEntry {
     generation: u32,
     epoch: RevocationEpoch,
     alive: bool,
     revoked: bool,
     gc_marked: bool,
-    callback: Option<CapCallback>,
+    callback: Option<CapHandler>,
 }
 
 /// Host-owned generational capability table living strictly outside the GC heap.
@@ -93,6 +102,15 @@ impl CapTable {
 
     /// Mint a new generational capability slot holding `callback`.
     pub fn mint(&mut self, callback: CapCallback) -> (CapSlot, u16) {
+        self.mint_handler(CapHandler::Fn(callback))
+    }
+
+    /// Mint a new generational capability slot holding a receiver-aware `MethodCapCallback`.
+    pub fn mint_method(&mut self, callback: MethodCapCallback) -> (CapSlot, u16) {
+        self.mint_handler(CapHandler::Method(callback))
+    }
+
+    fn mint_handler(&mut self, handler: CapHandler) -> (CapSlot, u16) {
         let ep = self.epoch;
         if let Some(slot) = self.free_list.pop() {
             let e = &mut self.entries[slot as usize];
@@ -101,7 +119,7 @@ impl CapTable {
             e.alive = true;
             e.revoked = false;
             e.gc_marked = false;
-            e.callback = Some(callback);
+            e.callback = Some(handler);
             self.live_count += 1;
             let handle = CapSlot {
                 slot,
@@ -117,7 +135,7 @@ impl CapTable {
                 alive: true,
                 revoked: false,
                 gc_marked: false,
-                callback: Some(callback),
+                callback: Some(handler),
             });
             self.live_count += 1;
             (CapSlot { slot, generation }, Self::gen_tag(generation))
@@ -157,7 +175,7 @@ impl CapTable {
         })
     }
 
-    pub(crate) fn take_callback(&mut self, slot: u32, gen_tag: u16) -> Option<(CapSlot, CapCallback)> {
+    pub(crate) fn take_callback(&mut self, slot: u32, gen_tag: u16) -> Option<(CapSlot, CapHandler)> {
         let ep = self.epoch;
         let e = self.entries.get_mut(slot as usize)?;
         if !e.alive || e.revoked || e.epoch != ep || Self::gen_tag(e.generation) != gen_tag {
@@ -173,7 +191,7 @@ impl CapTable {
         ))
     }
 
-    pub(crate) fn restore_callback(&mut self, handle: CapSlot, cb: CapCallback) {
+    pub(crate) fn restore_callback(&mut self, handle: CapSlot, cb: CapHandler) {
         if let Some(e) = self.entries.get_mut(handle.slot as usize)
             && e.alive
             && !e.revoked
@@ -262,7 +280,7 @@ impl CapTable {
         e.alive = true;
         e.revoked = false;
         e.gc_marked = false;
-        e.callback = Some(callback);
+        e.callback = Some(CapHandler::Fn(callback));
         self.live_count += 1;
         Ok(())
     }
@@ -293,6 +311,77 @@ impl Vm {
             (*nf).bound_cap = handle.slot;
         }
         Ok((Value::from_object(ptr), handle))
+    }
+
+    /// Mint an unforgeable, frozen JS `HostCap` method callable that also receives `this_val`.
+    pub fn mint_host_method_cap(
+        &mut self,
+        name: &str,
+        callback: MethodCapCallback,
+    ) -> Result<(Value, CapSlot), VmError> {
+        let ptr = alloc_native_fn(self, BuiltinId::InvokeHostCap as u32, name, 0)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let (handle, gen_tag) = self.roots.cap_table.mint_method(callback);
+        unsafe {
+            let nf = self.heap.ptr_to_raw(ptr) as *mut NativeFnCell;
+            (*nf).header = CellHeader::new(
+                CellKind::NativeFn,
+                FLAG_FROZEN | FLAG_IMMUTABLE_PROTO,
+                gen_tag,
+                BuiltinId::InvokeHostCap as u32,
+            );
+            (*nf).bound_cap = handle.slot;
+        }
+        Ok((Value::from_object(ptr), handle))
+    }
+
+    /// Mint an unforgeable, frozen JS `HostCap` constructor with a frozen `.prototype` property.
+    pub fn mint_host_ctor_cap(
+        &mut self,
+        name: &str,
+        proto: Value,
+        callback: CapCallback,
+    ) -> Result<(Value, CapSlot), VmError> {
+        let r_proto = self.push_root(proto);
+        let ptr = match alloc_native_fn(self, BuiltinId::InvokeHostCap as u32, name, 0) {
+            Ok(p) => p,
+            Err(_) => {
+                self.pop_roots(r_proto);
+                return Err(VmError::OutOfMemory);
+            }
+        };
+        let r_fn = self.push_root(Value::from_object(ptr));
+        let a_proto = self.wk.prototype;
+        if crate::object::put_own_prop_unchecked(
+            self,
+            self.root_at(r_fn).as_ptr().unwrap(),
+            a_proto,
+            self.root_at(r_proto),
+        )
+        .is_err()
+        {
+            self.pop_roots(r_proto);
+            return Err(VmError::OutOfMemory);
+        }
+        let fn_ptr = self.root_at(r_fn).as_ptr().unwrap();
+        let aux_props = unsafe { (*(self.heap.ptr_to_raw(fn_ptr) as *const NativeFnCell)).props };
+        if !aux_props.is_null() {
+            crate::descriptor::freeze_object(self, aux_props);
+        }
+        let (handle, gen_tag) = self.roots.cap_table.mint(callback);
+        unsafe {
+            let nf = self.heap.ptr_to_raw(fn_ptr) as *mut NativeFnCell;
+            (*nf).header = CellHeader::new(
+                CellKind::NativeFn,
+                FLAG_FROZEN | FLAG_IMMUTABLE_PROTO,
+                gen_tag,
+                BuiltinId::InvokeHostCap as u32,
+            );
+            (*nf).bound_cap = handle.slot;
+        }
+        let out = self.root_at(r_fn);
+        self.pop_roots(r_proto);
+        Ok((out, handle))
     }
 
     /// Synchronously revoke a single [`CapSlot`] capability.
@@ -328,6 +417,7 @@ impl Vm {
         &mut self,
         slot: u32,
         gen_tag: u16,
+        this_val: Value,
         args: &[Value],
     ) -> Result<Value, Value> {
         if gen_tag == 0 {
@@ -342,7 +432,10 @@ impl Vm {
         let Some((handle, mut cb)) = self.roots.cap_table.take_callback(slot, gen_tag) else {
             return Err(self.make_type_error("Capability has been revoked"));
         };
-        let res = cb(self, handle, args);
+        let res = match &mut cb {
+            CapHandler::Fn(f) => f(self, handle, args),
+            CapHandler::Method(m) => m(self, handle, this_val, args),
+        };
         self.roots.cap_table.restore_callback(handle, cb);
         res
     }

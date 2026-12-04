@@ -345,6 +345,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibex-native-abi"
+version = "0.1.0"
+dependencies = [
+ "ibex-compile",
+ "ibex-heap",
+ "ibex-seam",
+ "ibex-value",
+ "ibex-vm",
+ "ibex-web-core",
+]
+
+[[package]]
 name = "ibex-seam"
 version = "0.1.0"
 dependencies = [
