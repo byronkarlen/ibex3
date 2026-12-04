@@ -659,11 +659,56 @@ fn analyze_fn_types(
         .ok_or_else(|| VerifyError::new("func.code", "code range out of bounds"))?;
 
     let n_insts = decoded.inst_pcs.len();
+    // Basic-block leaders: only store `in_states` at entry, jump targets, and exception handlers.
+    // Stepping straight-line instructions in-place avoids O(n_insts * num_regs) memory spikes
+    // on large bundled `<script>` initializers while keeping dataflow verification bit-identical.
+    let mut is_leader = vec![false; n_insts];
+    if n_insts > 0 {
+        is_leader[0] = true;
+    }
+    for &(_, _, hidx, _) in &decoded.handlers {
+        is_leader[hidx] = true;
+    }
+    for (i, &pc) in decoded.inst_pcs.iter().enumerate() {
+        let op = Opcode::from_u8(code[pc]).unwrap();
+        let len = op.byte_len();
+        let ins = &code[pc..pc + len];
+        let tgt = match op {
+            Opcode::Jmp => {
+                let rel = i16::from_le_bytes([ins[1], ins[2]]) as isize;
+                Some(((pc as isize) + rel) as usize)
+            }
+            Opcode::Jmp32 => {
+                let rel = i32::from_le_bytes([ins[1], ins[2], ins[3], ins[4]]) as isize;
+                Some(((pc as isize) + rel) as usize)
+            }
+            Opcode::JTrue | Opcode::JFalse => {
+                let rel = i16::from_le_bytes([ins[2], ins[3]]) as isize;
+                Some(((pc as isize) + rel) as usize)
+            }
+            Opcode::JLess
+            | Opcode::JLessN
+            | Opcode::JLeN
+            | Opcode::JStrictEq
+            | Opcode::JStrictNeq
+            | Opcode::IncAndJLessN => {
+                let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
+                Some(((pc as isize) + rel) as usize)
+            }
+            _ => None,
+        };
+        if let Some(tpc) = tgt {
+            is_leader[decoded.pc_to_idx[&tpc]] = true;
+        }
+        let _ = i;
+    }
+
     let mut in_states: Vec<Option<Vec<RegType>>> = vec![None; n_insts];
     in_states[0] = Some(vec![RegType::Any; decoded.num_regs]);
     let mut worklist = VecDeque::new();
     worklist.push_back(0usize);
     let mut my_demands = UpvalDemands::default();
+    let mut exc_scratch: Vec<RegType> = Vec::new();
 
     let join_into = |target_idx: usize,
                          incoming: &[RegType],
@@ -690,23 +735,23 @@ fn analyze_fn_types(
         }
     };
 
-    while let Some(idx) = worklist.pop_front() {
-        let pre_state = in_states[idx].as_ref().unwrap().clone();
-        let pc = decoded.inst_pcs[idx];
-        let op = Opcode::from_u8(code[pc]).unwrap();
-        let len = op.byte_len();
-        let ins = &code[pc..pc + len];
+    while let Some(mut idx) = worklist.pop_front() {
+        let mut state = in_states[idx].as_ref().unwrap().clone();
+        loop {
+            let pc = decoded.inst_pcs[idx];
+            let op = Opcode::from_u8(code[pc]).unwrap();
+            let len = op.byte_len();
+            let ins = &code[pc..pc + len];
 
-        // Propagate exception edges from pre-instruction state.
-        for &(ts, te, hidx, exc_reg) in &decoded.handlers {
-            if pc >= ts && pc < te {
-                let mut exc_state = pre_state.clone();
-                exc_state[exc_reg as usize] = RegType::Any;
-                join_into(hidx, &exc_state, &mut in_states, &mut worklist);
+            // Propagate exception edges from pre-instruction state.
+            for &(ts, te, hidx, exc_reg) in &decoded.handlers {
+                if pc >= ts && pc < te {
+                    exc_scratch.clear();
+                    exc_scratch.extend_from_slice(&state);
+                    exc_scratch[exc_reg as usize] = RegType::Any;
+                    join_into(hidx, &exc_scratch, &mut in_states, &mut worklist);
+                }
             }
-        }
-
-        let mut state = pre_state;
 
         let check_js_val = |ty: RegType, demands: &mut UpvalDemands| -> Result<(), VerifyError> {
             match ty {
@@ -1078,11 +1123,18 @@ fn analyze_fn_types(
             }
         }
 
-        if falls_through && idx + 1 < n_insts {
-            join_into(idx + 1, &state, &mut in_states, &mut worklist);
-        }
-        if let Some(tidx) = jump_target {
-            join_into(tidx, &state, &mut in_states, &mut worklist);
+            if let Some(tidx) = jump_target {
+                join_into(tidx, &state, &mut in_states, &mut worklist);
+            }
+            if falls_through && idx + 1 < n_insts {
+                if is_leader[idx + 1] {
+                    join_into(idx + 1, &state, &mut in_states, &mut worklist);
+                    break;
+                }
+                idx += 1;
+            } else {
+                break;
+            }
         }
     }
 

@@ -612,6 +612,8 @@ impl Vm {
                 proto_epoch: 1,
                 frozen_empty_shape: 0,
                 mutation_epoch: 0,
+                approx_bytes: 0,
+                charged_bytes: 0,
             },
             wk,
             regexps: RegExpCache::default(),
@@ -826,10 +828,13 @@ impl Vm {
         self.roots.atoms.try_intern(&mut self.heap, s)
     }
 
-    /// Charge any pending `AtomTable` growth to `Heap::charge_aux`, latching `DISPATCH_OOM` on failure.
+    /// Charge any pending `AtomTable` and `ShapeTable` growth to `Heap::charge_aux`, latching `DISPATCH_OOM` on failure.
     #[inline]
     pub(crate) fn sync_atom_aux_bytes(&mut self) -> Result<(), OutOfMemory> {
         self.roots.atoms.sync_to_heap(&mut self.heap).inspect_err(|_| {
+            self.state.status = DISPATCH_OOM;
+        })?;
+        self.shapes.sync_to_heap(&mut self.heap).inspect_err(|_| {
             self.state.status = DISPATCH_OOM;
         })
     }

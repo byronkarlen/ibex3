@@ -1266,6 +1266,8 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         proto_epoch,
         frozen_empty_shape,
         mutation_epoch: 0,
+        approx_bytes: 0,
+        charged_bytes: 0,
     };
 
     // 5. Heap regions + externals

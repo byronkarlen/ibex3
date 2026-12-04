@@ -537,6 +537,7 @@ impl Vm {
         if !shapes_unchanged {
             self.shapes = tmpl.shapes.clone();
         }
+        self.shapes.charged_bytes = 0;
         if same_tmpl && self.roots.atoms.names.len() >= tmpl.atoms.names.len() {
             self.roots.atoms.rewind_to(&tmpl.atoms);
         } else {

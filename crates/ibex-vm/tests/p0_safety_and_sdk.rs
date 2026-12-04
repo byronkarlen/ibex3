@@ -103,3 +103,40 @@ fn array_methods_on_null_undefined_primitives_and_max_safe_int_throw_cleanly() {
         r#"{"total":26,"nullThrows":26,"undefThrows":26,"pushLimitThrew":true,"strMap":"ABC","numFilter":0}"#
     );
 }
+
+#[test]
+fn repeated_define_property_on_dict_object_does_not_clone_shapes_or_bypass_heap_cap() {
+    let ibc = compile_source(
+        r#"
+        const ns = {};
+        for (let i = 0; i < 120; i++) {
+          Object.defineProperty(ns, "k" + i, { value: i, writable: true, enumerable: true, configurable: true });
+        }
+        // Repeated attribute updates on an already-dict object must mutate in-place
+        for (let r = 0; r < 10; r++) {
+          for (let i = 0; i < 120; i++) {
+            Object.defineProperty(ns, "k" + i, { writable: (r % 2) === 0 });
+          }
+        }
+        globalThis.__out = ns.k0 + ":" + ns.k119;
+        "#,
+        &CompileOptions::default(),
+    )
+    .expect("compile");
+    let mut vm = Vm::new(VmConfig {
+        max_heap_bytes: 8 * 1024 * 1024,
+        ..VmConfig::default()
+    })
+    .expect("vm");
+    let shapes_before = vm.shapes.new_dict_shape(0);
+    vm.run_module(ibc).expect("run");
+    let v = vm.get_global("__out");
+    assert_eq!(vm.format_value(v), "0:119");
+    // Unshared dict updates should not create thousands of shapes (only <= 65 initial transitions + 1 dict shape).
+    let shapes_after = vm.shapes.new_dict_shape(0);
+    let delta = shapes_after - shapes_before;
+    assert!(
+        delta < 100,
+        "expected < 100 new shapes after 1200 dict defineProperty updates, got delta={delta}"
+    );
+}

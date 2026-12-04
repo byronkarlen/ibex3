@@ -101,6 +101,10 @@ pub struct ShapeTable {
     pub(crate) frozen_empty_shape: u32,
     /// Monotonic epoch bumped on any shape creation or mutation (for O(1) RealmTemplate reset check).
     pub(crate) mutation_epoch: u64,
+    /// Approximate heap bytes owned by Rust-side `ShapeTable` storage (`shapes` + `prop_map`s).
+    pub(crate) approx_bytes: usize,
+    /// Bytes already charged to `Heap::charge_aux`.
+    pub(crate) charged_bytes: usize,
 }
 
 impl ShapeTable {
@@ -135,7 +139,24 @@ impl ShapeTable {
             proto_epoch: 1,
             frozen_empty_shape: 0,
             mutation_epoch: 0,
+            approx_bytes: 0,
+            charged_bytes: 0,
         }
+    }
+
+    /// Charge any uncharged `ShapeTable` growth to `Heap::charge_aux`.
+    #[inline]
+    pub fn sync_to_heap(
+        &mut self,
+        heap: &mut ibex_heap::Heap,
+    ) -> Result<(), ibex_heap::OutOfMemory> {
+        let cur = self.shapes.len() * core::mem::size_of::<Shape>() + self.approx_bytes;
+        if cur > self.charged_bytes {
+            let delta = cur - self.charged_bytes;
+            heap.charge_aux(delta)?;
+            self.charged_bytes = cur;
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -433,26 +454,22 @@ impl ShapeTable {
         extra_flags: u16,
         clear_attr_mask: u8,
     ) -> u32 {
-        let keys = self.own_keys_in_order(base_id);
         let old_flags = self.shapes[base_id as usize].flags;
         let new_flags = old_flags | extra_flags;
         if (old_flags & SHAPE_FLAG_DICT) != 0 {
-            let dict_id = self.new_dict_shape(new_flags);
-            let mut max_slot = 0u16;
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            let sh = &mut self.shapes[base_id as usize];
+            sh.flags = new_flags;
+            if clear_attr_mask != 0
+                && let Some(map) = sh.prop_map.as_mut()
             {
-                let sh = &mut self.shapes[dict_id as usize];
-                let map = sh.prop_map.as_mut().unwrap();
-                for (k, mut desc) in keys {
+                for desc in map.values_mut() {
                     desc.attrs &= !clear_attr_mask;
-                    if desc.slot >= max_slot {
-                        max_slot = desc.slot + 1;
-                    }
-                    map.insert(k, desc);
                 }
-                sh.prop_count = max_slot;
             }
-            return dict_id;
+            return base_id;
         }
+        let keys = self.own_keys_in_order(base_id);
         let mut map = FxHashMap::with_capacity_and_hasher(keys.len(), FxBuildHasher);
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let mut cur = self.shapes.len() as u32;
@@ -488,6 +505,9 @@ impl ShapeTable {
             });
             parent = cur;
         }
+        self.approx_bytes = self
+            .approx_bytes
+            .saturating_add(map.capacity() * 16 + core::mem::size_of::<FxHashMap<u32, PropDesc>>());
         self.shapes[cur as usize].prop_map = Some(Box::new(map));
         cur
     }
@@ -501,7 +521,8 @@ impl ShapeTable {
         self.derive_with_attrs_cleared(base_id, extra_flags, clear)
     }
 
-    /// Derive a fresh unshared dict shape with `key`'s attributes updated to `new_attrs`.
+    /// Update `key`'s attributes to `new_attrs`; mutates unshared dict shapes in-place
+    /// to avoid O(N^2) `FxHashMap` cloning on repeated `Object.defineProperty` calls.
     pub fn derive_with_updated_attr(
         &mut self,
         base_id: u32,
@@ -509,8 +530,19 @@ impl ShapeTable {
         new_attrs: u8,
         extra_flags: u16,
     ) -> u32 {
-        let keys = self.own_keys_in_order(base_id);
         let old_flags = self.shapes[base_id as usize].flags;
+        if (old_flags & SHAPE_FLAG_DICT) != 0 {
+            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            let sh = &mut self.shapes[base_id as usize];
+            sh.flags |= extra_flags;
+            if let Some(map) = sh.prop_map.as_mut()
+                && let Some(d) = map.get_mut(&key)
+            {
+                d.attrs = new_attrs;
+            }
+            return base_id;
+        }
+        let keys = self.own_keys_in_order(base_id);
         let dict_id = self.new_dict_shape(old_flags | extra_flags);
         let mut max_slot = 0u16;
         {
@@ -527,6 +559,11 @@ impl ShapeTable {
             }
             sh.prop_count = max_slot;
         }
+        let extra_b = self.shapes[dict_id as usize]
+            .prop_map
+            .as_ref()
+            .map_or(0, |m| m.capacity() * 16);
+        self.approx_bytes = self.approx_bytes.saturating_add(extra_b);
         dict_id
     }
 
@@ -573,6 +610,9 @@ impl ShapeTable {
     /// Create an unshared dictionary-mode shape for objects exceeding 64 properties or deleting keys.
     pub fn new_dict_shape(&mut self, flags: u16) -> u32 {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        self.approx_bytes = self
+            .approx_bytes
+            .saturating_add(core::mem::size_of::<FxHashMap<u32, PropDesc>>() + 64);
         let id = self.shapes.len() as u32;
         self.shapes.push(Shape {
             id,
