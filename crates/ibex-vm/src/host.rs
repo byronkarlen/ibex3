@@ -535,6 +535,18 @@ impl Vm {
     ///
     /// @ref LLP 0007#23-framebuffer--ringslab--single-writer-ping-pong-numeric--command-arena — zero-copy detach on publish
     pub fn take_detached_array_buffer(&mut self, ab_val: Value) -> Result<Box<[u8]>, VmError> {
+        self.take_detached_array_buffer_with_hint(ab_val, None)
+    }
+
+    /// O(1) single-view fast path for `FrameBuffer::publish`: when `ab_val` has `<= 1` attached
+    /// `TypedArray` views (`header.aux() <= 1`) and `sole_view_hint` points to that view, detaches
+    /// the view in O(1) without scanning old-gen; falls back to full heap scan if JS created any
+    /// derived `.subarray` or alias view (`header.aux() > 1`).
+    pub fn take_detached_array_buffer_with_hint(
+        &mut self,
+        ab_val: Value,
+        sole_view_hint: Option<Value>,
+    ) -> Result<Box<[u8]>, VmError> {
         if self.heap.is_poisoned() {
             return Err(VmError::OutOfMemory);
         }
@@ -543,11 +555,12 @@ impl Vm {
                 "detach_array_buffer requires an ArrayBuffer object".into(),
             ));
         };
-        let (is_ab, is_ext, ext_id) = unsafe {
+        let (is_ab, is_ext, view_count, ext_id) = unsafe {
             let ab = &*(self.heap.ptr_to_raw(ptr) as *const ArrayBufferCell);
             (
                 ab.header.kind() == Some(CellKind::ArrayBuffer),
                 (ab.header.flags() & FLAG_EXTERNAL) != 0,
+                ab.header.aux(),
                 ab.ext_id,
             )
         };
@@ -563,8 +576,33 @@ impl Vm {
             (*ab).pad = 0;
             (*ab).data_ptr = core::ptr::null_mut();
         }
-        self.sync_heap_from_state();
-        self.heap.detach_typed_arrays_for_buffer(ptr);
+        let mut fast_detached = view_count == 0;
+        if !fast_detached
+            && view_count == 1
+            && let Some(ta_val) = sole_view_hint
+            && ta_val.is_object()
+            && let Some(ta_ptr) = ta_val.as_ptr()
+            && !ta_ptr.is_null()
+        {
+            unsafe {
+                let raw = self.heap.ptr_to_raw(ta_ptr);
+                let hdr = *(raw as *const CellHeader);
+                if hdr.kind() == Some(CellKind::TypedArray) {
+                    let ta = &mut *(raw as *mut ibex_heap::TypedArrayCell);
+                    if ta.buffer == ptr {
+                        ta.header = CellHeader::new(CellKind::TypedArray, 0, hdr.aux(), 0);
+                        ta.byte_offset = 0;
+                        ta.byte_len = 0;
+                        ta.data_ptr = core::ptr::null_mut();
+                        fast_detached = true;
+                    }
+                }
+            }
+        }
+        if !fast_detached {
+            self.sync_heap_from_state();
+            self.heap.detach_typed_arrays_for_buffer(ptr);
+        }
         let taken = if is_ext {
             self.heap.take_external(ext_id).unwrap_or_else(|| Box::new([]))
         } else {

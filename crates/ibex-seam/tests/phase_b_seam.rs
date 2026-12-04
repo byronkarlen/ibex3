@@ -126,6 +126,41 @@ fn frame_buffer_double_buffered_cross_thread_consumer() {
 }
 
 #[test]
+fn frame_buffer_multi_view_subarray_also_detaches_on_publish() {
+    let mut vm = Vm::new(VmConfig::default()).expect("vm");
+    let pool = FrameBufferPool::new(12, 2);
+    let g = Value::from_object(vm.roots.intrinsics.global_obj);
+
+    let writer = pool
+        .acquire_writer(&mut vm, TypedArrayKind::Float32, 32, true)
+        .unwrap();
+    let ta = writer.js_typed_array(&vm).unwrap();
+    set_plain_prop(&mut vm, g, "__fbMain", ta).unwrap();
+
+    // Guest JS creates a derived `.subarray` AND a second `Uint8Array` view on the same ArrayBuffer.
+    eval_js(
+        &mut vm,
+        r#"
+        globalThis.__fbSub = __fbMain.subarray(4, 12);
+        globalThis.__fbAlias = new Uint8Array(__fbMain.buffer);
+        __fbMain[4] = 123.5;
+        "#,
+    );
+
+    let published = pool.publish(&mut vm, writer, 32).unwrap();
+    assert_eq!(published.read_f32(4), Some(123.5));
+
+    // ALL views (primary, subarray, and alias) MUST observe byteLength === 0 after publish!
+    let check = eval_js(
+        &mut vm,
+        "return __fbMain.byteLength + ':' + __fbSub.byteLength + ':' + __fbAlias.byteLength + ':' + __fbMain.buffer.byteLength;",
+    );
+    assert_eq!(ibex_seam::as_str_cow(&vm, check).as_deref(), Some("0:0:0:0"));
+    drop(published);
+    assert_eq!(pool.idle_count(), 1);
+}
+
+#[test]
 fn ring_slab_wraparound_and_atomic_backpressure() {
     let mut ring = RingSlab::new(16);
     assert!(ring.try_push(b"0123456789")); // 10 bytes

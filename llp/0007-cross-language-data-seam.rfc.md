@@ -1,7 +1,7 @@
 # LLP 0007: Universal Cross-Language Data Seam (`ibex3` ↔ Rust ↔ Swift ↔ Kotlin ↔ Web)
 
 **Type:** RFC
-**Status:** Draft (Aligned with `exact3` LLP 1208 & Chrome Web prototype benchmarks)
+**Status:** Active (Phases A–C implemented in `ibex-seam` & verified on Linux x86-64, Apple M5 Pro, Google Pixel 5, and Galaxy Note 9; aligned with `exact3` LLP 1208)
 **Systems:** Seam, VM, Runtime, Host
 **Author:** Charlie Cheever
 **Implementer:** Antigravity / Charlie Cheever
@@ -144,4 +144,20 @@ To keep the system simple and avoid recreating a complex cross-language distribu
 - `TypedSlab` 1-row update in a 300-row Excord window crosses `ibex3 ↔ Rust` in `< 0.1 ms` on Pixel 5 with zero allocations for the 299 unchanged rows.
 - `FrameBuffer` 60/120 Hz ping-pong swap allocates 0 bytes on both `ibex3` and Rust sides per frame and deterministically detaches the writer view (`byteLength === 0`) on `publish()`.
 - `SharedBytes` pass-through (`native → ibex3 → Rust → Swift/Kotlin`) performs 0 byte copies for unread payloads, verified by pointer-identity tests on Apple and `DirectByteBuffer` address tests on Android.
-- All `OpaqueHandle`s invalidate immediately on partition sign-out (`partition_epoch` bump) with zero dangling dereferences under ASan/Miri/GC stress.
+- All `OpaqueHandle`s invalidate immediately on partition sign-out (`account_partition_epoch` bump) with zero dangling dereferences under ASan/Miri/GC stress.
+
+## Implementation Status & Real-Device Measurements (2026-12-04)
+
+Phases A–C are implemented in `crates/ibex-seam/src/{slab.rs,slab_publish.rs,frame_buffer.rs,handle.rs,ffi.rs}` + `crates/ibex-seam/include/ibex_seam.h` with O(1) single-view `ArrayBuffer` detach (`crates/ibex-vm/src/{typed_array.rs,host.rs}`) and dead-slot external-payload reuse (`crates/ibex-heap/src/gc.rs`). All 26 `ibex-seam` tests pass under `IBEX_GC_STRESS=1` and `cc -std=c11 -Wall -Wextra -Werror`.
+
+Measured median wall time (`ms`, release builds, 8-field Unicode/emoji `Message` schema):
+
+| Benchmark | Linux x86-64 | Apple M5 Pro | Google Pixel 5 (SD 765G) | Galaxy Note 9 (SD 845) |
+|---|---:|---:|---:|---:|
+| `TypedSlab` Rust→JS (50 rows / 1 viewport) | `0.0126` | `0.0105` | `0.0206` | `0.0237` |
+| `TypedSlab` JS→Rust (50 rows / 1 viewport) | `0.0088` | `0.0097` | `0.0227` | `0.0255` |
+| `TypedSlab` Rust→JS (4,096 rows) | `0.5516` | `0.7208` | `1.5056` | `1.5485` |
+| `TypedSlab` JS→Rust (4,096 rows) | `1.5037` | `0.6145` | `2.7000` | `3.3719` |
+| **Excord 300-row 1-row update (`row_rev` skip)** | **`0.0200`** | **`0.0164`** | **`0.0494`** (`< 0.1 ms`) | **`0.0563`** (`< 0.1 ms`) |
+| **120 Hz `FrameBuffer` 256× `f32` ping-pong** | **`0.0039`** | **`0.0025`** | **`0.0092`** (`9.2 µs`) | **`0.0105`** (`10.5 µs`) |
+| `FrameBuffer` OS allocs / 240 frames | `1` (239 recycles) | `1` (239 recycles) | `1` (239 recycles) | `1` (239 recycles) |

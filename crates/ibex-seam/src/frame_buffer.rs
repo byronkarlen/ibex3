@@ -151,8 +151,9 @@ impl FrameBufferPool {
         let ab_val = vm
             .read_host_root(&writer.ab_root)
             .ok_or(SlabError::InvalidSlab("frame writer ArrayBuffer root missing"))?;
+        let ta_val = vm.read_host_root(&writer.ta_root);
         let taken = vm
-            .take_detached_array_buffer(ab_val)
+            .take_detached_array_buffer_with_hint(ab_val, ta_val)
             .map_err(|_| SlabError::OutOfMemory)?;
         let _ = vm.unpin_host_root(writer.ab_root);
         let _ = vm.unpin_host_root(writer.ta_root);

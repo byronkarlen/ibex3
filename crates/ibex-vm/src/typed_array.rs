@@ -102,7 +102,17 @@ pub fn alloc_typed_array_view(
     let ta = vm.alloc_gc(core::mem::size_of::<TypedArrayCell>())?;
     let ab_live = vm.root_at(saved).as_ptr().unwrap();
     vm.pop_roots(saved);
-    let base_ptr = unsafe { (*(vm.heap.ptr_to_raw(ab_live) as *const ArrayBufferCell)).data_ptr };
+    let base_ptr = unsafe {
+        let ab = vm.heap.ptr_to_raw(ab_live) as *mut ArrayBufferCell;
+        let views = (*ab).header.aux().saturating_add(1);
+        (*ab).header = CellHeader::new(
+            CellKind::ArrayBuffer,
+            (*ab).header.flags(),
+            views,
+            (*ab).header.extra,
+        );
+        (*ab).data_ptr
+    };
     let data_ptr = if base_ptr.is_null() {
         core::ptr::null_mut()
     } else if byte_offset == 0 {
