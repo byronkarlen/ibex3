@@ -49,6 +49,7 @@ pub mod stack_trace;
 pub mod string;
 pub mod string_ops;
 pub mod typed_array;
+pub mod typed_array_methods;
 pub mod vm;
 pub mod weakref;
 

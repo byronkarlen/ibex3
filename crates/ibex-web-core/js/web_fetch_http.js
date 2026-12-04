@@ -20,33 +20,32 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     if (dataInternal.blobIsBlob(object)) {
       const bytes = dataInternal.blobGetBytes(object).slice();
       const ct = object.type ? object.type : null;
-      return { stream: streamsInternal.createReadableStreamFromBytes(bytes), bytes, contentType: ct };
+      return { stream: null, bytes, contentType: ct };
     }
     if (dataInternal.formDataIsFormData(object)) {
       const entries = dataInternal.formDataGetEntries(object);
       const res = bridge.encodeMultipart(entries);
-      const bytes = res[1];
-      return { stream: streamsInternal.createReadableStreamFromBytes(bytes), bytes, contentType: res[0] };
+      return { stream: null, bytes: res[1], contentType: res[0] };
     }
     if (object instanceof URLSearchParams) {
       const bytes = UTF8_ENC.encode(object.toString());
       return {
-        stream: streamsInternal.createReadableStreamFromBytes(bytes),
+        stream: null,
         bytes,
         contentType: "application/x-www-form-urlencoded;charset=UTF-8",
       };
     }
     if (object instanceof ArrayBuffer) {
       const bytes = new Uint8Array(object).slice();
-      return { stream: streamsInternal.createReadableStreamFromBytes(bytes), bytes, contentType: null };
+      return { stream: null, bytes, contentType: null };
     }
     if (ArrayBuffer.isView(object)) {
       const bytes = new Uint8Array(object.buffer, object.byteOffset, object.byteLength).slice();
-      return { stream: streamsInternal.createReadableStreamFromBytes(bytes), bytes, contentType: null };
+      return { stream: null, bytes, contentType: null };
     }
     const bytes = UTF8_ENC.encode(String(object));
     return {
-      stream: streamsInternal.createReadableStreamFromBytes(bytes),
+      stream: null,
       bytes,
       contentType: "text/plain;charset=UTF-8",
     };
@@ -210,6 +209,8 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     #redirected = false;
     #type = "default";
     #body = null;
+    #rawBytes = null;
+    #hadBody = false;
     #bodyUsed = false;
 
     static {
@@ -225,9 +226,12 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
           const u8 = bodyBytesOrNull instanceof Uint8Array
             ? bodyBytesOrNull.slice()
             : new Uint8Array(bodyBytesOrNull).slice();
-          r.#body = streamsInternal.createReadableStreamFromBytes(u8);
+          r.#rawBytes = u8;
+          r.#hadBody = true;
         } else {
           r.#body = null;
+          r.#rawBytes = null;
+          r.#hadBody = false;
         }
         return r;
       };
@@ -241,6 +245,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         r.#headers = dataInternal.headersMakeImmutable(headerPairs ?? []);
         if (!bridge.isNullBodyStatus(status)) {
           r.#body = createHostByteStream(streamId, signal ?? null);
+          r.#hadBody = true;
         } else {
           r.#body = null;
           bridge.streamCancel(streamId, "null-body");
@@ -279,6 +284,8 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       this.#headers = new Headers(initHeaders);
       const extracted = extractBody(body);
       this.#body = extracted.stream;
+      this.#rawBytes = extracted.bytes;
+      this.#hadBody = extracted.stream !== null || extracted.bytes !== null;
       if (extracted.contentType !== null && !this.#headers.has("content-type")) {
         this.#headers.append("content-type", extracted.contentType);
       }
@@ -291,7 +298,17 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     get ok() { return this.#status >= 200 && this.#status <= 299; }
     get statusText() { return this.#statusText; }
     get headers() { return this.#headers; }
-    get body() { return this.#body; }
+    get body() {
+      if (this.#body === null && this.#hadBody) {
+        if (this.#rawBytes !== null) {
+          this.#body = streamsInternal.createReadableStreamFromBytes(this.#rawBytes);
+          this.#rawBytes = null;
+        } else {
+          this.#body = new ReadableStream({ start(c) { c.close(); } });
+        }
+      }
+      return this.#body;
+    }
     get bodyUsed() {
       return this.#bodyUsed || (this.#body !== null && streamsInternal.isReadableStreamDisturbed(this.#body));
     }
@@ -301,10 +318,13 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
       }
       let bodyClone = null;
+      let rawClone = null;
       if (this.#body !== null) {
         const branches = this.#body.tee();
         this.#body = branches[0];
         bodyClone = branches[1];
+      } else if (this.#rawBytes !== null) {
+        rawClone = this.#rawBytes.slice();
       }
       const cloned = new Response(null, {
         status: this.#status === 0 ? 200 : this.#status,
@@ -318,19 +338,37 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         ? dataInternal.headersMakeImmutable(dataInternal.headersGetRawEntries(this.#headers))
         : new Headers(this.#headers);
       cloned.#body = bodyClone;
+      cloned.#rawBytes = rawClone;
+      cloned.#hadBody = this.#hadBody;
       return cloned;
     }
 
     async bytes() {
+      if (this.#body === null && this.#rawBytes !== null) {
+        if (this.bodyUsed) throw new TypeError("Body has already been consumed");
+        this.#bodyUsed = true;
+        const u8 = this.#rawBytes;
+        this.#rawBytes = null;
+        return u8;
+      }
       return await consumeBodyBytes(this.#body, () => { this.#bodyUsed = true; }, () => this.bodyUsed);
     }
 
     async arrayBuffer() {
       const u8 = await this.bytes();
-      return u8.slice().buffer;
+      return u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+        ? u8.buffer
+        : u8.slice().buffer;
     }
 
     async text() {
+      if (this.#body === null && this.#rawBytes !== null) {
+        if (this.bodyUsed) throw new TypeError("Body has already been consumed");
+        this.#bodyUsed = true;
+        const u8 = this.#rawBytes;
+        this.#rawBytes = null;
+        return UTF8_DEC.decode(u8);
+      }
       return await consumeBodyText(this.#body, () => { this.#bodyUsed = true; }, () => this.bodyUsed);
     }
 
@@ -410,7 +448,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         if (req.#body !== null && req.#bodyBytes === null) {
           throw new TypeError("Failed to execute 'fetch': Streaming Request bodies are not yet supported on sync transport.");
         }
-        if (req.#body !== null) {
+        if (req.#body !== null || req.#bodyBytes !== null) {
           req.#bodyUsed = true;
         }
         return {
@@ -459,8 +497,8 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         referrerPolicy = input.#referrerPolicy;
         integrity = input.#integrity;
         keepalive = input.#keepalive;
-        if (input.#body !== null && (init === undefined || init === null || init.body === undefined)) {
-          if (streamsInternal.isReadableStreamLocked(input.#body)) {
+        if ((input.#body !== null || input.#bodyBytes !== null) && (init === undefined || init === null || init.body === undefined)) {
+          if (input.#body !== null && streamsInternal.isReadableStreamLocked(input.#body)) {
             throw new TypeError("Failed to construct 'Request': Request body is locked.");
           }
           bodyStream = input.#body;
@@ -519,7 +557,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
           }
         }
       }
-      if ((method === "GET" || method === "HEAD") && bodyStream !== null) {
+      if ((method === "GET" || method === "HEAD") && (bodyStream !== null || bodyBytes !== null)) {
         throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
       }
 
@@ -551,7 +589,12 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     get referrerPolicy() { return this.#referrerPolicy; }
     get integrity() { return this.#integrity; }
     get keepalive() { return this.#keepalive; }
-    get body() { return this.#body; }
+    get body() {
+      if (this.#body === null && this.#bodyBytes !== null) {
+        this.#body = streamsInternal.createReadableStreamFromBytes(this.#bodyBytes);
+      }
+      return this.#body;
+    }
     get bodyUsed() {
       return this.#bodyUsed || (this.#body !== null && streamsInternal.isReadableStreamDisturbed(this.#body));
     }
@@ -585,15 +628,27 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     }
 
     async bytes() {
+      if (this.#body === null && this.#bodyBytes !== null) {
+        if (this.bodyUsed) throw new TypeError("Body has already been consumed");
+        this.#bodyUsed = true;
+        return this.#bodyBytes.slice();
+      }
       return await consumeBodyBytes(this.#body, () => { this.#bodyUsed = true; }, () => this.bodyUsed);
     }
 
     async arrayBuffer() {
       const u8 = await this.bytes();
-      return u8.slice().buffer;
+      return u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+        ? u8.buffer
+        : u8.slice().buffer;
     }
 
     async text() {
+      if (this.#body === null && this.#bodyBytes !== null) {
+        if (this.bodyUsed) throw new TypeError("Body has already been consumed");
+        this.#bodyUsed = true;
+        return UTF8_DEC.decode(this.#bodyBytes);
+      }
       return await consumeBodyText(this.#body, () => { this.#bodyUsed = true; }, () => this.bodyUsed);
     }
 
