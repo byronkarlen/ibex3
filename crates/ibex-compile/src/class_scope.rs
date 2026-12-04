@@ -26,6 +26,8 @@ impl<'a> Analysis<'a> {
             };
             let class_id = class_count;
             class_count += 1;
+            let owner_fn = self.owner(node.scope_id());
+            self.class_owner_fns.push(owner_fn);
             self.class_ids.insert(c.span.start, class_id);
             let mut block_idx = 0u16;
             for element in &c.body.body {

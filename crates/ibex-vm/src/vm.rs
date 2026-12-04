@@ -1484,17 +1484,4 @@ impl Vm {
             other => Err(VmError::Internal(format!("unexpected dispatch status {other}"))),
         }
     }
-
-    pub fn make_type_error(&mut self, msg: &str) -> Value {
-        let p = self.roots.intrinsics.type_error_proto; self.make_error_with_proto(p, "TypeError", msg)
-    }
-    pub fn make_range_error(&mut self, msg: &str) -> Value {
-        let p = self.roots.intrinsics.range_error_proto; self.make_error_with_proto(p, "RangeError", msg)
-    }
-    pub fn make_syntax_error(&mut self, msg: &str) -> Value {
-        let p = self.roots.intrinsics.syntax_error_proto; self.make_error_with_proto(p, "SyntaxError", msg)
-    }
-    pub fn make_error_with_proto(&mut self, proto: HeapPtr32, name: &str, msg: &str) -> Value {
-        crate::stack_trace::make_error_with_proto(self, proto, name, msg)
-    }
 }

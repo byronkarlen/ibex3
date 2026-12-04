@@ -279,6 +279,7 @@ pub(crate) struct Analysis<'a> {
     pub function_ids: HashMap<ScopeId, u16>,
     pub fn_names: HashMap<u16, String>,
     pub classes: Vec<ClassInfo<'a>>,
+    pub class_owner_fns: Vec<u16>,
     pub class_ids: HashMap<u32, u16>,
     pub ctor_class: HashMap<u16, u16>,
     pub fn_class_ctx: HashMap<u16, MethodClassCtx>,
@@ -469,6 +470,7 @@ impl<'a> Analysis<'a> {
             function_ids,
             fn_names,
             classes: Vec::new(),
+            class_owner_fns: Vec::new(),
             class_ids: HashMap::new(),
             ctor_class: HashMap::new(),
             fn_class_ctx: HashMap::new(),
@@ -866,11 +868,11 @@ impl<'a> Analysis<'a> {
             Unit::ClassFieldInit(cid)
             | Unit::DerivedEmptyConstructor(cid)
             | Unit::ClassStaticField(cid, _)
-            | Unit::ClassStaticBlock(cid, _) => Some(self.classes[cid as usize].owner_fn),
+            | Unit::ClassStaticBlock(cid, _) => self.class_owner_fns.get(cid as usize).copied(),
             Unit::EmptyConstructor(c) => self
                 .class_ids
                 .get(&c.span.start)
-                .map(|&cid| self.classes[cid as usize].owner_fn),
+                .and_then(|&cid| self.class_owner_fns.get(cid as usize).copied()),
             Unit::ModuleExportGetter(_) => Some(0),
             _ => None,
         }
