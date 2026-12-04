@@ -728,39 +728,27 @@ pub fn get_prop_result(
                 }
             }
             if atom == vm.wk.prototype && !hdr.is_frozen_cell() {
-                let saved = vm.push_root(receiver);
-                if let Ok(proto_obj) =
-                    alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
-                {
-                    let fn_live = vm.root_at(saved).as_ptr().unwrap();
-                    let _ = put_own_prop_unchecked(
-                        vm,
-                        fn_live,
-                        vm.wk.prototype,
-                        Value::from_object(proto_obj),
-                    );
-                    let res = get_prop_result(vm, Value::from_object(fn_live), vm.wk.prototype, None);
-                    vm.pop_roots(saved);
-                    return res;
-                }
-                vm.pop_roots(saved);
+                return crate::descriptor::ensure_closure_prototype(vm, receiver);
+            }
+            if let Some(v) = crate::descriptor::fn_implicit_prop(vm, ptr, CellKind::Closure, atom) {
+                return Ok(v);
             }
             lookup_proto_chain(vm, receiver, cl_proto, atom, None, 0)
         }
         Some(CellKind::NativeFn) => {
-            let (nf_name, nf_props, nf_proto) = unsafe {
+            let (nf_props, nf_proto) = unsafe {
                 let nf = &*(raw as *const NativeFnCell);
-                (nf.name_str, nf.props, nf.proto)
+                (nf.props, nf.proto)
             };
-            if atom == vm.wk.name && !nf_name.is_null() {
-                return Ok(Value::from_string(nf_name));
-            }
             if !nf_props.is_null() {
                 let ps =
                     unsafe { (*(vm.heap.ptr_to_raw(nf_props) as *const ObjectCell)).header.extra };
                 if let Some(desc) = vm.shapes.lookup(ps, atom) {
                     return crate::descriptor::read_own_prop_value(vm, receiver, nf_props, desc);
                 }
+            }
+            if let Some(v) = crate::descriptor::fn_implicit_prop(vm, ptr, CellKind::NativeFn, atom) {
+                return Ok(v);
             }
             lookup_proto_chain(vm, receiver, nf_proto, atom, None, 0)
         }

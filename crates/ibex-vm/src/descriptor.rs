@@ -822,22 +822,40 @@ pub fn builtin_get_own_property_descriptor(
             p
         }
         Some(CellKind::Closure) => {
+            let atom = prop_key_to_atom(vm, key);
             let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
-            if p.is_null() {
-                return Ok(Value::UNDEFINED);
+            if !p.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
+                if vm.shapes.lookup(ps, atom).is_some() {
+                    return descriptor_from_obj(vm, p, atom);
+                }
             }
-            p
+            if let Some(val) = fn_implicit_prop(vm, ptr, CellKind::Closure, atom) {
+                return make_data_desc_obj(vm, val, false, false, true);
+            }
+            return Ok(Value::UNDEFINED);
         }
         Some(CellKind::NativeFn) => {
+            let atom = prop_key_to_atom(vm, key);
             let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
-            if p.is_null() {
-                return Ok(Value::UNDEFINED);
+            if !p.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
+                if vm.shapes.lookup(ps, atom).is_some() {
+                    return descriptor_from_obj(vm, p, atom);
+                }
             }
-            p
+            if let Some(val) = fn_implicit_prop(vm, ptr, CellKind::NativeFn, atom) {
+                return make_data_desc_obj(vm, val, false, false, true);
+            }
+            return Ok(Value::UNDEFINED);
         }
         _ => return Ok(Value::UNDEFINED),
     };
     let atom = prop_key_to_atom(vm, key);
+    descriptor_from_obj(vm, props_ptr, atom)
+}
+
+fn descriptor_from_obj(vm: &mut Vm, props_ptr: HeapPtr32, atom: u32) -> Result<Value, Value> {
     let shape_id = unsafe { (*(vm.heap.ptr_to_raw(props_ptr) as *const ObjectCell)).header.extra };
     let Some(desc) = vm.shapes.lookup(shape_id, atom) else {
         return Ok(Value::UNDEFINED);
@@ -852,6 +870,87 @@ pub fn builtin_get_own_property_descriptor(
         let w = (desc.attrs & PROP_WRITABLE) != 0;
         make_data_desc_obj(vm, slot_val, w, e, c)
     }
+}
+
+/// Implicit own `name` and `length` properties on `ClosureCell` and `NativeFnCell`.
+pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) -> Option<Value> {
+    if atom != vm.wk.name && atom != vm.wk.length {
+        return None;
+    }
+    let raw = vm.heap.ptr_to_raw(ptr);
+    match kind {
+        CellKind::Closure => {
+            let (fn_id, mod_id) = unsafe {
+                let cl = &*(raw as *const ClosureCell);
+                (cl.header.extra as usize, cl.module_id as usize)
+            };
+            let m = vm.modules.get(mod_id)?;
+            let meta = m.func_metas.get(fn_id)?;
+            if atom == vm.wk.length {
+                return Some(Value::from_f64(meta.num_params as f64));
+            }
+            let name_idx = meta.name_str as usize;
+            let s_ptr = vm
+                .roots
+                .mod_strings
+                .get(mod_id)
+                .and_then(|ms| ms.get(name_idx))
+                .copied()
+                .filter(|p| !p.is_null())
+                .unwrap_or(vm.roots.empty_str);
+            Some(Value::from_string(s_ptr))
+        }
+        CellKind::NativeFn => {
+            let nf_name = unsafe { (*(raw as *const NativeFnCell)).name_str };
+            if atom == vm.wk.name {
+                let s_ptr = if nf_name.is_null() {
+                    vm.roots.empty_str
+                } else {
+                    nf_name
+                };
+                return Some(Value::from_string(s_ptr));
+            }
+            Some(Value::from_f64(0.0))
+        }
+        _ => None,
+    }
+}
+
+/// Lazily materialize `fn.prototype` with non-enumerable `prototype.constructor = fn`.
+pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, Value> {
+    let saved = vm.push_root(receiver);
+    if let Ok(proto_obj) = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4) {
+        let r_proto = vm.push_root(Value::from_object(proto_obj));
+        let fn_val = vm.root_at(saved);
+        // Set non-enumerable `proto.constructor = fn`.
+        let op = vm.roots.intrinsics.object_proto;
+        if let Ok(desc) = alloc_object_with_proto(vm, op, 4) {
+            let r_desc = vm.push_root(Value::from_object(desc));
+            let a_v = vm.roots.atoms.intern("value");
+            let a_w = vm.roots.atoms.intern("writable");
+            let a_e = vm.roots.atoms.intern("enumerable");
+            let a_c = vm.roots.atoms.intern("configurable");
+            let d_ptr = vm.root_at(r_desc).as_ptr().unwrap();
+            let _ = put_own_prop_unchecked(vm, d_ptr, a_v, vm.root_at(saved));
+            let _ = put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_w, Value::TRUE);
+            let _ = put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_e, Value::FALSE);
+            let _ = put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_c, Value::TRUE);
+            if let Ok(ck) = vm.alloc_ascii(b"constructor") {
+                let p_val = vm.root_at(r_proto);
+                let d_val = vm.root_at(r_desc);
+                let _ = builtin_define_property(vm, p_val, Value::from_string(ck), d_val);
+            }
+        }
+        let fn_live = vm.root_at(saved).as_ptr().unwrap();
+        let proto_live = vm.root_at(r_proto);
+        let _ = put_own_prop_unchecked(vm, fn_live, vm.wk.prototype, proto_live);
+        let _ = fn_val;
+        let out = vm.root_at(r_proto);
+        vm.pop_roots(saved);
+        return Ok(out);
+    }
+    vm.pop_roots(saved);
+    Ok(Value::UNDEFINED)
 }
 
 // ============================================================================
@@ -1200,6 +1299,9 @@ pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
         }
         Some(CellKind::Closure) => {
             let atom = prop_key_to_atom(vm, key);
+            if atom == vm.wk.length || atom == vm.wk.name {
+                return true;
+            }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
             if !props.is_null() {
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
@@ -1209,7 +1311,7 @@ pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
         }
         Some(CellKind::NativeFn) => {
             let atom = prop_key_to_atom(vm, key);
-            if atom == vm.wk.name {
+            if atom == vm.wk.name || atom == vm.wk.length {
                 return true;
             }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };

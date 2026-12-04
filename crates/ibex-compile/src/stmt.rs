@@ -11,6 +11,48 @@ use crate::{
 };
 
 impl<'a> Lower<'_, '_, 'a> {
+    pub fn emit_script_var_hoists(&mut self) -> Result<()> {
+        let root_scope = self.analysis.scoping.root_scope_id();
+        let mut names: Vec<String> = self
+            .analysis
+            .scoping
+            .get_bindings(root_scope)
+            .iter()
+            .filter_map(|(name, &sym)| {
+                let flags = self.analysis.scoping.symbol_flags(sym);
+                if !self.analysis.owners.contains_key(&sym)
+                    && flags.is_function_scoped_declaration()
+                    && !flags.is_function()
+                {
+                    Some(name.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mark = self.mark();
+        let g = self.alloc()?;
+        let k = self.alloc()?;
+        let has = self.alloc()?;
+        let undef = self.alloc()?;
+        self.emit(Opcode::LoadGlobal, &[g]);
+        self.emit(Opcode::LoadUndef, &[undef]);
+        for name in names {
+            let skip = self.ir.label();
+            self.string(k, &name);
+            self.emit(Opcode::In, &[has, k, g]);
+            self.ir.branch(Opcode::JTrue, &[has], skip);
+            self.put_global(undef, &name)?;
+            self.ir.bind(skip);
+        }
+        self.release(mark);
+        Ok(())
+    }
+
     pub fn statements(&mut self, statements: &[Statement<'a>]) -> Result<()> {
         let mark = self.mark();
         for statement in statements {

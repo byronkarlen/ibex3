@@ -11,10 +11,12 @@ use ibex_value::{HeapPtr32, Value};
 fn def_method(vm: &mut Vm, target: HeapPtr32, name: &str, id: BuiltinId) -> Result<(), OutOfMemory> {
     let saved = vm.push_root(Value::from_object(target));
     let fn_ptr = alloc_native_fn(vm, id as u32, name, 0)?;
-    let atom = vm.roots.atoms.intern(name);
+    let r_fn = vm.push_root(Value::from_object(fn_ptr));
     let t_live = vm.root_at(saved).as_ptr().unwrap();
+    let f_live = vm.root_at(r_fn);
+    let res = def_non_enum_val(vm, t_live, name, f_live);
     vm.pop_roots(saved);
-    put_own_prop_unchecked(vm, t_live, atom, Value::from_object(fn_ptr))
+    res
 }
 
 fn def_val(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> Result<(), OutOfMemory> {
@@ -23,6 +25,18 @@ fn def_val(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> Result<(),
 }
 
 fn def_non_enum_val(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> Result<(), OutOfMemory> {
+    def_prop_attrs(vm, target, name, val, true, false, true)
+}
+
+fn def_prop_attrs(
+    vm: &mut Vm,
+    target: HeapPtr32,
+    name: &str,
+    val: Value,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+) -> Result<(), OutOfMemory> {
     let saved = vm.push_root(Value::from_object(target));
     let r_val = vm.push_root(val);
     let op = vm.roots.intrinsics.object_proto;
@@ -34,9 +48,9 @@ fn def_non_enum_val(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> R
     let a_c = vm.roots.atoms.intern("configurable");
     let v_live = vm.root_at(r_val);
     put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_val, v_live)?;
-    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_w, Value::TRUE)?;
-    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_e, Value::FALSE)?;
-    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_c, Value::TRUE)?;
+    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_w, Value::from_bool(writable))?;
+    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_e, Value::from_bool(enumerable))?;
+    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_c, Value::from_bool(configurable))?;
     let key_s = vm.alloc_ascii(name.as_bytes())?;
     let t_live = vm.root_at(saved);
     let d_live = vm.root_at(r_desc);
@@ -143,6 +157,13 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.function_proto, "apply", BuiltinId::FunctionApply)?;
     def_method(vm, vm.roots.intrinsics.function_proto, "bind", BuiltinId::FunctionBind)?;
     def_method(vm, vm.roots.intrinsics.function_proto, "toString", BuiltinId::FunctionToString)?;
+    {
+        let fp = vm.roots.intrinsics.function_proto;
+        def_prop_attrs(vm, fp, "length", Value::from_f64(0.0), false, false, true)?;
+        let empty_s = vm.alloc_ascii(b"")?;
+        let fp = vm.roots.intrinsics.function_proto;
+        def_prop_attrs(vm, fp, "name", Value::from_string(empty_s), false, false, true)?;
+    }
     vm.roots.intrinsics.function_ctor =
         alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "Function", 0)?;
     let fp = vm.roots.intrinsics.function_proto;
@@ -586,6 +607,29 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
             ("toSorted", BuiltinId::TypedArrayToSorted),
             ("toReversed", BuiltinId::TypedArrayToReversed),
             ("with", BuiltinId::TypedArrayWith),
+            ("join", BuiltinId::ArrayJoin),
+            ("indexOf", BuiltinId::ArrayIndexOf),
+            ("includes", BuiltinId::ArrayIncludes),
+            ("map", BuiltinId::ArrayMap),
+            ("filter", BuiltinId::ArrayFilter),
+            ("reduce", BuiltinId::ArrayReduce),
+            ("reduceRight", BuiltinId::ArrayReduceRight),
+            ("forEach", BuiltinId::ArrayForEach),
+            ("some", BuiltinId::ArraySome),
+            ("every", BuiltinId::ArrayEvery),
+            ("find", BuiltinId::ArrayFind),
+            ("findIndex", BuiltinId::ArrayFindIndex),
+            ("findLast", BuiltinId::ArrayFindLast),
+            ("findLastIndex", BuiltinId::ArrayFindLastIndex),
+            ("reverse", BuiltinId::ArrayReverse),
+            ("sort", BuiltinId::ArraySort),
+            ("at", BuiltinId::ArrayAt),
+            ("values", BuiltinId::ArrayValues),
+            ("keys", BuiltinId::ArrayKeys),
+            ("entries", BuiltinId::ArrayEntries),
+            ("copyWithin", BuiltinId::ArrayCopyWithin),
+            ("toString", BuiltinId::ArrayJoin),
+            ("toLocaleString", BuiltinId::ArrayToLocaleString),
         ] {
             let p = match idx {
                 0 => vm.roots.intrinsics.uint8_array_proto,
@@ -742,9 +786,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     ] {
         def_method(vm, vm.roots.intrinsics.global_obj, n, id)?;
     }
-    if vm.allow_eval {
-        def_method(vm, vm.roots.intrinsics.global_obj, "eval", BuiltinId::Eval)?;
-    }
+    def_method(vm, vm.roots.intrinsics.global_obj, "eval", BuiltinId::Eval)?;
     let v = Value::from_object(vm.roots.intrinsics.console_obj);
     def_val(vm, vm.roots.intrinsics.global_obj, "console", v)?;
     def_method(vm, vm.roots.intrinsics.global_obj, "print", BuiltinId::Print)?;

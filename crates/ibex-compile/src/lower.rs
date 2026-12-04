@@ -394,6 +394,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         }
                         self.emit_module_export_defs()?;
                         self.emit_module_dep_prologue()?;
+                    } else {
+                        self.emit_script_var_hoists()?;
                     }
                     self.statements(&program.body)?;
                     if self.analysis.is_cjs {

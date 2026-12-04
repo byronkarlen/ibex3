@@ -70,7 +70,7 @@
         }
         PREP_SLOW();
         pic->entries[0].shape_id = 0;
-        uint64_t r = ibex_slow_get_by_id(vm, PTAG_OBJECT | (uint64_t)g_off, rd_u16(ip + 2), pic);
+        uint64_t r = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)g_off, rd_u16(ip + 2), pic);
         CHECK_SLOW_STATUS();
         regs[dst] = r;
         NEXT_AT(ip + OP_LEN_GET_GLOBAL_BY_ID);

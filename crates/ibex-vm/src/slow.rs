@@ -511,6 +511,39 @@ pub unsafe extern "C" fn ibex_slow_get_by_id(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_get_global_by_id(
+    state: *mut VmState,
+    obj_raw: u64,
+    mod_str_id: u32,
+    pic: *mut Pic4,
+) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    vm.slow_get_by_id_cnt += 1;
+    let atom = vm.resolve_mod_atom(mod_str_id);
+    let global_val = Value(obj_raw);
+    if !crate::object::has_prop_by_atom(vm, global_val, atom) {
+        let name = vm
+            .roots
+            .atoms
+            .names
+            .get(atom as usize)
+            .cloned()
+            .unwrap_or_default();
+        let proto = vm.roots.intrinsics.reference_error_proto;
+        let err = vm.make_error_with_proto(proto, "ReferenceError", &format!("{name} is not defined"));
+        vm.state.exception = err;
+        vm.state.status = crate::abi::DISPATCH_THROW;
+        return Value::UNDEFINED.raw();
+    }
+    let pic_ref = if pic.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *pic })
+    };
+    get_prop_with_ic(vm, global_val, atom, pic_ref).raw()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_get_prop_for_call(
     state: *mut VmState,
     obj_io: *mut u64,
@@ -1039,6 +1072,11 @@ pub unsafe extern "C" fn ibex_slow_construct(
             (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
         };
         let bid = BuiltinId::from_u32(extra);
+        if !bid.is_constructor(bound_cap) {
+            let err = scope.vm().make_type_error("value is not a constructor");
+            set_throw(scope.vm(), err);
+            return Value::UNDEFINED.raw();
+        }
         let mut stack_args = [Value::UNDEFINED; 8];
         let heap_args: Vec<Value>;
         let live_args: &[Value] = if n <= 8 {

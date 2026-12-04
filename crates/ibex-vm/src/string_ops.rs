@@ -71,12 +71,75 @@ impl Vm {
                 return format!("/{}/{}", s, crate::regexp::flags_to_string(flags));
             }
             if hdr.kind() == Some(CellKind::Object) {
-                let name = crate::object::get_prop_by_atom(self, v, self.wk.name);
-                let msg = crate::object::get_prop_by_atom(self, v, self.wk.message);
-                if name.is_string() && msg.is_string() {
-                    let ns = unsafe { heap_string_to_rust(self.heap.cage_base(), name.as_ptr().unwrap()) };
-                    let ms = unsafe { heap_string_to_rust(self.heap.cage_base(), msg.as_ptr().unwrap()) };
-                    return format!("{ns}: {ms}");
+                let r_v = self.push_root(v);
+                // Honor custom `toString()` methods (e.g. `Test262Error.prototype.toString`)
+                // without recursing into `Object.prototype.toString`.
+                let ts_atom = self.roots.atoms.intern("toString");
+                let v_live = self.root_at(r_v);
+                let ts_fn = crate::object::get_prop_by_atom(self, v_live, ts_atom);
+                if let Some(ts_ptr) = ts_fn.as_ptr() {
+                    let ts_hdr = unsafe { *(self.heap.ptr_to_raw(ts_ptr) as *const CellHeader) };
+                    let is_custom = match ts_hdr.kind() {
+                        Some(CellKind::Closure) => true,
+                        Some(CellKind::NativeFn) => {
+                            let bid = unsafe {
+                                (*(self.heap.ptr_to_raw(ts_ptr) as *const ibex_heap::NativeFnCell))
+                                    .header
+                                    .extra
+                            };
+                            bid != crate::builtins::BuiltinId::ObjectProtoToString as u32
+                        }
+                        _ => false,
+                    };
+                    if is_custom && !self.heap.is_poisoned() && !self.timed_out() {
+                        let v_live = self.root_at(r_v);
+                        if let Ok(res) = self.call_value(ts_fn, v_live, &[]) {
+                            if res.is_string() {
+                                let out = unsafe {
+                                    heap_string_to_rust(self.heap.cage_base(), res.as_ptr().unwrap())
+                                };
+                                self.pop_roots(r_v);
+                                return out;
+                            }
+                        }
+                    }
+                }
+                let v_live = self.root_at(r_v);
+                let name = crate::object::get_prop_by_atom(self, v_live, self.wk.name);
+                let r_n = self.push_root(name);
+                let v_live = self.root_at(r_v);
+                let msg = crate::object::get_prop_by_atom(self, v_live, self.wk.message);
+                let name_live = self.root_at(r_n);
+                self.pop_roots(r_v);
+                if name_live.is_string() {
+                    let ns = unsafe {
+                        heap_string_to_rust(self.heap.cage_base(), name_live.as_ptr().unwrap())
+                    };
+                    if msg.is_undefined() {
+                        if !ns.is_empty() {
+                            return ns;
+                        }
+                    } else if msg.is_string() {
+                        let ms = unsafe {
+                            heap_string_to_rust(self.heap.cage_base(), msg.as_ptr().unwrap())
+                        };
+                        return if ms.is_empty() {
+                            ns
+                        } else if ns.is_empty() {
+                            ms
+                        } else {
+                            format!("{ns}: {ms}")
+                        };
+                    } else {
+                        let ms = self.format_value(msg);
+                        return if ms.is_empty() {
+                            ns
+                        } else if ns.is_empty() {
+                            ms
+                        } else {
+                            format!("{ns}: {ms}")
+                        };
+                    }
                 }
             } else if hdr.kind() == Some(CellKind::Array) {
                 let len = hdr.extra as usize;

@@ -720,4 +720,51 @@ impl BuiltinId {
             _ => Self::Noop,
         }
     }
+
+    /// Returns `true` iff this builtin is an ECMAScript constructor callable via `new`.
+    #[inline]
+    pub fn is_constructor(self, bound_cap: u32) -> bool {
+        match self {
+            Self::ObjectCtor
+            | Self::ArrayCtor
+            | Self::StringCtor
+            | Self::NumberCtor
+            | Self::BooleanCtor
+            | Self::ErrorCtor
+            | Self::TypeErrorCtor
+            | Self::RangeErrorCtor
+            | Self::ReferenceErrorCtor
+            | Self::SyntaxErrorCtor
+            | Self::EvalErrorCtor
+            | Self::URIErrorCtor
+            | Self::FunctionCtor
+            | Self::ArrayBufferCtor
+            | Self::DataViewCtor
+            | Self::Uint8ArrayCtor
+            | Self::Int32ArrayCtor
+            | Self::Float64ArrayCtor
+            | Self::Int8ArrayCtor
+            | Self::Uint8ClampedArrayCtor
+            | Self::Int16ArrayCtor
+            | Self::Uint16ArrayCtor
+            | Self::Uint32ArrayCtor
+            | Self::Float32ArrayCtor
+            | Self::RegExpCtor
+            | Self::PromiseCtor
+            | Self::MapCtor
+            | Self::SetCtor
+            | Self::WeakMapCtor
+            | Self::WeakSetCtor
+            | Self::WeakRefCtor
+            | Self::ProxyCtor
+            | Self::DateCtor
+            | Self::BoundCallback
+            | Self::InvokeHostCap
+            | Self::InvokeExternalNative => true,
+            #[cfg(feature = "intl")]
+            Self::IntlNumberFormatCtor | Self::IntlDateTimeFormatCtor => true,
+            Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40),
+            _ => false,
+        }
+    }
 }

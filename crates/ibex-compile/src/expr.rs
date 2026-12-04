@@ -456,6 +456,33 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             return Ok(());
         }
+        if expression.operator.as_str() == "typeof"
+            && let Expression::Identifier(id) = expression.argument.without_parentheses()
+        {
+            let symbol = self.analysis.symbol(id);
+            let is_unbound_global = symbol
+                .map(|s| {
+                    !self.analysis.owners.contains_key(&s)
+                        && !self.analysis.module_imports.contains_key(&s)
+                })
+                .unwrap_or(true)
+                && !(self.analysis.is_cjs && (id.name == "module" || id.name == "exports"))
+                && !self.analysis.injected_globals.contains_key(id.name.as_str())
+                && !(id.name == "arguments"
+                    && self.analysis.fn_arguments_target.contains_key(&self.id))
+                && id.name != "globalThis"
+                && id.name != "undefined";
+            if is_unbound_global {
+                let mark = self.mark();
+                let g = self.alloc()?;
+                let val = self.alloc()?;
+                self.emit(Opcode::LoadGlobal, &[g]);
+                self.get_id(val, g, &id.name)?;
+                self.emit(Opcode::TypeOf, &[dst, val]);
+                self.release(mark);
+                return Ok(());
+            }
+        }
         let argument = self.expr(&expression.argument)?;
         match expression.operator.as_str() {
             "-" => self.emit(Opcode::Neg, &[dst, argument]),

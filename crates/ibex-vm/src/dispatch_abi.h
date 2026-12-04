@@ -263,6 +263,7 @@ extern uint64_t ibex_slow_new_array_buf(VmState *vm, uint32_t tmpl_id) IBEX_COLD
 extern int32_t ibex_slow_array_push(VmState *vm, uint64_t arr, uint64_t val) IBEX_COLD;
 extern uint64_t ibex_slow_get_length(VmState *vm, uint64_t obj) IBEX_COLD;
 extern uint64_t ibex_slow_get_by_id(VmState *vm, uint64_t obj, uint32_t mod_str_id, Pic4 *pic) IBEX_COLD;
+extern uint64_t ibex_slow_get_global_by_id(VmState *vm, uint64_t obj, uint32_t mod_str_id, Pic4 *pic) IBEX_COLD;
 extern uint64_t ibex_slow_get_prop_for_call(VmState *vm, uint64_t *obj_io, uint32_t mod_str_id, Pic4 *pic) IBEX_COLD;
 extern int32_t ibex_slow_put_by_id(VmState *vm, uint64_t obj, uint64_t val, uint32_t mod_str_id, Pic4 *pic) IBEX_COLD;
 extern int32_t ibex_slow_put_own_slot(VmState *vm, uint64_t obj, uint32_t slot, uint64_t val) IBEX_COLD;
