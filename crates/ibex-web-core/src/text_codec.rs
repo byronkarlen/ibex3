@@ -26,6 +26,8 @@ pub const OP_BTOA: u16 = 30;
 
 const TD_FATAL_KEY: &str = "\0#td_fatal";
 const TD_IGNORE_BOM_KEY: &str = "\0#td_ignore_bom";
+const TD_PENDING_KEY: &str = "\0#td_pending";
+const TD_BOM_SEEN_KEY: &str = "\0#td_bom_seen";
 const TE_BRAND_KEY: &str = "\0#te_brand";
 
 pub fn install_text_codec(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
@@ -356,6 +358,66 @@ fn base64_decode_whatwg(units: &[u16]) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
+fn decode_utf8_streaming(bytes: &[u8], fatal: bool, stream: bool) -> Result<(String, Vec<u8>), ()> {
+    if !stream {
+        return Ok((decode_utf8_whatwg(bytes, fatal, true)?, Vec::new()));
+    }
+    let mut split = bytes.len();
+    let max_back = bytes.len().min(3);
+    for back in 1..=max_back {
+        let start = bytes.len() - back;
+        let b0 = bytes[start];
+        if (b0 & 0xC0) == 0x80 {
+            continue;
+        }
+        let expected = match b0 {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => 0,
+        };
+        if expected > back {
+            let rem = &bytes[start..];
+            let valid_prefix = match (rem.len(), b0) {
+                (1, _) => true,
+                (2, 0xE0) => (0xA0..=0xBF).contains(&rem[1]),
+                (2, 0xED) => (0x80..=0x9F).contains(&rem[1]),
+                (2, 0xF0) => (0x90..=0xBF).contains(&rem[1]),
+                (2, 0xF4) => (0x80..=0x8F).contains(&rem[1]),
+                (2, _) => (0x80..=0xBF).contains(&rem[1]),
+                (3, 0xF0) => (0x90..=0xBF).contains(&rem[1]) && (0x80..=0xBF).contains(&rem[2]),
+                (3, 0xF4) => (0x80..=0x8F).contains(&rem[1]) && (0x80..=0xBF).contains(&rem[2]),
+                (3, _) => (0x80..=0xBF).contains(&rem[1]) && (0x80..=0xBF).contains(&rem[2]),
+                _ => false,
+            };
+            if valid_prefix {
+                split = start;
+            }
+        }
+        break;
+    }
+    let decoded = decode_utf8_whatwg(&bytes[..split], fatal, true)?;
+    Ok((decoded, bytes[split..].to_vec()))
+}
+
+fn pack_pending_bytes(pending: &[u8]) -> f64 {
+    let mut v = (pending.len() as u32) & 0x3;
+    for (i, &b) in pending.iter().take(3).enumerate() {
+        v |= (b as u32) << (8 * (i + 1));
+    }
+    v as f64
+}
+
+fn unpack_pending_bytes(val: Value) -> Vec<u8> {
+    let raw = val.as_f64().unwrap_or(0.0) as u32;
+    let len = (raw & 0x3) as usize;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(((raw >> (8 * (i + 1))) & 0xFF) as u8);
+    }
+    out
+}
+
 pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_TEXT_ENCODER_CTOR => {
@@ -579,10 +641,72 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
         OP_TEXT_DECODER_DECODE => {
             let (fatal, ignore_bom) = require_text_decoder(vm, this_val)?;
             let input = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let bytes = extract_buffer_source_bytes(vm, input)?;
-            let decoded = decode_utf8_whatwg(&bytes, fatal, ignore_bom)
-                .map_err(|_| vm.make_type_error("The encoded data was not valid for encoding utf-8"))?;
-            let sp = vm.alloc_str(&decoded).map_err(|_| vm.make_range_error("Out of memory"))?;
+            let opts = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            let saved = vm.push_root(this_val);
+            let r_in = vm.push_root(input);
+            let r_opts = vm.push_root(opts);
+            let stream = if opts.is_undefined() || opts.is_null() {
+                false
+            } else if opts.is_object() {
+                let a_stream = vm.roots.atoms.intern("stream");
+                let sv = get_prop_result(vm, vm.root_at(r_opts), a_stream, None)
+                    .inspect_err(|_| vm.pop_roots(saved))?;
+                unsafe { value_to_bool(vm.heap.cage_base(), sv) }
+            } else {
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error("TextDecoder.decode options must be an object"));
+            };
+            let raw_in = extract_buffer_source_bytes(vm, vm.root_at(r_in))
+                .inspect_err(|_| vm.pop_roots(saved))?;
+            let a_pend = vm.roots.atoms.intern(TD_PENDING_KEY);
+            let a_bom_seen = vm.roots.atoms.intern(TD_BOM_SEEN_KEY);
+            let td_v = vm.root_at(saved);
+            let mut combined = unpack_pending_bytes(get_prop_by_atom(vm, td_v, a_pend));
+            combined.extend_from_slice(&raw_in);
+            let mut bom_seen = get_prop_by_atom(vm, td_v, a_bom_seen).as_bool().unwrap_or(false);
+
+            let (decoded, next_pending) = if !ignore_bom && !bom_seen {
+                if combined.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    bom_seen = true;
+                    decode_utf8_streaming(&combined[3..], fatal, stream)
+                } else if stream && (combined == [0xEF] || combined == [0xEF, 0xBB]) {
+                    Ok((String::new(), combined))
+                } else {
+                    if !combined.is_empty() {
+                        bom_seen = true;
+                    }
+                    decode_utf8_streaming(&combined, fatal, stream)
+                }
+            } else {
+                decode_utf8_streaming(&combined, fatal, stream)
+            }
+            .map_err(|_| {
+                let td_ptr = vm.root_at(saved).as_ptr().unwrap();
+                let _ = put_own_prop_unchecked(vm, td_ptr, a_pend, Value::from_f64(0.0));
+                let _ = put_own_prop_unchecked(vm, vm.root_at(saved).as_ptr().unwrap(), a_bom_seen, Value::FALSE);
+                vm.pop_roots(saved);
+                vm.make_type_error("The encoded data was not valid for encoding utf-8")
+            })?;
+
+            let td_ptr = vm.root_at(saved).as_ptr().unwrap();
+            let _ = put_own_prop_unchecked(
+                vm,
+                td_ptr,
+                a_pend,
+                Value::from_f64(if stream { pack_pending_bytes(&next_pending) } else { 0.0 }),
+            );
+            let td_ptr = vm.root_at(saved).as_ptr().unwrap();
+            let _ = put_own_prop_unchecked(
+                vm,
+                td_ptr,
+                a_bom_seen,
+                Value::from_bool(stream && bom_seen),
+            );
+            let sp = vm.alloc_str(&decoded).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("Out of memory")
+            })?;
+            vm.pop_roots(saved);
             Ok(Value::from_string(sp))
         }
         OP_BTOA => {

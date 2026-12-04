@@ -444,6 +444,25 @@ export function init(bridge) {
       return createAbortSignal(true, r);
     }
 
+    static timeout(milliseconds) {
+      if (__ibex_argc() < 1) {
+        throw new TypeError("Failed to execute 'timeout' on 'AbortSignal': 1 argument required.");
+      }
+      const n = Number(milliseconds);
+      if (!Number.isFinite(n) || n < 0 || n > 9007199254740991) {
+        throw new TypeError("Failed to execute 'timeout' on 'AbortSignal': Value is outside the 'unsigned long long' value range.");
+      }
+      const delay = Math.trunc(n);
+      if (typeof setTimeout !== "function") {
+        throw new TypeError("AbortSignal.timeout requires a host timer (setTimeout)");
+      }
+      const sig = createAbortSignal(false, undefined);
+      setTimeout(() => {
+        abortSignalRun(sig, new DOMException("The operation timed out.", "TimeoutError"));
+      }, delay);
+      return sig;
+    }
+
     static any(signals) {
       if (__ibex_argc() < 1) {
         throw new TypeError("Failed to execute 'any' on 'AbortSignal': 1 argument required.");

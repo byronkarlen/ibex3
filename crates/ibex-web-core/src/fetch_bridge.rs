@@ -20,6 +20,9 @@ use ibex_web_data::{
     validate_status_text,
 };
 
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
 const OP_VALIDATE_HEADER_NAME: u16 = 100;
 const OP_NORMALIZE_HEADER_VALUE: u16 = 101;
 const OP_NORMALIZE_MIME_TYPE: u16 = 102;
@@ -30,6 +33,47 @@ const OP_DECODE_URLENCODED: u16 = 106;
 const OP_PARSE_HTTP_METHOD: u16 = 107;
 const OP_VALIDATE_STATUS_TEXT: u16 = 108;
 const OP_IS_NULL_BODY_STATUS: u16 = 109;
+const OP_STREAM_PULL: u16 = 110;
+const OP_STREAM_CANCEL: u16 = 111;
+
+const HTTP_STREAM_EXT_SLOT: usize = 1;
+
+/// Host-supplied streaming HTTP response body actions invoked synchronously on the session thread
+/// when JS pulls from or cancels a streamed `Response.body` (`PR #3219` / `LLP 0010`).
+pub trait HttpStreamHostActions: Send + 'static {
+    fn on_pull(&mut self, stream_id: u64, max_bytes: usize);
+    fn on_cancel(&mut self, stream_id: u64, reason: String);
+}
+
+#[derive(Default)]
+struct NoopHttpStreamActions;
+impl HttpStreamHostActions for NoopHttpStreamActions {
+    fn on_pull(&mut self, _id: u64, _max_bytes: usize) {}
+    fn on_cancel(&mut self, _id: u64, _reason: String) {}
+}
+
+struct HttpStreamHostState {
+    actions: Box<dyn HttpStreamHostActions>,
+    open_ids: HashSet<u64>,
+}
+
+fn stream_state(vm: &Vm) -> Option<Arc<Mutex<HttpStreamHostState>>> {
+    vm.abort_hooks
+        .host_ext_slot(HTTP_STREAM_EXT_SLOT)
+        .and_then(|a| a.downcast::<Mutex<HttpStreamHostState>>().ok())
+}
+
+/// Attach or replace the per-VM streaming HTTP body action sink.
+pub fn set_http_stream_host(vm: &Vm, actions: Option<Box<dyn HttpStreamHostActions>>) {
+    let sink: Box<dyn HttpStreamHostActions> =
+        actions.unwrap_or_else(|| Box::new(NoopHttpStreamActions));
+    let state: Arc<Mutex<HttpStreamHostState>> = Arc::new(Mutex::new(HttpStreamHostState {
+        actions: sink,
+        open_ids: HashSet::new(),
+    }));
+    vm.abort_hooks
+        .set_host_ext_slot(HTTP_STREAM_EXT_SLOT, Some(state));
+}
 
 static WEB_FETCH_DATA_IBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web_fetch_data.ibc"));
@@ -268,6 +312,26 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let st = arg(0).as_f64().unwrap_or(0.0) as u16;
             Ok(Value::from_bool(is_null_body_status(st)))
         }
+        OP_STREAM_PULL => {
+            let id = arg(0).as_f64().unwrap_or(0.0) as u64;
+            let max_bytes = arg(1).as_f64().unwrap_or(16384.0).max(1.0) as usize;
+            if let Some(st) = stream_state(vm) {
+                st.lock().unwrap().actions.on_pull(id, max_bytes);
+            }
+            Ok(Value::UNDEFINED)
+        }
+        OP_STREAM_CANCEL => {
+            let id = arg(0).as_f64().unwrap_or(0.0) as u64;
+            let reason = to_string_val(vm, arg(1))?;
+            if let Some(st) = stream_state(vm) {
+                let mut g = st.lock().unwrap();
+                if g.open_ids.remove(&id) {
+                    vm.abort_hooks.dec_live_resources();
+                }
+                g.actions.on_cancel(id, reason);
+            }
+            Ok(Value::UNDEFINED)
+        }
         _ => Ok(Value::UNDEFINED),
     }
 }
@@ -282,7 +346,7 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
         crate::install(vm)?;
     }
     let mod_id = web_fetch_mod_id();
-    let bridge = alloc_object_with_proto(vm, HeapPtr32::NULL, 12).map_err(|_| VmError::OutOfMemory)?;
+    let bridge = alloc_object_with_proto(vm, HeapPtr32::NULL, 14).map_err(|_| VmError::OutOfMemory)?;
     let r_b = vm.push_root(Value::from_object(bridge));
     for (name, op) in [
         ("validateHeaderName", OP_VALIDATE_HEADER_NAME),
@@ -295,6 +359,8 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
         ("parseHttpMethod", OP_PARSE_HTTP_METHOD),
         ("validateStatusText", OP_VALIDATE_STATUS_TEXT),
         ("isNullBodyStatus", OP_IS_NULL_BODY_STATUS),
+        ("streamPull", OP_STREAM_PULL),
+        ("streamCancel", OP_STREAM_CANCEL),
     ] {
         def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), name, mod_id, op)?;
     }
@@ -443,6 +509,152 @@ pub fn make_fetch_response(vm: &mut Vm, resp: &HttpResponse) -> Result<Value, Vm
     scope
         .vm()
         .call_value(func, Value::UNDEFINED, &args)
+        .map_err(|e| VmError::Thrown(scope.vm().format_value(e)))
+}
+
+/// Construct a wire-level streaming JS `Response` as soon as response headers arrive (before EOF!).
+///
+/// The `Response.body` is a pull-driven byte `ReadableStream` wired to [`HttpStreamHostActions`];
+/// chunk delivery, EOF, and errors are driven on the session thread via
+/// [`http_stream_deliver_chunk`], [`http_stream_deliver_close`], and [`http_stream_deliver_error`].
+pub fn make_streaming_fetch_response(
+    vm: &mut Vm,
+    stream_id: u64,
+    head: &HttpResponse,
+    signal: Option<Value>,
+) -> Result<Value, VmError> {
+    let slot = vm.web_slot(WEB_SLOT_FETCH);
+    if slot.is_undefined() {
+        return Err(VmError::Internal(
+            "install_web_fetch must be called before make_streaming_fetch_response".into(),
+        ));
+    }
+    if !is_null_body_status(head.status)
+        && let Some(st) = stream_state(vm)
+        && st.lock().unwrap().open_ids.insert(stream_id)
+    {
+        vm.abort_hooks.inc_live_resources();
+    }
+    let mut scope = vm.root_scope();
+    let h_sig = signal.map(|s| scope.root(s));
+    let st_s = scope
+        .vm()
+        .alloc_str(&head.status_text)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let h_st = scope.root(Value::from_string(st_s));
+    let url_s = scope
+        .vm()
+        .alloc_str(&head.url)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let h_url = scope.root(Value::from_string(url_s));
+    let raw_hdrs = head.headers.raw_entries();
+    let hdr_arr = alloc_array(scope.vm(), raw_hdrs.len(), ElementsKind::PackedValues)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let h_hdrs = scope.root(Value::from_object(hdr_arr));
+    for (k, v) in raw_hdrs {
+        let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let h_pair = scope.root(Value::from_object(pair));
+        let ks = scope.vm().alloc_str(k).map_err(|_| VmError::OutOfMemory)?;
+        let pp = scope.get_ptr(h_pair);
+        let _ = array_push(scope.vm(), pp, Value::from_string(ks));
+        let vs = scope.vm().alloc_str(v).map_err(|_| VmError::OutOfMemory)?;
+        let pp = scope.get_ptr(h_pair);
+        let _ = array_push(scope.vm(), pp, Value::from_string(vs));
+        let pv = scope.get(h_pair);
+        let hp = scope.get_ptr(h_hdrs);
+        let _ = array_push(scope.vm(), hp, pv);
+    }
+    let type_s = scope.vm().alloc_ascii(b"basic").map_err(|_| VmError::OutOfMemory)?;
+    let h_type = scope.root(Value::from_string(type_s));
+
+    let a_fn = scope.vm().roots.atoms.intern("responseMakeStreaming");
+    let slot_v = scope.vm_ref().web_slot(WEB_SLOT_FETCH);
+    let func = get_prop_by_atom(scope.vm(), slot_v, a_fn);
+    let sig_v = h_sig.map_or(Value::NULL, |h| scope.get(h));
+    let args = [
+        Value::from_f64(stream_id as f64),
+        Value::from_f64(head.status as f64),
+        scope.get(h_st),
+        scope.get(h_url),
+        Value::from_bool(head.redirected),
+        scope.get(h_hdrs),
+        scope.get(h_type),
+        sig_v,
+    ];
+    scope
+        .vm()
+        .call_value(func, Value::UNDEFINED, &args)
+        .map_err(|e| VmError::Thrown(scope.vm().format_value(e)))
+}
+
+/// Deliver an inbound body chunk to an open streaming `Response.body`.
+pub fn http_stream_deliver_chunk(
+    vm: &mut Vm,
+    stream_id: u64,
+    bytes: &[u8],
+) -> Result<(), VmError> {
+    let slot = vm.web_slot(WEB_SLOT_FETCH);
+    if slot.is_undefined() {
+        return Err(VmError::Internal("web-fetch tier not installed".into()));
+    }
+    let mut scope = vm.root_scope();
+    let u8_v = alloc_u8_array(scope.vm(), bytes).map_err(|_| VmError::OutOfMemory)?;
+    let h_u8 = scope.root(u8_v);
+    let a_fn = scope.vm().roots.atoms.intern("streamDeliverChunk");
+    let slot_v = scope.vm_ref().web_slot(WEB_SLOT_FETCH);
+    let func = get_prop_by_atom(scope.vm(), slot_v, a_fn);
+    let args = [Value::from_f64(stream_id as f64), scope.get(h_u8)];
+    scope
+        .vm()
+        .call_value(func, Value::UNDEFINED, &args)
+        .map(|_| ())
+        .map_err(|e| VmError::Thrown(scope.vm().format_value(e)))
+}
+
+/// Close an open streaming `Response.body` cleanly at EOF.
+pub fn http_stream_deliver_close(vm: &mut Vm, stream_id: u64) -> Result<(), VmError> {
+    if let Some(st) = stream_state(vm)
+        && st.lock().unwrap().open_ids.remove(&stream_id)
+    {
+        vm.abort_hooks.dec_live_resources();
+    }
+    let slot = vm.web_slot(WEB_SLOT_FETCH);
+    if slot.is_undefined() {
+        return Ok(());
+    }
+    let a_fn = vm.roots.atoms.intern("streamDeliverClose");
+    let func = get_prop_by_atom(vm, slot, a_fn);
+    vm.call_value(func, Value::UNDEFINED, &[Value::from_f64(stream_id as f64)])
+        .map(|_| ())
+        .map_err(|e| VmError::Thrown(vm.format_value(e)))
+}
+
+/// Error an open streaming `Response.body` with a `Value` (or `DOMException` / `TypeError`).
+pub fn http_stream_deliver_error(
+    vm: &mut Vm,
+    stream_id: u64,
+    err_val: Value,
+) -> Result<(), VmError> {
+    if let Some(st) = stream_state(vm)
+        && st.lock().unwrap().open_ids.remove(&stream_id)
+    {
+        vm.abort_hooks.dec_live_resources();
+    }
+    let slot = vm.web_slot(WEB_SLOT_FETCH);
+    if slot.is_undefined() {
+        return Ok(());
+    }
+    let mut scope = vm.root_scope();
+    let h_err = scope.root(err_val);
+    let a_fn = scope.vm().roots.atoms.intern("streamDeliverError");
+    let slot_v = scope.vm_ref().web_slot(WEB_SLOT_FETCH);
+    let func = get_prop_by_atom(scope.vm(), slot_v, a_fn);
+    let args = [Value::from_f64(stream_id as f64), scope.get(h_err)];
+    scope
+        .vm()
+        .call_value(func, Value::UNDEFINED, &args)
+        .map(|_| ())
         .map_err(|e| VmError::Thrown(scope.vm().format_value(e)))
 }
 

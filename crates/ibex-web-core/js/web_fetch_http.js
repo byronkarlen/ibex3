@@ -66,6 +66,126 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     return await streamsInternal.readAllBytesFromStream(stream);
   }
 
+  // Incremental UTF-8 text decoder for streamed bodies (handles multibyte codepoints split across chunks).
+  async function consumeBodyText(stream, markUsed, isUsed) {
+    if (isUsed()) {
+      throw new TypeError("Body has already been consumed");
+    }
+    if (stream !== null && streamsInternal.isReadableStreamLocked(stream)) {
+      throw new TypeError("Body stream is locked");
+    }
+    markUsed();
+    if (stream === null) {
+      return "";
+    }
+    const dec = new TextDecoder("utf-8");
+    const reader = stream.getReader();
+    let out = "";
+    try {
+      while (true) {
+        const res = await reader.read();
+        if (res.done) break;
+        const v = res.value;
+        if (!ArrayBuffer.isView(v)) {
+          throw new TypeError("Stream chunk must be a Uint8Array or ArrayBufferView");
+        }
+        const u8 = v instanceof Uint8Array ? v : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+        out += dec.decode(u8, { stream: true });
+      }
+      out += dec.decode();
+    } finally {
+      reader.releaseLock();
+    }
+    return out;
+  }
+
+  // Active host-backed wire-level streaming HTTP response bodies (`streamId -> state`).
+  const activeHttpStreams = new Map();
+
+  function detachStreamEntry(streamId) {
+    const entry = activeHttpStreams.get(streamId);
+    if (!entry) return null;
+    entry.closed = true;
+    if (entry.signal !== null && entry.abortHook !== null) {
+      coreInternal.signalRemoveInternalHook(entry.signal, entry.abortHook);
+      entry.signal = null;
+      entry.abortHook = null;
+    }
+    activeHttpStreams.delete(streamId);
+    return entry;
+  }
+
+  function createHostByteStream(streamId, signal) {
+    return new ReadableStream({
+      type: "bytes",
+      start(controller) {
+        const entry = { controller, closed: false, signal: null, abortHook: null };
+        activeHttpStreams.set(streamId, entry);
+        if (signal && coreInternal.signalIsAborted(signal)) {
+          entry.closed = true;
+          activeHttpStreams.delete(streamId);
+          bridge.streamCancel(streamId, "aborted");
+          controller.error(signal.reason);
+          return;
+        }
+        if (signal) {
+          const onAbort = () => {
+            if (entry.closed) return;
+            detachStreamEntry(streamId);
+            bridge.streamCancel(streamId, "aborted");
+            try { controller.error(signal.reason); } catch (_) {}
+          };
+          entry.signal = signal;
+          entry.abortHook = onAbort;
+          coreInternal.signalAddInternalHook(signal, onAbort);
+        }
+      },
+      pull(controller) {
+        const entry = activeHttpStreams.get(streamId);
+        if (!entry || entry.closed) return;
+        const maxBytes = (controller.byobRequest && controller.byobRequest.view)
+          ? Math.min(controller.byobRequest.view.byteLength, 16384)
+          : 16384;
+        bridge.streamPull(streamId, maxBytes);
+      },
+      cancel(reason) {
+        detachStreamEntry(streamId);
+        bridge.streamCancel(streamId, reason === undefined ? "" : String(reason));
+      },
+    });
+  }
+
+  function streamDeliverChunk(streamId, u8) {
+    const entry = activeHttpStreams.get(streamId);
+    if (!entry || entry.closed) return;
+    if (u8.byteLength === 0) return;
+    const ctrl = entry.controller;
+    const byob = ctrl.byobRequest;
+    if (byob && byob.view) {
+      const view = byob.view;
+      const n = Math.min(view.byteLength, u8.byteLength);
+      view.set(u8.subarray(0, n));
+      byob.respond(n);
+      if (n < u8.byteLength) {
+        ctrl.enqueue(u8.subarray(n));
+      }
+    } else {
+      ctrl.enqueue(u8);
+    }
+  }
+
+  function streamDeliverClose(streamId) {
+    const entry = detachStreamEntry(streamId);
+    if (!entry) return;
+    try { entry.controller.close(); } catch (_) {}
+  }
+
+  function streamDeliverError(streamId, err) {
+    const entry = detachStreamEntry(streamId);
+    if (!entry) return;
+    try { entry.controller.error(err); } catch (_) {}
+  }
+
   async function parseFormDataBody(bytes, contentType) {
     const ct = contentType ? contentType.toLowerCase() : "";
     if (ct.startsWith("multipart/form-data")) {
@@ -80,6 +200,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
   }
 
   let responseMakeInternal;
+  let responseMakeStreaming;
 
   class Response {
     #status = 200;
@@ -107,6 +228,22 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
           r.#body = streamsInternal.createReadableStreamFromBytes(u8);
         } else {
           r.#body = null;
+        }
+        return r;
+      };
+      responseMakeStreaming = (streamId, status, statusText, url, redirected, headerPairs, respType, signal) => {
+        const r = new Response(null, { status: status === 0 ? 200 : status, statusText: statusText ?? "" });
+        r.#status = status;
+        r.#statusText = statusText ?? "";
+        r.#url = url ?? "";
+        r.#redirected = Boolean(redirected);
+        r.#type = respType ?? "default";
+        r.#headers = dataInternal.headersMakeImmutable(headerPairs ?? []);
+        if (!bridge.isNullBodyStatus(status)) {
+          r.#body = createHostByteStream(streamId, signal ?? null);
+        } else {
+          r.#body = null;
+          bridge.streamCancel(streamId, "null-body");
         }
         return r;
       };
@@ -194,8 +331,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     }
 
     async text() {
-      const u8 = await this.bytes();
-      return UTF8_DEC.decode(u8);
+      return await consumeBodyText(this.#body, () => { this.#bodyUsed = true; }, () => this.bodyUsed);
     }
 
     async json() {
@@ -458,8 +594,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     }
 
     async text() {
-      const u8 = await this.bytes();
-      return UTF8_DEC.decode(u8);
+      return await consumeBodyText(this.#body, () => { this.#bodyUsed = true; }, () => this.bodyUsed);
     }
 
     async json() {
@@ -485,6 +620,10 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
 
   return {
     responseMakeInternal,
+    responseMakeStreaming,
+    streamDeliverChunk,
+    streamDeliverClose,
+    streamDeliverError,
     requestExtractSync,
     headersMakeImmutable: dataInternal.headersMakeImmutable,
     headersGetRawEntries: dataInternal.headersGetRawEntries,

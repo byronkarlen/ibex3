@@ -15,9 +15,13 @@
 //! @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core — spec-closed AOT Web Core tiers
 
 pub mod abort;
+#[cfg(feature = "compression")]
+pub mod compression;
 pub mod dom_exception;
 #[cfg(feature = "web-fetch")]
 pub mod fetch_bridge;
+#[cfg(feature = "subtle-crypto")]
+pub mod subtle_crypto;
 pub mod text_codec;
 pub mod url_api;
 pub mod url_parser;
@@ -25,10 +29,19 @@ pub mod url_parser;
 pub mod ws_bridge;
 
 pub use abort::{AbortHookId, is_signal_aborted, register_abort_hook, unregister_abort_hook};
+#[cfg(feature = "compression")]
+pub use compression::install_compression;
 pub use dom_exception::make_dom_exception;
 #[cfg(feature = "web-fetch")]
 pub use fetch_bridge::{
-    extract_fetch_request, install_web_fetch, make_fetch_response, make_immutable_headers,
+    HttpStreamHostActions, extract_fetch_request, http_stream_deliver_chunk,
+    http_stream_deliver_close, http_stream_deliver_error, install_web_fetch, make_fetch_response,
+    make_immutable_headers, make_streaming_fetch_response, set_http_stream_host,
+};
+#[cfg(feature = "subtle-crypto")]
+pub use subtle_crypto::{
+    CryptoError, HashAlg, PureRustCryptoBackend, SubtleCryptoBackend, install_subtle_crypto,
+    set_subtle_crypto_backend,
 };
 #[cfg(feature = "websocket")]
 pub use ws_bridge::{

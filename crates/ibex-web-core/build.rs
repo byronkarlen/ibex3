@@ -38,4 +38,12 @@ fn main() {
     if env::var_os("CARGO_FEATURE_WEBSOCKET").is_some() {
         compile_tier(&out_dir, "js/websocket.js", "websocket.ibc");
     }
+
+    if env::var_os("CARGO_FEATURE_COMPRESSION").is_some() {
+        compile_tier(&out_dir, "js/web_compression.js", "web_compression.ibc");
+    }
+
+    if env::var_os("CARGO_FEATURE_SUBTLE_CRYPTO").is_some() {
+        compile_tier(&out_dir, "js/web_crypto.js", "web_crypto.ibc");
+    }
 }
