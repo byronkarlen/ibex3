@@ -1378,14 +1378,9 @@ fn insert_pic(pic: &mut Pic4, entry: PicEntry) {
 // JS Coercions & Equality
 // ============================================================================
 
-#[inline]
+#[inline(always)]
 pub fn to_int32(n: f64) -> i32 {
-    if !n.is_finite() || n == 0.0 {
-        return 0;
-    }
-    let t = n.trunc();
-    let m = t.rem_euclid(4_294_967_296.0);
-    (m as u32) as i32
+    crate::simd::to_int32(n)
 }
 
 #[inline]

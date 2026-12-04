@@ -387,24 +387,8 @@ fn match_sub_units(
     match (tb_h, tb_n) {
         (false, false) => &rh[start..start + nlen] == rn,
         (true, true) => &rh[start * 2..(start + nlen) * 2] == rn,
-        (true, false) => {
-            for (k, &nb) in rn.iter().enumerate() {
-                let off = (start + k) * 2;
-                if u16::from_le_bytes([rh[off], rh[off + 1]]) != nb as u16 {
-                    return false;
-                }
-            }
-            true
-        }
-        (false, true) => {
-            for k in 0..nlen {
-                let u = u16::from_le_bytes([rn[k * 2], rn[k * 2 + 1]]);
-                if (rh[start + k] as u16) != u {
-                    return false;
-                }
-            }
-            true
-        }
+        (true, false) => crate::simd::equal_u8_u16_le_simd(rn, &rh[start * 2..(start + nlen) * 2]),
+        (false, true) => crate::simd::equal_u8_u16_le_simd(&rh[start..start + nlen], rn),
     }
 }
 

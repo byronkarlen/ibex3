@@ -580,7 +580,7 @@ fn emit_unboxed_body(
                 } else {
                     let _ = writeln!(
                         out,
-                        "{ind}_d{dst} = (double)(((_d{src} >= -2147483648.0 && _d{src} <= 2147483647.0) ? (int32_t)_d{src} : js_to_i32(_d{src})) & (int32_t)({imm}));"
+                        "{ind}_d{dst} = (double)(js_to_i32(_d{src}) & (int32_t)({imm}));"
                     );
                 }
             }

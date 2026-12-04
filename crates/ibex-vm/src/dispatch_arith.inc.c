@@ -178,9 +178,7 @@
     OP_LABEL(OP_BIT_AND_I8_N, bit_and_i8_n) {
         double da;
         TO_NUM(da, regs[ip[2]]);
-        int32_t ia = __builtin_expect(da >= -2147483648.0 && da <= 2147483647.0, 1)
-            ? (int32_t)da
-            : js_to_i32(da);
+        int32_t ia = js_to_i32(da);
         double res = (double)(ia & (int32_t)(int8_t)ip[3]);
         uint64_t u; memcpy(&u, &res, 8);
         regs[ip[1]] = u;

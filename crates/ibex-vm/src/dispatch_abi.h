@@ -303,12 +303,64 @@ IBEX_ALWAYS_INLINE uint64_t f64_to_u64(double d) {
     return u;
 }
 
-IBEX_ALWAYS_INLINE int32_t js_to_i32(double d) {
+/* Compile-time ARMv8.3-A FEAT_JSCVT (FJCVTZS) availability.
+ * Guaranteed on Apple Silicon macOS (M1+ ARMv8.5-A) and whenever the target
+ * enables ARMv8.3-A / +jscvt (e.g. -mcpu=apple-a12+ on iOS, -march=armv8.3-a+
+ * on Linux/Android). Generic aarch64-linux-android and ARMv8.0 iOS stay on the
+ * fast branchless-range int64 path so ARMv8.0/8.2 devices (e.g. Pixel 5, Note 9)
+ * never emit an illegal FJCVTZS instruction. */
+#if defined(__aarch64__) && ( \
+    defined(__ARM_FEATURE_JSCVT) || \
+    defined(__ARM_ARCH_8_3__) || \
+    (defined(__APPLE__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)))
+#  define IBEX_HAVE_JSCVT 1
+#else
+#  define IBEX_HAVE_JSCVT 0
+#endif
+
+#if IBEX_HAVE_JSCVT
+IBEX_ALWAYS_INLINE int32_t ibex_fjcvtzs(double d) {
+#if defined(__has_builtin)
+#  if __has_builtin(__builtin_arm_jcvt)
+    return __builtin_arm_jcvt(d);
+#  else
+    int32_t res;
+    __asm__("fjcvtzs %w0, %d1" : "=r"(res) : "w"(d) : "cc");
+    return res;
+#  endif
+#else
+    int32_t res;
+    __asm__("fjcvtzs %w0, %d1" : "=r"(res) : "w"(d) : "cc");
+    return res;
+#endif
+}
+#else
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline, cold))
+#endif
+static int32_t js_to_i32_slow(double d) {
     if (!isfinite(d) || d == 0.0) return 0;
+    /* For |d| >= 2^84, the IEEE-754 mantissa LSB is >= 2^32, so trunc(d) mod 2^32 == 0. */
+    if (fabs(d) >= 19342813113834066795298816.0) return 0;
     double t = trunc(d);
     double m = fmod(t, 4294967296.0);
     if (m < 0.0) m += 4294967296.0;
     return (int32_t)(uint32_t)m;
+}
+#endif
+
+IBEX_ALWAYS_INLINE int32_t js_to_i32(double d) {
+#if IBEX_HAVE_JSCVT
+    return ibex_fjcvtzs(d);
+#else
+    /* Exact ECMAScript ToInt32 for every finite double with |d| < 2^63:
+     * fabs(NaN) < 2^63 is false; largest f64 < 2^63 is 2^63 - 1024 (fits int64_t).
+     * Single fcvtzs / cvttsd2si with zero libm calls. */
+    if (__builtin_expect(fabs(d) < 9223372036854775808.0, 1)) {
+        return (int32_t)(uint32_t)(uint64_t)(int64_t)d;
+    }
+    return js_to_i32_slow(d);
+#endif
 }
 
 IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
@@ -347,6 +399,19 @@ IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
 IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
     if (v < FIRST_TAG_BITS) {
         double d = u64_to_f64(v);
+#if IBEX_HAVE_JSCVT
+        /* FJCVTZS sets PSTATE.Z == 1 iff d is an exact non-(-0.0) int32. */
+        int32_t i;
+        uint32_t exact;
+        __asm__("fjcvtzs %w0, %d2\n\tcset %w1, eq"
+                : "=r"(i), "=r"(exact)
+                : "w"(d)
+                : "cc");
+        if (__builtin_expect(exact && (((uint32_t)i + 268435456u) <= 536870911u), 1)) {
+            *out_sv = (((uint32_t)i) << 3) | STAG_SMI;
+            return 1;
+        }
+#else
         if (__builtin_expect(d >= -268435456.0 && d <= 268435455.0, 1)) {
             int32_t i = (int32_t)d;
             if (__builtin_expect((double)i == d && !(i == 0 && (v >> 63)), 1)) {
@@ -354,6 +419,7 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
                 return 1;
             }
         }
+#endif
         return 0;
     }
     uint64_t ptag = v & PTAG_MASK;

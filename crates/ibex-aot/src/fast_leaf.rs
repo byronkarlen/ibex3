@@ -345,7 +345,7 @@ pub fn emit_fast_leaf_helper(
                 );
                 let _ = writeln!(
                     out,
-                    "    {{ double _da = u64_to_f64(r{src}); int32_t _ia = __builtin_expect(_da >= -2147483648.0 && _da <= 2147483647.0, 1) ? (int32_t)_da : js_to_i32(_da); r{dst} = f64_to_u64((double)(_ia & (int32_t)({imm}))); }}"
+                    "    {{ double _da = u64_to_f64(r{src}); r{dst} = f64_to_u64((double)(js_to_i32(_da) & (int32_t)({imm}))); }}"
                 );
             }
             DecodedOp::BitAnd { dst, a, b } => {

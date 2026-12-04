@@ -216,8 +216,7 @@ L_call_native_slow: {
                     uint64_t a0 = slow_args[0];
                     if (__builtin_expect(a0 < FIRST_TAG_BITS, 1)) {
                         double d = u64_to_f64(a0);
-                        idx = __builtin_expect(d >= -2147483648.0 && d <= 2147483647.0, 1)
-                            ? (int32_t)d : js_to_i32(d);
+                        idx = js_to_i32(d);
                     } else if (a0 != ETAG_UNDEFINED) {
                         ok = 0;
                     }
@@ -249,8 +248,8 @@ L_call_native_slow: {
                 && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
                 /* Math.imul inline C fast path */
                 double da = u64_to_f64(slow_args[0]), db = u64_to_f64(slow_args[1]);
-                int32_t ia = (da >= -2147483648.0 && da <= 2147483647.0) ? (int32_t)da : js_to_i32(da);
-                int32_t ib = (db >= -2147483648.0 && db <= 2147483647.0) ? (int32_t)db : js_to_i32(db);
+                int32_t ia = js_to_i32(da);
+                int32_t ib = js_to_i32(db);
                 double d = (double)(int32_t)((uint32_t)ia * (uint32_t)ib);
                 uint64_t u; memcpy(&u, &d, 8);
                 regs[slow_dst] = u;

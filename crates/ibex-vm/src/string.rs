@@ -137,15 +137,10 @@ pub unsafe fn heap_string_index_of(
             while pos < limit {
                 let rel = crate::simd::find_u16_le_bytes_simd(&rh[pos * 2..limit * 2], first)?;
                 pos += rel;
-                let mut ok = true;
-                for (k, &nb) in rn.iter().enumerate().skip(1) {
-                    let off = (pos + k) * 2;
-                    if u16::from_le_bytes([rh[off], rh[off + 1]]) != nb as u16 {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
+                if crate::simd::equal_u8_u16_le_simd(
+                    &rn[1..],
+                    &rh[(pos + 1) * 2..(pos + nlen) * 2],
+                ) {
                     return Some(pos);
                 }
                 pos += 1;
@@ -162,15 +157,10 @@ pub unsafe fn heap_string_index_of(
             while pos < limit {
                 let rel = crate::simd::find_byte_simd(&rh[pos..limit], first_b)?;
                 pos += rel;
-                let mut ok = true;
-                for k in 1..nlen {
-                    let u = u16::from_le_bytes([rn[k * 2], rn[k * 2 + 1]]);
-                    if (rh[pos + k] as u16) != u {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
+                if crate::simd::equal_u8_u16_le_simd(
+                    &rh[pos + 1..pos + nlen],
+                    &rn[2..nlen * 2],
+                ) {
                     return Some(pos);
                 }
                 pos += 1;
@@ -251,13 +241,7 @@ pub unsafe fn heap_strings_equal(cage_base: *const u8, a: HeapPtr32, b: HeapPtr3
     }
     // Cross 1-byte vs 2-byte comparison
     let (one, two) = if !tb_a { (ra, rb) } else { (rb, ra) };
-    for (i, &b1) in one.iter().enumerate() {
-        let u = u16::from_le_bytes([two[i * 2], two[i * 2 + 1]]);
-        if (b1 as u16) != u {
-            return false;
-        }
-    }
-    true
+    crate::simd::equal_u8_u16_le_simd(one, two)
 }
 
 /// Lexicographical UTF-16 code-unit ordering for JS `<` / `>` string comparisons.

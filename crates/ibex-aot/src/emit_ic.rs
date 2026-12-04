@@ -513,7 +513,7 @@ pub(crate) fn emit_put_by_val(
     let _ = writeln!(out, "                  uint32_t _idx = (uint32_t)_si, _len; memcpy(&_len, _o + 4, 4);");
     let _ = writeln!(out, "                  if (_k == CELL_TYPED_ARRAY && _idx < _len && (_m >> 16) == 0u && r{val} < FIRST_TAG_BITS) {{");
     let _ = writeln!(out, "                      uint8_t *_dp; memcpy(&_dp, _o + 24, sizeof(_dp)); double _dv = u64_to_f64(r{val});");
-    let _ = writeln!(out, "                      int32_t _iv = __builtin_expect(_dv >= -2147483648.0 && _dv <= 2147483647.0, 1) ? (int32_t)_dv : js_to_i32(_dv);");
+    let _ = writeln!(out, "                      int32_t _iv = js_to_i32(_dv);");
     let _ = writeln!(out, "                      _dp[_idx] = (uint8_t)_iv; _hit = 1;");
     let _ = writeln!(out, "                  }} else if (_k == CELL_ARRAY && _idx < _len) {{");
     let _ = writeln!(out, "                      uint32_t _st; memcpy(&_st, _o + 12, 4); uint16_t _ek = (uint16_t)(_m >> 16);");

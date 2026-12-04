@@ -340,21 +340,15 @@
                     uint8_t *dp; memcpy(&dp, obj + 24, sizeof(dp));
                     double dv = u64_to_f64(vv);
                     if (tk == 0u) {
-                        int32_t iv = __builtin_expect(dv >= -2147483648.0 && dv <= 2147483647.0, 1)
-                            ? (int32_t)dv
-                            : js_to_i32(dv);
+                        int32_t iv = js_to_i32(dv);
                         dp[idx] = (uint8_t)iv;
                         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                     } else if (tk == 6u) {
-                        uint32_t uv = __builtin_expect(dv >= 0.0 && dv <= 4294967295.0, 1)
-                            ? (uint32_t)dv
-                            : (uint32_t)js_to_i32(dv);
+                        uint32_t uv = (uint32_t)js_to_i32(dv);
                         memcpy(dp + (size_t)idx * 4u, &uv, 4);
                         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                     } else if (tk == 5u) {
-                        int32_t iv = __builtin_expect(dv >= -2147483648.0 && dv <= 2147483647.0, 1)
-                            ? (int32_t)dv
-                            : js_to_i32(dv);
+                        int32_t iv = js_to_i32(dv);
                         memcpy(dp + (size_t)idx * 4u, &iv, 4);
                         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                     } else if (tk == 8u) {

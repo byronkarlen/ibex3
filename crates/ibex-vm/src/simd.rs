@@ -567,6 +567,42 @@ mod x86 {
             None
         }
     }
+    #[inline]
+    pub(crate) unsafe fn equal_u8_u16_le_sse2(one: &[u8], two_le: &[u8]) -> bool {
+        let len = one.len();
+        debug_assert_eq!(two_le.len(), len * 2);
+        unsafe {
+            let p1 = one.as_ptr();
+            let p2 = two_le.as_ptr();
+            let zero = _mm_setzero_si128();
+            let mut i = 0;
+            while i + 16 <= len {
+                let b = _mm_loadu_si128(p1.add(i) as *const __m128i);
+                let lo = _mm_unpacklo_epi8(b, zero);
+                let hi = _mm_unpackhi_epi8(b, zero);
+                let u_lo = _mm_loadu_si128(p2.add(i * 2) as *const __m128i);
+                let u_hi = _mm_loadu_si128(p2.add(i * 2 + 16) as *const __m128i);
+                let eq = _mm_and_si128(_mm_cmpeq_epi16(lo, u_lo), _mm_cmpeq_epi16(hi, u_hi));
+                if _mm_movemask_epi8(eq) != 0xFFFF {
+                    return false;
+                }
+                i += 16;
+            }
+            if i < len {
+                let tail = len - 16;
+                let b = _mm_loadu_si128(p1.add(tail) as *const __m128i);
+                let lo = _mm_unpacklo_epi8(b, zero);
+                let hi = _mm_unpackhi_epi8(b, zero);
+                let u_lo = _mm_loadu_si128(p2.add(tail * 2) as *const __m128i);
+                let u_hi = _mm_loadu_si128(p2.add(tail * 2 + 16) as *const __m128i);
+                let eq = _mm_and_si128(_mm_cmpeq_epi16(lo, u_lo), _mm_cmpeq_epi16(hi, u_hi));
+                if _mm_movemask_epi8(eq) != 0xFFFF {
+                    return false;
+                }
+            }
+            true
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -783,6 +819,41 @@ mod neon {
             None
         }
     }
+    #[inline]
+    pub(crate) unsafe fn equal_u8_u16_le_neon(one: &[u8], two_le: &[u8]) -> bool {
+        let len = one.len();
+        debug_assert_eq!(two_le.len(), len * 2);
+        unsafe {
+            let p1 = one.as_ptr();
+            let p2 = two_le.as_ptr();
+            let mut i = 0;
+            while i + 16 <= len {
+                let b = vld1q_u8(p1.add(i));
+                let lo = vmovl_u8(vget_low_u8(b));
+                let hi = vmovl_u8(vget_high_u8(b));
+                let u_lo = vreinterpretq_u16_u8(vld1q_u8(p2.add(i * 2)));
+                let u_hi = vreinterpretq_u16_u8(vld1q_u8(p2.add(i * 2 + 16)));
+                let eq = vandq_u16(vceqq_u16(lo, u_lo), vceqq_u16(hi, u_hi));
+                if vminvq_u16(eq) != 0xFFFF {
+                    return false;
+                }
+                i += 16;
+            }
+            if i < len {
+                let tail = len - 16;
+                let b = vld1q_u8(p1.add(tail));
+                let lo = vmovl_u8(vget_low_u8(b));
+                let hi = vmovl_u8(vget_high_u8(b));
+                let u_lo = vreinterpretq_u16_u8(vld1q_u8(p2.add(tail * 2)));
+                let u_hi = vreinterpretq_u16_u8(vld1q_u8(p2.add(tail * 2 + 16)));
+                let eq = vandq_u16(vceqq_u16(lo, u_lo), vceqq_u16(hi, u_hi));
+                if vminvq_u16(eq) != 0xFFFF {
+                    return false;
+                }
+            }
+            true
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -971,6 +1042,115 @@ pub fn find_u16_line_term_le_bytes_simd(bytes: &[u8]) -> Option<usize> {
     )))]
     {
         find_u16_line_term_le_bytes_scalar(bytes)
+    }
+}
+
+/// Vectorized cross-width equality between a 1-byte Latin-1/ASCII slice `one`
+/// and a little-endian UTF-16 byte slice `two_le` (`two_le.len() == one.len() * 2`).
+#[inline]
+pub fn equal_u8_u16_le_simd(one: &[u8], two_le: &[u8]) -> bool {
+    if two_le.len() != one.len() * 2 {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if one.len() >= 16 {
+            return unsafe { x86::equal_u8_u16_le_sse2(one, two_le) };
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        if one.len() >= 16 {
+            return unsafe { neon::equal_u8_u16_le_neon(one, two_le) };
+        }
+    }
+    for (i, &b) in one.iter().enumerate() {
+        let u = u16::from_le_bytes([two_le[i * 2], two_le[i * 2 + 1]]);
+        if (b as u16) != u {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// ECMAScript ToInt32 (ARMv8.3-A FEAT_JSCVT `fjcvtzs` + fast int64 fallback)
+// ---------------------------------------------------------------------------
+
+/// Reports whether the running CPU supports ARMv8.3-A `FEAT_JSCVT` (`FJCVTZS`).
+///
+/// Always `true` on Apple Silicon macOS (`aarch64-apple-darwin`) and A12+ iOS /
+/// ARMv8.3-A+ Android; `false` on ARMv8.0/8.2 Android devices (e.g. Pixel 5, Note 9)
+/// and non-AArch64 targets.
+#[inline]
+pub fn has_hw_jscvt() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_feature = "jsconv"))]
+    {
+        true
+    }
+    #[cfg(all(target_arch = "aarch64", not(target_feature = "jsconv")))]
+    {
+        std::arch::is_aarch64_feature_detected!("jsconv")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "jsconv")]
+#[inline]
+unsafe fn to_int32_fjcvtzs(n: f64) -> i32 {
+    let out: i32;
+    unsafe {
+        core::arch::asm!(
+            "fjcvtzs {out:w}, {n:d}",
+            out = out(reg) out,
+            n = in(vreg) n,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "jsconv")))]
+#[cold]
+#[inline(never)]
+fn to_int32_slow(n: f64) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("jsconv") {
+            return unsafe { to_int32_fjcvtzs(n) };
+        }
+    }
+    // For !finite or |n| >= 2^84, the IEEE-754 mantissa LSB is >= 2^32, so trunc(n) mod 2^32 == 0.
+    if !n.is_finite() || n.abs() >= 19_342_813_113_834_066_795_298_816.0 {
+        return 0;
+    }
+    let t = n.trunc();
+    let m = t.rem_euclid(4_294_967_296.0);
+    (m as u32) as i32
+}
+
+/// Exact ECMAScript `ToInt32(n)`.
+///
+/// - On Apple Silicon / ARMv8.3-A+ (`target_feature = "jsconv"`): single `fjcvtzs` instruction.
+/// - On x86-64 and ARMv8.0/8.2 Android/iOS: single range-guarded `fcvtzs`/`cvttsd2si` (`i64` cast)
+///   for all finite `|n| < 2^63` (zero `fmod`/`rem_euclid` calls), with runtime-detected `fjcvtzs`
+///   or exact `rem_euclid` fallback only for `|n| >= 2^63` or non-finite values.
+#[inline(always)]
+pub fn to_int32(n: f64) -> i32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "jsconv"))]
+    {
+        unsafe { to_int32_fjcvtzs(n) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "jsconv")))]
+    {
+        if n.abs() < 9_223_372_036_854_775_808.0 {
+            return (n as i64) as i32;
+        }
+        to_int32_slow(n)
     }
 }
 
@@ -1201,6 +1381,79 @@ mod tests {
                         slice[pos * 2 + 1] = 0x00;
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_u8_u16_le_simd_exhaustive_alignments_and_edges() {
+        assert!(equal_u8_u16_le_simd(&[], &[]));
+        assert!(!equal_u8_u16_le_simd(b"a", b"a"));
+        let mut one_buf = [0u8; 160];
+        let mut two_buf = [0u8; 320];
+        for align1 in [0usize, 1, 7, 15] {
+            for align2 in [0usize, 1, 2, 15] {
+                for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 65] {
+                    let one = &mut one_buf[align1..align1 + len];
+                    let two = &mut two_buf[align2..align2 + len * 2];
+                    for i in 0..len {
+                        let b = ((i * 37 + 13) & 0xFF) as u8;
+                        one[i] = b;
+                        two[i * 2] = b;
+                        two[i * 2 + 1] = 0;
+                    }
+                    assert!(equal_u8_u16_le_simd(one, two), "eq len={len}");
+                    for pos in [0, len / 2, len.saturating_sub(1)] {
+                        if pos < len {
+                            two[pos * 2] ^= 1;
+                            assert!(!equal_u8_u16_le_simd(one, two), "lo diff len={len} pos={pos}");
+                            two[pos * 2] ^= 1;
+                            two[pos * 2 + 1] = 1; // high byte non-zero (> 0xFF)
+                            assert!(!equal_u8_u16_le_simd(one, two), "hi diff len={len} pos={pos}");
+                            two[pos * 2 + 1] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn ref_to_int32(n: f64) -> i32 {
+        if !n.is_finite() || n == 0.0 {
+            return 0;
+        }
+        let m = n.trunc().rem_euclid(4_294_967_296.0);
+        (m as u32) as i32
+    }
+
+    #[test]
+    fn to_int32_exhaustive_edges_and_jscvt_parity() {
+        let _ = has_hw_jscvt();
+        let cases: &[f64] = &[
+            0.0, -0.0, 1.0, -1.0, 0.1, -0.1, 0.999999999999, -0.999999999999,
+            f64::MIN_POSITIVE, -f64::MIN_POSITIVE, f64::from_bits(1), -f64::from_bits(1),
+            42.75, -42.75, 268_435_455.0, -268_435_456.0, 268_435_456.0, -268_435_457.0,
+            2_147_483_647.0, -2_147_483_648.0, 2_147_483_648.0, -2_147_483_649.0,
+            4_294_967_295.0, -4_294_967_295.0, 4_294_967_296.0, -4_294_967_296.0,
+            4_294_967_338.9, -4_294_967_338.9,
+            4_503_599_627_370_495.0, -4_503_599_627_370_495.0,
+            9_007_199_254_740_991.0, -9_007_199_254_740_991.0,
+            9_007_199_254_740_992.0, -9_007_199_254_740_992.0,
+            9_223_372_036_854_774_784.0, -9_223_372_036_854_774_784.0, // max f64 < 2^63
+            9_223_372_036_854_775_808.0, -9_223_372_036_854_775_808.0, // +/- 2^63
+            18_446_744_073_709_551_616.0, -18_446_744_073_709_551_616.0, // +/- 2^64
+            1e20, -1e20, 1.2345678901234567e21, -1.2345678901234567e21,
+            // 2^83 + 2^31 (still has bit 31!), 2^84 (LSB == 2^32 -> 0)
+            9_671_406_556_917_033_397_649_408.0 + 2_147_483_648.0,
+            19_342_813_113_834_066_795_298_816.0, -19_342_813_113_834_066_795_298_816.0,
+            1e30, -1e30, f64::MAX, f64::MIN, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+        ];
+        for &n in cases {
+            let expected = ref_to_int32(n);
+            assert_eq!(to_int32(n), expected, "to_int32({n:?})");
+            #[cfg(target_arch = "aarch64")]
+            if has_hw_jscvt() {
+                assert_eq!(unsafe { to_int32_fjcvtzs(n) }, expected, "fjcvtzs({n:?})");
             }
         }
     }

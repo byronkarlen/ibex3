@@ -282,6 +282,18 @@ unsafe fn is_ascii_neon(bytes: &[u8]) -> bool {
     unsafe {
         let mut acc = vdupq_n_u8(0);
         let mut i = 0;
+        while i + 64 <= len {
+            let v0 = vld1q_u8(ptr.add(i));
+            let v1 = vld1q_u8(ptr.add(i + 16));
+            let v2 = vld1q_u8(ptr.add(i + 32));
+            let v3 = vld1q_u8(ptr.add(i + 48));
+            let or01 = vorrq_u8(v0, v1);
+            let or23 = vorrq_u8(v2, v3);
+            if (vmaxvq_u8(vorrq_u8(or01, or23)) & 0x80) != 0 {
+                return false;
+            }
+            i += 64;
+        }
         while i + 16 <= len {
             acc = vorrq_u8(acc, vld1q_u8(ptr.add(i)));
             i += 16;

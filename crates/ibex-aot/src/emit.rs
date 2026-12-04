@@ -500,7 +500,7 @@ fn emit_inst(
         DecodedOp::BitAndI8N { dst, src, imm } => {
             let _ = write!(out, "    {{ double _da; ");
             ctx.to_num(out, "_da", src, inst_idx, pc, live_after);
-            let _ = writeln!(out, " int32_t _ia = __builtin_expect(_da >= -2147483648.0 && _da <= 2147483647.0, 1) ? (int32_t)_da : js_to_i32(_da); r{dst} = f64_to_u64((double)(_ia & (int32_t)({imm}))); }}");
+            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(js_to_i32(_da) & (int32_t)({imm}))); }}");
         }
 
         DecodedOp::Eq { dst, a, b } => emit_abs_eq(out, ctx, inst_idx, pc, dst, a, b, false, live_after),
