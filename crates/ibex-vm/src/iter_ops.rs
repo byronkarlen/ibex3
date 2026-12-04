@@ -11,7 +11,6 @@ use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_len, array_push,
     freeze_object, get_prop_by_atom, get_prop_result, mark_as_prototype_chain,
     object_inline_slots_mut, put_own_prop_unchecked, read_own_slot, root_shape_for_proto,
-    typed_array_get,
 };
 use crate::regexp::{MAX_BACKTRACK_STEPS, RegExpError, RegExpInput, parse_flags};
 use crate::shape::{PROP_DEFAULT, PROP_ENUMERABLE, PropDesc, SHAPE_FLAG_ITERATOR};
@@ -201,54 +200,72 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
 
     match kind {
         IterKind::ArrayValues | IterKind::ArrayKeys | IterKind::ArrayEntries => {
-            let arr = target.as_ptr().unwrap();
-            let ahdr = unsafe { *(vm.heap.ptr_to_raw(arr) as *const CellHeader) };
-            let is_ta = ahdr.kind() == Some(CellKind::TypedArray);
-            let len = if is_ta { ahdr.extra as usize } else { array_len(vm, arr) };
-            if (idx as usize) >= len {
-                mark_exhausted(vm, iter_ptr, kind_raw);
+            let saved = vm.push_root(Value::from_object(iter_ptr));
+            let r_tgt = vm.push_root(target);
+            let len = match crate::array_generic::to_length(vm, target) {
+                Ok(n) => n,
+                Err(e) => {
+                    vm.pop_roots(saved);
+                    return Err(e);
+                }
+            };
+            let iter_live = vm.root_at(saved).as_ptr().unwrap();
+            if (idx as u64) >= len {
+                mark_exhausted(vm, iter_live, kind_raw);
+                vm.pop_roots(saved);
                 return make_iter_result_obj(vm, Value::UNDEFINED, true);
             }
             unsafe {
-                let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
+                let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_live);
                 slots[1] = SmallValue::from_smi((idx + 1) as i32).unwrap();
             }
             let v = match kind {
                 IterKind::ArrayValues => {
-                    if is_ta { typed_array_get(vm, arr, idx as usize) } else { array_get(vm, arr, idx as usize) }
+                    let tgt_live = vm.root_at(r_tgt);
+                    match crate::array_generic::elem_get(vm, tgt_live, idx as u64) {
+                        Ok(el) => el,
+                        Err(e) => {
+                            vm.pop_roots(saved);
+                            return Err(e);
+                        }
+                    }
                 }
                 IterKind::ArrayKeys => Value::from_f64(idx as f64),
                 IterKind::ArrayEntries => {
-                    let saved = vm.push_root(target);
-                    let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
-                        .map_err(|_| {
-                            vm.pop_roots(saved);
-                            vm.make_range_error("Out of memory")
-                        })?;
+                    let pair = alloc_array(vm, 2, ElementsKind::PackedValues).map_err(|_| {
+                        vm.pop_roots(saved);
+                        vm.make_range_error("Out of memory")
+                    })?;
                     let pr = vm.push_root(Value::from_object(pair));
-                    let arr_live = vm.root_at(saved).as_ptr().unwrap();
-                    let elem = if is_ta {
-                        typed_array_get(vm, arr_live, idx as usize)
-                    } else {
-                        array_get(vm, arr_live, idx as usize)
+                    let tgt_live = vm.root_at(r_tgt);
+                    let elem = match crate::array_generic::elem_get(vm, tgt_live, idx as u64) {
+                        Ok(el) => el,
+                        Err(e) => {
+                            vm.pop_roots(saved);
+                            return Err(e);
+                        }
                     };
                     let er = vm.push_root(elem);
-                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), Value::from_f64(idx as f64))
-                        .map_err(|_| {
+                    array_push(
+                        vm,
+                        vm.root_at(pr).as_ptr().unwrap(),
+                        Value::from_f64(idx as f64),
+                    )
+                    .map_err(|_| {
+                        vm.pop_roots(saved);
+                        vm.make_range_error("Out of memory")
+                    })?;
+                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), vm.root_at(er)).map_err(
+                        |_| {
                             vm.pop_roots(saved);
                             vm.make_range_error("Out of memory")
-                        })?;
-                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), vm.root_at(er))
-                        .map_err(|_| {
-                            vm.pop_roots(saved);
-                            vm.make_range_error("Out of memory")
-                        })?;
-                    let res = vm.root_at(pr);
-                    vm.pop_roots(saved);
-                    res
+                        },
+                    )?;
+                    vm.root_at(pr)
                 }
                 _ => Value::UNDEFINED,
             };
+            vm.pop_roots(saved);
             make_iter_result_obj(vm, v, false)
         }
         IterKind::StringChars => {

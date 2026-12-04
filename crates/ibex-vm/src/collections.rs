@@ -559,11 +559,14 @@ pub fn step_iterator(vm: &mut Vm, cb_id: u32) -> Result<Value, Value> {
     let saved = vm.push_root(target);
     let (val, done, next_idx, next_epoch) = match kind {
         IterKind::ArrayValues | IterKind::ArrayKeys | IterKind::ArrayEntries => {
-            let arr = target.as_ptr().unwrap();
-            let hdr = unsafe { *(vm.heap.ptr_to_raw(arr) as *const CellHeader) };
-            let is_ta = hdr.kind() == Some(CellKind::TypedArray);
-            let len = if is_ta { hdr.extra as usize } else { array_len(vm, arr) };
-            if (idx as usize) >= len {
+            let len = match crate::array_generic::to_length(vm, target) {
+                Ok(n) => n,
+                Err(e) => {
+                    vm.pop_roots(saved);
+                    return Err(e);
+                }
+            };
+            if (idx as u64) >= len {
                 (Value::UNDEFINED, true, idx, iter_epoch)
             } else {
                 // Advance cursor BEFORE any pair/result allocation (safe across major-GC compaction!).
@@ -572,17 +575,30 @@ pub fn step_iterator(vm: &mut Vm, cb_id: u32) -> Result<Value, Value> {
                 {
                     *index = idx + 1;
                 }
-                let get_elem = |vm: &mut Vm, p: HeapPtr32, i: usize| -> Value {
-                    if is_ta { typed_array_get(vm, p, i) } else { array_get(vm, p, i) }
-                };
                 let v = match kind {
-                    IterKind::ArrayValues => get_elem(vm, arr, idx as usize),
+                    IterKind::ArrayValues => {
+                        let t = vm.root_at(saved);
+                        match crate::array_generic::elem_get(vm, t, idx as u64) {
+                            Ok(el) => el,
+                            Err(e) => {
+                                vm.pop_roots(saved);
+                                return Err(e);
+                            }
+                        }
+                    }
                     IterKind::ArrayKeys => Value::from_f64(idx as f64),
                     IterKind::ArrayEntries => {
                         let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
                             .map_err(|_| vm.make_range_error("Out of memory"))?;
                         let pr = vm.push_root(Value::from_object(pair));
-                        let elem = get_elem(vm, vm.root_at(saved).as_ptr().unwrap(), idx as usize);
+                        let t = vm.root_at(saved);
+                        let elem = match crate::array_generic::elem_get(vm, t, idx as u64) {
+                            Ok(el) => el,
+                            Err(e) => {
+                                vm.pop_roots(saved);
+                                return Err(e);
+                            }
+                        };
                         array_push(vm, vm.root_at(pr).as_ptr().unwrap(), Value::from_f64(idx as f64))
                             .map_err(|_| vm.make_range_error("Out of memory"))?;
                         array_push(vm, vm.root_at(pr).as_ptr().unwrap(), elem)

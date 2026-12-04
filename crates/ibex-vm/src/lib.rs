@@ -8,6 +8,7 @@
 pub mod abi;
 pub mod aot_rt;
 pub mod array;
+pub mod array_generic;
 pub mod bigint;
 pub mod builtin_ids;
 pub mod builtins;

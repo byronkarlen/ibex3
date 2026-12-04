@@ -5,8 +5,8 @@
 
 use crate::json::{json_parse, json_parse_with_reviver, json_stringify_full};
 use crate::object::{
-    alloc_array, alloc_array_buffer, alloc_native_fn, alloc_object_with_proto, array_delete,
-    array_get, array_has, array_len, array_pop, array_push, array_set, array_set_length,
+    alloc_array, alloc_array_buffer, alloc_native_fn, alloc_object_with_proto,
+    array_get, array_has, array_len, array_push, array_set, array_set_length,
     freeze_object, get_prop_by_atom, is_object_frozen, prototype_of, to_int32, value_to_number,
 };
 use crate::string::{
@@ -356,277 +356,56 @@ pub fn call_builtin(
             Ok(Value::from_bool(is_arr))
         }
         BuiltinId::ArrayFrom => crate::builtins_extra::builtin_array_from(vm, args),
-        BuiltinId::ArrayPush => {
-            if !this_val.is_object() {
-                return Err(vm.make_type_error("Array.prototype.push called on non-object"));
-            }
-            let saved = vm.push_root(this_val);
-            let arg_base = vm.roots.handles.len();
-            for &v in args {
-                vm.push_root(v);
-            }
-            let mut new_len = array_len(vm, vm.root_at(saved).as_ptr().unwrap());
-            for i in 0..args.len() {
-                let a = vm.root_at(saved).as_ptr().unwrap();
-                let v = vm.root_at(arg_base + i);
-                new_len = array_push(vm, a, v).map_err(|_| {
-                    vm.pop_roots(saved);
-                    vm.make_range_error("oom")
-                })?;
-            }
-            vm.pop_roots(saved);
-            Ok(Value::from_f64(new_len as f64))
+        BuiltinId::ArrayPush => crate::array_generic::builtin_array_push(vm, this_val, args),
+        BuiltinId::ArrayPop => crate::array_generic::builtin_array_pop(vm, this_val),
+        BuiltinId::ArrayShift => crate::array_generic::builtin_array_shift(vm, this_val),
+        BuiltinId::ArraySlice => crate::array_generic::builtin_array_slice(vm, this_val, args),
+        BuiltinId::ArrayJoin => crate::array_generic::builtin_array_join(vm, this_val, args),
+        BuiltinId::ArrayIndexOf => {
+            crate::array_generic::builtin_array_index_of_or_includes(vm, false, this_val, args)
         }
-        BuiltinId::ArrayPop => {
-            if !this_val.is_object() {
-                return Ok(Value::UNDEFINED);
-            }
-            Ok(array_pop(vm, this_val.as_ptr().unwrap()))
-        }
-        BuiltinId::ArrayShift => {
-            if !this_val.is_object() {
-                return Ok(Value::UNDEFINED);
-            }
-            let ptr = this_val.as_ptr().unwrap();
-            let len = array_len(vm, ptr);
-            if len == 0 {
-                return Ok(Value::UNDEFINED);
-            }
-            let first = array_get(vm, ptr, 0);
-            let saved = vm.push_root(this_val);
-            vm.push_root(first);
-            for i in 1..len {
-                let p = vm.root_at(saved).as_ptr().unwrap();
-                if array_has(vm, p, i) {
-                    let v = array_get(vm, p, i);
-                    let _ = array_set(vm, p, i - 1, v);
-                } else {
-                    let _ = array_delete(vm, p, i - 1);
-                }
-            }
-            let p = vm.root_at(saved).as_ptr().unwrap();
-            array_set_length(vm, p, (len - 1) as u32);
-            let res = vm.root_at(saved + 1);
-            vm.pop_roots(saved);
-            Ok(res)
-        }
-        BuiltinId::ArraySlice => {
-            if !this_val.is_object() {
-                return Err(vm.make_type_error("slice on non-object"));
-            }
-            let ptr = this_val.as_ptr().unwrap();
-            let len = array_len(vm, ptr) as i64;
-            let start = if arg0.is_undefined() {
-                0
-            } else {
-                let s = to_int32(value_to_number(vm, arg0)) as i64;
-                if s < 0 { (len + s).max(0) } else { s.min(len) }
-            };
-            let end = if arg1.is_undefined() {
-                len
-            } else {
-                let e = to_int32(value_to_number(vm, arg1)) as i64;
-                if e < 0 { (len + e).max(0) } else { e.min(len) }
-            };
-            let count = (end - start).max(0) as usize;
-            let saved = vm.push_root(this_val);
-            let out = alloc_array(vm, count, ElementsKind::HoleyValues)
-                .map_err(|_| vm.make_range_error("oom"))?;
-            array_set_length(vm, out, count as u32);
-            vm.push_root(Value::from_object(out));
-            for i in 0..count {
-                let src = vm.root_at(saved).as_ptr().unwrap();
-                let src_i = (start as usize) + i;
-                if array_has(vm, src, src_i) {
-                    let v = array_get(vm, src, src_i);
-                    let dst = vm.root_at(saved + 1).as_ptr().unwrap();
-                    let _ = array_set(vm, dst, i, v);
-                }
-            }
-            let res = vm.root_at(saved + 1);
-            vm.pop_roots(saved);
-            Ok(res)
-        }
-        BuiltinId::ArrayJoin => {
-            let sep = if arg0.is_undefined() {
-                ",".to_owned()
-            } else {
-                vm.format_value(arg0)
-            };
-            if !this_val.is_object() {
-                let s = vm.alloc_str("").map_err(|_| vm.make_range_error("oom"))?;
-                return Ok(Value::from_string(s));
-            }
-            let ptr = this_val.as_ptr().unwrap();
-            let len = array_len(vm, ptr);
-            let mut out = String::new();
-            for i in 0..len {
-                if i > 0 {
-                    out.push_str(&sep);
-                }
-                let v = array_get(vm, ptr, i);
-                if !v.is_undefined() && !v.is_null() {
-                    out.push_str(&vm.format_value(v));
-                }
-            }
-            let sp = vm.alloc_str(&out).map_err(|_| vm.make_range_error("oom"))?;
-            Ok(Value::from_string(sp))
-        }
-        BuiltinId::ArrayIndexOf | BuiltinId::ArrayIncludes => {
-            if !this_val.is_object() {
-                return Ok(if id == BuiltinId::ArrayIncludes {
-                    Value::FALSE
-                } else {
-                    Value::from_f64(-1.0)
-                });
-            }
-            let ptr = this_val.as_ptr().unwrap();
-            let len = array_len(vm, ptr);
-            for i in 0..len {
-                if id == BuiltinId::ArrayIndexOf && !array_has(vm, ptr, i) {
-                    continue;
-                }
-                let v = array_get(vm, ptr, i);
-                let eq = if id == BuiltinId::ArrayIncludes && arg0.is_number() && v.is_number() {
-                    let a = arg0.as_f64_unchecked();
-                    let b = v.as_f64_unchecked();
-                    a == b || (a.is_nan() && b.is_nan())
-                } else {
-                    crate::object::js_strict_eq(vm, v, arg0)
-                };
-                if eq {
-                    return Ok(if id == BuiltinId::ArrayIncludes {
-                        Value::TRUE
-                    } else {
-                        Value::from_f64(i as f64)
-                    });
-                }
-            }
-            Ok(if id == BuiltinId::ArrayIncludes {
-                Value::FALSE
-            } else {
-                Value::from_f64(-1.0)
-            })
+        BuiltinId::ArrayIncludes => {
+            crate::array_generic::builtin_array_index_of_or_includes(vm, true, this_val, args)
         }
         // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — RootScope in re-entrant array callbacks
-        BuiltinId::ArrayMap
-        | BuiltinId::ArrayFilter
-        | BuiltinId::ArrayForEach
-        | BuiltinId::ArraySome
-        | BuiltinId::ArrayEvery
-        | BuiltinId::ArrayFind => {
-            if !this_val.is_object() {
-                return Err(vm.make_type_error("array method on non-object"));
-            }
-            if !crate::proxy::is_callable(vm, arg0) {
-                return Err(vm.make_type_error("callback is not a function"));
-            }
-            let len = array_len(vm, this_val.as_ptr().unwrap());
-            let mut scope = vm.root_scope();
-            let h_arr = scope.root(this_val);
-            let h_cb = scope.root(arg0);
-            let h_this_arg = scope.root(arg1);
-            let h_out = if id == BuiltinId::ArrayMap {
-                let out = alloc_array(scope.vm(), len.min(64), ElementsKind::HoleyValues)
-                    .map_err(|_| scope.vm().make_range_error("oom"))?;
-                array_set_length(scope.vm(), out, len as u32);
-                Some(scope.root(Value::from_object(out)))
-            } else if id == BuiltinId::ArrayFilter {
-                let out = alloc_array(scope.vm(), len.min(64), ElementsKind::PackedValues)
-                    .map_err(|_| scope.vm().make_range_error("oom"))?;
-                Some(scope.root(Value::from_object(out)))
-            } else {
-                None
-            };
-            let skip_holes = id != BuiltinId::ArrayFind;
-            for i in 0..len {
-                let mut iter = scope.sub_scope();
-                let arr_live = iter.get(h_arr);
-                if skip_holes && !array_has(iter.vm_ref(), arr_live.as_ptr().unwrap(), i) {
-                    continue;
-                }
-                let cb_live = iter.get(h_cb);
-                let this_arg = iter.get(h_this_arg);
-                let elem = array_get(iter.vm_ref(), arr_live.as_ptr().unwrap(), i);
-                let h_elem = iter.root(elem);
-                let r = iter
-                    .vm()
-                    .call_value(cb_live, this_arg, &[elem, Value::from_f64(i as f64), arr_live])?;
-                let elem_live = iter.get(h_elem);
-                let truthy = unsafe { value_to_bool(iter.vm_ref().heap.cage_base(), r) };
-                match id {
-                    BuiltinId::ArrayMap => {
-                        let o = iter.get_ptr(h_out.unwrap());
-                        let _ = array_set(iter.vm(), o, i, r);
-                    }
-                    BuiltinId::ArrayFilter if truthy => {
-                        let o = iter.get_ptr(h_out.unwrap());
-                        let _ = array_push(iter.vm(), o, elem_live);
-                    }
-                    BuiltinId::ArraySome if truthy => return Ok(Value::TRUE),
-                    BuiltinId::ArrayEvery if !truthy => return Ok(Value::FALSE),
-                    BuiltinId::ArrayFind if truthy => return Ok(elem_live),
-                    _ => {}
-                }
-            }
-            let res = match id {
-                BuiltinId::ArrayMap | BuiltinId::ArrayFilter => scope.get(h_out.unwrap()),
-                BuiltinId::ArraySome => Value::FALSE,
-                BuiltinId::ArrayEvery => Value::TRUE,
-                _ => Value::UNDEFINED,
-            };
-            Ok(res)
-        }
+        BuiltinId::ArrayMap => crate::array_generic::builtin_array_iter(
+            vm,
+            crate::array_generic::IterOp::Map,
+            this_val,
+            args,
+        ),
+        BuiltinId::ArrayFilter => crate::array_generic::builtin_array_iter(
+            vm,
+            crate::array_generic::IterOp::Filter,
+            this_val,
+            args,
+        ),
+        BuiltinId::ArrayForEach => crate::array_generic::builtin_array_iter(
+            vm,
+            crate::array_generic::IterOp::ForEach,
+            this_val,
+            args,
+        ),
+        BuiltinId::ArraySome => crate::array_generic::builtin_array_iter(
+            vm,
+            crate::array_generic::IterOp::Some,
+            this_val,
+            args,
+        ),
+        BuiltinId::ArrayEvery => crate::array_generic::builtin_array_iter(
+            vm,
+            crate::array_generic::IterOp::Every,
+            this_val,
+            args,
+        ),
+        BuiltinId::ArrayFind => crate::array_generic::builtin_array_iter(
+            vm,
+            crate::array_generic::IterOp::Find,
+            this_val,
+            args,
+        ),
         BuiltinId::ArrayReduce => {
-            if !this_val.is_object() {
-                return Err(vm.make_type_error("reduce on non-object"));
-            }
-            if !crate::proxy::is_callable(vm, arg0) {
-                return Err(vm.make_type_error("callback is not a function"));
-            }
-            let len = array_len(vm, this_val.as_ptr().unwrap());
-            let mut scope = vm.root_scope();
-            let h_arr = scope.root(this_val);
-            let h_cb = scope.root(arg0);
-            let (mut start_i, init_acc) = if args.len() >= 2 {
-                (0, arg1)
-            } else {
-                let p = scope.get_ptr(h_arr);
-                let mut found = None;
-                for i in 0..len {
-                    if array_has(scope.vm_ref(), p, i) {
-                        found = Some((i + 1, array_get(scope.vm_ref(), p, i)));
-                        break;
-                    }
-                }
-                match found {
-                    Some(pair) => pair,
-                    None => {
-                        return Err(scope
-                            .vm()
-                            .make_type_error("Reduce of empty array with no initial value"));
-                    }
-                }
-            };
-            let h_acc = scope.root(init_acc);
-            while start_i < len {
-                let arr_live = scope.get(h_arr);
-                if !array_has(scope.vm_ref(), arr_live.as_ptr().unwrap(), start_i) {
-                    start_i += 1;
-                    continue;
-                }
-                let cb_live = scope.get(h_cb);
-                let acc_live = scope.get(h_acc);
-                let elem = array_get(scope.vm_ref(), arr_live.as_ptr().unwrap(), start_i);
-                let r = scope.vm().call_value(
-                    cb_live,
-                    Value::UNDEFINED,
-                    &[acc_live, elem, Value::from_f64(start_i as f64), arr_live],
-                )?;
-                scope.set(h_acc, r);
-                start_i += 1;
-            }
-            Ok(scope.get(h_acc))
+            crate::array_generic::builtin_array_reduce(vm, false, this_val, args)
         }
         BuiltinId::ArrayConcat => {
             let saved = vm.push_root(this_val);
@@ -671,154 +450,9 @@ pub fn call_builtin(
             vm.pop_roots(saved);
             Ok(res)
         }
-        BuiltinId::ArrayReverse => {
-            if this_val.is_object() {
-                let ptr = this_val.as_ptr().unwrap();
-                let len = array_len(vm, ptr);
-                let saved = vm.push_root(this_val);
-                for i in 0..(len / 2) {
-                    let j = len - 1 - i;
-                    let p = vm.root_at(saved).as_ptr().unwrap();
-                    let has_a = array_has(vm, p, i);
-                    let has_b = array_has(vm, p, j);
-                    let a = if has_a { array_get(vm, p, i) } else { Value::UNDEFINED };
-                    let b = if has_b { array_get(vm, p, j) } else { Value::UNDEFINED };
-                    let r_a = vm.push_root(a);
-                    if has_b {
-                        let _ = array_set(vm, p, i, b);
-                    } else {
-                        let _ = array_delete(vm, p, i);
-                    }
-                    let p2 = vm.root_at(saved).as_ptr().unwrap();
-                    let a_live = vm.root_at(r_a);
-                    if has_a {
-                        let _ = array_set(vm, p2, j, a_live);
-                    } else {
-                        let _ = array_delete(vm, p2, j);
-                    }
-                    vm.pop_roots(r_a);
-                }
-                let res = vm.root_at(saved);
-                vm.pop_roots(saved);
-                return Ok(res);
-            }
-            Ok(this_val)
-        }
+        BuiltinId::ArrayReverse => crate::array_generic::builtin_array_reverse(vm, this_val),
         BuiltinId::ArrayFill => crate::array::builtin_array_fill(vm, this_val, args),
-        BuiltinId::ArraySort => {
-            if !arg0.is_undefined() && !crate::proxy::is_callable(vm, arg0) {
-                return Err(vm.make_type_error("The comparison function must be either a function or undefined"));
-            }
-            if this_val.is_object() {
-                let ptr = this_val.as_ptr().unwrap();
-                let len = array_len(vm, ptr);
-                if len <= 1 {
-                    return Ok(this_val);
-                }
-                let saved = vm.push_root(this_val);
-                vm.push_root(arg0);
-                let root_base = vm.roots.handles.len();
-                for i in 0..len {
-                    let v = array_get(vm, ptr, i);
-                    vm.push_root(v);
-                }
-                if arg0.is_undefined() {
-                    let mut keyed: Vec<(String, usize)> = (0..len)
-                        .map(|i| {
-                            let r = root_base + i;
-                            let v = vm.root_at(r);
-                            (vm.format_value(v), r)
-                        })
-                        .collect();
-                    keyed.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (i, (_, r)) in keyed.into_iter().enumerate() {
-                        let p = vm.root_at(saved).as_ptr().unwrap();
-                        let v = vm.root_at(r);
-                        let _ = array_set(vm, p, i, v);
-                    }
-                } else {
-                    // O(N log N) stable bottom-up merge sort (zero-alloc insertion sort for <= 16).
-                    let cmp_roots = |vm: &mut Vm, ra: usize, rb: usize| -> Result<f64, Value> {
-                        let a = vm.root_at(ra);
-                        let b = vm.root_at(rb);
-                        let cb = vm.root_at(saved + 1);
-                        let cmp = vm.call_value(cb, Value::UNDEFINED, &[a, b])?;
-                        crate::coerce::to_number(vm, cmp)
-                    };
-                    let sort_res: Result<(), Value> = (|| {
-                        if len <= 16 {
-                            let mut order = [0usize; 16];
-                            for (i, slot) in order.iter_mut().enumerate().take(len) {
-                                *slot = root_base + i;
-                            }
-                            for i in 1..len {
-                                let key = order[i];
-                                let mut j = i;
-                                while j > 0 && cmp_roots(vm, order[j - 1], key)? > 0.0 {
-                                    order[j] = order[j - 1];
-                                    j -= 1;
-                                }
-                                order[j] = key;
-                            }
-                            for (i, &root_idx) in order.iter().enumerate().take(len) {
-                                let p = vm.root_at(saved).as_ptr().unwrap();
-                                let v = vm.root_at(root_idx);
-                                let _ = array_set(vm, p, i, v);
-                            }
-                            return Ok(());
-                        }
-                        let mut order: Vec<usize> = (root_base..root_base + len).collect();
-                        let mut scratch = vec![0usize; len];
-                        let mut width = 1usize;
-                        while width < len {
-                            let mut left = 0usize;
-                            while left < len {
-                                let mid = (left + width).min(len);
-                                let right = (left + 2 * width).min(len);
-                                let (mut i, mut j, mut k) = (left, mid, left);
-                                while i < mid && j < right {
-                                    if cmp_roots(vm, order[i], order[j])? <= 0.0 {
-                                        scratch[k] = order[i];
-                                        i += 1;
-                                    } else {
-                                        scratch[k] = order[j];
-                                        j += 1;
-                                    }
-                                    k += 1;
-                                }
-                                while i < mid {
-                                    scratch[k] = order[i];
-                                    i += 1;
-                                    k += 1;
-                                }
-                                while j < right {
-                                    scratch[k] = order[j];
-                                    j += 1;
-                                    k += 1;
-                                }
-                                order[left..right].copy_from_slice(&scratch[left..right]);
-                                left += 2 * width;
-                            }
-                            width *= 2;
-                        }
-                        for (i, root_idx) in order.into_iter().enumerate() {
-                            let p = vm.root_at(saved).as_ptr().unwrap();
-                            let v = vm.root_at(root_idx);
-                            let _ = array_set(vm, p, i, v);
-                        }
-                        Ok(())
-                    })();
-                    if let Err(e) = sort_res {
-                        vm.pop_roots(saved);
-                        return Err(e);
-                    }
-                }
-                let res = vm.root_at(saved);
-                vm.pop_roots(saved);
-                return Ok(res);
-            }
-            Ok(this_val)
-        }
+        BuiltinId::ArraySort => crate::array_generic::builtin_array_sort(vm, this_val, args),
 
         // String builtins
         BuiltinId::StringCtor => {
