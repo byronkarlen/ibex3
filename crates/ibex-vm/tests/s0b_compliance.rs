@@ -80,45 +80,6 @@ fn regexp_unicode_subcategories_and_large_bounded_quantifiers() {
 }
 
 #[test]
-fn web_apis_text_codec_url_and_headers() {
-    let out = eval_str(
-        r#"
-        const enc = new TextEncoder();
-        const dec = new TextDecoder("utf-8", { fatal: true });
-        const bytes = enc.encode("café 🚀");
-        const back = dec.decode(bytes);
-
-        const u = new URL("https://example.invalid:8443/a/b/../c?x=1&y=two#frag");
-        u.searchParams.append("z", "3");
-        const badUrl = URL.canParse("not a url");
-
-        const h = new Headers({ "Content-Type": "application/json" });
-        h.append("X-Custom", "one");
-        h.append("x-custom", "two");
-        return [
-            enc.encoding,
-            bytes.length,
-            back,
-            u.protocol,
-            u.hostname,
-            u.port,
-            u.pathname,
-            u.searchParams.get("y"),
-            u.toString(),
-            badUrl,
-            h.get("content-type"),
-            h.get("X-CUSTOM"),
-            h.has("x-custom"),
-        ].join("|");
-        "#,
-    );
-    assert_eq!(
-        out,
-        "utf-8|10|café 🚀|https:|example.invalid|8443|/a/c|two|https://example.invalid:8443/a/c?x=1&y=two&z=3#frag|false|application/json|one, two|true"
-    );
-}
-
-#[test]
 fn new_target_in_constructors_and_plain_calls() {
     let out = eval_str(
         r#"

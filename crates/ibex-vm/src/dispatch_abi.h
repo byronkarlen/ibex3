@@ -93,7 +93,9 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 1u
+#define IBEX_AOT_ABI_VERSION 2u
+#define FUNC_FLAG_CLASS_CTOR 1u
+#define FUNC_FLAG_NEEDS_ARGC 2u
 #define IBEX_AOT_MAX_DEPTH   256u
 
 typedef struct VmState VmState;
@@ -127,6 +129,9 @@ typedef struct {
     uint16_t num_params;
     uint16_t num_upvalues;
     uint16_t num_ics;
+    uint16_t flags;
+    uint16_t pad0;
+    uint32_t pad1;
 } FuncExecMeta;
 
 typedef struct {
@@ -221,7 +226,7 @@ _Static_assert(sizeof(PicEntry) == 16, "PicEntry size mismatch");
 _Static_assert(sizeof(Pic4) == 64, "Pic4 size mismatch");
 _Static_assert(sizeof(ByValEntry) == 16, "ByValEntry size mismatch");
 #if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(FuncExecMeta) == 40, "FuncExecMeta size mismatch");
+_Static_assert(sizeof(FuncExecMeta) == 48, "FuncExecMeta size mismatch");
 _Static_assert(offsetof(FuncExecMeta, aot_fn) == 24, "FuncExecMeta aot_fn offset mismatch");
 _Static_assert(sizeof(ObjTmplEntry) == 24, "ObjTmplEntry size mismatch");
 _Static_assert(sizeof(ArrTmplEntry) == 24, "ArrTmplEntry size mismatch");

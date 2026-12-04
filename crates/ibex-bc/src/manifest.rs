@@ -16,15 +16,24 @@ use crate::verify::VerifyError;
 pub const IBC_FLAG_CAP_MANIFEST: u16 = 1 << 2;
 
 /// Native runtime profile bitflags declared in `.ibc` `requires`.
+///
+/// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — spec-closed profile bits
 pub const PROFILE_WEB_CORE: u32 = 1 << 0;
 pub const PROFILE_INTL: u32 = 1 << 1;
 pub const PROFILE_FETCH: u32 = 1 << 2;
 pub const PROFILE_FS: u32 = 1 << 3;
 pub const PROFILE_CRYPTO: u32 = 1 << 4;
+pub const PROFILE_WEB_FETCH: u32 = 1 << 5;
+pub const PROFILE_WS: u32 = 1 << 6;
 
 /// Bitmask of all recognized native runtime profile flags.
-pub const PROFILE_ALL_KNOWN: u32 =
-    PROFILE_WEB_CORE | PROFILE_INTL | PROFILE_FETCH | PROFILE_FS | PROFILE_CRYPTO;
+pub const PROFILE_ALL_KNOWN: u32 = PROFILE_WEB_CORE
+    | PROFILE_INTL
+    | PROFILE_FETCH
+    | PROFILE_FS
+    | PROFILE_CRYPTO
+    | PROFILE_WEB_FETCH
+    | PROFILE_WS;
 
 /// Compact `.ibc` `requires` & capability manifest payload.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -67,6 +76,12 @@ pub fn format_profile_bits(mask: u32) -> String {
     }
     if (mask & PROFILE_CRYPTO) != 0 {
         names.push("crypto");
+    }
+    if (mask & PROFILE_WEB_FETCH) != 0 {
+        names.push("web-fetch");
+    }
+    if (mask & PROFILE_WS) != 0 {
+        names.push("websocket");
     }
     let unknown = mask & !PROFILE_ALL_KNOWN;
     if unknown != 0 {

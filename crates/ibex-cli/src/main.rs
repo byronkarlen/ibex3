@@ -43,6 +43,7 @@ struct CliOptions {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 enum CliAction {
     Help,
     Run(CliOptions),

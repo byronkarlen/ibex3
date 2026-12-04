@@ -72,6 +72,8 @@ pub struct RealmTemplate {
     empty_str: HeapPtr32,
     iter_proto: HeapPtr32,
     ascii_chars: [HeapPtr32; 128],
+    web_slots: [Value; 4],
+    abort_signal_atom: u32,
     regexps: RegExpCache,
     modules: Vec<ModuleTemplate>,
     active_module: u32,
@@ -318,6 +320,11 @@ impl Vm {
                 "cannot capture RealmTemplate with live HostRoots".into(),
             ));
         }
+        if !self.abort_hooks.is_empty() {
+            return Err(VmError::Internal(
+                "cannot capture RealmTemplate with live AbortSignal host hooks".into(),
+            ));
+        }
         self.sync_heap_from_state();
         let saved_root = self.push_root(root_value);
         self.heap
@@ -335,6 +342,7 @@ impl Vm {
         }
         let relocated_root = self.root_at(saved_root);
         self.pop_roots(saved_root);
+        self.shapes.bump_proto_epoch();
         self.sync_state_from_heap();
         verify_host_caps(self, relocated_root, prelude_caps)?;
 
@@ -429,6 +437,8 @@ impl Vm {
             empty_str: self.roots.empty_str,
             iter_proto: self.roots.iter_proto,
             ascii_chars: *self.roots.ascii_chars,
+            web_slots: self.roots.web_slots,
+            abort_signal_atom: self.roots.abort_signal_atom,
             regexps: self.regexps.clone(),
             modules,
             active_module: self.active_module,
@@ -579,6 +589,8 @@ impl Vm {
         self.roots.empty_str = tmpl.empty_str;
         self.roots.iter_proto = tmpl.iter_proto;
         *self.roots.ascii_chars = tmpl.ascii_chars;
+        self.roots.web_slots = tmpl.web_slots;
+        self.roots.abort_signal_atom = tmpl.abort_signal_atom;
 
         if !(same_tmpl && self.regexps.programs.len() == tmpl.regexps.programs.len()) {
             self.regexps = tmpl.regexps.clone();
@@ -654,6 +666,9 @@ impl Vm {
                         num_params: meta.num_params,
                         num_upvalues: meta.num_upvalues,
                         num_ics: meta.num_ics,
+                        flags: meta.flags,
+                        pad0: 0,
+                        pad1: 0,
                     });
                     ics_storage.push(ics);
                     verified.push(is_ver);
@@ -737,6 +752,9 @@ impl Vm {
             for cb in &mut self.roots.bound_callbacks {
                 cb.visit_slots(&mut reloc);
             }
+            for ws in &mut self.roots.web_slots {
+                reloc.visit_value(ws);
+            }
             for ms in &mut self.roots.mod_strings {
                 for p in ms {
                     reloc.visit_ptr(p);
@@ -766,6 +784,10 @@ impl Vm {
         self.roots.host_root_free.clear();
         self.roots.live_host_roots = 0;
         self.roots.cap_table.clear();
+        self.abort_hooks = std::sync::Arc::new(crate::host::AbortHookTable::default());
+        self.start_instant = std::time::Instant::now();
+        self.system_origin_ms = None;
+        self.last_perf_now_ms = 0.0;
         self.by_val_get.fill(ByValEntry::default());
         self.by_val_put.fill(ByValEntry::default());
         self.locked_down = tmpl.locked_down;

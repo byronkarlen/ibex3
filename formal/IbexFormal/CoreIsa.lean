@@ -908,7 +908,7 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
   | newArray | newArrayWithBuffer | arrayPush | getLength
   | putOwnBySlot | newObjectWithProto | deleteById | deleteByVal
   | setClosureUpval | getUpval | newCell | loadCell | storeCell
-  | construct | callBuiltin | newClosure1 | call0 | call1 | call2 | call3 | callProp0
+  | construct | callBuiltin | newClosure1 | call0 | call1 | call2 | call3 | callProp0 | newRestArray
   | instanceOf | inOp =>
     exact nonOobError_safe _ (by simp [EvalError.isOobOrFetch])
 

@@ -210,8 +210,12 @@ pub fn freeze_intrinsic(vm: &mut Vm, ptr: HeapPtr32) {
             }
             let keys = vm.shapes.own_keys_in_order(new_shape);
             for (_, desc) in keys {
-                if (desc.attrs & PROP_ACCESSOR) != 0 { continue; }
                 let v = read_own_slot(vm, ptr, desc.slot);
+                if (desc.attrs & PROP_ACCESSOR) != 0 {
+                    let (g, s) = crate::descriptor::read_accessor_pair(vm, v);
+                    for a in [g, s] { if a.is_object() && let Some(c) = a.as_ptr() && c != vm.roots.intrinsics.global_obj { freeze_intrinsic(vm, c); } }
+                    continue;
+                }
                 if v.is_object() && let Some(child) = v.as_ptr() && child != vm.roots.intrinsics.global_obj {
                     let ch = unsafe { *(vm.heap.ptr_to_raw(child) as *const CellHeader) };
                     if matches!(ch.kind(), Some(CellKind::NativeFn | CellKind::Closure | CellKind::Object | CellKind::Array)) {

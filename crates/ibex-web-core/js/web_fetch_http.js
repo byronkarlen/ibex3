@@ -1,0 +1,494 @@
+// WHATWG Fetch Standard `Request` and `Response` (`LLP 0010` Tier 2 `web-fetch`).
+//
+// Always installed alongside real `ReadableStream`, `Headers`, `Blob`, `File`, and `FormData`
+// so `Response.body` / `Request.body` are ALWAYS real `ReadableStream`s when present, `clone()`
+// uses `tee()`, and `blob()`/`formData()`/`bytes()`/`arrayBuffer()`/`text()`/`json()` all work.
+//
+// @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core — Tier 2 Request & Response
+
+export function init(bridge, coreInternal, dataInternal, streamsInternal) {
+  const UTF8_ENC = new TextEncoder();
+  const UTF8_DEC = new TextDecoder("utf-8");
+
+  function extractBody(object) {
+    if (object === null || object === undefined) {
+      return { stream: null, bytes: null, contentType: null };
+    }
+    if (streamsInternal.isReadableStream(object)) {
+      return { stream: object, bytes: null, contentType: null };
+    }
+    if (dataInternal.blobIsBlob(object)) {
+      const bytes = dataInternal.blobGetBytes(object).slice();
+      const ct = object.type ? object.type : null;
+      return { stream: streamsInternal.createReadableStreamFromBytes(bytes), bytes, contentType: ct };
+    }
+    if (dataInternal.formDataIsFormData(object)) {
+      const entries = dataInternal.formDataGetEntries(object);
+      const res = bridge.encodeMultipart(entries);
+      const bytes = res[1];
+      return { stream: streamsInternal.createReadableStreamFromBytes(bytes), bytes, contentType: res[0] };
+    }
+    if (object instanceof URLSearchParams) {
+      const bytes = UTF8_ENC.encode(object.toString());
+      return {
+        stream: streamsInternal.createReadableStreamFromBytes(bytes),
+        bytes,
+        contentType: "application/x-www-form-urlencoded;charset=UTF-8",
+      };
+    }
+    if (object instanceof ArrayBuffer) {
+      const bytes = new Uint8Array(object).slice();
+      return { stream: streamsInternal.createReadableStreamFromBytes(bytes), bytes, contentType: null };
+    }
+    if (ArrayBuffer.isView(object)) {
+      const bytes = new Uint8Array(object.buffer, object.byteOffset, object.byteLength).slice();
+      return { stream: streamsInternal.createReadableStreamFromBytes(bytes), bytes, contentType: null };
+    }
+    const bytes = UTF8_ENC.encode(String(object));
+    return {
+      stream: streamsInternal.createReadableStreamFromBytes(bytes),
+      bytes,
+      contentType: "text/plain;charset=UTF-8",
+    };
+  }
+
+  async function consumeBodyBytes(stream, markUsed, isUsed) {
+    if (isUsed()) {
+      throw new TypeError("Body has already been consumed");
+    }
+    if (stream !== null && streamsInternal.isReadableStreamLocked(stream)) {
+      throw new TypeError("Body stream is locked");
+    }
+    markUsed();
+    if (stream === null) {
+      return new Uint8Array(0);
+    }
+    return await streamsInternal.readAllBytesFromStream(stream);
+  }
+
+  async function parseFormDataBody(bytes, contentType) {
+    const ct = contentType ? contentType.toLowerCase() : "";
+    if (ct.startsWith("multipart/form-data")) {
+      const raw = bridge.decodeMultipart(contentType, bytes);
+      return dataInternal.formDataFromEntries(raw);
+    }
+    if (ct.startsWith("application/x-www-form-urlencoded")) {
+      const raw = bridge.decodeUrlencoded(bytes);
+      return dataInternal.formDataFromEntries(raw);
+    }
+    throw new TypeError("Could not parse content as FormData (unsupported Content-Type)");
+  }
+
+  let responseMakeInternal;
+
+  class Response {
+    #status = 200;
+    #statusText = "";
+    #headers;
+    #url = "";
+    #redirected = false;
+    #type = "default";
+    #body = null;
+    #bodyUsed = false;
+
+    static {
+      responseMakeInternal = (status, statusText, url, redirected, headerPairs, bodyBytesOrNull, respType) => {
+        const r = new Response(null, { status: status === 0 ? 200 : status, statusText: statusText ?? "" });
+        r.#status = status;
+        r.#statusText = statusText ?? "";
+        r.#url = url ?? "";
+        r.#redirected = Boolean(redirected);
+        r.#type = respType ?? "default";
+        r.#headers = dataInternal.headersMakeImmutable(headerPairs ?? []);
+        if (bodyBytesOrNull !== null && bodyBytesOrNull !== undefined && !bridge.isNullBodyStatus(status)) {
+          const u8 = bodyBytesOrNull instanceof Uint8Array
+            ? bodyBytesOrNull.slice()
+            : new Uint8Array(bodyBytesOrNull).slice();
+          r.#body = streamsInternal.createReadableStreamFromBytes(u8);
+        } else {
+          r.#body = null;
+        }
+        return r;
+      };
+    }
+
+    constructor(body = null, init = undefined) {
+      let status = 200;
+      let statusText = "";
+      let initHeaders = undefined;
+      if (init !== undefined && init !== null) {
+        if (typeof init !== "object") {
+          throw new TypeError("Failed to construct 'Response': parameter 2 is not of type 'ResponseInit'.");
+        }
+        if (init.status !== undefined) {
+          status = Number(init.status);
+        }
+        if (init.statusText !== undefined) {
+          statusText = String(init.statusText);
+        }
+        if (init.headers !== undefined) {
+          initHeaders = init.headers;
+        }
+      }
+      if (!Number.isInteger(status) || status < 200 || status > 599) {
+        throw new RangeError("Failed to construct 'Response': The status provided (" + status + ") is outside the range [200, 599].");
+      }
+      bridge.validateStatusText(statusText);
+      if (body !== null && body !== undefined && bridge.isNullBodyStatus(status)) {
+        throw new TypeError("Failed to construct 'Response': Response with null body status cannot have body");
+      }
+      this.#status = status;
+      this.#statusText = statusText;
+      this.#headers = new Headers(initHeaders);
+      const extracted = extractBody(body);
+      this.#body = extracted.stream;
+      if (extracted.contentType !== null && !this.#headers.has("content-type")) {
+        this.#headers.append("content-type", extracted.contentType);
+      }
+    }
+
+    get type() { return this.#type; }
+    get url() { return this.#url; }
+    get redirected() { return this.#redirected; }
+    get status() { return this.#status; }
+    get ok() { return this.#status >= 200 && this.#status <= 299; }
+    get statusText() { return this.#statusText; }
+    get headers() { return this.#headers; }
+    get body() { return this.#body; }
+    get bodyUsed() {
+      return this.#bodyUsed || (this.#body !== null && streamsInternal.isReadableStreamDisturbed(this.#body));
+    }
+
+    clone() {
+      if (this.bodyUsed || (this.#body !== null && streamsInternal.isReadableStreamLocked(this.#body))) {
+        throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
+      }
+      let bodyClone = null;
+      if (this.#body !== null) {
+        const branches = this.#body.tee();
+        this.#body = branches[0];
+        bodyClone = branches[1];
+      }
+      const cloned = new Response(null, {
+        status: this.#status === 0 ? 200 : this.#status,
+        statusText: this.#statusText,
+      });
+      cloned.#status = this.#status;
+      cloned.#url = this.#url;
+      cloned.#redirected = this.#redirected;
+      cloned.#type = this.#type;
+      cloned.#headers = dataInternal.headersIsImmutable(this.#headers)
+        ? dataInternal.headersMakeImmutable(dataInternal.headersGetRawEntries(this.#headers))
+        : new Headers(this.#headers);
+      cloned.#body = bodyClone;
+      return cloned;
+    }
+
+    async bytes() {
+      return await consumeBodyBytes(this.#body, () => { this.#bodyUsed = true; }, () => this.bodyUsed);
+    }
+
+    async arrayBuffer() {
+      const u8 = await this.bytes();
+      return u8.slice().buffer;
+    }
+
+    async text() {
+      const u8 = await this.bytes();
+      return UTF8_DEC.decode(u8);
+    }
+
+    async json() {
+      return JSON.parse(await this.text());
+    }
+
+    async blob() {
+      const u8 = await this.bytes();
+      const ct = this.#headers.get("content-type") ?? "";
+      return new Blob([u8], { type: ct });
+    }
+
+    async formData() {
+      const u8 = await this.bytes();
+      return await parseFormDataBody(u8, this.#headers.get("content-type"));
+    }
+
+    static error() {
+      return responseMakeInternal(0, "", "", false, [], null, "error");
+    }
+
+    static redirect(url, status = 302) {
+      if (__ibex_argc() < 1) {
+        throw new TypeError("Failed to execute 'redirect' on 'Response': 1 argument required.");
+      }
+      const parsed = new URL(String(url));
+      const st = Number(status);
+      if (st !== 301 && st !== 302 && st !== 303 && st !== 307 && st !== 308) {
+        throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code " + st);
+      }
+      return responseMakeInternal(st, "", "", false, [["location", parsed.href]], null, "default");
+    }
+
+    static json(data, init = undefined) {
+      const encoded = JSON.stringify(data);
+      if (encoded === undefined) {
+        throw new TypeError("Failed to execute 'json' on 'Response': Value is not JSON serializable");
+      }
+      const r = new Response(UTF8_ENC.encode(encoded), init);
+      if (!r.#headers.has("content-type")) {
+        r.#headers.set("content-type", "application/json");
+      }
+      return r;
+    }
+
+    get [Symbol.toStringTag]() { return "Response"; }
+  }
+
+  let requestIsRequest;
+  let requestExtractSync;
+
+  class Request {
+    #method = "GET";
+    #url = "";
+    #headers;
+    #signal;
+    #redirect = "follow";
+    #mode = "cors";
+    #credentials = "same-origin";
+    #cache = "default";
+    #referrer = "about:client";
+    #referrerPolicy = "";
+    #integrity = "";
+    #keepalive = false;
+    #body = null;
+    #bodyBytes = null;
+    #bodyUsed = false;
+
+    static {
+      requestIsRequest = (v) => v !== null && v !== undefined && typeof v === "object" && (#method in v);
+      requestExtractSync = (input, init) => {
+        const req = (init === undefined && requestIsRequest(input)) ? input : new Request(input, init);
+        if (req.bodyUsed) {
+          throw new TypeError("Failed to execute 'fetch': Request body has already been used.");
+        }
+        if (req.#body !== null && req.#bodyBytes === null) {
+          throw new TypeError("Failed to execute 'fetch': Streaming Request bodies are not yet supported on sync transport.");
+        }
+        if (req.#body !== null) {
+          req.#bodyUsed = true;
+        }
+        return {
+          method: req.#method,
+          url: req.#url,
+          headers: dataInternal.headersGetRawEntries(req.#headers),
+          body: req.#bodyBytes,
+          redirect: req.#redirect,
+          signal: req.#signal,
+        };
+      };
+    }
+
+    constructor(input, init = undefined) {
+      if (__ibex_argc() < 1) {
+        throw new TypeError("Failed to construct 'Request': 1 argument required.");
+      }
+      let method = "GET";
+      let url = "";
+      let headers = new Headers();
+      let signal = null;
+      let redirect = "follow";
+      let mode = "cors";
+      let credentials = "same-origin";
+      let cache = "default";
+      let referrer = "about:client";
+      let referrerPolicy = "";
+      let integrity = "";
+      let keepalive = false;
+      let bodyStream = null;
+      let bodyBytes = null;
+
+      if (requestIsRequest(input)) {
+        if (input.bodyUsed) {
+          throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used.");
+        }
+        method = input.#method;
+        url = input.#url;
+        headers = new Headers(input.#headers);
+        signal = input.#signal;
+        redirect = input.#redirect;
+        mode = input.#mode;
+        credentials = input.#credentials;
+        cache = input.#cache;
+        referrer = input.#referrer;
+        referrerPolicy = input.#referrerPolicy;
+        integrity = input.#integrity;
+        keepalive = input.#keepalive;
+        if (input.#body !== null && (init === undefined || init === null || init.body === undefined)) {
+          if (streamsInternal.isReadableStreamLocked(input.#body)) {
+            throw new TypeError("Failed to construct 'Request': Request body is locked.");
+          }
+          bodyStream = input.#body;
+          bodyBytes = input.#bodyBytes;
+          input.#bodyUsed = true;
+        }
+      } else {
+        const parsed = new URL(String(input));
+        if (parsed.username !== "" || parsed.password !== "") {
+          throw new TypeError("Failed to construct 'Request': Request cannot be constructed from a URL that includes credentials.");
+        }
+        url = parsed.href;
+      }
+
+      if (init !== undefined && init !== null) {
+        if (typeof init !== "object") {
+          throw new TypeError("Failed to construct 'Request': parameter 2 is not of type 'RequestInit'.");
+        }
+        if (init.method !== undefined) {
+          method = bridge.parseHttpMethod(String(init.method));
+        }
+        if (init.headers !== undefined) {
+          headers = new Headers(init.headers);
+        }
+        if (init.redirect !== undefined) {
+          const r = String(init.redirect);
+          if (r !== "follow" && r !== "error" && r !== "manual") {
+            throw new TypeError("Failed to construct 'Request': invalid redirect mode '" + r + "'");
+          }
+          redirect = r;
+        }
+        if (init.mode !== undefined) mode = String(init.mode);
+        if (init.credentials !== undefined) credentials = String(init.credentials);
+        if (init.cache !== undefined) cache = String(init.cache);
+        if (init.referrer !== undefined) referrer = String(init.referrer);
+        if (init.referrerPolicy !== undefined) referrerPolicy = String(init.referrerPolicy);
+        if (init.integrity !== undefined) integrity = String(init.integrity);
+        if (init.keepalive !== undefined) keepalive = Boolean(init.keepalive);
+        if ("signal" in init) {
+          if (init.signal === null || init.signal === undefined) {
+            signal = null;
+          } else {
+            coreInternal.signalCheckBrand(init.signal);
+            signal = init.signal;
+          }
+        }
+        if (init.body !== undefined && init.body !== null) {
+          if (method === "GET" || method === "HEAD") {
+            throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
+          }
+          const extracted = extractBody(init.body);
+          bodyStream = extracted.stream;
+          bodyBytes = extracted.bytes;
+          if (extracted.contentType !== null && !headers.has("content-type")) {
+            headers.append("content-type", extracted.contentType);
+          }
+        }
+      }
+      if ((method === "GET" || method === "HEAD") && bodyStream !== null) {
+        throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
+      }
+
+      this.#method = method;
+      this.#url = url;
+      this.#headers = headers;
+      this.#signal = signal !== null ? AbortSignal.any([signal]) : coreInternal.createAbortSignal(false, undefined);
+      this.#redirect = redirect;
+      this.#mode = mode;
+      this.#credentials = credentials;
+      this.#cache = cache;
+      this.#referrer = referrer;
+      this.#referrerPolicy = referrerPolicy;
+      this.#integrity = integrity;
+      this.#keepalive = keepalive;
+      this.#body = bodyStream;
+      this.#bodyBytes = bodyBytes;
+    }
+
+    get method() { return this.#method; }
+    get url() { return this.#url; }
+    get headers() { return this.#headers; }
+    get signal() { return this.#signal; }
+    get redirect() { return this.#redirect; }
+    get mode() { return this.#mode; }
+    get credentials() { return this.#credentials; }
+    get cache() { return this.#cache; }
+    get referrer() { return this.#referrer; }
+    get referrerPolicy() { return this.#referrerPolicy; }
+    get integrity() { return this.#integrity; }
+    get keepalive() { return this.#keepalive; }
+    get body() { return this.#body; }
+    get bodyUsed() {
+      return this.#bodyUsed || (this.#body !== null && streamsInternal.isReadableStreamDisturbed(this.#body));
+    }
+
+    clone() {
+      if (this.bodyUsed || (this.#body !== null && streamsInternal.isReadableStreamLocked(this.#body))) {
+        throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
+      }
+      let bodyClone = null;
+      if (this.#body !== null) {
+        const branches = this.#body.tee();
+        this.#body = branches[0];
+        bodyClone = branches[1];
+      }
+      const cloned = new Request(this.#url, {
+        method: this.#method,
+        headers: this.#headers,
+        redirect: this.#redirect,
+        mode: this.#mode,
+        credentials: this.#credentials,
+        cache: this.#cache,
+        referrer: this.#referrer,
+        referrerPolicy: this.#referrerPolicy,
+        integrity: this.#integrity,
+        keepalive: this.#keepalive,
+        signal: this.#signal,
+      });
+      cloned.#body = bodyClone;
+      cloned.#bodyBytes = this.#bodyBytes ? this.#bodyBytes.slice() : null;
+      return cloned;
+    }
+
+    async bytes() {
+      return await consumeBodyBytes(this.#body, () => { this.#bodyUsed = true; }, () => this.bodyUsed);
+    }
+
+    async arrayBuffer() {
+      const u8 = await this.bytes();
+      return u8.slice().buffer;
+    }
+
+    async text() {
+      const u8 = await this.bytes();
+      return UTF8_DEC.decode(u8);
+    }
+
+    async json() {
+      return JSON.parse(await this.text());
+    }
+
+    async blob() {
+      const u8 = await this.bytes();
+      const ct = this.#headers.get("content-type") ?? "";
+      return new Blob([u8], { type: ct });
+    }
+
+    async formData() {
+      const u8 = await this.bytes();
+      return await parseFormDataBody(u8, this.#headers.get("content-type"));
+    }
+
+    get [Symbol.toStringTag]() { return "Request"; }
+  }
+
+  globalThis.Response = Response;
+  globalThis.Request = Request;
+
+  return {
+    responseMakeInternal,
+    requestExtractSync,
+    headersMakeImmutable: dataInternal.headersMakeImmutable,
+    headersGetRawEntries: dataInternal.headersGetRawEntries,
+    blobIsBlob: dataInternal.blobIsBlob,
+    blobGetBytes: dataInternal.blobGetBytes,
+  };
+}

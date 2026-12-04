@@ -61,6 +61,7 @@
                 if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) { \
                     uint32_t _fn_id = (uint32_t)(_cl_hdr >> 32); \
                     FuncExecMeta *_fm = &vm->funcs[_fn_id]; \
+                    if (__builtin_expect((_fm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) { \
                     const uint8_t *_code = _fm->code; \
                     if (__builtin_expect(_code == NULL, 0)) { \
                         if (allow_retry_) { slow_fn_id = _fn_id; goto L_verify_and_retry; } \
@@ -91,6 +92,7 @@
                         fp = _nxt; regs = new_regs; ics = _fm->ics; \
                         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(_code); } \
                         NEXT_AT(_code); \
+                    } \
                     } \
                 } \
             } \

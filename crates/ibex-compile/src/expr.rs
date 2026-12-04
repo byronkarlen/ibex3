@@ -258,6 +258,14 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::CallExpression(e) => {
                 if let Some(&(dep_mod, dep_kind)) = self.analysis.cjs_requires.get(&e.span.start) {
                     self.emit_cjs_require(dst, dep_mod, dep_kind)?;
+                } else if e.arguments.is_empty()
+                    && !e.optional
+                    && let Expression::Identifier(id) = &e.callee
+                    && id.name == "__ibex_argc"
+                    && self.analysis.symbol(id).is_none()
+                {
+                    self.needs_argc = true;
+                    self.call_builtin(dst, crate::class::BUILTIN_CALL_ARGC, &[])?;
                 } else {
                     self.call(&e.callee, &e.arguments, dst, false, e.optional)?;
                 }

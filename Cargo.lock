@@ -266,7 +266,12 @@ dependencies = [
  "ibex-heap",
  "ibex-value",
  "ibex-vm",
+ "ibex-web-data",
 ]
+
+[[package]]
+name = "ibex-web-data"
+version = "0.1.0"
 
 [[package]]
 name = "icu_calendar"

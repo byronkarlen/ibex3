@@ -102,6 +102,7 @@ inductive Opcode where
   | call2
   | call3
   | callProp0
+  | newRestArray
   -- Exceptions & misc operators (0x60..0x62)
   | throw
   | instanceOf
@@ -195,6 +196,7 @@ def Opcode.fromUInt8 (b : UInt8) : Option Opcode :=
   | 0x5C => some .call2
   | 0x5D => some .call3
   | 0x5E => some .callProp0
+  | 0x5F => some .newRestArray
   | 0x60 => some .throw
   | 0x61 => some .instanceOf
   | 0x62 => some .inOp
@@ -207,7 +209,7 @@ def Opcode.byteLen : Opcode → Nat
   | .loadGlobal | .loadThis | .throw => 2
   | .mov | .loadI8 | .neg | .bitNot | .not | .typeOf | .jmp | .newObject
   | .arrayPush | .getLength | .getUpval | .newCell | .loadCell | .storeCell
-  | .call0 => 3
+  | .call0 | .newRestArray => 3
   | .loadConstF64 | .add | .addN | .sub | .subN | .mul | .mulN | .div | .divN
   | .mod | .bitAnd | .bitOr | .bitXor | .shl | .shr | .ushr | .addI8N
   | .bitAndI8N | .eq | .neq | .strictEq | .strictNeq | .lt | .le | .gt | .ge
@@ -251,7 +253,7 @@ def Opcode.regPattern : Opcode → RegPattern
   | .loadGlobal | .loadThis | .throw | .loadI8 | .newObject | .loadI32
   | .loadConstF64 | .loadStr | .jtrue | .jfalse | .newObjectWithBuffer
   | .newArray | .newArrayWithBuffer | .getGlobalById | .putGlobalById
-  | .newClosure | .getUpval => .r1
+  | .newClosure | .getUpval | .newRestArray => .r1
   | .mov | .neg | .bitNot | .not | .typeOf | .arrayPush | .getLength
   | .newCell | .loadCell | .storeCell | .addI8N | .bitAndI8N
   | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN

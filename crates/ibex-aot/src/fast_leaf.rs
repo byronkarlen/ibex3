@@ -108,6 +108,7 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
 pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
     if fa.has_loops
         || !fa.handlers.is_empty()
+        || (fa.meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NEEDS_ARGC)) != 0
         || fa.meta.code_len > MAX_FAST_LEAF_CODE_LEN
         || fa.insts.len() > MAX_FAST_LEAF_INSTS
         || fa.meta.num_regs > MAX_FAST_LEAF_REGS

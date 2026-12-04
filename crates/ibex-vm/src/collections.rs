@@ -303,10 +303,18 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
     let h_key = scope.root(key);
     let h_val = scope.root(val);
 
+    // Pack `val` BEFORE probing so GC / WeakMap compaction cannot shift `found_idx` afterward.
+    let v_pre = scope.get(h_val);
+    let pre_val_sv = scope.vm().pack_small_value(v_pre)?;
+    let _pre_val_box = pre_val_sv
+        .is_boxed_double()
+        .then(|| scope.root(Value::from_cell(pre_val_sv.as_ptr().unwrap())));
+
     let col_live = scope.get_ptr(h_col);
+    let key_live = scope.get(h_key);
     let entries = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
     if !entries.is_null() {
-        let found_idx: Option<usize> = match crate::collection_hash::hash_probe(scope.vm_ref(), col_live, key) {
+        let found_idx: Option<usize> = match crate::collection_hash::hash_probe(scope.vm_ref(), col_live, key_live) {
             Some(Ok(idx)) => Some(idx),
             Some(Err(_)) => None,
             None => {
@@ -318,7 +326,7 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
                         *((scope.vm_ref().heap.ptr_to_raw(entries).add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(i))
                     };
                     if sv_k != SmallValue::EMPTY
-                        && same_value_zero(scope.vm_ref(), scope.vm_ref().unpack_small_value(sv_k), key)
+                        && same_value_zero(scope.vm_ref(), scope.vm_ref().unpack_small_value(sv_k), key_live)
                     {
                         hit = Some(i);
                         break;
@@ -329,8 +337,11 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
             }
         };
         if let Some(hit) = found_idx {
-            let v = scope.get(h_val);
-            let val_sv = scope.vm().pack_small_value(v)?;
+            let val_sv = if let Some(hb) = _pre_val_box {
+                SmallValue::from_boxed_double(scope.get_ptr(hb))
+            } else {
+                pre_val_sv
+            };
             let col_now = scope.get_ptr(h_col);
             let vm = scope.vm();
             let ent_now = unsafe { (*(vm.heap.ptr_to_raw(col_now) as *const CollectionCell)).entries };

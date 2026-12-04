@@ -30,78 +30,37 @@ use ibex_value::{
 use std::collections::{HashMap, HashSet};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IBS0";
-pub const SNAPSHOT_VERSION: u32 = 6;
+pub const SNAPSHOT_VERSION: u32 = 7;
 const HEADER_LEN: usize = 16; // 4-byte magic + 4-byte version + 8-byte checksum
 
 struct Writer(Vec<u8>);
 impl Writer {
-    fn new() -> Self {
-        Self(Vec::with_capacity(64 * 1024))
-    }
-    fn u8(&mut self, v: u8) {
-        self.0.push(v);
-    }
-    fn u16(&mut self, v: u16) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-    fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-    fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-    fn bytes(&mut self, b: &[u8]) {
-        self.u32(b.len() as u32);
-        self.0.extend_from_slice(b);
-    }
-    fn str(&mut self, s: &str) {
-        self.bytes(s.as_bytes());
-    }
+    fn new() -> Self { Self(Vec::with_capacity(64 * 1024)) }
+    fn u8(&mut self, v: u8) { self.0.push(v); }
+    fn u16(&mut self, v: u16) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    fn u32(&mut self, v: u32) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    fn u64(&mut self, v: u64) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    fn bytes(&mut self, b: &[u8]) { self.u32(b.len() as u32); self.0.extend_from_slice(b); }
+    fn str(&mut self, s: &str) { self.bytes(s.as_bytes()); }
 }
 
-struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
+struct Reader<'a> { data: &'a [u8], pos: usize }
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
+    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
     fn u8(&mut self) -> Result<u8, VmError> {
-        if self.pos >= self.data.len() {
-            return Err(VmError::Verify("truncated IBS0 snapshot".into()));
-        }
-        let v = self.data[self.pos];
-        self.pos += 1;
-        Ok(v)
+        if self.pos >= self.data.len() { return Err(verr("truncated IBS0 snapshot")); }
+        let v = self.data[self.pos]; self.pos += 1; Ok(v)
     }
     fn bool_u8(&mut self) -> Result<bool, VmError> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            b => Err(VmError::Verify(format!("invalid IBS0 bool byte {b}"))),
-        }
+        match self.u8()? { 0 => Ok(false), 1 => Ok(true), b => Err(VmError::Verify(format!("invalid IBS0 bool byte {b}"))) }
     }
-    fn u16(&mut self) -> Result<u16, VmError> {
-        let s = self.take(2)?;
-        Ok(u16::from_le_bytes(s.try_into().unwrap()))
-    }
-    fn u32(&mut self) -> Result<u32, VmError> {
-        let s = self.take(4)?;
-        Ok(u32::from_le_bytes(s.try_into().unwrap()))
-    }
-    fn u64(&mut self) -> Result<u64, VmError> {
-        let s = self.take(8)?;
-        Ok(u64::from_le_bytes(s.try_into().unwrap()))
-    }
+    fn u16(&mut self) -> Result<u16, VmError> { Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap())) }
+    fn u32(&mut self) -> Result<u32, VmError> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
+    fn u64(&mut self) -> Result<u64, VmError> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
     fn take(&mut self, n: usize) -> Result<&'a [u8], VmError> {
         let end = self.pos.checked_add(n).ok_or_else(|| verr("truncated IBS0 snapshot"))?;
-        if end > self.data.len() {
-            return Err(verr("truncated IBS0 snapshot"));
-        }
-        let s = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(s)
+        if end > self.data.len() { return Err(verr("truncated IBS0 snapshot")); }
+        let s = &self.data[self.pos..end]; self.pos = end; Ok(s)
     }
     fn ptr(&mut self) -> Result<HeapPtr32, VmError> {
         let off = self.u32()?;
@@ -306,10 +265,9 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
             "cannot save IBS0 snapshot with pending microtasks; drain first".into(),
         ));
     }
-    if vm.roots.live_host_roots > 0 {
+    if vm.roots.live_host_roots > 0 || !vm.abort_hooks.is_empty() {
         return Err(VmError::Verify(
-            "cannot save IBS0 snapshot with live HostRoot handles; unpin or cancel turns first"
-                .into(),
+            "cannot save IBS0 snapshot with live HostRoot or AbortSignal hook handles".into(),
         ));
     }
     if vm.roots.active_frames > 0
@@ -514,6 +472,13 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
         }
     }
 
+    // 9. Web Core internal realm slots + portable named ExternalNative table (v7)
+    let ext_natives = crate::host::collect_snapshot_ext_natives(vm)?;
+    for &ws in &vm.roots.web_slots { w.u64(ws.raw()); }
+    w.u32(vm.roots.abort_signal_atom);
+    w.u32(ext_natives.len() as u32);
+    for (old_id, name) in &ext_natives { w.u16(*old_id); w.str(name); }
+
     let checksum = fnv1a64(&w.0[HEADER_LEN..]);
     w.0[8..16].copy_from_slice(&checksum.to_le_bytes());
     Ok(w.0)
@@ -679,6 +644,8 @@ fn validate_snapshot_image(
     promise_settled: &[bool],
     combinator_remaining: &[u32],
     bound_callbacks: &[BoundCallback],
+    web_slots: &[Value; 4],
+    abort_signal_atom: u32,
 ) -> Result<(), VmError> {
     if tpl.len() < 8 || tpl.len() > TEMPLATE_END as usize || (tpl.len() & 7) != 0 {
         return Err(VmError::Verify("invalid IBS0 template region size".into()));
@@ -1143,6 +1110,10 @@ fn validate_snapshot_image(
             BoundCallback::IteratorNext { target, .. } => validate_value(&cells, *target)?,
         }
     }
+    for &ws in web_slots { validate_value(&cells, ws)?; }
+    if abort_signal_atom != 0 && !atoms.is_private_atom(abort_signal_atom) {
+        return Err(verr("invalid IBS0 abort_signal_atom"));
+    }
     Ok(())
 }
 
@@ -1380,6 +1351,13 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         bound_callbacks.push(cb);
     }
 
+    let mut web_slots = [Value::UNDEFINED; 4];
+    for ws in &mut web_slots { *ws = Value(r.u64()?); }
+    let abort_signal_atom = r.u32()?;
+    let ext_n = r.u32()? as usize;
+    let mut ext_natives = Vec::with_capacity(ext_n.min(64));
+    for _ in 0..ext_n { ext_natives.push((r.u16()?, r.str()?)); }
+
     if r.pos != r.data.len() {
         return Err(VmError::Verify("trailing bytes in IBS0 snapshot".into()));
     }
@@ -1399,6 +1377,8 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         &promise_settled,
         &combinator_remaining,
         &bound_callbacks,
+        &web_slots,
+        abort_signal_atom,
     )?;
 
     // Construct fresh VM shell and check geometry BEFORE installing heap bytes.
@@ -1426,6 +1406,9 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
     vm.roots.promise_settled = promise_settled;
     vm.roots.combinator_remaining = combinator_remaining;
     vm.roots.bound_callbacks = bound_callbacks;
+    vm.roots.web_slots = web_slots;
+    vm.roots.abort_signal_atom = abort_signal_atom;
+    crate::host::rebind_snapshot_ext_natives(&mut vm, &ext_natives)?;
 
     // Recompile only the verified live RegExpCells into the fresh VM's RegExpCache.
     for ptr in regexp_ptrs {

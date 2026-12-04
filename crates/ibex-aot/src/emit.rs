@@ -951,6 +951,7 @@ fn emit_call(
         let _ = writeln!(out, "              if (__builtin_expect(!_called, 0)) {{");
     }
     let _ = writeln!(out, "              FuncExecMeta *_cfm = &vm->funcs[_cfid];");
+    let _ = writeln!(out, "              if (__builtin_expect((_cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {{");
     let _ = writeln!(out, "              if (__builtin_expect(_cfm->code == NULL, 0)) {{");
     let _ = writeln!(out, "                  vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
     let _ = writeln!(out, "                  const uint8_t *_vc = ibex_slow_verify_fn(vm, _cfid);");
@@ -1006,6 +1007,7 @@ fn emit_call(
     ctx.reload(out, live_after);
     out.push('\n');
     let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
+    let _ = writeln!(out, "              }}");
     if !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES && argc <= 3 {
         let _ = writeln!(out, "              }}");
     }
@@ -1067,6 +1069,7 @@ fn emit_direct_call(
         let _ = writeln!(out, "              if (__builtin_expect(!_called, 0)) {{");
     }
     let _ = writeln!(out, "              FuncExecMeta *_cfm = &vm->funcs[_cfid];");
+    let _ = writeln!(out, "              if (__builtin_expect((_cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {{");
     let _ = writeln!(out, "              if (__builtin_expect(_cfm->code == NULL, 0)) {{");
     let _ = writeln!(out, "                  vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
     let _ = writeln!(out, "                  const uint8_t *_vc = ibex_slow_verify_fn(vm, _cfid);");
@@ -1114,6 +1117,7 @@ fn emit_direct_call(
     ctx.reload(out, live_after);
     out.push('\n');
     let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
+    let _ = writeln!(out, "              }}");
     if !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES {
         let _ = writeln!(out, "              }}");
     }

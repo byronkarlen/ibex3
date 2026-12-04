@@ -62,11 +62,19 @@ impl<'a> Lower<'_, '_, 'a> {
         self.emit(Opcode::PutByVal, &[state, one, undef]);
         self.ir.jump(done);
 
-        // Fallback when invoked from native/host code without caller side-channel.
+        // Fallback when invoked from native/host/cross-module code without caller side-channel.
+        // Use true VM `CallFrame::argc` (`BUILTIN_CALL_ARGC`) so cross-module `arguments.length`
+        // accurately reflects actual arguments passed (LLP 0010).
         self.ir.bind(fallback);
+        self.needs_argc = true;
         let param_count = unit.params().map_or(0, |p| p.items.len());
+        let argc_reg = self.alloc()?;
+        self.call_builtin(argc_reg, crate::class::BUILTIN_CALL_ARGC, &[])?;
         self.emit_u16(Opcode::NewArray, args_reg, param_count as u16);
+        let idx_reg = self.alloc()?;
         for index in 0..param_count {
+            self.number(idx_reg, (index + 1) as f64)?;
+            self.ir.branch(Opcode::JLess, &[argc_reg, idx_reg], done);
             self.emit(Opcode::ArrayPush, &[args_reg, index as u8]);
         }
 

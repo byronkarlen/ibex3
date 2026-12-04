@@ -220,7 +220,7 @@ fn abort_controller_signal_any_and_rust_host_hooks() {
     let _ha = register_abort_hook(&vm, any_sig, Box::new(move || { ha_cnt.fetch_add(1, Ordering::SeqCst); })).unwrap();
     let h2_cnt = hits_sig2.clone();
     let h2 = register_abort_hook(&vm, sig2, Box::new(move || { h2_cnt.fetch_add(1, Ordering::SeqCst); })).unwrap();
-    assert!(unregister_abort_hook(h2));
+    assert!(unregister_abort_hook(h2.clone()));
     assert!(!unregister_abort_hook(h2));
 
     // Registering on an already-aborted signal fires immediately!

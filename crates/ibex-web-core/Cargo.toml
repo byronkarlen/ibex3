@@ -3,12 +3,22 @@ name = "ibex-web-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Opt-in zero-policy pure-Rust Web Core primitives (DOMException, TextEncoder/TextDecoder, atob/btoa, URL/URLSearchParams, AbortController/AbortSignal) for ibex-vm"
+description = "Opt-in spec-closed Web platform tiers (core, web-fetch, websocket) for ibex-vm"
+
+[features]
+default = ["core"]
+core = []
+web-fetch = ["core", "dep:ibex-web-data"]
+websocket = ["core", "dep:ibex-web-data"]
 
 [dependencies]
 ibex-heap = { path = "../ibex-heap" }
 ibex-value = { path = "../ibex-value" }
 ibex-vm = { path = "../ibex-vm" }
+ibex-web-data = { path = "../ibex-web-data", optional = true }
+
+[build-dependencies]
+ibex-compile = { path = "../ibex-compile" }
 
 [dev-dependencies]
 ibex-compile = { path = "../ibex-compile" }

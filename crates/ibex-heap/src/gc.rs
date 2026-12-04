@@ -1031,36 +1031,39 @@ impl Heap {
         Ok(cleared_weak_refs)
     }
 
+    /// Clear and compact dead weak collection entries after minor/major ephemeron fixpoints.
+    ///
+    /// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — post-fixpoint WeakMap/WeakSet in-place compaction
     fn clear_dead_weak_entries<F: Fn(HeapPtr32) -> bool>(&self, weak_cells: &[u32], is_dead: F) {
         let base = self.cage.base_ptr();
         for &w_off in weak_cells {
             let wp = unsafe { base.add(w_off as usize) };
             let is_map = unsafe { (*(wp as *const CellHeader)).kind() } == Some(CellKind::WeakMap);
             let entries_ptr = unsafe { (*(wp as *const CollectionCell)).entries };
-            if entries_ptr.is_null() {
-                continue;
-            }
+            if entries_ptr.is_null() { continue; }
             let ep = unsafe { base.add(entries_ptr.raw() as usize) };
             let elen = unsafe { (*(ep as *const SmallValueArrayCell)).len as usize };
             let step = if is_map { 2 } else { 1 };
             let slots = unsafe {
-                core::slice::from_raw_parts_mut(
-                    ep.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
-                    elen,
-                )
+                core::slice::from_raw_parts_mut(ep.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue, elen)
             };
-            let mut i = 0;
+            let (mut write, mut i) = (0usize, 0usize);
             while i + step <= elen {
-                if let Some(kp) = slots[i].as_ptr()
-                    && !kp.is_null()
-                    && is_dead(kp)
-                {
-                    slots[i] = SmallValue::EMPTY;
-                    if is_map {
-                        slots[i + 1] = SmallValue::EMPTY;
+                let keep = slots[i] != SmallValue::EMPTY
+                    && slots[i].as_ptr().is_none_or(|kp| !kp.is_null() && !is_dead(kp));
+                if keep {
+                    if write != i {
+                        slots[write] = slots[i];
+                        if is_map { slots[write + 1] = slots[i + 1]; }
                     }
+                    write += step;
                 }
                 i += step;
+            }
+            slots[write..elen].fill(SmallValue::EMPTY);
+            unsafe {
+                (*(ep as *mut SmallValueArrayCell)).len = write as u32;
+                (*(wp as *mut CollectionCell)).header.extra = (write / step) as u32;
             }
         }
     }

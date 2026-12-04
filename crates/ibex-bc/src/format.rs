@@ -44,6 +44,12 @@ pub struct IbcHeader {
 
 pub const HEADER_SIZE: usize = 68;
 
+/// Function metadata flags stored in `FunctionMeta::flags`.
+///
+/// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — class constructor & argc flags
+pub const FUNC_FLAG_CLASS_CTOR: u16 = 1 << 0;
+pub const FUNC_FLAG_NEEDS_ARGC: u16 = 1 << 1;
+
 /// Metadata for one compiled function inside `.ibc` (28 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

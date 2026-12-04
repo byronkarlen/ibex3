@@ -51,18 +51,18 @@ pub mod string_ops;
 pub mod typed_array;
 pub mod vm;
 pub mod weakref;
-pub mod web_apis;
 
 #[cfg(test)]
 mod object_tests;
 
 pub use builtins::{
     ExternalNativeFn, alloc_external_native_fn, make_host_cap_fn, register_external_native,
+    register_named_external_native,
 };
 pub use cap_table::{CapCallback, CapSlot, CapTable, RevocationEpoch};
 pub use host::{
-    ConsoleLevel, HostClock, HostConsole, HostEnv, HostPromise, HostRng, HostRngSource, HostRoot,
-    HostRootSlot,
+    AbortHookCallback, AbortHookTable, ConsoleLevel, HostClock, HostConsole, HostEnv, HostPromise,
+    HostRng, HostRngSource, HostRoot, HostRootSlot,
 };
 pub use ibex_heap::HeapStats;
 pub use realm_template::RealmTemplate;

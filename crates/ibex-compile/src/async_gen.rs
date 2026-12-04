@@ -245,16 +245,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let exception = self.alloc()?;
         let kind = self.alloc()?;
         let saved_val = self.alloc()?;
-        let kind_slot = Some(self.alloc_spill_slot());
-        let value_slot = Some(self.alloc_spill_slot());
+        let kind_slot = self.alloc_spill_slot();
+        let value_slot = self.alloc_spill_slot();
 
         let depth_before = self.finalizers.len();
         self.finalizers.push(Finally {
             entry: final_entry,
             kind,
             value: saved_val,
-            kind_slot,
-            value_slot,
+            kind_slot: Some(kind_slot),
+            value_slot: Some(value_slot),
             actions: Vec::new(),
         });
         let depth_after = self.finalizers.len();
@@ -326,17 +326,17 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         // Exceptional completion
         self.ir.bind(exceptional);
         self.ir.handler(try_start, try_end, exceptional, exception);
-        self.store_spill(value_slot.unwrap(), exception)?;
+        self.store_spill(value_slot, exception)?;
         let tmp = self.alloc()?;
         self.number(tmp, -1.0)?;
-        self.store_spill(kind_slot.unwrap(), tmp)?;
+        self.store_spill(kind_slot, tmp)?;
         self.ir.jump(final_entry);
 
         // Normal exhaustion
         self.ir.bind(normal);
         let tmp2 = self.alloc()?;
         self.number(tmp2, 0.0)?;
-        self.store_spill(kind_slot.unwrap(), tmp2)?;
+        self.store_spill(kind_slot, tmp2)?;
         self.ir.jump(final_entry);
 
         // AsyncIteratorClose pad
@@ -348,7 +348,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.load_spill(close_iter, iter_s)?;
         self.load_spill(close_done, done_s)?;
         let kind_val = self.alloc()?;
-        self.load_spill(kind_val, kind_slot.unwrap())?;
+        self.load_spill(kind_val, kind_slot)?;
 
         let tag = self.alloc()?;
         let on_throw = self.ir.label();
@@ -370,13 +370,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.ir.bind(on_throw);
         self.async_iterator_close(close_iter, close_done, true, statement.span.start)?;
         let rethrow = self.alloc()?;
-        self.load_spill(rethrow, value_slot.unwrap())?;
+        self.load_spill(rethrow, value_slot)?;
         self.emit(Opcode::Throw, &[rethrow]);
 
         for (action, label) in context.actions.into_iter().zip(action_labels) {
             self.ir.bind(label);
             let sv = self.alloc()?;
-            self.load_spill(sv, value_slot.unwrap())?;
+            self.load_spill(sv, value_slot)?;
             self.abrupt(action, Some(sv))?;
         }
 
