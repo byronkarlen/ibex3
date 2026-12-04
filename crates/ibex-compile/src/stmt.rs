@@ -13,6 +13,19 @@ use crate::{
 impl<'a> Lower<'_, '_, 'a> {
     pub fn emit_script_var_hoists(&mut self) -> Result<()> {
         let root_scope = self.analysis.scoping.root_scope_id();
+        // ES2024 GlobalDeclarationInstantiation step 5: reject root lexical declarations colliding
+        // with restricted (non-configurable) global properties (`undefined`, `NaN`, `Infinity`).
+        for (name, &sym) in self.analysis.scoping.get_bindings(root_scope) {
+            let flags = self.analysis.scoping.symbol_flags(sym);
+            let is_lex = !flags.is_function_scoped_declaration() && !flags.is_function();
+            if is_lex && matches!(name.as_str(), "undefined" | "NaN" | "Infinity") {
+                self.throw_error(
+                    "SyntaxError",
+                    &format!("Identifier '{name}' has already been declared"),
+                )?;
+                return Ok(());
+            }
+        }
         let mut names: Vec<String> = self
             .analysis
             .scoping

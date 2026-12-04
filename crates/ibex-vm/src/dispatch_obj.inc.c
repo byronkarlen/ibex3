@@ -356,6 +356,8 @@
                         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                     }
                 } else if (kind == CELL_ARRAY && (meta & FLAG_FROZEN) == 0u) {
+                    uint32_t props_off; memcpy(&props_off, obj + 16, 4);
+                    if (props_off != 0u) { goto L_put_by_val_slow; }
                     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
                     uint16_t ek = (uint16_t)(meta >> 16);
                     if (ek == 0u && vv < FIRST_TAG_BITS) {

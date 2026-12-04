@@ -618,6 +618,11 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64,
     let vm = unsafe { vm_from_state(state) };
     let obj = Value(obj_raw);
     let key = Value(key_raw);
+    if obj.is_null() || obj.is_undefined() {
+        let err = vm.make_type_error("Cannot read properties of null or undefined");
+        set_throw(vm, err);
+        return Value::UNDEFINED.raw();
+    }
     if obj.is_string()
         && let Some(idx) = value_to_array_index(vm, key)
     {
@@ -656,7 +661,9 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64,
                 return res.raw();
             }
             Some(CellKind::Array) => {
-                if let Some(idx) = value_to_array_index(vm, key)
+                let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+                if props.is_null()
+                    && let Some(idx) = value_to_array_index(vm, key)
                     && array_has(vm, ptr, idx)
                 {
                     return array_get(vm, ptr, idx).raw();
@@ -693,6 +700,11 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
     let obj = Value(obj_raw);
     let key = Value(key_raw);
     let val = Value(val_raw);
+    if obj.is_null() || obj.is_undefined() {
+        let err = vm.make_type_error("Cannot set properties of null or undefined");
+        set_throw(vm, err);
+        return 1;
+    }
     if obj.is_object() {
         let ptr = obj.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
@@ -739,7 +751,15 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                     set_throw(vm, err);
                     return 1;
                 }
-                if let Some(idx) = value_to_array_index(vm, key) {
+                let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+                let has_own_prop = if !props.is_null() {
+                    let atom = crate::collections::prop_key_to_atom(vm, key);
+                    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+                    vm.shapes.lookup(ps, atom).is_some()
+                } else {
+                    false
+                };
+                if !has_own_prop && let Some(idx) = value_to_array_index(vm, key) {
                     if array_set(vm, ptr, idx, val).is_err() {
                         vm.state.status = DISPATCH_OOM;
                         return 1;
@@ -805,6 +825,11 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
     let vm = unsafe { vm_from_state(state) };
     let obj = Value(obj_raw);
     let key = Value(key_raw);
+    if obj.is_null() || obj.is_undefined() {
+        let err = vm.make_type_error("Cannot convert undefined or null to object");
+        set_throw(vm, err);
+        return 0;
+    }
     if obj.is_object() {
         let ptr = obj.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
@@ -1103,6 +1128,17 @@ pub unsafe extern "C" fn ibex_slow_construct(
             &heap_args
         };
         let res = scope.vm().dispatch_native(bid, aux, name_str, Value::UNDEFINED, live_args, bound_cap);
+        let res = match res {
+            Ok(v)
+                if matches!(
+                    bid,
+                    BuiltinId::NumberCtor | BuiltinId::BooleanCtor | BuiltinId::StringCtor
+                ) && !v.is_object() =>
+            {
+                crate::es2024_ops::box_primitive(scope.vm(), v)
+            }
+            other => other,
+        };
         return match res {
             Ok(v) => v.raw(),
             Err(exc) => {

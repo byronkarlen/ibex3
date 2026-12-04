@@ -532,7 +532,31 @@ pub fn builtin_typed_array_subarray(
     let new_len = (end - begin).max(0) as usize;
     let elem_size = typed_array_elem_size(kind);
     let new_byte_offset = src_byte_offset + (begin as usize) * elem_size;
-    let view = alloc_typed_array_view(vm, kind, src_buf, new_byte_offset, new_len)
+    // ES2024 23.2.3.28: consult SpeciesConstructor(O, defaultConstructor)
+    let saved = vm.push_root(this_val);
+    let r_buf = vm.push_root(Value::from_object(src_buf));
+    let a_ctor = vm.roots.atoms.intern("constructor");
+    let ctor = crate::object::get_prop_result(vm, vm.root_at(saved), a_ctor, None)
+        .inspect_err(|_| vm.pop_roots(saved))?;
+    if !ctor.is_undefined() {
+        if !ctor.is_object() {
+            vm.pop_roots(saved);
+            return Err(vm.make_type_error("constructor property is not an object"));
+        }
+        let r_ctor = vm.push_root(ctor);
+        let a_sp = vm.roots.atoms.intern(&crate::collections::symbol_to_prop_key(
+            crate::collections::SYM_SPECIES,
+        ));
+        let sp = crate::object::get_prop_result(vm, vm.root_at(r_ctor), a_sp, None)
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        if !sp.is_undefined() && !sp.is_null() && !crate::proxy::is_callable(vm, sp) {
+            vm.pop_roots(saved);
+            return Err(vm.make_type_error("Species is not a constructor"));
+        }
+    }
+    let buf_live = vm.root_at(r_buf).as_ptr().unwrap();
+    vm.pop_roots(saved);
+    let view = alloc_typed_array_view(vm, kind, buf_live, new_byte_offset, new_len)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::from_object(view))
 }
@@ -612,18 +636,24 @@ pub fn builtin_typed_array_set(
     };
     let source = args.first().copied().unwrap_or(Value::UNDEFINED);
     let offset_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let saved_set = vm.push_root(this_val);
+    let r_src = vm.push_root(source);
     let offset = if offset_arg.is_undefined() {
         0usize
     } else {
-        let n = value_to_number(vm, offset_arg);
-        if n.is_nan() || n == 0.0 {
+        let n = crate::coerce::to_number(vm, offset_arg).inspect_err(|_| vm.pop_roots(saved_set))?;
+        if n.is_nan() || n == 0.0 || n.trunc() == 0.0 {
             0usize
         } else if !n.is_finite() || n < 0.0 || n.trunc() > (usize::MAX as f64) {
+            vm.pop_roots(saved_set);
             return Err(vm.make_range_error("offset is out of bounds"));
         } else {
             n.trunc() as usize
         }
     };
+    let dst = vm.root_at(saved_set).as_ptr().unwrap();
+    let source = vm.root_at(r_src);
+    vm.pop_roots(saved_set);
     if source.is_null() || source.is_undefined() {
         return Err(vm.make_type_error("Cannot convert undefined or null to object"));
     }

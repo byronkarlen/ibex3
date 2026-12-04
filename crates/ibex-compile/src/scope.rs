@@ -430,11 +430,20 @@ impl<'a> Analysis<'a> {
                                 }
                             }
                             AstKind::ObjectProperty(m) => {
-                                if let Some(k) = crate::aggregate::static_key(&m.key) {
+                                if f.id.is_none()
+                                    && let Some(k) = crate::aggregate::static_key(&m.key)
+                                {
                                     fn_names.insert(id, k);
                                 }
                             }
-                            _ => {}
+                            _ => {
+                                if f.id.is_none()
+                                    && let Some(name) =
+                                        crate::class_scope::inferred_binding_name(&nodes, node.id())
+                                {
+                                    fn_names.insert(id, name);
+                                }
+                            }
                         }
                     }
                 }
@@ -443,8 +452,14 @@ impl<'a> Analysis<'a> {
                         return Err(CompileError::new("more than 65536 functions"));
                     }
                     if let Some(scope) = f.scope_id.get() {
-                        function_ids.insert(scope, functions.len() as u16);
+                        let id = functions.len() as u16;
+                        function_ids.insert(scope, id);
                         functions.push(Unit::Arrow(f));
+                        if let Some(name) =
+                            crate::class_scope::inferred_binding_name(&nodes, node.id())
+                        {
+                            fn_names.insert(id, name);
+                        }
                     }
                 }
                 _ => continue,
@@ -541,7 +556,11 @@ impl<'a> Analysis<'a> {
                 continue;
             }
             let scope = result.scoping.symbol_scope_id(symbol);
-            if is_module || result.is_async_module || scope != root {
+            let flags = result.scoping.symbol_flags(symbol);
+            let is_root_lexical = scope == root
+                && !flags.is_function_scoped_declaration()
+                && !flags.is_function();
+            if is_module || result.is_async_module || scope != root || is_root_lexical {
                 result.owners.insert(symbol, result.owner(scope));
             }
         }

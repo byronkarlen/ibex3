@@ -174,8 +174,12 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             let prototype = self.alloc()?;
             self.emit(Opcode::NewObject, &[prototype, 4]);
-            self.put_id(dst, "prototype", prototype)?;
-            self.put_id(prototype, "constructor", dst)?;
+            let pk = self.alloc()?;
+            self.string(pk, "prototype");
+            self.define_class_prop(dst, pk, "value", prototype, false, Some(false))?;
+            let ck = self.alloc()?;
+            self.string(ck, "constructor");
+            self.define_class_prop(prototype, ck, "value", dst, false, Some(true))?;
             let mark = self.mark();
             for element in &class.body.body {
                 match element {
@@ -184,12 +188,19 @@ impl<'a> Lower<'_, '_, 'a> {
                             || method.value.body.is_none() => {}
                     ClassElement::MethodDefinition(method) => {
                         let key = self.property_key(&method.key)?;
+                        let key_reg = self.key_to_reg(&key)?;
                         let closure = self.alloc()?;
                         self.closure(
                             closure,
                             self.analysis.function_ids[&method.value.scope_id.get().unwrap()],
                         )?;
-                        self.put_key(if method.r#static { dst } else { prototype }, &key, closure)?;
+                        let target = if method.r#static { dst } else { prototype };
+                        let (field_name, writable) = match method.kind {
+                            MethodDefinitionKind::Get => ("get", None),
+                            MethodDefinitionKind::Set => ("set", None),
+                            _ => ("value", Some(true)),
+                        };
+                        self.define_class_prop(target, key_reg, field_name, closure, false, writable)?;
                     }
                     ClassElement::TSIndexSignature(_) => {}
                     _ => {}
@@ -329,8 +340,16 @@ impl<'a> Lower<'_, '_, 'a> {
 
         let prototype = self.alloc()?;
         self.emit(Opcode::NewObject, &[prototype, 4]);
-        self.put_id(dst, "prototype", prototype)?;
-        self.put_id(prototype, "constructor", dst)?;
+        {
+            let pm = self.mark();
+            let pk = self.alloc()?;
+            self.string(pk, "prototype");
+            self.define_class_prop(dst, pk, "value", prototype, false, Some(false))?;
+            let ck = self.alloc()?;
+            self.string(ck, "constructor");
+            self.define_class_prop(prototype, ck, "value", dst, false, Some(true))?;
+            self.release(pm);
+        }
 
         if let Some(base) = base_reg {
             let hm = self.mark();

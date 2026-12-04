@@ -374,7 +374,11 @@ impl Vm {
 
     /// Lazily materialize a module string ID in the active module into a heap string `HeapPtr32`.
     pub fn get_mod_string(&mut self, mod_str_id: u32) -> Result<HeapPtr32, OutOfMemory> {
-        let mid = self.active_module as usize;
+        self.get_mod_string_in(self.active_module as usize, mod_str_id)
+    }
+
+    /// Lazily materialize a module string ID in `mod_id` into a heap string `HeapPtr32`.
+    pub fn get_mod_string_in(&mut self, mid: usize, mod_str_id: u32) -> Result<HeapPtr32, OutOfMemory> {
         let idx = mod_str_id as usize;
         if !self.roots.mod_strings[mid][idx].is_null() {
             return Ok(self.roots.mod_strings[mid][idx]);

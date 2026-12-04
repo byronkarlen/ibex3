@@ -145,6 +145,9 @@ pub fn call_builtin(
             if arg0.is_object() {
                 return Ok(arg0);
             }
+            if !arg0.is_undefined() && !arg0.is_null() {
+                return crate::es2024_ops::box_primitive(vm, arg0);
+            }
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
                 .map_err(|_| vm.make_range_error("out of memory"))?;
             Ok(Value::from_object(obj))
@@ -210,16 +213,7 @@ pub fn call_builtin(
             }
             Ok(scope.get(h_tgt))
         }
-        BuiltinId::ObjectCreate => {
-            let proto = if arg0.is_object() {
-                arg0.as_ptr().unwrap()
-            } else {
-                HeapPtr32::NULL
-            };
-            let obj = alloc_object_with_proto(vm, proto, 4)
-                .map_err(|_| vm.make_range_error("out of memory"))?;
-            Ok(Value::from_object(obj))
-        }
+        BuiltinId::ObjectCreate => crate::es2024_ops::builtin_object_create(vm, arg0, arg1),
         BuiltinId::ObjectFreeze => {
             if arg0.is_object() {
                 freeze_object(vm, arg0.as_ptr().unwrap());
@@ -268,6 +262,8 @@ pub fn call_builtin(
                 "[object String]"
             } else if this_val.is_bool() {
                 "[object Boolean]"
+            } else if let Some(special) = crate::es2024_ops::object_to_string_special_tag(vm, this_val) {
+                special
             } else if this_val.is_object() {
                 let hdr = unsafe { *(vm.heap.ptr_to_raw(this_val.as_ptr().unwrap()) as *const CellHeader) };
                 if crate::proxy::is_callable(vm, this_val) {
@@ -649,7 +645,8 @@ pub fn call_builtin(
                 .is_some_and(|n| n.is_finite() && n.trunc() == n && n.abs() <= 9_007_199_254_740_991.0),
         )),
         BuiltinId::NumberToFixed => {
-            let n = value_to_number(vm, this_val);
+            let unboxed = crate::es2024_ops::unbox_primitive(vm, this_val).unwrap_or(this_val);
+            let n = value_to_number(vm, unboxed);
             let d = if arg0.is_undefined() {
                 0usize
             } else {
@@ -660,7 +657,8 @@ pub fn call_builtin(
             Ok(Value::from_string(sp))
         }
         BuiltinId::NumberToString => {
-            let n = value_to_number(vm, this_val);
+            let unboxed = crate::es2024_ops::unbox_primitive(vm, this_val).unwrap_or(this_val);
+            let n = value_to_number(vm, unboxed);
             let radix = if arg0.is_undefined() {
                 10u32
             } else {
@@ -1003,10 +1001,12 @@ pub fn call_builtin(
             }
         }
         BuiltinId::PromiseReject => crate::promise::builtin_promise_reject(vm, args),
-        BuiltinId::PromiseAll => crate::promise::builtin_promise_combinator(vm, 0, args),
-        BuiltinId::PromiseRace => crate::promise::builtin_promise_combinator(vm, 1, args),
-        BuiltinId::PromiseAllSettled => crate::promise::builtin_promise_combinator(vm, 2, args),
-        BuiltinId::PromiseAny => crate::promise::builtin_promise_combinator(vm, 3, args),
+        BuiltinId::PromiseAll => crate::promise::builtin_promise_combinator(vm, this_val, 0, args),
+        BuiltinId::PromiseRace => crate::promise::builtin_promise_combinator(vm, this_val, 1, args),
+        BuiltinId::PromiseAllSettled => {
+            crate::promise::builtin_promise_combinator(vm, this_val, 2, args)
+        }
+        BuiltinId::PromiseAny => crate::promise::builtin_promise_combinator(vm, this_val, 3, args),
         BuiltinId::PromiseWithResolvers => crate::promise::builtin_promise_with_resolvers(vm, this_val),
         BuiltinId::PromiseThen => crate::promise::builtin_promise_then(vm, this_val, args),
         BuiltinId::PromiseCatch => crate::promise::builtin_promise_catch(vm, this_val, args),
@@ -1060,6 +1060,7 @@ pub fn call_builtin(
         BuiltinId::ReflectApply => crate::collections::builtin_reflect(vm, 4, args),
         BuiltinId::ReflectGetProto => crate::collections::builtin_reflect(vm, 5, args),
         BuiltinId::ReflectOwnKeys => crate::collections::builtin_reflect(vm, 6, args),
+        BuiltinId::ReflectConstruct => crate::collections::builtin_reflect(vm, 7, args),
         BuiltinId::PrivateBrandNew => crate::modules_rt::builtin_private_brand_new(vm),
         BuiltinId::PrivateBrandInit => crate::modules_rt::builtin_private_brand_init(vm, args),
         BuiltinId::PrivateBrandGet => crate::modules_rt::builtin_private_brand_get(vm, args),
@@ -1093,6 +1094,18 @@ pub fn call_builtin(
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
         }
+        BuiltinId::ObjectProtoPropertyIsEnumerable
+        | BuiltinId::TypedArrayCtor
+        | BuiltinId::TypedArrayBufferGetter
+        | BuiltinId::TypedArrayByteLengthGetter
+        | BuiltinId::TypedArrayByteOffsetGetter
+        | BuiltinId::TypedArrayLengthGetter
+        | BuiltinId::NumberValueOf
+        | BuiltinId::BooleanValueOf
+        | BuiltinId::StringValueOf
+        | BuiltinId::ThrowTypeErrorAccessor
+        | BuiltinId::TagArgumentsObj
+        | BuiltinId::SetGeneratorProto => crate::es2024_ops::dispatch_es2024(vm, id, this_val, args),
         other => crate::builtins_extra::call_builtin_extra(vm, other, this_val, args),
     }
 }

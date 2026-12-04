@@ -424,6 +424,10 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::NewClosure, &[iter_self, a, b, 0]);
                 self.emit(Opcode::PutByVal, &[iter, sym_iter, iter_self]);
 
+                // Set generator instance prototype from `callee.prototype` (fallback %GeneratorPrototype%)
+                let tmp_gp = self.alloc()?;
+                self.call_builtin(tmp_gp, 503, &[iter])?;
+
                 self.emit(Opcode::Ret, &[iter]);
             }
             ResumableKind::Async => {

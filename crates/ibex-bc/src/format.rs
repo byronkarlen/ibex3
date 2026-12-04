@@ -49,6 +49,10 @@ pub const HEADER_SIZE: usize = 68;
 /// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — class constructor & argc flags
 pub const FUNC_FLAG_CLASS_CTOR: u16 = 1 << 0;
 pub const FUNC_FLAG_NEEDS_ARGC: u16 = 1 << 1;
+pub const FUNC_FLAG_ASYNC: u16 = 1 << 2;
+pub const FUNC_FLAG_GENERATOR: u16 = 1 << 3;
+pub const FUNC_FLAG_HAS_SPEC_LENGTH: u16 = 1 << 4;
+pub const FUNC_SPEC_LENGTH_SHIFT: u16 = 8;
 
 /// Metadata for one compiled function inside `.ibc` (28 bytes).
 #[repr(C)]

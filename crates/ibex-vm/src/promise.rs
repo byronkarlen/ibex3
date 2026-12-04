@@ -701,14 +701,76 @@ pub fn try_invoke_promise_finally_cb(
 }
 
 /// `Promise.all` / `Promise.allSettled` / `Promise.race` / `Promise.any`.
-pub fn builtin_promise_combinator(vm: &mut Vm, kind: u8, args: &[Value]) -> Result<Value, Value> {
+pub fn builtin_promise_combinator(
+    vm: &mut Vm,
+    this_val: Value,
+    kind: u8,
+    args: &[Value],
+) -> Result<Value, Value> {
     // kind: 0 = all, 1 = race, 2 = allSettled, 3 = any
-    let items = crate::collections::collect_iterable(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     let mut scope = vm.root_scope();
-    let h_items = scope.root_slice(&items);
-    let count = scope.slice_len(h_items);
+    let h_this = scope.root(this_val);
+    let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let h_iter = scope.root(iterable);
+
+    let is_default_promise =
+        this_val == Value::from_object(scope.vm_ref().roots.intrinsics.promise_ctor);
     let out_p = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_out = scope.root(Value::from_object(out_p));
+
+    // Per ES2024 27.2.4.1–7: abrupt completions during GetIterator/IteratorStep/IteratorValue
+    // MUST reject the returned promise (`IfAbruptRejectPromise`), never throw synchronously.
+    let iter_v = scope.get(h_iter);
+    let items = match crate::collections::collect_iterable(scope.vm(), iter_v) {
+        Ok(v) => v,
+        Err(reason) => {
+            let p_live = scope.get_ptr(h_out);
+            settle_promise(scope.vm(), p_live, PROMISE_REJECTED, reason)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            return Ok(scope.get(h_out));
+        }
+    };
+    let h_items = scope.root_slice(&items);
+    let count = scope.slice_len(h_items);
+
+    if !is_default_promise && count > 0 && kind == 2 {
+        // Generic `Promise.allSettled.call(C, iterable)` calls `C.resolve(item).then(onFul, onRej)`.
+        let a_resolve = scope.vm().roots.atoms.intern("resolve");
+        let a_then = scope.vm().roots.atoms.intern("then");
+        let this_v = scope.get(h_this);
+        let resolve_fn = crate::object::get_prop_result(scope.vm(), this_v, a_resolve, None)?;
+        let h_res_fn = scope.root(resolve_fn);
+        let results_arr = alloc_array(scope.vm(), count, ElementsKind::PackedValues)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_arr = scope.root(Value::from_object(results_arr));
+        let counter_pin = scope.vm().pin_combinator_remaining(count as u32);
+        let settled_pin = scope.vm().pin_promise_settled(false);
+        for i in 0..count {
+            let item = scope.slice_get(h_items, i);
+            let res_fn_v = scope.get(h_res_fn);
+            let this_v = scope.get(h_this);
+            let next_p = scope.vm().call_value(res_fn_v, this_v, &[item])?;
+            let h_np = scope.root(next_p);
+            let ful_fn = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let h_ful = scope.root(Value::from_object(ful_fn));
+            let rej_fn = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let h_rej = scope.root(Value::from_object(rej_fn));
+            let np_v = scope.get(h_np);
+            let then_fn = crate::object::get_prop_result(scope.vm(), np_v, a_then, None)?;
+            if is_callable(scope.vm_ref(), then_fn) {
+                let np_v = scope.get(h_np);
+                let ful_v = scope.get(h_ful);
+                let rej_v = scope.get(h_rej);
+                let _ = scope.vm().call_value(then_fn, np_v, &[ful_v, rej_v])?;
+            }
+        }
+        scope.vm().unpin_settled(settled_pin);
+        scope.vm().unpin_counter(counter_pin);
+        let _ = h_arr;
+        return Ok(scope.get(h_out));
+    }
 
     if count == 0 {
         match kind {

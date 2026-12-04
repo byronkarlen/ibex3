@@ -49,7 +49,7 @@ pub fn require_coercible(vm: &mut Vm, this_val: Value, method: &str) -> Result<V
             "Array.prototype.{method} called on null or undefined"
         )));
     }
-    Ok(this_val)
+    crate::es2024_ops::to_object(vm, this_val)
 }
 
 /// ES2024 `LengthOfArrayLike(obj)`.
@@ -100,9 +100,21 @@ pub fn elem_has(vm: &mut Vm, obj: Value, idx: u64) -> Result<bool, Value> {
 pub fn elem_get(vm: &mut Vm, obj: Value, idx: u64) -> Result<Value, Value> {
     if let Some(ptr) = is_array_cell(vm, obj)
         && idx <= u32::MAX as u64
-        && array_has(vm, ptr, idx as usize)
     {
-        return Ok(array_get(vm, ptr, idx as usize));
+        let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+        if props.is_null() && array_has(vm, ptr, idx as usize) {
+            return Ok(array_get(vm, ptr, idx as usize));
+        }
+        if !props.is_null() {
+            let atom = vm.roots.atoms.intern(&idx.to_string());
+            let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+            if vm.shapes.lookup(ps, atom).is_some() {
+                return get_prop_result(vm, obj, atom, None);
+            }
+            if array_has(vm, ptr, idx as usize) {
+                return Ok(array_get(vm, ptr, idx as usize));
+            }
+        }
     }
     if obj.is_string() {
         let s = vm.format_value(obj);
@@ -602,7 +614,7 @@ pub fn builtin_array_iter(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "iteration method")?;
+    let this_val = require_coercible(vm, this_val, "iteration method")?;
     let mut scope = vm.root_scope();
     let h_arr = scope.root(this_val);
     let h_cb = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));

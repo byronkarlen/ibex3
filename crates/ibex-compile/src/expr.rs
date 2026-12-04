@@ -313,6 +313,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     }
                 }
             }
+            Expression::TaggedTemplateExpression(t) => self.tagged_template(t, dst)?,
             Expression::YieldExpression(y) => {
                 if y.delegate {
                     let arg = y
@@ -629,6 +630,65 @@ impl<'a> Lower<'_, '_, 'a> {
         }
     }
 
+    fn tagged_template(&mut self, t: &TaggedTemplateExpression<'a>, dst: u8) -> Result<()> {
+        let mark = self.mark();
+        let (callee, receiver) = match &t.tag {
+            Expression::StaticMemberExpression(m) => {
+                let obj = self.expr(&m.object)?;
+                let f = self.alloc()?;
+                self.get_id(f, obj, m.property.name.as_str())?;
+                (f, Some(obj))
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let obj = self.expr(&m.object)?;
+                let key = self.expr(&m.expression)?;
+                let f = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[f, obj, key]);
+                (f, Some(obj))
+            }
+            tag => (self.expr(tag)?, None),
+        };
+        let n = t.quasi.quasis.len();
+        let cooked = self.alloc()?;
+        let raw = self.alloc()?;
+        self.emit_u16(Opcode::NewArray, cooked, n as u16);
+        self.emit_u16(Opcode::NewArray, raw, n as u16);
+        let tmp = self.alloc()?;
+        for q in &t.quasi.quasis {
+            if let Some(c) = q.value.cooked {
+                self.string(tmp, &c.display().to_string());
+            } else {
+                self.emit(Opcode::LoadUndef, &[tmp]);
+            }
+            self.emit(Opcode::ArrayPush, &[cooked, tmp]);
+            self.string(tmp, q.value.raw.as_str());
+            self.emit(Opcode::ArrayPush, &[raw, tmp]);
+        }
+        // Freeze `raw`, attach non-enumerable/non-writable/non-configurable `raw` onto `cooked`, freeze `cooked`.
+        let ign = self.alloc()?;
+        self.call_builtin(ign, 16, &[raw])?; // ObjectFreeze = 16
+        let desc = self.alloc()?;
+        self.emit(Opcode::NewObject, &[desc, 4]);
+        self.put_id(desc, "value", raw)?;
+        let f_false = self.alloc()?;
+        self.emit(Opcode::LoadFalse, &[f_false]);
+        self.put_id(desc, "writable", f_false)?;
+        self.put_id(desc, "enumerable", f_false)?;
+        self.put_id(desc, "configurable", f_false)?;
+        let k_raw = self.alloc()?;
+        self.string(k_raw, "raw");
+        self.call_builtin(ign, crate::class::BUILTIN_OBJECT_DEFINE_PROP, &[cooked, k_raw, desc])?;
+        self.call_builtin(ign, 16, &[cooked])?; // ObjectFreeze = 16
+        let mut arg_regs = Vec::with_capacity(1 + t.quasi.expressions.len());
+        arg_regs.push(cooked);
+        for expr in &t.quasi.expressions {
+            arg_regs.push(self.expr(expr)?);
+        }
+        self.call_registers(dst, callee, receiver, &arg_regs)?;
+        self.release(mark);
+        Ok(())
+    }
+
     fn assignment(&mut self, expression: &AssignmentExpression<'a>, dst: u8) -> Result<()> {
         if self.is_resumable()
             && (expr_suspends(&expression.right) || target_suspends(&expression.left))
@@ -638,7 +698,36 @@ impl<'a> Lower<'_, '_, 'a> {
         if expression.operator.as_str() == "=" {
             if expression.left.as_simple_assignment_target().is_some() {
                 let place = self.place(&expression.left)?;
+                // ES2024 PutValue in strict mode: check whether an unresolved global exists
+                // BEFORE evaluating the RHS; if absent, throw ReferenceError after RHS!
+                let strict_global_check = if let Place::Binding(None, ref name) = place {
+                    let is_strict = self.analysis.is_module
+                        || matches!(
+                            self.analysis.functions.first(),
+                            Some(crate::scope::Unit::Script(p))
+                                if p.directives.iter().any(|d| d.directive == "use strict")
+                        );
+                    if is_strict && name != "arguments" && name != "module" {
+                        let g = self.alloc()?;
+                        let k = self.alloc()?;
+                        let has = self.alloc()?;
+                        self.emit(Opcode::LoadGlobal, &[g]);
+                        self.string(k, name);
+                        self.emit(Opcode::In, &[has, k, g]);
+                        Some((has, name.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 self.expr_into(&expression.right, dst)?;
+                if let Some((has, name)) = strict_global_check {
+                    let ok = self.ir.label();
+                    self.ir.branch(Opcode::JTrue, &[has], ok);
+                    self.throw_error("ReferenceError", &format!("{name} is not defined"))?;
+                    self.ir.bind(ok);
+                }
                 self.store_place(&place, dst)?;
             } else {
                 self.expr_into(&expression.right, dst)?;

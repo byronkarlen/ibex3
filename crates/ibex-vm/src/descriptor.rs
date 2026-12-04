@@ -527,16 +527,26 @@ pub fn builtin_define_property(
             vm.pop_roots(saved);
             return Ok(out);
         }
-        if let Some(idx) = value_to_array_index(vm, vm.root_at(saved + 1))
-            && !pd.is_accessor()
-        {
+        if let Some(idx) = value_to_array_index(vm, vm.root_at(saved + 1)) {
             let arr_live = vm.root_at(saved).as_ptr().unwrap();
-            let v = vm.root_at(val_r);
-            array_set(vm, arr_live, idx, v)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let out = vm.root_at(saved);
-            vm.pop_roots(saved);
-            return Ok(out);
+            let props = unsafe { (*(vm.heap.ptr_to_raw(arr_live) as *const ArrayCell)).props };
+            let in_props = !props.is_null() && vm.shapes.lookup(unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra }, atom).is_some();
+            let exists_dense = array_has(vm, arr_live, idx);
+            let def_a = !pd.is_accessor() && (!pd.has_writable || pd.writable) && (!pd.has_enumerable || pd.enumerable) && (!pd.has_configurable || pd.configurable);
+            if !in_props && def_a && (exists_dense || (pd.has_writable && pd.has_enumerable && pd.has_configurable)) {
+                array_set(vm, arr_live, idx, vm.root_at(val_r)).map_err(|_| vm.make_range_error("Out of memory"))?;
+                let out = vm.root_at(saved);
+                vm.pop_roots(saved);
+                return Ok(out);
+            }
+            if exists_dense && !in_props {
+                let old_v = array_get(vm, arr_live, idx);
+                let p = ensure_aux_props(vm, arr_live).map_err(|_| vm.make_range_error("Out of memory"))?;
+                let _ = put_own_prop_unchecked(vm, p, atom, old_v);
+                let _ = crate::array::array_delete(vm, vm.root_at(saved).as_ptr().unwrap(), idx);
+            }
+            let arr_live = vm.root_at(saved).as_ptr().unwrap();
+            if array_len(vm, arr_live) <= idx { array_set_length(vm, arr_live, (idx + 1) as u32); }
         }
     }
 
@@ -818,28 +828,21 @@ pub fn builtin_get_own_property_descriptor(
     let props_ptr = match hdr.kind() {
         Some(CellKind::Object) => ptr,
         Some(CellKind::Array) => {
-            if let Some(idx) = value_to_array_index(vm, key) {
-                if array_has(vm, ptr, idx) {
-                    let v = array_get(vm, ptr, idx);
-                    return make_data_desc_obj(vm, v, true, true, true);
-                }
-                return Ok(Value::UNDEFINED);
-            }
             let atom = prop_key_to_atom(vm, key);
-            if atom == vm.wk.length {
-                return make_data_desc_obj(
-                    vm,
-                    Value::from_f64(array_len(vm, ptr) as f64),
-                    true,
-                    false,
-                    false,
-                );
-            }
             let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
-            if p.is_null() {
-                return Ok(Value::UNDEFINED);
+            if !p.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
+                if vm.shapes.lookup(ps, atom).is_some() { return descriptor_from_obj(vm, p, atom); }
             }
-            p
+            if let Some(idx) = value_to_array_index(vm, key) {
+                return if array_has(vm, ptr, idx) {
+                    make_data_desc_obj(vm, array_get(vm, ptr, idx), true, true, true)
+                } else { Ok(Value::UNDEFINED) };
+            }
+            if atom == vm.wk.length {
+                return make_data_desc_obj(vm, Value::from_f64(array_len(vm, ptr) as f64), true, false, false);
+            }
+            return Ok(Value::UNDEFINED);
         }
         Some(CellKind::Closure) => {
             let atom = prop_key_to_atom(vm, key);
@@ -910,18 +913,22 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
                 let cl = &*(raw as *const ClosureCell);
                 (cl.header.extra as usize, cl.module_id as usize)
             };
-            let m = vm.modules.get(mod_id)?;
-            let meta = m.func_metas.get(fn_id)?;
+            let (num_params, flags, name_str) = {
+                let m = vm.modules.get(mod_id)?;
+                let meta = m.func_metas.get(fn_id)?;
+                (meta.num_params, meta.flags, meta.name_str)
+            };
             if atom == vm.wk.length {
-                return Some(Value::from_f64(meta.num_params as f64));
+                let len = if (flags & ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH) != 0 {
+                    (flags >> ibex_bc::FUNC_SPEC_LENGTH_SHIFT) as f64
+                } else {
+                    num_params as f64
+                };
+                return Some(Value::from_f64(len));
             }
-            let name_idx = meta.name_str as usize;
             let s_ptr = vm
-                .roots
-                .mod_strings
-                .get(mod_id)
-                .and_then(|ms| ms.get(name_idx))
-                .copied()
+                .get_mod_string_in(mod_id, name_str)
+                .ok()
                 .filter(|p| !p.is_null())
                 .unwrap_or(vm.roots.empty_str);
             Some(Value::from_string(s_ptr))
@@ -973,42 +980,7 @@ pub fn fn_mark_implicit_deleted(vm: &mut Vm, ptr: HeapPtr32, atom: u32) {
     }
 }
 
-/// Lazily materialize `fn.prototype` with non-enumerable `prototype.constructor = fn`.
-pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, Value> {
-    let saved = vm.push_root(receiver);
-    if let Ok(proto_obj) = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4) {
-        let r_proto = vm.push_root(Value::from_object(proto_obj));
-        let fn_val = vm.root_at(saved);
-        // Set non-enumerable `proto.constructor = fn`.
-        let op = vm.roots.intrinsics.object_proto;
-        if let Ok(desc) = alloc_object_with_proto(vm, op, 4) {
-            let r_desc = vm.push_root(Value::from_object(desc));
-            let a_v = vm.roots.atoms.intern("value");
-            let a_w = vm.roots.atoms.intern("writable");
-            let a_e = vm.roots.atoms.intern("enumerable");
-            let a_c = vm.roots.atoms.intern("configurable");
-            let d_ptr = vm.root_at(r_desc).as_ptr().unwrap();
-            let _ = put_own_prop_unchecked(vm, d_ptr, a_v, vm.root_at(saved));
-            let _ = put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_w, Value::TRUE);
-            let _ = put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_e, Value::FALSE);
-            let _ = put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_c, Value::TRUE);
-            if let Ok(ck) = vm.alloc_ascii(b"constructor") {
-                let p_val = vm.root_at(r_proto);
-                let d_val = vm.root_at(r_desc);
-                let _ = builtin_define_property(vm, p_val, Value::from_string(ck), d_val);
-            }
-        }
-        let fn_live = vm.root_at(saved).as_ptr().unwrap();
-        let proto_live = vm.root_at(r_proto);
-        let _ = put_own_prop_unchecked(vm, fn_live, vm.wk.prototype, proto_live);
-        let _ = fn_val;
-        let out = vm.root_at(r_proto);
-        vm.pop_roots(saved);
-        return Ok(out);
-    }
-    vm.pop_roots(saved);
-    Ok(Value::UNDEFINED)
-}
+pub use crate::es2024_ops::ensure_closure_prototype;
 
 // ============================================================================
 // OrdinaryOwnPropertyKeys ordering & shared own-key / hasOwn helpers
@@ -1138,6 +1110,10 @@ pub fn builtin_object_keys_values_entries(
     }
     let ptr = target_live.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::Proxy) {
+        vm.pop_roots(saved);
+        return crate::es2024_ops::builtin_object_keys_proxy(vm, target_live, mode);
+    }
     match hdr.kind() {
         Some(CellKind::Object) => {
             let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(hdr.extra));
@@ -1300,6 +1276,8 @@ pub fn collect_own_property_names(vm: &Vm, target: Value) -> Vec<String> {
             }
         }
         Some(CellKind::Closure | CellKind::NativeFn) => {
+            if fn_implicit_is_present(vm, ptr, vm.wk.length) { out.push("length".to_owned()); }
+            if fn_implicit_is_present(vm, ptr, vm.wk.name) { out.push("name".to_owned()); }
             let props = if hdr.kind() == Some(CellKind::Closure) {
                 unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props }
             } else {
@@ -1310,7 +1288,7 @@ pub fn collect_own_property_names(vm: &Vm, target: Value) -> Vec<String> {
                 let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps));
                 for (atom, _) in keys {
                     let name = vm.roots.atoms.get_str(atom);
-                    if !is_hidden_prop_key(name) {
+                    if !is_hidden_prop_key(name) && !out.iter().any(|k| k == name) {
                         out.push(name.to_owned());
                     }
                 }
@@ -1334,13 +1312,9 @@ pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
             vm.shapes.lookup(hdr.extra, atom).is_some()
         }
         Some(CellKind::Array) => {
-            if let Some(idx) = value_to_array_index(vm, key) {
-                return array_has(vm, ptr, idx);
-            }
+            if let Some(idx) = value_to_array_index(vm, key) && array_has(vm, ptr, idx) { return true; }
             let atom = prop_key_to_atom(vm, key);
-            if atom == vm.wk.length {
-                return true;
-            }
+            if atom == vm.wk.length { return true; }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
             if !props.is_null() {
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };

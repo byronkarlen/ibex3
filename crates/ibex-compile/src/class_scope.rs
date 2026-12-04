@@ -195,18 +195,30 @@ impl<'a> Analysis<'a> {
                 }
                 _ => None,
             });
+            let inferred_cls_name = if c.id.is_none() {
+                inferred_binding_name(nodes, node.id())
+            } else {
+                None
+            };
             let (ctor_fn, has_explicit_ctor) = if let Some(id) = explicit_ctor {
                 if let Some(name) = &c.id {
                     self.fn_names.insert(id, name.name.to_string());
+                } else if let Some(name) = inferred_cls_name {
+                    self.fn_names.insert(id, name);
                 }
                 (id, true)
             } else if has_heritage {
-                (
-                    self.push_helper_unit(Unit::DerivedEmptyConstructor(class_id)),
-                    false,
-                )
+                let id = self.push_helper_unit(Unit::DerivedEmptyConstructor(class_id));
+                if let Some(name) = inferred_cls_name {
+                    self.fn_names.insert(id, name);
+                }
+                (id, false)
             } else {
-                (self.push_helper_unit(Unit::EmptyConstructor(c)), false)
+                let id = self.push_helper_unit(Unit::EmptyConstructor(c));
+                if let Some(name) = inferred_cls_name {
+                    self.fn_names.insert(id, name);
+                }
+                (id, false)
             };
             self.ctor_class.insert(ctor_fn, class_id);
 
@@ -680,4 +692,93 @@ impl<'a> Analysis<'a> {
         }
         Ok(())
     }
+}
+
+/// Infer ES2024 `SetFunctionName` binding name from enclosing `AssignmentPattern`,
+/// `VariableDeclarator`, `AssignmentExpression`, or `ObjectProperty` (unwrapping parens).
+pub(crate) fn inferred_binding_name<'a>(
+    nodes: &oxc_semantic::AstNodes<'a>,
+    mut id: oxc_semantic::NodeId,
+) -> Option<String> {
+    loop {
+        let parent_id = nodes.parent_id(id);
+        if parent_id == id {
+            return None;
+        }
+        match nodes.kind(parent_id) {
+            AstKind::ParenthesizedExpression(_) => id = parent_id,
+            AstKind::AssignmentPattern(p) => {
+                return match &p.left {
+                    BindingPattern::BindingIdentifier(b) => Some(b.name.to_string()),
+                    _ => None,
+                };
+            }
+            AstKind::VariableDeclarator(d) => {
+                return match &d.id {
+                    BindingPattern::BindingIdentifier(b) => Some(b.name.to_string()),
+                    _ => None,
+                };
+            }
+            AstKind::AssignmentExpression(a) if a.operator == AssignmentOperator::Assign => {
+                return match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(b) => Some(b.name.to_string()),
+                    _ => None,
+                };
+            }
+            AstKind::ObjectProperty(m) => return crate::aggregate::static_key(&m.key),
+            _ => return None,
+        }
+    }
+}
+
+/// Compute `FunctionMeta::flags` (class ctor, argc, async, generator, and ES2024 `.length`).
+pub(crate) fn compute_fn_flags(unit: Unit<'_>, is_ctor: bool, needs_argc: bool) -> u16 {
+    let mut fn_flags: u16 = 0;
+    if is_ctor || matches!(unit, Unit::EmptyConstructor(_) | Unit::DerivedEmptyConstructor(_)) {
+        fn_flags |= ibex_bc::FUNC_FLAG_CLASS_CTOR;
+    }
+    if needs_argc {
+        fn_flags |= ibex_bc::FUNC_FLAG_NEEDS_ARGC;
+    }
+    match unit {
+        Unit::Function(f) => {
+            if f.r#async {
+                fn_flags |= ibex_bc::FUNC_FLAG_ASYNC;
+            }
+            if f.generator {
+                fn_flags |= ibex_bc::FUNC_FLAG_GENERATOR;
+            }
+            let spec_len = f
+                .params
+                .items
+                .iter()
+                .take_while(|p| {
+                    p.initializer.is_none()
+                        && !matches!(p.pattern, BindingPattern::AssignmentPattern(_))
+                })
+                .count()
+                .min(255) as u16;
+            fn_flags |=
+                ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
+        }
+        Unit::Arrow(f) => {
+            if f.r#async {
+                fn_flags |= ibex_bc::FUNC_FLAG_ASYNC;
+            }
+            let spec_len = f
+                .params
+                .items
+                .iter()
+                .take_while(|p| {
+                    p.initializer.is_none()
+                        && !matches!(p.pattern, BindingPattern::AssignmentPattern(_))
+                })
+                .count()
+                .min(255) as u16;
+            fn_flags |=
+                ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
+        }
+        _ => {}
+    }
+    fn_flags
 }

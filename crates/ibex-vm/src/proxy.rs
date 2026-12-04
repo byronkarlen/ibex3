@@ -324,6 +324,16 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 let recv = args.get(3).copied().unwrap_or(target);
                 return Ok(Value::from_bool(proxy_set(vm, target.as_ptr().unwrap(), atom, val, recv)?));
             }
+            let ptr = target.as_ptr().unwrap();
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+            if hdr.kind() == Some(CellKind::TypedArray) {
+                if let Ok(idx) = vm.roots.atoms.get_str(atom).parse::<usize>() {
+                    if idx < hdr.extra as usize {
+                        crate::typed_array::typed_array_set(vm, ptr, idx, val);
+                    }
+                    return Ok(Value::TRUE);
+                }
+            }
             Ok(Value::from_bool(put_prop_with_ic(vm, target, atom, val, None).is_ok()))
         }
         2 => {
@@ -407,6 +417,7 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             vm.pop_roots(saved);
             Ok(out)
         }
+        7 => crate::es2024_ops::builtin_reflect_construct(vm, args),
         _ => Ok(Value::UNDEFINED),
     }
 }

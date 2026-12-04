@@ -175,6 +175,13 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
             }
             BindingPattern::ObjectPattern(p) => {
+                let not_nullish = self.ir.label();
+                let nullish = self.ir.label();
+                self.branch_nullish(value, nullish)?;
+                self.ir.jump(not_nullish);
+                self.ir.bind(nullish);
+                self.throw_internal_type_error("Cannot destructure property of undefined or null")?;
+                self.ir.bind(not_nullish);
                 let spill_obj = self.is_resumable() && pattern_suspends(pattern);
                 let sm = self.spill_mark();
                 let val_slot = if spill_obj {

@@ -426,15 +426,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let (code, handlers, lines) =
             self.ir
                 .finish(self.local_top, self.num_params, &mut self.max_regs, line_index)?;
-        let mut fn_flags: u16 = 0;
-        if self.analysis.ctor_class.contains_key(&self.id)
-            || matches!(unit, Unit::EmptyConstructor(_) | Unit::DerivedEmptyConstructor(_))
-        {
-            fn_flags |= ibex_bc::FUNC_FLAG_CLASS_CTOR;
-        }
-        if self.needs_argc {
-            fn_flags |= ibex_bc::FUNC_FLAG_NEEDS_ARGC;
-        }
+        let fn_flags = crate::class_scope::compute_fn_flags(
+            unit,
+            self.analysis.ctor_class.contains_key(&self.id),
+            self.needs_argc,
+        );
         Ok((
             FuncBuild {
                 name_str: self.module.intern_string(self.analysis.unit_name(self.id)),

@@ -488,51 +488,7 @@ pub fn put_own_prop_unchecked(
 }
 
 /// Resolve the prototype `HeapPtr32` of any JS `Value` (primitives box to their intrinsic prototypes).
-#[inline]
-pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
-    if val.is_string() {
-        return vm.roots.intrinsics.string_proto;
-    }
-    if val.is_number() {
-        return vm.roots.intrinsics.number_proto;
-    }
-    if val.is_bool() {
-        return vm.roots.intrinsics.boolean_proto;
-    }
-    if val.is_bigint() {
-        return vm.roots.intrinsics.bigint_proto;
-    }
-    if val.is_symbol() {
-        return vm.roots.intrinsics.symbol_proto;
-    }
-    if !val.is_object() {
-        return HeapPtr32::NULL;
-    }
-    let ptr = val.as_ptr().unwrap();
-    let raw = vm.heap.ptr_to_raw(ptr);
-    let hdr = unsafe { *(raw as *const CellHeader) };
-    match hdr.kind() {
-        Some(CellKind::Object) => unsafe { (*(raw as *const ObjectCell)).proto },
-        Some(CellKind::Array) => unsafe { (*(raw as *const ArrayCell)).proto },
-        Some(CellKind::Closure) => unsafe { (*(raw as *const ClosureCell)).proto },
-        Some(CellKind::NativeFn) => unsafe { (*(raw as *const NativeFnCell)).proto },
-        Some(CellKind::ArrayBuffer) => vm.roots.intrinsics.array_buffer_proto,
-        Some(CellKind::TypedArray) => unsafe { (*(raw as *const ibex_heap::TypedArrayCell)).proto },
-        Some(CellKind::RegExp) => unsafe { (*(raw as *const ibex_heap::RegExpCell)).proto },
-        Some(CellKind::Promise) => unsafe { (*(raw as *const ibex_heap::PromiseCell)).proto },
-        Some(CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet) => {
-            unsafe { (*(raw as *const ibex_heap::CollectionCell)).proto }
-        }
-        Some(CellKind::WeakRef) => {
-            unsafe { (*(raw as *const ibex_heap::WeakRefCell)).proto }
-        }
-        Some(CellKind::Proxy) => {
-            let t = unsafe { (*(raw as *const ibex_heap::ProxyCell)).target };
-            if t.is_null() { HeapPtr32::NULL } else { prototype_of(vm, Value::from_object(t)) }
-        }
-        _ => HeapPtr32::NULL,
-    }
-}
+pub use crate::es2024_ops::prototype_of;
 
 /// Set prototype of an object (`Object.setPrototypeOf`), rejecting cycles and respecting
 /// `immutable_prototype` / `frozen` / non-extensible invariants.
@@ -676,11 +632,15 @@ pub fn get_prop_result(
                 && crate::array::array_has(vm, ptr, i as usize) { return Ok(crate::array::array_get(vm, ptr, i as usize)); }
             let (arr_props, arr_proto) = unsafe { let a = &*(raw as *const ArrayCell); (a.props, a.proto) };
             if !arr_props.is_null() {
-                let ps =
-                    unsafe { (*(vm.heap.ptr_to_raw(arr_props) as *const ObjectCell)).header.extra };
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(arr_props) as *const ObjectCell)).header.extra };
                 if let Some(desc) = vm.shapes.lookup(ps, atom) {
                     return crate::descriptor::read_own_prop_value(vm, receiver, arr_props, desc);
                 }
+            }
+            if let Ok(idx) = vm.roots.atoms.get_str(atom).parse::<usize>()
+                && array_has(vm, ptr, idx)
+            {
+                return Ok(array_get(vm, ptr, idx));
             }
             let synth = if arr_props.is_null() && arr_proto == vm.roots.intrinsics.array_proto { crate::abi::SYNTH_SHAPE_ARRAY } else { 0 };
             lookup_proto_chain(vm, receiver, arr_proto, atom, if synth != 0 { pic } else { None }, synth)
@@ -888,11 +848,15 @@ fn lookup_proto_chain(
                 (arr.props, arr.proto)
             };
             if !arr_props.is_null() {
-                let ps =
-                    unsafe { (*(vm.heap.ptr_to_raw(arr_props) as *const ObjectCell)).header.extra };
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(arr_props) as *const ObjectCell)).header.extra };
                 if let Some(desc) = vm.shapes.lookup(ps, atom) {
                     return crate::descriptor::read_own_prop_value(vm, receiver, arr_props, desc);
                 }
+            }
+            if let Ok(idx) = vm.roots.atoms.get_str(atom).parse::<usize>()
+                && array_has(vm, cur, idx)
+            {
+                return Ok(array_get(vm, cur, idx));
             }
             cur = arr_proto;
         } else if hdr.kind() == Some(CellKind::Proxy) {
@@ -1159,6 +1123,9 @@ pub fn put_prop_with_ic(
                 } else {
                     return Ok(());
                 }
+            }
+            if crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)? {
+                return Ok(());
             }
             put_own_prop_unchecked(vm, ptr, atom, val)
                 .map_err(|_| vm.make_range_error("out of memory"))
