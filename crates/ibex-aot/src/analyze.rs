@@ -167,6 +167,21 @@ pub enum CountedLoop {
         written: Vec<u8>,
         all_regs: Vec<u8>,
     },
+    /// Read-only single-block counted loop over a dense `PackedValues` array of objects
+    /// with inline `GetById` PIC reads and unboxed numeric arithmetic (`j1-*`, array reductions).
+    ///
+    /// @ref LLP 0008#23-part-2-acceptance-criteria — sound read-only array+PIC loop
+    DenseArrayReadLoop {
+        loop_top: usize,
+        inc_idx: usize,
+        ra: u8,
+        rb: u8,
+        arr: u8,
+        elem_regs: Vec<u8>,
+        live_in_nums: Vec<u8>,
+        carried_nums: Vec<u8>,
+        all_num_regs: Vec<u8>,
+    },
 }
 
 pub struct FuncAnalysis {

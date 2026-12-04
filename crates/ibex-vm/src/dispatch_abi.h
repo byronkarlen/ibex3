@@ -296,6 +296,22 @@ IBEX_ALWAYS_INLINE uint32_t rd_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p,
 IBEX_ALWAYS_INLINE int32_t rd_i32(const uint8_t *p) { int32_t v; memcpy(&v, p, 4); return v; }
 IBEX_ALWAYS_INLINE double u64_to_f64(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
 
+/* Constant-size inline SmallValue slot copy for object literal templates (avoids runtime-length libc memcpy). */
+IBEX_ALWAYS_INLINE void copy_slots_fast(uint8_t *dst, const uint32_t *src, uint16_t n) {
+    switch (n) {
+    case 0: break;
+    case 1: memcpy(dst, src, 4); break;
+    case 2: memcpy(dst, src, 8); break;
+    case 3: memcpy(dst, src, 12); break;
+    case 4: memcpy(dst, src, 16); break;
+    case 5: memcpy(dst, src, 20); break;
+    case 6: memcpy(dst, src, 24); break;
+    case 7: memcpy(dst, src, 28); break;
+    case 8: memcpy(dst, src, 32); break;
+    default: memcpy(dst, src, (size_t)n * 4u); break;
+    }
+}
+
 IBEX_ALWAYS_INLINE uint64_t f64_to_u64(double d) {
     if (__builtin_expect(d != d, 0)) return CANONICAL_NAN_BITS;
     uint64_t u;

@@ -433,7 +433,7 @@ pub fn js_f64_to_string(n: f64) -> String {
         };
     }
     let i = n as i64;
-    if (i as f64) == n && i.abs() < 1_000_000_000_000_000 {
+    if (i as f64) == n && i.unsigned_abs() < 1_000_000_000_000_000 {
         return i.to_string();
     }
 

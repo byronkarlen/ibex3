@@ -50,6 +50,34 @@ pub fn alloc_external_native_fn(
     alloc_native_fn(vm, BuiltinId::InvokeExternalNative as u32, name, packed)
 }
 
+/// Out-of-line helper so the 4 KiB uninitialized stack buffer never enlarges `call_builtin`'s frame.
+#[inline(never)]
+fn parse_inline_ascii_json(vm: &mut Vm, ptr: HeapPtr32) -> Result<Value, Value> {
+    let (raw_ptr, byte_len) = unsafe {
+        let base = vm.heap.ptr_to_raw(ptr);
+        let cell = &*(base as *const ibex_heap::StringInlineCell);
+        (
+            base.add(core::mem::size_of::<ibex_heap::StringInlineCell>()),
+            cell.byte_len as usize,
+        )
+    };
+    if byte_len <= 4096 {
+        let mut stack_buf = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+        let bytes = unsafe {
+            let dst = stack_buf.as_mut_ptr() as *mut u8;
+            core::ptr::copy_nonoverlapping(raw_ptr, dst, byte_len);
+            core::slice::from_raw_parts(dst, byte_len)
+        };
+        crate::json::json_parse_bytes(vm, bytes)
+    } else {
+        let mut owned = vec![0u8; byte_len];
+        unsafe {
+            core::ptr::copy_nonoverlapping(raw_ptr, owned.as_mut_ptr(), byte_len);
+        }
+        crate::json::json_parse_bytes(vm, &owned)
+    }
+}
+
 pub fn call_builtin(
     vm: &mut Vm,
     id: BuiltinId,
@@ -1144,6 +1172,10 @@ pub fn call_builtin(
                     let res = crate::json::json_parse_bytes(vm, bytes);
                     vm.pop_roots(r_s);
                     res
+                } else if hdr.kind() == Some(CellKind::StringInline)
+                    && (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) == 0
+                {
+                    parse_inline_ascii_json(vm, ptr)
                 } else {
                     let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), ptr) };
                     json_parse(vm, &s)

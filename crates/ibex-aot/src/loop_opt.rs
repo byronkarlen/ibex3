@@ -79,10 +79,168 @@ pub fn detect_counted_loops(
         if let Some(pure) = analyze_pure_numeric_loop(body, target, inc_idx, after_pc, ra, rb) {
             label_pcs.insert(after_pc);
             out.insert(target, pure);
+            continue;
+        }
+
+        // Pattern 3: Read-only dense array + GetById PIC numeric reduction loop (`j1-*`).
+        if let Some(dar) = analyze_dense_array_read_loop(body, target, inc_idx, ra, rb) {
+            out.insert(target, dar);
         }
     }
 
     out
+}
+
+fn analyze_dense_array_read_loop(
+    body: &[Inst],
+    loop_top: usize,
+    inc_idx: usize,
+    ra: u8,
+    rb: u8,
+) -> Option<CountedLoop> {
+    if body.len() > 32 {
+        return None;
+    }
+    let mut arr_reg: Option<u8> = None;
+    let mut elem_regs = BTreeSet::new();
+    let mut written_nums = BTreeSet::new();
+    let mut live_in_nums = BTreeSet::new();
+    let mut all_num_regs = BTreeSet::new();
+    let mut has_get_by_id = false;
+
+    for inst in body {
+        match inst.op {
+            DecodedOp::GetByVal { dst, obj, key } => {
+                if key != ra || obj == ra || obj == rb || dst == ra || dst == rb || dst == obj {
+                    return None;
+                }
+                if let Some(prev) = arr_reg {
+                    if prev != obj {
+                        return None;
+                    }
+                } else {
+                    arr_reg = Some(obj);
+                }
+                if written_nums.contains(&dst) || live_in_nums.contains(&dst) {
+                    return None;
+                }
+                elem_regs.insert(dst);
+            }
+            DecodedOp::GetById { dst, obj, .. } => {
+                if !elem_regs.contains(&obj) || dst == ra || dst == rb || Some(dst) == arr_reg {
+                    return None;
+                }
+                if elem_regs.contains(&dst) {
+                    return None;
+                }
+                has_get_by_id = true;
+                written_nums.insert(dst);
+                all_num_regs.insert(dst);
+            }
+            DecodedOp::Mov { dst, src } => {
+                if elem_regs.contains(&src)
+                    || elem_regs.contains(&dst)
+                    || dst == ra
+                    || dst == rb
+                    || Some(dst) == arr_reg
+                    || Some(src) == arr_reg
+                {
+                    return None;
+                }
+                if !written_nums.contains(&src) && src != ra {
+                    live_in_nums.insert(src);
+                }
+                all_num_regs.insert(src);
+                written_nums.insert(dst);
+                all_num_regs.insert(dst);
+            }
+            DecodedOp::LoadZero(dst)
+            | DecodedOp::LoadI8 { dst, .. }
+            | DecodedOp::LoadI32 { dst, .. }
+            | DecodedOp::LoadConstF64 { dst, .. } => {
+                if elem_regs.contains(&dst) || dst == ra || dst == rb || Some(dst) == arr_reg {
+                    return None;
+                }
+                written_nums.insert(dst);
+                all_num_regs.insert(dst);
+            }
+            DecodedOp::Add { dst, a, b }
+            | DecodedOp::AddN { dst, a, b }
+            | DecodedOp::Sub { dst, a, b }
+            | DecodedOp::SubN { dst, a, b }
+            | DecodedOp::Mul { dst, a, b }
+            | DecodedOp::MulN { dst, a, b }
+            | DecodedOp::Div { dst, a, b }
+            | DecodedOp::DivN { dst, a, b }
+            | DecodedOp::Mod { dst, a, b }
+            | DecodedOp::BitAnd { dst, a, b }
+            | DecodedOp::BitOr { dst, a, b }
+            | DecodedOp::BitXor { dst, a, b }
+            | DecodedOp::Shl { dst, a, b }
+            | DecodedOp::Shr { dst, a, b }
+            | DecodedOp::UShr { dst, a, b } => {
+                if elem_regs.contains(&a)
+                    || elem_regs.contains(&b)
+                    || elem_regs.contains(&dst)
+                    || dst == ra
+                    || dst == rb
+                    || Some(dst) == arr_reg
+                    || Some(a) == arr_reg
+                    || Some(b) == arr_reg
+                {
+                    return None;
+                }
+                if !written_nums.contains(&a) && a != ra {
+                    live_in_nums.insert(a);
+                }
+                if !written_nums.contains(&b) && b != ra {
+                    live_in_nums.insert(b);
+                }
+                all_num_regs.insert(a);
+                all_num_regs.insert(b);
+                written_nums.insert(dst);
+                all_num_regs.insert(dst);
+            }
+            DecodedOp::Neg { dst, src }
+            | DecodedOp::BitNot { dst, src }
+            | DecodedOp::AddI8N { dst, src, .. }
+            | DecodedOp::BitAndI8N { dst, src, .. } => {
+                if elem_regs.contains(&src)
+                    || elem_regs.contains(&dst)
+                    || dst == ra
+                    || dst == rb
+                    || Some(dst) == arr_reg
+                    || Some(src) == arr_reg
+                {
+                    return None;
+                }
+                if !written_nums.contains(&src) && src != ra {
+                    live_in_nums.insert(src);
+                }
+                all_num_regs.insert(src);
+                written_nums.insert(dst);
+                all_num_regs.insert(dst);
+            }
+            _ => return None,
+        }
+    }
+
+    let arr = arr_reg?;
+    if !has_get_by_id || live_in_nums.contains(&arr) || written_nums.contains(&arr) {
+        return None;
+    }
+    let carried_nums: Vec<u8> = written_nums.intersection(&live_in_nums).copied().collect();
+    Some(CountedLoop::DenseArrayReadLoop {
+        loop_top,
+        inc_idx,
+        ra,
+        rb,
+        arr,
+        elem_regs: elem_regs.into_iter().collect(),
+        live_in_nums: live_in_nums.into_iter().collect(),
+        carried_nums,
+        all_num_regs: all_num_regs.into_iter().collect(),
+    })
 }
 
 fn analyze_pure_numeric_loop(
@@ -267,7 +425,298 @@ pub fn emit_counted_loop(
                 prefix,
             );
         }
+        CountedLoop::DenseArrayReadLoop {
+            loop_top,
+            inc_idx,
+            ra,
+            rb,
+            arr,
+            ref elem_regs,
+            ref live_in_nums,
+            ref carried_nums,
+            ref all_num_regs,
+        } => {
+            let top_idx = insts.iter().position(|i| i.pc == loop_top).unwrap();
+            let body = &insts[top_idx..inc_idx];
+            emit_dense_array_read_loop(
+                out,
+                view,
+                body,
+                loop_top,
+                ra,
+                rb,
+                arr,
+                elem_regs,
+                live_in_nums,
+                carried_nums,
+                all_num_regs,
+                live_at_loop_top,
+                nregs,
+                frame_backed,
+                prefix,
+            );
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_dense_array_read_loop(
+    out: &mut String,
+    view: &ModuleView<'_>,
+    body: &[Inst],
+    loop_top: usize,
+    ra: u8,
+    rb: u8,
+    arr: u8,
+    elem_regs: &[u8],
+    live_in_nums: &[u8],
+    carried_nums: &[u8],
+    all_num_regs: &[u8],
+    live_at_loop_top: RegSet,
+    nregs: usize,
+    frame_backed: bool,
+    prefix: &str,
+) {
+    // Soundness guard for exception handlers (`try`/`catch` enclosing the loop):
+    // If any non-carried written register (including `elem_regs`) is live at `loop_top`
+    // (e.g. observable by a `catch` handler if a subsequent iteration throws on replay),
+    // skip the specialized fast loop rather than dropping its committed write on bailout.
+    for &er in elem_regs {
+        if live_at_loop_top.contains(er) {
+            return;
+        }
+    }
+    for &r in all_num_regs {
+        if r != ra && r != rb && !live_in_nums.contains(&r) && live_at_loop_top.contains(r) {
+            return;
+        }
+    }
+
+    let mut guard = format!(
+        "((r{arr} & PTAG_MASK) == PTAG_OBJECT) & (r{ra} < FIRST_TAG_BITS) & (r{rb} < FIRST_TAG_BITS)"
+    );
+    for &r in live_in_nums {
+        if r != ra && r != rb {
+            let _ = write!(guard, " & (r{r} < FIRST_TAG_BITS)");
+        }
+    }
+    let _ = writeln!(out, "    if (__builtin_expect({guard}, 1)) {{");
+    let _ = writeln!(out, "        const uint8_t *_ao = cage + (uint32_t)r{arr};");
+    let _ = writeln!(out, "        uint32_t _am; memcpy(&_am, _ao, 4);");
+    let _ = writeln!(
+        out,
+        "        if (__builtin_expect((_am & 0xffu) == CELL_ARRAY && ((_am >> 16) == 1u || (_am >> 16) == 2u), 1)) {{"
+    );
+    let _ = writeln!(
+        out,
+        "            double _di = u64_to_f64(r{ra}), _dlim = u64_to_f64(r{rb});"
+    );
+    let _ = writeln!(
+        out,
+        "            if (__builtin_expect(_di >= 0.0 && _di <= 2147483646.0 && _dlim >= 0.0 && _dlim <= 2147483647.0 && r{ra} != UINT64_C(0x8000000000000000), 1)) {{"
+    );
+    let _ = writeln!(
+        out,
+        "                uint32_t _i = (uint32_t)_di, _lim = (uint32_t)_dlim, _alen, _st_off;"
+    );
+    let _ = writeln!(
+        out,
+        "                memcpy(&_alen, _ao + 4, 4); memcpy(&_st_off, _ao + 12, 4);"
+    );
+    let _ = writeln!(
+        out,
+        "                if (__builtin_expect(budget > 0u && _st_off != 0u && (double)_i == _di && (double)_lim == _dlim && _i + 1u < _lim && _lim <= _alen, 1)) {{"
+    );
+    let _ = writeln!(
+        out,
+        "                    uint32_t _sva_len; memcpy(&_sva_len, cage + _st_off + 8, 4);"
+    );
+    let _ = writeln!(
+        out,
+        "                    if (__builtin_expect(_lim <= _sva_len, 1)) {{"
+    );
+    let _ = writeln!(
+        out,
+        "                    const uint8_t *_sva_data = cage + _st_off + 16;"
+    );
+    for &r in all_num_regs {
+        if r == ra {
+            continue;
+        }
+        if live_in_nums.contains(&r) {
+            let _ = writeln!(out, "                    double _d{r} = u64_to_f64(r{r});");
+        } else {
+            let _ = writeln!(out, "                    double _d{r} = 0.0;");
+        }
+    }
+    let _ = writeln!(out, "                    int _bailed = 0;");
+    let _ = writeln!(out, "                    while (_i + 1u < _lim) {{");
+    let _ = writeln!(out, "                        uint32_t _rem = (_lim - 1u) - _i;");
+    let _ = writeln!(
+        out,
+        "                        uint32_t _chunk = _rem < budget ? _rem : budget;"
+    );
+    let _ = writeln!(out, "                        uint32_t _end = _i + _chunk;");
+    let _ = writeln!(out, "                        uint32_t _k = _i;");
+    let _ = writeln!(out, "                        for (; _k < _end; _k++) {{");
+    let _ = writeln!(out, "                            int32_t _ic = (int32_t)_k;");
+    let _ = writeln!(out, "                            (void)_ic;");
+    for &r in carried_nums {
+        let _ = writeln!(out, "                            double _snap_{r} = _d{r};");
+    }
+    for &er in elem_regs {
+        let _ = writeln!(
+            out,
+            "                            const uint8_t *_eo_{er} = NULL; uint32_t _esh_{er} = 0u, _eic_{er} = 0u;"
+        );
+    }
+    for inst in body {
+        match inst.op {
+            DecodedOp::GetByVal { dst, .. } => {
+                let _ = writeln!(
+                    out,
+                    "                            {{ uint32_t _esv; memcpy(&_esv, _sva_data + (size_t)_k * 4u, 4);"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              if (__builtin_expect((_esv & STAG_MASK) != STAG_OBJECT, 0)) goto L_dar_bail_{loop_top};"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              _eo_{dst} = cage + (_esv & ~7u); uint32_t _em; memcpy(&_em, _eo_{dst}, 4);"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              if (__builtin_expect((_em & 0xffu) != CELL_OBJECT, 0)) goto L_dar_bail_{loop_top};"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              _eic_{dst} = _em >> 16; memcpy(&_esh_{dst}, _eo_{dst} + 4, 4); }}"
+                );
+            }
+            DecodedOp::GetById { dst, obj, ic, .. } => {
+                let _ = writeln!(
+                    out,
+                    "                            {{ const Pic4 *_p = &ics[{ic}u]; uint32_t _slot;"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              if (__builtin_expect(_p->entries[0].shape_id == _esh_{obj} && (_p->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE, 1)) {{ _slot = _p->entries[0].slot; }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              else if (_p->entries[1].shape_id == _esh_{obj} && (_p->entries[1].kind_epoch & 0xffu) == PIC_OWN_INLINE) {{ _slot = _p->entries[1].slot; }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              else if (_p->entries[2].shape_id == _esh_{obj} && (_p->entries[2].kind_epoch & 0xffu) == PIC_OWN_INLINE) {{ _slot = _p->entries[2].slot; }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              else if (_p->entries[3].shape_id == _esh_{obj} && (_p->entries[3].kind_epoch & 0xffu) == PIC_OWN_INLINE) {{ _slot = _p->entries[3].slot; }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              else goto L_dar_bail_{loop_top};"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              if (__builtin_expect(_slot >= _eic_{obj}, 0)) goto L_dar_bail_{loop_top};"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              uint32_t _psv; memcpy(&_psv, _eo_{obj} + 16 + (size_t)_slot * 4u, 4);"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              if (__builtin_expect((_psv & STAG_MASK) == STAG_SMI, 1)) {{ _d{dst} = (double)((int32_t)_psv >> 3); }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              else if ((_psv & STAG_MASK) == STAG_BOXED_DOUBLE) {{ memcpy(&_d{dst}, cage + (_psv & ~7u) + 8, 8); }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "                              else goto L_dar_bail_{loop_top}; }}"
+                );
+            }
+            _ => {
+                emit_unboxed_body(
+                    out,
+                    view,
+                    core::slice::from_ref(inst),
+                    Some(ra),
+                    "                            ",
+                );
+            }
+        }
+    }
+    let _ = writeln!(out, "                            continue;");
+    let _ = writeln!(out, "                        L_dar_bail_{loop_top}: ;");
+    for &r in carried_nums {
+        let _ = writeln!(out, "                            _d{r} = _snap_{r};");
+    }
+    let _ = writeln!(out, "                            budget -= (_k - _i);");
+    let _ = writeln!(out, "                            _i = _k;");
+    let _ = writeln!(out, "                            _bailed = 1;");
+    let _ = writeln!(out, "                            break;");
+    let _ = writeln!(out, "                        }}");
+    let _ = writeln!(out, "                        if (_bailed) break;");
+    let _ = writeln!(out, "                        _i = _end;");
+    let _ = writeln!(out, "                        budget -= _chunk;");
+    let _ = writeln!(
+        out,
+        "                        if (__builtin_expect(budget == 0u, 0)) {{"
+    );
+    let _ = writeln!(out, "                            r{ra} = f64_to_u64((double)_i);");
+    for &r in carried_nums {
+        let _ = writeln!(out, "                            r{r} = f64_to_u64(_d{r});");
+    }
+    emit_live_spill_line(
+        out,
+        "                            ",
+        live_at_loop_top,
+        loop_top,
+        nregs,
+        frame_backed,
+        prefix,
+    );
+    let _ = writeln!(out, "                            budget = ibex_slow_budget(vm);");
+    let _ = writeln!(
+        out,
+        "                            if (__builtin_expect(budget == 0u, 0)) {{"
+    );
+    let _ = writeln!(out, "                                vm->paused_regs = fp->regs;");
+    let _ = writeln!(out, "                                vm->paused_ics = fm->ics;");
+    let _ = writeln!(out, "                                vm->fuel_budget_left = 0u;");
+    let _ = writeln!(out, "                                return DISPATCH_BUDGET;");
+    let _ = writeln!(out, "                            }}");
+    let _ = writeln!(out, "                            cage = vm->cage_base;");
+    if !frame_backed {
+        for r in live_at_loop_top.iter() {
+            let _ = writeln!(out, "                            r{r} = fp->regs[{r}];");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "                            const uint8_t *_ao2 = cage + (uint32_t)r{arr};"
+    );
+    let _ = writeln!(
+        out,
+        "                            memcpy(&_st_off, _ao2 + 12, 4); _sva_data = cage + _st_off + 16;"
+    );
+    let _ = writeln!(out, "                        }}");
+    let _ = writeln!(out, "                    }}");
+    // Write back committed state and fall through to general body (either for bailout iter `_k` or final iter `_lim - 1`).
+    let _ = writeln!(out, "                    r{ra} = f64_to_u64((double)_i);");
+    for &r in carried_nums {
+        let _ = writeln!(out, "                    r{r} = f64_to_u64(_d{r});");
+    }
+    let _ = writeln!(out, "                    }}");
+    let _ = writeln!(out, "                }}");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
 }
 
 fn emit_live_spill_line(

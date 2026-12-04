@@ -584,7 +584,7 @@ fn emit_inst(
             let _ = writeln!(out, "          uint8_t *_p = cage + _off; uint16_t _ic = _te->inline_cap;");
             let _ = writeln!(out, "          uint32_t _m = CELL_OBJECT | ((uint32_t)_ic << 16), _z = 0u, _pr = vm->object_proto;");
             let _ = writeln!(out, "          memcpy(_p, &_m, 4); memcpy(_p + 4, &_te->shape_id, 4); memcpy(_p + 8, &_z, 4); memcpy(_p + 12, &_pr, 4);");
-            let _ = writeln!(out, "          memcpy(_p + 16, _te->slots, (size_t)_ic * 4u);");
+            let _ = writeln!(out, "          copy_slots_fast(_p + 16, _te->slots, _ic);");
             let _ = writeln!(out, "          r{dst} = PTAG_OBJECT | (uint64_t)_off;");
             let _ = write!(out, "      }} else {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_new_object_buf(vm, {tid}u);"), &format!("r{dst} = _r;"));

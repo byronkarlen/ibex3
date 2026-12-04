@@ -1469,3 +1469,30 @@ console.log(acc + "," + getterCalls + "," + depthHit);
     let actual_prefix = actual.rsplit_once(',').unwrap().0;
     assert_eq!(actual_prefix, expected_prefix);
 }
+
+#[test]
+fn aot_dense_array_read_loop_holes_bailout_and_fuel_parity() {
+    let (dir, rt) = (TempDir::new("dar_bailout"), ensure_aot_rt_lib());
+    let src = r#"const arr = new Array(80);
+for (let i = 0; i < 80; i++) {
+  if (i % 4 === 0) arr[i] = JSON.parse('{"a":1,"b":2,"c":3,"d":4,"x":' + (i + 1) + ',"y":2,"z":3}');
+  else if (i % 4 === 1) { const o = {}; o.a=1; o.b=2; o.c=3; o.d=4; o.x=i+1; o.y=2; o.z=3; arr[i] = o; }
+  else if (i % 4 === 2) arr[i] = { a: 9, b: 8, x: i + 1, y: 2, z: 3 };
+  else arr[i] = { a: 9, b: 8, c: 7, x: i + 1, y: 2, z: 3 };
+}
+delete arr[10]; arr[25] = { x: "10", y: 2, z: 3 }; arr[50] = { a:1,b:2,c:3,d:4,e:5, x: 5, y: 6, z: 7 };
+function sumDense(xs) { let s = 0; const n = xs.length; for (let i = 0; i < n; i++) { const o = xs[i]; s += o.x * o.y + o.z; } return s; }
+const dense = arr.map((x) => x || { a:1,b:2,c:3,d:4,x:1,y:1,z:1 });
+const inh = Object.create({ toJSON() { return "proto-tj"; } }); inh.a = 1;
+const fnTj = function () {}; fnTj.toJSON = function (k) { return "fn:" + k; };
+console.log(sumDense(dense) + "|" + JSON.stringify({ inh, f: fnTj }));"#;
+    let ibc = compile_js(src);
+    assert!(ibex_aot::emit_c_module(&ibc).unwrap().contains("L_dar_bail_"));
+    let ((interp_out, _), bin) = (run_interpreted(&ibc), dir.path().join("dar_bin"));
+    ibex_aot::compile_aot_binary(&ibc, &bin, &CompileAotOptions { rt_lib_path: Some(rt), ubsan: true, ..Default::default() }).unwrap();
+    for args in [&[][..], &["--step-fuel", "7"][..]] {
+        let out = Command::new(&bin).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}

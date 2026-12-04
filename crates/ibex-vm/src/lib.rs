@@ -28,6 +28,7 @@ pub mod intl_bridge;
 pub mod intrinsics;
 pub mod iter_ops;
 pub mod json;
+pub mod json_stringify;
 pub mod modules_rt;
 pub mod object;
 pub mod promise;
