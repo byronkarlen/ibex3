@@ -306,14 +306,17 @@ impl<'a> Lower<'_, '_, 'a> {
                 if y.delegate {
                     return Err(CompileError::new("yield* is unsupported"));
                 }
-                self.emit_suspend(y.argument.as_ref(), dst, y.span.start)?;
+                self.emit_suspend_kind(y.argument.as_ref(), dst, y.span.start, false)?;
             }
             Expression::AwaitExpression(a) => {
-                self.emit_suspend(Some(&a.argument), dst, a.span.start)?;
+                self.emit_suspend_kind(Some(&a.argument), dst, a.span.start, true)?;
             }
             Expression::ImportMeta(_) => {
                 let meta_reg = self.synth_reg(crate::scope::SynthId::ImportMeta)?;
                 self.mov(dst, meta_reg);
+            }
+            Expression::NewTarget(_) => {
+                self.call_builtin(dst, 462, &[])?;
             }
             Expression::ImportExpression(ie) => {
                 self.emit_import_expr(ie, dst)?;

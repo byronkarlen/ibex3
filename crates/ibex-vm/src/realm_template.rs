@@ -8,6 +8,7 @@
 
 use crate::abi::{ArrTmplEntry, ByValEntry, DISPATCH_OK, FuncExecMeta, ObjTmplEntry, Pic4};
 use crate::builtins::BuiltinId;
+use crate::cap_table::{CapCallback, CapSlot, CapTable};
 use crate::collections::SymbolTable;
 use crate::fuel::TURN_IDLE;
 use crate::modules_rt::LoadedModule;
@@ -79,9 +80,15 @@ pub struct RealmTemplate {
     allow_eval: bool,
     rng_state: u64,
     min_heap_bytes: usize,
+    prelude_caps: Vec<CapSlot>,
 }
 
 impl RealmTemplate {
+    /// Static realm-prelude `CapSlot`s captured in this template that must be rebound on reset.
+    #[inline]
+    pub fn prelude_caps(&self) -> &[CapSlot] {
+        &self.prelude_caps
+    }
     /// Minimum `max_heap_bytes` required by a target `Vm` shell to reset from this template.
     #[inline]
     pub fn min_heap_bytes(&self) -> usize {
@@ -125,16 +132,48 @@ impl SlotVisitor for RootRelocator {
     }
 }
 
-fn verify_no_host_caps(vm: &Vm, root_value: Value) -> Result<(), VmError> {
+fn verify_host_caps(
+    vm: &Vm,
+    root_value: Value,
+    allowed_prelude_caps: &[CapSlot],
+) -> Result<(), VmError> {
+    if vm.prelude_cap_invoked {
+        return Err(VmError::Verify(
+            "cannot capture RealmTemplate after a prelude HostCap was invoked during initialization"
+                .into(),
+        ));
+    }
     if root_value.is_host_cap() {
         return Err(VmError::Verify(
             "cannot capture RealmTemplate containing live HostCap values".into(),
         ));
     }
-    if vm.roots.cap_table.live_count() > 0 {
-        return Err(VmError::Verify(
-            "cannot capture RealmTemplate containing live HostCap handles".into(),
-        ));
+    if allowed_prelude_caps.is_empty() {
+        if vm.roots.cap_table.live_count() > 0 {
+            return Err(VmError::Verify(
+                "cannot capture RealmTemplate containing live HostCap handles".into(),
+            ));
+        }
+    } else {
+        let mut seen = HashSet::with_capacity(allowed_prelude_caps.len());
+        for &cap in allowed_prelude_caps {
+            if !seen.insert(cap.slot) {
+                return Err(VmError::Verify(
+                    "duplicate prelude CapSlot passed to capture_realm_template_with_prelude_caps"
+                        .into(),
+                ));
+            }
+            if !vm.roots.cap_table.is_valid(cap) {
+                return Err(VmError::Verify(
+                    "prelude CapSlot is not live in CapTable during capture".into(),
+                ));
+            }
+        }
+        if vm.roots.cap_table.live_count() > allowed_prelude_caps.len() {
+            return Err(VmError::Verify(
+                "cannot capture RealmTemplate containing non-prelude live HostCap handles".into(),
+            ));
+        }
     }
     let mut err: Option<VmError> = None;
     let is_host_cap_sv = |sv: SmallValue| sv.unpack_inline().is_ok_and(|v| v.is_host_cap());
@@ -153,9 +192,14 @@ fn verify_no_host_caps(vm: &Vm, root_value: Value) -> Result<(), VmError> {
             CellKind::NativeFn => {
                 let nf = unsafe { &*(p as *const NativeFnCell) };
                 if nf.header.extra == BuiltinId::InvokeHostCap as u32 {
-                    err = Some(VmError::Verify(
-                        "cannot capture RealmTemplate containing live HostCap handles".into(),
-                    ));
+                    let allowed = allowed_prelude_caps.iter().any(|cap| {
+                        nf.bound_cap == cap.slot && nf.header.aux() == CapTable::gen_tag(cap.generation)
+                    });
+                    if !allowed {
+                        err = Some(VmError::Verify(
+                            "cannot capture RealmTemplate containing live HostCap handles".into(),
+                        ));
+                    }
                 }
             }
             CellKind::Object => {
@@ -223,11 +267,38 @@ impl Vm {
         self.capture_realm_template_with_root(Value::UNDEFINED)
     }
 
+    /// Mint a frozen realm-prelude `HostCap` placeholder before capturing a [`RealmTemplate`].
+    ///
+    /// Invoking this capability during template initialization throws a `TypeError` and
+    /// permanently disqualifies the VM from template capture (LLP 1208 D3). On every
+    /// [`Vm::reset_from_template_with_caps`], the caller binds a fresh per-turn `CapCallback`.
+    pub fn mint_prelude_cap(&mut self, name: &str) -> Result<(Value, CapSlot), VmError> {
+        self.mint_host_cap(
+            name,
+            Box::new(|vm, _slot, _args| {
+                vm.prelude_cap_invoked = true;
+                Err(vm.make_type_error(
+                    "HostCap cannot be invoked during RealmTemplate initialization",
+                ))
+            }),
+        )
+    }
+
     /// Capture an immutable [`RealmTemplate`] alongside one extra rooted `Value` (such as a
     /// module's evaluated export namespace object) returned by [`Vm::reset_from_template_with_root`].
     pub fn capture_realm_template_with_root(
         &mut self,
         root_value: Value,
+    ) -> Result<RealmTemplate, VmError> {
+        self.capture_realm_template_with_prelude_caps(root_value, &[])
+    }
+
+    /// Capture an immutable [`RealmTemplate`] permitting only the declared static realm-prelude
+    /// `HostCap` slots (to be rebound on every [`Vm::reset_from_template_with_caps`]).
+    pub fn capture_realm_template_with_prelude_caps(
+        &mut self,
+        root_value: Value,
+        prelude_caps: &[CapSlot],
     ) -> Result<RealmTemplate, VmError> {
         if self.heap.is_poisoned() {
             return Err(VmError::OutOfMemory);
@@ -265,7 +336,7 @@ impl Vm {
         let relocated_root = self.root_at(saved_root);
         self.pop_roots(saved_root);
         self.sync_state_from_heap();
-        verify_no_host_caps(self, relocated_root)?;
+        verify_host_caps(self, relocated_root, prelude_caps)?;
 
         let template_bytes = self.heap.template_snapshot().to_vec();
         let (old_start, old_in_b, old_slice) = self.heap.old_space_snapshot();
@@ -366,6 +437,7 @@ impl Vm {
             allow_eval: self.allow_eval,
             rng_state: self.rng_state,
             min_heap_bytes,
+            prelude_caps: prelude_caps.to_vec(),
         })
     }
 
@@ -373,7 +445,8 @@ impl Vm {
     /// `Cage`, `reg_stack`, or `frames`.
     ///
     /// Compatible with any target VM whose `max_heap_bytes >= tmpl.min_heap_bytes()`.
-    /// Refuses reset if this VM's heap was terminally poisoned on a prior OOM.
+    /// Refuses reset if this VM's heap was terminally poisoned on a prior OOM or if `tmpl`
+    /// declares prelude `HostCap` slots (use [`Vm::reset_from_template_with_caps`] instead).
     ///
     /// @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — Vm::reset_from_template
     pub fn reset_from_template(&mut self, tmpl: &RealmTemplate) -> Result<(), VmError> {
@@ -386,6 +459,44 @@ impl Vm {
         &mut self,
         tmpl: &RealmTemplate,
     ) -> Result<Value, VmError> {
+        if !tmpl.prelude_caps.is_empty() {
+            return Err(VmError::Verify(
+                "RealmTemplate has prelude HostCap slots; use reset_from_template_with_caps".into(),
+            ));
+        }
+        self.reset_from_template_inner(tmpl)
+    }
+
+    /// Reset this `Vm` shell IN PLACE from `tmpl` and rebind every declared prelude `CapSlot`
+    /// to a fresh per-turn `CapCallback` (LLP 1208 D3).
+    pub fn reset_from_template_with_caps(
+        &mut self,
+        tmpl: &RealmTemplate,
+        bindings: Vec<(CapSlot, CapCallback)>,
+    ) -> Result<Value, VmError> {
+        if bindings.len() != tmpl.prelude_caps.len() {
+            return Err(VmError::Verify(format!(
+                "prelude HostCap binding count mismatch: expected {}, got {}",
+                tmpl.prelude_caps.len(),
+                bindings.len()
+            )));
+        }
+        for &(slot, _) in &bindings {
+            if !tmpl.prelude_caps.contains(&slot) {
+                return Err(VmError::Verify(format!(
+                    "unexpected prelude CapSlot ({}, gen {}) not declared in RealmTemplate",
+                    slot.slot, slot.generation
+                )));
+            }
+        }
+        let root_val = self.reset_from_template_inner(tmpl)?;
+        for (slot, cb) in bindings {
+            self.roots.cap_table.bind_prelude_slot(slot, cb)?;
+        }
+        Ok(root_val)
+    }
+
+    fn reset_from_template_inner(&mut self, tmpl: &RealmTemplate) -> Result<Value, VmError> {
         if self.heap.is_poisoned() || self.heap.max_heap_bytes < tmpl.min_heap_bytes() {
             return Err(VmError::OutOfMemory);
         }
@@ -458,6 +569,8 @@ impl Vm {
         self.iter_result_shape = tmpl.iter_result_shape;
         self.match_props_shape = 0;
         self.fast_array_iter_epoch = 0;
+        self.construct_targets.clear();
+        self.prelude_cap_invoked = false;
         self.fast_array_iter_ok = false;
         self.regexp_test_epoch = 0;
         self.regexp_test_ok = false;

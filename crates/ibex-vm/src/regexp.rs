@@ -614,10 +614,10 @@ impl Compiler {
                     }
                 }
                 let cap_range = capture_range(inner);
-                // Bounded repetitions: unroll up to 256 (error cleanly above to prevent silent miscompilation).
+                // Bounded repetitions: unroll up to 1024 (error cleanly above to prevent silent miscompilation).
                 let unroll_min = *min;
-                if unroll_min > 256 {
-                    self.error = Some(format!("RegExp quantifier minimum {unroll_min} exceeds limit (256)"));
+                if unroll_min > 1024 {
+                    self.error = Some(format!("RegExp quantifier minimum {unroll_min} exceeds limit (1024)"));
                     return;
                 }
                 for _ in 0..unroll_min {
@@ -630,8 +630,8 @@ impl Compiler {
                     Some(mx) if mx <= unroll_min => {}
                     Some(mx) => {
                         let extra = mx - unroll_min;
-                        if extra > 256 {
-                            self.error = Some(format!("RegExp quantifier range {extra} exceeds limit (256)"));
+                        if extra > 1024 {
+                            self.error = Some(format!("RegExp quantifier range {extra} exceeds limit (1024)"));
                             return;
                         }
                         for _ in 0..extra {

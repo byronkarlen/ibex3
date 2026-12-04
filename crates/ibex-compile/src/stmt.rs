@@ -576,9 +576,7 @@ impl<'a> Lower<'_, '_, 'a> {
     /// @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — direct for..of IR lowering
     fn for_of(&mut self, statement: &ForOfStatement<'a>) -> Result<()> {
         if statement.r#await {
-            return Err(CompileError::new(
-                "for await requires an async iterator driver",
-            ));
+            return self.for_await(statement);
         }
         let spill_mark = self.spill_mark();
         let mark = self.mark();

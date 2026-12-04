@@ -5,6 +5,7 @@
 pub mod admit;
 mod aggregate;
 mod arguments;
+mod async_gen;
 pub mod cap_manifest;
 mod cjs;
 mod class;
@@ -29,6 +30,7 @@ mod resolver_graph;
 mod resumable;
 mod resumable_scope;
 mod scope;
+mod spill;
 mod spread;
 mod stmt;
 mod ts;

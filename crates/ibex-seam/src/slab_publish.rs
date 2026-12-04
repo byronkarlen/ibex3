@@ -320,14 +320,17 @@ fn is_fast_shape_match(vm: &Vm, row_val: Value, shape_id: u32) -> Option<HeapPtr
         return None;
     }
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() == Some(CellKind::Object) && hdr.extra == shape_id {
+    if hdr.kind() == Some(CellKind::Object)
+        && hdr.extra == shape_id
+        && !vm.shapes.has_accessor(hdr.extra)
+    {
         Some(ptr)
     } else {
         None
     }
 }
 
-fn format_js_exc(vm: &Vm, exc: Value) -> String {
+pub(crate) fn format_js_exc(vm: &Vm, exc: Value) -> String {
     if let Some(s) = as_str_cow(vm, exc) {
         return s.into_owned();
     }

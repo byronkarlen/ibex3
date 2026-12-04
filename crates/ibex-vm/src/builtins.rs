@@ -9,7 +9,9 @@ use crate::object::{
     array_get, array_has, array_len, array_pop, array_push, array_set, array_set_length,
     freeze_object, get_prop_by_atom, is_object_frozen, prototype_of, to_int32, value_to_number,
 };
-use crate::string::{heap_string_to_rust, js_f64_to_string, js_str_to_f64, value_to_bool};
+use crate::string::{
+    heap_string_to_rust, js_f64_to_radix_string, js_f64_to_string, js_str_to_f64, value_to_bool,
+};
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell, OutOfMemory, TypedArrayKind};
 use ibex_value::{HeapPtr32, HostCap, Value};
@@ -1425,6 +1427,19 @@ pub fn call_builtin(
         BuiltinId::IteratorNext => crate::iter_ops::step_iterator_obj(vm, this_val),
         BuiltinId::RegExpLitTest => crate::iter_ops::builtin_regexp_lit_test(vm, args),
         BuiltinId::ArrayAppendIterable => crate::iter_ops::builtin_array_append_iterable(vm, args),
+        BuiltinId::ObjectDefineProps => {
+            let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let props = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            crate::descriptor::builtin_define_properties(vm, obj, props)
+        }
+        BuiltinId::ObjectGetOwnPropDescs => {
+            let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
+            crate::descriptor::builtin_get_own_property_descriptors(vm, obj)
+        }
+        BuiltinId::WebApi => crate::web_apis::dispatch_web_api(vm, bound_cap, this_val, args),
+        BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
+            crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
+        }
         other => crate::builtins_extra::call_builtin_extra(vm, other, this_val, args),
     }
 }
@@ -1433,53 +1448,6 @@ pub fn call_builtin(
 pub fn make_host_cap_fn(vm: &mut Vm, name: &str, cap: HostCap) -> Result<Value, OutOfMemory> {
     let ptr = alloc_native_fn(vm, BuiltinId::InvokeHostCap as u32, name, cap.0)?;
     Ok(Value::from_object(ptr))
-}
-
-fn js_f64_to_radix_string(n: f64, radix: u32) -> String {
-    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    if n.is_nan() { return "NaN".to_owned(); }
-    if n.is_infinite() { return if n.is_sign_negative() { "-Infinity" } else { "Infinity" }.to_owned(); }
-    if n == 0.0 { return "0".to_owned(); }
-    let neg = n.is_sign_negative();
-    let v = n.abs();
-    let int_part = v.trunc();
-    let frac_part = v - int_part;
-    let r = radix as f64;
-    let mut int_digits = Vec::new();
-    if int_part == 0.0 {
-        int_digits.push(b'0');
-    } else if int_part <= 9_007_199_254_740_992.0 {
-        let mut x = int_part as u64;
-        while x > 0 {
-            int_digits.push(DIGITS[(x % radix as u64) as usize]);
-            x /= radix as u64;
-        }
-        int_digits.reverse();
-    } else {
-        let mut x = int_part;
-        while x >= 1.0 {
-            let q = (x / r).floor();
-            let rem = ((x - q * r).round() as isize).clamp(0, radix as isize - 1) as usize;
-            int_digits.push(DIGITS[rem]);
-            x = q;
-        }
-        int_digits.reverse();
-    }
-    let mut out = String::with_capacity(int_digits.len() + 24);
-    if neg { out.push('-'); }
-    out.push_str(core::str::from_utf8(&int_digits).unwrap_or("0"));
-    if frac_part > 0.0 {
-        out.push('.');
-        let mut f = frac_part;
-        for _ in 0..54 {
-            f *= r;
-            let d = (f.floor() as usize).min(radix as usize - 1);
-            out.push(DIGITS[d] as char);
-            f -= d as f64;
-            if f <= f64::EPSILON { break; }
-        }
-    }
-    out
 }
 
 #[allow(dead_code)]

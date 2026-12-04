@@ -1091,7 +1091,12 @@ pub unsafe extern "C" fn ibex_slow_construct(
             heap_args = scope.slice_to_vec(h_args);
             &heap_args
         };
+        let expected_fp = unsafe { scope.vm_ref().state.fp.add(1) as usize };
+        let nt_root = scope.vm().push_root(callee_live);
+        scope.vm().construct_targets.push((expected_fp, nt_root));
         let res = scope.vm().call_value(callee_live, inst_v, live_args);
+        scope.vm().construct_targets.pop();
+        scope.vm().pop_roots(nt_root);
         let inst_live = scope.get(h_inst);
         return match res {
             Ok(v) if v.is_object() => v.raw(),

@@ -210,22 +210,29 @@ impl<'a> Lower<'_, '_, 'a> {
         if let Some(sym) = symbol
             && self.analysis.owners.contains_key(&sym)
         {
-            let reg = self.cell(sym)?;
-            if self.analysis.resumable_boxed_lets.contains(&sym) {
-                let box_reg = if self.is_resumable_boxed_owner_or_driver(sym) {
-                    let b = self.alloc()?;
-                    self.emit(Opcode::LoadCell, &[b, reg]);
-                    b
+            if let Some(slot) = self.frame_spill.binding_slot(sym) {
+                let boxed = self.is_array_boxed(sym);
+                if self.analysis.resumable_boxed_lets.contains(&sym) {
+                    let reg = self.alloc()?;
+                    self.read_frame_spill(reg, slot)?;
+                    self.load_boxed_let(dst, sym, reg)?;
+                } else if self.analysis.is_cell(sym) {
+                    let cell = self.alloc()?;
+                    self.read_frame_spill(cell, slot)?;
+                    self.emit_cell_load(dst, cell, boxed)?;
                 } else {
-                    reg
-                };
-                let zero = self.alloc()?;
-                self.emit(Opcode::LoadZero, &[zero]);
-                self.emit(Opcode::GetByVal, &[dst, box_reg, zero]);
-            } else if self.analysis.is_cell(sym) {
-                self.emit(Opcode::LoadCell, &[dst, reg]);
+                    self.read_frame_spill(dst, slot)?;
+                }
             } else {
-                self.mov(dst, reg);
+                let reg = self.cell(sym)?;
+                let boxed = self.is_array_boxed(sym);
+                if self.analysis.resumable_boxed_lets.contains(&sym) {
+                    self.load_boxed_let(dst, sym, reg)?;
+                } else if self.analysis.is_cell(sym) {
+                    self.emit_cell_load(dst, reg, boxed)?;
+                } else {
+                    self.mov(dst, reg);
+                }
             }
         } else {
             // Read global property safely without throwing ReferenceError if undeclared.

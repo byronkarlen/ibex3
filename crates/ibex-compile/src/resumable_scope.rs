@@ -8,8 +8,11 @@ use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::SymbolId;
 
 use crate::{
-    CompileError, Result,
-    scope::{Analysis, AsyncHelpers, GenHelpers, ResumableInfo, ResumableKind, SynthId, Unit},
+    Result,
+    scope::{
+        Analysis, AsyncGenHelpers, AsyncHelpers, GenHelpers, ResumableInfo, ResumableKind, SynthId,
+        Unit,
+    },
 };
 
 impl<'a> Analysis<'a> {
@@ -21,7 +24,7 @@ impl<'a> Analysis<'a> {
                     found.push((id as u16, ResumableKind::Async, false));
                 }
                 Unit::Function(f) if f.r#async && f.generator => {
-                    return Err(CompileError::new("async generators are unsupported"));
+                    found.push((id as u16, ResumableKind::AsyncGenerator, false));
                 }
                 Unit::Function(f) if f.generator => {
                     found.push((id as u16, ResumableKind::Generator, false));
@@ -111,10 +114,16 @@ impl<'a> Analysis<'a> {
 
         let mut has_gen = false;
         let mut has_async = false;
+        let mut has_async_gen = false;
         for (outer_id, kind, defer_params) in found {
             match kind {
                 ResumableKind::Generator => has_gen = true,
                 ResumableKind::Async => has_async = true,
+                ResumableKind::AsyncGenerator => {
+                    has_gen = true;
+                    has_async = true;
+                    has_async_gen = true;
+                }
             }
             let driver_id = self.push_helper_unit(Unit::ResumableDriver(outer_id));
             let uses_this = uses_this_set.contains(&outer_id);
@@ -197,6 +206,25 @@ impl<'a> Analysis<'a> {
             });
             self.atoms
                 .extend(["Promise", "resolve", "then", "value", "done"].map(str::to_string));
+        }
+        if has_async_gen {
+            let next = self.push_helper_unit(Unit::AsyncGenNext);
+            let ret = self.push_helper_unit(Unit::AsyncGenReturn);
+            let throw = self.push_helper_unit(Unit::AsyncGenThrow);
+            let run = self.push_helper_unit(Unit::AsyncGenRun);
+            let executor = self.push_helper_unit(Unit::AsyncGenExecutor);
+            let step = self.push_helper_unit(Unit::AsyncGenStep);
+            self.async_gen_helpers = Some(AsyncGenHelpers {
+                next,
+                ret,
+                throw,
+                run,
+                executor,
+                step,
+            });
+            self.atoms.extend(
+                ["asyncIterator", "next", "return", "throw", "value", "done"].map(str::to_string),
+            );
         }
         if has_gen || has_async {
             self.atoms.extend(

@@ -50,6 +50,7 @@ pub mod string_ops;
 pub mod typed_array;
 pub mod vm;
 pub mod weakref;
+pub mod web_apis;
 
 #[cfg(test)]
 mod object_tests;

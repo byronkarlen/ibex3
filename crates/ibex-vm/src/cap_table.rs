@@ -224,6 +224,48 @@ impl CapTable {
         self.epoch = RevocationEpoch(1);
         self.live_count = 0;
     }
+
+    /// Rebind a known prelude `CapSlot` at its exact `(slot, generation)` after a
+    /// `RealmTemplate` reset so frozen `NativeFnCell` handles in the restored heap
+    /// dispatch to `callback` with zero heap mutation.
+    pub(crate) fn bind_prelude_slot(
+        &mut self,
+        handle: CapSlot,
+        callback: CapCallback,
+    ) -> Result<(), VmError> {
+        let idx = handle.slot as usize;
+        if idx >= self.entries.len() {
+            let old_len = self.entries.len();
+            self.entries.resize_with(idx + 1, || CapEntry {
+                generation: 1,
+                epoch: self.epoch,
+                alive: false,
+                revoked: true,
+                gc_marked: false,
+                callback: None,
+            });
+            for gap in old_len..idx {
+                self.free_list.push(gap as u32);
+            }
+        } else {
+            self.free_list.retain(|&s| s != handle.slot);
+        }
+        let e = &mut self.entries[idx];
+        if e.alive {
+            return Err(VmError::Verify(format!(
+                "duplicate prelude CapSlot binding for slot {}",
+                handle.slot
+            )));
+        }
+        e.generation = handle.generation;
+        e.epoch = self.epoch;
+        e.alive = true;
+        e.revoked = false;
+        e.gc_marked = false;
+        e.callback = Some(callback);
+        self.live_count += 1;
+        Ok(())
+    }
 }
 
 impl Vm {
