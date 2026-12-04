@@ -6,7 +6,7 @@ use crate::string::{fnv1a_bytes, heap_string_to_rust, string_parts};
 use crate::vm::Vm;
 use ibex_heap::{
     CellHeader, CellKind, FLAG_EXTERNAL, FLAG_TWO_BYTE, LARGE_PAYLOAD_THRESHOLD, OutOfMemory,
-    StringExternalCell, StringInlineCell, string_inline_size,
+    StringExternalCell, StringInlineCell, StringSliceCell, string_inline_size,
 };
 use ibex_value::{HeapPtr32, Value};
 
@@ -334,6 +334,44 @@ pub fn string_slice(
                 }
                 Err(_) => Err(vm.make_range_error("oom")),
             };
+        }
+        // Zero-copy `StringSlice` fast path for slices >= 64 bytes: O(1) 24-byte cell with
+        // flattened root parent (depth <= 1), zero memcpy, and zero hashing.
+        let src_byte_len = if is_two_byte { sub_len * 2 } else { sub_len };
+        if src_byte_len >= 64 {
+            let saved = vm.push_root(this_val);
+            let dst_ptr = vm.alloc_gc(core::mem::size_of::<StringSliceCell>()).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("oom")
+            })?;
+            let src_ptr = vm.root_at(saved).as_ptr().unwrap();
+            let (root_parent, base_off) = unsafe {
+                let sp = vm.heap.ptr_to_raw(src_ptr);
+                let shdr = *(sp as *const CellHeader);
+                if shdr.kind() == Some(CellKind::StringSlice) {
+                    let sc = &*(sp as *const StringSliceCell);
+                    (sc.parent, sc.byte_offset)
+                } else {
+                    (src_ptr, 0)
+                }
+            };
+            let new_off = base_off + (if is_two_byte { start * 2 } else { start }) as u32;
+            unsafe {
+                let cell = vm.heap.ptr_to_raw(dst_ptr) as *mut StringSliceCell;
+                (*cell).header = CellHeader::new(
+                    CellKind::StringSlice,
+                    if is_two_byte { FLAG_TWO_BYTE } else { 0 },
+                    0,
+                    sub_len as u32,
+                );
+                (*cell).hash = 0;
+                (*cell).byte_offset = new_off;
+                (*cell).byte_len = src_byte_len as u32;
+                (*cell).parent = root_parent;
+            }
+            vm.heap.write_barrier_ptr(dst_ptr, root_parent);
+            vm.pop_roots(saved);
+            return Ok(Value::from_string(dst_ptr));
         }
         // If slicing a 2-byte string yields purely Latin-1 code units (<= 0xFF), store as compact
         // 1-byte string (half the bytes + matches 1-byte hashes & fast equality!).

@@ -31,7 +31,7 @@ fn string_cell_parts(vm: &Vm, val: Value) -> Option<(&[u8], bool)> {
     let hdr = unsafe { *(raw as *const CellHeader) };
     if !matches!(
         hdr.kind(),
-        Some(CellKind::StringInline | CellKind::StringExternal)
+        Some(CellKind::StringInline | CellKind::StringExternal | CellKind::StringSlice)
     ) {
         return None;
     }

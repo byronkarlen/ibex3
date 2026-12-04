@@ -6,7 +6,7 @@
 use crate::cell::{
     ArrayCell, CellHeader, CellKind, ClosureCell, CollectionCell, FLAG_MARKED, FLAG_WEAK_ENTRIES,
     NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell, SmallValueArrayCell,
-    TypedArrayCell, UpvalCell, WeakRefCell,
+    StringSliceCell, TypedArrayCell, UpvalCell, WeakRefCell,
 };
 use crate::gc::{SlotVisitor, TEMPLATE_END};
 use ibex_value::{HeapPtr32, SmallValue};
@@ -92,6 +92,10 @@ pub unsafe fn scan_cell_pointers(cage_base: *mut u8, cell: HeapPtr32, v: &mut dy
         | CellKind::StringInline
         | CellKind::StringExternal
         | CellKind::DoubleArray => {}
+        CellKind::StringSlice => {
+            let s = unsafe { &mut *(p as *mut StringSliceCell) };
+            v.visit_ptr(&mut s.parent);
+        }
         CellKind::Object => {
             let obj = unsafe { &mut *(p as *mut ObjectCell) };
             v.visit_ptr(&mut obj.overflow);
@@ -253,4 +257,66 @@ pub(crate) unsafe fn resolve_weak_refs_after_major(
         cleared += 1;
     }
     cleared
+}
+
+/// Turn-scoped host arena backing zero-copy ASCII nursery strings and COW buffers.
+pub struct HostArena {
+    pub bytes: Vec<Box<[u8]>>,
+    pub(crate) slabs: Vec<Vec<u8>>,
+    pub total_bytes: usize,
+    allocated_bytes: usize,
+}
+
+impl HostArena {
+    pub fn new() -> Self {
+        Self { bytes: Vec::new(), slabs: Vec::new(), total_bytes: 0, allocated_bytes: 0 }
+    }
+
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize { self.allocated_bytes }
+
+    #[inline]
+    pub(crate) fn additional_bytes_for_slice(&self, len: usize) -> usize {
+        if len > 32 * 1024 {
+            len
+        } else if self.slabs.last().is_none_or(|s| s.capacity() - s.len() < len) {
+            64 * 1024
+        } else {
+            0
+        }
+    }
+
+    pub fn push_bytes(&mut self, data: Box<[u8]>) -> (*const u8, usize) {
+        let ptr = data.as_ptr();
+        let len = data.len();
+        self.total_bytes += len;
+        self.allocated_bytes += len;
+        self.bytes.push(data);
+        (ptr, len)
+    }
+
+    /// Copy `data` into a contiguous 64 KiB arena slab without per-string `malloc` overhead.
+    /// Returned pointer stays pinned for the lifetime of this `HostArena` (slabs never reallocate).
+    #[inline]
+    pub fn push_slice(&mut self, data: &[u8]) -> (*const u8, usize) {
+        let len = data.len();
+        if len > 32 * 1024 {
+            return self.push_bytes(data.to_vec().into_boxed_slice());
+        }
+        if self.slabs.last().is_none_or(|s| s.capacity() - s.len() < len) {
+            self.slabs.push(Vec::with_capacity(64 * 1024));
+            self.allocated_bytes += 64 * 1024;
+        }
+        let slab = self.slabs.last_mut().unwrap();
+        let off = slab.len();
+        slab.extend_from_slice(data);
+        self.total_bytes += len;
+        (unsafe { slab.as_ptr().add(off) }, len)
+    }
+}
+
+impl Default for HostArena {
+    fn default() -> Self {
+        Self::new()
+    }
 }

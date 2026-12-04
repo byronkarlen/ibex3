@@ -671,13 +671,10 @@ pub fn get_prop_result(
             lookup_proto_chain(vm, receiver, proto, atom, pic, shape_id)
         }
         Some(CellKind::Array) => {
-            if atom == vm.wk.length {
-                return Ok(Value::from_f64(hdr.extra as f64));
-            }
-            let (arr_props, arr_proto) = unsafe {
-                let a = &*(raw as *const ArrayCell);
-                (a.props, a.proto)
-            };
+            if atom == vm.wk.length { return Ok(Value::from_f64(hdr.extra as f64)); }
+            if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
+                && crate::array::array_has(vm, ptr, i as usize) { return Ok(crate::array::array_get(vm, ptr, i as usize)); }
+            let (arr_props, arr_proto) = unsafe { let a = &*(raw as *const ArrayCell); (a.props, a.proto) };
             if !arr_props.is_null() {
                 let ps =
                     unsafe { (*(vm.heap.ptr_to_raw(arr_props) as *const ObjectCell)).header.extra };
@@ -700,9 +697,8 @@ pub fn get_prop_result(
             if atom == vm.wk.byte_offset {
                 return Ok(Value::from_f64(if detached { 0.0 } else { ta.byte_offset as f64 }));
             }
-            if atom == vm.wk.buffer {
-                return Ok(Value::from_object(ta.buffer));
-            }
+            if atom == vm.wk.buffer { return Ok(Value::from_object(ta.buffer)); }
+            if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) { return Ok(crate::typed_array::typed_array_get(vm, ptr, i as usize)); }
             let proto = ta.proto;
             lookup_proto_chain(vm, receiver, proto, atom, None, 0)
         }
@@ -1100,6 +1096,7 @@ pub fn put_prop_with_ic(
                 }
                 return Err(vm.make_range_error("Invalid array length"));
             }
+            if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) { return crate::array::array_set(vm, ptr, i as usize, val).map_err(|_| vm.make_range_error("out of memory")); }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
             if !props.is_null() {
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
@@ -1238,9 +1235,9 @@ pub fn has_prop_by_atom(vm: &Vm, receiver: Value, atom: u32) -> bool {
                 cur = unsafe { (*(raw as *const ObjectCell)).proto };
             }
             Some(CellKind::Array) => {
-                if atom == vm.wk.length {
-                    return true;
-                }
+                if atom == vm.wk.length { return true; }
+                if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
+                    && crate::array::array_has(vm, cur, i as usize) { return true; }
                 let arr = unsafe { &*(raw as *const ArrayCell) };
                 if !arr.props.is_null() {
                     let ps = unsafe {

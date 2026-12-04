@@ -4,7 +4,7 @@
 
 use crate::builtins::BuiltinId;
 use crate::collections::{
-    PRIVATE_KEY_PREFIX, collect_iterable, parse_symbol_prop_key, same_value, symbol_to_prop_key,
+    PRIVATE_KEY_PREFIX, parse_symbol_prop_key, same_value, symbol_to_prop_key,
 };
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_push, delete_prop_by_atom,
@@ -348,15 +348,11 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             let list = args.get(2).copied().unwrap_or(Value::UNDEFINED);
             let saved = vm.push_root(target);
             vm.push_root(this_arg);
-            let call_args = if list.is_undefined() || list.is_null() {
-                Vec::new()
-            } else {
-                match collect_iterable(vm, list) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        vm.pop_roots(saved);
-                        return Err(e);
-                    }
+            let call_args = match crate::builtins::create_list_from_array_like(vm, list) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.pop_roots(saved);
+                    return Err(e);
                 }
             };
             let t_live = vm.root_at(saved);

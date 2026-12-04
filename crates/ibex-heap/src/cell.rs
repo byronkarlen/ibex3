@@ -54,6 +54,7 @@ pub enum CellKind {
     RegExp = 20,
     Proxy = 21,
     WeakRef = 22,
+    StringSlice = 23,
 }
 
 impl CellKind {
@@ -82,6 +83,7 @@ impl CellKind {
             20 => Some(Self::RegExp),
             21 => Some(Self::Proxy),
             22 => Some(Self::WeakRef),
+            23 => Some(Self::StringSlice),
             _ => None,
         }
     }
@@ -221,6 +223,15 @@ pub struct StringExternalCell {
     pub data_ptr: *const u8,
     pub byte_len: u32,
     pub pad: u32,
+}
+
+#[repr(C)]
+pub struct StringSliceCell {
+    pub header: CellHeader, // flags & FLAG_TWO_BYTE, extra = utf16 code units
+    pub hash: u32,
+    pub byte_offset: u32,
+    pub byte_len: u32,
+    pub parent: HeapPtr32, // always points to a root StringInline or StringExternal cell
 }
 
 #[repr(C)]
@@ -388,6 +399,7 @@ pub unsafe fn cell_byte_size(cell_ptr: *const u8) -> usize {
             string_inline_size(s.byte_len as usize)
         }
         CellKind::StringExternal => core::mem::size_of::<StringExternalCell>(),
+        CellKind::StringSlice => core::mem::size_of::<StringSliceCell>(),
         CellKind::Closure => closure_size(hdr.aux()),
         CellKind::UpvalCell => core::mem::size_of::<UpvalCell>(),
         CellKind::NativeFn => core::mem::size_of::<NativeFnCell>(),
@@ -413,6 +425,7 @@ const _: () = {
     assert!(core::mem::size_of::<ArrayCell>() == 24);
     assert!(core::mem::size_of::<StringInlineCell>() == 16);
     assert!(core::mem::size_of::<StringExternalCell>() == 32);
+    assert!(core::mem::size_of::<StringSliceCell>() == 24);
     assert!(core::mem::size_of::<ClosureCell>() == 24);
     assert!(core::mem::size_of::<UpvalCell>() == 16);
     assert!(core::mem::size_of::<NativeFnCell>() == 24);

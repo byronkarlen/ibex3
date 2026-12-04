@@ -43,67 +43,7 @@ pub struct ExternalPayload {
     pub live: bool,
 }
 
-/// Turn-scoped host arena backing zero-copy ASCII nursery strings and COW buffers.
-pub struct HostArena {
-    pub bytes: Vec<Box<[u8]>>,
-    slabs: Vec<Vec<u8>>,
-    pub total_bytes: usize,
-    allocated_bytes: usize,
-}
-
-impl HostArena {
-    pub fn new() -> Self {
-        Self { bytes: Vec::new(), slabs: Vec::new(), total_bytes: 0, allocated_bytes: 0 }
-    }
-
-    #[inline]
-    pub fn allocated_bytes(&self) -> usize { self.allocated_bytes }
-
-    #[inline]
-    fn additional_bytes_for_slice(&self, len: usize) -> usize {
-        if len > 32 * 1024 {
-            len
-        } else if self.slabs.last().is_none_or(|s| s.capacity() - s.len() < len) {
-            64 * 1024
-        } else {
-            0
-        }
-    }
-
-    pub fn push_bytes(&mut self, data: Box<[u8]>) -> (*const u8, usize) {
-        let ptr = data.as_ptr();
-        let len = data.len();
-        self.total_bytes += len;
-        self.allocated_bytes += len;
-        self.bytes.push(data);
-        (ptr, len)
-    }
-
-    /// Copy `data` into a contiguous 64 KiB arena slab without per-string `malloc` overhead.
-    /// Returned pointer stays pinned for the lifetime of this `HostArena` (slabs never reallocate).
-    #[inline]
-    pub fn push_slice(&mut self, data: &[u8]) -> (*const u8, usize) {
-        let len = data.len();
-        if len > 32 * 1024 {
-            return self.push_bytes(data.to_vec().into_boxed_slice());
-        }
-        if self.slabs.last().is_none_or(|s| s.capacity() - s.len() < len) {
-            self.slabs.push(Vec::with_capacity(64 * 1024));
-            self.allocated_bytes += 64 * 1024;
-        }
-        let slab = self.slabs.last_mut().unwrap();
-        let off = slab.len();
-        slab.extend_from_slice(data);
-        self.total_bytes += len;
-        (unsafe { slab.as_ptr().add(off) }, len)
-    }
-}
-
-impl Default for HostArena {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub use crate::gc_telemetry::HostArena;
 
 /// Generational heap state. Hot fields (`cage_base`, `nursery_ptr`, `nursery_limit`) are kept
 /// accessible for `dispatch.c` inline bump allocation.
@@ -123,8 +63,10 @@ pub struct Heap {
     old_limit: u32,
     /// Remembered old-gen cell offsets that may point into the nursery.
     remembered: Vec<u32>,
-    /// External >16 KiB payloads tracked against the realm byte cap.
+    /// External payloads tracked against the realm byte cap + O(1) slot freelist.
     externals: Vec<ExternalPayload>,
+    external_free: Vec<u32>,
+    external_gc_threshold: usize,
     external_bytes: usize,
     /// Auxiliary realm memory charged to the unified cap (register stack, shape/IC tables, etc.).
     aux_bytes: usize,
@@ -181,6 +123,8 @@ impl Heap {
             old_limit: old_a_start + old_space_size,
             remembered: Vec::with_capacity(256),
             externals: Vec::new(),
+            external_free: Vec::new(),
+            external_gc_threshold: 4096,
             external_bytes: 0,
             aux_bytes: 0,
             host_arena: None,
@@ -330,7 +274,7 @@ impl Heap {
         let arena_bytes = self
             .host_arena
             .as_ref()
-            .map_or(0, |a| a.allocated_bytes.max(a.total_bytes));
+            .map_or(0, |a| a.allocated_bytes().max(a.total_bytes));
         (self.template_ptr as usize)
             + nursery_used
             + old_used
@@ -446,6 +390,7 @@ impl Heap {
         if self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes
             || (self.external_bytes > 0
                 && self.external_bytes.saturating_add(data.len()) > high_water)
+            || (self.external_free.is_empty() && self.externals.len() >= self.external_gc_threshold)
         {
             self.collect_major(roots)?;
         }
@@ -466,9 +411,9 @@ impl Heap {
         let len = data.len();
         let ptr = data.as_mut_ptr();
         self.external_bytes += len;
-        if let Some((i, slot)) = self.externals.iter_mut().enumerate().find(|(_, e)| !e.live) {
-            *slot = ExternalPayload { data, marked: false, live: true };
-            return Ok((i as u32, ptr));
+        if let Some(id) = self.external_free.pop() {
+            self.externals[id as usize] = ExternalPayload { data, marked: false, live: true };
+            return Ok((id, ptr));
         }
         let id = self.externals.len() as u32;
         self.externals.push(ExternalPayload { data, marked: false, live: true });
@@ -490,6 +435,7 @@ impl Heap {
         self.external_bytes = self.external_bytes.saturating_sub(ext.data.len());
         ext.live = false;
         ext.marked = false;
+        self.external_free.push(id);
         Some(core::mem::replace(&mut ext.data, Box::new([])))
     }
 
@@ -998,19 +944,24 @@ impl Heap {
         }
         roots.finish_major_gc(true);
 
-        // Sweep unmarked external >16 KiB payloads.
-        let mut new_ext_bytes = 0usize;
+        // Sweep unmarked external payloads, trim trailing dead slots, and rebuild O(1) freelist.
+        let (mut new_ext_bytes, mut live_count) = (0usize, 0usize);
         for ext in &mut self.externals {
-            if ext.live {
-                if ext.marked {
-                    new_ext_bytes += ext.data.len();
-                } else {
-                    ext.live = false;
-                    ext.data = Box::new([]);
-                }
+            if ext.live && ext.marked {
+                new_ext_bytes += ext.data.len();
+                live_count += 1;
+            } else if ext.live {
+                ext.live = false;
+                ext.data = Box::new([]);
             }
         }
+        while self.externals.last().is_some_and(|e| !e.live) { self.externals.pop(); }
+        self.external_free.clear();
+        for (i, ext) in self.externals.iter().enumerate() {
+            if !ext.live { self.external_free.push(i as u32); }
+        }
         self.external_bytes = new_ext_bytes;
+        self.external_gc_threshold = (live_count * 2).max(4096);
 
         // Poison retired from-space & nursery in debug/stress mode; release OS pages in release!
         // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — poison retired semi-space
@@ -1358,6 +1309,12 @@ impl Heap {
         self.host_arena = None;
         self.aux_bytes = 0;
         self.externals = externals;
+        self.external_free.clear();
+        let mut live_ext = 0usize;
+        for (i, e) in self.externals.iter().enumerate() {
+            if e.live { live_ext += 1; } else { self.external_free.push(i as u32); }
+        }
+        self.external_gc_threshold = (live_ext * 2).max(4096);
         self.external_bytes = ext_bytes;
         if let Some(src_start) = relocate_from {
             let src_end = src_start + old_bytes.len() as u32;

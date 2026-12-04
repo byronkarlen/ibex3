@@ -148,7 +148,18 @@ impl Parser {
             }
             _ => {
                 let u = self.bump().unwrap();
-                Ast::Lit(u)
+                if self.unicode()
+                    && (0xD800..=0xDBFF).contains(&u)
+                    && let Some(lo) = self.peek().filter(|&x| (0xDC00..=0xDFFF).contains(&x))
+                {
+                    self.pos += 1;
+                    let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                    let mut cc = CharClass::new(false);
+                    cc.add_cp(cp, self.icase());
+                    Ast::Class(cc)
+                } else {
+                    Ast::Lit(u)
+                }
             }
         };
         if matches!(atom, Ast::WordBoundary(_)) {
@@ -270,13 +281,13 @@ impl Parser {
         };
         let icase = self.icase();
         let mut cc = CharClass::new(negated);
-        let mut pending: Option<u16> = None;
+        let mut pending: Option<u32> = None;
 
         while let Some(u) = self.peek() {
             if u == b']' as u16 {
                 self.pos += 1;
                 if let Some(p) = pending {
-                    cc.add_unit(p, icase);
+                    cc.add_cp(p, icase);
                 }
                 return Ok(Ast::Class(cc));
             }
@@ -289,25 +300,32 @@ impl Parser {
                     if lo > hi {
                         return Err("Range out of order in RegExp character class".into());
                     }
-                    cc.add_range(lo, hi, icase);
+                    cc.add_cp_range(lo, hi, icase);
                 } else {
-                    cc.add_unit(lo, icase);
+                    cc.add_cp(lo, icase);
                     cc.add_unit(b'-' as u16, icase);
                 }
                 continue;
             }
             if let Some(p) = pending.take() {
-                cc.add_unit(p, icase);
+                cc.add_cp(p, icase);
             }
             pending = self.parse_class_atom(&mut cc, icase)?;
         }
         Err("Unterminated RegExp character class".into())
     }
 
-    fn parse_class_atom(&mut self, cc: &mut CharClass, _icase: bool) -> Result<Option<u16>, String> {
+    fn parse_class_atom(&mut self, cc: &mut CharClass, _icase: bool) -> Result<Option<u32>, String> {
         let u = self.bump().ok_or_else(|| "Unexpected end of character class".to_string())?;
         if u != b'\\' as u16 {
-            return Ok(Some(u));
+            if self.unicode() && (0xD800..=0xDBFF).contains(&u)
+                && let Some(lo) = self.peek().filter(|&x| (0xDC00..=0xDFFF).contains(&x))
+            {
+                self.pos += 1;
+                let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                return Ok(Some(cp));
+            }
+            return Ok(Some(u as u32));
         }
         let esc = self.bump().ok_or_else(|| "Trailing backslash in RegExp".to_string())?;
         match esc {
@@ -341,7 +359,7 @@ impl Parser {
                     cc.unicode_props.push((prop, neg));
                     Ok(None)
                 } else {
-                    Ok(Some(c))
+                    Ok(Some(c as u32))
                 }
             }
             c if c == b'b' as u16 => Ok(Some(0x0008)),
@@ -388,11 +406,20 @@ impl Parser {
                 }
                 Ok(Ast::Backref(n))
             }
-            _ => Ok(Ast::Lit(self.decode_char_escape(esc)?)),
+            _ => {
+                let cp = self.decode_char_escape(esc)?;
+                if cp <= 0xFFFF {
+                    Ok(Ast::Lit(cp as u16))
+                } else {
+                    let mut cc = CharClass::new(false);
+                    cc.add_cp(cp, self.icase());
+                    Ok(Ast::Class(cc))
+                }
+            }
         }
     }
 
-    fn decode_char_escape(&mut self, esc: u16) -> Result<u16, String> {
+    fn decode_char_escape(&mut self, esc: u16) -> Result<u32, String> {
         match esc {
             c if c == b'n' as u16 => Ok(0x000A),
             c if c == b'r' as u16 => Ok(0x000D),
@@ -406,16 +433,16 @@ impl Parser {
                         || (b'A' as u16..=b'Z' as u16).contains(&ch))
                 {
                     self.pos += 1;
-                    Ok(ch % 32)
+                    Ok((ch % 32) as u32)
                 } else {
-                    Ok(b'c' as u16)
+                    Ok(b'c' as u32)
                 }
             }
             c if c == b'x' as u16 => {
                 if let Some(v) = self.read_hex(2) {
-                    Ok(v as u16)
+                    Ok(v)
                 } else {
-                    Ok(b'x' as u16)
+                    Ok(b'x' as u32)
                 }
             }
             c if c == b'u' as u16 => {
@@ -434,17 +461,17 @@ impl Parser {
                     }
                     if count > 0 && self.peek() == Some(b'}' as u16) && v <= 0x10FFFF {
                         self.pos += 1;
-                        return Ok(v as u16);
+                        return Ok(v);
                     }
                     self.pos = save;
                 }
                 if let Some(v) = self.read_hex(4) {
-                    Ok(v as u16)
+                    Ok(v)
                 } else {
-                    Ok(b'u' as u16)
+                    Ok(b'u' as u32)
                 }
             }
-            other => Ok(other),
+            other => Ok(other as u32),
         }
     }
 

@@ -1,0 +1,308 @@
+use super::*;
+use crate::format::{Emitter, FuncBuild, ModuleBuilder};
+
+fn build_single_fn(num_regs: u16, num_upvalues: u16, code: Vec<u8>) -> Vec<u8> {
+    let mut mb = ModuleBuilder::new();
+    let name = mb.intern_string("main");
+    let fid = mb.add_function(FuncBuild {
+        name_str: name,
+        num_regs,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues,
+        flags: 0,
+        code,
+        handlers: vec![],
+    });
+    mb.set_entry(fid as u32);
+    mb.finish()
+}
+
+#[test]
+fn rejects_non_cell_operands_for_load_and_store_cell() {
+    // LoadCell on plain integer register
+    let mut e = Emitter::new();
+    e.emit_u8_i8(Opcode::LoadI8, 0, 42);
+    e.emit_u8_u8(Opcode::LoadCell, 1, 0);
+    e.emit_u8(Opcode::Ret, 1);
+    let bytes = build_single_fn(2, 0, e.finish());
+    let view = verify_module_header(&bytes).unwrap();
+    assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.cell_type");
+
+    // StoreCell on plain integer register
+    let mut e2 = Emitter::new();
+    e2.emit_u8_i8(Opcode::LoadI8, 0, 7);
+    e2.emit_u8_u8(Opcode::StoreCell, 0, 0);
+    e2.emit_u8(Opcode::Ret, 0);
+    let bytes2 = build_single_fn(2, 0, e2.finish());
+    let view2 = verify_module_header(&bytes2).unwrap();
+    assert_eq!(verify_function(&view2, 0).unwrap_err().kind, "inst.cell_type");
+
+    // Cell leaking directly to Ret
+    let mut e3 = Emitter::new();
+    e3.emit_u8_i8(Opcode::LoadI8, 0, 7);
+    e3.emit_u8_u8(Opcode::NewCell, 1, 0);
+    e3.emit_u8(Opcode::Ret, 1);
+    let bytes3 = build_single_fn(2, 0, e3.finish());
+    let view3 = verify_module_header(&bytes3).unwrap();
+    assert_eq!(verify_function(&view3, 0).unwrap_err().kind, "inst.cell_escape");
+}
+
+#[test]
+fn rejects_invalid_closure_and_put_own_by_slot_operands() {
+    // SetClosureUpval on non-closure
+    let mut e = Emitter::new();
+    e.emit_u8_i8(Opcode::LoadI8, 0, 1);
+    e.emit_u8_u8_u8(Opcode::SetClosureUpval, 0, 0, 0);
+    e.emit_u8(Opcode::Ret, 0);
+    let bytes = build_single_fn(2, 0, e.finish());
+    let view = verify_module_header(&bytes).unwrap();
+    assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.closure_type");
+
+    // PutOwnBySlot on non-object
+    let mut e2 = Emitter::new();
+    e2.emit_u8_i8(Opcode::LoadI8, 0, 1);
+    e2.emit_u8_u8_u8(Opcode::PutOwnBySlot, 0, 0, 0);
+    e2.emit_u8(Opcode::Ret, 0);
+    let bytes2 = build_single_fn(2, 0, e2.finish());
+    let view2 = verify_module_header(&bytes2).unwrap();
+    assert_eq!(verify_function(&view2, 0).unwrap_err().kind, "inst.object_type");
+
+    // Entry function declaring upvalues
+    let mut e3 = Emitter::new();
+    e3.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    e3.emit_u8(Opcode::Ret, 0);
+    let bytes3 = build_single_fn(1, 1, e3.finish());
+    let view3 = verify_module_header(&bytes3).unwrap();
+    assert_eq!(
+        verify_function(&view3, 0).unwrap_err().kind,
+        "func.entry_upvals"
+    );
+}
+
+#[test]
+fn enforces_closure_capture_layout_and_cell_upvalue_initialization() {
+    let make_mod = |outer_builder: &dyn Fn(&mut Emitter, u16)| -> Vec<u8> {
+        let mut mb = ModuleBuilder::new();
+        let s_inner = mb.intern_string("inner");
+        let s_main = mb.intern_string("main");
+        // inner reads upval 0 as an UpvalCell
+        let mut ei = Emitter::new();
+        ei.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        ei.emit_u8_u8(Opcode::LoadCell, 1, 0);
+        ei.emit_u8(Opcode::Ret, 1);
+        let inner = mb.add_function(FuncBuild {
+            name_str: s_inner,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: ei.finish(),
+            handlers: vec![],
+        });
+        let mut em = Emitter::new();
+        outer_builder(&mut em, inner);
+        let main = mb.add_function(FuncBuild {
+            name_str: s_main,
+            num_regs: 4,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: em.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(main as u32);
+        mb.finish()
+    };
+
+    // 1. NewClosure allocates 0 slots for 1-upvalue target -> rejected.
+    let b1 = make_mod(&|em, inner| {
+        em.emit_u8_u16_u8(Opcode::NewClosure, 0, inner, 0);
+        em.emit_u8(Opcode::Ret, 0);
+    });
+    let v1 = verify_module_header(&b1).unwrap();
+    assert_eq!(verify_function(&v1, 1).unwrap_err().kind, "inst.upval");
+
+    // 2. SetClosureUpval writes slot 1 into 1-slot closure -> rejected.
+    let b2 = make_mod(&|em, inner| {
+        em.emit_u8_i8(Opcode::LoadI8, 0, 1);
+        em.emit_u8_u8(Opcode::NewCell, 1, 0);
+        em.emit_u8_u16_u8(Opcode::NewClosure, 2, inner, 1);
+        em.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 1, 1);
+        em.emit_u8(Opcode::Ret, 2);
+    });
+    let v2 = verify_module_header(&b2).unwrap();
+    assert_eq!(verify_function(&v2, 1).unwrap_err().kind, "inst.upval");
+
+    // 3. SetClosureUpval writes non-cell into cell-demanding upvalue 0 -> rejected.
+    let b3 = make_mod(&|em, inner| {
+        em.emit_u8_i8(Opcode::LoadI8, 0, 99);
+        em.emit_u8_u16_u8(Opcode::NewClosure, 1, inner, 1);
+        em.emit_u8_u8_u8(Opcode::SetClosureUpval, 1, 0, 0);
+        em.emit_u8(Opcode::Ret, 1);
+    });
+    let v3 = verify_module_header(&b3).unwrap();
+    assert_eq!(verify_function(&v3, 1).unwrap_err().kind, "inst.cell_type");
+
+    // 4. NewClosure1 passes non-cell into cell-demanding upvalue 0 -> rejected.
+    let b4 = make_mod(&|em, inner| {
+        em.emit_u8_i8(Opcode::LoadI8, 0, 99);
+        em.emit_raw(&[Opcode::NewClosure1 as u8, 1, inner as u8, (inner >> 8) as u8, 0]);
+        em.emit_u8(Opcode::Ret, 1);
+    });
+    let v4 = verify_module_header(&b4).unwrap();
+    assert_eq!(verify_function(&v4, 1).unwrap_err().kind, "inst.cell_type");
+
+    // 5. Closure escapes before required cell upvalue 0 is initialized -> rejected.
+    let b5 = make_mod(&|em, inner| {
+        em.emit_u8_u16_u8(Opcode::NewClosure, 0, inner, 1);
+        em.emit_u8(Opcode::Ret, 0);
+    });
+    let v5 = verify_module_header(&b5).unwrap();
+    assert_eq!(
+        verify_function(&v5, 1).unwrap_err().kind,
+        "inst.closure_uninit"
+    );
+
+    // 6. Valid NewCell + NewClosure + SetClosureUpval -> accepted!
+    let b6 = make_mod(&|em, inner| {
+        em.emit_u8_i8(Opcode::LoadI8, 0, 7);
+        em.emit_u8_u8(Opcode::NewCell, 1, 0);
+        em.emit_u8_u16_u8(Opcode::NewClosure, 2, inner, 1);
+        em.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 0, 1);
+        em.emit_u8(Opcode::Ret, 2);
+    });
+    let v6 = verify_module_header(&b6).unwrap();
+    verify_function(&v6, 1).expect("valid closure must pass");
+    verify_function(&v6, 0).expect("valid inner must pass");
+}
+
+#[test]
+fn aristotle_bc_verifier_counterexamples() {
+    // Counterexample 1: exception handler try_end landing mid-instruction (pc 1 inside 3-byte LoadI8).
+    let mut mb1 = ModuleBuilder::new();
+    let s_main = mb1.intern_string("main");
+    let mut em1 = Emitter::new();
+    em1.emit_u8_i8(Opcode::LoadI8, 0, 1); // pc 0..3
+    let handler_pc = em1.pos() as u32; // pc 3
+    em1.emit_u8(Opcode::Ret, 0);
+    mb1.add_function(FuncBuild {
+        name_str: s_main,
+        num_regs: 1,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code: em1.finish(),
+        handlers: vec![crate::format::ExceptionHandler {
+            try_start: 0,
+            try_end: 1, // mid-instruction inside LoadI8!
+            handler_pc,
+            exc_reg: 0,
+            pad: 0,
+        }],
+    });
+    let b1 = mb1.finish();
+    let v1 = verify_module_header(&b1).unwrap();
+    assert_eq!(verify_function(&v1, 0).unwrap_err().kind, "func.exc");
+
+    // Counterexample 2: function code range exceeding header.code_len (even if bytes exist past code_off).
+    let mut mb2 = ModuleBuilder::new();
+    let s_main2 = mb2.intern_string("main");
+    let mut em2 = Emitter::new();
+    em2.emit_u8_i8(Opcode::LoadI8, 0, 1);
+    em2.emit_u8(Opcode::Ret, 0);
+    mb2.add_function(FuncBuild {
+        name_str: s_main2,
+        num_regs: 1,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code: em2.finish(),
+        handlers: vec![],
+    });
+    let mut b2 = mb2.finish();
+    // Patch header.code_len (at offset 56) to 0 while function meta still claims code_len > 0.
+    b2[56..60].copy_from_slice(&0u32.to_le_bytes());
+    let v2 = verify_module_header(&b2).unwrap();
+    assert_eq!(v2.header.code_len, 0);
+    assert_eq!(verify_function(&v2, 0).unwrap_err().kind, "func.code");
+
+    // Counterexample 3: meta.name_str out of bounds (>= header.num_strings).
+    let mut mb3 = ModuleBuilder::new();
+    let mut em3 = Emitter::new();
+    em3.emit0(Opcode::RetUndef);
+    mb3.add_function(FuncBuild {
+        name_str: 1_000_000,
+        num_regs: 1,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code: em3.finish(),
+        handlers: vec![],
+    });
+    let b3 = mb3.finish();
+    let v3 = verify_module_header(&b3).unwrap();
+    assert_eq!(verify_function(&v3, 0).unwrap_err().kind, "func.name_str");
+}
+
+#[test]
+fn infallible_closure_init_inside_try_verifies() {
+    // Regression test: `NewClosure` + `SetClosureUpval` inside an enclosing `try` handler
+    // (e.g. nested `for-of` loops) must NOT trigger spurious `inst.closure_uninit` edges.
+    let mut mb = ModuleBuilder::new();
+    let s_main = mb.intern_string("main");
+    let s_child = mb.intern_string("child");
+
+    let mut em_child = Emitter::new();
+    em_child.emit_u8_u8(Opcode::GetUpval, 0, 0);
+    em_child.emit_u8_u8(Opcode::LoadCell, 1, 0);
+    em_child.emit_u8(Opcode::Ret, 1);
+    let child = mb.add_function(FuncBuild {
+        name_str: s_child,
+        num_regs: 2,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 1,
+        flags: 0,
+        code: em_child.finish(),
+        handlers: vec![],
+    });
+
+    let mut em = Emitter::new();
+    em.emit_u8_i8(Opcode::LoadI8, 0, 1);
+    em.emit_u8_u8(Opcode::NewCell, 1, 0);
+    let try_start = em.pos() as u32;
+    em.emit_u8_u16_u8(Opcode::NewClosure, 2, child, 1);
+    em.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 0, 1);
+    let (j_start, j_patch) = em.emit_jmp(Opcode::Jmp);
+    let catch_pc = em.pos() as u32;
+    em.emit_u8(Opcode::Ret, 3);
+    let done_pc = em.pos();
+    em.patch_i16(j_start, j_patch, done_pc);
+    em.emit_u8(Opcode::Ret, 2);
+    let main = mb.add_function(FuncBuild {
+        name_str: s_main,
+        num_regs: 4,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code: em.finish(),
+        handlers: vec![crate::format::ExceptionHandler {
+            try_start,
+            try_end: catch_pc,
+            handler_pc: catch_pc,
+            exc_reg: 3,
+            pad: 0,
+        }],
+    });
+    mb.set_entry(main as u32);
+    let bytes = mb.finish();
+    let v = verify_module_header(&bytes).unwrap();
+    verify_function(&v, main as u32).expect("infallible closure init inside try must verify");
+}

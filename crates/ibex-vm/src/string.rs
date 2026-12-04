@@ -5,7 +5,7 @@
 
 use ibex_heap::{
     CellHeader, CellKind, FLAG_EXTERNAL, FLAG_TWO_BYTE, Heap, LARGE_PAYLOAD_THRESHOLD, OutOfMemory,
-    RootVisitor, StringExternalCell, StringInlineCell, string_inline_size,
+    RootVisitor, StringExternalCell, StringInlineCell, StringSliceCell, string_inline_size,
 };
 use ibex_value::{HeapPtr32, Value};
 use std::collections::HashMap;
@@ -173,26 +173,44 @@ pub unsafe fn heap_string_index_of(
 /// Read the raw payload slice, `is_two_byte`, `utf16_len`, and `hash` of any heap string cell.
 ///
 /// # Safety
-/// `ptr` must point to a valid `StringInline` or `StringExternal` cell inside `cage_base`.
+/// `ptr` must point to a valid `StringInline`, `StringExternal`, or `StringSlice` cell inside `cage_base`.
 #[inline]
 pub unsafe fn string_parts<'a>(cage_base: *const u8, ptr: HeapPtr32) -> (&'a [u8], bool, u32, u32) {
     let p = unsafe { cage_base.add(ptr.raw() as usize) };
     let hdr = unsafe { *(p as *const CellHeader) };
     let is_two_byte = (hdr.flags() & FLAG_TWO_BYTE) != 0;
     let utf16_len = hdr.extra;
-    if hdr.kind() == Some(CellKind::StringInline) {
-        let s = unsafe { &*(p as *const StringInlineCell) };
-        let raw = unsafe {
-            core::slice::from_raw_parts(
-                p.add(core::mem::size_of::<StringInlineCell>()),
-                s.byte_len as usize,
-            )
-        };
-        (raw, is_two_byte, utf16_len, s.hash)
-    } else {
-        let s = unsafe { &*(p as *const StringExternalCell) };
-        let raw = unsafe { core::slice::from_raw_parts(s.data_ptr, s.byte_len as usize) };
-        (raw, is_two_byte, utf16_len, s.hash)
+    match hdr.kind() {
+        Some(CellKind::StringInline) => {
+            let s = unsafe { &*(p as *const StringInlineCell) };
+            let raw = unsafe {
+                core::slice::from_raw_parts(
+                    p.add(core::mem::size_of::<StringInlineCell>()),
+                    s.byte_len as usize,
+                )
+            };
+            (raw, is_two_byte, utf16_len, s.hash)
+        }
+        Some(CellKind::StringSlice) => {
+            let s = unsafe { &*(p as *const StringSliceCell) };
+            let pp = unsafe { cage_base.add(s.parent.raw() as usize) };
+            let phdr = unsafe { *(pp as *const CellHeader) };
+            let parent_base = if phdr.kind() == Some(CellKind::StringInline) {
+                unsafe { pp.add(core::mem::size_of::<StringInlineCell>()) }
+            } else {
+                let pe = unsafe { &*(pp as *const StringExternalCell) };
+                pe.data_ptr
+            };
+            let raw = unsafe {
+                core::slice::from_raw_parts(parent_base.add(s.byte_offset as usize), s.byte_len as usize)
+            };
+            (raw, is_two_byte, utf16_len, s.hash)
+        }
+        _ => {
+            let s = unsafe { &*(p as *const StringExternalCell) };
+            let raw = unsafe { core::slice::from_raw_parts(s.data_ptr, s.byte_len as usize) };
+            (raw, is_two_byte, utf16_len, s.hash)
+        }
     }
 }
 

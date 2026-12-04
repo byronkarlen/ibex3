@@ -861,26 +861,42 @@ pub fn call_builtin(
             vm.call_value(this_val, arg0, rest)
         }
         BuiltinId::FunctionApply => {
-            if arg1.is_object() {
-                let ptr = arg1.as_ptr().unwrap();
-                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-                if hdr.kind() == Some(CellKind::Array) {
-                    let len = array_len(vm, ptr);
-                    if len <= 8 {
-                        let mut buf = [Value::UNDEFINED; 8];
-                        for (i, slot) in buf.iter_mut().enumerate().take(len) {
-                            *slot = array_get(vm, ptr, i);
-                        }
-                        return vm.call_value(this_val, arg0, &buf[..len]);
-                    }
-                    let mut call_args = Vec::with_capacity(len);
-                    for i in 0..len {
-                        call_args.push(array_get(vm, ptr, i));
-                    }
-                    return vm.call_value(this_val, arg0, &call_args);
-                }
+            if arg1.is_undefined() || arg1.is_null() {
+                return vm.call_value(this_val, arg0, &[]);
             }
-            vm.call_value(this_val, arg0, &[])
+            if !arg1.is_object() {
+                return Err(vm.make_type_error("CreateListFromArrayLike called on non-object"));
+            }
+            let ptr = arg1.as_ptr().unwrap();
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+            if hdr.kind() == Some(CellKind::Array) {
+                let len = array_len(vm, ptr);
+                if len <= 8 {
+                    let mut buf = [Value::UNDEFINED; 8];
+                    for (i, slot) in buf.iter_mut().enumerate().take(len) {
+                        *slot = array_get(vm, ptr, i);
+                    }
+                    return vm.call_value(this_val, arg0, &buf[..len]);
+                }
+                let mut call_args = Vec::with_capacity(len);
+                for i in 0..len {
+                    call_args.push(array_get(vm, ptr, i));
+                }
+                return vm.call_value(this_val, arg0, &call_args);
+            }
+            let saved = vm.push_root(this_val);
+            vm.push_root(arg0);
+            let call_args = match create_list_from_array_like(vm, arg1) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.pop_roots(saved);
+                    return Err(e);
+                }
+            };
+            let fn_live = vm.root_at(saved);
+            let this_live = vm.root_at(saved + 1);
+            vm.pop_roots(saved);
+            vm.call_value(fn_live, this_live, &call_args)
         }
 
         // ArrayBuffer & TypedArrays
@@ -1078,6 +1094,82 @@ pub fn call_builtin(
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
         }
         other => crate::builtins_extra::call_builtin_extra(vm, other, this_val, args),
+    }
+}
+
+/// ES2024 §7.3.19 `CreateListFromArrayLike(obj)`: converts an `Array`, `TypedArray`, or any
+/// array-like object (`{ length, 0, 1, ... }`) into a `Vec<Value>` with GC-safe rooting.
+pub(crate) fn create_list_from_array_like(vm: &mut Vm, arg_array: Value) -> Result<Vec<Value>, Value> {
+    const MAX_APPLY_ARGS: usize = 262_144;
+    if !arg_array.is_object() {
+        return Err(vm.make_type_error("CreateListFromArrayLike called on non-object"));
+    }
+    let ptr = arg_array.as_ptr().unwrap();
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    match hdr.kind() {
+        Some(CellKind::Array) => {
+            let len = array_len(vm, ptr);
+            if len > MAX_APPLY_ARGS {
+                return Err(vm.make_range_error("Maximum call stack size exceeded"));
+            }
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(array_get(vm, ptr, i));
+            }
+            Ok(out)
+        }
+        Some(CellKind::TypedArray) => {
+            let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::TypedArrayCell) };
+            let len = crate::typed_array::typed_array_effective_len(vm, ta);
+            if len > MAX_APPLY_ARGS {
+                return Err(vm.make_range_error("Maximum call stack size exceeded"));
+            }
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(crate::typed_array::typed_array_get(vm, ptr, i));
+            }
+            Ok(out)
+        }
+        _ => {
+            let r_arr = vm.push_root(arg_array);
+            let len_atom = vm.roots.atoms.intern("length");
+            let arr_live = vm.root_at(r_arr);
+            let len_val = match crate::object::get_prop_result(vm, arr_live, len_atom, None) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.pop_roots(r_arr);
+                    return Err(e);
+                }
+            };
+            let n = value_to_number(vm, len_val);
+            let len = if n.is_nan() || n <= 0.0 {
+                0usize
+            } else if n > MAX_APPLY_ARGS as f64 {
+                vm.pop_roots(r_arr);
+                return Err(vm.make_range_error("Maximum call stack size exceeded"));
+            } else {
+                n as usize
+            };
+            let base_roots = r_arr + 1;
+            for i in 0..len {
+                let atom = vm.roots.atoms.intern(&i.to_string());
+                let arr_now = vm.root_at(r_arr);
+                let elem = match crate::object::get_prop_result(vm, arr_now, atom, None) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.pop_roots(r_arr);
+                        return Err(e);
+                    }
+                };
+                vm.push_root(elem);
+            }
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(vm.root_at(base_roots + i));
+            }
+            vm.pop_roots(r_arr);
+            Ok(out)
+        }
     }
 }
 

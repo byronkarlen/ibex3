@@ -152,6 +152,7 @@ pub struct CharClass {
     pub negated: bool,
     pub ascii_bits: [u64; 2], // Fast 128-bit ASCII lookup table!
     pub ranges: Vec<(u16, u16)>,
+    pub astral_ranges: Vec<(u32, u32)>,
     pub specials: u8, // bit0=\d, bit1=\D, bit2=\w, bit3=\W, bit4=\s, bit5=\S
     pub unicode_props: Vec<(UnicodeProperty, bool)>,
 }
@@ -162,8 +163,28 @@ impl CharClass {
             negated,
             ascii_bits: [0, 0],
             ranges: Vec::new(),
+            astral_ranges: Vec::new(),
             specials: 0,
             unicode_props: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_cp(&mut self, cp: u32, icase: bool) {
+        if cp <= 0xFFFF {
+            self.add_unit(cp as u16, icase);
+        } else {
+            self.astral_ranges.push((cp, cp));
+        }
+    }
+
+    pub(crate) fn add_cp_range(&mut self, lo: u32, hi: u32, icase: bool) {
+        if hi <= 0xFFFF {
+            self.add_range(lo as u16, hi as u16, icase);
+        } else if lo > 0xFFFF {
+            self.astral_ranges.push((lo, hi));
+        } else {
+            self.add_range(lo as u16, 0xFFFF, icase);
+            self.astral_ranges.push((0x10000, hi));
         }
     }
 
@@ -253,6 +274,9 @@ impl CharClass {
         // Supplementary code points are never ASCII, never in BMP ranges, and never \d/\w/\s,
         // so only \D (bit 1), \W (bit 3), \S (bit 5) or Unicode properties match before negation.
         let mut hit = (self.specials & (2 | 8 | 32)) != 0;
+        if !hit && !self.astral_ranges.is_empty() {
+            hit = self.astral_ranges.iter().any(|&(lo, hi)| cp >= lo && cp <= hi);
+        }
         if !hit && !self.unicode_props.is_empty() {
             hit = self.matches_unicode_props(cp, icase);
         }
@@ -753,6 +777,7 @@ fn is_anchored_start(ast: &Ast, multiline: bool) -> bool {
     match ast {
         Ast::AnchorStart => true,
         Ast::Seq(items) => items.first().is_some_and(|x| is_anchored_start(x, false)),
+        Ast::Alt(branches) => !branches.is_empty() && branches.iter().all(|b| is_anchored_start(b, false)),
         Ast::Group { inner, .. } => is_anchored_start(inner, false),
         _ => false,
     }
@@ -1244,5 +1269,22 @@ mod tests {
         }
         assert_eq!(indices, vec![0, 2]);
         vm.pop_roots(r_reu);
+    }
+
+    #[test]
+    fn regexp_astral_unicode_ranges_and_anchored_alt() {
+        let emoji_src = r"(?:[0-9#*]\uFE0F?\u20E3|[\u{1F1E6}-\u{1F1FF}]{2}|\p{Extended_Pictographic}\uFE0F?[\u{1F3FB}-\u{1F3FF}]?(?:[\u{E0020}-\u{E007E}]+\u{E007F})?(?:\u200D\p{Extended_Pictographic}\uFE0F?[\u{1F3FB}-\u{1F3FF}]?)*)";
+        let re = compile_regexp(emoji_src, FLAG_U | FLAG_Y).expect("emoji regex must compile");
+        for sample in ["🇺🇸", "👋🏽", "👩‍💻", "🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}"] {
+            let units: Vec<u16> = sample.encode_utf16().collect();
+            let raw: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let m = re.exec_at(RegExpInput::Utf16(&raw), 0).unwrap().expect("must match emoji");
+            assert_eq!((m.start, m.end), (0, units.len()), "full match for {sample}");
+        }
+        // Anchored alternation (`^a|^b`) must set `anchored_start` so failed match does not rescan.
+        let anchored = compile_regexp(r"^\b_foo|^\*bar", 0).unwrap();
+        assert!(anchored.anchored_start, "all-anchored alternation must set anchored_start");
+        let unanchored = compile_regexp(r"^foo|bar", 0).unwrap();
+        assert!(!unanchored.anchored_start);
     }
 }

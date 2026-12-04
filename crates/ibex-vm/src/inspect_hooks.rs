@@ -13,7 +13,7 @@ use ibex_heap::{
     ArrayBufferCell, ArrayCell, BigIntCell, CellHeader, CellKind, ClosureCell, CollectionCell,
     FLAG_EXTERNAL, FLAG_HOST_ARENA, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell,
     ProxyCell, RegExpCell, RootVisitor, SlotVisitor, SmallValueArrayCell, StringExternalCell,
-    TypedArrayCell, TypedArrayKind, UpvalCell, WeakRefCell, align8, cell_byte_size,
+    StringSliceCell, TypedArrayCell, TypedArrayKind, UpvalCell, WeakRefCell, align8, cell_byte_size,
     gc::scan_cell_pointers,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
@@ -186,7 +186,10 @@ impl Vm {
         }
         let raw = self.heap.ptr_to_raw(ptr);
         let hdr = unsafe { *(raw as *const CellHeader) };
-        if matches!(hdr.kind(), Some(CellKind::StringInline | CellKind::StringExternal)) {
+        if matches!(
+            hdr.kind(),
+            Some(CellKind::StringInline | CellKind::StringExternal | CellKind::StringSlice)
+        ) {
             Some(unsafe { heap_string_to_rust(self.heap.cage_base(), ptr) })
         } else {
             None
@@ -700,7 +703,7 @@ impl Vm {
                 }
             }
             CellKind::Array => (HeapNodeKind::Array, "Array".to_owned()),
-            CellKind::StringInline => {
+            CellKind::StringInline | CellKind::StringSlice => {
                 let s = unsafe { heap_string_to_rust(self.heap.cage_base(), ptr) };
                 (HeapNodeKind::String, truncate_label(&s, 64))
             }
@@ -980,6 +983,10 @@ impl Vm {
 
         match cell_kind {
             CellKind::BoxedDouble | CellKind::StringInline | CellKind::DoubleArray => {}
+            CellKind::StringSlice => {
+                let cell = unsafe { &*(raw as *const StringSliceCell) };
+                emit_cell(HeapEdgeKind::Internal, HeapEdgeLabel::Name("parent"), cell.parent);
+            }
             CellKind::StringExternal => {
                 let cell = unsafe { &*(raw as *const StringExternalCell) };
                 if (hdr.flags() & FLAG_EXTERNAL) != 0 && live_externals.contains(&cell.ext_id) {

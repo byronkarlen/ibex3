@@ -18,8 +18,8 @@ use ibex_heap::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
     CollectionCell, DoubleArrayCell, ExternalPayload, FLAG_EXTERNAL, FLAG_FORWARDED,
     FLAG_HOST_ARENA, FLAG_TWO_BYTE, NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell,
-    SmallValueArrayCell, StringExternalCell, StringInlineCell, TEMPLATE_END, TypedArrayCell,
-    UpvalCell, WeakRefCell, align8,
+    SmallValueArrayCell, StringExternalCell, StringInlineCell, StringSliceCell, TEMPLATE_END,
+    TypedArrayCell, UpvalCell, WeakRefCell, align8,
 };
 use ibex_value::{
     ETAG_BOOL, ETAG_EMPTY, ETAG_HOST_CAP, ETAG_MASK, ETAG_NULL, ETAG_SYMBOL, ETAG_UNDEFINED,
@@ -213,6 +213,7 @@ fn scan_live_cells_for_snapshot(vm: &Vm) -> Result<Vec<HeapPtr32>, VmError> {
             | CellKind::Array
             | CellKind::StringInline
             | CellKind::StringExternal
+            | CellKind::StringSlice
             | CellKind::ArrayBuffer
             | CellKind::TypedArray
             | CellKind::BigInt
@@ -525,7 +526,7 @@ fn is_object_family(kind: CellKind) -> bool {
 
 #[inline]
 fn is_string_kind(kind: CellKind) -> bool {
-    matches!(kind, CellKind::StringInline | CellKind::StringExternal)
+    matches!(kind, CellKind::StringInline | CellKind::StringExternal | CellKind::StringSlice)
 }
 
 fn typed_array_elem_size(kind: u16) -> Result<u32, VmError> {
@@ -789,6 +790,14 @@ fn validate_snapshot_image(
                     }
                     core::mem::size_of::<StringExternalCell>()
                 }
+                CellKind::StringSlice => {
+                    if off + 24 > buf.len() { return Err(VmError::Verify("truncated IBS0 StringSlice".into())); }
+                    let bl = rd_u32_le(buf, off + 16);
+                    if if (flags & FLAG_TWO_BYTE) != 0 { (bl & 1) != 0 || bl / 2 != extra } else { bl != extra } {
+                        return Err(VmError::Verify("inconsistent IBS0 StringSlice len".into()));
+                    }
+                    core::mem::size_of::<StringSliceCell>()
+                }
                 CellKind::Closure => core::mem::size_of::<ClosureCell>() + (aux as usize) * 4,
                 CellKind::UpvalCell => core::mem::size_of::<UpvalCell>(),
                 CellKind::NativeFn => {
@@ -918,6 +927,15 @@ fn validate_snapshot_image(
             | CellKind::StringExternal
             | CellKind::ArrayBuffer
             | CellKind::BigInt => {}
+            CellKind::StringSlice => {
+                let (bo, bl, parent) = (rd_u32_le(buf, off + 12), rd_u32_le(buf, off + 16), rd_ptr(buf, off + 20)?);
+                validate_ptr_kind(&cells, parent, false, |k| matches!(k, CellKind::StringInline | CellKind::StringExternal), "StringSlice.parent")?;
+                let pcell = &cells[&parent.raw()];
+                let pbuf = if pcell.in_old { old_bytes } else { tpl };
+                let (pf, cf) = (rd_u32_le(pbuf, pcell.slice_off) & FLAG_TWO_BYTE, rd_u32_le(buf, off) & FLAG_TWO_BYTE);
+                let pb = if pf != 0 { pcell.extra.saturating_mul(2) } else { pcell.extra };
+                if pf != cf || bo.checked_add(bl).is_none_or(|e| e > pb) { return Err(verr("IBS0 StringSlice out of parent bounds")); }
+            }
             CellKind::Object => {
                 if (cell.extra as usize) >= shapes.shapes.len() {
                     return Err(verr("IBS0 Object shape_id out of bounds"));
