@@ -239,11 +239,20 @@ impl<'a> Lower<'_, '_, 'a> {
                 }));
         let mut swapped_upvals: Vec<(SynthId, u8)> = Vec::new();
         for synth in class_synths {
+            let boxed = self.is_synth_array_boxed(synth);
             if let Some(&reg) = self.synth_locals.get(&synth) {
                 let m = self.mark();
                 let undef = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[undef]);
-                self.emit(Opcode::NewCell, &[reg, undef]);
+                self.emit_cell_new(reg, undef, boxed)?;
+                self.release(m);
+            } else if let Some(&slot) = self.frame_spill.synths.get(&synth) {
+                let m = self.mark();
+                let undef = self.alloc()?;
+                let cell = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[undef]);
+                self.emit_cell_new(cell, undef, boxed)?;
+                self.write_frame_spill(slot, cell)?;
                 self.release(m);
             } else if self.is_resumable()
                 && !class_header_suspends
@@ -253,7 +262,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 let m = self.mark();
                 let undef = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[undef]);
-                self.emit(Opcode::NewCell, &[fresh, undef]);
+                self.emit_cell_new(fresh, undef, boxed)?;
                 self.release(m);
                 self.synth_upvalues.insert(synth, fresh);
                 swapped_upvals.push((synth, old_reg));

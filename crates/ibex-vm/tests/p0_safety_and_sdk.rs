@@ -140,3 +140,51 @@ fn repeated_define_property_on_dict_object_does_not_clone_shapes_or_bypass_heap_
         "expected < 100 new shapes after 1200 dict defineProperty updates, got delta={delta}"
     );
 }
+
+#[test]
+fn yield_star_sync_and_async_and_locale_case_work() {
+    let out = eval_js(
+        r#"
+        function* inner() {
+          const a = yield 1;
+          try {
+            const b = yield a + 10;
+            return b * 2;
+          } catch (e) {
+            yield "caught:" + e;
+            return 99;
+          }
+        }
+        function* outer() {
+          const r = yield* inner();
+          yield r;
+          yield* [100, 200];
+        }
+        const g = outer();
+        const s1 = g.next();
+        const s2 = g.next(5);
+        const s3 = g.next(7);
+        const s4 = g.next();
+        const s5 = g.next();
+        const s6 = g.next();
+
+        const g2 = outer();
+        const t1 = g2.next();
+        const t2 = g2.next(2);
+        const t3 = g2.throw("err");
+        const t4 = g2.next();
+
+        Error.stackTraceLimit = 2;
+        const loc = "HeLLo".toLocaleLowerCase() + ":" + "heLLo".toLocaleUpperCase();
+        globalThis.__out = JSON.stringify({
+          seq: [s1.value, s2.value, s3.value, s4.value, s5.value, s6.done],
+          thr: [t1.value, t2.value, t3.value, t4.value],
+          loc
+        });
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"seq":[1,15,14,100,200,true],"thr":[1,12,"caught:err",99],"loc":"hello:HELLO"}"#
+    );
+}

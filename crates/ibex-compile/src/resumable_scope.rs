@@ -87,6 +87,9 @@ impl<'a> Analysis<'a> {
                 | AstKind::SwitchStatement(_) => {
                     needs_spill_set.insert(owner);
                 }
+                AstKind::YieldExpression(y) if y.delegate => {
+                    needs_spill_set.insert(owner);
+                }
                 AstKind::YieldExpression(_) | AstKind::AwaitExpression(_) => {
                     let parent = nodes.parent_node(node.id());
                     let simple_parent = match parent.kind() {

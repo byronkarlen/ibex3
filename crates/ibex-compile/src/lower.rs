@@ -313,7 +313,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             if self.analysis.is_synth_cell(synth) {
                 let undefined = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[undefined]);
-                self.emit(Opcode::NewCell, &[reg, undefined]);
+                self.emit_cell_new(reg, undefined, self.is_synth_array_boxed(synth))?;
                 self.release(mark);
             } else {
                 self.emit(Opcode::LoadUndef, &[reg]);
@@ -602,9 +602,21 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub fn load_synth(&mut self, dst: u8, synth: SynthId) -> Result<()> {
+        if let Some(slot) = self.frame_spill.synth_slot(synth) {
+            if self.analysis.is_synth_cell(synth) {
+                let mark = self.mark();
+                let cell = self.alloc()?;
+                self.read_frame_spill(cell, slot)?;
+                self.emit_cell_load(dst, cell, self.is_synth_array_boxed(synth))?;
+                self.release(mark);
+            } else {
+                self.read_frame_spill(dst, slot)?;
+            }
+            return Ok(());
+        }
         let reg = self.synth_reg(synth)?;
         if self.analysis.is_synth_cell(synth) {
-            self.emit(Opcode::LoadCell, &[dst, reg]);
+            self.emit_cell_load(dst, reg, self.is_synth_array_boxed(synth))?;
         } else {
             self.mov(dst, reg);
         }
@@ -612,9 +624,21 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub fn store_synth(&mut self, synth: SynthId, value: u8) -> Result<()> {
+        if let Some(slot) = self.frame_spill.synth_slot(synth) {
+            if self.analysis.is_synth_cell(synth) {
+                let mark = self.mark();
+                let cell = self.alloc()?;
+                self.read_frame_spill(cell, slot)?;
+                self.emit_cell_store(cell, value, self.is_synth_array_boxed(synth))?;
+                self.release(mark);
+            } else {
+                self.write_frame_spill(slot, value)?;
+            }
+            return Ok(());
+        }
         let reg = self.synth_reg(synth)?;
         if self.analysis.is_synth_cell(synth) {
-            self.emit(Opcode::StoreCell, &[reg, value]);
+            self.emit_cell_store(reg, value, self.is_synth_array_boxed(synth))?;
         } else {
             self.mov(reg, value);
         }
@@ -1161,6 +1185,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         && let Some(cell) = fresh_self_synth_cell
                     {
                         cell
+                    } else if let Some(slot) = this.frame_spill.synth_slot(synth) {
+                        let tmp = this.alloc()?;
+                        this.read_frame_spill(tmp, slot)?;
+                        tmp
                     } else {
                         this.synth_reg(synth)?
                     }

@@ -32,6 +32,8 @@ pub(crate) struct FrameSpill {
     pub tdz: HashMap<SymbolId, u32>,
     pub upvalues: HashMap<SymbolId, u32>,
     pub tdz_upvalues: HashMap<SymbolId, u32>,
+    pub synths: HashMap<SynthId, u32>,
+    pub synth_upvalues: HashMap<SynthId, u32>,
 }
 
 impl FrameSpill {
@@ -57,6 +59,28 @@ impl FrameSpill {
             .or_else(|| self.tdz_upvalues.get(&symbol))
             .copied()
     }
+
+    #[inline]
+    pub fn synth_slot(&self, synth: SynthId) -> Option<u32> {
+        self.synths
+            .get(&synth)
+            .or_else(|| self.synth_upvalues.get(&synth))
+            .copied()
+    }
+}
+
+fn synth_must_stay_in_reg(synth: SynthId) -> bool {
+    matches!(
+        synth,
+        SynthId::ModulesArray
+            | SynthId::ArgsState
+            | SynthId::ImportMeta
+            | SynthId::SelfClosure(_)
+            | SynthId::ResumableSpill(_)
+            | SynthId::ResumableThis(_)
+            | SynthId::AsyncRawParam(_, _)
+            | SynthId::AsyncRawRest(_)
+    )
 }
 
 impl<'a> Analysis<'a> {
@@ -70,9 +94,9 @@ impl<'a> Analysis<'a> {
                 owned_by[owner as usize].push(symbol);
             }
         }
-        let mut synth_counts = vec![0usize; self.functions.len()];
-        for &owner in self.synth_owners.values() {
-            synth_counts[owner as usize] += 1;
+        let mut owned_synths_by: Vec<Vec<SynthId>> = vec![Vec::new(); self.functions.len()];
+        for (&synth, &owner) in &self.synth_owners {
+            owned_synths_by[owner as usize].push(synth);
         }
         for id in 0..self.functions.len() {
             let unit = self.functions[id];
@@ -110,19 +134,35 @@ impl<'a> Analysis<'a> {
                 .saturating_sub(param_direct);
             let has_rest = unit.params().is_some_and(|p| p.rest.is_some());
             let slots = capture_slots(self, id as u16);
-            let fixed_est =
-                num_params + owned_sym_regs + synth_counts[id] + usize::from(has_rest) + slots.len();
+            let fixed_est = num_params
+                + owned_sym_regs
+                + owned_synths_by[id].len()
+                + usize::from(has_rest)
+                + slots.len();
             if fixed_est > MAX_FIXED_REGS as usize {
                 for &sym in &owned_by[id] {
                     if self.is_cell(sym) {
                         self.array_boxed_cells.insert(sym);
                     }
                 }
+                for &synth in &owned_synths_by[id] {
+                    if !synth_must_stay_in_reg(synth) && self.is_synth_cell(synth) {
+                        self.array_boxed_synths.insert(synth);
+                    }
+                }
                 for slot in &slots {
-                    if let CaptureSlot::Binding(sym) | CaptureSlot::TdzCell(sym) = *slot
-                        && self.is_cell(sym)
-                    {
-                        self.array_boxed_cells.insert(sym);
+                    match *slot {
+                        CaptureSlot::Binding(sym) | CaptureSlot::TdzCell(sym) => {
+                            if self.is_cell(sym) {
+                                self.array_boxed_cells.insert(sym);
+                            }
+                        }
+                        CaptureSlot::Synth(synth) => {
+                            if !synth_must_stay_in_reg(synth) && self.is_synth_cell(synth) {
+                                self.array_boxed_synths.insert(synth);
+                            }
+                        }
+                        CaptureSlot::ArrowThis => {}
                     }
                 }
             }
@@ -134,6 +174,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     #[inline]
     pub(crate) fn is_array_boxed(&self, symbol: SymbolId) -> bool {
         self.analysis.array_boxed_cells.contains(&symbol)
+    }
+
+    #[inline]
+    pub(crate) fn is_synth_array_boxed(&self, synth: SynthId) -> bool {
+        self.analysis.array_boxed_synths.contains(&synth)
     }
 
     pub(crate) fn emit_cell_new(&mut self, dst: u8, init_val: u8, array_boxed: bool) -> Result<()> {
@@ -210,6 +255,12 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.synth_locals.insert(synth, 0);
             } else if synth == SynthId::ArgsState && analysis.shared_args_state && id == 0 {
                 self.synth_locals.insert(synth, 1);
+            } else if !synth_must_stay_in_reg(synth)
+                && self.frame_spill.array_reg.is_some()
+                && self.next_reg + 16 >= MAX_FIXED_REGS
+            {
+                let slot = self.frame_spill.alloc_slot();
+                self.frame_spill.synths.insert(synth, slot);
             } else {
                 let reg = self.alloc()?;
                 self.synth_locals.insert(synth, reg);
@@ -247,7 +298,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         for (index, slot) in slots.into_iter().enumerate() {
             let spill_uv = self.frame_spill.array_reg.is_some()
                 && self.next_reg + 4 >= MAX_FIXED_REGS
-                && matches!(slot, CaptureSlot::Binding(_) | CaptureSlot::TdzCell(_));
+                && match slot {
+                    CaptureSlot::Binding(_) | CaptureSlot::TdzCell(_) => true,
+                    CaptureSlot::Synth(s) => !synth_must_stay_in_reg(s),
+                    CaptureSlot::ArrowThis => false,
+                };
             if spill_uv {
                 let mark = self.mark();
                 let tmp = self.alloc()?;
@@ -262,7 +317,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     CaptureSlot::TdzCell(symbol) => {
                         self.frame_spill.tdz_upvalues.insert(symbol, s);
                     }
-                    _ => unreachable!(),
+                    CaptureSlot::Synth(synth) => {
+                        self.frame_spill.synth_upvalues.insert(synth, s);
+                    }
+                    CaptureSlot::ArrowThis => unreachable!(),
                 }
             } else {
                 let reg = self.alloc()?;
@@ -313,10 +371,31 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub(crate) fn init_spilled_locals_prologue(&mut self) -> Result<()> {
-        if self.frame_spill.locals.is_empty() && self.frame_spill.tdz.is_empty() {
+        if self.frame_spill.locals.is_empty()
+            && self.frame_spill.tdz.is_empty()
+            && self.frame_spill.synths.is_empty()
+        {
             return Ok(());
         }
         let mark = self.mark();
+        let mut spilled_synths: Vec<(SynthId, u32)> =
+            self.frame_spill.synths.iter().map(|(&s, &sl)| (s, sl)).collect();
+        spilled_synths.sort_by_key(|(s, _)| *s);
+        for (synth, slot) in spilled_synths {
+            if self.analysis.is_synth_cell(synth) {
+                let undefined = self.alloc()?;
+                let cell = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[undefined]);
+                self.emit_cell_new(cell, undefined, self.is_synth_array_boxed(synth))?;
+                self.write_frame_spill(slot, cell)?;
+                self.release(mark);
+            } else {
+                let undefined = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[undefined]);
+                self.write_frame_spill(slot, undefined)?;
+                self.release(mark);
+            }
+        }
         let spilled = self
             .analysis
             .scoping

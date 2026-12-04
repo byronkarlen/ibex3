@@ -1135,6 +1135,11 @@ pub fn put_prop_with_ic(
         }
         Some(CellKind::NativeFn) => {
             if hdr.is_frozen_cell() {
+                if ptr == vm.roots.intrinsics.error_ctor
+                    && vm.roots.atoms.get_str(atom) == "stackTraceLimit"
+                {
+                    return Ok(());
+                }
                 return Err(vm.make_type_error("cannot mutate frozen function"));
             }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };

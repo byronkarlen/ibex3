@@ -471,4 +471,291 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.release(mark);
         Ok(())
     }
+
+    /// Low-level generator suspension used by `yield*`: yields `val` and returns the raw
+    /// resumed `(input, mode)` pair without immediately throwing or returning, so `yield*`
+    /// can forward `.throw()` and `.return()` to the delegated inner iterator per ES2024 15.5.5.
+    fn emit_yield_raw(
+        &mut self,
+        val: u8,
+        out_input: u8,
+        out_mode: u8,
+        span_start: u32,
+        is_async_gen: bool,
+    ) -> Result<()> {
+        let (outer_id, kind) = {
+            let Some(r) = self.resumable.as_ref() else {
+                return Err(CompileError::new("yield* outside generator"));
+            };
+            (r.outer_id, r.kind)
+        };
+        let mark = self.mark();
+        let prev_span = self.ir.set_span(Some(span_start));
+
+        let yield_val = if is_async_gen {
+            let awaited = self.alloc()?;
+            self.emit_suspend_reg_mode(val, awaited, span_start, true)?;
+            awaited
+        } else {
+            val
+        };
+
+        let resume_label = self.ir.label();
+        let state_num = {
+            let r = self.resumable.as_mut().unwrap();
+            let num = (r.resume_points.len() as i32) + 1;
+            r.resume_points.push((num, resume_label));
+            num
+        };
+        let st = self.alloc()?;
+        self.number(st, state_num as f64)?;
+        self.store_synth(crate::scope::SynthId::ResumableState(outer_id), st)?;
+        let res = self.alloc()?;
+        self.emit_iter_result_const(res, yield_val, LiteralConst::Bool(false))?;
+        self.emit(Opcode::Ret, &[res]);
+
+        self.ir.bind(resume_label);
+        if kind == crate::scope::ResumableKind::Generator {
+            let tag = self.alloc()?;
+            self.number(tag, -2.0)?;
+            self.store_synth(crate::scope::SynthId::ResumableState(outer_id), tag)?;
+        }
+        // r0 = input, r1 = mode (0/undef = next, 1 = throw, 2 = return)
+        self.mov(out_input, 0);
+        self.mov(out_mode, 1);
+        self.emit(Opcode::LoadZero, &[1]);
+        self.ir.set_span(prev_span);
+        self.release(mark);
+        Ok(())
+    }
+
+    /// Lower ES2024 `yield* expr` for both synchronous `function*` and `async function*`.
+    pub(crate) fn emit_yield_star(
+        &mut self,
+        arg: &Expression<'a>,
+        dst: u8,
+        span_start: u32,
+    ) -> Result<()> {
+        let kind = self
+            .resumable
+            .as_ref()
+            .map(|r| r.kind)
+            .ok_or_else(|| CompileError::new("yield* outside generator"))?;
+        if !matches!(
+            kind,
+            crate::scope::ResumableKind::Generator | crate::scope::ResumableKind::AsyncGenerator
+        ) {
+            return Err(CompileError::new("yield* outside generator"));
+        }
+        let is_async_gen = kind == crate::scope::ResumableKind::AsyncGenerator;
+        let spill_mark = self.spill_mark();
+        let mark = self.mark();
+
+        let iterable = self.alloc()?;
+        self.expr_into(arg, iterable)?;
+
+        let iter_s = self.alloc_spill_slot();
+        let next_s = self.alloc_spill_slot();
+        let rec_val_s = self.alloc_spill_slot();
+        let rec_mode_s = self.alloc_spill_slot();
+
+        if is_async_gen {
+            let (iterator, next, _done, _from_sync) = self.open_async_iterator(iterable)?;
+            self.store_spill(iter_s, iterator)?;
+            self.store_spill(next_s, next)?;
+        } else {
+            let (iterator, next, _done) = self.open_iterator(iterable)?;
+            self.store_spill(iter_s, iterator)?;
+            self.store_spill(next_s, next)?;
+        }
+
+        let init_val = self.alloc()?;
+        self.emit(Opcode::LoadUndef, &[init_val]);
+        self.store_spill(rec_val_s, init_val)?;
+        let init_mode = self.alloc()?;
+        self.emit(Opcode::LoadZero, &[init_mode]);
+        self.store_spill(rec_mode_s, init_mode)?;
+        self.release(mark);
+
+        let loop_head = self.ir.label();
+        let do_throw = self.ir.label();
+        let do_return = self.ir.label();
+        let check_result = self.ir.label();
+        let done_label = self.ir.label();
+
+        // Spill slot for inner iterator result when converging from next / throw paths.
+        let inner_res_s = self.alloc_spill_slot();
+
+        self.ir.bind(loop_head);
+        let step_mark = self.mark();
+        let mode = self.alloc()?;
+        self.load_spill(mode, rec_mode_s)?;
+        let tag = self.alloc()?;
+        self.number(tag, 1.0)?;
+        self.ir.branch(Opcode::JStrictEq, &[mode, tag], do_throw);
+        self.number(tag, 2.0)?;
+        self.ir.branch(Opcode::JStrictEq, &[mode, tag], do_return);
+
+        // Normal path: innerResult = iterator.next(received)
+        {
+            let cur_iter = self.alloc()?;
+            let cur_next = self.alloc()?;
+            let cur_val = self.alloc()?;
+            self.load_spill(cur_iter, iter_s)?;
+            self.load_spill(cur_next, next_s)?;
+            self.load_spill(cur_val, rec_val_s)?;
+            let raw_res = self.alloc()?;
+            self.call_registers(raw_res, cur_next, Some(cur_iter), &[cur_val])?;
+            let res = if is_async_gen {
+                let awaited = self.alloc()?;
+                self.emit_suspend_reg_mode(raw_res, awaited, span_start, true)?;
+                awaited
+            } else {
+                raw_res
+            };
+            self.store_spill(inner_res_s, res)?;
+            self.ir.jump(check_result);
+        }
+
+        // Throw path: forward .throw(received) to inner iterator
+        self.ir.bind(do_throw);
+        {
+            let t_mark = self.mark();
+            let cur_iter = self.alloc()?;
+            self.load_spill(cur_iter, iter_s)?;
+            let throw_fn = self.alloc()?;
+            self.get_id(throw_fn, cur_iter, "throw")?;
+            let undef = self.alloc()?;
+            let null = self.alloc()?;
+            self.emit(Opcode::LoadUndef, &[undef]);
+            self.emit(Opcode::LoadNull, &[null]);
+            let no_throw = self.ir.label();
+            self.ir.branch(Opcode::JStrictEq, &[throw_fn, undef], no_throw);
+            self.ir.branch(Opcode::JStrictEq, &[throw_fn, null], no_throw);
+
+            let cur_val = self.alloc()?;
+            self.load_spill(cur_val, rec_val_s)?;
+            let raw_res = self.alloc()?;
+            self.call_registers(raw_res, throw_fn, Some(cur_iter), &[cur_val])?;
+            let res = if is_async_gen {
+                let awaited = self.alloc()?;
+                self.emit_suspend_reg_mode(raw_res, awaited, span_start, true)?;
+                awaited
+            } else {
+                raw_res
+            };
+            self.store_spill(inner_res_s, res)?;
+            self.ir.jump(check_result);
+
+            // Inner iterator lacks `throw`: close it cleanly if `return` exists, then throw TypeError.
+            self.ir.bind(no_throw);
+            let close_iter = self.alloc()?;
+            self.load_spill(close_iter, iter_s)?;
+            let f_done = self.alloc()?;
+            self.emit(Opcode::LoadFalse, &[f_done]);
+            if is_async_gen {
+                self.async_iterator_close(close_iter, f_done, false, span_start)?;
+            } else {
+                self.iterator_close(close_iter, f_done, false)?;
+            }
+            self.throw_error(
+                "TypeError",
+                "The iterator does not provide a 'throw' method",
+            )?;
+            self.release(t_mark);
+        }
+
+        // Return path: forward .return(received) to inner iterator
+        self.ir.bind(do_return);
+        {
+            let r_mark = self.mark();
+            let cur_iter = self.alloc()?;
+            self.load_spill(cur_iter, iter_s)?;
+            let ret_fn = self.alloc()?;
+            self.get_id(ret_fn, cur_iter, "return")?;
+            let undef = self.alloc()?;
+            let null = self.alloc()?;
+            self.emit(Opcode::LoadUndef, &[undef]);
+            self.emit(Opcode::LoadNull, &[null]);
+            let no_ret = self.ir.label();
+            self.ir.branch(Opcode::JStrictEq, &[ret_fn, undef], no_ret);
+            self.ir.branch(Opcode::JStrictEq, &[ret_fn, null], no_ret);
+
+            let cur_val = self.alloc()?;
+            self.load_spill(cur_val, rec_val_s)?;
+            let raw_res = self.alloc()?;
+            self.call_registers(raw_res, ret_fn, Some(cur_iter), &[cur_val])?;
+            let res = if is_async_gen {
+                let awaited = self.alloc()?;
+                self.emit_suspend_reg_mode(raw_res, awaited, span_start, true)?;
+                awaited
+            } else {
+                raw_res
+            };
+            self.require_object(res, "Iterator result is not an object")?;
+            let is_done = self.alloc()?;
+            self.get_id(is_done, res, "done")?;
+            let ret_not_done = self.ir.label();
+            self.ir.branch(Opcode::JFalse, &[is_done], ret_not_done);
+            let ret_val = self.alloc()?;
+            self.get_id(ret_val, res, "value")?;
+            self.abrupt(crate::lower::Abrupt::Return, Some(ret_val))?;
+
+            // Inner `return()` returned `{ done: false, value }` (e.g., yield inside inner finally):
+            // yield that value and continue delegating!
+            self.ir.bind(ret_not_done);
+            let y_val = self.alloc()?;
+            self.get_id(y_val, res, "value")?;
+            let next_in = self.alloc()?;
+            let next_mode = self.alloc()?;
+            self.emit_yield_raw(y_val, next_in, next_mode, span_start, is_async_gen)?;
+            self.store_spill(rec_val_s, next_in)?;
+            self.store_spill(rec_mode_s, next_mode)?;
+            self.ir.jump(loop_head);
+
+            self.ir.bind(no_ret);
+            let cur_val2 = self.alloc()?;
+            self.load_spill(cur_val2, rec_val_s)?;
+            let final_ret = if is_async_gen {
+                let awaited = self.alloc()?;
+                self.emit_suspend_reg_mode(cur_val2, awaited, span_start, true)?;
+                awaited
+            } else {
+                cur_val2
+            };
+            self.abrupt(crate::lower::Abrupt::Return, Some(final_ret))?;
+            self.release(r_mark);
+        }
+
+        // Common check for next / throw inner result
+        self.ir.bind(check_result);
+        {
+            let c_mark = self.mark();
+            let res = self.alloc()?;
+            self.load_spill(res, inner_res_s)?;
+            self.require_object(res, "Iterator result is not an object")?;
+            let is_done = self.alloc()?;
+            self.get_id(is_done, res, "done")?;
+            let not_done = self.ir.label();
+            self.ir.branch(Opcode::JFalse, &[is_done], not_done);
+            self.get_id(dst, res, "value")?;
+            self.ir.jump(done_label);
+
+            self.ir.bind(not_done);
+            let y_val = self.alloc()?;
+            self.get_id(y_val, res, "value")?;
+            let next_in = self.alloc()?;
+            let next_mode = self.alloc()?;
+            self.emit_yield_raw(y_val, next_in, next_mode, span_start, is_async_gen)?;
+            self.store_spill(rec_val_s, next_in)?;
+            self.store_spill(rec_mode_s, next_mode)?;
+            self.ir.jump(loop_head);
+            self.release(c_mark);
+        }
+
+        self.ir.bind(done_label);
+        self.release(step_mark);
+        self.release_spill(spill_mark);
+        Ok(())
+    }
 }

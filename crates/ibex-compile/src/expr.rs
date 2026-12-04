@@ -304,9 +304,14 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::YieldExpression(y) => {
                 if y.delegate {
-                    return Err(CompileError::new("yield* is unsupported"));
+                    let arg = y
+                        .argument
+                        .as_ref()
+                        .ok_or_else(|| CompileError::new("yield* requires an operand"))?;
+                    self.emit_yield_star(arg, dst, y.span.start)?;
+                } else {
+                    self.emit_suspend_kind(y.argument.as_ref(), dst, y.span.start, false)?;
                 }
-                self.emit_suspend_kind(y.argument.as_ref(), dst, y.span.start, false)?;
             }
             Expression::AwaitExpression(a) => {
                 self.emit_suspend_kind(Some(&a.argument), dst, a.span.start, true)?;

@@ -216,6 +216,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("padEnd", BuiltinId::StringPadEnd),
         ("toLowerCase", BuiltinId::StringToLower),
         ("toUpperCase", BuiltinId::StringToUpper),
+        ("toLocaleLowerCase", BuiltinId::StringToLower),
+        ("toLocaleUpperCase", BuiltinId::StringToUpper),
         ("charAt", BuiltinId::StringCharAt),
         ("charCodeAt", BuiltinId::StringCharCodeAt),
         ("codePointAt", BuiltinId::StringCodePointAt),
