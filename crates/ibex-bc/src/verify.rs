@@ -158,7 +158,63 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
         verify_cap_manifest(bytes, section_end)?;
     }
 
-    Ok(ModuleView { bytes, header })
+    let view = ModuleView { bytes, header };
+    for sid in 0..header.num_strings {
+        if view.string_entry(sid).is_none() {
+            return Err(VerifyError::new(
+                "strings.entry",
+                format!("string table entry {sid} out of bounds or invalid"),
+            ));
+        }
+    }
+    for oid in 0..header.num_obj_tmpls {
+        let oid16 = u16::try_from(oid)
+            .map_err(|_| VerifyError::new("obj_tmpls.count", "num_obj_tmpls exceeds u16::MAX"))?;
+        let Some(entries) = view.obj_template(oid16) else {
+            return Err(VerifyError::new(
+                "obj_tmpls.entry",
+                format!("object template {oid} out of bounds"),
+            ));
+        };
+        for (key_id, val) in entries {
+            if key_id >= header.num_strings {
+                return Err(VerifyError::new(
+                    "obj_tmpls.key",
+                    format!("object template {oid} key string {key_id} out of bounds"),
+                ));
+            }
+            if let crate::format::LiteralConst::Str(sid) = val
+                && sid >= header.num_strings
+            {
+                return Err(VerifyError::new(
+                    "obj_tmpls.str",
+                    format!("object template {oid} value string {sid} out of bounds"),
+                ));
+            }
+        }
+    }
+    for aid in 0..header.num_arr_tmpls {
+        let aid16 = u16::try_from(aid)
+            .map_err(|_| VerifyError::new("arr_tmpls.count", "num_arr_tmpls exceeds u16::MAX"))?;
+        let Some(elems) = view.arr_template(aid16) else {
+            return Err(VerifyError::new(
+                "arr_tmpls.entry",
+                format!("array template {aid} out of bounds"),
+            ));
+        };
+        for val in elems {
+            if let crate::format::LiteralConst::Str(sid) = val
+                && sid >= header.num_strings
+            {
+                return Err(VerifyError::new(
+                    "arr_tmpls.str",
+                    format!("array template {aid} value string {sid} out of bounds"),
+                ));
+            }
+        }
+    }
+
+    Ok(view)
 }
 
 fn check_range(

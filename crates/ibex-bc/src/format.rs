@@ -695,9 +695,14 @@ impl<'a> ModuleView<'a> {
         if (id as u32) >= self.header.num_obj_tmpls {
             return None;
         }
-        let dir = (self.header.obj_tmpls_off as usize) + (id as usize) * 4;
-        let off = rd_u32(self.bytes.get(dir..dir + 4)?, 0) as usize;
-        let count = rd_u16(self.bytes.get(off..off + 2)?, 0) as usize;
+        let dir = (self.header.obj_tmpls_off as usize).checked_add((id as usize) * 4)?;
+        let off = rd_u32(self.bytes.get(dir..dir.checked_add(4)?)?, 0) as usize;
+        let count = rd_u16(self.bytes.get(off..off.checked_add(2)?)?, 0) as usize;
+        let span = count.checked_mul(13)?;
+        let end = off.checked_add(2)?.checked_add(span)?;
+        if end > self.bytes.len() {
+            return None;
+        }
         let mut pos = off + 2;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
@@ -714,9 +719,14 @@ impl<'a> ModuleView<'a> {
         if (id as u32) >= self.header.num_arr_tmpls {
             return None;
         }
-        let dir = (self.header.arr_tmpls_off as usize) + (id as usize) * 4;
-        let off = rd_u32(self.bytes.get(dir..dir + 4)?, 0) as usize;
-        let count = rd_u32(self.bytes.get(off..off + 4)?, 0) as usize;
+        let dir = (self.header.arr_tmpls_off as usize).checked_add((id as usize) * 4)?;
+        let off = rd_u32(self.bytes.get(dir..dir.checked_add(4)?)?, 0) as usize;
+        let count = rd_u32(self.bytes.get(off..off.checked_add(4)?)?, 0) as usize;
+        let span = count.checked_mul(9)?;
+        let end = off.checked_add(4)?.checked_add(span)?;
+        if end > self.bytes.len() {
+            return None;
+        }
         let mut pos = off + 4;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
