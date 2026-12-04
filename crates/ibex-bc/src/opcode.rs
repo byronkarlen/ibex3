@@ -106,6 +106,7 @@ pub enum Opcode {
     Call2 = 0x5C,
     Call3 = 0x5D,
     CallProp0 = 0x5E,
+    NewRestArray = 0x5F,
 
     // Exceptions & misc operators
     Throw = 0x60,

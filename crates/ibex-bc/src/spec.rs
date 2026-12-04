@@ -309,6 +309,7 @@ pub const OPCODE_SPECS: &[OpcodeSpec] = &[
     spec(Opcode::Call2, 0x5C, "Call2", "CALL2", "L_call2", 5, &[opnd("dst", OperandKind::RegDst, 1), opnd("callee", OperandKind::RegSrc, 2), opnd("a0", OperandKind::RegSrc, 3), opnd("a1", OperandKind::RegSrc, 4)], F_FUEL_THROW_GC.call_width(2)),
     spec(Opcode::Call3, 0x5D, "Call3", "CALL3", "L_call3", 6, &[opnd("dst", OperandKind::RegDst, 1), opnd("callee", OperandKind::RegSrc, 2), opnd("a0", OperandKind::RegSrc, 3), opnd("a1", OperandKind::RegSrc, 4), opnd("a2", OperandKind::RegSrc, 5)], F_FUEL_THROW_GC.call_width(3)),
     spec(Opcode::CallProp0, 0x5E, "CallProp0", "CALL_PROP0", "L_call_prop0", 6, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2), opnd("atom", OperandKind::AtomU16, 3), opnd("ic", OperandKind::IcU8, 5)], F_FUEL_THROW_GC.call_width(0)),
+    spec(Opcode::NewRestArray, 0x5F, "NewRestArray", "NEW_REST_ARRAY", "L_new_rest_array", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("start", OperandKind::U8, 2)], F_GC),
     // Exceptions & misc operators (0x60..0x62)
     spec(Opcode::Throw, 0x60, "Throw", "THROW", "L_throw_op", 2, &[opnd("val", OperandKind::RegSrc, 1)], F_TERM.may_throw()),
     spec(Opcode::InstanceOf, 0x61, "InstanceOf", "INSTANCE_OF", "L_instanceof_op", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("lhs", OperandKind::RegSrc, 2), opnd("rhs", OperandKind::RegSrc, 3)], F_THROW_GC),
@@ -403,9 +404,10 @@ const fn opcode_spec_index(op: Opcode) -> usize {
         Opcode::Call2 => 81,
         Opcode::Call3 => 82,
         Opcode::CallProp0 => 83,
-        Opcode::Throw => 84,
-        Opcode::InstanceOf => 85,
-        Opcode::In => 86,
+        Opcode::NewRestArray => 84,
+        Opcode::Throw => 85,
+        Opcode::InstanceOf => 86,
+        Opcode::In => 87,
     }
 }
 
@@ -429,7 +431,7 @@ const fn build_by_byte() -> [Option<&'static OpcodeSpec>; 256] {
         table[s.byte as usize] = Some(s);
         i += 1;
     }
-    assert!(OPCODE_SPECS.len() == 87, "Update OPCODE_SPECS count when adding/removing opcodes");
+    assert!(OPCODE_SPECS.len() == 88, "Update OPCODE_SPECS count when adding/removing opcodes");
     table
 }
 

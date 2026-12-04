@@ -1281,3 +1281,42 @@ pub unsafe extern "C" fn ibex_aot_dispatch_interpreted(
     }
     status
 }
+
+/// Materialize a JS Array from incoming frame arguments `[start..argc]`.
+/// Reads each argument directly from the GC-rooted `reg_stack` after allocating so GC stress is safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_new_rest_array(state: *mut VmState, start: u32) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    vm.sync_heap_from_state();
+    let (reg_base_idx, argc) = unsafe {
+        let fp = &*vm.state.fp;
+        let base_addr = vm.roots.reg_stack.as_ptr() as usize;
+        let idx = (fp.regs as usize - base_addr) / core::mem::size_of::<Value>();
+        (idx, fp.argc as usize)
+    };
+    let start = start as usize;
+    let count = argc.saturating_sub(start);
+    let arr = match alloc_array(vm, count, ibex_heap::ElementsKind::PackedValues) {
+        Ok(p) => p,
+        Err(_) => {
+            vm.state.status = DISPATCH_OOM;
+            vm.sync_state_from_heap();
+            return Value::UNDEFINED.raw();
+        }
+    };
+    let root = vm.push_root(Value::from_object(arr));
+    for i in 0..count {
+        let val = vm.roots.reg_stack[reg_base_idx + start + i];
+        let arr_ptr = vm.root_at(root).as_ptr().unwrap();
+        if crate::object::array_push(vm, arr_ptr, val).is_err() {
+            vm.pop_roots(root);
+            vm.state.status = DISPATCH_OOM;
+            vm.sync_state_from_heap();
+            return Value::UNDEFINED.raw();
+        }
+    }
+    let out = vm.root_at(root);
+    vm.pop_roots(root);
+    vm.sync_state_from_heap();
+    out.raw()
+}

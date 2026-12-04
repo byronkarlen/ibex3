@@ -52,7 +52,7 @@
 #define REFILL_BUDGET_AT(target_ip) \
     do { ip = (target_ip); goto L_refill_budget; } while (0)
 
-#define TRY_CALL_CLOSURE(callee_v_, this_v_, ret_ip_, dst_, call_len_, allow_retry_, init_regs_) \
+#define TRY_CALL_CLOSURE(callee_v_, this_v_, ret_ip_, dst_, call_len_, argc_, allow_retry_, init_regs_) \
     do { \
         if (__builtin_expect(((callee_v_) & PTAG_MASK) == PTAG_OBJECT, 1)) { \
             uint64_t _cl_hdr; memcpy(&_cl_hdr, cage + (uint32_t)(callee_v_), 8); \
@@ -70,7 +70,9 @@
                     CallFrame *_nxt = fp + 1; \
                     uint64_t *new_regs = regs + fp->num_regs; \
                     uint16_t nregs = _fm->num_regs; \
-                    if (__builtin_expect((_nxt < vm->frames_end) & ((size_t)(vm->reg_stack_end - new_regs) >= (size_t)nregs), 1)) { \
+                    uint32_t _argc = (uint32_t)(argc_); \
+                    uint16_t _fregs = _argc > (uint32_t)nregs ? (uint16_t)_argc : nregs; \
+                    if (__builtin_expect((_nxt < vm->frames_end) & ((size_t)(vm->reg_stack_end - new_regs) >= (size_t)_fregs), 1)) { \
                         init_regs_; \
                         _nxt->saved_ip = (ret_ip_); \
                         _nxt->saved_regs = regs; \
@@ -78,8 +80,10 @@
                         _nxt->regs = new_regs; \
                         _nxt->closure = (callee_v_); \
                         _nxt->this_val = (this_v_); \
-                        uint64_t _fmeta = (uint64_t)_fn_id | ((uint64_t)nregs << 32) | ((uint64_t)(dst_) << 48) | ((uint64_t)(call_len_) << 56); \
+                        uint64_t _fmeta = (uint64_t)_fn_id | ((uint64_t)_fregs << 32) | ((uint64_t)(dst_) << 48) | ((uint64_t)(call_len_) << 56); \
                         memcpy(&_nxt->fn_id, &_fmeta, 8); \
+                        _nxt->argc = _argc; \
+                        _nxt->pad = 0u; \
                         if (__builtin_expect(_fm->aot_fn != NULL, 0)) { \
                             slow_aot_fn = _fm->aot_fn; slow_aot_nxt = _nxt; slow_aot_code = _code; \
                             goto L_call_aot_slow; \

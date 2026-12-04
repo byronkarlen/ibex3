@@ -157,6 +157,8 @@ struct CallFrame {
     uint16_t num_regs;
     uint8_t dst_reg;
     uint8_t call_len;
+    uint32_t argc;
+    uint32_t pad;
 };
 
 struct VmState {
@@ -223,7 +225,7 @@ _Static_assert(sizeof(FuncExecMeta) == 40, "FuncExecMeta size mismatch");
 _Static_assert(offsetof(FuncExecMeta, aot_fn) == 24, "FuncExecMeta aot_fn offset mismatch");
 _Static_assert(sizeof(ObjTmplEntry) == 24, "ObjTmplEntry size mismatch");
 _Static_assert(sizeof(ArrTmplEntry) == 24, "ArrTmplEntry size mismatch");
-_Static_assert(sizeof(CallFrame) == 56, "CallFrame size mismatch");
+_Static_assert(sizeof(CallFrame) == 64, "CallFrame size mismatch");
 _Static_assert(offsetof(VmState, aot_depth) == 292, "VmState aot_depth offset mismatch");
 _Static_assert(offsetof(VmState, cur_module_id) == 296, "VmState cur_module_id offset mismatch");
 #endif
@@ -270,6 +272,7 @@ extern uint32_t ibex_slow_delete_by_id(VmState *vm, uint64_t obj, uint32_t mod_s
 extern uint32_t ibex_slow_delete_by_val(VmState *vm, uint64_t obj, uint64_t key) IBEX_COLD;
 extern uint64_t ibex_slow_new_closure(VmState *vm, uint32_t fn_id, uint32_t num_upvals) IBEX_COLD;
 extern uint64_t ibex_slow_new_closure1(VmState *vm, uint32_t fn_id, uint64_t uv0) IBEX_COLD;
+extern uint64_t ibex_slow_new_rest_array(VmState *vm, uint32_t start) IBEX_COLD;
 extern uint64_t ibex_slow_new_cell(VmState *vm, uint64_t init_val) IBEX_COLD;
 extern int32_t ibex_slow_store_cell(VmState *vm, uint64_t cell, uint64_t val) IBEX_COLD;
 extern uint32_t ibex_slow_box_double(VmState *vm, double val) IBEX_COLD;

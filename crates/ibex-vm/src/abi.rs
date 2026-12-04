@@ -172,6 +172,8 @@ pub struct CallFrame {
     pub num_regs: u16,
     pub dst_reg: u8,
     pub call_len: u8,
+    pub argc: u32,
+    pub pad: u32,
 }
 
 impl CallFrame {
@@ -189,6 +191,8 @@ impl CallFrame {
             num_regs: 0,
             dst_reg: 0,
             call_len: 0,
+            argc: 0,
+            pad: 0,
         }
     }
 }
@@ -206,6 +210,8 @@ impl Default for CallFrame {
             num_regs: 0,
             dst_reg: 0,
             call_len: 0,
+            argc: 0,
+            pad: 0,
         }
     }
 }
@@ -311,7 +317,7 @@ const _: () = {
         assert!(core::mem::offset_of!(FuncExecMeta, aot_fn) == 24);
         assert!(core::mem::size_of::<ObjTmplEntry>() == 24);
         assert!(core::mem::size_of::<ArrTmplEntry>() == 24);
-        assert!(core::mem::size_of::<CallFrame>() == 56);
+        assert!(core::mem::size_of::<CallFrame>() == 64);
         assert!(core::mem::offset_of!(VmState, aot_depth) == 292);
         assert!(core::mem::offset_of!(VmState, cur_module_id) == 296);
     }

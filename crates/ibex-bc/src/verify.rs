@@ -813,7 +813,8 @@ fn analyze_fn_types(
             | Opcode::NewObject
             | Opcode::NewObjectWithBuffer
             | Opcode::NewArray
-            | Opcode::NewArrayWithBuffer => {
+            | Opcode::NewArrayWithBuffer
+            | Opcode::NewRestArray => {
                 state[ins[1] as usize] = RegType::Object;
             }
             Opcode::NewObjectWithProto => {

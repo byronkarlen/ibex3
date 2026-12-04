@@ -1300,7 +1300,9 @@ impl Vm {
             ((top.regs as usize - base_addr) / core::mem::size_of::<Value>())
                 + (top.num_regs as usize)
         };
-        if reg_offset + num_regs > self.roots.reg_stack.len()
+        let frame_regs = num_regs.max(args.len());
+        if frame_regs > u16::MAX as usize
+            || reg_offset + frame_regs > self.roots.reg_stack.len()
             || prev_active >= self.roots.frames.len()
         {
             let err = self.make_range_error("Maximum call stack size exceeded");
@@ -1308,9 +1310,9 @@ impl Vm {
             return Err(VmError::Thrown("RangeError: Maximum call stack size exceeded".into()));
         }
 
-        let copy_n = args.len().min(num_regs);
-        self.roots.reg_stack[reg_offset..reg_offset + copy_n].copy_from_slice(&args[..copy_n]);
-        for r in &mut self.roots.reg_stack[reg_offset + copy_n..reg_offset + num_regs] {
+        // Preserve all incoming arguments (including rest args beyond num_regs) and clear tail slots.
+        self.roots.reg_stack[reg_offset..reg_offset + args.len()].copy_from_slice(args);
+        for r in &mut self.roots.reg_stack[reg_offset + args.len()..reg_offset + frame_regs] {
             *r = Value::UNDEFINED;
         }
 
@@ -1330,9 +1332,11 @@ impl Vm {
                 closure: closure_val,
                 this_val,
                 fn_id,
-                num_regs: num_regs as u16,
+                num_regs: frame_regs as u16,
                 dst_reg: 0,
                 call_len: 0,
+                argc: args.len() as u32,
+                pad: 0,
             };
         }
         if self.profiler.is_some() {

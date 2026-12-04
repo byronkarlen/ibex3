@@ -736,6 +736,15 @@ impl<'a> Oracle<'a> {
                         let callee = Self::get(&obj, &self.string(atom as u32));
                         Some((dst, self.call(callee, obj, &[])?))
                     }
+                    NewRestArray { dst, start } => {
+                        let start = start as usize;
+                        let tail = if start < args.len() {
+                            args[start..].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        Some((dst, Value::Array(Rc::new(RefCell::new(tail)))))
+                    }
                     Call { dst, base, argc } | Construct { dst, base, argc } => {
                         let base = base as usize;
                         let callee = regs[base].clone();

@@ -68,6 +68,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub synth_locals: HashMap<SynthId, u8>,
     pub synth_upvalues: HashMap<SynthId, u8>,
     pub this_upvalue: Option<u8>,
+    pub rest_reg: Option<u8>,
     pub next_reg: u16,
     max_regs: u16,
     local_top: u16,
@@ -136,14 +137,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 analysis.max_ctor_arity
             }
         } else {
-            analysis
-                .rest_arity
-                .get(&id)
-                .copied()
-                .unwrap_or_else(|| unit.params().map_or(0, |p| p.items.len()))
+            unit.params().map_or(0, |p| p.items.len())
         };
-        if num_params > 256 {
-            return Err(CompileError::new("more than 256 incoming parameters"));
+        if num_params > 255 {
+            return Err(CompileError::new("more than 255 incoming parameters"));
         }
         let mut result = Self {
             module,
@@ -160,6 +157,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             synth_locals: HashMap::new(),
             synth_upvalues: HashMap::new(),
             this_upvalue: None,
+            rest_reg: None,
             next_reg: num_params as u16,
             max_regs: (num_params as u16).max(1),
             local_top: 0,
@@ -213,6 +211,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 let reg = result.alloc()?;
                 result.synth_locals.insert(synth, reg);
             }
+        }
+        if unit.params().is_some_and(|p| p.rest.is_some()) {
+            let reg = result.alloc()?;
+            result.emit(Opcode::NewRestArray, &[reg, num_params as u8]);
+            result.rest_reg = Some(reg);
         }
         let slots = capture_slots(analysis, id);
         if slots.len() > 255 {
@@ -419,15 +422,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     self.release(mark);
                 }
                 if let Some(rest) = &params.rest {
-                    let array = self.alloc()?;
-                    self.emit_u16(
-                        Opcode::NewArray,
-                        array,
-                        self.num_params - params.items.len() as u16,
-                    );
-                    for index in params.items.len()..self.num_params as usize {
-                        self.emit(Opcode::ArrayPush, &[array, index as u8]);
-                    }
+                    let array = self.rest_reg.expect("rest_reg allocated in Lower::new");
                     self.bind_pattern(&rest.rest.argument, array)?;
                     self.release(mark);
                 }

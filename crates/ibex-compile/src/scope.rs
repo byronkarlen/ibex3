@@ -290,7 +290,6 @@ pub(crate) struct Analysis<'a> {
     pub gen_helpers: Option<GenHelpers>,
     pub async_helpers: Option<AsyncHelpers>,
     pub numeric: HashSet<SymbolId>,
-    pub rest_arity: HashMap<u16, usize>,
     pub writes: HashMap<SymbolId, Vec<Span>>,
     pub all_refs: HashMap<SymbolId, Vec<Span>>,
     pub tdz: HashSet<SymbolId>,
@@ -469,7 +468,6 @@ impl<'a> Analysis<'a> {
             owners: HashMap::new(),
             captured: HashSet::new(),
             numeric: HashSet::new(),
-            rest_arity: HashMap::new(),
             writes: HashMap::new(),
             all_refs: HashMap::new(),
             tdz: HashSet::new(),
@@ -791,59 +789,6 @@ impl<'a> Analysis<'a> {
         result.facts = Facts::new(&result, &nodes);
         result.numeric = opt::number_locals(&result, &nodes);
         result.finalize_resumables();
-        for (index, unit) in result.functions.iter().enumerate() {
-            let Some(params) = unit.params().filter(|p| p.rest.is_some()) else {
-                continue;
-            };
-            let mut symbol = None;
-            let span = match unit {
-                Unit::Function(f) => {
-                    symbol = f.id.as_ref().and_then(|id| id.symbol_id.get());
-                    f.span
-                }
-                Unit::Arrow(f) => f.span,
-                _ => unreachable!(),
-            };
-            for node in nodes.iter() {
-                if let AstKind::VariableDeclarator(d) = node.kind()
-                    && d.init.as_ref().is_some_and(|e| e.span() == span)
-                    && let BindingPattern::BindingIdentifier(id) = &d.id
-                {
-                    symbol = id.symbol_id.get();
-                }
-            }
-            let mut arity = None;
-            if let Some(symbol) = symbol {
-                for reference in result.scoping.get_resolved_references(symbol) {
-                    let AstKind::CallExpression(call) = nodes.parent_kind(reference.node_id())
-                    else {
-                        return Err(CompileError::new(
-                            "rest parameters require nonescaping direct calls",
-                        ));
-                    };
-                    if call.callee.span() != nodes.kind(reference.node_id()).span()
-                        || reference.is_write()
-                    {
-                        return Err(CompileError::new(
-                            "rest parameters require nonescaping direct calls",
-                        ));
-                    }
-                    let count = call.arguments.len();
-                    if arity.is_some_and(|n| n != count) {
-                        return Err(CompileError::new(
-                            "rest parameters require a single known call arity",
-                        ));
-                    }
-                    arity = Some(count);
-                }
-            }
-            let arity = arity.ok_or_else(|| {
-                CompileError::new("rest parameters need a direct call with known arity")
-            })?;
-            result
-                .rest_arity
-                .insert(index as u16, arity.max(params.items.len()));
-        }
         Ok(result)
     }
 

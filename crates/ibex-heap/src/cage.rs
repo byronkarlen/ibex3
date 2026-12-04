@@ -68,18 +68,24 @@ impl Cage {
         self.len == 0
     }
 
-    /// Release unused physical pages back to the OS (`madvise(MADV_DONTNEED)`) after compaction.
+    /// Release unused physical pages back to the OS after compaction.
+    /// On Darwin (iOS/macOS), `MADV_DONTNEED` does not reduce `ri_phys_footprint`;
+    /// `MADV_FREE_REUSABLE` returns pages cleanly to Jetsam/ledger accounting.
     #[cfg(unix)]
     pub fn advise_dontneed(&self, start_off: usize, len: usize) {
         let page_start = (start_off + 4095) & !4095;
         let page_end = (start_off.saturating_add(len)) & !4095;
         if page_end > page_start && page_end <= self.len {
+            #[cfg(target_vendor = "apple")]
+            let advice = libc::MADV_FREE_REUSABLE;
+            #[cfg(not(target_vendor = "apple"))]
+            let advice = libc::MADV_DONTNEED;
             // SAFETY: Range is page-aligned and inside our owned anonymous mapping.
             unsafe {
                 libc::madvise(
                     self.base.as_ptr().add(page_start) as *mut libc::c_void,
                     page_end - page_start,
-                    libc::MADV_DONTNEED,
+                    advice,
                 );
             }
         }
