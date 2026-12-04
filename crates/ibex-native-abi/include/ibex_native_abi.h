@@ -154,8 +154,24 @@ uint8_t ibex_emit_event(
     uint16_t event_id,
     const IbexWireSliceC* payload);
 
-/* LLP 0007 SharedBytes creation helper for Swift/Kotlin return values */
+/* LLP 0007 SharedBytes / TypedSlab / PublishedFrame C-ABI helpers (from ibex-seam) */
 IbexSharedBytes* ibex_bytes_from_copy(const uint8_t* data, size_t len);
+IbexSharedBytes* ibex_bytes_retain(const IbexSharedBytes* h);
+void ibex_bytes_release(IbexSharedBytes* h);
+const uint8_t* ibex_bytes_ptr(const IbexSharedBytes* h);
+size_t ibex_bytes_len(const IbexSharedBytes* h);
+
+IbexTypedSlab* ibex_slab_retain(const IbexTypedSlab* h);
+void ibex_slab_release(IbexTypedSlab* h);
+const uint8_t* ibex_slab_bytes_ptr(const IbexTypedSlab* h);
+size_t ibex_slab_bytes_len(const IbexTypedSlab* h);
+
+IbexPublishedFrame* ibex_frame_retain(const IbexPublishedFrame* h);
+void ibex_frame_release(IbexPublishedFrame* h);
+const uint8_t* ibex_frame_ptr(const IbexPublishedFrame* h);
+size_t ibex_frame_byte_len(const IbexPublishedFrame* h);
+size_t ibex_frame_used_elems(const IbexPublishedFrame* h);
+uint16_t ibex_frame_elem_kind(const IbexPublishedFrame* h);
 
 #ifdef __cplusplus
 }

@@ -921,4 +921,42 @@ fn fail_closed_validation_and_multi_target_codegen() {
     assert!(dts.content.contains("declare module \"exact:mod/audio\""));
     assert!(dts.content.contains("options?: { signal?: AbortSignal }"));
     assert!(dts.content.contains("[Symbol.dispose](): void;"));
+
+    // Verify shipped Swift 6 and Kotlin support runtime packages exist and define every bridged symbol.
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let swift_rt = std::fs::read_to_string(
+        manifest_dir.join("swift/Sources/IbexNativeABI/IbexNativeABI.swift"),
+    )
+    .expect("read Swift 6 runtime");
+    for sym in [
+        "public enum IbexWireError",
+        "public enum IbexDynamicValue",
+        "public final class IbexBytes",
+        "public final class IbexOpaqueSlab",
+        "public final class IbexOpaqueFrame",
+        "public struct IbexOwnedWireInput",
+        "public struct IbexWireReader",
+        "public struct IbexWireWriter",
+        "Data(",
+        "bytesNoCopy:",
+    ] {
+        assert!(swift_rt.contains(sym), "Swift 6 runtime missing symbol {sym}");
+    }
+    let kotlin_rt = std::fs::read_to_string(
+        manifest_dir.join("kotlin/src/main/kotlin/dev/ibex/abi/IbexNativeABI.kt"),
+    )
+    .expect("read Kotlin runtime");
+    for sym in [
+        "data class IbexCallContext",
+        "data class IbexHandle",
+        "data class IbexAsyncToken",
+        "class IbexBytes",
+        "class IbexWireReader",
+        "class IbexWireWriter",
+        "class IbexInbox",
+        "interface IbexKotlinModuleAdapter",
+        "object IbexJniBridge",
+    ] {
+        assert!(kotlin_rt.contains(sym), "Kotlin runtime missing symbol {sym}");
+    }
 }

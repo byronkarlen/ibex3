@@ -77,60 +77,60 @@ fn swift_type(ty: &NativeType) -> String {
     }
 }
 
-fn emit_swift_decode(out: &mut String, indent: &str, ty: &NativeType, var: &str) {
+fn emit_swift_decode(out: &mut String, indent: &str, ty: &NativeType, var: &str, r_var: &str) {
     match ty {
         NativeType::Unit => {
             let _ = writeln!(out, "{indent}let {var}: Void = ()");
         }
         NativeType::Bool => {
-            let _ = writeln!(out, "{indent}let {var} = try reader.readBool()");
+            let _ = writeln!(out, "{indent}let {var} = try {r_var}.readBool()");
         }
         NativeType::I32 => {
-            let _ = writeln!(out, "{indent}let {var} = try reader.readI32()");
+            let _ = writeln!(out, "{indent}let {var} = try {r_var}.readI32()");
         }
         NativeType::I64 => {
-            let _ = writeln!(out, "{indent}let {var} = try reader.readI64()");
+            let _ = writeln!(out, "{indent}let {var} = try {r_var}.readI64()");
         }
         NativeType::F64 => {
-            let _ = writeln!(out, "{indent}let {var} = try reader.readF64()");
+            let _ = writeln!(out, "{indent}let {var} = try {r_var}.readF64()");
         }
         NativeType::String => {
-            let _ = writeln!(out, "{indent}let {var} = try reader.readString()");
+            let _ = writeln!(out, "{indent}let {var} = try {r_var}.readString()");
         }
         NativeType::Bytes => {
-            let _ = writeln!(out, "{indent}let {var} = try reader.readBytes()");
+            let _ = writeln!(out, "{indent}let {var} = try {r_var}.readBytes()");
         }
         NativeType::Slab => {
-            let _ = writeln!(out, "{indent}let {var} = try reader.readSlab()");
+            let _ = writeln!(out, "{indent}let {var} = try {r_var}.readSlab()");
         }
         NativeType::Frame => {
-            let _ = writeln!(out, "{indent}let {var} = try reader.readFrame()");
+            let _ = writeln!(out, "{indent}let {var} = try {r_var}.readFrame()");
         }
         NativeType::Handle(c) => {
-            let _ = writeln!(out, "{indent}let {var} = {c}Handle(raw: try reader.readHandle())");
+            let _ = writeln!(out, "{indent}let {var} = {c}Handle(raw: try {r_var}.readHandle())");
         }
         NativeType::Enum(e) => {
-            let _ = writeln!(out, "{indent}let {var} = try {e}.decode(from: &reader)");
+            let _ = writeln!(out, "{indent}let {var} = try {e}.decode(from: &{r_var})");
         }
         NativeType::Record(r) => {
-            let _ = writeln!(out, "{indent}let {var} = try {r}.decode(from: &reader)");
+            let _ = writeln!(out, "{indent}let {var} = try {r}.decode(from: &{r_var})");
         }
         NativeType::Option(inner) => {
             let st = swift_type(inner);
-            let _ = writeln!(out, "{indent}let {var}: {st}? = try reader.readOption {{ r in");
-            emit_swift_decode(out, &format!("{indent}    "), inner, "_optVal");
+            let _ = writeln!(out, "{indent}let {var}: {st}? = try {r_var}.readOption {{ _r in");
+            emit_swift_decode(out, &format!("{indent}    "), inner, "_optVal", "_r");
             let _ = writeln!(out, "{indent}    return _optVal");
             let _ = writeln!(out, "{indent}}}");
         }
         NativeType::Array(inner) => {
             let st = swift_type(inner);
-            let _ = writeln!(out, "{indent}let {var}: [{st}] = try reader.readArray {{ r in");
-            emit_swift_decode(out, &format!("{indent}    "), inner, "_elem");
+            let _ = writeln!(out, "{indent}let {var}: [{st}] = try {r_var}.readArray {{ _r in");
+            emit_swift_decode(out, &format!("{indent}    "), inner, "_elem", "_r");
             let _ = writeln!(out, "{indent}    return _elem");
             let _ = writeln!(out, "{indent}}}");
         }
         NativeType::Dynamic => {
-            let _ = writeln!(out, "{indent}let {var} = try reader.readDynamic()");
+            let _ = writeln!(out, "{indent}let {var} = try {r_var}.readDynamic()");
         }
     }
 }
@@ -241,7 +241,7 @@ pub fn generate_swift6_bridge(schema: &NativeModuleSchema) -> Result<GeneratedAr
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "    static func decode(from reader: inout IbexWireReader) throws -> Self {{");
         for f in &r.fields {
-            emit_swift_decode(&mut out, "        ", &f.ty, &format!("f_{}", f.name));
+            emit_swift_decode(&mut out, "        ", &f.ty, &format!("f_{}", f.name), "reader");
         }
         let args: Vec<String> = r
             .fields
@@ -346,7 +346,7 @@ pub fn generate_swift6_bridge(schema: &NativeModuleSchema) -> Result<GeneratedAr
     for op in schema.ops.iter().filter(|o| !o.is_async) {
         let _ = writeln!(out, "            case {}:", op.op_id);
         for p in &op.params {
-            emit_swift_decode(&mut out, "                ", &p.ty, &format!("arg_{}", p.name));
+            emit_swift_decode(&mut out, "                ", &p.ty, &format!("arg_{}", p.name), "reader");
         }
         let call_args = swift_call_args(op);
         if op.ret == NativeType::Unit {
@@ -383,7 +383,7 @@ pub fn generate_swift6_bridge(schema: &NativeModuleSchema) -> Result<GeneratedAr
     for op in schema.ops.iter().filter(|o| o.is_async) {
         let _ = writeln!(out, "                case {}:", op.op_id);
         for p in &op.params {
-            emit_swift_decode(&mut out, "                    ", &p.ty, &format!("arg_{}", p.name));
+            emit_swift_decode(&mut out, "                    ", &p.ty, &format!("arg_{}", p.name), "reader");
         }
         let call_args = swift_call_args(op);
         if op.ret == NativeType::Unit {

@@ -1,0 +1,4 @@
+module CIbexNativeABI {
+    header "../../../../include/ibex_native_abi.h"
+    export *
+}
