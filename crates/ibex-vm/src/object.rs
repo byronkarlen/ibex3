@@ -628,8 +628,6 @@ pub fn get_prop_result(
         }
         Some(CellKind::Array) => {
             if atom == vm.wk.length { return Ok(Value::from_f64(hdr.extra as f64)); }
-            if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
-                && crate::array::array_has(vm, ptr, i as usize) { return Ok(crate::array::array_get(vm, ptr, i as usize)); }
             let (arr_props, arr_proto) = unsafe { let a = &*(raw as *const ArrayCell); (a.props, a.proto) };
             if !arr_props.is_null() {
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(arr_props) as *const ObjectCell)).header.extra };
@@ -637,10 +635,10 @@ pub fn get_prop_result(
                     return crate::descriptor::read_own_prop_value(vm, receiver, arr_props, desc);
                 }
             }
-            if let Ok(idx) = vm.roots.atoms.get_str(atom).parse::<usize>()
-                && array_has(vm, ptr, idx)
+            if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
+                && array_has(vm, ptr, i as usize)
             {
-                return Ok(array_get(vm, ptr, idx));
+                return Ok(array_get(vm, ptr, i as usize));
             }
             let synth = if arr_props.is_null() && arr_proto == vm.roots.intrinsics.array_proto { crate::abi::SYNTH_SHAPE_ARRAY } else { 0 };
             lookup_proto_chain(vm, receiver, arr_proto, atom, if synth != 0 { pic } else { None }, synth)
@@ -1060,7 +1058,6 @@ pub fn put_prop_with_ic(
                 }
                 return Err(vm.make_range_error("Invalid array length"));
             }
-            if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) { return crate::array::array_set(vm, ptr, i as usize, val).map_err(|_| vm.make_range_error("out of memory")); }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
             if !props.is_null() {
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
@@ -1072,7 +1069,13 @@ pub fn put_prop_with_ic(
                     if (desc.attrs & PROP_WRITABLE) == 0 {
                         return Err(vm.make_type_error("cannot assign to read-only property"));
                     }
+                    return put_own_prop_unchecked(vm, ptr, atom, val)
+                        .map_err(|_| vm.make_range_error("out of memory"));
                 }
+            }
+            if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) {
+                return crate::array::array_set(vm, ptr, i as usize, val)
+                    .map_err(|_| vm.make_range_error("out of memory"));
             }
             if atom == vm.wk.proto_key {
                 if val.is_null() {
