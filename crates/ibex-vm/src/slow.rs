@@ -1091,7 +1091,12 @@ pub unsafe extern "C" fn ibex_slow_construct(
             heap_args = scope.slice_to_vec(h_args);
             &heap_args
         };
+        let expected_fp = unsafe { scope.vm_ref().state.fp.add(1) as usize };
+        let nt_root = scope.vm().push_root(callee_live);
+        scope.vm().construct_targets.push((expected_fp, nt_root));
         let res = scope.vm().construct_closure(callee_live, inst_v, live_args);
+        scope.vm().construct_targets.pop();
+        scope.vm().pop_roots(nt_root);
         let inst_live = scope.get(h_inst);
         return match res {
             Ok(v) if v.is_object() => v.raw(),
@@ -1280,4 +1285,43 @@ pub unsafe extern "C" fn ibex_aot_dispatch_interpreted(
         unsafe { *out_ret = vm.state.return_val.raw() };
     }
     status
+}
+
+/// Materialize a JS Array from incoming frame arguments `[start..argc]`.
+/// Reads each argument directly from the GC-rooted `reg_stack` after allocating so GC stress is safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_new_rest_array(state: *mut VmState, start: u32) -> u64 {
+    let vm = unsafe { vm_from_state(state) };
+    vm.sync_heap_from_state();
+    let (reg_base_idx, argc) = unsafe {
+        let fp = &*vm.state.fp;
+        let base_addr = vm.roots.reg_stack.as_ptr() as usize;
+        let idx = (fp.regs as usize - base_addr) / core::mem::size_of::<Value>();
+        (idx, fp.argc as usize)
+    };
+    let start = start as usize;
+    let count = argc.saturating_sub(start);
+    let arr = match alloc_array(vm, count, ibex_heap::ElementsKind::PackedValues) {
+        Ok(p) => p,
+        Err(_) => {
+            vm.state.status = DISPATCH_OOM;
+            vm.sync_state_from_heap();
+            return Value::UNDEFINED.raw();
+        }
+    };
+    let root = vm.push_root(Value::from_object(arr));
+    for i in 0..count {
+        let val = vm.roots.reg_stack[reg_base_idx + start + i];
+        let arr_ptr = vm.root_at(root).as_ptr().unwrap();
+        if crate::object::array_push(vm, arr_ptr, val).is_err() {
+            vm.pop_roots(root);
+            vm.state.status = DISPATCH_OOM;
+            vm.sync_state_from_heap();
+            return Value::UNDEFINED.raw();
+        }
+    }
+    let out = vm.root_at(root);
+    vm.pop_roots(root);
+    vm.sync_state_from_heap();
+    out.raw()
 }

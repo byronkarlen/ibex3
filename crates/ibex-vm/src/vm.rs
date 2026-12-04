@@ -506,6 +506,8 @@ pub struct Vm {
     pub(crate) iter_result_shape: u32,
     pub(crate) match_props_shape: u32,
     pub(crate) fast_array_iter_epoch: u32,
+    pub(crate) construct_targets: Vec<(usize, usize)>,
+    pub(crate) prelude_cap_invoked: bool,
     pub(crate) fast_array_iter_ok: bool,
     pub(crate) regexp_test_epoch: u32,
     pub(crate) regexp_test_ok: bool,
@@ -670,6 +672,8 @@ impl Vm {
             iter_result_shape: 0,
             match_props_shape: 0,
             fast_array_iter_epoch: 0,
+            construct_targets: Vec::new(),
+            prelude_cap_invoked: false,
             fast_array_iter_ok: false,
             regexp_test_epoch: 0,
             regexp_test_ok: false,
@@ -1312,7 +1316,9 @@ impl Vm {
             ((top.regs as usize - base_addr) / core::mem::size_of::<Value>())
                 + (top.num_regs as usize)
         };
-        if reg_offset + num_regs > self.roots.reg_stack.len()
+        let frame_regs = num_regs.max(args.len());
+        if frame_regs > u16::MAX as usize
+            || reg_offset + frame_regs > self.roots.reg_stack.len()
             || prev_active >= self.roots.frames.len()
         {
             let err = self.make_range_error("Maximum call stack size exceeded");
@@ -1320,9 +1326,9 @@ impl Vm {
             return Err(VmError::Thrown("RangeError: Maximum call stack size exceeded".into()));
         }
 
-        let copy_n = args.len().min(num_regs);
-        self.roots.reg_stack[reg_offset..reg_offset + copy_n].copy_from_slice(&args[..copy_n]);
-        for r in &mut self.roots.reg_stack[reg_offset + copy_n..reg_offset + num_regs] {
+        // Preserve all incoming arguments (including rest args beyond num_regs) and clear tail slots.
+        self.roots.reg_stack[reg_offset..reg_offset + args.len()].copy_from_slice(args);
+        for r in &mut self.roots.reg_stack[reg_offset + args.len()..reg_offset + frame_regs] {
             *r = Value::UNDEFINED;
         }
 
@@ -1342,12 +1348,11 @@ impl Vm {
                 closure: closure_val,
                 this_val,
                 fn_id,
-                num_regs: num_regs as u16,
+                num_regs: frame_regs as u16,
                 dst_reg: 0,
                 call_len: 0,
-                argc: args.len().min(u16::MAX as usize) as u16,
-                pad0: 0,
-                pad1: 0,
+                argc: args.len() as u32,
+                pad: 0,
             };
         }
         if self.profiler.is_some() {
@@ -1476,20 +1481,14 @@ impl Vm {
     }
 
     pub fn make_type_error(&mut self, msg: &str) -> Value {
-        let proto = self.roots.intrinsics.type_error_proto;
-        self.make_error_with_proto(proto, "TypeError", msg)
+        let p = self.roots.intrinsics.type_error_proto; self.make_error_with_proto(p, "TypeError", msg)
     }
-
     pub fn make_range_error(&mut self, msg: &str) -> Value {
-        let proto = self.roots.intrinsics.range_error_proto;
-        self.make_error_with_proto(proto, "RangeError", msg)
+        let p = self.roots.intrinsics.range_error_proto; self.make_error_with_proto(p, "RangeError", msg)
     }
-
     pub fn make_syntax_error(&mut self, msg: &str) -> Value {
-        let proto = self.roots.intrinsics.syntax_error_proto;
-        self.make_error_with_proto(proto, "SyntaxError", msg)
+        let p = self.roots.intrinsics.syntax_error_proto; self.make_error_with_proto(p, "SyntaxError", msg)
     }
-
     pub fn make_error_with_proto(&mut self, proto: HeapPtr32, name: &str, msg: &str) -> Value {
         crate::stack_trace::make_error_with_proto(self, proto, name, msg)
     }

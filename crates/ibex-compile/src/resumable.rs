@@ -52,7 +52,9 @@ pub(crate) fn expr_suspends(expr: &Expression<'_>) -> bool {
         | Expression::RegExpLiteral(_)
         | Expression::Identifier(_)
         | Expression::ThisExpression(_)
-        | Expression::Super(_) => false,
+        | Expression::Super(_)
+        | Expression::NewTarget(_)
+        | Expression::ImportMeta(_) => false,
         Expression::ClassExpression(c) => class_suspends(c),
         Expression::JSXElement(e) => jsx_element_suspends(e),
         Expression::JSXFragment(f) => jsx_children_suspend(&f.children),
@@ -432,6 +434,9 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::Call1, &[promise, runner, driver]);
                 self.emit(Opcode::Ret, &[promise]);
             }
+            ResumableKind::AsyncGenerator => {
+                self.compile_async_gen_outer(driver)?;
+            }
         }
         Ok(())
     }
@@ -540,6 +545,10 @@ impl<'a> Lower<'_, '_, 'a> {
         self.emit(Opcode::LoadZero, &[tag]);
         self.ir.branch(Opcode::JStrictEq, &[st, tag], entry_0);
 
+        let is_gen_like = matches!(
+            info.kind,
+            ResumableKind::Generator | ResumableKind::AsyncGenerator
+        );
         // Check state == -2 (already running, generator re-entrancy guard)
         if info.kind == ResumableKind::Generator {
             self.number(tag, -2.0)?;
@@ -547,7 +556,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
 
         // Completed state (state == -1): never mutates state_cell.
-        if info.kind == ResumableKind::Generator {
+        if is_gen_like {
             let not_throw = self.ir.label();
             let not_ret = self.ir.label();
             self.ir.branch(Opcode::JFalse, &[mode], not_ret);
@@ -578,7 +587,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
 
         self.ir.bind(entry_0);
-        if info.kind == ResumableKind::Generator {
+        if is_gen_like {
             let not_throw = self.ir.label();
             let start_run = self.ir.label();
             let tag = self.alloc()?;
@@ -597,8 +606,10 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit_resumable_return(input)?;
 
             self.ir.bind(start_run);
-            self.number(tag, -2.0)?;
-            self.store_synth(SynthId::ResumableState(outer_id), tag)?;
+            if info.kind == ResumableKind::Generator {
+                self.number(tag, -2.0)?;
+                self.store_synth(SynthId::ResumableState(outer_id), tag)?;
+            }
             self.release(body_mark);
         }
         // Falls straight through into `outer_try_start`!
@@ -627,11 +638,12 @@ impl<'a> Lower<'_, '_, 'a> {
 
     /// Emit a suspension point (`yield` or `await`), storing `state_num`, returning
     /// `{ value, done: false }`, and handling resumed `next`/`throw`/`return` modes.
-    pub(crate) fn emit_suspend(
+    pub(crate) fn emit_suspend_kind(
         &mut self,
         arg: Option<&Expression<'a>>,
         dst: u8,
         span_start: u32,
+        is_await: bool,
     ) -> Result<()> {
         let mark = self.mark();
         let val = self.alloc()?;
@@ -640,12 +652,30 @@ impl<'a> Lower<'_, '_, 'a> {
         } else {
             self.emit(Opcode::LoadUndef, &[val]);
         }
-        self.emit_suspend_reg(val, dst, span_start)?;
+        let kind = self.resumable.as_ref().map(|r| r.kind);
+        if kind == Some(ResumableKind::AsyncGenerator) && !is_await {
+            // Per ES2024 AsyncGeneratorYield: await the yielded expression first, then yield it.
+            let awaited = self.alloc()?;
+            self.emit_suspend_reg_mode(val, awaited, span_start, true)?;
+            self.emit_suspend_reg_mode(awaited, dst, span_start, false)?;
+        } else {
+            self.emit_suspend_reg_mode(val, dst, span_start, is_await)?;
+        }
         self.release(mark);
         Ok(())
     }
 
     pub(crate) fn emit_suspend_reg(&mut self, val: u8, dst: u8, span_start: u32) -> Result<()> {
+        self.emit_suspend_reg_mode(val, dst, span_start, true)
+    }
+
+    pub(crate) fn emit_suspend_reg_mode(
+        &mut self,
+        val: u8,
+        dst: u8,
+        span_start: u32,
+        is_await: bool,
+    ) -> Result<()> {
         let (outer_id, kind) = {
             let Some(r) = self.resumable.as_ref() else {
                 return Err(CompileError::new("yield/await outside resumable function"));
@@ -667,7 +697,12 @@ impl<'a> Lower<'_, '_, 'a> {
         self.number(st, state_num as f64)?;
         self.store_synth(SynthId::ResumableState(outer_id), st)?;
         let res = self.alloc()?;
-        self.emit_iter_result(res, val, false)?;
+        let done_const = if kind == ResumableKind::AsyncGenerator && is_await {
+            LiteralConst::F64(2.0)
+        } else {
+            LiteralConst::Bool(false)
+        };
+        self.emit_iter_result_const(res, val, done_const)?;
         self.emit(Opcode::Ret, &[res]);
         self.release(mark);
 
@@ -687,7 +722,8 @@ impl<'a> Lower<'_, '_, 'a> {
         // where mode is undefined or 0 (falsy; both 1 and 2 are truthy).
         self.ir.branch(Opcode::JFalse, &[mode], normal);
 
-        let check_ret = if kind == ResumableKind::Generator {
+        let is_gen_like = matches!(kind, ResumableKind::Generator | ResumableKind::AsyncGenerator);
+        let check_ret = if is_gen_like {
             self.ir.label()
         } else {
             normal
@@ -697,7 +733,7 @@ impl<'a> Lower<'_, '_, 'a> {
         self.emit(Opcode::LoadZero, &[mode]);
         self.emit(Opcode::Throw, &[input]);
 
-        if kind == ResumableKind::Generator {
+        if is_gen_like {
             self.ir.bind(check_ret);
             self.number(tag, 2.0)?;
             self.ir.branch(Opcode::JStrictNeq, &[mode, tag], normal);

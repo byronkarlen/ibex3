@@ -577,3 +577,134 @@ fn excord_300_row_1_row_update_fast_skip_timing() {
 
     cache.clear(&mut vm);
 }
+
+#[test]
+fn read_record_row_invokes_getters_and_propagates_exceptions() {
+    use ibex_seam::{ContractShape, ContractValue, SeamError, read_record_row, register_record_shape};
+
+    let mut vm = Vm::new(VmConfig::default()).expect("vm");
+    let reg = register_record_shape(
+        &mut vm,
+        &[
+            ("id".to_owned(), ContractShape::Number),
+            ("label".to_owned(), ContractShape::String),
+        ],
+    );
+    let getter_obj = eval_js(
+        &mut vm,
+        r#"
+        const obj = { id: 7 };
+        Object.defineProperty(obj, "label", {
+            get() {
+                const tmp = [];
+                for (let i = 0; i < 64; i++) tmp.push("alloc_" + i);
+                return "computed:" + this.id + ":" + tmp.length;
+            }
+        });
+        return obj;
+        "#,
+    );
+    let row = read_record_row(&mut vm, &reg, getter_obj).expect("getter row");
+    assert_eq!(
+        row,
+        vec![
+            ContractValue::Number(7.0),
+            ContractValue::String("computed:7:64".to_owned()),
+        ]
+    );
+
+    let throwing_obj = eval_js(
+        &mut vm,
+        r#"
+        const obj = { id: 9 };
+        Object.defineProperty(obj, "label", {
+            get() { throw "boom_getter"; }
+        });
+        return obj;
+        "#,
+    );
+    let err = read_record_row(&mut vm, &reg, throwing_obj).expect_err("throwing getter");
+    assert_eq!(err, SeamError::JsException("boom_getter".to_owned()));
+}
+
+#[test]
+fn ibsl_v1_golden_wire_vectors_for_web_parity() {
+    let schema = TypedSlabSchema::new(
+        0xE0C0_0001,
+        vec![
+            ("id".into(), SlabFieldKind::Str, false),
+            ("body".into(), SlabFieldKind::Str, false),
+            ("timestamp".into(), SlabFieldKind::I64, false),
+            ("score".into(), SlabFieldKind::F64, false),
+            ("reactions".into(), SlabFieldKind::U32, false),
+            ("edited".into(), SlabFieldKind::Bool, false),
+            ("replyTo".into(), SlabFieldKind::Str, true),
+        ],
+    )
+    .expect("schema");
+    assert_eq!(schema.row_stride, 56);
+    assert!(schema.has_null_mask);
+
+    let build = |mode: StringOffsetMode| {
+        let mut b = TypedSlabBuilder::new(&schema, 42, 2, mode, DEFAULT_DECODE_BUDGET_BYTES);
+        b.begin_row(1001, 10, 0).unwrap();
+        b.set_str(0, "m1").unwrap();
+        b.set_str(1, "Hello 🚀 café 日本語!").unwrap();
+        b.set_i64(2, 1_733_270_400_000).unwrap();
+        b.set_f64(3, 99.5).unwrap();
+        b.set_u32(4, 4).unwrap();
+        b.set_bool(5, true).unwrap();
+        b.set_null(6).unwrap();
+        b.finish_row().unwrap();
+
+        b.begin_row(1002, 11, 3).unwrap();
+        b.set_str(0, "m2").unwrap();
+        b.set_str(1, "plain ascii").unwrap();
+        b.set_i64(2, -42).unwrap();
+        b.set_f64(3, 1.25).unwrap();
+        b.set_u32(4, 0).unwrap();
+        b.set_bool(5, false).unwrap();
+        b.set_str(6, "m1").unwrap();
+        b.finish_row().unwrap();
+        b.finish().unwrap()
+    };
+
+    let to_hex = |bytes: &[u8]| -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for &byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{byte:02x}");
+        }
+        s
+    };
+
+    let utf8_slab = build(StringOffsetMode::Utf8Bytes);
+    let utf16_slab = build(StringOffsetMode::Utf16CodeUnits);
+    const EXPECTED_UTF8_HEX: &str = concat!(
+        "4942534c010000000100c0e0000000002a000000000000000200000038000000",
+        "040000004000000070000000e00000002c000000000000001001000000000000",
+        "e9030000000000000a000000000000000000000000000000ea03000000000000",
+        "0b00000000000000030000000000000040000000000000000000000002000000",
+        "020000001b000000006cf78e930100000000000000e058400400000001000000",
+        "000000000000000000000000000000001d000000020000001f0000000b000000",
+        "d6ffffffffffffff000000000000f43f00000000000000002a00000002000000",
+        "6d3148656c6c6f20f09f9a8020636166c3a920e697a5e69cace8aa9e216d3270",
+        "6c61696e2061736369696d3100000000"
+    );
+    const EXPECTED_UTF16_HEX: &str = concat!(
+        "4942534c010000000100c0e0000000002a000000000000000200000038000000",
+        "060000004000000070000000e00000002c000000230000001001000000000000",
+        "e9030000000000000a000000000000000000000000000000ea03000000000000",
+        "0b00000000000000030000000000000040000000000000000000000002000000",
+        "0200000012000000006cf78e930100000000000000e058400400000001000000",
+        "000000000000000000000000000000001400000002000000160000000b000000",
+        "d6ffffffffffffff000000000000f43f00000000000000002100000002000000",
+        "6d3148656c6c6f20f09f9a8020636166c3a920e697a5e69cace8aa9e216d3270",
+        "6c61696e2061736369696d3100000000"
+    );
+    assert_eq!(to_hex(utf8_slab.as_bytes()), EXPECTED_UTF8_HEX);
+    assert_eq!(to_hex(utf16_slab.as_bytes()), EXPECTED_UTF16_HEX);
+    assert_eq!(utf8_slab.as_bytes().len(), 272);
+    assert_eq!(utf8_slab.row_count(), 2);
+    assert_eq!(utf16_slab.string_pool_utf16_len(), 35);
+}

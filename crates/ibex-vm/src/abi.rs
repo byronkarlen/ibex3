@@ -179,9 +179,8 @@ pub struct CallFrame {
     pub num_regs: u16,
     pub dst_reg: u8,
     pub call_len: u8,
-    pub argc: u16,
-    pub pad0: u16,
-    pub pad1: u32,
+    pub argc: u32,
+    pub pad: u32,
 }
 
 impl CallFrame {
@@ -200,8 +199,7 @@ impl CallFrame {
             dst_reg: 0,
             call_len: 0,
             argc: 0,
-            pad0: 0,
-            pad1: 0,
+            pad: 0,
         }
     }
 }
@@ -220,8 +218,7 @@ impl Default for CallFrame {
             dst_reg: 0,
             call_len: 0,
             argc: 0,
-            pad0: 0,
-            pad1: 0,
+            pad: 0,
         }
     }
 }

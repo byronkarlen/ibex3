@@ -49,7 +49,7 @@ use ibex_heap::{
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 use ibex_vm::object::{
-    alloc_array, array_get, array_len, array_push, get_prop_by_atom, object_inline_slots_mut,
+    alloc_array, array_get, array_len, array_push, get_prop_result, object_inline_slots_mut,
     read_own_slot,
 };
 use ibex_vm::shape::PROP_DEFAULT;
@@ -95,6 +95,7 @@ pub struct RegisteredRecordShape {
 pub enum SeamError {
     OutOfMemory,
     TypeMismatch { path: String, expected: &'static str },
+    JsException(String),
 }
 
 impl core::fmt::Display for SeamError {
@@ -104,6 +105,7 @@ impl core::fmt::Display for SeamError {
             Self::TypeMismatch { path, expected } => {
                 write!(f, "seam type mismatch at {path}: expected {expected}")
             }
+            Self::JsException(msg) => write!(f, "seam: JS exception during [[Get]]: {msg}"),
         }
     }
 }
@@ -1046,11 +1048,20 @@ pub fn read_contract_value(
                 });
             }
             let len = array_len(vm, ptr);
+            let r_arr = vm.push_root(val);
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
-                let elem = array_get(vm, ptr, i);
-                out.push(read_contract_value(vm, elem_shape, elem, &format!("{path}[{i}]"))?);
+                let live_ptr = vm.root_at(r_arr).as_ptr().unwrap();
+                let elem = array_get(vm, live_ptr, i);
+                match read_contract_value(vm, elem_shape, elem, &format!("{path}[{i}]")) {
+                    Ok(cv) => out.push(cv),
+                    Err(e) => {
+                        vm.pop_roots(r_arr);
+                        return Err(e);
+                    }
+                }
             }
+            vm.pop_roots(r_arr);
             Ok(ContractValue::List(out))
         }
         ContractShape::Record(fields) => {
@@ -1060,19 +1071,41 @@ pub fn read_contract_value(
                     expected: "object",
                 });
             }
+            let r_obj = vm.push_root(val);
             let mut out = Vec::with_capacity(fields.len());
             for (name, fshape) in fields {
-                let atom = vm.try_intern_atom(name)?;
-                let fv = get_prop_by_atom(vm, val, atom);
-                out.push(read_contract_value(vm, fshape, fv, &format!("{path}.{name}"))?);
+                let atom = match vm.try_intern_atom(name) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        vm.pop_roots(r_obj);
+                        return Err(e.into());
+                    }
+                };
+                let live_obj = vm.root_at(r_obj);
+                let fv = match get_prop_result(vm, live_obj, atom, None) {
+                    Ok(v) => v,
+                    Err(exc) => {
+                        let msg = crate::slab_publish::format_js_exc(vm, exc);
+                        vm.pop_roots(r_obj);
+                        return Err(SeamError::JsException(msg));
+                    }
+                };
+                match read_contract_value(vm, fshape, fv, &format!("{path}.{name}")) {
+                    Ok(cv) => out.push(cv),
+                    Err(e) => {
+                        vm.pop_roots(r_obj);
+                        return Err(e);
+                    }
+                }
             }
+            vm.pop_roots(r_obj);
             Ok(ContractValue::Record(out))
         }
     }
 }
 
 /// Fast slot-indexed JS -> Rust record readout when receiver matches `reg.shape_id`
-/// (falls back to property lookup if JS mutated the object's shape).
+/// (falls back to ordinary ECMAScript `[[Get]]` if JS mutated the object's shape or attached accessors).
 pub fn read_record_row(
     vm: &mut Vm,
     reg: &RegisteredRecordShape,
@@ -1089,43 +1122,71 @@ pub fn read_record_row(
     }
     let ptr = val.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    let fast_match = hdr.kind() == Some(CellKind::Object) && hdr.extra == reg.shape_id;
+    let fast_match = hdr.kind() == Some(CellKind::Object)
+        && hdr.extra == reg.shape_id
+        && !vm.shapes.has_accessor(hdr.extra);
+    let r_val = vm.push_root(val);
     let mut out = Vec::with_capacity(reg.fields.len());
     for (atom, slot, name, fshape) in &reg.fields {
         let fv = if fast_match {
-            read_own_slot(vm, ptr, *slot)
+            let live_ptr = vm.root_at(r_val).as_ptr().unwrap();
+            read_own_slot(vm, live_ptr, *slot)
         } else {
-            get_prop_by_atom(vm, val, *atom)
+            let live_val = vm.root_at(r_val);
+            match get_prop_result(vm, live_val, *atom, None) {
+                Ok(v) => v,
+                Err(exc) => {
+                    let msg = crate::slab_publish::format_js_exc(vm, exc);
+                    vm.pop_roots(r_val);
+                    return Err(SeamError::JsException(msg));
+                }
+            }
         };
         let cv = match fshape {
-            ContractShape::Number => fv.as_f64().map(ContractValue::Number).ok_or_else(|| {
-                SeamError::TypeMismatch {
-                    path: format!("row.{name}"),
-                    expected: "number",
+            ContractShape::Number => match fv.as_f64() {
+                Some(n) => ContractValue::Number(n),
+                None => {
+                    vm.pop_roots(r_val);
+                    return Err(SeamError::TypeMismatch {
+                        path: format!("row.{name}"),
+                        expected: "number",
+                    });
                 }
-            })?,
-            ContractShape::Bool => fv.as_bool().map(ContractValue::Bool).ok_or_else(|| {
-                SeamError::TypeMismatch {
-                    path: format!("row.{name}"),
-                    expected: "boolean",
+            },
+            ContractShape::Bool => match fv.as_bool() {
+                Some(b) => ContractValue::Bool(b),
+                None => {
+                    vm.pop_roots(r_val);
+                    return Err(SeamError::TypeMismatch {
+                        path: format!("row.{name}"),
+                        expected: "boolean",
+                    });
                 }
-            })?,
+            },
             ContractShape::String => {
                 if fv.is_string() {
                     ContractValue::String(unsafe {
                         heap_string_to_rust(vm.heap.cage_base(), fv.as_ptr().unwrap())
                     })
                 } else {
+                    vm.pop_roots(r_val);
                     return Err(SeamError::TypeMismatch {
                         path: format!("row.{name}"),
                         expected: "string",
                     });
                 }
             }
-            _ => read_contract_value(vm, fshape, fv, &format!("row.{name}"))?,
+            _ => match read_contract_value(vm, fshape, fv, &format!("row.{name}")) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.pop_roots(r_val);
+                    return Err(e);
+                }
+            },
         };
         out.push(cv);
     }
+    vm.pop_roots(r_val);
     Ok(out)
 }
 

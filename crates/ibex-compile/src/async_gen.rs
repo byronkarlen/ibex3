@@ -1,0 +1,474 @@
+//! ES2024 `async function*` (AsyncGenerator) and `for await (... of ...)` lowering.
+//!
+//! Builds directly on the unified resumable state machine (`resumable.rs`):
+//! - Inside an `AsyncGenerator`, `await expr` suspends with `{ value: expr, done: 2 }`,
+//!   `yield expr` first awaits `expr` (`done: 2`) and then suspends with `{ value, done: false }`,
+//!   and completion returns `{ value, done: true }`.
+//! - The outer `async function*` returns `{ next, return, throw, [Symbol.asyncIterator] }`,
+//!   each method returning a Promise driven by `AsyncGenRun` / `AsyncGenExecutor` / `AsyncGenStep`.
+
+use ibex_bc::{LiteralConst, Opcode};
+use oxc_ast::ast::*;
+
+use crate::{
+    CompileError, Result,
+    lower::{Control, Finally, Lower},
+    scope::Unit,
+};
+
+impl<'m, 's, 'a> Lower<'m, 's, 'a> {
+    /// Emit `{ value: val_reg, done: done_const }` using a pre-shaped object template.
+    pub(crate) fn emit_iter_result_const(
+        &mut self,
+        dst: u8,
+        val_reg: u8,
+        done_const: LiteralConst,
+    ) -> Result<()> {
+        let val_key = self.module.intern_string("value");
+        let done_key = self.module.intern_string("done");
+        self.pools.object()?;
+        let tmpl = self.module.add_obj_template(vec![
+            (val_key, LiteralConst::Undefined),
+            (done_key, done_const),
+        ]);
+        self.emit_u16(Opcode::NewObjectWithBuffer, dst, tmpl);
+        self.emit(Opcode::PutOwnBySlot, &[dst, 0, val_reg]);
+        Ok(())
+    }
+
+    /// Emit the outer `{ next, return, throw, [Symbol.asyncIterator] }` AsyncGenerator object.
+    pub(crate) fn compile_async_gen_outer(&mut self, driver: u8) -> Result<()> {
+        let helpers = self.analysis.async_gen_helpers.unwrap();
+        let iter = self.alloc()?;
+        let next_k = self.module.intern_string("next");
+        let ret_k = self.module.intern_string("return");
+        let thr_k = self.module.intern_string("throw");
+        self.pools.object()?;
+        let tmpl = self.module.add_obj_template(vec![
+            (next_k, LiteralConst::Undefined),
+            (ret_k, LiteralConst::Undefined),
+            (thr_k, LiteralConst::Undefined),
+        ]);
+        self.emit_u16(Opcode::NewObjectWithBuffer, iter, tmpl);
+
+        let next_fn = self.alloc()?;
+        let [a, b] = (self.fn_base + helpers.next).to_le_bytes();
+        self.emit(Opcode::NewClosure1, &[next_fn, a, b, driver]);
+        self.emit(Opcode::PutOwnBySlot, &[iter, 0, next_fn]);
+
+        let ret_fn = self.alloc()?;
+        let [a, b] = (self.fn_base + helpers.ret).to_le_bytes();
+        self.emit(Opcode::NewClosure1, &[ret_fn, a, b, driver]);
+        self.emit(Opcode::PutOwnBySlot, &[iter, 1, ret_fn]);
+
+        let thr_fn = self.alloc()?;
+        let [a, b] = (self.fn_base + helpers.throw).to_le_bytes();
+        self.emit(Opcode::NewClosure1, &[thr_fn, a, b, driver]);
+        self.emit(Opcode::PutOwnBySlot, &[iter, 2, thr_fn]);
+
+        // iter[Symbol.asyncIterator] = iter_self
+        let sym = self.alloc()?;
+        self.get_global(sym, "Symbol")?;
+        let sym_ai = self.alloc()?;
+        self.get_id(sym_ai, sym, "asyncIterator")?;
+        let iter_self = self.alloc()?;
+        let [a, b] = (self.fn_base + self.analysis.gen_helpers.unwrap().iter_self).to_le_bytes();
+        self.emit(Opcode::NewClosure, &[iter_self, a, b, 0]);
+        self.emit(Opcode::PutByVal, &[iter, sym_ai, iter_self]);
+
+        self.emit(Opcode::Ret, &[iter]);
+        Ok(())
+    }
+
+    /// Compile the shared `AsyncGenerator` helper functions.
+    pub(crate) fn compile_async_gen_helper(&mut self, unit: Unit<'a>) -> Result<()> {
+        let ag = self.analysis.async_gen_helpers.unwrap();
+        let ah = self.analysis.async_helpers.unwrap();
+        match unit {
+            Unit::AsyncGenNext | Unit::AsyncGenReturn | Unit::AsyncGenThrow => {
+                // fn(val: r0), upval[0] = driver -> AsyncGenRun(driver, val, mode)
+                let mode_val = match unit {
+                    Unit::AsyncGenNext => 0.0,
+                    Unit::AsyncGenThrow => 1.0,
+                    Unit::AsyncGenReturn => 2.0,
+                    _ => unreachable!(),
+                };
+                let driver = self.alloc()?;
+                self.emit(Opcode::GetUpval, &[driver, 0]);
+                let mode = self.alloc()?;
+                self.number(mode, mode_val)?;
+                let run = self.alloc()?;
+                let [a, b] = (self.fn_base + ag.run).to_le_bytes();
+                self.emit(Opcode::NewClosure, &[run, a, b, 0]);
+                let res = self.alloc()?;
+                self.emit(Opcode::Call3, &[res, run, driver, 0, mode]);
+                self.emit(Opcode::Ret, &[res]);
+            }
+            Unit::AsyncGenRun => {
+                // fn(driver: r0, val: r1, mode: r2) -> new Promise(AsyncGenExecutor[driver, val, mode])
+                let executor = self.alloc()?;
+                let [a, b] = (self.fn_base + ag.executor).to_le_bytes();
+                self.emit(Opcode::NewClosure, &[executor, a, b, 3]);
+                self.emit(Opcode::SetClosureUpval, &[executor, 0, 0]);
+                self.emit(Opcode::SetClosureUpval, &[executor, 1, 1]);
+                self.emit(Opcode::SetClosureUpval, &[executor, 2, 2]);
+                let base = self.alloc_n(3)?;
+                self.get_global(base, "Promise")?;
+                self.emit(Opcode::LoadUndef, &[base + 1]);
+                self.mov(base + 2, executor);
+                let res = self.alloc()?;
+                self.emit(Opcode::Construct, &[res, base, 1]);
+                self.emit(Opcode::Ret, &[res]);
+            }
+            Unit::AsyncGenExecutor => {
+                // fn(resolve: r0, reject: r1), upvals: 0=driver, 1=init_val, 2=init_mode
+                let driver = self.alloc()?;
+                let init_val = self.alloc()?;
+                let init_mode = self.alloc()?;
+                self.emit(Opcode::GetUpval, &[driver, 0]);
+                self.emit(Opcode::GetUpval, &[init_val, 1]);
+                self.emit(Opcode::GetUpval, &[init_mode, 2]);
+
+                let step_cell = self.alloc()?;
+                let undef = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[undef]);
+                self.emit(Opcode::NewCell, &[step_cell, undef]);
+
+                let fulfilled = self.alloc()?;
+                let [a, b] = (self.fn_base + ah.fulfilled).to_le_bytes();
+                self.emit(Opcode::NewClosure1, &[fulfilled, a, b, step_cell]);
+
+                let rejected = self.alloc()?;
+                let [a, b] = (self.fn_base + ah.rejected).to_le_bytes();
+                self.emit(Opcode::NewClosure1, &[rejected, a, b, step_cell]);
+
+                let step = self.alloc()?;
+                let [a, b] = (self.fn_base + ag.step).to_le_bytes();
+                self.emit(Opcode::NewClosure, &[step, a, b, 5]);
+                self.emit(Opcode::SetClosureUpval, &[step, 0, driver]);
+                self.emit(Opcode::SetClosureUpval, &[step, 1, 0]); // resolve
+                self.emit(Opcode::SetClosureUpval, &[step, 2, 1]); // reject
+                self.emit(Opcode::SetClosureUpval, &[step, 3, fulfilled]);
+                self.emit(Opcode::SetClosureUpval, &[step, 4, rejected]);
+                self.emit(Opcode::StoreCell, &[step_cell, step]);
+
+                let ign = self.alloc()?;
+                self.emit(Opcode::Call2, &[ign, step, init_mode, init_val]);
+                self.emit(Opcode::RetUndef, &[]);
+            }
+            Unit::AsyncGenStep => {
+                // fn(mode: r0, val: r1), upvals: 0=driver, 1=resolve, 2=reject, 3=fulfilled, 4=rejected
+                let driver = self.alloc()?;
+                let resolve = self.alloc()?;
+                let reject = self.alloc()?;
+                let fulfilled = self.alloc()?;
+                let rejected = self.alloc()?;
+                self.emit(Opcode::GetUpval, &[driver, 0]);
+                self.emit(Opcode::GetUpval, &[resolve, 1]);
+                self.emit(Opcode::GetUpval, &[reject, 2]);
+                self.emit(Opcode::GetUpval, &[fulfilled, 3]);
+                self.emit(Opcode::GetUpval, &[rejected, 4]);
+
+                let try_start = self.ir.label();
+                let try_end = self.ir.label();
+                let caught = self.ir.label();
+                let do_await = self.ir.label();
+                let exc = self.alloc()?;
+
+                self.ir.bind(try_start);
+                let result = self.alloc()?;
+                self.emit(Opcode::Call2, &[result, driver, 1, 0]); // driver(val, mode)
+                let done = self.alloc()?;
+                self.get_id(done, result, "done")?;
+                let two = self.alloc()?;
+                self.number(two, 2.0)?;
+                self.ir.branch(Opcode::JStrictEq, &[done, two], do_await);
+
+                // Yielded (done === false) or completed (done === true): resolve Promise with result!
+                let ign = self.alloc()?;
+                self.emit(Opcode::Call1, &[ign, resolve, result]);
+                self.emit(Opcode::RetUndef, &[]);
+
+                // Suspended on internal `await` (done === 2): await Promise.resolve(result.value)
+                self.ir.bind(do_await);
+                let val = self.alloc()?;
+                self.get_id(val, result, "value")?;
+                let promise = self.alloc()?;
+                self.get_global(promise, "Promise")?;
+                let p_resolve = self.alloc()?;
+                self.get_id(p_resolve, promise, "resolve")?;
+                let wrapped = self.alloc()?;
+                self.call_registers(wrapped, p_resolve, Some(promise), &[val])?;
+                let then_fn = self.alloc()?;
+                self.get_id(then_fn, wrapped, "then")?;
+                self.call_registers(ign, then_fn, Some(wrapped), &[fulfilled, rejected])?;
+                self.emit(Opcode::RetUndef, &[]);
+                self.ir.bind(try_end);
+
+                self.ir.bind(caught);
+                self.ir.handler(try_start, try_end, caught, exc);
+                self.emit(Opcode::Call1, &[ign, reject, exc]);
+                self.emit(Opcode::RetUndef, &[]);
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Direct AST/IR lowering of `for await (lhs of iterable)` inside async / async-generator functions.
+    pub(crate) fn for_await(&mut self, statement: &ForOfStatement<'a>) -> Result<()> {
+        if !self.is_resumable() {
+            return Err(CompileError::new(
+                "for await is only valid inside async functions or async generators",
+            ));
+        }
+        let spill_mark = self.spill_mark();
+        let mark = self.mark();
+        if let Some(scope) = statement.scope_id.get() {
+            self.enter_scope(scope)?;
+        }
+        let iterable = self.expr(&statement.right)?;
+        let (iterator, next, done, from_sync) = self.open_async_iterator(iterable)?;
+        let iter_s = self.spill(iterator)?;
+        let next_s = self.spill(next)?;
+        let done_s = self.spill(done)?;
+        let sync_s = self.spill(from_sync)?;
+
+        let try_start = self.ir.label();
+        let top = self.ir.label();
+        let try_end = self.ir.label();
+        let exceptional = self.ir.label();
+        let normal = self.ir.label();
+        let final_entry = self.ir.label();
+        let end = self.ir.label();
+
+        let exception = self.alloc()?;
+        let kind = self.alloc()?;
+        let saved_val = self.alloc()?;
+        let kind_slot = self.alloc_spill_slot();
+        let value_slot = self.alloc_spill_slot();
+
+        let depth_before = self.finalizers.len();
+        self.finalizers.push(Finally {
+            entry: final_entry,
+            kind,
+            value: saved_val,
+            kind_slot: Some(kind_slot),
+            value_slot: Some(value_slot),
+            actions: Vec::new(),
+        });
+        let depth_after = self.finalizers.len();
+        let labels = std::mem::take(&mut self.pending_labels);
+        self.controls.push(Control {
+            labels,
+            break_to: end,
+            continue_to: Some(top),
+            break_finally_depth: depth_before,
+            continue_finally_depth: depth_after,
+            unlabeled_break: true,
+        });
+
+        self.ir.bind(try_start);
+        self.ir.bind(top);
+        let step_mark = self.mark();
+        let value = self.alloc()?;
+
+        // Mark done = true while awaiting next() and reading .done / .value.
+        let t_flag = self.alloc()?;
+        self.emit(Opcode::LoadTrue, &[t_flag]);
+        self.store_spill(done_s, t_flag)?;
+
+        let cur_iter = self.alloc()?;
+        let cur_next = self.alloc()?;
+        self.load_spill(cur_iter, iter_s)?;
+        self.load_spill(cur_next, next_s)?;
+        let raw_result = self.alloc()?;
+        self.call_registers(raw_result, cur_next, Some(cur_iter), &[])?;
+        let result = self.alloc()?;
+        self.emit_suspend_reg_mode(raw_result, result, statement.span.start, true)?;
+        self.require_object(result, "Iterator result is not an object")?;
+        let is_done = self.alloc()?;
+        self.get_id(is_done, result, "done")?;
+        self.ir.branch(Opcode::JTrue, &[is_done], normal);
+        let raw_val = self.alloc()?;
+        self.get_id(raw_val, result, "value")?;
+
+        // For sync-to-async fallback iterators, await each yielded value per ES2024 7.4.4.
+        let is_sync = self.alloc()?;
+        self.load_spill(is_sync, sync_s)?;
+        let skip_await_val = self.ir.label();
+        let val_ready = self.ir.label();
+        self.ir.branch(Opcode::JFalse, &[is_sync], skip_await_val);
+        self.emit_suspend_reg_mode(raw_val, value, statement.span.start, true)?;
+        self.ir.jump(val_ready);
+        self.ir.bind(skip_await_val);
+        self.mov(value, raw_val);
+        self.ir.bind(val_ready);
+
+        let f_flag = self.alloc()?;
+        self.emit(Opcode::LoadFalse, &[f_flag]);
+        self.store_spill(done_s, f_flag)?;
+
+        match &statement.left {
+            ForStatementLeft::VariableDeclaration(d) => {
+                if let Some(scope) = statement.scope_id.get() {
+                    self.enter_scope(scope)?;
+                }
+                self.bind_pattern(&d.declarations[0].id, value)?;
+            }
+            target => self.assign_pattern(target.to_assignment_target(), value)?,
+        }
+        self.release(step_mark);
+        self.stmt(&statement.body)?;
+        self.ir.jump(top);
+        self.ir.bind(try_end);
+
+        // Exceptional completion
+        self.ir.bind(exceptional);
+        self.ir.handler(try_start, try_end, exceptional, exception);
+        self.store_spill(value_slot, exception)?;
+        let tmp = self.alloc()?;
+        self.number(tmp, -1.0)?;
+        self.store_spill(kind_slot, tmp)?;
+        self.ir.jump(final_entry);
+
+        // Normal exhaustion
+        self.ir.bind(normal);
+        let tmp2 = self.alloc()?;
+        self.number(tmp2, 0.0)?;
+        self.store_spill(kind_slot, tmp2)?;
+        self.ir.jump(final_entry);
+
+        // AsyncIteratorClose pad
+        self.ir.bind(final_entry);
+        self.controls.pop();
+        let context = self.finalizers.pop().unwrap();
+        let close_iter = self.alloc()?;
+        let close_done = self.alloc()?;
+        self.load_spill(close_iter, iter_s)?;
+        self.load_spill(close_done, done_s)?;
+        let kind_val = self.alloc()?;
+        self.load_spill(kind_val, kind_slot)?;
+
+        let tag = self.alloc()?;
+        let on_throw = self.ir.label();
+        self.number(tag, -1.0)?;
+        self.ir.branch(Opcode::JStrictEq, &[kind_val, tag], on_throw);
+
+        self.async_iterator_close(close_iter, close_done, false, statement.span.start)?;
+        let action_labels = context
+            .actions
+            .iter()
+            .map(|_| self.ir.label())
+            .collect::<Vec<_>>();
+        for (index, &label) in action_labels.iter().enumerate() {
+            self.number(tag, (index + 1) as f64)?;
+            self.ir.branch(Opcode::JStrictEq, &[kind_val, tag], label);
+        }
+        self.ir.jump(end);
+
+        self.ir.bind(on_throw);
+        self.async_iterator_close(close_iter, close_done, true, statement.span.start)?;
+        let rethrow = self.alloc()?;
+        self.load_spill(rethrow, value_slot)?;
+        self.emit(Opcode::Throw, &[rethrow]);
+
+        for (action, label) in context.actions.into_iter().zip(action_labels) {
+            self.ir.bind(label);
+            let sv = self.alloc()?;
+            self.load_spill(sv, value_slot)?;
+            self.abrupt(action, Some(sv))?;
+        }
+
+        self.ir.bind(end);
+        self.release(mark);
+        self.release_spill(spill_mark);
+        Ok(())
+    }
+
+    fn open_async_iterator(&mut self, iterable: u8) -> Result<(u8, u8, u8, u8)> {
+        let iterator = self.alloc()?;
+        let next = self.alloc()?;
+        let done = self.alloc()?;
+        let from_sync = self.alloc()?;
+
+        let mark = self.mark();
+        let undef = self.alloc()?;
+        let null = self.alloc()?;
+        self.emit(Opcode::LoadUndef, &[undef]);
+        self.emit(Opcode::LoadNull, &[null]);
+
+        let sym = self.alloc()?;
+        self.get_global(sym, "Symbol")?;
+        let sym_ai = self.alloc()?;
+        self.get_id(sym_ai, sym, "asyncIterator")?;
+        let method = self.alloc()?;
+        self.emit(Opcode::GetByVal, &[method, iterable, sym_ai]);
+
+        let try_sync = self.ir.label();
+        let have_method = self.ir.label();
+        self.ir.branch(Opcode::JStrictEq, &[method, undef], try_sync);
+        self.ir.branch(Opcode::JStrictEq, &[method, null], try_sync);
+        self.emit(Opcode::LoadFalse, &[from_sync]);
+        self.ir.jump(have_method);
+
+        self.ir.bind(try_sync);
+        let sym_it = self.alloc()?;
+        self.get_id(sym_it, sym, "iterator")?;
+        self.emit(Opcode::GetByVal, &[method, iterable, sym_it]);
+        self.emit(Opcode::LoadTrue, &[from_sync]);
+
+        self.ir.bind(have_method);
+        self.call_registers(iterator, method, Some(iterable), &[])?;
+        self.require_object(iterator, "Async iterator must return an object")?;
+        self.get_id(next, iterator, "next")?;
+        self.emit(Opcode::LoadTrue, &[done]);
+        self.release(mark);
+        Ok((iterator, next, done, from_sync))
+    }
+
+    fn async_iterator_close(
+        &mut self,
+        iterator: u8,
+        done: u8,
+        suppress_errors: bool,
+        span_start: u32,
+    ) -> Result<()> {
+        let mark = self.mark();
+        let skip = self.ir.label();
+        self.ir.branch(Opcode::JTrue, &[done], skip);
+
+        let try_start = self.ir.label();
+        let try_end = self.ir.label();
+        let caught = self.ir.label();
+        let exc = self.alloc()?;
+
+        if suppress_errors {
+            self.ir.bind(try_start);
+        }
+        let close_fn = self.alloc()?;
+        self.get_id(close_fn, iterator, "return")?;
+        let undef = self.alloc()?;
+        let null = self.alloc()?;
+        self.emit(Opcode::LoadUndef, &[undef]);
+        self.emit(Opcode::LoadNull, &[null]);
+        self.ir.branch(Opcode::JStrictEq, &[close_fn, undef], skip);
+        self.ir.branch(Opcode::JStrictEq, &[close_fn, null], skip);
+        let raw_closed = self.alloc()?;
+        self.call_registers(raw_closed, close_fn, Some(iterator), &[])?;
+        let closed = self.alloc()?;
+        self.emit_suspend_reg_mode(raw_closed, closed, span_start, true)?;
+        if !suppress_errors {
+            self.require_object(closed, "Iterator return result is not an object")?;
+        }
+        if suppress_errors {
+            self.ir.bind(try_end);
+            self.ir.jump(skip);
+            self.ir.bind(caught);
+            self.ir.handler(try_start, try_end, caught, exc);
+        }
+        self.ir.bind(skip);
+        self.release(mark);
+        Ok(())
+    }
+}

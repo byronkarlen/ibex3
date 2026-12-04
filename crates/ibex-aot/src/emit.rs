@@ -792,6 +792,19 @@ fn emit_inst(
             let _ = writeln!(out, "    }}");
         }
 
+        DecodedOp::NewRestArray { dst, start } => {
+            let _ = write!(out, "    {{ ");
+            ctx.slow_assign(
+                out,
+                inst_idx,
+                pc,
+                live_after,
+                &format!("uint64_t _r = ibex_slow_new_rest_array(vm, {start}u);"),
+                &format!("r{dst} = _r;"),
+            );
+            let _ = writeln!(out, " }}");
+        }
+
         DecodedOp::Throw(reg) => {
             if !ctx.fa.handlers.is_empty() && !live_after.is_empty() {
                 let _ = write!(out, "    {{ ");
@@ -946,7 +959,8 @@ fn emit_call(
     let _ = writeln!(out, "                  _cfm = &vm->funcs[_cfid];");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              CallFrame *_nxt = fp + 1; uint64_t *_nr = fp->regs + fp->num_regs; uint16_t _nregs = _cfm->num_regs;");
-    let _ = writeln!(out, "              if (__builtin_expect(_nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - _nr) < (size_t)_nregs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {{");
+    let _ = writeln!(out, "              uint16_t _fregs = {argc}u > (uint32_t)_nregs ? (uint16_t){argc}u : _nregs;");
+    let _ = writeln!(out, "              if (__builtin_expect(_nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - _nr) < (size_t)_fregs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {{");
     let _ = write!(out, "                  ");
     ctx.spill(out, live_after, pc);
     let _ = writeln!(out, " SAVE_BUDGET(); (void)ibex_slow_stack_overflow(vm); AOT_THROW_AT({pc}u);");
@@ -959,13 +973,12 @@ fn emit_call(
     if argc <= 3 {
         for i in 0..argc {
             let arg_r = base + 2 + i;
-            let _ = writeln!(out, "              if (_nregs > {i}u) _nr[{i}u] = r{arg_r};");
+            let _ = writeln!(out, "              _nr[{i}u] = r{arg_r};");
         }
         let _ = writeln!(out, "              for (uint32_t _i = {argc}u; _i < _nregs; _i++) _nr[_i] = ETAG_UNDEFINED;");
     } else {
-        let _ = writeln!(out, "              uint32_t _nc = {argc}u < _nregs ? {argc}u : _nregs;");
-        let _ = writeln!(out, "              for (uint32_t _i = 0; _i < _nc; _i++) _nr[_i] = fp->regs[{base}u + 2u + _i];");
-        let _ = writeln!(out, "              for (uint32_t _i = _nc; _i < _nregs; _i++) _nr[_i] = ETAG_UNDEFINED;");
+        let _ = writeln!(out, "              for (uint32_t _i = 0; _i < {argc}u; _i++) _nr[_i] = fp->regs[{base}u + 2u + _i];");
+        let _ = writeln!(out, "              for (uint32_t _i = {argc}u; _i < _nregs; _i++) _nr[_i] = ETAG_UNDEFINED;");
     }
     let _ = writeln!(out, "              _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "              _nxt->regs = _nr; _nxt->closure = _cv; _nxt->this_val = r{this_r};");
@@ -974,8 +987,8 @@ fn emit_call(
         emit_clear_dead(out, "fp->regs", ctx.fa.meta.num_regs as usize, live_after, ctx.prefix);
         out.push('\n');
     }
-    let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_nregs << 32) | ((uint64_t){dst}u << 48);");
-    let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8); _nxt->argc = {argc}u;");
+    let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_fregs << 32) | ((uint64_t){dst}u << 48);");
+    let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8); _nxt->argc = {argc}u; _nxt->pad = 0u;");
     let _ = writeln!(out, "              if (__builtin_expect(--budget == 0u, 0)) {{");
     let _ = writeln!(out, "                  vm->fp = _nxt; vm->cur_ip = _cfm->code;");
     let _ = writeln!(out, "                  budget = ibex_slow_budget(vm);");
@@ -1064,7 +1077,8 @@ fn emit_direct_call(
     let _ = writeln!(out, "                  _cfm = &vm->funcs[_cfid];");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              CallFrame *_nxt = fp + 1; uint64_t *_nr = fp->regs + fp->num_regs; uint16_t _nregs = _cfm->num_regs;");
-    let _ = writeln!(out, "              if (__builtin_expect(_nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - _nr) < (size_t)_nregs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {{");
+    let _ = writeln!(out, "              uint16_t _fregs = {argc}u > (uint32_t)_nregs ? (uint16_t){argc}u : _nregs;");
+    let _ = writeln!(out, "              if (__builtin_expect(_nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - _nr) < (size_t)_fregs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {{");
     let _ = write!(out, "                  ");
     ctx.spill(out, live_after, pc);
     let _ = writeln!(out, " SAVE_BUDGET(); (void)ibex_slow_stack_overflow(vm); AOT_THROW_AT({pc}u);");
@@ -1073,7 +1087,7 @@ fn emit_direct_call(
     ctx.spill(out, live_after, pc);
     out.push('\n');
     for (i, &ar) in args.iter().enumerate() {
-        let _ = writeln!(out, "              if (_nregs > {i}u) _nr[{i}u] = r{ar};");
+        let _ = writeln!(out, "              _nr[{i}u] = r{ar};");
     }
     let _ = writeln!(out, "              for (uint32_t _i = {argc}u; _i < _nregs; _i++) _nr[_i] = ETAG_UNDEFINED;");
     let _ = writeln!(out, "              _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
@@ -1083,8 +1097,8 @@ fn emit_direct_call(
         emit_clear_dead(out, "fp->regs", ctx.fa.meta.num_regs as usize, live_after, ctx.prefix);
         out.push('\n');
     }
-    let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_nregs << 32) | ((uint64_t){dst}u << 48);");
-    let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8); _nxt->argc = {argc}u;");
+    let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_fregs << 32) | ((uint64_t){dst}u << 48);");
+    let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8); _nxt->argc = {argc}u; _nxt->pad = 0u;");
     let _ = writeln!(out, "              if (__builtin_expect(--budget == 0u, 0)) {{");
     let _ = writeln!(out, "                  vm->fp = _nxt; vm->cur_ip = _cfm->code;");
     let _ = writeln!(out, "                  budget = ibex_slow_budget(vm);");

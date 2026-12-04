@@ -730,6 +730,63 @@ impl Default for AtomTable {
     }
 }
 
+pub fn js_f64_to_radix_string(n: f64, radix: u32) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if n.is_nan() {
+        return "NaN".to_owned();
+    }
+    if n.is_infinite() {
+        return if n.is_sign_negative() { "-Infinity" } else { "Infinity" }.to_owned();
+    }
+    if n == 0.0 {
+        return "0".to_owned();
+    }
+    let neg = n.is_sign_negative();
+    let v = n.abs();
+    let int_part = v.trunc();
+    let frac_part = v - int_part;
+    let r = radix as f64;
+    let mut int_digits = Vec::new();
+    if int_part == 0.0 {
+        int_digits.push(b'0');
+    } else if int_part <= 9_007_199_254_740_992.0 {
+        let mut x = int_part as u64;
+        while x > 0 {
+            int_digits.push(DIGITS[(x % radix as u64) as usize]);
+            x /= radix as u64;
+        }
+        int_digits.reverse();
+    } else {
+        let mut x = int_part;
+        while x >= 1.0 {
+            let q = (x / r).floor();
+            let rem = ((x - q * r).round() as isize).clamp(0, radix as isize - 1) as usize;
+            int_digits.push(DIGITS[rem]);
+            x = q;
+        }
+        int_digits.reverse();
+    }
+    let mut out = String::with_capacity(int_digits.len() + 24);
+    if neg {
+        out.push('-');
+    }
+    out.push_str(core::str::from_utf8(&int_digits).unwrap_or("0"));
+    if frac_part > 0.0 {
+        out.push('.');
+        let mut f = frac_part;
+        for _ in 0..54 {
+            f *= r;
+            let d = (f.floor() as usize).min(radix as usize - 1);
+            out.push(DIGITS[d] as char);
+            f -= d as f64;
+            if f <= f64::EPSILON {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

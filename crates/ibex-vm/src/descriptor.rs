@@ -1222,3 +1222,120 @@ pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
         _ => false,
     }
 }
+
+/// `Object.defineProperties(obj, props)` per ES2024 20.1.2.3.
+pub fn builtin_define_properties(vm: &mut Vm, obj: Value, props: Value) -> Result<Value, Value> {
+    if !obj.is_object() {
+        return Err(vm.make_type_error("Object.defineProperties called on non-object"));
+    }
+    if props.is_null() || props.is_undefined() {
+        return Err(vm.make_type_error("Cannot convert undefined or null to object"));
+    }
+    if !props.is_object() {
+        return Ok(obj);
+    }
+    let saved = vm.push_root(obj);
+    let r_props = vm.push_root(props);
+    let keys = collect_own_property_names(vm, props);
+    for key in keys {
+        // Only copy own enumerable properties per ES2024 Object.defineProperties
+        let key_s_check = match vm.alloc_str(&key) {
+            Ok(s) => s,
+            Err(_) => {
+                vm.pop_roots(saved);
+                return Err(vm.make_range_error("Out of memory"));
+            }
+        };
+        let own_d = builtin_get_own_property_descriptor(
+            vm,
+            vm.root_at(r_props),
+            Value::from_string(key_s_check),
+        )?;
+        if own_d.is_object() {
+            let a_en = vm.roots.atoms.intern("enumerable");
+            let en = crate::object::get_prop_by_atom(vm, own_d, a_en);
+            if en == Value::FALSE {
+                continue;
+            }
+        }
+        let atom = vm.roots.atoms.intern(&key);
+        let desc = match get_prop_result(vm, vm.root_at(r_props), atom, None) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        };
+        let r_desc = vm.push_root(desc);
+        let key_s = match vm.alloc_str(&key) {
+            Ok(s) => s,
+            Err(_) => {
+                vm.pop_roots(saved);
+                return Err(vm.make_range_error("Out of memory"));
+            }
+        };
+        let res = builtin_define_property(
+            vm,
+            vm.root_at(saved),
+            Value::from_string(key_s),
+            vm.root_at(r_desc),
+        );
+        vm.pop_roots(r_desc);
+        if let Err(e) = res {
+            vm.pop_roots(saved);
+            return Err(e);
+        }
+    }
+    let out = vm.root_at(saved);
+    vm.pop_roots(saved);
+    Ok(out)
+}
+
+/// `Object.getOwnPropertyDescriptors(obj)` per ES2024 20.1.2.9.
+pub fn builtin_get_own_property_descriptors(vm: &mut Vm, obj: Value) -> Result<Value, Value> {
+    if obj.is_null() || obj.is_undefined() {
+        return Err(vm.make_type_error("Cannot convert undefined or null to object"));
+    }
+    let saved = vm.push_root(obj);
+    let op = vm.roots.intrinsics.object_proto;
+    let out = match alloc_object_with_proto(vm, op, 8) {
+        Ok(p) => p,
+        Err(_) => {
+            vm.pop_roots(saved);
+            return Err(vm.make_range_error("Out of memory"));
+        }
+    };
+    let r_out = vm.push_root(Value::from_object(out));
+    let keys = collect_own_property_names(vm, vm.root_at(saved));
+    for key in keys {
+        let key_s = match vm.alloc_str(&key) {
+            Ok(s) => s,
+            Err(_) => {
+                vm.pop_roots(saved);
+                return Err(vm.make_range_error("Out of memory"));
+            }
+        };
+        let desc = match builtin_get_own_property_descriptor(
+            vm,
+            vm.root_at(saved),
+            Value::from_string(key_s),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        };
+        if !desc.is_undefined() {
+            let atom = vm.roots.atoms.intern(&key);
+            let out_live = vm.root_at(r_out).as_ptr().unwrap();
+            if put_own_prop_unchecked(vm, out_live, atom, desc).is_err() {
+                vm.pop_roots(saved);
+                return Err(vm.make_range_error("Out of memory"));
+            }
+        }
+    }
+    let res = vm.root_at(r_out);
+    vm.pop_roots(saved);
+    Ok(res)
+}

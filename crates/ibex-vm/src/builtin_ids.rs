@@ -366,7 +366,12 @@ pub enum BuiltinId {
     NumberIsSafeInteger = 453,
     TypedArrayFrom = 454,
     TypedArrayOf = 455,
+    ObjectDefineProps = 456,
+    ObjectGetOwnPropDescs = 457,
     InvokeExternalNative = 459,
+    BooleanToString = 460,
+    FunctionToString = 461,
+    GetNewTarget = 462,
 }
 
 impl BuiltinId {
@@ -712,7 +717,12 @@ impl BuiltinId {
             453 => Self::NumberIsSafeInteger,
             454 => Self::TypedArrayFrom,
             455 => Self::TypedArrayOf,
+            456 => Self::ObjectDefineProps,
+            457 => Self::ObjectGetOwnPropDescs,
             459 => Self::InvokeExternalNative,
+            460 => Self::BooleanToString,
+            461 => Self::FunctionToString,
+            462 => Self::GetNewTarget,
             _ => Self::Noop,
         }
     }

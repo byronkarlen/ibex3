@@ -12,6 +12,7 @@ use crate::{CompileError, Result, facts::Facts, opt};
 pub(crate) enum ResumableKind {
     Generator,
     Async,
+    AsyncGenerator,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +38,16 @@ pub(crate) struct AsyncHelpers {
     pub step: u16,
     pub fulfilled: u16,
     pub rejected: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AsyncGenHelpers {
+    pub next: u16,
+    pub ret: u16,
+    pub throw: u16,
+    pub run: u16,
+    pub executor: u16,
+    pub step: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -148,6 +159,12 @@ pub(crate) enum Unit<'a> {
     AsyncStep,
     AsyncFulfilled,
     AsyncRejected,
+    AsyncGenNext,
+    AsyncGenReturn,
+    AsyncGenThrow,
+    AsyncGenRun,
+    AsyncGenExecutor,
+    AsyncGenStep,
     ModuleExportGetter(u16),
 }
 
@@ -224,6 +241,12 @@ impl<'a> Unit<'a> {
             Self::AsyncStep => "<async_step>",
             Self::AsyncFulfilled => "<async_fulfilled>",
             Self::AsyncRejected => "<async_rejected>",
+            Self::AsyncGenNext => "next",
+            Self::AsyncGenReturn => "return",
+            Self::AsyncGenThrow => "throw",
+            Self::AsyncGenRun => "<async_gen_run>",
+            Self::AsyncGenExecutor => "<async_gen_executor>",
+            Self::AsyncGenStep => "<async_gen_step>",
             Self::ModuleExportGetter(_) => "<export_get>",
         }
     }
@@ -241,6 +264,10 @@ impl<'a> Unit<'a> {
             Self::AsyncExecutor => Some((2, 1)),
             Self::AsyncStep => Some((2, 5)),
             Self::AsyncFulfilled | Self::AsyncRejected => Some((1, 1)),
+            Self::AsyncGenNext | Self::AsyncGenReturn | Self::AsyncGenThrow => Some((1, 1)),
+            Self::AsyncGenRun => Some((3, 0)),
+            Self::AsyncGenExecutor => Some((2, 3)),
+            Self::AsyncGenStep => Some((2, 5)),
             _ => None,
         }
     }
@@ -287,10 +314,11 @@ pub(crate) struct Analysis<'a> {
     pub args_prepare_fn: Option<u16>,
     pub resumable: HashMap<u16, ResumableInfo>,
     pub resumable_boxed_lets: HashSet<SymbolId>,
+    pub array_boxed_cells: HashSet<SymbolId>,
     pub gen_helpers: Option<GenHelpers>,
     pub async_helpers: Option<AsyncHelpers>,
+    pub async_gen_helpers: Option<AsyncGenHelpers>,
     pub numeric: HashSet<SymbolId>,
-    pub rest_arity: HashMap<u16, usize>,
     pub writes: HashMap<SymbolId, Vec<Span>>,
     pub all_refs: HashMap<SymbolId, Vec<Span>>,
     pub tdz: HashSet<SymbolId>,
@@ -428,8 +456,10 @@ impl<'a> Analysis<'a> {
             args_prepare_fn: None,
             resumable: HashMap::new(),
             resumable_boxed_lets: HashSet::new(),
+            array_boxed_cells: HashSet::new(),
             gen_helpers: None,
             async_helpers: None,
+            async_gen_helpers: None,
             functions,
             function_ids,
             fn_names,
@@ -469,7 +499,6 @@ impl<'a> Analysis<'a> {
             owners: HashMap::new(),
             captured: HashSet::new(),
             numeric: HashSet::new(),
-            rest_arity: HashMap::new(),
             writes: HashMap::new(),
             all_refs: HashMap::new(),
             tdz: HashSet::new(),
@@ -791,59 +820,7 @@ impl<'a> Analysis<'a> {
         result.facts = Facts::new(&result, &nodes);
         result.numeric = opt::number_locals(&result, &nodes);
         result.finalize_resumables();
-        for (index, unit) in result.functions.iter().enumerate() {
-            let Some(params) = unit.params().filter(|p| p.rest.is_some()) else {
-                continue;
-            };
-            let mut symbol = None;
-            let span = match unit {
-                Unit::Function(f) => {
-                    symbol = f.id.as_ref().and_then(|id| id.symbol_id.get());
-                    f.span
-                }
-                Unit::Arrow(f) => f.span,
-                _ => unreachable!(),
-            };
-            for node in nodes.iter() {
-                if let AstKind::VariableDeclarator(d) = node.kind()
-                    && d.init.as_ref().is_some_and(|e| e.span() == span)
-                    && let BindingPattern::BindingIdentifier(id) = &d.id
-                {
-                    symbol = id.symbol_id.get();
-                }
-            }
-            let mut arity = None;
-            if let Some(symbol) = symbol {
-                for reference in result.scoping.get_resolved_references(symbol) {
-                    let AstKind::CallExpression(call) = nodes.parent_kind(reference.node_id())
-                    else {
-                        return Err(CompileError::new(
-                            "rest parameters require nonescaping direct calls",
-                        ));
-                    };
-                    if call.callee.span() != nodes.kind(reference.node_id()).span()
-                        || reference.is_write()
-                    {
-                        return Err(CompileError::new(
-                            "rest parameters require nonescaping direct calls",
-                        ));
-                    }
-                    let count = call.arguments.len();
-                    if arity.is_some_and(|n| n != count) {
-                        return Err(CompileError::new(
-                            "rest parameters require a single known call arity",
-                        ));
-                    }
-                    arity = Some(count);
-                }
-            }
-            let arity = arity.ok_or_else(|| {
-                CompileError::new("rest parameters need a direct call with known arity")
-            })?;
-            result
-                .rest_arity
-                .insert(index as u16, arity.max(params.items.len()));
-        }
+        result.finalize_frame_spills();
         Ok(result)
     }
 

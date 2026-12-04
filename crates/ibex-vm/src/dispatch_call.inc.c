@@ -137,15 +137,14 @@
         uint8_t dst = ip[1], base = ip[2], argc = ip[3];
         uint64_t callee_v = regs[base];
         TRY_CALL_CLOSURE(callee_v, regs[base + 1], ip + OP_LEN_CALL, dst, OP_LEN_CALL, argc, 1, {
-            uint32_t ncopy = argc < nregs ? argc : nregs;
-            if (__builtin_expect(ncopy <= 3u, 1)) {
-                if (ncopy >= 1u) new_regs[0] = regs[base + 2];
-                if (ncopy >= 2u) new_regs[1] = regs[base + 3];
-                if (ncopy >= 3u) new_regs[2] = regs[base + 4];
+            if (__builtin_expect(argc <= 3u, 1)) {
+                if (argc >= 1u) new_regs[0] = regs[base + 2];
+                if (argc >= 2u) new_regs[1] = regs[base + 3];
+                if (argc >= 3u) new_regs[2] = regs[base + 4];
             } else {
-                for (uint32_t _i = 0; _i < ncopy; _i++) new_regs[_i] = regs[base + 2 + _i];
+                for (uint32_t _i = 0; _i < argc; _i++) new_regs[_i] = regs[base + 2 + _i];
             }
-            if (ncopy < nregs) fill_undef_regs(new_regs, ncopy, nregs);
+            if ((uint32_t)argc < nregs) fill_undef_regs(new_regs, argc, nregs);
         });
         slow_callee = callee_v; slow_this = regs[base + 1];
         slow_args = &regs[base + 2]; slow_argc = argc;
@@ -222,10 +221,8 @@
         uint64_t callee_v = regs[ip[2]];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL2, dst, OP_LEN_CALL2, 2u, 1, {
             new_regs[0] = regs[ip[3]];
-            if (__builtin_expect(nregs >= 2u, 1)) {
-                new_regs[1] = regs[ip[4]];
-                if (nregs > 2u) fill_undef_regs(new_regs, 2u, nregs);
-            }
+            new_regs[1] = regs[ip[4]];
+            if (nregs > 2u) fill_undef_regs(new_regs, 2u, nregs);
         });
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
         slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]];
@@ -238,13 +235,8 @@
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL3, dst, OP_LEN_CALL3, 3u, 1, {
-            if (__builtin_expect(nregs >= 3u, 1)) {
-                new_regs[0] = regs[ip[3]]; new_regs[1] = regs[ip[4]]; new_regs[2] = regs[ip[5]];
-                if (nregs > 3u) fill_undef_regs(new_regs, 3u, nregs);
-            } else {
-                new_regs[0] = regs[ip[3]];
-                if (nregs == 2u) new_regs[1] = regs[ip[4]];
-            }
+            new_regs[0] = regs[ip[3]]; new_regs[1] = regs[ip[4]]; new_regs[2] = regs[ip[5]];
+            if (nregs > 3u) fill_undef_regs(new_regs, 3u, nregs);
         });
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
         slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]]; slow_abuf[2] = regs[ip[5]];
@@ -272,6 +264,14 @@
         slow_args = NULL; slow_argc = 0u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_PROP0;
         goto L_call_native_slow;
+    }
+
+    OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) {
+        PREP_SLOW();
+        uint64_t r = ibex_slow_new_rest_array(vm, ip[2]);
+        CHECK_SLOW_STATUS();
+        regs[ip[1]] = r;
+        NEXT_AT(ip + OP_LEN_NEW_REST_ARRAY);
     }
 
     OP_LABEL(OP_THROW, throw_op) { HANDLE_THROW(regs[ip[1]]); }

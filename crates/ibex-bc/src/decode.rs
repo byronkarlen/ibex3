@@ -127,6 +127,7 @@ pub enum DecodedOp {
     Call2 { dst: u8, callee: u8, a0: u8, a1: u8 },
     Call3 { dst: u8, callee: u8, a0: u8, a1: u8, a2: u8 },
     CallProp0 { dst: u8, obj: u8, atom: u16, ic: u8 },
+    NewRestArray { dst: u8, start: u8 },
 
     Throw(u8),
     InstanceOf { dst: u8, lhs: u8, rhs: u8 },
@@ -222,6 +223,7 @@ impl DecodedOp {
             | Self::Call2 { .. }
             | Self::Call3 { .. }
             | Self::CallProp0 { .. }
+            | Self::NewRestArray { .. }
             | Self::Throw(_)
             | Self::InstanceOf { .. }
             | Self::In { .. } => None,
@@ -342,6 +344,7 @@ pub fn decode_inst(code: &[u8], pc: usize) -> Result<DecodedInst, DecodeError> {
         Opcode::Call2 => DecodedOp::Call2 { dst: ins[1], callee: ins[2], a0: ins[3], a1: ins[4] },
         Opcode::Call3 => DecodedOp::Call3 { dst: ins[1], callee: ins[2], a0: ins[3], a1: ins[4], a2: ins[5] },
         Opcode::CallProp0 => DecodedOp::CallProp0 { dst: ins[1], obj: ins[2], atom: rd_u16(ins, 3), ic: ins[5] },
+        Opcode::NewRestArray => DecodedOp::NewRestArray { dst: ins[1], start: ins[2] },
 
         Opcode::Throw => DecodedOp::Throw(ins[1]),
         Opcode::InstanceOf => DecodedOp::InstanceOf { dst: ins[1], lhs: ins[2], rhs: ins[3] },

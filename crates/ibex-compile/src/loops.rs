@@ -544,24 +544,30 @@ impl<'a> Lower<'_, '_, 'a> {
             for symbol in symbols {
                 if self.analysis.is_cell(symbol) && self.locals.contains_key(&symbol) {
                     let cell = self.cell(symbol)?;
+                    let boxed = self.is_array_boxed(symbol);
                     let value = self.alloc()?;
-                    self.emit(Opcode::LoadCell, &[value, cell]);
-                    self.emit(Opcode::NewCell, &[cell, value]);
+                    self.emit_cell_load(value, cell, boxed)?;
+                    self.emit_cell_new(cell, value, boxed)?;
                     self.release(mark);
+                } else if self.analysis.is_cell(symbol)
+                    && let Some(&slot) = self.frame_spill.locals.get(&symbol)
+                {
+                    self.clone_loop_cell_spilled(symbol, slot)?;
                 } else if self.is_resumable()
                     && self.analysis.resumable_boxed_lets.contains(&symbol)
                 {
-                    let cell = self.cell(symbol)?;
+                    let cell = self.load_cell_or_spilled(symbol)?;
+                    let boxed = self.is_array_boxed(symbol);
                     let old_box = self.alloc()?;
                     let zero = self.alloc()?;
                     let value = self.alloc()?;
                     let new_box = self.alloc()?;
-                    self.emit(Opcode::LoadCell, &[old_box, cell]);
+                    self.emit_cell_load(old_box, cell, boxed)?;
                     self.emit(Opcode::LoadZero, &[zero]);
                     self.emit(Opcode::GetByVal, &[value, old_box, zero]);
                     self.emit_u16(Opcode::NewArray, new_box, 1);
                     self.emit(Opcode::PutByVal, &[new_box, zero, value]);
-                    self.emit(Opcode::StoreCell, &[cell, new_box]);
+                    self.emit_cell_store(cell, new_box, boxed)?;
                     self.release(mark);
                 }
             }

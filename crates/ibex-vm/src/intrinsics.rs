@@ -22,6 +22,29 @@ fn def_val(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> Result<(),
     put_own_prop_unchecked(vm, target, atom, val)
 }
 
+fn def_non_enum_val(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> Result<(), OutOfMemory> {
+    let saved = vm.push_root(Value::from_object(target));
+    let r_val = vm.push_root(val);
+    let op = vm.roots.intrinsics.object_proto;
+    let desc = alloc_object_with_proto(vm, op, 4)?;
+    let r_desc = vm.push_root(Value::from_object(desc));
+    let a_val = vm.roots.atoms.intern("value");
+    let a_w = vm.roots.atoms.intern("writable");
+    let a_e = vm.roots.atoms.intern("enumerable");
+    let a_c = vm.roots.atoms.intern("configurable");
+    let v_live = vm.root_at(r_val);
+    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_val, v_live)?;
+    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_w, Value::TRUE)?;
+    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_e, Value::FALSE)?;
+    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_c, Value::TRUE)?;
+    let key_s = vm.alloc_ascii(name.as_bytes())?;
+    let t_live = vm.root_at(saved);
+    let d_live = vm.root_at(r_desc);
+    let _ = crate::descriptor::builtin_define_property(vm, t_live, Value::from_string(key_s), d_live);
+    vm.pop_roots(saved);
+    Ok(())
+}
+
 /// Bootstrap all realm prototypes, constructors, and capability-free `globalThis`.
 pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     vm.roots.intrinsics.object_proto = alloc_object_with_proto(vm, HeapPtr32::NULL, 8)?;
@@ -100,7 +123,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("hasOwn", BuiltinId::ObjectHasOwn),
         ("is", BuiltinId::ObjectIs),
         ("defineProperty", BuiltinId::ObjectDefineProp),
+        ("defineProperties", BuiltinId::ObjectDefineProps),
         ("getOwnPropertyDescriptor", BuiltinId::ObjectGetOwnPropDesc),
+        ("getOwnPropertyDescriptors", BuiltinId::ObjectGetOwnPropDescs),
         ("getOwnPropertyNames", BuiltinId::ObjectGetOwnPropNames),
         ("getOwnPropertySymbols", BuiltinId::ObjectGetOwnPropSymbols),
         ("fromEntries", BuiltinId::ObjectFromEntries),
@@ -117,6 +142,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.function_proto, "call", BuiltinId::FunctionCall)?;
     def_method(vm, vm.roots.intrinsics.function_proto, "apply", BuiltinId::FunctionApply)?;
     def_method(vm, vm.roots.intrinsics.function_proto, "bind", BuiltinId::FunctionBind)?;
+    def_method(vm, vm.roots.intrinsics.function_proto, "toString", BuiltinId::FunctionToString)?;
     vm.roots.intrinsics.function_ctor =
         alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "Function", 0)?;
     let fp = vm.roots.intrinsics.function_proto;
@@ -159,6 +185,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("keys", BuiltinId::ArrayKeys),
         ("entries", BuiltinId::ArrayEntries),
         ("copyWithin", BuiltinId::ArrayCopyWithin),
+        ("toString", BuiltinId::ArrayJoin),
         ("toLocaleString", BuiltinId::ArrayToLocaleString),
     ] {
         def_method(vm, vm.roots.intrinsics.array_proto, n, id)?;
@@ -200,6 +227,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("match", BuiltinId::StringMatch),
         ("matchAll", BuiltinId::StringMatchAll),
         ("search", BuiltinId::StringSearch),
+        ("toString", BuiltinId::ReturnThis),
+        ("valueOf", BuiltinId::ReturnThis),
         ("localeCompare", BuiltinId::StringLocaleCompare),
     ] {
         def_method(vm, vm.roots.intrinsics.string_proto, n, id)?;
@@ -228,6 +257,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_val(vm, vm.roots.intrinsics.number_ctor, "POSITIVE_INFINITY", Value::from_f64(f64::INFINITY))?;
     def_val(vm, vm.roots.intrinsics.number_ctor, "NEGATIVE_INFINITY", Value::from_f64(f64::NEG_INFINITY))?;
 
+    def_method(vm, vm.roots.intrinsics.boolean_proto, "toString", BuiltinId::BooleanToString)?;
+    def_method(vm, vm.roots.intrinsics.boolean_proto, "valueOf", BuiltinId::ReturnThis)?;
     vm.roots.intrinsics.boolean_ctor =
         alloc_native_fn(vm, BuiltinId::BooleanCtor as u32, "Boolean", 0)?;
     let bp = vm.roots.intrinsics.boolean_proto;
@@ -746,6 +777,38 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
 
     crate::dataview::init_dataview_intrinsics(vm)?;
 
+    // Wire non-enumerable `*.prototype.constructor` links per ES2024.
+    for i in 0..25usize {
+        let (p, c) = match i {
+            0 => (vm.roots.intrinsics.object_proto, vm.roots.intrinsics.object_ctor),
+            1 => (vm.roots.intrinsics.function_proto, vm.roots.intrinsics.function_ctor),
+            2 => (vm.roots.intrinsics.array_proto, vm.roots.intrinsics.array_ctor),
+            3 => (vm.roots.intrinsics.string_proto, vm.roots.intrinsics.string_ctor),
+            4 => (vm.roots.intrinsics.number_proto, vm.roots.intrinsics.number_ctor),
+            5 => (vm.roots.intrinsics.boolean_proto, vm.roots.intrinsics.boolean_ctor),
+            6 => (vm.roots.intrinsics.date_proto, vm.roots.intrinsics.date_obj),
+            7 => (vm.roots.intrinsics.regexp_proto, vm.roots.intrinsics.regexp_ctor),
+            8 => (vm.roots.intrinsics.promise_proto, vm.roots.intrinsics.promise_ctor),
+            9 => (vm.roots.intrinsics.map_proto, vm.roots.intrinsics.map_ctor),
+            10 => (vm.roots.intrinsics.set_proto, vm.roots.intrinsics.set_ctor),
+            11 => (vm.roots.intrinsics.weakmap_proto, vm.roots.intrinsics.weakmap_ctor),
+            12 => (vm.roots.intrinsics.weakset_proto, vm.roots.intrinsics.weakset_ctor),
+            13 => (vm.roots.intrinsics.weakref_proto, vm.roots.intrinsics.weakref_ctor),
+            14 => (vm.roots.intrinsics.symbol_proto, vm.roots.intrinsics.symbol_ctor),
+            15 => (vm.roots.intrinsics.bigint_proto, vm.roots.intrinsics.bigint_ctor),
+            16 => (vm.roots.intrinsics.error_proto, vm.roots.intrinsics.error_ctor),
+            17 => (vm.roots.intrinsics.type_error_proto, vm.roots.intrinsics.type_error_ctor),
+            18 => (vm.roots.intrinsics.range_error_proto, vm.roots.intrinsics.range_error_ctor),
+            19 => (vm.roots.intrinsics.reference_error_proto, vm.roots.intrinsics.reference_error_ctor),
+            20 => (vm.roots.intrinsics.syntax_error_proto, vm.roots.intrinsics.syntax_error_ctor),
+            21 => (vm.roots.intrinsics.array_buffer_proto, vm.roots.intrinsics.array_buffer_ctor),
+            22 => (vm.roots.intrinsics.uint8_array_proto, vm.roots.intrinsics.uint8_array_ctor),
+            23 => (vm.roots.intrinsics.int32_array_proto, vm.roots.intrinsics.int32_array_ctor),
+            _ => (vm.roots.intrinsics.float64_array_proto, vm.roots.intrinsics.float64_array_ctor),
+        };
+        def_non_enum_val(vm, p, "constructor", Value::from_object(c))?;
+    }
+
     #[cfg(feature = "intl")]
     crate::intl_bridge::init_intl_intrinsics(vm)?;
 
@@ -766,4 +829,50 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         vm.roots.intrinsics.typeof_strs[i] = vm.alloc_ascii(name.as_bytes())?;
     }
     Ok(())
+}
+
+/// Dispatch small ES2024 prototype / meta-property builtins (`Boolean.prototype.toString`,
+/// `Function.prototype.toString`, and `new.target`).
+pub(crate) fn dispatch_proto_misc(
+    vm: &mut Vm,
+    id: BuiltinId,
+    this_val: Value,
+) -> Result<Value, Value> {
+    match id {
+        BuiltinId::BooleanToString => {
+            let b = this_val
+                .as_bool()
+                .ok_or_else(|| vm.make_type_error("Boolean.prototype.toString requires a boolean"))?;
+            let s = vm
+                .alloc_ascii(if b { b"true" } else { b"false" })
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            Ok(Value::from_string(s))
+        }
+        BuiltinId::FunctionToString => {
+            if !this_val.is_object() {
+                return Err(vm.make_type_error("Function.prototype.toString requires a function"));
+            }
+            let a_name = vm.wk.name;
+            let nv = crate::object::get_prop_by_atom(vm, this_val, a_name);
+            let name = if nv.is_string() {
+                unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), nv.as_ptr().unwrap()) }
+            } else {
+                String::new()
+            };
+            let s = vm
+                .alloc_str(&format!("function {name}() {{ [native code] }}"))
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            Ok(Value::from_string(s))
+        }
+        BuiltinId::GetNewTarget => {
+            let cur_fp = vm.state.fp as usize;
+            let val = vm
+                .construct_targets
+                .last()
+                .and_then(|&(fp, root_idx)| (fp == cur_fp).then(|| vm.root_at(root_idx)))
+                .unwrap_or(Value::UNDEFINED);
+            Ok(val)
+        }
+        _ => Ok(Value::UNDEFINED),
+    }
 }

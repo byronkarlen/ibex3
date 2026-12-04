@@ -296,7 +296,9 @@ impl<'a> RecordView<'a> {
             return None;
         }
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        let fast_match = hdr.kind() == Some(CellKind::Object) && hdr.extra == reg.shape_id;
+        let fast_match = hdr.kind() == Some(CellKind::Object)
+            && hdr.extra == reg.shape_id
+            && !vm.shapes.has_accessor(hdr.extra);
         Some(Self {
             vm,
             ptr,

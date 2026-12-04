@@ -299,6 +299,7 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::NewCell
         | Opcode::StoreCell
         | Opcode::NewClosure1
+        | Opcode::NewRestArray
         | Opcode::InstanceOf
         | Opcode::In => (true, true, false),
 
@@ -442,6 +443,7 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
         | DecodedOp::NewArray { dst, .. }
         | DecodedOp::NewArrayWithBuffer { dst, .. }
         | DecodedOp::NewClosure { dst, .. }
+        | DecodedOp::NewRestArray { dst, .. }
         | DecodedOp::GetUpval { dst, .. } => {
             d.insert(dst);
         }

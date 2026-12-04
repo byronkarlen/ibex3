@@ -379,17 +379,30 @@ fn typescript_enums_and_tsx_parse_and_verify() {
 
 #[test]
 fn syntax_and_unsupported_constructs_return_errors() {
-    for source in [
-        "function (",
-        "async function* f(){yield 1;}",
-        "function f(...a){return a;} f(1); f(1,2);",
-        "function* g(){ yield* [1]; }",
-    ] {
+    for source in ["function (", "function* g(){ yield* [1]; }"] {
         assert!(
             compile_source(source, &CompileOptions::default()).is_err(),
             "{source}"
         );
     }
+    assert!(compile_source("async function* f(){yield 1;}", &CompileOptions::default()).is_ok());
+}
+
+#[test]
+fn general_rest_parameters_work_across_arities_and_escapes() {
+    let bytes = compile_source(
+        "function sum(first, ...rest) { let t = first || 0; for (let i = 0; i < rest.length; i++) t += rest[i]; return t; }\n\
+         const escaped = (...xs) => xs.length;\n\
+         function invoke(fn) { return fn(10, 20, 30, 40) + fn(5) + fn(); }\n\
+         function benchMain() { return sum(1) + sum(1, 2, 3, 4, 5) + invoke(escaped); }",
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    let module = verify_module_header(&bytes).unwrap();
+    for id in 0..module.header.num_functions {
+        verify_function(&module, id).unwrap();
+    }
+    assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 21.0);
 }
 
 #[test]

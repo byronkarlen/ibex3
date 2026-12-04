@@ -82,6 +82,7 @@ impl From<SeamError> for SlabError {
         match err {
             SeamError::OutOfMemory => Self::OutOfMemory,
             SeamError::TypeMismatch { path, expected } => Self::TypeMismatch { path, expected },
+            SeamError::JsException(msg) => Self::JsException(msg),
         }
     }
 }

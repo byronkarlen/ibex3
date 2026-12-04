@@ -64,10 +64,12 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub tdz_regs: HashMap<SymbolId, u8>,
     pub bindings: HashMap<SymbolId, u8>,
     pub numbers: HashSet<SymbolId>,
-    upvalue_regs: HashMap<SymbolId, u8>,
+    pub(crate) upvalue_regs: HashMap<SymbolId, u8>,
     pub synth_locals: HashMap<SynthId, u8>,
     pub synth_upvalues: HashMap<SynthId, u8>,
+    pub frame_spill: crate::spill::FrameSpill,
     pub this_upvalue: Option<u8>,
+    pub rest_reg: Option<u8>,
     pub next_reg: u16,
     max_regs: u16,
     local_top: u16,
@@ -82,14 +84,14 @@ pub(crate) struct Lower<'m, 's, 'a> {
 }
 
 #[derive(Clone, Copy)]
-enum CaptureSlot {
+pub(crate) enum CaptureSlot {
     Binding(SymbolId),
     TdzCell(SymbolId),
     ArrowThis,
     Synth(SynthId),
 }
 
-fn capture_slots(analysis: &Analysis<'_>, id: u16) -> Vec<CaptureSlot> {
+pub(crate) fn capture_slots(analysis: &Analysis<'_>, id: u16) -> Vec<CaptureSlot> {
     let mut slots = Vec::new();
     for &symbol in &analysis.upvalues[id as usize] {
         slots.push(CaptureSlot::Binding(symbol));
@@ -137,14 +139,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 analysis.max_ctor_arity
             }
         } else {
-            analysis
-                .rest_arity
-                .get(&id)
-                .copied()
-                .unwrap_or_else(|| unit.params().map_or(0, |p| p.items.len()))
+            unit.params().map_or(0, |p| p.items.len())
         };
-        if num_params > 256 {
-            return Err(CompileError::new("more than 256 incoming parameters"));
+        if num_params > 255 {
+            return Err(CompileError::new("more than 255 incoming parameters"));
         }
         let mut result = Self {
             module,
@@ -160,7 +158,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             upvalue_regs: HashMap::new(),
             synth_locals: HashMap::new(),
             synth_upvalues: HashMap::new(),
+            frame_spill: crate::spill::FrameSpill::default(),
             this_upvalue: None,
+            rest_reg: None,
             next_reg: num_params as u16,
             max_regs: (num_params as u16).max(1),
             local_top: 0,
@@ -188,56 +188,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 }
             }
         }
-        for symbol in analysis.scoping.symbol_ids() {
-            if analysis.owners.get(&symbol) == Some(&id) {
-                if !result.locals.contains_key(&symbol) {
-                    let reg = result.alloc()?;
-                    result.locals.insert(symbol, reg);
-                }
-                if analysis.needs_tdz(symbol) {
-                    let reg = result.alloc()?;
-                    result.tdz_regs.insert(symbol, reg);
-                }
-            }
-        }
-        let mut owned_synths: Vec<SynthId> = analysis
-            .synth_owners
-            .iter()
-            .filter_map(|(&synth, &owner)| (owner == id).then_some(synth))
-            .collect();
-        owned_synths.sort();
-        for synth in owned_synths {
-            if synth == SynthId::ModulesArray && analysis.is_module && id == 0 {
-                result.synth_locals.insert(synth, 0);
-            } else if synth == SynthId::ArgsState && analysis.shared_args_state && id == 0 {
-                result.synth_locals.insert(synth, 1);
-            } else {
-                let reg = result.alloc()?;
-                result.synth_locals.insert(synth, reg);
-            }
-        }
-        let slots = capture_slots(analysis, id);
-        if slots.len() > 255 {
-            return Err(CompileError::new("more than 255 closure upvalues"));
-        }
-        for (index, slot) in slots.into_iter().enumerate() {
-            let reg = result.alloc()?;
-            result.emit(Opcode::GetUpval, &[reg, index as u8]);
-            match slot {
-                CaptureSlot::Binding(symbol) => {
-                    result.upvalue_regs.insert(symbol, reg);
-                }
-                CaptureSlot::TdzCell(symbol) => {
-                    result.tdz_regs.insert(symbol, reg);
-                }
-                CaptureSlot::ArrowThis => {
-                    result.this_upvalue = Some(reg);
-                }
-                CaptureSlot::Synth(synth) => {
-                    result.synth_upvalues.insert(synth, reg);
-                }
-            }
-        }
+        result.allocate_frame_slots(unit, id)?;
         result.local_top = result.next_reg;
         if let Unit::ResumableDriver(outer_id) = unit {
             if let Some(&state_reg) = result.synth_upvalues.get(&SynthId::ResumableState(outer_id)) {
@@ -247,6 +198,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 if analysis.is_cell(sym)
                     && analysis.owners.get(&sym) == Some(&outer_id)
                     && !analysis.resumable_boxed_lets.contains(&sym)
+                    && !analysis.array_boxed_cells.contains(&sym)
                     && !analysis.module_exports.iter().any(|(e, _)| {
                         matches!(e, ModuleExport::Local { symbol, .. } if *symbol == sym)
                     })
@@ -278,6 +230,12 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 | Unit::AsyncStep
                 | Unit::AsyncFulfilled
                 | Unit::AsyncRejected => self.compile_async_helper(unit)?,
+                Unit::AsyncGenNext
+                | Unit::AsyncGenReturn
+                | Unit::AsyncGenThrow
+                | Unit::AsyncGenRun
+                | Unit::AsyncGenExecutor
+                | Unit::AsyncGenStep => self.compile_async_gen_helper(unit)?,
                 _ => unreachable!(),
             }
             let (code, handlers, lines) = self.ir.finish(
@@ -371,15 +329,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .filter_map(|s| self.locals.get(&s).map(|&r| (s, r)))
             .collect::<Vec<_>>();
         for (symbol, reg) in locals {
+            let boxed = self.is_array_boxed(symbol);
             if self.analysis.resumable_boxed_lets.contains(&symbol) {
                 let box_reg = self.alloc()?;
                 self.emit_u16(Opcode::NewArray, box_reg, 1);
-                self.emit(Opcode::NewCell, &[reg, box_reg]);
+                self.emit_cell_new(reg, box_reg, boxed)?;
                 self.release(mark);
             } else if self.analysis.is_cell(symbol) {
                 let undefined = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[undefined]);
-                self.emit(Opcode::NewCell, &[reg, undefined]);
+                self.emit_cell_new(reg, undefined, boxed)?;
                 self.release(mark);
             } else if reg as u16 >= self.num_params {
                 self.emit(Opcode::LoadUndef, &[reg]);
@@ -388,13 +347,14 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 if self.analysis.is_cell(symbol) {
                     let flag = self.alloc()?;
                     self.emit(Opcode::LoadFalse, &[flag]);
-                    self.emit(Opcode::NewCell, &[tdz_reg, flag]);
+                    self.emit_cell_new(tdz_reg, flag, boxed)?;
                     self.release(mark);
                 } else {
                     self.emit(Opcode::LoadFalse, &[tdz_reg]);
                 }
             }
         }
+        self.init_spilled_locals_prologue()?;
         if let Unit::ResumableDriver(outer_id) = unit {
             self.compile_resumable_driver(outer_id)?;
         } else if self.analysis.resumable.contains_key(&self.id) {
@@ -421,15 +381,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     self.release(mark);
                 }
                 if let Some(rest) = &params.rest {
-                    let array = self.alloc()?;
-                    self.emit_u16(
-                        Opcode::NewArray,
-                        array,
-                        self.num_params - params.items.len() as u16,
-                    );
-                    for index in params.items.len()..self.num_params as usize {
-                        self.emit(Opcode::ArrayPush, &[array, index as u8]);
-                    }
+                    let array = self.rest_reg.expect("rest_reg allocated in Lower::new");
                     self.bind_pattern(&rest.rest.argument, array)?;
                     self.release(mark);
                 }
@@ -681,12 +633,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub fn mark_initialized(&mut self, symbol: SymbolId) -> Result<()> {
+        if let Some(tdz_slot) = self.frame_spill.tdz_slot(symbol) {
+            return self.mark_initialized_spilled(symbol, tdz_slot);
+        }
         if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
             if self.analysis.is_cell(symbol) {
                 let mark = self.mark();
                 let flag = self.alloc()?;
                 self.emit(Opcode::LoadTrue, &[flag]);
-                self.emit(Opcode::StoreCell, &[tdz_reg, flag]);
+                self.emit_cell_store(tdz_reg, flag, self.is_array_boxed(symbol))?;
                 self.release(mark);
             } else {
                 self.emit(Opcode::LoadTrue, &[tdz_reg]);
@@ -695,13 +650,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(())
     }
 
-    fn check_tdz(&mut self, symbol: SymbolId, name: &str) -> Result<()> {
+    pub(crate) fn check_tdz(&mut self, symbol: SymbolId, name: &str) -> Result<()> {
+        if let Some(tdz_slot) = self.frame_spill.tdz_slot(symbol) {
+            return self.check_tdz_spilled(symbol, tdz_slot, name);
+        }
         if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
             let ok = self.ir.label();
             if self.analysis.is_cell(symbol) {
                 let mark = self.mark();
                 let flag = self.alloc()?;
-                self.emit(Opcode::LoadCell, &[flag, tdz_reg]);
+                self.emit_cell_load(flag, tdz_reg, self.is_array_boxed(symbol))?;
                 self.ir.branch(Opcode::JTrue, &[flag], ok);
                 self.release(mark);
             } else {
@@ -792,12 +750,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         if let Some(symbol) = symbol
             && self.analysis.owners.contains_key(&symbol)
         {
+            if let Some(slot) = self.frame_spill.binding_slot(symbol) {
+                return self.load_spilled_binding(dst, symbol, slot, name);
+            }
             let reg = self.cell(symbol)?;
             self.check_tdz(symbol, name)?;
             if self.analysis.resumable_boxed_lets.contains(&symbol) {
                 self.load_boxed_let(dst, symbol, reg)?;
             } else if self.analysis.is_cell(symbol) {
-                self.emit(Opcode::LoadCell, &[dst, reg]);
+                self.emit_cell_load(dst, reg, self.is_array_boxed(symbol))?;
             } else {
                 self.mov(dst, reg);
             }
@@ -835,11 +796,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         if let Some(symbol) = symbol
             && self.analysis.owners.contains_key(&symbol)
         {
+            if let Some(slot) = self.frame_spill.binding_slot(symbol) {
+                self.store_spilled_binding(symbol, slot, value)?;
+                self.mark_initialized(symbol)?;
+                return Ok(());
+            }
             let reg = self.cell(symbol)?;
             if self.analysis.resumable_boxed_lets.contains(&symbol) {
                 self.store_boxed_let(symbol, reg, value)?;
             } else if self.analysis.is_cell(symbol) {
-                self.emit(Opcode::StoreCell, &[reg, value]);
+                self.emit_cell_store(reg, value, self.is_array_boxed(symbol))?;
             } else {
                 self.mov(reg, value);
             }
@@ -879,11 +845,14 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 return Ok(());
             }
             if self.analysis.owners.contains_key(&symbol) {
+                if let Some(slot) = self.frame_spill.binding_slot(symbol) {
+                    return self.store_spilled_binding(symbol, slot, value);
+                }
                 let reg = self.cell(symbol)?;
                 if self.analysis.resumable_boxed_lets.contains(&symbol) {
                     self.store_boxed_let(symbol, reg, value)?;
                 } else if self.analysis.is_cell(symbol) {
-                    self.emit(Opcode::StoreCell, &[reg, value]);
+                    self.emit_cell_store(reg, value, self.is_array_boxed(symbol))?;
                 } else {
                     self.mov(reg, value);
                 }
@@ -949,28 +918,32 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 .is_function_scoped_declaration()
             {
                 if self.locals.contains_key(&symbol) {
+                    let boxed = self.is_array_boxed(symbol);
                     if self.analysis.is_cell(symbol) {
                         let undefined = self.alloc()?;
                         self.emit(Opcode::LoadUndef, &[undefined]);
-                        self.emit(Opcode::NewCell, &[self.locals[&symbol], undefined]);
+                        self.emit_cell_new(self.locals[&symbol], undefined, boxed)?;
                         self.release(mark);
                     }
                     if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
                         if self.analysis.is_cell(symbol) {
                             let flag = self.alloc()?;
                             self.emit(Opcode::LoadFalse, &[flag]);
-                            self.emit(Opcode::NewCell, &[tdz_reg, flag]);
+                            self.emit_cell_new(tdz_reg, flag, boxed)?;
                             self.release(mark);
                         } else {
                             self.emit(Opcode::LoadFalse, &[tdz_reg]);
                         }
                     }
+                } else if self.frame_spill.locals.contains_key(&symbol) {
+                    self.enter_scope_spilled(symbol)?;
                 } else if self.is_resumable() {
+                    let boxed = self.is_array_boxed(symbol);
                     if self.analysis.resumable_boxed_lets.contains(&symbol) {
-                        let cell = self.cell(symbol)?;
+                        let cell = self.load_cell_or_spilled(symbol)?;
                         let box_reg = self.alloc()?;
                         self.emit_u16(Opcode::NewArray, box_reg, 1);
-                        self.emit(Opcode::StoreCell, &[cell, box_reg]);
+                        self.emit_cell_store(cell, box_reg, boxed)?;
                         self.release(mark);
                     }
                     if let Some(&tdz_reg) = self.tdz_regs.get(&symbol)
@@ -978,7 +951,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     {
                         let flag = self.alloc()?;
                         self.emit(Opcode::LoadFalse, &[flag]);
-                        self.emit(Opcode::StoreCell, &[tdz_reg, flag]);
+                        self.emit_cell_store(tdz_reg, flag, boxed)?;
+                        self.release(mark);
+                    } else if let Some(tdz_slot) = self.frame_spill.tdz_slot(symbol)
+                        && self.analysis.is_cell(symbol)
+                    {
+                        let cell = self.alloc()?;
+                        let flag = self.alloc()?;
+                        self.read_frame_spill(cell, tdz_slot)?;
+                        self.emit(Opcode::LoadFalse, &[flag]);
+                        self.emit_cell_store(cell, flag, boxed)?;
                         self.release(mark);
                     }
                 }
@@ -999,11 +981,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 .is_some_and(|info| info.driver_id == self.id)
     }
 
-    fn load_boxed_let(&mut self, dst: u8, symbol: SymbolId, reg: u8) -> Result<()> {
+    pub(crate) fn load_boxed_let(&mut self, dst: u8, symbol: SymbolId, reg: u8) -> Result<()> {
         let mark = self.mark();
         let box_reg = if self.is_resumable_boxed_owner_or_driver(symbol) {
             let b = self.alloc()?;
-            self.emit(Opcode::LoadCell, &[b, reg]);
+            self.emit_cell_load(b, reg, self.is_array_boxed(symbol))?;
             b
         } else {
             reg
@@ -1015,11 +997,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(())
     }
 
-    fn store_boxed_let(&mut self, symbol: SymbolId, reg: u8, value: u8) -> Result<()> {
+    pub(crate) fn store_boxed_let(&mut self, symbol: SymbolId, reg: u8, value: u8) -> Result<()> {
         let mark = self.mark();
         let box_reg = if self.is_resumable_boxed_owner_or_driver(symbol) {
             let b = self.alloc()?;
-            self.emit(Opcode::LoadCell, &[b, reg]);
+            self.emit_cell_load(b, reg, self.is_array_boxed(symbol))?;
             b
         } else {
             reg
@@ -1096,13 +1078,23 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         };
         let outer_mark = self.mark();
         let fresh_self_binding_cell = if let Some(symbol) = self_binding {
+            let boxed = self.is_array_boxed(symbol);
             if let Some(&local_reg) = self.locals.get(&symbol) {
                 let mark = self.mark();
                 let undefined = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[undefined]);
-                self.emit(Opcode::NewCell, &[local_reg, undefined]);
+                self.emit_cell_new(local_reg, undefined, boxed)?;
                 self.release(mark);
                 None
+            } else if let Some(&slot) = self.frame_spill.locals.get(&symbol) {
+                let cell = self.alloc()?;
+                let mark = self.mark();
+                let undefined = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[undefined]);
+                self.emit_cell_new(cell, undefined, boxed)?;
+                self.write_frame_spill(slot, cell)?;
+                self.release(mark);
+                Some((symbol, cell))
             } else {
                 // Inside a resumable driver, allocate a fresh temp cell so we never
                 // overwrite an Upval register (preserving Pass 4 verifier invariants).
@@ -1110,7 +1102,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 let mark = self.mark();
                 let undefined = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[undefined]);
-                self.emit(Opcode::NewCell, &[cell, undefined]);
+                self.emit_cell_new(cell, undefined, boxed)?;
                 self.release(mark);
                 Some((symbol, cell))
             }
@@ -1150,18 +1142,26 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                             .and_then(|o| this.analysis.resumable.get(o))
                             .is_none_or(|info| info.driver_id != id)
                     {
-                        let cell = this.cell(symbol)?;
+                        let cell = this.load_cell_or_spilled(symbol)?;
                         let box_reg = this.alloc()?;
-                        this.emit(Opcode::LoadCell, &[box_reg, cell]);
+                        this.emit_cell_load(box_reg, cell, this.is_array_boxed(symbol))?;
                         box_reg
                     } else {
-                        this.cell(symbol)?
+                        this.load_cell_or_spilled(symbol)?
                     }
                 }
-                CaptureSlot::TdzCell(symbol) => *this
-                    .tdz_regs
-                    .get(&symbol)
-                    .ok_or_else(|| CompileError::new("missing TDZ cell"))?,
+                CaptureSlot::TdzCell(symbol) => {
+                    if let Some(slot) = this.frame_spill.tdz_slot(symbol) {
+                        let tmp = this.alloc()?;
+                        this.read_frame_spill(tmp, slot)?;
+                        tmp
+                    } else {
+                        *this
+                            .tdz_regs
+                            .get(&symbol)
+                            .ok_or_else(|| CompileError::new("missing TDZ cell"))?
+                    }
+                }
                 CaptureSlot::ArrowThis => {
                     let this_reg = this.alloc()?;
                     this.load_this(this_reg)?;
@@ -1192,10 +1192,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         }
         if let Some(symbol) = self_binding {
-            let target = fresh_self_binding_cell
-                .map(|(_, cell)| cell)
-                .unwrap_or(self.cell(symbol)?);
-            self.emit(Opcode::StoreCell, &[target, dst]);
+            let target = match fresh_self_binding_cell {
+                Some((_, cell)) => cell,
+                None => self.load_cell_or_spilled(symbol)?,
+            };
+            self.emit_cell_store(target, dst, self.is_array_boxed(symbol))?;
         }
         if let Some(cell) = fresh_self_synth_cell {
             self.emit(Opcode::StoreCell, &[cell, dst]);
