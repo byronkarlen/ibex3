@@ -12,8 +12,7 @@ use crate::builtins::BuiltinId;
 use crate::object::{
     alloc_array, alloc_object_with_proto, array_delete, array_get, array_has, array_push,
     array_set, delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic, has_prop_by_atom,
-    js_strict_eq, prototype_of, put_prop_with_ic, typed_array_get, typed_array_set,
-    value_to_array_index, write_own_slot,
+    js_strict_eq, prototype_of, put_prop_with_ic, value_to_array_index, write_own_slot,
 };
 use crate::string::value_to_bool;
 use crate::vm::{DEFAULT_FUEL_SLICE, Vm};
@@ -665,7 +664,15 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64,
             }
             Some(CellKind::TypedArray) => {
                 if let Some(idx) = value_to_array_index(vm, key) {
-                    return typed_array_get(vm, ptr, idx).raw();
+                    return match crate::typed_array::typed_array_get_val(vm, ptr, idx) {
+                        Ok(v) => v.raw(),
+                        Err(exc) => {
+                            if vm.state.status != DISPATCH_OOM {
+                                set_throw(vm, exc);
+                            }
+                            Value::UNDEFINED.raw()
+                        }
+                    };
                 }
             }
             _ => {}
@@ -742,8 +749,15 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
             }
             Some(CellKind::TypedArray) => {
                 if let Some(idx) = value_to_array_index(vm, key) {
-                    typed_array_set(vm, ptr, idx, val);
-                    return 0;
+                    return match crate::typed_array::typed_array_set_val(vm, ptr, idx, val) {
+                        Ok(()) => 0,
+                        Err(exc) => {
+                            if vm.state.status != DISPATCH_OOM {
+                                set_throw(vm, exc);
+                            }
+                            1
+                        }
+                    };
                 }
             }
             _ => {}

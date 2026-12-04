@@ -20,8 +20,13 @@ pub const fn typed_array_elem_size(kind: TypedArrayKind) -> usize {
         TypedArrayKind::Uint8 | TypedArrayKind::Int8 | TypedArrayKind::Uint8Clamped => 1,
         TypedArrayKind::Int16 | TypedArrayKind::Uint16 => 2,
         TypedArrayKind::Int32 | TypedArrayKind::Uint32 | TypedArrayKind::Float32 => 4,
-        TypedArrayKind::Float64 => 8,
+        TypedArrayKind::Float64 | TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => 8,
     }
+}
+
+#[inline]
+pub const fn is_bigint_typed_array(kind: TypedArrayKind) -> bool {
+    matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64)
 }
 
 #[inline]
@@ -36,6 +41,8 @@ pub const fn typed_array_kind_from_u16(aux: u16) -> Option<TypedArrayKind> {
         6 => Some(TypedArrayKind::Uint32),
         7 => Some(TypedArrayKind::Float32),
         8 => Some(TypedArrayKind::Float64),
+        9 => Some(TypedArrayKind::BigInt64),
+        10 => Some(TypedArrayKind::BigUint64),
         _ => None,
     }
 }
@@ -185,6 +192,78 @@ pub fn typed_array_get_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> f64 {
             _ => f64::NAN,
         }
     }
+}
+
+#[inline]
+pub fn typed_array_get_val(vm: &mut Vm, ta_ptr: HeapPtr32, idx: usize) -> Result<Value, Value> {
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
+    if idx >= typed_array_effective_len(vm, ta) {
+        return Ok(Value::UNDEFINED);
+    }
+    match ta.header.aux() {
+        9 => {
+            let v = unsafe { core::ptr::read_unaligned((ta.data_ptr as *const i64).add(idx)) };
+            crate::bigint::alloc_bigint(vm, &crate::bigint::BigIntVal::from_i64(v))
+                .map_err(|_| vm.make_range_error("Out of memory"))
+        }
+        10 => {
+            let v = unsafe { core::ptr::read_unaligned((ta.data_ptr as *const u64).add(idx)) };
+            crate::bigint::alloc_bigint(vm, &crate::bigint::BigIntVal::from_u64(v))
+                .map_err(|_| vm.make_range_error("Out of memory"))
+        }
+        _ => Ok(Value::from_f64(typed_array_get_f64(vm, ta_ptr, idx))),
+    }
+}
+
+#[inline]
+pub fn typed_array_set_val(
+    vm: &mut Vm,
+    ta_ptr: HeapPtr32,
+    idx: usize,
+    val: Value,
+) -> Result<(), Value> {
+    let aux = unsafe { (*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell)).header.aux() };
+    if aux == 9 || aux == 10 {
+        let saved = vm.push_root(Value::from_object(ta_ptr));
+        let u = to_bigint_u64(vm, val).inspect_err(|_| vm.pop_roots(saved))?;
+        let live_ptr = vm.root_at(saved).as_ptr().unwrap();
+        vm.pop_roots(saved);
+        let ta = unsafe { &*(vm.heap.ptr_to_raw(live_ptr) as *const TypedArrayCell) };
+        if idx < typed_array_effective_len(vm, ta) {
+            unsafe {
+                core::ptr::write_unaligned((ta.data_ptr as *mut u64).add(idx), u);
+            }
+        }
+        return Ok(());
+    }
+    let n = crate::coerce::to_number(vm, val)?;
+    typed_array_set_f64(vm, ta_ptr, idx, n);
+    Ok(())
+}
+
+fn to_bigint_u64(vm: &mut Vm, val: Value) -> Result<u64, Value> {
+    let prim = crate::coerce::to_primitive(vm, val, crate::coerce::PrimHint::Number)?;
+    if prim.is_bigint() {
+        let bi = crate::bigint::read_bigint(vm, prim.as_ptr().unwrap());
+        let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
+        let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
+        let mag = lo | (hi << 32);
+        return Ok(if bi.neg { mag.wrapping_neg() } else { mag });
+    }
+    if prim.is_bool() {
+        return Ok(if prim.as_bool() == Some(true) { 1 } else { 0 });
+    }
+    if prim.is_string() {
+        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), prim.as_ptr().unwrap()) };
+        if let Ok(bi) = crate::bigint::BigIntVal::parse_str(s.trim()) {
+            let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
+            let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
+            let mag = lo | (hi << 32);
+            return Ok(if bi.neg { mag.wrapping_neg() } else { mag });
+        }
+        return Err(vm.make_syntax_error("Cannot convert string to a BigInt"));
+    }
+    Err(vm.make_type_error("Cannot convert value to a BigInt"))
 }
 
 #[inline]
@@ -344,11 +423,11 @@ pub fn alloc_ta_from_arg(
                 let ta = alloc_typed_array(vm, kind, n)
                     .map_err(|_| vm.make_range_error("Out of memory"))?;
                 let tr = vm.push_root(Value::from_object(ta));
-                let src_live = vm.root_at(saved).as_ptr().unwrap();
-                let dst_live = vm.root_at(tr).as_ptr().unwrap();
                 for i in 0..n {
-                    let v = typed_array_get_f64(vm, src_live, i);
-                    typed_array_set_f64(vm, dst_live, i, v);
+                    let src_live = vm.root_at(saved).as_ptr().unwrap();
+                    let v = typed_array_get_val(vm, src_live, i).inspect_err(|_| vm.pop_roots(saved))?;
+                    let dst_live = vm.root_at(tr).as_ptr().unwrap();
+                    typed_array_set_val(vm, dst_live, i, v).inspect_err(|_| vm.pop_roots(saved))?;
                 }
                 let out = vm.root_at(tr);
                 vm.pop_roots(saved);
@@ -362,7 +441,8 @@ pub fn alloc_ta_from_arg(
                 let tr = vm.push_root(Value::from_object(ta));
                 for i in 0..n {
                     let elem = array_get(vm, vm.root_at(saved).as_ptr().unwrap(), i);
-                    typed_array_set(vm, vm.root_at(tr).as_ptr().unwrap(), i, elem);
+                    typed_array_set_val(vm, vm.root_at(tr).as_ptr().unwrap(), i, elem)
+                        .inspect_err(|_| vm.pop_roots(saved))?;
                 }
                 let out = vm.root_at(tr);
                 vm.pop_roots(saved);
@@ -370,15 +450,47 @@ pub fn alloc_ta_from_arg(
             }
             _ => {
                 let saved = vm.push_root(first);
-                let len_v = get_prop_result(vm, vm.root_at(saved), vm.wk.length, None)?;
+                let sym_iter_key =
+                    crate::collections::symbol_to_prop_key(crate::collections::SYM_ITERATOR);
+                let iter_atom = vm.roots.atoms.intern(&sym_iter_key);
+                let iter_fn = get_prop_result(vm, vm.root_at(saved), iter_atom, None)
+                    .inspect_err(|_| vm.pop_roots(saved))?;
+                if !iter_fn.is_undefined() && !iter_fn.is_null() {
+                    let items = crate::collections::collect_iterable(vm, vm.root_at(saved))
+                        .inspect_err(|_| vm.pop_roots(saved))?;
+                    let mut roots = Vec::with_capacity(items.len());
+                    for v in items {
+                        roots.push(vm.push_root(v));
+                    }
+                    let ta = alloc_typed_array(vm, kind, roots.len()).map_err(|_| {
+                        vm.pop_roots(saved);
+                        vm.make_range_error("Out of memory")
+                    })?;
+                    let tr = vm.push_root(Value::from_object(ta));
+                    for (i, r_v) in roots.into_iter().enumerate() {
+                        let elem = vm.root_at(r_v);
+                        typed_array_set_val(vm, vm.root_at(tr).as_ptr().unwrap(), i, elem)
+                            .inspect_err(|_| vm.pop_roots(saved))?;
+                    }
+                    let out = vm.root_at(tr);
+                    vm.pop_roots(saved);
+                    return Ok(out);
+                }
+                let len_v = get_prop_result(vm, vm.root_at(saved), vm.wk.length, None)
+                    .inspect_err(|_| vm.pop_roots(saved))?;
                 let n = to_length_usize(value_to_number(vm, len_v));
                 let ta = alloc_typed_array(vm, kind, n)
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    .map_err(|_| {
+                        vm.pop_roots(saved);
+                        vm.make_range_error("Out of memory")
+                    })?;
                 let tr = vm.push_root(Value::from_object(ta));
                 for i in 0..n {
                     let atom = vm.roots.atoms.intern(&i.to_string());
-                    let elem = get_prop_result(vm, vm.root_at(saved), atom, None)?;
-                    typed_array_set(vm, vm.root_at(tr).as_ptr().unwrap(), i, elem);
+                    let elem = get_prop_result(vm, vm.root_at(saved), atom, None)
+                        .inspect_err(|_| vm.pop_roots(saved))?;
+                    typed_array_set_val(vm, vm.root_at(tr).as_ptr().unwrap(), i, elem)
+                        .inspect_err(|_| vm.pop_roots(saved))?;
                 }
                 let out = vm.root_at(tr);
                 vm.pop_roots(saved);

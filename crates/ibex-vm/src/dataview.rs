@@ -116,7 +116,7 @@ fn to_bigint_64(vm: &mut Vm, v: Value) -> Result<u64, Value> {
     Ok(if bi.neg { mag.wrapping_neg() } else { mag })
 }
 
-fn define_getter(
+pub(crate) fn define_getter(
     vm: &mut Vm,
     proto: HeapPtr32,
     name: &str,

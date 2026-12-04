@@ -533,7 +533,7 @@ fn typed_array_elem_size(kind: u16) -> Result<u32, VmError> {
         0..=2 => Ok(1),
         3 | 4 => Ok(2),
         5..=7 => Ok(4),
-        8 => Ok(8),
+        8..=10 => Ok(8),
         _ => Err(VmError::Verify(format!("invalid IBS0 TypedArrayKind {kind}"))),
     }
 }

@@ -15,8 +15,9 @@ use crate::string::{AtomTable, value_to_bool};
 use crate::typed_array::typed_array_get;
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayCell, CellHeader, CellKind, ClosureCell, ElementsKind, FLAG_FROZEN, NativeFnCell,
-    ObjectCell, OutOfMemory, SmallValueArrayCell, sv_array_size,
+    ArrayCell, CellHeader, CellKind, ClosureCell, ElementsKind, FLAG_FN_LENGTH_DELETED,
+    FLAG_FN_NAME_DELETED, FLAG_FROZEN, NativeFnCell, ObjectCell, OutOfMemory,
+    SmallValueArrayCell, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
@@ -551,7 +552,26 @@ pub fn builtin_define_property(
                 vm.pop_roots(saved);
                 return Err(vm.make_type_error("Cannot define property, object is not extensible"));
             }
-            p
+            if matches!(live_hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn))
+                && (atom == vm.wk.name || atom == vm.wk.length)
+            {
+                let sh = unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
+                if vm.shapes.lookup(sh, atom).is_none()
+                    && let Some(iv) = fn_implicit_prop(vm, live_ptr, live_hdr.kind().unwrap(), atom)
+                {
+                    let r_p = vm.push_root(Value::from_object(p));
+                    add_own_prop_with_attrs(vm, r_p, atom, PROP_CONFIGURABLE, iv)?;
+                    let p_live = vm.root_at(r_p).as_ptr().unwrap();
+                    vm.pop_roots(r_p);
+                    p_live
+                } else {
+                    let del = if atom == vm.wk.name { FLAG_FN_NAME_DELETED } else { FLAG_FN_LENGTH_DELETED };
+                    unsafe { (*(vm.heap.ptr_to_raw(live_ptr) as *mut CellHeader)).meta &= !del; }
+                    p
+                }
+            } else {
+                p
+            }
         }
         _ => {
             if hdr.is_frozen_cell() {
@@ -878,6 +898,12 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
         return None;
     }
     let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    if (atom == vm.wk.name && (hdr.flags() & FLAG_FN_NAME_DELETED) != 0)
+        || (atom == vm.wk.length && (hdr.flags() & FLAG_FN_LENGTH_DELETED) != 0)
+    {
+        return None;
+    }
     match kind {
         CellKind::Closure => {
             let (fn_id, mod_id) = unsafe {
@@ -901,7 +927,10 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
             Some(Value::from_string(s_ptr))
         }
         CellKind::NativeFn => {
-            let nf_name = unsafe { (*(raw as *const NativeFnCell)).name_str };
+            let (nf_name, bid) = unsafe {
+                let nf = &*(raw as *const NativeFnCell);
+                (nf.name_str, nf.header.extra)
+            };
             if atom == vm.wk.name {
                 let s_ptr = if nf_name.is_null() {
                     vm.roots.empty_str
@@ -910,9 +939,37 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
                 };
                 return Some(Value::from_string(s_ptr));
             }
-            Some(Value::from_f64(0.0))
+            let len = crate::builtin_ids::BuiltinId::from_u32(bid).spec_length();
+            Some(Value::from_f64(len as f64))
         }
         _ => None,
+    }
+}
+
+/// Returns `true` if `atom` is an un-deleted implicit read-only property (`name`/`length`) on `ptr`.
+pub fn fn_implicit_is_present(vm: &Vm, ptr: HeapPtr32, atom: u32) -> bool {
+    if atom != vm.wk.name && atom != vm.wk.length {
+        return false;
+    }
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if atom == vm.wk.name {
+        (hdr.flags() & FLAG_FN_NAME_DELETED) == 0
+    } else {
+        (hdr.flags() & FLAG_FN_LENGTH_DELETED) == 0
+    }
+}
+
+/// Mark implicit `name`/`length` deleted on a `NativeFn` or `Closure` cell.
+pub fn fn_mark_implicit_deleted(vm: &mut Vm, ptr: HeapPtr32, atom: u32) {
+    let bit = if atom == vm.wk.name {
+        FLAG_FN_NAME_DELETED
+    } else if atom == vm.wk.length {
+        FLAG_FN_LENGTH_DELETED
+    } else {
+        return;
+    };
+    unsafe {
+        (*(vm.heap.ptr_to_raw(ptr) as *mut CellHeader)).meta |= bit;
     }
 }
 
@@ -1297,24 +1354,16 @@ pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
             }
             false
         }
-        Some(CellKind::Closure) => {
+        Some(CellKind::Closure | CellKind::NativeFn) => {
             let atom = prop_key_to_atom(vm, key);
-            if atom == vm.wk.length || atom == vm.wk.name {
+            if fn_implicit_is_present(vm, ptr, atom) {
                 return true;
             }
-            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
-            if !props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-                return vm.shapes.lookup(ps, atom).is_some();
-            }
-            false
-        }
-        Some(CellKind::NativeFn) => {
-            let atom = prop_key_to_atom(vm, key);
-            if atom == vm.wk.name || atom == vm.wk.length {
-                return true;
-            }
-            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
+            let props = if hdr.kind() == Some(CellKind::Closure) {
+                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props }
+            } else {
+                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props }
+            };
             if !props.is_null() {
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
                 return vm.shapes.lookup(ps, atom).is_some();

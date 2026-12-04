@@ -12,14 +12,14 @@ use crate::collections::{
 };
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_has, array_len,
-    array_push, array_set_length, get_prop_by_atom, prototype_of,
+    array_push, array_set_length, get_prop_by_atom, get_prop_result, prototype_of,
     put_prop_with_ic, set_prototype_of, to_int32, value_to_number,
 };
 use crate::promise::{
     PROMISE_REJECTED, builtin_promise_resolve, invoke_comb_step, resolve_promise, settle_promise,
 };
 use crate::regexp_js::{is_regexp, string_replace_regexp};
-use crate::string::heap_string_to_rust;
+use crate::string::{heap_string_to_rust, value_to_bool};
 use crate::vm::{BoundCallback, IterKind, Vm};
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell, ProxyCell, TypedArrayKind};
 use ibex_value::{HeapPtr32, Value};
@@ -458,12 +458,18 @@ pub fn call_builtin_extra(
             Ok(Value::from_string(p))
         }
         BuiltinId::StringTrimStart => {
-            let s = vm.format_value(this);
+            if this.is_null() || this.is_undefined() {
+                return Err(vm.make_type_error("String.prototype.trimStart called on null or undefined"));
+            }
+            let s = crate::coerce::to_string_val(vm, this)?;
             let p = vm.alloc_str(s.trim_start()).map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::from_string(p))
         }
         BuiltinId::StringTrimEnd => {
-            let s = vm.format_value(this);
+            if this.is_null() || this.is_undefined() {
+                return Err(vm.make_type_error("String.prototype.trimEnd called on null or undefined"));
+            }
+            let s = crate::coerce::to_string_val(vm, this)?;
             let p = vm.alloc_str(s.trim_end()).map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::from_string(p))
         }
@@ -685,6 +691,81 @@ pub fn call_builtin_extra(
         BuiltinId::Float32ArrayCtor => {
             crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Float32, args)
         }
+        BuiltinId::BigInt64ArrayCtor => {
+            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::BigInt64, args)
+        }
+        BuiltinId::BigUint64ArrayCtor => {
+            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::BigUint64, args)
+        }
+        BuiltinId::SymbolToPrimitiveFn => {
+            if this.is_symbol() {
+                return Ok(this);
+            }
+            Err(vm.make_type_error("Symbol.prototype[Symbol.toPrimitive] requires a Symbol"))
+        }
+        BuiltinId::TypedArrayToStringTag => {
+            if !this.is_object() {
+                return Ok(Value::UNDEFINED);
+            }
+            let ptr = this.as_ptr().unwrap();
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+            if hdr.kind() != Some(CellKind::TypedArray) {
+                return Ok(Value::UNDEFINED);
+            }
+            let name = match hdr.aux() {
+                0 => "Uint8Array",
+                1 => "Int8Array",
+                2 => "Uint8ClampedArray",
+                3 => "Int16Array",
+                4 => "Uint16Array",
+                5 => "Int32Array",
+                6 => "Uint32Array",
+                7 => "Float32Array",
+                8 => "Float64Array",
+                9 => "BigInt64Array",
+                10 => "BigUint64Array",
+                _ => return Ok(Value::UNDEFINED),
+            };
+            let s = vm.alloc_ascii(name.as_bytes()).map_err(|_| vm.make_range_error("OOM"))?;
+            Ok(Value::from_string(s))
+        }
+        BuiltinId::RegExpFlagsGetter => {
+            if !this.is_object() {
+                return Err(vm.make_type_error("RegExp.prototype.flags requires an object"));
+            }
+            let saved = vm.push_root(this);
+            let mut out = String::new();
+            for (prop, ch) in [
+                ("hasIndices", 'd'),
+                ("global", 'g'),
+                ("ignoreCase", 'i'),
+                ("multiline", 'm'),
+                ("dotAll", 's'),
+                ("unicode", 'u'),
+                ("unicodeSets", 'v'),
+                ("sticky", 'y'),
+            ] {
+                let a = vm.roots.atoms.intern(prop);
+                let v = get_prop_result(vm, vm.root_at(saved), a, None)
+                    .inspect_err(|_| vm.pop_roots(saved))?;
+                if unsafe { value_to_bool(vm.heap.cage_base(), v) } {
+                    out.push(ch);
+                }
+            }
+            vm.pop_roots(saved);
+            let s = vm.alloc_ascii(out.as_bytes()).map_err(|_| vm.make_range_error("OOM"))?;
+            Ok(Value::from_string(s))
+        }
+        BuiltinId::RegExpSymbolMatch => {
+            let s_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+            crate::regexp_js::string_match_regexp(vm, s_arg, this)
+        }
+        BuiltinId::RegExpSymbolSplit => {
+            let s_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let lim = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            crate::regexp_js::string_split_regexp(vm, s_arg, this, lim)
+        }
+        BuiltinId::ReturnThisSpecies => Ok(this),
         BuiltinId::ArrayBufferIsView => {
             let v = args.first().copied().unwrap_or(Value::UNDEFINED);
             let is_view = (v.is_object()

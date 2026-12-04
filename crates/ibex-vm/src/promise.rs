@@ -828,7 +828,10 @@ pub fn builtin_promise_combinator(vm: &mut Vm, kind: u8, args: &[Value]) -> Resu
 }
 
 /// `Promise.withResolvers()` (ES2024!)
-pub fn builtin_promise_with_resolvers(vm: &mut Vm) -> Result<Value, Value> {
+pub fn builtin_promise_with_resolvers(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
+    if !this_val.is_object() {
+        return Err(vm.make_type_error("Promise.withResolvers called on non-object"));
+    }
     let mut scope = vm.root_scope();
     let p = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_p = scope.root(Value::from_object(p));
@@ -1294,7 +1297,8 @@ mod tests {
         vm.pop_roots(r_po);
 
         // 2. Fulfilled original + pending cleanup -> waits, then preserves original 2.
-        let wr_ok = builtin_promise_with_resolvers(&mut vm).unwrap();
+        let pctor = Value::from_object(vm.roots.intrinsics.promise_ctor);
+        let wr_ok = builtin_promise_with_resolvers(&mut vm, pctor).unwrap();
         let r_wr = vm.push_root(wr_ok);
         let a_p = vm.roots.atoms.intern("promise");
         let a_res = vm.roots.atoms.intern("resolve");
@@ -1320,7 +1324,8 @@ mod tests {
         vm.pop_roots(r_wr);
 
         // 3. Rejected original + pending cleanup resolving -> waits, then rejects with original reason!
-        let wr_r1 = builtin_promise_with_resolvers(&mut vm).unwrap();
+        let pctor = Value::from_object(vm.roots.intrinsics.promise_ctor);
+        let wr_r1 = builtin_promise_with_resolvers(&mut vm, pctor).unwrap();
         let r_wr1 = vm.push_root(wr_r1);
         let wr1_v = vm.root_at(r_wr1);
         let pend_r1 = get_prop_by_atom(&mut vm, wr1_v, a_p);
@@ -1343,7 +1348,8 @@ mod tests {
         vm.pop_roots(r_wr1);
 
         // 4. Rejected original + pending cleanup rejecting -> waits, then rejects with cleanup reason!
-        let wr_r2 = builtin_promise_with_resolvers(&mut vm).unwrap();
+        let pctor = Value::from_object(vm.roots.intrinsics.promise_ctor);
+        let wr_r2 = builtin_promise_with_resolvers(&mut vm, pctor).unwrap();
         let r_wr2 = vm.push_root(wr_r2);
         let wr2_v = vm.root_at(r_wr2);
         let pend_r2 = get_prop_by_atom(&mut vm, wr2_v, a_p);

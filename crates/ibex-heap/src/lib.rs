@@ -10,7 +10,8 @@ pub mod gc_telemetry;
 
 pub use cell::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
-    CollectionCell, DoubleArrayCell, ElementsKind, FLAG_COW, FLAG_EXTERNAL, FLAG_FORWARDED,
+    CollectionCell, DoubleArrayCell, ElementsKind, FLAG_COW, FLAG_EXTERNAL, FLAG_FN_LENGTH_DELETED,
+    FLAG_FN_NAME_DELETED, FLAG_FORWARDED,
     FLAG_FROZEN, FLAG_HOST_ARENA, FLAG_IMMUTABLE_PROTO, FLAG_MARKED, FLAG_REMEMBERED,
     FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES, NativeFnCell,
     ObjectCell, PromiseCell, ProxyCell, RegExpCell, SmallValueArrayCell, StringExternalCell,

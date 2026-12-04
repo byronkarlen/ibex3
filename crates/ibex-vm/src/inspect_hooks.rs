@@ -776,6 +776,8 @@ impl Vm {
                     x if x == TypedArrayKind::Uint32 as u16 => "Uint32Array",
                     x if x == TypedArrayKind::Float32 as u16 => "Float32Array",
                     x if x == TypedArrayKind::Float64 as u16 => "Float64Array",
+                    x if x == TypedArrayKind::BigInt64 as u16 => "BigInt64Array",
+                    x if x == TypedArrayKind::BigUint64 as u16 => "BigUint64Array",
                     _ => "TypedArray",
                 };
                 (HeapNodeKind::Object, ta_name.to_owned())

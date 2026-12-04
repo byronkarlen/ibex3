@@ -1018,3 +1018,47 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     }
     Ok(scope.get(h_this))
 }
+
+/// ES2024 `Array.prototype.lastIndexOf(searchElement [, fromIndex])`.
+pub fn array_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let this_obj = require_coercible(vm, this_val, "lastIndexOf")?;
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_obj);
+    let h_search = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let tv0 = scope.get(h_this);
+    let len = to_length(scope.vm(), tv0)?;
+    if len == 0 {
+        return Ok(Value::from_f64(-1.0));
+    }
+    let n = if args.len() >= 2 {
+        let fi = crate::coerce::to_number(scope.vm(), args[1])?;
+        if fi.is_nan() || fi == 0.0 {
+            0.0
+        } else if fi.is_infinite() {
+            fi
+        } else {
+            fi.trunc()
+        }
+    } else {
+        (len - 1) as f64
+    };
+    let mut k = if n >= 0.0 {
+        n.min((len - 1) as f64) as i64
+    } else {
+        (len as f64 + n) as i64
+    };
+    while k >= 0 {
+        charge_loop_fuel(scope.vm(), k as u64)?;
+        let tv = scope.get(h_this);
+        if elem_has(scope.vm(), tv, k as u64)? {
+            let tv = scope.get(h_this);
+            let el = elem_get(scope.vm(), tv, k as u64)?;
+            let sv = scope.get(h_search);
+            if crate::object::js_strict_eq(scope.vm(), el, sv) {
+                return Ok(Value::from_f64(k as f64));
+            }
+        }
+        k -= 1;
+    }
+    Ok(Value::from_f64(-1.0))
+}

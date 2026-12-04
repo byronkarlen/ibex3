@@ -242,40 +242,57 @@ pub fn string_char_code_at(vm: &mut Vm, this_val: Value, arg0: Value) -> Result<
 
 /// Fast `String.prototype.charAt(index)` operating directly on heap string cells.
 pub fn string_char_at(vm: &mut Vm, this_val: Value, arg0: Value) -> Result<Value, Value> {
-    let idx = if let Some(n) = arg0.as_f64() {
+    if this_val.is_null() || this_val.is_undefined() {
+        return Err(vm.make_type_error("String.prototype.charAt called on null or undefined"));
+    }
+    let saved = vm.push_root(this_val);
+    let r_arg = vm.push_root(arg0);
+    let s_live = if this_val.is_string() {
+        this_val
+    } else {
+        let s = crate::coerce::to_string_val(vm, vm.root_at(saved))
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        let p = vm.alloc_str(&s).map_err(|_| {
+            vm.pop_roots(saved);
+            vm.make_range_error("oom")
+        })?;
+        Value::from_string(p)
+    };
+    let r_s = vm.push_root(s_live);
+    let a = vm.root_at(r_arg);
+    let idx = if let Some(n) = a.as_f64() {
         to_int32(n)
-    } else if arg0.is_undefined() {
+    } else if a.is_undefined() {
         0
     } else {
-        to_int32(value_to_number(vm, arg0))
+        let n = crate::coerce::to_number(vm, a).inspect_err(|_| vm.pop_roots(saved))?;
+        if n.is_nan() || n == 0.0 {
+            0
+        } else if !n.is_finite() {
+            -1
+        } else {
+            n.trunc() as i32
+        }
     };
+    let s_val = vm.root_at(r_s);
+    vm.pop_roots(saved);
     if idx < 0 {
         let p = vm
             .get_empty_str()
             .map_err(|_| vm.make_range_error("oom"))?;
         return Ok(Value::from_string(p));
     }
-    if this_val.is_string() {
-        let ptr = this_val.as_ptr().unwrap();
-        return match string_get_index(vm, ptr, idx as usize) {
-            Ok(Some(v)) => Ok(v),
-            Ok(None) => {
-                let p = vm
-                    .get_empty_str()
-                    .map_err(|_| vm.make_range_error("oom"))?;
-                Ok(Value::from_string(p))
-            }
-            Err(_) => Err(vm.make_range_error("oom")),
-        };
+    let ptr = s_val.as_ptr().unwrap();
+    match string_get_index(vm, ptr, idx as usize) {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => {
+            let p = vm
+                .get_empty_str()
+                .map_err(|_| vm.make_range_error("oom"))?;
+            Ok(Value::from_string(p))
+        }
+        Err(_) => Err(vm.make_range_error("oom")),
     }
-    let s = vm.format_value(this_val);
-    let ch = s
-        .encode_utf16()
-        .nth(idx as usize)
-        .map(|u| String::from_utf16_lossy(&[u]))
-        .unwrap_or_default();
-    let sp = vm.alloc_str(&ch).map_err(|_| vm.make_range_error("oom"))?;
-    Ok(Value::from_string(sp))
 }
 
 /// Fast `String.prototype.slice` & `String.prototype.substring` directly on heap string cells.
