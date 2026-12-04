@@ -526,6 +526,15 @@ impl Vm {
     /// and releasing any owned external payload so subsequent JS/TypedArray/seam reads safely
     /// observe a 0-length detached buffer).
     pub fn detach_array_buffer(&mut self, ab_val: Value) -> Result<(), VmError> {
+        let _ = self.take_detached_array_buffer(ab_val)?;
+        Ok(())
+    }
+
+    /// Deterministically detach an `ArrayBuffer` and return ownership of its external backing
+    /// `Box<[u8]>` with zero copies (`Box::new([])` if already detached or empty).
+    ///
+    /// @ref LLP 0007#23-framebuffer--ringslab--single-writer-ping-pong-numeric--command-arena — zero-copy detach on publish
+    pub fn take_detached_array_buffer(&mut self, ab_val: Value) -> Result<Box<[u8]>, VmError> {
         if self.heap.is_poisoned() {
             return Err(VmError::OutOfMemory);
         }
@@ -556,10 +565,12 @@ impl Vm {
         }
         self.sync_heap_from_state();
         self.heap.detach_typed_arrays_for_buffer(ptr);
-        if is_ext {
-            self.heap.release_external(ext_id);
-        }
-        Ok(())
+        let taken = if is_ext {
+            self.heap.take_external(ext_id).unwrap_or_else(|| Box::new([]))
+        } else {
+            Box::new([])
+        };
+        Ok(taken)
     }
 
     /// Convenience method forwarding to [`crate::snapshot::save_snapshot`].

@@ -458,41 +458,39 @@ impl Heap {
         }
     }
 
-    /// Allocate an external >16 KiB payload tracked against the realm cap.
-    pub fn alloc_external(&mut self, data: Box<[u8]>) -> Result<(u32, *mut u8), OutOfMemory> {
+    /// Allocate an external >16 KiB payload tracked against the realm cap (reusing dead slots).
+    pub fn alloc_external(&mut self, mut data: Box<[u8]>) -> Result<(u32, *mut u8), OutOfMemory> {
         if self.poisoned || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
         let len = data.len();
-        let mut data = data;
         let ptr = data.as_mut_ptr();
         self.external_bytes += len;
+        if let Some((i, slot)) = self.externals.iter_mut().enumerate().find(|(_, e)| !e.live) {
+            *slot = ExternalPayload { data, marked: false, live: true };
+            return Ok((i as u32, ptr));
+        }
         let id = self.externals.len() as u32;
-        self.externals.push(ExternalPayload {
-            data,
-            marked: false,
-            live: true,
-        });
+        self.externals.push(ExternalPayload { data, marked: false, live: true });
         Ok((id, ptr))
     }
 
     pub fn external_slice(&self, id: u32) -> Option<&[u8]> {
-        self.externals
-            .get(id as usize)
-            .filter(|e| e.live)
-            .map(|e| &*e.data)
+        self.externals.get(id as usize).filter(|e| e.live).map(|e| &*e.data)
     }
 
     /// Deterministically release an owned external payload (e.g. on `ArrayBuffer` detach).
     pub fn release_external(&mut self, id: u32) {
-        if let Some(ext) = self.externals.get_mut(id as usize)
-            && ext.live
-        {
-            self.external_bytes = self.external_bytes.saturating_sub(ext.data.len());
-            ext.live = false;
-            ext.marked = false;
-            ext.data = Box::new([]);
-        }
+        let _ = self.take_external(id);
+    }
+
+    /// Deterministically take ownership of an external payload without copying (e.g. `FrameBuffer::publish`).
+    pub fn take_external(&mut self, id: u32) -> Option<Box<[u8]>> {
+        let ext = self.externals.get_mut(id as usize).filter(|e| e.live)?;
+        self.external_bytes = self.external_bytes.saturating_sub(ext.data.len());
+        ext.live = false;
+        ext.marked = false;
+        Some(core::mem::replace(&mut ext.data, Box::new([])))
     }
 
     #[inline]

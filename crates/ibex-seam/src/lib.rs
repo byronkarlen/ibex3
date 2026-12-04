@@ -9,6 +9,9 @@
 //! @ref LLP 0001#4-contract-and-rust-data-sharing-seam — Contract data-sharing seam
 
 pub mod direct;
+pub mod ffi;
+pub mod frame_buffer;
+pub mod handle;
 pub mod slab;
 pub mod slab_publish;
 pub mod views;
@@ -17,6 +20,15 @@ pub use direct::{
     alloc_uint8_array_from_bytes, get_plain_prop, new_plain_array, new_plain_object,
     plain_object_entries, push_plain_array, read_dynamic_value, read_uint8_bytes, set_plain_prop,
     with_detached_buffers, write_dynamic_value,
+};
+pub use ffi::{
+    IbexPublishedFrame, IbexRowMeta, IbexSharedBytes, IbexSlabHeader, IbexTypedSlab,
+    into_ffi_bytes, into_ffi_frame, into_ffi_slab,
+};
+pub use frame_buffer::{FrameBufferPool, FrameWriter, PublishedFrame, RingSlab};
+pub use handle::{
+    HandleError, HandleTable, OpaqueHandleBrand, OpaqueHandleId, mint_opaque_handle_js,
+    read_opaque_handle_js,
 };
 pub use slab::{
     DEFAULT_DECODE_BUDGET_BYTES, JS_MAX_SAFE_INT, JS_MIN_SAFE_INT, PublishOutcome,

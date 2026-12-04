@@ -55,6 +55,21 @@ pub fn alloc_array_buffer(vm: &mut Vm, byte_len: usize) -> Result<HeapPtr32, Out
         return Err(OutOfMemory);
     }
     let data = vec![0u8; byte_len].into_boxed_slice();
+    alloc_array_buffer_from_box(vm, data)
+}
+
+/// Allocate an `ArrayBufferCell` adopting an existing caller-owned `Box<[u8]>` with zero copies.
+///
+/// @ref LLP 0007#23-framebuffer--ringslab--single-writer-ping-pong-numeric--command-arena — zero-copy buffer adoption
+pub fn alloc_array_buffer_from_box(
+    vm: &mut Vm,
+    data: Box<[u8]>,
+) -> Result<HeapPtr32, OutOfMemory> {
+    let byte_len = data.len();
+    if vm.heap.is_poisoned() || byte_len > vm.heap.max_heap_bytes {
+        vm.heap.poison();
+        return Err(OutOfMemory);
+    }
     vm.sync_heap_from_state();
     let prev_gcs = vm.heap.minor_gcs + vm.heap.major_gcs;
     let (ext_id, data_ptr) = vm.heap.alloc_external_gc(data, &mut vm.roots)?;
