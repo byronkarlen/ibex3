@@ -320,11 +320,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         }
         self.init_args_state()?;
-        let locals = self
-            .analysis
-            .scoping
-            .symbol_ids()
-            .filter_map(|s| self.locals.get(&s).map(|&r| (s, r)))
+        let locals = self.analysis.owned_by_fn[self.id as usize]
+            .iter()
+            .filter_map(|&s| self.locals.get(&s).map(|&r| (s, r)))
             .collect::<Vec<_>>();
         for (symbol, reg) in locals {
             let boxed = self.is_array_boxed(symbol);

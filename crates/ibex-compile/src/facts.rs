@@ -512,13 +512,9 @@ impl<'a> Facts<'a> {
             if !analysis.writes[&class_symbol].is_empty() {
                 continue;
             }
-            let Some(class) = nodes.iter().find_map(|n| match n.kind() {
-                AstKind::Class(c)
-                    if c.id.as_ref().and_then(|id| id.symbol_id.get()) == Some(class_symbol) =>
-                {
-                    Some(c)
-                }
-                _ => None,
+            let Some(class) = analysis.classes.iter().find_map(|ci| {
+                (ci.class.id.as_ref().and_then(|id| id.symbol_id.get()) == Some(class_symbol))
+                    .then_some(ci.class)
             }) else {
                 continue;
             };

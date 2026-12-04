@@ -39,7 +39,12 @@ pub fn compile_file(path: &Path, options: &CompileOptions) -> Result<Vec<u8>> {
     let allocator = Allocator::default();
     let mut graph = Graph::new(&allocator);
     let entry = graph.load_graph(path, options)?;
+    let entry_is_mjs = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mjs") || e.eq_ignore_ascii_case("mts"));
     if !options.return_module_namespace
+        && !entry_is_mjs
         && options.required_profiles == 0
         && graph.files.len() == 1
         && graph.files[entry].dependencies.is_empty()

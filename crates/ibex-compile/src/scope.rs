@@ -303,6 +303,9 @@ pub(crate) struct Analysis<'a> {
     pub jsx_runtime_mod: Option<usize>,
     pub injected_globals: HashMap<String, (usize, String)>,
     pub owners: HashMap<SymbolId, u16>,
+    pub owned_by_fn: Vec<Vec<SymbolId>>,
+    pub owned_synths_by_fn: Vec<Vec<SynthId>>,
+    pub root_const_globals: Vec<(SymbolId, String)>,
     pub captured: HashSet<SymbolId>,
     pub upvalues: Vec<Vec<SymbolId>>,
     pub synth_owners: HashMap<SynthId, u16>,
@@ -499,6 +502,9 @@ impl<'a> Analysis<'a> {
             jsx_runtime_mod,
             injected_globals,
             owners: HashMap::new(),
+            owned_by_fn: Vec::new(),
+            owned_synths_by_fn: Vec::new(),
+            root_const_globals: Vec::new(),
             captured: HashSet::new(),
             numeric: HashSet::new(),
             writes: HashMap::new(),
@@ -790,7 +796,6 @@ impl<'a> Analysis<'a> {
         result.analyze_module_bindings(&nodes, raw_exports);
         result.analyze_classes(&nodes)?;
         result.analyze_arguments(&nodes)?;
-        result.finalize_class_field_captures(&nodes)?;
         if result.functions.len() > u16::MAX as usize + 1 {
             return Err(CompileError::new("more than 65536 functions"));
         }
@@ -811,6 +816,7 @@ impl<'a> Analysis<'a> {
             result.all_refs.insert(symbol, all_refs);
         }
         result.compute_tdz(&nodes, root);
+        result.finalize_class_field_captures(&nodes)?;
         if !result.tdz.is_empty() {
             result.atoms.push("ReferenceError".into());
         }
@@ -840,12 +846,10 @@ impl<'a> Analysis<'a> {
             if !captures.contains(&symbol) {
                 captures.push(symbol);
             }
-            let scope = match self.functions[function as usize] {
-                Unit::Function(f) => f.scope_id.get().unwrap(),
-                Unit::Arrow(f) => f.scope_id.get().unwrap(),
-                _ => break,
+            let Some(parent) = self.parent_function(function) else {
+                break;
             };
-            function = self.owner(self.scoping.scope_parent_id(scope).unwrap());
+            function = parent;
         }
     }
 
@@ -1270,7 +1274,34 @@ impl<'a> Analysis<'a> {
     }
 
     fn compute_tdz(&mut self, nodes: &oxc_semantic::AstNodes<'a>, root: ScopeId) {
+        fn collect_pat_syms(pat: &BindingPattern<'_>, out: &mut Vec<SymbolId>) {
+            match pat {
+                BindingPattern::BindingIdentifier(id) => {
+                    if let Some(s) = id.symbol_id.get() {
+                        out.push(s);
+                    }
+                }
+                BindingPattern::ObjectPattern(obj) => {
+                    for prop in &obj.properties {
+                        collect_pat_syms(&prop.value, out);
+                    }
+                    if let Some(rest) = &obj.rest {
+                        collect_pat_syms(&rest.argument, out);
+                    }
+                }
+                BindingPattern::ArrayPattern(arr) => {
+                    for elem in arr.elements.iter().flatten() {
+                        collect_pat_syms(elem, out);
+                    }
+                    if let Some(rest) = &arr.rest {
+                        collect_pat_syms(&rest.argument, out);
+                    }
+                }
+                BindingPattern::AssignmentPattern(a) => collect_pat_syms(&a.left, out),
+            }
+        }
         let mut decl_info = HashMap::<SymbolId, (u32, bool)>::new();
+        let mut syms = Vec::new();
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::VariableDeclarator(d) => {
@@ -1288,12 +1319,10 @@ impl<'a> Analysis<'a> {
                         AstKind::SwitchCase(_) => (d.span.end, true),
                         _ => (d.span.end, false),
                     };
-                    let id_span = d.id.span();
-                    for symbol in self.scoping.symbol_ids() {
-                        let s_span = self.scoping.symbol_span(symbol);
-                        if s_span.start >= id_span.start && s_span.end <= id_span.end {
-                            decl_info.insert(symbol, (init_done_pos, in_switch));
-                        }
+                    syms.clear();
+                    collect_pat_syms(&d.id, &mut syms);
+                    for &symbol in &syms {
+                        decl_info.insert(symbol, (init_done_pos, in_switch));
                     }
                 }
                 AstKind::Class(c) if c.r#type == ClassType::ClassDeclaration => {
@@ -1304,12 +1333,10 @@ impl<'a> Analysis<'a> {
                     }
                 }
                 AstKind::FormalParameter(p) => {
-                    let p_span = p.pattern.span();
-                    for symbol in self.scoping.symbol_ids() {
-                        let s_span = self.scoping.symbol_span(symbol);
-                        if s_span.start >= p_span.start && s_span.end <= p_span.end {
-                            decl_info.insert(symbol, (p.span.end, false));
-                        }
+                    syms.clear();
+                    collect_pat_syms(&p.pattern, &mut syms);
+                    for &symbol in &syms {
+                        decl_info.insert(symbol, (p.span.end, false));
                     }
                 }
                 _ => {}

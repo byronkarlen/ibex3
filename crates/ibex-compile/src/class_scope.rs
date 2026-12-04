@@ -558,6 +558,13 @@ impl<'a> Analysis<'a> {
         if field_spans.is_empty() {
             return Ok(());
         }
+        field_spans.sort_unstable_by_key(|(_, _, s)| s.start);
+        let mut max_end_prefix = Vec::with_capacity(field_spans.len());
+        let mut running_end = 0u32;
+        for &(_, _, s) in &field_spans {
+            running_end = running_end.max(s.end);
+            max_end_prefix.push(running_end);
+        }
 
         let mut sym_captures = Vec::<(u16, u16, oxc_semantic::SymbolId)>::new();
         let mut args_state_fns = HashSet::<u16>::new();
@@ -565,13 +572,31 @@ impl<'a> Analysis<'a> {
         let mut nested_fns_in_fields = Vec::<(u16, u16)>::new(); // (field_fn, nested_fn)
 
         for node in nodes.iter() {
+            if !matches!(
+                node.kind(),
+                AstKind::IdentifierReference(_)
+                    | AstKind::CallExpression(_)
+                    | AstKind::NewExpression(_)
+                    | AstKind::Function(_)
+                    | AstKind::ArrowFunctionExpression(_)
+            ) {
+                continue;
+            }
             let span = node.kind().span();
-            // Find innermost field initializer containing `span`.
-            let Some(&(field_fn, class_owner, _)) = field_spans
-                .iter()
-                .filter(|(_, _, s)| s.start <= span.start && span.end <= s.end)
-                .min_by_key(|(_, _, s)| s.end - s.start)
-            else {
+            let hi = field_spans.partition_point(|(_, _, s)| s.start <= span.start);
+            let mut best: Option<(u16, u16, u32)> = None;
+            let mut idx = hi;
+            while idx > 0 && max_end_prefix[idx - 1] >= span.end {
+                idx -= 1;
+                let (fn_id, owner_fn, s) = field_spans[idx];
+                if s.end >= span.end {
+                    let len = s.end - s.start;
+                    if best.is_none_or(|(_, _, blen)| len < blen) {
+                        best = Some((fn_id, owner_fn, len));
+                    }
+                }
+            }
+            let Some((field_fn, class_owner, _)) = best else {
                 continue;
             };
             match node.kind() {

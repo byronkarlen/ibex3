@@ -89,14 +89,27 @@ impl<'a> Analysis<'a> {
     /// (`[val]`) so Pass 4 bytecode verification accepts spilling them into a JS Array.
     pub(crate) fn finalize_frame_spills(&mut self) {
         let mut owned_by: Vec<Vec<SymbolId>> = vec![Vec::new(); self.functions.len()];
+        let root_scope = self.scoping.root_scope_id();
+        let mut root_const_globals = Vec::new();
         for symbol in self.scoping.symbol_ids() {
             if let Some(&owner) = self.owners.get(&symbol) {
                 owned_by[owner as usize].push(symbol);
+            } else if self.scoping.symbol_scope_id(symbol) == root_scope
+                && self.scoping.symbol_flags(symbol).is_const_variable()
+                && !self
+                    .writes
+                    .get(&symbol)
+                    .is_some_and(|w| !w.is_empty())
+            {
+                root_const_globals.push((symbol, self.scoping.symbol_name(symbol).to_string()));
             }
         }
         let mut owned_synths_by: Vec<Vec<SynthId>> = vec![Vec::new(); self.functions.len()];
         for (&synth, &owner) in &self.synth_owners {
             owned_synths_by[owner as usize].push(synth);
+        }
+        for synths in &mut owned_synths_by {
+            synths.sort_unstable();
         }
         for id in 0..self.functions.len() {
             let unit = self.functions[id];
@@ -167,6 +180,9 @@ impl<'a> Analysis<'a> {
                 }
             }
         }
+        self.owned_by_fn = owned_by;
+        self.owned_synths_by_fn = owned_synths_by;
+        self.root_const_globals = root_const_globals;
     }
 }
 
@@ -223,21 +239,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
     pub(crate) fn allocate_frame_slots(&mut self, unit: Unit<'a>, id: u16) -> Result<()> {
         let analysis = self.analysis;
-        let mut owned_synths: Vec<SynthId> = analysis
-            .synth_owners
-            .iter()
-            .filter_map(|(&synth, &owner)| (owner == id).then_some(synth))
-            .collect();
-        owned_synths.sort();
+        let owned_synths = &analysis.owned_synths_by_fn[id as usize];
+        let owned_syms = &analysis.owned_by_fn[id as usize];
         let slots = capture_slots(analysis, id);
         if slots.len() > 255 {
             return Err(CompileError::new("more than 255 closure upvalues"));
         }
-        let owned_sym_regs: usize = analysis
-            .scoping
-            .symbol_ids()
-            .filter(|s| analysis.owners.get(s) == Some(&id))
-            .map(|s| usize::from(!self.locals.contains_key(&s)) + usize::from(analysis.needs_tdz(s)))
+        let owned_sym_regs: usize = owned_syms
+            .iter()
+            .map(|&s| usize::from(!self.locals.contains_key(&s)) + usize::from(analysis.needs_tdz(s)))
             .sum();
         let has_rest = unit.params().is_some_and(|p| p.rest.is_some());
         let fixed_est = self.next_reg as usize
@@ -250,7 +260,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.emit_u16(Opcode::NewArray, spill_reg, 0);
             self.frame_spill.array_reg = Some(spill_reg);
         }
-        for synth in owned_synths {
+        for &synth in owned_synths {
             if synth == SynthId::ModulesArray && analysis.is_module && id == 0 {
                 self.synth_locals.insert(synth, 0);
             } else if synth == SynthId::ArgsState && analysis.shared_args_state && id == 0 {
@@ -271,27 +281,25 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.emit(Opcode::NewRestArray, &[reg, self.num_params as u8]);
             self.rest_reg = Some(reg);
         }
-        for symbol in analysis.scoping.symbol_ids() {
-            if analysis.owners.get(&symbol) == Some(&id) {
-                let spill_now =
-                    self.frame_spill.array_reg.is_some() && self.next_reg + 16 >= MAX_FIXED_REGS;
-                if !self.locals.contains_key(&symbol) {
-                    if spill_now {
-                        let slot = self.frame_spill.alloc_slot();
-                        self.frame_spill.locals.insert(symbol, slot);
-                    } else {
-                        let reg = self.alloc()?;
-                        self.locals.insert(symbol, reg);
-                    }
+        for &symbol in owned_syms {
+            let spill_now =
+                self.frame_spill.array_reg.is_some() && self.next_reg + 16 >= MAX_FIXED_REGS;
+            if !self.locals.contains_key(&symbol) {
+                if spill_now {
+                    let slot = self.frame_spill.alloc_slot();
+                    self.frame_spill.locals.insert(symbol, slot);
+                } else {
+                    let reg = self.alloc()?;
+                    self.locals.insert(symbol, reg);
                 }
-                if analysis.needs_tdz(symbol) {
-                    if spill_now {
-                        let slot = self.frame_spill.alloc_slot();
-                        self.frame_spill.tdz.insert(symbol, slot);
-                    } else {
-                        let reg = self.alloc()?;
-                        self.tdz_regs.insert(symbol, reg);
-                    }
+            }
+            if analysis.needs_tdz(symbol) {
+                if spill_now {
+                    let slot = self.frame_spill.alloc_slot();
+                    self.frame_spill.tdz.insert(symbol, slot);
+                } else {
+                    let reg = self.alloc()?;
+                    self.tdz_regs.insert(symbol, reg);
                 }
             }
         }
@@ -396,11 +404,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.release(mark);
             }
         }
-        let spilled = self
-            .analysis
-            .scoping
-            .symbol_ids()
-            .filter_map(|s| self.frame_spill.locals.get(&s).map(|&slot| (s, slot)))
+        let spilled = self.analysis.owned_by_fn[self.id as usize]
+            .iter()
+            .filter_map(|&s| self.frame_spill.locals.get(&s).map(|&slot| (s, slot)))
             .collect::<Vec<_>>();
         for (symbol, slot) in spilled {
             let boxed = self.is_array_boxed(symbol);

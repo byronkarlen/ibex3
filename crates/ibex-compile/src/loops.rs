@@ -196,31 +196,20 @@ impl<'a> Lower<'_, '_, 'a> {
         if self.id == 0 || self.analysis.facts.dynamic_globals {
             return out;
         }
-        let root_scope = self.analysis.scoping.root_scope_id();
         let span = statement.span();
-        for symbol in self.analysis.scoping.symbol_ids() {
+        for (symbol, name) in &self.analysis.root_const_globals {
             if out.len() >= 4 {
                 break;
             }
-            if self.analysis.scoping.symbol_scope_id(symbol) != root_scope
-                || self.locals.contains_key(&symbol)
-                || self.bindings.contains_key(&symbol)
-                || self.analysis.owners.contains_key(&symbol)
-                || !self.analysis.scoping.symbol_flags(symbol).is_const_variable()
-                || self
-                    .analysis
-                    .writes
-                    .get(&symbol)
-                    .is_some_and(|w| !w.is_empty())
-            {
+            if self.locals.contains_key(symbol) || self.bindings.contains_key(symbol) {
                 continue;
             }
-            let used_in_body = self.analysis.all_refs.get(&symbol).is_some_and(|refs| {
+            let used_in_body = self.analysis.all_refs.get(symbol).is_some_and(|refs| {
                 refs.iter()
                     .any(|r| r.start >= span.start && r.end <= span.end)
             });
             if used_in_body {
-                out.push((symbol, self.analysis.scoping.symbol_name(symbol).to_string()));
+                out.push((*symbol, name.clone()));
             }
         }
         out
