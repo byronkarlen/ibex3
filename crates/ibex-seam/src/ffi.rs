@@ -70,6 +70,24 @@ pub fn into_ffi_frame(frame: PublishedFrame) -> *mut IbexPublishedFrame {
     Box::into_raw(Box::new(IbexPublishedFrame(frame)))
 }
 
+/// Safely clone the underlying [`SharedBytes`] from a live C-ABI handle pointer.
+#[inline]
+pub unsafe fn clone_ffi_bytes(h: *const IbexSharedBytes) -> Option<SharedBytes> {
+    if h.is_null() { None } else { Some(unsafe { (*h).0.clone() }) }
+}
+
+/// Safely clone the underlying [`TypedSlab`] from a live C-ABI handle pointer.
+#[inline]
+pub unsafe fn clone_ffi_slab(h: *const IbexTypedSlab) -> Option<TypedSlab> {
+    if h.is_null() { None } else { Some(unsafe { (*h).0.clone() }) }
+}
+
+/// Safely clone the underlying [`PublishedFrame`] from a live C-ABI handle pointer.
+#[inline]
+pub unsafe fn clone_ffi_frame(h: *const IbexPublishedFrame) -> Option<PublishedFrame> {
+    if h.is_null() { None } else { Some(unsafe { (*h).0.clone() }) }
+}
+
 // ---------------------------------------------------------------------------
 // SharedBytes C-ABI
 // ---------------------------------------------------------------------------

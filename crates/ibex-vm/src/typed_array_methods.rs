@@ -1,0 +1,581 @@
+//! ES2024 `%TypedArray%.prototype` methods:
+//! `at`, `indexOf`, `lastIndexOf`, `includes`, `join`/`toString`, `copyWithin`, `reverse`,
+//! `sort`, `forEach`, `map`, `filter`, `every`, `some`, `find`, `findIndex`, `findLast`,
+//! `findLastIndex`, `reduce`, and `reduceRight`.
+
+use crate::builtin_ids::BuiltinId;
+use crate::coerce::{to_number, to_string_val};
+use crate::string::value_to_bool;
+use crate::proxy::is_callable;
+use crate::typed_array::{
+    alloc_typed_array, is_typed_array_detached, relative_index, require_typed_array,
+    typed_array_elem_size, typed_array_get, typed_array_get_f64, typed_array_set_f64,
+};
+use crate::vm::Vm;
+use ibex_heap::TypedArrayCell;
+use ibex_value::{HeapPtr32, Value};
+use std::cmp::Ordering;
+
+pub fn dispatch(
+    vm: &mut Vm,
+    id: BuiltinId,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    match id {
+        BuiltinId::TypedArrayAt => ta_at(vm, this_val, args),
+        BuiltinId::TypedArrayIndexOf => ta_index_of(vm, this_val, args),
+        BuiltinId::TypedArrayLastIndexOf => ta_last_index_of(vm, this_val, args),
+        BuiltinId::TypedArrayIncludes => ta_includes(vm, this_val, args),
+        BuiltinId::TypedArrayJoin => ta_join(vm, this_val, args),
+        BuiltinId::TypedArrayCopyWithin => ta_copy_within(vm, this_val, args),
+        BuiltinId::TypedArrayReverse => ta_reverse(vm, this_val),
+        BuiltinId::TypedArraySort => ta_sort(vm, this_val, args),
+        BuiltinId::TypedArrayForEach => ta_for_each(vm, this_val, args),
+        BuiltinId::TypedArrayMap => ta_map(vm, this_val, args),
+        BuiltinId::TypedArrayFilter => ta_filter(vm, this_val, args),
+        BuiltinId::TypedArrayEvery => ta_every(vm, this_val, args),
+        BuiltinId::TypedArraySome => ta_some(vm, this_val, args),
+        BuiltinId::TypedArrayFind => ta_find(vm, this_val, args, false, false),
+        BuiltinId::TypedArrayFindIndex => ta_find(vm, this_val, args, false, true),
+        BuiltinId::TypedArrayFindLast => ta_find(vm, this_val, args, true, false),
+        BuiltinId::TypedArrayFindLastIndex => ta_find(vm, this_val, args, true, true),
+        BuiltinId::TypedArrayReduce => ta_reduce(vm, this_val, args, false),
+        BuiltinId::TypedArrayReduceRight => ta_reduce(vm, this_val, args, true),
+        _ => Ok(Value::UNDEFINED),
+    }
+}
+
+fn is_truthy(vm: &Vm, v: Value) -> bool {
+    unsafe { value_to_bool(vm.heap.cage_base(), v) }
+}
+
+fn to_int_or_inf(vm: &mut Vm, v: Value) -> Result<f64, Value> {
+    let n = to_number(vm, v)?;
+    if n.is_nan() || n == 0.0 {
+        Ok(0.0)
+    } else if n.is_infinite() {
+        Ok(n)
+    } else {
+        Ok(n.trunc())
+    }
+}
+
+fn get_elem_checked(vm: &Vm, ptr: HeapPtr32, idx: usize) -> Value {
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+    if is_typed_array_detached(vm, ta) {
+        Value::UNDEFINED
+    } else {
+        typed_array_get(vm, ptr, idx)
+    }
+}
+
+fn ta_at(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, _, len) = require_typed_array(vm, this_val, "at")?;
+    let saved = vm.push_root(this_val);
+    let rel = to_int_or_inf(vm, args.first().copied().unwrap_or(Value::UNDEFINED))
+        .inspect_err(|_| vm.pop_roots(saved))?;
+    let ptr = vm.root_at(saved).as_ptr().unwrap();
+    vm.pop_roots(saved);
+    let k = if rel >= 0.0 { rel } else { (len as f64) + rel };
+    if k < 0.0 || k >= len as f64 || !k.is_finite() {
+        return Ok(Value::UNDEFINED);
+    }
+    Ok(get_elem_checked(vm, ptr, k as usize))
+}
+
+fn ta_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, _, len) = require_typed_array(vm, this_val, "indexOf")?;
+    let search = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let saved = vm.push_root(this_val);
+    let r_search = vm.push_root(search);
+    let from = if let Some(&fi) = args.get(1) {
+        to_int_or_inf(vm, fi).inspect_err(|_| vm.pop_roots(saved))?
+    } else {
+        0.0
+    };
+    let ptr = vm.root_at(saved).as_ptr().unwrap();
+    let search_live = vm.root_at(r_search);
+    vm.pop_roots(saved);
+    if len == 0 || !search_live.is_number() {
+        return Ok(Value::from_f64(-1.0));
+    }
+    let target = search_live.as_f64().unwrap();
+    if target.is_nan() || from >= len as f64 {
+        return Ok(Value::from_f64(-1.0));
+    }
+    let start = if from >= 0.0 {
+        from as usize
+    } else {
+        ((len as f64) + from).max(0.0) as usize
+    };
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+    if is_typed_array_detached(vm, ta) {
+        return Ok(Value::from_f64(-1.0));
+    }
+    for i in start..len {
+        if typed_array_get_f64(vm, ptr, i) == target {
+            return Ok(Value::from_f64(i as f64));
+        }
+    }
+    Ok(Value::from_f64(-1.0))
+}
+
+fn ta_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, _, len) = require_typed_array(vm, this_val, "lastIndexOf")?;
+    let search = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let saved = vm.push_root(this_val);
+    let r_search = vm.push_root(search);
+    let from = if let Some(&fi) = args.get(1) {
+        to_int_or_inf(vm, fi).inspect_err(|_| vm.pop_roots(saved))?
+    } else {
+        (len as f64) - 1.0
+    };
+    let ptr = vm.root_at(saved).as_ptr().unwrap();
+    let search_live = vm.root_at(r_search);
+    vm.pop_roots(saved);
+    if len == 0 || !search_live.is_number() {
+        return Ok(Value::from_f64(-1.0));
+    }
+    let target = search_live.as_f64().unwrap();
+    if target.is_nan() {
+        return Ok(Value::from_f64(-1.0));
+    }
+    let k = if from >= 0.0 {
+        from.min((len - 1) as f64)
+    } else {
+        (len as f64) + from
+    };
+    if k < 0.0 {
+        return Ok(Value::from_f64(-1.0));
+    }
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+    if is_typed_array_detached(vm, ta) {
+        return Ok(Value::from_f64(-1.0));
+    }
+    for i in (0..=(k as usize)).rev() {
+        if typed_array_get_f64(vm, ptr, i) == target {
+            return Ok(Value::from_f64(i as f64));
+        }
+    }
+    Ok(Value::from_f64(-1.0))
+}
+
+fn ta_includes(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, _, len) = require_typed_array(vm, this_val, "includes")?;
+    let search = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let saved = vm.push_root(this_val);
+    let r_search = vm.push_root(search);
+    let from = if let Some(&fi) = args.get(1) {
+        to_int_or_inf(vm, fi).inspect_err(|_| vm.pop_roots(saved))?
+    } else {
+        0.0
+    };
+    let ptr = vm.root_at(saved).as_ptr().unwrap();
+    let search_live = vm.root_at(r_search);
+    vm.pop_roots(saved);
+    if len == 0 || !search_live.is_number() || from >= len as f64 {
+        return Ok(Value::FALSE);
+    }
+    let target = search_live.as_f64().unwrap();
+    let start = if from >= 0.0 {
+        from as usize
+    } else {
+        ((len as f64) + from).max(0.0) as usize
+    };
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+    if is_typed_array_detached(vm, ta) {
+        return Ok(Value::FALSE);
+    }
+    for i in start..len {
+        let v = typed_array_get_f64(vm, ptr, i);
+        if (target.is_nan() && v.is_nan()) || v == target {
+            return Ok(Value::TRUE);
+        }
+    }
+    Ok(Value::FALSE)
+}
+
+fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, _, len) = require_typed_array(vm, this_val, "join")?;
+    let saved = vm.push_root(this_val);
+    let sep = match args.first().copied() {
+        None => ",".to_owned(),
+        Some(v) if v.is_undefined() => ",".to_owned(),
+        Some(v) => to_string_val(vm, v).inspect_err(|_| vm.pop_roots(saved))?,
+    };
+    let ptr = vm.root_at(saved).as_ptr().unwrap();
+    vm.pop_roots(saved);
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+    let detached = is_typed_array_detached(vm, ta);
+    let mut out = String::with_capacity(len.saturating_mul(4));
+    for i in 0..len {
+        if i > 0 {
+            out.push_str(&sep);
+        }
+        if !detached {
+            let v = typed_array_get(vm, ptr, i);
+            out.push_str(&vm.format_value(v));
+        }
+    }
+    let s = vm
+        .alloc_str(&out)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    Ok(Value::from_string(s))
+}
+
+fn ta_copy_within(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, kind, len) = require_typed_array(vm, this_val, "copyWithin")?;
+    let saved = vm.push_root(this_val);
+    let to = relative_index(vm, args.first().copied(), 0, len as i64) as usize;
+    let from = relative_index(vm, args.get(1).copied(), 0, len as i64) as usize;
+    let end = relative_index(vm, args.get(2).copied(), len as i64, len as i64) as usize;
+    let live_this = vm.root_at(saved);
+    let ptr = live_this.as_ptr().unwrap();
+    vm.pop_roots(saved);
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+    if is_typed_array_detached(vm, ta) {
+        return Err(vm.make_type_error("Cannot perform copyWithin on a detached ArrayBuffer"));
+    }
+    let count = end.saturating_sub(from).min(len.saturating_sub(to));
+    if count > 0 && from != to {
+        let es = typed_array_elem_size(kind);
+        unsafe {
+            core::ptr::copy(ta.data_ptr.add(from * es), ta.data_ptr.add(to * es), count * es);
+        }
+    }
+    Ok(live_this)
+}
+
+fn ta_reverse(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
+    let (ptr, _, len) = require_typed_array(vm, this_val, "reverse")?;
+    for i in 0..(len / 2) {
+        let j = len - 1 - i;
+        let a = typed_array_get_f64(vm, ptr, i);
+        let b = typed_array_get_f64(vm, ptr, j);
+        typed_array_set_f64(vm, ptr, i, b);
+        typed_array_set_f64(vm, ptr, j, a);
+    }
+    Ok(this_val)
+}
+
+#[inline]
+fn compare_ta_numeric(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            if a < b {
+                Ordering::Less
+            } else if a > b {
+                Ordering::Greater
+            } else if a == 0.0 {
+                match (a.is_sign_negative(), b.is_sign_negative()) {
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    _ => Ordering::Equal,
+                }
+            } else {
+                Ordering::Equal
+            }
+        }
+    }
+}
+
+fn ta_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let cmp_fn = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !cmp_fn.is_undefined() && !is_callable(vm, cmp_fn) {
+        return Err(vm.make_type_error("TypedArray.prototype.sort comparator is not a function"));
+    }
+    let (ptr, _, len) = require_typed_array(vm, this_val, "sort")?;
+    let mut vals: Vec<f64> = (0..len).map(|i| typed_array_get_f64(vm, ptr, i)).collect();
+    if cmp_fn.is_undefined() {
+        vals.sort_by(|a, b| compare_ta_numeric(*a, *b));
+        for (i, v) in vals.into_iter().enumerate() {
+            typed_array_set_f64(vm, ptr, i, v);
+        }
+        return Ok(this_val);
+    }
+    // Stable insertion/merge sort when a JS comparefn is supplied
+    let saved = vm.push_root(this_val);
+    let r_cmp = vm.push_root(cmp_fn);
+    let mut buf = vec![0.0; len];
+    let mut width = 1usize;
+    while width < len {
+        let mut start = 0;
+        while start < len {
+            let mid = (start + width).min(len);
+            let end = (start + 2 * width).min(len);
+            let (mut l, mut r, mut k) = (start, mid, start);
+            while l < mid && r < end {
+                let cmp_live = vm.root_at(r_cmp);
+                let res = vm
+                    .call_value(
+                        cmp_live,
+                        Value::UNDEFINED,
+                        &[Value::from_f64(vals[l]), Value::from_f64(vals[r])],
+                    )
+                    .inspect_err(|_| vm.pop_roots(saved))?;
+                let d = to_number(vm, res).inspect_err(|_| vm.pop_roots(saved))?;
+                if d.is_nan() || d <= 0.0 {
+                    buf[k] = vals[l];
+                    l += 1;
+                } else {
+                    buf[k] = vals[r];
+                    r += 1;
+                }
+                k += 1;
+            }
+            while l < mid {
+                buf[k] = vals[l];
+                l += 1;
+                k += 1;
+            }
+            while r < end {
+                buf[k] = vals[r];
+                r += 1;
+                k += 1;
+            }
+            vals[start..end].copy_from_slice(&buf[start..end]);
+            start += 2 * width;
+        }
+        width *= 2;
+    }
+    let live_this = vm.root_at(saved);
+    let ptr_live = live_this.as_ptr().unwrap();
+    vm.pop_roots(saved);
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr_live) as *const TypedArrayCell) };
+    if !is_typed_array_detached(vm, ta) {
+        for (i, v) in vals.into_iter().enumerate() {
+            typed_array_set_f64(vm, ptr_live, i, v);
+        }
+    }
+    Ok(live_this)
+}
+
+fn require_callback(vm: &mut Vm, args: &[Value], method: &str) -> Result<(Value, Value), Value> {
+    let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, cb) {
+        return Err(vm.make_type_error(&format!(
+            "TypedArray.prototype.{method} callback is not a function"
+        )));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    Ok((cb, this_arg))
+}
+
+fn ta_for_each(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, _, len) = require_typed_array(vm, this_val, "forEach")?;
+    let (cb, this_arg) = require_callback(vm, args, "forEach")?;
+    let saved = vm.push_root(this_val);
+    let r_cb = vm.push_root(cb);
+    let r_this = vm.push_root(this_arg);
+    for i in 0..len {
+        let ta_val = vm.root_at(saved);
+        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i);
+        let cb_live = vm.root_at(r_cb);
+        let th_live = vm.root_at(r_this);
+        vm.call_value(cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
+            .inspect_err(|_| vm.pop_roots(saved))?;
+    }
+    vm.pop_roots(saved);
+    Ok(Value::UNDEFINED)
+}
+
+fn ta_map(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, kind, len) = require_typed_array(vm, this_val, "map")?;
+    let (cb, this_arg) = require_callback(vm, args, "map")?;
+    let saved = vm.push_root(this_val);
+    let r_cb = vm.push_root(cb);
+    let r_this = vm.push_root(this_arg);
+    let out = alloc_typed_array(vm, kind, len).map_err(|_| {
+        vm.pop_roots(saved);
+        vm.make_range_error("Out of memory")
+    })?;
+    let r_out = vm.push_root(Value::from_object(out));
+    for i in 0..len {
+        let ta_val = vm.root_at(saved);
+        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i);
+        let cb_live = vm.root_at(r_cb);
+        let th_live = vm.root_at(r_this);
+        let mapped = vm
+            .call_value(cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        let num = to_number(vm, mapped).inspect_err(|_| vm.pop_roots(saved))?;
+        typed_array_set_f64(vm, vm.root_at(r_out).as_ptr().unwrap(), i, num);
+    }
+    let res = vm.root_at(r_out);
+    vm.pop_roots(saved);
+    Ok(res)
+}
+
+fn ta_filter(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, kind, len) = require_typed_array(vm, this_val, "filter")?;
+    let (cb, this_arg) = require_callback(vm, args, "filter")?;
+    let saved = vm.push_root(this_val);
+    let r_cb = vm.push_root(cb);
+    let r_this = vm.push_root(this_arg);
+    let mut kept = Vec::new();
+    for i in 0..len {
+        let ta_val = vm.root_at(saved);
+        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i);
+        let cb_live = vm.root_at(r_cb);
+        let th_live = vm.root_at(r_this);
+        let keep = vm
+            .call_value(cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        if is_truthy(vm, keep) {
+            kept.push(elem.as_f64().unwrap_or(f64::NAN));
+        }
+    }
+    let out = alloc_typed_array(vm, kind, kept.len()).map_err(|_| {
+        vm.pop_roots(saved);
+        vm.make_range_error("Out of memory")
+    })?;
+    let r_out = vm.push_root(Value::from_object(out));
+    let out_ptr = vm.root_at(r_out).as_ptr().unwrap();
+    for (i, v) in kept.into_iter().enumerate() {
+        typed_array_set_f64(vm, out_ptr, i, v);
+    }
+    let res = vm.root_at(r_out);
+    vm.pop_roots(saved);
+    Ok(res)
+}
+
+fn ta_every(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, _, len) = require_typed_array(vm, this_val, "every")?;
+    let (cb, this_arg) = require_callback(vm, args, "every")?;
+    let saved = vm.push_root(this_val);
+    let r_cb = vm.push_root(cb);
+    let r_this = vm.push_root(this_arg);
+    for i in 0..len {
+        let ta_val = vm.root_at(saved);
+        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i);
+        let cb_live = vm.root_at(r_cb);
+        let th_live = vm.root_at(r_this);
+        let ok = vm
+            .call_value(cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        if !is_truthy(vm, ok) {
+            vm.pop_roots(saved);
+            return Ok(Value::FALSE);
+        }
+    }
+    vm.pop_roots(saved);
+    Ok(Value::TRUE)
+}
+
+fn ta_some(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, _, len) = require_typed_array(vm, this_val, "some")?;
+    let (cb, this_arg) = require_callback(vm, args, "some")?;
+    let saved = vm.push_root(this_val);
+    let r_cb = vm.push_root(cb);
+    let r_this = vm.push_root(this_arg);
+    for i in 0..len {
+        let ta_val = vm.root_at(saved);
+        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i);
+        let cb_live = vm.root_at(r_cb);
+        let th_live = vm.root_at(r_this);
+        let ok = vm
+            .call_value(cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        if is_truthy(vm, ok) {
+            vm.pop_roots(saved);
+            return Ok(Value::TRUE);
+        }
+    }
+    vm.pop_roots(saved);
+    Ok(Value::FALSE)
+}
+
+fn ta_find(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+    reverse: bool,
+    return_index: bool,
+) -> Result<Value, Value> {
+    let name = match (reverse, return_index) {
+        (false, false) => "find",
+        (false, true) => "findIndex",
+        (true, false) => "findLast",
+        (true, true) => "findLastIndex",
+    };
+    let (_, _, len) = require_typed_array(vm, this_val, name)?;
+    let (cb, this_arg) = require_callback(vm, args, name)?;
+    let saved = vm.push_root(this_val);
+    let r_cb = vm.push_root(cb);
+    let r_this = vm.push_root(this_arg);
+    for step in 0..len {
+        let i = if reverse { len - 1 - step } else { step };
+        let ta_val = vm.root_at(saved);
+        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i);
+        let cb_live = vm.root_at(r_cb);
+        let th_live = vm.root_at(r_this);
+        let ok = vm
+            .call_value(cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        if is_truthy(vm, ok) {
+            vm.pop_roots(saved);
+            return Ok(if return_index {
+                Value::from_f64(i as f64)
+            } else {
+                elem
+            });
+        }
+    }
+    vm.pop_roots(saved);
+    Ok(if return_index {
+        Value::from_f64(-1.0)
+    } else {
+        Value::UNDEFINED
+    })
+}
+
+fn ta_reduce(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+    right: bool,
+) -> Result<Value, Value> {
+    let name = if right { "reduceRight" } else { "reduce" };
+    let (ptr, _, len) = require_typed_array(vm, this_val, name)?;
+    let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, cb) {
+        return Err(vm.make_type_error(&format!(
+            "TypedArray.prototype.{name} callback is not a function"
+        )));
+    }
+    let has_init = args.len() >= 2;
+    if !has_init && len == 0 {
+        return Err(vm.make_type_error("Reduce of empty typed array with no initial value"));
+    }
+    let (init_acc, start_step) = if has_init {
+        (args[1], 0usize)
+    } else {
+        let first_idx = if right { len - 1 } else { 0 };
+        (typed_array_get(vm, ptr, first_idx), 1usize)
+    };
+    let saved = vm.push_root(this_val);
+    let r_cb = vm.push_root(cb);
+    let r_acc = vm.push_root(init_acc);
+    for step in start_step..len {
+        let i = if right { len - 1 - step } else { step };
+        let ta_val = vm.root_at(saved);
+        let elem = get_elem_checked(vm, ta_val.as_ptr().unwrap(), i);
+        let acc = vm.root_at(r_acc);
+        let cb_live = vm.root_at(r_cb);
+        let next = vm
+            .call_value(
+                cb_live,
+                Value::UNDEFINED,
+                &[acc, elem, Value::from_f64(i as f64), ta_val],
+            )
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        vm.roots.handles[r_acc] = next;
+    }
+    let res = vm.root_at(r_acc);
+    vm.pop_roots(saved);
+    Ok(res)
+}

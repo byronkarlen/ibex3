@@ -1033,7 +1033,7 @@ impl Vm {
             }
             crate::builtins::BuiltinId::InvokeHostCap if cell_aux != 0 => {
                 if self.profiler.is_none() {
-                    self.invoke_host_cap(bound_cap, cell_aux, args)
+                    self.invoke_host_cap(bound_cap, cell_aux, this_val, args)
                 } else {
                     let callee = crate::inspect_hooks::NativeCallee {
                         builtin_id: bid,
@@ -1046,7 +1046,7 @@ impl Vm {
                         sink.on_native_enter(self, callee, now, fuel);
                         self.profiler = Some(sink);
                     }
-                    let out = self.invoke_host_cap(bound_cap, cell_aux, args);
+                    let out = self.invoke_host_cap(bound_cap, cell_aux, this_val, args);
                     if let Some(mut sink) = self.profiler.take() {
                         let now = std::time::Instant::now();
                         let fuel = self.live_fuel_spent();

@@ -242,7 +242,7 @@ fn parse_ta_index(vm: &mut Vm, v: Value, msg: &str) -> Result<usize, Value> {
     Ok(t as usize)
 }
 
-fn relative_index(vm: &Vm, arg: Option<Value>, default: i64, len: i64) -> i64 {
+pub(crate) fn relative_index(vm: &Vm, arg: Option<Value>, default: i64, len: i64) -> i64 {
     let Some(v) = arg else {
         return default;
     };
@@ -655,7 +655,7 @@ pub fn builtin_typed_array_fill(
     Ok(this_val)
 }
 
-fn require_typed_array(vm: &mut Vm, this_val: Value, method: &str) -> Result<(HeapPtr32, TypedArrayKind, usize), Value> {
+pub(crate) fn require_typed_array(vm: &mut Vm, this_val: Value, method: &str) -> Result<(HeapPtr32, TypedArrayKind, usize), Value> {
     let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
         return Err(vm.make_type_error(&format!("TypedArray.prototype.{method} called on non-TypedArray")));
     };

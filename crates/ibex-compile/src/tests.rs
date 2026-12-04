@@ -379,12 +379,11 @@ fn typescript_enums_and_tsx_parse_and_verify() {
 
 #[test]
 fn syntax_and_unsupported_constructs_return_errors() {
-    for source in ["function ("] {
-        assert!(
-            compile_source(source, &CompileOptions::default()).is_err(),
-            "{source}"
-        );
-    }
+    let source = "function (";
+    assert!(
+        compile_source(source, &CompileOptions::default()).is_err(),
+        "{source}"
+    );
     assert!(compile_source("function* g(){ yield* [1]; }", &CompileOptions::default()).is_ok());
     assert!(compile_source("async function* f(){yield 1; yield* [2];}", &CompileOptions::default()).is_ok());
 }

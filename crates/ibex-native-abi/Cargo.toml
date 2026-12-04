@@ -1,0 +1,16 @@
+[package]
+name = "ibex-native-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Opt-in zero-Rust-glue JS <-> Swift 6 / Kotlin native module C-ABI, positional IBW1 wire codec, closable inbox, and AOT codegen (LLP 0011)"
+
+[dependencies]
+ibex-heap = { path = "../ibex-heap" }
+ibex-seam = { path = "../ibex-seam" }
+ibex-value = { path = "../ibex-value" }
+ibex-vm = { path = "../ibex-vm" }
+ibex-web-core = { path = "../ibex-web-core" }
+
+[dev-dependencies]
+ibex-compile = { path = "../ibex-compile" }

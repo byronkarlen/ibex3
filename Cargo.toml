@@ -13,6 +13,7 @@ members = [
     "crates/ibex-intl",
     "crates/ibex-web-data",
   "crates/ibex-web-core",
+    "crates/ibex-native-abi",
     "crates/ibex-cli",
     "crates/ibex-compiler-cli",
 ]

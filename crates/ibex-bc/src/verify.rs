@@ -259,7 +259,8 @@ struct DecodedFunction {
     num_regs: usize,
     num_upvalues: u16,
     inst_pcs: Vec<usize>,
-    pc_to_idx: HashMap<usize, usize>,
+    pc_to_idx: Vec<u32>,
+    is_leader: Vec<bool>,
     closure_targets: Vec<u32>,
     handlers: Vec<(usize, usize, usize, u8)>, // (try_start, try_end, handler_idx, exc_reg)
 }
@@ -300,9 +301,8 @@ fn verify_function_structure(
     }
 
     // Pass 1: record valid instruction boundaries and verify operands.
-    let mut is_boundary = vec![false; code.len()];
-    let mut inst_pcs = Vec::new();
-    let mut pc_to_idx = HashMap::new();
+    let mut pc_to_idx = vec![u32::MAX; code.len()];
+    let mut inst_pcs = Vec::with_capacity(code.len() / 3 + 1);
     let mut closure_targets = Vec::new();
     let mut jumps: Vec<(usize, isize)> = Vec::new();
     let mut pc = 0usize;
@@ -321,8 +321,7 @@ fn verify_function_structure(
     };
 
     while pc < code.len() {
-        is_boundary[pc] = true;
-        pc_to_idx.insert(pc, inst_pcs.len());
+        pc_to_idx[pc] = inst_pcs.len() as u32;
         inst_pcs.push(pc);
         let op = Opcode::from_u8(code[pc]).ok_or_else(|| {
             VerifyError::new(
@@ -461,15 +460,21 @@ fn verify_function_structure(
         ));
     }
 
+    let mut is_leader = vec![false; inst_pcs.len()];
+    if !is_leader.is_empty() {
+        is_leader[0] = true;
+    }
+
     // Pass 2: verify every jump target lands on an instruction boundary.
     for (src, rel) in jumps {
         let tgt = (src as isize) + rel;
-        if tgt < 0 || (tgt as usize) >= code.len() || !is_boundary[tgt as usize] {
+        if tgt < 0 || (tgt as usize) >= code.len() || pc_to_idx[tgt as usize] == u32::MAX {
             return Err(VerifyError::new(
                 "inst.jump_target",
                 format!("fn {func_id} pc {src}: invalid jump target {tgt}"),
             ));
         }
+        is_leader[pc_to_idx[tgt as usize] as usize] = true;
     }
 
     // Pass 3: verify exception handlers.
@@ -488,16 +493,18 @@ fn verify_function_structure(
         if s >= e
             || e > code.len()
             || hp >= code.len()
-            || !is_boundary[s]
-            || (e < code.len() && !is_boundary[e])
-            || !is_boundary[hp]
+            || pc_to_idx[s] == u32::MAX
+            || (e < code.len() && pc_to_idx[e] == u32::MAX)
+            || pc_to_idx[hp] == u32::MAX
         {
             return Err(VerifyError::new("func.exc", "invalid exception handler offsets"));
         }
         if (h.exc_reg as usize) >= nr {
             return Err(VerifyError::new("func.exc", "exception register out of bounds"));
         }
-        handlers.push((s, e, pc_to_idx[&hp], h.exc_reg as u8));
+        let hidx = pc_to_idx[hp] as usize;
+        is_leader[hidx] = true;
+        handlers.push((s, e, hidx, h.exc_reg as u8));
     }
 
     Ok(DecodedFunction {
@@ -505,6 +512,7 @@ fn verify_function_structure(
         num_upvalues: meta.num_upvalues,
         inst_pcs,
         pc_to_idx,
+        is_leader,
         closure_targets,
         handlers,
     })
@@ -654,14 +662,22 @@ fn verify_heap_operands(
         // Discover reachable closure targets that declare upvalues and compute their
         // upvalue-kind demands to a monotone fixpoint.
         let mut target_decoded: HashMap<u32, DecodedFunction> = HashMap::new();
-        let mut queue: VecDeque<u32> = decoded.closure_targets.iter().copied().collect();
+        let mut queue: VecDeque<u32> = decoded
+            .closure_targets
+            .iter()
+            .copied()
+            .filter(|&tid| module.function_meta(tid).is_some_and(|m| m.num_upvalues > 0))
+            .collect();
         while let Some(tid) = queue.pop_front() {
             if tid == func_id || target_decoded.contains_key(&tid) {
                 continue;
             }
             let td = verify_function_structure(module, tid)?;
             for &sub in &td.closure_targets {
-                if sub != func_id && !target_decoded.contains_key(&sub) {
+                if sub != func_id
+                    && !target_decoded.contains_key(&sub)
+                    && module.function_meta(sub).is_some_and(|m| m.num_upvalues > 0)
+                {
                     queue.push_back(sub);
                 }
             }
@@ -715,61 +731,17 @@ fn analyze_fn_types(
         .ok_or_else(|| VerifyError::new("func.code", "code range out of bounds"))?;
 
     let n_insts = decoded.inst_pcs.len();
-    // Basic-block leaders: only store `in_states` at entry, jump targets, and exception handlers.
-    // Stepping straight-line instructions in-place avoids O(n_insts * num_regs) memory spikes
-    // on large bundled `<script>` initializers while keeping dataflow verification bit-identical.
-    let mut is_leader = vec![false; n_insts];
-    if n_insts > 0 {
-        is_leader[0] = true;
-    }
-    for &(_, _, hidx, _) in &decoded.handlers {
-        is_leader[hidx] = true;
-    }
-    for (i, &pc) in decoded.inst_pcs.iter().enumerate() {
-        let op = Opcode::from_u8(code[pc]).unwrap();
-        let len = op.byte_len();
-        let ins = &code[pc..pc + len];
-        let tgt = match op {
-            Opcode::Jmp => {
-                let rel = i16::from_le_bytes([ins[1], ins[2]]) as isize;
-                Some(((pc as isize) + rel) as usize)
-            }
-            Opcode::Jmp32 => {
-                let rel = i32::from_le_bytes([ins[1], ins[2], ins[3], ins[4]]) as isize;
-                Some(((pc as isize) + rel) as usize)
-            }
-            Opcode::JTrue | Opcode::JFalse => {
-                let rel = i16::from_le_bytes([ins[2], ins[3]]) as isize;
-                Some(((pc as isize) + rel) as usize)
-            }
-            Opcode::JLess
-            | Opcode::JLessN
-            | Opcode::JLeN
-            | Opcode::JStrictEq
-            | Opcode::JStrictNeq
-            | Opcode::IncAndJLessN => {
-                let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
-                Some(((pc as isize) + rel) as usize)
-            }
-            _ => None,
-        };
-        if let Some(tpc) = tgt {
-            is_leader[decoded.pc_to_idx[&tpc]] = true;
-        }
-        let _ = i;
-    }
-
     let mut in_states: Vec<Option<Vec<RegType>>> = vec![None; n_insts];
     in_states[0] = Some(vec![RegType::Any; decoded.num_regs]);
     let mut worklist = VecDeque::new();
     worklist.push_back(0usize);
     let mut my_demands = UpvalDemands::default();
-    let mut exc_scratch: Vec<RegType> = Vec::new();
+    let mut state: Vec<RegType> = Vec::with_capacity(decoded.num_regs);
 
     let join_into = |target_idx: usize,
-                         incoming: &[RegType],
-                         in_states: &mut [Option<Vec<RegType>>],
-                         worklist: &mut VecDeque<usize>| {
+                     incoming: &[RegType],
+                     in_states: &mut [Option<Vec<RegType>>],
+                     worklist: &mut VecDeque<usize>| {
         match &mut in_states[target_idx] {
             None => {
                 in_states[target_idx] = Some(incoming.to_vec());
@@ -792,20 +764,21 @@ fn analyze_fn_types(
     };
 
     while let Some(mut idx) = worklist.pop_front() {
-        let mut state = in_states[idx].as_ref().unwrap().clone();
+        state.clear();
+        state.extend_from_slice(in_states[idx].as_ref().unwrap());
         loop {
             let pc = decoded.inst_pcs[idx];
             let op = Opcode::from_u8(code[pc]).unwrap();
             let len = op.byte_len();
             let ins = &code[pc..pc + len];
 
-            // Propagate exception edges from pre-instruction state.
+            // Propagate exception edges from pre-instruction state without cloning per-instruction.
             for &(ts, te, hidx, exc_reg) in &decoded.handlers {
                 if pc >= ts && pc < te {
-                    exc_scratch.clear();
-                    exc_scratch.extend_from_slice(&state);
-                    exc_scratch[exc_reg as usize] = RegType::Any;
-                    join_into(hidx, &exc_scratch, &mut in_states, &mut worklist);
+                    let prev = state[exc_reg as usize];
+                    state[exc_reg as usize] = RegType::Any;
+                    join_into(hidx, &state, &mut in_states, &mut worklist);
+                    state[exc_reg as usize] = prev;
                 }
             }
 
@@ -1011,20 +984,20 @@ fn analyze_fn_types(
             Opcode::Jmp => {
                 let rel = i16::from_le_bytes([ins[1], ins[2]]) as isize;
                 let tgt = ((pc as isize) + rel) as usize;
-                jump_target = Some(decoded.pc_to_idx[&tgt]);
+                jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 falls_through = false;
             }
             Opcode::Jmp32 => {
                 let rel = i32::from_le_bytes([ins[1], ins[2], ins[3], ins[4]]) as isize;
                 let tgt = ((pc as isize) + rel) as usize;
-                jump_target = Some(decoded.pc_to_idx[&tgt]);
+                jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 falls_through = false;
             }
             Opcode::JTrue | Opcode::JFalse => {
                 check_js_val(state[ins[1] as usize], &mut my_demands)?;
                 let rel = i16::from_le_bytes([ins[2], ins[3]]) as isize;
                 let tgt = ((pc as isize) + rel) as usize;
-                jump_target = Some(decoded.pc_to_idx[&tgt]);
+                jump_target = Some(decoded.pc_to_idx[tgt] as usize);
             }
             Opcode::JLess
             | Opcode::JLessN
@@ -1035,7 +1008,7 @@ fn analyze_fn_types(
                 check_js_val(state[ins[2] as usize], &mut my_demands)?;
                 let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
                 let tgt = ((pc as isize) + rel) as usize;
-                jump_target = Some(decoded.pc_to_idx[&tgt]);
+                jump_target = Some(decoded.pc_to_idx[tgt] as usize);
             }
             Opcode::IncAndJLessN => {
                 check_js_val(state[ins[1] as usize], &mut my_demands)?;
@@ -1043,7 +1016,7 @@ fn analyze_fn_types(
                 state[ins[1] as usize] = RegType::Any;
                 let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
                 let tgt = ((pc as isize) + rel) as usize;
-                jump_target = Some(decoded.pc_to_idx[&tgt]);
+                jump_target = Some(decoded.pc_to_idx[tgt] as usize);
             }
             Opcode::NewCell => {
                 check_js_val(state[ins[2] as usize], &mut my_demands)?;
@@ -1183,11 +1156,12 @@ fn analyze_fn_types(
                 join_into(tidx, &state, &mut in_states, &mut worklist);
             }
             if falls_through && idx + 1 < n_insts {
-                if is_leader[idx + 1] {
-                    join_into(idx + 1, &state, &mut in_states, &mut worklist);
+                let next_idx = idx + 1;
+                if decoded.is_leader[next_idx] {
+                    join_into(next_idx, &state, &mut in_states, &mut worklist);
                     break;
                 }
-                idx += 1;
+                idx = next_idx;
             } else {
                 break;
             }

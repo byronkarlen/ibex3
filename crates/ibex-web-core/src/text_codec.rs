@@ -9,7 +9,10 @@ use ibex_value::Value;
 use ibex_vm::collections::{SYM_TO_STRING_TAG, symbol_to_prop_key};
 use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom, get_prop_result, put_own_prop_unchecked};
 use ibex_vm::string::{string_parts, value_to_bool};
-use ibex_vm::typed_array::{alloc_typed_array, is_typed_array_detached};
+use ibex_vm::typed_array::{
+    alloc_array_buffer_from_box, alloc_typed_array_view, is_typed_array_detached,
+};
+use std::borrow::Cow;
 use ibex_vm::{Vm, VmError, alloc_external_native_fn};
 
 pub const OP_TEXT_ENCODER_CTOR: u16 = 20;
@@ -100,41 +103,82 @@ fn read_js_string_utf16(vm: &mut Vm, val: Value) -> Result<Vec<u16>, Value> {
     Ok(s.encode_utf16().collect())
 }
 
-/// Encode UTF-16 code units into UTF-8 replacing lone surrogates with U+FFFD.
-fn utf16_to_utf8_bytes(units: &[u16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(units.len());
-    let mut i = 0;
-    let mut tmp = [0u8; 4];
-    while i < units.len() {
-        let u = units[i];
-        let ch = if (0xD800..=0xDBFF).contains(&u) {
-            if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
-                let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
-                i += 2;
-                char::from_u32(cp).unwrap_or('\u{FFFD}')
-            } else {
-                i += 1;
-                '\u{FFFD}'
+/// Encode a JS string directly into UTF-8 bytes without an intermediate `Vec<u16>`.
+fn encode_js_string_utf8(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value> {
+    if val.is_string() {
+        let ptr = val.as_ptr().unwrap();
+        let (raw, is_tb, _, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+        if !is_tb {
+            if raw.is_ascii() {
+                return Ok(raw.to_vec());
             }
-        } else if (0xDC00..=0xDFFF).contains(&u) {
-            i += 1;
-            '\u{FFFD}'
-        } else {
-            i += 1;
-            char::from_u32(u as u32).unwrap_or('\u{FFFD}')
-        };
-        out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            let mut out = Vec::with_capacity(raw.len() + (raw.len() >> 2));
+            for &b in raw {
+                if b < 0x80 {
+                    out.push(b);
+                } else {
+                    out.push(0xC0 | (b >> 6));
+                    out.push(0x80 | (b & 0x3F));
+                }
+            }
+            return Ok(out);
+        }
+        let chunks = raw.as_chunks::<2>().0;
+        let mut out = Vec::with_capacity(chunks.len() + (chunks.len() >> 1));
+        let mut i = 0;
+        let mut tmp = [0u8; 4];
+        while i < chunks.len() {
+            let u = u16::from_le_bytes(chunks[i]);
+            if u < 0x80 {
+                out.push(u as u8);
+                i += 1;
+            } else if u < 0x800 {
+                out.push((0xC0 | (u >> 6)) as u8);
+                out.push((0x80 | (u & 0x3F)) as u8);
+                i += 1;
+            } else if (0xD800..=0xDBFF).contains(&u) {
+                if i + 1 < chunks.len() {
+                    let u2 = u16::from_le_bytes(chunks[i + 1]);
+                    if (0xDC00..=0xDFFF).contains(&u2) {
+                        let cp = 0x10000 + (((u as u32) - 0xD800) << 10) + ((u2 as u32) - 0xDC00);
+                        out.extend_from_slice(
+                            char::from_u32(cp).unwrap_or('\u{FFFD}').encode_utf8(&mut tmp).as_bytes(),
+                        );
+                        i += 2;
+                        continue;
+                    }
+                }
+                out.extend_from_slice(&[0xEF, 0xBF, 0xBD]);
+                i += 1;
+            } else if (0xDC00..=0xDFFF).contains(&u) {
+                out.extend_from_slice(&[0xEF, 0xBF, 0xBD]);
+                i += 1;
+            } else {
+                out.push((0xE0 | (u >> 12)) as u8);
+                out.push((0x80 | ((u >> 6) & 0x3F)) as u8);
+                out.push((0x80 | (u & 0x3F)) as u8);
+                i += 1;
+            }
+        }
+        return Ok(out);
     }
-    out
+    let s = ibex_vm::coerce::to_string_val(vm, val)?;
+    Ok(s.into_bytes())
 }
 
-/// WHATWG UTF-8 decoder implementing maximal subpart of ill-formed subsequence replacement.
-fn decode_utf8_whatwg(bytes: &[u8], fatal: bool, ignore_bom: bool) -> Result<String, ()> {
+/// WHATWG UTF-8 decoder with SIMD `std::str::from_utf8` fast-path for valid UTF-8.
+fn decode_utf8_whatwg<'a>(bytes: &'a [u8], fatal: bool, ignore_bom: bool) -> Result<Cow<'a, str>, ()> {
     let data = if !ignore_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         &bytes[3..]
     } else {
         bytes
     };
+    if let Ok(s) = core::str::from_utf8(data) {
+        return Ok(Cow::Borrowed(s));
+    }
+    if fatal {
+        return Err(());
+    }
     let mut out = String::with_capacity(data.len());
     let mut i = 0;
     while i < data.len() {
@@ -153,9 +197,6 @@ fn decode_utf8_whatwg(bytes: &[u8], fatal: bool, ignore_bom: bool) -> Result<Str
             0xF1..=0xF3 => (3, 0x80, 0xBF, (b0 & 0x07) as u32),
             0xF4 => (3, 0x80, 0x8F, (b0 & 0x07) as u32),
             _ => {
-                if fatal {
-                    return Err(());
-                }
                 out.push('\u{FFFD}');
                 i += 1;
                 continue;
@@ -177,23 +218,14 @@ fn decode_utf8_whatwg(bytes: &[u8], fatal: bool, ignore_bom: bool) -> Result<Str
             cp = (cp << 6) | ((b & 0x3F) as u32);
             consumed += 1;
         }
-        if ok {
-            if let Some(ch) = char::from_u32(cp) {
-                out.push(ch);
-            } else if fatal {
-                return Err(());
-            } else {
-                out.push('\u{FFFD}');
-            }
+        if ok && let Some(ch) = char::from_u32(cp) {
+            out.push(ch);
         } else {
-            if fatal {
-                return Err(());
-            }
             out.push('\u{FFFD}');
         }
         i += consumed;
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 fn is_supported_utf8_label(label: &str) -> bool {
@@ -204,42 +236,42 @@ fn is_supported_utf8_label(label: &str) -> bool {
     )
 }
 
-fn extract_buffer_source_bytes(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value> {
+fn borrow_buffer_source_bytes(vm: &Vm, val: Value) -> Result<&[u8], &'static str> {
     if val.is_undefined() {
-        return Ok(Vec::new());
+        return Ok(&[]);
     }
     let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) else {
-        return Err(vm.make_type_error("TextDecoder.decode expects an ArrayBuffer or ArrayBufferView"));
+        return Err("TextDecoder.decode expects an ArrayBuffer or ArrayBufferView");
     };
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
             if ab.data_ptr.is_null() {
-                return Err(vm.make_type_error("Cannot decode detached ArrayBuffer"));
+                return Err("Cannot decode detached ArrayBuffer");
             }
             let len = ab.header.extra as usize;
-            Ok(unsafe { core::slice::from_raw_parts(ab.data_ptr, len) }.to_vec())
+            Ok(unsafe { core::slice::from_raw_parts(ab.data_ptr, len) })
         }
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
             if is_typed_array_detached(vm, ta) {
-                return Err(vm.make_type_error("Cannot decode detached TypedArray"));
+                return Err("Cannot decode detached TypedArray");
             }
             let len = ta.byte_len as usize;
-            Ok(unsafe { core::slice::from_raw_parts(ta.data_ptr, len) }.to_vec())
+            Ok(unsafe { core::slice::from_raw_parts(ta.data_ptr, len) })
         }
         Some(CellKind::Object) => {
             if let Some((ab_ptr, off, len)) = ibex_vm::dataview::try_dataview_parts(vm, val) {
                 let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
                 if ab.data_ptr.is_null() {
-                    return Err(vm.make_type_error("Cannot decode detached DataView"));
+                    return Err("Cannot decode detached DataView");
                 }
-                return Ok(unsafe { core::slice::from_raw_parts(ab.data_ptr.add(off), len) }.to_vec());
+                return Ok(unsafe { core::slice::from_raw_parts(ab.data_ptr.add(off), len) });
             }
-            Err(vm.make_type_error("TextDecoder.decode expects an ArrayBuffer or ArrayBufferView"))
+            Err("TextDecoder.decode expects an ArrayBuffer or ArrayBufferView")
         }
-        _ => Err(vm.make_type_error("TextDecoder.decode expects an ArrayBuffer or ArrayBufferView")),
+        _ => Err("TextDecoder.decode expects an ArrayBuffer or ArrayBufferView"),
     }
 }
 
@@ -358,7 +390,11 @@ fn base64_decode_whatwg(units: &[u16]) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
-fn decode_utf8_streaming(bytes: &[u8], fatal: bool, stream: bool) -> Result<(String, Vec<u8>), ()> {
+fn decode_utf8_streaming<'a>(
+    bytes: &'a [u8],
+    fatal: bool,
+    stream: bool,
+) -> Result<(Cow<'a, str>, Vec<u8>), ()> {
     if !stream {
         return Ok((decode_utf8_whatwg(bytes, fatal, true)?, Vec::new()));
     }
@@ -455,17 +491,16 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
             let bytes = if arg.is_undefined() {
                 Vec::new()
             } else {
-                let units = read_js_string_utf16(vm, arg)?;
-                utf16_to_utf8_bytes(&units)
+                encode_js_string_utf8(vm, arg)?
             };
-            let ta = alloc_typed_array(vm, TypedArrayKind::Uint8, bytes.len())
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            if !bytes.is_empty() {
-                let dst = unsafe {
-                    (*(vm.heap.ptr_to_raw(ta) as *const TypedArrayCell)).data_ptr
-                };
-                unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
-            }
+            let len = bytes.len();
+            let mut scope = vm.root_scope();
+            let ab = alloc_array_buffer_from_box(scope.vm(), bytes.into_boxed_slice())
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let h_ab = scope.root(Value::from_object(ab));
+            let ab_ptr = scope.get_ptr(h_ab);
+            let ta = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, len)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             Ok(Value::from_object(ta))
         }
         OP_TEXT_ENCODER_ENCODE_INTO => {
@@ -656,31 +691,109 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 vm.pop_roots(saved);
                 return Err(vm.make_type_error("TextDecoder.decode options must be an object"));
             };
-            let raw_in = extract_buffer_source_bytes(vm, vm.root_at(r_in))
-                .inspect_err(|_| vm.pop_roots(saved))?;
             let a_pend = vm.roots.atoms.intern(TD_PENDING_KEY);
             let a_bom_seen = vm.roots.atoms.intern(TD_BOM_SEEN_KEY);
             let td_v = vm.root_at(saved);
-            let mut combined = unpack_pending_bytes(get_prop_by_atom(vm, td_v, a_pend));
-            combined.extend_from_slice(&raw_in);
+            let prev_pending = unpack_pending_bytes(get_prop_by_atom(vm, td_v, a_pend));
             let mut bom_seen = get_prop_by_atom(vm, td_v, a_bom_seen).as_bool().unwrap_or(false);
+            let in_val = vm.root_at(r_in);
 
-            let (decoded, next_pending) = if !ignore_bom && !bom_seen {
-                if combined.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                    bom_seen = true;
-                    decode_utf8_streaming(&combined[3..], fatal, stream)
-                } else if stream && (combined == [0xEF] || combined == [0xEF, 0xBB]) {
-                    Ok((String::new(), combined))
-                } else {
-                    if !combined.is_empty() {
-                        bom_seen = true;
+            // Zero-copy fast path when no pending bytes exist from a prior streaming chunk.
+            let decoded_res: Result<(String, Vec<u8>, bool), ()> = if prev_pending.is_empty() {
+                let raw_in = match borrow_buffer_source_bytes(vm, in_val) {
+                    Ok(s) => s,
+                    Err(msg) => {
+                        vm.pop_roots(saved);
+                        return Err(vm.make_type_error(msg));
                     }
-                    decode_utf8_streaming(&combined, fatal, stream)
+                };
+                let res = if !ignore_bom && !bom_seen {
+                    if raw_in.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                        bom_seen = true;
+                        decode_utf8_streaming(&raw_in[3..], fatal, stream)
+                    } else if stream && (raw_in == [0xEF] || raw_in == [0xEF, 0xBB]) {
+                        Ok((Cow::Borrowed(""), raw_in.to_vec()))
+                    } else {
+                        if !raw_in.is_empty() {
+                            bom_seen = true;
+                        }
+                        decode_utf8_streaming(raw_in, fatal, stream)
+                    }
+                } else {
+                    decode_utf8_streaming(raw_in, fatal, stream)
+                };
+                match res {
+                    Ok((Cow::Borrowed(s), next_p)) => {
+                        // Allocate directly onto the JS heap from the borrowed UTF-8 slice!
+                        let s_ptr = s.as_ptr();
+                        let s_len = s.len();
+                        let is_ascii = s.is_ascii();
+                        let sp = if is_ascii {
+                            // Copy from external ArrayBuffer backing store (never moves on GC!)
+                            let slice = unsafe { core::slice::from_raw_parts(s_ptr, s_len) };
+                            vm.alloc_ascii(slice)
+                        } else {
+                            let slice = unsafe {
+                                core::str::from_utf8_unchecked(core::slice::from_raw_parts(s_ptr, s_len))
+                            };
+                            vm.alloc_str(slice)
+                        }
+                        .map_err(|_| {
+                            vm.pop_roots(saved);
+                            vm.make_range_error("Out of memory")
+                        })?;
+                        let r_sp = vm.push_root(Value::from_string(sp));
+                        if stream || !next_p.is_empty() || bom_seen {
+                            let td_ptr = vm.root_at(saved).as_ptr().unwrap();
+                            let _ = put_own_prop_unchecked(
+                                vm,
+                                td_ptr,
+                                a_pend,
+                                Value::from_f64(if stream { pack_pending_bytes(&next_p) } else { 0.0 }),
+                            );
+                            let td_ptr = vm.root_at(saved).as_ptr().unwrap();
+                            let _ = put_own_prop_unchecked(
+                                vm,
+                                td_ptr,
+                                a_bom_seen,
+                                Value::from_bool(stream && bom_seen),
+                            );
+                        }
+                        let out = vm.root_at(r_sp);
+                        vm.pop_roots(saved);
+                        return Ok(out);
+                    }
+                    Ok((Cow::Owned(s), next_p)) => Ok((s, next_p, bom_seen)),
+                    Err(()) => Err(()),
                 }
             } else {
-                decode_utf8_streaming(&combined, fatal, stream)
-            }
-            .map_err(|_| {
+                let mut combined = prev_pending;
+                match borrow_buffer_source_bytes(vm, in_val) {
+                    Ok(raw_in) => combined.extend_from_slice(raw_in),
+                    Err(msg) => {
+                        vm.pop_roots(saved);
+                        return Err(vm.make_type_error(msg));
+                    }
+                }
+                let res = if !ignore_bom && !bom_seen {
+                    if combined.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                        bom_seen = true;
+                        decode_utf8_streaming(&combined[3..], fatal, stream)
+                    } else if stream && (combined == [0xEF] || combined == [0xEF, 0xBB]) {
+                        Ok((Cow::Borrowed(""), combined.clone()))
+                    } else {
+                        if !combined.is_empty() {
+                            bom_seen = true;
+                        }
+                        decode_utf8_streaming(&combined, fatal, stream)
+                    }
+                } else {
+                    decode_utf8_streaming(&combined, fatal, stream)
+                };
+                res.map(|(cow, next_p)| (cow.into_owned(), next_p, bom_seen))
+            };
+
+            let (decoded, next_pending, bom_seen) = decoded_res.map_err(|_| {
                 let td_ptr = vm.root_at(saved).as_ptr().unwrap();
                 let _ = put_own_prop_unchecked(vm, td_ptr, a_pend, Value::from_f64(0.0));
                 let _ = put_own_prop_unchecked(vm, vm.root_at(saved).as_ptr().unwrap(), a_bom_seen, Value::FALSE);

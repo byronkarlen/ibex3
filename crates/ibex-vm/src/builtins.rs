@@ -911,6 +911,27 @@ pub fn call_builtin(
                 .unwrap_or(TypedArrayKind::Uint8);
             crate::typed_array::builtin_typed_array_of(vm, kind, args)
         }
+        BuiltinId::TypedArrayAt
+        | BuiltinId::TypedArrayIndexOf
+        | BuiltinId::TypedArrayLastIndexOf
+        | BuiltinId::TypedArrayIncludes
+        | BuiltinId::TypedArrayJoin
+        | BuiltinId::TypedArrayCopyWithin
+        | BuiltinId::TypedArrayReverse
+        | BuiltinId::TypedArraySort
+        | BuiltinId::TypedArrayForEach
+        | BuiltinId::TypedArrayMap
+        | BuiltinId::TypedArrayFilter
+        | BuiltinId::TypedArrayEvery
+        | BuiltinId::TypedArraySome
+        | BuiltinId::TypedArrayFind
+        | BuiltinId::TypedArrayFindIndex
+        | BuiltinId::TypedArrayFindLast
+        | BuiltinId::TypedArrayFindLastIndex
+        | BuiltinId::TypedArrayReduce
+        | BuiltinId::TypedArrayReduceRight => {
+            crate::typed_array_methods::dispatch(vm, id, this_val, args)
+        }
         BuiltinId::BoundCallback => {
             if let Some(res) = crate::promise::try_invoke_promise_finally_cb(vm, bound_cap, args) {
                 res

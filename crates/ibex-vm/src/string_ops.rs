@@ -93,14 +93,14 @@ impl Vm {
                     };
                     if is_custom && !self.heap.is_poisoned() && !self.timed_out() {
                         let v_live = self.root_at(r_v);
-                        if let Ok(res) = self.call_value(ts_fn, v_live, &[]) {
-                            if res.is_string() {
-                                let out = unsafe {
-                                    heap_string_to_rust(self.heap.cage_base(), res.as_ptr().unwrap())
-                                };
-                                self.pop_roots(r_v);
-                                return out;
-                            }
+                        if let Ok(res) = self.call_value(ts_fn, v_live, &[])
+                            && res.is_string()
+                        {
+                            let out = unsafe {
+                                heap_string_to_rust(self.heap.cage_base(), res.as_ptr().unwrap())
+                            };
+                            self.pop_roots(r_v);
+                            return out;
                         }
                     }
                 }

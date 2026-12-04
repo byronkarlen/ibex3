@@ -146,40 +146,111 @@ impl AesCipher {
             Self::Aes256(c) => c.encrypt_block(ga),
         }
     }
+
+    fn encrypt_blocks_8(&self, blocks: &mut [[u8; 16]; 8]) {
+        let mut ga = [GenericArray::default(); 8];
+        for (dst, src) in ga.iter_mut().zip(blocks.iter()) {
+            dst.copy_from_slice(src);
+        }
+        match self {
+            Self::Aes128(c) => c.encrypt_blocks(&mut ga),
+            Self::Aes192(c) => c.encrypt_blocks(&mut ga),
+            Self::Aes256(c) => c.encrypt_blocks(&mut ga),
+        }
+        for (dst, src) in blocks.iter_mut().zip(ga.iter()) {
+            dst.copy_from_slice(src);
+        }
+    }
 }
 
-/// Constant-time multiplication in GF(2^128) (NIST SP 800-38D §6.3, Algorithm 1).
+const GHASH_R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
+
 #[inline]
-fn gf128_mul(x: u128, y: u128) -> u128 {
-    const R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
-    let (mut z, mut v) = (0u128, y);
-    for i in 0..128 {
-        z ^= v & 0u128.wrapping_sub((x >> (127 - i)) & 1);
-        v = (v >> 1) ^ (R & 0u128.wrapping_sub(v & 1));
-    }
-    z
+const fn gf128_mul_x1(v: u128) -> u128 {
+    (v >> 1) ^ (GHASH_R & 0u128.wrapping_sub(v & 1))
 }
 
-fn ghash_update(state: &mut u128, h: u128, data: &[u8]) {
-    for chunk in data.chunks(16) {
-        let mut block = [0u8; 16];
-        block[..chunk.len()].copy_from_slice(chunk);
-        *state = gf128_mul(*state ^ u128::from_be_bytes(block), h);
+const fn build_reduce8_table() -> [u16; 256] {
+    let mut t = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut v = i as u128;
+        let mut b = 0;
+        while b < 8 {
+            v = gf128_mul_x1(v);
+            b += 1;
+        }
+        t[i] = (v >> 112) as u16;
+        i += 1;
+    }
+    t
+}
+
+static GHASH_REDUCE_8: [u16; 256] = build_reduce8_table();
+
+/// Precomputed 8-bit Shoup table for fast GF(2^128) GHASH multiplication (16 steps/block vs 128).
+struct GhashTable {
+    h_mul: [u128; 256],
+}
+
+impl GhashTable {
+    fn new(h: u128) -> Self {
+        let mut h_mul = [0u128; 256];
+        let mut bit = 128usize;
+        let mut cur = h;
+        while bit > 0 {
+            h_mul[bit] = cur;
+            cur = gf128_mul_x1(cur);
+            bit >>= 1;
+        }
+        let mut step = 2usize;
+        while step < 256 {
+            for j in 1..step {
+                h_mul[step + j] = h_mul[step] ^ h_mul[j];
+            }
+            step <<= 1;
+        }
+        Self { h_mul }
+    }
+
+    #[inline]
+    fn mul(&self, x: u128) -> u128 {
+        let mut z = self.h_mul[(x & 0xff) as usize];
+        let mut shift = 8u32;
+        while shift < 128 {
+            let red = GHASH_REDUCE_8[(z & 0xff) as usize] as u128;
+            z = (z >> 8) ^ (red << 112) ^ self.h_mul[((x >> shift) & 0xff) as usize];
+            shift += 8;
+        }
+        z
+    }
+
+    fn update(&self, state: &mut u128, data: &[u8]) {
+        let (chunks, rem) = data.as_chunks::<16>();
+        for chunk in chunks {
+            let b = u128::from_be_bytes(*chunk);
+            *state = self.mul(*state ^ b);
+        }
+        if !rem.is_empty() {
+            let mut block = [0u8; 16];
+            block[..rem.len()].copy_from_slice(rem);
+            *state = self.mul(*state ^ u128::from_be_bytes(block));
+        }
     }
 }
 
-fn ghash(h: u128, aad: &[u8], ct: &[u8]) -> [u8; 16] {
+fn ghash(tbl: &GhashTable, aad: &[u8], ct: &[u8]) -> [u8; 16] {
     let mut state: u128 = 0;
-    ghash_update(&mut state, h, aad);
-    ghash_update(&mut state, h, ct);
+    tbl.update(&mut state, aad);
+    tbl.update(&mut state, ct);
     let mut len_block = [0u8; 16];
     len_block[..8].copy_from_slice(&((aad.len() as u64).wrapping_mul(8)).to_be_bytes());
     len_block[8..].copy_from_slice(&((ct.len() as u64).wrapping_mul(8)).to_be_bytes());
-    ghash_update(&mut state, h, &len_block);
+    tbl.update(&mut state, &len_block);
     state.to_be_bytes()
 }
 
-fn compute_j0(h: u128, iv: &[u8]) -> [u8; 16] {
+fn compute_j0(tbl: &GhashTable, iv: &[u8]) -> [u8; 16] {
     if iv.len() == 12 {
         let mut j0 = [0u8; 16];
         j0[..12].copy_from_slice(iv);
@@ -187,10 +258,10 @@ fn compute_j0(h: u128, iv: &[u8]) -> [u8; 16] {
         j0
     } else {
         let mut state: u128 = 0;
-        ghash_update(&mut state, h, iv);
+        tbl.update(&mut state, iv);
         let mut len_block = [0u8; 16];
         len_block[8..].copy_from_slice(&((iv.len() as u64).wrapping_mul(8)).to_be_bytes());
-        ghash_update(&mut state, h, &len_block);
+        tbl.update(&mut state, &len_block);
         state.to_be_bytes()
     }
 }
@@ -203,7 +274,24 @@ fn inc32(cb: &mut [u8; 16]) {
 
 fn gctr(cipher: &AesCipher, icb: &[u8; 16], input: &[u8], out: &mut [u8]) {
     let mut cb = *icb;
-    for (src, dst) in input.chunks(16).zip(out.chunks_mut(16)) {
+    let mut off = 0usize;
+    while off + 128 <= input.len() {
+        let mut ks = [[0u8; 16]; 8];
+        for b in &mut ks {
+            *b = cb;
+            inc32(&mut cb);
+        }
+        cipher.encrypt_blocks_8(&mut ks);
+        for (bi, k) in ks.iter().enumerate() {
+            let s = &input[off + bi * 16..off + (bi + 1) * 16];
+            let d = &mut out[off + bi * 16..off + (bi + 1) * 16];
+            let a = u128::from_ne_bytes(s.try_into().unwrap());
+            let b = u128::from_ne_bytes(*k);
+            d.copy_from_slice(&(a ^ b).to_ne_bytes());
+        }
+        off += 128;
+    }
+    for (src, dst) in input[off..].chunks(16).zip(out[off..].chunks_mut(16)) {
         let mut ks = cb;
         cipher.encrypt_block(&mut ks);
         for i in 0..src.len() {
@@ -223,13 +311,13 @@ fn validate_gcm_params(iv: &[u8], tag_bits: u32) -> Result<usize, CryptoError> {
     }
 }
 
-fn gcm_setup(key: &[u8], iv: &[u8]) -> Result<(AesCipher, u128, [u8; 16]), CryptoError> {
+fn gcm_setup(key: &[u8], iv: &[u8]) -> Result<(AesCipher, GhashTable, [u8; 16]), CryptoError> {
     let cipher = AesCipher::new(key)?;
     let mut h_bytes = [0u8; 16];
     cipher.encrypt_block(&mut h_bytes);
-    let h = u128::from_be_bytes(h_bytes);
-    let j0 = compute_j0(h, iv);
-    Ok((cipher, h, j0))
+    let tbl = GhashTable::new(u128::from_be_bytes(h_bytes));
+    let j0 = compute_j0(&tbl, iv);
+    Ok((cipher, tbl, j0))
 }
 
 impl SubtleCryptoBackend for PureRustCryptoBackend {
@@ -270,13 +358,13 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
         &self, key: &[u8], iv: &[u8], aad: &[u8], plaintext: &[u8], tag_bits: u32,
     ) -> Result<Vec<u8>, CryptoError> {
         let tag_len = validate_gcm_params(iv, tag_bits)?;
-        let (cipher, h, j0) = gcm_setup(key, iv)?;
+        let (cipher, tbl, j0) = gcm_setup(key, iv)?;
         let mut icb = j0;
         inc32(&mut icb);
         let pt_len = plaintext.len();
         let mut out = vec![0u8; pt_len + tag_len];
         gctr(&cipher, &icb, plaintext, &mut out[..pt_len]);
-        let s = ghash(h, aad, &out[..pt_len]);
+        let s = ghash(&tbl, aad, &out[..pt_len]);
         let mut full_tag = [0u8; 16];
         gctr(&cipher, &j0, &s, &mut full_tag);
         out[pt_len..].copy_from_slice(&full_tag[..tag_len]);
@@ -290,9 +378,9 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
         if ciphertext_and_tag.len() < tag_len {
             return Err(CryptoError::Operation("AES-GCM ciphertext shorter than tag".into()));
         }
-        let (cipher, h, j0) = gcm_setup(key, iv)?;
+        let (cipher, tbl, j0) = gcm_setup(key, iv)?;
         let (ct, tag) = ciphertext_and_tag.split_at(ciphertext_and_tag.len() - tag_len);
-        let s = ghash(h, aad, ct);
+        let s = ghash(&tbl, aad, ct);
         let mut full_tag = [0u8; 16];
         gctr(&cipher, &j0, &s, &mut full_tag);
         if !bool::from(full_tag[..tag_len].ct_eq(tag)) {

@@ -587,6 +587,100 @@ async function runCrypto() {
 }
 
 #[test]
+fn typed_array_prototype_es2024_methods_match_node_v24() {
+    let shared = r#"
+function runTa() {
+    const out = {};
+    const u8 = new Uint8Array([10, 20, 30, 20, 40]);
+
+    out.at = [u8.at(0), u8.at(-1), u8.at(5), u8.at(-6)];
+    out.indexOf = [u8.indexOf(20), u8.indexOf(20, 2), u8.indexOf(20, -2), u8.indexOf(99), u8.indexOf("20")];
+    out.lastIndexOf = [u8.lastIndexOf(20), u8.lastIndexOf(20, 2), u8.lastIndexOf(20, -3), u8.lastIndexOf(99)];
+
+    const f64 = new Float64Array([1, -0, NaN, 0, -5, Infinity, -Infinity]);
+    out.includes = [
+        f64.includes(NaN),
+        f64.includes(0),
+        f64.includes(-0),
+        f64.includes(NaN, 3),
+        f64.indexOf(NaN),
+    ];
+
+    out.join = [u8.join(), u8.join("-"), u8.join(""), u8.toString()];
+
+    const cw = new Int32Array([1, 2, 3, 4, 5]);
+    cw.copyWithin(1, 0, 3); // overlapping forward copy -> [1, 1, 2, 3, 5]
+    const cw2 = new Int32Array([1, 2, 3, 4, 5]);
+    cw2.copyWithin(0, 2, 5); // overlapping backward copy -> [3, 4, 5, 4, 5]
+    out.copyWithin = [Array.from(cw), Array.from(cw2)];
+
+    const rev = new Int32Array([1, 2, 3, 4]);
+    rev.reverse();
+    out.reverse = Array.from(rev);
+
+    const s1 = new Float64Array([3, NaN, 0, -0, -2, Infinity, -Infinity, 1]);
+    s1.sort();
+    out.sortDefault = Array.from(s1).map(v => Object.is(v, -0) ? "-0" : String(v));
+
+    const s2 = new Int32Array([10, 2, 30, 5]);
+    s2.sort((a, b) => b - a);
+    out.sortCustom = Array.from(s2);
+
+    const seen = [];
+    u8.forEach(function(v, i) { seen.push(`${i}:${v + this.bias}`); }, { bias: 1 });
+    out.forEach = seen;
+
+    const mapped = u8.map((v, i) => v + i);
+    out.map = { ctor: mapped instanceof Uint8Array, vals: Array.from(mapped) };
+
+    const filtered = u8.filter(v => v >= 20);
+    out.filter = { ctor: filtered instanceof Uint8Array, vals: Array.from(filtered) };
+
+    out.everySome = [
+        u8.every(v => v >= 10),
+        u8.every(v => v > 10),
+        u8.some(v => v === 30),
+        u8.some(v => v === 99),
+    ];
+
+    out.find = [
+        u8.find(v => v > 15),
+        u8.findIndex(v => v > 15),
+        u8.findLast(v => v === 20),
+        u8.findLastIndex(v => v === 20),
+        u8.find(v => v > 100),
+        u8.findIndex(v => v > 100),
+        u8.findLastIndex(v => v > 100),
+    ];
+
+    out.reduce = [
+        u8.reduce((a, b) => a + b),
+        u8.reduce((a, b) => a + b, 100),
+        u8.reduceRight((a, b) => `${a},${b}`, "start"),
+        new Int32Array([1, 2, 3]).reduceRight((a, b) => a - b),
+    ];
+
+    let emptyReduceErr = "";
+    try { new Uint8Array(0).reduce((a, b) => a + b); } catch (e) { emptyReduceErr = e.name; }
+    out.emptyReduceErr = emptyReduceErr;
+
+    out.iters = {
+        keys: Array.from(u8.keys()),
+        values: Array.from(u8.values()),
+        entries: Array.from(u8.entries()),
+    };
+
+    return JSON.stringify(out);
+}
+"#;
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    ibex_web_core::install(&mut vm).unwrap();
+    let ibex_out = run_js(&mut vm, &format!("{shared}\nglobalThis.__out = runTa();"));
+    let node_out = run_node_v24(&format!("{shared}\nconsole.log(runTa());"));
+    assert_eq!(ibex_out, node_out);
+}
+
+#[test]
 fn tier1_only_leaves_compression_and_crypto_undefined() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     ibex_web_core::install(&mut vm).unwrap();
