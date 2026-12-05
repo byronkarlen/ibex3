@@ -62,6 +62,7 @@ struct ModuleTemplate {
     bytes: Arc<[u8]>,
     func_metas: Arc<[FunctionMeta]>,
     consts: Arc<[f64]>,
+    header: ibex_bc::IbcHeader,
     mod_str_atoms: Vec<u32>,
     /// `(shape_id, inline_cap, slot_count, alloc_bytes, ready)`
     obj_tmpls_meta: Vec<(u32, u16, u16, u32, u32)>,
@@ -462,6 +463,7 @@ impl Vm {
                     .collect();
                 ModuleTemplate {
                     bytes: Arc::clone(&m.bytes),
+                    header: m.header,
                     func_metas: Arc::clone(&m.func_metas),
                     consts: Arc::clone(&m.consts),
                     mod_str_atoms: m.mod_str_atoms.clone(),
@@ -798,6 +800,7 @@ impl Vm {
                 self.roots.obj_tmpl_slots.push(obj_slots);
                 self.modules.push(LoadedModule {
                     bytes: Arc::clone(&tm.bytes),
+                    header: tm.header,
                     funcs: funcs.into_boxed_slice(),
                     func_metas: Arc::clone(&tm.func_metas),
                     ics_storage,

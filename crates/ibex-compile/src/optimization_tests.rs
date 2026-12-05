@@ -496,3 +496,25 @@ function* pipeline(n) {
         count(driver, Opcode::LoadCell)
     );
 }
+
+#[test]
+fn counted_le_loop_fusion_and_readonly_captured_array_hoist() {
+    // 1. Safe-integer `<=` counted loop fuses to `IncAndJLessN` (and enables 4x unrolling).
+    let bytes = compile("function benchMain() { let s = 0; for (let i = 1; i <= 10; i++) s += i; return s; }");
+    assert!(count(&code(&bytes, "benchMain"), Opcode::IncAndJLessN) >= 1);
+    assert_number("let s = 0; for (let i = 1; i <= 10; i++) s += i; return s;", 55.0);
+    assert_number("let s = 0; for (let i = 5; i <= 5; i++) s += i; return s;", 5.0);
+    assert_number("let s = 0; for (let i = 10; i <= 5; i++) s += i; return s;", 0.0);
+    assert_number("let s = 0; for (let i = -3; i <= 3; i++) s += i; return s;", 0.0);
+    // Fractional init or bound must NOT fuse to `< n + 1` (would miss/extra iterate).
+    assert_number("let s = 0; for (let i = 1.5; i <= 5; i++) s += i; return s;", 12.0);
+    assert_number("let s = 0; for (let i = 0; i <= 3.5; i++) s += i; return s;", 6.0);
+
+    // 2. Read-only captured `const` array hoisted outside `for (let i = 0; i < ARR.length; i++)`.
+    let hoisted = compile(
+        "const ARR = [1, 2, 3, 4]; function benchMain() { let s = 0; for (let i = 0; i < ARR.length; i++) s += ARR[i]; return s; }",
+    );
+    let bench = code(&hoisted, "benchMain");
+    assert!(count(&bench, Opcode::IncAndJLessN) >= 1);
+    assert_eq!(count(&bench, Opcode::LoadCell), 1, "ARR LoadCell must be hoisted out of loop");
+}

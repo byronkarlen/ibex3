@@ -207,7 +207,28 @@ pub fn elem_set(vm: &mut Vm, obj: Value, idx: u64, val: Value) -> Result<(), Val
     if let Some(ptr) = is_array_cell(vm, obj)
         && idx < u32::MAX as u64
     {
-        return array_set(vm, ptr, idx as usize, val)
+        let (hdr, props) = unsafe {
+            let a = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell);
+            (a.header, a.props)
+        };
+        if hdr.is_frozen_cell() {
+            return Err(vm.make_type_error("Cannot mutate frozen array"));
+        }
+        let i = idx as usize;
+        if i >= hdr.extra as usize && !crate::object_es2024::is_array_length_writable(vm, ptr) {
+            return Err(vm.make_type_error("Cannot assign to read only property 'length'"));
+        }
+        if !crate::descriptor::is_object_extensible(vm, ptr) && !array_has(vm, ptr, i) {
+            return Err(vm.make_type_error("Cannot add property, object is not extensible"));
+        }
+        if !props.is_null() {
+            let atom = vm.roots.atoms.intern(&idx.to_string());
+            let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+            if vm.shapes.lookup(ps, atom).is_some() {
+                return put_prop_with_ic(vm, obj, atom, val, None);
+            }
+        }
+        return array_set(vm, ptr, i, val)
             .map_err(|_| vm.make_range_error("Out of memory"));
     }
     if !obj.is_object() {
@@ -226,6 +247,25 @@ pub fn elem_delete(vm: &mut Vm, obj: Value, idx: u64) -> Result<(), Value> {
     if let Some(ptr) = is_array_cell(vm, obj)
         && idx <= u32::MAX as u64
     {
+        let (hdr, props) = unsafe {
+            let a = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell);
+            (a.header, a.props)
+        };
+        if hdr.is_frozen_cell() || crate::descriptor::is_object_sealed(vm, ptr) {
+            if array_has(vm, ptr, idx as usize) {
+                return Err(vm.make_type_error("Cannot delete property of frozen or sealed array"));
+            }
+            return Ok(());
+        }
+        if !props.is_null() {
+            let atom = vm.roots.atoms.intern(&idx.to_string());
+            let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+            if let Some(desc) = vm.shapes.lookup(ps, atom)
+                && (desc.attrs & crate::shape::PROP_CONFIGURABLE) == 0
+            {
+                return Err(vm.make_type_error("Cannot delete non-configurable property"));
+            }
+        }
         array_delete(vm, ptr, idx as usize).map_err(|_| vm.make_range_error("Out of memory"))?;
         return Ok(());
     }
@@ -318,6 +358,7 @@ pub fn builtin_array_pop(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
     let this_val = require_coercible(vm, this_val, "pop")?;
     if let Some(ptr) = is_array_cell(vm, this_val)
         && crate::object_es2024::is_array_length_writable(vm, ptr)
+        && !crate::descriptor::is_object_sealed(vm, ptr)
         && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props }.is_null()
     {
         let len = array_len(vm, ptr);

@@ -11,8 +11,8 @@ use crate::object::{
 };
 use crate::vm::{Vm, VmError};
 use ibex_bc::{
-    ExceptionHandler, FunctionMeta, LiteralConst, format_profile_bits, verify_function,
-    verify_module_header,
+    ExceptionHandler, FunctionMeta, IbcHeader, LiteralConst, ModuleView, format_profile_bits,
+    verify_function, verify_module_header,
 };
 use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayKind};
 use ibex_value::{HeapPtr32, SmallValue, Value};
@@ -169,6 +169,7 @@ where
 /// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.
 pub struct LoadedModule {
     pub bytes: Arc<[u8]>,
+    pub header: IbcHeader,
     pub funcs: Box<[FuncExecMeta]>,
     pub func_metas: Arc<[FunctionMeta]>,
     pub ics_storage: Vec<Box<[Pic4]>>,
@@ -184,6 +185,17 @@ pub struct LoadedModule {
     ///
     /// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — manifest-bound HostCapResolve
     pub declared_caps: HashSet<(String, String)>,
+}
+
+impl LoadedModule {
+    /// O(1) view over an already header-verified module (avoids O(N) re-verification on every lookup).
+    #[inline]
+    pub fn view(&self) -> ModuleView<'_> {
+        ModuleView {
+            bytes: &self.bytes,
+            header: self.header,
+        }
+    }
 }
 
 impl Vm {
@@ -346,8 +358,10 @@ impl Vm {
             .obj_tmpl_slots
             .push(vec![Vec::new().into_boxed_slice(); no]);
         let empty_doubles: Arc<[f64]> = Arc::from([]);
+        let header = view.header;
         self.modules.push(LoadedModule {
             bytes,
+            header,
             funcs,
             func_metas,
             ics_storage,
@@ -395,7 +409,7 @@ impl Vm {
         if m.verified[idx] {
             return Ok(m.funcs[idx].code);
         }
-        let view = verify_module_header(&m.bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        let view = m.view();
         verify_function(&view, fn_id).map_err(|e| VmError::Verify(e.to_string()))?;
         let code = view
             .function_code(&m.func_metas[idx])
@@ -413,17 +427,19 @@ impl Vm {
         if self.modules[mid].mod_str_atoms[idx] != u32::MAX {
             return self.modules[mid].mod_str_atoms[idx];
         }
-        let (raw_copy, is_two_byte) = {
+        let (bytes, start, end, is_two_byte) = {
             let m = &self.modules[mid];
-            let view = verify_module_header(&m.bytes).expect("verified header");
+            let view = m.view();
             let se = view.string_entry(mod_str_id).expect("verified str id");
-            (se.raw.to_vec(), se.is_two_byte)
+            let off = se.raw.as_ptr() as usize - m.bytes.as_ptr() as usize;
+            (Arc::clone(&m.bytes), off, off + se.raw.len(), se.is_two_byte)
         };
+        let raw_slice = &bytes[start..end];
         let atom = if !is_two_byte {
-            let s = core::str::from_utf8(&raw_copy).unwrap_or("");
+            let s = core::str::from_utf8(raw_slice).unwrap_or("");
             self.roots.atoms.intern(s)
         } else {
-            let units: Vec<u16> = raw_copy
+            let units: Vec<u16> = raw_slice
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -447,14 +463,16 @@ impl Vm {
         if !self.roots.mod_strings[mid][idx].is_null() {
             return Ok(self.roots.mod_strings[mid][idx]);
         }
-        let (raw_copy, is_two_byte) = {
+        let (bytes, start, end, is_two_byte) = {
             let m = &self.modules[mid];
-            let view = verify_module_header(&m.bytes).expect("verified header");
+            let view = m.view();
             let se = view.string_entry(mod_str_id).expect("verified str id");
-            (se.raw.to_vec(), se.is_two_byte)
+            let off = se.raw.as_ptr() as usize - m.bytes.as_ptr() as usize;
+            (Arc::clone(&m.bytes), off, off + se.raw.len(), se.is_two_byte)
         };
+        let raw_slice = &bytes[start..end];
         let ptr = if !is_two_byte {
-            let matched_typeof = match raw_copy.as_slice() {
+            let matched_typeof = match raw_slice {
                 b"undefined" => Some(0),
                 b"object" => Some(1),
                 b"boolean" => Some(2),
@@ -470,10 +488,10 @@ impl Vm {
             {
                 self.roots.intrinsics.typeof_strs[ti]
             } else {
-                self.alloc_ascii(&raw_copy)?
+                self.alloc_ascii(raw_slice)?
             }
         } else {
-            let units: Vec<u16> = raw_copy
+            let units: Vec<u16> = raw_slice
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -494,8 +512,7 @@ impl Vm {
         }
         let entries = {
             let m = &self.modules[mid];
-            let view = verify_module_header(&m.bytes).expect("verified header");
-            view.obj_template(tmpl_id).expect("verified obj tmpl")
+            m.view().obj_template(tmpl_id).expect("verified obj tmpl")
         };
         let mut shape_id = self.shapes.root_shape_id();
         let slot_count = entries.len() as u16;
@@ -550,8 +567,7 @@ impl Vm {
         }
         let entries = {
             let m = &self.modules[mid];
-            let view = verify_module_header(&m.bytes).expect("verified header");
-            view.arr_template(tmpl_id).expect("verified arr tmpl")
+            m.view().arr_template(tmpl_id).expect("verified arr tmpl")
         };
         let m = &mut self.modules[mid];
         if entries.len() <= 16 && entries.iter().all(|e| matches!(e, LiteralConst::F64(_))) {
@@ -591,7 +607,7 @@ impl Vm {
     ) -> Option<ExceptionHandler> {
         let m = self.modules.get(mod_id as usize)?;
         let meta = m.func_metas.get(fn_id as usize)?;
-        let view = verify_module_header(&m.bytes).ok()?;
+        let view = m.view();
         (0..meta.exc_count)
             .filter_map(|i| view.exception_handler(meta.exc_start + (i as u32)))
             .find(|h| pc >= h.try_start && pc < h.try_end)

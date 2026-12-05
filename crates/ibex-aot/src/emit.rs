@@ -1017,6 +1017,17 @@ fn emit_call(
         let _ = writeln!(out, "              }}");
     }
     let _ = writeln!(out, "              }}");
+    if argc <= 2 {
+        let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");
+        let _ = writeln!(out, "              uint64_t _nret = ETAG_UNDEFINED;");
+        if argc == 0 {
+            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), r{this_r}, NULL, 0u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+        } else {
+            let nvals: Vec<String> = (0..argc).map(|i| format!("r{}", (base as usize) + 2 + (i as usize))).collect();
+            let _ = writeln!(out, "              uint64_t _na[{argc}] = {{ {} }};", nvals.join(", "));
+            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), r{this_r}, _na, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+        }
+    }
     let _ = writeln!(out, "          }}");
     let _ = writeln!(out, "      }}");
     let _ = writeln!(out, "      if (__builtin_expect(!_called, 0)) {{");
@@ -1127,6 +1138,17 @@ fn emit_direct_call(
         let _ = writeln!(out, "              }}");
     }
     let _ = writeln!(out, "              }}");
+    if argc <= 2 {
+        let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");
+        let _ = writeln!(out, "              uint64_t _nret = ETAG_UNDEFINED;");
+        if argc == 0 {
+            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), _tv, NULL, 0u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+        } else {
+            let nvals: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
+            let _ = writeln!(out, "              uint64_t _na[{argc}] = {{ {} }};", nvals.join(", "));
+            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), _tv, _na, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+        }
+    }
     let _ = writeln!(out, "          }}");
     let _ = writeln!(out, "      }}");
     let _ = writeln!(out, "      if (__builtin_expect(!_called, 0)) {{");

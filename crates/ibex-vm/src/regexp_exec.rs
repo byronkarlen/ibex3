@@ -1332,6 +1332,26 @@ impl CompiledRegExp {
                         true
                     }
                 }
+                Op::SetCounter(slot, val) => {
+                    scratch.prog[*slot as usize] = *val;
+                    pc += 1;
+                    true
+                }
+                Op::DecCounter(slot) => {
+                    scratch.prog[*slot as usize] -= 1;
+                    pc += 1;
+                    true
+                }
+                Op::DecAndJnz(slot, target) => {
+                    let v = scratch.prog[*slot as usize] - 1;
+                    scratch.prog[*slot as usize] = v;
+                    pc = if v > 0 { *target } else { pc + 1 };
+                    true
+                }
+                Op::JZero(slot, target) => {
+                    pc = if scratch.prog[*slot as usize] == 0 { *target } else { pc + 1 };
+                    true
+                }
                 Op::Lookaround(sub_id, positive, behind) => {
                     let sub = &self.sub_progs[*sub_id as usize];
                     let mut sub_scratch =

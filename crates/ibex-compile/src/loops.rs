@@ -70,16 +70,46 @@ impl<'a> Lower<'_, '_, 'a> {
         })
     }
 
+    fn is_safe_int(n: f64) -> bool {
+        n.is_finite() && n.fract() == 0.0 && n.abs() <= 4_503_599_627_370_495.0
+    }
+
+    fn has_safe_int_init(&self, statement: &ForStatement<'a>, symbol: SymbolId) -> bool {
+        match statement.init.as_ref() {
+            Some(ForStatementInit::VariableDeclaration(decl)) => decl.declarations.iter().any(|d| {
+                matches!(&d.id, BindingPattern::BindingIdentifier(id) if id.symbol_id.get() == Some(symbol))
+                    && d.init
+                        .as_ref()
+                        .and_then(opt::numeric_constant)
+                        .is_some_and(Self::is_safe_int)
+            }),
+            Some(init) => {
+                if let Some(Expression::AssignmentExpression(a)) = init.as_expression()
+                    && a.operator.as_str() == "="
+                    && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+                    && self.analysis.symbol(id) == Some(symbol)
+                {
+                    opt::numeric_constant(&a.right).is_some_and(Self::is_safe_int)
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    }
+
     fn fusion<'b>(
         &self,
         statement: &'b ForStatement<'a>,
-    ) -> Option<(u8, &'b Expression<'a>, bool)> {
+    ) -> Option<(u8, &'b Expression<'a>, bool, Option<f64>)> {
         let Expression::BinaryExpression(test) = statement.test.as_ref()? else {
             return None;
         };
-        if test.operator.as_str() != "<" {
-            return None;
-        }
+        let is_le = match test.operator.as_str() {
+            "<" => false,
+            "<=" => true,
+            _ => return None,
+        };
         let Expression::Identifier(counter) = &test.left else {
             return None;
         };
@@ -98,6 +128,16 @@ impl<'a> Lower<'_, '_, 'a> {
         };
         if update.operator.as_str() != "++" || self.analysis.symbol(id) != Some(symbol) {
             return None;
+        }
+        if is_le {
+            if !self.has_safe_int_init(statement, symbol) {
+                return None;
+            }
+            let n = opt::numeric_constant(&test.right)?;
+            if !Self::is_safe_int(n) {
+                return None;
+            }
+            return Some((*self.locals.get(&symbol)?, &test.right, true, Some(n + 1.0)));
         }
         let known_number = opt::is_number(&test.right, self.analysis, &self.numbers);
         if opt::numeric_constant(&test.right).is_none() {
@@ -128,7 +168,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 _ => return None,
             }
         }
-        Some((*self.locals.get(&symbol)?, &test.right, known_number))
+        Some((*self.locals.get(&symbol)?, &test.right, known_number, None))
     }
 
     pub fn for_loop(&mut self, statement: &ForStatement<'a>) -> Result<()> {
@@ -148,19 +188,26 @@ impl<'a> Lower<'_, '_, 'a> {
         self.clone_loop_cells(statement)?;
         let labels = std::mem::take(&mut self.pending_labels);
         let end = self.ir.label();
-        if let Some((counter, limit, known_number)) = self.fusion(statement) {
+        if let Some((counter, limit, known_number, inclusive_limit)) = self.fusion(statement) {
             let mut hoisted = None;
             if let Expression::StaticMemberExpression(length) = limit
                 && let Expression::Identifier(array) = &length.object
                 && let Some(symbol) = self.analysis.symbol(array)
                 && !self.locals.contains_key(&symbol)
                 && !self.bindings.contains_key(&symbol)
-                && !self.analysis.owners.contains_key(&symbol)
+                && (!self.analysis.owners.contains_key(&symbol)
+                    || self.analysis.writes.get(&symbol).is_none_or(|w| w.is_empty()))
             {
                 let reg = self.expr(&length.object)?;
                 hoisted = Some((symbol, self.bindings.insert(symbol, reg)));
             }
-            let limit_reg = self.expr(limit)?;
+            let limit_reg = if let Some(lim_plus_one) = inclusive_limit {
+                let r = self.alloc()?;
+                self.number(r, lim_plus_one)?;
+                r
+            } else {
+                self.expr(limit)?
+            };
             let slow = self.ir.label();
             if !known_number {
                 let temp_mark = self.mark();

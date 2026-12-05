@@ -91,6 +91,159 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str) {
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    return 0;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(
+        out,
+        "static __attribute__((unused)) inline int {prefix}_pic_get_synth_cell(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t kind, const Pic4 *pic, uint64_t *out_val) {{"
+    );
+    let _ = writeln!(out, "    uint32_t synth = 0u;");
+    let _ = writeln!(out, "    if (kind == CELL_ARRAY) {{");
+    let _ = writeln!(out, "        uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 16, 4);");
+    let _ = writeln!(out, "        if (props == 0u && proto == vm->array_proto) synth = SYNTH_SHAPE_ARRAY;");
+    let _ = writeln!(out, "    }} else if (kind == CELL_MAP) {{");
+    let _ = writeln!(out, "        uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 16, 4);");
+    let _ = writeln!(out, "        if (props == 0u && proto == vm->map_proto) synth = SYNTH_SHAPE_MAP;");
+    let _ = writeln!(out, "    }} else if (kind == CELL_SET) {{");
+    let _ = writeln!(out, "        uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 16, 4);");
+    let _ = writeln!(out, "        if (props == 0u && proto == vm->set_proto) synth = SYNTH_SHAPE_SET;");
+    let _ = writeln!(out, "    }} else if (kind == CELL_REGEXP) {{");
+    let _ = writeln!(out, "        uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 24, 4);");
+    let _ = writeln!(out, "        if (props == 0u && proto == vm->regexp_proto) synth = SYNTH_SHAPE_REGEXP;");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    return synth ? inline_pic_get_proto_synth(vm, cage, synth, pic, out_val) : 0;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(
+        out,
+        "static __attribute__((noinline, unused)) int {prefix}_compact_get_by_id(const VmState *vm, const uint8_t *cage, uint64_t ov, const Pic4 *pic, uint64_t *out_val) {{"
+    );
+    let _ = writeln!(out, "    if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
+    let _ = writeln!(out, "        const uint8_t *o = cage + (uint32_t)ov; uint64_t hdr; memcpy(&hdr, o, 8);");
+    let _ = writeln!(out, "        uint32_t kind = (uint32_t)hdr & 0xffu;");
+    let _ = writeln!(out, "        if (__builtin_expect(kind == CELL_OBJECT, 1)) {{");
+    let _ = writeln!(out, "            uint32_t sh = (uint32_t)(hdr >> 32), ic = ((uint32_t)hdr) >> 16;");
+    let _ = writeln!(out, "            for (int k = 0; k < 4; k++) {{");
+    let _ = writeln!(out, "                if (pic->entries[k].shape_id == sh) {{");
+    let _ = writeln!(out, "                    uint32_t ke = pic->entries[k].kind_epoch, kd = ke & 0xffu;");
+    let _ = writeln!(out, "                    if (kd == PIC_OWN_INLINE && __builtin_expect(pic->entries[k].slot < ic, 1)) {{");
+    let _ = writeln!(out, "                        uint32_t sv; memcpy(&sv, o + 16 + (size_t)pic->entries[k].slot * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
+    let _ = writeln!(out, "                    }} else if (kd == PIC_OWN_OVERFLOW && __builtin_expect(ic == pic->entries[k].aux_u32, 1)) {{");
+    let _ = writeln!(out, "                        uint32_t ovf; memcpy(&ovf, o + 8, 4); uint32_t sv; memcpy(&sv, cage + ovf + 16 + (size_t)pic->entries[k].slot * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
+    let _ = writeln!(out, "                    }} else if (kd == PIC_PROTO_INLINE && (ke >> 8) == vm->proto_epoch) {{");
+    let _ = writeln!(out, "                        uint32_t sv; memcpy(&sv, cage + pic->entries[k].aux_u32 + 16 + (size_t)pic->entries[k].slot * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
+    let _ = writeln!(out, "                    }} else if (kd == PIC_ABSENT && (ke >> 8) == vm->proto_epoch) {{");
+    let _ = writeln!(out, "                        *out_val = ETAG_UNDEFINED; return 1;");
+    let _ = writeln!(out, "                    }}");
+    let _ = writeln!(out, "                    return 0;");
+    let _ = writeln!(out, "                }}");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "            return 0;");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "        return {prefix}_pic_get_synth_cell(vm, cage, o, kind, pic, out_val);");
+    let _ = writeln!(out, "    }} else if ((ov & PTAG_MASK) == PTAG_STRING) {{");
+    let _ = writeln!(out, "        return inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, pic, out_val);");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    return 0;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(
+        out,
+        "static __attribute__((noinline, unused)) int {prefix}_compact_put_by_id(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t val, const Pic4 *pic) {{"
+    );
+    let _ = writeln!(out, "    if (__builtin_expect((ov & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;");
+    let _ = writeln!(out, "    uint32_t off = (uint32_t)ov; uint8_t *o = cage + off; uint64_t hdr; memcpy(&hdr, o, 8);");
+    let _ = writeln!(out, "    if (__builtin_expect(((uint32_t)hdr & 0xffu) != CELL_OBJECT, 0)) return 0;");
+    let _ = writeln!(out, "    uint32_t sh = (uint32_t)(hdr >> 32), ic = ((uint32_t)hdr) >> 16;");
+    let _ = writeln!(out, "    for (int k = 0; k < 4; k++) {{");
+    let _ = writeln!(out, "        if (pic->entries[k].shape_id == sh) {{");
+    let _ = writeln!(out, "            uint32_t kd = pic->entries[k].kind_epoch & 0xffu, sl = pic->entries[k].slot, sv;");
+    let _ = writeln!(out, "            if (kd == PIC_OWN_INLINE && __builtin_expect(sl < ic, 1)) {{");
+    let _ = writeln!(out, "                if (!try_pack_sv_fast(vm, cage, val, &sv)) return 0;");
+    let _ = writeln!(out, "                memcpy(o + 16 + (size_t)sl * 4u, &sv, 4); check_write_barrier(vm, cage, off, sv); return 1;");
+    let _ = writeln!(out, "            }} else if (kd == PIC_ADD_INLINE && __builtin_expect(sl < ic, 1)) {{");
+    let _ = writeln!(out, "                if (!try_pack_sv_fast(vm, cage, val, &sv)) return 0;");
+    let _ = writeln!(out, "                uint32_t nsh = pic->entries[k].aux_u32; memcpy(o + 16 + (size_t)sl * 4u, &sv, 4); memcpy(o + 4, &nsh, 4); check_write_barrier(vm, cage, off, sv); return 1;");
+    let _ = writeln!(out, "            }} else if (kd == PIC_OWN_OVERFLOW && __builtin_expect(ic == pic->entries[k].aux_u32, 1)) {{");
+    let _ = writeln!(out, "                if (!try_pack_sv_fast(vm, cage, val, &sv)) return 0;");
+    let _ = writeln!(out, "                uint32_t ovf; memcpy(&ovf, o + 8, 4); memcpy(cage + ovf + 16 + (size_t)sl * 4u, &sv, 4); check_write_barrier(vm, cage, ovf, sv); return 1;");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "            return 0;");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    return 0;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(
+        out,
+        "static __attribute__((noinline, unused)) int {prefix}_compact_get_by_val(const VmState *vm, const uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t *out_val) {{"
+    );
+    let _ = writeln!(out, "    if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < FIRST_TAG_BITS), 1)) {{");
+    let _ = writeln!(out, "        const uint8_t *o = cage + (uint32_t)ov; uint32_t m; memcpy(&m, o, 4); uint32_t k = m & 0xffu;");
+    let _ = writeln!(out, "        double kd = u64_to_f64(kv);");
+    let _ = writeln!(out, "        if (kd >= 0.0 && kd <= 2147483647.0) {{");
+    let _ = writeln!(out, "            int32_t si = (int32_t)kd;");
+    let _ = writeln!(out, "            if ((double)si == kd) {{");
+    let _ = writeln!(out, "                uint32_t idx = (uint32_t)si, len; memcpy(&len, o + 4, 4);");
+    let _ = writeln!(out, "                if (k == CELL_ARRAY && idx < len) {{");
+    let _ = writeln!(out, "                    uint32_t st; memcpy(&st, o + 12, 4); uint16_t ek = (uint16_t)(m >> 16);");
+    let _ = writeln!(out, "                    if (ek == 0u) {{ uint32_t dl; memcpy(&dl, cage + st + 8, 4); if (idx < dl) {{ double dv; memcpy(&dv, cage + st + 16 + (size_t)idx * 8u, 8); *out_val = f64_to_u64(dv); return 1; }} }}");
+    let _ = writeln!(out, "                    else {{ uint32_t sl; memcpy(&sl, cage + st + 8, 4); if (idx < sl) {{ uint32_t sv; memcpy(&sv, cage + st + 16 + (size_t)idx * 4u, 4); if (sv != SV_EMPTY) {{ *out_val = unpack_sv(cage, sv); return 1; }} }} }}");
+    let _ = writeln!(out, "                }} else if (k == CELL_TYPED_ARRAY && idx < len) {{");
+    let _ = writeln!(out, "                    uint16_t tk = (uint16_t)(m >> 16); const uint8_t *dp; memcpy(&dp, o + 24, sizeof(dp));");
+    let _ = writeln!(out, "                    if (tk == 0u) {{ *out_val = f64_to_u64((double)dp[idx]); return 1; }}");
+    let _ = writeln!(out, "                    else if (tk == 5u) {{ int32_t iv; memcpy(&iv, dp + (size_t)idx * 4u, 4); *out_val = f64_to_u64((double)iv); return 1; }}");
+    let _ = writeln!(out, "                    else if (tk == 8u) {{ double dv; memcpy(&dv, dp + (size_t)idx * 8u, 8); *out_val = f64_to_u64(dv); return 1; }}");
+    let _ = writeln!(out, "                }}");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }} else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & PTAG_MASK) == PTAG_STRING)) {{");
+    let _ = writeln!(out, "        const uint8_t *o = cage + (uint32_t)ov; uint32_t m; memcpy(&m, o, 4);");
+    let _ = writeln!(out, "        if ((m & 0xffu) == CELL_OBJECT) {{");
+    let _ = writeln!(out, "            uint32_t sh; memcpy(&sh, o + 4, 4); uint32_t kp = (uint32_t)kv;");
+    let _ = writeln!(out, "            const ByValEntry *be = &vm->by_val_get[((sh * 2654435761u) ^ (kp * 40503u)) & 63u];");
+    let _ = writeln!(out, "            if (be->shape_id == sh && be->key_str == kp) {{");
+    let _ = writeln!(out, "                uint32_t sl = be->slot_kind & 0x00ffffffu;");
+    let _ = writeln!(out, "                if (sl < (m >> 16)) {{ uint32_t sv; memcpy(&sv, o + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1; }}");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    return 0;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(
+        out,
+        "static __attribute__((noinline, unused)) int {prefix}_compact_put_by_val(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t vv) {{"
+    );
+    let _ = writeln!(out, "    if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < FIRST_TAG_BITS), 1)) {{");
+    let _ = writeln!(out, "        uint8_t *o = cage + (uint32_t)ov; uint32_t m; memcpy(&m, o, 4); uint32_t k = m & 0xffu;");
+    let _ = writeln!(out, "        double kd = u64_to_f64(kv);");
+    let _ = writeln!(out, "        if (kd >= 0.0 && kd <= 2147483647.0) {{");
+    let _ = writeln!(out, "            int32_t si = (int32_t)kd;");
+    let _ = writeln!(out, "            if ((double)si == kd) {{");
+    let _ = writeln!(out, "                uint32_t idx = (uint32_t)si, len; memcpy(&len, o + 4, 4);");
+    let _ = writeln!(out, "                if (k == CELL_ARRAY && idx < len && (m & FLAG_FROZEN) == 0u) {{");
+    let _ = writeln!(out, "                    uint32_t po; memcpy(&po, o + 16, 4);");
+    let _ = writeln!(out, "                    if (po == 0u) {{");
+    let _ = writeln!(out, "                        uint32_t st; memcpy(&st, o + 12, 4); uint16_t ek = (uint16_t)(m >> 16);");
+    let _ = writeln!(out, "                        if (ek == 0u && vv < FIRST_TAG_BITS) {{ uint32_t dl; memcpy(&dl, cage + st + 8, 4); if (idx < dl) {{ double dv = u64_to_f64(vv); memcpy(cage + st + 16 + (size_t)idx * 8u, &dv, 8); return 1; }} }}");
+    let _ = writeln!(out, "                        else if (ek != 0u) {{ uint8_t *sva = cage + st; uint32_t sc, sl, sv; memcpy(&sc, sva + 4, 4); memcpy(&sl, sva + 8, 4); if (idx < sc && try_pack_sv_fast(vm, cage, vv, &sv)) {{ memcpy(sva + 16 + (size_t)idx * 4u, &sv, 4); if (idx >= sl) {{ uint32_t nl = idx + 1u; memcpy(sva + 8, &nl, 4); }} check_write_barrier(vm, cage, st, sv); return 1; }} }}");
+    let _ = writeln!(out, "                    }}");
+    let _ = writeln!(out, "                }} else if (k == CELL_TYPED_ARRAY && idx < len && (m >> 16) == 0u && vv < FIRST_TAG_BITS) {{");
+    let _ = writeln!(out, "                    uint8_t *dp; memcpy(&dp, o + 24, sizeof(dp)); dp[idx] = (uint8_t)js_to_i32(u64_to_f64(vv)); return 1;");
+    let _ = writeln!(out, "                }}");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }} else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & PTAG_MASK) == PTAG_STRING)) {{");
+    let _ = writeln!(out, "        uint32_t off = (uint32_t)ov; uint8_t *o = cage + off; uint32_t m; memcpy(&m, o, 4);");
+    let _ = writeln!(out, "        if ((m & 0xffu) == CELL_OBJECT) {{");
+    let _ = writeln!(out, "            uint32_t sh; memcpy(&sh, o + 4, 4); uint32_t kp = (uint32_t)kv;");
+    let _ = writeln!(out, "            const ByValEntry *be = &vm->by_val_put[((sh * 2654435761u) ^ (kp * 40503u)) & 63u];");
+    let _ = writeln!(out, "            if (be->shape_id == sh && be->key_str == kp) {{");
+    let _ = writeln!(out, "                uint32_t sk = be->slot_kind, sl = sk & 0x00ffffffu, sv;");
+    let _ = writeln!(out, "                if (sl < (m >> 16) && try_pack_sv_fast(vm, cage, vv, &sv)) {{");
+    let _ = writeln!(out, "                    memcpy(o + 16 + (size_t)sl * 4u, &sv, 4); if ((sk >> 24) == PIC_ADD_INLINE) memcpy(o + 4, &be->new_shape_id, 4);");
+    let _ = writeln!(out, "                    check_write_barrier(vm, cage, off, sv); return 1;");
+    let _ = writeln!(out, "                }}");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    return 0;");
     let _ = writeln!(out, "}}\n");
 }
 
@@ -228,16 +381,12 @@ pub(crate) fn emit_get_by_id(
     live_after: RegSet,
 ) {
     if ctx.compact_ics {
-        let _ = write!(out, "    {{ ");
-        ctx.slow_assign(
-            out,
-            inst_idx,
-            pc,
-            live_after,
-            &format!("uint64_t _r = ibex_slow_get_by_id(vm, r{obj}, {atom}u, &ics[{ic}u]);"),
-            &format!("r{dst} = _r;"),
-        );
-        let _ = writeln!(out, " }}");
+        let prefix = ctx.prefix;
+        let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; if (__builtin_expect(!{prefix}_compact_get_by_id(vm, cage, r{obj}, &ics[{ic}u], &_cr), 0)) {{ ");
+        ctx.spill(out, live_after, pc);
+        let _ = write!(out, " _cr = ibex_slow_get_by_id(vm, r{obj}, {atom}u, &ics[{ic}u]); ");
+        ctx.check_slow(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " }} r{dst} = _cr; }}");
         return;
     }
 
@@ -245,15 +394,23 @@ pub(crate) fn emit_get_by_id(
     let _ = writeln!(out, "    {{ int _hit = 0;");
     match role {
         Some(CseRole::Producer(slot)) => {
+            let prefix = ctx.prefix;
             let _ = writeln!(out, "      _cse_hdr_{slot} = 0u;");
             let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
             let _ = writeln!(out, "          uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _hdr; memcpy(&_hdr, _o, 8);");
-            let _ = writeln!(out, "          if (__builtin_expect(((uint32_t)_hdr & 0xffu) == CELL_OBJECT, 1)) {{");
+            let _ = writeln!(out, "          uint32_t _kind = (uint32_t)_hdr & 0xffu;");
+            let _ = writeln!(out, "          if (__builtin_expect(_kind == CELL_OBJECT, 1)) {{");
             let _ = writeln!(out, "              uint32_t _sh = (uint32_t)(_hdr >> 32), _ic = ((uint32_t)_hdr) >> 16;");
             let _ = writeln!(out, "              Pic4 *_pic = &ics[{ic}u];");
-            emit_pic_get_probe(out, ctx.prefix, dst);
+            emit_pic_get_probe(out, prefix, dst);
             let _ = writeln!(out, "              if (__builtin_expect(_hit, 1)) {{ _cse_o_{slot} = _o; _cse_hdr_{slot} = _hdr; }}");
+            let _ = writeln!(out, "          }} else {{");
+            let _ = writeln!(out, "              uint64_t _sv_out = ETAG_UNDEFINED;");
+            let _ = writeln!(out, "              if ({prefix}_pic_get_synth_cell(vm, cage, _o, _kind, &ics[{ic}u], &_sv_out)) {{ r{dst} = _sv_out; _hit = 1; }}");
             let _ = writeln!(out, "          }}");
+            let _ = writeln!(out, "      }} else if ((r{obj} & PTAG_MASK) == PTAG_STRING) {{");
+            let _ = writeln!(out, "          uint64_t _sv_out = ETAG_UNDEFINED;");
+            let _ = writeln!(out, "          if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, &ics[{ic}u], &_sv_out)) {{ r{dst} = _sv_out; _hit = 1; }}");
             let _ = writeln!(out, "      }}");
         }
         Some(CseRole::Consumer(slot)) => {
@@ -264,13 +421,21 @@ pub(crate) fn emit_get_by_id(
             let _ = writeln!(out, "      }}");
         }
         None => {
+            let prefix = ctx.prefix;
             let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
             let _ = writeln!(out, "          uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _hdr; memcpy(&_hdr, _o, 8);");
-            let _ = writeln!(out, "          if (__builtin_expect(((uint32_t)_hdr & 0xffu) == CELL_OBJECT, 1)) {{");
+            let _ = writeln!(out, "          uint32_t _kind = (uint32_t)_hdr & 0xffu;");
+            let _ = writeln!(out, "          if (__builtin_expect(_kind == CELL_OBJECT, 1)) {{");
             let _ = writeln!(out, "              uint32_t _sh = (uint32_t)(_hdr >> 32), _ic = ((uint32_t)_hdr) >> 16;");
             let _ = writeln!(out, "              Pic4 *_pic = &ics[{ic}u];");
-            emit_pic_get_probe(out, ctx.prefix, dst);
+            emit_pic_get_probe(out, prefix, dst);
+            let _ = writeln!(out, "          }} else {{");
+            let _ = writeln!(out, "              uint64_t _sv_out = ETAG_UNDEFINED;");
+            let _ = writeln!(out, "              if ({prefix}_pic_get_synth_cell(vm, cage, _o, _kind, &ics[{ic}u], &_sv_out)) {{ r{dst} = _sv_out; _hit = 1; }}");
             let _ = writeln!(out, "          }}");
+            let _ = writeln!(out, "      }} else if ((r{obj} & PTAG_MASK) == PTAG_STRING) {{");
+            let _ = writeln!(out, "          uint64_t _sv_out = ETAG_UNDEFINED;");
+            let _ = writeln!(out, "          if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, &ics[{ic}u], &_sv_out)) {{ r{dst} = _sv_out; _hit = 1; }}");
             let _ = writeln!(out, "      }}");
         }
     }
@@ -294,16 +459,12 @@ pub(crate) fn emit_put_by_id(
     live_after: RegSet,
 ) {
     if ctx.compact_ics {
-        let _ = write!(out, "    {{ ");
-        ctx.slow_assign(
-            out,
-            inst_idx,
-            pc,
-            live_after,
-            &format!("(void)ibex_slow_put_by_id(vm, r{obj}, r{val}, {atom}u, &ics[{ic}u]);"),
-            "",
-        );
-        let _ = writeln!(out, " }}");
+        let prefix = ctx.prefix;
+        let _ = write!(out, "    {{ if (__builtin_expect(!{prefix}_compact_put_by_id(vm, cage, r{obj}, r{val}, &ics[{ic}u]), 0)) {{ ");
+        ctx.spill(out, live_after, pc);
+        let _ = write!(out, " (void)ibex_slow_put_by_id(vm, r{obj}, r{val}, {atom}u, &ics[{ic}u]); ");
+        ctx.check_slow(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " }} }}");
         return;
     }
     let prefix = ctx.prefix;
@@ -350,16 +511,12 @@ pub(crate) fn emit_get_global_by_id(
     live_after: RegSet,
 ) {
     if ctx.compact_ics {
-        let _ = write!(out, "    {{ ");
-        ctx.slow_assign(
-            out,
-            inst_idx,
-            pc,
-            live_after,
-            &format!("uint64_t _r = ibex_slow_get_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, {atom}u, &ics[{ic}u]);"),
-            &format!("r{dst} = _r;"),
-        );
-        let _ = writeln!(out, " }}");
+        let prefix = ctx.prefix;
+        let _ = write!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; if (__builtin_expect(!{prefix}_compact_get_by_id(vm, cage, PTAG_OBJECT | (uint64_t)vm->global_obj, &ics[{ic}u], &_cr), 0)) {{ ");
+        ctx.spill(out, live_after, pc);
+        let _ = write!(out, " _cr = ibex_slow_get_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, {atom}u, &ics[{ic}u]); ");
+        ctx.check_slow(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " }} r{dst} = _cr; }}");
         return;
     }
     let _ = writeln!(out, "    {{ int _hit = 0; uint32_t _go = vm->global_obj; uint8_t *_g = cage + _go;");
@@ -388,16 +545,12 @@ pub(crate) fn emit_put_global_by_id(
     live_after: RegSet,
 ) {
     if ctx.compact_ics {
-        let _ = write!(out, "    {{ ");
-        ctx.slow_assign(
-            out,
-            inst_idx,
-            pc,
-            live_after,
-            &format!("(void)ibex_slow_put_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, r{val}, {atom}u, &ics[{ic}u]);"),
-            "",
-        );
-        let _ = writeln!(out, " }}");
+        let prefix = ctx.prefix;
+        let _ = write!(out, "    {{ if (__builtin_expect(!{prefix}_compact_put_by_id(vm, cage, PTAG_OBJECT | (uint64_t)vm->global_obj, r{val}, &ics[{ic}u]), 0)) {{ ");
+        ctx.spill(out, live_after, pc);
+        let _ = write!(out, " (void)ibex_slow_put_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, r{val}, {atom}u, &ics[{ic}u]); ");
+        ctx.check_slow(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " }} }}");
         return;
     }
     let _ = writeln!(out, "    {{ int _hit = 0; uint32_t _go = vm->global_obj; uint8_t *_g = cage + _go;");
@@ -429,16 +582,12 @@ pub(crate) fn emit_get_by_val(
     live_after: RegSet,
 ) {
     if ctx.compact_ics {
-        let _ = write!(out, "    {{ ");
-        ctx.slow_assign(
-            out,
-            inst_idx,
-            pc,
-            live_after,
-            &format!("uint64_t _r = ibex_slow_get_by_val(vm, r{obj}, r{key});"),
-            &format!("r{dst} = _r;"),
-        );
-        let _ = writeln!(out, " }}");
+        let prefix = ctx.prefix;
+        let _ = write!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; if (__builtin_expect(!{prefix}_compact_get_by_val(vm, cage, r{obj}, r{key}, &_cr), 0)) {{ ");
+        ctx.spill(out, live_after, pc);
+        let _ = write!(out, " _cr = ibex_slow_get_by_val(vm, r{obj}, r{key}); ");
+        ctx.check_slow(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " }} r{dst} = _cr; }}");
         return;
     }
     let _ = writeln!(out, "    {{ int _hit = 0;");
@@ -491,16 +640,12 @@ pub(crate) fn emit_put_by_val(
     live_after: RegSet,
 ) {
     if ctx.compact_ics {
-        let _ = write!(out, "    {{ ");
-        ctx.slow_assign(
-            out,
-            inst_idx,
-            pc,
-            live_after,
-            &format!("(void)ibex_slow_put_by_val(vm, r{obj}, r{key}, r{val});"),
-            "",
-        );
-        let _ = writeln!(out, " }}");
+        let prefix = ctx.prefix;
+        let _ = write!(out, "    {{ if (__builtin_expect(!{prefix}_compact_put_by_val(vm, cage, r{obj}, r{key}, r{val}), 0)) {{ ");
+        ctx.spill(out, live_after, pc);
+        let _ = write!(out, " (void)ibex_slow_put_by_val(vm, r{obj}, r{key}, r{val}); ");
+        ctx.check_slow(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " }} }}");
         return;
     }
     let _ = writeln!(out, "    {{ int _hit = 0;");

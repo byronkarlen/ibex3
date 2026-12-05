@@ -8,7 +8,6 @@
 use crate::builtins::BuiltinId;
 use crate::string::heap_string_to_rust;
 use crate::vm::{LoadedModule, Vm, VmError};
-use ibex_bc::verify_module_header;
 use ibex_heap::{
     ArrayBufferCell, ArrayCell, BigIntCell, CellHeader, CellKind, ClosureCell, CollectionCell,
     FLAG_EXTERNAL, FLAG_HOST_ARENA, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell,
@@ -307,7 +306,7 @@ impl Vm {
                 pc: raw.pc,
             };
         };
-        let view = verify_module_header(&module.bytes).ok();
+        let view = Some(module.view());
         let source_file = view
             .as_ref()
             .and_then(|v| v.debug_source_file())

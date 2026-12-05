@@ -7,7 +7,7 @@
 
 use crate::object;
 use crate::vm::Vm;
-use ibex_bc::{ModuleView, verify_module_header};
+use ibex_bc::ModuleView;
 use ibex_heap::{CellHeader, CellKind, ClosureCell};
 use ibex_value::{HeapPtr32, Value};
 use std::fmt::Write;
@@ -75,7 +75,7 @@ pub fn format_stack_trace(
                 break;
             };
             let view = cached_views[mod_id]
-                .get_or_insert_with(|| verify_module_header(&module.bytes).ok())
+                .get_or_insert_with(|| Some(module.view()))
                 .as_ref();
             let fn_id = frame.fn_id;
             let source_file = view.and_then(|v| v.debug_func_source_file(fn_id));

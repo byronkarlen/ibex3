@@ -1071,7 +1071,7 @@ pub fn put_prop_with_ic(
                     vm.sync_epoch_and_caches();
                 } else if atom != vm.wk.proto_key
                     && let Some(p) = pic
-                    && slot < inline_cap as u32
+                    && slot < inline_cap
                 {
                     insert_pic(
                         p,
@@ -1256,22 +1256,31 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
             if atom == vm.wk.length {
                 return false;
             }
+            let idx_opt = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom));
+            if is_object_sealed(vm, ptr)
+                && let Some(idx) = idx_opt
+            {
+                return !array_has(vm, ptr, idx as usize);
+            }
             let props = unsafe { (*(raw as *const ArrayCell)).props };
             if !props.is_null() {
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-                if vm.shapes.lookup(ps, atom).is_some() {
-                    if let Some(idx) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) {
+                if let Some(desc) = vm.shapes.lookup(ps, atom) {
+                    if (desc.attrs & PROP_CONFIGURABLE) == 0 || vm.shapes.is_sealed(ps) {
+                        return false;
+                    }
+                    if let Some(idx) = idx_opt {
                         let _ = array_delete(vm, ptr, idx as usize);
                     }
                     props
-                } else if let Some(idx) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) {
+                } else if let Some(idx) = idx_opt {
                     let _ = array_delete(vm, ptr, idx as usize);
                     return true;
                 } else {
                     return true;
                 }
             } else {
-                if let Some(idx) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) {
+                if let Some(idx) = idx_opt {
                     let _ = array_delete(vm, ptr, idx as usize);
                 }
                 return true;

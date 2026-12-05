@@ -306,6 +306,11 @@ pub(crate) enum Op {
     /// Check progress slot `slot` to prevent zero-width infinite loops.
     MarkProgress(u16),
     CheckProgress(u16),
+    /// Bounded repetition counter ops stored in `scratch.prog[slot]` (backtrack-safe).
+    SetCounter(u16, usize),
+    DecCounter(u16),
+    DecAndJnz(u16, usize),
+    JZero(u16, usize),
     /// Lookahead/lookbehind sub-program `(sub_idx, positive, behind)`.
     Lookaround(u16, bool, bool),
     /// Fast greedy single-atom repeats (forward only): tight loop + single lazy range BT entry!
@@ -653,27 +658,36 @@ impl Compiler {
                     }
                 }
                 let cap_range = capture_range(inner);
-                // Bounded repetitions: unroll up to 1024 (error cleanly above to prevent silent miscompilation).
-                let unroll_min = *min;
-                if unroll_min > 1024 {
-                    self.error = Some(format!("RegExp quantifier minimum {unroll_min} exceeds limit (1024)"));
-                    return;
-                }
-                for _ in 0..unroll_min {
+                let min_count = *min;
+                if min_count == 1 {
                     if let Some((lo, hi)) = cap_range {
                         ops.push(Op::ClearCaptures(lo, hi));
                     }
                     self.emit(ops, inner, reverse);
+                } else if min_count >= 2 {
+                    if self.num_progress_slots >= u16::MAX as usize {
+                        self.error = Some("RegExp progress/counter slot limit exceeded".into());
+                        return;
+                    }
+                    let cslot = self.num_progress_slots as u16;
+                    self.num_progress_slots += 1;
+                    ops.push(Op::SetCounter(cslot, min_count));
+                    let loop_top = ops.len();
+                    if let Some((lo, hi)) = cap_range {
+                        ops.push(Op::ClearCaptures(lo, hi));
+                    }
+                    self.emit(ops, inner, reverse);
+                    ops.push(Op::DecAndJnz(cslot, loop_top));
                 }
                 match *max {
-                    Some(mx) if mx <= unroll_min => {}
+                    Some(mx) if mx <= min_count => {}
                     Some(mx) => {
-                        let extra = mx - unroll_min;
-                        if extra > 1024 {
-                            self.error = Some(format!("RegExp quantifier range {extra} exceeds limit (1024)"));
-                            return;
-                        }
-                        for _ in 0..extra {
+                        let extra = mx - min_count;
+                        if extra == 1 {
+                            if self.num_progress_slots >= u16::MAX as usize {
+                                self.error = Some("RegExp progress/counter slot limit exceeded".into());
+                                return;
+                            }
                             let slot = self.num_progress_slots as u16;
                             self.num_progress_slots += 1;
                             let split_idx = ops.len();
@@ -686,6 +700,35 @@ impl Compiler {
                             self.emit(ops, inner, reverse);
                             ops.push(Op::CheckProgress(slot));
                             let after = ops.len();
+                            ops[split_idx] = if *greedy {
+                                Op::Split(body_start, after)
+                            } else {
+                                Op::Split(after, body_start)
+                            };
+                        } else {
+                            if self.num_progress_slots + 2 > u16::MAX as usize {
+                                self.error = Some("RegExp progress/counter slot limit exceeded".into());
+                                return;
+                            }
+                            let cslot = self.num_progress_slots as u16;
+                            let pslot = (self.num_progress_slots + 1) as u16;
+                            self.num_progress_slots += 2;
+                            ops.push(Op::SetCounter(cslot, extra));
+                            let opt_head = ops.len();
+                            ops.push(Op::Jump(0));
+                            let split_idx = ops.len();
+                            ops.push(Op::Split(0, 0));
+                            let body_start = ops.len();
+                            ops.push(Op::DecCounter(cslot));
+                            ops.push(Op::MarkProgress(pslot));
+                            if let Some((lo, hi)) = cap_range {
+                                ops.push(Op::ClearCaptures(lo, hi));
+                            }
+                            self.emit(ops, inner, reverse);
+                            ops.push(Op::CheckProgress(pslot));
+                            ops.push(Op::Jump(opt_head));
+                            let after = ops.len();
+                            ops[opt_head] = Op::JZero(cslot, after);
                             ops[split_idx] = if *greedy {
                                 Op::Split(body_start, after)
                             } else {
@@ -862,10 +905,21 @@ fn extract_first_ascii_mask(ast: &Ast, icase: bool, unicode: bool) -> Option<[u6
         Ast::Group { inner, .. } => extract_first_ascii_mask(inner, icase, unicode),
         Ast::Repeat { inner, min, .. } if *min >= 1 => extract_first_ascii_mask(inner, icase, unicode),
         Ast::Seq(items) => {
+            let mut acc = [0u64; 2];
             for it in items {
                 match it {
                     Ast::Empty | Ast::AnchorStart | Ast::WordBoundary(_) => continue,
-                    _ => return extract_first_ascii_mask(it, icase, unicode),
+                    Ast::Repeat { inner, min: 0, .. } => {
+                        let m = extract_first_ascii_mask(inner, icase, unicode)?;
+                        acc[0] |= m[0];
+                        acc[1] |= m[1];
+                    }
+                    _ => {
+                        let m = extract_first_ascii_mask(it, icase, unicode)?;
+                        acc[0] |= m[0];
+                        acc[1] |= m[1];
+                        return Some(acc);
+                    }
                 }
             }
             None
@@ -1305,5 +1359,38 @@ mod tests {
         assert!(anchored.anchored_start, "all-anchored alternation must set anchored_start");
         let unanchored = compile_regexp(r"^foo|bar", 0).unwrap();
         assert!(!unanchored.anchored_start);
+    }
+
+    #[test]
+    fn regexp_bounded_quantifier_loops_and_optional_prefix_mask() {
+        // Large bounded quantifiers (> 1024) compile compactly without unrolling blowup.
+        let re_big = compile_regexp(r"a{1500,1800}", 0).expect("large bounded quantifier");
+        assert!(re_big.ops.len() < 32, "must use counter loop, not unrolling: {}", re_big.ops.len());
+        let big_s = "a".repeat(2000);
+        let m = re_big.exec_at(RegExpInput::Latin1(big_s.as_bytes()), 0).unwrap().unwrap();
+        assert_eq!((m.start, m.end), (0, 1800));
+
+        let re_lazy = compile_regexp(r"a{1500,1800}?", 0).unwrap();
+        let m = re_lazy.exec_at(RegExpInput::Latin1(big_s.as_bytes()), 0).unwrap().unwrap();
+        assert_eq!((m.start, m.end), (0, 1500));
+
+        // Capture clearing & backtracking across bounded counter loops.
+        let re_cap = compile_regexp(r"(?:(a)|(b)){2}", 0).unwrap();
+        let m = re_cap.exec_at(RegExpInput::Latin1(b"ab"), 0).unwrap().unwrap();
+        assert_eq!((m.start, m.end), (0, 2));
+        assert_eq!(m.captures[1], None);
+        assert_eq!(m.captures[2], Some((1, 2)));
+
+        let re_nested = compile_regexp(r"(?:a{1,3}){2,4}c", 0).unwrap();
+        let m = re_nested.exec_at(RegExpInput::Latin1(b"aaaaac"), 0).unwrap().unwrap();
+        assert_eq!((m.start, m.end), (0, 6));
+
+        // Marked-style `!?\[...]{0,999}` optional prefix must populate `first_ascii_mask`.
+        let re_opt = compile_regexp(r"!?\[([a-z]{0,999})\]", 0).unwrap();
+        assert!(re_opt.has_first_ascii_mask);
+        assert!(re_opt.ops.len() < 48);
+        let m = re_opt.exec_at(RegExpInput::Latin1(b"hello ![world] tail"), 0).unwrap().unwrap();
+        assert_eq!((m.start, m.end), (6, 14));
+        assert_eq!(m.captures[1], Some((8, 13)));
     }
 }

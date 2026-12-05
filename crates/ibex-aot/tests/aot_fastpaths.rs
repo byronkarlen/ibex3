@@ -1,0 +1,168 @@
+//! AOT fast-path integration tests: synthetic prototype PICs (`Array`/`String`/`Map`/`Set`),
+//! shared zero-safepoint native builtin fast paths (`ibex_try_call_native_fast`), and shared
+//! compact IC helpers (`compact_ics`) under UBSan, `IBEX_GC_STRESS=1`, and `--step-fuel`.
+
+use ibex_aot::{CompileAotOptions, compile_aot_binary};
+use ibex_compile::{CompileOptions, compile_source};
+use ibex_vm::{Vm, VmConfig};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+
+fn ensure_aot_rt_lib() -> PathBuf {
+    static RT_LIB: OnceLock<PathBuf> = OnceLock::new();
+    RT_LIB
+        .get_or_init(|| {
+            if let Ok(p) = std::env::var("IBEX_AOT_RT_LIB") {
+                let pb = PathBuf::from(p);
+                if pb.is_file() {
+                    return pb;
+                }
+            }
+            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let root = manifest_dir.parent().unwrap().parent().unwrap();
+            let status = Command::new("cargo")
+                .args(["build", "-p", "ibex-aot-rt"])
+                .current_dir(root)
+                .status()
+                .expect("failed to build ibex-aot-rt");
+            assert!(status.success(), "cargo build -p ibex-aot-rt failed");
+            let dbg = root.join("target/debug/libibex_aot_rt.a");
+            assert!(dbg.is_file(), "missing {}", dbg.display());
+            dbg
+        })
+        .clone()
+}
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ibex-aot-fp-{}-{tag}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn compile_js(src: &str) -> Vec<u8> {
+    compile_source(src, &CompileOptions::default()).expect("JS compilation failed")
+}
+
+fn run_interpreted(ibc: &[u8]) -> (String, u64) {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let buf = Arc::new(Mutex::new(String::new()));
+    let buf2 = buf.clone();
+    vm.print_sink = Some(Box::new(move |s| {
+        let mut g = buf2.lock().unwrap();
+        g.push_str(s);
+        g.push('\n');
+    }));
+    vm.run_module(ibc.to_vec()).expect("interpreter run failed");
+    let out = buf.lock().unwrap().trim().to_owned();
+    (out, vm.fuel_spent())
+}
+
+#[test]
+fn aot_synth_proto_native_fast_and_compact_ic_parity() {
+    let (dir, rt) = (TempDir::new("fastpaths"), ensure_aot_rt_lib());
+    let src = r##"
+const ARR = [1, 2, 3, 4];
+function nativeFastAndSynth() {
+  const out = [];
+  for (let i = 1; i <= 50; i++) out.push(i * 2);
+  let sum = 0;
+  for (let i = 0; i < ARR.length; i++) sum += ARR[i];
+  const s = "Hello_World_Ibex3";
+  const sl = s.slice(6, 11).toLowerCase();
+  const mp = new Map([["a", 10], ["b", 20]]);
+  const st = new Set(["x", "y"]);
+  const m = Math.min(Math.max(mp.get("a"), 5), 15) + Math.imul(3, 7);
+  const fr = Object.freeze([1, 2]);
+  let frThrew = 0;
+  try { fr.push(3); } catch (e) { frThrew = 1; }
+  return [
+    out.length, out[0], out[49], sum, sl,
+    s.charCodeAt(0), s.indexOf("Ibex"), s.startsWith("Hello"),
+    mp.has("b"), st.has("x"), st.has("z"), m, frThrew, fr.length
+  ].join("|");
+}
+
+function compactIcDispatch(items) {
+  let acc = 0;
+  for (let i = 0; i < items.length; i++) {
+    const o = items[i];
+    const k = o.kind;
+    if (k === 0) acc += o.a;
+    else if (k === 1) acc += o.b;
+    else if (k === 2) acc += o.a + 1;
+    else if (k === 3) acc += o.b + 2;
+    else if (k === 4) acc += o.a + 3;
+    else if (k === 5) acc += o.b + 4;
+    else if (k === 6) acc += o.a + 5;
+    else if (k === 7) acc += o.b + 6;
+    else if (k === 8) acc += o.a + 7;
+    else if (k === 9) acc += o.b + 8;
+    else if (k === 10) acc += o.a + 9;
+    else if (k === 11) acc += o.b + 10;
+    else if (k === 12) acc += o.a + 11;
+    else if (k === 13) acc += o.b + 12;
+    else if (k === 14) acc += o.a + 13;
+    else if (k === 15) acc += o.b + 14;
+    else if (k === 16) acc += o.a + 15;
+    else if (k === 17) acc += o.b + 16;
+    else if (k === 18) acc += o.a + 17;
+    else acc += o.a + o.b;
+    o.seen = (o.seen || 0) + 1;
+  }
+  return acc;
+}
+
+const items = [];
+for (let i = 0; i < 120; i++) {
+  if (i % 3 === 0) items.push({ kind: i % 20, a: i, b: i + 1 });
+  else if (i % 3 === 1) items.push({ p: 1, kind: i % 20, a: i, b: i + 2 });
+  else items.push({ p: 1, q: 2, kind: i % 20, a: i, b: i + 3 });
+}
+const c1 = compactIcDispatch(items);
+const c2 = compactIcDispatch(items);
+print(nativeFastAndSynth() + "#" + c1 + "#" + c2 + "#" + items[0].seen + "#" + items[119].seen);
+"##;
+    let ibc = compile_js(src);
+    let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c_src.contains("_pic_get_synth_cell"), "expected synth-proto PIC helper");
+    assert!(c_src.contains("_compact_get_by_id"), "expected compact IC helper for >32-branch fn");
+    assert!(c_src.contains("ibex_try_call_native_fast"), "expected shared native fast path call");
+
+    let (interp_out, _) = run_interpreted(&ibc);
+    let bin = dir.path().join("fastpaths_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for (args, gc_stress) in [(&[][..], false), (&[][..], true), (&["--step-fuel", "7"][..], false)] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}

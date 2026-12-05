@@ -226,7 +226,21 @@ pub fn is_object_sealed(vm: &Vm, ptr: HeapPtr32) -> bool {
         return true;
     }
     if hdr.kind() != Some(CellKind::Object) {
-        return false;
+        let props = crate::object_es2024::aux_props_of(vm, ptr);
+        if props.is_null() {
+            return false;
+        }
+        let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+        if !vm.shapes.is_non_extensible(ps) {
+            return false;
+        }
+        if vm.shapes.is_sealed(ps) {
+            return true;
+        }
+        if hdr.kind() == Some(CellKind::Array) && crate::array::array_len(vm, ptr) > 0 {
+            return false;
+        }
+        return is_object_sealed(vm, props);
     }
     let sh = hdr.extra;
     if !vm.shapes.is_non_extensible(sh) {

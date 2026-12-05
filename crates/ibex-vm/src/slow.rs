@@ -418,8 +418,7 @@ pub unsafe extern "C" fn ibex_slow_new_array_buf(state: *mut VmState, tmpl_id: u
     }
     let entries = {
         let m = vm.current_module().unwrap();
-        let view = ibex_bc::verify_module_header(&m.bytes).unwrap();
-        view.arr_template(tmpl_id as u16).unwrap()
+        m.view().arr_template(tmpl_id as u16).unwrap()
     };
     let all_nums = entries.iter().all(|e| matches!(e, LiteralConst::F64(_)));
     let kind = if all_nums {
@@ -768,6 +767,16 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                     false
                 };
                 if !has_own_prop && let Some(idx) = value_to_array_index(vm, key) {
+                    if idx >= hdr.extra as usize && !crate::object_es2024::is_array_length_writable(vm, ptr) {
+                        let err = vm.make_type_error("Cannot assign to read only property 'length'");
+                        set_throw(vm, err);
+                        return 1;
+                    }
+                    if !crate::descriptor::is_object_extensible(vm, ptr) && !array_has(vm, ptr, idx) {
+                        let err = vm.make_type_error("Cannot add property, object is not extensible");
+                        set_throw(vm, err);
+                        return 1;
+                    }
                     if array_set(vm, ptr, idx, val).is_err() {
                         vm.state.status = DISPATCH_OOM;
                         return 1;
@@ -844,8 +853,8 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
         if hdr.kind() == Some(CellKind::Array)
             && let Some(idx) = value_to_array_index(vm, key)
         {
-            if hdr.is_frozen_cell() {
-                return 0;
+            if hdr.is_frozen_cell() || crate::descriptor::is_object_sealed(vm, ptr) {
+                return (!crate::array::array_has(vm, ptr, idx)) as u32;
             }
             let props =
                 unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };

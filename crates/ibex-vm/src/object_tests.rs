@@ -678,3 +678,56 @@ fn dict_object_exceeds_u16_slot_limit() {
     }
     vm.pop_roots(ro);
 }
+
+#[test]
+fn frozen_sealed_non_extensible_array_mutations_do_not_corrupt() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    // 1. Frozen array: push/pop/elem_set/elem_delete must fail without mutating length or elements.
+    let fr = alloc_array(&mut vm, 4, ElementsKind::PackedDouble).unwrap();
+    let r_fr = vm.push_root(Value::from_object(fr));
+    for x in [1.0, 2.0, 3.0] {
+        let p = vm.root_at(r_fr).as_ptr().unwrap();
+        array_push(&mut vm, p, Value::from_f64(x)).unwrap();
+    }
+    let fr_v = vm.root_at(r_fr);
+    call_builtin(&mut vm, BuiltinId::ObjectFreeze, Value::UNDEFINED, &[fr_v], 0).unwrap();
+    let fr_v = vm.root_at(r_fr);
+    assert!(call_builtin(&mut vm, BuiltinId::ArrayPush, fr_v, &[Value::from_f64(4.0)], 0).is_err());
+    let fr_v = vm.root_at(r_fr);
+    assert!(call_builtin(&mut vm, BuiltinId::ArrayPop, fr_v, &[], 0).is_err());
+    let fr_v = vm.root_at(r_fr);
+    assert!(crate::array_generic::elem_set(&mut vm, fr_v, 0, Value::from_f64(9.0)).is_err());
+    let fr_v = vm.root_at(r_fr);
+    assert!(crate::array_generic::elem_delete(&mut vm, fr_v, 0).is_err());
+    let fr_p = vm.root_at(r_fr).as_ptr().unwrap();
+    assert_eq!(array_len(&vm, fr_p), 3);
+    assert_eq!(array_get(&vm, fr_p, 0).as_f64(), Some(1.0));
+    assert_eq!(array_get(&vm, fr_p, 2).as_f64(), Some(3.0));
+
+    // 2. Sealed array: existing index write succeeds, push/pop/delete fail without mutating.
+    let sl = alloc_array(&mut vm, 4, ElementsKind::PackedDouble).unwrap();
+    let r_sl = vm.push_root(Value::from_object(sl));
+    for x in [10.0, 20.0, 30.0] {
+        let p = vm.root_at(r_sl).as_ptr().unwrap();
+        array_push(&mut vm, p, Value::from_f64(x)).unwrap();
+    }
+    let sl_v = vm.root_at(r_sl);
+    call_builtin(&mut vm, BuiltinId::ObjectSeal, Value::UNDEFINED, &[sl_v], 0).unwrap();
+    let sl_p = vm.root_at(r_sl).as_ptr().unwrap();
+    assert!(is_object_sealed(&vm, sl_p));
+    let sl_v = vm.root_at(r_sl);
+    crate::array_generic::elem_set(&mut vm, sl_v, 1, Value::from_f64(25.0)).unwrap();
+    let sl_v = vm.root_at(r_sl);
+    assert!(call_builtin(&mut vm, BuiltinId::ArrayPush, sl_v, &[Value::from_f64(40.0)], 0).is_err());
+    let sl_v = vm.root_at(r_sl);
+    assert!(call_builtin(&mut vm, BuiltinId::ArrayPop, sl_v, &[], 0).is_err());
+    let a0 = vm.roots.atoms.intern("0");
+    let sl_v = vm.root_at(r_sl);
+    assert!(!delete_prop_by_atom(&mut vm, sl_v, a0));
+    let sl_p = vm.root_at(r_sl).as_ptr().unwrap();
+    assert_eq!(array_len(&vm, sl_p), 3);
+    assert_eq!(array_get(&vm, sl_p, 0).as_f64(), Some(10.0));
+    assert_eq!(array_get(&vm, sl_p, 1).as_f64(), Some(25.0));
+    assert_eq!(array_get(&vm, sl_p, 2).as_f64(), Some(30.0));
+    vm.pop_roots(r_fr);
+}
