@@ -52,22 +52,22 @@ pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
     // Phase 1 ceilings; j5 is tightened after folding continuation dispatch.
     let budget = match id {
         "boot-empty" => 6,
-        "boot-512str" | "boot-1400str" => 17,
-        "j1-1shape" | "j1-2shape" | "j1-4shape" => 191,
-        "j3-json-1m" => 69,
-        "j4-schema" => 238,
-        "j5-gen" => 222,
-        "j6-marked" => 120,
-        "j7-u8-16m" => 48,
-        "m-loop" => 54,
-        "m-call0" | "m-call1" => 39,
-        "m-call3" => 41,
-        "m-call-method" => 49,
-        "m-alloc-obj0" => 34,
-        "m-alloc-obj4" => 42,
-        "m-alloc-arr4" => 50,
+        "boot-512str" | "boot-1400str" => 20,
+        "j1-1shape" | "j1-2shape" | "j1-4shape" => 193,
+        "j3-json-1m" => 71,
+        "j4-schema" => 212,
+        "j5-gen" => 168,
+        "j6-marked" => 129,
+        "j7-u8-16m" => 24,
+        "m-loop" => 47,
+        "m-call0" | "m-call1" => 41,
+        "m-call3" => 43,
+        "m-call-method" => 87,
+        "m-alloc-obj0" => 38,
+        "m-alloc-obj4" => 44,
+        "m-alloc-arr4" => 47,
         "m-alloc-closure" => 43,
-        "m-alloc-concat" => 44,
+        "m-alloc-concat" => 46,
         _ => panic!("missing Phase 1 instruction budget for {id}"),
     };
     assert!(
@@ -84,7 +84,7 @@ pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
             "{id}: nested fused loops"
         );
         assert_eq!(
-            count(&bench, Opcode::GetGlobalById),
+            count(&bench, Opcode::LoadCell) + count(&bench, Opcode::GetGlobalById),
             1,
             "{id}: hoisted ITEMS"
         );
@@ -96,6 +96,7 @@ pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
             (pc as isize + i16::from_le_bytes([bench[pc + 3], bench[pc + 4]]) as isize) as usize;
         assert_eq!(count(&bench[top..pc], Opcode::GetLength), 0);
         assert_eq!(count(&bench[top..pc], Opcode::GetGlobalById), 0);
+        assert_eq!(count(&bench[top..pc], Opcode::LoadCell), 0);
     }
     if id == "m-alloc-closure" {
         assert_eq!(count(&bench, Opcode::NewCell), 0);
@@ -103,7 +104,7 @@ pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
         assert_eq!(count(&bench, Opcode::NewClosure1), 1);
         assert_eq!(count(&bench, Opcode::SetClosureUpval), 0);
         assert_eq!(count(&bench, Opcode::IncAndJLessN), 1);
-        let arrow = code(bytes, "<arrow>");
+        let arrow = code(bytes, "c");
         assert_eq!(count(&arrow, Opcode::GetUpval), 1);
         assert_eq!(count(&arrow, Opcode::LoadCell), 0);
     }

@@ -410,12 +410,15 @@ pub fn call_builtin(
         BuiltinId::MathCeil => Ok(Value::from_f64(crate::coerce::to_number(vm, arg0)?.ceil())),
         BuiltinId::MathRound => {
             let x = crate::coerce::to_number(vm, arg0)?;
-            let r = if x.is_nan() || x.is_infinite() || x == 0.0 {
+            let r = if x.is_nan() || x.is_infinite() || x == 0.0 || x.abs() >= 4_503_599_627_370_496.0 {
                 x
+            } else if x > 0.0 && x < 0.5 {
+                0.0
             } else if (-0.5..0.0).contains(&x) {
                 -0.0
             } else {
-                (x + 0.5).floor()
+                let f = x.floor();
+                if x - f >= 0.5 { f + 1.0 } else { f }
             };
             Ok(Value::from_f64(r))
         }

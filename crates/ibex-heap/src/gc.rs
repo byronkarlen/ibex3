@@ -67,6 +67,7 @@ pub struct Heap {
     externals: Vec<ExternalPayload>,
     external_free: Vec<u32>,
     external_gc_threshold: usize,
+    external_gc_bytes: usize,
     external_bytes: usize,
     /// Auxiliary realm memory charged to the unified cap (register stack, shape/IC tables, etc.).
     aux_bytes: usize,
@@ -125,6 +126,7 @@ impl Heap {
             externals: Vec::new(),
             external_free: Vec::new(),
             external_gc_threshold: 4096,
+            external_gc_bytes: (max_heap_bytes / 2).min(4 * 1024 * 1024),
             external_bytes: 0,
             aux_bytes: 0,
             host_arena: None,
@@ -388,7 +390,7 @@ impl Heap {
         if self.poisoned {
             return Err(OutOfMemory);
         }
-        let high_water = (self.max_heap_bytes / 2).min(24 * 1024 * 1024);
+        let high_water = self.external_gc_bytes.min(self.max_heap_bytes / 2);
         if self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes
             || (self.external_bytes > 0
                 && self.external_bytes.saturating_add(data.len()) > high_water)
@@ -964,6 +966,10 @@ impl Heap {
         }
         self.external_bytes = new_ext_bytes;
         self.external_gc_threshold = (live_count * 2).max(4096);
+        self.external_gc_bytes = new_ext_bytes
+            .saturating_mul(2)
+            .max(4 * 1024 * 1024)
+            .min(self.max_heap_bytes / 2);
 
         // Poison retired from-space & nursery in debug/stress mode; release OS pages in release!
         // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — poison retired semi-space

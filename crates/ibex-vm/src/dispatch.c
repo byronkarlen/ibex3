@@ -201,6 +201,43 @@ int ibex_try_call_native_fast(
         }
         *out_res = ETAG_BOOL | (uint64_t)ok;
         return 1;
+    } else if (bid == 83u) {
+        /* Number.isInteger(x) inline C fast path */
+        uint32_t ok = 0u;
+        if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+            double d = u64_to_f64(slow_args[0]);
+            ok = (uint32_t)(isfinite(d) != 0 && trunc(d) == d);
+        }
+        *out_res = ETAG_BOOL | (uint64_t)ok;
+        return 1;
+    } else if (bid == 81u) {
+        /* Number.isNaN(x) inline C fast path */
+        uint32_t ok = 0u;
+        if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+            double d = u64_to_f64(slow_args[0]);
+            ok = (uint32_t)(d != d);
+        }
+        *out_res = ETAG_BOOL | (uint64_t)ok;
+        return 1;
+    } else if (bid == 90u && slow_argc == 1u && slow_args[0] < FIRST_TAG_BITS) {
+        /* Math.abs(x) inline C fast path */
+        *out_res = f64_to_u64(fabs(u64_to_f64(slow_args[0])));
+        return 1;
+    } else if (bid == 31u) {
+        /* Array.isArray(x) inline C fast path (falls back to Rust only for Proxy) */
+        if (slow_argc == 0u || (slow_args[0] & PTAG_MASK) != PTAG_OBJECT) {
+            *out_res = ETAG_FALSE;
+            return 1;
+        }
+        uint8_t k = cage[(uint32_t)slow_args[0]];
+        if (k == CELL_ARRAY) {
+            *out_res = ETAG_TRUE;
+            return 1;
+        }
+        if (k != CELL_PROXY) {
+            *out_res = ETAG_FALSE;
+            return 1;
+        }
     } else if (bid == 38u && slow_argc == 1u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
         /* Array.prototype.includes(x) 1-arg inline C fast path for packed arrays */
         const uint8_t *arr = cage + (uint32_t)slow_this;

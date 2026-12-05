@@ -377,6 +377,72 @@ fn write_number_fast(out: &mut Vec<u8>, n: f64) {
     }
 }
 
+fn write_escaped_utf16(out: &mut Vec<u8>, raw: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    let chunks = raw.as_chunks::<2>().0;
+    let mut i = 0;
+    while i < chunks.len() {
+        let u = u16::from_le_bytes(chunks[i]);
+        match u {
+            0x22 => out.extend_from_slice(b"\\\""),
+            0x5c => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x09 => out.extend_from_slice(b"\\t"),
+            0x0a => out.extend_from_slice(b"\\n"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            0x0d => out.extend_from_slice(b"\\r"),
+            0x00..=0x1f => {
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(u >> 4) as usize & 0xf],
+                    HEX[u as usize & 0xf],
+                ]);
+            }
+            0x20..=0x7f => out.push(u as u8),
+            0xD800..=0xDBFF => {
+                if i + 1 < chunks.len() {
+                    let lo = u16::from_le_bytes(chunks[i + 1]);
+                    if (0xDC00..=0xDFFF).contains(&lo) {
+                        let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(char::from_u32(cp).unwrap().encode_utf8(&mut buf).as_bytes());
+                        i += 2;
+                        continue;
+                    }
+                }
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    HEX[(u >> 12) as usize & 0xf],
+                    HEX[(u >> 8) as usize & 0xf],
+                    HEX[(u >> 4) as usize & 0xf],
+                    HEX[u as usize & 0xf],
+                ]);
+            }
+            0xDC00..=0xDFFF => {
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    HEX[(u >> 12) as usize & 0xf],
+                    HEX[(u >> 8) as usize & 0xf],
+                    HEX[(u >> 4) as usize & 0xf],
+                    HEX[u as usize & 0xf],
+                ]);
+            }
+            _ => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(char::from_u32(u as u32).unwrap().encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        i += 1;
+    }
+    out.push(b'"');
+}
+
 #[inline(always)]
 fn write_string_fast(vm: &Vm, ptr: HeapPtr32, out: &mut Vec<u8>, all_ascii: &mut bool) {
     let (raw, is_tb, _, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
@@ -384,8 +450,7 @@ fn write_string_fast(vm: &Vm, ptr: HeapPtr32, out: &mut Vec<u8>, all_ascii: &mut
         write_escaped_ascii(out, raw);
     } else {
         *all_ascii = false;
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), ptr) };
-        write_escaped_ascii(out, s.as_bytes());
+        write_escaped_utf16(out, raw);
     }
 }
 
@@ -499,7 +564,7 @@ fn stringify_val_fast(
             let arr = unsafe { &*(raw0 as *const ArrayCell) };
             arr.proto == vm.roots.intrinsics.array_proto
                 && !ctx.arr_proto_has_to_json
-                && arr.shape_id == vm.shapes.root_shape_id()
+                && arr.props.is_null()
         }
         Some(CellKind::Closure | CellKind::NativeFn) => {
             // Functions still might have a custom toJSON, so do not skip.
@@ -998,8 +1063,7 @@ fn stringify_prop_general(
         if !is_tb {
             write_escaped_ascii(out, raw);
         } else {
-            let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), ptr) };
-            write_escaped_ascii(out, s.as_bytes());
+            write_escaped_utf16(out, raw);
         }
         return Ok(true);
     }

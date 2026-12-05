@@ -437,8 +437,81 @@ fn parse_objdump_text_symbols(stdout: &str, symbol_prefix: &str) -> MeasuredObje
     }
 }
 
+fn parse_macho_text_section_bytes(size_stdout: &str) -> Option<u64> {
+    for line in size_stdout.lines() {
+        if line.contains("__text")
+            && let Some((_, rhs)) = line.split_once(':')
+            && let Some(tok) = rhs.split_whitespace().next()
+            && let Ok(n) = tok.parse::<u64>()
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn parse_nm_macho_deltas(
+    nm_stdout: &str,
+    text_section_bytes: u64,
+    symbol_prefix: &str,
+) -> MeasuredObjectText {
+    let fn_prefix = format!("{symbol_prefix}_fn_");
+    let mut syms: Vec<(u64, &str)> = Vec::new();
+    for line in nm_stdout.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let kind = parts[1];
+        if kind != "t" && kind != "T" {
+            continue;
+        }
+        let raw_name = parts[2];
+        if raw_name.starts_with("ltmp") || raw_name.starts_with("L") {
+            continue;
+        }
+        let Ok(addr) = parts[0].parse::<u64>() else {
+            continue;
+        };
+        if addr < text_section_bytes {
+            syms.push((addr, raw_name));
+        }
+    }
+    syms.sort_by_key(|(addr, _)| *addr);
+    let mut fn_sizes = BTreeMap::new();
+    let mut other_text_bytes = 0u64;
+    let mut total_text_bytes = 0u64;
+    for i in 0..syms.len() {
+        let (addr, raw_name) = syms[i];
+        let next_addr = syms
+            .get(i + 1)
+            .map(|(a, _)| *a)
+            .unwrap_or(text_section_bytes);
+        let size = next_addr.saturating_sub(addr);
+        if size == 0 {
+            continue;
+        }
+        let name = raw_name.strip_prefix('_').unwrap_or(raw_name);
+        total_text_bytes = total_text_bytes.saturating_add(size);
+        if let Some(rest) = raw_name
+            .strip_prefix(&fn_prefix)
+            .or_else(|| name.strip_prefix(&fn_prefix))
+            && let Ok(id) = rest.parse::<u32>()
+        {
+            *fn_sizes.entry(id).or_insert(0) += size;
+        } else {
+            other_text_bytes = other_text_bytes.saturating_add(size);
+        }
+    }
+    MeasuredObjectText {
+        fn_sizes,
+        other_text_bytes,
+        total_text_bytes,
+    }
+}
+
 /// Parse `.text` symbol sizes from an already-compiled ELF/Mach-O object file.
-/// Falls back cleanly across `nm`, `llvm-nm`, `xcrun llvm-nm` (macOS), and `objdump -t`.
+/// Falls back cleanly across `nm`, `llvm-nm`, `xcrun llvm-nm`, Mach-O `nm -n` + `size -m`, and `objdump -t`.
 pub(crate) fn measure_object_symbols(
     obj_path: &Path,
     symbol_prefix: &str,
@@ -450,8 +523,26 @@ pub(crate) fn measure_object_symbols(
         ("xcrun", &["llvm-nm", "-S", "--radix=d"][..]),
     ] {
         match try_nm_sizes(cmd, args, obj_path) {
-            Ok(stdout) => return Ok(parse_nm_text_symbols(&stdout, symbol_prefix)),
+            Ok(stdout) => {
+                let measured = parse_nm_text_symbols(&stdout, symbol_prefix);
+                if measured.total_text_bytes > 0 {
+                    return Ok(measured);
+                }
+                errors.push(format!("{cmd} reported 0 text bytes (likely Mach-O)"));
+            }
             Err(e) => errors.push(e),
+        }
+    }
+    // Mach-O object files have no per-symbol size field; derive sizes from sorted symbol
+    // addresses bounded by the `(__TEXT, __text)` section size from `size -m`.
+    if let (Ok(nm_out), Ok(size_out)) = (
+        try_nm_sizes("nm", &["-n", "--radix=d"], obj_path),
+        try_nm_sizes("size", &["-m"], obj_path),
+    ) && let Some(text_bytes) = parse_macho_text_section_bytes(&size_out)
+    {
+        let measured = parse_nm_macho_deltas(&nm_out, text_bytes, symbol_prefix);
+        if measured.total_text_bytes > 0 {
+            return Ok(measured);
         }
     }
     for (cmd, args) in [
@@ -459,12 +550,18 @@ pub(crate) fn measure_object_symbols(
         ("llvm-objdump", &["-t"][..]),
     ] {
         match try_nm_sizes(cmd, args, obj_path) {
-            Ok(stdout) => return Ok(parse_objdump_text_symbols(&stdout, symbol_prefix)),
+            Ok(stdout) => {
+                let measured = parse_objdump_text_symbols(&stdout, symbol_prefix);
+                if measured.total_text_bytes > 0 {
+                    return Ok(measured);
+                }
+                errors.push(format!("{cmd} reported 0 text bytes"));
+            }
             Err(e) => errors.push(e),
         }
     }
     Err(format!(
-        "failed to measure .text symbols on {} (tried nm, llvm-nm, xcrun llvm-nm, objdump): {}",
+        "failed to measure .text symbols on {} (tried nm, llvm-nm, xcrun llvm-nm, size -m, objdump): {}",
         obj_path.display(),
         errors.join("; ")
     ))

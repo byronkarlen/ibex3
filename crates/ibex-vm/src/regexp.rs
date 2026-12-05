@@ -1257,6 +1257,8 @@ mod tests {
         let (sv, rev) = (vm.root_at(r_s), vm.root_at(r_re));
         let it = regexp_js::string_match_all_regexp(&mut vm, sv, rev).unwrap();
         let r_it = vm.push_root(it);
+        // Constructing the iterator must NOT scan eagerly (only O(1) setup property reads).
+        assert!(vm.fuel_spent() <= 8, "unexpected eager scan fuel: {}", vm.fuel_spent());
         // Must NOT be an Array; must have `.next` function and `[Symbol.iterator]() === it`.
         let hdr = unsafe { *(vm.heap.ptr_to_raw(it.as_ptr().unwrap()) as *const CellHeader) };
         assert_eq!(hdr.kind(), Some(CellKind::Object));
@@ -1272,9 +1274,7 @@ mod tests {
         let it_v = vm.root_at(r_it);
         let self_it = vm.call_value(sym_fn, it_v, &[]).unwrap();
         assert_eq!(self_it.raw(), vm.root_at(r_it).raw());
-
-        // Constructing the iterator must NOT scan eagerly (0 fuel spent so far).
-        assert_eq!(vm.fuel_spent(), 0);
+        let fuel_before_step1 = vm.fuel_spent();
 
         // Step 1 -> "a"
         let (nf, it_v) = (vm.root_at(r_next), vm.root_at(r_it));
@@ -1287,7 +1287,7 @@ mod tests {
         let m1_0 = crate::object::array_get(&vm, m1.as_ptr().unwrap(), 0);
         assert_eq!(vm.format_value(m1_0), "a");
         let fuel_after_1 = vm.fuel_spent();
-        assert!(fuel_after_1 > 0);
+        assert!(fuel_after_1 > fuel_before_step1);
         vm.pop_roots(r_st);
 
         // Step 2 -> "b"

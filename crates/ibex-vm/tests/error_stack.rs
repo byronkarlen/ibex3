@@ -623,13 +623,13 @@ try {
     )
     .unwrap();
 
-    let ibc = compile_file(&main_path, &CompileOptions::default())
+    let main_file = main_path.canonicalize().unwrap();
+    let ibc = compile_file(&main_file, &CompileOptions::default())
         .expect("multi-file TS compilation failed");
     let stack = run_capture(&ibc);
 
     let format_file = format_path.canonicalize().unwrap();
     let store_file = store_path.canonicalize().unwrap();
-    let main_file = main_path.canonicalize().unwrap();
 
     let expected = [
         "Error: fatal:disk-full".to_string(),

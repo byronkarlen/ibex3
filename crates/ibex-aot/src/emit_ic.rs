@@ -245,6 +245,60 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str) {
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    return 0;");
     let _ = writeln!(out, "}}\n");
+
+    let _ = writeln!(
+        out,
+        "static __attribute__((noinline, unused)) int32_t {prefix}_compact_call(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, uint64_t tv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret) {{"
+    );
+    let _ = writeln!(out, "    uint8_t *cage = vm->cage_base;");
+    let _ = writeln!(out, "    if (__builtin_expect((cv & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
+    let _ = writeln!(out, "        uint8_t *cl = cage + (uint32_t)cv; uint64_t cw0; memcpy(&cw0, cl, 8);");
+    let _ = writeln!(out, "        uint32_t kind = (uint32_t)cw0 & 0xffu;");
+    let _ = writeln!(out, "        if (__builtin_expect(kind == CELL_CLOSURE, 1)) {{");
+    let _ = writeln!(out, "            uint32_t cl_mod; memcpy(&cl_mod, cl + 20, 4);");
+    let _ = writeln!(out, "            if (__builtin_expect(cl_mod == vm->cur_module_id, 1)) {{");
+    let _ = writeln!(out, "                uint32_t cfid = (uint32_t)(cw0 >> 32);");
+    let _ = writeln!(out, "                FuncExecMeta *cfm = &vm->funcs[cfid];");
+    let _ = writeln!(out, "                if (__builtin_expect((cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {{");
+    let _ = writeln!(out, "                    if (__builtin_expect(cfm->code == NULL, 0)) {{");
+    let _ = writeln!(out, "                        vm->fp = fp; vm->cur_ip = fm->code + pc;");
+    let _ = writeln!(out, "                        if (!ibex_slow_verify_fn(vm, cfid)) return vm->status;");
+    let _ = writeln!(out, "                        cfm = &vm->funcs[cfid];");
+    let _ = writeln!(out, "                    }}");
+    let _ = writeln!(out, "                    CallFrame *nxt = fp + 1; uint64_t *nr = fp->regs + fp->num_regs; uint16_t nregs = cfm->num_regs;");
+    let _ = writeln!(out, "                    uint16_t fregs = argc > (uint32_t)nregs ? (uint16_t)argc : nregs;");
+    let _ = writeln!(out, "                    if (__builtin_expect(nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - nr) < (size_t)fregs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {{");
+    let _ = writeln!(out, "                        (void)ibex_slow_stack_overflow(vm); return DISPATCH_THROW;");
+    let _ = writeln!(out, "                    }}");
+    let _ = writeln!(out, "                    for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];");
+    let _ = writeln!(out, "                    for (uint32_t i = argc; i < nregs; i++) nr[i] = ETAG_UNDEFINED;");
+    let _ = writeln!(out, "                    nxt->saved_ip = fm->code + post_pc; nxt->saved_regs = fp->regs; nxt->saved_ics = fm->ics;");
+    let _ = writeln!(out, "                    nxt->regs = nr; nxt->closure = cv; nxt->this_val = tv;");
+    let _ = writeln!(out, "                    uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);");
+    let _ = writeln!(out, "                    memcpy(&nxt->fn_id, &fmeta, 8); nxt->argc = argc; nxt->pad = 0u;");
+    let _ = writeln!(out, "                    uint32_t budget = vm->fuel_budget_left;");
+    let _ = writeln!(out, "                    if (__builtin_expect(--budget == 0u, 0)) {{");
+    let _ = writeln!(out, "                        vm->fp = nxt; vm->cur_ip = cfm->code;");
+    let _ = writeln!(out, "                        budget = ibex_slow_budget(vm);");
+    let _ = writeln!(out, "                        if (__builtin_expect(budget == 0u, 0)) {{");
+    let _ = writeln!(out, "                            vm->paused_regs = nr; vm->paused_ics = cfm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET;");
+    let _ = writeln!(out, "                        }}");
+    let _ = writeln!(out, "                    }}");
+    let _ = writeln!(out, "                    vm->fp = nxt; vm->fuel_budget_left = budget;");
+    let _ = writeln!(out, "                    int32_t cst;");
+    let _ = writeln!(out, "                    if (__builtin_expect(cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; cst = cfm->aot_fn(vm, nxt, out_ret); vm->aot_depth--; }}");
+    let _ = writeln!(out, "                    else {{ cst = ibex_aot_dispatch_interpreted(vm, nxt, cfid, out_ret); }}");
+    let _ = writeln!(out, "                    if (__builtin_expect(cst != DISPATCH_BUDGET, 1)) vm->fp = fp;");
+    let _ = writeln!(out, "                    return cst;");
+    let _ = writeln!(out, "                }}");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }} else if (kind == CELL_NATIVE_FN && argc <= 2u) {{");
+    let _ = writeln!(out, "            if (ibex_try_call_native_fast(vm, cage, (uint32_t)(cw0 >> 32), tv, args, argc, out_ret)) return DISPATCH_OK;");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    *out_ret = ibex_slow_call_native(vm, cv, tv, args, argc);");
+    let _ = writeln!(out, "    return vm->status;");
+    let _ = writeln!(out, "}}\n");
 }
 
 /// Analyze `fa` for intra-basic-block Same-Object `GetById` Shape CSE opportunities.
