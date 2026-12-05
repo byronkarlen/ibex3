@@ -351,7 +351,9 @@ impl Heap {
         }
         let size = align8(size) as u32;
         let next = self.nursery_ptr.checked_add(size)?;
-        if next <= self.nursery_end {
+        if next <= self.nursery_end
+            && self.charged_bytes().saturating_add(size as usize) <= self.max_heap_bytes
+        {
             let off = self.nursery_ptr;
             self.nursery_ptr = next;
             self.clear_fresh_header(off);
