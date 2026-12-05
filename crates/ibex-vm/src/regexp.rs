@@ -225,10 +225,10 @@ impl CharClass {
 
     #[inline]
     pub(crate) fn matches_non_ascii(&self, u: u16, icase: bool) -> bool {
-        let cu = if icase { fold_unit(u) } else { u };
+        let cu = if icase { fold_unit(u, false) } else { u };
         self.ranges.iter().any(|&(lo, hi)| {
             if icase {
-                (u >= lo && u <= hi) || (cu >= fold_unit(lo) && cu <= fold_unit(hi))
+                (u >= lo && u <= hi) || (cu >= fold_unit(lo, false) && cu <= fold_unit(hi, false))
             } else {
                 u >= lo && u <= hi
             }
@@ -417,22 +417,37 @@ fn ascii_flip_case(b: u8) -> u8 {
 }
 
 #[inline(always)]
-fn fold_unit(u: u16) -> u16 {
+fn fold_unit(u: u16, unicode: bool) -> u16 {
     if (b'A' as u16..=b'Z' as u16).contains(&u) {
         u + 32
     } else if u >= 128 {
-        char::from_u32(u as u32)
-            .and_then(|c| c.to_lowercase().next())
-            .map(|c| c as u16)
-            .unwrap_or(u)
+        if unicode && u == 0x017F {
+            return b's' as u16;
+        }
+        let Some(c) = char::from_u32(u as u32) else {
+            return u;
+        };
+        let mut it = c.to_lowercase();
+        let (Some(c1), None) = (it.next(), it.next()) else {
+            return u;
+        };
+        let folded = c1 as u32;
+        if folded > 0xFFFF {
+            return u;
+        }
+        // ES2024 §22.2.2.8.2: non-Unicode Canonicalize never folds non-ASCII (>= 128) to ASCII (< 128).
+        if !unicode && folded < 128 {
+            return u;
+        }
+        folded as u16
     } else {
         u
     }
 }
 
 #[inline(always)]
-pub(crate) fn units_eq(a: u16, b: u16, icase: bool) -> bool {
-    a == b || (icase && fold_unit(a) == fold_unit(b))
+pub(crate) fn units_eq(a: u16, b: u16, icase: bool, unicode: bool) -> bool {
+    a == b || (icase && fold_unit(a, unicode) == fold_unit(b, unicode))
 }
 
 #[inline(always)]
@@ -659,13 +674,17 @@ impl Compiler {
                             return;
                         }
                         for _ in 0..extra {
+                            let slot = self.num_progress_slots as u16;
+                            self.num_progress_slots += 1;
                             let split_idx = ops.len();
                             ops.push(Op::Split(0, 0));
                             let body_start = ops.len();
+                            ops.push(Op::MarkProgress(slot));
                             if let Some((lo, hi)) = cap_range {
                                 ops.push(Op::ClearCaptures(lo, hi));
                             }
                             self.emit(ops, inner, reverse);
+                            ops.push(Op::CheckProgress(slot));
                             let after = ops.len();
                             ops[split_idx] = if *greedy {
                                 Op::Split(body_start, after)

@@ -651,7 +651,14 @@ impl<'a> Lower<'_, '_, 'a> {
             tag => (self.expr(tag)?, None),
         };
         let n = t.quasi.quasis.len();
+        let site_reg = self.alloc()?;
+        self.string(site_reg, &format!("t{}", t.quasi.span.start));
         let cooked = self.alloc()?;
+        self.call_builtin(cooked, 565, &[site_reg])?;
+        let cached = self.ir.label();
+        let undef = self.alloc()?;
+        self.emit(Opcode::LoadUndef, &[undef]);
+        self.ir.branch(Opcode::JStrictNeq, &[cooked, undef], cached);
         let raw = self.alloc()?;
         self.emit_u16(Opcode::NewArray, cooked, n as u16);
         self.emit_u16(Opcode::NewArray, raw, n as u16);
@@ -681,6 +688,8 @@ impl<'a> Lower<'_, '_, 'a> {
         self.string(k_raw, "raw");
         self.call_builtin(ign, crate::class::BUILTIN_OBJECT_DEFINE_PROP, &[cooked, k_raw, desc])?;
         self.call_builtin(ign, 16, &[cooked])?; // ObjectFreeze = 16
+        self.call_builtin(cooked, 565, &[site_reg, cooked])?;
+        self.ir.bind(cached);
         let mut arg_regs = Vec::with_capacity(1 + t.quasi.expressions.len());
         arg_regs.push(cooked);
         for expr in &t.quasi.expressions {
@@ -750,6 +759,8 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             Place::SuperProperty(Key::Register(key_reg)) => {
+                let tmp_this = self.alloc()?;
+                self.load_this(tmp_this)?;
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             _ => {}
@@ -798,6 +809,8 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             Place::SuperProperty(Key::Register(key_reg)) => {
+                let tmp_this = self.alloc()?;
+                self.load_this(tmp_this)?;
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             _ => {}

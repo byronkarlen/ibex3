@@ -572,7 +572,11 @@ impl<'a> Lower<'_, '_, 'a> {
             self.number(tag, 2.0)?;
             self.ir.branch(Opcode::JStrictNeq, &[mode, tag], not_ret);
             let res = self.alloc()?;
-            self.emit_iter_result(res, input, true)?;
+            if info.kind == ResumableKind::AsyncGenerator {
+                self.emit_iter_result_const(res, input, LiteralConst::F64(3.0))?;
+            } else {
+                self.emit_iter_result(res, input, true)?;
+            }
             self.emit(Opcode::Ret, &[res]);
 
             self.ir.bind(not_ret);
@@ -607,7 +611,15 @@ impl<'a> Lower<'_, '_, 'a> {
             self.number(tag, 2.0)?;
             self.ir.branch(Opcode::JStrictNeq, &[mode, tag], start_run);
             // return() before first next() finishes generator without entering finally
-            self.emit_resumable_return(input)?;
+            if info.kind == ResumableKind::AsyncGenerator {
+                self.number(tag, -1.0)?;
+                self.store_synth(SynthId::ResumableState(outer_id), tag)?;
+                let res = self.alloc()?;
+                self.emit_iter_result_const(res, input, LiteralConst::F64(3.0))?;
+                self.emit(Opcode::Ret, &[res]);
+            } else {
+                self.emit_resumable_return(input)?;
+            }
 
             self.ir.bind(start_run);
             if info.kind == ResumableKind::Generator {
@@ -742,7 +754,13 @@ impl<'a> Lower<'_, '_, 'a> {
             self.number(tag, 2.0)?;
             self.ir.branch(Opcode::JStrictNeq, &[mode, tag], normal);
             self.emit(Opcode::LoadZero, &[mode]);
-            self.abrupt(Abrupt::Return, Some(input))?;
+            if kind == ResumableKind::AsyncGenerator && !is_await {
+                let awaited = self.alloc()?;
+                self.emit_suspend_reg_mode(input, awaited, span_start, true)?;
+                self.abrupt(Abrupt::Return, Some(awaited))?;
+            } else {
+                self.abrupt(Abrupt::Return, Some(input))?;
+            }
         }
 
         self.ir.bind(normal);

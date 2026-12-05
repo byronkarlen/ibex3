@@ -844,7 +844,10 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
             })?;
             let inst_v = Value::from_object(inst);
             let r_inst = vm.push_root(inst_v);
+            let expected_fp = unsafe { vm.state.fp.add(1) as usize };
+            vm.construct_targets.push((expected_fp, r_nt));
             let res = vm.construct_closure(vm.root_at(saved), inst_v, &call_args);
+            vm.construct_targets.pop();
             let inst_live = vm.root_at(r_inst);
             match res {
                 Ok(v) if v.is_object() => Ok(v),

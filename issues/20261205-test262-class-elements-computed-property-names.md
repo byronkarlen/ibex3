@@ -9,7 +9,7 @@
 
 Remaining ES2024 edge cases in class element evaluation order, computed property key ToPropertyKey timing on accessors/methods, derived constructor new.target propagation across super(), and built-in subclassing edge cases.
 
-Tracked deferred upstream `tc39/test262` cases: **131** (exact paths listed in `scripts/test262-known-issues.json`).
+Tracked deferred upstream `tc39/test262` cases: **125** (exact paths listed in `scripts/test262-known-issues.json`).
 
 ## Representative Failing Tests
 
@@ -32,4 +32,4 @@ Tracked deferred upstream `tc39/test262` cases: **131** (exact paths listed in `
 node scripts/test262.mjs --test262 <path/to/test262> --include-known-issues --filter "<prefix>"
 ```
 
-Remove each test from `scripts/test262-known-issues.json` as it is fixed, and close this issue once all 131 cases pass.
+Remove each test from `scripts/test262-known-issues.json` as it is fixed, and close this issue once all 125 cases pass.

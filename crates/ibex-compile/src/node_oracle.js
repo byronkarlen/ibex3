@@ -120,6 +120,7 @@ function executeIbc(blob, widths) {
               case 549:r[a]=(ba[0]&&typeof ba[0]==='object')?(typeof ba[0][Symbol.toPrimitive]==='function'?ba[0][Symbol.toPrimitive]('string'):String(ba[0])):ba[0];break;
               case 563:if(typeof ba[0]==='function'){const k=typeof ba[1]==='symbol'?(ba[1].description!==undefined?'['+ba[1].description+']':''):String(ba[1]);const nm=ba[2]?ba[2]+' '+k:k;Object.defineProperty(ba[0],'name',{value:nm,writable:false,enumerable:false,configurable:true});}r[a]=ba[0];break;
               case 550:r[a]=typeof ba[0]==='bigint'?ba[0]+BigInt(ba[1]):Number(ba[0])+ba[1];break;
+              case 565:if(!globalThis.__tplCache)globalThis.__tplCache=Object.create(null);if(ba.length>=2){globalThis.__tplCache[ba[0]]=ba[1];r[a]=ba[1];}else{r[a]=globalThis.__tplCache[ba[0]];}break;
               default:throw Error('unsupported builtin '+bid);
             }
             break;

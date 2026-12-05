@@ -1083,6 +1083,56 @@ pub fn builtin_set_function_name(
     Ok(scope.get(h_fn))
 }
 
+/// ES2024 §13.2.8.4 `GetTemplateObject` realm site cache (keyed by module + parse-site span).
+pub fn builtin_cache_template_object(
+    vm: &mut Vm,
+    site_val: Value,
+    store_val: Option<Value>,
+) -> Result<Value, Value> {
+    let mod_id = if !vm.state.fp.is_null() && vm.state.fp >= vm.state.frames_base {
+        let cl = unsafe { (*vm.state.fp).closure };
+        cl.as_ptr()
+            .filter(|_| cl.is_object())
+            .map(|p| unsafe { (*(vm.heap.ptr_to_raw(p) as *const ClosureCell)).module_id })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let site_s = if site_val.is_string() {
+        unsafe { heap_string_to_rust(vm.heap.cage_base(), site_val.as_ptr().unwrap()) }
+    } else {
+        String::new()
+    };
+    let full_key = format!("{mod_id}:{site_s}");
+    let mut scope = vm.root_scope();
+    let h_store = store_val.map(|v| scope.root(v));
+    let a_cache = scope.vm().roots.atoms.intern("\0#tpl_cache");
+    let g = scope.vm_ref().roots.intrinsics.global_obj;
+    let mut cache_v = crate::object::get_prop_by_atom(scope.vm(), Value::from_object(g), a_cache);
+    if !cache_v.is_object() {
+        if h_store.is_none() {
+            return Ok(Value::UNDEFINED);
+        }
+        let obj = alloc_object_with_proto(scope.vm(), HeapPtr32::NULL, 8)
+            .map_err(|_| scope.vm().make_range_error("oom"))?;
+        let h_c = scope.root(Value::from_object(obj));
+        let g_live = scope.vm_ref().roots.intrinsics.global_obj;
+        let cv = scope.get(h_c);
+        let _ = put_own_prop_unchecked(scope.vm(), g_live, a_cache, cv);
+        cache_v = scope.get(h_c);
+    }
+    let h_cache = scope.root(cache_v);
+    let a_site = scope.vm().roots.atoms.intern(&full_key);
+    if let Some(hs) = h_store {
+        let cp = scope.get_ptr(h_cache);
+        let sv = scope.get(hs);
+        let _ = put_own_prop_unchecked(scope.vm(), cp, a_site, sv);
+        return Ok(scope.get(hs));
+    }
+    let cv = scope.get(h_cache);
+    Ok(crate::object::get_prop_by_atom(scope.vm(), cv, a_site))
+}
+
 /// Construct a built-in native constructor via `super(...)` (preserving Date/RegExp/boxed primitive semantics).
 pub fn construct_native_builtin(
     vm: &mut Vm,

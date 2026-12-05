@@ -224,6 +224,9 @@ pub fn call_builtin(
                 crate::object_es2024::builtin_object_proto_to_string(scope.vm(), ov)
             }
         }
+        BuiltinId::CacheTemplateObject => {
+            crate::object_es2024::builtin_cache_template_object(vm, arg0, args.get(1).copied())
+        }
 
         // Array builtins
         BuiltinId::ArrayCtor => {

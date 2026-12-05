@@ -691,12 +691,32 @@ fn call_super_impl(
     this_val: Value,
     call_args: &[Value],
 ) -> Result<Value, Value> {
+    if !crate::es2024_ops::is_constructor(vm, base) {
+        return Err(vm.make_type_error("Super constructor is not a constructor"));
+    }
     let is_native_base = base.as_ptr().filter(|_| base.is_object()).is_some_and(|p| {
         let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const ibex_heap::CellHeader) };
         hdr.kind() == Some(ibex_heap::CellKind::NativeFn)
     });
     let r_this = vm.push_root(this_val);
-    let ret = vm.construct_closure(base, this_val, call_args).inspect_err(|_| {
+    let caller_fp = vm.state.fp as usize;
+    let caller_nt = vm
+        .construct_targets
+        .last()
+        .and_then(|&(fp, idx)| (fp == caller_fp).then(|| vm.root_at(idx)));
+    let pushed_nt = if let Some(nt) = caller_nt {
+        let r_nt = vm.push_root(nt);
+        let expected_fp = unsafe { vm.state.fp.add(1) as usize };
+        vm.construct_targets.push((expected_fp, r_nt));
+        true
+    } else {
+        false
+    };
+    let ret = vm.construct_closure(base, this_val, call_args);
+    if pushed_nt {
+        vm.construct_targets.pop();
+    }
+    let ret = ret.inspect_err(|_| {
         vm.pop_roots(r_this);
     })?;
     let this_live = vm.root_at(r_this);

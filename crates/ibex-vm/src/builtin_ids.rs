@@ -475,6 +475,7 @@ pub enum BuiltinId {
     TypedArrayEntries = 562,
     SetFunctionName = 563,
     ArrayToString = 564,
+    CacheTemplateObject = 565,
 }
 
 impl BuiltinId {
@@ -929,6 +930,7 @@ impl BuiltinId {
             562 => Self::TypedArrayEntries,
             563 => Self::SetFunctionName,
             564 => Self::ArrayToString,
+            565 => Self::CacheTemplateObject,
             _ => Self::Noop,
         }
     }

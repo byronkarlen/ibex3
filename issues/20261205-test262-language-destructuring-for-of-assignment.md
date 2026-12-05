@@ -9,7 +9,7 @@
 
 Remaining ES2024 compiler/runtime edge cases in destructuring IteratorClose abrupt-completion precedence, for-of/for-await-of destructuring, strict-mode delete/assignment edge cases, optional chaining call/super forms, tagged template realm site caching, and arrow function restricted properties.
 
-Tracked deferred upstream `tc39/test262` cases: **119** (exact paths listed in `scripts/test262-known-issues.json`).
+Tracked deferred upstream `tc39/test262` cases: **105** (exact paths listed in `scripts/test262-known-issues.json`).
 
 ## Representative Failing Tests
 
@@ -32,4 +32,4 @@ Tracked deferred upstream `tc39/test262` cases: **119** (exact paths listed in `
 node scripts/test262.mjs --test262 <path/to/test262> --include-known-issues --filter "<prefix>"
 ```
 
-Remove each test from `scripts/test262-known-issues.json` as it is fixed, and close this issue once all 119 cases pass.
+Remove each test from `scripts/test262-known-issues.json` as it is fixed, and close this issue once all 105 cases pass.

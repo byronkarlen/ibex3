@@ -860,6 +860,10 @@ impl<'a> Lower<'_, '_, 'a> {
         self.get_id(set_fn, reflect, "set")?;
         let ign = self.alloc()?;
         self.call_registers(ign, set_fn, Some(reflect), &[target, key_reg, value, recv])?;
+        let ok = self.ir.label();
+        self.ir.branch(Opcode::JTrue, &[ign], ok);
+        self.throw_internal_type_error("Cannot assign to property via super")?;
+        self.ir.bind(ok);
         self.release(mark);
         Ok(())
     }

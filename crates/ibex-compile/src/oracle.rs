@@ -807,6 +807,10 @@ impl<'a> Oracle<'a> {
                         Self::put(&target, &key, val);
                         Some((dst, target))
                     }
+                    CallBuiltin { dst, bid: 565, base, argc } => {
+                        let v = if argc >= 2 { regs[base as usize + 1].clone() } else { Value::Undefined };
+                        Some((dst, v))
+                    }
                     CallBuiltin { dst, bid: 502 | 503 | 549 | 563, base, .. } => {
                         Some((dst, regs[base as usize].clone()))
                     }

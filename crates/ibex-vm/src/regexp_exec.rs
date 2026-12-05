@@ -281,10 +281,11 @@ impl CompiledRegExp {
             }
             Op::Lit(lit) => {
                 let lit = *lit;
+                let unicode = (self.flags & FLAG_U) != 0;
                 match input {
                     RegExpInput::Latin1(b) => {
                         for (i, &ch) in b[start_index..end_scan].iter().enumerate() {
-                            if units_eq(ch as u16, lit, icase) {
+                            if units_eq(ch as u16, lit, icase, unicode) {
                                 let p = start_index + i;
                                 return Some(Some((p, p + 1)));
                             }
@@ -292,7 +293,7 @@ impl CompiledRegExp {
                     }
                     RegExpInput::Utf16(b) => {
                         for p in start_index..end_scan {
-                            if units_eq(read_u16_le(b, p), lit, icase) {
+                            if units_eq(read_u16_le(b, p), lit, icase, unicode) {
                                 return Some(Some((p, p + 1)));
                             }
                         }
@@ -768,7 +769,8 @@ impl CompiledRegExp {
         let icase = (self.flags & FLAG_I) != 0;
         let multiline = (self.flags & FLAG_M) != 0;
         let dot_all = (self.flags & FLAG_S) != 0;
-        let unicode_utf16 = (self.flags & FLAG_U) != 0 && matches!(input, RegExpInput::Utf16(_));
+        let unicode = (self.flags & FLAG_U) != 0;
+        let unicode_utf16 = unicode && matches!(input, RegExpInput::Utf16(_));
 
         let mut pc = 0usize;
         let mut sp = start_sp;
@@ -785,14 +787,14 @@ impl CompiledRegExp {
                 Op::Match => return Ok(true),
                 Op::Lit(u) => {
                     if !reverse {
-                        if sp < len && units_eq(input.unit(sp), *u, icase) {
+                        if sp < len && units_eq(input.unit(sp), *u, icase, unicode) {
                             sp += 1;
                             pc += 1;
                             true
                         } else {
                             false
                         }
-                    } else if sp > 0 && units_eq(input.unit(sp - 1), *u, icase) {
+                    } else if sp > 0 && units_eq(input.unit(sp - 1), *u, icase, unicode) {
                         sp -= 1;
                         pc += 1;
                         true
@@ -1260,7 +1262,7 @@ impl CompiledRegExp {
                             if !reverse {
                                 if sp + clen <= len
                                     && (0..clen).all(|k| {
-                                        units_eq(input.unit(sp + k), input.unit(s + k), icase)
+                                        units_eq(input.unit(sp + k), input.unit(s + k), icase, unicode)
                                     })
                                 {
                                     sp += clen;
@@ -1271,7 +1273,7 @@ impl CompiledRegExp {
                                 }
                             } else if sp >= clen
                                 && (0..clen).all(|k| {
-                                    units_eq(input.unit(sp - clen + k), input.unit(s + k), icase)
+                                    units_eq(input.unit(sp - clen + k), input.unit(s + k), icase, unicode)
                                 })
                             {
                                 sp -= clen;

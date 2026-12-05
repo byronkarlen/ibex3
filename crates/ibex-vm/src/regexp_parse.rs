@@ -483,6 +483,22 @@ impl Parser {
                     self.pos = save;
                 }
                 if let Some(v) = self.read_hex(4) {
+                    // ES2024 §22.2.1 RegExpUnicodeEscapeSequence :: u LeadSurrogate \u TrailSurrogate
+                    if self.unicode()
+                        && (0xD800..=0xDBFF).contains(&v)
+                        && self.pos + 6 <= self.units.len()
+                        && self.units[self.pos] == b'\\' as u16
+                        && self.units[self.pos + 1] == b'u' as u16
+                    {
+                        let save = self.pos;
+                        self.pos += 2;
+                        if let Some(lo) = self.read_hex(4)
+                            && (0xDC00..=0xDFFF).contains(&lo)
+                        {
+                            return Ok(0x10000 + (((v - 0xD800) << 10) | (lo - 0xDC00)));
+                        }
+                        self.pos = save;
+                    }
                     Ok(v)
                 } else {
                     Ok(b'u' as u32)

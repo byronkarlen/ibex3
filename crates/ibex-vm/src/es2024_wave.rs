@@ -1365,6 +1365,8 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
     let r_agfp = vm.push_root(Value::from_object(async_gen_fn_proto));
     let agp_v = vm.root_at(r_agp);
     def_attrs_oom(vm, vm.root_at(r_agfp).as_ptr().unwrap(), "prototype", agp_v, false, false, true)?;
+    let agfp_v = vm.root_at(r_agfp);
+    def_attrs_oom(vm, vm.root_at(r_agp).as_ptr().unwrap(), "constructor", agfp_v, false, false, true)?;
     let agfp_tag = vm.alloc_ascii(b"AsyncGeneratorFunction")?;
     def_attrs_oom(
         vm,
