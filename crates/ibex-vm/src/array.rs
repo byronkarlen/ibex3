@@ -27,7 +27,9 @@ pub const DENSE_INDEX_LIMIT: usize = 1_000_000;
 
 #[inline]
 fn is_sparse_index(idx: usize, cap: usize) -> bool {
-    idx >= MAX_DENSE_ARRAY_CAP || (idx >= SPARSE_GAP_MIN && idx >= cap.saturating_mul(4))
+    idx >= MAX_DENSE_ARRAY_CAP
+        || (idx >= SPARSE_GAP_MIN
+            && (idx >= cap.saturating_mul(4) || idx.saturating_sub(cap) > SPARSE_GAP_MIN))
 }
 
 #[inline]

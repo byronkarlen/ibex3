@@ -349,8 +349,9 @@ int ibex_try_call_native_fast(
             *out_res = ETAG_FALSE;
             return 1;
         }
-        uint8_t k = cage[(uint32_t)slow_args[0]];
-        if (k == CELL_ARRAY) {
+        uint32_t obj_off = (uint32_t)slow_args[0];
+        uint8_t k = cage[obj_off];
+        if (k == CELL_ARRAY || obj_off == vm->array_proto) {
             *out_res = ETAG_TRUE;
             return 1;
         }

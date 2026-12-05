@@ -1105,7 +1105,7 @@ pub fn put_prop_with_ic(
                     if (desc.attrs & PROP_WRITABLE) == 0 {
                         return Err(vm.make_type_error("cannot assign to read-only property"));
                     }
-                    return put_own_prop_unchecked(vm, ptr, atom, val)
+                    return write_own_slot(vm, props, desc.slot, val)
                         .map_err(|_| vm.make_range_error("out of memory"));
                 }
             }
@@ -1153,6 +1153,8 @@ pub fn put_prop_with_ic(
                     if (desc.attrs & PROP_WRITABLE) == 0 {
                         return Err(vm.make_type_error("cannot assign to read-only property"));
                     }
+                    return write_own_slot(vm, props, desc.slot, val)
+                        .map_err(|_| vm.make_range_error("out of memory"));
                 } else if crate::descriptor::fn_implicit_is_present(vm, ptr, atom) {
                     return Err(vm.make_type_error("cannot assign to read-only property"));
                 }
@@ -1189,6 +1191,8 @@ pub fn put_prop_with_ic(
                     if (desc.attrs & PROP_WRITABLE) == 0 {
                         return Err(vm.make_type_error("cannot assign to read-only property"));
                     }
+                    return write_own_slot(vm, props, desc.slot, val)
+                        .map_err(|_| vm.make_range_error("out of memory"));
                 } else if crate::descriptor::fn_implicit_is_present(vm, ptr, atom) {
                     return Err(vm.make_type_error("cannot assign to read-only property"));
                 }

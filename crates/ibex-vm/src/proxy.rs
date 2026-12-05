@@ -1034,8 +1034,9 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             if tv == rv {
                 return get_prop_result(scope.vm(), tv, atom, None);
             }
-            let mut cur = tv;
+            let h_cur = scope.root(tv);
             for _ in 0..64 {
+                let cur = scope.get(h_cur);
                 if !cur.is_object() {
                     return Ok(Value::UNDEFINED);
                 }
@@ -1044,14 +1045,16 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                     return proxy_get(scope.vm(), cur.as_ptr().unwrap(), atom, r_live);
                 }
                 let kv = key_val_from_atom(scope.vm(), atom)?;
+                let cur = scope.get(h_cur);
                 let desc =
                     crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, kv)?;
                 if !desc.is_undefined() {
                     let h_d = scope.root(desc);
                     let a_get = scope.vm().roots.atoms.intern("get");
                     let a_val = scope.vm().roots.atoms.intern("value");
-                    if has_prop_by_atom(scope.vm_ref(), desc, a_get) {
-                        let g = get_prop_result(scope.vm(), desc, a_get, None)?;
+                    let d_live = scope.get(h_d);
+                    if has_prop_by_atom(scope.vm_ref(), d_live, a_get) {
+                        let g = get_prop_result(scope.vm(), d_live, a_get, None)?;
                         if g.is_undefined() {
                             return Ok(Value::UNDEFINED);
                         }
@@ -1061,11 +1064,12 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                     let d_live = scope.get(h_d);
                     return get_prop_result(scope.vm(), d_live, a_val, None);
                 }
+                let cur = scope.get(h_cur);
                 let next_p = prototype_of(scope.vm_ref(), cur);
                 if next_p.is_null() {
                     return Ok(Value::UNDEFINED);
                 }
-                cur = Value::from_object(next_p);
+                scope.set(h_cur, Value::from_object(next_p));
             }
             Ok(Value::UNDEFINED)
         }
@@ -1092,9 +1096,10 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             }
             let kv = key_val_from_atom(scope.vm(), atom)?;
             let h_k = scope.root(kv);
-            let mut cur = tv;
+            let h_cur = scope.root(scope.get(h_t));
             let mut found_desc = Value::UNDEFINED;
             for _ in 0..64 {
+                let cur = scope.get(h_cur);
                 if !cur.is_object() {
                     break;
                 }
@@ -1116,21 +1121,23 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                     found_desc = d;
                     break;
                 }
+                let cur = scope.get(h_cur);
                 let next_p = prototype_of(scope.vm_ref(), cur);
                 if next_p.is_null() {
                     break;
                 }
-                cur = Value::from_object(next_p);
+                scope.set(h_cur, Value::from_object(next_p));
             }
             let h_fd = scope.root(found_desc);
-            if !found_desc.is_undefined() {
+            if !scope.get(h_fd).is_undefined() {
                 let a_get = scope.vm().roots.atoms.intern("get");
                 let a_set = scope.vm().roots.atoms.intern("set");
                 let a_writ = scope.vm().roots.atoms.intern("writable");
-                if has_prop_by_atom(scope.vm_ref(), found_desc, a_get)
-                    || has_prop_by_atom(scope.vm_ref(), found_desc, a_set)
+                let fd = scope.get(h_fd);
+                if has_prop_by_atom(scope.vm_ref(), fd, a_get)
+                    || has_prop_by_atom(scope.vm_ref(), fd, a_set)
                 {
-                    let setter = get_prop_result(scope.vm(), found_desc, a_set, None)?;
+                    let setter = get_prop_result(scope.vm(), fd, a_set, None)?;
                     if setter.is_undefined() {
                         return Ok(Value::FALSE);
                     }
@@ -1152,6 +1159,7 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             let kv = scope.get(h_k);
             let existing =
                 crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), rv, kv)?;
+            let h_ex = scope.root(existing);
             let op = scope.vm_ref().roots.intrinsics.object_proto;
             let def_d = crate::object::alloc_object_with_proto(scope.vm(), op, 4)
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -1160,13 +1168,14 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             let dp = scope.get_ptr(h_dd);
             let vv = scope.get(h_v);
             let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_val, vv);
-            if !existing.is_undefined() {
-                let h_ex = scope.root(existing);
+            let ex = scope.get(h_ex);
+            if !ex.is_undefined() {
                 let a_get = scope.vm().roots.atoms.intern("get");
                 let a_set = scope.vm().roots.atoms.intern("set");
                 let a_writ = scope.vm().roots.atoms.intern("writable");
-                if has_prop_by_atom(scope.vm_ref(), existing, a_get)
-                    || has_prop_by_atom(scope.vm_ref(), existing, a_set)
+                let ex = scope.get(h_ex);
+                if has_prop_by_atom(scope.vm_ref(), ex, a_get)
+                    || has_prop_by_atom(scope.vm_ref(), ex, a_set)
                 {
                     return Ok(Value::FALSE);
                 }

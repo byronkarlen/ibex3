@@ -576,7 +576,7 @@ pub(crate) fn emit_get_global_by_id(
         let prefix = ctx.prefix;
         let _ = write!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; if (__builtin_expect(!{prefix}_compact_get_by_id(vm, cage, PTAG_OBJECT | (uint64_t)vm->global_obj, &ics[{ic}u], &_cr), 0)) {{ ");
         ctx.spill(out, live_after, pc);
-        let _ = write!(out, " _cr = ibex_slow_get_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, {atom}u, &ics[{ic}u]); ");
+        let _ = write!(out, " _cr = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, {atom}u, &ics[{ic}u]); ");
         ctx.check_slow(out, inst_idx, pc, live_after);
         let _ = writeln!(out, " }} r{dst} = _cr; }}");
         return;
@@ -590,7 +590,7 @@ pub(crate) fn emit_get_global_by_id(
     let _ = writeln!(out, "      }}");
     let _ = write!(out, "      if (__builtin_expect(!_hit, 0)) {{ ");
     ctx.spill(out, live_after, pc);
-    let _ = write!(out, " _pic->entries[0].shape_id = 0u; uint64_t _r = ibex_slow_get_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, {atom}u, _pic); ");
+    let _ = write!(out, " _pic->entries[0].shape_id = 0u; uint64_t _r = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, {atom}u, _pic); ");
     ctx.check_slow(out, inst_idx, pc, live_after);
     let _ = writeln!(out, " r{dst} = _r; }} }}");
 }

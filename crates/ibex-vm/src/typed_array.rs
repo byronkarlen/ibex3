@@ -586,6 +586,13 @@ pub fn alloc_ta_from_arg(
                 let len_n =
                     crate::coerce::to_number(vm, len_v).inspect_err(|_| vm.pop_roots(saved))?;
                 let n = to_length_usize(len_n);
+                let elem_size = typed_array_elem_size(kind);
+                if n.checked_mul(elem_size)
+                    .is_none_or(|b| b > vm.heap.max_heap_bytes)
+                {
+                    vm.pop_roots(saved);
+                    return Err(vm.make_range_error("Invalid typed array length"));
+                }
                 let ta = alloc_typed_array(vm, kind, n).map_err(|_| {
                     vm.pop_roots(saved);
                     vm.make_range_error("Out of memory")
@@ -637,6 +644,7 @@ pub fn builtin_typed_array_subarray(
             )
         }
     };
+    let is_auto_len = (hdr.flags() & FLAG_TA_AUTO_LEN) != 0;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_buf = scope.root(Value::from_object(src_buf));
@@ -645,23 +653,34 @@ pub fn builtin_typed_array_subarray(
     let a0 = scope.get(h_a0);
     let begin = crate::typed_array_es2024::ta_relative_index(scope.vm(), a0, 0, src_len)?;
     let a1 = scope.get(h_a1);
+    let end_is_undef = a1.is_undefined();
     let end = crate::typed_array_es2024::ta_relative_index(scope.vm(), a1, src_len, src_len)?;
     let new_len = (end - begin).max(0) as usize;
     let elem_size = typed_array_elem_size(kind);
     let new_byte_offset = src_byte_offset + (begin as usize) * elem_size;
     let tv = scope.get(h_this);
     let bv = scope.get(h_buf);
-    crate::typed_array_es2024::typed_array_species_create(
-        scope.vm(),
-        tv,
-        kind,
-        &[
-            bv,
-            Value::from_f64(new_byte_offset as f64),
-            Value::from_f64(new_len as f64),
-        ],
-        None,
-    )
+    if is_auto_len && end_is_undef {
+        crate::typed_array_es2024::typed_array_species_create(
+            scope.vm(),
+            tv,
+            kind,
+            &[bv, Value::from_f64(new_byte_offset as f64)],
+            None,
+        )
+    } else {
+        crate::typed_array_es2024::typed_array_species_create(
+            scope.vm(),
+            tv,
+            kind,
+            &[
+                bv,
+                Value::from_f64(new_byte_offset as f64),
+                Value::from_f64(new_len as f64),
+            ],
+            None,
+        )
+    }
 }
 
 /// `ArrayBuffer.prototype.slice(begin, end)` (ES2024 §25.1.5.3 with `SpeciesConstructor`).

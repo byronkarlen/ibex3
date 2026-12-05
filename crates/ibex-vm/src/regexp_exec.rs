@@ -184,6 +184,9 @@ impl CompiledRegExp {
         if !matches!(
             (&self.ops[0], &self.ops[2], &self.ops[3]),
             (Op::Save(0), Op::Save(1), Op::Match)
+        ) || !matches!(
+            &self.ops[1],
+            Op::Word(_) | Op::Space(_) | Op::Digit(_) | Op::Class(_) | Op::Lit(_)
         ) {
             return None;
         }

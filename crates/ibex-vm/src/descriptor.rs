@@ -599,8 +599,14 @@ pub fn builtin_define_property(
             }
             if exists_dense && !in_props {
                 let old_v = array_get(vm, arr_live, idx);
-                let p = ensure_aux_props(vm, arr_live).map_err(|_| vm.make_range_error("Out of memory"))?;
-                let _ = put_own_prop_unchecked(vm, p, atom, old_v);
+                let r_old = vm.push_root(old_v);
+                let p = ensure_aux_props(vm, arr_live).map_err(|_| {
+                    vm.pop_roots(saved);
+                    vm.make_range_error("Out of memory")
+                })?;
+                let old_live = vm.root_at(r_old);
+                vm.pop_roots(r_old);
+                let _ = put_own_prop_unchecked(vm, p, atom, old_live);
                 let _ = crate::array::array_delete(vm, vm.root_at(saved).as_ptr().unwrap(), idx);
             }
             let arr_live = vm.root_at(saved).as_ptr().unwrap();
@@ -633,26 +639,25 @@ pub fn builtin_define_property(
                 vm.pop_roots(saved);
                 return Err(vm.make_type_error("Cannot define property, object is not extensible"));
             }
+            let r_p = vm.push_root(Value::from_object(p));
             if matches!(live_hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn))
                 && (atom == vm.wk.name || atom == vm.wk.length)
             {
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
+                let fn_live = vm.root_at(saved).as_ptr().unwrap();
                 if vm.shapes.lookup(sh, atom).is_none()
-                    && let Some(iv) = fn_implicit_prop(vm, live_ptr, live_hdr.kind().unwrap(), atom)
+                    && let Some(iv) = fn_implicit_prop(vm, fn_live, live_hdr.kind().unwrap(), atom)
                 {
-                    let r_p = vm.push_root(Value::from_object(p));
                     add_own_prop_with_attrs(vm, r_p, atom, PROP_CONFIGURABLE, iv)?;
-                    let p_live = vm.root_at(r_p).as_ptr().unwrap();
-                    vm.pop_roots(r_p);
-                    p_live
                 } else {
                     let del = if atom == vm.wk.name { FLAG_FN_NAME_DELETED } else { FLAG_FN_LENGTH_DELETED };
-                    unsafe { (*(vm.heap.ptr_to_raw(live_ptr) as *mut CellHeader)).meta &= !del; }
-                    p
+                    let fn_live2 = vm.root_at(saved).as_ptr().unwrap();
+                    unsafe { (*(vm.heap.ptr_to_raw(fn_live2) as *mut CellHeader)).meta &= !del; }
                 }
-            } else {
-                p
             }
+            let p_live = vm.root_at(r_p).as_ptr().unwrap();
+            vm.pop_roots(r_p);
+            p_live
         }
         _ => {
             if hdr.is_frozen_cell() {

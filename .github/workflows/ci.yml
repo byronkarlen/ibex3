@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks-and-tests:
+    name: Checks, Workspace Tests & GC Stress (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Repo rules, caps, refs, and issues
+        run: |
+          node scripts/caps.mjs
+          ./ref-check
+          node scripts/issue.mjs check
+
+      - name: Workspace tests (excluding Lean oracle & JVM)
+        run: |
+          cargo test --workspace -- --skip lean_and_rust_verifiers --skip differential_ibex_vm_matches_lean4 --skip jvm_java_ibw1
+
+      - name: Build release CLI & compiler
+        run: cargo build --release --bin ibex3c --bin ibex3
+
+      - name: Conformance, real-libs & test262-core (Interp + GC Stress)
+        run: |
+          node tests/conformance.mjs
+          node tests/real-libs.mjs
+          node tests/test262-core.mjs
+          IBEX_GC_STRESS=1 node tests/conformance.mjs
+          IBEX_GC_STRESS=1 node tests/real-libs.mjs
+
+      - name: Conformance & real-libs (AOT + UBSan)
+        run: |
+          IBEX3_AOT=1 node tests/conformance.mjs
+          IBEX3_AOT=1 IBEX3_AOT_UBSAN=1 node tests/conformance.mjs
+          IBEX3_AOT=1 node tests/real-libs.mjs
+
+  asan-ubsan:
+    name: C ASan + UBSan (VM, Heap, BC, Seam, WebCore, NativeABI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Run C ASan + UBSan crate tests
+        env:
+          CC: clang
+          CFLAGS: "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g"
+          RUSTFLAGS: "-C linker=clang -C link-arg=-fsanitize=address,undefined"
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          cargo test -p ibex-vm -p ibex-seam -p ibex-bc -p ibex-heap -p ibex-web-core -p ibex-native-abi \
+            -- --skip lean_and_rust_verifiers --skip differential_ibex_vm_matches_lean4 --skip jvm_java_ibw1 --skip aot_binaries_produce_exact_error_stacks_including_overflow
