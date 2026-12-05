@@ -60,6 +60,47 @@ impl Vm {
         self.timed_out
     }
 
+    /// Whether fuel or the wall-clock deadline stopped the most recent execution: the deadline
+    /// fired, nested overdraw ran out, or dispatch recorded `DISPATCH_BUDGET`. An ordinary
+    /// throw never sets it, even one raised after the turn's last fuel unit was spent.
+    #[inline]
+    pub fn budget_exhausted(&self) -> bool {
+        self.timed_out || self.overdraw_exceeded || self.state.status == DISPATCH_BUDGET
+    }
+
+    /// Whether memory stopped the most recent execution: the heap is poisoned, the atom table is
+    /// full, or dispatch recorded `DISPATCH_OOM`. An embedder reads this one predicate wherever
+    /// it classifies a turn, since an allocation refused outside the heap (an atom interned by a
+    /// guest `toString`) poisons nothing.
+    #[inline]
+    pub fn memory_exhausted(&self) -> bool {
+        self.heap.is_poisoned() || self.roots.atoms.is_oom() || self.state.status == DISPATCH_OOM
+    }
+
+    /// Record `exc` as the pending throw of the dispatch loop, unless the turn has ended (see
+    /// `end_turn_if_spent`): guest `catch` never observes an exhausted budget or memory.
+    pub(crate) fn record_throw(&mut self, exc: Value) {
+        if !self.end_turn_if_spent() {
+            self.state.exception = exc;
+            self.state.status = DISPATCH_THROW;
+        }
+    }
+
+    /// Record `DISPATCH_BUDGET` if fuel or the deadline is spent, else `DISPATCH_OOM` if the
+    /// heap is poisoned, the atom table is full or OOM was recorded, and say whether either
+    /// holds. A slow path calls it before it throws and after it returns normally, since a
+    /// helper may swallow a refused call and a frame entered after the refusal resets the status.
+    pub(crate) fn end_turn_if_spent(&mut self) -> bool {
+        if self.budget_exhausted() {
+            self.state.status = DISPATCH_BUDGET;
+        } else if self.memory_exhausted() {
+            self.state.status = DISPATCH_OOM;
+        } else {
+            return false;
+        }
+        true
+    }
+
     #[inline]
     pub(crate) fn check_deadline(&mut self) -> bool {
         if self.timed_out {
@@ -78,13 +119,20 @@ impl Vm {
     /// if inside synchronous Rust reentrancy), or `u64::MAX` if unlimited.
     #[inline]
     pub(crate) fn available_fuel(&self) -> u64 {
-        if self.timed_out || self.deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+        if self.timed_out
+            || self
+                .deadline
+                .is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
             return 0;
         }
         if self.state.fuel_remaining_u64 == u64::MAX {
             u64::MAX
         } else {
-            let slice_left = self.state.fuel_budget_left.min(self.state.fuel_slice_granted) as u64;
+            let slice_left = self
+                .state
+                .fuel_budget_left
+                .min(self.state.fuel_slice_granted) as u64;
             let base = self.state.fuel_remaining_u64.saturating_add(slice_left);
             if self.nested_rust_depth > 0 {
                 let overdraw_avail = self
@@ -99,8 +147,11 @@ impl Vm {
 
     /// Charge `units` of fuel from a Rust runtime helper that may be invoked either
     /// directly or from inside an active `dispatch.c` fuel slice (e.g. RegExp builtins).
+    ///
+    /// Every refusal records `DISPATCH_BUDGET` before it returns, so a helper that maps the
+    /// error to a thrown value still ends the turn: guest `catch` never observes exhaustion.
     #[inline]
-    pub(crate) fn charge_runtime_fuel(&mut self, units: u64) -> Result<(), VmError> {
+    pub fn charge_runtime_fuel(&mut self, units: u64) -> Result<(), VmError> {
         if self.check_deadline() {
             self.mark_budget_exceeded();
             return Err(VmError::BudgetExceeded);
@@ -117,6 +168,7 @@ impl Vm {
         if in_slice && res.is_ok() && self.take_fuel_slice() == 0 {
             if self.nested_rust_depth > 0 {
                 if self.take_overdraw_slice() == 0 {
+                    self.mark_budget_exceeded();
                     return Err(VmError::BudgetExceeded);
                 }
             } else {
@@ -173,6 +225,7 @@ impl Vm {
             .fuel_spent
             .saturating_add(self.state.fuel_remaining_u64);
         self.state.fuel_remaining_u64 = 0;
+        self.mark_budget_exceeded();
         Err(VmError::BudgetExceeded)
     }
 
@@ -243,7 +296,8 @@ impl Vm {
             self.nested_overdraw_used = 0;
             self.state.fuel_remaining_u64 = self.state.fuel_remaining_u64.saturating_add(net);
         } else {
-            self.state.fuel_remaining_u64 = self.state.fuel_remaining_u64.saturating_add(extra_fuel);
+            self.state.fuel_remaining_u64 =
+                self.state.fuel_remaining_u64.saturating_add(extra_fuel);
         }
         true
     }
@@ -270,14 +324,18 @@ impl Vm {
 
     #[inline]
     pub(crate) fn settle_fuel_slice(&mut self) {
-        let left = self.state.fuel_budget_left.min(self.state.fuel_slice_granted);
+        let left = self
+            .state
+            .fuel_budget_left
+            .min(self.state.fuel_slice_granted);
         let spent = (self.state.fuel_slice_granted - left) as u64;
         self.state.fuel_spent = self.state.fuel_spent.saturating_add(spent);
         if self.overdraw_slice_active {
             self.nested_overdraw_used = self.nested_overdraw_used.saturating_sub(left as u64);
             self.overdraw_slice_active = false;
         } else if self.state.fuel_remaining_u64 != u64::MAX {
-            self.state.fuel_remaining_u64 = self.state.fuel_remaining_u64.saturating_add(left as u64);
+            self.state.fuel_remaining_u64 =
+                self.state.fuel_remaining_u64.saturating_add(left as u64);
         }
         self.state.fuel_slice_granted = 0;
         self.state.fuel_budget_left = 0;
@@ -325,15 +383,17 @@ impl Vm {
         }
         let closure_val = Value::from_object(cl_ptr);
         let this_val = Value::from_object(self.roots.intrinsics.global_obj);
-        let outcome = self.enter_closure_inner(
-            mod_id,
-            entry_fn,
-            code_ptr,
-            closure_val,
-            this_val,
-            &[],
-            !reentrant,
-        );
+        let outcome = self
+            .enter_closure_inner(
+                mod_id,
+                entry_fn,
+                code_ptr,
+                closure_val,
+                this_val,
+                &[],
+                !reentrant,
+            )
+            .map_err(|e| self.report_thrown(e));
         if reentrant {
             self.activate_module(prev_mod);
             return outcome;
@@ -400,8 +460,9 @@ impl Vm {
                     Ok(code_ptr) => {
                         let live_callee = self.root_at(saved);
                         let live_this = self.root_at(saved + 1);
-                        let live_args: Vec<Value> =
-                            (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
+                        let live_args: Vec<Value> = (0..args.len())
+                            .map(|i| self.root_at(arg_base + i))
+                            .collect();
                         self.pop_roots(saved);
                         self.enter_closure_inner(
                             mod_id,
@@ -412,6 +473,7 @@ impl Vm {
                             &live_args,
                             !reentrant,
                         )
+                        .map_err(|e| self.report_thrown(e))
                     }
                     Err(e) => {
                         self.pop_roots(saved);
@@ -426,39 +488,41 @@ impl Vm {
                 };
                 let bid = crate::builtins::BuiltinId::from_u32(extra);
                 let live_this = self.root_at(saved + 1);
-                let live_args: Vec<Value> =
-                    (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
+                let live_args: Vec<Value> = (0..args.len())
+                    .map(|i| self.root_at(arg_base + i))
+                    .collect();
                 self.pop_roots(saved);
                 match self.dispatch_native(bid, aux, name_str, live_this, &live_args, bound_cap) {
                     Ok(v) => Ok(RunOutcome::Completed(v)),
                     Err(exc) => {
-                        if self.timed_out || self.overdraw_exceeded || self.state.status == DISPATCH_BUDGET {
+                        if self.budget_exhausted() {
                             Err(VmError::BudgetExceeded)
-                        } else if self.state.status == DISPATCH_OOM {
+                        } else if self.memory_exhausted() {
                             Err(VmError::OutOfMemory)
                         } else {
                             self.roots.pending_exception = exc;
-                            Err(VmError::Thrown(self.format_value(exc)))
+                            Err(VmError::Thrown(self.format_thrown(exc)))
                         }
                     }
                 }
             }
             Some(CellKind::Proxy) => {
                 let live_this = self.root_at(saved + 1);
-                let live_args: Vec<Value> =
-                    (0..args.len()).map(|i| self.root_at(arg_base + i)).collect();
+                let live_args: Vec<Value> = (0..args.len())
+                    .map(|i| self.root_at(arg_base + i))
+                    .collect();
                 let res = crate::collections::proxy_apply(self, ptr, live_this, &live_args);
                 self.pop_roots(saved);
                 match res {
                     Ok(v) => Ok(RunOutcome::Completed(v)),
                     Err(exc) => {
-                        if self.timed_out || self.overdraw_exceeded || self.state.status == DISPATCH_BUDGET {
+                        if self.budget_exhausted() {
                             Err(VmError::BudgetExceeded)
-                        } else if self.state.status == DISPATCH_OOM {
+                        } else if self.memory_exhausted() {
                             Err(VmError::OutOfMemory)
                         } else {
                             self.roots.pending_exception = exc;
-                            Err(VmError::Thrown(self.format_value(exc)))
+                            Err(VmError::Thrown(self.format_thrown(exc)))
                         }
                     }
                 }
@@ -539,7 +603,8 @@ impl Vm {
                 if !self.state.fp.is_null() {
                     let cl_v = unsafe { (*self.state.fp).closure };
                     if let Some(p) = cl_v.as_ptr() {
-                        let mid = unsafe { (*(self.heap.ptr_to_raw(p) as *const ClosureCell)).module_id };
+                        let mid =
+                            unsafe { (*(self.heap.ptr_to_raw(p) as *const ClosureCell)).module_id };
                         self.activate_module(mid);
                     }
                 }
@@ -579,7 +644,7 @@ impl Vm {
                             self.state.pad0 = TURN_IDLE;
                             let exc = self.state.exception;
                             self.roots.pending_exception = exc;
-                            let msg = self.format_value(exc);
+                            let msg = self.format_thrown(exc);
                             Err(VmError::Thrown(msg))
                         }
                         DISPATCH_OOM => {
@@ -595,7 +660,9 @@ impl Vm {
                         other => {
                             self.reset_paused_frames();
                             self.state.pad0 = TURN_IDLE;
-                            Err(VmError::Internal(format!("unexpected dispatch status {other}")))
+                            Err(VmError::Internal(format!(
+                                "unexpected dispatch status {other}"
+                            )))
                         }
                     }
                 } else {
@@ -643,7 +710,7 @@ impl Vm {
                                 self.continue_drain_phase()
                             } else {
                                 self.roots.pending_exception = exc;
-                                let msg = self.format_value(exc);
+                                let msg = self.format_thrown(exc);
                                 self.clear_paused_turn();
                                 Err(VmError::Thrown(msg))
                             }
@@ -658,7 +725,9 @@ impl Vm {
                         }
                         other => {
                             self.clear_paused_turn();
-                            Err(VmError::Internal(format!("unexpected dispatch status {other}")))
+                            Err(VmError::Internal(format!(
+                                "unexpected dispatch status {other}"
+                            )))
                         }
                     }
                 }

@@ -34,166 +34,6 @@ pub const DEFAULT_MAX_FRAMES: usize = 4_096;
 pub const DEFAULT_FUEL_SLICE: u32 = 16_384;
 pub const DEFAULT_NESTED_OVERDRAW_CAP: u64 = 65_536;
 
-/// All intrinsic GC object roots held by a realm.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct Intrinsics {
-    pub global_obj: HeapPtr32,
-    pub object_proto: HeapPtr32,
-    pub array_proto: HeapPtr32,
-    pub function_proto: HeapPtr32,
-    pub string_proto: HeapPtr32,
-    pub number_proto: HeapPtr32,
-    pub boolean_proto: HeapPtr32,
-    pub error_proto: HeapPtr32,
-    pub type_error_proto: HeapPtr32,
-    pub range_error_proto: HeapPtr32,
-    pub reference_error_proto: HeapPtr32,
-    pub syntax_error_proto: HeapPtr32,
-    pub array_buffer_proto: HeapPtr32,
-    pub uint8_array_proto: HeapPtr32,
-    pub int32_array_proto: HeapPtr32,
-    pub float64_array_proto: HeapPtr32,
-    pub regexp_proto: HeapPtr32,
-    pub promise_proto: HeapPtr32,
-    pub map_proto: HeapPtr32,
-    pub set_proto: HeapPtr32,
-    pub weakmap_proto: HeapPtr32,
-    pub weakset_proto: HeapPtr32,
-    pub weakref_proto: HeapPtr32,
-    pub symbol_proto: HeapPtr32,
-    pub bigint_proto: HeapPtr32,
-    pub date_proto: HeapPtr32,
-    pub object_ctor: HeapPtr32,
-    pub array_ctor: HeapPtr32,
-    pub function_ctor: HeapPtr32,
-    pub string_ctor: HeapPtr32,
-    pub number_ctor: HeapPtr32,
-    pub boolean_ctor: HeapPtr32,
-    pub error_ctor: HeapPtr32,
-    pub type_error_ctor: HeapPtr32,
-    pub range_error_ctor: HeapPtr32,
-    pub reference_error_ctor: HeapPtr32,
-    pub syntax_error_ctor: HeapPtr32,
-    pub math_obj: HeapPtr32,
-    pub json_obj: HeapPtr32,
-    pub date_obj: HeapPtr32,
-    pub console_obj: HeapPtr32,
-    pub array_buffer_ctor: HeapPtr32,
-    pub uint8_array_ctor: HeapPtr32,
-    pub int32_array_ctor: HeapPtr32,
-    pub float64_array_ctor: HeapPtr32,
-    pub regexp_ctor: HeapPtr32,
-    pub promise_ctor: HeapPtr32,
-    pub map_ctor: HeapPtr32,
-    pub set_ctor: HeapPtr32,
-    pub weakmap_ctor: HeapPtr32,
-    pub weakset_ctor: HeapPtr32,
-    pub weakref_ctor: HeapPtr32,
-    pub symbol_ctor: HeapPtr32,
-    pub bigint_ctor: HeapPtr32,
-    pub proxy_ctor: HeapPtr32,
-    pub reflect_obj: HeapPtr32,
-    pub typeof_strs: [HeapPtr32; 8],
-}
-
-impl Intrinsics {
-    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; 56] {
-        [
-            &mut self.global_obj,
-            &mut self.object_proto,
-            &mut self.array_proto,
-            &mut self.function_proto,
-            &mut self.string_proto,
-            &mut self.number_proto,
-            &mut self.boolean_proto,
-            &mut self.error_proto,
-            &mut self.type_error_proto,
-            &mut self.range_error_proto,
-            &mut self.reference_error_proto,
-            &mut self.syntax_error_proto,
-            &mut self.array_buffer_proto,
-            &mut self.uint8_array_proto,
-            &mut self.int32_array_proto,
-            &mut self.float64_array_proto,
-            &mut self.regexp_proto,
-            &mut self.promise_proto,
-            &mut self.map_proto,
-            &mut self.set_proto,
-            &mut self.weakmap_proto,
-            &mut self.weakset_proto,
-            &mut self.weakref_proto,
-            &mut self.symbol_proto,
-            &mut self.bigint_proto,
-            &mut self.date_proto,
-            &mut self.object_ctor,
-            &mut self.array_ctor,
-            &mut self.function_ctor,
-            &mut self.string_ctor,
-            &mut self.number_ctor,
-            &mut self.boolean_ctor,
-            &mut self.error_ctor,
-            &mut self.type_error_ctor,
-            &mut self.range_error_ctor,
-            &mut self.reference_error_ctor,
-            &mut self.syntax_error_ctor,
-            &mut self.math_obj,
-            &mut self.json_obj,
-            &mut self.date_obj,
-            &mut self.console_obj,
-            &mut self.array_buffer_ctor,
-            &mut self.uint8_array_ctor,
-            &mut self.int32_array_ctor,
-            &mut self.float64_array_ctor,
-            &mut self.regexp_ctor,
-            &mut self.promise_ctor,
-            &mut self.map_ctor,
-            &mut self.set_ctor,
-            &mut self.weakmap_ctor,
-            &mut self.weakset_ctor,
-            &mut self.weakref_ctor,
-            &mut self.symbol_ctor,
-            &mut self.bigint_ctor,
-            &mut self.proxy_ctor,
-            &mut self.reflect_obj,
-        ]
-    }
-
-    pub fn to_u32_vec(&self) -> Vec<u32> {
-        let mut copy = *self;
-        let mut out = Vec::with_capacity(64);
-        for p in copy.all_ptrs_mut() {
-            out.push(p.offset());
-        }
-        for s in self.typeof_strs {
-            out.push(s.offset());
-        }
-        out
-    }
-
-    pub fn from_u32_slice(slice: &[u32]) -> Option<Self> {
-        if slice.len() != 64 {
-            return None;
-        }
-        let mut intr = Self::default();
-        for (dst, &v) in intr.all_ptrs_mut().into_iter().zip(slice.iter()) {
-            *dst = HeapPtr32::try_new(v)?;
-        }
-        for (i, &v) in slice[56..64].iter().enumerate() {
-            intr.typeof_strs[i] = HeapPtr32::try_new(v)?;
-        }
-        Some(intr)
-    }
-
-    pub(crate) fn visit(&mut self, v: &mut dyn SlotVisitor) {
-        for ptr in self.all_ptrs_mut() {
-            v.visit_ptr(ptr);
-        }
-        for s in &mut self.typeof_strs {
-            v.visit_ptr(s);
-        }
-    }
-}
-
 /// Pre-interned common property atoms for O(1) builtin and VM access.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct WellKnownAtoms {
@@ -265,6 +105,8 @@ pub struct VmRoots {
     pub empty_str: HeapPtr32,
     pub ascii_chars: Box<[HeapPtr32; 128]>,
     pub iter_proto: HeapPtr32,
+    /// GC-traced, template-relocated, IBS0-persisted internal `WeakMap` root for unforgeable host slots.
+    pub host_slots: HeapPtr32,
     /// GC-traced, template-relocated, snapshot-persisted internal Web Core realm bridge slots.
     ///
     /// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — web_slots realm bridges
@@ -305,6 +147,7 @@ impl RootVisitor for VmRoots {
         }
         v.visit_ptr(&mut self.empty_str);
         v.visit_ptr(&mut self.iter_proto);
+        v.visit_ptr(&mut self.host_slots);
         for c in self.ascii_chars.iter_mut() {
             v.visit_ptr(c);
         }
@@ -390,61 +233,7 @@ impl RootVisitor for VmRoots {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum VmError {
-    Verify(String),
-    Thrown(String),
-    OutOfMemory,
-    BudgetExceeded,
-    Internal(String),
-}
-
-impl core::fmt::Display for VmError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Verify(s) => write!(f, "verify error: {s}"),
-            Self::Thrown(s) => write!(f, "uncaught exception: {s}"),
-            Self::OutOfMemory => write!(f, "out of memory"),
-            Self::BudgetExceeded => write!(f, "execution budget exceeded"),
-            Self::Internal(s) => write!(f, "internal error: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for VmError {}
-
-pub type HostCapFn = Box<dyn FnMut(&mut Vm, HostCap, &[Value]) -> Result<Value, Value>>;
-pub type PrintSinkFn = Box<dyn FnMut(&str)>;
-pub type EvalCompilerFn = Box<dyn FnMut(&mut Vm, &str) -> Result<Value, Value>>;
-
-/// Outcome of a stepped/resumable execution (`run_module_stepped` / `resume_with_fuel`).
-#[derive(Copy, Clone, Debug)]
-pub enum RunOutcome {
-    Completed(Value),
-    OutOfFuel,
-}
-
-pub struct VmConfig {
-    pub max_heap_bytes: usize,
-    pub fuel_budget: u64,
-    pub nested_overdraw_cap: u64,
-    pub lockdown: bool,
-    pub allow_eval: bool,
-    pub host_env: HostEnv,
-}
-
-impl Default for VmConfig {
-    fn default() -> Self {
-        Self {
-            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
-            fuel_budget: u64::MAX,
-            nested_overdraw_cap: DEFAULT_NESTED_OVERDRAW_CAP,
-            lockdown: true,
-            allow_eval: false,
-            host_env: HostEnv::default(),
-        }
-    }
-}
+include!("vm_config.rs");
 
 unsafe extern "C" {
     pub(crate) fn ibex_dispatch_enter(
@@ -515,15 +304,17 @@ pub struct Vm {
     pub(crate) regexp_lit_cache_gc: u64,
     pub(crate) last_template_id: u64,
     pub(crate) regexp_scratch: Option<crate::regexp_exec::ExecScratch>,
+    pub(crate) external_natives: Vec<crate::host::ExternalNativeEntry>,
+    pub(crate) join: crate::array_generic::JoinState,
 }
 
 impl Vm {
     /// Allocate an uninitialized VM shell (used by `snapshot::restore_snapshot`).
     pub fn new_empty(cfg: VmConfig) -> Result<Self, VmError> {
-        let heap = Heap::new(cfg.max_heap_bytes)
-            .map_err(|e| VmError::Internal(e.to_owned()))?;
+        let heap = Heap::new(cfg.max_heap_bytes).map_err(|e| VmError::Internal(e.to_owned()))?;
         let mut reg_stack = vec![Value(0); DEFAULT_REG_STACK_LEN].into_boxed_slice();
-        let mut frames = vec![CallFrame::zeroed(); DEFAULT_MAX_FRAMES].into_boxed_slice();
+        let max_frames = cfg.max_frames.clamp(8, DEFAULT_MAX_FRAMES);
+        let mut frames = vec![CallFrame::zeroed(); max_frames].into_boxed_slice();
         let cage_base = heap.cage_base();
         let nursery_start = heap.nursery_start;
         let nursery_end = heap.nursery_end;
@@ -619,6 +410,7 @@ impl Vm {
                 empty_str: HeapPtr32::NULL,
                 ascii_chars,
                 iter_proto: HeapPtr32::NULL,
+                host_slots: HeapPtr32::NULL,
                 web_slots: [Value::UNDEFINED; 4],
                 abort_signal_atom: 0,
             },
@@ -683,6 +475,15 @@ impl Vm {
             regexp_lit_cache_gc: u64::MAX,
             last_template_id: 0,
             regexp_scratch: Some(crate::regexp_exec::ExecScratch::default()),
+            external_natives: cfg
+                .external_natives
+                .into_iter()
+                .map(|(name, func)| crate::host::ExternalNativeEntry {
+                    name: Some(name),
+                    func,
+                })
+                .collect(),
+            join: crate::array_generic::JoinState::default(),
         })
     }
 
@@ -809,8 +610,15 @@ impl Vm {
     #[inline(always)]
     pub fn sync_state_from_heap(&mut self) {
         self.state.nursery_ptr = self.heap.nursery_ptr;
-        let rem = self.heap.max_heap_bytes.saturating_sub(self.heap.charged_bytes());
-        self.state.nursery_end = self.heap.nursery_end.min(self.heap.nursery_ptr.saturating_add(rem.min(u32::MAX as usize) as u32));
+        let rem = self
+            .heap
+            .max_heap_bytes
+            .saturating_sub(self.heap.charged_bytes());
+        self.state.nursery_end = self.heap.nursery_end.min(
+            self.heap
+                .nursery_ptr
+                .saturating_add(rem.min(u32::MAX as usize) as u32),
+        );
         self.state.cage_base = self.heap.cage_base();
         self.state.global_obj = self.roots.intrinsics.global_obj;
         self.state.object_proto = self.roots.intrinsics.object_proto;
@@ -834,7 +642,10 @@ impl Vm {
     pub fn alloc_external_gc(&mut self, data: Box<[u8]>) -> Result<(u32, *const u8), OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let res = self.heap.alloc_external_gc(data, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
+        let res = self
+            .heap
+            .alloc_external_gc(data, &mut self.roots)
+            .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -851,9 +662,12 @@ impl Vm {
     /// Charge any pending `AtomTable`, `ShapeTable`, and `SymbolTable` growth to `Heap::charge_aux`, latching `DISPATCH_OOM` on failure.
     #[inline]
     pub(crate) fn sync_atom_aux_bytes(&mut self) -> Result<(), OutOfMemory> {
-        self.roots.atoms.sync_to_heap(&mut self.heap).inspect_err(|_| {
-            self.state.status = DISPATCH_OOM;
-        })?;
+        self.roots
+            .atoms
+            .sync_to_heap(&mut self.heap)
+            .inspect_err(|_| {
+                self.state.status = DISPATCH_OOM;
+            })?;
         self.shapes.sync_to_heap(&mut self.heap).inspect_err(|_| {
             self.state.status = DISPATCH_OOM;
         })?;
@@ -867,7 +681,10 @@ impl Vm {
         self.sync_heap_from_state();
         self.sync_atom_aux_bytes()?;
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = self.heap.alloc_gc(size, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
+        let ptr = self
+            .heap
+            .alloc_gc(size, &mut self.roots)
+            .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             // Invalidate any prototype-holder PIC entries whose HeapPtr32 moved during GC.
             self.shapes.bump_proto_epoch();
@@ -912,7 +729,8 @@ impl Vm {
     pub fn alloc_str(&mut self, s: &str) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = alloc_rust_string(&mut self.heap, s, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
+        let ptr = alloc_rust_string(&mut self.heap, s, &mut self.roots)
+            .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -923,7 +741,8 @@ impl Vm {
     pub fn alloc_ascii(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = alloc_ascii_string(&mut self.heap, bytes, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
+        let ptr = alloc_ascii_string(&mut self.heap, bytes, &mut self.roots)
+            .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -936,7 +755,10 @@ impl Vm {
     #[inline]
     pub fn alloc_ascii_fast(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
         let len = bytes.len();
-        if !self.heap.gc_stress && !self.heap.is_poisoned() && len <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
+        if !self.heap.gc_stress
+            && !self.heap.is_poisoned()
+            && len <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32)
+        {
             let sz = ibex_heap::string_inline_size(len) as u32;
             let next = self.state.nursery_ptr.wrapping_add(sz);
             if next <= self.state.nursery_end {
@@ -965,7 +787,8 @@ impl Vm {
     pub fn alloc_ascii_owned(&mut self, bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = alloc_ascii_owned(&mut self.heap, bytes, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
+        let ptr = alloc_ascii_owned(&mut self.heap, bytes, &mut self.roots)
+            .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -976,7 +799,8 @@ impl Vm {
     pub fn alloc_utf16_raw(&mut self, raw_bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = alloc_utf16_raw_bytes(&mut self.heap, raw_bytes, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
+        let ptr = alloc_utf16_raw_bytes(&mut self.heap, raw_bytes, &mut self.roots)
+            .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -987,7 +811,8 @@ impl Vm {
     pub fn alloc_utf16(&mut self, units: &[u16]) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
-        let ptr = alloc_utf16_string(&mut self.heap, units, &mut self.roots).inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
+        let ptr = alloc_utf16_string(&mut self.heap, units, &mut self.roots)
+            .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
@@ -1078,11 +903,20 @@ impl Vm {
         // Freeze all intrinsic callables/objects installed on globalThis, then harden globalThis bindings.
         let g = self.roots.intrinsics.global_obj;
         if !g.is_null() {
-            let g_shape = unsafe { (*(self.heap.ptr_to_raw(g) as *const ibex_heap::ObjectCell)).header.extra };
+            let g_shape = unsafe {
+                (*(self.heap.ptr_to_raw(g) as *const ibex_heap::ObjectCell))
+                    .header
+                    .extra
+            };
             for (_, desc) in self.shapes.own_keys_in_order(g_shape) {
-                if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 { continue; }
+                if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+                    continue;
+                }
                 let v = object::read_own_slot(self, g, desc.slot);
-                if v.is_object() && let Some(child) = v.as_ptr() && child != g {
+                if v.is_object()
+                    && let Some(child) = v.as_ptr()
+                    && child != g
+                {
                     object::freeze_intrinsic(self, child);
                 }
             }
@@ -1189,27 +1023,49 @@ impl Vm {
 
     /// Invoke any callable JS `Value` via `[[Call]]` (rejecting class constructors).
     #[inline]
-    pub fn call_value(&mut self, callee: Value, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    pub fn call_value(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, Value> {
         self.call_value_inner(callee, this_val, args, false)
     }
     /// Invoke a constructor (`new` / `super()`) preserving `this_val` and allowing class constructors.
     #[inline]
-    pub fn construct_closure(&mut self, callee: Value, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    pub fn construct_closure(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, Value> {
         self.call_value_inner(callee, this_val, args, true)
     }
-    fn call_value_inner(&mut self, callee: Value, this_val: Value, args: &[Value], allow_class_ctor: bool) -> Result<Value, Value> {
-        if !callee.is_object() { return Err(self.make_type_error("value is not a function")); }
+    fn call_value_inner(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+        allow_class_ctor: bool,
+    ) -> Result<Value, Value> {
+        if !callee.is_object() {
+            return Err(self.make_type_error("value is not a function"));
+        }
         let saved = self.push_root(callee);
         self.push_root(this_val);
         let arg_base = self.roots.handles.len();
-        for &a in args { self.push_root(a); }
+        for &a in args {
+            self.push_root(a);
+        }
         let ptr = self.root_at(saved).as_ptr().unwrap();
         let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
         let n = args.len();
         let mut stack_args = [Value::UNDEFINED; 8];
         let heap_args: Vec<Value>;
         let live_args: &[Value] = if n <= 8 {
-            for (i, slot) in stack_args.iter_mut().enumerate().take(n) { *slot = self.root_at(arg_base + i); }
+            for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+                *slot = self.root_at(arg_base + i);
+            }
             &stack_args[..n]
         } else {
             heap_args = (0..n).map(|i| self.root_at(arg_base + i)).collect();
@@ -1227,7 +1083,9 @@ impl Vm {
                     && (fm.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0
                 {
                     self.pop_roots(saved);
-                    return Err(self.make_type_error("Class constructor cannot be invoked without 'new'"));
+                    return Err(
+                        self.make_type_error("Class constructor cannot be invoked without 'new'")
+                    );
                 }
                 let code_ptr = match self.ensure_verified_in(mod_id, fn_id) {
                     Ok(p) => p,
@@ -1238,8 +1096,14 @@ impl Vm {
                 };
                 let live_callee = self.root_at(saved);
                 let live_this = self.root_at(saved + 1);
-                match self.enter_closure_in(mod_id, fn_id, code_ptr, live_callee, live_this, live_args)
-                {
+                match self.enter_closure_in(
+                    mod_id,
+                    fn_id,
+                    code_ptr,
+                    live_callee,
+                    live_this,
+                    live_args,
+                ) {
                     Ok(v) => Ok(v),
                     Err(VmError::Thrown(_)) => Err(self.roots.pending_exception),
                     Err(VmError::BudgetExceeded) => {
@@ -1261,7 +1125,9 @@ impl Vm {
                 let bid = BuiltinId::from_u32(extra);
                 if allow_class_ctor {
                     let live_this = self.root_at(saved + 1);
-                    crate::object_es2024::construct_native_builtin(self, bid, aux, name_str, live_this, live_args, bound_cap)
+                    crate::object_es2024::construct_native_builtin(
+                        self, bid, aux, name_str, live_this, live_args, bound_cap,
+                    )
                 } else if bid.requires_new() {
                     Err(self.make_type_error("Class constructor cannot be invoked without 'new'"))
                 } else {
@@ -1288,8 +1154,15 @@ impl Vm {
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, VmError> {
-        match self.enter_closure_inner(mod_id, fn_id, code_ptr, closure_val, this_val, args, false)?
-        {
+        match self.enter_closure_inner(
+            mod_id,
+            fn_id,
+            code_ptr,
+            closure_val,
+            this_val,
+            args,
+            false,
+        )? {
             RunOutcome::Completed(v) => Ok(v),
             RunOutcome::OutOfFuel => Err(VmError::BudgetExceeded),
         }
@@ -1306,7 +1179,7 @@ impl Vm {
         args: &[Value],
         allow_pause: bool,
     ) -> Result<RunOutcome, VmError> {
-        if self.heap.is_poisoned() {
+        if self.memory_exhausted() {
             return Err(VmError::OutOfMemory);
         }
         let (num_regs, ics_ptr, aot_fn) = {
@@ -1340,7 +1213,9 @@ impl Vm {
         {
             let err = self.make_range_error("Maximum call stack size exceeded");
             self.roots.pending_exception = err;
-            return Err(VmError::Thrown("RangeError: Maximum call stack size exceeded".into()));
+            return Err(VmError::Thrown(
+                "RangeError: Maximum call stack size exceeded".into(),
+            ));
         }
 
         // Preserve all incoming arguments (including rest args beyond num_regs) and clear tail slots.
@@ -1454,7 +1329,12 @@ impl Vm {
             self.nested_rust_depth -= 1;
         }
 
-        if status == DISPATCH_BUDGET && allow_pause && prev_active == 0 && !self.overdraw_exceeded && !self.timed_out {
+        if status == DISPATCH_BUDGET
+            && allow_pause
+            && prev_active == 0
+            && !self.overdraw_exceeded
+            && !self.timed_out
+        {
             self.pause_pending = false;
             return Ok(RunOutcome::OutOfFuel);
         }
@@ -1481,8 +1361,8 @@ impl Vm {
             DISPATCH_THROW => {
                 let exc = self.state.exception;
                 self.roots.pending_exception = exc;
-                let msg = self.format_value(exc);
-                Err(VmError::Thrown(msg))
+                // Callers that catch it run no guest `toString`; reporters call `report_thrown`.
+                Err(VmError::Thrown(String::new()))
             }
             DISPATCH_OOM => Err(VmError::OutOfMemory),
             DISPATCH_BUDGET => {
@@ -1493,7 +1373,9 @@ impl Vm {
                 Err(VmError::BudgetExceeded)
             }
             DISPATCH_VERIFY_ERR => Err(VmError::Verify("bytecode verification failed".into())),
-            other => Err(VmError::Internal(format!("unexpected dispatch status {other}"))),
+            other => Err(VmError::Internal(format!(
+                "unexpected dispatch status {other}"
+            ))),
         }
     }
 }

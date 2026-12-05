@@ -61,6 +61,8 @@ pub mod typed_array_es2024;
 pub mod typed_array_methods;
 pub mod vm;
 pub mod weakref;
+#[cfg(feature = "web-apis")]
+pub mod web_apis;
 
 #[cfg(test)]
 mod object_tests;
@@ -310,7 +312,9 @@ mod tests {
             Ok(Value::from_f64(n * 2.0))
         }));
         let cap_fn = make_host_cap_fn(&mut vm, "hostDouble", HostCap(42)).unwrap();
-        let r = vm.call_value(cap_fn, Value::UNDEFINED, &[Value::from_f64(21.0)]).unwrap();
+        let r = vm
+            .call_value(cap_fn, Value::UNDEFINED, &[Value::from_f64(21.0)])
+            .unwrap();
         assert_eq!(r.as_f64(), Some(42.0));
         assert_eq!(*called.lock().unwrap(), vec![(42, 21.0)]);
     }
@@ -336,7 +340,8 @@ mod tests {
         let repl = Value::from_string(vm.alloc_str("$2:$<w>").unwrap());
         let s_live = vm.root_at(r_s);
         let re_live = vm.root_at(r_re);
-        let replaced = regexp_js::string_replace_regexp(&mut vm, s_live, re_live, repl, false).unwrap();
+        let replaced =
+            regexp_js::string_replace_regexp(&mut vm, s_live, re_live, repl, false).unwrap();
         assert_eq!(vm.format_value(replaced), "12:foo 34:bar");
         vm.pop_roots(r_re);
 
@@ -353,12 +358,16 @@ mod tests {
         let m = collections::builtin_map_ctor(&mut vm, &[]).unwrap();
         let r_m = vm.push_root(m);
         let m1 = vm.root_at(r_m);
-        let _ = collections::builtin_map_method(&mut vm, m1, &[Value::NAN, Value::from_f64(77.0)], 1)
-            .unwrap();
+        let _ =
+            collections::builtin_map_method(&mut vm, m1, &[Value::NAN, Value::from_f64(77.0)], 1)
+                .unwrap();
         let m2 = vm.root_at(r_m);
         let got = collections::builtin_map_method(&mut vm, m2, &[Value::NAN], 0).unwrap();
         assert_eq!(got.as_f64(), Some(77.0));
-        assert_eq!(collections::collection_size(&vm, vm.root_at(r_m).as_ptr().unwrap()), 1);
+        assert_eq!(
+            collections::collection_size(&vm, vm.root_at(r_m).as_ptr().unwrap()),
+            1
+        );
 
         // 4. Promise.resolve + .then + microtask drain
         let p = promise::builtin_promise_resolve(&mut vm, &[Value::from_f64(21.0)]).unwrap();
@@ -366,7 +375,8 @@ mod tests {
         let r_p2 = vm.push_root(p2);
         vm.drain_microtasks().unwrap();
         let state = unsafe {
-            (*(vm.heap.ptr_to_raw(vm.root_at(r_p2).as_ptr().unwrap()) as *const ibex_heap::PromiseCell))
+            (*(vm.heap.ptr_to_raw(vm.root_at(r_p2).as_ptr().unwrap())
+                as *const ibex_heap::PromiseCell))
                 .header
                 .aux()
         };
@@ -533,11 +543,23 @@ mod tests {
         let mut em = Emitter::new();
         // 1. NewClosure1 with SMI (10) + dst==uv aliasing
         em.emit_u8_i8(Opcode::LoadI8, 0, 10);
-        em.emit_raw(&[Opcode::NewClosure1 as u8, 0, f_uv as u8, (f_uv >> 8) as u8, 0]);
+        em.emit_raw(&[
+            Opcode::NewClosure1 as u8,
+            0,
+            f_uv as u8,
+            (f_uv >> 8) as u8,
+            0,
+        ]);
         em.emit_u8_u8(Opcode::Call0, 1, 0); // r1 = 10
         // 2. NewClosure1 with non-SMI double (3.25) -> boxes double cleanly
         em.emit_u8_u16(Opcode::LoadConstF64, 7, c_pi);
-        em.emit_raw(&[Opcode::NewClosure1 as u8, 2, f_uv as u8, (f_uv >> 8) as u8, 7]);
+        em.emit_raw(&[
+            Opcode::NewClosure1 as u8,
+            2,
+            f_uv as u8,
+            (f_uv >> 8) as u8,
+            7,
+        ]);
         em.emit_u8_u8(Opcode::Call0, 3, 2); // r3 = 3.25
         em.emit_u8_u8_u8(Opcode::AddN, 1, 1, 3); // r1 = 13.25
         // 3. Call3 on f_add3(1, 2, 4) -> 7

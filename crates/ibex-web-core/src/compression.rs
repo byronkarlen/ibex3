@@ -21,7 +21,7 @@ use ibex_vm::{Vm, VmError, register_named_external_native};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 const OP_COMP_NEW: u16 = 1;
 const OP_COMP_WRITE: u16 = 2;
@@ -31,7 +31,6 @@ const HOST_EXT_SLOT_COMPRESSION: usize = 2;
 
 static WEB_COMPRESSION_IBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web_compression.ibc"));
-static COMP_MOD_ID: OnceLock<u16> = OnceLock::new();
 static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
 struct CodecTable(Mutex<HashMap<u64, StreamCodec>>);
@@ -50,9 +49,8 @@ fn vm_codecs(vm: &Vm) -> Arc<CodecTable> {
     tbl
 }
 
-fn comp_mod_id() -> u16 {
-    *COMP_MOD_ID
-        .get_or_init(|| register_named_external_native("ibex-web-core/compression", dispatch))
+fn comp_mod_id(vm: &mut Vm) -> u16 {
+    register_named_external_native(vm, "ibex-web-core/compression", dispatch)
 }
 
 enum StreamCodec {
@@ -83,9 +81,18 @@ impl StreamCodec {
             return Ok(Vec::new());
         }
         match self {
-            Self::GzEnc(w) => { w.write_all(chunk)?; Ok(std::mem::take(w.get_mut())) }
-            Self::ZlibEnc(w) => { w.write_all(chunk)?; Ok(std::mem::take(w.get_mut())) }
-            Self::RawEnc(w) => { w.write_all(chunk)?; Ok(std::mem::take(w.get_mut())) }
+            Self::GzEnc(w) => {
+                w.write_all(chunk)?;
+                Ok(std::mem::take(w.get_mut()))
+            }
+            Self::ZlibEnc(w) => {
+                w.write_all(chunk)?;
+                Ok(std::mem::take(w.get_mut()))
+            }
+            Self::RawEnc(w) => {
+                w.write_all(chunk)?;
+                Ok(std::mem::take(w.get_mut()))
+            }
             Self::GzDec(w) => {
                 w.write_all(chunk)?;
                 if w.header().is_some() {
@@ -93,8 +100,16 @@ impl StreamCodec {
                 }
                 Ok(std::mem::take(w.get_mut()))
             }
-            Self::ZlibDec(w) => { w.write_all(chunk)?; w.flush()?; Ok(std::mem::take(w.get_mut())) }
-            Self::RawDec(w) => { w.write_all(chunk)?; w.flush()?; Ok(std::mem::take(w.get_mut())) }
+            Self::ZlibDec(w) => {
+                w.write_all(chunk)?;
+                w.flush()?;
+                Ok(std::mem::take(w.get_mut()))
+            }
+            Self::RawDec(w) => {
+                w.write_all(chunk)?;
+                w.flush()?;
+                Ok(std::mem::take(w.get_mut()))
+            }
         }
     }
 
@@ -182,7 +197,9 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let is_compress = arg(0).as_bool().unwrap_or(false);
             let format = to_string_val(vm, arg(1))?;
             let Some(codec) = StreamCodec::new(is_compress, &format) else {
-                return Err(vm.make_type_error(&format!("Unsupported compression format: '{format}'")));
+                return Err(
+                    vm.make_type_error(&format!("Unsupported compression format: '{format}'"))
+                );
             };
             let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
             vm_codecs(vm).0.lock().unwrap().insert(id, codec);
@@ -197,7 +214,10 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 let mut map = tbl.0.lock().unwrap();
                 match map.get_mut(&id) {
                     Some(codec) => codec.write_chunk(&bytes),
-                    None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream is closed")),
+                    None => Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "stream is closed",
+                    )),
                 }
             };
             match res {
@@ -233,7 +253,7 @@ pub fn install_compression(vm: &mut Vm) -> Result<(), VmError> {
     if vm.web_slot(WEB_SLOT_FETCH).is_undefined() {
         crate::install_web_fetch(vm)?;
     }
-    let mod_id = comp_mod_id();
+    let mod_id = comp_mod_id(vm);
     let bridge =
         alloc_object_with_proto(vm, HeapPtr32::NULL, 4).map_err(|_| VmError::OutOfMemory)?;
     let r_b = vm.push_root(Value::from_object(bridge));

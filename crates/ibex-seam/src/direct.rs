@@ -7,7 +7,9 @@
 //! @ref LLP 0006.001#4-direct-marshaling-phase-1---contract-row-zero-copy-seam-phase-2 — direct JSON-free value helpers
 
 use crate::{SeamError, intern_host_string};
-use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, ElementsKind, TypedArrayCell, TypedArrayKind};
+use ibex_heap::{
+    ArrayBufferCell, CellHeader, CellKind, ElementsKind, TypedArrayCell, TypedArrayKind,
+};
 use ibex_value::Value;
 use ibex_vm::descriptor::order_own_prop_keys;
 use ibex_vm::object::{
@@ -182,10 +184,14 @@ pub fn read_uint8_bytes(vm: &Vm, val: Value) -> Option<Vec<u8>> {
     match hdr.kind() {
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(raw as *const TypedArrayCell) };
-            if is_typed_array_detached(vm, ta) || ta.byte_len == 0 || ta.data_ptr.is_null() {
+            if is_typed_array_detached(vm, ta) || ta.data_ptr.is_null() {
                 return Some(Vec::new());
             }
-            let slice = unsafe { core::slice::from_raw_parts(ta.data_ptr, ta.byte_len as usize) };
+            let byte_len = ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta);
+            if byte_len == 0 {
+                return Some(Vec::new());
+            }
+            let slice = unsafe { core::slice::from_raw_parts(ta.data_ptr, byte_len) };
             Some(slice.to_vec())
         }
         Some(CellKind::ArrayBuffer) => {
@@ -446,7 +452,10 @@ mod tests {
             let ta = scope
                 .alloc_uint8_array(&[10, 20, 30, 40], BufferOwnership::DetachedOnReturn)
                 .unwrap();
-            assert_eq!(read_uint8_bytes(scope.vm_ref(), ta), Some(vec![10, 20, 30, 40]));
+            assert_eq!(
+                read_uint8_bytes(scope.vm_ref(), ta),
+                Some(vec![10, 20, 30, 40])
+            );
             scope.vm().set_global("borrowed", ta).unwrap();
             assert_eq!(scope.tracked_count(), 1);
         });
@@ -481,15 +490,22 @@ mod tests {
             ("count".into(), DynamicValue::Int64(42)),
             ("ok".into(), DynamicValue::Bool(true)),
             ("empty".into(), DynamicValue::Null),
-            ("bytes".into(), DynamicValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef])),
+            (
+                "bytes".into(),
+                DynamicValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]),
+            ),
             (
                 "list".into(),
-                DynamicValue::Array(vec![DynamicValue::Number(1.5), DynamicValue::String("x".into())]),
+                DynamicValue::Array(vec![
+                    DynamicValue::Number(1.5),
+                    DynamicValue::String("x".into()),
+                ]),
             ),
         ]);
 
         let roundtrip = with_detached_buffers(&mut vm, |scope| {
-            let js_val = write_dynamic_value(scope, &input, BufferOwnership::DetachedOnReturn).unwrap();
+            let js_val =
+                write_dynamic_value(scope, &input, BufferOwnership::DetachedOnReturn).unwrap();
             read_dynamic_value(scope.vm_ref(), js_val).unwrap()
         });
         assert_eq!(
@@ -499,7 +515,10 @@ mod tests {
                 ("count".into(), DynamicValue::Number(42.0)),
                 ("ok".into(), DynamicValue::Bool(true)),
                 ("empty".into(), DynamicValue::Null),
-                ("bytes".into(), DynamicValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef])),
+                (
+                    "bytes".into(),
+                    DynamicValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef])
+                ),
                 (
                     "list".into(),
                     DynamicValue::Array(vec![
@@ -514,11 +533,17 @@ mod tests {
         let big = "a".repeat(256 * 1024);
         let mut oom = false;
         for _ in 0..32 {
-            if matches!(intern_host_string(&mut vm, &big), Err(SeamError::OutOfMemory)) {
+            if matches!(
+                intern_host_string(&mut vm, &big),
+                Err(SeamError::OutOfMemory)
+            ) {
                 oom = true;
                 break;
             }
         }
-        assert!(oom, "intern_host_string must enforce max_heap_bytes via cap-checked HostArena");
+        assert!(
+            oom,
+            "intern_host_string must enforce max_heap_bytes via cap-checked HostArena"
+        );
     }
 }

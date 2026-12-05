@@ -289,7 +289,10 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 let denied = {
                     let mut guard = st.lock().unwrap();
                     let cap_id = guard.open_caps.get(&id).copied().unwrap_or(fallback_cap);
-                    guard.actions.on_send_binary_with_cap(cap_id, id, bytes).err()
+                    guard
+                        .actions
+                        .on_send_binary_with_cap(cap_id, id, bytes)
+                        .err()
                 };
                 if let Some(err) = denied {
                     return Err(vm.make_cap_denied_error(err.reason, "exact:ws", &err.message));
@@ -334,8 +337,9 @@ pub fn install_websocket_with_options(
     }
     set_websocket_host(vm, actions);
 
-    let mod_id = web_ws_mod_id();
-    let bridge = alloc_object_with_proto(vm, HeapPtr32::NULL, 12).map_err(|_| VmError::OutOfMemory)?;
+    let mod_id = web_ws_mod_id(vm);
+    let bridge =
+        alloc_object_with_proto(vm, HeapPtr32::NULL, 12).map_err(|_| VmError::OutOfMemory)?;
     let r_b = vm.push_root(Value::from_object(bridge));
     crate::def_val(
         vm,
@@ -355,7 +359,9 @@ pub fn install_websocket_with_options(
     ] {
         def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), name, mod_id, op)?;
     }
-    let ns = vm.run_module(WEBSOCKET_IBC.to_vec()).inspect_err(|_| vm.pop_roots(r_b))?;
+    let ns = vm
+        .run_module(WEBSOCKET_IBC.to_vec())
+        .inspect_err(|_| vm.pop_roots(r_b))?;
     let r_ns = vm.push_root(ns);
     let a_init = vm.roots.atoms.intern("init");
     let init_fn = get_prop_by_atom(vm, vm.root_at(r_ns), a_init);
@@ -405,7 +411,11 @@ pub fn ws_create_instance_with_cap(
     let func = get_prop_by_atom(vm, slot, a);
     let a0 = args[0];
     let a1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    vm.call_value(func, Value::UNDEFINED, &[a0, a1, Value::from_f64(cap_id as f64)])
+    vm.call_value(
+        func,
+        Value::UNDEFINED,
+        &[a0, a1, Value::from_f64(cap_id as f64)],
+    )
 }
 
 /// Return the installed `WebSocket.prototype` object (or `Value::UNDEFINED` if Tier 3 is not
@@ -458,7 +468,9 @@ pub fn unregister_websocket_host(vm: &Vm) {
 fn call_ws_deliver(vm: &mut Vm, method: &str, args: &[Value]) -> Result<(), VmError> {
     let slot = vm.web_slot(WEB_SLOT_WS);
     if slot.is_undefined() {
-        return Err(VmError::Internal("install_websocket must be called first".into()));
+        return Err(VmError::Internal(
+            "install_websocket must be called first".into(),
+        ));
     }
     let a = vm.roots.atoms.intern(method);
     let func = get_prop_by_atom(vm, slot, a);
@@ -467,13 +479,28 @@ fn call_ws_deliver(vm: &mut Vm, method: &str, args: &[Value]) -> Result<(), VmEr
         .map_err(|e| VmError::Thrown(vm.format_value(e)))
 }
 
-pub fn ws_deliver_open(vm: &mut Vm, ws_id: u64, protocol: &str, extensions: &str) -> Result<(), VmError> {
+pub fn ws_deliver_open(
+    vm: &mut Vm,
+    ws_id: u64,
+    protocol: &str,
+    extensions: &str,
+) -> Result<(), VmError> {
     let mut scope = vm.root_scope();
-    let ps = scope.vm().alloc_str(protocol).map_err(|_| VmError::OutOfMemory)?;
+    let ps = scope
+        .vm()
+        .alloc_str(protocol)
+        .map_err(|_| VmError::OutOfMemory)?;
     let h_p = scope.root(Value::from_string(ps));
-    let es = scope.vm().alloc_str(extensions).map_err(|_| VmError::OutOfMemory)?;
+    let es = scope
+        .vm()
+        .alloc_str(extensions)
+        .map_err(|_| VmError::OutOfMemory)?;
     let h_e = scope.root(Value::from_string(es));
-    let args = [Value::from_f64(ws_id as f64), scope.get(h_p), scope.get(h_e)];
+    let args = [
+        Value::from_f64(ws_id as f64),
+        scope.get(h_p),
+        scope.get(h_e),
+    ];
     call_ws_deliver(scope.vm(), "wsDeliverOpen", &args)
 }
 
@@ -498,7 +525,10 @@ pub fn ws_deliver_text_checked(vm: &mut Vm, ws_id: u64, text: &str) -> Result<bo
         return Ok(false);
     }
     let mut scope = vm.root_scope();
-    let ts = scope.vm().alloc_str(text).map_err(|_| VmError::OutOfMemory)?;
+    let ts = scope
+        .vm()
+        .alloc_str(text)
+        .map_err(|_| VmError::OutOfMemory)?;
     let h_t = scope.root(Value::from_string(ts));
     let args = [Value::from_f64(ws_id as f64), scope.get(h_t)];
     call_ws_deliver(scope.vm(), "wsDeliverText", &args)?;
@@ -558,7 +588,10 @@ pub fn ws_deliver_close(
         vm.abort_hooks.dec_live_resources();
     }
     let mut scope = vm.root_scope();
-    let rs = scope.vm().alloc_str(reason).map_err(|_| VmError::OutOfMemory)?;
+    let rs = scope
+        .vm()
+        .alloc_str(reason)
+        .map_err(|_| VmError::OutOfMemory)?;
     let h_r = scope.root(Value::from_string(rs));
     let args = [
         Value::from_f64(ws_id as f64),

@@ -5,9 +5,9 @@
 
 use crate::json::{json_parse, json_parse_with_reviver, json_stringify_full};
 use crate::object::{
-    alloc_array, alloc_array_buffer, alloc_native_fn, alloc_object_with_proto,
-    array_get, array_len, array_push, array_set_length,
-    get_prop_by_atom, prototype_of, to_int32, value_to_number,
+    alloc_array, alloc_array_buffer, alloc_native_fn, alloc_object_with_proto, array_get,
+    array_len, array_push, array_set_length, get_prop_by_atom, prototype_of, to_int32,
+    value_to_number,
 };
 use crate::string::{heap_string_to_rust, value_to_bool};
 use crate::vm::Vm;
@@ -64,13 +64,7 @@ pub fn call_builtin(
     match id {
         BuiltinId::Noop => Ok(Value::UNDEFINED),
         BuiltinId::Print => {
-            let mut out = String::new();
-            for (i, &a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                out.push_str(&vm.format_value(a));
-            }
+            let out = vm.format_diagnostic_line(args);
             if let Some(ref mut sink) = vm.print_sink {
                 sink(&out);
             } else {
@@ -88,8 +82,12 @@ pub fn call_builtin(
         BuiltinId::DateNow => Ok(Value::from_f64(vm.host_env.clock.now_ms() as f64)),
         BuiltinId::ParseInt => crate::es2024_wave2::builtin_parse_int(vm, arg0, arg1),
         BuiltinId::ParseFloat => crate::es2024_wave::builtin_parse_float(vm, arg0),
-        BuiltinId::GlobalIsNaN => Ok(Value::from_bool(crate::coerce::to_number(vm, arg0)?.is_nan())),
-        BuiltinId::GlobalIsFinite => Ok(Value::from_bool(crate::coerce::to_number(vm, arg0)?.is_finite())),
+        BuiltinId::GlobalIsNaN => Ok(Value::from_bool(
+            crate::coerce::to_number(vm, arg0)?.is_nan(),
+        )),
+        BuiltinId::GlobalIsFinite => Ok(Value::from_bool(
+            crate::coerce::to_number(vm, arg0)?.is_finite(),
+        )),
         BuiltinId::InvokeHostCap => {
             let cap = HostCap(bound_cap);
             let Some(mut handler) = vm.host_cap_handler.take() else {
@@ -102,7 +100,7 @@ pub fn call_builtin(
         BuiltinId::InvokeExternalNative => {
             let mod_id = (bound_cap >> 16) as usize;
             let op_id = (bound_cap & 0xFFFF) as u16;
-            match crate::host::lookup_external_native(mod_id) {
+            match crate::host::lookup_external_native(vm, mod_id) {
                 Some(f) => f(vm, this_val, args, op_id),
                 None => Err(vm.make_type_error("unregistered external native function")),
             }
@@ -141,7 +139,11 @@ pub fn call_builtin(
                 return crate::proxy::proxy_get_proto(vm, arg0.as_ptr().unwrap());
             }
             let p = prototype_of(vm, arg0);
-            Ok(if p.is_null() { Value::NULL } else { Value::from_object(p) })
+            Ok(if p.is_null() {
+                Value::NULL
+            } else {
+                Value::from_object(p)
+            })
         }
         BuiltinId::ObjectHasOwn => {
             let obj = crate::es2024_ops::to_object(vm, arg0)?;
@@ -150,7 +152,8 @@ pub fn call_builtin(
             let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), arg1)?;
             let ov = scope.get(h_obj);
             if crate::proxy::is_proxy(scope.vm_ref(), ov) {
-                let d = crate::proxy::proxy_get_own_prop_desc(scope.vm(), ov.as_ptr().unwrap(), atom)?;
+                let d =
+                    crate::proxy::proxy_get_own_prop_desc(scope.vm(), ov.as_ptr().unwrap(), atom)?;
                 return Ok(Value::from_bool(!d.is_undefined()));
             }
             let key_s = scope.vm_ref().roots.atoms.get_str(atom).to_owned();
@@ -158,11 +161,18 @@ pub fn call_builtin(
                 Value::from_symbol(sym)
             } else {
                 Value::from_string(
-                    scope.vm().alloc_str(&key_s).map_err(|_| scope.vm().make_range_error("oom"))?,
+                    scope
+                        .vm()
+                        .alloc_str(&key_s)
+                        .map_err(|_| scope.vm().make_range_error("oom"))?,
                 )
             };
             let ov = scope.get(h_obj);
-            Ok(Value::from_bool(crate::descriptor::has_own_property(scope.vm(), ov, k_val)))
+            Ok(Value::from_bool(crate::descriptor::has_own_property(
+                scope.vm(),
+                ov,
+                k_val,
+            )))
         }
         BuiltinId::ObjectProtoHasOwn => {
             let mut scope = vm.root_scope();
@@ -172,7 +182,8 @@ pub fn call_builtin(
             let obj = crate::es2024_ops::to_object(scope.vm(), tv)?;
             let h_obj = scope.root(obj);
             if crate::proxy::is_proxy(scope.vm_ref(), obj) {
-                let d = crate::proxy::proxy_get_own_prop_desc(scope.vm(), obj.as_ptr().unwrap(), atom)?;
+                let d =
+                    crate::proxy::proxy_get_own_prop_desc(scope.vm(), obj.as_ptr().unwrap(), atom)?;
                 return Ok(Value::from_bool(!d.is_undefined()));
             }
             let key_s = scope.vm_ref().roots.atoms.get_str(atom).to_owned();
@@ -180,11 +191,18 @@ pub fn call_builtin(
                 Value::from_symbol(sym)
             } else {
                 Value::from_string(
-                    scope.vm().alloc_str(&key_s).map_err(|_| scope.vm().make_range_error("oom"))?,
+                    scope
+                        .vm()
+                        .alloc_str(&key_s)
+                        .map_err(|_| scope.vm().make_range_error("oom"))?,
                 )
             };
             let ov = scope.get(h_obj);
-            Ok(Value::from_bool(crate::descriptor::has_own_property(scope.vm(), ov, k_val)))
+            Ok(Value::from_bool(crate::descriptor::has_own_property(
+                scope.vm(),
+                ov,
+                k_val,
+            )))
         }
         BuiltinId::ObjectProtoToString => {
             crate::object_es2024::builtin_object_proto_to_string(vm, this_val)
@@ -261,12 +279,10 @@ pub fn call_builtin(
             vm.pop_roots(saved);
             Ok(res)
         }
-        BuiltinId::ArrayIsArray => {
-            Ok(Value::from_bool(crate::es2024_wave2::is_array_es2024(vm, arg0)?))
-        }
-        BuiltinId::ArrayFrom => {
-            crate::es2024_wave2::builtin_array_from_es2024(vm, this_val, args)
-        }
+        BuiltinId::ArrayIsArray => Ok(Value::from_bool(crate::es2024_wave2::is_array_es2024(
+            vm, arg0,
+        )?)),
+        BuiltinId::ArrayFrom => crate::es2024_wave2::builtin_array_from_es2024(vm, this_val, args),
         BuiltinId::ArrayPush => crate::array_generic::builtin_array_push(vm, this_val, args),
         BuiltinId::ArrayPop => crate::array_generic::builtin_array_pop(vm, this_val),
         BuiltinId::ArrayShift => crate::array_generic::builtin_array_shift(vm, this_val),
@@ -318,9 +334,7 @@ pub fn call_builtin(
         BuiltinId::ArrayReduce => {
             crate::array_generic::builtin_array_reduce(vm, false, this_val, args)
         }
-        BuiltinId::ArrayConcat => {
-            crate::es2024_wave2::builtin_array_concat(vm, this_val, args)
-        }
+        BuiltinId::ArrayConcat => crate::es2024_wave2::builtin_array_concat(vm, this_val, args),
         BuiltinId::ArrayReverse => crate::array_generic::builtin_array_reverse(vm, this_val),
         BuiltinId::ArrayFill => crate::array::builtin_array_fill(vm, this_val, args),
         BuiltinId::ArraySort => crate::array_generic::builtin_array_sort(vm, this_val, args),
@@ -352,9 +366,7 @@ pub fn call_builtin(
         BuiltinId::StringToUpper => crate::string_ops::string_to_upper(vm, this_val),
         BuiltinId::StringCharAt => crate::string_ops::string_char_at(vm, this_val, arg0),
         BuiltinId::StringCharCodeAt => crate::string_ops::string_char_code_at(vm, this_val, arg0),
-        BuiltinId::StringRepeat => {
-            crate::string_es2024::builtin_string_repeat(vm, this_val, arg0)
-        }
+        BuiltinId::StringRepeat => crate::string_es2024::builtin_string_repeat(vm, this_val, arg0),
         BuiltinId::StringReplace => {
             crate::string_es2024::builtin_string_replace(vm, this_val, args)
         }
@@ -371,18 +383,22 @@ pub fn call_builtin(
             Ok(Value::from_f64(n))
         }
         BuiltinId::NumberIsNaN => Ok(Value::from_bool(arg0.as_f64().is_some_and(|n| n.is_nan()))),
-        BuiltinId::NumberIsFinite => {
-            Ok(Value::from_bool(arg0.as_f64().is_some_and(|n| n.is_finite())))
-        }
+        BuiltinId::NumberIsFinite => Ok(Value::from_bool(
+            arg0.as_f64().is_some_and(|n| n.is_finite()),
+        )),
         BuiltinId::NumberIsInteger => Ok(Value::from_bool(
-            arg0.as_f64().is_some_and(|n| n.is_finite() && n.trunc() == n),
-        )),
-        BuiltinId::NumberIsSafeInteger => Ok(Value::from_bool(
             arg0.as_f64()
-                .is_some_and(|n| n.is_finite() && n.trunc() == n && n.abs() <= 9_007_199_254_740_991.0),
+                .is_some_and(|n| n.is_finite() && n.trunc() == n),
         )),
-        BuiltinId::NumberToFixed => crate::es2024_wave2::builtin_number_to_fixed(vm, this_val, arg0),
-        BuiltinId::NumberToString => crate::es2024_wave2::builtin_number_to_string(vm, this_val, arg0),
+        BuiltinId::NumberIsSafeInteger => Ok(Value::from_bool(arg0.as_f64().is_some_and(|n| {
+            n.is_finite() && n.trunc() == n && n.abs() <= 9_007_199_254_740_991.0
+        }))),
+        BuiltinId::NumberToFixed => {
+            crate::es2024_wave2::builtin_number_to_fixed(vm, this_val, arg0)
+        }
+        BuiltinId::NumberToString => {
+            crate::es2024_wave2::builtin_number_to_string(vm, this_val, arg0)
+        }
         BuiltinId::BooleanCtor => {
             let b = unsafe { value_to_bool(vm.heap.cage_base(), arg0) };
             Ok(Value::from_bool(b))
@@ -447,7 +463,8 @@ pub fn call_builtin(
             x ^= x << 25;
             x ^= x >> 27;
             vm.rng_state = x;
-            let r = ((x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64) * (1.0 / 9007199254740992.0);
+            let r =
+                ((x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64) * (1.0 / 9007199254740992.0);
             Ok(Value::from_f64(r))
         }
         BuiltinId::MathMin | BuiltinId::MathMax => {
@@ -456,7 +473,11 @@ pub fn call_builtin(
             for &a in args {
                 vm.push_root(a);
             }
-            let mut m = if is_min { f64::INFINITY } else { f64::NEG_INFINITY };
+            let mut m = if is_min {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            };
             let mut saw_nan = false;
             for i in 0..args.len() {
                 let n = match crate::coerce::to_number(vm, vm.root_at(saved + i)) {
@@ -476,7 +497,11 @@ pub fn call_builtin(
                 }
             }
             vm.pop_roots(saved);
-            Ok(if saw_nan { Value::NAN } else { Value::from_f64(m) })
+            Ok(if saw_nan {
+                Value::NAN
+            } else {
+                Value::from_f64(m)
+            })
         }
 
         // JSON
@@ -506,7 +531,8 @@ pub fn call_builtin(
                     json_parse(vm, &s)
                 }
             } else {
-                let s = crate::coerce::to_string_val(vm, arg0).inspect_err(|_| vm.pop_roots(r_rev))?;
+                let s =
+                    crate::coerce::to_string_val(vm, arg0).inspect_err(|_| vm.pop_roots(r_rev))?;
                 json_parse(vm, &s)
             };
             let rev_live = vm.root_at(r_rev);
@@ -543,6 +569,9 @@ pub fn call_builtin(
             vm.call_value(this_val, arg0, rest)
         }
         BuiltinId::FunctionApply => {
+            if !crate::proxy::is_callable(vm, this_val) {
+                return Err(vm.make_type_error("Function.prototype.apply called on non-callable"));
+            }
             if arg1.is_undefined() || arg1.is_null() {
                 return vm.call_value(this_val, arg0, &[]);
             }
@@ -552,7 +581,7 @@ pub fn call_builtin(
             let ptr = arg1.as_ptr().unwrap();
             let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
             if hdr.kind() == Some(CellKind::Array) {
-                let len = array_len(vm, ptr);
+                let len = apply_arg_count(vm, array_len(vm, ptr) as u64)?;
                 if len <= 8 {
                     let mut buf = [Value::UNDEFINED; 8];
                     for (i, slot) in buf.iter_mut().enumerate().take(len) {
@@ -583,9 +612,43 @@ pub fn call_builtin(
 
         // ArrayBuffer & TypedArrays
         BuiltinId::ArrayBufferCtor => {
-            let len = crate::typed_array::parse_ta_index(vm, arg0, "Invalid array buffer length")?;
-            let ab = alloc_array_buffer(vm, len).map_err(|_| vm.make_range_error("oom"))?;
+            let mut scope = vm.root_scope();
+            let h_a1 = scope.root(arg1);
+            let byte_len = crate::typed_array::parse_ta_index(
+                scope.vm(),
+                arg0,
+                "Invalid array buffer length",
+            )?;
+            let opts = scope.get(h_a1);
+            if opts.is_object() {
+                let a_max = scope.vm().roots.atoms.intern("maxByteLength");
+                let max_v = crate::object::get_prop_result(scope.vm(), opts, a_max, None)?;
+                if !max_v.is_undefined() {
+                    let max_len = crate::typed_array::parse_ta_index(
+                        scope.vm(),
+                        max_v,
+                        "Invalid maxByteLength",
+                    )?;
+                    if byte_len > max_len {
+                        return Err(scope
+                            .vm()
+                            .make_range_error("ArrayBuffer byteLength exceeds maxByteLength"));
+                    }
+                    let ab = crate::typed_array::alloc_resizable_array_buffer(
+                        scope.vm(),
+                        byte_len,
+                        max_len,
+                    )
+                    .map_err(|_| scope.vm().make_range_error("oom"))?;
+                    return Ok(Value::from_object(ab));
+                }
+            }
+            let ab = alloc_array_buffer(scope.vm(), byte_len)
+                .map_err(|_| scope.vm().make_range_error("oom"))?;
             Ok(Value::from_object(ab))
+        }
+        BuiltinId::ArrayBufferProtoOp => {
+            crate::typed_array::builtin_array_buffer_proto_op(vm, bound_cap, this_val, args)
         }
         BuiltinId::Uint8ArrayCtor | BuiltinId::Int32ArrayCtor | BuiltinId::Float64ArrayCtor => {
             let kind = match id {
@@ -648,10 +711,14 @@ pub fn call_builtin(
                 crate::regexp_es2024::builtin_string_match_all(vm, this_val, arg0)
             }
         }
-        BuiltinId::ArrayLastIndexOf => crate::array_generic::array_last_index_of(vm, this_val, args),
+        BuiltinId::ArrayLastIndexOf => {
+            crate::array_generic::array_last_index_of(vm, this_val, args)
+        }
         BuiltinId::StringSearch => crate::regexp_es2024::builtin_string_search(vm, this_val, arg0),
         BuiltinId::BigIntCtor => crate::bigint::builtin_bigint_ctor(vm, args),
-        BuiltinId::BigIntToString => crate::es2024_wave::builtin_bigint_to_string(vm, this_val, arg0),
+        BuiltinId::BigIntToString => {
+            crate::es2024_wave::builtin_bigint_to_string(vm, this_val, arg0)
+        }
         BuiltinId::PromiseCtor => crate::promise::builtin_promise_ctor(vm, args),
         BuiltinId::PromiseResolve => {
             if bound_cap == 1 {
@@ -714,11 +781,15 @@ pub fn call_builtin(
         BuiltinId::WeakMapGet => crate::collections::builtin_weakmap_method(vm, this_val, args, 0),
         BuiltinId::WeakMapSet => crate::collections::builtin_weakmap_method(vm, this_val, args, 1),
         BuiltinId::WeakMapHas => crate::collections::builtin_weakmap_method(vm, this_val, args, 2),
-        BuiltinId::WeakMapDelete => crate::collections::builtin_weakmap_method(vm, this_val, args, 3),
+        BuiltinId::WeakMapDelete => {
+            crate::collections::builtin_weakmap_method(vm, this_val, args, 3)
+        }
         BuiltinId::WeakSetCtor => crate::collections::builtin_weakset_ctor(vm, args),
         BuiltinId::WeakSetAdd => crate::collections::builtin_weakset_method(vm, this_val, args, 0),
         BuiltinId::WeakSetHas => crate::collections::builtin_weakset_method(vm, this_val, args, 1),
-        BuiltinId::WeakSetDelete => crate::collections::builtin_weakset_method(vm, this_val, args, 2),
+        BuiltinId::WeakSetDelete => {
+            crate::collections::builtin_weakset_method(vm, this_val, args, 2)
+        }
         BuiltinId::WeakRefCtor => crate::weakref::builtin_weakref_ctor(vm, args),
         BuiltinId::WeakRefDeref => crate::weakref::builtin_weakref_deref(vm, this_val),
         BuiltinId::SymbolCtor => crate::collections::builtin_symbol_ctor(vm, args),
@@ -766,7 +837,9 @@ pub fn call_builtin(
             let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
             crate::es2024_wave2::builtin_get_own_property_descriptors(vm, obj)
         }
-        BuiltinId::ArrayBufferSlice => crate::typed_array::builtin_array_buffer_slice(vm, this_val, args),
+        BuiltinId::ArrayBufferSlice => {
+            crate::typed_array::builtin_array_buffer_slice(vm, this_val, args)
+        }
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
         }
@@ -781,15 +854,34 @@ pub fn call_builtin(
         | BuiltinId::StringValueOf
         | BuiltinId::ThrowTypeErrorAccessor
         | BuiltinId::TagArgumentsObj
-        | BuiltinId::SetGeneratorProto => crate::es2024_ops::dispatch_es2024(vm, id, this_val, args),
+        | BuiltinId::SetGeneratorProto => {
+            crate::es2024_ops::dispatch_es2024(vm, id, this_val, args)
+        }
+        #[cfg(feature = "web-apis")]
+        BuiltinId::WebApi => crate::web_apis::dispatch_web_api(vm, bound_cap, this_val, args),
         other => crate::builtins_extra::call_builtin_extra(vm, other, this_val, args),
     }
 }
 
+const MAX_APPLY_ARGS: usize = 262_144;
+
+/// Check the argument count for `apply` / `Reflect.apply` / `Reflect.construct`.
+/// Above `MAX_APPLY_ARGS`, or over what the register stack holds, throws `RangeError`, and
+/// charges one fuel unit per argument up front.
+pub(crate) fn apply_arg_count(vm: &mut Vm, len: u64) -> Result<usize, Value> {
+    if len > MAX_APPLY_ARGS.min(vm.roots.reg_stack.len()) as u64 {
+        return Err(vm.make_range_error("Maximum call stack size exceeded"));
+    }
+    vm.charge_runtime_fuel(len).map_err(|_| Value::UNDEFINED)?;
+    Ok(len as usize)
+}
+
 /// ES2024 §7.3.19 `CreateListFromArrayLike(obj)`: converts an `Array`, `TypedArray`, or any
 /// array-like object (`{ length, 0, 1, ... }`) into a `Vec<Value>` with GC-safe rooting.
-pub(crate) fn create_list_from_array_like(vm: &mut Vm, arg_array: Value) -> Result<Vec<Value>, Value> {
-    const MAX_APPLY_ARGS: usize = 262_144;
+pub(crate) fn create_list_from_array_like(
+    vm: &mut Vm,
+    arg_array: Value,
+) -> Result<Vec<Value>, Value> {
     if !arg_array.is_object() {
         return Err(vm.make_type_error("CreateListFromArrayLike called on non-object"));
     }
@@ -797,10 +889,7 @@ pub(crate) fn create_list_from_array_like(vm: &mut Vm, arg_array: Value) -> Resu
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::Array) => {
-            let len = array_len(vm, ptr);
-            if len > MAX_APPLY_ARGS {
-                return Err(vm.make_range_error("Maximum call stack size exceeded"));
-            }
+            let len = apply_arg_count(vm, array_len(vm, ptr) as u64)?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 out.push(array_get(vm, ptr, i));
@@ -809,10 +898,10 @@ pub(crate) fn create_list_from_array_like(vm: &mut Vm, arg_array: Value) -> Resu
         }
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::TypedArrayCell) };
-            let len = crate::typed_array::typed_array_effective_len(vm, ta);
-            if len > MAX_APPLY_ARGS {
-                return Err(vm.make_range_error("Maximum call stack size exceeded"));
-            }
+            let len = apply_arg_count(
+                vm,
+                crate::typed_array::typed_array_effective_len(vm, ta) as u64,
+            )?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 out.push(crate::typed_array::typed_array_get(vm, ptr, i));
@@ -831,13 +920,19 @@ pub(crate) fn create_list_from_array_like(vm: &mut Vm, arg_array: Value) -> Resu
                 }
             };
             let n = value_to_number(vm, len_val);
-            let len = if n.is_nan() || n <= 0.0 {
-                0usize
-            } else if n > MAX_APPLY_ARGS as f64 {
-                vm.pop_roots(r_arr);
-                return Err(vm.make_range_error("Maximum call stack size exceeded"));
+            let raw_len = if n.is_nan() || n <= 0.0 {
+                0u64
+            } else if n >= u64::MAX as f64 {
+                u64::MAX
             } else {
-                n as usize
+                n as u64
+            };
+            let len = match apply_arg_count(vm, raw_len) {
+                Ok(l) => l,
+                Err(e) => {
+                    vm.pop_roots(r_arr);
+                    return Err(e);
+                }
             };
             let base_roots = r_arr + 1;
             for i in 0..len {

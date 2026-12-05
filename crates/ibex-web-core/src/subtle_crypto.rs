@@ -41,13 +41,12 @@ const MAX_GET_RANDOM_BYTES: usize = 65_536;
 const MAX_DERIVE_BYTES: usize = 16 * 1024 * 1024;
 
 static WEB_CRYPTO_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_crypto.ibc"));
-static CRYPTO_MOD_ID: OnceLock<u16> = OnceLock::new();
 static DEFAULT_BACKEND: OnceLock<Arc<dyn SubtleCryptoBackend>> = OnceLock::new();
 
 struct CryptoBackendSlot(Arc<dyn SubtleCryptoBackend>);
 
-fn crypto_mod_id() -> u16 {
-    *CRYPTO_MOD_ID.get_or_init(|| register_named_external_native("ibex-web-core/crypto", dispatch))
+fn crypto_mod_id(vm: &mut Vm) -> u16 {
+    register_named_external_native(vm, "ibex-web-core/crypto", dispatch)
 }
 
 fn backend(vm: &Vm) -> Arc<dyn SubtleCryptoBackend> {
@@ -84,7 +83,9 @@ impl HashAlg {
             "SHA-256" => Ok(Self::Sha256),
             "SHA-384" => Ok(Self::Sha384),
             "SHA-512" => Ok(Self::Sha512),
-            _ => Err(CryptoError::NotSupported(format!("Unsupported hash algorithm: '{name}'"))),
+            _ => Err(CryptoError::NotSupported(format!(
+                "Unsupported hash algorithm: '{name}'"
+            ))),
         }
     }
 }
@@ -102,19 +103,43 @@ pub trait SubtleCryptoBackend: Send + Sync + 'static {
     fn digest(&self, hash: HashAlg, data: &[u8]) -> Result<Vec<u8>, CryptoError>;
     fn hmac_sign(&self, hash: HashAlg, key: &[u8], data: &[u8]) -> Result<Vec<u8>, CryptoError>;
     fn hmac_verify(
-        &self, hash: HashAlg, key: &[u8], data: &[u8], signature: &[u8],
+        &self,
+        hash: HashAlg,
+        key: &[u8],
+        data: &[u8],
+        signature: &[u8],
     ) -> Result<bool, CryptoError>;
     fn aes_gcm_encrypt(
-        &self, key: &[u8], iv: &[u8], aad: &[u8], plaintext: &[u8], tag_bits: u32,
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+        tag_bits: u32,
     ) -> Result<Vec<u8>, CryptoError>;
     fn aes_gcm_decrypt(
-        &self, key: &[u8], iv: &[u8], aad: &[u8], ciphertext_and_tag: &[u8], tag_bits: u32,
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        ciphertext_and_tag: &[u8],
+        tag_bits: u32,
     ) -> Result<Vec<u8>, CryptoError>;
     fn pbkdf2_derive_bits(
-        &self, hash: HashAlg, password: &[u8], salt: &[u8], iterations: u32, bit_len: usize,
+        &self,
+        hash: HashAlg,
+        password: &[u8],
+        salt: &[u8],
+        iterations: u32,
+        bit_len: usize,
     ) -> Result<Vec<u8>, CryptoError>;
     fn hkdf_derive_bits(
-        &self, hash: HashAlg, ikm: &[u8], salt: &[u8], info: &[u8], bit_len: usize,
+        &self,
+        hash: HashAlg,
+        ikm: &[u8],
+        salt: &[u8],
+        info: &[u8],
+        bit_len: usize,
     ) -> Result<Vec<u8>, CryptoError>;
 }
 
@@ -131,10 +156,18 @@ enum AesCipher {
 impl AesCipher {
     fn new(key: &[u8]) -> Result<Self, CryptoError> {
         match key.len() {
-            16 => Ok(Self::Aes128(<Aes128 as KeyInit>::new_from_slice(key).unwrap())),
-            24 => Ok(Self::Aes192(<Aes192 as KeyInit>::new_from_slice(key).unwrap())),
-            32 => Ok(Self::Aes256(<Aes256 as KeyInit>::new_from_slice(key).unwrap())),
-            _ => Err(CryptoError::Operation("AES-GCM key must be 128, 192, or 256 bits".into())),
+            16 => Ok(Self::Aes128(
+                <Aes128 as KeyInit>::new_from_slice(key).unwrap(),
+            )),
+            24 => Ok(Self::Aes192(
+                <Aes192 as KeyInit>::new_from_slice(key).unwrap(),
+            )),
+            32 => Ok(Self::Aes256(
+                <Aes256 as KeyInit>::new_from_slice(key).unwrap(),
+            )),
+            _ => Err(CryptoError::Operation(
+                "AES-GCM key must be 128, 192, or 256 bits".into(),
+            )),
         }
     }
 
@@ -303,11 +336,15 @@ fn gctr(cipher: &AesCipher, icb: &[u8; 16], input: &[u8], out: &mut [u8]) {
 
 fn validate_gcm_params(iv: &[u8], tag_bits: u32) -> Result<usize, CryptoError> {
     if iv.is_empty() {
-        return Err(CryptoError::Operation("AES-GCM IV must not be empty".into()));
+        return Err(CryptoError::Operation(
+            "AES-GCM IV must not be empty".into(),
+        ));
     }
     match tag_bits {
         32 | 64 | 96 | 104 | 112 | 120 | 128 => Ok((tag_bits / 8) as usize),
-        _ => Err(CryptoError::Operation(format!("Unsupported AES-GCM tagLength: {tag_bits}"))),
+        _ => Err(CryptoError::Operation(format!(
+            "Unsupported AES-GCM tagLength: {tag_bits}"
+        ))),
     }
 }
 
@@ -348,14 +385,23 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
     }
 
     fn hmac_verify(
-        &self, hash: HashAlg, key: &[u8], data: &[u8], signature: &[u8],
+        &self,
+        hash: HashAlg,
+        key: &[u8],
+        data: &[u8],
+        signature: &[u8],
     ) -> Result<bool, CryptoError> {
         let expected = self.hmac_sign(hash, key, data)?;
         Ok(bool::from(expected.as_slice().ct_eq(signature)))
     }
 
     fn aes_gcm_encrypt(
-        &self, key: &[u8], iv: &[u8], aad: &[u8], plaintext: &[u8], tag_bits: u32,
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+        tag_bits: u32,
     ) -> Result<Vec<u8>, CryptoError> {
         let tag_len = validate_gcm_params(iv, tag_bits)?;
         let (cipher, tbl, j0) = gcm_setup(key, iv)?;
@@ -372,11 +418,18 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
     }
 
     fn aes_gcm_decrypt(
-        &self, key: &[u8], iv: &[u8], aad: &[u8], ciphertext_and_tag: &[u8], tag_bits: u32,
+        &self,
+        key: &[u8],
+        iv: &[u8],
+        aad: &[u8],
+        ciphertext_and_tag: &[u8],
+        tag_bits: u32,
     ) -> Result<Vec<u8>, CryptoError> {
         let tag_len = validate_gcm_params(iv, tag_bits)?;
         if ciphertext_and_tag.len() < tag_len {
-            return Err(CryptoError::Operation("AES-GCM ciphertext shorter than tag".into()));
+            return Err(CryptoError::Operation(
+                "AES-GCM ciphertext shorter than tag".into(),
+            ));
         }
         let (cipher, tbl, j0) = gcm_setup(key, iv)?;
         let (ct, tag) = ciphertext_and_tag.split_at(ciphertext_and_tag.len() - tag_len);
@@ -384,7 +437,9 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
         let mut full_tag = [0u8; 16];
         gctr(&cipher, &j0, &s, &mut full_tag);
         if !bool::from(full_tag[..tag_len].ct_eq(tag)) {
-            return Err(CryptoError::Operation("AES-GCM authentication failed".into()));
+            return Err(CryptoError::Operation(
+                "AES-GCM authentication failed".into(),
+            ));
         }
         let mut icb = j0;
         inc32(&mut icb);
@@ -394,13 +449,32 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
     }
 
     fn pbkdf2_derive_bits(
-        &self, hash: HashAlg, password: &[u8], salt: &[u8], iterations: u32, bit_len: usize,
+        &self,
+        hash: HashAlg,
+        password: &[u8],
+        salt: &[u8],
+        iterations: u32,
+        bit_len: usize,
     ) -> Result<Vec<u8>, CryptoError> {
-        if iterations == 0 { return Err(CryptoError::Operation("PBKDF2 iterations must be > 0".into())); }
-        if !bit_len.is_multiple_of(8) { return Err(CryptoError::Operation("PBKDF2 length must be a multiple of 8".into())); }
+        if iterations == 0 {
+            return Err(CryptoError::Operation(
+                "PBKDF2 iterations must be > 0".into(),
+            ));
+        }
+        if !bit_len.is_multiple_of(8) {
+            return Err(CryptoError::Operation(
+                "PBKDF2 length must be a multiple of 8".into(),
+            ));
+        }
         let byte_len = bit_len / 8;
-        if byte_len == 0 { return Ok(Vec::new()); }
-        if byte_len > MAX_DERIVE_BYTES { return Err(CryptoError::Operation("PBKDF2 output length too large".into())); }
+        if byte_len == 0 {
+            return Ok(Vec::new());
+        }
+        if byte_len > MAX_DERIVE_BYTES {
+            return Err(CryptoError::Operation(
+                "PBKDF2 output length too large".into(),
+            ));
+        }
         let mut out = vec![0u8; byte_len];
         let res = match hash {
             HashAlg::Sha1 => pbkdf2::pbkdf2::<Hmac<Sha1>>(password, salt, iterations, &mut out),
@@ -413,12 +487,27 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
     }
 
     fn hkdf_derive_bits(
-        &self, hash: HashAlg, ikm: &[u8], salt: &[u8], info: &[u8], bit_len: usize,
+        &self,
+        hash: HashAlg,
+        ikm: &[u8],
+        salt: &[u8],
+        info: &[u8],
+        bit_len: usize,
     ) -> Result<Vec<u8>, CryptoError> {
-        if !bit_len.is_multiple_of(8) { return Err(CryptoError::Operation("HKDF length must be a multiple of 8".into())); }
+        if !bit_len.is_multiple_of(8) {
+            return Err(CryptoError::Operation(
+                "HKDF length must be a multiple of 8".into(),
+            ));
+        }
         let byte_len = bit_len / 8;
-        if byte_len == 0 { return Ok(Vec::new()); }
-        if byte_len > MAX_DERIVE_BYTES { return Err(CryptoError::Operation("HKDF output length too large".into())); }
+        if byte_len == 0 {
+            return Ok(Vec::new());
+        }
+        if byte_len > MAX_DERIVE_BYTES {
+            return Err(CryptoError::Operation(
+                "HKDF output length too large".into(),
+            ));
+        }
         let salt_opt = (!salt.is_empty()).then_some(salt);
         let mut out = vec![0u8; byte_len];
         let res = match hash {
@@ -464,26 +553,44 @@ fn alloc_u8_array(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value, Value> {
 }
 
 fn read_buffer_source(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
-    let ptr = val.as_ptr().filter(|_| val.is_object()).ok_or("Expected ArrayBuffer or ArrayBufferView")?;
+    let ptr = val
+        .as_ptr()
+        .filter(|_| val.is_object())
+        .ok_or("Expected ArrayBuffer or ArrayBufferView")?;
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-            if is_typed_array_detached(vm, ta) { return Err("Detached ArrayBufferView"); }
-            if ta.byte_len == 0 || ta.data_ptr.is_null() { return Ok(Vec::new()); }
+            if is_typed_array_detached(vm, ta) {
+                return Err("Detached ArrayBufferView");
+            }
+            if ta.byte_len == 0 || ta.data_ptr.is_null() {
+                return Ok(Vec::new());
+            }
             Ok(unsafe { core::slice::from_raw_parts(ta.data_ptr, ta.byte_len as usize) }.to_vec())
         }
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
-            if ab.data_ptr.is_null() { return Err("Detached ArrayBuffer"); }
+            if ab.data_ptr.is_null() {
+                return Err("Detached ArrayBuffer");
+            }
             let len = ab.header.extra as usize;
-            Ok(if len == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(ab.data_ptr, len) }.to_vec() })
+            Ok(if len == 0 {
+                Vec::new()
+            } else {
+                unsafe { core::slice::from_raw_parts(ab.data_ptr, len) }.to_vec()
+            })
         }
         Some(CellKind::Object) => {
-            let (ab_ptr, off, len) = try_dataview_parts(vm, val).ok_or("Expected ArrayBuffer or ArrayBufferView")?;
+            let (ab_ptr, off, len) =
+                try_dataview_parts(vm, val).ok_or("Expected ArrayBuffer or ArrayBufferView")?;
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-            if ab.data_ptr.is_null() { return Err("Detached DataView"); }
-            if off.saturating_add(len) > ab.header.extra as usize { return Err("DataView out of bounds"); }
+            if ab.data_ptr.is_null() {
+                return Err("Detached DataView");
+            }
+            if off.saturating_add(len) > ab.header.extra as usize {
+                return Err("DataView out of bounds");
+            }
             Ok(unsafe { core::slice::from_raw_parts(ab.data_ptr.add(off), len) }.to_vec())
         }
         _ => Err("Expected ArrayBuffer or ArrayBufferView"),
@@ -492,7 +599,11 @@ fn read_buffer_source(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
 
 fn op_get_random_values(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     let type_mismatch = |vm: &mut Vm| {
-        dom_err(vm, "TypeMismatchError", "getRandomValues requires an integer TypedArray")
+        dom_err(
+            vm,
+            "TypeMismatchError",
+            "getRandomValues requires an integer TypedArray",
+        )
     };
     let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) else {
         return Err(type_mismatch(vm));
@@ -503,23 +614,40 @@ fn op_get_random_values(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     }
     let (kind, detached, byte_len, data_ptr) = {
         let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-        (typed_array_kind_from_u16(ta.header.aux()), is_typed_array_detached(vm, ta), ta.byte_len as usize, ta.data_ptr)
+        (
+            typed_array_kind_from_u16(ta.header.aux()),
+            is_typed_array_detached(vm, ta),
+            ta.byte_len as usize,
+            ta.data_ptr,
+        )
     };
     if !matches!(
         kind,
-        Some(TypedArrayKind::Uint8 | TypedArrayKind::Int8 | TypedArrayKind::Uint8Clamped
-            | TypedArrayKind::Int16 | TypedArrayKind::Uint16
-            | TypedArrayKind::Int32 | TypedArrayKind::Uint32)
+        Some(
+            TypedArrayKind::Uint8
+                | TypedArrayKind::Int8
+                | TypedArrayKind::Uint8Clamped
+                | TypedArrayKind::Int16
+                | TypedArrayKind::Uint16
+                | TypedArrayKind::Int32
+                | TypedArrayKind::Uint32
+        )
     ) {
         return Err(type_mismatch(vm));
     }
-    if detached { return Err(vm.make_type_error("Cannot call getRandomValues on a detached TypedArray")); }
+    if detached {
+        return Err(vm.make_type_error("Cannot call getRandomValues on a detached TypedArray"));
+    }
     if byte_len > MAX_GET_RANDOM_BYTES {
-        return Err(dom_err(vm, "QuotaExceededError", "getRandomValues byte length exceeds 65536"));
+        return Err(dom_err(
+            vm,
+            "QuotaExceededError",
+            "getRandomValues byte length exceeds 65536",
+        ));
     }
     if byte_len > 0 && !data_ptr.is_null() {
         let mut tmp = vec![0u8; byte_len];
-        vm.host_random_bytes(&mut tmp);
+        let _ = vm.host_random_bytes(&mut tmp);
         unsafe { core::ptr::copy_nonoverlapping(tmp.as_ptr(), data_ptr, byte_len) };
     }
     Ok(val)
@@ -528,7 +656,7 @@ fn op_get_random_values(vm: &mut Vm, val: Value) -> Result<Value, Value> {
 fn op_random_uuid(vm: &mut Vm) -> Result<Value, Value> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut b = [0u8; 16];
-    vm.host_random_bytes(&mut b);
+    let _ = vm.host_random_bytes(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let mut out = [0u8; 36];
@@ -542,7 +670,9 @@ fn op_random_uuid(vm: &mut Vm) -> Result<Value, Value> {
         out[pos + 1] = HEX[(byte & 0x0f) as usize];
         pos += 2;
     }
-    let s = vm.alloc_ascii(&out).map_err(|_| vm.make_range_error("out of memory"))?;
+    let s = vm
+        .alloc_ascii(&out)
+        .map_err(|_| vm.make_range_error("out of memory"))?;
     Ok(Value::from_string(s))
 }
 
@@ -573,33 +703,59 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         OP_CRYPTO_RANDOM_BYTES => {
             let n = parse_u32_arg(vm, arg(0), "byteLength")? as usize;
             if n > MAX_DERIVE_BYTES {
-                return Err(dom_err(vm, "OperationError", "Requested key size too large"));
+                return Err(dom_err(
+                    vm,
+                    "OperationError",
+                    "Requested key size too large",
+                ));
             }
             let mut buf = vec![0u8; n];
-            if n > 0 { vm.host_random_bytes(&mut buf); }
+            if n > 0 {
+                vm.host_random_bytes(&mut buf).map_err(|e| {
+                    vm.make_error_with_proto(
+                        vm.roots.intrinsics.error_proto,
+                        "Error",
+                        &format!("session entropy unavailable: {e}"),
+                    )
+                })?;
+            }
             alloc_u8_array(vm, buf)
         }
         OP_SUBTLE_DIGEST => {
             let hash = read_hash_arg(vm, arg(0))?;
             let data = read_bytes_arg(vm, arg(1))?;
-            let out = backend(vm).digest(hash, &data).map_err(|e| crypto_err_to_js(vm, e))?;
+            let out = backend(vm)
+                .digest(hash, &data)
+                .map_err(|e| crypto_err_to_js(vm, e))?;
             alloc_array_buffer(vm, out)
         }
         OP_SUBTLE_HMAC_SIGN => {
             let hash = read_hash_arg(vm, arg(0))?;
             let (key, data) = (read_bytes_arg(vm, arg(1))?, read_bytes_arg(vm, arg(2))?);
-            let out = backend(vm).hmac_sign(hash, &key, &data).map_err(|e| crypto_err_to_js(vm, e))?;
+            let out = backend(vm)
+                .hmac_sign(hash, &key, &data)
+                .map_err(|e| crypto_err_to_js(vm, e))?;
             alloc_array_buffer(vm, out)
         }
         OP_SUBTLE_HMAC_VERIFY => {
             let hash = read_hash_arg(vm, arg(0))?;
-            let (key, sig, data) = (read_bytes_arg(vm, arg(1))?, read_bytes_arg(vm, arg(2))?, read_bytes_arg(vm, arg(3))?);
-            let ok = backend(vm).hmac_verify(hash, &key, &data, &sig).map_err(|e| crypto_err_to_js(vm, e))?;
+            let (key, sig, data) = (
+                read_bytes_arg(vm, arg(1))?,
+                read_bytes_arg(vm, arg(2))?,
+                read_bytes_arg(vm, arg(3))?,
+            );
+            let ok = backend(vm)
+                .hmac_verify(hash, &key, &data, &sig)
+                .map_err(|e| crypto_err_to_js(vm, e))?;
             Ok(Value::from_bool(ok))
         }
         OP_SUBTLE_AES_GCM_ENCRYPT | OP_SUBTLE_AES_GCM_DECRYPT => {
             let (key, iv) = (read_bytes_arg(vm, arg(0))?, read_bytes_arg(vm, arg(1))?);
-            let aad = if arg(2).is_undefined() { Vec::new() } else { read_bytes_arg(vm, arg(2))? };
+            let aad = if arg(2).is_undefined() {
+                Vec::new()
+            } else {
+                read_bytes_arg(vm, arg(2))?
+            };
             let data = read_bytes_arg(vm, arg(3))?;
             let tag_bits = parse_u32_arg(vm, arg(4), "tagLength")?;
             let res = if op == OP_SUBTLE_AES_GCM_ENCRYPT {
@@ -615,14 +771,22 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let (pwd, salt) = (read_bytes_arg(vm, arg(1))?, read_bytes_arg(vm, arg(2))?);
             let iters = parse_u32_arg(vm, arg(3), "iterations")?;
             let bits = parse_u32_arg(vm, arg(4), "length")? as usize;
-            let out = backend(vm).pbkdf2_derive_bits(hash, &pwd, &salt, iters, bits).map_err(|e| crypto_err_to_js(vm, e))?;
+            let out = backend(vm)
+                .pbkdf2_derive_bits(hash, &pwd, &salt, iters, bits)
+                .map_err(|e| crypto_err_to_js(vm, e))?;
             alloc_array_buffer(vm, out)
         }
         OP_SUBTLE_HKDF => {
             let hash = read_hash_arg(vm, arg(0))?;
-            let (ikm, salt, info) = (read_bytes_arg(vm, arg(1))?, read_bytes_arg(vm, arg(2))?, read_bytes_arg(vm, arg(3))?);
+            let (ikm, salt, info) = (
+                read_bytes_arg(vm, arg(1))?,
+                read_bytes_arg(vm, arg(2))?,
+                read_bytes_arg(vm, arg(3))?,
+            );
             let bits = parse_u32_arg(vm, arg(4), "length")? as usize;
-            let out = backend(vm).hkdf_derive_bits(hash, &ikm, &salt, &info, bits).map_err(|e| crypto_err_to_js(vm, e))?;
+            let out = backend(vm)
+                .hkdf_derive_bits(hash, &ikm, &salt, &info, bits)
+                .map_err(|e| crypto_err_to_js(vm, e))?;
             alloc_array_buffer(vm, out)
         }
         _ => Ok(Value::UNDEFINED),
@@ -635,7 +799,7 @@ pub fn install_subtle_crypto(vm: &mut Vm) -> Result<(), VmError> {
     if vm.web_slot(WEB_SLOT_CORE).is_undefined() {
         crate::install(vm)?;
     }
-    let mod_id = crypto_mod_id();
+    let mod_id = crypto_mod_id(vm);
     let bridge =
         alloc_object_with_proto(vm, HeapPtr32::NULL, 12).map_err(|_| VmError::OutOfMemory)?;
     let r_b = vm.push_root(Value::from_object(bridge));
@@ -665,7 +829,10 @@ mod tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
     fn to_hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
@@ -674,65 +841,150 @@ mod tests {
     #[test]
     fn nist_sha_hmac_pbkdf2_hkdf_vectors() {
         let b = PureRustCryptoBackend;
-        assert_eq!(to_hex(&b.digest(HashAlg::Sha1, b"abc").unwrap()), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        assert_eq!(to_hex(&b.digest(HashAlg::Sha256, b"abc").unwrap()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        assert_eq!(to_hex(&b.digest(HashAlg::Sha384, b"abc").unwrap()), "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
-        assert_eq!(to_hex(&b.digest(HashAlg::Sha512, b"abc").unwrap()), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+        assert_eq!(
+            to_hex(&b.digest(HashAlg::Sha1, b"abc").unwrap()),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            to_hex(&b.digest(HashAlg::Sha256, b"abc").unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            to_hex(&b.digest(HashAlg::Sha384, b"abc").unwrap()),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        );
+        assert_eq!(
+            to_hex(&b.digest(HashAlg::Sha512, b"abc").unwrap()),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
 
-        let sig = b.hmac_sign(HashAlg::Sha256, b"Jefe", b"what do ya want for nothing?").unwrap();
-        assert_eq!(to_hex(&sig), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
-        assert!(b.hmac_verify(HashAlg::Sha256, b"Jefe", b"what do ya want for nothing?", &sig).unwrap());
+        let sig = b
+            .hmac_sign(HashAlg::Sha256, b"Jefe", b"what do ya want for nothing?")
+            .unwrap();
+        assert_eq!(
+            to_hex(&sig),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert!(
+            b.hmac_verify(
+                HashAlg::Sha256,
+                b"Jefe",
+                b"what do ya want for nothing?",
+                &sig
+            )
+            .unwrap()
+        );
         let mut bad = sig.clone();
         bad[0] ^= 1;
-        assert!(!b.hmac_verify(HashAlg::Sha256, b"Jefe", b"what do ya want for nothing?", &bad).unwrap());
+        assert!(
+            !b.hmac_verify(
+                HashAlg::Sha256,
+                b"Jefe",
+                b"what do ya want for nothing?",
+                &bad
+            )
+            .unwrap()
+        );
 
-        assert_eq!(to_hex(&b.pbkdf2_derive_bits(HashAlg::Sha1, b"password", b"salt", 1, 160).unwrap()), "0c60c80f961f0e71f3a9b524af6012062fe037a6");
-        assert_eq!(to_hex(&b.pbkdf2_derive_bits(HashAlg::Sha256, b"password", b"salt", 1, 256).unwrap()), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+        assert_eq!(
+            to_hex(
+                &b.pbkdf2_derive_bits(HashAlg::Sha1, b"password", b"salt", 1, 160)
+                    .unwrap()
+            ),
+            "0c60c80f961f0e71f3a9b524af6012062fe037a6"
+        );
+        assert_eq!(
+            to_hex(
+                &b.pbkdf2_derive_bits(HashAlg::Sha256, b"password", b"salt", 1, 256)
+                    .unwrap()
+            ),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
 
-        let okm = b.hkdf_derive_bits(
-            HashAlg::Sha256,
-            &hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"),
-            &hex("000102030405060708090a0b0c"),
-            &hex("f0f1f2f3f4f5f6f7f8f9"),
-            42 * 8,
-        ).unwrap();
-        assert_eq!(to_hex(&okm), "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+        let okm = b
+            .hkdf_derive_bits(
+                HashAlg::Sha256,
+                &hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"),
+                &hex("000102030405060708090a0b0c"),
+                &hex("f0f1f2f3f4f5f6f7f8f9"),
+                42 * 8,
+            )
+            .unwrap();
+        assert_eq!(
+            to_hex(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
     }
 
     #[test]
     fn nist_aes_gcm_128_256_iv12_iv16_aad_and_tamper() {
         let b = PureRustCryptoBackend;
-        let tc1 = b.aes_gcm_encrypt(&[0u8; 16], &[0u8; 12], &[], &[], 128).unwrap();
+        let tc1 = b
+            .aes_gcm_encrypt(&[0u8; 16], &[0u8; 12], &[], &[], 128)
+            .unwrap();
         assert_eq!(to_hex(&tc1), "58e2fccefa7e3061367f1d57a4e7455a");
-        assert_eq!(b.aes_gcm_decrypt(&[0u8; 16], &[0u8; 12], &[], &tc1, 128).unwrap(), b"");
+        assert_eq!(
+            b.aes_gcm_decrypt(&[0u8; 16], &[0u8; 12], &[], &tc1, 128)
+                .unwrap(),
+            b""
+        );
 
         let k128 = hex("feffe9928665731c6d6a8f9467308308");
         let iv12 = hex("cafebabefacedbaddecaf888");
         let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
-        let pt60 = hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+        let pt60 = hex(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        );
         let ct4 = b.aes_gcm_encrypt(&k128, &iv12, &aad, &pt60, 128).unwrap();
-        assert_eq!(to_hex(&ct4), "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47");
-        assert_eq!(b.aes_gcm_decrypt(&k128, &iv12, &aad, &ct4, 128).unwrap(), pt60);
+        assert_eq!(
+            to_hex(&ct4),
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47"
+        );
+        assert_eq!(
+            b.aes_gcm_decrypt(&k128, &iv12, &aad, &ct4, 128).unwrap(),
+            pt60
+        );
 
         let iv16 = hex("9313225df88406e555909c5aff5269aa");
         let pt16 = hex("d9313225f88406e5a55909c5aff5269a");
         let ct16 = b.aes_gcm_encrypt(&k128, &iv16, &aad, &pt16, 128).unwrap();
-        assert_eq!(to_hex(&ct16), "47f4dd689abdbee500ad1ae94a4327c54e4779060a93d5755b09291e246fb1df");
-        assert_eq!(b.aes_gcm_decrypt(&k128, &iv16, &aad, &ct16, 128).unwrap(), pt16);
+        assert_eq!(
+            to_hex(&ct16),
+            "47f4dd689abdbee500ad1ae94a4327c54e4779060a93d5755b09291e246fb1df"
+        );
+        assert_eq!(
+            b.aes_gcm_decrypt(&k128, &iv16, &aad, &ct16, 128).unwrap(),
+            pt16
+        );
 
         let k256 = hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
         let pt32 = hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72");
         let ct256 = b.aes_gcm_encrypt(&k256, &iv12, &aad, &pt32, 128).unwrap();
-        assert_eq!(to_hex(&ct256), "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aacf9bffa9bd334d8240c868342b36b506");
-        assert_eq!(b.aes_gcm_decrypt(&k256, &iv12, &aad, &ct256, 128).unwrap(), pt32);
+        assert_eq!(
+            to_hex(&ct256),
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aacf9bffa9bd334d8240c868342b36b506"
+        );
+        assert_eq!(
+            b.aes_gcm_decrypt(&k256, &iv12, &aad, &ct256, 128).unwrap(),
+            pt32
+        );
 
         let ct96 = b.aes_gcm_encrypt(&k256, &iv12, &aad, &pt32, 96).unwrap();
         assert_eq!(ct96.len(), pt32.len() + 12);
-        assert_eq!(b.aes_gcm_decrypt(&k256, &iv12, &aad, &ct96, 96).unwrap(), pt32);
+        assert_eq!(
+            b.aes_gcm_decrypt(&k256, &iv12, &aad, &ct96, 96).unwrap(),
+            pt32
+        );
 
         let mut tampered = ct256.clone();
         *tampered.last_mut().unwrap() ^= 0x80;
-        assert!(b.aes_gcm_decrypt(&k256, &iv12, &aad, &tampered, 128).is_err());
-        assert!(b.aes_gcm_decrypt(&k256, &iv12, b"wrong aad", &ct256, 128).is_err());
+        assert!(
+            b.aes_gcm_decrypt(&k256, &iv12, &aad, &tampered, 128)
+                .is_err()
+        );
+        assert!(
+            b.aes_gcm_decrypt(&k256, &iv12, b"wrong aad", &ct256, 128)
+                .is_err()
+        );
     }
 }

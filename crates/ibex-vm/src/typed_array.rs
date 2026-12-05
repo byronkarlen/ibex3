@@ -9,8 +9,8 @@ use crate::object::{array_get, array_len, get_prop_result, to_int32, value_to_nu
 use crate::string::{heap_string_to_rust, js_str_to_f64};
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL, OutOfMemory, TypedArrayCell,
-    TypedArrayKind,
+    ArrayBufferCell, CellHeader, CellKind, FLAG_AB_RESIZABLE, FLAG_EXTERNAL, FLAG_TA_AUTO_LEN,
+    OutOfMemory, TypedArrayCell, TypedArrayKind,
 };
 use ibex_value::{HeapPtr32, Value};
 
@@ -78,10 +78,7 @@ pub fn alloc_array_buffer(vm: &mut Vm, byte_len: usize) -> Result<HeapPtr32, Out
 /// Allocate an `ArrayBufferCell` adopting an existing caller-owned `Box<[u8]>` with zero copies.
 ///
 /// @ref LLP 0007#23-framebuffer--ringslab--single-writer-ping-pong-numeric--command-arena — zero-copy buffer adoption
-pub fn alloc_array_buffer_from_box(
-    vm: &mut Vm,
-    data: Box<[u8]>,
-) -> Result<HeapPtr32, OutOfMemory> {
+pub fn alloc_array_buffer_from_box(vm: &mut Vm, data: Box<[u8]>) -> Result<HeapPtr32, OutOfMemory> {
     let byte_len = data.len();
     if vm.heap.is_poisoned() || byte_len > vm.heap.max_heap_bytes {
         vm.heap.poison();
@@ -108,6 +105,47 @@ pub fn alloc_array_buffer_from_box(
     Ok(ptr)
 }
 
+/// Allocate a resizable `ArrayBufferCell` backed by `max_byte_len` bytes, initially `byte_len`.
+pub fn alloc_resizable_array_buffer(
+    vm: &mut Vm,
+    byte_len: usize,
+    max_byte_len: usize,
+) -> Result<HeapPtr32, OutOfMemory> {
+    if vm.heap.is_poisoned() || max_byte_len > vm.heap.max_heap_bytes || byte_len > max_byte_len {
+        vm.heap.poison();
+        return Err(OutOfMemory);
+    }
+    let data = vec![0u8; max_byte_len].into_boxed_slice();
+    let ptr = alloc_array_buffer_from_box(vm, data)?;
+    unsafe {
+        let ab = vm.heap.ptr_to_raw(ptr) as *mut ArrayBufferCell;
+        (*ab).header = CellHeader::new(
+            CellKind::ArrayBuffer,
+            FLAG_EXTERNAL | FLAG_AB_RESIZABLE,
+            0,
+            byte_len as u32,
+        );
+        (*ab).pad = max_byte_len as u32;
+    }
+    Ok(ptr)
+}
+
+#[inline(always)]
+pub fn is_array_buffer_resizable(ab: &ArrayBufferCell) -> bool {
+    (ab.header.flags() & FLAG_AB_RESIZABLE) != 0
+}
+
+#[inline(always)]
+pub fn array_buffer_max_byte_len(ab: &ArrayBufferCell) -> usize {
+    if ab.data_ptr.is_null() {
+        0
+    } else if is_array_buffer_resizable(ab) {
+        ab.pad as usize
+    } else {
+        ab.header.extra as usize
+    }
+}
+
 /// Allocate a `TypedArrayCell` viewing `ab_ptr[byte_offset .. byte_offset + elem_len * elem_size]`.
 pub fn alloc_typed_array_view(
     vm: &mut Vm,
@@ -115,6 +153,17 @@ pub fn alloc_typed_array_view(
     ab_ptr: HeapPtr32,
     byte_offset: usize,
     elem_len: usize,
+) -> Result<HeapPtr32, OutOfMemory> {
+    alloc_typed_array_view_with_auto(vm, kind, ab_ptr, byte_offset, elem_len, false)
+}
+
+pub fn alloc_typed_array_view_with_auto(
+    vm: &mut Vm,
+    kind: TypedArrayKind,
+    ab_ptr: HeapPtr32,
+    byte_offset: usize,
+    elem_len: usize,
+    auto_len: bool,
 ) -> Result<HeapPtr32, OutOfMemory> {
     let elem_size = typed_array_elem_size(kind);
     let byte_len = elem_len.checked_mul(elem_size).ok_or(OutOfMemory)?;
@@ -141,9 +190,11 @@ pub fn alloc_typed_array_view(
         unsafe { base_ptr.add(byte_offset) }
     };
     let proto = proto_for_kind(vm, kind);
+    let ta_flags = if auto_len { FLAG_TA_AUTO_LEN } else { 0 };
     unsafe {
         let cell = vm.heap.ptr_to_raw(ta) as *mut TypedArrayCell;
-        (*cell).header = CellHeader::new(CellKind::TypedArray, 0, kind as u16, elem_len as u32);
+        (*cell).header =
+            CellHeader::new(CellKind::TypedArray, ta_flags, kind as u16, elem_len as u32);
         (*cell).buffer = ab_live;
         (*cell).byte_offset = byte_offset as u32;
         (*cell).byte_len = byte_len as u32;
@@ -174,7 +225,15 @@ pub fn is_typed_array_detached(vm: &Vm, ta: &TypedArrayCell) -> bool {
     }
     if !ta.buffer.is_null() {
         let ab = unsafe { &*(vm.heap.ptr_to_raw(ta.buffer) as *const ArrayBufferCell) };
-        return ab.data_ptr.is_null();
+        if ab.data_ptr.is_null() {
+            return true;
+        }
+        let ab_len = ab.header.extra as usize;
+        if (ta.header.flags() & FLAG_TA_AUTO_LEN) != 0 {
+            return (ta.byte_offset as usize) > ab_len;
+        }
+        let end = (ta.byte_offset as usize).saturating_add(ta.byte_len as usize);
+        return end > ab_len;
     }
     false
 }
@@ -182,10 +241,26 @@ pub fn is_typed_array_detached(vm: &Vm, ta: &TypedArrayCell) -> bool {
 #[inline(always)]
 pub fn typed_array_effective_len(vm: &Vm, ta: &TypedArrayCell) -> usize {
     if is_typed_array_detached(vm, ta) {
-        0
-    } else {
-        ta.header.extra as usize
+        return 0;
     }
+    if (ta.header.flags() & FLAG_TA_AUTO_LEN) != 0 && !ta.buffer.is_null() {
+        let ab = unsafe { &*(vm.heap.ptr_to_raw(ta.buffer) as *const ArrayBufferCell) };
+        let ab_len = ab.header.extra as usize;
+        let rem = ab_len.saturating_sub(ta.byte_offset as usize);
+        let elem_size = typed_array_kind_from_u16(ta.header.aux())
+            .map(typed_array_elem_size)
+            .unwrap_or(1);
+        return rem / elem_size;
+    }
+    ta.header.extra as usize
+}
+
+#[inline(always)]
+pub fn typed_array_effective_byte_len(vm: &Vm, ta: &TypedArrayCell) -> usize {
+    let elem_size = typed_array_kind_from_u16(ta.header.aux())
+        .map(typed_array_elem_size)
+        .unwrap_or(1);
+    typed_array_effective_len(vm, ta).saturating_mul(elem_size)
 }
 
 #[inline]
@@ -237,7 +312,11 @@ pub fn typed_array_set_val(
     idx: usize,
     val: Value,
 ) -> Result<(), Value> {
-    let aux = unsafe { (*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell)).header.aux() };
+    let aux = unsafe {
+        (*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell))
+            .header
+            .aux()
+    };
     if aux == 9 || aux == 10 {
         let saved = vm.push_root(Value::from_object(ta_ptr));
         let u = to_bigint_u64(vm, val).inspect_err(|_| vm.pop_roots(saved))?;
@@ -330,7 +409,7 @@ pub(crate) fn parse_ta_index(vm: &mut Vm, v: Value, msg: &str) -> Result<usize, 
         return Err(vm.make_range_error(msg));
     }
     let t = n.trunc();
-    if t > 64_000_000.0 {
+    if t > (u32::MAX as f64) {
         return Err(vm.make_range_error(msg));
     }
     Ok(t as usize)
@@ -379,12 +458,20 @@ pub fn alloc_ta_from_arg(
                 let req_len = if len_arg.is_undefined() {
                     None
                 } else {
-                    Some(parse_ta_index(scope.vm(), len_arg, "Invalid typed array length")?)
+                    Some(parse_ta_index(
+                        scope.vm(),
+                        len_arg,
+                        "Invalid typed array length",
+                    )?)
                 };
                 let buf_ptr = scope.get_ptr(h_buf);
-                let (buf_byte_len, is_detached) = unsafe {
+                let (buf_byte_len, is_detached, is_resizable) = unsafe {
                     let ab = &*(scope.vm_ref().heap.ptr_to_raw(buf_ptr) as *const ArrayBufferCell);
-                    (ab.header.extra as usize, ab.data_ptr.is_null())
+                    (
+                        ab.header.extra as usize,
+                        ab.data_ptr.is_null(),
+                        is_array_buffer_resizable(ab),
+                    )
                 };
                 if is_detached {
                     return Err(scope
@@ -392,14 +479,15 @@ pub fn alloc_ta_from_arg(
                         .make_type_error("Cannot construct TypedArray on a detached ArrayBuffer"));
                 }
                 if byte_offset > buf_byte_len {
-                    return Err(scope.vm().make_range_error(
-                        "Start offset is outside the bounds of the buffer",
-                    ));
+                    return Err(scope
+                        .vm()
+                        .make_range_error("Start offset is outside the bounds of the buffer"));
                 }
+                let auto_len = req_len.is_none() && is_resizable;
                 let elem_len = match req_len {
                     None => {
                         let rem = buf_byte_len - byte_offset;
-                        if !rem.is_multiple_of(elem_size) {
+                        if !is_resizable && !rem.is_multiple_of(elem_size) {
                             return Err(scope.vm().make_range_error(
                                 "byte length of TypedArray should be a multiple of element size",
                             ));
@@ -416,12 +504,20 @@ pub fn alloc_ta_from_arg(
                         n
                     }
                 };
-                let ta = alloc_typed_array_view(scope.vm(), kind, buf_ptr, byte_offset, elem_len)
-                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                let ta = alloc_typed_array_view_with_auto(
+                    scope.vm(),
+                    kind,
+                    buf_ptr,
+                    byte_offset,
+                    elem_len,
+                    auto_len,
+                )
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
                 return Ok(Value::from_object(ta));
             }
             Some(CellKind::TypedArray) => {
-                let src_kind = typed_array_kind_from_u16(hdr.aux()).unwrap_or(TypedArrayKind::Uint8);
+                let src_kind =
+                    typed_array_kind_from_u16(hdr.aux()).unwrap_or(TypedArrayKind::Uint8);
                 if crate::typed_array_es2024::is_bigint_ta_kind(kind)
                     != crate::typed_array_es2024::is_bigint_ta_kind(src_kind)
                 {
@@ -432,9 +528,11 @@ pub fn alloc_ta_from_arg(
                 let n = unsafe {
                     let ta = &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell);
                     if is_typed_array_detached(vm, ta) {
-                        return Err(vm.make_type_error("Cannot construct TypedArray from detached buffer"));
+                        return Err(
+                            vm.make_type_error("Cannot construct TypedArray from detached buffer")
+                        );
                     }
-                    ta.header.extra as usize
+                    typed_array_effective_len(vm, ta)
                 };
                 let saved = vm.push_root(first);
                 let ta = alloc_typed_array(vm, kind, n)
@@ -442,7 +540,8 @@ pub fn alloc_ta_from_arg(
                 let tr = vm.push_root(Value::from_object(ta));
                 for i in 0..n {
                     let src_live = vm.root_at(saved).as_ptr().unwrap();
-                    let v = typed_array_get_val(vm, src_live, i).inspect_err(|_| vm.pop_roots(saved))?;
+                    let v = typed_array_get_val(vm, src_live, i)
+                        .inspect_err(|_| vm.pop_roots(saved))?;
                     let dst_live = vm.root_at(tr).as_ptr().unwrap();
                     typed_array_set_val(vm, dst_live, i, v).inspect_err(|_| vm.pop_roots(saved))?;
                 }
@@ -484,17 +583,13 @@ pub fn alloc_ta_from_arg(
                 }
                 let len_v = get_prop_result(vm, vm.root_at(saved), vm.wk.length, None)
                     .inspect_err(|_| vm.pop_roots(saved))?;
-                let len_n = crate::coerce::to_number(vm, len_v).inspect_err(|_| vm.pop_roots(saved))?;
+                let len_n =
+                    crate::coerce::to_number(vm, len_v).inspect_err(|_| vm.pop_roots(saved))?;
                 let n = to_length_usize(len_n);
-                if n > 64_000_000 {
+                let ta = alloc_typed_array(vm, kind, n).map_err(|_| {
                     vm.pop_roots(saved);
-                    return Err(vm.make_range_error("Invalid typed array length"));
-                }
-                let ta = alloc_typed_array(vm, kind, n)
-                    .map_err(|_| {
-                        vm.pop_roots(saved);
-                        vm.make_range_error("Out of memory")
-                    })?;
+                    vm.make_range_error("Out of memory")
+                })?;
                 let tr = vm.push_root(Value::from_object(ta));
                 for i in 0..n {
                     let atom = vm.roots.atoms.intern(&i.to_string());
@@ -535,7 +630,11 @@ pub fn builtin_typed_array_subarray(
         if is_typed_array_detached(vm, ta) {
             (0i64, 0usize, ta.buffer)
         } else {
-            (ta.header.extra as i64, ta.byte_offset as usize, ta.buffer)
+            (
+                typed_array_effective_len(vm, ta) as i64,
+                ta.byte_offset as usize,
+                ta.buffer,
+            )
         }
     };
     let mut scope = vm.root_scope();
@@ -556,7 +655,11 @@ pub fn builtin_typed_array_subarray(
         scope.vm(),
         tv,
         kind,
-        &[bv, Value::from_f64(new_byte_offset as f64), Value::from_f64(new_len as f64)],
+        &[
+            bv,
+            Value::from_f64(new_byte_offset as f64),
+            Value::from_f64(new_len as f64),
+        ],
         None,
     )
 }
@@ -568,11 +671,15 @@ pub fn builtin_array_buffer_slice(
     args: &[Value],
 ) -> Result<Value, Value> {
     let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
-        return Err(vm.make_type_error("ArrayBuffer.prototype.slice called on incompatible receiver"));
+        return Err(
+            vm.make_type_error("ArrayBuffer.prototype.slice called on incompatible receiver")
+        );
     };
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() != Some(CellKind::ArrayBuffer) {
-        return Err(vm.make_type_error("ArrayBuffer.prototype.slice called on incompatible receiver"));
+        return Err(
+            vm.make_type_error("ArrayBuffer.prototype.slice called on incompatible receiver")
+        );
     }
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
     if ab.data_ptr.is_null() {
@@ -600,27 +707,41 @@ pub fn builtin_array_buffer_slice(
     };
     let h_new = scope.root(new_val);
     let Some(new_ptr) = new_val.as_ptr().filter(|_| new_val.is_object()) else {
-        return Err(scope.vm().make_type_error("Species constructor did not return an ArrayBuffer"));
+        return Err(scope
+            .vm()
+            .make_type_error("Species constructor did not return an ArrayBuffer"));
     };
     let new_hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(new_ptr) as *const CellHeader) };
     if new_hdr.kind() != Some(CellKind::ArrayBuffer) {
-        return Err(scope.vm().make_type_error("Species constructor did not return an ArrayBuffer"));
+        return Err(scope
+            .vm()
+            .make_type_error("Species constructor did not return an ArrayBuffer"));
     }
     if new_ptr == scope.get_ptr(h_this) {
-        return Err(scope.vm().make_type_error("Species constructor returned same ArrayBuffer"));
+        return Err(scope
+            .vm()
+            .make_type_error("Species constructor returned same ArrayBuffer"));
     }
     if (new_hdr.extra as usize) < new_len {
-        return Err(scope.vm().make_type_error("Species constructor returned ArrayBuffer too small"));
+        return Err(scope
+            .vm()
+            .make_type_error("Species constructor returned ArrayBuffer too small"));
     }
     let src_ptr = scope.get_ptr(h_this);
     let src_ab = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(src_ptr) as *const ArrayBufferCell) };
     let dst_ab = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(new_ptr) as *const ArrayBufferCell) };
     if src_ab.data_ptr.is_null() || dst_ab.data_ptr.is_null() {
-        return Err(scope.vm().make_type_error("Cannot slice a detached ArrayBuffer"));
+        return Err(scope
+            .vm()
+            .make_type_error("Cannot slice a detached ArrayBuffer"));
     }
     if new_len > 0 {
         unsafe {
-            core::ptr::copy_nonoverlapping(src_ab.data_ptr.add(first as usize), dst_ab.data_ptr, new_len);
+            core::ptr::copy_nonoverlapping(
+                src_ab.data_ptr.add(first as usize),
+                dst_ab.data_ptr,
+                new_len,
+            );
         }
     }
     Ok(scope.get(h_new))
@@ -650,7 +771,8 @@ pub fn builtin_typed_array_set(
     let offset = if offset_arg.is_undefined() {
         0usize
     } else {
-        let n = crate::coerce::to_number(vm, offset_arg).inspect_err(|_| vm.pop_roots(saved_set))?;
+        let n =
+            crate::coerce::to_number(vm, offset_arg).inspect_err(|_| vm.pop_roots(saved_set))?;
         if n.is_nan() || n == 0.0 || n.trunc() == 0.0 {
             0usize
         } else if !n.is_finite() || n < 0.0 || n.trunc() > (usize::MAX as f64) {
@@ -675,7 +797,8 @@ pub fn builtin_typed_array_set(
         let src_hdr = unsafe { *(vm.heap.ptr_to_raw(src) as *const CellHeader) };
         match src_hdr.kind() {
             Some(CellKind::TypedArray) => {
-                let src_kind = typed_array_kind_from_u16(src_hdr.aux()).unwrap_or(TypedArrayKind::Uint8);
+                let src_kind =
+                    typed_array_kind_from_u16(src_hdr.aux()).unwrap_or(TypedArrayKind::Uint8);
                 if crate::typed_array_es2024::is_bigint_ta_kind(dst_kind)
                     != crate::typed_array_es2024::is_bigint_ta_kind(src_kind)
                 {
@@ -686,9 +809,11 @@ pub fn builtin_typed_array_set(
                 let src_len = unsafe {
                     let ta = &*(vm.heap.ptr_to_raw(src) as *const TypedArrayCell);
                     if is_typed_array_detached(vm, ta) {
-                        return Err(vm.make_type_error("Cannot perform TypedArray.prototype.set on detached buffer"));
+                        return Err(vm.make_type_error(
+                            "Cannot perform TypedArray.prototype.set on detached buffer",
+                        ));
                     }
-                    ta.header.extra as usize
+                    typed_array_effective_len(vm, ta)
                 };
                 if offset > dst_len || src_len > dst_len - offset {
                     return Err(vm.make_range_error("offset is out of bounds"));
@@ -836,9 +961,9 @@ pub fn builtin_typed_array_fill(
     let ptr = scope.get_ptr(h_this);
     let ta_check = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
     if is_typed_array_detached(scope.vm_ref(), ta_check) {
-        return Err(scope
-            .vm()
-            .make_type_error("Cannot perform TypedArray.prototype.fill on a detached ArrayBuffer"));
+        return Err(scope.vm().make_type_error(
+            "Cannot perform TypedArray.prototype.fill on a detached ArrayBuffer",
+        ));
     }
     if start < end {
         if kind == TypedArrayKind::Uint8 {
@@ -858,13 +983,21 @@ pub fn builtin_typed_array_fill(
     Ok(scope.get(h_this))
 }
 
-pub(crate) fn require_typed_array(vm: &mut Vm, this_val: Value, method: &str) -> Result<(HeapPtr32, TypedArrayKind, usize), Value> {
+pub(crate) fn require_typed_array(
+    vm: &mut Vm,
+    this_val: Value,
+    method: &str,
+) -> Result<(HeapPtr32, TypedArrayKind, usize), Value> {
     let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
-        return Err(vm.make_type_error(&format!("TypedArray.prototype.{method} called on non-TypedArray")));
+        return Err(vm.make_type_error(&format!(
+            "TypedArray.prototype.{method} called on non-TypedArray"
+        )));
     };
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() != Some(CellKind::TypedArray) {
-        return Err(vm.make_type_error(&format!("TypedArray.prototype.{method} called on non-TypedArray")));
+        return Err(vm.make_type_error(&format!(
+            "TypedArray.prototype.{method} called on non-TypedArray"
+        )));
     }
     let Some(kind) = typed_array_kind_from_u16(hdr.aux()) else {
         return Err(vm.make_type_error("Invalid TypedArray kind"));
@@ -872,9 +1005,11 @@ pub(crate) fn require_typed_array(vm: &mut Vm, this_val: Value, method: &str) ->
     let len = unsafe {
         let ta = &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell);
         if is_typed_array_detached(vm, ta) {
-            return Err(vm.make_type_error("Cannot perform TypedArray operation on a detached ArrayBuffer"));
+            return Err(
+                vm.make_type_error("Cannot perform TypedArray operation on a detached ArrayBuffer")
+            );
         }
-        ta.header.extra as usize
+        typed_array_effective_len(vm, ta)
     };
     Ok((ptr, kind, len))
 }
@@ -906,11 +1041,12 @@ pub fn builtin_typed_array_slice(
     let h_out = scope.root(out);
     if count > 0 {
         let src_ptr = scope.get_ptr(h_this);
-        let ta_check = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(src_ptr) as *const TypedArrayCell) };
+        let ta_check =
+            unsafe { &*(scope.vm_ref().heap.ptr_to_raw(src_ptr) as *const TypedArrayCell) };
         if is_typed_array_detached(scope.vm_ref(), ta_check) {
-            return Err(scope
-                .vm()
-                .make_type_error("Cannot perform TypedArray.prototype.slice on a detached ArrayBuffer"));
+            return Err(scope.vm().make_type_error(
+                "Cannot perform TypedArray.prototype.slice on a detached ArrayBuffer",
+            ));
         }
         for i in 0..count {
             let sp = scope.get_ptr(h_this);
@@ -952,15 +1088,19 @@ pub fn builtin_typed_array_with(
     let saved = vm.push_root(this_val);
     let r_idx = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let r_val = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let rel_n = crate::coerce::to_number(vm, vm.root_at(r_idx))
-        .inspect_err(|_| vm.pop_roots(saved))?;
-    let num_v = crate::coerce::to_number(vm, vm.root_at(r_val))
-        .inspect_err(|_| vm.pop_roots(saved))?;
+    let rel_n =
+        crate::coerce::to_number(vm, vm.root_at(r_idx)).inspect_err(|_| vm.pop_roots(saved))?;
+    let num_v =
+        crate::coerce::to_number(vm, vm.root_at(r_val)).inspect_err(|_| vm.pop_roots(saved))?;
     if rel_n.is_infinite() {
         vm.pop_roots(saved);
         return Err(vm.make_range_error("Invalid index"));
     }
-    let rel = if rel_n.is_nan() { 0i64 } else { rel_n.trunc() as i64 };
+    let rel = if rel_n.is_nan() {
+        0i64
+    } else {
+        rel_n.trunc() as i64
+    };
     let actual = if rel >= 0 { rel } else { len as i64 + rel };
     if actual < 0 || actual >= len as i64 {
         vm.pop_roots(saved);
@@ -994,15 +1134,17 @@ pub fn builtin_typed_array_to_sorted(
 ) -> Result<Value, Value> {
     let cmp_fn = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !cmp_fn.is_undefined() && !crate::proxy::is_callable(vm, cmp_fn) {
-        return Err(vm.make_type_error(
-            "The comparison function must be either a function or undefined",
-        ));
+        return Err(
+            vm.make_type_error("The comparison function must be either a function or undefined")
+        );
     }
     let (_ptr, kind, len) = require_typed_array(vm, this_val, "toSorted")?;
     let saved = vm.push_root(this_val);
     let r_cmp = vm.push_root(cmp_fn);
     let src_live = vm.root_at(saved).as_ptr().unwrap();
-    let mut vals: Vec<f64> = (0..len).map(|i| typed_array_get_f64(vm, src_live, i)).collect();
+    let mut vals: Vec<f64> = (0..len)
+        .map(|i| typed_array_get_f64(vm, src_live, i))
+        .collect();
     if cmp_fn.is_undefined() {
         // ECMA-262 CompareTypedArrayElements: -0 < +0, NaN sorts last.
         vals.sort_by(|a, b| {
@@ -1169,4 +1311,120 @@ pub fn builtin_typed_array_of(
     let res = vm.root_at(r_out);
     vm.pop_roots(saved);
     Ok(res)
+}
+
+pub const AB_OP_DETACHED: u32 = 1;
+pub const AB_OP_RESIZABLE: u32 = 2;
+pub const AB_OP_MAX_BYTE_LENGTH: u32 = 3;
+pub const AB_OP_RESIZE: u32 = 4;
+pub const AB_OP_TRANSFER: u32 = 5;
+pub const AB_OP_TRANSFER_FIXED: u32 = 6;
+
+/// Dispatch ES2024 `ArrayBuffer.prototype.{detached,resizable,maxByteLength,resize,transfer,transferToFixedLength}`.
+pub fn builtin_array_buffer_proto_op(
+    vm: &mut Vm,
+    op: u32,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
+        return Err(vm.make_type_error("Method called on non-ArrayBuffer"));
+    };
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::ArrayBuffer) {
+        return Err(vm.make_type_error("Method called on non-ArrayBuffer"));
+    }
+    let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
+    let detached = ab.data_ptr.is_null();
+    match op {
+        AB_OP_DETACHED => Ok(Value::from_bool(detached)),
+        AB_OP_RESIZABLE => Ok(Value::from_bool(is_array_buffer_resizable(ab))),
+        AB_OP_MAX_BYTE_LENGTH => Ok(Value::from_f64(array_buffer_max_byte_len(ab) as f64)),
+        AB_OP_RESIZE => {
+            if !is_array_buffer_resizable(ab) {
+                return Err(vm.make_type_error("ArrayBuffer is not resizable"));
+            }
+            let saved = vm.push_root(this_val);
+            let new_len = parse_ta_index(
+                vm,
+                args.first().copied().unwrap_or(Value::UNDEFINED),
+                "Invalid ArrayBuffer resize length",
+            )
+            .inspect_err(|_| vm.pop_roots(saved))?;
+            let p_live = vm.root_at(saved).as_ptr().unwrap();
+            vm.pop_roots(saved);
+            let ab_mut = unsafe { &mut *(vm.heap.ptr_to_raw(p_live) as *mut ArrayBufferCell) };
+            if ab_mut.data_ptr.is_null() {
+                return Err(vm.make_type_error("Cannot resize a detached ArrayBuffer"));
+            }
+            let max_len = ab_mut.pad as usize;
+            if new_len > max_len {
+                return Err(vm.make_range_error("ArrayBuffer resize length exceeds maxByteLength"));
+            }
+            let old_len = ab_mut.header.extra as usize;
+            if new_len < old_len {
+                unsafe {
+                    core::ptr::write_bytes(ab_mut.data_ptr.add(new_len), 0, old_len - new_len);
+                }
+            }
+            ab_mut.header.extra = new_len as u32;
+            Ok(Value::UNDEFINED)
+        }
+        AB_OP_TRANSFER | AB_OP_TRANSFER_FIXED => {
+            let preserve_resizable = op == AB_OP_TRANSFER;
+            let saved = vm.push_root(this_val);
+            let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let new_len_opt = if arg0.is_undefined() {
+                None
+            } else {
+                Some(
+                    parse_ta_index(vm, arg0, "Invalid ArrayBuffer transfer length")
+                        .inspect_err(|_| vm.pop_roots(saved))?,
+                )
+            };
+            let p_live = vm.root_at(saved).as_ptr().unwrap();
+            let (is_det, old_len, was_resiz, old_max) = unsafe {
+                let c = &*(vm.heap.ptr_to_raw(p_live) as *const ArrayBufferCell);
+                (
+                    c.data_ptr.is_null(),
+                    c.header.extra as usize,
+                    is_array_buffer_resizable(c),
+                    c.pad as usize,
+                )
+            };
+            if is_det {
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error("Cannot transfer a detached ArrayBuffer"));
+            }
+            let new_len = new_len_opt.unwrap_or(old_len);
+            let new_ab = if preserve_resizable && was_resiz {
+                if new_len > old_max {
+                    vm.pop_roots(saved);
+                    return Err(vm.make_range_error("Transfer byte length exceeds maxByteLength"));
+                }
+                alloc_resizable_array_buffer(vm, new_len, old_max)
+            } else {
+                alloc_array_buffer(vm, new_len)
+            }
+            .map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("Out of memory")
+            })?;
+            let src_ptr = vm.root_at(saved).as_ptr().unwrap();
+            vm.pop_roots(saved);
+            let copy_len = old_len.min(new_len);
+            if copy_len > 0 {
+                unsafe {
+                    let src_ab = &*(vm.heap.ptr_to_raw(src_ptr) as *const ArrayBufferCell);
+                    let dst_ab = &*(vm.heap.ptr_to_raw(new_ab) as *const ArrayBufferCell);
+                    if !src_ab.data_ptr.is_null() && !dst_ab.data_ptr.is_null() {
+                        core::ptr::copy_nonoverlapping(src_ab.data_ptr, dst_ab.data_ptr, copy_len);
+                    }
+                }
+            }
+            let _ = vm.detach_array_buffer(Value::from_object(src_ptr));
+            Ok(Value::from_object(new_ab))
+        }
+        _ => Ok(Value::UNDEFINED),
+    }
 }

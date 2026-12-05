@@ -51,7 +51,7 @@ pub fn valid_ta_index(vm: &Vm, ta_ptr: HeapPtr32, n: f64) -> Option<usize> {
     if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || (n == 0.0 && n.is_sign_negative()) {
         return None;
     }
-    let len = ta.header.extra as usize;
+    let len = crate::typed_array::typed_array_effective_len(vm, ta);
     let idx = n as usize;
     if idx < len { Some(idx) } else { None }
 }
@@ -138,11 +138,7 @@ pub fn typed_array_species_create(
 }
 
 /// ES2024 §10.4.5.1 `[[GetOwnProperty]]` for `TypedArray`.
-pub fn ta_get_own_prop_desc(
-    vm: &mut Vm,
-    ta_ptr: HeapPtr32,
-    key: Value,
-) -> Result<Value, Value> {
+pub fn ta_get_own_prop_desc(vm: &mut Vm, ta_ptr: HeapPtr32, key: Value) -> Result<Value, Value> {
     let mut scope = vm.root_scope();
     let h_ta = scope.root(Value::from_object(ta_ptr));
     let h_key = scope.root(key);
@@ -162,7 +158,11 @@ pub fn ta_get_own_prop_desc(
         return Ok(Value::UNDEFINED);
     }
     let kv = scope.get(h_key);
-    crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), Value::from_object(props), kv)
+    crate::descriptor::builtin_get_own_property_descriptor(
+        scope.vm(),
+        Value::from_object(props),
+        kv,
+    )
 }
 
 fn make_ta_desc(vm: &mut Vm, val: Value) -> Result<Value, Value> {
@@ -229,8 +229,16 @@ pub fn ta_define_own_prop(
     let has_get = crate::object::has_prop_by_atom(scope.vm(), dv, a_get);
     let has_set = crate::object::has_prop_by_atom(scope.vm(), dv, a_set);
     if has_get || has_set {
-        let g = if has_get { get_prop_result(scope.vm(), dv, a_get, None)? } else { Value::UNDEFINED };
-        let s = if has_set { get_prop_result(scope.vm(), dv, a_set, None)? } else { Value::UNDEFINED };
+        let g = if has_get {
+            get_prop_result(scope.vm(), dv, a_get, None)?
+        } else {
+            Value::UNDEFINED
+        };
+        let s = if has_set {
+            get_prop_result(scope.vm(), dv, a_set, None)?
+        } else {
+            Value::UNDEFINED
+        };
         if (!g.is_undefined() && !crate::proxy::is_callable(scope.vm_ref(), g))
             || (!s.is_undefined() && !crate::proxy::is_callable(scope.vm_ref(), s))
         {
@@ -311,7 +319,9 @@ pub fn builtin_typed_array_from_es2024(
     let iter_fn = get_prop_result(scope.vm(), src, a_iter, None)?;
     let items = if !iter_fn.is_undefined() && !iter_fn.is_null() {
         if !crate::proxy::is_callable(scope.vm_ref(), iter_fn) {
-            return Err(scope.vm().make_type_error("Symbol.iterator is not callable"));
+            return Err(scope
+                .vm()
+                .make_type_error("Symbol.iterator is not callable"));
         }
         let sv = scope.get(h_src);
         crate::collections::collect_iterable_with_method(scope.vm(), sv, iter_fn)?
@@ -339,7 +349,9 @@ pub fn builtin_typed_array_from_es2024(
         if has_map {
             let mf = scope.get(h_map);
             let ta = scope.get(h_ta);
-            v = scope.vm().call_value(mf, ta, &[v, Value::from_f64(k as f64)])?;
+            v = scope
+                .vm()
+                .call_value(mf, ta, &[v, Value::from_f64(k as f64)])?;
         }
         let tp = scope.get_ptr(h_tgt);
         typed_array_set_val(scope.vm(), tp, k, v)?;
@@ -406,12 +418,7 @@ pub fn builtin_typed_array_to_locale_string(
 }
 
 /// Fallible ES2024 relative index helper for TypedArray methods.
-pub fn ta_relative_index(
-    vm: &mut Vm,
-    arg: Value,
-    default: i64,
-    len: i64,
-) -> Result<i64, Value> {
+pub fn ta_relative_index(vm: &mut Vm, arg: Value, default: i64, len: i64) -> Result<i64, Value> {
     if arg.is_undefined() {
         return Ok(default);
     }
@@ -445,22 +452,38 @@ pub fn ta_get_prop(
         (ta.props, ta.proto)
     };
     if !props.is_null() {
-        let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+        let ps = unsafe {
+            (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
+                .header
+                .extra
+        };
         if let Some(desc) = vm.shapes.lookup(ps, atom) {
             return crate::descriptor::read_own_prop_value(vm, receiver, props, desc);
         }
     }
-    if atom == vm.wk.length || atom == vm.wk.byte_length || atom == vm.wk.byte_offset || atom == vm.wk.buffer {
+    if atom == vm.wk.length
+        || atom == vm.wk.byte_length
+        || atom == vm.wk.byte_offset
+        || atom == vm.wk.buffer
+    {
         let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
         let detached = is_typed_array_detached(vm, ta);
         if atom == vm.wk.length {
-            return Ok(Value::from_f64(if detached { 0.0 } else { ta.header.extra as f64 }));
+            return Ok(Value::from_f64(
+                crate::typed_array::typed_array_effective_len(vm, ta) as f64,
+            ));
         }
         if atom == vm.wk.byte_length {
-            return Ok(Value::from_f64(if detached { 0.0 } else { ta.byte_len as f64 }));
+            return Ok(Value::from_f64(
+                crate::typed_array::typed_array_effective_byte_len(vm, ta) as f64,
+            ));
         }
         if atom == vm.wk.byte_offset {
-            return Ok(Value::from_f64(if detached { 0.0 } else { ta.byte_offset as f64 }));
+            return Ok(Value::from_f64(if detached {
+                0.0
+            } else {
+                ta.byte_offset as f64
+            }));
         }
         return Ok(Value::from_object(ta.buffer));
     }
@@ -481,7 +504,9 @@ pub fn ta_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Result
     let props = crate::object::ensure_aux_props(scope.vm(), ptr)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     if props.is_null() {
-        return Err(scope.vm().make_type_error("Cannot mutate frozen TypedArray"));
+        return Err(scope
+            .vm()
+            .make_type_error("Cannot mutate frozen TypedArray"));
     }
     let _ = scope.get(h_ta);
     let vv = scope.get(h_val);
@@ -497,7 +522,11 @@ pub fn ta_has_prop_numeric(vm: &Vm, ptr: HeapPtr32, atom: u32) -> Option<bool> {
     }
     let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell)).props };
     if !props.is_null() {
-        let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+        let ps = unsafe {
+            (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
+                .header
+                .extra
+        };
         if vm.shapes.lookup(ps, atom).is_some() {
             return Some(true);
         }
@@ -529,7 +558,11 @@ pub fn promise_get_prop(
         (p.props, p.proto)
     };
     if !props.is_null() {
-        let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+        let ps = unsafe {
+            (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
+                .header
+                .extra
+        };
         if let Some(desc) = vm.shapes.lookup(ps, atom) {
             return crate::descriptor::read_own_prop_value(vm, receiver, props, desc);
         }
@@ -557,9 +590,19 @@ pub fn regexp_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Re
     let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).props };
     if vm.roots.atoms.get_str(atom) == "lastIndex" {
         if !props.is_null() {
-            let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+            let ps = unsafe {
+                (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
+                    .header
+                    .extra
+            };
             if vm.shapes.lookup(ps, atom).is_some() {
-                return crate::object::put_prop_with_ic(vm, Value::from_object(props), atom, val, None);
+                return crate::object::put_prop_with_ic(
+                    vm,
+                    Value::from_object(props),
+                    atom,
+                    val,
+                    None,
+                );
             }
         }
         return crate::regexp_js::set_regexp_last_index(vm, ptr, val)
@@ -569,12 +612,18 @@ pub fn regexp_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Re
     let h_re = scope.root(Value::from_object(ptr));
     let h_val = scope.root(val);
     let own_has = !props.is_null() && {
-        let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+        let ps = unsafe {
+            (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
+                .header
+                .extra
+        };
         scope.vm_ref().shapes.lookup(ps, atom).is_some()
     };
     if !own_has {
         // Walk RegExp prototype chain for inherited accessors or non-writable data properties.
-        let mut cur = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).proto };
+        let mut cur = unsafe {
+            (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).proto
+        };
         while !cur.is_null() {
             let raw = scope.vm_ref().heap.ptr_to_raw(cur);
             let hdr = unsafe { *(raw as *const CellHeader) };
@@ -587,7 +636,9 @@ pub fn regexp_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Re
                         return crate::descriptor::invoke_setter(scope.vm(), re_v, slot_val, vv);
                     }
                     if (d.attrs & crate::shape::PROP_WRITABLE) == 0 {
-                        return Err(scope.vm().make_type_error("Cannot assign to read only property"));
+                        return Err(scope
+                            .vm()
+                            .make_type_error("Cannot assign to read only property"));
                     }
                     break;
                 }
@@ -616,5 +667,10 @@ fn _keep(
     _: CellHeader,
     _: CellKind,
 ) {
-    let _ = (to_number, to_int32, typed_array_effective_len, typed_array_kind_from_u16);
+    let _ = (
+        to_number,
+        to_int32,
+        typed_array_effective_len,
+        typed_array_kind_from_u16,
+    );
 }

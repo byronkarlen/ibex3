@@ -22,6 +22,8 @@ const SPARSE_GAP_MIN: usize = 1_024;
 /// Hard ceiling on dense backing-store capacity (64M elements) so `next_power_of_two` and
 /// `sv_array_size` / `double_array_size` never overflow `u32`.
 const MAX_DENSE_ARRAY_CAP: usize = 1 << 26;
+/// Maximum dense array index guaranteed below sparse backing threshold.
+pub const DENSE_INDEX_LIMIT: usize = 1_000_000;
 
 #[inline]
 fn is_sparse_index(idx: usize, cap: usize) -> bool {
@@ -51,7 +53,11 @@ fn sparse_lookup(vm: &Vm, props: HeapPtr32, idx: usize) -> Option<crate::shape::
     let mut buf = [0u8; 10];
     let key = format_u32_buf(idx as u32, &mut buf);
     let atom = *vm.roots.atoms.by_name.get(key)?;
-    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+    let ps = unsafe {
+        (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+            .header
+            .extra
+    };
     vm.shapes.lookup(ps, atom)
 }
 
@@ -162,7 +168,9 @@ pub fn array_delete(vm: &mut Vm, arr_ptr: HeapPtr32, idx: usize) -> Result<bool,
             if arr.storage.is_null() {
                 0
             } else {
-                (*(vm.heap.ptr_to_raw(arr.storage) as *const DoubleArrayCell)).header.extra as usize
+                (*(vm.heap.ptr_to_raw(arr.storage) as *const DoubleArrayCell))
+                    .header
+                    .extra as usize
             }
         };
         array_transition_double_to_values(vm, arr_ptr, ElementsKind::HoleyValues, len.min(cap))?;
@@ -371,7 +379,9 @@ pub fn array_set(
             };
             let cap_now = unsafe {
                 let st = (*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell)).storage;
-                (*(vm.heap.ptr_to_raw(st) as *const DoubleArrayCell)).header.extra as usize
+                (*(vm.heap.ptr_to_raw(st) as *const DoubleArrayCell))
+                    .header
+                    .extra as usize
             };
             let is_sparse = idx >= cap_now && is_sparse_index(idx, cap_now);
             let target_cap = if is_sparse { cap_now } else { idx + 1 };
@@ -507,7 +517,9 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) {
             let arr_live = vm.root_at(saved).as_ptr().unwrap();
             vm.pop_roots(saved);
             unsafe {
-                (*(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell)).header.extra = new_len;
+                (*(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell))
+                    .header
+                    .extra = new_len;
             }
             return;
         }
@@ -550,7 +562,11 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) {
         arr.props
     };
     if !props_ptr.is_null() && new_len < old_len {
-        let ps = unsafe { (*(vm.heap.ptr_to_raw(props_ptr) as *const ObjectCell)).header.extra };
+        let ps = unsafe {
+            (*(vm.heap.ptr_to_raw(props_ptr) as *const ObjectCell))
+                .header
+                .extra
+        };
         let keys = vm.shapes.own_keys_in_order(ps);
         let to_del: Vec<u32> = keys
             .into_iter()
@@ -703,8 +719,12 @@ pub fn builtin_array_to_spliced(
     if new_len > u32::MAX as u64 {
         return Err(scope.vm().make_range_error("Invalid array length"));
     }
-    let out = alloc_array(scope.vm(), (new_len as usize).clamp(4, 1024), ElementsKind::PackedValues)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let out = alloc_array(
+        scope.vm(),
+        (new_len as usize).clamp(4, 1024),
+        ElementsKind::PackedValues,
+    )
+    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_out = scope.root(Value::from_object(out));
     for i in 0..actual_start {
         let tv = scope.get(h_this);
@@ -740,7 +760,11 @@ pub fn builtin_array_with(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     if rel_n.is_infinite() {
         return Err(scope.vm().make_range_error("Invalid index"));
     }
-    let rel = if rel_n.is_nan() { 0i64 } else { rel_n.trunc() as i64 };
+    let rel = if rel_n.is_nan() {
+        0i64
+    } else {
+        rel_n.trunc() as i64
+    };
     let actual = if rel >= 0 { rel } else { len + rel };
     if actual < 0 || actual >= len {
         return Err(scope.vm().make_range_error("Invalid index"));
@@ -749,8 +773,12 @@ pub fn builtin_array_with(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
         return Err(scope.vm().make_range_error("Invalid array length"));
     }
     let actual = actual as u64;
-    let out = alloc_array(scope.vm(), (len as usize).clamp(4, 1024), ElementsKind::PackedValues)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let out = alloc_array(
+        scope.vm(),
+        (len as usize).clamp(4, 1024),
+        ElementsKind::PackedValues,
+    )
+    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_out = scope.root(Value::from_object(out));
     for i in 0..(len as u64) {
         let v = if i == actual {

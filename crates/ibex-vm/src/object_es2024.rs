@@ -3,7 +3,9 @@
 
 use crate::array::{array_get, array_has, array_len, array_set_length};
 use crate::coerce::to_number;
-use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG, parse_symbol_prop_key, symbol_to_prop_key};
+use crate::collections::{
+    SYM_ITERATOR, SYM_TO_STRING_TAG, parse_symbol_prop_key, symbol_to_prop_key,
+};
 use crate::descriptor::{
     ParsedDesc, builtin_define_property, builtin_get_own_property_descriptor,
     collect_own_property_names, freeze_object, is_object_frozen, is_object_sealed,
@@ -39,7 +41,10 @@ pub fn has_prop_by_atom_impl(vm: &Vm, receiver: Value, atom: u32) -> bool {
         let hdr = unsafe { *(raw as *const CellHeader) };
         match hdr.kind() {
             Some(CellKind::Object) => {
-                if vm.shapes.lookup(hdr.extra, atom).is_some() {
+                if vm.shapes.lookup(hdr.extra, atom).is_some()
+                    || crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom)
+                        .is_some()
+                {
                     return true;
                 }
                 if atom == vm.wk.proto_key && cur == vm.roots.intrinsics.object_proto {
@@ -58,7 +63,11 @@ pub fn has_prop_by_atom_impl(vm: &Vm, receiver: Value, atom: u32) -> bool {
                 }
                 let arr = unsafe { &*(raw as *const ArrayCell) };
                 if !arr.props.is_null() {
-                    let ps = unsafe { (*(vm.heap.ptr_to_raw(arr.props) as *const ObjectCell)).header.extra };
+                    let ps = unsafe {
+                        (*(vm.heap.ptr_to_raw(arr.props) as *const ObjectCell))
+                            .header
+                            .extra
+                    };
                     if vm.shapes.lookup(ps, atom).is_some() {
                         return true;
                     }
@@ -71,7 +80,11 @@ pub fn has_prop_by_atom_impl(vm: &Vm, receiver: Value, atom: u32) -> bool {
                 }
                 let props = aux_props_of(vm, cur);
                 if !props.is_null() {
-                    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                    let ps = unsafe {
+                        (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+                            .header
+                            .extra
+                    };
                     if vm.shapes.lookup(ps, atom).is_some() {
                         return true;
                     }
@@ -84,13 +97,28 @@ pub fn has_prop_by_atom_impl(vm: &Vm, receiver: Value, atom: u32) -> bool {
                 }
                 cur = unsafe { (*(raw as *const TypedArrayCell)).proto };
             }
-            Some(CellKind::RegExp | CellKind::Promise | CellKind::ArrayBuffer | CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet | CellKind::WeakRef) => {
-                if hdr.kind() == Some(CellKind::RegExp) && vm.roots.atoms.get_str(atom) == "lastIndex" {
+            Some(
+                CellKind::RegExp
+                | CellKind::Promise
+                | CellKind::ArrayBuffer
+                | CellKind::Map
+                | CellKind::Set
+                | CellKind::WeakMap
+                | CellKind::WeakSet
+                | CellKind::WeakRef,
+            ) => {
+                if hdr.kind() == Some(CellKind::RegExp)
+                    && vm.roots.atoms.get_str(atom) == "lastIndex"
+                {
                     return true;
                 }
                 let props = aux_props_of(vm, cur);
                 if !props.is_null() {
-                    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                    let ps = unsafe {
+                        (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+                            .header
+                            .extra
+                    };
                     if vm.shapes.lookup(ps, atom).is_some() {
                         return true;
                     }
@@ -118,7 +146,10 @@ pub fn has_prop_result(vm: &mut Vm, obj: Value, atom: u32) -> Result<bool, Value
         match hdr.kind() {
             Some(CellKind::Proxy) => return proxy_has(vm, cur, atom),
             Some(CellKind::Object) => {
-                if vm.shapes.lookup(hdr.extra, atom).is_some() {
+                if vm.shapes.lookup(hdr.extra, atom).is_some()
+                    || crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom)
+                        .is_some()
+                {
                     return Ok(true);
                 }
                 if atom == vm.wk.proto_key && cur == vm.roots.intrinsics.object_proto {
@@ -137,7 +168,11 @@ pub fn has_prop_result(vm: &mut Vm, obj: Value, atom: u32) -> Result<bool, Value
                 }
                 let arr = unsafe { &*(raw as *const ArrayCell) };
                 if !arr.props.is_null() {
-                    let ps = unsafe { (*(vm.heap.ptr_to_raw(arr.props) as *const ObjectCell)).header.extra };
+                    let ps = unsafe {
+                        (*(vm.heap.ptr_to_raw(arr.props) as *const ObjectCell))
+                            .header
+                            .extra
+                    };
                     if vm.shapes.lookup(ps, atom).is_some() {
                         return Ok(true);
                     }
@@ -150,7 +185,11 @@ pub fn has_prop_result(vm: &mut Vm, obj: Value, atom: u32) -> Result<bool, Value
                 }
                 let props = aux_props_of(vm, cur);
                 if !props.is_null() {
-                    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                    let ps = unsafe {
+                        (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+                            .header
+                            .extra
+                    };
                     if vm.shapes.lookup(ps, atom).is_some() {
                         return Ok(true);
                     }
@@ -163,20 +202,39 @@ pub fn has_prop_result(vm: &mut Vm, obj: Value, atom: u32) -> Result<bool, Value
                 }
                 let props = aux_props_of(vm, cur);
                 if !props.is_null() {
-                    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                    let ps = unsafe {
+                        (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+                            .header
+                            .extra
+                    };
                     if vm.shapes.lookup(ps, atom).is_some() {
                         return Ok(true);
                     }
                 }
                 cur = unsafe { (*(raw as *const TypedArrayCell)).proto };
             }
-            Some(CellKind::RegExp | CellKind::Promise | CellKind::ArrayBuffer | CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet | CellKind::WeakRef) => {
-                if hdr.kind() == Some(CellKind::RegExp) && vm.roots.atoms.get_str(atom) == "lastIndex" {
+            Some(
+                CellKind::RegExp
+                | CellKind::Promise
+                | CellKind::ArrayBuffer
+                | CellKind::Map
+                | CellKind::Set
+                | CellKind::WeakMap
+                | CellKind::WeakSet
+                | CellKind::WeakRef,
+            ) => {
+                if hdr.kind() == Some(CellKind::RegExp)
+                    && vm.roots.atoms.get_str(atom) == "lastIndex"
+                {
                     return Ok(true);
                 }
                 let props = aux_props_of(vm, cur);
                 if !props.is_null() {
-                    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                    let ps = unsafe {
+                        (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+                            .header
+                            .extra
+                    };
                     if vm.shapes.lookup(ps, atom).is_some() {
                         return Ok(true);
                     }
@@ -270,7 +328,9 @@ pub fn aux_props_of(vm: &Vm, ptr: HeapPtr32) -> HeapPtr32 {
         Some(CellKind::NativeFn) => unsafe { (*(raw as *const NativeFnCell)).props },
         Some(CellKind::RegExp) => unsafe { (*(raw as *const RegExpCell)).props },
         Some(CellKind::Promise) => unsafe { (*(raw as *const PromiseCell)).props },
-        Some(CellKind::ArrayBuffer) => unsafe { (*(raw as *const ibex_heap::ArrayBufferCell)).props },
+        Some(CellKind::ArrayBuffer) => unsafe {
+            (*(raw as *const ibex_heap::ArrayBufferCell)).props
+        },
         Some(CellKind::TypedArray) => unsafe { (*(raw as *const TypedArrayCell)).props },
         _ => HeapPtr32::NULL,
     }
@@ -287,7 +347,11 @@ pub fn is_array_length_writable(vm: &Vm, arr_ptr: HeapPtr32) -> bool {
     if props.is_null() {
         return true;
     }
-    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+    let ps = unsafe {
+        (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+            .header
+            .extra
+    };
     if vm.shapes.is_frozen(ps) {
         return false;
     }
@@ -309,12 +373,18 @@ pub fn mark_array_length_readonly(vm: &mut Vm, arr_ptr: HeapPtr32) -> Result<(),
     let h_props = scope.root(Value::from_object(props));
     let len_v = Value::from_f64(array_len(scope.vm_ref(), scope.get_ptr(h_arr)) as f64);
     let a_len = scope.vm_ref().wk.length;
-    let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+    let ps = unsafe {
+        (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ObjectCell))
+            .header
+            .extra
+    };
     if let Some(desc) = scope.vm_ref().shapes.lookup(ps, a_len) {
         let new_sh = scope.vm().shapes.derive_with_updated_attr(ps, a_len, 0, 0);
         let p_live = scope.get_ptr(h_props);
         unsafe {
-            (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *mut ObjectCell)).header.extra = new_sh;
+            (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *mut ObjectCell))
+                .header
+                .extra = new_sh;
         }
         write_own_slot(scope.vm(), p_live, desc.slot, len_v)
             .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -323,10 +393,16 @@ pub fn mark_array_length_readonly(vm: &mut Vm, arr_ptr: HeapPtr32) -> Result<(),
         put_own_prop_unchecked(scope.vm(), p_live, a_len, len_v)
             .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         let p_live = scope.get_ptr(h_props);
-        let ps2 = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const ObjectCell)).header.extra };
+        let ps2 = unsafe {
+            (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const ObjectCell))
+                .header
+                .extra
+        };
         let new_sh = scope.vm().shapes.derive_with_updated_attr(ps2, a_len, 0, 0);
         unsafe {
-            (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *mut ObjectCell)).header.extra = new_sh;
+            (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *mut ObjectCell))
+                .header
+                .extra = new_sh;
         }
     }
     Ok(())
@@ -371,7 +447,11 @@ pub(crate) fn array_define_length(
     let arr_ptr = vm.root_at(arr_root).as_ptr().unwrap();
     let old_writable = is_array_length_writable(vm, arr_ptr);
     let old_len_now = array_len(vm, arr_ptr) as u32;
-    let new_writable = if pd.has_writable { pd.writable } else { old_writable };
+    let new_writable = if pd.has_writable {
+        pd.writable
+    } else {
+        old_writable
+    };
 
     if !old_writable {
         if new_writable || new_len_u32 != old_len_now {
@@ -394,7 +474,11 @@ pub(crate) fn array_define_length(
     let mut blocked_idx: Option<u32> = None;
     let mut to_delete_atoms: Vec<u32> = Vec::new();
     let is_sealed_arr = !props.is_null() && {
-        let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+        let ps = unsafe {
+            (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+                .header
+                .extra
+        };
         vm.shapes.is_sealed(ps)
     };
     if is_sealed_arr {
@@ -407,7 +491,11 @@ pub(crate) fn array_define_length(
         }
     }
     if !props.is_null() {
-        let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+        let ps = unsafe {
+            (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+                .header
+                .extra
+        };
         let mut idx_props: Vec<(u32, u32, u8)> = Vec::new();
         for (atom, desc) in vm.shapes.own_keys_in_order(ps) {
             if let Some(i) = parse_array_index_str(vm.roots.atoms.get_str(atom))
@@ -484,7 +572,11 @@ fn own_keys_array(vm: &mut Vm, obj: Value) -> Result<Value, Value> {
     // Also collect symbol keys from ObjectCell / aux props.
     let props = aux_props_of(scope.vm_ref(), scope.get_ptr(h_obj));
     if !props.is_null() {
-        let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+        let ps = unsafe {
+            (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ObjectCell))
+                .header
+                .extra
+        };
         for (atom, _) in scope.vm_ref().shapes.own_keys_in_order(ps) {
             let name = scope.vm_ref().roots.atoms.get_str(atom);
             if let Some(sid) = parse_symbol_prop_key(name)
@@ -499,7 +591,10 @@ fn own_keys_array(vm: &mut Vm, obj: Value) -> Result<Value, Value> {
         .map_err(|_| scope.vm().make_range_error("oom"))?;
     let h_arr = scope.root(Value::from_object(arr));
     for k in keys {
-        let sp = scope.vm().alloc_str(&k).map_err(|_| scope.vm().make_range_error("oom"))?;
+        let sp = scope
+            .vm()
+            .alloc_str(&k)
+            .map_err(|_| scope.vm().make_range_error("oom"))?;
         let ap = scope.get_ptr(h_arr);
         crate::object::array_push(scope.vm(), ap, Value::from_string(sp))
             .map_err(|_| scope.vm().make_range_error("oom"))?;
@@ -551,7 +646,9 @@ pub fn builtin_define_properties_es2024(
         let pv = scope.get(h_props);
         let desc_obj = get_prop_result(scope.vm(), pv, atom, None)?;
         if !desc_obj.is_object() {
-            return Err(scope.vm().make_type_error("Property description must be an object"));
+            return Err(scope
+                .vm()
+                .make_type_error("Property description must be an object"));
         }
         let h_d = scope.root(desc_obj);
         // Validate descriptor now (abrupt completion aborts before any mutation!).
@@ -590,19 +687,32 @@ fn materialize_fn_implicits(vm: &mut Vm, fn_ptr: HeapPtr32, clear_w: bool) -> Re
     let h_p = scope.root(Value::from_object(props));
     for atom in [scope.vm_ref().wk.length, scope.vm_ref().wk.name] {
         let p_live = scope.get_ptr(h_p);
-        let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const ObjectCell)).header.extra };
+        let ps = unsafe {
+            (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const ObjectCell))
+                .header
+                .extra
+        };
         if scope.vm_ref().shapes.lookup(ps, atom).is_none() {
             let fp = scope.get_ptr(h_fn);
             if let Some(val) = crate::descriptor::fn_implicit_prop(scope.vm(), fp, kind, atom) {
                 let p_live = scope.get_ptr(h_p);
                 let _ = put_own_prop_unchecked(scope.vm(), p_live, atom, val);
                 let p_live = scope.get_ptr(h_p);
-                let ps2 = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const ObjectCell)).header.extra };
+                let ps2 = unsafe {
+                    (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *const ObjectCell))
+                        .header
+                        .extra
+                };
                 let _ = clear_w;
                 let attrs = 0u8; // name/length are non-writable, non-enum, non-cfg once sealed
-                let new_sh = scope.vm().shapes.derive_with_updated_attr(ps2, atom, attrs, 0);
+                let new_sh = scope
+                    .vm()
+                    .shapes
+                    .derive_with_updated_attr(ps2, atom, attrs, 0);
                 unsafe {
-                    (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *mut ObjectCell)).header.extra = new_sh;
+                    (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *mut ObjectCell))
+                        .header
+                        .extra = new_sh;
                 }
             }
         }
@@ -715,7 +825,9 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
                 seal_object(scope.vm(), props);
             }
         }
-        Some(CellKind::RegExp | CellKind::Promise | CellKind::TypedArray | CellKind::ArrayBuffer) => {
+        Some(
+            CellKind::RegExp | CellKind::Promise | CellKind::TypedArray | CellKind::ArrayBuffer,
+        ) => {
             let props = ensure_aux_props(scope.vm(), ptr)
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             if freeze {
@@ -830,7 +942,11 @@ pub fn test_integrity_level(vm: &mut Vm, val: Value, frozen: bool) -> Result<boo
     if props.is_null() {
         return Ok(false);
     }
-    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+    let ps = unsafe {
+        (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+            .header
+            .extra
+    };
     if !vm.shapes.is_non_extensible(ps) {
         return Ok(false);
     }
@@ -866,7 +982,9 @@ pub fn builtin_object_from_entries(vm: &mut Vm, iterable: Value) -> Result<Value
     let it_arg = scope.get(h_it_arg);
     let iter_obj = scope.vm().call_value(iter_method, it_arg, &[])?;
     if !iter_obj.is_object() {
-        return Err(scope.vm().make_type_error("Iterator result is not an object"));
+        return Err(scope
+            .vm()
+            .make_type_error("Iterator result is not an object"));
     }
     let h_iter = scope.root(iter_obj);
     let a_next = scope.vm().roots.atoms.intern("next");
@@ -887,14 +1005,19 @@ pub fn builtin_object_from_entries(vm: &mut Vm, iterable: Value) -> Result<Value
     let mut steps = 0usize;
     loop {
         if (steps & 1023) == 1023 {
-            scope.vm().charge_runtime_fuel(1024).map_err(|_| Value::UNDEFINED)?;
+            scope
+                .vm()
+                .charge_runtime_fuel(1024)
+                .map_err(|_| Value::UNDEFINED)?;
         }
         steps += 1;
         let nf = scope.get(h_next);
         let it = scope.get(h_iter);
         let step = scope.vm().call_value(nf, it, &[])?;
         if !step.is_object() {
-            return Err(scope.vm().make_type_error("Iterator result is not an object"));
+            return Err(scope
+                .vm()
+                .make_type_error("Iterator result is not an object"));
         }
         let h_step = scope.root(step);
         let done_v = get_prop_result(scope.vm(), step, a_done, None)?;
@@ -949,11 +1072,15 @@ pub fn builtin_object_from_entries(vm: &mut Vm, iterable: Value) -> Result<Value
 /// ES2024 §20.1.3.6 `Object.prototype.toString()`.
 pub fn builtin_object_proto_to_string(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
     if this_val.is_undefined() {
-        let s = vm.alloc_ascii(b"[object Undefined]").map_err(|_| vm.make_range_error("oom"))?;
+        let s = vm
+            .alloc_ascii(b"[object Undefined]")
+            .map_err(|_| vm.make_range_error("oom"))?;
         return Ok(Value::from_string(s));
     }
     if this_val.is_null() {
-        let s = vm.alloc_ascii(b"[object Null]").map_err(|_| vm.make_range_error("oom"))?;
+        let s = vm
+            .alloc_ascii(b"[object Null]")
+            .map_err(|_| vm.make_range_error("oom"))?;
         return Ok(Value::from_string(s));
     }
     let mut scope = vm.root_scope();
@@ -967,7 +1094,9 @@ pub fn builtin_object_proto_to_string(vm: &mut Vm, this_val: Value) -> Result<Va
     } else if has_prop_by_atom(scope.vm_ref(), obj, a_arg_tag) {
         "Arguments"
     } else if let Some(sp) = crate::es2024_ops::object_to_string_special_tag(scope.vm(), obj) {
-        sp.strip_prefix("[object ").and_then(|s| s.strip_suffix(']')).unwrap_or("Object")
+        sp.strip_prefix("[object ")
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or("Object")
     } else if is_callable(scope.vm_ref(), obj) {
         "Function"
     } else {
@@ -1050,8 +1179,13 @@ pub fn builtin_set_function_name(
     };
     let pv = scope.get(h_pre);
     let full = if pv.is_string() {
-        let pre = unsafe { heap_string_to_rust(scope.vm_ref().heap.cage_base(), pv.as_ptr().unwrap()) };
-        if pre.is_empty() { base } else { format!("{pre} {base}") }
+        let pre =
+            unsafe { heap_string_to_rust(scope.vm_ref().heap.cage_base(), pv.as_ptr().unwrap()) };
+        if pre.is_empty() {
+            base
+        } else {
+            format!("{pre} {base}")
+        }
     } else {
         base
     };
@@ -1060,7 +1194,11 @@ pub fn builtin_set_function_name(
     // Skip if `F` already has an explicit own `name` property on its aux props (e.g. class with static name).
     let props = aux_props_of(scope.vm_ref(), fn_ptr);
     if !props.is_null() {
-        let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+        let ps = unsafe {
+            (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ObjectCell))
+                .header
+                .extra
+        };
         let a_name = scope.vm_ref().wk.name;
         if scope.vm_ref().shapes.lookup(ps, a_name).is_some() {
             return Ok(scope.get(h_fn));
@@ -1156,7 +1294,11 @@ pub fn construct_native_builtin(
     } else {
         vm.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
     }?;
-    if matches!(bid, BuiltinId::NumberCtor | BuiltinId::BooleanCtor | BuiltinId::StringCtor) && !res.is_object() {
+    if matches!(
+        bid,
+        BuiltinId::NumberCtor | BuiltinId::BooleanCtor | BuiltinId::StringCtor
+    ) && !res.is_object()
+    {
         return crate::es2024_ops::box_primitive(vm, res);
     }
     Ok(res)
@@ -1172,6 +1314,11 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::Object) => {
+            if let Some((_, indices)) = crate::es2024_ops::boxed_string_indices(vm, target) {
+                for i in indices {
+                    out.push(i.to_string());
+                }
+            }
             let keys = crate::descriptor::order_own_prop_keys(
                 &vm.roots.atoms,
                 vm.shapes.own_keys_in_order(hdr.extra),
@@ -1193,14 +1340,20 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
             out.push("length".to_owned());
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
             if !props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                let ps = unsafe {
+                    (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+                        .header
+                        .extra
+                };
                 let keys = crate::descriptor::order_own_prop_keys(
                     &vm.roots.atoms,
                     vm.shapes.own_keys_in_order(ps),
                 );
                 for (atom, _) in keys {
                     let name = vm.roots.atoms.get_str(atom);
-                    if !crate::collections::is_hidden_prop_key(name) && !out.iter().any(|k| k == name) {
+                    if !crate::collections::is_hidden_prop_key(name)
+                        && !out.iter().any(|k| k == name)
+                    {
                         out.push(name.to_owned());
                     }
                 }
@@ -1213,14 +1366,20 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
                 out.push(i.to_string());
             }
             if !ta.props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(ta.props) as *const ObjectCell)).header.extra };
+                let ps = unsafe {
+                    (*(vm.heap.ptr_to_raw(ta.props) as *const ObjectCell))
+                        .header
+                        .extra
+                };
                 let keys = crate::descriptor::order_own_prop_keys(
                     &vm.roots.atoms,
                     vm.shapes.own_keys_in_order(ps),
                 );
                 for (atom, _) in keys {
                     let name = vm.roots.atoms.get_str(atom);
-                    if !crate::collections::is_hidden_prop_key(name) && !out.iter().any(|k| k == name) {
+                    if !crate::collections::is_hidden_prop_key(name)
+                        && !out.iter().any(|k| k == name)
+                    {
                         out.push(name.to_owned());
                     }
                 }
@@ -1230,14 +1389,20 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
             out.push("lastIndex".to_owned());
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const RegExpCell)).props };
             if !props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                let ps = unsafe {
+                    (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+                        .header
+                        .extra
+                };
                 let keys = crate::descriptor::order_own_prop_keys(
                     &vm.roots.atoms,
                     vm.shapes.own_keys_in_order(ps),
                 );
                 for (atom, _) in keys {
                     let name = vm.roots.atoms.get_str(atom);
-                    if !crate::collections::is_hidden_prop_key(name) && !out.iter().any(|k| k == name) {
+                    if !crate::collections::is_hidden_prop_key(name)
+                        && !out.iter().any(|k| k == name)
+                    {
                         out.push(name.to_owned());
                     }
                 }
@@ -1252,14 +1417,20 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
             }
             let props = aux_props_of(vm, ptr);
             if !props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                let ps = unsafe {
+                    (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+                        .header
+                        .extra
+                };
                 let keys = crate::descriptor::order_own_prop_keys(
                     &vm.roots.atoms,
                     vm.shapes.own_keys_in_order(ps),
                 );
                 for (atom, _) in keys {
                     let name = vm.roots.atoms.get_str(atom);
-                    if !crate::collections::is_hidden_prop_key(name) && !out.iter().any(|k| k == name) {
+                    if !crate::collections::is_hidden_prop_key(name)
+                        && !out.iter().any(|k| k == name)
+                    {
                         out.push(name.to_owned());
                     }
                 }
@@ -1268,7 +1439,11 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
         Some(CellKind::Promise | CellKind::ArrayBuffer) => {
             let props = aux_props_of(vm, ptr);
             if !props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                let ps = unsafe {
+                    (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
+                        .header
+                        .extra
+                };
                 let keys = crate::descriptor::order_own_prop_keys(
                     &vm.roots.atoms,
                     vm.shapes.own_keys_in_order(ps),
@@ -1285,3 +1460,4 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
     }
     out
 }
+

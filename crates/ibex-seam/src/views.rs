@@ -12,9 +12,9 @@ use ibex_heap::{
     ObjectCell, SmallValueArrayCell, TypedArrayCell,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
+use ibex_vm::Vm;
 use ibex_vm::object::read_own_slot;
 use ibex_vm::string::{heap_string_to_rust, is_all_ascii, string_parts};
-use ibex_vm::Vm;
 use std::borrow::Cow;
 use std::iter::FusedIterator;
 
@@ -44,11 +44,7 @@ fn string_cell_parts(vm: &Vm, val: Value) -> Option<(&[u8], bool)> {
 #[inline]
 pub fn as_latin1_bytes(vm: &Vm, val: Value) -> Option<&[u8]> {
     let (bytes, is_two_byte) = string_cell_parts(vm, val)?;
-    if is_two_byte {
-        None
-    } else {
-        Some(bytes)
-    }
+    if is_two_byte { None } else { Some(bytes) }
 }
 
 /// O(1) zero-copy borrow of a 1-byte `StringInlineCell` or `StringExternalCell` as `&'a str`
@@ -70,11 +66,7 @@ pub fn as_ascii_str(vm: &Vm, val: Value) -> Option<&str> {
 #[inline]
 pub fn as_utf16_bytes(vm: &Vm, val: Value) -> Option<&[u8]> {
     let (bytes, is_two_byte) = string_cell_parts(vm, val)?;
-    if is_two_byte {
-        Some(bytes)
-    } else {
-        None
-    }
+    if is_two_byte { Some(bytes) } else { None }
 }
 
 /// Zero-copy `Cow::Borrowed(&'a str)` for ASCII strings, falling back to `Cow::Owned(String)`
@@ -85,7 +77,9 @@ pub fn as_str_cow<'a>(vm: &'a Vm, val: Value) -> Option<Cow<'a, str>> {
     if !is_two_byte {
         if is_all_ascii(bytes) {
             // SAFETY: Every byte is < 0x80, which is strictly valid UTF-8.
-            return Some(Cow::Borrowed(unsafe { core::str::from_utf8_unchecked(bytes) }));
+            return Some(Cow::Borrowed(unsafe {
+                core::str::from_utf8_unchecked(bytes)
+            }));
         }
         return Some(Cow::Owned(bytes.iter().map(|&b| b as char).collect()));
     }
@@ -167,7 +161,15 @@ pub fn as_bytes(vm: &Vm, val: Value) -> Option<&[u8]> {
         }
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(raw as *const TypedArrayCell) };
-            let byte_len = ta.byte_len as usize;
+            let auto_len = (ta.header.flags() & ibex_heap::FLAG_TA_AUTO_LEN) != 0;
+            if auto_len && ibex_vm::typed_array::is_typed_array_detached(vm, ta) {
+                return None;
+            }
+            let byte_len = if auto_len {
+                ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta)
+            } else {
+                ta.byte_len as usize
+            };
             if !ta.buffer.is_null() {
                 let ab_raw = vm.heap.ptr_to_raw(ta.buffer);
                 let ab = unsafe { &*(ab_raw as *const ArrayBufferCell) };
@@ -183,7 +185,9 @@ pub fn as_bytes(vm: &Vm, val: Value) -> Option<&[u8]> {
                 if ab.data_ptr.is_null() {
                     return None;
                 }
-                return Some(unsafe { core::slice::from_raw_parts(ab.data_ptr.add(start), byte_len) });
+                return Some(unsafe {
+                    core::slice::from_raw_parts(ab.data_ptr.add(start), byte_len)
+                });
             }
             if byte_len == 0 {
                 return Some(&[]);

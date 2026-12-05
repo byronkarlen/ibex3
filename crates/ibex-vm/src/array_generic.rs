@@ -19,6 +19,25 @@ use ibex_value::{HeapPtr32, Value};
 
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 
+/// What the joins open on one VM share (`Vm::join`), cleared when its realm is reset.
+#[derive(Default)]
+pub(crate) struct JoinState {
+    receivers: Vec<usize>,
+    calls: usize,
+    live_units: usize,
+}
+
+impl JoinState {
+    pub(crate) fn clear(&mut self) {
+        self.receivers.clear();
+        self.calls = 0;
+        self.live_units = 0;
+    }
+}
+
+const MAX_JOIN_DEPTH: usize = 512;
+const JOIN_BYTES_PER_FUEL: usize = 1024;
+
 #[inline]
 pub fn is_array_cell(vm: &Vm, val: Value) -> Option<HeapPtr32> {
     let ptr = val.as_ptr().filter(|_| val.is_object())?;
@@ -62,8 +81,12 @@ pub fn to_length(vm: &mut Vm, obj: Value) -> Result<u64, Value> {
     }
     if cell_kind(vm, obj) == Some(CellKind::TypedArray) {
         let ptr = obj.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        return Ok(hdr.extra as u64);
+        let props =
+            unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::TypedArrayCell)).props };
+        if props.is_null() && vm.shapes.proto_epoch <= 4 {
+            let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::TypedArrayCell) };
+            return Ok(crate::typed_array::typed_array_effective_len(vm, ta) as u64);
+        }
     }
     let lv = get_prop_result(vm, obj, vm.wk.length, None)?;
     let n = crate::coerce::to_number(vm, lv)?;
@@ -89,14 +112,16 @@ pub fn elem_has(vm: &mut Vm, obj: Value, idx: u64) -> Result<bool, Value> {
     }
     if cell_kind(vm, obj) == Some(CellKind::TypedArray) {
         let ptr = obj.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        return Ok(idx < hdr.extra as u64);
+        return Ok(crate::typed_array_es2024::valid_ta_index(vm, ptr, idx as f64).is_some());
+    }
+    if crate::es2024_ops::boxed_string_index(vm, obj, idx).is_some() {
+        return Ok(true);
     }
     if crate::proxy::is_proxy(vm, obj) {
         let atom = vm.roots.atoms.intern(&idx.to_string());
         return crate::proxy::proxy_has(vm, obj.as_ptr().unwrap(), atom);
     }
-    // Check prototype chain for Array/TypedArray/Proxy before bailing on un-interned atom.
+    // Check prototype chain for Array/TypedArray/Object(boxed string)/Proxy before bailing on un-interned atom.
     if obj.is_object() {
         let mut cur = obj.as_ptr().unwrap();
         while !cur.is_null() {
@@ -108,7 +133,14 @@ pub fn elem_has(vm: &mut Vm, obj: Value, idx: u64) -> Result<bool, Value> {
                     }
                 }
                 Some(CellKind::TypedArray) => {
-                    if idx < hdr.extra as u64 {
+                    return Ok(
+                        crate::typed_array_es2024::valid_ta_index(vm, cur, idx as f64).is_some(),
+                    );
+                }
+                Some(CellKind::Object) => {
+                    if crate::es2024_ops::boxed_string_index(vm, Value::from_object(cur), idx)
+                        .is_some()
+                    {
                         return Ok(true);
                     }
                 }
@@ -138,7 +170,11 @@ pub fn elem_get(vm: &mut Vm, obj: Value, idx: u64) -> Result<Value, Value> {
         }
         if !props.is_null() {
             let atom = vm.roots.atoms.intern(&idx.to_string());
-            let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+            let ps = unsafe {
+                (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
+                    .header
+                    .extra
+            };
             if vm.shapes.lookup(ps, atom).is_some() {
                 return get_prop_result(vm, obj, atom, None);
             }
@@ -152,7 +188,9 @@ pub fn elem_get(vm: &mut Vm, obj: Value, idx: u64) -> Result<Value, Value> {
         let units: Vec<u16> = s.encode_utf16().collect();
         if (idx as usize) < units.len() {
             let ch = String::from_utf16_lossy(&units[idx as usize..idx as usize + 1]);
-            let sp = vm.alloc_str(&ch).map_err(|_| vm.make_range_error("Out of memory"))?;
+            let sp = vm
+                .alloc_str(&ch)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
             return Ok(Value::from_string(sp));
         }
         return Ok(Value::UNDEFINED);
@@ -247,14 +285,13 @@ pub fn builtin_array_push(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     let h_args = scope.root_slice(args);
     let mut len = to_length(scope.vm(), this_val)?;
     if len.saturating_add(args.len() as u64) > MAX_SAFE_INT {
-        return Err(scope
-            .vm()
-            .make_type_error("Array length exceeds 2^53 - 1"));
+        return Err(scope.vm().make_type_error("Array length exceeds 2^53 - 1"));
     }
     if let Some(ptr) = is_array_cell(scope.vm_ref(), scope.get(h_this))
         && len + (args.len() as u64) <= u32::MAX as u64
         && crate::object_es2024::is_array_length_writable(scope.vm_ref(), ptr)
-        && unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props }.is_null()
+        && unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props }
+            .is_null()
         && crate::descriptor::is_object_extensible(scope.vm_ref(), ptr)
     {
         let mut new_len = array_len(scope.vm_ref(), ptr);
@@ -343,11 +380,7 @@ pub fn builtin_array_shift(vm: &mut Vm, this_val: Value) -> Result<Value, Value>
     Ok(scope.get(h_first))
 }
 
-pub fn builtin_array_unshift(
-    vm: &mut Vm,
-    this_val: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
+pub fn builtin_array_unshift(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let this_val = require_coercible(vm, this_val, "unshift")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
@@ -356,9 +389,7 @@ pub fn builtin_array_unshift(
     let arg_count = args.len() as u64;
     if arg_count > 0 {
         if len.saturating_add(arg_count) > MAX_SAFE_INT {
-            return Err(scope
-                .vm()
-                .make_type_error("Array length exceeds 2^53 - 1"));
+            return Err(scope.vm().make_type_error("Array length exceeds 2^53 - 1"));
         }
         let mut k = len;
         let mut step = 0u64;
@@ -430,11 +461,7 @@ pub fn builtin_array_slice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resu
     Ok(scope.get(h_out))
 }
 
-pub fn builtin_array_splice(
-    vm: &mut Vm,
-    this_val: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
+pub fn builtin_array_splice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let this_val = require_coercible(vm, this_val, "splice")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
@@ -463,9 +490,7 @@ pub fn builtin_array_splice(
     };
     let ins_count = args.len().saturating_sub(2) as u64;
     if (len - del_count).saturating_add(ins_count) > MAX_SAFE_INT {
-        return Err(scope
-            .vm()
-            .make_type_error("Array length exceeds 2^53 - 1"));
+        return Err(scope.vm().make_type_error("Array length exceeds 2^53 - 1"));
     }
     let tv = scope.get(h_this);
     let removed = crate::es2024_wave2::array_species_create(scope.vm(), tv, del_count)?;
@@ -537,11 +562,30 @@ pub fn builtin_array_splice(
 }
 
 pub fn builtin_array_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    let this_val = require_coercible(vm, this_val, "join")?;
+    let sep = args.first().copied().unwrap_or(Value::UNDEFINED);
+    join_receiver(vm, this_val, sep, false)
+}
+
+pub fn builtin_array_to_locale_string(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
+    join_receiver(vm, this_val, Value::UNDEFINED, true)
+}
+
+fn join_receiver(vm: &mut Vm, this_val: Value, arg0: Value, locale: bool) -> Result<Value, Value> {
+    if vm.join.calls == MAX_JOIN_DEPTH {
+        return Err(vm.make_range_error("Maximum call stack size exceeded"));
+    }
+    vm.join.calls += 1;
+    let joined = join_counted(vm, this_val, arg0, locale);
+    vm.join.calls -= 1;
+    joined
+}
+
+fn join_counted(vm: &mut Vm, this_val: Value, arg0: Value, locale: bool) -> Result<Value, Value> {
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
-    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
     let h_arg0 = scope.root(arg0);
+    let method = if locale { "toLocaleString" } else { "join" };
+    let this_val = require_coercible(scope.vm(), this_val, method)?;
+    let h_this = scope.root(this_val);
     let len = to_length(scope.vm(), this_val)?;
     let a0 = scope.get(h_arg0);
     let sep = if a0.is_undefined() {
@@ -549,24 +593,98 @@ pub fn builtin_array_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     } else {
         crate::coerce::to_string_val(scope.vm(), a0)?
     };
+    let receiver = scope.get(h_this);
+    let vm = scope.vm();
+    if vm.join.receivers.iter().any(|&r| vm.root_at(r) == receiver) {
+        let empty = vm.get_empty_str().map_err(|_| join_heap_full(vm))?;
+        return Ok(Value::from_string(empty));
+    }
+    let r_this = vm.push_root(receiver);
+    vm.join.receivers.push(r_this);
+    let mut units = 0;
+    let joined = join_elements(vm, r_this, len, &sep, locale, &mut units);
+    vm.join.live_units -= units;
+    vm.join.receivers.pop();
+    joined
+}
+
+fn join_elements(
+    vm: &mut Vm,
+    r_this: usize,
+    len: u64,
+    sep: &str,
+    locale: bool,
+    units: &mut usize,
+) -> Result<Value, Value> {
+    let sep_units = sep.encode_utf16().count();
     let mut out = String::new();
     for i in 0..len {
-        charge_loop_fuel(scope.vm(), i)?;
+        charge_loop_fuel(vm, i)?;
+        let v = elem_get(vm, vm.root_at(r_this), i)?;
+        let (heap, text) = if v.is_undefined() || v.is_null() {
+            (None, String::new())
+        } else {
+            let v = if locale {
+                invoke_to_locale_string(vm, v)?
+            } else {
+                v
+            };
+            let prim = if v.is_object() {
+                crate::coerce::to_primitive(vm, v, crate::coerce::PrimHint::String)?
+            } else {
+                v
+            };
+            match prim.as_ptr().filter(|_| prim.is_string()) {
+                Some(p) => (Some(p), String::new()),
+                None => (None, crate::coerce::to_string_val(vm, prim)?),
+            }
+        };
+        let piece_units = match heap {
+            Some(p) => unsafe { crate::string::string_parts(vm.heap.cage_base(), p).2 as usize },
+            None => text.encode_utf16().count(),
+        };
+        let sep_here = if i > 0 { sep_units } else { 0 };
+        join_reserve(vm, units, sep_here + piece_units)?;
         if i > 0 {
-            out.push_str(&sep);
+            out.push_str(sep);
         }
-        let tv = scope.get(h_this);
-        let v = elem_get(scope.vm(), tv, i)?;
-        if !v.is_undefined() && !v.is_null() {
-            let sv = crate::coerce::to_string_val(scope.vm(), v)?;
-            out.push_str(&sv);
+        match heap {
+            Some(p) => unsafe { crate::string::push_heap_string(&mut out, vm.heap.cage_base(), p) },
+            None => out.push_str(&text),
         }
     }
-    let sp = scope
-        .vm()
-        .alloc_str(&out)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let sp = vm.alloc_str(&out).map_err(|_| join_heap_full(vm))?;
     Ok(Value::from_string(sp))
+}
+
+fn invoke_to_locale_string(vm: &mut Vm, v: Value) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let h_v = scope.root(v);
+    let atom = scope.vm().roots.atoms.intern("toLocaleString");
+    let f = get_prop_result(scope.vm(), v, atom, None)?;
+    if !crate::proxy::is_callable(scope.vm_ref(), f) {
+        return Err(scope
+            .vm()
+            .make_type_error("toLocaleString is not a function"));
+    }
+    let v = scope.get(h_v);
+    scope.vm().call_value(f, v, &[])
+}
+
+fn join_reserve(vm: &mut Vm, units: &mut usize, more: usize) -> Result<(), Value> {
+    if vm.join.live_units.saturating_add(more) > vm.heap.max_heap_bytes {
+        return Err(join_heap_full(vm));
+    }
+    vm.charge_runtime_fuel((more / JOIN_BYTES_PER_FUEL) as u64)
+        .map_err(|_| Value::UNDEFINED)?;
+    vm.join.live_units += more;
+    *units += more;
+    Ok(())
+}
+
+fn join_heap_full(vm: &mut Vm) -> Value {
+    vm.state.status = crate::abi::DISPATCH_OOM;
+    Value::UNDEFINED
 }
 
 pub fn builtin_array_index_of_or_includes(
@@ -575,7 +693,11 @@ pub fn builtin_array_index_of_or_includes(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let this_val = require_coercible(vm, this_val, if is_includes { "includes" } else { "indexOf" })?;
+    let this_val = require_coercible(
+        vm,
+        this_val,
+        if is_includes { "includes" } else { "indexOf" },
+    )?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_needle = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
@@ -746,7 +868,11 @@ pub fn builtin_array_reduce(
     let h_cb = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_init = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
     let has_init = args.len() >= 2;
-    let this_val = require_coercible(scope.vm(), this_val, if right { "reduceRight" } else { "reduce" })?;
+    let this_val = require_coercible(
+        scope.vm(),
+        this_val,
+        if right { "reduceRight" } else { "reduce" },
+    )?;
     let h_arr = scope.root(this_val);
     let arr_v = scope.get(h_arr);
     let len = to_length(scope.vm(), arr_v)?;
@@ -929,9 +1055,9 @@ pub fn builtin_array_to_sorted(
 ) -> Result<Value, Value> {
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !arg0.is_undefined() && !crate::proxy::is_callable(vm, arg0) {
-        return Err(vm.make_type_error(
-            "The comparison function must be either a function or undefined",
-        ));
+        return Err(
+            vm.make_type_error("The comparison function must be either a function or undefined")
+        );
     }
     let this_val = require_coercible(vm, this_val, "toSorted")?;
     let mut scope = vm.root_scope();
@@ -957,15 +1083,70 @@ pub fn builtin_array_to_sorted(
     }
     let cloned = scope.get(h_out);
     let cmp = scope.get(h_cmp);
-    crate::builtins::call_builtin(scope.vm(), crate::builtins::BuiltinId::ArraySort, cloned, &[cmp], 0)
+    crate::builtins::call_builtin(
+        scope.vm(),
+        crate::builtins::BuiltinId::ArraySort,
+        cloned,
+        &[cmp],
+        0,
+    )
+}
+
+enum SortKey<'vm> {
+    Vm(crate::root::Handle<'vm>),
+    Text(Vec<u16>),
+}
+
+fn sort_key_of<'vm>(
+    scope: &mut crate::root::RootScope<'vm>,
+    prim: Value,
+) -> Result<SortKey<'vm>, Value> {
+    if prim.is_string() {
+        return Ok(SortKey::Vm(scope.root(prim)));
+    }
+    if prim.is_symbol() {
+        return Err(scope
+            .vm()
+            .make_type_error("Cannot convert a Symbol value to a string"));
+    }
+    let text = scope.vm().format_primitive(prim);
+    if !prim.is_bigint() {
+        return Ok(SortKey::Text(text.encode_utf16().collect()));
+    }
+    let ptr = scope
+        .vm()
+        .alloc_str(&text)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    Ok(SortKey::Vm(scope.root(Value::from_string(ptr))))
+}
+
+fn sort_key_cmp(
+    scope: &crate::root::RootScope<'_>,
+    a: &SortKey<'_>,
+    b: &SortKey<'_>,
+) -> core::cmp::Ordering {
+    use crate::string::{heap_string_cmp_units, heap_strings_cmp};
+    let cage = scope.vm_ref().heap.cage_base();
+    unsafe {
+        match (a, b) {
+            (SortKey::Vm(x), SortKey::Vm(y)) => {
+                heap_strings_cmp(cage, scope.get_ptr(*x), scope.get_ptr(*y))
+            }
+            (SortKey::Vm(x), SortKey::Text(y)) => heap_string_cmp_units(cage, scope.get_ptr(*x), y),
+            (SortKey::Text(x), SortKey::Vm(y)) => {
+                heap_string_cmp_units(cage, scope.get_ptr(*y), x).reverse()
+            }
+            (SortKey::Text(x), SortKey::Text(y)) => x.cmp(y),
+        }
+    }
 }
 
 pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !arg0.is_undefined() && !crate::proxy::is_callable(vm, arg0) {
-        return Err(vm.make_type_error(
-            "The comparison function must be either a function or undefined",
-        ));
+        return Err(
+            vm.make_type_error("The comparison function must be either a function or undefined")
+        );
     }
     let this_val = require_coercible(vm, this_val, "sort")?;
     let mut scope = vm.root_scope();
@@ -988,7 +1169,8 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
             let dlen = if arr.storage.is_null() {
                 0usize
             } else if arr.header.aux() == (ElementsKind::PackedDouble as u16) {
-                (*(scope.vm_ref().heap.ptr_to_raw(arr.storage) as *const ibex_heap::DoubleArrayCell))
+                (*(scope.vm_ref().heap.ptr_to_raw(arr.storage)
+                    as *const ibex_heap::DoubleArrayCell))
                     .len as usize
             } else {
                 (*(scope.vm_ref().heap.ptr_to_raw(arr.storage)
@@ -1010,9 +1192,9 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
                     .extra
             };
             for (atom, _) in scope.vm_ref().shapes.own_keys_in_order(ps) {
-                if let Some(i) =
-                    crate::descriptor::parse_array_index_str(scope.vm_ref().roots.atoms.get_str(atom))
-                    && (i as u64) < len
+                if let Some(i) = crate::descriptor::parse_array_index_str(
+                    scope.vm_ref().roots.atoms.get_str(atom),
+                ) && (i as u64) < len
                     && (i as usize) >= dense_len
                 {
                     present.push(i as u64);
@@ -1050,14 +1232,24 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     let item_count = elem_handles.len();
     if item_count > 1 {
         if scope.get(h_cmp).is_undefined() {
-            let mut keyed: Vec<(Vec<u16>, usize)> = Vec::with_capacity(item_count);
-            for (idx, &h) in elem_handles.iter().enumerate() {
+            let mut keys = Vec::with_capacity(item_count);
+            for &h in &elem_handles {
                 let v = scope.get(h);
-                let s = crate::coerce::to_string_val(scope.vm(), v)?;
-                keyed.push((s.encode_utf16().collect(), idx));
+                let key = if v.is_string() {
+                    SortKey::Vm(h)
+                } else {
+                    let prim = crate::coerce::to_primitive(
+                        scope.vm(),
+                        v,
+                        crate::coerce::PrimHint::String,
+                    )?;
+                    sort_key_of(&mut scope, prim)?
+                };
+                keys.push(key);
             }
-            keyed.sort_by(|a, b| a.0.cmp(&b.0));
-            let reordered: Vec<_> = keyed.into_iter().map(|(_, idx)| elem_handles[idx]).collect();
+            let mut order: Vec<usize> = (0..item_count).collect();
+            order.sort_by(|&a, &b| sort_key_cmp(&scope, &keys[a], &keys[b]));
+            let reordered: Vec<_> = order.into_iter().map(|idx| elem_handles[idx]).collect();
             elem_handles = reordered;
         } else {
             let mut order: Vec<usize> = (0..item_count).collect();

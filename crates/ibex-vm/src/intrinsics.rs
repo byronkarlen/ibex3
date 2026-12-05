@@ -853,8 +853,34 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_non_enum_val(vm, abp, "constructor", Value::from_object(abc))?;
     let abp = vm.roots.intrinsics.array_buffer_proto;
     def_method(vm, abp, "slice", BuiltinId::ArrayBufferSlice)?;
+    for (n, op) in [
+        ("resize", crate::typed_array::AB_OP_RESIZE),
+        ("transfer", crate::typed_array::AB_OP_TRANSFER),
+        ("transferToFixedLength", crate::typed_array::AB_OP_TRANSFER_FIXED),
+    ] {
+        let f = alloc_native_fn(vm, BuiltinId::ArrayBufferProtoOp as u32, n, op)?;
+        let abp = vm.roots.intrinsics.array_buffer_proto;
+        def_non_enum_val(vm, abp, n, Value::from_object(f))?;
+    }
     let abp = vm.roots.intrinsics.array_buffer_proto;
     define_getter(vm, abp, "byteLength", BuiltinId::ArrayBufferByteLengthGetter)?;
+    for (n, op) in [
+        ("detached", crate::typed_array::AB_OP_DETACHED),
+        ("resizable", crate::typed_array::AB_OP_RESIZABLE),
+        ("maxByteLength", crate::typed_array::AB_OP_MAX_BYTE_LENGTH),
+    ] {
+        let g = alloc_native_fn(vm, BuiltinId::ArrayBufferProtoOp as u32, &format!("get {n}"), op)?;
+        let pair = crate::descriptor::alloc_accessor_pair(vm, Value::from_object(g), Value::UNDEFINED)?;
+        let atom = vm.roots.atoms.intern(n);
+        let abp = vm.roots.intrinsics.array_buffer_proto;
+        crate::object::put_own_prop_with_attrs(
+            vm,
+            abp,
+            atom,
+            pair,
+            crate::shape::PROP_ACCESSOR | crate::shape::PROP_CONFIGURABLE,
+        )?;
+    }
     let abc = vm.roots.intrinsics.array_buffer_ctor;
     define_getter(vm, abc, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
 
@@ -1070,6 +1096,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
 
     #[cfg(feature = "intl")]
     crate::intl_bridge::init_intl_intrinsics(vm)?;
+    #[cfg(feature = "web-apis")]
+    crate::web_apis::init_web_api_intrinsics(vm)?;
 
     // Pre-intern the 8 static `typeof` strings for zero-alloc inline `TypeOf`
     for (i, name) in [

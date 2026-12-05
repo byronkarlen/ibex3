@@ -67,7 +67,9 @@ pub fn is_callable(vm: &Vm, val: Value) -> bool {
 
 pub fn alloc_proxy(vm: &mut Vm, target: Value, handler: Value) -> Result<HeapPtr32, Value> {
     if !target.is_object() || !handler.is_object() {
-        return Err(vm.make_type_error("Cannot create proxy with a non-object as target or handler"));
+        return Err(
+            vm.make_type_error("Cannot create proxy with a non-object as target or handler")
+        );
     }
     let callable_flag = u16::from(is_callable(vm, target));
     let saved = vm.push_root(target);
@@ -116,7 +118,9 @@ fn key_val_from_atom(vm: &mut Vm, atom: u32) -> Result<Value, Value> {
     if let Some(sym) = parse_symbol_prop_key(&name) {
         return Ok(Value::from_symbol(sym));
     }
-    let p = vm.alloc_str(&name).map_err(|_| vm.make_range_error("Out of memory"))?;
+    let p = vm
+        .alloc_str(&name)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::from_string(p))
 }
 
@@ -194,7 +198,8 @@ pub fn proxy_get(
         let configurable = desc_prop_bool(scope.vm(), td, "configurable");
         if !configurable {
             let td = scope.get(h_td);
-            let is_acc = desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
+            let is_acc =
+                desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
             if !is_acc {
                 let writable = desc_prop_bool(scope.vm(), td, "writable");
                 if !writable {
@@ -270,7 +275,8 @@ pub fn proxy_set(
         let configurable = desc_prop_bool(scope.vm(), td, "configurable");
         if !configurable {
             let td = scope.get(h_td);
-            let is_acc = desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
+            let is_acc =
+                desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
             if !is_acc {
                 let writable = desc_prop_bool(scope.vm(), td, "writable");
                 if !writable {
@@ -666,8 +672,8 @@ pub fn proxy_define_property(
     let tv = scope.get(h_t);
     let extensible = target_is_extensible(scope.vm(), tv)?;
     let dv = scope.get(h_desc);
-    let setting_non_config =
-        desc_has_prop(scope.vm(), dv, "configurable") && !desc_prop_bool(scope.vm(), dv, "configurable");
+    let setting_non_config = desc_has_prop(scope.vm(), dv, "configurable")
+        && !desc_prop_bool(scope.vm(), dv, "configurable");
     let td = scope.get(h_td);
     if td.is_undefined() {
         if !extensible {
@@ -688,16 +694,16 @@ pub fn proxy_define_property(
             ));
         }
         if !t_config {
-            let setting_config =
-                desc_has_prop(scope.vm(), dv, "configurable") && desc_prop_bool(scope.vm(), dv, "configurable");
+            let setting_config = desc_has_prop(scope.vm(), dv, "configurable")
+                && desc_prop_bool(scope.vm(), dv, "configurable");
             if setting_config {
                 return Err(scope.vm().make_type_error(
                     "'defineProperty' on proxy: incompatible descriptor for non-configurable property",
                 ));
             }
             let t_writable = desc_prop_bool(scope.vm(), td, "writable");
-            let setting_writable =
-                desc_has_prop(scope.vm(), dv, "writable") && desc_prop_bool(scope.vm(), dv, "writable");
+            let setting_writable = desc_has_prop(scope.vm(), dv, "writable")
+                && desc_prop_bool(scope.vm(), dv, "writable");
             if !t_writable && setting_writable {
                 return Err(scope.vm().make_type_error(
                     "'defineProperty' on proxy: incompatible writable descriptor for non-configurable property",
@@ -710,6 +716,17 @@ pub fn proxy_define_property(
 
 /// ES2024 §10.5.11 `[[OwnPropertyKeys]]()`
 pub fn proxy_own_keys(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<Value, Value> {
+    proxy_own_keys_within(vm, proxy_ptr, None)
+}
+
+/// `Proxy.[[OwnPropertyKeys]]()`, refusing with `RangeError` a trap result whose length passes
+/// `limit`, on this proxy, one it forwards to, or a proxy target whose keys its trap's are
+/// checked against, before any key is read or interned. Each key read charges one fuel unit.
+pub fn proxy_own_keys_within(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    limit: Option<usize>,
+) -> Result<Value, Value> {
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
     let mut scope = vm.root_scope();
     let h_t = scope.root(Value::from_object(target));
@@ -717,6 +734,9 @@ pub fn proxy_own_keys(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<Value, Value>
     let hv = scope.get(h_h);
     let Some(trap) = get_trap(scope.vm(), hv, "ownKeys")? else {
         let tv = scope.get(h_t);
+        if is_proxy(scope.vm_ref(), tv) {
+            return proxy_own_keys_within(scope.vm(), tv.as_ptr().unwrap(), limit);
+        }
         return builtin_reflect(scope.vm(), 6, &[tv]);
     };
     let h_trap = scope.root(trap);
@@ -724,23 +744,38 @@ pub fn proxy_own_keys(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<Value, Value>
     let hv = scope.get(h_h);
     let tv = scope.get(h_t);
     let trap_res = scope.vm().call_value(tr, hv, &[tv])?;
+    if !trap_res.is_object() {
+        return Err(scope
+            .vm()
+            .make_type_error("'ownKeys' on proxy: trap returned non-object"));
+    }
     let h_tr = scope.root(trap_res);
     let tr_v = scope.get(h_tr);
-    let items = crate::builtins::create_list_from_array_like(scope.vm(), tr_v)?;
-    let h_items = scope.root_slice(&items);
-    let count = scope.slice_len(h_items);
-
-    let mut seen_atoms = Vec::with_capacity(count);
-    let arr = alloc_array(scope.vm(), count.max(2), ElementsKind::PackedValues)
+    let len = crate::array_generic::to_length(scope.vm(), tr_v)? as usize;
+    if let Some(max) = limit
+        && len > max
+    {
+        return Err(scope.vm().make_range_error(&format!(
+            "'ownKeys' on proxy: trap returned more than {max} keys"
+        )));
+    }
+    let mut seen_atoms = Vec::with_capacity(len.min(64));
+    let arr = alloc_array(scope.vm(), len.clamp(2, 64), ElementsKind::PackedValues)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_arr = scope.root(Value::from_object(arr));
-    for i in 0..count {
-        let item = scope.slice_get(h_items, i);
+    for i in 0..len {
+        scope
+            .vm()
+            .charge_runtime_fuel(1)
+            .map_err(|_| Value::UNDEFINED)?;
+        let rv = scope.get(h_tr);
+        let item = crate::array_generic::elem_get(scope.vm(), rv, i as u64)?;
         if !item.is_string() && !item.is_symbol() {
             return Err(scope
                 .vm()
                 .make_type_error("Proxy ownKeys trap returned non-string/symbol key"));
         }
+        let h_item = scope.root(item);
         let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), item)?;
         if seen_atoms.contains(&atom) {
             return Err(scope
@@ -749,7 +784,7 @@ pub fn proxy_own_keys(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<Value, Value>
         }
         seen_atoms.push(atom);
         let a = scope.get_ptr(h_arr);
-        let item = scope.slice_get(h_items, i);
+        let item = scope.get(h_item);
         array_push(scope.vm(), a, item)
             .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     }
@@ -758,7 +793,11 @@ pub fn proxy_own_keys(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<Value, Value>
     let tv = scope.get(h_t);
     let extensible = target_is_extensible(scope.vm(), tv)?;
     let tv = scope.get(h_t);
-    let target_keys = builtin_reflect(scope.vm(), 6, &[tv])?;
+    let target_keys = if is_proxy(scope.vm_ref(), tv) {
+        proxy_own_keys_within(scope.vm(), tv.as_ptr().unwrap(), limit)?
+    } else {
+        builtin_reflect(scope.vm(), 6, &[tv])?
+    };
     let h_tk = scope.root(target_keys);
     let tk_len = array_len(scope.vm_ref(), scope.get_ptr(h_tk));
     let mut target_atoms = Vec::with_capacity(tk_len);
@@ -787,6 +826,70 @@ pub fn proxy_own_keys(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<Value, Value>
         }
     }
     Ok(scope.get(h_arr))
+}
+
+/// Enumerable string keys/values/entries of a `Proxy`, refusing trap results past `limit`.
+pub fn proxy_keys_values_entries_within(
+    vm: &mut Vm,
+    proxy_val: Value,
+    mode: u8,
+    limit: Option<usize>,
+) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let h_p = scope.root(proxy_val);
+    let keys = proxy_own_keys_within(scope.vm(), proxy_val.as_ptr().unwrap(), limit)?;
+    let h_keys = scope.root(keys);
+    let klen = array_len(scope.vm_ref(), keys.as_ptr().unwrap());
+    let out = alloc_array(scope.vm(), klen.clamp(4, 64), ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_out = scope.root(Value::from_object(out));
+    let a_enum = scope.vm().roots.atoms.intern("enumerable");
+    for i in 0..klen {
+        let key = array_get(scope.vm_ref(), scope.get_ptr(h_keys), i);
+        if !key.is_string() {
+            continue;
+        }
+        let h_k = scope.root(key);
+        let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+        let pv = scope.get(h_p);
+        let desc = proxy_get_own_prop_desc(scope.vm(), pv.as_ptr().unwrap(), atom)?;
+        if !desc.is_object() {
+            continue;
+        }
+        let is_en = crate::object::get_prop_result(scope.vm(), desc, a_enum, None)?;
+        if !unsafe { crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), is_en) } {
+            continue;
+        }
+        let item = if mode == 0 {
+            scope.get(h_k)
+        } else {
+            let kv = scope.get(h_k);
+            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), kv)?;
+            let pv = scope.get(h_p);
+            let val = crate::object::get_prop_result(scope.vm(), pv, atom, None)?;
+            if mode == 1 {
+                val
+            } else {
+                let h_v = scope.root(val);
+                let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                let h_pair = scope.root(Value::from_object(pair));
+                let kv2 = scope.get(h_k);
+                let vv2 = scope.get(h_v);
+                let pp = scope.get_ptr(h_pair);
+                array_push(scope.vm(), pp, kv2)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                let pp = scope.get_ptr(h_pair);
+                array_push(scope.vm(), pp, vv2)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                scope.get(h_pair)
+            }
+        };
+        let op = scope.get_ptr(h_out);
+        array_push(scope.vm(), op, item)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    }
+    Ok(scope.get(h_out))
 }
 
 /// ES2024 §10.5.5 `[[GetOwnProperty]](P)`
@@ -878,7 +981,8 @@ pub fn builtin_proxy_revocable(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     vm.attach_bound_callback(rev_fn, BoundCallback::ProxyRevoke { proxy: p_live });
     let rr = vm.push_root(Value::from_object(rev_fn));
     let op = vm.roots.intrinsics.object_proto;
-    let obj = alloc_object_with_proto(vm, op, 2).map_err(|_| vm.make_range_error("Out of memory"))?;
+    let obj =
+        alloc_object_with_proto(vm, op, 2).map_err(|_| vm.make_range_error("Out of memory"))?;
     let or = vm.push_root(Value::from_object(obj));
     let a_p = vm.roots.atoms.intern("proxy");
     let a_r = vm.roots.atoms.intern("revoke");
@@ -940,7 +1044,8 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                     return proxy_get(scope.vm(), cur.as_ptr().unwrap(), atom, r_live);
                 }
                 let kv = key_val_from_atom(scope.vm(), atom)?;
-                let desc = crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, kv)?;
+                let desc =
+                    crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, kv)?;
                 if !desc.is_undefined() {
                     let h_d = scope.root(desc);
                     let a_get = scope.vm().roots.atoms.intern("get");
@@ -1005,7 +1110,8 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                     )?));
                 }
                 let k2 = scope.get(h_k);
-                let d = crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, k2)?;
+                let d =
+                    crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, k2)?;
                 if !d.is_undefined() {
                     found_desc = d;
                     break;
@@ -1044,7 +1150,8 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 return Ok(Value::FALSE);
             }
             let kv = scope.get(h_k);
-            let existing = crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), rv, kv)?;
+            let existing =
+                crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), rv, kv)?;
             let op = scope.vm_ref().roots.intrinsics.object_proto;
             let def_d = crate::object::alloc_object_with_proto(scope.vm(), op, 4)
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -1176,7 +1283,11 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             let ptr = vm.root_at(saved).as_ptr().unwrap();
             let props_ptr = crate::object_es2024::aux_props_of(vm, ptr);
             if !props_ptr.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props_ptr) as *const ibex_heap::ObjectCell)).header.extra };
+                let ps = unsafe {
+                    (*(vm.heap.ptr_to_raw(props_ptr) as *const ibex_heap::ObjectCell))
+                        .header
+                        .extra
+                };
                 let props = vm.shapes.own_keys_in_order(ps);
                 for (atom, _) in props {
                     let name = vm.roots.atoms.get_str(atom);

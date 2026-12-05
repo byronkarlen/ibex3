@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ibex_compile::{CompileOptions, ImportKind, compile_source, compile_with_resolver};
@@ -30,11 +30,8 @@ const OP_SET_INTERVAL: u16 = 3;
 const OP_CLEAR_INTERVAL: u16 = 4;
 const OP_QUEUE_MICROTASK: u16 = 5;
 
-static REPL_NATIVE_MOD_ID: OnceLock<u16> = OnceLock::new();
-
-fn repl_native_mod_id() -> u16 {
-    *REPL_NATIVE_MOD_ID
-        .get_or_init(|| register_named_external_native("ibex_repl", repl_native_dispatch))
+fn repl_native_mod_id(vm: &mut Vm) -> u16 {
+    register_named_external_native(vm, "ibex_repl", repl_native_dispatch)
 }
 
 /// Configuration for creating a [`Repl`] session.
@@ -69,7 +66,10 @@ pub enum EvalOutcome {
     /// Empty or comment-only snippet (nothing printed, `_` unchanged).
     Empty,
     /// Completed with a JS value (already stored in `_` and formatted).
-    Value { formatted: String, is_undefined: bool },
+    Value {
+        formatted: String,
+        is_undefined: bool,
+    },
     /// Top-level `await` remained pending with no active timers remaining.
     PendingPromise,
     /// Compile, runtime, rejection, fuel, or interrupt error.
@@ -253,7 +253,7 @@ impl Repl {
     }
 
     fn install_host_bindings(&mut self) -> Result<(), String> {
-        let mod_id = repl_native_mod_id();
+        let mod_id = repl_native_mod_id(&mut self.vm);
 
         let defs: &[(&str, u16, bool)] = &[
             ("__ibex_repl_import", OP_IMPORT, false),
@@ -445,7 +445,8 @@ Object.defineProperty(globalThis, "_error", {
             match settled {
                 AwaitOutcome::Fulfilled(val) => {
                     let _ = self.vm.set_global("_", val);
-                    let formatted = crate::format::format_repl_value(&mut self.vm, val, self.config.color);
+                    let formatted =
+                        crate::format::format_repl_value(&mut self.vm, val, self.config.color);
                     EvalOutcome::Value {
                         formatted,
                         is_undefined: val.is_undefined(),
@@ -453,7 +454,8 @@ Object.defineProperty(globalThis, "_error", {
                 }
                 AwaitOutcome::Rejected(reason) => {
                     let _ = self.vm.set_global("_error", reason);
-                    let formatted = crate::format::format_repl_error(&mut self.vm, reason, self.config.color);
+                    let formatted =
+                        crate::format::format_repl_error(&mut self.vm, reason, self.config.color);
                     EvalOutcome::Error(format!("Uncaught {formatted}"))
                 }
                 AwaitOutcome::Pending => EvalOutcome::PendingPromise,
@@ -481,7 +483,9 @@ Object.defineProperty(globalThis, "_error", {
         };
         let src = match fs::read_to_string(&resolved) {
             Ok(s) => s,
-            Err(e) => return EvalOutcome::Error(format!("failed to read '{}': {e}", resolved.display())),
+            Err(e) => {
+                return EvalOutcome::Error(format!("failed to read '{}': {e}", resolved.display()));
+            }
         };
         let prev_mode = self.config.mode;
         if let Some(ext) = resolved.extension().and_then(|e| e.to_str()) {
@@ -526,7 +530,11 @@ Object.defineProperty(globalThis, "_error", {
             if let Some(meta) = view.function_meta(fid) {
                 let name = view
                     .string_entry(meta.name_str)
-                    .and_then(|e| (!e.is_two_byte).then(|| std::str::from_utf8(e.raw).ok()).flatten())
+                    .and_then(|e| {
+                        (!e.is_two_byte)
+                            .then(|| std::str::from_utf8(e.raw).ok())
+                            .flatten()
+                    })
                     .unwrap_or("<anon>");
                 out.push_str(&format!(
                     "  fn#{fid} {name}: {} bytes, {} regs, {} params, {} ics, {} upvals\n",
@@ -587,13 +595,7 @@ Object.defineProperty(globalThis, "_error", {
             }
 
             // Find next upcoming timer, if any.
-            let next_due = self
-                .host
-                .borrow()
-                .timers
-                .iter()
-                .map(|t| t.due)
-                .min();
+            let next_due = self.host.borrow().timers.iter().map(|t| t.due).min();
             let Some(due) = next_due else {
                 return AwaitOutcome::Pending;
             };
@@ -834,7 +836,13 @@ fn native_repl_import(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
                 match inspect_promise(vm, result_val) {
                     Some(PromiseState::Fulfilled(ns)) => {
                         let root = vm.pin_host_root(ns, 0);
-                        cache_module(canonical, CachedModule { root, is_promise: false });
+                        cache_module(
+                            canonical,
+                            CachedModule {
+                                root,
+                                is_promise: false,
+                            },
+                        );
                         make_resolved_promise(vm, ns)
                     }
                     Some(PromiseState::Rejected(_)) => {
@@ -843,13 +851,25 @@ fn native_repl_import(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
                     }
                     _ => {
                         let root = vm.pin_host_root(result_val, 0);
-                        cache_module(canonical, CachedModule { root, is_promise: true });
+                        cache_module(
+                            canonical,
+                            CachedModule {
+                                root,
+                                is_promise: true,
+                            },
+                        );
                         Ok(result_val)
                     }
                 }
             } else {
                 let root = vm.pin_host_root(result_val, 0);
-                cache_module(canonical, CachedModule { root, is_promise: false });
+                cache_module(
+                    canonical,
+                    CachedModule {
+                        root,
+                        is_promise: false,
+                    },
+                );
                 make_resolved_promise(vm, result_val)
             }
         }

@@ -137,10 +137,8 @@ pub unsafe fn heap_string_index_of(
             while pos < limit {
                 let rel = crate::simd::find_u16_le_bytes_simd(&rh[pos * 2..limit * 2], first)?;
                 pos += rel;
-                if crate::simd::equal_u8_u16_le_simd(
-                    &rn[1..],
-                    &rh[(pos + 1) * 2..(pos + nlen) * 2],
-                ) {
+                if crate::simd::equal_u8_u16_le_simd(&rn[1..], &rh[(pos + 1) * 2..(pos + nlen) * 2])
+                {
                     return Some(pos);
                 }
                 pos += 1;
@@ -157,10 +155,7 @@ pub unsafe fn heap_string_index_of(
             while pos < limit {
                 let rel = crate::simd::find_byte_simd(&rh[pos..limit], first_b)?;
                 pos += rel;
-                if crate::simd::equal_u8_u16_le_simd(
-                    &rh[pos + 1..pos + nlen],
-                    &rn[2..nlen * 2],
-                ) {
+                if crate::simd::equal_u8_u16_le_simd(&rh[pos + 1..pos + nlen], &rn[2..nlen * 2]) {
                     return Some(pos);
                 }
                 pos += 1;
@@ -202,7 +197,10 @@ pub unsafe fn string_parts<'a>(cage_base: *const u8, ptr: HeapPtr32) -> (&'a [u8
                 pe.data_ptr
             };
             let raw = unsafe {
-                core::slice::from_raw_parts(parent_base.add(s.byte_offset as usize), s.byte_len as usize)
+                core::slice::from_raw_parts(
+                    parent_base.add(s.byte_offset as usize),
+                    s.byte_len as usize,
+                )
             };
             (raw, is_two_byte, utf16_len, s.hash)
         }
@@ -212,6 +210,52 @@ pub unsafe fn string_parts<'a>(cage_base: *const u8, ptr: HeapPtr32) -> (&'a [u8
             (raw, is_two_byte, utf16_len, s.hash)
         }
     }
+}
+
+/// Append a heap string cell onto `out` without an intermediate allocation.
+///
+/// # Safety
+/// `ptr` must point to a valid string cell inside `cage_base`.
+pub unsafe fn push_heap_string(out: &mut String, cage_base: *const u8, ptr: HeapPtr32) {
+    let (raw, is_two_byte, _, _) = unsafe { string_parts(cage_base, ptr) };
+    if !is_two_byte {
+        if is_all_ascii(raw) {
+            out.push_str(unsafe { core::str::from_utf8_unchecked(raw) });
+        } else {
+            out.extend(raw.iter().map(|&b| b as char));
+        }
+        return;
+    }
+    let units = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c));
+    out.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+}
+
+/// Compare a heap string against a UTF-16 code-unit slice in JS lexicographical order.
+///
+/// # Safety
+/// `a` must point to a valid string cell inside `cage_base`.
+pub unsafe fn heap_string_cmp_units(
+    cage_base: *const u8,
+    a: HeapPtr32,
+    units: &[u16],
+) -> core::cmp::Ordering {
+    let (raw, two_byte, len, _) = unsafe { string_parts(cage_base, a) };
+    let len = len as usize;
+    for (i, &ub) in units.iter().enumerate().take(len) {
+        let ua = if two_byte {
+            u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]])
+        } else {
+            raw[i] as u16
+        };
+        if ua != ub {
+            return ua.cmp(&ub);
+        }
+    }
+    len.cmp(&units.len())
 }
 
 /// Convert a heap string cell to an owned Rust `String`.
@@ -266,7 +310,11 @@ pub unsafe fn heap_strings_equal(cage_base: *const u8, a: HeapPtr32, b: HeapPtr3
 ///
 /// # Safety
 /// Both `a` and `b` must point to valid string cells inside `cage_base`.
-pub unsafe fn heap_strings_cmp(cage_base: *const u8, a: HeapPtr32, b: HeapPtr32) -> core::cmp::Ordering {
+pub unsafe fn heap_strings_cmp(
+    cage_base: *const u8,
+    a: HeapPtr32,
+    b: HeapPtr32,
+) -> core::cmp::Ordering {
     if a == b {
         return core::cmp::Ordering::Equal;
     }
@@ -343,11 +391,13 @@ pub fn alloc_ascii_string(
         }
         Ok(ptr)
     } else {
-        let (ext_id, data_ptr) = heap.alloc_external_gc(bytes.to_vec().into_boxed_slice(), roots)?;
+        let (ext_id, data_ptr) =
+            heap.alloc_external_gc(bytes.to_vec().into_boxed_slice(), roots)?;
         let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
         unsafe {
             let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
-            (*cell).header = CellHeader::new(CellKind::StringExternal, FLAG_EXTERNAL, 0, len as u32);
+            (*cell).header =
+                CellHeader::new(CellKind::StringExternal, FLAG_EXTERNAL, 0, len as u32);
             (*cell).hash = hash;
             (*cell).ext_id = ext_id;
             (*cell).data_ptr = data_ptr;
@@ -379,19 +429,19 @@ pub fn alloc_utf16_raw_bytes(
 ) -> Result<HeapPtr32, OutOfMemory> {
     let byte_len = raw_bytes.len();
     let unit_len = byte_len / 2;
-    let hash = if byte_len <= 256 { fnv1a_bytes(&raw_bytes) } else { 0 };
+    let hash = if byte_len <= 256 {
+        fnv1a_bytes(&raw_bytes)
+    } else {
+        0
+    };
     if byte_len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
         let sz = string_inline_size(byte_len);
         let ptr = heap.alloc_gc(sz, roots)?;
         unsafe {
             let raw = heap.ptr_to_raw(ptr);
             let cell = raw as *mut StringInlineCell;
-            (*cell).header = CellHeader::new(
-                CellKind::StringInline,
-                FLAG_TWO_BYTE,
-                0,
-                unit_len as u32,
-            );
+            (*cell).header =
+                CellHeader::new(CellKind::StringInline, FLAG_TWO_BYTE, 0, unit_len as u32);
             (*cell).hash = hash;
             (*cell).byte_len = byte_len as u32;
             core::ptr::copy_nonoverlapping(
@@ -539,13 +589,22 @@ pub fn js_str_to_f64(s: &str) -> f64 {
         }
         acc
     };
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         return parse_radix(hex, 16);
     }
-    if let Some(bin) = trimmed.strip_prefix("0b").or_else(|| trimmed.strip_prefix("0B")) {
+    if let Some(bin) = trimmed
+        .strip_prefix("0b")
+        .or_else(|| trimmed.strip_prefix("0B"))
+    {
         return parse_radix(bin, 2);
     }
-    if let Some(oct) = trimmed.strip_prefix("0o").or_else(|| trimmed.strip_prefix("0O")) {
+    if let Some(oct) = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+    {
         return parse_radix(oct, 8);
     }
     // Reject non-ES2024 Rust f64 spellings like "inf", "INFINITY", "NaN".
@@ -643,7 +702,9 @@ impl AtomTable {
     /// string lookups can never forge or resolve them.
     pub(crate) fn push_restored(&mut self, s: String, cell: HeapPtr32) {
         let id = self.names.len() as u32;
-        self.allocated_bytes = self.allocated_bytes.saturating_add(Self::entry_cost(s.len()));
+        self.allocated_bytes = self
+            .allocated_bytes
+            .saturating_add(Self::entry_cost(s.len()));
         if !s.starts_with("\0#priv:") {
             self.by_name.insert(s.clone(), id);
         }
@@ -657,7 +718,9 @@ impl AtomTable {
     pub fn alloc_private_atom(&mut self) -> u32 {
         let id = self.names.len() as u32;
         let s = format!("\0#priv:{id}");
-        self.allocated_bytes = self.allocated_bytes.saturating_add(Self::entry_cost(s.len()));
+        self.allocated_bytes = self
+            .allocated_bytes
+            .saturating_add(Self::entry_cost(s.len()));
         self.names.push(s);
         self.cells.push(HeapPtr32::NULL);
         id
@@ -784,7 +847,12 @@ pub fn js_f64_to_radix_string(n: f64, radix: u32) -> String {
         return "NaN".to_owned();
     }
     if n.is_infinite() {
-        return if n.is_sign_negative() { "-Infinity" } else { "Infinity" }.to_owned();
+        return if n.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        }
+        .to_owned();
     }
     if n == 0.0 {
         return "0".to_owned();
@@ -896,7 +964,10 @@ mod tests {
         assert_eq!(js_f64_to_string(-1e21), "-1e+21");
         assert_eq!(js_f64_to_string(1e20), "100000000000000000000");
         assert_eq!(js_f64_to_string(-1e20), "-100000000000000000000");
-        assert_eq!(js_f64_to_string(9.999_999_999_999_999e20), "999999999999999900000");
+        assert_eq!(
+            js_f64_to_string(9.999_999_999_999_999e20),
+            "999999999999999900000"
+        );
         assert_eq!(js_f64_to_string(1.23e21), "1.23e+21");
         assert_eq!(js_f64_to_string(1e-7), "1e-7");
         assert_eq!(js_f64_to_string(-1e-7), "-1e-7");
@@ -912,7 +983,10 @@ mod tests {
         assert_eq!(js_f64_to_string(f64::MAX), "1.7976931348623157e+308");
         assert_eq!(js_f64_to_string(f64::from_bits(1)), "5e-324");
         assert_eq!(js_f64_to_string(0.1 + 0.2), "0.30000000000000004");
-        assert_eq!(js_f64_to_string(9_007_199_254_740_991.0), "9007199254740991");
+        assert_eq!(
+            js_f64_to_string(9_007_199_254_740_991.0),
+            "9007199254740991"
+        );
 
         // Property keys and JSON serialization both inherit ECMAScript formatting.
         let mut vm = Vm::new(VmConfig::default()).unwrap();

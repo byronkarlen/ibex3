@@ -30,7 +30,11 @@ fn lookup_fn_proto_slot(vm: &Vm, key: &str) -> HeapPtr32 {
     if fp.is_null() {
         return HeapPtr32::NULL;
     }
-    let sh = unsafe { (*(vm.heap.ptr_to_raw(fp) as *const ibex_heap::ObjectCell)).header.extra };
+    let sh = unsafe {
+        (*(vm.heap.ptr_to_raw(fp) as *const ibex_heap::ObjectCell))
+            .header
+            .extra
+    };
     for (atom, desc) in vm.shapes.own_keys_in_order(sh) {
         if vm.roots.atoms.get_str(atom) == key {
             let v = read_own_slot(vm, fp, desc.slot);
@@ -61,7 +65,11 @@ fn proto_prop_of(vm: &Vm, holder: HeapPtr32) -> HeapPtr32 {
     if holder.is_null() {
         return vm.roots.intrinsics.object_proto;
     }
-    let sh = unsafe { (*(vm.heap.ptr_to_raw(holder) as *const ibex_heap::ObjectCell)).header.extra };
+    let sh = unsafe {
+        (*(vm.heap.ptr_to_raw(holder) as *const ibex_heap::ObjectCell))
+            .header
+            .extra
+    };
     if let Some(desc) = vm.shapes.lookup(sh, vm.wk.prototype) {
         let v = read_own_slot(vm, holder, desc.slot);
         if v.is_object() {
@@ -119,7 +127,9 @@ pub fn is_constructor(vm: &Vm, val: Value) -> bool {
             let bid = BuiltinId::from_u32(extra);
             if bid == BuiltinId::BoundCallback {
                 return match vm.roots.bound_callbacks.get(bound_cap as usize) {
-                    Some(crate::vm::BoundCallback::BoundFn { target, .. }) => is_constructor(vm, *target),
+                    Some(crate::vm::BoundCallback::BoundFn { target, .. }) => {
+                        is_constructor(vm, *target)
+                    }
                     _ => false,
                 };
             }
@@ -139,7 +149,9 @@ pub fn is_constructor(vm: &Vm, val: Value) -> bool {
         }
         Some(CellKind::Proxy) => {
             let c = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ProxyCell) };
-            c.header.extra == 0 && !c.target.is_null() && is_constructor(vm, Value::from_object(c.target))
+            c.header.extra == 0
+                && !c.target.is_null()
+                && is_constructor(vm, Value::from_object(c.target))
         }
         _ => false,
     }
@@ -147,7 +159,12 @@ pub fn is_constructor(vm: &Vm, val: Value) -> bool {
 
 /// Walk prototype chain of `receiver` for an inherited accessor/read-only property `atom`.
 /// Returns `Ok(true)` if an inherited setter handled the write, `Err(e)` if setter threw or read-only.
-pub fn check_inherited_put(vm: &mut Vm, receiver: Value, atom: u32, val: Value) -> Result<bool, Value> {
+pub fn check_inherited_put(
+    vm: &mut Vm,
+    receiver: Value,
+    atom: u32,
+    val: Value,
+) -> Result<bool, Value> {
     let mut cur = crate::object::prototype_of(vm, receiver);
     for _ in 0..64 {
         if cur.is_null() {
@@ -206,9 +223,9 @@ pub fn box_primitive(vm: &mut Vm, val: Value) -> Result<Value, Value> {
         return Err(vm.make_range_error("Out of memory"));
     }
     if prim_live.is_string() {
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), prim_live.as_ptr().unwrap()) };
-        let units: Vec<u16> = s.encode_utf16().collect();
-        let len = units.len();
+        let (_, _, len, _) = unsafe {
+            crate::string::string_parts(vm.heap.cage_base(), prim_live.as_ptr().unwrap())
+        };
         let obj_ptr = vm.root_at(r_obj).as_ptr().unwrap();
         let _ = crate::es2024_wave::def_attrs_oom(
             vm,
@@ -219,21 +236,6 @@ pub fn box_primitive(vm: &mut Vm, val: Value) -> Result<Value, Value> {
             false,
             false,
         );
-        for (i, &u) in units.iter().enumerate() {
-            let ch = String::from_utf16_lossy(&[u]);
-            if let Ok(sp) = vm.alloc_str(&ch) {
-                let obj_ptr = vm.root_at(r_obj).as_ptr().unwrap();
-                let _ = crate::es2024_wave::def_attrs_oom(
-                    vm,
-                    obj_ptr,
-                    &i.to_string(),
-                    Value::from_string(sp),
-                    false,
-                    true,
-                    false,
-                );
-            }
-        }
     }
     let out = vm.root_at(r_obj);
     vm.pop_roots(saved);
@@ -241,7 +243,7 @@ pub fn box_primitive(vm: &mut Vm, val: Value) -> Result<Value, Value> {
 }
 
 /// If `val` is a boxed primitive wrapper object, return its internal primitive `Value`.
-pub fn unbox_primitive(vm: &mut Vm, val: Value) -> Option<Value> {
+pub fn unbox_primitive(vm: &Vm, val: Value) -> Option<Value> {
     if !val.is_object() {
         return None;
     }
@@ -250,9 +252,90 @@ pub fn unbox_primitive(vm: &mut Vm, val: Value) -> Option<Value> {
     if hdr.kind() != Some(CellKind::Object) {
         return None;
     }
-    let a_prim = vm.roots.atoms.intern(PRIM_VALUE_KEY);
+    let a_prim = vm.roots.atoms.lookup(PRIM_VALUE_KEY)?;
     let desc = vm.shapes.lookup(hdr.extra, a_prim)?;
     Some(read_own_slot(vm, ptr, desc.slot))
+}
+
+/// The native UTF-16 indices of a boxed string, excluding its ordinary properties.
+pub(crate) fn boxed_string_indices(
+    vm: &Vm,
+    obj: Value,
+) -> Option<(HeapPtr32, std::ops::Range<u64>)> {
+    let prim = unbox_primitive(vm, obj)?;
+    let string = prim.as_ptr().filter(|_| prim.is_string())?;
+    let (_, _, len, _) = unsafe { crate::string::string_parts(vm.heap.cage_base(), string) };
+    Some((string, 0..u64::from(len)))
+}
+
+pub(crate) fn boxed_string_index(vm: &Vm, obj: Value, index: u64) -> Option<HeapPtr32> {
+    let (string, indices) = boxed_string_indices(vm, obj)?;
+    indices.contains(&index).then_some(string)
+}
+
+pub(crate) fn boxed_string_key(
+    vm: &Vm,
+    obj: Value,
+    atom: u32,
+) -> Option<(Option<HeapPtr32>, usize)> {
+    let index = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))?;
+    let (string, indices) = boxed_string_indices(vm, obj)?;
+    Some((
+        indices.contains(&u64::from(index)).then_some(string),
+        index as usize,
+    ))
+}
+
+pub(crate) fn boxed_string_atom(vm: &Vm, obj: Value, atom: u32) -> Option<(HeapPtr32, usize)> {
+    let (string, index) = boxed_string_key(vm, obj, atom)?;
+    Some((string?, index))
+}
+
+/// Read the exotic index `idx` of a boxed string `s` as a single-unit JS string.
+pub(crate) fn boxed_string_get_index(
+    vm: &mut Vm,
+    s: HeapPtr32,
+    idx: usize,
+) -> Result<Value, Value> {
+    crate::string_ops::string_get_index(vm, s, idx)
+        .map(|o| o.unwrap_or(Value::UNDEFINED))
+        .map_err(|_| vm.make_range_error("Out of memory"))
+}
+
+/// Validate `Object.defineProperty` on an existing exotic boxed-string index (`writable: false,
+/// enumerable: true, configurable: false`). Returns `Ok(())` if compatible, `Err(TypeError)` otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn boxed_string_define_check(
+    vm: &mut Vm,
+    s: HeapPtr32,
+    idx: usize,
+    is_accessor: bool,
+    has_writable: bool,
+    writable: bool,
+    has_enumerable: bool,
+    enumerable: bool,
+    has_configurable: bool,
+    configurable: bool,
+    has_value: bool,
+    val: Value,
+) -> Result<(), Value> {
+    if is_accessor
+        || (has_configurable && configurable)
+        || (has_enumerable && !enumerable)
+        || (has_writable && writable)
+    {
+        return Err(vm.make_type_error("Cannot redefine property"));
+    }
+    if has_value {
+        let r_val = vm.push_root(val);
+        let cur = boxed_string_get_index(vm, s, idx).inspect_err(|_| vm.pop_roots(r_val))?;
+        let val_live = vm.root_at(r_val);
+        vm.pop_roots(r_val);
+        if !crate::collections::same_value(vm, val_live, cur) {
+            return Err(vm.make_type_error("Cannot redefine property"));
+        }
+    }
+    Ok(())
 }
 
 /// ES2024 `ToObject(argument)`.
@@ -267,7 +350,11 @@ pub fn to_object(vm: &mut Vm, val: Value) -> Result<Value, Value> {
 }
 
 /// `Object.create(O, Properties?)` per ES2024 20.1.2.2.
-pub fn builtin_object_create(vm: &mut Vm, proto_val: Value, props_val: Value) -> Result<Value, Value> {
+pub fn builtin_object_create(
+    vm: &mut Vm,
+    proto_val: Value,
+    props_val: Value,
+) -> Result<Value, Value> {
     let proto = if proto_val.is_null() {
         HeapPtr32::NULL
     } else if proto_val.is_object() {
@@ -385,7 +472,9 @@ pub fn builtin_object_keys_proxy(vm: &mut Vm, proxy_val: Value, mode: u8) -> Res
         } else {
             if !crate::proxy::is_callable(vm, gopd_trap) {
                 vm.pop_roots(saved);
-                return Err(vm.make_type_error("Proxy getOwnPropertyDescriptor trap is not a function"));
+                return Err(
+                    vm.make_type_error("Proxy getOwnPropertyDescriptor trap is not a function")
+                );
             }
             let r_gt = vm.push_root(gopd_trap);
             let res = vm
@@ -403,7 +492,9 @@ pub fn builtin_object_keys_proxy(vm: &mut Vm, proxy_val: Value, mode: u8) -> Res
         }
         if !desc.is_object() {
             vm.pop_roots(saved);
-            return Err(vm.make_type_error("Proxy getOwnPropertyDescriptor trap must return object or undefined"));
+            return Err(vm.make_type_error(
+                "Proxy getOwnPropertyDescriptor trap must return object or undefined",
+            ));
         }
         let r_desc = vm.push_root(desc);
         let ev = get_prop_result(vm, vm.root_at(r_desc), a_enum, None)
@@ -417,13 +508,15 @@ pub fn builtin_object_keys_proxy(vm: &mut Vm, proxy_val: Value, mode: u8) -> Res
         let item = match mode {
             0 => k_live,
             1 => {
-                let name = unsafe { heap_string_to_rust(vm.heap.cage_base(), k_live.as_ptr().unwrap()) };
+                let name =
+                    unsafe { heap_string_to_rust(vm.heap.cage_base(), k_live.as_ptr().unwrap()) };
                 let atom = vm.roots.atoms.intern(&name);
                 get_prop_result(vm, vm.root_at(saved), atom, None)
                     .inspect_err(|_| vm.pop_roots(saved))?
             }
             _ => {
-                let name = unsafe { heap_string_to_rust(vm.heap.cage_base(), k_live.as_ptr().unwrap()) };
+                let name =
+                    unsafe { heap_string_to_rust(vm.heap.cage_base(), k_live.as_ptr().unwrap()) };
                 let atom = vm.roots.atoms.intern(&name);
                 let v = get_prop_result(vm, vm.root_at(saved), atom, None)
                     .inspect_err(|_| vm.pop_roots(saved))?;
@@ -433,7 +526,11 @@ pub fn builtin_object_keys_proxy(vm: &mut Vm, proxy_val: Value, mode: u8) -> Res
                     vm.make_range_error("Out of memory")
                 })?;
                 let r_pair = vm.push_root(Value::from_object(pair));
-                let _ = array_push(vm, vm.root_at(r_pair).as_ptr().unwrap(), vm.root_at(key_base + i));
+                let _ = array_push(
+                    vm,
+                    vm.root_at(r_pair).as_ptr().unwrap(),
+                    vm.root_at(key_base + i),
+                );
                 let _ = array_push(vm, vm.root_at(r_pair).as_ptr().unwrap(), vm.root_at(r_v));
                 let pv = vm.root_at(r_pair);
                 vm.pop_roots(r_v);
@@ -505,9 +602,14 @@ pub fn object_to_string_special_tag(vm: &mut Vm, val: Value) -> Option<&'static 
                 return Some("[object Function]");
             }
             Some(CellKind::Array) => {
-                let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+                let props =
+                    unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
                 if !props.is_null() {
-                    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+                    let ps = unsafe {
+                        (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
+                            .header
+                            .extra
+                    };
                     let a_args = vm.roots.atoms.intern(ARGUMENTS_TAG_KEY);
                     if vm.shapes.lookup(ps, a_args).is_some() {
                         return Some("[object Arguments]");
@@ -573,11 +675,7 @@ pub fn dispatch_es2024(
                     Ok(Value::from_f64(if eff_len == 0 && crate::typed_array::is_typed_array_detached(vm, ta) { 0.0 } else { ta.byte_offset as f64 }))
                 }
                 BuiltinId::TypedArrayByteLengthGetter => {
-                    let bl = if eff_len == 0 && crate::typed_array::is_typed_array_detached(vm, ta) {
-                        0
-                    } else {
-                        ta.byte_len
-                    };
+                    let bl = crate::typed_array::typed_array_effective_byte_len(vm, ta);
                     Ok(Value::from_f64(bl as f64))
                 }
                 _ => unreachable!(),
@@ -767,11 +865,14 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
     let len_v = get_prop_result(vm, vm.root_at(r_list), vm.wk.length, None)
         .inspect_err(|_| vm.pop_roots(saved))?;
     let len_f = crate::coerce::to_number(vm, len_v).inspect_err(|_| vm.pop_roots(saved))?;
-    let len = if len_f.is_nan() || len_f <= 0.0 {
-        0usize
+    let raw_len = if len_f.is_nan() || len_f <= 0.0 {
+        0u64
+    } else if len_f >= u64::MAX as f64 {
+        u64::MAX
     } else {
-        (len_f.trunc() as usize).min(1_000_000)
+        len_f.trunc() as u64
     };
+    let len = crate::builtins::apply_arg_count(vm, raw_len).inspect_err(|_| vm.pop_roots(saved))?;
     let arg_base = vm.roots.handles.len();
     for i in 0..len {
         let a_i = vm.roots.atoms.intern(&i.to_string());
@@ -808,15 +909,22 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                 let f = call_args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 crate::regexp_es2024::builtin_regexp_ctor_slow(vm, p, f, true)
             } else if bid == BuiltinId::BoundCallback {
-                if let Some(crate::vm::BoundCallback::BoundFn { target, preset_args, .. }) =
-                    vm.roots.bound_callbacks.get(bound_cap as usize).cloned()
+                if let Some(crate::vm::BoundCallback::BoundFn {
+                    target,
+                    preset_args,
+                    ..
+                }) = vm.roots.bound_callbacks.get(bound_cap as usize).cloned()
                 {
                     let mut combined = preset_args;
                     combined.extend_from_slice(&call_args);
                     let nt = vm.root_at(r_nt);
                     let next_nt = if nt == vm.root_at(saved) { target } else { nt };
-                    let arr = crate::array::alloc_array(vm, combined.len().max(2), ibex_heap::ElementsKind::PackedValues)
-                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    let arr = crate::array::alloc_array(
+                        vm,
+                        combined.len().max(2),
+                        ibex_heap::ElementsKind::PackedValues,
+                    )
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
                     let r_a = vm.push_root(Value::from_object(arr));
                     for v in combined {
                         let _ = crate::array::array_push(vm, vm.root_at(r_a).as_ptr().unwrap(), v);
@@ -864,7 +972,8 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
     if let Ok(v) = res {
         let p_val = vm.root_at(r_proto);
         if v.is_object() && p_val.is_object() && vm.root_at(r_nt) != vm.root_at(saved) {
-            let _ = crate::object::set_prototype_of(vm, v.as_ptr().unwrap(), p_val.as_ptr().unwrap());
+            let _ =
+                crate::object::set_prototype_of(vm, v.as_ptr().unwrap(), p_val.as_ptr().unwrap());
         }
     }
     vm.pop_roots(saved);
@@ -913,7 +1022,11 @@ pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
         Some(CellKind::NativeFn) => unsafe { (*(raw as *const ibex_heap::NativeFnCell)).proto },
         Some(CellKind::ArrayBuffer) => {
             let p = unsafe { (*(raw as *const ibex_heap::ArrayBufferCell)).proto };
-            if p.is_null() { vm.roots.intrinsics.array_buffer_proto } else { p }
+            if p.is_null() {
+                vm.roots.intrinsics.array_buffer_proto
+            } else {
+                p
+            }
         }
         Some(CellKind::TypedArray) => unsafe { (*(raw as *const TypedArrayCell)).proto },
         Some(CellKind::RegExp) => unsafe { (*(raw as *const ibex_heap::RegExpCell)).proto },
@@ -970,9 +1083,12 @@ pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, V
             let a_c = vm.roots.atoms.intern("configurable");
             let d_ptr = vm.root_at(r_desc).as_ptr().unwrap();
             let _ = put_own_prop_unchecked(vm, d_ptr, a_v, vm.root_at(saved));
-            let _ = put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_w, Value::TRUE);
-            let _ = put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_e, Value::FALSE);
-            let _ = put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_c, Value::TRUE);
+            let _ =
+                put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_w, Value::TRUE);
+            let _ =
+                put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_e, Value::FALSE);
+            let _ =
+                put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_c, Value::TRUE);
             if let Ok(ck) = vm.alloc_ascii(b"constructor") {
                 let p_val = vm.root_at(r_proto);
                 let d_val = vm.root_at(r_desc);

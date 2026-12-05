@@ -31,6 +31,7 @@ mod resolver_graph;
 mod resumable;
 mod resumable_scope;
 mod scope;
+mod sourcemap;
 mod spill;
 mod spread;
 mod stmt;
@@ -82,6 +83,54 @@ pub struct CompileOptions {
     pub package_policy: Option<PackagePolicy>,
     /// Optional explicit `.ibc` required native runtime profile bitmask (`LLP 0006.004`).
     pub required_profiles: u32,
+    /// Optional ECMA-426 / Source Map v3 JSON string for remapping pre-bundled JS/TS stack traces.
+    pub source_map: Option<String>,
+    /// Optional cooperative cancellation flag polled between compilation stages.
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Called at every poll of `cancel`, before the flag is read, so a test can set the flag
+    /// at a chosen point once compilation is under way.
+    #[cfg(test)]
+    pub(crate) poll_hook: Option<PollHook>,
+}
+
+/// Where compilation polls `CompileOptions::cancel`: on entry, before loading each module,
+/// and before lowering and before verifying each function.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CancelPoint {
+    Entry,
+    Load,
+    Lower,
+    Verify,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct PollHook(pub(crate) std::sync::Arc<dyn Fn(CancelPoint) + Send + Sync>);
+
+#[cfg(test)]
+impl fmt::Debug for PollHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PollHook")
+    }
+}
+
+impl CompileOptions {
+    pub(crate) fn check_cancelled(&self, at: CancelPoint) -> Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.poll_hook {
+            (hook.0)(at);
+        }
+        #[cfg(not(test))]
+        let _ = at;
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(CompileError::new("compilation cancelled"));
+        }
+        Ok(())
+    }
 }
 
 impl Default for CompileOptions {
@@ -95,6 +144,10 @@ impl Default for CompileOptions {
             admit_policy: None,
             package_policy: None,
             required_profiles: 0,
+            source_map: None,
+            cancel: None,
+            #[cfg(test)]
+            poll_hook: None,
         }
     }
 }
@@ -158,6 +211,7 @@ pub fn compile_file_with_exports(
 }
 
 fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
+    opts.check_cancelled(CancelPoint::Entry)?;
     if matches!(opts.jsx_runtime, JsxRuntime::Automatic { .. }) {
         return Err(CompileError::new(
             "automatic JSX runtime requires compile_with_resolver to resolve '<import_source>/jsx-runtime'",
@@ -201,18 +255,30 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
     }
     if let Some(policy) = &opts.admit_policy {
         let line_index = debug_info::LineIndex::new(source);
-        let report = admit::check_program(&program, &semantic.semantic, &line_index, &opts.filename, policy);
+        let report = admit::check_program(
+            &program,
+            &semantic.semantic,
+            &line_index,
+            &opts.filename,
+            policy,
+        );
         if report.is_rejected() {
             return Err(report.into_compile_error());
         }
     }
+    let source_map = opts
+        .source_map
+        .as_deref()
+        .and_then(sourcemap::SourceMapV3::parse)
+        .or_else(|| sourcemap::SourceMapV3::from_source_inline(source));
     compile_parsed_with_options(
         source,
         &program,
         semantic.semantic,
         &opts.filename,
         modules_bundle::filename_to_url(&opts.filename),
-        opts.required_profiles,
+        source_map,
+        opts,
     )
 }
 
@@ -222,8 +288,16 @@ pub(crate) fn compile_parsed_with_url<'a>(
     semantic: Semantic<'a>,
     filename: &str,
     module_url: String,
+    source_map: Option<sourcemap::SourceMapV3>,
+    opts: &CompileOptions,
 ) -> Result<Vec<u8>> {
-    compile_parsed_with_options(source, program, semantic, filename, module_url, 0)
+    let opts = CompileOptions {
+        required_profiles: 0,
+        ..opts.clone()
+    };
+    compile_parsed_with_options(
+        source, program, semantic, filename, module_url, source_map, &opts,
+    )
 }
 
 pub(crate) fn compile_parsed_with_options<'a>(
@@ -232,9 +306,11 @@ pub(crate) fn compile_parsed_with_options<'a>(
     semantic: Semantic<'a>,
     filename: &str,
     module_url: String,
-    required_profiles: u32,
+    source_map: Option<sourcemap::SourceMapV3>,
+    opts: &CompileOptions,
 ) -> Result<Vec<u8>> {
-    let line_index = debug_info::LineIndex::new(source);
+    opts.check_cancelled(CancelPoint::Entry)?;
+    let line_index = debug_info::LineIndex::with_source_map(source, source_map);
     let analysis = scope::Analysis::new_single(program, semantic, module_url)?;
     let mut module = ModuleBuilder::new();
     let mut pools = pool::Pools::default();
@@ -248,22 +324,27 @@ pub(crate) fn compile_parsed_with_options<'a>(
     }
     module.set_source_file(filename);
     for (id, unit) in analysis.functions.iter().enumerate() {
-        let (function, lines) =
-            lower::Lower::new(&mut module, &mut pools, &analysis, id as u16)?
-                .compile(*unit, &line_index)?;
+        opts.check_cancelled(CancelPoint::Lower)?;
+        let (function, lines) = lower::Lower::new(&mut module, &mut pools, &analysis, id as u16)?
+            .compile(*unit, &line_index)?;
         let actual_id = module.add_function(function);
         debug_assert_eq!(actual_id as usize, id);
+        if let Some(orig_file) = line_index.mapped_unit_file(*unit, &analysis) {
+            let sid = module.intern_string(orig_file);
+            module.set_func_source_file_id(actual_id, sid);
+        }
         if !lines.is_empty() {
             module.set_func_line_table(actual_id, lines);
         }
     }
-    if required_profiles != 0 {
-        module.require_profile(required_profiles);
+    if opts.required_profiles != 0 {
+        module.require_profile(opts.required_profiles);
     }
     module.set_entry(0);
     let bytes = module.finish();
     let view = verify_module_header(&bytes).map_err(|e| CompileError::new(e.to_string()))?;
     for id in 0..view.header.num_functions {
+        opts.check_cancelled(CancelPoint::Verify)?;
         verify_function(&view, id).map_err(|e| CompileError::new(e.to_string()))?;
     }
     Ok(bytes)

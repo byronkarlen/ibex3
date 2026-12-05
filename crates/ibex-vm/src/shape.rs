@@ -345,7 +345,8 @@ impl ShapeTable {
                 map.insert(key, PropDesc { slot, attrs });
                 Some(map)
             } else if parent_count >= 8 {
-                let mut map = FxHashMap::with_capacity_and_hasher((parent_count as usize) + 4, FxBuildHasher);
+                let mut map =
+                    FxHashMap::with_capacity_and_hasher((parent_count as usize) + 4, FxBuildHasher);
                 for (k, d) in self.own_keys_in_order(parent_id) {
                     map.insert(k, d);
                 }
@@ -512,7 +513,12 @@ impl ShapeTable {
         cur
     }
 
-    pub fn derive_with_flags(&mut self, base_id: u32, extra_flags: u16, make_readonly: bool) -> u32 {
+    pub fn derive_with_flags(
+        &mut self,
+        base_id: u32,
+        extra_flags: u16,
+        make_readonly: bool,
+    ) -> u32 {
         let clear = if make_readonly {
             PROP_WRITABLE | PROP_CONFIGURABLE
         } else {
@@ -576,7 +582,10 @@ impl ShapeTable {
         }
         let contiguous = (flags & SHAPE_FLAG_DICT) == 0
             && (flags & !(SHAPE_FLAG_HAS_ACCESSOR)) == 0
-            && keys.iter().enumerate().all(|(i, (_, d))| d.slot as usize == i);
+            && keys
+                .iter()
+                .enumerate()
+                .all(|(i, (_, d))| d.slot as usize == i);
         if contiguous {
             let mut cur = new_root;
             for (k, d) in &keys {

@@ -23,13 +23,14 @@ pub fn is_js_ws(c: char) -> bool {
             | '\u{0020}'
             | '\u{00A0}'
             | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
-            | '\u{FEFF}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
     )
 }
 
@@ -65,7 +66,11 @@ pub fn is_regexp_es2024(vm: &mut Vm, val: Value) -> Result<bool, Value> {
     }
     let mut scope = vm.root_scope();
     let h_v = scope.root(val);
-    let a_match = scope.vm().roots.atoms.intern(&symbol_to_prop_key(SYM_MATCH));
+    let a_match = scope
+        .vm()
+        .roots
+        .atoms
+        .intern(&symbol_to_prop_key(SYM_MATCH));
     let matcher = get_prop_result(scope.vm(), val, a_match, None)?;
     if !matcher.is_undefined() {
         return Ok(unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), matcher) });
@@ -88,7 +93,12 @@ pub fn builtin_string_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
         let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
         return Ok(Value::from_string(sp));
     }
-    let s = to_string_val(vm, arg0)?;
+    // A string, given or returned by `ToPrimitive`, is the result itself, not a copy.
+    let prim = crate::coerce::to_primitive(vm, arg0, crate::coerce::PrimHint::String)?;
+    if prim.is_string() {
+        return Ok(prim);
+    }
+    let s = to_string_val(vm, prim)?;
     let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
     Ok(Value::from_string(sp))
 }
@@ -182,10 +192,7 @@ pub fn builtin_string_index_of(
 ) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "indexOf")?;
     // Fast path: both strings and numeric/undefined position
-    if this_val.is_string()
-        && arg0.is_string()
-        && (arg1.is_undefined() || arg1.is_number())
-    {
+    if this_val.is_string() && arg0.is_string() && (arg1.is_undefined() || arg1.is_number()) {
         let from = if arg1.is_undefined() {
             0usize
         } else {
@@ -237,10 +244,7 @@ pub fn builtin_string_includes(
     arg1: Value,
 ) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "includes")?;
-    if this_val.is_string()
-        && arg0.is_string()
-        && (arg1.is_undefined() || arg1.is_number())
-    {
+    if this_val.is_string() && arg0.is_string() && (arg1.is_undefined() || arg1.is_number()) {
         let from = if arg1.is_undefined() {
             0usize
         } else {
@@ -437,7 +441,9 @@ pub fn builtin_string_trim_end_or_start(
     } else {
         s.trim_end_matches(is_js_ws)
     };
-    let p = vm.alloc_str(trimmed).map_err(|_| vm.make_range_error("oom"))?;
+    let p = vm
+        .alloc_str(trimmed)
+        .map_err(|_| vm.make_range_error("oom"))?;
     Ok(Value::from_string(p))
 }
 
@@ -563,7 +569,11 @@ pub fn builtin_string_replace(
 
     // Step 2: If searchValue is an Object, dispatch Symbol.replace.
     if search.is_object() {
-        let a_sym = scope.vm().roots.atoms.intern(&symbol_to_prop_key(SYM_REPLACE));
+        let a_sym = scope
+            .vm()
+            .roots
+            .atoms
+            .intern(&symbol_to_prop_key(SYM_REPLACE));
         let replacer = get_prop_result(scope.vm(), search, a_sym, None)?;
         if !replacer.is_undefined() && !replacer.is_null() {
             if !crate::proxy::is_callable(scope.vm_ref(), replacer) {
@@ -578,7 +588,13 @@ pub fn builtin_string_replace(
         if crate::regexp_js::is_regexp(scope.vm_ref(), s_live) {
             let t_live = scope.get(h_this);
             let r_live = scope.get(h_repl);
-            return crate::regexp_js::string_replace_regexp(scope.vm(), t_live, s_live, r_live, false);
+            return crate::regexp_js::string_replace_regexp(
+                scope.vm(),
+                t_live,
+                s_live,
+                r_live,
+                false,
+            );
         }
     }
 
@@ -606,7 +622,11 @@ pub fn builtin_string_replace(
         let res = scope.vm().call_value(
             r_fn,
             Value::UNDEFINED,
-            &[m_v, Value::from_f64(pos as f64), Value::from_string(full_sp)],
+            &[
+                m_v,
+                Value::from_f64(pos as f64),
+                Value::from_string(full_sp),
+            ],
         )?;
         value_to_utf16_units(scope.vm(), res)?
     } else {
@@ -641,19 +661,23 @@ pub fn builtin_string_replace_all(
             let a_flags = scope.vm().roots.atoms.intern("flags");
             let flags_v = get_prop_result(scope.vm(), s_live, a_flags, None)?;
             if flags_v.is_null() || flags_v.is_undefined() {
-                return Err(scope
-                    .vm()
-                    .make_type_error("String.prototype.replaceAll called with a non-global RegExp"));
+                return Err(scope.vm().make_type_error(
+                    "String.prototype.replaceAll called with a non-global RegExp",
+                ));
             }
             let flags_s = to_string_val(scope.vm(), flags_v)?;
             if !flags_s.contains('g') {
-                return Err(scope
-                    .vm()
-                    .make_type_error("String.prototype.replaceAll called with a non-global RegExp"));
+                return Err(scope.vm().make_type_error(
+                    "String.prototype.replaceAll called with a non-global RegExp",
+                ));
             }
         }
         let s_live = scope.get(h_search);
-        let a_sym = scope.vm().roots.atoms.intern(&symbol_to_prop_key(SYM_REPLACE));
+        let a_sym = scope
+            .vm()
+            .roots
+            .atoms
+            .intern(&symbol_to_prop_key(SYM_REPLACE));
         let replacer = get_prop_result(scope.vm(), s_live, a_sym, None)?;
         if !replacer.is_undefined() && !replacer.is_null() {
             if !crate::proxy::is_callable(scope.vm_ref(), replacer) {
@@ -668,7 +692,13 @@ pub fn builtin_string_replace_all(
         if crate::regexp_js::is_regexp(scope.vm_ref(), s_live) {
             let t_live = scope.get(h_this);
             let r_live = scope.get(h_repl);
-            return crate::regexp_js::string_replace_regexp(scope.vm(), t_live, s_live, r_live, true);
+            return crate::regexp_js::string_replace_regexp(
+                scope.vm(),
+                t_live,
+                s_live,
+                r_live,
+                true,
+            );
         }
     }
 
@@ -720,9 +750,11 @@ pub fn builtin_string_replace_all(
             let r_fn = scope.get(h_repl);
             let mv = scope.get(matched_v.unwrap());
             let fv = scope.get(full_v.unwrap());
-            let res = scope
-                .vm()
-                .call_value(r_fn, Value::UNDEFINED, &[mv, Value::from_f64(pos as f64), fv])?;
+            let res = scope.vm().call_value(
+                r_fn,
+                Value::UNDEFINED,
+                &[mv, Value::from_f64(pos as f64), fv],
+            )?;
             value_to_utf16_units(scope.vm(), res)?
         } else {
             get_string_substitution(&pat_u, &su, pos, &rep_u)

@@ -24,9 +24,38 @@ use ibex_heap::{
 use ibex_value::{HeapPtr32, SmallValue, SymbolId, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static NEXT_TEMPLATE_ID: AtomicU64 = AtomicU64::new(1);
+fn template_content_id(
+    template_bytes: &[u8],
+    old_start: u32,
+    old_bytes: &[u8],
+    modules: &[ModuleTemplate],
+    root_bits: u64,
+    atoms_len: usize,
+    shape_epoch: u64,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&old_start.to_le_bytes());
+    mix(&root_bits.to_le_bytes());
+    mix(&(atoms_len as u64).to_le_bytes());
+    mix(&shape_epoch.to_le_bytes());
+    mix(&(template_bytes.len() as u64).to_le_bytes());
+    mix(template_bytes);
+    mix(&(old_bytes.len() as u64).to_le_bytes());
+    mix(old_bytes);
+    for m in modules {
+        mix(&(m.bytes.len() as u64).to_le_bytes());
+        mix(&m.entry_func.to_le_bytes());
+        mix(&m.bytes);
+    }
+    if h == 0 { 1 } else { h }
+}
 
 #[derive(Clone)]
 struct ModuleTemplate {
@@ -72,9 +101,11 @@ pub struct RealmTemplate {
     iter_result_shape: u32,
     empty_str: HeapPtr32,
     iter_proto: HeapPtr32,
+    host_slots: HeapPtr32,
     ascii_chars: [HeapPtr32; 128],
     web_slots: [Value; 4],
     abort_signal_atom: u32,
+    external_natives: Vec<crate::host::ExternalNativeEntry>,
     regexps: RegExpCache,
     modules: Vec<ModuleTemplate>,
     active_module: u32,
@@ -196,7 +227,8 @@ fn verify_host_caps(
                 let nf = unsafe { &*(p as *const NativeFnCell) };
                 if nf.header.extra == BuiltinId::InvokeHostCap as u32 {
                     let allowed = allowed_prelude_caps.iter().any(|cap| {
-                        nf.bound_cap == cap.slot && nf.header.aux() == CapTable::gen_tag(cap.generation)
+                        nf.bound_cap == cap.slot
+                            && nf.header.aux() == CapTable::gen_tag(cap.generation)
                     });
                     if !allowed {
                         err = Some(VmError::Verify(
@@ -413,7 +445,15 @@ impl Vm {
                 let obj_tmpls_meta = m
                     .obj_tmpls
                     .iter()
-                    .map(|e| (e.shape_id, e.inline_cap, e.slot_count, e.alloc_bytes, e.ready))
+                    .map(|e| {
+                        (
+                            e.shape_id,
+                            e.inline_cap,
+                            e.slot_count,
+                            e.alloc_bytes,
+                            e.ready,
+                        )
+                    })
                     .collect();
                 let arr_tmpls_meta = m
                     .arr_tmpls
@@ -437,8 +477,17 @@ impl Vm {
             })
             .collect();
 
+        let id = template_content_id(
+            &template_bytes,
+            old_start,
+            &old_bytes,
+            &modules,
+            root_value.raw(),
+            self.roots.atoms.names.len(),
+            self.shapes.mutation_epoch,
+        );
         Ok(RealmTemplate {
-            id: NEXT_TEMPLATE_ID.fetch_add(1, Ordering::Relaxed),
+            id,
             template_bytes,
             old_start,
             old_bytes,
@@ -459,9 +508,11 @@ impl Vm {
             iter_result_shape: self.iter_result_shape,
             empty_str: self.roots.empty_str,
             iter_proto: self.roots.iter_proto,
+            host_slots: self.roots.host_slots,
             ascii_chars: *self.roots.ascii_chars,
             web_slots: self.roots.web_slots,
             abort_signal_atom: self.roots.abort_signal_atom,
+            external_natives: self.external_natives.clone(),
             regexps: self.regexps.clone(),
             modules,
             active_module: self.active_module,
@@ -607,6 +658,7 @@ impl Vm {
         self.match_props_shape = 0;
         self.fast_array_iter_epoch = 0;
         self.construct_targets.clear();
+        self.join.clear();
         self.prelude_cap_invoked = false;
         self.fast_array_iter_ok = false;
         self.regexp_test_epoch = 0;
@@ -614,9 +666,11 @@ impl Vm {
         self.regexp_lit_cache_gc = u64::MAX;
         self.roots.empty_str = tmpl.empty_str;
         self.roots.iter_proto = tmpl.iter_proto;
+        self.roots.host_slots = tmpl.host_slots;
         *self.roots.ascii_chars = tmpl.ascii_chars;
         self.roots.web_slots = tmpl.web_slots;
         self.roots.abort_signal_atom = tmpl.abort_signal_atom;
+        self.external_natives.clone_from(&tmpl.external_natives);
 
         if !(same_tmpl && self.regexps.programs.len() == tmpl.regexps.programs.len()) {
             self.regexps = tmpl.regexps.clone();
@@ -704,20 +758,22 @@ impl Vm {
                     .obj_tmpls_meta
                     .iter()
                     .enumerate()
-                    .map(|(oid, &(shape_id, inline_cap, slot_count, alloc_bytes, ready))| {
-                        ObjTmplEntry {
-                            slots: if ready != 0 {
-                                obj_slots[oid].as_ptr()
-                            } else {
-                                core::ptr::null()
-                            },
-                            shape_id,
-                            inline_cap,
-                            slot_count,
-                            alloc_bytes,
-                            ready,
-                        }
-                    })
+                    .map(
+                        |(oid, &(shape_id, inline_cap, slot_count, alloc_bytes, ready))| {
+                            ObjTmplEntry {
+                                slots: if ready != 0 {
+                                    obj_slots[oid].as_ptr()
+                                } else {
+                                    core::ptr::null()
+                                },
+                                shape_id,
+                                inline_cap,
+                                slot_count,
+                                alloc_bytes,
+                                ready,
+                            }
+                        },
+                    )
                     .collect::<Vec<_>>()
                     .into_boxed_slice();
                 let arr_doubles = tm.arr_tmpl_doubles.clone();
@@ -770,6 +826,7 @@ impl Vm {
             }
             reloc.visit_ptr(&mut self.roots.empty_str);
             reloc.visit_ptr(&mut self.roots.iter_proto);
+            reloc.visit_ptr(&mut self.roots.host_slots);
             for cell in self.roots.ascii_chars.iter_mut() {
                 reloc.visit_ptr(cell);
             }
@@ -798,7 +855,8 @@ impl Vm {
         }
 
         // Charge AtomTable footprint to Heap::aux_bytes.
-        self.sync_atom_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
+        self.sync_atom_aux_bytes()
+            .map_err(|_| VmError::OutOfMemory)?;
 
         // Clear all per-call transient state while reusing Cage, reg_stack, and frames in place!
         self.roots.active_frames = 0;

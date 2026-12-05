@@ -20,7 +20,7 @@ use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType};
 
 use crate::{
-    CompileError, CompileOptions, Result,
+    CancelPoint, CompileError, CompileOptions, Result,
     debug_info::LineIndex,
     lower::Lower,
     modules_bundle::{
@@ -36,6 +36,7 @@ use crate::{
 ///
 /// @ref LLP 0005.005#1-static-bundle-lazy-import-acyclic-top-level-await-and-importmeta — static-bundle lazy import & acyclic TLA
 pub fn compile_file(path: &Path, options: &CompileOptions) -> Result<Vec<u8>> {
+    options.check_cancelled(CancelPoint::Entry)?;
     let allocator = Allocator::default();
     let mut graph = Graph::new(&allocator);
     let entry = graph.load_graph(path, options)?;
@@ -53,12 +54,19 @@ pub fn compile_file(path: &Path, options: &CompileOptions) -> Result<Vec<u8>> {
         let file = graph.files.pop().unwrap();
         let entry_name = path.to_string_lossy().into_owned();
         let url = path_to_file_url(&file.path);
+        let source_map = options
+            .source_map
+            .as_deref()
+            .and_then(crate::sourcemap::SourceMapV3::parse)
+            .or_else(|| crate::sourcemap::SourceMapV3::from_source_inline(file.source));
         return crate::compile_parsed_with_url(
             file.source,
             file.program,
             file.semantic,
             &entry_name,
             url,
+            source_map,
+            options,
         )
         .map_err(|e| CompileError::new(format!("{entry_name}: {e}")));
     }
@@ -91,12 +99,10 @@ fn has_top_level_await(semantic: &Semantic<'_>) -> bool {
         if !matches!(n.kind(), AstKind::AwaitExpression(_)) {
             return false;
         }
-        !scoping
-            .scope_ancestors(n.scope_id())
-            .any(|s| {
-                let flags = scoping.scope_flags(s);
-                flags.is_function() || flags.is_class_static_block()
-            })
+        !scoping.scope_ancestors(n.scope_id()).any(|s| {
+            let flags = scoping.scope_flags(s);
+            flags.is_function() || flags.is_class_static_block()
+        })
     })
 }
 
@@ -133,11 +139,13 @@ impl<'a> Graph<'a> {
             entry_path,
             options.is_typescript,
             options.is_script,
-            options.admit_policy.as_ref(),
+            options,
         )?;
         while let Some((from_id, span_start, resolved)) = self.pending_dynamic.pop() {
-            let target_id = self.load(&resolved, false, false, options.admit_policy.as_ref())?;
-            self.files[from_id].dynamic_imports.insert(span_start, target_id);
+            let target_id = self.load(&resolved, false, false, options)?;
+            self.files[from_id]
+                .dynamic_imports
+                .insert(span_start, target_id);
         }
         Ok(entry)
     }
@@ -147,8 +155,10 @@ impl<'a> Graph<'a> {
         path: &Path,
         typescript: bool,
         is_script: bool,
-        admit_policy: Option<&crate::admit::AdmitPolicy>,
+        options: &CompileOptions,
     ) -> Result<usize> {
+        options.check_cancelled(CancelPoint::Load)?;
+        let admit_policy = options.admit_policy.as_ref();
         let path = path.canonicalize().map_err(|e| io_error(path, e))?;
         if self.visiting.contains(&path) {
             let cycle_start = self
@@ -211,7 +221,8 @@ impl<'a> Graph<'a> {
         if let Some(policy) = admit_policy {
             let line_index = LineIndex::new(source);
             let label = path.to_string_lossy();
-            let report = crate::admit::check_program(program, &built.semantic, &line_index, &label, policy);
+            let report =
+                crate::admit::check_program(program, &built.semantic, &line_index, &label, policy);
             if report.is_rejected() {
                 return Err(report.into_compile_error());
             }
@@ -250,7 +261,7 @@ impl<'a> Graph<'a> {
                         return Err(io_error(&path, format!("cannot resolve {specifier:?}")));
                     }
                 };
-                let dep_id = self.load(&resolved, false, false, admit_policy)?;
+                let dep_id = self.load(&resolved, false, false, options)?;
                 dependencies.insert(specifier, dep_id);
                 if !static_dep_order.contains(&dep_id) {
                     static_dep_order.push(dep_id);
@@ -312,9 +323,9 @@ impl<'a> Graph<'a> {
                         .and_then(|r| scoping.get_reference(r).symbol_id())
                         .is_none()
                 {
-                    scoping
-                        .scope_ancestors(n.scope_id())
-                        .any(|s| scoping.scope_flags(s).is_function() && !scoping.scope_flags(s).is_arrow())
+                    scoping.scope_ancestors(n.scope_id()).any(|s| {
+                        scoping.scope_flags(s).is_function() && !scoping.scope_flags(s).is_arrow()
+                    })
                 } else {
                     false
                 }
@@ -363,18 +374,15 @@ impl<'a> Graph<'a> {
         // 4. Analyze each module AST independently, then share bundle-wide `max_ctor_arity`
         //    so implicit derived constructors exported across modules forward all arguments.
         let mut analyses = Vec::with_capacity(num_files);
-        for ((prog, sem), plan) in file_programs
-            .into_iter()
-            .zip(semantics)
-            .zip(plans)
-        {
-            analyses.push(Analysis::new_with_module(prog, sem, Some(plan), String::new())?);
+        for ((prog, sem), plan) in file_programs.into_iter().zip(semantics).zip(plans) {
+            analyses.push(Analysis::new_with_module(
+                prog,
+                sem,
+                Some(plan),
+                String::new(),
+            )?);
         }
-        let bundle_max_ctor_arity = analyses
-            .iter()
-            .map(|a| a.max_ctor_arity)
-            .max()
-            .unwrap_or(0);
+        let bundle_max_ctor_arity = analyses.iter().map(|a| a.max_ctor_arity).max().unwrap_or(0);
         for analysis in &mut analyses {
             analysis.max_ctor_arity = bundle_max_ctor_arity;
         }
@@ -402,9 +410,8 @@ impl<'a> Graph<'a> {
             .map(str::to_string),
         );
         if any_uses_arguments {
-            all_atoms.extend(
-                ["Function", "prototype", "call", "apply", "Reflect"].map(str::to_string),
-            );
+            all_atoms
+                .extend(["Function", "prototype", "call", "apply", "Reflect"].map(str::to_string));
         }
         for analysis in &analyses {
             all_atoms.extend(analysis.atom_names());
@@ -438,7 +445,9 @@ impl<'a> Graph<'a> {
         let mut fn_bases = Vec::with_capacity(num_files);
         for analysis in &analyses {
             if cursor + analysis.functions.len() > u16::MAX as usize + 1 {
-                return Err(CompileError::new("more than 65536 functions across modules"));
+                return Err(CompileError::new(
+                    "more than 65536 functions across modules",
+                ));
             }
             fn_bases.push(cursor as u16);
             cursor += analysis.functions.len();
@@ -498,9 +507,15 @@ impl<'a> Graph<'a> {
             let fn_base = fn_bases[mod_idx];
             let analysis = &analyses[mod_idx];
             for (local_id, unit) in analysis.functions.iter().enumerate() {
-                let (function, lines) =
-                    Lower::new_with_base(&mut module, &mut pools, analysis, local_id as u16, fn_base)?
-                        .compile(*unit, &line_index)?;
+                options.check_cancelled(CancelPoint::Lower)?;
+                let (function, lines) = Lower::new_with_base(
+                    &mut module,
+                    &mut pools,
+                    analysis,
+                    local_id as u16,
+                    fn_base,
+                )?
+                .compile(*unit, &line_index)?;
                 let actual_id = module.add_function(function);
                 debug_assert_eq!(actual_id, fn_base + local_id as u16);
                 module.set_func_source_file_id(actual_id, file_str_id);
@@ -517,6 +532,7 @@ impl<'a> Graph<'a> {
         let bytes = module.finish();
         let view = verify_module_header(&bytes).map_err(|e| CompileError::new(e.to_string()))?;
         for id in 0..view.header.num_functions {
+            options.check_cancelled(CancelPoint::Verify)?;
             verify_function(&view, id).map_err(|e| CompileError::new(e.to_string()))?;
         }
         Ok(bytes)
@@ -582,12 +598,12 @@ fn type_declaration_name(decl: &Declaration<'_>) -> Option<String> {
     match decl {
         Declaration::TSTypeAliasDeclaration(t) => Some(t.id.name.to_string()),
         Declaration::TSInterfaceDeclaration(i) => Some(i.id.name.to_string()),
-        Declaration::VariableDeclaration(d) if d.declare => d.declarations.first().and_then(|v| {
-            match &v.id {
+        Declaration::VariableDeclaration(d) if d.declare => {
+            d.declarations.first().and_then(|v| match &v.id {
                 BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
                 _ => None,
-            }
-        }),
+            })
+        }
         Declaration::ClassDeclaration(c) if c.declare => c.id.as_ref().map(|i| i.name.to_string()),
         Declaration::TSEnumDeclaration(e) if e.declare => Some(e.id.name.to_string()),
         Declaration::TSNamespaceDeclaration(m) if m.declare => Some(m.id.name.to_string()),
@@ -639,10 +655,7 @@ fn analyze_module(file: &File<'_>, id: usize) -> Result<ModuleMeta> {
     let mut root_symbols = HashMap::<String, SymbolId>::new();
     for symbol in semantic.scoping().symbol_ids() {
         if semantic.scoping().symbol_scope_id(symbol) == semantic.scoping().root_scope_id() {
-            root_symbols.insert(
-                semantic.scoping().symbol_name(symbol).to_string(),
-                symbol,
-            );
+            root_symbols.insert(semantic.scoping().symbol_name(symbol).to_string(), symbol);
         }
     }
     let insert_export = |meta: &mut ModuleMeta, name: String, entry: ExportEntry| -> Result<()> {
@@ -811,10 +824,7 @@ fn build_module_plan(
     let mut root_symbols = HashMap::<String, SymbolId>::new();
     for symbol in semantic.scoping().symbol_ids() {
         if semantic.scoping().symbol_scope_id(symbol) == root {
-            root_symbols.insert(
-                semantic.scoping().symbol_name(symbol).to_string(),
-                symbol,
-            );
+            root_symbols.insert(semantic.scoping().symbol_name(symbol).to_string(), symbol);
         }
     }
     let mut imports = HashMap::<SymbolId, ImportTarget>::new();
@@ -837,7 +847,10 @@ fn build_module_plan(
                     }
                     let remote_name = export_name(&s.imported);
                     let local_sym = s.local.symbol_id.get().unwrap();
-                    if !matches!(resolve_export(meta, dep, &remote_name), Resolution::Resolved(_)) {
+                    if !matches!(
+                        resolve_export(meta, dep, &remote_name),
+                        Resolution::Resolved(_)
+                    ) {
                         elided_type_imports.insert(local_sym);
                         continue;
                     }
@@ -851,7 +864,10 @@ fn build_module_plan(
                 }
                 ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
                     let local_sym = s.local.symbol_id.get().unwrap();
-                    if !matches!(resolve_export(meta, dep, "default"), Resolution::Resolved(_)) {
+                    if !matches!(
+                        resolve_export(meta, dep, "default"),
+                        Resolution::Resolved(_)
+                    ) {
                         elided_type_imports.insert(local_sym);
                         continue;
                     }
@@ -1087,10 +1103,9 @@ fn resolved_star_exports(modules: &[ModuleMeta], id: usize) -> Vec<(String, usiz
             continue;
         }
         if let Resolution::Resolved(_) = resolve_export(modules, id, &name)
-            && let Some(&dep) = modules[id]
-                .star_exports
-                .iter()
-                .find(|&&dep| matches!(resolve_export(modules, dep, &name), Resolution::Resolved(_)))
+            && let Some(&dep) = modules[id].star_exports.iter().find(|&&dep| {
+                matches!(resolve_export(modules, dep, &name), Resolution::Resolved(_))
+            })
         {
             out.push((name, dep));
         }
@@ -1103,8 +1118,10 @@ fn resolve_type_export(modules: &[ModuleMeta], id: usize, name: &str) -> bool {
         return match entry {
             ExportEntry::Local(_, _) | ExportEntry::Namespace(_) => true,
             ExportEntry::Indirect(dep, remote) => {
-                matches!(resolve_export(modules, *dep, remote), Resolution::Resolved(_))
-                    || resolve_type_export(modules, *dep, remote)
+                matches!(
+                    resolve_export(modules, *dep, remote),
+                    Resolution::Resolved(_)
+                ) || resolve_type_export(modules, *dep, remote)
             }
         };
     }
@@ -1283,10 +1300,8 @@ mod tests {
 
     #[test]
     fn ts_type_only_imports_elide_and_cross_module_derived_ctor_forwards_args() {
-        let directory = std::env::temp_dir().join(format!(
-            "ibex-modules-ts-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("ibex-modules-ts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir(&directory).unwrap();
         struct Cleanup(PathBuf);

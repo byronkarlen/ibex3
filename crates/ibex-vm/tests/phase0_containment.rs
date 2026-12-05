@@ -57,7 +57,10 @@ fn oom_via_js_objects_uint8array_host_arena_and_json_unique_atoms() {
         })
         .unwrap();
         let res = run_js(&mut vm, "new Uint8Array(8 * 1024 * 1024).length;");
-        assert!(res.is_err(), "expected OOM for 8 MiB Uint8Array on 4 MiB heap");
+        assert!(
+            res.is_err(),
+            "expected OOM for 8 MiB Uint8Array on 4 MiB heap"
+        );
     }
 
     // (c) Cap-checked HostArena refuses growth past max_heap_bytes
@@ -75,7 +78,10 @@ fn oom_via_js_objects_uint8array_host_arena_and_json_unique_atoms() {
                 break;
             }
         }
-        assert!(oom_hit, "HostArena push_slice MUST fail with OutOfMemory before exceeding 4 MiB");
+        assert!(
+            oom_hit,
+            "HostArena push_slice MUST fail with OutOfMemory before exceeding 4 MiB"
+        );
         assert!(
             vm.heap.charged_bytes() <= vm.heap.max_heap_bytes,
             "charged_bytes {} must stay <= max_heap_bytes {}",
@@ -193,7 +199,10 @@ fn call_value_stepped_deterministic_fuel_and_microtask_drain() {
         panic!("expected Completed on unlimited fuel");
     };
     assert_eq!(v_ref.as_f64(), Some(12_497_500.0));
-    assert_eq!(vm_ref.get_global("microtaskVal").as_f64(), Some(12_497_500.0));
+    assert_eq!(
+        vm_ref.get_global("microtaskVal").as_f64(),
+        Some(12_497_500.0)
+    );
     let expected_call_fuel = vm_ref.fuel_spent() - base_spent;
     assert!(expected_call_fuel >= 5_000);
 
@@ -233,7 +242,10 @@ fn wall_clock_deadline_preempts_tight_loop_call_and_regexp() {
         vm.set_deadline(Some(t0 + Duration::from_millis(30)));
         let res = vm.run_module(ibc);
         assert!(matches!(res, Err(VmError::BudgetExceeded)), "got {res:?}");
-        assert!(vm.timed_out(), "vm.timed_out() must be true after deadline expiry");
+        assert!(
+            vm.timed_out(),
+            "vm.timed_out() must be true after deadline expiry"
+        );
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "tight loop preemption took too long: {:?}",
@@ -269,7 +281,10 @@ fn wall_clock_deadline_preempts_tight_loop_call_and_regexp() {
         let t0 = Instant::now();
         vm.set_deadline(Some(t0 + Duration::from_millis(30)));
         let res = vm.run_module(ibc);
-        assert!(matches!(res, Err(VmError::BudgetExceeded)), "expected RegExp timeout, got {res:?}");
+        assert!(
+            matches!(res, Err(VmError::BudgetExceeded)),
+            "expected RegExp timeout, got {res:?}"
+        );
         assert!(vm.timed_out());
         assert!(t0.elapsed() < Duration::from_secs(2));
     }
@@ -300,8 +315,8 @@ fn host_env_rng_entropy_draws_console_and_snapshot_safety() {
 
         let mut b1 = [0u8; 16];
         let mut b2 = [0u8; 16];
-        vm1.host_random_bytes(&mut b1);
-        vm2.host_random_bytes(&mut b2);
+        vm1.host_random_bytes(&mut b1).unwrap();
+        vm2.host_random_bytes(&mut b2).unwrap();
         assert_eq!(b1, b2);
         assert_eq!(vm1.entropy_draws(), 4);
     }
@@ -319,7 +334,10 @@ fn host_env_rng_entropy_draws_console_and_snapshot_safety() {
                 counter_cb.fetch_add(1, Ordering::SeqCst) << 11
             })),
             console: Some(HostConsole::new(move |level, msg| {
-                logs_cb.lock().unwrap().push((level, format!("{} {}", level.prefix(), msg)));
+                logs_cb
+                    .lock()
+                    .unwrap()
+                    .push((level, format!("{} {}", level.prefix(), msg)));
             })),
             ..HostEnv::default()
         },
@@ -347,9 +365,15 @@ fn host_env_rng_entropy_draws_console_and_snapshot_safety() {
 
     // Verify exact deterministic Math.random() values from custom HostRng
     let arr_ptr = res.as_ptr().unwrap();
-    let a = ibex_vm::object::array_get(&vm, arr_ptr, 0).as_f64().unwrap();
-    let b = ibex_vm::object::array_get(&vm, arr_ptr, 1).as_f64().unwrap();
-    let now = ibex_vm::object::array_get(&vm, arr_ptr, 2).as_f64().unwrap();
+    let a = ibex_vm::object::array_get(&vm, arr_ptr, 0)
+        .as_f64()
+        .unwrap();
+    let b = ibex_vm::object::array_get(&vm, arr_ptr, 1)
+        .as_f64()
+        .unwrap();
+    let now = ibex_vm::object::array_get(&vm, arr_ptr, 2)
+        .as_f64()
+        .unwrap();
     let inv = 1.0 / ((1u64 << 53) as f64);
     assert_eq!(a, 100.0 * inv);
     assert_eq!(b, 101.0 * inv);
@@ -357,7 +381,7 @@ fn host_env_rng_entropy_draws_console_and_snapshot_safety() {
 
     // Verify host_random_bytes uses the same HostRng and increments entropy_draws
     let mut buf = [0u8; 8];
-    vm.host_random_bytes(&mut buf);
+    vm.host_random_bytes(&mut buf).unwrap();
     assert_eq!(u64::from_le_bytes(buf), 102u64 << 11);
     assert_eq!(vm.entropy_draws(), 3);
 
@@ -582,7 +606,9 @@ fn realm_template_zero_mmap_100_resets_isolation_and_cross_geometry() {
     mod_tmpl_vm.lockdown_intrinsics_with_options(false);
     let ns_val = mod_tmpl_vm.run_module(mod_ibc).unwrap();
     mod_tmpl_vm.verify_all_modules().unwrap();
-    let mod_tmpl = mod_tmpl_vm.capture_realm_template_with_root(ns_val).unwrap();
+    let mod_tmpl = mod_tmpl_vm
+        .capture_realm_template_with_root(ns_val)
+        .unwrap();
     assert_eq!(mod_tmpl.module_count(), 1);
 
     let bump_atom_name = "bump";
@@ -623,7 +649,10 @@ fn realm_template_zero_mmap_100_resets_isolation_and_cross_geometry() {
     })
     .unwrap();
     let loop_ibc = compile_js("let s = 0; for (let i = 0; i < 1000; i++) s += i; s;");
-    assert!(matches!(paused_vm.run_module_stepped(loop_ibc).unwrap(), RunOutcome::OutOfFuel));
+    assert!(matches!(
+        paused_vm.run_module_stepped(loop_ibc).unwrap(),
+        RunOutcome::OutOfFuel
+    ));
     assert!(paused_vm.capture_realm_template().is_err());
 }
 
@@ -679,7 +708,11 @@ fn cap_table_revocation_frozen_cell_gc_reclamation_and_snapshot_refusal() {
     let call_fn = vm.get_global("callStashed");
     let revoked_res = vm.call_value(call_fn, Value::UNDEFINED, &[Value::from_f64(5.0)]);
     assert!(revoked_res.is_err(), "revoked HostCap MUST throw TypeError");
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "revoked callback must NOT run");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "revoked callback must NOT run"
+    );
 
     // revoke_all_caps advances epoch and blocks all remaining minted caps
     let ep0 = vm.cap_revocation_epoch();
@@ -756,7 +789,10 @@ fn symbol_table_charges_max_heap_bytes_and_keeps_symbol_for_open() {
             }
             "#,
         );
-        assert!(res.is_ok(), "Symbol.for must work under strict lockdown, got {res:?}");
+        assert!(
+            res.is_ok(),
+            "Symbol.for must work under strict lockdown, got {res:?}"
+        );
     }
 
     // (b) Flooding Symbol.for() hits max_heap_bytes cleanly via Heap::charge_aux
@@ -821,7 +857,10 @@ fn cap_table_max_caps_ceiling_and_reclamation() {
     let mut rooted = Vec::new();
     for i in 0..3 {
         let (v, _h) = vm
-            .mint_host_cap("boundedCap", Box::new(move |_, _, _| Ok(Value::from_f64(i as f64))))
+            .mint_host_cap(
+                "boundedCap",
+                Box::new(move |_, _, _| Ok(Value::from_f64(i as f64))),
+            )
             .unwrap();
         rooted.push(vm.push_root(v));
     }
@@ -837,7 +876,11 @@ fn cap_table_max_caps_ceiling_and_reclamation() {
         Err(VmError::OutOfMemory)
     ));
     assert!(matches!(
-        vm.mint_host_ctor_cap("overCtor", Value::NULL, Box::new(|_, _, _| Ok(Value::UNDEFINED))),
+        vm.mint_host_ctor_cap(
+            "overCtor",
+            Value::NULL,
+            Box::new(|_, _, _| Ok(Value::UNDEFINED))
+        ),
         Err(VmError::OutOfMemory)
     ));
     assert_eq!(vm.cap_live_count(), 3);
@@ -848,7 +891,10 @@ fn cap_table_max_caps_ceiling_and_reclamation() {
     vm.heap.collect_major(&mut vm.roots).unwrap();
     vm.sync_state_from_heap();
     assert_eq!(vm.cap_live_count(), 0);
-    assert!(vm.mint_host_cap("afterGc", Box::new(|_, _, _| Ok(Value::TRUE))).is_ok());
+    assert!(
+        vm.mint_host_cap("afterGc", Box::new(|_, _, _| Ok(Value::TRUE)))
+            .is_ok()
+    );
 
     // Resetting from RealmTemplate preserves max_caps ceiling!
     vm.reset_from_template(&tmpl).unwrap();

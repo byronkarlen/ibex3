@@ -3,9 +3,7 @@
 
 use crate::builtin_ids::BuiltinId;
 use crate::callbacks::IterKind;
-use crate::collections::{
-    SYM_ITERATOR, SYM_TO_STRING_TAG, prop_key_to_atom, symbol_to_prop_key,
-};
+use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG, prop_key_to_atom, symbol_to_prop_key};
 use crate::descriptor::{builtin_get_own_property_descriptor, order_own_prop_keys};
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_len, array_push,
@@ -142,16 +140,18 @@ pub fn make_iter_result_obj(vm: &mut Vm, val: Value, done: bool) -> Result<Value
         (*obj).proto = proto;
         let slots = object_inline_slots_mut(vm.heap.cage_base(), ptr);
         slots[0] = SmallValue::EMPTY;
-        slots[1] = if done { SmallValue::TRUE } else { SmallValue::FALSE };
+        slots[1] = if done {
+            SmallValue::TRUE
+        } else {
+            SmallValue::FALSE
+        };
     }
     let obj_root = vm.push_root(Value::from_object(ptr));
     let val_live = vm.root_at(val_root);
-    let val_sv = vm
-        .pack_small_value(val_live)
-        .map_err(|_| {
-            vm.pop_roots(val_root);
-            vm.make_range_error("Out of memory")
-        })?;
+    let val_sv = vm.pack_small_value(val_live).map_err(|_| {
+        vm.pop_roots(val_root);
+        vm.make_range_error("Out of memory")
+    })?;
     let ptr_live = vm.root_at(obj_root).as_ptr().unwrap();
     unsafe {
         let slots = object_inline_slots_mut(vm.heap.cage_base(), ptr_live);
@@ -187,7 +187,15 @@ fn ensure_kind_iter_proto(vm: &mut Vm, kind: IterKind) -> Result<(HeapPtr32, u32
     let tag_s = vm.alloc_ascii(tag)?;
     let tag_k = symbol_to_prop_key(SYM_TO_STRING_TAG);
     let sub_p = vm.root_at(r_sub).as_ptr().unwrap();
-    crate::es2024_wave::def_attrs_oom(vm, sub_p, &tag_k, Value::from_string(tag_s), false, false, true)?;
+    crate::es2024_wave::def_attrs_oom(
+        vm,
+        sub_p,
+        &tag_k,
+        Value::from_string(tag_s),
+        false,
+        false,
+        true,
+    )?;
     let sub_live = vm.root_at(r_sub).as_ptr().unwrap();
     mark_as_prototype_chain(vm, sub_live);
     if vm.locked_down {
@@ -439,14 +447,18 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
                         vm.make_range_error("Out of memory")
                     })?;
                     let pr = vm.push_root(Value::from_object(pair));
-                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), vm.root_at(kr)).map_err(|_| {
-                        vm.pop_roots(kr);
-                        vm.make_range_error("Out of memory")
-                    })?;
-                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), vm.root_at(vr)).map_err(|_| {
-                        vm.pop_roots(kr);
-                        vm.make_range_error("Out of memory")
-                    })?;
+                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), vm.root_at(kr)).map_err(
+                        |_| {
+                            vm.pop_roots(kr);
+                            vm.make_range_error("Out of memory")
+                        },
+                    )?;
+                    array_push(vm, vm.root_at(pr).as_ptr().unwrap(), vm.root_at(vr)).map_err(
+                        |_| {
+                            vm.pop_roots(kr);
+                            vm.make_range_error("Out of memory")
+                        },
+                    )?;
                     let res = vm.root_at(pr);
                     vm.pop_roots(kr);
                     res
@@ -658,10 +670,23 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                     while cur > 1 {
                         let s = vm.shapes.get(cur);
                         if s.key != u32::MAX {
-                            if vm.roots.atoms.get_str(s.key).as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                            if vm
+                                .roots
+                                .atoms
+                                .get_str(s.key)
+                                .as_bytes()
+                                .first()
+                                .is_some_and(|b| b.is_ascii_digit())
+                            {
                                 has_digit_key = true;
                             }
-                            stack_keys[klen] = (s.key, PropDesc { slot: s.slot, attrs: s.attrs });
+                            stack_keys[klen] = (
+                                s.key,
+                                PropDesc {
+                                    slot: s.slot,
+                                    attrs: s.attrs,
+                                },
+                            );
                             klen += 1;
                         }
                         cur = s.parent;
@@ -669,16 +694,21 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                     if !has_digit_key {
                         // Direct raw-SmallValue copy + shape transition (zero unpack/pack/lookup!).
                         let src_inline_cap = unsafe {
-                            (*(vm.heap.ptr_to_raw(vm.root_at(saved).as_ptr().unwrap()) as *const ObjectCell))
+                            (*(vm.heap.ptr_to_raw(vm.root_at(saved).as_ptr().unwrap())
+                                as *const ObjectCell))
                                 .header
                                 .aux()
                         };
                         let dst_ptr = vm.root_at(d_root).as_ptr().unwrap();
                         let dst_inline_cap = unsafe {
-                            (*(vm.heap.ptr_to_raw(dst_ptr) as *const ObjectCell)).header.aux()
+                            (*(vm.heap.ptr_to_raw(dst_ptr) as *const ObjectCell))
+                                .header
+                                .aux()
                         };
                         let mut dst_shape = unsafe {
-                            (*(vm.heap.ptr_to_raw(dst_ptr) as *const ObjectCell)).header.extra
+                            (*(vm.heap.ptr_to_raw(dst_ptr) as *const ObjectCell))
+                                .header
+                                .extra
                         };
                         let mut fast_done = true;
                         for i in (0..klen).rev() {
@@ -757,7 +787,8 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                         continue;
                     }
                     let sv = vm.root_at(saved);
-                    let val = crate::descriptor::read_own_prop_value(vm, sv, sv.as_ptr().unwrap(), desc)?;
+                    let val =
+                        crate::descriptor::read_own_prop_value(vm, sv, sv.as_ptr().unwrap(), desc)?;
                     let dst_ptr = vm.root_at(d_root).as_ptr().unwrap();
                     if put_own_prop_unchecked(vm, dst_ptr, atom, val).is_err() {
                         vm.pop_roots(saved);
@@ -1008,7 +1039,11 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     }
 
     let p_ptr = pat.as_ptr().unwrap();
-    let f_ptr = if flg.is_string() { flg.as_ptr().unwrap() } else { HeapPtr32::NULL };
+    let f_ptr = if flg.is_string() {
+        flg.as_ptr().unwrap()
+    } else {
+        HeapPtr32::NULL
+    };
     let Some((compiled_id, _)) = resolve_regexp_lit_cached(vm, p_ptr, f_ptr)? else {
         let saved = vm.push_root(inp);
         let re = crate::regexp_js::builtin_regexp_ctor(vm, &[pat, flg])?;
@@ -1021,7 +1056,8 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
         inp.as_ptr().unwrap()
     } else {
         let rs = vm.format_value(inp);
-        vm.alloc_str(&rs).map_err(|_| vm.make_range_error("Out of memory"))?
+        vm.alloc_str(&rs)
+            .map_err(|_| vm.make_range_error("Out of memory"))?
     };
     let avail = vm.available_fuel();
     let host_bounded = avail != u64::MAX && avail <= MAX_BACKTRACK_STEPS as u64;
@@ -1034,7 +1070,11 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
     let (res, steps_used) = unsafe {
         let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_ptr);
-        let input = if tb { RegExpInput::Utf16(r) } else { RegExpInput::Latin1(r) };
+        let input = if tb {
+            RegExpInput::Utf16(r)
+        } else {
+            RegExpInput::Latin1(r)
+        };
         (*compiled_ptr).test_at_budgeted_with_scratch(input, 0, step_budget, &mut scratch)
     };
     vm.regexp_scratch = Some(scratch);
@@ -1137,8 +1177,8 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
                             }
                             if !entries.is_null() {
                                 let elen = unsafe {
-                                    (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len
-                                        as usize
+                                    (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell))
+                                        .len as usize
                                 };
                                 let mut i = (idx as usize) * 2;
                                 while i + 2 <= elen {
@@ -1149,7 +1189,9 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
                                     };
                                     let raw = vm.heap.ptr_to_raw(ent_live);
                                     let k_sv = unsafe {
-                                        *(raw.add(core::mem::size_of::<SmallValueArrayCell>() + i * 4)
+                                        *(raw.add(
+                                            core::mem::size_of::<SmallValueArrayCell>() + i * 4,
+                                        )
                                             as *const SmallValue)
                                     };
                                     if k_sv != SmallValue::EMPTY {
@@ -1190,8 +1232,8 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
                             }
                             if !entries.is_null() {
                                 let elen = unsafe {
-                                    (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len
-                                        as usize
+                                    (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell))
+                                        .len as usize
                                 };
                                 let mut i = idx as usize;
                                 while i < elen {
@@ -1202,7 +1244,9 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
                                     };
                                     let raw = vm.heap.ptr_to_raw(ent_live);
                                     let v_sv = unsafe {
-                                        *(raw.add(core::mem::size_of::<SmallValueArrayCell>() + i * 4)
+                                        *(raw.add(
+                                            core::mem::size_of::<SmallValueArrayCell>() + i * 4,
+                                        )
                                             as *const SmallValue)
                                     };
                                     if v_sv != SmallValue::EMPTY {

@@ -4,7 +4,9 @@
 //! @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core — Tier 2 web-fetch Rust bridge
 
 use crate::{WEB_SLOT_CORE, WEB_SLOT_FETCH, def_method, web_fetch_mod_id};
-use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, ElementsKind, TypedArrayCell, TypedArrayKind};
+use ibex_heap::{
+    ArrayBufferCell, CellHeader, CellKind, ElementsKind, TypedArrayCell, TypedArrayKind,
+};
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::array::{alloc_array, array_get, array_len, array_push};
 use ibex_vm::coerce::to_string_val;
@@ -15,9 +17,9 @@ use ibex_vm::typed_array::{
 use ibex_vm::{Vm, VmError};
 use ibex_web_data::{
     Blob, File, FormData, FormValue, HttpMethod, HttpRequest, HttpResponse, RedirectMode,
-    SharedBytes, WebDataError, WebErrorKind, decode_multipart, decode_urlencoded, is_null_body_status,
-    normalize_header_value, normalize_line_endings, normalize_mime_type, validate_header_name,
-    validate_status_text,
+    SharedBytes, WebDataError, WebErrorKind, decode_multipart, decode_urlencoded,
+    is_null_body_status, normalize_header_value, normalize_line_endings, normalize_mime_type,
+    validate_header_name, validate_status_text,
 };
 
 use std::collections::HashSet;
@@ -75,11 +77,9 @@ pub fn set_http_stream_host(vm: &Vm, actions: Option<Box<dyn HttpStreamHostActio
         .set_host_ext_slot(HTTP_STREAM_EXT_SLOT, Some(state));
 }
 
-static WEB_FETCH_DATA_IBC: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/web_fetch_data.ibc"));
+static WEB_FETCH_DATA_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_fetch_data.ibc"));
 static WEB_STREAMS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_streams.ibc"));
-static WEB_FETCH_HTTP_IBC: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/web_fetch_http.ibc"));
+static WEB_FETCH_HTTP_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_fetch_http.ibc"));
 
 fn web_data_err_to_js(vm: &mut Vm, err: WebDataError) -> Value {
     let msg = err.to_string();
@@ -197,8 +197,7 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         }
         OP_NORMALIZE_HEADER_VALUE => {
             let s = to_string_val(vm, arg(0))?;
-            let normalized =
-                normalize_header_value(&s).map_err(|e| web_data_err_to_js(vm, e))?;
+            let normalized = normalize_header_value(&s).map_err(|e| web_data_err_to_js(vm, e))?;
             let p = vm
                 .alloc_str(&normalized)
                 .map_err(|_| vm.make_range_error("out of memory"))?;
@@ -258,7 +257,7 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 }
             }
             let mut rnd = [0u8; 16];
-            scope.vm().host_random_bytes(&mut rnd);
+            let _ = scope.vm().host_random_bytes(&mut rnd);
             let mut boundary = String::with_capacity(48);
             boundary.push_str("----IbexFormBoundary");
             for b in rnd {
@@ -286,8 +285,8 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let ct = to_string_val(vm, arg(0))?;
             let bytes = read_u8_bytes(vm, arg(1)).unwrap_or_default();
             let now_ms = vm.now_ms();
-            let fd = decode_multipart(&ct, &bytes, now_ms)
-                .map_err(|e| web_data_err_to_js(vm, e))?;
+            let fd =
+                decode_multipart(&ct, &bytes, now_ms).map_err(|e| web_data_err_to_js(vm, e))?;
             form_data_to_js_entries(vm, &fd)
         }
         OP_DECODE_URLENCODED => {
@@ -345,8 +344,9 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
     if vm.web_slot(WEB_SLOT_CORE).is_undefined() {
         crate::install(vm)?;
     }
-    let mod_id = web_fetch_mod_id();
-    let bridge = alloc_object_with_proto(vm, HeapPtr32::NULL, 14).map_err(|_| VmError::OutOfMemory)?;
+    let mod_id = web_fetch_mod_id(vm);
+    let bridge =
+        alloc_object_with_proto(vm, HeapPtr32::NULL, 14).map_err(|_| VmError::OutOfMemory)?;
     let r_b = vm.push_root(Value::from_object(bridge));
     for (name, op) in [
         ("validateHeaderName", OP_VALIDATE_HEADER_NAME),
@@ -365,7 +365,9 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
         def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), name, mod_id, op)?;
     }
     // 1. Streams tier (provides ReadableStream / WritableStream / TransformStream + byte stream helper)
-    let ns_st = vm.run_module(WEB_STREAMS_IBC.to_vec()).inspect_err(|_| vm.pop_roots(r_b))?;
+    let ns_st = vm
+        .run_module(WEB_STREAMS_IBC.to_vec())
+        .inspect_err(|_| vm.pop_roots(r_b))?;
     let r_ns_st = vm.push_root(ns_st);
     let a_init = vm.roots.atoms.intern("init");
     let init_st = get_prop_by_atom(vm, vm.root_at(r_ns_st), a_init);
@@ -380,7 +382,9 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
     let r_st = vm.push_root(streams_internal);
 
     // 2. Data tier (Headers, Blob, File, FormData)
-    let ns_data = vm.run_module(WEB_FETCH_DATA_IBC.to_vec()).inspect_err(|_| vm.pop_roots(r_b))?;
+    let ns_data = vm
+        .run_module(WEB_FETCH_DATA_IBC.to_vec())
+        .inspect_err(|_| vm.pop_roots(r_b))?;
     let r_nd = vm.push_root(ns_data);
     let init_data = get_prop_by_atom(vm, vm.root_at(r_nd), a_init);
     let b_live = vm.root_at(r_b);
@@ -395,7 +399,9 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
     let r_di = vm.push_root(data_internal);
 
     // 3. HTTP tier (Request, Response)
-    let ns_http = vm.run_module(WEB_FETCH_HTTP_IBC.to_vec()).inspect_err(|_| vm.pop_roots(r_b))?;
+    let ns_http = vm
+        .run_module(WEB_FETCH_HTTP_IBC.to_vec())
+        .inspect_err(|_| vm.pop_roots(r_b))?;
     let r_nh = vm.push_root(ns_http);
     let init_http = get_prop_by_atom(vm, vm.root_at(r_nh), a_init);
     let b_live = vm.root_at(r_b);
@@ -403,7 +409,11 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
     let di_live = vm.root_at(r_di);
     let st_live = vm.root_at(r_st);
     let fetch_internal = vm
-        .call_value(init_http, Value::UNDEFINED, &[b_live, core_live, di_live, st_live])
+        .call_value(
+            init_http,
+            Value::UNDEFINED,
+            &[b_live, core_live, di_live, st_live],
+        )
         .map_err(|e| {
             let msg = vm.format_value(e);
             vm.pop_roots(r_b);
@@ -420,7 +430,9 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
 pub fn make_immutable_headers(vm: &mut Vm, pairs: &[(String, String)]) -> Result<Value, VmError> {
     let slot = vm.web_slot(WEB_SLOT_FETCH);
     if slot.is_undefined() {
-        return Err(VmError::Internal("install_web_fetch must be called before make_immutable_headers".into()));
+        return Err(VmError::Internal(
+            "install_web_fetch must be called before make_immutable_headers".into(),
+        ));
     }
     let mut scope = vm.root_scope();
     let arr = alloc_array(scope.vm(), pairs.len(), ElementsKind::PackedValues)
@@ -455,7 +467,9 @@ pub fn make_immutable_headers(vm: &mut Vm, pairs: &[(String, String)]) -> Result
 pub fn make_fetch_response(vm: &mut Vm, resp: &HttpResponse) -> Result<Value, VmError> {
     let slot = vm.web_slot(WEB_SLOT_FETCH);
     if slot.is_undefined() {
-        return Err(VmError::Internal("install_web_fetch must be called before make_fetch_response".into()));
+        return Err(VmError::Internal(
+            "install_web_fetch must be called before make_fetch_response".into(),
+        ));
     }
     let mut scope = vm.root_scope();
     let st_s = scope
@@ -491,7 +505,10 @@ pub fn make_fetch_response(vm: &mut Vm, resp: &HttpResponse) -> Result<Value, Vm
         None => Value::NULL,
     };
     let h_body = scope.root(body_v);
-    let type_s = scope.vm().alloc_ascii(b"basic").map_err(|_| VmError::OutOfMemory)?;
+    let type_s = scope
+        .vm()
+        .alloc_ascii(b"basic")
+        .map_err(|_| VmError::OutOfMemory)?;
     let h_type = scope.root(Value::from_string(type_s));
 
     let a_fn = scope.vm().roots.atoms.intern("responseMakeInternal");
@@ -565,7 +582,10 @@ pub fn make_streaming_fetch_response(
         let hp = scope.get_ptr(h_hdrs);
         let _ = array_push(scope.vm(), hp, pv);
     }
-    let type_s = scope.vm().alloc_ascii(b"basic").map_err(|_| VmError::OutOfMemory)?;
+    let type_s = scope
+        .vm()
+        .alloc_ascii(b"basic")
+        .map_err(|_| VmError::OutOfMemory)?;
     let h_type = scope.root(Value::from_string(type_s));
 
     let a_fn = scope.vm().roots.atoms.intern("responseMakeStreaming");
@@ -589,11 +609,7 @@ pub fn make_streaming_fetch_response(
 }
 
 /// Deliver an inbound body chunk to an open streaming `Response.body`.
-pub fn http_stream_deliver_chunk(
-    vm: &mut Vm,
-    stream_id: u64,
-    bytes: &[u8],
-) -> Result<(), VmError> {
+pub fn http_stream_deliver_chunk(vm: &mut Vm, stream_id: u64, bytes: &[u8]) -> Result<(), VmError> {
     let slot = vm.web_slot(WEB_SLOT_FETCH);
     if slot.is_undefined() {
         return Err(VmError::Internal("web-fetch tier not installed".into()));

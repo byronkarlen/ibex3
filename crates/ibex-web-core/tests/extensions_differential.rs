@@ -125,7 +125,10 @@ function runTests() {
 
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     ibex_web_core::install(&mut vm).unwrap();
-    let ibex_out = run_js(&mut vm, &format!("{shared_body}\nglobalThis.__out = runTests();"));
+    let ibex_out = run_js(
+        &mut vm,
+        &format!("{shared_body}\nglobalThis.__out = runTests();"),
+    );
     let node_out = run_node_v24(&format!("{shared_body}\nconsole.log(runTests());"));
     assert_eq!(ibex_out, node_out);
 
@@ -244,9 +247,13 @@ async function runCompression() {
     ibex_web_core::install_compression(&mut vm).unwrap();
     let ibex_out = run_js(
         &mut vm,
-        &format!("{shared_async}\nrunCompression().then(r => {{ globalThis.__out = r; }}, e => {{ globalThis.__err = String(e && e.stack ? e.stack : e); }});"),
+        &format!(
+            "{shared_async}\nrunCompression().then(r => {{ globalThis.__out = r; }}, e => {{ globalThis.__err = String(e && e.stack ? e.stack : e); }});"
+        ),
     );
-    let node_out = run_node_v24(&format!("{shared_async}\nconsole.log(await runCompression());"));
+    let node_out = run_node_v24(&format!(
+        "{shared_async}\nconsole.log(await runCompression());"
+    ));
     assert_eq!(ibex_out, node_out);
 
     // Cross-implementation wire test: compress in Node.js v24 -> decompress in ibex3!
@@ -304,7 +311,10 @@ async function runCompression() {
     assert_eq!(ibex_decomp, "Cross-engine gzip payload 🚀");
 
     // Snapshot gate while a CompressionStream is open
-    run_js(&mut vm, "globalThis.__openCs = new CompressionStream('gzip');");
+    run_js(
+        &mut vm,
+        "globalThis.__openCs = new CompressionStream('gzip');",
+    );
     assert!(
         ibex_vm::save_snapshot(&mut vm).is_err(),
         "snapshot must fail closed while a compression stream is open"
@@ -487,7 +497,9 @@ async function runCrypto() {
     ibex_web_core::install_subtle_crypto(&mut vm).unwrap();
     let ibex_out = run_js(
         &mut vm,
-        &format!("{shared_async}\nrunCrypto().then(r => {{ globalThis.__out = r; }}, e => {{ globalThis.__err = String(e && e.stack ? e.stack : e); }});"),
+        &format!(
+            "{shared_async}\nrunCrypto().then(r => {{ globalThis.__out = r; }}, e => {{ globalThis.__err = String(e && e.stack ? e.stack : e); }});"
+        ),
     );
     let node_out = run_node_v24(&format!("{shared_async}\nconsole.log(await runCrypto());"));
     assert_eq!(ibex_out, node_out);
@@ -513,7 +525,10 @@ async function runCrypto() {
         })();
         "#,
     );
-    assert_eq!(gen_out, r#"{"u1Ok":true,"u2Ok":true,"diff":true,"pt":"hi"}"#);
+    assert_eq!(
+        gen_out,
+        r#"{"u1Ok":true,"u2Ok":true,"diff":true,"pt":"hi"}"#
+    );
 
     // Verify ibex3 throws exact W3C WebCrypto "InvalidAccessError" on non-extractable exportKey
     let w3c_err = run_js(
@@ -538,28 +553,70 @@ async function runCrypto() {
         ) -> Result<Vec<u8>, ibex_web_core::CryptoError> {
             Ok(vec![0xDE, 0xAD, 0xBE, 0xEF])
         }
-        fn hmac_sign(&self, h: ibex_web_core::HashAlg, k: &[u8], d: &[u8]) -> Result<Vec<u8>, ibex_web_core::CryptoError> {
+        fn hmac_sign(
+            &self,
+            h: ibex_web_core::HashAlg,
+            k: &[u8],
+            d: &[u8],
+        ) -> Result<Vec<u8>, ibex_web_core::CryptoError> {
             ibex_web_core::PureRustCryptoBackend.hmac_sign(h, k, d)
         }
-        fn hmac_verify(&self, h: ibex_web_core::HashAlg, k: &[u8], d: &[u8], s: &[u8]) -> Result<bool, ibex_web_core::CryptoError> {
+        fn hmac_verify(
+            &self,
+            h: ibex_web_core::HashAlg,
+            k: &[u8],
+            d: &[u8],
+            s: &[u8],
+        ) -> Result<bool, ibex_web_core::CryptoError> {
             ibex_web_core::PureRustCryptoBackend.hmac_verify(h, k, d, s)
         }
-        fn aes_gcm_encrypt(&self, k: &[u8], iv: &[u8], a: &[u8], p: &[u8], t: u32) -> Result<Vec<u8>, ibex_web_core::CryptoError> {
+        fn aes_gcm_encrypt(
+            &self,
+            k: &[u8],
+            iv: &[u8],
+            a: &[u8],
+            p: &[u8],
+            t: u32,
+        ) -> Result<Vec<u8>, ibex_web_core::CryptoError> {
             ibex_web_core::PureRustCryptoBackend.aes_gcm_encrypt(k, iv, a, p, t)
         }
-        fn aes_gcm_decrypt(&self, k: &[u8], iv: &[u8], a: &[u8], c: &[u8], t: u32) -> Result<Vec<u8>, ibex_web_core::CryptoError> {
+        fn aes_gcm_decrypt(
+            &self,
+            k: &[u8],
+            iv: &[u8],
+            a: &[u8],
+            c: &[u8],
+            t: u32,
+        ) -> Result<Vec<u8>, ibex_web_core::CryptoError> {
             ibex_web_core::PureRustCryptoBackend.aes_gcm_decrypt(k, iv, a, c, t)
         }
-        fn pbkdf2_derive_bits(&self, h: ibex_web_core::HashAlg, p: &[u8], s: &[u8], i: u32, b: usize) -> Result<Vec<u8>, ibex_web_core::CryptoError> {
+        fn pbkdf2_derive_bits(
+            &self,
+            h: ibex_web_core::HashAlg,
+            p: &[u8],
+            s: &[u8],
+            i: u32,
+            b: usize,
+        ) -> Result<Vec<u8>, ibex_web_core::CryptoError> {
             ibex_web_core::PureRustCryptoBackend.pbkdf2_derive_bits(h, p, s, i, b)
         }
-        fn hkdf_derive_bits(&self, h: ibex_web_core::HashAlg, ikm: &[u8], s: &[u8], info: &[u8], b: usize) -> Result<Vec<u8>, ibex_web_core::CryptoError> {
+        fn hkdf_derive_bits(
+            &self,
+            h: ibex_web_core::HashAlg,
+            ikm: &[u8],
+            s: &[u8],
+            info: &[u8],
+            b: usize,
+        ) -> Result<Vec<u8>, ibex_web_core::CryptoError> {
             ibex_web_core::PureRustCryptoBackend.hkdf_derive_bits(h, ikm, s, info, b)
         }
     }
     let mut vm_custom = Vm::new(VmConfig::default()).unwrap();
     ibex_web_core::install_subtle_crypto(&mut vm_custom).unwrap();
-    ibex_web_core::set_subtle_crypto_backend(&vm_custom, Some(std::sync::Arc::new(CustomDigestBackend)));
+    ibex_web_core::set_subtle_crypto_backend(
+        &vm_custom,
+        Some(std::sync::Arc::new(CustomDigestBackend)),
+    );
     let custom_hex = run_js(
         &mut vm_custom,
         r#"
@@ -702,7 +759,11 @@ fn tier1_only_leaves_compression_and_crypto_undefined() {
     );
 }
 
-#[cfg(all(feature = "compression", feature = "subtle-crypto", feature = "websocket"))]
+#[cfg(all(
+    feature = "compression",
+    feature = "subtle-crypto",
+    feature = "websocket"
+))]
 #[test]
 fn ibs0_snapshot_roundtrip_with_all_five_tiers() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
@@ -713,7 +774,9 @@ fn ibs0_snapshot_roundtrip_with_all_five_tiers() {
     ibex_web_core::install_subtle_crypto(&mut vm).unwrap();
 
     let snap = ibex_vm::save_snapshot(&mut vm).expect("snapshot all 5 tiers");
-    let mut vm2 = Vm::from_snapshot(&snap, 64 * 1024 * 1024).expect("restore all 5 tiers");
+    let mut vm2 =
+        Vm::from_snapshot_with_natives(&snap, 64 * 1024 * 1024, ibex_web_core::snapshot_natives())
+            .expect("restore all 5 tiers");
 
     let out = run_js(
         &mut vm2,

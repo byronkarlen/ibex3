@@ -4,16 +4,18 @@
 //!
 //! @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — Exact3 host execution contract
 
-use crate::fuel::{TURN_IDLE, TURN_PAUSED_DRAIN_FRAME, TURN_PAUSED_DRAIN_QUEUE, TURN_PAUSED_MODULE};
+use crate::builtins::ExternalNativeFn;
+use crate::fuel::{
+    TURN_IDLE, TURN_PAUSED_DRAIN_FRAME, TURN_PAUSED_DRAIN_QUEUE, TURN_PAUSED_MODULE,
+};
+use crate::object::alloc_native_fn;
 use crate::promise::{PROMISE_REJECTED, alloc_promise, resolve_promise, settle_promise};
 use crate::vm::{RunOutcome, Vm, VmError};
-use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL};
-use ibex_value::Value;
-use crate::builtins::ExternalNativeFn;
-use crate::object::alloc_native_fn;
 use ibex_heap::OutOfMemory;
+use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL};
 use ibex_value::HeapPtr32;
-use std::sync::{Arc, OnceLock, RwLock};
+use ibex_value::Value;
+use std::sync::Arc;
 
 /// Deterministic or wall-clock time source for `Date.now()`, `new Date()`, and `Intl`.
 ///
@@ -96,15 +98,16 @@ impl ConsoleLevel {
 ///
 /// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — unified HostEnv RNG
 pub trait HostRngSource: Send + Sync {
-    fn next_u64(&self) -> u64;
-    fn fill_bytes(&self, dest: &mut [u8]) {
+    fn next_u64(&self) -> Result<u64, String>;
+    fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), String> {
         let mut i = 0;
         while i < dest.len() {
-            let word = self.next_u64().to_le_bytes();
+            let word = self.next_u64()?.to_le_bytes();
             let take = (dest.len() - i).min(8);
             dest[i..i + take].copy_from_slice(&word[..take]);
             i += take;
         }
+        Ok(())
     }
 }
 
@@ -115,23 +118,24 @@ struct FnRngSource<F, G> {
 
 impl<F, G> HostRngSource for FnRngSource<F, G>
 where
-    F: Fn() -> u64 + Send + Sync,
-    G: Fn(&mut [u8]) + Send + Sync,
+    F: Fn() -> Result<u64, String> + Send + Sync,
+    G: Fn(&mut [u8]) -> Result<(), String> + Send + Sync,
 {
-    fn next_u64(&self) -> u64 {
+    fn next_u64(&self) -> Result<u64, String> {
         (self.next_u64_fn)()
     }
-    fn fill_bytes(&self, dest: &mut [u8]) {
+    fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), String> {
         if let Some(ref f) = self.fill_bytes_fn {
-            f(dest);
+            f(dest)
         } else {
             let mut i = 0;
             while i < dest.len() {
-                let word = (self.next_u64_fn)().to_le_bytes();
+                let word = (self.next_u64_fn)()?.to_le_bytes();
                 let take = (dest.len() - i).min(8);
                 dest[i..i + take].copy_from_slice(&word[..take]);
                 i += take;
             }
+            Ok(())
         }
     }
 }
@@ -148,16 +152,19 @@ impl core::fmt::Debug for HostRng {
 
 impl HostRng {
     pub fn from_next_u64<F: Fn() -> u64 + Send + Sync + 'static>(f: F) -> Self {
-        Self(Arc::new(FnRngSource::<F, fn(&mut [u8])> {
-            next_u64_fn: f,
+        Self(Arc::new(FnRngSource::<
+            _,
+            fn(&mut [u8]) -> Result<(), String>,
+        > {
+            next_u64_fn: move || Ok(f()),
             fill_bytes_fn: None,
         }))
     }
 
     pub fn from_callbacks<F, G>(next_u64_fn: F, fill_bytes_fn: G) -> Self
     where
-        F: Fn() -> u64 + Send + Sync + 'static,
-        G: Fn(&mut [u8]) + Send + Sync + 'static,
+        F: Fn() -> Result<u64, String> + Send + Sync + 'static,
+        G: Fn(&mut [u8]) -> Result<(), String> + Send + Sync + 'static,
     {
         Self(Arc::new(FnRngSource {
             next_u64_fn,
@@ -166,13 +173,13 @@ impl HostRng {
     }
 
     #[inline]
-    pub fn rng_next_u64(&self) -> u64 {
+    pub fn rng_next_u64(&self) -> Result<u64, String> {
         self.0.next_u64()
     }
 
     #[inline]
-    pub fn rng_fill_bytes(&self, dest: &mut [u8]) {
-        self.0.fill_bytes(dest);
+    pub fn rng_fill_bytes(&self, dest: &mut [u8]) -> Result<(), String> {
+        self.0.fill_bytes(dest)
     }
 }
 
@@ -306,7 +313,11 @@ impl AbortHookTable {
         self.host_ext_slot(0)
     }
 
-    pub fn set_host_ext_slot(&self, slot: usize, ext: Option<Arc<dyn std::any::Any + Send + Sync>>) {
+    pub fn set_host_ext_slot(
+        &self,
+        slot: usize,
+        ext: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) {
         self.host_ext.lock().unwrap()[slot] = ext;
     }
 
@@ -344,67 +355,70 @@ impl AbortHookTable {
     }
 }
 
-struct ExternalNativeEntry {
-    name: Option<&'static str>,
-    func: ExternalNativeFn,
+#[derive(Copy, Clone)]
+pub(crate) struct ExternalNativeEntry {
+    pub(crate) name: Option<&'static str>,
+    pub(crate) func: ExternalNativeFn,
 }
 
-fn external_native_registry() -> &'static RwLock<Vec<ExternalNativeEntry>> {
-    static REG: OnceLock<RwLock<Vec<ExternalNativeEntry>>> = OnceLock::new();
-    REG.get_or_init(|| RwLock::new(Vec::new()))
-}
-
-/// Register a stateless external native dispatcher function and return its `u16` module ID.
+/// Register a stateless external native dispatcher function on `vm` and return its `u16` module ID.
 /// Idempotent: registering the same function pointer again returns its existing ID.
-pub fn register_external_native(f: ExternalNativeFn) -> u16 {
-    let mut reg = external_native_registry().write().unwrap();
-    if let Some(pos) = reg.iter().position(|e| e.func as usize == f as usize) {
+pub fn register_external_native(vm: &mut Vm, f: ExternalNativeFn) -> u16 {
+    if let Some(pos) = vm
+        .external_natives
+        .iter()
+        .position(|e| e.func as usize == f as usize)
+    {
         return pos as u16;
     }
-    let id = reg.len();
-    assert!(id < u16::MAX as usize, "too many external native dispatchers registered");
-    reg.push(ExternalNativeEntry { name: None, func: f });
+    let id = vm.external_natives.len();
+    assert!(
+        id < u16::MAX as usize,
+        "too many external native dispatchers registered"
+    );
+    vm.external_natives.push(ExternalNativeEntry {
+        name: None,
+        func: f,
+    });
     id as u16
 }
 
-/// Register a named external native dispatcher for portable `IBS0` snapshot rebinding.
+/// Register a named external native dispatcher on `vm` for portable `IBS0` snapshot rebinding.
 ///
 /// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — stable named ExternalNative in IBS0
-pub fn register_named_external_native(name: &'static str, f: ExternalNativeFn) -> u16 {
-    let mut reg = external_native_registry().write().unwrap();
-    if let Some(pos) = reg
+pub fn register_named_external_native(vm: &mut Vm, name: &'static str, f: ExternalNativeFn) -> u16 {
+    if let Some(pos) = vm
+        .external_natives
         .iter()
         .position(|e| e.name == Some(name) || e.func as usize == f as usize)
     {
-        reg[pos].name = Some(name);
+        vm.external_natives[pos].name = Some(name);
         return pos as u16;
     }
-    let id = reg.len();
-    assert!(id < u16::MAX as usize, "too many external native dispatchers registered");
-    reg.push(ExternalNativeEntry { name: Some(name), func: f });
+    let id = vm.external_natives.len();
+    assert!(
+        id < u16::MAX as usize,
+        "too many external native dispatchers registered"
+    );
+    vm.external_natives.push(ExternalNativeEntry {
+        name: Some(name),
+        func: f,
+    });
     id as u16
 }
 
-pub(crate) fn lookup_external_native(mod_id: usize) -> Option<ExternalNativeFn> {
-    external_native_registry()
-        .read()
-        .unwrap()
-        .get(mod_id)
-        .map(|e| e.func)
+pub(crate) fn lookup_external_native(vm: &Vm, mod_id: usize) -> Option<ExternalNativeFn> {
+    vm.external_natives.get(mod_id).map(|e| e.func)
 }
 
-pub(crate) fn external_native_name(mod_id: u16) -> Option<&'static str> {
-    external_native_registry()
-        .read()
-        .unwrap()
+pub(crate) fn external_native_name(vm: &Vm, mod_id: u16) -> Option<&'static str> {
+    vm.external_natives
         .get(mod_id as usize)
         .and_then(|e| e.name)
 }
 
-pub(crate) fn lookup_external_native_by_name(name: &str) -> Option<u16> {
-    external_native_registry()
-        .read()
-        .unwrap()
+pub(crate) fn lookup_external_native_by_name(vm: &Vm, name: &str) -> Option<u16> {
+    vm.external_natives
         .iter()
         .position(|e| e.name == Some(name))
         .map(|i| i as u16)
@@ -423,7 +437,7 @@ pub(crate) fn collect_snapshot_ext_natives(vm: &Vm) -> Result<Vec<(u16, &'static
         if nf.header.extra == crate::builtin_ids::BuiltinId::InvokeExternalNative as u32 {
             let mod_id = (nf.bound_cap >> 16) as u16;
             if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(mod_id) {
-                match external_native_name(mod_id) {
+                match external_native_name(vm, mod_id) {
                     Some(name) => {
                         e.insert(name);
                     }
@@ -450,7 +464,7 @@ pub(crate) fn rebind_snapshot_ext_natives(
 ) -> Result<(), VmError> {
     let mut remap = std::collections::HashMap::<u16, u16>::with_capacity(table.len());
     for (old_id, name) in table {
-        let new_id = lookup_external_native_by_name(name).ok_or_else(|| {
+        let new_id = lookup_external_native_by_name(vm, name).ok_or_else(|| {
             VmError::Verify(format!(
                 "IBS0 snapshot requires unregistered ExternalNative dispatcher '{name}'"
             ))
@@ -927,7 +941,9 @@ impl Vm {
             self.heap.detach_typed_arrays_for_buffer(ptr);
         }
         let taken = if is_ext {
-            self.heap.take_external(ext_id).unwrap_or_else(|| Box::new([]))
+            self.heap
+                .take_external(ext_id)
+                .unwrap_or_else(|| Box::new([]))
         } else {
             Box::new([])
         };
@@ -964,28 +980,27 @@ impl Vm {
     }
 
     /// Draw one `u64` from `HostEnv::rng` (or default deterministic xorshift64) and increment `entropy_draws`.
-    pub fn host_random_u64(&mut self) -> u64 {
+    pub fn host_random_u64(&mut self) -> Result<u64, String> {
         self.entropy_draws = self.entropy_draws.saturating_add(1);
         if let Some(ref rng) = self.host_env.rng {
             rng.rng_next_u64()
         } else {
-            self.xorshift_next_u64()
+            Ok(self.xorshift_next_u64())
         }
     }
 
     /// Draw one uniform `[0, 1)` `f64` for `Math.random()`, incrementing `entropy_draws`.
-    pub fn host_random_f64(&mut self) -> f64 {
-        let x = self.host_random_u64();
-        ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    pub fn host_random_f64(&mut self) -> Result<f64, String> {
+        let x = self.host_random_u64()?;
+        Ok(((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)))
     }
 
     /// Fill `dest` with random bytes from `HostEnv::rng` (or default deterministic xorshift64),
     /// incrementing `entropy_draws` by 1.
-    pub fn host_random_bytes(&mut self, dest: &mut [u8]) {
+    pub fn host_random_bytes(&mut self, dest: &mut [u8]) -> Result<(), String> {
         self.entropy_draws = self.entropy_draws.saturating_add(1);
         if let Some(ref rng) = self.host_env.rng {
-            rng.rng_fill_bytes(dest);
-            return;
+            return rng.rng_fill_bytes(dest);
         }
         let mut i = 0;
         while i < dest.len() {
@@ -994,6 +1009,7 @@ impl Vm {
             dest[i..i + take].copy_from_slice(&word[..take]);
             i += take;
         }
+        Ok(())
     }
 
     /// Unified native builtin dispatch routing `Math.random`, `console.*` / `print`, and
@@ -1012,13 +1028,17 @@ impl Vm {
             return Err(Value::UNDEFINED);
         }
         let res = match bid {
-            crate::builtins::BuiltinId::MathRandom => Ok(Value::from_f64(self.host_random_f64())),
+            crate::builtins::BuiltinId::MathRandom => {
+                self.host_random_f64().map(Value::from_f64).map_err(|e| {
+                    self.make_error_with_proto(
+                        self.roots.intrinsics.error_proto,
+                        "Error",
+                        &format!("session entropy unavailable: {e}"),
+                    )
+                })
+            }
             crate::builtins::BuiltinId::Print => {
-                let mut parts = Vec::with_capacity(args.len());
-                for &a in args {
-                    parts.push(self.format_value(a));
-                }
-                let line = parts.join(" ");
+                let line = self.format_diagnostic_line(args);
                 let level = ConsoleLevel::from_bound_cap(bound_cap);
                 if let Some(console) = self.host_env.console.clone() {
                     console.emit(level, &line);
@@ -1059,7 +1079,10 @@ impl Vm {
                 self, bid, name_str, this_val, args, bound_cap,
             ),
         };
-        if self.heap.is_poisoned() || self.roots.atoms.is_oom() || self.sync_atom_aux_bytes().is_err() {
+        if self.heap.is_poisoned()
+            || self.roots.atoms.is_oom()
+            || self.sync_atom_aux_bytes().is_err()
+        {
             self.state.status = crate::abi::DISPATCH_OOM;
             return Err(Value::UNDEFINED);
         }
@@ -1068,5 +1091,12 @@ impl Vm {
             return Err(Value::UNDEFINED);
         }
         res
+    }
+
+    /// Delete an own property from `globalThis` (returns `true` if deleted or absent).
+    pub fn delete_global(&mut self, name: &str) -> bool {
+        let atom = self.roots.atoms.intern(name);
+        let g = Value::from_object(self.roots.intrinsics.global_obj);
+        crate::object::delete_prop_by_atom(self, g, atom)
     }
 }

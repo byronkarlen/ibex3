@@ -223,9 +223,15 @@
                             NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                         }
                     }
-                } else if (kind == CELL_TYPED_ARRAY) {
-                    uint16_t tk = (uint16_t)(meta >> 16);
+                } else if (kind == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {
+                    uint32_t ab_off; memcpy(&ab_off, obj + 8, 4);
                     uint8_t *dp; memcpy(&dp, obj + 24, sizeof(dp));
+                    if (dp == NULL || ab_off == 0u) goto L_get_by_val_slow;
+                    uint8_t *ab = cage + ab_off;
+                    uint32_t ab_meta; memcpy(&ab_meta, ab, 4);
+                    uint8_t *ab_dp; memcpy(&ab_dp, ab + 16, sizeof(ab_dp));
+                    if (ab_dp == NULL || (ab_meta & FLAG_AB_RESIZABLE) != 0u) goto L_get_by_val_slow;
+                    uint16_t tk = (uint16_t)(meta >> 16);
                     if (__builtin_expect(tk == 0u, 1)) {
                         double dv = (double)dp[idx];
                         uint64_t u; memcpy(&u, &dv, 8);
@@ -335,9 +341,15 @@
             uint32_t len = (uint32_t)(hdr >> 32);
             if (__builtin_expect(idx < len, 1)) {
                 uint32_t kind = meta & 0xffu;
-                if (kind == CELL_TYPED_ARRAY && (meta & FLAG_FROZEN) == 0u && vv < FIRST_TAG_BITS) {
-                    uint16_t tk = (uint16_t)(meta >> 16);
+                if (kind == CELL_TYPED_ARRAY && (meta & (FLAG_FROZEN | FLAG_TA_AUTO_LEN)) == 0u && vv < FIRST_TAG_BITS) {
+                    uint32_t ab_off; memcpy(&ab_off, obj + 8, 4);
                     uint8_t *dp; memcpy(&dp, obj + 24, sizeof(dp));
+                    if (dp == NULL || ab_off == 0u) goto L_put_by_val_slow;
+                    uint8_t *ab = cage + ab_off;
+                    uint32_t ab_meta; memcpy(&ab_meta, ab, 4);
+                    uint8_t *ab_dp; memcpy(&ab_dp, ab + 16, sizeof(ab_dp));
+                    if (ab_dp == NULL || (ab_meta & FLAG_AB_RESIZABLE) != 0u) goto L_put_by_val_slow;
+                    uint16_t tk = (uint16_t)(meta >> 16);
                     double dv = u64_to_f64(vv);
                     if (tk == 0u) {
                         int32_t iv = js_to_i32(dv);
@@ -534,11 +546,27 @@
             uint8_t *obj = cage + (uint32_t)ov;
             uint32_t meta; memcpy(&meta, obj, 4);
             uint32_t kind = meta & 0xffu;
-            if (kind == CELL_ARRAY || kind == CELL_TYPED_ARRAY) {
+            if (kind == CELL_ARRAY) {
                 uint32_t len; memcpy(&len, obj + 4, 4);
                 double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
                 regs[ip[1]] = u;
                 NEXT_AT(ip + OP_LEN_GET_LENGTH);
+            }
+            if (kind == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {
+                uint32_t ab_off, ta_props;
+                memcpy(&ab_off, obj + 8, 4);
+                memcpy(&ta_props, obj + 32, 4);
+                if (ab_off != 0u && ta_props == 0u) {
+                    uint8_t *ab = cage + ab_off;
+                    uint32_t ab_meta; memcpy(&ab_meta, ab, 4);
+                    uint8_t *ab_dp; memcpy(&ab_dp, ab + 16, sizeof(ab_dp));
+                    if (ab_dp != NULL && (ab_meta & FLAG_AB_RESIZABLE) == 0u) {
+                        uint32_t len; memcpy(&len, obj + 4, 4);
+                        double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
+                        regs[ip[1]] = u;
+                        NEXT_AT(ip + OP_LEN_GET_LENGTH);
+                    }
+                }
             }
         } else if ((ov & PTAG_MASK) == PTAG_STRING) {
             uint32_t len; memcpy(&len, cage + (uint32_t)ov + 4, 4);

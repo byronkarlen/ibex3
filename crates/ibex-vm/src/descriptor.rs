@@ -595,7 +595,21 @@ pub fn builtin_define_property(
     }
 
     let target_ptr = match hdr.kind() {
-        Some(CellKind::Object) => vm.root_at(saved).as_ptr().unwrap(),
+        Some(CellKind::Object) => {
+            let live_obj = vm.root_at(saved);
+            if let Some((s, idx)) = crate::es2024_ops::boxed_string_atom(vm, live_obj, atom) {
+                let v = vm.root_at(val_r);
+                crate::es2024_ops::boxed_string_define_check(
+                    vm, s, idx, pd.is_accessor(), pd.has_writable, pd.writable,
+                    pd.has_enumerable, pd.enumerable, pd.has_configurable, pd.configurable,
+                    pd.has_value, v,
+                ).inspect_err(|_| vm.pop_roots(saved))?;
+                let out = vm.root_at(saved);
+                vm.pop_roots(saved);
+                return Ok(out);
+            }
+            live_obj.as_ptr().unwrap()
+        }
         Some(CellKind::Closure | CellKind::NativeFn | CellKind::Array) => {
             let live_ptr = vm.root_at(saved).as_ptr().unwrap();
             let live_hdr = unsafe { *(vm.heap.ptr_to_raw(live_ptr) as *const CellHeader) };
@@ -963,6 +977,10 @@ pub fn builtin_get_own_property_descriptor(
 fn descriptor_from_obj(vm: &mut Vm, props_ptr: HeapPtr32, atom: u32) -> Result<Value, Value> {
     let shape_id = unsafe { (*(vm.heap.ptr_to_raw(props_ptr) as *const ObjectCell)).header.extra };
     let Some(desc) = vm.shapes.lookup(shape_id, atom) else {
+        if let Some((s, idx)) = crate::es2024_ops::boxed_string_atom(vm, Value::from_object(props_ptr), atom) {
+            let ch = crate::es2024_ops::boxed_string_get_index(vm, s, idx)?;
+            return make_data_desc_obj(vm, ch, false, true, false);
+        }
         return Ok(Value::UNDEFINED);
     };
     let slot_val = read_own_slot(vm, props_ptr, desc.slot);
@@ -1225,7 +1243,18 @@ pub fn builtin_object_keys_values_entries(
     }
     match hdr.kind() {
         Some(CellKind::Object) => {
-            let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(hdr.extra));
+            if let Some((_, indices)) = crate::es2024_ops::boxed_string_indices(vm, target_live) {
+                for i in indices {
+                    let val = if mode != 0 {
+                        let s = crate::es2024_ops::boxed_string_index(vm, vm.root_at(saved), i).unwrap();
+                        crate::es2024_ops::boxed_string_get_index(vm, s, i as usize)?
+                    } else { Value::UNDEFINED };
+                    push_kv_item(vm, arr_r, mode, &i.to_string(), val)?;
+                }
+            }
+            let obj_live = vm.root_at(saved).as_ptr().unwrap();
+            let cur_sh = unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *const ObjectCell)).header.extra };
+            let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(cur_sh));
             for (atom, desc) in keys {
                 if (desc.attrs & PROP_ENUMERABLE) == 0
                     || is_hidden_prop_key(vm.roots.atoms.get_str(atom))
@@ -1365,6 +1394,7 @@ pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
         Some(CellKind::Object) => {
             let atom = prop_key_to_atom(vm, key);
             vm.shapes.lookup(hdr.extra, atom).is_some()
+                || crate::es2024_ops::boxed_string_atom(vm, target, atom).is_some()
         }
         Some(CellKind::Array) => {
             if let Some(idx) = value_to_array_index(vm, key) && array_has(vm, ptr, idx) { return true; }

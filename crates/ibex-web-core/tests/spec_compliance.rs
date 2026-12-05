@@ -36,13 +36,25 @@ fn eval_json_async(vm: &mut Vm, module_src: &str, call_expr: &str) -> String {
     );
     run_mod(vm, &wrapped).expect("module run failed");
     let err_a = vm.roots.atoms.intern("__err");
-    let err_v = ibex_vm::object::get_prop_by_atom(vm, Value::from_object(vm.roots.intrinsics.global_obj), err_a);
+    let err_v = ibex_vm::object::get_prop_by_atom(
+        vm,
+        Value::from_object(vm.roots.intrinsics.global_obj),
+        err_a,
+    );
     if !err_v.is_null() && !err_v.is_undefined() {
         panic!("JS promise rejected: {}", vm.format_value(err_v));
     }
     let res_a = vm.roots.atoms.intern("__res");
-    let res_v = ibex_vm::object::get_prop_by_atom(vm, Value::from_object(vm.roots.intrinsics.global_obj), res_a);
-    assert!(res_v.is_string(), "expected JSON string, got {}", vm.format_value(res_v));
+    let res_v = ibex_vm::object::get_prop_by_atom(
+        vm,
+        Value::from_object(vm.roots.intrinsics.global_obj),
+        res_a,
+    );
+    assert!(
+        res_v.is_string(),
+        "expected JSON string, got {}",
+        vm.format_value(res_v)
+    );
     vm.format_value(res_v)
 }
 
@@ -76,24 +88,30 @@ fn forged_abort_signal_rejected_and_isolated() {
          globalThis.forged = { '\\0#ac_signal': { '\\0#as_id': 1 }, aborted: false };\n",
     )
     .unwrap();
-    run_mod(&mut vm2, "globalThis.ac2 = new AbortController(); globalThis.sig2 = ac2.signal;")
-        .unwrap();
+    run_mod(
+        &mut vm2,
+        "globalThis.ac2 = new AbortController(); globalThis.sig2 = ac2.signal;",
+    )
+    .unwrap();
 
     let fired1 = Arc::new(AtomicUsize::new(0));
     let f1 = Arc::clone(&fired1);
     let a_sig1 = vm1.roots.atoms.intern("sig1");
     let g1 = vm1.roots.intrinsics.global_obj;
     let sig1 = ibex_vm::object::get_prop_by_atom(&mut vm1, Value::from_object(g1), a_sig1);
-    let h1 = ibex_web_core::register_abort_hook(&vm1, sig1, Box::new(move || {
-        f1.fetch_add(1, Ordering::SeqCst);
-    }))
+    let h1 = ibex_web_core::register_abort_hook(
+        &vm1,
+        sig1,
+        Box::new(move || {
+            f1.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
     .expect("real signal hook");
 
     // Forged object must be rejected with TypeError
     let a_forged = vm1.roots.atoms.intern("forged");
     let g1 = vm1.roots.intrinsics.global_obj;
-    let forged =
-        ibex_vm::object::get_prop_by_atom(&mut vm1, Value::from_object(g1), a_forged);
+    let forged = ibex_vm::object::get_prop_by_atom(&mut vm1, Value::from_object(g1), a_forged);
     assert!(
         ibex_web_core::register_abort_hook(&vm1, forged, Box::new(|| {})).is_err(),
         "forged AbortSignal must fail register_abort_hook"
@@ -186,7 +204,10 @@ fn ocap_lockdown_freezes_webidl_accessors() {
             };\n\
         })()",
     );
-    assert_eq!(json, r#"{"eventType":true,"sigAborted":true,"perfOrigin":true}"#);
+    assert_eq!(
+        json,
+        r#"{"eventType":true,"sigAborted":true,"perfOrigin":true}"#
+    );
 }
 
 #[cfg(all(feature = "web-fetch", feature = "websocket"))]
@@ -197,7 +218,9 @@ fn ibs0_v7_snapshot_roundtrip_with_all_web_core_tiers() {
     ibex_web_core::install_web_fetch(&mut vm).unwrap();
     ibex_web_core::install_websocket(&mut vm, None).unwrap();
     let snap = ibex_vm::save_snapshot(&mut vm).expect("save IBS0 v7 snapshot");
-    let mut restored = Vm::from_snapshot(&snap, 64 * 1024 * 1024).expect("load IBS0 v7");
+    let mut restored =
+        Vm::from_snapshot_with_natives(&snap, 64 * 1024 * 1024, ibex_web_core::snapshot_natives())
+            .expect("load IBS0 v7");
     let json2 = eval_json_async(
         &mut restored,
         "",
@@ -236,7 +259,10 @@ fn rust_fetch_bridge_roundtrip_and_immutable_headers() {
     assert_eq!(http_req.method.as_str(), "POST");
     assert_eq!(http_req.url, "https://example.com/post");
     assert_eq!(http_req.headers.get("x-one").unwrap().as_deref(), Some("1"));
-    assert_eq!(http_req.body.as_ref().map(|b| b.as_slice()), Some(&b"payload"[..]));
+    assert_eq!(
+        http_req.body.as_ref().map(|b| b.as_slice()),
+        Some(&b"payload"[..])
+    );
     assert!(sig.is_some());
 
     // Build a Response from Rust HttpResponse and verify immutable headers + ReadableStream body
@@ -290,7 +316,10 @@ fn websocket_host_transport_lifecycle_and_snapshot_gate() {
     }
     impl WsHostActions for MockWs {
         fn on_open(&mut self, id: u64, url: String, protos: Vec<String>) {
-            self.log.lock().unwrap().push(format!("open:{id}:{url}:{protos:?}"));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("open:{id}:{url}:{protos:?}"));
         }
         fn on_send_text(&mut self, id: u64, text: String) {
             self.log.lock().unwrap().push(format!("text:{id}:{text}"));
@@ -299,7 +328,10 @@ fn websocket_host_transport_lifecycle_and_snapshot_gate() {
             self.log.lock().unwrap().push(format!("bin:{id}:{bytes:?}"));
         }
         fn on_close(&mut self, id: u64, code: u16, reason: String) {
-            self.log.lock().unwrap().push(format!("close:{id}:{code}:{reason}"));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("close:{id}:{code}:{reason}"));
         }
     }
 
@@ -388,7 +420,10 @@ fn differential_wpt_vectors_match_node_v24_exactly() {
         "node oracle failed: {}",
         String::from_utf8_lossy(&node_out.stderr)
     );
-    let node_json = String::from_utf8(node_out.stdout).unwrap().trim().to_string();
+    let node_json = String::from_utf8(node_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
 
     if ibex_json != node_json {
         // Pretty diff by top-level section
@@ -427,7 +462,10 @@ fn differential_wpt_vectors_match_node_v24_exactly() {
     ibex_web_core::install_websocket(&mut locked_vm, None).unwrap();
     locked_vm.lockdown_intrinsics_with_options(false);
     let locked_json = eval_json_async(&mut locked_vm, vectors, "runAll()");
-    assert_eq!(locked_json, node_json, "locked-down VM must still match Node v24!");
+    assert_eq!(
+        locked_json, node_json,
+        "locked-down VM must still match Node v24!"
+    );
 }
 
 #[cfg(all(feature = "websocket", not(feature = "web-fetch")))]
@@ -446,7 +484,11 @@ fn tier3_alone_without_web_fetch_degrades_gracefully() {
     assert_eq!(json, r#"[true,true,"arraybuffer"]"#);
 }
 
-#[cfg(all(feature = "web-fetch", feature = "websocket", feature = "subtle-crypto"))]
+#[cfg(all(
+    feature = "web-fetch",
+    feature = "websocket",
+    feature = "subtle-crypto"
+))]
 #[test]
 fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_web_core() {
     use ibex_web_core::{
@@ -623,7 +665,10 @@ fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_we
 
     // Mint per-package HostCap constructors carrying CAP_PKG_A / CAP_PKG_B.
     let proto = ws_prototype(&mut vm);
-    assert!(proto.is_object(), "WebSocket.prototype must be retrievable even when expose_global=false");
+    assert!(
+        proto.is_object(),
+        "WebSocket.prototype must be retrievable even when expose_global=false"
+    );
     let (ws_a_ctor, _slot_a) = vm
         .mint_host_ctor_cap(
             "WebSocket",

@@ -66,6 +66,8 @@
 #define CELL_REGEXP         20u
 #define CELL_PROXY          21u
 #define FLAG_FROZEN         (1u << 9)
+#define FLAG_AB_RESIZABLE   (1u << 13)
+#define FLAG_TA_AUTO_LEN    (1u << 15)
 #define FLAG_TWO_BYTE       (1u << 10)
 #define FLAG_IMMUTABLE_PROTO (1u << 10)
 #define FLAG_COW            (1u << 13)

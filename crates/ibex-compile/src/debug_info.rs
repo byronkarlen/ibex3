@@ -1,17 +1,30 @@
-//! Source byte-offset to 1-based `(line, col)` index and compact `.ibc` line-table builder.
+//! Source byte-offset to 1-based `(line, col)` index, optional Source Map v3 remapping,
+//! and compact `.ibc` line-table builder.
 
 use ibex_bc::LineEntry;
+use oxc_ast::ast::ClassElement;
+use oxc_span::GetSpan;
 
-use crate::ir::Instruction;
+use crate::{
+    ir::Instruction,
+    scope::{Analysis, Unit},
+    sourcemap::SourceMapV3,
+};
 
-/// Precomputed byte offsets of line starts for O(log N) span-to-(line, col) lookups.
+/// Precomputed byte offsets of line starts for O(log N) span-to-(line, col) lookups,
+/// optionally remapped through an ECMA-426 / Source Map v3 table.
 pub(crate) struct LineIndex<'a> {
     source: &'a str,
     line_starts: Vec<u32>,
+    source_map: Option<SourceMapV3>,
 }
 
 impl<'a> LineIndex<'a> {
     pub fn new(source: &'a str) -> Self {
+        Self::with_source_map(source, None)
+    }
+
+    pub fn with_source_map(source: &'a str, source_map: Option<SourceMapV3>) -> Self {
         let mut line_starts = vec![0u32];
         for (idx, b) in source.bytes().enumerate() {
             if b == b'\n' {
@@ -21,23 +34,95 @@ impl<'a> LineIndex<'a> {
         Self {
             source,
             line_starts,
+            source_map,
         }
     }
 
-    /// Convert a UTF-8 byte offset into 1-based `(line, col)` (column in UTF-16 code units).
-    pub fn line_col(&self, offset: u32) -> (u32, u32) {
+    /// Convert a UTF-8 byte offset into raw 1-based `(line, col)` in `self.source`
+    /// (column in UTF-16 code units).
+    pub fn raw_line_col(&self, offset: u32) -> (u32, u32) {
         let clamped = (offset as usize).min(self.source.len()) as u32;
         let line_idx = self
             .line_starts
             .partition_point(|&start| start <= clamped)
             .saturating_sub(1);
         let line_start = self.line_starts[line_idx] as usize;
-        let col_slice = self
-            .source
-            .get(line_start..clamped as usize)
-            .unwrap_or("");
+        let col_slice = self.source.get(line_start..clamped as usize).unwrap_or("");
         let col = col_slice.encode_utf16().count() as u32 + 1;
         (line_idx as u32 + 1, col)
+    }
+
+    /// Convert a UTF-8 byte offset into 1-based `(line, col)`, remapping through any attached
+    /// Source Map v3 table.
+    pub fn line_col(&self, offset: u32) -> (u32, u32) {
+        let (line, col) = self.raw_line_col(offset);
+        if let Some(sm) = &self.source_map
+            && let Some((_, orig_line, orig_col)) = sm.lookup(line, col)
+        {
+            return (orig_line, orig_col);
+        }
+        (line, col)
+    }
+
+    /// Resolve the mapped original source filename at `offset` if a Source Map v3 is attached.
+    pub fn source_file_at(&self, offset: u32) -> Option<&str> {
+        let sm = self.source_map.as_ref()?;
+        let (line, col) = self.raw_line_col(offset);
+        sm.lookup(line, col).map(|(f, _, _)| f)
+    }
+
+    /// Resolve the mapped original source filename for a compiled `Unit` if a Source Map v3 is attached.
+    pub fn mapped_unit_file(&self, unit: Unit<'_>, analysis: &Analysis<'_>) -> Option<&str> {
+        self.source_map.as_ref()?;
+        let start = unit_span_start(unit, analysis)?;
+        self.source_file_at(start)
+    }
+}
+
+fn unit_span_start(unit: Unit<'_>, analysis: &Analysis<'_>) -> Option<u32> {
+    match unit {
+        Unit::Script(p) => p
+            .body
+            .iter()
+            .find(|s| {
+                !matches!(
+                    s,
+                    oxc_ast::ast::Statement::FunctionDeclaration(_)
+                        | oxc_ast::ast::Statement::ClassDeclaration(_)
+                        | oxc_ast::ast::Statement::TSTypeAliasDeclaration(_)
+                        | oxc_ast::ast::Statement::TSInterfaceDeclaration(_)
+                )
+            })
+            .or_else(|| p.body.first())
+            .map(|s| s.span().start)
+            .or(Some(p.span.start)),
+        Unit::Function(f) => Some(f.span.start),
+        Unit::Arrow(f) => Some(f.span.start),
+        Unit::EmptyConstructor(c) => Some(c.span.start),
+        Unit::DerivedEmptyConstructor(cid) | Unit::ClassFieldInit(cid) => {
+            Some(analysis.classes[cid as usize].class.span.start)
+        }
+        Unit::ClassStaticField(cid, idx) => Some(
+            analysis.classes[cid as usize].class.body.body[idx as usize]
+                .span()
+                .start,
+        ),
+        Unit::ClassStaticBlock(cid, idx) => analysis.classes[cid as usize]
+            .class
+            .body
+            .body
+            .iter()
+            .filter_map(|e| match e {
+                ClassElement::StaticBlock(b) => Some(b.span.start),
+                _ => None,
+            })
+            .nth(idx as usize),
+        Unit::ResumableDriver(outer_id) => match analysis.functions[outer_id as usize] {
+            Unit::Function(f) => Some(f.span.start),
+            Unit::Arrow(f) => Some(f.span.start),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

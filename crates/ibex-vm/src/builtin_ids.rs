@@ -476,6 +476,8 @@ pub enum BuiltinId {
     SetFunctionName = 563,
     ArrayToString = 564,
     CacheTemplateObject = 565,
+    WebApi = 566,
+    ArrayBufferProtoOp = 567,
 }
 
 impl BuiltinId {
@@ -931,6 +933,8 @@ impl BuiltinId {
             563 => Self::SetFunctionName,
             564 => Self::ArrayToString,
             565 => Self::CacheTemplateObject,
+            566 => Self::WebApi,
+            567 => Self::ArrayBufferProtoOp,
             _ => Self::Noop,
         }
     }
@@ -1237,7 +1241,8 @@ impl BuiltinId {
 
     /// Returns `true` iff this builtin is an ECMAScript constructor callable via `new`.
     #[inline]
-    pub fn is_constructor(self, _bound_cap: u32) -> bool {
+    pub fn is_constructor(self, bound_cap: u32) -> bool {
+        let _ = bound_cap;
         match self {
             Self::ObjectCtor
             | Self::ArrayCtor
@@ -1280,6 +1285,8 @@ impl BuiltinId {
             | Self::InvokeExternalNative => true,
             #[cfg(feature = "intl")]
             Self::IntlNumberFormatCtor | Self::IntlDateTimeFormatCtor => true,
+            #[cfg(feature = "web-apis")]
+            Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40),
             _ => false,
         }
     }

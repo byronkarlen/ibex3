@@ -10,14 +10,13 @@ pub mod gc_telemetry;
 
 pub use cell::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
-    CollectionCell, DoubleArrayCell, ElementsKind, FLAG_COW, FLAG_EXTERNAL, FLAG_FN_LENGTH_DELETED,
-    FLAG_FN_NAME_DELETED, FLAG_FORWARDED,
-    FLAG_FROZEN, FLAG_HOST_ARENA, FLAG_IMMUTABLE_PROTO, FLAG_MARKED, FLAG_REMEMBERED,
-    FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES, NativeFnCell,
-    ObjectCell, PromiseCell, ProxyCell, RegExpCell, SmallValueArrayCell, StringExternalCell,
-    StringInlineCell, StringSliceCell, TypedArrayCell, TypedArrayKind, UpvalCell, WeakRefCell,
-    align8, cell_byte_size, closure_size, double_array_size, object_size, string_inline_size,
-    sv_array_size,
+    CollectionCell, DoubleArrayCell, ElementsKind, FLAG_AB_RESIZABLE, FLAG_COW, FLAG_EXTERNAL,
+    FLAG_FN_LENGTH_DELETED, FLAG_FN_NAME_DELETED, FLAG_FORWARDED, FLAG_FROZEN, FLAG_HOST_ARENA,
+    FLAG_IMMUTABLE_PROTO, FLAG_MARKED, FLAG_REMEMBERED, FLAG_TA_AUTO_LEN, FLAG_TWO_BYTE,
+    FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell,
+    SmallValueArrayCell, StringExternalCell, StringInlineCell, StringSliceCell, TypedArrayCell,
+    TypedArrayKind, UpvalCell, WeakRefCell, align8, cell_byte_size, closure_size,
+    double_array_size, object_size, string_inline_size, sv_array_size,
 };
 pub use gc::{
     DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, ExternalPayload, Heap, HostArena,
@@ -97,7 +96,8 @@ mod tests {
             .unwrap();
         unsafe {
             let cell = heap.ptr_to_raw(s) as *mut StringExternalCell;
-            (*cell).header = CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, len as u32);
+            (*cell).header =
+                CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, len as u32);
             (*cell).hash = 0x1234;
             (*cell).ext_id = 0;
             (*cell).data_ptr = raw_ptr;
@@ -114,7 +114,8 @@ mod tests {
             assert_eq!(cell.header.kind(), Some(CellKind::StringInline));
             assert_eq!(cell.byte_len as usize, len);
             let bytes = core::slice::from_raw_parts(
-                heap.ptr_to_raw(promoted).add(core::mem::size_of::<StringInlineCell>()),
+                heap.ptr_to_raw(promoted)
+                    .add(core::mem::size_of::<StringInlineCell>()),
                 len,
             );
             assert_eq!(bytes, b"caltrain_express");
@@ -125,14 +126,22 @@ mod tests {
     fn external_payload_swept_when_unreachable_and_cap_enforced() {
         let mut heap = Heap::new(4 * 1024 * 1024).unwrap();
         let mut roots = VecRoots(Vec::new());
-        let (ext_id, _) = heap.alloc_external(vec![7u8; 2 * 1024 * 1024].into_boxed_slice()).unwrap();
+        let (ext_id, _) = heap
+            .alloc_external(vec![7u8; 2 * 1024 * 1024].into_boxed_slice())
+            .unwrap();
         assert!(heap.external_slice(ext_id).is_some());
         // Trying to exceed 4 MiB cap fails cleanly
-        assert!(heap.alloc_external(vec![0u8; 3 * 1024 * 1024].into_boxed_slice()).is_err());
+        assert!(
+            heap.alloc_external(vec![0u8; 3 * 1024 * 1024].into_boxed_slice())
+                .is_err()
+        );
         // Major GC sweeps unrooted external payload, freeing space!
         heap.collect_major(&mut roots).unwrap();
         assert!(heap.external_slice(ext_id).is_none());
-        assert!(heap.alloc_external(vec![1u8; 2 * 1024 * 1024].into_boxed_slice()).is_ok());
+        assert!(
+            heap.alloc_external(vec![1u8; 2 * 1024 * 1024].into_boxed_slice())
+                .is_ok()
+        );
     }
 
     #[test]
@@ -214,14 +223,30 @@ mod tests {
         unsafe {
             let wc = &*(heap.ptr_to_raw(wm_now) as *const CollectionCell);
             let ea = &*(heap.ptr_to_raw(wc.entries) as *const SmallValueArrayCell);
-            let slots = (ea as *const SmallValueArrayCell as *const u8).add(16) as *const SmallValue;
+            let slots =
+                (ea as *const SmallValueArrayCell as *const u8).add(16) as *const SmallValue;
             // Entry 0 (k2 -> val) and Entry 1 (k1 -> k2) MUST survive and point to valid cells!
             let k2_now = (*slots.add(0)).as_ptr().expect("k2 survives via k1");
             let val_now = (*slots.add(1)).as_ptr().expect("val survives via k2");
             let k1_now = (*slots.add(2)).as_ptr().expect("k1 rooted");
-            assert_eq!((*(heap.ptr_to_raw(k1_now) as *const ObjectCell)).header.extra, 101);
-            assert_eq!((*(heap.ptr_to_raw(k2_now) as *const ObjectCell)).header.extra, 102);
-            assert_eq!((*(heap.ptr_to_raw(val_now) as *const ObjectCell)).header.extra, 103);
+            assert_eq!(
+                (*(heap.ptr_to_raw(k1_now) as *const ObjectCell))
+                    .header
+                    .extra,
+                101
+            );
+            assert_eq!(
+                (*(heap.ptr_to_raw(k2_now) as *const ObjectCell))
+                    .header
+                    .extra,
+                102
+            );
+            assert_eq!(
+                (*(heap.ptr_to_raw(val_now) as *const ObjectCell))
+                    .header
+                    .extra,
+                103
+            );
             // Entry 2 (k3 -> dead_val) MUST be tombstoned!
             assert_eq!(*slots.add(4), SmallValue::EMPTY);
             assert_eq!(*slots.add(5), SmallValue::EMPTY);
@@ -232,7 +257,9 @@ mod tests {
     fn snapshot_export_restore_rebinds_external_arraybuffer_and_typedarray_ptrs() {
         let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
         let mut roots = VecRoots(Vec::new());
-        let (ext_id, ptr) = heap.alloc_external(vec![10u8, 20, 30, 40].into_boxed_slice()).unwrap();
+        let (ext_id, ptr) = heap
+            .alloc_external(vec![10u8, 20, 30, 40].into_boxed_slice())
+            .unwrap();
 
         let ab = heap
             .alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots)
@@ -341,8 +368,15 @@ mod tests {
         heap.evac_fault = Some(gc::EvacFault::OnceAfter(1));
         let major_before = heap.major_gcs;
         heap.collect_minor(&mut roots).unwrap();
-        assert_eq!(heap.major_gcs, major_before + 1, "minor GC OOM must fall back to major GC");
-        assert!(!heap.is_poisoned(), "successful major GC recovery must not poison heap");
+        assert_eq!(
+            heap.major_gcs,
+            major_before + 1,
+            "minor GC OOM must fall back to major GC"
+        );
+        assert!(
+            !heap.is_poisoned(),
+            "successful major GC recovery must not poison heap"
+        );
 
         // Verify remembered flag is cleared and all references resolve to live to-space cells.
         let old_now = roots.0[0].as_ptr().unwrap();
@@ -360,8 +394,14 @@ mod tests {
             );
             assert!(!heap.is_nursery(slot0_ptr));
             assert!(!heap.is_nursery(slot1_ptr));
-            assert_eq!((*(heap.ptr_to_raw(slot0_ptr) as *const BoxedDoubleCell)).value, 12.5);
-            assert_eq!((*(heap.ptr_to_raw(slot1_ptr) as *const BoxedDoubleCell)).value, 99.25);
+            assert_eq!(
+                (*(heap.ptr_to_raw(slot0_ptr) as *const BoxedDoubleCell)).value,
+                12.5
+            );
+            assert_eq!(
+                (*(heap.ptr_to_raw(slot1_ptr) as *const BoxedDoubleCell)).value,
+                99.25
+            );
         }
     }
 
@@ -402,7 +442,10 @@ mod tests {
         // Allow root 0 to evacuate, then fail root 1 during major GC evacuation.
         heap.evac_fault = Some(gc::EvacFault::StickyAfter(1));
         assert_eq!(heap.collect_major(&mut roots), Err(OutOfMemory));
-        assert!(heap.is_poisoned(), "aborted major GC must terminally poison heap");
+        assert!(
+            heap.is_poisoned(),
+            "aborted major GC must terminally poison heap"
+        );
         // Source state must NOT be discarded: external payload for unvisited root 1 stays live,
         // and nursery_ptr is clamped to nursery_end rather than reset to nursery_start.
         assert_eq!(
@@ -510,22 +553,35 @@ mod tests {
         let mut roots = VecRoots(Vec::new());
 
         // Exercise O(1) external freelist reuse & trailing-slot compaction across major GC.
-        let (id0, _) = heap.alloc_external_gc(vec![1u8; 8].into_boxed_slice(), &mut roots).unwrap();
-        let (id1, _) = heap.alloc_external_gc(vec![2u8; 8].into_boxed_slice(), &mut roots).unwrap();
+        let (id0, _) = heap
+            .alloc_external_gc(vec![1u8; 8].into_boxed_slice(), &mut roots)
+            .unwrap();
+        let (id1, _) = heap
+            .alloc_external_gc(vec![2u8; 8].into_boxed_slice(), &mut roots)
+            .unwrap();
         heap.release_external(id0);
-        let (id_reused, _) = heap.alloc_external_gc(vec![3u8; 8].into_boxed_slice(), &mut roots).unwrap();
+        let (id_reused, _) = heap
+            .alloc_external_gc(vec![3u8; 8].into_boxed_slice(), &mut roots)
+            .unwrap();
         assert_eq!(id_reused, id0, "freelist must reuse released slot in O(1)");
         heap.release_external(id1);
         heap.collect_major(&mut roots).unwrap();
-        assert!(heap.externals_ref().is_empty(), "dead externals must be trimmed on major GC");
+        assert!(
+            heap.externals_ref().is_empty(),
+            "dead externals must be trimmed on major GC"
+        );
 
         // Exercise StringSliceCell pointing into a HostArena parent across arena promotion + major GC.
-        let payload = b"0123456789abcdef_hello_zero_copy_string_slice_payload_0123456789abcdef_tail";
+        let payload =
+            b"0123456789abcdef_hello_zero_copy_string_slice_payload_0123456789abcdef_tail";
         let (p_ptr, p_len) = heap.begin_host_arena().push_slice(payload);
-        let parent = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), &mut roots).unwrap();
+        let parent = heap
+            .alloc_gc(core::mem::size_of::<StringExternalCell>(), &mut roots)
+            .unwrap();
         unsafe {
             let cell = heap.ptr_to_raw(parent) as *mut StringExternalCell;
-            (*cell).header = CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, p_len as u32);
+            (*cell).header =
+                CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, p_len as u32);
             (*cell).hash = 0;
             (*cell).ext_id = 0;
             (*cell).data_ptr = p_ptr;
@@ -533,7 +589,9 @@ mod tests {
             (*cell).pad = 0;
         }
         roots.0.push(Value::from_string(parent));
-        let slice = heap.alloc_gc(core::mem::size_of::<StringSliceCell>(), &mut roots).unwrap();
+        let slice = heap
+            .alloc_gc(core::mem::size_of::<StringSliceCell>(), &mut roots)
+            .unwrap();
         let parent_live = roots.0.pop().unwrap().as_ptr().unwrap();
         unsafe {
             let sc = heap.ptr_to_raw(slice) as *mut StringSliceCell;

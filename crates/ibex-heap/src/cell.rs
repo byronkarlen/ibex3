@@ -22,12 +22,16 @@ pub const FLAG_HOST_ARENA: u32 = 1 << 12;
 pub const FLAG_COW: u32 = 1 << 13;
 /// Callable (`NativeFn` / `Closure`) `name` property was deleted (`delete fn.name`).
 pub const FLAG_FN_NAME_DELETED: u32 = 1 << 13;
+/// Marks an `ArrayBufferCell` as resizable (`pad` holds `max_byte_length`).
+pub const FLAG_AB_RESIZABLE: u32 = 1 << 13;
 pub const FLAG_REMEMBERED: u32 = 1 << 14;
 /// Marks a `SmallValueArrayCell` owned by a `WeakMap` / `WeakSet` so Cheney scanning skips
 /// strongly tracing its entries (handled exclusively by the ephemeron fixpoint pass).
 pub const FLAG_WEAK_ENTRIES: u32 = 1 << 15;
 /// Callable (`NativeFn` / `Closure`) `length` property was deleted (`delete fn.length`).
 pub const FLAG_FN_LENGTH_DELETED: u32 = 1 << 15;
+/// Marks a `TypedArrayCell` as length-tracking over a resizable `ArrayBuffer`.
+pub const FLAG_TA_AUTO_LEN: u32 = 1 << 15;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

@@ -3,13 +3,9 @@
 //!
 //! @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — complete Date.prototype & HostEnv determinism
 
-use crate::array::array_get;
 use crate::builtins::BuiltinId;
-use crate::object::{
-    alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked, value_to_number,
-};
+use crate::object::{alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked};
 use crate::vm::Vm;
-use ibex_heap::{CellHeader, CellKind};
 use ibex_value::Value;
 
 const MS_PER_SECOND: i64 = 1_000;
@@ -101,8 +97,8 @@ pub(crate) fn make_date(day: f64, time: f64) -> f64 {
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct DateParts {
     pub year: i32,
-    pub month0: u8, // 0..=11
-    pub day: u8,    // 1..=31
+    pub month0: u8,  // 0..=11
+    pub day: u8,     // 1..=31
     pub weekday: u8, // 0=Sun..=6=Sat
     pub hour: u8,
     pub minute: u8,
@@ -221,10 +217,7 @@ fn format_date_string(ms_f64: f64, tz_min: i32) -> String {
     };
     format!(
         "{} {} {:02} {}",
-        WEEKDAYS[p.weekday as usize],
-        MONTHS[p.month0 as usize],
-        p.day,
-        y
+        WEEKDAYS[p.weekday as usize], MONTHS[p.month0 as usize], p.day, y
     )
 }
 
@@ -447,7 +440,9 @@ fn parse_rfc2822_or_to_string(s: &str, tz_min: i32) -> Option<f64> {
     }
     let mut i = 0;
     if let Some(prefix) = tokens[0].as_bytes().get(..3)
-        && WEEKDAYS.iter().any(|w| prefix.eq_ignore_ascii_case(w.as_bytes()))
+        && WEEKDAYS
+            .iter()
+            .any(|w| prefix.eq_ignore_ascii_case(w.as_bytes()))
     {
         i = 1;
     }
@@ -548,7 +543,11 @@ fn eval_date_args(vm: &mut Vm, args: &[Value], utc: bool) -> Result<f64, Value> 
         make_day(y, nums[1], nums[2]),
         make_time(nums[3], nums[4], nums[5], nums[6]),
     );
-    let adjusted = if utc { raw } else { raw - tz_offset_ms(scope.vm_ref()) };
+    let adjusted = if utc {
+        raw
+    } else {
+        raw - tz_offset_ms(scope.vm_ref())
+    };
     Ok(time_clip(adjusted))
 }
 
@@ -566,7 +565,8 @@ pub(crate) fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                 time_clip(existing.as_f64().unwrap_or(f64::NAN))
             } else {
                 let v = scope.get(h_a0);
-                let prim = crate::coerce::to_primitive(scope.vm(), v, crate::coerce::PrimHint::Default)?;
+                let prim =
+                    crate::coerce::to_primitive(scope.vm(), v, crate::coerce::PrimHint::Default)?;
                 if prim.is_string() {
                     let s = crate::coerce::to_string_val(scope.vm(), prim)?;
                     parse_date_string(&s, scope.vm_ref().host_env.tz_offset_minutes)
@@ -584,12 +584,17 @@ pub(crate) fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, V
         eval_date_args(vm, args, false)?
     };
     let dp = vm.roots.intrinsics.date_proto;
-    let obj = alloc_object_with_proto(vm, dp, 2)
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let obj =
+        alloc_object_with_proto(vm, dp, 2).map_err(|_| vm.make_range_error("Out of memory"))?;
     let r = vm.push_root(Value::from_object(obj));
     let a_ms = vm.roots.atoms.intern("\0@date_ms");
-    put_own_prop_unchecked(vm, vm.root_at(r).as_ptr().unwrap(), a_ms, Value::from_f64(ms))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    put_own_prop_unchecked(
+        vm,
+        vm.root_at(r).as_ptr().unwrap(),
+        a_ms,
+        Value::from_f64(ms),
+    )
+    .map_err(|_| vm.make_range_error("Out of memory"))?;
     let out = vm.root_at(r);
     vm.pop_roots(r);
     Ok(out)
@@ -871,8 +876,12 @@ pub(crate) fn dispatch_date_and_locale(
             #[cfg(feature = "intl")]
             {
                 let mode = match id {
-                    BuiltinId::DateToLocaleDateString => crate::intl_bridge::LocaleDateMode::DateOnly,
-                    BuiltinId::DateToLocaleTimeString => crate::intl_bridge::LocaleDateMode::TimeOnly,
+                    BuiltinId::DateToLocaleDateString => {
+                        crate::intl_bridge::LocaleDateMode::DateOnly
+                    }
+                    BuiltinId::DateToLocaleTimeString => {
+                        crate::intl_bridge::LocaleDateMode::TimeOnly
+                    }
                     _ => crate::intl_bridge::LocaleDateMode::DateTime,
                 };
                 crate::intl_bridge::format_date_locale(vm, ms, args, mode)
@@ -893,7 +902,9 @@ pub(crate) fn dispatch_date_and_locale(
         }
         BuiltinId::StringLocaleCompare => {
             if this.is_null() || this.is_undefined() {
-                return Err(vm.make_type_error("String.prototype.localeCompare called on null or undefined"));
+                return Err(vm.make_type_error(
+                    "String.prototype.localeCompare called on null or undefined",
+                ));
             }
             let a = vm.format_value(this);
             let b = vm.format_value(args.first().copied().unwrap_or(Value::UNDEFINED));
@@ -922,53 +933,8 @@ pub(crate) fn dispatch_date_and_locale(
             }
         }
         BuiltinId::ArrayToLocaleString => {
-            if this.is_null() || this.is_undefined() {
-                return Err(vm.make_type_error("Array.prototype.toLocaleString called on null or undefined"));
-            }
-            let mut scope = vm.root_scope();
-            let h_this = scope.root(this);
-            let len_v = {
-                let a_len = scope.vm().wk.length;
-                let tv = scope.get(h_this);
-                get_prop_by_atom(scope.vm(), tv, a_len)
-            };
-            let len = (value_to_number(scope.vm(), len_v).max(0.0) as usize).min(1_000_000);
-            let a_to_loc = scope.vm().roots.atoms.intern("toLocaleString");
-            let mut parts = Vec::with_capacity(len.min(64));
-            for i in 0..len {
-                let tv = scope.get(h_this);
-                let elem = read_index(scope.vm(), tv, i);
-                if elem.is_null() || elem.is_undefined() {
-                    parts.push(String::new());
-                    continue;
-                }
-                let h_el = scope.root(elem);
-                let method = get_prop_by_atom(scope.vm(), elem, a_to_loc);
-                let s = if method.is_object() {
-                    let el_now = scope.get(h_el);
-                    let res = scope.vm().call_value(method, el_now, &[])?;
-                    scope.vm().format_value(res)
-                } else {
-                    let el_now = scope.get(h_el);
-                    scope.vm().format_value(el_now)
-                };
-                parts.push(s);
-            }
-            let joined = parts.join(",");
-            alloc_string_val(scope.vm(), &joined)
+            crate::array_generic::builtin_array_to_locale_string(vm, this)
         }
         _ => Err(vm.make_type_error("unsupported date/locale builtin")),
     }
-}
-
-pub(crate) fn read_index(vm: &mut Vm, receiver: Value, idx: usize) -> Value {
-    if let Some(ptr) = receiver.as_ptr().filter(|_| receiver.is_object()) {
-        let kind = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CellHeader)).kind() };
-        if kind == Some(CellKind::Array) {
-            return array_get(vm, ptr, idx);
-        }
-    }
-    let key = idx.to_string();
-    let atom = vm.roots.atoms.intern(&key);
-    get_prop_by_atom(vm, receiver, atom)
 }

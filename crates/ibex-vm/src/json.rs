@@ -26,11 +26,7 @@ pub fn json_parse(vm: &mut Vm, input: &str) -> Result<Value, Value> {
 }
 
 /// Full ECMA-262 `JSON.parse(text, reviver?)` with optional bottom-up `reviver(key, value)`.
-pub fn json_parse_with_reviver(
-    vm: &mut Vm,
-    parsed: Value,
-    reviver: Value,
-) -> Result<Value, Value> {
+pub fn json_parse_with_reviver(vm: &mut Vm, parsed: Value, reviver: Value) -> Result<Value, Value> {
     if !crate::proxy::is_callable(vm, reviver) {
         return Ok(parsed);
     }
@@ -127,18 +123,17 @@ fn internalize_json_property(
     let val = crate::object::get_prop_result(vm, holder, name_atom, None)?;
     let r_val = vm.push_root(val);
     if val.is_object() {
-        let is_arr = crate::es2024_wave2::is_array_es2024(vm, val)
-            .inspect_err(|_| vm.pop_roots(r_val))?;
+        let is_arr =
+            crate::es2024_wave2::is_array_es2024(vm, val).inspect_err(|_| vm.pop_roots(r_val))?;
         if is_arr {
             let v_live = vm.root_at(r_val);
-            let len = crate::array_generic::to_length(vm, v_live)
-                .inspect_err(|_| vm.pop_roots(r_val))?;
+            let len =
+                crate::array_generic::to_length(vm, v_live).inspect_err(|_| vm.pop_roots(r_val))?;
             for i in 0..len {
                 let key_s = i.to_string();
                 let k_atom = vm.roots.atoms.intern(&key_s);
-                let new_el =
-                    internalize_json_property(vm, r_rev, r_val, &key_s, k_atom, depth + 1)
-                        .inspect_err(|_| vm.pop_roots(r_val))?;
+                let new_el = internalize_json_property(vm, r_rev, r_val, &key_s, k_atom, depth + 1)
+                    .inspect_err(|_| vm.pop_roots(r_val))?;
                 let v_live = vm.root_at(r_val);
                 if new_el.is_undefined() {
                     delete_prop_best_effort(vm, v_live, k_atom)
@@ -190,9 +185,8 @@ fn internalize_json_property(
                 }
             };
             for (k_atom, k_str) in keys {
-                let new_el =
-                    internalize_json_property(vm, r_rev, r_val, &k_str, k_atom, depth + 1)
-                        .inspect_err(|_| vm.pop_roots(r_val))?;
+                let new_el = internalize_json_property(vm, r_rev, r_val, &k_str, k_atom, depth + 1)
+                    .inspect_err(|_| vm.pop_roots(r_val))?;
                 let obj_live = vm.root_at(r_val);
                 if new_el.is_undefined() {
                     delete_prop_best_effort(vm, obj_live, k_atom)
@@ -211,7 +205,11 @@ fn internalize_json_property(
     let rev_fn = vm.root_at(r_rev);
     let holder_live = vm.root_at(r_holder);
     let val_live = vm.root_at(r_val);
-    let out = vm.call_value(rev_fn, holder_live, &[Value::from_string(key_ptr), val_live]);
+    let out = vm.call_value(
+        rev_fn,
+        holder_live,
+        &[Value::from_string(key_ptr), val_live],
+    );
     vm.pop_roots(r_val);
     out
 }
@@ -710,10 +708,9 @@ impl<'a> Parser<'a> {
                             && self.bytes[self.pos] == b'\\'
                             && self.bytes[self.pos + 1] == b'u'
                         {
-                            let lo_hex = core::str::from_utf8(
-                                &self.bytes[self.pos + 2..self.pos + 6],
-                            )
-                            .unwrap_or("");
+                            let lo_hex =
+                                core::str::from_utf8(&self.bytes[self.pos + 2..self.pos + 6])
+                                    .unwrap_or("");
                             if lo_hex.bytes().all(|b| b.is_ascii_hexdigit())
                                 && let Ok(lo) = u32::from_str_radix(lo_hex, 16)
                                 && (0xDC00..=0xDFFF).contains(&lo)
@@ -906,7 +903,10 @@ unsafe fn scan_json_string_ascii_sse2(bytes: &[u8]) -> (usize, bool) {
         let mut non_ascii = false;
         while i + 16 <= len {
             let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
-            let lt20 = _mm_andnot_si128(_mm_cmpgt_epi8(v, v_1f), _mm_cmpgt_epi8(v, _mm_set1_epi8(-1)));
+            let lt20 = _mm_andnot_si128(
+                _mm_cmpgt_epi8(v, v_1f),
+                _mm_cmpgt_epi8(v, _mm_set1_epi8(-1)),
+            );
             // Unsigned `< 0x20`: signed byte in `[0, 0x1f]`
             let _ = v_zero;
             let special = _mm_or_si128(
@@ -1094,13 +1094,36 @@ mod tests {
     fn json_parse_number_fast_path_matches_ieee754_exact() {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         let cases = [
-            "0", "-0", "0.0", "-0.0", "1", "-1", "42", "3.14159265358979",
-            "-3.14159265358979", "3.141592653589793", "3.14159265358979323846",
-            "0.1", "0.2", "0.3", "0.000000123456789", "0.0000000000000000000001",
-            "0.00000000000000000000001", "999999999999999", "-999999999999999",
-            "999999999999999.0", "9007199254740991", "9007199254740992",
-            "123456789012345.6", "1.000000000000000", "1.0000000000000001",
-            "123.456789", "-0.0001", "1e10", "-2.5e-7", "1.7976931348623157e308",
+            "0",
+            "-0",
+            "0.0",
+            "-0.0",
+            "1",
+            "-1",
+            "42",
+            "3.14159265358979",
+            "-3.14159265358979",
+            "3.141592653589793",
+            "3.14159265358979323846",
+            "0.1",
+            "0.2",
+            "0.3",
+            "0.000000123456789",
+            "0.0000000000000000000001",
+            "0.00000000000000000000001",
+            "999999999999999",
+            "-999999999999999",
+            "999999999999999.0",
+            "9007199254740991",
+            "9007199254740992",
+            "123456789012345.6",
+            "1.000000000000000",
+            "1.0000000000000001",
+            "123.456789",
+            "-0.0001",
+            "1e10",
+            "-2.5e-7",
+            "1.7976931348623157e308",
         ];
         for s in cases {
             let parsed = json_parse(&mut vm, s).unwrap().as_f64().unwrap();

@@ -512,7 +512,7 @@ pub(crate) fn drain_microtasks_stepped(
                                 .map_err(|_| VmError::OutOfMemory)?;
                         } else {
                             scope.vm().roots.pending_exception = e;
-                            let msg = scope.vm().format_value(e);
+                            let msg = scope.vm().format_thrown(e);
                             return Err(VmError::Thrown(msg));
                         }
                     }

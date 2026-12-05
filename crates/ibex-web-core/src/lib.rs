@@ -54,8 +54,9 @@ pub use ws_bridge::{
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::descriptor::builtin_define_property;
 use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked};
-use ibex_vm::{Vm, VmError, alloc_external_native_fn, register_named_external_native};
-use std::sync::OnceLock;
+use ibex_vm::{
+    ExternalNativeFn, Vm, VmError, alloc_external_native_fn, register_named_external_native,
+};
 
 /// Internal `Vm::web_slots` index assignments (GC-traced, template-relocated, IBS0-persisted).
 pub(crate) const WEB_SLOT_CORE: usize = 0;
@@ -64,34 +65,45 @@ pub(crate) const WEB_SLOT_FETCH: usize = 1;
 #[cfg(feature = "websocket")]
 pub(crate) const WEB_SLOT_WS: usize = 2;
 
-static WEB_CORE_MOD_ID: OnceLock<u16> = OnceLock::new();
-#[cfg(feature = "web-fetch")]
-static WEB_FETCH_MOD_ID: OnceLock<u16> = OnceLock::new();
-#[cfg(feature = "websocket")]
-static WEB_WS_MOD_ID: OnceLock<u16> = OnceLock::new();
 static WEB_CORE_CLASSES_IBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web_core_classes.ibc"));
 
-pub(crate) fn web_core_mod_id() -> u16 {
-    *WEB_CORE_MOD_ID
-        .get_or_init(|| register_named_external_native("ibex-web-core", dispatch_web_core))
+/// Named external native dispatchers for restoring an `IBS0` snapshot with `ibex-web-core`.
+#[allow(unused_mut)]
+pub fn snapshot_natives() -> Vec<(&'static str, ExternalNativeFn)> {
+    let mut out: Vec<(&'static str, ExternalNativeFn)> = vec![("ibex-web-core", dispatch_web_core)];
+    #[cfg(feature = "web-fetch")]
+    out.push(("ibex-web-core/fetch", fetch_bridge::dispatch));
+    #[cfg(feature = "websocket")]
+    out.push(("ibex-web-core/ws", ws_bridge::dispatch));
+    #[cfg(feature = "compression")]
+    out.push(("ibex-web-core/compression", compression::dispatch));
+    #[cfg(feature = "subtle-crypto")]
+    out.push(("ibex-web-core/crypto", subtle_crypto::dispatch));
+    out
+}
+
+pub(crate) fn web_core_mod_id(vm: &mut Vm) -> u16 {
+    register_named_external_native(vm, "ibex-web-core", dispatch_web_core)
 }
 
 #[cfg(feature = "web-fetch")]
-pub(crate) fn web_fetch_mod_id() -> u16 {
-    *WEB_FETCH_MOD_ID.get_or_init(|| {
-        register_named_external_native("ibex-web-core/fetch", fetch_bridge::dispatch)
-    })
+pub(crate) fn web_fetch_mod_id(vm: &mut Vm) -> u16 {
+    register_named_external_native(vm, "ibex-web-core/fetch", fetch_bridge::dispatch)
 }
 
 #[cfg(feature = "websocket")]
-pub(crate) fn web_ws_mod_id() -> u16 {
-    *WEB_WS_MOD_ID
-        .get_or_init(|| register_named_external_native("ibex-web-core/ws", ws_bridge::dispatch))
+pub(crate) fn web_ws_mod_id(vm: &mut Vm) -> u16 {
+    register_named_external_native(vm, "ibex-web-core/ws", ws_bridge::dispatch)
 }
 
-fn dispatch_web_core(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result<Value, Value> {
-    let mod_id = web_core_mod_id();
+fn dispatch_web_core(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+    op: u16,
+) -> Result<Value, Value> {
+    let mod_id = web_core_mod_id(vm);
     match op {
         1..=19 => dom_exception::dispatch(vm, this_val, args, op),
         20..=39 => text_codec::dispatch(vm, this_val, args, op),
@@ -101,7 +113,12 @@ fn dispatch_web_core(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> R
     }
 }
 
-pub(crate) fn def_val(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> Result<(), VmError> {
+pub(crate) fn def_val(
+    vm: &mut Vm,
+    target: HeapPtr32,
+    name: &str,
+    val: Value,
+) -> Result<(), VmError> {
     let atom = vm.roots.atoms.intern(name);
     put_own_prop_unchecked(vm, target, atom, val).map_err(|_| VmError::OutOfMemory)
 }
@@ -136,12 +153,11 @@ pub(crate) fn def_accessor(
     let saved = vm.push_root(Value::from_object(target));
     let getter = match get_op {
         Some(op) => {
-            let p = alloc_external_native_fn(vm, &format!("get {name}"), mod_id, op).map_err(
-                |_| {
+            let p =
+                alloc_external_native_fn(vm, &format!("get {name}"), mod_id, op).map_err(|_| {
                     vm.pop_roots(saved);
                     VmError::OutOfMemory
-                },
-            )?;
+                })?;
             Value::from_object(p)
         }
         None => Value::UNDEFINED,
@@ -149,12 +165,11 @@ pub(crate) fn def_accessor(
     let r_get = vm.push_root(getter);
     let setter = match set_op {
         Some(op) => {
-            let p = alloc_external_native_fn(vm, &format!("set {name}"), mod_id, op).map_err(
-                |_| {
+            let p =
+                alloc_external_native_fn(vm, &format!("set {name}"), mod_id, op).map_err(|_| {
                     vm.pop_roots(saved);
                     VmError::OutOfMemory
-                },
-            )?;
+                })?;
             Value::from_object(p)
         }
         None => Value::UNDEFINED,
@@ -170,25 +185,37 @@ pub(crate) fn def_accessor(
     if get_op.is_some() {
         let a_get = vm.roots.atoms.intern("get");
         let g_live = vm.root_at(r_get);
-        put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_get, g_live)
-            .map_err(|_| {
+        put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_get, g_live).map_err(
+            |_| {
                 vm.pop_roots(saved);
                 VmError::OutOfMemory
-            })?;
+            },
+        )?;
     }
     if set_op.is_some() {
         let a_set = vm.roots.atoms.intern("set");
         let s_live = vm.root_at(r_set);
-        put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_set, s_live)
-            .map_err(|_| {
+        put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_set, s_live).map_err(
+            |_| {
                 vm.pop_roots(saved);
                 VmError::OutOfMemory
-            })?;
+            },
+        )?;
     }
     let a_enum = vm.roots.atoms.intern("enumerable");
     let a_conf = vm.roots.atoms.intern("configurable");
-    let _ = put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_enum, Value::TRUE);
-    let _ = put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_conf, Value::TRUE);
+    let _ = put_own_prop_unchecked(
+        vm,
+        vm.root_at(r_desc).as_ptr().unwrap(),
+        a_enum,
+        Value::TRUE,
+    );
+    let _ = put_own_prop_unchecked(
+        vm,
+        vm.root_at(r_desc).as_ptr().unwrap(),
+        a_conf,
+        Value::TRUE,
+    );
     let key_s = vm.alloc_ascii(name.as_bytes()).map_err(|_| {
         vm.pop_roots(saved);
         VmError::OutOfMemory
@@ -204,7 +231,9 @@ pub(crate) fn def_accessor(
 /// `bridge_obj` privately and returning its internal bridge object.
 pub(crate) fn run_aot_init(vm: &mut Vm, ibc: &[u8], bridge: Value) -> Result<Value, VmError> {
     let saved = vm.push_root(bridge);
-    let ns = vm.run_module(ibc.to_vec()).inspect_err(|_| vm.pop_roots(saved))?;
+    let ns = vm
+        .run_module(ibc.to_vec())
+        .inspect_err(|_| vm.pop_roots(saved))?;
     let r_ns = vm.push_root(ns);
     let a_init = vm.roots.atoms.intern("init");
     let ns_live = vm.root_at(r_ns);
@@ -219,7 +248,7 @@ pub(crate) fn run_aot_init(vm: &mut Vm, ibc: &[u8], bridge: Value) -> Result<Val
 /// `TextDecoder`, `atob`, `btoa`, `URL`, `URLSearchParams`, `Event`, `CustomEvent`,
 /// `EventTarget`, `AbortController`, `AbortSignal`, `Performance`, and `performance`.
 pub fn install(vm: &mut Vm) -> Result<(), VmError> {
-    let mod_id = web_core_mod_id();
+    let mod_id = web_core_mod_id(vm);
     dom_exception::install_dom_exception(vm, mod_id)?;
     text_codec::install_text_codec(vm, mod_id)?;
     url_api::install_url_api(vm, mod_id)?;
@@ -227,13 +256,44 @@ pub fn install(vm: &mut Vm) -> Result<(), VmError> {
     if vm.roots.abort_signal_atom == 0 {
         vm.roots.abort_signal_atom = vm.roots.atoms.alloc_private_atom();
     }
-    let bridge = alloc_object_with_proto(vm, HeapPtr32::NULL, 8).map_err(|_| VmError::OutOfMemory)?;
+    let bridge =
+        alloc_object_with_proto(vm, HeapPtr32::NULL, 8).map_err(|_| VmError::OutOfMemory)?;
     let r_b = vm.push_root(Value::from_object(bridge));
-    def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), "stampSignal", mod_id, abort::OP_CORE_STAMP_SIGNAL)?;
-    def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), "fireAbortHooks", mod_id, abort::OP_CORE_FIRE_ABORT_HOOKS)?;
-    def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), "perfNow", mod_id, abort::OP_CORE_PERF_NOW)?;
-    def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), "timeOrigin", mod_id, abort::OP_CORE_TIME_ORIGIN)?;
-    def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), "makeAbortError", mod_id, abort::OP_CORE_MAKE_ABORT_ERROR)?;
+    def_method(
+        vm,
+        vm.root_at(r_b).as_ptr().unwrap(),
+        "stampSignal",
+        mod_id,
+        abort::OP_CORE_STAMP_SIGNAL,
+    )?;
+    def_method(
+        vm,
+        vm.root_at(r_b).as_ptr().unwrap(),
+        "fireAbortHooks",
+        mod_id,
+        abort::OP_CORE_FIRE_ABORT_HOOKS,
+    )?;
+    def_method(
+        vm,
+        vm.root_at(r_b).as_ptr().unwrap(),
+        "perfNow",
+        mod_id,
+        abort::OP_CORE_PERF_NOW,
+    )?;
+    def_method(
+        vm,
+        vm.root_at(r_b).as_ptr().unwrap(),
+        "timeOrigin",
+        mod_id,
+        abort::OP_CORE_TIME_ORIGIN,
+    )?;
+    def_method(
+        vm,
+        vm.root_at(r_b).as_ptr().unwrap(),
+        "makeAbortError",
+        mod_id,
+        abort::OP_CORE_MAKE_ABORT_ERROR,
+    )?;
     let b_live = vm.root_at(r_b);
     vm.pop_roots(r_b);
 

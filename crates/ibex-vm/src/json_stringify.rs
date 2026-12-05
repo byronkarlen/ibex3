@@ -10,12 +10,12 @@
 
 use crate::json::{write_escaped_ascii, write_i64};
 use crate::object::{alloc_object_with_proto, put_own_prop_unchecked};
-use crate::shape::{
-    PROP_ENUMERABLE, SHAPE_FLAG_DICT, SHAPE_FLAG_HAS_ACCESSOR,
-};
+use crate::shape::{PROP_ENUMERABLE, SHAPE_FLAG_DICT, SHAPE_FLAG_HAS_ACCESSOR};
 use crate::string::{heap_string_to_rust, js_f64_to_string, string_parts};
 use crate::vm::Vm;
-use ibex_heap::{ArrayCell, CellHeader, CellKind, DoubleArrayCell, ObjectCell, SmallValueArrayCell};
+use ibex_heap::{
+    ArrayCell, CellHeader, CellKind, DoubleArrayCell, ObjectCell, SmallValueArrayCell,
+};
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
 pub fn json_stringify(vm: &mut Vm, val: Value) -> Result<Value, Value> {
@@ -193,8 +193,8 @@ pub fn json_stringify_full(
         .inspect_err(|_| vm.pop_roots(saved))?
     {
         let rep_live = vm.root_at(r_rep);
-        let len = crate::array_generic::to_length(vm, rep_live)
-            .inspect_err(|_| vm.pop_roots(saved))?;
+        let len =
+            crate::array_generic::to_length(vm, rep_live).inspect_err(|_| vm.pop_roots(saved))?;
         let mut list: Vec<u32> = Vec::with_capacity((len as usize).min(256));
         for i in 0..len {
             let a_i = vm.roots.atoms.intern(&i.to_string());
@@ -226,11 +226,16 @@ pub fn json_stringify_full(
     let mut space_live = vm.root_at(r_space);
     if let Some(prim) = crate::es2024_ops::unbox_primitive(vm, space_live) {
         if prim.is_number() {
-            let n = crate::coerce::to_number(vm, space_live).inspect_err(|_| vm.pop_roots(saved))?;
+            let n =
+                crate::coerce::to_number(vm, space_live).inspect_err(|_| vm.pop_roots(saved))?;
             space_live = Value::from_f64(n);
         } else if prim.is_string() {
-            let s = crate::coerce::to_string_val(vm, space_live).inspect_err(|_| vm.pop_roots(saved))?;
-            let p = vm.alloc_str(&s).map_err(|_| { vm.pop_roots(saved); vm.make_range_error("out of memory") })?;
+            let s = crate::coerce::to_string_val(vm, space_live)
+                .inspect_err(|_| vm.pop_roots(saved))?;
+            let p = vm.alloc_str(&s).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("out of memory")
+            })?;
             space_live = Value::from_string(p);
         }
     }
@@ -281,10 +286,12 @@ pub fn json_stringify_full(
     let a_empty = vm.roots.atoms.intern("");
     let a_to_json = vm.roots.atoms.intern("toJSON");
     let v0 = vm.root_at(saved);
-    put_own_prop_unchecked(vm, vm.root_at(r_wrap).as_ptr().unwrap(), a_empty, v0).map_err(|_| {
-        vm.pop_roots(saved);
-        vm.make_range_error("out of memory")
-    })?;
+    put_own_prop_unchecked(vm, vm.root_at(r_wrap).as_ptr().unwrap(), a_empty, v0).map_err(
+        |_| {
+            vm.pop_roots(saved);
+            vm.make_range_error("out of memory")
+        },
+    )?;
     let mut ctx = PrettyCtx {
         rep: rep_mode,
         gap,
@@ -442,10 +449,22 @@ fn stringify_val_fast(
             return Err(vm.make_type_error("Do not know how to serialize a BigInt"));
         }
         if !converted.is_object() {
-            if let Some(n) = converted.as_f64() { write_number_fast(out, n); return Ok(true); }
-            if converted.is_string() { write_string_fast(vm, converted.as_ptr().unwrap(), out, &mut ctx.all_ascii); return Ok(true); }
-            if let Some(b) = converted.as_bool() { out.extend_from_slice(if b { b"true" } else { b"false" }); return Ok(true); }
-            if converted.is_null() { out.extend_from_slice(b"null"); return Ok(true); }
+            if let Some(n) = converted.as_f64() {
+                write_number_fast(out, n);
+                return Ok(true);
+            }
+            if converted.is_string() {
+                write_string_fast(vm, converted.as_ptr().unwrap(), out, &mut ctx.all_ascii);
+                return Ok(true);
+            }
+            if let Some(b) = converted.as_bool() {
+                out.extend_from_slice(if b { b"true" } else { b"false" });
+                return Ok(true);
+            }
+            if converted.is_null() {
+                out.extend_from_slice(b"null");
+                return Ok(true);
+            }
             return Ok(false);
         }
         // Serialize returned object WITHOUT re-invoking toJSON on it!
@@ -539,7 +558,9 @@ fn stringify_object_fast(
         }
         if prim.is_string() {
             let s = crate::coerce::to_string_val(vm, val)?;
-            if !crate::simd::is_ascii_simd(s.as_bytes()) { ctx.all_ascii = false; }
+            if !crate::simd::is_ascii_simd(s.as_bytes()) {
+                ctx.all_ascii = false;
+            }
             write_escaped_ascii(out, s.as_bytes());
             return Ok(true);
         }
@@ -556,7 +577,11 @@ fn stringify_object_fast(
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::Array) => {
-            if ctx.visiting.iter().any(|&r| vm.root_at(r).as_ptr() == Some(ptr)) {
+            if ctx
+                .visiting
+                .iter()
+                .any(|&r| vm.root_at(r).as_ptr() == Some(ptr))
+            {
                 return Err(vm.make_type_error("Converting circular structure to JSON"));
             }
             let arr_root = vm.push_root(val);
@@ -564,7 +589,8 @@ fn stringify_object_fast(
             out.push(b'[');
             let len = hdr.extra as usize;
             let ek = (hdr.meta >> 16) as u16;
-            let has_props = !unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props }.is_null();
+            let has_props =
+                !unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props }.is_null();
             if ek == 0 && !has_props {
                 let storage = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).storage };
                 let base = vm.heap.cage_base();
@@ -589,7 +615,9 @@ fn stringify_object_fast(
                     }
                     let cur_arr_val = vm.root_at(arr_root);
                     let cur_arr = cur_arr_val.as_ptr().unwrap();
-                    let cur_has_props = !unsafe { (*(vm.heap.ptr_to_raw(cur_arr) as *const ArrayCell)).props }.is_null();
+                    let cur_has_props =
+                        !unsafe { (*(vm.heap.ptr_to_raw(cur_arr) as *const ArrayCell)).props }
+                            .is_null();
                     let elem = if cur_has_props {
                         let a_i = vm.roots.atoms.intern(&i.to_string());
                         match crate::object::get_prop_result(vm, cur_arr_val, a_i, None) {
@@ -616,7 +644,10 @@ fn stringify_object_fast(
                         out.extend_from_slice(if b { b"true" } else { b"false" });
                         continue;
                     }
-                    if elem.is_null() || elem.is_undefined() || elem.is_symbol() || elem.is_host_cap()
+                    if elem.is_null()
+                        || elem.is_undefined()
+                        || elem.is_symbol()
+                        || elem.is_host_cap()
                     {
                         out.extend_from_slice(b"null");
                         continue;
@@ -638,7 +669,11 @@ fn stringify_object_fast(
             Ok(true)
         }
         Some(CellKind::Object) => {
-            if ctx.visiting.iter().any(|&r| vm.root_at(r).as_ptr() == Some(ptr)) {
+            if ctx
+                .visiting
+                .iter()
+                .any(|&r| vm.root_at(r).as_ptr() == Some(ptr))
+            {
                 return Err(vm.make_type_error("Converting circular structure to JSON"));
             }
             let obj_root = vm.push_root(val);
@@ -735,7 +770,8 @@ fn stringify_object_fast(
                         let res = if key_slice.len() <= key_stack.len() {
                             let klen = key_slice.len();
                             key_stack[..klen].copy_from_slice(key_slice.as_bytes());
-                            let kstr = unsafe { core::str::from_utf8_unchecked(&key_stack[..klen]) };
+                            let kstr =
+                                unsafe { core::str::from_utf8_unchecked(&key_stack[..klen]) };
                             stringify_val_fast(vm, v, KeyArg::Str(kstr), out, ctx)
                         } else {
                             let owned = key_slice.to_owned();
@@ -830,7 +866,11 @@ fn stringify_object_fast(
             if crate::proxy::is_callable(vm, val) {
                 return Ok(false);
             }
-            if ctx.visiting.iter().any(|&r| vm.root_at(r).as_ptr() == Some(ptr)) {
+            if ctx
+                .visiting
+                .iter()
+                .any(|&r| vm.root_at(r).as_ptr() == Some(ptr))
+            {
                 return Err(vm.make_type_error("Converting circular structure to JSON"));
             }
             let is_arr = crate::es2024_wave2::is_array_es2024(vm, val)?;
@@ -840,7 +880,9 @@ fn stringify_object_fast(
                 let len = crate::array_generic::to_length(vm, vm.root_at(p_root))?;
                 out.push(b'[');
                 for i in 0..len {
-                    if i > 0 { out.push(b','); }
+                    if i > 0 {
+                        out.push(b',');
+                    }
                     let a_i = vm.roots.atoms.intern(&i.to_string());
                     let elem = crate::object::get_prop_result(vm, vm.root_at(p_root), a_i, None)?;
                     if !stringify_val_fast(vm, elem, KeyArg::Index(i as usize), out, ctx)? {
@@ -857,13 +899,20 @@ fn stringify_object_fast(
                 let mut first = true;
                 for i in 0..klen {
                     let kv = crate::array::array_get(vm, vm.root_at(kr).as_ptr().unwrap(), i);
-                    if !kv.is_string() { continue; }
-                    let kstr = unsafe { heap_string_to_rust(vm.heap.cage_base(), kv.as_ptr().unwrap()) };
+                    if !kv.is_string() {
+                        continue;
+                    }
+                    let kstr =
+                        unsafe { heap_string_to_rust(vm.heap.cage_base(), kv.as_ptr().unwrap()) };
                     let atom = vm.roots.atoms.intern(&kstr);
                     let v = crate::object::get_prop_result(vm, vm.root_at(p_root), atom, None)?;
                     let prefix_len = out.len();
-                    if !first { out.push(b','); }
-                    if !crate::simd::is_ascii_simd(kstr.as_bytes()) { ctx.all_ascii = false; }
+                    if !first {
+                        out.push(b',');
+                    }
+                    if !crate::simd::is_ascii_simd(kstr.as_bytes()) {
+                        ctx.all_ascii = false;
+                    }
                     write_escaped_ascii(out, kstr.as_bytes());
                     out.push(b':');
                     if stringify_val_fast(vm, v, KeyArg::Str(&kstr), out, ctx)? {
@@ -1036,7 +1085,9 @@ fn stringify_prop_general(
                 for i in 0..klen {
                     let kv = crate::array::array_get(vm, kp, i);
                     if kv.is_string() {
-                        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), kv.as_ptr().unwrap()) };
+                        let s = unsafe {
+                            heap_string_to_rust(vm.heap.cage_base(), kv.as_ptr().unwrap())
+                        };
                         let a = vm.roots.atoms.intern(&s);
                         v.push((a, s));
                     }

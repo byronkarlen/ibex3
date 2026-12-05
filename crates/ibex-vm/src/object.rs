@@ -223,6 +223,11 @@ pub fn freeze_intrinsic(vm: &mut Vm, ptr: HeapPtr32) {
                     }
                 }
             }
+            // An intrinsic's prototype is an intrinsic too (e.g. %TypedArray%.prototype).
+            let proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).proto };
+            if !proto.is_null() && proto != vm.roots.intrinsics.global_obj {
+                freeze_intrinsic(vm, proto);
+            }
         }
         Some(CellKind::NativeFn) => {
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
@@ -415,6 +420,17 @@ pub fn put_own_prop_unchecked(
     atom: u32,
     val: Value,
 ) -> Result<(), OutOfMemory> {
+    put_own_prop_with_attrs(vm, target, atom, val, PROP_DEFAULT)
+}
+
+/// Unchecked own-property define/set with explicit property attributes.
+pub fn put_own_prop_with_attrs(
+    vm: &mut Vm,
+    target: HeapPtr32,
+    atom: u32,
+    val: Value,
+    attrs: u8,
+) -> Result<(), OutOfMemory> {
     vm.sync_atom_aux_bytes()?;
     let hdr = unsafe { *(vm.heap.ptr_to_raw(target) as *const CellHeader) };
     let obj_ptr = match hdr.kind() {
@@ -424,47 +440,41 @@ pub fn put_own_prop_unchecked(
             let h_val = scope.root(val);
             let p = ensure_aux_props(scope.vm(), target)?;
             let v_live = scope.get(h_val);
-            return put_own_prop_unchecked(scope.vm(), p, atom, v_live);
+            return put_own_prop_with_attrs(scope.vm(), p, atom, v_live, attrs);
         }
         _ => return Ok(()),
     };
-
     let shape_id = unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *const ObjectCell)).header.extra };
     let is_proto = vm.shapes.is_proto(shape_id);
     if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
-        return write_own_slot(vm, obj_ptr, desc.slot, val);
+        if desc.attrs != attrs {
+            let new_shape = vm.shapes.derive_with_updated_attr(shape_id, atom, attrs, 0);
+            unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ObjectCell)).header.extra = new_shape; }
+        }
+        write_own_slot(vm, obj_ptr, desc.slot, val)?;
+        if is_proto && desc.attrs != attrs { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
+        return Ok(());
     }
     if vm.shapes.is_dict(shape_id) {
         let slot = vm.shapes.get(shape_id).prop_count;
         let next_count = slot.checked_add(1).ok_or(OutOfMemory)?;
         let sh = vm.shapes.get_mut(shape_id);
         sh.prop_count = next_count;
-        if let Some(ref mut map) = sh.prop_map {
-            map.insert(atom, crate::shape::PropDesc { slot, attrs: PROP_DEFAULT });
-        }
+        if let Some(ref mut map) = sh.prop_map { map.insert(atom, crate::shape::PropDesc { slot, attrs }); }
         write_own_slot(vm, obj_ptr, slot, val)?;
-        if is_proto {
-            vm.shapes.bump_proto_epoch();
-            vm.sync_epoch_and_caches();
-        }
+        if is_proto { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
         return Ok(());
     }
-    if let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, PROP_DEFAULT) {
+    if let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, attrs) {
         let mut scope = vm.root_scope();
         let h_obj = scope.root(Value::from_object(obj_ptr));
         write_own_slot(scope.vm(), obj_ptr, slot, val)?;
         let obj_live = scope.get_ptr(h_obj);
         let vm = scope.vm();
-        unsafe {
-            (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.extra = new_shape;
-        }
-        if is_proto {
-            vm.shapes.bump_proto_epoch();
-            vm.sync_epoch_and_caches();
-        }
+        unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.extra = new_shape; }
+        if is_proto { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
         Ok(())
     } else {
-        // Transition to dictionary shape (> 64 properties)
         let keys = vm.shapes.own_keys_in_order(shape_id);
         let flags = vm.shapes.get(shape_id).flags;
         let dict_id = vm.shapes.new_dict_shape(flags);
@@ -472,13 +482,8 @@ pub fn put_own_prop_unchecked(
         {
             let sh = vm.shapes.get_mut(dict_id);
             let map = sh.prop_map.as_mut().unwrap();
-            for (k, d) in keys {
-                if d.slot >= next_slot {
-                    next_slot = d.slot + 1;
-                }
-                map.insert(k, d);
-            }
-            map.insert(atom, crate::shape::PropDesc { slot: next_slot, attrs: PROP_DEFAULT });
+            for (k, d) in keys { if d.slot >= next_slot { next_slot = d.slot + 1; } map.insert(k, d); }
+            map.insert(atom, crate::shape::PropDesc { slot: next_slot, attrs });
             sh.prop_count = next_slot + 1;
         }
         let mut scope = vm.root_scope();
@@ -486,13 +491,8 @@ pub fn put_own_prop_unchecked(
         write_own_slot(scope.vm(), obj_ptr, next_slot, val)?;
         let obj_live = scope.get_ptr(h_obj);
         let vm = scope.vm();
-        unsafe {
-            (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.extra = dict_id;
-        }
-        if is_proto {
-            vm.shapes.bump_proto_epoch();
-            vm.sync_epoch_and_caches();
-        }
+        unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.extra = dict_id; }
+        if is_proto { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
         Ok(())
     }
 }
@@ -652,6 +652,11 @@ pub fn get_prop_result(
                 }
                 return Ok(read_own_slot(vm, ptr, desc.slot));
             }
+            let pic = match crate::es2024_ops::boxed_string_key(vm, receiver, atom) {
+                Some((Some(s), idx)) => return crate::es2024_ops::boxed_string_get_index(vm, s, idx),
+                Some((None, _)) => None,
+                None => pic,
+            };
             let proto = unsafe { (*(raw as *const ObjectCell)).proto };
             lookup_proto_chain(vm, receiver, proto, atom, pic, shape_id)
         }
@@ -763,8 +768,7 @@ pub fn get_prop_with_ic(vm: &mut Vm, receiver: Value, atom: u32, pic: Option<&mu
     match get_prop_result(vm, receiver, atom, pic) {
         Ok(v) => v,
         Err(e) => {
-            vm.state.exception = e;
-            vm.state.status = crate::abi::DISPATCH_THROW;
+            vm.record_throw(e);
             Value::UNDEFINED
         }
     }
@@ -784,7 +788,13 @@ fn lookup_proto_chain(
     receiver_shape: u32,
 ) -> Result<Value, Value> {
     let mut all_objects = true;
+    let mut hops = 0u32;
     while !cur.is_null() {
+        hops += 1;
+        if hops == 64 {
+            vm.charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
+            hops = 0;
+        }
         let raw = vm.heap.ptr_to_raw(cur);
         let hdr = unsafe { *(raw as *const CellHeader) };
         if hdr.kind() == Some(CellKind::Object) {
@@ -814,6 +824,9 @@ fn lookup_proto_chain(
                     );
                 }
                 return Ok(read_own_slot(vm, cur, desc.slot));
+            }
+            if let Some((Some(s), idx)) = crate::es2024_ops::boxed_string_key(vm, Value::from_object(cur), atom) {
+                return crate::es2024_ops::boxed_string_get_index(vm, s, idx);
             }
             if atom == vm.wk.proto_key && cur == vm.roots.intrinsics.object_proto {
                 let p = prototype_of(vm, receiver);
@@ -873,6 +886,8 @@ fn lookup_proto_chain(
                 return Ok(array_get(vm, cur, idx));
             }
             cur = arr_proto;
+        } else if hdr.kind() == Some(CellKind::TypedArray) {
+            return crate::typed_array_es2024::ta_get_prop(vm, receiver, cur, atom);
         } else if hdr.kind() == Some(CellKind::Proxy) {
             return crate::collections::proxy_get(vm, cur, atom, receiver);
         } else {
@@ -963,6 +978,10 @@ pub fn put_prop_with_ic(
                 return Ok(());
             }
 
+            if crate::es2024_ops::boxed_string_atom(vm, receiver, atom).is_some() {
+                return Err(vm.make_type_error("cannot assign to read-only property"));
+            }
+
             // Walk prototype chain for inherited accessors or `Object.prototype.__proto__` setter.
             let mut cur = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).proto };
             while !cur.is_null() {
@@ -978,6 +997,9 @@ pub fn put_prop_with_ic(
                                 );
                             }
                             break;
+                        }
+                        if crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom).is_some() {
+                            return Err(vm.make_type_error("cannot assign to read-only property"));
                         }
                         if atom == vm.wk.proto_key && cur == vm.roots.intrinsics.object_proto {
                             if val.is_null() {
@@ -1049,7 +1071,7 @@ pub fn put_prop_with_ic(
                     vm.sync_epoch_and_caches();
                 } else if atom != vm.wk.proto_key
                     && let Some(p) = pic
-                    && slot < inline_cap
+                    && slot < inline_cap as u32
                 {
                     insert_pic(
                         p,
@@ -1225,7 +1247,10 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
         return false;
     }
     let obj_ptr = match hdr.kind() {
-        Some(CellKind::Object) => ptr,
+        Some(CellKind::Object) => {
+            if crate::es2024_ops::boxed_string_atom(vm, receiver, atom).is_some() { return false; }
+            ptr
+        }
         Some(CellKind::TypedArray) => return crate::typed_array_es2024::ta_delete_prop(vm, ptr, atom),
         Some(CellKind::Array) => {
             if atom == vm.wk.length {

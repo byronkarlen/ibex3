@@ -27,7 +27,11 @@ pub fn same_value_zero(vm: &Vm, a: Value, b: Value) -> bool {
     }
     if a.is_string() && b.is_string() {
         return unsafe {
-            heap_strings_equal(vm.heap.cage_base(), a.as_ptr().unwrap(), b.as_ptr().unwrap())
+            heap_strings_equal(
+                vm.heap.cage_base(),
+                a.as_ptr().unwrap(),
+                b.as_ptr().unwrap(),
+            )
         };
     }
     if a.is_bigint() && b.is_bigint() {
@@ -66,7 +70,11 @@ pub fn can_be_held_weakly(vm: &Vm, v: Value) -> bool {
 // =============================================================================
 
 /// @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — RootScope in collection allocations
-pub fn alloc_collection(vm: &mut Vm, kind: CellKind, proto: HeapPtr32) -> Result<HeapPtr32, OutOfMemory> {
+pub fn alloc_collection(
+    vm: &mut Vm,
+    kind: CellKind,
+    proto: HeapPtr32,
+) -> Result<HeapPtr32, OutOfMemory> {
     let mut scope = vm.root_scope();
     let h_proto = scope.root(Value::from_object(proto));
     let flags = if matches!(kind, CellKind::WeakMap | CellKind::WeakSet) {
@@ -83,7 +91,9 @@ pub fn alloc_collection(vm: &mut Vm, kind: CellKind, proto: HeapPtr32) -> Result
         (*ea).pad = 0;
     }
     let h_entries = scope.root(Value::from_cell(entries));
-    let ptr = scope.vm().alloc_gc(core::mem::size_of::<CollectionCell>())?;
+    let ptr = scope
+        .vm()
+        .alloc_gc(core::mem::size_of::<CollectionCell>())?;
     let proto_live = scope.get_ptr(h_proto);
     let entries_live = scope.get_ptr(h_entries);
     unsafe {
@@ -99,7 +109,11 @@ pub fn alloc_collection(vm: &mut Vm, kind: CellKind, proto: HeapPtr32) -> Result
     Ok(ptr)
 }
 
-fn ensure_entries_cap(vm: &mut Vm, col_ptr: HeapPtr32, need: u32) -> Result<HeapPtr32, OutOfMemory> {
+fn ensure_entries_cap(
+    vm: &mut Vm,
+    col_ptr: HeapPtr32,
+    need: u32,
+) -> Result<HeapPtr32, OutOfMemory> {
     let mut scope = vm.root_scope();
     let h_col = scope.root(Value::from_object(col_ptr));
     let (entries, is_weak) = unsafe {
@@ -118,6 +132,19 @@ fn ensure_entries_cap(vm: &mut Vm, col_ptr: HeapPtr32, need: u32) -> Result<Heap
     if need <= cap {
         return Ok(entries);
     }
+    if is_weak && !entries.is_null() {
+        // Compact before growing; grow only when live entries still fill half the table.
+        let col_live = scope.get_ptr(h_col);
+        let live = compact_weak_entries(scope.vm(), col_live, entries);
+        if live + (need - len) <= cap && live <= cap / 2 {
+            return Ok(entries);
+        }
+    }
+    let len = if entries.is_null() {
+        0
+    } else {
+        unsafe { (*(scope.vm_ref().heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len }
+    };
     let new_cap = (cap * 2).max(8).max(need);
     let new_entries = scope.vm().alloc_gc(sv_array_size(new_cap))?;
     let col_live = scope.get_ptr(h_col);
@@ -144,6 +171,37 @@ fn ensure_entries_cap(vm: &mut Vm, col_ptr: HeapPtr32, need: u32) -> Result<Heap
     Ok(new_entries)
 }
 
+fn compact_weak_entries(vm: &mut Vm, col: HeapPtr32, entries: HeapPtr32) -> u32 {
+    unsafe {
+        let stride = match (*(vm.heap.ptr_to_raw(col) as *const CellHeader)).kind() {
+            Some(CellKind::WeakMap) => 2,
+            _ => 1,
+        };
+        let raw = vm.heap.ptr_to_raw(entries);
+        let ea = raw as *mut SmallValueArrayCell;
+        let len = (*ea).len as usize;
+        let slots = core::slice::from_raw_parts_mut(
+            raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+            len,
+        );
+        let mut kept = 0;
+        let mut i = 0;
+        while i + stride <= len {
+            if slots[i] != SmallValue::EMPTY {
+                slots.copy_within(i..i + stride, kept);
+                kept += stride;
+            }
+            i += stride;
+        }
+        slots[kept..].fill(SmallValue::EMPTY);
+        (*ea).len = kept as u32;
+        (*(vm.heap.ptr_to_raw(col) as *mut CollectionCell))
+            .header
+            .extra = (kept / stride) as u32;
+        kept as u32
+    }
+}
+
 fn check_collection_kind(vm: &Vm, val: Value, expected: CellKind) -> Option<HeapPtr32> {
     if let Some(p) = val.as_ptr()
         && val.is_object()
@@ -157,7 +215,11 @@ fn check_collection_kind(vm: &Vm, val: Value, expected: CellKind) -> Option<Heap
 }
 
 pub fn collection_size(vm: &Vm, col_ptr: HeapPtr32) -> u32 {
-    unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).header.extra }
+    unsafe {
+        (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell))
+            .header
+            .extra
+    }
 }
 
 pub fn map_get(vm: &Vm, col_ptr: HeapPtr32, key: Value) -> Option<Value> {
@@ -189,7 +251,13 @@ pub fn map_get(vm: &Vm, col_ptr: HeapPtr32, key: Value) -> Option<Value> {
     None
 }
 
-pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak: bool) -> Result<(), OutOfMemory> {
+pub fn map_set(
+    vm: &mut Vm,
+    col_ptr: HeapPtr32,
+    key: Value,
+    val: Value,
+    is_weak: bool,
+) -> Result<(), OutOfMemory> {
     let mut scope = vm.root_scope();
     let h_col = scope.root(Value::from_object(col_ptr));
     let h_key = scope.root(key);
@@ -204,30 +272,45 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
 
     let col_live = scope.get_ptr(h_col);
     let key_live = scope.get(h_key);
-    let entries = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
+    let entries =
+        unsafe { (*(scope.vm_ref().heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
     if !entries.is_null() {
-        let found_idx: Option<usize> = match crate::collection_hash::hash_probe(scope.vm_ref(), col_live, key_live) {
-            Some(Ok(idx)) => Some(idx),
-            Some(Err(_)) => None,
-            None => {
-                let len = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len as usize };
-                let mut hit: Option<usize> = None;
-                let mut i = 0;
-                while i + 2 <= len {
-                    let sv_k = unsafe {
-                        *((scope.vm_ref().heap.ptr_to_raw(entries).add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(i))
+        let found_idx: Option<usize> =
+            match crate::collection_hash::hash_probe(scope.vm_ref(), col_live, key_live) {
+                Some(Ok(idx)) => Some(idx),
+                Some(Err(_)) => None,
+                None => {
+                    let len = unsafe {
+                        (*(scope.vm_ref().heap.ptr_to_raw(entries) as *const SmallValueArrayCell))
+                            .len as usize
                     };
-                    if sv_k != SmallValue::EMPTY
-                        && same_value_zero(scope.vm_ref(), scope.vm_ref().unpack_small_value(sv_k), key_live)
-                    {
-                        hit = Some(i);
-                        break;
+                    let mut hit: Option<usize> = None;
+                    let mut i = 0;
+                    while i + 2 <= len {
+                        let sv_k = unsafe {
+                            *((scope
+                                .vm_ref()
+                                .heap
+                                .ptr_to_raw(entries)
+                                .add(core::mem::size_of::<SmallValueArrayCell>())
+                                as *const SmallValue)
+                                .add(i))
+                        };
+                        if sv_k != SmallValue::EMPTY
+                            && same_value_zero(
+                                scope.vm_ref(),
+                                scope.vm_ref().unpack_small_value(sv_k),
+                                key_live,
+                            )
+                        {
+                            hit = Some(i);
+                            break;
+                        }
+                        i += 2;
                     }
-                    i += 2;
+                    hit
                 }
-                hit
-            }
-        };
+            };
         if let Some(hit) = found_idx {
             let val_sv = if let Some(hb) = _pre_val_box {
                 SmallValue::from_boxed_double(scope.get_ptr(hb))
@@ -236,9 +319,14 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
             };
             let col_now = scope.get_ptr(h_col);
             let vm = scope.vm();
-            let ent_now = unsafe { (*(vm.heap.ptr_to_raw(col_now) as *const CollectionCell)).entries };
+            let ent_now =
+                unsafe { (*(vm.heap.ptr_to_raw(col_now) as *const CollectionCell)).entries };
             unsafe {
-                let slots = vm.heap.ptr_to_raw(ent_now).add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue;
+                let slots = vm
+                    .heap
+                    .ptr_to_raw(ent_now)
+                    .add(core::mem::size_of::<SmallValueArrayCell>())
+                    as *mut SmallValue;
                 *slots.add(hit + 1) = val_sv;
             }
             vm.heap.write_barrier_sv(ent_now, val_sv);
@@ -291,7 +379,13 @@ pub fn map_set(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, val: Value, is_weak:
     } else {
         let kv_live = scope.get(h_key);
         let col_now = scope.get_ptr(h_col);
-        crate::collection_hash::hash_insert_after_append(scope.vm(), col_now, kv_live, new_entry_idx, 2)?;
+        crate::collection_hash::hash_insert_after_append(
+            scope.vm(),
+            col_now,
+            kv_live,
+            new_entry_idx,
+            2,
+        )?;
     }
     Ok(())
 }
@@ -355,14 +449,20 @@ pub fn set_has(vm: &Vm, col_ptr: HeapPtr32, key: Value) -> bool {
     false
 }
 
-pub fn set_add(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, is_weak: bool) -> Result<(), OutOfMemory> {
+pub fn set_add(
+    vm: &mut Vm,
+    col_ptr: HeapPtr32,
+    key: Value,
+    is_weak: bool,
+) -> Result<(), OutOfMemory> {
     if set_has(vm, col_ptr, key) {
         return Ok(());
     }
     let mut scope = vm.root_scope();
     let h_col = scope.root(Value::from_object(col_ptr));
     let h_key = scope.root(key);
-    let entries = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
+    let entries =
+        unsafe { (*(scope.vm_ref().heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
     let cur_len = if entries.is_null() {
         0u32
     } else {
@@ -391,7 +491,13 @@ pub fn set_add(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, is_weak: bool) -> Re
     } else {
         let kv_live = scope.get(h_key);
         let col_now = scope.get_ptr(h_col);
-        crate::collection_hash::hash_insert_after_append(scope.vm(), col_now, kv_live, new_entry_idx, 1)?;
+        crate::collection_hash::hash_insert_after_append(
+            scope.vm(),
+            col_now,
+            kv_live,
+            new_entry_idx,
+            1,
+        )?;
     }
     Ok(())
 }
@@ -502,8 +608,12 @@ pub fn step_iterator(vm: &mut Vm, cb_id: u32) -> Result<Value, Value> {
                                 return Err(e);
                             }
                         };
-                        array_push(vm, vm.root_at(pr).as_ptr().unwrap(), Value::from_f64(idx as f64))
-                            .map_err(|_| vm.make_range_error("Out of memory"))?;
+                        array_push(
+                            vm,
+                            vm.root_at(pr).as_ptr().unwrap(),
+                            Value::from_f64(idx as f64),
+                        )
+                        .map_err(|_| vm.make_range_error("Out of memory"))?;
                         array_push(vm, vm.root_at(pr).as_ptr().unwrap(), elem)
                             .map_err(|_| vm.make_range_error("Out of memory"))?;
                         let res = vm.root_at(pr);
@@ -738,12 +848,10 @@ pub fn collect_iterable_with_method(
         let mut count = 0usize;
         for ch in s.chars() {
             let mut buf = [0u8; 4];
-            let p = vm
-                .alloc_str(ch.encode_utf8(&mut buf))
-                .map_err(|_| {
-                    vm.pop_roots(saved);
-                    vm.make_range_error("Out of memory")
-                })?;
+            let p = vm.alloc_str(ch.encode_utf8(&mut buf)).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("Out of memory")
+            })?;
             vm.push_root(Value::from_string(p));
             count += 1;
         }
@@ -756,9 +864,7 @@ pub fn collect_iterable_with_method(
         let ptr = live.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
-            Some(CellKind::Array)
-                if is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues) =>
-            {
+            Some(CellKind::Array) if is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues) => {
                 let len = array_len(vm, ptr);
                 let mut res = Vec::with_capacity(len);
                 for i in 0..len {
@@ -771,7 +877,9 @@ pub fn collect_iterable_with_method(
                 if is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues) =>
             {
                 let len = unsafe {
-                    (*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell)).header.extra as usize
+                    (*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell))
+                        .header
+                        .extra as usize
                 };
                 let mut res = Vec::with_capacity(len);
                 for i in 0..len {
@@ -780,9 +888,7 @@ pub fn collect_iterable_with_method(
                 vm.pop_roots(saved);
                 return Ok(res);
             }
-            Some(CellKind::Set)
-                if is_intrinsic_native(vm, iter_fn, BuiltinId::SetValues) =>
-            {
+            Some(CellKind::Set) if is_intrinsic_native(vm, iter_fn, BuiltinId::SetValues) => {
                 let entries =
                     unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).entries };
                 let mut res = Vec::new();
@@ -791,7 +897,8 @@ pub fn collect_iterable_with_method(
                     let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
                     let slots = unsafe {
                         core::slice::from_raw_parts(
-                            raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
+                            raw.add(core::mem::size_of::<SmallValueArrayCell>())
+                                as *const SmallValue,
                             len,
                         )
                     };
@@ -804,9 +911,7 @@ pub fn collect_iterable_with_method(
                 vm.pop_roots(saved);
                 return Ok(res);
             }
-            Some(CellKind::Map)
-                if is_intrinsic_native(vm, iter_fn, BuiltinId::MapEntries) =>
-            {
+            Some(CellKind::Map) if is_intrinsic_native(vm, iter_fn, BuiltinId::MapEntries) => {
                 let entries =
                     unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).entries };
                 let mut pairs = Vec::new();
@@ -815,7 +920,8 @@ pub fn collect_iterable_with_method(
                     let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
                     let slots = unsafe {
                         core::slice::from_raw_parts(
-                            raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
+                            raw.add(core::mem::size_of::<SmallValueArrayCell>())
+                                as *const SmallValue,
                             len,
                         )
                     };
@@ -842,8 +948,12 @@ pub fn collect_iterable_with_method(
                         vm.make_range_error("Out of memory")
                     })?;
                     let pr = vm.push_root(Value::from_object(pair));
-                    if array_push(vm, vm.root_at(pr).as_ptr().unwrap(), vm.root_at(base_r + idx * 2))
-                        .is_err()
+                    if array_push(
+                        vm,
+                        vm.root_at(pr).as_ptr().unwrap(),
+                        vm.root_at(base_r + idx * 2),
+                    )
+                    .is_err()
                         || array_push(
                             vm,
                             vm.root_at(pr).as_ptr().unwrap(),
@@ -944,16 +1054,26 @@ fn populate_collection_es2024(
     let mut scope = vm.root_scope();
     let h_coll = scope.root(coll);
     let h_init = scope.root(init);
-    let a_adder = scope.vm().roots.atoms.intern(if is_map { "set" } else { "add" });
+    let a_adder = scope
+        .vm()
+        .roots
+        .atoms
+        .intern(if is_map { "set" } else { "add" });
     let adder = get_prop_result(scope.vm(), coll, a_adder, None)?;
     if !crate::proxy::is_callable(scope.vm_ref(), adder) {
-        return Err(scope
-            .vm()
-            .make_type_error(if is_map { "Map.prototype.set is not callable" } else { "Set.prototype.add is not callable" }));
+        return Err(scope.vm().make_type_error(if is_map {
+            "Map.prototype.set is not callable"
+        } else {
+            "Set.prototype.add is not callable"
+        }));
     }
     let h_adder = scope.root(adder);
 
-    let a_sym_iter = scope.vm().roots.atoms.intern(&symbol_to_prop_key(SYM_ITERATOR));
+    let a_sym_iter = scope
+        .vm()
+        .roots
+        .atoms
+        .intern(&symbol_to_prop_key(SYM_ITERATOR));
     let iv = scope.get(h_init);
     let iter_method = get_prop_result(scope.vm(), iv, a_sym_iter, None)?;
     if !crate::proxy::is_callable(scope.vm_ref(), iter_method) {
@@ -962,7 +1082,9 @@ fn populate_collection_es2024(
     let iv = scope.get(h_init);
     let iter_obj = scope.vm().call_value(iter_method, iv, &[])?;
     if !iter_obj.is_object() {
-        return Err(scope.vm().make_type_error("Iterator result is not an object"));
+        return Err(scope
+            .vm()
+            .make_type_error("Iterator result is not an object"));
     }
     let h_iter = scope.root(iter_obj);
     let a_next = scope.vm().roots.atoms.intern("next");
@@ -977,14 +1099,19 @@ fn populate_collection_es2024(
     let mut steps = 0usize;
     loop {
         if (steps & 1023) == 1023 {
-            scope.vm().charge_runtime_fuel(1024).map_err(|_| Value::UNDEFINED)?;
+            scope
+                .vm()
+                .charge_runtime_fuel(1024)
+                .map_err(|_| Value::UNDEFINED)?;
         }
         steps += 1;
         let nf = scope.get(h_next);
         let it = scope.get(h_iter);
         let step = scope.vm().call_value(nf, it, &[])?;
         if !step.is_object() {
-            return Err(scope.vm().make_type_error("Iterator result is not an object"));
+            return Err(scope
+                .vm()
+                .make_type_error("Iterator result is not an object"));
         }
         let h_step = scope.root(step);
         let done_v = get_prop_result(scope.vm(), step, a_done, None)?;
@@ -999,7 +1126,9 @@ fn populate_collection_es2024(
             (|| {
                 let entry = scope.get(h_item);
                 if !entry.is_object() {
-                    return Err(scope.vm().make_type_error("Iterator value is not an entry object"));
+                    return Err(scope
+                        .vm()
+                        .make_type_error("Iterator value is not an entry object"));
                 }
                 let k = get_prop_result(scope.vm(), entry, a0, None)?;
                 let h_k = scope.root(k);
@@ -1116,7 +1245,12 @@ pub fn builtin_weakset_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value>
     Ok(out)
 }
 
-pub fn builtin_map_method(vm: &mut Vm, this: Value, args: &[Value], op: u8) -> Result<Value, Value> {
+pub fn builtin_map_method(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+    op: u8,
+) -> Result<Value, Value> {
     let Some(ptr) = check_collection_kind(vm, this, CellKind::Map) else {
         return Err(vm.make_type_error("Map method called on non-Map"));
     };
@@ -1148,7 +1282,8 @@ pub fn builtin_map_method(vm: &mut Vm, this: Value, args: &[Value], op: u8) -> R
             vm.push_root(cb);
             vm.push_root(this_arg);
             let mut idx = 0usize;
-            let mut last_epoch = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).clear_epoch };
+            let mut last_epoch =
+                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).clear_epoch };
             loop {
                 let col = vm.root_at(saved).as_ptr().unwrap();
                 let (entries, cur_epoch) = unsafe {
@@ -1168,27 +1303,40 @@ pub fn builtin_map_method(vm: &mut Vm, this: Value, args: &[Value], op: u8) -> R
                     break;
                 }
                 let (sk, sv) = unsafe {
-                    let s = raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue;
+                    let s =
+                        raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue;
                     (*s.add(idx), *s.add(idx + 1))
                 };
                 idx += 2;
                 if sk != SmallValue::EMPTY {
                     let kv = vm.unpack_small_value(sk);
                     let vv = vm.unpack_small_value(sv);
-                    vm.call_value(vm.root_at(saved + 1), vm.root_at(saved + 2), &[vv, kv, vm.root_at(saved)])?;
+                    vm.call_value(
+                        vm.root_at(saved + 1),
+                        vm.root_at(saved + 2),
+                        &[vv, kv, vm.root_at(saved)],
+                    )?;
                 }
             }
             vm.pop_roots(saved);
             Ok(Value::UNDEFINED)
         }
-        6 => make_iterator_obj(vm, IterKind::MapKeys, this).map_err(|_| vm.make_range_error("Out of memory")),
-        7 => make_iterator_obj(vm, IterKind::MapValues, this).map_err(|_| vm.make_range_error("Out of memory")),
-        8 => make_iterator_obj(vm, IterKind::MapEntries, this).map_err(|_| vm.make_range_error("Out of memory")),
+        6 => make_iterator_obj(vm, IterKind::MapKeys, this)
+            .map_err(|_| vm.make_range_error("Out of memory")),
+        7 => make_iterator_obj(vm, IterKind::MapValues, this)
+            .map_err(|_| vm.make_range_error("Out of memory")),
+        8 => make_iterator_obj(vm, IterKind::MapEntries, this)
+            .map_err(|_| vm.make_range_error("Out of memory")),
         _ => Ok(Value::UNDEFINED),
     }
 }
 
-pub fn builtin_set_method(vm: &mut Vm, this: Value, args: &[Value], op: u8) -> Result<Value, Value> {
+pub fn builtin_set_method(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+    op: u8,
+) -> Result<Value, Value> {
     let Some(ptr) = check_collection_kind(vm, this, CellKind::Set) else {
         return Err(vm.make_type_error("Set method called on non-Set"));
     };
@@ -1214,7 +1362,8 @@ pub fn builtin_set_method(vm: &mut Vm, this: Value, args: &[Value], op: u8) -> R
             vm.push_root(k);
             vm.push_root(this_arg);
             let mut idx = 0usize;
-            let mut last_epoch = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).clear_epoch };
+            let mut last_epoch =
+                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).clear_epoch };
             loop {
                 let col = vm.root_at(saved).as_ptr().unwrap();
                 let (entries, cur_epoch) = unsafe {
@@ -1234,24 +1383,36 @@ pub fn builtin_set_method(vm: &mut Vm, this: Value, args: &[Value], op: u8) -> R
                     break;
                 }
                 let sv = unsafe {
-                    *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(idx)
+                    *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
+                        .add(idx)
                 };
                 idx += 1;
                 if sv != SmallValue::EMPTY {
                     let vv = vm.unpack_small_value(sv);
-                    vm.call_value(vm.root_at(saved + 1), vm.root_at(saved + 2), &[vv, vv, vm.root_at(saved)])?;
+                    vm.call_value(
+                        vm.root_at(saved + 1),
+                        vm.root_at(saved + 2),
+                        &[vv, vv, vm.root_at(saved)],
+                    )?;
                 }
             }
             vm.pop_roots(saved);
             Ok(Value::UNDEFINED)
         }
-        5 => make_iterator_obj(vm, IterKind::SetValues, this).map_err(|_| vm.make_range_error("Out of memory")),
-        6 => make_iterator_obj(vm, IterKind::SetEntries, this).map_err(|_| vm.make_range_error("Out of memory")),
+        5 => make_iterator_obj(vm, IterKind::SetValues, this)
+            .map_err(|_| vm.make_range_error("Out of memory")),
+        6 => make_iterator_obj(vm, IterKind::SetEntries, this)
+            .map_err(|_| vm.make_range_error("Out of memory")),
         _ => Ok(Value::UNDEFINED),
     }
 }
 
-pub fn builtin_weakmap_method(vm: &mut Vm, this: Value, args: &[Value], op: u8) -> Result<Value, Value> {
+pub fn builtin_weakmap_method(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+    op: u8,
+) -> Result<Value, Value> {
     let Some(ptr) = check_collection_kind(vm, this, CellKind::WeakMap) else {
         return Err(vm.make_type_error("WeakMap method called on non-WeakMap"));
     };
@@ -1273,13 +1434,22 @@ pub fn builtin_weakmap_method(vm: &mut Vm, this: Value, args: &[Value], op: u8) 
             vm.pop_roots(saved);
             Ok(out)
         }
-        2 => Ok(Value::from_bool(can_be_held_weakly(vm, k) && map_get(vm, ptr, k).is_some())),
-        3 => Ok(Value::from_bool(can_be_held_weakly(vm, k) && map_delete(vm, ptr, k))),
+        2 => Ok(Value::from_bool(
+            can_be_held_weakly(vm, k) && map_get(vm, ptr, k).is_some(),
+        )),
+        3 => Ok(Value::from_bool(
+            can_be_held_weakly(vm, k) && map_delete(vm, ptr, k),
+        )),
         _ => Ok(Value::UNDEFINED),
     }
 }
 
-pub fn builtin_weakset_method(vm: &mut Vm, this: Value, args: &[Value], op: u8) -> Result<Value, Value> {
+pub fn builtin_weakset_method(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+    op: u8,
+) -> Result<Value, Value> {
     let Some(ptr) = check_collection_kind(vm, this, CellKind::WeakSet) else {
         return Err(vm.make_type_error("WeakSet method called on non-WeakSet"));
     };
@@ -1295,8 +1465,12 @@ pub fn builtin_weakset_method(vm: &mut Vm, this: Value, args: &[Value], op: u8) 
             vm.pop_roots(saved);
             Ok(out)
         }
-        1 => Ok(Value::from_bool(can_be_held_weakly(vm, k) && set_has(vm, ptr, k))),
-        2 => Ok(Value::from_bool(can_be_held_weakly(vm, k) && set_delete(vm, ptr, k))),
+        1 => Ok(Value::from_bool(
+            can_be_held_weakly(vm, k) && set_has(vm, ptr, k),
+        )),
+        2 => Ok(Value::from_bool(
+            can_be_held_weakly(vm, k) && set_delete(vm, ptr, k),
+        )),
         _ => Ok(Value::UNDEFINED),
     }
 }

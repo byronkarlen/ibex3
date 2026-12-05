@@ -11,8 +11,8 @@ use crate::abi::{
 use crate::builtins::BuiltinId;
 use crate::object::{
     alloc_array, alloc_object_with_proto, array_delete, array_get, array_has, array_push,
-    array_set, delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic,
-    js_strict_eq, put_prop_with_ic, value_to_array_index, write_own_slot,
+    array_set, delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic, js_strict_eq,
+    put_prop_with_ic, value_to_array_index, write_own_slot,
 };
 use crate::string::value_to_bool;
 use crate::vm::{DEFAULT_FUEL_SLICE, Vm};
@@ -31,12 +31,18 @@ unsafe fn vm_from_state<'a>(state: *mut VmState) -> &'a mut Vm {
 
 #[inline(always)]
 fn set_throw(vm: &mut Vm, exc: Value) {
-    if vm.heap.is_poisoned() || vm.roots.atoms.is_oom() {
-        vm.state.status = DISPATCH_OOM;
-        return;
+    vm.record_throw(exc);
+}
+
+fn settle_slow_call(vm: &mut Vm, res: Result<Value, Value>) -> u64 {
+    match res {
+        Ok(_) if vm.end_turn_if_spent() => Value::UNDEFINED.raw(),
+        Ok(v) => v.raw(),
+        Err(exc) => {
+            vm.record_throw(exc);
+            Value::UNDEFINED.raw()
+        }
     }
-    vm.state.exception = exc;
-    vm.state.status = DISPATCH_THROW;
 }
 
 #[unsafe(no_mangle)]
@@ -176,7 +182,8 @@ pub unsafe extern "C" fn ibex_slow_abstract_eq(state: *mut VmState, a: u64, b: u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_lt(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
     let vm = unsafe { vm_from_state(state) };
-    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Lt) {
+    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Lt)
+    {
         Ok(b) => b as u32,
         Err(exc) => {
             set_throw(vm, exc);
@@ -188,7 +195,8 @@ pub unsafe extern "C" fn ibex_slow_lt(state: *mut VmState, a_raw: u64, b_raw: u6
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_le(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
     let vm = unsafe { vm_from_state(state) };
-    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Le) {
+    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Le)
+    {
         Ok(b) => b as u32,
         Err(exc) => {
             set_throw(vm, exc);
@@ -200,7 +208,8 @@ pub unsafe extern "C" fn ibex_slow_le(state: *mut VmState, a_raw: u64, b_raw: u6
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_gt(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
     let vm = unsafe { vm_from_state(state) };
-    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Gt) {
+    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Gt)
+    {
         Ok(b) => b as u32,
         Err(exc) => {
             set_throw(vm, exc);
@@ -212,7 +221,8 @@ pub unsafe extern "C" fn ibex_slow_gt(state: *mut VmState, a_raw: u64, b_raw: u6
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_ge(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
     let vm = unsafe { vm_from_state(state) };
-    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Ge) {
+    match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Ge)
+    {
         Ok(b) => b as u32,
         Err(exc) => {
             set_throw(vm, exc);
@@ -447,7 +457,11 @@ pub unsafe extern "C" fn ibex_slow_new_array_buf(state: *mut VmState, tmpl_id: u
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_slow_array_push(state: *mut VmState, arr_raw: u64, val_raw: u64) -> i32 {
+pub unsafe extern "C" fn ibex_slow_array_push(
+    state: *mut VmState,
+    arr_raw: u64,
+    val_raw: u64,
+) -> i32 {
     let vm = unsafe { vm_from_state(state) };
     let arr = Value(arr_raw);
     if !arr.is_object() {
@@ -511,9 +525,9 @@ pub unsafe extern "C" fn ibex_slow_get_global_by_id(
             .cloned()
             .unwrap_or_default();
         let proto = vm.roots.intrinsics.reference_error_proto;
-        let err = vm.make_error_with_proto(proto, "ReferenceError", &format!("{name} is not defined"));
-        vm.state.exception = err;
-        vm.state.status = crate::abi::DISPATCH_THROW;
+        let err =
+            vm.make_error_with_proto(proto, "ReferenceError", &format!("{name} is not defined"));
+        set_throw(vm, err);
         return Value::UNDEFINED.raw();
     }
     let pic_ref = if pic.is_null() {
@@ -596,7 +610,11 @@ pub unsafe extern "C" fn ibex_slow_put_own_slot(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64, key_raw: u64) -> u64 {
+pub unsafe extern "C" fn ibex_slow_get_by_val(
+    state: *mut VmState,
+    obj_raw: u64,
+    key_raw: u64,
+) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     let obj = Value(obj_raw);
     let key = Value(key_raw);
@@ -631,7 +649,9 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64,
                 if vm.shapes.proto_epoch == epoch_before {
                     let e = tmp.entries[0];
                     if e.shape_id == sh && (e.kind_epoch & 0xff) == crate::abi::PIC_OWN_INLINE {
-                        let h = ((sh.wrapping_mul(2654435761)) ^ (key_ptr.raw().wrapping_mul(40503))) & 63;
+                        let h = ((sh.wrapping_mul(2654435761))
+                            ^ (key_ptr.raw().wrapping_mul(40503)))
+                            & 63;
                         vm.by_val_get[h as usize] = crate::abi::ByValEntry {
                             shape_id: sh,
                             key_str: key_ptr.raw(),
@@ -643,7 +663,8 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(state: *mut VmState, obj_raw: u64,
                 return res.raw();
             }
             Some(CellKind::Array) => {
-                let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+                let props =
+                    unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
                 if props.is_null()
                     && let Some(idx) = value_to_array_index(vm, key)
                     && array_has(vm, ptr, idx)
@@ -733,10 +754,15 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                     set_throw(vm, err);
                     return 1;
                 }
-                let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+                let props =
+                    unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
                 let has_own_prop = if !props.is_null() {
                     let atom = crate::collections::prop_key_to_atom(vm, key);
-                    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+                    let ps = unsafe {
+                        (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
+                            .header
+                            .extra
+                    };
                     vm.shapes.lookup(ps, atom).is_some()
                 } else {
                     false
@@ -821,7 +847,8 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
             if hdr.is_frozen_cell() {
                 return 0;
             }
-            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+            let props =
+                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
             if props.is_null() {
                 return array_delete(vm, ptr, idx).unwrap_or(true) as u32;
             }
@@ -1043,12 +1070,18 @@ pub unsafe extern "C" fn ibex_slow_call_native(
                 };
                 let bid = BuiltinId::from_u32(extra);
                 if bid.requires_new() {
-                    Err(scope.vm().make_type_error("Class constructor cannot be invoked without 'new'"))
+                    Err(scope
+                        .vm()
+                        .make_type_error("Class constructor cannot be invoked without 'new'"))
                 } else {
-                    scope.vm().dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
+                    scope
+                        .vm()
+                        .dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
                 }
             }
-            Some(CellKind::Proxy) => crate::collections::proxy_apply(scope.vm(), ptr, live_this, live_args),
+            Some(CellKind::Proxy) => {
+                crate::collections::proxy_apply(scope.vm(), ptr, live_this, live_args)
+            }
             Some(CellKind::Closure) => scope.vm().call_value(live_callee, live_this, live_args),
             _ => Err(scope.vm().make_type_error("value is not a function")),
         }
@@ -1133,7 +1166,9 @@ pub unsafe extern "C" fn ibex_slow_construct(
             &heap_args
         };
         if bid == BuiltinId::StringCtor && live_args.first().is_some_and(|v| v.is_symbol()) {
-            let err = scope.vm().make_type_error("Cannot convert a Symbol value to a string");
+            let err = scope
+                .vm()
+                .make_type_error("Cannot convert a Symbol value to a string");
             set_throw(scope.vm(), err);
             return Value::UNDEFINED.raw();
         }
@@ -1144,8 +1179,16 @@ pub unsafe extern "C" fn ibex_slow_construct(
         } else if bid == BuiltinId::DateCtor {
             crate::date::construct_date_obj(scope.vm(), live_args)
         } else if bid == BuiltinId::BoundCallback {
-            if let Some(crate::vm::BoundCallback::BoundFn { target, preset_args, .. }) =
-                scope.vm_ref().roots.bound_callbacks.get(bound_cap as usize).cloned()
+            if let Some(crate::vm::BoundCallback::BoundFn {
+                target,
+                preset_args,
+                ..
+            }) = scope
+                .vm_ref()
+                .roots
+                .bound_callbacks
+                .get(bound_cap as usize)
+                .cloned()
             {
                 let mut combined = preset_args;
                 combined.extend_from_slice(live_args);
@@ -1154,7 +1197,9 @@ pub unsafe extern "C" fn ibex_slow_construct(
                 Err(scope.vm().make_type_error("value is not a constructor"))
             }
         } else {
-            scope.vm().dispatch_native(bid, aux, name_str, Value::UNDEFINED, live_args, bound_cap)
+            scope
+                .vm()
+                .dispatch_native(bid, aux, name_str, Value::UNDEFINED, live_args, bound_cap)
         };
         let res = match res {
             Ok(v)
@@ -1167,18 +1212,7 @@ pub unsafe extern "C" fn ibex_slow_construct(
             }
             other => other,
         };
-        return match res {
-            Ok(v) => v.raw(),
-            Err(exc) => {
-                let vm = scope.vm();
-                if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
-                    vm.state.status = DISPATCH_BUDGET;
-                } else if vm.state.status != DISPATCH_OOM {
-                    set_throw(vm, exc);
-                }
-                Value::UNDEFINED.raw()
-            }
-        };
+        return settle_slow_call(scope.vm(), res);
     }
     if hdr.kind() == Some(CellKind::Closure) {
         let callee_v = scope.get(h_callee);
@@ -1214,19 +1248,8 @@ pub unsafe extern "C" fn ibex_slow_construct(
         scope.vm().construct_targets.pop();
         scope.vm().pop_roots(nt_root);
         let inst_live = scope.get(h_inst);
-        return match res {
-            Ok(v) if v.is_object() => v.raw(),
-            Ok(_) => inst_live.raw(),
-            Err(exc) => {
-                let vm = scope.vm();
-                if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
-                    vm.state.status = DISPATCH_BUDGET;
-                } else if vm.state.status != DISPATCH_OOM {
-                    set_throw(vm, exc);
-                }
-                Value::UNDEFINED.raw()
-            }
-        };
+        let mapped = res.map(|v| if v.is_object() { v } else { inst_live });
+        return settle_slow_call(scope.vm(), mapped);
     }
     let err = scope.vm().make_type_error("constructor is not a function");
     set_throw(scope.vm(), err);
@@ -1261,26 +1284,10 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
         &heap_args
     };
     let bid = BuiltinId::from_u32(builtin_id);
-    let res = scope.vm().dispatch_native(
-        bid,
-        0,
-        HeapPtr32::NULL,
-        Value::UNDEFINED,
-        live_args,
-        0,
-    );
-    match res {
-        Ok(v) => v.raw(),
-        Err(exc) => {
-            let vm = scope.vm();
-            if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
-                vm.state.status = DISPATCH_BUDGET;
-            } else if vm.state.status != DISPATCH_OOM {
-                set_throw(vm, exc);
-            }
-            Value::UNDEFINED.raw()
-        }
-    }
+    let res = scope
+        .vm()
+        .dispatch_native(bid, 0, HeapPtr32::NULL, Value::UNDEFINED, live_args, 0);
+    settle_slow_call(scope.vm(), res)
 }
 
 /// Unwind call frames looking for a matching `ExceptionHandler` in `[entry_fp ..= fp]`.

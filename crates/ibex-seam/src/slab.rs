@@ -10,7 +10,10 @@
 
 use crate::direct::{BufferOwnership, DetachedBufferScope};
 use crate::views::as_bytes;
-use crate::{ContractShape, RegisteredRecordShape, RowWriter, SeamError, is_ascii_simd, try_register_record_shape};
+use crate::{
+    ContractShape, RegisteredRecordShape, RowWriter, SeamError, is_ascii_simd,
+    try_register_record_shape,
+};
 use ibex_heap::{ElementsKind, OutOfMemory};
 use ibex_value::Value;
 use ibex_vm::Vm;
@@ -43,10 +46,18 @@ pub const JS_MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum SlabError {
     OutOfMemory,
-    BudgetExceeded { bytes: usize, limit: usize },
+    BudgetExceeded {
+        bytes: usize,
+        limit: usize,
+    },
     InvalidSlab(&'static str),
-    TypeMismatch { path: String, expected: &'static str },
-    SafeIntegerRange { path: String },
+    TypeMismatch {
+        path: String,
+        expected: &'static str,
+    },
+    SafeIntegerRange {
+        path: String,
+    },
     JsException(String),
 }
 
@@ -241,6 +252,13 @@ impl TypedSlabSchema {
         if fields.len() > 64 {
             return Err(SlabError::InvalidSlab("schema exceeds 64-field limit"));
         }
+        for i in 0..fields.len() {
+            for j in (i + 1)..fields.len() {
+                if fields[i].0 == fields[j].0 {
+                    return Err(SlabError::InvalidSlab("duplicate field name"));
+                }
+            }
+        }
         let has_null_mask = fields.iter().any(|(_, _, nullable)| *nullable);
         let mut cursor = if has_null_mask { 8usize } else { 0usize };
         let mut specs = Vec::with_capacity(fields.len());
@@ -428,7 +446,9 @@ impl TypedSlab {
             return Err(SlabError::InvalidSlab("total_bytes mismatch"));
         }
         if row_stride == 0 || (row_stride & 7) != 0 {
-            return Err(SlabError::InvalidSlab("row_stride not a positive multiple of 8"));
+            return Err(SlabError::InvalidSlab(
+                "row_stride not a positive multiple of 8",
+            ));
         }
         if (dir_offset & 7) != 0 || (rows_offset & 7) != 0 || (string_pool_offset & 7) != 0 {
             return Err(SlabError::InvalidSlab("section offset not 8-byte aligned"));
@@ -448,13 +468,21 @@ impl TypedSlab {
         let pool_end = string_pool_offset
             .checked_add(string_pool_len)
             .ok_or(SlabError::InvalidSlab("string pool end overflow"))?;
-        if dir_offset < SLAB_HEADER_BYTES || dir_end > rows_offset || rows_end > string_pool_offset || pool_end > raw.len() {
-            return Err(SlabError::InvalidSlab("overlapping or out-of-bounds sections"));
+        if dir_offset < SLAB_HEADER_BYTES
+            || dir_end > rows_offset
+            || rows_end > string_pool_offset
+            || pool_end > raw.len()
+        {
+            return Err(SlabError::InvalidSlab(
+                "overlapping or out-of-bounds sections",
+            ));
         }
         let pool = &raw[string_pool_offset..pool_end];
         if (flags & SLAB_FLAG_ASCII_ONLY) != 0 {
             if !is_ascii_simd(pool) {
-                return Err(SlabError::InvalidSlab("ASCII_ONLY slab contains non-ASCII byte"));
+                return Err(SlabError::InvalidSlab(
+                    "ASCII_ONLY slab contains non-ASCII byte",
+                ));
             }
         } else if core::str::from_utf8(pool).is_err() {
             return Err(SlabError::InvalidSlab("string pool is not valid UTF-8"));
@@ -531,7 +559,8 @@ impl TypedSlab {
 
     #[inline]
     pub fn string_pool_bytes(&self) -> &[u8] {
-        &self.bytes.as_slice()[self.string_pool_offset..self.string_pool_offset + self.string_pool_len]
+        &self.bytes.as_slice()
+            [self.string_pool_offset..self.string_pool_offset + self.string_pool_len]
     }
 
     #[inline]
@@ -739,7 +768,9 @@ impl<'a> SlabRowView<'a> {
     /// Available in `Utf8Bytes` mode (or when `ASCII_ONLY`, where UTF-8 bytes == UTF-16 code units).
     #[inline]
     pub fn get_str(&self, field_idx: usize) -> Option<&'a str> {
-        if self.slab.string_offset_mode() != StringOffsetMode::Utf8Bytes && !self.slab.is_ascii_only() {
+        if self.slab.string_offset_mode() != StringOffsetMode::Utf8Bytes
+            && !self.slab.is_ascii_only()
+        {
             return None;
         }
         let (off, len) = self.get_str_span(field_idx)?;
@@ -802,10 +833,13 @@ impl<'a> TypedSlabBuilder<'a> {
     #[inline]
     pub fn begin_row(&mut self, key_hash: u64, row_rev: u64, flags: u32) -> Result<(), SlabError> {
         if self.active_row_start.is_some() {
-            return Err(SlabError::InvalidSlab("begin_row called while row is active"));
+            return Err(SlabError::InvalidSlab(
+                "begin_row called while row is active",
+            ));
         }
         let row_start = self.rows.len();
-        self.rows.resize(row_start + self.schema.row_stride as usize, 0);
+        self.rows
+            .resize(row_start + self.schema.row_stride as usize, 0);
         let dir_start = self.dir.len();
         self.dir.resize(dir_start + SLAB_DIR_ENTRY_BYTES, 0);
         write_u64_le(&mut self.dir, dir_start, key_hash);
@@ -984,13 +1018,17 @@ impl<'a> TypedSlabBuilder<'a> {
         prev_index: usize,
     ) -> Result<(), SlabError> {
         if self.active_row_start.is_some() {
-            return Err(SlabError::InvalidSlab("cannot copy row while another row is active"));
+            return Err(SlabError::InvalidSlab(
+                "cannot copy row while another row is active",
+            ));
         }
         if prev.schema_id() != self.schema.schema_id
             || prev.row_stride() != self.schema.row_stride as usize
             || prev.string_offset_mode() != self.mode
         {
-            return Err(SlabError::InvalidSlab("previous slab incompatible with builder"));
+            return Err(SlabError::InvalidSlab(
+                "previous slab incompatible with builder",
+            ));
         }
         let meta = prev
             .row_meta(prev_index)
@@ -1075,7 +1113,9 @@ impl<'a> TypedSlabBuilder<'a> {
     #[inline]
     pub fn finish_row(&mut self) -> Result<(), SlabError> {
         if self.active_row_start.take().is_none() {
-            return Err(SlabError::InvalidSlab("finish_row called with no active row"));
+            return Err(SlabError::InvalidSlab(
+                "finish_row called with no active row",
+            ));
         }
         self.row_count = self
             .row_count
@@ -1168,4 +1208,3 @@ fn slice_utf8_by_utf16_span(s: &str, cu_off: usize, cu_len: usize) -> Option<&st
     }
     Some(&s[byte_start?..byte_end?])
 }
-

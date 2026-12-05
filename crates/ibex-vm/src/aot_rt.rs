@@ -85,7 +85,10 @@ impl Vm {
         }
         let closure_val = Value::from_object(cl_ptr);
         let this_val = Value::from_object(self.roots.intrinsics.global_obj);
-        match self.enter_closure_inner(mod_id, entry_fn, code_ptr, closure_val, this_val, &[], true)? {
+        match self
+            .enter_closure_inner(mod_id, entry_fn, code_ptr, closure_val, this_val, &[], true)
+            .map_err(|e| self.report_thrown(e))?
+        {
             RunOutcome::OutOfFuel => {
                 self.state.pad0 = crate::fuel::TURN_PAUSED_MODULE;
                 Ok(RunOutcome::OutOfFuel)

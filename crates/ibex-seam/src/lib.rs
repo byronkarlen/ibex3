@@ -48,6 +48,7 @@ use ibex_heap::{
     StringExternalCell, object_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
+use ibex_vm::Vm;
 use ibex_vm::object::{
     alloc_array, array_get, array_len, array_push, get_prop_result, object_inline_slots_mut,
     read_own_slot,
@@ -55,7 +56,6 @@ use ibex_vm::object::{
 use ibex_vm::shape::PROP_DEFAULT;
 use ibex_vm::string::heap_string_to_rust;
 pub use ibex_vm::{Handle, HandleSlice, HostPromise, HostRoot, RootScope, RunOutcome};
-use ibex_vm::Vm;
 
 /// Contract schema mirrored from Exact3 (`exact_plan::Shape`).
 #[derive(Clone, Debug, PartialEq)]
@@ -94,7 +94,10 @@ pub struct RegisteredRecordShape {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum SeamError {
     OutOfMemory,
-    TypeMismatch { path: String, expected: &'static str },
+    TypeMismatch {
+        path: String,
+        expected: &'static str,
+    },
     JsException(String),
 }
 
@@ -127,7 +130,8 @@ fn try_register_record_shape(
     let mut compiled = Vec::with_capacity(fields.len());
     for (name, fshape) in fields {
         let atom = vm.try_intern_atom(name)?;
-        let Some((next_shape, slot)) = vm.shapes.transition_add(shape_id, atom, PROP_DEFAULT) else {
+        let Some((next_shape, slot)) = vm.shapes.transition_add(shape_id, atom, PROP_DEFAULT)
+        else {
             return Err(SeamError::TypeMismatch {
                 path: path.to_owned(),
                 expected: "record within shape threshold",
@@ -145,7 +149,10 @@ fn try_register_record_shape(
 }
 
 /// Register a `ContractShape::Record` once on a `Vm`, pre-building its hidden class (`ShapeId`).
-pub fn register_record_shape(vm: &mut Vm, fields: &[(String, ContractShape)]) -> RegisteredRecordShape {
+pub fn register_record_shape(
+    vm: &mut Vm,
+    fields: &[(String, ContractShape)],
+) -> RegisteredRecordShape {
     try_register_record_shape(vm, fields, "row").expect("record fields fit within shape threshold")
 }
 
@@ -320,12 +327,8 @@ pub fn intern_host_string(vm: &mut Vm, s: &str) -> Result<Value, SeamError> {
         let cell_ptr = alloc_nursery_fast(vm, core::mem::size_of::<StringExternalCell>())?;
         unsafe {
             let cell = vm.heap.ptr_to_raw(cell_ptr) as *mut StringExternalCell;
-            (*cell).header = CellHeader::new(
-                CellKind::StringExternal,
-                FLAG_HOST_ARENA,
-                0,
-                len as u32,
-            );
+            (*cell).header =
+                CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, len as u32);
             (*cell).hash = 0;
             (*cell).ext_id = 0;
             (*cell).data_ptr = data_ptr;
@@ -372,12 +375,8 @@ pub unsafe fn intern_borrowed_ascii(vm: &mut Vm, bytes: &[u8]) -> Result<Value, 
         let cell_ptr = alloc_nursery_fast(vm, core::mem::size_of::<StringExternalCell>())?;
         unsafe {
             let cell = vm.heap.ptr_to_raw(cell_ptr) as *mut StringExternalCell;
-            (*cell).header = CellHeader::new(
-                CellKind::StringExternal,
-                FLAG_HOST_ARENA,
-                0,
-                len as u32,
-            );
+            (*cell).header =
+                CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, len as u32);
             (*cell).hash = 0;
             (*cell).ext_id = 0;
             (*cell).data_ptr = bytes.as_ptr();
@@ -542,7 +541,14 @@ impl<'a> RowWriter<'a> {
     /// Write a JS `boolean` into `slot` with zero allocation.
     #[inline(always)]
     pub fn set_bool(&mut self, slot: usize, val: bool) {
-        self.write_inline_sv_immediate(slot, if val { SmallValue::TRUE } else { SmallValue::FALSE });
+        self.write_inline_sv_immediate(
+            slot,
+            if val {
+                SmallValue::TRUE
+            } else {
+                SmallValue::FALSE
+            },
+        );
     }
 
     /// Write JS `null` into `slot` with zero allocation.
@@ -995,12 +1001,14 @@ pub fn read_contract_value(
         return Err(SeamError::OutOfMemory);
     }
     match shape {
-        ContractShape::Number => val.as_f64().map(ContractValue::Number).ok_or_else(|| {
-            SeamError::TypeMismatch {
-                path: path.to_owned(),
-                expected: "number",
-            }
-        }),
+        ContractShape::Number => {
+            val.as_f64()
+                .map(ContractValue::Number)
+                .ok_or_else(|| SeamError::TypeMismatch {
+                    path: path.to_owned(),
+                    expected: "number",
+                })
+        }
         ContractShape::Bool => {
             if let Some(b) = val.as_bool() {
                 Ok(ContractValue::Bool(b))
@@ -1265,8 +1273,14 @@ mod tests {
             ],
         );
         let rows = vec![
-            vec![ContractValue::String("a".into()), ContractValue::Number(1.0)],
-            vec![ContractValue::String("b".into()), ContractValue::Number(2.0)],
+            vec![
+                ContractValue::String("a".into()),
+                ContractValue::Number(1.0),
+            ],
+            vec![
+                ContractValue::String("b".into()),
+                ContractValue::Number(2.0),
+            ],
         ];
         let mut cursor = RowCursor::new(&reg, &rows);
         let r0 = cursor.next_row(&mut vm).unwrap().unwrap();
