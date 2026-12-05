@@ -56,7 +56,7 @@ pub const SHAPE_FLAG_NON_EXTENSIBLE: u16 = 1 << 5;
 pub const SHAPE_FLAG_IS_PROTO: u16 = 1 << 6;
 pub const SHAPE_FLAG_ITERATOR: u16 = 1 << 7;
 
-pub const DICT_PROPERTY_THRESHOLD: u16 = 64;
+pub const DICT_PROPERTY_THRESHOLD: u32 = 64;
 
 /// Property attributes (writable / enumerable / configurable / accessor).
 pub const PROP_WRITABLE: u8 = 1 << 0;
@@ -70,7 +70,7 @@ pub const PROP_FROZEN_HIDDEN: u8 = 0;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PropDesc {
-    pub slot: u16,
+    pub slot: u32,
     pub attrs: u8,
 }
 
@@ -80,8 +80,8 @@ pub struct Shape {
     pub parent: u32,
     /// Property atom added by this shape (`u32::MAX` for root empty shape).
     pub key: u32,
-    pub slot: u16,
-    pub prop_count: u16,
+    pub slot: u32,
+    pub prop_count: u32,
     pub attrs: u8,
     pub flags: u16,
     /// Outgoing transitions: `(key, attrs) -> child_shape_id`.
@@ -229,7 +229,7 @@ impl ShapeTable {
             parent: 0,
             key: u32::MAX,
             slot: 0,
-            prop_count: reserved,
+            prop_count: reserved as u32,
             attrs: 0,
             flags,
             transitions: Vec::new(),
@@ -320,7 +320,7 @@ impl ShapeTable {
 
     /// Transition from `parent_id` by adding property `key` with `attrs`.
     /// Returns `(new_shape_id, assigned_slot)` or `None` if exceeding dictionary threshold.
-    pub fn transition_add(&mut self, parent_id: u32, key: u32, attrs: u8) -> Option<(u32, u16)> {
+    pub fn transition_add(&mut self, parent_id: u32, key: u32, attrs: u8) -> Option<(u32, u32)> {
         // Check existing transition edge first.
         for &(k, a, child) in &self.shapes[parent_id as usize].transitions {
             if k == key && a == attrs {
@@ -497,7 +497,7 @@ impl ShapeTable {
                 parent,
                 key: k,
                 slot: desc.slot,
-                prop_count: (idx + 1) as u16,
+                prop_count: (idx + 1) as u32,
                 attrs: desc.attrs,
                 flags: new_flags,
                 transitions: Vec::new(),
@@ -544,7 +544,7 @@ impl ShapeTable {
         }
         let keys = self.own_keys_in_order(base_id);
         let dict_id = self.new_dict_shape(old_flags | extra_flags);
-        let mut max_slot = 0u16;
+        let mut max_slot = 0u32;
         {
             let sh = &mut self.shapes[dict_id as usize];
             let map = sh.prop_map.as_mut().unwrap();
@@ -592,7 +592,7 @@ impl ShapeTable {
             }
         }
         let dict_id = self.new_dict_shape(flags);
-        let mut max_slot = 0u16;
+        let mut max_slot = 0u32;
         {
             let sh = &mut self.shapes[dict_id as usize];
             let map = sh.prop_map.as_mut().unwrap();

@@ -588,7 +588,7 @@ pub unsafe extern "C" fn ibex_slow_put_own_slot(
     if !obj.is_object() {
         return 0;
     }
-    if write_own_slot(vm, obj.as_ptr().unwrap(), slot as u16, Value(val_raw)).is_err() {
+    if write_own_slot(vm, obj.as_ptr().unwrap(), slot, Value(val_raw)).is_err() {
         vm.state.status = DISPATCH_OOM;
         return 1;
     }

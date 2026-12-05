@@ -420,9 +420,12 @@ fn add_own_prop_with_attrs(
     let is_proto = vm.shapes.is_proto(shape_id);
     if vm.shapes.is_dict(shape_id) {
         let slot = vm.shapes.get(shape_id).prop_count;
+        let next_count = slot
+            .checked_add(1)
+            .ok_or_else(|| vm.make_range_error("Out of memory"))?;
         {
             let sh = vm.shapes.get_mut(shape_id);
-            sh.prop_count += 1;
+            sh.prop_count = next_count;
             if (attrs & PROP_ACCESSOR) != 0 {
                 sh.flags |= SHAPE_FLAG_HAS_ACCESSOR;
             }
@@ -446,7 +449,7 @@ fn add_own_prop_with_attrs(
             flags |= SHAPE_FLAG_HAS_ACCESSOR;
         }
         let dict_id = vm.shapes.new_dict_shape(flags);
-        let mut next_slot = 0u16;
+        let mut next_slot = 0u32;
         {
             let sh = vm.shapes.get_mut(dict_id);
             let map = sh.prop_map.as_mut().unwrap();

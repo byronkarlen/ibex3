@@ -691,10 +691,10 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                             {
                                 continue;
                             }
-                            if desc.slot < src_inline_cap
+                            if desc.slot < src_inline_cap as u32
                                 && let Some((next_sh, dst_slot)) =
                                     vm.shapes.transition_add(dst_shape, atom, PROP_DEFAULT)
-                                && dst_slot < dst_inline_cap
+                                && dst_slot < dst_inline_cap as u32
                             {
                                 let src_ptr = vm.root_at(saved).as_ptr().unwrap();
                                 let sv = unsafe {

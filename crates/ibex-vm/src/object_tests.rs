@@ -588,3 +588,93 @@ fn issue_09_and_10_typedarray_buffer_views_subarray_and_set() {
     assert!(builtin_typed_array_set(&mut vm, dst_v, &[src_v, Value::from_f64(3.0)]).is_err());
     vm.pop_roots(rab);
 }
+
+#[test]
+fn large_dense_holey_array_stays_dense_past_65536() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let n = 200_000usize;
+    let a = alloc_array(&mut vm, 64, ElementsKind::HoleyValues).unwrap();
+    let ra = vm.push_root(Value::from_object(a));
+    let p = vm.root_at(ra).as_ptr().unwrap();
+    array_set_length(&mut vm, p, (n + 1) as u32);
+    for i in 0..=n {
+        let p = vm.root_at(ra).as_ptr().unwrap();
+        array_set(&mut vm, p, i, Value::from_f64(0.0)).unwrap();
+    }
+    let ap = vm.root_at(ra).as_ptr().unwrap();
+    let props = unsafe { (*(vm.heap.ptr_to_raw(ap) as *const ibex_heap::ArrayCell)).props };
+    assert!(props.is_null(), "sequentially filled array should stay dense past 65536");
+
+    let mut i = 2usize;
+    while i * i <= n {
+        let ap = vm.root_at(ra).as_ptr().unwrap();
+        if array_get(&vm, ap, i).as_f64() == Some(0.0) {
+            let mut j = i * i;
+            while j <= n {
+                let p = vm.root_at(ra).as_ptr().unwrap();
+                array_set(&mut vm, p, j, Value::from_f64(1.0)).unwrap();
+                j += i;
+            }
+        }
+        i += 1;
+    }
+    let ap = vm.root_at(ra).as_ptr().unwrap();
+    let mut primes = 0usize;
+    for k in 2..=n {
+        if array_get(&vm, ap, k).as_f64() == Some(0.0) {
+            primes += 1;
+        }
+    }
+    assert_eq!(primes, 17_984);
+    vm.pop_roots(ra);
+}
+
+#[test]
+fn sparse_array_large_jump_stays_sparse() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let a = alloc_array(&mut vm, 64, ElementsKind::HoleyValues).unwrap();
+    let ra = vm.push_root(Value::from_object(a));
+    let p = vm.root_at(ra).as_ptr().unwrap();
+    array_set_length(&mut vm, p, 10_000_000);
+    let p = vm.root_at(ra).as_ptr().unwrap();
+    array_set(&mut vm, p, 9_999_999, Value::from_f64(42.0)).unwrap();
+
+    let ap = vm.root_at(ra).as_ptr().unwrap();
+    assert_eq!(array_len(&vm, ap), 10_000_000);
+    assert_eq!(array_get(&vm, ap, 9_999_999).as_f64(), Some(42.0));
+    let (props, st_cap) = unsafe {
+        let cell = &*(vm.heap.ptr_to_raw(ap) as *const ibex_heap::ArrayCell);
+        let cap = (*(vm.heap.ptr_to_raw(cell.storage) as *const ibex_heap::SmallValueArrayCell))
+            .header
+            .extra;
+        (cell.props, cap)
+    };
+    assert!(!props.is_null(), "large sparse jump should store in arr.props");
+    assert!(st_cap <= 64, "sparse write must not allocate huge dense backing buffer");
+    vm.pop_roots(ra);
+}
+
+#[test]
+fn dict_object_exceeds_u16_slot_limit() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let proto = vm.roots.intrinsics.object_proto;
+    let obj = alloc_object_with_proto(&mut vm, proto, 4).unwrap();
+    let ro = vm.push_root(Value::from_object(obj));
+    let count = 70_000u32;
+    for i in 0..count {
+        let key = format!("k{i}");
+        let atom = vm.roots.atoms.intern(&key);
+        let op = vm.root_at(ro).as_ptr().unwrap();
+        put_own_prop_unchecked(&mut vm, op, atom, Value::from_f64(i as f64)).unwrap();
+    }
+    for check in [0u32, 1, 63, 64, 65_535, 65_536, 65_537, 69_999] {
+        let atom = vm.roots.atoms.intern(&format!("k{check}"));
+        let ov = vm.root_at(ro);
+        assert_eq!(
+            get_prop_result(&mut vm, ov, atom, None).unwrap().as_f64(),
+            Some(check as f64),
+            "property k{check} must not be clobbered by u16 slot wraparound"
+        );
+    }
+    vm.pop_roots(ro);
+}

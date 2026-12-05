@@ -38,7 +38,7 @@ enum KeyArg<'a> {
 struct CachedProp {
     prefix_off: usize,
     prefix_len: usize,
-    slot: u16,
+    slot: u32,
     atom: u32,
 }
 
@@ -383,11 +383,11 @@ fn write_string_fast(vm: &Vm, ptr: HeapPtr32, out: &mut Vec<u8>, all_ascii: &mut
 }
 
 #[inline(always)]
-fn read_data_slot_direct(vm: &Vm, obj_ptr: HeapPtr32, slot: u16) -> Value {
+fn read_data_slot_direct(vm: &Vm, obj_ptr: HeapPtr32, slot: u32) -> Value {
     let base = vm.heap.cage_base();
     let raw = unsafe { base.add(obj_ptr.raw() as usize) };
     let obj = unsafe { &*(raw as *const ObjectCell) };
-    let icap = (obj.header.meta >> 16) as u16;
+    let icap = obj.header.meta >> 16;
     let sv = if slot < icap {
         unsafe { *(raw.add(16 + (slot as usize) * 4) as *const SmallValue) }
     } else if !obj.overflow.is_null() {

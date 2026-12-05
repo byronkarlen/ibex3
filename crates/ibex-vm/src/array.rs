@@ -17,9 +17,16 @@ use ibex_heap::{
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
-/// Above this index (or when jumping `>= 4x` capacity past `1024`), store elements sparsely
-/// in `ArrayCell.props` so `a[1e8] = 1` never allocates a multi-hundred-MB dense backing buffer.
-const SPARSE_INDEX_THRESHOLD: usize = 65_536;
+/// Minimum index before a 4x capacity jump is routed to sparse `ArrayCell.props` storage.
+const SPARSE_GAP_MIN: usize = 1_024;
+/// Hard ceiling on dense backing-store capacity (64M elements) so `next_power_of_two` and
+/// `sv_array_size` / `double_array_size` never overflow `u32`.
+const MAX_DENSE_ARRAY_CAP: usize = 1 << 26;
+
+#[inline]
+fn is_sparse_index(idx: usize, cap: usize) -> bool {
+    idx >= MAX_DENSE_ARRAY_CAP || (idx >= SPARSE_GAP_MIN && idx >= cap.saturating_mul(4))
+}
 
 #[inline]
 fn format_u32_buf(mut n: u32, buf: &mut [u8; 10]) -> &str {
@@ -310,7 +317,7 @@ pub fn array_set(
             let st = (*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell)).storage;
             (*(vm.heap.ptr_to_raw(st) as *const DoubleArrayCell)).len as usize
         };
-        if val.is_number() && idx <= cur_len && da_len == cur_len {
+        if val.is_number() && idx <= cur_len && da_len == cur_len && idx < MAX_DENSE_ARRAY_CAP {
             let arr_live = vm.root_at(saved).as_ptr().unwrap();
             let st_ptr = unsafe { (*(vm.heap.ptr_to_raw(arr_live) as *const ArrayCell)).storage };
             let cap = unsafe {
@@ -366,9 +373,7 @@ pub fn array_set(
                 let st = (*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell)).storage;
                 (*(vm.heap.ptr_to_raw(st) as *const DoubleArrayCell)).header.extra as usize
             };
-            let is_sparse = idx >= cap_now
-                && (idx >= SPARSE_INDEX_THRESHOLD
-                    || (idx >= 1024 && idx >= cap_now.saturating_mul(4)));
+            let is_sparse = idx >= cap_now && is_sparse_index(idx, cap_now);
             let target_cap = if is_sparse { cap_now } else { idx + 1 };
             array_transition_double_to_values(vm, arr_ptr, new_kind, target_cap)?;
         }
@@ -383,7 +388,7 @@ pub fn array_set(
             .extra as usize
     };
     if idx >= cap {
-        if idx >= SPARSE_INDEX_THRESHOLD || (idx >= 1024 && idx >= cap.saturating_mul(4)) {
+        if is_sparse_index(idx, cap) {
             let mut buf = [0u8; 10];
             let atom = if idx < u32::MAX as usize {
                 vm.roots.atoms.intern(format_u32_buf(idx as u32, &mut buf))

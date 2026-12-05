@@ -242,11 +242,11 @@ pub fn freeze_intrinsic(vm: &mut Vm, ptr: HeapPtr32) {
 
 /// Read an own slot by slot index (handles inline and overflow storage).
 #[inline]
-pub fn read_own_slot(vm: &Vm, obj_ptr: HeapPtr32, slot: u16) -> Value {
+pub fn read_own_slot(vm: &Vm, obj_ptr: HeapPtr32, slot: u32) -> Value {
     let base = vm.heap.cage_base();
     let raw = unsafe { base.add(obj_ptr.raw() as usize) };
     let obj = unsafe { &*(raw as *const ObjectCell) };
-    let inline_cap = obj.header.aux();
+    let inline_cap = obj.header.aux() as u32;
     let sv = if slot < inline_cap {
         unsafe { *(raw.add(core::mem::size_of::<ObjectCell>()) as *const SmallValue).add(slot as usize) }
     } else {
@@ -275,7 +275,7 @@ pub fn read_own_slot(vm: &Vm, obj_ptr: HeapPtr32, slot: u16) -> Value {
 pub fn write_own_slot(
     vm: &mut Vm,
     obj_ptr: HeapPtr32,
-    slot: u16,
+    slot: u32,
     val: Value,
 ) -> Result<(), OutOfMemory> {
     let mut scope = vm.root_scope();
@@ -284,7 +284,7 @@ pub fn write_own_slot(
 
     let sv = scope.vm().pack_small_value(val)?;
     let obj_live = scope.get_ptr(h_obj);
-    let inline_cap = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(obj_live) as *const ObjectCell)).header.aux() };
+    let inline_cap = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(obj_live) as *const ObjectCell)).header.aux() } as u32;
 
     if slot < inline_cap {
         let vm = scope.vm();
@@ -297,6 +297,9 @@ pub fn write_own_slot(
     }
 
     let ov_idx = (slot - inline_cap) as usize;
+    if ov_idx >= (1 << 26) {
+        return Err(OutOfMemory);
+    }
     let cur_ov = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(obj_live) as *const ObjectCell)).overflow };
     let cur_cap = if cur_ov.is_null() {
         0
@@ -433,8 +436,9 @@ pub fn put_own_prop_unchecked(
     }
     if vm.shapes.is_dict(shape_id) {
         let slot = vm.shapes.get(shape_id).prop_count;
+        let next_count = slot.checked_add(1).ok_or(OutOfMemory)?;
         let sh = vm.shapes.get_mut(shape_id);
-        sh.prop_count += 1;
+        sh.prop_count = next_count;
         if let Some(ref mut map) = sh.prop_map {
             map.insert(atom, crate::shape::PropDesc { slot, attrs: PROP_DEFAULT });
         }
@@ -464,7 +468,7 @@ pub fn put_own_prop_unchecked(
         let keys = vm.shapes.own_keys_in_order(shape_id);
         let flags = vm.shapes.get(shape_id).flags;
         let dict_id = vm.shapes.new_dict_shape(flags);
-        let mut next_slot = 0u16;
+        let mut next_slot = 0u32;
         {
             let sh = vm.shapes.get_mut(dict_id);
             let map = sh.prop_map.as_mut().unwrap();
@@ -622,7 +626,7 @@ pub fn get_prop_result(
                     let slot_val = read_own_slot(vm, ptr, desc.slot);
                     return crate::descriptor::invoke_getter(vm, receiver, slot_val);
                 }
-                let inline_cap = hdr.aux();
+                let inline_cap = hdr.aux() as u32;
                 if atom != vm.wk.proto_key
                     && let Some(p) = pic
                 {
@@ -632,15 +636,15 @@ pub fn get_prop_result(
                         PIC_OWN_OVERFLOW
                     };
                     let slot = if desc.slot < inline_cap {
-                        desc.slot as u32
+                        desc.slot
                     } else {
-                        (desc.slot - inline_cap) as u32
+                        desc.slot - inline_cap
                     };
                     insert_pic(
                         p,
                         PicEntry {
                             shape_id,
-                            aux_u32: if kind == PIC_OWN_OVERFLOW { inline_cap as u32 } else { 0 },
+                            aux_u32: if kind == PIC_OWN_OVERFLOW { inline_cap } else { 0 },
                             slot,
                             kind_epoch: PicEntry::pack_kind_epoch(kind, 0),
                         },
@@ -794,14 +798,14 @@ fn lookup_proto_chain(
                     && all_objects
                     && let Some(p) = pic
                     && receiver_shape != 0
-                    && desc.slot < hdr.aux()
+                    && desc.slot < hdr.aux() as u32
                 {
                     insert_pic(
                         p,
                         PicEntry {
                             shape_id: receiver_shape,
                             aux_u32: cur.raw(),
-                            slot: desc.slot as u32,
+                            slot: desc.slot,
                             kind_epoch: PicEntry::pack_kind_epoch(
                                 PIC_PROTO_INLINE,
                                 vm.shapes.proto_epoch,
@@ -930,7 +934,7 @@ pub fn put_prop_with_ic(
                 if (desc.attrs & PROP_WRITABLE) == 0 {
                     return Err(vm.make_type_error("cannot assign to read-only property"));
                 }
-                let inline_cap = hdr.aux();
+                let inline_cap = hdr.aux() as u32;
                 if atom != vm.wk.proto_key
                     && let Some(p) = pic
                 {
@@ -940,15 +944,15 @@ pub fn put_prop_with_ic(
                         PIC_OWN_OVERFLOW
                     };
                     let slot = if desc.slot < inline_cap {
-                        desc.slot as u32
+                        desc.slot
                     } else {
-                        (desc.slot - inline_cap) as u32
+                        desc.slot - inline_cap
                     };
                     insert_pic(
                         p,
                         PicEntry {
                             shape_id,
-                            aux_u32: if kind == PIC_OWN_OVERFLOW { inline_cap as u32 } else { 0 },
+                            aux_u32: if kind == PIC_OWN_OVERFLOW { inline_cap } else { 0 },
                             slot,
                             kind_epoch: PicEntry::pack_kind_epoch(kind, 0),
                         },
@@ -1027,7 +1031,7 @@ pub fn put_prop_with_ic(
 
             // Override-safe `[[Set]]`: adding an own property on a mutable derived object whose
             // prototype has `immutable_prototype` SUCCEEDS by creating an own shadowing property!
-            let inline_cap = hdr.aux();
+            let inline_cap = hdr.aux() as u32;
             let is_proto = vm.shapes.is_proto(shape_id);
             if !vm.shapes.is_dict(shape_id)
                 && let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, PROP_DEFAULT)
@@ -1052,7 +1056,7 @@ pub fn put_prop_with_ic(
                         PicEntry {
                             shape_id,
                             aux_u32: new_shape,
-                            slot: slot as u32,
+                            slot,
                             kind_epoch: PicEntry::pack_kind_epoch(PIC_ADD_INLINE, 0),
                         },
                     );
@@ -1285,7 +1289,7 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
     {
         let sh = vm.shapes.get_mut(dict_id);
         let map = sh.prop_map.as_mut().unwrap();
-        let mut max_slot = 0u16;
+        let mut max_slot = 0u32;
         for (k, d) in keys {
             if k != atom {
                 if d.slot >= max_slot {

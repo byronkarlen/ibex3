@@ -429,6 +429,7 @@ impl<'a> Parser<'a> {
                         vm.shapes.transition_add(cur_shape, atom, PROP_DEFAULT)
                         && slot < 8
                     {
+                        let slot = slot as u16;
                         self.trans_cache[tslot] = (cur_shape, atom, next_shape, slot);
                         Some((next_shape, slot))
                     } else {

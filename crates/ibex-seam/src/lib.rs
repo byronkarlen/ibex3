@@ -88,7 +88,7 @@ pub enum ContractValue {
 pub struct RegisteredRecordShape {
     pub shape_id: u32,
     pub inline_cap: u16,
-    pub fields: Vec<(u32, u16, String, ContractShape)>, // (atom, slot, name, field_shape)
+    pub fields: Vec<(u32, u32, String, ContractShape)>, // (atom, slot, name, field_shape)
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

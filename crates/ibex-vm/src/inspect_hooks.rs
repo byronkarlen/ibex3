@@ -1041,7 +1041,7 @@ impl Vm {
 
                 let shape_id = hdr.extra;
                 let inline_cap = hdr.aux() as usize;
-                let mut slot_names: HashMap<u16, String> = HashMap::new();
+                let mut slot_names: HashMap<u32, String> = HashMap::new();
                 if (shape_id as usize) < self.shapes.shapes.len() {
                     for (atom_id, desc) in self.shapes.own_keys_in_order(shape_id) {
                         if (atom_id as usize) < self.roots.atoms.names.len() {
@@ -1057,7 +1057,7 @@ impl Vm {
                 };
                 for (i, sv) in slots.iter().enumerate() {
                     if let Some(target) = sv.as_ptr() {
-                        if let Some(name) = slot_names.get(&(i as u16)) {
+                        if let Some(name) = slot_names.get(&(i as u32)) {
                             emit_cell(HeapEdgeKind::Property, HeapEdgeLabel::Name(name), target);
                         } else {
                             emit_cell(
@@ -1095,7 +1095,8 @@ impl Vm {
                         }
                     }
                 } else if let Some(&(shape_id, inline_cap)) = overflow_owners.get(&ptr) {
-                    let mut slot_names: HashMap<u16, String> = HashMap::new();
+                    let inline_cap = inline_cap as u32;
+                    let mut slot_names: HashMap<u32, String> = HashMap::new();
                     if (shape_id as usize) < self.shapes.shapes.len() {
                         for (atom_id, desc) in self.shapes.own_keys_in_order(shape_id) {
                             if desc.slot >= inline_cap && (atom_id as usize) < self.roots.atoms.names.len() {
@@ -1108,7 +1109,7 @@ impl Vm {
                     }
                     for (idx, sv) in elems.iter().enumerate() {
                         if let Some(target) = sv.as_ptr() {
-                            if let Some(name) = slot_names.get(&(idx as u16)) {
+                            if let Some(name) = slot_names.get(&(idx as u32)) {
                                 emit_cell(HeapEdgeKind::Property, HeapEdgeLabel::Name(name), target);
                             } else {
                                 emit_cell(HeapEdgeKind::Element, HeapEdgeLabel::Index(idx as u32), target);

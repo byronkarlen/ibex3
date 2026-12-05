@@ -30,7 +30,7 @@ use ibex_value::{
 use std::collections::{HashMap, HashSet};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IBS0";
-pub const SNAPSHOT_VERSION: u32 = 7;
+pub const SNAPSHOT_VERSION: u32 = 8;
 const HEADER_LEN: usize = 16; // 4-byte magic + 4-byte version + 8-byte checksum
 
 struct Writer(Vec<u8>);
@@ -336,8 +336,8 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
         w.u32(sh.id);
         w.u32(sh.parent);
         w.u32(sh.key);
-        w.u16(sh.slot);
-        w.u16(sh.prop_count);
+        w.u32(sh.slot);
+        w.u32(sh.prop_count);
         w.u8(sh.attrs);
         w.u16(sh.flags);
         w.u32(sh.transitions.len() as u32);
@@ -351,7 +351,7 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
                 w.u32(map.len() as u32);
                 for (&k, &desc) in map.iter() {
                     w.u32(k);
-                    w.u16(desc.slot);
+                    w.u32(desc.slot);
                     w.u8(desc.attrs);
                 }
             } else {
@@ -1206,8 +1206,8 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         let id = r.u32()?;
         let parent = r.u32()?;
         let key = r.u32()?;
-        let slot = r.u16()?;
-        let prop_count = r.u16()?;
+        let slot = r.u32()?;
+        let prop_count = r.u32()?;
         let attrs = r.u8()?;
         let flags = r.u16()?;
         let tlen = r.u32()? as usize;
@@ -1226,7 +1226,7 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
             );
             for _ in 0..mlen {
                 let k = r.u32()?;
-                let pslot = r.u16()?;
+                let pslot = r.u32()?;
                 let pattrs = r.u8()?;
                 map.insert(k, PropDesc { slot: pslot, attrs: pattrs });
             }
