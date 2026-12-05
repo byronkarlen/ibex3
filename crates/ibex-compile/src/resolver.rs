@@ -233,7 +233,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 .map_err(|e| CompileError::new(format!("{importer_id}:{line}:{col}: {e}")))?;
             let target_id = self.load_resolved(
                 target,
-                Some((&importer_id, &importer_pkg)),
+                Some((&importer_id, &importer_pkg, &spec)),
                 line,
                 col,
                 resolver,
@@ -283,20 +283,28 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
     fn load_resolved(
         &mut self,
         resolved: ResolvedModule,
-        importer: Option<(&str, &str)>,
+        importer: Option<(&str, &str, &str)>,
         line: u32,
         col: u32,
         resolver: &mut dyn ModuleResolver,
     ) -> Result<usize> {
-        let diag_file = importer.map_or(resolved.id.as_str(), |(f, _)| f);
+        let diag_file = importer.map_or(resolved.id.as_str(), |(f, _, _)| f);
         if resolved.format == ModuleFormat::VirtualCap {
-            let owner_pkg = importer.map_or(resolved.package_id.as_str(), |(_, p)| p);
+            let owner_pkg = importer.map_or(resolved.package_id.as_str(), |(_, p, _)| p);
             return self.intern_virtual_cap(owner_pkg, &resolved.id, diag_file, line, col);
         }
 
-        if let Some((_, imp_pkg)) = importer
+        if let Some((_, imp_pkg, raw_spec)) = importer
             && let Some(policy) = &self.opts.package_policy
         {
+            policy.check_relative_confinement(
+                imp_pkg,
+                &resolved.package_id,
+                raw_spec,
+                diag_file,
+                line,
+                col,
+            )?;
             policy.check_import_edge(imp_pkg, &resolved.package_id, diag_file, line, col)?;
         }
 
@@ -484,7 +492,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     .map_err(|e| CompileError::new(format!("{}:1:1: {e}", resolved.id)))?;
                 let dep_id = self.load_resolved(
                     target,
-                    Some((&resolved.id, &resolved.package_id)),
+                    Some((&resolved.id, &resolved.package_id, &jsx_spec)),
                     1,
                     1,
                     resolver,
@@ -510,7 +518,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     .map_err(|e| CompileError::new(format!("{}:{l}:{c}: {e}", resolved.id)))?;
                 let dep_id = self.load_resolved(
                     target,
-                    Some((&resolved.id, &resolved.package_id)),
+                    Some((&resolved.id, &resolved.package_id, &spec)),
                     l,
                     c,
                     resolver,
@@ -556,7 +564,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     };
                     let dep_id = match self.load_resolved(
                         target,
-                        Some((&resolved.id, &resolved.package_id)),
+                        Some((&resolved.id, &resolved.package_id, &spec)),
                         l,
                         c,
                         resolver,

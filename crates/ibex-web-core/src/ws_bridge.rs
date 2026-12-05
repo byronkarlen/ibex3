@@ -17,7 +17,7 @@ use ibex_web_data::{
     WebDataError, WebErrorKind, parse_ws_url, validate_ws_close_code, validate_ws_close_reason,
     validate_ws_protocols,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const OP_WS_PARSE_URL: u16 = 200;
@@ -33,11 +33,51 @@ static WEBSOCKET_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/websocke
 
 /// Host-supplied WebSocket action sink invoked synchronously on the session thread when JS calls
 /// `new WebSocket(...)`, `ws.send(...)`, or `ws.close(...)`.
+///
+/// OCap hosts installing Tier 3 with `expose_global = false` implement `on_*_with_cap` to enforce
+/// per-package grants, shared budgets, and revocation on every connection and frame.
+///
+/// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — attributed WsHostActions
 pub trait WsHostActions: Send + 'static {
     fn on_open(&mut self, ws_id: u64, url: String, protocols: Vec<String>);
     fn on_send_text(&mut self, ws_id: u64, text: String);
     fn on_send_binary(&mut self, ws_id: u64, bytes: Vec<u8>);
     fn on_close(&mut self, ws_id: u64, code: u16, reason: String);
+
+    /// Capability-attributed open hook; returning `Err(reason)` rejects the open before any
+    /// host transport is started and throws a `TypeError` in guest JS.
+    fn on_open_with_cap(
+        &mut self,
+        _cap_id: u64,
+        ws_id: u64,
+        url: String,
+        protocols: Vec<String>,
+    ) -> Result<(), String> {
+        self.on_open(ws_id, url, protocols);
+        Ok(())
+    }
+
+    /// Capability-attributed text send hook; returning `Err(reason)` rejects the send.
+    fn on_send_text_with_cap(&mut self, _cap_id: u64, ws_id: u64, text: String) -> Result<(), String> {
+        self.on_send_text(ws_id, text);
+        Ok(())
+    }
+
+    /// Capability-attributed binary send hook; returning `Err(reason)` rejects the send.
+    fn on_send_binary_with_cap(
+        &mut self,
+        _cap_id: u64,
+        ws_id: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), String> {
+        self.on_send_binary(ws_id, bytes);
+        Ok(())
+    }
+
+    /// Capability-attributed close hook.
+    fn on_close_with_cap(&mut self, _cap_id: u64, ws_id: u64, code: u16, reason: String) {
+        self.on_close(ws_id, code, reason);
+    }
 }
 
 #[derive(Default)]
@@ -51,7 +91,8 @@ impl WsHostActions for NoopWsActions {
 
 struct WsHostState {
     actions: Box<dyn WsHostActions>,
-    open_ids: HashSet<u64>,
+    /// Map of live `ws_id -> owning cap_id`.
+    open_caps: HashMap<u64, u64>,
 }
 
 fn ws_state(vm: &Vm) -> Option<Arc<Mutex<WsHostState>>> {
@@ -65,7 +106,7 @@ pub fn set_websocket_host(vm: &Vm, actions: Option<Box<dyn WsHostActions>>) {
     let sink: Box<dyn WsHostActions> = actions.unwrap_or_else(|| Box::new(NoopWsActions));
     let state: Arc<Mutex<WsHostState>> = Arc::new(Mutex::new(WsHostState {
         actions: sink,
-        open_ids: HashSet::new(),
+        open_caps: HashMap::new(),
     }));
     vm.abort_hooks.set_host_ext(Some(state));
 }
@@ -158,28 +199,55 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                     protos.push(to_string_val(scope.vm(), item)?);
                 }
             }
+            let cap_id = arg(3).as_f64().unwrap_or(0.0) as u64;
             if let Some(st) = ws_state(vm) {
-                let mut guard = st.lock().unwrap();
-                if guard.open_ids.insert(id) {
-                    vm.abort_hooks.inc_live_resources();
+                let denied = {
+                    let mut guard = st.lock().unwrap();
+                    match guard.actions.on_open_with_cap(cap_id, id, url, protos) {
+                        Ok(()) => {
+                            if guard.open_caps.insert(id, cap_id).is_none() {
+                                vm.abort_hooks.inc_live_resources();
+                            }
+                            None
+                        }
+                        Err(msg) => Some(msg),
+                    }
+                };
+                if let Some(msg) = denied {
+                    return Err(vm.make_type_error(&msg));
                 }
-                guard.actions.on_open(id, url, protos);
             }
             Ok(Value::UNDEFINED)
         }
         OP_WS_HOST_SEND_TEXT => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
             let text = to_string_val(vm, arg(1))?;
+            let fallback_cap = arg(2).as_f64().unwrap_or(0.0) as u64;
             if let Some(st) = ws_state(vm) {
-                st.lock().unwrap().actions.on_send_text(id, text);
+                let denied = {
+                    let mut guard = st.lock().unwrap();
+                    let cap_id = guard.open_caps.get(&id).copied().unwrap_or(fallback_cap);
+                    guard.actions.on_send_text_with_cap(cap_id, id, text).err()
+                };
+                if let Some(msg) = denied {
+                    return Err(vm.make_type_error(&msg));
+                }
             }
             Ok(Value::UNDEFINED)
         }
         OP_WS_HOST_SEND_BINARY => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
             let bytes = read_bytes(vm, arg(1));
+            let fallback_cap = arg(2).as_f64().unwrap_or(0.0) as u64;
             if let Some(st) = ws_state(vm) {
-                st.lock().unwrap().actions.on_send_binary(id, bytes);
+                let denied = {
+                    let mut guard = st.lock().unwrap();
+                    let cap_id = guard.open_caps.get(&id).copied().unwrap_or(fallback_cap);
+                    guard.actions.on_send_binary_with_cap(cap_id, id, bytes).err()
+                };
+                if let Some(msg) = denied {
+                    return Err(vm.make_type_error(&msg));
+                }
             }
             Ok(Value::UNDEFINED)
         }
@@ -187,8 +255,11 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
             let code = arg(1).as_f64().unwrap_or(1005.0) as u16;
             let reason = to_string_val(vm, arg(2))?;
+            let fallback_cap = arg(3).as_f64().unwrap_or(0.0) as u64;
             if let Some(st) = ws_state(vm) {
-                st.lock().unwrap().actions.on_close(id, code, reason);
+                let mut guard = st.lock().unwrap();
+                let cap_id = guard.open_caps.get(&id).copied().unwrap_or(fallback_cap);
+                guard.actions.on_close_with_cap(cap_id, id, code, reason);
             }
             Ok(Value::UNDEFINED)
         }
@@ -261,21 +332,66 @@ pub fn install_websocket_with_options(
 /// Construct a spec-compliant `WebSocket` instance via the installed Tier 3 runtime (for
 /// capability-gated hosts minting per-package `exact:ws` constructors without ambient `globalThis.WebSocket`).
 pub fn ws_create_instance(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    ws_create_instance_with_cap(vm, 0, args)
+}
+
+/// Construct a spec-compliant `WebSocket` instance attributed to an unforgeable host `cap_id`.
+///
+/// When Tier 3 was installed with `expose_global = false`, guest code cannot invoke
+/// `new sock.constructor(...)` directly (`TypeError: Illegal constructor`); only this host
+/// entrypoint holds the lexical `INTERNAL` token, and all subsequent `open`/`send`/`close`
+/// callbacks carry `cap_id` for per-package authorization, budgeting, and revocation.
+///
+/// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — capability-attributed ws_create_instance_with_cap
+pub fn ws_create_instance_with_cap(
+    vm: &mut Vm,
+    cap_id: u64,
+    args: &[Value],
+) -> Result<Value, Value> {
     let slot = vm.web_slot(WEB_SLOT_WS);
     if slot.is_undefined() {
         return Err(vm.make_type_error("WebSocket tier is not installed"));
     }
+    if args.is_empty() {
+        return Err(vm.make_type_error("Failed to construct 'WebSocket': 1 argument required."));
+    }
     let a = vm.roots.atoms.intern("wsCreate");
     let func = get_prop_by_atom(vm, slot, a);
-    let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let a0 = args[0];
     let a1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    vm.call_value(func, Value::UNDEFINED, &[a0, a1])
+    vm.call_value(func, Value::UNDEFINED, &[a0, a1, Value::from_f64(cap_id as f64)])
+}
+
+/// Return the installed `WebSocket.prototype` object (or `Value::UNDEFINED` if Tier 3 is not
+/// installed) so OCap hosts can wire `Vm::mint_host_ctor_cap("WebSocket", ws_prototype(&vm), ...)`.
+pub fn ws_prototype(vm: &mut Vm) -> Value {
+    let slot = vm.web_slot(WEB_SLOT_WS);
+    if slot.is_undefined() {
+        return Value::UNDEFINED;
+    }
+    let a = vm.roots.atoms.intern("WebSocketProto");
+    get_prop_by_atom(vm, slot, a)
+}
+
+/// Return all currently open `ws_id`s attributed to `cap_id` (for per-package revocation teardown).
+pub fn ws_ids_for_cap(vm: &Vm, cap_id: u64) -> Vec<u64> {
+    let Some(st) = ws_state(vm) else {
+        return Vec::new();
+    };
+    let guard = st.lock().unwrap();
+    let mut ids: Vec<u64> = guard
+        .open_caps
+        .iter()
+        .filter_map(|(&ws_id, &cid)| (cid == cap_id).then_some(ws_id))
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 /// Detach any host WebSocket action sink registered for `vm` (call on session teardown).
 pub fn unregister_websocket_host(vm: &Vm) {
     if let Some(st) = ws_state(vm) {
-        let count = st.lock().unwrap().open_ids.len();
+        let count = st.lock().unwrap().open_caps.len();
         for _ in 0..count {
             vm.abort_hooks.dec_live_resources();
         }
@@ -338,7 +454,7 @@ pub fn ws_deliver_close(
     was_clean: bool,
 ) -> Result<(), VmError> {
     if let Some(st) = ws_state(vm)
-        && st.lock().unwrap().open_ids.remove(&ws_id)
+        && st.lock().unwrap().open_caps.remove(&ws_id).is_some()
     {
         vm.abort_hooks.dec_live_resources();
     }

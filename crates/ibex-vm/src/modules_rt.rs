@@ -16,6 +16,7 @@ use ibex_bc::{
 };
 use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayKind};
 use ibex_value::{HeapPtr32, SmallValue, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Bitmask of native runtime profiles enabled on a `Vm` instance (`LLP 0006.004`).
@@ -123,6 +124,11 @@ pub struct LoadedModule {
     pub arr_tmpl_doubles: Vec<Arc<[f64]>>,
     pub verified: Vec<bool>,
     pub entry_func: u32,
+    /// `(package_id, cap_spec)` pairs declared in this module's verified `.ibc` `CapManifest`.
+    /// Checked by `BuiltinId::HostCapResolve` (`405`) so crafted bytecode cannot resolve undeclared caps.
+    ///
+    /// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — manifest-bound HostCapResolve
+    pub declared_caps: HashSet<(String, String)>,
 }
 
 impl Vm {
@@ -207,6 +213,7 @@ impl Vm {
         }
         let bytes: Arc<[u8]> = Arc::from(ibc_bytes.into_boxed_slice());
         let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        let mut declared_caps = HashSet::new();
         if let Some(manifest) = view.cap_manifest() {
             let profile = self.runtime_profile();
             let missing = manifest.required_profiles & !profile.bits();
@@ -230,6 +237,7 @@ impl Vm {
                             "capability {cap:?} denied for package {pkg:?}"
                         )));
                     }
+                    declared_caps.insert((pkg.clone(), cap.clone()));
                 }
             }
         }
@@ -295,6 +303,7 @@ impl Vm {
             arr_tmpl_doubles: vec![empty_doubles; na],
             verified: vec![false; nf],
             entry_func,
+            declared_caps,
         });
         self.activate_module(mod_id);
         Ok(mod_id)
@@ -820,9 +829,20 @@ pub(crate) fn builtin_internal_throw_type_error(
 /// binding through the VM's installed [`CapabilityResolver`].
 ///
 /// @ref LLP 0006.005#2-compile-time-lexical-capability-binding--package-import-policy — per-package HostCapResolve
+/// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — manifest-bound HostCapResolve
 pub(crate) fn builtin_host_cap_resolve(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let pkg_id = vm.format_value(args.first().copied().unwrap_or(Value::UNDEFINED));
     let cap_spec = vm.format_value(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let caller_mod = vm.state.cur_module_id as usize;
+    let declared = vm
+        .modules
+        .get(caller_mod)
+        .is_some_and(|m| m.declared_caps.contains(&(pkg_id.clone(), cap_spec.clone())));
+    if !declared {
+        return Err(vm.make_type_error(&format!(
+            "undeclared capability {cap_spec:?} for package {pkg_id:?} in module CapManifest"
+        )));
+    }
     let Some(mut resolver) = vm.capability_resolver.take() else {
         return Err(vm.make_type_error(&format!(
             "no capability resolver installed for package {pkg_id:?} capability {cap_spec:?}"

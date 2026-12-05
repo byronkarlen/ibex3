@@ -46,8 +46,9 @@ pub use subtle_crypto::{
 #[cfg(feature = "websocket")]
 pub use ws_bridge::{
     WsHostActions, install_websocket, install_websocket_with_options, set_websocket_host,
-    unregister_websocket_host, ws_create_instance, ws_deliver_binary, ws_deliver_close,
-    ws_deliver_error, ws_deliver_open, ws_deliver_text,
+    unregister_websocket_host, ws_create_instance, ws_create_instance_with_cap, ws_deliver_binary,
+    ws_deliver_close, ws_deliver_error, ws_deliver_open, ws_deliver_text, ws_ids_for_cap,
+    ws_prototype,
 };
 
 use ibex_value::{HeapPtr32, Value};
@@ -240,4 +241,48 @@ pub fn install(vm: &mut Vm) -> Result<(), VmError> {
     vm.set_web_slot(WEB_SLOT_CORE, core_internal);
     vm.sync_state_from_heap();
     Ok(())
+}
+
+/// Deeply freeze all installed `ibex-web-core` constructors, prototypes, methods, and hidden
+/// OCap classes (`expose_global = false` `WebSocket` / `WebSocket.prototype` and `crypto.subtle`),
+/// and lock their `globalThis` descriptors (`writable: false, configurable: false`).
+///
+/// Leaves `globalThis` extensibility unchanged unless `freeze_global_this == true`.
+///
+/// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — Web Core prototype & globalThis lockdown
+pub fn lockdown_web_core(vm: &mut Vm) {
+    lockdown_web_core_with_options(vm, false);
+}
+
+/// Same as [`lockdown_web_core`], optionally freezing `globalThis` itself for multi-package sessions.
+pub fn lockdown_web_core_with_options(vm: &mut Vm, freeze_global_this: bool) {
+    #[cfg(feature = "websocket")]
+    {
+        let ws_slot = vm.web_slot(WEB_SLOT_WS);
+        if ws_slot.is_object() {
+            for key in ["WebSocket", "WebSocketProto", "MessageEvent", "CloseEvent"] {
+                let a = vm.roots.atoms.intern(key);
+                let v = get_prop_by_atom(vm, ws_slot, a);
+                if v.is_object()
+                    && let Some(p) = v.as_ptr()
+                {
+                    ibex_vm::object::freeze_intrinsic(vm, p);
+                }
+            }
+        }
+    }
+    #[cfg(feature = "subtle-crypto")]
+    {
+        let crypto_val = vm.get_global("crypto");
+        if crypto_val.is_object() {
+            let a_subtle = vm.roots.atoms.intern("subtle");
+            let subtle_val = get_prop_by_atom(vm, crypto_val, a_subtle);
+            if subtle_val.is_object()
+                && let Some(p) = subtle_val.as_ptr()
+            {
+                ibex_vm::object::freeze_intrinsic(vm, p);
+            }
+        }
+    }
+    vm.lockdown_intrinsics_with_options(freeze_global_this);
 }

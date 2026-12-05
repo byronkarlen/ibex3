@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use ibex_bc::{
     CapManifest, FuncBuild, ModuleBuilder, Opcode, PROFILE_CRYPTO, PROFILE_FETCH, PROFILE_FS,
-    PROFILE_INTL, PROFILE_WEB_CORE,
+    PROFILE_INTL, PROFILE_WEB_CORE, PROFILE_WS,
 };
 
 use crate::{
@@ -28,6 +28,18 @@ pub struct PackagePolicy {
     pub default_deny_imports: bool,
     /// When true, any package not listed in `allowed_capabilities` has `{}` capabilities.
     pub default_deny_capabilities: bool,
+}
+
+/// Return `true` when `specifier` is a relative filesystem/module path (`./`, `../`, `.`, `..`).
+///
+/// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — relative-path package confinement
+#[inline]
+pub fn is_relative_specifier(specifier: &str) -> bool {
+    matches!(specifier, "." | "..")
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with(".\\")
+        || specifier.starts_with("..\\")
 }
 
 impl PackagePolicy {
@@ -53,6 +65,28 @@ impl PackagePolicy {
             .or_default()
             .insert(cap_spec.into());
         self
+    }
+
+    /// Fail closed when a relative import (`./`, `../`, `.`, `..`) escapes `importer_pkg` into a
+    /// different `target_pkg`, even if cross-package bare imports between them are permitted.
+    ///
+    /// @ref LLP 0006.005#2-compile-time-lexical-capability-binding--package-import-policy — package root path confinement
+    /// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — relative-path package confinement
+    pub fn check_relative_confinement(
+        &self,
+        importer_pkg: &str,
+        target_pkg: &str,
+        raw_specifier: &str,
+        file: &str,
+        line: u32,
+        col: u32,
+    ) -> Result<()> {
+        if is_relative_specifier(raw_specifier) && importer_pkg != target_pkg {
+            return Err(CompileError::new(format!(
+                "{file}:{line}:{col}: relative import {raw_specifier:?} escapes package {importer_pkg:?} into package {target_pkg:?}"
+            )));
+        }
+        Ok(())
     }
 
     /// Check whether `importer_pkg` is permitted to import a module belonging to `target_pkg`.
@@ -109,10 +143,16 @@ impl PackagePolicy {
     }
 }
 
-/// Map a virtual capability specifier (e.g. `"exact:http"`) to its required `.ibc` profile bit.
+/// Map a virtual capability specifier (e.g. `"exact:http"`, `"exact:ws"`) to its required `.ibc`
+/// VM/WebCore profile bit. Exact3-specific host services (`exact:sqlite`, `exact:kv`,
+/// `exact:secret`, `exact:env`, `exact:mod/<name>`) intentionally return `0` and are verified via
+/// `CapManifest` + Exact3's `CapabilityResolver`.
+///
+/// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — exact:ws profile bit without Exact3 service coupling
 pub fn profile_bit_for_cap(cap_spec: &str) -> u32 {
     match cap_spec {
         "exact:http" | "exact:fetch" => PROFILE_FETCH,
+        "exact:ws" | "exact:websocket" => PROFILE_WS,
         "exact:fs" => PROFILE_FS,
         "exact:crypto" => PROFILE_CRYPTO,
         "exact:intl" => PROFILE_INTL,
@@ -121,11 +161,12 @@ pub fn profile_bit_for_cap(cap_spec: &str) -> u32 {
     }
 }
 
-/// Map a per-package `inject_globals` entry (e.g. `"fetch"`) to `(cap_spec, export_prop)`.
+/// Map a per-package `inject_globals` entry (e.g. `"fetch"`, `"WebSocket"`) to `(cap_spec, export_prop)`.
 pub fn map_injected_global(name: &str) -> (String, String) {
     match name {
         "fetch" => ("exact:http".to_string(), "fetch".to_string()),
         "Headers" | "Request" | "Response" => ("exact:http".to_string(), name.to_string()),
+        "WebSocket" => ("exact:ws".to_string(), "WebSocket".to_string()),
         "crypto" => ("exact:crypto".to_string(), "crypto".to_string()),
         "fs" => ("exact:fs".to_string(), "fs".to_string()),
         other => (format!("exact:{other}"), other.to_string()),

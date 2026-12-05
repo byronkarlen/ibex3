@@ -42,6 +42,11 @@ struct CapEntry {
     callback: Option<CapHandler>,
 }
 
+/// Default maximum number of GC-live `HostCap` slots permitted per `CapTable`.
+///
+/// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — CapTable max_caps ceiling
+pub const DEFAULT_MAX_CAPS: usize = 4096;
+
 /// Host-owned generational capability table living strictly outside the GC heap.
 ///
 /// - Each live `HostCap` JS cell is a frozen `NativeFnCell` (`FLAG_FROZEN | FLAG_IMMUTABLE_PROTO`)
@@ -54,6 +59,7 @@ pub struct CapTable {
     free_list: Vec<u32>,
     epoch: RevocationEpoch,
     live_count: usize,
+    max_caps: usize,
 }
 
 impl Default for CapTable {
@@ -69,7 +75,18 @@ impl CapTable {
             free_list: Vec::new(),
             epoch: RevocationEpoch(1),
             live_count: 0,
+            max_caps: DEFAULT_MAX_CAPS,
         }
+    }
+
+    #[inline]
+    pub fn max_caps(&self) -> usize {
+        self.max_caps
+    }
+
+    #[inline]
+    pub fn set_max_caps(&mut self, max_caps: usize) {
+        self.max_caps = max_caps;
     }
 
     /// Map a 32-bit generation to a non-zero 16-bit tag (`1..=65535`) stored in `NativeFnCell.header.aux`.
@@ -98,6 +115,23 @@ impl CapTable {
             .iter()
             .filter(|e| e.alive && !e.revoked && e.epoch == ep)
             .count()
+    }
+
+    /// Mint a new generational capability slot holding `callback`, enforcing `max_caps`.
+    pub fn try_mint(&mut self, callback: CapCallback) -> Option<(CapSlot, u16)> {
+        if self.live_count >= self.max_caps {
+            return None;
+        }
+        Some(self.mint_handler(CapHandler::Fn(callback)))
+    }
+
+    /// Mint a new generational capability slot holding a receiver-aware `MethodCapCallback`,
+    /// enforcing `max_caps`.
+    pub fn try_mint_method(&mut self, callback: MethodCapCallback) -> Option<(CapSlot, u16)> {
+        if self.live_count >= self.max_caps {
+            return None;
+        }
+        Some(self.mint_handler(CapHandler::Method(callback)))
     }
 
     /// Mint a new generational capability slot holding `callback`.
@@ -251,6 +285,9 @@ impl CapTable {
         handle: CapSlot,
         callback: CapCallback,
     ) -> Result<(), VmError> {
+        if self.live_count >= self.max_caps {
+            return Err(VmError::OutOfMemory);
+        }
         let idx = handle.slot as usize;
         if idx >= self.entries.len() {
             let old_len = self.entries.len();
@@ -291,15 +328,23 @@ impl Vm {
     /// backed by the host-owned generational [`CapTable`].
     ///
     /// @ref LLP 0006.005#3-unforgeable-attenuated-revocable-hostcap--generational-captable — Vm::mint_host_cap
+    /// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — CapTable max_caps enforcement
     pub fn mint_host_cap(
         &mut self,
         name: &str,
         callback: CapCallback,
     ) -> Result<(Value, CapSlot), VmError> {
+        if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
+            return Err(VmError::OutOfMemory);
+        }
         // Allocate the JS cell first so OOM never leaks a CapTable slot.
         let ptr = alloc_native_fn(self, BuiltinId::InvokeHostCap as u32, name, 0)
             .map_err(|_| VmError::OutOfMemory)?;
-        let (handle, gen_tag) = self.roots.cap_table.mint(callback);
+        let (handle, gen_tag) = self
+            .roots
+            .cap_table
+            .try_mint(callback)
+            .ok_or(VmError::OutOfMemory)?;
         unsafe {
             let nf = self.heap.ptr_to_raw(ptr) as *mut NativeFnCell;
             (*nf).header = CellHeader::new(
@@ -319,9 +364,16 @@ impl Vm {
         name: &str,
         callback: MethodCapCallback,
     ) -> Result<(Value, CapSlot), VmError> {
+        if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
+            return Err(VmError::OutOfMemory);
+        }
         let ptr = alloc_native_fn(self, BuiltinId::InvokeHostCap as u32, name, 0)
             .map_err(|_| VmError::OutOfMemory)?;
-        let (handle, gen_tag) = self.roots.cap_table.mint_method(callback);
+        let (handle, gen_tag) = self
+            .roots
+            .cap_table
+            .try_mint_method(callback)
+            .ok_or(VmError::OutOfMemory)?;
         unsafe {
             let nf = self.heap.ptr_to_raw(ptr) as *mut NativeFnCell;
             (*nf).header = CellHeader::new(
@@ -342,6 +394,9 @@ impl Vm {
         proto: Value,
         callback: CapCallback,
     ) -> Result<(Value, CapSlot), VmError> {
+        if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
+            return Err(VmError::OutOfMemory);
+        }
         let r_proto = self.push_root(proto);
         let ptr = match alloc_native_fn(self, BuiltinId::InvokeHostCap as u32, name, 0) {
             Ok(p) => p,
@@ -368,7 +423,10 @@ impl Vm {
         if !aux_props.is_null() {
             crate::descriptor::freeze_object(self, aux_props);
         }
-        let (handle, gen_tag) = self.roots.cap_table.mint(callback);
+        let Some((handle, gen_tag)) = self.roots.cap_table.try_mint(callback) else {
+            self.pop_roots(r_proto);
+            return Err(VmError::OutOfMemory);
+        };
         unsafe {
             let nf = self.heap.ptr_to_raw(fn_ptr) as *mut NativeFnCell;
             (*nf).header = CellHeader::new(
@@ -404,6 +462,18 @@ impl Vm {
     #[inline]
     pub fn cap_live_count(&self) -> usize {
         self.roots.cap_table.live_count()
+    }
+
+    /// Configured maximum number of GC-live `HostCap` slots allowed in this VM.
+    #[inline]
+    pub fn max_caps(&self) -> usize {
+        self.roots.cap_table.max_caps()
+    }
+
+    /// Set the maximum number of GC-live `HostCap` slots allowed in this VM.
+    #[inline]
+    pub fn set_max_caps(&mut self, max_caps: usize) {
+        self.roots.cap_table.set_max_caps(max_caps);
     }
 
     /// Current [`RevocationEpoch`] of this VM's `CapTable`.

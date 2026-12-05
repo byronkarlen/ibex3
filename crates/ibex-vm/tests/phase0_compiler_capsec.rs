@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ibex_bc::{
-    PROFILE_CRYPTO, PROFILE_FETCH, PROFILE_FS, PROFILE_WEB_CORE, disassemble_module,
-    verify_module_header,
+    CapManifest, FuncBuild, ModuleBuilder, Opcode, PROFILE_CRYPTO, PROFILE_FETCH, PROFILE_FS,
+    PROFILE_WEB_CORE, PROFILE_WS, disassemble_module, verify_module_header,
 };
 use ibex_compile::{
     AdmitDisposition, AdmitPolicy, CompileOptions, GrantedCapabilities, JsxRuntime, ModuleFormat,
@@ -1176,4 +1176,232 @@ fn capsec_per_package_virtual_caps_lexical_inject_globals_policy_and_manifest() 
     );
     let ns_ok = vm_prof.run_module(prof_bytes).unwrap();
     assert_eq!(prop(&mut vm_prof, ns_ok, "ok").as_f64(), Some(1.0));
+}
+
+// =============================================================================
+// 6. LLP 0013: Manifest-Bound HostCapResolve, Relative-Path Confinement & exact:ws
+// =============================================================================
+
+#[test]
+fn llp0013_host_cap_resolve_rejects_undeclared_crafted_ibc_and_enforces_relative_confinement() {
+    // (a) Crafted .ibc without CapManifest calling BuiltinId::HostCapResolve(405) MUST fail closed
+    //     even when a permissive CapabilityResolver is installed!
+    let mut mb = ModuleBuilder::new();
+    let pkg_id = mb.intern_string("app");
+    let cap_id = mb.intern_string("exact:secret");
+    let [p0, p1, p2, p3] = pkg_id.to_le_bytes();
+    let [c0, c1, c2, c3] = cap_id.to_le_bytes();
+    let [b0, b1] = 405u16.to_le_bytes();
+    let code = vec![
+        Opcode::LoadStr as u8, 0, p0, p1, p2, p3,
+        Opcode::LoadStr as u8, 1, c0, c1, c2, c3,
+        Opcode::CallBuiltin as u8, 2, b0, b1, 0, 2,
+        Opcode::Ret as u8, 2,
+    ];
+    let name_str = mb.intern_string("<crafted>");
+    let entry = mb.add_function(FuncBuild {
+        name_str,
+        num_regs: 4,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code,
+        handlers: Vec::new(),
+    });
+    mb.set_entry(entry as u32);
+    let crafted_no_manifest = mb.finish();
+
+    let resolver_called = Arc::new(Mutex::new(0usize));
+    let resolver_called_clone = resolver_called.clone();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.set_cap_resolver(Box::new(FnCapabilityResolver::new(
+        |_, _| true,
+        move |_, _, _| {
+            *resolver_called_clone.lock().unwrap() += 1;
+            Ok(Value::from_f64(999.0))
+        },
+    )));
+    let err = vm.run_module(crafted_no_manifest).unwrap_err();
+    assert!(
+        matches!(err, VmError::Thrown(ref m) if m.contains("undeclared capability")),
+        "crafted .ibc calling HostCapResolve(405) without CapManifest MUST fail closed, got {err:?}"
+    );
+    assert_eq!(
+        *resolver_called.lock().unwrap(),
+        0,
+        "CapabilityResolver::resolve MUST NOT be invoked for undeclared capabilities"
+    );
+
+    // (b) Crafted .ibc declaring ("pkg-a", "exact:http") trying to call HostCapResolve("app", "exact:secret")
+    //     MUST also fail closed!
+    let mut mb2 = ModuleBuilder::new();
+    let pkg_id2 = mb2.intern_string("app");
+    let cap_id2 = mb2.intern_string("exact:secret");
+    let [p0, p1, p2, p3] = pkg_id2.to_le_bytes();
+    let [c0, c1, c2, c3] = cap_id2.to_le_bytes();
+    let code2 = vec![
+        Opcode::LoadStr as u8, 0, p0, p1, p2, p3,
+        Opcode::LoadStr as u8, 1, c0, c1, c2, c3,
+        Opcode::CallBuiltin as u8, 2, b0, b1, 0, 2,
+        Opcode::Ret as u8, 2,
+    ];
+    let name_str2 = mb2.intern_string("<crafted2>");
+    let entry2 = mb2.add_function(FuncBuild {
+        name_str: name_str2,
+        num_regs: 4,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code: code2,
+        handlers: Vec::new(),
+    });
+    mb2.set_entry(entry2 as u32);
+    let mut partial_manifest = CapManifest::default();
+    partial_manifest.add_capability("pkg-a", "exact:http");
+    mb2.set_cap_manifest(partial_manifest);
+    let crafted_wrong_cap = mb2.finish();
+    let err2 = vm.run_module(crafted_wrong_cap).unwrap_err();
+    assert!(
+        matches!(err2, VmError::Thrown(ref m) if m.contains("undeclared capability")),
+        "crafted .ibc resolving capability outside its own CapManifest MUST fail closed, got {err2:?}"
+    );
+    assert_eq!(*resolver_called.lock().unwrap(), 0);
+
+    // (c) Relative-path package confinement: even when pkg-a -> pkg-b bare import is allowed,
+    //     relative ESM/CJS/dynamic imports escaping pkg-a into pkg-b MUST fail closed!
+    let mut rel_res = MapResolver::new();
+    rel_res
+        .add(ResolvedModule {
+            id: "pkg-b/internal.ts".into(),
+            source: "export const secret = 42;".into(),
+            format: ModuleFormat::Esm,
+            package_id: "pkg-b@1.0.0".into(),
+            side_effects: false,
+            inject_globals: vec![],
+        })
+        .add(ResolvedModule {
+            id: "pkg-a/bare-ok.ts".into(),
+            source: r#"import { secret } from "pkg-b"; export const v = secret;"#.into(),
+            format: ModuleFormat::Esm,
+            package_id: "pkg-a@1.0.0".into(),
+            side_effects: false,
+            inject_globals: vec![],
+        })
+        .add(ResolvedModule {
+            id: "pkg-a/esm-escape.ts".into(),
+            source: r#"import { secret } from "../pkg-b/internal.ts"; export const v = secret;"#.into(),
+            format: ModuleFormat::Esm,
+            package_id: "pkg-a@1.0.0".into(),
+            side_effects: false,
+            inject_globals: vec![],
+        })
+        .add(ResolvedModule {
+            id: "pkg-a/cjs-escape.js".into(),
+            source: r#"const b = require("../pkg-b/internal.ts"); module.exports = b.secret;"#.into(),
+            format: ModuleFormat::Cjs,
+            package_id: "pkg-a@1.0.0".into(),
+            side_effects: true,
+            inject_globals: vec![],
+        })
+        .add(ResolvedModule {
+            id: "pkg-a/dyn-escape.ts".into(),
+            source: r#"export const p = import("../pkg-b/internal.ts");"#.into(),
+            format: ModuleFormat::Esm,
+            package_id: "pkg-a@1.0.0".into(),
+            side_effects: true,
+            inject_globals: vec![],
+        })
+        .edge("pkg-a/bare-ok.ts", "pkg-b", "pkg-b/internal.ts")
+        .edge("pkg-a/esm-escape.ts", "../pkg-b/internal.ts", "pkg-b/internal.ts")
+        .edge("pkg-a/cjs-escape.js", "../pkg-b/internal.ts", "pkg-b/internal.ts")
+        .edge("pkg-a/dyn-escape.ts", "../pkg-b/internal.ts", "pkg-b/internal.ts");
+
+    let mut policy = PackagePolicy {
+        default_deny_imports: true,
+        default_deny_capabilities: true,
+        ..Default::default()
+    };
+    policy.allow_import("pkg-a@1.0.0", "pkg-b@1.0.0");
+
+    // Bare import succeeds under allowed_imports.
+    assert!(
+        compile_with_resolver(
+            "pkg-a/bare-ok.ts",
+            &mut rel_res,
+            &CompileOptions {
+                is_typescript: true,
+                return_module_namespace: true,
+                package_policy: Some(policy.clone()),
+                ..Default::default()
+            },
+        )
+        .is_ok()
+    );
+
+    // Relative ESM, CJS, and dynamic imports crossing package_id MUST all fail closed!
+    for entry_id in ["pkg-a/esm-escape.ts", "pkg-a/cjs-escape.js", "pkg-a/dyn-escape.ts"] {
+        let err = compile_with_resolver(
+            entry_id,
+            &mut rel_res,
+            &CompileOptions {
+                is_typescript: entry_id.ends_with(".ts"),
+                package_policy: Some(policy.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("escapes package") && err.message.contains(entry_id),
+            "{entry_id} MUST fail closed on relative package escape, got: {}",
+            err.message
+        );
+    }
+
+    // (d) inject_globals: ["WebSocket"] maps to ("exact:ws", "WebSocket") with PROFILE_WS,
+    //     while Exact3 host caps ("exact:mod/haptics", "exact:sqlite") carry profile_bit = 0.
+    let mut ws_res = MapResolver::new();
+    ws_res.add(ResolvedModule {
+        id: "app/ws.ts".into(),
+        source: r#"
+            import { impact } from "exact:mod/haptics";
+            import { open } from "exact:sqlite";
+            export function go() { return [typeof WebSocket, typeof impact, typeof open]; }
+        "#
+        .into(),
+        format: ModuleFormat::Esm,
+        package_id: "app".into(),
+        side_effects: true,
+        inject_globals: vec!["WebSocket".into()],
+    });
+    let mut ws_policy = PackagePolicy {
+        default_deny_imports: true,
+        default_deny_capabilities: true,
+        ..Default::default()
+    };
+    ws_policy
+        .allow_capability("app", "exact:ws")
+        .allow_capability("app", "exact:mod/haptics")
+        .allow_capability("app", "exact:sqlite");
+    let ws_bytes = compile_with_resolver(
+        "app/ws.ts",
+        &mut ws_res,
+        &CompileOptions {
+            is_typescript: true,
+            return_module_namespace: true,
+            package_policy: Some(ws_policy),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ws_view = verify_module_header(&ws_bytes).unwrap();
+    let ws_manifest = ws_view.cap_manifest().expect("manifest must be emitted");
+    assert_eq!(
+        ws_manifest.required_profiles, PROFILE_WS,
+        "only exact:ws sets PROFILE_WS; Exact3 services exact:mod/* and exact:sqlite keep profile_bit = 0"
+    );
+    assert!(ws_manifest.capabilities.contains(&("app".into(), "exact:ws".into())));
+    assert!(ws_manifest.capabilities.contains(&("app".into(), "exact:mod/haptics".into())));
+    assert!(ws_manifest.capabilities.contains(&("app".into(), "exact:sqlite".into())));
 }

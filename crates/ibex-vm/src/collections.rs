@@ -13,121 +13,9 @@ use ibex_heap::{
     CellHeader, CellKind, CollectionCell, ElementsKind, FLAG_WEAK_ENTRIES, OutOfMemory,
     SmallValueArrayCell, TypedArrayCell, sv_array_size,
 };
-use ibex_value::{HeapPtr32, SmallValue, SymbolId, Value};
-use std::collections::{HashMap, HashSet};
+use ibex_value::{HeapPtr32, SmallValue, Value};
 
-// Well-known Symbol IDs (fixed across all realms & snapshots!)
-pub const SYM_ITERATOR: SymbolId = SymbolId(1);
-pub const SYM_ASYNC_ITERATOR: SymbolId = SymbolId(2);
-pub const SYM_TO_STRING_TAG: SymbolId = SymbolId(3);
-pub const SYM_TO_PRIMITIVE: SymbolId = SymbolId(4);
-pub const SYM_HAS_INSTANCE: SymbolId = SymbolId(5);
-pub const SYM_SPECIES: SymbolId = SymbolId(6);
-pub const SYM_IS_CONCAT_SPREADABLE: SymbolId = SymbolId(7);
-pub const SYM_MATCH: SymbolId = SymbolId(8);
-pub const SYM_REPLACE: SymbolId = SymbolId(9);
-pub const SYM_SEARCH: SymbolId = SymbolId(10);
-pub const SYM_SPLIT: SymbolId = SymbolId(11);
-pub const SYM_MATCH_ALL: SymbolId = SymbolId(12);
-pub const SYM_UNSCOPABLES: SymbolId = SymbolId(13);
-
-/// Internal atom key prefix for Symbol-keyed properties (filtered out of string property listings).
-pub const SYMBOL_KEY_PREFIX: &str = "\0@sym:";
-/// Internal atom key prefix for private `#field` slots (filtered out of ALL reflection APIs).
-pub const PRIVATE_KEY_PREFIX: &str = "\0#priv_";
-
-#[inline]
-pub fn is_hidden_prop_key(name: &str) -> bool {
-    name.starts_with('\0')
-}
-
-#[inline]
-pub fn symbol_to_prop_key(sym: SymbolId) -> String {
-    format!("{SYMBOL_KEY_PREFIX}{}", sym.0)
-}
-
-#[inline]
-pub fn parse_symbol_prop_key(name: &str) -> Option<SymbolId> {
-    name.strip_prefix(SYMBOL_KEY_PREFIX)
-        .and_then(|s| s.parse::<u32>().ok())
-        .map(SymbolId)
-}
-
-/// Realm symbol registry (unique symbols, `Symbol.for` global map, and well-known symbols).
-#[derive(Clone, Debug)]
-pub struct SymbolTable {
-    pub descriptions: Vec<Option<String>>, // index 0 unused; SymbolId(i) -> descriptions[i]
-    pub global_for: HashMap<String, SymbolId>,
-    pub registered: HashSet<u32>,
-}
-
-impl Default for SymbolTable {
-    fn default() -> Self {
-        let mut st = Self {
-            descriptions: vec![None],
-            global_for: HashMap::new(),
-            registered: HashSet::new(),
-        };
-        for desc in [
-            "Symbol.iterator",
-            "Symbol.asyncIterator",
-            "Symbol.toStringTag",
-            "Symbol.toPrimitive",
-            "Symbol.hasInstance",
-            "Symbol.species",
-            "Symbol.isConcatSpreadable",
-            "Symbol.match",
-            "Symbol.replace",
-            "Symbol.search",
-            "Symbol.split",
-            "Symbol.matchAll",
-            "Symbol.unscopables",
-        ] {
-            st.descriptions.push(Some(desc.to_string()));
-        }
-        st
-    }
-}
-
-impl SymbolTable {
-    pub fn create(&mut self, desc: Option<String>) -> SymbolId {
-        let id = self.descriptions.len() as u32;
-        self.descriptions.push(desc);
-        SymbolId(id)
-    }
-
-    pub fn symbol_for(&mut self, key: &str) -> SymbolId {
-        if let Some(&id) = self.global_for.get(key) {
-            return id;
-        }
-        let id = self.create(Some(key.to_string()));
-        self.global_for.insert(key.to_string(), id);
-        self.registered.insert(id.0);
-        id
-    }
-
-    pub fn key_for(&self, sym: SymbolId) -> Option<&str> {
-        if !self.registered.contains(&sym.0) {
-            return None;
-        }
-        self.descriptions.get(sym.0 as usize)?.as_deref()
-    }
-
-    pub fn is_registered(&self, sym: SymbolId) -> bool {
-        self.registered.contains(&sym.0)
-    }
-
-    pub fn description(&self, sym: SymbolId) -> Option<&str> {
-        self.descriptions.get(sym.0 as usize)?.as_deref()
-    }
-
-    pub fn format_symbol(&self, sym: SymbolId) -> String {
-        match self.description(sym) {
-            Some(d) => format!("Symbol({d})"),
-            None => "Symbol()".to_string(),
-        }
-    }
-}
+pub use crate::symbol::*;
 
 /// ES2024 `SameValueZero(a, b)` (used by `Map`, `Set`, `Array.prototype.includes`).
 pub fn same_value_zero(vm: &Vm, a: Value, b: Value) -> bool {
@@ -1410,35 +1298,6 @@ pub fn builtin_weakset_method(vm: &mut Vm, this: Value, args: &[Value], op: u8) 
         1 => Ok(Value::from_bool(can_be_held_weakly(vm, k) && set_has(vm, ptr, k))),
         2 => Ok(Value::from_bool(can_be_held_weakly(vm, k) && set_delete(vm, ptr, k))),
         _ => Ok(Value::UNDEFINED),
-    }
-}
-
-pub fn builtin_symbol_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let desc = match args.first().copied() {
-        None => None,
-        Some(v) if v.is_undefined() => None,
-        Some(v) => Some(crate::coerce::to_string_val(vm, v)?),
-    };
-    let id = vm.symbols.create(desc);
-    Ok(Value::from_symbol(id))
-}
-
-pub fn builtin_symbol_for(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let key = crate::coerce::to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-    Ok(Value::from_symbol(vm.symbols.symbol_for(&key)))
-}
-
-pub fn builtin_symbol_key_for(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let Some(sym) = v.as_symbol() else {
-        return Err(vm.make_type_error("Symbol.keyFor requires a symbol"));
-    };
-    match vm.symbols.key_for(sym).map(|s| s.to_string()) {
-        Some(k) => {
-            let p = vm.alloc_str(&k).map_err(|_| vm.make_range_error("Out of memory"))?;
-            Ok(Value::from_string(p))
-        }
-        None => Ok(Value::UNDEFINED),
     }
 }
 

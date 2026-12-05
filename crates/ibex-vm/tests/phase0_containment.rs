@@ -735,3 +735,123 @@ fn cap_table_revocation_frozen_cell_gc_reclamation_and_snapshot_refusal() {
     assert!(gc_vm.capture_realm_template().is_ok());
     assert!(save_snapshot(&mut gc_vm).is_ok());
 }
+
+// ============================================================================
+// 8. LLP 0013: SymbolTable Heap::charge_aux & CapTable max_caps Ceiling
+// ============================================================================
+
+#[test]
+fn symbol_table_charges_max_heap_bytes_and_keeps_symbol_for_open() {
+    // (a) Symbol.for() remains usable under strict multi-package lockdown (freeze_global_this == true)
+    {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.lockdown_intrinsics_with_options(true);
+        let res = run_js(
+            &mut vm,
+            r#"
+            const a = Symbol.for("react.element");
+            const b = Symbol.for("react.element");
+            if (a !== b || Symbol.keyFor(a) !== "react.element") {
+                throw new Error("Symbol.for registry broken under strict lockdown");
+            }
+            "#,
+        );
+        assert!(res.is_ok(), "Symbol.for must work under strict lockdown, got {res:?}");
+    }
+
+    // (b) Flooding Symbol.for() hits max_heap_bytes cleanly via Heap::charge_aux
+    {
+        let mut vm = Vm::new(VmConfig {
+            max_heap_bytes: 4 * 1024 * 1024,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let res = run_js(
+            &mut vm,
+            r#"
+            const pad = "x".repeat(256);
+            for (let i = 0; i < 40000; i++) {
+                Symbol.for("k_" + i + "_" + pad);
+            }
+            "#,
+        );
+        assert!(
+            res.is_err(),
+            "Symbol.for() flood MUST fail with OOM under 4 MiB max_heap_bytes"
+        );
+        assert!(
+            vm.heap.charged_bytes() <= vm.heap.max_heap_bytes,
+            "charged_bytes {} must stay <= max_heap_bytes {}",
+            vm.heap.charged_bytes(),
+            vm.heap.max_heap_bytes
+        );
+    }
+
+    // (c) Flooding unique Symbol(...) descriptions also hits max_heap_bytes cleanly
+    {
+        let mut vm = Vm::new(VmConfig {
+            max_heap_bytes: 4 * 1024 * 1024,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let res = run_js(
+            &mut vm,
+            r#"
+            const pad = "y".repeat(512);
+            for (let i = 0; i < 30000; i++) {
+                Symbol("u_" + i + "_" + pad);
+            }
+            "#,
+        );
+        assert!(
+            res.is_err(),
+            "unique Symbol() flood MUST fail with OOM under 4 MiB max_heap_bytes"
+        );
+        assert!(vm.heap.charged_bytes() <= vm.heap.max_heap_bytes);
+    }
+}
+
+#[test]
+fn cap_table_max_caps_ceiling_and_reclamation() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let tmpl = vm.capture_realm_template().unwrap();
+    vm.set_max_caps(3);
+    assert_eq!(vm.max_caps(), 3);
+
+    let mut rooted = Vec::new();
+    for i in 0..3 {
+        let (v, _h) = vm
+            .mint_host_cap("boundedCap", Box::new(move |_, _, _| Ok(Value::from_f64(i as f64))))
+            .unwrap();
+        rooted.push(vm.push_root(v));
+    }
+    assert_eq!(vm.cap_live_count(), 3);
+
+    // 4th mint MUST fail closed across all mint variants without leaking slots!
+    assert!(matches!(
+        vm.mint_host_cap("overCap", Box::new(|_, _, _| Ok(Value::UNDEFINED))),
+        Err(VmError::OutOfMemory)
+    ));
+    assert!(matches!(
+        vm.mint_host_method_cap("overMethod", Box::new(|_, _, _, _| Ok(Value::UNDEFINED))),
+        Err(VmError::OutOfMemory)
+    ));
+    assert!(matches!(
+        vm.mint_host_ctor_cap("overCtor", Value::NULL, Box::new(|_, _, _| Ok(Value::UNDEFINED))),
+        Err(VmError::OutOfMemory)
+    ));
+    assert_eq!(vm.cap_live_count(), 3);
+
+    // Drop roots & major GC reclaims slots so minting succeeds again!
+    vm.pop_roots(rooted[0]);
+    vm.sync_heap_from_state();
+    vm.heap.collect_major(&mut vm.roots).unwrap();
+    vm.sync_state_from_heap();
+    assert_eq!(vm.cap_live_count(), 0);
+    assert!(vm.mint_host_cap("afterGc", Box::new(|_, _, _| Ok(Value::TRUE))).is_ok());
+
+    // Resetting from RealmTemplate preserves max_caps ceiling!
+    vm.reset_from_template(&tmpl).unwrap();
+    assert_eq!(vm.max_caps(), 3);
+    assert_eq!(vm.cap_live_count(), 0);
+}

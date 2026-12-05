@@ -1195,11 +1195,7 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         global_for.insert(k, id);
         registered.insert(id.0);
     }
-    let symbols = SymbolTable {
-        descriptions,
-        global_for,
-        registered,
-    };
+    let symbols = SymbolTable::from_parts(descriptions, global_for, registered);
 
     // 4. ShapeTable
     let proto_epoch = r.u32()?;

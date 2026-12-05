@@ -809,6 +809,8 @@ impl Vm {
     #[inline(always)]
     pub fn sync_state_from_heap(&mut self) {
         self.state.nursery_ptr = self.heap.nursery_ptr;
+        let rem = self.heap.max_heap_bytes.saturating_sub(self.heap.charged_bytes());
+        self.state.nursery_end = self.heap.nursery_end.min(self.heap.nursery_ptr.saturating_add(rem.min(u32::MAX as usize) as u32));
         self.state.cage_base = self.heap.cage_base();
         self.state.global_obj = self.roots.intrinsics.global_obj;
         self.state.object_proto = self.roots.intrinsics.object_proto;
@@ -846,13 +848,16 @@ impl Vm {
         self.roots.atoms.try_intern(&mut self.heap, s)
     }
 
-    /// Charge any pending `AtomTable` and `ShapeTable` growth to `Heap::charge_aux`, latching `DISPATCH_OOM` on failure.
+    /// Charge any pending `AtomTable`, `ShapeTable`, and `SymbolTable` growth to `Heap::charge_aux`, latching `DISPATCH_OOM` on failure.
     #[inline]
     pub(crate) fn sync_atom_aux_bytes(&mut self) -> Result<(), OutOfMemory> {
         self.roots.atoms.sync_to_heap(&mut self.heap).inspect_err(|_| {
             self.state.status = DISPATCH_OOM;
         })?;
         self.shapes.sync_to_heap(&mut self.heap).inspect_err(|_| {
+            self.state.status = DISPATCH_OOM;
+        })?;
+        self.symbols.sync_to_heap(&mut self.heap).inspect_err(|_| {
             self.state.status = DISPATCH_OOM;
         })
     }

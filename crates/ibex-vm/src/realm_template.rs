@@ -42,6 +42,7 @@ struct ModuleTemplate {
     /// Verified bytecode start byte offset within `bytes` (`None` if not yet verified).
     verified_code_offsets: Vec<Option<usize>>,
     entry_func: u32,
+    declared_caps: HashSet<(String, String)>,
     mod_strings: Vec<HeapPtr32>,
     obj_tmpl_slots: Vec<Box<[SmallValue]>>,
 }
@@ -408,6 +409,7 @@ impl Vm {
                     arr_tmpl_doubles: m.arr_tmpl_doubles.clone(),
                     verified_code_offsets,
                     entry_func: m.entry_func,
+                    declared_caps: m.declared_caps.clone(),
                     mod_strings: self.roots.mod_strings[mid].clone(),
                     obj_tmpl_slots: self.roots.obj_tmpl_slots[mid].clone(),
                 }
@@ -561,11 +563,14 @@ impl Vm {
             && self.symbols.descriptions.len() == tmpl.symbols_descriptions.len()
             && self.symbols.global_for.len() == tmpl.symbols_global_for.len())
         {
-            self.symbols = SymbolTable {
-                descriptions: tmpl.symbols_descriptions.clone(),
-                global_for: tmpl.symbols_global_for.clone(),
-                registered: tmpl.symbols_registered.clone(),
-            };
+            self.symbols = SymbolTable::from_parts(
+                tmpl.symbols_descriptions.clone(),
+                tmpl.symbols_global_for.clone(),
+                tmpl.symbols_registered.clone(),
+            );
+        } else {
+            self.symbols.tracked_bytes = 0;
+            self.symbols.charged_bytes = 0;
         }
         self.roots.bound_callbacks.clone_from(&tmpl.bound_callbacks);
         self.roots.promise_settled.clone_from(&tmpl.promise_settled);
@@ -726,6 +731,7 @@ impl Vm {
                     arr_tmpl_doubles: arr_doubles,
                     verified,
                     entry_func: tm.entry_func,
+                    declared_caps: tm.declared_caps.clone(),
                 });
             }
         }

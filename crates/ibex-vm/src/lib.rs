@@ -55,6 +55,7 @@ pub mod stack_trace;
 pub mod string;
 pub mod string_es2024;
 pub mod string_ops;
+pub mod symbol;
 pub mod typed_array;
 pub mod typed_array_es2024;
 pub mod typed_array_methods;

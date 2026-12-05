@@ -445,3 +445,224 @@ fn tier3_alone_without_web_fetch_degrades_gracefully() {
     );
     assert_eq!(json, r#"[true,true,"arraybuffer"]"#);
 }
+
+#[cfg(all(feature = "web-fetch", feature = "websocket", feature = "subtle-crypto"))]
+#[test]
+fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_web_core() {
+    use ibex_web_core::{
+        WsHostActions, install, install_subtle_crypto, install_web_fetch,
+        install_websocket_with_options, lockdown_web_core, ws_create_instance_with_cap,
+        ws_deliver_close, ws_deliver_open, ws_ids_for_cap, ws_prototype,
+    };
+    use std::sync::Mutex;
+
+    const CAP_PKG_A: u64 = 101;
+    const CAP_PKG_B: u64 = 202;
+
+    #[derive(Clone, Default)]
+    struct CapPolicyWsHost {
+        log: Arc<Mutex<Vec<String>>>,
+        revoked: Arc<Mutex<std::collections::HashSet<u64>>>,
+    }
+
+    impl WsHostActions for CapPolicyWsHost {
+        fn on_open(&mut self, ws_id: u64, url: String, _protocols: Vec<String>) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("unattributed-open:{ws_id}:{url}"));
+        }
+        fn on_send_text(&mut self, ws_id: u64, text: String) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("unattributed-send:{ws_id}:{text}"));
+        }
+        fn on_send_binary(&mut self, _ws_id: u64, _bytes: Vec<u8>) {}
+        fn on_close(&mut self, _ws_id: u64, _code: u16, _reason: String) {}
+
+        fn on_open_with_cap(
+            &mut self,
+            cap_id: u64,
+            ws_id: u64,
+            url: String,
+            _protocols: Vec<String>,
+        ) -> Result<(), String> {
+            if self.revoked.lock().unwrap().contains(&cap_id) {
+                return Err("CAP_DENIED: revoked".into());
+            }
+            let allowed = match cap_id {
+                CAP_PKG_A => url.starts_with("wss://allowed-a.example/"),
+                CAP_PKG_B => url.starts_with("wss://allowed-b.example/"),
+                _ => false,
+            };
+            if !allowed {
+                return Err(format!("CAP_DENIED: origin refused for cap {cap_id}: {url}"));
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("open:{cap_id}:{ws_id}:{url}"));
+            Ok(())
+        }
+
+        fn on_send_text_with_cap(
+            &mut self,
+            cap_id: u64,
+            ws_id: u64,
+            text: String,
+        ) -> Result<(), String> {
+            if self.revoked.lock().unwrap().contains(&cap_id) {
+                return Err("CAP_DENIED: revoked".into());
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("send:{cap_id}:{ws_id}:{text}"));
+            Ok(())
+        }
+
+        fn on_close_with_cap(&mut self, cap_id: u64, ws_id: u64, code: u16, reason: String) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("close:{cap_id}:{ws_id}:{code}:{reason}"));
+        }
+    }
+
+    let host = CapPolicyWsHost::default();
+    let log = host.log.clone();
+    let revoked = host.revoked.clone();
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    install(&mut vm).unwrap();
+    install_web_fetch(&mut vm).unwrap();
+    install_websocket_with_options(&mut vm, Some(Box::new(host)), false).unwrap();
+    install_subtle_crypto(&mut vm).unwrap();
+    lockdown_web_core(&mut vm);
+
+    // Mint per-package HostCap constructors carrying CAP_PKG_A / CAP_PKG_B.
+    let proto = ws_prototype(&mut vm);
+    assert!(proto.is_object(), "WebSocket.prototype must be retrievable even when expose_global=false");
+    let (ws_a_ctor, _slot_a) = vm
+        .mint_host_ctor_cap(
+            "WebSocket",
+            proto,
+            Box::new(|vm, _slot, args| ws_create_instance_with_cap(vm, CAP_PKG_A, args)),
+        )
+        .unwrap();
+    let r_a = vm.push_root(ws_a_ctor);
+    let a_key = vm.roots.atoms.intern("__pkgA_WS");
+    let g_ptr = vm.roots.intrinsics.global_obj;
+    let a_val = vm.root_at(r_a);
+    ibex_vm::object::put_own_prop_unchecked(&mut vm, g_ptr, a_key, a_val).unwrap();
+    vm.pop_roots(r_a);
+
+    // 1. Verify globalThis.WebSocket is absent, PkgA opens allowed origin, constructor escape FAILS,
+    //    denied origin FAILS without leaking open_caps, and lockdown_web_core froze prototypes & globals!
+    let json = eval_json_async(
+        &mut vm,
+        "",
+        r#"(() => {
+            const globalWsAbsent = typeof globalThis.WebSocket === "undefined";
+            const s = new __pkgA_WS("wss://allowed-a.example/chat");
+            const isInstance = s instanceof __pkgA_WS;
+            globalThis.__liveSocket = s;
+
+            let ctorEscapeBlocked = false;
+            try {
+                new s.constructor("wss://evil.example/steal");
+            } catch (e) {
+                ctorEscapeBlocked = (e instanceof TypeError) && String(e.message).includes("Illegal constructor");
+            }
+
+            let deniedOriginBlocked = false;
+            try {
+                new __pkgA_WS("wss://allowed-b.example/nope");
+            } catch (e) {
+                deniedOriginBlocked = (e instanceof TypeError) && String(e.message).includes("CAP_DENIED");
+            }
+
+            let protoPolluteBlocked = false;
+            try {
+                Object.getPrototypeOf(s).evil = 1;
+            } catch (e) {
+                protoPolluteBlocked = true;
+            }
+
+            let urlProtoFrozen = false;
+            try {
+                URL.prototype.evil = 1;
+            } catch (e) {
+                urlProtoFrozen = true;
+            }
+
+            let subtleFrozen = false;
+            try {
+                crypto.subtle.evil = 1;
+            } catch (e) {
+                subtleFrozen = true;
+            }
+
+            const urlDesc = Object.getOwnPropertyDescriptor(globalThis, "URL");
+            const headersDesc = Object.getOwnPropertyDescriptor(globalThis, "Headers");
+
+            return {
+                globalWsAbsent,
+                isInstance,
+                ctorEscapeBlocked,
+                deniedOriginBlocked,
+                protoPolluteBlocked,
+                urlProtoFrozen,
+                subtleFrozen,
+                urlLocked: urlDesc.writable === false && urlDesc.configurable === false,
+                headersLocked: headersDesc.writable === false && headersDesc.configurable === false,
+            };
+        })()"#,
+    );
+    assert_eq!(
+        json,
+        r#"{"globalWsAbsent":true,"isInstance":true,"ctorEscapeBlocked":true,"deniedOriginBlocked":true,"protoPolluteBlocked":true,"urlProtoFrozen":true,"subtleFrozen":true,"urlLocked":true,"headersLocked":true}"#
+    );
+
+    // Only the single authorized socket for CAP_PKG_A is registered; denied/escaped attempts never entered host state!
+    let ids_a = ws_ids_for_cap(&vm, CAP_PKG_A);
+    assert_eq!(ids_a.len(), 1);
+    assert!(ws_ids_for_cap(&vm, CAP_PKG_B).is_empty());
+    let ws_id = ids_a[0];
+
+    // 2. Deliver open, send attributed text, then revoke CAP_PKG_A and prove further send() fails closed!
+    ws_deliver_open(&mut vm, ws_id, "", "").unwrap();
+    let send_ok = eval_json_async(&mut vm, "", r#"(__liveSocket.send("hello"), true)"#);
+    assert_eq!(send_ok, "true");
+
+    revoked.lock().unwrap().insert(CAP_PKG_A);
+    let send_revoked = eval_json_async(
+        &mut vm,
+        "",
+        r#"(() => {
+            try {
+                __liveSocket.send("after-revoke");
+                return false;
+            } catch (e) {
+                return (e instanceof TypeError) && String(e.message).includes("revoked");
+            }
+        })()"#,
+    );
+    assert_eq!(send_revoked, "true");
+
+    // Host tears down all open sockets for revoked CAP_PKG_A via ws_ids_for_cap.
+    for id in ws_ids_for_cap(&vm, CAP_PKG_A) {
+        ws_deliver_close(&mut vm, id, 1008, "revoked", false).unwrap();
+    }
+    assert!(ws_ids_for_cap(&vm, CAP_PKG_A).is_empty());
+
+    let recorded = log.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            format!("open:{CAP_PKG_A}:{ws_id}:wss://allowed-a.example/chat"),
+            format!("send:{CAP_PKG_A}:{ws_id}:hello"),
+        ]
+    );
+}
