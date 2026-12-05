@@ -126,10 +126,7 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
     let mut root_symbols = HashMap::<String, SymbolId>::new();
     for symbol in semantic.scoping().symbol_ids() {
         if semantic.scoping().symbol_scope_id(symbol) == semantic.scoping().root_scope_id() {
-            root_symbols.insert(
-                semantic.scoping().symbol_name(symbol).to_string(),
-                symbol,
-            );
+            root_symbols.insert(semantic.scoping().symbol_name(symbol).to_string(), symbol);
         }
     }
     for stmt in &program.body {
@@ -164,10 +161,8 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
                     }
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
                         meta.namespace_imports.push(dep);
-                        local_imports.insert(
-                            s.local.symbol_id.get().unwrap(),
-                            ExpEntry::Namespace(dep),
-                        );
+                        local_imports
+                            .insert(s.local.symbol_id.get().unwrap(), ExpEntry::Namespace(dep));
                     }
                 }
             }
@@ -179,11 +174,15 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
                 let syms = decl_root_symbols(&d.declaration, semantic);
                 if syms.is_empty() {
                     if let Declaration::TSTypeAliasDeclaration(t) = &d.declaration {
-                        meta.type_exports
-                            .insert(t.id.name.to_string(), ExpEntry::Local(id, t.id.name.to_string()));
+                        meta.type_exports.insert(
+                            t.id.name.to_string(),
+                            ExpEntry::Local(id, t.id.name.to_string()),
+                        );
                     } else if let Declaration::TSInterfaceDeclaration(i) = &d.declaration {
-                        meta.type_exports
-                            .insert(i.id.name.to_string(), ExpEntry::Local(id, i.id.name.to_string()));
+                        meta.type_exports.insert(
+                            i.id.name.to_string(),
+                            ExpEntry::Local(id, i.id.name.to_string()),
+                        );
                     }
                 } else {
                     for (name, _) in syms {
@@ -298,12 +297,21 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
     Ok(meta)
 }
 
-fn resolve_export(
+fn resolve_export(meta: &[ModMeta], formats: &[ModuleFormat], id: usize, name: &str) -> ResOutcome {
+    let mut seen = HashSet::new();
+    resolve_export_seen(meta, formats, id, name, &mut seen)
+}
+
+fn resolve_export_seen(
     meta: &[ModMeta],
     formats: &[ModuleFormat],
     id: usize,
     name: &str,
+    seen: &mut HashSet<(usize, String)>,
 ) -> ResOutcome {
+    if !seen.insert((id, name.to_string())) {
+        return ResOutcome::NotFound;
+    }
     if matches!(formats[id], ModuleFormat::Cjs | ModuleFormat::VirtualCap) {
         return ResOutcome::Resolved(ResBinding::Dynamic(id));
     }
@@ -311,7 +319,9 @@ fn resolve_export(
         return match entry {
             ExpEntry::Local(m, local) => ResOutcome::Resolved(ResBinding::Local(*m, local.clone())),
             ExpEntry::Namespace(m) => ResOutcome::Resolved(ResBinding::Namespace(*m)),
-            ExpEntry::Indirect(dep, remote) => resolve_export(meta, formats, *dep, remote),
+            ExpEntry::Indirect(dep, remote) => {
+                resolve_export_seen(meta, formats, *dep, remote, seen)
+            }
         };
     }
     if name == "default" {
@@ -319,7 +329,7 @@ fn resolve_export(
     }
     let mut star: Option<ResBinding> = None;
     for &dep in &meta[id].star_exports {
-        match resolve_export(meta, formats, dep, name) {
+        match resolve_export_seen(meta, formats, dep, name, seen) {
             ResOutcome::NotFound => {}
             ResOutcome::Ambiguous => return ResOutcome::Ambiguous,
             ResOutcome::Resolved(b) => {
@@ -337,6 +347,20 @@ fn resolve_export(
 }
 
 fn resolve_type_export(meta: &[ModMeta], formats: &[ModuleFormat], id: usize, name: &str) -> bool {
+    let mut seen = HashSet::new();
+    resolve_type_export_seen(meta, formats, id, name, &mut seen)
+}
+
+fn resolve_type_export_seen(
+    meta: &[ModMeta],
+    formats: &[ModuleFormat],
+    id: usize,
+    name: &str,
+    seen: &mut HashSet<(usize, String)>,
+) -> bool {
+    if !seen.insert((id, name.to_string())) {
+        return false;
+    }
     if let Some(entry) = meta[id].type_exports.get(name) {
         return match entry {
             ExpEntry::Local(_, _) | ExpEntry::Namespace(_) => true,
@@ -344,12 +368,12 @@ fn resolve_type_export(meta: &[ModMeta], formats: &[ModuleFormat], id: usize, na
                 matches!(
                     resolve_export(meta, formats, *dep, remote),
                     ResOutcome::Resolved(_)
-                ) || resolve_type_export(meta, formats, *dep, remote)
+                ) || resolve_type_export_seen(meta, formats, *dep, remote, seen)
             }
         };
     }
     if let Some(ExpEntry::Indirect(dep, remote)) = meta[id].exports.get(name)
-        && resolve_type_export(meta, formats, *dep, remote)
+        && resolve_type_export_seen(meta, formats, *dep, remote, seen)
     {
         return true;
     }
@@ -359,7 +383,7 @@ fn resolve_type_export(meta: &[ModMeta], formats: &[ModuleFormat], id: usize, na
     meta[id]
         .star_exports
         .iter()
-        .any(|&dep| resolve_type_export(meta, formats, dep, name))
+        .any(|&dep| resolve_type_export_seen(meta, formats, dep, name, seen))
 }
 
 pub(crate) fn validate_esm_graph(nodes: &[Node<'_>], meta: &[ModMeta]) -> Result<()> {

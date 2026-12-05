@@ -105,7 +105,10 @@ impl std::error::Error for ResolveError {}
 
 /// Host-supplied module resolver decoupling `ibex-compile` from filesystem & NPM policy.
 pub trait ModuleResolver {
-    fn resolve(&mut self, req: ResolveRequest<'_>) -> std::result::Result<ResolvedModule, ResolveError>;
+    fn resolve(
+        &mut self,
+        req: ResolveRequest<'_>,
+    ) -> std::result::Result<ResolvedModule, ResolveError>;
 }
 
 /// Compile an entry module and its transitive dependency graph using a host [`ModuleResolver`].
@@ -189,6 +192,7 @@ struct ResolverGraph<'a, 'o> {
     visiting_esm: HashSet<String>,
     visiting_tla: Vec<(String, bool)>,
     pending_dynamic: Vec<(usize, u32, String)>,
+    static_cycle_err: Option<CompileError>,
 }
 
 impl<'a, 'o> ResolverGraph<'a, 'o> {
@@ -201,6 +205,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             visiting_esm: HashSet::new(),
             visiting_tla: Vec::new(),
             pending_dynamic: Vec::new(),
+            static_cycle_err: None,
         }
     }
 
@@ -238,7 +243,9 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 col,
                 resolver,
             )?;
-            self.nodes[from_id].dynamic_imports.insert(span_start, target_id);
+            self.nodes[from_id]
+                .dynamic_imports
+                .insert(span_start, target_id);
         }
         Ok(entry)
     }
@@ -321,7 +328,12 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 } else {
                     "cyclic static imports require a host module loader"
                 };
-                return Err(CompileError::new(format!("{}:{line}:{col}: {msg}", resolved.id)));
+                if self.static_cycle_err.is_none() {
+                    self.static_cycle_err = Some(CompileError::new(format!(
+                        "{}:{line}:{col}: {msg}",
+                        resolved.id
+                    )));
+                }
             }
             return Ok(existing);
         }
@@ -427,7 +439,13 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             } else {
                 policy.clone()
             };
-            let report = check_program(program, &built.semantic, &line_index, &resolved.id, &eff_policy);
+            let report = check_program(
+                program,
+                &built.semantic,
+                &line_index,
+                &resolved.id,
+                &eff_policy,
+            );
             if report.is_rejected() {
                 return Err(report.into_compile_error());
             }
@@ -611,10 +629,17 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
 
         // 2. Validate ESM-to-ESM static imports/re-exports before pruning.
         validate_esm_graph(&self.nodes, &meta)?;
+        if let Some(err) = self.static_cycle_err {
+            return Err(err);
+        }
 
         // 3. Whole-module dead-code elimination under `side_effects: false`.
-        let (live_ids, live_exports) =
-            compute_live_modules(&self.nodes, &meta, entry_idx, self.opts.return_module_namespace);
+        let (live_ids, live_exports) = compute_live_modules(
+            &self.nodes,
+            &meta,
+            entry_idx,
+            self.opts.return_module_namespace,
+        );
         let mut old_to_new = HashMap::<usize, usize>::new();
         let mut live_nodes = Vec::with_capacity(live_ids.len());
         let mut live_meta = Vec::with_capacity(live_ids.len());
@@ -640,7 +665,8 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             for v in &mut node.static_dep_order {
                 *v = old_to_new[v];
             }
-            node.dynamic_imports.retain(|_, v| old_to_new.contains_key(v));
+            node.dynamic_imports
+                .retain(|_, v| old_to_new.contains_key(v));
             for v in node.dynamic_imports.values_mut() {
                 *v = old_to_new[v];
             }
@@ -759,9 +785,8 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             .map(str::to_string),
         );
         if any_uses_arguments {
-            all_atoms.extend(
-                ["Function", "prototype", "call", "apply", "Reflect"].map(str::to_string),
-            );
+            all_atoms
+                .extend(["Function", "prototype", "call", "apply", "Reflect"].map(str::to_string));
         }
         for a in analyses.iter().flatten() {
             all_atoms.extend(a.atom_names());
@@ -792,7 +817,9 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         for a in &analyses {
             let count = a.as_ref().map_or(1, |x| x.functions.len());
             if cursor + count > u16::MAX as usize + 1 {
-                return Err(CompileError::new("more than 65536 functions across modules"));
+                return Err(CompileError::new(
+                    "more than 65536 functions across modules",
+                ));
             }
             fn_bases.push(cursor as u16);
             cursor += count;
@@ -943,11 +970,7 @@ fn is_asset_with_clause(clause: Option<&WithClause<'_>>) -> bool {
             ImportAttributeKey::Identifier(i) => Some(i.name.as_str()),
             ImportAttributeKey::StringLiteral(s) => s.value.as_str(),
         };
-        key == Some("type")
-            && matches!(
-                entry.value.value.as_str(),
-                Some("json" | "text" | "bytes")
-            )
+        key == Some("type") && matches!(entry.value.value.as_str(), Some("json" | "text" | "bytes"))
     })
 }
 
@@ -973,4 +996,3 @@ fn collect_literal_dynamic_imports(semantic: &Semantic<'_>) -> Vec<(u32, String)
     }
     out
 }
-

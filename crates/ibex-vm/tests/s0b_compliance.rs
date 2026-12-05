@@ -145,3 +145,77 @@ fn async_generator_and_for_await_end_to_end() {
     );
     assert_eq!(out, "10,30,60|1,2,3");
 }
+
+#[test]
+fn array_destructuring_abrupt_return_closes_iterator_without_suppressing_close_error() {
+    let out = eval_str(
+        r#"
+        let closed = 0;
+        const makeIterable = () => ({
+            [Symbol.iterator]() {
+                return {
+                    next() { return { done: false, value: undefined }; },
+                    return() { closed += 1; return null; }
+                };
+            }
+        });
+        function* assignGen() {
+            let result;
+            result = [ {} = yield , ] = makeIterable();
+            return result;
+        }
+        function* bindGen() {
+            let [ {} = yield ] = makeIterable();
+            return 1;
+        }
+        let threwAssign = false;
+        const g1 = assignGen();
+        g1.next();
+        try { g1.return(); } catch (e) { threwAssign = e instanceof TypeError; }
+        let threwBind = false;
+        const g2 = bindGen();
+        g2.next();
+        try { g2.return(); } catch (e) { threwBind = e instanceof TypeError; }
+        return [threwAssign, threwBind, closed].join(",");
+        "#,
+    );
+    assert_eq!(out, "true,true,2");
+}
+
+#[test]
+fn cyclic_esm_export_resolution_reports_syntax_error_before_cycle_error() {
+    use ibex_compile::{
+        CompileOptions, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest, ResolvedModule,
+        compile_with_resolver,
+    };
+
+    struct CycleResolver;
+    impl ModuleResolver for CycleResolver {
+        fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
+            let (id, source) = match req.specifier {
+                "a.mjs" | "./a.mjs" => ("a.mjs", "export { x } from './b.mjs';\n"),
+                "b.mjs" | "./b.mjs" => ("b.mjs", "export { x } from './a.mjs';\n"),
+                other => return Err(ResolveError::new(other.to_string())),
+            };
+            Ok(ResolvedModule {
+                id: id.to_string(),
+                source: source.to_string(),
+                format: ModuleFormat::Esm,
+                package_id: "root".to_string(),
+                side_effects: true,
+                inject_globals: Vec::new(),
+            })
+        }
+    }
+
+    let err = compile_with_resolver("a.mjs", &mut CycleResolver, &CompileOptions::default())
+        .expect_err("circular indirect export must fail with SyntaxError");
+    assert!(
+        err.message.contains("SyntaxError:")
+            && err
+                .message
+                .contains("does not provide an export named \"x\""),
+        "unexpected error: {}",
+        err.message
+    );
+}
