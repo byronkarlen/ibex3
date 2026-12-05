@@ -16,6 +16,7 @@ members = [
     "crates/ibex-native-abi",
     "crates/ibex-cli",
     "crates/ibex-compiler-cli",
+    "crates/ibex-repl",
 ]
 
 [workspace.package]

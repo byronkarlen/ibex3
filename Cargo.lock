@@ -357,6 +357,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibex-repl"
+version = "0.1.0"
+dependencies = [
+ "ibex-bc",
+ "ibex-compile",
+ "ibex-heap",
+ "ibex-inspect",
+ "ibex-value",
+ "ibex-vm",
+ "libc",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_span",
+]
+
+[[package]]
 name = "ibex-seam"
 version = "0.1.0"
 dependencies = [

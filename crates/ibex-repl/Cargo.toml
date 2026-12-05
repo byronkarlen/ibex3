@@ -1,0 +1,25 @@
+[package]
+name = "ibex-repl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional interactive JS/TS REPL for testing and debugging ibex3 (not linked into the shipped ibex3 runtime)"
+
+[[bin]]
+name = "ibex3-repl"
+path = "src/main.rs"
+
+[dependencies]
+ibex-bc = { path = "../ibex-bc" }
+ibex-compile = { path = "../ibex-compile" }
+ibex-heap = { path = "../ibex-heap" }
+ibex-inspect = { path = "../ibex-inspect" }
+ibex-value = { path = "../ibex-value" }
+ibex-vm = { path = "../ibex-vm" }
+oxc_allocator = "0.158"
+oxc_ast = "0.158"
+oxc_parser = "0.158"
+oxc_span = "0.158"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
