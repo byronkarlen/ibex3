@@ -182,6 +182,8 @@ pub fn make_error_with_proto(vm: &mut Vm, proto: HeapPtr32, name: &str, msg: &st
     };
     let stack_str = format_stack_trace(vm, name, msg, None);
     let saved = vm.push_root(Value::from_object(obj));
+    let a_err = vm.roots.atoms.intern("\0@error");
+    let _ = object::put_own_prop_unchecked(vm, vm.root_at(saved).as_ptr().unwrap(), a_err, Value::TRUE);
     if let Ok(ns) = vm.alloc_str(name) {
         let cur_obj = vm.root_at(saved).as_ptr().unwrap();
         let _ = object::put_own_prop_unchecked(vm, cur_obj, vm.wk.name, Value::from_string(ns));
@@ -235,19 +237,21 @@ pub fn builtin_error_to_string(vm: &mut Vm, this_val: Value) -> Result<Value, Va
         return Err(vm.make_type_error("Error.prototype.toString requires an object"));
     }
     let saved = vm.push_root(this_val);
-    let name_val = object::get_prop_by_atom(vm, vm.root_at(saved), vm.wk.name);
-    let msg_val = object::get_prop_by_atom(vm, vm.root_at(saved), vm.wk.message);
-    vm.pop_roots(saved);
+    let name_val = object::get_prop_result(vm, vm.root_at(saved), vm.wk.name, None)
+        .inspect_err(|_| vm.pop_roots(saved))?;
     let name = if name_val.is_undefined() {
         "Error".to_owned()
     } else {
-        vm.format_value(name_val)
+        crate::coerce::to_string_val(vm, name_val).inspect_err(|_| vm.pop_roots(saved))?
     };
+    let msg_val = object::get_prop_result(vm, vm.root_at(saved), vm.wk.message, None)
+        .inspect_err(|_| vm.pop_roots(saved))?;
     let msg = if msg_val.is_undefined() {
         String::new()
     } else {
-        vm.format_value(msg_val)
+        crate::coerce::to_string_val(vm, msg_val).inspect_err(|_| vm.pop_roots(saved))?
     };
+    vm.pop_roots(saved);
     let formatted = if name.is_empty() {
         msg
     } else if msg.is_empty() {

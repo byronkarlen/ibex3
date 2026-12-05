@@ -536,14 +536,16 @@ fn detach_array_buffer_safely_zeroes_buffer_and_typed_array_views() {
     let after = compile_js(
         r#"
         view[0] = 123;
-        view.fill(7);
-        const sub = view.subarray(0, 4);
-        globalThis.after = [ab.byteLength, view.length, view.byteLength, view[0], sub.length].join(",");
+        let fillThrew = false;
+        try { view.fill(7); } catch (e) { fillThrew = e instanceof TypeError; }
+        let subLen = 0;
+        try { subLen = view.subarray(0, 4).length; } catch (e) { subLen = (e instanceof TypeError) ? -1 : -2; }
+        globalThis.after = [ab.byteLength, view.length, view.byteLength, view[0], fillThrew, subLen].join(",");
         "#,
     );
     vm.run_module(after).unwrap();
     let res = vm.get_global("after");
-    assert_eq!(vm.format_value(res), "0,0,0,,0");
+    assert_eq!(vm.format_value(res), "0,0,0,,true,-1");
 
     assert!(vm.unpin_host_root(ab_root));
     assert!(vm.unpin_host_root(ta_root));

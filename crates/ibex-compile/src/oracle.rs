@@ -807,8 +807,13 @@ impl<'a> Oracle<'a> {
                         Self::put(&target, &key, val);
                         Some((dst, target))
                     }
-                    CallBuiltin { dst, bid: 502 | 503, base, .. } => {
+                    CallBuiltin { dst, bid: 502 | 503 | 549 | 563, base, .. } => {
                         Some((dst, regs[base as usize].clone()))
+                    }
+                    CallBuiltin { dst, bid: 550, base, .. } => {
+                        let a = regs[base as usize].number();
+                        let d = regs[base as usize + 1].number();
+                        Some((dst, Value::Number(a + d)))
                     }
                     CallBuiltin { .. } => panic!("oracle has no implicit runtime builtins"),
                 };

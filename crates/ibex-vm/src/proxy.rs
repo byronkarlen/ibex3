@@ -1,24 +1,27 @@
 //! ES2024 `Proxy`, `Proxy.revocable`, and `Reflect.*` runtime implementation.
 //!
+//! Covers all 13 ECMAScript Proxy internal-method traps (`get`, `set`, `has`, `deleteProperty`,
+//! `apply`, `construct`, `ownKeys`, `getOwnPropertyDescriptor`, `defineProperty`,
+//! `getPrototypeOf`, `setPrototypeOf`, `isExtensible`, `preventExtensions`) with ES2024
+//! invariant enforcement. Checked exclusively on slow paths; 0% overhead on normal PICs.
+//!
 //! @ref LLP 0003#1-gc-cell-extensions-ibex-heap--ibex-vm — Proxy & Reflect
 
+use crate::array::{array_get, array_len};
 use crate::builtins::BuiltinId;
 use crate::collections::{
     PRIVATE_KEY_PREFIX, parse_symbol_prop_key, same_value, symbol_to_prop_key,
 };
+use crate::descriptor::{is_object_extensible, prevent_extensions};
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_push, delete_prop_by_atom,
-    get_prop_by_atom, has_prop_by_atom, is_object_frozen, prototype_of, put_own_prop_unchecked,
-    put_prop_with_ic, read_own_slot,
+    get_prop_by_atom, get_prop_result, has_prop_by_atom, prototype_of, put_own_prop_unchecked,
+    put_prop_with_ic, set_prototype_of,
 };
 use crate::string::value_to_bool;
 use crate::vm::{BoundCallback, Vm};
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ProxyCell};
 use ibex_value::{HeapPtr32, Value};
-
-// =============================================================================
-// Proxy & Reflect (checked exclusively on slow paths; 0% overhead on normal PICs)
-// =============================================================================
 
 #[inline]
 pub fn is_proxy(vm: &Vm, val: Value) -> bool {
@@ -95,6 +98,19 @@ fn proxy_parts(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<(HeapPtr32, HeapPtr3
     Ok((target, handler))
 }
 
+/// ES2024 `GetMethod(handler, trapName)`: propagates getter throws and throws TypeError if non-callable.
+fn get_trap(vm: &mut Vm, handler: Value, name: &str) -> Result<Option<Value>, Value> {
+    let a = vm.roots.atoms.intern(name);
+    let trap = get_prop_result(vm, handler, a, None)?;
+    if trap.is_undefined() || trap.is_null() {
+        return Ok(None);
+    }
+    if !is_callable(vm, trap) {
+        return Err(vm.make_type_error(&format!("Proxy '{name}' trap is not a function")));
+    }
+    Ok(Some(trap))
+}
+
 fn key_val_from_atom(vm: &mut Vm, atom: u32) -> Result<Value, Value> {
     let name = vm.roots.atoms.get_str(atom).to_string();
     if let Some(sym) = parse_symbol_prop_key(&name) {
@@ -104,29 +120,108 @@ fn key_val_from_atom(vm: &mut Vm, atom: u32) -> Result<Value, Value> {
     Ok(Value::from_string(p))
 }
 
-pub fn proxy_get(vm: &mut Vm, proxy_ptr: HeapPtr32, atom: u32, receiver: Value) -> Result<Value, Value> {
-    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
-    let saved = vm.push_root(Value::from_object(target));
-    vm.push_root(Value::from_object(handler));
-    vm.push_root(receiver);
-    let a_get = vm.roots.atoms.intern("get");
-    let trap = get_prop_by_atom(vm, vm.root_at(saved + 1), a_get);
-    if trap.is_undefined() || trap.is_null() {
-        let t = vm.root_at(saved);
-        vm.pop_roots(saved);
-        return Ok(get_prop_by_atom(vm, t, atom));
+fn target_is_extensible(vm: &mut Vm, target: Value) -> Result<bool, Value> {
+    if is_proxy(vm, target) {
+        return proxy_is_extensible(vm, target.as_ptr().unwrap());
     }
-    let tr = vm.push_root(trap);
-    let key_v = key_val_from_atom(vm, atom)?;
-    let res = vm.call_value(
-        vm.root_at(tr),
-        vm.root_at(saved + 1),
-        &[vm.root_at(saved), key_v, vm.root_at(saved + 2)],
-    )?;
-    vm.pop_roots(saved);
-    Ok(res)
+    Ok(is_object_extensible(vm, target.as_ptr().unwrap()))
 }
 
+fn target_get_proto(vm: &mut Vm, target: Value) -> Result<Value, Value> {
+    if is_proxy(vm, target) {
+        return proxy_get_proto(vm, target.as_ptr().unwrap());
+    }
+    let p = prototype_of(vm, target);
+    Ok(if p.is_null() {
+        Value::NULL
+    } else {
+        Value::from_object(p)
+    })
+}
+
+fn target_get_own_desc(vm: &mut Vm, target: Value, key_val: Value) -> Result<Value, Value> {
+    crate::descriptor::builtin_get_own_property_descriptor(vm, target, key_val)
+}
+
+fn desc_prop_bool(vm: &mut Vm, desc: Value, name: &str) -> bool {
+    let a = vm.roots.atoms.intern(name);
+    let v = get_prop_by_atom(vm, desc, a);
+    unsafe { value_to_bool(vm.heap.cage_base(), v) }
+}
+
+fn desc_has_prop(vm: &mut Vm, desc: Value, name: &str) -> bool {
+    let a = vm.roots.atoms.intern(name);
+    has_prop_by_atom(vm, desc, a)
+}
+
+/// ES2024 §10.5.8 `[[Get]](P, Receiver)`
+pub fn proxy_get(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    atom: u32,
+    receiver: Value,
+) -> Result<Value, Value> {
+    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let h_r = scope.root(receiver);
+    let h_val = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), h_val, "get")? else {
+        let t = scope.get(h_t);
+        if is_proxy(scope.vm_ref(), t) {
+            let r = scope.get(h_r);
+            return proxy_get(scope.vm(), t.as_ptr().unwrap(), atom, r);
+        }
+        return get_prop_result(scope.vm(), t, atom, None);
+    };
+    let h_trap = scope.root(trap);
+    let key_v = key_val_from_atom(scope.vm(), atom)?;
+    let h_key = scope.root(key_v);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_key);
+    let rv = scope.get(h_r);
+    let res = scope.vm().call_value(tr, hv, &[tv, kv, rv])?;
+    let h_res = scope.root(res);
+    // Invariant checks against target own property descriptor
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_key);
+    let td = target_get_own_desc(scope.vm(), tv, kv)?;
+    if td.is_object() {
+        let h_td = scope.root(td);
+        let configurable = desc_prop_bool(scope.vm(), td, "configurable");
+        if !configurable {
+            let td = scope.get(h_td);
+            let is_acc = desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
+            if !is_acc {
+                let writable = desc_prop_bool(scope.vm(), td, "writable");
+                if !writable {
+                    let a_val = scope.vm().roots.atoms.intern("value");
+                    let tval = get_prop_by_atom(scope.vm(), td, a_val);
+                    let r = scope.get(h_res);
+                    if !same_value(scope.vm_ref(), r, tval) {
+                        return Err(scope.vm().make_type_error(
+                            "'get' on proxy: property is read-only and non-configurable",
+                        ));
+                    }
+                }
+            } else {
+                let a_get = scope.vm().roots.atoms.intern("get");
+                let tget = get_prop_by_atom(scope.vm(), td, a_get);
+                if tget.is_undefined() && !scope.get(h_res).is_undefined() {
+                    return Err(scope.vm().make_type_error(
+                        "'get' on proxy: non-configurable accessor has undefined getter",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(scope.get(h_res))
+}
+
+/// ES2024 §10.5.9 `[[Set]](P, V, Receiver)`
 pub fn proxy_set(
     vm: &mut Vm,
     proxy_ptr: HeapPtr32,
@@ -135,121 +230,634 @@ pub fn proxy_set(
     receiver: Value,
 ) -> Result<bool, Value> {
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
-    let saved = vm.push_root(Value::from_object(target));
-    vm.push_root(Value::from_object(handler));
-    vm.push_root(val);
-    vm.push_root(receiver);
-    let a_set = vm.roots.atoms.intern("set");
-    let trap = get_prop_by_atom(vm, vm.root_at(saved + 1), a_set);
-    if trap.is_undefined() || trap.is_null() {
-        let t = vm.root_at(saved);
-        let v = vm.root_at(saved + 2);
-        vm.pop_roots(saved);
-        return match put_prop_with_ic(vm, t, atom, v, None) {
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let h_v = scope.root(val);
+    let h_r = scope.root(receiver);
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "set")? else {
+        let tv = scope.get(h_t);
+        let vv = scope.get(h_v);
+        if is_proxy(scope.vm_ref(), tv) {
+            let rv = scope.get(h_r);
+            return proxy_set(scope.vm(), tv.as_ptr().unwrap(), atom, vv, rv);
+        }
+        return match put_prop_with_ic(scope.vm(), tv, atom, vv, None) {
             Ok(()) => Ok(true),
-            Err(e) => Err(e),
+            Err(_) => Ok(false),
         };
+    };
+    let h_trap = scope.root(trap);
+    let key_v = key_val_from_atom(scope.vm(), atom)?;
+    let h_key = scope.root(key_v);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_key);
+    let vv = scope.get(h_v);
+    let rv = scope.get(h_r);
+    let res = scope.vm().call_value(tr, hv, &[tv, kv, vv, rv])?;
+    let ok = unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), res) };
+    if !ok {
+        return Ok(false);
     }
-    let tr = vm.push_root(trap);
-    let key_v = key_val_from_atom(vm, atom)?;
-    let res = vm.call_value(
-        vm.root_at(tr),
-        vm.root_at(saved + 1),
-        &[vm.root_at(saved), key_v, vm.root_at(saved + 2), vm.root_at(saved + 3)],
-    )?;
-    let ok = unsafe { value_to_bool(vm.heap.cage_base(), res) };
-    // Enforce frozen invariant on target!
-    let t_ptr = vm.root_at(saved).as_ptr().unwrap();
-    if ok && is_object_frozen(vm, t_ptr) {
-        let existing = get_prop_by_atom(vm, vm.root_at(saved), atom);
-        if !same_value(vm, existing, vm.root_at(saved + 2)) {
-            vm.pop_roots(saved);
-            return Err(vm.make_type_error("'set' on proxy: trap returned truish for non-writable frozen property"));
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_key);
+    let td = target_get_own_desc(scope.vm(), tv, kv)?;
+    if td.is_object() {
+        let h_td = scope.root(td);
+        let configurable = desc_prop_bool(scope.vm(), td, "configurable");
+        if !configurable {
+            let td = scope.get(h_td);
+            let is_acc = desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
+            if !is_acc {
+                let writable = desc_prop_bool(scope.vm(), td, "writable");
+                if !writable {
+                    let a_val = scope.vm().roots.atoms.intern("value");
+                    let tval = get_prop_by_atom(scope.vm(), td, a_val);
+                    let vv = scope.get(h_v);
+                    if !same_value(scope.vm_ref(), vv, tval) {
+                        return Err(scope.vm().make_type_error(
+                            "'set' on proxy: trap returned truish for non-writable non-configurable property",
+                        ));
+                    }
+                }
+            } else {
+                let a_set = scope.vm().roots.atoms.intern("set");
+                let tset = get_prop_by_atom(scope.vm(), td, a_set);
+                if tset.is_undefined() {
+                    return Err(scope.vm().make_type_error(
+                        "'set' on proxy: trap returned truish for non-configurable accessor with undefined setter",
+                    ));
+                }
+            }
         }
     }
-    vm.pop_roots(saved);
-    Ok(ok)
+    Ok(true)
 }
 
+/// ES2024 §10.5.7 `[[HasProperty]](P)`
 pub fn proxy_has(vm: &mut Vm, proxy_ptr: HeapPtr32, atom: u32) -> Result<bool, Value> {
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
-    let saved = vm.push_root(Value::from_object(target));
-    vm.push_root(Value::from_object(handler));
-    let a_has = vm.roots.atoms.intern("has");
-    let trap = get_prop_by_atom(vm, vm.root_at(saved + 1), a_has);
-    if trap.is_undefined() || trap.is_null() {
-        let t = vm.root_at(saved);
-        vm.pop_roots(saved);
-        return Ok(has_prop_by_atom(vm, t, atom));
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "has")? else {
+        let tv = scope.get(h_t);
+        if is_proxy(scope.vm_ref(), tv) {
+            return proxy_has(scope.vm(), tv.as_ptr().unwrap(), atom);
+        }
+        return Ok(has_prop_by_atom(scope.vm(), tv, atom));
+    };
+    let h_trap = scope.root(trap);
+    let key_v = key_val_from_atom(scope.vm(), atom)?;
+    let h_key = scope.root(key_v);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_key);
+    let res = scope.vm().call_value(tr, hv, &[tv, kv])?;
+    let ok = unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), res) };
+    if !ok {
+        let tv = scope.get(h_t);
+        let kv = scope.get(h_key);
+        let td = target_get_own_desc(scope.vm(), tv, kv)?;
+        if td.is_object() {
+            let configurable = desc_prop_bool(scope.vm(), td, "configurable");
+            if !configurable {
+                return Err(scope.vm().make_type_error(
+                    "'has' on proxy: trap returned falsish for non-configurable property",
+                ));
+            }
+            let tv = scope.get(h_t);
+            if !target_is_extensible(scope.vm(), tv)? {
+                return Err(scope.vm().make_type_error(
+                    "'has' on proxy: trap returned falsish for own property of non-extensible target",
+                ));
+            }
+        }
     }
-    let tr = vm.push_root(trap);
-    let key_v = key_val_from_atom(vm, atom)?;
-    let res = vm.call_value(vm.root_at(tr), vm.root_at(saved + 1), &[vm.root_at(saved), key_v])?;
-    let ok = unsafe { value_to_bool(vm.heap.cage_base(), res) };
-    vm.pop_roots(saved);
     Ok(ok)
 }
 
+/// ES2024 §10.5.10 `[[Delete]](P)`
 pub fn proxy_delete(vm: &mut Vm, proxy_ptr: HeapPtr32, atom: u32) -> Result<bool, Value> {
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
-    let saved = vm.push_root(Value::from_object(target));
-    vm.push_root(Value::from_object(handler));
-    let a_del = vm.roots.atoms.intern("deleteProperty");
-    let trap = get_prop_by_atom(vm, vm.root_at(saved + 1), a_del);
-    if trap.is_undefined() || trap.is_null() {
-        let t = vm.root_at(saved);
-        vm.pop_roots(saved);
-        return Ok(delete_prop_by_atom(vm, t, atom));
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "deleteProperty")? else {
+        let tv = scope.get(h_t);
+        if is_proxy(scope.vm_ref(), tv) {
+            return proxy_delete(scope.vm(), tv.as_ptr().unwrap(), atom);
+        }
+        return Ok(delete_prop_by_atom(scope.vm(), tv, atom));
+    };
+    let h_trap = scope.root(trap);
+    let key_v = key_val_from_atom(scope.vm(), atom)?;
+    let h_key = scope.root(key_v);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_key);
+    let res = scope.vm().call_value(tr, hv, &[tv, kv])?;
+    let ok = unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), res) };
+    if !ok {
+        return Ok(false);
     }
-    let tr = vm.push_root(trap);
-    let key_v = key_val_from_atom(vm, atom)?;
-    let res = vm.call_value(vm.root_at(tr), vm.root_at(saved + 1), &[vm.root_at(saved), key_v])?;
-    let ok = unsafe { value_to_bool(vm.heap.cage_base(), res) };
-    let t_ptr = vm.root_at(saved).as_ptr().unwrap();
-    if ok && is_object_frozen(vm, t_ptr) && has_prop_by_atom(vm, vm.root_at(saved), atom) {
-        vm.pop_roots(saved);
-        return Err(vm.make_type_error("'deleteProperty' on proxy: trap returned truish for non-configurable property"));
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_key);
+    let td = target_get_own_desc(scope.vm(), tv, kv)?;
+    if td.is_object() {
+        let configurable = desc_prop_bool(scope.vm(), td, "configurable");
+        if !configurable {
+            return Err(scope.vm().make_type_error(
+                "'deleteProperty' on proxy: trap returned truish for non-configurable property",
+            ));
+        }
+        let tv = scope.get(h_t);
+        if !target_is_extensible(scope.vm(), tv)? {
+            return Err(scope.vm().make_type_error(
+                "'deleteProperty' on proxy: trap returned truish for own property of non-extensible target",
+            ));
+        }
     }
-    vm.pop_roots(saved);
-    Ok(ok)
+    Ok(true)
 }
 
-pub fn proxy_apply(vm: &mut Vm, proxy_ptr: HeapPtr32, this_arg: Value, args: &[Value]) -> Result<Value, Value> {
+/// ES2024 §10.5.12 `[[Call]](thisArgument, argumentsList)`
+pub fn proxy_apply(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    this_arg: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
     if !is_callable(vm, Value::from_object(proxy_ptr)) {
         return Err(vm.make_type_error("value is not a function"));
     }
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
-    let saved = vm.push_root(Value::from_object(target));
-    vm.push_root(Value::from_object(handler));
-    vm.push_root(this_arg);
-    let args_base = vm.roots.handles.len();
-    for &a in args {
-        vm.push_root(a);
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let h_this = scope.root(this_arg);
+    let h_args = scope.root_slice(args);
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "apply")? else {
+        let tv = scope.get(h_t);
+        let th = scope.get(h_this);
+        let live_args = scope.slice_to_vec(h_args);
+        return scope.vm().call_value(tv, th, &live_args);
+    };
+    let h_trap = scope.root(trap);
+    let arr = alloc_array(scope.vm(), args.len().max(2), ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_arr = scope.root(Value::from_object(arr));
+    for i in 0..scope.slice_len(h_args) {
+        let a = scope.get_ptr(h_arr);
+        let v = scope.slice_get(h_args, i);
+        array_push(scope.vm(), a, v).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     }
-    let a_apply = vm.roots.atoms.intern("apply");
-    let trap = get_prop_by_atom(vm, vm.root_at(saved + 1), a_apply);
-    if trap.is_undefined() || trap.is_null() {
-        let t = vm.root_at(saved);
-        let th = vm.root_at(saved + 2);
-        let live_args: Vec<Value> = (0..args.len()).map(|i| vm.root_at(args_base + i)).collect();
-        vm.pop_roots(saved);
-        return vm.call_value(t, th, &live_args);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let th = scope.get(h_this);
+    let av = scope.get(h_arr);
+    scope.vm().call_value(tr, hv, &[tv, th, av])
+}
+
+/// ES2024 §10.5.13 `[[Construct]](argumentsList, newTarget)`
+pub fn proxy_construct(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    args: &[Value],
+    new_target: Value,
+) -> Result<Value, Value> {
+    if !crate::es2024_ops::is_constructor(vm, Value::from_object(proxy_ptr)) {
+        return Err(vm.make_type_error("Proxy target is not a constructor"));
     }
-    let tr = vm.push_root(trap);
-    let arr = alloc_array(vm, args.len(), ElementsKind::PackedValues)
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let ar = vm.push_root(Value::from_object(arr));
-    for i in 0..args.len() {
-        array_push(vm, vm.root_at(ar).as_ptr().unwrap(), vm.root_at(args_base + i))
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let h_nt = scope.root(new_target);
+    let h_args = scope.root_slice(args);
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "construct")? else {
+        let arr = alloc_array(scope.vm(), args.len().max(2), ElementsKind::PackedValues)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_arr = scope.root(Value::from_object(arr));
+        for i in 0..scope.slice_len(h_args) {
+            let a = scope.get_ptr(h_arr);
+            let v = scope.slice_get(h_args, i);
+            array_push(scope.vm(), a, v)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        }
+        let tv = scope.get(h_t);
+        let av = scope.get(h_arr);
+        let nt = scope.get(h_nt);
+        return crate::es2024_ops::builtin_reflect_construct(scope.vm(), &[tv, av, nt]);
+    };
+    let h_trap = scope.root(trap);
+    let arr = alloc_array(scope.vm(), args.len().max(2), ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_arr = scope.root(Value::from_object(arr));
+    for i in 0..scope.slice_len(h_args) {
+        let a = scope.get_ptr(h_arr);
+        let v = scope.slice_get(h_args, i);
+        array_push(scope.vm(), a, v).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     }
-    let res = vm.call_value(
-        vm.root_at(tr),
-        vm.root_at(saved + 1),
-        &[vm.root_at(saved), vm.root_at(saved + 2), vm.root_at(ar)],
-    )?;
-    vm.pop_roots(saved);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let av = scope.get(h_arr);
+    let nt = scope.get(h_nt);
+    let res = scope.vm().call_value(tr, hv, &[tv, av, nt])?;
+    if !res.is_object() {
+        return Err(scope
+            .vm()
+            .make_type_error("'construct' on proxy: trap returned non-object"));
+    }
     Ok(res)
+}
+
+/// ES2024 §10.5.1 `[[GetPrototypeOf]]()`
+pub fn proxy_get_proto(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<Value, Value> {
+    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "getPrototypeOf")? else {
+        let tv = scope.get(h_t);
+        return target_get_proto(scope.vm(), tv);
+    };
+    let h_trap = scope.root(trap);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let res = scope.vm().call_value(tr, hv, &[tv])?;
+    if !res.is_object() && !res.is_null() {
+        return Err(scope
+            .vm()
+            .make_type_error("'getPrototypeOf' on proxy: trap returned neither object nor null"));
+    }
+    let h_res = scope.root(res);
+    let tv = scope.get(h_t);
+    if !target_is_extensible(scope.vm(), tv)? {
+        let tv = scope.get(h_t);
+        let tp = target_get_proto(scope.vm(), tv)?;
+        let rv = scope.get(h_res);
+        if !same_value(scope.vm_ref(), rv, tp) {
+            return Err(scope.vm().make_type_error(
+                "'getPrototypeOf' on proxy: proxy target is non-extensible and trap did not return its actual prototype",
+            ));
+        }
+    }
+    Ok(scope.get(h_res))
+}
+
+/// ES2024 §10.5.2 `[[SetPrototypeOf]](V)`
+pub fn proxy_set_proto(vm: &mut Vm, proxy_ptr: HeapPtr32, proto: Value) -> Result<bool, Value> {
+    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let h_p = scope.root(proto);
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "setPrototypeOf")? else {
+        let tv = scope.get(h_t);
+        let pv = scope.get(h_p);
+        if is_proxy(scope.vm_ref(), tv) {
+            return proxy_set_proto(scope.vm(), tv.as_ptr().unwrap(), pv);
+        }
+        let p_ptr = if pv.is_null() {
+            HeapPtr32::NULL
+        } else {
+            pv.as_ptr().unwrap()
+        };
+        return Ok(set_prototype_of(scope.vm(), tv.as_ptr().unwrap(), p_ptr).is_ok());
+    };
+    let h_trap = scope.root(trap);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let pv = scope.get(h_p);
+    let res = scope.vm().call_value(tr, hv, &[tv, pv])?;
+    let ok = unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), res) };
+    if !ok {
+        return Ok(false);
+    }
+    let tv = scope.get(h_t);
+    if !target_is_extensible(scope.vm(), tv)? {
+        let tv = scope.get(h_t);
+        let tp = target_get_proto(scope.vm(), tv)?;
+        let pv = scope.get(h_p);
+        if !same_value(scope.vm_ref(), pv, tp) {
+            return Err(scope.vm().make_type_error(
+                "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on non-extensible target",
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// ES2024 §10.5.3 `[[IsExtensible]]()`
+pub fn proxy_is_extensible(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<bool, Value> {
+    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "isExtensible")? else {
+        let tv = scope.get(h_t);
+        return target_is_extensible(scope.vm(), tv);
+    };
+    let h_trap = scope.root(trap);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let res = scope.vm().call_value(tr, hv, &[tv])?;
+    let ok = unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), res) };
+    let tv = scope.get(h_t);
+    let target_ext = target_is_extensible(scope.vm(), tv)?;
+    if ok != target_ext {
+        return Err(scope.vm().make_type_error(
+            "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target",
+        ));
+    }
+    Ok(ok)
+}
+
+/// ES2024 §10.5.4 `[[PreventExtensions]]()`
+pub fn proxy_prevent_extensions(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<bool, Value> {
+    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "preventExtensions")? else {
+        let tv = scope.get(h_t);
+        if is_proxy(scope.vm_ref(), tv) {
+            return proxy_prevent_extensions(scope.vm(), tv.as_ptr().unwrap());
+        }
+        prevent_extensions(scope.vm(), tv.as_ptr().unwrap());
+        return Ok(true);
+    };
+    let h_trap = scope.root(trap);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let res = scope.vm().call_value(tr, hv, &[tv])?;
+    let ok = unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), res) };
+    if ok {
+        let tv = scope.get(h_t);
+        if target_is_extensible(scope.vm(), tv)? {
+            return Err(scope.vm().make_type_error(
+                "'preventExtensions' on proxy: trap returned truish but proxy target is extensible",
+            ));
+        }
+    }
+    Ok(ok)
+}
+
+/// ES2024 §10.5.6 `[[DefineOwnProperty]](P, Desc)`
+pub fn proxy_define_property(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    key: Value,
+    desc: Value,
+) -> Result<bool, Value> {
+    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let h_desc = scope.root(desc);
+    let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+    let key_v = key_val_from_atom(scope.vm(), atom)?;
+    let h_key = scope.root(key_v);
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "defineProperty")? else {
+        let tv = scope.get(h_t);
+        let kv = scope.get(h_key);
+        let dv = scope.get(h_desc);
+        if is_proxy(scope.vm_ref(), tv) {
+            return proxy_define_property(scope.vm(), tv.as_ptr().unwrap(), kv, dv);
+        }
+        return Ok(crate::descriptor::builtin_define_property(scope.vm(), tv, kv, dv).is_ok());
+    };
+    let h_trap = scope.root(trap);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_key);
+    let dv = scope.get(h_desc);
+    let res = scope.vm().call_value(tr, hv, &[tv, kv, dv])?;
+    let ok = unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), res) };
+    if !ok {
+        return Ok(false);
+    }
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_key);
+    let td = target_get_own_desc(scope.vm(), tv, kv)?;
+    let h_td = scope.root(td);
+    let tv = scope.get(h_t);
+    let extensible = target_is_extensible(scope.vm(), tv)?;
+    let dv = scope.get(h_desc);
+    let setting_non_config =
+        desc_has_prop(scope.vm(), dv, "configurable") && !desc_prop_bool(scope.vm(), dv, "configurable");
+    let td = scope.get(h_td);
+    if td.is_undefined() {
+        if !extensible {
+            return Err(scope.vm().make_type_error(
+                "'defineProperty' on proxy: trap returned truish for adding property to non-extensible target",
+            ));
+        }
+        if setting_non_config {
+            return Err(scope.vm().make_type_error(
+                "'defineProperty' on proxy: trap returned truish for defining non-configurable property that does not exist on target",
+            ));
+        }
+    } else {
+        let t_config = desc_prop_bool(scope.vm(), td, "configurable");
+        if setting_non_config && t_config {
+            return Err(scope.vm().make_type_error(
+                "'defineProperty' on proxy: trap returned truish for defining non-configurable property that is configurable on target",
+            ));
+        }
+        if !t_config {
+            let setting_config =
+                desc_has_prop(scope.vm(), dv, "configurable") && desc_prop_bool(scope.vm(), dv, "configurable");
+            if setting_config {
+                return Err(scope.vm().make_type_error(
+                    "'defineProperty' on proxy: incompatible descriptor for non-configurable property",
+                ));
+            }
+            let t_writable = desc_prop_bool(scope.vm(), td, "writable");
+            let setting_writable =
+                desc_has_prop(scope.vm(), dv, "writable") && desc_prop_bool(scope.vm(), dv, "writable");
+            if !t_writable && setting_writable {
+                return Err(scope.vm().make_type_error(
+                    "'defineProperty' on proxy: incompatible writable descriptor for non-configurable property",
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// ES2024 §10.5.11 `[[OwnPropertyKeys]]()`
+pub fn proxy_own_keys(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<Value, Value> {
+    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "ownKeys")? else {
+        let tv = scope.get(h_t);
+        return builtin_reflect(scope.vm(), 6, &[tv]);
+    };
+    let h_trap = scope.root(trap);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let trap_res = scope.vm().call_value(tr, hv, &[tv])?;
+    let h_tr = scope.root(trap_res);
+    let tr_v = scope.get(h_tr);
+    let items = crate::builtins::create_list_from_array_like(scope.vm(), tr_v)?;
+    let h_items = scope.root_slice(&items);
+    let count = scope.slice_len(h_items);
+
+    let mut seen_atoms = Vec::with_capacity(count);
+    let arr = alloc_array(scope.vm(), count.max(2), ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_arr = scope.root(Value::from_object(arr));
+    for i in 0..count {
+        let item = scope.slice_get(h_items, i);
+        if !item.is_string() && !item.is_symbol() {
+            return Err(scope
+                .vm()
+                .make_type_error("Proxy ownKeys trap returned non-string/symbol key"));
+        }
+        let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), item)?;
+        if seen_atoms.contains(&atom) {
+            return Err(scope
+                .vm()
+                .make_type_error("'ownKeys' on proxy: trap returned duplicate entries"));
+        }
+        seen_atoms.push(atom);
+        let a = scope.get_ptr(h_arr);
+        let item = scope.slice_get(h_items, i);
+        array_push(scope.vm(), a, item)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    }
+
+    // Invariant checks against target own keys & extensibility
+    let tv = scope.get(h_t);
+    let extensible = target_is_extensible(scope.vm(), tv)?;
+    let tv = scope.get(h_t);
+    let target_keys = builtin_reflect(scope.vm(), 6, &[tv])?;
+    let h_tk = scope.root(target_keys);
+    let tk_len = array_len(scope.vm_ref(), scope.get_ptr(h_tk));
+    let mut target_atoms = Vec::with_capacity(tk_len);
+    for i in 0..tk_len {
+        let kv = array_get(scope.vm_ref(), scope.get_ptr(h_tk), i);
+        let h_kv = scope.root(kv);
+        let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), kv)?;
+        target_atoms.push(atom);
+        let tv = scope.get(h_t);
+        let kv = scope.get(h_kv);
+        let td = target_get_own_desc(scope.vm(), tv, kv)?;
+        let non_config = td.is_object() && !desc_prop_bool(scope.vm(), td, "configurable");
+        if (non_config || !extensible) && !seen_atoms.contains(&atom) {
+            return Err(scope.vm().make_type_error(
+                "'ownKeys' on proxy: trap result did not include required target property",
+            ));
+        }
+    }
+    if !extensible {
+        for atom in &seen_atoms {
+            if !target_atoms.contains(atom) {
+                return Err(scope.vm().make_type_error(
+                    "'ownKeys' on proxy: trap returned extra keys for non-extensible target",
+                ));
+            }
+        }
+    }
+    Ok(scope.get(h_arr))
+}
+
+/// ES2024 §10.5.5 `[[GetOwnProperty]](P)`
+pub fn proxy_get_own_prop_desc(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    atom: u32,
+) -> Result<Value, Value> {
+    let (target, handler) = proxy_parts(vm, proxy_ptr)?;
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(Value::from_object(target));
+    let h_h = scope.root(Value::from_object(handler));
+    let key_v = key_val_from_atom(scope.vm(), atom)?;
+    let h_key = scope.root(key_v);
+    let hv = scope.get(h_h);
+    let Some(trap) = get_trap(scope.vm(), hv, "getOwnPropertyDescriptor")? else {
+        let tv = scope.get(h_t);
+        let kv = scope.get(h_key);
+        return target_get_own_desc(scope.vm(), tv, kv);
+    };
+    let h_trap = scope.root(trap);
+    let tr = scope.get(h_trap);
+    let hv = scope.get(h_h);
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_key);
+    let res = scope.vm().call_value(tr, hv, &[tv, kv])?;
+    if !res.is_undefined() && !res.is_object() {
+        return Err(scope
+            .vm()
+            .make_type_error("Proxy getOwnPropertyDescriptor must return object or undefined"));
+    }
+    let h_res = scope.root(res);
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_key);
+    let td = target_get_own_desc(scope.vm(), tv, kv)?;
+    let h_td = scope.root(td);
+    let res = scope.get(h_res);
+    if res.is_undefined() {
+        let td = scope.get(h_td);
+        if td.is_object() {
+            if !desc_prop_bool(scope.vm(), td, "configurable") {
+                return Err(scope.vm().make_type_error(
+                    "'getOwnPropertyDescriptor' on proxy: trap returned undefined for non-configurable property",
+                ));
+            }
+            let tv = scope.get(h_t);
+            if !target_is_extensible(scope.vm(), tv)? {
+                return Err(scope.vm().make_type_error(
+                    "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property of non-extensible target",
+                ));
+            }
+        }
+        return Ok(Value::UNDEFINED);
+    }
+    // Check trap result invariants and normalize descriptor fields
+    let res_config = desc_prop_bool(scope.vm(), res, "configurable");
+    let tv = scope.get(h_t);
+    let extensible = target_is_extensible(scope.vm(), tv)?;
+    let td = scope.get(h_td);
+    if td.is_undefined() {
+        if !extensible || !res_config {
+            return Err(scope.vm().make_type_error(
+                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable or non-extensible property that does not exist on target",
+            ));
+        }
+    } else if !res_config && desc_prop_bool(scope.vm(), td, "configurable") {
+        return Err(scope.vm().make_type_error(
+            "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable for configurable target property",
+        ));
+    }
+    Ok(scope.get(h_res))
 }
 
 pub fn builtin_proxy_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
@@ -309,48 +917,214 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
     match op {
         0 => {
             // Reflect.get(target, prop, receiver?)
-            let atom = prop_key_to_atom(vm, key);
-            if is_proxy(vm, target) {
-                let recv = args.get(2).copied().unwrap_or(target);
-                return proxy_get(vm, target.as_ptr().unwrap(), atom, recv);
+            let recv = args.get(2).copied().unwrap_or(target);
+            let mut scope = vm.root_scope();
+            let h_t = scope.root(target);
+            let h_r = scope.root(recv);
+            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+            let tv = scope.get(h_t);
+            let rv = scope.get(h_r);
+            if is_proxy(scope.vm_ref(), tv) {
+                return proxy_get(scope.vm(), tv.as_ptr().unwrap(), atom, rv);
             }
-            crate::object::get_prop_result(vm, target, atom, None)
+            if tv == rv {
+                return get_prop_result(scope.vm(), tv, atom, None);
+            }
+            let mut cur = tv;
+            for _ in 0..64 {
+                if !cur.is_object() {
+                    return Ok(Value::UNDEFINED);
+                }
+                if is_proxy(scope.vm_ref(), cur) {
+                    let r_live = scope.get(h_r);
+                    return proxy_get(scope.vm(), cur.as_ptr().unwrap(), atom, r_live);
+                }
+                let kv = key_val_from_atom(scope.vm(), atom)?;
+                let desc = crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, kv)?;
+                if !desc.is_undefined() {
+                    let h_d = scope.root(desc);
+                    let a_get = scope.vm().roots.atoms.intern("get");
+                    let a_val = scope.vm().roots.atoms.intern("value");
+                    if has_prop_by_atom(scope.vm_ref(), desc, a_get) {
+                        let g = get_prop_result(scope.vm(), desc, a_get, None)?;
+                        if g.is_undefined() {
+                            return Ok(Value::UNDEFINED);
+                        }
+                        let r_live = scope.get(h_r);
+                        return scope.vm().call_value(g, r_live, &[]);
+                    }
+                    let d_live = scope.get(h_d);
+                    return get_prop_result(scope.vm(), d_live, a_val, None);
+                }
+                let next_p = prototype_of(scope.vm_ref(), cur);
+                if next_p.is_null() {
+                    return Ok(Value::UNDEFINED);
+                }
+                cur = Value::from_object(next_p);
+            }
+            Ok(Value::UNDEFINED)
         }
         1 => {
-            // Reflect.set(target, prop, value, receiver?)
+            // Reflect.set(target, prop, value, receiver?) — ES2024 §10.1.9.2 OrdinarySetWithOwnDescriptor
             let val = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-            let atom = prop_key_to_atom(vm, key);
-            if is_proxy(vm, target) {
-                let recv = args.get(3).copied().unwrap_or(target);
-                return Ok(Value::from_bool(proxy_set(vm, target.as_ptr().unwrap(), atom, val, recv)?));
+            let recv = args.get(3).copied().unwrap_or(target);
+            let mut scope = vm.root_scope();
+            let h_t = scope.root(target);
+            let h_v = scope.root(val);
+            let h_r = scope.root(recv);
+            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+            let tv = scope.get(h_t);
+            let vv = scope.get(h_v);
+            let rv = scope.get(h_r);
+            if is_proxy(scope.vm_ref(), tv) {
+                return Ok(Value::from_bool(proxy_set(
+                    scope.vm(),
+                    tv.as_ptr().unwrap(),
+                    atom,
+                    vv,
+                    rv,
+                )?));
             }
-            let ptr = target.as_ptr().unwrap();
-            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-            if hdr.kind() == Some(CellKind::TypedArray)
-                && let Ok(idx) = vm.roots.atoms.get_str(atom).parse::<usize>()
-            {
-                if idx < hdr.extra as usize {
-                    crate::typed_array::typed_array_set(vm, ptr, idx, val);
+            let kv = key_val_from_atom(scope.vm(), atom)?;
+            let h_k = scope.root(kv);
+            let mut cur = tv;
+            let mut found_desc = Value::UNDEFINED;
+            for _ in 0..64 {
+                if !cur.is_object() {
+                    break;
                 }
-                return Ok(Value::TRUE);
+                if is_proxy(scope.vm_ref(), cur) {
+                    let v2 = scope.get(h_v);
+                    let r2 = scope.get(h_r);
+                    return Ok(Value::from_bool(proxy_set(
+                        scope.vm(),
+                        cur.as_ptr().unwrap(),
+                        atom,
+                        v2,
+                        r2,
+                    )?));
+                }
+                let k2 = scope.get(h_k);
+                let d = crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, k2)?;
+                if !d.is_undefined() {
+                    found_desc = d;
+                    break;
+                }
+                let next_p = prototype_of(scope.vm_ref(), cur);
+                if next_p.is_null() {
+                    break;
+                }
+                cur = Value::from_object(next_p);
             }
-            Ok(Value::from_bool(put_prop_with_ic(vm, target, atom, val, None).is_ok()))
+            let h_fd = scope.root(found_desc);
+            if !found_desc.is_undefined() {
+                let a_get = scope.vm().roots.atoms.intern("get");
+                let a_set = scope.vm().roots.atoms.intern("set");
+                let a_writ = scope.vm().roots.atoms.intern("writable");
+                if has_prop_by_atom(scope.vm_ref(), found_desc, a_get)
+                    || has_prop_by_atom(scope.vm_ref(), found_desc, a_set)
+                {
+                    let setter = get_prop_result(scope.vm(), found_desc, a_set, None)?;
+                    if setter.is_undefined() {
+                        return Ok(Value::FALSE);
+                    }
+                    let r2 = scope.get(h_r);
+                    let v2 = scope.get(h_v);
+                    let _ = scope.vm().call_value(setter, r2, &[v2])?;
+                    return Ok(Value::TRUE);
+                }
+                let fd = scope.get(h_fd);
+                let w = get_prop_result(scope.vm(), fd, a_writ, None)?;
+                if !unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), w) } {
+                    return Ok(Value::FALSE);
+                }
+            }
+            let rv = scope.get(h_r);
+            if !rv.is_object() {
+                return Ok(Value::FALSE);
+            }
+            let kv = scope.get(h_k);
+            let existing = crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), rv, kv)?;
+            let op = scope.vm_ref().roots.intrinsics.object_proto;
+            let def_d = crate::object::alloc_object_with_proto(scope.vm(), op, 4)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let h_dd = scope.root(Value::from_object(def_d));
+            let a_val = scope.vm().roots.atoms.intern("value");
+            let dp = scope.get_ptr(h_dd);
+            let vv = scope.get(h_v);
+            let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_val, vv);
+            if !existing.is_undefined() {
+                let h_ex = scope.root(existing);
+                let a_get = scope.vm().roots.atoms.intern("get");
+                let a_set = scope.vm().roots.atoms.intern("set");
+                let a_writ = scope.vm().roots.atoms.intern("writable");
+                if has_prop_by_atom(scope.vm_ref(), existing, a_get)
+                    || has_prop_by_atom(scope.vm_ref(), existing, a_set)
+                {
+                    return Ok(Value::FALSE);
+                }
+                let ex = scope.get(h_ex);
+                let w = get_prop_result(scope.vm(), ex, a_writ, None)?;
+                if !unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), w) } {
+                    return Ok(Value::FALSE);
+                }
+            } else {
+                let a_w = scope.vm().roots.atoms.intern("writable");
+                let a_e = scope.vm().roots.atoms.intern("enumerable");
+                let a_c = scope.vm().roots.atoms.intern("configurable");
+                let dp = scope.get_ptr(h_dd);
+                let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_w, Value::TRUE);
+                let dp = scope.get_ptr(h_dd);
+                let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_e, Value::TRUE);
+                let dp = scope.get_ptr(h_dd);
+                let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_c, Value::TRUE);
+            }
+            let rv = scope.get(h_r);
+            let kv = scope.get(h_k);
+            let dv = scope.get(h_dd);
+            if is_proxy(scope.vm_ref(), rv) {
+                return Ok(Value::from_bool(proxy_define_property(
+                    scope.vm(),
+                    rv.as_ptr().unwrap(),
+                    kv,
+                    dv,
+                )?));
+            }
+            match crate::descriptor::builtin_define_property(scope.vm(), rv, kv, dv) {
+                Ok(_) => Ok(Value::TRUE),
+                Err(_) => {
+                    scope.vm().state.exception = Value::UNDEFINED;
+                    scope.vm().roots.pending_exception = Value::UNDEFINED;
+                    Ok(Value::FALSE)
+                }
+            }
         }
         2 => {
             // Reflect.has(target, prop)
-            let atom = prop_key_to_atom(vm, key);
-            if is_proxy(vm, target) {
-                return Ok(Value::from_bool(proxy_has(vm, target.as_ptr().unwrap(), atom)?));
-            }
-            Ok(Value::from_bool(has_prop_by_atom(vm, target, atom)))
+            let mut scope = vm.root_scope();
+            let h_t = scope.root(target);
+            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+            let tv = scope.get(h_t);
+            Ok(Value::from_bool(crate::object_es2024::has_prop_result(
+                scope.vm(),
+                tv,
+                atom,
+            )?))
         }
         3 => {
             // Reflect.deleteProperty(target, prop)
-            let atom = prop_key_to_atom(vm, key);
-            if is_proxy(vm, target) {
-                return Ok(Value::from_bool(proxy_delete(vm, target.as_ptr().unwrap(), atom)?));
+            let mut scope = vm.root_scope();
+            let h_t = scope.root(target);
+            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+            let tv = scope.get(h_t);
+            if is_proxy(scope.vm_ref(), tv) {
+                return Ok(Value::from_bool(proxy_delete(
+                    scope.vm(),
+                    tv.as_ptr().unwrap(),
+                    atom,
+                )?));
             }
-            Ok(Value::from_bool(delete_prop_by_atom(vm, target, atom)))
+            Ok(Value::from_bool(delete_prop_by_atom(scope.vm(), tv, atom)))
         }
         4 => {
             // Reflect.apply(target, thisArg, argList)
@@ -372,6 +1146,9 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
         }
         5 => {
             // Reflect.getPrototypeOf(target)
+            if is_proxy(vm, target) {
+                return proxy_get_proto(vm, target.as_ptr().unwrap());
+            }
             let p = prototype_of(vm, target);
             Ok(if p.is_null() {
                 Value::NULL
@@ -381,6 +1158,9 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
         }
         6 => {
             // Reflect.ownKeys(target) — own string keys (indices asc, then insertion) + own symbols
+            if is_proxy(vm, target) {
+                return proxy_own_keys(vm, target.as_ptr().unwrap());
+            }
             let saved = vm.push_root(target);
             let names = crate::descriptor::collect_own_property_names(vm, target);
             let arr = alloc_array(vm, names.len().max(4), ElementsKind::PackedValues)
@@ -394,9 +1174,10 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                     .map_err(|_| vm.make_range_error("Out of memory"))?;
             }
             let ptr = vm.root_at(saved).as_ptr().unwrap();
-            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-            if hdr.kind() == Some(CellKind::Object) {
-                let props = vm.shapes.own_keys_in_order(hdr.extra);
+            let props_ptr = crate::object_es2024::aux_props_of(vm, ptr);
+            if !props_ptr.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props_ptr) as *const ibex_heap::ObjectCell)).header.extra };
+                let props = vm.shapes.own_keys_in_order(ps);
                 for (atom, _) in props {
                     let name = vm.roots.atoms.get_str(atom);
                     if name.starts_with(PRIVATE_KEY_PREFIX) {
@@ -412,7 +1193,6 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                     }
                 }
             }
-            let _ = read_own_slot;
             let out = vm.root_at(ar);
             vm.pop_roots(saved);
             Ok(out)

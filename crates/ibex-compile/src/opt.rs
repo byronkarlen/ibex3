@@ -417,7 +417,17 @@ pub(crate) fn numeric_constant(e: &Expression<'_>) -> Option<f64> {
                 "*" => a * b,
                 "/" => a / b,
                 "%" => a % b,
-                "**" => a.powf(b),
+                "**" => {
+                    if b.is_nan() {
+                        f64::NAN
+                    } else if b == 0.0 {
+                        1.0
+                    } else if a.abs() == 1.0 && b.is_infinite() {
+                        f64::NAN
+                    } else {
+                        a.powf(b)
+                    }
+                }
                 "&" => (to_i32(a) & to_i32(b)) as f64,
                 "|" => (to_i32(a) | to_i32(b)) as f64,
                 "^" => (to_i32(a) ^ to_i32(b)) as f64,

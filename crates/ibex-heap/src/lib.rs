@@ -241,8 +241,10 @@ mod tests {
             let c = heap.ptr_to_raw(ab) as *mut ArrayBufferCell;
             (*c).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 4);
             (*c).ext_id = ext_id;
-            (*c).pad = 0;
+            (*c).proto = HeapPtr32::NULL;
             (*c).data_ptr = ptr;
+            (*c).props = HeapPtr32::NULL;
+            (*c).pad = 0;
         }
         roots.0.push(Value::from_object(ab));
 
@@ -258,6 +260,8 @@ mod tests {
             (*c).byte_len = 2;
             (*c).proto = HeapPtr32::NULL;
             (*c).data_ptr = ptr.add(1);
+            (*c).props = HeapPtr32::NULL;
+            (*c).pad = 0;
         }
         roots.0.push(Value::from_object(ta));
 
@@ -388,8 +392,10 @@ mod tests {
             let c = heap.ptr_to_raw(ab) as *mut ArrayBufferCell;
             (*c).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 32 * 1024);
             (*c).ext_id = ext_id;
-            (*c).pad = 0;
+            (*c).proto = HeapPtr32::NULL;
             (*c).data_ptr = ext_ptr;
+            (*c).props = HeapPtr32::NULL;
+            (*c).pad = 0;
         }
         roots.0.push(Value::from_object(ab));
 
@@ -481,8 +487,10 @@ mod tests {
                 (2 * 1024 * 1024) as u32,
             );
             (*c).ext_id = ext_id;
-            (*c).pad = 0;
+            (*c).proto = HeapPtr32::NULL;
             (*c).data_ptr = ext_ptr;
+            (*c).props = HeapPtr32::NULL;
+            (*c).pad = 0;
         }
         roots.0.push(Value::from_object(ab));
 

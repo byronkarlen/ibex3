@@ -1,0 +1,966 @@
+//! ES2024 Test262 burndown Wave E1: spec `parseInt`, `Number.prototype.{toFixed,toString}`,
+//! generic `Date.prototype.toJSON`, full ES2024 `Object.assign` (including primitives, strings,
+//! Symbol keys, and Proxy traps), and `to_property_key_atom`.
+
+use crate::array::{array_get, array_has, array_len};
+use crate::coerce::{PrimHint, to_number, to_primitive, to_string_val};
+use crate::collections::{is_hidden_prop_key, parse_symbol_prop_key, symbol_to_prop_key};
+use crate::es2024_ops::{to_object, unbox_primitive};
+use crate::object::{get_prop_result, put_prop_with_ic};
+use crate::string::{js_f64_to_radix_string, js_f64_to_string, string_parts};
+use crate::vm::Vm;
+use ibex_heap::{CellHeader, CellKind};
+use ibex_value::Value;
+
+/// Returns `true` only for internal VM hidden slots (`\0#...`, `\0@priv:...`), NOT JS Symbols (`\0@sym:...`).
+#[inline]
+pub fn is_internal_prop_key(name: &str) -> bool {
+    is_hidden_prop_key(name) && parse_symbol_prop_key(name).is_none()
+}
+
+/// Fallible ES2024 `ToPropertyKey(argument)` returning an interned atom (supporting Symbols and
+/// propagating abrupt `toPrimitive` / `toString` completions).
+pub fn to_property_key_atom(vm: &mut Vm, key: Value) -> Result<u32, Value> {
+    if let Some(sym) = key.as_symbol() {
+        return Ok(vm.roots.atoms.intern(&symbol_to_prop_key(sym)));
+    }
+    if key.is_string() {
+        let (raw, is_two_byte, _, _) =
+            unsafe { string_parts(vm.heap.cage_base(), key.as_ptr().unwrap()) };
+        if !is_two_byte && crate::string::is_all_ascii(raw) {
+            let s = unsafe { core::str::from_utf8_unchecked(raw) };
+            return Ok(vm.roots.atoms.intern(s));
+        }
+        let s = unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), key.as_ptr().unwrap()) };
+        return Ok(vm.roots.atoms.intern(&s));
+    }
+    if !key.is_object() {
+        let s = vm.format_value(key);
+        return Ok(vm.roots.atoms.intern(&s));
+    }
+    let prim = to_primitive(vm, key, PrimHint::String)?;
+    if let Some(sym) = prim.as_symbol() {
+        return Ok(vm.roots.atoms.intern(&symbol_to_prop_key(sym)));
+    }
+    let s = to_string_val(vm, prim)?;
+    Ok(vm.roots.atoms.intern(&s))
+}
+
+fn is_js_ws(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
+/// ES2024 §19.2.5 `parseInt(string, radix)`
+pub(crate) fn builtin_parse_int(vm: &mut Vm, arg0: Value, arg1: Value) -> Result<Value, Value> {
+    let r_arg1 = vm.push_root(arg1);
+    let input = to_string_val(vm, arg0).inspect_err(|_| vm.pop_roots(r_arg1))?;
+    let arg1_live = vm.root_at(r_arg1);
+    vm.pop_roots(r_arg1);
+
+    let trimmed = input.trim_start_matches(is_js_ws);
+    let (sign, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (-1.0_f64, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (1.0_f64, r)
+    } else {
+        (1.0_f64, trimmed)
+    };
+
+    let mut r_i32 = if arg1_live.is_undefined() {
+        0i32
+    } else {
+        crate::object::to_int32(to_number(vm, arg1_live)?)
+    };
+    let mut strip_prefix = true;
+    if r_i32 != 0 {
+        if !(2..=36).contains(&r_i32) {
+            return Ok(Value::NAN);
+        }
+        if r_i32 != 16 {
+            strip_prefix = false;
+        }
+    } else {
+        r_i32 = 10;
+    }
+
+    let mut s = rest;
+    if strip_prefix && (s.starts_with("0x") || s.starts_with("0X")) {
+        s = &s[2..];
+        r_i32 = 16;
+    }
+
+    let radix = r_i32 as u32;
+    let mut count = 0usize;
+    for b in s.bytes() {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'z' => (b - b'a' + 10) as u32,
+            b'A'..=b'Z' => (b - b'A' + 10) as u32,
+            _ => break,
+        };
+        if d >= radix {
+            break;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(Value::NAN);
+    }
+
+    let digits = &s[..count];
+    // For radix 10 use Rust's exact decimal parser (correctly rounds >53-bit integers to nearest f64).
+    let mag = if radix == 10 {
+        digits.parse::<f64>().unwrap_or(f64::INFINITY)
+    } else {
+        // Exact accumulation in u128 up to overflow, then f64 scaling.
+        let mut acc_f = 0.0_f64;
+        let rad_f = radix as f64;
+        let mut exact_u: u128 = 0;
+        let mut exact = true;
+        for b in digits.bytes() {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'z' => (b - b'a' + 10) as u32,
+                _ => (b - b'A' + 10) as u32,
+            };
+            if exact {
+                if let Some(next) = exact_u.checked_mul(radix as u128).and_then(|v| v.checked_add(d as u128)) {
+                    exact_u = next;
+                } else {
+                    exact = false;
+                    acc_f = (exact_u as f64) * rad_f + (d as f64);
+                }
+            } else {
+                acc_f = acc_f * rad_f + (d as f64);
+            }
+        }
+        if exact { exact_u as f64 } else { acc_f }
+    };
+    Ok(Value::from_f64(sign * mag))
+}
+
+fn require_number_value(vm: &mut Vm, this: Value, method: &str) -> Result<f64, Value> {
+    if let Some(n) = this.as_f64() {
+        return Ok(n);
+    }
+    if let Some(prim) = unbox_primitive(vm, this)
+        && let Some(n) = prim.as_f64()
+    {
+        return Ok(n);
+    }
+    Err(vm.make_type_error(&format!("{method} requires a Number")))
+}
+
+fn to_integer_or_inf(vm: &mut Vm, v: Value) -> Result<f64, Value> {
+    let n = to_number(vm, v)?;
+    if n.is_nan() || n == 0.0 {
+        Ok(0.0)
+    } else if n.is_infinite() {
+        Ok(n)
+    } else {
+        Ok(n.trunc())
+    }
+}
+
+/// ES2024 §21.1.3.3 `Number.prototype.toFixed(fractionDigits)`
+pub(crate) fn builtin_number_to_fixed(vm: &mut Vm, this: Value, arg0: Value) -> Result<Value, Value> {
+    let x = require_number_value(vm, this, "Number.prototype.toFixed")?;
+    let f = if arg0.is_undefined() {
+        0.0
+    } else {
+        to_integer_or_inf(vm, arg0)?
+    };
+    if !(0.0..=100.0).contains(&f) {
+        return Err(vm.make_range_error("toFixed() digits argument must be between 0 and 100"));
+    }
+    if !x.is_finite() || x.abs() >= 1e21 {
+        let s = js_f64_to_string(x);
+        let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
+        return Ok(Value::from_string(sp));
+    }
+    let d = f as usize;
+    let s = if x == 0.0 {
+        if d == 0 {
+            "0".to_owned()
+        } else {
+            format!("0.{}", "0".repeat(d))
+        }
+    } else {
+        format!("{x:.d$}")
+    };
+    let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
+    Ok(Value::from_string(sp))
+}
+
+/// ES2024 §21.1.3.6 `Number.prototype.toString(radix)`
+pub(crate) fn builtin_number_to_string(vm: &mut Vm, this: Value, arg0: Value) -> Result<Value, Value> {
+    let x = require_number_value(vm, this, "Number.prototype.toString")?;
+    let radix = if arg0.is_undefined() {
+        10u32
+    } else {
+        let r = to_integer_or_inf(vm, arg0)?;
+        if !(2.0..=36.0).contains(&r) {
+            return Err(vm.make_range_error("toString() radix must be between 2 and 36"));
+        }
+        r as u32
+    };
+    let s = if radix == 10 {
+        js_f64_to_string(x)
+    } else {
+        js_f64_to_radix_string(x, radix)
+    };
+    let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
+    Ok(Value::from_string(sp))
+}
+
+/// ES2024 §21.4.4.37 generic `Date.prototype.toJSON(key)`
+pub(crate) fn builtin_date_to_json(vm: &mut Vm, this: Value) -> Result<Value, Value> {
+    let obj = to_object(vm, this)?;
+    let r_obj = vm.push_root(obj);
+    let tv = to_primitive(vm, vm.root_at(r_obj), PrimHint::Number)
+        .inspect_err(|_| vm.pop_roots(r_obj))?;
+    if let Some(n) = tv.as_f64()
+        && !n.is_finite()
+    {
+        vm.pop_roots(r_obj);
+        return Ok(Value::NULL);
+    }
+    let a_iso = vm.roots.atoms.intern("toISOString");
+    let to_iso = get_prop_result(vm, vm.root_at(r_obj), a_iso, None)
+        .inspect_err(|_| vm.pop_roots(r_obj))?;
+    let res = vm.call_value(to_iso, vm.root_at(r_obj), &[]);
+    vm.pop_roots(r_obj);
+    res
+}
+
+/// ES2024 §20.1.2.1 `Object.assign(target, ...sources)`
+pub(crate) fn builtin_object_assign(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_srcs = scope.root_slice(if args.len() > 1 { &args[1..] } else { &[] });
+    let tgt = to_object(scope.vm(), arg0)?;
+    let h_tgt = scope.root(tgt);
+
+    for si in 0..scope.slice_len(h_srcs) {
+        let src = scope.slice_get(h_srcs, si);
+        if src.is_null() || src.is_undefined() {
+            continue;
+        }
+        if src.is_string() {
+            let s_rust = unsafe {
+                crate::string::heap_string_to_rust(
+                    scope.vm_ref().heap.cage_base(),
+                    src.as_ptr().unwrap(),
+                )
+            };
+            let units: Vec<u16> = s_rust.encode_utf16().collect();
+            for (i, u) in units.into_iter().enumerate() {
+                let ch = String::from_utf16_lossy(&[u]);
+                let ch_ptr = scope
+                    .vm()
+                    .alloc_str(&ch)
+                    .map_err(|_| scope.vm().make_range_error("oom"))?;
+                let atom = scope.vm().roots.atoms.intern(&i.to_string());
+                let tgt_live = scope.get(h_tgt);
+                put_prop_with_ic(scope.vm(), tgt_live, atom, Value::from_string(ch_ptr), None)?;
+            }
+            continue;
+        }
+        if !src.is_object() {
+            continue;
+        }
+        let sp = src.as_ptr().unwrap();
+        let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(sp) as *const CellHeader) };
+        match hdr.kind() {
+            Some(CellKind::Proxy) => {
+                let own_arr = crate::proxy::proxy_own_keys(scope.vm(), sp)?;
+                let h_keys = scope.root(own_arr);
+                let klen = array_len(scope.vm_ref(), scope.get_ptr(h_keys));
+                for ki in 0..klen {
+                    let key_val = array_get(scope.vm_ref(), scope.get_ptr(h_keys), ki);
+                    let atom = to_property_key_atom(scope.vm(), key_val)?;
+                    let src_v = scope.slice_get(h_srcs, si);
+                    let desc = crate::proxy::proxy_get_own_prop_desc(
+                        scope.vm(),
+                        src_v.as_ptr().unwrap(),
+                        atom,
+                    )?;
+                    if desc.is_undefined() {
+                        continue;
+                    }
+                    let a_enum = scope.vm().roots.atoms.intern("enumerable");
+                    let ev = get_prop_result(scope.vm(), desc, a_enum, None)?;
+                    if !unsafe { crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), ev) } {
+                        continue;
+                    }
+                    let src_v = scope.slice_get(h_srcs, si);
+                    let v = get_prop_result(scope.vm(), src_v, atom, None)?;
+                    let tgt_live = scope.get(h_tgt);
+                    put_prop_with_ic(scope.vm(), tgt_live, atom, v, None)?;
+                }
+            }
+            Some(CellKind::Object) => {
+                let raw_keys = crate::descriptor::order_own_prop_keys(
+                    &scope.vm_ref().roots.atoms,
+                    scope.vm_ref().shapes.own_keys_in_order(hdr.extra),
+                );
+                // ES2024 OwnPropertyKeys order: string keys first, then symbol keys.
+                let mut str_keys = Vec::with_capacity(raw_keys.len());
+                let mut sym_keys = Vec::new();
+                for (atom, _) in raw_keys {
+                    let name = scope.vm_ref().roots.atoms.get_str(atom);
+                    if is_internal_prop_key(name) {
+                        continue;
+                    }
+                    if parse_symbol_prop_key(name).is_some() {
+                        sym_keys.push(atom);
+                    } else {
+                        str_keys.push(atom);
+                    }
+                }
+                str_keys.extend(sym_keys);
+                for atom in str_keys {
+                    let src_v = scope.slice_get(h_srcs, si);
+                    let src_live = src_v.as_ptr().unwrap();
+                    let cur_shape = unsafe {
+                        (*(scope.vm_ref().heap.ptr_to_raw(src_live) as *const ibex_heap::ObjectCell))
+                            .header
+                            .extra
+                    };
+                    let Some(desc) = scope.vm_ref().shapes.lookup(cur_shape, atom) else {
+                        continue;
+                    };
+                    if (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0 {
+                        continue;
+                    }
+                    let v = crate::descriptor::read_own_prop_value(scope.vm(), src_v, src_live, desc)?;
+                    let tgt_live = scope.get(h_tgt);
+                    put_prop_with_ic(scope.vm(), tgt_live, atom, v, None)?;
+                }
+            }
+            Some(CellKind::Array) => {
+                let len = array_len(scope.vm_ref(), sp);
+                for i in 0..len {
+                    let src_live = scope.slice_get(h_srcs, si).as_ptr().unwrap();
+                    if !array_has(scope.vm_ref(), src_live, i) {
+                        continue;
+                    }
+                    let v = array_get(scope.vm_ref(), src_live, i);
+                    let atom = scope.vm().roots.atoms.intern(&i.to_string());
+                    let tgt_live = scope.get(h_tgt);
+                    put_prop_with_ic(scope.vm(), tgt_live, atom, v, None)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(scope.get(h_tgt))
+}
+
+/// ES2024 §7.2.2 `IsArray(argument)` — unwraps `Proxy` chain and throws `TypeError` if revoked.
+pub fn is_array_es2024(vm: &mut Vm, mut val: Value) -> Result<bool, Value> {
+    for _ in 0..64 {
+        if !val.is_object() {
+            return Ok(false);
+        }
+        let ptr = val.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        match hdr.kind() {
+            Some(CellKind::Array) => return Ok(true),
+            Some(CellKind::Object) if ptr == vm.roots.intrinsics.array_proto => return Ok(true),
+            Some(CellKind::Proxy) => {
+                let (revoked, target) = unsafe {
+                    let c = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ProxyCell);
+                    (c.header.extra != 0, c.target)
+                };
+                if revoked || target.is_null() {
+                    return Err(vm.make_type_error("Cannot perform 'IsArray' on a proxy that has been revoked"));
+                }
+                val = Value::from_object(target);
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// ES2024 §7.3.14 `Construct(F, argumentsList)` supporting `Closure`, `NativeFn`, `BoundFn`, and `Proxy`.
+pub fn construct_value(vm: &mut Vm, ctor: Value, args: &[Value]) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let h_ctor = scope.root(ctor);
+    let h_args = scope.root_slice(args);
+    let arr = crate::array::alloc_array(
+        scope.vm(),
+        args.len().max(4),
+        ibex_heap::ElementsKind::PackedValues,
+    )
+    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_arr = scope.root(Value::from_object(arr));
+    for i in 0..scope.slice_len(h_args) {
+        let v = scope.slice_get(h_args, i);
+        let a = scope.get_ptr(h_arr);
+        crate::array::array_push(scope.vm(), a, v)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    }
+    let c = scope.get(h_ctor);
+    let list = scope.get(h_arr);
+    crate::es2024_ops::builtin_reflect_construct(scope.vm(), &[c, list])
+}
+
+/// ES2024 §7.3.6 `CreateDataPropertyOrThrow(O, P, V)` for an integer index `idx`.
+pub fn create_data_property_idx(
+    vm: &mut Vm,
+    obj: Value,
+    idx: u64,
+    val: Value,
+) -> Result<(), Value> {
+    if obj.is_object() {
+        let ptr = obj.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Array) && !hdr.is_frozen_cell() && idx < u32::MAX as u64 {
+            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+            if props.is_null() {
+                return crate::array::array_set(vm, ptr, idx as usize, val)
+                    .map_err(|_| vm.make_range_error("Out of memory"));
+            }
+        }
+    }
+    let mut scope = vm.root_scope();
+    let h_obj = scope.root(obj);
+    let h_val = scope.root(val);
+    let op = scope.vm_ref().roots.intrinsics.object_proto;
+    let desc = crate::object::alloc_object_with_proto(scope.vm(), op, 4)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_desc = scope.root(Value::from_object(desc));
+    let a_val = scope.vm().roots.atoms.intern("value");
+    let a_w = scope.vm().roots.atoms.intern("writable");
+    let a_e = scope.vm().roots.atoms.intern("enumerable");
+    let a_c = scope.vm().roots.atoms.intern("configurable");
+    let v = scope.get(h_val);
+    let dp = scope.get_ptr(h_desc);
+    let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_val, v);
+    let dp = scope.get_ptr(h_desc);
+    let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_w, Value::TRUE);
+    let dp = scope.get_ptr(h_desc);
+    let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_e, Value::TRUE);
+    let dp = scope.get_ptr(h_desc);
+    let _ = crate::object::put_own_prop_unchecked(scope.vm(), dp, a_c, Value::TRUE);
+    let key_s = scope
+        .vm()
+        .alloc_str(&idx.to_string())
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let o = scope.get(h_obj);
+    let d = scope.get(h_desc);
+    crate::descriptor::builtin_define_property(scope.vm(), o, Value::from_string(key_s), d)?;
+    Ok(())
+}
+
+/// ES2024 §10.4.2.3 `ArraySpeciesCreate(originalArray, length)`.
+pub fn array_species_create(vm: &mut Vm, orig: Value, length: u64) -> Result<Value, Value> {
+    let is_arr = is_array_es2024(vm, orig)?;
+    if !is_arr {
+        if length > u32::MAX as u64 {
+            return Err(vm.make_range_error("Invalid array length"));
+        }
+        let arr = crate::array::alloc_array(
+            vm,
+            (length as usize).min(64),
+            ibex_heap::ElementsKind::HoleyValues,
+        )
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+        crate::array::array_set_length(vm, arr, length as u32);
+        return Ok(Value::from_object(arr));
+    }
+    let mut scope = vm.root_scope();
+    let h_orig = scope.root(orig);
+    let a_ctor = scope.vm().roots.atoms.intern("constructor");
+    let c = get_prop_result(scope.vm(), orig, a_ctor, None)?;
+    // Fast path: unmodified intrinsic Array constructor (or undefined)
+    let array_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.array_ctor);
+    if c.is_undefined() || c == array_ctor {
+        let a_spec = scope
+            .vm()
+            .roots
+            .atoms
+            .intern(&symbol_to_prop_key(crate::collections::SYM_SPECIES));
+        let mut use_default = c.is_undefined();
+        let mut species_val = Value::UNDEFINED;
+        if !use_default {
+            species_val = get_prop_result(scope.vm(), c, a_spec, None)?;
+            if species_val == array_ctor || species_val.is_undefined() || species_val.is_null() {
+                use_default = true;
+            }
+        }
+        if use_default {
+            if length > u32::MAX as u64 {
+                return Err(scope.vm().make_range_error("Invalid array length"));
+            }
+            let arr = crate::array::alloc_array(
+                scope.vm(),
+                (length as usize).min(64),
+                ibex_heap::ElementsKind::HoleyValues,
+            )
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            crate::array::array_set_length(scope.vm(), arr, length as u32);
+            return Ok(Value::from_object(arr));
+        }
+        if !crate::es2024_ops::is_constructor(scope.vm_ref(), species_val) {
+            return Err(scope.vm().make_type_error("Species is not a constructor"));
+        }
+        return construct_value(scope.vm(), species_val, &[Value::from_f64(length as f64)]);
+    }
+    let mut ctor = c;
+    if ctor.is_object() {
+        let a_spec = scope
+            .vm()
+            .roots
+            .atoms
+            .intern(&symbol_to_prop_key(crate::collections::SYM_SPECIES));
+        let s = get_prop_result(scope.vm(), ctor, a_spec, None)?;
+        ctor = if s.is_null() { Value::UNDEFINED } else { s };
+    }
+    let _ = scope.get(h_orig);
+    if ctor.is_undefined() {
+        if length > u32::MAX as u64 {
+            return Err(scope.vm().make_range_error("Invalid array length"));
+        }
+        let arr = crate::array::alloc_array(
+            scope.vm(),
+            (length as usize).min(64),
+            ibex_heap::ElementsKind::HoleyValues,
+        )
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        crate::array::array_set_length(scope.vm(), arr, length as u32);
+        return Ok(Value::from_object(arr));
+    }
+    if !crate::es2024_ops::is_constructor(scope.vm_ref(), ctor) {
+        return Err(scope.vm().make_type_error("Species is not a constructor"));
+    }
+    construct_value(scope.vm(), ctor, &[Value::from_f64(length as f64)])
+}
+
+/// ES2024 §23.1.3.1.1 `IsConcatSpreadable(O)`.
+fn is_concat_spreadable(vm: &mut Vm, val: Value) -> Result<bool, Value> {
+    if !val.is_object() {
+        return Ok(false);
+    }
+    let mut scope = vm.root_scope();
+    let h_v = scope.root(val);
+    let a_sym = scope
+        .vm()
+        .roots
+        .atoms
+        .intern(&symbol_to_prop_key(crate::collections::SYM_IS_CONCAT_SPREADABLE));
+    let spreadable = get_prop_result(scope.vm(), val, a_sym, None)?;
+    if !spreadable.is_undefined() {
+        return Ok(unsafe {
+            crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), spreadable)
+        });
+    }
+    let v = scope.get(h_v);
+    is_array_es2024(scope.vm(), v)
+}
+
+/// ES2024 §23.1.3.1 `Array.prototype.concat(...arguments)`.
+pub(crate) fn builtin_array_concat(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let o = crate::array_generic::require_coercible(vm, this_val, "concat")?;
+    let mut scope = vm.root_scope();
+    let h_o = scope.root(o);
+    let h_args = scope.root_slice(args);
+    let out = array_species_create(scope.vm(), o, 0)?;
+    let h_out = scope.root(out);
+    let mut n: u64 = 0;
+    let total = 1 + scope.slice_len(h_args);
+    for item_i in 0..total {
+        let e = if item_i == 0 {
+            scope.get(h_o)
+        } else {
+            scope.slice_get(h_args, item_i - 1)
+        };
+        let h_e = scope.root(e);
+        let spreadable = is_concat_spreadable(scope.vm(), e)?;
+        if spreadable {
+            let e_live = scope.get(h_e);
+            let len = crate::array_generic::to_length(scope.vm(), e_live)?;
+            if n.saturating_add(len) > crate::array_generic::MAX_SAFE_INT {
+                return Err(scope
+                    .vm()
+                    .make_type_error("Array length exceeds 2^53 - 1"));
+            }
+            for k in 0..len {
+                if (k & 1023) == 1023 {
+                    scope.vm().charge_runtime_fuel(1024).map_err(|_| Value::UNDEFINED)?;
+                }
+                let e_live = scope.get(h_e);
+                if crate::array_generic::elem_has(scope.vm(), e_live, k)? {
+                    let e_live = scope.get(h_e);
+                    let sub_el = crate::array_generic::elem_get(scope.vm(), e_live, k)?;
+                    let out_live = scope.get(h_out);
+                    create_data_property_idx(scope.vm(), out_live, n, sub_el)?;
+                }
+                n += 1;
+            }
+        } else {
+            if n >= crate::array_generic::MAX_SAFE_INT {
+                return Err(scope
+                    .vm()
+                    .make_type_error("Array length exceeds 2^53 - 1"));
+            }
+            let out_live = scope.get(h_out);
+            let e_live = scope.get(h_e);
+            create_data_property_idx(scope.vm(), out_live, n, e_live)?;
+            n += 1;
+        }
+    }
+    let out_live = scope.get(h_out);
+    crate::array_generic::set_length_prop(scope.vm(), out_live, n)?;
+    Ok(scope.get(h_out))
+}
+
+/// ES2024 §23.1.3.13.1 `FlattenIntoArray`.
+fn flatten_into_array(
+    vm: &mut Vm,
+    target: Value,
+    source: Value,
+    source_len: u64,
+    start: u64,
+    depth: f64,
+    mapper_fn: Option<(Value, Value)>,
+) -> Result<u64, Value> {
+    let mut scope = vm.root_scope();
+    let h_tgt = scope.root(target);
+    let h_src = scope.root(source);
+    let h_map = mapper_fn.map(|(f, t)| (scope.root(f), scope.root(t)));
+    let mut target_index = start;
+    for source_index in 0..source_len {
+        if (source_index & 1023) == 1023 {
+            scope.vm().charge_runtime_fuel(1024).map_err(|_| Value::UNDEFINED)?;
+        }
+        let s = scope.get(h_src);
+        if !crate::array_generic::elem_has(scope.vm(), s, source_index)? {
+            continue;
+        }
+        let s = scope.get(h_src);
+        let mut elem = crate::array_generic::elem_get(scope.vm(), s, source_index)?;
+        if let Some((hf, ht)) = h_map {
+            let f = scope.get(hf);
+            let t = scope.get(ht);
+            let s = scope.get(h_src);
+            elem = scope
+                .vm()
+                .call_value(f, t, &[elem, Value::from_f64(source_index as f64), s])?;
+        }
+        let h_el = scope.root(elem);
+        let should_flatten = if depth > 0.0 {
+            is_array_es2024(scope.vm(), elem)?
+        } else {
+            false
+        };
+        if should_flatten {
+            let el = scope.get(h_el);
+            let el_len = crate::array_generic::to_length(scope.vm(), el)?;
+            let next_depth = if depth.is_infinite() { depth } else { depth - 1.0 };
+            let tgt = scope.get(h_tgt);
+            let el = scope.get(h_el);
+            target_index =
+                flatten_into_array(scope.vm(), tgt, el, el_len, target_index, next_depth, None)?;
+        } else {
+            if target_index >= crate::array_generic::MAX_SAFE_INT {
+                return Err(scope
+                    .vm()
+                    .make_type_error("Array length exceeds 2^53 - 1"));
+            }
+            let tgt = scope.get(h_tgt);
+            let el = scope.get(h_el);
+            create_data_property_idx(scope.vm(), tgt, target_index, el)?;
+            target_index += 1;
+        }
+    }
+    Ok(target_index)
+}
+
+/// ES2024 §23.1.3.12 `Array.prototype.flat([depth])`.
+pub(crate) fn builtin_array_flat(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let o = crate::array_generic::require_coercible(vm, this_val, "flat")?;
+    let mut scope = vm.root_scope();
+    let h_o = scope.root(o);
+    let h_d = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let source_len = crate::array_generic::to_length(scope.vm(), o)?;
+    let d_arg = scope.get(h_d);
+    let depth = if d_arg.is_undefined() {
+        1.0
+    } else {
+        let d = to_integer_or_inf(scope.vm(), d_arg)?;
+        if d < 0.0 { 0.0 } else { d }
+    };
+    let o_live = scope.get(h_o);
+    let out = array_species_create(scope.vm(), o_live, 0)?;
+    let h_out = scope.root(out);
+    let o_live = scope.get(h_o);
+    flatten_into_array(scope.vm(), out, o_live, source_len, 0, depth, None)?;
+    Ok(scope.get(h_out))
+}
+
+/// ES2024 §23.1.3.13 `Array.prototype.flatMap(mapperFunction [, thisArg])`.
+pub(crate) fn builtin_array_flat_map(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let o = crate::array_generic::require_coercible(vm, this_val, "flatMap")?;
+    let mut scope = vm.root_scope();
+    let h_o = scope.root(o);
+    let h_cb = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let h_ta = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let source_len = crate::array_generic::to_length(scope.vm(), o)?;
+    if !crate::proxy::is_callable(scope.vm_ref(), scope.get(h_cb)) {
+        return Err(scope.vm().make_type_error("callback is not a function"));
+    }
+    let o_live = scope.get(h_o);
+    let out = array_species_create(scope.vm(), o_live, 0)?;
+    let h_out = scope.root(out);
+    let o_live = scope.get(h_o);
+    let cb = scope.get(h_cb);
+    let ta = scope.get(h_ta);
+    flatten_into_array(scope.vm(), out, o_live, source_len, 0, 1.0, Some((cb, ta)))?;
+    Ok(scope.get(h_out))
+}
+
+/// ES2024 §23.1.2.3 `Array.of(...items)` honoring `this` constructor.
+pub(crate) fn builtin_array_of(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_val);
+    let h_args = scope.root_slice(args);
+    let len = args.len();
+    let array_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.array_ctor);
+    let out = if this_val != array_ctor && crate::es2024_ops::is_constructor(scope.vm_ref(), this_val)
+    {
+        construct_value(scope.vm(), this_val, &[Value::from_f64(len as f64)])?
+    } else {
+        let a = crate::array::alloc_array(
+            scope.vm(),
+            len.max(4),
+            ibex_heap::ElementsKind::PackedValues,
+        )
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        Value::from_object(a)
+    };
+    let h_out = scope.root(out);
+    for i in 0..len {
+        let o = scope.get(h_out);
+        let v = scope.slice_get(h_args, i);
+        create_data_property_idx(scope.vm(), o, i as u64, v)?;
+    }
+    let _ = scope.get(h_this);
+    let o = scope.get(h_out);
+    crate::array_generic::set_length_prop(scope.vm(), o, len as u64)?;
+    Ok(scope.get(h_out))
+}
+
+/// ES2024 §23.1.2.1 `Array.from(items [, mapfn [, thisArg]])` honoring `this` constructor.
+pub(crate) fn builtin_array_from_es2024(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let items = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let map_fn = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let this_arg = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    let has_map = !map_fn.is_undefined();
+    if has_map && !crate::proxy::is_callable(vm, map_fn) {
+        return Err(vm.make_type_error("Array.from mapFn is not a function"));
+    }
+    let mut scope = vm.root_scope();
+    let h_ctor = scope.root(this_val);
+    let h_items = scope.root(items);
+    let h_map = scope.root(map_fn);
+    let h_ta = scope.root(this_arg);
+
+    let a_iter = scope
+        .vm()
+        .roots
+        .atoms
+        .intern(&symbol_to_prop_key(crate::collections::SYM_ITERATOR));
+    let iter_fn = if items.is_null() || items.is_undefined() {
+        return Err(scope
+            .vm()
+            .make_type_error("Cannot convert undefined or null to object"));
+    } else {
+        get_prop_result(scope.vm(), items, a_iter, None)?
+    };
+
+    let array_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.array_ctor);
+    let use_custom_ctor =
+        this_val != array_ctor && crate::es2024_ops::is_constructor(scope.vm_ref(), this_val);
+
+    if !iter_fn.is_undefined() && !iter_fn.is_null() {
+        let out = if use_custom_ctor {
+            let c = scope.get(h_ctor);
+            construct_value(scope.vm(), c, &[])?
+        } else {
+            let a = crate::array::alloc_array(scope.vm(), 4, ibex_heap::ElementsKind::PackedValues)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            Value::from_object(a)
+        };
+        let h_out = scope.root(out);
+        let h_iter_fn = scope.root(iter_fn);
+        let items_live = scope.get(h_items);
+        let ifn = scope.get(h_iter_fn);
+        let iter_obj = scope.vm().call_value(ifn, items_live, &[])?;
+        if !iter_obj.is_object() {
+            return Err(scope.vm().make_type_error("Iterator result is not an object"));
+        }
+        let h_iter = scope.root(iter_obj);
+        let a_next = scope.vm().roots.atoms.intern("next");
+        let a_done = scope.vm().roots.atoms.intern("done");
+        let a_val = scope.vm().roots.atoms.intern("value");
+        let a_ret = scope.vm().roots.atoms.intern("return");
+        let next_fn = get_prop_result(scope.vm(), iter_obj, a_next, None)?;
+        let h_next = scope.root(next_fn);
+        let mut count: u64 = 0;
+        loop {
+            if (count & 1023) == 1023 {
+                scope.vm().charge_runtime_fuel(1024).map_err(|_| Value::UNDEFINED)?;
+            }
+            let nf = scope.get(h_next);
+            let it = scope.get(h_iter);
+            let res = scope.vm().call_value(nf, it, &[])?;
+            if !res.is_object() {
+                return Err(scope.vm().make_type_error("Iterator result is not an object"));
+            }
+            let h_res = scope.root(res);
+            let done_v = get_prop_result(scope.vm(), res, a_done, None)?;
+            if unsafe { crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), done_v) } {
+                break;
+            }
+            let r_live = scope.get(h_res);
+            let val = get_prop_result(scope.vm(), r_live, a_val, None)?;
+            let step_res: Result<(), Value> = (|| {
+                let mut v = val;
+                if has_map {
+                    let mf = scope.get(h_map);
+                    let ta = scope.get(h_ta);
+                    v = scope.vm().call_value(mf, ta, &[v, Value::from_f64(count as f64)])?;
+                }
+                let o = scope.get(h_out);
+                create_data_property_idx(scope.vm(), o, count, v)
+            })();
+            if let Err(err) = step_res {
+                let h_err = scope.root(err);
+                let it = scope.get(h_iter);
+                scope.vm().state.exception = Value::UNDEFINED;
+                scope.vm().roots.pending_exception = Value::UNDEFINED;
+                if let Ok(ret_fn) = get_prop_result(scope.vm(), it, a_ret, None)
+                    && !ret_fn.is_undefined()
+                    && !ret_fn.is_null()
+                {
+                    let it2 = scope.get(h_iter);
+                    let _ = scope.vm().call_value(ret_fn, it2, &[]);
+                    scope.vm().state.exception = Value::UNDEFINED;
+                    scope.vm().roots.pending_exception = Value::UNDEFINED;
+                }
+                return Err(scope.get(h_err));
+            }
+            count += 1;
+        }
+        let o = scope.get(h_out);
+        crate::array_generic::set_length_prop(scope.vm(), o, count)?;
+        return Ok(scope.get(h_out));
+    }
+
+    let items_live = scope.get(h_items);
+    let array_like = to_object(scope.vm(), items_live)?;
+    let h_al = scope.root(array_like);
+    let len = crate::array_generic::to_length(scope.vm(), array_like)?;
+    let out = if use_custom_ctor {
+        let c = scope.get(h_ctor);
+        construct_value(scope.vm(), c, &[Value::from_f64(len as f64)])?
+    } else {
+        if len > u32::MAX as u64 {
+            return Err(scope.vm().make_range_error("Invalid array length"));
+        }
+        let a = crate::array::alloc_array(
+            scope.vm(),
+            (len as usize).clamp(4, 1024),
+            ibex_heap::ElementsKind::PackedValues,
+        )
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        Value::from_object(a)
+    };
+    let h_out = scope.root(out);
+    for k in 0..len {
+        if (k & 1023) == 1023 {
+            scope.vm().charge_runtime_fuel(1024).map_err(|_| Value::UNDEFINED)?;
+        }
+        let al = scope.get(h_al);
+        let mut v = crate::array_generic::elem_get(scope.vm(), al, k)?;
+        if has_map {
+            let mf = scope.get(h_map);
+            let ta = scope.get(h_ta);
+            v = scope.vm().call_value(mf, ta, &[v, Value::from_f64(k as f64)])?;
+        }
+        let o = scope.get(h_out);
+        create_data_property_idx(scope.vm(), o, k, v)?;
+    }
+    let o = scope.get(h_out);
+    crate::array_generic::set_length_prop(scope.vm(), o, len)?;
+    Ok(scope.get(h_out))
+}
+
+/// ES2024 §20.1.2.9 `Object.getOwnPropertyDescriptors(O)` supporting Symbols and Proxy `ownKeys`.
+pub fn builtin_get_own_property_descriptors(vm: &mut Vm, obj: Value) -> Result<Value, Value> {
+    let o = to_object(vm, obj)?;
+    let mut scope = vm.root_scope();
+    let h_o = scope.root(o);
+    let keys_arr = crate::proxy::builtin_reflect(scope.vm(), 6, &[o])?;
+    let h_keys = scope.root(keys_arr);
+    let op = scope.vm_ref().roots.intrinsics.object_proto;
+    let out = crate::object::alloc_object_with_proto(scope.vm(), op, 8)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_out = scope.root(Value::from_object(out));
+    let klen = array_len(scope.vm_ref(), scope.get_ptr(h_keys));
+    for i in 0..klen {
+        let k = array_get(scope.vm_ref(), scope.get_ptr(h_keys), i);
+        let h_k = scope.root(k);
+        let ov = scope.get(h_o);
+        let desc = crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), ov, k)?;
+        if !desc.is_undefined() {
+            let h_d = scope.root(desc);
+            let kv = scope.get(h_k);
+            let atom = to_property_key_atom(scope.vm(), kv)?;
+            let out_ptr = scope.get_ptr(h_out);
+            let dv = scope.get(h_d);
+            let _ = crate::object::put_own_prop_unchecked(scope.vm(), out_ptr, atom, dv);
+        }
+    }
+    Ok(scope.get(h_out))
+}

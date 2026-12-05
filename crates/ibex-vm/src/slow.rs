@@ -11,8 +11,8 @@ use crate::abi::{
 use crate::builtins::BuiltinId;
 use crate::object::{
     alloc_array, alloc_object_with_proto, array_delete, array_get, array_has, array_push,
-    array_set, delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic, has_prop_by_atom,
-    js_strict_eq, prototype_of, put_prop_with_ic, value_to_array_index, write_own_slot,
+    array_set, delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic,
+    js_strict_eq, put_prop_with_ic, value_to_array_index, write_own_slot,
 };
 use crate::string::value_to_bool;
 use crate::vm::{DEFAULT_FUEL_SLICE, Vm};
@@ -262,24 +262,13 @@ pub unsafe extern "C" fn ibex_slow_typeof(state: *mut VmState, v_raw: u64) -> u6
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_instanceof(state: *mut VmState, lhs: u64, rhs: u64) -> u32 {
     let vm = unsafe { vm_from_state(state) };
-    let l = Value(lhs);
-    let r = Value(rhs);
-    if !l.is_object() || !r.is_object() {
-        return 0;
-    }
-    let proto_val = get_prop_by_atom(vm, r, vm.wk.prototype);
-    if !proto_val.is_object() {
-        return 0;
-    }
-    let target = proto_val.as_ptr().unwrap();
-    let mut cur = prototype_of(vm, l);
-    while !cur.is_null() {
-        if cur == target {
-            return 1;
+    match crate::object_es2024::es2024_instanceof(vm, Value(lhs), Value(rhs)) {
+        Ok(b) => b as u32,
+        Err(exc) => {
+            set_throw(vm, exc);
+            0
         }
-        cur = prototype_of(vm, Value::from_object(cur));
     }
-    0
 }
 
 #[unsafe(no_mangle)]
@@ -292,31 +281,24 @@ pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw
         set_throw(vm, err);
         return 0;
     }
-    if let Some(idx) = value_to_array_index(vm, key) {
-        let ptr = obj.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if hdr.kind() == Some(CellKind::Array) {
-            if array_has(vm, ptr, idx) {
-                return 1;
-            }
-            let atom = crate::collections::prop_key_to_atom(vm, key);
-            return has_prop_by_atom(vm, obj, atom) as u32;
+    let saved = vm.push_root(obj);
+    let atom = match crate::es2024_wave2::to_property_key_atom(vm, key) {
+        Ok(a) => a,
+        Err(exc) => {
+            vm.pop_roots(saved);
+            set_throw(vm, exc);
+            return 0;
         }
-        if hdr.kind() == Some(CellKind::TypedArray) {
-            return (idx < hdr.extra as usize) as u32;
+    };
+    let obj_live = vm.root_at(saved);
+    vm.pop_roots(saved);
+    match crate::object_es2024::has_prop_result(vm, obj_live, atom) {
+        Ok(b) => b as u32,
+        Err(exc) => {
+            set_throw(vm, exc);
+            0
         }
     }
-    let atom = crate::collections::prop_key_to_atom(vm, key);
-    if crate::collections::is_proxy(vm, obj) {
-        return match crate::collections::proxy_has(vm, obj.as_ptr().unwrap(), atom) {
-            Ok(b) => b as u32,
-            Err(exc) => {
-                set_throw(vm, exc);
-                0
-            }
-        };
-    }
-    has_prop_by_atom(vm, obj, atom) as u32
 }
 
 #[unsafe(no_mangle)]
@@ -1060,7 +1042,11 @@ pub unsafe extern "C" fn ibex_slow_call_native(
                     (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
                 };
                 let bid = BuiltinId::from_u32(extra);
-                scope.vm().dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
+                if bid.requires_new() {
+                    Err(scope.vm().make_type_error("Class constructor cannot be invoked without 'new'"))
+                } else {
+                    scope.vm().dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
+                }
             }
             Some(CellKind::Proxy) => crate::collections::proxy_apply(scope.vm(), ptr, live_this, live_args),
             Some(CellKind::Closure) => scope.vm().call_value(live_callee, live_this, live_args),
@@ -1108,6 +1094,22 @@ pub unsafe extern "C" fn ibex_slow_construct(
     }
     let ptr = live_callee.as_ptr().unwrap();
     let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::Proxy) {
+        let live_args = scope.slice_to_vec(h_args);
+        let nt = scope.get(h_callee);
+        return match crate::proxy::proxy_construct(scope.vm(), ptr, &live_args, nt) {
+            Ok(v) => v.raw(),
+            Err(exc) => {
+                let vm = scope.vm();
+                if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
+                    vm.state.status = DISPATCH_BUDGET;
+                } else if vm.state.status != DISPATCH_OOM {
+                    set_throw(vm, exc);
+                }
+                Value::UNDEFINED.raw()
+            }
+        };
+    }
     if hdr.kind() == Some(CellKind::NativeFn) {
         let (extra, aux, bound_cap, name_str) = unsafe {
             let nf = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const NativeFnCell);
@@ -1130,7 +1132,30 @@ pub unsafe extern "C" fn ibex_slow_construct(
             heap_args = scope.slice_to_vec(h_args);
             &heap_args
         };
-        let res = scope.vm().dispatch_native(bid, aux, name_str, Value::UNDEFINED, live_args, bound_cap);
+        if bid == BuiltinId::StringCtor && live_args.first().is_some_and(|v| v.is_symbol()) {
+            let err = scope.vm().make_type_error("Cannot convert a Symbol value to a string");
+            set_throw(scope.vm(), err);
+            return Value::UNDEFINED.raw();
+        }
+        let res = if bid == BuiltinId::RegExpCtor {
+            let p = live_args.first().copied().unwrap_or(Value::UNDEFINED);
+            let f = live_args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            crate::regexp_es2024::builtin_regexp_ctor_slow(scope.vm(), p, f, true)
+        } else if bid == BuiltinId::DateCtor {
+            crate::date::construct_date_obj(scope.vm(), live_args)
+        } else if bid == BuiltinId::BoundCallback {
+            if let Some(crate::vm::BoundCallback::BoundFn { target, preset_args, .. }) =
+                scope.vm_ref().roots.bound_callbacks.get(bound_cap as usize).cloned()
+            {
+                let mut combined = preset_args;
+                combined.extend_from_slice(live_args);
+                crate::es2024_wave2::construct_value(scope.vm(), target, &combined)
+            } else {
+                Err(scope.vm().make_type_error("value is not a constructor"))
+            }
+        } else {
+            scope.vm().dispatch_native(bid, aux, name_str, Value::UNDEFINED, live_args, bound_cap)
+        };
         let res = match res {
             Ok(v)
                 if matches!(

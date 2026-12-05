@@ -18,6 +18,7 @@ struct Arguments {
     ubsan: bool,
     disasm: bool,
     typescript: bool,
+    script: bool,
 }
 
 fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Arguments>, String> {
@@ -32,6 +33,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     let mut ubsan = false;
     let mut disasm = false;
     let mut typescript = false;
+    let mut script = false;
     while let Some(argument) = args.next() {
         match argument.to_str() {
             Some("-h" | "--help") => return Ok(None),
@@ -79,6 +81,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
             Some("--ubsan") => ubsan = true,
             Some("--disasm") => disasm = true,
             Some("--typescript") => typescript = true,
+            Some("--script") => script = true,
             Some(flag) if flag.starts_with('-') => return Err(format!("unknown option {flag}")),
             _ => {
                 if input.is_some() {
@@ -116,12 +119,14 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         ubsan,
         disasm,
         typescript,
+        script,
     }))
 }
 
 fn run(args: Arguments) -> Result<(), String> {
     let options = CompileOptions {
         is_typescript: args.typescript,
+        is_script: args.script,
         filename: args.input.to_string_lossy().into_owned(),
         ..Default::default()
     };
@@ -246,6 +251,7 @@ mod tests {
                 ubsan: false,
                 disasm: true,
                 typescript: false,
+                script: false,
             })
         );
         assert_eq!(
@@ -274,6 +280,7 @@ mod tests {
                 ubsan: false,
                 disasm: false,
                 typescript: false,
+                script: false,
             })
         );
         assert_eq!(parse(&["--help"]).unwrap(), None);
@@ -326,6 +333,7 @@ mod tests {
             ubsan: false,
             disasm: false,
             typescript: false,
+            script: false,
         };
         run(config()).unwrap();
         let bytes = std::fs::read(&output).unwrap();
@@ -371,6 +379,7 @@ mod tests {
             ubsan: false,
             disasm: false,
             typescript: false,
+            script: false,
         };
         run(config()).unwrap();
         let bytes = std::fs::read(&output).unwrap();

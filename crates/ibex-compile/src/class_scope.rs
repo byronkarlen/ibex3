@@ -26,7 +26,10 @@ impl<'a> Analysis<'a> {
             };
             let class_id = class_count;
             class_count += 1;
-            let owner_fn = self.owner(node.scope_id());
+            let owner_fn = self.effective_owner_for_span(node.scope_id(), c.span);
+            if let Some(slot) = self.class_owner_fns.get_mut(class_id as usize) {
+                *slot = owner_fn;
+            }
             self.class_owner_fns.push(owner_fn);
             self.class_ids.insert(c.span.start, class_id);
             let mut block_idx = 0u16;
@@ -57,7 +60,10 @@ impl<'a> Analysis<'a> {
             has_any_class = true;
             let class_id = self.class_ids[&c.span.start];
             debug_assert_eq!(self.classes.len() as u16, class_id);
-            let owner_fn = self.owner(node.scope_id());
+            let owner_fn = self.effective_owner_for_span(node.scope_id(), c.span);
+            if let Some(slot) = self.class_owner_fns.get_mut(class_id as usize) {
+                *slot = owner_fn;
+            }
             let has_heritage = c.heritage.is_some();
             if has_heritage {
                 has_any_heritage = true;
@@ -405,7 +411,67 @@ impl<'a> Analysis<'a> {
             }
         }
 
-        // 9. Propagate `fn_class_ctx` and `derived_this_target` into nested arrows
+        // 8b. Record immutable self-bindings for named FunctionExpressions & ClassExpressions,
+        // and wire `[[HomeObject]]` for object literal methods/accessors using `super`.
+        let mut super_spans = Vec::<u32>::new();
+        for node in nodes.iter() {
+            match node.kind() {
+                AstKind::Super(s) => super_spans.push(s.span.start),
+                AstKind::Function(f)
+                    if f.r#type == FunctionType::FunctionExpression
+                        && f.body.is_some() =>
+                {
+                    if let Some(id) = &f.id
+                        && let Some(sym) = id.symbol_id.get()
+                    {
+                        self.immutable_fn_names.insert(sym);
+                    }
+                }
+                AstKind::Class(c) if c.r#type == ClassType::ClassExpression => {
+                    if let Some(id) = &c.id
+                        && let Some(sym) = id.symbol_id.get()
+                    {
+                        self.immutable_fn_names.insert(sym);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !super_spans.is_empty() {
+            for node in nodes.iter() {
+                let AstKind::ObjectExpression(obj) = node.kind() else {
+                    continue;
+                };
+                if !super_spans
+                    .iter()
+                    .any(|&pos| obj.span.start <= pos && pos < obj.span.end)
+                {
+                    continue;
+                }
+                let mut method_fns = Vec::new();
+                for prop in &obj.properties {
+                    if let ObjectPropertyKind::ObjectProperty(p) = prop
+                        && (p.method || p.kind != PropertyKind::Init)
+                        && let Expression::FunctionExpression(f) = &p.value
+                        && let Some(scope) = f.scope_id.get()
+                        && let Some(&m_fn) = self.function_ids.get(&scope)
+                    {
+                        method_fns.push(m_fn);
+                    }
+                }
+                if !method_fns.is_empty() {
+                    let owner = self.effective_owner_for_span(node.scope_id(), obj.span);
+                    self.obj_home_spans.insert(obj.span.start);
+                    self.add_synth(SynthId::HomeObject(obj.span.start), owner, true);
+                    for m_fn in method_fns {
+                        self.fn_home_obj.insert(m_fn, obj.span.start);
+                        self.capture_synth(m_fn, SynthId::HomeObject(obj.span.start));
+                    }
+                }
+            }
+        }
+
+        // 9. Propagate `fn_class_ctx`, `fn_home_obj`, and `derived_this_target` into nested arrows
         // (including arrows inside instance/static field initializers).
         for id in 0..self.functions.len() as u16 {
             if !self.functions[id as usize].is_arrow() {
@@ -431,6 +497,10 @@ impl<'a> Analysis<'a> {
                     if self.classes[ctx.class_id as usize].has_heritage {
                         self.capture_synth(id, SynthId::ClassBase(ctx.class_id));
                     }
+                }
+                if let Some(&home_span) = self.fn_home_obj.get(&parent) {
+                    self.fn_home_obj.insert(id, home_span);
+                    self.capture_synth(id, SynthId::HomeObject(home_span));
                 }
                 if !self.functions[parent as usize].is_arrow() {
                     break;
@@ -497,11 +567,15 @@ impl<'a> Analysis<'a> {
                 "writable",
             ]);
         }
-        if has_any_heritage || nodes.iter().any(|n| matches!(n.kind(), AstKind::Super(_))) {
+        if has_any_heritage
+            || !self.fn_home_obj.is_empty()
+            || nodes.iter().any(|n| matches!(n.kind(), AstKind::Super(_)))
+        {
             self.add_atoms([
                 "Object",
                 "Function",
                 "prototype",
+                "getPrototypeOf",
                 "Reflect",
                 "get",
                 "set",
@@ -521,13 +595,15 @@ impl<'a> Analysis<'a> {
         span: oxc_span::Span,
     ) -> u16 {
         let base_owner = self.owner(scope_id);
-        // Find the innermost PropertyDefinition whose value contains `span` and whose class
-        // is owned by `base_owner`.
+        let base_fn_span = match self.functions.get(base_owner as usize) {
+            Some(Unit::Function(f)) => Some(f.span),
+            Some(Unit::Arrow(f)) => Some(f.span),
+            _ => None,
+        };
+        // Find the innermost PropertyDefinition whose value contains `span` and does not
+        // strictly enclose a deeper user function `base_owner`.
         let mut best: Option<(u32, u16)> = None;
         for info in &self.classes {
-            if info.owner_fn != base_owner {
-                continue;
-            }
             for (elem_idx, element) in info.class.body.body.iter().enumerate() {
                 let ClassElement::PropertyDefinition(p) = element else {
                     continue;
@@ -535,6 +611,12 @@ impl<'a> Analysis<'a> {
                 let Some(init) = &p.value else { continue };
                 let init_span = init.span();
                 if init_span.start <= span.start && span.end <= init_span.end {
+                    if let Some(fs) = base_fn_span
+                        && init_span.start <= fs.start
+                        && fs.end <= init_span.end
+                    {
+                        continue;
+                    }
                     let field_fn = if p.r#static {
                         info.static_field_fns.get(&elem_idx).copied()
                     } else {
@@ -723,19 +805,54 @@ pub(crate) fn inferred_binding_name<'a>(
                     _ => None,
                 };
             }
+            AstKind::FormalParameter(p) => {
+                return match &p.pattern {
+                    BindingPattern::BindingIdentifier(b) => Some(b.name.to_string()),
+                    _ => None,
+                };
+            }
+            AstKind::AssignmentTargetWithDefault(p) => {
+                return match &p.binding {
+                    AssignmentTarget::AssignmentTargetIdentifier(b) => Some(b.name.to_string()),
+                    _ => None,
+                };
+            }
+            AstKind::AssignmentTargetPropertyIdentifier(p) => {
+                return Some(p.binding.name.to_string());
+            }
             AstKind::VariableDeclarator(d) => {
                 return match &d.id {
                     BindingPattern::BindingIdentifier(b) => Some(b.name.to_string()),
                     _ => None,
                 };
             }
-            AstKind::AssignmentExpression(a) if a.operator == AssignmentOperator::Assign => {
+            AstKind::AssignmentExpression(a)
+                if matches!(
+                    a.operator,
+                    AssignmentOperator::Assign
+                        | AssignmentOperator::LogicalAnd
+                        | AssignmentOperator::LogicalOr
+                        | AssignmentOperator::LogicalNullish
+                ) =>
+            {
                 return match &a.left {
                     AssignmentTarget::AssignmentTargetIdentifier(b) => Some(b.name.to_string()),
                     _ => None,
                 };
             }
-            AstKind::ObjectProperty(m) => return crate::aggregate::static_key(&m.key),
+            AstKind::ObjectProperty(m) => {
+                // Only infer property key name when node is the property value (not a computed key),
+                // and skip `__proto__` (ES2024 13.2.5.5).
+                let child_span = nodes.kind(id).span();
+                if m.value.span() == child_span {
+                    let k = crate::aggregate::static_key(&m.key)?;
+                    if !m.computed && k == "__proto__" {
+                        return None;
+                    }
+                    return Some(k);
+                }
+                return None;
+            }
             _ => return None,
         }
     }

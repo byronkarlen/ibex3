@@ -459,6 +459,22 @@ pub enum BuiltinId {
     AsyncIteratorReturnThis = 546,
     GeneratorProtoMethod = 547,
     AsyncGeneratorProtoMethod = 548,
+    ToPropertyKey = 549,
+    BigIntStep = 550,
+    RegExpSymbolReplace = 551,
+    RegExpSymbolSearch = 552,
+    RegExpSymbolMatchAll = 553,
+    RegExpStringIterNext = 554,
+    PromiseCapExecutor = 555,
+    PromiseFinallyHandler = 556,
+    PromiseCombCallback = 557,
+    TypedArrayToLocaleString = 558,
+    ObjectProtoValueOf = 559,
+    TypedArrayValues = 560,
+    TypedArrayKeys = 561,
+    TypedArrayEntries = 562,
+    SetFunctionName = 563,
+    ArrayToString = 564,
 }
 
 impl BuiltinId {
@@ -897,6 +913,22 @@ impl BuiltinId {
             546 => Self::AsyncIteratorReturnThis,
             547 => Self::GeneratorProtoMethod,
             548 => Self::AsyncGeneratorProtoMethod,
+            549 => Self::ToPropertyKey,
+            550 => Self::BigIntStep,
+            551 => Self::RegExpSymbolReplace,
+            552 => Self::RegExpSymbolSearch,
+            553 => Self::RegExpSymbolMatchAll,
+            554 => Self::RegExpStringIterNext,
+            555 => Self::PromiseCapExecutor,
+            556 => Self::PromiseFinallyHandler,
+            557 => Self::PromiseCombCallback,
+            558 => Self::TypedArrayToLocaleString,
+            559 => Self::ObjectProtoValueOf,
+            560 => Self::TypedArrayValues,
+            561 => Self::TypedArrayKeys,
+            562 => Self::TypedArrayEntries,
+            563 => Self::SetFunctionName,
+            564 => Self::ArrayToString,
             _ => Self::Noop,
         }
     }
@@ -1053,6 +1085,10 @@ impl BuiltinId {
             | Self::RegExpExec
             | Self::RegExpTest
             | Self::RegExpSymbolMatch
+            | Self::RegExpSymbolSearch
+            | Self::PromiseFinallyHandler
+            | Self::PromiseCombCallback
+            | Self::RegExpSymbolMatchAll
             | Self::PromiseCtor
             | Self::PromiseResolve
             | Self::PromiseReject
@@ -1101,7 +1137,11 @@ impl BuiltinId {
             | Self::DateToPrimitive
             | Self::FunctionHasInstance
             | Self::GeneratorProtoMethod
-            | Self::AsyncGeneratorProtoMethod => 1,
+            | Self::AsyncGeneratorProtoMethod
+            | Self::DateToJson
+            | Self::NumberToExponential
+            | Self::NumberToFixed
+            | Self::NumberToString => 1,
             Self::ObjectAssign
             | Self::ObjectCreate
             | Self::ObjectDefineProps
@@ -1150,6 +1190,8 @@ impl BuiltinId {
             | Self::ProxyRevocable
             | Self::RegExpCtor
             | Self::RegExpSymbolSplit
+            | Self::PromiseCapExecutor
+            | Self::RegExpSymbolReplace
             | Self::PromiseThen
             | Self::MapSet
             | Self::WeakMapSet
@@ -1238,5 +1280,34 @@ impl BuiltinId {
             Self::IntlNumberFormatCtor | Self::IntlDateTimeFormatCtor => true,
             _ => false,
         }
+    }
+
+    /// Returns `true` iff ES2024 requires this constructor to be called with `new`.
+    #[inline]
+    pub fn requires_new(self) -> bool {
+        matches!(
+            self,
+            Self::ArrayBufferCtor
+                | Self::DataViewCtor
+                | Self::TypedArrayCtor
+                | Self::Uint8ArrayCtor
+                | Self::Int32ArrayCtor
+                | Self::Float64ArrayCtor
+                | Self::Int8ArrayCtor
+                | Self::Uint8ClampedArrayCtor
+                | Self::Int16ArrayCtor
+                | Self::Uint16ArrayCtor
+                | Self::Uint32ArrayCtor
+                | Self::Float32ArrayCtor
+                | Self::BigInt64ArrayCtor
+                | Self::BigUint64ArrayCtor
+                | Self::MapCtor
+                | Self::SetCtor
+                | Self::WeakMapCtor
+                | Self::WeakSetCtor
+                | Self::WeakRefCtor
+                | Self::ProxyCtor
+                | Self::PromiseCtor
+        )
     }
 }

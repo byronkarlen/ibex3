@@ -59,6 +59,59 @@ pub fn json_parse_with_reviver(
     res
 }
 
+fn create_data_prop_best_effort(
+    vm: &mut Vm,
+    target: Value,
+    key_str: &str,
+    val: Value,
+) -> Result<(), Value> {
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(target);
+    let h_v = scope.root(val);
+    let op = scope.vm_ref().roots.intrinsics.object_proto;
+    let desc = alloc_object_with_proto(scope.vm(), op, 4)
+        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+    let h_d = scope.root(Value::from_object(desc));
+    let a_val = scope.vm().roots.atoms.intern("value");
+    let a_w = scope.vm().roots.atoms.intern("writable");
+    let a_e = scope.vm().roots.atoms.intern("enumerable");
+    let a_c = scope.vm().roots.atoms.intern("configurable");
+    let dp = scope.get_ptr(h_d);
+    let vv = scope.get(h_v);
+    let _ = put_own_prop_unchecked(scope.vm(), dp, a_val, vv);
+    let dp = scope.get_ptr(h_d);
+    let _ = put_own_prop_unchecked(scope.vm(), dp, a_w, Value::TRUE);
+    let dp = scope.get_ptr(h_d);
+    let _ = put_own_prop_unchecked(scope.vm(), dp, a_e, Value::TRUE);
+    let dp = scope.get_ptr(h_d);
+    let _ = put_own_prop_unchecked(scope.vm(), dp, a_c, Value::TRUE);
+    let key_s = scope
+        .vm()
+        .alloc_str(key_str)
+        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+    let h_k = scope.root(Value::from_string(key_s));
+    let tv = scope.get(h_t);
+    let kv = scope.get(h_k);
+    let dv = scope.get(h_d);
+    if crate::proxy::is_proxy(scope.vm_ref(), tv) {
+        let _ = crate::proxy::proxy_define_property(scope.vm(), tv.as_ptr().unwrap(), kv, dv)?;
+        return Ok(());
+    }
+    let _ = crate::descriptor::builtin_define_property(scope.vm(), tv, kv, dv);
+    scope.vm().state.exception = Value::UNDEFINED;
+    scope.vm().roots.pending_exception = Value::UNDEFINED;
+    Ok(())
+}
+
+fn delete_prop_best_effort(vm: &mut Vm, target: Value, atom: u32) -> Result<(), Value> {
+    if crate::proxy::is_proxy(vm, target) {
+        let _ = crate::proxy::proxy_delete(vm, target.as_ptr().unwrap(), atom)?;
+        return Ok(());
+    }
+    crate::object::delete_prop_by_atom(vm, target, atom);
+    Ok(())
+}
+
 fn internalize_json_property(
     vm: &mut Vm,
     r_rev: usize,
@@ -71,70 +124,84 @@ fn internalize_json_property(
         return Err(vm.make_range_error("JSON.parse: maximum reviver depth exceeded"));
     }
     let holder = vm.root_at(r_holder);
-    let val = if let Some(hp) = holder.as_ptr().filter(|_| holder.is_object())
-        && unsafe { *(vm.heap.ptr_to_raw(hp) as *const CellHeader) }.kind() == Some(CellKind::Array)
-        && let Ok(idx) = name.parse::<usize>()
-    {
-        crate::array::array_get(vm, hp, idx)
-    } else {
-        crate::object::get_prop_result(vm, holder, name_atom, None)?
-    };
+    let val = crate::object::get_prop_result(vm, holder, name_atom, None)?;
     let r_val = vm.push_root(val);
     if val.is_object() {
-        let ptr = val.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        match hdr.kind() {
-            Some(CellKind::Array) => {
-                let len = crate::array::array_len(vm, ptr);
-                for i in 0..len {
-                    let key_s = i.to_string();
-                    let k_atom = vm.roots.atoms.intern(&key_s);
-                    let new_el =
-                        internalize_json_property(vm, r_rev, r_val, &key_s, k_atom, depth + 1)
-                            .inspect_err(|_| vm.pop_roots(r_val))?;
-                    let arr_ptr = vm.root_at(r_val).as_ptr().unwrap();
-                    if new_el.is_undefined() {
-                        crate::array::array_delete(vm, arr_ptr, i).map_err(|_| {
-                            vm.pop_roots(r_val);
-                            vm.make_range_error("out of memory")
-                        })?;
-                    } else {
-                        crate::array::array_set(vm, arr_ptr, i, new_el).map_err(|_| {
-                            vm.pop_roots(r_val);
-                            vm.make_range_error("out of memory")
-                        })?;
-                    }
+        let is_arr = crate::es2024_wave2::is_array_es2024(vm, val)
+            .inspect_err(|_| vm.pop_roots(r_val))?;
+        if is_arr {
+            let v_live = vm.root_at(r_val);
+            let len = crate::array_generic::to_length(vm, v_live)
+                .inspect_err(|_| vm.pop_roots(r_val))?;
+            for i in 0..len {
+                let key_s = i.to_string();
+                let k_atom = vm.roots.atoms.intern(&key_s);
+                let new_el =
+                    internalize_json_property(vm, r_rev, r_val, &key_s, k_atom, depth + 1)
+                        .inspect_err(|_| vm.pop_roots(r_val))?;
+                let v_live = vm.root_at(r_val);
+                if new_el.is_undefined() {
+                    delete_prop_best_effort(vm, v_live, k_atom)
+                        .inspect_err(|_| vm.pop_roots(r_val))?;
+                } else {
+                    create_data_prop_best_effort(vm, v_live, &key_s, new_el)
+                        .inspect_err(|_| vm.pop_roots(r_val))?;
                 }
             }
-            Some(CellKind::Object) => {
-                let keys: Vec<(u32, String)> = crate::descriptor::order_own_prop_keys(
-                    &vm.roots.atoms,
-                    vm.shapes.own_keys_in_order(hdr.extra),
-                )
-                .into_iter()
-                .filter(|&(a, d)| {
-                    (d.attrs & PROP_ENUMERABLE) != 0
-                        && !crate::collections::is_hidden_prop_key(vm.roots.atoms.get_str(a))
-                })
-                .map(|(a, _)| (a, vm.roots.atoms.get_str(a).to_owned()))
-                .collect();
-                for (k_atom, k_str) in keys {
-                    let new_el =
-                        internalize_json_property(vm, r_rev, r_val, &k_str, k_atom, depth + 1)
-                            .inspect_err(|_| vm.pop_roots(r_val))?;
-                    let obj_live = vm.root_at(r_val);
-                    if new_el.is_undefined() {
-                        crate::object::delete_prop_by_atom(vm, obj_live, k_atom);
-                    } else {
-                        put_own_prop_unchecked(vm, obj_live.as_ptr().unwrap(), k_atom, new_el)
-                            .map_err(|_| {
-                                vm.pop_roots(r_val);
-                                vm.make_range_error("out of memory")
-                            })?;
+        } else {
+            let v_live = vm.root_at(r_val);
+            let keys: Vec<(u32, String)> = if crate::proxy::is_proxy(vm, v_live) {
+                let ka = crate::es2024_ops::builtin_object_keys_proxy(vm, v_live, 0)
+                    .inspect_err(|_| vm.pop_roots(r_val))?;
+                let kp = ka.as_ptr().unwrap();
+                let klen = crate::array::array_len(vm, kp);
+                let mut out = Vec::with_capacity(klen);
+                for i in 0..klen {
+                    let kv = crate::array::array_get(vm, kp, i);
+                    if kv.is_string() {
+                        let s = unsafe {
+                            crate::string::heap_string_to_rust(
+                                vm.heap.cage_base(),
+                                kv.as_ptr().unwrap(),
+                            )
+                        };
+                        let a = vm.roots.atoms.intern(&s);
+                        out.push((a, s));
                     }
                 }
+                out
+            } else {
+                let ptr = v_live.as_ptr().unwrap();
+                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+                if hdr.kind() == Some(CellKind::Object) {
+                    crate::descriptor::order_own_prop_keys(
+                        &vm.roots.atoms,
+                        vm.shapes.own_keys_in_order(hdr.extra),
+                    )
+                    .into_iter()
+                    .filter(|&(a, d)| {
+                        (d.attrs & PROP_ENUMERABLE) != 0
+                            && !crate::collections::is_hidden_prop_key(vm.roots.atoms.get_str(a))
+                    })
+                    .map(|(a, _)| (a, vm.roots.atoms.get_str(a).to_owned()))
+                    .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            for (k_atom, k_str) in keys {
+                let new_el =
+                    internalize_json_property(vm, r_rev, r_val, &k_str, k_atom, depth + 1)
+                        .inspect_err(|_| vm.pop_roots(r_val))?;
+                let obj_live = vm.root_at(r_val);
+                if new_el.is_undefined() {
+                    delete_prop_best_effort(vm, obj_live, k_atom)
+                        .inspect_err(|_| vm.pop_roots(r_val))?;
+                } else {
+                    create_data_prop_best_effort(vm, obj_live, &k_str, new_el)
+                        .inspect_err(|_| vm.pop_roots(r_val))?;
+                }
             }
-            _ => {}
         }
     }
     let key_ptr = vm.alloc_str(name).map_err(|_| {

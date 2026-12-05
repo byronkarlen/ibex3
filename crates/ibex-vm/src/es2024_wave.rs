@@ -8,7 +8,7 @@ use crate::array::{alloc_array, array_push};
 use crate::bigint::{BigIntVal, alloc_bigint, read_bigint};
 use crate::builtins::BuiltinId;
 use crate::coerce::{PrimHint, to_number, to_primitive, to_string_val};
-use crate::collections::{collect_iterable, map_get, map_set, prop_key_to_atom};
+use crate::collections::{collect_iterable, map_get, map_set};
 use crate::descriptor::{is_object_extensible, prevent_extensions};
 use crate::es2024_ops::{to_object, unbox_primitive};
 use crate::object::{
@@ -32,7 +32,9 @@ pub(crate) fn dispatch_wave(
     let arg2 = args.get(2).copied().unwrap_or(Value::UNDEFINED);
     match id {
         BuiltinId::ObjectProtoIsPrototypeOf => builtin_is_prototype_of(vm, this, arg0),
-        BuiltinId::ObjectProtoToLocaleString => builtin_object_to_locale_string(vm, this),
+        BuiltinId::ObjectProtoToLocaleString => {
+            crate::object_es2024::builtin_object_proto_to_locale_string(vm, this)
+        }
         BuiltinId::MathAcosh => Ok(Value::from_f64(to_number(vm, arg0)?.acosh())),
         BuiltinId::MathAsinh => Ok(Value::from_f64(to_number(vm, arg0)?.asinh())),
         BuiltinId::MathAtanh => Ok(Value::from_f64(to_number(vm, arg0)?.atanh())),
@@ -83,6 +85,35 @@ pub(crate) fn dispatch_wave(
             let err = vm.make_type_error("Method called on incompatible receiver");
             crate::promise::builtin_promise_reject(vm, &[err])
         }
+        BuiltinId::ToPropertyKey => {
+            if !arg0.is_object() {
+                return Ok(arg0);
+            }
+            let prim = to_primitive(vm, arg0, PrimHint::String)?;
+            if prim.is_symbol() {
+                return Ok(prim);
+            }
+            let s = to_string_val(vm, prim)?;
+            let ptr = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
+            Ok(Value::from_string(ptr))
+        }
+        BuiltinId::BigIntStep => {
+            let delta = arg1.as_f64().unwrap_or(1.0) as i64;
+            let prim = if arg0.is_object() {
+                to_primitive(vm, arg0, PrimHint::Number)?
+            } else {
+                arg0
+            };
+            if let Some(p) = prim.as_ptr().filter(|_| prim.is_bigint()) {
+                let mut v = read_bigint(vm, p);
+                v = v.add(&BigIntVal::from_i64(delta));
+                let out = alloc_bigint(vm, &v).map_err(|_| vm.make_range_error("oom"))?;
+                Ok(out)
+            } else {
+                let n = to_number(vm, prim)?;
+                Ok(Value::from_f64(n + delta as f64))
+            }
+        }
         _ => Ok(Value::UNDEFINED),
     }
 }
@@ -103,12 +134,17 @@ fn builtin_is_prototype_of(vm: &mut Vm, this: Value, v: Value) -> Result<Value, 
     let r_o = vm.push_root(o);
     let mut cur = vm.root_at(r_v);
     for _ in 0..1024 {
-        let p = prototype_of(vm, cur);
-        if p.is_null() {
+        let next = if crate::proxy::is_proxy(vm, cur) {
+            let p = cur.as_ptr().unwrap();
+            crate::proxy::proxy_get_proto(vm, p).inspect_err(|_| vm.pop_roots(r_v))?
+        } else {
+            let p = prototype_of(vm, cur);
+            if p.is_null() { Value::NULL } else { Value::from_object(p) }
+        };
+        if next.is_null() || !next.is_object() {
             vm.pop_roots(r_v);
             return Ok(Value::FALSE);
         }
-        let next = Value::from_object(p);
         if next.as_ptr() == vm.root_at(r_o).as_ptr() {
             vm.pop_roots(r_v);
             return Ok(Value::TRUE);
@@ -117,23 +153,6 @@ fn builtin_is_prototype_of(vm: &mut Vm, this: Value, v: Value) -> Result<Value, 
     }
     vm.pop_roots(r_v);
     Ok(Value::FALSE)
-}
-
-/// ES2024 §20.1.3.5 `Object.prototype.toLocaleString()`
-fn builtin_object_to_locale_string(vm: &mut Vm, this: Value) -> Result<Value, Value> {
-    let o = to_object(vm, this)?;
-    let r_o = vm.push_root(o);
-    let a_ts = vm.roots.atoms.intern("toString");
-    let fn_val = match get_prop_result(vm, vm.root_at(r_o), a_ts, None) {
-        Ok(v) => v,
-        Err(e) => {
-            vm.pop_roots(r_o);
-            return Err(e);
-        }
-    };
-    let o_live = vm.root_at(r_o);
-    vm.pop_roots(r_o);
-    vm.call_value(fn_val, o_live, &[])
 }
 
 /// ES2024 §19.2.4 `parseFloat(string)`
@@ -265,14 +284,58 @@ fn builtin_number_to_exponential(vm: &mut Vm, this: Value, arg0: Value) -> Resul
 fn format_exponential_fixed(x: f64, digits: usize) -> String {
     let sign = if x < 0.0 { "-" } else { "" };
     let ax = x.abs();
-    let raw = format!("{ax:.digits$e}");
-    let (mant, exp_str) = raw.split_once('e').unwrap_or((&raw, "0"));
-    let exp: i32 = exp_str.parse().unwrap_or(0);
-    if exp >= 0 {
-        format!("{sign}{mant}e+{exp}")
-    } else {
-        format!("{sign}{mant}e{exp}")
+    if ax == 0.0 {
+        return if digits == 0 {
+            "0e+0".to_string()
+        } else {
+            format!("0.{}e+0", "0".repeat(digits))
+        };
     }
+    let raw = format!("{ax:.105e}");
+    let (mant, exp_str) = raw.split_once('e').unwrap_or((&raw, "0"));
+    let mut exp: i32 = exp_str.parse().unwrap_or(0);
+    let mut digs: Vec<u8> = mant.bytes().filter(|&b| b != b'.').collect();
+    let keep = digits + 1;
+    if digs.len() > keep {
+        // ES2024 round-half-away-from-zero (ties go up).
+        let round_up = digs[keep] >= b'5';
+        digs.truncate(keep);
+        if round_up {
+            let mut carry = true;
+            for d in digs.iter_mut().rev() {
+                if *d < b'9' {
+                    *d += 1;
+                    carry = false;
+                    break;
+                }
+                *d = b'0';
+            }
+            if carry {
+                digs.insert(0, b'1');
+                digs.pop();
+                exp += 1;
+            }
+        }
+    } else {
+        while digs.len() < keep {
+            digs.push(b'0');
+        }
+    }
+    let mut out = String::with_capacity(keep + 10);
+    out.push_str(sign);
+    out.push(digs[0] as char);
+    if digits > 0 {
+        out.push('.');
+        for &d in &digs[1..] {
+            out.push(d as char);
+        }
+    }
+    if exp >= 0 {
+        out.push_str(&format!("e+{exp}"));
+    } else {
+        out.push_str(&format!("e{exp}"));
+    }
+    out
 }
 
 fn format_exponential_auto(x: f64) -> String {
@@ -508,15 +571,18 @@ fn builtin_reflect_define_property(
     if !target.is_object() {
         return Err(vm.make_type_error("Reflect.defineProperty called on non-object"));
     }
-    if !desc.is_object() {
-        return Err(vm.make_type_error("Property description must be an object"));
-    }
     let r_t = vm.push_root(target);
     let r_d = vm.push_root(desc);
-    let key_atom = prop_key_to_atom(vm, key);
+    let key_atom = crate::es2024_wave2::to_property_key_atom(vm, key).inspect_err(|_| vm.pop_roots(r_t))?;
+    if !vm.root_at(r_d).is_object() {
+        vm.pop_roots(r_t);
+        return Err(vm.make_type_error("Property description must be an object"));
+    }
+    // Validate descriptor BEFORE catching target-rejection errors (abrupt desc errors MUST throw!).
+    let _ = crate::descriptor::parse_descriptor(vm, r_d).inspect_err(|_| vm.pop_roots(r_t))?;
     let key_s = vm.roots.atoms.get_str(key_atom).to_string();
-    let k_val = if key.as_symbol().is_some() {
-        key
+    let k_val = if let Some(sid) = crate::collections::parse_symbol_prop_key(&key_s) {
+        Value::from_symbol(sid)
     } else {
         let p = vm.alloc_str(&key_s).map_err(|_| {
             vm.pop_roots(r_t);
@@ -527,9 +593,21 @@ fn builtin_reflect_define_property(
     let t_live = vm.root_at(r_t);
     let d_live = vm.root_at(r_d);
     vm.pop_roots(r_t);
+    if crate::proxy::is_proxy(vm, t_live) {
+        return Ok(Value::from_bool(crate::proxy::proxy_define_property(
+            vm,
+            t_live.as_ptr().unwrap(),
+            k_val,
+            d_live,
+        )?));
+    }
     match crate::descriptor::builtin_define_property(vm, t_live, k_val, d_live) {
         Ok(_) => Ok(Value::TRUE),
-        Err(_) => Ok(Value::FALSE),
+        Err(_) => {
+            vm.state.exception = Value::UNDEFINED;
+            vm.roots.pending_exception = Value::UNDEFINED;
+            Ok(Value::FALSE)
+        }
     }
 }
 
@@ -548,12 +626,24 @@ fn builtin_reflect_is_extensible(vm: &mut Vm, target: Value) -> Result<Value, Va
     if !target.is_object() {
         return Err(vm.make_type_error("Reflect.isExtensible called on non-object"));
     }
+    if crate::proxy::is_proxy(vm, target) {
+        return Ok(Value::from_bool(crate::proxy::proxy_is_extensible(
+            vm,
+            target.as_ptr().unwrap(),
+        )?));
+    }
     Ok(Value::from_bool(is_object_extensible(vm, target.as_ptr().unwrap())))
 }
 
 fn builtin_reflect_prevent_extensions(vm: &mut Vm, target: Value) -> Result<Value, Value> {
     if !target.is_object() {
         return Err(vm.make_type_error("Reflect.preventExtensions called on non-object"));
+    }
+    if crate::proxy::is_proxy(vm, target) {
+        return Ok(Value::from_bool(crate::proxy::proxy_prevent_extensions(
+            vm,
+            target.as_ptr().unwrap(),
+        )?));
     }
     prevent_extensions(vm, target.as_ptr().unwrap());
     Ok(Value::TRUE)
@@ -565,6 +655,13 @@ fn builtin_reflect_set_proto(vm: &mut Vm, target: Value, proto: Value) -> Result
     }
     if !proto.is_null() && !proto.is_object() {
         return Err(vm.make_type_error("Object prototype may only be an Object or null"));
+    }
+    if crate::proxy::is_proxy(vm, target) {
+        return Ok(Value::from_bool(crate::proxy::proxy_set_proto(
+            vm,
+            target.as_ptr().unwrap(),
+            proto,
+        )?));
     }
     let target_ptr = target.as_ptr().unwrap();
     let proto_ptr = if proto.is_null() {
@@ -815,6 +912,8 @@ fn builtin_aggregate_error(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
         vm.make_range_error("oom")
     })?;
     let r_obj = vm.push_root(Value::from_object(obj));
+    let a_err = vm.roots.atoms.intern("\0@error");
+    let _ = put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_err, Value::TRUE);
 
     let mv = vm.root_at(r_msg);
     if !mv.is_undefined() {
@@ -835,7 +934,9 @@ fn builtin_aggregate_error(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
     let ov = vm.root_at(r_opts);
     if ov.is_object() {
         let a_cause = vm.roots.atoms.intern("cause");
-        if crate::object::has_prop_by_atom(vm, ov, a_cause) {
+        if crate::object_es2024::has_prop_result(vm, ov, a_cause)
+            .inspect_err(|_| vm.pop_roots(r_errs))?
+        {
             let cv = get_prop_result(vm, ov, a_cause, None).inspect_err(|_| {
                 vm.pop_roots(r_errs);
             })?;
@@ -1006,6 +1107,8 @@ pub(crate) fn builtin_error_ctor(
         vm.make_range_error("oom")
     })?;
     let r_obj = vm.push_root(Value::from_object(obj));
+    let a_err = vm.roots.atoms.intern("\0@error");
+    let _ = put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_err, Value::TRUE);
     if let Some(ref m) = msg_opt {
         let ms = vm.alloc_str(m).map_err(|_| {
             vm.pop_roots(r_proto);
@@ -1026,7 +1129,10 @@ pub(crate) fn builtin_error_ctor(
     let opts_v = vm.root_at(r_opts);
     if opts_v.is_object() {
         let a_cause = vm.roots.atoms.intern("cause");
-        if crate::object::has_prop_by_atom(vm, opts_v, a_cause) {
+        if crate::object_es2024::has_prop_result(vm, opts_v, a_cause)
+            .inspect_err(|_| vm.pop_roots(r_proto))?
+        {
+            let opts_v = vm.root_at(r_opts);
             let cv = get_prop_result(vm, opts_v, a_cause, None)
                 .inspect_err(|_| vm.pop_roots(r_proto))?;
             def_non_enum_data(vm, vm.root_at(r_obj), "cause", cv)
@@ -1100,26 +1206,35 @@ fn builtin_function_has_instance(vm: &mut Vm, this: Value, v: Value) -> Result<V
     }
     let r_v = vm.push_root(v);
     let p_val = get_prop_result(vm, ctor, vm.wk.prototype, None).inspect_err(|_| vm.pop_roots(r_v))?;
-    let v_live = vm.root_at(r_v);
-    vm.pop_roots(r_v);
     if !p_val.is_object() {
+        vm.pop_roots(r_v);
         return Err(vm.make_type_error("Function has non-object prototype in instanceof check"));
     }
-    let target_proto = p_val.as_ptr().unwrap();
-    let mut cur = prototype_of(vm, v_live);
-    for _ in 0..1024 {
-        if cur.is_null() {
+    let r_target = vm.push_root(p_val);
+    let mut cur = vm.root_at(r_v);
+    for _ in 0..4096 {
+        let next = if crate::proxy::is_proxy(vm, cur) {
+            let p = cur.as_ptr().unwrap();
+            crate::proxy::proxy_get_proto(vm, p).inspect_err(|_| vm.pop_roots(r_v))?
+        } else {
+            let p = prototype_of(vm, cur);
+            if p.is_null() { Value::NULL } else { Value::from_object(p) }
+        };
+        if next.is_null() || !next.is_object() {
+            vm.pop_roots(r_v);
             return Ok(Value::FALSE);
         }
-        if cur == target_proto {
+        if next == vm.root_at(r_target) {
+            vm.pop_roots(r_v);
             return Ok(Value::TRUE);
         }
-        cur = prototype_of(vm, Value::from_object(cur));
+        cur = next;
     }
+    vm.pop_roots(r_v);
     Ok(Value::FALSE)
 }
 
-fn def_attrs_oom(
+pub(crate) fn def_attrs_oom(
     vm: &mut Vm,
     target: HeapPtr32,
     name: &str,
@@ -1323,6 +1438,15 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
             vm.pop_roots(r_t);
         }
     }
+    // ES2024 primitive wrapper prototypes carry default [[NumberData]]/[[BooleanData]]/[[StringData]]
+    let a_pv = vm.roots.atoms.intern(crate::es2024_ops::PRIM_VALUE_KEY);
+    let np = vm.roots.intrinsics.number_proto;
+    put_own_prop_unchecked(vm, np, a_pv, Value::from_f64(0.0))?;
+    let bp = vm.roots.intrinsics.boolean_proto;
+    put_own_prop_unchecked(vm, bp, a_pv, Value::FALSE)?;
+    let empty_s = vm.get_empty_str()?;
+    let sp = vm.roots.intrinsics.string_proto;
+    put_own_prop_unchecked(vm, sp, a_pv, Value::from_string(empty_s))?;
     Ok(())
 }
 

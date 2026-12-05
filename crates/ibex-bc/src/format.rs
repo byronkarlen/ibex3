@@ -151,11 +151,53 @@ impl LiteralConst {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum PoolString {
+    Ascii(String),
+    Utf16(Vec<u16>),
+}
+
+/// Decode WTF-8 bytes (UTF-8 possibly containing lone surrogates `U+D800..=U+DFFF`) into UTF-16 code units.
+fn decode_wtf8_to_utf16(bytes: &[u8]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            out.push(b0 as u16);
+            i += 1;
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < bytes.len() {
+            let cp = (((b0 & 0x1F) as u32) << 6) | ((bytes[i + 1] & 0x3F) as u32);
+            out.push(cp as u16);
+            i += 2;
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < bytes.len() {
+            let cp = (((b0 & 0x0F) as u32) << 12)
+                | (((bytes[i + 1] & 0x3F) as u32) << 6)
+                | ((bytes[i + 2] & 0x3F) as u32);
+            out.push(cp as u16);
+            i += 3;
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < bytes.len() {
+            let cp = (((b0 & 0x07) as u32) << 18)
+                | (((bytes[i + 1] & 0x3F) as u32) << 12)
+                | (((bytes[i + 2] & 0x3F) as u32) << 6)
+                | ((bytes[i + 3] & 0x3F) as u32);
+            let u = cp.saturating_sub(0x1_0000);
+            out.push((0xD800 + (u >> 10)) as u16);
+            out.push((0xDC00 + (u & 0x3FF)) as u16);
+            i += 4;
+        } else {
+            out.push(0xFFFD);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Fluent builder for constructing a valid `.ibc` module artifact.
 #[derive(Default)]
 pub struct ModuleBuilder {
-    strings: Vec<(String, bool)>,
-    string_map: std::collections::HashMap<String, u32>,
+    strings: Vec<PoolString>,
+    string_map: std::collections::HashMap<PoolString, u32>,
     consts: Vec<f64>,
     obj_tmpls: Vec<Vec<(u32, LiteralConst)>>,
     arr_tmpls: Vec<Vec<LiteralConst>>,
@@ -184,13 +226,32 @@ impl ModuleBuilder {
     }
 
     pub fn intern_string(&mut self, s: &str) -> u32 {
-        if let Some(&id) = self.string_map.get(s) {
+        let key = if s.is_ascii() {
+            PoolString::Ascii(s.to_owned())
+        } else {
+            PoolString::Utf16(s.encode_utf16().collect())
+        };
+        if let Some(&id) = self.string_map.get(&key) {
             return id;
         }
         let id = self.strings.len() as u32;
-        let is_two_byte = !s.is_ascii();
-        self.strings.push((s.to_owned(), is_two_byte));
-        self.string_map.insert(s.to_owned(), id);
+        self.strings.push(key.clone());
+        self.string_map.insert(key, id);
+        id
+    }
+
+    /// Intern a WTF-8 byte slice (such as an Oxc `Wtf8Atom`), preserving lone UTF-16 surrogates.
+    pub fn intern_wtf8_bytes(&mut self, wtf8: &[u8]) -> u32 {
+        if let Ok(s) = core::str::from_utf8(wtf8) {
+            return self.intern_string(s);
+        }
+        let key = PoolString::Utf16(decode_wtf8_to_utf16(wtf8));
+        if let Some(&id) = self.string_map.get(&key) {
+            return id;
+        }
+        let id = self.strings.len() as u32;
+        self.strings.push(key.clone());
+        self.string_map.insert(key, id);
         id
     }
 
@@ -291,24 +352,39 @@ impl ModuleBuilder {
         let strings_off = out.len() as u32;
         let dir_start = out.len();
         out.resize(dir_start + self.strings.len() * 16, 0);
-        for (i, (s, is_two_byte)) in self.strings.iter().enumerate() {
+        for (i, ps) in self.strings.iter().enumerate() {
             let data_off = out.len() as u32;
             let byte_len: u32;
-            let hash = fnv1a_str(s);
-            if *is_two_byte {
-                let units: Vec<u16> = s.encode_utf16().collect();
-                byte_len = (units.len() * 2) as u32;
-                for u in units {
-                    out.extend_from_slice(&u.to_le_bytes());
+            let is_two_byte: bool;
+            let hash: u32;
+            match ps {
+                PoolString::Ascii(s) => {
+                    is_two_byte = false;
+                    hash = fnv1a_str(s);
+                    byte_len = s.len() as u32;
+                    out.extend_from_slice(s.as_bytes());
                 }
-            } else {
-                byte_len = s.len() as u32;
-                out.extend_from_slice(s.as_bytes());
+                PoolString::Utf16(units) => {
+                    is_two_byte = true;
+                    // Match `fnv1a_str` for valid UTF-16 strings; hash raw bytes for lone surrogates.
+                    let mut h: u32 = 0x811c_9dc5;
+                    for &u in units {
+                        for b in u.to_le_bytes() {
+                            h ^= b as u32;
+                            h = h.wrapping_mul(0x0100_0193);
+                        }
+                    }
+                    hash = h;
+                    byte_len = (units.len() * 2) as u32;
+                    for &u in units {
+                        out.extend_from_slice(&u.to_le_bytes());
+                    }
+                }
             }
             let entry = dir_start + i * 16;
             out[entry..entry + 4].copy_from_slice(&data_off.to_le_bytes());
             out[entry + 4..entry + 8].copy_from_slice(&byte_len.to_le_bytes());
-            out[entry + 8] = *is_two_byte as u8;
+            out[entry + 8] = is_two_byte as u8;
             out[entry + 12..entry + 16].copy_from_slice(&hash.to_le_bytes());
         }
         pad4(&mut out);

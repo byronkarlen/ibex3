@@ -11,7 +11,6 @@ use crate::array::{
 };
 use crate::object::{
     delete_prop_by_atom, get_prop_result, has_prop_by_atom, js_strict_eq, put_prop_with_ic,
-    typed_array_get, typed_array_set,
 };
 use crate::string::value_to_bool;
 use crate::vm::Vm;
@@ -93,7 +92,39 @@ pub fn elem_has(vm: &mut Vm, obj: Value, idx: u64) -> Result<bool, Value> {
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         return Ok(idx < hdr.extra as u64);
     }
-    let atom = vm.roots.atoms.intern(&idx.to_string());
+    if crate::proxy::is_proxy(vm, obj) {
+        let atom = vm.roots.atoms.intern(&idx.to_string());
+        return crate::proxy::proxy_has(vm, obj.as_ptr().unwrap(), atom);
+    }
+    // Check prototype chain for Array/TypedArray/Proxy before bailing on un-interned atom.
+    if obj.is_object() {
+        let mut cur = obj.as_ptr().unwrap();
+        while !cur.is_null() {
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(cur) as *const CellHeader) };
+            match hdr.kind() {
+                Some(CellKind::Array) => {
+                    if idx <= u32::MAX as u64 && array_has(vm, cur, idx as usize) {
+                        return Ok(true);
+                    }
+                }
+                Some(CellKind::TypedArray) => {
+                    if idx < hdr.extra as u64 {
+                        return Ok(true);
+                    }
+                }
+                Some(CellKind::Proxy) => {
+                    let atom = vm.roots.atoms.intern(&idx.to_string());
+                    return crate::proxy::proxy_has(vm, cur, atom);
+                }
+                _ => {}
+            }
+            cur = crate::object::prototype_of(vm, Value::from_object(cur));
+        }
+    }
+    let s = idx.to_string();
+    let Some(atom) = vm.roots.atoms.lookup(&s) else {
+        return Ok(false);
+    };
     Ok(has_prop_by_atom(vm, obj, atom))
 }
 
@@ -128,7 +159,7 @@ pub fn elem_get(vm: &mut Vm, obj: Value, idx: u64) -> Result<Value, Value> {
     }
     if cell_kind(vm, obj) == Some(CellKind::TypedArray) {
         let ptr = obj.as_ptr().unwrap();
-        return Ok(typed_array_get(vm, ptr, idx as usize));
+        return crate::typed_array::typed_array_get_val(vm, ptr, idx as usize);
     }
     let atom = vm.roots.atoms.intern(&idx.to_string());
     get_prop_result(vm, obj, atom, None)
@@ -146,7 +177,7 @@ pub fn elem_set(vm: &mut Vm, obj: Value, idx: u64, val: Value) -> Result<(), Val
     }
     if cell_kind(vm, obj) == Some(CellKind::TypedArray) {
         let ptr = obj.as_ptr().unwrap();
-        typed_array_set(vm, ptr, idx as usize, val);
+        crate::typed_array::typed_array_set_val(vm, ptr, idx as usize, val)?;
         return Ok(());
     }
     let atom = vm.roots.atoms.intern(&idx.to_string());
@@ -164,12 +195,23 @@ pub fn elem_delete(vm: &mut Vm, obj: Value, idx: u64) -> Result<(), Value> {
         return Err(vm.make_type_error("Cannot delete property on non-object"));
     }
     let atom = vm.roots.atoms.intern(&idx.to_string());
-    let _ = delete_prop_by_atom(vm, obj, atom);
+    if crate::proxy::is_proxy(vm, obj) {
+        if !crate::proxy::proxy_delete(vm, obj.as_ptr().unwrap(), atom)? {
+            return Err(vm.make_type_error("Proxy 'deleteProperty' trap returned falsish"));
+        }
+        return Ok(());
+    }
+    if !delete_prop_by_atom(vm, obj, atom) {
+        return Err(vm.make_type_error("Cannot delete property"));
+    }
     Ok(())
 }
 
 pub fn set_length_prop(vm: &mut Vm, obj: Value, new_len: u64) -> Result<(), Value> {
     if let Some(ptr) = is_array_cell(vm, obj) {
+        if !crate::object_es2024::is_array_length_writable(vm, ptr) {
+            return Err(vm.make_type_error("Cannot assign to read only property 'length'"));
+        }
         if new_len > u32::MAX as u64 {
             return Err(vm.make_range_error("Invalid array length"));
         }
@@ -199,7 +241,7 @@ fn clamp_rel_u64(n: f64, len: u64) -> u64 {
 }
 
 pub fn builtin_array_push(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "push")?;
+    let this_val = require_coercible(vm, this_val, "push")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_args = scope.root_slice(args);
@@ -211,6 +253,9 @@ pub fn builtin_array_push(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     }
     if let Some(ptr) = is_array_cell(scope.vm_ref(), scope.get(h_this))
         && len + (args.len() as u64) <= u32::MAX as u64
+        && crate::object_es2024::is_array_length_writable(scope.vm_ref(), ptr)
+        && unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props }.is_null()
+        && crate::descriptor::is_object_extensible(scope.vm_ref(), ptr)
     {
         let mut new_len = array_len(scope.vm_ref(), ptr);
         for i in 0..args.len() {
@@ -233,9 +278,18 @@ pub fn builtin_array_push(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
 }
 
 pub fn builtin_array_pop(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "pop")?;
-    if let Some(ptr) = is_array_cell(vm, this_val) {
-        return Ok(array_pop(vm, ptr));
+    let this_val = require_coercible(vm, this_val, "pop")?;
+    if let Some(ptr) = is_array_cell(vm, this_val)
+        && crate::object_es2024::is_array_length_writable(vm, ptr)
+        && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props }.is_null()
+    {
+        let len = array_len(vm, ptr);
+        if len == 0 {
+            return Ok(Value::UNDEFINED);
+        }
+        if array_has(vm, ptr, len - 1) {
+            return Ok(array_pop(vm, ptr));
+        }
     }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
@@ -257,7 +311,7 @@ pub fn builtin_array_pop(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
 }
 
 pub fn builtin_array_shift(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "shift")?;
+    let this_val = require_coercible(vm, this_val, "shift")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let len = to_length(scope.vm(), this_val)?;
@@ -294,7 +348,7 @@ pub fn builtin_array_unshift(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "unshift")?;
+    let this_val = require_coercible(vm, this_val, "unshift")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_args = scope.root_slice(args);
@@ -338,7 +392,7 @@ pub fn builtin_array_unshift(
 }
 
 pub fn builtin_array_slice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "slice")?;
+    let this_val = require_coercible(vm, this_val, "slice")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_arg0 = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
@@ -357,17 +411,9 @@ pub fn builtin_array_slice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resu
         clamp_rel_u64(crate::coerce::to_number(scope.vm(), a1)?, len)
     };
     let count = end.saturating_sub(start);
-    if count > u32::MAX as u64 {
-        return Err(scope.vm().make_range_error("Invalid array length"));
-    }
-    let out = alloc_array(
-        scope.vm(),
-        (count as usize).min(1024),
-        ElementsKind::HoleyValues,
-    )
-    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    array_set_length(scope.vm(), out, count as u32);
-    let h_out = scope.root(Value::from_object(out));
+    let tv = scope.get(h_this);
+    let out = crate::es2024_wave2::array_species_create(scope.vm(), tv, count)?;
+    let h_out = scope.root(out);
     for i in 0..count {
         charge_loop_fuel(scope.vm(), i)?;
         let tv = scope.get(h_this);
@@ -375,11 +421,12 @@ pub fn builtin_array_slice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resu
         if elem_has(scope.vm(), tv, src_i)? {
             let tv = scope.get(h_this);
             let v = elem_get(scope.vm(), tv, src_i)?;
-            let o = scope.get_ptr(h_out);
-            array_set(scope.vm(), o, i as usize, v)
-                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let o = scope.get(h_out);
+            crate::es2024_wave2::create_data_property_idx(scope.vm(), o, i, v)?;
         }
     }
+    let o = scope.get(h_out);
+    set_length_prop(scope.vm(), o, count)?;
     Ok(scope.get(h_out))
 }
 
@@ -388,7 +435,7 @@ pub fn builtin_array_splice(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "splice")?;
+    let this_val = require_coercible(vm, this_val, "splice")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_args = scope.root_slice(args);
@@ -420,25 +467,21 @@ pub fn builtin_array_splice(
             .vm()
             .make_type_error("Array length exceeds 2^53 - 1"));
     }
-    let removed = alloc_array(
-        scope.vm(),
-        (del_count as usize).min(1024),
-        ElementsKind::HoleyValues,
-    )
-    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    array_set_length(scope.vm(), removed, del_count as u32);
-    let h_rem = scope.root(Value::from_object(removed));
+    let tv = scope.get(h_this);
+    let removed = crate::es2024_wave2::array_species_create(scope.vm(), tv, del_count)?;
+    let h_rem = scope.root(removed);
     for i in 0..del_count {
         charge_loop_fuel(scope.vm(), i)?;
         let tv = scope.get(h_this);
         if elem_has(scope.vm(), tv, start + i)? {
             let tv = scope.get(h_this);
             let v = elem_get(scope.vm(), tv, start + i)?;
-            let r = scope.get_ptr(h_rem);
-            array_set(scope.vm(), r, i as usize, v)
-                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let r = scope.get(h_rem);
+            crate::es2024_wave2::create_data_property_idx(scope.vm(), r, i, v)?;
         }
     }
+    let r = scope.get(h_rem);
+    set_length_prop(scope.vm(), r, del_count)?;
     if ins_count < del_count {
         for k in start..(len - del_count) {
             charge_loop_fuel(scope.vm(), k - start)?;
@@ -494,7 +537,7 @@ pub fn builtin_array_splice(
 }
 
 pub fn builtin_array_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "join")?;
+    let this_val = require_coercible(vm, this_val, "join")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
@@ -504,7 +547,7 @@ pub fn builtin_array_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     let sep = if a0.is_undefined() {
         ",".to_owned()
     } else {
-        scope.vm().format_value(a0)
+        crate::coerce::to_string_val(scope.vm(), a0)?
     };
     let mut out = String::new();
     for i in 0..len {
@@ -515,7 +558,8 @@ pub fn builtin_array_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
         let tv = scope.get(h_this);
         let v = elem_get(scope.vm(), tv, i)?;
         if !v.is_undefined() && !v.is_null() {
-            out.push_str(&scope.vm().format_value(v));
+            let sv = crate::coerce::to_string_val(scope.vm(), v)?;
+            out.push_str(&sv);
         }
     }
     let sp = scope
@@ -531,7 +575,7 @@ pub fn builtin_array_index_of_or_includes(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    require_coercible(vm, this_val, if is_includes { "includes" } else { "indexOf" })?;
+    let this_val = require_coercible(vm, this_val, if is_includes { "includes" } else { "indexOf" })?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_needle = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
@@ -626,29 +670,18 @@ pub fn builtin_array_iter(
     }
     let h_out = match op {
         IterOp::Map => {
-            if len > u32::MAX as u64 {
-                return Err(scope.vm().make_range_error("Invalid array length"));
-            }
-            let out = alloc_array(
-                scope.vm(),
-                (len as usize).min(64),
-                ElementsKind::HoleyValues,
-            )
-            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-            array_set_length(scope.vm(), out, len as u32);
-            Some(scope.root(Value::from_object(out)))
+            let av = scope.get(h_arr);
+            let out = crate::es2024_wave2::array_species_create(scope.vm(), av, len)?;
+            Some(scope.root(out))
         }
         IterOp::Filter => {
-            let out = alloc_array(
-                scope.vm(),
-                (len as usize).min(64),
-                ElementsKind::PackedValues,
-            )
-            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-            Some(scope.root(Value::from_object(out)))
+            let av = scope.get(h_arr);
+            let out = crate::es2024_wave2::array_species_create(scope.vm(), av, 0)?;
+            Some(scope.root(out))
         }
         _ => None,
     };
+    let mut filter_to: u64 = 0;
     let skip_holes = matches!(
         op,
         IterOp::Map | IterOp::Filter | IterOp::ForEach | IterOp::Some | IterOp::Every
@@ -677,14 +710,13 @@ pub fn builtin_array_iter(
         let truthy = unsafe { value_to_bool(iter.vm_ref().heap.cage_base(), r) };
         match op {
             IterOp::Map => {
-                let o = iter.get_ptr(h_out.unwrap());
-                array_set(iter.vm(), o, i as usize, r)
-                    .map_err(|_| iter.vm().make_range_error("Out of memory"))?;
+                let o = iter.get(h_out.unwrap());
+                crate::es2024_wave2::create_data_property_idx(iter.vm(), o, i, r)?;
             }
             IterOp::Filter if truthy => {
-                let o = iter.get_ptr(h_out.unwrap());
-                array_push(iter.vm(), o, elem_live)
-                    .map_err(|_| iter.vm().make_range_error("Out of memory"))?;
+                let o = iter.get(h_out.unwrap());
+                crate::es2024_wave2::create_data_property_idx(iter.vm(), o, filter_to, elem_live)?;
+                filter_to += 1;
             }
             IterOp::Some if truthy => return Ok(Value::TRUE),
             IterOp::Every if !truthy => return Ok(Value::FALSE),
@@ -786,7 +818,7 @@ pub fn builtin_array_reduce(
 }
 
 pub fn builtin_array_reverse(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "reverse")?;
+    let this_val = require_coercible(vm, this_val, "reverse")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let len = to_length(scope.vm(), this_val)?;
@@ -842,7 +874,7 @@ pub fn builtin_array_reverse(vm: &mut Vm, this_val: Value) -> Result<Value, Valu
 }
 
 pub fn builtin_array_at(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "at")?;
+    let this_val = require_coercible(vm, this_val, "at")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_idx = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
@@ -865,7 +897,7 @@ pub fn builtin_array_at(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<
 }
 
 pub fn builtin_array_to_reversed(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "toReversed")?;
+    let this_val = require_coercible(vm, this_val, "toReversed")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let len = to_length(scope.vm(), this_val)?;
@@ -895,13 +927,13 @@ pub fn builtin_array_to_sorted(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    require_coercible(vm, this_val, "toSorted")?;
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !arg0.is_undefined() && !crate::proxy::is_callable(vm, arg0) {
         return Err(vm.make_type_error(
             "The comparison function must be either a function or undefined",
         ));
     }
+    let this_val = require_coercible(vm, this_val, "toSorted")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_cmp = scope.root(arg0);
@@ -935,7 +967,7 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
             "The comparison function must be either a function or undefined",
         ));
     }
-    require_coercible(vm, this_val, "sort")?;
+    let this_val = require_coercible(vm, this_val, "sort")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_cmp = scope.root(arg0);
@@ -946,28 +978,83 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     let len_usize = len.min(10_000_000) as usize;
     let mut elem_handles = Vec::with_capacity(len_usize.min(1024));
     let mut undef_count = 0usize;
-    for i in 0..len {
-        charge_loop_fuel(scope.vm(), i)?;
-        let tv = scope.get(h_this);
-        if !elem_has(scope.vm(), tv, i)? {
-            continue;
+    let mut sparse_indices: Option<Vec<u64>> = None;
+    if len > 65_536
+        && let Some(arr_ptr) = is_array_cell(scope.vm_ref(), scope.get(h_this))
+    {
+        // Fast sparse collection for huge sparse ArrayCell (avoids O(2^32) scan).
+        let (dense_len, props_ptr) = unsafe {
+            let arr = &*(scope.vm_ref().heap.ptr_to_raw(arr_ptr) as *const ibex_heap::ArrayCell);
+            let dlen = if arr.storage.is_null() {
+                0usize
+            } else if arr.header.aux() == (ElementsKind::PackedDouble as u16) {
+                (*(scope.vm_ref().heap.ptr_to_raw(arr.storage) as *const ibex_heap::DoubleArrayCell))
+                    .len as usize
+            } else {
+                (*(scope.vm_ref().heap.ptr_to_raw(arr.storage)
+                    as *const ibex_heap::SmallValueArrayCell))
+                    .len as usize
+            };
+            (dlen.min(len as usize), arr.props)
+        };
+        let mut present = Vec::new();
+        for i in 0..dense_len {
+            if array_has(scope.vm_ref(), arr_ptr, i) {
+                present.push(i as u64);
+            }
         }
-        let tv = scope.get(h_this);
-        let v = elem_get(scope.vm(), tv, i)?;
-        if v.is_undefined() {
-            undef_count += 1;
-        } else {
-            elem_handles.push(scope.root(v));
+        if !props_ptr.is_null() {
+            let ps = unsafe {
+                (*(scope.vm_ref().heap.ptr_to_raw(props_ptr) as *const ibex_heap::ObjectCell))
+                    .header
+                    .extra
+            };
+            for (atom, _) in scope.vm_ref().shapes.own_keys_in_order(ps) {
+                if let Some(i) =
+                    crate::descriptor::parse_array_index_str(scope.vm_ref().roots.atoms.get_str(atom))
+                    && (i as u64) < len
+                    && (i as usize) >= dense_len
+                {
+                    present.push(i as u64);
+                }
+            }
+            present.sort_unstable();
+            present.dedup();
+        }
+        for &i in &present {
+            let tv = scope.get(h_this);
+            let v = elem_get(scope.vm(), tv, i)?;
+            if v.is_undefined() {
+                undef_count += 1;
+            } else {
+                elem_handles.push(scope.root(v));
+            }
+        }
+        sparse_indices = Some(present);
+    } else {
+        for i in 0..len {
+            charge_loop_fuel(scope.vm(), i)?;
+            let tv = scope.get(h_this);
+            if !elem_has(scope.vm(), tv, i)? {
+                continue;
+            }
+            let tv = scope.get(h_this);
+            let v = elem_get(scope.vm(), tv, i)?;
+            if v.is_undefined() {
+                undef_count += 1;
+            } else {
+                elem_handles.push(scope.root(v));
+            }
         }
     }
     let item_count = elem_handles.len();
     if item_count > 1 {
         if scope.get(h_cmp).is_undefined() {
-            let mut keyed: Vec<(String, usize)> = Vec::with_capacity(item_count);
+            let mut keyed: Vec<(Vec<u16>, usize)> = Vec::with_capacity(item_count);
             for (idx, &h) in elem_handles.iter().enumerate() {
                 let v = scope.get(h);
-                let s = scope.vm().format_value(v);
-                keyed.push((s, idx));
+                let s = crate::coerce::to_string_val(scope.vm(), v)?;
+                keyed.push((s.encode_utf16().collect(), idx));
             }
             keyed.sort_by(|a, b| a.0.cmp(&b.0));
             let reordered: Vec<_> = keyed.into_iter().map(|(_, idx)| elem_handles[idx]).collect();
@@ -1025,10 +1112,20 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
         let tv = scope.get(h_this);
         elem_set(scope.vm(), tv, i as u64, Value::UNDEFINED)?;
     }
-    for i in (item_count + undef_count) as u64..len {
-        charge_loop_fuel(scope.vm(), i)?;
-        let tv = scope.get(h_this);
-        elem_delete(scope.vm(), tv, i)?;
+    let total_defined = (item_count + undef_count) as u64;
+    if let Some(present) = sparse_indices {
+        for idx in present {
+            if idx >= total_defined {
+                let tv = scope.get(h_this);
+                elem_delete(scope.vm(), tv, idx)?;
+            }
+        }
+    } else {
+        for i in total_defined..len {
+            charge_loop_fuel(scope.vm(), i)?;
+            let tv = scope.get(h_this);
+            elem_delete(scope.vm(), tv, i)?;
+        }
     }
     Ok(scope.get(h_this))
 }

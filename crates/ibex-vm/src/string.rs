@@ -510,7 +510,7 @@ pub fn js_f64_to_string(n: f64) -> String {
 
 /// Parse a string into a JS `f64` (`ToNumber(string)`).
 pub fn js_str_to_f64(s: &str) -> f64 {
-    let trimmed = s.trim();
+    let trimmed = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
     if trimmed.is_empty() {
         return 0.0;
     }
@@ -520,10 +520,40 @@ pub fn js_str_to_f64(s: &str) -> f64 {
     if trimmed == "-Infinity" {
         return f64::NEG_INFINITY;
     }
+    let parse_radix = |digits: &str, radix: u32| -> f64 {
+        if digits.is_empty() {
+            return f64::NAN;
+        }
+        let mut acc = 0.0f64;
+        for b in digits.bytes() {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return f64::NAN,
+            };
+            if d >= radix {
+                return f64::NAN;
+            }
+            acc = acc * (radix as f64) + (d as f64);
+        }
+        acc
+    };
     if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
-        return u64::from_str_radix(hex, 16)
-            .map(|v| v as f64)
-            .unwrap_or(f64::NAN);
+        return parse_radix(hex, 16);
+    }
+    if let Some(bin) = trimmed.strip_prefix("0b").or_else(|| trimmed.strip_prefix("0B")) {
+        return parse_radix(bin, 2);
+    }
+    if let Some(oct) = trimmed.strip_prefix("0o").or_else(|| trimmed.strip_prefix("0O")) {
+        return parse_radix(oct, 8);
+    }
+    // Reject non-ES2024 Rust f64 spellings like "inf", "INFINITY", "NaN".
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_alphabetic() && b != b'e' && b != b'E')
+    {
+        return f64::NAN;
     }
     trimmed.parse::<f64>().unwrap_or(f64::NAN)
 }

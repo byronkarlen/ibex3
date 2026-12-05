@@ -1266,14 +1266,11 @@ impl<'a> Lower<'_, '_, 'a> {
         let spill_mark = self.spill_mark();
         let mark = self.mark();
         let acc = self.alloc()?;
-        self.string(
-            acc,
-            &t.quasis[0]
-                .value
-                .cooked
-                .map(|s| s.display().to_string())
-                .unwrap_or_else(|| t.quasis[0].value.raw.to_string()),
-        );
+        if let Some(c) = t.quasis[0].value.cooked {
+            self.string_wtf8(acc, c.as_bytes());
+        } else {
+            self.string(acc, t.quasis[0].value.raw.as_str());
+        }
         let acc_slot = self.spill(acc)?;
         self.release(mark);
         for (index, expression) in t.expressions.iter().enumerate() {
@@ -1281,14 +1278,11 @@ impl<'a> Lower<'_, '_, 'a> {
             let a = self.alloc()?;
             self.load_spill(a, acc_slot)?;
             self.emit(Opcode::Add, &[a, a, value]);
-            let text = t.quasis[index + 1]
-                .value
-                .cooked
-                .map(|s| s.display().to_string())
-                .unwrap_or_else(|| t.quasis[index + 1].value.raw.to_string());
-            if !text.is_empty() {
+            let q = &t.quasis[index + 1].value;
+            let bytes = q.cooked.map(|s| s.as_bytes()).unwrap_or(q.raw.as_bytes());
+            if !bytes.is_empty() {
                 let text_reg = self.alloc()?;
-                self.string(text_reg, &text);
+                self.string_wtf8(text_reg, bytes);
                 self.emit(Opcode::Add, &[a, a, text_reg]);
             }
             self.store_spill(acc_slot, a)?;

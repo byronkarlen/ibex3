@@ -11,6 +11,16 @@ use crate::{
     resumable::{array_suspends, object_suspends},
 };
 
+pub(crate) fn is_anon_fn_or_class(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::ParenthesizedExpression(p) => is_anon_fn_or_class(&p.expression),
+        Expression::ArrowFunctionExpression(_) => true,
+        Expression::FunctionExpression(f) => f.id.is_none(),
+        Expression::ClassExpression(c) => c.id.is_none(),
+        _ => false,
+    }
+}
+
 pub(crate) fn static_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
@@ -77,10 +87,33 @@ impl<'a> Lower<'_, '_, 'a> {
                 match property {
                     ObjectPropertyKind::ObjectProperty(p) => {
                         let key = self.property_key(&p.key)?;
+                        if p.computed
+                            && let Key::Register(reg) = key
+                        {
+                            // ES2024: ToPropertyKey(computedKey) BEFORE evaluating value!
+                            self.call_builtin(reg, 549, &[reg])?;
+                        }
                         let value = self.expr(&p.value)?;
+                        if p.computed
+                            && let Key::Register(kreg) = key
+                            && (p.kind != PropertyKind::Init
+                                || p.method
+                                || is_anon_fn_or_class(&p.value))
+                        {
+                            let pre = self.alloc()?;
+                            match p.kind {
+                                PropertyKind::Get => self.string(pre, "get"),
+                                PropertyKind::Set => self.string(pre, "set"),
+                                PropertyKind::Init => self.string(pre, ""),
+                            }
+                            let ign = self.alloc()?;
+                            self.call_builtin(ign, 563, &[value, kreg, pre])?;
+                        }
                         if p.kind != PropertyKind::Init {
                             self.define_accessor(dst, key, value, p.kind == PropertyKind::Get)?;
-                        } else if static_key(&p.key).as_deref() == Some("__proto__") && !p.shorthand
+                        } else if !p.computed
+                            && static_key(&p.key).as_deref() == Some("__proto__")
+                            && !p.shorthand
                         {
                             let object_builtin = self.alloc()?;
                             self.get_global(object_builtin, "Object")?;
@@ -109,6 +142,9 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 self.release(mark);
             }
+        }
+        if self.analysis.obj_home_spans.contains(&object.span.start) {
+            self.store_synth(crate::scope::SynthId::HomeObject(object.span.start), dst)?;
         }
         Ok(())
     }

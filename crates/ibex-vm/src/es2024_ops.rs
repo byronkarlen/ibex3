@@ -116,7 +116,14 @@ pub fn is_constructor(vm: &Vm, val: Value) -> bool {
                 let nf = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::NativeFnCell);
                 (nf.header.extra, nf.bound_cap)
             };
-            BuiltinId::from_u32(extra).is_constructor(bound_cap)
+            let bid = BuiltinId::from_u32(extra);
+            if bid == BuiltinId::BoundCallback {
+                return match vm.roots.bound_callbacks.get(bound_cap as usize) {
+                    Some(crate::vm::BoundCallback::BoundFn { target, .. }) => is_constructor(vm, *target),
+                    _ => false,
+                };
+            }
+            bid.is_constructor(bound_cap)
         }
         Some(CellKind::Closure) => {
             let (fn_id, mod_id) = unsafe {
@@ -203,13 +210,28 @@ pub fn box_primitive(vm: &mut Vm, val: Value) -> Result<Value, Value> {
         let units: Vec<u16> = s.encode_utf16().collect();
         let len = units.len();
         let obj_ptr = vm.root_at(r_obj).as_ptr().unwrap();
-        let _ = put_own_prop_unchecked(vm, obj_ptr, vm.wk.length, Value::from_f64(len as f64));
+        let _ = crate::es2024_wave::def_attrs_oom(
+            vm,
+            obj_ptr,
+            "length",
+            Value::from_f64(len as f64),
+            false,
+            false,
+            false,
+        );
         for (i, &u) in units.iter().enumerate() {
             let ch = String::from_utf16_lossy(&[u]);
             if let Ok(sp) = vm.alloc_str(&ch) {
-                let a = vm.roots.atoms.intern(&i.to_string());
                 let obj_ptr = vm.root_at(r_obj).as_ptr().unwrap();
-                let _ = put_own_prop_unchecked(vm, obj_ptr, a, Value::from_string(sp));
+                let _ = crate::es2024_wave::def_attrs_oom(
+                    vm,
+                    obj_ptr,
+                    &i.to_string(),
+                    Value::from_string(sp),
+                    false,
+                    true,
+                    false,
+                );
             }
         }
     }
@@ -278,14 +300,27 @@ pub fn builtin_property_is_enumerable(
     this_val: Value,
     key: Value,
 ) -> Result<Value, Value> {
-    if this_val.is_null() || this_val.is_undefined() {
-        return Err(vm.make_type_error("Cannot convert undefined or null to object"));
-    }
     let saved = vm.push_root(this_val);
     let r_key = vm.push_root(key);
+    // ES2024 §20.1.3.4 step 1: ToPropertyKey(V) BEFORE ToObject(this)!
+    let atom = crate::es2024_wave2::to_property_key_atom(vm, vm.root_at(r_key))
+        .inspect_err(|_| vm.pop_roots(saved))?;
+    let key_norm = if let Some(sid) =
+        crate::collections::parse_symbol_prop_key(vm.roots.atoms.get_str(atom))
+    {
+        Value::from_symbol(sid)
+    } else {
+        let s = vm.roots.atoms.get_str(atom).to_owned();
+        let sp = vm.alloc_str(&s).map_err(|_| {
+            vm.pop_roots(saved);
+            vm.make_range_error("oom")
+        })?;
+        Value::from_string(sp)
+    };
+    let r_kn = vm.push_root(key_norm);
     let obj = to_object(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
     let r_obj = vm.push_root(obj);
-    let desc = builtin_get_own_property_descriptor(vm, vm.root_at(r_obj), vm.root_at(r_key))
+    let desc = builtin_get_own_property_descriptor(vm, vm.root_at(r_obj), vm.root_at(r_kn))
         .inspect_err(|_| vm.pop_roots(saved))?;
     if desc.is_undefined() {
         vm.pop_roots(saved);
@@ -314,57 +349,14 @@ pub fn builtin_object_keys_proxy(vm: &mut Vm, proxy_val: Value, mode: u8) -> Res
     let r_tgt = vm.push_root(Value::from_object(target));
     let r_hdl = vm.push_root(Value::from_object(handler));
 
-    // Step 1: O.[[OwnPropertyKeys]]()
-    let a_own_keys = vm.roots.atoms.intern("ownKeys");
-    let trap = get_prop_result(vm, vm.root_at(r_hdl), a_own_keys, None)
-        .inspect_err(|_| vm.pop_roots(saved))?;
-    let key_vals: Vec<Value> = if trap.is_undefined() || trap.is_null() {
-        let names = crate::descriptor::collect_own_property_names(vm, vm.root_at(r_tgt));
-        let mut out = Vec::with_capacity(names.len());
-        for n in names {
-            let sp = vm.alloc_str(&n).map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("Out of memory")
-            })?;
-            out.push(Value::from_string(sp));
-        }
-        out
-    } else {
-        if !crate::proxy::is_callable(vm, trap) {
-            vm.pop_roots(saved);
-            return Err(vm.make_type_error("Proxy ownKeys trap is not a function"));
-        }
-        let r_trap = vm.push_root(trap);
-        let trap_res = vm
-            .call_value(vm.root_at(r_trap), vm.root_at(r_hdl), &[vm.root_at(r_tgt)])
-            .inspect_err(|_| vm.pop_roots(saved))?;
-        if !trap_res.is_object() {
-            vm.pop_roots(saved);
-            return Err(vm.make_type_error("Proxy ownKeys trap must return an object"));
-        }
-        let r_list = vm.push_root(trap_res);
-        // CreateListFromArrayLike(trapResultArray, <<String, Symbol>>)
-        let len_v = get_prop_result(vm, vm.root_at(r_list), vm.wk.length, None)
-            .inspect_err(|_| vm.pop_roots(saved))?;
-        let len_f = crate::coerce::to_number(vm, len_v).inspect_err(|_| vm.pop_roots(saved))?;
-        let len = if len_f.is_nan() || len_f <= 0.0 {
-            0usize
-        } else {
-            (len_f.trunc() as usize).min(1_000_000)
-        };
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            let a_i = vm.roots.atoms.intern(&i.to_string());
-            let elem = get_prop_result(vm, vm.root_at(r_list), a_i, None)
-                .inspect_err(|_| vm.pop_roots(saved))?;
-            if !elem.is_string() && !elem.is_symbol() {
-                vm.pop_roots(saved);
-                return Err(vm.make_type_error("Proxy ownKeys trap result must be String or Symbol"));
-            }
-            out.push(elem);
-        }
-        out
-    };
+    // Step 1: O.[[OwnPropertyKeys]]() — delegate to proxy_own_keys for full ES2024 invariant checks!
+    let keys_arr = crate::proxy::proxy_own_keys(vm, p_ptr).inspect_err(|_| vm.pop_roots(saved))?;
+    let k_ptr = keys_arr.as_ptr().unwrap();
+    let k_len = crate::array::array_len(vm, k_ptr);
+    let mut key_vals = Vec::with_capacity(k_len);
+    for i in 0..k_len {
+        key_vals.push(crate::array::array_get(vm, k_ptr, i));
+    }
 
     // Root collected keys
     let key_base = vm.roots.handles.len();
@@ -523,10 +515,19 @@ pub fn object_to_string_special_tag(vm: &mut Vm, val: Value) -> Option<&'static 
                 }
                 break;
             }
+            Some(CellKind::RegExp) => return Some("[object RegExp]"),
             Some(CellKind::Object) => {
                 let a_args = vm.roots.atoms.intern(ARGUMENTS_TAG_KEY);
                 if vm.shapes.lookup(hdr.extra, a_args).is_some() {
                     return Some("[object Arguments]");
+                }
+                let a_date = vm.roots.atoms.intern("\0@date_ms");
+                if vm.shapes.lookup(hdr.extra, a_date).is_some() {
+                    return Some("[object Date]");
+                }
+                let a_err = vm.roots.atoms.intern("\0@error");
+                if vm.shapes.lookup(hdr.extra, a_err).is_some() {
+                    return Some("[object Error]");
                 }
                 break;
             }
@@ -619,20 +620,103 @@ pub fn dispatch_es2024(
             Err(vm.make_type_error("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
         }
         BuiltinId::TagArgumentsObj => {
-            if arg0.is_object() {
-                let ptr = arg0.as_ptr().unwrap();
-                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-                if hdr.kind() == Some(CellKind::Array) {
-                    let saved = vm.push_root(arg0);
-                    let props = crate::object::ensure_aux_props(vm, ptr);
-                    if let Ok(p) = props {
-                        let a_args = vm.roots.atoms.intern(ARGUMENTS_TAG_KEY);
-                        let _ = put_own_prop_unchecked(vm, p, a_args, Value::TRUE);
-                    }
-                    vm.pop_roots(saved);
-                }
+            if !arg0.is_object() {
+                return Ok(arg0);
             }
-            Ok(arg0)
+            let ptr = arg0.as_ptr().unwrap();
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+            if hdr.kind() != Some(CellKind::Array) {
+                return Ok(arg0);
+            }
+            let mut scope = vm.root_scope();
+            let h_arr = scope.root(arg0);
+            let len = crate::array::array_len(scope.vm_ref(), ptr);
+            let op = scope.vm_ref().roots.intrinsics.object_proto;
+            let obj = alloc_object_with_proto(scope.vm(), op, (len + 4).min(32) as u16)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let h_obj = scope.root(Value::from_object(obj));
+            for i in 0..len {
+                let v = crate::array::array_get(scope.vm_ref(), scope.get_ptr(h_arr), i);
+                let a = scope.vm().roots.atoms.intern(&i.to_string());
+                let op_p = scope.get_ptr(h_obj);
+                let _ = put_own_prop_unchecked(scope.vm(), op_p, a, v);
+            }
+            let op_p = scope.get_ptr(h_obj);
+            let _ = crate::es2024_wave::def_attrs_oom(
+                scope.vm(),
+                op_p,
+                "length",
+                Value::from_f64(len as f64),
+                true,
+                false,
+                true,
+            );
+            let a_iter_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_ITERATOR);
+            let a_vals = scope.vm().roots.atoms.intern("values");
+            let ap = Value::from_object(scope.vm_ref().roots.intrinsics.array_proto);
+            let arr_vals = crate::object::get_prop_by_atom(scope.vm(), ap, a_vals);
+            let op_p = scope.get_ptr(h_obj);
+            let _ = crate::es2024_wave::def_attrs_oom(
+                scope.vm(),
+                op_p,
+                &a_iter_k,
+                arr_vals,
+                true,
+                false,
+                true,
+            );
+            // Install strict-mode non-configurable %ThrowTypeError% accessor for `callee`
+            // reusing Function.prototype's shared %ThrowTypeError% singleton (from `caller` getter).
+            let fp = Value::from_object(scope.vm_ref().roots.intrinsics.function_proto);
+            let k_caller = scope
+                .vm()
+                .alloc_ascii(b"caller")
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let tte_desc = builtin_get_own_property_descriptor(
+                scope.vm(),
+                fp,
+                Value::from_string(k_caller),
+            )?;
+            if tte_desc.is_object() {
+                let h_td = scope.root(tte_desc);
+                let a_get = scope.vm().roots.atoms.intern("get");
+                let tte_fn = get_prop_result(scope.vm(), tte_desc, a_get, None)?;
+                let h_tte = scope.root(tte_fn);
+                let _ = h_td;
+                let op = scope.vm_ref().roots.intrinsics.object_proto;
+                let cdesc = alloc_object_with_proto(scope.vm(), op, 4)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                let h_cd = scope.root(Value::from_object(cdesc));
+                let a_set = scope.vm().roots.atoms.intern("set");
+                let a_e = scope.vm().roots.atoms.intern("enumerable");
+                let a_c = scope.vm().roots.atoms.intern("configurable");
+                let dp = scope.get_ptr(h_cd);
+                let tf = scope.get(h_tte);
+                let _ = put_own_prop_unchecked(scope.vm(), dp, a_get, tf);
+                let dp = scope.get_ptr(h_cd);
+                let tf = scope.get(h_tte);
+                let _ = put_own_prop_unchecked(scope.vm(), dp, a_set, tf);
+                let dp = scope.get_ptr(h_cd);
+                let _ = put_own_prop_unchecked(scope.vm(), dp, a_e, Value::FALSE);
+                let dp = scope.get_ptr(h_cd);
+                let _ = put_own_prop_unchecked(scope.vm(), dp, a_c, Value::FALSE);
+                let k_cal = scope
+                    .vm()
+                    .alloc_ascii(b"callee")
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                let ov = scope.get(h_obj);
+                let dv = scope.get(h_cd);
+                let _ = crate::descriptor::builtin_define_property(
+                    scope.vm(),
+                    ov,
+                    Value::from_string(k_cal),
+                    dv,
+                );
+            }
+            let a_args = scope.vm().roots.atoms.intern(ARGUMENTS_TAG_KEY);
+            let op_p = scope.get_ptr(h_obj);
+            let _ = put_own_prop_unchecked(scope.vm(), op_p, a_args, Value::TRUE);
+            Ok(scope.get(h_obj))
         }
         BuiltinId::SetGeneratorProto => {
             if arg0.is_object() {
@@ -717,7 +801,35 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                 vm.pop_roots(saved);
                 return Err(vm.make_type_error("Reflect.construct target is not a constructor"));
             }
-            vm.dispatch_native(bid, aux, name_str, Value::UNDEFINED, &call_args, bound_cap)
+            if bid == BuiltinId::DateCtor {
+                crate::date::construct_date_obj(vm, &call_args)
+            } else if bid == BuiltinId::RegExpCtor {
+                let p = call_args.first().copied().unwrap_or(Value::UNDEFINED);
+                let f = call_args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                crate::regexp_es2024::builtin_regexp_ctor_slow(vm, p, f, true)
+            } else if bid == BuiltinId::BoundCallback {
+                if let Some(crate::vm::BoundCallback::BoundFn { target, preset_args, .. }) =
+                    vm.roots.bound_callbacks.get(bound_cap as usize).cloned()
+                {
+                    let mut combined = preset_args;
+                    combined.extend_from_slice(&call_args);
+                    let nt = vm.root_at(r_nt);
+                    let next_nt = if nt == vm.root_at(saved) { target } else { nt };
+                    let arr = crate::array::alloc_array(vm, combined.len().max(2), ibex_heap::ElementsKind::PackedValues)
+                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    let r_a = vm.push_root(Value::from_object(arr));
+                    for v in combined {
+                        let _ = crate::array::array_push(vm, vm.root_at(r_a).as_ptr().unwrap(), v);
+                    }
+                    let al = vm.root_at(r_a);
+                    vm.pop_roots(r_a);
+                    builtin_reflect_construct(vm, &[target, al, next_nt])
+                } else {
+                    Err(vm.make_type_error("Reflect.construct target is not a constructor"))
+                }
+            } else {
+                vm.dispatch_native(bid, aux, name_str, Value::UNDEFINED, &call_args, bound_cap)
+            }
         }
         Some(CellKind::Closure) => {
             let p_val = vm.root_at(r_proto);
@@ -739,6 +851,10 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                 Ok(_) => Ok(inst_live),
                 Err(e) => Err(e),
             }
+        }
+        Some(CellKind::Proxy) => {
+            let nt_live = vm.root_at(r_nt);
+            crate::proxy::proxy_construct(vm, ptr, &call_args, nt_live)
         }
         _ => Err(vm.make_type_error("Reflect.construct target is not a constructor")),
     };
@@ -792,7 +908,10 @@ pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
             }
         }
         Some(CellKind::NativeFn) => unsafe { (*(raw as *const ibex_heap::NativeFnCell)).proto },
-        Some(CellKind::ArrayBuffer) => vm.roots.intrinsics.array_buffer_proto,
+        Some(CellKind::ArrayBuffer) => {
+            let p = unsafe { (*(raw as *const ibex_heap::ArrayBufferCell)).proto };
+            if p.is_null() { vm.roots.intrinsics.array_buffer_proto } else { p }
+        }
         Some(CellKind::TypedArray) => unsafe { (*(raw as *const TypedArrayCell)).proto },
         Some(CellKind::RegExp) => unsafe { (*(raw as *const ibex_heap::RegExpCell)).proto },
         Some(CellKind::Promise) => unsafe { (*(raw as *const ibex_heap::PromiseCell)).proto },

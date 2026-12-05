@@ -264,8 +264,10 @@ pub struct NativeFnCell {
 pub struct ArrayBufferCell {
     pub header: CellHeader, // flags & (FLAG_EXTERNAL | FLAG_COW), extra = byte_len
     pub ext_id: u32,
-    pub pad: u32,
+    pub proto: HeapPtr32,
     pub data_ptr: *mut u8,
+    pub props: HeapPtr32,
+    pub pad: u32,
 }
 
 #[repr(C)]
@@ -276,6 +278,8 @@ pub struct TypedArrayCell {
     pub byte_len: u32,
     pub proto: HeapPtr32,
     pub data_ptr: *mut u8,
+    pub props: HeapPtr32,
+    pub pad: u32,
 }
 
 /// Arbitrary-precision BigInt cell (inline i64 when `aux == 0`, external limbs via `Heap::externals` when `aux == 1`).
@@ -297,7 +301,7 @@ pub struct PromiseCell {
     pub proto: HeapPtr32,
     pub result: SmallValue,
     pub reactions: HeapPtr32, // SmallValueArray of triples [onFulfilled, onRejected, childPromise]
-    pub pad: u32,
+    pub props: HeapPtr32,
 }
 
 /// Insertion-ordered Map / Set / WeakMap / WeakSet cell.
@@ -429,8 +433,8 @@ const _: () = {
     assert!(core::mem::size_of::<ClosureCell>() == 24);
     assert!(core::mem::size_of::<UpvalCell>() == 16);
     assert!(core::mem::size_of::<NativeFnCell>() == 24);
-    assert!(core::mem::size_of::<ArrayBufferCell>() == 24);
-    assert!(core::mem::size_of::<TypedArrayCell>() == 32);
+    assert!(core::mem::size_of::<ArrayBufferCell>() == 32);
+    assert!(core::mem::size_of::<TypedArrayCell>() == 40);
     assert!(core::mem::size_of::<BigIntCell>() == 24);
     assert!(core::mem::size_of::<PromiseCell>() == 24);
     assert!(core::mem::size_of::<CollectionCell>() == 32);

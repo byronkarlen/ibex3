@@ -1,0 +1,753 @@
+//! Spec-exact ES2024 `Promise` capability, combinators (`all`, `race`, `allSettled`, `any`),
+//! `resolve`, `reject`, `withResolvers`, and `Promise.prototype.{then, catch, finally}`.
+
+use crate::array::{alloc_array, array_get, array_push, array_set};
+use crate::builtins::BuiltinId;
+use crate::collections::{SYM_ITERATOR, symbol_to_prop_key};
+use crate::object::{
+    alloc_native_fn, alloc_object_with_proto, get_prop_result, put_own_prop_unchecked,
+};
+use crate::promise::{alloc_promise, is_promise, make_resolver_pair, perform_promise_then};
+use crate::proxy::is_callable;
+use crate::string::value_to_bool;
+use crate::vm::{BoundCallback, Vm};
+use ibex_heap::ElementsKind;
+use ibex_value::{HeapPtr32, Value};
+
+pub struct PromiseCap {
+    pub promise: Value,
+    pub resolve: Value,
+    pub reject: Value,
+}
+
+fn alloc_bound_helper(
+    vm: &mut Vm,
+    target_bid: BuiltinId,
+    this_arg: Value,
+    preset_args: &[Value],
+) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_arg);
+    let h_preset = scope.root_slice(preset_args);
+    let target = alloc_native_fn(scope.vm(), target_bid as u32, "", 0)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_tgt = scope.root(Value::from_object(target));
+    let wrapper = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_wrap = scope.root(Value::from_object(wrapper));
+    let tv = scope.get(h_tgt);
+    let th = scope.get(h_this);
+    let pa = scope.slice_to_vec(h_preset);
+    let wp = scope.get_ptr(h_wrap);
+    scope.vm().attach_bound_callback(
+        wp,
+        BoundCallback::BoundFn {
+            target: tv,
+            this_arg: th,
+            preset_args: pa,
+        },
+    );
+    let spec_len = match target_bid {
+        BuiltinId::PromiseCapExecutor => 2.0,
+        BuiltinId::PromiseFinallyHandler | BuiltinId::PromiseCombCallback => 1.0,
+        _ => 0.0,
+    };
+    let wp = scope.get_ptr(h_wrap);
+    let _ = crate::es2024_wave::def_attrs_oom(
+        scope.vm(),
+        wp,
+        "length",
+        Value::from_f64(spec_len),
+        false,
+        false,
+        true,
+    );
+    Ok(scope.get(h_wrap))
+}
+
+/// Internal `GetCapabilitiesExecutor` (`this` = 2-element capture array `[resolve, reject]`).
+pub fn builtin_promise_cap_executor(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let arr_ptr = this_val.as_ptr().unwrap();
+    let cur0 = array_get(vm, arr_ptr, 0);
+    let cur1 = array_get(vm, arr_ptr, 1);
+    if !cur0.is_undefined() || !cur1.is_undefined() {
+        return Err(vm.make_type_error("Promise capability executor already called"));
+    }
+    let res = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let rej = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_arr = scope.root(this_val);
+    let h_res = scope.root(res);
+    let h_rej = scope.root(rej);
+    let ap = scope.get_ptr(h_arr);
+    let rv = scope.get(h_res);
+    array_set(scope.vm(), ap, 0, rv).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let ap = scope.get_ptr(h_arr);
+    let rjv = scope.get(h_rej);
+    array_set(scope.vm(), ap, 1, rjv).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    Ok(Value::UNDEFINED)
+}
+
+/// ES2024 §27.2.1.5 `NewPromiseCapability(C)`.
+pub fn new_promise_capability(vm: &mut Vm, ctor: Value) -> Result<PromiseCap, Value> {
+    if !crate::es2024_ops::is_constructor(vm, ctor) {
+        return Err(vm.make_type_error("Promise constructor is not a constructor"));
+    }
+    let default_ctor = Value::from_object(vm.roots.intrinsics.promise_ctor);
+    if ctor == default_ctor {
+        let mut scope = vm.root_scope();
+        let p = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_p = scope.root(Value::from_object(p));
+        let (res, rej) = make_resolver_pair(scope.vm(), p)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        return Ok(PromiseCap {
+            promise: scope.get(h_p),
+            resolve: res,
+            reject: rej,
+        });
+    }
+    let mut scope = vm.root_scope();
+    let h_ctor = scope.root(ctor);
+    let cap_arr = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_arr = scope.root(Value::from_object(cap_arr));
+    let ap = scope.get_ptr(h_arr);
+    array_set(scope.vm(), ap, 0, Value::UNDEFINED)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let ap = scope.get_ptr(h_arr);
+    array_set(scope.vm(), ap, 1, Value::UNDEFINED)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let arr_v = scope.get(h_arr);
+    let exec = alloc_bound_helper(scope.vm(), BuiltinId::PromiseCapExecutor, arr_v, &[])?;
+    let h_exec = scope.root(exec);
+    let c = scope.get(h_ctor);
+    let ex = scope.get(h_exec);
+    let promise = crate::es2024_wave2::construct_value(scope.vm(), c, &[ex])?;
+    let h_p = scope.root(promise);
+    let ap = scope.get_ptr(h_arr);
+    let resolve = array_get(scope.vm_ref(), ap, 0);
+    let reject = array_get(scope.vm_ref(), ap, 1);
+    if !is_callable(scope.vm_ref(), resolve) || !is_callable(scope.vm_ref(), reject) {
+        return Err(scope
+            .vm()
+            .make_type_error("Promise resolve or reject function is not callable"));
+    }
+    Ok(PromiseCap {
+        promise: scope.get(h_p),
+        resolve,
+        reject,
+    })
+}
+
+/// ES2024 §27.2.4.7.1 `PromiseResolve(C, x)`.
+pub fn builtin_promise_resolve_es2024(
+    vm: &mut Vm,
+    ctor: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    if !ctor.is_object() {
+        return Err(vm.make_type_error("Promise.resolve called on non-object"));
+    }
+    let x = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_c = scope.root(ctor);
+    let h_x = scope.root(x);
+    if is_promise(scope.vm_ref(), x) {
+        let a_ctor = scope.vm().roots.atoms.intern("constructor");
+        let xc = get_prop_result(scope.vm(), x, a_ctor, None)?;
+        if xc == scope.get(h_c) {
+            return Ok(scope.get(h_x));
+        }
+    }
+    let c = scope.get(h_c);
+    let cap = new_promise_capability(scope.vm(), c)?;
+    let h_p = scope.root(cap.promise);
+    let xv = scope.get(h_x);
+    scope.vm().call_value(cap.resolve, Value::UNDEFINED, &[xv])?;
+    Ok(scope.get(h_p))
+}
+
+/// ES2024 §27.2.4.6 `Promise.reject(r)`.
+pub fn builtin_promise_reject_es2024(
+    vm: &mut Vm,
+    ctor: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    if !ctor.is_object() {
+        return Err(vm.make_type_error("Promise.reject called on non-object"));
+    }
+    let reason = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_r = scope.root(reason);
+    let cap = new_promise_capability(scope.vm(), ctor)?;
+    let h_p = scope.root(cap.promise);
+    let rv = scope.get(h_r);
+    scope.vm().call_value(cap.reject, Value::UNDEFINED, &[rv])?;
+    Ok(scope.get(h_p))
+}
+
+/// ES2024 §27.2.4.8 `Promise.withResolvers()`.
+pub fn builtin_promise_with_resolvers_es2024(vm: &mut Vm, ctor: Value) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let cap = new_promise_capability(scope.vm(), ctor)?;
+    let h_p = scope.root(cap.promise);
+    let h_res = scope.root(cap.resolve);
+    let h_rej = scope.root(cap.reject);
+    let op = scope.vm_ref().roots.intrinsics.object_proto;
+    let obj = alloc_object_with_proto(scope.vm(), op, 4)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_obj = scope.root(Value::from_object(obj));
+    let a_p = scope.vm().roots.atoms.intern("promise");
+    let a_res = scope.vm().roots.atoms.intern("resolve");
+    let a_rej = scope.vm().roots.atoms.intern("reject");
+    let ptr = scope.get_ptr(h_obj);
+    let pv = scope.get(h_p);
+    put_own_prop_unchecked(scope.vm(), ptr, a_p, pv)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let ptr = scope.get_ptr(h_obj);
+    let r1 = scope.get(h_res);
+    put_own_prop_unchecked(scope.vm(), ptr, a_res, r1)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let ptr = scope.get_ptr(h_obj);
+    let r2 = scope.get(h_rej);
+    put_own_prop_unchecked(scope.vm(), ptr, a_rej, r2)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    Ok(scope.get(h_obj))
+}
+
+/// ES2024 §27.2.5.4 `Promise.prototype.then(onFulfilled, onRejected)` with `SpeciesConstructor`.
+pub fn builtin_promise_then_es2024(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    if !is_promise(vm, this) {
+        return Err(vm.make_type_error("Promise.prototype.then called on non-Promise"));
+    }
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this);
+    let h_f = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let h_r = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let default_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.promise_ctor);
+    let c = crate::regexp_es2024::species_constructor(scope.vm(), this, default_ctor)?;
+    if c == default_ctor {
+        let child =
+            alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_child = scope.root(Value::from_object(child));
+        let p_live = scope.get_ptr(h_this);
+        let f_live = scope.get(h_f);
+        let r_live = scope.get(h_r);
+        perform_promise_then(scope.vm(), p_live, f_live, r_live, child)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        return Ok(scope.get(h_child));
+    }
+    let cap = new_promise_capability(scope.vm(), c)?;
+    let h_p = scope.root(cap.promise);
+    let h_res = scope.root(cap.resolve);
+    let h_rej = scope.root(cap.reject);
+    // Bridge via internal child promise whose reactions forward to custom capability.
+    let bridge =
+        alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_br = scope.root(Value::from_object(bridge));
+    let p_live = scope.get_ptr(h_this);
+    let f_live = scope.get(h_f);
+    let r_live = scope.get(h_r);
+    perform_promise_then(scope.vm(), p_live, f_live, r_live, bridge)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let br_ptr = scope.get_ptr(h_br);
+    let rv = scope.get(h_res);
+    let rjv = scope.get(h_rej);
+    perform_promise_then(scope.vm(), br_ptr, rv, rjv, HeapPtr32::NULL)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    Ok(scope.get(h_p))
+}
+
+/// ES2024 §27.2.5.1 `Promise.prototype.catch(onRejected)` (generic).
+pub fn builtin_promise_catch_es2024(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let on_r = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this);
+    let h_r = scope.root(on_r);
+    let a_then = scope.vm().roots.atoms.intern("then");
+    let then_fn = get_prop_result(scope.vm(), this, a_then, None)?;
+    let t = scope.get(h_this);
+    let r = scope.get(h_r);
+    scope.vm().call_value(then_fn, t, &[Value::UNDEFINED, r])
+}
+
+/// ES2024 §27.2.5.3 `Promise.prototype.finally(onFinally)` (generic + `SpeciesConstructor`).
+pub fn builtin_promise_finally_es2024(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    if !this.is_object() {
+        return Err(vm.make_type_error("Promise.prototype.finally called on non-object"));
+    }
+    let on_fin = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this);
+    let h_fin = scope.root(on_fin);
+    let default_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.promise_ctor);
+    let c = crate::regexp_es2024::species_constructor(scope.vm(), this, default_ctor)?;
+    let h_c = scope.root(c);
+    let (then_fin, catch_fin) = if !is_callable(scope.vm_ref(), scope.get(h_fin)) {
+        (scope.get(h_fin), scope.get(h_fin))
+    } else {
+        let cv = scope.get(h_c);
+        let fv = scope.get(h_fin);
+        let tf = alloc_bound_helper(
+            scope.vm(),
+            BuiltinId::PromiseFinallyHandler,
+            Value::UNDEFINED,
+            &[cv, fv, Value::FALSE],
+        )?;
+        let h_tf = scope.root(tf);
+        let cv = scope.get(h_c);
+        let fv = scope.get(h_fin);
+        let cf = alloc_bound_helper(
+            scope.vm(),
+            BuiltinId::PromiseFinallyHandler,
+            Value::UNDEFINED,
+            &[cv, fv, Value::TRUE],
+        )?;
+        (scope.get(h_tf), cf)
+    };
+    let h_tf = scope.root(then_fin);
+    let h_cf = scope.root(catch_fin);
+    let t = scope.get(h_this);
+    let a_then = scope.vm().roots.atoms.intern("then");
+    let then_fn = get_prop_result(scope.vm(), t, a_then, None)?;
+    let t = scope.get(h_this);
+    let tf = scope.get(h_tf);
+    let cf = scope.get(h_cf);
+    scope.vm().call_value(then_fn, t, &[tf, cf])
+}
+
+/// Internal `ThenFinally` / `CatchFinally` handler (`args = [C, onFinally, isReject, valueOrReason]`).
+pub fn builtin_promise_finally_handler(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let c = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let on_fin = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let is_reject = args.get(2).copied().unwrap_or(Value::FALSE) == Value::TRUE;
+    let val = args.get(3).copied().unwrap_or(Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_c = scope.root(c);
+    let h_val = scope.root(val);
+    let res = scope.vm().call_value(on_fin, Value::UNDEFINED, &[])?;
+    let cv = scope.get(h_c);
+    let p = builtin_promise_resolve_es2024(scope.vm(), cv, &[res])?;
+    let h_p = scope.root(p);
+    let thunk_cap = if is_reject { 2u32 } else { 1u32 };
+    let thunk_fn = alloc_native_fn(scope.vm(), BuiltinId::PromiseFinally as u32, "", thunk_cap)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_thunk = scope.root(Value::from_object(thunk_fn));
+    let cont = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let th_v = scope.get(h_thunk);
+    let vv = scope.get(h_val);
+    scope.vm().attach_bound_callback(
+        cont,
+        BoundCallback::BoundFn {
+            target: th_v,
+            this_arg: vv,
+            preset_args: Vec::new(),
+        },
+    );
+    let h_cont = scope.root(Value::from_object(cont));
+    let pv = scope.get(h_p);
+    let a_then = scope.vm().roots.atoms.intern("then");
+    let then_fn = get_prop_result(scope.vm(), pv, a_then, None)?;
+    let pv = scope.get(h_p);
+    let cv_fn = scope.get(h_cont);
+    scope.vm().call_value(then_fn, pv, &[cv_fn])
+}
+
+fn make_aggregate_error(vm: &mut Vm, errors: Value) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let h_errs = scope.root(errors);
+    let g = Value::from_object(scope.vm_ref().roots.intrinsics.global_obj);
+    let a_ae = scope.vm().roots.atoms.intern("AggregateError");
+    let ctor = get_prop_result(scope.vm(), g, a_ae, None)?;
+    let msg = scope
+        .vm()
+        .alloc_ascii(b"All promises were rejected")
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let ev = scope.get(h_errs);
+    crate::es2024_wave2::construct_value(scope.vm(), ctor, &[ev, Value::from_string(msg)])
+}
+
+/// Internal combinator step callback:
+/// `this` = shared state array `[remaining_f64, values_arr, cap_resolve, cap_reject, kind_f64]`
+/// `args` = `[index_f64, is_reject_bool, called_box_arr, settled_val]`
+pub fn builtin_promise_comb_callback(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let index = args
+        .first()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as usize;
+    let is_reject = args.get(1).copied().unwrap_or(Value::FALSE) == Value::TRUE;
+    let called_box = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    let val = args.get(3).copied().unwrap_or(Value::UNDEFINED);
+
+    // Per-element alreadyCalled guard
+    let cb_ptr = called_box.as_ptr().unwrap();
+    if array_get(vm, cb_ptr, 0) == Value::TRUE {
+        return Ok(Value::UNDEFINED);
+    }
+    let mut scope = vm.root_scope();
+    let h_state = scope.root(this_val);
+    let h_box = scope.root(called_box);
+    let h_val = scope.root(val);
+    let bp = scope.get_ptr(h_box);
+    array_set(scope.vm(), bp, 0, Value::TRUE)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+
+    let sp = scope.get_ptr(h_state);
+    let kind = array_get(scope.vm_ref(), sp, 4)
+        .as_f64()
+        .unwrap_or(0.0) as u8;
+    let values_arr = array_get(scope.vm_ref(), sp, 1);
+    let h_vals = scope.root(values_arr);
+    let val_live = scope.get(h_val);
+
+    let entry = if kind == 2 {
+        // allSettled: { status: "fulfilled"|"rejected", value|reason }
+        let op = scope.vm_ref().roots.intrinsics.object_proto;
+        let obj = alloc_object_with_proto(scope.vm(), op, 2)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_o = scope.root(Value::from_object(obj));
+        let status_s = scope
+            .vm()
+            .alloc_ascii(if is_reject { b"rejected" } else { b"fulfilled" })
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let a_status = scope.vm().roots.atoms.intern("status");
+        let a_field = scope
+            .vm()
+            .roots
+            .atoms
+            .intern(if is_reject { "reason" } else { "value" });
+        let op_ptr = scope.get_ptr(h_o);
+        put_own_prop_unchecked(scope.vm(), op_ptr, a_status, Value::from_string(status_s))
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let op_ptr = scope.get_ptr(h_o);
+        let vv = scope.get(h_val);
+        put_own_prop_unchecked(scope.vm(), op_ptr, a_field, vv)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        scope.get(h_o)
+    } else {
+        val_live
+    };
+
+    let vp = scope.get_ptr(h_vals);
+    array_set(scope.vm(), vp, index, entry)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+
+    let sp = scope.get_ptr(h_state);
+    let rem = array_get(scope.vm_ref(), sp, 0).as_f64().unwrap_or(1.0) - 1.0;
+    array_set(scope.vm(), sp, 0, Value::from_f64(rem))
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+
+    if rem == 0.0 {
+        let sp = scope.get_ptr(h_state);
+        let cap_res = array_get(scope.vm_ref(), sp, 2);
+        let cap_rej = array_get(scope.vm_ref(), sp, 3);
+        let vals = scope.get(h_vals);
+        if kind == 3 {
+            let err = make_aggregate_error(scope.vm(), vals)?;
+            let _ = scope.vm().call_value(cap_rej, Value::UNDEFINED, &[err])?;
+        } else {
+            let _ = scope.vm().call_value(cap_res, Value::UNDEFINED, &[vals])?;
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn close_iterator_best_effort(vm: &mut Vm, iter_obj: Value) {
+    let mut scope = vm.root_scope();
+    let h_it = scope.root(iter_obj);
+    let a_ret = scope.vm().roots.atoms.intern("return");
+    if let Ok(ret_fn) = get_prop_result(scope.vm(), iter_obj, a_ret, None)
+        && !ret_fn.is_undefined()
+        && !ret_fn.is_null()
+        && is_callable(scope.vm_ref(), ret_fn)
+    {
+        let it = scope.get(h_it);
+        let _ = scope.vm().call_value(ret_fn, it, &[]);
+    }
+}
+
+fn clear_vm_throw(vm: &mut Vm) {
+    if vm.state.status == crate::abi::DISPATCH_THROW {
+        vm.state.status = crate::abi::DISPATCH_OK;
+        vm.state.exception = Value::UNDEFINED;
+        vm.roots.pending_exception = Value::UNDEFINED;
+    }
+}
+
+/// ES2024 §27.2.4.1–5 `Promise.{all, race, allSettled, any}` (kind: 0=all, 1=race, 2=allSettled, 3=any).
+pub fn builtin_promise_combinator_es2024(
+    vm: &mut Vm,
+    ctor: Value,
+    kind: u8,
+    args: &[Value],
+) -> Result<Value, Value> {
+    if !ctor.is_object() {
+        return Err(vm.make_type_error("Promise combinator called on non-object"));
+    }
+    let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_ctor = scope.root(ctor);
+    let h_iter_arg = scope.root(iterable);
+
+    // Step 2: NewPromiseCapability(C) (abrupt throws synchronously)
+    let cap = new_promise_capability(scope.vm(), ctor)?;
+    let h_prom = scope.root(cap.promise);
+    let h_cap_res = scope.root(cap.resolve);
+    let h_cap_rej = scope.root(cap.reject);
+
+    // Macro-like helper: IfAbruptRejectPromise
+    macro_rules! reject_on_err {
+        ($expr:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(reason) => {
+                    clear_vm_throw(scope.vm());
+                    let rej = scope.get(h_cap_rej);
+                    let _ = scope.vm().call_value(rej, Value::UNDEFINED, &[reason]);
+                    clear_vm_throw(scope.vm());
+                    return Ok(scope.get(h_prom));
+                }
+            }
+        };
+    }
+
+    // Step 3: GetPromiseResolve(C) — looked up ONCE before iterating!
+    let c = scope.get(h_ctor);
+    let a_resolve = scope.vm().roots.atoms.intern("resolve");
+    let promise_resolve = reject_on_err!(get_prop_result(scope.vm(), c, a_resolve, None));
+    if !is_callable(scope.vm_ref(), promise_resolve) {
+        let err = scope
+            .vm()
+            .make_type_error("Promise resolve is not a function");
+        let rej = scope.get(h_cap_rej);
+        let _ = scope.vm().call_value(rej, Value::UNDEFINED, &[err]);
+        return Ok(scope.get(h_prom));
+    }
+    let h_pr = scope.root(promise_resolve);
+
+    // Step 4: GetIterator(iterable)
+    let it_arg = scope.get(h_iter_arg);
+    if it_arg.is_null() || it_arg.is_undefined() {
+        let err = scope.vm().make_type_error("iterable is not iterable");
+        let rej = scope.get(h_cap_rej);
+        let _ = scope.vm().call_value(rej, Value::UNDEFINED, &[err]);
+        return Ok(scope.get(h_prom));
+    }
+    let a_sym_iter = scope
+        .vm()
+        .roots
+        .atoms
+        .intern(&symbol_to_prop_key(SYM_ITERATOR));
+    let iter_method = reject_on_err!(get_prop_result(scope.vm(), it_arg, a_sym_iter, None));
+    if !is_callable(scope.vm_ref(), iter_method) {
+        let err = scope.vm().make_type_error("Symbol.iterator is not a function");
+        let rej = scope.get(h_cap_rej);
+        let _ = scope.vm().call_value(rej, Value::UNDEFINED, &[err]);
+        return Ok(scope.get(h_prom));
+    }
+    let it_arg = scope.get(h_iter_arg);
+    let iter_obj = reject_on_err!(scope.vm().call_value(iter_method, it_arg, &[]));
+    if !iter_obj.is_object() {
+        let err = scope.vm().make_type_error("Iterator result is not an object");
+        let rej = scope.get(h_cap_rej);
+        let _ = scope.vm().call_value(rej, Value::UNDEFINED, &[err]);
+        return Ok(scope.get(h_prom));
+    }
+    let h_iter = scope.root(iter_obj);
+    let a_next = scope.vm().roots.atoms.intern("next");
+    let next_fn = reject_on_err!(get_prop_result(scope.vm(), iter_obj, a_next, None));
+    let h_next = scope.root(next_fn);
+
+    let values_arr = alloc_array(scope.vm(), 4, ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_vals = scope.root(Value::from_object(values_arr));
+
+    // Shared state: [remaining (starts at 1), values_arr, cap_res, cap_rej, kind]
+    let state_arr = alloc_array(scope.vm(), 5, ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_state = scope.root(Value::from_object(state_arr));
+    let sp = scope.get_ptr(h_state);
+    let _ = array_set(scope.vm(), sp, 0, Value::from_f64(1.0));
+    let sp = scope.get_ptr(h_state);
+    let vv = scope.get(h_vals);
+    let _ = array_set(scope.vm(), sp, 1, vv);
+    let sp = scope.get_ptr(h_state);
+    let r1 = scope.get(h_cap_res);
+    let _ = array_set(scope.vm(), sp, 2, r1);
+    let sp = scope.get_ptr(h_state);
+    let r2 = scope.get(h_cap_rej);
+    let _ = array_set(scope.vm(), sp, 3, r2);
+    let sp = scope.get_ptr(h_state);
+    let _ = array_set(scope.vm(), sp, 4, Value::from_f64(kind as f64));
+
+    let a_done = scope.vm().roots.atoms.intern("done");
+    let a_value = scope.vm().roots.atoms.intern("value");
+    let a_then = scope.vm().roots.atoms.intern("then");
+    let mut index: usize = 0;
+
+    loop {
+        if (index & 1023) == 1023 {
+            scope.vm().charge_runtime_fuel(1024).map_err(|_| Value::UNDEFINED)?;
+        }
+        let nfn = scope.get(h_next);
+        let it = scope.get(h_iter);
+        let step = reject_on_err!(scope.vm().call_value(nfn, it, &[]));
+        if !step.is_object() {
+            let err = scope.vm().make_type_error("Iterator step result is not an object");
+            let rej = scope.get(h_cap_rej);
+            let _ = scope.vm().call_value(rej, Value::UNDEFINED, &[err]);
+            return Ok(scope.get(h_prom));
+        }
+        let h_step = scope.root(step);
+        let done_v = reject_on_err!(get_prop_result(scope.vm(), step, a_done, None));
+        if unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), done_v) } {
+            break;
+        }
+        let step_v = scope.get(h_step);
+        let next_val = reject_on_err!(get_prop_result(scope.vm(), step_v, a_value, None));
+        let h_nv = scope.root(next_val);
+
+        // From here on, abrupt completion closes the iterator AND rejects cap!
+        let step_res: Result<(), Value> = (|| {
+            if kind != 1 {
+                let vp = scope.get_ptr(h_vals);
+                array_push(scope.vm(), vp, Value::UNDEFINED)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            }
+            let pr = scope.get(h_pr);
+            let c = scope.get(h_ctor);
+            let nv = scope.get(h_nv);
+            let next_promise = scope.vm().call_value(pr, c, &[nv])?;
+            let h_np = scope.root(next_promise);
+
+            let (on_ful, on_rej) = match kind {
+                1 => (scope.get(h_cap_res), scope.get(h_cap_rej)),
+                0 => {
+                    let cbox = alloc_array(scope.vm(), 1, ElementsKind::PackedValues)
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    let h_cb = scope.root(Value::from_object(cbox));
+                    let cp = scope.get_ptr(h_cb);
+                    let _ = array_set(scope.vm(), cp, 0, Value::FALSE);
+                    let st = scope.get(h_state);
+                    let cbv = scope.get(h_cb);
+                    let f = alloc_bound_helper(
+                        scope.vm(),
+                        BuiltinId::PromiseCombCallback,
+                        st,
+                        &[Value::from_f64(index as f64), Value::FALSE, cbv],
+                    )?;
+                    (f, scope.get(h_cap_rej))
+                }
+                2 => {
+                    let cbox = alloc_array(scope.vm(), 1, ElementsKind::PackedValues)
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    let h_cb = scope.root(Value::from_object(cbox));
+                    let cp = scope.get_ptr(h_cb);
+                    let _ = array_set(scope.vm(), cp, 0, Value::FALSE);
+                    let st = scope.get(h_state);
+                    let cbv = scope.get(h_cb);
+                    let f = alloc_bound_helper(
+                        scope.vm(),
+                        BuiltinId::PromiseCombCallback,
+                        st,
+                        &[Value::from_f64(index as f64), Value::FALSE, cbv],
+                    )?;
+                    let h_f = scope.root(f);
+                    let st = scope.get(h_state);
+                    let cbv = scope.get(h_cb);
+                    let r = alloc_bound_helper(
+                        scope.vm(),
+                        BuiltinId::PromiseCombCallback,
+                        st,
+                        &[Value::from_f64(index as f64), Value::TRUE, cbv],
+                    )?;
+                    (scope.get(h_f), r)
+                }
+                _ => {
+                    // any
+                    let cbox = alloc_array(scope.vm(), 1, ElementsKind::PackedValues)
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    let h_cb = scope.root(Value::from_object(cbox));
+                    let cp = scope.get_ptr(h_cb);
+                    let _ = array_set(scope.vm(), cp, 0, Value::FALSE);
+                    let st = scope.get(h_state);
+                    let cbv = scope.get(h_cb);
+                    let r = alloc_bound_helper(
+                        scope.vm(),
+                        BuiltinId::PromiseCombCallback,
+                        st,
+                        &[Value::from_f64(index as f64), Value::TRUE, cbv],
+                    )?;
+                    (scope.get(h_cap_res), r)
+                }
+            };
+            let h_of = scope.root(on_ful);
+            let h_or = scope.root(on_rej);
+            if kind != 1 {
+                let sp = scope.get_ptr(h_state);
+                let rem = array_get(scope.vm_ref(), sp, 0).as_f64().unwrap_or(1.0) + 1.0;
+                array_set(scope.vm(), sp, 0, Value::from_f64(rem))
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            }
+            let np = scope.get(h_np);
+            let then_fn = get_prop_result(scope.vm(), np, a_then, None)?;
+            let np = scope.get(h_np);
+            let ofv = scope.get(h_of);
+            let orv = scope.get(h_or);
+            let _ = scope.vm().call_value(then_fn, np, &[ofv, orv])?;
+            Ok(())
+        })();
+
+        if let Err(reason) = step_res {
+            clear_vm_throw(scope.vm());
+            let it = scope.get(h_iter);
+            close_iterator_best_effort(scope.vm(), it);
+            clear_vm_throw(scope.vm());
+            let rej = scope.get(h_cap_rej);
+            let _ = scope.vm().call_value(rej, Value::UNDEFINED, &[reason]);
+            clear_vm_throw(scope.vm());
+            return Ok(scope.get(h_prom));
+        }
+        index += 1;
+    }
+
+    if kind != 1 {
+        let sp = scope.get_ptr(h_state);
+        let rem = array_get(scope.vm_ref(), sp, 0).as_f64().unwrap_or(1.0) - 1.0;
+        array_set(scope.vm(), sp, 0, Value::from_f64(rem))
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        if rem == 0.0 {
+            let vals = scope.get(h_vals);
+            if kind == 3 {
+                let err = reject_on_err!(make_aggregate_error(scope.vm(), vals));
+                let rej = scope.get(h_cap_rej);
+                let _ = reject_on_err!(scope.vm().call_value(rej, Value::UNDEFINED, &[err]));
+            } else {
+                let res = scope.get(h_cap_res);
+                let _ = reject_on_err!(scope.vm().call_value(res, Value::UNDEFINED, &[vals]));
+            }
+        }
+    }
+    Ok(scope.get(h_prom))
+}

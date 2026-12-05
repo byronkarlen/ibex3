@@ -4,7 +4,8 @@
 //! @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — GC pause telemetry & WeakRef clearing
 
 use crate::cell::{
-    ArrayCell, CellHeader, CellKind, ClosureCell, CollectionCell, FLAG_MARKED, FLAG_WEAK_ENTRIES,
+    ArrayBufferCell, ArrayCell, CellHeader, CellKind, ClosureCell, CollectionCell, FLAG_MARKED,
+    FLAG_WEAK_ENTRIES,
     NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell, SmallValueArrayCell,
     StringSliceCell, TypedArrayCell, UpvalCell, WeakRefCell,
 };
@@ -158,11 +159,16 @@ pub unsafe fn scan_cell_pointers(cage_base: *mut u8, cell: HeapPtr32, v: &mut dy
             v.visit_ptr(&mut nf.props);
             v.visit_ptr(&mut nf.name_str);
         }
-        CellKind::ArrayBuffer => {}
+        CellKind::ArrayBuffer => {
+            let ab = unsafe { &mut *(p as *mut ArrayBufferCell) };
+            v.visit_ptr(&mut ab.proto);
+            v.visit_ptr(&mut ab.props);
+        }
         CellKind::TypedArray => {
             let ta = unsafe { &mut *(p as *mut TypedArrayCell) };
             v.visit_ptr(&mut ta.buffer);
             v.visit_ptr(&mut ta.proto);
+            v.visit_ptr(&mut ta.props);
         }
         CellKind::BigInt => {}
         CellKind::Promise => {
@@ -170,6 +176,7 @@ pub unsafe fn scan_cell_pointers(cage_base: *mut u8, cell: HeapPtr32, v: &mut dy
             v.visit_ptr(&mut pr.proto);
             v.visit_small_value(&mut pr.result);
             v.visit_ptr(&mut pr.reactions);
+            v.visit_ptr(&mut pr.props);
         }
         CellKind::Map | CellKind::Set => {
             let col = unsafe { &mut *(p as *mut CollectionCell) };

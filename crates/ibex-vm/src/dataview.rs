@@ -99,12 +99,17 @@ fn to_index(vm: &mut Vm, v: Value) -> Result<usize, Value> {
 }
 
 fn to_bigint_64(vm: &mut Vm, v: Value) -> Result<u64, Value> {
-    let bi = if v.is_bigint() {
-        read_bigint(vm, v.as_ptr().unwrap())
-    } else if let Some(b) = v.as_bool() {
+    let prim = if v.is_object() {
+        crate::coerce::to_primitive(vm, v, crate::coerce::PrimHint::Number)?
+    } else {
+        v
+    };
+    let bi = if prim.is_bigint() {
+        read_bigint(vm, prim.as_ptr().unwrap())
+    } else if let Some(b) = prim.as_bool() {
         BigIntVal::from_u64(if b { 1 } else { 0 })
-    } else if v.is_string() {
-        let s = unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), v.as_ptr().unwrap()) };
+    } else if prim.is_string() {
+        let s = unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), prim.as_ptr().unwrap()) };
         BigIntVal::parse_str(&s)
             .map_err(|_| vm.make_syntax_error("Cannot convert string to BigInt"))?
     } else {
@@ -209,23 +214,20 @@ pub fn init_dataview_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     }
 
     let tag_s = vm.alloc_ascii(b"DataView")?;
-    let a_tag = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_TO_STRING_TAG));
+    let tag_k = symbol_to_prop_key(SYM_TO_STRING_TAG);
     let p_live = vm.root_at(r_proto).as_ptr().unwrap();
-    put_own_prop_unchecked(vm, p_live, a_tag, Value::from_string(tag_s))?;
+    crate::es2024_wave::def_attrs_oom(vm, p_live, &tag_k, Value::from_string(tag_s), false, false, true)?;
 
     let ctor = alloc_native_fn(vm, BuiltinId::DataViewCtor as u32, "DataView", 0)?;
     let r_ctor = vm.push_root(Value::from_object(ctor));
-    let a_proto = vm.wk.prototype;
-    let a_ctor = vm.roots.atoms.intern("constructor");
     let p_val = vm.root_at(r_proto);
-    put_own_prop_unchecked(vm, vm.root_at(r_ctor).as_ptr().unwrap(), a_proto, p_val)?;
+    crate::es2024_wave::def_attrs_oom(vm, vm.root_at(r_ctor).as_ptr().unwrap(), "prototype", p_val, false, false, false)?;
     let c_val = vm.root_at(r_ctor);
-    put_own_prop_unchecked(vm, vm.root_at(r_proto).as_ptr().unwrap(), a_ctor, c_val)?;
+    crate::es2024_wave::def_attrs_oom(vm, vm.root_at(r_proto).as_ptr().unwrap(), "constructor", c_val, true, false, true)?;
 
-    let a_dv = vm.roots.atoms.intern("DataView");
     let g = vm.roots.intrinsics.global_obj;
     let c_val = vm.root_at(r_ctor);
-    put_own_prop_unchecked(vm, g, a_dv, c_val)?;
+    crate::es2024_wave::def_attrs_oom(vm, g, "DataView", c_val, true, false, true)?;
     vm.pop_roots(r_proto);
     Ok(())
 }

@@ -6,13 +6,47 @@
 //! `ElementsKind::HoleyValues` where holes are represented by `SmallValue::EMPTY` (distinct
 //! from explicitly stored `SmallValue::UNDEFINED`).
 
-use crate::object::value_to_number;
+use crate::array_generic::{
+    elem_delete, elem_get, elem_has, elem_set, require_coercible, to_length,
+};
+use crate::object::{put_own_prop_unchecked, read_own_slot};
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayCell, CellHeader, CellKind, DoubleArrayCell, ElementsKind, OutOfMemory,
+    ArrayCell, CellHeader, CellKind, DoubleArrayCell, ElementsKind, ObjectCell, OutOfMemory,
     SmallValueArrayCell, double_array_size, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
+
+/// Above this index (or when jumping `>= 4x` capacity past `1024`), store elements sparsely
+/// in `ArrayCell.props` so `a[1e8] = 1` never allocates a multi-hundred-MB dense backing buffer.
+const SPARSE_INDEX_THRESHOLD: usize = 65_536;
+
+#[inline]
+fn format_u32_buf(mut n: u32, buf: &mut [u8; 10]) -> &str {
+    let mut i = 10;
+    if n == 0 {
+        buf[9] = b'0';
+        return unsafe { core::str::from_utf8_unchecked(&buf[9..]) };
+    }
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+#[inline]
+fn sparse_lookup(vm: &Vm, props: HeapPtr32, idx: usize) -> Option<crate::shape::PropDesc> {
+    if props.is_null() || idx >= u32::MAX as usize {
+        return None;
+    }
+    let mut buf = [0u8; 10];
+    let key = format_u32_buf(idx as u32, &mut buf);
+    let atom = *vm.roots.atoms.by_name.get(key)?;
+    let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+    vm.shapes.lookup(ps, atom)
+}
 
 pub fn alloc_array(
     vm: &mut Vm,
@@ -76,23 +110,33 @@ pub fn array_has(vm: &Vm, arr_ptr: HeapPtr32, idx: usize) -> bool {
     let raw = vm.heap.ptr_to_raw(arr_ptr);
     let arr = unsafe { &*(raw as *const ArrayCell) };
     let len = arr.header.extra as usize;
-    if idx >= len || arr.storage.is_null() {
+    if idx >= len {
         return false;
     }
-    let st_raw = vm.heap.ptr_to_raw(arr.storage);
-    if arr.header.aux() == (ElementsKind::PackedDouble as u16) {
-        let da = unsafe { &*(st_raw as *const DoubleArrayCell) };
-        idx < da.len as usize
-    } else {
-        let sva = unsafe { &*(st_raw as *const SmallValueArrayCell) };
-        if idx >= sva.len as usize {
-            return false;
+    if !arr.storage.is_null() {
+        let st_raw = vm.heap.ptr_to_raw(arr.storage);
+        if arr.header.aux() == (ElementsKind::PackedDouble as u16) {
+            let da = unsafe { &*(st_raw as *const DoubleArrayCell) };
+            if idx < da.len as usize {
+                return true;
+            }
+        } else {
+            let sva = unsafe { &*(st_raw as *const SmallValueArrayCell) };
+            if idx < sva.len as usize {
+                let sv = unsafe {
+                    *(st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
+                        .add(idx)
+                };
+                if sv != SmallValue::EMPTY {
+                    return true;
+                }
+            }
         }
-        let sv = unsafe {
-            *(st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(idx)
-        };
-        sv != SmallValue::EMPTY
     }
+    if !arr.props.is_null() {
+        return sparse_lookup(vm, arr.props, idx).is_some();
+    }
+    false
 }
 
 /// Delete an array element at `idx`, creating a hole (`SmallValue::EMPTY`) without shrinking `length`.
@@ -106,11 +150,19 @@ pub fn array_delete(vm: &mut Vm, arr_ptr: HeapPtr32, idx: usize) -> Result<bool,
     }
     let saved = vm.push_root(Value::from_object(arr_ptr));
     if kind == (ElementsKind::PackedDouble as u16) {
-        array_transition_double_to_values(vm, arr_ptr, ElementsKind::HoleyValues, len)?;
+        let cap = unsafe {
+            let arr = &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell);
+            if arr.storage.is_null() {
+                0
+            } else {
+                (*(vm.heap.ptr_to_raw(arr.storage) as *const DoubleArrayCell)).header.extra as usize
+            }
+        };
+        array_transition_double_to_values(vm, arr_ptr, ElementsKind::HoleyValues, len.min(cap))?;
     }
     let arr_live = vm.root_at(saved).as_ptr().unwrap();
     vm.pop_roots(saved);
-    unsafe {
+    let props_ptr = unsafe {
         let arr = &mut *(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell);
         arr.header = CellHeader::new(
             CellKind::Array,
@@ -126,6 +178,14 @@ pub fn array_delete(vm: &mut Vm, arr_ptr: HeapPtr32, idx: usize) -> Result<bool,
                     .add(idx) = SmallValue::EMPTY;
             }
         }
+        arr.props
+    };
+    if !props_ptr.is_null() && idx < u32::MAX as usize {
+        let mut buf = [0u8; 10];
+        let key = format_u32_buf(idx as u32, &mut buf);
+        if let Some(&atom) = vm.roots.atoms.by_name.get(key) {
+            let _ = crate::object::delete_prop_by_atom(vm, Value::from_object(props_ptr), atom);
+        }
     }
     Ok(true)
 }
@@ -135,37 +195,44 @@ pub fn array_get(vm: &Vm, arr_ptr: HeapPtr32, idx: usize) -> Value {
     let raw = vm.heap.ptr_to_raw(arr_ptr);
     let arr = unsafe { &*(raw as *const ArrayCell) };
     let len = arr.header.extra as usize;
-    if idx >= len || arr.storage.is_null() {
+    if idx >= len {
         return Value::UNDEFINED;
     }
-    let st_raw = vm.heap.ptr_to_raw(arr.storage);
-    match arr.header.aux() {
-        0 => {
-            let da = unsafe { &*(st_raw as *const DoubleArrayCell) };
-            if idx >= da.len as usize {
-                return Value::UNDEFINED;
+    if !arr.storage.is_null() {
+        let st_raw = vm.heap.ptr_to_raw(arr.storage);
+        match arr.header.aux() {
+            0 => {
+                let da = unsafe { &*(st_raw as *const DoubleArrayCell) };
+                if idx < da.len as usize {
+                    let d = unsafe {
+                        *(st_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *const f64)
+                            .add(idx)
+                    };
+                    return Value::from_f64(d);
+                }
             }
-            let d = unsafe {
-                *(st_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *const f64).add(idx)
-            };
-            Value::from_f64(d)
-        }
-        _ => {
-            let sva = unsafe { &*(st_raw as *const SmallValueArrayCell) };
-            if idx >= sva.len as usize {
-                return Value::UNDEFINED;
-            }
-            let sv = unsafe {
-                *(st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
-                    .add(idx)
-            };
-            if sv == SmallValue::EMPTY {
-                Value::UNDEFINED
-            } else {
-                vm.unpack_small_value(sv)
+            _ => {
+                let sva = unsafe { &*(st_raw as *const SmallValueArrayCell) };
+                if idx < sva.len as usize {
+                    let sv = unsafe {
+                        *(st_raw.add(core::mem::size_of::<SmallValueArrayCell>())
+                            as *const SmallValue)
+                            .add(idx)
+                    };
+                    if sv != SmallValue::EMPTY {
+                        return vm.unpack_small_value(sv);
+                    }
+                }
             }
         }
     }
+    if !arr.props.is_null()
+        && let Some(desc) = sparse_lookup(vm, arr.props, idx)
+        && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
+    {
+        return read_own_slot(vm, arr.props, desc.slot);
+    }
+    Value::UNDEFINED
 }
 
 fn array_transition_double_to_values(
@@ -295,7 +362,15 @@ pub fn array_set(
             } else {
                 ElementsKind::PackedValues
             };
-            array_transition_double_to_values(vm, arr_ptr, new_kind, idx + 1)?;
+            let cap_now = unsafe {
+                let st = (*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell)).storage;
+                (*(vm.heap.ptr_to_raw(st) as *const DoubleArrayCell)).header.extra as usize
+            };
+            let is_sparse = idx >= cap_now
+                && (idx >= SPARSE_INDEX_THRESHOLD
+                    || (idx >= 1024 && idx >= cap_now.saturating_mul(4)));
+            let target_cap = if is_sparse { cap_now } else { idx + 1 };
+            array_transition_double_to_values(vm, arr_ptr, new_kind, target_cap)?;
         }
     }
 
@@ -308,6 +383,32 @@ pub fn array_set(
             .extra as usize
     };
     if idx >= cap {
+        if idx >= SPARSE_INDEX_THRESHOLD || (idx >= 1024 && idx >= cap.saturating_mul(4)) {
+            let mut buf = [0u8; 10];
+            let atom = if idx < u32::MAX as usize {
+                vm.roots.atoms.intern(format_u32_buf(idx as u32, &mut buf))
+            } else {
+                vm.roots.atoms.intern(&idx.to_string())
+            };
+            let val_live = vm.root_at(saved + 1);
+            let arr_live = vm.root_at(saved).as_ptr().unwrap();
+            put_own_prop_unchecked(vm, arr_live, atom, val_live)?;
+            let arr_live = vm.root_at(saved).as_ptr().unwrap();
+            if idx < u32::MAX as usize {
+                unsafe {
+                    let arr = &mut *(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell);
+                    let new_len = arr.header.extra.max((idx + 1) as u32);
+                    arr.header = CellHeader::new(
+                        CellKind::Array,
+                        0,
+                        ElementsKind::HoleyValues as u16,
+                        new_len,
+                    );
+                }
+            }
+            vm.pop_roots(saved);
+            return Ok(());
+        }
         let new_cap = (idx + 1).next_power_of_two().max(4) as u32;
         let new_st = vm.alloc_gc(sv_array_size(new_cap))?;
         let arr_live = vm.root_at(saved).as_ptr().unwrap();
@@ -416,7 +517,7 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) {
         }
         return;
     }
-    unsafe {
+    let props_ptr = unsafe {
         let arr = &mut *(vm.heap.ptr_to_raw(arr_ptr) as *mut ArrayCell);
         arr.header.extra = new_len;
         if !arr.storage.is_null() {
@@ -441,29 +542,35 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) {
                 }
             }
         }
+        arr.props
+    };
+    if !props_ptr.is_null() && new_len < old_len {
+        let ps = unsafe { (*(vm.heap.ptr_to_raw(props_ptr) as *const ObjectCell)).header.extra };
+        let keys = vm.shapes.own_keys_in_order(ps);
+        let to_del: Vec<u32> = keys
+            .into_iter()
+            .filter_map(|(atom, _)| {
+                let i = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))?;
+                (i >= new_len).then_some(atom)
+            })
+            .collect();
+        if !to_del.is_empty() {
+            let saved = vm.push_root(Value::from_object(props_ptr));
+            for atom in to_del {
+                let pv = vm.root_at(saved);
+                let _ = crate::object::delete_prop_by_atom(vm, pv, atom);
+            }
+            vm.pop_roots(saved);
+        }
     }
 }
 
-fn rel_idx(vm: &Vm, arg: Option<Value>, default: i64, len: i64) -> i64 {
-    let Some(v) = arg else {
-        return default;
-    };
-    if v.is_undefined() {
-        return default;
+fn rel_idx_fallible(vm: &mut Vm, arg: Value, default: i64, len: i64) -> Result<i64, Value> {
+    if arg.is_undefined() {
+        return Ok(default);
     }
-    let n = value_to_number(vm, v);
-    if n.is_nan() {
-        return 0;
-    }
-    if n.is_infinite() {
-        return if n.is_sign_negative() { 0 } else { len };
-    }
-    let k = n.trunc() as i64;
-    if k < 0 {
-        (len + k).max(0)
-    } else {
-        k.min(len)
-    }
+    let n = crate::coerce::to_number(vm, arg)?;
+    Ok(clamp_rel(n, len))
 }
 
 /// `Array.prototype.copyWithin(target, start = 0, end = this.length)`.
@@ -472,18 +579,20 @@ pub fn builtin_array_copy_within(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
-        return Err(vm.make_type_error("Array.prototype.copyWithin called on null or undefined"));
-    };
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::Array) {
-        return Ok(this_val);
-    }
-    let saved = vm.push_root(this_val);
-    let len = array_len(vm, ptr) as i64;
-    let mut to = rel_idx(vm, args.first().copied(), 0, len);
-    let mut from = rel_idx(vm, args.get(1).copied(), 0, len);
-    let end = rel_idx(vm, args.get(2).copied(), len, len);
+    let this_obj = require_coercible(vm, this_val, "copyWithin")?;
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_obj);
+    let h_a0 = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let h_a1 = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let h_a2 = scope.root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
+    let tv = scope.get(h_this);
+    let len = to_length(scope.vm(), tv)? as i64;
+    let a0 = scope.get(h_a0);
+    let mut to = rel_idx_fallible(scope.vm(), a0, 0, len)?;
+    let a1 = scope.get(h_a1);
+    let mut from = rel_idx_fallible(scope.vm(), a1, 0, len)?;
+    let a2 = scope.get(h_a2);
+    let end = rel_idx_fallible(scope.vm(), a2, len, len)?;
     let mut count = (end - from).min(len - to).max(0);
     let direction: i64 = if from < to && to < from + count {
         from += count - 1;
@@ -493,67 +602,45 @@ pub fn builtin_array_copy_within(
         1
     };
     while count > 0 {
-        let p = vm.root_at(saved).as_ptr().unwrap();
-        if array_has(vm, p, from as usize) {
-            let v = array_get(vm, p, from as usize);
-            array_set(vm, p, to as usize, v).map_err(|_| vm.make_range_error("Out of memory"))?;
+        let tv = scope.get(h_this);
+        if elem_has(scope.vm(), tv, from as u64)? {
+            let tv = scope.get(h_this);
+            let v = elem_get(scope.vm(), tv, from as u64)?;
+            let tv = scope.get(h_this);
+            elem_set(scope.vm(), tv, to as u64, v)?;
         } else {
-            array_delete(vm, p, to as usize).map_err(|_| vm.make_range_error("Out of memory"))?;
+            let tv = scope.get(h_this);
+            elem_delete(scope.vm(), tv, to as u64)?;
         }
         from += direction;
         to += direction;
         count -= 1;
     }
-    let out = vm.root_at(saved);
-    vm.pop_roots(saved);
-    Ok(out)
+    Ok(scope.get(h_this))
 }
 
 /// `Array.prototype.fill(value, start = 0, end = this.length)` with full negative-index clamping.
 pub fn builtin_array_fill(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    if this_val.is_null() || this_val.is_undefined() {
-        return Err(vm.make_type_error("Array.prototype.fill called on null or undefined"));
-    }
-    let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
-        return Ok(this_val);
-    };
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::Array) {
-        return Ok(this_val);
-    }
-    let saved = vm.push_root(this_val);
-    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let r_val = vm.push_root(val);
-    let r_start = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let r_end = vm.push_root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
-    let len = array_len(vm, ptr) as i64;
-    let start_arg = vm.root_at(r_start);
-    let start = if start_arg.is_undefined() {
-        0
-    } else {
-        let n = crate::coerce::to_number(vm, start_arg).inspect_err(|_| vm.pop_roots(saved))?;
-        clamp_rel(n, len)
-    };
-    let end_arg = vm.root_at(r_end);
-    let end = if end_arg.is_undefined() {
-        len
-    } else {
-        let n = crate::coerce::to_number(vm, end_arg).inspect_err(|_| vm.pop_roots(saved))?;
-        clamp_rel(n, len)
-    };
+    let this_obj = require_coercible(vm, this_val, "fill")?;
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_obj);
+    let h_val = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let h_start = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let h_end = scope.root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
+    let tv = scope.get(h_this);
+    let len = to_length(scope.vm(), tv)? as i64;
+    let start_arg = scope.get(h_start);
+    let start = rel_idx_fallible(scope.vm(), start_arg, 0, len)?;
+    let end_arg = scope.get(h_end);
+    let end = rel_idx_fallible(scope.vm(), end_arg, len, len)?;
     if start < end {
-        for i in (start as usize)..(end as usize) {
-            let p = vm.root_at(saved).as_ptr().unwrap();
-            let v = vm.root_at(r_val);
-            array_set(vm, p, i, v).map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("Out of memory")
-            })?;
+        for i in (start as u64)..(end as u64) {
+            let tv = scope.get(h_this);
+            let v = scope.get(h_val);
+            elem_set(scope.vm(), tv, i, v)?;
         }
     }
-    let out = vm.root_at(saved);
-    vm.pop_roots(saved);
-    Ok(out)
+    Ok(scope.get(h_this))
 }
 
 #[inline]
@@ -574,35 +661,17 @@ pub fn builtin_array_to_spliced(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    if this_val.is_null() || this_val.is_undefined() {
-        return Err(vm.make_type_error("Array.prototype.toSpliced called on null or undefined"));
-    }
-    let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
-        return Err(vm.make_type_error("Array.prototype.toSpliced called on non-object"));
-    };
-    let saved = vm.push_root(this_val);
-    let arg_base = vm.roots.handles.len();
-    for &a in args {
-        vm.push_root(a);
-    }
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    let len = if hdr.kind() == Some(CellKind::Array) {
-        array_len(vm, ptr) as i64
-    } else {
-        let lv = crate::object::get_prop_result(vm, vm.root_at(saved), vm.wk.length, None)
-            .inspect_err(|_| vm.pop_roots(saved))?;
-        let ln = crate::coerce::to_number(vm, lv).inspect_err(|_| vm.pop_roots(saved))?;
-        if ln.is_nan() || ln <= 0.0 {
-            0
-        } else {
-            ln.trunc().min(10_000_000.0) as i64
-        }
-    };
+    let this_obj = require_coercible(vm, this_val, "toSpliced")?;
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_obj);
+    let h_args = scope.root_slice(args);
+    let tv = scope.get(h_this);
+    let len = to_length(scope.vm(), tv)? as i64;
     let actual_start = if args.is_empty() {
         0usize
     } else {
-        let n = crate::coerce::to_number(vm, vm.root_at(arg_base))
-            .inspect_err(|_| vm.pop_roots(saved))?;
+        let a0 = scope.slice_get(h_args, 0);
+        let n = crate::coerce::to_number(scope.vm(), a0)?;
         clamp_rel(n, len) as usize
     };
     let insert_count = args.len().saturating_sub(2);
@@ -611,8 +680,8 @@ pub fn builtin_array_to_spliced(
     } else if args.len() == 1 {
         (len as usize).saturating_sub(actual_start)
     } else {
-        let n = crate::coerce::to_number(vm, vm.root_at(arg_base + 1))
-            .inspect_err(|_| vm.pop_roots(saved))?;
+        let a1 = scope.slice_get(h_args, 1);
+        let n = crate::coerce::to_number(scope.vm(), a1)?;
         let rem = (len as usize).saturating_sub(actual_start) as i64;
         if n.is_nan() || n <= 0.0 {
             0
@@ -622,107 +691,71 @@ pub fn builtin_array_to_spliced(
             (n.trunc() as i64).clamp(0, rem) as usize
         }
     };
-    let new_len = (len as usize) - skip_count + insert_count;
-    let out = alloc_array(vm, new_len.max(4), ElementsKind::PackedValues).map_err(|_| {
-        vm.pop_roots(saved);
-        vm.make_range_error("Out of memory")
-    })?;
-    let r_out = vm.push_root(Value::from_object(out));
-    let is_arr = hdr.kind() == Some(CellKind::Array);
-    let read_elem = |vm: &mut Vm, idx: usize| -> Result<Value, Value> {
-        let src = vm.root_at(saved);
-        if is_arr {
-            Ok(array_get(vm, src.as_ptr().unwrap(), idx))
-        } else {
-            let atom = vm.roots.atoms.intern(&idx.to_string());
-            crate::object::get_prop_result(vm, src, atom, None)
-        }
-    };
+    let new_len = (len as u64) - (skip_count as u64) + (insert_count as u64);
+    if new_len > crate::array_generic::MAX_SAFE_INT {
+        return Err(scope.vm().make_type_error("Invalid array length"));
+    }
+    if new_len > u32::MAX as u64 {
+        return Err(scope.vm().make_range_error("Invalid array length"));
+    }
+    let out = alloc_array(scope.vm(), (new_len as usize).clamp(4, 1024), ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_out = scope.root(Value::from_object(out));
     for i in 0..actual_start {
-        let v = read_elem(vm, i).inspect_err(|_| vm.pop_roots(saved))?;
-        array_push(vm, vm.root_at(r_out).as_ptr().unwrap(), v).map_err(|_| {
-            vm.pop_roots(saved);
-            vm.make_range_error("Out of memory")
-        })?;
+        let tv = scope.get(h_this);
+        let v = elem_get(scope.vm(), tv, i as u64)?;
+        let o = scope.get_ptr(h_out);
+        array_push(scope.vm(), o, v).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     }
     for j in 0..insert_count {
-        let v = vm.root_at(arg_base + 2 + j);
-        array_push(vm, vm.root_at(r_out).as_ptr().unwrap(), v).map_err(|_| {
-            vm.pop_roots(saved);
-            vm.make_range_error("Out of memory")
-        })?;
+        let v = scope.slice_get(h_args, 2 + j);
+        let o = scope.get_ptr(h_out);
+        array_push(scope.vm(), o, v).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     }
     for i in (actual_start + skip_count)..(len as usize) {
-        let v = read_elem(vm, i).inspect_err(|_| vm.pop_roots(saved))?;
-        array_push(vm, vm.root_at(r_out).as_ptr().unwrap(), v).map_err(|_| {
-            vm.pop_roots(saved);
-            vm.make_range_error("Out of memory")
-        })?;
+        let tv = scope.get(h_this);
+        let v = elem_get(scope.vm(), tv, i as u64)?;
+        let o = scope.get_ptr(h_out);
+        array_push(scope.vm(), o, v).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     }
-    let res = vm.root_at(r_out);
-    vm.pop_roots(saved);
-    Ok(res)
+    Ok(scope.get(h_out))
 }
 
 /// `Array.prototype.with(index, value)` — ES2023 non-mutating element replacement.
 pub fn builtin_array_with(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    if this_val.is_null() || this_val.is_undefined() {
-        return Err(vm.make_type_error("Array.prototype.with called on null or undefined"));
-    }
-    let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
-        return Err(vm.make_type_error("Array.prototype.with called on non-object"));
-    };
-    let saved = vm.push_root(this_val);
-    let r_idx = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
-    let r_val = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    let is_arr = hdr.kind() == Some(CellKind::Array);
-    let len = if is_arr {
-        array_len(vm, ptr) as i64
-    } else {
-        let lv = crate::object::get_prop_result(vm, vm.root_at(saved), vm.wk.length, None)
-            .inspect_err(|_| vm.pop_roots(saved))?;
-        let ln = crate::coerce::to_number(vm, lv).inspect_err(|_| vm.pop_roots(saved))?;
-        if ln.is_nan() || ln <= 0.0 {
-            0
-        } else {
-            ln.trunc().min(10_000_000.0) as i64
-        }
-    };
-    let rel_n = crate::coerce::to_number(vm, vm.root_at(r_idx))
-        .inspect_err(|_| vm.pop_roots(saved))?;
+    let this_obj = require_coercible(vm, this_val, "with")?;
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_obj);
+    let h_idx = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let h_val = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let tv = scope.get(h_this);
+    let len = to_length(scope.vm(), tv)? as i64;
+    let idx_v = scope.get(h_idx);
+    let rel_n = crate::coerce::to_number(scope.vm(), idx_v)?;
     if rel_n.is_infinite() {
-        vm.pop_roots(saved);
-        return Err(vm.make_range_error("Invalid index"));
+        return Err(scope.vm().make_range_error("Invalid index"));
     }
     let rel = if rel_n.is_nan() { 0i64 } else { rel_n.trunc() as i64 };
     let actual = if rel >= 0 { rel } else { len + rel };
     if actual < 0 || actual >= len {
-        vm.pop_roots(saved);
-        return Err(vm.make_range_error("Invalid index"));
+        return Err(scope.vm().make_range_error("Invalid index"));
     }
-    let actual = actual as usize;
-    let out = alloc_array(vm, (len as usize).max(4), ElementsKind::PackedValues).map_err(|_| {
-        vm.pop_roots(saved);
-        vm.make_range_error("Out of memory")
-    })?;
-    let r_out = vm.push_root(Value::from_object(out));
-    for i in 0..(len as usize) {
+    if len > u32::MAX as i64 {
+        return Err(scope.vm().make_range_error("Invalid array length"));
+    }
+    let actual = actual as u64;
+    let out = alloc_array(scope.vm(), (len as usize).clamp(4, 1024), ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_out = scope.root(Value::from_object(out));
+    for i in 0..(len as u64) {
         let v = if i == actual {
-            vm.root_at(r_val)
-        } else if is_arr {
-            array_get(vm, vm.root_at(saved).as_ptr().unwrap(), i)
+            scope.get(h_val)
         } else {
-            let atom = vm.roots.atoms.intern(&i.to_string());
-            crate::object::get_prop_result(vm, vm.root_at(saved), atom, None)
-                .inspect_err(|_| vm.pop_roots(saved))?
+            let tv = scope.get(h_this);
+            elem_get(scope.vm(), tv, i)?
         };
-        array_push(vm, vm.root_at(r_out).as_ptr().unwrap(), v).map_err(|_| {
-            vm.pop_roots(saved);
-            vm.make_range_error("Out of memory")
-        })?;
+        let o = scope.get_ptr(h_out);
+        array_push(scope.vm(), o, v).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     }
-    let res = vm.root_at(r_out);
-    vm.pop_roots(saved);
-    Ok(res)
+    Ok(scope.get(h_out))
 }

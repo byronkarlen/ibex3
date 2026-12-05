@@ -156,7 +156,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 &[dst],
             ),
             Expression::NullLiteral(_) => self.emit(Opcode::LoadNull, &[dst]),
-            Expression::StringLiteral(s) => self.string(dst, &s.value.display().to_string()),
+            Expression::StringLiteral(s) => self.string_wtf8(dst, s.value.as_bytes()),
             Expression::BigIntLiteral(n) => {
                 let base = self.alloc_n(3)?;
                 self.get_global(base, "BigInt")?;
@@ -167,7 +167,7 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::RegExpLiteral(r) => {
                 let pat_str = r.regex.pattern.text.as_str();
                 let flg_str = r.regex.flags.to_string();
-                validate_regexp_literal(pat_str, &flg_str)?;
+                crate::regexp_validate::validate_regexp_literal(pat_str, &flg_str)?;
                 let mark = self.mark();
                 let pat = self.alloc()?;
                 self.string(pat, pat_str);
@@ -287,26 +287,20 @@ impl<'a> Lower<'_, '_, 'a> {
                 if self.is_resumable() && t.expressions.iter().any(expr_suspends) {
                     self.resumable_template(t, dst)?;
                 } else {
-                    self.string(
-                        dst,
-                        &t.quasis[0]
-                            .value
-                            .cooked
-                            .map(|s| s.display().to_string())
-                            .unwrap_or_else(|| t.quasis[0].value.raw.to_string()),
-                    );
+                    if let Some(c) = t.quasis[0].value.cooked {
+                        self.string_wtf8(dst, c.as_bytes());
+                    } else {
+                        self.string(dst, t.quasis[0].value.raw.as_str());
+                    }
                     for (index, expression) in t.expressions.iter().enumerate() {
                         let value = self.expr(expression)?;
                         self.emit(Opcode::Add, &[dst, dst, value]);
                         self.release(mark);
-                        let text = t.quasis[index + 1]
-                            .value
-                            .cooked
-                            .map(|s| s.display().to_string())
-                            .unwrap_or_else(|| t.quasis[index + 1].value.raw.to_string());
-                        if !text.is_empty() {
+                        let q = &t.quasis[index + 1].value;
+                        let bytes = q.cooked.map(|s| s.as_bytes()).unwrap_or(q.raw.as_bytes());
+                        if !bytes.is_empty() {
                             let text_reg = self.alloc()?;
-                            self.string(text_reg, &text);
+                            self.string_wtf8(text_reg, bytes);
                             self.emit(Opcode::Add, &[dst, dst, text_reg]);
                             self.release(mark);
                         }
@@ -438,12 +432,20 @@ impl<'a> Lower<'_, '_, 'a> {
         if expression.operator.as_str() == "delete" {
             match crate::ts::unwrap_parens_and_ts(&expression.argument) {
                 Expression::StaticMemberExpression(e) => {
-                    let obj = self.expr(&e.object)?;
-                    let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
-                    self.emit(Opcode::DeleteById, &[dst, obj, a, b]);
+                    if matches!(crate::ts::unwrap_parens_and_ts(&e.object), Expression::Super(_)) {
+                        self.throw_error("ReferenceError", "Unsupported reference to 'super'")?;
+                    } else {
+                        let obj = self.expr(&e.object)?;
+                        let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
+                        self.emit(Opcode::DeleteById, &[dst, obj, a, b]);
+                    }
                 }
                 Expression::ComputedMemberExpression(e) => {
-                    if self.is_resumable() && expr_suspends(&e.expression) {
+                    if matches!(crate::ts::unwrap_parens_and_ts(&e.object), Expression::Super(_)) {
+                        let key = self.expr(&e.expression)?;
+                        self.call_builtin(key, 549, &[key])?;
+                        self.throw_error("ReferenceError", "Unsupported reference to 'super'")?;
+                    } else if self.is_resumable() && expr_suspends(&e.expression) {
                         let sm = self.spill_mark();
                         let obj = self.expr(&e.object)?;
                         let obj_slot = self.spill(obj)?;
@@ -656,7 +658,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let tmp = self.alloc()?;
         for q in &t.quasi.quasis {
             if let Some(c) = q.value.cooked {
-                self.string(tmp, &c.display().to_string());
+                self.string_wtf8(tmp, c.as_bytes());
             } else {
                 self.emit(Opcode::LoadUndef, &[tmp]);
             }
@@ -736,6 +738,22 @@ impl<'a> Lower<'_, '_, 'a> {
             return Ok(());
         }
         let place = self.place(&expression.left)?;
+        match place {
+            Place::Property(obj, Key::Register(key_reg)) => {
+                let ok = self.ir.label();
+                let bad = self.ir.label();
+                self.branch_nullish(obj, bad)?;
+                self.ir.jump(ok);
+                self.ir.bind(bad);
+                self.throw_internal_type_error("Cannot read properties of null or undefined")?;
+                self.ir.bind(ok);
+                self.call_builtin(key_reg, 549, &[key_reg])?;
+            }
+            Place::SuperProperty(Key::Register(key_reg)) => {
+                self.call_builtin(key_reg, 549, &[key_reg])?;
+            }
+            _ => {}
+        }
         let old = self.alloc()?;
         self.load_place(old, &place)?;
         if let Some(operator) = expression.operator.to_logical_operator() {
@@ -768,6 +786,22 @@ impl<'a> Lower<'_, '_, 'a> {
 
     pub fn update(&mut self, expression: &UpdateExpression<'a>, dst: u8) -> Result<()> {
         let place = self.simple_place(&expression.argument)?;
+        match place {
+            Place::Property(obj, Key::Register(key_reg)) => {
+                let ok = self.ir.label();
+                let bad = self.ir.label();
+                self.branch_nullish(obj, bad)?;
+                self.ir.jump(ok);
+                self.ir.bind(bad);
+                self.throw_internal_type_error("Cannot read properties of null or undefined")?;
+                self.ir.bind(ok);
+                self.call_builtin(key_reg, 549, &[key_reg])?;
+            }
+            Place::SuperProperty(Key::Register(key_reg)) => {
+                self.call_builtin(key_reg, 549, &[key_reg])?;
+            }
+            _ => {}
+        }
         let old = self.alloc()?;
         self.load_place(old, &place)?;
         let value = self.alloc()?;
@@ -781,11 +815,13 @@ impl<'a> Lower<'_, '_, 'a> {
         if numeric {
             self.emit(Opcode::AddI8N, &[value, old, delta as u8]);
         } else {
-            let zero = self.alloc()?;
-            self.number(zero, 0.0)?;
-            self.emit(Opcode::Sub, &[old, old, zero]);
-            self.number(zero, -(delta as f64))?;
-            self.emit(Opcode::Sub, &[value, old, zero]);
+            let d_reg = self.alloc()?;
+            if !expression.prefix {
+                self.number(d_reg, 0.0)?;
+                self.call_builtin(old, 550, &[old, d_reg])?;
+            }
+            self.number(d_reg, delta as f64)?;
+            self.call_builtin(value, 550, &[old, d_reg])?;
         }
         self.store_place(&place, value)?;
         self.mov(dst, if expression.prefix { value } else { old });
@@ -956,279 +992,5 @@ impl<'a> Lower<'_, '_, 'a> {
             self.ir.bind(end);
         }
         Ok(())
-    }
-}
-
-fn validate_regexp_literal(pattern: &str, flags: &str) -> Result<()> {
-    let unicode = flags.contains('u') || flags.contains('v');
-    let v_mode = flags.contains('v');
-    let bytes = pattern.as_bytes();
-    let mut i = 0usize;
-    let mut in_class = false;
-    // Inside `[...]`: 0 = none / just finished range, 1 = single atom, 2 = class escape (\d/\w/\s/\p)
-    let mut class_prev: u8 = 0;
-    let mut expecting_range_rhs = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i += 1;
-            if i >= bytes.len() {
-                break;
-            }
-            let esc = bytes[i];
-            let mut is_class_escape = matches!(esc, b'd' | b'D' | b'w' | b'W' | b's' | b'S');
-            if unicode && (esc == b'p' || esc == b'P') {
-                if i + 1 >= bytes.len() || bytes[i + 1] != b'{' {
-                    return Err(CompileError::new(
-                        "Invalid Unicode property escape in RegExp literal",
-                    ));
-                }
-                let start = i + 2;
-                let Some(rel_end) = bytes[start..].iter().position(|&c| c == b'}') else {
-                    return Err(CompileError::new(
-                        "Unterminated Unicode property escape in RegExp literal",
-                    ));
-                };
-                let expr = &pattern[start..start + rel_end];
-                if !is_valid_unicode_property_expr(expr, v_mode) {
-                    return Err(CompileError::new(format!(
-                        "Invalid Unicode property escape `\\p{{{expr}}}`"
-                    )));
-                }
-                i = start + rel_end + 1;
-                is_class_escape = true;
-            } else if unicode && esc == b'u' && bytes.get(i + 1) == Some(&b'{') {
-                if let Some(rel_end) = bytes[i + 2..].iter().position(|&c| c == b'}') {
-                    i = i + 2 + rel_end + 1;
-                } else {
-                    i += 1;
-                }
-            } else if esc == b'u' && i + 4 < bytes.len() {
-                i += 5;
-            } else if esc == b'x' && i + 2 < bytes.len() {
-                i += 3;
-            } else if esc == b'c' && i + 1 < bytes.len() {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            if in_class {
-                if expecting_range_rhs {
-                    if unicode && is_class_escape {
-                        return Err(CompileError::new(
-                            "Invalid character class range in RegExp literal",
-                        ));
-                    }
-                    expecting_range_rhs = false;
-                    class_prev = 0;
-                } else {
-                    class_prev = if is_class_escape { 2 } else { 1 };
-                }
-            }
-            continue;
-        }
-        if b == b'[' && !in_class {
-            in_class = true;
-            class_prev = 0;
-            expecting_range_rhs = false;
-            i += 1;
-            if bytes.get(i) == Some(&b'^') {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b']' && in_class {
-            in_class = false;
-            class_prev = 0;
-            expecting_range_rhs = false;
-            i += 1;
-            continue;
-        }
-        if in_class {
-            if b == b'-'
-                && !expecting_range_rhs
-                && class_prev != 0
-                && bytes.get(i + 1) != Some(&b']')
-            {
-                if unicode && class_prev == 2 {
-                    return Err(CompileError::new(
-                        "Invalid character class range in RegExp literal",
-                    ));
-                }
-                expecting_range_rhs = true;
-                i += 1;
-                continue;
-            }
-            if expecting_range_rhs {
-                expecting_range_rhs = false;
-                class_prev = 0;
-            } else {
-                class_prev = 1;
-            }
-            // Advance one UTF-8 char
-            let ch_len = pattern[i..].chars().next().map_or(1, char::len_utf8);
-            i += ch_len;
-            continue;
-        }
-        if !in_class && b == b'(' && i + 2 < bytes.len() && bytes[i + 1] == b'?' && bytes[i + 2] == b'<' {
-            let next = bytes.get(i + 3).copied();
-            if next == Some(b'>') {
-                return Err(CompileError::new(
-                    "Invalid empty capture group name in RegExp literal",
-                ));
-            }
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
-fn is_valid_unicode_property_expr(expr: &str, v_mode: bool) -> bool {
-    if expr.is_empty() {
-        return false;
-    }
-    if let Some((name, value)) = expr.split_once('=') {
-        if value.is_empty() {
-            return false;
-        }
-        return matches!(
-            name,
-            "General_Category" | "gc" | "Script" | "sc" | "Script_Extensions" | "scx"
-        );
-    }
-    if expr.starts_with("In") {
-        return false;
-    }
-    if matches!(
-        expr,
-        "General_Category" | "gc" | "Script" | "sc" | "Script_Extensions" | "scx"
-    ) {
-        return false;
-    }
-    match expr {
-        "ASCII"
-            | "ASCII_Hex_Digit"
-            | "AHex"
-            | "Alphabetic"
-            | "Alpha"
-            | "Any"
-            | "Assigned"
-            | "Bidi_Control"
-            | "Bidi_C"
-            | "Bidi_Mirrored"
-            | "Bidi_M"
-            | "Case_Ignorable"
-            | "CI"
-            | "Cased"
-            | "Changes_When_Casefolded"
-            | "CWCF"
-            | "Changes_When_Casemapped"
-            | "CWCM"
-            | "Changes_When_Lowercased"
-            | "CWL"
-            | "Changes_When_NFKC_Casefolded"
-            | "CWKCF"
-            | "Changes_When_Titlecased"
-            | "CWT"
-            | "Changes_When_Uppercased"
-            | "CWU"
-            | "Dash"
-            | "Default_Ignorable_Code_Point"
-            | "DI"
-            | "Deprecated"
-            | "Dep"
-            | "Diacritic"
-            | "Dia"
-            | "Emoji"
-            | "Emoji_Component"
-            | "EComp"
-            | "Emoji_Modifier"
-            | "EMod"
-            | "Emoji_Modifier_Base"
-            | "EBase"
-            | "Emoji_Presentation"
-            | "EPres"
-            | "Extended_Pictographic"
-            | "ExtPict"
-            | "Extender"
-            | "Ext"
-            | "Grapheme_Base"
-            | "Gr_Base"
-            | "Grapheme_Extend"
-            | "Gr_Ext"
-            | "Hex_Digit"
-            | "Hex"
-            | "IDS_Binary_Operator"
-            | "IDSB"
-            | "IDS_Trinary_Operator"
-            | "IDST"
-            | "ID_Continue"
-            | "IDC"
-            | "ID_Start"
-            | "IDS"
-            | "Ideographic"
-            | "Ideo"
-            | "Join_Control"
-            | "Join_C"
-            | "Logical_Order_Exception"
-            | "LOE"
-            | "Lowercase"
-            | "Lower"
-            | "Math"
-            | "Noncharacter_Code_Point"
-            | "NChar"
-            | "Pattern_Syntax"
-            | "Pat_Syn"
-            | "Pattern_White_Space"
-            | "Pat_WS"
-            | "Quotation_Mark"
-            | "QMark"
-            | "Radical"
-            | "Regional_Indicator"
-            | "RI"
-            | "Sentence_Terminal"
-            | "STerm"
-            | "Soft_Dotted"
-            | "SD"
-            | "Terminal_Punctuation"
-            | "Term"
-            | "Unified_Ideograph"
-            | "UIdeo"
-            | "Uppercase"
-            | "Upper"
-            | "Variation_Selector"
-            | "VS"
-            | "White_Space"
-            | "WSpace"
-            | "space"
-            | "XID_Continue"
-            | "XIDC"
-            | "XID_Start"
-            | "XIDS"
-            | "L" | "LC" | "Lu" | "Ll" | "Lt" | "Lm" | "Lo"
-            | "M" | "Mn" | "Mc" | "Me"
-            | "N" | "Nd" | "Nl" | "No"
-            | "P" | "Pc" | "Pd" | "Ps" | "Pe" | "Pi" | "Pf" | "Po"
-            | "S" | "Sm" | "Sc" | "Sk" | "So"
-            | "Z" | "Zs" | "Zl" | "Zp"
-            | "C" | "Cc" | "Cf" | "Cs" | "Co" | "Cn"
-            | "Letter" | "Cased_Letter" | "Uppercase_Letter" | "Lowercase_Letter"
-            | "Titlecase_Letter" | "Modifier_Letter" | "Other_Letter"
-            | "Mark" | "Nonspacing_Mark" | "Spacing_Mark" | "Enclosing_Mark"
-            | "Number" | "Decimal_Number" | "Letter_Number" | "Other_Number"
-            | "Punctuation" | "Connector_Punctuation" | "Dash_Punctuation"
-            | "Open_Punctuation" | "Close_Punctuation" | "Initial_Punctuation"
-            | "Final_Punctuation" | "Other_Punctuation"
-            | "Symbol" | "Math_Symbol" | "Currency_Symbol" | "Modifier_Symbol" | "Other_Symbol"
-            | "Separator" | "Space_Separator" | "Line_Separator" | "Paragraph_Separator"
-            | "Other" | "Control" | "Format" | "Surrogate" | "Private_Use" | "Unassigned" => true,
-            | "Basic_Emoji"
-            | "Emoji_Keycap_Sequence"
-            | "RGI_Emoji_Modifier_Sequence"
-            | "RGI_Emoji_Flag_Sequence"
-            | "RGI_Emoji_Tag_Sequence"
-            | "RGI_Emoji_ZWJ_Sequence"
-            | "RGI_Emoji" => v_mode,
-            _ => false,
     }
 }

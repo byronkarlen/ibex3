@@ -201,6 +201,8 @@ pub(crate) enum SynthId {
     /// Checked `this` cell for derived constructor `ctor_fn_id`.
     DerivedThis(u16),
     DerivedRawThis(u16),
+    /// Object literal `[[HomeObject]]` cell for methods/accessors using `super`.
+    HomeObject(u32),
     /// Multi-file module namespace array `[ns_0, ..., ns_{M-1}, run_dep, import_lazy]` passed to `mod_init_m`.
     ModulesArray,
     /// Cell holding anonymous `export default <expr>` value in a multi-file module.
@@ -268,7 +270,7 @@ impl<'a> Unit<'a> {
             Self::AsyncGenNext | Self::AsyncGenReturn | Self::AsyncGenThrow => Some((1, 1)),
             Self::AsyncGenRun => Some((3, 0)),
             Self::AsyncGenExecutor => Some((2, 3)),
-            Self::AsyncGenStep => Some((2, 5)),
+            Self::AsyncGenStep => Some((2, 3)),
             _ => None,
         }
     }
@@ -284,6 +286,9 @@ pub(crate) struct Analysis<'a> {
     pub class_ids: HashMap<u32, u16>,
     pub ctor_class: HashMap<u16, u16>,
     pub fn_class_ctx: HashMap<u16, MethodClassCtx>,
+    pub obj_home_spans: HashSet<u32>,
+    pub fn_home_obj: HashMap<u16, u32>,
+    pub immutable_fn_names: HashSet<SymbolId>,
     pub derived_this_target: HashMap<u16, u16>,
     pub private_refs: HashMap<u32, (u16, u16)>,
     pub jsx_react_symbols: HashMap<u32, SymbolId>,
@@ -490,6 +495,9 @@ impl<'a> Analysis<'a> {
             class_ids: HashMap::new(),
             ctor_class: HashMap::new(),
             fn_class_ctx: HashMap::new(),
+            obj_home_spans: HashSet::new(),
+            fn_home_obj: HashMap::new(),
+            immutable_fn_names: HashSet::new(),
             derived_this_target: HashMap::new(),
             private_refs: HashMap::new(),
             jsx_react_symbols: HashMap::new(),
@@ -879,11 +887,13 @@ impl<'a> Analysis<'a> {
         match self.functions[function as usize] {
             Unit::Function(f) => {
                 let scope = f.scope_id.get()?;
-                Some(self.owner(self.scoping.scope_parent_id(scope)?))
+                let parent_scope = self.scoping.scope_parent_id(scope)?;
+                Some(self.effective_owner_for_span(parent_scope, f.span))
             }
             Unit::Arrow(f) => {
                 let scope = f.scope_id.get()?;
-                Some(self.owner(self.scoping.scope_parent_id(scope)?))
+                let parent_scope = self.scoping.scope_parent_id(scope)?;
+                Some(self.effective_owner_for_span(parent_scope, f.span))
             }
             Unit::ClassFieldInit(cid)
             | Unit::DerivedEmptyConstructor(cid)

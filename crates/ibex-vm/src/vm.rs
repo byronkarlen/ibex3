@@ -1254,8 +1254,15 @@ impl Vm {
                     (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
                 };
                 let bid = BuiltinId::from_u32(extra);
-                let live_this = self.root_at(saved + 1);
-                self.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
+                if allow_class_ctor {
+                    let live_this = self.root_at(saved + 1);
+                    crate::object_es2024::construct_native_builtin(self, bid, aux, name_str, live_this, live_args, bound_cap)
+                } else if bid.requires_new() {
+                    Err(self.make_type_error("Class constructor cannot be invoked without 'new'"))
+                } else {
+                    let live_this = self.root_at(saved + 1);
+                    self.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
+                }
             }
             Some(CellKind::Proxy) => {
                 let live_this = self.root_at(saved + 1);

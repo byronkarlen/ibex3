@@ -355,6 +355,12 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             } else {
                 base
             }
+        } else if self.opts.is_script {
+            let mut base = SourceType::script();
+            if self.opts.is_typescript {
+                base = base.with_typescript(true);
+            }
+            base
         } else {
             let mut base = SourceType::from_path(&resolved.id)
                 .unwrap_or_default()

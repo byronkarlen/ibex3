@@ -45,7 +45,7 @@ pub fn alloc_promise(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
         (*cell).proto = proto;
         (*cell).result = SmallValue::UNDEFINED;
         (*cell).reactions = HeapPtr32::NULL;
-        (*cell).pad = 0;
+        (*cell).props = HeapPtr32::NULL;
     }
     Ok(ptr)
 }
@@ -164,13 +164,38 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
         return settle_promise(scope.vm(), p_live, PROMISE_REJECTED, err);
     }
     if is_promise(vm, val) {
-        let mut scope = vm.root_scope();
-        let h_p = scope.root(Value::from_object(promise));
-        let h_val = scope.root(val);
-        let p_live = scope.get_ptr(h_p);
-        let (res_fn, rej_fn) = make_resolver_pair(scope.vm(), p_live)?;
-        let inner_ptr = scope.get_ptr(h_val);
-        return perform_promise_then(scope.vm(), inner_ptr, res_fn, rej_fn, HeapPtr32::NULL);
+        let p_ptr = val.as_ptr().unwrap();
+        let (has_own_props, proto_ok) = unsafe {
+            let pc = &*(vm.heap.ptr_to_raw(p_ptr) as *const PromiseCell);
+            (!pc.props.is_null(), pc.proto == vm.roots.intrinsics.promise_proto)
+        };
+        let then_atom = vm.roots.atoms.intern("then");
+        let proto_then_ok = if proto_ok && !has_own_props {
+            let pp = vm.roots.intrinsics.promise_proto;
+            let psh = unsafe { (*(vm.heap.ptr_to_raw(pp) as *const ibex_heap::ObjectCell)).header.extra };
+            if let Some(d) = vm.shapes.lookup(psh, then_atom)
+                && (d.attrs & crate::shape::PROP_ACCESSOR) == 0
+            {
+                let v = crate::object::read_own_slot(vm, pp, d.slot);
+                v.is_object() && unsafe {
+                    let hdr = *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader);
+                    hdr.kind() == Some(CellKind::NativeFn) && hdr.extra == BuiltinId::PromiseThen as u32
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if proto_then_ok {
+            let mut scope = vm.root_scope();
+            let h_p = scope.root(Value::from_object(promise));
+            let h_val = scope.root(val);
+            let p_live = scope.get_ptr(h_p);
+            let (res_fn, rej_fn) = make_resolver_pair(scope.vm(), p_live)?;
+            let inner_ptr = scope.get_ptr(h_val);
+            return perform_promise_then(scope.vm(), inner_ptr, res_fn, rej_fn, HeapPtr32::NULL);
+        }
     }
     // Check for thenable object (`.then` callable): read property during resolution,
     // enqueue the invocation as a PromiseResolveThenableJob (never invoke inline!).

@@ -413,23 +413,61 @@ impl<'a> Lower<'_, '_, 'a> {
                     let body_mark = self.mark();
                     self.ir.bind(try_start);
                     for binding in &p.elements {
-                        let (it, nx, dn) = if let Some((is, ns, ds)) = slots {
-                            let (it, nx, dn) = (self.alloc()?, self.alloc()?, self.alloc()?);
-                            self.load_spill(it, is)?;
-                            self.load_spill(nx, ns)?;
-                            self.load_spill(dn, ds)?;
-                            (it, nx, dn)
-                        } else {
-                            (iterator, next, done)
-                        };
                         if let Some(binding) = binding {
-                            let item = self.alloc()?;
-                            self.iterator_step(it, nx, dn, Some(item))?;
-                            if let Some((_, _, ds)) = slots {
-                                self.store_spill(ds, dn)?;
+                            let (inner, init_opt) = match binding {
+                                AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                                    (&d.binding, Some(&d.init))
+                                }
+                                other => (other.to_assignment_target(), None),
+                            };
+                            if inner.as_simple_assignment_target().is_some() {
+                                // ES2024 §13.15.5.5: evaluate LHS target reference BEFORE iterator_step!
+                                let place = self.place(inner)?;
+                                let (it, nx, dn) = if let Some((is, ns, ds)) = slots {
+                                    let (it, nx, dn) = (self.alloc()?, self.alloc()?, self.alloc()?);
+                                    self.load_spill(it, is)?;
+                                    self.load_spill(nx, ns)?;
+                                    self.load_spill(dn, ds)?;
+                                    (it, nx, dn)
+                                } else {
+                                    (iterator, next, done)
+                                };
+                                let item = self.alloc()?;
+                                self.iterator_step(it, nx, dn, Some(item))?;
+                                if let Some((_, _, ds)) = slots {
+                                    self.store_spill(ds, dn)?;
+                                }
+                                if let Some(init) = init_opt {
+                                    self.default_value(item, init)?;
+                                }
+                                self.store_place(&place, item)?;
+                            } else {
+                                let (it, nx, dn) = if let Some((is, ns, ds)) = slots {
+                                    let (it, nx, dn) = (self.alloc()?, self.alloc()?, self.alloc()?);
+                                    self.load_spill(it, is)?;
+                                    self.load_spill(nx, ns)?;
+                                    self.load_spill(dn, ds)?;
+                                    (it, nx, dn)
+                                } else {
+                                    (iterator, next, done)
+                                };
+                                let item = self.alloc()?;
+                                self.iterator_step(it, nx, dn, Some(item))?;
+                                if let Some((_, _, ds)) = slots {
+                                    self.store_spill(ds, dn)?;
+                                }
+                                self.assign_default(binding, item)?;
                             }
-                            self.assign_default(binding, item)?;
                         } else {
+                            let (it, nx, dn) = if let Some((is, ns, ds)) = slots {
+                                let (it, nx, dn) = (self.alloc()?, self.alloc()?, self.alloc()?);
+                                self.load_spill(it, is)?;
+                                self.load_spill(nx, ns)?;
+                                self.load_spill(dn, ds)?;
+                                (it, nx, dn)
+                            } else {
+                                (iterator, next, done)
+                            };
                             self.iterator_step(it, nx, dn, None)?;
                             if let Some((_, _, ds)) = slots {
                                 self.store_spill(ds, dn)?;
@@ -438,20 +476,38 @@ impl<'a> Lower<'_, '_, 'a> {
                         self.release(body_mark);
                     }
                     if let Some(rest) = &p.rest {
-                        let (it, nx, dn) = if let Some((is, ns, ds)) = slots {
-                            let (it, nx, dn) = (self.alloc()?, self.alloc()?, self.alloc()?);
-                            self.load_spill(it, is)?;
-                            self.load_spill(nx, ns)?;
-                            self.load_spill(dn, ds)?;
-                            (it, nx, dn)
+                        if rest.target.as_simple_assignment_target().is_some() {
+                            let place = self.place(&rest.target)?;
+                            let (it, nx, dn) = if let Some((is, ns, ds)) = slots {
+                                let (it, nx, dn) = (self.alloc()?, self.alloc()?, self.alloc()?);
+                                self.load_spill(it, is)?;
+                                self.load_spill(nx, ns)?;
+                                self.load_spill(dn, ds)?;
+                                (it, nx, dn)
+                            } else {
+                                (iterator, next, done)
+                            };
+                            let array = self.iterator_rest(it, nx, dn)?;
+                            if let Some((_, _, ds)) = slots {
+                                self.store_spill(ds, dn)?;
+                            }
+                            self.store_place(&place, array)?;
                         } else {
-                            (iterator, next, done)
-                        };
-                        let array = self.iterator_rest(it, nx, dn)?;
-                        if let Some((_, _, ds)) = slots {
-                            self.store_spill(ds, dn)?;
+                            let (it, nx, dn) = if let Some((is, ns, ds)) = slots {
+                                let (it, nx, dn) = (self.alloc()?, self.alloc()?, self.alloc()?);
+                                self.load_spill(it, is)?;
+                                self.load_spill(nx, ns)?;
+                                self.load_spill(dn, ds)?;
+                                (it, nx, dn)
+                            } else {
+                                (iterator, next, done)
+                            };
+                            let array = self.iterator_rest(it, nx, dn)?;
+                            if let Some((_, _, ds)) = slots {
+                                self.store_spill(ds, dn)?;
+                            }
+                            self.assign_pattern(&rest.target, array)?;
                         }
-                        self.assign_pattern(&rest.target, array)?;
                         self.release(body_mark);
                     }
                     self.ir.bind(try_end);
@@ -490,6 +546,13 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
             }
             AssignmentTarget::ObjectAssignmentTarget(p) => {
+                let not_nullish = self.ir.label();
+                let nullish = self.ir.label();
+                self.branch_nullish(value, nullish)?;
+                self.ir.jump(not_nullish);
+                self.ir.bind(nullish);
+                self.throw_internal_type_error("Cannot destructure property of undefined or null")?;
+                self.ir.bind(not_nullish);
                 let spill_obj = self.is_resumable() && target_suspends(target);
                 let sm = self.spill_mark();
                 let val_slot = if spill_obj {

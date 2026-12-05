@@ -866,7 +866,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             if self.analysis.owners.contains_key(&symbol) && self.analysis.needs_tdz(symbol) {
                 self.check_tdz(symbol, name)?;
             }
-            if self.analysis.scoping.symbol_flags(symbol).is_const_variable() {
+            if self.analysis.scoping.symbol_flags(symbol).is_const_variable()
+                || self.analysis.immutable_fn_names.contains(&symbol)
+            {
                 self.throw_error("TypeError", "Assignment to constant variable.")?;
                 return Ok(());
             }
@@ -1067,6 +1069,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.emit(Opcode::LoadStr, &[dst, a, b, c, d]);
     }
 
+    pub fn string_wtf8(&mut self, dst: u8, bytes: &[u8]) {
+        let [a, b, c, d] = self.module.intern_wtf8_bytes(bytes).to_le_bytes();
+        self.emit(Opcode::LoadStr, &[dst, a, b, c, d]);
+    }
+
     pub fn literal(&mut self, expression: &Expression<'_>) -> Option<LiteralConst> {
         use LiteralConst::*;
         if let Some(n) = crate::opt::numeric_constant(expression) {
@@ -1075,9 +1082,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         match expression {
             Expression::BooleanLiteral(b) => Some(Bool(b.value)),
             Expression::NullLiteral(_) => Some(Null),
-            Expression::StringLiteral(s) => Some(Str(self
-                .module
-                .intern_string(&s.value.display().to_string()))),
+            Expression::StringLiteral(s) => {
+                Some(Str(self.module.intern_wtf8_bytes(s.value.as_bytes())))
+            }
             _ => None,
         }
     }

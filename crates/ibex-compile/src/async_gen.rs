@@ -51,19 +51,28 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         ]);
         self.emit_u16(Opcode::NewObjectWithBuffer, iter, tmpl);
 
+        // Wrap driver + FIFO request queue `[driver, []]` so concurrent .next/.return/.throw
+        // requests execute strictly in ES2024 [[AsyncGeneratorQueue]] FIFO order.
+        let ag_state = self.alloc()?;
+        self.emit_u16(Opcode::NewArray, ag_state, 2);
+        let queue = self.alloc()?;
+        self.emit_u16(Opcode::NewArray, queue, 0);
+        self.emit(Opcode::ArrayPush, &[ag_state, driver]);
+        self.emit(Opcode::ArrayPush, &[ag_state, queue]);
+
         let next_fn = self.alloc()?;
         let [a, b] = (self.fn_base + helpers.next).to_le_bytes();
-        self.emit(Opcode::NewClosure1, &[next_fn, a, b, driver]);
+        self.emit(Opcode::NewClosure1, &[next_fn, a, b, ag_state]);
         self.emit(Opcode::PutOwnBySlot, &[iter, 0, next_fn]);
 
         let ret_fn = self.alloc()?;
         let [a, b] = (self.fn_base + helpers.ret).to_le_bytes();
-        self.emit(Opcode::NewClosure1, &[ret_fn, a, b, driver]);
+        self.emit(Opcode::NewClosure1, &[ret_fn, a, b, ag_state]);
         self.emit(Opcode::PutOwnBySlot, &[iter, 1, ret_fn]);
 
         let thr_fn = self.alloc()?;
         let [a, b] = (self.fn_base + helpers.throw).to_le_bytes();
-        self.emit(Opcode::NewClosure1, &[thr_fn, a, b, driver]);
+        self.emit(Opcode::NewClosure1, &[thr_fn, a, b, ag_state]);
         self.emit(Opcode::PutOwnBySlot, &[iter, 2, thr_fn]);
 
         // iter[Symbol.asyncIterator] = iter_self
@@ -121,14 +130,35 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::Ret, &[res]);
             }
             Unit::AsyncGenExecutor => {
-                // fn(resolve: r0, reject: r1), upvals: 0=driver, 1=init_val, 2=init_mode
-                let driver = self.alloc()?;
+                // fn(resolve: r0, reject: r1), upvals: 0=ag_state([driver, queue]), 1=init_val, 2=init_mode
+                let ag_state = self.alloc()?;
                 let init_val = self.alloc()?;
                 let init_mode = self.alloc()?;
-                self.emit(Opcode::GetUpval, &[driver, 0]);
+                self.emit(Opcode::GetUpval, &[ag_state, 0]);
                 self.emit(Opcode::GetUpval, &[init_val, 1]);
                 self.emit(Opcode::GetUpval, &[init_mode, 2]);
 
+                let one = self.alloc()?;
+                self.number(one, 1.0)?;
+                let queue = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[queue, ag_state, one]);
+
+                let req = self.alloc()?;
+                self.emit_u16(Opcode::NewArray, req, 4);
+                self.emit(Opcode::ArrayPush, &[req, init_mode]);
+                self.emit(Opcode::ArrayPush, &[req, init_val]);
+                self.emit(Opcode::ArrayPush, &[req, 0]); // resolve
+                self.emit(Opcode::ArrayPush, &[req, 1]); // reject
+                self.emit(Opcode::ArrayPush, &[queue, req]);
+
+                let qlen = self.alloc()?;
+                self.emit(Opcode::GetLength, &[qlen, queue]);
+                let start_now = self.ir.label();
+                self.ir.branch(Opcode::JStrictEq, &[qlen, one], start_now);
+                // Another request is currently active; AsyncGenStep will dequeue this one next.
+                self.emit(Opcode::RetUndef, &[]);
+
+                self.ir.bind(start_now);
                 let step_cell = self.alloc()?;
                 let undef = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[undef]);
@@ -144,12 +174,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
                 let step = self.alloc()?;
                 let [a, b] = (self.fn_base + ag.step).to_le_bytes();
-                self.emit(Opcode::NewClosure, &[step, a, b, 5]);
-                self.emit(Opcode::SetClosureUpval, &[step, 0, driver]);
-                self.emit(Opcode::SetClosureUpval, &[step, 1, 0]); // resolve
-                self.emit(Opcode::SetClosureUpval, &[step, 2, 1]); // reject
-                self.emit(Opcode::SetClosureUpval, &[step, 3, fulfilled]);
-                self.emit(Opcode::SetClosureUpval, &[step, 4, rejected]);
+                self.emit(Opcode::NewClosure, &[step, a, b, 3]);
+                self.emit(Opcode::SetClosureUpval, &[step, 0, ag_state]);
+                self.emit(Opcode::SetClosureUpval, &[step, 1, fulfilled]);
+                self.emit(Opcode::SetClosureUpval, &[step, 2, rejected]);
                 self.emit(Opcode::StoreCell, &[step_cell, step]);
 
                 let ign = self.alloc()?;
@@ -157,37 +185,53 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::RetUndef, &[]);
             }
             Unit::AsyncGenStep => {
-                // fn(mode: r0, val: r1), upvals: 0=driver, 1=resolve, 2=reject, 3=fulfilled, 4=rejected
-                let driver = self.alloc()?;
-                let resolve = self.alloc()?;
-                let reject = self.alloc()?;
+                // fn(mode: r0, val: r1), upvals: 0=ag_state([driver, queue]), 1=fulfilled, 2=rejected
+                let ag_state = self.alloc()?;
                 let fulfilled = self.alloc()?;
                 let rejected = self.alloc()?;
-                self.emit(Opcode::GetUpval, &[driver, 0]);
-                self.emit(Opcode::GetUpval, &[resolve, 1]);
-                self.emit(Opcode::GetUpval, &[reject, 2]);
-                self.emit(Opcode::GetUpval, &[fulfilled, 3]);
-                self.emit(Opcode::GetUpval, &[rejected, 4]);
+                self.emit(Opcode::GetUpval, &[ag_state, 0]);
+                self.emit(Opcode::GetUpval, &[fulfilled, 1]);
+                self.emit(Opcode::GetUpval, &[rejected, 2]);
 
+                let zero = self.alloc()?;
+                self.emit(Opcode::LoadZero, &[zero]);
+                let one = self.alloc()?;
+                self.number(one, 1.0)?;
+                let two = self.alloc()?;
+                self.number(two, 2.0)?;
+                let three = self.alloc()?;
+                self.number(three, 3.0)?;
+                let driver = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[driver, ag_state, zero]);
+                let queue = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[queue, ag_state, one]);
+
+                let loop_top = self.ir.label();
                 let try_start = self.ir.label();
                 let try_end = self.ir.label();
                 let caught = self.ir.label();
                 let do_await = self.ir.label();
+                let check_next = self.ir.label();
                 let exc = self.alloc()?;
+                let ign = self.alloc()?;
 
+                self.ir.bind(loop_top);
                 self.ir.bind(try_start);
                 let result = self.alloc()?;
                 self.emit(Opcode::Call2, &[result, driver, 1, 0]); // driver(val, mode)
                 let done = self.alloc()?;
                 self.get_id(done, result, "done")?;
-                let two = self.alloc()?;
-                self.number(two, 2.0)?;
                 self.ir.branch(Opcode::JStrictEq, &[done, two], do_await);
 
-                // Yielded (done === false) or completed (done === true): resolve Promise with result!
-                let ign = self.alloc()?;
+                // Yielded (done === false) or completed (done === true): dequeue and resolve!
+                let shift_fn = self.alloc()?;
+                self.get_id(shift_fn, queue, "shift")?;
+                let req = self.alloc()?;
+                self.call_registers(req, shift_fn, Some(queue), &[])?;
+                let resolve = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[resolve, req, two]);
                 self.emit(Opcode::Call1, &[ign, resolve, result]);
-                self.emit(Opcode::RetUndef, &[]);
+                self.ir.jump(check_next);
 
                 // Suspended on internal `await` (done === 2): await Promise.resolve(result.value)
                 self.ir.bind(do_await);
@@ -207,8 +251,26 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
                 self.ir.bind(caught);
                 self.ir.handler(try_start, try_end, caught, exc);
+                let shift_fn2 = self.alloc()?;
+                self.get_id(shift_fn2, queue, "shift")?;
+                let req2 = self.alloc()?;
+                self.call_registers(req2, shift_fn2, Some(queue), &[])?;
+                let reject = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[reject, req2, three]);
                 self.emit(Opcode::Call1, &[ign, reject, exc]);
+
+                self.ir.bind(check_next);
+                let qlen = self.alloc()?;
+                self.emit(Opcode::GetLength, &[qlen, queue]);
+                let has_more = self.ir.label();
+                self.ir.branch(Opcode::JStrictNeq, &[qlen, zero], has_more);
                 self.emit(Opcode::RetUndef, &[]);
+                self.ir.bind(has_more);
+                let next_req = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[next_req, queue, zero]);
+                self.emit(Opcode::GetByVal, &[0, next_req, zero]); // next mode
+                self.emit(Opcode::GetByVal, &[1, next_req, one]);  // next val
+                self.ir.jump(loop_top);
             }
             _ => unreachable!(),
         }

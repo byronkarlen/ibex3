@@ -25,7 +25,8 @@ mod pattern;
 mod peephole;
 mod pool;
 mod power;
-pub mod resolver;
+pub mod regexp_validate;
+mod resolver;
 mod resolver_graph;
 mod resumable;
 mod resumable_scope;
@@ -68,6 +69,7 @@ pub enum JsxRuntime {
 #[derive(Clone, Debug)]
 pub struct CompileOptions {
     pub is_typescript: bool,
+    pub is_script: bool,
     pub filename: String,
     /// When `true`, the module entry function returns its exports namespace object directly
     /// (with live-binding getters and zero `globalThis` pollution) (`LLP 0006.001`).
@@ -86,6 +88,7 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             is_typescript: false,
+            is_script: false,
             filename: "input.js".into(),
             return_module_namespace: false,
             jsx_runtime: JsxRuntime::Classic,
@@ -160,8 +163,12 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
             "automatic JSX runtime requires compile_with_resolver to resolve '<import_source>/jsx-runtime'",
         ));
     }
-    let mut source_type = SourceType::from_path(&opts.filename)
-        .unwrap_or_else(|_| SourceType::default().with_module(false));
+    let mut source_type = if opts.is_script {
+        SourceType::script()
+    } else {
+        SourceType::from_path(&opts.filename)
+            .unwrap_or_else(|_| SourceType::default().with_module(false))
+    };
     if opts.is_typescript {
         source_type = source_type.with_typescript(true);
     }

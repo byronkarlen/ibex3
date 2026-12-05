@@ -226,7 +226,8 @@ impl<'a> Analysis<'a> {
                 step,
             });
             self.atoms.extend(
-                ["asyncIterator", "next", "return", "throw", "value", "done"].map(str::to_string),
+                ["asyncIterator", "next", "return", "throw", "value", "done", "shift"]
+                    .map(str::to_string),
             );
         }
         if has_gen || has_async {
@@ -317,6 +318,9 @@ impl<'a> Analysis<'a> {
             if let Some(&ctx) = self.fn_class_ctx.get(&outer_id) {
                 self.fn_class_ctx.insert(driver_id, ctx);
             }
+            if let Some(&home_span) = self.fn_home_obj.get(&outer_id) {
+                self.fn_home_obj.insert(driver_id, home_span);
+            }
             if let Some(&ctor_target) = self.derived_this_target.get(&outer_id) {
                 self.derived_this_target.insert(driver_id, ctor_target);
             }
@@ -334,6 +338,7 @@ impl<'a> Analysis<'a> {
                                 | SynthId::ClassBrand(_)
                                 | SynthId::ClassPrivate(_, _)
                                 | SynthId::ClassComputedKey(_, _)
+                                | SynthId::HomeObject(_)
                                 | SynthId::ModulesArray
                                 | SynthId::ModuleDefault
                                 | SynthId::ImportMeta

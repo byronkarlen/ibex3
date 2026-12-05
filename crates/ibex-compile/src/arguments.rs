@@ -73,8 +73,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
 
         self.ir.bind(done);
-        let tag_tmp = self.alloc()?;
-        self.call_builtin(tag_tmp, 502, &[args_reg])?;
+        self.call_builtin(args_reg, 502, &[args_reg])?;
         self.store_synth(SynthId::FnArguments(self.id), args_reg)?;
         self.release(mark);
         Ok(())

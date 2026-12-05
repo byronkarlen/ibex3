@@ -129,9 +129,14 @@ impl<'a> Graph<'a> {
     }
 
     fn load_graph(&mut self, entry_path: &Path, options: &CompileOptions) -> Result<usize> {
-        let entry = self.load(entry_path, options.is_typescript, options.admit_policy.as_ref())?;
+        let entry = self.load(
+            entry_path,
+            options.is_typescript,
+            options.is_script,
+            options.admit_policy.as_ref(),
+        )?;
         while let Some((from_id, span_start, resolved)) = self.pending_dynamic.pop() {
-            let target_id = self.load(&resolved, false, options.admit_policy.as_ref())?;
+            let target_id = self.load(&resolved, false, false, options.admit_policy.as_ref())?;
             self.files[from_id].dynamic_imports.insert(span_start, target_id);
         }
         Ok(entry)
@@ -141,6 +146,7 @@ impl<'a> Graph<'a> {
         &mut self,
         path: &Path,
         typescript: bool,
+        is_script: bool,
         admit_policy: Option<&crate::admit::AdmitPolicy>,
     ) -> Result<usize> {
         let path = path.canonicalize().map_err(|e| io_error(path, e))?;
@@ -163,9 +169,12 @@ impl<'a> Graph<'a> {
         }
         let raw = std::fs::read_to_string(&path).map_err(|e| io_error(&path, e))?;
         let source: &'a str = self.allocator.alloc_str(&raw);
-        let ty = SourceType::from_path(&path)
-            .unwrap_or_default()
-            .with_module(true);
+        let base_ty = SourceType::from_path(&path).unwrap_or_default();
+        let ty = if is_script {
+            base_ty.with_script(true)
+        } else {
+            base_ty.with_module(true)
+        };
         let ty = if typescript {
             ty.with_typescript(true)
         } else {
@@ -241,7 +250,7 @@ impl<'a> Graph<'a> {
                         return Err(io_error(&path, format!("cannot resolve {specifier:?}")));
                     }
                 };
-                let dep_id = self.load(&resolved, false, admit_policy)?;
+                let dep_id = self.load(&resolved, false, false, admit_policy)?;
                 dependencies.insert(specifier, dep_id);
                 if !static_dep_order.contains(&dep_id) {
                     static_dep_order.push(dep_id);

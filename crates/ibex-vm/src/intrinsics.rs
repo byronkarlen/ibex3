@@ -72,6 +72,7 @@ fn def_prop_attrs(
 
 /// Bootstrap all realm prototypes, constructors, and capability-free `globalThis`.
 pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
+    vm.roots.empty_str = vm.alloc_ascii(b"")?;
     vm.roots.intrinsics.object_proto = alloc_object_with_proto(vm, HeapPtr32::NULL, 8)?;
 
     let op = vm.roots.intrinsics.object_proto;
@@ -139,7 +140,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.object_proto, "isPrototypeOf", BuiltinId::ObjectProtoIsPrototypeOf)?;
     def_method(vm, vm.roots.intrinsics.object_proto, "toLocaleString", BuiltinId::ObjectProtoToLocaleString)?;
     def_method(vm, vm.roots.intrinsics.object_proto, "toString", BuiltinId::ObjectProtoToString)?;
-    def_method(vm, vm.roots.intrinsics.object_proto, "valueOf", BuiltinId::ReturnThis)?;
+    def_method(vm, vm.roots.intrinsics.object_proto, "valueOf", BuiltinId::ObjectProtoValueOf)?;
     vm.roots.intrinsics.object_ctor = alloc_native_fn(vm, BuiltinId::ObjectCtor as u32, "Object", 0)?;
     let op = vm.roots.intrinsics.object_proto;
     def_prop_attrs(vm, vm.roots.intrinsics.object_ctor, "prototype", Value::from_object(op), false, false, false)?;
@@ -185,6 +186,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         // ES2024 10.2.4.1 %ThrowTypeError% accessors for Function.prototype.{caller,arguments}
         let throw_fn = alloc_native_fn(vm, BuiltinId::ThrowTypeErrorAccessor as u32, "", 0)?;
         let r_tf = vm.push_root(Value::from_object(throw_fn));
+        let _ = crate::object_es2024::set_integrity_level(vm, vm.root_at(r_tf), true);
         for prop in ["caller", "arguments"] {
             let op = vm.roots.intrinsics.object_proto;
             let desc = alloc_object_with_proto(vm, op, 4)?;
@@ -271,11 +273,12 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("keys", BuiltinId::ArrayKeys),
         ("entries", BuiltinId::ArrayEntries),
         ("copyWithin", BuiltinId::ArrayCopyWithin),
-        ("toString", BuiltinId::ArrayJoin),
+        ("toString", BuiltinId::ArrayToString),
         ("toLocaleString", BuiltinId::ArrayToLocaleString),
     ] {
         def_method(vm, vm.roots.intrinsics.array_proto, n, id)?;
     }
+    def_prop_attrs(vm, vm.roots.intrinsics.array_proto, "length", Value::from_f64(0.0), true, false, false)?;
     let iter_sym_key = crate::collections::symbol_to_prop_key(crate::collections::SYM_ITERATOR);
     let a_vals = vm.roots.atoms.intern("values");
     let arr_vals = crate::object::get_prop_by_atom(vm, Value::from_object(vm.roots.intrinsics.array_proto), a_vals);
@@ -495,14 +498,23 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.regexp_proto, "test", BuiltinId::RegExpTest)?;
     def_method(vm, vm.roots.intrinsics.regexp_proto, "toString", BuiltinId::RegExpToString)?;
     let sym_match_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_MATCH);
+    let sym_match_all_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_MATCH_ALL);
+    let sym_replace_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_REPLACE);
+    let sym_search_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_SEARCH);
     let sym_split_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_SPLIT);
     let sym_species_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_SPECIES);
     let sym_toprim_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_TO_PRIMITIVE);
     let sym_tag_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_TO_STRING_TAG);
-    let fn_match = alloc_native_fn(vm, BuiltinId::RegExpSymbolMatch as u32, "[Symbol.match]", 0)?;
-    def_non_enum_val(vm, vm.roots.intrinsics.regexp_proto, &sym_match_k, Value::from_object(fn_match))?;
-    let fn_split = alloc_native_fn(vm, BuiltinId::RegExpSymbolSplit as u32, "[Symbol.split]", 0)?;
-    def_non_enum_val(vm, vm.roots.intrinsics.regexp_proto, &sym_split_k, Value::from_object(fn_split))?;
+    for (sym_k, name, bid) in [
+        (&sym_match_k, "[Symbol.match]", BuiltinId::RegExpSymbolMatch),
+        (&sym_match_all_k, "[Symbol.matchAll]", BuiltinId::RegExpSymbolMatchAll),
+        (&sym_replace_k, "[Symbol.replace]", BuiltinId::RegExpSymbolReplace),
+        (&sym_search_k, "[Symbol.search]", BuiltinId::RegExpSymbolSearch),
+        (&sym_split_k, "[Symbol.split]", BuiltinId::RegExpSymbolSplit),
+    ] {
+        let f = alloc_native_fn(vm, bid as u32, name, 0)?;
+        def_non_enum_val(vm, vm.roots.intrinsics.regexp_proto, sym_k, Value::from_object(f))?;
+    }
     define_getter(vm, vm.roots.intrinsics.regexp_proto, "flags", BuiltinId::RegExpFlagsGetter)?;
     for (n, id) in [
         ("source", BuiltinId::RegExpSourceGetter),
@@ -793,7 +805,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("includes", BuiltinId::TypedArrayIncludes),
         ("join", BuiltinId::TypedArrayJoin),
         ("toString", BuiltinId::TypedArrayJoin),
-        ("toLocaleString", BuiltinId::ArrayToLocaleString),
+        ("toLocaleString", BuiltinId::TypedArrayToLocaleString),
         ("copyWithin", BuiltinId::TypedArrayCopyWithin),
         ("reverse", BuiltinId::TypedArrayReverse),
         ("sort", BuiltinId::TypedArraySort),
@@ -808,9 +820,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("findLastIndex", BuiltinId::TypedArrayFindLastIndex),
         ("reduce", BuiltinId::TypedArrayReduce),
         ("reduceRight", BuiltinId::TypedArrayReduceRight),
-        ("values", BuiltinId::ArrayValues),
-        ("keys", BuiltinId::ArrayKeys),
-        ("entries", BuiltinId::ArrayEntries),
+        ("values", BuiltinId::TypedArrayValues),
+        ("keys", BuiltinId::TypedArrayKeys),
+        ("entries", BuiltinId::TypedArrayEntries),
     ] {
         def_method(vm, vm.root_at(r_ta_proto).as_ptr().unwrap(), n, id)?;
     }
@@ -849,6 +861,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     vm.roots.intrinsics.uint8_array_ctor =
         alloc_native_fn(vm, BuiltinId::Uint8ArrayCtor as u32, "Uint8Array", 0)?;
     let (u8c, u8p) = (vm.roots.intrinsics.uint8_array_ctor, vm.roots.intrinsics.uint8_array_proto);
+    let _ = crate::object::set_prototype_of(vm, u8c, vm.root_at(r_ta_ctor).as_ptr().unwrap());
     def_prop_attrs(vm, u8c, "prototype", Value::from_object(u8p), false, false, false)?;
     let (u8c, u8p) = (vm.roots.intrinsics.uint8_array_ctor, vm.roots.intrinsics.uint8_array_proto);
     def_non_enum_val(vm, u8p, "constructor", Value::from_object(u8c))?;
@@ -856,16 +869,11 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_prop_attrs(vm, u8c, "BYTES_PER_ELEMENT", Value::from_f64(1.0), false, false, false)?;
     let u8p = vm.roots.intrinsics.uint8_array_proto;
     def_prop_attrs(vm, u8p, "BYTES_PER_ELEMENT", Value::from_f64(1.0), false, false, false)?;
-    let f = alloc_native_fn(vm, BuiltinId::TypedArrayFrom as u32, "from", 0)?;
-    let u8c = vm.roots.intrinsics.uint8_array_ctor;
-    def_non_enum_val(vm, u8c, "from", Value::from_object(f))?;
-    let f = alloc_native_fn(vm, BuiltinId::TypedArrayOf as u32, "of", 0)?;
-    let u8c = vm.roots.intrinsics.uint8_array_ctor;
-    def_non_enum_val(vm, u8c, "of", Value::from_object(f))?;
 
     vm.roots.intrinsics.int32_array_ctor =
         alloc_native_fn(vm, BuiltinId::Int32ArrayCtor as u32, "Int32Array", 0)?;
     let (i32c, i32p) = (vm.roots.intrinsics.int32_array_ctor, vm.roots.intrinsics.int32_array_proto);
+    let _ = crate::object::set_prototype_of(vm, i32c, vm.root_at(r_ta_ctor).as_ptr().unwrap());
     def_prop_attrs(vm, i32c, "prototype", Value::from_object(i32p), false, false, false)?;
     let (i32c, i32p) = (vm.roots.intrinsics.int32_array_ctor, vm.roots.intrinsics.int32_array_proto);
     def_non_enum_val(vm, i32p, "constructor", Value::from_object(i32c))?;
@@ -873,16 +881,11 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_prop_attrs(vm, i32c, "BYTES_PER_ELEMENT", Value::from_f64(4.0), false, false, false)?;
     let i32p = vm.roots.intrinsics.int32_array_proto;
     def_prop_attrs(vm, i32p, "BYTES_PER_ELEMENT", Value::from_f64(4.0), false, false, false)?;
-    let f = alloc_native_fn(vm, BuiltinId::TypedArrayFrom as u32, "from", 5)?;
-    let i32c = vm.roots.intrinsics.int32_array_ctor;
-    def_non_enum_val(vm, i32c, "from", Value::from_object(f))?;
-    let f = alloc_native_fn(vm, BuiltinId::TypedArrayOf as u32, "of", 5)?;
-    let i32c = vm.roots.intrinsics.int32_array_ctor;
-    def_non_enum_val(vm, i32c, "of", Value::from_object(f))?;
 
     vm.roots.intrinsics.float64_array_ctor =
         alloc_native_fn(vm, BuiltinId::Float64ArrayCtor as u32, "Float64Array", 0)?;
     let (f64c, f64p) = (vm.roots.intrinsics.float64_array_ctor, vm.roots.intrinsics.float64_array_proto);
+    let _ = crate::object::set_prototype_of(vm, f64c, vm.root_at(r_ta_ctor).as_ptr().unwrap());
     def_prop_attrs(vm, f64c, "prototype", Value::from_object(f64p), false, false, false)?;
     let (f64c, f64p) = (vm.roots.intrinsics.float64_array_ctor, vm.roots.intrinsics.float64_array_proto);
     def_non_enum_val(vm, f64p, "constructor", Value::from_object(f64c))?;
@@ -890,12 +893,6 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_prop_attrs(vm, f64c, "BYTES_PER_ELEMENT", Value::from_f64(8.0), false, false, false)?;
     let f64p = vm.roots.intrinsics.float64_array_proto;
     def_prop_attrs(vm, f64p, "BYTES_PER_ELEMENT", Value::from_f64(8.0), false, false, false)?;
-    let f = alloc_native_fn(vm, BuiltinId::TypedArrayFrom as u32, "from", 8)?;
-    let f64c = vm.roots.intrinsics.float64_array_ctor;
-    def_non_enum_val(vm, f64c, "from", Value::from_object(f))?;
-    let f = alloc_native_fn(vm, BuiltinId::TypedArrayOf as u32, "of", 8)?;
-    let f64c = vm.roots.intrinsics.float64_array_ctor;
-    def_non_enum_val(vm, f64c, "of", Value::from_object(f))?;
     for c in [
         vm.roots.intrinsics.uint8_array_ctor,
         vm.roots.intrinsics.int32_array_ctor,
@@ -920,63 +917,63 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_prop_attrs(vm, vm.roots.intrinsics.global_obj, "NaN", Value::NAN, false, false, false)?;
     def_prop_attrs(vm, vm.roots.intrinsics.global_obj, "Infinity", Value::from_f64(f64::INFINITY), false, false, false)?;
     let v = Value::from_object(vm.roots.intrinsics.object_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Object", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Object", v)?;
     let v = Value::from_object(vm.roots.intrinsics.function_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Function", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Function", v)?;
     let v = Value::from_object(vm.roots.intrinsics.array_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Array", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Array", v)?;
     let v = Value::from_object(vm.roots.intrinsics.string_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "String", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "String", v)?;
     let v = Value::from_object(vm.roots.intrinsics.number_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Number", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Number", v)?;
     let v = Value::from_object(vm.roots.intrinsics.boolean_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Boolean", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Boolean", v)?;
     let v = Value::from_object(vm.roots.intrinsics.math_obj);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Math", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Math", v)?;
     let v = Value::from_object(vm.roots.intrinsics.json_obj);
-    def_val(vm, vm.roots.intrinsics.global_obj, "JSON", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "JSON", v)?;
     let v = Value::from_object(vm.roots.intrinsics.date_obj);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Date", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Date", v)?;
     let v = Value::from_object(vm.roots.intrinsics.error_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Error", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Error", v)?;
     let v = Value::from_object(vm.roots.intrinsics.type_error_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "TypeError", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "TypeError", v)?;
     let v = Value::from_object(vm.roots.intrinsics.range_error_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "RangeError", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "RangeError", v)?;
     let v = Value::from_object(vm.roots.intrinsics.reference_error_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "ReferenceError", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "ReferenceError", v)?;
     let v = Value::from_object(vm.roots.intrinsics.syntax_error_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "SyntaxError", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "SyntaxError", v)?;
     let v = Value::from_object(vm.roots.intrinsics.array_buffer_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "ArrayBuffer", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "ArrayBuffer", v)?;
     let v = Value::from_object(vm.roots.intrinsics.uint8_array_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Uint8Array", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Uint8Array", v)?;
     let v = Value::from_object(vm.roots.intrinsics.int32_array_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Int32Array", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Int32Array", v)?;
     let v = Value::from_object(vm.roots.intrinsics.float64_array_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Float64Array", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Float64Array", v)?;
     let v = Value::from_object(vm.roots.intrinsics.regexp_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "RegExp", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "RegExp", v)?;
     let v = Value::from_object(vm.roots.intrinsics.promise_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Promise", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Promise", v)?;
     let v = Value::from_object(vm.roots.intrinsics.map_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Map", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Map", v)?;
     let v = Value::from_object(vm.roots.intrinsics.set_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Set", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Set", v)?;
     let v = Value::from_object(vm.roots.intrinsics.weakmap_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "WeakMap", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "WeakMap", v)?;
     let v = Value::from_object(vm.roots.intrinsics.weakset_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "WeakSet", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "WeakSet", v)?;
     let v = Value::from_object(vm.roots.intrinsics.weakref_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "WeakRef", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "WeakRef", v)?;
     let v = Value::from_object(vm.roots.intrinsics.symbol_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Symbol", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Symbol", v)?;
     let v = Value::from_object(vm.roots.intrinsics.bigint_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "BigInt", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "BigInt", v)?;
     let v = Value::from_object(vm.roots.intrinsics.proxy_ctor);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Proxy", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Proxy", v)?;
     let v = Value::from_object(vm.roots.intrinsics.reflect_obj);
-    def_val(vm, vm.roots.intrinsics.global_obj, "Reflect", v)?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Reflect", v)?;
     def_method(vm, vm.roots.intrinsics.array_buffer_ctor, "isView", BuiltinId::ArrayBufferIsView)?;
     for (n, id, kind_cap, bpe) in [
         ("Int8Array", BuiltinId::Int8ArrayCtor, 1u32, 1.0f64),
@@ -1004,15 +1001,10 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         def_prop_attrs(vm, p_live, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
         let c_live = vm.root_at(saved).as_ptr().unwrap();
         def_prop_attrs(vm, c_live, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
-        let f_from = alloc_native_fn(vm, BuiltinId::TypedArrayFrom as u32, "from", kind_cap)?;
-        let c_live = vm.root_at(saved).as_ptr().unwrap();
-        def_non_enum_val(vm, c_live, "from", Value::from_object(f_from))?;
-        let f_of = alloc_native_fn(vm, BuiltinId::TypedArrayOf as u32, "of", kind_cap)?;
-        let c_live = vm.root_at(saved).as_ptr().unwrap();
-        def_non_enum_val(vm, c_live, "of", Value::from_object(f_of))?;
+        let _ = kind_cap;
         let c_live = vm.root_at(saved);
         vm.pop_roots(saved);
-        def_val(vm, vm.roots.intrinsics.global_obj, n, c_live)?;
+        def_non_enum_val(vm, vm.roots.intrinsics.global_obj, n, c_live)?;
     }
     vm.pop_roots(r_ta_proto);
     for (n, id) in [
@@ -1124,7 +1116,11 @@ pub(crate) fn dispatch_proto_misc(
             let nv = crate::object::get_prop_by_atom(vm, this_val, a_name);
             let name = if nv.is_string() {
                 let raw = unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), nv.as_ptr().unwrap()) };
-                if raw == "<anonymous>" { String::new() } else { raw }
+                if raw == "<anonymous>" || raw == "<arrow>" || raw == "<class>" || raw.starts_with('#') {
+                    String::new()
+                } else {
+                    raw
+                }
             } else {
                 String::new()
             };

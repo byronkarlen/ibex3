@@ -925,7 +925,6 @@ fn validate_snapshot_image(
             | CellKind::DoubleArray
             | CellKind::StringInline
             | CellKind::StringExternal
-            | CellKind::ArrayBuffer
             | CellKind::BigInt => {}
             CellKind::StringSlice => {
                 let (bo, bl, parent) = (rd_u32_le(buf, off + 12), rd_u32_le(buf, off + 16), rd_ptr(buf, off + 20)?);
@@ -1011,16 +1010,16 @@ fn validate_snapshot_image(
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 16)?, true, |k| k == CellKind::Object, "NativeFn.props")?;
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 20)?, true, is_string_kind, "NativeFn.name_str")?;
             }
+            CellKind::ArrayBuffer => {
+                validate_ptr_kind(&cells, rd_ptr(buf, off + 12)?, true, is_object_family, "ArrayBuffer.proto")?;
+                validate_ptr_kind(&cells, rd_ptr(buf, off + 24)?, true, |k| k == CellKind::Object, "ArrayBuffer.props")?;
+            }
             CellKind::TypedArray => {
-                let elem_sz = typed_array_elem_size(cell.aux)?;
-                let elem_len = cell.extra;
-                let buffer = rd_ptr(buf, off + 8)?;
-                let byte_offset = rd_u32_le(buf, off + 12);
-                let byte_len = rd_u32_le(buf, off + 16);
+                let (elem_sz, elem_len) = (typed_array_elem_size(cell.aux)?, cell.extra);
+                let (buffer, byte_offset, byte_len) = (rd_ptr(buf, off + 8)?, rd_u32_le(buf, off + 12), rd_u32_le(buf, off + 16));
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 20)?, true, is_object_family, "TypedArray.proto")?;
-                let expected_bl = elem_len
-                    .checked_mul(elem_sz)
-                    .ok_or_else(|| verr("IBS0 TypedArray byte_len overflow"))?;
+                validate_ptr_kind(&cells, rd_ptr(buf, off + 32)?, true, |k| k == CellKind::Object, "TypedArray.props")?;
+                let expected_bl = elem_len.checked_mul(elem_sz).ok_or_else(|| verr("IBS0 TypedArray byte_len overflow"))?;
                 if byte_len != expected_bl || !byte_offset.is_multiple_of(elem_sz) {
                     return Err(verr("IBS0 TypedArray view alignment/length invalid"));
                 }
@@ -1040,6 +1039,7 @@ fn validate_snapshot_image(
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 8)?, true, is_object_family, "Promise.proto")?;
                 validate_small_value(&cells, SmallValue(rd_u32_le(buf, off + 12)))?;
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 16)?, true, |k| k == CellKind::SmallValueArray, "Promise.reactions")?;
+                validate_ptr_kind(&cells, rd_ptr(buf, off + 20)?, true, |k| k == CellKind::Object, "Promise.props")?;
             }
             CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet => {
                 validate_ptr_kind(&cells, rd_ptr(buf, off + 8)?, true, is_object_family, "Collection.proto")?;

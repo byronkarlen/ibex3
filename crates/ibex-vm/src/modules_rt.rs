@@ -685,6 +685,42 @@ pub(crate) fn builtin_private_brand_has(vm: &mut Vm, args: &[Value]) -> Result<V
     ))
 }
 
+fn call_super_impl(
+    vm: &mut Vm,
+    base: Value,
+    this_val: Value,
+    call_args: &[Value],
+) -> Result<Value, Value> {
+    let is_native_base = base.as_ptr().filter(|_| base.is_object()).is_some_and(|p| {
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const ibex_heap::CellHeader) };
+        hdr.kind() == Some(ibex_heap::CellKind::NativeFn)
+    });
+    let r_this = vm.push_root(this_val);
+    let ret = vm.construct_closure(base, this_val, call_args).inspect_err(|_| {
+        vm.pop_roots(r_this);
+    })?;
+    let this_live = vm.root_at(r_this);
+    vm.pop_roots(r_this);
+    // When subclassing a built-in (`class Sub extends Array/Error/Map/Set/RegExp/Date/TypedArray`),
+    // apply `newTarget.prototype` (carried on pre-allocated `this_val`) to the returned exotic object.
+    if is_native_base && ret.is_object() && this_live.is_object() && ret != this_live {
+        let sub_proto = crate::object::prototype_of(vm, this_live);
+        if !sub_proto.is_null() {
+            let r_ret = vm.push_root(ret);
+            let _ = crate::object::set_prototype_of(vm, r_ret_ptr(vm, r_ret), sub_proto);
+            let out = vm.root_at(r_ret);
+            vm.pop_roots(r_ret);
+            return Ok(out);
+        }
+    }
+    Ok(ret)
+}
+
+#[inline]
+fn r_ret_ptr(vm: &Vm, handle: usize) -> ibex_value::HeapPtr32 {
+    vm.root_at(handle).as_ptr().unwrap()
+}
+
 /// Builtin 412 (`CallSuper(base, this_val, ...args)`): invoke base class constructor preserving `this_val`.
 ///
 /// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — this-preserving super()
@@ -692,7 +728,7 @@ pub(crate) fn builtin_call_super(vm: &mut Vm, args: &[Value]) -> Result<Value, V
     let base = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let call_args = if args.len() > 2 { &args[2..] } else { &[] };
-    vm.construct_closure(base, this_val, call_args)
+    call_super_impl(vm, base, this_val, call_args)
 }
 
 /// Builtin 413 (`CallSuperSpread(base, this_val, args_arr)`): invoke base class constructor with array args.
@@ -715,7 +751,7 @@ pub(crate) fn builtin_call_super_spread(vm: &mut Vm, args: &[Value]) -> Result<V
     }
     let b = scope.get(h_base);
     let t = scope.get(h_this);
-    scope.vm().construct_closure(b, t, &elems)
+    call_super_impl(scope.vm(), b, t, &elems)
 }
 
 /// Builtin 414 (`CallArgc()`): return the true argument count passed to the current JS call frame.
@@ -737,19 +773,14 @@ pub(crate) fn builtin_call_super_forward(vm: &mut Vm, args: &[Value]) -> Result<
     if !vm.state.fp.is_null() && vm.state.fp >= vm.state.frames_base {
         unsafe {
             let f = &*vm.state.fp;
-            let num_params = if !vm.state.funcs.is_null() && f.fn_id < vm.state.num_funcs {
-                (*vm.state.funcs.add(f.fn_id as usize)).num_params as usize
-            } else {
-                f.num_regs as usize
-            };
-            let count = (f.argc as usize).min(num_params).min(f.num_regs as usize);
+            let count = (f.argc as usize).min(f.num_regs as usize);
             if !f.regs.is_null() && count > 0 {
                 let slice = core::slice::from_raw_parts(f.regs as *const Value, count);
                 fwd.extend_from_slice(slice);
             }
         }
     }
-    vm.construct_closure(base, this_val, &fwd)
+    call_super_impl(vm, base, this_val, &fwd)
 }
 
 /// Builtin 404 (`InternalThrowTypeError(msg)`): throw a genuine `TypeError` without `globalThis.TypeError`.

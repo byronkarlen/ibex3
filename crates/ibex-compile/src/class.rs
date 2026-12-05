@@ -813,16 +813,31 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok((target, recv))
     }
 
+    fn super_target_and_receiver_current(&mut self, err_msg: &str) -> Result<(u8, u8)> {
+        if let Some(&ctx) = self.analysis.fn_class_ctx.get(&self.id) {
+            return self.super_target_and_receiver(ctx);
+        }
+        if let Some(&home_span) = self.analysis.fn_home_obj.get(&self.id) {
+            let home = self.alloc()?;
+            self.load_synth(home, SynthId::HomeObject(home_span))?;
+            let target = self.alloc()?;
+            let obj_ctor = self.alloc()?;
+            self.get_global(obj_ctor, "Object")?;
+            let get_proto = self.alloc()?;
+            self.get_id(get_proto, obj_ctor, "getPrototypeOf")?;
+            self.call_registers(target, get_proto, Some(obj_ctor), &[home])?;
+            let recv = self.alloc()?;
+            self.load_this(recv)?;
+            return Ok((target, recv));
+        }
+        Err(CompileError::new(err_msg))
+    }
+
     /// Lower `super.prop` or `super[key]` read via `Reflect.get(target, key, receiver)`.
     pub(crate) fn emit_super_get(&mut self, dst: u8, key: &Key) -> Result<()> {
-        let ctx = self
-            .analysis
-            .fn_class_ctx
-            .get(&self.id)
-            .copied()
-            .ok_or_else(|| CompileError::new("super property outside class method"))?;
         let mark = self.mark();
-        let (target, recv) = self.super_target_and_receiver(ctx)?;
+        let (target, recv) =
+            self.super_target_and_receiver_current("super property outside class method")?;
         let key_reg = self.key_to_reg(key)?;
         let reflect = self.alloc()?;
         self.get_global(reflect, "Reflect")?;
@@ -835,14 +850,9 @@ impl<'a> Lower<'_, '_, 'a> {
 
     /// Lower `super.prop = val` or `super[key] = val` via `Reflect.set(target, key, val, receiver)`.
     pub(crate) fn emit_super_set(&mut self, key: &Key, value: u8) -> Result<()> {
-        let ctx = self
-            .analysis
-            .fn_class_ctx
-            .get(&self.id)
-            .copied()
-            .ok_or_else(|| CompileError::new("super property outside class method"))?;
         let mark = self.mark();
-        let (target, recv) = self.super_target_and_receiver(ctx)?;
+        let (target, recv) =
+            self.super_target_and_receiver_current("super property outside class method")?;
         let key_reg = self.key_to_reg(key)?;
         let reflect = self.alloc()?;
         self.get_global(reflect, "Reflect")?;
@@ -861,14 +871,9 @@ impl<'a> Lower<'_, '_, 'a> {
         arguments: &[Argument<'a>],
         dst: u8,
     ) -> Result<()> {
-        let ctx = self
-            .analysis
-            .fn_class_ctx
-            .get(&self.id)
-            .copied()
-            .ok_or_else(|| CompileError::new("super method call outside class method"))?;
         let mark = self.mark();
-        let (target, recv) = self.super_target_and_receiver(ctx)?;
+        let (target, recv) =
+            self.super_target_and_receiver_current("super method call outside class method")?;
         let key_reg = self.key_to_reg(key)?;
         let reflect = self.alloc()?;
         self.get_global(reflect, "Reflect")?;

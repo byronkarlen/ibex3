@@ -4,7 +4,7 @@
 use crate::builtin_ids::BuiltinId;
 use crate::callbacks::IterKind;
 use crate::collections::{
-    SYM_ITERATOR, is_hidden_prop_key, prop_key_to_atom, symbol_to_prop_key,
+    SYM_ITERATOR, SYM_TO_STRING_TAG, prop_key_to_atom, symbol_to_prop_key,
 };
 use crate::descriptor::{builtin_get_own_property_descriptor, order_own_prop_keys};
 use crate::object::{
@@ -41,20 +41,56 @@ fn iter_kind_from_u8(v: u8) -> Option<IterKind> {
     }
 }
 
+const BASE_ITER_PROTO_KEY: &str = "\0#base_iterator_proto";
+
+/// Lazily initialize `%IteratorPrototype%` (owning `[Symbol.iterator]() { return this; }`).
+pub fn ensure_base_iterator_proto(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
+    let a_key = vm.roots.atoms.intern(BASE_ITER_PROTO_KEY);
+    let op = vm.roots.intrinsics.object_proto;
+    let existing = get_prop_by_atom(vm, Value::from_object(op), a_key);
+    if existing.is_object() {
+        return Ok(existing.as_ptr().unwrap());
+    }
+    let base = alloc_object_with_proto(vm, op, 2)?;
+    let r_base = vm.push_root(Value::from_object(base));
+    let self_fn = alloc_native_fn(vm, BuiltinId::ReturnThis as u32, "[Symbol.iterator]", 0)?;
+    let sym_iter_k = symbol_to_prop_key(SYM_ITERATOR);
+    crate::es2024_wave::def_attrs_oom(
+        vm,
+        vm.root_at(r_base).as_ptr().unwrap(),
+        &sym_iter_k,
+        Value::from_object(self_fn),
+        true,
+        false,
+        true,
+    )?;
+    let base_live = vm.root_at(r_base).as_ptr().unwrap();
+    mark_as_prototype_chain(vm, base_live);
+    let op_live = vm.roots.intrinsics.object_proto;
+    put_own_prop_unchecked(vm, op_live, a_key, Value::from_object(base_live))?;
+    let out = vm.root_at(r_base).as_ptr().unwrap();
+    vm.pop_roots(r_base);
+    Ok(out)
+}
+
 /// Lazily initialize the shared built-in iterator prototype and its reserved-slot root shape.
 fn ensure_iter_proto_and_shape(vm: &mut Vm) -> Result<(HeapPtr32, u32), OutOfMemory> {
     if vm.roots.iter_proto.is_null() {
-        let op = vm.roots.intrinsics.object_proto;
-        let proto = alloc_object_with_proto(vm, op, 4)?;
+        let base_ip = ensure_base_iterator_proto(vm)?;
+        let proto = alloc_object_with_proto(vm, base_ip, 4)?;
         vm.roots.iter_proto = proto;
 
         let next_fn = alloc_native_fn(vm, BuiltinId::IteratorNext as u32, "next", 0)?;
-        let a_next = vm.roots.atoms.intern("next");
-        put_own_prop_unchecked(vm, vm.roots.iter_proto, a_next, Value::from_object(next_fn))?;
-
-        let self_fn = alloc_native_fn(vm, BuiltinId::ReturnThis as u32, "[Symbol.iterator]", 0)?;
-        let a_iter = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_ITERATOR));
-        put_own_prop_unchecked(vm, vm.roots.iter_proto, a_iter, Value::from_object(self_fn))?;
+        let p_live = vm.roots.iter_proto;
+        crate::es2024_wave::def_attrs_oom(
+            vm,
+            p_live,
+            "next",
+            Value::from_object(next_fn),
+            true,
+            false,
+            true,
+        )?;
 
         let proto_live = vm.roots.iter_proto;
         mark_as_prototype_chain(vm, proto_live);
@@ -126,12 +162,51 @@ pub fn make_iter_result_obj(vm: &mut Vm, val: Value, done: bool) -> Result<Value
     Ok(Value::from_object(ptr_live))
 }
 
-/// Create a zero-leak heap-resident JS iterator object with shared prototype `iter_proto`.
+/// Lazily obtain the per-kind iterator prototype inheriting from `vm.roots.iter_proto`
+/// with the ES2024 `@@toStringTag` property (`"Array Iterator"`, `"String Iterator"`, etc.).
+fn ensure_kind_iter_proto(vm: &mut Vm, kind: IterKind) -> Result<(HeapPtr32, u32), OutOfMemory> {
+    let (base, shape_id) = ensure_iter_proto_and_shape(vm)?;
+    let (cache_key, tag): (&str, &[u8]) = match kind {
+        IterKind::ArrayValues | IterKind::ArrayKeys | IterKind::ArrayEntries => {
+            ("\0#array_iter_proto", b"Array Iterator")
+        }
+        IterKind::StringChars => ("\0#string_iter_proto", b"String Iterator"),
+        IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries => {
+            ("\0#map_iter_proto", b"Map Iterator")
+        }
+        IterKind::SetValues | IterKind::SetEntries => ("\0#set_iter_proto", b"Set Iterator"),
+    };
+    let a_key = vm.roots.atoms.intern(cache_key);
+    let op = vm.roots.intrinsics.object_proto;
+    let existing = get_prop_by_atom(vm, Value::from_object(op), a_key);
+    if existing.is_object() {
+        return Ok((existing.as_ptr().unwrap(), shape_id));
+    }
+    let sub = alloc_object_with_proto(vm, base, 2)?;
+    let r_sub = vm.push_root(Value::from_object(sub));
+    let tag_s = vm.alloc_ascii(tag)?;
+    let tag_k = symbol_to_prop_key(SYM_TO_STRING_TAG);
+    let sub_p = vm.root_at(r_sub).as_ptr().unwrap();
+    crate::es2024_wave::def_attrs_oom(vm, sub_p, &tag_k, Value::from_string(tag_s), false, false, true)?;
+    let sub_live = vm.root_at(r_sub).as_ptr().unwrap();
+    mark_as_prototype_chain(vm, sub_live);
+    if vm.locked_down {
+        freeze_object(vm, sub_live);
+    }
+    let op_live = vm.roots.intrinsics.object_proto;
+    put_own_prop_unchecked(vm, op_live, a_key, Value::from_object(sub_live))?;
+    let out = vm.root_at(r_sub).as_ptr().unwrap();
+    vm.pop_roots(r_sub);
+    Ok((out, shape_id))
+}
+
+/// Create a zero-leak heap-resident JS iterator object with its kind-specific prototype.
 pub fn make_iterator_obj(vm: &mut Vm, kind: IterKind, target: Value) -> Result<Value, OutOfMemory> {
     let saved = vm.push_root(target);
-    let (_, shape_id) = ensure_iter_proto_and_shape(vm)?;
+    let (proto_ptr, shape_id) = ensure_kind_iter_proto(vm, kind)?;
+    let r_proto = vm.push_root(Value::from_object(proto_ptr));
     let ptr = vm.alloc_gc(object_size(4))?;
-    let proto_live = vm.roots.iter_proto;
+    let proto_live = vm.root_at(r_proto).as_ptr().unwrap();
     let t_live = vm.root_at(saved);
     let clear_epoch = if matches!(
         kind,
@@ -610,7 +685,9 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                             let (atom, desc) = stack_keys[i];
                             if (desc.attrs & PROP_ENUMERABLE) == 0
                                 || excl_atoms.contains(&atom)
-                                || is_hidden_prop_key(vm.roots.atoms.get_str(atom))
+                                || crate::es2024_wave2::is_internal_prop_key(
+                                    vm.roots.atoms.get_str(atom),
+                                )
                             {
                                 continue;
                             }
@@ -675,12 +752,12 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                 for (atom, desc) in keys {
                     if (desc.attrs & PROP_ENUMERABLE) == 0
                         || excl_atoms.contains(&atom)
-                        || is_hidden_prop_key(vm.roots.atoms.get_str(atom))
+                        || crate::es2024_wave2::is_internal_prop_key(vm.roots.atoms.get_str(atom))
                     {
                         continue;
                     }
-                    let src_ptr = vm.root_at(saved).as_ptr().unwrap();
-                    let val = read_own_slot(vm, src_ptr, desc.slot);
+                    let sv = vm.root_at(saved);
+                    let val = crate::descriptor::read_own_prop_value(vm, sv, sv.as_ptr().unwrap(), desc)?;
                     let dst_ptr = vm.root_at(d_root).as_ptr().unwrap();
                     if put_own_prop_unchecked(vm, dst_ptr, atom, val).is_err() {
                         vm.pop_roots(saved);

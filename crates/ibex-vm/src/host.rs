@@ -897,7 +897,6 @@ impl Vm {
             let ab = self.heap.ptr_to_raw(ptr) as *mut ArrayBufferCell;
             (*ab).header = CellHeader::new(CellKind::ArrayBuffer, 0, 0, 0);
             (*ab).ext_id = 0;
-            (*ab).pad = 0;
             (*ab).data_ptr = core::ptr::null_mut();
         }
         let mut fast_detached = view_count == 0;
