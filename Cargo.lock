@@ -381,6 +381,7 @@ dependencies = [
  "ibex-heap",
  "ibex-value",
  "ibex-vm",
+ "ibex-web-core",
 ]
 
 [[package]]

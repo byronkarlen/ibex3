@@ -362,7 +362,15 @@ Object.defineProperty(globalThis, "_error", {
                 other => vm.make_type_error(&other.to_string()),
             })?;
             let ret = vm.get_global("__ibex_repl_ret");
-            let _ = vm.set_global("__ibex_repl_ret", Value::UNDEFINED);
+            let atom = vm.roots.atoms.intern("__ibex_repl_ret");
+            let g = vm.roots.intrinsics.global_obj;
+            let _ = ibex_vm::object::put_own_prop_with_attrs(
+                vm,
+                g,
+                atom,
+                Value::UNDEFINED,
+                ibex_vm::shape::PROP_WRITABLE | ibex_vm::shape::PROP_CONFIGURABLE,
+            );
             Ok(ret)
         }));
 
@@ -373,9 +381,9 @@ Object.defineProperty(globalThis, "_error", {
         &mut self,
         name: &str,
         val: Value,
-        _writable: bool,
-        _enumerable: bool,
-        _configurable: bool,
+        writable: bool,
+        enumerable: bool,
+        configurable: bool,
     ) -> Result<(), String> {
         let mut scope = self.vm.root_scope();
         let h_val = scope.root(val);
@@ -383,7 +391,17 @@ Object.defineProperty(globalThis, "_error", {
         let g = vm.roots.intrinsics.global_obj;
         let atom = vm.roots.atoms.intern(name);
         let v_live = scope.get(h_val);
-        ibex_vm::object::put_own_prop_unchecked(scope.vm(), g, atom, v_live)
+        let mut attrs = 0u8;
+        if writable {
+            attrs |= ibex_vm::shape::PROP_WRITABLE;
+        }
+        if enumerable {
+            attrs |= ibex_vm::shape::PROP_ENUMERABLE;
+        }
+        if configurable {
+            attrs |= ibex_vm::shape::PROP_CONFIGURABLE;
+        }
+        ibex_vm::object::put_own_prop_with_attrs(scope.vm(), g, atom, v_live, attrs)
             .map_err(|_| format!("failed to define global '{name}'"))
     }
 
@@ -429,7 +447,7 @@ Object.defineProperty(globalThis, "_error", {
         }
 
         let ret = self.vm.get_global("__ibex_repl_ret");
-        let _ = self.vm.set_global("__ibex_repl_ret", Value::UNDEFINED);
+        let _ = self.define_global_prop("__ibex_repl_ret", Value::UNDEFINED, true, false, true);
 
         // Record newly declared names for tab completion.
         for name in new_names {

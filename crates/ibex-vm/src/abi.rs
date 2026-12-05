@@ -13,6 +13,7 @@ pub const PIC_OWN_OVERFLOW: u32 = 2;
 pub const PIC_PROTO_INLINE: u32 = 3;
 pub const PIC_ABSENT: u32 = 4;
 pub const PIC_ADD_INLINE: u32 = 5;
+pub const PIC_PROTO_OVERFLOW: u32 = 6;
 
 /// Synthetic PIC shape IDs for non-`ObjectCell` prototype method caches (must match `dispatch_abi.h`).
 pub const SYNTH_SHAPE_STRING: u32 = 0xFFFF_FF01;
@@ -20,6 +21,7 @@ pub const SYNTH_SHAPE_ARRAY: u32 = 0xFFFF_FF02;
 pub const SYNTH_SHAPE_MAP: u32 = 0xFFFF_FF03;
 pub const SYNTH_SHAPE_SET: u32 = 0xFFFF_FF04;
 pub const SYNTH_SHAPE_REGEXP: u32 = 0xFFFF_FF05;
+pub const SYNTH_SHAPE_FUNCTION: u32 = 0xFFFF_FF06;
 
 /// Single polymorphic inline cache entry (16 bytes).
 #[repr(C)]

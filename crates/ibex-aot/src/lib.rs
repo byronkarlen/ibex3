@@ -15,7 +15,8 @@ pub mod select;
 
 pub use select::{
     AotTextReport, FnTextEntry, MeasuredObjectText, ProfileFrameKey, SelectionManifest,
-    load_selection_manifest, measure_aot_object_text, parse_selection_manifest, plan_selective_aot,
+    auto_select_manifest, load_selection_manifest, measure_aot_object_text,
+    parse_selection_manifest, plan_selective_aot,
 };
 
 use ibex_bc::{verify_function, verify_module_header};

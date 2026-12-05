@@ -210,6 +210,126 @@ int ibex_try_call_native_fast(
         }
         *out_res = ETAG_BOOL | (uint64_t)ok;
         return 1;
+    } else if (bid == 453u) {
+        /* Number.isSafeInteger(x) inline C fast path */
+        uint32_t ok = 0u;
+        if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+            double d = u64_to_f64(slow_args[0]);
+            ok = (uint32_t)(isfinite(d) != 0 && trunc(d) == d && fabs(d) <= 9007199254740991.0);
+        }
+        *out_res = ETAG_BOOL | (uint64_t)ok;
+        return 1;
+    } else if (bid == 279u && slow_argc == 1u
+        && (slow_this & PTAG_MASK) == PTAG_OBJECT
+        && slow_args[0] < FIRST_TAG_BITS) {
+        /* Array.prototype.at(i) inline C fast path for packed/holey dense arrays */
+        const uint8_t *arr = cage + (uint32_t)slow_this;
+        uint64_t ahdr; memcpy(&ahdr, arr, 8);
+        uint32_t ameta = (uint32_t)ahdr;
+        uint32_t alen = (uint32_t)(ahdr >> 32);
+        uint32_t st_off, props;
+        memcpy(&st_off, arr + 12, 4);
+        memcpy(&props, arr + 16, 4);
+        if (__builtin_expect((ameta & 0xffu) == CELL_ARRAY && props == 0u && st_off != 0u, 1)) {
+            double d = u64_to_f64(slow_args[0]);
+            if (d == d && d >= -2147483648.0 && d <= 2147483647.0) {
+                int64_t k = (int64_t)(int32_t)d;
+                if (k < 0) k += (int64_t)alen;
+                if (k < 0 || k >= (int64_t)alen) {
+                    *out_res = ETAG_UNDEFINED;
+                    return 1;
+                }
+                uint32_t idx = (uint32_t)k;
+                uint16_t ek = (uint16_t)(ameta >> 16);
+                const uint8_t *st = cage + st_off;
+                uint32_t slen; memcpy(&slen, st + 8, 4);
+                if (idx < slen) {
+                    if (ek == 0u) {
+                        double dv; memcpy(&dv, st + 16 + (size_t)idx * 8u, 8);
+                        *out_res = f64_to_u64(dv);
+                        return 1;
+                    } else {
+                        uint32_t sv; memcpy(&sv, st + 16 + (size_t)idx * 4u, 4);
+                        if (sv != SV_EMPTY) {
+                            *out_res = unpack_sv(cage, sv);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (bid == 72u && slow_argc == 1u
+        && (slow_this & PTAG_MASK) == PTAG_STRING
+        && slow_args[0] < FIRST_TAG_BITS) {
+        /* String.prototype.charAt(i) inline C fast path for 1-byte ASCII strings */
+        const uint8_t *sc = cage + (uint32_t)slow_this;
+        uint64_t shdr; memcpy(&shdr, sc, 8);
+        uint32_t smeta = (uint32_t)shdr;
+        uint32_t slen = (uint32_t)(shdr >> 32);
+        const uint8_t *sdata; uint32_t sbytes;
+        if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(sc, smeta, &sdata, &sbytes)) {
+            double d = u64_to_f64(slow_args[0]);
+            if (d == d && d >= 0.0 && d < (double)slen) {
+                uint8_t ch = sdata[(uint32_t)d];
+                if (ch < 128u) {
+                    uint32_t cp = vm->ascii_chars[ch];
+                    if (cp != 0u) {
+                        *out_res = PTAG_STRING | (uint64_t)cp;
+                        return 1;
+                    }
+                }
+            }
+        }
+    } else if (bid == 63u && !vm->gc_stress
+        && (slow_this & PTAG_MASK) == PTAG_STRING
+        && slow_argc >= 1u && slow_argc <= 2u
+        && slow_args[0] < FIRST_TAG_BITS
+        && (slow_argc == 1u || slow_args[1] < FIRST_TAG_BITS || slow_args[1] == ETAG_UNDEFINED)) {
+        /* String.prototype.substring inline C fast path for 1-byte strings */
+        const uint8_t *sc = cage + (uint32_t)slow_this;
+        uint64_t shdr; memcpy(&shdr, sc, 8);
+        uint32_t smeta = (uint32_t)shdr;
+        uint32_t slen = (uint32_t)(shdr >> 32);
+        const uint8_t *sdata; uint32_t sbytes;
+        if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(sc, smeta, &sdata, &sbytes)) {
+            double d0 = u64_to_f64(slow_args[0]);
+            if (d0 >= -2147483648.0 && d0 <= 2147483647.0) {
+                int32_t ilen = (int32_t)slen;
+                int32_t a = (d0 != d0 || d0 < 0.0) ? 0 : ((int32_t)d0 > ilen ? ilen : (int32_t)d0);
+                int32_t b = ilen;
+                int ok_b = 1;
+                if (slow_argc == 2u && slow_args[1] != ETAG_UNDEFINED) {
+                    double d1 = u64_to_f64(slow_args[1]);
+                    if (d1 >= -2147483648.0 && d1 <= 2147483647.0) {
+                        b = (d1 != d1 || d1 < 0.0) ? 0 : ((int32_t)d1 > ilen ? ilen : (int32_t)d1);
+                    } else { ok_b = 0; }
+                }
+                if (ok_b) {
+                    if (a > b) { int32_t t = a; a = b; b = t; }
+                    if (a == 0 && b == ilen) { *out_res = slow_this; return 1; }
+                    if (b > a) {
+                        uint32_t nlen = (uint32_t)(b - a);
+                        if (nlen == 1u && sdata[a] < 128u && vm->ascii_chars[sdata[a]] != 0u) {
+                            *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[sdata[a]];
+                            return 1;
+                        }
+                        if (nlen <= 512u) {
+                            uint32_t sz = (16u + nlen + 7u) & ~7u;
+                            if (vm->nursery_ptr + sz <= vm->nursery_end) {
+                                uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
+                                uint8_t *dst = cage + off;
+                                uint64_t hdr0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)nlen << 32);
+                                uint64_t hdr1 = (uint64_t)nlen << 32;
+                                memcpy(dst, &hdr0, 8); memcpy(dst + 8, &hdr1, 8);
+                                memcpy(dst + 16, sdata + a, nlen);
+                                *out_res = PTAG_STRING | (uint64_t)off;
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else if (bid == 81u) {
         /* Number.isNaN(x) inline C fast path */
         uint32_t ok = 0u;

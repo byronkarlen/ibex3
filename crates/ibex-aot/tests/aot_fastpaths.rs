@@ -166,3 +166,36 @@ print(nativeFastAndSynth() + "#" + c1 + "#" + c2 + "#" + items[0].seen + "#" + i
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+#[test]
+fn aot_auto_select_targets_compute_loops_and_skips_cold_glue() {
+    let src = r#"
+function coldGlueA(x) { return { a: x + 1, b: "ok", c: x * 2 }; }
+function coldGlueB(o) { return o.a + ":" + o.b + ":" + o.c; }
+function hotLoop(n) {
+  let acc = 0;
+  for (let i = 0; i < n; i++) acc += (i & 7) + 1;
+  return acc;
+}
+print(hotLoop(2000) + "|" + coldGlueB(coldGlueA(5)));
+"#;
+    let ibc = compile_js(src);
+    let manifest = ibex_aot::auto_select_manifest(&ibc).expect("auto_select_manifest");
+    let opts = CompileAotOptions {
+        rt_lib_path: Some(ensure_aot_rt_lib()),
+        ..Default::default()
+    };
+    let report = ibex_aot::plan_selective_aot(
+        &ibc,
+        Some(&manifest),
+        Some(128),
+        &opts,
+        &ibex_aot::EmitOptions::default(),
+    )
+    .expect("plan_selective_aot");
+    let hot = report.entries.iter().find(|e| e.name == "hotLoop").expect("hotLoop entry");
+    let cold_a = report.entries.iter().find(|e| e.name == "coldGlueA").expect("coldGlueA entry");
+    assert!(hot.compiled, "auto-select should compile loop-bearing hotLoop");
+    assert!(!cold_a.compiled, "auto-select should skip cold non-loop coldGlueA");
+    assert!(report.total_text_bytes <= 128 * 1024);
+}

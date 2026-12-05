@@ -4,7 +4,7 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use ibex_compile::{CompileOptions, compile_file};
 
-const USAGE: &str = "Usage: ibex3c <input.js|mjs|jsx|ts|tsx> -o <output.ibc|bin> [--aot] [--aot-select <manifest.json|.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript]";
+const USAGE: &str = "Usage: ibex3c <input.js|mjs|jsx|ts|tsx> -o <output.ibc|bin> [--aot] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript]";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Arguments {
@@ -133,9 +133,16 @@ fn run(args: Arguments) -> Result<(), String> {
     let bytes = compile_file(&args.input, &options).map_err(|e| e.to_string())?;
     let module = ibex_bc::verify_module_header(&bytes).map_err(|e| e.to_string())?;
     let ubsan = args.ubsan || std::env::var("IBEX3_AOT_UBSAN").as_deref() == Ok("1");
+    let is_auto_select = args.aot_select.as_deref() == Some(std::path::Path::new("auto"));
     let manifest = match args.aot_select {
+        Some(_) if is_auto_select => Some(ibex_aot::auto_select_manifest(&bytes)?),
         Some(ref path) => Some(ibex_aot::load_selection_manifest(path)?),
         None => None,
+    };
+    let effective_budget_kb = if is_auto_select {
+        args.aot_text_budget_kb.or(Some(128))
+    } else {
+        args.aot_text_budget_kb
     };
 
     if args.aot {
@@ -145,14 +152,14 @@ fn run(args: Arguments) -> Result<(), String> {
             ubsan,
             ..ibex_aot::CompileAotOptions::default()
         };
-        if manifest.is_some() || args.aot_text_budget_kb.is_some() || args.aot_text_report {
+        if manifest.is_some() || effective_budget_kb.is_some() || args.aot_text_report {
             // @ref LLP 0005.006#1-selective-aot-cli-per-function-text-report--absolute-__text-cap — selective AOT CLI
             let report = ibex_aot::compile_selective_aot_binary(
                 &bytes,
                 out_bin,
                 &aot_opts,
                 manifest.as_ref(),
-                args.aot_text_budget_kb,
+                effective_budget_kb,
             )?;
             for sel in &report.unmatched_selectors {
                 eprintln!("ibex3c: warning: AOT selector \"{sel}\" matched no function in module");
@@ -168,7 +175,7 @@ fn run(args: Arguments) -> Result<(), String> {
             std::fs::write(out_ibc, &bytes).map_err(|e| format!("{}: {e}", out_ibc.display()))?;
         }
         let selective_report =
-            if manifest.is_some() || args.aot_text_budget_kb.is_some() || args.aot_text_report {
+            if manifest.is_some() || effective_budget_kb.is_some() || args.aot_text_report {
                 let aot_opts = ibex_aot::CompileAotOptions {
                     ubsan,
                     ..ibex_aot::CompileAotOptions::default()
@@ -176,7 +183,7 @@ fn run(args: Arguments) -> Result<(), String> {
                 Some(ibex_aot::plan_selective_aot(
                     &bytes,
                     manifest.as_ref(),
-                    args.aot_text_budget_kb,
+                    effective_budget_kb,
                     &aot_opts,
                     &ibex_aot::EmitOptions::default(),
                 )?)

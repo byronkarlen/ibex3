@@ -149,6 +149,56 @@ pub fn load_selection_manifest(path: &Path) -> Result<SelectionManifest, String>
         .map_err(|e| format!("invalid AOT selection manifest {}: {e}", path.display()))
 }
 
+/// Automatically select loop-bearing compute kernels from an `.ibc` module for selective AOT,
+/// leaving cold/OO glue functions in bytecode to avoid binary bloat and L1i pressure.
+pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
+    use crate::analyze::{DecodedOp, analyze_function};
+    let view = verify_module_header(ibc).map_err(|e| format!("invalid .ibc: {e}"))?;
+    let mut scored: Vec<(u64, u32)> = Vec::new();
+    for fn_id in 0..view.header.num_functions {
+        let fa = analyze_function(&view, fn_id)?;
+        if fn_id == view.header.entry_func && !fa.has_loops {
+            continue;
+        }
+        if !fa.has_loops && !fa.is_pure_leaf {
+            continue;
+        }
+        if fa.counted_loops.is_empty() && fa.meta.code_len > 4096 {
+            continue;
+        }
+        let mut score = (fa.counted_loops.len() as u64) * 1000;
+        if fa.has_loops {
+            score += 200;
+        }
+        for inst in &fa.insts {
+            if matches!(
+                inst.op,
+                DecodedOp::IncAndJLessN { .. }
+                    | DecodedOp::JLessN { .. }
+                    | DecodedOp::JLeN { .. }
+                    | DecodedOp::AddN { .. }
+                    | DecodedOp::SubN { .. }
+                    | DecodedOp::MulN { .. }
+                    | DecodedOp::AddI8N { .. }
+                    | DecodedOp::BitAndI8N { .. }
+                    | DecodedOp::GetByVal { .. }
+                    | DecodedOp::PutByVal { .. }
+            ) {
+                score += 10;
+            }
+        }
+        if score > 0 {
+            scored.push((score, fn_id));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut manifest = SelectionManifest::default();
+    for (score, fn_id) in scored.into_iter().take(24) {
+        manifest.weights.insert(format!("fn#{fn_id}"), score);
+    }
+    Ok(manifest)
+}
+
 /// Parse an explicit function manifest (`["a", "b"]`, `{"functions":[...]}`, `{"hot":[...]}`)
 /// or a Chrome DevTools `.cpuprofile` JSON emitted by `ibex-inspect`.
 pub fn parse_selection_manifest(json: &str) -> Result<SelectionManifest, String> {

@@ -11,3 +11,4 @@ ibex-vm = { path = "../ibex-vm" }
 
 [dev-dependencies]
 ibex-compile = { path = "../ibex-compile" }
+ibex-web-core = { path = "../ibex-web-core" }

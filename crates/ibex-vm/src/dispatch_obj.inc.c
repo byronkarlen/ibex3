@@ -83,6 +83,12 @@
                     uint32_t sv; memcpy(&sv, holder + 16 + e->slot * 4u, 4);
                     regs[dst] = unpack_sv(cage, sv);
                     NEXT_AT(ip + OP_LEN_GET_BY_ID);
+                } else if (kind == PIC_PROTO_OVERFLOW && (ke >> 8) == vm->proto_epoch) {
+                    uint32_t ov_off, sv;
+                    memcpy(&ov_off, cage + e->aux_u32 + 8, 4);
+                    memcpy(&sv, cage + ov_off + 16 + e->slot * 4u, 4);
+                    regs[dst] = unpack_sv(cage, sv);
+                    NEXT_AT(ip + OP_LEN_GET_BY_ID);
                 } else if (kind == PIC_ABSENT && (ke >> 8) == vm->proto_epoch) {
                     regs[dst] = ETAG_UNDEFINED;
                     NEXT_AT(ip + OP_LEN_GET_BY_ID);
@@ -90,6 +96,7 @@
             } else {
                 uint32_t ck = meta & 0xffu;
                 uint32_t synth = 0u;
+                uint64_t sv_val;
                 if (ck == CELL_ARRAY) {
                     uint32_t proto, props;
                     memcpy(&proto, obj + 8, 4);
@@ -110,8 +117,19 @@
                     memcpy(&proto, obj + 8, 4);
                     memcpy(&props, obj + 24, 4);
                     if (props == 0u && proto == vm->regexp_proto) synth = SYNTH_SHAPE_REGEXP;
+                } else if (ck == CELL_NATIVE_FN || ck == CELL_CLOSURE) {
+                    uint32_t proto, props;
+                    memcpy(&proto, obj + 8, 4);
+                    memcpy(&props, obj + 16, 4);
+                    if (props != 0u) {
+                        if (inline_pic_get_own_props(cage, props, &ics[ip[5]], &sv_val)) {
+                            regs[dst] = sv_val;
+                            NEXT_AT(ip + OP_LEN_GET_BY_ID);
+                        }
+                    } else if (proto == vm->function_proto) {
+                        synth = SYNTH_SHAPE_FUNCTION;
+                    }
                 }
-                uint64_t sv_val;
                 if (synth && inline_pic_get_proto_synth(vm, cage, synth, &ics[ip[5]], &sv_val)) {
                     regs[dst] = sv_val;
                     NEXT_AT(ip + OP_LEN_GET_BY_ID);

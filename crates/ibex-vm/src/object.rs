@@ -5,7 +5,8 @@
 //! @ref LLP 0001#5-capability-security-invariants-phase-1 — override-safe immutable_prototype
 
 use crate::abi::{
-    PIC_ABSENT, PIC_ADD_INLINE, PIC_OWN_INLINE, PIC_OWN_OVERFLOW, PIC_PROTO_INLINE, Pic4, PicEntry,
+    PIC_ABSENT, PIC_ADD_INLINE, PIC_OWN_INLINE, PIC_OWN_OVERFLOW, PIC_PROTO_INLINE,
+    PIC_PROTO_OVERFLOW, Pic4, PicEntry, SYNTH_SHAPE_FUNCTION,
 };
 use crate::shape::{
     PROP_ACCESSOR, PROP_CONFIGURABLE, PROP_DEFAULT, PROP_WRITABLE, SHAPE_FLAG_IS_PROTO,
@@ -688,42 +689,38 @@ pub fn get_prop_result(
             let p = if proto.is_null() { vm.roots.intrinsics.array_buffer_proto } else { proto };
             lookup_proto_chain(vm, receiver, p, atom, None, 0)
         }
-        Some(CellKind::Closure) => {
-            let (cl_props, cl_proto) = unsafe {
-                let cl = &*(raw as *const ClosureCell);
-                (cl.props, cl.proto)
+        Some(CellKind::Closure | CellKind::NativeFn) => {
+            let kind = hdr.kind().unwrap();
+            let (fn_props, fn_proto) = unsafe {
+                if kind == CellKind::Closure {
+                    let cl = &*(raw as *const ClosureCell); (cl.props, cl.proto)
+                } else {
+                    let nf = &*(raw as *const NativeFnCell); (nf.props, nf.proto)
+                }
             };
-            if !cl_props.is_null() {
-                let ps =
-                    unsafe { (*(vm.heap.ptr_to_raw(cl_props) as *const ObjectCell)).header.extra };
-                if let Some(desc) = vm.shapes.lookup(ps, atom) {
-                    return crate::descriptor::read_own_prop_value(vm, receiver, cl_props, desc);
+            if !fn_props.is_null() {
+                let ph = unsafe { (*(vm.heap.ptr_to_raw(fn_props) as *const ObjectCell)).header };
+                if let Some(desc) = vm.shapes.lookup(ph.extra, atom) {
+                    if (desc.attrs & PROP_ACCESSOR) == 0 && atom != vm.wk.proto_key && let Some(p) = pic {
+                        let icap = ph.aux() as u32;
+                        let entry = if desc.slot < icap {
+                            PicEntry { shape_id: ph.extra, aux_u32: 0, slot: desc.slot, kind_epoch: PicEntry::pack_kind_epoch(PIC_OWN_INLINE, 0) }
+                        } else {
+                            PicEntry { shape_id: ph.extra, aux_u32: icap, slot: desc.slot - icap, kind_epoch: PicEntry::pack_kind_epoch(PIC_OWN_OVERFLOW, 0) }
+                        };
+                        insert_pic(p, entry);
+                    }
+                    return crate::descriptor::read_own_prop_value(vm, receiver, fn_props, desc);
                 }
             }
-            if atom == vm.wk.prototype && !hdr.is_frozen_cell() {
+            if kind == CellKind::Closure && atom == vm.wk.prototype && !hdr.is_frozen_cell() {
                 return crate::descriptor::ensure_closure_prototype(vm, receiver);
             }
-            if let Some(v) = crate::descriptor::fn_implicit_prop(vm, ptr, CellKind::Closure, atom) {
+            if let Some(v) = crate::descriptor::fn_implicit_prop(vm, ptr, kind, atom) {
                 return Ok(v);
             }
-            lookup_proto_chain(vm, receiver, cl_proto, atom, None, 0)
-        }
-        Some(CellKind::NativeFn) => {
-            let (nf_props, nf_proto) = unsafe {
-                let nf = &*(raw as *const NativeFnCell);
-                (nf.props, nf.proto)
-            };
-            if !nf_props.is_null() {
-                let ps =
-                    unsafe { (*(vm.heap.ptr_to_raw(nf_props) as *const ObjectCell)).header.extra };
-                if let Some(desc) = vm.shapes.lookup(ps, atom) {
-                    return crate::descriptor::read_own_prop_value(vm, receiver, nf_props, desc);
-                }
-            }
-            if let Some(v) = crate::descriptor::fn_implicit_prop(vm, ptr, CellKind::NativeFn, atom) {
-                return Ok(v);
-            }
-            lookup_proto_chain(vm, receiver, nf_proto, atom, None, 0)
+            let synth = if fn_props.is_null() && fn_proto == vm.roots.intrinsics.function_proto { SYNTH_SHAPE_FUNCTION } else { 0 };
+            lookup_proto_chain(vm, receiver, fn_proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::RegExp) => {
             let (proto, props) = unsafe { let r = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell); (r.proto, r.props) };
@@ -808,20 +805,14 @@ fn lookup_proto_chain(
                     && all_objects
                     && let Some(p) = pic
                     && receiver_shape != 0
-                    && desc.slot < hdr.aux() as u32
                 {
-                    insert_pic(
-                        p,
-                        PicEntry {
-                            shape_id: receiver_shape,
-                            aux_u32: cur.raw(),
-                            slot: desc.slot,
-                            kind_epoch: PicEntry::pack_kind_epoch(
-                                PIC_PROTO_INLINE,
-                                vm.shapes.proto_epoch,
-                            ),
-                        },
-                    );
+                    let icap = hdr.aux() as u32;
+                    let (pk, slot) = if desc.slot < icap {
+                        (PIC_PROTO_INLINE, desc.slot)
+                    } else {
+                        (PIC_PROTO_OVERFLOW, desc.slot - icap)
+                    };
+                    insert_pic(p, PicEntry { shape_id: receiver_shape, aux_u32: cur.raw(), slot, kind_epoch: PicEntry::pack_kind_epoch(pk, vm.shapes.proto_epoch) });
                 }
                 return Ok(read_own_slot(vm, cur, desc.slot));
             }

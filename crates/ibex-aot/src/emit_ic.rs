@@ -64,6 +64,8 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str) {
     let _ = writeln!(out, "                uint32_t ov; memcpy(&ov, o + 8, 4); uint32_t sv; memcpy(&sv, cage + ov + 16 + (size_t)pic->entries[k].slot * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
     let _ = writeln!(out, "            }} else if (kd == PIC_PROTO_INLINE && (ke >> 8) == vm->proto_epoch) {{");
     let _ = writeln!(out, "                uint32_t sv; memcpy(&sv, cage + pic->entries[k].aux_u32 + 16 + (size_t)pic->entries[k].slot * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
+    let _ = writeln!(out, "            }} else if (kd == PIC_PROTO_OVERFLOW && (ke >> 8) == vm->proto_epoch) {{");
+    let _ = writeln!(out, "                uint32_t ov, sv; memcpy(&ov, cage + pic->entries[k].aux_u32 + 8, 4); memcpy(&sv, cage + ov + 16 + (size_t)pic->entries[k].slot * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
     let _ = writeln!(out, "            }} else if (kd == PIC_ABSENT && (ke >> 8) == vm->proto_epoch) {{");
     let _ = writeln!(out, "                *out_val = ETAG_UNDEFINED; return 1;");
     let _ = writeln!(out, "            }}");
@@ -109,6 +111,10 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str) {
     let _ = writeln!(out, "    }} else if (kind == CELL_REGEXP) {{");
     let _ = writeln!(out, "        uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 24, 4);");
     let _ = writeln!(out, "        if (props == 0u && proto == vm->regexp_proto) synth = SYNTH_SHAPE_REGEXP;");
+    let _ = writeln!(out, "    }} else if (kind == CELL_NATIVE_FN || kind == CELL_CLOSURE) {{");
+    let _ = writeln!(out, "        uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 16, 4);");
+    let _ = writeln!(out, "        if (props != 0u) return inline_pic_get_own_props(cage, props, pic, out_val);");
+    let _ = writeln!(out, "        if (proto == vm->function_proto) synth = SYNTH_SHAPE_FUNCTION;");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    return synth ? inline_pic_get_proto_synth(vm, cage, synth, pic, out_val) : 0;");
     let _ = writeln!(out, "}}");
@@ -130,6 +136,8 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str) {
     let _ = writeln!(out, "                        uint32_t ovf; memcpy(&ovf, o + 8, 4); uint32_t sv; memcpy(&sv, cage + ovf + 16 + (size_t)pic->entries[k].slot * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
     let _ = writeln!(out, "                    }} else if (kd == PIC_PROTO_INLINE && (ke >> 8) == vm->proto_epoch) {{");
     let _ = writeln!(out, "                        uint32_t sv; memcpy(&sv, cage + pic->entries[k].aux_u32 + 16 + (size_t)pic->entries[k].slot * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
+    let _ = writeln!(out, "                    }} else if (kd == PIC_PROTO_OVERFLOW && (ke >> 8) == vm->proto_epoch) {{");
+    let _ = writeln!(out, "                        uint32_t ovf, sv; memcpy(&ovf, cage + pic->entries[k].aux_u32 + 8, 4); memcpy(&sv, cage + ovf + 16 + (size_t)pic->entries[k].slot * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
     let _ = writeln!(out, "                    }} else if (kd == PIC_ABSENT && (ke >> 8) == vm->proto_epoch) {{");
     let _ = writeln!(out, "                        *out_val = ETAG_UNDEFINED; return 1;");
     let _ = writeln!(out, "                    }}");

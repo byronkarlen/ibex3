@@ -80,12 +80,14 @@
 #define PIC_PROTO_INLINE    3u
 #define PIC_ABSENT          4u
 #define PIC_ADD_INLINE      5u
+#define PIC_PROTO_OVERFLOW  6u
 
 #define SYNTH_SHAPE_STRING  0xffffff01u
 #define SYNTH_SHAPE_ARRAY   0xffffff02u
 #define SYNTH_SHAPE_MAP     0xffffff03u
 #define SYNTH_SHAPE_SET     0xffffff04u
 #define SYNTH_SHAPE_REGEXP  0xffffff05u
+#define SYNTH_SHAPE_FUNCTION 0xffffff06u
 
 /* Dispatch statuses */
 #define DISPATCH_OK         0
@@ -719,9 +721,49 @@ IBEX_ALWAYS_INLINE int inline_pic_get_proto_synth(
         else return 0;
     }
     uint32_t ke = e->kind_epoch;
-    if (__builtin_expect((ke & 0xffu) == PIC_PROTO_INLINE && (ke >> 8) == vm->proto_epoch, 1)) {
-        uint32_t sv;
-        memcpy(&sv, cage + e->aux_u32 + 16 + e->slot * 4u, 4);
+    uint32_t kd = ke & 0xffu;
+    if (__builtin_expect((ke >> 8) == vm->proto_epoch, 1)) {
+        if (__builtin_expect(kd == PIC_PROTO_INLINE, 1)) {
+            uint32_t sv;
+            memcpy(&sv, cage + e->aux_u32 + 16 + e->slot * 4u, 4);
+            *out_val = unpack_sv(cage, sv);
+            return 1;
+        } else if (kd == PIC_PROTO_OVERFLOW) {
+            uint32_t ov_off, sv;
+            memcpy(&ov_off, cage + e->aux_u32 + 8, 4);
+            memcpy(&sv, cage + ov_off + 16 + e->slot * 4u, 4);
+            *out_val = unpack_sv(cage, sv);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+IBEX_ALWAYS_INLINE int inline_pic_get_own_props(
+    const uint8_t *cage,
+    uint32_t props_off,
+    const Pic4 *pic,
+    uint64_t *out_val
+) {
+    const uint8_t *po = cage + props_off;
+    uint64_t phdr; memcpy(&phdr, po, 8);
+    uint32_t sh = (uint32_t)(phdr >> 32), ic = ((uint32_t)phdr) >> 16;
+    const PicEntry *e = pic->entries;
+    if (__builtin_expect(e->shape_id != sh, 0)) {
+        if (e[1].shape_id == sh) e += 1;
+        else if (e[2].shape_id == sh) e += 2;
+        else if (e[3].shape_id == sh) e += 3;
+        else return 0;
+    }
+    uint32_t kd = e->kind_epoch & 0xffu;
+    if (__builtin_expect(kd == PIC_OWN_INLINE && e->slot < ic, 1)) {
+        uint32_t sv; memcpy(&sv, po + 16 + (size_t)e->slot * 4u, 4);
+        *out_val = unpack_sv(cage, sv);
+        return 1;
+    } else if (kd == PIC_OWN_OVERFLOW && __builtin_expect(ic == e->aux_u32, 1)) {
+        uint32_t ov_off, sv;
+        memcpy(&ov_off, po + 8, 4);
+        memcpy(&sv, cage + ov_off + 16 + (size_t)e->slot * 4u, 4);
         *out_val = unpack_sv(cage, sv);
         return 1;
     }
@@ -765,6 +807,12 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
             memcpy(&proto, obj + 8, 4);
             memcpy(&props, obj + 24, 4);
             if (props == 0u && proto == vm->regexp_proto) synth = SYNTH_SHAPE_REGEXP;
+        } else if (kind == CELL_NATIVE_FN || kind == CELL_CLOSURE) {
+            uint32_t proto, props;
+            memcpy(&proto, obj + 8, 4);
+            memcpy(&props, obj + 16, 4);
+            if (props != 0u) return inline_pic_get_own_props(cage, props, pic, out_callee);
+            if (proto == vm->function_proto) synth = SYNTH_SHAPE_FUNCTION;
         }
         return synth ? inline_pic_get_proto_synth(vm, cage, synth, pic, out_callee) : 0;
     }
@@ -774,6 +822,14 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
             uint32_t ke = pic->entries[_k].kind_epoch, kind = ke & 0xffu, sv;
             if (kind == PIC_PROTO_INLINE && __builtin_expect((ke >> 8) == vm->proto_epoch, 1)) {
                 memcpy(&sv, cage + pic->entries[_k].aux_u32 + 16 + pic->entries[_k].slot * 4u, 4);
+                if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
+                    *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
+                    return 1;
+                }
+            } else if (kind == PIC_PROTO_OVERFLOW && __builtin_expect((ke >> 8) == vm->proto_epoch, 1)) {
+                uint32_t ov_off;
+                memcpy(&ov_off, cage + pic->entries[_k].aux_u32 + 8, 4);
+                memcpy(&sv, cage + ov_off + 16 + pic->entries[_k].slot * 4u, 4);
                 if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
                     *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
                     return 1;
