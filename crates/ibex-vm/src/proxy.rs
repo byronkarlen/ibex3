@@ -264,7 +264,7 @@ pub fn builtin_proxy_revocable(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     let h = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let p = alloc_proxy(vm, t, h)?;
     let saved = vm.push_root(Value::from_object(p));
-    let rev_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "revoke", u32::MAX)
+    let rev_fn = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "", u32::MAX)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     let p_live = vm.root_at(saved).as_ptr().unwrap();
     vm.attach_bound_callback(rev_fn, BoundCallback::ProxyRevoke { proxy: p_live });
@@ -326,13 +326,13 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             }
             let ptr = target.as_ptr().unwrap();
             let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-            if hdr.kind() == Some(CellKind::TypedArray) {
-                if let Ok(idx) = vm.roots.atoms.get_str(atom).parse::<usize>() {
-                    if idx < hdr.extra as usize {
-                        crate::typed_array::typed_array_set(vm, ptr, idx, val);
-                    }
-                    return Ok(Value::TRUE);
+            if hdr.kind() == Some(CellKind::TypedArray)
+                && let Ok(idx) = vm.roots.atoms.get_str(atom).parse::<usize>()
+            {
+                if idx < hdr.extra as usize {
+                    crate::typed_array::typed_array_set(vm, ptr, idx, val);
                 }
+                return Ok(Value::TRUE);
             }
             Ok(Value::from_bool(put_prop_with_ic(vm, target, atom, val, None).is_ok()))
         }

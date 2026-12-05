@@ -414,6 +414,51 @@ pub enum BuiltinId {
     ThrowTypeErrorAccessor = 501,
     TagArgumentsObj = 502,
     SetGeneratorProto = 503,
+    ObjectProtoIsPrototypeOf = 504,
+    ObjectProtoToLocaleString = 505,
+    MathAcosh = 506,
+    MathAsinh = 507,
+    MathAtanh = 508,
+    MathCosh = 509,
+    MathExpm1 = 510,
+    MathFround = 511,
+    MathLog1p = 512,
+    MathSinh = 513,
+    MathTanh = 514,
+    NumberToExponential = 515,
+    NumberToPrecision = 516,
+    BigIntAsIntN = 517,
+    BigIntAsUintN = 518,
+    BigIntValueOf = 519,
+    BigIntToLocaleString = 520,
+    ReflectDefineProperty = 521,
+    ReflectGetOwnPropertyDescriptor = 522,
+    ReflectIsExtensible = 523,
+    ReflectPreventExtensions = 524,
+    ReflectSetPrototypeOf = 525,
+    StringRaw = 526,
+    StringIsWellFormed = 527,
+    StringToWellFormed = 528,
+    MapGroupBy = 529,
+    AggregateErrorCtor = 530,
+    SymbolValueOf = 531,
+    SymbolDescriptionGetter = 532,
+    ArrayBufferByteLengthGetter = 533,
+    MapSizeGetter = 534,
+    SetSizeGetter = 535,
+    RegExpSourceGetter = 536,
+    RegExpGlobalGetter = 537,
+    RegExpIgnoreCaseGetter = 538,
+    RegExpMultilineGetter = 539,
+    RegExpDotAllGetter = 540,
+    RegExpStickyGetter = 541,
+    RegExpUnicodeGetter = 542,
+    RegExpHasIndicesGetter = 543,
+    DateToPrimitive = 544,
+    FunctionHasInstance = 545,
+    AsyncIteratorReturnThis = 546,
+    GeneratorProtoMethod = 547,
+    AsyncGeneratorProtoMethod = 548,
 }
 
 impl BuiltinId {
@@ -807,6 +852,51 @@ impl BuiltinId {
             501 => Self::ThrowTypeErrorAccessor,
             502 => Self::TagArgumentsObj,
             503 => Self::SetGeneratorProto,
+            504 => Self::ObjectProtoIsPrototypeOf,
+            505 => Self::ObjectProtoToLocaleString,
+            506 => Self::MathAcosh,
+            507 => Self::MathAsinh,
+            508 => Self::MathAtanh,
+            509 => Self::MathCosh,
+            510 => Self::MathExpm1,
+            511 => Self::MathFround,
+            512 => Self::MathLog1p,
+            513 => Self::MathSinh,
+            514 => Self::MathTanh,
+            515 => Self::NumberToExponential,
+            516 => Self::NumberToPrecision,
+            517 => Self::BigIntAsIntN,
+            518 => Self::BigIntAsUintN,
+            519 => Self::BigIntValueOf,
+            520 => Self::BigIntToLocaleString,
+            521 => Self::ReflectDefineProperty,
+            522 => Self::ReflectGetOwnPropertyDescriptor,
+            523 => Self::ReflectIsExtensible,
+            524 => Self::ReflectPreventExtensions,
+            525 => Self::ReflectSetPrototypeOf,
+            526 => Self::StringRaw,
+            527 => Self::StringIsWellFormed,
+            528 => Self::StringToWellFormed,
+            529 => Self::MapGroupBy,
+            530 => Self::AggregateErrorCtor,
+            531 => Self::SymbolValueOf,
+            532 => Self::SymbolDescriptionGetter,
+            533 => Self::ArrayBufferByteLengthGetter,
+            534 => Self::MapSizeGetter,
+            535 => Self::SetSizeGetter,
+            536 => Self::RegExpSourceGetter,
+            537 => Self::RegExpGlobalGetter,
+            538 => Self::RegExpIgnoreCaseGetter,
+            539 => Self::RegExpMultilineGetter,
+            540 => Self::RegExpDotAllGetter,
+            541 => Self::RegExpStickyGetter,
+            542 => Self::RegExpUnicodeGetter,
+            543 => Self::RegExpHasIndicesGetter,
+            544 => Self::DateToPrimitive,
+            545 => Self::FunctionHasInstance,
+            546 => Self::AsyncIteratorReturnThis,
+            547 => Self::GeneratorProtoMethod,
+            548 => Self::AsyncGeneratorProtoMethod,
             _ => Self::Noop,
         }
     }
@@ -816,10 +906,108 @@ impl BuiltinId {
     pub fn spec_length(self) -> u8 {
         match self {
             Self::ObjectCtor
+            | Self::ObjectKeys
+            | Self::ObjectValues
+            | Self::ObjectEntries
+            | Self::ObjectFreeze
+            | Self::ObjectIsFrozen
+            | Self::ObjectSeal
+            | Self::ObjectIsSealed
+            | Self::ObjectPreventExtensions
+            | Self::ObjectIsExtensible
+            | Self::ObjectGetProto
+            | Self::ObjectGetOwnPropNames
+            | Self::ObjectGetOwnPropSymbols
+            | Self::ObjectGetOwnPropDescs
+            | Self::ObjectFromEntries
+            | Self::ObjectProtoHasOwn
+            | Self::ObjectProtoPropertyIsEnumerable
+            | Self::ObjectProtoIsPrototypeOf
+            | Self::FunctionCall
+            | Self::FunctionBind
             | Self::ArrayCtor
+            | Self::ArrayIsArray
+            | Self::ArrayFrom
+            | Self::ArrayPush
+            | Self::ArrayUnshift
+            | Self::ArrayJoin
+            | Self::ArrayIncludes
+            | Self::ArrayIndexOf
+            | Self::ArrayLastIndexOf
+            | Self::ArrayMap
+            | Self::ArrayFilter
+            | Self::ArrayReduce
+            | Self::ArrayReduceRight
+            | Self::ArrayForEach
+            | Self::ArraySome
+            | Self::ArrayEvery
+            | Self::ArrayFind
+            | Self::ArrayFindIndex
+            | Self::ArrayFindLast
+            | Self::ArrayFindLastIndex
+            | Self::ArrayConcat
+            | Self::ArrayFill
+            | Self::ArraySort
+            | Self::ArrayFlatMap
+            | Self::ArrayAt
+            | Self::ArrayToSorted
             | Self::StringCtor
+            | Self::StringFromCharCode
+            | Self::StringFromCodePoint
+            | Self::StringRaw
+            | Self::StringIndexOf
+            | Self::StringLastIndexOf
+            | Self::StringIncludes
+            | Self::StringStartsWith
+            | Self::StringEndsWith
+            | Self::StringCharAt
+            | Self::StringCharCodeAt
+            | Self::StringCodePointAt
+            | Self::StringAt
+            | Self::StringRepeat
+            | Self::StringConcat
+            | Self::StringMatch
+            | Self::StringMatchAll
+            | Self::StringSearch
+            | Self::StringPadStart
+            | Self::StringPadEnd
+            | Self::StringLocaleCompare
             | Self::NumberCtor
+            | Self::NumberIsNaN
+            | Self::NumberIsFinite
+            | Self::NumberIsInteger
+            | Self::NumberIsSafeInteger
+            | Self::NumberToPrecision
             | Self::BooleanCtor
+            | Self::BigIntCtor
+            | Self::MathAbs
+            | Self::MathFloor
+            | Self::MathCeil
+            | Self::MathRound
+            | Self::MathTrunc
+            | Self::MathSqrt
+            | Self::MathSin
+            | Self::MathCos
+            | Self::MathTan
+            | Self::MathAsin
+            | Self::MathAcos
+            | Self::MathAtan
+            | Self::MathLog
+            | Self::MathLog2
+            | Self::MathLog10
+            | Self::MathLog1p
+            | Self::MathExp
+            | Self::MathExpm1
+            | Self::MathCbrt
+            | Self::MathSign
+            | Self::MathClz32
+            | Self::MathAcosh
+            | Self::MathAsinh
+            | Self::MathAtanh
+            | Self::MathCosh
+            | Self::MathFround
+            | Self::MathSinh
+            | Self::MathTanh
             | Self::ErrorCtor
             | Self::TypeErrorCtor
             | Self::RangeErrorCtor
@@ -829,27 +1017,156 @@ impl BuiltinId {
             | Self::URIErrorCtor
             | Self::FunctionCtor
             | Self::ArrayBufferCtor
+            | Self::ArrayBufferIsView
             | Self::DataViewCtor
+            | Self::DataViewGetInt8
+            | Self::DataViewGetUint8
+            | Self::DataViewGetInt16
+            | Self::DataViewGetUint16
+            | Self::DataViewGetInt32
+            | Self::DataViewGetUint32
+            | Self::DataViewGetFloat32
+            | Self::DataViewGetFloat64
+            | Self::DataViewGetBigInt64
+            | Self::DataViewGetBigUint64
+            | Self::TypedArrayFrom
+            | Self::TypedArrayFill
+            | Self::TypedArraySet
+            | Self::TypedArrayAt
+            | Self::TypedArrayIndexOf
+            | Self::TypedArrayLastIndexOf
+            | Self::TypedArrayIncludes
+            | Self::TypedArrayJoin
+            | Self::TypedArraySort
+            | Self::TypedArrayForEach
+            | Self::TypedArrayMap
+            | Self::TypedArrayFilter
+            | Self::TypedArrayEvery
+            | Self::TypedArraySome
+            | Self::TypedArrayFind
+            | Self::TypedArrayFindIndex
+            | Self::TypedArrayFindLast
+            | Self::TypedArrayFindLastIndex
+            | Self::TypedArrayReduce
+            | Self::TypedArrayReduceRight
+            | Self::TypedArrayToSorted
+            | Self::RegExpExec
+            | Self::RegExpTest
             | Self::RegExpSymbolMatch
-            | Self::ReflectGetProto
-            | Self::ReflectOwnKeys
-            | Self::ArrayLastIndexOf
+            | Self::PromiseCtor
+            | Self::PromiseResolve
+            | Self::PromiseReject
+            | Self::PromiseAll
+            | Self::PromiseRace
+            | Self::PromiseAllSettled
+            | Self::PromiseAny
+            | Self::PromiseCatch
+            | Self::PromiseFinally
             | Self::SetDelete
             | Self::SetAdd
             | Self::SetHas
+            | Self::SetForEach
             | Self::MapGet
             | Self::MapHas
             | Self::MapDelete
-            | Self::SymbolToPrimitiveFn => 1,
-            Self::ProxyCtor
+            | Self::MapForEach
+            | Self::WeakMapGet
+            | Self::WeakMapHas
+            | Self::WeakMapDelete
+            | Self::WeakSetAdd
+            | Self::WeakSetHas
+            | Self::WeakSetDelete
+            | Self::WeakRefCtor
+            | Self::SymbolFor
+            | Self::SymbolKeyFor
+            | Self::SymbolToPrimitiveFn
+            | Self::ReflectGetProto
+            | Self::ReflectOwnKeys
+            | Self::ReflectIsExtensible
+            | Self::ReflectPreventExtensions
+            | Self::ParseFloat
+            | Self::GlobalIsNaN
+            | Self::GlobalIsFinite
+            | Self::EncodeURI
+            | Self::DecodeURI
+            | Self::EncodeURIComponent
+            | Self::DecodeURIComponent
+            | Self::Eval
+            | Self::DateParse
+            | Self::DateSetTime
+            | Self::DateSetMilliseconds
+            | Self::DateSetUtcMilliseconds
+            | Self::DateSetDate
+            | Self::DateSetUtcDate
+            | Self::DateToPrimitive
+            | Self::FunctionHasInstance
+            | Self::GeneratorProtoMethod
+            | Self::AsyncGeneratorProtoMethod => 1,
+            Self::ObjectAssign
+            | Self::ObjectCreate
+            | Self::ObjectDefineProps
+            | Self::ObjectGetOwnPropDesc
+            | Self::ObjectHasOwn
+            | Self::ObjectIs
+            | Self::ObjectSetProto
+            | Self::ObjectGroupBy
+            | Self::MapGroupBy
+            | Self::FunctionApply
+            | Self::ArraySlice
+            | Self::ArraySplice
+            | Self::ArrayCopyWithin
+            | Self::ArrayWith
+            | Self::ArrayToSpliced
+            | Self::StringSlice
+            | Self::StringSubstring
+            | Self::StringSplit
+            | Self::StringReplace
+            | Self::StringReplaceAll
+            | Self::MathMin
+            | Self::MathMax
+            | Self::MathPow
+            | Self::MathImul
+            | Self::MathAtan2
+            | Self::MathHypot
+            | Self::BigIntAsIntN
+            | Self::BigIntAsUintN
+            | Self::AggregateErrorCtor
+            | Self::ArrayBufferSlice
+            | Self::TypedArraySubarray
+            | Self::TypedArraySlice
+            | Self::TypedArrayCopyWithin
+            | Self::TypedArrayWith
+            | Self::DataViewSetInt8
+            | Self::DataViewSetUint8
+            | Self::DataViewSetInt16
+            | Self::DataViewSetUint16
+            | Self::DataViewSetInt32
+            | Self::DataViewSetUint32
+            | Self::DataViewSetFloat32
+            | Self::DataViewSetFloat64
+            | Self::DataViewSetBigInt64
+            | Self::DataViewSetBigUint64
+            | Self::ProxyCtor
             | Self::ProxyRevocable
             | Self::RegExpCtor
             | Self::RegExpSymbolSplit
+            | Self::PromiseThen
+            | Self::MapSet
+            | Self::WeakMapSet
             | Self::ReflectGet
             | Self::ReflectHas
             | Self::ReflectDelete
-            | Self::MapSet => 2,
-            Self::Uint8ArrayCtor
+            | Self::ReflectGetOwnPropertyDescriptor
+            | Self::ReflectSetPrototypeOf
+            | Self::ReflectConstruct
+            | Self::JsonParse
+            | Self::ParseInt
+            | Self::DateSetSeconds
+            | Self::DateSetUtcSeconds
+            | Self::DateSetMonth
+            | Self::DateSetUtcMonth => 2,
+            Self::ObjectDefineProp
+            | Self::Uint8ArrayCtor
             | Self::Int32ArrayCtor
             | Self::Float64ArrayCtor
             | Self::Int8ArrayCtor
@@ -861,7 +1178,15 @@ impl BuiltinId {
             | Self::BigInt64ArrayCtor
             | Self::BigUint64ArrayCtor
             | Self::ReflectSet
-            | Self::ReflectApply => 3,
+            | Self::ReflectApply
+            | Self::ReflectDefineProperty
+            | Self::JsonStringify
+            | Self::DateSetMinutes
+            | Self::DateSetUtcMinutes
+            | Self::DateSetFullYear
+            | Self::DateSetUtcFullYear => 3,
+            Self::DateSetHours | Self::DateSetUtcHours => 4,
+            Self::DateCtor | Self::DateUtc => 7,
             _ => 0,
         }
     }
@@ -882,6 +1207,7 @@ impl BuiltinId {
             | Self::SyntaxErrorCtor
             | Self::EvalErrorCtor
             | Self::URIErrorCtor
+            | Self::AggregateErrorCtor
             | Self::FunctionCtor
             | Self::ArrayBufferCtor
             | Self::DataViewCtor

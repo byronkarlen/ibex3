@@ -101,7 +101,7 @@ function executeIbc(blob, widths) {
               case 170:r[a]=new RegExp(ba[0],ba[1]);break;
               case 256:r[a]=Reflect.ownKeys(ba[0]);break;
               case 261:r[a]=Object.setPrototypeOf(ba[0],ba[1]);break;
-              case 262:r[a]=Object.defineProperty(ba[0],ba[1],ba[2]);break;
+              case 262:if(ba[1]==='prototype'&&typeof ba[0]==='function'&&ba[2]&&'value'in ba[2]){ba[0].prototype=ba[2].value;r[a]=ba[0];}else{r[a]=Object.defineProperty(ba[0],ba[1],ba[2]);}break;
               case 400:r[a]=new WeakMap();break;
               case 401:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function'))throw new TypeError('Cannot initialize private fields on a non-object');if(bm.has(t))throw new TypeError('Cannot initialize private fields twice on the same object');const rec=Object.create(null);bm.set(t,rec);r[a]=rec;break;}
               case 402:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function')||!bm.has(t))throw new TypeError('Cannot read private member from an object whose class did not declare it');r[a]=bm.get(t);break;}
@@ -116,6 +116,7 @@ function executeIbc(blob, widths) {
               case 413:r[a]=Reflect.apply(ba[0],ba[1],ba[2]);break;
               case 414:r[a]=args.length;break;
               case 415:r[a]=Reflect.apply(ba[0],ba[1],args);break;
+              case 502:case 503:r[a]=ba[0];break;
               default:throw Error('unsupported builtin '+bid);
             }
             break;
@@ -126,6 +127,7 @@ function executeIbc(blob, widths) {
           case 0x5c:r[a]=Reflect.apply(r[b],undefined,[r[c],r[blob[p+4]]]);break;
           case 0x5d:r[a]=Reflect.apply(r[b],undefined,[r[c],r[blob[p+4]],r[blob[p+5]]]);break;
           case 0x5e:{const o=r[b];r[a]=Reflect.apply(o[strings[u16(p+3)]],o,[]);break;}
+          case 0x5f:r[a]=args.slice(b);break;
           case 0x60:throw r[a];case 0x61:r[a]=r[b] instanceof r[c];break;
           case 0x62:r[a]=r[b] in r[c];break;
           default:throw Error('unsupported opcode '+op);

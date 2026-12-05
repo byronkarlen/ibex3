@@ -755,10 +755,10 @@ pub(crate) fn dispatch_date_and_locale(
                 vm.push_root(a);
             }
             let mut coerced = [f64::NAN; 4];
-            for i in 0..take_n {
+            for (i, slot) in coerced.iter_mut().enumerate().take(take_n) {
                 let n = crate::coerce::to_number(vm, vm.root_at(arg_base + i))
                     .inspect_err(|_| vm.pop_roots(saved))?;
-                coerced[i] = n;
+                *slot = n;
             }
             let this_live = vm.root_at(saved);
             vm.pop_roots(saved);

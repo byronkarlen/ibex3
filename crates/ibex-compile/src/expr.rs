@@ -961,9 +961,13 @@ impl<'a> Lower<'_, '_, 'a> {
 
 fn validate_regexp_literal(pattern: &str, flags: &str) -> Result<()> {
     let unicode = flags.contains('u') || flags.contains('v');
+    let v_mode = flags.contains('v');
     let bytes = pattern.as_bytes();
     let mut i = 0usize;
     let mut in_class = false;
+    // Inside `[...]`: 0 = none / just finished range, 1 = single atom, 2 = class escape (\d/\w/\s/\p)
+    let mut class_prev: u8 = 0;
+    let mut expecting_range_rhs = false;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' {
@@ -971,7 +975,9 @@ fn validate_regexp_literal(pattern: &str, flags: &str) -> Result<()> {
             if i >= bytes.len() {
                 break;
             }
-            if unicode && (bytes[i] == b'p' || bytes[i] == b'P') {
+            let esc = bytes[i];
+            let mut is_class_escape = matches!(esc, b'd' | b'D' | b'w' | b'W' | b's' | b'S');
+            if unicode && (esc == b'p' || esc == b'P') {
                 if i + 1 >= bytes.len() || bytes[i + 1] != b'{' {
                     return Err(CompileError::new(
                         "Invalid Unicode property escape in RegExp literal",
@@ -984,25 +990,84 @@ fn validate_regexp_literal(pattern: &str, flags: &str) -> Result<()> {
                     ));
                 };
                 let expr = &pattern[start..start + rel_end];
-                if !is_valid_unicode_property_expr(expr) {
+                if !is_valid_unicode_property_expr(expr, v_mode) {
                     return Err(CompileError::new(format!(
                         "Invalid Unicode property escape `\\p{{{expr}}}`"
                     )));
                 }
                 i = start + rel_end + 1;
-                continue;
+                is_class_escape = true;
+            } else if unicode && esc == b'u' && bytes.get(i + 1) == Some(&b'{') {
+                if let Some(rel_end) = bytes[i + 2..].iter().position(|&c| c == b'}') {
+                    i = i + 2 + rel_end + 1;
+                } else {
+                    i += 1;
+                }
+            } else if esc == b'u' && i + 4 < bytes.len() {
+                i += 5;
+            } else if esc == b'x' && i + 2 < bytes.len() {
+                i += 3;
+            } else if esc == b'c' && i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i += 1;
             }
-            i += 1;
+            if in_class {
+                if expecting_range_rhs {
+                    if unicode && is_class_escape {
+                        return Err(CompileError::new(
+                            "Invalid character class range in RegExp literal",
+                        ));
+                    }
+                    expecting_range_rhs = false;
+                    class_prev = 0;
+                } else {
+                    class_prev = if is_class_escape { 2 } else { 1 };
+                }
+            }
             continue;
         }
         if b == b'[' && !in_class {
             in_class = true;
+            class_prev = 0;
+            expecting_range_rhs = false;
             i += 1;
+            if bytes.get(i) == Some(&b'^') {
+                i += 1;
+            }
             continue;
         }
         if b == b']' && in_class {
             in_class = false;
+            class_prev = 0;
+            expecting_range_rhs = false;
             i += 1;
+            continue;
+        }
+        if in_class {
+            if b == b'-'
+                && !expecting_range_rhs
+                && class_prev != 0
+                && bytes.get(i + 1) != Some(&b']')
+            {
+                if unicode && class_prev == 2 {
+                    return Err(CompileError::new(
+                        "Invalid character class range in RegExp literal",
+                    ));
+                }
+                expecting_range_rhs = true;
+                i += 1;
+                continue;
+            }
+            if expecting_range_rhs {
+                expecting_range_rhs = false;
+                class_prev = 0;
+            } else {
+                class_prev = 1;
+            }
+            // Advance one UTF-8 char
+            let ch_len = pattern[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
             continue;
         }
         if !in_class && b == b'(' && i + 2 < bytes.len() && bytes[i + 1] == b'?' && bytes[i + 2] == b'<' {
@@ -1018,7 +1083,7 @@ fn validate_regexp_literal(pattern: &str, flags: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_valid_unicode_property_expr(expr: &str) -> bool {
+fn is_valid_unicode_property_expr(expr: &str, v_mode: bool) -> bool {
     if expr.is_empty() {
         return false;
     }
@@ -1040,8 +1105,7 @@ fn is_valid_unicode_property_expr(expr: &str) -> bool {
     ) {
         return false;
     }
-    matches!(
-        expr,
+    match expr {
         "ASCII"
             | "ASCII_Hex_Digit"
             | "AHex"
@@ -1157,9 +1221,14 @@ fn is_valid_unicode_property_expr(expr: &str) -> bool {
             | "Final_Punctuation" | "Other_Punctuation"
             | "Symbol" | "Math_Symbol" | "Currency_Symbol" | "Modifier_Symbol" | "Other_Symbol"
             | "Separator" | "Space_Separator" | "Line_Separator" | "Paragraph_Separator"
-            | "Other" | "Control" | "Format" | "Surrogate" | "Private_Use" | "Unassigned"
-            | "Basic_Emoji" | "Emoji_Keycap_Sequence" | "RGI_Emoji_Modifier_Sequence"
-            | "RGI_Emoji_Flag_Sequence" | "RGI_Emoji_Tag_Sequence" | "RGI_Emoji_ZWJ_Sequence"
-            | "RGI_Emoji"
-    )
+            | "Other" | "Control" | "Format" | "Surrogate" | "Private_Use" | "Unassigned" => true,
+            | "Basic_Emoji"
+            | "Emoji_Keycap_Sequence"
+            | "RGI_Emoji_Modifier_Sequence"
+            | "RGI_Emoji_Flag_Sequence"
+            | "RGI_Emoji_Tag_Sequence"
+            | "RGI_Emoji_ZWJ_Sequence"
+            | "RGI_Emoji" => v_mode,
+            _ => false,
+    }
 }

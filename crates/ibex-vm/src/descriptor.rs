@@ -224,7 +224,7 @@ pub fn is_object_sealed(vm: &Vm, ptr: HeapPtr32) -> bool {
         return true;
     }
     if hdr.kind() != Some(CellKind::Object) {
-        return true;
+        return false;
     }
     let sh = hdr.extra;
     if !vm.shapes.is_non_extensible(sh) {
@@ -251,7 +251,7 @@ pub fn is_object_frozen(vm: &Vm, ptr: HeapPtr32) -> bool {
         return true;
     }
     if hdr.kind() != Some(CellKind::Object) {
-        return true;
+        return false;
     }
     let sh = hdr.extra;
     if !vm.shapes.is_non_extensible(sh) {

@@ -70,6 +70,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub frame_spill: crate::spill::FrameSpill,
     pub this_upvalue: Option<u8>,
     pub rest_reg: Option<u8>,
+    pub raw_args_reg: Option<u8>,
     pub next_reg: u16,
     max_regs: u16,
     local_top: u16,
@@ -161,6 +162,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             frame_spill: crate::spill::FrameSpill::default(),
             this_upvalue: None,
             rest_reg: None,
+            raw_args_reg: None,
             next_reg: num_params as u16,
             max_regs: (num_params as u16).max(1),
             local_top: 0,
@@ -300,6 +302,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.synth_locals.iter().map(|(&s, &r)| (s, r)).collect();
         owned_synths.sort_by_key(|(s, _)| *s);
         for (synth, reg) in owned_synths {
+            if matches!(synth, SynthId::DerivedRawThis(fid) if fid == self.id) {
+                self.emit(Opcode::LoadThis, &[reg]);
+                continue;
+            }
             if matches!(
                 synth,
                 SynthId::ArgsState

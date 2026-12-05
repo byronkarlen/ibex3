@@ -20,16 +20,19 @@ pub const ARGUMENTS_TAG_KEY: &str = "\0#is_arguments";
 
 /// Internal hidden slot atom name on `Function.prototype` storing `%GeneratorFunction%.prototype`.
 pub const GEN_FN_PROTO_KEY: &str = "\0#gen_fn_proto";
+/// Internal hidden slot atom name on `Function.prototype` storing `%AsyncGeneratorFunction%.prototype`.
+pub const ASYNC_GEN_FN_PROTO_KEY: &str = "\0#async_gen_fn_proto";
+/// Internal hidden slot atom name on `Function.prototype` storing `%AsyncFunction%.prototype`.
+pub const ASYNC_FN_PROTO_KEY: &str = "\0#async_fn_proto";
 
-/// Look up `%GeneratorFunction%.prototype` from `Function.prototype`'s hidden slot.
-pub fn generator_fn_proto(vm: &Vm) -> HeapPtr32 {
+fn lookup_fn_proto_slot(vm: &Vm, key: &str) -> HeapPtr32 {
     let fp = vm.roots.intrinsics.function_proto;
     if fp.is_null() {
         return HeapPtr32::NULL;
     }
     let sh = unsafe { (*(vm.heap.ptr_to_raw(fp) as *const ibex_heap::ObjectCell)).header.extra };
     for (atom, desc) in vm.shapes.own_keys_in_order(sh) {
-        if vm.roots.atoms.get_str(atom) == GEN_FN_PROTO_KEY {
+        if vm.roots.atoms.get_str(atom) == key {
             let v = read_own_slot(vm, fp, desc.slot);
             if v.is_object() {
                 return v.as_ptr().unwrap();
@@ -39,15 +42,28 @@ pub fn generator_fn_proto(vm: &Vm) -> HeapPtr32 {
     fp
 }
 
-/// Look up `%GeneratorPrototype%` (`%GeneratorFunction%.prototype.prototype`).
-pub fn generator_proto(vm: &Vm) -> HeapPtr32 {
-    let gfp = generator_fn_proto(vm);
-    if gfp.is_null() {
+/// Look up `%GeneratorFunction%.prototype` from `Function.prototype`'s hidden slot.
+pub fn generator_fn_proto(vm: &Vm) -> HeapPtr32 {
+    lookup_fn_proto_slot(vm, GEN_FN_PROTO_KEY)
+}
+
+/// Look up `%AsyncGeneratorFunction%.prototype` from `Function.prototype`'s hidden slot.
+pub fn async_generator_fn_proto(vm: &Vm) -> HeapPtr32 {
+    lookup_fn_proto_slot(vm, ASYNC_GEN_FN_PROTO_KEY)
+}
+
+/// Look up `%AsyncFunction%.prototype` from `Function.prototype`'s hidden slot.
+pub fn async_fn_proto(vm: &Vm) -> HeapPtr32 {
+    lookup_fn_proto_slot(vm, ASYNC_FN_PROTO_KEY)
+}
+
+fn proto_prop_of(vm: &Vm, holder: HeapPtr32) -> HeapPtr32 {
+    if holder.is_null() {
         return vm.roots.intrinsics.object_proto;
     }
-    let sh = unsafe { (*(vm.heap.ptr_to_raw(gfp) as *const ibex_heap::ObjectCell)).header.extra };
+    let sh = unsafe { (*(vm.heap.ptr_to_raw(holder) as *const ibex_heap::ObjectCell)).header.extra };
     if let Some(desc) = vm.shapes.lookup(sh, vm.wk.prototype) {
-        let v = read_own_slot(vm, gfp, desc.slot);
+        let v = read_own_slot(vm, holder, desc.slot);
         if v.is_object() {
             return v.as_ptr().unwrap();
         }
@@ -55,8 +71,18 @@ pub fn generator_proto(vm: &Vm) -> HeapPtr32 {
     vm.roots.intrinsics.object_proto
 }
 
-/// Returns true if `ptr` is a `ClosureCell` with `FUNC_FLAG_GENERATOR` set.
-pub fn is_generator_closure(vm: &Vm, ptr: HeapPtr32) -> bool {
+/// Look up `%GeneratorPrototype%` (`%GeneratorFunction%.prototype.prototype`).
+pub fn generator_proto(vm: &Vm) -> HeapPtr32 {
+    proto_prop_of(vm, generator_fn_proto(vm))
+}
+
+/// Look up `%AsyncGeneratorPrototype%` (`%AsyncGeneratorFunction%.prototype.prototype`).
+pub fn async_generator_proto(vm: &Vm) -> HeapPtr32 {
+    proto_prop_of(vm, async_generator_fn_proto(vm))
+}
+
+/// Returns `(is_async, is_generator)` for a `ClosureCell`.
+pub fn closure_async_gen_flags(vm: &Vm, ptr: HeapPtr32) -> (bool, bool) {
     let (fn_id, mod_id) = unsafe {
         let cl = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ClosureCell);
         (cl.header.extra as usize, cl.module_id as usize)
@@ -64,7 +90,17 @@ pub fn is_generator_closure(vm: &Vm, ptr: HeapPtr32) -> bool {
     vm.modules
         .get(mod_id)
         .and_then(|m| m.func_metas.get(fn_id))
-        .is_some_and(|fm| (fm.flags & ibex_bc::FUNC_FLAG_GENERATOR) != 0)
+        .map_or((false, false), |fm| {
+            (
+                (fm.flags & ibex_bc::FUNC_FLAG_ASYNC) != 0,
+                (fm.flags & ibex_bc::FUNC_FLAG_GENERATOR) != 0,
+            )
+        })
+}
+
+/// Returns true if `ptr` is a `ClosureCell` with `FUNC_FLAG_GENERATOR` set.
+pub fn is_generator_closure(vm: &Vm, ptr: HeapPtr32) -> bool {
+    closure_async_gen_flags(vm, ptr).1
 }
 
 /// Returns true if `val` is a constructor per ES2024 `IsConstructor`.
@@ -610,6 +646,8 @@ pub fn dispatch_es2024(
                 };
                 let target_proto = if proto_v.is_object() {
                     proto_v.as_ptr().unwrap()
+                } else if callee.is_object() && closure_async_gen_flags(vm, callee.as_ptr().unwrap()).0 {
+                    async_generator_proto(vm)
                 } else {
                     generator_proto(vm)
                 };
@@ -742,8 +780,13 @@ pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
         Some(CellKind::Array) => unsafe { (*(raw as *const ibex_heap::ArrayCell)).proto },
         Some(CellKind::Closure) => {
             let p = unsafe { (*(raw as *const ibex_heap::ClosureCell)).proto };
-            if p == vm.roots.intrinsics.function_proto && is_generator_closure(vm, ptr) {
-                generator_fn_proto(vm)
+            if p == vm.roots.intrinsics.function_proto {
+                match closure_async_gen_flags(vm, ptr) {
+                    (true, true) => async_generator_fn_proto(vm),
+                    (false, true) => generator_fn_proto(vm),
+                    (true, false) => async_fn_proto(vm),
+                    (false, false) => p,
+                }
             } else {
                 p
             }
@@ -773,18 +816,25 @@ pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
 /// (or an empty object inheriting `%GeneratorPrototype%` for generator functions).
 pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, Value> {
     let saved = vm.push_root(receiver);
-    if receiver.is_object() && is_generator_closure(vm, receiver.as_ptr().unwrap()) {
-        let gp = generator_proto(vm);
-        if let Ok(proto_obj) = alloc_object_with_proto(vm, gp, 2) {
-            let p_val = Value::from_object(proto_obj);
-            let _ = put_own_prop_unchecked(
-                vm,
-                vm.root_at(saved).as_ptr().unwrap(),
-                vm.wk.prototype,
-                p_val,
-            );
-            vm.pop_roots(saved);
-            return Ok(p_val);
+    if receiver.is_object() {
+        let (is_async, is_gen) = closure_async_gen_flags(vm, receiver.as_ptr().unwrap());
+        if is_gen {
+            let gp = if is_async {
+                async_generator_proto(vm)
+            } else {
+                generator_proto(vm)
+            };
+            if let Ok(proto_obj) = alloc_object_with_proto(vm, gp, 2) {
+                let p_val = Value::from_object(proto_obj);
+                let _ = put_own_prop_unchecked(
+                    vm,
+                    vm.root_at(saved).as_ptr().unwrap(),
+                    vm.wk.prototype,
+                    p_val,
+                );
+                vm.pop_roots(saved);
+                return Ok(p_val);
+            }
         }
     }
     if let Ok(proto_obj) = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4) {

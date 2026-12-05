@@ -839,7 +839,10 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
             if hdr.is_frozen_cell() {
                 return 0;
             }
-            return array_delete(vm, ptr, idx).unwrap_or(true) as u32;
+            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+            if props.is_null() {
+                return array_delete(vm, ptr, idx).unwrap_or(true) as u32;
+            }
         }
     }
     let atom = crate::collections::prop_key_to_atom(vm, key);

@@ -820,6 +820,53 @@ pub fn call_builtin_extra(
             crate::dataview::dispatch_dataview(vm, id, this, args)
         }
         BuiltinId::Eval => builtin_eval(vm, args),
+        BuiltinId::ObjectProtoIsPrototypeOf
+        | BuiltinId::ObjectProtoToLocaleString
+        | BuiltinId::MathAcosh
+        | BuiltinId::MathAsinh
+        | BuiltinId::MathAtanh
+        | BuiltinId::MathCosh
+        | BuiltinId::MathExpm1
+        | BuiltinId::MathFround
+        | BuiltinId::MathLog1p
+        | BuiltinId::MathSinh
+        | BuiltinId::MathTanh
+        | BuiltinId::NumberToExponential
+        | BuiltinId::NumberToPrecision
+        | BuiltinId::BigIntAsIntN
+        | BuiltinId::BigIntAsUintN
+        | BuiltinId::BigIntValueOf
+        | BuiltinId::BigIntToLocaleString
+        | BuiltinId::ReflectDefineProperty
+        | BuiltinId::ReflectGetOwnPropertyDescriptor
+        | BuiltinId::ReflectIsExtensible
+        | BuiltinId::ReflectPreventExtensions
+        | BuiltinId::ReflectSetPrototypeOf
+        | BuiltinId::StringRaw
+        | BuiltinId::StringIsWellFormed
+        | BuiltinId::StringToWellFormed
+        | BuiltinId::MapGroupBy
+        | BuiltinId::AggregateErrorCtor
+        | BuiltinId::SymbolValueOf
+        | BuiltinId::SymbolDescriptionGetter
+        | BuiltinId::ArrayBufferByteLengthGetter
+        | BuiltinId::MapSizeGetter
+        | BuiltinId::SetSizeGetter
+        | BuiltinId::RegExpSourceGetter
+        | BuiltinId::RegExpGlobalGetter
+        | BuiltinId::RegExpIgnoreCaseGetter
+        | BuiltinId::RegExpMultilineGetter
+        | BuiltinId::RegExpDotAllGetter
+        | BuiltinId::RegExpStickyGetter
+        | BuiltinId::RegExpUnicodeGetter
+        | BuiltinId::RegExpHasIndicesGetter
+        | BuiltinId::DateToPrimitive
+        | BuiltinId::FunctionHasInstance
+        | BuiltinId::AsyncIteratorReturnThis
+        | BuiltinId::GeneratorProtoMethod
+        | BuiltinId::AsyncGeneratorProtoMethod => {
+            crate::es2024_wave::dispatch_wave(vm, id, this, args)
+        }
         _ => {
             let _ = (
                 to_int32,

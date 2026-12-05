@@ -123,7 +123,15 @@ pub(crate) fn define_getter(
     getter_id: BuiltinId,
 ) -> Result<(), OutOfMemory> {
     let saved = vm.push_root(Value::from_object(proto));
-    let getter = alloc_native_fn(vm, getter_id as u32, &format!("get {name}"), 0)?;
+    let fn_name = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
+        match vm.symbols.description(sym) {
+            Some(d) => format!("get [{d}]"),
+            None => "get ".to_string(),
+        }
+    } else {
+        format!("get {name}")
+    };
+    let getter = alloc_native_fn(vm, getter_id as u32, &fn_name, 0)?;
     let r_get = vm.push_root(Value::from_object(getter));
     let op = vm.roots.intrinsics.object_proto;
     let desc = alloc_object_with_proto(vm, op, 4)?;

@@ -250,11 +250,48 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .map(|&s| usize::from(!self.locals.contains_key(&s)) + usize::from(analysis.needs_tdz(s)))
             .sum();
         let has_rest = unit.params().is_some_and(|p| p.rest.is_some());
+        let has_raw_args = analysis.fns_using_arguments.contains(&id)
+            && !matches!(unit, Unit::Script(_) | Unit::ResumableDriver(_));
         let fixed_est = self.next_reg as usize
             + owned_sym_regs
             + owned_synths.len()
             + usize::from(has_rest)
+            + usize::from(has_raw_args)
             + slots.len();
+        // Capture incoming frame arguments at instruction 0 BEFORE any local/spill init writes
+        // to registers >= num_params (which would clobber extra args when argc > num_params).
+        if has_raw_args {
+            let reg = self.alloc()?;
+            self.emit(Opcode::NewRestArray, &[reg, 0]);
+            self.raw_args_reg = Some(reg);
+            self.needs_argc = true;
+            if has_rest {
+                let rreg = self.alloc()?;
+                self.emit_u16(Opcode::NewArray, rreg, 0);
+                let mark = self.mark();
+                let len = self.alloc()?;
+                self.emit(Opcode::GetLength, &[len, reg]);
+                let idx = self.alloc()?;
+                self.number(idx, self.num_params as f64)?;
+                let body = self.ir.label();
+                let end = self.ir.label();
+                self.ir.branch(Opcode::JLess, &[idx, len], body);
+                self.ir.jump(end);
+                self.ir.bind(body);
+                let item = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[item, reg, idx]);
+                self.emit(Opcode::ArrayPush, &[rreg, item]);
+                self.emit(Opcode::AddI8N, &[idx, idx, 1]);
+                self.ir.branch(Opcode::JLess, &[idx, len], body);
+                self.ir.bind(end);
+                self.release(mark);
+                self.rest_reg = Some(rreg);
+            }
+        } else if has_rest {
+            let reg = self.alloc()?;
+            self.emit(Opcode::NewRestArray, &[reg, self.num_params as u8]);
+            self.rest_reg = Some(reg);
+        }
         if fixed_est > MAX_FIXED_REGS as usize {
             let spill_reg = self.alloc()?;
             self.emit_u16(Opcode::NewArray, spill_reg, 0);
@@ -275,11 +312,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 let reg = self.alloc()?;
                 self.synth_locals.insert(synth, reg);
             }
-        }
-        if has_rest {
-            let reg = self.alloc()?;
-            self.emit(Opcode::NewRestArray, &[reg, self.num_params as u8]);
-            self.rest_reg = Some(reg);
         }
         for &symbol in owned_syms {
             let spill_now =

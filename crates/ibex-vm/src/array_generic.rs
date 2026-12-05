@@ -614,12 +614,13 @@ pub fn builtin_array_iter(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let this_val = require_coercible(vm, this_val, "iteration method")?;
     let mut scope = vm.root_scope();
-    let h_arr = scope.root(this_val);
     let h_cb = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_this_arg = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let len = to_length(scope.vm(), this_val)?;
+    let this_val = require_coercible(scope.vm(), this_val, "iteration method")?;
+    let h_arr = scope.root(this_val);
+    let arr_v = scope.get(h_arr);
+    let len = to_length(scope.vm(), arr_v)?;
     if !crate::proxy::is_callable(scope.vm_ref(), scope.get(h_cb)) {
         return Err(scope.vm().make_type_error("callback is not a function"));
     }
@@ -709,13 +710,14 @@ pub fn builtin_array_reduce(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    require_coercible(vm, this_val, if right { "reduceRight" } else { "reduce" })?;
     let mut scope = vm.root_scope();
-    let h_arr = scope.root(this_val);
     let h_cb = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_init = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
     let has_init = args.len() >= 2;
-    let len = to_length(scope.vm(), this_val)?;
+    let this_val = require_coercible(scope.vm(), this_val, if right { "reduceRight" } else { "reduce" })?;
+    let h_arr = scope.root(this_val);
+    let arr_v = scope.get(h_arr);
+    let len = to_length(scope.vm(), arr_v)?;
     if !crate::proxy::is_callable(scope.vm_ref(), scope.get(h_cb)) {
         return Err(scope.vm().make_type_error("callback is not a function"));
     }

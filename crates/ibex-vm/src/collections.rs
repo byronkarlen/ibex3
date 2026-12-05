@@ -28,6 +28,8 @@ pub const SYM_MATCH: SymbolId = SymbolId(8);
 pub const SYM_REPLACE: SymbolId = SymbolId(9);
 pub const SYM_SEARCH: SymbolId = SymbolId(10);
 pub const SYM_SPLIT: SymbolId = SymbolId(11);
+pub const SYM_MATCH_ALL: SymbolId = SymbolId(12);
+pub const SYM_UNSCOPABLES: SymbolId = SymbolId(13);
 
 /// Internal atom key prefix for Symbol-keyed properties (filtered out of string property listings).
 pub const SYMBOL_KEY_PREFIX: &str = "\0@sym:";
@@ -78,6 +80,8 @@ impl Default for SymbolTable {
             "Symbol.replace",
             "Symbol.search",
             "Symbol.split",
+            "Symbol.matchAll",
+            "Symbol.unscopables",
         ] {
             st.descriptions.push(Some(desc.to_string()));
         }

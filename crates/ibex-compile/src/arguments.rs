@@ -33,7 +33,7 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     /// Populate `SynthId::FnArguments(self.id)` at function entry before default initializers run.
-    pub(crate) fn init_fn_arguments(&mut self, unit: Unit<'a>) -> Result<()> {
+    pub(crate) fn init_fn_arguments(&mut self, _unit: Unit<'a>) -> Result<()> {
         if !self.analysis.fns_using_arguments.contains(&self.id) {
             return Ok(());
         }
@@ -63,19 +63,13 @@ impl<'a> Lower<'_, '_, 'a> {
         self.ir.jump(done);
 
         // Fallback when invoked from native/host/cross-module code without caller side-channel.
-        // Use true VM `CallFrame::argc` (`BUILTIN_CALL_ARGC`) so cross-module `arguments.length`
-        // accurately reflects actual arguments passed (LLP 0010).
+        // Use the raw incoming arguments captured at instruction 0 before prologue regs were initialized.
         self.ir.bind(fallback);
         self.needs_argc = true;
-        let param_count = unit.params().map_or(0, |p| p.items.len());
-        let argc_reg = self.alloc()?;
-        self.call_builtin(argc_reg, crate::class::BUILTIN_CALL_ARGC, &[])?;
-        self.emit_u16(Opcode::NewArray, args_reg, param_count as u16);
-        let idx_reg = self.alloc()?;
-        for index in 0..param_count {
-            self.number(idx_reg, (index + 1) as f64)?;
-            self.ir.branch(Opcode::JLess, &[argc_reg, idx_reg], done);
-            self.emit(Opcode::ArrayPush, &[args_reg, index as u8]);
+        if let Some(raw_reg) = self.raw_args_reg {
+            self.mov(args_reg, raw_reg);
+        } else {
+            self.emit(Opcode::NewRestArray, &[args_reg, 0]);
         }
 
         self.ir.bind(done);

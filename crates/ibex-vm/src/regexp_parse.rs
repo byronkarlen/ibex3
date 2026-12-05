@@ -280,8 +280,10 @@ impl Parser {
             false
         };
         let icase = self.icase();
+        let unicode = self.unicode();
         let mut cc = CharClass::new(negated);
         let mut pending: Option<u32> = None;
+        let mut pending_class_escape = false;
 
         while let Some(u) = self.peek() {
             if u == b']' as u16 {
@@ -292,25 +294,40 @@ impl Parser {
                 return Ok(Ast::Class(cc));
             }
             if u == b'-' as u16
-                && let Some(lo) = pending.take()
                 && self.units.get(self.pos + 1).copied() != Some(b']' as u16)
             {
-                self.pos += 1; // '-'
-                if let Some(hi) = self.parse_class_atom(&mut cc, icase)? {
-                    if lo > hi {
-                        return Err("Range out of order in RegExp character class".into());
+                if pending_class_escape {
+                    if unicode {
+                        return Err("Invalid character class range in RegExp".into());
                     }
-                    cc.add_cp_range(lo, hi, icase);
-                } else {
-                    cc.add_cp(lo, icase);
+                    self.pos += 1; // literal '-' in non-unicode mode
                     cc.add_unit(b'-' as u16, icase);
+                    pending_class_escape = false;
+                    continue;
                 }
-                continue;
+                if let Some(lo) = pending.take() {
+                    self.pos += 1; // '-'
+                    if let Some(hi) = self.parse_class_atom(&mut cc, icase)? {
+                        if lo > hi {
+                            return Err("Range out of order in RegExp character class".into());
+                        }
+                        cc.add_cp_range(lo, hi, icase);
+                    } else {
+                        if unicode {
+                            return Err("Invalid character class range in RegExp".into());
+                        }
+                        cc.add_cp(lo, icase);
+                        cc.add_unit(b'-' as u16, icase);
+                    }
+                    pending_class_escape = false;
+                    continue;
+                }
             }
             if let Some(p) = pending.take() {
                 cc.add_cp(p, icase);
             }
             pending = self.parse_class_atom(&mut cc, icase)?;
+            pending_class_escape = pending.is_none();
         }
         Err("Unterminated RegExp character class".into())
     }

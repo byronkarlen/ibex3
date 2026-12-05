@@ -796,6 +796,20 @@ impl<'a> Oracle<'a> {
                         }
                         Some((dst, Value::Undefined))
                     }
+                    CallBuiltin { dst, bid: 262, base, .. } => {
+                        let target = regs[base as usize].clone();
+                        let key = match &regs[base as usize + 1] {
+                            Value::String(s) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let desc = regs[base as usize + 2].clone();
+                        let val = Self::get(&desc, "value");
+                        Self::put(&target, &key, val);
+                        Some((dst, target))
+                    }
+                    CallBuiltin { dst, bid: 502 | 503, base, .. } => {
+                        Some((dst, regs[base as usize].clone()))
+                    }
                     CallBuiltin { .. } => panic!("oracle has no implicit runtime builtins"),
                 };
                 if let Some((dst, value)) = assign {

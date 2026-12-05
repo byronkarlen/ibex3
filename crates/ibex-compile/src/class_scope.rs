@@ -282,6 +282,7 @@ impl<'a> Analysis<'a> {
                 self.add_synth(SynthId::ClassBase(class_id), owner_fn, true);
                 if has_explicit_ctor {
                     self.add_synth(SynthId::DerivedThis(ctor_fn), ctor_fn, true);
+                    self.add_synth(SynthId::DerivedRawThis(ctor_fn), ctor_fn, false);
                     self.derived_this_target.insert(ctor_fn, ctor_fn);
                 }
             }
@@ -415,6 +416,15 @@ impl<'a> Analysis<'a> {
                 if let Some(&ctor_fn) = self.derived_this_target.get(&parent) {
                     self.derived_this_target.insert(id, ctor_fn);
                     self.capture_synth(id, SynthId::DerivedThis(ctor_fn));
+                    self.capture_synth(id, SynthId::DerivedRawThis(ctor_fn));
+                    if let Some(&cid) = self.ctor_class.get(&ctor_fn) {
+                        if self.classes[cid as usize].has_heritage {
+                            self.capture_synth(id, SynthId::ClassBase(cid));
+                        }
+                        if self.classes[cid as usize].init_fn.is_some() {
+                            self.capture_synth(id, SynthId::ClassInit(cid));
+                        }
+                    }
                 }
                 if let Some(&ctx) = self.fn_class_ctx.get(&parent) {
                     self.fn_class_ctx.insert(id, ctx);

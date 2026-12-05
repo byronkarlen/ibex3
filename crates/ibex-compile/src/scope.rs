@@ -200,6 +200,7 @@ pub(crate) enum SynthId {
     ClassComputedKey(u16, u16),
     /// Checked `this` cell for derived constructor `ctor_fn_id`.
     DerivedThis(u16),
+    DerivedRawThis(u16),
     /// Multi-file module namespace array `[ns_0, ..., ns_{M-1}, run_dep, import_lazy]` passed to `mod_init_m`.
     ModulesArray,
     /// Cell holding anonymous `export default <expr>` value in a multi-file module.

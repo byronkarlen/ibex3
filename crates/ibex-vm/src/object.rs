@@ -1260,16 +1260,26 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
             if atom == vm.wk.length {
                 return false;
             }
-            if let Some(idx) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
-            {
-                let _ = array_delete(vm, ptr, idx as usize);
-                return true;
-            }
             let props = unsafe { (*(raw as *const ArrayCell)).props };
-            if props.is_null() {
+            if !props.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                if vm.shapes.lookup(ps, atom).is_some() {
+                    if let Some(idx) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) {
+                        let _ = array_delete(vm, ptr, idx as usize);
+                    }
+                    props
+                } else if let Some(idx) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) {
+                    let _ = array_delete(vm, ptr, idx as usize);
+                    return true;
+                } else {
+                    return true;
+                }
+            } else {
+                if let Some(idx) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) {
+                    let _ = array_delete(vm, ptr, idx as usize);
+                }
                 return true;
             }
-            props
         }
         Some(CellKind::Closure | CellKind::NativeFn) => {
             let props = if hdr.kind() == Some(CellKind::Closure) {

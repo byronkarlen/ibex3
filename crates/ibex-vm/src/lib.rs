@@ -22,6 +22,7 @@ pub mod dataview;
 pub mod date;
 pub mod descriptor;
 pub mod es2024_ops;
+pub mod es2024_wave;
 pub mod fuel;
 pub mod host;
 pub mod inspect_hooks;

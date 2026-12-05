@@ -10,7 +10,7 @@ use crate::object::{
     freeze_object, get_prop_by_atom, is_object_frozen, prototype_of, to_int32, value_to_number,
 };
 use crate::string::{
-    heap_string_to_rust, js_f64_to_radix_string, js_f64_to_string, js_str_to_f64, value_to_bool,
+    heap_string_to_rust, js_f64_to_radix_string, js_f64_to_string, value_to_bool,
 };
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell, OutOfMemory, TypedArrayKind};
@@ -116,10 +116,7 @@ pub fn call_builtin(
             let val = i64::from_str_radix(&digits, radix).unwrap_or(0) as f64;
             Ok(Value::from_f64(if neg { -val } else { val }))
         }
-        BuiltinId::ParseFloat => {
-            let s = vm.format_value(arg0);
-            Ok(Value::from_f64(js_str_to_f64(&s)))
-        }
+        BuiltinId::ParseFloat => crate::es2024_wave::builtin_parse_float(vm, arg0),
         BuiltinId::GlobalIsNaN => Ok(Value::from_bool(crate::coerce::to_number(vm, arg0)?.is_nan())),
         BuiltinId::GlobalIsFinite => Ok(Value::from_bool(crate::coerce::to_number(vm, arg0)?.is_finite())),
         BuiltinId::InvokeHostCap => {
@@ -808,45 +805,7 @@ pub fn call_builtin(
         | BuiltinId::ReferenceErrorCtor
         | BuiltinId::SyntaxErrorCtor
         | BuiltinId::EvalErrorCtor
-        | BuiltinId::URIErrorCtor => {
-            let (proto, name) = match id {
-                BuiltinId::TypeErrorCtor => (vm.roots.intrinsics.type_error_proto, "TypeError"),
-                BuiltinId::RangeErrorCtor => (vm.roots.intrinsics.range_error_proto, "RangeError"),
-                BuiltinId::ReferenceErrorCtor => {
-                    (vm.roots.intrinsics.reference_error_proto, "ReferenceError")
-                }
-                BuiltinId::SyntaxErrorCtor => (vm.roots.intrinsics.syntax_error_proto, "SyntaxError"),
-                BuiltinId::EvalErrorCtor | BuiltinId::URIErrorCtor => {
-                    let err_name = if id == BuiltinId::EvalErrorCtor {
-                        "EvalError"
-                    } else {
-                        "URIError"
-                    };
-                    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-                    let a_ctor = vm.roots.atoms.intern(err_name);
-                    let ctor_v = get_prop_by_atom(vm, g, a_ctor);
-                    let p = if ctor_v.is_object() {
-                        let pv = get_prop_by_atom(vm, ctor_v, vm.wk.prototype);
-                        pv.as_ptr()
-                            .filter(|_| pv.is_object())
-                            .unwrap_or(vm.roots.intrinsics.error_proto)
-                    } else {
-                        vm.roots.intrinsics.error_proto
-                    };
-                    (p, err_name)
-                }
-                _ => (vm.roots.intrinsics.error_proto, "Error"),
-            };
-            let r_proto = vm.push_root(Value::from_object(proto));
-            let msg = if arg0.is_undefined() {
-                String::new()
-            } else {
-                crate::coerce::to_string_val(vm, arg0).inspect_err(|_| vm.pop_roots(r_proto))?
-            };
-            let proto_live = vm.root_at(r_proto).as_ptr().unwrap();
-            vm.pop_roots(r_proto);
-            Ok(vm.make_error_with_proto(proto_live, name, &msg))
-        }
+        | BuiltinId::URIErrorCtor => crate::es2024_wave::builtin_error_ctor(vm, id, args),
         BuiltinId::ErrorCaptureStackTrace => {
             crate::stack_trace::builtin_error_capture_stack_trace(vm, args)
         }
@@ -976,22 +935,7 @@ pub fn call_builtin(
             crate::regexp_js::string_search_regexp(vm, this_val, arg0)
         }
         BuiltinId::BigIntCtor => crate::bigint::builtin_bigint_ctor(vm, args),
-        BuiltinId::BigIntToString => {
-            if !this_val.is_bigint() {
-                return Err(vm.make_type_error("BigInt.prototype.toString requires a BigInt"));
-            }
-            let radix = if arg0.is_undefined() {
-                10
-            } else {
-                to_int32(value_to_number(vm, arg0)) as u32
-            };
-            if !(2..=36).contains(&radix) {
-                return Err(vm.make_range_error("toString() radix must be between 2 and 36"));
-            }
-            let s = crate::bigint::bigint_to_string(vm, this_val.as_ptr().unwrap(), radix);
-            let p = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
-            Ok(Value::from_string(p))
-        }
+        BuiltinId::BigIntToString => crate::es2024_wave::builtin_bigint_to_string(vm, this_val, arg0),
         BuiltinId::PromiseCtor => crate::promise::builtin_promise_ctor(vm, args),
         BuiltinId::PromiseResolve => {
             if bound_cap == 1 {

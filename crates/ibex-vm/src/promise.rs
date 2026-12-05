@@ -69,9 +69,9 @@ use crate::proxy::is_callable;
 pub fn make_resolver_pair(vm: &mut Vm, promise: HeapPtr32) -> Result<(Value, Value), OutOfMemory> {
     let mut scope = vm.root_scope();
     let h_p = scope.root(Value::from_object(promise));
-    let res_fn = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "resolve", u32::MAX)?;
+    let res_fn = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)?;
     let h_res = scope.root(Value::from_object(res_fn));
-    let rej_fn = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "reject", u32::MAX)?;
+    let rej_fn = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)?;
 
     let p_live = scope.get_ptr(h_p);
     let res_live = scope.get_ptr(h_res);

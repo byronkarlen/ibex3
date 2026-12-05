@@ -826,7 +826,7 @@ fn aot_selective_manifest_cpuprofile_and_text_budget() {
     assert_eq!(rep_unmatched.unmatched_selectors, vec!["doesNotExist".to_owned()]);
 
     // 6. `.cpuprofile` disambiguates two anonymous arrow functions by (url, lineNumber).
-    let anon_src = "const coldArrow = (x) => x + 1;\n\n\nconst hotArrow = (n) => {\n  let s = 0;\n  for (let i = 0; i < n; i++) s += i;\n  return s;\n};\nconsole.log(coldArrow(1), hotArrow(10));\n";
+    let anon_src = "const fns = [(x) => x + 1,\n\n\n(n) => {\n  let s = 0;\n  for (let i = 0; i < n; i++) s += i;\n  return s;\n}];\nconsole.log(fns[0](1), fns[1](10));\n";
     let anon_ibc = compile_source(
         anon_src,
         &CompileOptions {

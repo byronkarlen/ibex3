@@ -435,9 +435,9 @@ fn emit_inst(
             let _ = writeln!(out, " r{dst} = f64_to_u64(fmod(_da, _db)); }}");
         }
         DecodedOp::Neg { dst, src } => {
-            let _ = write!(out, "    {{ double _da; ");
-            ctx.to_num(out, "_da", src, inst_idx, pc, live_after);
-            let _ = writeln!(out, " r{dst} = f64_to_u64(-_da); }}");
+            let _ = write!(out, "    if (__builtin_expect(r{src} < FIRST_TAG_BITS, 1)) {{ r{dst} = f64_to_u64(-u64_to_f64(r{src})); }} else {{ uint64_t _ua = r{src}; ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, "uint64_t _r = ibex_slow_num_unop(vm, 0u, _ua);", &format!("r{dst} = _r;"));
+            let _ = writeln!(out, " }}");
         }
         DecodedOp::BitAnd { dst, a, b } => {
             let _ = write!(out, "    {{ double _da, _db; ");
@@ -461,9 +461,9 @@ fn emit_inst(
             let _ = writeln!(out, " r{dst} = f64_to_u64((double)(js_to_i32(_da) ^ js_to_i32(_db))); }}");
         }
         DecodedOp::BitNot { dst, src } => {
-            let _ = write!(out, "    {{ double _da; ");
-            ctx.to_num(out, "_da", src, inst_idx, pc, live_after);
-            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(~js_to_i32(_da))); }}");
+            let _ = write!(out, "    if (__builtin_expect(r{src} < FIRST_TAG_BITS, 1)) {{ r{dst} = f64_to_u64((double)(~js_to_i32(u64_to_f64(r{src})))); }} else {{ uint64_t _ua = r{src}; ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, "uint64_t _r = ibex_slow_num_unop(vm, 1u, _ua);", &format!("r{dst} = _r;"));
+            let _ = writeln!(out, " }}");
         }
         DecodedOp::Shl { dst, a, b } => {
             let _ = write!(out, "    {{ double _da, _db; ");
@@ -793,16 +793,21 @@ fn emit_inst(
         }
 
         DecodedOp::NewRestArray { dst, start } => {
+            // Do NOT clear dead slots in fp->regs before ibex_slow_new_rest_array:
+            // incoming arguments in fp->regs[start..fp->argc] are live for NewRestArray
+            // even when not bound to named parameter registers.
             let _ = write!(out, "    {{ ");
-            ctx.slow_assign(
+            if !ctx.frame_backed {
+                for r in live_after.iter() {
+                    let _ = write!(out, "fp->regs[{r}] = r{r}; ");
+                }
+            }
+            let _ = write!(
                 out,
-                inst_idx,
-                pc,
-                live_after,
-                &format!("uint64_t _r = ibex_slow_new_rest_array(vm, {start}u);"),
-                &format!("r{dst} = _r;"),
+                "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET(); uint64_t _r = ibex_slow_new_rest_array(vm, {start}u); "
             );
-            let _ = writeln!(out, " }}");
+            ctx.check_slow(out, inst_idx, pc, live_after);
+            let _ = writeln!(out, " r{dst} = _r; }}");
         }
 
         DecodedOp::Throw(reg) => {

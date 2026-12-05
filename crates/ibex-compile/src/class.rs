@@ -696,7 +696,11 @@ impl<'a> Lower<'_, '_, 'a> {
         let base = self.alloc()?;
         self.load_synth(base, SynthId::ClassBase(class_id))?;
         let raw_this = self.alloc()?;
-        self.emit(Opcode::LoadThis, &[raw_this]);
+        if self.id == ctor_fn_id {
+            self.emit(Opcode::LoadThis, &[raw_this]);
+        } else {
+            self.load_synth(raw_this, SynthId::DerivedRawThis(ctor_fn_id))?;
+        }
 
         let ret = self.alloc()?;
         let has_spread = arguments.iter().any(|a| a.as_expression().is_none());
