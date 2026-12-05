@@ -31,53 +31,99 @@ const OP_WS_HOST_CLOSE: u16 = 207;
 
 static WEBSOCKET_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/websocket.ibc"));
 
+/// Structured capability-denial error returned by [`WsHostActions`] capability hooks.
+///
+/// Translated by `ws_bridge` into a frozen guest `TypeError` with non-writable,
+/// non-configurable `code = "CAP_DENIED"`, `reason`, and `cap = "exact:ws"` (`LLP 0013 §3.6`).
+///
+/// @ref LLP 0013.000#22-cratesibex-web-coresrcws_bridgers-terminal-close-lease-hook-inbound-gate--structured-wscaperror — structured WsCapError
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WsCapError {
+    pub reason: &'static str,
+    pub message: String,
+}
+
+impl WsCapError {
+    pub fn new(reason: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            message: message.into(),
+        }
+    }
+}
+
 /// Host-supplied WebSocket action sink invoked synchronously on the session thread when JS calls
 /// `new WebSocket(...)`, `ws.send(...)`, or `ws.close(...)`.
 ///
-/// OCap hosts installing Tier 3 with `expose_global = false` implement `on_*_with_cap` to enforce
-/// per-package grants, shared budgets, and revocation on every connection and frame.
+/// OCap hosts installing Tier 3 with `expose_global = false` implement `on_*_with_cap`,
+/// `on_inbound_frame_with_cap`, and `on_socket_terminated` to enforce per-package grants,
+/// shared carrier concurrency/byte budgets, and revocation on every connection and frame.
 ///
 /// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — attributed WsHostActions
+/// @ref LLP 0013.000#22-cratesibex-web-coresrcws_bridgers-terminal-close-lease-hook-inbound-gate--structured-wscaperror — terminal close lease & inbound frame hooks
 pub trait WsHostActions: Send + 'static {
     fn on_open(&mut self, ws_id: u64, url: String, protocols: Vec<String>);
     fn on_send_text(&mut self, ws_id: u64, text: String);
     fn on_send_binary(&mut self, ws_id: u64, bytes: Vec<u8>);
     fn on_close(&mut self, ws_id: u64, code: u16, reason: String);
 
-    /// Capability-attributed open hook; returning `Err(reason)` rejects the open before any
-    /// host transport is started and throws a `TypeError` in guest JS.
+    /// Capability-attributed open hook; returning `Err(WsCapError)` rejects the open before any
+    /// host transport is started and throws a frozen `CAP_DENIED` `TypeError` in guest JS.
     fn on_open_with_cap(
         &mut self,
         _cap_id: u64,
         ws_id: u64,
         url: String,
         protocols: Vec<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), WsCapError> {
         self.on_open(ws_id, url, protocols);
         Ok(())
     }
 
-    /// Capability-attributed text send hook; returning `Err(reason)` rejects the send.
-    fn on_send_text_with_cap(&mut self, _cap_id: u64, ws_id: u64, text: String) -> Result<(), String> {
+    /// Capability-attributed text send hook; returning `Err(WsCapError)` rejects the send.
+    fn on_send_text_with_cap(
+        &mut self,
+        _cap_id: u64,
+        ws_id: u64,
+        text: String,
+    ) -> Result<(), WsCapError> {
         self.on_send_text(ws_id, text);
         Ok(())
     }
 
-    /// Capability-attributed binary send hook; returning `Err(reason)` rejects the send.
+    /// Capability-attributed binary send hook; returning `Err(WsCapError)` rejects the send.
     fn on_send_binary_with_cap(
         &mut self,
         _cap_id: u64,
         ws_id: u64,
         bytes: Vec<u8>,
-    ) -> Result<(), String> {
+    ) -> Result<(), WsCapError> {
         self.on_send_binary(ws_id, bytes);
         Ok(())
     }
 
-    /// Capability-attributed close hook.
+    /// Capability-attributed close request hook (JS `ws.close()` -> `CLOSING` state).
+    /// Do NOT release concurrency leases here; release them strictly in [`Self::on_socket_terminated`].
     fn on_close_with_cap(&mut self, _cap_id: u64, ws_id: u64, code: u16, reason: String) {
         self.on_close(ws_id, code, reason);
     }
+
+    /// Pre-delivery gate invoked before [`ws_deliver_text`] / [`ws_deliver_binary`] deliver an
+    /// inbound payload into guest JS. Returning `Err` suppresses delivery (e.g., after revocation
+    /// or when `maxResponseBytes` is exceeded).
+    fn on_inbound_frame_with_cap(
+        &mut self,
+        _cap_id: u64,
+        _ws_id: u64,
+        _byte_len: usize,
+    ) -> Result<(), WsCapError> {
+        Ok(())
+    }
+
+    /// Terminal lifecycle notification invoked strictly once when `ws_id` is removed from live
+    /// socket bookkeeping (`ws_deliver_close` or `unregister_websocket_host`), before any JS
+    /// `onclose` callback runs. Release concurrency `BudgetLease`s strictly here.
+    fn on_socket_terminated(&mut self, _cap_id: u64, _ws_id: u64) {}
 }
 
 #[derive(Default)]
@@ -213,8 +259,8 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                         Err(msg) => Some(msg),
                     }
                 };
-                if let Some(msg) = denied {
-                    return Err(vm.make_type_error(&msg));
+                if let Some(err) = denied {
+                    return Err(vm.make_cap_denied_error(err.reason, "exact:ws", &err.message));
                 }
             }
             Ok(Value::UNDEFINED)
@@ -229,8 +275,8 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                     let cap_id = guard.open_caps.get(&id).copied().unwrap_or(fallback_cap);
                     guard.actions.on_send_text_with_cap(cap_id, id, text).err()
                 };
-                if let Some(msg) = denied {
-                    return Err(vm.make_type_error(&msg));
+                if let Some(err) = denied {
+                    return Err(vm.make_cap_denied_error(err.reason, "exact:ws", &err.message));
                 }
             }
             Ok(Value::UNDEFINED)
@@ -245,8 +291,8 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                     let cap_id = guard.open_caps.get(&id).copied().unwrap_or(fallback_cap);
                     guard.actions.on_send_binary_with_cap(cap_id, id, bytes).err()
                 };
-                if let Some(msg) = denied {
-                    return Err(vm.make_type_error(&msg));
+                if let Some(err) = denied {
+                    return Err(vm.make_cap_denied_error(err.reason, "exact:ws", &err.message));
                 }
             }
             Ok(Value::UNDEFINED)
@@ -388,10 +434,20 @@ pub fn ws_ids_for_cap(vm: &Vm, cap_id: u64) -> Vec<u64> {
     ids
 }
 
-/// Detach any host WebSocket action sink registered for `vm` (call on session teardown).
+/// Detach any host WebSocket action sink registered for `vm` (call on session teardown),
+/// notifying [`WsHostActions::on_socket_terminated`] for every remaining open socket.
 pub fn unregister_websocket_host(vm: &Vm) {
     if let Some(st) = ws_state(vm) {
-        let count = st.lock().unwrap().open_caps.len();
+        let count = {
+            let mut guard = st.lock().unwrap();
+            let mut drained: Vec<(u64, u64)> = guard.open_caps.drain().collect();
+            drained.sort_unstable_by_key(|&(ws_id, _)| ws_id);
+            let n = drained.len();
+            for (ws_id, cap_id) in drained {
+                guard.actions.on_socket_terminated(cap_id, ws_id);
+            }
+            n
+        };
         for _ in 0..count {
             vm.abort_hooks.dec_live_resources();
         }
@@ -421,15 +477,44 @@ pub fn ws_deliver_open(vm: &mut Vm, ws_id: u64, protocol: &str, extensions: &str
     call_ws_deliver(scope.vm(), "wsDeliverOpen", &args)
 }
 
-pub fn ws_deliver_text(vm: &mut Vm, ws_id: u64, text: &str) -> Result<(), VmError> {
+fn admit_inbound_frame(vm: &Vm, ws_id: u64, byte_len: usize) -> bool {
+    let Some(st) = ws_state(vm) else {
+        return true;
+    };
+    let mut guard = st.lock().unwrap();
+    let Some(&cap_id) = guard.open_caps.get(&ws_id) else {
+        return false;
+    };
+    guard
+        .actions
+        .on_inbound_frame_with_cap(cap_id, ws_id, byte_len)
+        .is_ok()
+}
+
+/// Deliver an inbound text frame if admitted by [`WsHostActions::on_inbound_frame_with_cap`].
+/// Returns `Ok(true)` if delivered to JS, or `Ok(false)` if suppressed before JS saw the payload.
+pub fn ws_deliver_text_checked(vm: &mut Vm, ws_id: u64, text: &str) -> Result<bool, VmError> {
+    if !admit_inbound_frame(vm, ws_id, text.len()) {
+        return Ok(false);
+    }
     let mut scope = vm.root_scope();
     let ts = scope.vm().alloc_str(text).map_err(|_| VmError::OutOfMemory)?;
     let h_t = scope.root(Value::from_string(ts));
     let args = [Value::from_f64(ws_id as f64), scope.get(h_t)];
-    call_ws_deliver(scope.vm(), "wsDeliverText", &args)
+    call_ws_deliver(scope.vm(), "wsDeliverText", &args)?;
+    Ok(true)
 }
 
-pub fn ws_deliver_binary(vm: &mut Vm, ws_id: u64, bytes: &[u8]) -> Result<(), VmError> {
+pub fn ws_deliver_text(vm: &mut Vm, ws_id: u64, text: &str) -> Result<(), VmError> {
+    ws_deliver_text_checked(vm, ws_id, text).map(|_| ())
+}
+
+/// Deliver an inbound binary frame if admitted by [`WsHostActions::on_inbound_frame_with_cap`].
+/// Returns `Ok(true)` if delivered to JS, or `Ok(false)` if suppressed before JS saw the payload.
+pub fn ws_deliver_binary_checked(vm: &mut Vm, ws_id: u64, bytes: &[u8]) -> Result<bool, VmError> {
+    if !admit_inbound_frame(vm, ws_id, bytes.len()) {
+        return Ok(false);
+    }
     let mut scope = vm.root_scope();
     let ab = alloc_array_buffer_from_box(scope.vm(), bytes.to_vec().into_boxed_slice())
         .map_err(|_| VmError::OutOfMemory)?;
@@ -439,7 +524,12 @@ pub fn ws_deliver_binary(vm: &mut Vm, ws_id: u64, bytes: &[u8]) -> Result<(), Vm
         .map_err(|_| VmError::OutOfMemory)?;
     let h_ta = scope.root(Value::from_object(ta));
     let args = [Value::from_f64(ws_id as f64), scope.get(h_ta)];
-    call_ws_deliver(scope.vm(), "wsDeliverBinary", &args)
+    call_ws_deliver(scope.vm(), "wsDeliverBinary", &args)?;
+    Ok(true)
+}
+
+pub fn ws_deliver_binary(vm: &mut Vm, ws_id: u64, bytes: &[u8]) -> Result<(), VmError> {
+    ws_deliver_binary_checked(vm, ws_id, bytes).map(|_| ())
 }
 
 pub fn ws_deliver_error(vm: &mut Vm, ws_id: u64) -> Result<(), VmError> {
@@ -453,9 +543,18 @@ pub fn ws_deliver_close(
     reason: &str,
     was_clean: bool,
 ) -> Result<(), VmError> {
-    if let Some(st) = ws_state(vm)
-        && st.lock().unwrap().open_caps.remove(&ws_id).is_some()
-    {
+    let terminated = if let Some(st) = ws_state(vm) {
+        let mut guard = st.lock().unwrap();
+        if let Some(cap_id) = guard.open_caps.remove(&ws_id) {
+            guard.actions.on_socket_terminated(cap_id, ws_id);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if terminated {
         vm.abort_hooks.dec_live_resources();
     }
     let mut scope = vm.root_scope();

@@ -169,3 +169,326 @@ fn realm_template_refuses_init_time_cap_invocation_and_mismatched_rebinds() {
             .is_err()
     );
 }
+
+#[test]
+fn gate1_module_verifier_rejects_unapproved_ibc_and_offline_session_throws_frozen_cap_denied() {
+    use ibex_compile::{
+        ModuleFormat, ModuleResolver, PackagePolicy, ResolveError, ResolveRequest, ResolvedModule,
+        compile_with_resolver,
+    };
+    use ibex_vm::modules_rt::{FnCapabilityResolver, RuntimeProfile};
+    use std::sync::{Arc, Mutex};
+
+    struct SingleModuleResolver {
+        module: ResolvedModule,
+    }
+    impl ModuleResolver for SingleModuleResolver {
+        fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
+            if req.specifier == self.module.id {
+                Ok(self.module.clone())
+            } else if req.specifier.starts_with("exact:") {
+                Ok(ResolvedModule {
+                    id: req.specifier.to_string(),
+                    source: String::new(),
+                    format: ModuleFormat::VirtualCap,
+                    package_id: req.importer_package.unwrap_or("app").to_string(),
+                    side_effects: true,
+                    inject_globals: Vec::new(),
+                })
+            } else {
+                Err(ResolveError::new(format!("unknown specifier {}", req.specifier)))
+            }
+        }
+    }
+
+    // 1. Plain module with NO CapManifest must still pass through verify_module_load!
+    let plain_bc = compile_source("export const x = 42;", &CompileOptions::default()).unwrap();
+    let mut tampered_bc = plain_bc.clone();
+    tampered_bc.push(0);
+    let approved_plain = Arc::new(plain_bc.clone());
+
+    let mut vm_plain = Vm::new(VmConfig::default()).unwrap();
+    let expected = Arc::clone(&approved_plain);
+    vm_plain.set_cap_resolver(Box::new(
+        FnCapabilityResolver::new(|_, _| true, |vm, _, _| Ok(Value::from_f64(vm.modules.len() as f64)))
+            .with_module_verifier(move |bytes, _manifest| {
+                if bytes == expected.as_slice() {
+                    Ok(())
+                } else {
+                    Err("artifact_approval_digest mismatch".into())
+                }
+            }),
+    ));
+    let err = vm_plain
+        .run_module(tampered_bc)
+        .expect_err("unapproved .ibc without CapManifest must fail closed at Gate 1");
+    assert!(
+        matches!(err, VmError::Verify(ref m) if m.contains("artifact_approval_digest mismatch")),
+        "unexpected Gate 1 error: {err:?}"
+    );
+    vm_plain.run_module(plain_bc).expect("approved plain .ibc loads");
+
+    // 2. Approved bundle importing exact:http loads even in an offline session (Gate 1 checks
+    //    static policy, NOT live session!), and Gate 3 throws a frozen structured CAP_DENIED TypeError.
+    let mut resolver = SingleModuleResolver {
+        module: ResolvedModule {
+            id: "app/index.js".into(),
+            source: r#"
+                import { fetch } from "exact:http";
+                export function probeOffline() {
+                    try {
+                        fetch("https://api.example.com/v1");
+                        return "UNEXPECTED_ALLOW";
+                    } catch (e) {
+                        return JSON.stringify({
+                            isTypeError: e instanceof TypeError,
+                            frozen: Object.isFrozen(e),
+                            code: e.code,
+                            reason: e.reason,
+                            cap: e.cap,
+                            codeWritable: Object.getOwnPropertyDescriptor(e, "code").writable,
+                            codeConfigurable: Object.getOwnPropertyDescriptor(e, "code").configurable,
+                        });
+                    }
+                }
+            "#
+            .into(),
+            format: ModuleFormat::Esm,
+            package_id: "app".into(),
+            side_effects: true,
+            inject_globals: vec![],
+        },
+    };
+    let mut pkg_policy = PackagePolicy {
+        default_deny_imports: true,
+        default_deny_capabilities: true,
+        ..Default::default()
+    };
+    pkg_policy.allow_capability("app", "exact:http");
+    let bundle_bc = compile_with_resolver(
+        "app/index.js",
+        &mut resolver,
+        &CompileOptions {
+            return_module_namespace: true,
+            package_policy: Some(pkg_policy),
+            ..Default::default()
+        },
+    )
+    .expect("compile exact:http bundle");
+
+    let approved_bundle = Arc::new(bundle_bc.clone());
+    let live_online = Arc::new(Mutex::new(false));
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.set_runtime_profile(RuntimeProfile::CORE.with(ibex_bc::PROFILE_FETCH));
+    let live_for_cb = Arc::clone(&live_online);
+    let expected_bundle = Arc::clone(&approved_bundle);
+    vm.set_cap_resolver(Box::new(
+        FnCapabilityResolver::new(
+            |pkg, cap| pkg == "app" && cap == "exact:http",
+            move |vm, _pkg, cap| {
+                if cap != "exact:http" {
+                    return Err(vm.make_cap_denied_error("outside_grant", cap, "unsupported cap"));
+                }
+                let live_flag = Arc::clone(&live_for_cb);
+                let (fetch_fn, _slot) = vm
+                    .mint_host_cap(
+                        "fetch",
+                        Box::new(move |vm, _slot, _args| {
+                            if !*live_flag.lock().unwrap() {
+                                return Err(vm.make_cap_denied_error(
+                                    "outside_grant",
+                                    "exact:http",
+                                    "offline session has no http grant",
+                                ));
+                            }
+                            let s = vm.alloc_str("ONLINE_OK").map_err(|_| vm.make_range_error("oom"))?;
+                            Ok(Value::from_string(s))
+                        }),
+                    )
+                    .map_err(|_| vm.make_range_error("oom"))?;
+                let r_fn = vm.push_root(fetch_fn);
+                let ns = ibex_vm::object::alloc_object_with_proto(vm, ibex_value::HeapPtr32::NULL, 2)
+                    .map_err(|_| vm.make_range_error("oom"))?;
+                let r_ns = vm.push_root(Value::from_object(ns));
+                let a_fetch = vm.roots.atoms.intern("fetch");
+                let ns_ptr = vm.root_at(r_ns).as_ptr().unwrap();
+                let fn_v = vm.root_at(r_fn);
+                put_own_prop_unchecked(vm, ns_ptr, a_fetch, fn_v).map_err(|_| vm.make_range_error("oom"))?;
+                let out = vm.root_at(r_ns);
+                vm.pop_roots(r_fn);
+                Ok(out)
+            },
+        )
+        .with_module_verifier(move |bytes, manifest| {
+            if bytes != expected_bundle.as_slice() {
+                return Err("bundle digest mismatch".into());
+            }
+            if manifest.is_none() {
+                return Err("missing CapManifest".into());
+            }
+            Ok(())
+        }),
+    ));
+
+    let ns = vm.run_module(bundle_bc).expect("Gate 1 allows approved bundle even offline");
+    let r_ns = vm.push_root(ns);
+    let a_probe = vm.roots.atoms.intern("probeOffline");
+    let ns_live = vm.root_at(r_ns);
+    let probe_fn = ibex_vm::object::get_prop_by_atom(&mut vm, ns_live, a_probe);
+    let r_probe = vm.push_root(probe_fn);
+    let f1 = vm.root_at(r_probe);
+    let res = vm.call_value(f1, Value::UNDEFINED, &[]).expect("probe returns json");
+    assert_eq!(
+        value_as_string(&vm, res),
+        r#"{"isTypeError":true,"frozen":true,"code":"CAP_DENIED","reason":"outside_grant","cap":"exact:http","codeWritable":false,"codeConfigurable":false}"#
+    );
+
+    // Flip live session online without reloading bundle -> cached closure immediately reflects live policy!
+    *live_online.lock().unwrap() = true;
+    let f2 = vm.root_at(r_probe);
+    let res2 = vm.call_value(f2, Value::UNDEFINED, &[]).expect("probe after online");
+    assert_eq!(value_as_string(&vm, res2), "UNEXPECTED_ALLOW");
+    vm.pop_roots(r_ns);
+}
+
+#[test]
+fn pooled_realm_template_rebinds_prelude_ctor_cap_and_isolates_live_session_grants() {
+    use std::sync::{Arc, Mutex};
+
+    let prelude_src = r#"
+    globalThis.__runSession = function(envKey, url) {
+        const sock = new __CapSocket(url);
+        const isInst = sock instanceof __CapSocket;
+        let envVal;
+        try {
+            envVal = "ok:" + __capEnvGet(envKey);
+        } catch (e) {
+            envVal = "err:" + e.code + ":" + e.reason + ":" + e.cap + ":" + Object.isFrozen(e);
+        }
+        return JSON.stringify({ isInst, url: sock.url, envVal });
+    };
+    "#;
+    let bc = compile_source(prelude_src, &CompileOptions::default()).unwrap();
+
+    // Build shared immutable RealmTemplate with a frozen prelude prototype + prelude ctor cap + prelude fn cap.
+    let mut tmpl_vm = Vm::new(VmConfig::default()).unwrap();
+    let obj_proto = tmpl_vm.roots.intrinsics.object_proto;
+    let proto_ptr = ibex_vm::object::alloc_object_with_proto(&mut tmpl_vm, obj_proto, 2).unwrap();
+    let proto_val = Value::from_object(proto_ptr);
+    let r_proto = tmpl_vm.push_root(proto_val);
+    ibex_vm::object::freeze_object(&mut tmpl_vm, proto_ptr);
+
+    let (ctor_val, ctor_slot) = tmpl_vm
+        .mint_prelude_ctor_cap("CapSocket", tmpl_vm.root_at(r_proto))
+        .expect("mint prelude ctor cap");
+    let r_ctor = tmpl_vm.push_root(ctor_val);
+    let (env_val, env_slot) = tmpl_vm
+        .mint_prelude_cap("envGet")
+        .expect("mint prelude env cap");
+    let r_env = tmpl_vm.push_root(env_val);
+
+    let g = tmpl_vm.roots.intrinsics.global_obj;
+    let a_sock = tmpl_vm.roots.atoms.intern("__CapSocket");
+    let a_env = tmpl_vm.roots.atoms.intern("__capEnvGet");
+    let ctor_v = tmpl_vm.root_at(r_ctor);
+    let env_v = tmpl_vm.root_at(r_env);
+    put_own_prop_unchecked(&mut tmpl_vm, g, a_sock, ctor_v).unwrap();
+    put_own_prop_unchecked(&mut tmpl_vm, g, a_env, env_v).unwrap();
+    tmpl_vm.pop_roots(r_proto);
+
+    tmpl_vm.run_module(bc).unwrap();
+    let tmpl = tmpl_vm
+        .capture_realm_template_with_prelude_caps(Value::UNDEFINED, &[ctor_slot, env_slot])
+        .expect("capture template with prelude ctor + fn caps");
+
+    // Rebind onto a pooled VM across two sessions with disjoint live session grants!
+    let mut pooled = Vm::new(VmConfig::default()).unwrap();
+    for (session_idx, allowed_key, allowed_prefix) in [
+        (1, "API_KEY", "wss://sess1.example/"),
+        (2, "OTHER_KEY", "wss://sess2.example/"),
+    ] {
+        let live_allowed_key = Arc::new(Mutex::new(Some(allowed_key.to_string())));
+        let key_cb_state = Arc::clone(&live_allowed_key);
+        let prefix = allowed_prefix.to_string();
+
+        let ctor_cb: CapCallback = Box::new(move |vm, _slot, args| {
+            let url = args
+                .first()
+                .map(|v| value_as_string(vm, *v))
+                .unwrap_or_default();
+            if !url.starts_with(&prefix) {
+                return Err(vm.make_cap_denied_error("outside_grant", "exact:ws", "origin denied"));
+            }
+            // Retrieve the frozen prototype directly from __CapSocket.prototype on the reset VM!
+            let ctor = vm.get_global("__CapSocket");
+            let a_proto = vm.wk.prototype;
+            let p_val = ibex_vm::object::get_prop_by_atom(vm, ctor, a_proto);
+            let inst = ibex_vm::object::alloc_object_with_proto(vm, p_val.as_ptr().unwrap(), 2)
+                .map_err(|_| vm.make_range_error("oom"))?;
+            let r_inst = vm.push_root(Value::from_object(inst));
+            let s = vm.alloc_str(&url).map_err(|_| vm.make_range_error("oom"))?;
+            let a_url = vm.roots.atoms.intern("url");
+            let inst_ptr = vm.root_at(r_inst).as_ptr().unwrap();
+            put_own_prop_unchecked(vm, inst_ptr, a_url, Value::from_string(s))
+                .map_err(|_| vm.make_range_error("oom"))?;
+            let out = vm.root_at(r_inst);
+            vm.pop_roots(r_inst);
+            Ok(out)
+        });
+
+        let env_cb: CapCallback = Box::new(move |vm, _slot, args| {
+            let req = args
+                .first()
+                .map(|v| value_as_string(vm, *v))
+                .unwrap_or_default();
+            let guard = key_cb_state.lock().unwrap();
+            match guard.as_deref() {
+                Some(k) if k == req => {
+                    let v = format!("secret-{session_idx}");
+                    let s = vm.alloc_str(&v).map_err(|_| vm.make_range_error("oom"))?;
+                    Ok(Value::from_string(s))
+                }
+                None => Err(vm.make_cap_denied_error("revoked", "exact:env", "env revoked")),
+                _ => Err(vm.make_cap_denied_error("outside_grant", "exact:env", "env key denied")),
+            }
+        });
+
+        pooled
+            .reset_from_template_with_caps(&tmpl, vec![(ctor_slot, ctor_cb), (env_slot, env_cb)])
+            .expect("reset pooled VM with prelude ctor + fn caps");
+
+        let k_ok = Value::from_string(pooled.alloc_str(allowed_key).unwrap());
+        let r_k = pooled.push_root(k_ok);
+        let u_ok = Value::from_string(pooled.alloc_str(&format!("{allowed_prefix}live")).unwrap());
+        let r_u = pooled.push_root(u_ok);
+        let run_fn1 = pooled.get_global("__runSession");
+        let a0 = pooled.root_at(r_k);
+        let a1 = pooled.root_at(r_u);
+        let out = pooled.call_value(run_fn1, Value::UNDEFINED, &[a0, a1]).unwrap();
+        pooled.pop_roots(r_k);
+        assert_eq!(
+            value_as_string(&pooled, out),
+            format!(
+                r#"{{"isInst":true,"url":"{allowed_prefix}live","envVal":"ok:secret-{session_idx}"}}"#
+            )
+        );
+
+        // Live mid-session narrowing (revoking env grant) takes effect immediately on the next call!
+        *live_allowed_key.lock().unwrap() = None;
+        let k2 = Value::from_string(pooled.alloc_str(allowed_key).unwrap());
+        let r_k2 = pooled.push_root(k2);
+        let u2 = Value::from_string(pooled.alloc_str(&format!("{allowed_prefix}live2")).unwrap());
+        let r_u2 = pooled.push_root(u2);
+        let run_fn2 = pooled.get_global("__runSession");
+        let b0 = pooled.root_at(r_k2);
+        let b1 = pooled.root_at(r_u2);
+        let out2 = pooled.call_value(run_fn2, Value::UNDEFINED, &[b0, b1]).unwrap();
+        pooled.pop_roots(r_k2);
+        assert_eq!(
+            value_as_string(&pooled, out2),
+            format!(
+                r#"{{"isInst":true,"url":"{allowed_prefix}live2","envVal":"err:CAP_DENIED:revoked:exact:env:true"}}"#
+            )
+        );
+    }
+}

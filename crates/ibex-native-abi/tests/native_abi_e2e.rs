@@ -960,3 +960,182 @@ fn fail_closed_validation_and_multi_target_codegen() {
         assert!(kotlin_rt.contains(sym), "Kotlin runtime missing symbol {sym}");
     }
 }
+
+#[test]
+fn multi_package_principal_attribution_shared_prototypes_illegal_ctor_and_scoped_listeners() {
+    use ibex_native_abi::{NativeCallDecision, NativeHostHooks};
+
+    struct PrincipalAuditHooks {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+        denied_principal: &'static str,
+        denied_op: &'static str,
+    }
+
+    impl NativeHostHooks for PrincipalAuditHooks {
+        fn before_call_for_principal(
+            &mut self,
+            principal: &str,
+            _module_id: u32,
+            _module_name: &str,
+            op: &OpDecl,
+            _args: &WirePayload,
+            default_ctx: IbexCallContextC,
+        ) -> NativeCallDecision {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((principal.to_string(), op.name.clone()));
+            if principal == self.denied_principal && op.name == self.denied_op {
+                return NativeCallDecision::Deny {
+                    code: "CAP_DENIED:outside_grant:exact:mod/audio".into(),
+                    message: format!("op {} denied for {principal}", op.name),
+                };
+            }
+            NativeCallDecision::Allow(default_ctx)
+        }
+    }
+
+    let state = MockNativeState::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut vm = Vm::new(VmConfig::default()).expect("vm init");
+    ibex_web_core::install(&mut vm).expect("install web_core");
+
+    let host = NativeModuleHost::with_hooks(
+        77,
+        1,
+        1,
+        Box::new(PrincipalAuditHooks {
+            calls: Arc::clone(&calls),
+            denied_principal: "pkg-b@2.0.0",
+            denied_op: "echoDynamic",
+        }),
+    );
+
+    let schema = sample_schema();
+    let vtable = make_mock_vtable(&schema, &state);
+    let binding = NativeModuleBinding::new(schema, vtable).expect("valid binding");
+    let mid = host.register_module(binding).expect("register");
+
+    // Bind two distinct per-package namespaces for the same native module.
+    let ns_a = host
+        .build_module_namespace_for_principal(&mut vm, "audio", "pkg-a@1.0.0")
+        .expect("build pkg-a namespace");
+    let r_a = vm.push_root(ns_a);
+    let ns_b = host
+        .build_module_namespace_for_principal(&mut vm, "audio", "pkg-b@2.0.0")
+        .expect("build pkg-b namespace");
+    let r_b = vm.push_root(ns_b);
+
+    let g = vm.roots.intrinsics.global_obj;
+    let ka = vm.roots.atoms.intern("AudioA");
+    let kb = vm.roots.atoms.intern("AudioB");
+    let va = vm.root_at(r_a);
+    let vb = vm.root_at(r_b);
+    put_own_prop_unchecked(&mut vm, g, ka, va).unwrap();
+    put_own_prop_unchecked(&mut vm, g, kb, vb).unwrap();
+    vm.pop_roots(r_a);
+
+    // 1. Module ops attribute per principal; pkg-b denied op throws frozen structured CAP_DENIED;
+    //    shared Player prototype supports simultaneous handles from pkg-a & pkg-b, instanceof across
+    //    both constructors, per-handle principal attribution on play(), and blocks new a.constructor(...)!
+    let res = eval_js(
+        &mut vm,
+        r#"
+        const echoA = AudioA.echoDynamic("ok-a");
+        let deniedB = null;
+        try {
+            AudioB.echoDynamic("nope-b");
+        } catch (e) {
+            deniedB = {
+                isTypeError: e instanceof TypeError,
+                frozen: Object.isFrozen(e),
+                code: e.code,
+                reason: e.reason,
+                cap: e.cap,
+            };
+        }
+
+        const a = new AudioA.Player("track-a");
+        const b = new AudioB.Player("track-b");
+        const sharedProto = Object.getPrototypeOf(a) === Object.getPrototypeOf(b);
+        const instCheck = (a instanceof AudioA.Player)
+            && (a instanceof AudioB.Player)
+            && (b instanceof AudioA.Player)
+            && (b instanceof AudioB.Player);
+        const playA = a.play(1.5);
+        const playB = b.play(2.0);
+
+        let ctorEscapeBlocked = false;
+        try {
+            new a.constructor("escape");
+        } catch (e) {
+            ctorEscapeBlocked = (e instanceof TypeError) && String(e.message).includes("Illegal constructor");
+        }
+
+        let protoFrozen = false;
+        try {
+            Object.getPrototypeOf(a).evil = 1;
+        } catch (e) {
+            protoFrozen = true;
+        }
+
+        globalThis.__framesA = [];
+        globalThis.__framesB = [];
+        AudioA.addListener("frame", v => globalThis.__framesA.push(v));
+        AudioB.addListener("frame", v => globalThis.__framesB.push(v));
+
+        // pkg-b calling removeAllListeners() MUST only clear pkg-b's listeners!
+        AudioB.removeAllListeners();
+
+        globalThis.__out = JSON.stringify({
+            echoA,
+            deniedB,
+            sharedProto,
+            instCheck,
+            playA,
+            playB,
+            ctorEscapeBlocked,
+            protoFrozen,
+        });
+        "#,
+    );
+    assert_eq!(
+        res,
+        r#"{"echoA":"ok-a","deniedB":{"isTypeError":true,"frozen":true,"code":"CAP_DENIED","reason":"outside_grant","cap":"exact:mod/audio"},"sharedProto":true,"instCheck":true,"playA":"playing:track-a@1.5","playB":"playing:track-b@2","ctorEscapeBlocked":true,"protoFrozen":true}"#
+    );
+
+    // Verify exact per-principal call attribution across module ops, constructors, and handle methods!
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![
+            ("pkg-a@1.0.0".to_string(), "echoDynamic".to_string()),
+            ("pkg-b@2.0.0".to_string(), "echoDynamic".to_string()),
+            ("pkg-a@1.0.0".to_string(), "createPlayer".to_string()),
+            ("pkg-b@2.0.0".to_string(), "createPlayer".to_string()),
+            ("pkg-a@1.0.0".to_string(), "play".to_string()),
+            ("pkg-b@2.0.0".to_string(), "play".to_string()),
+        ]
+    );
+
+    // observe_event(1, 0) must NOT have fired yet because pkg-a's listener is still active!
+    assert_eq!(*state.observe_log.lock().unwrap(), vec![(1, 1)]);
+
+    // Emit an event: pkg-a receives it, pkg-b does not!
+    let mut w = WireWriter::new();
+    w.write_i32(42).unwrap();
+    assert!(host.inbox().emit_event(mid, 1, w.finish()));
+    host.drain_turn(&mut vm).unwrap();
+    assert_eq!(
+        eval_js(
+            &mut vm,
+            r#"globalThis.__out = JSON.stringify({ a: globalThis.__framesA, b: globalThis.__framesB });"#
+        ),
+        r#"{"a":[42],"b":[]}"#
+    );
+
+    // Now pkg-a removes its listeners -> observe_event(1, 0) fires!
+    eval_js(&mut vm, r#"AudioA.removeAllListeners(); globalThis.__out = "done";"#);
+    assert_eq!(*state.observe_log.lock().unwrap(), vec![(1, 1), (1, 0)]);
+
+    host.teardown(&mut vm);
+}

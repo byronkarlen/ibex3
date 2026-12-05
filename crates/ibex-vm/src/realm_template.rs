@@ -287,6 +287,27 @@ impl Vm {
         )
     }
 
+    /// Mint a frozen realm-prelude `HostCap` constructor placeholder (with frozen `.prototype`)
+    /// before capturing a [`RealmTemplate`], rebound per session via [`Vm::reset_from_template_with_caps`].
+    ///
+    /// @ref LLP 0013.000#21-cratesibex-vm-gate-1-approval-hook-frozen-cap_denied--pooled-prelude-ctor-caps — pooled prelude constructor cap
+    pub fn mint_prelude_ctor_cap(
+        &mut self,
+        name: &str,
+        proto: Value,
+    ) -> Result<(Value, CapSlot), VmError> {
+        self.mint_host_ctor_cap(
+            name,
+            proto,
+            Box::new(|vm, _slot, _args| {
+                vm.prelude_cap_invoked = true;
+                Err(vm.make_type_error(
+                    "HostCap constructor cannot be invoked during RealmTemplate initialization",
+                ))
+            }),
+        )
+    }
+
     /// Capture an immutable [`RealmTemplate`] alongside one extra rooted `Value` (such as a
     /// module's evaluated export namespace object) returned by [`Vm::reset_from_template_with_root`].
     pub fn capture_realm_template_with_root(

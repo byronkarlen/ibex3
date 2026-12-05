@@ -2,7 +2,7 @@
 //! for [`NativeModuleHost`] (`LLP 0011`).
 
 use crate::c_abi::IbexHandleC;
-use crate::runtime::{LiveHandle, NativeModuleHost};
+use crate::runtime::{EventListenerEntry, LiveHandle, NativeModuleHost};
 use crate::wire::HandleCodec;
 use ibex_seam::OpaqueHandleId;
 use ibex_value::{SymbolId, Value};
@@ -16,6 +16,7 @@ use ibex_web_core::make_dom_exception;
 pub(crate) struct HostHandleCodec<'a> {
     pub(crate) host: &'a NativeModuleHost,
     pub(crate) module_id: u32,
+    pub(crate) principal: String,
     pub(crate) used_keys: Vec<u64>,
 }
 
@@ -136,6 +137,7 @@ impl HandleCodec for HostHandleCodec<'_> {
                 LiveHandle {
                     module_id: self.module_id,
                     class_id,
+                    principal: self.principal.clone(),
                     handle,
                     weak_ref: weak_root,
                     external_bytes,
@@ -186,6 +188,13 @@ pub(crate) fn read_signal_reason(vm: &mut Vm, sig: Value) -> Value {
 }
 
 pub(crate) fn make_native_error(vm: &mut Vm, code: &str, message: &str) -> Value {
+    if code == "CAP_DENIED" {
+        return vm.make_cap_denied_error("outside_grant", "exact:mod", message);
+    }
+    if let Some(rest) = code.strip_prefix("CAP_DENIED:") {
+        let (reason, cap) = rest.split_once(':').unwrap_or((rest, "exact:mod"));
+        return vm.make_cap_denied_error(reason, cap, message);
+    }
     match code {
         "AbortError"
         | "SecurityError"
@@ -276,5 +285,176 @@ pub(crate) fn ensure_symbol_dispose(vm: &mut Vm) -> Result<SymbolId, VmError> {
         Ok(sid)
     } else {
         Ok(vm.symbols.create(Some("Symbol.dispose".to_owned())))
+    }
+}
+
+impl NativeModuleHost {
+    pub(crate) fn js_add_listener(
+        &self,
+        vm: &mut Vm,
+        module_id: u32,
+        principal: &str,
+        args: &[Value],
+    ) -> Result<Value, Value> {
+        let name_val = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let cb_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let ev_name = ibex_vm::coerce::to_string_val(vm, name_val)?;
+        if !cb_val.is_object() {
+            return Err(vm.make_type_error("addListener callback must be a function"));
+        }
+        let r_cb = vm.push_root(cb_val);
+        let (event_id, listener_id, notify_vtable) = {
+            let mut st = self.state.borrow_mut();
+            let m = &st.modules[module_id as usize];
+            let Some(ev) = m.binding.schema.events.iter().find(|e| e.name == ev_name) else {
+                vm.pop_roots(r_cb);
+                return Err(vm.make_type_error(&format!("unknown event '{ev_name}'")));
+            };
+            let event_id = ev.event_id;
+            let vtable = m.binding.vtable;
+            let lid = st.next_listener_id;
+            st.next_listener_id = st.next_listener_id.wrapping_add(1).max(1);
+            let root = vm.pin_host_root(vm.root_at(r_cb), 0);
+            let list = st.listeners.entry((module_id, event_id)).or_default();
+            let was_empty = list.is_empty();
+            list.push(EventListenerEntry {
+                id: lid,
+                principal: principal.to_owned(),
+                callback: root,
+            });
+            (event_id, lid, if was_empty { Some(vtable) } else { None })
+        };
+        vm.pop_roots(r_cb);
+
+        if let Some(vt) = notify_vtable
+            && let Some(obs) = vt.observe_event
+        {
+            unsafe { obs(vt.userdata, event_id, 1) };
+        }
+
+        // Return `{ remove() }` subscription object.
+        let op = vm.roots.intrinsics.object_proto;
+        let sub = alloc_object_with_proto(vm, op, 2)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let r_sub = vm.push_root(Value::from_object(sub));
+        let host_rem = self.clone();
+        let (rem_fn, rem_slot) = vm
+            .mint_host_cap(
+                "remove",
+                Box::new(move |vm, _slot, _args| {
+                    host_rem.remove_listener_by_id(vm, module_id, event_id, listener_id);
+                    Ok(Value::UNDEFINED)
+                }),
+            )
+            .map_err(|_| {
+                vm.pop_roots(r_sub);
+                vm.make_range_error("Out of memory")
+            })?;
+        self.state.borrow_mut().minted_caps.push(rem_slot);
+        let r_fn = vm.push_root(rem_fn);
+        let a_remove = vm.roots.atoms.intern("remove");
+        let sub_live = vm.root_at(r_sub).as_ptr().unwrap();
+        let fn_live = vm.root_at(r_fn);
+        vm.pop_roots(r_fn);
+        put_own_prop_unchecked(vm, sub_live, a_remove, fn_live).map_err(|_| {
+            vm.pop_roots(r_sub);
+            vm.make_range_error("Out of memory")
+        })?;
+        let out = vm.root_at(r_sub);
+        vm.pop_roots(r_sub);
+        Ok(out)
+    }
+
+    pub(crate) fn remove_listener_by_id(
+        &self,
+        vm: &mut Vm,
+        module_id: u32,
+        event_id: u16,
+        listener_id: u64,
+    ) {
+        let (removed_root, notify_vtable) = {
+            let mut st = self.state.borrow_mut();
+            let vtable = st.modules[module_id as usize].binding.vtable;
+            let Some(list) = st.listeners.get_mut(&(module_id, event_id)) else {
+                return;
+            };
+            let Some(pos) = list.iter().position(|e| e.id == listener_id) else {
+                return;
+            };
+            let entry = list.remove(pos);
+            let now_empty = list.is_empty();
+            (entry.callback, if now_empty { Some(vtable) } else { None })
+        };
+        vm.unpin_host_root(removed_root);
+        if let Some(vt) = notify_vtable
+            && let Some(obs) = vt.observe_event
+        {
+            unsafe { obs(vt.userdata, event_id, 0) };
+        }
+    }
+
+    pub(crate) fn js_remove_all_listeners(
+        &self,
+        vm: &mut Vm,
+        module_id: u32,
+        principal: &str,
+        args: &[Value],
+    ) -> Result<Value, Value> {
+        let filter_name = if let Some(&v) = args.first()
+            && !v.is_undefined()
+            && !v.is_null()
+        {
+            Some(ibex_vm::coerce::to_string_val(vm, v)?)
+        } else {
+            None
+        };
+
+        let mut roots_to_unpin = Vec::new();
+        let mut notify_events = Vec::new();
+        let vtable = {
+            let mut st = self.state.borrow_mut();
+            let vtable = st.modules[module_id as usize].binding.vtable;
+            let events: Vec<(u16, String)> = st.modules[module_id as usize]
+                .binding
+                .schema
+                .events
+                .iter()
+                .map(|e| (e.event_id, e.name.clone()))
+                .collect();
+            for (eid, ename) in events {
+                if let Some(ref f) = filter_name
+                    && f != &ename
+                {
+                    continue;
+                }
+                if let Some(list) = st.listeners.get_mut(&(module_id, eid))
+                    && !list.is_empty()
+                {
+                    let mut kept = Vec::with_capacity(list.len());
+                    for e in list.drain(..) {
+                        if e.principal == principal {
+                            roots_to_unpin.push(e.callback);
+                        } else {
+                            kept.push(e);
+                        }
+                    }
+                    *list = kept;
+                    if list.is_empty() {
+                        notify_events.push(eid);
+                    }
+                }
+            }
+            vtable
+        };
+
+        for r in roots_to_unpin {
+            vm.unpin_host_root(r);
+        }
+        if let Some(obs) = vtable.observe_event {
+            for eid in notify_events {
+                unsafe { obs(vtable.userdata, eid, 0) };
+            }
+        }
+        Ok(Value::UNDEFINED)
     }
 }

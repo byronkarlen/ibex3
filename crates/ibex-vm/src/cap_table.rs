@@ -476,6 +476,31 @@ impl Vm {
         self.roots.cap_table.set_max_caps(max_caps);
     }
 
+    /// Construct a frozen guest `TypeError` carrying non-writable, non-configurable own properties
+    /// `code = "CAP_DENIED"`, `reason`, and `cap` (`LLP 0013 §3.6`).
+    ///
+    /// @ref LLP 0013.000#21-cratesibex-vm-gate-1-approval-hook-frozen-cap_denied--pooled-prelude-ctor-caps — frozen CAP_DENIED JS error helper
+    pub fn make_cap_denied_error(&mut self, reason: &str, cap: &str, message: &str) -> Value {
+        let err = self.make_type_error(message);
+        let Some(err_ptr) = err.as_ptr().filter(|_| err.is_object()) else {
+            return err;
+        };
+        let mut scope = self.root_scope();
+        let h_err = scope.root(err);
+        for (key, val_str) in [("code", "CAP_DENIED"), ("reason", reason), ("cap", cap)] {
+            if let Ok(sp) = scope.vm().alloc_str(val_str) {
+                let h_val = scope.root(Value::from_string(sp));
+                let atom = scope.vm().roots.atoms.intern(key);
+                let p = scope.get_ptr(h_err);
+                let v = scope.get(h_val);
+                let _ = crate::object::put_own_prop_unchecked(scope.vm(), p, atom, v);
+            }
+        }
+        let final_ptr = scope.get(h_err).as_ptr().unwrap_or(err_ptr);
+        crate::descriptor::freeze_object(scope.vm(), final_ptr);
+        scope.get(h_err)
+    }
+
     /// Current [`RevocationEpoch`] of this VM's `CapTable`.
     #[inline]
     pub fn cap_revocation_epoch(&self) -> RevocationEpoch {

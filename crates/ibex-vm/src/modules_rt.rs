@@ -69,19 +69,45 @@ impl Default for RuntimeProfile {
 }
 
 /// Host-supplied capability policy & binding resolver for virtual `exact:*` imports and
-/// per-package lexical capability injections (`LLP 0006.005`).
+/// per-package lexical capability injections (`LLP 0006.005`, `LLP 0013`).
 pub trait CapabilityResolver {
     /// Load-time fail-closed check run BEFORE any bytecode executes.
     fn allows(&self, package_id: &str, cap_spec: &str) -> bool;
+
+    /// Gate 1 whole-module verification run in [`Vm::load_module_id`] BEFORE any bytecode
+    /// executes, receiving the raw `.ibc` bytes and optional verified [`ibex_bc::CapManifest`].
+    ///
+    /// Hosts can enforce external signed `artifact_approval_digest` verification here with zero
+    /// `.ibc` format changes. The default implementation checks each declared `(pkg, cap)` via
+    /// [`Self::allows`].
+    ///
+    /// @ref LLP 0013.000#21-cratesibex-vm-gate-1-approval-hook-frozen-cap_denied--pooled-prelude-ctor-caps — Gate 1 whole-module load approval hook
+    fn verify_module_load(
+        &self,
+        _ibc_bytes: &[u8],
+        manifest: Option<&ibex_bc::CapManifest>,
+    ) -> Result<(), String> {
+        if let Some(m) = manifest {
+            for (pkg, cap) in &m.capabilities {
+                if !self.allows(pkg, cap) {
+                    return Err(format!("capability {cap:?} denied for package {pkg:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// Runtime binding minting invoked by `BuiltinId::HostCapResolve(package_id, cap_spec)`.
     fn resolve(&mut self, vm: &mut Vm, package_id: &str, cap_spec: &str) -> Result<Value, Value>;
 }
 
+type ModuleVerifyFn = Box<dyn Fn(&[u8], Option<&ibex_bc::CapManifest>) -> Result<(), String>>;
+
 /// Closure-backed [`CapabilityResolver`] convenience adapter.
 pub struct FnCapabilityResolver<A, R> {
     allow_fn: A,
     resolve_fn: R,
+    verify_fn: Option<ModuleVerifyFn>,
 }
 
 impl<A, R> FnCapabilityResolver<A, R>
@@ -93,7 +119,18 @@ where
         Self {
             allow_fn,
             resolve_fn,
+            verify_fn: None,
         }
+    }
+
+    /// Attach a custom Gate 1 whole-module verifier (e.g., signed `artifact_approval_digest` check)
+    /// executed by [`CapabilityResolver::verify_module_load`] before any bytecode runs.
+    pub fn with_module_verifier(
+        mut self,
+        verify_fn: impl Fn(&[u8], Option<&ibex_bc::CapManifest>) -> Result<(), String> + 'static,
+    ) -> Self {
+        self.verify_fn = Some(Box::new(verify_fn));
+        self
     }
 }
 
@@ -104,6 +141,24 @@ where
 {
     fn allows(&self, package_id: &str, cap_spec: &str) -> bool {
         (self.allow_fn)(package_id, cap_spec)
+    }
+
+    fn verify_module_load(
+        &self,
+        ibc_bytes: &[u8],
+        manifest: Option<&ibex_bc::CapManifest>,
+    ) -> Result<(), String> {
+        if let Some(vf) = &self.verify_fn {
+            vf(ibc_bytes, manifest)?;
+        }
+        if let Some(m) = manifest {
+            for (pkg, cap) in &m.capabilities {
+                if !self.allows(pkg, cap) {
+                    return Err(format!("capability {cap:?} denied for package {pkg:?}"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn resolve(&mut self, vm: &mut Vm, package_id: &str, cap_spec: &str) -> Result<Value, Value> {
@@ -213,10 +268,11 @@ impl Vm {
         }
         let bytes: Arc<[u8]> = Arc::from(ibc_bytes.into_boxed_slice());
         let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        let manifest = view.cap_manifest();
         let mut declared_caps = HashSet::new();
-        if let Some(manifest) = view.cap_manifest() {
+        if let Some(m) = manifest.as_ref() {
             let profile = self.runtime_profile();
-            let missing = manifest.required_profiles & !profile.bits();
+            let missing = m.required_profiles & !profile.bits();
             if missing != 0 {
                 return Err(VmError::Verify(format!(
                     "module requires missing runtime profile(s) [{}] (VM profile: [{}])",
@@ -224,22 +280,21 @@ impl Vm {
                     format_profile_bits(profile.bits()),
                 )));
             }
-            if !manifest.capabilities.is_empty() {
-                let resolver = self.capability_resolver.as_deref().ok_or_else(|| {
-                    let (pkg, cap) = &manifest.capabilities[0];
-                    VmError::Verify(format!(
-                        "module requires capability {cap:?} for package {pkg:?} but no capability resolver is installed"
-                    ))
-                })?;
-                for (pkg, cap) in &manifest.capabilities {
-                    if !resolver.allows(pkg, cap) {
-                        return Err(VmError::Verify(format!(
-                            "capability {cap:?} denied for package {pkg:?}"
-                        )));
-                    }
-                    declared_caps.insert((pkg.clone(), cap.clone()));
-                }
+            for (pkg, cap) in &m.capabilities {
+                declared_caps.insert((pkg.clone(), cap.clone()));
             }
+        }
+        if let Some(resolver) = self.capability_resolver.as_deref() {
+            resolver
+                .verify_module_load(&bytes, manifest.as_ref())
+                .map_err(VmError::Verify)?;
+        } else if let Some(m) = manifest.as_ref()
+            && !m.capabilities.is_empty()
+        {
+            let (pkg, cap) = &m.capabilities[0];
+            return Err(VmError::Verify(format!(
+                "module requires capability {cap:?} for package {pkg:?} but no capability resolver is installed"
+            )));
         }
         let nf = view.header.num_functions as usize;
         let ns = view.header.num_strings as usize;

@@ -68,6 +68,22 @@ pub trait NativeHostHooks {
         NativeCallDecision::Allow(default_ctx)
     }
 
+    /// Principal-attributed admission hook invoked BEFORE crossing FFI (`LLP 0013.000`).
+    /// Default delegates to [`Self::before_call`].
+    ///
+    /// @ref LLP 0013.000#23-cratesibex-native-abisrcruntimers-per-package-principal-attribution--shared-class-prototypes — principal-attributed before_call
+    fn before_call_for_principal(
+        &mut self,
+        _principal: &str,
+        module_id: u32,
+        module_name: &str,
+        op: &OpDecl,
+        args: &WirePayload,
+        default_ctx: IbexCallContextC,
+    ) -> NativeCallDecision {
+        self.before_call(module_id, module_name, op, args, default_ctx)
+    }
+
     fn on_sync_result(
         &mut self,
         _module_id: u32,
@@ -104,6 +120,7 @@ pub(crate) struct RegisteredModule {
 pub(crate) struct LiveHandle {
     pub(crate) module_id: u32,
     pub(crate) class_id: u16,
+    pub(crate) principal: String,
     pub(crate) handle: OpaqueHandleId,
     pub(crate) weak_ref: HostRoot,
     pub(crate) external_bytes: usize,
@@ -114,6 +131,7 @@ pub(crate) struct LiveHandle {
 struct PendingAsync {
     module_id: u32,
     op_decl_id: u16,
+    principal: String,
     ret_type: NativeType,
     cancel_token: u64,
     promise: HostPromise,
@@ -123,9 +141,10 @@ struct PendingAsync {
     pinned_handles: Vec<u64>,
 }
 
-struct EventListenerEntry {
-    id: u64,
-    callback: HostRoot,
+pub(crate) struct EventListenerEntry {
+    pub(crate) id: u64,
+    pub(crate) principal: String,
+    pub(crate) callback: HostRoot,
 }
 
 pub(crate) struct HostState {
@@ -136,7 +155,7 @@ pub(crate) struct HostState {
     next_op_id: u64,
     next_cancel_token: u64,
     pub(crate) next_handle_key: u64,
-    next_listener_id: u64,
+    pub(crate) next_listener_id: u64,
     in_sync_call: bool,
     inbox: NativeInbox,
     pub(crate) modules: Vec<RegisteredModule>,
@@ -144,8 +163,8 @@ pub(crate) struct HostState {
     pub(crate) handles: HashMap<u64, LiveHandle>,
     pub(crate) class_live_counts: HashMap<(u32, u16), u32>,
     pending_async: HashMap<u64, PendingAsync>,
-    listeners: HashMap<(u32, u16), Vec<EventListenerEntry>>,
-    minted_caps: Vec<CapSlot>,
+    pub(crate) listeners: HashMap<(u32, u16), Vec<EventListenerEntry>>,
+    pub(crate) minted_caps: Vec<CapSlot>,
     live_resources_held: usize,
     hooks: Box<dyn NativeHostHooks>,
     wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -287,12 +306,26 @@ impl NativeModuleHost {
             .count()
     }
 
-    /// Build a frozen, null-prototype JS module namespace object (`exact:mod/<name>`) containing
-    /// revocable `HostCap` functions, ES class constructors/prototypes, and event subscription APIs.
+    /// Build a frozen, null-prototype JS module namespace object (`exact:mod/<name>`) attributed to
+    /// `"app"` (convenience wrapper over [`Self::build_module_namespace_for_principal`]).
     pub fn build_module_namespace(
         &self,
         vm: &mut Vm,
         module_name: &str,
+    ) -> Result<Value, VmError> {
+        self.build_module_namespace_for_principal(vm, module_name, "app")
+    }
+
+    /// Build a frozen, null-prototype JS module namespace object (`exact:mod/<name>`) attributed to
+    /// `principal` (e.g., `"app"`, `"pkg-a@1.0.0"`), sharing per-module class prototypes safely across
+    /// multiple packages without exposing constructor authority on shared prototypes.
+    ///
+    /// @ref LLP 0013.000#23-cratesibex-native-abisrcruntimers-per-package-principal-attribution--shared-class-prototypes — per-package native module namespace binding
+    pub fn build_module_namespace_for_principal(
+        &self,
+        vm: &mut Vm,
+        module_name: &str,
+        principal: &str,
     ) -> Result<Value, VmError> {
         let (module_id, schema) = {
             let st = self.state.borrow();
@@ -309,9 +342,11 @@ impl NativeModuleHost {
             .map_err(|_| VmError::OutOfMemory)?;
         let r_ns = vm.push_root(Value::from_object(ns_ptr));
 
-        // 1. Set up ES classes (prototype + private atom + dispose/[Symbol.dispose] + methods + ctor).
+        // 1. Set up ES classes (shared prototype + private atom + per-package ctor).
         for cls in &schema.classes {
-            if let Err(e) = self.build_class(vm, module_id, &schema, cls, sym_dispose, r_ns) {
+            if let Err(e) =
+                self.build_class(vm, module_id, &schema, cls, sym_dispose, r_ns, principal)
+            {
                 vm.pop_roots(r_ns);
                 return Err(e);
             }
@@ -322,11 +357,12 @@ impl NativeModuleHost {
             let host_clone = self.clone();
             let op_id = op.op_id;
             let fn_name = op.name.clone();
+            let p_owned = principal.to_owned();
             let (fn_val, slot) = vm
                 .mint_host_cap(
                     &fn_name,
                     Box::new(move |vm, _slot, args| {
-                        host_clone.invoke_op(vm, module_id, op_id, None, args)
+                        host_clone.invoke_op(vm, module_id, op_id, &p_owned, None, args)
                     }),
                 )
                 .inspect_err(|_| vm.pop_roots(r_ns))?;
@@ -342,13 +378,16 @@ impl NativeModuleHost {
             })?;
         }
 
-        // 3. Event subscription APIs (`addListener` / `removeAllListeners`) when module declares events.
+        // 3. Event subscription APIs (`addListener` / `removeAllListeners`) scoped to `principal`.
         if !schema.events.is_empty() {
             let host_add = self.clone();
+            let p_add = principal.to_owned();
             let (add_val, add_slot) = vm
                 .mint_host_cap(
                     "addListener",
-                    Box::new(move |vm, _slot, args| host_add.js_add_listener(vm, module_id, args)),
+                    Box::new(move |vm, _slot, args| {
+                        host_add.js_add_listener(vm, module_id, &p_add, args)
+                    }),
                 )
                 .inspect_err(|_| vm.pop_roots(r_ns))?;
             self.state.borrow_mut().minted_caps.push(add_slot);
@@ -363,11 +402,12 @@ impl NativeModuleHost {
             })?;
 
             let host_rem = self.clone();
+            let p_rem = principal.to_owned();
             let (rem_val, rem_slot) = vm
                 .mint_host_cap(
                     "removeAllListeners",
                     Box::new(move |vm, _slot, args| {
-                        host_rem.js_remove_all_listeners(vm, module_id, args)
+                        host_rem.js_remove_all_listeners(vm, module_id, &p_rem, args)
                     }),
                 )
                 .inspect_err(|_| vm.pop_roots(r_ns))?;
@@ -389,6 +429,7 @@ impl NativeModuleHost {
         Ok(ns_final)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_class(
         &self,
         vm: &mut Vm,
@@ -397,102 +438,122 @@ impl NativeModuleHost {
         cls: &ClassDecl,
         sym_dispose: SymbolId,
         r_ns: usize,
+        principal: &str,
     ) -> Result<(), VmError> {
-        let op_proto = vm.roots.intrinsics.object_proto;
-        let proto_ptr = alloc_object_with_proto(vm, op_proto, 16)
-            .map_err(|_| VmError::OutOfMemory)?;
-        let r_proto = vm.push_root(Value::from_object(proto_ptr));
+        let existing_proto = {
+            let st = self.state.borrow();
+            st.modules[module_id as usize]
+                .class_protos
+                .get(&cls.class_id)
+                .and_then(|r| vm.read_host_root(r))
+        };
+        let ctor_op: Option<&OpDecl> = schema
+            .ops
+            .iter()
+            .find(|o| o.class_id == Some(cls.class_id) && o.is_constructor);
 
-        // Allocate unforgeable hidden private atom for this class.
-        let priv_atom = vm.roots.atoms.alloc_private_atom();
-        {
-            let mut st = self.state.borrow_mut();
-            let m = &mut st.modules[module_id as usize];
-            m.class_atoms.insert(cls.class_id, priv_atom);
-            if let Some(old_root) = m.class_protos.remove(&cls.class_id) {
-                vm.unpin_host_root(old_root);
+        let r_proto = if let Some(proto_v) = existing_proto {
+            vm.push_root(proto_v)
+        } else {
+            let op_proto = vm.roots.intrinsics.object_proto;
+            let proto_ptr = alloc_object_with_proto(vm, op_proto, 16)
+                .map_err(|_| VmError::OutOfMemory)?;
+            let r_proto = vm.push_root(Value::from_object(proto_ptr));
+            let priv_atom = vm.roots.atoms.alloc_private_atom();
+            {
+                let mut st = self.state.borrow_mut();
+                let m = &mut st.modules[module_id as usize];
+                m.class_atoms.insert(cls.class_id, priv_atom);
+                let proto_root = vm.pin_host_root(vm.root_at(r_proto), 0);
+                m.class_protos.insert(cls.class_id, proto_root);
             }
-            let proto_root = vm.pin_host_root(vm.root_at(r_proto), 0);
-            m.class_protos.insert(cls.class_id, proto_root);
-        }
-
-        // Attach `dispose()` and `[Symbol.dispose]()` on prototype.
-        let host_disp = self.clone();
-        let class_id = cls.class_id;
-        let (disp_val, disp_slot) = vm
-            .mint_host_method_cap(
-                "dispose",
-                Box::new(move |vm, _slot, this_val, _args| {
-                    host_disp.js_dispose_handle(vm, module_id, class_id, this_val)
-                }),
-            )
-            .inspect_err(|_| vm.pop_roots(r_proto))?;
-        self.state.borrow_mut().minted_caps.push(disp_slot);
-        let r_disp = vm.push_root(disp_val);
-
-        let a_disp = vm.roots.atoms.intern("dispose");
-        put_own_prop_unchecked(
-            vm,
-            vm.root_at(r_proto).as_ptr().unwrap(),
-            a_disp,
-            vm.root_at(r_disp),
-        )
-        .map_err(|_| {
-            vm.pop_roots(r_proto);
-            VmError::OutOfMemory
-        })?;
-        let sym_key = symbol_to_prop_key(sym_dispose);
-        let a_sym = vm.roots.atoms.intern(&sym_key);
-        put_own_prop_unchecked(
-            vm,
-            vm.root_at(r_proto).as_ptr().unwrap(),
-            a_sym,
-            vm.root_at(r_disp),
-        )
-        .map_err(|_| {
-            vm.pop_roots(r_proto);
-            VmError::OutOfMemory
-        })?;
-        vm.pop_roots(r_disp);
-
-        // Attach instance methods on prototype.
-        let mut ctor_op: Option<&OpDecl> = None;
-        for op in schema.ops.iter().filter(|o| o.class_id == Some(cls.class_id)) {
-            if op.is_constructor {
-                ctor_op = Some(op);
-                continue;
-            }
-            let host_m = self.clone();
-            let op_id = op.op_id;
-            let (m_val, m_slot) = vm
+            let host_disp = self.clone();
+            let class_id = cls.class_id;
+            let (disp_val, disp_slot) = vm
                 .mint_host_method_cap(
-                    &op.name,
-                    Box::new(move |vm, _slot, this_val, args| {
-                        host_m.invoke_op(vm, module_id, op_id, Some(this_val), args)
+                    "dispose",
+                    Box::new(move |vm, _slot, this_val, _args| {
+                        host_disp.js_dispose_handle(vm, module_id, class_id, this_val)
                     }),
                 )
                 .inspect_err(|_| vm.pop_roots(r_proto))?;
-            self.state.borrow_mut().minted_caps.push(m_slot);
-            let r_m = vm.push_root(m_val);
-            let atom = vm.roots.atoms.intern(&op.name);
+            self.state.borrow_mut().minted_caps.push(disp_slot);
+            let r_disp = vm.push_root(disp_val);
+            let a_disp = vm.roots.atoms.intern("dispose");
+            let a_sym = vm.roots.atoms.intern(&symbol_to_prop_key(sym_dispose));
+            for a in [a_disp, a_sym] {
+                let p = vm.root_at(r_proto).as_ptr().unwrap();
+                let dv = vm.root_at(r_disp);
+                put_own_prop_unchecked(vm, p, a, dv).map_err(|_| {
+                    vm.pop_roots(r_proto);
+                    VmError::OutOfMemory
+                })?;
+            }
+            vm.pop_roots(r_disp);
+
+            for op in schema
+                .ops
+                .iter()
+                .filter(|o| o.class_id == Some(cls.class_id) && !o.is_constructor)
+            {
+                let host_m = self.clone();
+                let op_id = op.op_id;
+                let (m_val, m_slot) = vm
+                    .mint_host_method_cap(
+                        &op.name,
+                        Box::new(move |vm, _slot, this_val, args| {
+                            host_m.invoke_op(vm, module_id, op_id, "app", Some(this_val), args)
+                        }),
+                    )
+                    .inspect_err(|_| vm.pop_roots(r_proto))?;
+                self.state.borrow_mut().minted_caps.push(m_slot);
+                let r_m = vm.push_root(m_val);
+                let atom = vm.roots.atoms.intern(&op.name);
+                let p_live = vm.root_at(r_proto).as_ptr().unwrap();
+                let mv_live = vm.root_at(r_m);
+                vm.pop_roots(r_m);
+                put_own_prop_unchecked(vm, p_live, atom, mv_live).map_err(|_| {
+                    vm.pop_roots(r_proto);
+                    VmError::OutOfMemory
+                })?;
+            }
+
+            // Shared proto.constructor MUST NOT grant ambient constructor authority across packages!
+            let cname = cls.name.clone();
+            let (illegal_ctor, illegal_slot) = vm
+                .mint_host_cap(
+                    &cls.name,
+                    Box::new(move |vm, _slot, _args| {
+                        Err(vm.make_type_error(&format!("Illegal constructor: {cname}")))
+                    }),
+                )
+                .inspect_err(|_| vm.pop_roots(r_proto))?;
+            self.state.borrow_mut().minted_caps.push(illegal_slot);
+            let r_ic = vm.push_root(illegal_ctor);
+            let a_ctor = vm.roots.atoms.intern("constructor");
             let p_live = vm.root_at(r_proto).as_ptr().unwrap();
-            let mv_live = vm.root_at(r_m);
-            vm.pop_roots(r_m);
-            put_own_prop_unchecked(vm, p_live, atom, mv_live).map_err(|_| {
+            let ic_live = vm.root_at(r_ic);
+            vm.pop_roots(r_ic);
+            put_own_prop_unchecked(vm, p_live, a_ctor, ic_live).map_err(|_| {
                 vm.pop_roots(r_proto);
                 VmError::OutOfMemory
             })?;
-        }
+            freeze_object(vm, vm.root_at(r_proto).as_ptr().unwrap());
+            r_proto
+        };
 
-        // Constructor `HostCap` function (if declared; otherwise illegal-constructor stub).
+        // Per-package constructor HostCap function pointing `.prototype` to the shared frozen proto.
         let proto_val = vm.root_at(r_proto);
         let (ctor_val, ctor_slot) = if let Some(cop) = ctor_op {
             let host_c = self.clone();
             let op_id = cop.op_id;
+            let p_owned = principal.to_owned();
             vm.mint_host_ctor_cap(
                 &cls.name,
                 proto_val,
-                Box::new(move |vm, _slot, args| host_c.invoke_op(vm, module_id, op_id, None, args)),
+                Box::new(move |vm, _slot, args| {
+                    host_c.invoke_op(vm, module_id, op_id, &p_owned, None, args)
+                }),
             )
             .inspect_err(|_| vm.pop_roots(r_proto))?
         } else {
@@ -508,33 +569,11 @@ impl NativeModuleHost {
         };
         self.state.borrow_mut().minted_caps.push(ctor_slot);
         let r_ctor = vm.push_root(ctor_val);
-
-        let a_ctor = vm.roots.atoms.intern("constructor");
-        put_own_prop_unchecked(
-            vm,
-            vm.root_at(r_proto).as_ptr().unwrap(),
-            a_ctor,
-            vm.root_at(r_ctor),
-        )
-        .map_err(|_| {
-            vm.pop_roots(r_proto);
-            VmError::OutOfMemory
-        })?;
-        freeze_object(vm, vm.root_at(r_proto).as_ptr().unwrap());
-
         let a_cls = vm.roots.atoms.intern(&cls.name);
-        put_own_prop_unchecked(
-            vm,
-            vm.root_at(r_ns).as_ptr().unwrap(),
-            a_cls,
-            vm.root_at(r_ctor),
-        )
-        .map_err(|_| {
-            vm.pop_roots(r_proto);
-            VmError::OutOfMemory
-        })?;
-
+        let ns_live = vm.root_at(r_ns).as_ptr().unwrap();
+        let cv_live = vm.root_at(r_ctor);
         vm.pop_roots(r_proto);
+        put_own_prop_unchecked(vm, ns_live, a_cls, cv_live).map_err(|_| VmError::OutOfMemory)?;
         Ok(())
     }
 
@@ -543,6 +582,7 @@ impl NativeModuleHost {
         vm: &mut Vm,
         module_id: u32,
         op_id: u16,
+        principal: &str,
         this_val: Option<Value>,
         args: &[Value],
     ) -> Result<Value, Value> {
@@ -563,9 +603,11 @@ impl NativeModuleHost {
         let mut codec = HostHandleCodec {
             host: self,
             module_id,
+            principal: principal.to_owned(),
             used_keys: Vec::new(),
         };
 
+        let mut effective_principal = principal.to_owned();
         let mut arg_offset = 0usize;
         if let Some(tv) = this_val
             && let Some(cid) = op.class_id
@@ -576,6 +618,12 @@ impl NativeModuleHost {
                 .map(|c| c.name.as_str())
                 .ok_or_else(|| vm.make_type_error("unknown native class"))?;
             let h = codec.unwrap_handle(vm, tv, cls_name)?;
+            if let Some(&recv_key) = codec.used_keys.first()
+                && let Some(lh) = self.state.borrow().handles.get(&recv_key)
+            {
+                effective_principal = lh.principal.clone();
+                codec.principal = effective_principal.clone();
+            }
             let idx = writer
                 .push_handle(h)
                 .map_err(|e| vm.make_range_error(&e.to_string()))?;
@@ -612,17 +660,33 @@ impl NativeModuleHost {
         let decision = {
             let mut st = self.state.borrow_mut();
             let default_ctx = st.alloc_ctx(CallOrigin::App);
-            st.hooks
-                .before_call(module_id, &schema.module_name, &op, &payload, default_ctx)
+            st.hooks.before_call_for_principal(
+                &effective_principal,
+                module_id,
+                &schema.module_name,
+                &op,
+                &payload,
+                default_ctx,
+            )
         };
 
         if !op.is_async {
-            return self.exec_sync(vm, module_id, &schema, &vtable, &op, &payload, decision);
+            return self.exec_sync(
+                vm,
+                module_id,
+                &effective_principal,
+                &schema,
+                &vtable,
+                &op,
+                &payload,
+                decision,
+            );
         }
 
         self.exec_async(
             vm,
             module_id,
+            &effective_principal,
             &schema,
             &vtable,
             &op,
@@ -638,6 +702,7 @@ impl NativeModuleHost {
         &self,
         vm: &mut Vm,
         module_id: u32,
+        principal: &str,
         schema: &NativeModuleSchema,
         vtable: &crate::c_abi::IbexNativeVTable,
         op: &OpDecl,
@@ -688,6 +753,7 @@ impl NativeModuleHost {
         let mut codec = HostHandleCodec {
             host: self,
             module_id,
+            principal: principal.to_owned(),
             used_keys: Vec::new(),
         };
         decode_wire_to_js(vm, schema, &op.ret, &mut reader, &mut codec, 0)
@@ -698,6 +764,7 @@ impl NativeModuleHost {
         &self,
         vm: &mut Vm,
         module_id: u32,
+        principal: &str,
         schema: &NativeModuleSchema,
         vtable: &crate::c_abi::IbexNativeVTable,
         op: &OpDecl,
@@ -737,6 +804,7 @@ impl NativeModuleHost {
                 let mut codec = HostHandleCodec {
                     host: self,
                     module_id,
+                    principal: principal.to_owned(),
                     used_keys: Vec::new(),
                 };
                 match decode_wire_to_js(vm, schema, &op.ret, &mut reader, &mut codec, 0) {
@@ -824,6 +892,7 @@ impl NativeModuleHost {
                         PendingAsync {
                             module_id,
                             op_decl_id: op.op_id,
+                            principal: principal.to_owned(),
                             ret_type: op.ret.clone(),
                             cancel_token,
                             promise: hp,
@@ -943,158 +1012,6 @@ impl NativeModuleHost {
         Ok(Value::UNDEFINED)
     }
 
-    fn js_add_listener(
-        &self,
-        vm: &mut Vm,
-        module_id: u32,
-        args: &[Value],
-    ) -> Result<Value, Value> {
-        let name_val = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let cb_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-        let ev_name = ibex_vm::coerce::to_string_val(vm, name_val)?;
-        if !cb_val.is_object() {
-            return Err(vm.make_type_error("addListener callback must be a function"));
-        }
-        let r_cb = vm.push_root(cb_val);
-        let (event_id, listener_id, notify_vtable) = {
-            let mut st = self.state.borrow_mut();
-            let m = &st.modules[module_id as usize];
-            let Some(ev) = m.binding.schema.events.iter().find(|e| e.name == ev_name) else {
-                vm.pop_roots(r_cb);
-                return Err(vm.make_type_error(&format!("unknown event '{ev_name}'")));
-            };
-            let event_id = ev.event_id;
-            let vtable = m.binding.vtable;
-            let lid = st.next_listener_id;
-            st.next_listener_id = st.next_listener_id.wrapping_add(1).max(1);
-            let root = vm.pin_host_root(vm.root_at(r_cb), 0);
-            let list = st.listeners.entry((module_id, event_id)).or_default();
-            let was_empty = list.is_empty();
-            list.push(EventListenerEntry {
-                id: lid,
-                callback: root,
-            });
-            (event_id, lid, if was_empty { Some(vtable) } else { None })
-        };
-        vm.pop_roots(r_cb);
-
-        if let Some(vt) = notify_vtable
-            && let Some(obs) = vt.observe_event
-        {
-            unsafe { obs(vt.userdata, event_id, 1) };
-        }
-
-        // Return `{ remove() }` subscription object.
-        let op = vm.roots.intrinsics.object_proto;
-        let sub = alloc_object_with_proto(vm, op, 2)
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
-        let r_sub = vm.push_root(Value::from_object(sub));
-        let host_rem = self.clone();
-        let (rem_fn, rem_slot) = vm
-            .mint_host_cap(
-                "remove",
-                Box::new(move |vm, _slot, _args| {
-                    host_rem.remove_listener_by_id(vm, module_id, event_id, listener_id);
-                    Ok(Value::UNDEFINED)
-                }),
-            )
-            .map_err(|_| {
-                vm.pop_roots(r_sub);
-                vm.make_range_error("Out of memory")
-            })?;
-        self.state.borrow_mut().minted_caps.push(rem_slot);
-        let r_fn = vm.push_root(rem_fn);
-        let a_remove = vm.roots.atoms.intern("remove");
-        let sub_live = vm.root_at(r_sub).as_ptr().unwrap();
-        let fn_live = vm.root_at(r_fn);
-        vm.pop_roots(r_fn);
-        put_own_prop_unchecked(vm, sub_live, a_remove, fn_live).map_err(|_| {
-            vm.pop_roots(r_sub);
-            vm.make_range_error("Out of memory")
-        })?;
-        let out = vm.root_at(r_sub);
-        vm.pop_roots(r_sub);
-        Ok(out)
-    }
-
-    fn remove_listener_by_id(&self, vm: &mut Vm, module_id: u32, event_id: u16, listener_id: u64) {
-        let (removed_root, notify_vtable) = {
-            let mut st = self.state.borrow_mut();
-            let vtable = st.modules[module_id as usize].binding.vtable;
-            let Some(list) = st.listeners.get_mut(&(module_id, event_id)) else {
-                return;
-            };
-            let Some(pos) = list.iter().position(|e| e.id == listener_id) else {
-                return;
-            };
-            let entry = list.remove(pos);
-            let now_empty = list.is_empty();
-            (entry.callback, if now_empty { Some(vtable) } else { None })
-        };
-        vm.unpin_host_root(removed_root);
-        if let Some(vt) = notify_vtable
-            && let Some(obs) = vt.observe_event
-        {
-            unsafe { obs(vt.userdata, event_id, 0) };
-        }
-    }
-
-    fn js_remove_all_listeners(
-        &self,
-        vm: &mut Vm,
-        module_id: u32,
-        args: &[Value],
-    ) -> Result<Value, Value> {
-        let filter_name = if let Some(&v) = args.first()
-            && !v.is_undefined()
-            && !v.is_null()
-        {
-            Some(ibex_vm::coerce::to_string_val(vm, v)?)
-        } else {
-            None
-        };
-
-        let mut roots_to_unpin = Vec::new();
-        let mut notify_events = Vec::new();
-        let vtable = {
-            let mut st = self.state.borrow_mut();
-            let vtable = st.modules[module_id as usize].binding.vtable;
-            let events: Vec<(u16, String)> = st.modules[module_id as usize]
-                .binding
-                .schema
-                .events
-                .iter()
-                .map(|e| (e.event_id, e.name.clone()))
-                .collect();
-            for (eid, ename) in events {
-                if let Some(ref f) = filter_name
-                    && f != &ename
-                {
-                    continue;
-                }
-                if let Some(list) = st.listeners.get_mut(&(module_id, eid))
-                    && !list.is_empty()
-                {
-                    for e in list.drain(..) {
-                        roots_to_unpin.push(e.callback);
-                    }
-                    notify_events.push(eid);
-                }
-            }
-            vtable
-        };
-
-        for r in roots_to_unpin {
-            vm.unpin_host_root(r);
-        }
-        if let Some(obs) = vtable.observe_event {
-            for eid in notify_events {
-                unsafe { obs(vtable.userdata, eid, 0) };
-            }
-        }
-        Ok(Value::UNDEFINED)
-    }
-
     pub(crate) fn read_handle_key(
         &self,
         vm: &Vm,
@@ -1199,6 +1116,7 @@ impl NativeModuleHost {
                     let mut codec = HostHandleCodec {
                         host: self,
                         module_id: p.module_id,
+                        principal: p.principal.clone(),
                         used_keys: Vec::new(),
                     };
                     let decoded =
@@ -1267,6 +1185,7 @@ impl NativeModuleHost {
                     let mut codec = HostHandleCodec {
                         host: self,
                         module_id,
+                        principal: "app".to_owned(),
                         used_keys: Vec::new(),
                     };
                     let Ok(js_payload) =

@@ -45,10 +45,10 @@ pub use subtle_crypto::{
 };
 #[cfg(feature = "websocket")]
 pub use ws_bridge::{
-    WsHostActions, install_websocket, install_websocket_with_options, set_websocket_host,
-    unregister_websocket_host, ws_create_instance, ws_create_instance_with_cap, ws_deliver_binary,
-    ws_deliver_close, ws_deliver_error, ws_deliver_open, ws_deliver_text, ws_ids_for_cap,
-    ws_prototype,
+    WsCapError, WsHostActions, install_websocket, install_websocket_with_options,
+    set_websocket_host, unregister_websocket_host, ws_create_instance, ws_create_instance_with_cap,
+    ws_deliver_binary, ws_deliver_binary_checked, ws_deliver_close, ws_deliver_error,
+    ws_deliver_open, ws_deliver_text, ws_deliver_text_checked, ws_ids_for_cap, ws_prototype,
 };
 
 use ibex_value::{HeapPtr32, Value};

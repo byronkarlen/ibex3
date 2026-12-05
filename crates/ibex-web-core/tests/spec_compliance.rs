@@ -450,19 +450,39 @@ fn tier3_alone_without_web_fetch_degrades_gracefully() {
 #[test]
 fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_web_core() {
     use ibex_web_core::{
-        WsHostActions, install, install_subtle_crypto, install_web_fetch,
-        install_websocket_with_options, lockdown_web_core, ws_create_instance_with_cap,
-        ws_deliver_close, ws_deliver_open, ws_ids_for_cap, ws_prototype,
+        WsCapError, WsHostActions, install, install_subtle_crypto, install_web_fetch,
+        install_websocket_with_options, lockdown_web_core, unregister_websocket_host,
+        ws_create_instance_with_cap, ws_deliver_binary_checked, ws_deliver_close, ws_deliver_open,
+        ws_deliver_text_checked, ws_ids_for_cap, ws_prototype,
     };
     use std::sync::Mutex;
 
     const CAP_PKG_A: u64 = 101;
     const CAP_PKG_B: u64 = 202;
 
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct CapPolicyWsHost {
         log: Arc<Mutex<Vec<String>>>,
         revoked: Arc<Mutex<std::collections::HashSet<u64>>>,
+        active_conns: Arc<Mutex<usize>>,
+        max_conns: usize,
+        inbound_bytes: Arc<Mutex<usize>>,
+        max_inbound_bytes: usize,
+        terminated: Arc<Mutex<Vec<(u64, u64)>>>,
+    }
+
+    impl CapPolicyWsHost {
+        fn new(max_conns: usize, max_inbound_bytes: usize) -> Self {
+            Self {
+                log: Arc::new(Mutex::new(Vec::new())),
+                revoked: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                active_conns: Arc::new(Mutex::new(0)),
+                max_conns,
+                inbound_bytes: Arc::new(Mutex::new(0)),
+                max_inbound_bytes,
+                terminated: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
     }
 
     impl WsHostActions for CapPolicyWsHost {
@@ -487,9 +507,9 @@ fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_we
             ws_id: u64,
             url: String,
             _protocols: Vec<String>,
-        ) -> Result<(), String> {
+        ) -> Result<(), WsCapError> {
             if self.revoked.lock().unwrap().contains(&cap_id) {
-                return Err("CAP_DENIED: revoked".into());
+                return Err(WsCapError::new("revoked", "capability revoked"));
             }
             let allowed = match cap_id {
                 CAP_PKG_A => url.starts_with("wss://allowed-a.example/"),
@@ -497,8 +517,19 @@ fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_we
                 _ => false,
             };
             if !allowed {
-                return Err(format!("CAP_DENIED: origin refused for cap {cap_id}: {url}"));
+                return Err(WsCapError::new(
+                    "outside_grant",
+                    format!("origin refused for cap {cap_id}: {url}"),
+                ));
             }
+            let mut active = self.active_conns.lock().unwrap();
+            if *active >= self.max_conns {
+                return Err(WsCapError::new(
+                    "budget_exhausted",
+                    "max concurrent sockets reached",
+                ));
+            }
+            *active += 1;
             self.log
                 .lock()
                 .unwrap()
@@ -511,9 +542,9 @@ fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_we
             cap_id: u64,
             ws_id: u64,
             text: String,
-        ) -> Result<(), String> {
+        ) -> Result<(), WsCapError> {
             if self.revoked.lock().unwrap().contains(&cap_id) {
-                return Err("CAP_DENIED: revoked".into());
+                return Err(WsCapError::new("revoked", "capability revoked"));
             }
             self.log
                 .lock()
@@ -522,17 +553,66 @@ fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_we
             Ok(())
         }
 
+        fn on_send_binary_with_cap(
+            &mut self,
+            cap_id: u64,
+            ws_id: u64,
+            bytes: Vec<u8>,
+        ) -> Result<(), WsCapError> {
+            if self.revoked.lock().unwrap().contains(&cap_id) {
+                return Err(WsCapError::new("revoked", "capability revoked"));
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("send-bin:{cap_id}:{ws_id}:{}", bytes.len()));
+            Ok(())
+        }
+
         fn on_close_with_cap(&mut self, cap_id: u64, ws_id: u64, code: u16, reason: String) {
+            // Intentionally does NOT release active_conns (socket is only CLOSING).
             self.log
                 .lock()
                 .unwrap()
                 .push(format!("close:{cap_id}:{ws_id}:{code}:{reason}"));
         }
+
+        fn on_inbound_frame_with_cap(
+            &mut self,
+            cap_id: u64,
+            _ws_id: u64,
+            byte_len: usize,
+        ) -> Result<(), WsCapError> {
+            if self.revoked.lock().unwrap().contains(&cap_id) {
+                return Err(WsCapError::new("revoked", "capability revoked"));
+            }
+            let mut used = self.inbound_bytes.lock().unwrap();
+            if *used + byte_len > self.max_inbound_bytes {
+                return Err(WsCapError::new(
+                    "budget_exhausted",
+                    "inbound byte cap exceeded",
+                ));
+            }
+            *used += byte_len;
+            Ok(())
+        }
+
+        fn on_socket_terminated(&mut self, cap_id: u64, ws_id: u64) {
+            let mut active = self.active_conns.lock().unwrap();
+            *active = active.saturating_sub(1);
+            self.terminated.lock().unwrap().push((cap_id, ws_id));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("terminated:{cap_id}:{ws_id}"));
+        }
     }
 
-    let host = CapPolicyWsHost::default();
+    let host = CapPolicyWsHost::new(1, 10);
     let log = host.log.clone();
     let revoked = host.revoked.clone();
+    let active_conns = host.active_conns.clone();
+    let terminated = host.terminated.clone();
 
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     install(&mut vm).unwrap();
@@ -559,15 +639,26 @@ fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_we
     vm.pop_roots(r_a);
 
     // 1. Verify globalThis.WebSocket is absent, PkgA opens allowed origin, constructor escape FAILS,
-    //    denied origin FAILS without leaking open_caps, and lockdown_web_core froze prototypes & globals!
+    //    denied origin & concurrency budget throw frozen structured CAP_DENIED TypeErrors, and
+    //    lockdown_web_core froze prototypes & globals!
     let json = eval_json_async(
         &mut vm,
         "",
         r#"(() => {
             const globalWsAbsent = typeof globalThis.WebSocket === "undefined";
             const s = new __pkgA_WS("wss://allowed-a.example/chat");
+            s.binaryType = "arraybuffer";
             const isInstance = s instanceof __pkgA_WS;
             globalThis.__liveSocket = s;
+            globalThis.__received = [];
+            s.onmessage = (ev) => {
+                globalThis.__received.push(typeof ev.data === "string" ? ev.data : ("bin:" + ev.data.byteLength));
+            };
+            // Re-enter new __pkgA_WS(...) directly inside onclose to prove ws_deliver_close
+            // released both Mutex<WsHostState> and the concurrency lease BEFORE entering JS!
+            s.onclose = () => {
+                globalThis.__reopened = new __pkgA_WS("wss://allowed-a.example/reopened");
+            };
 
             let ctorEscapeBlocked = false;
             try {
@@ -576,11 +667,26 @@ fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_we
                 ctorEscapeBlocked = (e instanceof TypeError) && String(e.message).includes("Illegal constructor");
             }
 
-            let deniedOriginBlocked = false;
+            let deniedOriginFrozenStructured = false;
             try {
                 new __pkgA_WS("wss://allowed-b.example/nope");
             } catch (e) {
-                deniedOriginBlocked = (e instanceof TypeError) && String(e.message).includes("CAP_DENIED");
+                deniedOriginFrozenStructured = (e instanceof TypeError)
+                    && Object.isFrozen(e)
+                    && e.code === "CAP_DENIED"
+                    && e.reason === "outside_grant"
+                    && e.cap === "exact:ws";
+            }
+
+            let budgetFrozenStructured = false;
+            try {
+                new __pkgA_WS("wss://allowed-a.example/second");
+            } catch (e) {
+                budgetFrozenStructured = (e instanceof TypeError)
+                    && Object.isFrozen(e)
+                    && e.code === "CAP_DENIED"
+                    && e.reason === "budget_exhausted"
+                    && e.cap === "exact:ws";
             }
 
             let protoPolluteBlocked = false;
@@ -611,7 +717,8 @@ fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_we
                 globalWsAbsent,
                 isInstance,
                 ctorEscapeBlocked,
-                deniedOriginBlocked,
+                deniedOriginFrozenStructured,
+                budgetFrozenStructured,
                 protoPolluteBlocked,
                 urlProtoFrozen,
                 subtleFrozen,
@@ -622,18 +729,62 @@ fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_we
     );
     assert_eq!(
         json,
-        r#"{"globalWsAbsent":true,"isInstance":true,"ctorEscapeBlocked":true,"deniedOriginBlocked":true,"protoPolluteBlocked":true,"urlProtoFrozen":true,"subtleFrozen":true,"urlLocked":true,"headersLocked":true}"#
+        r#"{"globalWsAbsent":true,"isInstance":true,"ctorEscapeBlocked":true,"deniedOriginFrozenStructured":true,"budgetFrozenStructured":true,"protoPolluteBlocked":true,"urlProtoFrozen":true,"subtleFrozen":true,"urlLocked":true,"headersLocked":true}"#
     );
 
     // Only the single authorized socket for CAP_PKG_A is registered; denied/escaped attempts never entered host state!
     let ids_a = ws_ids_for_cap(&vm, CAP_PKG_A);
     assert_eq!(ids_a.len(), 1);
     assert!(ws_ids_for_cap(&vm, CAP_PKG_B).is_empty());
+    assert_eq!(*active_conns.lock().unwrap(), 1);
     let ws_id = ids_a[0];
 
-    // 2. Deliver open, send attributed text, then revoke CAP_PKG_A and prove further send() fails closed!
+    // 2. Deliver open + checked inbound frames (byte cap = 10: 4 + 3 allowed, next 8 suppressed).
     ws_deliver_open(&mut vm, ws_id, "", "").unwrap();
-    let send_ok = eval_json_async(&mut vm, "", r#"(__liveSocket.send("hello"), true)"#);
+    assert!(ws_deliver_text_checked(&mut vm, ws_id, "ping").unwrap());
+    assert!(ws_deliver_binary_checked(&mut vm, ws_id, &[1, 2, 3]).unwrap());
+    assert!(
+        !ws_deliver_text_checked(&mut vm, ws_id, "12345678").unwrap(),
+        "oversized inbound frame must be suppressed before JS sees it"
+    );
+    assert_eq!(
+        eval_json_async(&mut vm, "", "globalThis.__received"),
+        r#"["ping","bin:3"]"#
+    );
+
+    // 3. JS ws.close() transitions to CLOSING only — MUST NOT invoke on_socket_terminated or
+    //    release concurrency budget!
+    let close_req_check = eval_json_async(
+        &mut vm,
+        "",
+        r#"(() => {
+            __liveSocket.close(1000, "bye");
+            try {
+                new __pkgA_WS("wss://allowed-a.example/while-closing");
+                return false;
+            } catch (e) {
+                return (e instanceof TypeError) && Object.isFrozen(e)
+                    && e.code === "CAP_DENIED" && e.reason === "budget_exhausted";
+            }
+        })()"#,
+    );
+    assert_eq!(close_req_check, "true");
+    assert_eq!(*active_conns.lock().unwrap(), 1);
+    assert!(terminated.lock().unwrap().is_empty());
+
+    // 4. Terminal ws_deliver_close releases the concurrency lease & mutex BEFORE JS onclose runs,
+    //    so onclose re-enters new __pkgA_WS(...) with zero deadlock and claims the freed slot!
+    ws_deliver_close(&mut vm, ws_id, 1000, "bye", true).unwrap();
+    assert_eq!(*terminated.lock().unwrap(), vec![(CAP_PKG_A, ws_id)]);
+    assert_eq!(*active_conns.lock().unwrap(), 1);
+    let ids_after_reopen = ws_ids_for_cap(&vm, CAP_PKG_A);
+    assert_eq!(ids_after_reopen.len(), 1);
+    let ws_id2 = ids_after_reopen[0];
+    assert_ne!(ws_id2, ws_id);
+
+    // 5. Open reopened socket, send attributed text, revoke CAP_PKG_A, verify send + inbound fail closed!
+    ws_deliver_open(&mut vm, ws_id2, "", "").unwrap();
+    let send_ok = eval_json_async(&mut vm, "", r#"(__reopened.send("hello"), true)"#);
     assert_eq!(send_ok, "true");
 
     revoked.lock().unwrap().insert(CAP_PKG_A);
@@ -642,27 +793,39 @@ fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_we
         "",
         r#"(() => {
             try {
-                __liveSocket.send("after-revoke");
+                __reopened.send("after-revoke");
                 return false;
             } catch (e) {
-                return (e instanceof TypeError) && String(e.message).includes("revoked");
+                return (e instanceof TypeError)
+                    && Object.isFrozen(e)
+                    && e.code === "CAP_DENIED"
+                    && e.reason === "revoked"
+                    && e.cap === "exact:ws";
             }
         })()"#,
     );
     assert_eq!(send_revoked, "true");
+    assert!(!ws_deliver_text_checked(&mut vm, ws_id2, "x").unwrap());
+    assert!(!ws_deliver_binary_checked(&mut vm, ws_id2, b"x").unwrap());
 
-    // Host tears down all open sockets for revoked CAP_PKG_A via ws_ids_for_cap.
-    for id in ws_ids_for_cap(&vm, CAP_PKG_A) {
-        ws_deliver_close(&mut vm, id, 1008, "revoked", false).unwrap();
-    }
-    assert!(ws_ids_for_cap(&vm, CAP_PKG_A).is_empty());
+    // 6. Session teardown via unregister_websocket_host fires on_socket_terminated for remaining sockets!
+    unregister_websocket_host(&vm);
+    assert_eq!(*active_conns.lock().unwrap(), 0);
+    assert_eq!(
+        *terminated.lock().unwrap(),
+        vec![(CAP_PKG_A, ws_id), (CAP_PKG_A, ws_id2)]
+    );
 
     let recorded = log.lock().unwrap().clone();
     assert_eq!(
         recorded,
         vec![
             format!("open:{CAP_PKG_A}:{ws_id}:wss://allowed-a.example/chat"),
-            format!("send:{CAP_PKG_A}:{ws_id}:hello"),
+            format!("close:{CAP_PKG_A}:{ws_id}:1000:bye"),
+            format!("terminated:{CAP_PKG_A}:{ws_id}"),
+            format!("open:{CAP_PKG_A}:{ws_id2}:wss://allowed-a.example/reopened"),
+            format!("send:{CAP_PKG_A}:{ws_id2}:hello"),
+            format!("terminated:{CAP_PKG_A}:{ws_id2}"),
         ]
     );
 }
