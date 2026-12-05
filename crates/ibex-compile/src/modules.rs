@@ -1234,13 +1234,19 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     if path.is_file() {
         return Some(path.into());
     }
-    for extension in ["js", "mjs", "ts", "tsx"] {
+    for extension in ["js", "mjs", "jsx", "ts", "tsx"] {
         let candidate = path.with_extension(extension);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    for name in ["index.js", "index.mjs", "index.ts"] {
+    for name in [
+        "index.js",
+        "index.mjs",
+        "index.jsx",
+        "index.ts",
+        "index.tsx",
+    ] {
         let candidate = path.join(name);
         if candidate.is_file() {
             return Some(candidate);
@@ -1369,5 +1375,46 @@ mod tests {
                 .message
                 .contains("does not provide an export named \"DoesNotExist\"")
         );
+    }
+
+    #[test]
+    fn resolve_extensionless_jsx_and_tsx_index_modules() {
+        let directory =
+            std::env::temp_dir().join(format!("ibex-modules-jsx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(directory.join("dir_jsx")).unwrap();
+        std::fs::create_dir_all(directory.join("dir_tsx")).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+
+        std::fs::write(
+            directory.join("widget.jsx"),
+            "export function Widget(React) { return <span id=\"w\">hi</span>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("dir_jsx/index.jsx"),
+            "export function JsxBox(React) { return <div />; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("dir_tsx/index.tsx"),
+            "export function TsxBox(React: any, n: number) { return <p>{n}</p>; }\n",
+        )
+        .unwrap();
+        let main = directory.join("main.tsx");
+        std::fs::write(
+            &main,
+            "import { Widget } from './widget';\nimport { JsxBox } from './dir_jsx';\nimport { TsxBox } from './dir_tsx';\nconst React = { createElement(tag: any, props: any, ...children: any[]) { return tag + ':' + (props?.id ?? '') + ':' + children.join(''); } };\nglobalThis.benchMain = function () { return [Widget(React), JsxBox(React), TsxBox(React, 42)].join('|'); };\n",
+        )
+        .unwrap();
+
+        let bytes = compile_file(&main, &CompileOptions::default()).unwrap();
+        crate::es2024_tests::check_bytes(&bytes, "span:w:hi|div::|p::42");
     }
 }

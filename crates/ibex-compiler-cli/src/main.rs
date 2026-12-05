@@ -4,7 +4,7 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use ibex_compile::{CompileOptions, compile_file};
 
-const USAGE: &str = "Usage: ibex3c <input.js|mjs|ts|tsx> -o <output.ibc|bin> [--aot] [--aot-select <manifest.json|.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript]";
+const USAGE: &str = "Usage: ibex3c <input.js|mjs|jsx|ts|tsx> -o <output.ibc|bin> [--aot] [--aot-select <manifest.json|.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript]";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Arguments {
