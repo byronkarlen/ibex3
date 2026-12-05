@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: Run a multi-lane program to completion across the machine fleet — route work across the latest frontier models (Neon for coding/planning, Fable for supervising/orchestrating, Opus as a solid all-rounder, Astra for reviews/well-defined code, Sol/Grok for utility work and second reviews), run blind two-family reviews, supervise on a 20-minute judgment tick, and report milestone/percent/ETA with a program total. Use when the user hands over a body of work and wants it driven rather than discussed.
+description: Run a multi-lane program to completion across the machine fleet — route coding across frontier models per task, reviews to blind model families, supervise on a 20-minute judgment tick, and report milestone/percent/ETA with a program total. Use when the user hands over a body of work and wants it driven rather than discussed.
 ---
 
 # orchestrate
@@ -22,20 +22,14 @@ unsafe or would waste the work if wrong.
 
 ## Model routing
 
-Use the latest frontier models (**Neon**, **Fable**, **Opus**, **Astra**, **Sol**, **Grok**), matching each to its strength:
-
 | Work | Model |
 |---|---|
-| Coding & planning | **Neon** (best for coding and planning); **Opus** (`claude-opus-5-5`) is solid and good; **Astra** (`gpt-6.2-astra`) for well-defined code |
-| Supervising & orchestrating | **Fable** (`claude-fable-5-2 xhigh`) — best for supervising and orchestrating; **Opus** (`claude-opus-5-5`) is a solid fallback |
-| Code review (two blind families) | Primary review from **Astra** (`gpt-6.2-astra max`) or **Fable** (`claude-fable-5-2 xhigh`) / **Neon**, paired blindly with **Grok** (`grok-4.7 xhigh`) or **Sol** (`gpt-6.1-sol xhigh`) as a second review |
+| Implementation | Neon, Opus, Sol, Astra, or Fable — supervising agent picks the model and effort level per task |
+| Code review | **Neon** and **Astra** (and optionally **Opus** as a third seat or fallback) — supervising agent picks effort levels |
 | Hard directional decisions, RFC/LLP refinement | **the panel** — see the `panel` skill; it replaces super-refine |
-| Utility tasks & quick second opinions | **Sol** (`gpt-6.1-sol`) and **Grok** (`grok-4.7`) |
-| Large-scale / high-volume batch work | **Muse Spark Contributor** (`muse-spark-contributor`) — extremely cheap for high-volume or large-scale runs |
+| Everything else | your call |
 
-Skip **Muse Wonder Full** in the default rotation right now — reserve it for very important decisions where you want a very wide panel of opinions.
-
-Reviews are **mutually blind**: two families, neither shown the other's findings, both on
+Reviews are **mutually blind**: distinct families, none shown another's findings, all on
 the same revision. Agreement across families is signal; a finding only one family raises
 is a hypothesis to check, not a defect to fix.
 

@@ -1,27 +1,35 @@
 ---
 name: panel
-description: Take a hard directional decision, or an RFC/LLP that needs refining, to the panel — four frontier models from different families, mutually blind, one pass (two at most), asked only about fundamental and directional issues. Use instead of llp-super-refine in almost every case. Use when the user says "take it to the panel," "ask the panel," or when a fork in direction is too consequential to decide alone.
+description: Take a hard directional decision, or an RFC/LLP that needs refining, to the panel — five frontier models across four families in order of weighted importance (Neon, Fable, Astra, Opus, Grok), mutually blind, one pass (two at most), asked only about fundamental and directional issues. Use instead of llp-super-refine in almost every case. Use when the user says "take it to the panel," "ask the panel," or when a fork in direction is too consequential to decide alone.
 ---
 
 # panel
 
-Four models from different families, asked the same question, blind to each other. You go
-to the panel to get the **direction** right — not to finish the design.
+Five models across four families, asked the same question, blind to each other, in order of
+weighted importance: **Neon, Fable, Astra, Opus, Grok**. You go to the panel to get the
+**direction** right — not to finish the design.
 
 ## Who sits on it
 
-Use the latest frontier models across four distinct families:
+Seats are listed in descending order of weighted importance (**Neon > Fable > Astra > Opus > Grok**):
 
-| Seat | Strength | Command |
+| Weight | Seat | Command |
 |---|---|---|
-| Neon, xhigh | Best for coding & planning | `agy -p --effort xhigh "<prompt>"` |
-| Fable, xhigh | Best for supervising & orchestrating (`claude-opus-5-5` is a solid fallback) | `claude -p --model claude-fable-5-2 --effort xhigh "<prompt>"` |
-| Astra, max | Strong for reviews & well-defined code (`gpt-6.1-sol` for utility/second review) | `codex exec -m gpt-6.2-astra -c model_reasoning_effort="max" "<prompt>"` |
-| Grok 4.7, xhigh | Utility & independent second review | `grok -p "<prompt>" -m grok-4.7 --effort xhigh` |
+| 1 | Neon, xhigh | `agy -p "<prompt>" --model gemini-4-neon-xhigh --effort xhigh --mode plan --sandbox` |
+| 2 | Fable, xhigh | `claude -p --model fable --effort xhigh "<prompt>"` |
+| 3 | Astra, max | `codex exec -s read-only -m gpt-6.2-astra -c model_reasoning_effort="max" "<prompt>"` |
+| 4 | Opus, xhigh | `claude -p --model opus --effort xhigh "<prompt>"` |
+| 5 | Grok, xhigh | `grok -p "<prompt>" -m grok-4.7 --effort xhigh` |
 
-**Muse Wonder Full** (`muse-wonder-full`) is omitted from the default panel right now — only add it as an extra seat for very important decisions where you want a very extensive, wide panel of opinions. (**Muse Spark Contributor** is extremely cheap and useful for large-scale/high-volume work, though not a panel seat.)
+Each seat runs the latest model in its family. `--model fable` and `--model opus` always
+resolve to the latest of each. Antigravity, Codex and Grok take an exact version, so before
+a pass check `agy models`, `codex debug models` and `grok models` (or
+[xAI's model list](https://docs.x.ai/docs/models)); if any names a newer model in the seat's
+family, use it and update the row.
 
-If one seat fails to start or is unavailable, run with the remaining three and state which seat was down — do not stall a decision waiting on one CLI. If two or more are down, stop and ask whether to proceed short.
+All five seats sit by default. If a seat fails to start or is out of quota, never silently
+substitute another model: say which seat is unavailable (noting its weight on the panel)
+and ask whether to proceed short.
 
 Run all seats in parallel, as harness-tracked background tasks, on the same revision of the
 same text. No seat sees another's answer.
@@ -32,7 +40,7 @@ same text. No seat sees another's answer.
   course mid-program. The kind of fork where being wrong wastes the work built on top of it.
 - **Refining an RFC or LLP.** One pass before implementation starts.
 
-Not for code review — that is orchestrate's two-family review, on a diff. Not for anything
+Not for code review — that is orchestrate's blind multi-family review, on a diff. Not for anything
 you would decide above ~80% confidence on your own.
 
 **The panel replaces `llp-super-refine` in almost every case.** Super-refine iterates until
@@ -78,18 +86,26 @@ converged, the disagreement is the finding, and it goes to the user.
 
 ## Reading the results
 
-- **Agreement across families is signal.** Three seats raising the same fundamental issue
-  is close to a fact.
-- **A concern only one seat raises is a hypothesis.** Check it yourself before acting on it.
-- **A split on direction is not a vote to count.** Bring it to the user with each side's
-  strongest argument.
+- **Agreement across families is signal.** Fable and Opus are both Anthropic; three or more
+  distinct families raising the same fundamental issue is close to a fact, and cross-family
+  agreement carries more weight than two seats from the same family.
+- **Weight informs how to read splits and lone flags.** Seats carry weight in panel order:
+  **Neon > Fable > Astra > Opus > Grok**. Weigh higher-ranked seats more heavily when seats
+  diverge or when deciding which concerns matter most.
+- **A concern only one seat raises is a hypothesis.** Check it yourself before acting on it,
+  starting with higher-weight seats.
+- **A split on direction is not a mechanical vote to count.** Bring it to the user with each
+  side's strongest argument and which seats hold it.
 - Anything a seat raises that is below the bar goes on a list for implementation, not into
   another round.
 
-For an LLP, record each review actually received the way `llp-review` does — one
-provenance-tracked artifact per seat, never fabricated, never summarized into one.
+For an LLP, record each review actually received — one provenance-tracked artifact per seat,
+never fabricated, never summarized into one — following the repository's own review-artifact
+and privacy rules where it declares them (otherwise as `llp-review` does).
 
 ## Report
+
+List seats in panel order (`Neon, Fable, Astra, Opus, Grok`):
 
 ```
 PANEL: <question or document>        <seats that sat> · pass <N>
