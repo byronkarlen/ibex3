@@ -1,6 +1,7 @@
 # test262: Proxy trap invariant validation and prototype-chain set trap edge cases
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** All 262/262 upstream Test262 Proxy tests now pass (100.00%); fixed setPrototypeOf non-extensible invariant, RegExp.lastIndex descriptor/delete, Proxy set/delete strict-mode throws, closure prototype attrs, and holey array prototype trap.
 **Systems:** ibex-vm
 **Author:** Charlie Cheever
 **Date:** 2026-12-05

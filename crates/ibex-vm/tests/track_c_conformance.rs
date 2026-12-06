@@ -1,0 +1,221 @@
+//! Track C ES2024 conformance regression tests covering:
+//! 1. Synthetic-shape getter PIC guard (`fn.caller` / `SYNTH_SHAPE_*` OOB panic fix)
+//! 2. Array `for..in` non-enumerable own index descriptor filtering
+//! 3. Proxy `setPrototypeOf` / `getOwnPropertyDescriptor` (`RegExp.lastIndex`) / `set` / holey array prototype trap
+//! 4. Strict vs sloppy `delete` on non-configurable properties (`Boolean.prototype`, `RegExp.lastIndex`, closure `prototype`, Proxy)
+//! 5. `JSON.parse` reviver non-configurable array element preservation & `JSON.stringify` BigInt `toJSON` primitive receiver
+//! 6. `BigInt` / `Symbol` `[[Construct]]` (`isConstructor`, `new`, `super()`, signed-radix `SyntaxError`)
+//! 7. Template literal `ToString` (`PrimHint::String`) for `BigInt` and `Symbol` wrapper objects
+//! 8. `Promise` constructor executor check before `GetPrototypeFromConstructor`
+//! 9. `RegExp.prototype.flags` accessor lookup & `String.prototype.replaceAll` with `Symbol.replace = undefined`
+//! 10. `FUNC_FLAG_NON_CONSTRUCTOR` for arrows, concise methods, and accessors
+
+use ibex_compile::{CompileOptions, compile_source};
+use ibex_vm::{Vm, VmConfig};
+
+fn run_ok(src: &str, lockdown: bool) {
+    let ibc = compile_source(src, &CompileOptions::default()).expect("compile failed");
+    let cfg = VmConfig {
+        lockdown,
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(cfg).expect("vm init failed");
+    vm.run_module(ibc).expect("script failed");
+}
+
+#[test]
+fn synthetic_shape_getter_pic_does_not_oob_panic() {
+    run_ok(
+        r#"
+        "use strict";
+        function f() {}
+        let caught = 0;
+        for (let i = 0; i < 16; i++) {
+            try { void f.caller; } catch (e) { if (e instanceof TypeError) caught++; }
+            try { void f.arguments; } catch (e) { if (e instanceof TypeError) caught++; }
+        }
+        if (caught !== 32) throw new Error("expected 32 TypeErrors, got " + caught);
+        "#,
+        false,
+    );
+}
+
+#[test]
+fn array_for_in_respects_non_enumerable_index_descriptor() {
+    run_ok(
+        r#"
+        "use strict";
+        const arr = [];
+        Object.defineProperties(arr, {
+            0: { value: 11, enumerable: false, configurable: true },
+            1: { value: 22, enumerable: true, configurable: true },
+        });
+        const keys = [];
+        for (const k in arr) keys.push(k);
+        if (keys.join(",") !== "1") throw new Error("unexpected keys: " + keys.join(","));
+        "#,
+        false,
+    );
+}
+
+#[test]
+fn proxy_regexp_last_index_and_holey_array_proto_traps() {
+    run_ok(
+        r#"
+        "use strict";
+        // RegExp.lastIndex non-configurable descriptor through Proxy
+        const re = /abc/g;
+        const p1 = new Proxy(new Proxy(re, {}), {});
+        const d = Object.getOwnPropertyDescriptor(p1, "lastIndex");
+        if (!d || d.value !== 0 || !d.writable || d.enumerable || d.configurable) {
+            throw new Error("bad lastIndex desc");
+        }
+        let threw = false;
+        try { delete p1.lastIndex; } catch (e) { threw = e instanceof TypeError; }
+        if (!threw) throw new Error("expected TypeError deleting RegExp.lastIndex");
+
+        // Non-extensible setPrototypeOf invariant
+        const target = Object.preventExtensions({});
+        const p2 = new Proxy(new Proxy(target, {}), {});
+        if (Reflect.setPrototypeOf(p2, {}) !== false) {
+            throw new Error("expected setPrototypeOf false on non-extensible target");
+        }
+
+        // Holey array index write falls through to prototype Proxy trap
+        let trapCount = 0;
+        const protoProxy = new Proxy({}, {
+            set(t, k, v) { trapCount++; return true; }
+        });
+        const origProto = Object.getPrototypeOf([]);
+        const holey = new Array(2);
+        Object.setPrototypeOf(holey, protoProxy);
+        for (let i = 0; i < 4; i++) holey[1] = 42;
+        Object.setPrototypeOf(holey, origProto);
+        if (trapCount !== 4) throw new Error("expected 4 proto set traps, got " + trapCount);
+        "#,
+        false,
+    );
+}
+
+#[test]
+fn strict_delete_throws_on_non_configurable_and_sloppy_returns_false() {
+    run_ok(
+        r#"
+        "use strict";
+        let threw = false;
+        try { delete Boolean.prototype; } catch (e) { threw = e instanceof TypeError; }
+        if (!threw) throw new Error("strict delete Boolean.prototype must throw TypeError");
+        function g() {}
+        threw = false;
+        try { delete g.prototype; } catch (e) { threw = e instanceof TypeError; }
+        if (!threw) throw new Error("strict delete g.prototype must throw TypeError");
+        "#,
+        false,
+    );
+    run_ok(
+        r#"
+        if (delete Boolean.prototype !== false) {
+            throw new Error("sloppy delete Boolean.prototype must return false");
+        }
+        "#,
+        false,
+    );
+}
+
+#[test]
+fn json_reviver_non_configurable_array_and_bigint_tojson_receiver() {
+    run_ok(
+        r#"
+        "use strict";
+        const arrCreate = JSON.parse("[1, 2]", function(key, value) {
+            if (key === "0") Object.defineProperty(this, "1", { configurable: false });
+            if (key === "1") return 22;
+            return value;
+        });
+        if (arrCreate[0] !== 1 || arrCreate[1] !== 2) {
+            throw new Error("reviver create corrupted non-configurable elem: " + arrCreate[1]);
+        }
+        const arrDelete = JSON.parse("[1, 2]", function(key, value) {
+            if (key === "0") Object.defineProperty(this, "1", { configurable: false });
+            if (key === "1") return undefined;
+            return value;
+        });
+        if (arrDelete[0] !== 1 || arrDelete[1] !== 2) {
+            throw new Error("reviver delete corrupted non-configurable elem: " + arrDelete[1]);
+        }
+        Object.defineProperty(BigInt.prototype, "toJSON", {
+            configurable: true,
+            get() {
+                "use strict";
+                return () => typeof this;
+            }
+        });
+        const s = JSON.stringify(1n);
+        delete BigInt.prototype.toJSON;
+        if (s !== '"bigint"') throw new Error("expected '\"bigint\"', got " + s);
+        "#,
+        false,
+    );
+}
+
+#[test]
+fn bigint_symbol_constructors_template_toprimitive_promise_and_regexp_replace_all() {
+    run_ok(
+        r#"
+        "use strict";
+        function isCtor(f) {
+            try { Reflect.construct(function(){}, [], f); return true; }
+            catch (e) { return false; }
+        }
+        if (!isCtor(BigInt) || !isCtor(Symbol)) throw new Error("BigInt/Symbol must be constructors");
+        for (const bad of ["-0x1", "+0x1", "-0b1", "-0o7", "1_0", "10n"]) {
+            let ok = false;
+            try { BigInt(bad); } catch (e) { ok = e instanceof SyntaxError; }
+            if (!ok) throw new Error("BigInt(" + bad + ") must throw SyntaxError");
+        }
+        class SubSym extends Symbol {}
+        let symThrew = false;
+        try { new SubSym(); } catch (e) { symThrew = e instanceof TypeError; }
+        if (!symThrew) throw new Error("new SubSym() must throw TypeError");
+
+        // Template literal ToString uses PrimHint::String
+        const origBiStr = BigInt.prototype.toString;
+        BigInt.prototype.toString = function() { return origBiStr.call(this) + "foo"; };
+        if (`${Object(1n)}` !== "1foo") throw new Error("template BigInt wrapper failed");
+        BigInt.prototype.toString = origBiStr;
+
+        // Promise executor check before newTarget.prototype
+        const bound = (function(){}).bind();
+        Object.defineProperty(bound, "prototype", { get() { throw new RangeError("too early"); } });
+        let pThrew = false;
+        try { Reflect.construct(Promise, [], bound); } catch (e) { pThrew = e instanceof TypeError; }
+        if (!pThrew) throw new Error("Promise must check executor before newTarget.prototype");
+
+        // RegExp.prototype.flags getter override + replaceAll Symbol.replace = undefined
+        const customRE = /./g;
+        Object.defineProperty(customRE, Symbol.replace, { value: undefined });
+        const replaced = "--- /./g ---".replaceAll(customRE, "a($1$<$<)");
+        if (replaced !== "--- a($1$<$<) ---") throw new Error("bad replaceAll: " + replaced);
+
+        const origFlagsDesc = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags");
+        Object.defineProperty(RegExp.prototype, "flags", { get() { return undefined; }, configurable: true });
+        let mThrew = false;
+        try { "".matchAll(/a/g); } catch (e) { mThrew = e instanceof TypeError; }
+        Object.defineProperty(RegExp.prototype, "flags", origFlagsDesc);
+        if (!mThrew) throw new Error("matchAll must observe overridden RegExp.prototype.flags");
+
+        // Non-constructor functions (named arrow, concise method, getter)
+        const arrow = () => {};
+        const getter = Object.getOwnPropertyDescriptor({ get f() {} }, "f").get;
+        const method = ({ m() {} }).m;
+        if (isCtor(arrow) || isCtor(getter) || isCtor(method) || isCtor(function*(){})) {
+            throw new Error("arrow/getter/method/generator must not be constructors");
+        }
+        Object.defineProperty(getter, "prototype", { get() { throw new RangeError("poison"); } });
+        let hiThrew = false;
+        try { getter[Symbol.hasInstance]({}); } catch (e) { hiThrew = e instanceof RangeError; }
+        if (!hiThrew) throw new Error("getter should not have non-configurable own prototype");
+        "#,
+        false,
+    );
+}

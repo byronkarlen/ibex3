@@ -1258,6 +1258,8 @@ impl BuiltinId {
             | Self::StringCtor
             | Self::NumberCtor
             | Self::BooleanCtor
+            | Self::BigIntCtor
+            | Self::SymbolCtor
             | Self::ErrorCtor
             | Self::TypeErrorCtor
             | Self::RangeErrorCtor

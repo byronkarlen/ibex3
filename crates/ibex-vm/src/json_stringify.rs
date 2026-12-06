@@ -330,12 +330,7 @@ fn apply_to_json(vm: &mut Vm, val: Value, key: KeyArg<'_>, a_to_json: u32) -> Re
         return Ok(val);
     }
     let r_val = vm.push_root(val);
-    let lookup_obj = if val.is_bigint() {
-        Value::from_object(vm.roots.intrinsics.bigint_proto)
-    } else {
-        val
-    };
-    let to_json = crate::object::get_prop_result(vm, lookup_obj, a_to_json, None)
+    let to_json = crate::object::get_prop_result(vm, val, a_to_json, None)
         .inspect_err(|_| vm.pop_roots(r_val))?;
     if crate::proxy::is_callable(vm, to_json) {
         let r_fn = vm.push_root(to_json);

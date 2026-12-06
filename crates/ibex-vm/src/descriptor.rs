@@ -518,7 +518,12 @@ pub fn builtin_define_property(
         return Err(vm.make_range_error("Out of memory"));
     }
 
-    if matches!(hdr.kind(), Some(CellKind::Promise | CellKind::RegExp | CellKind::ArrayBuffer)) {
+    if hdr.kind() == Some(CellKind::RegExp) {
+        let (k, d) = (vm.root_at(saved + 1), vm.root_at(desc_r));
+        crate::typed_array_es2024::regexp_define_own_prop(vm, ptr, atom, k, d).inspect_err(|_| vm.pop_roots(saved))?;
+        let out = vm.root_at(saved); vm.pop_roots(saved); return Ok(out);
+    }
+    if matches!(hdr.kind(), Some(CellKind::Promise | CellKind::ArrayBuffer)) {
         let props = ensure_aux_props(vm, ptr).map_err(|_| { vm.pop_roots(saved); vm.make_range_error("Out of memory") })?;
         if props.is_null() { vm.pop_roots(saved); return Err(vm.make_type_error("Cannot define property on frozen object")); }
         let k = vm.root_at(saved + 1);
@@ -576,6 +581,8 @@ pub fn builtin_define_property(
             if exists_dense && !in_props {
                 let old_v = array_get(vm, arr_live, idx);
                 let r_old = vm.push_root(old_v);
+                let _ = crate::array::array_delete(vm, vm.root_at(saved).as_ptr().unwrap(), idx);
+                let arr_live = vm.root_at(saved).as_ptr().unwrap();
                 let p = ensure_aux_props(vm, arr_live).map_err(|_| {
                     vm.pop_roots(saved);
                     vm.make_range_error("Out of memory")
@@ -585,7 +592,6 @@ pub fn builtin_define_property(
                 let old_attrs = if is_sealed { PROP_WRITABLE | PROP_ENUMERABLE } else { PROP_WRITABLE | PROP_ENUMERABLE | PROP_CONFIGURABLE };
                 let _ = add_own_prop_with_attrs(vm, r_p, atom, old_attrs, old_live);
                 vm.pop_roots(r_old);
-                let _ = crate::array::array_delete(vm, vm.root_at(saved).as_ptr().unwrap(), idx);
             }
             let arr_live = vm.root_at(saved).as_ptr().unwrap();
             if array_len(vm, arr_live) <= idx {
@@ -636,46 +642,22 @@ pub fn builtin_define_property(
             };
             let existing_has_atom = !existing_p.is_null()
                 && vm.shapes.lookup(unsafe { (*(vm.heap.ptr_to_raw(existing_p) as *const ObjectCell)).header.extra }, atom).is_some();
-            if is_frozen_target_cell
-                && matches!(live_hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn))
-                && (atom == vm.wk.name || atom == vm.wk.length)
-                && !existing_has_atom
-            {
-                if let Some(iv) = fn_implicit_prop(vm, live_ptr, live_hdr.kind().unwrap(), atom) {
-                    return check_frozen_implicit(vm, iv, &pd, val_r);
-                }
-                vm.pop_roots(saved);
-                return Err(vm.make_type_error("Cannot define property, object is not extensible"));
+            if is_frozen_target_cell && matches!(live_hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn)) && (atom == vm.wk.name || atom == vm.wk.length) && !existing_has_atom {
+                if let Some(iv) = fn_implicit_prop(vm, live_ptr, live_hdr.kind().unwrap(), atom) { return check_frozen_implicit(vm, iv, &pd, val_r); }
+                vm.pop_roots(saved); return Err(vm.make_type_error("Cannot define property, object is not extensible"));
             }
-            let p = ensure_aux_props(vm, live_ptr).map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("Out of memory")
-            })?;
-            if p.is_null() {
-                vm.pop_roots(saved);
-                return Err(vm.make_type_error("Cannot define property, object is not extensible"));
-            }
+            let p = ensure_aux_props(vm, live_ptr).map_err(|_| { vm.pop_roots(saved); vm.make_range_error("Out of memory") })?;
+            if p.is_null() { vm.pop_roots(saved); return Err(vm.make_type_error("Cannot define property, object is not extensible")); }
             let r_p = vm.push_root(Value::from_object(p));
-            if !is_frozen_target_cell
-                && matches!(live_hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn))
-                && (atom == vm.wk.name || atom == vm.wk.length)
-            {
+            if !is_frozen_target_cell && matches!(live_hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn)) && (atom == vm.wk.name || atom == vm.wk.length) {
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
                 let fn_live = vm.root_at(saved).as_ptr().unwrap();
                 if vm.shapes.is_non_extensible(sh) && vm.shapes.lookup(sh, atom).is_none() {
-                    if let Some(iv) = fn_implicit_prop(vm, fn_live, live_hdr.kind().unwrap(), atom) {
-                        return check_frozen_implicit(vm, iv, &pd, val_r);
-                    }
-                    vm.pop_roots(saved);
-                    return Err(vm.make_type_error("Cannot define property, object is not extensible"));
+                    if let Some(iv) = fn_implicit_prop(vm, fn_live, live_hdr.kind().unwrap(), atom) { return check_frozen_implicit(vm, iv, &pd, val_r); }
+                    vm.pop_roots(saved); return Err(vm.make_type_error("Cannot define property, object is not extensible"));
                 }
-                if vm.shapes.lookup(sh, atom).is_none()
-                    && let Some(iv) = fn_implicit_prop(vm, fn_live, live_hdr.kind().unwrap(), atom)
-                {
-                    if let Err(e) = add_own_prop_with_attrs(vm, r_p, atom, PROP_CONFIGURABLE, iv) {
-                        vm.pop_roots(saved);
-                        return Err(e);
-                    }
+                if vm.shapes.lookup(sh, atom).is_none() && let Some(iv) = fn_implicit_prop(vm, fn_live, live_hdr.kind().unwrap(), atom) {
+                    if let Err(e) = add_own_prop_with_attrs(vm, r_p, atom, PROP_CONFIGURABLE, iv) { vm.pop_roots(saved); return Err(e); }
                 } else {
                     let del = if atom == vm.wk.name { FLAG_FN_NAME_DELETED } else { FLAG_FN_LENGTH_DELETED };
                     let fn_live2 = vm.root_at(saved).as_ptr().unwrap();
@@ -684,8 +666,10 @@ pub fn builtin_define_property(
             }
             if live_hdr.kind() == Some(CellKind::Closure) && atom == vm.wk.prototype {
                 let cl_live = vm.root_at(saved).as_ptr().unwrap();
-                unsafe {
-                    (*(vm.heap.ptr_to_raw(cl_live) as *mut ClosureCell)).instance_shape = 0;
+                unsafe { (*(vm.heap.ptr_to_raw(cl_live) as *mut ClosureCell)).instance_shape = 0; }
+                let sh_p = unsafe { (*(vm.heap.ptr_to_raw(vm.root_at(r_p).as_ptr().unwrap()) as *const ObjectCell)).header.extra };
+                if vm.shapes.lookup(sh_p, atom).is_none() && crate::es2024_ops::closure_has_implicit_prototype(vm, cl_live) {
+                    let _ = ensure_closure_prototype(vm, vm.root_at(saved));
                 }
             }
             let p_live = vm.root_at(r_p).as_ptr().unwrap();
@@ -979,6 +963,10 @@ pub fn builtin_get_own_property_descriptor(
                 if scope.vm_ref().shapes.lookup(ps, atom).is_some() {
                     return descriptor_from_obj(scope.vm(), p, atom);
                 }
+            }
+            if atom == scope.vm_ref().wk.prototype && crate::es2024_ops::closure_has_implicit_prototype(scope.vm_ref(), ptr) {
+                let pv = ensure_closure_prototype(scope.vm(), Value::from_object(ptr))?;
+                return make_data_desc_obj(scope.vm(), pv, true, false, false);
             }
             if let Some(val) = fn_implicit_prop(scope.vm(), ptr, CellKind::Closure, atom) {
                 return make_data_desc_obj(scope.vm(), val, false, false, !hdr.is_frozen_cell());

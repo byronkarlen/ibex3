@@ -297,6 +297,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     }
                     for (index, expression) in t.expressions.iter().enumerate() {
                         let value = self.expr(expression)?;
+                        self.call_builtin(value, 549, &[value])?;
                         self.emit(Opcode::Add, &[dst, dst, value]);
                         self.release(mark);
                         let q = &t.quasis[index + 1].value;
@@ -431,6 +432,48 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    pub(crate) fn is_strict_mode(&self) -> bool {
+        use crate::scope::Unit;
+        if self.analysis.is_module {
+            return true;
+        }
+        let scope_id = match self.analysis.functions[self.id as usize] {
+            Unit::Script(p) => return p.directives.iter().any(|d| d.directive == "use strict"),
+            Unit::Function(f) => f.scope_id.get(),
+            Unit::Arrow(f) => f.scope_id.get(),
+            Unit::ResumableDriver(orig_id) => match self.analysis.functions[orig_id as usize] {
+                Unit::Function(f) => f.scope_id.get(),
+                Unit::Arrow(f) => f.scope_id.get(),
+                _ => None,
+            },
+            Unit::EmptyConstructor(_)
+            | Unit::DerivedEmptyConstructor(_)
+            | Unit::ClassFieldInit(_)
+            | Unit::ClassStaticField(_, _)
+            | Unit::ClassStaticBlock(_, _) => return true,
+            _ => None,
+        };
+        if let Some(s) = scope_id
+            && self.analysis.scoping.scope_flags(s).is_strict_mode()
+        {
+            return true;
+        }
+        matches!(
+            self.analysis.functions.first(),
+            Some(Unit::Script(p)) if p.directives.iter().any(|d| d.directive == "use strict")
+        )
+    }
+
+    pub(crate) fn check_strict_delete(&mut self, dst: u8) -> Result<()> {
+        if self.is_strict_mode() {
+            let ok = self.ir.label();
+            self.ir.branch(Opcode::JTrue, &[dst], ok);
+            self.throw_internal_type_error("Cannot delete property")?;
+            self.ir.bind(ok);
+        }
+        Ok(())
+    }
+
     fn unary(&mut self, expression: &UnaryExpression<'a>, dst: u8) -> Result<()> {
         if expression.operator.as_str() == "delete" {
             match crate::ts::unwrap_parens_and_ts(&expression.argument) {
@@ -441,6 +484,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         let obj = self.expr(&e.object)?;
                         let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
                         self.emit(Opcode::DeleteById, &[dst, obj, a, b]);
+                        self.check_strict_delete(dst)?;
                     }
                 }
                 Expression::ComputedMemberExpression(e) => {
@@ -457,10 +501,12 @@ impl<'a> Lower<'_, '_, 'a> {
                         self.load_spill(obj2, obj_slot)?;
                         self.emit(Opcode::DeleteByVal, &[dst, obj2, key]);
                         self.release_spill(sm);
+                        self.check_strict_delete(dst)?;
                     } else {
                         let obj = self.expr(&e.object)?;
                         let key = self.expr(&e.expression)?;
                         self.emit(Opcode::DeleteByVal, &[dst, obj, key]);
+                        self.check_strict_delete(dst)?;
                     }
                 }
                 Expression::ChainExpression(e) => {

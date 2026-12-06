@@ -142,10 +142,27 @@ pub fn is_constructor(vm: &Vm, val: Value) -> bool {
             };
             vm.modules
                 .get(mod_id)
-                .and_then(|m| m.func_metas.get(fn_id))
-                .is_none_or(|fm| {
-                    (fm.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR)) == 0
+                .and_then(|m| {
+                    let fm = m.func_metas.get(fn_id)?;
+                    if (fm.flags
+                        & (ibex_bc::FUNC_FLAG_ASYNC
+                            | ibex_bc::FUNC_FLAG_GENERATOR
+                            | ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR))
+                        != 0
+                    {
+                        return Some(false);
+                    }
+                    if let Some(entry) = m.view().string_entry(fm.name_str)
+                        && !entry.is_two_byte
+                        && (entry.raw == b"<arrow>"
+                            || entry.raw.starts_with(b"get ")
+                            || entry.raw.starts_with(b"set "))
+                    {
+                        return Some(false);
+                    }
+                    Some(true)
                 })
+                .unwrap_or(true)
         }
         Some(CellKind::Proxy) => {
             let c = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ProxyCell) };
@@ -190,7 +207,9 @@ pub fn check_inherited_put(
             }
             cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::ObjectCell)).proto };
         } else if hdr.kind() == Some(CellKind::Proxy) {
-            let _ = crate::proxy::proxy_set(vm, cur, atom, val, receiver)?;
+            if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? {
+                return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
+            }
             return Ok(true);
         } else {
             break;
@@ -892,6 +911,30 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
         vm.push_root(elem);
     }
 
+    // Check target-specific pre-prototype preconditions per ES2024 before reading `newTarget.prototype`.
+    {
+        let t_pre = vm.root_at(saved);
+        let t_ptr = t_pre.as_ptr().unwrap();
+        let t_hdr = unsafe { *(vm.heap.ptr_to_raw(t_ptr) as *const CellHeader) };
+        if t_hdr.kind() == Some(CellKind::NativeFn) {
+            let bid = BuiltinId::from_u32(t_hdr.extra);
+            if matches!(bid, BuiltinId::BigIntCtor | BuiltinId::SymbolCtor) {
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error(if bid == BuiltinId::BigIntCtor {
+                    "BigInt is not a constructor"
+                } else {
+                    "Symbol is not a constructor"
+                }));
+            }
+            if bid == BuiltinId::PromiseCtor
+                && (len == 0 || !crate::proxy::is_callable(vm, vm.root_at(arg_base)))
+            {
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error("Promise resolver is not a function"));
+            }
+        }
+    }
+
     // Per ES2024 GetPrototypeFromConstructor(newTarget, fallback): read `newTarget.prototype`
     // (propagating any getter exception!).
     let proto_val = get_prop_result(vm, vm.root_at(r_nt), vm.wk.prototype, None)
@@ -1058,6 +1101,43 @@ pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
     }
 }
 
+/// True when a `ClosureCell` has an implicit own `prototype` property per ES2024
+/// (constructors, generators, and async generators — NOT arrows or plain async functions).
+pub fn closure_has_implicit_prototype(vm: &Vm, ptr: HeapPtr32) -> bool {
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::Closure) || hdr.is_frozen_cell() {
+        return false;
+    }
+    let (is_async, is_gen) = closure_async_gen_flags(vm, ptr);
+    if is_gen {
+        return true;
+    }
+    if is_async {
+        return false;
+    }
+    let (fn_id, mod_id) = unsafe {
+        let cl = &*(raw as *const ibex_heap::ClosureCell);
+        (cl.header.extra as usize, cl.module_id as usize)
+    };
+    if let Some(m) = vm.modules.get(mod_id)
+        && let Some(meta) = m.func_metas.get(fn_id)
+    {
+        if (meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR)) != 0 {
+            return false;
+        }
+        if let Some(entry) = m.view().string_entry(meta.name_str)
+            && !entry.is_two_byte
+            && (entry.raw == b"<arrow>"
+                || entry.raw.starts_with(b"get ")
+                || entry.raw.starts_with(b"set "))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Lazily materialize `fn.prototype` with non-enumerable `prototype.constructor = fn`
 /// (or an empty object inheriting `%GeneratorPrototype%` for generator functions).
 pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, Value> {
@@ -1072,11 +1152,12 @@ pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, V
             };
             if let Ok(proto_obj) = alloc_object_with_proto(vm, gp, 2) {
                 let r_p = vm.push_root(Value::from_object(proto_obj));
-                let _ = put_own_prop_unchecked(
+                let _ = crate::object::put_own_prop_with_attrs(
                     vm,
                     vm.root_at(saved).as_ptr().unwrap(),
                     vm.wk.prototype,
                     vm.root_at(r_p),
+                    crate::shape::PROP_WRITABLE,
                 );
                 let out = vm.root_at(r_p);
                 vm.pop_roots(saved);
@@ -1114,7 +1195,13 @@ pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, V
         }
         let fn_live = vm.root_at(saved).as_ptr().unwrap();
         let proto_live = vm.root_at(r_proto);
-        let _ = put_own_prop_unchecked(vm, fn_live, vm.wk.prototype, proto_live);
+        let _ = crate::object::put_own_prop_with_attrs(
+            vm,
+            fn_live,
+            vm.wk.prototype,
+            proto_live,
+            crate::shape::PROP_WRITABLE,
+        );
         let out = vm.root_at(r_proto);
         vm.pop_roots(saved);
         return Ok(out);

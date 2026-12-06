@@ -576,18 +576,6 @@ pub fn builtin_string_replace(
             let r_live = scope.get(h_repl);
             return scope.vm().call_value(replacer, s_live, &[t_live, r_live]);
         }
-        let s_live = scope.get(h_search);
-        if crate::regexp_js::is_regexp(scope.vm_ref(), s_live) {
-            let t_live = scope.get(h_this);
-            let r_live = scope.get(h_repl);
-            return crate::regexp_js::string_replace_regexp(
-                scope.vm(),
-                t_live,
-                s_live,
-                r_live,
-                false,
-            );
-        }
     }
 
     let tv = scope.get(h_this);
@@ -675,18 +663,6 @@ pub fn builtin_string_replace_all(
             let t_live = scope.get(h_this);
             let r_live = scope.get(h_repl);
             return scope.vm().call_value(replacer, s_live, &[t_live, r_live]);
-        }
-        let s_live = scope.get(h_search);
-        if crate::regexp_js::is_regexp(scope.vm_ref(), s_live) {
-            let t_live = scope.get(h_this);
-            let r_live = scope.get(h_repl);
-            return crate::regexp_js::string_replace_regexp(
-                scope.vm(),
-                t_live,
-                s_live,
-                r_live,
-                true,
-            );
         }
     }
 

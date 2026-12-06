@@ -818,7 +818,9 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                 } else {
                     false
                 };
-                if !has_own_prop && !key.is_object() && let Some(idx) = value_to_array_index(vm, key) {
+                let arr_proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).proto };
+                let fast_proto = arr_proto == vm.roots.intrinsics.array_proto && !vm.shapes.has_accessor(unsafe { (*(vm.heap.ptr_to_raw(arr_proto) as *const ibex_heap::ObjectCell)).header.extra });
+                if !has_own_prop && !key.is_object() && let Some(idx) = value_to_array_index(vm, key) && (fast_proto || array_has(vm, ptr, idx)) {
                     if idx >= hdr.extra as usize && !crate::object_es2024::is_array_length_writable(vm, ptr) {
                         let err = vm.make_type_error("Cannot assign to read only property 'length'");
                         set_throw(vm, err);
@@ -892,10 +894,7 @@ pub unsafe extern "C" fn ibex_slow_delete_by_id(
     if crate::collections::is_proxy(vm, obj) {
         return match crate::collections::proxy_delete(vm, obj.as_ptr().unwrap(), atom) {
             Ok(b) => b as u32,
-            Err(exc) => {
-                set_throw(vm, exc);
-                0
-            }
+            Err(exc) => { set_throw(vm, exc); 0 }
         };
     }
     delete_prop_by_atom(vm, obj, atom) as u32
@@ -935,10 +934,7 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
     if crate::collections::is_proxy(vm, obj) {
         return match crate::collections::proxy_delete(vm, obj.as_ptr().unwrap(), atom) {
             Ok(b) => b as u32,
-            Err(exc) => {
-                set_throw(vm, exc);
-                0
-            }
+            Err(exc) => { set_throw(vm, exc); 0 }
         };
     }
     delete_prop_by_atom(vm, obj, atom) as u32
@@ -1228,7 +1224,7 @@ pub unsafe extern "C" fn ibex_slow_construct(
             (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
         };
         let bid = BuiltinId::from_u32(extra);
-        if !bid.is_constructor(bound_cap) {
+        if !bid.is_constructor(bound_cap) || matches!(bid, BuiltinId::BigIntCtor | BuiltinId::SymbolCtor) {
             let err = scope.vm().make_type_error("value is not a constructor");
             set_throw(scope.vm(), err);
             return Value::UNDEFINED.raw();
@@ -1295,6 +1291,11 @@ pub unsafe extern "C" fn ibex_slow_construct(
     }
     if hdr.kind() == Some(CellKind::Closure) {
         let callee_v = scope.get(h_callee);
+        if !crate::es2024_ops::is_constructor(scope.vm_ref(), callee_v) {
+            let err = scope.vm().make_type_error("value is not a constructor");
+            set_throw(scope.vm(), err);
+            return Value::UNDEFINED.raw();
+        }
         let proto_atom = scope.vm_ref().wk.prototype;
         let proto_val = get_prop_by_atom(scope.vm(), callee_v, proto_atom);
         let proto = if proto_val.is_object() {

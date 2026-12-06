@@ -279,6 +279,7 @@ pub(crate) struct Analysis<'a> {
     pub class_owner_fns: Vec<u16>,
     pub class_ids: HashMap<u32, u16>,
     pub ctor_class: HashMap<u16, u16>,
+    pub non_constructors: HashSet<u16>,
     pub fn_class_ctx: HashMap<u16, MethodClassCtx>,
     pub obj_home_spans: HashSet<u32>,
     pub fn_home_obj: HashMap<u16, u32>,
@@ -397,6 +398,7 @@ impl<'a> Analysis<'a> {
         let mut functions = vec![Unit::Script(program)];
         let mut function_ids = HashMap::from([(root, 0)]);
         let mut fn_names = HashMap::new();
+        let mut non_constructors: HashSet<u16> = HashSet::new();
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::Function(f) if f.body.is_some() => {
@@ -412,22 +414,33 @@ impl<'a> Analysis<'a> {
                                 if m.kind == MethodDefinitionKind::Constructor {
                                     // Will be named after class in analyze_classes if available.
                                     fn_names.insert(id, "constructor".to_string());
-                                } else if let Some(k) = crate::aggregate::static_key(&m.key) {
-                                    let prefix = match m.kind {
-                                        MethodDefinitionKind::Get => "get ",
-                                        MethodDefinitionKind::Set => "set ",
-                                        _ => "",
-                                    };
-                                    fn_names.insert(id, format!("{prefix}{k}"));
-                                } else if let PropertyKey::PrivateIdentifier(p) = &m.key {
-                                    fn_names.insert(id, format!("#{}", p.name));
+                                } else {
+                                    non_constructors.insert(id);
+                                    if let Some(k) = crate::aggregate::static_key(&m.key) {
+                                        let prefix = match m.kind {
+                                            MethodDefinitionKind::Get => "get ",
+                                            MethodDefinitionKind::Set => "set ",
+                                            _ => "",
+                                        };
+                                        fn_names.insert(id, format!("{prefix}{k}"));
+                                    } else if let PropertyKey::PrivateIdentifier(p) = &m.key {
+                                        fn_names.insert(id, format!("#{}", p.name));
+                                    }
                                 }
                             }
                             AstKind::ObjectProperty(m) => {
+                                if m.method || m.kind != PropertyKind::Init {
+                                    non_constructors.insert(id);
+                                }
                                 if f.id.is_none()
                                     && let Some(k) = crate::aggregate::static_key(&m.key)
                                 {
-                                    fn_names.insert(id, k);
+                                    let prefix = match m.kind {
+                                        PropertyKind::Get => "get ",
+                                        PropertyKind::Set => "set ",
+                                        PropertyKind::Init => "",
+                                    };
+                                    fn_names.insert(id, format!("{prefix}{k}"));
                                 }
                             }
                             _ => {
@@ -449,6 +462,7 @@ impl<'a> Analysis<'a> {
                         let id = functions.len() as u16;
                         function_ids.insert(scope, id);
                         functions.push(Unit::Arrow(f));
+                        non_constructors.insert(id);
                         if let Some(name) =
                             crate::class_scope::inferred_binding_name(&nodes, node.id())
                         {
@@ -480,6 +494,7 @@ impl<'a> Analysis<'a> {
             class_owner_fns: Vec::new(),
             class_ids: HashMap::new(),
             ctor_class: HashMap::new(),
+            non_constructors,
             fn_class_ctx: HashMap::new(),
             obj_home_spans: HashSet::new(),
             fn_home_obj: HashMap::new(),

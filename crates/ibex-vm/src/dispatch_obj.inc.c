@@ -391,6 +391,12 @@
                         memcpy(&sv_cap, cage + st_off + 4, 4);
                         memcpy(&sv_len, cage + st_off + 8, 4);
                         if (idx < sv_cap) {
+                            if (ek == 2u) {
+                                if (idx >= sv_len) goto L_put_by_val_slow;
+                                uint32_t existing_sv;
+                                memcpy(&existing_sv, cage + st_off + 16 + (size_t)idx * 4u, 4);
+                                if (existing_sv == SV_EMPTY) goto L_put_by_val_slow;
+                            }
                             uint32_t sv = pack_sv(vm, fp, &cage, vv);
                             if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
                             uint8_t *obj2 = cage + (uint32_t)regs[obj_r];

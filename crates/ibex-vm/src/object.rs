@@ -464,7 +464,7 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
     if hdr.is_frozen_cell() || hdr.has_immutable_proto() {
         return Err(vm.make_type_error("Cannot set prototype of frozen or immutable object"));
     }
-    if hdr.kind() == Some(CellKind::Object) && vm.shapes.is_non_extensible(hdr.extra) {
+    if !crate::descriptor::is_object_extensible(vm, obj_ptr) {
         return Err(vm.make_type_error("Cannot set prototype of non-extensible or immutable object"));
     }
     // Reject direct and indirect prototype cycles!
@@ -674,7 +674,7 @@ pub fn get_prop_result(
                     return crate::descriptor::read_own_prop_value(vm, receiver, fn_props, desc);
                 }
             }
-            if kind == CellKind::Closure && atom == vm.wk.prototype && !hdr.is_frozen_cell() {
+            if kind == CellKind::Closure && atom == vm.wk.prototype && crate::es2024_ops::closure_has_implicit_prototype(vm, ptr) {
                 return crate::descriptor::ensure_closure_prototype(vm, receiver);
             }
             if let Some(v) = crate::descriptor::fn_implicit_prop(vm, ptr, kind, atom) {
@@ -1003,7 +1003,9 @@ pub fn put_prop_with_ic(
                         cur = next;
                     }
                     Some(CellKind::Proxy) => {
-                        let _ = crate::proxy::proxy_set(vm, cur, atom, val, receiver)?;
+                        if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? {
+                            return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
+                        }
                         return Ok(());
                     }
                     _ => break,
@@ -1194,6 +1196,10 @@ pub fn put_prop_with_ic(
                     return Ok(());
                 }
             }
+            if atom == vm.wk.prototype && crate::es2024_ops::closure_has_implicit_prototype(vm, ptr) {
+                return put_own_prop_with_attrs(vm, ptr, atom, val, PROP_WRITABLE)
+                    .map_err(|_| vm.make_range_error("out of memory"));
+            }
             if crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)? {
                 return Ok(());
             }
@@ -1210,7 +1216,9 @@ pub fn put_prop_with_ic(
         Some(CellKind::TypedArray) => crate::typed_array_es2024::ta_put_prop(vm, ptr, atom, val),
         Some(CellKind::Promise | CellKind::ArrayBuffer) => crate::typed_array_es2024::promise_put_prop(vm, ptr, atom, val),
         Some(CellKind::Proxy) => {
-            let _ = crate::collections::proxy_set(vm, ptr, atom, val, receiver)?;
+            if !crate::collections::proxy_set(vm, ptr, atom, val, receiver)? {
+                return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
+            }
             Ok(())
         }
         _ => {
@@ -1283,14 +1291,22 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
                 unsafe { (*(raw as *const NativeFnCell)).props }
             };
             if props.is_null() {
+                if hdr.kind() == Some(CellKind::Closure) && atom == vm.wk.prototype && crate::es2024_ops::closure_has_implicit_prototype(vm, ptr) { return false; }
                 crate::descriptor::fn_mark_implicit_deleted(vm, ptr, atom);
                 return true;
             }
             let sh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
             if vm.shapes.lookup(sh, atom).is_none() {
+                if hdr.kind() == Some(CellKind::Closure) && atom == vm.wk.prototype && crate::es2024_ops::closure_has_implicit_prototype(vm, ptr) { return false; }
                 crate::descriptor::fn_mark_implicit_deleted(vm, ptr, atom);
                 return true;
             }
+            props
+        }
+        Some(CellKind::RegExp) => {
+            if vm.roots.atoms.get_str(atom) == "lastIndex" { return false; }
+            let props = unsafe { (*(raw as *const ibex_heap::RegExpCell)).props };
+            if props.is_null() { return true; }
             props
         }
         _ => return true,

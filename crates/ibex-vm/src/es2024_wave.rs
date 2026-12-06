@@ -90,7 +90,7 @@ pub(crate) fn dispatch_wave(
                 return Ok(arg0);
             }
             let prim = to_primitive(vm, arg0, PrimHint::String)?;
-            if prim.is_symbol() {
+            if prim.is_symbol() || prim.is_string() {
                 return Ok(prim);
             }
             let s = to_string_val(vm, prim)?;

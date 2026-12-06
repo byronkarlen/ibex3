@@ -839,6 +839,18 @@ fn call_super_impl(
         let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const ibex_heap::CellHeader) };
         hdr.kind() == Some(ibex_heap::CellKind::NativeFn)
     });
+    if is_native_base {
+        let extra = unsafe {
+            (*(vm.heap.ptr_to_raw(base.as_ptr().unwrap()) as *const ibex_heap::CellHeader)).extra
+        };
+        let bid = crate::builtin_ids::BuiltinId::from_u32(extra);
+        if matches!(
+            bid,
+            crate::builtin_ids::BuiltinId::BigIntCtor | crate::builtin_ids::BuiltinId::SymbolCtor
+        ) {
+            return Err(vm.make_type_error("Super constructor cannot be invoked with 'new'"));
+        }
+    }
     let r_this = vm.push_root(this_val);
     let caller_fp = vm.state.fp as usize;
     let caller_nt = vm

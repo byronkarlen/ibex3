@@ -423,6 +423,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let fn_flags = crate::class_scope::compute_fn_flags(
             unit,
             self.analysis.ctor_class.contains_key(&self.id),
+            self.analysis.non_constructors.contains(&self.id),
             self.needs_argc,
         );
         Ok((

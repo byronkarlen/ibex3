@@ -57,6 +57,7 @@ struct CliOptions {
     tz_minutes: Option<i32>,
     no_lockdown: bool,
     allow_eval: bool,
+    allow_unhandled_rejections: bool,
     web_core: bool,
     print_stats: bool,
     stats_detail: bool,
@@ -143,6 +144,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             "--describe" => opts.describe = true,
             "--no-lockdown" => opts.no_lockdown = true,
             "--allow-eval" => opts.allow_eval = true,
+            "--allow-unhandled-rejections" => opts.allow_unhandled_rejections = true,
             "--stats" => opts.print_stats = true,
             "--stats-detail" => {
                 opts.print_stats = true;
@@ -486,6 +488,7 @@ fn main() {
         tz_minutes,
         no_lockdown,
         allow_eval,
+        allow_unhandled_rejections,
         web_core,
         print_stats,
         stats_detail,
@@ -736,7 +739,7 @@ fn main() {
         .into_iter()
         .map(|v| vm.inspect_thrown(v))
         .collect();
-    if exit_code == EXIT_OK && (!unhandled_reports.is_empty() || unhandled_overflow > 0) {
+    if !allow_unhandled_rejections && exit_code == EXIT_OK && (!unhandled_reports.is_empty() || unhandled_overflow > 0) {
         if !json_output {
             for rep in &unhandled_reports {
                 eprintln!(

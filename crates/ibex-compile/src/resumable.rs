@@ -1303,6 +1303,7 @@ impl<'a> Lower<'_, '_, 'a> {
         self.release(mark);
         for (index, expression) in t.expressions.iter().enumerate() {
             let value = self.expr(expression)?;
+            self.call_builtin(value, 549, &[value])?;
             let a = self.alloc()?;
             self.load_spill(a, acc_slot)?;
             self.emit(Opcode::Add, &[a, a, value]);

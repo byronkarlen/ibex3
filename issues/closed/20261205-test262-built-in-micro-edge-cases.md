@@ -1,6 +1,7 @@
 # test262: Built-in micro-edge cases (JSON, String, BigInt, Symbol, Boolean, Math, Promise)
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** All 16 tracked micro-edge cases now pass (Promise, JSON, String, BigInt, Symbol, Boolean, Math all 100.00% on Test262); fixed BigInt/Symbol [[Construct]] + syntax parsing, template ToString PrimHint::String, strict delete, JSON reviver array descriptor migration, BigInt toJSON primitive receiver, Promise executor ordering, RegExp.prototype.flags getter lookup, and String.prototype.replaceAll Symbol.replace=undefined fallback.
 **Systems:** ibex-vm
 **Author:** Charlie Cheever
 **Date:** 2026-12-05

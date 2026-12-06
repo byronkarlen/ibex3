@@ -829,14 +829,35 @@ pub(crate) fn inferred_binding_name<'a>(
             }
             AstKind::ObjectProperty(m) => {
                 // Only infer property key name when node is the property value (not a computed key),
-                // and skip `__proto__` (ES2024 13.2.5.5).
+                // and skip `__proto__` (ES2024 13.2.5.5). Prefix accessors with `get ` / `set `.
                 let child_span = nodes.kind(id).span();
                 if m.value.span() == child_span {
                     let k = crate::aggregate::static_key(&m.key)?;
-                    if !m.computed && k == "__proto__" {
-                        return None;
-                    }
-                    return Some(k);
+                    return match m.kind {
+                        PropertyKind::Get => Some(format!("get {k}")),
+                        PropertyKind::Set => Some(format!("set {k}")),
+                        PropertyKind::Init => {
+                            if !m.computed && k == "__proto__" {
+                                None
+                            } else {
+                                Some(k)
+                            }
+                        }
+                    };
+                }
+                return None;
+            }
+            AstKind::MethodDefinition(m) => {
+                let child_span = nodes.kind(id).span();
+                if m.value.span() == child_span
+                    && matches!(m.kind, MethodDefinitionKind::Get | MethodDefinitionKind::Set)
+                {
+                    let k = crate::aggregate::static_key(&m.key)?;
+                    return Some(if m.kind == MethodDefinitionKind::Get {
+                        format!("get {k}")
+                    } else {
+                        format!("set {k}")
+                    });
                 }
                 return None;
             }
@@ -845,11 +866,19 @@ pub(crate) fn inferred_binding_name<'a>(
     }
 }
 
-/// Compute `FunctionMeta::flags` (class ctor, argc, async, generator, and ES2024 `.length`).
-pub(crate) fn compute_fn_flags(unit: Unit<'_>, is_ctor: bool, needs_argc: bool) -> u16 {
+/// Compute `FunctionMeta::flags` (class ctor, argc, async, generator, non-ctor, and ES2024 `.length`).
+pub(crate) fn compute_fn_flags(
+    unit: Unit<'_>,
+    is_ctor: bool,
+    is_non_ctor: bool,
+    needs_argc: bool,
+) -> u16 {
     let mut fn_flags: u16 = 0;
     if is_ctor || matches!(unit, Unit::EmptyConstructor(_) | Unit::DerivedEmptyConstructor(_)) {
         fn_flags |= ibex_bc::FUNC_FLAG_CLASS_CTOR;
+    }
+    if is_non_ctor || matches!(unit, Unit::Arrow(_)) {
+        fn_flags |= ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR;
     }
     if needs_argc {
         fn_flags |= ibex_bc::FUNC_FLAG_NEEDS_ARGC;

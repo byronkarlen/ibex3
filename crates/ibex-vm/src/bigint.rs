@@ -772,7 +772,8 @@ pub fn builtin_bigint_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
         }
     } else if v.is_string() {
         let s = vm.format_value(v);
-        BigIntVal::parse_str(&s).map_err(|e| vm.make_syntax_error(&e))?
+        crate::coerce::parse_js_string_to_bigint(&s)
+            .ok_or_else(|| vm.make_syntax_error(&format!("Cannot convert {s} to a BigInt")))?
     } else {
         return Err(vm.make_type_error("Cannot convert value to a BigInt"));
     };

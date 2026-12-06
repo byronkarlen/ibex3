@@ -8,7 +8,7 @@ use crate::object::{
     alloc_array, alloc_object_with_proto, array_push, put_own_prop_unchecked, value_to_number,
 };
 use crate::regexp::{
-    CompiledRegExp, FLAG_D, FLAG_G, FLAG_I, FLAG_M, FLAG_S, FLAG_U, FLAG_Y, MAX_BACKTRACK_STEPS,
+    CompiledRegExp, FLAG_D, FLAG_G, FLAG_U, FLAG_Y, MAX_BACKTRACK_STEPS,
     RegExpError, RegExpInput, RegExpMatch, flags_to_string, parse_flags,
 };
 use crate::regexp_exec::FlatMatches;
@@ -67,28 +67,14 @@ pub fn is_regexp(vm: &Vm, val: Value) -> bool {
     false
 }
 
-/// Read dynamic RegExp properties (`source`, `flags`, `lastIndex`, `global`, etc.).
+/// Read the own `lastIndex` property of a `RegExpCell` (all other RegExp properties
+/// such as `flags`, `source`, `global`, etc. are ES2024 accessors on `RegExp.prototype`).
 pub fn get_regexp_prop(vm: &mut Vm, re_ptr: HeapPtr32, atom: u32) -> Option<Value> {
-    let (src_ptr, flags, last_idx_sv) = unsafe {
-        let cell = &*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell);
-        (cell.source, cell.flags, cell.last_index)
-    };
-    match vm.roots.atoms.get_str(atom) {
-        "source" => Some(Value::from_string(src_ptr)),
-        "flags" => {
-            let fs = flags_to_string(flags);
-            vm.alloc_str(&fs).ok().map(Value::from_string)
-        }
-        "lastIndex" => Some(vm.unpack_small_value(last_idx_sv)),
-        "global" => Some(Value::from_bool((flags & FLAG_G) != 0)),
-        "ignoreCase" => Some(Value::from_bool((flags & FLAG_I) != 0)),
-        "multiline" => Some(Value::from_bool((flags & FLAG_M) != 0)),
-        "dotAll" => Some(Value::from_bool((flags & FLAG_S) != 0)),
-        "unicode" => Some(Value::from_bool((flags & FLAG_U) != 0)),
-        "sticky" => Some(Value::from_bool((flags & FLAG_Y) != 0)),
-        "hasIndices" => Some(Value::from_bool((flags & FLAG_D) != 0)),
-        _ => None,
+    if vm.roots.atoms.get_str(atom) == "lastIndex" {
+        let last_idx_sv = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).last_index };
+        return Some(vm.unpack_small_value(last_idx_sv));
     }
+    None
 }
 
 /// Write `lastIndex` on a `RegExpCell` (stored as `SmallValue` with write barrier!).

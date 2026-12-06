@@ -1203,14 +1203,9 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
             }
             Some(CellKind::Array) => {
                 let mut out = Vec::new();
-                let len = array_len(scope.vm_ref(), ptr);
-                for i in 0..len {
-                    if crate::array::array_has(scope.vm_ref(), ptr, i) {
-                        out.push((i.to_string(), true));
-                    }
-                }
-                out.push(("length".to_owned(), false));
                 let props = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+                let mut props_entries: Vec<(String, bool)> = Vec::new();
+                let mut props_enum_by_idx: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
                 if !props.is_null() {
                     let phdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(props) as *const CellHeader) };
                     let keys = crate::descriptor::order_own_prop_keys(
@@ -1220,10 +1215,25 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                     for (atom, desc) in keys {
                         if !scope.vm_ref().roots.atoms.is_hidden_atom(atom) {
                             let name = scope.vm_ref().roots.atoms.get_str(atom);
-                            out.push((name.to_owned(), (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0));
+                            let is_enum = (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0;
+                            if let Some(idx) = crate::descriptor::parse_array_index_str(name) {
+                                props_enum_by_idx.insert(idx as usize, is_enum);
+                            } else {
+                                props_entries.push((name.to_owned(), is_enum));
+                            }
                         }
                     }
                 }
+                let len = array_len(scope.vm_ref(), ptr);
+                for i in 0..len {
+                    if let Some(&is_enum) = props_enum_by_idx.get(&i) {
+                        out.push((i.to_string(), is_enum));
+                    } else if crate::array::array_has(scope.vm_ref(), ptr, i) {
+                        out.push((i.to_string(), true));
+                    }
+                }
+                out.push(("length".to_owned(), false));
+                out.extend(props_entries);
                 out
             }
             _ => {
@@ -1367,7 +1377,11 @@ pub(crate) fn try_record_getter_pic(
     pic: Option<&mut crate::abi::Pic4>,
 ) {
     let Some(p) = pic else { return };
-    if receiver_shape == 0 || vm.shapes.is_dict(receiver_shape) || !slot_val.is_cell() {
+    if receiver_shape == 0
+        || receiver_shape >= crate::abi::SYNTH_SHAPE_STRING
+        || vm.shapes.is_dict(receiver_shape)
+        || !slot_val.is_cell()
+    {
         return;
     }
     let (getter, _) = crate::descriptor::read_accessor_pair(vm, slot_val);
@@ -1407,7 +1421,11 @@ pub(crate) fn cache_obj_len_shape(vm: &mut Vm, obj: Value) {
         return;
     }
     let sh = hdr.extra;
-    if sh == 0 || vm.shapes.is_dict(sh) || vm.state.obj_len_shapes.contains(&sh) {
+    if sh == 0
+        || sh >= crate::abi::SYNTH_SHAPE_STRING
+        || vm.shapes.is_dict(sh)
+        || vm.state.obj_len_shapes.contains(&sh)
+    {
         return;
     }
     if let Some(desc) = vm.shapes.lookup(sh, vm.wk.length)

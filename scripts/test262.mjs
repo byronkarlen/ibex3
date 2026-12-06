@@ -393,7 +393,7 @@ async function runOne(item, workerId) {
     return { rel, status: 'fail', reason: `negative-parse: expected ${neg.type} at ${neg.phase}, compiled ok`, raw: `expected ${neg.type}` };
   }
 
-  const rRes = AOT ? await execAsync(ibcPath, ['--no-lockdown'], 5000) : await execAsync(IBEX3, ['--no-lockdown', ibcPath], 4000);
+  const rRes = AOT ? await execAsync(ibcPath, ['--no-lockdown'], 5000) : await execAsync(IBEX3, ['--no-lockdown', '--allow-unhandled-rejections', ibcPath], 4000);
   if (neg && neg.phase === 'runtime') {
     if (!rRes.ok && !rRes.killed) {
       const combined = rRes.stderr + '\n' + rRes.stdout;

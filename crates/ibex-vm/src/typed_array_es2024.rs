@@ -659,6 +659,54 @@ pub fn promise_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> R
 }
 
 /// `[[Set]]` on `RegExpCell`: updates `lastIndex` (unless overridden/non-writable in `props`) or stores in `props`.
+pub fn regexp_define_own_prop(
+    vm: &mut Vm,
+    ptr: HeapPtr32,
+    atom: u32,
+    k: Value,
+    d: Value,
+) -> Result<(), Value> {
+    let mut scope = vm.root_scope();
+    let h_re = scope.root(Value::from_object(ptr));
+    let h_k = scope.root(k);
+    let h_d = scope.root(d);
+    let props = crate::object::ensure_aux_props(scope.vm(), ptr)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    if props.is_null() {
+        return Err(scope.vm().make_type_error("Cannot define property on frozen object"));
+    }
+    let h_p = scope.root(Value::from_object(props));
+    let is_li = scope.vm_ref().roots.atoms.get_str(atom) == "lastIndex";
+    if is_li {
+        let sh = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+        if scope.vm_ref().shapes.lookup(sh, atom).is_none() {
+            let li = unsafe {
+                let re = &*(scope.vm_ref().heap.ptr_to_raw(scope.get_ptr(h_re)) as *const ibex_heap::RegExpCell);
+                scope.vm_ref().unpack_small_value(re.last_index)
+            };
+            let pp = scope.get_ptr(h_p);
+            crate::object::put_own_prop_with_attrs(scope.vm(), pp, atom, li, crate::shape::PROP_WRITABLE)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        }
+    }
+    let pv = scope.get(h_p);
+    let kv = scope.get(h_k);
+    let dv = scope.get(h_d);
+    let _ = crate::descriptor::builtin_define_property(scope.vm(), pv, kv, dv)?;
+    if is_li {
+        let pp = scope.get_ptr(h_p);
+        let sh = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(pp) as *const ibex_heap::ObjectCell)).header.extra };
+        if let Some(desc) = scope.vm_ref().shapes.lookup(sh, atom)
+            && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
+        {
+            let v = crate::object::read_own_slot(scope.vm_ref(), pp, desc.slot);
+            let rp = scope.get_ptr(h_re);
+            let _ = crate::regexp_js::set_regexp_last_index(scope.vm(), rp, v);
+        }
+    }
+    Ok(())
+}
+
 pub fn regexp_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Result<(), Value> {
     let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).props };
     if vm.roots.atoms.get_str(atom) == "lastIndex" {

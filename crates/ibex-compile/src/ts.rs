@@ -642,6 +642,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 let [a, b] = self.atom(m.property.name.as_str())?.to_le_bytes();
                 self.emit(Opcode::DeleteById, &[dst, obj, a, b]);
+                self.check_strict_delete(dst)?;
             }
             ChainElement::ComputedMemberExpression(m) => {
                 let obj = self.alloc()?;
@@ -661,6 +662,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     let key = self.expr(&m.expression)?;
                     self.emit(Opcode::DeleteByVal, &[dst, obj, key]);
                 }
+                self.check_strict_delete(dst)?;
             }
             _ => {
                 self.chain_element(element, dst, skip)?;
