@@ -2,12 +2,12 @@
   "schema_version": 1,
   "llp": "LLP 0015",
   "verified_tier": "Phases 0-1 (VM-granularity T1b server containment + verified out-of-cage kernel/verifier core)",
-  "git_sha": "ea4369e21065b91c4e2b09578b5ded32708862a2",
+  "git_sha": "f9232e2a03724147dc592f71fce3f8472c6f77db",
   "dirty_files_at_generation": 0,
-  "generated_utc": "2026-12-06T09:03:34Z",
+  "generated_utc": "2026-12-06T09:22:42Z",
   "tcb_doc": "TCB.md",
   "release_binary_sha256": {
-    "target/release/ibex3": "ca253fd37a6bbbc77fc54e7b07b206170a007ccba2ff1a06c9a7a93d6ce49550"
+    "target/release/ibex3": null
   },
   "provers": {
     "lean4": "Lean (version 4.34.1, arm64-apple-darwin24.6.0, commit 5045d0056413266e57c625dcd7c365b10e377c52, Release)",
