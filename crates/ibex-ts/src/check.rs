@@ -106,6 +106,9 @@ fn scan_pragmas(src: &str) -> (HashMap<u32, CertReq>, Vec<(u32, u32)>) {
                     "pure" => req.pure = true,
                     "bit-exact" => req.bit_exact = true,
                     "erased-ts-exact" => req.erased_ts_exact = true,
+                    "trap-atomic" => req.trap_atomic = true,
+                    "finite" => req.finite = true,
+                    "secret-ct-c" => req.secret_ct_c = true,
                     _ => {}
                 }
             }

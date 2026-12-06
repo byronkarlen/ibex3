@@ -309,3 +309,131 @@ export function fillTwice(dst: Out<Int32Array>, v: i32): i32 {
     assert!(audit.ok, "self-audit failed: {}", audit.format_human());
     assert!(audit.discharged_checks_audited >= 2);
 }
+
+#[test]
+fn v052_modular_summaries_user_invariants_binary_sroa_trap_atomic_and_repair_packets() {
+    // 1. Modular bottom-up call summaries: helper proves `0 <= result < n`, caller proves helper `requires(n > 0)`
+    //    and uses returned index to access `arr[idx]` with ZERO residual bounds checks (`T0`)!
+    let modular_src = r#"
+function clampIndex(x: i32, n: i32): i32 {
+    requires(n > 0);
+    ensures(result() >= 0 && result() < n);
+    if (x < 0) return 0;
+    if (x >= n) return (n - 1) | 0;
+    return x;
+}
+// @ibx:require(no-alloc, bounds-eliminated)
+export function safeLookup(arr: In<Int32Array>, raw: i32): i32 {
+    if (arr.length === 0) return 0;
+    const idx: i32 = clampIndex(raw, i32(arr.length));
+    return arr[idx];
+}
+"#;
+    let ch_mod = check_and_certify("modular.ibx.ts", modular_src, false)
+        .unwrap_or_else(|d| panic!("modular failed:\n{}", crate::format_diagnostics_human(&d)));
+    assert_eq!(ch_mod.report.functions[1].tier, "T0");
+    assert!(ch_mod.report.functions[1].bounds_eliminated);
+    assert!(
+        ch_mod
+            .report
+            .obligations
+            .iter()
+            .any(|o| o.fn_name == "safeLookup" && o.kind == "call-requires" && o.status == ObligationStatus::Proved),
+        "expected caller to prove callee requires: {:?}",
+        ch_mod.report.obligations
+    );
+    // Internal helper's `requires` was proved at ALL call sites -> safe even in Erase mode!
+    assert!(!ch_mod.module.functions[0].unchecked_depends_on_requires);
+
+    // 2. Real loop-head user `invariant(...)` induction + POD struct SROA + `BinaryRead`/`BinaryWrite` T0!
+    let codec_sroa = r#"
+type Cursor = Value<{ pos: i32; end: i32 }>;
+
+// @ibx:require(no-alloc, bounds-eliminated, trap-atomic)
+export function writeHeaderAtomic(out: Out<Uint8Array>, tag: u32, payload: u32): i32 {
+    if (out.length < 8) return -1;
+    writeU32LE(out, 0, tag);
+    writeU32LE(out, 4, payload);
+    return 8;
+}
+
+// @ibx:require(no-alloc, bounds-eliminated)
+export function readCursorPair(buf: In<Uint8Array>): u32 {
+    const c: Cursor = { pos: 0, end: i32(buf.length) };
+    if (c.pos + 4 > c.end) return u32(0);
+    return readU32LE(buf, c.pos);
+}
+
+export function userInvBounded(n: i32, cap: i32): i32 {
+    requires(n >= 0 && n <= 100 && cap >= 0 && cap <= 100);
+    ensures(result() >= 0 && result() <= cap);
+    let found: i32 = 0;
+    for (let i = 0; i < n; i++) {
+        invariant(found >= 0 && found <= cap);
+        if (found < cap) {
+            found = (found + 1) | 0;
+        }
+    }
+    return found;
+}
+"#;
+    let ch_cs = check_and_certify("codec_sroa.ibx.ts", codec_sroa, false)
+        .unwrap_or_else(|d| panic!("codec_sroa failed:\n{}", crate::format_diagnostics_human(&d)));
+    assert_eq!(ch_cs.report.functions[0].tier, "T0");
+    assert_eq!(ch_cs.report.functions[1].tier, "T0");
+    assert!(
+        ch_cs
+            .report
+            .obligations
+            .iter()
+            .any(|o| o.fn_name == "userInvBounded" && o.kind == "ensures" && o.status == ObligationStatus::Proved),
+        "expected user invariant to prove ensures: {:?}",
+        ch_cs.report.obligations
+    );
+
+    // 3. `@ibx:require(trap-atomic)` MUST reject a function that traps AFTER mutating an `Out` buffer!
+    let bad_atomic = r#"
+// @ibx:require(trap-atomic)
+export function halfWriteTrap(out: Out<Int32Array>, idx: i32): void {
+    if (out.length < 1) return;
+    out[0] = 42;
+    out[idx] = 99;
+}
+"#;
+    let err_at = check_and_certify("bad_atomic.ibx.ts", bad_atomic, false).unwrap_err();
+    assert!(
+        err_at.iter().any(|d| d.code == "IBX2011"),
+        "expected IBX2011 on post-write trap: {err_at:?}"
+    );
+
+    // 4. Repair Packets (`--explain`) + DBM vertex extraction + `DomainLimit` + `--facts-at <line>`!
+    let repair_src = r#"
+export function badRead(a: In<Int32Array>, i: i32): i32 {
+    requires(i >= 0);
+    return a[i];
+}
+export function nonLinearEnsures(x: i32): i32 {
+    requires(x >= -10 && x <= 10);
+    ensures(result() >= 0, "square >= 0");
+    return Math.imul(x, x);
+}
+"#;
+    let ch_rp = check_and_certify("repair.ibx.ts", repair_src, false).expect("check repair");
+    let json = crate::format_repair_packets_json(&ch_rp.report.repair_packets);
+    assert!(json.contains("\"id\":\"OB-"), "expected stable OB- ID: {json}");
+    assert!(json.contains("\"vertex\":{"), "expected DBM vertex CTI: {json}");
+    assert!(
+        ch_rp
+            .report
+            .repair_packets
+            .iter()
+            .any(|p| p.fn_name == "nonLinearEnsures" && p.classification == crate::RepairClass::DomainLimit),
+        "expected DomainLimit for nonlinear x*x: {:?}",
+        ch_rp.report.repair_packets
+    );
+    let facts = crate::format_facts_at_line(&ch_rp.report.line_facts, 4);
+    assert!(
+        facts.contains("0 <= i") || facts.contains("i >= 0"),
+        "expected facts-at to show `i >= 0`: {facts}"
+    );
+}

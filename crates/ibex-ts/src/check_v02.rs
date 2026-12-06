@@ -89,6 +89,7 @@ impl Checker {
             buf,
             offset,
             value,
+            unchecked: false,
             span,
         });
         true
@@ -266,6 +267,7 @@ impl Checker {
                     kind,
                     buf: Box::new(buf),
                     offset: Box::new(offset),
+                    unchecked: false,
                 },
             });
         }

@@ -16,8 +16,10 @@ use crate::certify_alias::{BufRoot, analyze_module_aliasing_and_effects, roots_d
 use crate::certify_scan::*;
 use crate::diag::{DiagBag, Diagnostic, push_json_str};
 use crate::ir::*;
+use crate::repair_packet::{LineFacts, RepairPacket};
 use crate::trap::compute_recursive_fns;
 use crate::types::{FnId, Ty};
+use crate::verify_summary::{FnSummary, check_trap_atomic_fn, compute_fn_may_trap};
 use crate::verify_t1::{LoopWitness, ObligationRecord, ObligationStatus, verify_module_t1};
 
 #[derive(Clone, Debug)]
@@ -60,6 +62,9 @@ pub struct CertReport {
     pub obligations: Vec<ObligationRecord>,
     pub loop_witnesses: Vec<LoopWitness>,
     pub vacuity_checked: bool,
+    pub fn_summaries: Vec<FnSummary>,
+    pub repair_packets: Vec<RepairPacket>,
+    pub line_facts: Vec<LineFacts>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -533,6 +538,30 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         }
     }
 
+    // Step 5: Verify `@ibx:require(trap-atomic)` (zero trap sites reachable after first `Out`/`InOut` write).
+    let fn_may_trap = compute_fn_may_trap(module);
+    let fn_writes_any: Vec<bool> = written_params
+        .iter()
+        .map(|wp| wp.iter().any(|&w| w))
+        .collect();
+    for func in &module.functions {
+        if func.req.trap_atomic {
+            let violations = check_trap_atomic_fn(func, &fn_may_trap, &fn_writes_any);
+            for (vspan, why) in violations {
+                diags.error(
+                    "IBX2011",
+                    vspan,
+                    format!(
+                        "Function `{}` failed `trap-atomic` certification ({why})",
+                        func.name
+                    ),
+                    "A trap reachable after mutating an `Out`/`InOut` buffer can leave outputs half-written.",
+                    "Validate all inputs / discharge checks before the first write to any `Out`/`InOut` buffer.",
+                );
+            }
+        }
+    }
+
     let certified_ok = !diags.has_errors();
     CertReport {
         filename: module.filename.clone(),
@@ -541,6 +570,9 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         obligations: t1.obligations,
         loop_witnesses: t1.loop_witnesses,
         vacuity_checked: t1.vacuity_checked,
+        fn_summaries: t1.fn_summaries,
+        repair_packets: t1.repair_packets,
+        line_facts: t1.line_facts,
         diagnostics: diags.into_vec(),
     }
 }

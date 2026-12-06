@@ -836,7 +836,12 @@ impl<'a> FnCEmitter<'a> {
                 let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
                 res
             }
-            ExprKind::BinaryRead { kind, buf, offset } => {
+            ExprKind::BinaryRead {
+                kind,
+                buf,
+                offset,
+                ..
+            } => {
                 let helper = kind.c_read_helper();
                 let bv = self.eval_expr_for_lhs(buf, &[offset]);
                 let ov = self.eval_expr(offset);

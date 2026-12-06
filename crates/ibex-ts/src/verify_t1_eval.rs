@@ -56,6 +56,18 @@ pub(crate) fn eval_lin_expr(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<Li
             off: *v as i128,
         }),
         ExprKind::Local(l) => vmap.local_var.get(l).map(|&v| LinVal { var: v, off: 0 }),
+        ExprKind::ResultVal => vmap.result_var.map(|v| LinVal { var: v, off: 0 }),
+        ExprKind::FieldGet {
+            base, field_idx, ..
+        } => {
+            if let ExprKind::Local(l) = base.kind {
+                vmap.struct_field_var
+                    .get(&(l, *field_idx))
+                    .map(|&v| LinVal { var: v, off: 0 })
+            } else {
+                None
+            }
+        }
         ExprKind::Old(inner) => {
             if let ExprKind::Local(l) = inner.kind {
                 vmap.old_local_var.get(&l).map(|&v| LinVal { var: v, off: 0 })
@@ -207,6 +219,24 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             let (lo, hi) = state.bounds(v);
             let (tlo, thi) = type_bounds(e.ty)?;
             Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)))
+        }
+        ExprKind::ResultVal => {
+            let v = vmap.result_var?;
+            let (lo, hi) = state.bounds(v);
+            let (tlo, thi) = type_bounds(e.ty)?;
+            Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)))
+        }
+        ExprKind::FieldGet {
+            base, field_idx, ..
+        } => {
+            if let ExprKind::Local(l) = base.kind
+                && let Some(&v) = vmap.struct_field_var.get(&(l, *field_idx))
+            {
+                let (lo, hi) = state.bounds(v);
+                let (tlo, thi) = type_bounds(e.ty)?;
+                return Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)));
+            }
+            type_bounds(e.ty)
         }
         ExprKind::Old(inner) => {
             if let ExprKind::Local(l) = inner.kind
@@ -446,6 +476,58 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
                 state.assign_interval(lv, Some(0), Some(I32_MAX_128));
             }
             _ => state.assign_interval(lv, Some(0), Some(I32_MAX_128)),
+        }
+        return;
+    }
+
+    // POD struct SROA assignment (`const c = { pos: p, end: n }` or `c = c2`).
+    if vmap.struct_field_var.keys().any(|&(l, _)| l == dst) {
+        let field_vars: Vec<(usize, usize)> = vmap
+            .struct_field_var
+            .iter()
+            .filter_map(|(&(l, fi), &v)| (l == dst).then_some((fi, v)))
+            .collect();
+        match &rhs.kind {
+            ExprKind::StructLit { fields, .. } => {
+                // Compute all RHS linear terms / intervals BEFORE mutating any field of `dst`.
+                let mut updates = Vec::with_capacity(field_vars.len());
+                for (fi, fv) in field_vars {
+                    if let Some(fe) = fields.get(fi) {
+                        let lin = eval_lin_expr(fe, state, vmap);
+                        let iv = eval_interval(fe, state, vmap);
+                        updates.push((fv, lin, iv));
+                    }
+                }
+                for (fv, lin, iv) in updates {
+                    if let Some(lv) = lin {
+                        if lv.var == 0 {
+                            state.assign_const(fv, lv.off);
+                        } else if lv.var != fv {
+                            state.assign_var_plus_const(fv, lv.var, lv.off);
+                        } else if lv.off != 0 {
+                            state.assign_var_plus_const(fv, fv, lv.off);
+                        }
+                    } else if let Some((lo, hi)) = iv {
+                        state.assign_interval(fv, Some(lo), Some(hi));
+                    } else {
+                        state.forget(fv);
+                    }
+                }
+            }
+            ExprKind::Local(src) if *src != dst => {
+                for (fi, fv) in field_vars {
+                    if let Some(&sfv) = vmap.struct_field_var.get(&(*src, fi)) {
+                        state.assign_var_plus_const(fv, sfv, 0);
+                    } else {
+                        state.forget(fv);
+                    }
+                }
+            }
+            _ => {
+                for (_, fv) in field_vars {
+                    state.forget(fv);
+                }
+            }
         }
         return;
     }
@@ -803,7 +885,8 @@ pub(crate) fn is_cond_proved(state: &Dbm, cond: &Expr, vmap: &FnVarMap) -> bool 
     }
 }
 
-/// Check `ensures` predicate substituting `result()` with the returned linear value / interval.
+/// Check `ensures` predicate binding `vmap.result_var` to the returned linear value / interval,
+/// so `result()` works anywhere inside compound expressions (`result() + 1 <= n`, `0 <= result()`, etc.)!
 pub(crate) fn check_ensures_cond(
     ret_dbm: &Dbm,
     cond: &Expr,
@@ -813,6 +896,23 @@ pub(crate) fn check_ensures_cond(
 ) -> bool {
     if ret_dbm.is_bottom() {
         return true;
+    }
+    if let Some(rv) = vmap.result_var {
+        let mut with_res = ret_dbm.clone();
+        with_res.forget(rv);
+        if let Some(lv) = ret_lin {
+            if lv.var == 0 {
+                with_res.assign_const(rv, lv.off);
+            } else {
+                with_res.assign_var_plus_const(rv, lv.var, lv.off);
+            }
+        }
+        if let Some((rlo, rhi)) = ret_iv {
+            with_res.add_range(rv, rlo, rhi);
+        }
+        if is_cond_proved(&with_res, cond, vmap) {
+            return true;
+        }
     }
     match &cond.kind {
         ExprKind::Bin {
@@ -859,6 +959,73 @@ pub(crate) fn check_ensures_cond(
             false
         }
         _ => is_cond_proved(ret_dbm, cond, vmap),
+    }
+}
+
+/// True if `e` references `result()`.
+pub(crate) fn e_cond_mentions_result(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::ResultVal => true,
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. } => {
+            e_cond_mentions_result(left) || e_cond_mentions_result(right)
+        }
+        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } | ExprKind::Old(arg) => {
+            e_cond_mentions_result(arg)
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            e_cond_mentions_result(cond)
+                || e_cond_mentions_result(then_expr)
+                || e_cond_mentions_result(else_expr)
+        }
+        _ => false,
+    }
+}
+
+/// True if `cond` contains constructs outside the pure DBM zone fragment (quantifiers, nonlinear
+/// variable-variable multiplication, or buffer content loads) so repair packets honestly report
+/// `domain_limit` instead of misleadingly asking for a linear loop invariant.
+pub(crate) fn expr_is_domain_limit(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Quantifier { .. }
+        | ExprKind::IndexGet { .. }
+        | ExprKind::SlabAtField { .. }
+        | ExprKind::BinaryRead { .. }
+        | ExprKind::Math { op: MathOp::Imul, .. } => true,
+        ExprKind::Bin {
+            op: BinOp::Mul | BinOp::Div | BinOp::Mod,
+            left,
+            right,
+        } => {
+            !matches!(left.kind, ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_))
+                && !matches!(
+                    right.kind,
+                    ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_)
+                )
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. } => {
+            expr_is_domain_limit(left) || expr_is_domain_limit(right)
+        }
+        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } | ExprKind::Old(arg) => {
+            expr_is_domain_limit(arg)
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_is_domain_limit(cond)
+                || expr_is_domain_limit(then_expr)
+                || expr_is_domain_limit(else_expr)
+        }
+        _ => false,
     }
 }
 

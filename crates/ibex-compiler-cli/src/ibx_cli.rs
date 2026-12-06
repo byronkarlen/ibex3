@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ibex_ts::{
-    CEmitOptions, ContractMode, FalsifyOptions, JsEmitOptions, apply_diagnostic_fixes,
-    check_and_certify, check_and_certify_path, check_embeddable_module, compile_c_to_binary,
-    compile_to_ibc, emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js,
-    emit_kt, emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, falsify_module,
-    format_diagnostics_human, format_diagnostics_json, ibex_ts_prelude, sanitize_c_stem,
+    CEmitOptions, ContractMode, FalsifyOptions, JsEmitOptions, SelfAuditOptions,
+    apply_diagnostic_fixes, check_and_certify, check_and_certify_path, check_embeddable_module,
+    compile_c_to_binary, compile_to_ibc, emit_bundle_with_package, emit_c, emit_dts, emit_h_named,
+    emit_jni_c, emit_js, emit_kt, emit_modulemap, emit_proguard, emit_rs, emit_seam_rs,
+    emit_swift, falsify_module, format_diagnostics_human, format_diagnostics_json,
+    format_facts_at_line, format_repair_packets_json, ibex_ts_prelude, sanitize_c_stem,
+    self_audit_module,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -63,6 +65,9 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut contracts_mode = ContractMode::Erase;
     let mut run_verify = false;
     let mut run_falsify = false;
+    let mut run_explain = false;
+    let mut run_self_audit = false;
+    let mut facts_at_line: Option<u32> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -76,6 +81,16 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 run_verify = true;
             }
             "--falsify" => run_falsify = true,
+            "--explain" => run_explain = true,
+            "--self-audit" | "--probe-unreachable" => run_self_audit = true,
+            "--facts-at" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|x| x.to_str()).and_then(|s| s.parse::<u32>().ok()) else {
+                    eprintln!("ibex3c --ibx: --facts-at requires a 1-based line number");
+                    return ExitCode::from(2);
+                };
+                facts_at_line = Some(v);
+            }
             "--contracts" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
@@ -349,6 +364,29 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             println!("{}", checked.report.format_json());
         } else {
             print!("{}", checked.report.format_human());
+        }
+    }
+
+    if run_explain {
+        println!("{}", format_repair_packets_json(&checked.report.repair_packets));
+    }
+
+    if let Some(line) = facts_at_line {
+        print!("{}", format_facts_at_line(&checked.report.line_facts, line));
+    }
+
+    if run_self_audit {
+        match self_audit_module(&checked, &SelfAuditOptions::default()) {
+            Ok(ar) => {
+                print!("{}", ar.format_human());
+                if !ar.ok {
+                    return ExitCode::from(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("ibex3c --ibx --self-audit: {e}");
+                return ExitCode::from(2);
+            }
         }
     }
 

@@ -661,7 +661,21 @@ pub(crate) fn has_any_checked_indexing_stmts(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::BinaryWrite { .. } => return true,
+            Stmt::BinaryWrite {
+                buf,
+                offset,
+                value,
+                unchecked,
+                ..
+            } => {
+                if !*unchecked
+                    || has_any_checked_indexing_expr(buf)
+                    || has_any_checked_indexing_expr(offset)
+                    || has_any_checked_indexing_expr(value)
+                {
+                    return true;
+                }
+            }
             Stmt::If {
                 cond,
                 then_body,
@@ -772,7 +786,16 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
                 || has_any_checked_indexing_expr(start)
                 || has_any_checked_indexing_expr(end)
         }
-        ExprKind::BinaryRead { .. } => true,
+        ExprKind::BinaryRead {
+            buf,
+            offset,
+            unchecked,
+            ..
+        } => {
+            !*unchecked
+                || has_any_checked_indexing_expr(buf)
+                || has_any_checked_indexing_expr(offset)
+        }
         ExprKind::ValueArrayPush { arr, value } => {
             has_any_checked_indexing_expr(arr) || has_any_checked_indexing_expr(value)
         }

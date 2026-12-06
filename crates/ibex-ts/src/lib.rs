@@ -31,12 +31,15 @@ pub mod falsify;
 pub mod ir;
 pub mod module_link;
 mod monomorph;
+pub mod repair_packet;
 pub mod self_audit;
 pub mod trap;
 pub mod types;
 pub mod verify_dbm;
+pub mod verify_summary;
 pub mod verify_t1;
 mod verify_t1_eval;
+mod verify_t1_loops;
 
 pub use certify::{CertReport, FnCertEntry, LoopCertEntry, certify_module};
 pub use check::check_source;
@@ -55,6 +58,11 @@ pub use emit_rs::{emit_dts, emit_rs, module_content_hash, module_content_hash_v2
 pub use emit_seam::{SeamEmitOptions, emit_seam_js, emit_seam_js_with_meta, emit_seam_rs, emit_seam_rs_with_opts};
 pub use emit_swift::{emit_modulemap, emit_swift};
 pub use falsify::{FalsifyFinding, FalsifyOptions, FalsifyReport, FindingKind, falsify_module};
+pub use repair_packet::{
+    LineFacts, RepairClass, RepairPacket, RepairPatch, format_facts_at_line,
+    format_repair_packets_json,
+};
+pub use self_audit::{SelfAuditOptions, SelfAuditReport, SelfAuditViolation, self_audit_module};
 pub use ir::{ContractMode, Module};
 pub use module_link::{LinkedSource, link_module_path};
 pub use trap::{

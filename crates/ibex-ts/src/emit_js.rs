@@ -1069,7 +1069,12 @@ impl<'a> JsEmitter<'a> {
                 }
                 self.out.push(')');
             }
-            ExprKind::BinaryRead { kind, buf, offset } => {
+            ExprKind::BinaryRead {
+                kind,
+                buf,
+                offset,
+                ..
+            } => {
                 let helper = js_bin_read_helper(*kind, self.used);
                 let _ = write!(self.out, "{helper}(");
                 self.emit_expr(buf);

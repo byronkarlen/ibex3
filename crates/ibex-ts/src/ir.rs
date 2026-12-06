@@ -27,6 +27,9 @@ pub struct CertReq {
     pub pure: bool,
     pub bit_exact: bool,
     pub erased_ts_exact: bool,
+    pub trap_atomic: bool,
+    pub finite: bool,
+    pub secret_ct_c: bool,
 }
 
 impl CertReq {
@@ -41,6 +44,9 @@ impl CertReq {
             || self.pure
             || self.bit_exact
             || self.erased_ts_exact
+            || self.trap_atomic
+            || self.finite
+            || self.secret_ct_c
     }
 }
 
@@ -447,6 +453,7 @@ pub enum ExprKind {
         kind: BinaryKind,
         buf: Box<Expr>,
         offset: Box<Expr>,
+        unchecked: bool,
     },
     /// Compile-time constant lookup table (`f64Table([...])` etc., zero runtime allocation).
     ConstTable(ConstTableData),
@@ -548,6 +555,7 @@ pub enum Stmt {
         buf: Expr,
         offset: Expr,
         value: Expr,
+        unchecked: bool,
         span: u32,
     },
     If {

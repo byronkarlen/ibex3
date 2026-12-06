@@ -1,0 +1,428 @@
+//! Loop fixpoint inference, user `invariant(...)` induction, termination checking,
+//! and template Houdini for `verify_t1.rs` (split to keep files well under 1,500 lines).
+
+use std::collections::BTreeSet;
+
+use crate::certify_scan::has_any_checked_indexing_stmts;
+use crate::diag::DiagBag;
+use crate::ir::*;
+use crate::repair_packet::run_template_houdini;
+use crate::verify_dbm::{Dbm, I32_MAX_128};
+use crate::verify_summary::{
+    FnSummary, leading_loop_invariants, prove_while_decreases, try_strengthen_with_user_invariants,
+};
+use crate::verify_t1::{FlowOut, FnVarMap, FnVerifier, LinVal, LoopWitness, ObligationStatus};
+use crate::verify_t1_eval::*;
+
+impl<'a> FnVerifier<'a> {
+    pub(crate) fn exec_counted_for(&mut self, cf: &mut CountedFor, mut entry: Dbm) -> FlowOut {
+        self.check_expr(&mut cf.init, &entry);
+        self.check_expr(&mut cf.limit, &entry);
+        havoc_push_effects(&mut entry, &cf.init, self.vmap);
+        havoc_push_effects(&mut entry, &cf.limit, self.vmap);
+        apply_assign(&mut entry, cf.iv, &cf.init, self.vmap);
+
+        let raw_lim_lin = eval_lin_expr(&cf.limit, &entry, self.vmap);
+        let lim_iv = eval_interval(&cf.limit, &entry, self.vmap);
+
+        // Snapshot `cf.limit` into an immutable entry DBM variable matching C/JS `const lim = ...;`!
+        let lim_lin = if let Some(&snap_v) = self.vmap.for_lim_var.get(&cf.span) {
+            if let Some(rl) = raw_lim_lin {
+                if rl.var == 0 {
+                    entry.assign_const(snap_v, rl.off);
+                } else {
+                    entry.assign_var_plus_const(snap_v, rl.var, rl.off);
+                }
+                Some(LinVal { var: snap_v, off: 0 })
+            } else if let Some((lo, hi)) = lim_iv {
+                entry.assign_interval(snap_v, Some(lo), Some(hi));
+                Some(LinVal { var: snap_v, off: 0 })
+            } else {
+                None
+            }
+        } else {
+            raw_lim_lin
+        };
+
+        let assume_for_cond = |st: &Dbm, want_true: bool| -> Dbm {
+            let Some(&iv_v) = self.vmap.local_var.get(&cf.iv) else {
+                return st.clone();
+            };
+            let mut d = st.clone();
+            let op = if cf.step > 0 {
+                if cf.inclusive {
+                    if want_true { BinOp::Le } else { BinOp::Gt }
+                } else if want_true {
+                    BinOp::Lt
+                } else {
+                    BinOp::Ge
+                }
+            } else if cf.inclusive {
+                if want_true { BinOp::Ge } else { BinOp::Lt }
+            } else if want_true {
+                BinOp::Gt
+            } else {
+                BinOp::Le
+            };
+            let lhs = LinVal { var: iv_v, off: 0 };
+            if let Some(rhs) = lim_lin {
+                add_lin_cmp(&mut d, op, lhs, rhs);
+            } else if let Some((lo, hi)) = lim_iv {
+                match op {
+                    BinOp::Lt => d.add_upper(iv_v, hi - 1),
+                    BinOp::Le => d.add_upper(iv_v, hi),
+                    BinOp::Gt => d.add_lower(iv_v, lo + 1),
+                    BinOp::Ge => d.add_lower(iv_v, lo),
+                    _ => {}
+                }
+            }
+            d
+        };
+
+        let step_body_once =
+            |body: &mut [Stmt],
+             st: &Dbm,
+             vmap: &FnVarMap,
+             diags: &mut DiagBag,
+             summaries: &mut [FnSummary]|
+             -> FlowOut {
+                let mut dummy_obs = Vec::new();
+                let mut dummy_wit = Vec::new();
+                let mut dummy_rp = Vec::new();
+                let mut dummy_lf = Vec::new();
+                let mut dummy_unp = false;
+                let mut sim = FnVerifier {
+                    fn_name: "",
+                    vmap,
+                    diags,
+                    obligations: &mut dummy_obs,
+                    loop_witnesses: &mut dummy_wit,
+                    repair_packets: &mut dummy_rp,
+                    line_facts: &mut dummy_lf,
+                    recorded_lines: BTreeSet::new(),
+                    fn_summaries: summaries,
+                    unproved_while: &mut dummy_unp,
+                    ob_seq: 0,
+                    discharge: false,
+                    houdini_hints: Vec::new(),
+                };
+                let b_in = assume_for_cond(st, true);
+                let mut out = sim.exec_stmts(body, b_in);
+                let mut back = out.normal.join(&out.continues);
+                if let Some(&iv_v) = vmap.local_var.get(&cf.iv) {
+                    back.assign_var_plus_const(iv_v, iv_v, cf.step as i128);
+                }
+                out.normal = back;
+                out
+            };
+
+        // 1. Fixpoint inference (Miné 2006).
+        let mut inv = entry.clone();
+        for iter in 0..20 {
+            let inv_c = inv.closed();
+            let out = step_body_once(&mut cf.body, &inv_c, self.vmap, self.diags, self.fn_summaries);
+            let next = entry.join(&out.normal);
+            if next.le(&inv) {
+                break;
+            }
+            inv = if iter < 2 {
+                next
+            } else if iter < 12 {
+                inv.widen(&next, &self.vmap.thresholds)
+            } else {
+                inv.widen(&next, &[])
+            };
+        }
+        inv.close_canonical();
+        for _ in 0..2 {
+            let out = step_body_once(&mut cf.body, &inv, self.vmap, self.diags, self.fn_summaries);
+            let cand = entry.join(&out.normal);
+            if cand.le(&inv) {
+                let verify =
+                    step_body_once(&mut cf.body, &cand, self.vmap, self.diags, self.fn_summaries);
+                if entry.le(&cand) && verify.normal.le(&cand) {
+                    inv = cand;
+                }
+            }
+        }
+
+        // 2. Witness check + user-written `invariant(...)` inductive strengthening!
+        let check_out = step_body_once(&mut cf.body, &inv, self.vmap, self.diags, self.fn_summaries);
+        let mut inductive = entry.le(&inv) && check_out.normal.le(&inv);
+        let mut safe_inv = if inductive {
+            inv
+        } else {
+            let mut fallback = entry.clone();
+            let mut modified = BTreeSet::new();
+            modified.insert(cf.iv);
+            collect_assigned_locals(&cf.body, &mut modified);
+            for l in modified {
+                if let Some(&v) = self.vmap.local_var.get(&l) {
+                    fallback.forget(v);
+                }
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
+                    fallback.assign_interval(lv, Some(0), Some(I32_MAX_128));
+                }
+            }
+            fallback
+        };
+        let user_invs = leading_loop_invariants(&cf.body);
+        if !user_invs.is_empty()
+            && let Some(strengthened) = try_strengthen_with_user_invariants(
+                &entry,
+                &safe_inv,
+                &user_invs,
+                self.vmap,
+                &mut |st| {
+                    step_body_once(&mut cf.body, st, self.vmap, self.diags, self.fn_summaries)
+                        .normal
+                },
+            )
+        {
+            safe_inv = strengthened;
+            inductive = true;
+        }
+        let prev_hints = std::mem::take(&mut self.houdini_hints);
+        if self.discharge && has_any_checked_indexing_stmts(&cf.body) {
+            self.houdini_hints = run_template_houdini(&entry, self.vmap, &mut |st| {
+                step_body_once(&mut cf.body, st, self.vmap, self.diags, self.fn_summaries).normal
+            });
+        }
+
+        // 3. Final verification & obligation discharge pass over body under `safe_inv ∧ cond`.
+        let prev_unp = *self.unproved_while;
+        *self.unproved_while = false;
+        let body_in = assume_for_cond(&safe_inv, true);
+        let body_out = self.exec_stmts(&mut cf.body, body_in);
+        self.houdini_hints = prev_hints;
+        let inner_unproved = *self.unproved_while;
+        *self.unproved_while = prev_unp || inner_unproved;
+        if self.discharge {
+            let (line, col) = self.diags.line_col(cf.span);
+            let inv_strs = safe_inv.format_invariants(&self.vmap.names);
+            self.loop_witnesses.push(LoopWitness {
+                fn_name: self.fn_name.to_owned(),
+                line,
+                col,
+                invariants: inv_strs,
+                checked: inductive,
+                decreases_proved: !inner_unproved,
+            });
+            cf.cert.bounds_eliminated = !has_any_checked_indexing_stmts(&cf.body);
+            if cf.cert.hoisted_guard_proved.len() < cf.cert.hoisted_bufs.len() {
+                cf.cert
+                    .hoisted_guard_proved
+                    .resize(cf.cert.hoisted_bufs.len(), false);
+            }
+            let init_lin = eval_lin_expr(&cf.init, &entry, self.vmap);
+            let init_iv = eval_interval(&cf.init, &entry, self.vmap);
+            for (idx, &bref) in cf.cert.hoisted_bufs.iter().enumerate() {
+                let Some(&len_v) = self.vmap.len_var.get(&bref) else {
+                    continue;
+                };
+                let max_off = cf.cert.hoisted_max_off.get(idx).copied().unwrap_or(0) as i128;
+                let proved = if cf.step > 0 {
+                    let extra = max_off + i128::from(cf.inclusive);
+                    let nonneg = matches!(lim_iv, Some((lo, _)) if lo >= 0);
+                    let fits_len = lim_lin.is_some_and(|ll| {
+                        entry
+                            .diff_upper(ll.var, len_v)
+                            .is_some_and(|d| d + ll.off + extra <= 0)
+                    });
+                    nonneg && fits_len
+                } else {
+                    let extra = 1 + max_off;
+                    let nonneg = matches!(init_iv, Some((lo, _)) if lo >= 0);
+                    let fits_len = init_lin.is_some_and(|il| {
+                        entry
+                            .diff_upper(il.var, len_v)
+                            .is_some_and(|d| d + il.off + extra <= 0)
+                    });
+                    nonneg && fits_len
+                };
+                if proved {
+                    cf.cert.hoisted_guard_proved[idx] = true;
+                }
+            }
+        }
+        let exit_normal = assume_for_cond(&safe_inv, false).join(&body_out.breaks);
+        FlowOut {
+            normal: exit_normal,
+            breaks: Dbm::bottom(self.vmap.n()),
+            continues: Dbm::bottom(self.vmap.n()),
+            returns: body_out.returns,
+        }
+    }
+
+    pub(crate) fn exec_while(&mut self, cond: &mut Expr, body: &mut [Stmt], span: u32, entry: Dbm) -> FlowOut {
+        let step_once =
+            |body: &mut [Stmt],
+             cond: &Expr,
+             st: &Dbm,
+             vmap: &FnVarMap,
+             diags: &mut DiagBag,
+             summaries: &mut [FnSummary]|
+             -> FlowOut {
+                let mut dummy_obs = Vec::new();
+                let mut dummy_wit = Vec::new();
+                let mut dummy_rp = Vec::new();
+                let mut dummy_lf = Vec::new();
+                let mut dummy_unp = false;
+                let mut sim = FnVerifier {
+                    fn_name: "",
+                    vmap,
+                    diags,
+                    obligations: &mut dummy_obs,
+                    loop_witnesses: &mut dummy_wit,
+                    repair_packets: &mut dummy_rp,
+                    line_facts: &mut dummy_lf,
+                    recorded_lines: BTreeSet::new(),
+                    fn_summaries: summaries,
+                    unproved_while: &mut dummy_unp,
+                    ob_seq: 0,
+                    discharge: false,
+                    houdini_hints: Vec::new(),
+                };
+                let b_in = refine_cond(st, cond, true, vmap);
+                let mut out = sim.exec_stmts(body, b_in);
+                out.normal = out.normal.join(&out.continues);
+                out
+            };
+
+        let mut inv = entry.clone();
+        for iter in 0..20 {
+            let inv_c = inv.closed();
+            let out = step_once(body, cond, &inv_c, self.vmap, self.diags, self.fn_summaries);
+            let next = entry.join(&out.normal);
+            if next.le(&inv) {
+                break;
+            }
+            inv = if iter < 2 {
+                next
+            } else if iter < 12 {
+                inv.widen(&next, &self.vmap.thresholds)
+            } else {
+                inv.widen(&next, &[])
+            };
+        }
+        inv.close_canonical();
+        for _ in 0..2 {
+            let out = step_once(body, cond, &inv, self.vmap, self.diags, self.fn_summaries);
+            let cand = entry.join(&out.normal);
+            if cand.le(&inv) {
+                let verify =
+                    step_once(body, cond, &cand, self.vmap, self.diags, self.fn_summaries);
+                if entry.le(&cand) && verify.normal.le(&cand) {
+                    inv = cand;
+                }
+            }
+        }
+
+        let check_out = step_once(body, cond, &inv, self.vmap, self.diags, self.fn_summaries);
+        let mut inductive = entry.le(&inv) && check_out.normal.le(&inv);
+        let mut safe_inv = if inductive {
+            inv
+        } else {
+            let mut fallback = entry.clone();
+            let mut modified = BTreeSet::new();
+            collect_assigned_locals(body, &mut modified);
+            for l in modified {
+                if let Some(&v) = self.vmap.local_var.get(&l) {
+                    fallback.forget(v);
+                }
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
+                    fallback.assign_interval(lv, Some(0), Some(I32_MAX_128));
+                }
+            }
+            fallback
+        };
+        let user_invs = leading_loop_invariants(body);
+        if !user_invs.is_empty()
+            && let Some(strengthened) = try_strengthen_with_user_invariants(
+                &entry,
+                &safe_inv,
+                &user_invs,
+                self.vmap,
+                &mut |st| {
+                    step_once(body, cond, st, self.vmap, self.diags, self.fn_summaries).normal
+                },
+            )
+        {
+            safe_inv = strengthened;
+            inductive = true;
+        }
+
+        let mut decreases_proved = false;
+        let dec_exprs: Vec<(Expr, u32)> = body
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Contract {
+                    kind: ContractKind::Decreases,
+                    cond: m,
+                    span: ms,
+                    ..
+                } => Some((m.clone(), *ms)),
+                _ => None,
+            })
+            .collect();
+        if self.discharge {
+            let body_in = refine_cond(&safe_inv, cond, true, self.vmap);
+            for (m_expr, m_span) in &dec_exprs {
+                let proved = prove_while_decreases(
+                    &body_in,
+                    m_expr,
+                    body,
+                    self.vmap,
+                    self.diags,
+                    self.fn_summaries,
+                );
+                let (line, col) = self.diags.line_col(*m_span);
+                self.push_obligation(
+                    "decreases",
+                    line,
+                    col,
+                    if proved {
+                        ObligationStatus::Proved
+                    } else {
+                        ObligationStatus::Residual
+                    },
+                    "while termination measure",
+                    if proved { "dbm-decreases" } else { "" },
+                );
+                if proved {
+                    decreases_proved = true;
+                }
+            }
+            if !decreases_proved {
+                *self.unproved_while = true;
+            }
+            let (line, col) = self.diags.line_col(span);
+            self.loop_witnesses.push(LoopWitness {
+                fn_name: self.fn_name.to_owned(),
+                line,
+                col,
+                invariants: safe_inv.format_invariants(&self.vmap.names),
+                checked: inductive,
+                decreases_proved,
+            });
+        }
+
+        let prev_hints = std::mem::take(&mut self.houdini_hints);
+        if self.discharge && has_any_checked_indexing_stmts(body) {
+            self.houdini_hints = run_template_houdini(&entry, self.vmap, &mut |st| {
+                step_once(body, cond, st, self.vmap, self.diags, self.fn_summaries).normal
+            });
+        }
+        self.check_expr(cond, &safe_inv);
+        let body_in = refine_cond(&safe_inv, cond, true, self.vmap);
+        let body_out = self.exec_stmts(body, body_in);
+        self.houdini_hints = prev_hints;
+        let exit_normal = refine_cond(&safe_inv, cond, false, self.vmap).join(&body_out.breaks);
+        FlowOut {
+            normal: exit_normal,
+            breaks: Dbm::bottom(self.vmap.n()),
+            continues: Dbm::bottom(self.vmap.n()),
+            returns: body_out.returns,
+        }
+    }
+}
