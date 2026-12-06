@@ -392,8 +392,8 @@ impl Checker {
         let init = self.check_expr(init_ast, Some(iv_ty), ctx);
         self.expect_type(iv_ty, init.ty, init_ast.span().start, "counted `for` init");
 
-        // Evaluate limit expression (accepting `.length` u32 cleanly against i32 counter!).
-        let mut limit = self.check_expr(&test_bin.right, Some(iv_ty), ctx);
+        // Evaluate limit expression (`.length` is now `i32` everywhere — no special-case cast!).
+        let limit = self.check_expr(&test_bin.right, Some(iv_ty), ctx);
         let limit_buf = match &limit.kind {
             ExprKind::LengthGet { buf } => match &buf.kind {
                 ExprKind::Local(lid) => Some(BufRef::Local(*lid)),
@@ -402,20 +402,7 @@ impl Checker {
             },
             _ => None,
         };
-        if iv_ty == Ty::I32 && limit.ty == Ty::U32 {
-            // Length is u32; cast to i32 safely for loop bound comparison (checked in pre-loop guard).
-            let span = limit.span;
-            limit = Expr {
-                ty: Ty::I32,
-                span,
-                kind: ExprKind::Cast {
-                    to: Ty::I32,
-                    arg: Box::new(limit),
-                },
-            };
-        } else {
-            self.expect_type(iv_ty, limit.ty, test_bin.right.span().start, "counted `for` limit");
-        }
+        self.expect_type(iv_ty, limit.ty, test_bin.right.span().start, "counted `for` limit");
 
         let iv_name = iv_id.name.to_string();
         let iv_sym = self.interner.intern(&iv_name);

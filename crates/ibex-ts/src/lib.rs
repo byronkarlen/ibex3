@@ -19,6 +19,7 @@ mod check_v02;
 pub mod diag;
 pub mod emit_bundle;
 pub mod emit_c;
+mod emit_c_contracts;
 mod emit_c_expr;
 pub mod emit_c_rt;
 pub mod emit_js;

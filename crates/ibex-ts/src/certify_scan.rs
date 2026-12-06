@@ -16,6 +16,12 @@ pub(crate) fn extract_iv_plus_const(e: &Expr, iv: LocalId) -> Option<u32> {
             op: BinOp::Add,
             left,
             right,
+        }
+        | ExprKind::I53Bin {
+            op: BinOp::Add,
+            left,
+            right,
+            ..
         } => {
             if matches!(left.kind, ExprKind::Local(l) if l == iv) {
                 match right.kind {

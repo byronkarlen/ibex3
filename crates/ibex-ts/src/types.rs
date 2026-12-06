@@ -135,8 +135,8 @@ impl TaKind {
     pub const fn elem_ty(self) -> Ty {
         match self {
             Self::F64 | Self::F32 => Ty::F64,
-            Self::I32 | Self::I16 | Self::I8 => Ty::I32,
-            Self::U32 | Self::U16 | Self::U8 => Ty::U32,
+            Self::I32 | Self::I16 | Self::I8 | Self::U16 | Self::U8 => Ty::I32,
+            Self::U32 => Ty::U32,
         }
     }
 
@@ -651,9 +651,9 @@ type Value<T extends Record<string, unknown>> = Readonly<T>;
 
 /** Contiguous array of flat POD Value<T> structs (AoS in native, dense array in JS). */
 interface ValueArray<T> {
-  readonly length: u32;
+  readonly length: i32;
   [index: number]: T;
-  push(value: T): u32;
+  push(value: T): i32;
 }
 declare const ValueArray: {
   new <T>(initialCapacity?: i32): ValueArray<T>;
@@ -661,36 +661,40 @@ declare const ValueArray: {
 
 /** Read-only zero-copy borrow over an 8-byte-aligned IBSL v1 TypedSlab (LLP 0007). */
 interface SlabView<Row> {
-  readonly length: u32;
+  readonly length: i32;
   at(index: i32): Row;
   rowRev(index: i32): u32;
 }
 
 /** Read-only zero-copy borrow over SharedBytes / Uint8Array (LLP 0007). */
 interface BytesView {
-  readonly length: u32;
-  readonly [index: number]: u32;
+  readonly length: i32;
+  readonly [index: number]: i32;
 }
 
 /** Read-only zero-copy UTF-8 byte slice (valid in exports, IBSL v1 SlabView rows, and str* ops). */
 interface StrSlice {
-  readonly length: u32;
-  readonly [index: number]: u32;
+  readonly length: i32;
+  readonly [index: number]: i32;
 }
 
-/** Checked scalar conversions & explicit 32-bit integer division/modulo. */
+/** Checked scalar conversions & trapping-unless-proven integer division/modulo. */
 declare function i32(x: number): i32;
 declare function u32(x: number): u32;
 declare function i53(x: number): i53;
 declare function f64(x: number): f64;
 declare function idiv(a: i32, b: i32): i32;
+declare function idiv(a: i53, b: i53): i53;
 declare function udiv(a: u32, b: u32): u32;
 declare function imod(a: i32, b: i32): i32;
+declare function imod(a: i53, b: i53): i53;
 declare function umod(a: u32, b: u32): u32;
 declare function checkedDiv(a: i32, b: i32): i32;
+declare function checkedDiv(a: i53, b: i53): i53;
 declare function checkedMod(a: i32, b: i32): i32;
+declare function checkedMod(a: i53, b: i53): i53;
 declare function f64TotalCmp(a: f64, b: f64): i32;
-declare function openSlab<Row>(buf: Uint8Array | BytesView | ArrayBuffer): SlabView<Row>;
+declare function openSlab<Row>(buf: Uint8Array | BytesView): SlabView<Row>;
 
 /** Executable valid-TS specification intrinsics (LLP 0017.005; checked in --contracts=check, erased in release). */
 declare function requires(cond: boolean, label?: string): void;
@@ -714,13 +718,13 @@ declare function strCompare(a: StrSlice | BytesView | Uint8Array, b: StrSlice | 
 declare function strHash32(s: StrSlice | BytesView | Uint8Array): u32;
 
 /** Bounds-checked little-endian binary codec intrinsics (zero UB in C11 & JS). */
-declare function readU16LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): u32;
+declare function readU16LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
 declare function readI16LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
 declare function readI32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
 declare function readU32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): u32;
 declare function readF32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): f64;
 declare function readF64LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): f64;
-declare function writeU16LE(buf: Uint8Array, offset: i32, value: u32): void;
+declare function writeU16LE(buf: Uint8Array, offset: i32, value: i32): void;
 declare function writeI16LE(buf: Uint8Array, offset: i32, value: i32): void;
 declare function writeI32LE(buf: Uint8Array, offset: i32, value: i32): void;
 declare function writeU32LE(buf: Uint8Array, offset: i32, value: u32): void;

@@ -10,8 +10,7 @@ use std::fmt::Write as _;
 
 use crate::emit_js_rt::{
     UsedHelpers, emit_js_const_table, emit_js_export_domain_checks, emit_js_helpers, empty_js_fn,
-    js_bin_read_helper, js_collect_old_buf_params, js_collect_old_stmts, js_contract_msg,
-    js_expr_uses_non_param_local, js_str_op_helper,
+    js_bin_read_helper, js_str_op_helper,
 };
 use crate::ir::*;
 use crate::trap::{IBX_MAX_RECURSION_DEPTH, compute_recursive_fns};
@@ -182,7 +181,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
     out
 }
 
-fn js_local_name(func: &Function, id: LocalId) -> String {
+pub(crate) fn js_local_name(func: &Function, id: LocalId) -> String {
     let l = &func.locals[id.0 as usize];
     if l.is_param {
         l.name.clone()
@@ -191,7 +190,7 @@ fn js_local_name(func: &Function, id: LocalId) -> String {
     }
 }
 
-struct JsSlabHoist {
+pub(crate) struct JsSlabHoist {
     buf: BufRef,
     vf64: String,
     vi32: String,
@@ -200,22 +199,22 @@ struct JsSlabHoist {
     vpool: String,
 }
 
-struct JsEmitter<'a> {
-    module: &'a Module,
-    func: &'a Function,
-    opts: &'a JsEmitOptions,
+pub(crate) struct JsEmitter<'a> {
+    pub(crate) module: &'a Module,
+    pub(crate) func: &'a Function,
+    pub(crate) opts: &'a JsEmitOptions,
     recursive_fns: &'a [bool],
-    out: &'a mut String,
-    indent: usize,
-    used: &'a mut UsedHelpers,
+    pub(crate) out: &'a mut String,
+    pub(crate) indent: usize,
+    pub(crate) used: &'a mut UsedHelpers,
     byte_lits: &'a mut Vec<Vec<u8>>,
     slab_views: Vec<JsSlabHoist>,
-    old_snapshots: Vec<(usize, String)>,
-    old_buf_snaps: Vec<(LocalId, String)>,
+    pub(crate) old_snapshots: Vec<(usize, String)>,
+    pub(crate) old_buf_snaps: Vec<(LocalId, String)>,
     in_old_eval: bool,
-    cur_result_var: Option<String>,
-    while_measures: Vec<(String, String)>,
-    tmp_id: u32,
+    pub(crate) cur_result_var: Option<String>,
+    pub(crate) while_measures: Vec<(String, String)>,
+    pub(crate) tmp_id: u32,
 }
 
 impl<'a> JsEmitter<'a> {
@@ -224,7 +223,7 @@ impl<'a> JsEmitter<'a> {
             && (!self.func.unchecked_depends_on_requires || self.opts.contracts != ContractMode::Erase)
     }
 
-    fn write_indent(&mut self) {
+    pub(crate) fn write_indent(&mut self) {
         for _ in 0..self.indent {
             self.out.push_str("  ");
         }
@@ -605,7 +604,7 @@ impl<'a> JsEmitter<'a> {
         }
     }
 
-    fn emit_expr(&mut self, e: &Expr) {
+    pub(crate) fn emit_expr(&mut self, e: &Expr) {
         match &e.kind {
             ExprKind::LitF64(v) => {
                 if v.is_nan() {
@@ -675,6 +674,7 @@ impl<'a> JsEmitter<'a> {
                 left,
                 right,
                 unchecked,
+                spec_exact,
             } => {
                 let sym = match op {
                     BinOp::Add => "+",
@@ -682,15 +682,54 @@ impl<'a> JsEmitter<'a> {
                     BinOp::Mul => "*",
                     _ => "+",
                 };
-                if *unchecked && self.allow_unchecked() {
+                if *spec_exact {
                     self.out.push('(');
                     self.emit_expr(left);
                     let _ = write!(self.out, " {sym} ");
                     self.emit_expr(right);
                     self.out.push(')');
+                } else if *unchecked && self.allow_unchecked() {
+                    if *op == BinOp::Mul && e.ty == Ty::I32 {
+                        self.out.push_str("Math.imul(");
+                        self.emit_expr(left);
+                        self.out.push_str(", ");
+                        self.emit_expr(right);
+                        self.out.push(')');
+                    } else if *op == BinOp::Mul && e.ty == Ty::U32 {
+                        self.out.push_str("(Math.imul(");
+                        self.emit_expr(left);
+                        self.out.push_str(", ");
+                        self.emit_expr(right);
+                        self.out.push_str(") >>> 0)");
+                    } else if *op == BinOp::Mul {
+                        self.out.push_str("((");
+                        self.emit_expr(left);
+                        self.out.push_str(" * ");
+                        self.emit_expr(right);
+                        self.out.push_str(") + 0)");
+                    } else {
+                        self.out.push('(');
+                        self.emit_expr(left);
+                        let _ = write!(self.out, " {sym} ");
+                        self.emit_expr(right);
+                        self.out.push(')');
+                    }
                 } else {
-                    self.used.i53_check = true;
-                    self.out.push_str("__ibxI53Check(");
+                    let helper = match e.ty {
+                        Ty::I32 => {
+                            self.used.i32_check = true;
+                            "__ibxI32Check"
+                        }
+                        Ty::U32 => {
+                            self.used.u32_check = true;
+                            "__ibxU32Check"
+                        }
+                        _ => {
+                            self.used.i53_check = true;
+                            "__ibxI53Check"
+                        }
+                    };
+                    let _ = write!(self.out, "{helper}(");
                     self.emit_expr(left);
                     let _ = write!(self.out, " {sym} ");
                     self.emit_expr(right);
@@ -703,39 +742,53 @@ impl<'a> JsEmitter<'a> {
                 right,
                 unchecked,
             } => {
-                if *unchecked && self.allow_unchecked() && matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedImod) {
-                    let sym = if *op == IntDivOp::CheckedIdiv { "/" } else { "%" };
-                    self.out.push_str("((");
-                    self.emit_expr(left);
-                    let _ = write!(self.out, " {sym} ");
-                    self.emit_expr(right);
-                    self.out.push_str(") | 0)");
-                    return;
+                if *unchecked && self.allow_unchecked() {
+                    match op {
+                        IntDivOp::CheckedIdiv | IntDivOp::CheckedImod => {
+                            let sym = if *op == IntDivOp::CheckedIdiv { "/" } else { "%" };
+                            self.out.push_str("((");
+                            self.emit_expr(left);
+                            let _ = write!(self.out, " {sym} ");
+                            self.emit_expr(right);
+                            self.out.push_str(") | 0)");
+                            return;
+                        }
+                        IntDivOp::CheckedUdiv | IntDivOp::CheckedUmod => {
+                            let sym = if *op == IntDivOp::CheckedUdiv { "/" } else { "%" };
+                            self.out.push_str("((");
+                            self.emit_expr(left);
+                            let _ = write!(self.out, " {sym} ");
+                            self.emit_expr(right);
+                            self.out.push_str(") >>> 0)");
+                            return;
+                        }
+                        IntDivOp::CheckedI53Mod => {
+                            self.out.push_str("((");
+                            self.emit_expr(left);
+                            self.out.push_str(" % ");
+                            self.emit_expr(right);
+                            self.out.push_str(") + 0)");
+                            return;
+                        }
+                        IntDivOp::CheckedI53Div => {}
+                    }
                 }
                 let helper = match op {
-                    IntDivOp::Idiv => {
-                        self.used.idiv = true;
-                        "__ibxIdiv"
-                    }
-                    IntDivOp::Udiv => {
-                        self.used.udiv = true;
-                        "__ibxUdiv"
-                    }
-                    IntDivOp::Imod => {
-                        self.used.imod = true;
-                        "__ibxImod"
-                    }
-                    IntDivOp::Umod => {
-                        self.used.umod = true;
-                        "__ibxUmod"
-                    }
                     IntDivOp::CheckedIdiv => {
                         self.used.checked_idiv = true;
                         "__ibxCheckedIdiv"
                     }
+                    IntDivOp::CheckedUdiv => {
+                        self.used.checked_udiv = true;
+                        "__ibxCheckedUdiv"
+                    }
                     IntDivOp::CheckedImod => {
                         self.used.checked_imod = true;
                         "__ibxCheckedImod"
+                    }
+                    IntDivOp::CheckedUmod => {
+                        self.used.checked_umod = true;
+                        "__ibxCheckedUmod"
                     }
                     IntDivOp::CheckedI53Div => {
                         self.used.checked_i53_div = true;
@@ -752,33 +805,76 @@ impl<'a> JsEmitter<'a> {
                 self.emit_expr(right);
                 self.out.push(')');
             }
-            ExprKind::Cast { to, arg } => match (*to, arg.ty) {
-                (Ty::I32, Ty::I32) => self.emit_expr(arg),
-                (Ty::I32, _) => {
-                    self.out.push_str("((");
-                    self.emit_expr(arg);
-                    self.out.push_str(") | 0)");
+            ExprKind::Cast { to, arg, mode } => {
+                if let CastMode::Checked { unchecked } = mode {
+                    if *to == arg.ty
+                        || (*unchecked
+                            && self.allow_unchecked()
+                            && matches!(
+                                (*to, arg.ty),
+                                (Ty::I32, Ty::U32 | Ty::I53) | (Ty::U32, Ty::I32 | Ty::I53)
+                            ))
+                    {
+                        self.emit_expr(arg);
+                    } else {
+                        match (*to, arg.ty) {
+                            (Ty::I32, _) => {
+                                self.used.i32_check = true;
+                                self.out.push_str("__ibxI32Check(");
+                                self.emit_expr(arg);
+                                self.out.push(')');
+                            }
+                            (Ty::U32, _) => {
+                                self.used.u32_check = true;
+                                self.out.push_str("__ibxU32Check(");
+                                self.emit_expr(arg);
+                                self.out.push(')');
+                            }
+                            (Ty::I53, Ty::I32 | Ty::U32) => self.emit_expr(arg),
+                            (Ty::I53, Ty::Bool) => {
+                                self.out.push('(');
+                                self.emit_expr(arg);
+                                self.out.push_str(" ? 1 : 0)");
+                            }
+                            (Ty::I53, _) => {
+                                self.used.i53_check = true;
+                                self.out.push_str("__ibxI53Check(");
+                                self.emit_expr(arg);
+                                self.out.push(')');
+                            }
+                            _ => self.emit_expr(arg),
+                        }
+                    }
+                } else {
+                    match (*to, arg.ty) {
+                        (Ty::I32, Ty::I32) => self.emit_expr(arg),
+                        (Ty::I32, _) => {
+                            self.out.push_str("((");
+                            self.emit_expr(arg);
+                            self.out.push_str(") | 0)");
+                        }
+                        (Ty::U32, Ty::U32) => self.emit_expr(arg),
+                        (Ty::U32, _) => {
+                            self.out.push_str("((");
+                            self.emit_expr(arg);
+                            self.out.push_str(") >>> 0)");
+                        }
+                        (Ty::I53, Ty::I53 | Ty::I32 | Ty::U32) => self.emit_expr(arg),
+                        (Ty::I53, Ty::Bool) | (Ty::F64, Ty::Bool) => {
+                            self.out.push('(');
+                            self.emit_expr(arg);
+                            self.out.push_str(" ? 1 : 0)");
+                        }
+                        (Ty::I53, _) => {
+                            self.used.i53_check = true;
+                            self.out.push_str("__ibxI53Check(");
+                            self.emit_expr(arg);
+                            self.out.push(')');
+                        }
+                        _ => self.emit_expr(arg),
+                    }
                 }
-                (Ty::U32, Ty::U32) => self.emit_expr(arg),
-                (Ty::U32, _) => {
-                    self.out.push_str("((");
-                    self.emit_expr(arg);
-                    self.out.push_str(") >>> 0)");
-                }
-                (Ty::I53, Ty::I53 | Ty::I32 | Ty::U32) => self.emit_expr(arg),
-                (Ty::I53, _) => {
-                    self.used.i53_check = true;
-                    self.out.push_str("__ibxI53Check(");
-                    self.emit_expr(arg);
-                    self.out.push(')');
-                }
-                (Ty::F64, Ty::Bool) => {
-                    self.out.push('(');
-                    self.emit_expr(arg);
-                    self.out.push_str(" ? 1 : 0)");
-                }
-                _ => self.emit_expr(arg),
-            },
+            }
             ExprKind::Math { op, args } => {
                 if *op == MathOp::F64TotalCmp {
                     self.used.f64_total_cmp = true;
@@ -787,6 +883,13 @@ impl<'a> JsEmitter<'a> {
                     self.out.push_str(", ");
                     self.emit_expr(&args[1]);
                     self.out.push(')');
+                    return;
+                }
+                if *op == MathOp::Abs && e.ty == Ty::I32 {
+                    self.used.i32_check = true;
+                    self.out.push_str("__ibxI32Check(Math.abs(");
+                    self.emit_expr(&args[0]);
+                    self.out.push_str("))");
                     return;
                 }
                 let m = match op {
@@ -1227,107 +1330,6 @@ impl<'a> JsEmitter<'a> {
         self.out.push_str("), 0, __ibxT.length");
     }
 
-    fn emit_bin(&mut self, op: BinOp, left: &Expr, right: &Expr) {
-        if left.ty == Ty::I32 {
-            match op {
-                BinOp::Add => {
-                    self.out.push_str("((");
-                    self.emit_expr(left);
-                    self.out.push_str(" + ");
-                    self.emit_expr(right);
-                    self.out.push_str(") | 0)");
-                    return;
-                }
-                BinOp::Sub => {
-                    self.out.push_str("((");
-                    self.emit_expr(left);
-                    self.out.push_str(" - ");
-                    self.emit_expr(right);
-                    self.out.push_str(") | 0)");
-                    return;
-                }
-                BinOp::Mul => {
-                    self.out.push_str("Math.imul(");
-                    self.emit_expr(left);
-                    self.out.push_str(", ");
-                    self.emit_expr(right);
-                    self.out.push(')');
-                    return;
-                }
-                _ => {}
-            }
-        }
-        if left.ty == Ty::U32 {
-            match op {
-                BinOp::Add => {
-                    self.out.push_str("((");
-                    self.emit_expr(left);
-                    self.out.push_str(" + ");
-                    self.emit_expr(right);
-                    self.out.push_str(") >>> 0)");
-                    return;
-                }
-                BinOp::Sub => {
-                    self.out.push_str("((");
-                    self.emit_expr(left);
-                    self.out.push_str(" - ");
-                    self.emit_expr(right);
-                    self.out.push_str(") >>> 0)");
-                    return;
-                }
-                BinOp::Mul => {
-                    self.out.push_str("(Math.imul(");
-                    self.emit_expr(left);
-                    self.out.push_str(", ");
-                    self.emit_expr(right);
-                    self.out.push_str(") >>> 0)");
-                    return;
-                }
-                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl => {
-                    let sym = match op {
-                        BinOp::BitAnd => "&",
-                        BinOp::BitOr => "|",
-                        BinOp::BitXor => "^",
-                        _ => "<<",
-                    };
-                    self.out.push_str("((");
-                    self.emit_expr(left);
-                    let _ = write!(self.out, " {sym} ");
-                    self.emit_expr(right);
-                    self.out.push_str(") >>> 0)");
-                    return;
-                }
-                _ => {}
-            }
-        }
-        let sym = match op {
-            BinOp::Add => "+",
-            BinOp::Sub => "-",
-            BinOp::Mul => "*",
-            BinOp::Div => "/",
-            BinOp::Mod => "%",
-            BinOp::BitAnd => "&",
-            BinOp::BitOr => "|",
-            BinOp::BitXor => "^",
-            BinOp::Shl => "<<",
-            BinOp::Shr => ">>",
-            BinOp::UShr => ">>>",
-            BinOp::Eq => "===",
-            BinOp::Neq => "!==",
-            BinOp::Lt => "<",
-            BinOp::Le => "<=",
-            BinOp::Gt => ">",
-            BinOp::Ge => ">=",
-            BinOp::And => "&&",
-            BinOp::Or => "||",
-        };
-        self.out.push('(');
-        self.emit_expr(left);
-        let _ = write!(self.out, " {sym} ");
-        self.emit_expr(right);
-        self.out.push(')');
-    }
-
     fn emit_slab_offset_checked(
         &mut self,
         slab: &Expr,
@@ -1372,114 +1374,5 @@ impl<'a> JsEmitter<'a> {
 
     fn contracts_boundary_or_check(&self) -> bool {
         self.opts.contracts == ContractMode::Check
-    }
-
-    fn emit_fn_contract_entry(&mut self) {
-        if self.opts.contracts != ContractMode::Check {
-            return;
-        }
-        for pid in js_collect_old_buf_params(self.func) {
-            self.tmp_id += 1;
-            let snap = format!("__old_buf_{}", self.tmp_id);
-            let pname = js_local_name(self.func, pid);
-            self.write_indent();
-            let _ = writeln!(self.out, "const {snap} = {pname}.slice();");
-            self.old_buf_snaps.push((pid, snap));
-        }
-        let mut olds: Vec<(usize, &Expr)> = Vec::new();
-        js_collect_old_stmts(&self.func.body, &mut olds);
-        for (key, inner) in olds {
-            if inner.ty.is_buffer() || js_expr_uses_non_param_local(inner, self.func) {
-                continue;
-            }
-            self.tmp_id += 1;
-            let snap = format!("__old_{}", self.tmp_id);
-            self.write_indent();
-            let _ = write!(self.out, "const {snap} = ");
-            self.emit_expr(inner);
-            self.out.push_str(";\n");
-            self.old_snapshots.push((key, snap));
-        }
-    }
-
-    fn emit_fn_contract_ensures(&mut self, result_var: Option<&str>) {
-        if self.opts.contracts != ContractMode::Check {
-            return;
-        }
-        let prev = self.cur_result_var.take();
-        self.cur_result_var = result_var.map(str::to_owned);
-        for s in &self.func.body {
-            if let Stmt::Contract {
-                kind: ContractKind::Ensures,
-                cond,
-                label,
-                ..
-            } = s
-            {
-                self.used.trap = true;
-                let tag = format!("[contract:{}:ensures] ensures failed", self.func.name);
-                let msg = js_contract_msg(&tag, label.as_deref());
-                self.write_indent();
-                self.out.push_str("if (!(");
-                self.emit_expr(cond);
-                let _ = writeln!(self.out, ")) __ibxTrap(\"{msg}\");");
-            }
-        }
-        self.cur_result_var = prev;
-    }
-
-    fn emit_contract_stmt(&mut self, kind: ContractKind, cond: &Expr, label: Option<&str>) {
-        match self.opts.contracts {
-            ContractMode::Erase => return,
-            ContractMode::Boundary => {
-                if !self.func.exported || kind != ContractKind::Requires {
-                    return;
-                }
-            }
-            ContractMode::Check => {
-                if kind == ContractKind::Ensures {
-                    return;
-                }
-            }
-        }
-        self.used.trap = true;
-        if kind == ContractKind::Decreases {
-            self.tmp_id += 1;
-            let mv = format!("__dec_{}", self.tmp_id);
-            self.write_indent();
-            let _ = write!(self.out, "const {mv} = ");
-            self.emit_expr(cond);
-            self.out.push_str(";\n");
-            self.write_indent();
-            let _ = writeln!(
-                self.out,
-                "if ({mv} < 0) __ibxTrap(\"[contract:{}:decreases] decreases measure negative\");",
-                self.func.name
-            );
-            if let Some((has, prev)) = self.while_measures.last().cloned() {
-                self.write_indent();
-                let _ = writeln!(
-                    self.out,
-                    "if ({has} && {mv} >= {prev}) __ibxTrap(\"[contract:{}:decreases] decreases measure did not decrease\");",
-                    self.func.name
-                );
-                self.write_indent();
-                let _ = writeln!(self.out, "{prev} = {mv}; {has} = true;");
-            }
-            return;
-        }
-        let (ktag, pfx) = match kind {
-            ContractKind::Requires => ("requires", "requires failed"),
-            ContractKind::Invariant => ("invariant", "invariant failed"),
-            ContractKind::Assert => ("assert", "assert failed"),
-            ContractKind::Ensures => ("ensures", "ensures failed"),
-            ContractKind::Decreases => ("decreases", "decreases failed"),
-        };
-        let tagged = format!("[contract:{}:{ktag}] {pfx}", self.func.name);
-        let msg = js_contract_msg(&tagged, label);
-        self.write_indent();
-        self.out.push_str("if (!(");
-        self.emit_expr(cond);
-        let _ = writeln!(self.out, ")) __ibxTrap(\"{msg}\");");
     }
 }

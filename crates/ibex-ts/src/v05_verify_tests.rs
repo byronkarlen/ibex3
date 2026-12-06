@@ -403,21 +403,21 @@ export function countFrames(buf: In<Uint8Array>): i32 {
     }
     return count;
 }
-export function encodeOneFrame(out: Uint8Array, tag: u32, payload: u32): i32 {
+export function encodeOneFrame(out: Uint8Array, tag: i32, payload: i32): i32 {
     requires(out.length >= 6);
-    writeU16LE(out, 0, u32(4));
+    writeU16LE(out, 0, 4);
     writeU16LE(out, 2, tag);
     writeU16LE(out, 4, payload);
     return 6;
 }
 function benchMain(): i32 {
     const buf = new Uint8Array(12);
-    writeU16LE(buf, 0, u32(4));
-    writeU16LE(buf, 2, u32(11));
-    writeU16LE(buf, 4, u32(22));
-    writeU16LE(buf, 6, u32(4));
-    writeU16LE(buf, 8, u32(33));
-    writeU16LE(buf, 10, u32(44));
+    writeU16LE(buf, 0, 4);
+    writeU16LE(buf, 2, 11);
+    writeU16LE(buf, 4, 22);
+    writeU16LE(buf, 6, 4);
+    writeU16LE(buf, 8, 33);
+    writeU16LE(buf, 10, 44);
     return countFrames(buf);
 }
 "#;

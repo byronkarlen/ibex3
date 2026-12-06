@@ -165,7 +165,7 @@ pub struct LinForm {
 }
 
 impl LinForm {
-    fn add(&self, other: &Self, sign: i128) -> Self {
+    pub(crate) fn add(&self, other: &Self, sign: i128) -> Self {
         let mut coeffs = self.coeffs.clone();
         for (&v, &c) in &other.coeffs {
             let e = coeffs.entry(v).or_insert(0);
@@ -180,7 +180,7 @@ impl LinForm {
         }
     }
 
-    fn scale(&self, k: i128) -> Self {
+    pub(crate) fn scale(&self, k: i128) -> Self {
         if k == 0 {
             return Self::default();
         }
@@ -238,7 +238,7 @@ pub(crate) fn eval_lin_form(
             coeffs.insert(lv, 1);
             Some(LinForm { coeffs, constant: 0 })
         }
-        ExprKind::Cast { to, arg } => {
+        ExprKind::Cast { to, arg, .. } => {
             let (lo, hi) = eval_interval(arg, state, vmap)?;
             let fits = match to {
                 crate::types::Ty::I32 => lo >= I32_MIN_128 && hi <= I32_MAX_128,
@@ -296,10 +296,33 @@ pub(crate) fn eval_lin_form(
                 None
             }
         }
-        ExprKind::I53Bin { op, left, right, .. } if matches!(op, BinOp::Add | BinOp::Sub) => {
+        ExprKind::I53Bin {
+            op,
+            left,
+            right,
+            spec_exact,
+            ..
+        } if matches!(op, BinOp::Add | BinOp::Sub) => {
+            let _ = spec_exact;
             let lf = eval_lin_form(left, store, state, vmap)?;
             let rf = eval_lin_form(right, store, state, vmap)?;
             Some(lf.add(&rf, if *op == BinOp::Add { 1 } else { -1 }))
+        }
+        ExprKind::I53Bin {
+            op: BinOp::Mul,
+            left,
+            right,
+            ..
+        } => {
+            let (ll, lh) = eval_interval(left, state, vmap)?;
+            let (rl, rh) = eval_interval(right, state, vmap)?;
+            if ll == lh && (-64..=64).contains(&ll) {
+                return eval_lin_form(right, store, state, vmap).map(|rf| rf.scale(ll));
+            }
+            if rl == rh && (-64..=64).contains(&rl) {
+                return eval_lin_form(left, store, state, vmap).map(|lf| lf.scale(rl));
+            }
+            None
         }
         ExprKind::Bin {
             op: BinOp::Mul,
@@ -704,6 +727,39 @@ pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<F
     None
 }
 
+/// Prove `0 <= left * right <= I32_MAX` when `left * right` is `r * w` under a verified 2D `ProdGuard`!
+pub(crate) fn prove_2d_mul_no_overflow(
+    store: &LinFactStore,
+    dbm: &Dbm,
+    left: &Expr,
+    right: &Expr,
+    vmap: &FnVarMap,
+) -> bool {
+    let (ExprKind::Local(l1), ExprKind::Local(l2)) = (&left.kind, &right.kind) else {
+        return false;
+    };
+    let (Some(&m1), Some(&m2)) = (vmap.local_var.get(l1), vmap.local_var.get(l2)) else {
+        return false;
+    };
+    for pg in &store.prod_guards {
+        for (r_v, w_v, r_lim) in [
+            (m1, m2, if m2 == pg.cols_var { pg.rows_var } else { pg.cols_var }),
+            (m2, m1, if m1 == pg.cols_var { pg.rows_var } else { pg.cols_var }),
+        ] {
+            if w_v != pg.cols_var && w_v != pg.rows_var {
+                continue;
+            }
+            let r_nonneg = dbm.bounds(r_v).0.is_some_and(|l| l >= 0);
+            let r_lt_lim = dbm.diff_upper(r_v, r_lim).is_some_and(|d| d <= -1);
+            let w_nonneg = dbm.bounds(w_v).0.is_some_and(|l| l >= 0);
+            if r_nonneg && r_lt_lim && w_nonneg {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Prove multi-variable buffer access `0 <= index && index + width <= buf.length` via Farkas
 /// certificates OR the 2D-index lemma (`0 <= r < R && 0 <= c < W && len >= R * W => r * W + c < len`)!
 pub(crate) fn prove_farkas_or_2d_index(
@@ -767,18 +823,24 @@ fn try_prove_2d_index(
         } if matches!(right.kind, ExprKind::LitI32(0)) => left.as_ref(),
         _ => index,
     };
-    let ExprKind::Bin {
-        op: BinOp::Add,
-        left,
-        right,
-    } = &inner.kind
-    else {
-        return None;
+    let (left, right) = match &inner.kind {
+        ExprKind::Bin {
+            op: BinOp::Add,
+            left,
+            right,
+        }
+        | ExprKind::I53Bin {
+            op: BinOp::Add,
+            left,
+            right,
+            ..
+        } => (left.as_ref(), right.as_ref()),
+        _ => return None,
     };
     let (mul_e, col_e) = if unwrap_mul_vars(left, dbm, vmap, false).is_some() {
-        (left.as_ref(), right.as_ref())
+        (left, right)
     } else if unwrap_mul_vars(right, dbm, vmap, false).is_some() {
-        (right.as_ref(), left.as_ref())
+        (right, left)
     } else {
         return None;
     };

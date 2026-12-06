@@ -207,9 +207,18 @@ pub(crate) fn eval_expr_tnum_dbm(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Tnum
                 _ => Tnum::UNKNOWN,
             }
         }
+        ExprKind::I53Bin {
+            op: BinOp::Add,
+            left,
+            right,
+            ..
+        } if matches!(e.ty, Ty::I32 | Ty::U32) => {
+            eval_expr_tnum_dbm(left, state, vmap).add(eval_expr_tnum_dbm(right, state, vmap))
+        }
         ExprKind::Cast {
             to: Ty::I32 | Ty::U32,
             arg,
+            ..
         } if matches!(arg.ty, Ty::I32 | Ty::U32) => eval_expr_tnum_dbm(arg, state, vmap),
         _ => Tnum::UNKNOWN,
     }
@@ -235,7 +244,15 @@ pub fn eval_expr_tnum(e: &Expr, known: &BTreeMap<LocalId, Tnum>) -> Tnum {
                 _ => Tnum::UNKNOWN,
             }
         }
-        ExprKind::Cast { to: Ty::I32 | Ty::U32, arg } if matches!(arg.ty, Ty::I32 | Ty::U32) => {
+        ExprKind::I53Bin {
+            op: BinOp::Add,
+            left,
+            right,
+            ..
+        } if matches!(e.ty, Ty::I32 | Ty::U32) => {
+            eval_expr_tnum(left, known).add(eval_expr_tnum(right, known))
+        }
+        ExprKind::Cast { to: Ty::I32 | Ty::U32, arg, .. } if matches!(arg.ty, Ty::I32 | Ty::U32) => {
             eval_expr_tnum(arg, known)
         }
         _ => Tnum::UNKNOWN,
@@ -496,7 +513,7 @@ fn eval_finite_expr(
         ExprKind::LitU32(v) => FloatInterval::constant(*v as f64),
         ExprKind::LitI53(v) => FloatInterval::constant(*v as f64),
         ExprKind::Local(l) => env.get(l).copied().unwrap_or(FloatInterval::TOP),
-        ExprKind::Cast { to: Ty::F64, arg } => match arg.ty {
+        ExprKind::Cast { to: Ty::F64, arg, .. } => match arg.ty {
             Ty::I32 => FloatInterval::finite_range(i32::MIN as f64, i32::MAX as f64),
             Ty::U32 => FloatInterval::finite_range(0.0, u32::MAX as f64),
             Ty::I53 => FloatInterval::finite_range(-9007199254740991.0, 9007199254740991.0),

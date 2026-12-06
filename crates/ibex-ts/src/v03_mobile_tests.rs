@@ -704,7 +704,7 @@ export function partialT1(out: Float64Array, n: i32): i32 {
 
 export function writeWithSlab(out: Uint8Array, slab: SlabView<DocRow>): f64 {
     if (out.length > 0) {
-        out[0] = u32(slab.length);
+        out[0] = slab.length;
     }
     return slab.length > 0 ? slab.at(0).score : 0.0;
 }

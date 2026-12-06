@@ -100,23 +100,23 @@ fn parity_i32_u32_wrapping_and_idiv() {
     let src = r#"
 export function benchMain(): i32 {
     const a: i32 = 2147483647;
-    const wrapAdd: i32 = a + 1;           // -2147483648
-    const wrapSub: i32 = wrapAdd - 1;     //  2147483647
+    const wrapAdd: i32 = (a + 1) | 0;      // -2147483648
+    const wrapSub: i32 = (wrapAdd - 1) | 0;//  2147483647
     const wrapMul: i32 = Math.imul(100000, 100000);
-    const d1: i32 = idiv(-2147483648, -1); // -2147483648
-    const d2: i32 = idiv(42, 0);           // 0
+    const d1: i32 = idiv(-2147483648, 2);  // -1073741824
+    const d2: i32 = idiv(42, 7);           // 6
     const d3: i32 = idiv(-17, 5);          // -3
     const m1: i32 = imod(-17, 5);          // -2
     const u1: u32 = udiv(4000000000, 7);
     const s1: i32 = (wrapAdd >> 4) ^ (wrapSub & 255);
-    return wrapMul + d1 + d2 + d3 + m1 + i32(u1) + s1 + Math.clz32(256);
+    return (wrapMul + d1 + d2 + d3 + m1 + (u1 | 0) + s1 + Math.clz32(256)) | 0;
 }
 "#;
     let wrap_add: i32 = i32::MAX.wrapping_add(1);
     let wrap_sub: i32 = wrap_add.wrapping_sub(1);
     let wrap_mul: i32 = 100_000i32.wrapping_mul(100_000);
-    let d1: i32 = i32::MIN;
-    let d2: i32 = 0;
+    let d1: i32 = i32::MIN / 2;
+    let d2: i32 = 42 / 7;
     let d3: i32 = -17 / 5;
     let m1: i32 = -17 % 5;
     let u1: u32 = 4_000_000_000u32 / 7;
@@ -510,7 +510,7 @@ export function portMe(a: Float64Array, scale: any): f64 {
     let i = 0;
     let s: f64 = 0.0;
     while (i < a.length) {
-        tmp[i] = a[i];
+        tmp[i] = a[i + 1];
         s += tmp[i];
         i++;
     }

@@ -15,7 +15,8 @@ use crate::verify_dbm::{
     Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, MAX_DBM_VARS, U32_MAX_128,
 };
 use crate::verify_farkas::{
-    FarkasCert, LinFactStore, LinForm, LinIneq, eval_lin_form, prove_farkas_or_2d_index,
+    FarkasCert, LinFactStore, LinForm, LinIneq, eval_lin_form, prove_2d_mul_no_overflow,
+    prove_farkas, prove_farkas_or_2d_index,
 };
 use crate::verify_summary::{
     FnSummary, apply_call_return_summary, build_buf_counter_dbm, check_call_requires,
@@ -1186,34 +1187,76 @@ impl<'a> FnVerifier<'a> {
                 left,
                 right,
                 unchecked,
+                spec_exact,
             } => {
                 self.check_expr(left, state);
                 self.check_expr(right, state);
-                if !*unchecked && self.discharge {
-                    if let Some((lo, hi)) = eval_i53_bin_range(*op, left, right, state, self.vmap)
-                        && lo >= I53_MIN_128
-                        && hi <= I53_MAX_128
+                if !*spec_exact && !*unchecked && self.discharge {
+                    let (tlo, thi) = match e.ty {
+                        Ty::I32 => (I32_MIN_128, I32_MAX_128),
+                        Ty::U32 => (0, U32_MAX_128),
+                        _ => (I53_MIN_128, I53_MAX_128),
+                    };
+                    let iv_ok = eval_i53_bin_range(*op, left, right, state, self.vmap)
+                        .filter(|&(lo, hi)| lo >= tlo && hi <= thi);
+                    let extra_ok = iv_ok.is_none()
+                        && ((*op == BinOp::Mul
+                            && e.ty == Ty::I32
+                            && prove_2d_mul_no_overflow(&self.facts, state, left, right, self.vmap))
+                            || (matches!(op, BinOp::Add | BinOp::Sub)
+                                && eval_lin_form(left, &self.facts, state, self.vmap)
+                                    .zip(eval_lin_form(right, &self.facts, state, self.vmap))
+                                    .is_some_and(|(lf, rf)| {
+                                        let comb = lf.add(&rf, if *op == BinOp::Add { 1 } else { -1 });
+                                        let lo_ok = eval_i53_bin_range(*op, left, right, state, self.vmap)
+                                            .is_some_and(|(l, _)| l >= tlo)
+                                            || prove_farkas(
+                                                &self.facts,
+                                                state,
+                                                &LinIneq::from_terms(comb.scale(-1).coeffs, comb.constant - tlo),
+                                            )
+                                            .is_some();
+                                        let hi_ok = eval_i53_bin_range(*op, left, right, state, self.vmap)
+                                            .is_some_and(|(_, h)| h <= thi)
+                                            || prove_farkas(
+                                                &self.facts,
+                                                state,
+                                                &LinIneq::from_terms(comb.coeffs, thi - comb.constant),
+                                            )
+                                            .is_some();
+                                        lo_ok && hi_ok
+                                    })));
+                    let (line, col) = self.diags.line_col(span);
+                    let kind_s = if e.ty == Ty::I53 { "i53-overflow" } else { "int-overflow" };
+                    if let Some((lo, hi)) = iv_ok {
+                        *unchecked = true;
+                        self.push_obligation(kind_s, line, col, ObligationStatus::Proved, "exact integer arithmetic", &format!("int:[{lo},{hi}]"));
+                    } else if extra_ok {
+                        *unchecked = true;
+                        self.push_obligation(kind_s, line, col, ObligationStatus::Proved, "exact integer arithmetic", "farkas-2d-int");
+                    } else {
+                        self.push_obligation(kind_s, line, col, ObligationStatus::Residual, "exact integer arithmetic", "");
+                    }
+                }
+            }
+            ExprKind::Cast { to, arg, mode } => {
+                self.check_expr(arg, state);
+                if let CastMode::Checked { unchecked } = mode
+                    && !*unchecked
+                    && self.discharge
+                    && arg.ty.is_int()
+                {
+                    let (tlo, thi) = match to {
+                        Ty::I32 => (I32_MIN_128, I32_MAX_128),
+                        Ty::U32 => (0, U32_MAX_128),
+                        Ty::I53 => (I53_MIN_128, I53_MAX_128),
+                        _ => (I53_MIN_128, I53_MAX_128),
+                    };
+                    if let Some((lo, hi)) = eval_interval(arg, state, self.vmap)
+                        && lo >= tlo
+                        && hi <= thi
                     {
                         *unchecked = true;
-                        let (line, col) = self.diags.line_col(span);
-                        self.push_obligation(
-                            "i53-overflow",
-                            line,
-                            col,
-                            ObligationStatus::Proved,
-                            "i53 exact arithmetic",
-                            &format!("i53:[{lo},{hi}]"),
-                        );
-                    } else {
-                        let (line, col) = self.diags.line_col(span);
-                        self.push_obligation(
-                            "i53-overflow",
-                            line,
-                            col,
-                            ObligationStatus::Residual,
-                            "i53 exact arithmetic",
-                            "",
-                        );
                     }
                 }
             }
@@ -1225,41 +1268,19 @@ impl<'a> FnVerifier<'a> {
             } => {
                 self.check_expr(left, state);
                 self.check_expr(right, state);
-                if matches!(
-                    op,
-                    IntDivOp::CheckedIdiv
-                        | IntDivOp::CheckedImod
-                        | IntDivOp::CheckedI53Div
-                        | IntDivOp::CheckedI53Mod
-                ) && !*unchecked
-                    && self.discharge
-                {
+                if !*unchecked && self.discharge {
                     let l_iv = eval_interval(left, state, self.vmap);
                     let r_iv = eval_interval(right, state, self.vmap);
                     let nonzero = matches!(r_iv, Some((rl, rh)) if rl > 0 || rh < 0);
-                    let no_min_ovf = matches!(op, IntDivOp::CheckedI53Div | IntDivOp::CheckedI53Mod)
+                    let no_min_ovf = !matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedImod)
                         || matches!(r_iv, Some((rl, rh)) if rl > -1 || rh < -1)
                         || matches!(l_iv, Some((ll, _)) if ll > I32_MIN_128);
                     let (line, col) = self.diags.line_col(span);
                     if nonzero && no_min_ovf {
                         *unchecked = true;
-                        self.push_obligation(
-                            "div-zero",
-                            line,
-                            col,
-                            ObligationStatus::Proved,
-                            "checked division",
-                            &format!("div:{l_iv:?}/{r_iv:?}"),
-                        );
+                        self.push_obligation("div-zero", line, col, ObligationStatus::Proved, "checked division", &format!("div:{l_iv:?}/{r_iv:?}"));
                     } else {
-                        self.push_obligation(
-                            "div-zero",
-                            line,
-                            col,
-                            ObligationStatus::Residual,
-                            "checked division",
-                            "",
-                        );
+                        self.push_obligation("div-zero", line, col, ObligationStatus::Residual, "checked division", "");
                     }
                 }
             }
@@ -1349,7 +1370,6 @@ impl<'a> FnVerifier<'a> {
                 self.check_expr(right, state);
             }
             ExprKind::Un { arg, .. }
-            | ExprKind::Cast { arg, .. }
             | ExprKind::FieldGet { base: arg, .. }
             | ExprKind::UnionTag { base: arg, .. }
             | ExprKind::UnionFieldGet { base: arg, .. }

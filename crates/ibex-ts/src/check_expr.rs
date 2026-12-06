@@ -148,6 +148,7 @@ impl Checker {
                         },
                         rhs,
                         a.span.start,
+                        ctx.in_spec,
                     )
                 } else {
                     self.expect_type(lhs_ty, rhs.ty, a.span.start, "assignment");
@@ -208,7 +209,7 @@ impl Checker {
                             unchecked: false,
                         },
                     };
-                    self.check_bin_op(op, cur, rhs, a.span.start)
+                    self.check_bin_op(op, cur, rhs, a.span.start, ctx.in_spec)
                 } else {
                     self.expect_type(elem_ty, rhs.ty, a.span.start, "element assignment");
                     rhs
@@ -296,26 +297,40 @@ impl Checker {
         let one = match ty {
             Ty::I32 => ExprKind::LitI32(1),
             Ty::U32 => ExprKind::LitU32(1),
+            Ty::I53 => ExprKind::LitI53(1),
             _ => ExprKind::LitF64(1.0),
+        };
+        let lhs = Box::new(Expr {
+            ty,
+            span: id.span.start,
+            kind: ExprKind::Local(lid),
+        });
+        let rhs = Box::new(Expr {
+            ty,
+            span: u.span.start,
+            kind: one,
+        });
+        let kind = if ty.is_int() {
+            ExprKind::I53Bin {
+                op,
+                left: lhs,
+                right: rhs,
+                unchecked: false,
+                spec_exact: false,
+            }
+        } else {
+            ExprKind::Bin {
+                op,
+                left: lhs,
+                right: rhs,
+            }
         };
         out.push(Stmt::Assign {
             local: lid,
             value: Expr {
                 ty,
                 span: u.span.start,
-                kind: ExprKind::Bin {
-                    op,
-                    left: Box::new(Expr {
-                        ty,
-                        span: id.span.start,
-                        kind: ExprKind::Local(lid),
-                    }),
-                    right: Box::new(Expr {
-                        ty,
-                        span: u.span.start,
-                        kind: one,
-                    }),
-                },
+                kind,
             },
             span: u.span.start,
         });
@@ -332,6 +347,10 @@ impl Checker {
             Expression::ParenthesizedExpression(p) => self.check_expr(&p.expression, expected, ctx),
             Expression::NumericLiteral(n) => {
                 let v = n.value;
+                let looks_int = n
+                    .raw
+                    .as_ref()
+                    .is_none_or(|r| !r.contains('.') && !r.contains('e') && !r.contains('E'));
                 match expected {
                     Some(Ty::I32) if v.fract() == 0.0 && v >= i32::MIN as f64 && v <= i32::MAX as f64 => {
                         Expr {
@@ -353,6 +372,17 @@ impl Checker {
                             ty: Ty::I53,
                             span,
                             kind: ExprKind::LitI53(v as i64),
+                        }
+                    }
+                    None if looks_int
+                        && v.fract() == 0.0
+                        && v >= i32::MIN as f64
+                        && v <= i32::MAX as f64 =>
+                    {
+                        Expr {
+                            ty: Ty::I32,
+                            span,
+                            kind: ExprKind::LitI32(v as i32),
                         }
                     }
                     _ => Expr {
@@ -624,7 +654,11 @@ impl Checker {
             UnaryOperator::UnaryNegation => {
                 if let Expression::NumericLiteral(n) = &u.argument {
                     let v = -n.value;
-                    if expected == Some(Ty::I32)
+                    let looks_int = n
+                        .raw
+                        .as_ref()
+                        .is_none_or(|r| !r.contains('.') && !r.contains('e') && !r.contains('E'));
+                    if (expected == Some(Ty::I32) || (expected.is_none() && looks_int))
                         && v.fract() == 0.0
                         && v >= i32::MIN as f64
                         && v <= i32::MAX as f64
@@ -657,10 +691,33 @@ impl Checker {
                         "IBX1003",
                         span,
                         format!("Unary `-` requires numeric operand, found `{}`", arg.ty.display(&self.types)),
-                        "Only `i32`, `u32`, and `f64` support negation.",
+                        "Only `i32`, `u32`, `i53`, and `f64` support negation.",
                         "Pass a numeric expression.",
                     );
                     return err_expr(span);
+                }
+                // Exact-or-trap negation on `i32` / `i53` (`0 - x` traps on `-INT32_MIN` unless proven safe!).
+                if matches!(arg.ty, Ty::I32 | Ty::I53) {
+                    let zero = Expr {
+                        ty: arg.ty,
+                        span,
+                        kind: if arg.ty == Ty::I32 {
+                            ExprKind::LitI32(0)
+                        } else {
+                            ExprKind::LitI53(0)
+                        },
+                    };
+                    return Expr {
+                        ty: arg.ty,
+                        span,
+                        kind: ExprKind::I53Bin {
+                            op: BinOp::Sub,
+                            left: Box::new(zero),
+                            right: Box::new(arg),
+                            unchecked: ctx.in_spec,
+                            spec_exact: ctx.in_spec,
+                        },
+                    };
                 }
                 Expr {
                     ty: arg.ty,
@@ -695,6 +752,7 @@ impl Checker {
                         kind: ExprKind::Cast {
                             to: Ty::I32,
                             arg: Box::new(arg),
+                            mode: CastMode::Wrap,
                         },
                     }
                 };
@@ -738,8 +796,13 @@ impl Checker {
     ) -> Expr {
         let span = b.span.start;
 
-        // asm.js idioms: `(expr) | 0` -> i32 cast; `(expr) >>> 0` -> u32 cast!
+        // Explicit JS wrapping points: `(a + b) | 0`, `(a - b) | 0`, `(a * b) | 0` -> wrapping `i32`;
+        // `(a + b) >>> 0`, `(a - b) >>> 0`, `(a * b) >>> 0` -> wrapping `u32`;
+        // `x | 0` / `x >>> 0` -> explicit modular conversion (`CastMode::Wrap`)!
         if b.operator == BinaryOperator::BitwiseOR && extract_const_i32_expr(&b.right) == Some(0) {
+            if let Some(wrapped) = self.try_check_wrapping_arith(&b.left, Ty::I32, span, ctx) {
+                return wrapped;
+            }
             let lhs = self.check_expr(&b.left, Some(Ty::I32), ctx);
             if lhs.ty == Ty::I32 {
                 return lhs;
@@ -751,6 +814,7 @@ impl Checker {
                     kind: ExprKind::Cast {
                         to: Ty::I32,
                         arg: Box::new(lhs),
+                        mode: CastMode::Wrap,
                     },
                 };
             }
@@ -758,6 +822,9 @@ impl Checker {
         if b.operator == BinaryOperator::ShiftRightZeroFill
             && extract_const_i32_expr(&b.right) == Some(0)
         {
+            if let Some(wrapped) = self.try_check_wrapping_arith(&b.left, Ty::U32, span, ctx) {
+                return wrapped;
+            }
             let lhs = self.check_expr(&b.left, Some(Ty::U32), ctx);
             if lhs.ty == Ty::U32 {
                 return lhs;
@@ -769,6 +836,7 @@ impl Checker {
                     kind: ExprKind::Cast {
                         to: Ty::U32,
                         arg: Box::new(lhs),
+                        mode: CastMode::Wrap,
                     },
                 };
             }
@@ -834,17 +902,30 @@ impl Checker {
             expected.filter(|t| t.is_numeric())
         };
 
-        // Bidirectional check: if left is an integer literal and right is a typed variable,
-        // infer left's type from right (and vice versa)!
-        let left_is_lit = matches!(&b.left, Expression::NumericLiteral(_));
-        let right_is_lit = matches!(&b.right, Expression::NumericLiteral(_));
-        let (left, right) = if left_is_lit && !right_is_lit && hint.is_none() {
-            let r = self.check_expr(&b.right, None, ctx);
-            let l = self.check_expr(&b.left, Some(r.ty), ctx);
+        // Bidirectional check: if one side is an integer literal (positive or negative) and the other
+        // is a typed variable/expression, infer the literal's type from the typed side!
+        let left_is_lit = is_numeric_or_neg_lit(&b.left);
+        let right_is_lit = is_numeric_or_neg_lit(&b.right);
+        let (left, right) = if left_is_lit && !right_is_lit && (hint.is_none() || is_bit) {
+            let r = self.check_expr(&b.right, if is_bit { hint } else { None }, ctx);
+            let l_hint = if is_bit {
+                if expected == Some(Ty::U32) || r.ty == Ty::U32 {
+                    Some(Ty::U32)
+                } else {
+                    Some(Ty::I32)
+                }
+            } else {
+                Some(r.ty)
+            };
+            let l = self.check_expr(&b.left, l_hint, ctx);
             (l, r)
         } else {
-            let l = self.check_expr(&b.left, hint, ctx);
-            let r_hint = if right_is_lit { Some(l.ty) } else { hint.or(Some(l.ty)) };
+            let l = self.check_expr(&b.left, if is_bit { expected.filter(|t| matches!(t, Ty::I32 | Ty::U32)) } else { hint }, ctx);
+            let r_hint = if right_is_lit || is_bit {
+                Some(l.ty)
+            } else {
+                hint.or(Some(l.ty))
+            };
             let r = self.check_expr(&b.right, r_hint, ctx);
             (l, r)
         };
@@ -906,7 +987,147 @@ impl Checker {
             }
         }
 
-        self.check_bin_op(op, left, right, span)
+        self.check_bin_op(op, left, right, span, ctx.in_spec)
+    }
+
+    fn try_check_wrapping_arith(
+        &mut self,
+        expr: &Expression<'_>,
+        target_ty: Ty,
+        span: u32,
+        ctx: &mut FnCtx,
+    ) -> Option<Expr> {
+        let mut inner = expr;
+        while let Expression::ParenthesizedExpression(p) = inner {
+            inner = &p.expression;
+        }
+        let wrapped = match inner {
+            Expression::UnaryExpression(u)
+                if u.operator == UnaryOperator::UnaryNegation
+                    && !matches!(u.argument, Expression::NumericLiteral(_)) =>
+            {
+                let arg = self.check_wrapping_operand(&u.argument, target_ty, ctx);
+                if !matches!(arg.ty, Ty::I32 | Ty::U32) {
+                    return None;
+                }
+                Expr {
+                    ty: arg.ty,
+                    span: u.span.start,
+                    kind: ExprKind::Un {
+                        op: UnOp::Neg,
+                        arg: Box::new(arg),
+                    },
+                }
+            }
+            Expression::BinaryExpression(b)
+                if matches!(
+                    b.operator,
+                    BinaryOperator::Addition
+                        | BinaryOperator::Subtraction
+                        | BinaryOperator::Multiplication
+                ) =>
+            {
+                self.check_wrapping_bin(b, target_ty, ctx)
+            }
+            _ => return None,
+        };
+        if wrapped.ty == target_ty {
+            Some(wrapped)
+        } else {
+            Some(Expr {
+                ty: target_ty,
+                span,
+                kind: ExprKind::Cast {
+                    to: target_ty,
+                    arg: Box::new(wrapped),
+                    mode: CastMode::Wrap,
+                },
+            })
+        }
+    }
+
+    fn check_wrapping_operand(
+        &mut self,
+        expr: &Expression<'_>,
+        target_ty: Ty,
+        ctx: &mut FnCtx,
+    ) -> Expr {
+        let mut inner = expr;
+        while let Expression::ParenthesizedExpression(p) = inner {
+            inner = &p.expression;
+        }
+        match inner {
+            Expression::BinaryExpression(b)
+                if matches!(
+                    b.operator,
+                    BinaryOperator::Addition
+                        | BinaryOperator::Subtraction
+                        | BinaryOperator::Multiplication
+                ) =>
+            {
+                self.check_wrapping_bin(b, target_ty, ctx)
+            }
+            Expression::UnaryExpression(u)
+                if u.operator == UnaryOperator::UnaryNegation
+                    && !matches!(u.argument, Expression::NumericLiteral(_)) =>
+            {
+                let arg = self.check_wrapping_operand(&u.argument, target_ty, ctx);
+                if matches!(arg.ty, Ty::I32 | Ty::U32) {
+                    Expr {
+                        ty: arg.ty,
+                        span: u.span.start,
+                        kind: ExprKind::Un {
+                            op: UnOp::Neg,
+                            arg: Box::new(arg),
+                        },
+                    }
+                } else {
+                    self.check_expr(expr, Some(target_ty), ctx)
+                }
+            }
+            _ => self.check_expr(expr, Some(target_ty), ctx),
+        }
+    }
+
+    fn check_wrapping_bin(
+        &mut self,
+        b: &BinaryExpression<'_>,
+        target_ty: Ty,
+        ctx: &mut FnCtx,
+    ) -> Expr {
+        let op = match b.operator {
+            BinaryOperator::Addition => BinOp::Add,
+            BinaryOperator::Subtraction => BinOp::Sub,
+            BinaryOperator::Multiplication => BinOp::Mul,
+            _ => unreachable!(),
+        };
+        let left_is_lit = is_numeric_or_neg_lit(&b.left);
+        let right_is_lit = is_numeric_or_neg_lit(&b.right);
+        let (left, right) = if left_is_lit && !right_is_lit {
+            let r = self.check_wrapping_operand(&b.right, target_ty, ctx);
+            let l = self.check_expr(&b.left, Some(r.ty), ctx);
+            (l, r)
+        } else {
+            let l = self.check_wrapping_operand(&b.left, target_ty, ctx);
+            let r = if right_is_lit {
+                self.check_expr(&b.right, Some(l.ty), ctx)
+            } else {
+                self.check_wrapping_operand(&b.right, l.ty, ctx)
+            };
+            (l, r)
+        };
+        if !matches!(left.ty, Ty::I32 | Ty::U32) || left.ty != right.ty {
+            return self.check_bin_op(op, left, right, b.span.start, ctx.in_spec);
+        }
+        Expr {
+            ty: left.ty,
+            span: b.span.start,
+            kind: ExprKind::Bin {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+        }
     }
 
     pub(crate) fn is_readonly_buf(&self, buf: &Expr, ctx: &FnCtx) -> bool {
@@ -917,7 +1138,14 @@ impl Checker {
         }
     }
 
-    pub(crate) fn check_bin_op(&mut self, op: BinOp, left: Expr, right: Expr, span: u32) -> Expr {
+    pub(crate) fn check_bin_op(
+        &mut self,
+        op: BinOp,
+        left: Expr,
+        right: Expr,
+        span: u32,
+        in_spec: bool,
+    ) -> Expr {
         if left.ty == Ty::Error || right.ty == Ty::Error {
             return err_expr(span);
         }
@@ -1036,15 +1264,18 @@ impl Checker {
         } else {
             left.ty
         };
-        if res_ty == Ty::I53 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+        // Option A (v0.7.0): ALL integer `+`, `-`, `*` on `i32`, `u32`, `i53` are exact-or-trap
+        // (and mathematical exact inside specs)! Explicit wrapping uses `| 0`, `>>> 0`, or `Math.imul`.
+        if res_ty.is_int() && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
             return Expr {
-                ty: Ty::I53,
+                ty: res_ty,
                 span,
                 kind: ExprKind::I53Bin {
                     op,
                     left: Box::new(left),
                     right: Box::new(right),
-                    unchecked: false,
+                    unchecked: in_spec,
+                    spec_exact: in_spec,
                 },
             };
         }
@@ -1059,6 +1290,19 @@ impl Checker {
         }
     }
 
+}
+
+fn is_numeric_or_neg_lit(e: &Expression<'_>) -> bool {
+    match e {
+        Expression::NumericLiteral(_) => true,
+        Expression::UnaryExpression(u)
+            if u.operator == UnaryOperator::UnaryNegation
+                && matches!(u.argument, Expression::NumericLiteral(_)) =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 fn is_print_call(callee: &Expression<'_>) -> bool {

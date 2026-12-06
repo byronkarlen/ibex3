@@ -50,35 +50,31 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::Old(arg) => expr_may_trap_or_call(arg),
-        ExprKind::Cast { to, arg } => {
-            (*to == Ty::I53 && arg.ty == Ty::F64) || expr_may_trap_or_call(arg)
+        ExprKind::Cast { to, arg, mode } => {
+            matches!(mode, CastMode::Checked { unchecked: false } if *to != arg.ty)
+                || (*to == Ty::I53 && arg.ty == Ty::F64)
+                || expr_may_trap_or_call(arg)
         }
         ExprKind::Bin { left, right, .. } => {
             expr_may_trap_or_call(left) || expr_may_trap_or_call(right)
         }
         ExprKind::IntDiv {
-            op,
-            left,
-            right,
-            unchecked,
-        } => {
-            (!*unchecked
-                && matches!(
-                    op,
-                    IntDivOp::CheckedIdiv
-                        | IntDivOp::CheckedImod
-                        | IntDivOp::CheckedI53Div
-                        | IntDivOp::CheckedI53Mod
-                ))
-                || expr_may_trap_or_call(left)
-                || expr_may_trap_or_call(right)
-        }
-        ExprKind::I53Bin {
             left,
             right,
             unchecked,
             ..
         } => !*unchecked || expr_may_trap_or_call(left) || expr_may_trap_or_call(right),
+        ExprKind::I53Bin {
+            left,
+            right,
+            unchecked,
+            spec_exact,
+            ..
+        } => {
+            (!*unchecked && !*spec_exact)
+                || expr_may_trap_or_call(left)
+                || expr_may_trap_or_call(right)
+        }
         ExprKind::Quantifier { .. } => true,
         ExprKind::Ternary {
             cond,
@@ -89,8 +85,10 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
                 || expr_may_trap_or_call(then_expr)
                 || expr_may_trap_or_call(else_expr)
         }
-        ExprKind::Math { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
+        ExprKind::Math { op, args } => {
+            (*op == MathOp::Abs && e.ty == Ty::I32) || args.iter().any(expr_may_trap_or_call)
+        }
+        ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_may_trap_or_call),
         _ => false,
     }
@@ -119,7 +117,11 @@ impl<'a> FnCEmitter<'a> {
             && !matches!(e.ty, Ty::Void | Ty::Error | Ty::Fn(_))
         {
             let tmp = self.fresh("lhs");
-            let ty = c_type(&self.module.types, e.ty);
+            let ty = if matches!(e.kind, ExprKind::I53Bin { spec_exact: true, .. }) {
+                "int64_t".to_owned()
+            } else {
+                c_type(&self.module.types, e.ty)
+            };
             self.write_indent();
             let _ = writeln!(self.out, "{ty} {tmp} = {v};");
             tmp
@@ -187,10 +189,21 @@ impl<'a> FnCEmitter<'a> {
                 left,
                 right,
                 unchecked,
+                spec_exact,
             } => {
                 let l = self.eval_expr_for_lhs(left, &[right]);
                 let r = self.eval_expr(right);
-                if *unchecked && self.allow_unchecked() {
+                if *spec_exact {
+                    let helper = match op {
+                        BinOp::Add => "ibx_spec_add",
+                        BinOp::Sub => "ibx_spec_sub",
+                        BinOp::Mul => "ibx_spec_mul",
+                        _ => "ibx_spec_add",
+                    };
+                    let l64 = i64_spec_str(left, &l);
+                    let r64 = i64_spec_str(right, &r);
+                    format!("{helper}({l64}, {r64})")
+                } else if *unchecked && self.allow_unchecked() {
                     let sym = match op {
                         BinOp::Add => "+",
                         BinOp::Sub => "-",
@@ -199,16 +212,22 @@ impl<'a> FnCEmitter<'a> {
                     };
                     format!("(({l}) {sym} ({r}))")
                 } else {
-                    let helper = match op {
-                        BinOp::Add => "ibx_i53_add",
-                        BinOp::Sub => "ibx_i53_sub",
-                        BinOp::Mul => "ibx_i53_mul",
-                        _ => "ibx_i53_add",
+                    let (cty, helper) = match (e.ty, op) {
+                        (Ty::I32, BinOp::Add) => ("int32_t", "ibx_checked_i32_add"),
+                        (Ty::I32, BinOp::Sub) => ("int32_t", "ibx_checked_i32_sub"),
+                        (Ty::I32, BinOp::Mul) => ("int32_t", "ibx_checked_i32_mul"),
+                        (Ty::U32, BinOp::Add) => ("uint32_t", "ibx_checked_u32_add"),
+                        (Ty::U32, BinOp::Sub) => ("uint32_t", "ibx_checked_u32_sub"),
+                        (Ty::U32, BinOp::Mul) => ("uint32_t", "ibx_checked_u32_mul"),
+                        (_, BinOp::Add) => ("int64_t", "ibx_i53_add"),
+                        (_, BinOp::Sub) => ("int64_t", "ibx_i53_sub"),
+                        (_, BinOp::Mul) => ("int64_t", "ibx_i53_mul"),
+                        _ => ("int64_t", "ibx_i53_add"),
                     };
-                    let res = self.fresh("i53");
+                    let res = self.fresh("arith");
                     let st = self.fresh("st");
                     self.write_indent();
-                    let _ = writeln!(self.out, "int64_t {res} = 0;");
+                    let _ = writeln!(self.out, "{cty} {res} = 0;");
                     self.write_indent();
                     let _ = writeln!(
                         self.out,
@@ -227,78 +246,82 @@ impl<'a> FnCEmitter<'a> {
             } => {
                 let l = self.eval_expr_for_lhs(left, &[right]);
                 let r = self.eval_expr(right);
-                match op {
-                    IntDivOp::CheckedIdiv
-                    | IntDivOp::CheckedImod
-                    | IntDivOp::CheckedI53Div
-                    | IntDivOp::CheckedI53Mod => {
-                        let is_i53 = matches!(op, IntDivOp::CheckedI53Div | IntDivOp::CheckedI53Mod);
-                        let is_div = matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedI53Div);
-                        if *unchecked && self.allow_unchecked() {
-                            let sym = if is_div { "/" } else { "%" };
-                            format!("(({l}) {sym} ({r}))")
-                        } else {
-                            let (cty, helper) = match (is_i53, is_div) {
-                                (false, true) => ("int32_t", "ibx_checked_i32_div"),
-                                (false, false) => ("int32_t", "ibx_checked_i32_mod"),
-                                (true, true) => ("int64_t", "ibx_checked_i53_div"),
-                                (true, false) => ("int64_t", "ibx_checked_i53_mod"),
-                            };
-                            let res = self.fresh("div");
-                            let st = self.fresh("st");
-                            self.write_indent();
-                            let _ = writeln!(self.out, "{cty} {res} = 0;");
-                            self.write_indent();
-                            let _ = writeln!(
-                                self.out,
-                                "uint32_t {st} = {helper}({l}, {r}, &{res}, ibx_msg);"
-                            );
-                            self.write_indent();
-                            let _ = writeln!(
-                                self.out,
-                                "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};"
-                            );
-                            res
-                        }
-                    }
-                    IntDivOp::Idiv => format!("ibx_i32_div({l}, {r})"),
-                    IntDivOp::Udiv => format!("ibx_u32_div({l}, {r})"),
-                    IntDivOp::Imod => format!("ibx_i32_mod({l}, {r})"),
-                    IntDivOp::Umod => format!("ibx_u32_mod({l}, {r})"),
+                let is_div = matches!(
+                    op,
+                    IntDivOp::CheckedIdiv | IntDivOp::CheckedUdiv | IntDivOp::CheckedI53Div
+                );
+                if *unchecked && self.allow_unchecked() {
+                    let sym = if is_div { "/" } else { "%" };
+                    format!("(({l}) {sym} ({r}))")
+                } else {
+                    let (cty, helper) = match op {
+                        IntDivOp::CheckedIdiv => ("int32_t", "ibx_checked_i32_div"),
+                        IntDivOp::CheckedImod => ("int32_t", "ibx_checked_i32_mod"),
+                        IntDivOp::CheckedUdiv => ("uint32_t", "ibx_checked_u32_div"),
+                        IntDivOp::CheckedUmod => ("uint32_t", "ibx_checked_u32_mod"),
+                        IntDivOp::CheckedI53Div => ("int64_t", "ibx_checked_i53_div"),
+                        IntDivOp::CheckedI53Mod => ("int64_t", "ibx_checked_i53_mod"),
+                    };
+                    let res = self.fresh("div");
+                    let st = self.fresh("st");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{cty} {res} = 0;");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "uint32_t {st} = {helper}({l}, {r}, &{res}, ibx_msg);"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+                    res
                 }
             }
-            ExprKind::Cast { to, arg } => {
+            ExprKind::Cast { to, arg, mode } => {
                 let a = self.eval_expr(arg);
-                match (*to, arg.ty) {
-                    (Ty::I32, Ty::F64) => format!("ibx_f64_to_i32({a})"),
-                    (Ty::U32, Ty::F64) => format!("ibx_f64_to_u32({a})"),
-                    (Ty::I53, Ty::F64) => {
-                        let res = self.fresh("i53");
-                        let st = self.fresh("st");
-                        self.write_indent();
-                        let _ = writeln!(self.out, "int64_t {res} = 0;");
-                        self.write_indent();
-                        let _ = writeln!(
-                            self.out,
-                            "uint32_t {st} = ibx_f64_to_i53({a}, &{res}, ibx_msg);"
-                        );
-                        self.write_indent();
-                        let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
-                        res
+                if let CastMode::Checked { unchecked } = mode {
+                    if *to == arg.ty {
+                        return a;
                     }
-                    (Ty::I53, Ty::U32) => format!("(int64_t)(uint32_t)({a})"),
-                    (Ty::I53, Ty::I53) => a,
-                    (Ty::I53, _) => format!("(int64_t)({a})"),
-                    (Ty::I32, Ty::I53) => format!("ibx_u32_to_i32((uint32_t)({a}))"),
-                    (Ty::I32, Ty::U32) => format!("ibx_u32_to_i32({a})"),
-                    (Ty::I32, Ty::I32) => a,
-                    (Ty::I32, _) => format!("ibx_u32_to_i32((uint32_t)({a}))"),
-                    (Ty::U32, _) => format!("(uint32_t)({a})"),
-                    (Ty::F64, _) => format!("(double)({a})"),
-                    _ => a,
+                    let eff_unchecked = *unchecked && self.allow_unchecked();
+                    match (*to, arg.ty) {
+                        (Ty::I32, Ty::U32) if eff_unchecked => format!("(int32_t)({a})"),
+                        (Ty::I32, Ty::I53) if eff_unchecked => format!("(int32_t)({a})"),
+                        (Ty::U32, Ty::I32) if eff_unchecked => format!("(uint32_t)({a})"),
+                        (Ty::U32, Ty::I53) if eff_unchecked => format!("(uint32_t)({a})"),
+                        (Ty::I32, Ty::U32) => self.emit_checked_cast("int32_t", "ibx_checked_u32_to_i32", &a),
+                        (Ty::I32, Ty::I53) => self.emit_checked_cast("int32_t", "ibx_checked_i53_to_i32", &a),
+                        (Ty::I32, Ty::F64) => self.emit_checked_cast("int32_t", "ibx_checked_f64_to_i32", &a),
+                        (Ty::U32, Ty::I32) => self.emit_checked_cast("uint32_t", "ibx_checked_i32_to_u32", &a),
+                        (Ty::U32, Ty::I53) => self.emit_checked_cast("uint32_t", "ibx_checked_i53_to_u32", &a),
+                        (Ty::U32, Ty::F64) => self.emit_checked_cast("uint32_t", "ibx_checked_f64_to_u32", &a),
+                        (Ty::I53, Ty::F64) => self.emit_checked_cast("int64_t", "ibx_f64_to_i53", &a),
+                        (Ty::I53, Ty::U32) => format!("(int64_t)(uint32_t)({a})"),
+                        (Ty::I53, _) => format!("(int64_t)({a})"),
+                        (Ty::I32, _) => format!("(int32_t)({a})"),
+                        (Ty::U32, _) => format!("(uint32_t)({a})"),
+                        (Ty::F64, _) => format!("(double)({a})"),
+                        _ => a,
+                    }
+                } else {
+                    match (*to, arg.ty) {
+                        (Ty::I32, Ty::F64) => format!("ibx_f64_to_i32({a})"),
+                        (Ty::U32, Ty::F64) => format!("ibx_f64_to_u32({a})"),
+                        (Ty::I53, Ty::F64) => self.emit_checked_cast("int64_t", "ibx_f64_to_i53", &a),
+                        (Ty::I53, Ty::U32) => format!("(int64_t)(uint32_t)({a})"),
+                        (Ty::I53, Ty::I53) => a,
+                        (Ty::I53, _) => format!("(int64_t)({a})"),
+                        (Ty::I32, Ty::I53) => format!("ibx_u32_to_i32((uint32_t)({a}))"),
+                        (Ty::I32, Ty::U32) => format!("ibx_u32_to_i32({a})"),
+                        (Ty::I32, Ty::I32) => a,
+                        (Ty::I32, _) => format!("ibx_u32_to_i32((uint32_t)({a}))"),
+                        (Ty::U32, Ty::U32) => a,
+                        (Ty::U32, _) => format!("(uint32_t)({a})"),
+                        (Ty::F64, _) => format!("(double)({a})"),
+                        _ => a,
+                    }
                 }
             }
-            ExprKind::Math { op, args } => self.eval_math(*op, args),
+            ExprKind::Math { op, args } => self.eval_math(*op, args, e.ty),
             ExprKind::Ternary {
                 cond,
                 then_expr,
@@ -457,10 +480,9 @@ impl<'a> FnCEmitter<'a> {
                 };
                 let cast_prefix = match buf.ty {
                     Ty::TypedArray(TaKind::F32) => "(double)",
-                    Ty::TypedArray(TaKind::I16 | TaKind::I8) => "(int32_t)",
-                    Ty::TypedArray(TaKind::U16 | TaKind::U8) | Ty::BytesView | Ty::StrSlice => {
-                        "(uint32_t)"
-                    }
+                    Ty::TypedArray(TaKind::I16 | TaKind::I8 | TaKind::U16 | TaKind::U8)
+                    | Ty::BytesView
+                    | Ty::StrSlice => "(int32_t)",
                     _ => "",
                 };
                 let eff_unchecked = *unchecked && self.allow_unchecked();
@@ -478,12 +500,22 @@ impl<'a> FnCEmitter<'a> {
                 }
                 let idx_tmp = self.fresh("i");
                 let res_tmp = self.fresh("el");
-                let ity = c_type(&self.module.types, index.ty);
+                let is_spec_i64 = matches!(index.kind, ExprKind::I53Bin { spec_exact: true, .. });
+                let ity = if is_spec_i64 {
+                    "int64_t".to_owned()
+                } else {
+                    c_type(&self.module.types, index.ty)
+                };
                 let rty = c_type(&self.module.types, e.ty);
                 self.write_indent();
                 let _ = writeln!(self.out, "{ity} {idx_tmp} = {iv};");
                 self.write_indent();
-                if index.ty == Ty::I32 {
+                if is_spec_i64 {
+                    let _ = writeln!(
+                        self.out,
+                        "if ({idx_tmp} < 0 || (uint64_t){idx_tmp} >= (uint64_t)({bv}).len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
+                    );
+                } else if index.ty == Ty::I32 {
                     let _ = writeln!(
                         self.out,
                         "if ({idx_tmp} < 0 || (uint32_t){idx_tmp} >= ({bv}).len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
@@ -503,7 +535,7 @@ impl<'a> FnCEmitter<'a> {
             }
             ExprKind::LengthGet { buf } => {
                 let b = self.eval_expr(buf);
-                format!("({b}).len")
+                format!("(int32_t)(({b}).len)")
             }
             ExprKind::SlabAtField {
                 slab,
@@ -777,7 +809,7 @@ impl<'a> FnCEmitter<'a> {
                     let res = self.fresh("plen");
                     let st = self.fresh("st");
                     self.write_indent();
-                    let _ = writeln!(self.out, "uint32_t {res} = 0u;");
+                    let _ = writeln!(self.out, "int32_t {res} = 0;");
                     self.write_indent();
                     let _ = writeln!(
                         self.out,
@@ -787,7 +819,7 @@ impl<'a> FnCEmitter<'a> {
                     let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
                     res
                 } else {
-                    "0u".to_owned()
+                    "0".to_owned()
                 }
             }
             ExprKind::BytesLit(bytes) => {
@@ -1016,7 +1048,22 @@ impl<'a> FnCEmitter<'a> {
         format!("(({l}) {sym} ({r}))")
     }
 
-    fn eval_math(&mut self, op: MathOp, args: &[Expr]) -> String {
+    fn emit_checked_cast(&mut self, cty: &str, helper: &str, arg: &str) -> String {
+        let res = self.fresh("cast");
+        let st = self.fresh("st");
+        self.write_indent();
+        let _ = writeln!(self.out, "{cty} {res} = 0;");
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "uint32_t {st} = {helper}({arg}, &{res}, ibx_msg);"
+        );
+        self.write_indent();
+        let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+        res
+    }
+
+    fn eval_math(&mut self, op: MathOp, args: &[Expr], res_ty: Ty) -> String {
         let mut vals = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
             let later: Vec<&Expr> = args[i + 1..].iter().collect();
@@ -1024,12 +1071,31 @@ impl<'a> FnCEmitter<'a> {
         }
         match op {
             MathOp::Sqrt => format!("sqrt({})", vals[0]),
-            MathOp::Abs => format!("fabs({})", vals[0]),
+            MathOp::Abs => match res_ty {
+                Ty::I32 => self.emit_checked_cast("int32_t", "ibx_checked_i32_abs", &vals[0]),
+                Ty::I53 => format!("ibx_i53_abs({})", vals[0]),
+                _ => format!("fabs({})", vals[0]),
+            },
             MathOp::Floor => format!("floor({})", vals[0]),
             MathOp::Ceil => format!("ceil({})", vals[0]),
             MathOp::Trunc => format!("trunc({})", vals[0]),
-            MathOp::Min => format!("ibx_f64_min({}, {})", vals[0], vals[1]),
-            MathOp::Max => format!("ibx_f64_max({}, {})", vals[0], vals[1]),
+            MathOp::Min | MathOp::Max => {
+                let helper = match (op, res_ty) {
+                    (MathOp::Min, Ty::I32) => "ibx_i32_min",
+                    (MathOp::Min, Ty::U32) => "ibx_u32_min",
+                    (MathOp::Min, Ty::I53) => "ibx_i53_min",
+                    (MathOp::Min, _) => "ibx_f64_min",
+                    (_, Ty::I32) => "ibx_i32_max",
+                    (_, Ty::U32) => "ibx_u32_max",
+                    (_, Ty::I53) => "ibx_i53_max",
+                    (_, _) => "ibx_f64_max",
+                };
+                let mut acc = vals[0].clone();
+                for v in &vals[1..] {
+                    acc = format!("{helper}({acc}, {v})");
+                }
+                acc
+            }
             MathOp::Imul => format!("ibx_i32_mul(ibx_u32_to_i32((uint32_t)({})), ibx_u32_to_i32((uint32_t)({})))", vals[0], vals[1]),
             MathOp::Clz32 => format!("ibx_clz32((uint32_t)({}))", vals[0]),
             MathOp::Fround => format!("(double)(float)({})", vals[0]),
@@ -1041,127 +1107,6 @@ impl<'a> FnCEmitter<'a> {
             MathOp::Pow => format!("pow({}, {})", vals[0], vals[1]),
             MathOp::F64TotalCmp => format!("ibx_f64_total_cmp({}, {})", vals[0], vals[1]),
         }
-    }
-
-    pub(crate) fn emit_fn_contract_entry(&mut self) {
-        // Soundness: `Boundary` checks ONLY exported `requires(...)`; `old(...)` and `ensures(...)`
-        // execute ONLY in `ContractMode::Check` (and AFTER leading `requires(...)`)!
-        if self.opts.contracts != ContractMode::Check {
-            return;
-        }
-        let mut olds: Vec<(usize, &Expr)> = Vec::new();
-        collect_old_exprs_stmts(&self.func.body, &mut olds);
-        for (key, inner) in olds {
-            if expr_uses_non_param_local(inner, self.func) {
-                continue;
-            }
-            let val = self.eval_expr(inner);
-            let snap = self.fresh("old");
-            let ty = c_type(&self.module.types, inner.ty);
-            self.write_indent();
-            let _ = writeln!(self.out, "const {ty} {snap} = {val};");
-            self.old_snapshots.push((key, snap));
-        }
-    }
-
-    pub(crate) fn emit_fn_contract_ensures(&mut self, result_var: Option<&str>) {
-        if self.opts.contracts != ContractMode::Check {
-            return;
-        }
-        let prev_res = self.cur_result_var.take();
-        self.cur_result_var = result_var.map(str::to_owned);
-        for s in &self.func.body {
-            if let Stmt::Contract {
-                kind: ContractKind::Ensures,
-                cond,
-                label,
-                ..
-            } = s
-            {
-                let c = self.eval_expr(cond);
-                let msg = contract_c_msg("ensures failed", label.as_deref());
-                self.write_indent();
-                let _ = writeln!(
-                    self.out,
-                    "if (IBX_UNLIKELY(!({c}))) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"{msg}\");"
-                );
-            }
-        }
-        self.cur_result_var = prev_res;
-    }
-
-    pub(crate) fn emit_return_with_contracts(&mut self, value: Option<&Expr>) {
-        if let Some(v) = value {
-            let r_val = self.eval_expr(v);
-            let rtmp = self.fresh("ret");
-            let rty = c_type(&self.module.types, self.func.ret_ty);
-            self.write_indent();
-            let _ = writeln!(self.out, "{rty} {rtmp} = {r_val};");
-            self.emit_fn_contract_ensures(Some(&rtmp));
-            self.write_indent();
-            let _ = writeln!(self.out, "*ibx_out = {rtmp};");
-        } else {
-            self.emit_fn_contract_ensures(None);
-        }
-        self.write_indent();
-        self.out.push_str("return IBX_OK;\n");
-    }
-
-    pub(crate) fn emit_contract_stmt(
-        &mut self,
-        kind: ContractKind,
-        cond: &Expr,
-        label: Option<&str>,
-    ) {
-        match self.opts.contracts {
-            ContractMode::Erase => return,
-            ContractMode::Boundary => {
-                if !self.func.exported || kind != ContractKind::Requires {
-                    return;
-                }
-            }
-            ContractMode::Check => {
-                if kind == ContractKind::Ensures {
-                    // Checked at every `return` / fallthrough.
-                    return;
-                }
-            }
-        }
-        if kind == ContractKind::Decreases {
-            let mv = self.eval_expr(cond);
-            let mtmp = self.fresh("dec");
-            self.write_indent();
-            let _ = writeln!(self.out, "int64_t {mtmp} = (int64_t)({mv});");
-            self.write_indent();
-            let _ = writeln!(
-                self.out,
-                "if (IBX_UNLIKELY({mtmp} < 0)) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"decreases measure negative\");"
-            );
-            if let Some((has, prev)) = self.while_measures.last().cloned() {
-                self.write_indent();
-                let _ = writeln!(
-                    self.out,
-                    "if (IBX_UNLIKELY({has} && {mtmp} >= {prev})) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"decreases measure did not decrease\");"
-                );
-                self.write_indent();
-                let _ = writeln!(self.out, "{prev} = {mtmp}; {has} = 1u;");
-            }
-            return;
-        }
-        let c = self.eval_expr(cond);
-        let pfx = match kind {
-            ContractKind::Requires => "requires failed",
-            ContractKind::Invariant => "invariant failed",
-            ContractKind::Assert => "assert failed",
-            ContractKind::Ensures => "ensures failed",
-            ContractKind::Decreases => "decreases failed",
-        };
-        let msg = contract_c_msg(pfx, label);
-        self.write_indent();
-        let _ = writeln!(
-            self.out,
-            "if (IBX_UNLIKELY(!({c}))) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"{msg}\");"
-        );
     }
 }
 
@@ -1183,177 +1128,13 @@ pub(crate) fn module_uses_alloc(module: &Module) -> bool {
     false
 }
 
-fn expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
-    match &e.kind {
-        ExprKind::Local(l) => !func.locals[l.0 as usize].is_param,
-        ExprKind::Bin { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::IndexGet {
-            buf: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabAtField {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabRowRev {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::BinaryRead {
-            buf: left,
-            offset: right,
-            ..
-        } => expr_uses_non_param_local(left, func) || expr_uses_non_param_local(right, func),
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::Old(arg) => expr_uses_non_param_local(arg, func),
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            expr_uses_non_param_local(cond, func)
-                || expr_uses_non_param_local(then_expr, func)
-                || expr_uses_non_param_local(else_expr, func)
-        }
-        ExprKind::StrSlice { base, start, end } => {
-            expr_uses_non_param_local(base, func)
-                || expr_uses_non_param_local(start, func)
-                || expr_uses_non_param_local(end, func)
-        }
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
-            args.iter().any(|a| expr_uses_non_param_local(a, func))
-        }
-        _ => false,
-    }
-}
-
-fn contract_c_msg(pfx: &str, label: Option<&str>) -> String {
-    let raw = match label {
-        Some(l) if !l.is_empty() => format!("{pfx}: {l}"),
-        _ => pfx.to_owned(),
-    };
-    raw.chars()
-        .map(|ch| match ch {
-            '"' | '\\' | '\n' | '\r' => ' ',
-            c if c.is_ascii_graphic() || c == ' ' => c,
-            _ => ' ',
-        })
-        .collect()
-}
-
-fn collect_old_exprs_stmts<'a>(stmts: &'a [Stmt], out: &mut Vec<(usize, &'a Expr)>) {
-    for s in stmts {
-        match s {
-            Stmt::Contract {
-                kind: ContractKind::Ensures | ContractKind::Invariant,
-                cond,
-                ..
-            } => collect_old_exprs(cond, out),
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_old_exprs_stmts(then_body, out);
-                collect_old_exprs_stmts(else_body, out);
-            }
-            Stmt::While { body, .. } => collect_old_exprs_stmts(body, out),
-            Stmt::ForCounted(cf) => collect_old_exprs_stmts(&cf.body, out),
-            Stmt::SwitchUnion {
-                arms, default_body, ..
-            } => {
-                for a in arms {
-                    collect_old_exprs_stmts(&a.body, out);
-                }
-                collect_old_exprs_stmts(default_body, out);
-            }
-            Stmt::SwitchInt {
-                arms, default_body, ..
-            } => {
-                for (_, b) in arms {
-                    collect_old_exprs_stmts(b, out);
-                }
-                collect_old_exprs_stmts(default_body, out);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_old_exprs<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Expr)>) {
-    match &e.kind {
-        ExprKind::Old(inner) => {
-            out.push((std::ptr::from_ref(e) as usize, inner));
-        }
-        ExprKind::Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IndexGet {
-            buf: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabAtField {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabRowRev {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::BinaryRead {
-            buf: left,
-            offset: right,
-            ..
-        } => {
-            collect_old_exprs(left, out);
-            collect_old_exprs(right, out);
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg } => collect_old_exprs(arg, out),
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            collect_old_exprs(cond, out);
-            collect_old_exprs(then_expr, out);
-            collect_old_exprs(else_expr, out);
-        }
-        ExprKind::Quantifier { lo, hi, body, .. } => {
-            collect_old_exprs(lo, out);
-            collect_old_exprs(hi, out);
-            collect_old_exprs(body, out);
-        }
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. } => {
-            for a in args {
-                collect_old_exprs(a, out);
-            }
-        }
-        _ => {}
+fn i64_spec_str(e: &Expr, val: &str) -> String {
+    if matches!(e.kind, ExprKind::I53Bin { spec_exact: true, .. }) {
+        val.to_owned()
+    } else if e.ty == Ty::U32 {
+        format!("(int64_t)(uint32_t)({val})")
+    } else {
+        format!("(int64_t)({val})")
     }
 }
 

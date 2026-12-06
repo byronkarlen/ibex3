@@ -42,7 +42,7 @@ impl Checker {
                     let val = self.check_arg(&c.arguments[0], Some(elem.ty()), ctx);
                     self.expect_type(elem.ty(), val.ty, val.span, "`ValueArray.push`");
                     return Expr {
-                        ty: Ty::U32,
+                        ty: Ty::I32,
                         span,
                         kind: ExprKind::ValueArrayPush {
                             arr: Box::new(obj),
@@ -162,12 +162,18 @@ impl Checker {
                 );
                 return err_expr(span);
             }
+            let mode = match (to, arg.ty) {
+                (Ty::F64, _) | (_, Ty::Bool) => CastMode::Wrap,
+                (Ty::I53, Ty::I32 | Ty::U32) => CastMode::Wrap,
+                _ => CastMode::Checked { unchecked: false },
+            };
             return Expr {
                 ty: to,
                 span,
                 kind: ExprKind::Cast {
                     to,
                     arg: Box::new(arg),
+                    mode,
                 },
             };
         }
@@ -212,12 +218,11 @@ impl Checker {
             let div_op = match (cname, operand_ty) {
                 ("idiv" | "checkedDiv", Ty::I53) => IntDivOp::CheckedI53Div,
                 ("imod" | "checkedMod", Ty::I53) => IntDivOp::CheckedI53Mod,
-                ("idiv", _) => IntDivOp::Idiv,
-                ("udiv", _) => IntDivOp::Udiv,
-                ("imod", _) => IntDivOp::Imod,
-                ("umod", _) => IntDivOp::Umod,
-                ("checkedDiv", _) => IntDivOp::CheckedIdiv,
-                _ => IntDivOp::CheckedImod,
+                ("idiv" | "checkedDiv", _) => IntDivOp::CheckedIdiv,
+                ("udiv", _) => IntDivOp::CheckedUdiv,
+                ("imod" | "checkedMod", _) => IntDivOp::CheckedImod,
+                ("umod", _) => IntDivOp::CheckedUmod,
+                _ => IntDivOp::CheckedIdiv,
             };
             return Expr {
                 ty: operand_ty,
@@ -461,6 +466,40 @@ impl Checker {
             );
             return err_expr(span);
         };
+        // Support variadic `>= 2` arguments on `Math.min` / `Math.max` AND integer overloads on `min`/`max`/`abs`!
+        let is_minmax = matches!(op, MathOp::Min | MathOp::Max);
+        let is_abs = op == MathOp::Abs;
+        if is_minmax {
+            if arguments.len() < 2 {
+                self.diags.error(
+                    "IBX1010",
+                    span,
+                    format!("`Math.{name}` expects at least 2 arguments"),
+                    "Pass two or more numeric values of the same type.",
+                    format!("Call `Math.{name}(a, b)`."),
+                );
+                return err_expr(span);
+            }
+            let first = self.check_arg(&arguments[0], None, ctx);
+            let elem_ty = if first.ty.is_numeric() { first.ty } else { Ty::F64 };
+            if !first.ty.is_numeric() && first.ty != Ty::Error {
+                self.expect_type(Ty::F64, first.ty, first.span, &format!("`Math.{name}`"));
+            }
+            let mut acc = first;
+            for a in &arguments[1..] {
+                let next = self.check_arg(a, Some(elem_ty), ctx);
+                self.expect_type(elem_ty, next.ty, next.span, &format!("`Math.{name}`"));
+                acc = Expr {
+                    ty: elem_ty,
+                    span,
+                    kind: ExprKind::Math {
+                        op,
+                        args: vec![acc, next],
+                    },
+                };
+            }
+            return acc;
+        }
         if arguments.len() != op.arity() {
             self.diags.error(
                 "IBX1010",
@@ -470,6 +509,18 @@ impl Checker {
                 format!("Pass {} argument(s) to `Math.{name}`.", op.arity()),
             );
             return err_expr(span);
+        }
+        if is_abs {
+            let a = self.check_arg(&arguments[0], None, ctx);
+            if !matches!(a.ty, Ty::F64 | Ty::I32 | Ty::I53 | Ty::Error) {
+                self.expect_type(Ty::F64, a.ty, a.span, "`Math.abs`");
+            }
+            let rty = if a.ty == Ty::Error { Ty::F64 } else { a.ty };
+            return Expr {
+                ty: rty,
+                span,
+                kind: ExprKind::Math { op, args: vec![a] },
+            };
         }
         let is_int_op = matches!(op, MathOp::Imul | MathOp::Clz32);
         let arg_ty = if is_int_op { Ty::I32 } else { Ty::F64 };
@@ -817,7 +868,7 @@ impl Checker {
         let base = self.check_expr(&m.object, None, ctx);
         if prop == "length" && base.ty.is_buffer() {
             return Expr {
-                ty: Ty::U32,
+                ty: Ty::I32,
                 span,
                 kind: ExprKind::LengthGet {
                     buf: Box::new(base),
@@ -919,7 +970,7 @@ impl Checker {
         let elem_ty = match buf.ty {
             Ty::TypedArray(k) => k.elem_ty(),
             Ty::ValueArray(elem) => elem.ty(),
-            Ty::BytesView | Ty::StrSlice => Ty::U32,
+            Ty::BytesView | Ty::StrSlice => Ty::I32,
             Ty::Error => return err_expr(span),
             other => {
                 self.diags.error(

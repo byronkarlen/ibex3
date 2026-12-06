@@ -334,3 +334,128 @@ export function run(): i32 { return helper(); }
     let err_dup = check_and_certify("dup_fn.ibx.ts", dup_fn, false).unwrap_err();
     assert!(err_dup.iter().any(|d| d.code == "IBX1009"));
 }
+
+#[test]
+fn v070b_option_a_exact_or_trap_numerics_and_unified_indices() {
+    use std::process::Command;
+    use crate::{
+        JsEmitOptions, SelfAuditOptions, compile_c_to_binary, emit_js, self_audit_module,
+    };
+
+    // 1. Zero-cast ergonomic kernels with exact mathematical spec arithmetic & integer Math.min/max/abs:
+    let clean_src = r#"
+// @ibx:require(no-alloc, bounds-eliminated, pure, total)
+export function parseFrameClean(buf: In<Uint8Array>, pos: i32, n: i32): i32 {
+    requires(pos >= 0 && n >= 0 && pos + 8 + n <= buf.length);
+    const magic = buf[pos];
+    const ver = buf[pos + 1];
+    let acc = magic + ver;
+    for (let i = 0; i < n; i++) {
+        const b = buf[pos + 8 + i];
+        acc = (acc + b) | 0;
+    }
+    return acc;
+}
+
+// @ibx:require(no-alloc, bounds-eliminated, pure, total)
+export function sumGridClean(grid: In<Float64Array>, h: i32, w: i32): f64 {
+    requires(h >= 0 && w >= 0 && h * w <= grid.length);
+    let acc: f64 = 0.0;
+    for (let r = 0; r < h; r++) {
+        for (let c = 0; c < w; c++) {
+            acc += grid[r * w + c];
+        }
+    }
+    return acc;
+}
+
+// @ibx:require(no-alloc, bounds-eliminated, pure, total)
+export function dotMinClean(a: In<Int32Array>, b: In<Int32Array>, topK: i32): i32 {
+    requires(topK >= 0);
+    const cap = Math.min(topK, a.length, b.length);
+    let sum = 0;
+    for (let i = 0; i < cap; i++) {
+        sum = (sum + Math.imul(a[i], b[i])) | 0;
+    }
+    return sum;
+}
+
+// @ibx:require(no-alloc, pure, total)
+export function divAndCastDischarged(a: i32, b: i32): i32 {
+    requires(a >= 0 && a <= 1000 && b >= 1 && b <= 100);
+    const u: u32 = u32(a);
+    const back: i32 = i32(u);
+    return idiv(back + 5, b) + Math.abs(-7);
+}
+
+function benchMain(): i32 {
+    const raw = new Uint8Array(12);
+    raw[0] = 10; raw[1] = 20; raw[8] = 3; raw[9] = 4; raw[10] = 5;
+    const f = parseFrameClean(raw, 0, 3); // 10+20+3+4+5 = 42
+    const g = new Float64Array(6);
+    for (let i = 0; i < 6; i++) g[i] = f64(i + 1);
+    const gs = i32(sumGridClean(g, 2, 3)); // 21
+    const a = new Int32Array(4);
+    const b = new Int32Array(3);
+    a[0] = 2; a[1] = 3; a[2] = 4;
+    b[0] = 5; b[1] = 6; b[2] = 7;
+    const dm = dotMinClean(a, b, 10); // 10+18+28 = 56
+    const dc = divAndCastDischarged(20, 5); // 25/5 + 7 = 12
+    return f + gs + dm + dc; // 42 + 21 + 56 + 12 = 131
+}
+"#;
+    let cm = check_and_certify("clean_7b.ibx.ts", clean_src, false)
+        .unwrap_or_else(|d| panic!("clean_7b failed:\n{}", crate::format_diagnostics_human(&d)));
+    assert!(
+        cm.report.functions.iter().filter(|f| f.exported).all(|f| f.bounds_eliminated),
+        "all 3 array kernels must certify bounds-eliminated with zero casts: {:?}",
+        cm.report.functions
+    );
+    // Verify `divAndCastDischarged` discharged its checked casts, add, and idiv!
+    let c_code = emit_c(&cm.module, &CEmitOptions { emit_main: true, contracts: ContractMode::Boundary, ubsan: true, ..Default::default() });
+    let bin = std::env::temp_dir().join(format!("ibx_7b_clean_{}", std::process::id()));
+    compile_c_to_binary(&c_code, &bin, &CEmitOptions { emit_main: true, contracts: ContractMode::Boundary, ubsan: true, ..Default::default() })
+        .unwrap_or_else(|e| panic!("clang failed:\n{e}\n--- C ---\n{c_code}"));
+    let out_c = String::from_utf8_lossy(&Command::new(&bin).output().unwrap().stdout).trim().to_owned();
+    let _ = std::fs::remove_file(&bin);
+    let js_code = emit_js(&cm.module, &JsEmitOptions { esm_exports: false, emit_runner: true, contracts: ContractMode::Boundary, force_checked_bounds: false });
+    let jsp = std::env::temp_dir().join(format!("ibx_7b_clean_{}.mjs", std::process::id()));
+    std::fs::write(&jsp, &js_code).unwrap();
+    let out_js = String::from_utf8_lossy(&Command::new("node").arg(&jsp).output().unwrap().stdout).trim().to_owned();
+    let _ = std::fs::remove_file(&jsp);
+    assert_eq!(out_c, "OK 131");
+    assert_eq!(out_js, "OK 131");
+
+    // Self-audit confirms ZERO unsound check discharges!
+    let audit = self_audit_module(&cm, &SelfAuditOptions::default()).expect("self-audit");
+    assert!(audit.ok, "self-audit must pass on Option A discharged checks: {:?}", audit.violations);
+
+    // 2. Overflow/underflow/div-by-zero/checked-cast traps MUST agree between C11 and JS!
+    let trap_cases: &[(&str, &str)] = &[
+        ("i32_add_ovf", "export function f(x: i32): i32 { return x + 1; }\nfunction benchMain(): i32 { return f(2147483647); }"),
+        ("i32_neg_min", "export function f(x: i32): i32 { return -x; }\nfunction benchMain(): i32 { return f(-2147483648); }"),
+        ("i32_abs_min", "export function f(x: i32): i32 { return Math.abs(x); }\nfunction benchMain(): i32 { return f(-2147483648); }"),
+        ("u32_sub_unf", "export function f(a: u32, b: u32): u32 { return a - b; }\nfunction benchMain(): u32 { return f(u32(3), u32(5)); }"),
+        ("i32_checked_cast_nan", "export function f(x: f64): i32 { return i32(x); }\nfunction benchMain(): i32 { return f(0.0 / 0.0); }"),
+        ("u32_checked_cast_neg", "export function f(x: i32): u32 { return u32(x); }\nfunction benchMain(): u32 { return f(-1); }"),
+        ("idiv_zero", "export function f(a: i32, b: i32): i32 { return idiv(a, b); }\nfunction benchMain(): i32 { return f(42, 0); }"),
+        ("udiv_zero", "export function f(a: u32, b: u32): u32 { return udiv(a, b); }\nfunction benchMain(): u32 { return f(u32(42), u32(0)); }"),
+    ];
+    for (tag, src) in trap_cases {
+        let ch = check_and_certify(&format!("{tag}.ibx.ts"), src, false).expect(tag);
+        let c_s = emit_c(&ch.module, &CEmitOptions { emit_main: true, ubsan: true, ..Default::default() });
+        let tbin = std::env::temp_dir().join(format!("ibx_7b_{tag}_{}", std::process::id()));
+        compile_c_to_binary(&c_s, &tbin, &CEmitOptions { emit_main: true, ubsan: true, ..Default::default() })
+            .unwrap_or_else(|e| panic!("{tag} clang failed: {e}"));
+        let c_run = Command::new(&tbin).output().unwrap();
+        let _ = std::fs::remove_file(&tbin);
+        assert!(!c_run.status.success(), "{tag} MUST trap in C11!");
+
+        let j_s = emit_js(&ch.module, &JsEmitOptions { esm_exports: false, emit_runner: true, ..Default::default() });
+        let tjs = std::env::temp_dir().join(format!("ibx_7b_{tag}_{}.mjs", std::process::id()));
+        std::fs::write(&tjs, &j_s).unwrap();
+        let j_run = Command::new("node").arg(&tjs).output().unwrap();
+        let _ = std::fs::remove_file(&tjs);
+        assert!(!j_run.status.success(), "{tag} MUST trap in JS!");
+    }
+}

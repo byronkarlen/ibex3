@@ -18,7 +18,7 @@ static AUDIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::CheckedModule;
 use crate::emit_js::{JsEmitOptions, emit_js};
-use crate::ir::{ContractMode, Expr, ExprKind, Stmt};
+use crate::ir::{CastMode, ContractMode, Expr, ExprKind, Stmt};
 use crate::types::{ParamMode, TaKind, Ty};
 use crate::verify_t1::ObligationStatus;
 
@@ -149,9 +149,14 @@ fn count_discharged_in_expr(e: &Expr) -> usize {
         | ExprKind::SlabRowRev { slab, index, unchecked } => {
             usize::from(*unchecked) + count_discharged_in_expr(slab) + count_discharged_in_expr(index)
         }
-        ExprKind::I53Bin { left, right, unchecked, .. }
-        | ExprKind::IntDiv { left, right, unchecked, .. } => {
+        ExprKind::I53Bin { left, right, unchecked, spec_exact, .. } => {
+            usize::from(!*spec_exact && *unchecked) + count_discharged_in_expr(left) + count_discharged_in_expr(right)
+        }
+        ExprKind::IntDiv { left, right, unchecked, .. } => {
             usize::from(*unchecked) + count_discharged_in_expr(left) + count_discharged_in_expr(right)
+        }
+        ExprKind::Cast { arg, mode, .. } => {
+            usize::from(matches!(mode, CastMode::Checked { unchecked: true })) + count_discharged_in_expr(arg)
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::BinaryRead { buf: left, offset: right, .. }
@@ -159,7 +164,6 @@ fn count_discharged_in_expr(e: &Expr) -> usize {
             count_discharged_in_expr(left) + count_discharged_in_expr(right)
         }
         ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }

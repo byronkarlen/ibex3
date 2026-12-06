@@ -353,7 +353,7 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
         ExprKind::Old(inner) => format!("old({})", canonical_expr(inner, func, module)),
         ExprKind::LengthGet { buf } => format!("{}.length", canonical_expr(buf, func, module)),
         ExprKind::Un { op, arg } => format!("({op:?} {})", canonical_expr(arg, func, module)),
-        ExprKind::Cast { to, arg } => format!(
+        ExprKind::Cast { to, arg, .. } => format!(
             "cast<{}>({})",
             to.display(&module.types),
             canonical_expr(arg, func, module)
@@ -805,6 +805,7 @@ fn perturb_returns(stmts: &mut [Stmt], ret_ty: Ty, delta: i32) {
                             left: Box::new(orig),
                             right: Box::new(lit),
                             unchecked: false,
+                            spec_exact: false,
                         }
                     } else {
                         ExprKind::Bin {

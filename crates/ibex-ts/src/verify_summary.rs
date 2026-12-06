@@ -349,11 +349,13 @@ fn subst_expr_inner(e: &Expr, map: &BTreeMap<LocalId, &Expr>) -> Expr {
             left,
             right,
             unchecked,
+            spec_exact,
         } => ExprKind::I53Bin {
             op: *op,
             left: Box::new(subst_expr_inner(left, map)),
             right: Box::new(subst_expr_inner(right, map)),
             unchecked: *unchecked,
+            spec_exact: *spec_exact,
         },
         ExprKind::IntDiv {
             op,
@@ -370,9 +372,10 @@ fn subst_expr_inner(e: &Expr, map: &BTreeMap<LocalId, &Expr>) -> Expr {
             op: *op,
             arg: Box::new(subst_expr_inner(arg, map)),
         },
-        ExprKind::Cast { to, arg } => ExprKind::Cast {
+        ExprKind::Cast { to, arg, mode } => ExprKind::Cast {
             to: *to,
             arg: Box::new(subst_expr_inner(arg, map)),
+            mode: *mode,
         },
         ExprKind::LengthGet { buf } => ExprKind::LengthGet {
             buf: Box::new(subst_expr_inner(buf, map)),
@@ -793,26 +796,21 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
             left,
             right,
             unchecked,
+            spec_exact,
             ..
-        } => !*unchecked || expr_has_direct_trap(left) || expr_has_direct_trap(right),
+        } => (!*spec_exact && !*unchecked) || expr_has_direct_trap(left) || expr_has_direct_trap(right),
         ExprKind::IntDiv {
-            op,
             left,
             right,
             unchecked,
-        } => {
-            (!*unchecked
-                && matches!(
-                    op,
-                    IntDivOp::CheckedIdiv
-                        | IntDivOp::CheckedImod
-                        | IntDivOp::CheckedI53Div
-                        | IntDivOp::CheckedI53Mod
-                ))
-                || expr_has_direct_trap(left)
-                || expr_has_direct_trap(right)
+            ..
+        } => !*unchecked || expr_has_direct_trap(left) || expr_has_direct_trap(right),
+        ExprKind::Cast { arg, mode, .. } => {
+            matches!(mode, CastMode::Checked { unchecked: false }) || expr_has_direct_trap(arg)
         }
-        ExprKind::Cast { to, arg } => (*to == Ty::I53 && arg.ty == Ty::F64) || expr_has_direct_trap(arg),
+        ExprKind::Math { op: MathOp::Abs, args } if e.ty == Ty::I32 => {
+            true || args.iter().any(expr_has_direct_trap)
+        }
         ExprKind::Bin { left, right, .. } => {
             expr_has_direct_trap(left) || expr_has_direct_trap(right)
         }
@@ -1176,6 +1174,12 @@ pub(crate) fn prove_while_decreases(
         op: BinOp::Sub,
         left,
         right,
+    }
+    | ExprKind::I53Bin {
+        op: BinOp::Sub,
+        left,
+        right,
+        ..
     } = &measure.kind
         && let (Some(la), Some(lb)) = (
             eval_lin_expr(left, body_in, vmap),

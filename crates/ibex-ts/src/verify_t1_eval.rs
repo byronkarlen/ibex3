@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::ir::*;
-use crate::types::Ty;
+use crate::types::{TaKind, Ty};
 use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
 use crate::verify_t1::{FnVarMap, LinVal};
 use crate::verify_t15::eval_expr_tnum_dbm;
@@ -84,8 +84,8 @@ pub(crate) fn eval_lin_expr(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<Li
             };
             vmap.len_var.get(&bref).map(|&v| LinVal { var: v, off: 0 })
         }
-        ExprKind::Cast { to, arg } => {
-            // Exact cast lifting: `i32(buf.length)` is lossless since `0 <= len <= I32_MAX`!
+        ExprKind::Cast { to, arg, .. } => {
+            // Exact cast lifting: `i32(x)` is lossless when `x` already fits in target domain!
             let (lo, hi) = eval_interval(arg, state, vmap)?;
             let fits = match to {
                 Ty::I32 => lo >= I32_MIN_128 && hi <= I32_MAX_128,
@@ -262,7 +262,7 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
                 Some((0, I32_MAX_128))
             }
         }
-        ExprKind::Cast { to, arg } => {
+        ExprKind::Cast { to, arg, .. } => {
             let (tlo, thi) = type_bounds(*to)?;
             if let Some((lo, hi)) = eval_interval(arg, state, vmap)
                 && lo >= tlo
@@ -411,14 +411,51 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             Some((tlo, thi))
         }
         ExprKind::I53Bin {
-            op, left, right, ..
+            op,
+            left,
+            right,
+            spec_exact,
+            ..
         } => {
             if let Some((lo, hi)) = eval_i53_bin_range(*op, left, right, state, vmap) {
-                Some((lo.max(I53_MIN_128), hi.min(I53_MAX_128)))
+                if *spec_exact {
+                    Some((lo, hi))
+                } else if let Some((tlo, thi)) = type_bounds(e.ty) {
+                    Some((lo.max(tlo), hi.min(thi)))
+                } else {
+                    Some((lo, hi))
+                }
             } else {
-                Some((I53_MIN_128, I53_MAX_128))
+                type_bounds(e.ty)
             }
         }
+        ExprKind::IndexGet { buf, .. } => match buf.ty {
+            Ty::TypedArray(TaKind::U8) | Ty::BytesView | Ty::StrSlice => Some((0, 255)),
+            Ty::TypedArray(TaKind::I8) => Some((-128, 127)),
+            Ty::TypedArray(TaKind::U16) => Some((0, 65535)),
+            Ty::TypedArray(TaKind::I16) => Some((-32768, 32767)),
+            _ => type_bounds(e.ty),
+        },
+        ExprKind::Math { op, args } if e.ty.is_int() => match op {
+            MathOp::Min if args.len() == 2 => {
+                let (al, ah) = eval_interval(&args[0], state, vmap)?;
+                let (bl, bh) = eval_interval(&args[1], state, vmap)?;
+                Some((al.min(bl), ah.min(bh)))
+            }
+            MathOp::Max if args.len() == 2 => {
+                let (al, ah) = eval_interval(&args[0], state, vmap)?;
+                let (bl, bh) = eval_interval(&args[1], state, vmap)?;
+                Some((al.max(bl), ah.max(bh)))
+            }
+            MathOp::Abs if args.len() == 1 => {
+                let (al, ah) = eval_interval(&args[0], state, vmap)?;
+                let lo = if al <= 0 && ah >= 0 { 0 } else { al.abs().min(ah.abs()) };
+                let hi = al.abs().max(ah.abs());
+                let (_, thi) = type_bounds(e.ty)?;
+                Some((lo, hi.min(thi)))
+            }
+            _ => type_bounds(e.ty),
+        },
         ExprKind::Ternary {
             cond,
             then_expr,
@@ -460,6 +497,16 @@ pub(crate) fn eval_i53_bin_range(
     state: &Dbm,
     vmap: &FnVarMap,
 ) -> Option<(i128, i128)> {
+    // Use relational DBM difference when `left - right` is a tracked difference `x - y`!
+    if op == BinOp::Sub
+        && let (Some(ll), Some(rl)) = (eval_lin_expr(left, state, vmap), eval_lin_expr(right, state, vmap))
+    {
+        let d_hi = state.diff_upper(ll.var, rl.var).map(|c| c + ll.off - rl.off);
+        let d_lo = state.diff_upper(rl.var, ll.var).map(|c| -(c + rl.off - ll.off));
+        if let (Some(lo), Some(hi)) = (d_lo, d_hi) {
+            return Some((lo, hi));
+        }
+    }
     let (ll, lh) = eval_interval(left, state, vmap)?;
     let (rl, rh) = eval_interval(right, state, vmap)?;
     match op {
@@ -471,6 +518,18 @@ pub(crate) fn eval_i53_bin_range(
         }
         _ => None,
     }
+}
+
+fn collect_minmax_leaves(e: &Expr, target: MathOp) -> Vec<&Expr> {
+    if let ExprKind::Math { op, args } = &e.kind
+        && *op == target
+        && args.len() == 2
+    {
+        let mut v = collect_minmax_leaves(&args[0], target);
+        v.extend(collect_minmax_leaves(&args[1], target));
+        return v;
+    }
+    vec![e]
 }
 
 /// Apply scalar/buffer assignment `dst = rhs` to DBM (including ternary join and binary-search midpoint!).
@@ -559,6 +618,33 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
     let Some(&dv) = vmap.local_var.get(&dst) else {
         return;
     };
+
+    // Relational integer `Math.min(a, b)` / `Math.max(a, b)` assignment (supports nested variadic folds!):
+    if let ExprKind::Math { op: MathOp::Min | MathOp::Max, args } = &rhs.kind
+        && rhs.ty.is_int()
+        && args.len() == 2
+    {
+        let mut s_a = state.clone();
+        let mut s_b = state.clone();
+        apply_assign(&mut s_a, dst, &args[0], vmap);
+        apply_assign(&mut s_b, dst, &args[1], vmap);
+        let mut joined = s_a.join(&s_b);
+        if let ExprKind::Math { op: MathOp::Min, .. } = &rhs.kind {
+            for leaf in collect_minmax_leaves(rhs, MathOp::Min) {
+                if let Some(lv) = eval_lin_expr(leaf, state, vmap) && lv.var != dv {
+                    joined.add_diff(dv, lv.var, lv.off);
+                }
+            }
+        } else {
+            for leaf in collect_minmax_leaves(rhs, MathOp::Max) {
+                if let Some(lv) = eval_lin_expr(leaf, state, vmap) && lv.var != dv {
+                    joined.add_diff(lv.var, dv, -lv.off);
+                }
+            }
+        }
+        *state = joined;
+        return;
+    }
 
     // Exact ternary assignment: `dst = cond ? a : b` -> join(assign(then), assign(else))!
     if let ExprKind::Ternary {
@@ -703,13 +789,19 @@ fn extract_var_plus_interval(
 
 /// Recognize `lo + ((hi - lo) >> 1)` / `lo + ((hi - lo) >>> 1)` when `0 <= lo < hi <= I32_MAX`.
 fn recognize_midpoint(rhs: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(usize, usize)> {
-    let ExprKind::Bin {
-        op: BinOp::Add,
-        left,
-        right,
-    } = &rhs.kind
-    else {
-        return None;
+    let (left, right) = match &rhs.kind {
+        ExprKind::Bin {
+            op: BinOp::Add,
+            left,
+            right,
+        }
+        | ExprKind::I53Bin {
+            op: BinOp::Add,
+            left,
+            right,
+            ..
+        } => (left.as_ref(), right.as_ref()),
+        _ => return None,
     };
     let ExprKind::Local(lo_l) = left.kind else {
         return None;
@@ -727,13 +819,19 @@ fn recognize_midpoint(rhs: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(usize
     if !is_shift1 {
         return None;
     }
-    let ExprKind::Bin {
-        op: BinOp::Sub,
-        left: hi_e,
-        right: lo_e2,
-    } = &diff_e.kind
-    else {
-        return None;
+    let (hi_e, lo_e2) = match &diff_e.kind {
+        ExprKind::Bin {
+            op: BinOp::Sub,
+            left: hi_e,
+            right: lo_e2,
+        }
+        | ExprKind::I53Bin {
+            op: BinOp::Sub,
+            left: hi_e,
+            right: lo_e2,
+            ..
+        } => (hi_e.as_ref(), lo_e2.as_ref()),
+        _ => return None,
     };
     let ExprKind::Local(hi_l) = hi_e.kind else {
         return None;

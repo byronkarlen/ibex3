@@ -7,20 +7,21 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use crate::emit_js::{JsEmitter, js_local_name};
 use crate::ir::{
-    BinaryKind, CertReq, ConstTableData, ContractKind, Expr, ExprKind, Function, LocalId, Stmt,
-    StrOp,
+    BinOp, BinaryKind, CertReq, ConstTableData, ContractKind, ContractMode, Expr, ExprKind,
+    Function, LocalId, Stmt, StrOp,
 };
 use crate::types::{FnId, SymId, Ty};
 
 #[derive(Default)]
 pub(crate) struct UsedHelpers {
-    pub idiv: bool,
-    pub udiv: bool,
-    pub imod: bool,
-    pub umod: bool,
+    pub i32_check: bool,
+    pub u32_check: bool,
     pub checked_idiv: bool,
+    pub checked_udiv: bool,
     pub checked_imod: bool,
+    pub checked_umod: bool,
     pub checked_i53_div: bool,
     pub checked_i53_mod: bool,
     pub i53_check: bool,
@@ -58,8 +59,12 @@ impl UsedHelpers {
 
     fn needs_trap(&self) -> bool {
         self.trap
+            || self.i32_check
+            || self.u32_check
             || self.checked_idiv
+            || self.checked_udiv
             || self.checked_imod
+            || self.checked_umod
             || self.checked_i53_div
             || self.checked_i53_mod
             || self.i53_check
@@ -98,23 +103,23 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
             "function __ibxCheckDisjoint(a, b) { const ab = a instanceof ArrayBuffer ? a : (a._buf || a.buffer), bb = b instanceof ArrayBuffer ? b : (b._buf || b.buffer); if (!ab || ab !== bb) return; const as = a instanceof ArrayBuffer ? 0 : (a._buf ? a._start : a.byteOffset), ae = a instanceof ArrayBuffer ? a.byteLength : (a._buf ? a._end : as + a.byteLength), bs = b instanceof ArrayBuffer ? 0 : (b._buf ? b._start : b.byteOffset), be = b instanceof ArrayBuffer ? b.byteLength : (b._buf ? b._end : bs + b.byteLength); if (as === ae || bs === be) return; if (as < be && bs < ae) __ibxTrap(\"aliased mutable buffer\"); }\n",
         );
     }
-    if u.idiv {
-        out.push_str("function __ibxIdiv(a, b) { return b === 0 ? 0 : ((a / b) | 0); }\n");
+    if u.i32_check {
+        out.push_str("function __ibxI32Check(x) { if (!Number.isFinite(x)) __ibxTrap(\"i32 overflow\"); const t = Math.trunc(x); if (t < -2147483648 || t > 2147483647) __ibxTrap(\"i32 overflow\"); return t | 0; }\n");
     }
-    if u.udiv {
-        out.push_str("function __ibxUdiv(a, b) { return b === 0 ? 0 : ((a / b) >>> 0); }\n");
-    }
-    if u.imod {
-        out.push_str("function __ibxImod(a, b) { return b === 0 ? 0 : ((a % b) | 0); }\n");
-    }
-    if u.umod {
-        out.push_str("function __ibxUmod(a, b) { return b === 0 ? 0 : ((a % b) >>> 0); }\n");
+    if u.u32_check {
+        out.push_str("function __ibxU32Check(x) { if (!Number.isFinite(x)) __ibxTrap(\"u32 overflow\"); const t = Math.trunc(x); if (t < 0 || t > 4294967295) __ibxTrap(\"u32 overflow\"); return t >>> 0; }\n");
     }
     if u.checked_idiv {
         out.push_str("function __ibxCheckedIdiv(a, b) { if (b === 0) __ibxTrap(\"division by zero\"); if (a === -2147483648 && b === -1) __ibxTrap(\"signed division overflow\"); return (a / b) | 0; }\n");
     }
+    if u.checked_udiv {
+        out.push_str("function __ibxCheckedUdiv(a, b) { if (b === 0) __ibxTrap(\"division by zero\"); return (a / b) >>> 0; }\n");
+    }
     if u.checked_imod {
         out.push_str("function __ibxCheckedImod(a, b) { if (b === 0) __ibxTrap(\"modulo by zero\"); if (a === -2147483648 && b === -1) __ibxTrap(\"signed modulo overflow\"); return (a % b) | 0; }\n");
+    }
+    if u.checked_umod {
+        out.push_str("function __ibxCheckedUmod(a, b) { if (b === 0) __ibxTrap(\"modulo by zero\"); return (a % b) >>> 0; }\n");
     }
     if u.checked_i53_div {
         out.push_str("function __ibxCheckedI53Div(a, b) { if (b === 0) __ibxTrap(\"division by zero\"); const q = (a - (a % b)) / b; return q === 0 ? 0 : q; }\n");
@@ -709,4 +714,216 @@ pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
         }
     }
     out.push_str("])");
+}
+
+impl<'a> JsEmitter<'a> {
+    pub(crate) fn emit_bin(&mut self, op: BinOp, left: &Expr, right: &Expr) {
+        if left.ty == Ty::I32 {
+            match op {
+                BinOp::Add => {
+                    self.out.push_str("((");
+                    self.emit_expr(left);
+                    self.out.push_str(" + ");
+                    self.emit_expr(right);
+                    self.out.push_str(") | 0)");
+                    return;
+                }
+                BinOp::Sub => {
+                    self.out.push_str("((");
+                    self.emit_expr(left);
+                    self.out.push_str(" - ");
+                    self.emit_expr(right);
+                    self.out.push_str(") | 0)");
+                    return;
+                }
+                BinOp::Mul => {
+                    self.out.push_str("Math.imul(");
+                    self.emit_expr(left);
+                    self.out.push_str(", ");
+                    self.emit_expr(right);
+                    self.out.push(')');
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if left.ty == Ty::U32 {
+            match op {
+                BinOp::Add => {
+                    self.out.push_str("((");
+                    self.emit_expr(left);
+                    self.out.push_str(" + ");
+                    self.emit_expr(right);
+                    self.out.push_str(") >>> 0)");
+                    return;
+                }
+                BinOp::Sub => {
+                    self.out.push_str("((");
+                    self.emit_expr(left);
+                    self.out.push_str(" - ");
+                    self.emit_expr(right);
+                    self.out.push_str(") >>> 0)");
+                    return;
+                }
+                BinOp::Mul => {
+                    self.out.push_str("(Math.imul(");
+                    self.emit_expr(left);
+                    self.out.push_str(", ");
+                    self.emit_expr(right);
+                    self.out.push_str(") >>> 0)");
+                    return;
+                }
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl => {
+                    let sym = match op {
+                        BinOp::BitAnd => "&",
+                        BinOp::BitOr => "|",
+                        BinOp::BitXor => "^",
+                        _ => "<<",
+                    };
+                    self.out.push_str("((");
+                    self.emit_expr(left);
+                    let _ = write!(self.out, " {sym} ");
+                    self.emit_expr(right);
+                    self.out.push_str(") >>> 0)");
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let sym = match op {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
+            BinOp::UShr => ">>>",
+            BinOp::Eq => "===",
+            BinOp::Neq => "!==",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        };
+        self.out.push('(');
+        self.emit_expr(left);
+        let _ = write!(self.out, " {sym} ");
+        self.emit_expr(right);
+        self.out.push(')');
+    }
+
+    pub(crate) fn emit_fn_contract_entry(&mut self) {
+        if self.opts.contracts != ContractMode::Check {
+            return;
+        }
+        for pid in js_collect_old_buf_params(self.func) {
+            self.tmp_id += 1;
+            let snap = format!("__old_buf_{}", self.tmp_id);
+            let pname = js_local_name(self.func, pid);
+            self.write_indent();
+            let _ = writeln!(self.out, "const {snap} = {pname}.slice();");
+            self.old_buf_snaps.push((pid, snap));
+        }
+        let mut olds: Vec<(usize, &Expr)> = Vec::new();
+        js_collect_old_stmts(&self.func.body, &mut olds);
+        for (key, inner) in olds {
+            if inner.ty.is_buffer() || js_expr_uses_non_param_local(inner, self.func) {
+                continue;
+            }
+            self.tmp_id += 1;
+            let snap = format!("__old_{}", self.tmp_id);
+            self.write_indent();
+            let _ = write!(self.out, "const {snap} = ");
+            self.emit_expr(inner);
+            self.out.push_str(";\n");
+            self.old_snapshots.push((key, snap));
+        }
+    }
+
+    pub(crate) fn emit_fn_contract_ensures(&mut self, result_var: Option<&str>) {
+        if self.opts.contracts != ContractMode::Check {
+            return;
+        }
+        let prev = self.cur_result_var.take();
+        self.cur_result_var = result_var.map(str::to_owned);
+        for s in &self.func.body {
+            if let Stmt::Contract {
+                kind: ContractKind::Ensures,
+                cond,
+                label,
+                ..
+            } = s
+            {
+                self.used.trap = true;
+                let tag = format!("[contract:{}:ensures] ensures failed", self.func.name);
+                let msg = js_contract_msg(&tag, label.as_deref());
+                self.write_indent();
+                self.out.push_str("if (!(");
+                self.emit_expr(cond);
+                let _ = writeln!(self.out, ")) __ibxTrap(\"{msg}\");");
+            }
+        }
+        self.cur_result_var = prev;
+    }
+
+    pub(crate) fn emit_contract_stmt(&mut self, kind: ContractKind, cond: &Expr, label: Option<&str>) {
+        match self.opts.contracts {
+            ContractMode::Erase => return,
+            ContractMode::Boundary => {
+                if !self.func.exported || kind != ContractKind::Requires {
+                    return;
+                }
+            }
+            ContractMode::Check => {
+                if kind == ContractKind::Ensures {
+                    return;
+                }
+            }
+        }
+        self.used.trap = true;
+        if kind == ContractKind::Decreases {
+            self.tmp_id += 1;
+            let mv = format!("__dec_{}", self.tmp_id);
+            self.write_indent();
+            let _ = write!(self.out, "const {mv} = ");
+            self.emit_expr(cond);
+            self.out.push_str(";\n");
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "if ({mv} < 0) __ibxTrap(\"[contract:{}:decreases] decreases measure negative\");",
+                self.func.name
+            );
+            if let Some((has, prev)) = self.while_measures.last().cloned() {
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "if ({has} && {mv} >= {prev}) __ibxTrap(\"[contract:{}:decreases] decreases measure did not decrease\");",
+                    self.func.name
+                );
+                self.write_indent();
+                let _ = writeln!(self.out, "{prev} = {mv}; {has} = true;");
+            }
+            return;
+        }
+        let (ktag, pfx) = match kind {
+            ContractKind::Requires => ("requires", "requires failed"),
+            ContractKind::Invariant => ("invariant", "invariant failed"),
+            ContractKind::Assert => ("assert", "assert failed"),
+            ContractKind::Ensures => ("ensures", "ensures failed"),
+            ContractKind::Decreases => ("decreases", "decreases failed"),
+        };
+        let tagged = format!("[contract:{}:{ktag}] {pfx}", self.func.name);
+        let msg = js_contract_msg(&tagged, label);
+        self.write_indent();
+        self.out.push_str("if (!(");
+        self.emit_expr(cond);
+        let _ = writeln!(self.out, ")) __ibxTrap(\"{msg}\");");
+    }
 }

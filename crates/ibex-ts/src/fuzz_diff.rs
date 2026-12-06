@@ -78,9 +78,9 @@ fn gen_i32_expr(rng: &mut Rng, depth: usize, vars: &[&str]) -> String {
         5 => format!("(({a}) ^ ({b}))"),
         6 => format!("(({a}) << ({b}))"),
         7 => format!("(({a}) >> ({b}))"),
-        8 => format!("idiv({a}, {b})"),
-        9 => format!("imod({a}, {b})"),
-        _ => format!("Math.clz32(u32({a}))"),
+        8 => format!("idiv({a}, ((({b}) & 15) + 1))"),
+        9 => format!("imod({a}, ((({b}) & 15) + 1))"),
+        _ => format!("Math.clz32(({a}) >>> 0)"),
     }
 }
 
@@ -161,12 +161,12 @@ function evalChoice(c: Choice): f64 {
         src.push_str("    }\n");
         if use_dyn_while {
             src.push_str("    let idx: i32 = 0;\n");
-            src.push_str("    while (idx < i32(out.length)) {\n");
-            src.push_str("        accI = (accI + i32(Math.trunc(out[idx]))) | 0;\n");
+            src.push_str("    while (idx < out.length) {\n");
+            src.push_str("        accI = (accI + (Math.trunc(out[idx]) | 0)) | 0;\n");
             src.push_str("        idx = (idx + 3) | 0;\n");
             src.push_str("    }\n");
         }
-        src.push_str("    return (accI ^ i32(Math.trunc(accF))) | 0;\n");
+        src.push_str("    return (accI ^ (Math.trunc(accF) | 0)) | 0;\n");
         src.push_str("}\n\n");
     }
 
@@ -422,7 +422,7 @@ const C_ALPH: StrSlice = bytes("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
 function foldWithCb(a: Uint32Array, n: i32, f: (x: u32, idx: i32) => u32): u32 {
     let h: u32 = u32(2166136261);
     for (let i: i32 = 0; i < n; i++) {
-        h = u32(Math.imul(i32(h ^ f(a[i], i)), 16777619));
+        h = (Math.imul((h ^ f(a[i], i)) | 0, 16777619)) >>> 0;
     }
     return h;
 }
@@ -446,7 +446,7 @@ function foldWithCb(a: Uint32Array, n: i32, f: (x: u32, idx: i32) => u32): u32 {
             src,
             r#"
 export function v02_k{k}(raw: Uint8Array, i8a: Int8Array, i16a: Int16Array, u16a: Uint16Array, u32a: Uint32Array): f64 {{
-    writeU16LE(raw, {off1}, u32({mult} * 313 + {k}));
+    writeU16LE(raw, {off1}, {mult} * 313 + {k});
     writeI16LE(raw, {off1} + 2, -({mult} * 77 + {k}));
     writeI32LE(raw, {off2}, ({mult} * 100003 - 500000) | 0);
     writeU32LE(raw, {off2} + 4, u32({mult} * 7919 + {k}));
@@ -458,8 +458,8 @@ export function v02_k{k}(raw: Uint8Array, i8a: Int8Array, i16a: Int16Array, u16a
     for (let i: i32 = 0; i < 8; i++) {{
         i8a[i] = ((i * {mult} * 19) - 100) | 0;
         i16a[i] = ((i * {mult} * 513) - 10000) | 0;
-        u16a[i] = u32((i * {mult} * 977) + {k});
-        u32a[i] = u32((i16a[i] ^ i8a[i]) + i32(u16a[i]));
+        u16a[i] = (i * {mult} * 977) + {k};
+        u32a[i] = (((i16a[i] ^ i8a[i]) + u16a[i]) >>> 0);
     }}
     const subA: StrSlice = strSlice(C_ALPH, {s1}, {s1} + {l1});
     const subB: StrSlice = strSlice(C_ALPH, {s2}, {s2} + {l2});

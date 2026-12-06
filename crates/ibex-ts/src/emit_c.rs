@@ -1297,9 +1297,9 @@ impl<'a> FnCEmitter<'a> {
         match buf_ty {
             Ty::TypedArray(TaKind::F32) => format!("(float)({v})"),
             Ty::TypedArray(TaKind::I16) => format!("(int16_t)({v})"),
-            Ty::TypedArray(TaKind::U16) => format!("(uint16_t)({v})"),
+            Ty::TypedArray(TaKind::U16) => format!("(uint16_t)(uint32_t)({v})"),
             Ty::TypedArray(TaKind::I8) => format!("(int8_t)({v})"),
-            Ty::TypedArray(TaKind::U8) => format!("(uint8_t)({v})"),
+            Ty::TypedArray(TaKind::U8) => format!("(uint8_t)(uint32_t)({v})"),
             _ => v,
         }
     }

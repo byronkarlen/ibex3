@@ -168,14 +168,20 @@ pub enum UnOp {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum IntDivOp {
-    Idiv,
-    Udiv,
-    Imod,
-    Umod,
     CheckedIdiv,
+    CheckedUdiv,
     CheckedImod,
+    CheckedUmod,
     CheckedI53Div,
     CheckedI53Mod,
+}
+
+/// Scalar conversion policy: `Checked` traps on out-of-range/NaN (discharged by Tier 1 when proven),
+/// `Wrap` performs explicit JS-style modular conversion (`| 0`, `>>> 0`, or lossless widening).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CastMode {
+    Wrap,
+    Checked { unchecked: bool },
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -199,8 +205,8 @@ impl BinaryKind {
 
     pub const fn val_ty(self) -> Ty {
         match self {
-            Self::U16 | Self::U32 => Ty::U32,
-            Self::I16 | Self::I32 => Ty::I32,
+            Self::U32 => Ty::U32,
+            Self::U16 | Self::I16 | Self::I32 => Ty::I32,
             Self::F32 | Self::F64 => Ty::F64,
         }
     }
@@ -335,12 +341,15 @@ pub enum ExprKind {
         left: Box<Expr>,
         right: Box<Expr>,
     },
-    /// Exact checked `i53` arithmetic (`+`, `-`, `*`): traps on overflow unless `unchecked` is proved by Tier 1.
+    /// Exact-or-trap integer arithmetic (`+`, `-`, `*`) for `i32`, `u32`, `i53`.
+    /// Traps on overflow unless `unchecked` is proved by Tier 1/Farkas; `spec_exact` marks
+    /// mathematical integer arithmetic inside contracts (`requires`/`ensures`/`invariant`).
     I53Bin {
         op: BinOp,
         left: Box<Expr>,
         right: Box<Expr>,
         unchecked: bool,
+        spec_exact: bool,
     },
     Un {
         op: UnOp,
@@ -349,6 +358,7 @@ pub enum ExprKind {
     Cast {
         to: Ty,
         arg: Box<Expr>,
+        mode: CastMode,
     },
     IntDiv {
         op: IntDivOp,

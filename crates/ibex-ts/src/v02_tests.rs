@@ -171,7 +171,7 @@ const TAG: StrSlice = bytes("IBX2");
 
 export function runCodec(buf: Uint8Array, i16s: Int16Array, u16s: Uint16Array, i8s: Int8Array): f64 {
     writeU32LE(buf, 0, u32(0x32584249));
-    writeU16LE(buf, 4, u32(515));
+    writeU16LE(buf, 4, 515);
     writeI16LE(buf, 6, -1234);
     writeI32LE(buf, 8, -98765);
     writeF32LE(buf, 12, 3.25);
@@ -186,7 +186,7 @@ export function runCodec(buf: Uint8Array, i16s: Int16Array, u16s: Uint16Array, i
     for (let i: i32 = 0; i < 4; i++) {
         i8s[i] = ((i * 50) - 80) | 0;
         i16s[i] = ((i * 1000) - 1500) | 0;
-        u16s[i] = u32(i * 10000);
+        u16s[i] = i * 10000;
     }
     let op: i32 = OP_ADD;
     for (let i: i32 = 0; i < 4; i++) {
