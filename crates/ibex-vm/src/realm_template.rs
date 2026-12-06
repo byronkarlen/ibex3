@@ -650,18 +650,30 @@ impl Vm {
                 bindings.len()
             )));
         }
+        let max_caps = self.roots.cap_table.max_caps();
+        if bindings.len() > max_caps {
+            return Err(VmError::OutOfMemory);
+        }
         let mut seen_slots = HashSet::with_capacity(bindings.len());
         for &(slot, _) in &bindings {
-            if !tmpl.prelude_caps.contains(&slot) || !seen_slots.insert(slot.slot) {
+            if slot.generation == 0
+                || slot.generation > 65_535
+                || (slot.slot as usize) >= max_caps
+                || !tmpl.prelude_caps.contains(&slot)
+                || !seen_slots.insert(slot.slot)
+            {
                 return Err(VmError::Verify(format!(
-                    "unexpected or duplicate prelude CapSlot ({}, gen {}) not declared in RealmTemplate",
+                    "unexpected, out-of-range, or duplicate prelude CapSlot ({}, gen {})",
                     slot.slot, slot.generation
                 )));
             }
         }
         let root_val = self.reset_from_template_inner(tmpl)?;
         for (slot, cb) in bindings {
-            self.roots.cap_table.bind_prelude_slot(slot, cb)?;
+            if let Err(e) = self.roots.cap_table.bind_prelude_slot(slot, cb) {
+                self.roots.cap_table.clear();
+                return Err(e);
+            }
         }
         Ok(root_val)
     }

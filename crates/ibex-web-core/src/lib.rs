@@ -32,6 +32,7 @@ pub use abort::{AbortHookId, is_signal_aborted, register_abort_hook, unregister_
 #[cfg(feature = "compression")]
 pub use compression::install_compression;
 pub use dom_exception::make_dom_exception;
+pub use url_api::{is_public_unicast_ip, validate_ssrf_safe_url};
 #[cfg(feature = "web-fetch")]
 pub use fetch_bridge::{
     HttpStreamHostActions, extract_fetch_request, http_stream_deliver_chunk,

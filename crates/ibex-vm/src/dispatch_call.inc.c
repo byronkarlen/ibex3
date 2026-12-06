@@ -126,6 +126,10 @@
             vm->fp = fp; vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR;
         }
         uint32_t cell_off = (uint32_t)cv;
+        uint8_t ck; memcpy(&ck, cage + cell_off, 1);
+        if (__builtin_expect(ck != CELL_UPVAL_CELL, 0)) {
+            vm->fp = fp; vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR;
+        }
         uint32_t sv; memcpy(&sv, cage + cell_off + 8, 4);
         regs[ip[1]] = unpack_sv(cage, sv);
         NEXT_AT(ip + OP_LEN_LOAD_CELL);
@@ -135,6 +139,11 @@
         uint8_t cell_r = ip[1], val_r = ip[2];
         uint64_t cv = regs[cell_r];
         if (__builtin_expect((cv & PTAG_MASK) != PTAG_CELL || (uint32_t)cv == 0u, 0)) {
+            vm->fp = fp; vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR;
+        }
+        uint32_t chk_off = (uint32_t)cv;
+        uint8_t ck; memcpy(&ck, cage + chk_off, 1);
+        if (__builtin_expect(ck != CELL_UPVAL_CELL, 0)) {
             vm->fp = fp; vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR;
         }
         uint32_t sv = pack_sv(vm, fp, &cage, regs[val_r]);

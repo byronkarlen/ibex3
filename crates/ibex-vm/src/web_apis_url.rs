@@ -214,9 +214,20 @@ fn url_ctor(vm: &mut Vm, argc: usize, r_a0: usize, r_a1: usize) -> Result<Value,
     if argc == 0 {
         return Err(vm.make_type_error("Invalid URL"));
     }
-    let input = value_to_string_rust(vm, vm.root_at(r_a0));
+    let input = to_string_val(vm, vm.root_at(r_a0))?;
     let a1 = vm.root_at(r_a1);
-    let base = (!a1.is_undefined()).then(|| value_to_string_rust(vm, a1));
+    let base = if a1.is_undefined() {
+        None
+    } else {
+        Some(to_string_val(vm, a1)?)
+    };
+    let total_len = input
+        .len()
+        .saturating_add(base.as_deref().map_or(0, str::len));
+    charge_bytes_fuel(vm, total_len)?;
+    if total_len > vm.heap.max_heap_bytes / 4 {
+        return Err(heap_full(vm));
+    }
     let parsed = parse_url_str(&input, base.as_deref())
         .map_err(|_| vm.make_type_error(&format!("Invalid URL: {input}")))?;
 
@@ -276,12 +287,12 @@ fn url_to_string(vm: &mut Vm, r_this: usize) -> Result<Value, Value> {
         return Err(vm.make_type_error("Illegal invocation"));
     }
     let a_sp = vm.roots.atoms.intern("searchParams");
-    let sp_val = get_prop_by_atom(vm, vm.root_at(r_this), a_sp);
+    let sp_val = get_prop_result(vm, vm.root_at(r_this), a_sp, None)?;
     let qs = if sp_val.is_object() {
         let r_sp = vm.push_root(sp_val);
         let q = if host_record(vm, sp_val, USP_RECORD).is_some() {
-            let pairs = read_pairs(vm, r_sp, USP_RECORD)?;
-            let s = serialize_query_pairs(&pairs);
+            let pairs = read_pairs(vm, r_sp, USP_RECORD).inspect_err(|_| vm.pop_roots(r_sp))?;
+            let s = serialize_query_pairs_checked(vm, &pairs).inspect_err(|_| vm.pop_roots(r_sp))?;
             if s.is_empty() {
                 String::new()
             } else {
@@ -296,16 +307,16 @@ fn url_to_string(vm: &mut Vm, r_this: usize) -> Result<Value, Value> {
         String::new()
     };
     let a_href = vm.roots.atoms.intern("href");
-    let href_val = get_prop_by_atom(vm, vm.root_at(r_this), a_href);
-    let mut href = value_to_string_rust(vm, href_val);
+    let href_val = get_prop_result(vm, vm.root_at(r_this), a_href, None)?;
+    let mut href = to_string_val(vm, href_val)?;
     if !qs.is_empty() {
         let a_search = vm.roots.atoms.intern("search");
-        let cur_search_v = get_prop_by_atom(vm, vm.root_at(r_this), a_search);
-        let cur_search = value_to_string_rust(vm, cur_search_v);
+        let cur_search_v = get_prop_result(vm, vm.root_at(r_this), a_search, None)?;
+        let cur_search = to_string_val(vm, cur_search_v)?;
         if cur_search != qs {
             let a_hash = vm.roots.atoms.intern("hash");
-            let hash_v = get_prop_by_atom(vm, vm.root_at(r_this), a_hash);
-            let hash = value_to_string_rust(vm, hash_v);
+            let hash_v = get_prop_result(vm, vm.root_at(r_this), a_hash, None)?;
+            let hash = to_string_val(vm, hash_v)?;
             let base = href.split(&['?', '#'][..]).next().unwrap_or(&href);
             href = format!("{base}{qs}{hash}");
         }
@@ -318,9 +329,20 @@ fn url_can_parse(vm: &mut Vm, argc: usize, r_a0: usize, r_a1: usize) -> Result<V
     if argc == 0 {
         return Ok(Value::FALSE);
     }
-    let input = value_to_string_rust(vm, vm.root_at(r_a0));
+    let input = to_string_val(vm, vm.root_at(r_a0))?;
     let a1 = vm.root_at(r_a1);
-    let base = (!a1.is_undefined()).then(|| value_to_string_rust(vm, a1));
+    let base = if a1.is_undefined() {
+        None
+    } else {
+        Some(to_string_val(vm, a1)?)
+    };
+    let total_len = input
+        .len()
+        .saturating_add(base.as_deref().map_or(0, str::len));
+    charge_bytes_fuel(vm, total_len)?;
+    if total_len > vm.heap.max_heap_bytes / 4 {
+        return Err(heap_full(vm));
+    }
     Ok(Value::from_bool(
         parse_url_str(&input, base.as_deref()).is_ok(),
     ))
@@ -350,8 +372,8 @@ fn headers_ctor(vm: &mut Vm, r_init: usize) -> Result<Value, Value> {
 }
 
 fn headers_append(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Result<Value, Value> {
-    let k = value_to_string_rust(vm, vm.root_at(r_a0)).to_ascii_lowercase();
-    let v = value_to_string_rust(vm, vm.root_at(r_a1)).trim().to_owned();
+    let k = to_string_val(vm, vm.root_at(r_a0))?.to_ascii_lowercase();
+    let v = to_string_val(vm, vm.root_at(r_a1))?.trim().to_owned();
     let mut pairs = read_pairs(vm, r_this, HDR_RECORD)?;
     pairs.push((k, v));
     write_pairs(vm, r_this, HDR_RECORD, &pairs)?;
@@ -359,8 +381,8 @@ fn headers_append(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Resul
 }
 
 fn headers_set(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Result<Value, Value> {
-    let k = value_to_string_rust(vm, vm.root_at(r_a0)).to_ascii_lowercase();
-    let v = value_to_string_rust(vm, vm.root_at(r_a1)).trim().to_owned();
+    let k = to_string_val(vm, vm.root_at(r_a0))?.to_ascii_lowercase();
+    let v = to_string_val(vm, vm.root_at(r_a1))?.trim().to_owned();
     let mut pairs = read_pairs(vm, r_this, HDR_RECORD)?;
     pairs.retain(|(ek, _)| ek != &k);
     pairs.push((k, v));
@@ -369,7 +391,7 @@ fn headers_set(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Result<V
 }
 
 fn headers_delete(vm: &mut Vm, r_this: usize, r_a0: usize) -> Result<Value, Value> {
-    let k = value_to_string_rust(vm, vm.root_at(r_a0)).to_ascii_lowercase();
+    let k = to_string_val(vm, vm.root_at(r_a0))?.to_ascii_lowercase();
     let mut pairs = read_pairs(vm, r_this, HDR_RECORD)?;
     pairs.retain(|(ek, _)| ek != &k);
     write_pairs(vm, r_this, HDR_RECORD, &pairs)?;
@@ -377,7 +399,7 @@ fn headers_delete(vm: &mut Vm, r_this: usize, r_a0: usize) -> Result<Value, Valu
 }
 
 fn headers_get(vm: &mut Vm, r_this: usize, r_a0: usize) -> Result<Value, Value> {
-    let k = value_to_string_rust(vm, vm.root_at(r_a0)).to_ascii_lowercase();
+    let k = to_string_val(vm, vm.root_at(r_a0))?.to_ascii_lowercase();
     let pairs = read_pairs(vm, r_this, HDR_RECORD)?;
     let vals: Vec<&str> = pairs
         .iter()
@@ -393,7 +415,7 @@ fn headers_get(vm: &mut Vm, r_this: usize, r_a0: usize) -> Result<Value, Value> 
 }
 
 fn headers_has(vm: &mut Vm, r_this: usize, r_a0: usize) -> Result<Value, Value> {
-    let k = value_to_string_rust(vm, vm.root_at(r_a0)).to_ascii_lowercase();
+    let k = to_string_val(vm, vm.root_at(r_a0))?.to_ascii_lowercase();
     let pairs = read_pairs(vm, r_this, HDR_RECORD)?;
     Ok(Value::from_bool(pairs.iter().any(|(ek, _)| ek == &k)))
 }

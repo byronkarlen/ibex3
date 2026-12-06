@@ -41,21 +41,31 @@ static __attribute__((noinline)) int ibex_try_mega_get(
             return 1;
         }
     } else if (kind == PIC_OWN_OVERFLOW && __builtin_expect((meta >> 16) == me->aux_u32, 1)) {
-        uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
-        uint32_t sv; memcpy(&sv, cage + ov_off + 16 + sl * 4u, 4);
-        *out_val = unpack_sv(cage, sv);
-        return 1;
+        uint32_t ov_off, ov_len; memcpy(&ov_off, obj + 8, 4);
+        if (__builtin_expect(ov_off != 0u, 1)) {
+            memcpy(&ov_len, cage + ov_off + 8, 4);
+            if (__builtin_expect(sl < ov_len, 1)) {
+                uint32_t sv; memcpy(&sv, cage + ov_off + 16 + (size_t)sl * 4u, 4);
+                *out_val = unpack_sv(cage, sv);
+                return 1;
+            }
+        }
     } else if (kind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
         const uint8_t *holder = cage + me->aux_u32;
         uint32_t sv; memcpy(&sv, holder + 16 + sl * 4u, 4);
         *out_val = unpack_sv(cage, sv);
         return 1;
     } else if (kind == PIC_PROTO_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-        uint32_t ov_off, sv;
+        uint32_t ov_off, ov_len, sv;
         memcpy(&ov_off, cage + me->aux_u32 + 8, 4);
-        memcpy(&sv, cage + ov_off + 16 + sl * 4u, 4);
-        *out_val = unpack_sv(cage, sv);
-        return 1;
+        if (__builtin_expect(ov_off != 0u, 1)) {
+            memcpy(&ov_len, cage + ov_off + 8, 4);
+            if (__builtin_expect(sl < ov_len, 1)) {
+                memcpy(&sv, cage + ov_off + 16 + (size_t)sl * 4u, 4);
+                *out_val = unpack_sv(cage, sv);
+                return 1;
+            }
+        }
     } else if (kind == PIC_ABSENT && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
         *out_val = ETAG_UNDEFINED;
         return 1;
@@ -114,8 +124,14 @@ static __attribute__((noinline)) int ibex_try_getter_entry(
         if ((meta >> 16) >= 3u) {
             uint32_t sv0, sv2; memcpy(&sv0, obj + 16, 4); memcpy(&sv2, obj + 24, 4);
             if ((sv0 & STAG_MASK) == STAG_OBJECT) {
-                const uint8_t *ab_dp; memcpy(&ab_dp, cage + (sv0 & ~7u) + 16, sizeof(ab_dp));
-                if (ab_dp != NULL) { *out_val = unpack_sv(cage, sv2); return 1; }
+                const uint8_t *ab = cage + (sv0 & ~7u);
+                uint32_t ab_meta, ab_ept;
+                memcpy(&ab_meta, ab, 4);
+                memcpy(&ab_ept, ab + 16, 4);
+                if (ab_ept != 0u && (ab_meta & FLAG_AB_RESIZABLE) == 0u) {
+                    *out_val = unpack_sv(cage, sv2);
+                    return 1;
+                }
             }
         }
     }
@@ -234,7 +250,9 @@ static __attribute__((noinline)) int ibex_try_array_push_empty_sv(
     uint32_t noff = vm->nursery_ptr; vm->nursery_ptr = noff + 32u;
     uint8_t *nst = cage + noff;
     uint64_t nh0 = (uint64_t)CELL_SV_ARRAY | (4ull << 32), nh1 = 1ull;
-    memcpy(nst, &nh0, 8); memcpy(nst + 8, &nh1, 8); memcpy(nst + 16, &sv, 4);
+    uint64_t nh2 = (uint64_t)sv | ((uint64_t)SV_EMPTY << 32);
+    uint64_t nh3 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
+    memcpy(nst, &nh0, 8); memcpy(nst + 8, &nh1, 8); memcpy(nst + 16, &nh2, 8); memcpy(nst + 24, &nh3, 8);
     uint32_t nmeta = (meta & 0xffffu) | (1u << 16), one = 1u;
     memcpy(ar, &nmeta, 4); memcpy(ar + 4, &one, 4); memcpy(ar + 12, &noff, 4);
     check_write_barrier(vm, cage, arr_off, noff);
@@ -297,6 +315,8 @@ static __attribute__((noinline)) int ibex_try_construct_fast(
     uint32_t psv; memcpy(&psv, pr + 16 + (size_t)pslot * 4u, 4);
     uint64_t proto_v = unpack_sv(cage, psv);
     if (__builtin_expect((proto_v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    uint8_t proto_kind; memcpy(&proto_kind, cage + (uint32_t)proto_v, 1);
+    if (__builtin_expect(proto_kind != CELL_OBJECT, 0)) return 0;
     uint32_t fn_id = (uint32_t)(cl_hdr >> 32);
     if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
     FuncExecMeta *fm = &vm->funcs[fn_id];
@@ -608,7 +628,8 @@ L_handle_throw: {
     const uint8_t *_hip = ibex_slow_throw(vm, vm->exception);
     if (!_hip) return vm->status;
     fp = vm->fp; regs = fp->regs; ics = vm->funcs[fp->fn_id].ics; cage = vm->cage_base;
-    if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(_hip); }
+    budget = vm->fuel_budget_left;
+    if (__builtin_expect(budget == 0u || --budget == 0u, 0)) { REFILL_BUDGET_AT(_hip); }
     NEXT_AT(_hip);
 }
 L_refill_budget: {

@@ -555,12 +555,12 @@ export function init(bridge, streamsInternal) {
     get [Symbol.toStringTag]() { return "FormData"; }
   }
 
-  globalThis.Headers = Headers;
   globalThis.Blob = Blob;
   globalThis.File = File;
   globalThis.FormData = FormData;
 
   return {
+    Headers,
     headersCheckBrand,
     headersSetGuard,
     headersIsImmutable,

@@ -64,18 +64,18 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "    if (__builtin_expect(kd == PIC_OWN_INLINE, 1)) {{");
     let _ = writeln!(out, "        if (__builtin_expect(sl < ic, 1)) {{ uint32_t sv; memcpy(&sv, o + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1; }}");
     let _ = writeln!(out, "    }} else if (kd == PIC_OWN_OVERFLOW && __builtin_expect(ic == me->aux_u32, 1)) {{");
-    let _ = writeln!(out, "        uint32_t ov, sv; memcpy(&ov, o + 8, 4); memcpy(&sv, cage + ov + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
+    let _ = writeln!(out, "        uint32_t ov, ovl; memcpy(&ov, o + 8, 4); if (ov != 0u) {{ memcpy(&ovl, cage + ov + 8, 4); if (sl < ovl) {{ uint32_t sv; memcpy(&sv, cage + ov + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1; }} }}");
     let _ = writeln!(out, "    }} else if (kd == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
     let _ = writeln!(out, "        uint32_t sv; memcpy(&sv, cage + me->aux_u32 + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
     let _ = writeln!(out, "    }} else if (kd == PIC_PROTO_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
-    let _ = writeln!(out, "        uint32_t ov, sv; memcpy(&ov, cage + me->aux_u32 + 8, 4); memcpy(&sv, cage + ov + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
+    let _ = writeln!(out, "        uint32_t ov, ovl, sv; memcpy(&ov, cage + me->aux_u32 + 8, 4); if (ov != 0u) {{ memcpy(&ovl, cage + ov + 8, 4); if (sl < ovl) {{ memcpy(&sv, cage + ov + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1; }} }}");
     let _ = writeln!(out, "    }} else if (kd == PIC_ABSENT && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
     let _ = writeln!(out, "        *out_val = ETAG_UNDEFINED; return 1;");
     let _ = writeln!(out, "    }} else if (kd == PIC_OWN_GETTER || (kd == PIC_PROTO_GETTER && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu))) {{");
     let _ = writeln!(out, "        const uint8_t *h = (kd == PIC_OWN_GETTER) ? o : (cage + me->aux_u32);");
     let _ = writeln!(out, "        uint32_t hm, acc_sv; memcpy(&hm, h, 4); uint32_t hic = hm >> 16;");
     let _ = writeln!(out, "        if (sl < hic) {{ memcpy(&acc_sv, h + 16 + (size_t)sl * 4u, 4); }}");
-    let _ = writeln!(out, "        else {{ uint32_t ov; memcpy(&ov, h + 8, 4); if (ov == 0u) return 0; memcpy(&acc_sv, cage + ov + 16 + (size_t)(sl - hic) * 4u, 4); }}");
+    let _ = writeln!(out, "        else {{ uint32_t ov, ovl; memcpy(&ov, h + 8, 4); if (ov == 0u) return 0; memcpy(&ovl, cage + ov + 8, 4); if (sl - hic >= ovl) return 0; memcpy(&acc_sv, cage + ov + 16 + (size_t)(sl - hic) * 4u, 4); }}");
     let _ = writeln!(out, "        if ((acc_sv & STAG_MASK) == STAG_CELL) {{");
     let _ = writeln!(out, "            uint32_t gsv; memcpy(&gsv, cage + (acc_sv & ~7u) + 16, 4);");
     let _ = writeln!(out, "            if (gsv == SV_UNDEFINED) {{ *out_val = ETAG_UNDEFINED; return 1; }}");
@@ -188,11 +188,11 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                    if (kd == PIC_OWN_INLINE && __builtin_expect(sl < ic, 1)) {{");
     let _ = writeln!(out, "                        uint32_t sv; memcpy(&sv, o + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
     let _ = writeln!(out, "                    }} else if (kd == PIC_OWN_OVERFLOW && __builtin_expect(ic == pic->entries[k].aux_u32, 1)) {{");
-    let _ = writeln!(out, "                        uint32_t ovf; memcpy(&ovf, o + 8, 4); uint32_t sv; memcpy(&sv, cage + ovf + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
+    let _ = writeln!(out, "                        uint32_t ovf, ovl; memcpy(&ovf, o + 8, 4); if (ovf != 0u) {{ memcpy(&ovl, cage + ovf + 8, 4); if (sl < ovl) {{ uint32_t sv; memcpy(&sv, cage + ovf + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1; }} }}");
     let _ = writeln!(out, "                    }} else if (kd == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
     let _ = writeln!(out, "                        uint32_t sv; memcpy(&sv, cage + pic->entries[k].aux_u32 + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
     let _ = writeln!(out, "                    }} else if (kd == PIC_PROTO_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
-    let _ = writeln!(out, "                        uint32_t ovf, sv; memcpy(&ovf, cage + pic->entries[k].aux_u32 + 8, 4); memcpy(&sv, cage + ovf + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1;");
+    let _ = writeln!(out, "                        uint32_t ovf, ovl, sv; memcpy(&ovf, cage + pic->entries[k].aux_u32 + 8, 4); if (ovf != 0u) {{ memcpy(&ovl, cage + ovf + 8, 4); if (sl < ovl) {{ memcpy(&sv, cage + ovf + 16 + (size_t)sl * 4u, 4); *out_val = unpack_sv(cage, sv); return 1; }} }}");
     let _ = writeln!(out, "                    }} else if (kd == PIC_ABSENT && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
     let _ = writeln!(out, "                        *out_val = ETAG_UNDEFINED; return 1;");
     let _ = writeln!(out, "                    }} else if (kd == PIC_OWN_GETTER || (kd == PIC_PROTO_GETTER && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu))) {{");
@@ -401,7 +401,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
         out,
         "static __attribute__((noinline, unused)) int32_t {prefix}_compact_construct(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret) {{"
     );
-    let _ = writeln!(out, "    uint8_t *cage = vm->cage_base;");
+    let _ = writeln!(out, "    (void)pc; uint8_t *cage = vm->cage_base;");
     let _ = writeln!(out, "    if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 48u <= vm->nursery_end && (cv & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
     let _ = writeln!(out, "        const uint8_t *cl = cage + (uint32_t)cv; uint64_t cw0; memcpy(&cw0, cl, 8);");
     let _ = writeln!(out, "        if (__builtin_expect((uint8_t)cw0 == CELL_CLOSURE, 1)) {{");
@@ -412,7 +412,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                if (psh != 0u) {{ if (vm->ctor_proto_shapes[0] == psh) psl = vm->ctor_proto_slots[0]; else if (vm->ctor_proto_shapes[1] == psh) psl = vm->ctor_proto_slots[1]; else if (vm->ctor_proto_shapes[2] == psh) psl = vm->ctor_proto_slots[2]; else if (vm->ctor_proto_shapes[3] == psh) psl = vm->ctor_proto_slots[3]; }}");
     let _ = writeln!(out, "                if (__builtin_expect(psl < (pm >> 16), 1)) {{");
     let _ = writeln!(out, "                    uint32_t psv; memcpy(&psv, pr + 16 + (size_t)psl * 4u, 4); uint64_t proto_v = unpack_sv(cage, psv);");
-    let _ = writeln!(out, "                    if (__builtin_expect((proto_v & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
+    let _ = writeln!(out, "                    if (__builtin_expect((proto_v & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)proto_v] == CELL_OBJECT, 1)) {{");
     let _ = writeln!(out, "                        uint32_t cfid = (uint32_t)(cw0 >> 32);");
     let _ = writeln!(out, "                        if (__builtin_expect(cfid < vm->num_funcs && vm->funcs[cfid].code != NULL && vm->aot_depth < IBEX_AOT_MAX_DEPTH, 1)) {{");
     let _ = writeln!(out, "                            FuncExecMeta *cfm = &vm->funcs[cfid];");
@@ -965,7 +965,8 @@ pub(crate) fn emit_array_push(
     let _ = writeln!(out, "                      if (pack_sv_noalloc(r{val}, &_sv)) {{");
     let _ = writeln!(out, "                          uint32_t _noff = vm->nursery_ptr; vm->nursery_ptr = _noff + 32u; uint8_t *_nst = cage + _noff;");
     let _ = writeln!(out, "                          uint64_t _nh0 = (uint64_t)CELL_SV_ARRAY | (4ull << 32), _nh1 = 1ull;");
-    let _ = writeln!(out, "                          memcpy(_nst, &_nh0, 8); memcpy(_nst + 8, &_nh1, 8); memcpy(_nst + 16, &_sv, 4);");
+    let _ = writeln!(out, "                          uint64_t _nh2 = (uint64_t)_sv | ((uint64_t)SV_EMPTY << 32), _nh3 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);");
+    let _ = writeln!(out, "                          memcpy(_nst, &_nh0, 8); memcpy(_nst + 8, &_nh1, 8); memcpy(_nst + 16, &_nh2, 8); memcpy(_nst + 24, &_nh3, 8);");
     let _ = writeln!(out, "                          uint32_t _nm = (_m & 0xffffu) | (1u << 16), _one = 1u;");
     let _ = writeln!(out, "                          memcpy(_ar, &_nm, 4); memcpy(_ar + 4, &_one, 4); memcpy(_ar + 12, &_noff, 4);");
     let _ = writeln!(out, "                          check_write_barrier(vm, cage, (uint32_t)r{arr}, _noff); _hit = 1;");

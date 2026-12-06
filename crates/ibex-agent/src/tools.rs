@@ -250,6 +250,9 @@ pub enum EffectMode {
     StageDryRun,
 }
 
+/// Callback type used to scrub secrets from recorded tool payloads and logs.
+pub type RedactorFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// Shared mutable policy/trace state referenced by bound tool capability closures.
 pub struct ToolRuntimeState {
     pub taint_mask: u64,
@@ -259,6 +262,8 @@ pub struct ToolRuntimeState {
     pub staged_effects: Vec<StagedEffect>,
     pub task_budget: Arc<TaskBudget>,
     pub replay_sink: Option<Arc<Mutex<Vec<ReplayEvent>>>>,
+    pub record_tainted_outputs: bool,
+    pub secret_redactor: Option<RedactorFn>,
 }
 
 impl ToolRuntimeState {
@@ -271,6 +276,8 @@ impl ToolRuntimeState {
             staged_effects: Vec::new(),
             task_budget,
             replay_sink: None,
+            record_tainted_outputs: false,
+            secret_redactor: None,
         }
     }
 
@@ -354,7 +361,14 @@ impl ToolRegistry {
                 )));
             }
 
-            let (seq, effect_mode, current_taint, replay_sink) = {
+            let (
+                seq,
+                effect_mode,
+                current_taint,
+                replay_sink,
+                record_tainted_outputs,
+                secret_redactor,
+            ) = {
                 let mut st = state.lock().unwrap();
                 // 1. Check taint policy BEFORE touching external handlers or budgets!
                 if meta.forbids_taint != 0 && (st.taint_mask & meta.forbids_taint) != 0 {
@@ -443,15 +457,29 @@ impl ToolRegistry {
                 }
                 let seq = st.next_seq;
                 st.next_seq += 1;
-                (seq, st.effect_mode, st.taint_mask, st.replay_sink.clone())
+                // Latch taint BEFORE invoking the handler so re-entrant JS callbacks inside a
+                // tool handler can never observe an untainted mask!
+                st.taint_mask |= meta.taints;
+                (
+                    seq,
+                    st.effect_mode,
+                    st.taint_mask,
+                    st.replay_sink.clone(),
+                    st.record_tainted_outputs,
+                    st.secret_redactor.clone(),
+                )
             };
             let _ = (effect_mode, current_taint);
 
             if let Some(ref sink) = replay_sink {
+                let mut rec_args = ReplayValue::from_json(&json_arg);
+                if let Some(ref red) = secret_redactor {
+                    rec_args = rec_args.redact_strings(red.as_ref());
+                }
                 sink.lock().unwrap().push(ReplayEvent::CapInvoke {
                     seq,
                     tool: meta.name.clone(),
-                    args: ReplayValue::from_json(&json_arg),
+                    args: rec_args,
                 });
             }
 
@@ -476,10 +504,19 @@ impl ToolRegistry {
                         });
                     }
                     if let Some(ref sink) = replay_sink {
+                        let rec_val = if meta.taints != 0 && !record_tainted_outputs {
+                            ReplayValue::String("[REDACTED:TAINTED]".into())
+                        } else {
+                            let rv = ReplayValue::from_json(&out_json);
+                            match secret_redactor {
+                                Some(ref red) => rv.redact_strings(red.as_ref()),
+                                None => rv,
+                            }
+                        };
                         sink.lock().unwrap().push(ReplayEvent::SyncCapReturn {
                             seq,
                             ok: true,
-                            value: ReplayValue::from_json(&out_json),
+                            value: rec_val,
                         });
                     }
                     json_to_js(vm, &out_json).map_err(|e| vm.make_type_error(&e))
@@ -541,10 +578,17 @@ impl ToolRegistry {
                         }
                     };
                     if let Some(ref sink) = replay_sink {
+                        let rec_err = if meta.taints != 0 && !record_tainted_outputs {
+                            "[REDACTED:TAINTED]".to_owned()
+                        } else if let Some(ref red) = secret_redactor {
+                            red(&err_msg)
+                        } else {
+                            err_msg
+                        };
                         sink.lock().unwrap().push(ReplayEvent::SyncCapReturn {
                             seq,
                             ok: false,
-                            value: ReplayValue::String(err_msg),
+                            value: ReplayValue::String(rec_err),
                         });
                     }
                     Err(js_err)

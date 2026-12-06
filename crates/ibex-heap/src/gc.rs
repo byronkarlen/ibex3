@@ -904,7 +904,9 @@ impl Heap {
             if hdr.kind() == Some(CellKind::NativeFn) {
                 let nf = unsafe { &mut *(p as *mut NativeFnCell) };
                 roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
-                if nf.header.aux() != 0 { roots.on_live_host_cap(nf.bound_cap, nf.header.aux()); }
+                if nf.header.aux() != 0 {
+                    roots.on_live_host_cap(nf.header.extra, nf.bound_cap, nf.header.aux());
+                }
             }
             tscan += align8(cell_sz) as u32;
         }
@@ -1180,7 +1182,9 @@ impl Heap {
             if hdr.kind() == Some(CellKind::NativeFn) {
                 let nf = unsafe { &mut *(p as *mut NativeFnCell) };
                 roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
-                if nf.header.aux() != 0 { roots.on_live_host_cap(nf.bound_cap, nf.header.aux()); }
+                if nf.header.aux() != 0 {
+                    roots.on_live_host_cap(nf.header.extra, nf.bound_cap, nf.header.aux());
+                }
             }
             false
         }

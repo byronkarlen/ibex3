@@ -14,7 +14,7 @@ use crate::descriptor::{is_object_extensible, prevent_extensions};
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_push, delete_prop_by_atom,
     get_prop_by_atom, get_prop_result, has_prop_by_atom, prototype_of, put_own_prop_unchecked,
-    put_prop_with_ic, set_prototype_of,
+    set_prototype_of,
 };
 use crate::string::value_to_bool;
 use crate::vm::{BoundCallback, Vm};
@@ -171,11 +171,14 @@ pub fn proxy_get(
     let h_val = scope.get(h_h);
     let Some(trap) = get_trap(scope.vm(), h_val, "get")? else {
         let t = scope.get(h_t);
+        let r = scope.get(h_r);
         if is_proxy(scope.vm_ref(), t) {
-            let r = scope.get(h_r);
             return proxy_get(scope.vm(), t.as_ptr().unwrap(), atom, r);
         }
-        return get_prop_result(scope.vm(), t, atom, None);
+        let kv = key_val_from_atom(scope.vm(), atom)?;
+        let t = scope.get(h_t);
+        let r = scope.get(h_r);
+        return builtin_reflect(scope.vm(), 0, &[t, kv, r]);
     };
     let h_trap = scope.root(trap);
     let key_v = key_val_from_atom(scope.vm(), atom)?;
@@ -242,14 +245,16 @@ pub fn proxy_set(
     let Some(trap) = get_trap(scope.vm(), hv, "set")? else {
         let tv = scope.get(h_t);
         let vv = scope.get(h_v);
+        let rv = scope.get(h_r);
         if is_proxy(scope.vm_ref(), tv) {
-            let rv = scope.get(h_r);
             return proxy_set(scope.vm(), tv.as_ptr().unwrap(), atom, vv, rv);
         }
-        return match put_prop_with_ic(scope.vm(), tv, atom, vv, None) {
-            Ok(()) => Ok(true),
-            Err(_) => Ok(false),
-        };
+        let kv = key_val_from_atom(scope.vm(), atom)?;
+        let tv = scope.get(h_t);
+        let vv = scope.get(h_v);
+        let rv = scope.get(h_r);
+        let ok = builtin_reflect(scope.vm(), 1, &[tv, kv, vv, rv])?;
+        return Ok(ok.as_bool().unwrap_or(false));
     };
     let h_trap = scope.root(trap);
     let key_v = key_val_from_atom(scope.vm(), atom)?;
@@ -627,6 +632,99 @@ pub fn proxy_prevent_extensions(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<boo
     Ok(ok)
 }
 
+/// ES2024 `ValidateAndApplyPropertyDescriptor` compatibility check for Proxy invariants
+/// (`[[DefineOwnProperty]]` §10.5.6 and `[[GetOwnProperty]]` §10.5.5) when `targetDesc` is non-configurable.
+fn check_non_config_desc_compatible(
+    vm: &mut Vm,
+    desc: Value,
+    td: Value,
+    trap_name: &str,
+) -> Result<(), Value> {
+    let mut scope = vm.root_scope();
+    let h_d = scope.root(desc);
+    let h_td = scope.root(td);
+    let dv = scope.get(h_d);
+    if desc_has_prop(scope.vm(), dv, "configurable") && desc_prop_bool(scope.vm(), dv, "configurable")
+    {
+        return Err(scope.vm().make_type_error(&format!(
+            "'{trap_name}' on proxy: incompatible configurable descriptor for non-configurable property"
+        )));
+    }
+    let dv = scope.get(h_d);
+    let tdv = scope.get(h_td);
+    if desc_has_prop(scope.vm(), dv, "enumerable")
+        && desc_prop_bool(scope.vm(), dv, "enumerable")
+            != desc_prop_bool(scope.vm(), tdv, "enumerable")
+    {
+        return Err(scope.vm().make_type_error(&format!(
+            "'{trap_name}' on proxy: incompatible enumerable descriptor for non-configurable property"
+        )));
+    }
+    let dv = scope.get(h_d);
+    let tdv = scope.get(h_td);
+    let d_is_acc = desc_has_prop(scope.vm(), dv, "get") || desc_has_prop(scope.vm(), dv, "set");
+    let d_is_data =
+        desc_has_prop(scope.vm(), dv, "value") || desc_has_prop(scope.vm(), dv, "writable");
+    let t_is_acc = desc_has_prop(scope.vm(), tdv, "get") || desc_has_prop(scope.vm(), tdv, "set");
+    if (d_is_acc || d_is_data) && (d_is_acc != t_is_acc) {
+        return Err(scope.vm().make_type_error(&format!(
+            "'{trap_name}' on proxy: accessor/data kind mismatch for non-configurable property"
+        )));
+    }
+    if !t_is_acc {
+        let tdv = scope.get(h_td);
+        let t_writable = desc_prop_bool(scope.vm(), tdv, "writable");
+        if !t_writable {
+            let dv = scope.get(h_d);
+            if desc_has_prop(scope.vm(), dv, "writable")
+                && desc_prop_bool(scope.vm(), dv, "writable")
+            {
+                return Err(scope.vm().make_type_error(&format!(
+                    "'{trap_name}' on proxy: incompatible writable descriptor for non-configurable property"
+                )));
+            }
+            let dv = scope.get(h_d);
+            if desc_has_prop(scope.vm(), dv, "value") {
+                let a_val = scope.vm().roots.atoms.intern("value");
+                let d_val = get_prop_by_atom(scope.vm(), dv, a_val);
+                let tdv = scope.get(h_td);
+                let t_val = get_prop_by_atom(scope.vm(), tdv, a_val);
+                if !same_value(scope.vm_ref(), d_val, t_val) {
+                    return Err(scope.vm().make_type_error(&format!(
+                        "'{trap_name}' on proxy: incompatible value for non-writable non-configurable property"
+                    )));
+                }
+            }
+        }
+    } else {
+        let dv = scope.get(h_d);
+        if desc_has_prop(scope.vm(), dv, "get") {
+            let a_get = scope.vm().roots.atoms.intern("get");
+            let d_get = get_prop_by_atom(scope.vm(), dv, a_get);
+            let tdv = scope.get(h_td);
+            let t_get = get_prop_by_atom(scope.vm(), tdv, a_get);
+            if !same_value(scope.vm_ref(), d_get, t_get) {
+                return Err(scope.vm().make_type_error(&format!(
+                    "'{trap_name}' on proxy: incompatible getter for non-configurable accessor"
+                )));
+            }
+        }
+        let dv = scope.get(h_d);
+        if desc_has_prop(scope.vm(), dv, "set") {
+            let a_set = scope.vm().roots.atoms.intern("set");
+            let d_set = get_prop_by_atom(scope.vm(), dv, a_set);
+            let tdv = scope.get(h_td);
+            let t_set = get_prop_by_atom(scope.vm(), tdv, a_set);
+            if !same_value(scope.vm_ref(), d_set, t_set) {
+                return Err(scope.vm().make_type_error(&format!(
+                    "'{trap_name}' on proxy: incompatible setter for non-configurable accessor"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// ES2024 §10.5.6 `[[DefineOwnProperty]](P, Desc)`
 pub fn proxy_define_property(
     vm: &mut Vm,
@@ -692,19 +790,23 @@ pub fn proxy_define_property(
             ));
         }
         if !t_config {
-            let setting_config = desc_has_prop(scope.vm(), dv, "configurable")
-                && desc_prop_bool(scope.vm(), dv, "configurable");
-            if setting_config {
+            let dv = scope.get(h_desc);
+            let td = scope.get(h_td);
+            check_non_config_desc_compatible(scope.vm(), dv, td, "defineProperty")?;
+            // ES2024 §10.5.6 step 16.c: non-configurable writable target cannot be redefined
+            // with `writable: false` unless `configurable: false` was also explicitly requested.
+            let dv = scope.get(h_desc);
+            let td = scope.get(h_td);
+            let t_is_acc =
+                desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
+            if !setting_non_config
+                && !t_is_acc
+                && desc_prop_bool(scope.vm(), td, "writable")
+                && desc_has_prop(scope.vm(), dv, "writable")
+                && !desc_prop_bool(scope.vm(), dv, "writable")
+            {
                 return Err(scope.vm().make_type_error(
-                    "'defineProperty' on proxy: incompatible descriptor for non-configurable property",
-                ));
-            }
-            let t_writable = desc_prop_bool(scope.vm(), td, "writable");
-            let setting_writable = desc_has_prop(scope.vm(), dv, "writable")
-                && desc_prop_bool(scope.vm(), dv, "writable");
-            if !t_writable && setting_writable {
-                return Err(scope.vm().make_type_error(
-                    "'defineProperty' on proxy: incompatible writable descriptor for non-configurable property",
+                    "'defineProperty' on proxy: trap returned truish for setting non-writable on non-configurable writable target property",
                 ));
             }
         }
@@ -942,7 +1044,7 @@ pub fn proxy_get_own_prop_desc(
         }
         return Ok(Value::UNDEFINED);
     }
-    // Check trap result invariants and normalize descriptor fields
+    // Check trap result invariants (ES2024 §10.5.5 steps 14-19)
     let res_config = desc_prop_bool(scope.vm(), res, "configurable");
     let tv = scope.get(h_t);
     let extensible = target_is_extensible(scope.vm(), tv)?;
@@ -953,10 +1055,35 @@ pub fn proxy_get_own_prop_desc(
                 "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable or non-extensible property that does not exist on target",
             ));
         }
-    } else if !res_config && desc_prop_bool(scope.vm(), td, "configurable") {
-        return Err(scope.vm().make_type_error(
-            "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable for configurable target property",
-        ));
+    } else {
+        let t_config = desc_prop_bool(scope.vm(), td, "configurable");
+        if !res_config && t_config {
+            return Err(scope.vm().make_type_error(
+                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable for configurable target property",
+            ));
+        }
+        if !t_config {
+            let res = scope.get(h_res);
+            let td = scope.get(h_td);
+            check_non_config_desc_compatible(scope.vm(), res, td, "getOwnPropertyDescriptor")?;
+            // ES2024 §10.5.5 step 19: non-configurable non-writable resultDesc incompatible with writable targetDesc.
+            let res = scope.get(h_res);
+            let td = scope.get(h_td);
+            let res_is_acc =
+                desc_has_prop(scope.vm(), res, "get") || desc_has_prop(scope.vm(), res, "set");
+            let t_is_acc =
+                desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
+            if !res_config
+                && !res_is_acc
+                && !desc_prop_bool(scope.vm(), res, "writable")
+                && !t_is_acc
+                && desc_prop_bool(scope.vm(), td, "writable")
+            {
+                return Err(scope.vm().make_type_error(
+                    "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable non-writable for writable target property",
+                ));
+            }
+        }
     }
     Ok(scope.get(h_res))
 }

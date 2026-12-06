@@ -9,9 +9,11 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+ibex-aot = { path = "../crates/ibex-aot" }
 ibex-bc = { path = "../crates/ibex-bc" }
 ibex-compile = { path = "../crates/ibex-compile" }
 ibex-heap = { path = "../crates/ibex-heap" }
+ibex-native-abi = { path = "../crates/ibex-native-abi" }
 ibex-seam = { path = "../crates/ibex-seam" }
 ibex-value = { path = "../crates/ibex-value" }
 ibex-vm = { path = "../crates/ibex-vm" }
@@ -55,6 +57,20 @@ bench = false
 [[bin]]
 name = "fuzz_web_seam"
 path = "fuzz_targets/fuzz_web_seam.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_native_abi"
+path = "fuzz_targets/fuzz_native_abi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_aot_verify"
+path = "fuzz_targets/fuzz_aot_verify.rs"
 test = false
 doc = false
 bench = false

@@ -984,3 +984,134 @@ pub fn dispatch(
         _ => Ok(Value::UNDEFINED),
     }
 }
+
+/// Returns `true` iff `ip` is a globally routable public unicast IP address (rejecting loopback,
+/// RFC 1918 private networks, CGNAT `100.64.0.0/10`, link-local / cloud metadata `169.254.0.0/16`,
+/// unspecified, broadcast, multicast, documentation, IPv6 ULA `fc00::/7`, IPv6 link-local
+/// `fe80::/10`, and IPv4-mapped / NAT64 / 6to4 embeddings of non-public IPv4 addresses).
+pub fn is_public_unicast_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_public_unicast_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_unicast_ipv4(mapped);
+            }
+            let segs = v6.segments();
+            // Well-known NAT64 prefix 64:ff9b::/96 or local NAT64 64:ff9b:1::/48 -> check embedded IPv4.
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return is_public_unicast_ipv4(embedded);
+            }
+            // 6to4 2002::/16 embeds IPv4 in segments[1..=2].
+            if segs[0] == 0x2002 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    segs[1] as u8,
+                    (segs[2] >> 8) as u8,
+                    segs[2] as u8,
+                );
+                return is_public_unicast_ipv4(embedded);
+            }
+            // Deprecated IPv4-compatible ::w.x.y.z (0:0:0:0:0:0:x:y) and IPv4-translated ::ffff:0:0/96
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] || segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+                return false;
+            }
+            // Unspecified, loopback, multicast, ULA (fc00::/7), link-local (fe80::/10),
+            // site-local (fec0::/10), documentation (2001:db8::/32), Teredo (2001::/32),
+            // discard-only (100::/64).
+            if v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+                || (segs[0] == 0x2001 && (segs[1] == 0x0db8 || segs[1] == 0x0000))
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+            {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+fn is_public_unicast_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _d] = v4.octets();
+    if a == 0 // 0.0.0.0/8 unspecified / "this network"
+        || a == 10 // 10.0.0.0/8 RFC 1918
+        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 CGNAT RFC 6598
+        || a == 127 // 127.0.0.0/8 loopback
+        || (a == 169 && b == 254) // 169.254.0.0/16 link-local & cloud metadata IMDS
+        || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 RFC 1918
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1
+        || (a == 192 && b == 168) // 192.168.0.0/16 RFC 1918
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 TEST-NET-3
+        || a >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+    {
+        return false;
+    }
+    true
+}
+
+/// Validate a guest-supplied outbound URL (`fetch` / `WebSocket`) against common SSRF vectors:
+/// - Restricts scheme to `http`, `https`, `ws`, or `wss`.
+/// - Rejects empty hostnames, `localhost`, `*.localhost`, `*.local`, `*.internal`, `*.home.arpa`,
+///   and cloud metadata hostnames (`metadata.google.internal`, `metadata.goog`).
+/// - Parses canonical IPv4 and bracketed IPv6 literals and enforces [`is_public_unicast_ip`].
+///
+/// **Host note:** To also prevent DNS-rebinding attacks, outbound host connectors MUST validate
+/// every DNS-resolved `SocketAddr::ip()` with [`is_public_unicast_ip`] immediately before connecting
+/// (and on every HTTP redirect hop).
+pub fn validate_ssrf_safe_url(url_str: &str) -> Result<ParsedUrl, String> {
+    let parsed = ParsedUrl::parse(url_str, None).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(parsed.scheme.as_str(), "http" | "https" | "ws" | "wss") {
+        return Err(format!(
+            "disallowed URL scheme '{}' (only http/https/ws/wss permitted)",
+            parsed.scheme
+        ));
+    }
+    if !parsed.username.is_empty() || !parsed.password.is_empty() {
+        return Err("URL must not contain embedded userinfo credentials".to_owned());
+    }
+    let raw_host = parsed
+        .host
+        .as_deref()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "URL missing hostname".to_owned())?;
+    let host_lc = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lc.is_empty() {
+        return Err("URL has empty hostname".to_owned());
+    }
+    if host_lc == "localhost"
+        || host_lc.ends_with(".localhost")
+        || host_lc.ends_with(".local")
+        || host_lc.ends_with(".internal")
+        || host_lc.ends_with(".home.arpa")
+        || host_lc == "metadata.goog"
+        || host_lc.ends_with(".metadata.goog")
+    {
+        return Err(format!("disallowed internal/local hostname '{raw_host}'"));
+    }
+    if host_lc.starts_with('[') && host_lc.ends_with(']') {
+        let inner = &host_lc[1..host_lc.len() - 1];
+        let v6: std::net::Ipv6Addr = inner
+            .parse()
+            .map_err(|_| format!("invalid IPv6 literal '{raw_host}'"))?;
+        if !is_public_unicast_ip(std::net::IpAddr::V6(v6)) {
+            return Err(format!("disallowed non-public IPv6 address '{raw_host}'"));
+        }
+    } else if let Ok(v4) = host_lc.parse::<std::net::Ipv4Addr>()
+        && !is_public_unicast_ip(std::net::IpAddr::V4(v4))
+    {
+        return Err(format!("disallowed non-public IPv4 address '{raw_host}'"));
+    }
+    Ok(parsed)
+}

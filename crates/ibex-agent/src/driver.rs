@@ -188,6 +188,8 @@ fn timer_native_dispatch(
     }
 }
 
+const MAX_TIMER_ARGS: usize = 32;
+
 fn native_set_timer(vm: &mut Vm, args: &[Value], repeat: bool) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !ibex_vm::proxy::is_callable(vm, cb) {
@@ -201,6 +203,12 @@ fn native_set_timer(vm: &mut Vm, args: &[Value], repeat: bool) -> Result<Value, 
         .unwrap_or(0);
 
     let extra_args = if args.len() > 2 { &args[2..] } else { &[] };
+    if extra_args.len() > MAX_TIMER_ARGS {
+        return Err(vm.make_range_error("maximum virtual timer arguments exceeded (32)"));
+    }
+    if vm.charge_runtime_fuel((extra_args.len() as u64) + 1).is_err() {
+        return Err(Value::UNDEFINED);
+    }
     let res = with_active_driver(vm, |vm, driver| {
         if driver.timers.len() >= MAX_VIRTUAL_TIMERS {
             return Err("maximum concurrent virtual timers exceeded (256)");
@@ -380,7 +388,7 @@ pub fn drive_timers_and_microtasks(
                     return Err(VmError::OutOfMemory);
                 }
                 vm.roots.pending_exception = exc;
-                return Err(VmError::Thrown(vm.format_thrown(exc)));
+                return Err(VmError::Thrown(vm.format_value_inert(exc)));
             }
         }
     }

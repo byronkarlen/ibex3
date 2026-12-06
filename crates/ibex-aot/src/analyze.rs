@@ -387,6 +387,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
     }
     if !handlers.is_empty() {
         needs_fm = true;
+        needs_budget = true;
     }
 
     let (live_in, live_after, pc_to_idx) = compute_liveness(&insts, &handlers, meta.num_regs);

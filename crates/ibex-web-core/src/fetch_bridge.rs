@@ -410,6 +410,14 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
             VmError::Thrown(msg)
         })?;
     let r_di = vm.push_root(data_internal);
+    // Install `Headers` from Rust so it cleanly upgrades `ibex-vm/web-apis`'s lightweight
+    // `Headers` even when workspace feature unification enables `web-apis` under lockdown.
+    let a_headers = vm.roots.atoms.intern("Headers");
+    let headers_ctor = get_prop_by_atom(vm, vm.root_at(r_di), a_headers);
+    if headers_ctor.is_object() {
+        vm.set_global("Headers", headers_ctor)
+            .inspect_err(|_| vm.pop_roots(r_b))?;
+    }
 
     // 3. HTTP tier (Request, Response)
     let ns_http = vm

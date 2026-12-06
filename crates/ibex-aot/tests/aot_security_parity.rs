@@ -152,3 +152,68 @@ console.log([
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
 }
+
+#[test]
+fn aot_backward_exception_handler_charges_fuel_and_terminates() {
+    use ibex_bc::{Emitter, ExceptionHandler, FuncBuild, ModuleBuilder, Opcode};
+
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("backward_exc");
+
+    let mut mb = ModuleBuilder::new();
+    let s_main = mb.intern_string("main");
+    let mut em = Emitter::new();
+    em.emit_u8(Opcode::LoadUndef, 0);
+    em.emit_u8(Opcode::Throw, 0);
+    let code = em.finish();
+    let code_len = code.len() as u32;
+    let fid = mb.add_function(FuncBuild {
+        name_str: s_main,
+        num_regs: 2,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code,
+        handlers: vec![ExceptionHandler {
+            try_start: 0,
+            try_end: code_len,
+            handler_pc: 0,
+            exc_reg: 1,
+            pad: 0,
+        }],
+    });
+    mb.set_entry(fid as u32);
+    let ibc = mb.finish();
+
+    let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(
+        c_src.contains("L_aot_throw") && c_src.contains("ibex_slow_budget"),
+        "expected AOT exception handler dispatch to enforce fuel budget check"
+    );
+
+    let bin = dir.path().join("backward_exc_bin");
+    ibex_aot::compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let out = Command::new(&bin)
+        .args(["--fuel", "200"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "AOT binary must terminate with non-zero status on fuel exhaustion"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("fuel") || stderr.contains("budget") || stderr.contains("Budget"),
+        "expected budget exhaustion error from AOT binary, got stderr: {stderr}"
+    );
+}

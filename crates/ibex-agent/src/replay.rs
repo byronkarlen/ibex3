@@ -9,7 +9,7 @@
 //! @ref LLP 0014.003#23-lossless-async-event-complete-replaybundle-cratesibex-agentsrcreplayrs — ReplayValue, ReplayEvent & ReplayBundle
 
 use crate::json::{JsonValue, json_to_js};
-use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, ObjectCell, TypedArrayCell};
+use ibex_heap::{ArrayBufferCell, BigIntCell, CellHeader, CellKind, ObjectCell, TypedArrayCell};
 use ibex_seam::direct::{
     alloc_uint8_array_from_bytes, new_plain_array, new_plain_object, push_plain_array,
     set_plain_prop,
@@ -27,6 +27,10 @@ pub const REPLAY_FORMAT_VERSION: u32 = 1;
 const MAX_REPLAY_DEPTH: usize = 64;
 const MAX_REPLAY_NODES: usize = 65_536;
 const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REPLAY_BIGINT_LIMBS: usize = 256;
+const MAX_REPLAY_BIGINT_DIGITS: usize = 2_500;
+pub const MAX_REPLAY_HEAP_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_REPLAY_FUEL_BUDGET: u64 = 50_000_000;
 
 struct ReplayBudget {
     remaining_nodes: usize,
@@ -125,7 +129,15 @@ impl ReplayValue {
             return Ok(Self::NumberBits(n.to_bits()));
         }
         if val.is_bigint() {
-            let s = bigint_to_string(vm, val.as_ptr().unwrap(), 10);
+            let ptr = val.as_ptr().unwrap();
+            let bi_hdr = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const BigIntCell)).header };
+            if bi_hdr.aux() == 1 && ((bi_hdr.extra & 0x7fff_ffff) as usize) > MAX_REPLAY_BIGINT_LIMBS
+            {
+                return Err(format!(
+                    "BigInt exceeds ReplayValue limb limit ({MAX_REPLAY_BIGINT_LIMBS})"
+                ));
+            }
+            let s = bigint_to_string(vm, ptr, 10);
             budget.charge_bytes(s.len())?;
             return Ok(Self::BigInt(s));
         }
@@ -206,6 +218,13 @@ impl ReplayValue {
                     return Err("circular Object in ReplayValue".into());
                 }
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
+                let prop_count = vm.shapes.get(sh).prop_count as usize;
+                if prop_count > budget.remaining_nodes {
+                    seen.remove(&ptr.raw());
+                    return Err(format!(
+                        "Object property count {prop_count} exceeds ReplayValue node budget ({MAX_REPLAY_NODES})"
+                    ));
+                }
                 let mut entries = Vec::new();
                 for (atom, desc) in vm.shapes.own_keys_in_order(sh) {
                     if (desc.attrs & PROP_ENUMERABLE) == 0 || (desc.attrs & PROP_ACCESSOR) != 0 {
@@ -214,10 +233,10 @@ impl ReplayValue {
                     if (atom as usize) >= vm.roots.atoms.cells.len() {
                         continue;
                     }
-                    let k = vm.roots.atoms.get_str(atom);
-                    if ibex_vm::collections::is_hidden_prop_key(k) {
+                    if vm.roots.atoms.is_hidden_atom(atom) {
                         continue;
                     }
+                    let k = vm.roots.atoms.get_str(atom);
                     if let Err(e) = budget.charge_bytes(k.len()) {
                         seen.remove(&ptr.raw());
                         return Err(e);
@@ -265,6 +284,11 @@ impl ReplayValue {
             Self::Bool(b) => Ok(Value::from_bool(*b)),
             Self::NumberBits(bits) => Ok(Value::from_f64(f64::from_bits(*bits))),
             Self::BigInt(s) => {
+                if s.len() > MAX_REPLAY_BIGINT_DIGITS {
+                    return Err(format!(
+                        "BigInt string exceeds ReplayValue digit limit ({MAX_REPLAY_BIGINT_DIGITS})"
+                    ));
+                }
                 let bi = BigIntVal::parse_str(s)
                     .map_err(|e| format!("invalid BigInt in ReplayValue '{s}': {e}"))?;
                 alloc_bigint(vm, &bi).map_err(|_| "out of memory".to_owned())
@@ -368,7 +392,37 @@ impl ReplayValue {
         }
     }
 
+    /// Recursively apply `redactor` to all string payloads inside this `ReplayValue`.
+    pub fn redact_strings(&self, redactor: &dyn Fn(&str) -> String) -> Self {
+        match self {
+            Self::String(s) => Self::String(redactor(s)),
+            Self::Array(items) => {
+                Self::Array(items.iter().map(|i| i.redact_strings(redactor)).collect())
+            }
+            Self::Object(entries) => Self::Object(
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.redact_strings(redactor)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
     pub fn from_json_tagged(j: &JsonValue) -> Result<Self, String> {
+        let mut budget = ReplayBudget::new();
+        Self::from_json_tagged_inner(j, 0, &mut budget)
+    }
+
+    fn from_json_tagged_inner(
+        j: &JsonValue,
+        depth: usize,
+        budget: &mut ReplayBudget,
+    ) -> Result<Self, String> {
+        if depth > MAX_REPLAY_DEPTH {
+            return Err("ReplayValue JSON depth exceeded".into());
+        }
+        budget.charge_node()?;
         let tag = j
             .get("t")
             .and_then(JsonValue::as_str)
@@ -390,23 +444,33 @@ impl ReplayValue {
                     .map_err(|_| format!("invalid f64 hex '{hex}'"))?;
                 Ok(Self::NumberBits(bits))
             }
-            "bi" => Ok(Self::BigInt(
-                j.get("v")
+            "bi" => {
+                let s = j
+                    .get("v")
                     .and_then(JsonValue::as_str)
-                    .ok_or("invalid BigInt ReplayValue")?
-                    .to_owned(),
-            )),
-            "s" => Ok(Self::String(
-                j.get("v")
+                    .ok_or("invalid BigInt ReplayValue")?;
+                if s.len() > MAX_REPLAY_BIGINT_DIGITS {
+                    return Err(format!(
+                        "BigInt ReplayValue exceeds digit limit ({MAX_REPLAY_BIGINT_DIGITS})"
+                    ));
+                }
+                budget.charge_bytes(s.len())?;
+                Ok(Self::BigInt(s.to_owned()))
+            }
+            "s" => {
+                let s = j
+                    .get("v")
                     .and_then(JsonValue::as_str)
-                    .ok_or("invalid String ReplayValue")?
-                    .to_owned(),
-            )),
+                    .ok_or("invalid String ReplayValue")?;
+                budget.charge_bytes(s.len())?;
+                Ok(Self::String(s.to_owned()))
+            }
             "by" => {
                 let hex = j
                     .get("v")
                     .and_then(JsonValue::as_str)
                     .ok_or("invalid Bytes ReplayValue")?;
+                budget.charge_bytes(hex.len() / 2)?;
                 Ok(Self::Bytes(hex_decode(hex)?))
             }
             "a" => {
@@ -414,9 +478,14 @@ impl ReplayValue {
                     .get("v")
                     .and_then(JsonValue::as_array)
                     .ok_or("invalid Array ReplayValue")?;
-                let mut out = Vec::with_capacity(arr.len());
+                if arr.len() > budget.remaining_nodes {
+                    return Err(format!(
+                        "Array ReplayValue length exceeds node budget ({MAX_REPLAY_NODES})"
+                    ));
+                }
+                let mut out = Vec::with_capacity(arr.len().min(1024));
                 for item in arr {
-                    out.push(Self::from_json_tagged(item)?);
+                    out.push(Self::from_json_tagged_inner(item, depth + 1, budget)?);
                 }
                 Ok(Self::Array(out))
             }
@@ -425,15 +494,21 @@ impl ReplayValue {
                     .get("v")
                     .and_then(JsonValue::as_array)
                     .ok_or("invalid Object ReplayValue")?;
-                let mut out = Vec::with_capacity(arr.len());
+                if arr.len() > budget.remaining_nodes {
+                    return Err(format!(
+                        "Object ReplayValue length exceeds node budget ({MAX_REPLAY_NODES})"
+                    ));
+                }
+                let mut out = Vec::with_capacity(arr.len().min(1024));
                 for pair in arr {
                     let p = pair.as_array().ok_or("invalid Object entry pair")?;
                     if p.len() != 2 {
                         return Err("Object entry pair must have len 2".into());
                     }
-                    let k = p[0].as_str().ok_or("Object key must be string")?.to_owned();
-                    let v = Self::from_json_tagged(&p[1])?;
-                    out.push((k, v));
+                    let k = p[0].as_str().ok_or("Object key must be string")?;
+                    budget.charge_bytes(k.len())?;
+                    let v = Self::from_json_tagged_inner(&p[1], depth + 1, budget)?;
+                    out.push((k.to_owned(), v));
                 }
                 Ok(Self::Object(out))
             }
@@ -587,6 +662,7 @@ pub struct ReplayBundle {
     pub final_result: Option<ReplayValue>,
     pub final_error: Option<String>,
     pub final_fuel_spent: u64,
+    pub taint_mask: u64,
 }
 
 impl ReplayBundle {
@@ -644,6 +720,10 @@ impl ReplayBundle {
             "finalFuelSpent".into(),
             JsonValue::Number(self.final_fuel_spent as f64),
         );
+        map.insert(
+            "taintMaskHex".into(),
+            JsonValue::String(format!("0x{:x}", self.taint_mask)),
+        );
         JsonValue::Object(map).to_json_string()
     }
 
@@ -660,7 +740,7 @@ impl ReplayBundle {
             .get("events")
             .and_then(JsonValue::as_array)
             .ok_or("missing events array")?;
-        let mut events = Vec::with_capacity(events_arr.len());
+        let mut events = Vec::with_capacity(events_arr.len().min(1024));
         for ev in events_arr {
             events.push(ReplayEvent::from_json(ev)?);
         }
@@ -674,8 +754,30 @@ impl ReplayBundle {
             .map(ToOwned::to_owned);
         let fuel_budget = match j.get("fuelBudget") {
             Some(JsonValue::String(s)) => s.parse::<u64>().map_err(|_| "invalid fuelBudget")?,
-            Some(JsonValue::Number(n)) => *n as u64,
-            _ => u64::MAX,
+            Some(JsonValue::Number(n)) if n.is_finite() && *n >= 0.0 && *n <= (u64::MAX as f64) => {
+                *n as u64
+            }
+            _ => return Err("missing or invalid fuelBudget".into()),
+        };
+        let max_heap_bytes = j
+            .get("maxHeapBytes")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(32 * 1024 * 1024);
+        if max_heap_bytes == 0 || (max_heap_bytes as usize) > MAX_REPLAY_HEAP_BYTES {
+            return Err(format!(
+                "ReplayBundle maxHeapBytes {max_heap_bytes} out of bounds (1..={MAX_REPLAY_HEAP_BYTES})"
+            ));
+        }
+        let taint_mask = match j.get("taintMaskHex") {
+            Some(JsonValue::String(s)) => {
+                let raw = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+                u64::from_str_radix(raw, 16).map_err(|_| "invalid taintMaskHex")?
+            }
+            None | Some(JsonValue::Null) => j
+                .get("taintMask")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            _ => return Err("invalid taintMaskHex".into()),
         };
         Ok(Self {
             format_version,
@@ -707,10 +809,7 @@ impl ReplayBundle {
                 .and_then(JsonValue::as_i64)
                 .unwrap_or(0) as i32,
             fuel_budget,
-            max_heap_bytes: j
-                .get("maxHeapBytes")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(32 * 1024 * 1024) as usize,
+            max_heap_bytes: max_heap_bytes as usize,
             events,
             final_result,
             final_error,
@@ -718,6 +817,7 @@ impl ReplayBundle {
                 .get("finalFuelSpent")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
+            taint_mask,
         })
     }
 }

@@ -1296,11 +1296,16 @@ pub unsafe extern "C" fn ibex_slow_construct(
         } else {
             scope.vm_ref().roots.intrinsics.object_proto
         };
+        let proto_is_plain_obj = proto_val.is_object()
+            && unsafe {
+                (*(scope.vm_ref().heap.ptr_to_raw(proto) as *const CellHeader)).kind()
+                    == Some(CellKind::Object)
+            };
         let Ok(inst) = alloc_object_with_proto(scope.vm(), proto, 8) else {
             scope.vm().state.status = DISPATCH_OOM;
             return Value::UNDEFINED.raw();
         };
-        if proto_val.is_object() {
+        if proto_is_plain_obj {
             let root_sh =
                 unsafe { (*(scope.vm_ref().heap.ptr_to_raw(inst) as *const CellHeader)).extra };
             let cl_live = scope.get(h_callee).as_ptr().unwrap();

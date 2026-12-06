@@ -762,7 +762,9 @@ impl AtomTable {
     pub fn decode_kind(tag: u8, sym_id: u32) -> Option<AtomKind> {
         match tag {
             0 => Some(AtomKind::JsString),
-            1 => Some(AtomKind::Symbol(ibex_value::SymbolId(sym_id))),
+            1 if sym_id <= ibex_value::MAX_SMALL_ID => {
+                Some(AtomKind::Symbol(ibex_value::SymbolId(sym_id)))
+            }
             2 => Some(AtomKind::Internal),
             3 => Some(AtomKind::Private),
             _ => None,
@@ -770,26 +772,48 @@ impl AtomTable {
     }
 
     /// Push an atom restored from a snapshot, preserving exact index, namespace kind, and accounting.
-    pub(crate) fn push_restored(&mut self, s: String, cell: HeapPtr32, kind: AtomKind) {
+    /// Rejects duplicate keys in `by_name`, `by_internal`, or `by_symbol`.
+    pub(crate) fn push_restored(
+        &mut self,
+        s: String,
+        cell: HeapPtr32,
+        kind: AtomKind,
+    ) -> Result<(), crate::vm::VmError> {
         let id = self.names.len() as u32;
-        self.allocated_bytes = self
-            .allocated_bytes
-            .saturating_add(Self::entry_cost(s.len()));
         match kind {
             AtomKind::JsString => {
+                if self.by_name.contains_key(&s) {
+                    return Err(crate::vm::VmError::Verify(
+                        "duplicate IBS0 JsString atom key".into(),
+                    ));
+                }
                 self.by_name.insert(s.clone(), id);
             }
             AtomKind::Internal => {
+                if self.by_internal.contains_key(&s) {
+                    return Err(crate::vm::VmError::Verify(
+                        "duplicate IBS0 Internal atom key".into(),
+                    ));
+                }
                 self.by_internal.insert(s.clone(), id);
             }
             AtomKind::Symbol(sym) => {
+                if self.by_symbol.contains_key(&sym) {
+                    return Err(crate::vm::VmError::Verify(
+                        "duplicate IBS0 Symbol atom key".into(),
+                    ));
+                }
                 self.by_symbol.insert(sym, id);
             }
             AtomKind::Private => {}
         }
+        self.allocated_bytes = self
+            .allocated_bytes
+            .saturating_add(Self::entry_cost(s.len()));
         self.names.push(s);
         self.kinds.push(kind);
         self.cells.push(cell);
+        Ok(())
     }
 
     /// Allocate a unique, unforgeable private atom never inserted into any lookup map.

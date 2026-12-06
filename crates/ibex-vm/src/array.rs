@@ -330,10 +330,12 @@ pub fn array_set(
     };
 
     if kind == (ElementsKind::PackedDouble as u16) {
-        let da_len = unsafe {
-            let st = (*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell)).storage;
-            (*(vm.heap.ptr_to_raw(st) as *const DoubleArrayCell)).len as usize
-        };
+        let st_chk = unsafe { (*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell)).storage };
+        if st_chk.is_null() {
+            vm.pop_roots(saved);
+            return Err(OutOfMemory);
+        }
+        let da_len = unsafe { (*(vm.heap.ptr_to_raw(st_chk) as *const DoubleArrayCell)).len as usize };
         if val.is_number() && idx <= cur_len && da_len == cur_len && idx < MAX_DENSE_ARRAY_CAP {
             let arr_live = vm.root_at(saved).as_ptr().unwrap();
             let st_ptr = unsafe { (*(vm.heap.ptr_to_raw(arr_live) as *const ArrayCell)).storage };
@@ -467,12 +469,23 @@ pub fn array_set(
     let sv = vm.pack_small_value(val_live)?;
     let arr_live = vm.root_at(saved).as_ptr().unwrap();
     let st_ptr = unsafe { (*(vm.heap.ptr_to_raw(arr_live) as *const ArrayCell)).storage };
+    if st_ptr.is_null() {
+        vm.pop_roots(saved);
+        return Err(OutOfMemory);
+    }
     unsafe {
         let arr = &mut *(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell);
         let st_raw = vm.heap.ptr_to_raw(st_ptr);
         let sva = &mut *(st_raw as *mut SmallValueArrayCell);
-        *(st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue).add(idx) = sv;
-        if idx >= sva.len as usize {
+        let elems = st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue;
+        let old_len = sva.len as usize;
+        if idx > old_len {
+            for fill in old_len..idx {
+                *elems.add(fill) = SmallValue::EMPTY;
+            }
+        }
+        *elems.add(idx) = sv;
+        if idx >= old_len {
             sva.len = (idx + 1) as u32;
         }
         if idx >= arr.header.extra as usize {

@@ -50,7 +50,7 @@ pub fn alloc_promise(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
     };
     let proto = vm.roots.intrinsics.promise_proto;
     unsafe {
-        let cell = vm.heap.ptr_to_raw(ptr) as *mut PromiseCell;
+        let cell = vm.heap.cage_base().add(ptr.raw() as usize) as *mut PromiseCell;
         (*cell).header = CellHeader::new(CellKind::Promise, 0, PROMISE_PENDING, 0);
         (*cell).proto = proto;
         (*cell).result = SmallValue::UNDEFINED;
@@ -113,8 +113,8 @@ pub fn settle_promise(
     state: u16,
     val: Value,
 ) -> Result<(), OutOfMemory> {
-    let cur_state = unsafe { (*(vm.heap.ptr_to_raw(promise) as *const PromiseCell)).header.aux() };
-    if cur_state != PROMISE_PENDING {
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(promise) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::Promise) || hdr.aux() != PROMISE_PENDING {
         return Ok(());
     }
 
@@ -328,18 +328,24 @@ pub fn perform_promise_then(
         let vm = scope.vm();
         let old_r = unsafe { (*(vm.heap.ptr_to_raw(p_cur) as *const PromiseCell)).reactions };
         unsafe {
-            let dst = vm.heap.ptr_to_raw(new_arr) as *mut SmallValueArrayCell;
+            let dst_raw = vm.heap.ptr_to_raw(new_arr);
+            let dst = dst_raw as *mut SmallValueArrayCell;
             (*dst).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, new_cap);
             (*dst).len = old_len;
             (*dst).pad = 0;
+            let dst_slots = core::slice::from_raw_parts_mut(
+                dst_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+                new_cap as usize,
+            );
             if !old_r.is_null() && old_len > 0 {
                 let src = vm.heap.ptr_to_raw(old_r);
                 core::ptr::copy_nonoverlapping(
-                    src.add(core::mem::size_of::<SmallValueArrayCell>()),
-                    (dst as *mut u8).add(core::mem::size_of::<SmallValueArrayCell>()),
-                    (old_len as usize) * 4,
+                    src.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
+                    dst_slots.as_mut_ptr(),
+                    old_len as usize,
                 );
             }
+            dst_slots[old_len as usize..].fill(SmallValue::EMPTY);
             let cell = vm.heap.ptr_to_raw(p_cur) as *mut PromiseCell;
             (*cell).reactions = new_arr;
         }

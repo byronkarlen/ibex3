@@ -26,12 +26,25 @@ jobs:
       - name: Repo rules, caps, refs, and issues
         run: |
           node scripts/caps.mjs
+          node scripts/caps.test.mjs
           ./ref-check
           node scripts/issue.mjs check
 
-      - name: Workspace tests (excluding Lean oracle & JVM)
+      - name: Clippy (--workspace --all-features --tests -D warnings)
+        run: cargo clippy --workspace --all-features --tests -- -D warnings
+
+      - name: Workspace tests --all-features (excluding Lean oracle & JVM)
         run: |
-          cargo test --workspace -- --skip lean_and_rust_verifiers --skip differential_ibex_vm_matches_lean4 --skip jvm_java_ibw1
+          cargo test --workspace --all-features -- --skip lean_and_rust_verifiers --skip differential_ibex_vm_matches_lean4 --skip jvm_java_ibw1
+
+      - name: Security & containment suites under IBEX_GC_STRESS=1
+        env:
+          IBEX_GC_STRESS: "1"
+        run: |
+          cargo test -p ibex-vm --test pass2_security --test phase0_containment --test phase0_compiler_capsec --test snapshot_regression --test realm_template_differential
+          cargo test -p ibex-web-core --all-features --test spec_compliance
+          cargo test -p ibex-native-abi --test handle_lifecycle_security
+          cargo test -p ibex-agent --test agent_integration
 
       - name: Build release CLI, compiler & AOT runtime
         run: |
@@ -53,7 +66,7 @@ jobs:
           IBEX3_AOT=1 node tests/real-libs.mjs
 
   asan-ubsan:
-    name: C ASan + UBSan (VM, Heap, BC, Seam, WebCore, NativeABI)
+    name: C ASan + UBSan (VM, Heap, BC, Seam, WebCore, NativeABI, Agent)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -63,7 +76,7 @@ jobs:
           node-version: 24
       - name: Install clang
         run: sudo apt-get update && sudo apt-get install -y clang
-      - name: Run C ASan + UBSan crate tests
+      - name: Run C ASan + UBSan crate tests (--all-features)
         env:
           CC: clang
           CFLAGS: "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g"
@@ -71,7 +84,7 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          cargo test -p ibex-vm -p ibex-seam -p ibex-bc -p ibex-heap -p ibex-web-core -p ibex-native-abi \
+          cargo test --all-features -p ibex-vm -p ibex-seam -p ibex-bc -p ibex-heap -p ibex-web-core -p ibex-native-abi -p ibex-agent \
             -- --skip lean_and_rust_verifiers --skip differential_ibex_vm_matches_lean4 --skip jvm_java_ibw1 --skip aot_binaries_produce_exact_error_stacks_including_overflow
 
   macos-arm64:
@@ -100,3 +113,12 @@ jobs:
           IBEX_GC_STRESS=1 node tests/conformance.mjs
           IBEX3_AOT=1 IBEX3_AOT_UBSAN=1 node tests/conformance.mjs
           IBEX3_AOT=1 node tests/real-libs.mjs
+
+  security-audit:
+    name: RustSec Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

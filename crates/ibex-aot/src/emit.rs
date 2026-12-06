@@ -162,7 +162,7 @@ impl EmitCtx<'_> {
         let live_at_target = self.fa.live_in_at_pc(target_pc);
         let _ = write!(
             out,
-            "if (__builtin_expect(--budget == 0u, 0)) {{ vm->fp = fp; vm->cur_ip = fm->code + {target_pc}u; budget = ibex_slow_budget(vm); if (__builtin_expect(budget == 0u, 0)) {{ "
+            "if (__builtin_expect(budget == 0u || --budget == 0u, 0)) {{ vm->fp = fp; vm->cur_ip = fm->code + {target_pc}u; budget = ibex_slow_budget(vm); if (__builtin_expect(budget == 0u, 0)) {{ "
         );
         self.spill(out, live_at_target, target_pc);
         out.push_str(" vm->paused_regs = fp->regs; vm->paused_ics = fm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET; } }");
@@ -308,7 +308,9 @@ pub fn emit_function(
                 let _ = writeln!(out, "            case {r}u: r{r} = _exc; break;");
             }
             let _ = writeln!(out, "            default: break;");
-            let _ = writeln!(out, "        }} goto L_pc_{hpc};");
+            let _ = writeln!(out, "        }}");
+            ctx.backedge(out, hpc as usize);
+            let _ = writeln!(out, " goto L_pc_{hpc};");
         }
         let _ = writeln!(out, "        default: SAVE_BUDGET(); return DISPATCH_THROW;");
         let _ = writeln!(out, "    }}");
@@ -616,7 +618,8 @@ fn emit_inst(
             let _ = writeln!(out, "    {{ int _done = 0;");
             let _ = writeln!(out, "      if ((r{obj} & PTAG_MASK) == PTAG_OBJECT) {{");
             let _ = writeln!(out, "          uint8_t *_o = cage + (uint32_t)r{obj}; uint32_t _m; memcpy(&_m, _o, 4); uint32_t _k = _m & 0xffu;");
-            let _ = writeln!(out, "          if (_k == CELL_ARRAY || _k == CELL_TYPED_ARRAY) {{ uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); _done = 1; }}");
+            let _ = writeln!(out, "          if (_k == CELL_ARRAY) {{ uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); _done = 1; }}");
+            let _ = writeln!(out, "          else if (_k == CELL_TYPED_ARRAY && (_m & FLAG_TA_AUTO_LEN) == 0u) {{ uint32_t _ab, _tp; memcpy(&_ab, _o + 8, 4); memcpy(&_tp, _o + 32, 4); if (_ab != 0u && _tp == 0u) {{ uint32_t _am, _aept; memcpy(&_am, cage + _ab, 4); memcpy(&_aept, cage + _ab + 16, 4); if (_aept != 0u && (_am & FLAG_AB_RESIZABLE) == 0u) {{ uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); _done = 1; }} }} }}");
             let _ = writeln!(out, "          else if (_k == CELL_OBJECT) {{ uint32_t _sh; memcpy(&_sh, _o + 4, 4); uint32_t _sl = 0xffffffffu; if (_sh != 0u) {{ if (vm->obj_len_shapes[0] == _sh) _sl = vm->obj_len_slots[0]; else if (vm->obj_len_shapes[1] == _sh) _sl = vm->obj_len_slots[1]; else if (vm->obj_len_shapes[2] == _sh) _sl = vm->obj_len_slots[2]; else if (vm->obj_len_shapes[3] == _sh) _sl = vm->obj_len_slots[3]; if (_sl < (_m >> 16)) {{ uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_sl * 4u, 4); r{dst} = unpack_sv(cage, _sv); _done = 1; }} }} }}");
             let _ = writeln!(out, "      }} else if ((r{obj} & PTAG_MASK) == PTAG_STRING) {{");
             let _ = writeln!(out, "          uint32_t _l; memcpy(&_l, cage + (uint32_t)r{obj} + 4, 4); r{dst} = f64_to_u64((double)_l); _done = 1;");

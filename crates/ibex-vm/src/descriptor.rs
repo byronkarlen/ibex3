@@ -75,6 +75,10 @@ pub fn read_accessor_pair(vm: &Vm, slot_val: Value) -> (Value, Value) {
     if hdr.kind() != Some(CellKind::SmallValueArray) {
         return (Value::UNDEFINED, Value::UNDEFINED);
     }
+    let sva_len = unsafe { (*(raw as *const SmallValueArrayCell)).len };
+    if sva_len < 2 || hdr.extra < 2 {
+        return (Value::UNDEFINED, Value::UNDEFINED);
+    }
     let (sv0, sv1) = unsafe {
         let elems = raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue;
         (*elems, *elems.add(1))
@@ -554,8 +558,14 @@ pub fn builtin_define_property(
             let props = unsafe { (*(vm.heap.ptr_to_raw(arr_live) as *const ArrayCell)).props };
             let in_props = !props.is_null() && vm.shapes.lookup(unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra }, atom).is_some();
             let exists_dense = array_has(vm, arr_live, idx);
+            let is_ext = is_object_extensible(vm, arr_live);
+            let is_sealed = !props.is_null() && vm.shapes.is_sealed(unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra });
+            if !exists_dense && !in_props && !is_ext {
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error("Cannot define property, object is not extensible"));
+            }
             let def_a = !pd.is_accessor() && (!pd.has_writable || pd.writable) && (!pd.has_enumerable || pd.enumerable) && (!pd.has_configurable || pd.configurable);
-            if !in_props && def_a && (exists_dense || (pd.has_writable && pd.has_enumerable && pd.has_configurable)) {
+            if !in_props && !is_sealed && def_a && (exists_dense || (pd.has_writable && pd.has_enumerable && pd.has_configurable)) {
                 if pd.has_value || !exists_dense {
                     array_set(vm, arr_live, idx, vm.root_at(val_r)).map_err(|_| vm.make_range_error("Out of memory"))?;
                 }
@@ -570,9 +580,11 @@ pub fn builtin_define_property(
                     vm.pop_roots(saved);
                     vm.make_range_error("Out of memory")
                 })?;
+                let r_p = vm.push_root(Value::from_object(p));
                 let old_live = vm.root_at(r_old);
+                let old_attrs = if is_sealed { PROP_WRITABLE | PROP_ENUMERABLE } else { PROP_WRITABLE | PROP_ENUMERABLE | PROP_CONFIGURABLE };
+                let _ = add_own_prop_with_attrs(vm, r_p, atom, old_attrs, old_live);
                 vm.pop_roots(r_old);
-                let _ = put_own_prop_unchecked(vm, p, atom, old_live);
                 let _ = crate::array::array_delete(vm, vm.root_at(saved).as_ptr().unwrap(), idx);
             }
             let arr_live = vm.root_at(saved).as_ptr().unwrap();
@@ -668,6 +680,12 @@ pub fn builtin_define_property(
                     let del = if atom == vm.wk.name { FLAG_FN_NAME_DELETED } else { FLAG_FN_LENGTH_DELETED };
                     let fn_live2 = vm.root_at(saved).as_ptr().unwrap();
                     unsafe { (*(vm.heap.ptr_to_raw(fn_live2) as *mut CellHeader)).meta &= !del; }
+                }
+            }
+            if live_hdr.kind() == Some(CellKind::Closure) && atom == vm.wk.prototype {
+                let cl_live = vm.root_at(saved).as_ptr().unwrap();
+                unsafe {
+                    (*(vm.heap.ptr_to_raw(cl_live) as *mut ClosureCell)).instance_shape = 0;
                 }
             }
             let p_live = vm.root_at(r_p).as_ptr().unwrap();

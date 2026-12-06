@@ -96,7 +96,9 @@ impl CapTableCore {
 
     /// Allocate a slot respecting `max_caps`. Returns `(handle, gen_tag, is_new_slot)`.
     pub fn try_alloc_slot(&mut self) -> Option<(CapSlot, u16, bool)> {
-        if self.live_count >= self.max_caps {
+        if self.live_count >= self.max_caps
+            || (self.free_list.is_empty() && self.entries.len() >= self.max_caps.saturating_mul(4))
+        {
             return None;
         }
         Some(self.alloc_slot_unchecked())
@@ -193,16 +195,20 @@ impl CapTableCore {
         }
     }
 
-    /// Sweep all unmarked live entries, bumping `generation` on every reclaimed slot and
-    /// invoking `on_reclaim(idx)` so `CapTable` drops its paired callback.
+    /// Sweep all unmarked live entries, retiring slots at `generation == 65_535` so 16-bit
+    /// `gen_tag` never wraps, and invoking `on_reclaim(idx)` so `CapTable` drops its paired callback.
     pub fn sweep_unmarked_with(&mut self, mut on_reclaim: impl FnMut(usize)) -> usize {
         let mut reclaimed = 0usize;
         for (idx, e) in self.entries.iter_mut().enumerate() {
             if e.alive && !e.gc_marked {
                 e.alive = false;
                 e.revoked = true;
-                e.generation = e.generation.wrapping_add(1).max(1);
-                self.free_list.push(idx as u32);
+                if e.generation < 65_535 {
+                    e.generation += 1;
+                    self.free_list.push(idx as u32);
+                } else {
+                    e.generation = u32::MAX;
+                }
                 self.live_count -= 1;
                 on_reclaim(idx);
                 reclaimed += 1;
@@ -212,19 +218,39 @@ impl CapTableCore {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.epoch = RevocationEpoch(self.epoch.0.wrapping_add(1).max(1));
         self.free_list.clear();
-        self.epoch = RevocationEpoch(1);
+        for (idx, e) in self.entries.iter_mut().enumerate() {
+            if e.alive {
+                e.alive = false;
+                e.revoked = true;
+                e.gc_marked = false;
+                if e.generation < 65_535 {
+                    e.generation += 1;
+                    self.free_list.push(idx as u32);
+                } else {
+                    e.generation = u32::MAX;
+                }
+            } else if e.generation < 65_535 {
+                self.free_list.push(idx as u32);
+            }
+        }
         self.live_count = 0;
     }
 
     /// Reserve an exact `(slot, generation)` for a `RealmTemplate` prelude capability.
     /// Returns `Ok(new_len)` so `CapTable` can resize `callbacks` to match.
     pub fn bind_prelude_meta(&mut self, handle: CapSlot) -> Result<usize, &'static str> {
+        if handle.generation == 0 || handle.generation > 65_535 {
+            return Err("bad_gen");
+        }
+        let idx = handle.slot as usize;
+        if idx >= self.max_caps {
+            return Err("slot_oob");
+        }
         if self.live_count >= self.max_caps {
             return Err("oom");
         }
-        let idx = handle.slot as usize;
         if idx >= self.entries.len() {
             let old_len = self.entries.len();
             self.entries.resize(

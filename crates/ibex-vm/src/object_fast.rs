@@ -393,10 +393,16 @@ pub(crate) fn fast_object_assign_object(
                         .alloc_gc(sv_array_size(need_ov))
                         .map_err(|_| vm.make_range_error("Out of memory"))?;
                     unsafe {
-                        let c = vm.heap.ptr_to_raw(ov) as *mut SmallValueArrayCell;
+                        let raw = vm.heap.ptr_to_raw(ov);
+                        let c = raw as *mut SmallValueArrayCell;
                         (*c).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, need_ov);
                         (*c).len = (prop_count - tgt_icap) as u32;
                         (*c).pad = 0;
+                        let elems = core::slice::from_raw_parts_mut(
+                            raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+                            need_ov as usize,
+                        );
+                        elems.fill(SmallValue::EMPTY);
                     }
                     ov_ptr = ov;
                 }

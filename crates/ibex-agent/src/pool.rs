@@ -59,9 +59,12 @@ impl VmPool {
         let rx = Arc::new(Mutex::new(rx));
         let mut workers = Vec::with_capacity(n);
 
+        let mut ready_rxs = Vec::with_capacity(n);
+
         for idx in 0..n {
             let tmpl = Arc::clone(&template);
             let rx_w = Arc::clone(&rx);
+            let (ready_tx, ready_rx) = mpsc::channel::<Result<(), VmError>>();
             let builder = thread::Builder::new().name(format!("ibex-pool-{idx}"));
             let handle = builder
                 .spawn(move || {
@@ -70,8 +73,14 @@ impl VmPool {
                         ..VmConfig::default()
                     };
                     let mut vm = match Vm::from_template(&tmpl, make_cfg()) {
-                        Ok(v) => v,
-                        Err(_) => return,
+                        Ok(v) => {
+                            let _ = ready_tx.send(Ok(()));
+                            v
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
                     };
                     loop {
                         let item = {
@@ -158,6 +167,33 @@ impl VmPool {
                 })
                 .map_err(|e| VmError::Internal(format!("failed to spawn pool thread: {e}")))?;
             workers.push(handle);
+            ready_rxs.push(ready_rx);
+        }
+
+        let mut init_err: Option<VmError> = None;
+        for rx in ready_rxs {
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if init_err.is_none() {
+                        init_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if init_err.is_none() {
+                        init_err = Some(VmError::Internal(
+                            "pool worker terminated during initialization".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(err) = init_err {
+            drop(tx);
+            for h in workers {
+                let _ = h.join();
+            }
+            return Err(err);
         }
 
         Ok(Self {

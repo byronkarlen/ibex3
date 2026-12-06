@@ -61,15 +61,20 @@ fn eval_json_async(vm: &mut Vm, module_src: &str, call_expr: &str) -> String {
 #[test]
 fn tier1_only_leaves_higher_tiers_undefined() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
+    // Under `--workspace --all-features`, `ibex-vm/web-apis` pre-installs a lightweight `Headers`
+    // before `ibex_web_core::install` runs; Tier 1 itself must never install fetch/ws globals.
+    let pre_has_headers = !vm.get_global("Headers").is_undefined();
     ibex_web_core::install(&mut vm).unwrap();
     let json = eval_json_async(
         &mut vm,
         "",
-        "({\n\
+        &format!(
+            "({{\n\
             hasCore: typeof Event === 'function' && typeof EventTarget === 'function' && typeof AbortSignal === 'function' && typeof performance === 'object',\n\
-            noFetch: typeof Headers === 'undefined' && typeof Blob === 'undefined' && typeof File === 'undefined' && typeof FormData === 'undefined' && typeof ReadableStream === 'undefined' && typeof Request === 'undefined' && typeof Response === 'undefined',\n\
+            noFetch: ({pre_has_headers} || typeof Headers === 'undefined') && typeof Blob === 'undefined' && typeof File === 'undefined' && typeof FormData === 'undefined' && typeof ReadableStream === 'undefined' && typeof Request === 'undefined' && typeof Response === 'undefined',\n\
             noWs: typeof WebSocket === 'undefined' && typeof MessageEvent === 'undefined' && typeof CloseEvent === 'undefined',\n\
-        })",
+        }})"
+        ),
     );
     assert_eq!(json, r#"{"hasCore":true,"noFetch":true,"noWs":true}"#);
 }
@@ -1295,6 +1300,95 @@ fn pass2_frozen_performance_event_target_and_web_crypto_csprng_isolation() {
         assert_eq!(
             dis_out,
             r#"{"rvErr":"OperationError","uuidErr":"OperationError","mOk":true}"#
+        );
+    }
+}
+
+#[test]
+fn ssrf_url_and_ip_guards_block_private_metadata_and_local_targets() {
+    use std::net::IpAddr;
+
+    // 1. Non-public IPv4 and IPv6 addresses MUST be rejected.
+    let blocked_ips = [
+        "0.0.0.0",
+        "10.0.0.1",
+        "100.64.0.1",
+        "127.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.168.1.1",
+        "192.0.2.1",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "fc00::1",
+        "fd12:3456::1",
+        "fe80::1",
+        "ff02::1",
+        "2001:db8::1",
+        "2001:0::1",
+        "100::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:10.0.0.5",
+        "::ffff:0:127.0.0.1",
+        "64:ff9b::169.254.169.254",
+        "2002:7f00:0001::1",
+        "2002:a9fe:a9fe::1",
+    ];
+    for ip_str in blocked_ips {
+        let ip: IpAddr = ip_str.parse().unwrap();
+        assert!(
+            !ibex_web_core::is_public_unicast_ip(ip),
+            "expected non-public IP {ip_str} to be blocked"
+        );
+    }
+
+    // 2. Public unicast IPv4 and IPv6 addresses MUST be allowed.
+    for ip_str in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"] {
+        let ip: IpAddr = ip_str.parse().unwrap();
+        assert!(
+            ibex_web_core::is_public_unicast_ip(ip),
+            "expected public IP {ip_str} to be allowed"
+        );
+    }
+
+    // 3. SSRF-unsafe URLs MUST be rejected.
+    let blocked_urls = [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "ftp://example.com/a",
+        "http://localhost/admin",
+        "https://sub.localhost./api",
+        "http://printer.local/status",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://metadata.goog/computeMetadata/v1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:8080/",
+        "http://10.0.0.2/",
+        "http://[::1]/",
+        "http://[::ffff:169.254.169.254]/",
+        "http://[fe80::1]/",
+        "https://user:pass@example.com/secret",
+        "ws://127.0.0.1:9222/devtools",
+    ];
+    for u in blocked_urls {
+        assert!(
+            ibex_web_core::validate_ssrf_safe_url(u).is_err(),
+            "expected SSRF URL `{u}` to be blocked"
+        );
+    }
+
+    // 4. Legitimate public http/https/ws/wss URLs MUST be allowed.
+    for u in [
+        "https://example.com/v1/items?ok=1",
+        "http://1.1.1.1/dns-query",
+        "wss://[2606:4700:4700::1111]/stream",
+    ] {
+        assert!(
+            ibex_web_core::validate_ssrf_safe_url(u).is_ok(),
+            "expected public URL `{u}` to be allowed"
         );
     }
 }

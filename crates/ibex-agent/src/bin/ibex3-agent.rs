@@ -26,7 +26,7 @@ use ibex_vm::{
     StopReason, Vm, VmConfig, VmError, restore_snapshot_with_caps, save_snapshot_with_prelude_caps,
     summarize_value_shape,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -39,6 +39,30 @@ const MAX_PENDING_TOOL_CALLS: usize = 64;
 const MAX_CHECKPOINTS: usize = 16;
 const MAX_CHECKPOINTS_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const STDIN_QUEUE_BOUND: usize = 64;
+const MAX_CANCELLED_IDS: usize = 1024;
+const MAX_TURN_FUEL_CEILING: u64 = 500_000_000;
+const MAX_TURN_TIMEOUT_CEILING_MS: u64 = 300_000;
+
+#[derive(Default)]
+struct CancelTracker {
+    ids: HashSet<String>,
+}
+
+impl CancelTracker {
+    fn record(&mut self, target: String) {
+        if target.is_empty() {
+            return;
+        }
+        if self.ids.len() >= MAX_CANCELLED_IDS {
+            self.ids.clear();
+        }
+        self.ids.insert(target);
+    }
+
+    fn take(&mut self, run_id: &str) -> bool {
+        !run_id.is_empty() && self.ids.remove(run_id)
+    }
+}
 
 #[derive(Debug)]
 enum IncomingMsg {
@@ -131,9 +155,11 @@ fn make_worker_rng(state: Arc<AtomicU64>) -> HostRng {
     })
 }
 
-fn parse_worker_args() -> Result<(AgentSandboxConfig, usize), String> {
+fn parse_worker_args() -> Result<(AgentSandboxConfig, usize, u64, Duration), String> {
     let mut cfg = AgentSandboxConfig::default();
     let mut max_req = DEFAULT_MAX_REQUEST_BYTES;
+    let mut fuel_ceiling = MAX_TURN_FUEL_CEILING;
+    let mut timeout_ceiling = Duration::from_millis(MAX_TURN_TIMEOUT_CEILING_MS);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -160,6 +186,7 @@ fn parse_worker_args() -> Result<(AgentSandboxConfig, usize), String> {
                     .ok_or("--fuel requires a value")?
                     .parse()
                     .map_err(|e| format!("invalid --fuel: {e}"))?;
+                fuel_ceiling = cfg.fuel_budget;
             }
             "--timeout-ms" => {
                 i += 1;
@@ -169,6 +196,7 @@ fn parse_worker_args() -> Result<(AgentSandboxConfig, usize), String> {
                     .parse()
                     .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
                 cfg.timeout = Some(Duration::from_millis(ms));
+                timeout_ceiling = Duration::from_millis(ms);
             }
             "--now-ms" => {
                 i += 1;
@@ -198,11 +226,13 @@ fn parse_worker_args() -> Result<(AgentSandboxConfig, usize), String> {
         }
         i += 1;
     }
-    Ok((cfg, max_req))
+    Ok((cfg, max_req, fuel_ceiling, timeout_ceiling))
 }
 
 struct WorkerState {
     cfg: AgentSandboxConfig,
+    fuel_ceiling: u64,
+    timeout_ceiling: Duration,
     vm: Vm,
     driver: TurnDriver,
     registry: ToolRegistry,
@@ -215,19 +245,22 @@ struct WorkerState {
     pending_calls: Arc<Mutex<HashMap<u64, HostPromise>>>,
     next_call_id: Arc<AtomicU64>,
     active_run_id: Arc<Mutex<String>>,
-    cancelled_run_id: Arc<Mutex<Option<String>>>,
+    cancelled_runs: Arc<Mutex<CancelTracker>>,
     stdout: Arc<Mutex<io::Stdout>>,
     checkpoints: HashMap<String, Checkpoint>,
     next_ckpt_id: u64,
 }
 
 impl WorkerState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cfg: AgentSandboxConfig,
+        fuel_ceiling: u64,
+        timeout_ceiling: Duration,
         registry: ToolRegistry,
         interrupt: InterruptHandle,
         active_run_id: Arc<Mutex<String>>,
-        cancelled_run_id: Arc<Mutex<Option<String>>>,
+        cancelled_runs: Arc<Mutex<CancelTracker>>,
         stdout: Arc<Mutex<io::Stdout>>,
     ) -> Result<Self, String> {
         let logs = Arc::new(Mutex::new(CapturedLogs::default()));
@@ -237,14 +270,24 @@ impl WorkerState {
         let pending_calls = Arc::new(Mutex::new(HashMap::new()));
         let next_call_id = Arc::new(AtomicU64::new(1));
         let rng_state = Arc::new(AtomicU64::new(normalize_seed(cfg.seed)));
-        let vm = Self::boot_vm(&cfg, &driver, &logs, &interrupt, &rng_state)?;
-        let mut ws = Self {
+        let (vm, cap_slots) = Self::boot_and_lockdown_vm(
+            &cfg,
+            &driver,
+            &logs,
+            &interrupt,
+            &rng_state,
+            &registry,
+            &tool_state,
+        )?;
+        Ok(Self {
             cfg,
+            fuel_ceiling,
+            timeout_ceiling,
             vm,
             driver,
             registry,
             tool_state,
-            cap_slots: Vec::new(),
+            cap_slots,
             task_budget,
             logs,
             interrupt,
@@ -252,13 +295,11 @@ impl WorkerState {
             pending_calls,
             next_call_id,
             active_run_id,
-            cancelled_run_id,
+            cancelled_runs,
             stdout,
             checkpoints: HashMap::new(),
             next_ckpt_id: 1,
-        };
-        ws.install_tools_and_lockdown()?;
-        Ok(ws)
+        })
     }
 
     fn boot_vm(
@@ -295,33 +336,54 @@ impl WorkerState {
         Ok(vm)
     }
 
-    fn install_tools_and_lockdown(&mut self) -> Result<(), String> {
-        self.cap_slots = self
-            .registry
-            .install_into_vm(&mut self.vm, Arc::clone(&self.tool_state))
+    /// Transactionally boot a fresh VM, install `registry`, and lock down intrinsics BEFORE any
+    /// state on `self` is committed (so a mid-install OOM can never leave an unlocked VM live).
+    fn boot_and_lockdown_vm(
+        cfg: &AgentSandboxConfig,
+        driver: &TurnDriver,
+        logs: &Arc<Mutex<CapturedLogs>>,
+        interrupt: &InterruptHandle,
+        rng_state: &Arc<AtomicU64>,
+        registry: &ToolRegistry,
+        tool_state: &Arc<Mutex<ToolRuntimeState>>,
+    ) -> Result<(Vm, Vec<(String, CapSlot)>), String> {
+        let mut vm = Self::boot_vm(cfg, driver, logs, interrupt, rng_state)?;
+        let cap_slots = registry
+            .install_into_vm(&mut vm, Arc::clone(tool_state))
             .map_err(|e| e.to_string())?;
-        self.vm.lockdown_intrinsics();
-        Ok(())
+        vm.lockdown_intrinsics();
+        Ok((vm, cap_slots))
     }
 
-    fn reset_realm(&mut self) -> Result<(), String> {
+    fn reset_realm_with_registry(&mut self, next_registry: Option<ToolRegistry>) -> Result<(), String> {
         let fresh_rng = Arc::new(AtomicU64::new(normalize_seed(self.cfg.seed)));
-        let fresh_vm = Self::boot_vm(
+        let reg_ref = next_registry.as_ref().unwrap_or(&self.registry);
+        let (fresh_vm, fresh_slots) = Self::boot_and_lockdown_vm(
             &self.cfg,
             &self.driver,
             &self.logs,
             &self.interrupt,
             &fresh_rng,
+            reg_ref,
+            &self.tool_state,
         )?;
+        // Commit only after the replacement VM is completely installed and locked down!
         self.driver.clear_timers(&mut self.vm);
         self.pending_calls.lock().unwrap().clear();
         self.checkpoints.clear();
         self.driver.set_now_ms(self.cfg.initial_now_ms);
         self.rng_state = fresh_rng;
         self.vm = fresh_vm;
+        self.cap_slots = fresh_slots;
+        if let Some(reg) = next_registry {
+            self.registry = reg;
+        }
         self.tool_state.lock().unwrap().taint_mask = 0;
-        self.install_tools_and_lockdown()?;
         Ok(())
+    }
+
+    fn reset_realm(&mut self) -> Result<(), String> {
+        self.reset_realm_with_registry(None)
     }
 
     fn init_tools_from_json(&mut self, tools_arr: &[JsonValue]) -> Result<(), String> {
@@ -422,8 +484,7 @@ impl WorkerState {
                 }),
             )?;
         }
-        self.registry = reg;
-        self.reset_realm()
+        self.reset_realm_with_registry(Some(reg))
     }
 
     fn checkpoint(&mut self, label: &str) -> Result<String, String> {
@@ -531,16 +592,7 @@ impl WorkerState {
         rx: &mpsc::Receiver<IncomingMsg>,
     ) -> JsonValue {
         *self.active_run_id.lock().unwrap() = run_id.to_owned();
-        let already_cancelled = {
-            let mut c = self.cancelled_run_id.lock().unwrap();
-            match c.as_deref() {
-                Some(target) if target.is_empty() || target == run_id => {
-                    c.take();
-                    true
-                }
-                _ => false,
-            }
-        };
+        let already_cancelled = self.cancelled_runs.lock().unwrap().take(run_id);
         if !already_cancelled {
             self.interrupt.clear();
         }
@@ -589,10 +641,13 @@ impl WorkerState {
             }
         };
 
-        let fuel = fuel_override.unwrap_or(self.cfg.fuel_budget);
+        // Per-turn fuel and timeout overrides are clamped against explicit CLI / safety ceilings.
+        let fuel = fuel_override
+            .map(|f| f.min(self.fuel_ceiling))
+            .unwrap_or(self.cfg.fuel_budget);
         self.vm.set_fuel_budget(fuel);
         let timeout = timeout_ms_override
-            .map(Duration::from_millis)
+            .map(|ms| Duration::from_millis(ms).min(self.timeout_ceiling))
             .or(self.cfg.timeout);
         let turn_deadline = timeout.map(|d| Instant::now() + d);
         self.vm.set_deadline(turn_deadline);
@@ -721,6 +776,11 @@ impl WorkerState {
                                         .unwrap_or("")
                                         .to_owned();
                                     if ty == "cancel" {
+                                        let target = msg
+                                            .get("runId")
+                                            .or_else(|| msg.get("targetId"))
+                                            .and_then(JsonValue::as_str)
+                                            .unwrap_or("");
                                         let _ = send_frame(
                                             &self.stdout,
                                             &JsonValue::object([
@@ -728,17 +788,22 @@ impl WorkerState {
                                                 ("id", JsonValue::String(frame_id)),
                                             ]),
                                         );
-                                        ok = false;
-                                        exit_code = 4;
-                                        err_obj = Some(JsonValue::object([
-                                            ("kind", JsonValue::String("stop".into())),
-                                            ("reason", JsonValue::String("interrupted".into())),
-                                            (
-                                                "message",
-                                                JsonValue::String("turn cancelled by host".into()),
-                                            ),
-                                        ]));
-                                        break 'drive;
+                                        if target.is_empty() || target == run_id {
+                                            let _ = self.cancelled_runs.lock().unwrap().take(run_id);
+                                            ok = false;
+                                            exit_code = 4;
+                                            err_obj = Some(JsonValue::object([
+                                                ("kind", JsonValue::String("stop".into())),
+                                                ("reason", JsonValue::String("interrupted".into())),
+                                                (
+                                                    "message",
+                                                    JsonValue::String(
+                                                        "turn cancelled by host".into(),
+                                                    ),
+                                                ),
+                                            ]));
+                                            break 'drive;
+                                        }
                                     } else if ty == "tool_result" {
                                         let call_id = msg
                                             .get("call_id")
@@ -880,12 +945,12 @@ impl WorkerState {
             result_summary = None;
         }
 
-        // Clean any leftover pending host promises or timers on aborted turn so future checkpoints work.
+        // Unconditionally clean pending host promises and lingering virtual timers at turn end
+        // so background timer callbacks can never leak across turns or block checkpoints.
         self.pending_calls.lock().unwrap().clear();
         self.vm.unpin_turn_roots(1);
-        if !ok {
-            self.driver.clear_timers(&mut self.vm);
-        }
+        self.driver.clear_timers(&mut self.vm);
+        let _ = self.cancelled_runs.lock().unwrap().take(run_id);
         *self.active_run_id.lock().unwrap() = String::new();
         self.interrupt.clear();
         let fuel_spent = self.vm.fuel_spent().saturating_sub(fuel0);
@@ -1013,14 +1078,15 @@ impl WorkerState {
             ("logs", JsonValue::Array(logs)),
             ("logsTruncated", JsonValue::Bool(truncated)),
             ("fuelSpent", JsonValue::Number(fuel_spent as f64)),
-            ("taintMask", JsonValue::Number(taint as f64)),
+            // `taintMaskHex` is the canonical lossless 64-bit representation (JSON Number loses precision > 2^53).
+            ("taintMask", JsonValue::Number((taint & ((1u64 << 53) - 1)) as f64)),
             ("taintMaskHex", JsonValue::String(format!("0x{taint:x}"))),
         ])
     }
 }
 
 fn main() {
-    let (cfg, max_req_bytes) = match parse_worker_args() {
+    let (cfg, max_req_bytes, fuel_ceiling, timeout_ceiling) = match parse_worker_args() {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ibex3-agent: {e}");
@@ -1030,14 +1096,16 @@ fn main() {
 
     let interrupt = InterruptHandle::new();
     let active_run_id = Arc::new(Mutex::new(String::new()));
-    let cancelled_run_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cancelled_runs = Arc::new(Mutex::new(CancelTracker::default()));
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let mut worker = match WorkerState::new(
         cfg,
+        fuel_ceiling,
+        timeout_ceiling,
         ToolRegistry::new(),
         interrupt.clone(),
         Arc::clone(&active_run_id),
-        Arc::clone(&cancelled_run_id),
+        Arc::clone(&cancelled_runs),
         Arc::clone(&stdout),
     ) {
         Ok(w) => w,
@@ -1052,7 +1120,8 @@ fn main() {
     let (tx, rx) = mpsc::sync_channel::<IncomingMsg>(STDIN_QUEUE_BOUND);
     let reader_interrupt = interrupt.clone();
     let reader_active = Arc::clone(&active_run_id);
-    let reader_cancelled = Arc::clone(&cancelled_run_id);
+    let reader_cancelled = Arc::clone(&cancelled_runs);
+    let reader_stdout = Arc::clone(&stdout);
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut reader = BufReader::new(stdin.lock());
@@ -1138,7 +1207,28 @@ fn main() {
                             reader_interrupt.request_abort();
                         }
                         if !target.is_empty() {
-                            *reader_cancelled.lock().unwrap() = Some(target);
+                            reader_cancelled.lock().unwrap().record(target);
+                        }
+                        // Never block on a full queue for an out-of-band cancel frame!
+                        match tx.try_send(IncomingMsg::Frame(val)) {
+                            Ok(()) => continue,
+                            Err(mpsc::TrySendError::Full(IncomingMsg::Frame(dropped))) => {
+                                let fid = dropped
+                                    .get("id")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let _ = send_frame(
+                                    &reader_stdout,
+                                    &JsonValue::object([
+                                        ("type", JsonValue::String("cancel_ok".into())),
+                                        ("id", JsonValue::String(fid)),
+                                    ]),
+                                );
+                                continue;
+                            }
+                            Err(mpsc::TrySendError::Full(_)) => continue,
+                            Err(mpsc::TrySendError::Disconnected(_)) => return,
                         }
                     }
                     if tx.send(IncomingMsg::Frame(val)).is_err() {

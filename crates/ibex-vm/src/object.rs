@@ -645,7 +645,11 @@ pub fn get_prop_result(
             if !fn_props.is_null() {
                 let ph = unsafe { (*(vm.heap.ptr_to_raw(fn_props) as *const ObjectCell)).header };
                 if let Some(desc) = vm.shapes.lookup(ph.extra, atom) {
-                    if (desc.attrs & PROP_ACCESSOR) == 0 && atom != vm.wk.proto_key && let Some(p) = pic {
+                    if (desc.attrs & PROP_ACCESSOR) == 0
+                        && !vm.shapes.is_dict(ph.extra)
+                        && atom != vm.wk.proto_key
+                        && let Some(p) = pic
+                    {
                         let icap = ph.aux() as u32;
                         let entry = if desc.slot < icap {
                             PicEntry { shape_id: ph.extra, aux_u32: 0, slot: desc.slot, kind_epoch: PicEntry::pack_kind_epoch(PIC_OWN_INLINE, 0) }
@@ -896,6 +900,13 @@ pub fn put_prop_with_ic(
                 }
                 write_own_slot(vm, ptr, desc.slot, val)
                     .map_err(|_| vm.make_range_error("out of memory"))?;
+                if vm.shapes.is_proto(shape_id)
+                    && (vm.roots.atoms.symbol_for_atom(atom).is_some()
+                        || vm.roots.atoms.get_str(atom) == "next")
+                {
+                    vm.shapes.bump_proto_epoch();
+                    vm.sync_epoch_and_caches();
+                }
                 return Ok(());
             }
 
@@ -963,6 +974,10 @@ pub fn put_prop_with_ic(
                             }
                         }
                         cur = next;
+                    }
+                    Some(CellKind::Proxy) => {
+                        let _ = crate::proxy::proxy_set(vm, cur, atom, val, receiver)?;
+                        return Ok(());
                     }
                     _ => break,
                 }
@@ -1044,6 +1059,11 @@ pub fn put_prop_with_ic(
                 }
             }
             if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) {
+                if !crate::array::array_has(vm, ptr, i as usize)
+                    && crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)?
+                {
+                    return Ok(());
+                }
                 if i as usize >= array_len(vm, ptr)
                     && !crate::object_es2024::is_array_length_writable(vm, ptr)
                 {
@@ -1146,6 +1166,9 @@ pub fn put_prop_with_ic(
                 } else {
                     return Ok(());
                 }
+            }
+            if crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)? {
+                return Ok(());
             }
             put_own_prop_unchecked(vm, ptr, atom, val)
                 .map_err(|_| vm.make_range_error("out of memory"))

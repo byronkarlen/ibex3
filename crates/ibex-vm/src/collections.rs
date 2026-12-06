@@ -85,10 +85,16 @@ pub fn alloc_collection(
     let cap = 8u32;
     let entries = scope.vm().alloc_gc(sv_array_size(cap))?;
     unsafe {
-        let ea = scope.vm_ref().heap.ptr_to_raw(entries) as *mut SmallValueArrayCell;
+        let raw = scope.vm_ref().heap.ptr_to_raw(entries);
+        let ea = raw as *mut SmallValueArrayCell;
         (*ea).header = CellHeader::new(CellKind::SmallValueArray, flags, 0, cap);
         (*ea).len = 0;
         (*ea).pad = 0;
+        let slots = core::slice::from_raw_parts_mut(
+            raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+            cap as usize,
+        );
+        slots.fill(SmallValue::EMPTY);
     }
     let h_entries = scope.root(Value::from_cell(entries));
     let ptr = scope
@@ -152,18 +158,24 @@ fn ensure_entries_cap(
     let old_entries = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
     let flags = if is_weak { FLAG_WEAK_ENTRIES } else { 0 };
     unsafe {
-        let dst = vm.heap.ptr_to_raw(new_entries) as *mut SmallValueArrayCell;
+        let dst_raw = vm.heap.ptr_to_raw(new_entries);
+        let dst = dst_raw as *mut SmallValueArrayCell;
         (*dst).header = CellHeader::new(CellKind::SmallValueArray, flags, 0, new_cap);
         (*dst).len = len;
         (*dst).pad = 0;
+        let dst_slots = core::slice::from_raw_parts_mut(
+            dst_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+            new_cap as usize,
+        );
         if !old_entries.is_null() && len > 0 {
             let src = vm.heap.ptr_to_raw(old_entries);
             core::ptr::copy_nonoverlapping(
-                src.add(core::mem::size_of::<SmallValueArrayCell>()),
-                (dst as *mut u8).add(core::mem::size_of::<SmallValueArrayCell>()),
-                (len as usize) * 4,
+                src.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
+                dst_slots.as_mut_ptr(),
+                len as usize,
             );
         }
+        dst_slots[len as usize..].fill(SmallValue::EMPTY);
         let c = vm.heap.ptr_to_raw(col_live) as *mut CollectionCell;
         (*c).entries = new_entries;
     }
@@ -541,7 +553,16 @@ pub fn collection_clear(vm: &mut Vm, col_ptr: HeapPtr32) {
         (*c).hash_table = HeapPtr32::NULL;
         let entries = (*c).entries;
         if !entries.is_null() {
-            let ea = vm.heap.ptr_to_raw(entries) as *mut SmallValueArrayCell;
+            let raw = vm.heap.ptr_to_raw(entries);
+            let ea = raw as *mut SmallValueArrayCell;
+            let old_len = (*ea).len as usize;
+            if old_len > 0 {
+                let slots = core::slice::from_raw_parts_mut(
+                    raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+                    old_len,
+                );
+                slots.fill(SmallValue::EMPTY);
+            }
             (*ea).len = 0;
         }
     }

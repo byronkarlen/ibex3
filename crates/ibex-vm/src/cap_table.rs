@@ -165,6 +165,7 @@ impl CapTable {
     }
 
     /// Reclaim every `CapEntry` whose JS `HostCap` cell was unreachable during major GC.
+    /// Permanently retires slots once `generation == 65_535` so 16-bit `gen_tag` never wraps.
     pub(crate) fn sweep_unmarked(&mut self) -> usize {
         let callbacks = &mut self.callbacks;
         self.core.sweep_unmarked_with(|idx| {
@@ -172,10 +173,14 @@ impl CapTable {
         })
     }
 
-    /// Clear all entries and reset epoch (used by `Vm::reset_from_template`).
+    /// Clear all active entries on `RealmTemplate` reset while monotonically bumping `epoch`
+    /// and advancing previously active slot generations so stale `CapSlot` handles from prior
+    /// turns can never alias newly minted dynamic slots.
     pub fn clear(&mut self) {
         self.core.clear();
-        self.callbacks.clear();
+        for cb in &mut self.callbacks {
+            *cb = None;
+        }
     }
 
     /// Rebind a known prelude `CapSlot` at its exact `(slot, generation)` after a
@@ -189,6 +194,19 @@ impl CapTable {
         let new_len = match self.core.bind_prelude_meta(handle) {
             Ok(len) => len,
             Err("oom") => return Err(VmError::OutOfMemory),
+            Err("bad_gen") => {
+                return Err(VmError::Verify(format!(
+                    "invalid prelude CapSlot generation {}",
+                    handle.generation
+                )));
+            }
+            Err("slot_oob") => {
+                return Err(VmError::Verify(format!(
+                    "prelude CapSlot {} exceeds max_caps {}",
+                    handle.slot,
+                    self.core.max_caps()
+                )));
+            }
             Err(_) => {
                 return Err(VmError::Verify(format!(
                     "duplicate prelude CapSlot binding for slot {}",

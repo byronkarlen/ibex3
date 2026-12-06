@@ -127,8 +127,17 @@ pub fn hash_probe(
                 first_tombstone = Some(pos);
             }
         } else {
+            let stride = unsafe {
+                if (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).header.kind()
+                    == Some(ibex_heap::CellKind::Map)
+                {
+                    2usize
+                } else {
+                    1usize
+                }
+            };
             let idx = (b.0 as i32 >> 3) as usize;
-            if idx < ent_len {
+            if idx + stride <= ent_len && (stride == 1 || (idx & 1) == 0) {
                 let sv_k = ent_slots[idx];
                 if sv_k != SmallValue::EMPTY
                     && same_value_zero(vm, vm.unpack_small_value(sv_k), key)
@@ -194,8 +203,17 @@ pub fn hash_delete_key(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> Option<us
             return None;
         }
         if b != BUCKET_TOMBSTONE {
+            let stride = unsafe {
+                if (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).header.kind()
+                    == Some(ibex_heap::CellKind::Map)
+                {
+                    2usize
+                } else {
+                    1usize
+                }
+            };
             let idx = (b.0 as i32 >> 3) as usize;
-            if idx < ent_len {
+            if idx + stride <= ent_len && (stride == 1 || (idx & 1) == 0) {
                 let sv_k = ent_slots[idx];
                 if sv_k != SmallValue::EMPTY
                     && same_value_zero(vm, vm.unpack_small_value(sv_k), key)

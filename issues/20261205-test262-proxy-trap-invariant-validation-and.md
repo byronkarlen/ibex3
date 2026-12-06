@@ -31,3 +31,7 @@ node scripts/test262.mjs --test262 <path/to/test262> --include-known-issues --fi
 ```
 
 Remove each test from `scripts/test262-known-issues.json` as it is fixed, and close this issue once all 19 cases pass.
+
+## Progress
+
+- **2026-12-05 (Pass 3 security hardening):** Implemented ES2024 §10.5.6 `defineProperty` and §10.5.5 `getOwnPropertyDescriptor` non-configurable descriptor compatibility checks (`crates/ibex-vm/src/proxy.rs`), missing `get`/`set` trap `receiver` forwarding, and prototype-chain Proxy `set` forwarding (`crates/ibex-vm/src/{object.rs,es2024_ops.rs}`), with regression coverage in `crates/ibex-vm/tests/pass3_security.rs`. Keep open until verified against an upstream `tc39/test262` checkout to prune passing entries from `scripts/test262-known-issues.json`.

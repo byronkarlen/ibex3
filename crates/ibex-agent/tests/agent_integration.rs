@@ -350,7 +350,7 @@ fn thread_pinned_vm_pool_executes_concurrent_jobs_and_recovers_oom() {
 fn ndjson_worker_concurrent_tool_rpc_stdout_isolation_checkpoint_and_cancel() {
     let bin = env!("CARGO_BIN_EXE_ibex3-agent");
     let mut child = Command::new(bin)
-        .args(["--max-heap-mb", "16", "--fuel", "2000000"])
+        .args(["--max-heap-mb", "16", "--fuel", "100000000"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -588,7 +588,7 @@ fn sparse_array_dag_bounds_monotonic_taint_rng_checkpoint_and_strict_replay() {
 fn ndjson_worker_enforces_timeout_on_pending_tool_and_catches_unhandled_rejections() {
     let bin = env!("CARGO_BIN_EXE_ibex3-agent");
     let mut child = Command::new(bin)
-        .args(["--max-heap-mb", "16", "--fuel", "2000000"])
+        .args(["--max-heap-mb", "16", "--fuel", "100000000"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -627,6 +627,176 @@ fn ndjson_worker_enforces_timeout_on_pending_tool_and_catches_unhandled_rejectio
     assert_eq!(unh.get("ok").and_then(JsonValue::as_bool), Some(false));
     assert_eq!(unh.get("exitCode").and_then(JsonValue::as_f64), Some(1.0));
 
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn pass3_security_replay_taint_redaction_schema_timers_and_cli_fuel_ceiling() {
+    use ibex_agent::{
+        ReplayLimits, ReplayValue, SecretRedactor, ToolError, validate_json_schema,
+    };
+
+    // 1. Fail-closed JSON Schema validation: `false`, unknown type, non-finite number, additionalProperties sub-schema.
+    assert!(validate_json_schema(&JsonValue::Bool(false), &JsonValue::Null).is_err());
+    assert!(
+        validate_json_schema(
+            &JsonValue::parse(r#"{"type":"bogusType"}"#).unwrap(),
+            &JsonValue::String("x".into()),
+        )
+        .is_err()
+    );
+    assert!(
+        validate_json_schema(
+            &JsonValue::parse(r#"{"type":"number"}"#).unwrap(),
+            &JsonValue::Number(f64::NAN),
+        )
+        .is_err()
+    );
+    let addl_schema = JsonValue::parse(
+        r#"{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":{"type":"number"}}"#,
+    )
+    .unwrap();
+    assert!(
+        validate_json_schema(
+            &addl_schema,
+            &JsonValue::parse(r#"{"a":"ok","extra":42}"#).unwrap(),
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_json_schema(
+            &addl_schema,
+            &JsonValue::parse(r#"{"a":"ok","extra":"nope"}"#).unwrap(),
+        )
+        .is_err()
+    );
+
+    // 2. Taint latching + default tainted output redaction + SecretRedactor hook on logs & replay bundle.
+    const TAINT_SECRET: u64 = 1 << 3;
+    let mut reg = ToolRegistry::new();
+    let mut secret_meta = ToolMeta::new(
+        "readSecret",
+        "Returns a tainted API key",
+        JsonValue::parse(r#"{"type":"object"}"#).unwrap(),
+    );
+    secret_meta.taints = TAINT_SECRET;
+    reg.register(
+        secret_meta,
+        Arc::new(|_vm, _args| {
+            Ok(ToolOutcome::Sync(JsonValue::String(
+                "sk-live-SUPERSECRET-9999".into(),
+            )))
+        }),
+    )
+    .unwrap();
+
+    let mut throw_meta = ToolMeta::new(
+        "throwingTaint",
+        "Throws after tainting",
+        JsonValue::parse(r#"{"type":"object"}"#).unwrap(),
+    );
+    throw_meta.taints = 1 << 7;
+    reg.register(
+        throw_meta,
+        Arc::new(|_vm, _args| Err(ToolError::Failed("boom".into()))),
+    )
+    .unwrap();
+
+    let redactor = SecretRedactor::new(|s: &str| s.replace("TOP_SECRET_TOKEN", "[REDACTED]"));
+    let cfg = AgentSandboxConfig {
+        secret_redactor: Some(redactor),
+        ..AgentSandboxConfig::default()
+    };
+    let mut session =
+        AgentSession::new(cfg, reg, Arc::new(TaskBudget::default())).unwrap();
+    let rep = session.eval_with_record(
+        r#"
+        const k = tools.readSecret({ tag: "TOP_" + "SECRET_TOKEN" });
+        console.log("saw token " + "TOP_" + "SECRET_TOKEN");
+        try { tools.throwingTaint({}); } catch (_e) {}
+        return "done:" + (typeof k) + ":TOP_" + "SECRET_TOKEN";
+        "#,
+        "secret_turn.ts",
+    );
+    assert!(rep.ok, "unexpected failure: {:?}", rep.error);
+    assert_eq!(rep.taint_mask, TAINT_SECRET | (1 << 7));
+    assert!(
+        rep.logs
+            .iter()
+            .all(|l| !l.message.contains("TOP_SECRET_TOKEN") && l.message.contains("[REDACTED]")),
+        "SecretRedactor must redact TurnReport logs: {:?}",
+        rep.logs
+    );
+    let bundle = rep.replay.expect("expected ReplayBundle");
+    assert_eq!(bundle.taint_mask, TAINT_SECRET | (1 << 7));
+    let serialized = bundle.to_json_string();
+    assert!(
+        !serialized.contains("sk-live-SUPERSECRET-9999"),
+        "tainted tool return value must be redacted by default in ReplayBundle: {serialized}"
+    );
+    assert!(serialized.contains("[REDACTED:TAINTED]"));
+    assert!(!serialized.contains("TOP_SECRET_TOKEN"));
+
+    // 3. ReplayBundle fail-closed checks: missing fuelBudget & oversized maxHeapBytes MUST fail.
+    let no_fuel_json = serialized.replace(r#""fuelBudget":"#, r#""ignoredFuel":"#);
+    assert!(
+        ReplayBundle::from_json_str(&no_fuel_json).is_err(),
+        "ReplayBundle without fuelBudget must fail closed"
+    );
+    let mut big_heap_bundle = bundle.clone();
+    big_heap_bundle.max_heap_bytes = 2 * 1024 * 1024 * 1024; // 2 GiB > 256 MiB cap
+    assert!(
+        AgentSandbox::replay_with_limits(&big_heap_bundle, ReplayLimits::default()).is_err(),
+        "oversized max_heap_bytes must be rejected"
+    );
+
+    // 4. Oversized BigInt in ReplayValue rejected fail-closed + setTimeout > 32 args throws RangeError.
+    let big_res = ReplayValue::from_json_tagged(&JsonValue::parse(&format!(
+        r#"{{"$ibex":"bigint","v":"{}"}}"#,
+        "9".repeat(3000)
+    ))
+    .unwrap());
+    assert!(big_res.is_err(), "oversized BigInt replay literal must be rejected");
+
+    let mut sandbox = AgentSandbox::new(AgentSandboxConfig::default(), ToolRegistry::new()).unwrap();
+    let timer_rep = sandbox.eval(
+        r#"
+        const args = new Array(40).fill(1);
+        let errName = "OK";
+        try { setTimeout(() => {}, 0, ...args); } catch (e) { errName = e.name; }
+        return errName;
+        "#,
+    );
+    assert!(timer_rep.ok, "timer_rep failed: {:?}", timer_rep.error);
+    assert_eq!(timer_rep.result_json, Some(JsonValue::String("RangeError".into())));
+
+    // 5. CLI --fuel ceiling cannot be raised by per-turn NDJSON `fuel` field!
+    let bin = env!("CARGO_BIN_EXE_ibex3-agent");
+    let mut child = Command::new(bin)
+        .args(["--max-heap-mb", "16", "--fuel", "20000"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ibex3-agent");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        r#"{{"type":"run","id":"ceil1","code":"let s = 0; for (let i = 0; i < 500000; i++) s += i; return s;","fuel":500000000}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let frame = JsonValue::parse(line.trim()).unwrap();
+    assert_eq!(frame.get("ok").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        frame.get("exitCode").and_then(JsonValue::as_f64),
+        Some(3.0),
+        "per-turn fuel request must not exceed CLI --fuel ceiling: {line}"
+    );
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }

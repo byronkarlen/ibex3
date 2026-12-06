@@ -483,8 +483,28 @@ impl Vm {
         if lockdown {
             vm.lockdown_intrinsics();
         } else {
-            let op = vm.roots.intrinsics.object_proto;
-            object::mark_as_prototype_chain(&mut vm, op);
+            for p in [
+                vm.roots.intrinsics.object_proto,
+                vm.roots.intrinsics.array_proto,
+                vm.roots.intrinsics.string_proto,
+                vm.roots.intrinsics.function_proto,
+                vm.roots.intrinsics.number_proto,
+                vm.roots.intrinsics.boolean_proto,
+                vm.roots.intrinsics.map_proto,
+                vm.roots.intrinsics.set_proto,
+                vm.roots.intrinsics.regexp_proto,
+                vm.roots.intrinsics.promise_proto,
+                vm.roots.intrinsics.base_iter_proto,
+                vm.roots.intrinsics.array_iter_proto,
+                vm.roots.intrinsics.string_iter_proto,
+                vm.roots.intrinsics.map_iter_proto,
+                vm.roots.intrinsics.set_iter_proto,
+                vm.roots.intrinsics.regexp_str_iter_proto,
+            ] {
+                if !p.is_null() {
+                    object::mark_as_prototype_chain(&mut vm, p);
+                }
+            }
         }
         vm.sync_atom_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
         vm.sync_kernel_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
@@ -870,7 +890,12 @@ impl Vm {
             Ok(v) => v,
             Err(ptr) => unsafe {
                 let cell = &*(self.heap.ptr_to_raw(ptr) as *const BoxedDoubleCell);
-                Value(cell.value.to_bits())
+                let bits = cell.value.to_bits();
+                Value(if bits >= ibex_value::FIRST_TAG_BITS {
+                    ibex_value::CANONICAL_NAN_BITS
+                } else {
+                    bits
+                })
             },
         }
     }
@@ -984,7 +1009,16 @@ impl Vm {
     /// Read current UTC epoch milliseconds from the realm's `HostEnv::clock`.
     #[inline]
     pub fn now_ms(&self) -> i64 {
-        self.host_env.clock.now_ms()
+        let raw = self.host_env.clock.now_ms();
+        if matches!(self.host_env.clock, crate::host::HostClock::System)
+            && self.host_env.timer_resolution_us >= 1000
+        {
+            let step_ms = (self.host_env.timer_resolution_us / 1000) as i64;
+            if step_ms > 0 {
+                return raw.div_euclid(step_ms).saturating_mul(step_ms);
+            }
+        }
+        raw
     }
 
     /// Read always-on separate minor/major GC pause telemetry from this realm's heap.

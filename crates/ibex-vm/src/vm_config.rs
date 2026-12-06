@@ -434,8 +434,10 @@ impl RootVisitor for VmRoots {
             .on_live_native_fn(builtin_id, bound_cap, visitor);
     }
 
-    fn on_live_host_cap(&mut self, slot: u32, aux: u16) {
-        self.cap_table.mark_live(slot, aux);
+    fn on_live_host_cap(&mut self, builtin_id: u32, slot: u32, aux: u16) {
+        if builtin_id == crate::builtins::BuiltinId::InvokeHostCap as u32 {
+            self.cap_table.mark_live(slot, aux);
+        }
     }
 
     fn finish_major_gc(&mut self, commit: bool) {

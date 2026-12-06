@@ -1,37 +1,5 @@
-// IBS0 snapshot validation helper (`reject_proxy_cycles`) and `restore_snapshot`
+// IBS0 snapshot restoration (`restore_snapshot`, `restore_snapshot_with_caps`, and `Vm` helpers)
 // (included from `snapshot.rs` to stay below the 1,500-line file cap).
-
-fn reject_proxy_cycles(
-    cells: &HashMap<u32, ValidCell>,
-    tpl: &[u8],
-    old_bytes: &[u8],
-) -> Result<(), VmError> {
-    let is_proxy = |addr: u32| cells.get(&addr).is_some_and(|c| c.kind == CellKind::Proxy);
-    let target_proxy = |addr: u32| {
-        let cell = &cells[&addr];
-        let buf = if cell.in_old { old_bytes } else { tpl };
-        Some(rd_u32_le(buf, cell.slice_off + 8)).filter(|&t| is_proxy(t))
-    };
-    let mut seen: HashMap<u32, bool> = HashMap::new();
-    for &start in cells.keys().filter(|&&a| is_proxy(a)) {
-        let mut walk = Vec::new();
-        let mut cur = Some(start);
-        while let Some(addr) = cur {
-            match seen.get(&addr) {
-                Some(false) => return Err(verr("IBS0 Proxy.target chain is a cycle")),
-                Some(true) => break,
-                None => {}
-            }
-            seen.insert(addr, false);
-            walk.push(addr);
-            cur = target_proxy(addr);
-        }
-        for addr in walk {
-            seen.insert(addr, true);
-        }
-    }
-    Ok(())
-}
 
 /// Restore a fresh `Vm` from a relocatable `IBS0` snapshot, verifying integrity and the
 /// complete bounded heap representation BEFORE installing heap bytes, rebinding external
@@ -89,11 +57,14 @@ pub fn restore_snapshot_with_caps(
         let (s, ptr, tag, sid) = (r.str()?, r.ptr()?, r.u8()?, r.u32()?);
         let kind = AtomTable::decode_kind(tag, sid)
             .ok_or_else(|| VmError::Verify("invalid IBS0 atom kind".into()))?;
-        atoms.push_restored(s, ptr, kind);
+        atoms.push_restored(s, ptr, kind)?;
     }
 
     // 3. SymbolTable
     let sym_len = r.u32()? as usize;
+    if sym_len == 0 || sym_len > (ibex_value::MAX_SMALL_ID as usize) + 1 {
+        return Err(VmError::Verify("invalid IBS0 SymbolTable length".into()));
+    }
     let mut descriptions = Vec::with_capacity(sym_len.min(1024));
     for _ in 0..sym_len {
         if r.bool_u8()? {
@@ -107,8 +78,21 @@ pub fn restore_snapshot_with_caps(
     let mut registered = HashSet::with_capacity(gf_len.min(1024));
     for _ in 0..gf_len {
         let k = r.str()?;
-        let id = SymbolId(r.u32()?);
-        global_for.insert(k, id);
+        let raw_id = r.u32()?;
+        if raw_id == 0
+            || raw_id > ibex_value::MAX_SMALL_ID
+            || (raw_id as usize) >= descriptions.len()
+        {
+            return Err(VmError::Verify(
+                "IBS0 SymbolTable global_for id out of bounds".into(),
+            ));
+        }
+        let id = SymbolId(raw_id);
+        if global_for.insert(k, id).is_some() {
+            return Err(VmError::Verify(
+                "duplicate IBS0 SymbolTable global_for key".into(),
+            ));
+        }
         registered.insert(id.0);
     }
     let symbols = SymbolTable::from_parts(descriptions, global_for, registered);
@@ -313,9 +297,13 @@ pub fn restore_snapshot_with_caps(
     for _ in 0..cap_n {
         let slot = r.u32()?;
         let generation = r.u32()?;
-        if generation == 0 || !seen_cap_slots.insert(slot) {
+        if generation == 0
+            || generation > 65_535
+            || (slot as usize) >= crate::cap_table::DEFAULT_MAX_CAPS
+            || !seen_cap_slots.insert(slot)
+        {
             return Err(VmError::Verify(
-                "invalid or duplicate prelude CapSlot in IBS0 snapshot".into(),
+                "invalid, out-of-range, or duplicate prelude CapSlot in IBS0 snapshot".into(),
             ));
         }
         prelude_caps.push(CapSlot { slot, generation });
@@ -351,6 +339,7 @@ pub fn restore_snapshot_with_caps(
         &intrinsics,
         host_slots,
         &atoms,
+        &symbols,
         &shapes,
         &regexp_ptrs,
         &saved_modules,
@@ -415,6 +404,15 @@ pub fn restore_snapshot_with_caps(
         }
     }
 
+    // Clear any stale FLAG_PROMISE_UNHANDLED bit so `unhandled_rejections` tracking stays exact.
+    vm.heap.for_each_live_cell(|_ptr, hdr, p| {
+        if hdr.kind() == Some(CellKind::Promise) && (hdr.meta & FLAG_PROMISE_UNHANDLED) != 0 {
+            unsafe {
+                (*(p as *mut PromiseCell)).header.meta &= !FLAG_PROMISE_UNHANDLED;
+            }
+        }
+    });
+
     if !saved_modules.is_empty() {
         for (mod_bytes, mod_strings) in saved_modules {
             let mid = vm.load_module_id(mod_bytes.to_vec())? as usize;
@@ -423,8 +421,13 @@ pub fn restore_snapshot_with_caps(
         vm.activate_module(active_module);
     }
 
-    if want_lockdown && !vm.locked_down {
-        vm.lockdown_intrinsics();
+    // Never trust the untrusted snapshot's `locked_down` byte to skip intrinsic lockdown!
+    if want_lockdown {
+        if locked_down {
+            vm.harden_restored_intrinsics();
+        } else {
+            vm.lockdown_intrinsics();
+        }
     }
 
     vm.sync_kernel_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
@@ -485,6 +488,273 @@ impl Vm {
     }
 }
 
+
+struct ShapeSummary {
+    min_slots: usize,
+    accessor_slots: Vec<usize>,
+}
+
+fn validate_shape_table(
+    shapes: &ShapeTable,
+    atoms: &AtomTable,
+) -> Result<Vec<ShapeSummary>, VmError> {
+    if shapes.shapes.len() < 2 {
+        return Err(VmError::Verify("IBS0 ShapeTable missing sentinel/root shapes".into()));
+    }
+    if shapes.shapes[0].id != 0
+        || shapes.shapes[0].parent != 0
+        || shapes.shapes[0].key != u32::MAX
+        || shapes.shapes[0].prop_count != 0
+        || shapes.shapes[1].id != 1
+        || shapes.shapes[1].parent != 0
+        || shapes.shapes[1].key != u32::MAX
+        || shapes.shapes[1].prop_count != 0
+    {
+        return Err(VmError::Verify("malformed IBS0 ShapeTable root shapes".into()));
+    }
+    if shapes.frozen_empty_shape != 0 && (shapes.frozen_empty_shape as usize) >= shapes.shapes.len()
+    {
+        return Err(VmError::Verify(
+            "IBS0 frozen_empty_shape out of bounds".into(),
+        ));
+    }
+    let n_shapes = shapes.shapes.len();
+    let n_atoms = atoms.names.len();
+    for (idx, sh) in shapes.shapes.iter().enumerate() {
+        if sh.id != idx as u32 {
+            return Err(VmError::Verify("IBS0 Shape id mismatch".into()));
+        }
+        if (sh.parent as usize) >= n_shapes {
+            return Err(VmError::Verify("IBS0 Shape parent out of bounds".into()));
+        }
+        if sh.key != u32::MAX && (sh.key as usize) >= n_atoms {
+            return Err(VmError::Verify("IBS0 Shape key atom out of bounds".into()));
+        }
+        let is_dict = (sh.flags & SHAPE_FLAG_DICT) != 0;
+        if is_dict && sh.prop_map.is_none() {
+            return Err(VmError::Verify("IBS0 dict Shape missing prop_map".into()));
+        }
+        for &(a, _, child) in &sh.transitions {
+            if (a as usize) >= n_atoms || child == 0 || (child as usize) >= n_shapes {
+                return Err(VmError::Verify(
+                    "IBS0 Shape transition atom or child out of bounds".into(),
+                ));
+            }
+        }
+        if let Some(ref map) = sh.prop_map {
+            for (&k, &desc) in map.iter() {
+                if (k as usize) >= n_atoms {
+                    return Err(VmError::Verify("IBS0 Shape prop_map atom out of bounds".into()));
+                }
+                if desc.slot > 1_000_000 {
+                    return Err(VmError::Verify("IBS0 Shape prop_map slot out of range".into()));
+                }
+            }
+        }
+        if sh.prop_count > 1_000_000 {
+            return Err(VmError::Verify("IBS0 Shape prop_count out of range".into()));
+        }
+    }
+
+    // 3-color parent-chain cycle check (0=unvisited, 1=visiting, 2=done).
+    let mut color = vec![0u8; n_shapes];
+    color[0] = 2;
+    let mut stack = Vec::new();
+    for start in 1..n_shapes {
+        if color[start] != 0 {
+            continue;
+        }
+        stack.clear();
+        let mut cur = start;
+        while cur != 0 {
+            if color[cur] == 1 {
+                return Err(VmError::Verify("IBS0 Shape parent cycle detected".into()));
+            }
+            if color[cur] == 2 {
+                break;
+            }
+            color[cur] = 1;
+            stack.push(cur);
+            cur = shapes.shapes[cur].parent as usize;
+        }
+        for id in &stack {
+            color[*id] = 2;
+        }
+    }
+
+    // Precompute per-shape required slot count and accessor slot list.
+    let mut summaries = Vec::with_capacity(n_shapes);
+    for (idx, sh) in shapes.shapes.iter().enumerate() {
+        if idx == 0 {
+            summaries.push(ShapeSummary {
+                min_slots: 0,
+                accessor_slots: Vec::new(),
+            });
+            continue;
+        }
+        let mut min_slots = 0usize;
+        let mut accessor_slots = Vec::new();
+        if (sh.flags & SHAPE_FLAG_DICT) != 0 {
+            if let Some(ref map) = sh.prop_map {
+                for desc in map.values() {
+                    let s = desc.slot as usize;
+                    min_slots = min_slots.max(s + 1);
+                    if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+                        accessor_slots.push(s);
+                    }
+                }
+            }
+        } else {
+            let mut cur = idx as u32;
+            let mut chain_props = 0u32;
+            let mut root_reserved = 0u32;
+            while cur != 0 {
+                let s = &shapes.shapes[cur as usize];
+                if s.key != u32::MAX {
+                    chain_props += 1;
+                    let slot = s.slot as usize;
+                    min_slots = min_slots.max(slot + 1);
+                    if (s.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+                        accessor_slots.push(slot);
+                    }
+                } else if s.parent == 0 {
+                    root_reserved = s.prop_count;
+                    min_slots = min_slots.max(root_reserved as usize);
+                }
+                cur = s.parent;
+            }
+            if chain_props + root_reserved != sh.prop_count {
+                return Err(VmError::Verify(
+                    "IBS0 non-dict Shape prop_count mismatch with parent chain".into(),
+                ));
+            }
+        }
+        summaries.push(ShapeSummary {
+            min_slots,
+            accessor_slots,
+        });
+    }
+    Ok(summaries)
+}
+
+fn cell_proto_offset(kind: CellKind) -> Option<usize> {
+    match kind {
+        CellKind::Object | CellKind::ArrayBuffer => Some(12),
+        CellKind::Array
+        | CellKind::Closure
+        | CellKind::NativeFn
+        | CellKind::Promise
+        | CellKind::Map
+        | CellKind::Set
+        | CellKind::WeakMap
+        | CellKind::WeakSet
+        | CellKind::RegExp
+        | CellKind::WeakRef => Some(8),
+        CellKind::TypedArray => Some(20),
+        _ => None,
+    }
+}
+
+fn reject_graph_cycles(
+    cells: &HashMap<u32, ValidCell>,
+    tpl: &[u8],
+    old_bytes: &[u8],
+    bound_callbacks: &[BoundCallback],
+) -> Result<(), VmError> {
+    // 1. Proxy.target acyclicity.
+    let is_proxy = |addr: u32| cells.get(&addr).is_some_and(|c| c.kind == CellKind::Proxy);
+    let target_proxy = |addr: u32| {
+        let cell = &cells[&addr];
+        let buf = if cell.in_old { old_bytes } else { tpl };
+        Some(rd_u32_le(buf, cell.slice_off + 8)).filter(|&t| is_proxy(t))
+    };
+    let mut seen: HashMap<u32, bool> = HashMap::new();
+    for &start in cells.keys().filter(|&&a| is_proxy(a)) {
+        let mut walk = Vec::new();
+        let mut cur = Some(start);
+        while let Some(addr) = cur {
+            match seen.get(&addr) {
+                Some(false) => return Err(verr("IBS0 Proxy.target chain is a cycle")),
+                Some(true) => break,
+                None => {}
+            }
+            seen.insert(addr, false);
+            walk.push(addr);
+            cur = target_proxy(addr);
+        }
+        for addr in walk {
+            seen.insert(addr, true);
+        }
+    }
+
+    // 2. Prototype chain acyclicity across all object-family cells.
+    let mut proto_seen: HashMap<u32, bool> = HashMap::new();
+    for (&start, cell) in cells {
+        if cell_proto_offset(cell.kind).is_none() || proto_seen.contains_key(&start) {
+            continue;
+        }
+        let mut walk = Vec::new();
+        let mut cur = Some(start);
+        while let Some(addr) = cur {
+            match proto_seen.get(&addr) {
+                Some(false) => return Err(verr("IBS0 prototype chain cycle detected")),
+                Some(true) => break,
+                None => {}
+            }
+            proto_seen.insert(addr, false);
+            walk.push(addr);
+            let c = &cells[&addr];
+            cur = cell_proto_offset(c.kind).and_then(|poff| {
+                let buf = if c.in_old { old_bytes } else { tpl };
+                let p = rd_u32_le(buf, c.slice_off + poff);
+                (p != 0).then_some(p)
+            });
+        }
+        for addr in walk {
+            proto_seen.insert(addr, true);
+        }
+    }
+
+    // 3. BoundCallback::BoundFn target chain acyclicity.
+    let mut cb_color = vec![0u8; bound_callbacks.len()];
+    let mut cb_walk = Vec::new();
+    for start in 0..bound_callbacks.len() {
+        if cb_color[start] != 0 {
+            continue;
+        }
+        cb_walk.clear();
+        let mut cur = Some(start);
+        while let Some(idx) = cur {
+            if cb_color[idx] == 1 {
+                return Err(verr("IBS0 BoundFn target cycle detected"));
+            }
+            if cb_color[idx] == 2 {
+                break;
+            }
+            cb_color[idx] = 1;
+            cb_walk.push(idx);
+            cur = match &bound_callbacks[idx] {
+                BoundCallback::BoundFn { target, .. } => target
+                    .as_ptr()
+                    .filter(|_| target.is_object())
+                    .and_then(|p| cells.get(&p.raw()))
+                    .filter(|c| {
+                        c.kind == CellKind::NativeFn && c.extra == BuiltinId::BoundCallback as u32
+                    })
+                    .map(|c| {
+                        let buf = if c.in_old { old_bytes } else { tpl };
+                        rd_u32_le(buf, c.slice_off + 12) as usize
+                    }),
+                _ => None,
+            };
+        }
+        for &idx in &cb_walk {
+            cb_color[idx] = 2;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_snapshot_roots(
     cells: &HashMap<u32, ValidCell>,
@@ -493,6 +763,7 @@ fn validate_snapshot_roots(
     intrinsics: &Intrinsics,
     host_slots: HeapPtr32,
     atoms: &AtomTable,
+    symbols: &SymbolTable,
     regexp_ptrs: &[HeapPtr32],
     regexp_count: usize,
     saved_modules: &[(&[u8], Vec<HeapPtr32>)],
@@ -502,7 +773,7 @@ fn validate_snapshot_roots(
     web_slots: &[Value],
     abort_signal_atom: u32,
 ) -> Result<(), VmError> {
-    reject_proxy_cycles(cells, tpl, old_bytes)?;
+    reject_graph_cycles(cells, tpl, old_bytes, bound_callbacks)?;
     validate_ptr_kind(
         cells,
         intrinsics.global_obj,
@@ -511,19 +782,43 @@ fn validate_snapshot_roots(
         "intrinsics.global_obj",
     )?;
     let intr_all = intrinsics.to_u32_vec();
-    for &p in &intr_all[..78] {
-        validate_ptr_kind(cells, HeapPtr32::new(p), true, is_object_family, "intrinsics")?;
+    for (i, &p) in intr_all[..78].iter().enumerate() {
+        let ptr = HeapPtr32::new(p);
+        if !host_slots.is_null() && ptr == host_slots {
+            return Err(verr("IBS0 intrinsics aliases private host_slots WeakMap"));
+        }
+        if i < 26 {
+            validate_ptr_kind(cells, ptr, false, |k| k == CellKind::Object, "intrinsics.proto")?;
+        } else if i < 56 {
+            validate_ptr_kind(cells, ptr, false, is_object_family, "intrinsics.core")?;
+        } else if i < 70 {
+            validate_ptr_kind(
+                cells,
+                ptr,
+                true,
+                |k| k == CellKind::Object,
+                "intrinsics.extra_proto",
+            )?;
+        } else {
+            validate_ptr_kind(cells, ptr, true, is_object_family, "intrinsics.extra")?;
+        }
     }
     for &p in &intr_all[78..86] {
         validate_ptr_kind(
             cells,
             HeapPtr32::new(p),
-            true,
+            false,
             is_string_kind,
             "intrinsics.typeof_strs",
         )?;
     }
-    validate_ptr_kind(cells, host_slots, true, |k| k == CellKind::WeakMap, "host_slots")?;
+    validate_ptr_kind(
+        cells,
+        host_slots,
+        true,
+        |k| k == CellKind::WeakMap,
+        "host_slots",
+    )?;
     for &c in &atoms.cells {
         validate_ptr_kind(cells, c, true, is_string_kind, "atoms.cells")?;
     }
@@ -566,7 +861,7 @@ fn validate_snapshot_roots(
                 }
             }
             BoundCallback::PromiseFinally { on_finally, .. } => {
-                validate_value(cells, *on_finally)?
+                validate_value(cells, symbols, host_slots, *on_finally)?
             }
             BoundCallback::PromiseCombStep {
                 out_promise,
@@ -600,10 +895,10 @@ fn validate_snapshot_roots(
                 this_arg,
                 preset_args,
             } => {
-                validate_value(cells, *target)?;
-                validate_value(cells, *this_arg)?;
+                validate_value(cells, symbols, host_slots, *target)?;
+                validate_value(cells, symbols, host_slots, *this_arg)?;
                 for &a in preset_args {
-                    validate_value(cells, a)?;
+                    validate_value(cells, symbols, host_slots, a)?;
                 }
             }
             BoundCallback::ProxyRevoke { proxy } => {
@@ -615,11 +910,60 @@ fn validate_snapshot_roots(
                     "BoundCallback.proxy",
                 )?;
             }
-            BoundCallback::IteratorNext { target, .. } => validate_value(cells, *target)?,
+            BoundCallback::IteratorNext {
+                kind,
+                target,
+                exhausted,
+                ..
+            } => {
+                validate_value(cells, symbols, host_slots, *target)?;
+                if !exhausted {
+                    match kind {
+                        IterKind::StringChars => {
+                            if !target.is_string() {
+                                return Err(verr(
+                                    "IBS0 IteratorNext(StringChars) target is not a String",
+                                ));
+                            }
+                        }
+                        IterKind::MapEntries | IterKind::MapKeys | IterKind::MapValues => {
+                            let Some(p) = target.as_ptr().filter(|_| target.is_object()) else {
+                                return Err(verr("IBS0 IteratorNext(Map) target is not an Object"));
+                            };
+                            validate_ptr_kind(
+                                cells,
+                                p,
+                                false,
+                                |k| k == CellKind::Map,
+                                "IteratorNext.Map",
+                            )?;
+                        }
+                        IterKind::SetEntries | IterKind::SetValues => {
+                            let Some(p) = target.as_ptr().filter(|_| target.is_object()) else {
+                                return Err(verr("IBS0 IteratorNext(Set) target is not an Object"));
+                            };
+                            validate_ptr_kind(
+                                cells,
+                                p,
+                                false,
+                                |k| k == CellKind::Set,
+                                "IteratorNext.Set",
+                            )?;
+                        }
+                        IterKind::ArrayEntries | IterKind::ArrayKeys | IterKind::ArrayValues => {
+                            if !target.is_object() {
+                                return Err(verr(
+                                    "IBS0 IteratorNext(Array) target is not an Object",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     for &ws in web_slots {
-        validate_value(cells, ws)?;
+        validate_value(cells, symbols, host_slots, ws)?;
     }
     if abort_signal_atom != 0 && !atoms.is_private_atom(abort_signal_atom) {
         return Err(verr("invalid IBS0 abort_signal_atom"));

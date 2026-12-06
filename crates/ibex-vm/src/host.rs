@@ -296,6 +296,10 @@ pub struct HostEnv {
     pub crypto_rng: HostCryptoRng,
     /// Optional structured console callback capturing `console.{log,info,warn,error,debug}`.
     pub console: Option<HostConsole>,
+    /// Optional timer coarsening bucket in microseconds (`0` = full resolution, default).
+    /// Set to e.g. `100` (100 µs) or `1000` (1 ms) in multi-tenant sandboxes to reduce high-res
+    /// timing side-channel resolution on `performance.now()` (and `Date.now()` when `>= 1000` µs).
+    pub timer_resolution_us: u64,
 }
 
 impl HostEnv {
@@ -312,6 +316,7 @@ impl HostEnv {
             rng: None,
             crypto_rng: HostCryptoRng::Disabled,
             console: Some(HostConsole::silent()),
+            timer_resolution_us: 0,
         }
     }
 
@@ -332,6 +337,7 @@ impl Default for HostEnv {
             rng: None,
             crypto_rng: HostCryptoRng::OsCsprng,
             console: None,
+            timer_resolution_us: 0,
         }
     }
 }
@@ -578,7 +584,11 @@ pub(crate) fn rebind_snapshot_ext_natives(
                 "IBS0 snapshot requires unregistered ExternalNative dispatcher '{name}'"
             ))
         })?;
-        remap.insert(*old_id, new_id);
+        if remap.insert(*old_id, new_id).is_some() {
+            return Err(VmError::Verify(format!(
+                "duplicate IBS0 ExternalNative old_id {old_id}"
+            )));
+        }
     }
     let mut err: Option<VmError> = None;
     vm.heap.for_each_live_cell(|_ptr, hdr, p| {
@@ -705,6 +715,8 @@ impl Vm {
     }
 
     /// Read monotonically non-decreasing `performance.now()` milliseconds since `timeOrigin`.
+    /// When `host_env.timer_resolution_us > 0`, quantizes readings down to multiples of that
+    /// bucket (in microseconds) to mitigate high-resolution timing side channels.
     pub fn perf_now_ms(&mut self) -> f64 {
         let raw = match self.host_env.clock {
             HostClock::System => {
@@ -716,8 +728,14 @@ impl Vm {
                 (self.host_env.clock.now_ms() as f64 - origin).max(0.0)
             }
         };
-        if raw > self.last_perf_now_ms {
-            self.last_perf_now_ms = raw;
+        let quantized = if self.host_env.timer_resolution_us > 0 {
+            let step_ms = (self.host_env.timer_resolution_us as f64) / 1000.0;
+            (raw / step_ms).floor() * step_ms
+        } else {
+            raw
+        };
+        if quantized > self.last_perf_now_ms {
+            self.last_perf_now_ms = quantized;
         }
         self.last_perf_now_ms
     }

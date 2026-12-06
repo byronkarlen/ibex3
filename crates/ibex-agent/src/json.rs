@@ -136,8 +136,14 @@ impl JsonValue {
         Self::Object(map)
     }
 
-    /// Parse an RFC 8259 JSON string with depth and node caps (`MAX_JSON_DEPTH`, `MAX_JSON_NODES`).
+    /// Parse an RFC 8259 JSON string with byte, depth, and node caps (`MAX_JSON_BYTES`, `MAX_JSON_DEPTH`, `MAX_JSON_NODES`).
     pub fn parse(src: &str) -> Result<Self, String> {
+        if src.len() > MAX_JSON_BYTES {
+            return Err(format!(
+                "JSON input size {} exceeds limit ({MAX_JSON_BYTES})",
+                src.len()
+            ));
+        }
         let mut p = JsonParser {
             bytes: src.as_bytes(),
             pos: 0,
@@ -575,6 +581,13 @@ fn js_to_json_inner(
                 return Err("circular reference in Object".to_owned());
             }
             let sh = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
+            let prop_count = vm.shapes.get(sh).prop_count as usize;
+            if prop_count > budget.remaining_nodes {
+                seen.remove(&ptr.raw());
+                return Err(format!(
+                    "Object property count {prop_count} exceeds JSON conversion node limit ({MAX_JSON_NODES})"
+                ));
+            }
             let mut map = BTreeMap::new();
             for (atom, desc) in vm.shapes.own_keys_in_order(sh) {
                 if (desc.attrs & PROP_ENUMERABLE) == 0 || (desc.attrs & PROP_ACCESSOR) != 0 {
@@ -583,10 +596,10 @@ fn js_to_json_inner(
                 if (atom as usize) >= vm.roots.atoms.cells.len() {
                     continue;
                 }
-                let key = vm.roots.atoms.get_str(atom);
-                if ibex_vm::collections::is_hidden_prop_key(key) {
+                if vm.roots.atoms.is_hidden_atom(atom) {
                     continue;
                 }
+                let key = vm.roots.atoms.get_str(atom);
                 let prop = read_own_slot(vm, ptr, desc.slot);
                 if prop.is_undefined() {
                     continue;
@@ -622,12 +635,12 @@ fn value_matches_type(ty: &str, value: &JsonValue) -> bool {
     match ty {
         "null" => matches!(value, JsonValue::Null),
         "boolean" => matches!(value, JsonValue::Bool(_)),
-        "number" => matches!(value, JsonValue::Number(_)),
+        "number" => matches!(value, JsonValue::Number(n) if n.is_finite()),
         "integer" => matches!(value, JsonValue::Number(n) if n.is_finite() && n.fract() == 0.0),
         "string" => matches!(value, JsonValue::String(_)),
         "array" => matches!(value, JsonValue::Array(_)),
         "object" => matches!(value, JsonValue::Object(_)),
-        _ => true,
+        _ => false,
     }
 }
 
@@ -640,9 +653,13 @@ fn validate_schema_at(
     if depth > MAX_JSON_DEPTH {
         return Err(format!("{path}: schema validation depth exceeded"));
     }
-    let Some(obj) = schema.as_object() else {
-        return Ok(());
-    };
+    match schema {
+        JsonValue::Bool(true) => return Ok(()),
+        JsonValue::Bool(false) => return Err(format!("{path}: value disallowed by false schema")),
+        JsonValue::Object(_) => {}
+        _ => return Err(format!("{path}: invalid JSON Schema node")),
+    }
+    let obj = schema.as_object().unwrap();
     if let Some(ty) = obj.get("type") {
         let ok = match ty {
             JsonValue::String(t) => value_matches_type(t, value),
@@ -650,7 +667,7 @@ fn validate_schema_at(
                 .iter()
                 .filter_map(|v| v.as_str())
                 .any(|t| value_matches_type(t, value)),
-            _ => true,
+            _ => false,
         };
         if !ok {
             return Err(format!("{path}: expected JSON type {}", ty.to_json_string()));
@@ -708,12 +725,20 @@ fn validate_schema_at(
                 }
             }
             let props = obj.get("properties").and_then(JsonValue::as_object);
-            let forbid_extra = obj.get("additionalProperties") == Some(&JsonValue::Bool(false));
+            let addl = obj.get("additionalProperties");
             for (k, v) in map {
                 if let Some(ps) = props.and_then(|p| p.get(k)) {
                     validate_schema_at(ps, v, &format!("{path}.{k}"), depth + 1)?;
-                } else if forbid_extra {
-                    return Err(format!("{path}: unexpected additional property '{k}'"));
+                } else {
+                    match addl {
+                        None | Some(JsonValue::Bool(true)) => {}
+                        Some(JsonValue::Bool(false)) => {
+                            return Err(format!("{path}: unexpected additional property '{k}'"));
+                        }
+                        Some(sub_schema) => {
+                            validate_schema_at(sub_schema, v, &format!("{path}.{k}"), depth + 1)?;
+                        }
+                    }
                 }
             }
         }

@@ -650,6 +650,11 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
         if spec.op == Opcode::NewClosure {
             ins[4] = 1;
         }
+        if spec.op == Opcode::CallBuiltin {
+            let bid = 170u16.to_le_bytes();
+            ins[2] = bid[0];
+            ins[3] = bid[1];
+        }
         for opnd in spec.operands {
             let off = opnd.byte_offset as usize;
             match opnd.kind {
@@ -851,48 +856,66 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                     });
                 }
                 OperandKind::BuiltinBase => {
-                    // Window: base + argc <= NUM_REGS (10)
-                    // Use bid=400 (PrivateBrandNew, argc==0) for argc=0 and bid=14 (ObjectAssign, argc>=1) for argc>=1.
+                    // Window: base + argc <= NUM_REGS (10).
+                    // Use `170` (RegExpCtor, argc <= 2) for argc=0 and `412` (CallSuper, argc >= 2)
+                    // for argc=3/4 so allowlist arity matches the window test.
+                    let bid_argc0 = 170u16.to_le_bytes().to_vec();
+                    let bid_argc3 = 412u16.to_le_bytes().to_vec();
                     cases.push(LeanCase {
                         desc: format!("{}.window_argc0_max", spec.name),
-                        code: build_stream(spec, &[(off, vec![NUM_REGS as u8, 0])]),
+                        code: build_stream(spec, &[(2, bid_argc0.clone()), (off, vec![NUM_REGS as u8, 0])]),
                         expect_rust_ok: true,
                         expect_lean_ok: true,
                         expect_rust_err_kind: None,
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.window_argc0_oob", spec.name),
-                        code: build_stream(spec, &[(off, vec![(NUM_REGS + 1) as u8, 0])]),
+                        code: build_stream(spec, &[(2, bid_argc0), (off, vec![(NUM_REGS + 1) as u8, 0])]),
                         expect_rust_ok: false,
                         expect_lean_ok: false,
                         expect_rust_err_kind: Some("inst.builtin_window"),
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.window_argc3_max", spec.name),
-                        code: build_stream(
-                            spec,
-                            &[
-                                (2, 14u16.to_le_bytes().to_vec()),
-                                (off, vec![(NUM_REGS - 3) as u8, 3]),
-                            ],
-                        ),
+                        code: build_stream(spec, &[(2, bid_argc3.clone()), (off, vec![(NUM_REGS - 3) as u8, 3])]),
                         expect_rust_ok: true,
                         expect_lean_ok: true,
                         expect_rust_err_kind: None,
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.window_argc3_oob", spec.name),
-                        code: build_stream(
-                            spec,
-                            &[
-                                (2, 14u16.to_le_bytes().to_vec()),
-                                (off, vec![(NUM_REGS - 3) as u8, 4]),
-                            ],
-                        ),
+                        code: build_stream(spec, &[(2, bid_argc3), (off, vec![(NUM_REGS - 3) as u8, 4])]),
                         expect_rust_ok: false,
                         expect_lean_ok: false,
                         expect_rust_err_kind: Some("inst.builtin_window"),
                     });
+                    // Explicit CallBuiltin allowlist & arity differential checks (Rust <-> Lean 4):
+                    for (label, bid, argc, expect_ok) in [
+                        ("allow_14_argc2", 14u16, 2u8, true),
+                        ("allow_550_argc2", 550u16, 2u8, true),
+                        ("allow_570_argc1", 570u16, 1u8, true),
+                        ("forbid_0_argc0", 0u16, 0u8, false),
+                        ("forbid_host_cap_7", 7u16, 0u8, false),
+                        ("forbid_eval_333", 333u16, 1u8, false),
+                        ("forbid_fn_ctor_340", 340u16, 1u8, false),
+                        ("forbid_iter_next_409", 409u16, 1u8, false),
+                        ("forbid_unknown_999", 999u16, 0u8, false),
+                        ("bad_arity_170_argc3", 170u16, 3u8, false),
+                        ("bad_arity_405_argc1", 405u16, 1u8, false),
+                        ("bad_arity_412_argc1", 412u16, 1u8, false),
+                        ("bad_arity_570_argc0", 570u16, 0u8, false),
+                    ] {
+                        cases.push(LeanCase {
+                            desc: format!("{}.{label}", spec.name),
+                            code: build_stream(
+                                spec,
+                                &[(2, bid.to_le_bytes().to_vec()), (off, vec![0, argc])],
+                            ),
+                            expect_rust_ok: expect_ok,
+                            expect_lean_ok: expect_ok,
+                            expect_rust_err_kind: if expect_ok { None } else { Some("inst.forbidden_builtin") },
+                        });
+                    }
                 }
                 OperandKind::Rel16 => {
                     let len = spec.byte_len as i16;

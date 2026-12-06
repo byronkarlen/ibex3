@@ -179,11 +179,19 @@ pub fn check_inherited_put(
                     return Ok(true);
                 }
                 if (desc.attrs & crate::shape::PROP_WRITABLE) == 0 {
+                    // Override-safe `[[Set]]` (LLP 0001#5): hardened immutable-proto intrinsics
+                    // allow mutable derived objects/functions to shadow via an own property.
+                    if hdr.has_immutable_proto() || vm.shapes.is_immutable_proto(hdr.extra) {
+                        return Ok(false);
+                    }
                     return Err(vm.make_type_error("cannot assign to read-only property"));
                 }
                 return Ok(false);
             }
             cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::ObjectCell)).proto };
+        } else if hdr.kind() == Some(CellKind::Proxy) {
+            let _ = crate::proxy::proxy_set(vm, cur, atom, val, receiver)?;
+            return Ok(true);
         } else {
             break;
         }

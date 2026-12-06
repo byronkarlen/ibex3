@@ -33,3 +33,7 @@ node scripts/test262.mjs --test262 <path/to/test262> --include-known-issues --fi
 ```
 
 Remove each test from `scripts/test262-known-issues.json` as it is fixed, and close this issue once all 39 cases pass.
+
+## Progress
+
+- **2026-12-05 (Pass 3 security hardening):** Hardened exotic Array `Object.defineProperty` (`crates/ibex-vm/src/descriptor.rs`) to enforce `is_object_extensible` prior to `array_set` / `array_set_length` and preserve `PROP_WRITABLE | PROP_ENUMERABLE` when migrating sealed dense elements into `aux_props`, with regression coverage in `crates/ibex-vm/tests/pass3_security.rs`. Keep open until verified against an upstream `tc39/test262` checkout to prune passing entries from `scripts/test262-known-issues.json`.

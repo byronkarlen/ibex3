@@ -99,7 +99,7 @@ int ibex_try_call_coll_fast(
                     uint8_t *ks = cage + koff;
                     uint32_t kmeta; memcpy(&kmeta, ks, 4);
                     const uint8_t *kd; uint32_t klen, kb;
-                    if ((kmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, ks, kmeta, &kd, &klen, &kb)) {
+                    if ((kmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, ks, kmeta, &kd, &klen, &kb) && klen <= 1024u) {
                         if (ht_off != 0u) {
                             uint32_t khash; memcpy(&khash, ks + 8, 4);
                             if (khash == 0u) {
@@ -193,7 +193,7 @@ int ibex_try_call_coll_fast(
                     uint8_t *ks = cage + koff;
                     uint32_t kmeta; memcpy(&kmeta, ks, 4);
                     uint32_t kb;
-                    if ((kmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, ks, kmeta, &kd_ptr, &klen, &kb)) {
+                    if ((kmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, ks, kmeta, &kd_ptr, &klen, &kb) && klen <= 1024u) {
                         if (ht_off != 0u) {
                             memcpy(&khash, ks + 8, 4);
                             if (khash == 0u) {

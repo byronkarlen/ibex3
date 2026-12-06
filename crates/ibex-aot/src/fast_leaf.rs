@@ -465,7 +465,8 @@ pub fn emit_fast_leaf_helper(
             DecodedOp::GetLength { dst, obj } => {
                 let _ = writeln!(out, "    if ((r{obj} & PTAG_MASK) == PTAG_OBJECT) {{");
                 let _ = writeln!(out, "        const uint8_t *_o = cage + (uint32_t)r{obj}; uint32_t _m; memcpy(&_m, _o, 4); uint32_t _k = _m & 0xffu;");
-                let _ = writeln!(out, "        if (__builtin_expect(_k == CELL_ARRAY || _k == CELL_TYPED_ARRAY, 1)) {{ uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); }} else FL_BAIL();");
+                let _ = writeln!(out, "        if (__builtin_expect(_k == CELL_ARRAY, 1)) {{ uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); }}");
+                let _ = writeln!(out, "        else if (_k == CELL_TYPED_ARRAY && (_m & FLAG_TA_AUTO_LEN) == 0u) {{ uint32_t _ab, _tp; memcpy(&_ab, _o + 8, 4); memcpy(&_tp, _o + 32, 4); if (_ab == 0u || _tp != 0u) FL_BAIL(); uint32_t _am; memcpy(&_am, cage + _ab, 4); const uint8_t *_adp; memcpy(&_adp, cage + _ab + 16, sizeof(_adp)); if (_adp == NULL || (_am & FLAG_AB_RESIZABLE) != 0u) FL_BAIL(); uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); }} else FL_BAIL();");
                 let _ = writeln!(out, "    }} else if ((r{obj} & PTAG_MASK) == PTAG_STRING) {{");
                 let _ = writeln!(out, "        uint32_t _l; memcpy(&_l, cage + (uint32_t)r{obj} + 4, 4); r{dst} = f64_to_u64((double)_l);");
                 let _ = writeln!(out, "    }} else FL_BAIL();");

@@ -21,7 +21,7 @@ pub use pool::{PoolJob, PoolJobOutcome, VmPool};
 pub use replay::{REPLAY_FORMAT_VERSION, ReplayBundle, ReplayEvent, ReplayValue, sha256_hex};
 pub use sandbox::{
     AgentError, AgentLogEntry, AgentSandbox, AgentSandboxConfig, AgentSession, AgentTurnReport,
-    Checkpoint, IntendedEffectPlan, TurnError,
+    Checkpoint, IntendedEffectPlan, ReplayLimits, SecretRedactor, TurnError,
 };
 pub use tools::{
     EffectClass, EffectMode, StagedEffect, TaskBudget, ToolCallRecord, ToolError, ToolHandler,

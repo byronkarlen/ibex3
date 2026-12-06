@@ -11,7 +11,8 @@ use crate::driver::{
 };
 use crate::json::{JsonValue, js_to_json};
 use crate::replay::{
-    REPLAY_FORMAT_VERSION, ReplayBundle, ReplayEvent, ReplayValue, sha256_hex,
+    MAX_REPLAY_FUEL_BUDGET, MAX_REPLAY_HEAP_BYTES, REPLAY_FORMAT_VERSION, ReplayBundle,
+    ReplayEvent, ReplayValue, sha256_hex,
 };
 use crate::tools::{
     EffectClass, EffectMode, StagedEffect, TaskBudget, ToolCallRecord, ToolError, ToolMeta,
@@ -35,6 +36,46 @@ use std::time::{Duration, Instant};
 const MAX_LOG_ENTRIES: usize = 512;
 const MAX_LOG_BYTES: usize = 256 * 1024;
 const DEFAULT_COMPILE_CACHE_CAP: usize = 64;
+const MAX_COMPILE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const REDACTED_TAINTED_MARKER: &str = "[REDACTED:TAINTED]";
+
+/// Host-supplied secret redaction hook applied to captured logs, replay errors, and tool outputs.
+#[derive(Clone)]
+pub struct SecretRedactor(pub Arc<dyn Fn(&str) -> String + Send + Sync>);
+
+impl SecretRedactor {
+    pub fn new(f: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn redact(&self, s: &str) -> String {
+        (self.0)(s)
+    }
+}
+
+impl fmt::Debug for SecretRedactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretRedactor(<fn>)")
+    }
+}
+
+/// Resource ceilings enforced by [`AgentSandbox::replay_with_limits`].
+#[derive(Clone, Copy, Debug)]
+pub struct ReplayLimits {
+    pub max_heap_bytes: usize,
+    pub max_fuel_budget: u64,
+    pub timeout: Option<Duration>,
+}
+
+impl Default for ReplayLimits {
+    fn default() -> Self {
+        Self {
+            max_heap_bytes: MAX_REPLAY_HEAP_BYTES,
+            max_fuel_budget: MAX_REPLAY_FUEL_BUDGET,
+            timeout: Some(Duration::from_secs(10)),
+        }
+    }
+}
 
 /// Configuration for [`AgentSandbox`] and [`AgentSession`].
 #[derive(Clone, Debug)]
@@ -51,6 +92,10 @@ pub struct AgentSandboxConfig {
     pub compile_limits: CompileLimits,
     pub admit_policy: Option<AdmitPolicy>,
     pub compile_cache_capacity: usize,
+    /// When `false` (default), tainted tool outputs and tainted final results are redacted in `ReplayBundle`.
+    pub record_tainted_outputs: bool,
+    /// Optional secret redactor applied to console logs and `ReplayBundle` text payloads.
+    pub secret_redactor: Option<SecretRedactor>,
 }
 
 impl Default for AgentSandboxConfig {
@@ -68,6 +113,8 @@ impl Default for AgentSandboxConfig {
             compile_limits: CompileLimits::default(),
             admit_policy: None,
             compile_cache_capacity: DEFAULT_COMPILE_CACHE_CAP,
+            record_tainted_outputs: false,
+            secret_redactor: None,
         }
     }
 }
@@ -194,9 +241,16 @@ impl LogSink {
         g.truncated = false;
     }
 
-    fn host_console(&self) -> HostConsole {
+    fn host_console(&self, redactor: Option<SecretRedactor>) -> HostConsole {
         let inner = Arc::clone(&self.0);
-        HostConsole::new(move |level, msg| {
+        HostConsole::new(move |level, raw_msg| {
+            let redacted_owned;
+            let msg = if let Some(ref red) = redactor {
+                redacted_owned = red.redact(raw_msg);
+                redacted_owned.as_str()
+            } else {
+                raw_msg
+            };
             let mut g = inner.lock().unwrap();
             if g.entries.len() >= MAX_LOG_ENTRIES || g.bytes >= MAX_LOG_BYTES {
                 g.truncated = true;
@@ -231,9 +285,11 @@ impl LogSink {
     }
 }
 
-/// Content-addressed FIFO-evicting `.ibc` bytecode cache keyed by SHA-256 of source + options.
+/// Content-addressed FIFO-evicting `.ibc` bytecode cache bounded by entry count AND total bytes.
 struct CompileCache {
     cap: usize,
+    max_bytes: usize,
+    total_bytes: usize,
     order: VecDeque<String>,
     map: HashMap<String, Vec<u8>>,
 }
@@ -242,6 +298,8 @@ impl CompileCache {
     fn new(cap: usize) -> Self {
         Self {
             cap,
+            max_bytes: MAX_COMPILE_CACHE_BYTES,
+            total_bytes: 0,
             order: VecDeque::new(),
             map: HashMap::new(),
         }
@@ -266,12 +324,16 @@ impl CompileCache {
             return Ok(cached.clone());
         }
         let bytes = compile_agent_snippet(source, filename, cfg)?;
-        if self.cap > 0 {
-            if self.order.len() >= self.cap
+        if self.cap > 0 && bytes.len() <= self.max_bytes {
+            while (self.order.len() >= self.cap
+                || self.total_bytes.saturating_add(bytes.len()) > self.max_bytes)
                 && let Some(old) = self.order.pop_front()
             {
-                self.map.remove(&old);
+                if let Some(removed) = self.map.remove(&old) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+                }
             }
+            self.total_bytes = self.total_bytes.saturating_add(bytes.len());
             self.order.push_back(key.clone());
             self.map.insert(key, bytes.clone());
         }
@@ -430,7 +492,7 @@ impl AgentSession {
                 time_origin_ms: Some(config.initial_now_ms as f64),
                 tz_offset_minutes: config.tz_offset_minutes,
                 rng: Some(rng),
-                console: Some(logs.host_console()),
+                console: Some(logs.host_console(config.secret_redactor.clone())),
                 ..HostEnv::default()
             },
             external_natives: vec![TurnDriver::external_native_entry()],
@@ -441,7 +503,10 @@ impl AgentSession {
         if config.enable_virtual_timers {
             TurnDriver::install_globals(&mut vm).map_err(|e| AgentError::Vm(e.to_string()))?;
         }
-        let tool_state = Arc::new(Mutex::new(ToolRuntimeState::new(Arc::clone(&task_budget))));
+        let mut init_tool_state = ToolRuntimeState::new(Arc::clone(&task_budget));
+        init_tool_state.record_tainted_outputs = config.record_tainted_outputs;
+        init_tool_state.secret_redactor = config.secret_redactor.as_ref().map(|r| Arc::clone(&r.0));
+        let tool_state = Arc::new(Mutex::new(init_tool_state));
         let cap_slots = registry
             .install_into_vm(&mut vm, Arc::clone(&tool_state))
             .map_err(|e| AgentError::Vm(e.to_string()))?;
@@ -559,7 +624,7 @@ impl AgentSession {
                 time_origin_ms: Some(self.config.initial_now_ms as f64),
                 tz_offset_minutes: self.config.tz_offset_minutes,
                 rng: Some(rng),
-                console: Some(self.logs.host_console()),
+                console: Some(self.logs.host_console(self.config.secret_redactor.clone())),
                 ..HostEnv::default()
             },
             external_natives: vec![TurnDriver::external_native_entry()],
@@ -779,6 +844,22 @@ impl AgentSession {
                     reason: s.reason.as_str().to_owned(),
                 });
             }
+            let rec_result = if taint_mask != 0 && !self.config.record_tainted_outputs {
+                result_replay
+                    .as_ref()
+                    .map(|_| ReplayValue::String(REDACTED_TAINTED_MARKER.into()))
+            } else if let Some(ref red) = self.config.secret_redactor {
+                result_replay.as_ref().map(|rv| rv.redact_strings(red.0.as_ref()))
+            } else {
+                result_replay.clone()
+            };
+            let rec_err = error.as_ref().map(|e| {
+                let s = e.summary();
+                match self.config.secret_redactor {
+                    Some(ref red) => red.redact(&s),
+                    None => s,
+                }
+            });
             ReplayBundle {
                 format_version: REPLAY_FORMAT_VERSION,
                 source_sha256: sha256_hex(source.as_bytes()),
@@ -790,9 +871,10 @@ impl AgentSession {
                 fuel_budget: reserved_fuel,
                 max_heap_bytes: self.config.max_heap_bytes,
                 events,
-                final_result: result_replay.clone(),
-                final_error: error.as_ref().map(TurnError::summary),
+                final_result: rec_result,
+                final_error: rec_err,
                 final_fuel_spent: fuel_spent,
+                taint_mask,
             }
         });
 
@@ -848,7 +930,7 @@ impl AgentSandbox {
                 time_origin_ms: Some(config.initial_now_ms as f64),
                 tz_offset_minutes: config.tz_offset_minutes,
                 rng: Some(make_tracked_rng(rng_state, rng_sink)),
-                console: Some(logs.host_console()),
+                console: Some(logs.host_console(config.secret_redactor.clone())),
                 ..HostEnv::default()
             },
             external_natives: vec![TurnDriver::external_native_entry()],
@@ -859,7 +941,10 @@ impl AgentSandbox {
         if config.enable_virtual_timers {
             TurnDriver::install_globals(&mut vm).map_err(|e| AgentError::Vm(e.to_string()))?;
         }
-        let tool_state = Arc::new(Mutex::new(ToolRuntimeState::new(Arc::clone(&task_budget))));
+        let mut init_tool_state = ToolRuntimeState::new(Arc::clone(&task_budget));
+        init_tool_state.record_tainted_outputs = config.record_tainted_outputs;
+        init_tool_state.secret_redactor = config.secret_redactor.as_ref().map(|r| Arc::clone(&r.0));
+        let tool_state = Arc::new(Mutex::new(init_tool_state));
         let prelude_slots = registry
             .install_into_vm(&mut vm, Arc::clone(&tool_state))
             .map_err(|e| AgentError::Vm(e.to_string()))?;
@@ -989,9 +1074,13 @@ impl AgentSandbox {
         self.vm.host_env_mut().time_origin_ms = Some(self.config.initial_now_ms as f64);
         self.vm.host_env_mut().tz_offset_minutes = self.config.tz_offset_minutes;
         self.vm.host_env_mut().rng = Some(make_tracked_rng(rng_state, Arc::clone(&rng_sink)));
-        self.vm.host_env_mut().console = Some(self.logs.host_console());
+        self.vm.host_env_mut().console =
+            Some(self.logs.host_console(self.config.secret_redactor.clone()));
+        // Reset per-turn TaskBudget so isolated `AgentSandbox::eval` turns never leak quota across turns.
+        self.task_budget = Arc::new(TaskBudget::default());
         {
             let mut st = self.tool_state.lock().unwrap();
+            st.task_budget = Arc::clone(&self.task_budget);
             st.begin_turn(EffectMode::Allow, false);
             st.replay_sink = replay_sink.clone();
         }
@@ -1108,6 +1197,22 @@ impl AgentSandbox {
                     reason: s.reason.as_str().to_owned(),
                 });
             }
+            let rec_result = if taint_mask != 0 && !self.config.record_tainted_outputs {
+                result_replay
+                    .as_ref()
+                    .map(|_| ReplayValue::String(REDACTED_TAINTED_MARKER.into()))
+            } else if let Some(ref red) = self.config.secret_redactor {
+                result_replay.as_ref().map(|rv| rv.redact_strings(red.0.as_ref()))
+            } else {
+                result_replay.clone()
+            };
+            let rec_err = error.as_ref().map(|e| {
+                let s = e.summary();
+                match self.config.secret_redactor {
+                    Some(ref red) => red.redact(&s),
+                    None => s,
+                }
+            });
             ReplayBundle {
                 format_version: REPLAY_FORMAT_VERSION,
                 source_sha256: sha256_hex(source.as_bytes()),
@@ -1119,9 +1224,10 @@ impl AgentSandbox {
                 fuel_budget: self.config.fuel_budget,
                 max_heap_bytes: self.config.max_heap_bytes,
                 events,
-                final_result: result_replay.clone(),
-                final_error: error.as_ref().map(TurnError::summary),
+                final_result: rec_result,
+                final_error: rec_err,
                 final_fuel_spent: fuel_spent,
+                taint_mask,
             }
         });
 
@@ -1143,14 +1249,30 @@ impl AgentSandbox {
         }
     }
 
-    /// Deterministically replay a recorded [`ReplayBundle`] completely offline without invoking
-    /// any live external tool handler, verifying format version, source digest, exact tool call
-    /// sequence/arguments, lossless return values, RNG consumption, result parity, and fuel parity!
+    /// Deterministically replay a recorded [`ReplayBundle`] completely offline using conservative
+    /// default resource ceilings (`ReplayLimits::default()`).
     pub fn replay(bundle: &ReplayBundle) -> Result<AgentTurnReport, AgentError> {
+        Self::replay_with_limits(bundle, ReplayLimits::default())
+    }
+
+    /// Deterministically replay a recorded [`ReplayBundle`] offline with explicit host resource
+    /// ceilings (`max_heap_bytes`, `max_fuel_budget`, `timeout`), verifying format version, source
+    /// digest, exact tool call sequence/arguments, lossless return values, timer sequence, RNG
+    /// consumption, result parity, and fuel parity.
+    pub fn replay_with_limits(
+        bundle: &ReplayBundle,
+        limits: ReplayLimits,
+    ) -> Result<AgentTurnReport, AgentError> {
         if bundle.format_version != REPLAY_FORMAT_VERSION {
             return Err(AgentError::Replay(format!(
                 "unsupported replay format_version {} (expected {REPLAY_FORMAT_VERSION})",
                 bundle.format_version
+            )));
+        }
+        if bundle.max_heap_bytes == 0 || bundle.max_heap_bytes > limits.max_heap_bytes {
+            return Err(AgentError::Replay(format!(
+                "replay max_heap_bytes {} exceeds limit {}",
+                bundle.max_heap_bytes, limits.max_heap_bytes
             )));
         }
         let actual_hash = sha256_hex(bundle.source.as_bytes());
@@ -1160,8 +1282,9 @@ impl AgentSandbox {
                 bundle.source_sha256
             )));
         }
-        // Extract recorded RNG draws, ordered tool invocations, responses, and optional fuel stop.
+        // Extract recorded RNG draws, timers, ordered tool invocations, responses, and fuel stop.
         let mut rng_draws = VecDeque::new();
+        let mut expected_timers: Vec<(u32, i64)> = Vec::new();
         let mut tool_names = Vec::new();
         let mut expected_invokes: VecDeque<(u64, String, ReplayValue)> = VecDeque::new();
         let mut sync_returns: HashMap<u64, (bool, ReplayValue)> = HashMap::new();
@@ -1169,6 +1292,10 @@ impl AgentSandbox {
         for ev in &bundle.events {
             match ev {
                 ReplayEvent::RngDraw { word } => rng_draws.push_back(*word),
+                ReplayEvent::TimerFire {
+                    timer_id,
+                    fired_at_ms,
+                } => expected_timers.push((*timer_id, *fired_at_ms)),
                 ReplayEvent::CapInvoke { seq, tool, args } => {
                     if !tool_names.contains(tool) {
                         tool_names.push(tool.clone());
@@ -1184,7 +1311,11 @@ impl AgentSandbox {
                         None => *fuel_spent,
                     });
                 }
-                _ => {}
+                ReplayEvent::ClockRead { .. } | ReplayEvent::PromiseSettle { .. } => {
+                    return Err(AgentError::Replay(
+                        "unsupported ReplayEvent kind in offline replay".into(),
+                    ));
+                }
             }
         }
         let expected_invokes = Arc::new(Mutex::new(expected_invokes));
@@ -1252,11 +1383,12 @@ impl AgentSandbox {
         let effective_fuel = match stop_fuel_cap {
             Some(stop_f) => bundle.fuel_budget.min(stop_f),
             None => bundle.fuel_budget,
-        };
+        }
+        .min(limits.max_fuel_budget);
         let cfg = AgentSandboxConfig {
-            max_heap_bytes: bundle.max_heap_bytes,
+            max_heap_bytes: bundle.max_heap_bytes.min(limits.max_heap_bytes),
             fuel_budget: effective_fuel,
-            timeout: None,
+            timeout: limits.timeout,
             initial_now_ms: bundle.initial_now_ms,
             tz_offset_minutes: bundle.tz_offset_minutes,
             is_typescript: bundle.is_typescript,
@@ -1280,8 +1412,24 @@ impl AgentSandbox {
             &bundle.filename,
             EffectMode::Allow,
             false,
-            false,
+            true,
         );
+        let replayed_timers: Vec<(u32, i64)> = report
+            .replay
+            .as_ref()
+            .map(|b| {
+                b.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        ReplayEvent::TimerFire {
+                            timer_id,
+                            fired_at_ms,
+                        } => Some((*timer_id, *fired_at_ms)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         if let Some(msg) = divergence.lock().unwrap().take() {
             return Err(AgentError::Replay(msg));
@@ -1295,6 +1443,11 @@ impl AgentSandbox {
             return Err(AgentError::Replay(
                 "replay diverged: unconsumed RNG words remaining at turn end".into(),
             ));
+        }
+        if replayed_timers != expected_timers {
+            return Err(AgentError::Replay(format!(
+                "replay diverged: timer sequence mismatch (expected {expected_timers:?}, got {replayed_timers:?})"
+            )));
         }
         if !expected_invokes.lock().unwrap().is_empty() {
             return Err(AgentError::Replay(

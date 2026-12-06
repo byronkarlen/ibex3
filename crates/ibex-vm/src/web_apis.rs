@@ -12,7 +12,7 @@ use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG};
 use crate::dataview::try_dataview_parts;
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_len, array_push,
-    get_prop_by_atom, get_prop_result, put_own_prop_unchecked,
+    get_prop_result, put_own_prop_unchecked,
 };
 use crate::string::value_to_bool;
 use crate::typed_array::{
@@ -222,8 +222,12 @@ pub fn init_web_api_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         let r_v = vm.push_root(pair);
         let live_p = vm.root_at(r_p).as_ptr().unwrap();
         let live_v = vm.root_at(r_v);
+        if let Err(e) = crate::object::write_own_slot(vm, live_p, slot, live_v) {
+            vm.pop_roots(r_p);
+            return Err(e);
+        }
+        let live_p = vm.root_at(r_p).as_ptr().unwrap();
         vm.pop_roots(r_p);
-        crate::object::write_own_slot(vm, live_p, slot, live_v)?;
         unsafe {
             (*(vm.heap.ptr_to_raw(live_p) as *mut ibex_heap::ObjectCell))
                 .header
@@ -312,8 +316,10 @@ fn oom(vm: &mut Vm) -> Value {
     vm.make_range_error("Out of memory")
 }
 
-fn value_to_string_rust(vm: &mut Vm, v: Value) -> String {
-    to_string_val(vm, v).unwrap_or_default()
+/// Charge fuel proportional to `bytes` processed in Rust Web API helpers.
+fn charge_bytes_fuel(vm: &mut Vm, bytes: usize) -> Result<(), Value> {
+    let units = ((bytes / 64).max(1)) as u64;
+    vm.charge_runtime_fuel(units).map_err(|_| Value::UNDEFINED)
 }
 
 /// Dispatch all `BuiltinId::WebApi` calls by `bound_cap`.
@@ -329,21 +335,10 @@ pub fn dispatch_web_api(
     let r_a1 = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
     let res = match cap {
         WA_TEXT_ENCODER_CTOR => text_encoder_ctor(vm),
-        WA_TEXT_ENCODER_ENCODE => {
-            let a0 = vm.root_at(r_a0);
-            text_encoder_encode(vm, &[a0])
-        }
-        WA_TEXT_ENCODER_ENCODE_INTO => {
-            let a0 = vm.root_at(r_a0);
-            let a1 = vm.root_at(r_a1);
-            text_encoder_encode_into(vm, &[a0, a1])
-        }
+        WA_TEXT_ENCODER_ENCODE => text_encoder_encode(vm, r_a0),
+        WA_TEXT_ENCODER_ENCODE_INTO => text_encoder_encode_into(vm, r_a0, r_a1),
         WA_TEXT_DECODER_CTOR => text_decoder_ctor(vm, r_a0, r_a1),
-        WA_TEXT_DECODER_DECODE => {
-            let tv = vm.root_at(r_this);
-            let a0 = vm.root_at(r_a0);
-            text_decoder_decode(vm, tv, &[a0])
-        }
+        WA_TEXT_DECODER_DECODE => text_decoder_decode(vm, r_this, r_a0),
 
         WA_USP_CTOR => usp_ctor(vm, r_a0),
         WA_USP_APPEND => usp_append(vm, r_this, r_a0, r_a1),
@@ -405,12 +400,17 @@ fn text_encoder_ctor(vm: &mut Vm) -> Result<Value, Value> {
     Ok(out)
 }
 
-fn text_encoder_encode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let input = match args.first().copied() {
-        None => String::new(),
-        Some(v) if v.is_undefined() => String::new(),
-        Some(v) => value_to_string_rust(vm, v),
+fn text_encoder_encode(vm: &mut Vm, r_src: usize) -> Result<Value, Value> {
+    let v = vm.root_at(r_src);
+    let input = if v.is_undefined() {
+        String::new()
+    } else {
+        to_string_val(vm, v)?
     };
+    charge_bytes_fuel(vm, input.len())?;
+    if input.len() > vm.heap.max_heap_bytes {
+        return Err(heap_full(vm));
+    }
     let bytes = input.into_bytes().into_boxed_slice();
     let len = bytes.len();
     let ab = alloc_array_buffer_from_box(vm, bytes).map_err(|_| oom(vm))?;
@@ -418,35 +418,44 @@ fn text_encoder_encode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::from_object(ta))
 }
 
-fn text_encoder_encode_into(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let src = match args.first().copied() {
-        None => String::new(),
-        Some(v) if v.is_undefined() => String::new(),
-        Some(v) => value_to_string_rust(vm, v),
+fn text_encoder_encode_into(vm: &mut Vm, r_src: usize, r_dst: usize) -> Result<Value, Value> {
+    let src_v = vm.root_at(r_src);
+    let src = if src_v.is_undefined() {
+        String::new()
+    } else {
+        to_string_val(vm, src_v)?
     };
-    let dst_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    // Reload `dst_val` from its GC root after `to_string_val` (which may invoke user code & GC).
+    let dst_val = vm.root_at(r_dst);
     let Some(dst_ptr) = dst_val.as_ptr().filter(|_| dst_val.is_object()) else {
         return Err(vm.make_type_error("TextEncoder.encodeInto destination must be a Uint8Array"));
     };
     let hdr = unsafe { *(vm.heap.ptr_to_raw(dst_ptr) as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::TypedArray) {
+    if hdr.kind() != Some(CellKind::TypedArray) || hdr.aux() != TypedArrayKind::Uint8 as u16 {
         return Err(vm.make_type_error("TextEncoder.encodeInto destination must be a Uint8Array"));
+    }
+    if hdr.is_frozen_cell() {
+        return Err(vm.make_type_error("Cannot write to frozen Uint8Array"));
     }
     let (cap, ept_handle, byte_offset) = {
         let ta = unsafe { &*(vm.heap.ptr_to_raw(dst_ptr) as *const TypedArrayCell) };
-        (
-            typed_array_effective_len(vm, ta),
-            ta.ept_handle,
-            ta.byte_offset as usize,
-        )
+        let eff = if is_typed_array_detached(vm, ta) {
+            0
+        } else {
+            typed_array_effective_len(vm, ta)
+        };
+        (eff, ta.ept_handle, ta.byte_offset as usize)
     };
+    charge_bytes_fuel(vm, src.len().min(cap.saturating_mul(4)))?;
     let mut read_u16 = 0usize;
     let mut written = 0usize;
-    if let Some(dst_slice) = unsafe {
-        vm.heap
-            .ept
-            .resolve_subslice_mut(ept_handle, ibex_heap::EPT_KIND_BUFFER, byte_offset, cap)
-    } {
+    if cap > 0
+        && let Some(dst_slice) = unsafe {
+            vm.heap
+                .ept
+                .resolve_subslice_mut(ept_handle, ibex_heap::EPT_KIND_BUFFER, byte_offset, cap)
+        }
+    {
         let mut buf = [0u8; 4];
         for ch in src.chars() {
             let encoded = ch.encode_utf8(&mut buf).as_bytes();
@@ -493,9 +502,7 @@ fn text_decoder_ctor(vm: &mut Vm, r_label: usize, r_opts: usize) -> Result<Value
     let label = if label_v.is_undefined() {
         "utf-8".to_owned()
     } else {
-        value_to_string_rust(vm, label_v)
-            .trim()
-            .to_ascii_lowercase()
+        to_string_val(vm, label_v)?.trim().to_ascii_lowercase()
     };
     let canonical = match label.as_str() {
         "utf-8" | "utf8" | "unicode-1-1-utf-8" => "utf-8",
@@ -507,13 +514,10 @@ fn text_decoder_ctor(vm: &mut Vm, r_label: usize, r_opts: usize) -> Result<Value
         let a_fatal = vm.roots.atoms.intern("fatal");
         let a_bom = vm.roots.atoms.intern("ignoreBOM");
         let fv = get_prop_result(vm, vm.root_at(r_opts), a_fatal, None)?;
+        let fatal = unsafe { value_to_bool(vm.heap.cage_base(), fv) };
         let bv = get_prop_result(vm, vm.root_at(r_opts), a_bom, None)?;
-        unsafe {
-            (
-                value_to_bool(vm.heap.cage_base(), fv),
-                value_to_bool(vm.heap.cage_base(), bv),
-            )
-        }
+        let ignore_bom = unsafe { value_to_bool(vm.heap.cage_base(), bv) };
+        (fatal, ignore_bom)
     } else {
         (false, false)
     };
@@ -575,30 +579,49 @@ fn extract_buffer_source_bytes(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::ArrayBuffer) => {
-            let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
-            let len = ab.header.extra as usize;
+            let (len, ept_handle) = {
+                let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
+                (ab.header.extra as usize, ab.ept_handle)
+            };
+            if len > vm.heap.max_heap_bytes {
+                return Err(heap_full(vm));
+            }
+            charge_bytes_fuel(vm, len)?;
             let slice = unsafe {
                 vm.heap
                     .ept
-                    .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, len)
+                    .resolve_subslice(ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, len)
                     .unwrap_or(&[])
             };
             Ok(slice.to_vec())
         }
         Some(CellKind::TypedArray) => {
-            let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-            if is_typed_array_detached(vm, ta) {
+            let (detached, byte_len, ept_handle, byte_offset) = {
+                let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+                let kind =
+                    typed_array_kind_from_u16(ta.header.aux()).unwrap_or(TypedArrayKind::Uint8);
+                let byte_len = typed_array_effective_len(vm, ta) * typed_array_elem_size(kind);
+                (
+                    is_typed_array_detached(vm, ta),
+                    byte_len,
+                    ta.ept_handle,
+                    ta.byte_offset as usize,
+                )
+            };
+            if detached {
                 return Ok(Vec::new());
             }
-            let kind = typed_array_kind_from_u16(ta.header.aux()).unwrap_or(TypedArrayKind::Uint8);
-            let byte_len = typed_array_effective_len(vm, ta) * typed_array_elem_size(kind);
+            if byte_len > vm.heap.max_heap_bytes {
+                return Err(heap_full(vm));
+            }
+            charge_bytes_fuel(vm, byte_len)?;
             let slice = unsafe {
                 vm.heap
                     .ept
                     .resolve_subslice(
-                        ta.ept_handle,
+                        ept_handle,
                         ibex_heap::EPT_KIND_BUFFER,
-                        ta.byte_offset as usize,
+                        byte_offset,
                         byte_len,
                     )
                     .unwrap_or(&[])
@@ -607,14 +630,21 @@ fn extract_buffer_source_bytes(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value
         }
         Some(CellKind::Object) => {
             if let Some((ab_ptr, off, len)) = try_dataview_parts(vm, val) {
-                let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-                if off.saturating_add(len) > ab.header.extra as usize {
+                let (ab_len, ept_handle) = {
+                    let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
+                    (ab.header.extra as usize, ab.ept_handle)
+                };
+                if off.checked_add(len).is_none_or(|end| end > ab_len) {
                     return Ok(Vec::new());
                 }
+                if len > vm.heap.max_heap_bytes {
+                    return Err(heap_full(vm));
+                }
+                charge_bytes_fuel(vm, len)?;
                 let slice = unsafe {
                     vm.heap
                         .ept
-                        .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, off, len)
+                        .resolve_subslice(ept_handle, ibex_heap::EPT_KIND_BUFFER, off, len)
                         .unwrap_or(&[])
                 };
                 return Ok(slice.to_vec());
@@ -627,42 +657,34 @@ fn extract_buffer_source_bytes(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value
     }
 }
 
-fn text_decoder_decode(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    let input_val = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let r_this = vm.push_root(this_val);
-    let r_in = vm.push_root(input_val);
+fn text_decoder_decode(vm: &mut Vm, r_this: usize, r_in: usize) -> Result<Value, Value> {
     let a_enc = vm.roots.atoms.intern("encoding");
     let a_fatal = vm.roots.atoms.intern("fatal");
     let a_bom = vm.roots.atoms.intern("ignoreBOM");
-    let enc_s = if this_val.is_object() {
-        let ev = get_prop_by_atom(vm, vm.root_at(r_this), a_enc);
-        value_to_string_rust(vm, ev)
+    let enc_s = if vm.root_at(r_this).is_object() {
+        let ev = get_prop_result(vm, vm.root_at(r_this), a_enc, None)?;
+        to_string_val(vm, ev)?
     } else {
         "utf-8".to_owned()
     };
-    let fatal = if this_val.is_object() {
-        unsafe {
-            value_to_bool(
-                vm.heap.cage_base(),
-                get_prop_by_atom(vm, vm.root_at(r_this), a_fatal),
-            )
-        }
+    let fatal = if vm.root_at(r_this).is_object() {
+        let fv = get_prop_result(vm, vm.root_at(r_this), a_fatal, None)?;
+        unsafe { value_to_bool(vm.heap.cage_base(), fv) }
     } else {
         false
     };
-    let ignore_bom = if this_val.is_object() {
-        unsafe {
-            value_to_bool(
-                vm.heap.cage_base(),
-                get_prop_by_atom(vm, vm.root_at(r_this), a_bom),
-            )
-        }
+    let ignore_bom = if vm.root_at(r_this).is_object() {
+        let bv = get_prop_result(vm, vm.root_at(r_this), a_bom, None)?;
+        unsafe { value_to_bool(vm.heap.cage_base(), bv) }
     } else {
         false
     };
-    let bytes =
-        extract_buffer_source_bytes(vm, vm.root_at(r_in)).inspect_err(|_| vm.pop_roots(r_this))?;
-    vm.pop_roots(r_this);
+    let bytes = extract_buffer_source_bytes(vm, vm.root_at(r_in))?;
+    if bytes.len().saturating_mul(3) > vm.heap.max_heap_bytes.saturating_mul(2)
+        && bytes.len() > vm.heap.max_heap_bytes / 2
+    {
+        return Err(heap_full(vm));
+    }
 
     let decoded = if enc_s == "windows-1252" {
         bytes.iter().map(|&b| b as char).collect::<String>()
@@ -1042,15 +1064,21 @@ fn pairs_iter_array(vm: &mut Vm, r_this: usize, tag: i32, mode: u8) -> Result<Va
             }
         }
     }
-    let out = vm.root_at(r_arr);
-    vm.pop_roots(r_arr);
-    // Return an Array iterator via Array.prototype.values
+    // Keep `r_arr` rooted across `values` property lookup and call.
     let a_vals = vm.roots.atoms.intern("values");
-    let fn_val = get_prop_by_atom(vm, out, a_vals);
-    if fn_val.is_object() {
-        return vm.call_value(fn_val, out, &[]);
-    }
-    Ok(out)
+    let fn_val =
+        get_prop_result(vm, vm.root_at(r_arr), a_vals, None).inspect_err(|_| vm.pop_roots(r_arr))?;
+    let res = if fn_val.is_object() {
+        let r_fn = vm.push_root(fn_val);
+        let out = vm.root_at(r_arr);
+        let call_res = vm.call_value(vm.root_at(r_fn), out, &[]);
+        vm.pop_roots(r_fn);
+        call_res
+    } else {
+        Ok(vm.root_at(r_arr))
+    };
+    vm.pop_roots(r_arr);
+    res
 }
 
 fn pairs_for_each(
@@ -1068,9 +1096,11 @@ fn pairs_for_each(
             vm.pop_roots(r_v);
             oom(vm)
         })?;
-        let call_args = [vm.root_at(r_v), Value::from_string(ks), vm.root_at(r_this)];
+        let r_k = vm.push_root(Value::from_string(ks));
+        let call_args = [vm.root_at(r_v), vm.root_at(r_k), vm.root_at(r_this)];
+        let call_res = vm.call_value(vm.root_at(r_cb), vm.root_at(r_ta), &call_args);
         vm.pop_roots(r_v);
-        vm.call_value(vm.root_at(r_cb), vm.root_at(r_ta), &call_args)?;
+        call_res?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -1147,9 +1177,10 @@ fn query_pairs(query: &str) -> impl Iterator<Item = (String, String)> + '_ {
         })
 }
 
-/// A new `URLSearchParams` holding the pairs of `query`, each charging one fuel unit and
-/// stored as it is decoded.
+/// A new `URLSearchParams` holding the pairs of `query`, charging fuel for raw scan length and
+/// each decoded pair.
 fn alloc_usp_from_query(vm: &mut Vm, query: &str) -> Result<Value, Value> {
+    charge_bytes_fuel(vm, query.len())?;
     alloc_paired(vm, PROTO_USP, |vm, r_obj| {
         build_record(vm, r_obj, USP_RECORD, |vm, rec| {
             for (k, v) in query_pairs(query) {
@@ -1161,7 +1192,17 @@ fn alloc_usp_from_query(vm: &mut Vm, query: &str) -> Result<Value, Value> {
     })
 }
 
-fn serialize_query_pairs(pairs: &[(String, String)]) -> String {
+fn serialize_query_pairs_checked(
+    vm: &mut Vm,
+    pairs: &[(String, String)],
+) -> Result<String, Value> {
+    let raw_bytes: usize = pairs
+        .iter()
+        .fold(0usize, |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()));
+    charge_bytes_fuel(vm, raw_bytes)?;
+    if raw_bytes > vm.heap.max_heap_bytes {
+        return Err(heap_full(vm));
+    }
     let mut out = String::new();
     for (i, (k, v)) in pairs.iter().enumerate() {
         if i > 0 {
@@ -1170,8 +1211,11 @@ fn serialize_query_pairs(pairs: &[(String, String)]) -> String {
         out.push_str(&form_encode(k));
         out.push('=');
         out.push_str(&form_encode(v));
+        if out.len() > vm.heap.max_heap_bytes {
+            return Err(heap_full(vm));
+        }
     }
-    out
+    Ok(out)
 }
 
 /// A new instance with the prototype at `proto_slot`, whose record `fill` builds.
@@ -1231,8 +1275,8 @@ fn usp_size(vm: &mut Vm, r_this: usize) -> Result<Value, Value> {
 }
 
 fn usp_append(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Result<Value, Value> {
-    let k = value_to_string_rust(vm, vm.root_at(r_a0));
-    let v = value_to_string_rust(vm, vm.root_at(r_a1));
+    let k = to_string_val(vm, vm.root_at(r_a0))?;
+    let v = to_string_val(vm, vm.root_at(r_a1))?;
     let mut pairs = read_pairs(vm, r_this, USP_RECORD)?;
     pairs.push((k, v));
     write_pairs(vm, r_this, USP_RECORD, &pairs)?;
@@ -1240,8 +1284,8 @@ fn usp_append(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Result<Va
 }
 
 fn usp_set(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Result<Value, Value> {
-    let k = value_to_string_rust(vm, vm.root_at(r_a0));
-    let v = value_to_string_rust(vm, vm.root_at(r_a1));
+    let k = to_string_val(vm, vm.root_at(r_a0))?;
+    let v = to_string_val(vm, vm.root_at(r_a1))?;
     let mut pairs = read_pairs(vm, r_this, USP_RECORD)?;
     let mut replaced = false;
     let mut next = Vec::with_capacity(pairs.len() + 1);
@@ -1263,9 +1307,13 @@ fn usp_set(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Result<Value
 }
 
 fn usp_delete(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Result<Value, Value> {
-    let k = value_to_string_rust(vm, vm.root_at(r_a0));
+    let k = to_string_val(vm, vm.root_at(r_a0))?;
     let a1 = vm.root_at(r_a1);
-    let val_filter = (!a1.is_undefined()).then(|| value_to_string_rust(vm, a1));
+    let val_filter = if a1.is_undefined() {
+        None
+    } else {
+        Some(to_string_val(vm, a1)?)
+    };
     let mut pairs = read_pairs(vm, r_this, USP_RECORD)?;
     pairs.retain(|(ek, ev)| ek != &k || val_filter.as_ref().is_some_and(|vf| ev != vf));
     write_pairs(vm, r_this, USP_RECORD, &pairs)?;
@@ -1273,7 +1321,7 @@ fn usp_delete(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Result<Va
 }
 
 fn usp_get(vm: &mut Vm, r_this: usize, r_a0: usize) -> Result<Value, Value> {
-    let k = value_to_string_rust(vm, vm.root_at(r_a0));
+    let k = to_string_val(vm, vm.root_at(r_a0))?;
     let pairs = read_pairs(vm, r_this, USP_RECORD)?;
     for (ek, ev) in pairs {
         if ek == k {
@@ -1285,7 +1333,7 @@ fn usp_get(vm: &mut Vm, r_this: usize, r_a0: usize) -> Result<Value, Value> {
 }
 
 fn usp_get_all(vm: &mut Vm, r_this: usize, r_a0: usize) -> Result<Value, Value> {
-    let k = value_to_string_rust(vm, vm.root_at(r_a0));
+    let k = to_string_val(vm, vm.root_at(r_a0))?;
     let pairs = read_pairs(vm, r_this, USP_RECORD)?;
     let arr = alloc_array(vm, 4, ElementsKind::PackedValues).map_err(|_| oom(vm))?;
     let r_arr = vm.push_root(Value::from_object(arr));
@@ -1312,9 +1360,13 @@ fn usp_get_all(vm: &mut Vm, r_this: usize, r_a0: usize) -> Result<Value, Value> 
 }
 
 fn usp_has(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Result<Value, Value> {
-    let k = value_to_string_rust(vm, vm.root_at(r_a0));
+    let k = to_string_val(vm, vm.root_at(r_a0))?;
     let a1 = vm.root_at(r_a1);
-    let val_filter = (!a1.is_undefined()).then(|| value_to_string_rust(vm, a1));
+    let val_filter = if a1.is_undefined() {
+        None
+    } else {
+        Some(to_string_val(vm, a1)?)
+    };
     let pairs = read_pairs(vm, r_this, USP_RECORD)?;
     let found = pairs
         .iter()
@@ -1324,14 +1376,22 @@ fn usp_has(vm: &mut Vm, r_this: usize, r_a0: usize, r_a1: usize) -> Result<Value
 
 fn usp_sort(vm: &mut Vm, r_this: usize) -> Result<Value, Value> {
     let mut pairs = read_pairs(vm, r_this, USP_RECORD)?;
-    pairs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    let n = pairs.len();
+    if n > 1 {
+        let total_key_bytes: usize = pairs
+            .iter()
+            .fold(0usize, |acc, (k, _)| acc.saturating_add(k.len().max(1)));
+        let log_n = (usize::BITS - n.leading_zeros()) as usize;
+        charge_bytes_fuel(vm, total_key_bytes.saturating_mul(log_n))?;
+        pairs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    }
     write_pairs(vm, r_this, USP_RECORD, &pairs)?;
     Ok(Value::UNDEFINED)
 }
 
 fn usp_to_string(vm: &mut Vm, r_this: usize) -> Result<Value, Value> {
     let pairs = read_pairs(vm, r_this, USP_RECORD)?;
-    let s = serialize_query_pairs(&pairs);
+    let s = serialize_query_pairs_checked(vm, &pairs)?;
     let sp = vm.alloc_str(&s).map_err(|_| oom(vm))?;
     Ok(Value::from_string(sp))
 }

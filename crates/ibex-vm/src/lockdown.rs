@@ -395,6 +395,10 @@ impl Vm {
         }
         self.by_val_get.fill(ByValEntry::default());
         self.by_val_put.fill(ByValEntry::default());
+        self.mega_get.fill(crate::abi::MegaGetEntry::default());
+        self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+        self.state.ctor_proto_shapes = [0; 4];
+        self.state.ctor_proto_slots = [0; 4];
     }
 
     /// Complete shared intrinsic-graph hardening (`immutable_prototype` + frozen intrinsics,
@@ -469,6 +473,80 @@ impl Vm {
                     (*obj).header.extra = new_g_shape;
                     (*obj).header.meta |= FLAG_IMMUTABLE_PROTO;
                 }
+            }
+        }
+        self.invalidate_all_pics();
+        self.shapes.bump_proto_epoch();
+        self.locked_down = true;
+        self.sync_state_from_heap();
+    }
+
+    /// Re-verify and enforce intrinsic lockdown after restoring a snapshot that claimed
+    /// `locked_down = true`: freezes every cell reachable from all intrinsic roots, enforces
+    /// `FLAG_IMMUTABLE_PROTO` on `globalThis`, and locks down intrinsic bindings on `globalThis`
+    /// without clobbering mutable user-defined globals captured in checkpoints/forks.
+    pub fn harden_restored_intrinsics(&mut self) {
+        let mut visited = HashSet::new();
+        let g = self.roots.intrinsics.global_obj;
+        let mut all_intr: Vec<HeapPtr32> = self
+            .roots
+            .intrinsics
+            .all_ptrs()
+            .into_iter()
+            .filter(|p| !p.is_null() && *p != g)
+            .collect();
+        for p in self.roots.intrinsics.extra_ta_protos {
+            if !p.is_null() && p != g {
+                all_intr.push(p);
+            }
+        }
+        for p in self.roots.intrinsics.extra_ta_ctors {
+            if !p.is_null() && p != g {
+                all_intr.push(p);
+            }
+        }
+        for ptr in all_intr {
+            freeze_intrinsic_visited(self, ptr, &mut visited);
+        }
+        let iter_proto = self.roots.iter_proto;
+        if !iter_proto.is_null() {
+            freeze_intrinsic_visited(self, iter_proto, &mut visited);
+        }
+        #[cfg(feature = "intl")]
+        crate::intl_bridge::lockdown_intl_intrinsics(self);
+
+        if !g.is_null() {
+            let mut g_shape =
+                unsafe { (*(self.heap.ptr_to_raw(g) as *const ObjectCell)).header.extra };
+            let keys = self.shapes.own_keys_in_order(g_shape);
+            for (atom, desc) in keys {
+                if (desc.attrs & PROP_ACCESSOR) != 0 {
+                    continue;
+                }
+                let v = read_own_slot(self, g, desc.slot);
+                let is_intr_val = v.is_object()
+                    && v.as_ptr().is_some_and(|p| {
+                        visited.contains(&p.raw())
+                            || unsafe { (*(self.heap.ptr_to_raw(p) as *const CellHeader)).kind() }
+                                == Some(CellKind::NativeFn)
+                    });
+                if is_intr_val {
+                    if let Some(p) = v.as_ptr()
+                        && p != g
+                    {
+                        freeze_intrinsic_visited(self, p, &mut visited);
+                    }
+                    let cleared = desc.attrs
+                        & !(crate::shape::PROP_WRITABLE | crate::shape::PROP_CONFIGURABLE);
+                    if cleared != desc.attrs {
+                        g_shape = self.shapes.derive_with_updated_attr(g_shape, atom, cleared, 0);
+                    }
+                }
+            }
+            unsafe {
+                let obj = self.heap.ptr_to_raw(g) as *mut ObjectCell;
+                (*obj).header.extra = g_shape;
+                (*obj).header.meta |= FLAG_IMMUTABLE_PROTO;
             }
         }
         self.invalidate_all_pics();
