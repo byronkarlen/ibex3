@@ -1,0 +1,1 @@
+async function g({a=1, ...r}) { return [a, r]; } g({a:2, b:3});

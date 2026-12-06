@@ -701,3 +701,76 @@ fn llp0015_t2_aux_accounting_is_o1_on_bind_heavy_workloads() {
         );
     }
 }
+
+#[test]
+fn llp0015_m6_rootscope_expansion_no_leaks_on_throw() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let baseline_handles = vm.roots.handles.len();
+    let src = r#"
+        let caught = 0;
+
+        // 1. JSON.stringify fast path on throwing Proxy (array + object traps).
+        const arrProxy = new Proxy([1, 2], {
+            get(t, k) {
+                if (k === "1") throw new Error("proxy-arr-get");
+                return t[k];
+            }
+        });
+        try { JSON.stringify(arrProxy); } catch (e) { if (e.message === "proxy-arr-get") caught++; }
+
+        const objProxy = new Proxy({ a: 1, b: 2 }, {
+            get(t, k) {
+                if (k === "b") throw new Error("proxy-obj-get");
+                return t[k];
+            }
+        });
+        try { JSON.stringify(objProxy); } catch (e) { if (e.message === "proxy-obj-get") caught++; }
+
+        // 2. JSON.stringify general path (indent + replacer allowlist + replacer fn) on throwing traps.
+        try { JSON.stringify(arrProxy, null, 2); } catch (e) { if (e.message === "proxy-arr-get") caught++; }
+        try { JSON.stringify(objProxy, ["a", "b"], "  "); } catch (e) { if (e.message === "proxy-obj-get") caught++; }
+        try {
+            JSON.stringify({ x: 1, y: 2 }, (k, v) => {
+                if (k === "y") throw new Error("replacer-boom");
+                return v;
+            }, 2);
+        } catch (e) { if (e.message === "replacer-boom") caught++; }
+
+        // 3. Proxy ownKeys error paths (duplicate, non-string, non-extensible extra).
+        const dupP = new Proxy({}, { ownKeys() { return ["a", "a"]; } });
+        try { Reflect.ownKeys(dupP); } catch (e) { if (e instanceof TypeError) caught++; }
+
+        const badP = new Proxy({}, { ownKeys() { return [123]; } });
+        try { Reflect.ownKeys(badP); } catch (e) { if (e instanceof TypeError) caught++; }
+
+        const sealed = Object.preventExtensions({ a: 1 });
+        const extraP = new Proxy(sealed, { ownKeys() { return ["a", "b"]; } });
+        try { Reflect.ownKeys(extraP); } catch (e) { if (e instanceof TypeError) caught++; }
+
+        // 4. DataView ctor / get / set throwing during offset/value coercion.
+        const ab = new ArrayBuffer(16);
+        const dv = new DataView(ab);
+        const badOff = { valueOf() { throw new Error("dv-off"); } };
+        try { new DataView(ab, badOff); } catch (e) { if (e.message === "dv-off") caught++; }
+        try { dv.getInt32(badOff, true); } catch (e) { if (e.message === "dv-off") caught++; }
+        try { dv.setInt32(0, badOff, true); } catch (e) { if (e.message === "dv-off") caught++; }
+
+        // Happy paths across all three migrated modules.
+        const rev = Proxy.revocable({ k: 42 }, {});
+        const okRev = rev.proxy.k === 42;
+        rev.revoke();
+        dv.setInt32(4, 0x12345678, true);
+        const okDv = dv.getInt32(4, true) === 0x12345678;
+        const okJson = JSON.stringify({ a: 1, b: [2, 3] }, ["a", "b"], 2).includes('"a": 1');
+
+        globalThis.__m6_exp_ok = (caught === 11 && okRev && okDv && okJson);
+    "#;
+    let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default()).unwrap();
+    vm.run_module(ibc).unwrap();
+    assert_eq!(vm.get_global("__m6_exp_ok"), Value::TRUE);
+    assert_eq!(
+        vm.roots.handles.len(),
+        baseline_handles,
+        "root handle stack must not leak after throwing Proxy / JSON.stringify / DataView traps"
+    );
+}

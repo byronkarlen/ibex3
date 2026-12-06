@@ -1,0 +1,2 @@
+class A { #x = 1; m(v: number) { try { return this.#x + v; } catch (e) { return 0; } } }
+new A().m(41);

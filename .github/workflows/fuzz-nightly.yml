@@ -1,0 +1,68 @@
+name: Fuzz Nightly
+
+on:
+  schedule:
+    # Run daily at 07:00 UTC across all 9 libFuzzer targets under AddressSanitizer.
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: "Per-target fuzzing duration in seconds"
+        required: false
+        default: "300"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_ibc_vm
+          - fuzz_compile_verify
+          - fuzz_regexp
+          - fuzz_json
+          - fuzz_snapshot
+          - fuzz_web_seam
+          - fuzz_native_abi
+          - fuzz_aot_verify
+          - fuzz_agent_protocol
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> fuzz/target"
+          key: fuzz-nightly
+
+      - name: Restore rolling corpus cache
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
+      - name: Run libFuzzer + ASan on ${{ matrix.target }}
+        env:
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+        run: |
+          DURATION="${{ github.event.inputs.duration_seconds || '300' }}"
+          mkdir -p "fuzz/corpus/${{ matrix.target }}"
+          cargo +nightly fuzz run "${{ matrix.target }}" \
+            "fuzz/corpus/${{ matrix.target }}" \
+            "fuzz/seeds/${{ matrix.target }}" \
+            -- -max_total_time="$DURATION" -rss_limit_mb=2048 -print_final_stats=1
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+ibex-agent = { path = "../crates/ibex-agent" }
 ibex-aot = { path = "../crates/ibex-aot" }
 ibex-bc = { path = "../crates/ibex-bc" }
 ibex-compile = { path = "../crates/ibex-compile" }
@@ -71,6 +72,13 @@ bench = false
 [[bin]]
 name = "fuzz_aot_verify"
 path = "fuzz_targets/fuzz_aot_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_agent_protocol"
+path = "fuzz_targets/fuzz_agent_protocol.rs"
 test = false
 doc = false
 bench = false

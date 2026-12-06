@@ -210,6 +210,14 @@ impl<T> core::ops::DerefMut for VmScratch<T> {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Handle<'scope>(u32, PhantomData<&'scope ()>);
 
+impl<'scope> Handle<'scope> {
+    /// Raw slot index in `VmRoots::handles` (valid only while the owning [`RootScope`] is alive).
+    #[inline(always)]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// Scope-branded `Copy` slice of contiguous GC-traced slots in `VmRoots::handles`.
 ///
 /// @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — scope-branded HandleSlice

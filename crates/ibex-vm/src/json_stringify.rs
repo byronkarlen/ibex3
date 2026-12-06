@@ -10,6 +10,7 @@
 
 use crate::json::{write_escaped_ascii, write_i64};
 use crate::object::{alloc_object_with_proto, put_own_prop_unchecked};
+use crate::root::VmScratch;
 use crate::shape::{PROP_ENUMERABLE, SHAPE_FLAG_DICT, SHAPE_FLAG_HAS_ACCESSOR};
 use crate::string::{heap_string_to_rust, js_f64_to_string, string_parts};
 use crate::vm::Vm;
@@ -25,7 +26,16 @@ pub fn json_stringify(vm: &mut Vm, val: Value) -> Result<Value, Value> {
 enum JsonReplacer {
     None,
     Fn(usize), // root index holding callable replacer
-    AllowList(Vec<u32>),
+    AllowList(VmScratch<u32>),
+}
+
+impl JsonReplacer {
+    #[inline]
+    fn release(self, heap: &mut ibex_heap::Heap) {
+        if let Self::AllowList(list) = self {
+            list.release(heap);
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -175,150 +185,161 @@ fn proto_chain_has_prop(vm: &Vm, start_proto: HeapPtr32, atom: u32) -> bool {
 
 /// Full ECMA-262 `JSON.stringify(value, replacer?, space?)` supporting `toJSON(key)`,
 /// function or array `replacer`, and numeric or string `space` indentation.
+///
+/// @ref LLP 0015#42-honest-crust-kernel-tcb--sound-short-borrow-locala-api-piloted-first — RootScope + Local<'a> + VmScratch in json_stringify
 pub fn json_stringify_full(
     vm: &mut Vm,
     val: Value,
     replacer: Value,
     space: Value,
 ) -> Result<Value, Value> {
-    let saved = vm.push_root(val);
-    let r_rep = vm.push_root(replacer);
-    let r_space = vm.push_root(space);
+    let mut scope = vm.root_scope();
+    let h_val = scope.root(val);
+    let h_rep = scope.root(replacer);
+    let h_space = scope.root(space);
 
     // ES2024 §25.5.2 step 4: replacer BEFORE space!
-    let rep_live = vm.root_at(r_rep);
-    let rep_mode = if crate::proxy::is_callable(vm, rep_live) {
-        JsonReplacer::Fn(r_rep)
-    } else if crate::es2024_wave2::is_array_es2024(vm, rep_live)
-        .inspect_err(|_| vm.pop_roots(saved))?
-    {
-        let rep_live = vm.root_at(r_rep);
-        let len =
-            crate::array_generic::to_length(vm, rep_live).inspect_err(|_| vm.pop_roots(saved))?;
-        let mut list: Vec<u32> = Vec::with_capacity((len as usize).min(256));
-        for i in 0..len {
-            let a_i = vm.roots.atoms.intern(&i.to_string());
-            let item = crate::object::get_prop_result(vm, vm.root_at(r_rep), a_i, None)
-                .inspect_err(|_| vm.pop_roots(saved))?;
-            let k_str = if item.is_string() {
-                Some(unsafe { heap_string_to_rust(&vm.heap, item.as_ptr().unwrap()) })
-            } else if let Some(n) = item.as_f64() {
-                Some(js_f64_to_string(n))
-            } else if let Some(prim) = crate::es2024_ops::unbox_primitive(vm, item)
-                && (prim.is_string() || prim.is_number())
-            {
-                Some(crate::coerce::to_string_val(vm, item).inspect_err(|_| vm.pop_roots(saved))?)
-            } else {
-                None
-            };
-            if let Some(s) = k_str {
-                let atom = vm.roots.atoms.intern(&s);
-                if !list.contains(&atom) {
-                    list.push(atom);
+    let rep_live = scope.get_local(h_rep).value();
+    let rep_mode = if crate::proxy::is_callable(scope.vm_ref(), rep_live) {
+        JsonReplacer::Fn(h_rep.index())
+    } else if crate::es2024_wave2::is_array_es2024(scope.vm(), rep_live)? {
+        let rep_live = scope.get_local(h_rep).value();
+        let len = crate::array_generic::to_length(scope.vm(), rep_live)?;
+        let mut list: VmScratch<u32> =
+            VmScratch::try_with_capacity(&mut scope.vm().heap, (len as usize).min(256))
+                .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+        let collect_res: Result<(), Value> = (|| {
+            for i in 0..len {
+                let a_i = scope.vm().roots.atoms.intern(&i.to_string());
+                let rep_cur = scope.get_local(h_rep).value();
+                let item = crate::object::get_prop_result(scope.vm(), rep_cur, a_i, None)?;
+                let k_str = if item.is_string() {
+                    Some(unsafe {
+                        heap_string_to_rust(&scope.vm_ref().heap, item.as_ptr().unwrap())
+                    })
+                } else if let Some(n) = item.as_f64() {
+                    Some(js_f64_to_string(n))
+                } else if let Some(prim) =
+                    crate::es2024_ops::unbox_primitive(scope.vm_ref(), item)
+                    && (prim.is_string() || prim.is_number())
+                {
+                    Some(crate::coerce::to_string_val(scope.vm(), item)?)
+                } else {
+                    None
+                };
+                if let Some(s) = k_str {
+                    let atom = scope.vm().roots.atoms.intern(&s);
+                    if !list.contains(&atom) {
+                        list.try_push(&mut scope.vm().heap, atom)
+                            .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+                    }
                 }
             }
+            Ok(())
+        })();
+        if let Err(e) = collect_res {
+            list.release(&mut scope.vm().heap);
+            return Err(e);
         }
         JsonReplacer::AllowList(list)
     } else {
         JsonReplacer::None
     };
 
-    let mut space_live = vm.root_at(r_space);
-    if let Some(prim) = crate::es2024_ops::unbox_primitive(vm, space_live) {
-        if prim.is_number() {
-            let n =
-                crate::coerce::to_number(vm, space_live).inspect_err(|_| vm.pop_roots(saved))?;
-            space_live = Value::from_f64(n);
-        } else if prim.is_string() {
-            let s = crate::coerce::to_string_val(vm, space_live)
-                .inspect_err(|_| vm.pop_roots(saved))?;
-            let p = vm.alloc_str(&s).map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("out of memory")
-            })?;
-            space_live = Value::from_string(p);
+    let body: Result<Option<(Vec<u8>, bool)>, Value> = (|| {
+        let mut space_live = scope.get_local(h_space).value();
+        if let Some(prim) = crate::es2024_ops::unbox_primitive(scope.vm_ref(), space_live) {
+            if prim.is_number() {
+                let n = crate::coerce::to_number(scope.vm(), space_live)?;
+                space_live = Value::from_f64(n);
+            } else if prim.is_string() {
+                let s = crate::coerce::to_string_val(scope.vm(), space_live)?;
+                let p = scope
+                    .vm()
+                    .alloc_str(&s)
+                    .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+                space_live = Value::from_string(p);
+            }
         }
-    }
-    let gap = if let Some(n) = space_live.as_f64() {
-        let count = if n.is_nan() || n <= 0.0 {
-            0usize
+        let gap = if let Some(n) = space_live.as_f64() {
+            let count = if n.is_nan() || n <= 0.0 {
+                0usize
+            } else {
+                (n.trunc() as usize).min(10)
+            };
+            " ".repeat(count)
+        } else if space_live.is_string() {
+            let s = unsafe {
+                heap_string_to_rust(&scope.vm_ref().heap, space_live.as_ptr().unwrap())
+            };
+            let units: Vec<u16> = s.encode_utf16().take(10).collect();
+            String::from_utf16_lossy(&units)
         } else {
-            (n.trunc() as usize).min(10)
+            String::new()
         };
-        " ".repeat(count)
-    } else if space_live.is_string() {
-        let s = unsafe { heap_string_to_rust(&vm.heap, space_live.as_ptr().unwrap()) };
-        let units: Vec<u16> = s.encode_utf16().take(10).collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::new()
-    };
 
-    let use_fast = matches!(rep_mode, JsonReplacer::None) && gap.is_empty();
-    let val_live = vm.root_at(saved);
-    if use_fast {
-        let a_to_json = vm.roots.atoms.intern("toJSON");
-        let mut buf = Vec::with_capacity(65_536);
-        let mut ctx = FastStringifyCtx::new(vm, a_to_json);
-        let ok = stringify_val_fast(vm, val_live, KeyArg::Str(""), &mut buf, &mut ctx)
-            .inspect_err(|_| vm.pop_roots(saved))?;
-        vm.pop_roots(saved);
+        let use_fast = matches!(rep_mode, JsonReplacer::None) && gap.is_empty();
+        let val_live = scope.get_local(h_val).value();
+        if use_fast {
+            let a_to_json = scope.vm().roots.atoms.intern("toJSON");
+            let mut buf = Vec::with_capacity(65_536);
+            let mut ctx = FastStringifyCtx::new(scope.vm(), a_to_json);
+            let ok = stringify_val_fast(scope.vm(), val_live, KeyArg::Str(""), &mut buf, &mut ctx)?;
+            if !ok {
+                return Ok(None);
+            }
+            return Ok(Some((buf, ctx.all_ascii)));
+        }
+
+        // General path with replacer and/or space indentation
+        let op = scope.vm_ref().roots.intrinsics.object_proto;
+        let wrapper = alloc_object_with_proto(scope.vm(), op, 2)
+            .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+        let h_wrap = scope.root(Value::from_object(wrapper));
+        let a_empty = scope.vm().roots.atoms.intern("");
+        let a_to_json = scope.vm().roots.atoms.intern("toJSON");
+        let v0 = scope.get_local(h_val).value();
+        let wrap_ptr = scope.get_ptr(h_wrap);
+        put_own_prop_unchecked(scope.vm(), wrap_ptr, a_empty, v0)
+            .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+        let mut ctx = PrettyCtx {
+            rep: &rep_mode,
+            gap,
+            indent: String::new(),
+            a_to_json,
+            visiting_roots: Vec::with_capacity(16),
+        };
+        let mut buf = Vec::with_capacity(256);
+        let v0_live = scope.get_local(h_val).value();
+        let ok = stringify_prop_general(
+            scope.vm(),
+            h_wrap.index(),
+            "",
+            v0_live,
+            &mut ctx,
+            &mut buf,
+        )?;
         if !ok {
-            return Ok(Value::UNDEFINED);
+            return Ok(None);
         }
-        let ptr = if ctx.all_ascii || crate::string::is_all_ascii(&buf) {
-            vm.alloc_ascii_owned(buf)
-        } else {
-            let s = String::from_utf8_lossy(&buf);
-            vm.alloc_str(&s)
-        }
-        .map_err(|_| vm.make_range_error("out of memory"))?;
-        return Ok(Value::from_string(ptr));
-    }
-
-    // General path with replacer and/or space indentation
-    let op = vm.roots.intrinsics.object_proto;
-    let wrapper = alloc_object_with_proto(vm, op, 2).map_err(|_| {
-        vm.pop_roots(saved);
-        vm.make_range_error("out of memory")
-    })?;
-    let r_wrap = vm.push_root(Value::from_object(wrapper));
-    let a_empty = vm.roots.atoms.intern("");
-    let a_to_json = vm.roots.atoms.intern("toJSON");
-    let v0 = vm.root_at(saved);
-    put_own_prop_unchecked(vm, vm.root_at(r_wrap).as_ptr().unwrap(), a_empty, v0).map_err(
-        |_| {
-            vm.pop_roots(saved);
-            vm.make_range_error("out of memory")
-        },
-    )?;
-    let mut ctx = PrettyCtx {
-        rep: rep_mode,
-        gap,
-        indent: String::new(),
-        a_to_json,
-        visiting_roots: Vec::with_capacity(16),
-    };
-    let mut buf = Vec::with_capacity(256);
-    let v0_live = vm.root_at(saved);
-    let ok = stringify_prop_general(vm, r_wrap, "", v0_live, &mut ctx, &mut buf)
-        .inspect_err(|_| vm.pop_roots(saved))?;
-    vm.pop_roots(saved);
-    if !ok {
+        Ok(Some((buf, false)))
+    })();
+    rep_mode.release(&mut scope.vm().heap);
+    let Some((buf, all_ascii)) = body? else {
         return Ok(Value::UNDEFINED);
-    }
-    let ptr = if crate::string::is_all_ascii(&buf) {
-        vm.alloc_ascii_owned(buf)
+    };
+    let ptr = if all_ascii || crate::string::is_all_ascii(&buf) {
+        scope.vm().alloc_ascii_owned(buf)
     } else {
         let s = String::from_utf8_lossy(&buf);
-        vm.alloc_str(&s)
+        scope.vm().alloc_str(&s)
     }
-    .map_err(|_| vm.make_range_error("out of memory"))?;
+    .map_err(|_| scope.vm().make_range_error("out of memory"))?;
     Ok(Value::from_string(ptr))
 }
 
-struct PrettyCtx {
-    rep: JsonReplacer,
+struct PrettyCtx<'r> {
+    rep: &'r JsonReplacer,
     gap: String,
     indent: String,
     a_to_json: u32,
@@ -329,32 +350,25 @@ fn apply_to_json(vm: &mut Vm, val: Value, key: KeyArg<'_>, a_to_json: u32) -> Re
     if !val.is_object() && !val.is_bigint() {
         return Ok(val);
     }
-    let r_val = vm.push_root(val);
-    let to_json = crate::object::get_prop_result(vm, val, a_to_json, None)
-        .inspect_err(|_| vm.pop_roots(r_val))?;
-    if crate::proxy::is_callable(vm, to_json) {
-        let r_fn = vm.push_root(to_json);
+    let mut scope = vm.root_scope();
+    let h_val = scope.root(val);
+    let to_json = crate::object::get_prop_result(scope.vm(), val, a_to_json, None)?;
+    if crate::proxy::is_callable(scope.vm_ref(), to_json) {
+        let h_fn = scope.root(to_json);
         let key_s = match key {
-            KeyArg::Str(s) => vm.alloc_str(s),
+            KeyArg::Str(s) => scope.vm().alloc_str(s),
             KeyArg::Index(i) => {
                 let mut tmp = Vec::with_capacity(20);
                 write_i64(&mut tmp, i as i64);
-                vm.alloc_ascii_fast(&tmp)
+                scope.vm().alloc_ascii_fast(&tmp)
             }
         }
-        .map_err(|_| {
-            vm.pop_roots(r_val);
-            vm.make_range_error("out of memory")
-        })?;
-        let recv = vm.root_at(r_val);
-        let fn_live = vm.root_at(r_fn);
-        let res = vm.call_value(fn_live, recv, &[Value::from_string(key_s)]);
-        vm.pop_roots(r_val);
-        res
+        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+        let recv = scope.get_local(h_val).value();
+        let fn_live = scope.get_local(h_fn).value();
+        scope.vm().call_value(fn_live, recv, &[Value::from_string(key_s)])
     } else {
-        let out = vm.root_at(r_val);
-        vm.pop_roots(r_val);
-        Ok(out)
+        Ok(scope.get_local(h_val).value())
     }
 }
 
@@ -644,89 +658,89 @@ fn stringify_object_fast(
             {
                 return Err(vm.make_type_error("Converting circular structure to JSON"));
             }
-            let arr_root = vm.push_root(val);
-            ctx.visiting.push(arr_root);
-            out.push(b'[');
-            let len = hdr.extra as usize;
-            let ek = (hdr.meta >> 16) as u16;
-            let has_props =
-                !unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props }.is_null();
-            if ek == 0 && !has_props {
-                let storage = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).storage };
-                let base = vm.heap.cage_base();
-                let da_len = unsafe {
-                    (*(base.add(storage.raw() as usize) as *const DoubleArrayCell)).len as usize
-                };
-                let data_ptr = unsafe { base.add(storage.raw() as usize + 16) as *const f64 };
-                for i in 0..len {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    if i < da_len {
-                        write_number_fast(out, unsafe { *data_ptr.add(i) });
-                    } else {
-                        out.extend_from_slice(b"null");
-                    }
+            let mut scope = vm.root_scope();
+            let h_arr = scope.root(val);
+            ctx.visiting.push(h_arr.index());
+            let res: Result<bool, Value> = (|| {
+                out.push(b'[');
+                let len = hdr.extra as usize;
+                let ek = (hdr.meta >> 16) as u16;
+                let has_props = !unsafe {
+                    (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ArrayCell)).props
                 }
-            } else {
-                for i in 0..len {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    let cur_arr_val = vm.root_at(arr_root);
-                    let cur_arr = cur_arr_val.as_ptr().unwrap();
-                    let cur_has_props =
-                        !unsafe { (*(vm.heap.ptr_to_raw(cur_arr) as *const ArrayCell)).props }
-                            .is_null();
-                    let elem = if cur_has_props {
-                        let a_i = vm.roots.atoms.intern(&i.to_string());
-                        match crate::object::get_prop_result(vm, cur_arr_val, a_i, None) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                ctx.visiting.pop();
-                                vm.pop_roots(arr_root);
-                                return Err(e);
-                            }
-                        }
-                    } else {
-                        read_packed_sv_elem(vm, cur_arr, i)
+                .is_null();
+                if ek == 0 && !has_props {
+                    let storage = unsafe {
+                        (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ArrayCell)).storage
                     };
-                    // Inline primitive elements without recursion
-                    if let Some(n) = elem.as_f64() {
-                        write_number_fast(out, n);
-                        continue;
+                    let base = scope.vm_ref().heap.cage_base();
+                    let da_len = unsafe {
+                        (*(base.add(storage.raw() as usize) as *const DoubleArrayCell)).len as usize
+                    };
+                    let data_ptr = unsafe { base.add(storage.raw() as usize + 16) as *const f64 };
+                    for i in 0..len {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        if i < da_len {
+                            write_number_fast(out, unsafe { *data_ptr.add(i) });
+                        } else {
+                            out.extend_from_slice(b"null");
+                        }
                     }
-                    if elem.is_string() {
-                        write_string_fast(vm, elem.as_ptr().unwrap(), out, &mut ctx.all_ascii);
-                        continue;
-                    }
-                    if let Some(b) = elem.as_bool() {
-                        out.extend_from_slice(if b { b"true" } else { b"false" });
-                        continue;
-                    }
-                    if elem.is_null()
-                        || elem.is_undefined()
-                        || elem.is_symbol()
-                        || elem.is_host_cap()
-                    {
-                        out.extend_from_slice(b"null");
-                        continue;
-                    }
-                    match stringify_val_fast(vm, elem, KeyArg::Index(i), out, ctx) {
-                        Ok(true) => {}
-                        Ok(false) => out.extend_from_slice(b"null"),
-                        Err(e) => {
-                            ctx.visiting.pop();
-                            vm.pop_roots(arr_root);
-                            return Err(e);
+                } else {
+                    for i in 0..len {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        let cur_arr_val = scope.get_local(h_arr).value();
+                        let cur_arr = cur_arr_val.as_ptr().unwrap();
+                        let cur_has_props = !unsafe {
+                            (*(scope.vm_ref().heap.ptr_to_raw(cur_arr) as *const ArrayCell)).props
+                        }
+                        .is_null();
+                        let elem = if cur_has_props {
+                            let a_i = scope.vm().roots.atoms.intern(&i.to_string());
+                            crate::object::get_prop_result(scope.vm(), cur_arr_val, a_i, None)?
+                        } else {
+                            read_packed_sv_elem(scope.vm_ref(), cur_arr, i)
+                        };
+                        // Inline primitive elements without recursion
+                        if let Some(n) = elem.as_f64() {
+                            write_number_fast(out, n);
+                            continue;
+                        }
+                        if elem.is_string() {
+                            write_string_fast(
+                                scope.vm_ref(),
+                                elem.as_ptr().unwrap(),
+                                out,
+                                &mut ctx.all_ascii,
+                            );
+                            continue;
+                        }
+                        if let Some(b) = elem.as_bool() {
+                            out.extend_from_slice(if b { b"true" } else { b"false" });
+                            continue;
+                        }
+                        if elem.is_null()
+                            || elem.is_undefined()
+                            || elem.is_symbol()
+                            || elem.is_host_cap()
+                        {
+                            out.extend_from_slice(b"null");
+                            continue;
+                        }
+                        if !stringify_val_fast(scope.vm(), elem, KeyArg::Index(i), out, ctx)? {
+                            out.extend_from_slice(b"null");
                         }
                     }
                 }
-            }
+                out.push(b']');
+                Ok(true)
+            })();
             ctx.visiting.pop();
-            vm.pop_roots(arr_root);
-            out.push(b']');
-            Ok(true)
+            res
         }
         Some(CellKind::Object) => {
             if ctx
@@ -736,187 +750,186 @@ fn stringify_object_fast(
             {
                 return Err(vm.make_type_error("Converting circular structure to JSON"));
             }
-            let obj_root = vm.push_root(val);
-            ctx.visiting.push(obj_root);
-            out.push(b'{');
-            let shape_id = hdr.extra;
-            let cached = ctx.get_or_build_shape(vm, shape_id);
-            match cached {
-                CachedShape::Ready {
-                    start,
-                    count,
-                    all_ascii_keys,
-                    ..
-                } => {
-                    if !all_ascii_keys {
-                        ctx.all_ascii = false;
-                    }
-                    let start = start as usize;
-                    let count = count as usize;
-                    let mut first = true;
-                    for i in 0..count {
-                        let prop = ctx.entries[start + i];
-                        let cur_v = vm.root_at(obj_root);
-                        let cur_p = cur_v.as_ptr().unwrap();
-                        let live_shape =
-                            unsafe { (*(vm.heap.ptr_to_raw(cur_p) as *const CellHeader)).extra };
-                        let v = if live_shape == shape_id {
-                            read_data_slot_direct(vm, cur_p, prop.slot)
-                        } else {
-                            match crate::object::get_prop_result(vm, cur_v, prop.atom, None) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    ctx.visiting.pop();
-                                    vm.pop_roots(obj_root);
-                                    return Err(e);
-                                }
-                            }
-                        };
-                        if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
-                            continue;
-                        }
-                        // Inline primitive fast path (zero recursion, zero key slice clone)
-                        if let Some(n) = v.as_f64() {
-                            if !first {
-                                out.push(b',');
-                            }
-                            let ps = prop.prefix_off;
-                            out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
-                            write_number_fast(out, n);
-                            first = false;
-                            continue;
-                        }
-                        if v.is_string() {
-                            if !first {
-                                out.push(b',');
-                            }
-                            let ps = prop.prefix_off;
-                            out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
-                            write_string_fast(vm, v.as_ptr().unwrap(), out, &mut ctx.all_ascii);
-                            first = false;
-                            continue;
-                        }
-                        if let Some(b) = v.as_bool() {
-                            if !first {
-                                out.push(b',');
-                            }
-                            let ps = prop.prefix_off;
-                            out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
-                            out.extend_from_slice(if b { b"true" } else { b"false" });
-                            first = false;
-                            continue;
-                        }
-                        if v.is_null() {
-                            if !first {
-                                out.push(b',');
-                            }
-                            let ps = prop.prefix_off;
-                            out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
-                            out.extend_from_slice(b"null");
-                            first = false;
-                            continue;
-                        }
-                        // Write borrowed prefix directly into `out` before recursing (callables may have custom `toJSON`)!
-                        let prefix_len = out.len();
-                        if !first {
-                            out.push(b',');
-                        }
-                        let ps = prop.prefix_off;
-                        let pl = prop.prefix_len;
-                        out.extend_from_slice(&ctx.key_bytes[ps..ps + pl]);
-                        // Pass raw key string only for `toJSON` (borrowed from `AtomTable` -> small stack copy if needed)
-                        let key_slice = vm.roots.atoms.get_str(prop.atom);
-                        let mut key_stack = [0u8; 64];
-                        let res = if key_slice.len() <= key_stack.len() {
-                            let klen = key_slice.len();
-                            key_stack[..klen].copy_from_slice(key_slice.as_bytes());
-                            let kstr =
-                                unsafe { core::str::from_utf8_unchecked(&key_stack[..klen]) };
-                            stringify_val_fast(vm, v, KeyArg::Str(kstr), out, ctx)
-                        } else {
-                            let owned = key_slice.to_owned();
-                            stringify_val_fast(vm, v, KeyArg::Str(&owned), out, ctx)
-                        };
-                        match res {
-                            Ok(true) => first = false,
-                            Ok(false) => out.truncate(prefix_len),
-                            Err(e) => {
-                                ctx.visiting.pop();
-                                vm.pop_roots(obj_root);
-                                return Err(e);
-                            }
-                        }
-                    }
-                }
-                CachedShape::Uncacheable | CachedShape::Unknown => {
-                    // Dictionary or accessor-bearing shape: preserve snapshot key order,
-                    // read live values via descriptor/accessor dispatch (never stale!).
-                    let keys: Vec<(u32, crate::shape::PropDesc)> =
-                        crate::descriptor::order_own_prop_keys(
-                            &vm.roots.atoms,
-                            vm.shapes.own_keys_in_order(shape_id),
-                        )
-                        .into_iter()
-                        .filter(|&(a, d)| {
-                            (d.attrs & PROP_ENUMERABLE) != 0 && !vm.roots.atoms.is_hidden_atom(a)
-                        })
-                        .collect();
-                    let mut first = true;
-                    for (atom, desc) in keys {
-                        let cur_v = vm.root_at(obj_root);
-                        let cur_p = cur_v.as_ptr().unwrap();
-                        let live_shape =
-                            unsafe { (*(vm.heap.ptr_to_raw(cur_p) as *const CellHeader)).extra };
-                        let v = if live_shape == shape_id
-                            && (vm.shapes.shapes[shape_id as usize].flags & SHAPE_FLAG_DICT) == 0
-                        {
-                            match crate::descriptor::read_own_prop_value(vm, cur_v, cur_p, desc) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    ctx.visiting.pop();
-                                    vm.pop_roots(obj_root);
-                                    return Err(e);
-                                }
-                            }
-                        } else {
-                            match crate::object::get_prop_result(vm, cur_v, atom, None) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    ctx.visiting.pop();
-                                    vm.pop_roots(obj_root);
-                                    return Err(e);
-                                }
-                            }
-                        };
-                        if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
-                            continue;
-                        }
-                        let prefix_len = out.len();
-                        if !first {
-                            out.push(b',');
-                        }
-                        let kstr = vm.roots.atoms.get_str(atom).to_owned();
-                        if !crate::simd::is_ascii_simd(kstr.as_bytes()) {
+            let mut scope = vm.root_scope();
+            let h_obj = scope.root(val);
+            ctx.visiting.push(h_obj.index());
+            let res: Result<bool, Value> = (|| {
+                out.push(b'{');
+                let shape_id = hdr.extra;
+                let cached = ctx.get_or_build_shape(scope.vm_ref(), shape_id);
+                match cached {
+                    CachedShape::Ready {
+                        start,
+                        count,
+                        all_ascii_keys,
+                        ..
+                    } => {
+                        if !all_ascii_keys {
                             ctx.all_ascii = false;
                         }
-                        write_escaped_ascii(out, kstr.as_bytes());
-                        out.push(b':');
-                        match stringify_val_fast(vm, v, KeyArg::Str(&kstr), out, ctx) {
-                            Ok(true) => first = false,
-                            Ok(false) => out.truncate(prefix_len),
-                            Err(e) => {
-                                ctx.visiting.pop();
-                                vm.pop_roots(obj_root);
-                                return Err(e);
+                        let start = start as usize;
+                        let count = count as usize;
+                        let mut first = true;
+                        for i in 0..count {
+                            let prop = ctx.entries[start + i];
+                            let cur_v = scope.get_local(h_obj).value();
+                            let cur_p = cur_v.as_ptr().unwrap();
+                            let live_shape = unsafe {
+                                (*(scope.vm_ref().heap.ptr_to_raw(cur_p) as *const CellHeader))
+                                    .extra
+                            };
+                            let v = if live_shape == shape_id {
+                                read_data_slot_direct(scope.vm_ref(), cur_p, prop.slot)
+                            } else {
+                                crate::object::get_prop_result(scope.vm(), cur_v, prop.atom, None)?
+                            };
+                            if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
+                                continue;
+                            }
+                            // Inline primitive fast path (zero recursion, zero key slice clone)
+                            if let Some(n) = v.as_f64() {
+                                if !first {
+                                    out.push(b',');
+                                }
+                                let ps = prop.prefix_off;
+                                out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
+                                write_number_fast(out, n);
+                                first = false;
+                                continue;
+                            }
+                            if v.is_string() {
+                                if !first {
+                                    out.push(b',');
+                                }
+                                let ps = prop.prefix_off;
+                                out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
+                                write_string_fast(
+                                    scope.vm_ref(),
+                                    v.as_ptr().unwrap(),
+                                    out,
+                                    &mut ctx.all_ascii,
+                                );
+                                first = false;
+                                continue;
+                            }
+                            if let Some(b) = v.as_bool() {
+                                if !first {
+                                    out.push(b',');
+                                }
+                                let ps = prop.prefix_off;
+                                out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
+                                out.extend_from_slice(if b { b"true" } else { b"false" });
+                                first = false;
+                                continue;
+                            }
+                            if v.is_null() {
+                                if !first {
+                                    out.push(b',');
+                                }
+                                let ps = prop.prefix_off;
+                                out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
+                                out.extend_from_slice(b"null");
+                                first = false;
+                                continue;
+                            }
+                            // Write borrowed prefix directly into `out` before recursing (callables may have custom `toJSON`)!
+                            let prefix_len = out.len();
+                            if !first {
+                                out.push(b',');
+                            }
+                            let ps = prop.prefix_off;
+                            let pl = prop.prefix_len;
+                            out.extend_from_slice(&ctx.key_bytes[ps..ps + pl]);
+                            // Pass raw key string only for `toJSON` (borrowed from `AtomTable` -> small stack copy if needed)
+                            let key_slice = scope.vm_ref().roots.atoms.get_str(prop.atom);
+                            let mut key_stack = [0u8; 64];
+                            let wrote = if key_slice.len() <= key_stack.len() {
+                                let klen = key_slice.len();
+                                key_stack[..klen].copy_from_slice(key_slice.as_bytes());
+                                let kstr =
+                                    unsafe { core::str::from_utf8_unchecked(&key_stack[..klen]) };
+                                stringify_val_fast(scope.vm(), v, KeyArg::Str(kstr), out, ctx)?
+                            } else {
+                                let owned = key_slice.to_owned();
+                                stringify_val_fast(scope.vm(), v, KeyArg::Str(&owned), out, ctx)?
+                            };
+                            if wrote {
+                                first = false;
+                            } else {
+                                out.truncate(prefix_len);
                             }
                         }
                     }
+                    CachedShape::Uncacheable | CachedShape::Unknown => {
+                        // Dictionary or accessor-bearing shape: preserve snapshot key order,
+                        // read live values via descriptor/accessor dispatch (never stale!).
+                        let mut keys: VmScratch<(u32, crate::shape::PropDesc)> = VmScratch::new();
+                        let loop_res: Result<(), Value> = (|| {
+                            let ordered = crate::descriptor::order_own_prop_keys(
+                                &scope.vm_ref().roots.atoms,
+                                scope.vm_ref().shapes.own_keys_in_order(shape_id),
+                            );
+                            for (a, d) in ordered {
+                                if (d.attrs & PROP_ENUMERABLE) != 0
+                                    && !scope.vm_ref().roots.atoms.is_hidden_atom(a)
+                                {
+                                    keys.try_push(&mut scope.vm().heap, (a, d))
+                                        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+                                }
+                            }
+                            let mut first = true;
+                            for &(atom, desc) in keys.as_slice() {
+                                let cur_v = scope.get_local(h_obj).value();
+                                let cur_p = cur_v.as_ptr().unwrap();
+                                let live_shape = unsafe {
+                                    (*(scope.vm_ref().heap.ptr_to_raw(cur_p) as *const CellHeader))
+                                        .extra
+                                };
+                                let v = if live_shape == shape_id
+                                    && (scope.vm_ref().shapes.shapes[shape_id as usize].flags
+                                        & SHAPE_FLAG_DICT)
+                                        == 0
+                                {
+                                    crate::descriptor::read_own_prop_value(
+                                        scope.vm(),
+                                        cur_v,
+                                        cur_p,
+                                        desc,
+                                    )?
+                                } else {
+                                    crate::object::get_prop_result(scope.vm(), cur_v, atom, None)?
+                                };
+                                if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
+                                    continue;
+                                }
+                                let prefix_len = out.len();
+                                if !first {
+                                    out.push(b',');
+                                }
+                                let kstr = scope.vm_ref().roots.atoms.get_str(atom).to_owned();
+                                if !crate::simd::is_ascii_simd(kstr.as_bytes()) {
+                                    ctx.all_ascii = false;
+                                }
+                                write_escaped_ascii(out, kstr.as_bytes());
+                                out.push(b':');
+                                if stringify_val_fast(scope.vm(), v, KeyArg::Str(&kstr), out, ctx)?
+                                {
+                                    first = false;
+                                } else {
+                                    out.truncate(prefix_len);
+                                }
+                            }
+                            Ok(())
+                        })();
+                        keys.release(&mut scope.vm().heap);
+                        loop_res?;
+                    }
                 }
-            }
+                out.push(b'}');
+                Ok(true)
+            })();
             ctx.visiting.pop();
-            vm.pop_roots(obj_root);
-            out.push(b'}');
-            Ok(true)
+            res
         }
         Some(CellKind::Closure | CellKind::NativeFn) => Ok(false),
         Some(CellKind::Proxy) => {
@@ -930,60 +943,69 @@ fn stringify_object_fast(
             {
                 return Err(vm.make_type_error("Converting circular structure to JSON"));
             }
-            let is_arr = crate::es2024_wave2::is_array_es2024(vm, val)?;
-            let p_root = vm.push_root(val);
-            ctx.visiting.push(p_root);
-            let res: Result<bool, Value> = if is_arr {
-                let len = crate::array_generic::to_length(vm, vm.root_at(p_root))?;
-                out.push(b'[');
-                for i in 0..len {
-                    if i > 0 {
-                        out.push(b',');
+            let mut scope = vm.root_scope();
+            let h_p = scope.root(val);
+            let p_live = scope.get_local(h_p).value();
+            let is_arr = crate::es2024_wave2::is_array_es2024(scope.vm(), p_live)?;
+            ctx.visiting.push(h_p.index());
+            let res: Result<bool, Value> = (|| {
+                if is_arr {
+                    let p_v = scope.get_local(h_p).value();
+                    let len = crate::array_generic::to_length(scope.vm(), p_v)?;
+                    out.push(b'[');
+                    for i in 0..len {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        let a_i = scope.vm().roots.atoms.intern(&i.to_string());
+                        let p_v = scope.get_local(h_p).value();
+                        let elem = crate::object::get_prop_result(scope.vm(), p_v, a_i, None)?;
+                        if !stringify_val_fast(scope.vm(), elem, KeyArg::Index(i as usize), out, ctx)?
+                        {
+                            out.extend_from_slice(b"null");
+                        }
                     }
-                    let a_i = vm.roots.atoms.intern(&i.to_string());
-                    let elem = crate::object::get_prop_result(vm, vm.root_at(p_root), a_i, None)?;
-                    if !stringify_val_fast(vm, elem, KeyArg::Index(i as usize), out, ctx)? {
-                        out.extend_from_slice(b"null");
+                    out.push(b']');
+                    Ok(true)
+                } else {
+                    let p_v = scope.get_local(h_p).value();
+                    let ka = crate::es2024_ops::builtin_object_keys_proxy(scope.vm(), p_v, 0)?;
+                    let h_keys = scope.root(ka);
+                    let klen = crate::array::array_len(scope.vm_ref(), scope.get_ptr(h_keys));
+                    out.push(b'{');
+                    let mut first = true;
+                    for i in 0..klen {
+                        let kv =
+                            crate::array::array_get(scope.vm_ref(), scope.get_ptr(h_keys), i);
+                        if !kv.is_string() {
+                            continue;
+                        }
+                        let kstr = unsafe {
+                            heap_string_to_rust(&scope.vm_ref().heap, kv.as_ptr().unwrap())
+                        };
+                        let atom = scope.vm().roots.atoms.intern(&kstr);
+                        let p_v = scope.get_local(h_p).value();
+                        let v = crate::object::get_prop_result(scope.vm(), p_v, atom, None)?;
+                        let prefix_len = out.len();
+                        if !first {
+                            out.push(b',');
+                        }
+                        if !crate::simd::is_ascii_simd(kstr.as_bytes()) {
+                            ctx.all_ascii = false;
+                        }
+                        write_escaped_ascii(out, kstr.as_bytes());
+                        out.push(b':');
+                        if stringify_val_fast(scope.vm(), v, KeyArg::Str(&kstr), out, ctx)? {
+                            first = false;
+                        } else {
+                            out.truncate(prefix_len);
+                        }
                     }
+                    out.push(b'}');
+                    Ok(true)
                 }
-                out.push(b']');
-                Ok(true)
-            } else {
-                let ka = crate::es2024_ops::builtin_object_keys_proxy(vm, vm.root_at(p_root), 0)?;
-                let kr = vm.push_root(ka);
-                let klen = crate::array::array_len(vm, vm.root_at(kr).as_ptr().unwrap());
-                out.push(b'{');
-                let mut first = true;
-                for i in 0..klen {
-                    let kv = crate::array::array_get(vm, vm.root_at(kr).as_ptr().unwrap(), i);
-                    if !kv.is_string() {
-                        continue;
-                    }
-                    let kstr =
-                        unsafe { heap_string_to_rust(&vm.heap, kv.as_ptr().unwrap()) };
-                    let atom = vm.roots.atoms.intern(&kstr);
-                    let v = crate::object::get_prop_result(vm, vm.root_at(p_root), atom, None)?;
-                    let prefix_len = out.len();
-                    if !first {
-                        out.push(b',');
-                    }
-                    if !crate::simd::is_ascii_simd(kstr.as_bytes()) {
-                        ctx.all_ascii = false;
-                    }
-                    write_escaped_ascii(out, kstr.as_bytes());
-                    out.push(b':');
-                    if stringify_val_fast(vm, v, KeyArg::Str(&kstr), out, ctx)? {
-                        first = false;
-                    } else {
-                        out.truncate(prefix_len);
-                    }
-                }
-                vm.pop_roots(kr);
-                out.push(b'}');
-                Ok(true)
-            };
+            })();
             ctx.visiting.pop();
-            vm.pop_roots(p_root);
             res
         }
         _ => {
@@ -1016,26 +1038,26 @@ fn stringify_prop_general(
     r_holder: usize,
     key: &str,
     raw_val: Value,
-    ctx: &mut PrettyCtx,
+    ctx: &mut PrettyCtx<'_>,
     out: &mut Vec<u8>,
 ) -> Result<bool, Value> {
     if ctx.visiting_roots.len() > 512 {
         return Err(vm.make_range_error("JSON.stringify: maximum nesting depth exceeded"));
     }
     let mut val = apply_to_json(vm, raw_val, KeyArg::Str(key), ctx.a_to_json)?;
-    if let JsonReplacer::Fn(r_rep) = ctx.rep {
-        let r_val = vm.push_root(val);
-        let key_s = vm.alloc_str(key).map_err(|_| {
-            vm.pop_roots(r_val);
-            vm.make_range_error("out of memory")
-        })?;
-        let rep_fn = vm.root_at(r_rep);
-        let holder_live = vm.root_at(r_holder);
-        let val_live = vm.root_at(r_val);
-        val = vm
-            .call_value(rep_fn, holder_live, &[Value::from_string(key_s), val_live])
-            .inspect_err(|_| vm.pop_roots(r_val))?;
-        vm.pop_roots(r_val);
+    if let JsonReplacer::Fn(r_rep) = *ctx.rep {
+        let mut scope = vm.root_scope();
+        let h_val = scope.root(val);
+        let key_s = scope
+            .vm()
+            .alloc_str(key)
+            .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+        let rep_fn = scope.vm_ref().root_at(r_rep);
+        let holder_live = scope.vm_ref().root_at(r_holder);
+        let val_live = scope.get_local(h_val).value();
+        val = scope
+            .vm()
+            .call_value(rep_fn, holder_live, &[Value::from_string(key_s), val_live])?;
     }
     if let Some(n) = val.as_f64() {
         write_number_fast(out, n);
@@ -1090,125 +1112,139 @@ fn stringify_prop_general(
             return Err(vm.make_type_error("Converting circular structure to JSON"));
         }
     }
-    let is_arr = crate::es2024_wave2::is_array_es2024(vm, val)?;
-    let r_cur = vm.push_root(val);
+    let mut scope = vm.root_scope();
+    let h_cur = scope.root(val);
+    let cur_v = scope.get_local(h_cur).value();
+    let is_arr = crate::es2024_wave2::is_array_es2024(scope.vm(), cur_v)?;
+    let r_cur = h_cur.index();
     ctx.visiting_roots.push(r_cur);
     let stepback = ctx.indent.clone();
     if !ctx.gap.is_empty() {
         ctx.indent.push_str(&ctx.gap);
     }
-    let res = if is_arr {
-        let len = crate::array_generic::to_length(vm, vm.root_at(r_cur))?;
-        if len == 0 {
-            out.extend_from_slice(b"[]");
-            Ok(true)
-        } else {
-            out.push(b'[');
-            for i in 0..len {
-                if i > 0 {
-                    out.push(b',');
-                }
-                if !ctx.gap.is_empty() {
-                    out.push(b'\n');
-                    out.extend_from_slice(ctx.indent.as_bytes());
-                }
-                let k_str = i.to_string();
-                let a_i = vm.roots.atoms.intern(&k_str);
-                let elem = crate::object::get_prop_result(vm, vm.root_at(r_cur), a_i, None)?;
-                if !stringify_prop_general(vm, r_cur, &k_str, elem, ctx, out)? {
-                    out.extend_from_slice(b"null");
-                }
-            }
-            if !ctx.gap.is_empty() {
-                out.push(b'\n');
-                out.extend_from_slice(stepback.as_bytes());
-            }
-            out.push(b']');
-            Ok(true)
-        }
-    } else {
-        let cur_live = vm.root_at(r_cur);
-        let keys: Vec<(u32, String)> = match &ctx.rep {
-            JsonReplacer::AllowList(list) => list
-                .iter()
-                .map(|&a| (a, vm.roots.atoms.get_str(a).to_owned()))
-                .collect(),
-            _ if crate::proxy::is_proxy(vm, cur_live) => {
-                let ka = crate::es2024_ops::builtin_object_keys_proxy(vm, cur_live, 0)?;
-                let kp = ka.as_ptr().unwrap();
-                let klen = crate::array::array_len(vm, kp);
-                let mut v = Vec::with_capacity(klen);
-                for i in 0..klen {
-                    let kv = crate::array::array_get(vm, kp, i);
-                    if kv.is_string() {
-                        let s = unsafe {
-                            heap_string_to_rust(&vm.heap, kv.as_ptr().unwrap())
-                        };
-                        let a = vm.roots.atoms.intern(&s);
-                        v.push((a, s));
+    let mut keys: VmScratch<(u32, String)> = VmScratch::new();
+    let res: Result<bool, Value> = (|| {
+        if is_arr {
+            let cur_live = scope.get_local(h_cur).value();
+            let len = crate::array_generic::to_length(scope.vm(), cur_live)?;
+            if len == 0 {
+                out.extend_from_slice(b"[]");
+                Ok(true)
+            } else {
+                out.push(b'[');
+                for i in 0..len {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    if !ctx.gap.is_empty() {
+                        out.push(b'\n');
+                        out.extend_from_slice(ctx.indent.as_bytes());
+                    }
+                    let k_str = i.to_string();
+                    let a_i = scope.vm().roots.atoms.intern(&k_str);
+                    let cur_live = scope.get_local(h_cur).value();
+                    let elem = crate::object::get_prop_result(scope.vm(), cur_live, a_i, None)?;
+                    if !stringify_prop_general(scope.vm(), r_cur, &k_str, elem, ctx, out)? {
+                        out.extend_from_slice(b"null");
                     }
                 }
-                v
-            }
-            _ => {
-                let ptr_live = cur_live.as_ptr().unwrap();
-                let hdr_live = unsafe { *(vm.heap.ptr_to_raw(ptr_live) as *const CellHeader) };
-                if hdr_live.kind() == Some(CellKind::Object) {
-                    crate::descriptor::order_own_prop_keys(
-                        &vm.roots.atoms,
-                        vm.shapes.own_keys_in_order(hdr_live.extra),
-                    )
-                    .into_iter()
-                    .filter(|&(a, d)| {
-                        (d.attrs & PROP_ENUMERABLE) != 0 && !vm.roots.atoms.is_hidden_atom(a)
-                    })
-                    .map(|(a, _)| (a, vm.roots.atoms.get_str(a).to_owned()))
-                    .collect()
-                } else {
-                    Vec::new()
-                }
-            }
-        };
-        let mut partial: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
-        for (atom, k_str) in keys {
-            let obj_live = vm.root_at(r_cur);
-            let v = crate::object::get_prop_result(vm, obj_live, atom, None)?;
-            let mut val_buf = Vec::new();
-            if stringify_prop_general(vm, r_cur, &k_str, v, ctx, &mut val_buf)? {
-                let mut entry = Vec::with_capacity(k_str.len() + val_buf.len() + 4);
-                write_escaped_ascii(&mut entry, k_str.as_bytes());
-                entry.push(b':');
                 if !ctx.gap.is_empty() {
-                    entry.push(b' ');
+                    out.push(b'\n');
+                    out.extend_from_slice(stepback.as_bytes());
                 }
-                entry.extend_from_slice(&val_buf);
-                partial.push(entry);
+                out.push(b']');
+                Ok(true)
             }
-        }
-        if partial.is_empty() {
-            out.extend_from_slice(b"{}");
         } else {
-            out.push(b'{');
-            for (i, entry) in partial.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
+            let cur_live = scope.get_local(h_cur).value();
+            match ctx.rep {
+                JsonReplacer::AllowList(list) => {
+                    for &a in list.as_slice() {
+                        let s = scope.vm_ref().roots.atoms.get_str(a).to_owned();
+                        keys.try_push(&mut scope.vm().heap, (a, s))
+                            .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+                    }
+                }
+                _ if crate::proxy::is_proxy(scope.vm_ref(), cur_live) => {
+                    let ka =
+                        crate::es2024_ops::builtin_object_keys_proxy(scope.vm(), cur_live, 0)?;
+                    let h_ka = scope.root(ka);
+                    let klen = crate::array::array_len(scope.vm_ref(), scope.get_ptr(h_ka));
+                    for i in 0..klen {
+                        let kv = crate::array::array_get(scope.vm_ref(), scope.get_ptr(h_ka), i);
+                        if kv.is_string() {
+                            let s = unsafe {
+                                heap_string_to_rust(&scope.vm_ref().heap, kv.as_ptr().unwrap())
+                            };
+                            let a = scope.vm().roots.atoms.intern(&s);
+                            keys.try_push(&mut scope.vm().heap, (a, s))
+                                .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+                        }
+                    }
+                }
+                _ => {
+                    let ptr_live = cur_live.as_ptr().unwrap();
+                    let hdr_live = unsafe {
+                        *(scope.vm_ref().heap.ptr_to_raw(ptr_live) as *const CellHeader)
+                    };
+                    if hdr_live.kind() == Some(CellKind::Object) {
+                        let ordered = crate::descriptor::order_own_prop_keys(
+                            &scope.vm_ref().roots.atoms,
+                            scope.vm_ref().shapes.own_keys_in_order(hdr_live.extra),
+                        );
+                        for (a, d) in ordered {
+                            if (d.attrs & PROP_ENUMERABLE) != 0
+                                && !scope.vm_ref().roots.atoms.is_hidden_atom(a)
+                            {
+                                let s = scope.vm_ref().roots.atoms.get_str(a).to_owned();
+                                keys.try_push(&mut scope.vm().heap, (a, s))
+                                    .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut partial: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
+            for (atom, k_str) in keys.as_slice() {
+                let obj_live = scope.get_local(h_cur).value();
+                let v = crate::object::get_prop_result(scope.vm(), obj_live, *atom, None)?;
+                let mut val_buf = Vec::new();
+                if stringify_prop_general(scope.vm(), r_cur, k_str, v, ctx, &mut val_buf)? {
+                    let mut entry = Vec::with_capacity(k_str.len() + val_buf.len() + 4);
+                    write_escaped_ascii(&mut entry, k_str.as_bytes());
+                    entry.push(b':');
+                    if !ctx.gap.is_empty() {
+                        entry.push(b' ');
+                    }
+                    entry.extend_from_slice(&val_buf);
+                    partial.push(entry);
+                }
+            }
+            if partial.is_empty() {
+                out.extend_from_slice(b"{}");
+            } else {
+                out.push(b'{');
+                for (i, entry) in partial.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    if !ctx.gap.is_empty() {
+                        out.push(b'\n');
+                        out.extend_from_slice(ctx.indent.as_bytes());
+                    }
+                    out.extend_from_slice(entry);
                 }
                 if !ctx.gap.is_empty() {
                     out.push(b'\n');
-                    out.extend_from_slice(ctx.indent.as_bytes());
+                    out.extend_from_slice(stepback.as_bytes());
                 }
-                out.extend_from_slice(entry);
+                out.push(b'}');
             }
-            if !ctx.gap.is_empty() {
-                out.push(b'\n');
-                out.extend_from_slice(stepback.as_bytes());
-            }
-            out.push(b'}');
+            Ok(true)
         }
-        Ok(true)
-    };
+    })();
+    keys.release(&mut scope.vm().heap);
     ctx.indent = stepback;
     ctx.visiting_roots.pop();
-    vm.pop_roots(r_cur);
     res
 }

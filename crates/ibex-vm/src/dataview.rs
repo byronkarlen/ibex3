@@ -161,76 +161,71 @@ fn to_bigint_64(vm: &mut Vm, v: Value) -> Result<u64, Value> {
     Ok(if bi.neg { mag.wrapping_neg() } else { mag })
 }
 
+/// @ref LLP 0015#42-honest-crust-kernel-tcb--sound-short-borrow-locala-api-piloted-first — RootScope + Local<'a> in dataview
 pub(crate) fn define_getter(
     vm: &mut Vm,
     proto: HeapPtr32,
     name: &str,
     getter_id: BuiltinId,
 ) -> Result<(), OutOfMemory> {
-    let saved = vm.push_root(Value::from_object(proto));
+    let mut scope = vm.root_scope();
+    let h_proto = scope.root(Value::from_object(proto));
     let fn_name = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
-        match vm.symbols.description(sym) {
+        match scope.vm_ref().symbols.description(sym) {
             Some(d) => format!("get [{d}]"),
             None => "get ".to_string(),
         }
     } else {
         format!("get {name}")
     };
-    let getter = alloc_native_fn(vm, getter_id as u32, &fn_name, 0)?;
-    let r_get = vm.push_root(Value::from_object(getter));
-    let op = vm.roots.intrinsics.object_proto;
-    let desc = alloc_object_with_proto(vm, op, 4)?;
-    let r_desc = vm.push_root(Value::from_object(desc));
-    let a_get = vm.roots.atoms.intern("get");
-    let a_enum = vm.roots.atoms.intern("enumerable");
-    let a_conf = vm.roots.atoms.intern("configurable");
-    let d_live = vm.root_at(r_desc).as_ptr().unwrap();
-    let g_live = vm.root_at(r_get);
-    put_own_prop_unchecked(vm, d_live, a_get, g_live)?;
-    let d_live = vm.root_at(r_desc).as_ptr().unwrap();
-    put_own_prop_unchecked(vm, d_live, a_enum, Value::FALSE)?;
-    let d_live = vm.root_at(r_desc).as_ptr().unwrap();
-    put_own_prop_unchecked(vm, d_live, a_conf, Value::TRUE)?;
+    let getter = alloc_native_fn(scope.vm(), getter_id as u32, &fn_name, 0)?;
+    let h_get = scope.root(Value::from_object(getter));
+    let op = scope.vm_ref().roots.intrinsics.object_proto;
+    let desc = alloc_object_with_proto(scope.vm(), op, 4)?;
+    let h_desc = scope.root(Value::from_object(desc));
+    let a_get = scope.vm().roots.atoms.intern("get");
+    let a_enum = scope.vm().roots.atoms.intern("enumerable");
+    let a_conf = scope.vm().roots.atoms.intern("configurable");
+    let d_live = scope.get_ptr(h_desc);
+    let g_live = scope.get_local(h_get).value();
+    put_own_prop_unchecked(scope.vm(), d_live, a_get, g_live)?;
+    let d_live = scope.get_ptr(h_desc);
+    put_own_prop_unchecked(scope.vm(), d_live, a_enum, Value::FALSE)?;
+    let d_live = scope.get_ptr(h_desc);
+    put_own_prop_unchecked(scope.vm(), d_live, a_conf, Value::TRUE)?;
     let key_v = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
         Value::from_symbol(sym)
     } else {
-        Value::from_string(vm.alloc_ascii(name.as_bytes())?)
+        Value::from_string(scope.vm().alloc_ascii(name.as_bytes())?)
     };
-    let p_live = vm.root_at(saved);
-    let d_live = vm.root_at(r_desc);
-    let _ = builtin_define_property(vm, p_live, key_v, d_live);
-    vm.pop_roots(saved);
+    let p_live = scope.get_local(h_proto).value();
+    let d_live = scope.get_local(h_desc).value();
+    let _ = builtin_define_property(scope.vm(), p_live, key_v, d_live);
     Ok(())
 }
 
 fn def_method(vm: &mut Vm, target: HeapPtr32, name: &str, id: BuiltinId) -> Result<(), OutOfMemory> {
-    let saved = vm.push_root(Value::from_object(target));
-    let fn_ptr = alloc_native_fn(vm, id as u32, name, 0)?;
-    let atom = vm.roots.atoms.intern(name);
-    let t_live = vm.root_at(saved).as_ptr().unwrap();
-    vm.pop_roots(saved);
-    put_own_prop_unchecked(vm, t_live, atom, Value::from_object(fn_ptr))
+    let mut scope = vm.root_scope();
+    let h_target = scope.root(Value::from_object(target));
+    let fn_ptr = alloc_native_fn(scope.vm(), id as u32, name, 0)?;
+    let atom = scope.vm().roots.atoms.intern(name);
+    let t_live = scope.get_ptr(h_target);
+    put_own_prop_unchecked(scope.vm(), t_live, atom, Value::from_object(fn_ptr))
 }
 
 /// Register `globalThis.DataView` and `DataView.prototype` during `init_intrinsics`.
 pub fn init_dataview_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
-    let op = vm.roots.intrinsics.object_proto;
-    let dv_proto = alloc_object_with_proto(vm, op, 28)?;
-    let r_proto = vm.push_root(Value::from_object(dv_proto));
+    let mut scope = vm.root_scope();
+    let op = scope.vm_ref().roots.intrinsics.object_proto;
+    let dv_proto = alloc_object_with_proto(scope.vm(), op, 28)?;
+    let h_proto = scope.root(Value::from_object(dv_proto));
 
-    define_getter(vm, vm.root_at(r_proto).as_ptr().unwrap(), "buffer", BuiltinId::DataViewGetBuffer)?;
-    define_getter(
-        vm,
-        vm.root_at(r_proto).as_ptr().unwrap(),
-        "byteLength",
-        BuiltinId::DataViewGetByteLength,
-    )?;
-    define_getter(
-        vm,
-        vm.root_at(r_proto).as_ptr().unwrap(),
-        "byteOffset",
-        BuiltinId::DataViewGetByteOffset,
-    )?;
+    let p = scope.get_ptr(h_proto);
+    define_getter(scope.vm(), p, "buffer", BuiltinId::DataViewGetBuffer)?;
+    let p = scope.get_ptr(h_proto);
+    define_getter(scope.vm(), p, "byteLength", BuiltinId::DataViewGetByteLength)?;
+    let p = scope.get_ptr(h_proto);
+    define_getter(scope.vm(), p, "byteOffset", BuiltinId::DataViewGetByteOffset)?;
 
     for (name, id) in [
         ("getInt8", BuiltinId::DataViewGetInt8),
@@ -254,25 +249,35 @@ pub fn init_dataview_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("setBigInt64", BuiltinId::DataViewSetBigInt64),
         ("setBigUint64", BuiltinId::DataViewSetBigUint64),
     ] {
-        def_method(vm, vm.root_at(r_proto).as_ptr().unwrap(), name, id)?;
+        let p = scope.get_ptr(h_proto);
+        def_method(scope.vm(), p, name, id)?;
     }
 
-    let tag_s = vm.alloc_ascii(b"DataView")?;
+    let tag_s = scope.vm().alloc_ascii(b"DataView")?;
     let tag_k = symbol_to_prop_key(SYM_TO_STRING_TAG);
-    let p_live = vm.root_at(r_proto).as_ptr().unwrap();
-    crate::es2024_wave::def_attrs_oom(vm, p_live, &tag_k, Value::from_string(tag_s), false, false, true)?;
+    let p_live = scope.get_ptr(h_proto);
+    crate::es2024_wave::def_attrs_oom(
+        scope.vm(),
+        p_live,
+        &tag_k,
+        Value::from_string(tag_s),
+        false,
+        false,
+        true,
+    )?;
 
-    let ctor = alloc_native_fn(vm, BuiltinId::DataViewCtor as u32, "DataView", 0)?;
-    let r_ctor = vm.push_root(Value::from_object(ctor));
-    let p_val = vm.root_at(r_proto);
-    crate::es2024_wave::def_attrs_oom(vm, vm.root_at(r_ctor).as_ptr().unwrap(), "prototype", p_val, false, false, false)?;
-    let c_val = vm.root_at(r_ctor);
-    crate::es2024_wave::def_attrs_oom(vm, vm.root_at(r_proto).as_ptr().unwrap(), "constructor", c_val, true, false, true)?;
+    let ctor = alloc_native_fn(scope.vm(), BuiltinId::DataViewCtor as u32, "DataView", 0)?;
+    let h_ctor = scope.root(Value::from_object(ctor));
+    let p_val = scope.get_local(h_proto).value();
+    let c_ptr = scope.get_ptr(h_ctor);
+    crate::es2024_wave::def_attrs_oom(scope.vm(), c_ptr, "prototype", p_val, false, false, false)?;
+    let c_val = scope.get_local(h_ctor).value();
+    let p_ptr = scope.get_ptr(h_proto);
+    crate::es2024_wave::def_attrs_oom(scope.vm(), p_ptr, "constructor", c_val, true, false, true)?;
 
-    let g = vm.roots.intrinsics.global_obj;
-    let c_val = vm.root_at(r_ctor);
-    crate::es2024_wave::def_attrs_oom(vm, g, "DataView", c_val, true, false, true)?;
-    vm.pop_roots(r_proto);
+    let g = scope.vm_ref().roots.intrinsics.global_obj;
+    let c_val = scope.get_local(h_ctor).value();
+    crate::es2024_wave::def_attrs_oom(scope.vm(), g, "DataView", c_val, true, false, true)?;
     Ok(())
 }
 
@@ -292,40 +297,39 @@ fn alloc_dataview_opt(
     byte_offset: usize,
     byte_len: Option<usize>,
 ) -> Result<HeapPtr32, OutOfMemory> {
-    let saved = vm.push_root(Value::from_object(ab_ptr));
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let a_dv = vm.roots.atoms.intern("DataView");
-    let dv_ctor = get_prop_by_atom(vm, g, a_dv);
+    let mut scope = vm.root_scope();
+    let h_ab = scope.root(Value::from_object(ab_ptr));
+    let g = Value::from_object(scope.vm_ref().roots.intrinsics.global_obj);
+    let a_dv = scope.vm().roots.atoms.intern("DataView");
+    let dv_ctor = get_prop_by_atom(scope.vm(), g, a_dv);
     let proto = if dv_ctor.is_object() {
-        let pv = get_prop_by_atom(vm, dv_ctor, vm.wk.prototype);
+        let wk_proto = scope.vm_ref().wk.prototype;
+        let pv = get_prop_by_atom(scope.vm(), dv_ctor, wk_proto);
         pv.as_ptr()
             .filter(|_| pv.is_object())
-            .unwrap_or(vm.roots.intrinsics.object_proto)
+            .unwrap_or(scope.vm_ref().roots.intrinsics.object_proto)
     } else {
-        vm.roots.intrinsics.object_proto
+        scope.vm_ref().roots.intrinsics.object_proto
     };
-    let obj = alloc_object_with_proto(vm, proto, 4)?;
-    let r_obj = vm.push_root(Value::from_object(obj));
-    let a_buf = vm.roots.atoms.intern_internal(DV_BUF_KEY);
-    let a_off = vm.roots.atoms.intern_internal(DV_OFF_KEY);
-    let a_len = vm.roots.atoms.intern_internal(DV_LEN_KEY);
-    let ab_val = vm.root_at(saved);
-    put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_buf, ab_val)?;
-    put_own_prop_unchecked(
-        vm,
-        vm.root_at(r_obj).as_ptr().unwrap(),
-        a_off,
-        Value::from_f64(byte_offset as f64),
-    )?;
+    let obj = alloc_object_with_proto(scope.vm(), proto, 4)?;
+    let h_obj = scope.root(Value::from_object(obj));
+    let a_buf = scope.vm().roots.atoms.intern_internal(DV_BUF_KEY);
+    let a_off = scope.vm().roots.atoms.intern_internal(DV_OFF_KEY);
+    let a_len = scope.vm().roots.atoms.intern_internal(DV_LEN_KEY);
+    let ab_val = scope.get_local(h_ab).value();
+    let obj_ptr = scope.get_ptr(h_obj);
+    put_own_prop_unchecked(scope.vm(), obj_ptr, a_buf, ab_val)?;
+    let obj_ptr = scope.get_ptr(h_obj);
+    put_own_prop_unchecked(scope.vm(), obj_ptr, a_off, Value::from_f64(byte_offset as f64))?;
     let len_v = match byte_len {
         Some(n) => Value::from_f64(n as f64),
         None => Value::UNDEFINED,
     };
-    put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_len, len_v)?;
-    let out = vm.root_at(r_obj).as_ptr().unwrap();
-    vm.state.dataview_shape_id =
-        unsafe { (*(vm.heap.ptr_to_raw(out) as *const CellHeader)).extra };
-    vm.pop_roots(saved);
+    let obj_ptr = scope.get_ptr(h_obj);
+    put_own_prop_unchecked(scope.vm(), obj_ptr, a_len, len_v)?;
+    let out = scope.get_ptr(h_obj);
+    scope.vm().state.dataview_shape_id =
+        unsafe { (*(scope.vm_ref().heap.ptr_to_raw(out) as *const CellHeader)).extra };
     Ok(out)
 }
 
@@ -339,58 +343,48 @@ pub fn builtin_dataview_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value
     if hdr.kind() != Some(CellKind::ArrayBuffer) {
         return Err(vm.make_type_error("First argument to DataView constructor must be an ArrayBuffer"));
     }
-    let saved = vm.push_root(buf_val);
-    let r_off = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let r_len = vm.push_root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
+    let mut scope = vm.root_scope();
+    let h_buf = scope.root(buf_val);
+    let h_off = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let h_len = scope.root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
 
-    let offset = match to_index(vm, vm.root_at(r_off)) {
-        Ok(n) => n,
-        Err(e) => {
-            vm.pop_roots(saved);
-            return Err(e);
-        }
-    };
-    let ab_live = vm.root_at(saved).as_ptr().unwrap();
-    if is_ab_detached(vm, ab_live) {
-        vm.pop_roots(saved);
-        return Err(vm.make_type_error("Cannot construct a DataView with a detached ArrayBuffer"));
+    let off_v = scope.get_local(h_off).value();
+    let offset = to_index(scope.vm(), off_v)?;
+    let ab_live = scope.get_ptr(h_buf);
+    if is_ab_detached(scope.vm_ref(), ab_live) {
+        return Err(scope
+            .vm()
+            .make_type_error("Cannot construct a DataView with a detached ArrayBuffer"));
     }
-    let buf_len = ab_byte_len(vm, ab_live);
+    let buf_len = ab_byte_len(scope.vm_ref(), ab_live);
     if offset > buf_len {
-        vm.pop_roots(saved);
-        return Err(vm.make_range_error("Start offset is outside the bounds of the buffer"));
+        return Err(scope
+            .vm()
+            .make_range_error("Start offset is outside the bounds of the buffer"));
     }
-    let len_arg = vm.root_at(r_len);
+    let len_arg = scope.get_local(h_len).value();
     let is_resizable = unsafe {
-        ((*(vm.heap.ptr_to_raw(ab_live) as *const CellHeader)).flags() & ibex_heap::FLAG_AB_RESIZABLE)
+        ((*(scope.vm_ref().heap.ptr_to_raw(ab_live) as *const CellHeader)).flags()
+            & ibex_heap::FLAG_AB_RESIZABLE)
             != 0
     };
     let view_len = if len_arg.is_undefined() {
         if is_resizable { None } else { Some(buf_len - offset) }
     } else {
-        let n = match to_index(vm, len_arg) {
-            Ok(v) => v,
-            Err(e) => {
-                vm.pop_roots(saved);
-                return Err(e);
-            }
-        };
+        let n = to_index(scope.vm(), len_arg)?;
         if offset.checked_add(n).is_none_or(|end| end > buf_len) {
-            vm.pop_roots(saved);
-            return Err(vm.make_range_error("Invalid DataView length"));
+            return Err(scope.vm().make_range_error("Invalid DataView length"));
         }
         Some(n)
     };
-    let ab_live = vm.root_at(saved).as_ptr().unwrap();
-    if is_ab_detached(vm, ab_live) {
-        vm.pop_roots(saved);
-        return Err(vm.make_type_error("Cannot construct a DataView with a detached ArrayBuffer"));
+    let ab_live = scope.get_ptr(h_buf);
+    if is_ab_detached(scope.vm_ref(), ab_live) {
+        return Err(scope
+            .vm()
+            .make_type_error("Cannot construct a DataView with a detached ArrayBuffer"));
     }
-    let dv = alloc_dataview_opt(vm, ab_live, offset, view_len).map_err(|_| {
-        vm.pop_roots(saved);
-        vm.make_range_error("Out of memory")
-    })?;
-    vm.pop_roots(saved);
+    let dv = alloc_dataview_opt(scope.vm(), ab_live, offset, view_len)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     Ok(Value::from_object(dv))
 }
 
@@ -496,14 +490,19 @@ pub fn dispatch_dataview(
         | BuiltinId::DataViewGetFloat64
         | BuiltinId::DataViewGetBigInt64
         | BuiltinId::DataViewGetBigUint64 => {
-            let saved = vm.push_root(this_val);
-            let r_off = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
-            let r_le = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-            let _ = require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
-            let get_off = to_index(vm, vm.root_at(r_off)).inspect_err(|_| vm.pop_roots(saved))?;
-            let le = unsafe { value_to_bool(vm.heap.cage_base(), vm.root_at(r_le)) };
-            let (ab_ptr, view_off, view_len) =
-                require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
+            let mut scope = vm.root_scope();
+            let h_this = scope.root(this_val);
+            let h_off = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+            let h_le = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+            let this_v = scope.get_local(h_this).value();
+            let _ = require_dataview(scope.vm(), this_v)?;
+            let off_v = scope.get_local(h_off).value();
+            let get_off = to_index(scope.vm(), off_v)?;
+            let le = unsafe {
+                value_to_bool(scope.vm_ref().heap.cage_base(), scope.get_local(h_le).value())
+            };
+            let this_v = scope.get_local(h_this).value();
+            let (ab_ptr, view_off, view_len) = require_dataview(scope.vm(), this_v)?;
             let elem_size = match id {
                 BuiltinId::DataViewGetInt8 | BuiltinId::DataViewGetUint8 => 1,
                 BuiltinId::DataViewGetInt16 | BuiltinId::DataViewGetUint16 => 2,
@@ -512,9 +511,7 @@ pub fn dispatch_dataview(
                 | BuiltinId::DataViewGetFloat32 => 4,
                 _ => 8,
             };
-            let ptr = view_byte_ptr_ro(vm, ab_ptr, view_off, view_len, get_off, elem_size)
-                .inspect_err(|_| vm.pop_roots(saved))?;
-            vm.pop_roots(saved);
+            let ptr = view_byte_ptr_ro(scope.vm(), ab_ptr, view_off, view_len, get_off, elem_size)?;
             match id {
                 BuiltinId::DataViewGetInt8 => Ok(Value::from_f64(unsafe { *(ptr as *const i8) } as f64)),
                 BuiltinId::DataViewGetUint8 => Ok(Value::from_f64(unsafe { *ptr } as f64)),
@@ -551,14 +548,14 @@ pub fn dispatch_dataview(
                 BuiltinId::DataViewGetBigInt64 => {
                     let b = unsafe { *(ptr as *const [u8; 8]) };
                     let v = if le { i64::from_le_bytes(b) } else { i64::from_be_bytes(b) };
-                    alloc_bigint(vm, &BigIntVal::from_i64(v))
-                        .map_err(|_| vm.make_range_error("Out of memory"))
+                    alloc_bigint(scope.vm(), &BigIntVal::from_i64(v))
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))
                 }
                 BuiltinId::DataViewGetBigUint64 => {
                     let b = unsafe { *(ptr as *const [u8; 8]) };
                     let v = if le { u64::from_le_bytes(b) } else { u64::from_be_bytes(b) };
-                    alloc_bigint(vm, &BigIntVal::from_u64(v))
-                        .map_err(|_| vm.make_range_error("Out of memory"))
+                    alloc_bigint(scope.vm(), &BigIntVal::from_u64(v))
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))
                 }
                 _ => Ok(Value::UNDEFINED),
             }
@@ -573,27 +570,32 @@ pub fn dispatch_dataview(
         | BuiltinId::DataViewSetFloat64
         | BuiltinId::DataViewSetBigInt64
         | BuiltinId::DataViewSetBigUint64 => {
-            let saved = vm.push_root(this_val);
-            let r_off = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
-            let r_val = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-            let r_le = vm.push_root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
-            let _ = require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
-            let set_off = to_index(vm, vm.root_at(r_off)).inspect_err(|_| vm.pop_roots(saved))?;
+            let mut scope = vm.root_scope();
+            let h_this = scope.root(this_val);
+            let h_off = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+            let h_val = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+            let h_le = scope.root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
+            let this_v = scope.get_local(h_this).value();
+            let _ = require_dataview(scope.vm(), this_v)?;
+            let off_v = scope.get_local(h_off).value();
+            let set_off = to_index(scope.vm(), off_v)?;
             let is_big = matches!(
                 id,
                 BuiltinId::DataViewSetBigInt64 | BuiltinId::DataViewSetBigUint64
             );
+            let val_v = scope.get_local(h_val).value();
             let (num_v, big_v) = if is_big {
-                let u = to_bigint_64(vm, vm.root_at(r_val)).inspect_err(|_| vm.pop_roots(saved))?;
+                let u = to_bigint_64(scope.vm(), val_v)?;
                 (0.0, u)
             } else {
-                let n = crate::coerce::to_number(vm, vm.root_at(r_val))
-                    .inspect_err(|_| vm.pop_roots(saved))?;
+                let n = crate::coerce::to_number(scope.vm(), val_v)?;
                 (n, 0u64)
             };
-            let le = unsafe { value_to_bool(vm.heap.cage_base(), vm.root_at(r_le)) };
-            let (ab_ptr, view_off, view_len) =
-                require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
+            let le = unsafe {
+                value_to_bool(scope.vm_ref().heap.cage_base(), scope.get_local(h_le).value())
+            };
+            let this_v = scope.get_local(h_this).value();
+            let (ab_ptr, view_off, view_len) = require_dataview(scope.vm(), this_v)?;
             let elem_size = match id {
                 BuiltinId::DataViewSetInt8 | BuiltinId::DataViewSetUint8 => 1,
                 BuiltinId::DataViewSetInt16 | BuiltinId::DataViewSetUint16 => 2,
@@ -602,9 +604,7 @@ pub fn dispatch_dataview(
                 | BuiltinId::DataViewSetFloat32 => 4,
                 _ => 8,
             };
-            let ptr = view_byte_ptr_rw(vm, ab_ptr, view_off, view_len, set_off, elem_size)
-                .inspect_err(|_| vm.pop_roots(saved))?;
-            vm.pop_roots(saved);
+            let ptr = view_byte_ptr_rw(scope.vm(), ab_ptr, view_off, view_len, set_off, elem_size)?;
             unsafe {
                 match id {
                     BuiltinId::DataViewSetInt8 => *(ptr as *mut i8) = to_int32(num_v) as i8,
