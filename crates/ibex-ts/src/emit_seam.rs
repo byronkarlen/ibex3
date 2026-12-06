@@ -594,7 +594,7 @@ fn raise_trap_error(vm: &mut Vm, status: u32, msg_ptr: *const c_char) -> Value {
     };
     let msg = format!("ibex-ts trap: {raw}");
     match status {
-        1..=7 | 10 | 11 => vm.make_range_error(&msg),
+        1..=7 | 10..=12 => vm.make_range_error(&msg),
         _ => {
             let p = vm.roots.intrinsics.error_proto;
             vm.make_error_with_proto(p, "Error", &msg)
@@ -859,7 +859,11 @@ fn extract_ta_raw(
         return None;
     }
     let ta = unsafe { &*(raw as *const TypedArrayCell) };
-    if ta.proto != expected_proto || ta.buffer.is_null() || is_typed_array_detached(vm, ta) {
+    if !ta.props.is_null()
+        || ta.proto != expected_proto
+        || ta.buffer.is_null()
+        || is_typed_array_detached(vm, ta)
+    {
         return None;
     }
     let ab_raw = vm.heap.ptr_to_raw(ta.buffer);
@@ -876,6 +880,9 @@ fn extract_ta_raw(
         return None;
     }
     let ab = unsafe { &*(ab_raw as *const ArrayBufferCell) };
+    if !ab.props.is_null() {
+        return None;
+    }
     let ab_len = ab.header.extra as usize;
     let start = ta.byte_offset as usize;
     let byte_len = ta.byte_len as usize;
