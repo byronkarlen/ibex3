@@ -413,6 +413,20 @@ name = "ibex-value"
 version = "0.1.0"
 
 [[package]]
+name = "ibex-verify"
+version = "0.1.0"
+dependencies = [
+ "ibex-agent",
+ "ibex-bc",
+ "ibex-compile",
+ "ibex-heap",
+ "ibex-inspect",
+ "ibex-seam",
+ "ibex-value",
+ "ibex-vm",
+]
+
+[[package]]
 name = "ibex-vm"
 version = "0.1.0"
 dependencies = [

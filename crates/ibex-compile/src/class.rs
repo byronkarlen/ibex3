@@ -868,6 +868,7 @@ impl<'a> Lower<'_, '_, 'a> {
     pub(crate) fn emit_super_method_call(
         &mut self,
         key: &Key,
+        orig_callee: &Expression<'a>,
         arguments: &[Argument<'a>],
         dst: u8,
     ) -> Result<()> {
@@ -881,6 +882,7 @@ impl<'a> Lower<'_, '_, 'a> {
         self.get_id(get_fn, reflect, "get")?;
         let method = self.alloc()?;
         self.call_registers(method, get_fn, Some(reflect), &[target, key_reg, recv])?;
+        self.emit_outer_ts_wrappers_parens(orig_callee, method)?;
 
         let has_spread = arguments.iter().any(|a| a.as_expression().is_none());
         if has_spread {

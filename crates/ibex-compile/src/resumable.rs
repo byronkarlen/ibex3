@@ -490,10 +490,12 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
             }
             Unit::Function(f) => {
-                self.statements(&f.body.as_ref().unwrap().statements)?;
+                self.statements_with_type_shadows(&f.body.as_ref().unwrap().statements)?;
             }
             Unit::Arrow(f) => match &f.body {
-                ArrowFunctionBody::FunctionBody(body) => self.statements(&body.statements)?,
+                ArrowFunctionBody::FunctionBody(body) => {
+                    self.statements_with_type_shadows(&body.statements)?;
+                }
                 expression => {
                     let value = self.expr(expression.to_expression())?;
                     self.emit_resumable_return(value)?;
@@ -795,11 +797,21 @@ impl<'a> Lower<'_, '_, 'a> {
             .left
             .as_simple_assignment_target()
             .ok_or_else(|| CompileError::new("destructuring target used as a single reference"))?;
-        let place = match simple {
-            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+        let unwrapped_expr = match simple {
+            SimpleAssignmentTarget::TSAsExpression(e) => Some(&e.expression),
+            SimpleAssignmentTarget::TSSatisfiesExpression(e) => Some(&e.expression),
+            SimpleAssignmentTarget::TSTypeAssertion(e) => Some(&e.expression),
+            SimpleAssignmentTarget::TSNonNullExpression(e) => Some(&e.expression),
+            _ => None,
+        }
+        .map(crate::ts::unwrap_parens_and_ts);
+        let place = match (simple, unwrapped_expr) {
+            (SimpleAssignmentTarget::AssignmentTargetIdentifier(id), _)
+            | (_, Some(Expression::Identifier(id))) => {
                 SpilledPlace::Binding(self.analysis.symbol(id), id.name.to_string())
             }
-            SimpleAssignmentTarget::StaticMemberExpression(m) => {
+            (SimpleAssignmentTarget::StaticMemberExpression(m), _)
+            | (_, Some(Expression::StaticMemberExpression(m))) => {
                 if matches!(m.object, Expression::Super(_)) {
                     SpilledPlace::SuperStatic(self.atom(m.property.name.as_str())?)
                 } else {
@@ -808,7 +820,8 @@ impl<'a> Lower<'_, '_, 'a> {
                     SpilledPlace::StaticProp(obj_slot, self.atom(m.property.name.as_str())?)
                 }
             }
-            SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+            (SimpleAssignmentTarget::ComputedMemberExpression(m), _)
+            | (_, Some(Expression::ComputedMemberExpression(m))) => {
                 if matches!(m.object, Expression::Super(_)) {
                     let key = self.expr(&m.expression)?;
                     let key_slot = self.spill(key)?;
@@ -821,7 +834,8 @@ impl<'a> Lower<'_, '_, 'a> {
                     SpilledPlace::ComputedProp(obj_slot, key_slot)
                 }
             }
-            SimpleAssignmentTarget::PrivateFieldExpression(m) => {
+            (SimpleAssignmentTarget::PrivateFieldExpression(m), _)
+            | (_, Some(Expression::PrivateFieldExpression(m))) => {
                 let obj = self.expr(&m.object)?;
                 let obj_slot = self.spill(obj)?;
                 let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
@@ -903,6 +917,7 @@ impl<'a> Lower<'_, '_, 'a> {
         } else if let Some(operator) = expression.operator.to_logical_operator() {
             let old = self.alloc()?;
             load_spilled(self, old, &place)?;
+            self.emit_simple_target_ts_wrappers(simple, old)?;
             let end = self.ir.label();
             self.mov(dst, old);
             match operator.as_str() {
@@ -922,6 +937,7 @@ impl<'a> Lower<'_, '_, 'a> {
         } else {
             let old = self.alloc()?;
             load_spilled(self, old, &place)?;
+            self.emit_simple_target_ts_wrappers(simple, old)?;
             let old_slot = self.spill(old)?;
             let right = self.expr(&expression.right)?;
             let old2 = self.alloc()?;
@@ -951,7 +967,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let callee_slot;
         let recv_slot;
         if !construct {
-            match callee.without_parentheses() {
+            match crate::ts::unwrap_parens_and_ts(callee) {
                 Expression::StaticMemberExpression(m) => {
                     if matches!(m.object, Expression::Super(_)) {
                         let recv = self.alloc()?;
@@ -960,12 +976,14 @@ impl<'a> Lower<'_, '_, 'a> {
                         let fn_reg = self.alloc()?;
                         let key = crate::lower::Key::Id(self.atom(m.property.name.as_str())?);
                         self.emit_super_get(fn_reg, &key)?;
+                        self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
                         callee_slot = self.spill(fn_reg)?;
                     } else {
                         let obj = self.expr(&m.object)?;
                         recv_slot = self.spill(obj)?;
                         let fn_reg = self.alloc()?;
                         self.get_id(fn_reg, obj, m.property.name.as_str())?;
+                        self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
                         callee_slot = self.spill(fn_reg)?;
                     }
                 }
@@ -977,6 +995,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         recv_slot = self.spill(recv)?;
                         let fn_reg = self.alloc()?;
                         self.emit_super_get(fn_reg, &crate::lower::Key::Register(key))?;
+                        self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
                         callee_slot = self.spill(fn_reg)?;
                     } else {
                         let obj = self.expr(&m.object)?;
@@ -986,6 +1005,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         self.load_spill(obj2, recv_slot)?;
                         let fn_reg = self.alloc()?;
                         self.emit(Opcode::GetByVal, &[fn_reg, obj2, key]);
+                        self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
                         callee_slot = self.spill(fn_reg)?;
                     }
                 }
@@ -995,10 +1015,12 @@ impl<'a> Lower<'_, '_, 'a> {
                     let fn_reg = self.alloc()?;
                     let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
                     self.emit_private_get(fn_reg, obj, class_id, priv_idx)?;
+                    self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
                     callee_slot = self.spill(fn_reg)?;
                 }
                 Expression::ChainExpression(ch) => {
                     let (fn_reg, recv_reg) = self.chain_with_receiver(&ch.expression)?;
+                    self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
                     callee_slot = self.spill(fn_reg)?;
                     recv_slot = self.spill(recv_reg)?;
                 }

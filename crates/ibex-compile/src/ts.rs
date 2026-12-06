@@ -59,7 +59,7 @@ fn eval_enum_const(
     consts: &HashMap<String, f64>,
 ) -> Option<f64> {
     let expr = unwrap_parens_and_ts(expr);
-    if let Some(n) = opt::numeric_constant(expr) {
+    if let Some(n) = opt::numeric_constant(expr, false) {
         return Some(n);
     }
     match expr {
@@ -393,6 +393,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.ts_namespace_in(inner, Some(ns_obj))?;
             }
             TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+                let shadow_mark = self.push_local_type_shadows(&block.body);
                 let mark = self.mark();
                 // Hoist function declarations first (including `export function`).
                 for stmt in &block.body {
@@ -445,6 +446,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     }
                     self.release(mark);
                 }
+                self.pop_type_shadows(shadow_mark);
             }
         }
         Ok(())
@@ -576,6 +578,43 @@ impl<'a> Lower<'_, '_, 'a> {
                 let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
                 self.emit_private_get(fn_reg, recv_reg, class_id, priv_idx)?;
             }
+            ChainElement::TSNonNullExpression(e) => {
+                match unwrap_ts(&e.expression) {
+                    Expression::StaticMemberExpression(m) => {
+                        self.chain_expr(&m.object, recv_reg, skip)?;
+                        if m.optional {
+                            self.branch_nullish(recv_reg, skip)?;
+                        }
+                        self.get_id(fn_reg, recv_reg, m.property.name.as_str())?;
+                        self.emit_outer_ts_wrappers(&e.expression, fn_reg)?;
+                    }
+                    Expression::ComputedMemberExpression(m) => {
+                        self.chain_expr(&m.object, recv_reg, skip)?;
+                        if m.optional {
+                            self.branch_nullish(recv_reg, skip)?;
+                        }
+                        let mark = self.mark();
+                        let key = self.expr(&m.expression)?;
+                        self.emit(Opcode::GetByVal, &[fn_reg, recv_reg, key]);
+                        self.release(mark);
+                        self.emit_outer_ts_wrappers(&e.expression, fn_reg)?;
+                    }
+                    Expression::PrivateFieldExpression(m) => {
+                        self.chain_expr(&m.object, recv_reg, skip)?;
+                        if m.optional {
+                            self.branch_nullish(recv_reg, skip)?;
+                        }
+                        let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                        self.emit_private_get(fn_reg, recv_reg, class_id, priv_idx)?;
+                        self.emit_outer_ts_wrappers(&e.expression, fn_reg)?;
+                    }
+                    _ => {
+                        self.chain_expr(&e.expression, fn_reg, skip)?;
+                        self.emit(Opcode::LoadUndef, &[recv_reg]);
+                    }
+                }
+                self.emit_non_null_guard(fn_reg, e.span.start)?;
+            }
             _ => {
                 self.chain_element(element, fn_reg, skip)?;
                 self.emit(Opcode::LoadUndef, &[recv_reg]);
@@ -685,18 +724,23 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.release(mark);
                 Ok(())
             }
-            ChainElement::TSNonNullExpression(e) => self.chain_expr(&e.expression, dst, skip),
+            ChainElement::TSNonNullExpression(e) => {
+                self.chain_expr(&e.expression, dst, skip)?;
+                self.emit_non_null_guard(dst, e.span.start)
+            }
         };
         self.ir.set_span(prev_span);
         res
     }
 
     fn chain_expr(&mut self, expr: &Expression<'a>, dst: u8, skip: Label) -> Result<()> {
+        let orig_expr = expr;
         match unwrap_ts(expr) {
             Expression::StaticMemberExpression(m) => {
                 if matches!(unwrap_parens_and_ts(&m.object), Expression::Super(_)) {
                     let key = Key::Id(self.atom(m.property.name.as_str())?);
-                    return self.emit_super_get(dst, &key);
+                    self.emit_super_get(dst, &key)?;
+                    return self.emit_outer_ts_wrappers(orig_expr, dst);
                 }
                 let mark = self.mark();
                 let obj = self.alloc()?;
@@ -706,7 +750,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 self.get_id(dst, obj, m.property.name.as_str())?;
                 self.release(mark);
-                Ok(())
+                self.emit_outer_ts_wrappers(orig_expr, dst)
             }
             Expression::ComputedMemberExpression(m) => {
                 if matches!(unwrap_parens_and_ts(&m.object), Expression::Super(_)) {
@@ -714,7 +758,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     let key = self.expr(&m.expression)?;
                     self.emit_super_get(dst, &Key::Register(key))?;
                     self.release(mark);
-                    return Ok(());
+                    return self.emit_outer_ts_wrappers(orig_expr, dst);
                 }
                 let mark = self.mark();
                 let obj = self.alloc()?;
@@ -735,7 +779,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.emit(Opcode::GetByVal, &[dst, obj, key]);
                 }
                 self.release(mark);
-                Ok(())
+                self.emit_outer_ts_wrappers(orig_expr, dst)
             }
             Expression::PrivateFieldExpression(m) => {
                 let mark = self.mark();
@@ -747,10 +791,16 @@ impl<'a> Lower<'_, '_, 'a> {
                 let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
                 self.emit_private_get(dst, obj, class_id, priv_idx)?;
                 self.release(mark);
-                Ok(())
+                self.emit_outer_ts_wrappers(orig_expr, dst)
             }
-            Expression::CallExpression(c) => self.chain_call(c, dst, skip),
-            other => self.expr_into(other, dst),
+            Expression::CallExpression(c) => {
+                self.chain_call(c, dst, skip)?;
+                self.emit_outer_ts_wrappers(orig_expr, dst)
+            }
+            other => {
+                self.expr_into(other, dst)?;
+                self.emit_outer_ts_wrappers(orig_expr, dst)
+            }
         }
     }
 
@@ -764,7 +814,7 @@ impl<'a> Lower<'_, '_, 'a> {
             let mark = self.mark();
             let callee_slot;
             let recv_slot;
-            match unwrap_ts(&c.callee) {
+            match unwrap_parens_and_ts(&c.callee) {
                 Expression::StaticMemberExpression(m) => {
                     let obj = self.alloc()?;
                     self.chain_expr(&m.object, obj, skip)?;
@@ -774,6 +824,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     recv_slot = self.spill(obj)?;
                     let fn_reg = self.alloc()?;
                     self.get_id(fn_reg, obj, m.property.name.as_str())?;
+                    self.emit_outer_ts_wrappers_parens(&c.callee, fn_reg)?;
                     callee_slot = self.spill(fn_reg)?;
                 }
                 Expression::ComputedMemberExpression(m) => {
@@ -788,6 +839,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.load_spill(obj2, recv_slot)?;
                     let fn_reg = self.alloc()?;
                     self.emit(Opcode::GetByVal, &[fn_reg, obj2, key]);
+                    self.emit_outer_ts_wrappers_parens(&c.callee, fn_reg)?;
                     callee_slot = self.spill(fn_reg)?;
                 }
                 Expression::PrivateFieldExpression(m) => {
@@ -800,11 +852,19 @@ impl<'a> Lower<'_, '_, 'a> {
                     let fn_reg = self.alloc()?;
                     let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
                     self.emit_private_get(fn_reg, obj, class_id, priv_idx)?;
+                    self.emit_outer_ts_wrappers_parens(&c.callee, fn_reg)?;
                     callee_slot = self.spill(fn_reg)?;
+                }
+                Expression::ChainExpression(ch) => {
+                    let (fn_reg, recv_reg) = self.chain_with_receiver(&ch.expression)?;
+                    self.emit_outer_ts_wrappers_parens(&c.callee, fn_reg)?;
+                    callee_slot = self.spill(fn_reg)?;
+                    recv_slot = self.spill(recv_reg)?;
                 }
                 other => {
                     let fn_reg = self.alloc()?;
                     self.chain_expr(other, fn_reg, skip)?;
+                    self.emit_outer_ts_wrappers_parens(&c.callee, fn_reg)?;
                     callee_slot = self.spill(fn_reg)?;
                     let u = self.alloc()?;
                     self.emit(Opcode::LoadUndef, &[u]);
@@ -875,6 +935,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::LoadUndef, &[base + 1]);
             }
         }
+        self.emit_outer_ts_wrappers_parens(&c.callee, base)?;
         if c.optional {
             self.branch_nullish(base, skip)?;
         }

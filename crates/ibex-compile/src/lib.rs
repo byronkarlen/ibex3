@@ -6,6 +6,8 @@ pub mod admit;
 mod aggregate;
 mod arguments;
 mod async_gen;
+pub mod boundary_check;
+mod boundary_types;
 pub mod cap_manifest;
 mod cjs;
 mod class;
@@ -52,13 +54,17 @@ pub use admit::{
     AdmitDisposition, AdmitFinding, AdmitPolicy, AdmitReport, GrantedCapabilities, ModuleOrigin,
     admit_source, is_node_builtin_specifier,
 };
+pub use boundary_check::{
+    BoundaryCastScope, BoundaryField, BoundaryReport, BoundaryType, ExportedFunctionSignature,
+    UncheckedBoundaryDiagnostic,
+};
 pub use cap_manifest::PackagePolicy;
 pub use dts::{
     ExtractedModuleDts, extract_module_dts, extract_module_dts_with_ts,
     parse_dts_ibc_sha256_header,
 };
 pub use limits::CompileLimits;
-pub use modules::compile_file;
+pub use modules::{compile_file, compile_file_with_boundary_report};
 pub use resolver::{
     ImportKind, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest, ResolvedModule,
     compile_with_resolver,
@@ -107,6 +113,10 @@ pub struct CompileOptions {
     /// Optional original unwrapped user source text for the entry module only, used when
     /// extracting `CompileDiagnostic::source_line` so synthetic wrappers never leak into diagnostics.
     pub raw_source_for_diagnostics: Option<String>,
+    /// Opt-in compile-time TS boundary truth checks (`LLP 0018.004`; default `false`, 0 bytes in release `.ibc`).
+    pub check_boundaries: bool,
+    /// Controls which `as T` / `<T>expr` assertions are checked when `check_boundaries == true`.
+    pub boundary_cast_scope: BoundaryCastScope,
     /// Called at every poll of `cancel`, before the flag is read, so a test can set the flag
     /// at a chosen point once compilation is under way.
     #[cfg(test)]
@@ -169,6 +179,8 @@ impl Default for CompileOptions {
             limits: CompileLimits::default(),
             line_offset: 0,
             raw_source_for_diagnostics: None,
+            check_boundaries: false,
+            boundary_cast_scope: BoundaryCastScope::TrustBoundaries,
             #[cfg(test)]
             poll_hook: None,
         }
@@ -263,7 +275,27 @@ pub fn compile_file_with_exports(
     compile_file(path, &cloned)
 }
 
+/// Compile source with `--check-boundaries` enabled and return both `.ibc` bytes and the
+/// structured [`BoundaryReport`] (instrumented counts, exported signatures, and unchecked types).
+///
+/// @ref LLP 0018.004#22-focused-opt-in---check-boundaries-cratesibex-compilesrcboundary_checkrs — compile_source_with_boundary_report
+pub fn compile_source_with_boundary_report(
+    source: &str,
+    opts: &CompileOptions,
+) -> std::result::Result<(Vec<u8>, BoundaryReport), CompileError> {
+    let mut cloned = opts.clone();
+    cloned.check_boundaries = true;
+    if cloned.return_module_namespace {
+        return resolver::compile_single_module_with_exports_and_report(source, &cloned);
+    }
+    compile_with_report(source, &cloned)
+}
+
 fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
+    compile_with_report(source, opts).map(|(bytes, _)| bytes)
+}
+
+fn compile_with_report(source: &str, opts: &CompileOptions) -> Result<(Vec<u8>, BoundaryReport)> {
     opts.check_cancelled(CancelPoint::Entry)?;
     limits::check_source_limits_with_offset(
         source,
@@ -361,7 +393,7 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
                 None
             }
         });
-    compile_parsed_with_options(
+    compile_parsed_with_report(
         source,
         &program,
         semantic.semantic,
@@ -372,7 +404,7 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
     )
 }
 
-pub(crate) fn compile_parsed_with_url<'a>(
+pub(crate) fn compile_parsed_with_url_and_report<'a>(
     source: &str,
     program: &'a Program<'a>,
     semantic: Semantic<'a>,
@@ -380,17 +412,17 @@ pub(crate) fn compile_parsed_with_url<'a>(
     module_url: String,
     source_map: Option<sourcemap::SourceMapV3>,
     opts: &CompileOptions,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, BoundaryReport)> {
     let opts = CompileOptions {
         required_profiles: 0,
         ..opts.clone()
     };
-    compile_parsed_with_options(
+    compile_parsed_with_report(
         source, program, semantic, filename, module_url, source_map, &opts,
     )
 }
 
-pub(crate) fn compile_parsed_with_options<'a>(
+fn compile_parsed_with_report<'a>(
     source: &str,
     program: &'a Program<'a>,
     semantic: Semantic<'a>,
@@ -398,10 +430,18 @@ pub(crate) fn compile_parsed_with_options<'a>(
     module_url: String,
     source_map: Option<sourcemap::SourceMapV3>,
     opts: &CompileOptions,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, BoundaryReport)> {
     opts.check_cancelled(CancelPoint::Entry)?;
     let line_index =
         debug_info::LineIndex::with_source_map_and_offset(source, source_map, opts.line_offset);
+    let boundary_ctx = opts.check_boundaries.then(|| {
+        boundary_check::BoundaryCtx::from_program(
+            program,
+            filename,
+            &line_index,
+            opts.boundary_cast_scope,
+        )
+    });
     let analysis = scope::Analysis::new_single(program, semantic, module_url)?;
     limits::check_function_count(filename, analysis.functions.len(), &opts.limits)?;
     let mut module = ModuleBuilder::new();
@@ -417,8 +457,9 @@ pub(crate) fn compile_parsed_with_options<'a>(
     module.set_source_file(filename);
     for (id, unit) in analysis.functions.iter().enumerate() {
         opts.check_cancelled(CancelPoint::Lower)?;
-        let (function, lines) = lower::Lower::new(&mut module, &mut pools, &analysis, id as u16)?
-            .compile(*unit, &line_index)?;
+        let mut lower = lower::Lower::new(&mut module, &mut pools, &analysis, id as u16)?;
+        lower.boundary = boundary_ctx.as_ref();
+        let (function, lines) = lower.compile(*unit, &line_index)?;
         let actual_id = module.add_function(function);
         debug_assert_eq!(actual_id as usize, id);
         if let Some(orig_file) = line_index.mapped_unit_file(*unit, &analysis) {
@@ -439,7 +480,10 @@ pub(crate) fn compile_parsed_with_options<'a>(
         opts.check_cancelled(CancelPoint::Verify)?;
         verify_function(&view, id).map_err(|e| CompileError::new(e.to_string()))?;
     }
-    Ok(bytes)
+    let report = boundary_ctx
+        .map(boundary_check::BoundaryCtx::into_report)
+        .unwrap_or_default();
+    Ok((bytes, report))
 }
 
 #[cfg(test)]

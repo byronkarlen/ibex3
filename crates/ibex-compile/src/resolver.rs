@@ -129,6 +129,13 @@ pub(crate) fn compile_single_module_with_exports(
     source: &str,
     opts: &CompileOptions,
 ) -> Result<Vec<u8>> {
+    compile_single_module_with_exports_and_report(source, opts).map(|(b, _)| b)
+}
+
+pub(crate) fn compile_single_module_with_exports_and_report(
+    source: &str,
+    opts: &CompileOptions,
+) -> Result<(Vec<u8>, crate::BoundaryReport)> {
     struct SingleResolver {
         id: String,
         source: String,
@@ -161,7 +168,11 @@ pub(crate) fn compile_single_module_with_exports(
     };
     let mut cloned = opts.clone();
     cloned.return_module_namespace = true;
-    compile_with_resolver(&opts.filename, &mut r, &cloned)
+    cloned.check_cancelled(CancelPoint::Entry)?;
+    let allocator = Allocator::default();
+    let mut graph = ResolverGraph::new(&allocator, &cloned);
+    let entry_idx = graph.load_entry(&opts.filename, &mut r)?;
+    graph.compile_with_report(entry_idx)
 }
 
 pub(crate) struct Node<'a> {
@@ -726,6 +737,10 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
     }
 
     fn compile(self, entry_idx: usize) -> Result<Vec<u8>> {
+        self.compile_with_report(entry_idx).map(|(b, _)| b)
+    }
+
+    fn compile_with_report(self, entry_idx: usize) -> Result<(Vec<u8>, crate::BoundaryReport)> {
         // 1. Analyze ESM export tables across all modules.
         let meta: Vec<ModMeta> = self
             .nodes
@@ -941,6 +956,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
 
         // 8. Emit every surviving module and collect capability manifest entries.
         let mut cap_entries: Vec<(String, String)> = Vec::new();
+        let mut merged_boundary = crate::BoundaryReport::default();
         for mod_idx in 0..num_mods {
             let node = &live_nodes[mod_idx];
             let file_str_id = module.intern_string(&node.id);
@@ -967,16 +983,29 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     let line_index =
                         LineIndex::with_source_map_and_offset(node.source, sm, line_offset);
                     let analysis = analyses[mod_idx].as_ref().unwrap();
+                    let boundary_ctx = if self.opts.check_boundaries {
+                        node.program.map(|prog| {
+                            crate::boundary_check::BoundaryCtx::from_program(
+                                prog,
+                                &node.id,
+                                &line_index,
+                                self.opts.boundary_cast_scope,
+                            )
+                        })
+                    } else {
+                        None
+                    };
                     for (local_id, unit) in analysis.functions.iter().enumerate() {
                         self.opts.check_cancelled(CancelPoint::Lower)?;
-                        let (function, lines) = Lower::new_with_base(
+                        let mut lower = Lower::new_with_base(
                             &mut module,
                             &mut pools,
                             analysis,
                             local_id as u16,
                             fn_base,
-                        )?
-                        .compile(*unit, &line_index)?;
+                        )?;
+                        lower.boundary = boundary_ctx.as_ref();
+                        let (function, lines) = lower.compile(*unit, &line_index)?;
                         let actual_id = module.add_function(function);
                         debug_assert_eq!(actual_id, fn_base + local_id as u16);
                         let mapped_file_id = line_index
@@ -988,6 +1017,9 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         if !lines.is_empty() {
                             module.set_func_line_table(actual_id, lines);
                         }
+                    }
+                    if let Some(bctx) = boundary_ctx {
+                        merged_boundary.merge(bctx.into_report());
                     }
                 }
                 ModuleFormat::Json => {
@@ -1060,7 +1092,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             self.opts.check_cancelled(CancelPoint::Verify)?;
             verify_function(&view, id).map_err(|e| CompileError::new(e.to_string()))?;
         }
-        Ok(bytes)
+        Ok((bytes, merged_boundary))
     }
 }
 

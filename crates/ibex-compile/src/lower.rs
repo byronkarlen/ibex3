@@ -73,7 +73,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub raw_args_reg: Option<u8>,
     pub next_reg: u16,
     max_regs: u16,
-    local_top: u16,
+    pub(crate) local_top: u16,
     pub num_params: u16,
     num_ics: u16,
     pub controls: Vec<Control>,
@@ -82,6 +82,9 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub resumable: Option<ResumableCtx>,
     pub active_enum: Option<(u8, HashSet<String>)>,
     pub needs_argc: bool,
+    pub(crate) boundary: Option<&'s crate::boundary_check::BoundaryCtx<'s, 'a>>,
+    pub(crate) type_shadows: Vec<String>,
+    pub(crate) return_epilogue: Option<crate::boundary_check::ReturnEpilogue>,
 }
 
 use crate::spill::CaptureSlot;
@@ -147,6 +150,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             resumable: None,
             active_enum: None,
             needs_argc: false,
+            boundary: None,
+            type_shadows: Vec::new(),
+            return_epilogue: None,
         };
         result.ir.effectful_properties = analysis.effectful_properties;
         if unit.fixed_signature().is_some() {
@@ -269,6 +275,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             _ => None,
         };
         self.ir.set_span(unit_start);
+        self.init_boundary_unit(unit)?;
         let mark = self.mark();
         let mut owned_synths: Vec<(SynthId, u8)> =
             self.synth_locals.iter().map(|(&s, &r)| (s, r)).collect();
@@ -350,16 +357,19 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     if let Some(default) = &param.initializer {
                         self.default_value(input, default)?;
                     }
+                    self.check_param_boundary(unit, index, param, input)?;
                     self.bind_pattern(&param.pattern, input)?;
                     self.release(mark);
                 }
                 if let Some(rest) = &params.rest {
                     let array = self.rest_reg.expect("rest_reg allocated in Lower::new");
+                    self.check_rest_param_boundary(unit, rest, array)?;
                     self.bind_pattern(&rest.rest.argument, array)?;
                     self.release(mark);
                 }
             }
             self.emit_base_ctor_prologue(unit)?;
+            let mut fell_through = true;
             match unit {
                 Unit::Script(program) => {
                     if self.analysis.uses_import_meta {
@@ -381,23 +391,30 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         self.emit_harden_module_exports()?;
                     }
                 }
-                Unit::Function(f) => self.statements(&f.body.as_ref().unwrap().statements)?,
+                Unit::Function(f) => {
+                    self.statements_with_type_shadows(&f.body.as_ref().unwrap().statements)?;
+                }
                 Unit::Arrow(f) => match &f.body {
-                    ArrowFunctionBody::FunctionBody(body) => self.statements(&body.statements)?,
+                    ArrowFunctionBody::FunctionBody(body) => {
+                        self.statements_with_type_shadows(&body.statements)?;
+                    }
                     expression => {
                         let value = self.expr(expression.to_expression())?;
-                        self.emit(Opcode::Ret, &[value]);
+                        self.emit_arrow_expr_return(value);
+                        fell_through = false;
                     }
                 },
                 Unit::EmptyConstructor(_) => {}
                 _ => unreachable!(),
             }
-            if self.analysis.is_derived_ctor(self.id) {
-                let self_val = self.alloc()?;
-                self.emit_derived_this(self_val, self.id)?;
-                self.emit(Opcode::Ret, &[self_val]);
-            } else {
-                self.emit(Opcode::RetUndef, &[]);
+            if !self.finish_return_epilogue(fell_through)? {
+                if self.analysis.is_derived_ctor(self.id) {
+                    let self_val = self.alloc()?;
+                    self.emit_derived_this(self_val, self.id)?;
+                    self.emit(Opcode::Ret, &[self_val]);
+                } else {
+                    self.emit(Opcode::RetUndef, &[]);
+                }
             }
         }
         let (code, handlers, lines) =
@@ -1048,7 +1065,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
     pub fn literal(&mut self, expression: &Expression<'_>) -> Option<LiteralConst> {
         use LiteralConst::*;
-        if let Some(n) = crate::opt::numeric_constant(expression) {
+        if let Some(n) = crate::opt::numeric_constant(expression, self.boundary.is_some()) {
             return Some(F64(n));
         }
         match expression {

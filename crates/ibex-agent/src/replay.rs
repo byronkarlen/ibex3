@@ -98,18 +98,30 @@ impl ReplayValue {
     }
 
     pub fn from_js(vm: &Vm, val: Value) -> Result<Self, String> {
+        Self::from_js_mode(vm, val, false)
+    }
+
+    /// Strict lossless capture that rejects non-data exotic JS cells (symbols, functions,
+    /// closures, promises, proxies, accessor properties, hidden slots like `Date`, non-enumerable
+    /// own properties like `Error`, and cycles) rather than stringifying or dropping them.
+    pub fn from_js_strict(vm: &Vm, val: Value) -> Result<Self, String> {
+        Self::from_js_mode(vm, val, true)
+    }
+
+    fn from_js_mode(vm: &Vm, val: Value, strict: bool) -> Result<Self, String> {
         if vm.heap.is_corrupt() {
             return Err("cannot capture ReplayValue from corrupt heap".into());
         }
         let mut seen = HashSet::new();
         let mut budget = ReplayBudget::new();
-        Self::from_js_inner(vm, val, 0, &mut seen, &mut budget)
+        Self::from_js_inner(vm, val, 0, strict, &mut seen, &mut budget)
     }
 
     fn from_js_inner(
         vm: &Vm,
         val: Value,
         depth: usize,
+        strict: bool,
         seen: &mut HashSet<u32>,
         budget: &mut ReplayBudget,
     ) -> Result<Self, String> {
@@ -148,6 +160,11 @@ impl ReplayValue {
             return Ok(Self::String(s));
         }
         let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) else {
+            if strict {
+                return Err(
+                    "unsupported non-data JS value (e.g. Symbol) in strict ReplayValue".into(),
+                );
+            }
             return Ok(Self::Undefined);
         };
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
@@ -201,8 +218,14 @@ impl ReplayValue {
                 }
                 let mut items = Vec::with_capacity(len.min(1024));
                 for i in 0..len {
-                    let item =
-                        Self::from_js_inner(vm, array_get(vm, ptr, i), depth + 1, seen, budget);
+                    let item = Self::from_js_inner(
+                        vm,
+                        array_get(vm, ptr, i),
+                        depth + 1,
+                        strict,
+                        seen,
+                        budget,
+                    );
                     match item {
                         Ok(rv) => items.push(rv),
                         Err(e) => {
@@ -228,13 +251,38 @@ impl ReplayValue {
                 }
                 let mut entries = Vec::new();
                 for (atom, desc) in vm.shapes.own_keys_in_order(sh) {
-                    if (desc.attrs & PROP_ENUMERABLE) == 0 || (desc.attrs & PROP_ACCESSOR) != 0 {
+                    if (atom as usize) < vm.roots.atoms.cells.len()
+                        && vm.roots.atoms.is_hidden_atom(atom)
+                    {
+                        if strict {
+                            seen.remove(&ptr.raw());
+                            return Err(format!(
+                                "object with internal slot ({}) unsupported in strict ReplayValue",
+                                vm.roots.atoms.get_str(atom)
+                            ));
+                        }
+                        continue;
+                    }
+                    if (desc.attrs & PROP_ENUMERABLE) == 0 {
+                        if strict {
+                            seen.remove(&ptr.raw());
+                            return Err(
+                                "object with non-enumerable own property unsupported in strict ReplayValue"
+                                    .into(),
+                            );
+                        }
+                        continue;
+                    }
+                    if (desc.attrs & PROP_ACCESSOR) != 0 {
+                        if strict {
+                            seen.remove(&ptr.raw());
+                            return Err(
+                                "accessor property unsupported in strict ReplayValue".into(),
+                            );
+                        }
                         continue;
                     }
                     if (atom as usize) >= vm.roots.atoms.cells.len() {
-                        continue;
-                    }
-                    if vm.roots.atoms.is_hidden_atom(atom) {
                         continue;
                     }
                     let k = vm.roots.atoms.get_str(atom);
@@ -246,6 +294,7 @@ impl ReplayValue {
                         vm,
                         read_own_slot(vm, ptr, desc.slot),
                         depth + 1,
+                        strict,
                         seen,
                         budget,
                     ) {
@@ -259,7 +308,12 @@ impl ReplayValue {
                 seen.remove(&ptr.raw());
                 Ok(Self::Object(entries))
             }
-            _ => {
+            other => {
+                if strict {
+                    return Err(format!(
+                        "unsupported JS cell kind {other:?} in strict ReplayValue"
+                    ));
+                }
                 let s = ibex_vm::format_inspect(
                     vm,
                     val,

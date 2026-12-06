@@ -381,8 +381,20 @@ fn number_expression(
     }
 }
 
-pub(crate) fn static_truthiness(e: &Expression<'_>) -> Option<bool> {
-    match crate::ts::unwrap_parens_and_ts(e) {
+pub(crate) fn static_truthiness(e: &Expression<'_>, check_boundaries: bool) -> Option<bool> {
+    let mut cur = e;
+    loop {
+        match cur {
+            Expression::ParenthesizedExpression(p) => cur = &p.expression,
+            Expression::TSSatisfiesExpression(p) => cur = &p.expression,
+            Expression::TSInstantiationExpression(p) => cur = &p.expression,
+            Expression::TSAsExpression(p) if !check_boundaries => cur = &p.expression,
+            Expression::TSTypeAssertion(p) if !check_boundaries => cur = &p.expression,
+            Expression::TSNonNullExpression(p) if !check_boundaries => cur = &p.expression,
+            _ => break,
+        }
+    }
+    match cur {
         Expression::BooleanLiteral(b) => Some(b.value),
         Expression::NumericLiteral(n) => Some(n.value != 0.0 && !n.value.is_nan()),
         Expression::StringLiteral(s) => Some(!s.value.is_empty()),
@@ -391,17 +403,25 @@ pub(crate) fn static_truthiness(e: &Expression<'_>) -> Option<bool> {
     }
 }
 
-pub(crate) fn numeric_constant(e: &Expression<'_>) -> Option<f64> {
+pub(crate) fn numeric_constant(e: &Expression<'_>, check_boundaries: bool) -> Option<f64> {
     match e {
         Expression::NumericLiteral(n) => Some(n.value),
-        Expression::ParenthesizedExpression(e) => numeric_constant(&e.expression),
-        Expression::TSAsExpression(e) => numeric_constant(&e.expression),
-        Expression::TSSatisfiesExpression(e) => numeric_constant(&e.expression),
-        Expression::TSTypeAssertion(e) => numeric_constant(&e.expression),
-        Expression::TSNonNullExpression(e) => numeric_constant(&e.expression),
-        Expression::TSInstantiationExpression(e) => numeric_constant(&e.expression),
+        Expression::ParenthesizedExpression(e) => numeric_constant(&e.expression, check_boundaries),
+        Expression::TSAsExpression(e) if !check_boundaries => {
+            numeric_constant(&e.expression, check_boundaries)
+        }
+        Expression::TSSatisfiesExpression(e) => numeric_constant(&e.expression, check_boundaries),
+        Expression::TSTypeAssertion(e) if !check_boundaries => {
+            numeric_constant(&e.expression, check_boundaries)
+        }
+        Expression::TSNonNullExpression(e) if !check_boundaries => {
+            numeric_constant(&e.expression, check_boundaries)
+        }
+        Expression::TSInstantiationExpression(e) => {
+            numeric_constant(&e.expression, check_boundaries)
+        }
         Expression::UnaryExpression(e) => {
-            let n = numeric_constant(&e.argument)?;
+            let n = numeric_constant(&e.argument, check_boundaries)?;
             match e.operator.as_str() {
                 "-" => Some(-n),
                 "+" => Some(n),
@@ -410,7 +430,10 @@ pub(crate) fn numeric_constant(e: &Expression<'_>) -> Option<f64> {
             }
         }
         Expression::BinaryExpression(e) => {
-            let (a, b) = (numeric_constant(&e.left)?, numeric_constant(&e.right)?);
+            let (a, b) = (
+                numeric_constant(&e.left, check_boundaries)?,
+                numeric_constant(&e.right, check_boundaries)?,
+            );
             Some(match e.operator.as_str() {
                 "+" => a + b,
                 "-" => a - b,

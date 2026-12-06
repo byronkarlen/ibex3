@@ -38,7 +38,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let step = self.ir.label();
         let end = self.ir.label();
         let labels = std::mem::take(&mut self.pending_labels);
-        if opt::static_truthiness(test) == Some(true) {
+        if opt::static_truthiness(test, self.boundary.is_some()) == Some(true) {
             self.push_loop(end, top, labels);
             self.ir.bind(top);
             self.stmt(body)?;
@@ -80,7 +80,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 matches!(&d.id, BindingPattern::BindingIdentifier(id) if id.symbol_id.get() == Some(symbol))
                     && d.init
                         .as_ref()
-                        .and_then(opt::numeric_constant)
+                        .and_then(|e| opt::numeric_constant(e, self.boundary.is_some()))
                         .is_some_and(Self::is_safe_int)
             }),
             Some(init) => {
@@ -89,7 +89,8 @@ impl<'a> Lower<'_, '_, 'a> {
                     && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
                     && self.analysis.symbol(id) == Some(symbol)
                 {
-                    opt::numeric_constant(&a.right).is_some_and(Self::is_safe_int)
+                    opt::numeric_constant(&a.right, self.boundary.is_some())
+                        .is_some_and(Self::is_safe_int)
                 } else {
                     false
                 }
@@ -133,14 +134,14 @@ impl<'a> Lower<'_, '_, 'a> {
             if !self.has_safe_int_init(statement, symbol) {
                 return None;
             }
-            let n = opt::numeric_constant(&test.right)?;
+            let n = opt::numeric_constant(&test.right, self.boundary.is_some())?;
             if !Self::is_safe_int(n) {
                 return None;
             }
             return Some((*self.locals.get(&symbol)?, &test.right, true, Some(n + 1.0)));
         }
         let known_number = opt::is_number(&test.right, self.analysis, &self.numbers);
-        if opt::numeric_constant(&test.right).is_none() {
+        if opt::numeric_constant(&test.right, self.boundary.is_some()).is_none() {
             match &test.right {
                 Expression::Identifier(limit) => {
                     let limit = self.analysis.symbol(limit)?;
@@ -297,7 +298,7 @@ impl<'a> Lower<'_, '_, 'a> {
     fn can_unroll_4x(&self, statement: &ForStatement<'a>, limit_expr: &Expression<'a>) -> bool {
         let bounded = match limit_expr {
             Expression::StaticMemberExpression(m) if m.property.name == "length" => true,
-            _ => opt::numeric_constant(limit_expr)
+            _ => opt::numeric_constant(limit_expr, self.boundary.is_some())
                 .is_some_and(|n| n.fract() == 0.0 && (0.0..=1_000_000_000.0).contains(&n)),
         };
         if !bounded {
@@ -460,7 +461,7 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     fn condition(&mut self, condition: &Expression<'a>, yes: Label, no: Label) -> Result<()> {
-        if let Some(truthy) = opt::static_truthiness(condition) {
+        if let Some(truthy) = opt::static_truthiness(condition, self.boundary.is_some()) {
             self.ir.jump(if truthy { yes } else { no });
             return Ok(());
         }
@@ -476,7 +477,7 @@ impl<'a> Lower<'_, '_, 'a> {
         when_true: bool,
     ) -> Result<()> {
         let condition = condition.without_parentheses();
-        if let Some(truthy) = opt::static_truthiness(condition) {
+        if let Some(truthy) = opt::static_truthiness(condition, self.boundary.is_some()) {
             if truthy == when_true {
                 self.ir.jump(target);
             }

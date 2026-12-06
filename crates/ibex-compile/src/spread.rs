@@ -27,25 +27,29 @@ impl<'a> Lower<'_, '_, 'a> {
     ) -> Result<()> {
         let function = self.alloc()?;
         let receiver = self.alloc()?;
-        match callee.without_parentheses() {
+        match crate::ts::unwrap_parens_and_ts(callee) {
             Expression::StaticMemberExpression(m) if !construct => {
                 self.expr_into(&m.object, receiver)?;
                 self.get_id(function, receiver, m.property.name.as_str())?;
+                self.emit_outer_ts_wrappers_parens(callee, function)?;
             }
             Expression::ComputedMemberExpression(m) if !construct => {
                 self.expr_into(&m.object, receiver)?;
                 let key = self.expr(&m.expression)?;
                 self.emit(Opcode::GetByVal, &[function, receiver, key]);
+                self.emit_outer_ts_wrappers_parens(callee, function)?;
             }
             Expression::PrivateFieldExpression(m) if !construct => {
                 self.expr_into(&m.object, receiver)?;
                 let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
                 self.emit_private_get(function, receiver, class_id, priv_idx)?;
+                self.emit_outer_ts_wrappers_parens(callee, function)?;
             }
             Expression::ChainExpression(ch) if !construct => {
                 let (fn_reg, recv_reg) = self.chain_with_receiver(&ch.expression)?;
                 self.mov(function, fn_reg);
                 self.mov(receiver, recv_reg);
+                self.emit_outer_ts_wrappers_parens(callee, function)?;
             }
             _ => {
                 self.expr_into(callee, function)?;

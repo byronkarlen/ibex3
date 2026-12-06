@@ -36,6 +36,26 @@ use crate::{
 ///
 /// @ref LLP 0005.005#1-static-bundle-lazy-import-acyclic-top-level-await-and-importmeta — static-bundle lazy import & acyclic TLA
 pub fn compile_file(path: &Path, options: &CompileOptions) -> Result<Vec<u8>> {
+    compile_file_with_report(path, options).map(|(bytes, _)| bytes)
+}
+
+/// Compile a file (and its relative module graph) with `--check-boundaries` enabled and return
+/// both `.ibc` bytes and the aggregated [`crate::BoundaryReport`].
+///
+/// @ref LLP 0018.004#22-focused-opt-in---check-boundaries-cratesibex-compilesrcboundary_checkrs — compile_file_with_boundary_report
+pub fn compile_file_with_boundary_report(
+    path: &Path,
+    options: &CompileOptions,
+) -> Result<(Vec<u8>, crate::BoundaryReport)> {
+    let mut cloned = options.clone();
+    cloned.check_boundaries = true;
+    compile_file_with_report(path, &cloned)
+}
+
+fn compile_file_with_report(
+    path: &Path,
+    options: &CompileOptions,
+) -> Result<(Vec<u8>, crate::BoundaryReport)> {
     options.check_cancelled(CancelPoint::Entry)?;
     let allocator = Allocator::default();
     let mut graph = Graph::new(&allocator);
@@ -59,7 +79,7 @@ pub fn compile_file(path: &Path, options: &CompileOptions) -> Result<Vec<u8>> {
             .as_deref()
             .and_then(crate::sourcemap::SourceMapV3::parse)
             .or_else(|| crate::sourcemap::SourceMapV3::from_source_inline(file.source));
-        return crate::compile_parsed_with_url(
+        return crate::compile_parsed_with_url_and_report(
             file.source,
             file.program,
             file.semantic,
@@ -73,7 +93,7 @@ pub fn compile_file(path: &Path, options: &CompileOptions) -> Result<Vec<u8>> {
             e
         });
     }
-    graph.compile_bundle(path, entry, options)
+    graph.compile_bundle_with_report(path, entry, options)
 }
 
 struct Graph<'a> {
@@ -322,12 +342,12 @@ impl<'a> Graph<'a> {
         Ok(id)
     }
 
-    fn compile_bundle(
+    fn compile_bundle_with_report(
         self,
         entry_path: &Path,
         entry_idx: usize,
         options: &CompileOptions,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, crate::BoundaryReport)> {
         let num_files = self.files.len();
         // 1. Validate static export/import graph (Lane C ResolveExport).
         let meta: Vec<ModuleMeta> = self
@@ -379,7 +399,7 @@ impl<'a> Graph<'a> {
         // 4. Analyze each module AST independently, then share bundle-wide `max_ctor_arity`
         //    so implicit derived constructors exported across modules forward all arguments.
         let mut analyses = Vec::with_capacity(num_files);
-        for ((prog, sem), plan) in file_programs.into_iter().zip(semantics).zip(plans) {
+        for ((&prog, sem), plan) in file_programs.iter().zip(semantics).zip(plans) {
             analyses.push(Analysis::new_with_module(
                 prog,
                 sem,
@@ -485,6 +505,7 @@ impl<'a> Graph<'a> {
 
         // 9. Compile each module directly from its own AST, LineIndex, and source_file_str.
         let entry_canon = &paths[entry_idx];
+        let mut merged_boundary = crate::BoundaryReport::default();
         for mod_idx in 0..num_files {
             let line_index = LineIndex::new(sources[mod_idx]);
             let file_label = if mod_idx == entry_idx {
@@ -495,22 +516,34 @@ impl<'a> Graph<'a> {
             let file_str_id = module.intern_string(&file_label);
             let fn_base = fn_bases[mod_idx];
             let analysis = &analyses[mod_idx];
+            let boundary_ctx = options.check_boundaries.then(|| {
+                crate::boundary_check::BoundaryCtx::from_program(
+                    file_programs[mod_idx],
+                    &file_label,
+                    &line_index,
+                    options.boundary_cast_scope,
+                )
+            });
             for (local_id, unit) in analysis.functions.iter().enumerate() {
                 options.check_cancelled(CancelPoint::Lower)?;
-                let (function, lines) = Lower::new_with_base(
+                let mut lower = Lower::new_with_base(
                     &mut module,
                     &mut pools,
                     analysis,
                     local_id as u16,
                     fn_base,
-                )?
-                .compile(*unit, &line_index)?;
+                )?;
+                lower.boundary = boundary_ctx.as_ref();
+                let (function, lines) = lower.compile(*unit, &line_index)?;
                 let actual_id = module.add_function(function);
                 debug_assert_eq!(actual_id, fn_base + local_id as u16);
                 module.set_func_source_file_id(actual_id, file_str_id);
                 if !lines.is_empty() {
                     module.set_func_line_table(actual_id, lines);
                 }
+            }
+            if let Some(bctx) = boundary_ctx {
+                merged_boundary.merge(bctx.into_report());
             }
         }
 
@@ -524,7 +557,7 @@ impl<'a> Graph<'a> {
             options.check_cancelled(CancelPoint::Verify)?;
             verify_function(&view, id).map_err(|e| CompileError::new(e.to_string()))?;
         }
-        Ok(bytes)
+        Ok((bytes, merged_boundary))
     }
 }
 

@@ -349,6 +349,9 @@ pub fn perform_promise_then(
             let cell = vm.heap.ptr_to_raw(p_cur) as *mut PromiseCell;
             (*cell).reactions = new_arr;
         }
+        if !old_r.is_null() && old_len > 0 && !vm.heap.is_nursery(new_arr) {
+            vm.heap.remember_container(new_arr);
+        }
         vm.heap.write_barrier_ptr(p_cur, new_arr);
         new_arr
     };

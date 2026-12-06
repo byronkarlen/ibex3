@@ -19,6 +19,9 @@ impl<'a> Lower<'_, '_, 'a> {
         arguments: &[Argument<'a>],
         dst: u8,
     ) -> Result<bool> {
+        if self.boundary.is_some() {
+            return Ok(false);
+        }
         let Expression::Identifier(id) = callee else {
             return Ok(false);
         };
@@ -141,7 +144,7 @@ impl<'a> Lower<'_, '_, 'a> {
 
     fn expr_into_inner(&mut self, expression: &Expression<'a>, dst: u8) -> Result<()> {
         let mark = self.mark();
-        if let Some(number) = opt::numeric_constant(expression) {
+        if let Some(number) = opt::numeric_constant(expression, self.boundary.is_some()) {
             self.number(dst, number)?;
             return Ok(());
         }
@@ -332,10 +335,10 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::ImportExpression(ie) => {
                 self.emit_import_expr(ie, dst)?;
             }
-            Expression::TSAsExpression(e) => self.expr_into(&e.expression, dst)?,
+            Expression::TSAsExpression(e) => self.lower_ts_as(e, dst)?,
             Expression::TSSatisfiesExpression(e) => self.expr_into(&e.expression, dst)?,
-            Expression::TSTypeAssertion(e) => self.expr_into(&e.expression, dst)?,
-            Expression::TSNonNullExpression(e) => self.expr_into(&e.expression, dst)?,
+            Expression::TSTypeAssertion(e) => self.lower_ts_type_assertion(e, dst)?,
+            Expression::TSNonNullExpression(e) => self.lower_ts_non_null(e, dst)?,
             Expression::TSInstantiationExpression(e) => self.expr_into(&e.expression, dst)?,
             Expression::ChainExpression(e) => self.chain(&e.expression, dst)?,
             Expression::JSXElement(e) => self.jsx_element(e, dst)?,
@@ -374,7 +377,7 @@ impl<'a> Lower<'_, '_, 'a> {
         // Commutative `imm8 & expr`: pure numeric left operand has no side effects,
         // and BitAndI8N applies ToNumber (matching ToNumeric + TypeError on BigInt/Symbol).
         if op == "&"
-            && let Some(n) = opt::numeric_constant(left)
+            && let Some(n) = opt::numeric_constant(left, self.boundary.is_some())
             && n.fract() == 0.0
             && (-128.0..=127.0).contains(&n)
         {
@@ -393,7 +396,7 @@ impl<'a> Lower<'_, '_, 'a> {
         } else {
             self.expr(left)?
         };
-        if let Some(n) = opt::numeric_constant(right)
+        if let Some(n) = opt::numeric_constant(right, self.boundary.is_some())
             && n.fract() == 0.0
         {
             if op == "&" && (-128.0..=127.0).contains(&n) {
@@ -770,6 +773,9 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let old = self.alloc()?;
         self.load_place(old, &place)?;
+        if let Some(simple) = expression.left.as_simple_assignment_target() {
+            self.emit_simple_target_ts_wrappers(simple, old)?;
+        }
         if let Some(operator) = expression.operator.to_logical_operator() {
             let end = self.ir.label();
             self.mov(dst, old);
@@ -820,6 +826,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let old = self.alloc()?;
         self.load_place(old, &place)?;
+        self.emit_simple_target_ts_wrappers(&expression.argument, old)?;
         let value = self.alloc()?;
         let delta: i8 = if expression.operator.as_str() == "++" {
             1
@@ -852,18 +859,24 @@ impl<'a> Lower<'_, '_, 'a> {
         construct: bool,
         optional: bool,
     ) -> Result<()> {
+        let orig_callee = callee;
         let callee = crate::ts::unwrap_parens_and_ts(callee);
         if !construct && !optional && matches!(callee, Expression::Super(_)) {
             return self.emit_super_call(arguments, dst);
         }
         if self.is_resumable() && (expr_suspends(callee) || args_suspend(arguments)) {
-            return self.resumable_call(callee, arguments, dst, construct, optional);
+            return self.resumable_call(orig_callee, arguments, dst, construct, optional);
         }
+        let callee_wrapped =
+            self.boundary.is_some() && crate::boundary_check::has_checked_ts_wrapper(orig_callee);
         if !construct && !optional {
-            if let Expression::StaticMemberExpression(e) = callee
+            if !callee_wrapped
+                && let Expression::StaticMemberExpression(e) = callee
                 && !e.optional
                 && e.property.name.as_str() == "test"
                 && arguments.len() == 1
+                && !(self.boundary.is_some()
+                    && crate::boundary_check::has_checked_ts_wrapper(&e.object))
                 && let Some(arg_expr) = arguments[0].as_expression()
                 && let Expression::RegExpLiteral(r) = crate::ts::unwrap_parens_and_ts(&e.object)
             {
@@ -888,17 +901,17 @@ impl<'a> Lower<'_, '_, 'a> {
                 && matches!(e.object, Expression::Super(_))
             {
                 let key = Key::Id(self.atom(e.property.name.as_str())?);
-                return self.emit_super_method_call(&key, arguments, dst);
+                return self.emit_super_method_call(&key, orig_callee, arguments, dst);
             }
             if let Expression::ComputedMemberExpression(e) = callee
                 && matches!(e.object, Expression::Super(_))
             {
                 let key = self.expr(&e.expression)?;
-                return self.emit_super_method_call(&Key::Register(key), arguments, dst);
+                return self.emit_super_method_call(&Key::Register(key), orig_callee, arguments, dst);
             }
         }
         if arguments.iter().any(|a| a.as_expression().is_none()) {
-            return self.spread_call(callee, arguments, dst, construct);
+            return self.spread_call(orig_callee, arguments, dst, construct);
         }
         if !construct && !optional && self.inline_call(callee, arguments, dst)? {
             return Ok(());
@@ -906,7 +919,7 @@ impl<'a> Lower<'_, '_, 'a> {
         if !construct && !optional {
             match callee {
                 Expression::StaticMemberExpression(e)
-                    if arguments.is_empty() && e.property.name != "length" =>
+                    if !callee_wrapped && arguments.is_empty() && e.property.name != "length" =>
                 {
                     let mark = self.mark();
                     let obj = self.expr(&e.object)?;
@@ -927,7 +940,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 | Expression::ChainExpression(_) => {}
                 _ if arguments.len() <= 3 => {
                     let mark = self.mark();
-                    let callee_reg = self.expr(callee)?;
+                    let callee_reg = self.expr(orig_callee)?;
                     let mut arg_regs = [0u8; 3];
                     for (index, argument) in arguments.iter().enumerate() {
                         arg_regs[index] = self.expr(argument.to_expression())?;
@@ -954,6 +967,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 Expression::StaticMemberExpression(e) => {
                     self.expr_into(&e.object, base + 1)?;
                     self.get_id(base, base + 1, e.property.name.as_str())?;
+                    self.emit_outer_ts_wrappers_parens(orig_callee, base)?;
                 }
                 Expression::ComputedMemberExpression(e) => {
                     self.expr_into(&e.object, base + 1)?;
@@ -961,24 +975,27 @@ impl<'a> Lower<'_, '_, 'a> {
                     let key = self.expr(&e.expression)?;
                     self.emit(Opcode::GetByVal, &[base, base + 1, key]);
                     self.release(mark);
+                    self.emit_outer_ts_wrappers_parens(orig_callee, base)?;
                 }
                 Expression::PrivateFieldExpression(e) => {
                     self.expr_into(&e.object, base + 1)?;
                     let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
                     self.emit_private_get(base, base + 1, class_id, priv_idx)?;
+                    self.emit_outer_ts_wrappers_parens(orig_callee, base)?;
                 }
                 Expression::ChainExpression(ch) => {
                     let (fn_reg, recv_reg) = self.chain_with_receiver(&ch.expression)?;
                     self.mov(base, fn_reg);
                     self.mov(base + 1, recv_reg);
+                    self.emit_outer_ts_wrappers_parens(orig_callee, base)?;
                 }
                 _ => {
-                    self.expr_into(callee, base)?;
+                    self.expr_into(orig_callee, base)?;
                     self.emit(Opcode::LoadUndef, &[base + 1]);
                 }
             }
         } else {
-            self.expr_into(callee, base)?;
+            self.expr_into(orig_callee, base)?;
             self.emit(Opcode::LoadUndef, &[base + 1]);
         }
         let skip = self.ir.label();

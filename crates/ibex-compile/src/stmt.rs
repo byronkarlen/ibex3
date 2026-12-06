@@ -305,7 +305,7 @@ impl<'a> Lower<'_, '_, 'a> {
         if let Some(scope) = block.scope_id.get() {
             self.enter_scope(scope)?;
         }
-        self.statements(&block.body)
+        self.statements_with_type_shadows(&block.body)
     }
 
     fn labeled(&mut self, statement: &LabeledStatement<'a>) -> Result<()> {
@@ -418,6 +418,10 @@ impl<'a> Lower<'_, '_, 'a> {
                         self.emit_derived_return(value.unwrap(), self.id)?;
                     } else if self.is_resumable() {
                         self.emit_resumable_return(value.unwrap())?;
+                    } else if let Some(epi) = &self.return_epilogue {
+                        let (reg, lbl) = (epi.reg, epi.label);
+                        self.mov(reg, value.unwrap());
+                        self.ir.jump(lbl);
                     } else {
                         self.emit(Opcode::Ret, &[value.unwrap()]);
                     }
@@ -482,7 +486,7 @@ impl<'a> Lower<'_, '_, 'a> {
         });
         for (case, label) in statement.cases.iter().zip(labels) {
             self.ir.bind(label);
-            self.statements(&case.consequent)?;
+            self.statements_with_type_shadows(&case.consequent)?;
         }
         self.controls.pop();
         self.ir.bind(end);
@@ -534,7 +538,7 @@ impl<'a> Lower<'_, '_, 'a> {
             if let Some(param) = &handler.param {
                 self.bind_pattern(&param.pattern, exception)?;
             }
-            self.statements(&handler.body.body)?;
+            self.statements_with_type_shadows(&handler.body.body)?;
             self.ir.jump(normal);
         }
         if let Some(finalizer) = &statement.finalizer {

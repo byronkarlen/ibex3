@@ -11,11 +11,12 @@ use std::{
 };
 
 use ibex_compile::{
-    AdmitPolicy, CompileDiagnostic, CompileError, CompileLimits, CompileOptions, compile_file,
-    compile_source, extract_module_dts_with_ts,
+    AdmitPolicy, BoundaryCastScope, BoundaryReport, CompileDiagnostic, CompileError, CompileLimits,
+    CompileOptions, compile_file, compile_file_with_boundary_report, compile_source,
+    compile_source_with_boundary_report, extract_module_dts_with_ts,
 };
 
-const USAGE: &str = "Usage: ibex3c <input.js|mjs|jsx|ts|tsx|-> -o <output.ibc|bin|-> [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script]";
+const USAGE: &str = "Usage: ibex3c <input.js|mjs|jsx|ts|tsx|-> -o <output.ibc|bin|-> [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script]";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Arguments {
@@ -26,6 +27,9 @@ struct Arguments {
     filename: Option<String>,
     return_exports: bool,
     admit: bool,
+    check_boundaries: bool,
+    check_all_casts: bool,
+    boundary_report_json: bool,
     diagnostics_json: bool,
     max_source_mb: Option<usize>,
     max_ast_depth: Option<usize>,
@@ -48,6 +52,9 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     let mut filename = None;
     let mut return_exports = false;
     let mut admit = false;
+    let mut check_boundaries = false;
+    let mut check_all_casts = false;
+    let mut boundary_report_json = false;
     let mut diagnostics_json = false;
     let mut max_source_mb = None;
     let mut max_ast_depth = None;
@@ -90,6 +97,15 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                 ));
             }
             Some("--admit") => admit = true,
+            Some("--check-boundaries") => check_boundaries = true,
+            Some("--check-all-casts") => {
+                check_boundaries = true;
+                check_all_casts = true;
+            }
+            Some("--boundary-report-json") => {
+                check_boundaries = true;
+                boundary_report_json = true;
+            }
             Some("--diagnostics-json") => diagnostics_json = true,
             Some("--max-source-mb") => {
                 let raw = args
@@ -184,7 +200,13 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                 .into(),
         );
     }
-    if output.is_none() && emit_c.is_none() && emit_dts.is_none() && !aot_text_report && !disasm {
+    if output.is_none()
+        && emit_c.is_none()
+        && emit_dts.is_none()
+        && !aot_text_report
+        && !disasm
+        && !boundary_report_json
+    {
         return Err("missing -o <output.ibc>".into());
     }
     // `--emit-dts` on a module implies `--return-exports` so compiled prelude `.ibc` files
@@ -200,6 +222,9 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         filename,
         return_exports,
         admit,
+        check_boundaries,
+        check_all_casts,
+        boundary_report_json,
         diagnostics_json,
         max_source_mb,
         max_ast_depth,
@@ -287,6 +312,34 @@ fn format_diagnostics_json(err: &RunFailure) -> String {
     out
 }
 
+fn format_boundary_report_json(rep: &BoundaryReport) -> String {
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "{{\"instrumentedNonNull\":{},\"instrumentedCasts\":{},\"instrumentedParams\":{},\"instrumentedReturns\":{},\"unchecked\":[",
+        rep.instrumented_non_null,
+        rep.instrumented_casts,
+        rep.instrumented_params,
+        rep.instrumented_returns
+    );
+    for (i, u) in rep.unchecked.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"file\":");
+        json_escape(&mut out, &u.file);
+        let _ = write!(out, ",\"line\":{},\"col\":{},\"kind\":", u.line, u.col);
+        json_escape(&mut out, &u.kind);
+        out.push_str(",\"typeName\":");
+        json_escape(&mut out, &u.type_name);
+        out.push_str(",\"reason\":");
+        json_escape(&mut out, &u.reason);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
 fn run(args: Arguments) -> Result<(), RunFailure> {
     let mut limits = CompileLimits::default();
     if let Some(mb) = args.max_source_mb {
@@ -313,9 +366,15 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         return_module_namespace: args.return_exports,
         admit_policy: args.admit.then(AdmitPolicy::strict_app),
         limits,
+        check_boundaries: args.check_boundaries,
+        boundary_cast_scope: if args.check_all_casts {
+            BoundaryCastScope::AllConcrete
+        } else {
+            BoundaryCastScope::TrustBoundaries
+        },
         ..Default::default()
     };
-    let (source_for_dts, bytes) = if args.input == std::path::Path::new("-") {
+    let (source_for_dts, bytes, boundary_report) = if args.input == std::path::Path::new("-") {
         let mut src = String::new();
         let cap = if options.limits.max_source_bytes > 0 {
             options.limits.max_source_bytes.saturating_add(1) as u64
@@ -327,10 +386,20 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
             .take(cap)
             .read_to_string(&mut src)
             .map_err(|e| format!("failed to read stdin: {e}"))?;
-        let compiled = compile_source(&src, &options)?;
-        (Some(src), compiled)
+        if args.boundary_report_json {
+            let (b, rep) = compile_source_with_boundary_report(&src, &options)?;
+            (Some(src), b, Some(rep))
+        } else {
+            let compiled = compile_source(&src, &options)?;
+            (Some(src), compiled, None)
+        }
     } else {
-        let compiled = compile_file(&args.input, &options)?;
+        let (compiled, rep) = if args.boundary_report_json {
+            let (b, r) = compile_file_with_boundary_report(&args.input, &options)?;
+            (b, Some(r))
+        } else {
+            (compile_file(&args.input, &options)?, None)
+        };
         let src = if args.emit_dts.is_some() {
             Some(
                 std::fs::read_to_string(&args.input)
@@ -339,7 +408,7 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         } else {
             None
         };
-        (src, compiled)
+        (src, compiled, rep)
     };
     if let Some(ref dts_path) = args.emit_dts {
         let src = source_for_dts.as_deref().unwrap_or("");
@@ -351,6 +420,16 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         }
         std::fs::write(dts_path, &extracted.dts)
             .map_err(|e| format!("{}: {e}", dts_path.display()))?;
+    }
+    if let Some(ref rep) = boundary_report {
+        println!("{}", format_boundary_report_json(rep));
+        if args.output.is_none()
+            && args.emit_c.is_none()
+            && !args.aot_text_report
+            && !args.disasm
+        {
+            return Ok(());
+        }
     }
     let module = ibex_bc::verify_module_header(&bytes).map_err(|e| e.to_string())?;
     let ubsan = args.ubsan || std::env::var("IBEX3_AOT_UBSAN").as_deref() == Ok("1");
@@ -508,6 +587,9 @@ mod tests {
             filename: None,
             return_exports: false,
             admit: false,
+            check_boundaries: false,
+            check_all_casts: false,
+            boundary_report_json: false,
             diagnostics_json: false,
             max_source_mb: None,
             max_ast_depth: None,
@@ -709,5 +791,47 @@ mod tests {
         assert!(dts.contains("interface Vec2"));
         assert!(dts.contains("export function dot(a: Vec2, b: Vec2): number;"));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn boundary_report_json_and_check_boundaries_support_multi_file_static_imports() {
+        let directory = std::env::temp_dir().join(format!(
+            "ibex3c-test-{}-boundary-imports",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let dep = directory.join("helper.ts");
+        let entry = directory.join("app.mts");
+        let output = directory.join("app.ibc");
+        std::fs::write(
+            &dep,
+            "export function inc(x: number): number { return x + 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "import { inc } from './helper.ts';\nconst v: number | null = 1;\nexport default inc(v!);\n",
+        )
+        .unwrap();
+
+        let mut cfg = base_args(entry.clone(), Some(output.clone()));
+        cfg.return_exports = true;
+        cfg.check_boundaries = true;
+        cfg.boundary_report_json = true;
+        run(cfg).unwrap();
+
+        let bytes = std::fs::read(&output).unwrap();
+        let module = ibex_bc::verify_module_header(&bytes).unwrap();
+        for id in 0..module.header.num_functions {
+            ibex_bc::verify_function(&module, id).unwrap();
+        }
     }
 }

@@ -1,0 +1,19 @@
+[package]
+name = "ibex-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ibex3-verify"
+path = "src/main.rs"
+
+[dependencies]
+ibex-agent = { path = "../ibex-agent" }
+ibex-bc = { path = "../ibex-bc" }
+ibex-compile = { path = "../ibex-compile" }
+ibex-heap = { path = "../ibex-heap" }
+ibex-inspect = { path = "../ibex-inspect" }
+ibex-seam = { path = "../ibex-seam" }
+ibex-value = { path = "../ibex-value" }
+ibex-vm = { path = "../ibex-vm" }

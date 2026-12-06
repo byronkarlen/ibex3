@@ -72,6 +72,7 @@ pub mod symbol;
 pub mod typed_array;
 pub mod typed_array_es2024;
 pub mod typed_array_methods;
+pub mod verify_hooks;
 pub mod vm;
 pub mod weakref;
 #[cfg(feature = "web-apis")]
