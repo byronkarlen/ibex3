@@ -47,7 +47,7 @@ pub struct VmConfig {
     /// Reserve a 44 GiB hardware-guarded virtual address cage (4 GiB usable + 40 GiB `PROT_NONE`
     /// trailing guard) on 64-bit Unix hosts for hardened multi-tenant isolation.
     ///
-    /// @ref LLP 0015#t1-cage-containment — optional 44 GiB hardware-guarded VA cage
+    /// @ref LLP 0015#41-t1b-in-cage-attacker-sandbox-model-primary-host-boundary — optional 44 GiB hardware-guarded VA cage
     pub hardened_va_cage: bool,
 }
 

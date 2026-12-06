@@ -517,6 +517,17 @@ fn verify_function_structure(
                 OperandKind::U8 | OperandKind::I8 | OperandKind::U16 | OperandKind::I32 => {}
             }
         }
+        // @ref LLP 0015#6-phased-execution-plan — Pass-1 CallBuiltin (bid, argc) allowlist across all decoded instructions
+        if op == Opcode::CallBuiltin {
+            let bid = rd_u16(ins, 2);
+            let argc = ins[5];
+            if !is_allowed_call_builtin(bid, argc) {
+                return Err(VerifyError::new(
+                    "inst.forbidden_builtin",
+                    format!("fn {func_id} pc {pc}: forbidden CallBuiltin id {bid} argc {argc}"),
+                ));
+            }
+        }
         last_op = op;
         pc += len;
     }

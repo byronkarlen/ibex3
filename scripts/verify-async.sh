@@ -95,9 +95,12 @@ run_step "AOT+UBSan: test262-core.mjs" \
 run_step "AOT+UBSan: real-libs.mjs" \
     env IBEX3_AOT=1 IBEX3_AOT_UBSAN=1 node tests/real-libs.mjs
 
-# 3. Deterministic corpus fuzzing of verify_module_header, verify_function, and Vm::from_snapshot
+# 3. Deterministic corpus fuzzing of verify_module_header, verify_function, Vm::from_snapshot, CapTableCore, and T1b cage corruption
 run_cargo_nonempty "Corpus fuzz: malformed .ibc + IBS0 snapshot validation" 1 \
     cargo test -p ibex-aot --test aot_integration fuzz_malformed_ibc_and_snapshot_corpus -- --exact
+
+run_cargo_nonempty "LLP 0015 structure-aware fuzzers (.ibc, IBS0, CapTableCore, T1b cage)" 4 \
+    cargo test -p ibex-vm --test llp0015_fuzz
 
 # 4. Differential interpreter == AOT --step-fuel parity checks (OSR, liveness spills, CallProp0 GC, selective AOT)
 run_cargo_nonempty "Differential AOT == interpreter --step-fuel parity (OSR + liveness + selective)" 5 \
@@ -107,6 +110,19 @@ run_cargo_nonempty "Differential AOT == interpreter --step-fuel parity (OSR + li
         aot_liveness_filtered_spills_shrink_and_preserve_parity \
         aot_selective_manifest_cpuprofile_and_text_budget \
         aot_callprop0_getter_gc_stress_and_dead_root_reclamation
+
+# 5. Formal proof & Lean differential verification (LLP 0002 / LLP 0015)
+# @ref LLP 0015#6-phased-execution-plan — continuous offline proof verification in verify-async.sh
+run_step "Lean 4 differential test (lean_differential)" \
+    cargo test -p ibex-vm --test lean_differential
+
+if [ -x "$ROOT/scripts/verify-proofs.sh" ]; then
+    run_step "Offline formal proof suite (Lean 4 + Verus + Z3 QF_FPBV)" \
+        "$ROOT/scripts/verify-proofs.sh" --no-write
+elif command -v lake >/dev/null 2>&1; then
+    run_step "Lean 4 proofs (lake build + CheckAxioms)" \
+        bash -c "cd '$ROOT/formal' && lake build && lake env lean CheckAxioms.lean"
+fi
 
 echo ""
 echo "========================================================================"

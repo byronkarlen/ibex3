@@ -5,7 +5,7 @@
 **Systems:** Verification, Value, Bytecode, Heap, VM, CapSec
 **Author:** Charlie Cheever
 **Date:** 2026-12-02
-**Related:** LLP 0000, LLP 0001
+**Related:** LLP 0000, LLP 0001, LLP 0015
 
 ## Summary
 
@@ -33,9 +33,10 @@ Trying to formally verify every line of ECMAScript built-ins (`Intl`, `Date`, `R
    - Authors and coding agents write the Lean 4 definitions and theorem statements (starting with `sorry` stubs) alongside the corresponding Rust/C design.
    - **Aristotle** is invoked to synthesize full Lean 4 proof terms for each theorem.
    - **Local machine verification is the only trust root:** every proof returned by Aristotle is checked locally by `lake build` with `#print axioms` asserting **zero `sorry` and zero custom axioms** (only Lean's standard kernel axioms). A proof is never trusted until the local Lean 4 kernel accepts it.
-3. **Bridging Lean 4 to the Rust implementation (two complementary mechanisms):**
-   - **Direct extraction (Charon → Aeneas → Lean 4)** for pure-Rust, `unsafe`-free core modules (specifically the `Value`/`SmallValue` bit-twiddling module, `.ibc` bytecode verifier, and shape/IC state-machine logic), following the Charon/Aeneas extraction pattern already used in Exact3's `semantics/vm-extract/`.
-   - **Executable differential checking** for the `unsafe` C `musttail` kernel and generational GC (comparing `lake`-compiled Lean 4 semantics against the Rust `match` oracle and C `musttail` kernel on randomized + corpus test programs, alongside `IBEX_GC_STRESS=1` and Miri).
+3. **Bridging formal proofs to the Rust implementation (amended by LLP 0015):**
+   - **Direct Rust-level verification (Verus + Z3 `QF_FPBV`)** (`formal/verus/` + `formal/z3/`) replaces the earlier speculative Charon/Aeneas extraction plan for pure-Rust core modules (`ibex-value` bit-level layout & IEEE-754 `f64` Z3 bit-vector proofs, `ibex-heap` External Pointer Table containment, `ibex-bc` verifier & `(bid, argc)` `CallBuiltin` allowlist, extracted pure `CapTableCore`, `PackagePolicy` `T5(2)` confinement, and compositional safe-API rooting/re-entry protocols) with zero third-party shipping runtime dependencies.
+   - **Lean 4 meta-theory & executable differential oracle** (`formal/IbexFormal/` + `crates/ibex-vm/tests/lean_differential.rs`) continues to own GC Cheney reachability, `CapSec` unforgeability/lockdown, `ShapePic` equivalence, and executable differential checking against the C `musttail` dispatch kernel (alongside `IBEX_GC_STRESS=1`, Clang UBSan, and Miri).
+   - **One-command offline audit (`./scripts/verify-proofs.sh`):** runs `lake build`, `formal/CheckAxioms.lean` (asserting zero `sorryAx` / zero custom axioms), Verus (`formal/verus/lib.rs`), and Z3 `QF_FPBV` (`formal/z3/ieee754_value.smt2`), wired into `scripts/verify-async.sh`.
 4. **Loop budget discipline (`rules/RULES.md`):**
    - Formal proof verification (`lake build` + Aristotle proof runs) runs **asynchronously** — never as a sixth blocking check and never slowing down the 60-second local edit-verify gate.
    - Recorded proof verdicts and theorem checklists are tracked beside the code so regressions are caught per commit without blocking inner-loop speed.
@@ -48,8 +49,8 @@ Trying to formally verify every line of ECMAScript built-ins (`Intl`, `Date`, `R
 - **Phase 2 (alongside compiler/seam/core JS):**
   - Formalize and prove **Target 3 (GC & write-barrier completeness)** and **Target 5 (Shape/PIC equivalence)**.
   - Wire **Target 6 (executable Lean 4 core ISA differential checker)** against the Rust oracle and C `musttail` kernel.
-- **Phase 3 (hardening):**
-  - Add Charon/Aeneas extraction checks for the pure-Rust verifier and value-encoding crates where toolchain support is clean, and verify snapshot encode/decode round-trip invariants.
+- **Phase 3 (hardening — superseded and executed under LLP 0015):**
+  - Replaced speculative Charon/Aeneas extraction with direct offline **Verus + Z3 `QF_FPBV`** verification (`formal/verus/`, `formal/z3/`) alongside Lean 4 (`formal/IbexFormal/`, `formal/CheckAxioms.lean`), `TCB.md`, `VERIFICATION.json`, and `./scripts/verify-proofs.sh`.
 
 ## 4. Non-goals
 

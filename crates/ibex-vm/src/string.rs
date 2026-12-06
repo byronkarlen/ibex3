@@ -171,7 +171,7 @@ pub unsafe fn heap_string_index_of(
 /// # Safety
 /// `ptr` must point to a valid `StringInline`, `StringExternal`, or `StringSlice` cell inside `heap`.
 ///
-/// @ref LLP 0015#t1b-external-pointer-table-ept — EPT-mediated external string resolution
+/// @ref LLP 0015#41-t1b-in-cage-attacker-sandbox-model-primary-host-boundary — EPT-mediated external string resolution
 #[inline]
 pub unsafe fn string_parts(heap: &Heap, ptr: HeapPtr32) -> (&[u8], bool, u32, u32) {
     let cage_base = heap.cage_base() as *const u8;

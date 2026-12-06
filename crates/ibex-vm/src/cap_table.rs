@@ -4,22 +4,11 @@
 //! @ref LLP 0006.005#3-unforgeable-attenuated-revocable-hostcap--generational-captable — generational CapTable & HostCap
 
 use crate::builtins::BuiltinId;
+pub use crate::cap_table_core::{CapMeta, CapSlot, CapTableCore, DEFAULT_MAX_CAPS, RevocationEpoch};
 use crate::object::alloc_native_fn;
 use crate::vm::{Vm, VmError};
 use ibex_heap::{CellHeader, CellKind, FLAG_FROZEN, FLAG_IMMUTABLE_PROTO, NativeFnCell};
 use ibex_value::{HostCap, Value};
-
-/// Monotonic revocation epoch bumped by [`CapTable::revoke_all`].
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct RevocationEpoch(pub u64);
-
-/// Generational capability handle owned by the Rust host.
-/// Never exposed as a raw integer or pointer to guest JavaScript.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct CapSlot {
-    pub slot: u32,
-    pub generation: u32,
-}
 
 /// Rust capability invocation callback invoked when guest JS calls a minted `HostCap`.
 pub type CapCallback = Box<dyn FnMut(&mut Vm, CapSlot, &[Value]) -> Result<Value, Value>>;
@@ -33,33 +22,14 @@ pub(crate) enum CapHandler {
     Method(MethodCapCallback),
 }
 
-struct CapEntry {
-    generation: u32,
-    epoch: RevocationEpoch,
-    alive: bool,
-    revoked: bool,
-    gc_marked: bool,
-    callback: Option<CapHandler>,
-}
-
-/// Default maximum number of GC-live `HostCap` slots permitted per `CapTable`.
-///
-/// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — CapTable max_caps ceiling
-pub const DEFAULT_MAX_CAPS: usize = 4096;
-
 /// Host-owned generational capability table living strictly outside the GC heap.
 ///
-/// - Each live `HostCap` JS cell is a frozen `NativeFnCell` (`FLAG_FROZEN | FLAG_IMMUTABLE_PROTO`)
-///   carrying `bound_cap = slot` and non-zero `header.aux() = gen_tag`.
-/// - Major GC marks reachable `HostCap` cells via `RootVisitor::on_live_host_cap` and sweeps
-///   unreachable slots in `finish_major_gc`, dropping callbacks and recycling slots with a bumped
-///   generation so stale handles are never aliased.
+/// Delegates all slot, generation, epoch, revocation, and GC mark-sweep transitions to the
+/// Verus-verified [`CapTableCore`] state machine while storing `Option<CapHandler>` callbacks
+/// in lockstep by slot index.
 pub struct CapTable {
-    entries: Vec<CapEntry>,
-    free_list: Vec<u32>,
-    epoch: RevocationEpoch,
-    live_count: usize,
-    max_caps: usize,
+    core: CapTableCore,
+    callbacks: Vec<Option<CapHandler>>,
 }
 
 impl Default for CapTable {
@@ -71,210 +41,141 @@ impl Default for CapTable {
 impl CapTable {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(),
-            free_list: Vec::new(),
-            epoch: RevocationEpoch(1),
-            live_count: 0,
-            max_caps: DEFAULT_MAX_CAPS,
+            core: CapTableCore::new(),
+            callbacks: Vec::new(),
         }
     }
 
     #[inline]
     pub fn max_caps(&self) -> usize {
-        self.max_caps
+        self.core.max_caps()
     }
 
     #[inline]
     pub fn set_max_caps(&mut self, max_caps: usize) {
-        self.max_caps = max_caps;
+        self.core.set_max_caps(max_caps);
     }
 
     /// Map a 32-bit generation to a non-zero 16-bit tag (`1..=65535`) stored in `NativeFnCell.header.aux`.
     /// Tag `0` is reserved for legacy `make_host_cap_fn` wrappers.
     #[inline]
     pub const fn gen_tag(generation: u32) -> u16 {
-        ((generation.wrapping_sub(1) % 65_535) + 1) as u16
+        CapTableCore::gen_tag(generation)
     }
 
     #[inline]
     pub fn epoch(&self) -> RevocationEpoch {
-        self.epoch
+        self.core.epoch()
     }
 
     /// Number of GC-live `HostCap` slots currently allocated in this table (including revoked
     /// slots whose JS wrapper has not yet been collected).
     #[inline]
     pub fn live_count(&self) -> usize {
-        self.live_count
+        self.core.live_count()
     }
 
     /// Number of currently callable (live and unrevoked in the current epoch) capabilities.
     pub fn active_count(&self) -> usize {
-        let ep = self.epoch;
-        self.entries
-            .iter()
-            .filter(|e| e.alive && !e.revoked && e.epoch == ep)
-            .count()
+        self.core.active_count()
     }
 
     /// Mint a new generational capability slot holding `callback`, enforcing `max_caps`.
     pub fn try_mint(&mut self, callback: CapCallback) -> Option<(CapSlot, u16)> {
-        if self.live_count >= self.max_caps {
-            return None;
-        }
-        Some(self.mint_handler(CapHandler::Fn(callback)))
+        let (handle, tag, is_new) = self.core.try_alloc_slot()?;
+        self.install_handler(handle.slot as usize, is_new, CapHandler::Fn(callback));
+        Some((handle, tag))
     }
 
     /// Mint a new generational capability slot holding a receiver-aware `MethodCapCallback`,
     /// enforcing `max_caps`.
     pub fn try_mint_method(&mut self, callback: MethodCapCallback) -> Option<(CapSlot, u16)> {
-        if self.live_count >= self.max_caps {
-            return None;
-        }
-        Some(self.mint_handler(CapHandler::Method(callback)))
+        let (handle, tag, is_new) = self.core.try_alloc_slot()?;
+        self.install_handler(handle.slot as usize, is_new, CapHandler::Method(callback));
+        Some((handle, tag))
     }
 
     /// Mint a new generational capability slot holding `callback`.
     pub fn mint(&mut self, callback: CapCallback) -> (CapSlot, u16) {
-        self.mint_handler(CapHandler::Fn(callback))
+        let (handle, tag, is_new) = self.core.alloc_slot_unchecked();
+        self.install_handler(handle.slot as usize, is_new, CapHandler::Fn(callback));
+        (handle, tag)
     }
 
     /// Mint a new generational capability slot holding a receiver-aware `MethodCapCallback`.
     pub fn mint_method(&mut self, callback: MethodCapCallback) -> (CapSlot, u16) {
-        self.mint_handler(CapHandler::Method(callback))
+        let (handle, tag, is_new) = self.core.alloc_slot_unchecked();
+        self.install_handler(handle.slot as usize, is_new, CapHandler::Method(callback));
+        (handle, tag)
     }
 
-    fn mint_handler(&mut self, handler: CapHandler) -> (CapSlot, u16) {
-        let ep = self.epoch;
-        if let Some(slot) = self.free_list.pop() {
-            let e = &mut self.entries[slot as usize];
-            debug_assert!(!e.alive);
-            e.epoch = ep;
-            e.alive = true;
-            e.revoked = false;
-            e.gc_marked = false;
-            e.callback = Some(handler);
-            self.live_count += 1;
-            let handle = CapSlot {
-                slot,
-                generation: e.generation,
-            };
-            (handle, Self::gen_tag(e.generation))
+    fn install_handler(&mut self, idx: usize, is_new: bool, handler: CapHandler) {
+        if is_new {
+            self.callbacks.push(Some(handler));
         } else {
-            let slot = self.entries.len() as u32;
-            let generation = 1u32;
-            self.entries.push(CapEntry {
-                generation,
-                epoch: ep,
-                alive: true,
-                revoked: false,
-                gc_marked: false,
-                callback: Some(handler),
-            });
-            self.live_count += 1;
-            (CapSlot { slot, generation }, Self::gen_tag(generation))
+            self.callbacks[idx] = Some(handler);
         }
     }
 
     /// Synchronously revoke a single capability handle, immediately dropping its Rust callback.
     pub fn revoke(&mut self, handle: CapSlot) -> bool {
-        let Some(e) = self.entries.get_mut(handle.slot as usize) else {
-            return false;
-        };
-        if !e.alive || e.generation != handle.generation || e.revoked {
+        if !self.core.revoke(handle) {
             return false;
         }
-        e.revoked = true;
-        e.callback = None;
+        self.callbacks[handle.slot as usize] = None;
         true
     }
 
     /// Synchronously revoke all capabilities minted in previous epochs and bump [`RevocationEpoch`].
     pub fn revoke_all(&mut self) -> RevocationEpoch {
-        self.epoch = RevocationEpoch(self.epoch.0.wrapping_add(1).max(1));
-        for e in &mut self.entries {
-            if e.alive {
-                e.revoked = true;
-                e.callback = None;
-            }
+        let ep = self.core.revoke_all();
+        for cb in &mut self.callbacks {
+            *cb = None;
         }
-        self.epoch
+        ep
     }
 
     /// Returns `true` iff `handle` is live, unrevoked, and belongs to the current epoch.
     #[inline]
     pub fn is_valid(&self, handle: CapSlot) -> bool {
-        self.entries.get(handle.slot as usize).is_some_and(|e| {
-            e.alive && !e.revoked && e.generation == handle.generation && e.epoch == self.epoch
-        })
+        self.core.is_valid(handle)
     }
 
     pub(crate) fn take_callback(&mut self, slot: u32, gen_tag: u16) -> Option<(CapSlot, CapHandler)> {
-        let ep = self.epoch;
-        let e = self.entries.get_mut(slot as usize)?;
-        if !e.alive || e.revoked || e.epoch != ep || Self::gen_tag(e.generation) != gen_tag {
-            return None;
-        }
-        let cb = e.callback.take()?;
-        Some((
-            CapSlot {
-                slot,
-                generation: e.generation,
-            },
-            cb,
-        ))
+        let handle = self.core.authorize_invoke(slot, gen_tag)?;
+        let cb = self.callbacks.get_mut(slot as usize)?.take()?;
+        Some((handle, cb))
     }
 
     pub(crate) fn restore_callback(&mut self, handle: CapSlot, cb: CapHandler) {
-        if let Some(e) = self.entries.get_mut(handle.slot as usize)
-            && e.alive
-            && !e.revoked
-            && e.generation == handle.generation
-            && e.epoch == self.epoch
+        if self.core.is_valid(handle)
+            && let Some(slot) = self.callbacks.get_mut(handle.slot as usize)
         {
-            e.callback = Some(cb);
+            *slot = Some(cb);
         }
     }
 
     pub(crate) fn begin_gc_mark(&mut self) {
-        for e in &mut self.entries {
-            e.gc_marked = false;
-        }
+        self.core.begin_gc_mark();
     }
 
     #[inline]
     pub(crate) fn mark_live(&mut self, slot: u32, gen_tag: u16) {
-        if let Some(e) = self.entries.get_mut(slot as usize)
-            && e.alive
-            && Self::gen_tag(e.generation) == gen_tag
-        {
-            e.gc_marked = true;
-        }
+        self.core.mark_live(slot, gen_tag);
     }
 
     /// Reclaim every `CapEntry` whose JS `HostCap` cell was unreachable during major GC.
     pub(crate) fn sweep_unmarked(&mut self) -> usize {
-        let mut reclaimed = 0usize;
-        for (idx, e) in self.entries.iter_mut().enumerate() {
-            if e.alive && !e.gc_marked {
-                e.alive = false;
-                e.revoked = true;
-                e.callback = None;
-                e.generation = e.generation.wrapping_add(1).max(1);
-                self.free_list.push(idx as u32);
-                self.live_count -= 1;
-                reclaimed += 1;
-            }
-        }
-        reclaimed
+        let callbacks = &mut self.callbacks;
+        self.core.sweep_unmarked_with(|idx| {
+            callbacks[idx] = None;
+        })
     }
 
     /// Clear all entries and reset epoch (used by `Vm::reset_from_template`).
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.free_list.clear();
-        self.epoch = RevocationEpoch(1);
-        self.live_count = 0;
+        self.core.clear();
+        self.callbacks.clear();
     }
 
     /// Rebind a known prelude `CapSlot` at its exact `(slot, generation)` after a
@@ -285,40 +186,20 @@ impl CapTable {
         handle: CapSlot,
         callback: CapCallback,
     ) -> Result<(), VmError> {
-        if self.live_count >= self.max_caps {
-            return Err(VmError::OutOfMemory);
-        }
-        let idx = handle.slot as usize;
-        if idx >= self.entries.len() {
-            let old_len = self.entries.len();
-            self.entries.resize_with(idx + 1, || CapEntry {
-                generation: 1,
-                epoch: self.epoch,
-                alive: false,
-                revoked: true,
-                gc_marked: false,
-                callback: None,
-            });
-            for gap in old_len..idx {
-                self.free_list.push(gap as u32);
+        let new_len = match self.core.bind_prelude_meta(handle) {
+            Ok(len) => len,
+            Err("oom") => return Err(VmError::OutOfMemory),
+            Err(_) => {
+                return Err(VmError::Verify(format!(
+                    "duplicate prelude CapSlot binding for slot {}",
+                    handle.slot
+                )));
             }
-        } else {
-            self.free_list.retain(|&s| s != handle.slot);
+        };
+        if self.callbacks.len() < new_len {
+            self.callbacks.resize_with(new_len, || None);
         }
-        let e = &mut self.entries[idx];
-        if e.alive {
-            return Err(VmError::Verify(format!(
-                "duplicate prelude CapSlot binding for slot {}",
-                handle.slot
-            )));
-        }
-        e.generation = handle.generation;
-        e.epoch = self.epoch;
-        e.alive = true;
-        e.revoked = false;
-        e.gc_marked = false;
-        e.callback = Some(CapHandler::Fn(callback));
-        self.live_count += 1;
+        self.callbacks[handle.slot as usize] = Some(CapHandler::Fn(callback));
         Ok(())
     }
 }

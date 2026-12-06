@@ -461,6 +461,52 @@ def checkRegsAt (code : Array UInt8) (numRegs : Nat) (pc : Nat) : Bool :=
     | some op => checkInstRegs code pc op numRegs
   else false
 
+/-- Exact 30-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist matching
+    `crates/ibex-bc/src/verify.rs::is_allowed_call_builtin` and `formal/verus/verifier_proofs.rs`.
+    Excludes all privileged host/ambient builtins (`InvokeHostCap=7`, `InvokeExternalNative=459`,
+    `BoundCallback=160`, `Print=1`, `NowMs=2`, `Eval=333`, `PromiseCapExecutor=555`, `WebApi=566`). -/
+def isAllowedCallBuiltin (bid argc : Nat) : Bool :=
+  match bid with
+  | 14 => argc ≥ 1
+  | 16 => argc == 1
+  | 170 => argc ≤ 2
+  | 256 => argc == 1
+  | 261 => argc == 2
+  | 262 => argc == 3
+  | 400 => argc == 0
+  | 401 | 402 | 403 => argc == 2
+  | 404 => argc == 1
+  | 405 => argc == 2
+  | 406 => argc == 1
+  | 407 => argc ≥ 1
+  | 408 => argc == 1 || argc == 2
+  | 410 => argc == 3
+  | 411 => argc == 2
+  | 412 => argc ≥ 2
+  | 413 => argc == 3
+  | 414 => argc == 0
+  | 415 => argc == 2
+  | 462 => argc == 0
+  | 502 | 503 | 549 => argc == 1
+  | 550 => argc == 2
+  | 563 => argc == 3
+  | 565 => argc == 1 || argc == 2
+  | 568 => argc == 1
+  | 570 => argc == 1
+  | _ => false
+
+/-- Check that any `CallBuiltin` instruction at boundary `pc` targets an allowlisted `(bid, argc)`. -/
+def checkBuiltinAt (code : Array UInt8) (pc : Nat) : Bool :=
+  if hlt : pc < code.size then
+    match Opcode.fromUInt8 code[pc] with
+    | none => false
+    | some .callBuiltin =>
+      isAllowedCallBuiltin
+        (byteAt code (pc + 2) + byteAt code (pc + 3) * 256)
+        (byteAt code (pc + 5))
+    | some _ => true
+  else false
+
 /-- Check that the last boundary in `bounds` is a terminating instruction (`Ret`, `RetUndef`, `Throw`, `Jmp`, `Jmp32`). -/
 def checkLastTerminator (code : Array UInt8) (bounds : List Nat) : Bool :=
   match bounds.getLast? with
@@ -475,6 +521,7 @@ def checkLastTerminator (code : Array UInt8) (bounds : List Nat) : Bool :=
 /-- Full two-pass `.ibc` function stream verifier matching `verify_function` in `verify.rs`:
     - `1 ≤ numRegs ≤ 256` and `code.size > 0`
     - Pass 1: linear boundary decoding (valid opcodes, no truncation) + register bounds check
+    - CallBuiltin `(bid, argc)` allowlist check
     - End-of-stream terminator check (cannot fall off end)
     - Pass 2: every jump target lands on a valid instruction boundary inside `code` -/
 def verifyStream (code : Array UInt8) (numRegs : Nat) : Bool :=
@@ -486,6 +533,7 @@ def verifyStream (code : Array UInt8) (numRegs : Nat) : Bool :=
     | some bounds =>
       checkLastTerminator code bounds &&
       bounds.all (checkRegsAt code numRegs) &&
+      bounds.all (checkBuiltinAt code) &&
       bounds.all (checkJumpAt code bounds)
 
 /-- Exception handler record matching `crates/ibex-bc/src/format.rs`. -/
@@ -715,6 +763,7 @@ theorem verifyStream_elim (code : Array UInt8) (numRegs : Nat)
       decodeBoundaries code = some bounds ∧
       checkLastTerminator code bounds = true ∧
       (∀ b ∈ bounds, checkRegsAt code numRegs b = true) ∧
+      (∀ b ∈ bounds, checkBuiltinAt code b = true) ∧
       (∀ b ∈ bounds, checkJumpAt code bounds b = true) := by
   unfold verifyStream at hv
   split at hv
@@ -727,10 +776,10 @@ theorem verifyStream_elim (code : Array UInt8) (numRegs : Nat)
       | none => simp [hdec] at hv
       | some bounds =>
         simp only [hdec, Bool.and_eq_true, List.all_eq_true] at hv
-        rcases hv with ⟨⟨hlast, hregs⟩, hjumps⟩
+        rcases hv with ⟨⟨⟨hlast, hregs⟩, hbuiltins⟩, hjumps⟩
         have hnr' : ¬(numRegs == 0 || numRegs > 256) = true := hnr
         have hne' : ¬code.isEmpty = true := hne
-        refine ⟨bounds, ?_, ?_, ?_, rfl, hlast, hregs, hjumps⟩
+        refine ⟨bounds, ?_, ?_, ?_, rfl, hlast, hregs, hbuiltins, hjumps⟩
         · simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at hnr'
           omega
         · simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at hnr'
@@ -803,7 +852,7 @@ theorem verifyStream_reachable_boundary (code : Array UInt8) (numRegs : Nat)
     (hv : verifyStream code numRegs = true) :
     ∀ pc, ReachablePC code pc →
       0 ≤ pc ∧ pc.toNat < code.size ∧ IsBoundary code pc.toNat := by
-  obtain ⟨bounds, _, _, hpos, hdec, hlast, _, hjumps⟩ := verifyStream_elim code numRegs hv
+  obtain ⟨bounds, _, _, hpos, hdec, hlast, _, _, hjumps⟩ := verifyStream_elim code numRegs hv
   have haux : ∀ pc, ReachablePC code pc → 0 ≤ pc ∧ pc.toNat ∈ bounds ∧ pc.toNat < code.size := by
     intro pc hreach
     induction hreach with
@@ -826,7 +875,7 @@ theorem verifyStream_reachable_regs_in_bounds (code : Array UInt8) (numRegs : Na
         Opcode.fromUInt8 code[pc.toNat] = some op ∧
         pc.toNat + op.byteLen ≤ code.size ∧
         ∀ r ∈ decodedRegs code pc.toNat op, r < numRegs := by
-  obtain ⟨bounds, _, _, _, hdec, _, hregs, _⟩ := verifyStream_elim code numRegs hv
+  obtain ⟨bounds, _, _, _, hdec, _, hregs, _, _⟩ := verifyStream_elim code numRegs hv
   intro pc hreach
   obtain ⟨_, _, ⟨bounds', hdec', hmem'⟩⟩ := verifyStream_reachable_boundary code numRegs hv pc hreach
   rw [hdec] at hdec'
@@ -847,7 +896,7 @@ theorem verifyStream_never_steps_oob (code : Array UInt8) (numRegs : Nat)
       (¬ StepOutcome code pc .fault) ∧
       (∀ pc', StepOutcome code pc (.next pc') →
         0 ≤ pc' ∧ pc'.toNat < code.size ∧ IsBoundary code pc'.toNat) := by
-  obtain ⟨bounds, _, _, _, hdec, hlast, _, hjumps⟩ := verifyStream_elim code numRegs hv
+  obtain ⟨bounds, _, _, _, hdec, hlast, _, _, hjumps⟩ := verifyStream_elim code numRegs hv
   intro pc hreach
   obtain ⟨hnn, _, ⟨bounds', hdec', hmem'⟩⟩ := verifyStream_reachable_boundary code numRegs hv pc hreach
   rw [hdec] at hdec'
@@ -857,6 +906,41 @@ theorem verifyStream_never_steps_oob (code : Array UInt8) (numRegs : Nat)
   refine ⟨hpres.1, fun pc' hstep => ?_⟩
   obtain ⟨hnn', hmem', hlt'⟩ := hpres.2 pc' hstep
   exact ⟨hnn', hlt', ⟨bounds, hdec, hmem'⟩⟩
+
+/-- (d) Every reachable `CallBuiltin` instruction in a verified `.ibc` stream targets an allowlisted
+    non-privileged `(bid, argc)` pair (never `InvokeHostCap=7`, `InvokeExternalNative=459`,
+    `BoundCallback=160`, `Print=1`, `Eval=333`, or `WebApi=566`). (`LLP 0015` Phase 0 #1.) -/
+theorem verifyStream_callBuiltin_allowlisted (code : Array UInt8) (numRegs : Nat)
+    (hv : verifyStream code numRegs = true) :
+    ∀ pc, ReachablePC code pc →
+      ∀ (hlt : pc.toNat < code.size),
+        Opcode.fromUInt8 code[pc.toNat] = some .callBuiltin →
+        isAllowedCallBuiltin
+          (byteAt code (pc.toNat + 2) + byteAt code (pc.toNat + 3) * 256)
+          (byteAt code (pc.toNat + 5)) = true := by
+  obtain ⟨bounds, _, _, _, hdec, _, _, hbuiltins, _⟩ := verifyStream_elim code numRegs hv
+  intro pc hreach hlt hop
+  obtain ⟨_, _, ⟨bounds', hdec', hmem'⟩⟩ := verifyStream_reachable_boundary code numRegs hv pc hreach
+  rw [hdec] at hdec'
+  injection hdec' with heq
+  subst heq
+  have hchk := hbuiltins pc.toNat hmem'
+  unfold checkBuiltinAt at hchk
+  simp only [hlt, ↓reduceDIte, hop] at hchk
+  exact hchk
+
+/-- Privileged host builtins are explicitly excluded from the `CallBuiltin` allowlist for all `argc`. -/
+theorem privileged_builtins_forbidden (argc : Nat) :
+    isAllowedCallBuiltin 0 argc = false ∧
+    isAllowedCallBuiltin 1 argc = false ∧
+    isAllowedCallBuiltin 2 argc = false ∧
+    isAllowedCallBuiltin 7 argc = false ∧
+    isAllowedCallBuiltin 160 argc = false ∧
+    isAllowedCallBuiltin 333 argc = false ∧
+    isAllowedCallBuiltin 459 argc = false ∧
+    isAllowedCallBuiltin 555 argc = false ∧
+    isAllowedCallBuiltin 566 argc = false := by
+  simp [isAllowedCallBuiltin]
 
 /-- Combined headline theorem for LLP 0002 Target 2 (`.ibc` bytecode verifier soundness). -/
 theorem verifyStream_sound (code : Array UInt8) (numRegs : Nat)

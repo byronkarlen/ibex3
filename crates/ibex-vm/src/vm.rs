@@ -713,7 +713,7 @@ impl Vm {
 
     /// GC-safe external payload allocation synchronized with `VmState` (syncs `fp` and `nursery_ptr`!).
     ///
-    /// @ref LLP 0015#t1b-external-pointer-table-ept — returns `(ext_id, ept_handle)`
+    /// @ref LLP 0015#41-t1b-in-cage-attacker-sandbox-model-primary-host-boundary — returns `(ext_id, ept_handle)`
     pub fn alloc_external_gc(
         &mut self,
         data: Box<[u8]>,

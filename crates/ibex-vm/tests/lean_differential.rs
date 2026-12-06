@@ -313,6 +313,16 @@ fn lean_and_rust_verifiers_agree_on_entire_production_opcode_inventory() {
                         ins[0] = b;
                         code.extend_from_slice(&ins);
                     }
+                    Opcode::CallBuiltin => {
+                        // Use allowlisted non-privileged BuiltinId 400 (PrivateBrandNew, argc=0).
+                        let mut ins = vec![0u8; op.byte_len()];
+                        ins[0] = b;
+                        let [b0, b1] = 400u16.to_le_bytes();
+                        ins[2] = b0;
+                        ins[3] = b1;
+                        code.extend_from_slice(&ins);
+                        code.push(Opcode::RetUndef as u8);
+                    }
                     _ => {
                         let mut ins = vec![0u8; op.byte_len()];
                         ins[0] = b;
@@ -661,6 +671,12 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
         if spec.op == Opcode::PutOwnBySlot {
             ins[1] = 1;
         }
+        if spec.op == Opcode::CallBuiltin {
+            // Default to allowlisted non-privileged BuiltinId 400 (PrivateBrandNew, argc=0).
+            let [b0, b1] = 400u16.to_le_bytes();
+            ins[2] = b0;
+            ins[3] = b1;
+        }
         for (off, bytes) in overrides {
             ins[*off..*off + bytes.len()].copy_from_slice(bytes);
         }
@@ -836,6 +852,7 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                 }
                 OperandKind::BuiltinBase => {
                     // Window: base + argc <= NUM_REGS (10)
+                    // Use bid=400 (PrivateBrandNew, argc==0) for argc=0 and bid=14 (ObjectAssign, argc>=1) for argc>=1.
                     cases.push(LeanCase {
                         desc: format!("{}.window_argc0_max", spec.name),
                         code: build_stream(spec, &[(off, vec![NUM_REGS as u8, 0])]),
@@ -852,14 +869,26 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.window_argc3_max", spec.name),
-                        code: build_stream(spec, &[(off, vec![(NUM_REGS - 3) as u8, 3])]),
+                        code: build_stream(
+                            spec,
+                            &[
+                                (2, 14u16.to_le_bytes().to_vec()),
+                                (off, vec![(NUM_REGS - 3) as u8, 3]),
+                            ],
+                        ),
                         expect_rust_ok: true,
                         expect_lean_ok: true,
                         expect_rust_err_kind: None,
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.window_argc3_oob", spec.name),
-                        code: build_stream(spec, &[(off, vec![(NUM_REGS - 3) as u8, 4])]),
+                        code: build_stream(
+                            spec,
+                            &[
+                                (2, 14u16.to_le_bytes().to_vec()),
+                                (off, vec![(NUM_REGS - 3) as u8, 4]),
+                            ],
+                        ),
                         expect_rust_ok: false,
                         expect_lean_ok: false,
                         expect_rust_err_kind: Some("inst.builtin_window"),
@@ -1077,7 +1106,44 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         expect_rust_err_kind: Some("inst.upval"),
                     });
                 }
-                OperandKind::U8 | OperandKind::I8 | OperandKind::U16 | OperandKind::I32 => {}
+                OperandKind::U16 => {
+                    if spec.op == Opcode::CallBuiltin {
+                        for &(bid, argc, allow, label) in &[
+                            (0u16, 0u8, false, "noop_forbidden"),
+                            (1u16, 1u8, false, "print_forbidden"),
+                            (7u16, 0u8, false, "invoke_host_cap_forbidden"),
+                            (14u16, 0u8, false, "object_assign_arity0_forbidden"),
+                            (14u16, 1u8, true, "object_assign_allowed"),
+                            (160u16, 0u8, false, "bound_callback_forbidden"),
+                            (333u16, 1u8, false, "eval_forbidden"),
+                            (400u16, 0u8, true, "private_brand_new_allowed"),
+                            (400u16, 1u8, false, "private_brand_new_arity1_forbidden"),
+                            (459u16, 0u8, false, "invoke_external_native_forbidden"),
+                            (566u16, 0u8, false, "web_api_forbidden"),
+                            (568u16, 1u8, true, "for_in_keys_allowed"),
+                            (570u16, 1u8, true, "harden_export_graph_allowed"),
+                        ] {
+                            cases.push(LeanCase {
+                                desc: format!("{}.{}", spec.name, label),
+                                code: build_stream(
+                                    spec,
+                                    &[
+                                        (off, bid.to_le_bytes().to_vec()),
+                                        (5, vec![argc]),
+                                    ],
+                                ),
+                                expect_rust_ok: allow,
+                                expect_lean_ok: allow,
+                                expect_rust_err_kind: if allow {
+                                    None
+                                } else {
+                                    Some("inst.forbidden_builtin")
+                                },
+                            });
+                        }
+                    }
+                }
+                OperandKind::U8 | OperandKind::I8 | OperandKind::I32 => {}
             }
         }
 

@@ -1,0 +1,37 @@
+/-
+  Automated Lean 4 axiom audit for ibex3 (LLP 0002 / LLP 0015).
+  Run via `cd formal && lake env lean CheckAxioms.lean`.
+  Output must contain ZERO `sorryAx` and ZERO custom axioms (only Lean standard
+  axioms `propext`, `Classical.choice`, `Quot.sound`, `Lean.ofReduceBool`,
+  `Lean.trustCompiler`).
+
+  @ref LLP 0015#6-phased-execution-plan — Lean 4 axiom audit
+-/
+
+import IbexFormal
+
+#print axioms IbexFormal.canonical_nan_is_number
+#print axioms IbexFormal.number_cannot_forge_host_cap
+#print axioms IbexFormal.host_cap_sound
+#print axioms IbexFormal.ptr_tags_disjoint
+#print axioms IbexFormal.small_value_host_cap_disjoint
+
+#print axioms IbexFormal.Verifier.verifyStream_sound
+#print axioms IbexFormal.Verifier.verifyStream_callBuiltin_allowlisted
+#print axioms IbexFormal.Verifier.privileged_builtins_forbidden
+#print axioms IbexFormal.Verifier.verifyExcHandler_sound
+
+#print axioms IbexFormal.Gc.cheney_evac_preserves_reachability
+#print axioms IbexFormal.Gc.unified_cap_monotone_no_overflow
+
+#print axioms IbexFormal.CapSec.host_cap_unforgeable
+#print axioms IbexFormal.CapSec.zero_cap_isolation
+#print axioms IbexFormal.CapSec.immutable_proto_rejects_direct_mutations
+#print axioms IbexFormal.CapSec.indirect_eval_cannot_escalate
+
+#print axioms IbexFormal.ShapePic.pic4_get_equiv
+#print axioms IbexFormal.ShapePic.pic4_put_equiv
+#print axioms IbexFormal.ShapePic.protoMutation_bumps_epoch
+
+#print axioms IbexFormal.CoreIsa.evalStep_safe
+#print axioms IbexFormal.CoreIsa.evalFuel_valid_never_traps_oob
