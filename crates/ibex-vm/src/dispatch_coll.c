@@ -311,7 +311,8 @@ int ibex_try_call_coll_fast(
             if (cpad != 0u && cpad != vm->proto_epoch) return 0;
             if (ent_off != 0u) {
                 uint8_t *ent = cage + ent_off;
-                uint32_t elen; memcpy(&elen, ent + 8, 4);
+                uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
+                if (elen <= ecap) {
                 uint32_t *eslots = (uint32_t *)(ent + 16);
                 uint32_t stride = is_map ? 2u : 1u;
                 int is_num = (slow_args[0] < FIRST_TAG_BITS);
@@ -346,9 +347,9 @@ int ibex_try_call_coll_fast(
                             for (uint32_t _p = 0; _p < hcap; _p++) {
                                 uint32_t b = buckets[pos];
                                 if (b == SV_EMPTY) { *out_res = ETAG_FALSE; return 1; }
-                                if (b != 0xfffffffcu) {
+                                if (b != 0xfffffffcu && (int32_t)b >= 0) {
                                     uint32_t eidx = (uint32_t)((int32_t)b >> 3);
-                                    if (eidx + stride <= elen) {
+                                    if (eidx <= elen && elen - eidx >= stride) {
                                         int eq = 0;
                                         if (is_num) {
                                             uint32_t sv_k = eslots[eidx];
@@ -396,6 +397,7 @@ int ibex_try_call_coll_fast(
                         }
                         if (!fb) { *out_res = ETAG_FALSE; return 1; }
                     }
+                }
                 }
             }
         }
@@ -577,25 +579,29 @@ int ibex_try_add_str_fast(
          */
         if ((ma & 0xffu) == CELL_STRING_EXT
             && (ma & (FLAG_EXTERNAL | FLAG_COW | FLAG_HOST_ARENA)) == FLAG_EXTERNAL) {
-            uint32_t a_ext, a_blen;
+            uint32_t a_ext, a_ept, a_blen;
             memcpy(&a_ext, pa + 12, 4);
+            memcpy(&a_ept, pa + 16, 4);
             memcpy(&a_blen, pa + 24, 4);
             uint32_t a2 = ma & FLAG_TWO_BYTE, b2 = mb & FLAG_TWO_BYTE;
             uint32_t bk = mb & 0xffu;
             int b_no_alias = (bk == CELL_STRING_INLINE);
             if (!b_no_alias && bk == CELL_STRING_SLICE) {
                 uint32_t par_off; memcpy(&par_off, pb + 20, 4);
-                const uint8_t *par = cage + par_off;
-                uint32_t pmeta; memcpy(&pmeta, par, 4);
-                if ((pmeta & 0xffu) == CELL_STRING_INLINE) {
-                    b_no_alias = 1;
-                } else if ((pmeta & 0xffu) == CELL_STRING_EXT) {
-                    uint32_t p_ext; memcpy(&p_ext, par + 12, 4);
-                    b_no_alias = (p_ext != a_ext);
+                if (par_off != 0u) {
+                    const uint8_t *par = cage + par_off;
+                    uint32_t pmeta; memcpy(&pmeta, par, 4);
+                    if ((pmeta & 0xffu) == CELL_STRING_INLINE) {
+                        b_no_alias = 1;
+                    } else if ((pmeta & 0xffu) == CELL_STRING_EXT) {
+                        uint32_t p_ext; memcpy(&p_ext, par + 12, 4);
+                        b_no_alias = (p_ext != a_ext);
+                    }
                 }
             }
-            if (b_no_alias && a_ext == vm->str_append_ext_id && a_blen == vm->str_append_used
-                && (!b2 || a2) && vm->nursery_ptr + 32u <= vm->nursery_end) {
+            if (b_no_alias && vm->str_append_base != NULL && a_ext == vm->str_append_ext_id
+                && a_ept == vm->str_append_ept_handle && a_blen == vm->str_append_used
+                && (!b2 || a2) && vm->nursery_end >= vm->nursery_ptr && vm->nursery_end - vm->nursery_ptr >= 32u) {
                 uint32_t add_bytes = a2 ? (ub * 2u) : ub;
                 uint32_t new_used = a_blen + add_bytes;
                 if (new_used >= a_blen && new_used <= vm->str_append_cap && tot <= 0x3fffffffu) {
@@ -603,8 +609,10 @@ int ibex_try_add_str_fast(
                     if (!a2 || b2) {
                         memcpy(dst_buf, db, add_bytes);
                     } else {
-                        uint16_t *o16 = (uint16_t *)dst_buf;
-                        for (uint32_t _i = 0; _i < ub; _i++) o16[_i] = (uint16_t)db[_i];
+                        for (uint32_t _i = 0; _i < ub; _i++) {
+                            uint16_t v16 = (uint16_t)db[_i];
+                            memcpy(dst_buf + (size_t)_i * 2u, &v16, 2);
+                        }
                     }
                     vm->str_append_used = new_used;
                     uint32_t off = vm->nursery_ptr;

@@ -690,8 +690,10 @@ pub fn alloc_ta_from_arg(
                     typed_array_effective_len(vm, ta)
                 };
                 let saved = vm.push_root(first);
-                let ta = alloc_typed_array(vm, kind, n)
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                let ta = alloc_typed_array(vm, kind, n).map_err(|_| {
+                    vm.pop_roots(saved);
+                    vm.make_range_error("Out of memory")
+                })?;
                 let tr = vm.push_root(Value::from_object(ta));
                 let src_live = vm.root_at(saved).as_ptr().unwrap();
                 let dst_live = vm.root_at(tr).as_ptr().unwrap();

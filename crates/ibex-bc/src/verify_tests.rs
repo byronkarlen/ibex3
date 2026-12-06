@@ -603,3 +603,257 @@ fn verify_cache_matches_stateless_on_nested_closures_and_rejects_bad_capture() {
         }
     }
 }
+
+#[test]
+fn pass7_cfg_join_blocks_cell_and_upval_escape_while_allowing_valid_merges() {
+    // 1. Direct Cell + Any CFG join -> Ret MUST reject with `inst.cell_escape` (4-inst exploit).
+    {
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("cell_any_escape");
+        let mut e = Emitter::new();
+        e.emit_u8(Opcode::LoadZero, 0);
+        let j = e.emit_jcond1(Opcode::JTrue, 0);
+        e.emit_u8_u8(Opcode::NewCell, 0, 0);
+        let tgt = e.pos();
+        e.patch_i16(j.0, j.1, tgt);
+        e.emit_u8(Opcode::Ret, 0);
+        let fid = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(fid as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.cell_escape");
+    }
+
+    // 2. Cell + Any CFG join -> NewRestArray MUST reject with `inst.cell_escape`.
+    {
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("cell_rest_escape");
+        let mut e = Emitter::new();
+        e.emit_u8(Opcode::LoadZero, 0);
+        e.emit_u8(Opcode::LoadZero, 1);
+        let j = e.emit_jcond1(Opcode::JTrue, 0);
+        e.emit_u8_u8(Opcode::NewCell, 1, 0);
+        let tgt = e.pos();
+        e.patch_i16(j.0, j.1, tgt);
+        e.emit_u8_u8(Opcode::NewRestArray, 0, 0);
+        e.emit_u8(Opcode::Ret, 0);
+        let fid = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(fid as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.cell_escape");
+    }
+
+    // 3. Upval(0) + Any CFG join -> Ret MUST propagate `demands.value.set(0)` so caller
+    //    passing a Cell into NewClosure1 is rejected with `inst.cell_escape` (and passing a
+    //    JS value succeeds).
+    for pass_cell in [true, false] {
+        let mut mb = ModuleBuilder::new();
+        let s_inner = mb.intern_string("inner_uv_join");
+        let s_outer = mb.intern_string("outer_uv_join");
+
+        let mut ein = Emitter::new();
+        ein.emit_u8(Opcode::LoadZero, 0);
+        let j = ein.emit_jcond1(Opcode::JTrue, 0);
+        ein.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        let tgt = ein.pos();
+        ein.patch_i16(j.0, j.1, tgt);
+        ein.emit_u8(Opcode::Ret, 0);
+        let in_id = mb.add_function(FuncBuild {
+            name_str: s_inner,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: ein.finish(),
+            handlers: vec![],
+        });
+
+        let mut eout = Emitter::new();
+        eout.emit_u8(Opcode::LoadZero, 0);
+        if pass_cell {
+            eout.emit_u8_u8(Opcode::NewCell, 1, 0);
+        } else {
+            eout.emit_u8_u8(Opcode::Mov, 1, 0);
+        }
+        eout.emit_u8_u16_u8(Opcode::NewClosure1, 2, in_id, 1);
+        eout.emit_u8(Opcode::Ret, 2);
+        let out_id = mb.add_function(FuncBuild {
+            name_str: s_outer,
+            num_regs: 3,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: eout.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(out_id as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        let res = verify_function(&view, out_id as u32);
+        if pass_cell {
+            assert_eq!(res.unwrap_err().kind, "inst.cell_escape");
+        } else {
+            res.expect("valid by-value upval join should verify");
+        }
+    }
+
+    // 4. Upval(0) + Upval(1) CFG join -> Ret demands BOTH upval 0 and upval 1 as JS values;
+    //    passing a Cell in upval 1 MUST be rejected.
+    {
+        let mut mb = ModuleBuilder::new();
+        let s_in = mb.intern_string("inner_uv01");
+        let s_out = mb.intern_string("outer_uv01");
+
+        let mut ein = Emitter::new();
+        ein.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        let j = ein.emit_jcond1(Opcode::JTrue, 1);
+        ein.emit_u8_u8(Opcode::GetUpval, 0, 1);
+        let tgt = ein.pos();
+        ein.patch_i16(j.0, j.1, tgt);
+        ein.emit_u8(Opcode::Ret, 0);
+        let in_id = mb.add_function(FuncBuild {
+            name_str: s_in,
+            num_regs: 2,
+            num_params: 1,
+            num_ics: 0,
+            num_upvalues: 2,
+            flags: 0,
+            code: ein.finish(),
+            handlers: vec![],
+        });
+
+        let mut eout = Emitter::new();
+        eout.emit_u8(Opcode::LoadZero, 0);
+        eout.emit_u8_u8(Opcode::NewCell, 1, 0);
+        eout.emit_u8_u16_u8(Opcode::NewClosure, 2, in_id, 2);
+        eout.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 0, 0);
+        eout.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 1, 1);
+        eout.emit_u8(Opcode::Ret, 2);
+        let out_id = mb.add_function(FuncBuild {
+            name_str: s_out,
+            num_regs: 3,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: eout.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(out_id as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(
+            verify_function(&view, out_id as u32).unwrap_err().kind,
+            "inst.cell_escape"
+        );
+    }
+
+    // 5. Upval(0) used as Cell (LoadCell) AND joined with Any then read via Ret -> `inst.upval_type`.
+    {
+        let mut mb = ModuleBuilder::new();
+        let entry_name = mb.intern_string("entry");
+        let name = mb.intern_string("uv_cell_and_merged_val");
+        let mut e0 = Emitter::new();
+        e0.emit0(Opcode::RetUndef);
+        let entry_id = mb.add_function(FuncBuild {
+            name_str: entry_name,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e0.finish(),
+            handlers: vec![],
+        });
+        let mut e = Emitter::new();
+        e.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        e.emit_u8_u8(Opcode::LoadCell, 1, 0);
+        let j = e.emit_jcond1(Opcode::JTrue, 1);
+        e.emit_u8(Opcode::LoadZero, 0);
+        let tgt = e.pos();
+        e.patch_i16(j.0, j.1, tgt);
+        e.emit_u8(Opcode::Ret, 0);
+        let fid = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(entry_id as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(
+            verify_function(&view, fid as u32).unwrap_err().kind,
+            "inst.upval_type"
+        );
+    }
+
+    // 6. Dead temp register reuse: Cell or Cell-backed Upval(0) merged with Any in a DEAD
+    //    register that is never read after the merge MUST still verify cleanly!
+    {
+        let mut mb = ModuleBuilder::new();
+        let entry_name = mb.intern_string("entry");
+        let name = mb.intern_string("dead_cell_temp_reuse");
+        let mut e0 = Emitter::new();
+        e0.emit0(Opcode::RetUndef);
+        let entry_id = mb.add_function(FuncBuild {
+            name_str: entry_name,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e0.finish(),
+            handlers: vec![],
+        });
+        let mut e = Emitter::new();
+        e.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        e.emit_u8_u8(Opcode::LoadCell, 1, 0);
+        let j = e.emit_jcond1(Opcode::JTrue, 1);
+        e.emit_u8(Opcode::LoadZero, 0);
+        e.emit_u8_u8(Opcode::NewCell, 2, 1);
+        let tgt = e.pos();
+        e.patch_i16(j.0, j.1, tgt);
+        e.emit_u8(Opcode::Ret, 1);
+        let fid = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 3,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(entry_id as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        verify_function(&view, fid as u32)
+            .expect("dead merged Cell/Upval temp register must verify");
+    }
+}

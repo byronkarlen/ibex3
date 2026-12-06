@@ -456,3 +456,36 @@ fn pic_ab_byte_len_does_not_hijack_shared_array_buffer() {
     .unwrap();
     assert_eq!(res.as_bool(), Some(true));
 }
+
+#[test]
+fn shared_float32_overflow_matches_ieee754_without_ub() {
+    let mut vm = new_opt_in_vm(SharedMemPolicy::default());
+    let res = run_js(
+        &mut vm,
+        r#"
+        const sab = new SharedArrayBuffer(32);
+        const f32 = new Float32Array(sab);
+        const u32 = new Uint32Array(sab);
+        f32[0] = 1e308;
+        f32[1] = -1e308;
+        f32[2] = 3.4028235677973366e38; // exact halfway -> +Infinity
+        f32[3] = 3.4028235677973362e38; // just below halfway -> +FLT_MAX
+        f32[4] = -3.4028235677973362e38; // just above -halfway -> -FLT_MAX
+        f32[5] = -0;
+        f32[6] = NaN;
+        const copy = new Float32Array(f32);
+        const cu32 = new Uint32Array(copy.buffer);
+        return u32[0] === 0x7f800000
+            && u32[1] === 0xff800000
+            && u32[2] === 0x7f800000
+            && u32[3] === 0x7f7fffff
+            && u32[4] === 0xff7fffff
+            && u32[5] === 0x80000000
+            && ((u32[6] & 0x7f800000) === 0x7f800000 && (u32[6] & 0x007fffff) !== 0)
+            && cu32[0] === 0x7f800000
+            && cu32[3] === 0x7f7fffff;
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.as_bool(), Some(true));
+}

@@ -823,17 +823,18 @@ impl ShapeTable {
         if (self.shapes[base_id as usize].flags & extra_flags) == extra_flags {
             return base_id;
         }
-        // Never mutate a shared root shape (parent == 0) in place!
-        if self.shapes[base_id as usize].parent == 0 {
+        // Never mutate a shared empty root shape (key == u32::MAX) in place!
+        if self.shapes[base_id as usize].key == u32::MAX {
             return self.derive_with_flags(base_id, extra_flags, true);
         }
-        // Verify no other shape branches from this chain up to its root shape (parent == 0)
+        // Verify no other shape branches from this chain up to its root shape (key == u32::MAX or 0)
         // so in-place freeze is 100% isolated from future user instances sharing that root!
         let mut unique = self.shapes[base_id as usize].transitions.is_empty();
         let mut first_child = base_id;
         let mut cur = self.shapes[base_id as usize].parent;
-        while unique && cur != 0 && self.shapes[cur as usize].parent != 0 {
-            if self.shapes[cur as usize].transitions.len() > 1 {
+        while unique && cur != 0 && self.shapes[cur as usize].key != u32::MAX {
+            let ts = self.shapes[cur as usize].transitions.as_slice();
+            if ts.len() > 1 || (ts.len() == 1 && ts[0].2 != first_child) {
                 unique = false;
                 break;
             }
@@ -853,7 +854,7 @@ impl ShapeTable {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         self.shapes[base_id as usize].flags |= extra_flags;
         let mut c = base_id;
-        while c != 0 && self.shapes[c as usize].parent != 0 {
+        while c != 0 && self.shapes[c as usize].key != u32::MAX {
             let sh = &mut self.shapes[c as usize];
             sh.attrs &= !(PROP_WRITABLE | PROP_CONFIGURABLE);
             if let Some(old_cache) = sh.enum_cache.take() {

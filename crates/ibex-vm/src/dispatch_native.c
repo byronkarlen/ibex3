@@ -639,7 +639,7 @@ int ibex_try_call_native_fast(
             }
             if (sep_ok) {
                 if (alen == 0u) {
-                    if (vm->nursery_end - vm->nursery_ptr >= 16u) {
+                    if (vm->nursery_end >= vm->nursery_ptr && vm->nursery_end - vm->nursery_ptr >= 16u) {
                         uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 16u;
                         uint64_t h0 = (uint64_t)CELL_STRING_INLINE, h1 = 0ull;
                         memcpy(cage + off, &h0, 8); memcpy(cage + off + 8, &h1, 8);
@@ -648,8 +648,8 @@ int ibex_try_call_native_fast(
                     }
                 } else if (st_off != 0u && ((uint16_t)(ameta >> 16)) == 1u) {
                     const uint8_t *st = cage + st_off;
-                    uint32_t st_len; memcpy(&st_len, st + 8, 4);
-                    if (st_len >= alen) {
+                    uint32_t st_cap, st_len; memcpy(&st_cap, st + 4, 4); memcpy(&st_len, st + 8, 4);
+                    if (st_len >= alen && st_cap >= alen) {
                         const uint32_t *svs = (const uint32_t *)(st + 16);
                         if (alen == 1u) {
                             uint32_t sv0 = svs[0];
@@ -660,7 +660,7 @@ int ibex_try_call_native_fast(
                                     return 1;
                                 }
                             } else if (sv0 == SV_NULL || sv0 == SV_UNDEFINED) {
-                                if (vm->nursery_end - vm->nursery_ptr >= 16u) {
+                                if (vm->nursery_end >= vm->nursery_ptr && vm->nursery_end - vm->nursery_ptr >= 16u) {
                                     uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 16u;
                                     uint64_t h0 = (uint64_t)CELL_STRING_INLINE, h1 = 0ull;
                                     memcpy(cage + off, &h0, 8); memcpy(cage + off + 8, &h1, 8);
@@ -694,7 +694,7 @@ int ibex_try_call_native_fast(
                             }
                             if (all_ok) {
                                 uint32_t sz = (16u + total + 7u) & ~7u;
-                                if (vm->nursery_end - vm->nursery_ptr >= sz) {
+                                if (vm->nursery_end >= vm->nursery_ptr && vm->nursery_end - vm->nursery_ptr >= sz) {
                                     uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
                                     uint8_t *dst = cage + off;
                                     uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)total << 32);

@@ -510,10 +510,13 @@ static int ibex_try_reflect_get_fast(
         return 0;
     }
     if (ck == CELL_CLOSURE) {
-        uint32_t cproto, cprops;
+        uint32_t cproto, cprops, cmod;
         memcpy(&cproto, obj + 8, 4);
         memcpy(&cprops, obj + 16, 4);
-        if (cproto != vm->function_proto) return 0;
+        memcpy(&cmod, obj + 20, 4);
+        uint32_t cfid = (uint32_t)(ohdr >> 32);
+        if (cproto != vm->function_proto || cmod != vm->cur_module_id || cfid >= vm->num_funcs
+            || (vm->funcs[cfid].flags & 12u) != 0u) return 0;
         if (cprops == 0u) {
             const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, SYNTH_SHAPE_FUNCTION, kptr);
             if (__builtin_expect(be != NULL, 1)) {

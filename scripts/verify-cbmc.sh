@@ -30,6 +30,7 @@ PROOFS=(
     proof_inline_ta_put_fail_closed_and_bounds
     proof_inline_str_strict_eq_clamped
     proof_inline_read_own_slot_bounds_and_no_tag_forgery
+    proof_f64_to_f32_safe_bounds_and_exact
 )
 
 CBMC_FLAGS=(

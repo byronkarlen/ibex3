@@ -809,7 +809,7 @@ pub(crate) fn emit_dv_hoisted_call_fast(
                 let _ = writeln!(out, "              memcpy(_cp, &_raw, 4);");
             }
             6 => {
-                let _ = writeln!(out, "              float _fv = (float)_svd; uint32_t _raw; memcpy(&_raw, &_fv, 4);");
+                let _ = writeln!(out, "              float _fv = f64_to_f32_safe(_svd); uint32_t _raw; memcpy(&_raw, &_fv, 4);");
                 if le_expr == "0" {
                     let _ = writeln!(out, "              _raw = __builtin_bswap32(_raw);");
                 } else if le_expr != "1" {

@@ -205,8 +205,11 @@ pub fn verify_linear_body(code: &Vec<Inst>, num_regs: usize) -> (ok: bool)
 }
 
 /// Theorem: Joining any two paths via production `verify_core::join_reg_type_core` preserves
-/// `PutOwnBySlot` and `LoadCell`/`StoreCell` soundness: neither `Object` nor `Cell` can be
-/// forged across a CFG merge unless BOTH predecessors held it.
+/// `PutOwnBySlot`, `LoadCell`/`StoreCell`, `Cell` non-escape, and `Upval(u)`/`MaybeUpvals(m)`
+/// provenance soundness:
+/// - Neither `Object` nor `Cell` can be forged unless BOTH predecessors held it.
+/// - Joining `Cell` with any non-`Cell` ALWAYS taints to `Conflict` or `UninitClosure` (never `Any`).
+/// - Joining `Upval(u)` or `MaybeUpvals(m)` with any other type NEVER drops an upvalue bit to `Any`.
 pub fn verify_cfg_merge_soundness(
     a: RegType,
     b: RegType,
@@ -217,8 +220,66 @@ pub fn verify_cfg_merge_soundness(
         (joined == RegType::Object) ==> (a == RegType::Object && b == RegType::Object),
         (joined == RegType::Cell) ==> (a == RegType::Cell && b == RegType::Cell),
         (a == RegType::UninitClosure || b == RegType::UninitClosure) ==> (joined == RegType::UninitClosure),
+        (a != b && (a == RegType::Cell || b == RegType::Cell)) ==> (joined == RegType::Conflict || joined == RegType::UninitClosure),
+        (a == RegType::Conflict || b == RegType::Conflict) ==> (joined == RegType::Conflict || joined == RegType::UninitClosure),
+        forall|u: u8| (a == RegType::Upval(u) || b == RegType::Upval(u)) ==> (
+            joined == RegType::Upval(u)
+            || joined == RegType::Conflict
+            || joined == RegType::UninitClosure
+            || match joined {
+                RegType::MaybeUpvals(m) => upval_mask_contains_spec(m, u),
+                _ => false,
+            }
+        ),
+        forall|m0: UpvalMask| (a == RegType::MaybeUpvals(m0) || b == RegType::MaybeUpvals(m0)) ==> (
+            joined == RegType::Conflict
+            || joined == RegType::UninitClosure
+            || match joined {
+                RegType::MaybeUpvals(m) => upval_mask_is_subset_spec(m0, m),
+                _ => false,
+            }
+        ),
 {
-    join_reg_type_core(a, b, a_init, b_init)
+    let joined = join_reg_type_core(a, b, a_init, b_init);
+    proof {
+        if let RegType::Upval(u) = a {
+            lemma_upval_mask_with_bit_sound(upval_mask_empty_spec(), u);
+            if let RegType::Upval(u2) = b {
+                if u != u2 {
+                    lemma_upval_mask_with_bit_sound(upval_mask_with_bit_spec(upval_mask_empty_spec(), u), u2);
+                }
+            } else if let RegType::MaybeUpvals(mb) = b {
+                lemma_upval_mask_with_bit_sound(mb, u);
+            }
+        }
+        if let RegType::Upval(u) = b {
+            lemma_upval_mask_with_bit_sound(upval_mask_empty_spec(), u);
+            if let RegType::Upval(u1) = a {
+                if u1 != u {
+                    lemma_upval_mask_with_bit_sound(upval_mask_with_bit_spec(upval_mask_empty_spec(), u1), u);
+                }
+            } else if let RegType::MaybeUpvals(ma) = a {
+                lemma_upval_mask_with_bit_sound(ma, u);
+            }
+        }
+        if let RegType::MaybeUpvals(ma) = a {
+            lemma_upval_mask_subset_refl(ma);
+            if let RegType::Upval(u2) = b {
+                lemma_upval_mask_with_bit_superset(ma, u2);
+            } else if let RegType::MaybeUpvals(mb) = b {
+                lemma_bitor_superset(ma, mb);
+            }
+        }
+        if let RegType::MaybeUpvals(mb) = b {
+            lemma_upval_mask_subset_refl(mb);
+            if let RegType::Upval(u1) = a {
+                lemma_upval_mask_with_bit_superset(mb, u1);
+            } else if let RegType::MaybeUpvals(ma) = a {
+                lemma_bitor_superset(ma, mb);
+            }
+        }
+    }
+    joined
 }
 
 /// Verify `UpvalMask` bitset monotonicity and isolation directly over production `verify_core::UpvalMask`.

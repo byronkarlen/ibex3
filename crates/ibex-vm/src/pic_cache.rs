@@ -1351,7 +1351,11 @@ pub(crate) fn try_reflect_get_fast_and_cache(
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader) };
     if hdr.kind() == Some(ibex_heap::CellKind::Closure) {
         let (c_proto, c_props) = unsafe { let c = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ClosureCell); (c.proto, c.props) };
-        if c_proto != vm.roots.intrinsics.function_proto { return None; }
+        if c_proto != vm.roots.intrinsics.function_proto
+            || crate::es2024_ops::closure_async_gen_flags(vm, ptr) != (false, false)
+        {
+            return None;
+        }
         let atom = crate::collections::prop_key_to_atom(vm, key);
         if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() {
             return Some(Err(vm.make_range_error("Out of memory")));

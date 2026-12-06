@@ -569,6 +569,13 @@ IBEX_ALWAYS_INLINE int32_t js_to_i32(double d) {
     return js_to_i32_slow(d);
 #endif
 }
+/* Exact IEEE-754 double->float without C11 6.3.1.5 float-cast-overflow UB on |d| > FLT_MAX. */
+IBEX_ALWAYS_INLINE float f64_to_f32_safe(double dv) {
+    if (__builtin_expect(dv != dv, 0)) return NAN;
+    if (__builtin_expect(dv > 0x1.fffffep+127, 0)) return (dv < 0x1.ffffffp+127) ? 0x1.fffffep+127f : INFINITY;
+    if (__builtin_expect(dv < -0x1.fffffep+127, 0)) return (dv > -0x1.ffffffp+127) ? -0x1.fffffep+127f : -INFINITY;
+    return (float)dv;
+}
 
 IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
     uint32_t tag = sv & STAG_MASK;
@@ -1423,32 +1430,22 @@ IBEX_ALWAYS_INLINE int inline_ta_put(const VmState *vm, const uint8_t *cage, uin
     double dv = u64_to_f64(vv);
     if (__builtin_expect(tk == 0u, 1)) {
         if (__builtin_expect(idx >= avail_bytes, 0)) return 0;
-        dp[idx] = (uint8_t)js_to_i32(dv);
-        return 1;
+        dp[idx] = (uint8_t)js_to_i32(dv); return 1;
     } else if (tk == 4u) {
         if (__builtin_expect((uint64_t)idx * 2u + 2u > (uint64_t)avail_bytes, 0)) return 0;
-        uint16_t uv = (uint16_t)js_to_i32(dv);
-        memcpy(dp + (size_t)idx * 2u, &uv, 2);
-        return 1;
+        uint16_t uv = (uint16_t)js_to_i32(dv); memcpy(dp + (size_t)idx * 2u, &uv, 2); return 1;
     } else if (tk == 5u) {
         if (__builtin_expect((uint64_t)idx * 4u + 4u > (uint64_t)avail_bytes, 0)) return 0;
-        int32_t iv = js_to_i32(dv);
-        memcpy(dp + (size_t)idx * 4u, &iv, 4);
-        return 1;
+        int32_t iv = js_to_i32(dv); memcpy(dp + (size_t)idx * 4u, &iv, 4); return 1;
     } else if (tk == 6u) {
         if (__builtin_expect((uint64_t)idx * 4u + 4u > (uint64_t)avail_bytes, 0)) return 0;
-        uint32_t uv = (uint32_t)js_to_i32(dv);
-        memcpy(dp + (size_t)idx * 4u, &uv, 4);
-        return 1;
+        uint32_t uv = (uint32_t)js_to_i32(dv); memcpy(dp + (size_t)idx * 4u, &uv, 4); return 1;
     } else if (tk == 3u) {
         if (__builtin_expect((uint64_t)idx * 2u + 2u > (uint64_t)avail_bytes, 0)) return 0;
-        int16_t iv = (int16_t)js_to_i32(dv);
-        memcpy(dp + (size_t)idx * 2u, &iv, 2);
-        return 1;
+        int16_t iv = (int16_t)js_to_i32(dv); memcpy(dp + (size_t)idx * 2u, &iv, 2); return 1;
     } else if (tk == 1u) {
         if (__builtin_expect(idx >= avail_bytes, 0)) return 0;
-        dp[idx] = (uint8_t)(int8_t)js_to_i32(dv);
-        return 1;
+        dp[idx] = (uint8_t)(int8_t)js_to_i32(dv); return 1;
     } else if (tk == 2u) {
         if (__builtin_expect(idx >= avail_bytes, 0)) return 0;
         uint8_t cv;
@@ -1465,20 +1462,14 @@ IBEX_ALWAYS_INLINE int inline_ta_put(const VmState *vm, const uint8_t *cage, uin
         return 1;
     } else if (tk == 7u) {
         if (__builtin_expect((uint64_t)idx * 4u + 4u > (uint64_t)avail_bytes, 0)) return 0;
-        float fv = (float)dv;
-        memcpy(dp + (size_t)idx * 4u, &fv, 4);
-        return 1;
+        float fv = f64_to_f32_safe(dv); memcpy(dp + (size_t)idx * 4u, &fv, 4); return 1;
     } else if (tk == 8u) {
         if (__builtin_expect((uint64_t)idx * 8u + 8u > (uint64_t)avail_bytes, 0)) return 0;
-        memcpy(dp + (size_t)idx * 8u, &dv, 8);
-        return 1;
+        memcpy(dp + (size_t)idx * 8u, &dv, 8); return 1;
     }
     return 0;
 }
-
-static inline int str_key_eq_1b(
-    const VmState *vm, const uint8_t *cage, uint32_t sv_k, uint32_t koff, const uint8_t *kd, uint32_t klen, int *fallback
-) {
+static inline int str_key_eq_1b(const VmState *vm, const uint8_t *cage, uint32_t sv_k, uint32_t koff, const uint8_t *kd, uint32_t klen, int *fallback) {
     if ((sv_k & 7u) != STAG_STRING) return 0;
     uint32_t eoff = sv_k & ~7u;
     if (eoff == koff) return 1;

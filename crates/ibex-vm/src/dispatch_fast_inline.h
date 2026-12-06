@@ -396,7 +396,7 @@ IBEX_ALWAYS_INLINE int ibex_try_call_dataview_fast(
         uint8_t *cell_p = ab_dp + voff + ugoff;
         double sv_d = u64_to_f64(slow_args[1]);
         if (k == 6u) {
-            float fv = (float)sv_d;
+            float fv = f64_to_f32_safe(sv_d);
             uint32_t raw; memcpy(&raw, &fv, 4);
             if (!le) raw = __builtin_bswap32(raw);
             memcpy(cell_p, &raw, 4);
@@ -683,7 +683,7 @@ static inline int inline_try_string_ctor_fast(
     uint64_t *out_res
 ) {
     if (argc == 0u) {
-        if (!vm->gc_stress && vm->nursery_end - vm->nursery_ptr >= 16u) {
+        if (!vm->gc_stress && vm->nursery_end >= vm->nursery_ptr && vm->nursery_end - vm->nursery_ptr >= 16u) {
             uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 16u;
             uint64_t h0 = (uint64_t)CELL_STRING_INLINE, h1 = 0ull;
             memcpy(cage + off, &h0, 8); memcpy(cage + off + 8, &h1, 8);
@@ -717,7 +717,7 @@ static inline int inline_try_string_ctor_fast(
     else if (a0 == ETAG_UNDEFINED) { src = (const uint8_t *)"undefined"; len = 9u; }
     if (src == NULL) return 0;
     uint32_t sz = (16u + len + 7u) & ~7u;
-    if (vm->nursery_end - vm->nursery_ptr < sz) return 0;
+    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
     uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
     uint8_t *dst = cage + off;
     uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)len << 32);
@@ -746,7 +746,7 @@ static inline int inline_try_array_ctor_fast(
     uint32_t cap = (n < 4u) ? 4u : n;
     uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
     uint32_t total_sz = sva_sz + 24u;
-    if (vm->nursery_end - vm->nursery_ptr < total_sz) return 0;
+    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < total_sz) return 0;
     uint32_t sva_off = vm->nursery_ptr;
     uint32_t arr_off = sva_off + sva_sz;
     vm->nursery_ptr = arr_off + 24u;
@@ -884,7 +884,7 @@ static inline int inline_try_str_split_fast(
     uint32_t cap = (count < 4u) ? 4u : count;
     uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
     uint32_t total_sz = str_bytes_need + sva_sz + 24u;
-    if (vm->nursery_end - vm->nursery_ptr < total_sz) return 0;
+    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < total_sz) return 0;
     uint32_t p_offs[64];
     for (uint32_t k = 0u; k < count; k++) {
         uint32_t plen = lens[k], pst = starts[k];

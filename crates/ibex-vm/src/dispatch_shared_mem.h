@@ -171,7 +171,7 @@ IBEX_ALWAYS_INLINE int inline_ta_put_shared(
         return 1;
     } else if (tk == 7u) {
         if (__builtin_expect((((uintptr_t)dp) & 3u) != 0u || (uint64_t)idx * 4u + 4u > (uint64_t)avail_bytes, 0)) return 0;
-        float fv = (float)dv; uint32_t bits; memcpy(&bits, &fv, 4);
+        float fv = f64_to_f32_safe(dv); uint32_t bits; memcpy(&bits, &fv, 4);
         ibex_shm_st_u32(dp + (size_t)idx * 4u, bits);
         return 1;
     } else if (tk == 8u) {

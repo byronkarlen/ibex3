@@ -171,7 +171,7 @@ pub(crate) fn emit_ta_hoist_helpers(out: &mut String, prefix: &str) {
     let _ = writeln!(out, "    uint32_t ab_off, ta_h; memcpy(&ab_off, o + 8, 4); memcpy(&ta_h, o + 24, 4);");
     let _ = writeln!(out, "    if (__builtin_expect(ab_off == 0u || ta_h == 0u, 0)) return 0;");
     let _ = writeln!(out, "    const uint8_t *ab = cage + ab_off; uint32_t ab_m, ab_h; memcpy(&ab_m, ab, 4); memcpy(&ab_h, ab + 16, 4);");
-    let _ = writeln!(out, "    if (__builtin_expect((ab_m & 0xffu) != CELL_ARRAY_BUFFER || (ab_m & FLAG_AB_RESIZABLE) != 0u || ab_h != ta_h, 0)) return 0;");
+    let _ = writeln!(out, "    if (__builtin_expect((ab_m & 0xffu) != CELL_ARRAY_BUFFER || (ab_m & (FLAG_AB_RESIZABLE | FLAG_AB_SHARED)) != 0u || ab_h != ta_h, 0)) return 0;");
     let _ = writeln!(out, "    uint8_t *dp = NULL; uint32_t avail = 0u;");
     let _ = writeln!(out, "    if (needs_rw) {{ if (!ept_resolve_typed_array_rw(vm, o, &dp, &avail)) return 0; }}");
     let _ = writeln!(out, "    else {{ const uint8_t *cdp = NULL; if (!ept_resolve_typed_array_ro(vm, o, &cdp, &avail)) return 0; dp = (uint8_t *)cdp; }}");
@@ -207,7 +207,7 @@ pub(crate) fn emit_ta_hoist_helpers(out: &mut String, prefix: &str) {
     let _ = writeln!(out, "    else if (tk == 3u) {{ int16_t iv = (int16_t)js_to_i32(dv); memcpy(dp + (size_t)idx * 2u, &iv, 2); }}");
     let _ = writeln!(out, "    else if (tk == 1u) {{ dp[idx] = (uint8_t)(int8_t)js_to_i32(dv); }}");
     let _ = writeln!(out, "    else if (tk == 2u) {{ uint8_t cv; if (!(dv > 0.0)) cv = 0u; else if (dv >= 255.0) cv = 255u; else {{ double f = floor(dv), diff = dv - f; int iv = (int)f; if (diff > 0.5 || (diff == 0.5 && (iv & 1) != 0)) iv++; cv = (uint8_t)iv; }} dp[idx] = cv; }}");
-    let _ = writeln!(out, "    else if (tk == 7u) {{ float fv = (float)dv; memcpy(dp + (size_t)idx * 4u, &fv, 4); }}");
+    let _ = writeln!(out, "    else if (tk == 7u) {{ float fv = f64_to_f32_safe(dv); memcpy(dp + (size_t)idx * 4u, &fv, 4); }}");
     let _ = writeln!(out, "    else {{ memcpy(dp + (size_t)idx * 8u, &dv, 8); }}");
     let _ = writeln!(out, "}}\n");
 }

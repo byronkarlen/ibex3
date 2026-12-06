@@ -836,6 +836,12 @@ fn verify_heap_operands(
                     let cur = analyze_fn_types(module, id, d, &child_demands, false)?;
                     let prev = child_demands.get(&id).copied().unwrap_or_default();
                     let next = prev.union(cur);
+                    if !next.cell.bitand(next.value).is_empty() {
+                        return Err(VerifyError::new(
+                            "inst.upval_type",
+                            format!("fn {id}: upvalue demanded as both cell and value"),
+                        ));
+                    }
                     if next != prev {
                         child_demands.insert(id, next);
                         changed = true;
@@ -1023,9 +1029,17 @@ fn analyze_fn_types(
                         demands.value.set(u);
                         Ok(())
                     }
+                    JsValCheckResult::DemandUpvalValues(m) => {
+                        demands.value = demands.value.bitor(m);
+                        Ok(())
+                    }
                     JsValCheckResult::UpvalConflict(u) => Err(VerifyError::new(
                         "inst.upval_type",
                         format!("fn {func_id} pc {pc}: upval {u} used as both cell and value"),
+                    )),
+                    JsValCheckResult::UpvalMaskConflict => Err(VerifyError::new(
+                        "inst.upval_type",
+                        format!("fn {func_id} pc {pc}: merged upvalue used as both cell and value"),
                     )),
                     JsValCheckResult::CellEscape => Err(VerifyError::new(
                         "inst.cell_escape",
@@ -1062,6 +1076,10 @@ fn analyze_fn_types(
 
             let check_not_uninit = |ty: RegType| -> Result<(), VerifyError> {
                 match ty {
+                    RegType::Conflict => Err(VerifyError::new(
+                        "inst.cell_escape",
+                        format!("fn {func_id} pc {pc}: conflicting cell/value type cannot be captured"),
+                    )),
                     RegType::UninitClosure => Err(VerifyError::new(
                         "inst.closure_uninit",
                         format!("fn {func_id} pc {pc}: uninitialized closure escaped"),

@@ -557,3 +557,38 @@ void proof_inline_read_own_slot_bounds_and_no_tag_forgery(void) {
         }
     }
 }
+
+/* =========================================================================
+ * Proof 11: `f64_to_f32_safe` is UB-free across all 2^64 double bit patterns
+ * and matches exact IEEE-754 round-to-nearest-even semantics at the FLT_MAX /
+ * halfway / Inf / NaN / -0.0 boundaries without triggering C11 6.3.1.5 UB.
+ * ========================================================================= */
+void proof_f64_to_f32_safe_bounds_and_exact(void) {
+    uint64_t raw = nondet_u64();
+    double dv;
+    memcpy(&dv, &raw, 8);
+
+    float fv = f64_to_f32_safe(dv);
+    uint32_t fb;
+    memcpy(&fb, &fv, 4);
+
+    if (dv != dv) {
+        __CPROVER_assert(fv != fv, "NaN double must produce NaN float");
+    } else if (dv >= 0x1.ffffffp+127) {
+        __CPROVER_assert(fb == 0x7f800000u, "dv >= +halfway_above_FLT_MAX must round to +Infinity");
+    } else if (dv <= -0x1.ffffffp+127) {
+        __CPROVER_assert(fb == 0xff800000u, "dv <= -halfway_above_FLT_MAX must round to -Infinity");
+    } else if (dv > 0x1.fffffep+127) {
+        __CPROVER_assert(fb == 0x7f7fffffu, "FLT_MAX < dv < +halfway must round to +FLT_MAX");
+    } else if (dv < -0x1.fffffep+127) {
+        __CPROVER_assert(fb == 0xff7fffffu, "-halfway < dv < -FLT_MAX must round to -FLT_MAX");
+    } else {
+        float exact = (float)dv;
+        uint32_t eb;
+        memcpy(&eb, &exact, 4);
+        __CPROVER_assert(fb == eb, "in-range finite double must match exact (float)dv bits");
+        if (raw == UINT64_C(0x8000000000000000)) {
+            __CPROVER_assert(fb == 0x80000000u, "-0.0 must preserve negative zero sign bit");
+        }
+    }
+}

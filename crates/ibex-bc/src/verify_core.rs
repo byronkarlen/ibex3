@@ -59,12 +59,19 @@ pub enum RegType {
     ConstStr(u32),
     Cell,
     Upval(u8),
+    /// Joined JS value that may originate from any upvalue slot set in the mask (non-empty).
+    /// Rejected as a `Cell`; when consumed as a JS value, demands every bit in `UpvalDemands.value`
+    /// and rejects if any bit conflicts with `UpvalDemands.cell`.
+    MaybeUpvals(UpvalMask),
     Object,
     Closure {
         fn_id: u32,
         nuv: u8,
         cell_init: UpvalMask,
     },
+    /// Absorbing type conflict (e.g. `Cell` merged with a non-`Cell` across a CFG join).
+    /// Inert in dead registers, strictly rejected by every JS-value, Cell, Object, and Closure consumer.
+    Conflict,
     UninitClosure,
 }
 
@@ -84,7 +91,9 @@ pub enum CellCheckResult {
 pub enum JsValCheckResult {
     Ok,
     DemandUpvalValue(u8),
+    DemandUpvalValues(UpvalMask),
     UpvalConflict(u8),
+    UpvalMaskConflict,
     CellEscape,
     ClosureUninit,
     ClosureMissingCells(u32),
@@ -195,6 +204,28 @@ impl UpvalMask {
             w3: self.w3 | other.w3,
         }
     }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        ensures ok == upval_mask_is_empty_spec(self)
+    ))]
+    #[inline(always)]
+    pub const fn is_empty(self) -> bool {
+        self.w0 == 0 && self.w1 == 0 && self.w2 == 0 && self.w3 == 0
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures res == upval_mask_with_bit_spec(upval_mask_empty_spec(), idx)
+))]
+#[inline(always)]
+pub const fn upval_mask_singleton(idx: u8) -> UpvalMask {
+    UpvalMask {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+    }
+    .with_bit(idx)
 }
 
 impl UpvalDemands {
@@ -275,6 +306,14 @@ pub open spec fn upval_mask_bitor_spec(a: UpvalMask, b: UpvalMask) -> UpvalMask 
         w2: a.w2 | b.w2,
         w3: a.w3 | b.w3,
     }
+}
+
+pub open spec fn upval_mask_empty_spec() -> UpvalMask {
+    UpvalMask { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+}
+
+pub open spec fn upval_mask_is_empty_spec(m: UpvalMask) -> bool {
+    m.w0 == 0u64 && m.w1 == 0u64 && m.w2 == 0u64 && m.w3 == 0u64
 }
 
 proof fn lemma_u64_or_bit_sets_self(w: u64, shift: u64)
@@ -363,6 +402,38 @@ pub proof fn lemma_bitor_superset(a: UpvalMask, b: UpvalMask)
     lemma_u64_or_superset(a.w1, b.w1);
     lemma_u64_or_superset(a.w2, b.w2);
     lemma_u64_or_superset(a.w3, b.w3);
+}
+
+proof fn lemma_u64_subset_refl(x: u64)
+    ensures
+        (x & !x) == 0u64,
+{
+    assert((x & !x) == 0u64) by (bit_vector);
+}
+
+pub proof fn lemma_upval_mask_subset_refl(m: UpvalMask)
+    ensures
+        upval_mask_is_subset_spec(m, m),
+{
+    lemma_u64_subset_refl(m.w0);
+    lemma_u64_subset_refl(m.w1);
+    lemma_u64_subset_refl(m.w2);
+    lemma_u64_subset_refl(m.w3);
+}
+
+pub proof fn lemma_upval_mask_with_bit_superset(m: UpvalMask, idx: u8)
+    ensures
+        upval_mask_is_subset_spec(m, upval_mask_with_bit_spec(m, idx)),
+{
+    let bit = 1u64 << ((idx % 64u8) as u64);
+    lemma_u64_subset_refl(m.w0);
+    lemma_u64_subset_refl(m.w1);
+    lemma_u64_subset_refl(m.w2);
+    lemma_u64_subset_refl(m.w3);
+    lemma_u64_or_superset(m.w0, bit);
+    lemma_u64_or_superset(m.w1, bit);
+    lemma_u64_or_superset(m.w2, bit);
+    lemma_u64_or_superset(m.w3, bit);
 }
 
 /// Exact 32-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist specification matching
@@ -631,24 +702,35 @@ pub const fn check_cell_operand_kind(
     }
 }
 
-/// Pass-4 general JS-value operand check: strictly rejects `RegType::Cell` (prevents `UpvalCell`
-/// escape to JS), rejects `RegType::UninitClosure`, rejects uninitialized closures when
-/// `enforce_complete`, and rejects upvalue kind conflicts against `cell_demands`.
+/// Pass-4 general JS-value operand check: strictly rejects `RegType::Cell` and `RegType::Conflict`
+/// (prevents `UpvalCell` escape to JS directly or across CFG merges), rejects `RegType::UninitClosure`,
+/// rejects uninitialized closures when `enforce_complete`, and rejects upvalue kind conflicts against
+/// `cell_demands` (for both singleton `Upval(u)` and merged `MaybeUpvals(m)`).
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
-        (ty == RegType::Cell) ==> (res == JsValCheckResult::CellEscape),
+        (ty == RegType::Cell || ty == RegType::Conflict) ==> (res == JsValCheckResult::CellEscape),
         (ty == RegType::UninitClosure) ==> (res == JsValCheckResult::ClosureUninit),
         match res {
             JsValCheckResult::Ok =>
                 ty != RegType::Cell
+                && ty != RegType::Conflict
                 && ty != RegType::UninitClosure
                 && !matches!(ty, RegType::Upval(_))
+                && !matches!(ty, RegType::MaybeUpvals(_))
                 && (matches!(ty, RegType::Closure { .. }) ==> (!enforce_complete || closure_init)),
             JsValCheckResult::DemandUpvalValue(u) =>
                 ty == RegType::Upval(u) && !upval_mask_contains_spec(cell_demands, u),
+            JsValCheckResult::DemandUpvalValues(m) =>
+                ty == RegType::MaybeUpvals(m)
+                && upval_mask_is_empty_spec(upval_mask_bitand_spec(cell_demands, m)),
             JsValCheckResult::UpvalConflict(u) =>
                 ty == RegType::Upval(u) && upval_mask_contains_spec(cell_demands, u),
-            JsValCheckResult::CellEscape => ty == RegType::Cell,
+            JsValCheckResult::UpvalMaskConflict => match ty {
+                RegType::MaybeUpvals(m) =>
+                    !upval_mask_is_empty_spec(upval_mask_bitand_spec(cell_demands, m)),
+                _ => false,
+            },
+            JsValCheckResult::CellEscape => ty == RegType::Cell || ty == RegType::Conflict,
             JsValCheckResult::ClosureUninit => ty == RegType::UninitClosure,
             JsValCheckResult::ClosureMissingCells(cfn) =>
                 enforce_complete && !closure_init && match ty {
@@ -673,7 +755,14 @@ pub const fn check_js_val_operand_kind(
                 JsValCheckResult::DemandUpvalValue(u)
             }
         }
-        RegType::Cell => JsValCheckResult::CellEscape,
+        RegType::MaybeUpvals(m) => {
+            if cell_demands.bitand(m).is_empty() {
+                JsValCheckResult::DemandUpvalValues(m)
+            } else {
+                JsValCheckResult::UpvalMaskConflict
+            }
+        }
+        RegType::Cell | RegType::Conflict => JsValCheckResult::CellEscape,
         RegType::UninitClosure => JsValCheckResult::ClosureUninit,
         RegType::Closure { fn_id, .. } => {
             if enforce_complete && !closure_init {
@@ -689,7 +778,13 @@ pub const fn check_js_val_operand_kind(
 ///
 /// Proves:
 /// - `Object` and `Cell` provenance are strictly preserved only when BOTH paths carry them.
-/// - `UninitClosure` is an absorbing taint element across all joins.
+/// - `UninitClosure` is an absorbing top taint element across all joins.
+/// - `Cell` joined with ANY non-`Cell` NEVER silently collapses to `Any`, `Object`, `ConstStr`,
+///   `Upval`, `MaybeUpvals`, or `Closure` (always taints to `Conflict` or `UninitClosure`).
+/// - `Conflict` is absorbing below `UninitClosure`.
+/// - `Upval(u)` and `MaybeUpvals(m)` NEVER silently collapse to `Any`: every upvalue index is
+///   preserved in `MaybeUpvals` (or taints to `Conflict`/`UninitClosure`) so reads after a merge
+///   always propagate `UpvalDemands.value` and catch cell/value conflicts.
 /// - Joining two closures for the same `(fn_id, nuv)` intersects their `cell_init` masks.
 /// - Joining any uninitialized closure with another type NEVER silently collapses to `Any`,
 ///   `Object`, or `Cell` (always taints to `UninitClosure`).
@@ -698,34 +793,83 @@ pub const fn check_js_val_operand_kind(
         (res == RegType::Object) ==> (a == RegType::Object && b == RegType::Object),
         (res == RegType::Cell) ==> (a == RegType::Cell && b == RegType::Cell),
         (a == RegType::UninitClosure || b == RegType::UninitClosure) ==> (res == RegType::UninitClosure),
+        (a == RegType::Conflict || b == RegType::Conflict) ==> (res == RegType::Conflict || res == RegType::UninitClosure),
         (a == b) ==> (res == a),
+        (a != b && (a == RegType::Cell || b == RegType::Cell)) ==> (res == RegType::Conflict || res == RegType::UninitClosure),
         (a != b && matches!(a, RegType::Closure { .. }) && !a_init) ==> (
             res != RegType::Any && res != RegType::Object && res != RegType::Cell
         ),
         (a != b && matches!(b, RegType::Closure { .. }) && !b_init) ==> (
             res != RegType::Any && res != RegType::Object && res != RegType::Cell
         ),
+        match a {
+            RegType::Upval(u) =>
+                res == RegType::Upval(u)
+                || res == RegType::Conflict
+                || res == RegType::UninitClosure
+                || match res {
+                    RegType::MaybeUpvals(m) =>
+                        m == upval_mask_with_bit_spec(upval_mask_empty_spec(), u)
+                        || match b {
+                            RegType::Upval(u2) =>
+                                m == upval_mask_with_bit_spec(upval_mask_with_bit_spec(upval_mask_empty_spec(), u), u2),
+                            RegType::MaybeUpvals(mb) =>
+                                m == upval_mask_with_bit_spec(mb, u),
+                            _ => false,
+                        },
+                    _ => false,
+                },
+            RegType::MaybeUpvals(ma) =>
+                res == RegType::Conflict
+                || res == RegType::UninitClosure
+                || match res {
+                    RegType::MaybeUpvals(m) =>
+                        m == ma
+                        || match b {
+                            RegType::Upval(u2) => m == upval_mask_with_bit_spec(ma, u2),
+                            RegType::MaybeUpvals(mb) => m == upval_mask_bitor_spec(ma, mb),
+                            _ => false,
+                        },
+                    _ => false,
+                },
+            _ => true,
+        },
+        match b {
+            RegType::Upval(u) =>
+                res == RegType::Upval(u)
+                || res == RegType::Conflict
+                || res == RegType::UninitClosure
+                || match res {
+                    RegType::MaybeUpvals(m) =>
+                        m == upval_mask_with_bit_spec(upval_mask_empty_spec(), u)
+                        || match a {
+                            RegType::Upval(u1) =>
+                                m == upval_mask_with_bit_spec(upval_mask_with_bit_spec(upval_mask_empty_spec(), u1), u),
+                            RegType::MaybeUpvals(ma) =>
+                                m == upval_mask_with_bit_spec(ma, u),
+                            _ => false,
+                        },
+                    _ => false,
+                },
+            RegType::MaybeUpvals(mb) =>
+                res == RegType::Conflict
+                || res == RegType::UninitClosure
+                || match res {
+                    RegType::MaybeUpvals(m) =>
+                        m == mb
+                        || match a {
+                            RegType::Upval(u1) => m == upval_mask_with_bit_spec(mb, u1),
+                            RegType::MaybeUpvals(ma) => m == upval_mask_bitor_spec(ma, mb),
+                            _ => false,
+                        },
+                    _ => false,
+                },
+            _ => true,
+        },
 ))]
 #[inline(always)]
 pub const fn join_reg_type_core(a: RegType, b: RegType, a_init: bool, b_init: bool) -> RegType {
     match (a, b) {
-        (RegType::Any, RegType::Any) => RegType::Any,
-        (RegType::ConstStr(s1), RegType::ConstStr(s2)) => {
-            if s1 == s2 {
-                RegType::ConstStr(s1)
-            } else {
-                RegType::Any
-            }
-        }
-        (RegType::Cell, RegType::Cell) => RegType::Cell,
-        (RegType::Upval(u1), RegType::Upval(u2)) => {
-            if u1 == u2 {
-                RegType::Upval(u1)
-            } else {
-                RegType::Any
-            }
-        }
-        (RegType::Object, RegType::Object) => RegType::Object,
         (RegType::UninitClosure, _) | (_, RegType::UninitClosure) => RegType::UninitClosure,
         (
             RegType::Closure {
@@ -755,18 +899,59 @@ pub const fn join_reg_type_core(a: RegType, b: RegType, a_init: bool, b_init: bo
                 RegType::UninitClosure
             }
         }
-        (RegType::Closure { .. }, _) => {
-            if a_init {
-                RegType::Any
-            } else {
+        (RegType::Closure { .. }, other) => {
+            if !a_init {
                 RegType::UninitClosure
+            } else {
+                match other {
+                    RegType::Cell | RegType::Conflict => RegType::Conflict,
+                    RegType::Upval(u) => RegType::MaybeUpvals(upval_mask_singleton(u)),
+                    RegType::MaybeUpvals(m) => RegType::MaybeUpvals(m),
+                    _ => RegType::Any,
+                }
             }
         }
-        (_, RegType::Closure { .. }) => {
-            if b_init {
-                RegType::Any
-            } else {
+        (other, RegType::Closure { .. }) => {
+            if !b_init {
                 RegType::UninitClosure
+            } else {
+                match other {
+                    RegType::Cell | RegType::Conflict => RegType::Conflict,
+                    RegType::Upval(u) => RegType::MaybeUpvals(upval_mask_singleton(u)),
+                    RegType::MaybeUpvals(m) => RegType::MaybeUpvals(m),
+                    _ => RegType::Any,
+                }
+            }
+        }
+        (RegType::Conflict, _) | (_, RegType::Conflict) => RegType::Conflict,
+        (RegType::Cell, RegType::Cell) => RegType::Cell,
+        (RegType::Cell, _) | (_, RegType::Cell) => RegType::Conflict,
+        (RegType::Upval(u1), RegType::Upval(u2)) => {
+            if u1 == u2 {
+                RegType::Upval(u1)
+            } else {
+                RegType::MaybeUpvals(upval_mask_singleton(u1).with_bit(u2))
+            }
+        }
+        (RegType::MaybeUpvals(m1), RegType::MaybeUpvals(m2)) => {
+            if m1.w0 == m2.w0 && m1.w1 == m2.w1 && m1.w2 == m2.w2 && m1.w3 == m2.w3 {
+                RegType::MaybeUpvals(m1)
+            } else {
+                RegType::MaybeUpvals(m1.bitor(m2))
+            }
+        }
+        (RegType::MaybeUpvals(m), RegType::Upval(u))
+        | (RegType::Upval(u), RegType::MaybeUpvals(m)) => RegType::MaybeUpvals(m.with_bit(u)),
+        (RegType::Upval(u), _) | (_, RegType::Upval(u)) => {
+            RegType::MaybeUpvals(upval_mask_singleton(u))
+        }
+        (RegType::MaybeUpvals(m), _) | (_, RegType::MaybeUpvals(m)) => RegType::MaybeUpvals(m),
+        (RegType::Object, RegType::Object) => RegType::Object,
+        (RegType::ConstStr(s1), RegType::ConstStr(s2)) => {
+            if s1 == s2 {
+                RegType::ConstStr(s1)
+            } else {
+                RegType::Any
             }
         }
         _ => RegType::Any,
