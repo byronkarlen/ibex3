@@ -97,6 +97,24 @@ impl ExecScratch {
         }
     }
 
+    #[inline]
+    pub(crate) fn reset_for_reuse(&mut self) {
+        self.caps.clear();
+        self.prog.clear();
+        self.bt.clear();
+        self.bt_caps.clear();
+        self.bt_prog.clear();
+        if self.bt.capacity() > 4096 {
+            self.bt.shrink_to(256);
+        }
+        if self.bt_caps.capacity() > 4096 {
+            self.bt_caps.shrink_to(256);
+        }
+        if self.bt_prog.capacity() > 4096 {
+            self.bt_prog.shrink_to(256);
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn prepare(&mut self, num_cap_slots: usize, num_prog_slots: usize) {
         self.caps.clear();

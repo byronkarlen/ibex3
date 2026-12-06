@@ -731,3 +731,151 @@ fn first_pass_drain_error_frees_roots_and_terminal_budget_clears_microtasks() {
     assert_eq!(vm2.get_global("scriptB").as_f64(), Some(42.0));
     assert_eq!(vm2.get_global("leakedFromA"), Value::UNDEFINED);
 }
+
+/// @ref LLP 0007.003#32-zero-gc-nursery-fast-allocation--single-invocation-stash-on-overflow — string-returning CapFast leaves
+#[test]
+fn fast_host_str_returns_and_single_invocation_overflow() {
+    use std::collections::HashMap;
+
+    struct StrHost {
+        kv: HashMap<String, String>,
+        calls: u64,
+    }
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+
+    // 1. Stateless string-returning leaves (&'static str, Option<&'static str>, String, Option<String>)
+    let (s_stat, _) = vm
+        .mint_fast_host_cap("staticStr", |k: &str| -> &'static str {
+            if k == "a" { "alpha" } else { "other" }
+        })
+        .unwrap();
+    vm.set_global("staticStr", s_stat).unwrap();
+    let (s_owned, _) = vm
+        .mint_fast_host_cap("fmtPair", |k: &str, n: f64| -> String {
+            format!("{k}={}", n as i64)
+        })
+        .unwrap();
+    vm.set_global("fmtPair", s_owned).unwrap();
+    let (s_opt, _) = vm
+        .mint_fast_host_cap("optStr", |n: f64| -> Option<&'static str> {
+            if n > 0.0 { Some("Z") } else { None }
+        })
+        .unwrap();
+    vm.set_global("optStr", s_opt).unwrap();
+
+    let mut host = StrHost {
+        kv: HashMap::from([
+            ("empty".into(), "".into()),
+            ("one".into(), "Q".into()),
+            ("ascii".into(), "https://origin-7.internal:8443".into()),
+            ("utf8".into(), "café 🚀 東京".into()),
+            ("huge".into(), "x".repeat(8192)),
+        ]),
+        calls: 0,
+    };
+
+    let res = vm
+        .with_fast_host_ctx(
+            &mut host,
+            |b| {
+                b.bind_global_opt_str("kvGet", |st, key| {
+                    st.calls += 1;
+                    st.kv.get(key).map(String::as_str)
+                })?;
+                b.bind_global_str("kvOrDefault", |st, key| {
+                    st.calls += 1;
+                    st.kv.get(key).map(String::as_str).unwrap_or("fallback")
+                })?;
+                b.bind_global("ownedTag", |st: &mut StrHost, key: &str| -> Option<String> {
+                    st.calls += 1;
+                    st.kv.get(key).map(|v| format!("own:{v}"))
+                })?;
+                Ok(())
+            },
+            |vm| {
+                let script = compile_js(
+                    r#"
+                    const parts = [
+                        staticStr("a"),
+                        fmtPair("id", 42),
+                        optStr(1),
+                        String(optStr(0)),
+                        kvGet("empty"),
+                        kvGet("one"),
+                        kvGet("ascii"),
+                        kvGet("utf8"),
+                        String(kvGet("huge").length),
+                        String(kvGet("missing")),
+                        kvOrDefault("missing"),
+                        ownedTag("one"),
+                        // ES2024 toString() coercion fallback:
+                        kvOrDefault({ toString() { return "ascii"; } }),
+                    ];
+                    globalThis.__strOut = parts.join("|");
+                    "#,
+                );
+                vm.run_module(script).unwrap();
+
+                // Force nursery nearly full (only 8 bytes left!) so ASCII return MUST stash & fall back!
+                let calls_before_overflow = vm.get_global("__strOut");
+                let _ = calls_before_overflow;
+                vm.sync_heap_from_state();
+                vm.heap.nursery_ptr = vm.heap.nursery_end.saturating_sub(8);
+                vm.sync_state_from_heap();
+
+                let overflow_script = compile_js(
+                    r#"
+                    globalThis.__ov1 = kvGet("ascii");
+                    globalThis.__ov2 = ownedTag("ascii");
+                    "#,
+                );
+                vm.run_module(overflow_script).unwrap();
+
+                // Exercise gc_stress = true (must also invoke user closure exactly once!)
+                vm.heap.gc_stress = true;
+                vm.state.gc_stress = 1;
+                let stress_script = compile_js(r#"globalThis.__st1 = kvGet("ascii");"#);
+                vm.run_module(stress_script).unwrap();
+                vm.heap.gc_stress = false;
+                vm.state.gc_stress = 0;
+
+                let out = vm.get_global("__strOut");
+                let ov1 = vm.get_global("__ov1");
+                let ov2 = vm.get_global("__ov2");
+                let st1 = vm.get_global("__st1");
+                (
+                    unsafe { ibex_vm::string::heap_string_to_rust(&vm.heap, out.as_ptr().unwrap()) },
+                    unsafe { ibex_vm::string::heap_string_to_rust(&vm.heap, ov1.as_ptr().unwrap()) },
+                    unsafe { ibex_vm::string::heap_string_to_rust(&vm.heap, ov2.as_ptr().unwrap()) },
+                    unsafe { ibex_vm::string::heap_string_to_rust(&vm.heap, st1.as_ptr().unwrap()) },
+                )
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        res.0,
+        "alpha|id=42|Z|undefined||Q|https://origin-7.internal:8443|café 🚀 東京|8192|undefined|fallback|own:Q|https://origin-7.internal:8443"
+    );
+    assert_eq!(res.1, "https://origin-7.internal:8443");
+    assert_eq!(res.2, "own:https://origin-7.internal:8443");
+    assert_eq!(res.3, "https://origin-7.internal:8443");
+    // Exact single invocation check:
+    // 9 stateful calls in first script + 2 forced nursery-overflow calls + 1 gc_stress call = 12!
+    assert_eq!(
+        host.calls, 12,
+        "every string-returning CapFast call (including utf8, >4KiB, nursery overflow, and gc_stress) MUST invoke host closure exactly once"
+    );
+
+    // Post-scope revocation check: calling kvGet after with_fast_host_ctx returns MUST throw!
+    let revoked_script = compile_js(
+        r#"
+        let threw = false;
+        try { kvGet("ascii"); } catch (e) { threw = true; }
+        globalThis.__revokedThrew = threw;
+        "#,
+    );
+    vm.run_module(revoked_script).unwrap();
+    assert_eq!(vm.get_global("__revokedThrew"), Value::TRUE);
+}

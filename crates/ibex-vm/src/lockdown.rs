@@ -7,7 +7,7 @@
 //!
 //! @ref LLP 0006.005#1-zero-ambient-authority--hardened-primordials-native-lockdown — reachability-graph native lockdown
 
-use crate::abi::{ByValEntry, Pic4};
+use crate::abi::Pic4;
 use crate::object::read_own_slot;
 use crate::shape::PROP_ACCESSOR;
 use crate::vm::Vm;
@@ -393,10 +393,7 @@ impl Vm {
                 fn_ics.fill(Pic4::default());
             }
         }
-        self.by_val_get.fill(ByValEntry::default());
-        self.by_val_put.fill(ByValEntry::default());
-        self.mega_get.fill(crate::abi::MegaGetEntry::default());
-        self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+        self.clear_dirty_caches();
         self.state.ctor_proto_shapes = [0; 4];
         self.state.ctor_proto_slots = [0; 4];
     }

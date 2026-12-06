@@ -121,9 +121,92 @@ pub struct ShapeTable {
     pub(crate) approx_bytes: usize,
     /// Bytes already charged to `Heap::charge_aux`.
     pub(crate) charged_bytes: usize,
+    /// Template-reset watermark for O(Δ) `rewind_to` (`LLP 0007.003` §2.2).
+    pub(crate) rewind_base_len: u32,
+    /// Set if any in-place mutation modifies a template shape `< rewind_base_len`.
+    pub(crate) rewind_tainted: bool,
+    /// Undo log of `(parent_id, prev_transitions_len)` for transitions appended to template shapes.
+    pub(crate) rewind_trans_log: Vec<(u32, u32)>,
+    /// Undo log of template shape IDs `< rewind_base_len` whose lazy `enum_cache` was populated.
+    pub(crate) rewind_enum_log: Vec<u32>,
 }
 
 impl ShapeTable {
+    pub(crate) fn empty_for_init() -> Self {
+        Self::from_parts(Vec::new(), 1, 0)
+    }
+
+    pub(crate) fn from_parts(
+        shapes: Vec<Shape>,
+        proto_epoch: u32,
+        frozen_empty_shape: u32,
+    ) -> Self {
+        Self {
+            shapes,
+            proto_epoch,
+            frozen_empty_shape,
+            mutation_epoch: 0,
+            approx_bytes: 0,
+            charged_bytes: 0,
+            rewind_base_len: 0,
+            rewind_tainted: false,
+            rewind_trans_log: Vec::new(),
+            rewind_enum_log: Vec::new(),
+        }
+    }
+
+    /// Record the current `shapes.len()` as the immutable `RealmTemplate` rewind watermark.
+    ///
+    /// @ref LLP 0007.003#22-oδ-shapetablerewind_to-with-sound-pic-invalidation — O(Δ) template shape rewind
+    #[inline]
+    pub(crate) fn mark_rewind_base(&mut self) {
+        self.rewind_base_len = self.shapes.len() as u32;
+        self.rewind_tainted = false;
+        self.rewind_trans_log.clear();
+        self.rewind_enum_log.clear();
+    }
+
+    /// Strip rewind logs before storing a `ShapeTable` snapshot inside a `RealmTemplate`.
+    #[inline]
+    pub(crate) fn clear_rewind_tracking(&mut self) {
+        self.rewind_base_len = 0;
+        self.rewind_tainted = false;
+        self.rewind_trans_log.clear();
+        self.rewind_enum_log.clear();
+    }
+
+    /// Returns `true` iff `self` can be rewound to `tmpl` in O(Δ) without cloning `tmpl.shapes`.
+    #[inline]
+    pub(crate) fn can_rewind_to(&self, tmpl: &ShapeTable) -> bool {
+        !self.rewind_tainted
+            && self.rewind_base_len as usize == tmpl.shapes.len()
+            && self.shapes.len() >= tmpl.shapes.len()
+            && self.proto_epoch == tmpl.proto_epoch
+            && self.frozen_empty_shape == tmpl.frozen_empty_shape
+    }
+
+    /// Rewind `self` in O(Δ) to the exact state of `tmpl` (undoing transitions/enum caches on
+    /// template shapes and truncating appended shapes). Caller MUST invalidate recycled-shape PICs.
+    ///
+    /// @ref LLP 0007.003#22-oδ-shapetablerewind_to-with-sound-pic-invalidation — O(Δ) rewind_to
+    pub(crate) fn rewind_to(&mut self, tmpl: &ShapeTable) {
+        debug_assert!(self.can_rewind_to(tmpl));
+        for (parent_id, prev_len) in self.rewind_trans_log.drain(..).rev() {
+            self.shapes[parent_id as usize]
+                .transitions
+                .truncate(prev_len as usize);
+        }
+        for id in self.rewind_enum_log.drain(..) {
+            self.shapes[id as usize].enum_cache = None;
+        }
+        self.shapes.truncate(tmpl.shapes.len());
+        self.mutation_epoch = tmpl.mutation_epoch;
+        self.approx_bytes = tmpl.approx_bytes;
+        self.charged_bytes = 0;
+        self.rewind_base_len = tmpl.shapes.len() as u32;
+        self.rewind_tainted = false;
+    }
+
     pub fn new() -> Self {
         let mut shapes = Vec::with_capacity(512);
         // Index 0: dummy invalid sentinel
@@ -159,6 +242,10 @@ impl ShapeTable {
             mutation_epoch: 0,
             approx_bytes: 0,
             charged_bytes: 0,
+            rewind_base_len: 0,
+            rewind_tainted: false,
+            rewind_trans_log: Vec::new(),
+            rewind_enum_log: Vec::new(),
         }
     }
 
@@ -227,6 +314,9 @@ impl ShapeTable {
 
     #[inline(always)]
     pub fn get_mut(&mut self, id: u32) -> &mut Shape {
+        if id < self.rewind_base_len {
+            self.rewind_tainted = true;
+        }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         &mut self.shapes[id as usize]
     }
@@ -403,9 +493,12 @@ impl ShapeTable {
         let new_id = self.shapes.len() as u32;
         let slot = parent_count;
 
-        // Map stealing: if parent has a prop_map and this is its first child, steal it!
+        // Map stealing: if parent has a prop_map and this is its first child, steal it — EXCEPT
+        // when parent belongs to an active RealmTemplate base (so O(Δ) rewind leaves it intact).
+        let can_steal = parent_id >= self.rewind_base_len;
         let prop_map = if self.shapes[parent_id as usize].transitions.is_empty() {
-            if let Some(mut map) = self.shapes[parent_id as usize].prop_map.take() {
+            if can_steal && self.shapes[parent_id as usize].prop_map.is_some() {
+                let mut map = self.shapes[parent_id as usize].prop_map.take().unwrap();
                 map.insert(key, PropDesc { slot, attrs });
                 Some(map)
             } else if parent_count >= 8 {
@@ -436,6 +529,10 @@ impl ShapeTable {
             prop_map,
             enum_cache: None,
         });
+        if parent_id < self.rewind_base_len {
+            let prev_len = self.shapes[parent_id as usize].transitions.len() as u32;
+            self.rewind_trans_log.push((parent_id, prev_len));
+        }
         self.shapes[parent_id as usize]
             .transitions
             .push((key, attrs, new_id));
@@ -520,6 +617,9 @@ impl ShapeTable {
                 .saturating_add(str_boxed.len().saturating_mul(8))
                 .saturating_add(sym_boxed.len().saturating_mul(8));
             self.approx_bytes = self.approx_bytes.saturating_add(cache_bytes);
+            if id < self.rewind_base_len {
+                self.rewind_enum_log.push(id);
+            }
             self.shapes[id as usize].enum_cache = Some(Box::new(ShapeEnumCache {
                 str_keys: str_boxed,
                 sym_keys: sym_boxed,
@@ -534,6 +634,9 @@ impl ShapeTable {
     /// Mutates unshared linear chains in-place to avoid duplicating ~240 shapes & 55 HashMaps on every cold boot!
     pub fn freeze_intrinsic_shape(&mut self, base_id: u32) -> u32 {
         let extra_flags = SHAPE_FLAG_IMMUTABLE_PROTO | SHAPE_FLAG_FROZEN;
+        if base_id < self.rewind_base_len {
+            self.rewind_tainted = true;
+        }
         if base_id == 1 {
             if self.frozen_empty_shape == 0 {
                 self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
@@ -618,6 +721,9 @@ impl ShapeTable {
         let old_flags = self.shapes[base_id as usize].flags;
         let new_flags = old_flags | extra_flags;
         if (old_flags & SHAPE_FLAG_DICT) != 0 {
+            if base_id < self.rewind_base_len {
+                self.rewind_tainted = true;
+            }
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
             let sh = &mut self.shapes[base_id as usize];
             sh.flags = new_flags;
@@ -700,6 +806,9 @@ impl ShapeTable {
     ) -> u32 {
         let old_flags = self.shapes[base_id as usize].flags;
         if (old_flags & SHAPE_FLAG_DICT) != 0 {
+            if base_id < self.rewind_base_len {
+                self.rewind_tainted = true;
+            }
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
             let sh = &mut self.shapes[base_id as usize];
             sh.flags |= extra_flags;

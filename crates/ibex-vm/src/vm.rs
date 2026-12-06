@@ -164,6 +164,7 @@ pub struct Vm {
     pub by_val_put: Box<[ByValEntry; 256]>,
     pub mega_get: Box<[crate::abi::MegaGetEntry; 4096]>,
     pub priv_brand_cache: Box<[crate::abi::PrivBrandEntry; 64]>,
+    pub(crate) caches_dirty: u8,
     pub obj_to_str_atoms: [u32; 8],
     pub modules: Vec<LoadedModule>,
     pub active_module: u32,
@@ -380,14 +381,7 @@ impl Vm {
                 unhandled_rejections: Vec::new(),
                 template_cache: std::collections::HashMap::new(),
             },
-            shapes: ShapeTable {
-                shapes: Vec::new(),
-                proto_epoch: 1,
-                frozen_empty_shape: 0,
-                mutation_epoch: 0,
-                approx_bytes: 0,
-                charged_bytes: 0,
-            },
+            shapes: ShapeTable::empty_for_init(),
             wk,
             regexps: RegExpCache::default(),
             symbols: SymbolTable::default(),
@@ -396,6 +390,7 @@ impl Vm {
             by_val_put,
             mega_get,
             priv_brand_cache,
+            caches_dirty: 0,
             obj_to_str_atoms: [0; 8],
             modules: Vec::new(),
             active_module: 0,
@@ -681,10 +676,7 @@ impl Vm {
     #[inline(always)]
     pub fn sync_epoch_and_caches(&mut self) {
         if self.state.proto_epoch != self.shapes.proto_epoch {
-            self.by_val_get.fill(ByValEntry::default());
-            self.by_val_put.fill(ByValEntry::default());
-            self.mega_get.fill(crate::abi::MegaGetEntry::default());
-            self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+            self.clear_dirty_caches();
             if (self.state.proto_epoch >> 24) != (self.shapes.proto_epoch >> 24) {
                 self.invalidate_all_pics();
             }
@@ -790,6 +782,7 @@ impl Vm {
         if e.shape_id != 0 && (e.shape_id < 0xffffff00 || e.shape_id == crate::abi::SYNTH_SHAPE_STRING) {
             let mkey = (self.state.cur_module_id << 16) | mod_str_id;
             let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 4095;
+            self.caches_dirty |= 4;
             self.mega_get[h as usize] = crate::abi::MegaGetEntry {
                 shape_id: e.shape_id,
                 mod_key: mkey,

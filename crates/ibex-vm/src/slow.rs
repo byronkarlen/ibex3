@@ -718,10 +718,10 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
                         if k == crate::abi::PIC_OWN_INLINE || k == crate::abi::PIC_OWN_OVERFLOW {
                             let real_slot = if k == crate::abi::PIC_OWN_INLINE { e.slot } else { e.aux_u32.wrapping_add(e.slot) };
                             if real_slot <= 0x00ff_ffff {
-                                vm.by_val_get[h as usize] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | real_slot, new_shape_id: 0 };
+                                vm.caches_dirty |= 1; vm.by_val_get[h as usize] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | real_slot, new_shape_id: 0 };
                             }
                         } else if k == crate::abi::PIC_ABSENT {
-                            vm.by_val_get[h as usize] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: crate::abi::PIC_ABSENT << 24, new_shape_id: 0 };
+                            vm.caches_dirty |= 1; vm.by_val_get[h as usize] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: crate::abi::PIC_ABSENT << 24, new_shape_id: 0 };
                         }
                     }
                 }
@@ -791,7 +791,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                             let kind = e.kind_epoch & 0xff;
                             if e.shape_id == sh && (kind == crate::abi::PIC_OWN_INLINE || kind == crate::abi::PIC_ADD_INLINE) {
                                 let h = ((sh.wrapping_mul(2654435761)) ^ (key_ptr.raw().wrapping_mul(40503))) & 255;
-                                vm.by_val_put[h as usize] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: (kind << 24) | (e.slot & 0x00ff_ffff), new_shape_id: e.aux_u32 };
+                                vm.caches_dirty |= 2; vm.by_val_put[h as usize] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: (kind << 24) | (e.slot & 0x00ff_ffff), new_shape_id: e.aux_u32 };
                             }
                         }
                         0

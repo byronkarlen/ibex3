@@ -332,13 +332,15 @@ fn is_dv_loop_safe_op(op: DecodedOp) -> bool {
 
 /// Analyze `fa` for natural loops (single-block or multi-block) operating on an invariant
 /// `DataView` receiver register and build a sound hoisting plan.
+///
+/// @ref LLP 0007.003#12-decoupling-plan_dataview_opt-from-compact_ics — allow DataView hoisting in compact_ics functions
 pub(crate) fn plan_dataview_opt(
     view: &ModuleView<'_>,
     fa: &FuncAnalysis,
-    compact_ics: bool,
+    _compact_ics: bool,
 ) -> DataViewOptPlan {
     let n = fa.insts.len();
-    if compact_ics || !fa.has_loops || !fa.needs_ics || !fa.needs_cage || n == 0 {
+    if !fa.has_loops || !fa.needs_ics || !fa.needs_cage || n == 0 {
         return DataViewOptPlan::empty(n);
     }
     let matched = match_dv_calls(view, fa);

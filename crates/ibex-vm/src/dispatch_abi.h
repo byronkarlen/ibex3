@@ -183,6 +183,7 @@ typedef struct {
 #define CAP_FAST_F64_3     3u
 #define CAP_FAST_F64_4     4u
 #define CAP_FAST_FLAG_DESC (1u << 16)
+#define CAP_FAST_FLAG_RET_STR (1u << 12)
 #define CAP_ARG_F64        0u
 #define CAP_ARG_STR        1u
 #define CAP_ARG_BYTES      2u

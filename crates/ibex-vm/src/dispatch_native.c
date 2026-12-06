@@ -1070,7 +1070,7 @@ static int str_raw_view_checked(
 
 /* @ref LLP 0007.002#22-packed-32-bit-descriptor-abi-unchanged-24-byte-capfastentry — shared noinline descriptor leaf dispatch */
 int ibex_try_call_cap_fast_desc(
-    const VmState *vm,
+    VmState *vm,
     const CapFastEntry *e,
     const uint64_t *args,
     uint32_t argc,
@@ -1133,6 +1133,38 @@ int ibex_try_call_cap_fast_desc(
             return 0;
         }
     }
+    if ((ka & CAP_FAST_FLAG_RET_STR) != 0u) {
+        typedef int32_t (*cap_desc_str_fn_t)(VmState *, void *, const CapFastArg *, uint64_t *);
+        return ((cap_desc_str_fn_t)e->fn_ptr)(vm, e->ctx, fargs, out_res) != 0;
+    }
     typedef int32_t (*cap_desc_fn_t)(void *, const CapFastArg *, uint64_t *);
     return ((cap_desc_fn_t)e->fn_ptr)(e->ctx, fargs, out_res) != 0;
+}
+
+/* @ref LLP 0007.003#11-pre-spill-zero-safepoint-leaf-helper-ibex_try_call_native_or_cap_fast — pre-spill compact_ics native/cap/DataView leaf dispatch */
+int ibex_try_call_native_or_cap_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t cv,
+    uint64_t tv,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) {
+    if (__builtin_expect((cv & PTAG_MASK) != PTAG_OBJECT || argc > 4u, 0)) return 0;
+    const uint8_t *cl = cage + (uint32_t)cv;
+    uint64_t cw0;
+    memcpy(&cw0, cl, 8);
+    if (__builtin_expect(((uint32_t)cw0 & 0xffu) != CELL_NATIVE_FN, 0)) return 0;
+    uint32_t nbid = (uint32_t)(cw0 >> 32);
+    if (nbid == 7u) {
+        return ibex_try_call_cap_fast(vm, cl, cw0, args, argc, out_res);
+    }
+    if ((nbid >= 424u && nbid <= 431u) || (nbid >= 434u && nbid <= 441u)) {
+        return ibex_try_call_dataview_fast(vm, cage, nbid, tv, args, argc, out_res);
+    }
+    if (nbid != 459u && argc <= 3u) {
+        return ibex_try_call_native_fast(vm, cage, nbid, tv, args, argc, out_res);
+    }
+    return 0;
 }

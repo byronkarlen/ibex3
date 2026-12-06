@@ -717,3 +717,153 @@ fn security_hardening_esm_freeze_cjs_strict_template_cache_and_reentrant_resolve
         );
     }
 }
+
+/// @ref LLP 0007.003#21-preserving-funcexecmetaaot_fn-in-realmtemplate — AOT pointers survive RealmTemplate reset
+#[test]
+fn realm_template_preserves_aot_fn_across_resets() {
+    use ibex_vm::abi::{CallFrame, DISPATCH_OK, IBEX_AOT_ABI_VERSION, IbexAotFn, VmState};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static AOT_CALLS: AtomicU64 = AtomicU64::new(0);
+    unsafe extern "C" fn stub_aot_add(
+        _vm: *mut VmState,
+        fp: *mut CallFrame,
+        out_ret: *mut u64,
+    ) -> i32 {
+        AOT_CALLS.fetch_add(1, Ordering::Relaxed);
+        let a = Value(unsafe { *(*fp).regs }).as_f64().unwrap_or(0.0);
+        unsafe { *out_ret = Value::from_f64(a + 100.0).raw() };
+        DISPATCH_OK
+    }
+
+    let ibc = compile_source(
+        "function addOne(x) { return x + 1; } globalThis.addOne = addOne;",
+        &CompileOptions {
+            is_script: true,
+            ..CompileOptions::default()
+        },
+    )
+    .unwrap();
+    let hash = ibex_vm::aot_rt::fnv1a64(&ibc);
+
+    let mut cap_vm = Vm::new(VmConfig::default()).unwrap();
+    cap_vm.load_module(ibc).unwrap();
+    let fns: [Option<IbexAotFn>; 2] = [None, Some(stub_aot_add)];
+    cap_vm
+        .register_aot_functions(hash, IBEX_AOT_ABI_VERSION, &fns)
+        .unwrap();
+    cap_vm.run_loaded_module_stepped().unwrap();
+    let fn_val = cap_vm.get_global("addOne");
+    let tmpl = cap_vm.capture_realm_template_with_root(fn_val).unwrap();
+
+    // 1. Resetting the SAME VM must keep AOT active on turn 1 and subsequent turns!
+    AOT_CALLS.store(0, Ordering::Relaxed);
+    for turn in 0..4 {
+        let f = cap_vm.reset_from_template_with_root(&tmpl).unwrap();
+        let res = cap_vm
+            .call_value(f, Value::UNDEFINED, &[Value::from_f64(turn as f64)])
+            .unwrap();
+        assert_eq!(res.as_f64(), Some(turn as f64 + 100.0));
+    }
+    assert_eq!(AOT_CALLS.load(Ordering::Relaxed), 4);
+
+    // 2. Resetting a BRAND-NEW pooled VM shell must ALSO execute via AOT immediately!
+    let mut fresh_vm = Vm::new(VmConfig::default()).unwrap();
+    for turn in 0..3 {
+        let f = fresh_vm.reset_from_template_with_root(&tmpl).unwrap();
+        let res = fresh_vm
+            .call_value(f, Value::UNDEFINED, &[Value::from_f64(turn as f64)])
+            .unwrap();
+        assert_eq!(res.as_f64(), Some(turn as f64 + 100.0));
+    }
+    assert_eq!(AOT_CALLS.load(Ordering::Relaxed), 7);
+}
+
+/// @ref LLP 0007.003#22-oδ-shapetablerewind_to-with-sound-pic-invalidation — O(Δ) ShapeTable rewind + PIC soundness
+#[test]
+fn realm_template_shape_rewind_pic_soundness_and_taint_fallback() {
+    let ibc = compile_source(
+        r#"
+        globalThis.tmplObj = { base: 7 };
+        globalThis.tmplProto = { p: 1 };
+        globalThis.tmplChild = Object.create(globalThis.tmplProto);
+        function runTurn(mode) {
+            if (mode === 0) {
+                // Create shape S with { a: slot 0, b: slot 1 } and warm GetById PIC on `.a`
+                const o = { a: 11, b: 22 };
+                return readA(o) + o["b"];
+            } else if (mode === 1) {
+                // After rewind, shape ID S is recycled for { x: slot 0, a: slot 1 }!
+                // If PIC were stale, readA(o) would wrongly read slot 0 (100) instead of slot 1 (99)!
+                const o = { x: 100, a: 99 };
+                return readA(o) + o["x"];
+            } else {
+                // Taint a template shape in-place / bump proto_epoch on a mutable template prototype
+                Object.freeze(globalThis.tmplObj);
+                globalThis.tmplProto.leakedProp = 123;
+                return globalThis.tmplObj.base + globalThis.tmplChild.leakedProp;
+            }
+        }
+        function readA(o) { return o.a; }
+        globalThis.runTurn = runTurn;
+        "#,
+        &CompileOptions {
+            is_script: true,
+            ..CompileOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(ibc).unwrap();
+    let run_fn = vm.get_global("runTurn");
+    let tmpl = vm.capture_realm_template_with_root(run_fn).unwrap();
+
+    // First reset establishes rewind base; record base shape count.
+    let f0 = vm.reset_from_template_with_root(&tmpl).unwrap();
+    let base_shapes = vm.shapes.len();
+    let r0 = vm
+        .call_value(f0, Value::UNDEFINED, &[Value::from_f64(0.0)])
+        .unwrap();
+    assert_eq!(r0.as_f64(), Some(33.0));
+    assert!(vm.shapes.len() > base_shapes, "turn 0 should append new shapes");
+
+    // Second reset rewinds shapes to base_shapes and MUST invalidate recycled-shape PICs!
+    let f1 = vm.reset_from_template_with_root(&tmpl).unwrap();
+    assert_eq!(vm.shapes.len(), base_shapes, "ShapeTable::rewind_to must restore exact base len");
+    let r1 = vm
+        .call_value(f1, Value::UNDEFINED, &[Value::from_f64(1.0)])
+        .unwrap();
+    assert_eq!(r1.as_f64(), Some(199.0), "recycled shape ID must NOT hit stale PIC slot 0!");
+
+    // 30 repeated resets keep shape count bounded and deterministic.
+    for i in 0..30 {
+        let f = vm.reset_from_template_with_root(&tmpl).unwrap();
+        assert_eq!(vm.shapes.len(), base_shapes);
+        let mode = (i & 1) as f64;
+        let r = vm.call_value(f, Value::UNDEFINED, &[Value::from_f64(mode)]).unwrap();
+        assert_eq!(r.as_f64(), Some(if i & 1 == 0 { 33.0 } else { 199.0 }));
+    }
+
+    // Taint turn: mutates template object + Object.prototype -> next reset falls back cleanly to clone!
+    let ft = vm.reset_from_template_with_root(&tmpl).unwrap();
+    let rt = vm
+        .call_value(ft, Value::UNDEFINED, &[Value::from_f64(2.0)])
+        .unwrap();
+    assert_eq!(rt.as_f64(), Some(130.0));
+
+    let f_after = vm.reset_from_template_with_root(&tmpl).unwrap();
+    assert_eq!(vm.shapes.len(), base_shapes);
+    // Verify template object is unfrozen again and Object.prototype.leakedProp is gone!
+    let r_after = vm
+        .call_value(f_after, Value::UNDEFINED, &[Value::from_f64(0.0)])
+        .unwrap();
+    assert_eq!(r_after.as_f64(), Some(33.0));
+    let check_ibc = compile_source(
+        "globalThis.tmplObj.base = 42; globalThis.__chk = globalThis.tmplObj.base + (typeof globalThis.tmplChild.leakedProp === 'undefined' ? 1000 : 0);",
+        &CompileOptions { is_script: true, ..CompileOptions::default() },
+    )
+    .unwrap();
+    vm.run_module(check_ibc).unwrap();
+    assert_eq!(vm.get_global("__chk").as_f64(), Some(1042.0));
+}

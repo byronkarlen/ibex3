@@ -12,15 +12,26 @@
 
 /* Out-of-line generic descriptor CapFast helper in dispatch_native.c (zero AOT call-site bloat). */
 extern int ibex_try_call_cap_fast_desc(
-    const VmState *vm,
+    VmState *vm,
     const CapFastEntry *e,
     const uint64_t *args,
     uint32_t argc,
     uint64_t *out_res
 );
 
+/* @ref LLP 0007.003#11-pre-spill-zero-safepoint-leaf-helper-ibex_try_call_native_or_cap_fast — pre-spill compact_ics leaf helper */
+extern int ibex_try_call_native_or_cap_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t cv,
+    uint64_t tv,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+);
+
 IBEX_ALWAYS_INLINE int ibex_try_call_cap_fast(
-    const VmState *vm,
+    VmState *vm,
     const uint8_t *nf,
     uint64_t nhdr,
     const uint64_t *args,

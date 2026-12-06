@@ -97,6 +97,8 @@ pub const CAP_FAST_F64_3: u32 = 3;
 pub const CAP_FAST_F64_4: u32 = 4;
 /// Flag bit marking a packed generic descriptor in `CapFastEntry::kind_arity` (`LLP 0007.002` §2.2).
 pub const CAP_FAST_FLAG_DESC: u32 = 1 << 16;
+/// Flag bit marking a string-returning descriptor leaf (`LLP 0007.003` §3.1; trampoline receives `VmState *`).
+pub const CAP_FAST_FLAG_RET_STR: u32 = 1 << 12;
 pub const CAP_ARG_F64: u32 = 0;
 pub const CAP_ARG_STR: u32 = 1;
 pub const CAP_ARG_BYTES: u32 = 2;
@@ -111,6 +113,12 @@ pub const fn pack_cap_fast_desc(arity: u32, arg_kinds: [u32; 4]) -> u32 {
         | ((arg_kinds[1] & 3) << 6)
         | ((arg_kinds[2] & 3) << 8)
         | ((arg_kinds[3] & 3) << 10)
+}
+
+/// Pack a string-returning `CapFastEntry::kind_arity` descriptor (`CAP_FAST_FLAG_RET_STR`).
+#[inline(always)]
+pub const fn pack_cap_fast_desc_str(arity: u32, arg_kinds: [u32; 4]) -> u32 {
+    pack_cap_fast_desc(arity, arg_kinds) | CAP_FAST_FLAG_RET_STR
 }
 
 /// 16-byte C-ABI argument slot passed to generic descriptor fast leaves (`LLP 0007.002` §2.2).

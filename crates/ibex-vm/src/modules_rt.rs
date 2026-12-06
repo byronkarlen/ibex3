@@ -793,6 +793,7 @@ pub(crate) fn builtin_private_brand_get(vm: &mut Vm, args: &[Value]) -> Result<V
                 let bs = b_hdr.extra;
                 let ts = t_hdr.extra;
                 let h = ((bs.wrapping_mul(2654435761)) ^ (ts.wrapping_mul(40503))) & 63;
+                vm.caches_dirty |= 8;
                 vm.priv_brand_cache[h as usize] = crate::abi::PrivBrandEntry {
                     brand_shape: bs,
                     target_shape: ts,

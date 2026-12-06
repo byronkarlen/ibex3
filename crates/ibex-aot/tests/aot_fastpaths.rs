@@ -476,3 +476,102 @@ print([r1a, r1b, r2, oobThrew, r3, r4, r5].join("|"));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+/// @ref LLP 0007.003#11-pre-spill-zero-safepoint-leaf-helper-ibex_try_call_native_or_cap_fast — compact_ics pre-spill & DataView opt
+#[test]
+fn aot_compact_ics_prespill_native_dataview_and_gc_stress() {
+    let (dir, rt) = (TempDir::new("compact_prespill"), ensure_aot_rt_lib());
+    let src = r##"
+function compactMixedWork(buf, count) {
+    const dv = new DataView(buf);
+    let acc = 0.0;
+    const out = [];
+    for (let i = 0; i < count; i++) {
+        const off = i * 8;
+        const a = dv.getFloat32(off, true);
+        const b = dv.getUint32(off + 4, true);
+        // >24 jump targets to force compact_ics = true
+        const tag = b & 15;
+        let mult = 1.0;
+        if (tag === 0) mult = 1.1;
+        else if (tag === 1) mult = 1.2;
+        else if (tag === 2) mult = 1.3;
+        else if (tag === 3) mult = 1.4;
+        else if (tag === 4) mult = 1.5;
+        else if (tag === 5) mult = 1.6;
+        else if (tag === 6) mult = 1.7;
+        else if (tag === 7) mult = 1.8;
+        else if (tag === 8) mult = 1.9;
+        else if (tag === 9) mult = 2.0;
+        else if (tag === 10) mult = 2.1;
+        else if (tag === 11) mult = 2.2;
+        else if (tag === 12) mult = 2.3;
+        else if (tag === 13) mult = 2.4;
+        else mult = 2.5;
+        const v = Math.sqrt(a * a + mult * mult);
+        acc += v;
+        if ((i & 3) === 0) out.push(Math.floor(v * 100));
+    }
+    let threw = 0;
+    try { dv.getUint32(count * 8 + 16, true); } catch (e) { threw = 1; }
+    return Math.round(acc * 100) + "|" + out.length + "|" + out[0] + "|" + out[out.length - 1] + "|" + threw;
+}
+
+function compactPureDvHoist(buf, count) {
+    const dv = new DataView(buf);
+    let sum = 0.0;
+    // Branch ladder outside loop to force compact_ics = true while keeping loop pure DataView
+    let bias = 0.0;
+    if (count === 1) bias = 1; else if (count === 2) bias = 2; else if (count === 3) bias = 3;
+    else if (count === 4) bias = 4; else if (count === 5) bias = 5; else if (count === 6) bias = 6;
+    else if (count === 7) bias = 7; else if (count === 8) bias = 8; else if (count === 9) bias = 9;
+    else if (count === 10) bias = 10; else if (count === 11) bias = 11; else if (count === 12) bias = 12;
+    else if (count === 13) bias = 13; else if (count === 14) bias = 14; else bias = 0.5;
+    for (let i = 0; i < count; i++) {
+        sum += dv.getFloat32(i * 8, true) + bias;
+    }
+    return Math.round(sum * 10);
+}
+
+const ab = new ArrayBuffer(64 * 8);
+const init = new DataView(ab);
+for (let i = 0; i < 64; i++) {
+    init.setFloat32(i * 8, i * 0.5 + 1.0, true);
+    init.setUint32(i * 8 + 4, i * 3, true);
+}
+print(compactMixedWork(ab, 64) + "#" + compactPureDvHoist(ab, 64));
+"##;
+    let ibc = compile_js(src);
+    let c_src = ibex_aot::emit_c_module(&ibc).expect("emit_c_module failed");
+    assert!(
+        c_src.contains("ibex_try_call_native_or_cap_fast"),
+        "expected pre-spill native/cap leaf helper in compact_ics callsites"
+    );
+    assert!(
+        c_src.contains("_dvh_dp_0") && c_src.contains("_dvh_len_0"),
+        "expected DataView loop hoisting even when compact_ics = true"
+    );
+
+    let (interp_out, _) = run_interpreted(&ibc);
+    let bin = dir.path().join("compact_prespill_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (args, gc_stress) in [(&[][..], false), (&[][..], true), (&["--step-fuel", "13"][..], false)] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}

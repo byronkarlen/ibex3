@@ -19,12 +19,15 @@ use core::mem::MaybeUninit;
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, TypedArrayCell};
 use ibex_value::Value;
 
-mod sealed {
+pub(crate) mod sealed {
     pub trait Sealed {}
 }
 
-/// Scalar return types allowed on zero-safepoint fast leaf `HostCap`s (unable to forge heap pointers).
-pub trait FastLeafRet: sealed::Sealed + 'static {
+/// Return types allowed on zero-safepoint fast leaf `HostCap`s (scalars + string returns).
+pub trait FastLeafRet: sealed::Sealed + 'static {}
+
+/// Scalar return types allowed on zero-allocation fast leaf `HostCap`s (unable to forge heap pointers).
+pub trait FastLeafScalarRet: FastLeafRet {
     #[doc(hidden)]
     const IS_PURE_F64: bool = false;
     #[doc(hidden)]
@@ -35,12 +38,13 @@ pub trait FastLeafRet: sealed::Sealed + 'static {
     where
         Self: Sized,
     {
-        unreachable!("into_f64_fast called on non-f64 FastLeafRet")
+        unreachable!("into_f64_fast called on non-f64 FastLeafScalarRet")
     }
 }
 
 impl sealed::Sealed for f64 {}
-impl FastLeafRet for f64 {
+impl FastLeafRet for f64 {}
+impl FastLeafScalarRet for f64 {
     const IS_PURE_F64: bool = true;
     #[inline(always)]
     fn into_js_value(self) -> Value {
@@ -53,7 +57,8 @@ impl FastLeafRet for f64 {
 }
 
 impl sealed::Sealed for bool {}
-impl FastLeafRet for bool {
+impl FastLeafRet for bool {}
+impl FastLeafScalarRet for bool {
     #[inline(always)]
     fn into_js_value(self) -> Value {
         Value::from_bool(self)
@@ -61,7 +66,8 @@ impl FastLeafRet for bool {
 }
 
 impl sealed::Sealed for Option<f64> {}
-impl FastLeafRet for Option<f64> {
+impl FastLeafRet for Option<f64> {}
+impl FastLeafScalarRet for Option<f64> {
     #[inline(always)]
     fn into_js_value(self) -> Value {
         match self {
@@ -72,7 +78,8 @@ impl FastLeafRet for Option<f64> {
 }
 
 impl sealed::Sealed for () {}
-impl FastLeafRet for () {
+impl FastLeafRet for () {}
+impl FastLeafScalarRet for () {
     #[inline(always)]
     fn into_js_value(self) -> Value {
         Value::UNDEFINED
@@ -80,7 +87,8 @@ impl FastLeafRet for () {
 }
 
 impl sealed::Sealed for i32 {}
-impl FastLeafRet for i32 {
+impl FastLeafRet for i32 {}
+impl FastLeafScalarRet for i32 {
     #[inline(always)]
     fn into_js_value(self) -> Value {
         Value::from_f64(self as f64)
@@ -88,7 +96,8 @@ impl FastLeafRet for i32 {
 }
 
 impl sealed::Sealed for u32 {}
-impl FastLeafRet for u32 {
+impl FastLeafRet for u32 {}
+impl FastLeafScalarRet for u32 {
     #[inline(always)]
     fn into_js_value(self) -> Value {
         Value::from_f64(self as f64)
@@ -401,7 +410,7 @@ macro_rules! impl_desc_leaf {
         impl<F, R> StatelessFastLeaf<(), R> for F
         where
             F: Fn() -> R + 'static,
-            R: FastLeafRet,
+            R: FastLeafScalarRet,
         {
             fn prepare_stateless(self) -> PreparedFastLeaf {
                 unsafe extern "C" fn tramp<F, R>(
@@ -411,7 +420,7 @@ macro_rules! impl_desc_leaf {
                 ) -> i32
                 where
                     F: Fn() -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let f = unsafe { &*(ctx as *const F) };
                     unsafe { *out_ret = f().into_js_value().0 };
@@ -439,7 +448,7 @@ macro_rules! impl_desc_leaf {
         where
             S: 'static,
             F: Fn(&mut S) -> R + Copy + 'static,
-            R: FastLeafRet,
+            R: FastLeafScalarRet,
         {
             unsafe fn prepare_stateful(self, state_ptr: *mut S) -> PreparedFastLeaf {
                 unsafe extern "C" fn tramp<S, F, R>(
@@ -449,7 +458,7 @@ macro_rules! impl_desc_leaf {
                 ) -> i32
                 where
                     F: Fn(&mut S) -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let b = unsafe { &*(ctx as *const BoundDescLeaf<S, F>) };
                     let r = (b.func)(unsafe { &mut *b.state });
@@ -482,7 +491,7 @@ macro_rules! impl_desc_leaf {
         impl<F, R> StatelessFastLeaf<(arg_marker_ty!($k0),), R> for F
         where
             F: for<'a> Fn(arg_hrtb_ty!($k0, 'a)) -> R + 'static,
-            R: FastLeafRet,
+            R: FastLeafScalarRet,
         {
             #[allow(unused_variables, unused_mut, clippy::redundant_closure_call)]
             fn prepare_stateless(self) -> PreparedFastLeaf {
@@ -493,7 +502,7 @@ macro_rules! impl_desc_leaf {
                 ) -> i32
                 where
                     F: for<'a> Fn(arg_hrtb_ty!($k0, 'a)) -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let f = unsafe { &*(ctx as *const F) };
                     scratch_decl!($k0, s0);
@@ -537,7 +546,7 @@ macro_rules! impl_desc_leaf {
         where
             S: 'static,
             F: for<'a> Fn(&mut S, arg_hrtb_ty!($k0, 'a)) -> R + Copy + 'static,
-            R: FastLeafRet,
+            R: FastLeafScalarRet,
         {
             #[allow(unused_variables, unused_mut, clippy::redundant_closure_call)]
             unsafe fn prepare_stateful(self, state_ptr: *mut S) -> PreparedFastLeaf {
@@ -548,7 +557,7 @@ macro_rules! impl_desc_leaf {
                 ) -> i32
                 where
                     F: for<'a> Fn(&mut S, arg_hrtb_ty!($k0, 'a)) -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let b = unsafe { &*(ctx as *const BoundDescLeaf<S, F>) };
                     scratch_decl!($k0, s0);
@@ -597,7 +606,7 @@ macro_rules! impl_desc_leaf {
         impl<F, R> StatelessFastLeaf<(arg_marker_ty!($k0), arg_marker_ty!($k1)), R> for F
         where
             F: for<'a, 'b> Fn(arg_hrtb_ty!($k0, 'a), arg_hrtb_ty!($k1, 'b)) -> R + 'static,
-            R: FastLeafRet,
+            R: FastLeafScalarRet,
         {
             #[allow(unused_variables, unused_mut, clippy::redundant_closure_call)]
             fn prepare_stateless(self) -> PreparedFastLeaf {
@@ -608,7 +617,7 @@ macro_rules! impl_desc_leaf {
                 ) -> i32
                 where
                     F: for<'a, 'b> Fn(arg_hrtb_ty!($k0, 'a), arg_hrtb_ty!($k1, 'b)) -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let f = unsafe { &*(ctx as *const F) };
                     scratch_decl!($k0, s0);
@@ -658,7 +667,7 @@ macro_rules! impl_desc_leaf {
         where
             S: 'static,
             F: for<'a, 'b> Fn(&mut S, arg_hrtb_ty!($k0, 'a), arg_hrtb_ty!($k1, 'b)) -> R + Copy + 'static,
-            R: FastLeafRet,
+            R: FastLeafScalarRet,
         {
             #[allow(unused_variables, unused_mut, clippy::redundant_closure_call)]
             unsafe fn prepare_stateful(self, state_ptr: *mut S) -> PreparedFastLeaf {
@@ -669,7 +678,7 @@ macro_rules! impl_desc_leaf {
                 ) -> i32
                 where
                     F: for<'a, 'b> Fn(&mut S, arg_hrtb_ty!($k0, 'a), arg_hrtb_ty!($k1, 'b)) -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let b = unsafe { &*(ctx as *const BoundDescLeaf<S, F>) };
                     scratch_decl!($k0, s0);
@@ -724,7 +733,7 @@ macro_rules! impl_desc_leaf {
         impl<F, R> StatelessFastLeaf<(arg_marker_ty!($k0), arg_marker_ty!($k1), arg_marker_ty!($k2)), R> for F
         where
             F: for<'a, 'b, 'c> Fn(arg_hrtb_ty!($k0, 'a), arg_hrtb_ty!($k1, 'b), arg_hrtb_ty!($k2, 'c)) -> R + 'static,
-            R: FastLeafRet,
+            R: FastLeafScalarRet,
         {
             #[allow(unused_variables, unused_mut, clippy::redundant_closure_call)]
             fn prepare_stateless(self) -> PreparedFastLeaf {
@@ -735,7 +744,7 @@ macro_rules! impl_desc_leaf {
                 ) -> i32
                 where
                     F: for<'a, 'b, 'c> Fn(arg_hrtb_ty!($k0, 'a), arg_hrtb_ty!($k1, 'b), arg_hrtb_ty!($k2, 'c)) -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let f = unsafe { &*(ctx as *const F) };
                     scratch_decl!($k0, s0);
@@ -791,7 +800,7 @@ macro_rules! impl_desc_leaf {
         where
             S: 'static,
             F: for<'a, 'b, 'c> Fn(&mut S, arg_hrtb_ty!($k0, 'a), arg_hrtb_ty!($k1, 'b), arg_hrtb_ty!($k2, 'c)) -> R + Copy + 'static,
-            R: FastLeafRet,
+            R: FastLeafScalarRet,
         {
             #[allow(unused_variables, unused_mut, clippy::redundant_closure_call)]
             unsafe fn prepare_stateful(self, state_ptr: *mut S) -> PreparedFastLeaf {
@@ -802,7 +811,7 @@ macro_rules! impl_desc_leaf {
                 ) -> i32
                 where
                     F: for<'a, 'b, 'c> Fn(&mut S, arg_hrtb_ty!($k0, 'a), arg_hrtb_ty!($k1, 'b), arg_hrtb_ty!($k2, 'c)) -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let b = unsafe { &*(ctx as *const BoundDescLeaf<S, F>) };
                     scratch_decl!($k0, s0);
@@ -865,13 +874,13 @@ macro_rules! impl_pure_f64_leaf {
         impl<F, R> StatelessFastLeaf<($($pty,)*), R> for F
         where
             F: Fn($($pty),*) -> R + 'static,
-            R: FastLeafRet,
+            R: FastLeafScalarRet,
         {
             fn prepare_stateless(self) -> PreparedFastLeaf {
                 unsafe extern "C" fn tramp_f64<F, R>(ctx: *mut c_void, $($pname: f64),*) -> f64
                 where
                     F: Fn($($pty),*) -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let f = unsafe { &*(ctx as *const F) };
                     f($($pname),*).into_f64_fast()
@@ -883,7 +892,7 @@ macro_rules! impl_pure_f64_leaf {
                 ) -> i32
                 where
                     F: Fn($($pty),*) -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let f = unsafe { &*(ctx as *const F) };
                     let r = f($(unsafe { (*args.add($idx)).u.f }),*);
@@ -924,13 +933,13 @@ macro_rules! impl_pure_f64_leaf {
         where
             S: 'static,
             F: Fn(&mut S, $($pty),*) -> R + Copy + 'static,
-            R: FastLeafRet,
+            R: FastLeafScalarRet,
         {
             unsafe fn prepare_stateful(self, state_ptr: *mut S) -> PreparedFastLeaf {
                 unsafe extern "C" fn tramp_f64<S, F, R>(ctx: *mut c_void, $($pname: f64),*) -> f64
                 where
                     F: Fn(&mut S, $($pty),*) -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let b = unsafe { &*(ctx as *const BoundDescLeaf<S, F>) };
                     (b.func)(unsafe { &mut *b.state }, $($pname),*).into_f64_fast()
@@ -942,7 +951,7 @@ macro_rules! impl_pure_f64_leaf {
                 ) -> i32
                 where
                     F: Fn(&mut S, $($pty),*) -> R + 'static,
-                    R: FastLeafRet,
+                    R: FastLeafScalarRet,
                 {
                     let b = unsafe { &*(ctx as *const BoundDescLeaf<S, F>) };
                     let r = (b.func)(unsafe { &mut *b.state }, $(unsafe { (*args.add($idx)).u.f }),*);

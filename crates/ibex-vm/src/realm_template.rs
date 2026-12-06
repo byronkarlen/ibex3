@@ -6,7 +6,7 @@
 //!
 //! @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — pooled RealmTemplate reset
 
-use crate::abi::{ArrTmplEntry, ByValEntry, DISPATCH_OK, FuncExecMeta, ObjTmplEntry, Pic4};
+use crate::abi::{ArrTmplEntry, ByValEntry, DISPATCH_OK, FuncExecMeta, IbexAotFn, ObjTmplEntry, Pic4};
 use crate::builtins::BuiltinId;
 use crate::cap_table::{CapCallback, CapSlot, CapTable};
 use crate::collections::SymbolTable;
@@ -71,6 +71,10 @@ struct ModuleTemplate {
     arr_tmpl_doubles: Vec<Arc<[f64]>>,
     /// Verified bytecode start byte offset within `bytes` (`None` if not yet verified).
     verified_code_offsets: Vec<Option<usize>>,
+    /// Captured AOT function pointers (`Copy + Send + Sync`, pointing into static `.text`).
+    ///
+    /// @ref LLP 0007.003#21-preserving-funcexecmetaaot_fn-in-realmtemplate — preserve AOT pointers across resets
+    aot_fns: Vec<Option<IbexAotFn>>,
     entry_func: u32,
     declared_caps: HashSet<(String, String)>,
     mod_strings: Vec<HeapPtr32>,
@@ -545,6 +549,7 @@ impl Vm {
                     .iter()
                     .map(|e| (e.elem_count, e.cap, e.da_bytes, e.ready))
                     .collect();
+                let aot_fns = m.funcs.iter().map(|f| f.aot_fn).collect();
                 ModuleTemplate {
                     bytes: Arc::clone(&m.bytes),
                     header: m.header,
@@ -555,6 +560,7 @@ impl Vm {
                     arr_tmpls_meta,
                     arr_tmpl_doubles: m.arr_tmpl_doubles.clone(),
                     verified_code_offsets,
+                    aot_fns,
                     entry_func: m.entry_func,
                     declared_caps: m.declared_caps.clone(),
                     mod_strings: self.roots.mod_strings[mid].clone(),
@@ -572,6 +578,8 @@ impl Vm {
             self.roots.atoms.names.len(),
             self.shapes.mutation_epoch,
         );
+        let mut captured_shapes = self.shapes.clone();
+        captured_shapes.clear_rewind_tracking();
         Ok(RealmTemplate {
             id,
             template_bytes,
@@ -580,7 +588,7 @@ impl Vm {
             externals,
             intrinsics: self.roots.intrinsics,
             wk: self.wk,
-            shapes: self.shapes.clone(),
+            shapes: captured_shapes,
             atoms: self.roots.atoms.clone(),
             symbols_descriptions: self.symbols.descriptions.clone(),
             symbols_global_for: self.symbols.global_for.clone(),
@@ -727,8 +735,13 @@ impl Vm {
 
         self.roots.intrinsics = tmpl.intrinsics;
         self.wk = tmpl.wk;
-        if !shapes_unchanged {
+        if shapes_unchanged {
+            self.shapes.mark_rewind_base();
+        } else if same_tmpl && self.shapes.can_rewind_to(&tmpl.shapes) {
+            self.shapes.rewind_to(&tmpl.shapes);
+        } else {
             self.shapes = tmpl.shapes.clone();
+            self.shapes.mark_rewind_base();
         }
         self.shapes.charged_bytes = 0;
         if same_tmpl && self.roots.atoms.names.len() >= tmpl.atoms.names.len() {
@@ -807,6 +820,11 @@ impl Vm {
                         slice.fill(Pic4::default());
                     }
                 }
+                for (fi, &aot_fn) in tm.aot_fns.iter().enumerate() {
+                    if aot_fn.is_some() {
+                        m.funcs[fi].aot_fn = aot_fn;
+                    }
+                }
                 m.mod_str_atoms.copy_from_slice(&tm.mod_str_atoms);
                 self.roots.mod_strings[mid].copy_from_slice(&tm.mod_strings);
                 for (oid, slots) in tm.obj_tmpl_slots.iter().enumerate() {
@@ -852,7 +870,7 @@ impl Vm {
                         code,
                         ics: ics_ptr,
                         consts: consts_ptr,
-                        aot_fn: None,
+                        aot_fn: tm.aot_fns[i],
                         num_regs: meta.num_regs,
                         num_params: meta.num_params,
                         num_upvalues: meta.num_upvalues,
@@ -983,6 +1001,7 @@ impl Vm {
                 by_val_put,
                 mega_get,
                 priv_brand_cache,
+                caches_dirty,
                 obj_to_str_atoms,
                 modules: _modules_restored,
                 active_module: _active_module_reset_below,
@@ -1121,10 +1140,23 @@ impl Vm {
             *start_instant = std::time::Instant::now();
             *system_origin_ms = None;
             *last_perf_now_ms = 0.0;
-            by_val_get.fill(ByValEntry::default());
-            by_val_put.fill(ByValEntry::default());
-            mega_get.fill(crate::abi::MegaGetEntry::default());
-            priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+            // @ref LLP 0007.003#23-dirty-tracked-cache-clearing-on-reset — clear only touched cache tables
+            let dirty = *caches_dirty;
+            if dirty != 0 {
+                if (dirty & 1) != 0 {
+                    by_val_get.fill(ByValEntry::default());
+                }
+                if (dirty & 2) != 0 {
+                    by_val_put.fill(ByValEntry::default());
+                }
+                if (dirty & 4) != 0 {
+                    mega_get.fill(crate::abi::MegaGetEntry::default());
+                }
+                if (dirty & 8) != 0 {
+                    priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+                }
+                *caches_dirty = 0;
+            }
             *obj_to_str_atoms = [0; 8];
             *locked_down = tmpl.locked_down;
             *resolver_active = false;
@@ -1154,7 +1186,10 @@ impl Vm {
             *promise_then_clean = false;
             regexp_lit_cache.fill((0, 0, 0, 0));
             *regexp_lit_cache_gc = u64::MAX;
-            *regexp_scratch = Some(crate::regexp_exec::ExecScratch::default());
+            match regexp_scratch.as_mut() {
+                Some(s) => s.reset_for_reuse(),
+                None => *regexp_scratch = Some(crate::regexp_exec::ExecScratch::default()),
+            }
             *last_template_id = tmpl.id;
             *kernel_aux_charged_bytes = 0;
             #[cfg(feature = "intl")]
@@ -1215,5 +1250,26 @@ impl Vm {
         }
         self.sync_state_from_heap();
         Ok(root_value)
+    }
+
+    /// Clear only the dynamic caches dirtied since the last clear (`LLP 0007.003` §2.3).
+    #[inline]
+    pub(crate) fn clear_dirty_caches(&mut self) {
+        let dirty = self.caches_dirty;
+        if dirty != 0 {
+            if (dirty & 1) != 0 {
+                self.by_val_get.fill(ByValEntry::default());
+            }
+            if (dirty & 2) != 0 {
+                self.by_val_put.fill(ByValEntry::default());
+            }
+            if (dirty & 4) != 0 {
+                self.mega_get.fill(crate::abi::MegaGetEntry::default());
+            }
+            if (dirty & 8) != 0 {
+                self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+            }
+            self.caches_dirty = 0;
+        }
     }
 }

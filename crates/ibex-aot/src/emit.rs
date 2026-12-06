@@ -1061,35 +1061,67 @@ fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8) -> Option<
 }
 
 /// Emit a pre-spill fast-leaf attempt for `compact_ics` callsites (zero register spills on hit).
+/// Handles both JS-to-JS fast leaves (when available and `argc <= 3`) and zero-safepoint native,
+/// `CapFast`, and `DataView` leaves via `ibex_try_call_native_or_cap_fast`.
+///
+/// @ref LLP 0007.003#11-pre-spill-zero-safepoint-leaf-helper-ibex_try_call_native_or_cap_fast — pre-spill compact_ics callsite
 #[allow(clippy::too_many_arguments)]
-fn emit_compact_prespill_leaf(
+fn emit_compact_call_site(
     out: &mut String,
     ctx: &EmitCtx<'_>,
-    a0: &str,
-    a1: &str,
-    a2: &str,
+    pc: usize,
+    post_pc: usize,
+    dst: u8,
+    callee_expr: &str,
+    this_expr: &str,
+    arg_exprs: &[String],
+    live_after: RegSet,
     hint: Option<u32>,
-) -> bool {
+) {
     let prefix = ctx.prefix;
-    if let Some(lid) = hint.filter(|id| ctx.hints.dispatch_leaf_set.contains(id)) {
-        let _ = writeln!(out, "      int _fl_hit = 0;");
-        let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT), 1)) {{");
-        let _ = writeln!(out, "          const uint8_t *_fcl = cage + (uint32_t)_cv; uint64_t _fcw; memcpy(&_fcw, _fcl, 8); uint32_t _fcm; memcpy(&_fcm, _fcl + 20, 4);");
-        let _ = writeln!(out, "          if (__builtin_expect((uint8_t)_fcw == CELL_CLOSURE && (uint32_t)(_fcw >> 32) == {lid}u && _fcm == vm->cur_module_id && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid}, 1)) {{");
-        let _ = writeln!(out, "              if (__builtin_expect({prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {a0}, {a1}, {a2}, &_cret), 1)) {{ --budget; _fl_hit = 1; }}");
-        let _ = writeln!(out, "          }}");
-        let _ = writeln!(out, "      }}");
-        return true;
+    let argc = arg_exprs.len();
+    let _ = writeln!(
+        out,
+        "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;"
+    );
+    if argc > 0 {
+        let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", arg_exprs.join(", "));
     }
-    if hint.is_some() {
-        return false;
+    let arg_ptr = if argc == 0 { "NULL" } else { "_ca" };
+    let _ = writeln!(out, "      int _fl_hit = 0, _is_nat = 0;");
+    if argc <= 3 {
+        let a0 = arg_exprs.first().map(String::as_str).unwrap_or("ETAG_UNDEFINED");
+        let a1 = arg_exprs.get(1).map(String::as_str).unwrap_or("ETAG_UNDEFINED");
+        let a2 = arg_exprs.get(2).map(String::as_str).unwrap_or("ETAG_UNDEFINED");
+        if let Some(lid) = hint.filter(|id| ctx.hints.dispatch_leaf_set.contains(id)) {
+            let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT), 1)) {{");
+            let _ = writeln!(out, "          const uint8_t *_fcl = cage + (uint32_t)_cv; uint64_t _fcw; memcpy(&_fcw, _fcl, 8); uint32_t _fcm; memcpy(&_fcm, _fcl + 20, 4);");
+            let _ = writeln!(out, "          if (__builtin_expect((uint8_t)_fcw == CELL_CLOSURE && (uint32_t)(_fcw >> 32) == {lid}u && _fcm == vm->cur_module_id && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid}, 1)) {{");
+            let _ = writeln!(out, "              if (__builtin_expect({prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {a0}, {a1}, {a2}, &_cret), 1)) {{ --budget; _fl_hit = 1; }}");
+            let _ = writeln!(out, "          }}");
+            let _ = writeln!(out, "      }}");
+        } else if hint.is_none() && ctx.has_dispatch_leaves {
+            let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT) && {prefix}_try_fast_leaf_call(vm, cage, fp, _cv, _tv, {a0}, {a1}, {a2}, &_cret), 0)) {{ --budget; _fl_hit = 1; }}");
+        }
     }
-    if ctx.has_dispatch_leaves {
-        let _ = writeln!(out, "      int _fl_hit = 0;");
-        let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT) && {prefix}_try_fast_leaf_call(vm, cage, fp, _cv, _tv, {a0}, {a1}, {a2}, &_cret), 0)) {{ --budget; _fl_hit = 1; }}");
-        return true;
-    }
-    false
+    let _ = writeln!(
+        out,
+        "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ _is_nat = 1; _fl_hit = ibex_try_call_native_or_cap_fast(vm, cage, _cv, _tv, {arg_ptr}, {argc}u, &_cret); }}"
+    );
+    let _ = writeln!(out, "      if (__builtin_expect(!_fl_hit, 0)) {{");
+    let _ = write!(out, "      ");
+    ctx.spill(out, live_after, pc);
+    let _ = writeln!(out, "\n      if (_is_nat) {{");
+    let _ = writeln!(out, "          _cret = ibex_slow_call_native(vm, _cv, _tv, {arg_ptr}, {argc}u);");
+    let _ = writeln!(out, "          RELOAD_BUDGET(); if (__builtin_expect(vm->status != DISPATCH_OK, 0)) {{ if (vm->status == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return vm->status; }}");
+    let _ = writeln!(out, "      }} else {{");
+    let _ = writeln!(out, "          int32_t _cst = {prefix}_compact_call(vm, fp, fm, {pc}u, {post_pc}u, _cv, _tv, {arg_ptr}, {argc}u, {dst}u, &_cret);");
+    let _ = writeln!(out, "          if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
+    let _ = writeln!(out, "          RELOAD_BUDGET(); if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
+    let _ = writeln!(out, "      }}");
+    let _ = write!(out, "      ");
+    ctx.reload(out, live_after);
+    let _ = writeln!(out, " }} r{dst} = _cret; }}");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1110,31 +1142,22 @@ fn emit_call(
     let post_pc = pc + len;
     let this_r = base + 1;
     let hint = resolve_call_hint(ctx, inst_idx, base);
-    if ctx.compact_ics && argc <= 3 {
-        let a0 = if argc >= 1 { format!("r{}", base + 2) } else { "ETAG_UNDEFINED".to_owned() };
-        let a1 = if argc >= 2 { format!("r{}", base + 3) } else { "ETAG_UNDEFINED".to_owned() };
-        let a2 = if argc >= 3 { format!("r{}", base + 4) } else { "ETAG_UNDEFINED".to_owned() };
-        let _ = writeln!(out, "    {{ uint64_t _cv = r{base}, _tv = r{this_r}, _cret = ETAG_UNDEFINED;");
-        let has_pre = emit_compact_prespill_leaf(out, ctx, &a0, &a1, &a2, hint);
-        if has_pre {
-            let _ = writeln!(out, "      if (__builtin_expect(!_fl_hit, 0)) {{");
-        }
-        if argc > 0 {
-            let vals: Vec<String> = (0..argc).map(|i| format!("r{}", (base as usize) + 2 + (i as usize))).collect();
-            let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", vals.join(", "));
-        }
-        let _ = write!(out, "      ");
-        ctx.spill(out, live_after, pc);
-        let arg_ptr = if argc == 0 { "NULL" } else { "_ca" };
-        let _ = writeln!(out, "\n      int32_t _cst = {prefix}_compact_call(vm, fp, fm, {pc}u, {post_pc}u, _cv, _tv, {arg_ptr}, {argc}u, {dst}u, &_cret);");
-        let _ = writeln!(out, "      if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
-        let _ = writeln!(out, "      RELOAD_BUDGET(); if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
-        let _ = write!(out, "      ");
-        ctx.reload(out, live_after);
-        if has_pre {
-            let _ = writeln!(out, " }}");
-        }
-        let _ = writeln!(out, " r{dst} = _cret; }}");
+    if ctx.compact_ics && argc <= 4 {
+        let arg_exprs: Vec<String> = (0..argc)
+            .map(|i| format!("r{}", (base as usize) + 2 + (i as usize)))
+            .collect();
+        emit_compact_call_site(
+            out,
+            ctx,
+            pc,
+            post_pc,
+            dst,
+            &format!("r{base}"),
+            &format!("r{this_r}"),
+            &arg_exprs,
+            live_after,
+            hint,
+        );
         return;
     }
     let _ = writeln!(out, "    {{ int _called = 0; uint64_t _cv = r{base};");
@@ -1290,31 +1313,20 @@ fn emit_direct_call(
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
     let argc = args.len();
-    if ctx.compact_ics && argc <= 3 {
-        let a0 = args.first().map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
-        let a1 = args.get(1).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
-        let a2 = args.get(2).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
-        let _ = writeln!(out, "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;");
-        let has_pre = emit_compact_prespill_leaf(out, ctx, &a0, &a1, &a2, hint);
-        if has_pre {
-            let _ = writeln!(out, "      if (__builtin_expect(!_fl_hit, 0)) {{");
-        }
-        if argc > 0 {
-            let vals: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
-            let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", vals.join(", "));
-        }
-        let _ = write!(out, "      ");
-        ctx.spill(out, live_after, pc);
-        let arg_ptr = if argc == 0 { "NULL" } else { "_ca" };
-        let _ = writeln!(out, "\n      int32_t _cst = {prefix}_compact_call(vm, fp, fm, {pc}u, {post_pc}u, _cv, _tv, {arg_ptr}, {argc}u, {dst}u, &_cret);");
-        let _ = writeln!(out, "      if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
-        let _ = writeln!(out, "      RELOAD_BUDGET(); if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
-        let _ = write!(out, "      ");
-        ctx.reload(out, live_after);
-        if has_pre {
-            let _ = writeln!(out, " }}");
-        }
-        let _ = writeln!(out, " r{dst} = _cret; }}");
+    if ctx.compact_ics && argc <= 4 {
+        let arg_exprs: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
+        emit_compact_call_site(
+            out,
+            ctx,
+            pc,
+            post_pc,
+            dst,
+            callee_expr,
+            this_expr,
+            &arg_exprs,
+            live_after,
+            hint,
+        );
         return;
     }
     let _ = writeln!(out, "    {{ int _called = 0; uint64_t _cv = {callee_expr}, _tv = {this_expr};");

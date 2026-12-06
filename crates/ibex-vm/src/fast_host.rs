@@ -10,7 +10,8 @@
 use crate::abi::{CAP_FAST_F64_1, CAP_FAST_F64_2, CAP_FAST_F64_3, CAP_FAST_F64_4, CapFastEntry};
 use crate::builtins::BuiltinId;
 use crate::cap_table::{CapCallback, CapSlot, CapTableHandle};
-pub use crate::fast_host_desc::{FastLeafRet, StatefulFastLeaf, StatelessFastLeaf};
+pub use crate::fast_host_desc::{FastLeafRet, FastLeafScalarRet, StatefulFastLeaf, StatelessFastLeaf};
+pub use crate::fast_host_str::{BorrowedOptStr, BorrowedStr, StrRet};
 use crate::object::alloc_native_fn;
 use crate::vm::{Vm, VmError};
 use core::ffi::c_void;
@@ -359,6 +360,24 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
         let (val, slot) = self.mint(name, f)?;
         self.vm.set_global(name, val)?;
         Ok(slot)
+    }
+
+    /// Ergonomic helper for inline closures borrowing `&str` from `&mut S` (avoids rustc HRTB
+    /// closure inference limitations; zero host-side `String` allocation).
+    pub fn bind_global_str<F>(&mut self, name: &str, f: F) -> Result<CapSlot, VmError>
+    where
+        F: for<'a> Fn(&'a mut S, &'a str) -> &'a str + 'static,
+    {
+        self.bind_global::<(&'static str,), BorrowedStr, F>(name, f)
+    }
+
+    /// Ergonomic helper for inline closures returning `Option<&str>` borrowed from `&mut S`
+    /// (zero host-side `String` allocation; `None` returns JS `undefined`).
+    pub fn bind_global_opt_str<F>(&mut self, name: &str, f: F) -> Result<CapSlot, VmError>
+    where
+        F: for<'a> Fn(&'a mut S, &'a str) -> Option<&'a str> + 'static,
+    {
+        self.bind_global::<(&'static str,), BorrowedOptStr, F>(name, f)
     }
 
     pub fn mint_f64_1(

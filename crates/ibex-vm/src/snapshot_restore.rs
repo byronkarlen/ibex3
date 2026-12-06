@@ -153,14 +153,7 @@ pub fn restore_snapshot_with_caps(
             enum_cache: None,
         });
     }
-    let shapes = ShapeTable {
-        shapes: shapes_vec,
-        proto_epoch,
-        frozen_empty_shape,
-        mutation_epoch: 0,
-        approx_bytes: 0,
-        charged_bytes: 0,
-    };
+    let shapes = ShapeTable::from_parts(shapes_vec, proto_epoch, frozen_empty_shape);
 
     // 5. Heap regions + externals
     let tpl = r.bytes()?;
