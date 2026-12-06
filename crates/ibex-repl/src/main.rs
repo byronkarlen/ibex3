@@ -12,17 +12,22 @@ use ibex_repl::runtime::{EvalOutcome, Repl, ReplConfig};
 use ibex_repl::transform::SyntaxMode;
 
 static CTRL_C_FLAG: OnceLock<std::sync::Arc<AtomicBool>> = OnceLock::new();
+static CTRL_C_INTERRUPT: OnceLock<ibex_vm::InterruptHandle> = OnceLock::new();
 
 #[cfg(unix)]
 extern "C" fn handle_sigint(_sig: libc::c_int) {
     if let Some(flag) = CTRL_C_FLAG.get() {
         flag.store(true, Ordering::SeqCst);
     }
+    if let Some(handle) = CTRL_C_INTERRUPT.get() {
+        handle.request_abort();
+    }
 }
 
 #[cfg(unix)]
-fn install_sigint_handler(flag: std::sync::Arc<AtomicBool>) {
+fn install_sigint_handler(flag: std::sync::Arc<AtomicBool>, handle: ibex_vm::InterruptHandle) {
     let _ = CTRL_C_FLAG.set(flag);
+    let _ = CTRL_C_INTERRUPT.set(handle);
     unsafe {
         libc::signal(libc::SIGINT, handle_sigint as *const () as libc::sighandler_t);
     }
@@ -58,6 +63,8 @@ fn repl_help() -> &'static str {
        .bytecode <expr>         Compile snippet and print .ibc bytecode summary\n\
        .fuel [n|off]            Show fuel spent or set per-evaluation fuel budget\n\
        .stats                   Show heap & GC statistics\n\
+       .heap                    Show detailed heap memory & GC pause breakdown\n\
+       .profile <expr>          Evaluate expression and report wall time, fuel, and GC delta\n\
        .snapshot <out.ibs>      Save live REPL heap to a relocatable .ibs snapshot\n\
        .clear / .reset          Reset VM, bindings, and module cache\n\
        .exit / .quit            Exit the REPL (or press Ctrl-D)\n\
@@ -328,6 +335,44 @@ fn handle_dot_command(
                 repl.vm.fuel_spent(),
             );
         }
+        ".heap" => {
+            let gs = repl.vm.heap_stats();
+            println!(
+                "heap: charged={} / {} bytes ({:.1}%), minor_gcs={} (max={}us, total={}us), major_gcs={} (max={}us, total={}us)",
+                repl.vm.heap.charged_bytes(),
+                repl.vm.heap.max_heap_bytes,
+                (repl.vm.heap.charged_bytes() as f64 / repl.vm.heap.max_heap_bytes.max(1) as f64)
+                    * 100.0,
+                gs.minor_gc_count,
+                gs.minor_gc_max_us,
+                gs.minor_gc_total_us,
+                gs.major_gc_count,
+                gs.major_gc_max_us,
+                gs.major_gc_total_us,
+            );
+        }
+        ".profile" => {
+            if arg.is_empty() {
+                eprintln!("Usage: .profile <expression>");
+            } else {
+                let fuel0 = repl.vm.fuel_spent();
+                let gs0 = repl.vm.heap_stats();
+                let mem0 = repl.vm.heap.charged_bytes();
+                let t0 = std::time::Instant::now();
+                let outcome = repl.eval(arg);
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let fuel_delta = repl.vm.fuel_spent().saturating_sub(fuel0);
+                let gs1 = repl.vm.heap_stats();
+                let mem1 = repl.vm.heap.charged_bytes();
+                print_eval_outcome(outcome, true);
+                println!(
+                    "profile: elapsed={elapsed_ms:.3}ms fuel={fuel_delta} heap_delta={:+}B minor_gcs={} major_gcs={}",
+                    mem1 as isize - mem0 as isize,
+                    gs1.minor_gc_count.saturating_sub(gs0.minor_gc_count),
+                    gs1.major_gc_count.saturating_sub(gs0.major_gc_count),
+                );
+            }
+        }
         ".snapshot" => {
             if arg.is_empty() {
                 eprintln!("Usage: .snapshot <out.ibs>");
@@ -394,7 +439,7 @@ fn main() {
     };
 
     #[cfg(unix)]
-    install_sigint_handler(repl.interrupt_flag());
+    install_sigint_handler(repl.interrupt_flag(), repl.interrupt_handle());
 
     // Non-interactive `-e` or `<file>` execution (unless `-i` is also given).
     let mut ran_oneshot = false;

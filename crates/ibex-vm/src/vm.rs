@@ -113,124 +113,10 @@ pub struct VmRoots {
     pub web_slots: [Value; 4],
     /// Private atom storing `(signal_id, aborted)` metadata on `AbortSignal` instances (`0` = uninstalled).
     pub abort_signal_atom: u32,
-}
-
-impl RootVisitor for VmRoots {
-    fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
-        // 1. Visit active call frames and the contiguous live prefix of reg_stack.
-        let mut reg_high_water = 0usize;
-        let base_addr = self.reg_stack.as_ptr() as usize;
-        for f in &mut self.frames[..self.active_frames] {
-            v.visit_value(&mut f.closure);
-            v.visit_value(&mut f.this_val);
-            if !f.regs.is_null() {
-                let start = (f.regs as usize - base_addr) / core::mem::size_of::<Value>();
-                let end = start + (f.num_regs as usize);
-                if end > reg_high_water {
-                    reg_high_water = end;
-                }
-            }
-        }
-        let limit = reg_high_water.min(self.reg_stack.len());
-        for slot in &mut self.reg_stack[..limit] {
-            v.visit_value(slot);
-        }
-        // 2. Rust-side temporary GC handles.
-        for h in &mut self.handles {
-            v.visit_value(h);
-        }
-        // 3. Realm intrinsics.
-        self.intrinsics.visit(v);
-        // 4. Cached atom string cells and single-char ASCII string singletons.
-        for c in &mut self.atoms.cells {
-            v.visit_ptr(c);
-        }
-        v.visit_ptr(&mut self.empty_str);
-        v.visit_ptr(&mut self.iter_proto);
-        v.visit_ptr(&mut self.host_slots);
-        for c in self.ascii_chars.iter_mut() {
-            v.visit_ptr(c);
-        }
-        // 5. Lazily materialized module string cells across all loaded modules.
-        for ms in &mut self.mod_strings {
-            for s in ms {
-                v.visit_ptr(s);
-            }
-        }
-        // 6. Pre-materialized object template slots across all loaded modules.
-        for mod_tmpls in &mut self.obj_tmpl_slots {
-            for tmpl in mod_tmpls {
-                for sv in tmpl.iter_mut() {
-                    v.visit_small_value(sv);
-                }
-            }
-        }
-        // 7. Pending exception.
-        v.visit_value(&mut self.pending_exception);
-        // 8. Queued microtasks.
-        for job in &mut self.microtasks {
-            v.visit_value(&mut job.callback);
-            v.visit_value(&mut job.arg);
-            v.visit_ptr(&mut job.child);
-        }
-        // 9. Bound native callbacks: visited on minor GC to evacuate nursery captures;
-        //    during major GC, tracing and retention are driven strictly by live NativeFnCells!
-        if !self.callback_gc.active {
-            for cb in &mut self.bound_callbacks {
-                cb.visit_slots(v);
-            }
-        }
-        for (p, _) in &mut self.proto_root_shapes {
-            v.visit_ptr(p);
-        }
-        // 10. Persistent Tier-3 HostRoot / HostPromise handles.
-        for slot in &mut self.host_roots {
-            if slot.live {
-                v.visit_value(&mut slot.value);
-            }
-        }
-        // 11. Internal Web Core realm bridge slots.
-        for slot in &mut self.web_slots {
-            v.visit_value(slot);
-        }
-    }
-
-    fn begin_major_gc(&mut self) {
-        self.cap_table.begin_gc_mark();
-        self.callback_gc.begin(
-            &mut self.bound_callbacks,
-            &mut self.promise_settled,
-            &mut self.combinator_remaining,
-            &mut self.settled_pins,
-            &mut self.counter_pins,
-        );
-    }
-
-    fn on_live_native_fn(
-        &mut self,
-        builtin_id: u32,
-        bound_cap: &mut u32,
-        visitor: &mut dyn SlotVisitor,
-    ) {
-        self.callback_gc
-            .on_live_native_fn(builtin_id, bound_cap, visitor);
-    }
-
-    fn on_live_host_cap(&mut self, slot: u32, aux: u16) {
-        self.cap_table.mark_live(slot, aux);
-    }
-
-    fn finish_major_gc(&mut self, commit: bool) {
-        if commit {
-            self.cap_table.sweep_unmarked();
-        }
-        self.callback_gc.finish(
-            commit,
-            &mut self.bound_callbacks,
-            &mut self.promise_settled,
-            &mut self.combinator_remaining,
-        );
-    }
+    /// Bounded GC-traced list of rejected `Promise` cells with zero attached handlers.
+    ///
+    /// @ref LLP 0014.000#23-bounded-deterministic-unhandled-promise-rejection-tracking — bounded unhandled rejections
+    pub unhandled_rejections: Vec<HeapPtr32>,
 }
 
 include!("vm_config.rs");
@@ -312,6 +198,15 @@ pub struct Vm {
     pub(crate) regexp_scratch: Option<crate::regexp_exec::ExecScratch>,
     pub(crate) external_natives: Vec<crate::host::ExternalNativeEntry>,
     pub(crate) join: crate::array_generic::JoinState,
+    pub(crate) interrupt_handle: Option<crate::interrupt::InterruptHandle>,
+    pub(crate) interrupted_abort: bool,
+    pub(crate) allow_pause_active: bool,
+    pub(crate) last_pause_reason: Option<crate::interrupt::PauseReason>,
+    pub(crate) last_throw_frames: Vec<crate::inspect_hooks::RawFrame>,
+    pub(crate) last_throw_exc_bits: u64,
+    pub(crate) last_stop_context: Option<crate::diagnostics::StopContext>,
+    pub(crate) unhandled_rejections_overflow: usize,
+    pub console_state: crate::console::ConsoleState,
 }
 
 impl Vm {
@@ -434,6 +329,7 @@ impl Vm {
                 host_slots: HeapPtr32::NULL,
                 web_slots: [Value::UNDEFINED; 4],
                 abort_signal_atom: 0,
+                unhandled_rejections: Vec::new(),
             },
             shapes: ShapeTable {
                 shapes: Vec::new(),
@@ -511,6 +407,15 @@ impl Vm {
                 })
                 .collect(),
             join: crate::array_generic::JoinState::default(),
+            interrupt_handle: None,
+            interrupted_abort: false,
+            allow_pause_active: false,
+            last_pause_reason: None,
+            last_throw_frames: Vec::new(),
+            last_throw_exc_bits: 0,
+            last_stop_context: None,
+            unhandled_rejections_overflow: 0,
+            console_state: crate::console::ConsoleState::default(),
         })
     }
 
@@ -639,15 +544,19 @@ impl Vm {
     #[inline(always)]
     pub fn sync_state_from_heap(&mut self) {
         self.state.nursery_ptr = self.heap.nursery_ptr;
-        let rem = self
-            .heap
-            .max_heap_bytes
-            .saturating_sub(self.heap.charged_bytes());
-        self.state.nursery_end = self.heap.nursery_end.min(
-            self.heap
-                .nursery_ptr
-                .saturating_add(rem.min(u32::MAX as usize) as u32),
-        );
+        if self.heap.is_poisoned() {
+            self.state.nursery_end = self.heap.nursery_ptr;
+        } else {
+            let rem = self
+                .heap
+                .max_heap_bytes
+                .saturating_sub(self.heap.charged_bytes());
+            self.state.nursery_end = self.heap.nursery_end.min(
+                self.heap
+                    .nursery_ptr
+                    .saturating_add(rem.min(u32::MAX as usize) as u32),
+            );
+        }
         self.state.cage_base = self.heap.cage_base();
         self.state.global_obj = self.roots.intrinsics.global_obj;
         self.state.object_proto = self.roots.intrinsics.object_proto;
@@ -766,7 +675,12 @@ impl Vm {
         let ptr = self
             .heap
             .alloc_gc(size, &mut self.roots)
-            .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
+            .inspect_err(|_| {
+                self.state.nursery_ptr = self.heap.nursery_ptr;
+                if self.heap.is_poisoned() {
+                    self.state.nursery_end = self.heap.nursery_ptr;
+                }
+            })?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             // Invalidate any prototype-holder PIC entries whose HeapPtr32 moved during GC.
             self.shapes.bump_proto_epoch();
@@ -1103,7 +1017,23 @@ impl Vm {
     pub fn run_module(&mut self, ibc_bytes: Vec<u8>) -> Result<Value, VmError> {
         match self.run_module_stepped(ibc_bytes)? {
             RunOutcome::Completed(v) => Ok(v),
-            RunOutcome::OutOfFuel => Err(VmError::BudgetExceeded),
+            RunOutcome::OutOfFuel => {
+                if self.last_stop_context.is_none() {
+                    let reason = if self.last_pause_reason
+                        == Some(crate::interrupt::PauseReason::Interrupt)
+                    {
+                        crate::diagnostics::StopReason::Interrupted
+                    } else {
+                        crate::diagnostics::StopReason::OutOfFuel
+                    };
+                    self.record_stop_context(reason);
+                }
+                // Non-resumable `run_module`: abandon paused continuation so `active_frames` returns to 0
+                // and subsequent `reset_from_template` / `checkpoint` / `eval` calls see a clean VM.
+                self.roots.microtasks.clear();
+                self.clear_paused_turn();
+                Err(VmError::BudgetExceeded)
+            }
         }
     }
 
@@ -1330,7 +1260,7 @@ impl Vm {
                 dst_reg: 0,
                 call_len: 0,
                 argc: args.len() as u32,
-                pad: 0,
+                mod_id,
             };
         }
         if self.profiler.is_some() {
@@ -1354,16 +1284,31 @@ impl Vm {
             self.settle_fuel_slice();
             self.nested_rust_depth += 1;
         }
+        let prev_allow_pause = self.allow_pause_active;
+        self.allow_pause_active = allow_pause && prev_active == 0;
         let mut budget = self.take_fuel_slice();
         if budget == 0 && self.nested_rust_depth > 0 {
             budget = self.take_overdraw_slice();
         }
         if budget == 0 {
-            if allow_pause && prev_active == 0 && !self.overdraw_exceeded && !self.timed_out {
+            self.allow_pause_active = prev_allow_pause;
+            if allow_pause
+                && prev_active == 0
+                && !self.overdraw_exceeded
+                && !self.timed_out
+                && !self.interrupted_abort
+            {
+                if self.last_pause_reason.is_none() {
+                    self.last_pause_reason = Some(crate::interrupt::PauseReason::OutOfFuel);
+                }
                 self.state.cur_ip = code_ptr;
                 self.state.paused_regs = regs_ptr;
                 self.state.paused_ics = ics_ptr;
                 return Ok(RunOutcome::OutOfFuel);
+            }
+            if self.last_stop_context.is_none() {
+                let reason = self.classify_budget_stop_reason();
+                self.record_stop_context(reason);
             }
             if prev_active > 0 {
                 self.nested_rust_depth -= 1;
@@ -1406,6 +1351,7 @@ impl Vm {
         } else {
             unsafe { ibex_dispatch_enter(state_ptr, code_ptr, regs_ptr, cage_ptr, ics_ptr, budget) }
         };
+        self.allow_pause_active = prev_allow_pause;
         self.settle_fuel_slice();
         self.sync_heap_from_state();
         if self.profiler.is_some() {
@@ -1420,9 +1366,27 @@ impl Vm {
             && prev_active == 0
             && !self.overdraw_exceeded
             && !self.timed_out
+            && !self.interrupted_abort
         {
+            if self.last_pause_reason.is_none() {
+                self.last_pause_reason = Some(crate::interrupt::PauseReason::OutOfFuel);
+            }
             self.pause_pending = false;
             return Ok(RunOutcome::OutOfFuel);
+        }
+
+        if status == DISPATCH_THROW
+            && (self.last_throw_frames.is_empty()
+                || self.last_throw_exc_bits != self.state.exception.raw())
+        {
+            let exc = self.state.exception;
+            self.capture_throw_frames(exc);
+        } else if status == DISPATCH_BUDGET && self.last_stop_context.is_none() {
+            let reason = self.classify_budget_stop_reason();
+            self.record_stop_context(reason);
+        } else if status == DISPATCH_OOM && self.last_stop_context.is_none() {
+            let src = self.classify_oom_source();
+            self.record_stop_context(crate::diagnostics::StopReason::Oom(src));
         }
 
         self.roots.active_frames = prev_active;

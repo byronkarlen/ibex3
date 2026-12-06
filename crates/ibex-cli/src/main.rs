@@ -2,22 +2,40 @@
 //!
 //! @ref LLP 0001#3-core-vm-architecture — minimal runtime binary
 //! @ref LLP 0003#5-relocatable-offset32-snapshots-cratesibex-vmsrcsnapshotrs — CLI snapshot save/restore
+//! @ref LLP 0014.001#24-hardened-ibex3--ibex3c-clis — strict flags, semantic exit codes, --json, --describe
 
-use ibex_vm::{Vm, VmConfig, restore_snapshot, save_snapshot};
+mod json_out;
+
+use ibex_vm::{
+    HostClock, HostConsole, HostRng, InspectFormatOptions, StopReason, Vm, VmConfig, VmError,
+    format_inspect, restore_snapshot, save_snapshot,
+};
+use json_out::{
+    BoundedLogBuffer, CliErrorPayload, JsonReport, render_json_report, render_realm_human,
+};
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::process;
-use std::time::Instant;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
+
+const MAX_STDIN_IBC_BYTES: usize = 64 * 1024 * 1024;
+
+// Semantic exit codes (LLP 0014.001 §2.4)
+const EXIT_OK: i32 = 0;
+const EXIT_THROWN: i32 = 1;
+const EXIT_USAGE_OR_IO: i32 = 2;
+const EXIT_FUEL: i32 = 3;
+const EXIT_TIMEOUT_OR_INTERRUPT: i32 = 4;
+const EXIT_OOM: i32 = 5;
+const EXIT_CAP_DENIED: i32 = 6;
 
 fn usage() -> &'static str {
-    #[cfg(feature = "inspect")]
-    {
-        "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--no-lockdown] [--allow-eval] [--fuel <n>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [--cpu-profile <out.cpuprofile>] [--fuel-profile <out.folded>] [--heap-snapshot <out.heapsnapshot>] [<file.ibc>]"
-    }
-    #[cfg(not(feature = "inspect"))]
-    {
-        "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--no-lockdown] [--allow-eval] [--fuel <n>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [<file.ibc>]"
-    }
+    "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--stats-detail] [--json] [--describe] [--no-lockdown] [--allow-eval] [--web-core] [--fuel <n>] [--timeout-ms <ms>] [--max-heap-mb <n>] [--now-ms <i64>] [--seed <u64>] [--tz <minutes>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [--cpu-profile <out.cpuprofile>] [--fuel-profile <out.folded>] [--heap-snapshot <out.heapsnapshot>] [<file.ibc> | -]"
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -29,10 +47,17 @@ struct CliOptions {
     print_result: bool,
     print_boot_ms: bool,
     print_fuel: bool,
+    json_output: bool,
+    describe: bool,
     fuel_budget: Option<u64>,
+    timeout_ms: Option<u64>,
     max_heap_mb: Option<usize>,
+    now_ms: Option<i64>,
+    seed: Option<u64>,
+    tz_minutes: Option<i32>,
     no_lockdown: bool,
     allow_eval: bool,
+    web_core: bool,
     print_stats: bool,
     stats_detail: bool,
     #[cfg(feature = "inspect")]
@@ -50,9 +75,26 @@ enum CliAction {
     Run(CliOptions),
 }
 
-fn parse_fuel_value(raw: &str) -> Result<u64, String> {
+fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64, String> {
     raw.parse::<u64>()
-        .map_err(|e| format!("invalid --fuel value {raw:?}: {e}"))
+        .map_err(|e| format!("invalid {flag} value {raw:?}: {e}"))
+}
+
+fn parse_i64_flag(flag: &str, raw: &str) -> Result<i64, String> {
+    raw.parse::<i64>()
+        .map_err(|e| format!("invalid {flag} value {raw:?}: {e}"))
+}
+
+fn parse_tz_minutes(raw: &str) -> Result<i32, String> {
+    let mins = raw
+        .parse::<i32>()
+        .map_err(|e| format!("invalid --tz value {raw:?}: {e}"))?;
+    if !(-840..=840).contains(&mins) {
+        return Err(format!(
+            "invalid --tz value {mins}: must be in -840..=840 minutes"
+        ));
+    }
+    Ok(mins)
 }
 
 fn parse_max_heap_mb(raw: &str) -> Result<usize, String> {
@@ -67,15 +109,36 @@ fn parse_max_heap_mb(raw: &str) -> Result<usize, String> {
     Ok(mb)
 }
 
+fn take_flag_value<'a>(flag: &str, args: &'a [String], i: &mut usize) -> Result<&'a str, String> {
+    if *i + 1 >= args.len() {
+        return Err(format!("{flag} requires a value"));
+    }
+    *i += 1;
+    Ok(args[*i].as_str())
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut opts = CliOptions::default();
-
     let mut i = 0;
+    let mut end_of_flags = false;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        if end_of_flags {
+            if opts.path.is_some() {
+                return Err(format!("unexpected extra positional argument {arg:?}"));
+            }
+            opts.path = Some(arg.to_string());
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--" => end_of_flags = true,
+            "-h" | "--help" => return Ok(CliAction::Help),
             "--print-result" => opts.print_result = true,
             "--print-boot-ms" => opts.print_boot_ms = true,
             "--print-fuel" => opts.print_fuel = true,
+            "--json" => opts.json_output = true,
+            "--describe" => opts.describe = true,
             "--no-lockdown" => opts.no_lockdown = true,
             "--allow-eval" => opts.allow_eval = true,
             "--stats" => opts.print_stats = true,
@@ -83,60 +146,79 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 opts.print_stats = true;
                 opts.stats_detail = true;
             }
-            "--fuel" => {
-                if i + 1 >= args.len() {
-                    return Err("--fuel requires an unsigned integer value".to_string());
+            "--web-core" => {
+                #[cfg(feature = "web-core")]
+                {
+                    opts.web_core = true;
                 }
-                i += 1;
-                opts.fuel_budget = Some(parse_fuel_value(&args[i])?);
+                #[cfg(not(feature = "web-core"))]
+                {
+                    return Err(
+                        "--web-core requires building ibex3 with `--features web-core`".to_string(),
+                    );
+                }
             }
-            arg if arg.starts_with("--fuel=") => {
-                let raw = &arg["--fuel=".len()..];
-                opts.fuel_budget = Some(parse_fuel_value(raw)?);
+            "--fuel" => {
+                let raw = take_flag_value("--fuel", args, &mut i)?;
+                opts.fuel_budget = Some(parse_u64_flag("--fuel", raw)?);
+            }
+            a if a.starts_with("--fuel=") => {
+                opts.fuel_budget = Some(parse_u64_flag("--fuel", &a["--fuel=".len()..])?);
+            }
+            "--timeout-ms" => {
+                let raw = take_flag_value("--timeout-ms", args, &mut i)?;
+                opts.timeout_ms = Some(parse_u64_flag("--timeout-ms", raw)?);
+            }
+            a if a.starts_with("--timeout-ms=") => {
+                opts.timeout_ms = Some(parse_u64_flag("--timeout-ms", &a["--timeout-ms=".len()..])?);
             }
             "--max-heap-mb" => {
-                if i + 1 >= args.len() {
-                    return Err("--max-heap-mb requires an integer in 1..=2047".to_string());
-                }
-                i += 1;
-                opts.max_heap_mb = Some(parse_max_heap_mb(&args[i])?);
-            }
-            arg if arg.starts_with("--max-heap-mb=") => {
-                let raw = &arg["--max-heap-mb=".len()..];
+                let raw = take_flag_value("--max-heap-mb", args, &mut i)?;
                 opts.max_heap_mb = Some(parse_max_heap_mb(raw)?);
             }
+            a if a.starts_with("--max-heap-mb=") => {
+                opts.max_heap_mb = Some(parse_max_heap_mb(&a["--max-heap-mb=".len()..])?);
+            }
+            "--now-ms" => {
+                let raw = take_flag_value("--now-ms", args, &mut i)?;
+                opts.now_ms = Some(parse_i64_flag("--now-ms", raw)?);
+            }
+            a if a.starts_with("--now-ms=") => {
+                opts.now_ms = Some(parse_i64_flag("--now-ms", &a["--now-ms=".len()..])?);
+            }
+            "--seed" => {
+                let raw = take_flag_value("--seed", args, &mut i)?;
+                opts.seed = Some(parse_u64_flag("--seed", raw)?);
+            }
+            a if a.starts_with("--seed=") => {
+                opts.seed = Some(parse_u64_flag("--seed", &a["--seed=".len()..])?);
+            }
+            "--tz" => {
+                let raw = take_flag_value("--tz", args, &mut i)?;
+                opts.tz_minutes = Some(parse_tz_minutes(raw)?);
+            }
+            a if a.starts_with("--tz=") => {
+                opts.tz_minutes = Some(parse_tz_minutes(&a["--tz=".len()..])?);
+            }
             "--load-snapshot" | "--snapshot" => {
-                if i + 1 >= args.len() {
-                    return Err(format!("{} requires a snapshot file path", args[i]));
-                }
-                i += 1;
-                opts.load_snap = Some(args[i].clone());
+                let raw = take_flag_value(arg, args, &mut i)?;
+                opts.load_snap = Some(raw.to_string());
             }
             "--save-snapshot" => {
-                if i + 1 >= args.len() {
-                    return Err("--save-snapshot requires a snapshot file path".to_string());
-                }
-                i += 1;
-                opts.save_snap = Some(args[i].clone());
+                let raw = take_flag_value("--save-snapshot", args, &mut i)?;
+                opts.save_snap = Some(raw.to_string());
             }
             "--call" => {
-                if i + 1 >= args.len() {
-                    return Err("--call requires a global function name".to_string());
-                }
-                i += 1;
-                opts.call_entry = Some(args[i].clone());
+                let raw = take_flag_value("--call", args, &mut i)?;
+                opts.call_entry = Some(raw.to_string());
             }
             #[cfg(feature = "inspect")]
             "--cpu-profile" => {
-                if i + 1 >= args.len() {
-                    return Err("--cpu-profile requires an output file path".to_string());
-                }
-                i += 1;
-                opts.cpu_profile = Some(args[i].clone());
+                opts.cpu_profile = Some(take_flag_value("--cpu-profile", args, &mut i)?.to_string());
             }
             #[cfg(feature = "inspect")]
-            arg if arg.starts_with("--cpu-profile=") => {
-                let raw = &arg["--cpu-profile=".len()..];
+            a if a.starts_with("--cpu-profile=") => {
+                let raw = &a["--cpu-profile=".len()..];
                 if raw.is_empty() {
                     return Err("--cpu-profile requires an output file path".to_string());
                 }
@@ -144,15 +226,12 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             #[cfg(feature = "inspect")]
             "--fuel-profile" => {
-                if i + 1 >= args.len() {
-                    return Err("--fuel-profile requires an output file path".to_string());
-                }
-                i += 1;
-                opts.fuel_profile = Some(args[i].clone());
+                opts.fuel_profile =
+                    Some(take_flag_value("--fuel-profile", args, &mut i)?.to_string());
             }
             #[cfg(feature = "inspect")]
-            arg if arg.starts_with("--fuel-profile=") => {
-                let raw = &arg["--fuel-profile=".len()..];
+            a if a.starts_with("--fuel-profile=") => {
+                let raw = &a["--fuel-profile=".len()..];
                 if raw.is_empty() {
                     return Err("--fuel-profile requires an output file path".to_string());
                 }
@@ -160,15 +239,12 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             #[cfg(feature = "inspect")]
             "--heap-snapshot" => {
-                if i + 1 >= args.len() {
-                    return Err("--heap-snapshot requires an output file path".to_string());
-                }
-                i += 1;
-                opts.heap_snapshot = Some(args[i].clone());
+                opts.heap_snapshot =
+                    Some(take_flag_value("--heap-snapshot", args, &mut i)?.to_string());
             }
             #[cfg(feature = "inspect")]
-            arg if arg.starts_with("--heap-snapshot=") => {
-                let raw = &arg["--heap-snapshot=".len()..];
+            a if a.starts_with("--heap-snapshot=") => {
+                let raw = &a["--heap-snapshot=".len()..];
                 if raw.is_empty() {
                     return Err("--heap-snapshot requires an output file path".to_string());
                 }
@@ -176,49 +252,212 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             #[cfg(not(feature = "inspect"))]
             flag @ ("--cpu-profile" | "--fuel-profile" | "--heap-snapshot") => {
-                return Err(format!("{flag} requires building ibex3 with `--features inspect`"));
+                return Err(format!(
+                    "{flag} requires building ibex3 with `--features inspect`"
+                ));
             }
             #[cfg(not(feature = "inspect"))]
-            arg if arg.starts_with("--cpu-profile=")
-                || arg.starts_with("--fuel-profile=")
-                || arg.starts_with("--heap-snapshot=") =>
+            a if a.starts_with("--cpu-profile=")
+                || a.starts_with("--fuel-profile=")
+                || a.starts_with("--heap-snapshot=") =>
             {
-                let flag = arg.split('=').next().unwrap_or(arg);
-                return Err(format!("{flag} requires building ibex3 with `--features inspect`"));
+                let flag = a.split('=').next().unwrap_or(a);
+                return Err(format!(
+                    "{flag} requires building ibex3 with `--features inspect`"
+                ));
             }
-            "-h" | "--help" => return Ok(CliAction::Help),
-            other => {
-                if opts.path.is_none() {
-                    opts.path = Some(other.to_string());
+            "-" => {
+                if opts.path.is_some() {
+                    return Err("unexpected extra positional argument \"-\"".to_string());
                 }
+                opts.path = Some("-".to_string());
+            }
+            unknown if unknown.starts_with('-') => {
+                return Err(format!("unknown option {unknown:?}"));
+            }
+            positional => {
+                if opts.path.is_some() {
+                    return Err(format!(
+                        "unexpected extra positional argument {positional:?}"
+                    ));
+                }
+                opts.path = Some(positional.to_string());
             }
         }
         i += 1;
     }
 
-    if opts.path.is_none() && opts.load_snap.is_none() {
+    if opts.path.is_none() && opts.load_snap.is_none() && !opts.describe {
         return Err(usage().to_string());
     }
     Ok(CliAction::Run(opts))
 }
 
+fn make_seeded_rng(seed: u64) -> HostRng {
+    let init = if seed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        seed
+    };
+    let state = Arc::new(AtomicU64::new(init));
+    HostRng::from_next_u64(move || {
+        let mut x = state.load(Ordering::Relaxed);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        state.store(x, Ordering::Relaxed);
+        x
+    })
+}
+
+fn read_input_bytes(path: &str) -> Result<Vec<u8>, String> {
+    if path == "-" {
+        let mut buf = Vec::new();
+        let stdin = std::io::stdin();
+        let mut handle = stdin.lock().take((MAX_STDIN_IBC_BYTES + 1) as u64);
+        handle
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        if buf.len() > MAX_STDIN_IBC_BYTES {
+            return Err(format!(
+                "stdin bytecode exceeds {MAX_STDIN_IBC_BYTES} byte limit"
+            ));
+        }
+        Ok(buf)
+    } else {
+        fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))
+    }
+}
+
+fn classify_vm_error(vm: &Vm, err: &VmError) -> (i32, CliErrorPayload, String) {
+    match err {
+        VmError::Thrown(_) => {
+            let report = vm.inspect_pending_exception();
+            let code = if report.is_cap_denied() {
+                EXIT_CAP_DENIED
+            } else {
+                EXIT_THROWN
+            };
+            let human = report.format_with_stack();
+            (code, CliErrorPayload::Thrown(report), human)
+        }
+        VmError::BudgetExceeded => {
+            if let Some(ctx) = vm.last_stop_context() {
+                let code = match ctx.reason {
+                    StopReason::DeadlineExceeded | StopReason::Interrupted => {
+                        EXIT_TIMEOUT_OR_INTERRUPT
+                    }
+                    _ => EXIT_FUEL,
+                };
+                let human = ctx.format_summary();
+                (code, CliErrorPayload::Stop(ctx.clone()), human)
+            } else {
+                let code = if vm.timed_out() || vm.interrupted_abort() {
+                    EXIT_TIMEOUT_OR_INTERRUPT
+                } else {
+                    EXIT_FUEL
+                };
+                let reason = if vm.timed_out() {
+                    "deadline_exceeded"
+                } else if vm.interrupted_abort() {
+                    "interrupted"
+                } else {
+                    "out_of_fuel"
+                };
+                let msg = err.to_string();
+                (
+                    code,
+                    CliErrorPayload::Simple {
+                        kind: "stop",
+                        reason,
+                        message: msg.clone(),
+                    },
+                    msg,
+                )
+            }
+        }
+        VmError::OutOfMemory => {
+            if let Some(ctx) = vm.last_stop_context() {
+                let human = ctx.format_summary();
+                (EXIT_OOM, CliErrorPayload::Stop(ctx.clone()), human)
+            } else {
+                let msg = err.to_string();
+                (
+                    EXIT_OOM,
+                    CliErrorPayload::Simple {
+                        kind: "stop",
+                        reason: "out_of_memory",
+                        message: msg.clone(),
+                    },
+                    msg,
+                )
+            }
+        }
+        VmError::Verify(msg) => (
+            EXIT_USAGE_OR_IO,
+            CliErrorPayload::Simple {
+                kind: "verify",
+                reason: "verify_error",
+                message: msg.clone(),
+            },
+            format!("bytecode verification failed: {msg}"),
+        ),
+        VmError::Internal(msg) => (
+            EXIT_THROWN,
+            CliErrorPayload::Simple {
+                kind: "internal",
+                reason: "internal_error",
+                message: msg.clone(),
+            },
+            format!("internal error: {msg}"),
+        ),
+    }
+}
+
+fn emit_simple_failure(json_output: bool, exit_code: i32, kind: &'static str, message: String) -> ! {
+    if json_output {
+        let rep = JsonReport {
+            ok: false,
+            exit_code,
+            result: None,
+            error: Some(CliErrorPayload::Simple {
+                kind,
+                reason: kind,
+                message,
+            }),
+            unhandled_rejections: Vec::new(),
+            unhandled_rejections_overflow: 0,
+            logs: Vec::new(),
+            logs_truncated: false,
+            fuel_spent: 0,
+            boot_ms: 0.0,
+            heap_charged_bytes: 0,
+            max_heap_bytes: 0,
+            heap_stats: None,
+            realm: None,
+        };
+        println!("{}", render_json_report(&rep));
+    } else if message == usage() {
+        eprintln!("{message}");
+    } else {
+        eprintln!("ibex3: {message}");
+        if kind == "cli" {
+            eprintln!("{}", usage());
+        }
+    }
+    process::exit(exit_code);
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    let wants_json = args.iter().any(|a| a == "--json");
     let opts = match parse_cli_args(&args) {
         Ok(CliAction::Help) => {
             eprintln!("{}", usage());
-            process::exit(0);
+            process::exit(EXIT_OK);
         }
         Ok(CliAction::Run(opts)) => opts,
-        Err(msg) => {
-            if msg == usage() {
-                eprintln!("{msg}");
-            } else {
-                eprintln!("ibex3: {msg}");
-                eprintln!("{}", usage());
-            }
-            process::exit(2);
-        }
+        Err(msg) => emit_simple_failure(wants_json, EXIT_USAGE_OR_IO, "cli", msg),
     };
 
     let CliOptions {
@@ -229,10 +468,17 @@ fn main() {
         print_result,
         print_boot_ms,
         print_fuel,
+        json_output,
+        describe,
         fuel_budget,
+        timeout_ms,
         max_heap_mb,
+        now_ms,
+        seed,
+        tz_minutes,
         no_lockdown,
         allow_eval,
+        web_core,
         print_stats,
         stats_detail,
         #[cfg(feature = "inspect")]
@@ -243,6 +489,7 @@ fn main() {
         heap_snapshot,
     } = opts;
 
+    let log_buf = Arc::new(Mutex::new(BoundedLogBuffer::default()));
     let mut cfg = VmConfig::default();
     if no_lockdown {
         cfg.lockdown = false;
@@ -256,40 +503,85 @@ fn main() {
     if let Some(mb) = max_heap_mb {
         cfg.max_heap_bytes = mb.saturating_mul(1024 * 1024);
     }
+    if let Some(ms) = now_ms {
+        cfg.host_env.clock = HostClock::Fixed(ms);
+        cfg.host_env.time_origin_ms = Some(ms as f64);
+    }
+    if let Some(tz) = tz_minutes {
+        cfg.host_env.tz_offset_minutes = tz;
+    }
+    if let Some(s) = seed {
+        cfg.host_env.rng = Some(make_seeded_rng(s));
+    }
+    if json_output {
+        let buf_clone = log_buf.clone();
+        cfg.host_env.console = Some(HostConsole::new(move |level, msg| {
+            buf_clone.lock().unwrap().push(level, msg);
+        }));
+    }
 
     let boot_t0 = Instant::now();
     let mut vm = if let Some(ref snap_path) = load_snap {
         let snap_bytes = match fs::read(snap_path) {
             Ok(b) => b,
-            Err(e) => {
-                eprintln!("ibex3: failed to read snapshot {snap_path}: {e}");
-                process::exit(1);
-            }
+            Err(e) => emit_simple_failure(
+                json_output,
+                EXIT_USAGE_OR_IO,
+                "io",
+                format!("failed to read snapshot {snap_path}: {e}"),
+            ),
         };
-        let restored = if !no_lockdown && !allow_eval && fuel_budget.is_none() {
+        let restored = if !no_lockdown
+            && !allow_eval
+            && fuel_budget.is_none()
+            && now_ms.is_none()
+            && seed.is_none()
+            && tz_minutes.is_none()
+            && !json_output
+        {
             Vm::from_snapshot(&snap_bytes, cfg.max_heap_bytes)
         } else {
             restore_snapshot(&snap_bytes, cfg)
         };
         match restored {
             Ok(v) => v,
-            Err(e) => {
-                eprintln!("ibex3: failed to restore snapshot: {e}");
-                process::exit(1);
-            }
+            Err(e) => emit_simple_failure(
+                json_output,
+                EXIT_USAGE_OR_IO,
+                "verify",
+                format!("failed to restore snapshot: {e}"),
+            ),
         }
     } else {
         match Vm::new(cfg) {
             Ok(v) => v,
-            Err(e) => {
-                eprintln!("ibex3: failed to initialize VM: {e}");
-                process::exit(1);
-            }
+            Err(e) => emit_simple_failure(
+                json_output,
+                EXIT_OOM,
+                "init",
+                format!("failed to initialize VM: {e}"),
+            ),
         }
     };
     if stats_detail {
         vm.slow_stats.detail = true;
     }
+    if let Some(s) = seed {
+        vm.rng_state = if s == 0 { 0x9e37_79b9_7f4a_7c15 } else { s };
+    }
+    #[cfg(feature = "web-core")]
+    if web_core
+        && let Err(e) = ibex_web_core::install(&mut vm)
+    {
+        emit_simple_failure(
+            json_output,
+            EXIT_THROWN,
+            "init",
+            format!("failed to install web-core: {e}"),
+        );
+    }
+    #[cfg(not(feature = "web-core"))]
+    let _ = web_core;
     #[cfg(feature = "eval")]
     {
         vm.eval_compiler = Some(Box::new(|vm, src| {
@@ -316,93 +608,139 @@ fn main() {
         }
     }
 
+    if let Some(ms) = timeout_ms {
+        vm.set_deadline(Some(Instant::now() + Duration::from_millis(ms)));
+    }
+
     let mut last_val = ibex_value::Value::UNDEFINED;
-    let mut exit_code = 0i32;
+    let mut exit_code = EXIT_OK;
+    let mut error_payload: Option<CliErrorPayload> = None;
+
     if let Some(ref file_path) = path {
-        let bytes = match fs::read(file_path) {
+        let bytes = match read_input_bytes(file_path) {
             Ok(b) => b,
-            Err(e) => {
-                eprintln!("ibex3: failed to read {file_path}: {e}");
-                process::exit(1);
-            }
+            Err(e) => emit_simple_failure(json_output, EXIT_USAGE_OR_IO, "io", e),
         };
         match vm.run_module(bytes) {
             Ok(v) => {
                 if let Some(reason) = vm.promise_rejection(v) {
-                    eprintln!("ibex3: uncaught rejection: {}", vm.format_value(reason));
-                    exit_code = 1;
+                    let rep = vm.inspect_thrown(reason);
+                    if !json_output {
+                        eprintln!("ibex3: uncaught rejection: {}", rep.format_with_stack());
+                    }
+                    exit_code = if rep.is_cap_denied() {
+                        EXIT_CAP_DENIED
+                    } else {
+                        EXIT_THROWN
+                    };
+                    error_payload = Some(CliErrorPayload::Thrown(rep));
                 } else {
                     last_val = v;
                 }
             }
             Err(e) => {
-                eprintln!("ibex3: {e}");
-                exit_code = 1;
+                let (code, payload, human) = classify_vm_error(&vm, &e);
+                if !json_output {
+                    eprintln!("ibex3: {human}");
+                }
+                exit_code = code;
+                error_payload = Some(payload);
             }
         }
     }
     let boot_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
 
-    if exit_code == 0
+    if exit_code == EXIT_OK
         && let Some(ref fn_name) = call_entry
     {
         match vm.call_global(fn_name, &[]) {
             Ok(v) => last_val = v,
             Err(e) => {
-                eprintln!("ibex3: {e}");
-                exit_code = 1;
+                let (code, payload, human) = classify_vm_error(&vm, &e);
+                if !json_output {
+                    eprintln!("ibex3: {human}");
+                }
+                exit_code = code;
+                error_payload = Some(payload);
             }
         }
     }
 
+    // Drain any unhandled Promise rejections recorded during the turn.
+    let (raw_unhandled, unhandled_overflow) = vm.take_unhandled_rejections();
+    let unhandled_reports: Vec<ibex_vm::ThrownReport> = raw_unhandled
+        .into_iter()
+        .map(|v| vm.inspect_thrown(v))
+        .collect();
+    if exit_code == EXIT_OK && (!unhandled_reports.is_empty() || unhandled_overflow > 0) {
+        if !json_output {
+            for rep in &unhandled_reports {
+                eprintln!(
+                    "ibex3: unhandled promise rejection: {}",
+                    rep.format_with_stack()
+                );
+            }
+            if unhandled_overflow > 0 {
+                eprintln!(
+                    "ibex3: ... and {unhandled_overflow} more unhandled promise rejections"
+                );
+            }
+        }
+        exit_code = if unhandled_reports.iter().any(|r| r.is_cap_denied()) {
+            EXIT_CAP_DENIED
+        } else {
+            EXIT_THROWN
+        };
+    }
+
+    // Format result string BEFORE any major-GC snapshot export so `last_val` is never read stale!
+    let preformatted_result = if exit_code == EXIT_OK && (path.is_some() || call_entry.is_some()) {
+        Some(format_inspect(&vm, last_val, &InspectFormatOptions::console()))
+    } else {
+        None
+    };
+
     #[cfg(feature = "inspect")]
     {
         if let Some(mut prof) = ibex_inspect::Profiler::detach(&mut vm) {
-            if let Some(ref cpu_path) = cpu_profile {
-                match fs::File::create(cpu_path).and_then(|mut f| prof.write_cpuprofile(&mut f)) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        eprintln!("ibex3: failed to write CPU profile {cpu_path}: {e}");
-                        exit_code = 1;
-                    }
+            if let Some(ref cpu_path) = cpu_profile
+                && let Err(e) = fs::File::create(cpu_path).and_then(|mut f| prof.write_cpuprofile(&mut f))
+            {
+                if !json_output {
+                    eprintln!("ibex3: failed to write CPU profile {cpu_path}: {e}");
                 }
+                exit_code = EXIT_USAGE_OR_IO;
             }
-            if let Some(ref fuel_path) = fuel_profile {
-                match fs::File::create(fuel_path).and_then(|mut f| prof.write_folded_fuel(&mut f)) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        eprintln!("ibex3: failed to write fuel profile {fuel_path}: {e}");
-                        exit_code = 1;
-                    }
+            if let Some(ref fuel_path) = fuel_profile
+                && let Err(e) = fs::File::create(fuel_path).and_then(|mut f| prof.write_folded_fuel(&mut f))
+            {
+                if !json_output {
+                    eprintln!("ibex3: failed to write fuel profile {fuel_path}: {e}");
                 }
+                exit_code = EXIT_USAGE_OR_IO;
             }
         }
         if let Some(ref snap_path) = heap_snapshot {
             match fs::File::create(snap_path) {
                 Ok(mut f) => {
                     if let Err(e) = ibex_inspect::write_heap_snapshot(&mut vm, &mut f) {
-                        eprintln!("ibex3: failed to write heap snapshot {snap_path}: {e}");
-                        exit_code = 1;
+                        if !json_output {
+                            eprintln!("ibex3: failed to write heap snapshot {snap_path}: {e}");
+                        }
+                        exit_code = EXIT_USAGE_OR_IO;
                     }
                 }
                 Err(e) => {
-                    eprintln!("ibex3: failed to create {snap_path}: {e}");
-                    exit_code = 1;
+                    if !json_output {
+                        eprintln!("ibex3: failed to create {snap_path}: {e}");
+                    }
+                    exit_code = EXIT_USAGE_OR_IO;
                 }
             }
         }
     }
 
-    if exit_code == 0 && print_result {
-        println!("{}", vm.format_value(last_val));
-    }
-    if print_boot_ms {
-        eprintln!("boot_ms={boot_ms:.3}");
-    }
-    if print_fuel {
-        eprintln!("fuel_spent={}", vm.fuel_spent());
-    }
-    if exit_code == 0
+    if exit_code == EXIT_OK
         && let Some(ref out_snap) = save_snap
     {
         match save_snapshot(&mut vm).and_then(|b| {
@@ -410,43 +748,91 @@ fn main() {
         }) {
             Ok(()) => {}
             Err(e) => {
-                eprintln!("ibex3: failed to save snapshot {out_snap}: {e}");
-                exit_code = 1;
+                if !json_output {
+                    eprintln!("ibex3: failed to save snapshot {out_snap}: {e}");
+                }
+                exit_code = EXIT_USAGE_OR_IO;
+                error_payload = Some(CliErrorPayload::Simple {
+                    kind: "io",
+                    reason: "snapshot_save_failed",
+                    message: e.to_string(),
+                });
             }
         }
     }
-    if print_stats {
-        let gs = vm.heap_stats();
-        let fmt_buckets = |b: &[u64]| -> String {
-            b.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
+
+    let realm_desc = describe.then(|| vm.describe_realm());
+    if json_output {
+        let result_str = if exit_code == EXIT_OK {
+            preformatted_result
+        } else {
+            None
         };
-        eprintln!(
-            "stats: minor_gcs={} minor_gc_total_us={} minor_gc_max_us={} minor_gc_buckets={} major_gcs={} major_gc_total_us={} major_gc_max_us={} major_gc_buckets={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={} slow_get_val={} slow_put_val={} slow_construct={} slow_builtin={} slow_add={}",
-            gs.minor_gc_count,
-            gs.minor_gc_total_us,
-            gs.minor_gc_max_us,
-            fmt_buckets(&gs.minor_gc_buckets),
-            gs.major_gc_count,
-            gs.major_gc_total_us,
-            gs.major_gc_max_us,
-            fmt_buckets(&gs.major_gc_buckets),
-            vm.slow_get_by_id_cnt,
-            vm.slow_put_by_id_cnt,
-            vm.slow_new_obj_cnt,
-            vm.slow_call_cnt,
-            vm.slow_budget_cnt,
-            vm.slow_stats.get_by_val,
-            vm.slow_stats.put_by_val,
-            vm.slow_stats.construct,
-            vm.slow_stats.call_builtin,
-            vm.slow_stats.add
-        );
-        let detail = vm.format_slow_stats_detail();
-        if !detail.is_empty() {
-            eprint!("{detail}");
+        let captured = log_buf.lock().unwrap();
+        let rep = JsonReport {
+            ok: exit_code == EXIT_OK,
+            exit_code,
+            result: result_str,
+            error: error_payload,
+            unhandled_rejections: unhandled_reports,
+            unhandled_rejections_overflow: unhandled_overflow,
+            logs: captured.entries.clone(),
+            logs_truncated: captured.truncated,
+            fuel_spent: vm.fuel_spent(),
+            boot_ms,
+            heap_charged_bytes: vm.heap.charged_bytes(),
+            max_heap_bytes: vm.heap.max_heap_bytes,
+            heap_stats: Some(vm.heap_stats()),
+            realm: realm_desc,
+        };
+        println!("{}", render_json_report(&rep));
+    } else {
+        if let Some(ref desc) = realm_desc {
+            println!("{}", render_realm_human(desc));
+        }
+        if exit_code == EXIT_OK && print_result {
+            println!("{}", preformatted_result.as_deref().unwrap_or("undefined"));
+        }
+        if print_boot_ms {
+            eprintln!("boot_ms={boot_ms:.3}");
+        }
+        if print_fuel {
+            eprintln!("fuel_spent={}", vm.fuel_spent());
+        }
+        if print_stats {
+            let gs = vm.heap_stats();
+            let fmt_buckets = |b: &[u64]| -> String {
+                b.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
+            };
+            eprintln!(
+                "stats: minor_gcs={} minor_gc_total_us={} minor_gc_max_us={} minor_gc_buckets={} major_gcs={} major_gc_total_us={} major_gc_max_us={} major_gc_buckets={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={} slow_get_val={} slow_put_val={} slow_construct={} slow_builtin={} slow_add={}",
+                gs.minor_gc_count,
+                gs.minor_gc_total_us,
+                gs.minor_gc_max_us,
+                fmt_buckets(&gs.minor_gc_buckets),
+                gs.major_gc_count,
+                gs.major_gc_total_us,
+                gs.major_gc_max_us,
+                fmt_buckets(&gs.major_gc_buckets),
+                vm.slow_get_by_id_cnt,
+                vm.slow_put_by_id_cnt,
+                vm.slow_new_obj_cnt,
+                vm.slow_call_cnt,
+                vm.slow_budget_cnt,
+                vm.slow_stats.get_by_val,
+                vm.slow_stats.put_by_val,
+                vm.slow_stats.construct,
+                vm.slow_stats.call_builtin,
+                vm.slow_stats.add
+            );
+            let detail = vm.format_slow_stats_detail();
+            if !detail.is_empty() {
+                eprint!("{detail}");
+            }
         }
     }
-    if exit_code != 0 {
+
+    if exit_code != EXIT_OK {
         process::exit(exit_code);
     }
 }
@@ -469,6 +855,49 @@ mod tests {
             }
             CliAction::Help => panic!("expected Run"),
         }
+    }
+
+    #[test]
+    fn cli_rejects_unknown_flags_and_extra_positionals() {
+        for bad in [
+            s(&["--bogus", "mod.ibc"]),
+            s(&["-z", "mod.ibc"]),
+            s(&["a.ibc", "b.ibc"]),
+            s(&["--timeout-ms", "nope", "mod.ibc"]),
+            s(&["--tz", "9999", "mod.ibc"]),
+        ] {
+            assert!(parse_cli_args(&bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn cli_accepts_agent_flags_describe_and_stdin_dash() {
+        let action = parse_cli_args(&s(&[
+            "--json",
+            "--describe",
+            "--timeout-ms",
+            "500",
+            "--now-ms=1700000000000",
+            "--seed",
+            "42",
+            "--tz=-480",
+            "-",
+        ]))
+        .unwrap();
+        match action {
+            CliAction::Run(opts) => {
+                assert!(opts.json_output);
+                assert!(opts.describe);
+                assert_eq!(opts.timeout_ms, Some(500));
+                assert_eq!(opts.now_ms, Some(1_700_000_000_000));
+                assert_eq!(opts.seed, Some(42));
+                assert_eq!(opts.tz_minutes, Some(-480));
+                assert_eq!(opts.path.as_deref(), Some("-"));
+            }
+            CliAction::Help => panic!("expected Run"),
+        }
+        // --describe alone (without a file) is valid!
+        assert!(parse_cli_args(&s(&["--describe", "--json"])).is_ok());
     }
 
     #[test]

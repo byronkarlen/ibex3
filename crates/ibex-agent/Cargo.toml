@@ -1,0 +1,18 @@
+[package]
+name = "ibex-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ibex3-agent"
+path = "src/bin/ibex3-agent.rs"
+
+[dependencies]
+ibex-value = { path = "../ibex-value" }
+ibex-bc = { path = "../ibex-bc" }
+ibex-heap = { path = "../ibex-heap" }
+ibex-vm = { path = "../ibex-vm" }
+ibex-compile = { path = "../ibex-compile" }
+ibex-seam = { path = "../ibex-seam" }
+sha2 = "0.10"

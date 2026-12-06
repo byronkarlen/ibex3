@@ -1,0 +1,806 @@
+//! Zero-dependency RFC 8259 JSON parser/serializer, JS <-> `JsonValue` bridge,
+//! JSON Schema validator, and JSON Schema -> TypeScript `.d.ts` printer (`LLP 0014.002`).
+//!
+//! @ref LLP 0014.002#22-toolregistry-standard-json-schema-effect-classes-taint-latch--task-budgets — JSON Schema validation & .d.ts printer
+
+use ibex_heap::{CellHeader, CellKind, ObjectCell};
+use ibex_seam::direct::{
+    new_plain_array, new_plain_object, push_plain_array, set_plain_prop,
+};
+use ibex_value::Value;
+use ibex_vm::Vm;
+use ibex_vm::array::{array_get, array_len};
+use ibex_vm::object::read_own_slot;
+use ibex_vm::shape::{PROP_ACCESSOR, PROP_ENUMERABLE};
+use ibex_vm::string::heap_string_to_rust;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
+
+pub const MAX_JSON_DEPTH: usize = 64;
+pub const MAX_JSON_NODES: usize = 65_536;
+pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+struct JsonBudget {
+    remaining_nodes: usize,
+    remaining_bytes: usize,
+}
+
+impl JsonBudget {
+    fn new() -> Self {
+        Self {
+            remaining_nodes: MAX_JSON_NODES,
+            remaining_bytes: MAX_JSON_BYTES,
+        }
+    }
+
+    fn charge_node(&mut self) -> Result<(), String> {
+        if self.remaining_nodes == 0 {
+            return Err(format!("JSON node count exceeded limit ({MAX_JSON_NODES})"));
+        }
+        self.remaining_nodes -= 1;
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, n: usize) -> Result<(), String> {
+        if n > self.remaining_bytes {
+            return Err(format!(
+                "JSON payload size exceeded limit ({MAX_JSON_BYTES} bytes)"
+            ));
+        }
+        self.remaining_bytes -= n;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            // Strict `< 2^64` (exact in IEEE-754 f64) prevents `u64::MAX as f64` rounding to `2^64`.
+            Self::Number(n)
+                if *n >= 0.0 && n.fract() == 0.0 && *n < 18_446_744_073_709_551_616.0 =>
+            {
+                Some(*n as u64)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            // Strict `< 2^63` (exact in IEEE-754 f64) prevents `i64::MAX as f64` rounding to `2^63`.
+            Self::Number(n)
+                if n.fract() == 0.0
+                    && *n >= (i64::MIN as f64)
+                    && *n < 9_223_372_036_854_775_808.0 =>
+            {
+                Some(*n as i64)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        match self {
+            Self::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+        self.as_object().and_then(|m| m.get(key))
+    }
+
+    pub fn object(entries: impl IntoIterator<Item = (impl Into<String>, JsonValue)>) -> Self {
+        let mut map = BTreeMap::new();
+        for (k, v) in entries {
+            map.insert(k.into(), v);
+        }
+        Self::Object(map)
+    }
+
+    /// Parse an RFC 8259 JSON string with depth and node caps (`MAX_JSON_DEPTH`, `MAX_JSON_NODES`).
+    pub fn parse(src: &str) -> Result<Self, String> {
+        let mut p = JsonParser {
+            bytes: src.as_bytes(),
+            pos: 0,
+            remaining_nodes: MAX_JSON_NODES,
+        };
+        let val = p.parse_value(0)?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err(format!("trailing bytes in JSON at offset {}", p.pos));
+        }
+        Ok(val)
+    }
+
+    /// Serialize to compact RFC 8259 JSON.
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+
+    pub fn write_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Number(n) => {
+                if !n.is_finite() {
+                    out.push_str("null");
+                } else if *n == 0.0 {
+                    out.push('0');
+                } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+                    let _ = write!(out, "{}", *n as i64);
+                } else {
+                    let _ = write!(out, "{n}");
+                }
+            }
+            Self::String(s) => write_json_str(out, s),
+            Self::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_json(out);
+                }
+                out.push(']');
+            }
+            Self::Object(map) => {
+                out.push('{');
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_json_str(out, k);
+                    out.push(':');
+                    v.write_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+pub fn write_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    remaining_nodes: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeded ({MAX_JSON_DEPTH})"));
+        }
+        if self.remaining_nodes == 0 {
+            return Err(format!("JSON node count exceeded ({MAX_JSON_NODES})"));
+        }
+        self.remaining_nodes -= 1;
+        self.skip_ws();
+        match self.peek() {
+            Some(b'n') => self.parse_lit(b"null", JsonValue::Null),
+            Some(b't') => self.parse_lit(b"true", JsonValue::Bool(true)),
+            Some(b'f') => self.parse_lit(b"false", JsonValue::Bool(false)),
+            Some(b'"') => self.parse_string().map(JsonValue::String),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(ch) => Err(format!(
+                "unexpected byte '{}' at JSON offset {}",
+                ch as char, self.pos
+            )),
+            None => Err("unexpected end of JSON input".to_owned()),
+        }
+    }
+
+    fn parse_lit(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(format!("invalid JSON literal at offset {}", self.pos))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("expected '\"' at offset {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self
+                    .peek()
+                    .ok_or_else(|| "unterminated JSON string escape".to_owned())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let u1 = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&u1)
+                            && self.bytes[self.pos..].starts_with(b"\\u")
+                        {
+                            self.pos += 2;
+                            let u2 = self.parse_hex4()?;
+                            if (0xDC00..=0xDFFF).contains(&u2) {
+                                let cp = 0x10000
+                                    + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                }
+                            } else {
+                                out.push(char::REPLACEMENT_CHARACTER);
+                            }
+                        } else if let Some(ch) = char::from_u32(u1 as u32) {
+                            out.push(ch);
+                        } else {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "invalid JSON escape '\\{}' at offset {}",
+                            other as char, self.pos
+                        ));
+                    }
+                }
+            } else if b < 0x20 {
+                return Err(format!("unescaped control character in JSON string at {}", self.pos));
+            } else {
+                let start = self.pos;
+                self.pos += 1;
+                while self.pos < self.bytes.len()
+                    && self.bytes[self.pos] >= 0x20
+                    && self.bytes[self.pos] != b'"'
+                    && self.bytes[self.pos] != b'\\'
+                {
+                    self.pos += 1;
+                }
+                let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
+                out.push_str(s);
+            }
+        }
+        Err("unterminated JSON string".to_owned())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated \\uXXXX escape".to_owned());
+        }
+        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "invalid \\uXXXX escape".to_owned())?;
+        self.pos += 4;
+        u16::from_str_radix(s, 16).map_err(|_| format!("invalid hex escape '\\u{s}'"))
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while self.pos < self.bytes.len()
+            && matches!(
+                self.bytes[self.pos],
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+            )
+        {
+            self.pos += 1;
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid number UTF-8".to_owned())?;
+        let n = s
+            .parse::<f64>()
+            .map_err(|_| format!("invalid JSON number '{s}'"))?;
+        if !n.is_finite() {
+            return Err(format!("non-finite JSON number '{s}'"));
+        }
+        Ok(JsonValue::Number(n))
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at offset {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(map));
+                }
+                _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+            }
+        }
+    }
+}
+
+/// Convert a [`JsonValue`] directly into a GC-managed JS [`Value`] (GC-rooted, depth-capped).
+pub fn json_to_js(vm: &mut Vm, val: &JsonValue) -> Result<Value, String> {
+    json_to_js_depth(vm, val, 0)
+}
+
+fn json_to_js_depth(vm: &mut Vm, val: &JsonValue, depth: usize) -> Result<Value, String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(format!("JSON depth exceeded ({MAX_JSON_DEPTH})"));
+    }
+    match val {
+        JsonValue::Null => Ok(Value::NULL),
+        JsonValue::Bool(b) => Ok(Value::from_bool(*b)),
+        JsonValue::Number(n) => Ok(Value::from_f64(*n)),
+        JsonValue::String(s) => {
+            let p = vm.alloc_str(s).map_err(|_| "out of memory".to_owned())?;
+            Ok(Value::from_string(p))
+        }
+        JsonValue::Array(items) => {
+            let arr = new_plain_array(vm, items.len().min(1024)).map_err(|e| e.to_string())?;
+            let r = vm.push_root(arr);
+            for item in items {
+                let elem = match json_to_js_depth(vm, item, depth + 1) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.pop_roots(r);
+                        return Err(e);
+                    }
+                };
+                let live_arr = vm.root_at(r);
+                if let Err(e) = push_plain_array(vm, live_arr, elem) {
+                    vm.pop_roots(r);
+                    return Err(e.to_string());
+                }
+            }
+            let out = vm.root_at(r);
+            vm.pop_roots(r);
+            Ok(out)
+        }
+        JsonValue::Object(map) => {
+            let obj = new_plain_object(vm, map.len().min(64) as u16).map_err(|e| e.to_string())?;
+            let r = vm.push_root(obj);
+            for (k, v) in map {
+                let js_v = match json_to_js_depth(vm, v, depth + 1) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.pop_roots(r);
+                        return Err(e);
+                    }
+                };
+                let live_obj = vm.root_at(r);
+                if let Err(e) = set_plain_prop(vm, live_obj, k, js_v) {
+                    vm.pop_roots(r);
+                    return Err(e.to_string());
+                }
+            }
+            let out = vm.root_at(r);
+            vm.pop_roots(r);
+            Ok(out)
+        }
+    }
+}
+
+/// Convert a JS [`Value`] inertly (never calling getters) into a [`JsonValue`] with cycle,
+/// depth, node-count, and payload-byte caps (blocking sparse-array and DAG host-OOM attacks).
+pub fn js_to_json(vm: &Vm, val: Value) -> Result<JsonValue, String> {
+    if vm.heap.is_corrupt() {
+        return Err("cannot read value from corrupt heap".to_owned());
+    }
+    let mut seen = HashSet::new();
+    let mut budget = JsonBudget::new();
+    js_to_json_inner(vm, val, 0, &mut seen, &mut budget)
+}
+
+fn js_to_json_inner(
+    vm: &Vm,
+    val: Value,
+    depth: usize,
+    seen: &mut HashSet<u32>,
+    budget: &mut JsonBudget,
+) -> Result<JsonValue, String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(format!("object nesting depth exceeded ({MAX_JSON_DEPTH})"));
+    }
+    budget.charge_node()?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(JsonValue::Null);
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(JsonValue::Bool(b));
+    }
+    if let Some(n) = val.as_f64() {
+        return Ok(if n.is_finite() {
+            JsonValue::Number(n)
+        } else {
+            JsonValue::Null
+        });
+    }
+    if val.is_string() {
+        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), val.as_ptr().unwrap()) };
+        budget.charge_bytes(s.len())?;
+        return Ok(JsonValue::String(s));
+    }
+    let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) else {
+        return Err("unsupported non-JSON JS value".to_owned());
+    };
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    match hdr.kind() {
+        Some(CellKind::Array) => {
+            if !seen.insert(ptr.raw()) {
+                return Err("circular reference in Array".to_owned());
+            }
+            let len = array_len(vm, ptr);
+            if len > budget.remaining_nodes {
+                seen.remove(&ptr.raw());
+                return Err(format!(
+                    "Array length {len} exceeds JSON conversion node limit ({MAX_JSON_NODES})"
+                ));
+            }
+            let mut items = Vec::with_capacity(len.min(1024));
+            for i in 0..len {
+                let elem = array_get(vm, ptr, i);
+                let j = js_to_json_inner(vm, elem, depth + 1, seen, budget);
+                match j {
+                    Ok(v) => items.push(v),
+                    Err(e) => {
+                        seen.remove(&ptr.raw());
+                        return Err(e);
+                    }
+                }
+            }
+            seen.remove(&ptr.raw());
+            Ok(JsonValue::Array(items))
+        }
+        Some(CellKind::Object) => {
+            if !seen.insert(ptr.raw()) {
+                return Err("circular reference in Object".to_owned());
+            }
+            let sh = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
+            let mut map = BTreeMap::new();
+            for (atom, desc) in vm.shapes.own_keys_in_order(sh) {
+                if (desc.attrs & PROP_ENUMERABLE) == 0 || (desc.attrs & PROP_ACCESSOR) != 0 {
+                    continue;
+                }
+                if (atom as usize) >= vm.roots.atoms.cells.len() {
+                    continue;
+                }
+                let key = vm.roots.atoms.get_str(atom);
+                if ibex_vm::collections::is_hidden_prop_key(key) {
+                    continue;
+                }
+                let prop = read_own_slot(vm, ptr, desc.slot);
+                if prop.is_undefined() {
+                    continue;
+                }
+                if let Err(e) = budget.charge_bytes(key.len()) {
+                    seen.remove(&ptr.raw());
+                    return Err(e);
+                }
+                match js_to_json_inner(vm, prop, depth + 1, seen, budget) {
+                    Ok(v) => {
+                        map.insert(key.to_owned(), v);
+                    }
+                    Err(e) => {
+                        seen.remove(&ptr.raw());
+                        return Err(e);
+                    }
+                }
+            }
+            seen.remove(&ptr.raw());
+            Ok(JsonValue::Object(map))
+        }
+        _ => Err("non-plain JS value cannot be converted to JSON".to_owned()),
+    }
+}
+
+/// Validate `value` against a standard JSON Schema subset (`type`, `properties`, `required`,
+/// `items`, `enum`, `additionalProperties`, `minimum`, `maximum`, `minLength`, `maxLength`).
+pub fn validate_json_schema(schema: &JsonValue, value: &JsonValue) -> Result<(), String> {
+    validate_schema_at(schema, value, "$", 0)
+}
+
+fn value_matches_type(ty: &str, value: &JsonValue) -> bool {
+    match ty {
+        "null" => matches!(value, JsonValue::Null),
+        "boolean" => matches!(value, JsonValue::Bool(_)),
+        "number" => matches!(value, JsonValue::Number(_)),
+        "integer" => matches!(value, JsonValue::Number(n) if n.is_finite() && n.fract() == 0.0),
+        "string" => matches!(value, JsonValue::String(_)),
+        "array" => matches!(value, JsonValue::Array(_)),
+        "object" => matches!(value, JsonValue::Object(_)),
+        _ => true,
+    }
+}
+
+fn validate_schema_at(
+    schema: &JsonValue,
+    value: &JsonValue,
+    path: &str,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(format!("{path}: schema validation depth exceeded"));
+    }
+    let Some(obj) = schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(ty) = obj.get("type") {
+        let ok = match ty {
+            JsonValue::String(t) => value_matches_type(t, value),
+            JsonValue::Array(ts) => ts
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|t| value_matches_type(t, value)),
+            _ => true,
+        };
+        if !ok {
+            return Err(format!("{path}: expected JSON type {}", ty.to_json_string()));
+        }
+    }
+    if let Some(JsonValue::Array(allowed)) = obj.get("enum")
+        && !allowed.contains(value)
+    {
+        return Err(format!(
+            "{path}: value {} is not in allowed enum",
+            value.to_json_string()
+        ));
+    }
+    match value {
+        JsonValue::String(s) => {
+            let char_len = s.chars().count();
+            if let Some(min) = obj.get("minLength").and_then(JsonValue::as_u64)
+                && (char_len as u64) < min
+            {
+                return Err(format!("{path}: string length {char_len} < minLength {min}"));
+            }
+            if let Some(max) = obj.get("maxLength").and_then(JsonValue::as_u64)
+                && (char_len as u64) > max
+            {
+                return Err(format!("{path}: string length {char_len} > maxLength {max}"));
+            }
+        }
+        JsonValue::Number(n) => {
+            if let Some(min) = obj.get("minimum").and_then(JsonValue::as_f64)
+                && *n < min
+            {
+                return Err(format!("{path}: number {n} < minimum {min}"));
+            }
+            if let Some(max) = obj.get("maximum").and_then(JsonValue::as_f64)
+                && *n > max
+            {
+                return Err(format!("{path}: number {n} > maximum {max}"));
+            }
+        }
+        JsonValue::Array(items) => {
+            if let Some(item_schema) = obj.get("items") {
+                for (i, item) in items.iter().enumerate() {
+                    validate_schema_at(item_schema, item, &format!("{path}[{i}]"), depth + 1)?;
+                }
+            }
+        }
+        JsonValue::Object(map) => {
+            if let Some(JsonValue::Array(req)) = obj.get("required") {
+                for r in req {
+                    if let Some(key) = r.as_str()
+                        && !map.contains_key(key)
+                    {
+                        return Err(format!("{path}: missing required property '{key}'"));
+                    }
+                }
+            }
+            let props = obj.get("properties").and_then(JsonValue::as_object);
+            let forbid_extra = obj.get("additionalProperties") == Some(&JsonValue::Bool(false));
+            for (k, v) in map {
+                if let Some(ps) = props.and_then(|p| p.get(k)) {
+                    validate_schema_at(ps, v, &format!("{path}.{k}"), depth + 1)?;
+                } else if forbid_extra {
+                    return Err(format!("{path}: unexpected additional property '{k}'"));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Convert a JSON Schema object into a clean TypeScript type expression for `.d.ts` output.
+pub fn schema_to_ts(schema: &JsonValue) -> String {
+    schema_to_ts_depth(schema, 0)
+}
+
+fn schema_to_ts_depth(schema: &JsonValue, depth: usize) -> String {
+    if depth > 8 {
+        return "unknown".to_owned();
+    }
+    let Some(obj) = schema.as_object() else {
+        return "unknown".to_owned();
+    };
+    if let Some(JsonValue::Array(variants)) = obj.get("enum")
+        && !variants.is_empty()
+    {
+        return variants
+            .iter()
+            .map(JsonValue::to_json_string)
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+    if let Some(JsonValue::Array(types)) = obj.get("type") {
+        let parts: Vec<String> = types
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|t| primitive_ts(t, obj, depth))
+            .collect();
+        if !parts.is_empty() {
+            return parts.join(" | ");
+        }
+    }
+    if let Some(ty) = obj.get("type").and_then(JsonValue::as_str) {
+        return primitive_ts(ty, obj, depth);
+    }
+    if obj.contains_key("properties") {
+        return primitive_ts("object", obj, depth);
+    }
+    "unknown".to_owned()
+}
+
+fn primitive_ts(ty: &str, obj: &BTreeMap<String, JsonValue>, depth: usize) -> String {
+    match ty {
+        "string" => "string".to_owned(),
+        "number" | "integer" => "number".to_owned(),
+        "boolean" => "boolean".to_owned(),
+        "null" => "null".to_owned(),
+        "array" => {
+            let inner = obj
+                .get("items")
+                .map(|s| schema_to_ts_depth(s, depth + 1))
+                .unwrap_or_else(|| "unknown".to_owned());
+            if inner.contains(" | ") {
+                format!("({inner})[]")
+            } else {
+                format!("{inner}[]")
+            }
+        }
+        "object" => {
+            let Some(props) = obj.get("properties").and_then(JsonValue::as_object) else {
+                return "Record<string, unknown>".to_owned();
+            };
+            let required: HashSet<&str> = obj
+                .get("required")
+                .and_then(JsonValue::as_array)
+                .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
+                .unwrap_or_default();
+            if props.is_empty() {
+                return "Record<string, unknown>".to_owned();
+            }
+            let fields: Vec<String> = props
+                .iter()
+                .map(|(k, s)| {
+                    let opt = if required.contains(k.as_str()) { "" } else { "?" };
+                    let ts = schema_to_ts_depth(s, depth + 1);
+                    format!("{k}{opt}: {ts}")
+                })
+                .collect();
+            format!("{{ {} }}", fields.join("; "))
+        }
+        _ => "unknown".to_owned(),
+    }
+}

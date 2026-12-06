@@ -180,7 +180,7 @@ impl Vm {
 
     /// Read a heap string cell safely as a Rust `String` (for inspection tools).
     pub fn read_heap_string(&self, ptr: HeapPtr32) -> Option<String> {
-        if ptr.is_null() || self.heap.is_poisoned() {
+        if ptr.is_null() || self.heap.is_corrupt() {
             return None;
         }
         let raw = self.heap.ptr_to_raw(ptr);
@@ -253,21 +253,12 @@ impl Vm {
         loop {
             let frame = unsafe { &*cur_fp };
             let caller_saved_ip = frame.saved_ip;
-            let mod_id = frame
-                .closure
-                .as_ptr()
-                .and_then(|ptr| {
-                    let raw = self.heap.ptr_to_raw(ptr);
-                    let hdr = unsafe { *(raw as *const CellHeader) };
-                    if hdr.kind() == Some(CellKind::Closure) {
-                        let cl = unsafe { &*(raw as *const ClosureCell) };
-                        Some(cl.module_id)
-                    } else {
-                        None
-                    }
-                })
-                .filter(|&id| (id as usize) < self.modules.len())
-                .unwrap_or(self.active_module);
+            let f_mod = frame.module_id();
+            let mod_id = if (f_mod as usize) < self.modules.len() {
+                f_mod
+            } else {
+                self.active_module
+            };
 
             if let Some(module) = self.modules.get(mod_id as usize) {
                 let pc = resolve_frame_pc(module, frame.fn_id, frame_ip, is_innermost).unwrap_or(0);
@@ -355,7 +346,7 @@ impl Vm {
         collect_first: bool,
         visitor: &mut dyn HeapGraphVisitor,
     ) -> Result<(), VmError> {
-        if self.heap.is_poisoned() {
+        if self.heap.is_corrupt() {
             return Err(VmError::OutOfMemory);
         }
         self.sync_heap_from_state();
@@ -665,7 +656,7 @@ impl Vm {
     }
 
     fn is_valid_cell(&self, ptr: HeapPtr32) -> bool {
-        if ptr.is_null() || !ptr.is_aligned() || self.heap.is_poisoned() {
+        if ptr.is_null() || !ptr.is_aligned() || self.heap.is_corrupt() {
             return false;
         }
         let raw = self.heap.ptr_to_raw(ptr);

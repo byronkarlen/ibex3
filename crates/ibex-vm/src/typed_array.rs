@@ -68,7 +68,7 @@ fn proto_for_kind(vm: &mut Vm, kind: TypedArrayKind) -> HeapPtr32 {
 
 pub fn alloc_array_buffer(vm: &mut Vm, byte_len: usize) -> Result<HeapPtr32, OutOfMemory> {
     if vm.heap.is_poisoned() || byte_len > vm.heap.max_heap_bytes {
-        vm.heap.poison();
+        vm.heap.latch_oom();
         return Err(OutOfMemory);
     }
     let data = vec![0u8; byte_len].into_boxed_slice();
@@ -81,7 +81,7 @@ pub fn alloc_array_buffer(vm: &mut Vm, byte_len: usize) -> Result<HeapPtr32, Out
 pub fn alloc_array_buffer_from_box(vm: &mut Vm, data: Box<[u8]>) -> Result<HeapPtr32, OutOfMemory> {
     let byte_len = data.len();
     if vm.heap.is_poisoned() || byte_len > vm.heap.max_heap_bytes {
-        vm.heap.poison();
+        vm.heap.latch_oom();
         return Err(OutOfMemory);
     }
     vm.sync_heap_from_state();
@@ -112,7 +112,7 @@ pub fn alloc_resizable_array_buffer(
     max_byte_len: usize,
 ) -> Result<HeapPtr32, OutOfMemory> {
     if vm.heap.is_poisoned() || max_byte_len > vm.heap.max_heap_bytes || byte_len > max_byte_len {
-        vm.heap.poison();
+        vm.heap.latch_oom();
         return Err(OutOfMemory);
     }
     let data = vec![0u8; max_byte_len].into_boxed_slice();

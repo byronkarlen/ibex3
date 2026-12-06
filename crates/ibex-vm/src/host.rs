@@ -347,11 +347,33 @@ impl AbortHookTable {
         self.inner.lock().unwrap().is_empty() && self.live_resource_count() == 0
     }
 
-    pub fn clear(&self) {
+    /// Clone persistent VM `host_ext` slots (such as `ibex-web-core` `SubtleCryptoBackend` /
+    /// `CodecTable`) so a `RealmTemplate` reset can install a fresh `AbortHookTable` `Arc`
+    /// (isolating stale per-turn resource guards) while keeping persistent host extensions.
+    ///
+    /// @ref LLP 0014.001#23-realmtemplate-reset-hygiene-fixes-caught-by-panel — preserve persistent host_ext on reset
+    pub fn clone_host_ext(&self) -> [Option<Arc<dyn std::any::Any + Send + Sync>>; 4] {
+        self.host_ext.lock().unwrap().clone()
+    }
+
+    pub fn with_host_ext(ext: [Option<Arc<dyn std::any::Any + Send + Sync>>; 4]) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            next_hook_id: std::sync::atomic::AtomicU64::new(0),
+            host_ext: std::sync::Mutex::new(ext),
+            live_resources: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub fn clear_turn_hooks(&self) {
         self.inner.lock().unwrap().clear();
-        *self.host_ext.lock().unwrap() = Default::default();
         self.live_resources
             .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        self.clear_turn_hooks();
+        *self.host_ext.lock().unwrap() = Default::default();
     }
 }
 
@@ -563,6 +585,12 @@ impl HostPromise {
     #[inline]
     pub fn host_root(&self) -> &HostRoot {
         &self.root
+    }
+
+    /// Consume this handle and return its underlying [`HostRoot`] (e.g. for `unpin_host_root`).
+    #[inline]
+    pub fn into_host_root(self) -> HostRoot {
+        self.root
     }
 }
 
@@ -1023,7 +1051,7 @@ impl Vm {
         args: &[Value],
         bound_cap: u32,
     ) -> Result<Value, Value> {
-        if self.check_deadline() {
+        if self.check_deadline() || self.check_interrupt_abort() {
             self.mark_budget_exceeded();
             return Err(Value::UNDEFINED);
         }
@@ -1038,17 +1066,7 @@ impl Vm {
                 })
             }
             crate::builtins::BuiltinId::Print => {
-                let line = self.format_diagnostic_line(args);
-                let level = ConsoleLevel::from_bound_cap(bound_cap);
-                if let Some(console) = self.host_env.console.clone() {
-                    console.emit(level, &line);
-                } else if let Some(mut sink) = self.print_sink.take() {
-                    sink(&line);
-                    self.print_sink = Some(sink);
-                } else {
-                    println!("{line}");
-                }
-                Ok(Value::UNDEFINED)
+                crate::console::dispatch_print_or_console(self, args, bound_cap)
             }
             crate::builtins::BuiltinId::InvokeHostCap if cell_aux != 0 => {
                 if self.profiler.is_none() {
@@ -1086,7 +1104,7 @@ impl Vm {
             self.state.status = crate::abi::DISPATCH_OOM;
             return Err(Value::UNDEFINED);
         }
-        if self.check_deadline() {
+        if self.check_deadline() || self.check_interrupt_abort() {
             self.mark_budget_exceeded();
             return Err(Value::UNDEFINED);
         }

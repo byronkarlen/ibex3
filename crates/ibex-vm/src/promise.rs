@@ -22,6 +22,7 @@ fn clear_throw_status(vm: &mut Vm) {
     vm.state.status = DISPATCH_OK;
     vm.state.exception = Value::UNDEFINED;
     vm.roots.pending_exception = Value::UNDEFINED;
+    vm.last_throw_frames.clear();
 }
 
 /// Outcome of a pausable microtask-drain pass (`drain_microtasks_stepped`).
@@ -150,6 +151,8 @@ pub fn settle_promise(
             });
             i += 3;
         }
+    } else if state == PROMISE_REJECTED {
+        vm.record_unhandled_rejection(p_live);
     }
     Ok(())
 }
@@ -306,6 +309,9 @@ pub fn perform_promise_then(
     if state != PROMISE_PENDING {
         let res_val = scope.vm_ref().unpack_small_value(result_sv);
         let is_reject = state == PROMISE_REJECTED;
+        if is_reject {
+            scope.vm().clear_unhandled_rejection(p_live);
+        }
         let cb = if is_reject { scope.get(h_r) } else { scope.get(h_f) };
         let child_live = h_child.map_or(HeapPtr32::NULL, |h| scope.get_ptr(h));
         scope.vm().roots.microtasks.push_back(MicrotaskJob {

@@ -16,8 +16,8 @@ use ibex_vm::promise::{
     resolve_promise, settle_promise,
 };
 use ibex_vm::{
-    HostRoot, Vm, VmConfig, VmError, alloc_external_native_fn, register_named_external_native,
-    restore_snapshot, save_snapshot,
+    HostRoot, InterruptHandle, Vm, VmConfig, VmError, alloc_external_native_fn,
+    register_named_external_native, restore_snapshot, save_snapshot,
 };
 
 use crate::module_loader::FsModuleResolver;
@@ -146,6 +146,7 @@ pub struct Repl {
     pub config: ReplConfig,
     host: Box<RefCell<ReplHostState>>,
     interrupt: Arc<AtomicBool>,
+    interrupt_handle: InterruptHandle,
     declared_bindings: Vec<String>,
 }
 
@@ -170,11 +171,15 @@ impl Repl {
         };
 
         let host = Box::new(RefCell::new(ReplHostState::new(config.cwd.clone())));
+        let interrupt_handle = InterruptHandle::new();
+        let mut vm = vm;
+        vm.set_interrupt_handle(Some(interrupt_handle.clone()));
         let mut repl = Self {
             vm,
             config,
             host,
             interrupt: Arc::new(AtomicBool::new(false)),
+            interrupt_handle,
             declared_bindings: Vec::new(),
         };
         repl.install_host_bindings()?;
@@ -185,9 +190,15 @@ impl Repl {
         Arc::clone(&self.interrupt)
     }
 
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.interrupt_handle.clone()
+    }
+
     pub fn reset(&mut self) -> Result<(), String> {
         let cfg = self.config.clone();
-        let fresh = Self::new(cfg)?;
+        let mut fresh = Self::new(cfg)?;
+        self.interrupt_handle.clear();
+        fresh.vm.set_interrupt_handle(Some(self.interrupt_handle.clone()));
         self.vm = fresh.vm;
         self.host = fresh.host;
         self.declared_bindings.clear();
@@ -408,6 +419,7 @@ Object.defineProperty(globalThis, "_error", {
     /// Evaluate a complete JS/TS snippet in the live REPL VM.
     pub fn eval(&mut self, source: &str) -> EvalOutcome {
         self.interrupt.store(false, Ordering::SeqCst);
+        self.interrupt_handle.clear();
 
         // Reset fuel counter per evaluation if a fuel budget is active so each REPL turn gets
         // the configured budget.
@@ -576,8 +588,22 @@ Object.defineProperty(globalThis, "_error", {
                     format!("Uncaught {fallback}")
                 }
             }
-            VmError::BudgetExceeded => "Error: fuel budget exceeded".to_string(),
-            VmError::OutOfMemory => "Error: heap memory limit exceeded".to_string(),
+            VmError::BudgetExceeded => {
+                if self.vm.interrupted_abort() || self.interrupt.load(Ordering::SeqCst) {
+                    "Interrupted (Ctrl-C)".to_string()
+                } else if let Some(ctx) = self.vm.last_stop_context() {
+                    format!("Error: {}", ctx.format_summary())
+                } else {
+                    "Error: fuel budget exceeded".to_string()
+                }
+            }
+            VmError::OutOfMemory => {
+                if let Some(ctx) = self.vm.last_stop_context() {
+                    format!("Error: {}", ctx.format_summary())
+                } else {
+                    "Error: heap memory limit exceeded".to_string()
+                }
+            }
             other => format!("Error: {other}"),
         }
     }

@@ -252,6 +252,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibex-agent"
+version = "0.1.0"
+dependencies = [
+ "ibex-bc",
+ "ibex-compile",
+ "ibex-heap",
+ "ibex-seam",
+ "ibex-value",
+ "ibex-vm",
+ "sha2",
+]
+
+[[package]]
 name = "ibex-aot"
 version = "0.1.0"
 dependencies = [
@@ -285,6 +298,7 @@ dependencies = [
  "ibex-inspect",
  "ibex-value",
  "ibex-vm",
+ "ibex-web-core",
 ]
 
 [[package]]
@@ -296,6 +310,7 @@ dependencies = [
  "ibex-vm",
  "oxc_allocator",
  "oxc_ast",
+ "oxc_diagnostics",
  "oxc_parser",
  "oxc_semantic",
  "oxc_span",
@@ -382,6 +397,7 @@ dependencies = [
  "ibex-value",
  "ibex-vm",
  "ibex-web-core",
+ "serde",
 ]
 
 [[package]]

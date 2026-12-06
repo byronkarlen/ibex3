@@ -68,7 +68,10 @@ pub fn compile_file(path: &Path, options: &CompileOptions) -> Result<Vec<u8>> {
             source_map,
             options,
         )
-        .map_err(|e| CompileError::new(format!("{entry_name}: {e}")));
+        .map_err(|mut e| {
+            e.message = format!("{entry_name}: {}", e.message);
+            e
+        });
     }
     graph.compile_bundle(path, entry, options)
 }
@@ -190,9 +193,17 @@ impl<'a> Graph<'a> {
         } else {
             ty
         };
+        let path_str = path.to_string_lossy();
+        crate::limits::check_source_limits(source, &path_str, &options.limits)?;
         let parsed = Parser::new(self.allocator, source, ty).parse();
         if !parsed.diagnostics.is_empty() {
-            return Err(io_error(
+            let diags = crate::limits::oxc_diagnostics_to_structured(
+                source,
+                &path_str,
+                "E_SYNTAX",
+                &parsed.diagnostics,
+            );
+            let mut err = io_error(
                 &path,
                 parsed
                     .diagnostics
@@ -200,7 +211,9 @@ impl<'a> Graph<'a> {
                     .map(|d| d.clone().render_with_source_code(source).to_string())
                     .collect::<Vec<_>>()
                     .join("\n"),
-            ));
+            );
+            err.diagnostics = diags;
+            return Err(err);
         }
         let program: &'a Program<'a> = self.allocator.alloc(parsed.program);
         let built = SemanticBuilder::new()
@@ -208,7 +221,13 @@ impl<'a> Graph<'a> {
             .with_check_syntax_error(true)
             .build(program);
         if !built.diagnostics.is_empty() {
-            return Err(io_error(
+            let diags = crate::limits::oxc_diagnostics_to_structured(
+                source,
+                &path_str,
+                "E_SEMANTIC",
+                &built.diagnostics,
+            );
+            let mut err = io_error(
                 &path,
                 built
                     .diagnostics
@@ -216,8 +235,16 @@ impl<'a> Graph<'a> {
                     .map(|d| d.clone().render_with_source_code(source).to_string())
                     .collect::<Vec<_>>()
                     .join("\n"),
-            ));
+            );
+            err.diagnostics = diags;
+            return Err(err);
         }
+        crate::limits::check_semantic_ast_depth(
+            source,
+            &path_str,
+            &built.semantic,
+            &options.limits,
+        )?;
         if let Some(policy) = admit_policy {
             let line_index = LineIndex::new(source);
             let label = path.to_string_lossy();
@@ -435,6 +462,7 @@ impl<'a> Graph<'a> {
             fn_bases.push(cursor as u16);
             cursor += analysis.functions.len();
         }
+        crate::limits::check_function_count(&entry_name, cursor, &options.limits)?;
 
         // 7. Emit fn#0: bundle bootstrap entry function.
         let bootstrap = build_bundle_entry(

@@ -9,6 +9,7 @@
 
 use crate::aot_rt::fnv1a64;
 use crate::builtins::BuiltinId;
+use crate::cap_table::{CapCallback, CapSlot, CapTable};
 use crate::collections::SymbolTable;
 use crate::shape::{PropDesc, SHAPE_FLAG_DICT, Shape, ShapeTable};
 use crate::string::{AtomTable, heap_string_to_rust};
@@ -30,7 +31,8 @@ use ibex_value::{
 use std::collections::{HashMap, HashSet};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IBS0";
-pub const SNAPSHOT_VERSION: u32 = 9;
+/// @ref LLP 0014.003#22-rebindable-prelude-capslots-in-ibs0-v10-cratesibex-vmsrcsnapshot_capsrs — IBS0 v10 prelude caps
+pub const SNAPSHOT_VERSION: u32 = 10;
 const HEADER_LEN: usize = 16; // 4-byte magic + 4-byte version + 8-byte checksum
 
 struct Writer(Vec<u8>);
@@ -175,7 +177,30 @@ fn iter_kind_from_u8(b: u8) -> Result<IterKind, VmError> {
 /// Rejects snapshots if any cell holds a `HostCap` (including objects, arrays/collections,
 /// closures, upvalue cells, promises, regexps, and host-cap native functions), and collects
 /// live `RegExpCell` offsets in the same pass.
-fn scan_live_cells_for_snapshot(vm: &Vm) -> Result<Vec<HeapPtr32>, VmError> {
+fn scan_live_cells_for_snapshot(
+    vm: &Vm,
+    allowed_prelude_caps: &[CapSlot],
+) -> Result<Vec<HeapPtr32>, VmError> {
+    if !allowed_prelude_caps.is_empty() {
+        let mut seen_slots = HashSet::with_capacity(allowed_prelude_caps.len());
+        for &cap in allowed_prelude_caps {
+            if cap.generation == 0 || !seen_slots.insert(cap.slot) {
+                return Err(VmError::Verify(
+                    "invalid or duplicate prelude CapSlot in IBS0 snapshot".into(),
+                ));
+            }
+            if !vm.roots.cap_table.is_valid(cap) {
+                return Err(VmError::Verify(
+                    "declared prelude CapSlot is not live in VM CapTable".into(),
+                ));
+            }
+        }
+    }
+    if vm.roots.cap_table.live_count() != allowed_prelude_caps.len() {
+        return Err(VmError::Verify(
+            "cannot save IBS0 snapshot containing undeclared live HostCap handles".into(),
+        ));
+    }
     let mut err: Option<VmError> = None;
     let mut regexp_ptrs = Vec::new();
     vm.heap.for_each_live_cell(|ptr, hdr, p| {
@@ -247,9 +272,16 @@ fn scan_live_cells_for_snapshot(vm: &Vm) -> Result<Vec<HeapPtr32>, VmError> {
             CellKind::NativeFn => {
                 let nf = unsafe { &*(p as *const NativeFnCell) };
                 if nf.header.extra == BuiltinId::InvokeHostCap as u32 {
-                    err = Some(VmError::Verify(
-                        "cannot save IBS0 snapshot containing live HostCap handles".into(),
-                    ));
+                    let allowed = nf.header.aux() != 0
+                        && allowed_prelude_caps.iter().any(|cap| {
+                            nf.bound_cap == cap.slot
+                                && nf.header.aux() == CapTable::gen_tag(cap.generation)
+                        });
+                    if !allowed {
+                        err = Some(VmError::Verify(
+                            "cannot save IBS0 snapshot containing live HostCap handles".into(),
+                        ));
+                    }
                 }
             }
             CellKind::BoxedDouble
@@ -304,7 +336,21 @@ fn scan_live_cells_for_snapshot(vm: &Vm) -> Result<Vec<HeapPtr32>, VmError> {
 }
 
 /// Compact the realm via major GC and serialize its entire relocatable `IBS0` snapshot.
+/// Rejects any realm holding live `HostCap` handles; use [`save_snapshot_with_prelude_caps`]
+/// to persist a realm with declared rebindable prelude `CapSlot`s.
 pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
+    save_snapshot_with_prelude_caps(vm, &[])
+}
+
+/// Compact the realm via major GC and serialize a relocatable `IBS0` v10 snapshot permitting
+/// strictly the declared rebindable prelude [`CapSlot`]s (which must be rebound on restore via
+/// [`restore_snapshot_with_caps`]).
+///
+/// @ref LLP 0014.003#22-rebindable-prelude-capslots-in-ibs0-v10-cratesibex-vmsrcsnapshot_capsrs — save_snapshot_with_prelude_caps
+pub fn save_snapshot_with_prelude_caps(
+    vm: &mut Vm,
+    prelude_caps: &[CapSlot],
+) -> Result<Vec<u8>, VmError> {
     if !vm.roots.microtasks.is_empty() {
         return Err(VmError::Verify(
             "cannot save IBS0 snapshot with pending microtasks; drain first".into(),
@@ -331,7 +377,7 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
         .map_err(|_| VmError::OutOfMemory)?;
     vm.shapes.bump_proto_epoch();
     vm.sync_state_from_heap();
-    let regexp_ptrs = scan_live_cells_for_snapshot(vm)?;
+    let regexp_ptrs = scan_live_cells_for_snapshot(vm, prelude_caps)?;
 
     let mut w = Writer::new();
     w.0.extend_from_slice(SNAPSHOT_MAGIC);
@@ -539,6 +585,13 @@ pub fn save_snapshot(vm: &mut Vm) -> Result<Vec<u8>, VmError> {
         w.str(name);
     }
 
+    // 10. Declared rebindable prelude CapSlots (v10)
+    w.u32(prelude_caps.len() as u32);
+    for cap in prelude_caps {
+        w.u32(cap.slot);
+        w.u32(cap.generation);
+    }
+
     let checksum = fnv1a64(&w.0[HEADER_LEN..]);
     w.0[8..16].copy_from_slice(&checksum.to_le_bytes());
     Ok(w.0)
@@ -742,6 +795,7 @@ fn validate_snapshot_image(
     bound_callbacks: &[BoundCallback],
     web_slots: &[Value; 4],
     abort_signal_atom: u32,
+    prelude_caps: &[CapSlot],
 ) -> Result<(), VmError> {
     if tpl.len() < 8 || tpl.len() > TEMPLATE_END as usize || (tpl.len() & 7) != 0 {
         return Err(VmError::Verify("invalid IBS0 template region size".into()));
@@ -929,9 +983,16 @@ fn validate_snapshot_image(
                         return Err(VmError::Verify("truncated IBS0 NativeFn".into()));
                     }
                     if extra == BuiltinId::InvokeHostCap as u32 {
-                        return Err(VmError::Verify(
-                            "IBS0 snapshot contains HostCap NativeFn".into(),
-                        ));
+                        let bound_cap = rd_u32_le(buf, off + 12);
+                        let allowed = aux != 0
+                            && prelude_caps.iter().any(|cap| {
+                                bound_cap == cap.slot && aux == CapTable::gen_tag(cap.generation)
+                            });
+                        if !allowed {
+                            return Err(VmError::Verify(
+                                "IBS0 snapshot contains HostCap NativeFn".into(),
+                            ));
+                        }
                     }
                     if extra == BuiltinId::BoundCallback as u32 {
                         let cb_id = rd_u32_le(buf, off + 12) as usize;

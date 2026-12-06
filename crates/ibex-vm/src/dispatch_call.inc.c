@@ -7,7 +7,7 @@
 
     OP_LABEL(OP_RET, ret) {
         uint64_t ret_v = regs[ip[1]];
-        if (__builtin_expect(fp->pad == 1u && (ret_v & PTAG_MASK) != PTAG_OBJECT, 0)) {
+        if (__builtin_expect((int32_t)fp->mod_id < 0 && (ret_v & PTAG_MASK) != PTAG_OBJECT, 0)) {
             ret_v = fp->this_val;
         }
         if (__builtin_expect(fp == vm->entry_fp, 0)) {
@@ -28,7 +28,7 @@
     }
 
     OP_LABEL(OP_RET_UNDEF, ret_undef) {
-        uint64_t ret_v = __builtin_expect(fp->pad == 1u, 0) ? fp->this_val : ETAG_UNDEFINED;
+        uint64_t ret_v = __builtin_expect((int32_t)fp->mod_id < 0, 0) ? fp->this_val : ETAG_UNDEFINED;
         if (__builtin_expect(fp == vm->entry_fp, 0)) {
             vm->fp = fp;
             vm->cur_ip = ip;

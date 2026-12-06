@@ -8,7 +8,6 @@
 use crate::object;
 use crate::vm::Vm;
 use ibex_bc::ModuleView;
-use ibex_heap::{CellHeader, CellKind, ClosureCell};
 use ibex_value::{HeapPtr32, Value};
 use std::fmt::Write;
 
@@ -57,20 +56,12 @@ pub fn format_stack_trace(
                 skipping = false;
             }
         } else {
-            let mod_id = frame
-                .closure
-                .as_ptr()
-                .and_then(|ptr| {
-                    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-                    if hdr.kind() == Some(CellKind::Closure) {
-                        let cl = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell) };
-                        Some(cl.module_id as usize)
-                    } else {
-                        None
-                    }
-                })
-                .filter(|&id| id < vm.modules.len())
-                .unwrap_or(vm.active_module as usize);
+            let f_mod = frame.module_id() as usize;
+            let mod_id = if f_mod < vm.modules.len() {
+                f_mod
+            } else {
+                vm.active_module as usize
+            };
             let Some(module) = vm.modules.get(mod_id) else {
                 break;
             };

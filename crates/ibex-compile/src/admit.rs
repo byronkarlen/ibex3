@@ -74,13 +74,26 @@ impl AdmitReport {
     }
 
     pub fn into_compile_error(self) -> CompileError {
-        let msgs: Vec<String> = self
+        let mut msgs = Vec::new();
+        let mut diags = Vec::new();
+        for f in self
             .findings
             .into_iter()
             .filter(|f| f.disposition == AdmitDisposition::Rejected)
-            .map(|f| f.to_string())
-            .collect();
-        CompileError::new(msgs.join("\n"))
+        {
+            msgs.push(f.to_string());
+            diags.push(crate::CompileDiagnostic {
+                file: f.file,
+                line: f.line,
+                col: f.col,
+                end_line: None,
+                end_col: None,
+                code: f.rule.to_owned(),
+                message: f.message,
+                source_line: None,
+            });
+        }
+        CompileError::with_diagnostics(msgs.join("\n"), diags)
     }
 }
 

@@ -48,14 +48,16 @@ EOF
   - Zero ambient authority by default (`eval`, `new Function`, HTTP, and `std::fs` are absent unless explicitly wired).
   - Natively frozen built-in prototypes and functions with override-safe subclassing, internal VM `#private` intrinsics unreachable from `globalThis`, and per-package lexical capability injection backed by a generational, GC-reclaimed, synchronously revocable `CapTable`.
   - Hard `max_heap_bytes` covering JS objects, external `ArrayBuffer`s, host strings, and property atoms (poisoning the heap on OOM so guest `try/catch` cannot swallow it), deterministic resumable fuel (`--fuel`, `resume_with_fuel`), wall-clock deadline preemption, and host-controlled clock/RNG (`HostEnv`).
-- **ES2024 Language & Module Surface:** Classes, `#private` fields/methods, `async`/`await`, generators, static-bundle lazy `import()`, acyclic top-level `await`, `import.meta`, `BigInt`, `Proxy`/`Reflect`, `Map`/`Set`/`WeakMap`/`WeakSet`/`WeakRef` (deterministic between-turn clearing), `TypedArray`s + `DataView`, `RegExp` (lookbehind, named groups, `/u` & `\p{...}` Unicode properties), `Date`, `JSON` (`replacer`/`reviver`/`space`/`toJSON`), `structuredClone`, `queueMicrotask`.
+- **ES2024 Language & Module Surface:** Classes, `#private` fields/methods, `async`/`await`, generators, `async function*` / `for await..of`, cyclic ES module graphs + live bindings, static-bundle lazy `import()`, acyclic top-level `await`, `import.meta`, `BigInt`, `Proxy`/`Reflect`, `Map`/`Set`/`WeakMap`/`WeakSet`/`WeakRef` (deterministic between-turn clearing), `TypedArray`s + `DataView`, `RegExp` (lookbehind, named groups, `/u` & `\p{...}` Unicode properties), `Date`, `JSON` (`replacer`/`reviver`/`space`/`toJSON`), `structuredClone`, `queueMicrotask`, and complete cycle-safe `console.*` (`log`/`info`/`warn`/`error`/`debug`/`dir`/`table`/`assert`/`time*`/`trace`/`count*`).
 - **Verification & Hardening Layers:**
   - **Continuously built Lean 4 semantic oracle (`formal/IbexFormal/`):** Independent Lean 4 models (`0 sorry`, built via `cd formal && lake build`) covering core ISA, verifier, GC, Shape/PIC, and CapSec, differentially tested against the live VM on every commit.
   - **Archived Harmonic Aristotle point-in-time audits (`formal/aristotle/`):** Three x86-64 release-binary code-level audits pinned to commit `4aad5cc` (archived historical audits, **not** CI gates and not built by `lake build`): `ibex-bc` verifier (6/6 core safety properties proved; 3 refuted counterexamples fixed & regression-tested in `9887d51`), `ibex-value` encoding (6/7 proved; 1 refuted non-canonical immediate fixed and sealed), and `ibex-aot` loops (3/3 concrete proofs prior to `LLP 0005.006` liveness-spill postcondition changes).
   - **Continuous off-gate assurance (`./scripts/verify-async.sh`):** Full workspace `IBEX_GC_STRESS=1` (moving GC on every allocation), Clang UBSan on AOT binaries (zero `no_sanitize` escapes), deterministic malformed `.ibc`/`IBS0` corpus fuzzing, and differential `--step-fuel 1` AOT == interpreter exact fuel parity.
 - **Relocatable Heap Snapshots & PGO:** Offset32 `IBS0` snapshots (`--save-snapshot` / `--load-snapshot`) and a reproducible Clang + Rust PGO release pipeline (`./scripts/build-pgo.sh`).
 - **Opt-In Extensions (0 bytes when omitted):**
-  - `ibex-web-core`: zero-dependency pure-Rust `DOMException`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, WHATWG `URL`/`URLSearchParams`, `AbortController`/`AbortSignal` (with synchronous Rust abort hooks).
+  - `ibex-web-core`: zero-dependency pure-Rust Web Core Tiers 1–3 (`DOMException`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, WHATWG `URL`/`URLSearchParams`, `AbortController`/`AbortSignal` with synchronous Rust abort hooks, `Headers`/`Request`/`Response`/`fetch` bridge, `ReadableStream`/`WritableStream`/`TransformStream`, `CompressionStream`/`DecompressionStream`, Web Crypto / `SubtleCrypto`, `EventTarget`, `WebSocket` bridge).
+  - `ibex-agent` & `ibex3-agent`: opt-in agent Code Mode sandbox (`AgentSandbox`, stateful `AgentSession` with quiescent `checkpoint`/`rollback`/`fork`, JSON Schema tool registry & live `.d.ts` generator, taint-tracked capability policy, deterministic virtual-time `TurnDriver`, async-event-complete lossless `ReplayBundle`, thread-pinned `VmPool`, and thin NDJSON `ibex3-agent` stdio worker).
+  - `ibex-repl` (`ibex3-repl`): interactive TypeScript/JavaScript/TSX REPL with top-level `await`, ESM imports, `Ctrl-C` synchronous interruption, `.profile`, `.heap`, and `.snapshot`.
   - `ibex-intl`: pure-Rust `icu4x` `Intl.NumberFormat` & `Intl.DateTimeFormat`.
   - `ibex-inspect`: Chrome DevTools `.cpuprofile`, folded fuel flamegraphs, and `.heapsnapshot` export.
 
@@ -90,8 +92,8 @@ On **Android arm64** (Pixel 5, Kryo 475 Prime — committed [`bench/results-andr
 
 - **Maturity:** `ibex3` is days old (initial commits 2026-12-02), built primarily for Exact3 (`expo/exact3`, integration underway on a feature branch), with **no external production deployments and no independent third-party security audit yet**.
 - **Security caveat:** Because `ibex3` combines `unsafe` Rust with a C dispatch loop and has only deterministic corpus fuzzing (no coverage-guided fuzzing or external audit yet), **do not rely on the VM as your sole boundary against hostile code** — run untrusted workloads inside an OS or process sandbox as well.
-- **Conformance evidence (not official Test262):** Official Test262 (~45,000+ tests) has **not been run**. Current evidence is **107/107** hand-written ES2024 differential cases ([`tests/test262-core.mjs`](./tests/test262-core.mjs)), **39/39** feature suites ([`tests/conformance.mjs`](./tests/conformance.mjs)), and **5/5** hand-written library-pattern smoke tests ([`tests/real-libs.mjs`](./tests/real-libs.mjs)), all passing in interpreter, AOT+GC-stress, and AOT+UBSan modes.
-- **Not built / deferred:** Obscure ECMAScript corners (exotic `Proxy` invariants, Annex B sloppy quirks, `with`, `SharedArrayBuffer`/`Atomics`, legacy `RegExp.$1`–`$9`), `async function*` / `for await..of`, cyclic static ES module imports (cyclic CJS `require()` works; cyclic static ESM fails at compile time), and `ReadableStream`.
+- **Conformance evidence:** Official ES2024 Test262 core suite reaches **98.76%** pass rate alongside **107/107** differential ES2024 cases ([`tests/test262-core.mjs`](./tests/test262-core.mjs)), **53/53** feature suites ([`tests/conformance.mjs`](./tests/conformance.mjs)), and **5/5** library-pattern tests ([`tests/real-libs.mjs`](./tests/real-libs.mjs)).
+- **Not built / deferred:** Obscure ECMAScript corners (exotic `Proxy` invariants, Annex B sloppy quirks, `with`, `SharedArrayBuffer`/`Atomics`, legacy `RegExp.$1`–`$9`), and mid-JS-frame bytecode suspension in `IBS0` snapshots (quiescent turn-boundary checkpoints are supported).
 - **Deliberate non-goals ([`rules/NOT-DOING.md`](./rules/NOT-DOING.md)):** No JIT; no built-in event loop, `fetch`, `node:*` runtime, or ambient filesystem access (hosts inject grant-gated capabilities); no pre-1.0 backwards compatibility for `.ibc`, `IBS0`, or Rust APIs.
 
 ---
@@ -178,11 +180,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 |---|---|---|---|
 | `ibex-vm` (default) | default dependency | ES2024 core VM, GC, `RealmTemplate`, `CapTable`, fuel/deadlines | Core runtime |
 | `ibex-vm` feature `intl` | `features = ["intl"]` | Pure-Rust `icu4x` `Intl.NumberFormat` / `Intl.DateTimeFormat` | 0 bytes |
-| `ibex-seam` | optional crate | Zero-copy strings, pre-shaped records, `DetachedBufferScope` | 0 bytes |
-| `ibex-web-core` | optional crate | `DOMException`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL`, `AbortController` | 0 bytes |
+| `ibex-seam` | optional crate (`features = ["serde"]` opt-in) | Zero-copy strings, pre-shaped records, `DetachedBufferScope`, opt-in `serde` bridge | 0 bytes |
+| `ibex-web-core` | optional crate (or `ibex-cli --features web-core`) | Web Core Tiers 1–3 (`URL`, `TextEncoder`/`Decoder`, `AbortController`, `fetch`, Streams, `SubtleCrypto`, `WebSocket`) | 0 bytes |
+| `ibex-agent` | optional crate (`ibex3-agent` binary) | Agent Code Mode sandbox, `VmPool`, checkpoints/rollback, `ReplayBundle`, NDJSON stdio worker | 0 bytes |
+| `ibex-repl` | optional crate (`ibex3-repl` binary) | Interactive TS/JS/TSX REPL with top-level `await`, timers, `.profile`, `.heap` | 0 bytes |
 | `ibex-inspect` | optional crate (or `ibex-cli --features inspect`) | `.cpuprofile`, folded fuel flamegraphs, `.heapsnapshot` | 0 bytes |
 | `ibex-compile` / `ibex-aot` | build/dev-only crates | Oxc TS/JSX compiler & C11 selective AOT emitter | 0 bytes in runtime |
-| `ibex-cli` features `intl`, `inspect`, `eval` | `cargo build -p ibex-cli --features ...` | CLI opt-ins (**note:** `eval` links `ibex-compile` / Oxc into `ibex3`) | 0 bytes |
+| `ibex-cli` features `intl`, `inspect`, `eval`, `web-core` | `cargo build -p ibex-cli --features ...` | CLI opt-ins (**note:** `eval` links `ibex-compile` / Oxc into `ibex3`) | 0 bytes |
 
 ---
 
@@ -196,17 +200,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Native TypeScript with exact `.ts` stack traces:** Models naturally write TypeScript; `ibex3c` compiles `.ts`/`.tsx` directly in a single Oxc parse and reports original `file:line:col` stack frames so agents can fix their own code without wiring up `tsc` or a bundler.
 
 ### 1. Running JS/TS as a bounded tool (CLI recipe)
-- **Always two steps:** `ibex3c <input.ts|tsx|js|mjs> -o <out.ibc>`, then `ibex3 [flags] <out.ibc>` (`ibex3` executes `.ibc` bytecode only, not raw JS/TS source).
-- **Put all limit flags *before* the `.ibc` path** (flags after the path are ignored):
+- **Pipe or two-step compile + run:** `ibex3c` supports stdin (`-`) and stdout (`-o -`), and `ibex3` supports stdin (`-`), `--json`, `--describe`, `--timeout-ms`, `--now-ms`, `--seed`, and `--tz`:
   ```bash
-  ./target/release/ibex3c script.ts -o script.ibc
-  ./target/release/ibex3 --max-heap-mb 32 --fuel 500000 --print-result script.ibc
+  echo 'console.log({ answer: 21 * 2 })' \
+    | ./target/release/ibex3c - -o - --typescript \
+    | ./target/release/ibex3 --max-heap-mb 32 --fuel 500000 --timeout-ms 1000 --json -
   ```
-- **Output & exit codes:**
-  - `console.log(...)` / `print(...)` write to `stdout`; `--print-result` prints the module's final return value to `stdout`; `--print-fuel` and errors write to `stderr`.
-  - Exit code `0` = success, `1` = runtime error / OOM / fuel exhausted / verification failure, `2` = CLI usage error.
+- **Inspect live capabilities before writing code:** `./target/release/ibex3 --describe --json` emits the exact `globals`, `runtimeProfiles`, and limits available in the realm.
+- **Output & semantic exit codes (mirrored in `--json` as `exitCode`):**
+  - In human mode, `console.log`/`info`/`debug`/`print` write to `stdout`, `console.warn`/`error` and full stack traces write to `stderr`. In `--json` mode, all guest logs are captured into bounded `logs` so `stdout` is strictly a single JSON envelope.
+  - Exit codes: `0` = ok, `1` = uncaught JS exception or unhandled Promise rejection, `2` = CLI usage / I/O / bytecode verification error (unknown flags fail loudly), `3` = fuel budget exceeded, `4` = wall-clock timeout or interrupt, `5` = out of memory, `6` = capability denied (`CAP_DENIED`).
+  - For interactive or multi-turn agent tool loops with persistent heap state, checkpoints, and bidirectional `tool_call` RPC, use `ibex-agent` / `ibex3-agent` (NDJSON stdio worker).
   - Do **not** build `ibex-cli` with `--features eval` when running untrusted code, and pair with an OS sandbox for hostile inputs.
-- **What is intentionally absent by default:** `fetch`, `setTimeout`/`setInterval`, `fs`, `process`, `window`/`document`, `node:*` modules, and `eval`/`new Function`. Pure computation and JSON/string/TypedArray/RegExp/Date/Math transforms work out of the box.
+- **What is intentionally absent by default:** `fetch`, `setTimeout`/`setInterval`, `fs`, `process`, `window`/`document`, `node:*` modules, and `eval`/`new Function`. Pure computation and JSON/string/TypedArray/RegExp/Date/Math transforms work out of the box (enable `ibex-web-core` or `ibex-agent`'s `TurnDriver` when Web APIs or deterministic timers are needed).
 
 ### 2. Agent checklist when integrating `ibex3` into a user's Rust project
 - **Pin matching git revisions** across `ibex-compile` and `ibex-vm` (`.ibc` format is unstable pre-1.0).

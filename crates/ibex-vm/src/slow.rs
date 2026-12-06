@@ -69,6 +69,9 @@ pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
         vm.state.status = DISPATCH_BUDGET;
         return 0;
     }
+    if let Some(grant) = vm.handle_budget_interrupt() {
+        return grant;
+    }
     if vm.state.fuel_remaining_u64 == u64::MAX {
         vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
         return DEFAULT_FUEL_SLICE;
@@ -1339,6 +1342,8 @@ pub unsafe extern "C" fn ibex_slow_throw(state: *mut VmState, exc_raw: u64) -> *
         if !code_base.is_null() && !throw_ip.is_null() && throw_ip >= code_base {
             let pc = (throw_ip as usize - code_base as usize) as u32;
             if let Some(h) = vm.lookup_exception_handler(fn_id, pc) {
+                vm.last_throw_frames.clear();
+                vm.last_throw_exc_bits = 0;
                 vm.state.fp = fp;
                 vm.state.status = DISPATCH_OK;
                 unsafe {
@@ -1348,6 +1353,8 @@ pub unsafe extern "C" fn ibex_slow_throw(state: *mut VmState, exc_raw: u64) -> *
             }
         }
         if fp == entry_fp {
+            vm.sync_heap_from_state();
+            vm.capture_throw_frames(exc);
             vm.state.exception = exc;
             vm.state.status = DISPATCH_THROW;
             return core::ptr::null();

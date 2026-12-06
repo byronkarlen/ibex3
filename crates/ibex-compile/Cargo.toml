@@ -9,6 +9,7 @@ ibex-value = { path = "../ibex-value" }
 ibex-bc = { path = "../ibex-bc" }
 oxc_allocator = "0.158"
 oxc_ast = "0.158"
+oxc_diagnostics = "0.158"
 oxc_parser = "0.158"
 oxc_semantic = "0.158"
 oxc_span = "0.158"

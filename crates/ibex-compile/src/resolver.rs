@@ -398,6 +398,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             base
         };
 
+        crate::limits::check_source_limits(source, &resolved.id, &self.opts.limits)?;
         let parsed = Parser::new(self.allocator, source, ty)
             .with_options(ParseOptions {
                 allow_return_outside_function: is_cjs,
@@ -405,16 +406,25 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             })
             .parse();
         if !parsed.diagnostics.is_empty() {
-            return Err(CompileError::new(format!(
-                "{}: {}",
-                resolved.id,
-                parsed
-                    .diagnostics
-                    .iter()
-                    .map(|d| d.clone().render_with_source_code(source).to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )));
+            let diags = crate::limits::oxc_diagnostics_to_structured(
+                source,
+                &resolved.id,
+                "E_SYNTAX",
+                &parsed.diagnostics,
+            );
+            return Err(CompileError::with_diagnostics(
+                format!(
+                    "{}: {}",
+                    resolved.id,
+                    parsed
+                        .diagnostics
+                        .iter()
+                        .map(|d| d.clone().render_with_source_code(source).to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+                diags,
+            ));
         }
         let program: &'a Program<'a> = self.allocator.alloc(parsed.program);
         let built = SemanticBuilder::new()
@@ -422,17 +432,32 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             .with_check_syntax_error(true)
             .build(program);
         if !built.diagnostics.is_empty() {
-            return Err(CompileError::new(format!(
-                "{}: {}",
-                resolved.id,
-                built
-                    .diagnostics
-                    .iter()
-                    .map(|d| d.clone().render_with_source_code(source).to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )));
+            let diags = crate::limits::oxc_diagnostics_to_structured(
+                source,
+                &resolved.id,
+                "E_SEMANTIC",
+                &built.diagnostics,
+            );
+            return Err(CompileError::with_diagnostics(
+                format!(
+                    "{}: {}",
+                    resolved.id,
+                    built
+                        .diagnostics
+                        .iter()
+                        .map(|d| d.clone().render_with_source_code(source).to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+                diags,
+            ));
         }
+        crate::limits::check_semantic_ast_depth(
+            source,
+            &resolved.id,
+            &built.semantic,
+            &self.opts.limits,
+        )?;
 
         let line_index = LineIndex::new(source);
         if let Some(policy) = &self.opts.admit_policy {
@@ -805,6 +830,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             fn_bases.push(cursor as u16);
             cursor += count;
         }
+        crate::limits::check_function_count(&entry_label, cursor, &self.opts.limits)?;
 
         // 7. Emit fn#0 (bundle bootstrap) and helpers.
         let bootstrap = build_bundle_entry(

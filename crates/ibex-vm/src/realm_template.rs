@@ -82,10 +82,10 @@ struct ModuleTemplate {
 #[derive(Clone)]
 pub struct RealmTemplate {
     id: u64,
-    template_bytes: Vec<u8>,
+    template_bytes: Arc<[u8]>,
     old_start: u32,
     old_bytes: Vec<u8>,
-    externals: Vec<Option<Vec<u8>>>,
+    externals: Vec<Option<Arc<[u8]>>>,
     intrinsics: Intrinsics,
     wk: WellKnownAtoms,
     shapes: ShapeTable,
@@ -149,7 +149,28 @@ impl RealmTemplate {
     pub fn module_count(&self) -> usize {
         self.modules.len()
     }
+
+    /// Approximate resident memory of this captured template (used for checkpoint byte caps).
+    #[inline]
+    pub fn approx_bytes(&self) -> usize {
+        let ext_bytes: usize = self
+            .externals
+            .iter()
+            .filter_map(|e| e.as_ref().map(|b| b.len()))
+            .sum();
+        self.template_bytes
+            .len()
+            .saturating_add(self.old_bytes.len())
+            .saturating_add(ext_bytes)
+            .saturating_add(self.atoms.allocated_bytes())
+    }
 }
+
+// @ref LLP 0014.001#23-realmtemplate-reset-hygiene-fixes-caught-by-panel — compile-time Send + Sync assertion on RealmTemplate
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<RealmTemplate>();
+};
 
 struct RootRelocator {
     src_start: u32,
@@ -341,6 +362,40 @@ impl Vm {
         )
     }
 
+    /// Mint a frozen rebindable `HostCap` placeholder whose slot can be rebound across
+    /// quiescent session checkpoints without disqualifying template capture when invoked on
+    /// active turns (unlike [`Vm::mint_prelude_cap`], which guards static init-only templates).
+    ///
+    /// @ref LLP 0014.003#22-rebindable-prelude-capslots-in-ibs0-v10-cratesibex-vmsrcsnapshot_capsrs — rebindable session caps
+    pub fn mint_rebindable_cap(
+        &mut self,
+        name: &str,
+        callback: CapCallback,
+    ) -> Result<(Value, CapSlot), VmError> {
+        self.mint_host_cap(name, callback)
+    }
+
+    /// Construct a fresh [`Vm`] shell and initialize it directly from `tmpl` (used to replace a
+    /// terminally `corrupt` OOM shell cleanly, immediately unmapping dirty OOM pages).
+    ///
+    /// @ref LLP 0014.001#22-splitting-oom_latched-vs-terminal-corrupt--vmfrom_template — Vm::from_template
+    pub fn from_template(tmpl: &RealmTemplate, cfg: crate::vm::VmConfig) -> Result<Self, VmError> {
+        let mut vm = Self::new_empty(cfg)?;
+        vm.reset_from_template(tmpl)?;
+        Ok(vm)
+    }
+
+    /// Construct a fresh [`Vm`] shell initialized from `tmpl` with rebound prelude capabilities.
+    pub fn from_template_with_caps(
+        tmpl: &RealmTemplate,
+        cfg: crate::vm::VmConfig,
+        bindings: Vec<(CapSlot, CapCallback)>,
+    ) -> Result<(Self, Value), VmError> {
+        let mut vm = Self::new_empty(cfg)?;
+        let root = vm.reset_from_template_with_caps(tmpl, bindings)?;
+        Ok((vm, root))
+    }
+
     /// Capture an immutable [`RealmTemplate`] alongside one extra rooted `Value` (such as a
     /// module's evaluated export namespace object) returned by [`Vm::reset_from_template_with_root`].
     pub fn capture_realm_template_with_root(
@@ -401,19 +456,19 @@ impl Vm {
         self.sync_state_from_heap();
         verify_host_caps(self, relocated_root, prelude_caps)?;
 
-        let template_bytes = self.heap.template_snapshot().to_vec();
+        let template_bytes: Arc<[u8]> = Arc::from(self.heap.template_snapshot());
         let (old_start, old_in_b, old_slice) = self.heap.old_space_snapshot();
         debug_assert!(!old_in_b);
         let old_bytes = old_slice.to_vec();
         let mut ext_bytes = 0usize;
-        let externals: Vec<Option<Vec<u8>>> = self
+        let externals: Vec<Option<Arc<[u8]>>> = self
             .heap
             .externals_ref()
             .iter()
             .map(|e| {
                 if e.live {
                     ext_bytes += e.data.len();
-                    Some(e.data.to_vec())
+                    Some(Arc::from(&*e.data))
                 } else {
                     None
                 }
@@ -423,7 +478,9 @@ impl Vm {
             .len()
             .saturating_add(old_bytes.len())
             .saturating_add(ext_bytes)
-            .saturating_add(self.roots.atoms.allocated_bytes());
+            .saturating_add(self.roots.atoms.allocated_bytes())
+            .saturating_add(self.shapes.approx_bytes)
+            .saturating_add(self.symbols.tracked_bytes);
 
         let modules: Vec<ModuleTemplate> = self
             .modules
@@ -567,10 +624,11 @@ impl Vm {
                 bindings.len()
             )));
         }
+        let mut seen_slots = HashSet::with_capacity(bindings.len());
         for &(slot, _) in &bindings {
-            if !tmpl.prelude_caps.contains(&slot) {
+            if !tmpl.prelude_caps.contains(&slot) || !seen_slots.insert(slot.slot) {
                 return Err(VmError::Verify(format!(
-                    "unexpected prelude CapSlot ({}, gen {}) not declared in RealmTemplate",
+                    "unexpected or duplicate prelude CapSlot ({}, gen {}) not declared in RealmTemplate",
                     slot.slot, slot.generation
                 )));
             }
@@ -583,15 +641,21 @@ impl Vm {
     }
 
     fn reset_from_template_inner(&mut self, tmpl: &RealmTemplate) -> Result<Value, VmError> {
-        if self.heap.is_poisoned() || self.heap.max_heap_bytes < tmpl.min_heap_bytes() {
+        if self.heap.is_corrupt() || self.heap.max_heap_bytes < tmpl.min_heap_bytes() {
             return Err(VmError::OutOfMemory);
         }
+        if self.roots.active_frames > 0 || self.nested_rust_depth > 0 {
+            return Err(VmError::Internal(
+                "cannot reset RealmTemplate while JS frames are active".into(),
+            ));
+        }
+        let was_oom = self.heap.is_oom_latched();
         let externals: Vec<ExternalPayload> = tmpl
             .externals
             .iter()
             .map(|slot| match slot {
                 Some(bytes) => {
-                    let data = bytes.clone().into_boxed_slice();
+                    let data = bytes.as_ref().to_vec().into_boxed_slice();
                     let used_len = data.len();
                     ExternalPayload {
                         data,
@@ -619,7 +683,7 @@ impl Vm {
             .map_err(|_| VmError::OutOfMemory)?;
 
         let dst_old_start = self.heap.old_start_for(false);
-        let same_tmpl = self.last_template_id == tmpl.id;
+        let same_tmpl = !was_oom && self.last_template_id == tmpl.id;
         let shapes_unchanged = same_tmpl
             && self.shapes.mutation_epoch == tmpl.shapes.mutation_epoch
             && self.shapes.proto_epoch == tmpl.shapes.proto_epoch;
@@ -872,13 +936,21 @@ impl Vm {
         self.roots.handles.clear();
         self.roots.pending_exception = Value::UNDEFINED;
         self.roots.microtasks.clear();
+        self.roots.unhandled_rejections.clear();
+        self.unhandled_rejections_overflow = 0;
+        self.console_state.clear();
+        self.interrupted_abort = false;
+        self.clear_diagnostics();
         self.roots.settled_pins.clear();
         self.roots.counter_pins.clear();
         self.roots.host_roots.clear();
         self.roots.host_root_free.clear();
         self.roots.live_host_roots = 0;
         self.roots.cap_table.clear();
-        self.abort_hooks = std::sync::Arc::new(crate::host::AbortHookTable::default());
+        let preserved_ext = self.abort_hooks.clone_host_ext();
+        self.abort_hooks = std::sync::Arc::new(crate::host::AbortHookTable::with_host_ext(
+            preserved_ext,
+        ));
         self.start_instant = std::time::Instant::now();
         self.system_origin_ms = None;
         self.last_perf_now_ms = 0.0;

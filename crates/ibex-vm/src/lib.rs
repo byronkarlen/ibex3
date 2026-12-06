@@ -18,15 +18,19 @@ pub mod cap_table;
 pub mod coerce;
 pub mod collection_hash;
 pub mod collections;
+pub mod console;
 pub mod dataview;
 pub mod date;
 pub mod descriptor;
+pub mod diagnostics;
 pub mod es2024_ops;
 pub mod es2024_wave;
 mod es2024_wave2;
 pub mod fuel;
 pub mod host;
+pub mod inspect_fmt;
 pub mod inspect_hooks;
+pub mod interrupt;
 #[cfg(feature = "intl")]
 pub mod intl_bridge;
 pub mod intrinsics;
@@ -73,14 +77,23 @@ pub use builtins::{
     register_named_external_native,
 };
 pub use cap_table::{CapCallback, CapSlot, CapTable, MethodCapCallback, RevocationEpoch};
+pub use console::ConsoleState;
+pub use diagnostics::{
+    MAX_TRACKED_UNHANDLED_REJECTIONS, OomSource, RealmDescription, StopContext, StopReason,
+    ThrownReport,
+};
 pub use host::{
     AbortHookCallback, AbortHookTable, ConsoleLevel, HostClock, HostConsole, HostEnv, HostPromise,
     HostRng, HostRngSource, HostRoot, HostRootSlot,
 };
 pub use ibex_heap::HeapStats;
+pub use inspect_fmt::{InspectFormatOptions, format_console_args, format_inspect, summarize_value_shape};
+pub use interrupt::{InterruptHandle, InterruptKind, PauseReason};
 pub use realm_template::RealmTemplate;
 pub use root::{Handle, HandleSlice, RootScope};
-pub use snapshot::{restore_snapshot, save_snapshot};
+pub use snapshot::{
+    restore_snapshot, restore_snapshot_with_caps, save_snapshot, save_snapshot_with_prelude_caps,
+};
 pub use vm::{RunOutcome, Vm, VmConfig, VmError};
 
 #[cfg(test)]

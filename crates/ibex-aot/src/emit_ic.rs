@@ -280,7 +280,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str) {
     let _ = writeln!(out, "                    nxt->saved_ip = fm->code + post_pc; nxt->saved_regs = fp->regs; nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "                    nxt->regs = nr; nxt->closure = cv; nxt->this_val = tv;");
     let _ = writeln!(out, "                    uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);");
-    let _ = writeln!(out, "                    memcpy(&nxt->fn_id, &fmeta, 8); nxt->argc = argc; nxt->pad = 0u;");
+    let _ = writeln!(out, "                    memcpy(&nxt->fn_id, &fmeta, 8); nxt->argc = argc; nxt->mod_id = vm->cur_module_id;");
     let _ = writeln!(out, "                    uint32_t budget = vm->fuel_budget_left;");
     let _ = writeln!(out, "                    if (__builtin_expect(--budget == 0u, 0)) {{");
     let _ = writeln!(out, "                        vm->fp = nxt; vm->cur_ip = cfm->code;");

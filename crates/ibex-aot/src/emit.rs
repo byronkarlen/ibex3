@@ -1052,7 +1052,7 @@ fn emit_call(
         out.push('\n');
     }
     let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_fregs << 32) | ((uint64_t){dst}u << 48);");
-    let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8); _nxt->argc = {argc}u; _nxt->pad = 0u;");
+    let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8); _nxt->argc = {argc}u; _nxt->mod_id = vm->cur_module_id;");
     let _ = writeln!(out, "              if (__builtin_expect(--budget == 0u, 0)) {{");
     let _ = writeln!(out, "                  vm->fp = _nxt; vm->cur_ip = _cfm->code;");
     let _ = writeln!(out, "                  budget = ibex_slow_budget(vm);");
@@ -1190,7 +1190,7 @@ fn emit_direct_call(
         out.push('\n');
     }
     let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_fregs << 32) | ((uint64_t){dst}u << 48);");
-    let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8); _nxt->argc = {argc}u; _nxt->pad = 0u;");
+    let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8); _nxt->argc = {argc}u; _nxt->mod_id = vm->cur_module_id;");
     let _ = writeln!(out, "              if (__builtin_expect(--budget == 0u, 0)) {{");
     let _ = writeln!(out, "                  vm->fp = _nxt; vm->cur_ip = _cfm->code;");
     let _ = writeln!(out, "                  budget = ibex_slow_budget(vm);");

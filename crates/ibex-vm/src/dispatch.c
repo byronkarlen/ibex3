@@ -133,7 +133,7 @@ static __attribute__((noinline)) int ibex_try_construct_fast(
     uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48) | ((uint64_t)OP_LEN_CONSTRUCT << 56);
     memcpy(&nxt->fn_id, &fmeta, 8);
     nxt->argc = argc;
-    nxt->pad = 1u;
+    nxt->mod_id = cl_mod | 0x80000000u;
     *out_nxt = nxt;
     *out_code = code;
     return 1;
@@ -216,7 +216,7 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
         uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
         memcpy(&nxt->fn_id, &fmeta, 8);
         nxt->argc = new_argc;
-        nxt->pad = 0u;
+        nxt->mod_id = tmod;
         *out_nxt = nxt;
         *out_code = fm->code;
         return 1;
@@ -299,7 +299,7 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
                         uint64_t _fmeta = (uint64_t)_fn_id | ((uint64_t)_fregs << 32) | ((uint64_t)(dst_) << 48) | ((uint64_t)(call_len_) << 56); \
                         memcpy(&_nxt->fn_id, &_fmeta, 8); \
                         _nxt->argc = _argc; \
-                        _nxt->pad = 0u; \
+                        _nxt->mod_id = _cl_mod; \
                         if (__builtin_expect(_fm->aot_fn != NULL, 0)) { \
                             slow_aot_fn = _fm->aot_fn; slow_aot_nxt = _nxt; slow_aot_code = _code; \
                             goto L_call_aot_slow; \
@@ -465,7 +465,7 @@ L_call_aot_slow: {
     if (__builtin_expect(st == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;
     cage = vm->cage_base;
     if (__builtin_expect(st == DISPATCH_OK, 1)) {
-        if (__builtin_expect(slow_aot_nxt->pad == 1u && (aot_ret & PTAG_MASK) != PTAG_OBJECT, 0)) {
+        if (__builtin_expect((int32_t)slow_aot_nxt->mod_id < 0 && (aot_ret & PTAG_MASK) != PTAG_OBJECT, 0)) {
             aot_ret = slow_aot_nxt->this_val;
         }
         vm->fp = fp; regs[slow_aot_nxt->dst_reg] = aot_ret; NEXT_AT(slow_aot_nxt->saved_ip);

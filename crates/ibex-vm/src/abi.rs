@@ -209,10 +209,28 @@ pub struct CallFrame {
     pub dst_reg: u8,
     pub call_len: u8,
     pub argc: u32,
-    pub pad: u32,
+    /// Defining `LoadedModule` index in bits `0..31` plus `CALL_FRAME_CONSTRUCT_FLAG` in bit 31
+    /// (`0` bytes added; enables OOM-safe stack capture without heap derefs AND fast construct returns).
+    ///
+    /// @ref LLP 0014.000#21-zero-byte-callframemod_id--oom-safe-stack-capture — CallFrame.mod_id
+    pub mod_id: u32,
 }
 
+/// Bit 31 of `CallFrame::mod_id` marks fast-path `new Ctor(...)` frames so `Ret`/`RetUndef`
+/// and `new.target` avoid an extra CallFrame field while preserving `module_id()` in bits `0..31`.
+pub const CALL_FRAME_CONSTRUCT_FLAG: u32 = 0x8000_0000;
+pub const CALL_FRAME_MOD_ID_MASK: u32 = 0x7fff_ffff;
+
 impl CallFrame {
+    #[inline(always)]
+    pub const fn module_id(&self) -> u32 {
+        self.mod_id & CALL_FRAME_MOD_ID_MASK
+    }
+
+    #[inline(always)]
+    pub const fn is_construct(&self) -> bool {
+        (self.mod_id & CALL_FRAME_CONSTRUCT_FLAG) != 0
+    }
     /// All-zero inactive frame so `vec![CallFrame::zeroed(); N]` uses OS demand-zeroed pages!
     #[inline(always)]
     pub const fn zeroed() -> Self {
@@ -228,7 +246,7 @@ impl CallFrame {
             dst_reg: 0,
             call_len: 0,
             argc: 0,
-            pad: 0,
+            mod_id: 0,
         }
     }
 }
@@ -247,7 +265,7 @@ impl Default for CallFrame {
             dst_reg: 0,
             call_len: 0,
             argc: 0,
-            pad: 0,
+            mod_id: 0,
         }
     }
 }

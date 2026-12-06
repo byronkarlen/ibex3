@@ -36,7 +36,22 @@ fn reject_proxy_cycles(
 /// Restore a fresh `Vm` from a relocatable `IBS0` snapshot, verifying integrity and the
 /// complete bounded heap representation BEFORE installing heap bytes, rebinding external
 /// `data_ptr`s, or recompiling live `RegExpCell`s.
+/// Fails closed if the snapshot declares any prelude `CapSlot`s; use
+/// [`restore_snapshot_with_caps`] to supply fresh capability callbacks.
 pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
+    restore_snapshot_with_caps(bytes, config, Vec::new())
+}
+
+/// Restore a fresh `Vm` from a relocatable `IBS0` v10 snapshot and rebind every declared prelude
+/// [`CapSlot`] to a fresh [`CapCallback`], failing closed on any count mismatch, unknown slot, or
+/// duplicate binding.
+///
+/// @ref LLP 0014.003#22-rebindable-prelude-capslots-in-ibs0-v10-cratesibex-vmsrcsnapshot_capsrs — restore_snapshot_with_caps
+pub fn restore_snapshot_with_caps(
+    bytes: &[u8],
+    config: VmConfig,
+    bindings: Vec<(CapSlot, CapCallback)>,
+) -> Result<Vm, VmError> {
     if bytes.len() < HEADER_LEN || &bytes[0..4] != SNAPSHOT_MAGIC {
         return Err(VmError::Verify("invalid IBS0 magic".into()));
     }
@@ -283,8 +298,45 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         ext_natives.push((r.u16()?, r.str()?));
     }
 
+    let cap_n = r.u32()? as usize;
+    if cap_n != bindings.len() {
+        return Err(VmError::Verify(format!(
+            "IBS0 prelude HostCap binding count mismatch: expected {cap_n}, got {}",
+            bindings.len()
+        )));
+    }
+    let mut prelude_caps = Vec::with_capacity(cap_n.min(64));
+    let mut seen_cap_slots = HashSet::with_capacity(cap_n.min(64));
+    for _ in 0..cap_n {
+        let slot = r.u32()?;
+        let generation = r.u32()?;
+        if generation == 0 || !seen_cap_slots.insert(slot) {
+            return Err(VmError::Verify(
+                "invalid or duplicate prelude CapSlot in IBS0 snapshot".into(),
+            ));
+        }
+        prelude_caps.push(CapSlot { slot, generation });
+    }
+
     if r.pos != r.data.len() {
         return Err(VmError::Verify("trailing bytes in IBS0 snapshot".into()));
+    }
+
+    if bindings.len() != prelude_caps.len() {
+        return Err(VmError::Verify(format!(
+            "IBS0 prelude HostCap binding count mismatch: expected {}, got {}",
+            prelude_caps.len(),
+            bindings.len()
+        )));
+    }
+    let mut bound_slots = HashSet::with_capacity(bindings.len());
+    for &(slot, _) in &bindings {
+        if !prelude_caps.contains(&slot) || !bound_slots.insert(slot.slot) {
+            return Err(VmError::Verify(format!(
+                "unexpected or duplicate IBS0 prelude CapSlot ({}, gen {})",
+                slot.slot, slot.generation
+            )));
+        }
     }
 
     // Complete pre-install validation of the bounded heap & root graph!
@@ -305,6 +357,7 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         &bound_callbacks,
         &web_slots,
         abort_signal_atom,
+        &prelude_caps,
     )?;
 
     // Construct fresh VM shell and check geometry BEFORE installing heap bytes.
@@ -336,6 +389,9 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
     vm.roots.web_slots = web_slots;
     vm.roots.abort_signal_atom = abort_signal_atom;
     crate::host::rebind_snapshot_ext_natives(&mut vm, &ext_natives)?;
+    for (slot, cb) in bindings {
+        vm.roots.cap_table.bind_prelude_slot(slot, cb)?;
+    }
 
     // Recompile only the verified live RegExpCells into the fresh VM's RegExpCache.
     for ptr in regexp_ptrs {

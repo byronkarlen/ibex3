@@ -65,7 +65,10 @@ impl Vm {
     /// throw never sets it, even one raised after the turn's last fuel unit was spent.
     #[inline]
     pub fn budget_exhausted(&self) -> bool {
-        self.timed_out || self.overdraw_exceeded || self.state.status == DISPATCH_BUDGET
+        self.timed_out
+            || self.interrupted_abort
+            || self.overdraw_exceeded
+            || self.state.status == DISPATCH_BUDGET
     }
 
     /// Whether memory stopped the most recent execution: the heap is poisoned, the atom table is
@@ -121,6 +124,8 @@ impl Vm {
     #[inline]
     pub(crate) fn available_fuel(&self) -> u64 {
         if self.timed_out
+            || self.interrupted_abort
+            || self.poll_interrupt() == crate::interrupt::InterruptKind::Abort
             || self
                 .deadline
                 .is_some_and(|dl| std::time::Instant::now() >= dl)
@@ -153,7 +158,7 @@ impl Vm {
     /// error to a thrown value still ends the turn: guest `catch` never observes exhaustion.
     #[inline]
     pub fn charge_runtime_fuel(&mut self, units: u64) -> Result<(), VmError> {
-        if self.check_deadline() {
+        if self.check_deadline() || self.check_interrupt_abort() {
             self.mark_budget_exceeded();
             return Err(VmError::BudgetExceeded);
         }
@@ -184,6 +189,10 @@ impl Vm {
         self.state.status = DISPATCH_BUDGET;
         self.state.fuel_budget_left = 0;
         self.state.fuel_slice_granted = 0;
+        if self.last_stop_context.is_none() {
+            let reason = self.classify_budget_stop_reason();
+            self.record_stop_context(reason);
+        }
         if self.roots.active_frames > 0 && !self.state.fp.is_null() && !self.state.funcs.is_null() {
             unsafe {
                 let fp = &*self.state.fp;
@@ -196,7 +205,7 @@ impl Vm {
     /// Charge `units` of deterministic fuel from Rust runtime helpers (microtasks, RegExp, JSON).
     #[inline]
     pub fn charge_fuel(&mut self, units: u64) -> Result<(), VmError> {
-        if self.check_deadline() {
+        if self.check_deadline() || self.check_interrupt_abort() {
             self.mark_budget_exceeded();
             return Err(VmError::BudgetExceeded);
         }
@@ -306,7 +315,16 @@ impl Vm {
     #[inline]
     pub(crate) fn take_fuel_slice(&mut self) -> u32 {
         self.overdraw_slice_active = false;
-        if self.check_deadline() {
+        if self.check_deadline() || self.check_interrupt_abort() {
+            self.state.fuel_slice_granted = 0;
+            self.state.fuel_budget_left = 0;
+            return 0;
+        }
+        if self.allow_pause_active
+            && self.nested_rust_depth == 0
+            && self.poll_interrupt() == crate::interrupt::InterruptKind::Pause
+        {
+            self.last_pause_reason = Some(crate::interrupt::PauseReason::Interrupt);
             self.state.fuel_slice_granted = 0;
             self.state.fuel_budget_left = 0;
             return 0;
@@ -351,6 +369,8 @@ impl Vm {
         if !reentrant {
             self.clear_paused_turn();
             self.clear_overdraw_state();
+            self.interrupted_abort = false;
+            self.clear_diagnostics();
         }
         let prev_mod = self.active_module;
         let mod_id = self.load_module_id(ibc_bytes)?;
@@ -428,14 +448,18 @@ impl Vm {
         if self.heap.is_poisoned() {
             return Err(VmError::OutOfMemory);
         }
-        if self.check_deadline() {
-            return Err(VmError::BudgetExceeded);
-        }
         self.sync_heap_from_state();
         let reentrant = self.roots.active_frames > 0;
         if !reentrant {
             self.clear_paused_turn();
             self.clear_overdraw_state();
+            self.interrupted_abort = false;
+            self.clear_diagnostics();
+        }
+        if self.check_deadline() || self.check_interrupt_abort() {
+            let reason = self.classify_budget_stop_reason();
+            self.record_stop_context(reason);
+            return Err(VmError::BudgetExceeded);
         }
         if !callee.is_object() {
             let err = self.make_type_error("value is not a function");
@@ -561,11 +585,14 @@ impl Vm {
 
     /// Resume a module previously paused with `RunOutcome::OutOfFuel`, adding `extra_fuel` units.
     pub fn resume_with_fuel(&mut self, extra_fuel: u64) -> Result<RunOutcome, VmError> {
-        if self.check_deadline() {
+        if self.check_deadline() || self.check_interrupt_abort() {
+            let reason = self.classify_budget_stop_reason();
+            self.record_stop_context(reason);
             self.roots.microtasks.clear();
             self.clear_paused_turn();
             return Err(VmError::BudgetExceeded);
         }
+        self.last_pause_reason = None;
         let phase = if self.state.pad0 == TURN_IDLE
             && !self.state.paused_regs.is_null()
             && !self.state.cur_ip.is_null()
@@ -595,8 +622,21 @@ impl Vm {
                 if !self.apply_resume_fuel(extra_fuel) {
                     return Ok(RunOutcome::OutOfFuel);
                 }
+                let prev_allow_pause = self.allow_pause_active;
+                self.allow_pause_active = true;
                 let slice = self.take_fuel_slice();
                 if slice == 0 {
+                    self.allow_pause_active = prev_allow_pause;
+                    if self.timed_out || self.interrupted_abort || self.overdraw_exceeded {
+                        let reason = self.classify_budget_stop_reason();
+                        self.record_stop_context(reason);
+                        self.roots.microtasks.clear();
+                        self.clear_paused_turn();
+                        return Err(VmError::BudgetExceeded);
+                    }
+                    if self.last_pause_reason.is_none() {
+                        self.last_pause_reason = Some(crate::interrupt::PauseReason::OutOfFuel);
+                    }
                     return Ok(RunOutcome::OutOfFuel);
                 }
                 self.state.status = DISPATCH_OK;
@@ -619,16 +659,23 @@ impl Vm {
                 let status = unsafe {
                     ibex_dispatch_enter(state_ptr, ip, regs_ptr, cage_ptr, ics_ptr, slice)
                 };
+                self.allow_pause_active = prev_allow_pause;
                 self.settle_fuel_slice();
                 self.sync_heap_from_state();
 
                 if phase == TURN_PAUSED_MODULE {
                     match status {
                         DISPATCH_BUDGET => {
-                            if self.overdraw_exceeded || self.timed_out {
+                            if self.overdraw_exceeded || self.timed_out || self.interrupted_abort {
+                                let reason = self.classify_budget_stop_reason();
+                                self.record_stop_context(reason);
                                 self.roots.microtasks.clear();
                                 self.clear_paused_turn();
                                 return Err(VmError::BudgetExceeded);
+                            }
+                            if self.last_pause_reason.is_none() {
+                                self.last_pause_reason =
+                                    Some(crate::interrupt::PauseReason::OutOfFuel);
                             }
                             self.pause_pending = false;
                             self.state.pad0 = TURN_PAUSED_MODULE;
@@ -641,14 +688,23 @@ impl Vm {
                             self.begin_drain_phase(res)
                         }
                         DISPATCH_THROW => {
+                            let exc = self.state.exception;
+                            if self.last_throw_frames.is_empty()
+                                || self.last_throw_exc_bits != exc.raw()
+                            {
+                                self.capture_throw_frames(exc);
+                            }
                             self.reset_paused_frames();
                             self.state.pad0 = TURN_IDLE;
-                            let exc = self.state.exception;
                             self.roots.pending_exception = exc;
                             let msg = self.format_thrown(exc);
                             Err(VmError::Thrown(msg))
                         }
                         DISPATCH_OOM => {
+                            if self.last_stop_context.is_none() {
+                                let src = self.classify_oom_source();
+                                self.record_stop_context(crate::diagnostics::StopReason::Oom(src));
+                            }
                             self.reset_paused_frames();
                             self.state.pad0 = TURN_IDLE;
                             Err(VmError::OutOfMemory)
@@ -670,10 +726,16 @@ impl Vm {
                     // Resuming a paused microtask JS closure frame!
                     match status {
                         DISPATCH_BUDGET => {
-                            if self.overdraw_exceeded || self.timed_out {
+                            if self.overdraw_exceeded || self.timed_out || self.interrupted_abort {
+                                let reason = self.classify_budget_stop_reason();
+                                self.record_stop_context(reason);
                                 self.roots.microtasks.clear();
                                 self.clear_paused_turn();
                                 return Err(VmError::BudgetExceeded);
+                            }
+                            if self.last_pause_reason.is_none() {
+                                self.last_pause_reason =
+                                    Some(crate::interrupt::PauseReason::OutOfFuel);
                             }
                             self.pause_pending = false;
                             self.state.pad0 = TURN_PAUSED_DRAIN_FRAME;
@@ -798,7 +860,7 @@ impl Vm {
         }
     }
 
-    fn clear_paused_turn(&mut self) {
+    pub(crate) fn clear_paused_turn(&mut self) {
         if matches!(
             self.state.pad0,
             TURN_PAUSED_DRAIN_QUEUE | TURN_PAUSED_DRAIN_FRAME

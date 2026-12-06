@@ -32,6 +32,14 @@ pub const FLAG_WEAK_ENTRIES: u32 = 1 << 15;
 pub const FLAG_FN_LENGTH_DELETED: u32 = 1 << 15;
 /// Marks a `TypedArrayCell` as length-tracking over a resizable `ArrayBuffer`.
 pub const FLAG_TA_AUTO_LEN: u32 = 1 << 15;
+/// Marks a rejected `PromiseCell` that has had zero rejection reactions attached yet.
+///
+/// @ref LLP 0014.000#23-bounded-deterministic-unhandled-promise-rejection-tracking — unhandled promise flag
+pub const FLAG_PROMISE_UNHANDLED: u32 = 1 << 15;
+/// Unforgeable VM-side brand set on frozen `LLP 0013` `CAP_DENIED` `ObjectCell` errors so
+/// guest JS cannot spoof capability-denial exit codes with plain `{ code: "CAP_DENIED" }`.
+/// (Bit 15 is unused on `CellKind::Object`.)
+pub const FLAG_CAP_DENIED: u32 = 1 << 15;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

@@ -928,14 +928,11 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         let _ = crate::object::set_prototype_of(vm, c, vm.root_at(r_ta_ctor).as_ptr().unwrap());
     }
 
-    // console (bound_cap selects ConsoleLevel: 0=Log, 1=Info, 2=Warn, 3=Error, 4=Debug)
+    // console (bound_cap selects ConsoleLevel / method tag; see crate::console)
     let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.console_obj = alloc_object_with_proto(vm, op, 8)?;
-    for (name, level_cap) in [("log", 0u32), ("info", 1), ("warn", 2), ("error", 3), ("debug", 4)] {
-        let f = alloc_native_fn(vm, BuiltinId::Print as u32, name, level_cap)?;
-        let c = vm.roots.intrinsics.console_obj;
-        def_val(vm, c, name, Value::from_object(f))?;
-    }
+    vm.roots.intrinsics.console_obj = alloc_object_with_proto(vm, op, 16)?;
+    let c = vm.roots.intrinsics.console_obj;
+    crate::console::install_console_methods(vm, c)?;
 
     // Wire globalThis (capability-free: no fs, net, process, require, eval!)
     let gv = Value::from_object(vm.roots.intrinsics.global_obj);
@@ -1047,7 +1044,13 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.global_obj, "eval", BuiltinId::Eval)?;
     let v = Value::from_object(vm.roots.intrinsics.console_obj);
     def_val(vm, vm.roots.intrinsics.global_obj, "console", v)?;
-    def_method(vm, vm.roots.intrinsics.global_obj, "print", BuiltinId::Print)?;
+    let print_fn = alloc_native_fn(
+        vm,
+        BuiltinId::Print as u32,
+        "print",
+        crate::console::PRINT_RAW_TAG,
+    )?;
+    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "print", Value::from_object(print_fn))?;
     def_method(vm, vm.roots.intrinsics.global_obj, "__ibex_now_ms", BuiltinId::NowMs)?;
     def_method(vm, vm.roots.intrinsics.global_obj, "parseInt", BuiltinId::ParseInt)?;
     def_method(vm, vm.roots.intrinsics.global_obj, "parseFloat", BuiltinId::ParseFloat)?;
@@ -1165,7 +1168,7 @@ pub(crate) fn dispatch_proto_misc(
                 .last()
                 .and_then(|&(fp, root_idx)| (fp == cur_fp).then(|| vm.root_at(root_idx)))
                 .unwrap_or_else(|| unsafe {
-                    if !vm.state.fp.is_null() && (*vm.state.fp).pad == 1 {
+                    if !vm.state.fp.is_null() && (*vm.state.fp).is_construct() {
                         (*vm.state.fp).closure
                     } else {
                         Value::UNDEFINED

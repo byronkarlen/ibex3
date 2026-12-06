@@ -13,6 +13,7 @@ default = []
 eval = ["dep:ibex-compile"]
 inspect = ["dep:ibex-inspect"]
 intl = ["ibex-vm/intl"]
+web-core = ["dep:ibex-web-core"]
 
 [dependencies]
 ibex-value = { path = "../ibex-value" }
@@ -21,6 +22,7 @@ ibex-heap = { path = "../ibex-heap" }
 ibex-vm = { path = "../ibex-vm" }
 ibex-compile = { path = "../ibex-compile", optional = true }
 ibex-inspect = { path = "../ibex-inspect", optional = true }
+ibex-web-core = { path = "../ibex-web-core", optional = true }
 
 [dev-dependencies]
 ibex-compile = { path = "../ibex-compile" }

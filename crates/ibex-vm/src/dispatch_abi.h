@@ -189,7 +189,7 @@ struct CallFrame {
     uint8_t dst_reg;
     uint8_t call_len;
     uint32_t argc;
-    uint32_t pad;
+    uint32_t mod_id;
 };
 
 typedef struct {

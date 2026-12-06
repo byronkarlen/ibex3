@@ -63,15 +63,7 @@ pub fn call_builtin(
 
     match id {
         BuiltinId::Noop => Ok(Value::UNDEFINED),
-        BuiltinId::Print => {
-            let out = vm.format_diagnostic_line(args);
-            if let Some(ref mut sink) = vm.print_sink {
-                sink(&out);
-            } else {
-                println!("{out}");
-            }
-            Ok(Value::UNDEFINED)
-        }
+        BuiltinId::Print => crate::console::dispatch_print_or_console(vm, args, bound_cap),
         BuiltinId::NowMs => {
             let ms = match vm.host_env.clock {
                 crate::host::HostClock::System => vm.start_instant.elapsed().as_secs_f64() * 1000.0,

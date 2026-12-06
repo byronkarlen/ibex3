@@ -220,3 +220,125 @@ impl Intrinsics {
         }
     }
 }
+
+impl RootVisitor for VmRoots {
+    fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
+        // 1. Visit active call frames and the contiguous live prefix of reg_stack.
+        let mut reg_high_water = 0usize;
+        let base_addr = self.reg_stack.as_ptr() as usize;
+        for f in &mut self.frames[..self.active_frames] {
+            v.visit_value(&mut f.closure);
+            v.visit_value(&mut f.this_val);
+            if !f.regs.is_null() {
+                let start = (f.regs as usize - base_addr) / core::mem::size_of::<Value>();
+                let end = start + (f.num_regs as usize);
+                if end > reg_high_water {
+                    reg_high_water = end;
+                }
+            }
+        }
+        let limit = reg_high_water.min(self.reg_stack.len());
+        for slot in &mut self.reg_stack[..limit] {
+            v.visit_value(slot);
+        }
+        // 2. Rust-side temporary GC handles.
+        for h in &mut self.handles {
+            v.visit_value(h);
+        }
+        // 3. Realm intrinsics.
+        self.intrinsics.visit(v);
+        // 4. Cached atom string cells and single-char ASCII string singletons.
+        for c in &mut self.atoms.cells {
+            v.visit_ptr(c);
+        }
+        v.visit_ptr(&mut self.empty_str);
+        v.visit_ptr(&mut self.iter_proto);
+        v.visit_ptr(&mut self.host_slots);
+        for c in self.ascii_chars.iter_mut() {
+            v.visit_ptr(c);
+        }
+        // 5. Lazily materialized module string cells across all loaded modules.
+        for ms in &mut self.mod_strings {
+            for s in ms {
+                v.visit_ptr(s);
+            }
+        }
+        // 6. Pre-materialized object template slots across all loaded modules.
+        for mod_tmpls in &mut self.obj_tmpl_slots {
+            for tmpl in mod_tmpls {
+                for sv in tmpl.iter_mut() {
+                    v.visit_small_value(sv);
+                }
+            }
+        }
+        // 7. Pending exception.
+        v.visit_value(&mut self.pending_exception);
+        // 8. Queued microtasks.
+        for job in &mut self.microtasks {
+            v.visit_value(&mut job.callback);
+            v.visit_value(&mut job.arg);
+            v.visit_ptr(&mut job.child);
+        }
+        // 9. Bound native callbacks: visited on minor GC to evacuate nursery captures;
+        //    during major GC, tracing and retention are driven strictly by live NativeFnCells!
+        if !self.callback_gc.active {
+            for cb in &mut self.bound_callbacks {
+                cb.visit_slots(v);
+            }
+        }
+        for (p, _) in &mut self.proto_root_shapes {
+            v.visit_ptr(p);
+        }
+        // 10. Persistent Tier-3 HostRoot / HostPromise handles.
+        for slot in &mut self.host_roots {
+            if slot.live {
+                v.visit_value(&mut slot.value);
+            }
+        }
+        // 11. Internal Web Core realm bridge slots.
+        for slot in &mut self.web_slots {
+            v.visit_value(slot);
+        }
+        // 12. Bounded candidate unhandled rejected Promise pointers.
+        for p in &mut self.unhandled_rejections {
+            v.visit_ptr(p);
+        }
+    }
+
+    fn begin_major_gc(&mut self) {
+        self.cap_table.begin_gc_mark();
+        self.callback_gc.begin(
+            &mut self.bound_callbacks,
+            &mut self.promise_settled,
+            &mut self.combinator_remaining,
+            &mut self.settled_pins,
+            &mut self.counter_pins,
+        );
+    }
+
+    fn on_live_native_fn(
+        &mut self,
+        builtin_id: u32,
+        bound_cap: &mut u32,
+        visitor: &mut dyn SlotVisitor,
+    ) {
+        self.callback_gc
+            .on_live_native_fn(builtin_id, bound_cap, visitor);
+    }
+
+    fn on_live_host_cap(&mut self, slot: u32, aux: u16) {
+        self.cap_table.mark_live(slot, aux);
+    }
+
+    fn finish_major_gc(&mut self, commit: bool) {
+        if commit {
+            self.cap_table.sweep_unmarked();
+        }
+        self.callback_gc.finish(
+            commit,
+            &mut self.bound_callbacks,
+            &mut self.promise_settled,
+            &mut self.combinator_remaining,
+        );
+    }
+}

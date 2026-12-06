@@ -16,7 +16,7 @@ use crate::cell::{
 };
 pub use crate::gc_telemetry::scan_cell_pointers;
 use crate::gc_telemetry::{HeapStats, PauseTelemetry, resolve_weak_refs_after_major};
-use ibex_value::{HeapPtr32, SmallValue, Value};
+use ibex_value::{HeapPtr32, SmallValue};
 use std::time::Instant;
 
 pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
@@ -74,8 +74,12 @@ pub struct Heap {
     aux_bytes: usize,
     /// Turn-scoped HostArena bytes currently active.
     host_arena: Option<HostArena>,
-    /// Set if a major GC evacuation aborts mid-flight on OOM; makes subsequent heap operations terminal.
-    poisoned: bool,
+    /// Sticky consistent-heap OOM latch (blocks further turn allocations, safe to inspect/reset).
+    ///
+    /// @ref LLP 0014.001#22-splitting-oom_latched-vs-terminal-corrupt--vmfrom_template — consistent OOM latch vs terminal corrupt
+    oom_latched: bool,
+    /// Set ONLY if major GC evacuation aborts mid-flight; permanently terminal (refuses reset/inspect).
+    corrupt: bool,
     /// Test-only deterministic allocator fault injection during GC evacuation.
     #[cfg(test)]
     pub(crate) evac_fault: Option<EvacFault>,
@@ -131,7 +135,8 @@ impl Heap {
             external_bytes: 0,
             aux_bytes: 0,
             host_arena: None,
-            poisoned: false,
+            oom_latched: false,
+            corrupt: false,
             #[cfg(test)]
             evac_fault: None,
             gc_stress,
@@ -161,9 +166,17 @@ impl Heap {
         }
     }
 
-    /// Returns `true` if a major GC evacuation failed mid-flight and terminally poisoned this heap.
+    /// Returns `true` if OOM is latched or mid-GC corruption terminally poisoned this heap.
     #[inline(always)]
-    pub fn is_poisoned(&self) -> bool { self.poisoned }
+    pub fn is_poisoned(&self) -> bool { self.oom_latched || self.corrupt }
+
+    /// Returns `true` iff mid-GC evacuation aborted and left this heap terminally corrupt.
+    #[inline(always)]
+    pub fn is_corrupt(&self) -> bool { self.corrupt }
+
+    /// Returns `true` iff a consistent-heap OOM latch is active (recoverable via template reset).
+    #[inline(always)]
+    pub fn is_oom_latched(&self) -> bool { self.oom_latched }
 
     #[inline(always)]
     fn active_old_start(&self) -> u32 { if self.old_in_b { self.old_b_start } else { self.old_a_start } }
@@ -171,8 +184,16 @@ impl Heap {
     #[inline(always)]
     fn active_old_bounds(&self) -> (u32, u32) { let s = self.active_old_start(); (s, s + self.old_space_size) }
 
+    /// Latch an uncatchable consistent-heap OOM for this turn (safe to inspect and reset from template).
+    /// Leaves `nursery_ptr` intact as the true allocation watermark; `Vm::sync_state_from_heap`
+    /// clamps `VmState.nursery_end = nursery_ptr` so inline C allocators miss immediately.
+    pub fn latch_oom(&mut self) {
+        self.oom_latched = true;
+    }
+
+    /// Terminally poison this heap after a mid-GC evacuation failure (cannot inspect or reset).
     pub fn poison(&mut self) {
-        self.poisoned = true;
+        self.corrupt = true;
         // Clamp nursery_ptr to nursery_end so inline bump allocators immediately miss and hit alloc_gc.
         self.nursery_ptr = self.nursery_end;
     }
@@ -287,7 +308,7 @@ impl Heap {
     }
 
     pub fn charge_aux(&mut self, delta: usize) -> Result<(), OutOfMemory> {
-        if self.poisoned || self.charged_bytes().saturating_add(delta) > self.max_heap_bytes {
+        if self.is_poisoned() || self.charged_bytes().saturating_add(delta) > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
         self.aux_bytes += delta;
@@ -330,7 +351,7 @@ impl Heap {
 
     /// Allocate in the immutable/template region `[8, TEMPLATE_END)` during realm boot.
     pub fn alloc_template(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(OutOfMemory);
         }
         let size = align8(size) as u32;
@@ -349,7 +370,7 @@ impl Heap {
     /// Fast-path nursery bump allocation. Returns `None` if nursery is full (caller must collect).
     #[inline(always)]
     pub fn try_alloc_nursery(&mut self, size: usize) -> Option<HeapPtr32> {
-        if self.poisoned || self.gc_stress {
+        if self.is_poisoned() || self.gc_stress {
             return None;
         }
         let size = align8(size) as u32;
@@ -388,7 +409,7 @@ impl Heap {
         data: Box<[u8]>,
         roots: &mut dyn RootVisitor,
     ) -> Result<(u32, *mut u8), OutOfMemory> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(OutOfMemory);
         }
         let high_water = self.external_gc_bytes.min(self.max_heap_bytes / 2);
@@ -402,7 +423,7 @@ impl Heap {
         match self.alloc_external(data) {
             Ok(v) => Ok(v),
             Err(OutOfMemory) => {
-                self.poison();
+                self.latch_oom();
                 Err(OutOfMemory)
             }
         }
@@ -410,7 +431,7 @@ impl Heap {
 
     /// Allocate an external >16 KiB payload tracked against the realm cap (reusing dead slots).
     pub fn alloc_external(&mut self, mut data: Box<[u8]>) -> Result<(u32, *mut u8), OutOfMemory> {
-        if self.poisoned || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
+        if self.is_poisoned() || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
         let len = data.len();
@@ -488,7 +509,7 @@ impl Heap {
     ///
     /// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — cap-checked HostArena
     pub fn host_arena_push_slice(&mut self, data: &[u8]) -> Result<(*const u8, usize), OutOfMemory> {
-        if self.poisoned { return Err(OutOfMemory); }
+        if self.is_poisoned() { return Err(OutOfMemory); }
         let need = self.host_arena.as_ref().map_or_else(
             || if data.len() > 32 * 1024 { data.len() } else { 64 * 1024 },
             |a| a.additional_bytes_for_slice(data.len()),
@@ -501,7 +522,7 @@ impl Heap {
 
     /// Cap-checked `HostArena` owned-buffer push enforcing `max_heap_bytes`.
     pub fn host_arena_push_bytes(&mut self, data: Box<[u8]>) -> Result<(*const u8, usize), OutOfMemory> {
-        if self.poisoned || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
+        if self.is_poisoned() || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
         Ok(self.host_arena.get_or_insert_with(HostArena::new).push_bytes(data))
@@ -510,7 +531,7 @@ impl Heap {
     /// End the turn's `HostArena` safely: triggers a minor GC so any surviving `HostArena`
     /// strings copy-on-promote into old gen, then drops the arena cleanly.
     pub fn end_host_arena(&mut self, roots: &mut dyn RootVisitor) -> Result<(), OutOfMemory> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(OutOfMemory);
         }
         if self.host_arena.is_some() {
@@ -530,12 +551,13 @@ impl Heap {
         size: usize,
         roots: &mut dyn RootVisitor,
     ) -> Result<HeapPtr32, OutOfMemory> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(OutOfMemory);
         }
         let aligned = align8(size);
         let nursery_size = (self.nursery_end - self.nursery_start) as usize;
         if aligned > self.max_heap_bytes {
+            self.latch_oom();
             return Err(OutOfMemory);
         }
 
@@ -553,6 +575,7 @@ impl Heap {
             {
                 return Ok(p);
             }
+            self.latch_oom();
             return Err(OutOfMemory);
         }
 
@@ -581,13 +604,14 @@ impl Heap {
             self.clear_fresh_header(off);
             return Ok(HeapPtr32::new(off));
         }
+        self.latch_oom();
         Err(OutOfMemory)
     }
 
     /// Stop-the-world Cheney copying minor GC: evacuates all reachable nursery cells into old gen.
     /// Surviving `HostArena` strings copy-on-promote into regular old-gen strings!
     pub fn collect_minor(&mut self, roots: &mut dyn RootVisitor) -> Result<(), OutOfMemory> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(OutOfMemory);
         }
         let t0 = Instant::now();
@@ -784,7 +808,7 @@ impl Heap {
         clear_weak_refs: bool,
         t0: Instant,
     ) -> Result<usize, OutOfMemory> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(OutOfMemory);
         }
         self.major_gcs += 1;
@@ -1013,6 +1037,7 @@ impl Heap {
 
         self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
         if self.charged_bytes() > self.max_heap_bytes {
+            self.latch_oom();
             return Err(OutOfMemory);
         }
         Ok(cleared_weak_refs)
@@ -1323,7 +1348,7 @@ impl Heap {
         externals: Vec<ExternalPayload>,
         relocate_from: Option<u32>,
     ) -> Result<(), OutOfMemory> {
-        if self.poisoned || template.len() > TEMPLATE_END as usize || old_bytes.len() > self.old_space_size as usize {
+        if self.corrupt || template.len() > TEMPLATE_END as usize || old_bytes.len() > self.old_space_size as usize {
             return Err(OutOfMemory);
         }
         assert!((template.len() & 7) == 0 && (old_bytes.len() & 7) == 0, "snapshot regions must be 8-byte aligned");
@@ -1351,6 +1376,7 @@ impl Heap {
             if e.live { live_ext += 1; } else { self.external_free.push(i as u32); }
         }
         self.external_gc_threshold = (live_ext * 2).max(4096);
+        self.external_gc_bytes = (self.max_heap_bytes / 2).min(4 * 1024 * 1024);
         self.external_bytes = ext_bytes;
         if let Some(src_start) = relocate_from {
             let src_end = src_start + old_bytes.len() as u32;
@@ -1369,6 +1395,7 @@ impl Heap {
         if !self.externals.is_empty() {
             self.rebind_external_ptrs()?;
         }
+        self.oom_latched = false;
         Ok(())
     }
 
@@ -1425,35 +1452,7 @@ impl Heap {
     }
 }
 
-pub trait SlotVisitor {
-    fn visit_ptr(&mut self, slot: &mut HeapPtr32);
-    fn visit_value(&mut self, slot: &mut Value) {
-        if let Some(mut p) = slot.as_ptr()
-            && !p.is_null()
-        {
-            let tag = slot.raw() & ibex_value::PTAG_MASK;
-            self.visit_ptr(&mut p);
-            *slot = Value(tag | (p.raw() as u64));
-        }
-    }
-    fn visit_small_value(&mut self, slot: &mut SmallValue) {
-        if let Some(mut p) = slot.as_ptr()
-            && !p.is_null()
-        {
-            let tag = slot.tag();
-            self.visit_ptr(&mut p);
-            *slot = SmallValue(p.raw() | tag);
-        }
-    }
-}
-
-pub trait RootVisitor {
-    fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor);
-    fn begin_major_gc(&mut self) {}
-    fn on_live_native_fn(&mut self, _builtin_id: u32, _bound_cap: &mut u32, _visitor: &mut dyn SlotVisitor) {}
-    fn on_live_host_cap(&mut self, _slot: u32, _aux: u16) {}
-    fn finish_major_gc(&mut self, _commit: bool) {}
-}
+pub use crate::gc_telemetry::{RootVisitor, SlotVisitor};
 
 struct RelocateVisitor { src_start: u32, src_end: u32, dst_start: u32 }
 impl SlotVisitor for RelocateVisitor {

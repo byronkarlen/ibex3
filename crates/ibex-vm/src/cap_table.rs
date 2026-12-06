@@ -497,6 +497,10 @@ impl Vm {
             }
         }
         let final_ptr = scope.get(h_err).as_ptr().unwrap_or(err_ptr);
+        unsafe {
+            let cell = scope.vm().heap.ptr_to_raw(final_ptr) as *mut ibex_heap::ObjectCell;
+            (*cell).header.meta |= ibex_heap::FLAG_CAP_DENIED;
+        }
         crate::descriptor::freeze_object(scope.vm(), final_ptr);
         scope.get(h_err)
     }

@@ -15,6 +15,7 @@ mod expr;
 mod facts;
 mod ir;
 mod jsx_auto;
+pub mod limits;
 mod loops;
 mod lower;
 mod modules;
@@ -51,6 +52,7 @@ pub use admit::{
     admit_source, is_node_builtin_specifier,
 };
 pub use cap_manifest::PackagePolicy;
+pub use limits::CompileLimits;
 pub use modules::compile_file;
 pub use resolver::{
     ImportKind, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest, ResolvedModule,
@@ -87,6 +89,10 @@ pub struct CompileOptions {
     pub source_map: Option<String>,
     /// Optional cooperative cancellation flag polled between compilation stages.
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Hostile-source compilation bounds (`max_source_bytes`, `max_ast_depth`, `max_functions`).
+    ///
+    /// @ref LLP 0014.000#26-structured-compilediagnostic--hostile-input-compilelimits — CompileLimits on CompileOptions
+    pub limits: CompileLimits,
     /// Called at every poll of `cancel`, before the flag is read, so a test can set the flag
     /// at a chosen point once compilation is under way.
     #[cfg(test)]
@@ -146,21 +152,49 @@ impl Default for CompileOptions {
             required_profiles: 0,
             source_map: None,
             cancel: None,
+            limits: CompileLimits::default(),
             #[cfg(test)]
             poll_hook: None,
         }
     }
 }
 
+/// Machine-readable compiler diagnostic with 1-based `(line, col)`, error code, and source line.
+///
+/// @ref LLP 0014.000#26-structured-compilediagnostic--hostile-input-compilelimits — CompileDiagnostic
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompileDiagnostic {
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub end_line: Option<u32>,
+    pub end_col: Option<u32>,
+    pub code: String,
+    pub message: String,
+    pub source_line: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompileError {
     pub message: String,
+    pub diagnostics: Vec<CompileDiagnostic>,
 }
 
 impl CompileError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_diagnostics(
+        message: impl Into<String>,
+        diagnostics: Vec<CompileDiagnostic>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            diagnostics,
         }
     }
 }
@@ -187,7 +221,10 @@ pub fn compile_source(
     if opts.return_module_namespace {
         return resolver::compile_single_module_with_exports(source, opts);
     }
-    compile(source, opts).map_err(|error| CompileError::new(format!("{}: {error}", opts.filename)))
+    compile(source, opts).map_err(|mut error| {
+        error.message = format!("{}: {}", opts.filename, error.message);
+        error
+    })
 }
 
 /// Compile a single-file ES/TS module whose entry function directly returns its exports
@@ -212,6 +249,7 @@ pub fn compile_file_with_exports(
 
 fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
     opts.check_cancelled(CancelPoint::Entry)?;
+    limits::check_source_limits(source, &opts.filename, &opts.limits)?;
     if matches!(opts.jsx_runtime, JsxRuntime::Automatic { .. }) {
         return Err(CompileError::new(
             "automatic JSX runtime requires compile_with_resolver to resolve '<import_source>/jsx-runtime'",
@@ -229,14 +267,19 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
     if !parsed.diagnostics.is_empty() {
-        return Err(CompileError::new(
-            parsed
-                .diagnostics
-                .iter()
-                .map(|d| d.clone().render_with_source_code(source).to_string())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ));
+        let diags = limits::oxc_diagnostics_to_structured(
+            source,
+            &opts.filename,
+            "E_SYNTAX",
+            &parsed.diagnostics,
+        );
+        let msg = parsed
+            .diagnostics
+            .iter()
+            .map(|d| d.clone().render_with_source_code(source).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(CompileError::with_diagnostics(msg, diags));
     }
     let program = parsed.program;
     let semantic = SemanticBuilder::new()
@@ -244,15 +287,21 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
         .with_check_syntax_error(true)
         .build(&program);
     if !semantic.diagnostics.is_empty() {
-        return Err(CompileError::new(
-            semantic
-                .diagnostics
-                .iter()
-                .map(|d| d.clone().render_with_source_code(source).to_string())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ));
+        let diags = limits::oxc_diagnostics_to_structured(
+            source,
+            &opts.filename,
+            "E_SEMANTIC",
+            &semantic.diagnostics,
+        );
+        let msg = semantic
+            .diagnostics
+            .iter()
+            .map(|d| d.clone().render_with_source_code(source).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(CompileError::with_diagnostics(msg, diags));
     }
+    limits::check_semantic_ast_depth(source, &opts.filename, &semantic.semantic, &opts.limits)?;
     if let Some(policy) = &opts.admit_policy {
         let line_index = debug_info::LineIndex::new(source);
         let report = admit::check_program(
@@ -312,6 +361,7 @@ pub(crate) fn compile_parsed_with_options<'a>(
     opts.check_cancelled(CancelPoint::Entry)?;
     let line_index = debug_info::LineIndex::with_source_map(source, source_map);
     let analysis = scope::Analysis::new_single(program, semantic, module_url)?;
+    limits::check_function_count(filename, analysis.functions.len(), &opts.limits)?;
     let mut module = ModuleBuilder::new();
     let mut pools = pool::Pools::default();
     // Atom operands have only 16 bits. Reserve all names before arbitrary string literals.

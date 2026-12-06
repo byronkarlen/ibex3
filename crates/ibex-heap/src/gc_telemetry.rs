@@ -9,8 +9,44 @@ use crate::cell::{
     NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell, SmallValueArrayCell,
     StringSliceCell, TypedArrayCell, UpvalCell, WeakRefCell,
 };
-use crate::gc::{SlotVisitor, TEMPLATE_END};
-use ibex_value::{HeapPtr32, SmallValue};
+use crate::gc::TEMPLATE_END;
+use ibex_value::{HeapPtr32, SmallValue, Value};
+
+pub trait SlotVisitor {
+    fn visit_ptr(&mut self, slot: &mut HeapPtr32);
+    fn visit_value(&mut self, slot: &mut Value) {
+        if let Some(mut p) = slot.as_ptr()
+            && !p.is_null()
+        {
+            let tag = slot.raw() & ibex_value::PTAG_MASK;
+            self.visit_ptr(&mut p);
+            *slot = Value(tag | (p.raw() as u64));
+        }
+    }
+    fn visit_small_value(&mut self, slot: &mut SmallValue) {
+        if let Some(mut p) = slot.as_ptr()
+            && !p.is_null()
+        {
+            let tag = slot.tag();
+            self.visit_ptr(&mut p);
+            *slot = SmallValue(p.raw() | tag);
+        }
+    }
+}
+
+pub trait RootVisitor {
+    fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor);
+    fn begin_major_gc(&mut self) {}
+    fn on_live_native_fn(
+        &mut self,
+        _builtin_id: u32,
+        _bound_cap: &mut u32,
+        _visitor: &mut dyn SlotVisitor,
+    ) {
+    }
+    fn on_live_host_cap(&mut self, _slot: u32, _aux: u16) {}
+    fn finish_major_gc(&mut self, _commit: bool) {}
+}
 
 /// Number of fixed log2 microsecond histogram buckets for GC pause telemetry.
 /// - Bucket `0`: `< 1 µs` (`0..1_000 ns`)
