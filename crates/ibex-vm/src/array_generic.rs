@@ -319,10 +319,10 @@ fn clamp_rel_u64(n: f64, len: u64) -> u64 {
 }
 
 pub fn builtin_array_push(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    let this_val = require_coercible(vm, this_val, "push")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
     let h_args = scope.root_slice(args);
+    let this_val = require_coercible(scope.vm(), this_val, "push")?;
+    let h_this = scope.root(this_val);
     let mut len = to_length(scope.vm(), this_val)?;
     if len.saturating_add(args.len() as u64) > MAX_SAFE_INT {
         return Err(scope.vm().make_type_error("Array length exceeds 2^53 - 1"));
@@ -422,10 +422,10 @@ pub fn builtin_array_shift(vm: &mut Vm, this_val: Value) -> Result<Value, Value>
 }
 
 pub fn builtin_array_unshift(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    let this_val = require_coercible(vm, this_val, "unshift")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
     let h_args = scope.root_slice(args);
+    let this_val = require_coercible(scope.vm(), this_val, "unshift")?;
+    let h_this = scope.root(this_val);
     let len = to_length(scope.vm(), this_val)?;
     let arg_count = args.len() as u64;
     if arg_count > 0 {
@@ -464,11 +464,11 @@ pub fn builtin_array_unshift(vm: &mut Vm, this_val: Value, args: &[Value]) -> Re
 }
 
 pub fn builtin_array_slice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    let this_val = require_coercible(vm, this_val, "slice")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
     let h_arg0 = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_arg1 = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let this_val = require_coercible(scope.vm(), this_val, "slice")?;
+    let h_this = scope.root(this_val);
     let len = to_length(scope.vm(), this_val)?;
     let a0 = scope.get(h_arg0);
     let start = if a0.is_undefined() {
@@ -503,10 +503,10 @@ pub fn builtin_array_slice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resu
 }
 
 pub fn builtin_array_splice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    let this_val = require_coercible(vm, this_val, "splice")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
     let h_args = scope.root_slice(args);
+    let this_val = require_coercible(scope.vm(), this_val, "splice")?;
+    let h_this = scope.root(this_val);
     let len = to_length(scope.vm(), this_val)?;
     let start = if args.is_empty() {
         0
@@ -734,15 +734,15 @@ pub fn builtin_array_index_of_or_includes(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let h_needle = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let h_from = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
     let this_val = require_coercible(
-        vm,
+        scope.vm(),
         this_val,
         if is_includes { "includes" } else { "indexOf" },
     )?;
-    let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
-    let h_needle = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
-    let h_from = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
     let len = to_length(scope.vm(), this_val)?;
     if len == 0 {
         return Ok(if is_includes {
@@ -1041,10 +1041,10 @@ pub fn builtin_array_reverse(vm: &mut Vm, this_val: Value) -> Result<Value, Valu
 }
 
 pub fn builtin_array_at(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    let this_val = require_coercible(vm, this_val, "at")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
     let h_idx = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let this_val = require_coercible(scope.vm(), this_val, "at")?;
+    let h_this = scope.root(this_val);
     let len = to_length(scope.vm(), this_val)?;
     let idx_v = scope.get(h_idx);
     let n = crate::coerce::to_number(scope.vm(), idx_v)?;
@@ -1100,10 +1100,10 @@ pub fn builtin_array_to_sorted(
             vm.make_type_error("The comparison function must be either a function or undefined")
         );
     }
-    let this_val = require_coercible(vm, this_val, "toSorted")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
     let h_cmp = scope.root(arg0);
+    let this_val = require_coercible(scope.vm(), this_val, "toSorted")?;
+    let h_this = scope.root(this_val);
     let len = to_length(scope.vm(), this_val)?;
     if len > u32::MAX as u64 {
         return Err(scope.vm().make_range_error("Invalid array length"));
@@ -1189,10 +1189,10 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
             vm.make_type_error("The comparison function must be either a function or undefined")
         );
     }
-    let this_val = require_coercible(vm, this_val, "sort")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
     let h_cmp = scope.root(arg0);
+    let this_val = require_coercible(scope.vm(), this_val, "sort")?;
+    let h_this = scope.root(this_val);
     let len = to_length(scope.vm(), this_val)?;
     if len <= 1 {
         return Ok(scope.get(h_this));
@@ -1365,17 +1365,20 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
 
 /// ES2024 `Array.prototype.lastIndexOf(searchElement [, fromIndex])`.
 pub fn array_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    let this_obj = require_coercible(vm, this_val, "lastIndexOf")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_obj);
     let h_search = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let has_from = args.len() >= 2;
+    let h_from = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let this_obj = require_coercible(scope.vm(), this_val, "lastIndexOf")?;
+    let h_this = scope.root(this_obj);
     let tv0 = scope.get(h_this);
     let len = to_length(scope.vm(), tv0)?;
     if len == 0 {
         return Ok(Value::from_f64(-1.0));
     }
-    let n = if args.len() >= 2 {
-        let fi = crate::coerce::to_number(scope.vm(), args[1])?;
+    let n = if has_from {
+        let from_v = scope.get(h_from);
+        let fi = crate::coerce::to_number(scope.vm(), from_v)?;
         if fi.is_nan() || fi == 0.0 {
             0.0
         } else if fi.is_infinite() {

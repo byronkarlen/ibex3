@@ -1055,7 +1055,7 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     let str_ptr = if inp.is_string() {
         inp.as_ptr().unwrap()
     } else {
-        let rs = vm.format_value(inp);
+        let rs = crate::coerce::to_string_val(vm, inp)?;
         vm.alloc_str(&rs)
             .map_err(|_| vm.make_range_error("Out of memory"))?
     };

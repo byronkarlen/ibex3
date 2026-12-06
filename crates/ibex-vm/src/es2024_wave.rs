@@ -836,14 +836,14 @@ fn builtin_map_group_by(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
             return Err(e);
         }
     };
+    let items_base = vm.roots.handles.len();
+    for &it in &items {
+        vm.push_root(it);
+    }
     let map = crate::collections::builtin_map_ctor(vm, &[]).inspect_err(|_| {
         vm.pop_roots(r_cb);
     })?;
     let r_map = vm.push_root(map);
-    let items_base = r_map + 1;
-    for &it in &items {
-        vm.push_root(it);
-    }
     for i in 0..items.len() {
         let cb_live = vm.root_at(r_cb);
         let elem = vm.root_at(items_base + i);

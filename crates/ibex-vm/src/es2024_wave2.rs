@@ -584,10 +584,10 @@ pub(crate) fn builtin_array_concat(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let o = crate::array_generic::require_coercible(vm, this_val, "concat")?;
     let mut scope = vm.root_scope();
-    let h_o = scope.root(o);
     let h_args = scope.root_slice(args);
+    let o = crate::array_generic::require_coercible(scope.vm(), this_val, "concat")?;
+    let h_o = scope.root(o);
     let out = array_species_create(scope.vm(), o, 0)?;
     let h_out = scope.root(out);
     let mut n: u64 = 0;
@@ -706,10 +706,10 @@ pub(crate) fn builtin_array_flat(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let o = crate::array_generic::require_coercible(vm, this_val, "flat")?;
     let mut scope = vm.root_scope();
-    let h_o = scope.root(o);
     let h_d = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let o = crate::array_generic::require_coercible(scope.vm(), this_val, "flat")?;
+    let h_o = scope.root(o);
     let source_len = crate::array_generic::to_length(scope.vm(), o)?;
     let d_arg = scope.get(h_d);
     let depth = if d_arg.is_undefined() {
@@ -732,11 +732,11 @@ pub(crate) fn builtin_array_flat_map(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let o = crate::array_generic::require_coercible(vm, this_val, "flatMap")?;
     let mut scope = vm.root_scope();
-    let h_o = scope.root(o);
     let h_cb = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_ta = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let o = crate::array_generic::require_coercible(scope.vm(), this_val, "flatMap")?;
+    let h_o = scope.root(o);
     let source_len = crate::array_generic::to_length(scope.vm(), o)?;
     if !crate::proxy::is_callable(scope.vm_ref(), scope.get(h_cb)) {
         return Err(scope.vm().make_type_error("callback is not a function"));
@@ -810,19 +810,22 @@ pub(crate) fn builtin_array_from_es2024(
         .roots
         .atoms
         .intern(&symbol_to_prop_key(crate::collections::SYM_ITERATOR));
-    let iter_fn = if items.is_null() || items.is_undefined() {
+    let items_cur = scope.get(h_items);
+    let iter_fn = if items_cur.is_null() || items_cur.is_undefined() {
         return Err(scope
             .vm()
             .make_type_error("Cannot convert undefined or null to object"));
     } else {
-        get_prop_result(scope.vm(), items, a_iter, None)?
+        get_prop_result(scope.vm(), items_cur, a_iter, None)?
     };
+    let h_iter_fn = scope.root(iter_fn);
 
     let array_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.array_ctor);
+    let ctor_live = scope.get(h_ctor);
     let use_custom_ctor =
-        this_val != array_ctor && crate::es2024_ops::is_constructor(scope.vm_ref(), this_val);
+        ctor_live != array_ctor && crate::es2024_ops::is_constructor(scope.vm_ref(), ctor_live);
 
-    if !iter_fn.is_undefined() && !iter_fn.is_null() {
+    if !scope.get(h_iter_fn).is_undefined() && !scope.get(h_iter_fn).is_null() {
         let out = if use_custom_ctor {
             let c = scope.get(h_ctor);
             construct_value(scope.vm(), c, &[])?
@@ -832,7 +835,6 @@ pub(crate) fn builtin_array_from_es2024(
             Value::from_object(a)
         };
         let h_out = scope.root(out);
-        let h_iter_fn = scope.root(iter_fn);
         let items_live = scope.get(h_items);
         let ifn = scope.get(h_iter_fn);
         let iter_obj = scope.vm().call_value(ifn, items_live, &[])?;

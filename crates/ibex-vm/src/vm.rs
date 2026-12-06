@@ -627,6 +627,9 @@ impl Vm {
         self.state.map_proto = self.roots.intrinsics.map_proto;
         self.state.set_proto = self.roots.intrinsics.set_proto;
         self.state.regexp_proto = self.roots.intrinsics.regexp_proto;
+        if self.state.status == DISPATCH_THROW {
+            self.state.exception = self.roots.pending_exception;
+        }
         self.sync_epoch_and_caches();
         self.state.typeof_strs = self.roots.intrinsics.typeof_strs;
         if let Some(ms) = self.roots.mod_strings.get(self.active_module as usize) {

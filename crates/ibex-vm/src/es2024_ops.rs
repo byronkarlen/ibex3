@@ -820,22 +820,26 @@ pub fn dispatch_es2024(
             if arg0.is_object() {
                 let callee = unsafe { (*vm.state.fp).closure };
                 let saved = vm.push_root(arg0);
+                let r_callee = vm.push_root(callee);
                 let proto_v = if callee.is_object() {
                     get_prop_result(vm, callee, vm.wk.prototype, None)
                         .unwrap_or(Value::UNDEFINED)
                 } else {
                     Value::UNDEFINED
                 };
+                let callee_live = vm.root_at(r_callee);
                 let target_proto = if proto_v.is_object() {
                     proto_v.as_ptr().unwrap()
-                } else if callee.is_object() && closure_async_gen_flags(vm, callee.as_ptr().unwrap()).0 {
+                } else if callee_live.is_object() && closure_async_gen_flags(vm, callee_live.as_ptr().unwrap()).0 {
                     async_generator_proto(vm)
                 } else {
                     generator_proto(vm)
                 };
                 let iter_ptr = vm.root_at(saved).as_ptr().unwrap();
-                vm.pop_roots(saved);
                 let _ = crate::object::set_prototype_of(vm, iter_ptr, target_proto);
+                let out = vm.root_at(saved);
+                vm.pop_roots(saved);
+                return Ok(out);
             }
             Ok(arg0)
         }
@@ -1060,15 +1064,16 @@ pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, V
                 generator_proto(vm)
             };
             if let Ok(proto_obj) = alloc_object_with_proto(vm, gp, 2) {
-                let p_val = Value::from_object(proto_obj);
+                let r_p = vm.push_root(Value::from_object(proto_obj));
                 let _ = put_own_prop_unchecked(
                     vm,
                     vm.root_at(saved).as_ptr().unwrap(),
                     vm.wk.prototype,
-                    p_val,
+                    vm.root_at(r_p),
                 );
+                let out = vm.root_at(r_p);
                 vm.pop_roots(saved);
-                return Ok(p_val);
+                return Ok(out);
             }
         }
     }

@@ -81,6 +81,7 @@ impl Vm {
     /// `end_turn_if_spent`): guest `catch` never observes an exhausted budget or memory.
     pub(crate) fn record_throw(&mut self, exc: Value) {
         if !self.end_turn_if_spent() {
+            self.roots.pending_exception = exc;
             self.state.exception = exc;
             self.state.status = DISPATCH_THROW;
         }

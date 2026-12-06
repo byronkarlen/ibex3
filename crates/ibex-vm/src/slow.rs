@@ -687,8 +687,19 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
             _ => {}
         }
     }
-    let atom = crate::collections::prop_key_to_atom(vm, key);
-    get_prop_by_atom(vm, obj, atom).raw()
+    let mut scope = vm.root_scope();
+    let h_obj = scope.root(obj);
+    let atom = match crate::es2024_wave2::to_property_key_atom(scope.vm(), key) {
+        Ok(a) => a,
+        Err(exc) => {
+            if scope.vm_ref().state.status != DISPATCH_OOM {
+                set_throw(scope.vm(), exc);
+            }
+            return Value::UNDEFINED.raw();
+        }
+    };
+    let obj_live = scope.get(h_obj);
+    get_prop_by_atom(scope.vm(), obj_live, atom).raw()
 }
 
 #[unsafe(no_mangle)]
@@ -755,7 +766,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                 }
                 let props =
                     unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
-                let has_own_prop = if !props.is_null() {
+                let has_own_prop = if !props.is_null() && !key.is_object() {
                     let atom = crate::collections::prop_key_to_atom(vm, key);
                     let ps = unsafe {
                         (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
@@ -766,7 +777,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                 } else {
                     false
                 };
-                if !has_own_prop && let Some(idx) = value_to_array_index(vm, key) {
+                if !has_own_prop && !key.is_object() && let Some(idx) = value_to_array_index(vm, key) {
                     if idx >= hdr.extra as usize && !crate::object_es2024::is_array_length_writable(vm, ptr) {
                         let err = vm.make_type_error("Cannot assign to read only property 'length'");
                         set_throw(vm, err);
@@ -800,12 +811,25 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
             _ => {}
         }
     }
-    let atom = crate::collections::prop_key_to_atom(vm, key);
-    match put_prop_with_ic(vm, obj, atom, val, None) {
+    let mut scope = vm.root_scope();
+    let h_obj = scope.root(obj);
+    let h_val = scope.root(val);
+    let atom = match crate::es2024_wave2::to_property_key_atom(scope.vm(), key) {
+        Ok(a) => a,
+        Err(exc) => {
+            if scope.vm_ref().state.status != DISPATCH_OOM {
+                set_throw(scope.vm(), exc);
+            }
+            return 1;
+        }
+    };
+    let obj_live = scope.get(h_obj);
+    let val_live = scope.get(h_val);
+    match put_prop_with_ic(scope.vm(), obj_live, atom, val_live, None) {
         Ok(()) => 0,
         Err(exc) => {
-            if vm.state.status != DISPATCH_OOM {
-                set_throw(vm, exc);
+            if scope.vm_ref().state.status != DISPATCH_OOM {
+                set_throw(scope.vm(), exc);
             }
             1
         }

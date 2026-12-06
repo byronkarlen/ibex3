@@ -602,12 +602,12 @@ pub fn builtin_array_copy_within(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let this_obj = require_coercible(vm, this_val, "copyWithin")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_obj);
     let h_a0 = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_a1 = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
     let h_a2 = scope.root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
+    let this_obj = require_coercible(scope.vm(), this_val, "copyWithin")?;
+    let h_this = scope.root(this_obj);
     let tv = scope.get(h_this);
     let len = to_length(scope.vm(), tv)? as i64;
     let a0 = scope.get(h_a0);
@@ -644,12 +644,12 @@ pub fn builtin_array_copy_within(
 
 /// `Array.prototype.fill(value, start = 0, end = this.length)` with full negative-index clamping.
 pub fn builtin_array_fill(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    let this_obj = require_coercible(vm, this_val, "fill")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_obj);
     let h_val = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_start = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
     let h_end = scope.root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
+    let this_obj = require_coercible(scope.vm(), this_val, "fill")?;
+    let h_this = scope.root(this_obj);
     let tv = scope.get(h_this);
     let len = to_length(scope.vm(), tv)? as i64;
     let start_arg = scope.get(h_start);

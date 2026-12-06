@@ -899,98 +899,104 @@ pub fn builtin_get_own_property_descriptor(
     if !obj.is_object() {
         return Ok(Value::UNDEFINED);
     }
-    let ptr = obj.as_ptr().unwrap();
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    let mut scope = vm.root_scope();
+    let h_obj = scope.root(obj);
+    let h_key = scope.root(key);
+    let ptr0 = scope.get_ptr(h_obj);
+    let kind = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr0) as *const CellHeader)).kind() };
+    if kind == Some(CellKind::TypedArray) {
+        let kv = scope.get(h_key);
+        return crate::typed_array_es2024::ta_get_own_prop_desc(scope.vm(), ptr0, kv);
+    }
+    let kv = scope.get(h_key);
+    let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), kv)?;
+    let ptr = scope.get_ptr(h_obj);
+    let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
     let props_ptr = match hdr.kind() {
         Some(CellKind::Object) => ptr,
         Some(CellKind::Array) => {
-            let atom = crate::es2024_wave2::to_property_key_atom(vm, key)?;
-            if atom == vm.wk.length {
-                let w = crate::object_es2024::is_array_length_writable(vm, ptr);
-                return make_data_desc_obj(vm, Value::from_f64(array_len(vm, ptr) as f64), w, false, false);
+            if atom == scope.vm_ref().wk.length {
+                let w = crate::object_es2024::is_array_length_writable(scope.vm_ref(), ptr);
+                let l = array_len(scope.vm_ref(), ptr) as f64;
+                return make_data_desc_obj(scope.vm(), Value::from_f64(l), w, false, false);
             }
-            let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
+            let p = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
             if !p.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
-                if vm.shapes.lookup(ps, atom).is_some() { return descriptor_from_obj(vm, p, atom); }
+                let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
+                if scope.vm_ref().shapes.lookup(ps, atom).is_some() {
+                    return descriptor_from_obj(scope.vm(), p, atom);
+                }
             }
-            if let Some(idx_u32) = parse_array_index_str(vm.roots.atoms.get_str(atom)) {
+            if let Some(idx_u32) = parse_array_index_str(scope.vm_ref().roots.atoms.get_str(atom)) {
                 let idx = idx_u32 as usize;
-                let frozen = hdr.is_frozen_cell() || (!p.is_null() && vm.shapes.is_frozen(unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra }));
-                let sealed = frozen || (!p.is_null() && vm.shapes.is_sealed(unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra }));
-                return if array_has(vm, ptr, idx) {
-                    make_data_desc_obj(vm, array_get(vm, ptr, idx), !frozen, true, !sealed)
+                let frozen = hdr.is_frozen_cell() || (!p.is_null() && scope.vm_ref().shapes.is_frozen(unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p) as *const ObjectCell)).header.extra }));
+                let sealed = frozen || (!p.is_null() && scope.vm_ref().shapes.is_sealed(unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p) as *const ObjectCell)).header.extra }));
+                return if array_has(scope.vm_ref(), ptr, idx) {
+                    let elem = array_get(scope.vm_ref(), ptr, idx);
+                    make_data_desc_obj(scope.vm(), elem, !frozen, true, !sealed)
                 } else { Ok(Value::UNDEFINED) };
             }
             return Ok(Value::UNDEFINED);
         }
         Some(CellKind::Closure) => {
-            let atom = prop_key_to_atom(vm, key);
-            let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
+            let p = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
             if !p.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
-                if vm.shapes.lookup(ps, atom).is_some() {
-                    return descriptor_from_obj(vm, p, atom);
+                let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
+                if scope.vm_ref().shapes.lookup(ps, atom).is_some() {
+                    return descriptor_from_obj(scope.vm(), p, atom);
                 }
             }
-            if let Some(val) = fn_implicit_prop(vm, ptr, CellKind::Closure, atom) {
-                return make_data_desc_obj(vm, val, false, false, true);
+            if let Some(val) = fn_implicit_prop(scope.vm(), ptr, CellKind::Closure, atom) {
+                return make_data_desc_obj(scope.vm(), val, false, false, true);
             }
             return Ok(Value::UNDEFINED);
         }
         Some(CellKind::NativeFn) => {
-            let atom = prop_key_to_atom(vm, key);
-            let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
+            let p = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
             if !p.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
-                if vm.shapes.lookup(ps, atom).is_some() {
-                    return descriptor_from_obj(vm, p, atom);
+                let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
+                if scope.vm_ref().shapes.lookup(ps, atom).is_some() {
+                    return descriptor_from_obj(scope.vm(), p, atom);
                 }
             }
-            if let Some(val) = fn_implicit_prop(vm, ptr, CellKind::NativeFn, atom) {
-                return make_data_desc_obj(vm, val, false, false, true);
+            if let Some(val) = fn_implicit_prop(scope.vm(), ptr, CellKind::NativeFn, atom) {
+                return make_data_desc_obj(scope.vm(), val, false, false, true);
             }
             return Ok(Value::UNDEFINED);
         }
         Some(CellKind::RegExp) => {
-            let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).props };
-            let atom = crate::es2024_wave2::to_property_key_atom(vm, key)?;
+            let p = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).props };
             if !p.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
-                if vm.shapes.lookup(ps, atom).is_some() {
-                    return descriptor_from_obj(vm, p, atom);
+                let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
+                if scope.vm_ref().shapes.lookup(ps, atom).is_some() {
+                    return descriptor_from_obj(scope.vm(), p, atom);
                 }
             }
-            if vm.roots.atoms.get_str(atom) == "lastIndex" {
+            if scope.vm_ref().roots.atoms.get_str(atom) == "lastIndex" {
                 let li = unsafe {
-                    let c = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell);
-                    vm.unpack_small_value(c.last_index)
+                    let c = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell);
+                    scope.vm_ref().unpack_small_value(c.last_index)
                 };
-                return make_data_desc_obj(vm, li, true, false, false);
+                return make_data_desc_obj(scope.vm(), li, true, false, false);
             }
             return Ok(Value::UNDEFINED);
         }
         Some(CellKind::Promise) => {
-            let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::PromiseCell)).props };
+            let p = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::PromiseCell)).props };
             if p.is_null() { return Ok(Value::UNDEFINED); }
             p
         }
         Some(CellKind::ArrayBuffer) => {
-            let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayBufferCell)).props };
+            let p = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayBufferCell)).props };
             if p.is_null() { return Ok(Value::UNDEFINED); }
             p
         }
-        Some(CellKind::TypedArray) => {
-            return crate::typed_array_es2024::ta_get_own_prop_desc(vm, ptr, key);
-        }
         Some(CellKind::Proxy) => {
-            let atom = crate::es2024_wave2::to_property_key_atom(vm, key)?;
-            return crate::proxy::proxy_get_own_prop_desc(vm, ptr, atom);
+            return crate::proxy::proxy_get_own_prop_desc(scope.vm(), ptr, atom);
         }
         _ => return Ok(Value::UNDEFINED),
     };
-    let atom = crate::es2024_wave2::to_property_key_atom(vm, key)?;
-    descriptor_from_obj(vm, props_ptr, atom)
+    descriptor_from_obj(scope.vm(), props_ptr, atom)
 }
 
 fn descriptor_from_obj(vm: &mut Vm, props_ptr: HeapPtr32, atom: u32) -> Result<Value, Value> {

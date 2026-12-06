@@ -270,31 +270,33 @@ fn ta_includes(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
 
 fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let (_, _, len) = require_typed_array(vm, this_val, "join")?;
-    let saved = vm.push_root(this_val);
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_val);
     let sep = match args.first().copied() {
         None => ",".to_owned(),
         Some(v) if v.is_undefined() => ",".to_owned(),
-        Some(v) => to_string_val(vm, v).inspect_err(|_| vm.pop_roots(saved))?,
+        Some(v) => to_string_val(scope.vm(), v)?,
     };
-    let ptr = vm.root_at(saved).as_ptr().unwrap();
-    vm.pop_roots(saved);
-    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-    let detached = is_typed_array_detached(vm, ta);
     let mut out = String::with_capacity(len.saturating_mul(4));
     for i in 0..len {
         if i > 0 {
             out.push_str(&sep);
         }
+        let ptr = scope.get_ptr(h_this);
+        let detached = unsafe {
+            let ta = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell);
+            is_typed_array_detached(scope.vm_ref(), ta)
+        };
         if !detached {
-            let saved_p = vm.push_root(Value::from_object(ptr));
-            let v = typed_array_get_val(vm, ptr, i).inspect_err(|_| vm.pop_roots(saved_p))?;
-            vm.pop_roots(saved_p);
-            out.push_str(&vm.format_value(v));
+            let v = typed_array_get_val(scope.vm(), ptr, i)?;
+            let s_item = scope.vm().format_value(v);
+            out.push_str(&s_item);
         }
     }
-    let s = vm
+    let s = scope
+        .vm()
         .alloc_str(&out)
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     Ok(Value::from_string(s))
 }
 
