@@ -42,3 +42,6 @@ import IbexFormal
 #print axioms IbexFormal.IbexTs.entry_exclusivity_disjoint_bytes
 #print axioms IbexFormal.IbexTs.entry_exclusivity_elements_disjoint
 #print axioms IbexFormal.IbexTs.slab_at_field_in_bounds
+#print axioms IbexFormal.IbexTs.slab_str_slice_in_bounds
+#print axioms IbexFormal.IbexTs.binary_rw_width_in_bounds
+#print axioms IbexFormal.IbexTs.str_slice_subrange_sound

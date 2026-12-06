@@ -69,6 +69,8 @@ pub struct Function {
     /// Entry-time `&mut` buffer exclusivity pairs `(mut_param, other_buf_param)` populated by `certify.rs`
     /// and enforced identically at function entry in C11 and JS (LLP 0017.001 §2.2).
     pub entry_exclusivity_pairs: Vec<(LocalId, LocalId)>,
+    /// Per-parameter transitive write flags populated by `certify.rs` (for `&mut [T]` vs `&[T]` Rust FFI).
+    pub written_params: Vec<bool>,
     pub span: u32,
 }
 
@@ -124,6 +126,104 @@ pub enum IntDivOp {
     Udiv,
     Imod,
     Umod,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BinaryKind {
+    U16,
+    I16,
+    I32,
+    U32,
+    F32,
+    F64,
+}
+
+impl BinaryKind {
+    pub const fn byte_width(self) -> u32 {
+        match self {
+            Self::U16 | Self::I16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::F64 => 8,
+        }
+    }
+
+    pub const fn val_ty(self) -> Ty {
+        match self {
+            Self::U16 | Self::U32 => Ty::U32,
+            Self::I16 | Self::I32 => Ty::I32,
+            Self::F32 | Self::F64 => Ty::F64,
+        }
+    }
+
+    pub const fn c_read_helper(self) -> &'static str {
+        match self {
+            Self::U16 => "ibx_read_u16_le",
+            Self::I16 => "ibx_read_i16_le",
+            Self::I32 => "ibx_read_i32_le",
+            Self::U32 => "ibx_read_u32_le",
+            Self::F32 => "ibx_read_f32_le",
+            Self::F64 => "ibx_read_f64_le",
+        }
+    }
+
+    pub const fn c_write_helper(self) -> &'static str {
+        match self {
+            Self::U16 => "ibx_write_u16_le",
+            Self::I16 => "ibx_write_i16_le",
+            Self::I32 => "ibx_write_i32_le",
+            Self::U32 => "ibx_write_u32_le",
+            Self::F32 => "ibx_write_f32_le",
+            Self::F64 => "ibx_write_f64_le",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum StrOp {
+    Eq,
+    StartsWith,
+    Contains,
+    ContainsAsciiFold,
+    Compare,
+    Hash32,
+}
+
+impl StrOp {
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::Hash32 => 1,
+            _ => 2,
+        }
+    }
+
+    pub const fn ret_ty(self) -> Ty {
+        match self {
+            Self::Eq | Self::StartsWith | Self::Contains | Self::ContainsAsciiFold => Ty::Bool,
+            Self::Compare => Ty::I32,
+            Self::Hash32 => Ty::U32,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ConstTableData {
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+    I32(Vec<i32>),
+    U32(Vec<u32>),
+    U8(Vec<u8>),
+}
+
+impl ConstTableData {
+    pub const fn ta_kind(&self) -> TaKind {
+        match self {
+            Self::F64(_) => TaKind::F64,
+            Self::F32(_) => TaKind::F32,
+            Self::I32(_) => TaKind::I32,
+            Self::U32(_) => TaKind::U32,
+            Self::U8(_) => TaKind::U8,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -277,6 +377,34 @@ pub enum ExprKind {
         arr: Box<Expr>,
         value: Box<Expr>,
     },
+    /// Compile-time UTF-8 byte literal (`bytes("...")`).
+    BytesLit(Vec<u8>),
+    /// Zero-copy bounds-checked byte subslice `strSlice(base, start, end)`.
+    StrSlice {
+        base: Box<Expr>,
+        start: Box<Expr>,
+        end: Box<Expr>,
+    },
+    /// Zero-allocation byte-string intrinsic (`strEq`, `strContains`, `strContainsAsciiFold`, etc.).
+    StrOp {
+        op: StrOp,
+        args: Vec<Expr>,
+    },
+    /// Bounds-checked little-endian binary read (`readU32LE(buf, off)` etc.).
+    BinaryRead {
+        kind: BinaryKind,
+        buf: Box<Expr>,
+        offset: Box<Expr>,
+    },
+    /// Compile-time constant lookup table (`f64Table([...])` etc., zero runtime allocation).
+    ConstTable(ConstTableData),
+    /// Compile-time function reference passed to a monomorphized helper parameter (eliminated before certify).
+    FnRef(FnId),
+    /// Call to a compile-time function parameter `cmp(a, b)` (monomorphized into `Call` before certify).
+    CallParam {
+        param: LocalId,
+        args: Vec<Expr>,
+    },
 }
 
 /// Identifies a local or global buffer variable for bounds-elimination & aliasing proofs.
@@ -345,6 +473,13 @@ pub enum Stmt {
         index: Expr,
         value: Expr,
         unchecked: bool,
+        span: u32,
+    },
+    BinaryWrite {
+        kind: BinaryKind,
+        buf: Expr,
+        offset: Expr,
+        value: Expr,
         span: u32,
     },
     If {

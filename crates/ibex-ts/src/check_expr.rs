@@ -41,6 +41,9 @@ impl Checker {
                     });
                     return;
                 }
+                if self.try_check_binary_write_stmt(c, ctx, out) {
+                    return;
+                }
                 let e = self.check_call_expr(c, None, ctx);
                 out.push(Stmt::ExprStmt {
                     expr: e,
@@ -356,8 +359,8 @@ impl Checker {
                         kind: ExprKind::LitF64(f64::NAN),
                     };
                 }
-                if let Some(sym) = self.interner.get(name)
-                    && let Some((binding, ty, _)) = self.lookup_binding(sym, ctx) {
+                if let Some(sym) = self.interner.get(name) {
+                    if let Some((binding, ty, _)) = self.lookup_binding(sym, ctx) {
                         return match binding {
                             Binding::Local(lid) => Expr {
                                 ty,
@@ -371,6 +374,39 @@ impl Checker {
                             },
                         };
                     }
+                    if let Some(&fn_id) = self.fn_by_sym.get(&sym)
+                        && matches!(expected, Some(Ty::Fn(_)))
+                    {
+                        let sig = self.fn_sigs[fn_id.0 as usize].clone();
+                        let ptys: Vec<Ty> = sig.params.iter().map(|p| p.2).collect();
+                        if ptys.iter().any(|t| matches!(t, Ty::Fn(_))) {
+                            self.diags.error(
+                                "IBX1005",
+                                span,
+                                format!("Higher-order function `{name}` cannot itself be passed as a callback"),
+                                "Monomorphized callback arguments must be concrete functions.",
+                                "Pass a concrete function or non-capturing arrow callback.",
+                            );
+                            return err_expr(span);
+                        }
+                        let sig_id = self.types.intern_fn_sig(ptys, sig.ret_ty);
+                        return Expr {
+                            ty: Ty::Fn(sig_id),
+                            span,
+                            kind: ExprKind::FnRef(fn_id),
+                        };
+                    }
+                    if self.outer_capture_syms.contains(&sym) {
+                        self.diags.error(
+                            "IBX1019",
+                            span,
+                            format!("Callback cannot capture outer local `{name}`"),
+                            "Monomorphized callbacks must be non-capturing so they compile to direct zero-closure C/JS functions.",
+                            format!("Pass `{name}` as an explicit parameter to the higher-order helper instead of capturing it."),
+                        );
+                        return err_expr(span);
+                    }
+                }
                 self.diags.error(
                     "IBX1009",
                     span,
@@ -462,13 +498,16 @@ impl Checker {
                 );
                 self.check_expr(&e.expression, expected, ctx)
             }
-            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+            Expression::ArrowFunctionExpression(arrow) => {
+                self.check_non_capturing_arrow(arrow, expected, ctx)
+            }
+            Expression::FunctionExpression(_) => {
                 self.diags.error(
                     "IBX1005",
                     span,
-                    "Inline closures / arrow functions are outside the v0.1 kernel core",
-                    "Closures risk heap allocation and indirect dispatch.",
-                    "Declare a top-level named `function` or write an explicit `for` loop.",
+                    "Inline `function(...)` expressions are forbidden in Ibex TS",
+                    "Use a named top-level `function` or a non-capturing arrow callback `(a: T) => R`.",
+                    "Replace with a top-level function or non-capturing arrow.",
                 );
                 err_expr(span)
             }
@@ -476,9 +515,9 @@ impl Checker {
                 self.diags.error(
                     "IBX1005",
                     span,
-                    "String literals are outside the v0.1 zero-runtime Ibex TS kernel core",
-                    "v0.1 avoids linking a UTF-16 string runtime.",
-                    "Use integer discriminant tags (`kind: 0`) or `Uint8Array` / `BytesView` byte buffers.",
+                    "Bare UTF-16 string literals are outside the zero-runtime Ibex TS kernel core",
+                    "Ibex TS uses zero-allocation UTF-8 byte slices (`StrSlice`) instead of GC strings.",
+                    "Wrap literal text in `bytes(\"...\")` for compile-time UTF-8 `StrSlice` literals.",
                 );
                 err_expr(span)
             }

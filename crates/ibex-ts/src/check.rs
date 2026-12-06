@@ -200,6 +200,9 @@ pub(crate) struct Checker {
     pub fn_by_sym: HashMap<SymId, FnId>,
     pub req_by_line: HashMap<u32, CertReq>,
     pub kind_sym: SymId,
+    pub synthetic_fns: Vec<crate::ir::Function>,
+    pub outer_capture_syms: HashSet<SymId>,
+    pub const_i32_globals: HashMap<SymId, i32>,
 }
 
 impl Checker {
@@ -222,6 +225,9 @@ impl Checker {
             fn_by_sym: HashMap::default(),
             req_by_line,
             kind_sym,
+            synthetic_fns: Vec::new(),
+            outer_capture_syms: HashSet::default(),
+            const_i32_globals: HashMap::default(),
         }
     }
 
@@ -299,14 +305,17 @@ impl Checker {
                 functions.push(func);
             }
         }
+        functions.extend(std::mem::take(&mut self.synthetic_fns));
 
-        Module {
+        let mut module = Module {
             filename: self.filename.clone(),
             interner: std::mem::take(&mut self.interner),
             types: std::mem::take(&mut self.types),
             globals: std::mem::take(&mut self.globals),
             functions,
-        }
+        };
+        crate::monomorph::monomorphize_module(&mut module);
+        module
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -584,14 +593,14 @@ impl Checker {
                     continue;
                 }
             let fty = self.resolve_type(&ann.type_annotation);
-            if fty != Ty::Error && !fty.is_pod() {
+            if fty != Ty::Error && !fty.is_pod() && fty != Ty::StrSlice {
                 let tname = fty.display(&self.types);
                 self.diags.error(
                     "IBX1006",
                     prop.span.start,
                     format!("Field `{fname}` has non-POD type `{tname}` inside `Value<T>`"),
-                    "`Value<T>` must contain only flat scalars, nested `Value<U>` structs, or flat tagged unions (no heap/buffer references).",
-                    "Keep buffers (`TypedArray`/`ValueArray`/`SlabView`) as function parameters or top-level buffers and store `i32` indices inside `Value<T>`.",
+                    "`Value<T>` must contain only flat scalars, `StrSlice`, nested `Value<U>` structs, or flat tagged unions (no mutable heap/buffer references).",
+                    "Keep mutable buffers (`TypedArray`/`ValueArray`/`SlabView`) as function parameters or top-level buffers and store `i32` indices inside `Value<T>`.",
                 );
             }
             fields.push(FieldDef {
@@ -733,6 +742,7 @@ impl Checker {
                     "u32" => Ty::U32,
                     "f64" => Ty::F64,
                     "BytesView" => Ty::BytesView,
+                    "StrSlice" => Ty::StrSlice,
                     "Function" => {
                         self.diags.error(
                             "IBX1001",
@@ -862,6 +872,36 @@ impl Checker {
                         Ty::Error
                     }
                 }
+            }
+            TSType::TSFunctionType(ft) => {
+                if ft.params.rest.is_some() {
+                    self.diags.error(
+                        "IBX1005",
+                        ft.span.start,
+                        "Rest parameters in function parameter types are forbidden",
+                        "Compile-time monomorphized callbacks require fixed arity.",
+                        "Declare explicit fixed parameter types.",
+                    );
+                }
+                let mut params = Vec::with_capacity(ft.params.items.len());
+                for p in &ft.params.items {
+                    let pty = match &p.type_annotation {
+                        Some(ann) => self.resolve_type(&ann.type_annotation),
+                        None => {
+                            self.diags.error(
+                                "IBX1002",
+                                p.span.start,
+                                "Callback parameter type is missing an explicit annotation",
+                                "Function types must declare concrete parameter types.",
+                                "Annotate each callback parameter, e.g. `(a: i32, b: i32) => i32`.",
+                            );
+                            Ty::Error
+                        }
+                    };
+                    params.push(pty);
+                }
+                let ret = self.resolve_type(&ft.return_type.type_annotation);
+                Ty::Fn(self.types.intern_fn_sig(params, ret))
             }
             other => {
                 self.diags.error(
@@ -1031,14 +1071,35 @@ impl Checker {
             if let Some(dt) = declared_ty {
                 self.expect_type(dt, init.ty, d.span.start, "top-level initializer");
             }
-            if !ty.is_scalar() && !matches!(ty, Ty::TypedArray(_) | Ty::ValueArray(_) | Ty::Error) {
+            if !ty.is_scalar()
+                && !matches!(
+                    ty,
+                    Ty::TypedArray(_)
+                        | Ty::ValueArray(_)
+                        | Ty::BytesView
+                        | Ty::StrSlice
+                        | Ty::Error
+                )
+            {
                 self.diags.error(
                     "IBX1005",
                     d.span.start,
-                    format!("Global `{name}` of type `{}` is not supported in v0.1", ty.display(&self.types)),
-                    "Top-level globals support scalars and persistent `TypedArray`/`ValueArray` buffers.",
-                    "Use a scalar constant, `TypedArray`, or `ValueArray<T>`.",
+                    format!("Global `{name}` of type `{}` is not supported", ty.display(&self.types)),
+                    "Top-level globals support scalars, constant tables, `StrSlice`, and `TypedArray`/`ValueArray` buffers.",
+                    "Use a scalar constant, `bytes(\"...\")`, `f64Table([...])`, or `TypedArray`.",
                 );
+            }
+            let is_const = vdecl.kind == VariableDeclarationKind::Const;
+            if is_const {
+                match init.kind {
+                    ExprKind::LitI32(v) => {
+                        self.const_i32_globals.insert(sym, v);
+                    }
+                    ExprKind::LitU32(v) if v <= i32::MAX as u32 => {
+                        self.const_i32_globals.insert(sym, v as i32);
+                    }
+                    _ => {}
+                }
             }
             let gid = GlobalId(self.globals.len() as u32);
             self.global_by_sym.insert(sym, gid);
@@ -1047,7 +1108,7 @@ impl Checker {
                 name,
                 sym,
                 ty,
-                is_const: vdecl.kind == VariableDeclarationKind::Const,
+                is_const,
                 init,
                 span: d.span.start,
             });
@@ -1078,6 +1139,7 @@ impl Checker {
             body,
             req: sig.req,
             entry_exclusivity_pairs: Vec::new(),
+            written_params: Vec::new(),
             span: sig.span,
         }
     }
@@ -1096,6 +1158,12 @@ impl Checker {
 
     pub fn expect_type(&mut self, expected: Ty, actual: Ty, span: u32, where_msg: &str) {
         if expected == Ty::Error || actual == Ty::Error || expected == actual {
+            return;
+        }
+        if matches!(
+            (expected, actual),
+            (Ty::BytesView, Ty::StrSlice) | (Ty::StrSlice, Ty::BytesView)
+        ) {
             return;
         }
         let exp_s = expected.display(&self.types);

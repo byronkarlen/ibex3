@@ -8,6 +8,7 @@
 
 use std::fmt::Write as _;
 
+use crate::emit_js_rt::{UsedHelpers, emit_js_helpers};
 use crate::ir::*;
 use crate::types::*;
 
@@ -19,21 +20,11 @@ pub struct JsEmitOptions {
     pub emit_runner: bool,
 }
 
-#[derive(Default)]
-struct UsedHelpers {
-    idiv: bool,
-    udiv: bool,
-    imod: bool,
-    umod: bool,
-    open_slab: bool,
-    trap: bool,
-    check_disjoint: bool,
-}
-
 /// Emit clean, zero-runtime ES module JavaScript from `TypedIR`.
 pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
     let mut body = String::with_capacity(module.functions.len() * 512 + 2048);
     let mut used = UsedHelpers::default();
+    let mut byte_lits: Vec<Vec<u8>> = Vec::new();
 
     for g in &module.globals {
         let kw = if g.is_const { "const" } else { "let" };
@@ -45,6 +36,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             out: &mut body,
             indent: 0,
             used: &mut used,
+            byte_lits: &mut byte_lits,
             slab_views: Vec::new(),
             tmp_id: 0,
         };
@@ -58,6 +50,14 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
     for func in &module.functions {
         if func.exported && opts.esm_exports {
             body.push_str("export ");
+        }
+        if func.exported
+            && func
+                .params
+                .iter()
+                .any(|&pid| matches!(func.locals[pid.0 as usize].ty, Ty::SlabView(_)))
+        {
+            used.open_slab = true;
         }
         let _ = write!(body, "function {}(", func.name);
         for (i, &pid) in func.params.iter().enumerate() {
@@ -84,6 +84,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             out: &mut body,
             indent: 1,
             used: &mut used,
+            byte_lits: &mut byte_lits,
             slab_views: Vec::new(),
             tmp_id: 0,
         };
@@ -93,7 +94,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
 
     let mut out = String::with_capacity(body.len() + 1024);
     out.push_str("\"use strict\";\n");
-    emit_helpers(&used, &mut out);
+    emit_js_helpers(&used, &byte_lits, &mut out);
     out.push_str(&body);
 
     if opts.emit_runner {
@@ -117,59 +118,6 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
     out
 }
 
-fn emit_helpers(u: &UsedHelpers, out: &mut String) {
-    if u.trap || u.check_disjoint {
-        out.push_str("function __ibxTrap(m) { throw new RangeError(\"ibex-ts trap: \" + m); }\n");
-    }
-    if u.check_disjoint {
-        out.push_str(
-            "function __ibxCheckDisjoint(a, b) { const ab = a._buf || a.buffer, bb = b._buf || b.buffer; if (ab !== bb) return; const as = a._buf ? a._start : a.byteOffset, ae = a._buf ? a._end : as + a.byteLength, bs = b._buf ? b._start : b.byteOffset, be = b._buf ? b._end : bs + b.byteLength; if (as < be && bs < ae) __ibxTrap(\"aliased mutable buffer\"); }\n",
-        );
-    }
-    if u.idiv {
-        out.push_str("function __ibxIdiv(a, b) { return b === 0 ? 0 : ((a / b) | 0); }\n");
-    }
-    if u.udiv {
-        out.push_str("function __ibxUdiv(a, b) { return b === 0 ? 0 : ((a / b) >>> 0); }\n");
-    }
-    if u.imod {
-        out.push_str("function __ibxImod(a, b) { return b === 0 ? 0 : ((a % b) | 0); }\n");
-    }
-    if u.umod {
-        out.push_str("function __ibxUmod(a, b) { return b === 0 ? 0 : ((a % b) >>> 0); }\n");
-    }
-    if u.open_slab {
-        out.push_str(
-            r#"function __ibxOpenSlab(buf, expectedStride) {
-  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-  if (bytes.byteLength < 64) throw new RangeError("ibex-ts trap: slab too short");
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes[0] !== 73 || bytes[1] !== 66 || bytes[2] !== 83 || bytes[3] !== 76) throw new RangeError("ibex-ts trap: bad slab magic");
-  if (dv.getUint32(4, true) !== 1) throw new RangeError("ibex-ts trap: bad slab version");
-  const rowCount = dv.getUint32(24, true);
-  const stride = dv.getUint32(28, true);
-  if (stride !== expectedStride || (stride & 7) !== 0) throw new RangeError("ibex-ts trap: slab stride mismatch");
-  const dirOff = dv.getUint32(36, true);
-  const rowsOff = dv.getUint32(40, true);
-  const base = bytes.byteOffset + rowsOff;
-  const rowsBytes = rowCount * stride;
-  return {
-    length: rowCount,
-    stride,
-    _buf: bytes.buffer,
-    _start: bytes.byteOffset,
-    _end: bytes.byteOffset + bytes.byteLength,
-    _f64: new Float64Array(bytes.buffer, base, rowsBytes >>> 3),
-    _i32: new Int32Array(bytes.buffer, base, rowsBytes >>> 2),
-    _u32: new Uint32Array(bytes.buffer, base, rowsBytes >>> 2),
-    _dir: new Uint32Array(bytes.buffer, bytes.byteOffset + dirOff, rowCount * 6),
-  };
-}
-"#,
-        );
-    }
-}
-
 fn empty_fn() -> Function {
     Function {
         id: FnId(0),
@@ -182,6 +130,7 @@ fn empty_fn() -> Function {
         body: Vec::new(),
         req: CertReq::default(),
         entry_exclusivity_pairs: Vec::new(),
+        written_params: Vec::new(),
         span: 0,
     }
 }
@@ -195,14 +144,23 @@ fn js_local_name(func: &Function, id: LocalId) -> String {
     }
 }
 
+struct JsSlabHoist {
+    buf: BufRef,
+    vf64: String,
+    vi32: String,
+    vu32: String,
+    vdir: String,
+    vpool: String,
+}
+
 struct JsEmitter<'a> {
     module: &'a Module,
     func: &'a Function,
     out: &'a mut String,
     indent: usize,
     used: &'a mut UsedHelpers,
-    /// Hoisted SlabView typed array properties `(buf, f64_var, i32_var, u32_var, dir_var)` for counted loops.
-    slab_views: Vec<(BufRef, String, String, String, String)>,
+    byte_lits: &'a mut Vec<Vec<u8>>,
+    slab_views: Vec<JsSlabHoist>,
     tmp_id: u32,
 }
 
@@ -263,6 +221,48 @@ impl<'a> JsEmitter<'a> {
                     self.emit_expr(value);
                     self.out.push_str(";\n");
                 }
+            }
+            Stmt::BinaryWrite {
+                kind,
+                buf,
+                offset,
+                value,
+                ..
+            } => {
+                let helper = match kind {
+                    BinaryKind::U16 => {
+                        self.used.bin_write_u16 = true;
+                        "__ibxWrite16LE"
+                    }
+                    BinaryKind::I16 => {
+                        self.used.bin_write_i16 = true;
+                        "__ibxWrite16LE"
+                    }
+                    BinaryKind::I32 => {
+                        self.used.bin_write_i32 = true;
+                        "__ibxWrite32LE"
+                    }
+                    BinaryKind::U32 => {
+                        self.used.bin_write_u32 = true;
+                        "__ibxWrite32LE"
+                    }
+                    BinaryKind::F32 => {
+                        self.used.bin_write_f32 = true;
+                        "__ibxWriteF32LE"
+                    }
+                    BinaryKind::F64 => {
+                        self.used.bin_write_f64 = true;
+                        "__ibxWriteF64LE"
+                    }
+                };
+                self.write_indent();
+                let _ = write!(self.out, "{helper}(");
+                self.emit_expr(buf);
+                self.out.push_str(", ");
+                self.emit_expr(offset);
+                self.out.push_str(", ");
+                self.emit_expr(value);
+                self.out.push_str(");\n");
             }
             Stmt::If {
                 cond,
@@ -335,19 +335,27 @@ impl<'a> JsEmitter<'a> {
                             );
                         }
                     }
-                    if matches!(bty, Ty::SlabView(_)) && !self.slab_views.iter().any(|(k, ..)| *k == bref) {
+                    if matches!(bty, Ty::SlabView(_)) && !self.slab_views.iter().any(|h| h.buf == bref) {
                         self.tmp_id += 1;
                         let id = self.tmp_id;
                         let vf64 = format!("__sf64_{id}");
                         let vi32 = format!("__si32_{id}");
                         let vu32 = format!("__su32_{id}");
                         let vdir = format!("__sdir_{id}");
+                        let vpool = format!("__spool_{id}");
                         self.write_indent();
                         let _ = writeln!(
                             self.out,
-                            "const {vf64} = {bname}._f64, {vi32} = {bname}._i32, {vu32} = {bname}._u32, {vdir} = {bname}._dir;"
+                            "const {vf64} = {bname}._f64, {vi32} = {bname}._i32, {vu32} = {bname}._u32, {vdir} = {bname}._dir, {vpool} = {bname}._pool;"
                         );
-                        self.slab_views.push((bref, vf64, vi32, vu32, vdir));
+                        self.slab_views.push(JsSlabHoist {
+                            buf: bref,
+                            vf64,
+                            vi32,
+                            vu32,
+                            vdir,
+                            vpool,
+                        });
                     }
                 }
                 self.write_indent();
@@ -701,15 +709,15 @@ impl<'a> JsEmitter<'a> {
                 let stride = sdef.slab_stride.unwrap_or(8);
                 let foff = fdef.slab_offset;
                 let hoisted = match slab.kind {
-                    ExprKind::Local(l) => self.slab_views.iter().rev().find(|(k, ..)| *k == BufRef::Local(l)).cloned(),
-                    ExprKind::Global(g) => self.slab_views.iter().rev().find(|(k, ..)| *k == BufRef::Global(g)).cloned(),
+                    ExprKind::Local(l) => self.slab_views.iter().rev().find(|h| h.buf == BufRef::Local(l)).map(|h| (h.vf64.clone(), h.vi32.clone(), h.vu32.clone(), h.vpool.clone())),
+                    ExprKind::Global(g) => self.slab_views.iter().rev().find(|h| h.buf == BufRef::Global(g)).map(|h| (h.vf64.clone(), h.vi32.clone(), h.vu32.clone(), h.vpool.clone())),
                     _ => None,
                 };
                 match fdef.ty {
                     Ty::F64 => {
                         let s64 = stride / 8;
                         let o64 = foff / 8;
-                        if let Some((_, vf64, ..)) = hoisted {
+                        if let Some((vf64, ..)) = hoisted {
                             self.out.push_str(&vf64);
                             self.out.push('[');
                         } else {
@@ -722,7 +730,7 @@ impl<'a> JsEmitter<'a> {
                     Ty::I32 => {
                         let s32 = stride / 4;
                         let o32 = foff / 4;
-                        if let Some((_, _, vi32, ..)) = hoisted {
+                        if let Some((_, vi32, ..)) = hoisted {
                             self.out.push_str(&vi32);
                             self.out.push('[');
                         } else {
@@ -735,7 +743,7 @@ impl<'a> JsEmitter<'a> {
                     Ty::U32 => {
                         let s32 = stride / 4;
                         let o32 = foff / 4;
-                        if let Some((_, _, _, vu32, _)) = hoisted {
+                        if let Some((_, _, vu32, _)) = hoisted {
                             self.out.push_str(&vu32);
                             self.out.push('[');
                         } else {
@@ -749,7 +757,7 @@ impl<'a> JsEmitter<'a> {
                         let s32 = stride / 4;
                         let o32 = foff / 4;
                         self.out.push('(');
-                        if let Some((_, _, _, vu32, _)) = hoisted {
+                        if let Some((_, _, vu32, _)) = hoisted {
                             self.out.push_str(&vu32);
                             self.out.push('[');
                         } else {
@@ -759,16 +767,32 @@ impl<'a> JsEmitter<'a> {
                         self.emit_slab_offset(index, s32, o32);
                         self.out.push_str("] !== 0)");
                     }
+                    Ty::StrSlice => {
+                        self.used.slab_str = true;
+                        let s32 = stride / 4;
+                        let o32 = foff / 4;
+                        self.out.push_str("__ibxSlabStr(");
+                        if let Some((_, _, vu32, vpool)) = hoisted {
+                            let _ = write!(self.out, "{vu32}, {vpool}, ");
+                        } else {
+                            self.emit_expr(slab);
+                            self.out.push_str("._u32, ");
+                            self.emit_expr(slab);
+                            self.out.push_str("._pool, ");
+                        }
+                        self.emit_slab_offset(index, s32, o32);
+                        self.out.push(')');
+                    }
                     _ => self.out.push('0'),
                 }
             }
             ExprKind::SlabRowRev { slab, index, .. } => {
                 let hoisted = match slab.kind {
-                    ExprKind::Local(l) => self.slab_views.iter().rev().find(|(k, ..)| *k == BufRef::Local(l)).cloned(),
-                    ExprKind::Global(g) => self.slab_views.iter().rev().find(|(k, ..)| *k == BufRef::Global(g)).cloned(),
+                    ExprKind::Local(l) => self.slab_views.iter().rev().find(|h| h.buf == BufRef::Local(l)).map(|h| h.vdir.clone()),
+                    ExprKind::Global(g) => self.slab_views.iter().rev().find(|h| h.buf == BufRef::Global(g)).map(|h| h.vdir.clone()),
                     _ => None,
                 };
-                if let Some((_, _, _, _, vdir)) = hoisted {
+                if let Some(vdir) = hoisted {
                     self.out.push_str(&vdir);
                     self.out.push_str("[(");
                 } else {
@@ -799,7 +823,224 @@ impl<'a> JsEmitter<'a> {
                 self.emit_expr(value);
                 self.out.push(')');
             }
+            ExprKind::BytesLit(bytes) => {
+                let idx = self.byte_lits.len();
+                self.byte_lits.push(bytes.clone());
+                let _ = write!(self.out, "__ibxB{idx}");
+            }
+            ExprKind::StrSlice { base, start, end } => {
+                self.used.str_slice = true;
+                self.out.push_str("__ibxStrSlice(");
+                self.emit_expr(base);
+                self.out.push_str(", ");
+                self.emit_expr(start);
+                self.out.push_str(", ");
+                self.emit_expr(end);
+                self.out.push(')');
+            }
+            ExprKind::StrOp { op, args } => {
+                let helper = match op {
+                    StrOp::Eq => {
+                        self.used.str_eq = true;
+                        "__ibxStrEq"
+                    }
+                    StrOp::StartsWith => {
+                        self.used.str_starts_with = true;
+                        "__ibxStrStartsWith"
+                    }
+                    StrOp::Contains => {
+                        self.used.str_contains = true;
+                        "__ibxStrContains"
+                    }
+                    StrOp::ContainsAsciiFold => {
+                        self.used.str_contains_fold = true;
+                        "__ibxStrContainsFold"
+                    }
+                    StrOp::Compare => {
+                        self.used.str_compare = true;
+                        "__ibxStrCompare"
+                    }
+                    StrOp::Hash32 => {
+                        self.used.str_hash32 = true;
+                        "__ibxStrHash32"
+                    }
+                };
+                let _ = write!(self.out, "{helper}(");
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.emit_str_triple(a);
+                }
+                self.out.push(')');
+            }
+            ExprKind::BinaryRead { kind, buf, offset } => {
+                let helper = match kind {
+                    BinaryKind::U16 => {
+                        self.used.bin_read_u16 = true;
+                        "__ibxReadU16LE"
+                    }
+                    BinaryKind::I16 => {
+                        self.used.bin_read_i16 = true;
+                        "__ibxReadI16LE"
+                    }
+                    BinaryKind::I32 => {
+                        self.used.bin_read_i32 = true;
+                        "__ibxReadI32LE"
+                    }
+                    BinaryKind::U32 => {
+                        self.used.bin_read_u32 = true;
+                        "__ibxReadU32LE"
+                    }
+                    BinaryKind::F32 => {
+                        self.used.bin_read_f32 = true;
+                        "__ibxReadF32LE"
+                    }
+                    BinaryKind::F64 => {
+                        self.used.bin_read_f64 = true;
+                        "__ibxReadF64LE"
+                    }
+                };
+                let _ = write!(self.out, "{helper}(");
+                self.emit_expr(buf);
+                self.out.push_str(", ");
+                self.emit_expr(offset);
+                self.out.push(')');
+            }
+            ExprKind::ConstTable(data) => {
+                let _ = write!(self.out, "new {}([", data.ta_kind().js_name());
+                match data {
+                    ConstTableData::F64(vals) => {
+                        for (i, v) in vals.iter().enumerate() {
+                            if i > 0 {
+                                self.out.push(',');
+                            }
+                            let _ = write!(self.out, "{v:?}");
+                        }
+                    }
+                    ConstTableData::F32(vals) => {
+                        for (i, v) in vals.iter().enumerate() {
+                            if i > 0 {
+                                self.out.push(',');
+                            }
+                            let _ = write!(self.out, "{:?}", *v as f64);
+                        }
+                    }
+                    ConstTableData::I32(vals) => {
+                        for (i, v) in vals.iter().enumerate() {
+                            if i > 0 {
+                                self.out.push(',');
+                            }
+                            let _ = write!(self.out, "{v}");
+                        }
+                    }
+                    ConstTableData::U32(vals) => {
+                        for (i, v) in vals.iter().enumerate() {
+                            if i > 0 {
+                                self.out.push(',');
+                            }
+                            let _ = write!(self.out, "{v}");
+                        }
+                    }
+                    ConstTableData::U8(vals) => {
+                        for (i, v) in vals.iter().enumerate() {
+                            if i > 0 {
+                                self.out.push(',');
+                            }
+                            let _ = write!(self.out, "{v}");
+                        }
+                    }
+                }
+                self.out.push_str("])");
+            }
+            ExprKind::FnRef(_) | ExprKind::CallParam { .. } => {
+                self.out.push('0');
+            }
         }
+    }
+
+    /// Emit `(buf, off, len)` triple for `StrOp` with zero JS allocation on `slab.at(i).strField`!
+    fn emit_str_triple(&mut self, e: &Expr) {
+        if let ExprKind::SlabAtField {
+            slab,
+            struct_id,
+            index,
+            field_idx,
+            ..
+        } = &e.kind
+        {
+            let sdef = self.module.types.struct_def(*struct_id);
+            let fdef = &sdef.fields[*field_idx];
+            if fdef.ty == Ty::StrSlice {
+                let stride = sdef.slab_stride.unwrap_or(8);
+                let s32 = stride / 4;
+                let o32 = fdef.slab_offset / 4;
+                let hoisted = match slab.kind {
+                    ExprKind::Local(l) => self
+                        .slab_views
+                        .iter()
+                        .rev()
+                        .find(|h| h.buf == BufRef::Local(l))
+                        .map(|h| (h.vu32.clone(), h.vpool.clone())),
+                    ExprKind::Global(g) => self
+                        .slab_views
+                        .iter()
+                        .rev()
+                        .find(|h| h.buf == BufRef::Global(g))
+                        .map(|h| (h.vu32.clone(), h.vpool.clone())),
+                    _ => None,
+                };
+                if let Some((vu32, vpool)) = hoisted {
+                    let _ = write!(self.out, "{vpool}, {vu32}[");
+                    self.emit_slab_offset(index, s32, o32);
+                    let _ = write!(self.out, "], {vu32}[");
+                    self.emit_slab_offset(index, s32, o32 + 1);
+                    self.out.push(']');
+                    return;
+                }
+                // Non-hoisted slab string field: still zero subarray allocation!
+                self.emit_expr(slab);
+                self.out.push_str("._pool, ");
+                self.emit_expr(slab);
+                self.out.push_str("._u32[");
+                self.emit_slab_offset(index, s32, o32);
+                self.out.push_str("], ");
+                self.emit_expr(slab);
+                self.out.push_str("._u32[");
+                self.emit_slab_offset(index, s32, o32 + 1);
+                self.out.push(']');
+                return;
+            }
+        }
+        // Fast path for locals, globals, and byte literals (zero re-evaluation).
+        if matches!(
+            e.kind,
+            ExprKind::Local(_) | ExprKind::Global(_) | ExprKind::BytesLit(_)
+        ) {
+            let saved_idx = if let ExprKind::BytesLit(ref b) = e.kind {
+                let idx = self.byte_lits.len();
+                self.byte_lits.push(b.clone());
+                Some(idx)
+            } else {
+                None
+            };
+            if let Some(idx) = saved_idx {
+                let _ = write!(self.out, "__ibxB{idx}, 0, __ibxB{idx}.length");
+            } else {
+                self.emit_expr(e);
+                self.out.push_str(", 0, ");
+                self.emit_expr(e);
+                self.out.push_str(".length");
+            }
+            return;
+        }
+        // General expression (e.g. `strSlice(...)` call): evaluate once via IIFE/comma-safe temp?
+        // Actually in JS we can evaluate once in the caller or use a tiny temp var; even cleaner,
+        // emit `((__s) => ...)`? No — avoid closure alloc! Just use a tiny module scratch `let __ibxT;`:
+        // `(__ibxT = <expr>), 0, __ibxT.length` — evaluated strictly left-to-right in JS!
+        self.out.push_str("(__ibxT = ");
+        self.emit_expr(e);
+        self.out.push_str("), 0, __ibxT.length");
     }
 
     fn emit_bin(&mut self, op: BinOp, left: &Expr, right: &Expr) {

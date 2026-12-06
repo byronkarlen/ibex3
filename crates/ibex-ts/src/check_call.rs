@@ -269,6 +269,45 @@ impl Checker {
             };
         }
 
+        // v0.2 byte-string, binary LE codec, and constant table intrinsics.
+        if let Some(v02) = self.try_check_v02_call(cname, c, ctx) {
+            return v02;
+        }
+
+        // Direct call to a compile-time function parameter `cmp(a, b)` (monomorphized before certify).
+        if let Some(sym) = self.interner.get(cname)
+            && let Some(lid) = ctx.lookup(sym)
+            && let Ty::Fn(sig_id) = ctx.local(lid).ty
+        {
+            let sig = self.types.fn_sig(sig_id).clone();
+            if c.arguments.len() != sig.params.len() {
+                self.diags.error(
+                    "IBX1010",
+                    span,
+                    format!(
+                        "Callback `{cname}` expects {} argument(s), got {}",
+                        sig.params.len(),
+                        c.arguments.len()
+                    ),
+                    "Callback calls must match the declared function parameter signature.",
+                    format!("Pass {} argument(s) to `{cname}`.", sig.params.len()),
+                );
+                return err_expr(span);
+            }
+            let mut args = Vec::with_capacity(sig.params.len());
+            for (idx, a) in c.arguments.iter().enumerate() {
+                let exp_ty = sig.params[idx];
+                let e = self.check_arg(a, Some(exp_ty), ctx);
+                self.expect_type(exp_ty, e.ty, e.span, &format!("argument {} of `{cname}`", idx + 1));
+                args.push(e);
+            }
+            return Expr {
+                ty: sig.ret,
+                span,
+                kind: ExprKind::CallParam { param: lid, args },
+            };
+        }
+
         // User-defined static function call.
         let Some(sym) = self.interner.get(cname) else {
             self.diags.error(
@@ -822,7 +861,7 @@ impl Checker {
         let elem_ty = match buf.ty {
             Ty::TypedArray(k) => k.elem_ty(),
             Ty::ValueArray(elem) => elem.ty(),
-            Ty::BytesView => Ty::U32,
+            Ty::BytesView | Ty::StrSlice => Ty::U32,
             Ty::Error => return err_expr(span),
             other => {
                 self.diags.error(

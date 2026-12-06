@@ -435,15 +435,24 @@ impl Checker {
             }
             ctx.pop_scope();
             if let Some(test) = &case.test {
-                if let Some(v) = extract_const_i32_expr(test) {
+                let const_val = extract_const_i32_expr(test).or_else(|| {
+                    if let Expression::Identifier(id) = test
+                        && let Some(sym) = self.interner.get(id.name.as_str())
+                    {
+                        self.const_i32_globals.get(&sym).copied()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(v) = const_val {
                     arms.push((v, body));
                 } else {
                     self.diags.error(
                         "IBX1005",
                         test.span().start,
-                        "`switch` case labels must be integer literals",
+                        "`switch` case labels must be integer literals or `const i32` globals",
                         "C `switch` requires compile-time integer constants.",
-                        "Use a literal integer case value.",
+                        "Use a literal integer or a top-level `const OP: i32 = ...`.",
                     );
                 }
             } else {

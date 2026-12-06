@@ -13,20 +13,32 @@ pub mod check;
 mod check_call;
 mod check_expr;
 mod check_stmt;
+mod check_v02;
 pub mod diag;
+pub mod emit_bundle;
 pub mod emit_c;
+mod emit_c_expr;
 pub mod emit_c_rt;
 pub mod emit_js;
+mod emit_js_rt;
+pub mod emit_rs;
+pub mod emit_seam;
 pub mod ir;
+pub mod module_link;
+mod monomorph;
 pub mod types;
 
 pub use certify::{CertReport, FnCertEntry, LoopCertEntry, certify_module};
 pub use check::check_source;
 pub use diag::{Diagnostic, Severity, format_diagnostics_human, format_diagnostics_json};
+pub use emit_bundle::{BundleManifest, compile_c_to_static_lib, emit_bundle};
 pub use emit_c::{CEmitOptions, emit_c};
 pub use emit_c_rt::{compile_c_to_binary, emit_h};
 pub use emit_js::{JsEmitOptions, emit_js};
+pub use emit_rs::{emit_dts, emit_rs, module_content_hash};
+pub use emit_seam::{emit_seam_js, emit_seam_rs};
 pub use ir::Module;
+pub use module_link::{LinkedSource, link_module_path};
 pub use types::IBEX_TS_PRELUDE_DTS;
 
 /// Result of checking and certifying an `.ibx.ts` module.
@@ -34,6 +46,21 @@ pub use types::IBEX_TS_PRELUDE_DTS;
 pub struct CheckedModule {
     pub module: Module,
     pub report: CertReport,
+}
+
+/// Link relative `.ibx.ts` imports starting at `entry_path`, then check and certify as one unit.
+pub fn check_and_certify_path(
+    entry_path: &std::path::Path,
+    strict_certify: bool,
+) -> Result<CheckedModule, Vec<Diagnostic>> {
+    let linked = link_module_path(entry_path)?;
+    match check_and_certify(&linked.entry_name, &linked.combined, strict_certify) {
+        Ok(cm) => Ok(cm),
+        Err(mut diags) => {
+            linked.remap_diagnostics(&mut diags);
+            Err(diags)
+        }
+    }
 }
 
 /// Parse, soundly type-check, and run codegen-enforced efficiency certification in one pass.
@@ -91,3 +118,5 @@ mod fuzz_diff;
 mod seam_bridge_test;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v02_tests;

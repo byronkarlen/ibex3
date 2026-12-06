@@ -17,6 +17,9 @@ pub struct UnionId(pub u32);
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct FnId(pub u32);
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct FnSigId(pub u32);
+
 /// Fast flat string interner.
 #[derive(Default, Clone, Debug)]
 pub struct Interner {
@@ -54,13 +57,16 @@ impl Interner {
     }
 }
 
-/// TypedArray element types admitted in Ibex TS v0.1.
+/// TypedArray element types admitted in Ibex TS v0.2.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum TaKind {
     F64,
     F32,
     I32,
     U32,
+    I16,
+    U16,
+    I8,
     U8,
 }
 
@@ -71,6 +77,9 @@ impl TaKind {
             Self::F32 => "Float32Array",
             Self::I32 => "Int32Array",
             Self::U32 => "Uint32Array",
+            Self::I16 => "Int16Array",
+            Self::U16 => "Uint16Array",
+            Self::I8 => "Int8Array",
             Self::U8 => "Uint8Array",
         }
     }
@@ -81,7 +90,23 @@ impl TaKind {
             Self::F32 => "float",
             Self::I32 => "int32_t",
             Self::U32 => "uint32_t",
+            Self::I16 => "int16_t",
+            Self::U16 => "uint16_t",
+            Self::I8 => "int8_t",
             Self::U8 => "uint8_t",
+        }
+    }
+
+    pub const fn rust_elem(self) -> &'static str {
+        match self {
+            Self::F64 => "f64",
+            Self::F32 => "f32",
+            Self::I32 => "i32",
+            Self::U32 => "u32",
+            Self::I16 => "i16",
+            Self::U16 => "u16",
+            Self::I8 => "i8",
+            Self::U8 => "u8",
         }
     }
 
@@ -91,6 +116,9 @@ impl TaKind {
             Self::F32 => "IbxF32Arr",
             Self::I32 => "IbxI32Arr",
             Self::U32 => "IbxU32Arr",
+            Self::I16 => "IbxI16Arr",
+            Self::U16 => "IbxU16Arr",
+            Self::I8 => "IbxI8Arr",
             Self::U8 => "IbxU8Arr",
         }
     }
@@ -99,15 +127,16 @@ impl TaKind {
         match self {
             Self::F64 => 8,
             Self::F32 | Self::I32 | Self::U32 => 4,
-            Self::U8 => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::I8 | Self::U8 => 1,
         }
     }
 
     pub const fn elem_ty(self) -> Ty {
         match self {
             Self::F64 | Self::F32 => Ty::F64,
-            Self::I32 => Ty::I32,
-            Self::U32 | Self::U8 => Ty::U32,
+            Self::I32 | Self::I16 | Self::I8 => Ty::I32,
+            Self::U32 | Self::U16 | Self::U8 => Ty::U32,
         }
     }
 
@@ -117,6 +146,9 @@ impl TaKind {
             "Float32Array" => Some(Self::F32),
             "Int32Array" => Some(Self::I32),
             "Uint32Array" => Some(Self::U32),
+            "Int16Array" => Some(Self::I16),
+            "Uint16Array" => Some(Self::U16),
+            "Int8Array" => Some(Self::I8),
             "Uint8Array" => Some(Self::U8),
             _ => None,
         }
@@ -167,6 +199,10 @@ pub enum Ty {
     SlabView(StructId),
     /// Read-only zero-copy borrow over `SharedBytes` / `Uint8Array`.
     BytesView,
+    /// Read-only zero-copy UTF-8 byte slice (valid in exports, `SlabView` rows, and `str*` intrinsics).
+    StrSlice,
+    /// Compile-time-only non-capturing function parameter type (monomorphized before certification).
+    Fn(FnSigId),
     /// Sentinel type used after reporting an error so checking continues without cascades.
     Error,
 }
@@ -199,7 +235,19 @@ impl Ty {
     pub const fn is_buffer(self) -> bool {
         matches!(
             self,
-            Self::TypedArray(_) | Self::ValueArray(_) | Self::SlabView(_) | Self::BytesView
+            Self::TypedArray(_)
+                | Self::ValueArray(_)
+                | Self::SlabView(_)
+                | Self::BytesView
+                | Self::StrSlice
+        )
+    }
+
+    #[inline]
+    pub const fn is_byte_source(self) -> bool {
+        matches!(
+            self,
+            Self::TypedArray(TaKind::U8) | Self::BytesView | Self::StrSlice
         )
     }
 
@@ -220,6 +268,7 @@ impl Ty {
                 | Self::F64
                 | Self::TypedArray(_)
                 | Self::BytesView
+                | Self::StrSlice
                 | Self::SlabView(_)
                 | Self::Error
         )
@@ -248,6 +297,12 @@ impl Ty {
             Self::ValueArray(elem) => format!("ValueArray<{}>", elem.display(arena)),
             Self::SlabView(id) => format!("SlabView<{}>", arena.struct_def(id).name),
             Self::BytesView => "BytesView".into(),
+            Self::StrSlice => "StrSlice".into(),
+            Self::Fn(id) => {
+                let sig = arena.fn_sig(id);
+                let ps: Vec<String> = sig.params.iter().map(|t| t.display(arena)).collect();
+                format!("({}) => {}", ps.join(", "), sig.ret.display(arena))
+            }
             Self::Error => "<error>".into(),
         }
     }
@@ -311,10 +366,17 @@ impl UnionDef {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct FnSigDef {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct TypeArena {
     pub structs: Vec<StructDef>,
     pub unions: Vec<UnionDef>,
+    pub fn_sigs: Vec<FnSigDef>,
     struct_by_sym: HashMap<SymId, StructId>,
     union_by_sym: HashMap<SymId, UnionId>,
 }
@@ -322,6 +384,21 @@ pub struct TypeArena {
 impl TypeArena {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn intern_fn_sig(&mut self, params: Vec<Ty>, ret: Ty) -> FnSigId {
+        let def = FnSigDef { params, ret };
+        if let Some(pos) = self.fn_sigs.iter().position(|s| s == &def) {
+            return FnSigId(pos as u32);
+        }
+        let id = FnSigId(self.fn_sigs.len() as u32);
+        self.fn_sigs.push(def);
+        id
+    }
+
+    #[inline]
+    pub fn fn_sig(&self, id: FnSigId) -> &FnSigDef {
+        &self.fn_sigs[id.0 as usize]
     }
 
     pub fn add_struct(&mut self, mut def: StructDef) -> StructId {
@@ -379,8 +456,9 @@ impl TypeArena {
                 let u = self.union_def(id);
                 (u.c_size, u.c_align)
             }
-            Ty::TypedArray(_) | Ty::ValueArray(_) | Ty::BytesView => (16, 8),
-            Ty::SlabView(_) => (24, 8),
+            Ty::TypedArray(_) | Ty::ValueArray(_) | Ty::BytesView | Ty::StrSlice => (16, 8),
+            Ty::SlabView(_) => (40, 8),
+            Ty::Fn(_) => (8, 8),
         }
     }
 
@@ -461,6 +539,8 @@ impl TypeArena {
             let (slab_sz, slab_al) = match fty {
                 Ty::F64 => (8u32, 8u32),
                 Ty::I32 | Ty::U32 | Ty::Bool => (4u32, 4u32),
+                // IBSL v1 SlabFieldKind::Str: (u32 offset, u32 len), align 4, size 8.
+                Ty::StrSlice => (8u32, 4u32),
                 _ => {
                     slab_ok = false;
                     (0, 1)
@@ -572,6 +652,12 @@ interface BytesView {
   readonly [index: number]: u32;
 }
 
+/** Read-only zero-copy UTF-8 byte slice (valid in exports, IBSL v1 SlabView rows, and str* ops). */
+interface StrSlice {
+  readonly length: u32;
+  readonly [index: number]: u32;
+}
+
 /** Checked scalar conversions & explicit 32-bit integer division/modulo. */
 declare function i32(x: number): i32;
 declare function u32(x: number): u32;
@@ -580,5 +666,36 @@ declare function idiv(a: i32, b: i32): i32;
 declare function udiv(a: u32, b: u32): u32;
 declare function imod(a: i32, b: i32): i32;
 declare function umod(a: u32, b: u32): u32;
-declare function openSlab<Row>(buf: Uint8Array | ArrayBuffer): SlabView<Row>;
+declare function openSlab<Row>(buf: Uint8Array | BytesView | ArrayBuffer): SlabView<Row>;
+
+/** Compile-time UTF-8 byte literals & zero-allocation UTF-8 byte-slice intrinsics. */
+declare function bytes(literal: string): StrSlice;
+declare function strSlice(s: StrSlice | BytesView | Uint8Array, start: i32, end: i32): StrSlice;
+declare function strEq(a: StrSlice | BytesView | Uint8Array, b: StrSlice | BytesView | Uint8Array): boolean;
+declare function strStartsWith(s: StrSlice | BytesView | Uint8Array, prefix: StrSlice | BytesView | Uint8Array): boolean;
+declare function strContains(haystack: StrSlice | BytesView | Uint8Array, needle: StrSlice | BytesView | Uint8Array): boolean;
+declare function strContainsAsciiFold(haystack: StrSlice | BytesView | Uint8Array, needle: StrSlice | BytesView | Uint8Array): boolean;
+declare function strCompare(a: StrSlice | BytesView | Uint8Array, b: StrSlice | BytesView | Uint8Array): i32;
+declare function strHash32(s: StrSlice | BytesView | Uint8Array): u32;
+
+/** Bounds-checked little-endian binary codec intrinsics (zero UB in C11 & JS). */
+declare function readU16LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): u32;
+declare function readI16LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
+declare function readI32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
+declare function readU32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): u32;
+declare function readF32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): f64;
+declare function readF64LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): f64;
+declare function writeU16LE(buf: Uint8Array, offset: i32, value: u32): void;
+declare function writeI16LE(buf: Uint8Array, offset: i32, value: i32): void;
+declare function writeI32LE(buf: Uint8Array, offset: i32, value: i32): void;
+declare function writeU32LE(buf: Uint8Array, offset: i32, value: u32): void;
+declare function writeF32LE(buf: Uint8Array, offset: i32, value: f64): void;
+declare function writeF64LE(buf: Uint8Array, offset: i32, value: f64): void;
+
+/** Compile-time read-only constant lookup tables (zero runtime allocation). */
+declare function f64Table(values: readonly number[]): Float64Array;
+declare function f32Table(values: readonly number[]): Float32Array;
+declare function i32Table(values: readonly number[]): Int32Array;
+declare function u32Table(values: readonly number[]): Uint32Array;
+declare function u8Table(values: readonly number[]): Uint8Array;
 "#;

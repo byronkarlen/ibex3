@@ -40,6 +40,13 @@ pub(crate) fn scan_stmts_alloc_calls(stmts: &[Stmt], alloc: &mut bool, calls: &m
                 scan_expr_alloc_calls(index, alloc, calls);
                 scan_expr_alloc_calls(value, alloc, calls);
             }
+            Stmt::BinaryWrite {
+                buf, offset, value, ..
+            } => {
+                scan_expr_alloc_calls(buf, alloc, calls);
+                scan_expr_alloc_calls(offset, alloc, calls);
+                scan_expr_alloc_calls(value, alloc, calls);
+            }
             Stmt::If {
                 cond,
                 then_body,
@@ -123,11 +130,21 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. } => scan_expr_alloc_calls(arg, alloc, calls),
         ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => {
             for a in args {
                 scan_expr_alloc_calls(a, alloc, calls);
             }
+        }
+        ExprKind::StrSlice { base, start, end } => {
+            scan_expr_alloc_calls(base, alloc, calls);
+            scan_expr_alloc_calls(start, alloc, calls);
+            scan_expr_alloc_calls(end, alloc, calls);
+        }
+        ExprKind::BinaryRead { buf, offset, .. } => {
+            scan_expr_alloc_calls(buf, alloc, calls);
+            scan_expr_alloc_calls(offset, alloc, calls);
         }
         ExprKind::Ternary {
             cond,
@@ -198,6 +215,16 @@ pub(crate) fn scan_loop_body(
                     *non_iv_indexed = true;
                 }
                 scan_loop_expr(index, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
+                scan_loop_expr(value, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
+            }
+            Stmt::BinaryWrite {
+                buf, offset, value, ..
+            } => {
+                if let Some(bref) = expr_buf_ref(buf) {
+                    written_bufs.insert(bref);
+                }
+                *non_iv_indexed = true;
+                scan_loop_expr(offset, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
                 scan_loop_expr(value, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
             }
             Stmt::If {
@@ -375,11 +402,30 @@ pub(crate) fn scan_loop_expr(
         } => scan_loop_expr(arg, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed),
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => {
             for a in args {
+                if let Some(bref) = expr_buf_ref(a) {
+                    read_bufs.insert(bref);
+                }
                 scan_loop_expr(a, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
             }
+        }
+        ExprKind::StrSlice { base, start, end } => {
+            if let Some(bref) = expr_buf_ref(base) {
+                read_bufs.insert(bref);
+            }
+            scan_loop_expr(base, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
+            scan_loop_expr(start, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
+            scan_loop_expr(end, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
+        }
+        ExprKind::BinaryRead { buf, offset, .. } => {
+            if let Some(bref) = expr_buf_ref(buf) {
+                read_bufs.insert(bref);
+            }
+            *non_iv_indexed = true;
+            scan_loop_expr(offset, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
         }
         ExprKind::Ternary {
             cond,
@@ -412,6 +458,13 @@ pub(crate) fn mark_unchecked_in_stmts(stmts: &mut [Stmt], iv: LocalId, hoisted: 
                         *unchecked = true;
                     }
                 mark_unchecked_in_expr(index, iv, hoisted);
+                mark_unchecked_in_expr(value, iv, hoisted);
+            }
+            Stmt::BinaryWrite {
+                buf, offset, value, ..
+            } => {
+                mark_unchecked_in_expr(buf, iv, hoisted);
+                mark_unchecked_in_expr(offset, iv, hoisted);
                 mark_unchecked_in_expr(value, iv, hoisted);
             }
             Stmt::If {
@@ -506,11 +559,21 @@ pub(crate) fn mark_unchecked_in_expr(e: &mut Expr, iv: LocalId, hoisted: &BTreeS
         } => mark_unchecked_in_expr(arg, iv, hoisted),
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => {
             for a in args {
                 mark_unchecked_in_expr(a, iv, hoisted);
             }
+        }
+        ExprKind::StrSlice { base, start, end } => {
+            mark_unchecked_in_expr(base, iv, hoisted);
+            mark_unchecked_in_expr(start, iv, hoisted);
+            mark_unchecked_in_expr(end, iv, hoisted);
+        }
+        ExprKind::BinaryRead { buf, offset, .. } => {
+            mark_unchecked_in_expr(buf, iv, hoisted);
+            mark_unchecked_in_expr(offset, iv, hoisted);
         }
         ExprKind::ValueArrayPush { arr, value } => {
             mark_unchecked_in_expr(arr, iv, hoisted);
@@ -554,6 +617,7 @@ pub(crate) fn has_any_checked_indexing_stmts(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
+            Stmt::BinaryWrite { .. } => return true,
             Stmt::If {
                 cond,
                 then_body,
@@ -652,10 +716,17 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
         } => has_any_checked_indexing_expr(arg),
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => {
             args.iter().any(has_any_checked_indexing_expr)
         }
+        ExprKind::StrSlice { base, start, end } => {
+            has_any_checked_indexing_expr(base)
+                || has_any_checked_indexing_expr(start)
+                || has_any_checked_indexing_expr(end)
+        }
+        ExprKind::BinaryRead { .. } => true,
         ExprKind::ValueArrayPush { arr, value } => {
             has_any_checked_indexing_expr(arr) || has_any_checked_indexing_expr(value)
         }
@@ -690,6 +761,18 @@ pub(crate) fn scan_stmts_written_params(
                 }
                 scan_expr_written_params(buf, params, forwards);
                 scan_expr_written_params(index, params, forwards);
+                scan_expr_written_params(value, params, forwards);
+            }
+            Stmt::BinaryWrite {
+                buf, offset, value, ..
+            } => {
+                if let ExprKind::Local(l) = buf.kind
+                    && let Some(idx) = params.iter().position(|&p| p == l)
+                {
+                    written[idx] = true;
+                }
+                scan_expr_written_params(buf, params, forwards);
+                scan_expr_written_params(offset, params, forwards);
                 scan_expr_written_params(value, params, forwards);
             }
             Stmt::Let { init, .. }
@@ -791,11 +874,21 @@ pub(crate) fn scan_expr_written_params(
             scan_expr_written_params(index, params, forwards);
         }
         ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => {
             for a in args {
                 scan_expr_written_params(a, params, forwards);
             }
+        }
+        ExprKind::StrSlice { base, start, end } => {
+            scan_expr_written_params(base, params, forwards);
+            scan_expr_written_params(start, params, forwards);
+            scan_expr_written_params(end, params, forwards);
+        }
+        ExprKind::BinaryRead { buf, offset, .. } => {
+            scan_expr_written_params(buf, params, forwards);
+            scan_expr_written_params(offset, params, forwards);
         }
         ExprKind::Ternary {
             cond,

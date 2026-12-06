@@ -163,4 +163,38 @@ theorem slab_at_field_in_bounds
   have h2 : (i + 1) * stride = i * stride + stride := Nat.succ_mul i stride
   omega
 
+/-- Theorem 5 (v0.2): Validated `IBSL` v1 `StrSlice` field access (`ibx_slab_open` + `ibx_slab_read_str`):
+    when `pool_off + pool_len ≤ total_bytes` and `str_off + str_len ≤ pool_len`,
+    every byte index `k < str_len` reads strictly inside `0..total_bytes`. -/
+theorem slab_str_slice_in_bounds
+    (pool_off pool_len total_bytes str_off str_len k : Nat)
+    (hpool : pool_off + pool_len ≤ total_bytes)
+    (hstr : str_off + str_len ≤ pool_len)
+    (hk : k < str_len) :
+    pool_off + str_off + k < total_bytes := by
+  omega
+
+/-- Theorem 6 (v0.2): Bounds-checked little-endian binary read/write (`ibx_read_*_le` / `ibx_write_*_le`)
+    with width `w` (`2`, `4`, or `8`) guarded by `0 ≤ off` and `off + w ≤ buf_len`
+    accesses only in-bounds bytes `0 ≤ off + k < buf_len` for every `k < w`. -/
+theorem binary_rw_width_in_bounds
+    (off w buf_len k : Int)
+    (h_nonneg : 0 ≤ off)
+    (h_guard : off + w ≤ buf_len)
+    (hk_lo : 0 ≤ k)
+    (hk_hi : k < w) :
+    0 ≤ off + k ∧ off + k < buf_len := by
+  omega
+
+/-- Theorem 7 (v0.2): Zero-copy `strSlice(base, start, stop)` guarded by
+    `0 ≤ start ≤ stop ≤ base_len` guarantees every index `k` in `[0, stop - start)`
+    maps to an in-bounds byte `start + k < base_len`. -/
+theorem str_slice_subrange_sound
+    (base_len start stop k : Nat)
+    (h_order : start ≤ stop)
+    (h_end : stop ≤ base_len)
+    (hk : k < stop - start) :
+    start + k < base_len := by
+  omega
+
 end IbexFormal.IbexTs

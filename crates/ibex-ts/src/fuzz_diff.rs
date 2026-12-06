@@ -395,3 +395,101 @@ int main(void) {
         "unexpected ibex-vm error: {err}"
     );
 }
+
+#[test]
+fn four_arm_v02_differential_fuzzer_codecs_strings_switch_and_callbacks() {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let mut src = String::with_capacity(16_384);
+    src.push_str(
+        r#"
+const C_OP0: i32 = 0;
+const C_OP1: i32 = 1;
+const C_OP2: i32 = 2;
+const C_LUT: Float64Array = f64Table([0.5, -1.25, 2.0, 3.75, -0.5, 4.0, 1.5, -2.25]);
+const C_ALPH: StrSlice = bytes("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+
+function foldWithCb(a: Uint32Array, n: i32, f: (x: u32, idx: i32) => u32): u32 {
+    let h: u32 = u32(2166136261);
+    for (let i: i32 = 0; i < n; i++) {
+        h = u32(Math.imul(i32(h ^ f(a[i], i)), 16777619));
+    }
+    return h;
+}
+"#,
+    );
+
+    let cases = std::env::var("IBX_FUZZ_CASES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(20);
+    for k in 0..cases {
+        let off1 = rng.range(25) as i32;
+        let off2 = rng.range(21) as i32;
+        let s1 = rng.range(17) as i32;
+        let l1 = 1 + rng.range(8) as i32;
+        let s2 = rng.range(17) as i32;
+        let l2 = 1 + rng.range(5) as i32;
+        let mult = 1 + rng.range(13) as i32;
+        let op_seed = rng.range(3) as i32;
+        let _ = writeln!(
+            src,
+            r#"
+export function v02_k{k}(raw: Uint8Array, i8a: Int8Array, i16a: Int16Array, u16a: Uint16Array, u32a: Uint32Array): f64 {{
+    writeU16LE(raw, {off1}, u32({mult} * 313 + {k}));
+    writeI16LE(raw, {off1} + 2, -({mult} * 77 + {k}));
+    writeI32LE(raw, {off2}, ({mult} * 100003 - 500000) | 0);
+    writeU32LE(raw, {off2} + 4, u32({mult} * 7919 + {k}));
+    writeF32LE(raw, {off2} + 8, C_LUT[{k} & 7] * f64({mult}));
+    writeF64LE(raw, {off2} + 12, C_LUT[({k} + 3) & 7] + f64({mult}) * 0.125);
+    let acc: f64 = f64(readU16LE(raw, {off1})) + f64(readI16LE(raw, {off1} + 2))
+        + f64(readI32LE(raw, {off2})) + f64(readU32LE(raw, {off2} + 4))
+        + readF32LE(raw, {off2} + 8) + readF64LE(raw, {off2} + 12);
+    for (let i: i32 = 0; i < 8; i++) {{
+        i8a[i] = ((i * {mult} * 19) - 100) | 0;
+        i16a[i] = ((i * {mult} * 513) - 10000) | 0;
+        u16a[i] = u32((i * {mult} * 977) + {k});
+        u32a[i] = u32((i16a[i] ^ i8a[i]) + i32(u16a[i]));
+    }}
+    const subA: StrSlice = strSlice(C_ALPH, {s1}, {s1} + {l1});
+    const subB: StrSlice = strSlice(C_ALPH, {s2}, {s2} + {l2});
+    let st: i32 = {op_seed};
+    switch (st) {{
+        case C_OP0:
+        case C_OP1:
+            acc += strContainsAsciiFold(subA, subB) ? 17.0 : -3.0;
+            acc += f64(strCompare(subA, subB));
+            break;
+        case C_OP2:
+            acc += strStartsWith(subA, subB) ? 29.0 : 5.0;
+            acc += strEq(subA, subB) ? 11.0 : 0.0;
+            break;
+        default:
+            break;
+    }}
+    const h1: u32 = strHash32(subA);
+    const h2: u32 = foldWithCb(u32a, 8, (x: u32, idx: i32): u32 => (x + u32(idx * {mult})) >>> 0);
+    return Math.floor(acc) + f64((h1 ^ h2) & u32(65535));
+}}
+"#
+        );
+    }
+
+    src.push_str(
+        r#"
+function benchMain(): f64 {
+    const raw = new Uint8Array(64);
+    const i8a = new Int8Array(8);
+    const i16a = new Int16Array(8);
+    const u16a = new Uint16Array(8);
+    const u32a = new Uint32Array(8);
+    let total: f64 = 0.0;
+"#,
+    );
+    for k in 0..cases {
+        let _ = writeln!(src, "    total += v02_k{k}(raw, i8a, i16a, u16a, u32a);");
+    }
+    src.push_str("    return Math.floor(total);\n}\n");
+
+    let ans = run_four_arms_assert_identical("v02_fuzz", &src);
+    assert!(ans.starts_with("OK "), "unexpected v02_fuzz output: {ans}");
+}

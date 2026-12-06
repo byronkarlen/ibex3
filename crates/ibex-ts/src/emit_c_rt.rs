@@ -87,14 +87,19 @@ typedef struct { double *ptr; uint32_t len; } IbxF64Arr;
 typedef struct { float *ptr; uint32_t len; } IbxF32Arr;
 typedef struct { int32_t *ptr; uint32_t len; } IbxI32Arr;
 typedef struct { uint32_t *ptr; uint32_t len; } IbxU32Arr;
+typedef struct { int16_t *ptr; uint32_t len; } IbxI16Arr;
+typedef struct { uint16_t *ptr; uint32_t len; } IbxU16Arr;
+typedef struct { int8_t *ptr; uint32_t len; } IbxI8Arr;
 typedef struct { uint8_t *ptr; uint32_t len; } IbxU8Arr;
 typedef struct { const uint8_t *ptr; uint32_t len; } IbxBytesView;
 
 typedef struct {
     const uint8_t *rows;
     const uint8_t *dir;
+    const uint8_t *pool;
     uint32_t len;
     uint32_t stride;
+    uint32_t pool_len;
 } IbxSlabView;
 
 static inline IbxF64Arr ibx_new_f64_arr(int32_t n) {
@@ -125,6 +130,27 @@ static inline IbxU32Arr ibx_new_u32_arr(int32_t n) {
     if (len && !p) ibx_trap("oom");
     return (IbxU32Arr){ p, len };
 }
+static inline IbxI16Arr ibx_new_i16_arr(int32_t n) {
+    if (n < 0) ibx_trap("negative Int16Array length");
+    uint32_t len = (uint32_t)n;
+    int16_t *p = len ? (int16_t *)calloc((size_t)len, sizeof(int16_t)) : NULL;
+    if (len && !p) ibx_trap("oom");
+    return (IbxI16Arr){ p, len };
+}
+static inline IbxU16Arr ibx_new_u16_arr(int32_t n) {
+    if (n < 0) ibx_trap("negative Uint16Array length");
+    uint32_t len = (uint32_t)n;
+    uint16_t *p = len ? (uint16_t *)calloc((size_t)len, sizeof(uint16_t)) : NULL;
+    if (len && !p) ibx_trap("oom");
+    return (IbxU16Arr){ p, len };
+}
+static inline IbxI8Arr ibx_new_i8_arr(int32_t n) {
+    if (n < 0) ibx_trap("negative Int8Array length");
+    uint32_t len = (uint32_t)n;
+    int8_t *p = len ? (int8_t *)calloc((size_t)len, 1u) : NULL;
+    if (len && !p) ibx_trap("oom");
+    return (IbxI8Arr){ p, len };
+}
 static inline IbxU8Arr ibx_new_u8_arr(int32_t n) {
     if (n < 0) ibx_trap("negative Uint8Array length");
     uint32_t len = (uint32_t)n;
@@ -137,28 +163,151 @@ static inline IbxU8Arr ibx_new_u8_arr(int32_t n) {
 static inline IbxSlabView ibx_slab_open(const uint8_t *buf, size_t byte_len, uint32_t expected_stride) {
     if (!buf || byte_len < 64u) ibx_trap("slab too short");
     if (buf[0] != 'I' || buf[1] != 'B' || buf[2] != 'S' || buf[3] != 'L') ibx_trap("bad slab magic");
-    uint32_t ver, row_count, stride, dir_off, rows_off;
+    uint32_t ver, row_count, stride, flags, dir_off, rows_off, pool_off, pool_len;
     uint64_t total_bytes;
     memcpy(&ver, buf + 4u, 4u);
     memcpy(&row_count, buf + 24u, 4u);
     memcpy(&stride, buf + 28u, 4u);
+    memcpy(&flags, buf + 32u, 4u);
     memcpy(&dir_off, buf + 36u, 4u);
     memcpy(&rows_off, buf + 40u, 4u);
+    memcpy(&pool_off, buf + 44u, 4u);
+    memcpy(&pool_len, buf + 48u, 4u);
     memcpy(&total_bytes, buf + 56u, 8u);
     if (ver != 1u) ibx_trap("bad slab version");
+    if ((flags & 2u) != 0u && (flags & 1u) == 0u) ibx_trap("slab uses UTF-16 string offsets without ASCII_ONLY");
     if (stride != expected_stride || (stride & 7u) != 0u) ibx_trap("slab stride mismatch");
-    if ((dir_off & 7u) != 0u || (rows_off & 7u) != 0u) ibx_trap("slab alignment");
+    if ((dir_off & 7u) != 0u || (rows_off & 7u) != 0u || (pool_off & 7u) != 0u) ibx_trap("slab alignment");
     if ((uint64_t)byte_len < total_bytes) ibx_trap("slab truncated");
     size_t dir_end = (size_t)dir_off + (size_t)row_count * 24u;
     size_t rows_end = (size_t)rows_off + (size_t)row_count * (size_t)stride;
-    if (dir_end > (size_t)rows_off || rows_end > byte_len) ibx_trap("slab bounds");
-    return (IbxSlabView){ buf + rows_off, buf + dir_off, row_count, stride };
+    size_t pool_end = (size_t)pool_off + (size_t)pool_len;
+    if (dir_off < 64u || dir_end > (size_t)rows_off || rows_end > (size_t)pool_off || pool_end > byte_len) {
+        ibx_trap("slab bounds");
+    }
+    return (IbxSlabView){ buf + rows_off, buf + dir_off, buf + pool_off, row_count, stride, pool_len };
 }
 
 static inline uint32_t ibx_slab_read_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4u); return v; }
 static inline int32_t ibx_slab_read_i32(const uint8_t *p) { int32_t v; memcpy(&v, p, 4u); return v; }
 static inline double ibx_slab_read_f64(const uint8_t *p) { double v; memcpy(&v, p, 8u); return v; }
 static inline uint8_t ibx_slab_read_bool(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4u); return v != 0u ? 1u : 0u; }
+static inline IbxBytesView ibx_slab_read_str(const uint8_t *p, const uint8_t *pool, uint32_t pool_len) {
+    uint32_t off, len;
+    memcpy(&off, p, 4u);
+    memcpy(&len, p + 4u, 4u);
+    if ((uint64_t)off + (uint64_t)len > (uint64_t)pool_len) ibx_trap("slab string out of bounds");
+    return (IbxBytesView){ pool + off, len };
+}
+
+/* Zero-allocation UTF-8 byte-slice intrinsics (v0.2). */
+static inline IbxBytesView ibx_str_slice(const uint8_t *ptr, uint32_t len, int64_t start, int64_t end) {
+    if (start < 0 || end < start || (uint64_t)end > (uint64_t)len) ibx_trap("slice out of bounds");
+    return (IbxBytesView){ ptr + (size_t)start, (uint32_t)(end - start) };
+}
+static inline uint8_t ibx_str_eq(IbxBytesView a, IbxBytesView b) {
+    return (a.len == b.len && (a.len == 0u || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0)) ? 1u : 0u;
+}
+static inline uint8_t ibx_str_starts_with(IbxBytesView s, IbxBytesView p) {
+    return (s.len >= p.len && (p.len == 0u || memcmp(s.ptr, p.ptr, (size_t)p.len) == 0)) ? 1u : 0u;
+}
+static inline uint8_t ibx_str_contains(IbxBytesView h, IbxBytesView n) {
+    if (n.len == 0u) return 1u;
+    if (n.len > h.len) return 0u;
+    uint32_t limit = h.len - n.len;
+    const uint8_t first = n.ptr[0];
+    uint32_t i = 0u;
+    while (i <= limit) {
+        const uint8_t *hit = (const uint8_t *)memchr(h.ptr + i, first, (size_t)(limit - i + 1u));
+        if (!hit) return 0u;
+        uint32_t pos = (uint32_t)(hit - h.ptr);
+        if (n.len == 1u || memcmp(hit + 1u, n.ptr + 1u, (size_t)(n.len - 1u)) == 0) return 1u;
+        i = pos + 1u;
+    }
+    return 0u;
+}
+static inline uint8_t ibx_ascii_lower(uint8_t c) { return (c >= 65u && c <= 90u) ? (uint8_t)(c + 32u) : c; }
+static inline uint8_t ibx_str_contains_fold(IbxBytesView h, IbxBytesView n) {
+    if (n.len == 0u) return 1u;
+    if (n.len > h.len) return 0u;
+    uint32_t limit = h.len - n.len;
+    uint8_t n0 = ibx_ascii_lower(n.ptr[0]);
+    for (uint32_t i = 0u; i <= limit; i++) {
+        if (ibx_ascii_lower(h.ptr[i]) == n0) {
+            uint32_t j = 1u;
+            while (j < n.len && ibx_ascii_lower(h.ptr[i + j]) == ibx_ascii_lower(n.ptr[j])) j++;
+            if (j == n.len) return 1u;
+        }
+    }
+    return 0u;
+}
+static inline int32_t ibx_str_compare(IbxBytesView a, IbxBytesView b) {
+    uint32_t m = a.len < b.len ? a.len : b.len;
+    if (m > 0u) {
+        int c = memcmp(a.ptr, b.ptr, (size_t)m);
+        if (c < 0) return -1;
+        if (c > 0) return 1;
+    }
+    return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
+}
+static inline uint32_t ibx_str_hash32(IbxBytesView s) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0u; i < s.len; i++) {
+        h ^= (uint32_t)s.ptr[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Bounds-checked little-endian binary codec helpers (unaligned-safe memcpy, zero UB). */
+static inline uint32_t ibx_read_u16_le(const uint8_t *p, uint32_t len, int64_t off) {
+    if (off < 0 || (uint64_t)off + 2u > (uint64_t)len) ibx_trap("binary read out of bounds");
+    uint16_t v; memcpy(&v, p + (size_t)off, 2u); return (uint32_t)v;
+}
+static inline int32_t ibx_read_i16_le(const uint8_t *p, uint32_t len, int64_t off) {
+    if (off < 0 || (uint64_t)off + 2u > (uint64_t)len) ibx_trap("binary read out of bounds");
+    int16_t v; memcpy(&v, p + (size_t)off, 2u); return (int32_t)v;
+}
+static inline int32_t ibx_read_i32_le(const uint8_t *p, uint32_t len, int64_t off) {
+    if (off < 0 || (uint64_t)off + 4u > (uint64_t)len) ibx_trap("binary read out of bounds");
+    int32_t v; memcpy(&v, p + (size_t)off, 4u); return v;
+}
+static inline uint32_t ibx_read_u32_le(const uint8_t *p, uint32_t len, int64_t off) {
+    if (off < 0 || (uint64_t)off + 4u > (uint64_t)len) ibx_trap("binary read out of bounds");
+    uint32_t v; memcpy(&v, p + (size_t)off, 4u); return v;
+}
+static inline double ibx_read_f32_le(const uint8_t *p, uint32_t len, int64_t off) {
+    if (off < 0 || (uint64_t)off + 4u > (uint64_t)len) ibx_trap("binary read out of bounds");
+    float v; memcpy(&v, p + (size_t)off, 4u); return (double)v;
+}
+static inline double ibx_read_f64_le(const uint8_t *p, uint32_t len, int64_t off) {
+    if (off < 0 || (uint64_t)off + 8u > (uint64_t)len) ibx_trap("binary read out of bounds");
+    double v; memcpy(&v, p + (size_t)off, 8u); return v;
+}
+static inline void ibx_write_u16_le(uint8_t *p, uint32_t len, int64_t off, uint32_t val) {
+    if (off < 0 || (uint64_t)off + 2u > (uint64_t)len) ibx_trap("binary write out of bounds");
+    uint16_t v = (uint16_t)val; memcpy(p + (size_t)off, &v, 2u);
+}
+static inline void ibx_write_i16_le(uint8_t *p, uint32_t len, int64_t off, int32_t val) {
+    if (off < 0 || (uint64_t)off + 2u > (uint64_t)len) ibx_trap("binary write out of bounds");
+    int16_t v = (int16_t)val; memcpy(p + (size_t)off, &v, 2u);
+}
+static inline void ibx_write_i32_le(uint8_t *p, uint32_t len, int64_t off, int32_t val) {
+    if (off < 0 || (uint64_t)off + 4u > (uint64_t)len) ibx_trap("binary write out of bounds");
+    memcpy(p + (size_t)off, &val, 4u);
+}
+static inline void ibx_write_u32_le(uint8_t *p, uint32_t len, int64_t off, uint32_t val) {
+    if (off < 0 || (uint64_t)off + 4u > (uint64_t)len) ibx_trap("binary write out of bounds");
+    memcpy(p + (size_t)off, &val, 4u);
+}
+static inline void ibx_write_f32_le(uint8_t *p, uint32_t len, int64_t off, double val) {
+    if (off < 0 || (uint64_t)off + 4u > (uint64_t)len) ibx_trap("binary write out of bounds");
+    float v = (float)val; memcpy(p + (size_t)off, &v, 4u);
+}
+static inline void ibx_write_f64_le(uint8_t *p, uint32_t len, int64_t off, double val) {
+    if (off < 0 || (uint64_t)off + 8u > (uint64_t)len) ibx_trap("binary write out of bounds");
+    memcpy(p + (size_t)off, &val, 8u);
+}
 
 #endif /* IBX_KERNEL_H */
 "#;
@@ -176,9 +325,12 @@ pub fn emit_h(module: &Module, prefix: &str) -> String {
     out.push_str("typedef struct { float *ptr; uint32_t len; } IbxF32Arr;\n");
     out.push_str("typedef struct { int32_t *ptr; uint32_t len; } IbxI32Arr;\n");
     out.push_str("typedef struct { uint32_t *ptr; uint32_t len; } IbxU32Arr;\n");
+    out.push_str("typedef struct { int16_t *ptr; uint32_t len; } IbxI16Arr;\n");
+    out.push_str("typedef struct { uint16_t *ptr; uint32_t len; } IbxU16Arr;\n");
+    out.push_str("typedef struct { int8_t *ptr; uint32_t len; } IbxI8Arr;\n");
     out.push_str("typedef struct { uint8_t *ptr; uint32_t len; } IbxU8Arr;\n");
     out.push_str("typedef struct { const uint8_t *ptr; uint32_t len; } IbxBytesView;\n");
-    out.push_str("typedef struct { const uint8_t *rows; const uint8_t *dir; uint32_t len; uint32_t stride; } IbxSlabView;\n\n");
+    out.push_str("typedef struct { const uint8_t *rows; const uint8_t *dir; const uint8_t *pool; uint32_t len; uint32_t stride; uint32_t pool_len; } IbxSlabView;\n\n");
 
     for s in &module.types.structs {
         let _ = writeln!(out, "typedef struct {{");

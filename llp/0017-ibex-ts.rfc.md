@@ -1,13 +1,13 @@
 # LLP 0017: Ibex TS (`*.ibx.ts`) — Sound, Statically Verified AOT Kernel Subset of TypeScript
 
 **Type:** RFC
-**Status:** Active (v0.1.1 hardened with pure-2A exports, 4-arm fuzzer, `ibex-seam` E2E leaf bridge, and Lean 4 `TypedIR` proofs; post-v0.1 Gate 1 evidence & `2026-12-20` decision in [LLP 0017.001](./0017.001-ibex-ts-post-v01-direction.rfc.md))
+**Status:** Active (v0.2 platform implemented, verified, and benchmarked — see [LLP 0017.001](./0017.001-ibex-ts-post-v01-direction.rfc.md) and [LLP 0017.002](./0017.002-ibex-ts-v02-platform.rfc.md))
 **Systems:** Compiler, AOT, Seam, Runtime, Verification
 **Author:** Charlie Cheever
 **Implementer:** Antigravity / Charlie Cheever
 **Date:** 2026-12-05
 **Revised:** 2026-12-05 (Post 5-seat weighted blind panel review by Neon, Fable, Astra, Opus, and Grok recorded verbatim in `llp/reviews/0017-ibex-ts.{neon,fable,astra,opus,grok}.md`: narrowed v0.1 to a zero-runtime, seam-isolated Typed Kernel Core with two codegens (`TypedIR -> C11` and `TypedIR -> Plain JS`, with `--target ibc` routed via `--target js -> ibex-compile`); restricted `Value<T>` to strictly acyclic flat POD structs/unions; forbade bare `i32`/`u32` `/` in favor of explicit `idiv`/`udiv`; scoped bit-identical parity to the IEEE-exact core excluding `sin`/`cos`; eliminated `// @ibx:allow` dynamic escape hatches inside `.ibx.ts`; replaced tautological certificate checks and LLVM `vectorizable` with codegen-enforced `no-alloc`, `bounds-eliminated`, `no-indirect-call`, `disjoint-buffers`, and `no-vm-boundary`.)
-**Related:** LLP 0000, LLP 0001, LLP 0002, LLP 0004, LLP 0007, LLP 0008, LLP 0014, LLP 0015, LLP 0017.001
+**Related:** LLP 0000, LLP 0001, LLP 0002, LLP 0004, LLP 0007, LLP 0008, LLP 0014, LLP 0015, LLP 0017.001, LLP 0017.002
 
 ## Summary
 

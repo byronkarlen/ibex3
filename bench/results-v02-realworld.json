@@ -1,0 +1,314 @@
+{
+  "meta": {
+    "date": "2026-12-06T07:51:28.891Z",
+    "hasHermes": true,
+    "hasBun": true
+  },
+  "workloads": {
+    "fuzzy-bm25-search": {
+      "bundle_compile_ms": 78.2,
+      "rust_compile_ms": 1813.5,
+      "aot_compile_ms": 5439.1,
+      "static_lib_kib": 7.6,
+      "js_raw_bytes": 7678,
+      "js_brotli_bytes": 1986,
+      "expected": "159365",
+      "arms": {
+        "ibex-ts-native": {
+          "ms": 0.116,
+          "rss_mib": 2.78,
+          "ans": "159365"
+        },
+        "rust-opt": {
+          "ms": 0.1209,
+          "rss_mib": 2.88,
+          "ans": "159365"
+        },
+        "ibex3-aot": {
+          "ms": 4.1,
+          "rss_mib": 5.56,
+          "ans": "159365"
+        },
+        "hermes": {
+          "ms": 5.7,
+          "rss_mib": 8.92,
+          "ans": "159365"
+        },
+        "ibex3": {
+          "ms": 6.7,
+          "rss_mib": 5.23,
+          "ans": "159365"
+        },
+        "ibex-ts-ibc": {
+          "ms": 7.2,
+          "rss_mib": 5.66,
+          "ans": "159365"
+        },
+        "ibex-ts-bun": {
+          "ms": 0.4834,
+          "rss_mib": 30.3,
+          "ans": "159365"
+        },
+        "bun": {
+          "ms": 0.3417,
+          "rss_mib": 28.83,
+          "ans": "159365"
+        },
+        "ibex-ts-node": {
+          "ms": 0.4464,
+          "rss_mib": 55,
+          "ans": "159365"
+        },
+        "node": {
+          "ms": 0.3801,
+          "rss_mib": 53.38,
+          "ans": "159365"
+        }
+      }
+    },
+    "binary-crdt-merge": {
+      "bundle_compile_ms": 71.8,
+      "rust_compile_ms": 2019,
+      "aot_compile_ms": 3524.6,
+      "static_lib_kib": 7.5,
+      "js_raw_bytes": 6548,
+      "js_brotli_bytes": 1361,
+      "expected": "41527",
+      "arms": {
+        "ibex-ts-native": {
+          "ms": 0.054,
+          "rss_mib": 2.45,
+          "ans": "41527"
+        },
+        "rust-opt": {
+          "ms": 0.0335,
+          "rss_mib": 2.56,
+          "ans": "41527"
+        },
+        "ibex3-aot": {
+          "ms": 7.6,
+          "rss_mib": 5.02,
+          "ans": "41527"
+        },
+        "hermes": {
+          "ms": 3.3,
+          "rss_mib": 8.63,
+          "ans": "41527"
+        },
+        "ibex3": {
+          "ms": 7.1,
+          "rss_mib": 4.89,
+          "ans": "41527"
+        },
+        "ibex-ts-ibc": {
+          "ms": 13.3,
+          "rss_mib": 5.06,
+          "ans": "41527"
+        },
+        "ibex-ts-bun": {
+          "ms": 0.4019,
+          "rss_mib": 29.83,
+          "ans": "41527"
+        },
+        "bun": {
+          "ms": 0.1313,
+          "rss_mib": 25.44,
+          "ans": "41527"
+        },
+        "ibex-ts-node": {
+          "ms": 0.4081,
+          "rss_mib": 54.34,
+          "ans": "41527"
+        },
+        "node": {
+          "ms": 0.1924,
+          "rss_mib": 52.48,
+          "ans": "41527"
+        }
+      }
+    },
+    "json-token-scan": {
+      "bundle_compile_ms": 69.5,
+      "rust_compile_ms": 1679.6,
+      "aot_compile_ms": 1981.6,
+      "static_lib_kib": 6.3,
+      "js_raw_bytes": 6430,
+      "js_brotli_bytes": 884,
+      "expected": "162703",
+      "arms": {
+        "ibex-ts-native": {
+          "ms": 0.31,
+          "rss_mib": 3.75,
+          "ans": "162703"
+        },
+        "rust-opt": {
+          "ms": 0.2947,
+          "rss_mib": 3.89,
+          "ans": "162703"
+        },
+        "ibex3-aot": {
+          "ms": 4.3,
+          "rss_mib": 5.98,
+          "ans": "162703"
+        },
+        "hermes": {
+          "ms": 11.9,
+          "rss_mib": 9.88,
+          "ans": "162703"
+        },
+        "ibex3": {
+          "ms": 9.1,
+          "rss_mib": 6.03,
+          "ans": "162703"
+        },
+        "ibex-ts-ibc": {
+          "ms": 13.7,
+          "rss_mib": 6.39,
+          "ans": "162703"
+        },
+        "ibex-ts-bun": {
+          "ms": 0.4605,
+          "rss_mib": 35.13,
+          "ans": "162703"
+        },
+        "bun": {
+          "ms": 0.3618,
+          "rss_mib": 27.78,
+          "ans": "162703"
+        },
+        "ibex-ts-node": {
+          "ms": 0.808,
+          "rss_mib": 53.98,
+          "ans": "162703"
+        },
+        "node": {
+          "ms": 0.6504,
+          "rss_mib": 52.75,
+          "ans": "162703"
+        }
+      }
+    },
+    "audio-biquad-fft": {
+      "bundle_compile_ms": 77.2,
+      "rust_compile_ms": 1538.2,
+      "aot_compile_ms": 2098.5,
+      "static_lib_kib": 6.4,
+      "js_raw_bytes": 5511,
+      "js_brotli_bytes": 1411,
+      "expected": "518",
+      "arms": {
+        "ibex-ts-native": {
+          "ms": 0.151,
+          "rss_mib": 2.03,
+          "ans": "518"
+        },
+        "rust-opt": {
+          "ms": 0.2812,
+          "rss_mib": 2.17,
+          "ans": "518"
+        },
+        "ibex3-aot": {
+          "ms": 2.2,
+          "rss_mib": 4.47,
+          "ans": "518"
+        },
+        "hermes": {
+          "ms": 2,
+          "rss_mib": 8.19,
+          "ans": "518"
+        },
+        "ibex3": {
+          "ms": 2.1,
+          "rss_mib": 4.42,
+          "ans": "518"
+        },
+        "ibex-ts-ibc": {
+          "ms": 2.1,
+          "rss_mib": 4.53,
+          "ans": "518"
+        },
+        "ibex-ts-bun": {
+          "ms": 0.2217,
+          "rss_mib": 27.02,
+          "ans": "518"
+        },
+        "bun": {
+          "ms": 0.1882,
+          "rss_mib": 22.75,
+          "ans": "518"
+        },
+        "ibex-ts-node": {
+          "ms": 0.1939,
+          "rss_mib": 54.89,
+          "ans": "518"
+        },
+        "node": {
+          "ms": 0.157,
+          "rss_mib": 53.36,
+          "ans": "518"
+        }
+      }
+    },
+    "spatial-hash-broadphase": {
+      "bundle_compile_ms": 68.8,
+      "rust_compile_ms": 1544.7,
+      "aot_compile_ms": 2912.4,
+      "static_lib_kib": 6.2,
+      "js_raw_bytes": 3932,
+      "js_brotli_bytes": 1013,
+      "expected": "4483",
+      "arms": {
+        "ibex-ts-native": {
+          "ms": 0.328,
+          "rss_mib": 1.97,
+          "ans": "4483"
+        },
+        "rust-opt": {
+          "ms": 0.4405,
+          "rss_mib": 2.08,
+          "ans": "4483"
+        },
+        "ibex3-aot": {
+          "ms": 3,
+          "rss_mib": 4.38,
+          "ans": "4483"
+        },
+        "hermes": {
+          "ms": 3.6,
+          "rss_mib": 8.13,
+          "ans": "4483"
+        },
+        "ibex3": {
+          "ms": 3.8,
+          "rss_mib": 4.27,
+          "ans": "4483"
+        },
+        "ibex-ts-ibc": {
+          "ms": 4.7,
+          "rss_mib": 4.41,
+          "ans": "4483"
+        },
+        "ibex-ts-bun": {
+          "ms": 0.4438,
+          "rss_mib": 26.11,
+          "ans": "4483"
+        },
+        "bun": {
+          "ms": 0.4124,
+          "rss_mib": 22.64,
+          "ans": "4483"
+        },
+        "ibex-ts-node": {
+          "ms": 0.5649,
+          "rss_mib": 53.98,
+          "ans": "4483"
+        },
+        "node": {
+          "ms": 0.4622,
+          "rss_mib": 51.64,
+          "ans": "4483"
+        }
+      }
+    }
+  }
+}

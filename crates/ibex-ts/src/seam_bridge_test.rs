@@ -31,8 +31,10 @@ use crate::{CEmitOptions, check_and_certify, compile_to_ibc, emit_c};
 struct IbxSlabViewC {
     rows: *const u8,
     dir: *const u8,
+    pool: *const u8,
     len: u32,
     stride: u32,
+    pool_len: u32,
 }
 
 #[repr(C)]
@@ -117,19 +119,24 @@ fn open_ibsl_view_c(bytes: &[u8], expected_stride: u32) -> Option<IbxSlabViewC> 
     let stride = u32::from_le_bytes(bytes[28..32].try_into().ok()?);
     let dir_off = u32::from_le_bytes(bytes[36..40].try_into().ok()?) as usize;
     let rows_off = u32::from_le_bytes(bytes[40..44].try_into().ok()?) as usize;
+    let pool_off = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;
+    let pool_len = u32::from_le_bytes(bytes[48..52].try_into().ok()?);
     if ver != 1 || stride != expected_stride || (stride & 7) != 0 {
         return None;
     }
     let dir_end = dir_off.checked_add((len as usize).checked_mul(24)?)?;
     let rows_end = rows_off.checked_add((len as usize).checked_mul(stride as usize)?)?;
-    if dir_end > bytes.len() || rows_end > bytes.len() {
+    let pool_end = pool_off.checked_add(pool_len as usize)?;
+    if dir_end > rows_off || rows_end > pool_off || pool_end > bytes.len() {
         return None;
     }
     Some(IbxSlabViewC {
         rows: unsafe { bytes.as_ptr().add(rows_off) },
         dir: unsafe { bytes.as_ptr().add(dir_off) },
+        pool: unsafe { bytes.as_ptr().add(pool_off) },
         len,
         stride,
+        pool_len,
     })
 }
 

@@ -281,6 +281,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             }
         }
         func.entry_exclusivity_pairs = entry_exclusivity_pairs.clone();
+        func.written_params = written_params[i].clone();
 
         certify_stmts(
             &mut func.body,

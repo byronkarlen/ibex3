@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ibex_ts::{
-    CEmitOptions, JsEmitOptions, check_and_certify, compile_c_to_binary, compile_to_ibc, emit_c,
-    emit_h, emit_js, format_diagnostics_human, format_diagnostics_json, ibex_ts_prelude,
+    CEmitOptions, JsEmitOptions, check_and_certify, check_and_certify_path, compile_c_to_binary,
+    compile_to_ibc, emit_bundle, emit_c, emit_dts, emit_h, emit_js, emit_rs, emit_seam_rs,
+    format_diagnostics_human, format_diagnostics_json, ibex_ts_prelude,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -32,6 +33,10 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut output: Option<PathBuf> = None;
     let mut emit_c_path: Option<PathBuf> = None;
     let mut emit_h_path: Option<PathBuf> = None;
+    let mut emit_rs_path: Option<PathBuf> = None;
+    let mut emit_seam_rs_path: Option<PathBuf> = None;
+    let mut emit_dts_path: Option<PathBuf> = None;
+    let mut bundle_dir: Option<PathBuf> = None;
     let mut filename: Option<String> = None;
     let mut target: Option<Target> = None;
     let mut certify = false;
@@ -104,6 +109,38 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 };
                 emit_h_path = Some(PathBuf::from(v));
             }
+            "--emit-rs" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("ibex3c --ibx: --emit-rs requires a path");
+                    return ExitCode::from(2);
+                };
+                emit_rs_path = Some(PathBuf::from(v));
+            }
+            "--emit-seam-rs" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("ibex3c --ibx: --emit-seam-rs requires a path");
+                    return ExitCode::from(2);
+                };
+                emit_seam_rs_path = Some(PathBuf::from(v));
+            }
+            "--emit-dts" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("ibex3c --ibx: --emit-dts requires a path");
+                    return ExitCode::from(2);
+                };
+                emit_dts_path = Some(PathBuf::from(v));
+            }
+            "--bundle" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("ibex3c --ibx: --bundle requires an output directory");
+                    return ExitCode::from(2);
+                };
+                bundle_dir = Some(PathBuf::from(v));
+            }
             "--filename" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
@@ -114,7 +151,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
+                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--bundle <dir>] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -138,27 +175,18 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let (vname, src) = if input_path == Path::new("-") {
+    let checked = if input_path == Path::new("-") {
         let mut buf = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
             eprintln!("ibex3c --ibx: failed to read stdin: {e}");
             return ExitCode::from(2);
         }
-        (filename.unwrap_or_else(|| "<stdin>.ibx.ts".into()), buf)
+        let vname = filename.unwrap_or_else(|| "<stdin>.ibx.ts".into());
+        check_and_certify(&vname, &buf, certify_strict)
     } else {
-        match std::fs::read_to_string(&input_path) {
-            Ok(s) => (
-                filename.unwrap_or_else(|| input_path.to_string_lossy().into_owned()),
-                s,
-            ),
-            Err(e) => {
-                eprintln!("ibex3c --ibx: failed to read {}: {e}", input_path.display());
-                return ExitCode::from(2);
-            }
-        }
+        check_and_certify_path(&input_path, certify_strict)
     };
-
-    let checked = match check_and_certify(&vname, &src, certify_strict) {
+    let checked = match checked {
         Ok(c) => c,
         Err(diags) => {
             if diagnostics_json || certify_json {
@@ -198,6 +226,46 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         if let Err(e) = std::fs::write(c_path, c_src) {
             eprintln!("ibex3c --ibx: failed to write {}: {e}", c_path.display());
             return ExitCode::from(2);
+        }
+    }
+
+    if let Some(ref rs_path) = emit_rs_path {
+        let rs_src = emit_rs(&checked.module, "", None);
+        if let Err(e) = std::fs::write(rs_path, rs_src) {
+            eprintln!("ibex3c --ibx: failed to write {}: {e}", rs_path.display());
+            return ExitCode::from(2);
+        }
+    }
+
+    if let Some(ref seam_path) = emit_seam_rs_path {
+        let seam_src = emit_seam_rs(&checked.module, "", None);
+        if let Err(e) = std::fs::write(seam_path, seam_src) {
+            eprintln!("ibex3c --ibx: failed to write {}: {e}", seam_path.display());
+            return ExitCode::from(2);
+        }
+    }
+
+    if let Some(ref dts_path) = emit_dts_path {
+        let dts_src = emit_dts(&checked.module);
+        if let Err(e) = std::fs::write(dts_path, dts_src) {
+            eprintln!("ibex3c --ibx: failed to write {}: {e}", dts_path.display());
+            return ExitCode::from(2);
+        }
+    }
+
+    if let Some(ref dir) = bundle_dir {
+        let raw_stem = input_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("kernel");
+        let stem = raw_stem
+            .strip_suffix(".ibx.ts")
+            .or_else(|| raw_stem.strip_suffix(".ts"))
+            .unwrap_or(raw_stem)
+            .replace('-', "_");
+        if let Err(e) = emit_bundle(&checked, &stem, dir, &c_opts) {
+            eprintln!("ibex3c --ibx: bundle failed: {e}");
+            return ExitCode::from(1);
         }
     }
 
