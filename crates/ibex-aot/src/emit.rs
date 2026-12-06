@@ -19,7 +19,7 @@ use crate::emit_ic::{
 };
 use crate::loop_opt::{canonical_f64_bits, emit_counted_loop};
 use ibex_bc::ModuleView;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// Threshold above which a function keeps virtual registers directly in `fp->regs`
@@ -52,12 +52,19 @@ pub(crate) fn emit_clear_dead(out: &mut String, regs_var: &str, nregs: usize, ke
     }
 }
 
+pub struct ModuleCallHints<'a> {
+    pub compiled_fns: &'a BTreeSet<u32>,
+    pub dispatch_leaf_set: &'a BTreeSet<u32>,
+    pub unique_fn_by_name: &'a BTreeMap<&'a [u8], u32>,
+}
+
 pub(crate) struct EmitCtx<'a> {
     pub(crate) view: &'a ModuleView<'a>,
     pub(crate) fa: &'a FuncAnalysis,
     pub(crate) prefix: &'a str,
     pub(crate) fast_leaves: &'a [u32],
     pub(crate) has_dispatch_leaves: bool,
+    pub(crate) hints: &'a ModuleCallHints<'a>,
     pub(crate) frame_backed: bool,
     pub(crate) use_ool_helpers: bool,
     pub(crate) compact_ics: bool,
@@ -176,6 +183,7 @@ pub fn emit_function(
     prefix: &str,
     fast_leaves: &[u32],
     has_dispatch_leaves: bool,
+    hints: &ModuleCallHints<'_>,
 ) {
     let fn_id = fa.fn_id;
     let nregs = fa.meta.num_regs as usize;
@@ -262,6 +270,7 @@ pub fn emit_function(
         prefix,
         fast_leaves,
         has_dispatch_leaves,
+        hints,
         frame_backed,
         use_ool_helpers,
         compact_ics,
@@ -833,19 +842,28 @@ fn emit_inst(
             let _ = writeln!(out, " }} }}");
         }
         DecodedOp::Call0 { dst, callee } => {
-            emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[], live_in, live_after);
+            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[], live_in, live_after, hint);
         }
         DecodedOp::Call1 { dst, callee, a0 } => {
-            emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0], live_in, live_after);
+            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0], live_in, live_after, hint);
         }
         DecodedOp::Call2 { dst, callee, a0, a1 } => {
-            emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0, a1], live_in, live_after);
+            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0, a1], live_in, live_after, hint);
         }
         DecodedOp::Call3 { dst, callee, a0, a1, a2 } => {
-            emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0, a1, a2], live_in, live_after);
+            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0, a1, a2], live_in, live_after, hint);
         }
         DecodedOp::CallProp0 { dst, obj, atom, ic } => {
             let prefix = ctx.prefix;
+            let hint = ctx
+                .view
+                .string_entry(u32::from(atom))
+                .filter(|se| !se.is_two_byte)
+                .and_then(|se| ctx.hints.unique_fn_by_name.get(se.raw).copied());
             let _ = writeln!(out, "    {{ uint64_t _cp_ov = r{obj}, _cp_cv = ETAG_UNDEFINED;");
             let _ = writeln!(out, "      if (__builtin_expect(!inline_pic_get_obj(vm, cage, _cp_ov, &ics[{ic}u], &_cp_cv) && {prefix}_compact_get_by_id(vm, cage, _cp_ov, {atom}u, &ics[{ic}u], &_cp_cv) != 1, 0)) {{");
             let _ = write!(out, "          ");
@@ -856,7 +874,7 @@ fn emit_inst(
             ctx.check_slow(out, inst_idx, pc, live_in);
             out.push('\n');
             let _ = writeln!(out, "      }}");
-            emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", &[], live_in, live_after);
+            emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", &[], live_in, live_after, hint);
             let _ = writeln!(out, "    }}");
         }
 
@@ -982,6 +1000,70 @@ fn emit_jstrict(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, pc: usize,
     let _ = writeln!(out, "      }} }}");
 }
 
+/// Statically infer a likely unique module-local callee `fn_id` for guarded AOT devirtualization.
+fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8) -> Option<u32> {
+    let start = inst_idx.saturating_sub(6);
+    for i in (start..inst_idx).rev() {
+        let prev = &ctx.fa.insts[i];
+        match prev.op {
+            DecodedOp::GetById { dst, atom, .. } | DecodedOp::GetGlobalById { dst, atom, .. } if dst == reg => {
+                return ctx
+                    .view
+                    .string_entry(u32::from(atom))
+                    .filter(|se| !se.is_two_byte)
+                    .and_then(|se| ctx.hints.unique_fn_by_name.get(se.raw).copied());
+            }
+            DecodedOp::NewClosure { dst, fn_id, .. } | DecodedOp::NewClosure1 { dst, fn_id, .. } if dst == reg => {
+                let id = fn_id as u32;
+                return ctx.hints.compiled_fns.contains(&id).then_some(id);
+            }
+            DecodedOp::Mov { dst, src } if dst == reg => reg = src,
+            op => {
+                let (_, defs) = crate::analyze::op_use_def(op, ctx.fa.meta.num_regs);
+                if defs.contains(reg) {
+                    return None;
+                }
+            }
+        }
+        if ctx.fa.label_pcs.contains(&prev.pc) {
+            break;
+        }
+    }
+    None
+}
+
+/// Emit a pre-spill fast-leaf attempt for `compact_ics` callsites (zero register spills on hit).
+#[allow(clippy::too_many_arguments)]
+fn emit_compact_prespill_leaf(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    a0: &str,
+    a1: &str,
+    a2: &str,
+    hint: Option<u32>,
+) -> bool {
+    let prefix = ctx.prefix;
+    if let Some(lid) = hint.filter(|id| ctx.hints.dispatch_leaf_set.contains(id)) {
+        let _ = writeln!(out, "      int _fl_hit = 0;");
+        let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT), 1)) {{");
+        let _ = writeln!(out, "          const uint8_t *_fcl = cage + (uint32_t)_cv; uint64_t _fcw; memcpy(&_fcw, _fcl, 8); uint32_t _fcm; memcpy(&_fcm, _fcl + 20, 4);");
+        let _ = writeln!(out, "          if (__builtin_expect((uint8_t)_fcw == CELL_CLOSURE && (uint32_t)(_fcw >> 32) == {lid}u && _fcm == vm->cur_module_id && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid}, 1)) {{");
+        let _ = writeln!(out, "              if (__builtin_expect({prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {a0}, {a1}, {a2}, &_cret), 1)) {{ --budget; _fl_hit = 1; }}");
+        let _ = writeln!(out, "          }}");
+        let _ = writeln!(out, "      }}");
+        return true;
+    }
+    if hint.is_some() {
+        return false;
+    }
+    if ctx.has_dispatch_leaves {
+        let _ = writeln!(out, "      int _fl_hit = 0;");
+        let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT) && {prefix}_try_fast_leaf_call(vm, cage, fp, _cv, _tv, {a0}, {a1}, {a2}, &_cret), 0)) {{ --budget; _fl_hit = 1; }}");
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_call(
     out: &mut String,
@@ -999,8 +1081,16 @@ fn emit_call(
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
     let this_r = base + 1;
+    let hint = resolve_call_hint(ctx, inst_idx, base);
     if ctx.compact_ics && argc <= 3 {
+        let a0 = if argc >= 1 { format!("r{}", base + 2) } else { "ETAG_UNDEFINED".to_owned() };
+        let a1 = if argc >= 2 { format!("r{}", base + 3) } else { "ETAG_UNDEFINED".to_owned() };
+        let a2 = if argc >= 3 { format!("r{}", base + 4) } else { "ETAG_UNDEFINED".to_owned() };
         let _ = writeln!(out, "    {{ uint64_t _cv = r{base}, _tv = r{this_r}, _cret = ETAG_UNDEFINED;");
+        let has_pre = emit_compact_prespill_leaf(out, ctx, &a0, &a1, &a2, hint);
+        if has_pre {
+            let _ = writeln!(out, "      if (__builtin_expect(!_fl_hit, 0)) {{");
+        }
         if argc > 0 {
             let vals: Vec<String> = (0..argc).map(|i| format!("r{}", (base as usize) + 2 + (i as usize))).collect();
             let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", vals.join(", "));
@@ -1013,6 +1103,9 @@ fn emit_call(
         let _ = writeln!(out, "      RELOAD_BUDGET(); if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
         let _ = write!(out, "      ");
         ctx.reload(out, live_after);
+        if has_pre {
+            let _ = writeln!(out, " }}");
+        }
         let _ = writeln!(out, " r{dst} = _cret; }}");
         return;
     }
@@ -1023,15 +1116,22 @@ fn emit_call(
     let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
     let _ = writeln!(out, "              if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
-    let use_inline_fl = !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES && argc <= 3;
-    let use_dispatch_fl = !use_inline_fl && ctx.has_dispatch_leaves && argc <= 3;
-    if use_inline_fl || use_dispatch_fl {
+    let hint_leaf = hint.filter(|id| ctx.hints.dispatch_leaf_set.contains(id));
+    let hint_is_non_leaf = hint.is_some() && hint_leaf.is_none();
+    let use_inline_fl = !hint_is_non_leaf
+        && !fast_leaves.is_empty()
+        && fast_leaves.len() <= 2
+        && argc <= 3;
+    let use_dispatch_fl = !hint_is_non_leaf && !use_inline_fl && ctx.has_dispatch_leaves && argc <= 3;
+    if (hint_leaf.is_some() && argc <= 3) || use_inline_fl || use_dispatch_fl {
         let a0 = if argc >= 1 { format!("r{}", base + 2) } else { "ETAG_UNDEFINED".to_owned() };
         let a1 = if argc >= 2 { format!("r{}", base + 3) } else { "ETAG_UNDEFINED".to_owned() };
         let a2 = if argc >= 3 { format!("r{}", base + 4) } else { "ETAG_UNDEFINED".to_owned() };
         let _ = writeln!(out, "              if (__builtin_expect((budget > 1u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH) & (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u), 1)) {{");
         let _ = writeln!(out, "                  uint64_t _fl_ret = ETAG_UNDEFINED;");
-        if use_inline_fl {
+        if let Some(lid) = hint_leaf {
+            let _ = writeln!(out, "                  if (__builtin_expect(_cfid == {lid}u && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid} && {prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, r{this_r}, {a0}, {a1}, {a2}, &_fl_ret), 1)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
+        } else if use_inline_fl {
             let _ = writeln!(out, "                  switch (_cfid) {{");
             for &lid in fast_leaves {
                 let _ = writeln!(
@@ -1095,7 +1195,12 @@ fn emit_call(
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              vm->fp = _nxt; vm->fuel_budget_left = budget;");
     let _ = writeln!(out, "              uint64_t _cret = ETAG_UNDEFINED; int32_t _cst;");
-    let _ = writeln!(out, "              if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
+    if let Some(kid) = hint {
+        let _ = writeln!(out, "              if (__builtin_expect(_cfid == {kid}u && _cfm->aot_fn == {prefix}_fn_{kid}, 1)) {{ vm->aot_depth++; _cst = {prefix}_fn_{kid}(vm, _nxt, &_cret); vm->aot_depth--; }}");
+        let _ = writeln!(out, "              else if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
+    } else {
+        let _ = writeln!(out, "              if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
+    }
     let _ = writeln!(out, "              else {{ _cst = ibex_aot_dispatch_interpreted(vm, _nxt, _cfid, &_cret); }}");
     let _ = writeln!(out, "              if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
     let _ = writeln!(out, "              budget = vm->fuel_budget_left; vm->fp = fp;");
@@ -1105,7 +1210,7 @@ fn emit_call(
     out.push('\n');
     let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
     let _ = writeln!(out, "              }}");
-    if use_inline_fl || use_dispatch_fl {
+    if (hint_leaf.is_some() && argc <= 3) || use_inline_fl || use_dispatch_fl {
         let _ = writeln!(out, "              }}");
     }
     let _ = writeln!(out, "              }}");
@@ -1151,13 +1256,21 @@ fn emit_direct_call(
     args: &[u8],
     live_in: RegSet,
     live_after: RegSet,
+    hint: Option<u32>,
 ) {
     let prefix = ctx.prefix;
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
     let argc = args.len();
     if ctx.compact_ics && argc <= 3 {
+        let a0 = args.first().map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
+        let a1 = args.get(1).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
+        let a2 = args.get(2).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
         let _ = writeln!(out, "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;");
+        let has_pre = emit_compact_prespill_leaf(out, ctx, &a0, &a1, &a2, hint);
+        if has_pre {
+            let _ = writeln!(out, "      if (__builtin_expect(!_fl_hit, 0)) {{");
+        }
         if argc > 0 {
             let vals: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
             let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", vals.join(", "));
@@ -1170,6 +1283,9 @@ fn emit_direct_call(
         let _ = writeln!(out, "      RELOAD_BUDGET(); if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
         let _ = write!(out, "      ");
         ctx.reload(out, live_after);
+        if has_pre {
+            let _ = writeln!(out, " }}");
+        }
         let _ = writeln!(out, " r{dst} = _cret; }}");
         return;
     }
@@ -1180,15 +1296,19 @@ fn emit_direct_call(
     let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
     let _ = writeln!(out, "              if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
-    let use_inline_fl = !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES;
-    let use_dispatch_fl = !use_inline_fl && ctx.has_dispatch_leaves;
-    if use_inline_fl || use_dispatch_fl {
+    let hint_leaf = hint.filter(|id| ctx.hints.dispatch_leaf_set.contains(id));
+    let hint_is_non_leaf = hint.is_some() && hint_leaf.is_none();
+    let use_inline_fl = !hint_is_non_leaf && !fast_leaves.is_empty() && fast_leaves.len() <= 2;
+    let use_dispatch_fl = !hint_is_non_leaf && !use_inline_fl && ctx.has_dispatch_leaves;
+    if hint_leaf.is_some() || use_inline_fl || use_dispatch_fl {
         let a0 = args.first().map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
         let a1 = args.get(1).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
         let a2 = args.get(2).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
         let _ = writeln!(out, "              if (__builtin_expect((budget > 1u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH) & (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u), 1)) {{");
         let _ = writeln!(out, "                  uint64_t _fl_ret = ETAG_UNDEFINED;");
-        if use_inline_fl {
+        if let Some(lid) = hint_leaf {
+            let _ = writeln!(out, "                  if (__builtin_expect(_cfid == {lid}u && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid} && {prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {a0}, {a1}, {a2}, &_fl_ret), 1)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
+        } else if use_inline_fl {
             let _ = writeln!(out, "                  switch (_cfid) {{");
             for &lid in fast_leaves {
                 let _ = writeln!(
@@ -1244,7 +1364,12 @@ fn emit_direct_call(
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              vm->fp = _nxt; vm->fuel_budget_left = budget;");
     let _ = writeln!(out, "              uint64_t _cret = ETAG_UNDEFINED; int32_t _cst;");
-    let _ = writeln!(out, "              if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
+    if let Some(kid) = hint {
+        let _ = writeln!(out, "              if (__builtin_expect(_cfid == {kid}u && _cfm->aot_fn == {prefix}_fn_{kid}, 1)) {{ vm->aot_depth++; _cst = {prefix}_fn_{kid}(vm, _nxt, &_cret); vm->aot_depth--; }}");
+        let _ = writeln!(out, "              else if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
+    } else {
+        let _ = writeln!(out, "              if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
+    }
     let _ = writeln!(out, "              else {{ _cst = ibex_aot_dispatch_interpreted(vm, _nxt, _cfid, &_cret); }}");
     let _ = writeln!(out, "              if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
     let _ = writeln!(out, "              budget = vm->fuel_budget_left; vm->fp = fp;");
@@ -1254,7 +1379,7 @@ fn emit_direct_call(
     out.push('\n');
     let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
     let _ = writeln!(out, "              }}");
-    if use_inline_fl || use_dispatch_fl {
+    if hint_leaf.is_some() || use_inline_fl || use_dispatch_fl {
         let _ = writeln!(out, "              }}");
     }
     let _ = writeln!(out, "              }}");

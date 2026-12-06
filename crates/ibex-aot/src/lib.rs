@@ -166,6 +166,29 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
             .collect()
     };
     let has_dispatch_leaves = !dispatch_leaves.is_empty();
+    let dispatch_leaf_set: std::collections::BTreeSet<u32> = dispatch_leaves.iter().copied().collect();
+    let compiled_fns: std::collections::BTreeSet<u32> = (0..nf).filter(|&id| compiled[id as usize]).collect();
+    let mut name_counts: std::collections::BTreeMap<&[u8], u32> = std::collections::BTreeMap::new();
+    for id in 0..nf {
+        if let Some(meta) = view.function_meta(id)
+            && let Some(se) = view.string_entry(meta.name_str)
+            && !se.is_two_byte
+            && !se.raw.is_empty()
+            && se.raw[0] != b'<'
+        {
+            *name_counts.entry(se.raw).or_insert(0) += 1;
+        }
+    }
+    let mut unique_fn_by_name: std::collections::BTreeMap<&[u8], u32> = std::collections::BTreeMap::new();
+    for fa in analyses.iter().flatten() {
+        if (fa.meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0
+            && let Some(se) = view.string_entry(fa.meta.name_str)
+            && !se.is_two_byte
+            && name_counts.get(se.raw).copied() == Some(1)
+        {
+            unique_fn_by_name.insert(se.raw, fa.fn_id);
+        }
+    }
 
     // Forward declarations for all compiled functions + shared fast-leaf dispatcher.
     for id in 0..nf {
@@ -180,6 +203,10 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
         let _ = writeln!(
             out,
             "static int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);"
+        );
+        let _ = writeln!(
+            out,
+            "static int {prefix}_try_fast_leaf_call(VmState *vm, uint8_t *cage, const CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);"
         );
     }
     out.push('\n');
@@ -197,8 +224,13 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
     }
 
     // Emit each compiled function.
+    let call_hints = emit::ModuleCallHints {
+        compiled_fns: &compiled_fns,
+        dispatch_leaf_set: &dispatch_leaf_set,
+        unique_fn_by_name: &unique_fn_by_name,
+    };
     for fa in analyses.iter().flatten() {
-        emit::emit_function(&mut out, &view, fa, prefix, &inline_leaves, has_dispatch_leaves);
+        emit::emit_function(&mut out, &view, fa, prefix, &inline_leaves, has_dispatch_leaves, &call_hints);
     }
 
     // Export function table, hash, ABI version, and embedded .ibc payload.

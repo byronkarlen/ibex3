@@ -84,10 +84,13 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::Gt { .. }
         | DecodedOp::Ge { .. }
         | DecodedOp::GetById { .. }
+        | DecodedOp::PutById { .. }
         | DecodedOp::GetByVal { .. }
         | DecodedOp::GetLength { .. }
         | DecodedOp::NewObjectWithBuffer { .. }
         | DecodedOp::PutOwnBySlot { .. } => true,
+
+        DecodedOp::CallBuiltin { bid: 550, argc: 2, .. } => true,
 
         DecodedOp::Jmp { target }
         | DecodedOp::Jmp32 { target }
@@ -103,12 +106,35 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
     }
 }
 
+/// Ops that can NEVER execute `FL_BAIL()`, safe to run after a committed `PutById`.
+fn is_infallible_post_mutation_op(op: &DecodedOp) -> bool {
+    matches!(
+        op,
+        DecodedOp::Ret(_)
+            | DecodedOp::RetUndef
+            | DecodedOp::Mov { .. }
+            | DecodedOp::LoadUndef(_)
+            | DecodedOp::LoadNull(_)
+            | DecodedOp::LoadTrue(_)
+            | DecodedOp::LoadFalse(_)
+            | DecodedOp::LoadZero(_)
+            | DecodedOp::LoadI8 { .. }
+            | DecodedOp::LoadI32 { .. }
+            | DecodedOp::LoadConstF64 { .. }
+            | DecodedOp::LoadThis(_)
+            | DecodedOp::Jmp { .. }
+            | DecodedOp::Jmp32 { .. }
+    )
+}
+
 /// Returns `true` when `fa` is eligible for speculative zero-frame fast-leaf emission.
 ///
 /// Exactness invariant: every eligible function is loop-free, call-free, and handler-free,
-/// never mutates pre-existing heap objects (`PutOwnBySlot` is only permitted on nursery
-/// objects freshly allocated in the same straight-line block and rolled back on bailout),
 /// so its exact deterministic fuel cost is strictly `1` (the call entry itself).
+/// Pre-existing heap mutation (`PutById`) is permitted at most once per execution path and
+/// ONLY as a tail-commit point after which every reachable op is strictly infallible (no
+/// `FL_BAIL()` is reachable after any heap write commits). `PutOwnBySlot` is only permitted
+/// on nursery objects freshly allocated in the same straight-line block and rolled back on bailout.
 pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
     if fa.has_loops
         || !fa.handlers.is_empty()
@@ -120,15 +146,37 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
     {
         return false;
     }
+    let mut pc_to_idx = BTreeMap::new();
+    for (idx, inst) in fa.insts.iter().enumerate() {
+        pc_to_idx.insert(inst.pc, idx);
+    }
+    let mut mutated_before = vec![false; fa.insts.len()];
     let mut fresh_mask: u32 = 0;
-    for inst in &fa.insts {
+    for (idx, inst) in fa.insts.iter().enumerate() {
         if fa.label_pcs.contains(&inst.pc) {
             fresh_mask = 0;
         }
         if !is_fast_leaf_op(&inst.op, inst.pc) {
             return false;
         }
+        let cur_mut = mutated_before[idx];
+        if cur_mut && !is_infallible_post_mutation_op(&inst.op) {
+            return false;
+        }
+        let mut post_mut = cur_mut;
         match inst.op {
+            DecodedOp::PutById { obj, val, .. } => {
+                if obj >= 24 || val >= 24 {
+                    return false;
+                }
+                post_mut = true;
+            }
+            DecodedOp::CallBuiltin { dst, base, .. } => {
+                if dst >= 24 || base as usize + 1 >= 24 {
+                    return false;
+                }
+                fresh_mask &= !(1u32 << dst);
+            }
             DecodedOp::NewObjectWithBuffer { dst, .. } => {
                 if dst >= 24 {
                     return false;
@@ -163,6 +211,21 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
                 }
             }
         }
+        if post_mut {
+            match inst.op {
+                DecodedOp::Ret(_) | DecodedOp::RetUndef => {}
+                DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } => {
+                    if let Some(&tidx) = pc_to_idx.get(&target) {
+                        mutated_before[tidx] = true;
+                    }
+                }
+                _ => {
+                    if idx + 1 < mutated_before.len() {
+                        mutated_before[idx + 1] = true;
+                    }
+                }
+            }
+        }
     }
     true
 }
@@ -192,11 +255,13 @@ pub fn emit_fast_leaf_helper(
 ) {
     let fn_id = fa.fn_id;
     let nregs = fa.meta.num_regs as usize;
-    let has_alloc = fa
+    let has_new_obj = fa
         .insts
         .iter()
         .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }));
-    let always_inline = fa.meta.code_len <= 24 && !has_alloc;
+    let has_put = fa.insts.iter().any(|i| matches!(i.op, DecodedOp::PutById { .. }));
+    let has_alloc = has_new_obj || has_put;
+    let always_inline = fa.meta.code_len <= 24 && !has_new_obj && !has_put;
     let fn_attr = if always_inline {
         "static __attribute__((always_inline)) inline"
     } else {
@@ -535,6 +600,43 @@ pub fn emit_fast_leaf_helper(
                 emit_fl_pic_load(out, dst, ic, cse_id);
             }
 
+            DecodedOp::PutById { obj, val, ic, .. } => {
+                let _ = writeln!(out, "    if (__builtin_expect((r{obj} & PTAG_MASK) != PTAG_OBJECT, 0)) FL_BAIL();");
+                let _ = writeln!(out, "    {{ uint32_t _poff = (uint32_t)r{obj}; uint8_t *_po = cage + _poff; uint64_t _phdr; memcpy(&_phdr, _po, 8);");
+                let _ = writeln!(out, "      if (__builtin_expect(((uint32_t)_phdr & 0xffu) != CELL_OBJECT, 0)) FL_BAIL();");
+                let _ = writeln!(out, "      uint32_t _psh = (uint32_t)(_phdr >> 32), _pic_ic = ((uint32_t)_phdr) >> 16; const Pic4 *_ppic = &ics[{ic}u];");
+                let _ = writeln!(out, "      int _pdone = 0;");
+                let _ = writeln!(out, "      for (int _pk = 0; _pk < 4; _pk++) {{");
+                let _ = writeln!(out, "          if (_ppic->entries[_pk].shape_id == _psh) {{");
+                let _ = writeln!(out, "              uint32_t _pkd = _ppic->entries[_pk].kind_epoch & 0xffu, _psl = _ppic->entries[_pk].slot, _psv;");
+                let _ = writeln!(out, "              if (_pkd == PIC_OWN_INLINE || _pkd == PIC_OWN_OVERFLOW) {{");
+                let _ = writeln!(out, "                  uint32_t _rsl = (_pkd == PIC_OWN_INLINE) ? _psl : (_ppic->entries[_pk].aux_u32 + _psl);");
+                let _ = writeln!(out, "                  if (_rsl < _pic_ic) {{");
+                let _ = writeln!(out, "                      if (!try_pack_sv_fast(vm, cage, r{val}, &_psv)) FL_BAIL();");
+                let _ = writeln!(out, "                      memcpy(_po + 16 + (size_t)_rsl * 4u, &_psv, 4); check_write_barrier(vm, cage, _poff, _psv); _pdone = 1;");
+                let _ = writeln!(out, "                  }} else {{");
+                let _ = writeln!(out, "                      uint32_t _ovf; memcpy(&_ovf, _po + 8, 4); if (_ovf == 0u) FL_BAIL();");
+                let _ = writeln!(out, "                      uint32_t _ovl; memcpy(&_ovl, cage + _ovf + 8, 4); if ((_rsl - _pic_ic) >= _ovl) FL_BAIL();");
+                let _ = writeln!(out, "                      if (!try_pack_sv_fast(vm, cage, r{val}, &_psv)) FL_BAIL();");
+                let _ = writeln!(out, "                      memcpy(cage + _ovf + 16 + (size_t)(_rsl - _pic_ic) * 4u, &_psv, 4); check_write_barrier(vm, cage, _ovf, _psv); _pdone = 1;");
+                let _ = writeln!(out, "                  }}");
+                let _ = writeln!(out, "              }} else if (_pkd == PIC_ADD_INLINE && _psl < _pic_ic) {{");
+                let _ = writeln!(out, "                  if (!try_pack_sv_fast(vm, cage, r{val}, &_psv)) FL_BAIL();");
+                let _ = writeln!(out, "                  uint32_t _nsh = _ppic->entries[_pk].aux_u32;");
+                let _ = writeln!(out, "                  memcpy(_po + 16 + (size_t)_psl * 4u, &_psv, 4); memcpy(_po + 4, &_nsh, 4); check_write_barrier(vm, cage, _poff, _psv); _pdone = 1;");
+                let _ = writeln!(out, "              }}");
+                let _ = writeln!(out, "              break;");
+                let _ = writeln!(out, "          }}");
+                let _ = writeln!(out, "      }}");
+                let _ = writeln!(out, "      if (__builtin_expect(!_pdone, 0)) FL_BAIL(); }}");
+                cached_objs.clear();
+            }
+
+            DecodedOp::CallBuiltin { dst, bid: 550, base, argc: 2 } => {
+                let b1 = base + 1;
+                emit_fl_bin_arith(out, dst, base, b1, "+");
+            }
+
             _ => unreachable!("unexpected op in fast_leaf helper: {:?}", inst.op),
         }
 
@@ -571,6 +673,17 @@ pub fn emit_fast_leaf_dispatcher(out: &mut String, prefix: &str, dispatch_leaves
     }
     let _ = writeln!(out, "        default: return 0;");
     let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}\n");
+    let _ = writeln!(
+        out,
+        "static __attribute__((noinline, unused)) int {prefix}_try_fast_leaf_call(VmState *vm, uint8_t *cage, const CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
+    );
+    let _ = writeln!(out, "    if (__builtin_expect((cv & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;");
+    let _ = writeln!(out, "    const uint8_t *cl = cage + (uint32_t)cv; uint64_t cw0; memcpy(&cw0, cl, 8);");
+    let _ = writeln!(out, "    if (__builtin_expect((uint8_t)cw0 != CELL_CLOSURE, 0)) return 0;");
+    let _ = writeln!(out, "    uint32_t cl_mod; memcpy(&cl_mod, cl + 20, 4); uint32_t cfid = (uint32_t)(cw0 >> 32);");
+    let _ = writeln!(out, "    if (__builtin_expect(cl_mod != vm->cur_module_id || cfid >= vm->num_funcs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH || fp + 1 >= vm->frames_end || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 24u, 0)) return 0;");
+    let _ = writeln!(out, "    return {prefix}_dispatch_fast_leaf(vm, cage, cfid, (uint32_t)cv, tv, a0, a1, a2, out_ret);");
     let _ = writeln!(out, "}}\n");
 }
 

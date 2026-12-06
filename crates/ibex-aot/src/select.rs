@@ -205,12 +205,13 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
         }
     }
 
-    // 2-hop call-graph expansion from loop-bearing functions: pull in small helper functions
+    // 3-hop call-graph expansion from loop-bearing functions: pull in helper functions
     // and methods referenced by name or direct closure creation inside loops (eliminates
     // AOT<->interpreter trampoline overhead on OO/codec kernels like richards & fflate).
+    // Hop 2 is restricted to tiny leaf-sized helpers (<= 64 bytes) to avoid pulling cold code.
     let mut frontier = seed_fns.clone();
     let mut visited = seed_fns;
-    for hop in 0..2u64 {
+    for hop in 0..3u64 {
         let mut called_names: BTreeSet<String> = BTreeSet::new();
         let mut direct_ids: BTreeSet<usize> = BTreeSet::new();
         for &fid in &frontier {
@@ -233,18 +234,23 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                 }
             }
         }
+        let max_len = if hop < 2 { 1024 } else { 64 };
         let mut next_frontier = BTreeSet::new();
         for (fn_id, fa) in fas.iter().enumerate() {
             if visited.contains(&fn_id)
                 || fn_id as u32 == view.header.entry_func
                 || !is_aot_eligible(fa)
-                || fa.meta.code_len > 1024
+                || fa.meta.code_len > max_len
             {
                 continue;
             }
             let n = &names[fn_id];
             if direct_ids.contains(&fn_id) || (!n.is_empty() && called_names.contains(n)) {
-                let bonus = if hop == 0 { 120 } else { 60 };
+                let bonus = match hop {
+                    0 => 120,
+                    1 => 60,
+                    _ => 30,
+                };
                 base_scores[fn_id] = base_scores[fn_id].max(bonus);
                 visited.insert(fn_id);
                 next_frontier.insert(fn_id);

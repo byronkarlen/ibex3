@@ -260,3 +260,102 @@ print(runDv());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+#[test]
+fn aot_mutable_fast_leaf_and_guarded_direct_call_ubsan() {
+    let (dir, rt) = (TempDir::new("mut_leaf"), ensure_aot_rt_lib());
+    let src = r##"
+"use strict";
+function Node(s) {
+  this.state = s;
+  this.tag = "init";
+}
+Node.prototype.setRunning = function () { this.state = 1; };
+Node.prototype.markHeld = function () { this.state |= 2; };
+Node.prototype.bumpState = function (d) { this.state = this.state + d; };
+Node.prototype.setTag = function (v) { this.tag = v; };
+Node.prototype.addExtra = function (v) { this.extra = v; };
+Node.prototype.setDeep = function (v) { this.p10 = v; };
+Node.prototype.computeUnique = function (x) {
+  let acc = this.state;
+  for (let i = 0; i < 3; i++) acc += x + i;
+  return acc;
+};
+
+function runAll() {
+  const nodes = [];
+  for (let i = 0; i < 20; i++) nodes.push(new Node(0));
+  // Warm inline PutById + CallBuiltin(550) fast leaves
+  for (let i = 0; i < 20; i++) {
+    nodes[i].setRunning();
+    nodes[i].markHeld();
+    nodes[i].bumpState(i);
+    nodes[i].setTag("t" + i);
+    nodes[i].addExtra(i * 3);
+  }
+  // Overflow slot (> inline_cap) PutById fast leaf
+  const big = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, p9: 9, p10: 10 };
+  Object.setPrototypeOf(big, Node.prototype);
+  for (let i = 0; i < 10; i++) big.setDeep(i * 7);
+
+  // Freeze after warming PIC: mutable fast_leaf must bail cleanly and throw TypeError
+  const frozen = new Node(42);
+  frozen.setRunning();
+  Object.freeze(frozen);
+  let frozenThrew = 0;
+  try { frozen.setRunning(); } catch (e) { if (e instanceof TypeError) frozenThrew = 1; }
+  let frozenBumpThrew = 0;
+  try { frozen.bumpState(5); } catch (e) { if (e instanceof TypeError) frozenBumpThrew = 1; }
+
+  // Guarded direct static call: override uniquely-named method on one instance
+  nodes[7].computeUnique = function (x) { return 9000 + x; };
+  let sum = 0;
+  for (let i = 0; i < 20; i++) sum += nodes[i].computeUnique(i);
+
+  return [
+    nodes[0].state, nodes[19].state, nodes[19].tag, nodes[19].extra,
+    big.p10, frozen.state, frozenThrew, frozenBumpThrew, sum
+  ].join("|");
+}
+print(runAll());
+"##;
+    let ibc = compile_js(src);
+    let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c_src.contains("_fast_leaf_"), "expected mutable fast_leaf emission");
+    assert!(
+        c_src.contains("PIC_OWN_INLINE") && c_src.contains("PIC_ADD_INLINE"),
+        "expected PutById PIC support in generated C"
+    );
+    assert!(
+        c_src.contains("_cfm->aot_fn == "),
+        "expected guarded direct static AOT call"
+    );
+
+    let (interp_out, _) = run_interpreted(&ibc);
+    let bin = dir.path().join("mut_leaf_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (args, gc_stress) in [
+        (&[][..], false),
+        (&[][..], true),
+        (&["--step-fuel", "1"][..], false),
+        (&["--step-fuel", "7"][..], false),
+    ] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}
