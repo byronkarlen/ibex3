@@ -304,6 +304,7 @@ Beyond pre-shaped records and opt-in `serde` bridging (`features = ["serde"]`), 
 | `ibex-web-core` / `ibex-web-data` | Preview | Pure-Rust Web Core (`DOMException`, `TextEncoder`/`Decoder`, `atob`/`btoa`, `URL`, `AbortController`, `fetch`, Streams, `CompressionStream`, `SubtleCrypto`, `WebSocket`) | 0 bytes |
 | `ibex-vm` feature `intl` | Preview | Pure-Rust `icu4x` `Intl.NumberFormat` / `Intl.DateTimeFormat` | 0 bytes |
 | `ibex-inspect` (`ibex-cli --features inspect`) | Preview | Chrome DevTools `.cpuprofile`, folded fuel flamegraphs, `.heapsnapshot` | 0 bytes |
+| `ibex-verify` (`ibex3-verify` binary) | Preview | Deterministic verification suite: witness replay, retention/fuel `audit`, fault/schedule/clock `sim`, behavioral `diff`, `canary` leak checks, schema `explore` | 0 bytes |
 | `ibex-repl` (`ibex3-repl` binary) | Preview | Interactive TS/JS/TSX REPL with top-level `await`, timers, `Ctrl-C`, `.profile`, `.heap` | 0 bytes in runtime |
 | `ibex-native-abi` | Experimental | Zero-Rust-glue JS ↔ Swift 6 / Kotlin native module ABI and AOT codegen | 0 bytes |
 
@@ -311,12 +312,53 @@ Beyond pre-shaped records and opt-in `serde` bridging (`features = ["serde"]`), 
 
 ## Using `ibex3` from AI & Coding Agents
 
+### Why `ibex3` Is Agent-Native (Plain-English Guide)
+
+Most JavaScript runtimes were built for humans watching a terminal or clicking around in a browser. AI coding agents — and developers vibecoding with them — work differently: they run tight **write → run → read structured output → fix** loops. Every time an agent has to guess what APIs exist, parse messy terminal text, or chase a flaky bug it can't reproduce, it burns turns and tokens.
+
+`ibex3` ships opt-in tooling built specifically for that agent loop (each crate links **0 bytes** into production builds when you don't need it):
+
+- **No guessing what the runtime supports:** `ibex3 --describe --json` prints the exact globals, profiles, and limits in the sandbox, and `ibex-agent`'s `session.emit_dts()` hands the model live TypeScript `.d.ts` declarations for every registered host tool.
+- **One structured answer per run:** `ibex3c --diagnostics-json` and `ibex3 --json` return a single JSON object with the result, captured `console.*` logs, exact TypeScript `file:line:col` stack traces, fuel spent, heap usage, and a semantic exit code (`0..=6`) that tells the agent *why* the run stopped (bug, infinite loop, timeout, OOM, or denied permission).
+- **Catch mistakes before running code:** `ibex3c --check-boundaries --boundary-report-json` flags unsafe TypeScript casts/boundaries at compile time, and `ibex-agent`'s preflight `check` catches misspelled tool names, bad argument shapes, and missing globals (with "did you mean?" hints) before spending fuel or triggering side effects.
+- **Deterministic replay & instant undo:** Pin the clock, RNG seed, and timezone (`--now-ms`, `--seed`, `--tz`) so a bug reproduces identically every single time. In `ibex-agent` / `ibex3-agent`, an agent can `checkpoint` and `rollback` the VM heap in microseconds (`~20–25 µs` `RealmTemplate` resets), preview side effects with `plan`/`commitPlan`, read bounded `TurnTrace`/`StateDiff` summaries (what variables changed, which loop burned fuel, what filled the heap), and replay failed turns offline from a `ReplayBundle`.
+- **Automated bug-hunting (`ibex3-verify`):** Instead of hoping a quick smoke test caught everything, `ibex3-verify` (`audit`, `sim`, `diff`, `canary`, `explore`, `replay`) runs fast deterministic checks for memory leaks, fuel/scaling blowups, adversarial clocks/timezones, simulated tool failures, secret leaks, and unintended behavior diffs — and turns failures into minimal reproducible regression witnesses.
+
+### Why `ibex3` Doesn't Implement Chrome DevTools Protocol (CDP) — and Why That's Better for Agents
+
+A common first question is: *"Can I (or my AI agent) attach Chrome DevTools / CDP, set breakpoints, and step through code?"*
+
+`ibex3` intentionally does **not** implement live CDP stepping/breakpoints — and for agent-driven development, that's a feature, not a missing piece.
+
+**CDP was designed for humans clicking in a browser GUI.** To debug with CDP, a client opens a stateful WebSocket, enables debugger domains, sets breakpoints, waits for the app to pause, and sends back-and-forth RPCs to inspect variables and click "Step Over." For an AI agent, that workflow is slow, fragile, and expensive: every pause-and-inspect round-trip eats LLM turns and context, live sessions time out or drift, and stepping a live process still can't rewind a bad state mutation or replay yesterday's flaky race condition. Shipping a live CDP server and deoptimization hooks inside the VM would also bloat an embedded runtime designed to stay **~1.2–2.6 MiB**.
+
+Instead, `ibex3` gives agents **one-shot, deterministic, structured tools**:
+
+| What you're trying to do | With CDP (built for humans in a browser) | With `ibex3` (built for AI agents & fast loops) |
+|---|---|---|
+| **Find out why code crashed** | Open WebSocket, set breakpoint, trigger run, pause, send multiple RPCs to inspect scopes | One run (`ibex3 --json` or `ibex3-agent`) returns the exact `.ts` `file:line:col` stack trace, logs, `StateDiff`, and exit code in one JSON payload |
+| **Reproduce a flaky bug** | Re-run live and hope `Date.now()`, `Math.random()`, and async timing line up | Pin `--now-ms`, `--seed`, `--tz`; replay a `ReplayBundle` offline; or stress schedules/clocks with `ibex3-verify sim` |
+| **Try an experiment safely** | Mutate live state, break the session, restart from scratch | `checkpoint` → try code → `rollback` in microseconds, or dry-run with `plan` before `commitPlan` |
+| **Find slow code or memory leaks** | Attach a live profiler session over DevTools | Export `.cpuprofile`, deterministic `.folded` fuel flamegraphs, or `.heapsnapshot` (`ibex-inspect`), or run `ibex3-verify audit` |
+| **Production binary overhead** | Live debugger protocol & hooks ride along in the runtime | **0 bytes** in production — `ibex-agent`, `ibex-inspect`, and `ibex-verify` are separate opt-in crates |
+
+**What about humans?** You don't lose visual tools when you want them: opt-in `ibex-inspect` (`ibex3 --cpu-profile` and `--heap-snapshot`) exports standard `.cpuprofile` and `.heapsnapshot` files you can drag straight into Chrome DevTools, `ibex3-repl` gives you an interactive TS/JS REPL (`.stats`, `.profile`, `.heap`, `.bytecode`), and browser targets still have native browser DevTools.
+
 ### Running JS/TS as a bounded tool (CLI recipe)
 - **Pipe or two-step compile + run:** `ibex3c` supports stdin (`-`) and stdout (`-o -`), and `ibex3` supports stdin (`-`), `--json`, `--describe`, `--timeout-ms`, `--now-ms`, `--seed`, and `--tz`. *(Note: for untrusted guest input, wrap **both** `ibex3c` and `ibex3` in your OS/process sandbox — `ibex3c` parses and compiles source before the VM's fuel, heap, and timeout limits apply.)*
   ```bash
-  echo 'console.log({ answer: 21 * 2 })' \
-    | ./target/release/ibex3c - -o - --typescript \
-    | ./target/release/ibex3 --max-heap-mb 32 --fuel 500000 --timeout-ms 1000 --json -
+  echo 'console.log({ answer: 21 * 2, now: Date.now(), r: Math.random() })' \
+    | ./target/release/ibex3c - -o - --typescript --diagnostics-json \
+    | ./target/release/ibex3 --max-heap-mb 32 --fuel 500000 --timeout-ms 1000 \
+        --now-ms 1700000000000 --seed 42 --tz 0 --json -
+  ```
+- **Static TS boundary checks & verification CLI:**
+  ```bash
+  # Check TypeScript cast/boundary safety at compile time (machine-readable JSON)
+  ./target/release/ibex3c app.ts --check-boundaries --boundary-report-json
+
+  # Run deterministic memory, fuel, fault, or behavioral-diff checks (opt-in ibex-verify crate)
+  cargo run --release -p ibex-verify --bin ibex3-verify -- audit app.ts --max-fuel 500000 --json
   ```
 - **Inspect live capabilities before writing code:** `./target/release/ibex3 --describe --json` emits the exact `globals`, `runtimeProfiles`, and limits available in the realm.
 - **Output & semantic exit codes (mirrored in `--json` as `exitCode`):**
