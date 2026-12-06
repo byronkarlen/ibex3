@@ -14,11 +14,15 @@ use crate::types::Ty;
 use crate::verify_dbm::{
     Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, MAX_DBM_VARS, U32_MAX_128,
 };
+use crate::verify_farkas::{
+    FarkasCert, LinFactStore, LinForm, LinIneq, eval_lin_form, prove_farkas_or_2d_index,
+};
 use crate::verify_summary::{
     FnSummary, apply_call_return_summary, build_buf_counter_dbm, check_call_requires,
     collect_fn_thresholds, extract_fn_summary, prove_binary_access, topo_order_functions,
 };
 use crate::verify_t1_eval::*;
+pub(crate) use crate::verify_t1_loops::{sim_step_stmt, sim_step_stmts};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ObligationStatus {
@@ -69,6 +73,7 @@ pub struct VerifyT1Summary {
     pub fn_summaries: Vec<FnSummary>,
     pub repair_packets: Vec<RepairPacket>,
     pub line_facts: Vec<LineFacts>,
+    pub farkas_certs: Vec<FarkasCert>,
 }
 
 /// Linear term `var + offset` (or constant `V0 + offset`) recognized over `TypedIR`.
@@ -251,6 +256,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
         fn_summaries: Vec::new(),
         repair_packets: Vec::new(),
         line_facts: Vec::new(),
+        farkas_certs: Vec::new(),
     };
 
     // Snapshot immutable global const table lengths.
@@ -283,6 +289,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
 
         // Step 1: <1 ms vacuity check on leading `requires(...)` preconditions (LLP 0017.005 §5.3).
         let mut after_req = entry.clone();
+        let mut entry_facts = LinFactStore::default();
         let mut vacuous = false;
         let mut req_idx = 0usize;
         for s in &module.functions[fi].body {
@@ -295,6 +302,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
                 } => {
                     req_idx += 1;
                     after_req = refine_cond(&after_req, cond, true, &vmap);
+                    entry_facts.refine_cond(cond, true, &after_req, &vmap);
                     if after_req.is_bottom() {
                         vacuous = true;
                         let (line, col) = diags.line_col(*span);
@@ -368,6 +376,8 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
             loop_witnesses: &mut summary.loop_witnesses,
             repair_packets: &mut summary.repair_packets,
             line_facts: &mut summary.line_facts,
+            farkas_certs: &mut summary.farkas_certs,
+            facts: entry_facts,
             recorded_lines: BTreeSet::new(),
             fn_summaries: &mut fn_summaries,
             unproved_while: &mut summary.fn_unproved_while[fi],
@@ -501,6 +511,8 @@ pub(crate) struct FnVerifier<'a> {
     pub(crate) loop_witnesses: &'a mut Vec<LoopWitness>,
     pub(crate) repair_packets: &'a mut Vec<RepairPacket>,
     pub(crate) line_facts: &'a mut Vec<LineFacts>,
+    pub(crate) farkas_certs: &'a mut Vec<FarkasCert>,
+    pub(crate) facts: LinFactStore,
     pub(crate) recorded_lines: BTreeSet<u32>,
     pub(crate) fn_summaries: &'a mut [FnSummary],
     pub(crate) unproved_while: &'a mut bool,
@@ -511,70 +523,43 @@ pub(crate) struct FnVerifier<'a> {
     pub(crate) houdini_hints: Vec<String>,
 }
 
-/// Read-only simulation helper for `verify_summary::prove_while_decreases`.
-pub(crate) fn sim_step_stmts(
-    stmts: &mut [Stmt],
-    state: Dbm,
-    vmap: &FnVarMap,
-    diags: &mut DiagBag,
-    fn_summaries: &mut [FnSummary],
-) -> (Dbm, Dbm) {
-    let mut dummy_obs = Vec::new();
-    let mut dummy_wit = Vec::new();
-    let mut dummy_rp = Vec::new();
-    let mut dummy_lf = Vec::new();
-    let mut dummy_unp = false;
-    let mut sim = FnVerifier {
-        fn_name: "",
-        vmap,
-        diags,
-        obligations: &mut dummy_obs,
-        loop_witnesses: &mut dummy_wit,
-        repair_packets: &mut dummy_rp,
-        line_facts: &mut dummy_lf,
-        recorded_lines: BTreeSet::new(),
-        fn_summaries,
-        unproved_while: &mut dummy_unp,
-        ob_seq: 0,
-        discharge: false,
-        houdini_hints: Vec::new(),
-    };
-    let o = sim.exec_stmts(stmts, state);
-    (o.normal, o.continues)
-}
-
-pub(crate) fn sim_step_stmt(
-    stmt: &mut Stmt,
-    state: Dbm,
-    vmap: &FnVarMap,
-    diags: &mut DiagBag,
-    fn_summaries: &mut [FnSummary],
-) -> (Dbm, Dbm) {
-    let mut dummy_obs = Vec::new();
-    let mut dummy_wit = Vec::new();
-    let mut dummy_rp = Vec::new();
-    let mut dummy_lf = Vec::new();
-    let mut dummy_unp = false;
-    let mut sim = FnVerifier {
-        fn_name: "",
-        vmap,
-        diags,
-        obligations: &mut dummy_obs,
-        loop_witnesses: &mut dummy_wit,
-        repair_packets: &mut dummy_rp,
-        line_facts: &mut dummy_lf,
-        recorded_lines: BTreeSet::new(),
-        fn_summaries,
-        unproved_while: &mut dummy_unp,
-        ob_seq: 0,
-        discharge: false,
-        houdini_hints: Vec::new(),
-    };
-    let o = sim.exec_stmt(stmt, state);
-    (o.normal, o.continues)
-}
-
 impl<'a> FnVerifier<'a> {
+    fn update_facts_assign(&mut self, local: LocalId, rhs_lin: Option<LinForm>) {
+        if let Some(&dv) = self.vmap.local_var.get(&local) {
+            self.facts.kill_var(dv);
+            if let Some(form) = rhs_lin
+                && form.coeffs.len() >= 2
+                && !form.coeffs.contains_key(&dv)
+            {
+                let mut pos = form.coeffs.clone();
+                pos.insert(dv, -1);
+                self.facts.add_fact(LinIneq::from_terms(pos, -form.constant));
+                let mut neg: std::collections::BTreeMap<usize, i128> =
+                    form.coeffs.iter().map(|(&k, &v)| (k, -v)).collect();
+                neg.insert(dv, 1);
+                self.facts.add_fact(LinIneq::from_terms(neg, form.constant));
+            }
+        }
+        for (&(sl, _), &fv) in &self.vmap.struct_field_var {
+            if sl == local {
+                self.facts.kill_var(fv);
+            }
+        }
+        if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(local)) {
+            self.facts.kill_var(lv);
+        }
+    }
+
+    fn kill_pushed_facts(&mut self, e: &Expr) {
+        let mut pushed = BTreeSet::new();
+        collect_pushed_locals_expr(e, &mut pushed);
+        for l in pushed {
+            if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
+                self.facts.kill_var(lv);
+            }
+        }
+    }
+
     fn record_line_facts(&mut self, span: u32, state: &Dbm) {
         if !self.discharge || state.is_bottom() {
             return;
@@ -651,7 +636,7 @@ impl<'a> FnVerifier<'a> {
         }
     }
 
-    fn exec_stmt(&mut self, stmt: &mut Stmt, mut state: Dbm) -> FlowOut {
+    pub(crate) fn exec_stmt(&mut self, stmt: &mut Stmt, mut state: Dbm) -> FlowOut {
         let n = self.vmap.n();
         let stmt_span = match stmt {
             Stmt::Let { span, .. }
@@ -675,7 +660,9 @@ impl<'a> FnVerifier<'a> {
             Stmt::Let { local, init, span } => {
                 self.record_line_facts(*span, &state);
                 self.check_expr(init, &state);
+                self.kill_pushed_facts(init);
                 havoc_push_effects(&mut state, init, self.vmap);
+                let rhs_lin = eval_lin_form(init, &self.facts, &state, self.vmap);
                 if let ExprKind::Call { callee, args } = &init.kind
                     && let Some(&dv) = self.vmap.local_var.get(local)
                     && let Some(sum) = self.fn_summaries.get(callee.0 as usize)
@@ -684,12 +671,15 @@ impl<'a> FnVerifier<'a> {
                 } else {
                     apply_assign(&mut state, *local, init, self.vmap);
                 }
+                self.update_facts_assign(*local, rhs_lin);
                 FlowOut::normal(state)
             }
             Stmt::Assign { local, value, span } => {
                 self.record_line_facts(*span, &state);
                 self.check_expr(value, &state);
+                self.kill_pushed_facts(value);
                 havoc_push_effects(&mut state, value, self.vmap);
+                let rhs_lin = eval_lin_form(value, &self.facts, &state, self.vmap);
                 if let ExprKind::Call { callee, args } = &value.kind
                     && let Some(&dv) = self.vmap.local_var.get(local)
                     && let Some(sum) = self.fn_summaries.get(callee.0 as usize)
@@ -698,6 +688,7 @@ impl<'a> FnVerifier<'a> {
                 } else {
                     apply_assign(&mut state, *local, value, self.vmap);
                 }
+                self.update_facts_assign(*local, rhs_lin);
                 FlowOut::normal(state)
             }
             Stmt::IndexAssign {
@@ -716,6 +707,18 @@ impl<'a> FnVerifier<'a> {
                     if let Some(reason) = prove_buf_index(&state, buf, index, self.vmap) {
                         *unchecked = true;
                         self.push_obligation("bounds", line, col, ObligationStatus::Proved, "index write", &reason);
+                    } else if let Some((reason, cert)) =
+                        prove_farkas_or_2d_index(&self.facts, &state, buf, index, 1, self.vmap)
+                    {
+                        *unchecked = true;
+                        let seed = if let Some(c) = cert {
+                            let lean = c.to_lean_check_expr();
+                            self.farkas_certs.push(c);
+                            lean
+                        } else {
+                            reason
+                        };
+                        self.push_obligation("bounds", line, col, ObligationStatus::Proved, "index write", &seed);
                     } else {
                         self.push_obligation("bounds", line, col, ObligationStatus::Residual, "index write", "");
                         let cti = build_buf_counter_dbm(&state, buf, index, 1, self.vmap);
@@ -739,6 +742,9 @@ impl<'a> FnVerifier<'a> {
                         ));
                     }
                 }
+                self.kill_pushed_facts(buf);
+                self.kill_pushed_facts(index);
+                self.kill_pushed_facts(value);
                 havoc_push_effects(&mut state, buf, self.vmap);
                 havoc_push_effects(&mut state, index, self.vmap);
                 havoc_push_effects(&mut state, value, self.vmap);
@@ -770,6 +776,30 @@ impl<'a> FnVerifier<'a> {
                             "binary write",
                             &reason,
                         );
+                    } else if let Some((reason, cert)) = prove_farkas_or_2d_index(
+                        &self.facts,
+                        &state,
+                        buf,
+                        offset,
+                        kind.byte_width(),
+                        self.vmap,
+                    ) {
+                        *unchecked = true;
+                        let seed = if let Some(c) = cert {
+                            let lean = c.to_lean_check_expr();
+                            self.farkas_certs.push(c);
+                            lean
+                        } else {
+                            reason
+                        };
+                        self.push_obligation(
+                            "binary-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Proved,
+                            "binary write",
+                            &seed,
+                        );
                     } else {
                         self.push_obligation(
                             "binary-bounds",
@@ -800,6 +830,9 @@ impl<'a> FnVerifier<'a> {
                         ));
                     }
                 }
+                self.kill_pushed_facts(buf);
+                self.kill_pushed_facts(offset);
+                self.kill_pushed_facts(value);
                 havoc_push_effects(&mut state, buf, self.vmap);
                 havoc_push_effects(&mut state, offset, self.vmap);
                 havoc_push_effects(&mut state, value, self.vmap);
@@ -807,6 +840,7 @@ impl<'a> FnVerifier<'a> {
             }
             Stmt::ExprStmt { expr, .. } => {
                 self.check_expr(expr, &state);
+                self.kill_pushed_facts(expr);
                 havoc_push_effects(&mut state, expr, self.vmap);
                 FlowOut::normal(state)
             }
@@ -854,8 +888,20 @@ impl<'a> FnVerifier<'a> {
                 self.check_expr(cond, &state);
                 let s_then = refine_cond(&state, cond, true, self.vmap);
                 let s_else = refine_cond(&state, cond, false, self.vmap);
+                let base_facts = self.facts.clone();
+                self.facts.refine_cond(cond, true, &s_then, self.vmap);
                 let o_then = self.exec_stmts(then_body, s_then);
+                let then_facts = std::mem::replace(&mut self.facts, base_facts);
+                self.facts.refine_cond(cond, false, &s_else, self.vmap);
                 let o_else = self.exec_stmts(else_body, s_else);
+                let else_facts = std::mem::take(&mut self.facts);
+                self.facts = if o_then.normal.is_bottom() && !o_else.normal.is_bottom() {
+                    else_facts
+                } else if !o_then.normal.is_bottom() && o_else.normal.is_bottom() {
+                    then_facts
+                } else {
+                    then_facts.intersect(&else_facts)
+                };
                 let mut returns = o_then.returns;
                 returns.extend(o_else.returns);
                 FlowOut {
@@ -872,19 +918,37 @@ impl<'a> FnVerifier<'a> {
                 let breaks = Dbm::bottom(n);
                 let mut continues = Dbm::bottom(n);
                 let mut returns = Vec::new();
+                let base_facts = self.facts.clone();
+                let mut merged_facts: Option<LinFactStore> = None;
                 for a in arms {
+                    self.facts = base_facts.clone();
                     let o = self.exec_stmts(&mut a.body, state.clone());
-                    // `break` inside switch exits switch to normal flow.
-                    normal = normal.join(&o.normal).join(&o.breaks);
+                    let arm_exit = o.normal.join(&o.breaks);
+                    if !arm_exit.is_bottom() {
+                        merged_facts = Some(match merged_facts {
+                            Some(prev) => prev.intersect(&self.facts),
+                            None => self.facts.clone(),
+                        });
+                    }
+                    normal = normal.join(&arm_exit);
                     continues = continues.join(&o.continues);
                     returns.extend(o.returns);
                 }
                 if !default_body.is_empty() {
+                    self.facts = base_facts.clone();
                     let o = self.exec_stmts(default_body, state);
-                    normal = normal.join(&o.normal).join(&o.breaks);
+                    let arm_exit = o.normal.join(&o.breaks);
+                    if !arm_exit.is_bottom() {
+                        merged_facts = Some(match merged_facts {
+                            Some(prev) => prev.intersect(&self.facts),
+                            None => self.facts.clone(),
+                        });
+                    }
+                    normal = normal.join(&arm_exit);
                     continues = continues.join(&o.continues);
                     returns.extend(o.returns);
                 }
+                self.facts = merged_facts.unwrap_or(base_facts);
                 FlowOut {
                     normal,
                     breaks,
@@ -903,6 +967,8 @@ impl<'a> FnVerifier<'a> {
                 let mut normal = Dbm::bottom(n);
                 let mut continues = Dbm::bottom(n);
                 let mut returns = Vec::new();
+                let base_facts = self.facts.clone();
+                let mut merged_facts: Option<LinFactStore> = None;
                 for (tag, body) in arms {
                     let mut arm_s = state.clone();
                     if let Some(lv) = s_lin
@@ -911,17 +977,34 @@ impl<'a> FnVerifier<'a> {
                         let target = (*tag as i128) - lv.off;
                         arm_s.add_range(lv.var, target, target);
                     }
+                    self.facts = base_facts.clone();
                     let o = self.exec_stmts(body, arm_s);
-                    normal = normal.join(&o.normal).join(&o.breaks);
+                    let arm_exit = o.normal.join(&o.breaks);
+                    if !arm_exit.is_bottom() {
+                        merged_facts = Some(match merged_facts {
+                            Some(prev) => prev.intersect(&self.facts),
+                            None => self.facts.clone(),
+                        });
+                    }
+                    normal = normal.join(&arm_exit);
                     continues = continues.join(&o.continues);
                     returns.extend(o.returns);
                 }
+                self.facts = base_facts.clone();
                 let o_def = if default_body.is_empty() {
                     FlowOut::normal(state)
                 } else {
                     self.exec_stmts(default_body, state)
                 };
-                normal = normal.join(&o_def.normal).join(&o_def.breaks);
+                let def_exit = o_def.normal.join(&o_def.breaks);
+                if !def_exit.is_bottom() {
+                    merged_facts = Some(match merged_facts {
+                        Some(prev) => prev.intersect(&self.facts),
+                        None => self.facts.clone(),
+                    });
+                }
+                self.facts = merged_facts.unwrap_or(base_facts);
+                normal = normal.join(&def_exit);
                 continues = continues.join(&o_def.continues);
                 returns.extend(o_def.returns);
                 FlowOut {
@@ -1038,6 +1121,18 @@ impl<'a> FnVerifier<'a> {
                     if let Some(reason) = prove_buf_index(state, buf, index, self.vmap) {
                         *unchecked = true;
                         self.push_obligation("bounds", line, col, ObligationStatus::Proved, "index read", &reason);
+                    } else if let Some((reason, cert)) =
+                        prove_farkas_or_2d_index(&self.facts, state, buf, index, 1, self.vmap)
+                    {
+                        *unchecked = true;
+                        let seed = if let Some(c) = cert {
+                            let lean = c.to_lean_check_expr();
+                            self.farkas_certs.push(c);
+                            lean
+                        } else {
+                            reason
+                        };
+                        self.push_obligation("bounds", line, col, ObligationStatus::Proved, "index read", &seed);
                     } else {
                         self.push_obligation("bounds", line, col, ObligationStatus::Residual, "index read", "");
                         let cti = build_buf_counter_dbm(state, buf, index, 1, self.vmap);
@@ -1183,6 +1278,30 @@ impl<'a> FnVerifier<'a> {
                             ObligationStatus::Proved,
                             "binary read",
                             &reason,
+                        );
+                    } else if let Some((reason, cert)) = prove_farkas_or_2d_index(
+                        &self.facts,
+                        state,
+                        buf,
+                        offset,
+                        kind.byte_width(),
+                        self.vmap,
+                    ) {
+                        *unchecked = true;
+                        let seed = if let Some(c) = cert {
+                            let lean = c.to_lean_check_expr();
+                            self.farkas_certs.push(c);
+                            lean
+                        } else {
+                            reason
+                        };
+                        self.push_obligation(
+                            "binary-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Proved,
+                            "binary read",
+                            &seed,
                         );
                     } else {
                         self.push_obligation(

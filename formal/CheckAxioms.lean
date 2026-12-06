@@ -52,3 +52,10 @@ import IbexFormal
 #print axioms IbexFormal.IbexTs.counted_for_i64_no_overflow
 #print axioms IbexFormal.IbexTs.i53_checked_add_sound
 #print axioms IbexFormal.IbexTs.subrange_disjoint_propagates
+
+#print axioms IbexFormal.Farkas.checkFarkasCert_sound
+#print axioms IbexFormal.Farkas.parser_3var_farkas_replay
+#print axioms IbexFormal.Farkas.index_2d_in_bounds
+#print axioms IbexFormal.Farkas.tnum_and_sound
+#print axioms IbexFormal.Farkas.transfer_preserves_sum
+#print axioms IbexFormal.Farkas.swap_preserves_pair_sum

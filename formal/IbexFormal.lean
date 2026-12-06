@@ -13,6 +13,7 @@ import IbexFormal.CapSec
 import IbexFormal.ShapePic
 import IbexFormal.CoreIsa
 import IbexFormal.IbexTsSoundness
+import IbexFormal.FarkasChecker
 
 namespace IbexFormal
 

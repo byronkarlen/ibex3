@@ -8,11 +8,81 @@ use crate::diag::DiagBag;
 use crate::ir::*;
 use crate::repair_packet::run_template_houdini;
 use crate::verify_dbm::{Dbm, I32_MAX_128};
+use crate::verify_farkas::LinFactStore;
 use crate::verify_summary::{
     FnSummary, leading_loop_invariants, prove_while_decreases, try_strengthen_with_user_invariants,
 };
 use crate::verify_t1::{FlowOut, FnVarMap, FnVerifier, LinVal, LoopWitness, ObligationStatus};
 use crate::verify_t1_eval::*;
+
+/// Read-only simulation helper for `verify_summary::prove_while_decreases`.
+pub(crate) fn sim_step_stmts(
+    stmts: &mut [Stmt],
+    state: Dbm,
+    vmap: &FnVarMap,
+    diags: &mut DiagBag,
+    fn_summaries: &mut [FnSummary],
+) -> (Dbm, Dbm) {
+    let mut dummy_obs = Vec::new();
+    let mut dummy_wit = Vec::new();
+    let mut dummy_rp = Vec::new();
+    let mut dummy_lf = Vec::new();
+    let mut dummy_fc = Vec::new();
+    let mut dummy_unp = false;
+    let mut sim = FnVerifier {
+        fn_name: "",
+        vmap,
+        diags,
+        obligations: &mut dummy_obs,
+        loop_witnesses: &mut dummy_wit,
+        repair_packets: &mut dummy_rp,
+        line_facts: &mut dummy_lf,
+        farkas_certs: &mut dummy_fc,
+        facts: LinFactStore::default(),
+        recorded_lines: BTreeSet::new(),
+        fn_summaries,
+        unproved_while: &mut dummy_unp,
+        ob_seq: 0,
+        discharge: false,
+        houdini_hints: Vec::new(),
+    };
+    let o = sim.exec_stmts(stmts, state);
+    (o.normal, o.continues)
+}
+
+pub(crate) fn sim_step_stmt(
+    stmt: &mut Stmt,
+    state: Dbm,
+    vmap: &FnVarMap,
+    diags: &mut DiagBag,
+    fn_summaries: &mut [FnSummary],
+) -> (Dbm, Dbm) {
+    let mut dummy_obs = Vec::new();
+    let mut dummy_wit = Vec::new();
+    let mut dummy_rp = Vec::new();
+    let mut dummy_lf = Vec::new();
+    let mut dummy_fc = Vec::new();
+    let mut dummy_unp = false;
+    let mut sim = FnVerifier {
+        fn_name: "",
+        vmap,
+        diags,
+        obligations: &mut dummy_obs,
+        loop_witnesses: &mut dummy_wit,
+        repair_packets: &mut dummy_rp,
+        line_facts: &mut dummy_lf,
+        farkas_certs: &mut dummy_fc,
+        facts: LinFactStore::default(),
+        recorded_lines: BTreeSet::new(),
+        fn_summaries,
+        unproved_while: &mut dummy_unp,
+        ob_seq: 0,
+        discharge: false,
+        houdini_hints: Vec::new(),
+    };
+    let o = sim.exec_stmt(stmt, state);
+    (o.normal, o.continues)
+}
 
 impl<'a> FnVerifier<'a> {
     pub(crate) fn exec_counted_for(&mut self, cf: &mut CountedFor, mut entry: Dbm) -> FlowOut {
@@ -90,6 +160,7 @@ impl<'a> FnVerifier<'a> {
                 let mut dummy_wit = Vec::new();
                 let mut dummy_rp = Vec::new();
                 let mut dummy_lf = Vec::new();
+                let mut dummy_fc = Vec::new();
                 let mut dummy_unp = false;
                 let mut sim = FnVerifier {
                     fn_name: "",
@@ -99,6 +170,8 @@ impl<'a> FnVerifier<'a> {
                     loop_witnesses: &mut dummy_wit,
                     repair_packets: &mut dummy_rp,
                     line_facts: &mut dummy_lf,
+                    farkas_certs: &mut dummy_fc,
+                    facts: LinFactStore::default(),
                     recorded_lines: BTreeSet::new(),
                     fn_summaries: summaries,
                     unproved_while: &mut dummy_unp,
@@ -190,10 +263,33 @@ impl<'a> FnVerifier<'a> {
         }
 
         // 3. Final verification & obligation discharge pass over body under `safe_inv ∧ cond`.
+        // Preserve multi-variable linear facts over loop-unmodified variables across the loop!
+        let mut loop_mod_locals = BTreeSet::new();
+        loop_mod_locals.insert(cf.iv);
+        collect_assigned_locals(&cf.body, &mut loop_mod_locals);
+        let mut loop_mod_vars = BTreeSet::new();
+        for l in &loop_mod_locals {
+            if let Some(&v) = self.vmap.local_var.get(l) {
+                loop_mod_vars.insert(v);
+            }
+            if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(*l)) {
+                loop_mod_vars.insert(lv);
+            }
+            for (&(sl, _), &fv) in &self.vmap.struct_field_var {
+                if sl == *l {
+                    loop_mod_vars.insert(fv);
+                }
+            }
+        }
+        let mut loop_inv_facts = self.facts.clone();
+        loop_inv_facts.kill_vars(&loop_mod_vars);
+        let prev_facts = std::mem::replace(&mut self.facts, loop_inv_facts.clone());
+        let _ = prev_facts;
         let prev_unp = *self.unproved_while;
         *self.unproved_while = false;
         let body_in = assume_for_cond(&safe_inv, true);
         let body_out = self.exec_stmts(&mut cf.body, body_in);
+        self.facts = loop_inv_facts;
         self.houdini_hints = prev_hints;
         let inner_unproved = *self.unproved_while;
         *self.unproved_while = prev_unp || inner_unproved;
@@ -267,6 +363,7 @@ impl<'a> FnVerifier<'a> {
                 let mut dummy_wit = Vec::new();
                 let mut dummy_rp = Vec::new();
                 let mut dummy_lf = Vec::new();
+                let mut dummy_fc = Vec::new();
                 let mut dummy_unp = false;
                 let mut sim = FnVerifier {
                     fn_name: "",
@@ -276,6 +373,8 @@ impl<'a> FnVerifier<'a> {
                     loop_witnesses: &mut dummy_wit,
                     repair_packets: &mut dummy_rp,
                     line_facts: &mut dummy_lf,
+                    farkas_certs: &mut dummy_fc,
+                    facts: LinFactStore::default(),
                     recorded_lines: BTreeSet::new(),
                     fn_summaries: summaries,
                     unproved_while: &mut dummy_unp,
@@ -413,9 +512,30 @@ impl<'a> FnVerifier<'a> {
                 step_once(body, cond, st, self.vmap, self.diags, self.fn_summaries).normal
             });
         }
+        let mut loop_mod_locals = BTreeSet::new();
+        collect_assigned_locals(body, &mut loop_mod_locals);
+        let mut loop_mod_vars = BTreeSet::new();
+        for l in &loop_mod_locals {
+            if let Some(&v) = self.vmap.local_var.get(l) {
+                loop_mod_vars.insert(v);
+            }
+            if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(*l)) {
+                loop_mod_vars.insert(lv);
+            }
+            for (&(sl, _), &fv) in &self.vmap.struct_field_var {
+                if sl == *l {
+                    loop_mod_vars.insert(fv);
+                }
+            }
+        }
+        let mut loop_inv_facts = self.facts.clone();
+        loop_inv_facts.kill_vars(&loop_mod_vars);
+        self.facts = loop_inv_facts.clone();
         self.check_expr(cond, &safe_inv);
         let body_in = refine_cond(&safe_inv, cond, true, self.vmap);
+        self.facts.refine_cond(cond, true, &body_in, self.vmap);
         let body_out = self.exec_stmts(body, body_in);
+        self.facts = loop_inv_facts;
         self.houdini_hints = prev_hints;
         let exit_normal = refine_cond(&safe_inv, cond, false, self.vmap).join(&body_out.breaks);
         FlowOut {

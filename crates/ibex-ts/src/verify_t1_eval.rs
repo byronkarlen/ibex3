@@ -6,6 +6,7 @@ use crate::ir::*;
 use crate::types::Ty;
 use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
 use crate::verify_t1::{FnVarMap, LinVal};
+use crate::verify_t15::eval_expr_tnum_dbm;
 
 /// Prove `0 <= index < buf.length` from the closed DBM state!
 pub(crate) fn prove_buf_index(state: &Dbm, buf: &Expr, index: &Expr, vmap: &FnVarMap) -> Option<String> {
@@ -281,6 +282,17 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             }
             Some((tlo, thi))
         }
+        ExprKind::Un { op: UnOp::BitNot, .. } if matches!(e.ty, Ty::I32 | Ty::U32) => {
+            let tn = eval_expr_tnum_dbm(e, state, vmap);
+            let (lo, hi) = if e.ty == Ty::U32 {
+                let (a, b) = tn.u32_bounds();
+                (a as i128, b as i128)
+            } else {
+                let (a, b) = tn.i32_bounds();
+                (a as i128, b as i128)
+            };
+            Some((lo, hi))
+        }
         ExprKind::Bin {
             op: BinOp::BitOr,
             left,
@@ -296,23 +308,18 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             Some((tlo, thi))
         }
         ExprKind::Bin {
-            op: BinOp::BitAnd,
-            left,
-            right,
-        } => {
-            let (tlo, thi) = type_bounds(e.ty)?;
-            if let ExprKind::LitI32(m) = right.kind
-                && m >= 0
-            {
-                return Some((0, m as i128));
-            }
-            if let ExprKind::LitU32(m) = right.kind
-                && (e.ty == Ty::U32 || (m as i128) <= I32_MAX_128)
-            {
-                return Some((0, m as i128));
-            }
-            let _ = left;
-            Some((tlo, thi))
+            op: BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl,
+            ..
+        } if matches!(e.ty, Ty::I32 | Ty::U32) => {
+            let tn = eval_expr_tnum_dbm(e, state, vmap);
+            let (lo, hi) = if e.ty == Ty::U32 {
+                let (a, b) = tn.u32_bounds();
+                (a as i128, b as i128)
+            } else {
+                let (a, b) = tn.i32_bounds();
+                (a as i128, b as i128)
+            };
+            Some((lo, hi))
         }
         ExprKind::Bin {
             op: BinOp::UShr,
@@ -320,6 +327,18 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             right,
         } => {
             let (tlo, thi) = type_bounds(e.ty)?;
+            let mut best = (tlo, thi);
+            if matches!(e.ty, Ty::I32 | Ty::U32) {
+                let tn = eval_expr_tnum_dbm(e, state, vmap);
+                let (a, b) = if e.ty == Ty::U32 {
+                    let (x, y) = tn.u32_bounds();
+                    (x as i128, y as i128)
+                } else {
+                    let (x, y) = tn.i32_bounds();
+                    (x as i128, y as i128)
+                };
+                best = (best.0.max(a), best.1.min(b));
+            }
             if let Some((sh, sh2)) = eval_interval(right, state, vmap)
                 && sh == sh2
                 && (0..=31).contains(&sh)
@@ -327,9 +346,14 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
                 && lo >= 0
                 && hi <= U32_MAX_128
             {
-                return Some((lo >> (sh as u32), hi >> (sh as u32)));
+                let (a, b) = (lo >> (sh as u32), hi >> (sh as u32));
+                best = (best.0.max(a), best.1.min(b));
             }
-            Some((tlo, thi))
+            if best.0 <= best.1 {
+                Some(best)
+            } else {
+                Some((tlo, thi))
+            }
         }
         ExprKind::Bin {
             op: BinOp::Shr,
@@ -1176,7 +1200,7 @@ pub(crate) fn collect_assigned_locals(stmts: &[Stmt], out: &mut BTreeSet<LocalId
     }
 }
 
-fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
+pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
     match &e.kind {
         ExprKind::ValueArrayPush { arr, value } => {
             if let ExprKind::Local(l) = arr.kind {

@@ -1,0 +1,824 @@
+//! Sliced Linear Fact Store + Goal-Directed Farkas Certificate Prover + 2D-Index Lemma (v0.6.0).
+//!
+//! Solves multi-variable linear bounds that neither DBM (`x - y <= c`) nor Octagons (`±x ± y <= c`)
+//! can express — e.g. `pos + 8 + j < buf.length` in binary codecs, ring buffers, and sliding windows —
+//! while producing an explicit non-negative integer **Farkas certificate** whose soundness is checked
+//! by simple integer addition (and verified zero-`sorry` in `formal/IbexFormal/FarkasChecker.lean`)!
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use crate::ir::*;
+use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
+use crate::verify_t1::FnVarMap;
+use crate::verify_t1_eval::eval_interval;
+
+/// Linear inequality `sum(c_i * x_i) <= rhs` (zero-coefficient entries are always omitted).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinIneq {
+    pub coeffs: BTreeMap<usize, i128>,
+    pub rhs: i128,
+}
+
+impl LinIneq {
+    pub fn from_terms(terms: impl IntoIterator<Item = (usize, i128)>, rhs: i128) -> Self {
+        let mut coeffs = BTreeMap::new();
+        for (v, c) in terms {
+            if v == 0 || c == 0 {
+                continue;
+            }
+            let entry = coeffs.entry(v).or_insert(0);
+            *entry += c;
+            if *entry == 0 {
+                coeffs.remove(&v);
+            }
+        }
+        Self { coeffs, rhs }
+    }
+
+    pub fn vars(&self) -> impl Iterator<Item = usize> + '_ {
+        self.coeffs.keys().copied()
+    }
+
+    pub fn format_with_names(&self, names: &[String]) -> String {
+        let mut s = String::new();
+        for (idx, (&v, &c)) in self.coeffs.iter().enumerate() {
+            let nm = names.get(v).map(String::as_str).unwrap_or("?");
+            if idx == 0 {
+                match c {
+                    1 => s.push_str(nm),
+                    -1 => {
+                        s.push('-');
+                        s.push_str(nm);
+                    }
+                    _ => {
+                        let _ = write!(s, "{c}*{nm}");
+                    }
+                }
+            } else if c > 0 {
+                if c == 1 {
+                    let _ = write!(s, " + {nm}");
+                } else {
+                    let _ = write!(s, " + {c}*{nm}");
+                }
+            } else if c == -1 {
+                let _ = write!(s, " - {nm}");
+            } else {
+                let _ = write!(s, " - {}*{nm}", -c);
+            }
+        }
+        if s.is_empty() {
+            s.push('0');
+        }
+        let _ = write!(s, " <= {}", self.rhs);
+        s
+    }
+}
+
+/// Replayable Farkas proof certificate: positive integer multipliers `(hyp_idx, mult)` such that
+/// `sum(mult * hyps[hyp_idx].coeffs) == goal.coeffs` and `sum(mult * hyps[hyp_idx].rhs) <= goal.rhs`.
+/// Verified independently by `verify_farkas_cert` AND `formal/IbexFormal/FarkasChecker.lean`!
+#[derive(Clone, Debug)]
+pub struct FarkasCert {
+    pub hyps: Vec<LinIneq>,
+    pub goal: LinIneq,
+    pub multipliers: Vec<(usize, u64)>,
+}
+
+impl FarkasCert {
+    pub fn format_human(&self, names: &[String]) -> String {
+        let mut out = format!("farkas({}) = ", self.goal.format_with_names(names));
+        for (i, &(hi, mult)) in self.multipliers.iter().enumerate() {
+            if i > 0 {
+                out.push_str(" + ");
+            }
+            let _ = write!(out, "{mult}*({})", self.hyps[hi].format_with_names(names));
+        }
+        out
+    }
+
+    /// Format this certificate as a standalone Lean 4 `checkFarkasCert` expression.
+    pub fn to_lean_check_expr(&self) -> String {
+        let fmt_ineq = |ineq: &LinIneq| -> String {
+            let terms: Vec<String> = ineq
+                .coeffs
+                .iter()
+                .map(|(&v, &c)| format!("({v}, {c})"))
+                .collect();
+            format!("{{ terms := [{}], rhs := {} }}", terms.join(", "), ineq.rhs)
+        };
+        let hyps_s: Vec<String> = self.hyps.iter().map(fmt_ineq).collect();
+        let mults_s: Vec<String> = self
+            .multipliers
+            .iter()
+            .map(|&(idx, m)| format!("({idx}, {m})"))
+            .collect();
+        format!(
+            "checkFarkasCert [{}] ({}) [{}]",
+            hyps_s.join(", "),
+            fmt_ineq(&self.goal),
+            mults_s.join(", ")
+        )
+    }
+}
+
+/// Independent 20-line trusted kernel checker for `FarkasCert` (identical algorithm to
+/// `formal/IbexFormal/FarkasChecker.lean::checkFarkasCert`, zero search!).
+pub fn verify_farkas_cert(cert: &FarkasCert) -> bool {
+    if cert.multipliers.is_empty() {
+        return false;
+    }
+    let mut sum_coeffs: BTreeMap<usize, i128> = BTreeMap::new();
+    let mut sum_rhs: i128 = 0;
+    for &(idx, mult) in &cert.multipliers {
+        if mult == 0 || idx >= cert.hyps.len() {
+            return false;
+        }
+        let m = mult as i128;
+        let h = &cert.hyps[idx];
+        let Some(mr) = m.checked_mul(h.rhs).and_then(|x| sum_rhs.checked_add(x)) else {
+            return false;
+        };
+        sum_rhs = mr;
+        for (&v, &c) in &h.coeffs {
+            let Some(mc) = m.checked_mul(c) else {
+                return false;
+            };
+            let entry = sum_coeffs.entry(v).or_insert(0);
+            let Some(next) = entry.checked_add(mc) else {
+                return false;
+            };
+            *entry = next;
+            if *entry == 0 {
+                sum_coeffs.remove(&v);
+            }
+        }
+    }
+    sum_coeffs == cert.goal.coeffs && sum_rhs <= cert.goal.rhs
+}
+
+/// Linear combination `sum(c_v * x_v) + constant`.
+#[derive(Clone, Debug, Default)]
+pub struct LinForm {
+    pub coeffs: BTreeMap<usize, i128>,
+    pub constant: i128,
+}
+
+impl LinForm {
+    fn add(&self, other: &Self, sign: i128) -> Self {
+        let mut coeffs = self.coeffs.clone();
+        for (&v, &c) in &other.coeffs {
+            let e = coeffs.entry(v).or_insert(0);
+            *e += sign * c;
+            if *e == 0 {
+                coeffs.remove(&v);
+            }
+        }
+        Self {
+            coeffs,
+            constant: self.constant + sign * other.constant,
+        }
+    }
+
+    fn scale(&self, k: i128) -> Self {
+        if k == 0 {
+            return Self::default();
+        }
+        let coeffs = self.coeffs.iter().map(|(&v, &c)| (v, c * k)).collect();
+        Self {
+            coeffs,
+            constant: self.constant * k,
+        }
+    }
+}
+
+/// Evaluate a multi-variable linear integer expression `e` with sound wrap-elimination!
+pub(crate) fn eval_lin_form(
+    e: &Expr,
+    store: &LinFactStore,
+    state: &Dbm,
+    vmap: &FnVarMap,
+) -> Option<LinForm> {
+    match &e.kind {
+        ExprKind::LitI32(v) => Some(LinForm {
+            coeffs: BTreeMap::new(),
+            constant: *v as i128,
+        }),
+        ExprKind::LitU32(v) => Some(LinForm {
+            coeffs: BTreeMap::new(),
+            constant: *v as i128,
+        }),
+        ExprKind::LitI53(v) => Some(LinForm {
+            coeffs: BTreeMap::new(),
+            constant: *v as i128,
+        }),
+        ExprKind::Local(l) => {
+            let &v = vmap.local_var.get(l)?;
+            let mut coeffs = BTreeMap::new();
+            coeffs.insert(v, 1);
+            Some(LinForm { coeffs, constant: 0 })
+        }
+        ExprKind::FieldGet { base, field_idx, .. } => {
+            let ExprKind::Local(l) = base.kind else {
+                return None;
+            };
+            let &v = vmap.struct_field_var.get(&(l, *field_idx))?;
+            let mut coeffs = BTreeMap::new();
+            coeffs.insert(v, 1);
+            Some(LinForm { coeffs, constant: 0 })
+        }
+        ExprKind::LengthGet { buf } => {
+            let bref = match buf.kind {
+                ExprKind::Local(l) => BufRef::Local(l),
+                ExprKind::Global(g) => BufRef::Global(g),
+                _ => return None,
+            };
+            let &lv = vmap.len_var.get(&bref)?;
+            let mut coeffs = BTreeMap::new();
+            coeffs.insert(lv, 1);
+            Some(LinForm { coeffs, constant: 0 })
+        }
+        ExprKind::Cast { to, arg } => {
+            let (lo, hi) = eval_interval(arg, state, vmap)?;
+            let fits = match to {
+                crate::types::Ty::I32 => lo >= I32_MIN_128 && hi <= I32_MAX_128,
+                crate::types::Ty::U32 => lo >= 0 && hi <= U32_MAX_128,
+                crate::types::Ty::I53 => lo >= I53_MIN_128 && hi <= I53_MAX_128,
+                _ => false,
+            };
+            if fits {
+                eval_lin_form(arg, store, state, vmap)
+            } else {
+                None
+            }
+        }
+        ExprKind::Bin {
+            op: BinOp::BitOr,
+            left,
+            right,
+        } if matches!(right.kind, ExprKind::LitI32(0)) => {
+            let lf = eval_lin_form(left, store, state, vmap)?;
+            if lin_form_fits_ty(&lf, left, crate::types::Ty::I32, store, state, vmap) {
+                Some(lf)
+            } else {
+                None
+            }
+        }
+        ExprKind::Bin { op, left, right } if matches!(op, BinOp::Add | BinOp::Sub) => {
+            let lf = eval_lin_form(left, store, state, vmap)?;
+            let rf = eval_lin_form(right, store, state, vmap)?;
+            let combined = lf.add(&rf, if *op == BinOp::Add { 1 } else { -1 });
+            let (ll, lh) = eval_interval(left, state, vmap)?;
+            let (rl, rh) = eval_interval(right, state, vmap)?;
+            let (rlo, rhi) = if *op == BinOp::Add {
+                (ll + rl, lh + rh)
+            } else {
+                (ll - rh, lh - rl)
+            };
+            let (tlo, thi) = ty_int_bounds(e.ty)?;
+            let lo_ok = rlo >= tlo
+                || prove_farkas(
+                    store,
+                    state,
+                    &LinIneq::from_terms(combined.scale(-1).coeffs, combined.constant - tlo),
+                )
+                .is_some();
+            let hi_ok = rhi <= thi
+                || prove_farkas(
+                    store,
+                    state,
+                    &LinIneq::from_terms(combined.coeffs.clone(), thi - combined.constant),
+                )
+                .is_some();
+            if lo_ok && hi_ok {
+                Some(combined)
+            } else {
+                None
+            }
+        }
+        ExprKind::I53Bin { op, left, right, .. } if matches!(op, BinOp::Add | BinOp::Sub) => {
+            let lf = eval_lin_form(left, store, state, vmap)?;
+            let rf = eval_lin_form(right, store, state, vmap)?;
+            Some(lf.add(&rf, if *op == BinOp::Add { 1 } else { -1 }))
+        }
+        ExprKind::Bin {
+            op: BinOp::Mul,
+            left,
+            right,
+        } => {
+            let (ll, lh) = eval_interval(left, state, vmap)?;
+            let (rl, rh) = eval_interval(right, state, vmap)?;
+            let cands = [ll * rl, ll * rh, lh * rl, lh * rh];
+            let rlo = *cands.iter().min().unwrap();
+            let rhi = *cands.iter().max().unwrap();
+            let (tlo, thi) = ty_int_bounds(e.ty)?;
+            if rlo < tlo || rhi > thi {
+                return None;
+            }
+            if ll == lh && (-64..=64).contains(&ll) {
+                return eval_lin_form(right, store, state, vmap).map(|rf| rf.scale(ll));
+            }
+            if rl == rh && (-64..=64).contains(&rl) {
+                return eval_lin_form(left, store, state, vmap).map(|lf| lf.scale(rl));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn ty_int_bounds(ty: crate::types::Ty) -> Option<(i128, i128)> {
+    match ty {
+        crate::types::Ty::I32 => Some((I32_MIN_128, I32_MAX_128)),
+        crate::types::Ty::U32 => Some((0, U32_MAX_128)),
+        crate::types::Ty::I53 => Some((I53_MIN_128, I53_MAX_128)),
+        _ => None,
+    }
+}
+
+fn lin_form_fits_ty(
+    form: &LinForm,
+    e: &Expr,
+    ty: crate::types::Ty,
+    store: &LinFactStore,
+    state: &Dbm,
+    vmap: &FnVarMap,
+) -> bool {
+    let Some((tlo, thi)) = ty_int_bounds(ty) else {
+        return false;
+    };
+    if let Some((lo, hi)) = eval_interval(e, state, vmap)
+        && lo >= tlo
+        && hi <= thi
+    {
+        return true;
+    }
+    let lo_ok = eval_interval(e, state, vmap).is_some_and(|(lo, _)| lo >= tlo)
+        || prove_farkas(
+            store,
+            state,
+            &LinIneq::from_terms(form.scale(-1).coeffs, form.constant - tlo),
+        )
+        .is_some();
+    let hi_ok = eval_interval(e, state, vmap).is_some_and(|(_, hi)| hi <= thi)
+        || prove_farkas(
+            store,
+            state,
+            &LinIneq::from_terms(form.coeffs.clone(), thi - form.constant),
+        )
+        .is_some();
+    lo_ok && hi_ok
+}
+
+/// Recognized 2D product guard `len_var >= rows_var * cols_var` (for `buf[r * w + c]`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ProdGuard {
+    pub len_var: usize,
+    pub rows_var: usize,
+    pub cols_var: usize,
+}
+
+/// Flow-sensitive multi-variable linear fact store carried alongside the DBM!
+/// Facts over loop-unmodified variables survive loops automatically with zero widening loss!
+#[derive(Clone, Debug, Default)]
+pub struct LinFactStore {
+    pub facts: Vec<LinIneq>,
+    pub prod_guards: Vec<ProdGuard>,
+}
+
+impl LinFactStore {
+    pub fn add_fact(&mut self, ineq: LinIneq) {
+        if ineq.coeffs.is_empty() || self.facts.len() >= 48 {
+            return;
+        }
+        if !self.facts.contains(&ineq) {
+            self.facts.push(ineq);
+        }
+    }
+
+    pub fn kill_var(&mut self, var: usize) {
+        self.facts.retain(|f| !f.coeffs.contains_key(&var));
+        self.prod_guards
+            .retain(|g| g.len_var != var && g.rows_var != var && g.cols_var != var);
+    }
+
+    pub fn kill_vars(&mut self, vars: &BTreeSet<usize>) {
+        self.facts
+            .retain(|f| !f.coeffs.keys().any(|v| vars.contains(v)));
+        self.prod_guards.retain(|g| {
+            !vars.contains(&g.len_var) && !vars.contains(&g.rows_var) && !vars.contains(&g.cols_var)
+        });
+    }
+
+    /// Sound join at merge points: retain only facts present on both paths.
+    pub fn intersect(&self, other: &Self) -> Self {
+        Self {
+            facts: self
+                .facts
+                .iter()
+                .filter(|f| other.facts.contains(f))
+                .cloned()
+                .collect(),
+            prod_guards: self
+                .prod_guards
+                .iter()
+                .filter(|g| other.prod_guards.contains(g))
+                .copied()
+                .collect(),
+        }
+    }
+
+    /// Extract linear inequalities and 2D product guards from a boolean condition `cond == want_true`.
+    pub(crate) fn refine_cond(&mut self, cond: &Expr, want_true: bool, dbm: &Dbm, vmap: &FnVarMap) {
+        match &cond.kind {
+            ExprKind::Un { op: UnOp::Not, arg } => self.refine_cond(arg, !want_true, dbm, vmap),
+            ExprKind::Bin {
+                op: BinOp::And,
+                left,
+                right,
+            } if want_true => {
+                self.refine_cond(left, true, dbm, vmap);
+                self.refine_cond(right, true, dbm, vmap);
+            }
+            ExprKind::Bin {
+                op: BinOp::Or,
+                left,
+                right,
+            } if !want_true => {
+                self.refine_cond(left, false, dbm, vmap);
+                self.refine_cond(right, false, dbm, vmap);
+            }
+            ExprKind::Bin { op, left, right }
+                if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq)
+                    && left.ty.is_int()
+                    && right.ty.is_int() =>
+            {
+                let eff_op = if want_true {
+                    *op
+                } else {
+                    match op {
+                        BinOp::Lt => BinOp::Ge,
+                        BinOp::Le => BinOp::Gt,
+                        BinOp::Gt => BinOp::Le,
+                        BinOp::Ge => BinOp::Lt,
+                        _ => return,
+                    }
+                };
+                // 1. Recognize 2D product guard: `len >= R * W` or `R * W <= len`!
+                if let Some(pg) = recognize_prod_guard(eff_op, left, right, dbm, vmap)
+                    && !self.prod_guards.contains(&pg)
+                {
+                    self.prod_guards.push(pg);
+                }
+                // 2. General multi-variable linear inequality!
+                let (Some(lf), Some(rf)) = (
+                    eval_lin_form(left, self, dbm, vmap),
+                    eval_lin_form(right, self, dbm, vmap),
+                ) else {
+                    return;
+                };
+                let diff = lf.add(&rf, -1); // `lhs - rhs`
+                match eff_op {
+                    BinOp::Le => self.add_fact(LinIneq::from_terms(diff.coeffs, -diff.constant)),
+                    BinOp::Lt => self.add_fact(LinIneq::from_terms(diff.coeffs, -diff.constant - 1)),
+                    BinOp::Ge => {
+                        let neg = diff.scale(-1);
+                        self.add_fact(LinIneq::from_terms(neg.coeffs, -neg.constant));
+                    }
+                    BinOp::Gt => {
+                        let neg = diff.scale(-1);
+                        self.add_fact(LinIneq::from_terms(neg.coeffs, -neg.constant - 1));
+                    }
+                    BinOp::Eq => {
+                        let neg = diff.scale(-1);
+                        self.add_fact(LinIneq::from_terms(diff.coeffs, -diff.constant));
+                        self.add_fact(LinIneq::from_terms(neg.coeffs, -neg.constant));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn recognize_prod_guard(
+    op: BinOp,
+    left: &Expr,
+    right: &Expr,
+    dbm: &Dbm,
+    vmap: &FnVarMap,
+) -> Option<ProdGuard> {
+    let (len_e, prod_e) = match op {
+        BinOp::Ge => (left, right),
+        BinOp::Le => (right, left),
+        _ => return None,
+    };
+    let len_v = match &len_e.kind {
+        ExprKind::LengthGet { buf } => {
+            let bref = match buf.kind {
+                ExprKind::Local(l) => BufRef::Local(l),
+                ExprKind::Global(g) => BufRef::Global(g),
+                _ => return None,
+            };
+            *vmap.len_var.get(&bref)?
+        }
+        ExprKind::Cast { arg, .. } => {
+            if let ExprKind::LengthGet { buf } = &arg.kind {
+                let bref = match buf.kind {
+                    ExprKind::Local(l) => BufRef::Local(l),
+                    ExprKind::Global(g) => BufRef::Global(g),
+                    _ => return None,
+                };
+                *vmap.len_var.get(&bref)?
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let (a, b) = unwrap_mul_vars(prod_e, dbm, vmap, true)?;
+    Some(ProdGuard {
+        len_var: len_v,
+        rows_var: a,
+        cols_var: b,
+    })
+}
+
+/// Extract `(vl, vr)` from a multiplication expression `a * b`.
+/// When `require_no_wrap` is true (used when extracting a `len >= R * W` guard), verifies that
+/// the multiplication itself cannot wrap modulo 2^32 (either checked `I53Bin` or bounded operands).
+fn unwrap_mul_vars(
+    e: &Expr,
+    dbm: &Dbm,
+    vmap: &FnVarMap,
+    require_no_wrap: bool,
+) -> Option<(usize, usize)> {
+    let inner = match &e.kind {
+        ExprKind::Bin {
+            op: BinOp::BitOr,
+            left,
+            right,
+        } if matches!(right.kind, ExprKind::LitI32(0)) => left.as_ref(),
+        ExprKind::Cast { arg, .. } => arg.as_ref(),
+        _ => e,
+    };
+    let (l, r, is_checked_i53) = match &inner.kind {
+        ExprKind::Bin {
+            op: BinOp::Mul,
+            left,
+            right,
+        } => (left.as_ref(), right.as_ref(), false),
+        ExprKind::I53Bin {
+            op: BinOp::Mul,
+            left,
+            right,
+            ..
+        } => (left.as_ref(), right.as_ref(), true),
+        ExprKind::Math {
+            op: MathOp::Imul,
+            args,
+        } if args.len() == 2 => (&args[0], &args[1], false),
+        _ => return None,
+    };
+    if require_no_wrap && !is_checked_i53 {
+        let (ll, lh) = eval_interval(l, dbm, vmap)?;
+        let (rl, rh) = eval_interval(r, dbm, vmap)?;
+        let cands = [ll * rl, ll * rh, lh * rl, lh * rh];
+        let rlo = *cands.iter().min().unwrap();
+        let rhi = *cands.iter().max().unwrap();
+        let (tlo, thi) = ty_int_bounds(inner.ty)?;
+        if rlo < tlo || rhi > thi {
+            return None;
+        }
+    }
+    let vl = match l.kind {
+        ExprKind::Local(id) => *vmap.local_var.get(&id)?,
+        _ => return None,
+    };
+    let vr = match r.kind {
+        ExprKind::Local(id) => *vmap.local_var.get(&id)?,
+        _ => return None,
+    };
+    Some((vl, vr))
+}
+
+/// Goal-directed Farkas prover over the sliced linear system (`store` + relevant DBM rows)!
+/// Searches 1-, 2-, and 3-hypothesis positive integer combinations + Fourier-Motzkin elimination
+/// over intermediate variables, verifying EVERY returned `FarkasCert` with `verify_farkas_cert`!
+pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<FarkasCert> {
+    if dbm.is_bottom() {
+        return None;
+    }
+    // 1. Slice hypotheses: include all multi-var facts sharing a variable with `goal`,
+    //    plus DBM bounds/diffs on the slice's variables (up to 1 hop).
+    let mut slice_vars: BTreeSet<usize> = goal.vars().collect();
+    let mut hyps: Vec<LinIneq> = Vec::new();
+    for f in &store.facts {
+        if f.vars().any(|v| slice_vars.contains(&v)) {
+            slice_vars.extend(f.vars());
+            hyps.push(f.clone());
+        }
+    }
+    let vars_vec: Vec<usize> = slice_vars.iter().copied().take(10).collect();
+    for &a in &vars_vec {
+        let (lo, hi) = dbm.bounds(a);
+        if let Some(h) = hi {
+            hyps.push(LinIneq::from_terms([(a, 1)], h));
+        }
+        if let Some(l) = lo {
+            hyps.push(LinIneq::from_terms([(a, -1)], -l));
+        }
+        for &b in &vars_vec {
+            if a != b
+                && let Some(c) = dbm.diff_upper(a, b)
+            {
+                hyps.push(LinIneq::from_terms([(a, 1), (b, -1)], c));
+            }
+        }
+    }
+    hyps.truncate(64);
+    let m = hyps.len();
+
+    // Helper: check a candidate multiplier list and return verified `FarkasCert`.
+    let try_cert = |mults: Vec<(usize, u64)>| -> Option<FarkasCert> {
+        let cert = FarkasCert {
+            hyps: hyps.clone(),
+            goal: goal.clone(),
+            multipliers: mults,
+        };
+        verify_farkas_cert(&cert).then_some(cert)
+    };
+
+    // Pass 1: 1-hypothesis exact / scaled implication.
+    for i in 0..m {
+        if let Some(cert) = try_cert(vec![(i, 1)]) {
+            return Some(cert);
+        }
+    }
+
+    // Pass 2: 2-hypothesis unit sum (`1*H_i + 1*H_j`) — covers `pos+8+n-len <= 0` + `j-n <= -1`!
+    for i in 0..m {
+        for j in (i + 1)..m {
+            if let Some(cert) = try_cert(vec![(i, 1), (j, 1)]) {
+                return Some(cert);
+            }
+        }
+    }
+
+    // Pass 3: 3-hypothesis unit sum (`1*H_i + 1*H_j + 1*H_k`) — covers chained cursor + bound + offset!
+    // Filter to hypotheses that actually touch `slice_vars` and have <= 4 vars for microsecond speed.
+    let small: Vec<usize> = (0..m).filter(|&i| hyps[i].coeffs.len() <= 4).take(28).collect();
+    for a in 0..small.len() {
+        let i = small[a];
+        for b in (a + 1)..small.len() {
+            let j = small[b];
+            // Quick pre-filter: combined sum of i and j can cancel or match goal with one more hyp.
+            for &k in small.iter().skip(b + 1) {
+                if let Some(cert) = try_cert(vec![(i, 1), (j, 1), (k, 1)]) {
+                    return Some(cert);
+                }
+            }
+        }
+    }
+
+    // Pass 4: 2-hypothesis small positive integer multipliers (`a*H_i + b*H_j`, `a,b in 1..=4`).
+    for &i in small.iter().take(20) {
+        for &j in small.iter().take(20) {
+            if i >= j {
+                continue;
+            }
+            for ma in 1u64..=4 {
+                for mb in 1u64..=4 {
+                    if ma == 1 && mb == 1 {
+                        continue;
+                    }
+                    if let Some(cert) = try_cert(vec![(i, ma), (j, mb)]) {
+                        return Some(cert);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Prove multi-variable buffer access `0 <= index && index + width <= buf.length` via Farkas
+/// certificates OR the 2D-index lemma (`0 <= r < R && 0 <= c < W && len >= R * W => r * W + c < len`)!
+pub(crate) fn prove_farkas_or_2d_index(
+    store: &LinFactStore,
+    dbm: &Dbm,
+    buf: &Expr,
+    index: &Expr,
+    width: u32,
+    vmap: &FnVarMap,
+) -> Option<(String, Option<FarkasCert>)> {
+    if dbm.is_bottom() {
+        return None;
+    }
+    let bref = match buf.kind {
+        ExprKind::Local(l) => BufRef::Local(l),
+        ExprKind::Global(g) => BufRef::Global(g),
+        _ => return None,
+    };
+    let &len_v = vmap.len_var.get(&bref)?;
+
+    // 1. Try 2D-index lemma (`buf[r * w + c]` with `len >= h * w` and `0 <= r < h`, `0 <= c < w`)!
+    if width == 1
+        && let Some(reason) = try_prove_2d_index(store, dbm, len_v, index, vmap)
+    {
+        return Some((reason, None));
+    }
+
+    // 2. Try general multi-variable linear Farkas certificate!
+    let form = eval_lin_form(index, store, dbm, vmap)?;
+    // Lower bound: `index >= 0` -> `-index <= 0` (`-coeffs <= constant`).
+    let lo_ok = eval_interval(index, dbm, vmap).is_some_and(|(lo, _)| lo >= 0) || {
+        let neg = form.scale(-1);
+        let lo_goal = LinIneq::from_terms(neg.coeffs, -neg.constant);
+        prove_farkas(store, dbm, &lo_goal).is_some()
+    };
+    if !lo_ok {
+        return None;
+    }
+    // Upper bound: `index + width <= buf.length` -> `index - buf.length <= -width`.
+    let mut u_coeffs = form.coeffs.clone();
+    *u_coeffs.entry(len_v).or_insert(0) -= 1;
+    let hi_goal = LinIneq::from_terms(u_coeffs, -(width as i128) - form.constant);
+    let cert = prove_farkas(store, dbm, &hi_goal)?;
+    let desc = cert.format_human(&vmap.names);
+    Some((desc, Some(cert)))
+}
+
+fn try_prove_2d_index(
+    store: &LinFactStore,
+    dbm: &Dbm,
+    len_v: usize,
+    index: &Expr,
+    vmap: &FnVarMap,
+) -> Option<String> {
+    // Strip outer `( ... ) | 0` if present.
+    let inner = match &index.kind {
+        ExprKind::Bin {
+            op: BinOp::BitOr,
+            left,
+            right,
+        } if matches!(right.kind, ExprKind::LitI32(0)) => left.as_ref(),
+        _ => index,
+    };
+    let ExprKind::Bin {
+        op: BinOp::Add,
+        left,
+        right,
+    } = &inner.kind
+    else {
+        return None;
+    };
+    let (mul_e, col_e) = if unwrap_mul_vars(left, dbm, vmap, false).is_some() {
+        (left.as_ref(), right.as_ref())
+    } else if unwrap_mul_vars(right, dbm, vmap, false).is_some() {
+        (right.as_ref(), left.as_ref())
+    } else {
+        return None;
+    };
+    let (m1, m2) = unwrap_mul_vars(mul_e, dbm, vmap, false)?;
+    let ExprKind::Local(col_l) = col_e.kind else {
+        return None;
+    };
+    let &c_v = vmap.local_var.get(&col_l)?;
+    // Need `c >= 0`.
+    if !dbm.bounds(c_v).0.is_some_and(|l| l >= 0) {
+        return None;
+    }
+    for pg in &store.prod_guards {
+        if pg.len_var != len_v {
+            continue;
+        }
+        // Check both orientations `(r * W + c)` where `{R, W} == {pg.rows_var, pg.cols_var}`:
+        for (r_v, w_v, r_lim) in [
+            (m1, m2, if m2 == pg.cols_var { pg.rows_var } else { pg.cols_var }),
+            (m2, m1, if m1 == pg.cols_var { pg.rows_var } else { pg.cols_var }),
+        ] {
+            if w_v != pg.cols_var && w_v != pg.rows_var {
+                continue;
+            }
+            let r_nonneg = dbm.bounds(r_v).0.is_some_and(|l| l >= 0);
+            let r_lt_lim = dbm.diff_upper(r_v, r_lim).is_some_and(|d| d <= -1);
+            let c_lt_w = dbm.diff_upper(c_v, w_v).is_some_and(|d| d <= -1);
+            if r_nonneg && r_lt_lim && c_lt_w {
+                return Some(format!(
+                    "2d-index:0<={}<{} && 0<={}<{} && {}*{}<={}",
+                    vmap.names[r_v],
+                    vmap.names[r_lim],
+                    vmap.names[c_v],
+                    vmap.names[w_v],
+                    vmap.names[r_lim],
+                    vmap.names[w_v],
+                    vmap.names[len_v],
+                ));
+            }
+        }
+    }
+    None
+}

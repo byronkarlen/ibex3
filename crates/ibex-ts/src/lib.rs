@@ -37,8 +37,10 @@ pub mod spec_guard;
 pub mod trap;
 pub mod types;
 pub mod verify_dbm;
+pub mod verify_farkas;
 pub mod verify_summary;
 pub mod verify_t1;
+pub mod verify_t15;
 mod verify_t1_eval;
 mod verify_t1_loops;
 
@@ -77,7 +79,9 @@ pub use trap::{
     to_pascal_case,
 };
 pub use types::IBEX_TS_PRELUDE_DTS;
+pub use verify_farkas::{FarkasCert, LinIneq, verify_farkas_cert};
 pub use verify_t1::{LoopWitness, ObligationRecord, ObligationStatus, VerifyT1Summary};
+pub use verify_t15::{FloatInterval, Tnum};
 
 /// Result of checking and certifying an `.ibx.ts` module.
 #[derive(Debug)]
@@ -170,3 +174,5 @@ mod v03_mobile_tests;
 mod v051_tests;
 #[cfg(test)]
 mod v05_verify_tests;
+#[cfg(test)]
+mod v06_v07_tests;

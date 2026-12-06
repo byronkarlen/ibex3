@@ -19,8 +19,10 @@ use crate::ir::*;
 use crate::repair_packet::{LineFacts, RepairPacket};
 use crate::trap::compute_recursive_fns;
 use crate::types::{FnId, Ty};
+use crate::verify_farkas::FarkasCert;
 use crate::verify_summary::{FnSummary, check_trap_atomic_fn, compute_fn_may_trap};
 use crate::verify_t1::{LoopWitness, ObligationRecord, ObligationStatus, verify_module_t1};
+use crate::verify_t15::verify_fn_finite_f64;
 
 #[derive(Clone, Debug)]
 pub struct LoopCertEntry {
@@ -65,6 +67,7 @@ pub struct CertReport {
     pub fn_summaries: Vec<FnSummary>,
     pub repair_packets: Vec<RepairPacket>,
     pub line_facts: Vec<LineFacts>,
+    pub farkas_certs: Vec<FarkasCert>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -249,6 +252,15 @@ impl CertReport {
                 push_json_str(&mut out, inv);
             }
             out.push_str("]}");
+        }
+        out.push_str("],\"farkasCerts\":[");
+        for (i, fc) in self.farkas_certs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"leanCheck\":");
+            push_json_str(&mut out, &fc.to_lean_check_expr());
+            out.push('}');
         }
         out.push_str("],\"diagnostics\":[");
         for (i, d) in self.diagnostics.iter().enumerate() {
@@ -560,6 +572,18 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
                 );
             }
         }
+        if func.req.finite {
+            let violations = verify_fn_finite_f64(func);
+            for (vspan, why) in violations {
+                diags.error(
+                    "IBX2012",
+                    vspan,
+                    format!("Function `{}` failed `finite` certification ({why})", func.name),
+                    "Outward-rounded IEEE-754 interval analysis could not prove this `f64` operation stays finite (non-NaN, non-Inf).",
+                    "Bound input `f64` parameters via `requires(x >= -1000 && x <= 1000)` and guard divisors away from 0 / `Math.sqrt` inputs >= 0.",
+                );
+            }
+        }
     }
 
     let certified_ok = !diags.has_errors();
@@ -573,6 +597,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         fn_summaries: t1.fn_summaries,
         repair_packets: t1.repair_packets,
         line_facts: t1.line_facts,
+        farkas_certs: t1.farkas_certs,
         diagnostics: diags.into_vec(),
     }
 }
