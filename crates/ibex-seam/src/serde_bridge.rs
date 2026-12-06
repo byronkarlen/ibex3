@@ -12,8 +12,11 @@ use crate::direct::{
     set_plain_prop,
 };
 use crate::serde_fast::{
-    DeserShapeCache, SerdeToJsCache, alloc_empty_root_object, stamp_object_shape, static_key_eq,
-    transition_prefix_in_place, write_inline_slot_rooted,
+    DeserBudget, DeserShapeCache, SerdeToJsCache, alloc_empty_root_object, stamp_object_shape,
+    static_key_eq, transition_prefix_in_place, write_inline_slot_rooted,
+};
+pub use crate::serde_fast::{
+    MAX_SERDE_BYTES, MAX_SERDE_DEPTH, MAX_SERDE_NODES, SerdeLimits, SerdeSeamError,
 };
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, ObjectCell, TypedArrayCell};
 use ibex_value::{HeapPtr32, Value};
@@ -26,110 +29,6 @@ use serde::ser::{
     self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
     SerializeTupleStruct, SerializeTupleVariant,
 };
-use std::fmt;
-
-pub const MAX_SERDE_DEPTH: usize = 64;
-pub const MAX_SERDE_NODES: usize = 65_536;
-pub const MAX_SERDE_BYTES: usize = 4 * 1024 * 1024;
-
-/// Configurable resource limits for [`from_js_with_limits`].
-///
-/// [`from_js`] uses [`SerdeLimits::default()`] (`MAX_SERDE_DEPTH`, `MAX_SERDE_NODES`,
-/// `MAX_SERDE_BYTES`) to defend against untrusted guest payloads.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct SerdeLimits {
-    pub max_depth: usize,
-    pub max_nodes: usize,
-    pub max_bytes: usize,
-}
-
-impl Default for SerdeLimits {
-    fn default() -> Self {
-        Self {
-            max_depth: MAX_SERDE_DEPTH,
-            max_nodes: MAX_SERDE_NODES,
-            max_bytes: MAX_SERDE_BYTES,
-        }
-    }
-}
-
-struct DeserBudget {
-    max_depth: usize,
-    max_nodes: usize,
-    max_bytes: usize,
-    remaining_nodes: usize,
-    remaining_bytes: usize,
-}
-
-impl DeserBudget {
-    fn new(limits: SerdeLimits) -> Self {
-        Self {
-            max_depth: limits.max_depth,
-            max_nodes: limits.max_nodes,
-            max_bytes: limits.max_bytes,
-            remaining_nodes: limits.max_nodes,
-            remaining_bytes: limits.max_bytes,
-        }
-    }
-
-    #[inline(always)]
-    fn check_depth(&self, depth: usize) -> Result<(), SerdeSeamError> {
-        if depth > self.max_depth {
-            return Err(SerdeSeamError(format!(
-                "deserialization depth exceeded max limit ({})",
-                self.max_depth
-            )));
-        }
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn charge_node(&mut self) -> Result<(), SerdeSeamError> {
-        if self.remaining_nodes == 0 {
-            return Err(SerdeSeamError(format!(
-                "deserialization node count exceeded max limit ({})",
-                self.max_nodes
-            )));
-        }
-        self.remaining_nodes -= 1;
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn charge_bytes(&mut self, n: usize) -> Result<(), SerdeSeamError> {
-        if n > self.remaining_bytes {
-            return Err(SerdeSeamError(format!(
-                "deserialization payload size exceeded max limit ({} bytes)",
-                self.max_bytes
-            )));
-        }
-        self.remaining_bytes -= n;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SerdeSeamError(pub String);
-
-impl fmt::Display for SerdeSeamError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for SerdeSeamError {}
-
-impl ser::Error for SerdeSeamError {
-    fn custom<T: fmt::Display>(msg: T) -> Self {
-        Self(msg.to_string())
-    }
-}
-
-impl de::Error for SerdeSeamError {
-    fn custom<T: fmt::Display>(msg: T) -> Self {
-        Self(msg.to_string())
-    }
-}
 
 /// Serialize any `serde::Serialize` Rust value directly into a GC-managed JS [`Value`].
 pub fn to_js<T: serde::Serialize + ?Sized>(
@@ -853,6 +752,25 @@ impl<'de, 'a> JsDeserializer<'de, 'a> {
     }
 }
 
+macro_rules! impl_deser_small_int {
+    ($($method:ident => $ty:ty, $visit:ident);+ $(;)?) => {
+        $(
+            #[inline]
+            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                if let Some(n) = self.val.as_f64() {
+                    let v = n as $ty;
+                    if (v as f64) == n && self.val.raw() != 0x8000_0000_0000_0000 {
+                        self.budget.check_depth(self.depth)?;
+                        self.budget.charge_node()?;
+                        return visitor.$visit(v);
+                    }
+                }
+                self.deserialize_any(visitor)
+            }
+        )+
+    };
+}
+
 impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
     type Error = SerdeSeamError;
 
@@ -1090,9 +1008,103 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
         out
     }
 
+    // @ref LLP 0007.005#3-direct-typed-jsdeserializer--inline-short-ascii-check-cratesibex-seam — direct typed scalar/string deserialization
+    #[inline]
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if let Some(b) = self.val.as_bool() {
+            self.budget.check_depth(self.depth)?;
+            self.budget.charge_node()?;
+            return visitor.visit_bool(b);
+        }
+        self.deserialize_any(visitor)
+    }
+
+    impl_deser_small_int! {
+        deserialize_i8 => i8, visit_i8;
+        deserialize_i16 => i16, visit_i16;
+        deserialize_i32 => i32, visit_i32;
+        deserialize_u8 => u8, visit_u8;
+        deserialize_u16 => u16, visit_u16;
+        deserialize_u32 => u32, visit_u32;
+    }
+
+    #[inline]
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if let Some(n) = self.val.as_f64()
+            && self.val.raw() != 0x8000_0000_0000_0000
+            && n >= (i64::MIN as f64)
+            && n < 9_223_372_036_854_775_808.0
+        {
+            let v = n as i64;
+            if (v as f64) == n {
+                self.budget.check_depth(self.depth)?;
+                self.budget.charge_node()?;
+                return visitor.visit_i64(v);
+            }
+        }
+        self.deserialize_any(visitor)
+    }
+
+    #[inline]
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if let Some(n) = self.val.as_f64()
+            && self.val.raw() != 0x8000_0000_0000_0000
+            && (0.0..9_223_372_036_854_775_808.0).contains(&n)
+        {
+            let v = n as u64;
+            if (v as f64) == n {
+                self.budget.check_depth(self.depth)?;
+                self.budget.charge_node()?;
+                return visitor.visit_u64(v);
+            }
+        }
+        self.deserialize_any(visitor)
+    }
+
+    #[inline]
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if let Some(n) = self.val.as_f64() {
+            self.budget.check_depth(self.depth)?;
+            self.budget.charge_node()?;
+            return visitor.visit_f32(n as f32);
+        }
+        self.deserialize_any(visitor)
+    }
+
+    #[inline]
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if let Some(n) = self.val.as_f64() {
+            self.budget.check_depth(self.depth)?;
+            self.budget.charge_node()?;
+            return visitor.visit_f64(n);
+        }
+        self.deserialize_any(visitor)
+    }
+
+    #[inline]
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if self.val.is_string() {
+            self.budget.check_depth(self.depth)?;
+            self.budget.charge_node()?;
+            if let Some(s) = crate::views::as_ascii_str(self.vm, self.val) {
+                self.budget.charge_bytes(s.len())?;
+                return visitor.visit_borrowed_str(s);
+            }
+            let ptr = self.val.as_ptr().unwrap();
+            let s = unsafe { heap_string_to_rust(&self.vm.heap, ptr) };
+            self.budget.charge_bytes(s.len())?;
+            return visitor.visit_string(s);
+        }
+        self.deserialize_any(visitor)
+    }
+
+    #[inline]
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
     serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
-        bytes byte_buf unit unit_struct seq tuple tuple_struct map
+        char bytes byte_buf unit unit_struct seq tuple tuple_struct map
         identifier ignored_any
     }
 }
@@ -1349,6 +1361,7 @@ impl<'de> de::VariantAccess<'de> for JsVariantDe<'de, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt;
     use ibex_compile::{CompileOptions, compile_source};
     use ibex_vm::VmConfig;
     use std::collections::BTreeMap;

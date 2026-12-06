@@ -10,7 +10,8 @@
 
 use crate::abi::{
     CAP_ARG_BYTES, CAP_ARG_F64, CAP_ARG_STR, CAP_FAST_F64_1, CAP_FAST_F64_2, CAP_FAST_F64_3,
-    CAP_FAST_F64_4, CapFastArg, pack_cap_fast_desc,
+    CAP_FAST_F64_4, CAP_FAST_F64_VAL_1, CAP_FAST_F64_VAL_2, CAP_FAST_F64_VAL_3,
+    CAP_FAST_F64_VAL_4, CapFastArg, pack_cap_fast_desc,
 };
 use crate::cap_table::CapCallback;
 use crate::vm::Vm;
@@ -868,9 +869,10 @@ macro_rules! impl_desc_leaf {
     };
 }
 
-// Pure f64 -> R (routes pure `R = f64` straight to inline CAP_FAST_F64_1..4!)
+// Pure f64 -> R (routes `R = f64` to CAP_FAST_F64_1..4, other scalars to CAP_FAST_F64_VAL_1..4!)
+// @ref LLP 0007.005#1-inline-getglobalbyid-cap_fast_f64_val_14-and-top-level-math-unary-fast-path — direct register multi-return CapFast
 macro_rules! impl_pure_f64_leaf {
-    ($arity:expr, $cap_const:ident, ($($pname:ident : $pty:ty),*), ($($idx:expr),*)) => {
+    ($arity:expr, $cap_const:ident, $val_const:ident, ($($pname:ident : $pty:ty),*), ($($idx:expr),*)) => {
         impl<F, R> StatelessFastLeaf<($($pty,)*), R> for F
         where
             F: Fn($($pty),*) -> R + 'static,
@@ -885,19 +887,13 @@ macro_rules! impl_pure_f64_leaf {
                     let f = unsafe { &*(ctx as *const F) };
                     f($($pname),*).into_f64_fast()
                 }
-                unsafe extern "C" fn tramp_desc<F, R>(
-                    ctx: *mut c_void,
-                    args: *const CapFastArg,
-                    out_ret: *mut u64,
-                ) -> i32
+                unsafe extern "C" fn tramp_val<F, R>(ctx: *mut c_void, $($pname: f64),*) -> u64
                 where
                     F: Fn($($pty),*) -> R + 'static,
                     R: FastLeafScalarRet,
                 {
                     let f = unsafe { &*(ctx as *const F) };
-                    let r = f($(unsafe { (*args.add($idx)).u.f }),*);
-                    unsafe { *out_ret = r.into_js_value().0 };
-                    1
+                    f($($pname),*).into_js_value().0
                 }
                 let owned = OwnedRaw::new(self);
                 let ctx = owned.as_c_void();
@@ -917,7 +913,7 @@ macro_rules! impl_pure_f64_leaf {
                 let (fn_ptr, kind_arity) = if R::IS_PURE_F64 {
                     (tramp_f64::<F, R> as *const c_void, $cap_const)
                 } else {
-                    (tramp_desc::<F, R> as *const c_void, pack_cap_fast_desc($arity, [0, 0, 0, 0]))
+                    (tramp_val::<F, R> as *const c_void, $val_const)
                 };
                 PreparedFastLeaf {
                     fn_ptr,
@@ -944,19 +940,13 @@ macro_rules! impl_pure_f64_leaf {
                     let b = unsafe { &*(ctx as *const BoundDescLeaf<S, F>) };
                     (b.func)(unsafe { &mut *b.state }, $($pname),*).into_f64_fast()
                 }
-                unsafe extern "C" fn tramp_desc<S, F, R>(
-                    ctx: *mut c_void,
-                    args: *const CapFastArg,
-                    out_ret: *mut u64,
-                ) -> i32
+                unsafe extern "C" fn tramp_val<S, F, R>(ctx: *mut c_void, $($pname: f64),*) -> u64
                 where
                     F: Fn(&mut S, $($pty),*) -> R + 'static,
                     R: FastLeafScalarRet,
                 {
                     let b = unsafe { &*(ctx as *const BoundDescLeaf<S, F>) };
-                    let r = (b.func)(unsafe { &mut *b.state }, $(unsafe { (*args.add($idx)).u.f }),*);
-                    unsafe { *out_ret = r.into_js_value().0 };
-                    1
+                    (b.func)(unsafe { &mut *b.state }, $($pname),*).into_js_value().0
                 }
                 let ctx = Box::into_raw(Box::new(BoundDescLeaf {
                     state: state_ptr,
@@ -978,7 +968,7 @@ macro_rules! impl_pure_f64_leaf {
                 let (fn_ptr, kind_arity) = if R::IS_PURE_F64 {
                     (tramp_f64::<S, F, R> as *const c_void, $cap_const)
                 } else {
-                    (tramp_desc::<S, F, R> as *const c_void, pack_cap_fast_desc($arity, [0, 0, 0, 0]))
+                    (tramp_val::<S, F, R> as *const c_void, $val_const)
                 };
                 PreparedFastLeaf {
                     fn_ptr,
@@ -995,11 +985,11 @@ macro_rules! impl_pure_f64_leaf {
 // 0-arg leaf
 impl_desc_leaf!();
 
-// Pure f64 1..=4 (auto-routed to inline CAP_FAST_F64_1..4 when R = f64!)
-impl_pure_f64_leaf!(1, CAP_FAST_F64_1, (a0: f64), (0));
-impl_pure_f64_leaf!(2, CAP_FAST_F64_2, (a0: f64, a1: f64), (0, 1));
-impl_pure_f64_leaf!(3, CAP_FAST_F64_3, (a0: f64, a1: f64, a2: f64), (0, 1, 2));
-impl_pure_f64_leaf!(4, CAP_FAST_F64_4, (a0: f64, a1: f64, a2: f64, a3: f64), (0, 1, 2, 3));
+// Pure f64 1..=4 (auto-routed to inline CAP_FAST_F64_1..4 or CAP_FAST_F64_VAL_1..4!)
+impl_pure_f64_leaf!(1, CAP_FAST_F64_1, CAP_FAST_F64_VAL_1, (a0: f64), (0));
+impl_pure_f64_leaf!(2, CAP_FAST_F64_2, CAP_FAST_F64_VAL_2, (a0: f64, a1: f64), (0, 1));
+impl_pure_f64_leaf!(3, CAP_FAST_F64_3, CAP_FAST_F64_VAL_3, (a0: f64, a1: f64, a2: f64), (0, 1, 2));
+impl_pure_f64_leaf!(4, CAP_FAST_F64_4, CAP_FAST_F64_VAL_4, (a0: f64, a1: f64, a2: f64, a3: f64), (0, 1, 2, 3));
 
 // 1-arg slice leaves
 impl_desc_leaf!(str);

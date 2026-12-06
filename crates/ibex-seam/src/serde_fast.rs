@@ -9,6 +9,111 @@ use ibex_heap::{CellHeader, CellKind, ObjectCell, object_size};
 use ibex_value::{HeapPtr32, SmallValue, Value};
 use ibex_vm::Vm;
 use ibex_vm::shape::{PROP_ACCESSOR, PROP_DEFAULT, PROP_ENUMERABLE};
+use serde::{de, ser};
+use std::fmt;
+
+pub const MAX_SERDE_DEPTH: usize = 64;
+pub const MAX_SERDE_NODES: usize = 65_536;
+pub const MAX_SERDE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Configurable resource limits for [`crate::serde_bridge::from_js_with_limits`].
+///
+/// [`crate::serde_bridge::from_js`] uses [`SerdeLimits::default()`] (`MAX_SERDE_DEPTH`,
+/// `MAX_SERDE_NODES`, `MAX_SERDE_BYTES`) to defend against untrusted guest payloads.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SerdeLimits {
+    pub max_depth: usize,
+    pub max_nodes: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for SerdeLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: MAX_SERDE_DEPTH,
+            max_nodes: MAX_SERDE_NODES,
+            max_bytes: MAX_SERDE_BYTES,
+        }
+    }
+}
+
+pub(crate) struct DeserBudget {
+    pub max_depth: usize,
+    pub max_nodes: usize,
+    pub max_bytes: usize,
+    pub remaining_nodes: usize,
+    pub remaining_bytes: usize,
+}
+
+impl DeserBudget {
+    pub fn new(limits: SerdeLimits) -> Self {
+        Self {
+            max_depth: limits.max_depth,
+            max_nodes: limits.max_nodes,
+            max_bytes: limits.max_bytes,
+            remaining_nodes: limits.max_nodes,
+            remaining_bytes: limits.max_bytes,
+        }
+    }
+
+    #[inline(always)]
+    pub fn check_depth(&self, depth: usize) -> Result<(), SerdeSeamError> {
+        if depth > self.max_depth {
+            return Err(SerdeSeamError(format!(
+                "deserialization depth exceeded max limit ({})",
+                self.max_depth
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn charge_node(&mut self) -> Result<(), SerdeSeamError> {
+        if self.remaining_nodes == 0 {
+            return Err(SerdeSeamError(format!(
+                "deserialization node count exceeded max limit ({})",
+                self.max_nodes
+            )));
+        }
+        self.remaining_nodes -= 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn charge_bytes(&mut self, n: usize) -> Result<(), SerdeSeamError> {
+        if n > self.remaining_bytes {
+            return Err(SerdeSeamError(format!(
+                "deserialization payload size exceeded max limit ({} bytes)",
+                self.max_bytes
+            )));
+        }
+        self.remaining_bytes -= n;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SerdeSeamError(pub String);
+
+impl fmt::Display for SerdeSeamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SerdeSeamError {}
+
+impl ser::Error for SerdeSeamError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+impl de::Error for SerdeSeamError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
 
 /// Fast static-str equality (pointer equality first, byte equality fallback).
 #[inline(always)]

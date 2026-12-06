@@ -208,3 +208,78 @@ fn from_js_borrows_shared_bytes_ro() {
     let borrowed: &[u8] = from_js(&vm, ta).unwrap();
     assert_eq!(borrowed, b"hello shared bytes");
 }
+
+#[test]
+fn typed_deserializer_scalars_strings_edge_cases_and_budgets() {
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct AllTypes<'a> {
+        b: bool,
+        si8: i8,
+        si16: i16,
+        si32: i32,
+        si64: i64,
+        su8: u8,
+        su16: u16,
+        su32: u32,
+        su64: u64,
+        sf32: f32,
+        sf64: f64,
+        short_s: &'a str,
+        long_s: &'a str,
+        owned_uni: String,
+    }
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let src = AllTypes {
+        b: true,
+        si8: -128,
+        si16: -32768,
+        si32: -1_000_000,
+        si64: -(1i64 << 50),
+        su8: 255,
+        su16: 65535,
+        su32: 4_000_000_000,
+        su64: (1u64 << 52) + 7,
+        sf32: 1.25,
+        sf64: -0.0,
+        short_s: "ok_200",
+        long_s: "this_is_a_long_ascii_string_over_32_bytes_for_simd_path",
+        owned_uni: "café🚀日本語".into(),
+    };
+    let js_val = to_js(&mut vm, &src).unwrap();
+    let dst: AllTypes<'_> = from_js(&vm, js_val).unwrap();
+    assert_eq!(dst, src);
+    assert!(dst.sf64.is_sign_negative() && dst.sf64 == 0.0);
+
+    // Edge cases: -0.0, fractional, out-of-range, 2^63, NaN, Inf, and wrong types must error.
+    assert!(from_js::<u8>(&vm, ibex_value::Value::from_f64(-0.0)).is_err());
+    assert!(from_js::<i32>(&vm, ibex_value::Value::from_f64(-0.0)).is_err());
+    assert!(from_js::<i64>(&vm, ibex_value::Value::from_f64(-0.0)).is_err());
+    assert!(from_js::<u64>(&vm, ibex_value::Value::from_f64(-0.0)).is_err());
+    assert!(from_js::<u16>(&vm, ibex_value::Value::from_f64(1.5)).is_err());
+    assert!(from_js::<u8>(&vm, ibex_value::Value::from_f64(256.0)).is_err());
+    assert!(from_js::<u16>(&vm, ibex_value::Value::from_f64(-1.0)).is_err());
+    assert!(from_js::<i64>(&vm, ibex_value::Value::from_f64(9_223_372_036_854_775_808.0)).is_err());
+    assert!(from_js::<u64>(&vm, ibex_value::Value::from_f64(9_223_372_036_854_775_808.0)).is_err());
+    assert!(from_js::<u32>(&vm, ibex_value::Value::from_f64(f64::NAN)).is_err());
+    assert!(from_js::<i32>(&vm, ibex_value::Value::from_f64(f64::INFINITY)).is_err());
+    assert!(from_js::<bool>(&vm, ibex_value::Value::from_f64(1.0)).is_err());
+    assert!(from_js::<&str>(&vm, ibex_value::Value::from_f64(42.0)).is_err());
+    let s_num = to_js(&mut vm, &"42").unwrap();
+    assert!(from_js::<u32>(&vm, s_num).is_err());
+
+    // SerdeLimits budgets remain enforced on direct typed scalar & string paths.
+    let tiny_nodes = SerdeLimits {
+        max_nodes: 0,
+        ..SerdeLimits::default()
+    };
+    assert!(from_js_with_limits::<u16>(&vm, ibex_value::Value::from_f64(7.0), tiny_nodes).is_err());
+    assert!(from_js_with_limits::<bool>(&vm, ibex_value::Value::from_bool(true), tiny_nodes).is_err());
+    let s_ten = to_js(&mut vm, &"0123456789").unwrap();
+    let tiny_bytes = SerdeLimits {
+        max_bytes: 5,
+        ..SerdeLimits::default()
+    };
+    assert!(from_js_with_limits::<&str>(&vm, s_ten, tiny_bytes).is_err());
+    assert!(from_js_with_limits::<String>(&vm, s_ten, tiny_bytes).is_err());
+}

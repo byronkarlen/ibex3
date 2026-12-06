@@ -275,3 +275,108 @@ fn stateful_generic_leaves_returns_and_mem_swap_move_safety() {
         after - before
     );
 }
+
+#[test]
+fn cap_fast_f64_val_1_to_4_return_types_coercion_and_revocation() {
+    struct Acc {
+        sum: f64,
+        calls: u32,
+    }
+    let mut acc = Acc { sum: 0.0, calls: 0 };
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+
+    // Register stateless + stateful pure-f64 leaves across arities 1..4 returning
+    // (), bool, Option<f64>, i32, u32 (CAP_FAST_F64_VAL_1..4).
+    let (f_i32, _) = vm
+        .mint_fast_host_cap("fI32", |a: f64| (a as i32) * 2)
+        .unwrap();
+    vm.set_global("fI32", f_i32).unwrap();
+    let (f_u32, _) = vm
+        .mint_fast_host_cap("fU32", |a: f64, b: f64| (a as u32).wrapping_add(b as u32))
+        .unwrap();
+    vm.set_global("fU32", f_u32).unwrap();
+
+    let res = vm
+        .with_fast_host_ctx(
+            &mut acc,
+            |b| {
+                b.bind_global("add3Void", |st: &mut Acc, a: f64, x: f64, y: f64| {
+                    st.sum += a + x + y;
+                    st.calls += 1;
+                })?;
+                b.bind_global("inBox4", |_st: &mut Acc, x: f64, y: f64, w: f64, h: f64| -> bool {
+                    x >= 0.0 && y >= 0.0 && x < w && y < h
+                })?;
+                b.bind_global("maybePos", |_st: &mut Acc, x: f64, y: f64| -> Option<f64> {
+                    if x > y { Some(x - y) } else { None }
+                })?;
+                Ok(())
+            },
+            |vm| {
+                let ibc = compile_source(
+                    r#"
+                    globalThis.__hotVal = function() {
+                        let ok = 0;
+                        for (let i = 0; i < 64; i++) {
+                            if (add3Void(i, 1, 2) === undefined) ok += 1;
+                            if (inBox4(1, 2, 10, 10) === true && inBox4(-1, 2, 10, 10) === false) ok += 1;
+                            if (maybePos(5, 2) === 3 && maybePos(1, 2) === undefined) ok += 1;
+                            if (fI32(-7) === -14 && fU32(10, 20) === 30) ok += 1;
+                            ok += Math.floor(Math.sqrt(Math.abs(-16))) + Math.ceil(0.2);
+                        }
+                        return ok;
+                    };
+                    "#,
+                    &CompileOptions::default(),
+                )
+                .unwrap();
+                vm.run_module(ibc).unwrap();
+                let f = vm.get_global("__hotVal");
+                let before = vm.slow_call_cnt;
+                let out = vm
+                    .call_value(f, ibex_value::Value::UNDEFINED, &[])
+                    .unwrap()
+                    .as_f64()
+                    .unwrap();
+                let after = vm.slow_call_cnt;
+                assert_eq!(
+                    after, before,
+                    "expected ZERO slow calls for CAP_FAST_F64_VAL_1..4 + Math.{{sqrt,abs,floor,ceil}}, got {}",
+                    after - before
+                );
+                // Coercion slow-path parity: string/bool/missing args still ToNumber cleanly.
+                let coerced = eval_num(
+                    vm,
+                    r#"
+                    let n = 0;
+                    if (fI32("9") === 18) n += 1;
+                    if (fU32("4", true) === 5) n += 1;
+                    if (inBox4("1", "2", "10", "10") === true) n += 1;
+                    if (maybePos("8", "3") === 5) n += 1;
+                    add3Void("10", "20", "30");
+                    return n;
+                    "#,
+                );
+                assert_eq!(coerced, 4.0);
+                out
+            },
+        )
+        .unwrap();
+    assert_eq!(res, 64.0 * 9.0);
+    assert_eq!(acc.calls, 65);
+    assert_eq!(acc.sum, (0..64).map(|i| (i + 3) as f64).sum::<f64>() + 60.0);
+
+    // Revocation after scope exit must throw TypeError on both fast and slow paths.
+    let revoked = eval_num(
+        &mut vm,
+        r#"
+        let errs = 0;
+        try { add3Void(1, 2, 3); } catch (e) { if (e instanceof TypeError) errs += 1; }
+        try { add3Void("1", 2, 3); } catch (e) { if (e instanceof TypeError) errs += 1; }
+        try { inBox4(1, 2, 3, 4); } catch (e) { if (e instanceof TypeError) errs += 1; }
+        try { maybePos(5, 1); } catch (e) { if (e instanceof TypeError) errs += 1; }
+        return errs;
+        "#,
+    );
+    assert_eq!(revoked, 4.0);
+}

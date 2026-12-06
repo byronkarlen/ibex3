@@ -1282,6 +1282,22 @@ int ibex_try_call_native_or_cap_fast(
     if (nbid == 7u) {
         return ibex_try_call_cap_fast(vm, cl, cw0, args, argc, out_res);
     }
+    if (nbid == 97u && argc >= 1u && args[0] < FIRST_TAG_BITS) {
+        *out_res = f64_to_u64(sqrt(u64_to_f64(args[0])));
+        return 1;
+    }
+    if (nbid == 90u && argc == 1u && args[0] < FIRST_TAG_BITS) {
+        *out_res = f64_to_u64(fabs(u64_to_f64(args[0])));
+        return 1;
+    }
+    if (nbid == 91u && argc >= 1u && args[0] < FIRST_TAG_BITS) {
+        *out_res = f64_to_u64(floor(u64_to_f64(args[0])));
+        return 1;
+    }
+    if (nbid == 92u && argc >= 1u && args[0] < FIRST_TAG_BITS) {
+        *out_res = f64_to_u64(ceil(u64_to_f64(args[0])));
+        return 1;
+    }
     if ((nbid >= 424u && nbid <= 431u) || (nbid >= 434u && nbid <= 441u)) {
         return ibex_try_call_dataview_fast(vm, cage, nbid, tv, args, argc, out_res);
     }

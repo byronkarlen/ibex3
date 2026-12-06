@@ -756,15 +756,7 @@ pub(crate) fn emit_get_global_by_id(
     ic: u8,
     live_after: RegSet,
 ) {
-    if ctx.compact_ics {
-        let prefix = ctx.prefix;
-        let _ = write!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; if (__builtin_expect({prefix}_compact_get_by_id(vm, cage, PTAG_OBJECT | (uint64_t)vm->global_obj, {atom}u, &ics[{ic}u], &_cr) != 1, 0)) {{ ");
-        ctx.spill(out, live_after, pc);
-        let _ = write!(out, " _cr = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, {atom}u, &ics[{ic}u]); ");
-        ctx.check_slow(out, inst_idx, pc, live_after);
-        let _ = writeln!(out, " }} r{dst} = _cr; }}");
-        return;
-    }
+    // @ref LLP 0007.005#1-inline-getglobalbyid-cap_fast_f64_val_14-and-top-level-math-unary-fast-path — inline monomorphic GetGlobalById even under compact_ics
     let _ = writeln!(out, "    {{ int _hit = 0; uint32_t _go = vm->global_obj; uint8_t *_g = cage + _go;");
     let _ = writeln!(out, "      uint32_t _sh; memcpy(&_sh, _g + 4, 4); Pic4 *_pic = &ics[{ic}u];");
     let _ = writeln!(out, "      if (__builtin_expect(_pic->entries[0].shape_id == _sh, 1)) {{");

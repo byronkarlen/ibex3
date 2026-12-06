@@ -48,6 +48,31 @@ IBEX_ALWAYS_INLINE int ibex_try_call_cap_fast(
     if (__builtin_expect((ka & CAP_FAST_FLAG_DESC) != 0u, 0)) {
         return ibex_try_call_cap_fast_desc(vm, e, args, argc, out_res);
     }
+    if (ka >= CAP_FAST_F64_VAL_1 && ka <= CAP_FAST_F64_VAL_4) {
+        uint32_t ar = ka - CAP_FAST_F64_VAL_1 + 1u;
+        if (__builtin_expect(argc < ar, 0)) return 0;
+        if (ar == 3u) {
+            if (__builtin_expect((args[0] >= FIRST_TAG_BITS) | (args[1] >= FIRST_TAG_BITS) | (args[2] >= FIRST_TAG_BITS), 0)) return 0;
+            typedef uint64_t (*fnv3_t)(void *, double, double, double);
+            *out_res = ((fnv3_t)e->fn_ptr)(e->ctx, u64_to_f64(args[0]), u64_to_f64(args[1]), u64_to_f64(args[2]));
+            return 1;
+        } else if (ar == 2u) {
+            if (__builtin_expect((args[0] >= FIRST_TAG_BITS) | (args[1] >= FIRST_TAG_BITS), 0)) return 0;
+            typedef uint64_t (*fnv2_t)(void *, double, double);
+            *out_res = ((fnv2_t)e->fn_ptr)(e->ctx, u64_to_f64(args[0]), u64_to_f64(args[1]));
+            return 1;
+        } else if (ar == 1u) {
+            if (__builtin_expect(args[0] >= FIRST_TAG_BITS, 0)) return 0;
+            typedef uint64_t (*fnv1_t)(void *, double);
+            *out_res = ((fnv1_t)e->fn_ptr)(e->ctx, u64_to_f64(args[0]));
+            return 1;
+        } else {
+            if (__builtin_expect((args[0] >= FIRST_TAG_BITS) | (args[1] >= FIRST_TAG_BITS) | (args[2] >= FIRST_TAG_BITS) | (args[3] >= FIRST_TAG_BITS), 0)) return 0;
+            typedef uint64_t (*fnv4_t)(void *, double, double, double, double);
+            *out_res = ((fnv4_t)e->fn_ptr)(e->ctx, u64_to_f64(args[0]), u64_to_f64(args[1]), u64_to_f64(args[2]), u64_to_f64(args[3]));
+            return 1;
+        }
+    }
     if (__builtin_expect(argc < ka, 0)) return 0;
     double r;
     if (__builtin_expect(ka == CAP_FAST_F64_2, 1)) {

@@ -86,7 +86,13 @@ pub fn as_ascii_str(vm: &Vm, val: Value) -> Option<&str> {
     } else {
         return None;
     };
-    if is_all_ascii(bytes) {
+    // @ref LLP 0007.005#3-direct-typed-jsdeserializer--inline-short-ascii-check-cratesibex-seam — inline short ASCII check
+    let is_ascii = if bytes.len() < 32 {
+        bytes.is_ascii()
+    } else {
+        is_all_ascii(bytes)
+    };
+    if is_ascii {
         // SAFETY: Every byte is < 0x80, which is strictly valid UTF-8.
         Some(unsafe { core::str::from_utf8_unchecked(bytes) })
     } else {
@@ -108,7 +114,12 @@ pub fn as_utf16_bytes(vm: &Vm, val: Value) -> Option<&[u8]> {
 pub fn as_str_cow<'a>(vm: &'a Vm, val: Value) -> Option<Cow<'a, str>> {
     let (bytes, is_two_byte) = string_cell_parts(vm, val)?;
     if !is_two_byte {
-        if is_all_ascii(bytes) {
+        let is_ascii = if bytes.len() < 32 {
+            bytes.is_ascii()
+        } else {
+            is_all_ascii(bytes)
+        };
+        if is_ascii {
             // SAFETY: Every byte is < 0x80, which is strictly valid UTF-8.
             return Some(Cow::Borrowed(unsafe {
                 core::str::from_utf8_unchecked(bytes)

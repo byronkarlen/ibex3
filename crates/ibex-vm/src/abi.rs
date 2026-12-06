@@ -95,6 +95,13 @@ pub const CAP_FAST_F64_1: u32 = 1;
 pub const CAP_FAST_F64_2: u32 = 2;
 pub const CAP_FAST_F64_3: u32 = 3;
 pub const CAP_FAST_F64_4: u32 = 4;
+/// Direct register-ABI pure-`f64` leaves returning a raw NaN-boxed `u64` (`()`, `bool`, `Option<f64>`, `i32`, `u32`).
+///
+/// @ref LLP 0007.005#1-inline-getglobalbyid-cap_fast_f64_val_14-and-top-level-math-unary-fast-path — direct register multi-return CapFast
+pub const CAP_FAST_F64_VAL_1: u32 = 5;
+pub const CAP_FAST_F64_VAL_2: u32 = 6;
+pub const CAP_FAST_F64_VAL_3: u32 = 7;
+pub const CAP_FAST_F64_VAL_4: u32 = 8;
 /// Flag bit marking a packed generic descriptor in `CapFastEntry::kind_arity` (`LLP 0007.002` §2.2).
 pub const CAP_FAST_FLAG_DESC: u32 = 1 << 16;
 /// Flag bit marking a string-returning descriptor leaf (`LLP 0007.003` §3.1; trampoline receives `VmState *`).

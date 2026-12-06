@@ -25,6 +25,14 @@ fn charge_fast_steps(steps_left: &mut usize, cost: usize) -> Result<(), RegExpEr
     Ok(())
 }
 
+/// One literal branch inside [`FastMatcher::AsciiLiteralAlt`].
+#[derive(Clone, Debug)]
+pub(crate) struct AsciiAltBranch {
+    pub(crate) bytes: Box<[u8]>,
+    pub(crate) wb_start: bool,
+    pub(crate) wb_end: bool,
+}
+
 /// Compile-time classified zero-backtrack fast matcher attached to `CompiledRegExp`.
 #[derive(Clone, Debug, Default)]
 pub(crate) enum FastMatcher {
@@ -58,6 +66,15 @@ pub(crate) enum FastMatcher {
         bytes: Box<[u8]>,
         anchored_start: bool,
         anchored_end: bool,
+    },
+    /// Single-capture non-multiline ASCII literal alternation (case-sensitive or `/i`, optional
+    /// per-branch `\b` word boundaries) — accelerates WAF/bot/keyword patterns without NFA dispatch.
+    ///
+    /// @ref LLP 0007.005#2-regexp-fastmatcherasciiliteralalt-cratesibex-vmsrcregexp_fastrs — zero-NFA ASCII literal alternation
+    AsciiLiteralAlt {
+        first_mask: [u64; 2],
+        branches: Box<[AsciiAltBranch]>,
+        icase: bool,
     },
     /// Necessary-condition ASCII byte that every match must consume at or after `start_index`.
     RequiredByte(u8),
@@ -326,6 +343,68 @@ impl FastMatcher {
                 } else {
                     Ok(Some(None))
                 }
+            }
+            Self::AsciiLiteralAlt {
+                first_mask,
+                branches,
+                icase,
+            } => {
+                let m0 = first_mask[0];
+                let m1 = first_mask[1];
+                let max_pos = if sticky {
+                    start_index.min(len)
+                } else {
+                    len
+                };
+                let max_scan = (*steps_left).saturating_mul(32);
+                let mut pos = start_index;
+                while pos < len && pos <= max_pos {
+                    let scanned = pos - start_index;
+                    if scanned > max_scan {
+                        *steps_left = 0;
+                        return Err(RegExpError::BudgetExceeded);
+                    }
+                    let b = bytes[pos];
+                    if b < 128 && (((if b < 64 { m0 } else { m1 }) >> (b & 63)) & 1) != 0 {
+                        let b_cmp = if *icase { b.to_ascii_lowercase() } else { b };
+                        for br in branches.iter() {
+                            let blen = br.bytes.len();
+                            if br.bytes[0] != b_cmp || pos + blen > len {
+                                continue;
+                            }
+                            if br.wb_start {
+                                let prev_w = pos > 0 && is_word(bytes[pos - 1] as u16);
+                                let cur_w = is_word(b as u16);
+                                if prev_w == cur_w {
+                                    continue;
+                                }
+                            }
+                            let end = pos + blen;
+                            if br.wb_end {
+                                let last_w = is_word(bytes[end - 1] as u16);
+                                let next_w = end < len && is_word(bytes[end] as u16);
+                                if last_w == next_w {
+                                    continue;
+                                }
+                            }
+                            let tail_ok = if *icase {
+                                bytes[pos + 1..end].eq_ignore_ascii_case(&br.bytes[1..])
+                            } else {
+                                bytes[pos + 1..end] == br.bytes[1..]
+                            };
+                            if tail_ok {
+                                charge_fast_steps(steps_left, (scanned / 32).max(1))?;
+                                return Ok(Some(Some((pos, end))));
+                            }
+                        }
+                    }
+                    if sticky {
+                        break;
+                    }
+                    pos += 1;
+                }
+                charge_fast_steps(steps_left, ((len - start_index) / 32).max(1))?;
+                Ok(Some(None))
             }
             Self::Literal {
                 bytes: pat,
@@ -651,6 +730,18 @@ pub(crate) fn analyze_fast_matcher(
                 req_byte,
             );
         }
+        if (!unicode || !icase)
+            && let Some((first_mask, branches)) = extract_ascii_literal_alt(ast, icase)
+        {
+            return (
+                FastMatcher::AsciiLiteralAlt {
+                    first_mask,
+                    branches,
+                    icase,
+                },
+                req_byte,
+            );
+        }
     }
 
     if let Some(b) = req_byte {
@@ -804,7 +895,7 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
         };
     }
 
-    // Kind 6: unanchored Latin-1 first-byte mask reject (`js-yaml` control/surrogate, `marked` HTML escape).
+    // Kind 6: unanchored Latin-1 first-byte mask reject (`js-yaml` control/surrogate, `marked` HTML escape, WAF/bot keyword alternations).
     if let FastMatcher::FirstByteMask {
         ascii_mask,
         non_ascii_bail,
@@ -815,6 +906,14 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
             mask_hi: ascii_mask[1],
             kind: 6,
             aux: u32::from(*non_ascii_bail),
+        };
+    }
+    if let FastMatcher::AsciiLiteralAlt { first_mask, .. } = &c.fast_matcher {
+        return RegExpFastEntry {
+            mask_lo: first_mask[0],
+            mask_hi: first_mask[1],
+            kind: 6,
+            aux: 0,
         };
     }
 
@@ -832,6 +931,87 @@ fn flatten_seq<'a>(ast: &'a Ast, out: &mut Vec<&'a Ast>) {
         Ast::Empty => {}
         other => out.push(other),
     }
+}
+
+fn extract_ascii_literal_alt(ast: &Ast, icase: bool) -> Option<([u64; 2], Box<[AsciiAltBranch]>)> {
+    fn collect(
+        ast: &Ast,
+        icase: bool,
+        wb_start: bool,
+        wb_end: bool,
+        out: &mut Vec<AsciiAltBranch>,
+    ) -> bool {
+        if out.len() > 16 {
+            return false;
+        }
+        match ast {
+            Ast::Group { index: None, inner } => collect(inner, icase, wb_start, wb_end, out),
+            Ast::Alt(alts) if !alts.is_empty() => {
+                for a in alts {
+                    if !collect(a, icase, wb_start, wb_end, out) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => {
+                let mut seq = Vec::new();
+                flatten_seq(ast, &mut seq);
+                let mut slice = seq.as_slice();
+                let mut ws = wb_start;
+                let mut we = wb_end;
+                while matches!(slice.first(), Some(Ast::WordBoundary(false))) {
+                    ws = true;
+                    slice = &slice[1..];
+                }
+                while matches!(slice.last(), Some(Ast::WordBoundary(false))) {
+                    we = true;
+                    slice = &slice[..slice.len() - 1];
+                }
+                if slice.is_empty() {
+                    return false;
+                }
+                if slice.len() == 1
+                    && matches!(slice[0], Ast::Alt(_) | Ast::Group { index: None, .. })
+                {
+                    return collect(slice[0], icase, ws, we, out);
+                }
+                if slice.len() > 64 {
+                    return false;
+                }
+                let mut bytes = Vec::with_capacity(slice.len());
+                for node in slice {
+                    match node {
+                        Ast::Lit(u) if *u < 128 => {
+                            let b = *u as u8;
+                            bytes.push(if icase { b.to_ascii_lowercase() } else { b });
+                        }
+                        _ => return false,
+                    }
+                }
+                out.push(AsciiAltBranch {
+                    bytes: bytes.into_boxed_slice(),
+                    wb_start: ws,
+                    wb_end: we,
+                });
+                out.len() <= 16
+            }
+        }
+    }
+
+    let mut branches = Vec::new();
+    if !collect(ast, icase, false, false, &mut branches) || branches.len() < 2 {
+        return None;
+    }
+    let mut first_mask = [0u64; 2];
+    for br in &branches {
+        let b = br.bytes[0];
+        set_mask_bit(&mut first_mask, b);
+        if icase {
+            set_mask_bit(&mut first_mask, ascii_flip_case(b));
+        }
+    }
+    Some((first_mask, branches.into_boxed_slice()))
 }
 
 fn extract_exact_literal(ast: &Ast) -> Option<(Box<[u8]>, bool, bool)> {
@@ -1149,4 +1329,87 @@ fn pick_best_required_byte(bits: [u64; 2]) -> Option<u8> {
         return Some(bits[0].trailing_zeros() as u8);
     }
     Some(64 + bits[1].trailing_zeros() as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::regexp::{FLAG_I, FLAG_U, FLAG_Y, compile_regexp};
+
+    #[test]
+    fn ascii_literal_alt_matches_word_boundaries_priority_sticky_unicode_and_budget() {
+        let sqli = compile_regexp(r"(?:'|--|;|\b(?:union|select|drop|insert)\b)", FLAG_I).unwrap();
+        assert!(matches!(sqli.fast_matcher, FastMatcher::AsciiLiteralAlt { icase: true, .. }));
+        assert_eq!(build_regexp_fast_entry(&sqli).kind, 6);
+
+        let bot = compile_regexp(r"(?:curl|python-requests|scrapy|bot)", FLAG_I).unwrap();
+        assert!(matches!(bot.fast_matcher, FastMatcher::AsciiLiteralAlt { icase: true, .. }));
+        assert_eq!(build_regexp_fast_entry(&bot).kind, 6);
+
+        // Clean paths and word-boundary non-matches must return None.
+        for s in [
+            "/api/v1/items/42",
+            "/selection/reunion/dropout/reinsert",
+            "my_select/select1/union_all",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X)",
+        ] {
+            if s.starts_with("Mozilla") {
+                assert!(bot.exec_at(RegExpInput::Latin1(s.as_bytes()), 0).unwrap().is_none(), "{s}");
+            } else {
+                assert!(sqli.exec_at(RegExpInput::Latin1(s.as_bytes()), 0).unwrap().is_none(), "{s}");
+            }
+        }
+
+        // Matches with exact span verification (including /i, punctuation, \b start/end, Latin-1).
+        for (s, expected) in [
+            ("/items?q=1'OR", (10, 11)),
+            ("/items?q=a--b", (10, 12)),
+            ("/items;ls", (6, 7)),
+            ("/q=UNION/all", (3, 8)),
+            ("select", (0, 6)),
+            ("foo-Drop-bar", (4, 8)),
+            ("caf\u{00e9} INSERT", (5, 11)),
+        ] {
+            let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
+            let m = sqli.exec_at(RegExpInput::Latin1(&bytes), 0).unwrap().unwrap();
+            assert_eq!((m.start, m.end), expected, "sqli on {s:?}");
+        }
+        let m_bot = bot.exec_at(RegExpInput::Latin1(b"My-Python-Requests/2.31"), 0).unwrap().unwrap();
+        assert_eq!((m_bot.start, m_bot.end), (3, 18));
+
+        // UTF-16 input falls back cleanly to NFA and matches identically.
+        let utf16_bytes: Vec<u8> = "日本語 union"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let m_u16 = sqli.exec_at(RegExpInput::Utf16(&utf16_bytes), 0).unwrap().unwrap();
+        assert_eq!((m_u16.start, m_u16.end), (4, 9));
+
+        // Leftmost-first alternation priority preserved at identical start position.
+        let ab_first = compile_regexp(r"(?:ab|a)", 0).unwrap();
+        let a_first = compile_regexp(r"(?:a|ab)", 0).unwrap();
+        assert!(matches!(ab_first.fast_matcher, FastMatcher::AsciiLiteralAlt { .. }));
+        assert!(matches!(a_first.fast_matcher, FastMatcher::AsciiLiteralAlt { .. }));
+        let m1 = ab_first.exec_at(RegExpInput::Latin1(b"ab"), 0).unwrap().unwrap();
+        let m2 = a_first.exec_at(RegExpInput::Latin1(b"ab"), 0).unwrap().unwrap();
+        assert_eq!((m1.start, m1.end), (0, 2));
+        assert_eq!((m2.start, m2.end), (0, 1));
+
+        // Sticky (/y) with >=3 branches exercises AsciiLiteralAlt sticky matching.
+        let sticky = compile_regexp(r"(?:foo|bar|baz)", FLAG_Y).unwrap();
+        assert!(matches!(sticky.fast_matcher, FastMatcher::AsciiLiteralAlt { .. }));
+        assert!(sticky.exec_at(RegExpInput::Latin1(b"xxbar"), 0).unwrap().is_none());
+        let ms = sticky.exec_at(RegExpInput::Latin1(b"xxbar"), 2).unwrap().unwrap();
+        assert_eq!((ms.start, ms.end), (2, 5));
+
+        // /iu is excluded from AsciiLiteralAlt to preserve Unicode case-folding semantics.
+        let iu = compile_regexp(r"(?:kelvin|longs)", FLAG_I | FLAG_U).unwrap();
+        assert!(!matches!(iu.fast_matcher, FastMatcher::AsciiLiteralAlt { .. }));
+
+        // Budget enforcement on long scan.
+        let hay = vec![b'z'; 4096];
+        let mut tiny_steps = 4usize;
+        let res = bot.fast_matcher.try_exec(RegExpInput::Latin1(&hay), 0, FLAG_I, &mut tiny_steps);
+        assert!(matches!(res, Err(RegExpError::BudgetExceeded)));
+    }
 }
