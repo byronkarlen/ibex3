@@ -187,6 +187,8 @@ pub fn proxy_get(
         return builtin_reflect(scope.vm(), 0, &[t, kv, r]);
     };
     let h_trap = scope.root(trap);
+    let hv_cache = scope.get(h_h);
+    crate::object_fast::record_proxy_get_handler_shape(scope.vm(), hv_cache, trap);
     let key_v = key_val_from_atom(scope.vm(), atom)?;
     let h_key = scope.root(key_v);
     let tr = scope.get(h_trap);

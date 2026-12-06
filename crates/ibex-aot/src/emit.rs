@@ -442,26 +442,9 @@ fn emit_inst(
             }
             let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
             let _ = writeln!(out, "        r{dst} = f64_to_u64(u64_to_f64(r{a}) + u64_to_f64(r{b}));");
-            let _ = writeln!(out, "    }} else {{");
-            let _ = writeln!(out, "        int _done = 0;");
-            let _ = writeln!(out, "        if (((r{a} & PTAG_MASK) == PTAG_STRING) & ((r{b} & PTAG_MASK) == PTAG_STRING) & !vm->gc_stress) {{");
-            let _ = writeln!(out, "            uint8_t *_pa = cage + (uint32_t)r{a}, *_pb = cage + (uint32_t)r{b};");
-            let _ = writeln!(out, "            uint32_t _ma, _mb; memcpy(&_ma, _pa, 4); memcpy(&_mb, _pb, 4);");
-            let _ = writeln!(out, "            if ((_ma & 0x05ffu) == CELL_STRING_INLINE && (_mb & 0x05ffu) == CELL_STRING_INLINE) {{");
-            let _ = writeln!(out, "                uint32_t _la, _lb; memcpy(&_la, _pa + 12, 4); memcpy(&_lb, _pb + 12, 4);");
-            let _ = writeln!(out, "                uint32_t _tot = _la + _lb, _sz = (16u + _tot + 7u) & ~7u;");
-            let _ = writeln!(out, "                if (_tot <= 64u && vm->nursery_ptr + _sz <= vm->nursery_end) {{");
-            let _ = writeln!(out, "                    uint32_t _off = vm->nursery_ptr; vm->nursery_ptr = _off + _sz;");
-            let _ = writeln!(out, "                    uint8_t *_d = cage + _off;");
-            let _ = writeln!(out, "                    uint64_t _h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)_tot << 32), _h1 = (uint64_t)_tot << 32;");
-            let _ = writeln!(out, "                    memcpy(_d, &_h0, 8); memcpy(_d + 8, &_h1, 8);");
-            let _ = writeln!(out, "                    if (_la > 0u) memcpy(_d + 16, _pa + 16, _la);");
-            let _ = writeln!(out, "                    if (_lb > 0u) memcpy(_d + 16 + _la, _pb + 16, _lb);");
-            let _ = writeln!(out, "                    r{dst} = PTAG_STRING | (uint64_t)_off; _done = 1;");
-            let _ = writeln!(out, "                }}");
-            let _ = writeln!(out, "            }}");
-            let _ = writeln!(out, "        }}");
-            let _ = write!(out, "        if (!_done) {{ ");
+            let _ = writeln!(out, "    }} else {{ uint64_t _cat;");
+            let _ = writeln!(out, "        if (inline_short_ascii_concat(vm, cage, r{a}, r{b}, &_cat)) {{ r{dst} = _cat; }}");
+            let _ = write!(out, "        else {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_add(vm, r{a}, r{b});"), &format!("r{dst} = _r;"));
             let _ = writeln!(out, " }}");
             let _ = writeln!(out, "    }}");
@@ -883,6 +866,18 @@ fn emit_inst(
                 let _ = write!(out, "      else {{ ");
                 ctx.spill(out, live_in, pc);
                 let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 409u, &fp->regs[{base}u], 1u); budget = vm->fuel_budget_left; ");
+                ctx.check_slow(out, inst_idx, pc, live_after);
+                let _ = writeln!(out, " r{dst} = _r; }} }}");
+            } else if matches!(bid, 170 | 410 | 502 | 568 | 571) && argc <= 3 {
+                let mut arg_init = String::new();
+                for i in 0..argc {
+                    let _ = write!(arg_init, "r{}, ", base + i);
+                }
+                let _ = writeln!(out, "    {{ uint64_t _ba[3] = {{ {arg_init}ETAG_UNDEFINED }}; uint64_t _br = ETAG_UNDEFINED;");
+                let _ = writeln!(out, "      if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, {bid}u, _ba, {argc}u, &_br), 1)) {{ r{dst} = _br; }}");
+                let _ = write!(out, "      else {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, {bid}u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
                 ctx.check_slow(out, inst_idx, pc, live_after);
                 let _ = writeln!(out, " r{dst} = _r; }} }}");
             } else if bid == 415 {

@@ -36,6 +36,7 @@ pub const SYNTH_SHAPE_PROMISE: u32 = 0xFFFF_FF07;
 pub const SYNTH_SHAPE_TYPED_ARRAY: u32 = 0xFFFF_FF08;
 pub const SYNTH_SHAPE_ARRAY_BUFFER: u32 = 0xFFFF_FF09;
 pub const SYNTH_SHAPE_WEAKMAP: u32 = 0xFFFF_FF0A;
+pub const SYNTH_SHAPE_NUMBER: u32 = 0xFFFF_FF0B;
 
 /// Single polymorphic inline cache entry (16 bytes).
 #[repr(C)]
@@ -184,6 +185,27 @@ pub struct RegExpFastEntry {
     pub mask_hi: u64,
     pub kind: u32,
     pub aux: u32,
+}
+
+/// 24-byte direct-mapped cache entry for C fast-path `RegExp(patStr, flagsStr)` literal allocation.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RegExpCtorEntry {
+    pub pat_str: u32,
+    pub flags_str: u32,
+    pub src_str: u32,
+    pub compiled_id: u32,
+    pub flags: u32,
+    pub pad: u32,
+}
+
+/// 40-byte direct-mapped C cache entry for `ForInKeys` / `Object.keys` on clean non-dict shapes (<= 8 keys).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ForInCacheEntry {
+    pub shape_id: u32,
+    pub count: u32,
+    pub keys: [u32; 8],
 }
 
 /// Native AOT function signature compiled by `ibex-aot` and invoked via `FuncExecMeta::aot_fn`.
@@ -503,6 +525,26 @@ pub struct VmState {
     pub num_cap_fast: u32,
     /// Trusted kernel-owned byte length of the 32-bit heap cage (`LLP 0007.002` §2.3, T1b).
     pub cage_size: u32,
+    /// 1024-entry direct-mapped megamorphic `PutById` cache (cleared on GC / proto_epoch bump).
+    pub mega_put: *mut MegaGetEntry,
+    /// 64-entry direct-mapped C `RegExp(pat, flags)` literal allocation cache (cleared on GC).
+    pub regexp_ctor_cache: *mut RegExpCtorEntry,
+    /// Cached `proto_epoch` where `RegExp.prototype` (`Symbol.replace`/`exec`/`global`/`unicode`) is unmodified.
+    pub regexp_replace_valid_epoch: u32,
+    pub pad3: u32,
+    /// 4-entry cache mapping Proxy handler `shape_id` -> inline `"get"` trap slot for C-frame Proxy `[[Get]]`.
+    pub proxy_get_shapes: [u32; 4],
+    pub proxy_get_slots: [u32; 4],
+    /// 64-entry direct-mapped C cache for `ForInKeys` / `Object.keys` (cleared on GC / proto_epoch).
+    pub for_in_cache: *mut ForInCacheEntry,
+    /// Cached `proto_epoch` where `Object.prototype` has no own enumerable properties.
+    pub for_in_clean_epoch: u32,
+    /// Cached `proto_epoch` where `args_shapes`/`args_iter_sv`/`args_callee_sv` are valid.
+    pub args_cache_epoch: u32,
+    pub args_iter_sv: u32,
+    pub args_callee_sv: u32,
+    pub args_shapes: [u32; 9],
+    pub pad4: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).

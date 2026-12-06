@@ -1126,6 +1126,9 @@ impl Vm {
                 by_val_get,
                 by_val_put,
                 mega_get,
+                mega_put,
+                regexp_ctor_cache,
+                for_in_cache,
                 priv_brand_cache,
                 caches_dirty,
                 obj_to_str_atoms,
@@ -1283,6 +1286,15 @@ impl Vm {
                 if (dirty & 8) != 0 {
                     priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
                 }
+                if (dirty & 16) != 0 {
+                    mega_put.fill(crate::abi::MegaGetEntry::default());
+                }
+                if (dirty & 32) != 0 {
+                    regexp_ctor_cache.fill(crate::abi::RegExpCtorEntry::default());
+                }
+                if (dirty & 128) != 0 {
+                    for_in_cache.fill(crate::abi::ForInCacheEntry::default());
+                }
                 *caches_dirty = 0;
             }
             *obj_to_str_atoms = [0; 8];
@@ -1336,6 +1348,11 @@ impl Vm {
         self.state.iter_protos = [HeapPtr32::NULL; 3];
         self.state.null_proto_shape_id = 0;
         self.state.obj_len_shapes = [0; 4];
+        self.state.proxy_get_shapes = [0; 4];
+        self.state.regexp_replace_valid_epoch = 0;
+        self.state.for_in_clean_epoch = 0;
+        self.state.args_cache_epoch = 0;
+        self.state.args_shapes = [0; 9];
         self.state.obj_len_slots = [0; 4];
         self.state.ctor_proto_shapes = [0; 4];
         self.state.ctor_proto_slots = [0; 4];
@@ -1397,6 +1414,18 @@ impl Vm {
             }
             if (dirty & 8) != 0 {
                 self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+            }
+            if (dirty & 16) != 0 {
+                self.mega_put.fill(crate::abi::MegaGetEntry::default());
+            }
+            if (dirty & 32) != 0 {
+                self.regexp_ctor_cache.fill(crate::abi::RegExpCtorEntry::default());
+            }
+            if (dirty & 64) != 0 {
+                self.state.proxy_get_shapes = [0; 4];
+            }
+            if (dirty & 128) != 0 {
+                self.for_in_cache.fill(crate::abi::ForInCacheEntry::default());
             }
             self.caches_dirty = 0;
         }

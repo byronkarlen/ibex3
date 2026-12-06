@@ -509,6 +509,20 @@ pub fn ta_get_prop(
         }
         return Ok(Value::from_object(ta.buffer));
     }
+    if props.is_null() && !proto.is_null() {
+        let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+        let proto_sh = unsafe { (*(vm.heap.ptr_to_raw(proto) as *const ibex_heap::ObjectCell)).header.extra };
+        if !is_typed_array_detached(vm, ta) && vm.shapes.lookup(proto_sh, atom).is_none() {
+            return crate::object::lookup_proto_chain(
+                vm,
+                receiver,
+                proto,
+                atom,
+                pic,
+                crate::abi::SYNTH_SHAPE_TYPED_ARRAY,
+            );
+        }
+    }
     crate::object::lookup_proto_chain(vm, receiver, proto, atom, None, 0)
 }
 

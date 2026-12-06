@@ -69,7 +69,9 @@
 #define CELL_PROXY          21u
 #define CELL_STRING_SLICE   23u
 #define FLAG_FROZEN         (1u << 9)
+#define FLAG_OBJ_NON_CONFIG (1u << 11)
 #define FLAG_NON_EXTENSIBLE (1u << 13)
+#define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
 #define FLAG_TA_AUTO_LEN    (1u << 15)
 #define FLAG_TWO_BYTE       (1u << 10)
@@ -106,6 +108,7 @@
 #define SYNTH_SHAPE_TYPED_ARRAY 0xffffff08u
 #define SYNTH_SHAPE_ARRAY_BUFFER 0xffffff09u
 #define SYNTH_SHAPE_WEAKMAP 0xffffff0au
+#define SYNTH_SHAPE_NUMBER  0xffffff0bu
 
 /* Dispatch statuses */
 #define DISPATCH_OK         0
@@ -179,6 +182,21 @@ typedef struct {
     uint32_t kind;
     uint32_t aux;
 } RegExpFastEntry;
+
+typedef struct {
+    uint32_t pat_str;
+    uint32_t flags_str;
+    uint32_t src_str;
+    uint32_t compiled_id;
+    uint32_t flags;
+    uint32_t pad;
+} RegExpCtorEntry;
+
+typedef struct {
+    uint32_t shape_id;
+    uint32_t count;
+    uint32_t keys[8];
+} ForInCacheEntry;
 
 #define CAP_FAST_NONE      0u
 #define CAP_FAST_F64_1     1u
@@ -348,6 +366,19 @@ struct VmState {
     const CapFastEntry *cap_fast_entries;
     uint32_t num_cap_fast;
     uint32_t cage_size;
+    MegaGetEntry *mega_put;
+    RegExpCtorEntry *regexp_ctor_cache;
+    uint32_t regexp_replace_valid_epoch;
+    uint32_t pad3;
+    uint32_t proxy_get_shapes[4];
+    uint32_t proxy_get_slots[4];
+    ForInCacheEntry *for_in_cache;
+    uint32_t for_in_clean_epoch;
+    uint32_t args_cache_epoch;
+    uint32_t args_iter_sv;
+    uint32_t args_callee_sv;
+    uint32_t args_shapes[9];
+    uint32_t pad4;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -358,6 +389,8 @@ _Static_assert(sizeof(Pic4) == 64, "Pic4 size mismatch");
 _Static_assert(sizeof(ByValEntry) == 16, "ByValEntry size mismatch");
 _Static_assert(sizeof(MegaGetEntry) == 24, "MegaGetEntry size mismatch");
 _Static_assert(sizeof(RegExpFastEntry) == 24, "RegExpFastEntry size mismatch");
+_Static_assert(sizeof(RegExpCtorEntry) == 24, "RegExpCtorEntry size mismatch");
+_Static_assert(sizeof(ForInCacheEntry) == 40, "ForInCacheEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(CapFastEntry) == 24, "CapFastEntry size mismatch");
@@ -878,15 +911,26 @@ IBEX_ALWAYS_INLINE uint32_t inline_str_strict_eq(VmState *vm, const uint8_t *cag
     uint32_t ma, mb;
     memcpy(&ma, sa, 4);
     memcpy(&mb, sb, 4);
-    if (__builtin_expect(((ma | mb) & FLAG_TWO_BYTE) == 0u, 1)) {
-        const uint8_t *da, *db;
-        uint32_t la, lb, ba, bb;
-        if (__builtin_expect(str_raw_view(vm, cage, sa, ma, &da, &la, &ba) && str_raw_view(vm, cage, sb, mb, &db, &lb, &bb), 1)) {
-            if (la != lb) return 0u;
-            if (la == 0u) return 1u;
+    const uint8_t *da, *db;
+    uint32_t la, lb, ba, bb;
+    if (__builtin_expect(str_raw_view(vm, cage, sa, ma, &da, &la, &ba) && str_raw_view(vm, cage, sb, mb, &db, &lb, &bb), 1)) {
+        if (la != lb) return 0u;
+        if (la == 0u) return 1u;
+        uint32_t tba = ma & FLAG_TWO_BYTE, tbb = mb & FLAG_TWO_BYTE;
+        if (__builtin_expect((tba | tbb) == 0u, 1)) {
             if (la == 1u) return (uint32_t)(da[0] == db[0]);
             return (uint32_t)(memcmp(da, db, la) == 0);
         }
+        if (tba && tbb) {
+            return (uint32_t)(memcmp(da, db, (size_t)la * 2u) == 0);
+        }
+        const uint8_t *s1 = tba ? db : da;
+        const uint8_t *s2 = tba ? da : db;
+        for (uint32_t _i = 0; _i < la; _i++) {
+            uint16_t u; memcpy(&u, s2 + (size_t)_i * 2u, 2);
+            if (u != (uint16_t)s1[_i]) return 0u;
+        }
+        return 1u;
     }
     return ibex_slow_strict_eq(vm, a, b);
 }
@@ -922,81 +966,6 @@ IBEX_ALWAYS_INLINE uint64_t inline_typeof_val(const VmState *vm, const uint8_t *
     else if ((v & PTAG_MASK) == PTAG_BIGINT) sid = vm->typeof_strs[6];
     else sid = vm->typeof_strs[1];
     return PTAG_STRING | (uint64_t)sid;
-}
-
-IBEX_ALWAYS_INLINE int inline_short_ascii_concat(
-    VmState *vm,
-    uint8_t *cage,
-    uint64_t a,
-    uint64_t b,
-    uint64_t *out_val
-) {
-    if (!(((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING) & !vm->gc_stress)) {
-        return 0;
-    }
-    const uint8_t *pa = cage + (uint32_t)a;
-    const uint8_t *pb = cage + (uint32_t)b;
-    uint64_t ha, hb;
-    memcpy(&ha, pa, 8);
-    memcpy(&hb, pb, 8);
-    uint32_t ma = (uint32_t)ha, mb = (uint32_t)hb;
-    const uint8_t *sa, *sb;
-    uint32_t ua, ub, ba, bb;
-    if (!str_raw_view(vm, cage, pa, ma, &sa, &ua, &ba) || !str_raw_view(vm, cage, pb, mb, &sb, &ub, &bb)) return 0;
-    if (__builtin_expect(ua == 0u, 0)) { *out_val = b; return 1; }
-    if (__builtin_expect(ub == 0u, 0)) { *out_val = a; return 1; }
-    uint32_t tb_a = ma & FLAG_TWO_BYTE;
-    uint32_t tb_b = mb & FLAG_TWO_BYTE;
-    uint32_t total_units = ua + ub;
-    if ((tb_a | tb_b) == 0u) {
-        if (total_units > 1024u) return 0;
-        uint32_t sz = (16u + total_units + 7u) & ~7u;
-        if (__builtin_expect(vm->nursery_ptr + sz > vm->nursery_end, 0)) return 0;
-        uint32_t off = vm->nursery_ptr;
-        vm->nursery_ptr = off + sz;
-        uint8_t *dst = cage + off;
-        uint64_t hdr0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)total_units << 32);
-        uint64_t hdr1 = (uint64_t)total_units << 32;
-        memcpy(dst, &hdr0, 8);
-        memcpy(dst + 8, &hdr1, 8);
-        uint8_t *out = dst + 16;
-        if (ba <= 8u && bb <= 8u) {
-            for (uint32_t _i = 0; _i < ba; _i++) out[_i] = sa[_i];
-            for (uint32_t _i = 0; _i < bb; _i++) out[ba + _i] = sb[_i];
-        } else {
-            memcpy(out, sa, ba);
-            memcpy(out + ba, sb, bb);
-        }
-        *out_val = PTAG_STRING | (uint64_t)off;
-        return 1;
-    }
-    if (total_units > 512u) return 0;
-    uint32_t total_bytes = total_units * 2u;
-    uint32_t sz = (16u + total_bytes + 7u) & ~7u;
-    if (__builtin_expect(vm->nursery_ptr + sz > vm->nursery_end, 0)) return 0;
-    uint32_t off = vm->nursery_ptr;
-    vm->nursery_ptr = off + sz;
-    uint8_t *dst = cage + off;
-    uint64_t hdr0 = (uint64_t)(CELL_STRING_INLINE | FLAG_TWO_BYTE) | ((uint64_t)total_units << 32);
-    uint64_t hdr1 = (uint64_t)total_bytes << 32;
-    memcpy(dst, &hdr0, 8);
-    memcpy(dst + 8, &hdr1, 8);
-    uint8_t *out = dst + 16;
-    if (tb_a) {
-        memcpy(out, sa, ba);
-    } else {
-        uint16_t *o16 = (uint16_t *)out;
-        for (uint32_t _i = 0; _i < ua; _i++) o16[_i] = (uint16_t)sa[_i];
-    }
-    uint8_t *out_b = out + ua * 2u;
-    if (tb_b) {
-        memcpy(out_b, sb, bb);
-    } else {
-        uint16_t *o16 = (uint16_t *)out_b;
-        for (uint32_t _i = 0; _i < ub; _i++) o16[_i] = (uint16_t)sb[_i];
-    }
-    *out_val = PTAG_STRING | (uint64_t)off;
-    return 1;
 }
 
 IBEX_ALWAYS_INLINE void fill_undef_regs(uint64_t *dst, uint32_t from, uint32_t to) {
@@ -1172,6 +1141,9 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
     if (__builtin_expect((ov & PTAG_MASK) == PTAG_STRING, 0)) {
         return inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, pic, out_callee);
     }
+    if (__builtin_expect(ov < FIRST_TAG_BITS, 0)) {
+        return inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_NUMBER, pic, out_callee);
+    }
     if (__builtin_expect((ov & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
     const uint8_t *obj = cage + (uint32_t)ov;
     uint64_t ohdr; memcpy(&ohdr, obj, 8);
@@ -1183,8 +1155,13 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);
             memcpy(&props, obj + 16, 4);
-            if (props != 0u) return inline_pic_get_own_props(cage, props, pic, out_callee);
-            if (proto == vm->array_proto) synth = SYNTH_SHAPE_ARRAY;
+            if (props != 0u) {
+                if (inline_pic_get_own_props(cage, props, pic, out_callee)) return 1;
+                if (proto == vm->array_proto) {
+                    uint32_t psh; memcpy(&psh, cage + props + 4, 4);
+                    if (psh < 0x80000000u) synth = psh | 0x80000000u;
+                }
+            } else if (proto == vm->array_proto) synth = SYNTH_SHAPE_ARRAY;
         } else if (kind == CELL_MAP) {
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);
@@ -1214,8 +1191,13 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);
             memcpy(&props, obj + 16, 4);
-            if (props != 0u) return inline_pic_get_own_props(cage, props, pic, out_callee);
-            if (proto == vm->function_proto) synth = SYNTH_SHAPE_FUNCTION;
+            if (props != 0u) {
+                if (inline_pic_get_own_props(cage, props, pic, out_callee)) return 1;
+                if (proto == vm->function_proto) {
+                    uint32_t psh; memcpy(&psh, cage + props + 4, 4);
+                    if (psh < 0x40000000u) synth = psh | 0x40000000u;
+                }
+            } else if (proto == vm->function_proto) synth = SYNTH_SHAPE_FUNCTION;
         }
         return synth ? inline_pic_get_proto_synth(vm, cage, synth, pic, out_callee) : 0;
     }

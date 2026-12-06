@@ -18,11 +18,19 @@ pub const FLAG_TWO_BYTE: u32 = 1 << 10;
 /// @ref LLP 0006.005#phase-0-prerequisites-two-live-lockdown-gaps-in-ibex3-fix-first — header FLAG_IMMUTABLE_PROTO
 pub const FLAG_IMMUTABLE_PROTO: u32 = 1 << 10;
 pub const FLAG_EXTERNAL: u32 = 1 << 11;
+/// Marks an `ObjectCell` that may contain non-configurable own properties or dictionary storage
+/// (so C Proxy `[[Get]]` fast path must fall back to Rust invariant checks).
+/// (Bit 11 is `FLAG_EXTERNAL` on StringExternal/ArrayBuffer/BigInt; unused on `CellKind::Object`.)
+pub const FLAG_OBJ_NON_CONFIG: u32 = 1 << 11;
 pub const FLAG_HOST_ARENA: u32 = 1 << 12;
 pub const FLAG_COW: u32 = 1 << 13;
 /// Marks an `ObjectCell` as non-extensible (`preventExtensions` / `seal` / `freeze`).
 /// (Bit 13 is `FLAG_COW` on strings / `FLAG_AB_RESIZABLE` on ArrayBuffers; unused on `CellKind::Object`.)
 pub const FLAG_NON_EXTENSIBLE: u32 = 1 << 13;
+/// Marks an `ArrayCell` that has array-index properties in `props`, non-writable `length`,
+/// or non-extensible/sealed/frozen state (so C dense-array fast paths must fall back to Rust).
+/// (Bit 13 is unused on `CellKind::Array` and legal in IBS0 snapshots.)
+pub const FLAG_ARRAY_HAS_INDEX_PROPS: u32 = 1 << 13;
 /// Callable (`NativeFn` / `Closure`) `name` property was deleted (`delete fn.name`).
 pub const FLAG_FN_NAME_DELETED: u32 = 1 << 13;
 /// Marks an `ArrayBufferCell` as resizable (`pad` holds `max_byte_length`).

@@ -55,6 +55,7 @@ pub const SHAPE_FLAG_HAS_ACCESSOR: u16 = 1 << 4;
 pub const SHAPE_FLAG_NON_EXTENSIBLE: u16 = 1 << 5;
 pub const SHAPE_FLAG_IS_PROTO: u16 = 1 << 6;
 pub const SHAPE_FLAG_ITERATOR: u16 = 1 << 7;
+pub const SHAPE_FLAG_HAS_NON_CONFIG: u16 = 1 << 8;
 
 pub const DICT_PROPERTY_THRESHOLD: u32 = 256;
 
@@ -393,6 +394,13 @@ impl ShapeTable {
         (self.shapes[id as usize].flags & SHAPE_FLAG_HAS_ACCESSOR) != 0
     }
 
+    #[inline(always)]
+    pub fn has_non_config(&self, id: u32) -> bool {
+        (self.shapes[id as usize].flags
+            & (SHAPE_FLAG_HAS_NON_CONFIG | SHAPE_FLAG_DICT | SHAPE_FLAG_SEALED | SHAPE_FLAG_FROZEN))
+            != 0
+    }
+
     /// Allocate a fresh root shape with `reserved` hidden inline slots and `flags`.
     pub fn new_root_shape_with_reserved(&mut self, reserved: u16, flags: u16) -> u32 {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
@@ -517,6 +525,9 @@ impl ShapeTable {
         if (attrs & PROP_ACCESSOR) != 0 {
             parent_flags |= SHAPE_FLAG_HAS_ACCESSOR;
         }
+        if (attrs & PROP_CONFIGURABLE) == 0 {
+            parent_flags |= SHAPE_FLAG_HAS_NON_CONFIG;
+        }
         let new_id = self.shapes.len() as u32;
         let slot = parent_count;
 
@@ -526,7 +537,7 @@ impl ShapeTable {
         // nearest ancestor prop_map (lookup already short-circuits at ancestor prop_maps!).
         //
         // @ref LLP 0007.004#21-shallow-child-prop_map-avoidance-cratesibex-vmsrcshapers — avoid 60-entry HashMap clone on shallow template children
-        let can_steal = parent_id >= self.rewind_base_len;
+        let can_steal = parent_id >= self.rewind_base_len && (parent_count & 31) != 0;
         let prop_map = if self.shapes[parent_id as usize].transitions.is_empty() {
             if can_steal && self.shapes[parent_id as usize].prop_map.is_some() {
                 let mut map = self.shapes[parent_id as usize].prop_map.take().unwrap();
@@ -839,7 +850,27 @@ impl ShapeTable {
         self.shapes[cur as usize].prop_map = Some(Box::new(map));
         self.integrity_transitions
             .insert((base_id, extra_flags, clear_attr_mask), cur);
+        if (old_flags
+            & (SHAPE_FLAG_FROZEN
+                | SHAPE_FLAG_SEALED
+                | SHAPE_FLAG_NON_EXTENSIBLE
+                | SHAPE_FLAG_IMMUTABLE_PROTO
+                | SHAPE_FLAG_DICT
+                | SHAPE_FLAG_HAS_ACCESSOR
+                | SHAPE_FLAG_IS_PROTO))
+            == 0
+            && (clear_attr_mask & !(PROP_WRITABLE | PROP_CONFIGURABLE)) == 0
+        {
+            self.integrity_transitions.entry((cur, 0, 0xff)).or_insert(base_id);
+        }
         cur
+    }
+
+    /// If `shape_id` was derived from a mutable ordinary shape via `freeze`/`seal`/`preventExtensions`,
+    /// return that original mutable shape ID (used by `Object.assign({}, frozenObj)`).
+    #[inline]
+    pub fn unfrozen_origin(&self, shape_id: u32) -> Option<u32> {
+        self.integrity_transitions.get(&(shape_id, 0, 0xff)).copied()
     }
 
     pub fn derive_with_flags(
@@ -968,6 +999,45 @@ impl ShapeTable {
             enum_cache: None,
         });
         id
+    }
+
+    /// Clone a dictionary shape whose entries are all enumerable data properties into a fresh
+    /// mutable dictionary shape with `PROP_DEFAULT` attributes (for fast `Object.assign({}, dict)`).
+    pub fn clone_dict_for_assign(&mut self, src_id: u32) -> Option<(u32, usize)> {
+        let src = self.shapes.get(src_id as usize)?;
+        if (src.flags & SHAPE_FLAG_DICT) == 0 || src.prop_count == 0 {
+            return None;
+        }
+        let src_map = src.prop_map.as_ref()?;
+        for desc in src_map.values() {
+            if (desc.attrs & (PROP_ENUMERABLE | PROP_ACCESSOR)) != PROP_ENUMERABLE {
+                return None;
+            }
+        }
+        let prop_count = src.prop_count;
+        let mut cloned = src_map.clone();
+        for desc in cloned.values_mut() {
+            desc.attrs = PROP_DEFAULT;
+        }
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        self.approx_bytes = self.approx_bytes.saturating_add(
+            core::mem::size_of::<FxHashMap<u32, PropDesc>>()
+                + cloned.capacity() * (core::mem::size_of::<u32>() + core::mem::size_of::<PropDesc>() + 1),
+        );
+        let id = self.shapes.len() as u32;
+        self.shapes.push(Shape {
+            id,
+            parent: 0,
+            key: u32::MAX,
+            slot: 0,
+            prop_count,
+            attrs: 0,
+            flags: SHAPE_FLAG_DICT,
+            transitions: Vec::new(),
+            prop_map: Some(cloned),
+            enum_cache: None,
+        });
+        Some((id, prop_count as usize))
     }
 }
 

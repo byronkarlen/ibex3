@@ -141,6 +141,12 @@ impl<'a> Lower<'_, '_, 'a> {
         writable: Option<bool>,
     ) -> Result<()> {
         let mark = self.mark();
+        if enumerable && writable == Some(true) && field_name == "value" {
+            let ign = self.alloc()?;
+            self.call_builtin(ign, 571, &[target, key, value])?;
+            self.release(mark);
+            return Ok(());
+        }
         let desc = self.alloc()?;
         self.emit(Opcode::NewObject, &[desc, 4]);
         self.put_id(desc, field_name, value)?;

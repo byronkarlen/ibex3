@@ -396,6 +396,11 @@ impl Vm {
         self.clear_dirty_caches();
         self.state.ctor_proto_shapes = [0; 4];
         self.state.ctor_proto_slots = [0; 4];
+        self.state.proxy_get_shapes = [0; 4];
+        self.state.proxy_get_slots = [0; 4];
+        self.state.regexp_replace_valid_epoch = 0;
+        self.state.for_in_clean_epoch = 0;
+        self.state.args_cache_epoch = 0;
     }
 
     /// Complete shared intrinsic-graph hardening (`immutable_prototype` + frozen intrinsics,

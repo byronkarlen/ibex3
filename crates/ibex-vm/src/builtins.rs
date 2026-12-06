@@ -157,7 +157,8 @@ pub fn call_builtin(
                             && desc.slot <= 0x00ff_ffff
                         {
                             let kp = raw_key.as_ptr().unwrap().raw();
-                            let h = ((sh.wrapping_mul(2654435761)) ^ (kp.wrapping_mul(40503))) & 1023;
+                            let h = (sh.wrapping_mul(2654435761) ^ (((kp >> 3) ^ kp).wrapping_mul(40503))) & 1023;
+                            vm.caches_dirty |= 1;
                             vm.by_val_get[h as usize] = crate::abi::ByValEntry {
                                 shape_id: sh,
                                 key_str: kp,
@@ -181,7 +182,8 @@ pub fn call_builtin(
                                 });
                             if proto_absent {
                                 let kp = raw_key.as_ptr().unwrap().raw();
-                                let h = ((sh.wrapping_mul(2654435761)) ^ (kp.wrapping_mul(40503))) & 1023;
+                                let h = (sh.wrapping_mul(2654435761) ^ (((kp >> 3) ^ kp).wrapping_mul(40503))) & 1023;
+                                vm.caches_dirty |= 1;
                                 vm.by_val_get[h as usize] = crate::abi::ByValEntry {
                                     shape_id: sh,
                                     key_str: kp,
@@ -932,27 +934,65 @@ fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
         && !hdr.is_frozen_cell()
         && !scope.vm_ref().shapes.is_frozen(hdr.extra)
         && !scope.vm_ref().shapes.is_immutable_proto(hdr.extra)
+        && !scope.vm_ref().shapes.is_dict(hdr.extra)
         && crate::es2024_ops::boxed_string_atom(scope.vm_ref(), obj_live, atom).is_none()
     {
         let shape_id = hdr.extra;
         let is_proto = scope.vm_ref().shapes.is_proto(shape_id);
-        if let Some(desc) = scope.vm_ref().shapes.lookup(shape_id, atom) {
+        let existing = scope.vm_ref().shapes.lookup(shape_id, atom);
+        if let Some(desc) = existing {
             if (desc.attrs & crate::shape::PROP_CONFIGURABLE) == 0 {
                 return Err(scope.vm().make_type_error("Cannot redefine property"));
+            }
+            if desc.attrs == crate::shape::PROP_DEFAULT {
+                let v_live = scope.get(h_val);
+                crate::object::put_own_prop_unchecked(scope.vm(), ptr, atom, v_live)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                if is_proto {
+                    scope.vm().shapes.bump_proto_epoch();
+                    scope.vm().sync_epoch_and_caches();
+                }
+                return Ok(scope.get(h_obj));
             }
         } else if scope.vm_ref().shapes.is_non_extensible(shape_id) {
             return Err(scope
                 .vm()
                 .make_type_error("Cannot define property, object is not extensible"));
+        } else {
+            let icap = hdr.aux() as u32;
+            let v_live = scope.get(h_val);
+            let proto = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto };
+            let can_cache_add = !is_proto
+                && scope.get(h_key).is_string()
+                && (proto.is_null()
+                    || !crate::object::has_prop_by_atom(scope.vm(), Value::from_object(proto), atom));
+            crate::object::put_own_prop_unchecked(scope.vm(), ptr, atom, v_live)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            if is_proto {
+                scope.vm().shapes.bump_proto_epoch();
+                scope.vm().sync_epoch_and_caches();
+            } else if can_cache_add {
+                let ptr_live = scope.get(h_obj).as_ptr().unwrap();
+                let key_ptr = scope.get(h_key).as_ptr().unwrap();
+                let new_sh = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr_live) as *const ibex_heap::ObjectCell)).header.extra };
+                if let Some(desc) = scope.vm_ref().shapes.lookup(new_sh, atom)
+                    && desc.slot < icap
+                    && !scope.vm_ref().shapes.is_dict(new_sh)
+                {
+                    let kp = key_ptr.raw();
+                    let h = (shape_id.wrapping_mul(2654435761) ^ (((kp >> 3) ^ kp).wrapping_mul(40503))) & 1023;
+                    let vm_mut = scope.vm();
+                    vm_mut.caches_dirty |= 2;
+                    vm_mut.by_val_put[h as usize] = crate::abi::ByValEntry {
+                        shape_id,
+                        key_str: key_ptr.raw(),
+                        slot_kind: (crate::abi::PIC_ADD_INLINE << 24) | (desc.slot & 0x00ff_ffff),
+                        new_shape_id: new_sh,
+                    };
+                }
+            }
+            return Ok(scope.get(h_obj));
         }
-        let v_live = scope.get(h_val);
-        crate::object::put_own_prop_unchecked(scope.vm(), ptr, atom, v_live)
-            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-        if is_proto {
-            scope.vm().shapes.bump_proto_epoch();
-            scope.vm().sync_epoch_and_caches();
-        }
-        return Ok(scope.get(h_obj));
     }
     let desc_ptr = crate::object::alloc_object_with_proto(scope.vm(), HeapPtr32::NULL, 4)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;

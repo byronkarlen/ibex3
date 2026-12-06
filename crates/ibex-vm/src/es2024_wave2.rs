@@ -1034,6 +1034,9 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
             let proto_clean = proto.is_null()
                 || (proto == vm.roots.intrinsics.object_proto && is_object_proto_for_in_clean(vm));
             if proto_clean {
+                if proto == vm.roots.intrinsics.object_proto {
+                    vm.state.for_in_clean_epoch = vm.shapes.proto_epoch;
+                }
                 let saved = vm.push_root(target);
                 let fast = crate::object_fast::fast_object_keys_values_entries(vm, saved, 0);
                 vm.pop_roots(saved);

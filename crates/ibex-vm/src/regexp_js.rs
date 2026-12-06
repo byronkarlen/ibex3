@@ -416,11 +416,15 @@ pub fn builtin_regexp_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
         let f_ptr = if f.is_string() { f.as_ptr().unwrap() } else { HeapPtr32::NULL };
         if let Some((compiled_id, flags)) = crate::iter_ops::resolve_regexp_lit_cached(vm, p_ptr, f_ptr)? {
             let saved = vm.push_root(p);
+            let f_root = vm.push_root(f);
             let ptr = vm
                 .alloc_gc(core::mem::size_of::<RegExpCell>())
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let src_live = vm.root_at(saved).as_ptr().unwrap();
+            let f_live = vm.root_at(f_root);
+            let f_live_ptr = if f_live.is_string() { f_live.as_ptr().unwrap() } else { HeapPtr32::NULL };
             vm.pop_roots(saved);
+            crate::object_fast::record_regexp_ctor_cache(vm, src_live, f_live_ptr, src_live, compiled_id, flags);
             let proto = vm.roots.intrinsics.regexp_proto;
             unsafe {
                 let cell = vm.heap.ptr_to_raw(ptr) as *mut RegExpCell;
@@ -1052,7 +1056,18 @@ pub fn string_replace_regexp(
                     return finish_regexp_builtin(vm, Err(e));
                 }
             };
-            out.push_str(&vm.format_value(res));
+            let res_str = if res.is_string() {
+                unsafe { heap_string_to_rust(&vm.heap, res.as_ptr().unwrap()) }
+            } else {
+                match crate::coerce::to_string_val(vm, res) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                }
+            };
+            out.push_str(&res_str);
         } else {
             out.push_str(&expand_replacement(&repl_str, &full_str, &compiled, &m, &u2b));
         }

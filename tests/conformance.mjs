@@ -535,6 +535,94 @@ let negSum = 0;
 for (let d = -5; d <= 5; d++) negSum += negMap[d];
 
 console.log(rxRes, rGet, pGetThrew, pSetThrew, pGood.n, frRes, hoRes, argOut, negSum);` },
+  { name: 'suite-b-fastpaths-parity', src: `"use strict";
+// 1. Class fields CreateDataProperty must not trigger inherited setter on proto
+let setterHit = 0;
+class BaseSetter { set f(v) { setterHit++; } }
+class SubField extends BaseSetter { f = 42; a=1; b=2; c=3; d=4; e=5; g=6; h=7; i=8; j=9; k=10; }
+const sf = new SubField();
+const cfOk = setterHit === 0 && sf.f === 42 && sf.k === 10;
+
+// 2. str+i32 and i32+str edge cases (-0, INT32_MIN, floats)
+const neg0 = -0;
+const addOk = ("x" + neg0) === "x0" && (neg0 + "y") === "0y" && ("n:" + (-2147483648)) === "n:-2147483648" && ("f:" + 1.5) === "f:1.5";
+
+// 3. mega_put across >4 shapes + frozen strict throw
+const mObjs = [{a:1,t:0},{b:1,t:0},{c:1,t:0},{d:1,t:0},{e:1,t:0},{f:1,t:0}];
+for (let r = 0; r < 3; r++) for (let i = 0; i < mObjs.length; i++) mObjs[i].t = i + r;
+const mf = Object.freeze({f:1, t:0});
+let mfThrew = false; try { mf.t = 9; } catch (e) { mfThrew = e instanceof TypeError; }
+const megaPutOk = mObjs[5].t === 7 && mfThrew;
+
+// 4. Array string idx, "length", arr[arr.length] append across capacities, non-writable index/length
+const ga = [];
+for (let i = 0; i < 40; i++) ga[ga.length] = i === 0 ? "s0" : i;
+const arrAppOk = ga.length === 40 && ga["0"] === "s0" && ga["39"] === 39 && ga["length"] === 40 && Object.prototype.hasOwnProperty.call(ga, "length") && Object.prototype.hasOwnProperty.call(ga, "39");
+const roA = [10, 20];
+Object.defineProperty(roA, "0", { writable: false });
+let roIdxThrew = false; try { roA[0] = 99; } catch (e) { roIdxThrew = e instanceof TypeError; }
+const roL = [1, 2];
+Object.defineProperty(roL, "length", { writable: false });
+let roLenThrew = false; try { roL[2] = 3; } catch (e) { roLenThrew = e instanceof TypeError; }
+
+// 5. String.replace zero-match /g lastIndex, Symbol callback throw, UTF-16 trim, AnchoredLiteralSet + Lookaround
+const rg = /zzz/g; rg.lastIndex = 5;
+const rep0 = "hello".replace(rg, "X");
+let symCbThrew = false; try { "abc".replace(/a/, () => Symbol("x")); } catch (e) { symCbThrew = e instanceof TypeError; }
+const u16 = "  \\u{1F600}abc  ";
+const trimOk = u16.trim() === "\\u{1F600}abc" && u16.trimStart() === "\\u{1F600}abc  " && u16.trimEnd() === "  \\u{1F600}abc" && "\\u{1F600}x".trim() === "\\u{1F600}x";
+const kwRe = /^(?:break|case|continue|return|function|const|class)$/;
+const kwOk = kwRe.test("return") && !kwRe.test("returns") && !kwRe.test("foo") && /^(?:(?!(?:[\\n\\r]))[\\x20-\\x7E])*$/.test("hello world") && !/^(?:(?!(?:[\\n\\r]))[\\x20-\\x7E])*$/.test("a\\nb");
+
+// 6. Proxy [[Get]] fast path + non-configurable non-writable invariant enforcement
+const symK = Symbol("k");
+const pTgt = { x: 10 };
+Object.defineProperty(pTgt, "fixed", { value: 77, writable: false, configurable: false });
+const pH = { get(t, k) { if (k === symK) return "sym!"; if (k === "fixed") return 88; return t[k]; } };
+const px = new Proxy(pTgt, pH);
+let pxSum = 0; for (let i = 0; i < 4; i++) pxSum += px.x;
+let pxInvThrew = false; try { void px.fixed; } catch (e) { pxInvThrew = e instanceof TypeError; }
+const pxOk = pxSum === 40 && px[symK] === "sym!" && pxInvThrew && ({})[symK] === undefined && [][symK] === undefined;
+
+// 7. Object.assign({}, frozenObj) & dictObj (>260 keys) + Object.isFrozen
+const big = {}; for (let i = 0; i < 80; i++) big["k" + i] = i;
+Object.freeze(big);
+const bigClone = Object.assign({}, big);
+bigClone.k0 = 999;
+const dict = {}; for (let i = 0; i < 270; i++) dict["d" + i] = i;
+Object.freeze(dict);
+const dictClone = Object.assign({}, dict);
+dictClone.d269 = 777;
+const assignOk = big.k0 === 0 && bigClone.k0 === 999 && bigClone.k79 === 79 && dict.d269 === 269 && dictClone.d269 === 777 && Object.isFrozen(big) && !Object.isFrozen(bigClone) && Object.isFrozen(dict) && !Object.isFrozen(dictClone) && !Object.isFrozen([1, 2]);
+
+// 8. Object.setPrototypeOf(obj, null) + proto-chain mutation invalidation
+const np = { a: 1 }; Object.setPrototypeOf(np, null);
+const p1 = { m() { return 1; } }; const p2 = { m() { return 2; } };
+const mid = Object.create(p1); const leaf = Object.create(mid);
+const beforeProto = leaf.m() + leaf.m();
+Object.setPrototypeOf(mid, p2);
+const afterProto = leaf.m() + leaf.m();
+const protoOk = Object.getPrototypeOf(np) === null && beforeProto === 2 && afterProto === 4;
+
+// 9. Object.prototype.toString plain object cache + mutable Symbol.toStringTag + arguments
+const toS = Object.prototype.toString;
+const plain1 = { a: 1 };
+const dynTag = { [Symbol.toStringTag]: undefined };
+const t1 = toS.call(plain1) + "|" + toS.call(plain1) + "|" + toS.call(dynTag);
+dynTag[Symbol.toStringTag] = "Later";
+const t2 = toS.call(dynTag);
+const argTag = (function() { return toS.call(arguments); })(1, 2);
+const toStrOk = t1 === "[object Object]|[object Object]|[object Object]" && t2 === "[object Later]" && argTag === "[object Arguments]";
+
+// 10. TypedArray.prototype.fill(0[, start]) + BigInt64Array TypeError
+const u32 = new Uint32Array([1, 2, 3, 4, 5]);
+u32.fill(0, 2);
+const u32b = new Uint32Array([9, 8, 7]);
+u32b.fill(0, -1);
+let biFillThrew = false; try { new BigInt64Array(2).fill(0); } catch (e) { biFillThrew = e instanceof TypeError; }
+const fillOk = u32.join(",") === "1,2,0,0,0" && u32b.join(",") === "9,8,0" && biFillThrew;
+
+console.log(cfOk, addOk, megaPutOk, arrAppOk, roIdxThrew, roLenThrew, rep0 === "hello" && rg.lastIndex === 0, symCbThrew, trimOk, kwOk, pxOk, assignOk, protoOk, toStrOk, fillOk);` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

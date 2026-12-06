@@ -121,9 +121,16 @@
                         goto L_call_getter_slow;
                     }
                 }
+            } else if ((meta & 0xffu) == CELL_PROXY) {
+                uint16_t kid = rd_u16(ip + 3);
+                if (kid < vm->num_mod_strings && vm->mod_strings[kid] != 0u) {
+                    slow_this = ov; slow_callee = PTAG_STRING | (uint64_t)vm->mod_strings[kid];
+                    slow_dst = dst; slow_ret_ip = ip + OP_LEN_GET_BY_ID; slow_argc = OP_LEN_GET_BY_ID;
+                    goto L_call_proxy_get_slow;
+                }
             } else {
                 uint64_t sv_val;
-                if (ibex_try_get_non_obj_cell(vm, cage, obj, ohdr, &ics[ip[5]], &sv_val)) {
+                if (ibex_try_get_non_obj_cell(vm, cage, obj, ohdr, rd_u16(ip + 3), &ics[ip[5]], &sv_val)) {
                     regs[dst] = sv_val;
                     NEXT_AT(ip + OP_LEN_GET_BY_ID);
                 }
@@ -133,6 +140,12 @@
             if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, &ics[ip[5]], &sv_val)
                 || (ics[ip[5]].entries[3].shape_id != 0u
                     && ibex_try_mega_get(vm, cage, NULL, 0u, SYNTH_SHAPE_STRING, rd_u16(ip + 3), &sv_val))) {
+                regs[dst] = sv_val;
+                NEXT_AT(ip + OP_LEN_GET_BY_ID);
+            }
+        } else if (ov < FIRST_TAG_BITS) {
+            uint64_t sv_val;
+            if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_NUMBER, &ics[ip[5]], &sv_val)) {
                 regs[dst] = sv_val;
                 NEXT_AT(ip + OP_LEN_GET_BY_ID);
             }
@@ -161,13 +174,20 @@
                     if (e[1].shape_id == sh) e += 1;
                     else if (e[2].shape_id == sh) e += 2;
                     else if (e[3].shape_id == sh) e += 3;
-                    else goto L_put_by_id_slow;
+                    else {
+                        if (e[3].shape_id != 0u
+                            && ibex_try_mega_put(vm, cage, obj_off, obj, meta, sh, rd_u16(ip + 3), vv)) {
+                            NEXT_AT(ip + OP_LEN_PUT_BY_ID);
+                        }
+                        goto L_put_by_id_slow;
+                    }
                 }
                 uint32_t kind = e->kind_epoch & 0xffu;
                 uint32_t sl = e->slot;
+                uint32_t aux_u32 = e->aux_u32;
                 uint32_t icap = meta >> 16;
                 if (kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW) {
-                    uint32_t rsl = (kind == PIC_OWN_INLINE) ? sl : (e->aux_u32 + sl);
+                    uint32_t rsl = (kind == PIC_OWN_INLINE) ? sl : (aux_u32 + sl);
                     if (__builtin_expect(rsl < icap, 1)) {
                         uint32_t sv = pack_sv(vm, fp, &cage, vv);
                         if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
@@ -192,7 +212,7 @@
                         }
                     }
                 } else if (kind == PIC_ADD_INLINE && __builtin_expect(sl < icap, 1)) {
-                    uint32_t new_sh = e->aux_u32;
+                    uint32_t new_sh = aux_u32;
                     uint32_t sv = pack_sv(vm, fp, &cage, vv);
                     if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
                     obj_off = (uint32_t)regs[obj_r];
@@ -280,6 +300,10 @@
                         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     }
                 }
+            } else if ((meta & 0xffu) == CELL_PROXY) {
+                slow_this = ov; slow_callee = kv; slow_dst = dst;
+                slow_ret_ip = ip + OP_LEN_GET_BY_VAL; slow_argc = OP_LEN_GET_BY_VAL;
+                goto L_call_proxy_get_slow;
             }
         } else if (((ov & PTAG_MASK) == PTAG_STRING) & (kv < UINT64_C(0x41e0000000000000))) {
             uint32_t idx;
@@ -323,7 +347,7 @@
             if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
                 uint32_t sh; memcpy(&sh, obj + 4, 4);
                 uint32_t kptr = (uint32_t)kv;
-                uint32_t h = ((sh * 2654435761u) ^ (kptr * 40503u)) & 1023u;
+                uint32_t h = ((sh * 2654435761u) ^ (((kptr >> 3) ^ kptr) * 40503u)) & 1023u;
                 ByValEntry *be = &vm->by_val_get[h];
                 if (__builtin_expect(be->shape_id == sh && be->key_str == kptr, 1)) {
                     uint32_t bk = be->slot_kind >> 24;
@@ -338,6 +362,27 @@
                         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     }
                 }
+            } else if ((meta & 0xffu) == CELL_ARRAY) {
+                uint64_t av;
+                if (ibex_try_get_arr_str_idx(vm, cage, obj, meta, kv, &av)) {
+                    regs[dst] = av;
+                    NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                }
+            } else if ((meta & 0xffu) == CELL_PROXY) {
+                slow_this = ov; slow_callee = kv; slow_dst = dst;
+                slow_ret_ip = ip + OP_LEN_GET_BY_VAL; slow_argc = OP_LEN_GET_BY_VAL;
+                goto L_call_proxy_get_slow;
+            }
+        } else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & ETAG_MASK) == ETAG_SYMBOL)) {
+            if (cage[(uint32_t)ov] == CELL_PROXY) {
+                slow_this = ov; slow_callee = kv; slow_dst = dst;
+                slow_ret_ip = ip + OP_LEN_GET_BY_VAL; slow_argc = OP_LEN_GET_BY_VAL;
+                goto L_call_proxy_get_slow;
+            }
+            uint64_t sv_v;
+            if (ibex_try_get_by_val_sym(vm, cage, ov, kv, &sv_v)) {
+                regs[dst] = sv_v;
+                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
             }
         }
     L_get_by_val_slow:
@@ -373,9 +418,7 @@
                     if (__builtin_expect(inline_ta_put(vm, cage, obj, meta, idx, vv), 1)) {
                         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                     }
-                } else if (kind == CELL_ARRAY && (meta & FLAG_FROZEN) == 0u) {
-                    uint32_t props_off; memcpy(&props_off, obj + 16, 4);
-                    if (props_off != 0u) { goto L_put_by_val_slow; }
+                } else if (kind == CELL_ARRAY && (meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u) {
                     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
                     if (__builtin_expect(st_off == 0u, 0)) { goto L_put_by_val_slow; }
                     uint16_t ek = (uint16_t)(meta >> 16);
@@ -407,6 +450,10 @@
                         }
                     }
                 }
+            } else if (idx == len && (meta & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == CELL_ARRAY) {
+                if (ibex_try_put_arr_append(vm, cage, (uint32_t)ov, obj, meta, len, vv)) {
+                    NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                }
             }
         } else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & PTAG_MASK) == PTAG_STRING)) {
             uint32_t obj_off = (uint32_t)ov;
@@ -415,7 +462,7 @@
             if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
                 uint32_t sh; memcpy(&sh, obj + 4, 4);
                 uint32_t kptr = (uint32_t)kv;
-                uint32_t h = ((sh * 2654435761u) ^ (kptr * 40503u)) & 255u;
+                uint32_t h = ((sh * 2654435761u) ^ (((kptr >> 3) ^ kptr) * 40503u)) & 1023u;
                 ByValEntry *be = &vm->by_val_put[h];
                 if (__builtin_expect(be->shape_id == sh && be->key_str == kptr, 1)) {
                     uint32_t sk = be->slot_kind;
@@ -434,6 +481,10 @@
                         check_write_barrier(vm, cage, obj_off, sv);
                         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                     }
+                }
+            } else if ((meta & 0xffu) == CELL_ARRAY && (meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u) {
+                if (ibex_try_put_arr_str_idx(vm, cage, obj, meta, kv, vv)) {
+                    NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                 }
             }
         }

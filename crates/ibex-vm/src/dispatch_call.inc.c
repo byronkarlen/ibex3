@@ -234,6 +234,12 @@
                 regs[dst] = pbr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
+        } else if (bid == 568u || bid == 502u || bid == 410u || bid == 170u || bid == 571u) {
+            uint64_t br;
+            if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
+                regs[dst] = br;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
         }
         PREP_SLOW(); vm->fuel_budget_left = budget;
         uint64_t r = ibex_slow_call_builtin(vm, bid, &regs[base], argc);
@@ -322,11 +328,13 @@
         uint8_t dst = ip[1];
         uint64_t ov = regs[ip[2]], callee_v = ETAG_UNDEFINED;
         if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[ip[5]], &callee_v), 0)) {
-            PREP_SLOW();
-            uint64_t ov_tmp = ov;
-            callee_v = ibex_slow_get_prop_for_call(vm, &ov_tmp, rd_u16(ip + 3), &ics[ip[5]]);
-            ov = ov_tmp;
-            CHECK_SLOW_STATUS();
+            if (!(ics[ip[5]].entries[3].shape_id != 0u && ibex_try_call_prop_mega_get(vm, cage, ov, rd_u16(ip + 3), &callee_v))) {
+                PREP_SLOW();
+                uint64_t ov_tmp = ov;
+                callee_v = ibex_slow_get_prop_for_call(vm, &ov_tmp, rd_u16(ip + 3), &ics[ip[5]]);
+                ov = ov_tmp;
+                CHECK_SLOW_STATUS();
+            }
         }
         TRY_CALL_CLOSURE(callee_v, ov, ip + OP_LEN_CALL_PROP0, dst, OP_LEN_CALL_PROP0, 0u, 0, {
             if (nregs == 1u) { new_regs[0] = ETAG_UNDEFINED; }
@@ -340,8 +348,13 @@
     }
 
     OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) {
+        uint64_t r;
+        if (__builtin_expect(ibex_try_new_rest_array_fast(vm, cage, fp, ip[2], &r), 1)) {
+            regs[ip[1]] = r;
+            NEXT_AT(ip + OP_LEN_NEW_REST_ARRAY);
+        }
         PREP_SLOW();
-        uint64_t r = ibex_slow_new_rest_array(vm, ip[2]);
+        r = ibex_slow_new_rest_array(vm, ip[2]);
         CHECK_SLOW_STATUS();
         regs[ip[1]] = r;
         NEXT_AT(ip + OP_LEN_NEW_REST_ARRAY);

@@ -6,7 +6,7 @@
 
 use crate::abi::{
     PIC_ABSENT, PIC_ADD_INLINE, PIC_OWN_INLINE, PIC_OWN_OVERFLOW, PIC_PROTO_INLINE,
-    PIC_PROTO_OVERFLOW, Pic4, PicEntry, SYNTH_SHAPE_FUNCTION,
+    PIC_PROTO_OVERFLOW, Pic4, PicEntry,
 };
 use crate::shape::{
     PROP_ACCESSOR, PROP_CONFIGURABLE, PROP_DEFAULT, PROP_WRITABLE, SHAPE_FLAG_IS_PROTO,
@@ -163,39 +163,7 @@ pub fn alloc_object_with_proto(
     Ok(ptr)
 }
 
-/// Allocate a `NativeFnCell` backed by a builtin ID.
-pub fn alloc_native_fn(
-    vm: &mut Vm,
-    builtin_id: u32,
-    name: &str,
-    bound_cap: u32,
-) -> Result<HeapPtr32, OutOfMemory> {
-    let mut scope = vm.root_scope();
-    let name_ptr = scope.vm().alloc_str(name)?;
-    let h_name = scope.root(Value::from_string(name_ptr));
-    let ptr = scope.vm().alloc_gc(core::mem::size_of::<NativeFnCell>())?;
-    let name_live = scope.get_ptr(h_name);
-    let vm = scope.vm();
-    let fproto = vm.roots.intrinsics.function_proto;
-    unsafe {
-        let cell = vm.heap.ptr_to_raw(ptr) as *mut NativeFnCell;
-        (*cell).header = CellHeader::new(CellKind::NativeFn, 0, 0, builtin_id);
-        (*cell).proto = fproto;
-        (*cell).bound_cap = bound_cap;
-        (*cell).props = HeapPtr32::NULL;
-        (*cell).name_str = name_live;
-    }
-    Ok(ptr)
-}
-
-/// Freeze an intrinsic object/function recursively with `FLAG_FROZEN | FLAG_IMMUTABLE_PROTO`
-/// on cell headers AND `SHAPE_FLAG_IMMUTABLE_PROTO | SHAPE_FLAG_FROZEN` on shapes, including
-/// all reachable `[[Prototype]]` ancestors and accessors.
-///
-/// @ref LLP 0006.005#phase-0-prerequisites-two-live-lockdown-gaps-in-ibex3-fix-first — header freeze on intrinsics
-pub fn freeze_intrinsic(vm: &mut Vm, ptr: HeapPtr32) {
-    crate::lockdown::freeze_intrinsic(vm, ptr);
-}
+pub use crate::pic_cache::{alloc_native_fn, freeze_intrinsic};
 
 /// Read an own slot by slot index (handles inline and overflow storage).
 #[inline]
@@ -436,7 +404,13 @@ pub fn put_own_prop_with_attrs(
         write_own_slot(scope.vm(), obj_ptr, slot, val)?;
         let obj_live = scope.get_ptr(h_obj);
         let vm = scope.vm();
-        unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.extra = new_shape; }
+        unsafe {
+            let cell = vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell;
+            (*cell).header.extra = new_shape;
+            if (attrs & crate::shape::PROP_CONFIGURABLE) == 0 {
+                (*cell).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG;
+            }
+        }
         if is_proto { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
         Ok(())
     } else {
@@ -456,7 +430,11 @@ pub fn put_own_prop_with_attrs(
         write_own_slot(scope.vm(), obj_ptr, next_slot, val)?;
         let obj_live = scope.get_ptr(h_obj);
         let vm = scope.vm();
-        unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.extra = dict_id; }
+        unsafe {
+            let cell = vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell;
+            (*cell).header.extra = dict_id;
+            (*cell).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG;
+        }
         if is_proto { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
         Ok(())
     }
@@ -493,6 +471,7 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
     match hdr.kind() {
         Some(CellKind::Object) => {
             let old_shape = hdr.extra;
+            let old_proto = unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *const ObjectCell)).proto };
             unsafe {
                 (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ObjectCell)).proto = new_proto;
             }
@@ -505,8 +484,10 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
             unsafe {
                 (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ObjectCell)).header.extra = new_shape;
             }
-            vm.shapes.bump_proto_epoch();
-            vm.sync_epoch_and_caches();
+            if vm.shapes.is_proto(old_shape) || (old_proto != new_proto && new_shape == old_shape) {
+                vm.shapes.bump_proto_epoch();
+                vm.sync_epoch_and_caches();
+            }
         }
         Some(
             CellKind::Closure
@@ -562,7 +543,7 @@ pub fn get_prop_result(
         return lookup_proto_chain(vm, receiver, sp, atom, pic, crate::abi::SYNTH_SHAPE_STRING);
     }
     if receiver.is_number() {
-        return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.number_proto, atom, None, 0);
+        return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.number_proto, atom, pic, crate::abi::SYNTH_SHAPE_NUMBER);
     }
     if receiver.is_bool() {
         return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.boolean_proto, atom, None, 0);
@@ -642,7 +623,24 @@ pub fn get_prop_result(
             {
                 return Ok(array_get(vm, ptr, i as usize));
             }
-            let synth = if arr_props.is_null() && arr_proto == vm.roots.intrinsics.array_proto { crate::abi::SYNTH_SHAPE_ARRAY } else { 0 };
+            let synth = if arr_proto == vm.roots.intrinsics.array_proto {
+                if arr_props.is_null() {
+                    crate::abi::SYNTH_SHAPE_ARRAY
+                } else {
+                    let ph_sh = unsafe { (*(vm.heap.ptr_to_raw(arr_props) as *const ObjectCell)).header.extra };
+                    if !vm.shapes.is_dict(ph_sh)
+                        && ph_sh < 0x8000_0000
+                        && atom != vm.wk.proto_key
+                        && crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)).is_none()
+                    {
+                        ph_sh | 0x8000_0000
+                    } else {
+                        0
+                    }
+                }
+            } else {
+                0
+            };
             lookup_proto_chain(vm, receiver, arr_proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::TypedArray) => crate::typed_array_es2024::ta_get_prop(vm, receiver, ptr, atom, pic),
@@ -697,7 +695,7 @@ pub fn get_prop_result(
             if let Some(v) = crate::descriptor::fn_implicit_prop(vm, ptr, kind, atom) {
                 return Ok(v);
             }
-            let synth = if fn_props.is_null() && fn_proto == vm.roots.intrinsics.function_proto { SYNTH_SHAPE_FUNCTION } else { 0 };
+            let synth = crate::object_fast::fn_props_synth_shape(vm, fn_props, fn_proto, atom);
             lookup_proto_chain(vm, receiver, fn_proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::RegExp) => {
@@ -1445,7 +1443,9 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
         sh.prop_count = max_slot;
     }
     unsafe {
-        (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ObjectCell)).header.extra = dict_id;
+        let cell = vm.heap.ptr_to_raw(obj_ptr) as *mut ObjectCell;
+        (*cell).header.extra = dict_id;
+        (*cell).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG;
     }
     let _ = write_own_slot(vm, obj_ptr, desc.slot, Value::EMPTY);
     if matches!(hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn)) {
@@ -1458,24 +1458,6 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
     true
 }
 
-#[inline]
-pub(crate) fn insert_pic(pic: &mut Pic4, entry: PicEntry) {
-    for e in &mut pic.entries {
-        if e.shape_id == entry.shape_id || e.shape_id == 0 {
-            *e = entry;
-            return;
-        }
-    }
-    // 4-entry PIC full: leave first 4 shapes cached (megamorphic falls through cleanly).
-}
-
-// ============================================================================
-// JS Coercions & Equality
-// ============================================================================
-
-#[inline(always)]
-pub fn to_int32(n: f64) -> i32 {
-    crate::simd::to_int32(n)
-}
-
+pub(crate) use crate::pic_cache::insert_pic;
+pub use crate::pic_cache::to_int32;
 pub use crate::object_fast::{js_abstract_eq, js_strict_eq, value_to_array_index, value_to_number};

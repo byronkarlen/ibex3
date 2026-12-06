@@ -43,6 +43,7 @@ pub mod iter_ops;
 pub mod json;
 pub mod json_stringify;
 pub mod lockdown;
+pub(crate) mod pic_cache;
 pub mod modules_rt;
 pub mod object;
 pub mod object_es2024;

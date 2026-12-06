@@ -84,6 +84,7 @@ pub(crate) struct ExecScratch {
     bt: Vec<BtEntry>,
     bt_caps: Vec<usize>,
     bt_prog: Vec<usize>,
+    sub_pool: Option<Box<ExecScratch>>,
 }
 
 impl ExecScratch {
@@ -94,6 +95,7 @@ impl ExecScratch {
             bt: Vec::with_capacity(32),
             bt_caps: Vec::with_capacity(num_cap_slots * 8),
             bt_prog: Vec::with_capacity(num_prog_slots * 8),
+            sub_pool: None,
         }
     }
 
@@ -104,6 +106,7 @@ impl ExecScratch {
         self.bt.clear();
         self.bt_caps.clear();
         self.bt_prog.clear();
+        self.sub_pool = None;
         if self.bt.capacity() > 4096 {
             self.bt.shrink_to(256);
         }
@@ -1355,25 +1358,37 @@ impl CompiledRegExp {
                 }
                 Op::Lookaround(sub_id, positive, behind) => {
                     let sub = &self.sub_progs[*sub_id as usize];
-                    let mut sub_scratch =
-                        ExecScratch::new(self.num_captures * 2, self.num_progress_slots);
-                    sub_scratch.caps.copy_from_slice(&scratch.caps);
-                    let hit = self.exec_ops(
-                        &sub.ops,
-                        input,
-                        sp,
-                        *behind,
-                        &mut sub_scratch,
-                        steps_left,
-                    )?;
-                    if hit == *positive {
-                        if *positive {
-                            scratch.caps.copy_from_slice(&sub_scratch.caps);
+                    if !*behind && !unicode_utf16 && sub.ops.len() == 2 && matches!(sub.ops[1], Op::Match) {
+                        let quick = match sub.ops[0] {
+                            Op::Lit(u) => Some(sp < len && units_eq(input.unit(sp), u, icase, unicode)),
+                            Op::Class(cid) => Some(sp < len && self.classes[cid as usize].matches(input.unit(sp), icase)),
+                            _ => None,
+                        };
+                        if let Some(hit) = quick {
+                            if *steps_left == 0 { return Err(RegExpError::BudgetExceeded); }
+                            *steps_left -= 1;
+                            if hit == *positive { pc += 1; true } else { false }
+                        } else {
+                            let mut sub_s = scratch.sub_pool.take().unwrap_or_default();
+                            sub_s.prepare(cap_len, prog_len);
+                            sub_s.caps.copy_from_slice(&scratch.caps);
+                            let res = self.exec_ops(&sub.ops, input, sp, false, &mut sub_s, steps_left);
+                            let hit = match res {
+                                Ok(h) => { if h && *positive { scratch.caps.copy_from_slice(&sub_s.caps); } scratch.sub_pool = Some(sub_s); h }
+                                Err(e) => { scratch.sub_pool = Some(sub_s); return Err(e); }
+                            };
+                            if hit == *positive { pc += 1; true } else { false }
                         }
-                        pc += 1;
-                        true
                     } else {
-                        false
+                        let mut sub_s = scratch.sub_pool.take().unwrap_or_default();
+                        sub_s.prepare(cap_len, prog_len);
+                        sub_s.caps.copy_from_slice(&scratch.caps);
+                        let res = self.exec_ops(&sub.ops, input, sp, *behind, &mut sub_s, steps_left);
+                        let hit = match res {
+                            Ok(h) => { if h && *positive { scratch.caps.copy_from_slice(&sub_s.caps); } scratch.sub_pool = Some(sub_s); h }
+                            Err(e) => { scratch.sub_pool = Some(sub_s); return Err(e); }
+                        };
+                        if hit == *positive { pc += 1; true } else { false }
                     }
                 }
             };

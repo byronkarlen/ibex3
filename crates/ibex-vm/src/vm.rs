@@ -161,8 +161,11 @@ pub struct Vm {
     pub symbols: SymbolTable,
     pub state: StateBox,
     pub by_val_get: Box<[ByValEntry; 1024]>,
-    pub by_val_put: Box<[ByValEntry; 256]>,
+    pub by_val_put: Box<[ByValEntry; 1024]>,
     pub mega_get: Box<[crate::abi::MegaGetEntry; 4096]>,
+    pub mega_put: Box<[crate::abi::MegaGetEntry; 1024]>,
+    pub regexp_ctor_cache: Box<[crate::abi::RegExpCtorEntry; 256]>,
+    pub for_in_cache: Box<[crate::abi::ForInCacheEntry; 64]>,
     pub priv_brand_cache: Box<[crate::abi::PrivBrandEntry; 64]>,
     pub(crate) caches_dirty: u8,
     pub obj_to_str_atoms: [u32; 8],
@@ -255,8 +258,11 @@ impl Vm {
         let gc_stress = if heap.gc_stress { 1 } else { 0 };
 
         let mut by_val_get = Box::new([ByValEntry::default(); 1024]);
-        let mut by_val_put = Box::new([ByValEntry::default(); 256]);
+        let mut by_val_put = Box::new([ByValEntry::default(); 1024]);
         let mut mega_get = Box::new([crate::abi::MegaGetEntry::default(); 4096]);
+        let mut mega_put = Box::new([crate::abi::MegaGetEntry::default(); 1024]);
+        let mut regexp_ctor_cache = Box::new([crate::abi::RegExpCtorEntry::default(); 256]);
+        let mut for_in_cache = Box::new([crate::abi::ForInCacheEntry::default(); 64]);
         let mut priv_brand_cache = Box::new([crate::abi::PrivBrandEntry::default(); 64]);
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
         let ascii_chars_ptr = ascii_chars.as_ptr();
@@ -340,6 +346,19 @@ impl Vm {
             cap_fast_entries: core::ptr::null(),
             num_cap_fast: 0,
             cage_size: u32::try_from(heap.cage_len()).unwrap_or(u32::MAX),
+            mega_put: mega_put.as_mut_ptr(),
+            regexp_ctor_cache: regexp_ctor_cache.as_mut_ptr(),
+            regexp_replace_valid_epoch: 0,
+            pad3: 0,
+            proxy_get_shapes: [0; 4],
+            proxy_get_slots: [0; 4],
+            for_in_cache: for_in_cache.as_mut_ptr(),
+            for_in_clean_epoch: 0,
+            args_cache_epoch: 0,
+            args_iter_sv: 0,
+            args_callee_sv: 0,
+            args_shapes: [0; 9],
+            pad4: 0,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -389,6 +408,9 @@ impl Vm {
             by_val_get,
             by_val_put,
             mega_get,
+            mega_put,
+            regexp_ctor_cache,
+            for_in_cache,
             priv_brand_cache,
             caches_dirty: 0,
             obj_to_str_atoms: [0; 8],
@@ -779,19 +801,7 @@ impl Vm {
     /// Populate the 4096-entry megamorphic `GetById` cache from a resolved `PicEntry`.
     #[inline]
     pub(crate) fn record_mega_get(&mut self, mod_str_id: u32, e: crate::abi::PicEntry) {
-        if e.shape_id != 0 && (e.shape_id < 0xffffff00 || e.shape_id == crate::abi::SYNTH_SHAPE_STRING) {
-            let mkey = (self.state.cur_module_id << 16) | mod_str_id;
-            let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 4095;
-            self.caches_dirty |= 4;
-            self.mega_get[h as usize] = crate::abi::MegaGetEntry {
-                shape_id: e.shape_id,
-                mod_key: mkey,
-                aux_u32: e.aux_u32,
-                slot: e.slot,
-                kind_epoch: e.kind_epoch,
-                pad: 0,
-            };
-        }
+        crate::object_fast::record_mega_get_impl(self, mod_str_id, e);
     }
 
     #[inline]
@@ -802,35 +812,14 @@ impl Vm {
     /// Return (and cache in GC-traced `roots.atoms.cells`) a pointer-stable heap string for `atom`.
     #[inline]
     pub fn get_atom_str_cell(&mut self, atom: u32) -> Result<HeapPtr32, OutOfMemory> {
-        let idx = atom as usize;
-        if let Some(&p) = self.roots.atoms.cells.get(idx)
-            && !p.is_null()
-        {
-            return Ok(p);
-        }
-        let s = self.roots.atoms.get_str(atom).to_owned();
-        let p = self.alloc_str(&s)?;
-        if idx < self.roots.atoms.cells.len() {
-            self.roots.atoms.cells[idx] = p;
-        }
-        Ok(p)
+        crate::object_fast::get_atom_str_cell_impl(self, atom)
     }
 
-    /// Charge any pending `AtomTable`, `ShapeTable`, and `SymbolTable` growth to `Heap::charge_aux`, latching `DISPATCH_OOM` on failure.
     #[inline]
     pub(crate) fn sync_atom_aux_bytes(&mut self) -> Result<(), OutOfMemory> {
-        self.roots
-            .atoms
-            .sync_to_heap(&mut self.heap)
-            .inspect_err(|_| {
-                self.state.status = DISPATCH_OOM;
-            })?;
-        self.shapes.sync_to_heap(&mut self.heap).inspect_err(|_| {
-            self.state.status = DISPATCH_OOM;
-        })?;
-        self.symbols.sync_to_heap(&mut self.heap).inspect_err(|_| {
-            self.state.status = DISPATCH_OOM;
-        })
+        self.roots.atoms.sync_to_heap(&mut self.heap).inspect_err(|_| { self.state.status = DISPATCH_OOM; })?;
+        self.shapes.sync_to_heap(&mut self.heap).inspect_err(|_| { self.state.status = DISPATCH_OOM; })?;
+        self.symbols.sync_to_heap(&mut self.heap).inspect_err(|_| { self.state.status = DISPATCH_OOM; })
     }
 
     /// GC-safe allocation synchronized with `VmState`.
@@ -1338,7 +1327,9 @@ impl Vm {
         self.state.cur_ip = code_ptr;
         self.state.status = DISPATCH_OK;
         self.state.vm_ptr = (self as *mut Vm) as *mut core::ffi::c_void;
-        self.activate_module(mod_id);
+        if self.active_module != mod_id || self.state.funcs.is_null() {
+            self.activate_module(mod_id);
+        }
         self.sync_state_from_heap();
 
         if prev_active > 0 {
@@ -1378,7 +1369,9 @@ impl Vm {
             self.state.entry_fp = prev_entry_fp;
             self.state.fp = prev_fp;
             self.state.cur_ip = prev_cur_ip;
-            self.activate_module(prev_mod);
+            if self.active_module != prev_mod {
+                self.activate_module(prev_mod);
+            }
             if self.overdraw_exceeded {
                 self.state.status = DISPATCH_BUDGET;
             } else if prev_active > 0 && self.take_fuel_slice() == 0 {
@@ -1453,7 +1446,9 @@ impl Vm {
         self.state.entry_fp = prev_entry_fp;
         self.state.fp = prev_fp;
         self.state.cur_ip = prev_cur_ip;
-        self.activate_module(prev_mod);
+        if self.active_module != prev_mod {
+            self.activate_module(prev_mod);
+        }
         if prev_active > 0 {
             if status == DISPATCH_BUDGET || self.overdraw_exceeded {
                 self.state.status = DISPATCH_BUDGET;

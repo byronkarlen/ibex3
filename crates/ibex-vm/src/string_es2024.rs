@@ -124,10 +124,24 @@ pub fn alloc_utf16_units(vm: &mut Vm, units: &[u16]) -> Result<ibex_value::HeapP
             .alloc_ascii_owned(bytes)
             .map_err(|_| vm.make_range_error("oom"));
     }
-    let mut raw = Vec::with_capacity(units.len() * 2);
-    for &u in units {
-        raw.extend_from_slice(&u.to_le_bytes());
-    }
+    #[cfg(target_endian = "little")]
+    let raw = {
+        let byte_len = units.len() * 2;
+        let mut raw = Vec::with_capacity(byte_len);
+        unsafe {
+            core::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, raw.as_mut_ptr(), byte_len);
+            raw.set_len(byte_len);
+        }
+        raw
+    };
+    #[cfg(not(target_endian = "little"))]
+    let raw = {
+        let mut raw = Vec::with_capacity(units.len() * 2);
+        for &u in units {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        raw
+    };
     vm.alloc_utf16_raw(raw)
         .map_err(|_| vm.make_range_error("oom"))
 }
@@ -141,6 +155,12 @@ pub fn value_to_utf16_units(vm: &mut Vm, v: Value) -> Result<Vec<u16>, Value> {
         let len = utf16_len as usize;
         let mut out = Vec::with_capacity(len);
         if is_two_byte {
+            #[cfg(target_endian = "little")]
+            unsafe {
+                core::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr() as *mut u8, len * 2);
+                out.set_len(len);
+            }
+            #[cfg(not(target_endian = "little"))]
             for i in 0..len {
                 out.push(u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]));
             }
@@ -424,13 +444,50 @@ pub fn builtin_string_pad(
     Ok(Value::from_string(sp))
 }
 
-/// ES2024 `trimStart` (`dir = 1`) / `trimEnd` (`dir = 2`) using exact ES2024 whitespace.
+/// ES2024 `trimStart` (`is_start = true`) / `trimEnd` (`is_start = false`) using exact ES2024 whitespace.
 pub fn builtin_string_trim_end_or_start(
     vm: &mut Vm,
     is_start: bool,
     this_val: Value,
 ) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, if is_start { "trimStart" } else { "trimEnd" })?;
+    if this_val.is_string() {
+        let ptr = this_val.as_ptr().unwrap();
+        let (raw, is_two_byte, utf16_len, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
+        let len = utf16_len as usize;
+        let mut start = 0usize;
+        let mut end = len;
+        let unit_at = |i: usize| -> u16 {
+            if is_two_byte {
+                u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]])
+            } else {
+                raw[i] as u16
+            }
+        };
+        if is_start {
+            while start < end && char::from_u32(unit_at(start) as u32).is_some_and(is_js_ws) {
+                start += 1;
+            }
+        } else {
+            while end > start && char::from_u32(unit_at(end - 1) as u32).is_some_and(is_js_ws) {
+                end -= 1;
+            }
+        }
+        if start == 0 && end == len {
+            return Ok(this_val);
+        }
+        if start == end {
+            let p = vm.get_empty_str().map_err(|_| vm.make_range_error("oom"))?;
+            return Ok(Value::from_string(p));
+        }
+        return crate::string_ops::string_slice(
+            vm,
+            this_val,
+            Value::from_f64(start as f64),
+            Value::from_f64(end as f64),
+            true,
+        );
+    }
     let s = to_string_val(vm, this_val)?;
     let trimmed = if is_start {
         s.trim_start_matches(is_js_ws)
@@ -558,22 +615,11 @@ pub fn builtin_string_replace(
     require_coercible_str(vm, this_val, "replace")?;
     let search = args.first().copied().unwrap_or(Value::UNDEFINED);
     let repl = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    // Sound ES2024 fast path: plain string + plain unmodified RegExp + plain string replacement.
     if this_val.is_string()
-        && repl.is_string()
-        && crate::regexp_js::is_regexp(vm, search)
-        && crate::object_fast::is_regexp_proto_clean(vm)
+        && (repl.is_string() || crate::proxy::is_callable(vm, repl))
+        && crate::regexp_es2024::is_plain_fast_regexp_replace(vm, search)
     {
-        let re_ptr = search.as_ptr().unwrap();
-        let fast_ok = unsafe {
-            let c = &*(vm.heap.ptr_to_raw(re_ptr) as *const ibex_heap::RegExpCell);
-            c.proto == vm.roots.intrinsics.regexp_proto
-                && c.props.is_null()
-                && ((c.flags & crate::regexp::FLAG_Y) == 0 || c.last_index.as_smi().is_some())
-        };
-        if fast_ok {
-            return crate::regexp_js::string_replace_regexp(vm, this_val, search, repl, false);
-        }
+        return crate::regexp_js::string_replace_regexp(vm, this_val, search, repl, false);
     }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);

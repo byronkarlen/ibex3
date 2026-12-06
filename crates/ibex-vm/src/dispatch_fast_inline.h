@@ -413,4 +413,94 @@ IBEX_ALWAYS_INLINE int ibex_try_call_dataview_fast(
     return 0;
 }
 
+extern int ibex_try_add_str_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t a,
+    uint64_t b,
+    uint64_t *out_val
+);
+
+extern int ibex_try_regexp_lit_test_fast(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t pat_v,
+    uint64_t flg_v,
+    uint64_t inp_v,
+    uint64_t *out_val
+);
+
+extern int ibex_try_new_rest_array_fast(
+    VmState *vm,
+    uint8_t *cage,
+    const CallFrame *fp,
+    uint32_t start,
+    uint64_t *out_val
+);
+
+extern int ibex_try_call_builtin_extra(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t bid,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_val
+);
+int ibex_try_ta_fill_zero_fast(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t this_v,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+);
+int ibex_try_put_arr_append(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t arr_off,
+    uint8_t *obj,
+    uint32_t meta,
+    uint32_t len,
+    uint64_t vv
+);
+
+/* Parse canonical 1-byte ASCII non-negative array index ("0", "1".."9999999"). */
+IBEX_ALWAYS_INLINE int parse_ascii_arr_idx(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t kv,
+    uint32_t *out_idx
+) {
+    const uint8_t *sc = cage + (uint32_t)kv;
+    uint32_t sm; memcpy(&sm, sc, 4);
+    const uint8_t *sd; uint32_t sl, sb;
+    if ((sm & FLAG_TWO_BYTE) != 0u || !str_raw_view(vm, cage, sc, sm, &sd, &sl, &sb) || sl == 0u || sl > 7u) {
+        return 0;
+    }
+    uint8_t c0 = sd[0];
+    if (c0 < (uint8_t)'0' || c0 > (uint8_t)'9') return 0;
+    if (sl == 1u) { *out_idx = (uint32_t)(c0 - (uint8_t)'0'); return 1; }
+    if (c0 == (uint8_t)'0') return 0;
+    uint32_t v = (uint32_t)(c0 - (uint8_t)'0');
+    for (uint32_t _i = 1u; _i < sl; _i++) {
+        uint8_t c = sd[_i];
+        if (c < (uint8_t)'0' || c > (uint8_t)'9') return 0;
+        v = v * 10u + (uint32_t)(c - (uint8_t)'0');
+    }
+    *out_idx = v;
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE int inline_short_ascii_concat(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t a,
+    uint64_t b,
+    uint64_t *out_val
+) {
+    if (__builtin_expect(vm->gc_stress != 0u, 0)) return 0;
+    if (((a & PTAG_MASK) != PTAG_STRING) & ((b & PTAG_MASK) != PTAG_STRING)) return 0;
+    return ibex_try_add_str_fast(vm, cage, a, b, out_val);
+}
+
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */

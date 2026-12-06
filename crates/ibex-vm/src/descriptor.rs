@@ -138,17 +138,13 @@ pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
     let hdr = unsafe { *(raw as *const CellHeader) };
     unsafe { (*(raw as *mut CellHeader)).meta |= FLAG_FROZEN; }
     if hdr.kind() == Some(CellKind::Object) {
-        let need_bump = vm.shapes.is_proto(hdr.extra) || vm.shapes.is_dict(hdr.extra);
+        let need_bump = vm.shapes.is_proto(hdr.extra);
         let new_shape = vm.shapes.derive_with_attrs_cleared(
             hdr.extra,
             SHAPE_FLAG_FROZEN | SHAPE_FLAG_SEALED | SHAPE_FLAG_NON_EXTENSIBLE,
             PROP_WRITABLE | PROP_CONFIGURABLE,
         );
-        unsafe {
-            let obj = vm.heap.ptr_to_raw(ptr) as *mut ObjectCell;
-            (*obj).header.extra = new_shape;
-            (*obj).header.meta |= ibex_heap::FLAG_NON_EXTENSIBLE;
-        }
+        unsafe { let obj = vm.heap.ptr_to_raw(ptr) as *mut ObjectCell; (*obj).header.extra = new_shape; (*obj).header.meta |= ibex_heap::FLAG_NON_EXTENSIBLE | ibex_heap::FLAG_OBJ_NON_CONFIG; }
         if need_bump {
             vm.shapes.bump_proto_epoch();
             vm.sync_epoch_and_caches();
@@ -178,14 +174,14 @@ fn apply_integrity_flags(vm: &mut Vm, ptr: HeapPtr32, set_flags: u16, clear_attr
         return;
     };
     let thdr = unsafe { *(vm.heap.ptr_to_raw(target) as *const CellHeader) };
-    let need_bump = vm.shapes.is_proto(thdr.extra) || vm.shapes.is_dict(thdr.extra);
+    let need_bump = vm.shapes.is_proto(thdr.extra);
     let new_shape = vm.shapes.derive_with_attrs_cleared(thdr.extra, set_flags, clear_attrs);
     unsafe {
+        if hdr.kind() == Some(CellKind::Array) { (*(vm.heap.ptr_to_raw(ptr) as *mut ArrayCell)).header.meta |= ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS; }
         let cell = vm.heap.ptr_to_raw(target) as *mut ObjectCell;
         (*cell).header.extra = new_shape;
-        if (set_flags & SHAPE_FLAG_NON_EXTENSIBLE) != 0 {
-            (*cell).header.meta |= ibex_heap::FLAG_NON_EXTENSIBLE;
-        }
+        if (set_flags & SHAPE_FLAG_NON_EXTENSIBLE) != 0 { (*cell).header.meta |= ibex_heap::FLAG_NON_EXTENSIBLE; }
+        if (set_flags & (SHAPE_FLAG_SEALED | SHAPE_FLAG_FROZEN)) != 0 || (clear_attrs & PROP_CONFIGURABLE) != 0 { (*cell).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG; }
     }
     if need_bump {
         vm.shapes.bump_proto_epoch();
@@ -420,9 +416,7 @@ pub(crate) fn add_own_prop_with_attrs(
         write_own_slot(vm, obj_ptr, slot, vm.root_at(val_r))
             .map_err(|_| vm.make_range_error("Out of memory"))?;
         let obj_live = vm.root_at(obj_root).as_ptr().unwrap();
-        unsafe {
-            (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.extra = new_shape;
-        }
+        unsafe { let c = vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell; (*c).header.extra = new_shape; if (attrs & PROP_CONFIGURABLE) == 0 { (*c).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG; } }
     } else {
         let keys = vm.shapes.own_keys_in_order(shape_id);
         let mut flags = vm.shapes.get(shape_id).flags;
@@ -452,9 +446,7 @@ pub(crate) fn add_own_prop_with_attrs(
         write_own_slot(vm, obj_ptr, next_slot, vm.root_at(val_r))
             .map_err(|_| vm.make_range_error("Out of memory"))?;
         let obj_live = vm.root_at(obj_root).as_ptr().unwrap();
-        unsafe {
-            (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.extra = dict_id;
-        }
+        unsafe { let c = vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell; (*c).header.extra = dict_id; (*c).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG; }
     }
     vm.pop_roots(val_r);
     if is_proto {
@@ -591,6 +583,7 @@ pub fn builtin_define_property(
                 vm.pop_roots(r_old);
             }
             let arr_live = vm.root_at(saved).as_ptr().unwrap();
+            unsafe { (*(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell)).header.meta |= ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS; }
             if array_len(vm, arr_live) <= idx {
                 array_set_length(vm, arr_live, (idx + 1) as u32).map_err(|_| {
                     vm.pop_roots(saved);
@@ -834,9 +827,7 @@ pub fn builtin_define_property(
                 let new_sh = vm
                     .shapes
                     .derive_with_updated_attr(cur_sh, atom, new_attrs, extra);
-                unsafe {
-                    (*(vm.heap.ptr_to_raw(tgt_live) as *mut ObjectCell)).header.extra = new_sh;
-                }
+                unsafe { let c = vm.heap.ptr_to_raw(tgt_live) as *mut ObjectCell; (*c).header.extra = new_sh; (*c).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG; }
                 if is_proto {
                     vm.shapes.bump_proto_epoch();
                     vm.sync_epoch_and_caches();

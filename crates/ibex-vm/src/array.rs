@@ -183,7 +183,7 @@ pub fn array_delete(vm: &mut Vm, arr_ptr: HeapPtr32, idx: usize) -> Result<bool,
         let arr = &mut *(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell);
         arr.header = CellHeader::new(
             CellKind::Array,
-            0,
+            arr.header.flags(),
             ElementsKind::HoleyValues as u16,
             arr.header.extra,
         );
@@ -302,7 +302,7 @@ fn array_transition_double_to_values(
     let st_live = vm.root_at(saved + 1).as_ptr().unwrap();
     unsafe {
         let arr = &mut *(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell);
-        arr.header = CellHeader::new(CellKind::Array, 0, new_kind as u16, arr.header.extra);
+        arr.header = CellHeader::new(CellKind::Array, arr.header.flags(), new_kind as u16, arr.header.extra);
         arr.storage = st_live;
     }
     vm.heap.write_barrier_ptr(arr_live, st_live);
@@ -426,7 +426,7 @@ pub fn array_set(
                     let new_len = arr.header.extra.max((idx + 1) as u32);
                     arr.header = CellHeader::new(
                         CellKind::Array,
-                        0,
+                        arr.header.flags() | ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS,
                         ElementsKind::HoleyValues as u16,
                         new_len,
                     );
@@ -492,7 +492,7 @@ pub fn array_set(
             if idx > arr.header.extra as usize {
                 arr.header = CellHeader::new(
                     CellKind::Array,
-                    0,
+                    arr.header.flags(),
                     ElementsKind::HoleyValues as u16,
                     (idx + 1) as u32,
                 );

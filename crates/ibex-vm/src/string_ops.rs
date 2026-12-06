@@ -1139,6 +1139,25 @@ pub fn string_trim(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
                 return Ok(Value::from_string(dst_ptr));
             }
             vm.pop_roots(saved);
+        } else {
+            let len = raw.len() / 2;
+            let mut start = 0usize;
+            let mut end = len;
+            let u_at = |i: usize| u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            while start < end && char::from_u32(u_at(start) as u32).is_some_and(crate::string_es2024::is_js_ws) {
+                start += 1;
+            }
+            while end > start && char::from_u32(u_at(end - 1) as u32).is_some_and(crate::string_es2024::is_js_ws) {
+                end -= 1;
+            }
+            if start == 0 && end == len {
+                return Ok(this_val);
+            }
+            if start == end {
+                let p = vm.get_empty_str().map_err(|_| vm.make_range_error("oom"))?;
+                return Ok(Value::from_string(p));
+            }
+            return string_slice(vm, this_val, Value::from_f64(start as f64), Value::from_f64(end as f64), true);
         }
     }
     let s = crate::coerce::to_string_val(vm, this_val)?;

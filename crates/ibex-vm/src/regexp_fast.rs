@@ -76,6 +76,14 @@ pub(crate) enum FastMatcher {
         branches: Box<[AsciiAltBranch]>,
         icase: bool,
     },
+    /// Single-capture case-sensitive non-multiline anchored ASCII literal set (`^(?:a|b|...)$`).
+    AnchoredLiteralSet {
+        min_len: usize,
+        max_len: usize,
+        len_mask: u64,
+        first_mask: [u64; 2],
+        lits: Box<[Box<[u8]>]>,
+    },
     /// Necessary-condition ASCII byte that every match must consume at or after `start_index`.
     RequiredByte(u8),
     /// Necessary-condition Latin-1 first-byte ASCII mask for unanchored complex alternations.
@@ -193,7 +201,7 @@ impl FastMatcher {
                     caps,
                 })
             }
-            Self::AnchoredClassRun { .. } if !global => {
+            Self::AnchoredClassRun { .. } | Self::AnchoredLiteralSet { .. } if !global => {
                 let mut dummy = usize::MAX / 64;
                 let m = self.try_exec(input, 0, flags, &mut dummy).ok()??;
                 let mut caps = Vec::with_capacity(2);
@@ -598,6 +606,29 @@ impl FastMatcher {
                 }
                 Ok(Some(None))
             }
+            Self::AnchoredLiteralSet {
+                min_len,
+                max_len,
+                len_mask,
+                first_mask,
+                lits,
+            } => {
+                charge_fast_steps(steps_left, 1)?;
+                if start_index != 0 || len < *min_len || len > *max_len {
+                    return Ok(Some(None));
+                }
+                if len < 64 && ((*len_mask >> len) & 1) == 0 {
+                    return Ok(Some(None));
+                }
+                let b0 = bytes[0];
+                if b0 >= 128 || !mask_has(first_mask, b0) {
+                    return Ok(Some(None));
+                }
+                let found = lits
+                    .binary_search_by(|cand| (cand.len(), cand.as_ref()).cmp(&(len, bytes)))
+                    .is_ok();
+                Ok(Some(found.then_some((0, len))))
+            }
             Self::RequiredByte(req) => {
                 let rem = &bytes[start_index..];
                 let max_scan = (*steps_left).saturating_mul(32);
@@ -693,6 +724,11 @@ pub(crate) fn analyze_fast_matcher(
                 },
                 req_byte,
             );
+        }
+        if !icase
+            && let Some(matcher) = extract_anchored_literal_set(ast)
+        {
+            return (matcher, req_byte);
         }
         if (!unicode || !icase)
             && let Some((ascii_mask, non_ascii_bail)) = extract_single_class(ast, icase)
@@ -875,6 +911,25 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
         };
     }
 
+    // Kind 2 (with length bounds in `aux`): anchored ASCII literal set (`^(?:lit1|lit2|...)$`).
+    if let FastMatcher::AnchoredLiteralSet {
+        min_len,
+        max_len,
+        first_mask,
+        ..
+    } = &c.fast_matcher
+        && !multiline
+        && *min_len >= 1
+        && *max_len <= 255
+    {
+        return RegExpFastEntry {
+            mask_lo: first_mask[0],
+            mask_hi: first_mask[1],
+            kind: 2,
+            aux: (*min_len as u32) | ((*max_len as u32) << 8),
+        };
+    }
+
     // Kind 2: anchored non-multiline start-byte reject (`^...` rules like marked/js-yaml).
     if c.anchored_start && !multiline && c.has_first_ascii_mask {
         return RegExpFastEntry {
@@ -1039,6 +1094,30 @@ fn extract_exact_literal(ast: &Ast) -> Option<(Box<[u8]>, bool, bool)> {
         }
     }
     Some((bytes.into_boxed_slice(), anchored_start, anchored_end))
+}
+
+fn extract_anchored_literal_set(ast: &Ast) -> Option<FastMatcher> {
+    let mut seq = Vec::new();
+    flatten_seq(ast, &mut seq);
+    let mut slice = seq.as_slice();
+    if !matches!(slice.first(), Some(Ast::AnchorStart)) || !matches!(slice.last(), Some(Ast::AnchorEnd)) { return None; }
+    while matches!(slice.first(), Some(Ast::AnchorStart)) { slice = &slice[1..]; }
+    while matches!(slice.last(), Some(Ast::AnchorEnd)) { slice = &slice[..slice.len() - 1]; }
+    let [Ast::Alt(branches)] = slice else { return None; };
+    if !(2..=64).contains(&branches.len()) { return None; }
+    let (mut lits, mut min_len, mut max_len, mut len_mask, mut first_mask) = (Vec::with_capacity(branches.len()), usize::MAX, 0usize, 0u64, [0u64; 2]);
+    for br in branches {
+        let (bytes, a_s, a_e) = extract_exact_literal(br)?;
+        if a_s || a_e || bytes.is_empty() { return None; }
+        let l = bytes.len();
+        min_len = min_len.min(l); max_len = max_len.max(l);
+        if l < 64 { len_mask |= 1u64 << l; }
+        set_mask_bit(&mut first_mask, bytes[0]);
+        lits.push(bytes);
+    }
+    lits.sort_by(|a, b| (a.len(), a.as_ref()).cmp(&(b.len(), b.as_ref())));
+    lits.dedup();
+    Some(FastMatcher::AnchoredLiteralSet { min_len, max_len, len_mask, first_mask, lits: lits.into_boxed_slice() })
 }
 
 fn extract_atom_ascii_mask(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {

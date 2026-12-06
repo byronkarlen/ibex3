@@ -1112,6 +1112,8 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
         vm.pop_roots(saved);
         return crate::regexp_js::builtin_regexp_test(vm, re, &[inp_live]);
     };
+    crate::object_fast::record_regexp_ctor_cache(vm, p_ptr, f_ptr, p_ptr, compiled_id, re_flags);
+    let _ = crate::regexp_es2024::refresh_regexp_proto_clean_epoch(vm);
 
     let str_ptr = if inp.is_string() {
         inp.as_ptr().unwrap()

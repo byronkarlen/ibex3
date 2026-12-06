@@ -112,6 +112,52 @@ pub fn regexp_exec(vm: &mut Vm, rx: Value, s_val: Value) -> Result<Value, Value>
     crate::regexp_js::builtin_regexp_exec(scope.vm(), rx_live, &[s_live])
 }
 
+#[inline]
+pub(crate) fn refresh_regexp_proto_clean_epoch(vm: &mut Vm) -> bool {
+    if vm.state.regexp_replace_valid_epoch == vm.shapes.proto_epoch {
+        return true;
+    }
+    if !crate::object_fast::is_regexp_proto_clean(vm) {
+        return false;
+    }
+    let proto = vm.roots.intrinsics.regexp_proto;
+    let rp = Value::from_object(proto);
+    let a_test = vm.roots.atoms.intern("test");
+    let v = get_prop_by_atom(vm, rp, a_test);
+    let test_ok = v.is_object() && unsafe {
+        let h = *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader);
+        h.kind() == Some(CellKind::NativeFn) && h.extra == BuiltinId::RegExpTest as u32
+    };
+    if test_ok {
+        vm.state.regexp_replace_valid_epoch = vm.shapes.proto_epoch;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+pub(crate) fn is_plain_fast_regexp_replace(vm: &mut Vm, rx: Value) -> bool {
+    if !crate::regexp_js::is_regexp(vm, rx) {
+        return false;
+    }
+    let ptr = rx.as_ptr().unwrap();
+    let (proto, props, cid, flags, last_index) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(ptr) as *const RegExpCell);
+        (c.proto, c.props, c.header.extra, c.flags, c.last_index)
+    };
+    if proto != vm.roots.intrinsics.regexp_proto
+        || !props.is_null()
+        || ((flags & crate::regexp::FLAG_Y) != 0 && last_index.as_smi().is_none())
+    {
+        return false;
+    }
+    if vm.regexps.get(cid).is_none_or(|c| !c.named_groups.is_empty()) {
+        return false;
+    }
+    refresh_regexp_proto_clean_epoch(vm)
+}
+
 /// Fast-path check: true when `rx` is a native `RegExpCell` with unmodified `prototype`, `flags`,
 /// `exec`, and no auxiliary own properties overriding them.
 #[inline]
@@ -992,6 +1038,28 @@ pub fn builtin_string_split(
     lim_arg: Value,
 ) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "split")?;
+    if this_val.is_string()
+        && (lim_arg.is_undefined() || lim_arg.is_number())
+        && is_plain_fast_regexp(vm, sep_arg)
+    {
+        let rp = Value::from_object(vm.roots.intrinsics.regexp_proto);
+        let a_sym = vm.roots.atoms.intern_symbol(SYM_SPLIT);
+        let s_fn = get_prop_by_atom(vm, rp, a_sym);
+        let split_builtin = s_fn.is_object() && {
+            let h = unsafe { *(vm.heap.ptr_to_raw(s_fn.as_ptr().unwrap()) as *const CellHeader) };
+            h.kind() == Some(CellKind::NativeFn) && h.extra == BuiltinId::RegExpSymbolSplit as u32
+        };
+        let a_ctor = vm.roots.atoms.intern("constructor");
+        let ctor_v = get_prop_by_atom(vm, rp, a_ctor);
+        let species_ok = if split_builtin && ctor_v.is_object() {
+            let a_sp = vm.roots.atoms.intern_symbol(SYM_SPECIES);
+            let sp = get_prop_by_atom(vm, ctor_v, a_sp);
+            sp == ctor_v || sp.is_undefined()
+        } else { false };
+        if species_ok {
+            return crate::regexp_js::string_split_regexp(vm, this_val, sep_arg, lim_arg);
+        }
+    }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_sep = scope.root(sep_arg);
