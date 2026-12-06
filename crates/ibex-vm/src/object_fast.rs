@@ -232,13 +232,15 @@ fn check_promise_comb_clean_slow(
     let mut proto_ok = is_promise_then_clean(vm) && crate::iter_ops::check_array_iterator_unmodified(vm);
     let pc = vm.roots.intrinsics.promise_ctor;
     let pp = vm.roots.intrinsics.promise_proto;
-    if proto_ok && !pp.is_null() {
+    let ap = vm.roots.intrinsics.array_proto;
+    if proto_ok && !pp.is_null() && !ap.is_null() {
         let ppsh = unsafe { (*(vm.heap.ptr_to_raw(pp) as *const ObjectCell)).header.extra };
         let a_ctor = vm.roots.atoms.intern("constructor");
+        let a_then = vm.roots.atoms.intern("then");
         proto_ok = matches!(
             vm.shapes.lookup(ppsh, a_ctor),
             Some(dc) if (dc.attrs & PROP_ACCESSOR) == 0 && read_own_slot(vm, pp, dc.slot) == Value::from_object(pc)
-        );
+        ) && !crate::object::has_prop_by_atom(vm, Value::from_object(ap), a_then);
     } else {
         proto_ok = false;
     }

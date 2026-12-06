@@ -1039,10 +1039,13 @@ pub fn invoke_comb_step(
                 array_set(scope.vm(), arr, index as usize, v)
                     .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
                 if done {
-                    let p = scope.get_ptr(h_out);
-                    let a = scope.get(h_arr);
-                    settle_promise(scope.vm(), p, PROMISE_FULFILLED, a)
-                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    let (p, a) = (scope.get_ptr(h_out), scope.get(h_arr));
+                    let res = if crate::object_fast::is_promise_combinator_clean(scope.vm()) {
+                        settle_promise(scope.vm(), p, PROMISE_FULFILLED, a)
+                    } else {
+                        resolve_promise(scope.vm(), p, a)
+                    };
+                    res.map_err(|_| scope.vm().make_range_error("Out of memory"))?;
                 }
             }
         }

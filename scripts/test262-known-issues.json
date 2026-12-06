@@ -3,13 +3,8 @@
   "language/expressions/async-arrow-function/prototype.js": "issues/20261205-test262-language-destructuring-for-of-assignment.md",
   "language/expressions/class/elements/private-getter-is-not-a-own-property.js": "issues/20261205-test262-class-elements-computed-property-names.md",
   "language/expressions/class/elements/private-setter-is-not-a-own-property.js": "issues/20261205-test262-class-elements-computed-property-names.md",
-  "language/statements/async-generator/return-undefined-implicit-and-explicit.js": "issues/20261205-test262-language-destructuring-for-of-assignment.md",
-  "language/statements/async-generator/yield-star-return-then-getter-ticks.js": "issues/20261205-test262-language-destructuring-for-of-assignment.md",
   "language/statements/class/elements/private-class-field-on-nonextensible-objects.js": "issues/20261205-test262-class-elements-computed-property-names.md",
   "language/statements/class/elements/private-getter-is-not-a-own-property.js": "issues/20261205-test262-class-elements-computed-property-names.md",
   "language/statements/class/elements/private-setter-is-not-a-own-property.js": "issues/20261205-test262-class-elements-computed-property-names.md",
-  "language/statements/class/subclass/private-class-field-on-nonextensible-return-override.js": "issues/20261205-test262-class-elements-computed-property-names.md",
-  "language/statements/for-await-of/ticks-with-async-iter-resolved-promise-and-constructor-lookup-two.js": "issues/20261205-test262-language-destructuring-for-of-assignment.md",
-  "language/statements/for-await-of/ticks-with-async-iter-resolved-promise-and-constructor-lookup.js": "issues/20261205-test262-language-destructuring-for-of-assignment.md",
-  "language/statements/for-await-of/ticks-with-sync-iter-resolved-promise-and-constructor-lookup.js": "issues/20261205-test262-language-destructuring-for-of-assignment.md"
+  "language/statements/class/subclass/private-class-field-on-nonextensible-return-override.js": "issues/20261205-test262-class-elements-computed-property-names.md"
 }

@@ -398,3 +398,107 @@ fn wave8_promise_fast_paths_native_getter_pic_and_json_gc_stress() {
     assert_eq!(vm.get_global("__parsedLen").as_f64(), Some(8.0));
     assert_eq!(vm.get_global("__parsedOk").as_bool(), Some(true));
 }
+
+#[test]
+fn es2024_async_ticks_promise_all_and_global_decl() {
+    // 1. Explicit vs implicit return in async generator + yield* .return() thenable ticks
+    //    + for-await-of tick counts & Promise.prototype.constructor lookups (sync & async).
+    let cfg = VmConfig {
+        lockdown: false,
+        ..Default::default()
+    };
+    let mut vm = Vm::new(cfg).unwrap();
+    let ibc = compile_source(
+        r#"
+        const log1 = [];
+        async function* g1() {}
+        async function* g2() { return; }
+        async function* g3() { return undefined; }
+        async function* g4() { return void 0; }
+        Promise.resolve(0).then(() => log1.push("t1")).then(() => log1.push("t2"));
+        g1().next().then(() => log1.push("g1"));
+        g2().next().then(() => log1.push("g2"));
+        g3().next().then(() => log1.push("g3"));
+        g4().next().then(() => log1.push("g4"));
+
+        const log2 = [];
+        const ai = {
+            [Symbol.asyncIterator]() { return this; },
+            next() { return { done: false }; },
+            get return() { log2.push("get return"); }
+        };
+        async function* ys() { log2.push("start"); yield* ai; }
+        Promise.resolve(0).then(() => log2.push("t1")).then(() => log2.push("t2")).then(() => log2.push("t3"));
+        const it = ys();
+        it.next();
+        it.return({ get then() { log2.push("get then"); } });
+
+        // Promise.all([]) must observe Array.prototype.then!
+        // Run before redefining Promise.prototype.constructor so SpeciesConstructor in `.then`
+        // does not log into `log3`.
+        let allRes = null;
+        let allErr = null;
+        const sentinel = { ok: 42 };
+        Array.prototype.then = function(resolve) { resolve(sentinel); };
+        Promise.all([]).then(v => { allRes = v; });
+        delete Array.prototype.then;
+        Object.defineProperty(Array.prototype, "then", {
+            get() { throw "poison"; },
+            configurable: true,
+        });
+        Promise.all([]).then(() => {}, e => { allErr = e; });
+        delete Array.prototype.then;
+
+        const log3 = [];
+        async function syncForAwait() {
+            const p = Promise.resolve(0);
+            log3.push("pre");
+            for await (const x of [p]) { log3.push("loop:" + x); }
+            log3.push("post");
+        }
+        Promise.resolve(0)
+            .then(() => log3.push("t1"))
+            .then(() => log3.push("t2"))
+            .then(() => log3.push("t3"))
+            .then(() => log3.push("t4"));
+        Object.defineProperty(Promise.prototype, "constructor", {
+            get() { log3.push("ctor"); return Promise; },
+            configurable: true,
+        });
+        syncForAwait();
+
+        globalThis.__check = () => {
+            if (log1.join(",") !== "t1,g1,g2,t2,g3,g4") throw new Error("log1: " + log1.join(","));
+            if (log2.join(",") !== "start,t1,get then,t2,get return,get then,t3") throw new Error("log2: " + log2.join(","));
+            if (log3.join(",") !== "pre,ctor,ctor,t1,t2,loop:0,ctor,t3,t4,post") throw new Error("log3: " + log3.join(","));
+            if (allRes !== sentinel) throw new Error("allRes mismatch");
+            if (allErr !== "poison") throw new Error("allErr mismatch: " + allErr);
+        };
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(ibc).unwrap();
+    vm.drain_microtasks().unwrap();
+    vm.call_global("__check", &[]).unwrap();
+
+    // 2. Sloppy-mode top-level var & function declarations create non-configurable global props.
+    let mut vm2 = Vm::new(VmConfig::default()).unwrap();
+    let ibc2 = compile_source(
+        r#"
+        var brandNewVar;
+        function brandNewFn() {}
+        var d1 = Object.getOwnPropertyDescriptor(this, "brandNewVar");
+        var d2 = Object.getOwnPropertyDescriptor(this, "brandNewFn");
+        if (!d1 || d1.configurable !== false || d1.writable !== true || d1.enumerable !== true) {
+            throw new Error("var descriptor: " + JSON.stringify(d1));
+        }
+        if (!d2 || d2.configurable !== false || d2.writable !== true || d2.enumerable !== true) {
+            throw new Error("fn descriptor: " + JSON.stringify(d2));
+        }
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm2.run_module(ibc2).unwrap();
+}

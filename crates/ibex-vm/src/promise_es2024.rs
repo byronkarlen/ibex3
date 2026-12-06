@@ -952,3 +952,99 @@ pub fn builtin_promise_combinator_es2024(
     }
     Ok(scope.get(h_prom))
 }
+
+/// Builtin 572 (`AwaitPromiseThen`):
+/// - `argc == 3` (`(val, on_fulfilled, on_rejected)`): ES2024 §6.2.3.1 `Await` —
+///   resolves `val` with intrinsic `PromiseResolve(%Promise%, val)` and attaches
+///   `(on_fulfilled, on_rejected)` via `PerformPromiseThen(p, f, r, undefined)` without
+///   invoking `SpeciesConstructor` or allocating an unused child Promise.
+/// - `argc == 2` (`(val, done)`): ES2024 §27.1.4.4 `AsyncFromSyncIteratorContinuation` —
+///   resolves `val` with intrinsic `PromiseResolve(%Promise%, val)` and chains
+///   `AsyncFromSyncFulfill(done)` onto a fresh result Promise returned to the caller.
+pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    if args.len() == 2 {
+        let val = args[0];
+        let done = unsafe { value_to_bool(vm.heap.cage_base(), args[1]) };
+        let mut scope = vm.root_scope();
+        let h_val = scope.root(val);
+        let out_p =
+            alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_out = scope.root(Value::from_object(out_p));
+        let promise_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.promise_ctor);
+        let v_live = scope.get(h_val);
+        match builtin_promise_resolve_es2024(scope.vm(), promise_ctor, &[v_live]) {
+            Ok(wrapper) => {
+                if !is_promise(scope.vm_ref(), wrapper) {
+                    return Err(scope
+                        .vm()
+                        .make_type_error("AsyncFromSyncIteratorContinuation expected Promise"));
+                }
+                let h_wrap = scope.root(wrapper);
+                let on_ful = alloc_native_fn(
+                    scope.vm(),
+                    BuiltinId::AsyncFromSyncFulfill as u32,
+                    "",
+                    if done { 1 } else { 0 },
+                )
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                let h_of = scope.root(Value::from_object(on_ful));
+                let wrap_ptr = scope.get_ptr(h_wrap);
+                let of_val = scope.get(h_of);
+                let out_ptr = scope.get_ptr(h_out);
+                perform_promise_then(scope.vm(), wrap_ptr, of_val, Value::UNDEFINED, out_ptr)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                return Ok(scope.get(h_out));
+            }
+            Err(exc) => {
+                if scope.vm_ref().state.status == crate::abi::DISPATCH_BUDGET
+                    || scope.vm_ref().state.status == crate::abi::DISPATCH_OOM
+                {
+                    return Err(exc);
+                }
+                clear_vm_throw(scope.vm());
+                let h_exc = scope.root(exc);
+                let out_ptr = scope.get_ptr(h_out);
+                let exc_live = scope.get(h_exc);
+                crate::promise::settle_promise(
+                    scope.vm(),
+                    out_ptr,
+                    crate::promise::PROMISE_REJECTED,
+                    exc_live,
+                )
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                return Ok(scope.get(h_out));
+            }
+        }
+    }
+    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let on_ful = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let on_rej = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_val = scope.root(val);
+    let h_f = scope.root(on_ful);
+    let h_r = scope.root(on_rej);
+    let promise_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.promise_ctor);
+    let v_live = scope.get(h_val);
+    let p = builtin_promise_resolve_es2024(scope.vm(), promise_ctor, &[v_live])?;
+    if !is_promise(scope.vm_ref(), p) {
+        return Err(scope.vm().make_type_error("Await expected Promise"));
+    }
+    let h_p = scope.root(p);
+    let p_ptr = scope.get_ptr(h_p);
+    let f_live = scope.get(h_f);
+    let r_live = scope.get(h_r);
+    perform_promise_then(scope.vm(), p_ptr, f_live, r_live, HeapPtr32::NULL)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    Ok(Value::UNDEFINED)
+}
+
+/// Internal fulfillment handler for ES2024 §27.1.4.4 `AsyncFromSyncIteratorContinuation`
+/// (`bound_cap != 0` encodes `done = true`).
+pub fn builtin_async_from_sync_fulfill(
+    vm: &mut Vm,
+    args: &[Value],
+    bound_cap: u32,
+) -> Result<Value, Value> {
+    let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+    crate::iter_ops::make_iter_result_obj(vm, val, bound_cap != 0)
+}

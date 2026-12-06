@@ -887,6 +887,10 @@ pub fn call_builtin(
             crate::lockdown::builtin_harden_export_graph(vm, args)
         }
         BuiltinId::CreateDataProperty => builtin_create_data_property(vm, args),
+        BuiltinId::AwaitPromiseThen => crate::promise_es2024::builtin_await_promise_then(vm, args),
+        BuiltinId::AsyncFromSyncFulfill => {
+            crate::promise_es2024::builtin_async_from_sync_fulfill(vm, args, bound_cap)
+        }
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
         }

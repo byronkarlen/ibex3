@@ -365,7 +365,7 @@ pub proof fn lemma_bitor_superset(a: UpvalMask, b: UpvalMask)
     lemma_u64_or_superset(a.w3, b.w3);
 }
 
-/// Exact 30-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist specification matching
+/// Exact 32-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist specification matching
 /// `formal/IbexFormal/Verifier.lean`.
 pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     (bid == 14u16 && argc >= 1u8)
@@ -395,6 +395,7 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     || (bid == 568u16 && argc == 1u8)
     || (bid == 570u16 && argc == 1u8)
     || (bid == 571u16 && argc == 3u8)
+    || (bid == 572u16 && (argc == 2u8 || argc == 3u8))
 }
 
 } // verus!
@@ -417,7 +418,7 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
         ok ==> bid != 459u16,  // InvokeExternalNative
         ok ==> bid != 555u16,  // PromiseCapExecutor
         ok ==> bid != 566u16,  // WebApi
-        ok ==> bid <= 571u16,
+        ok ==> bid <= 572u16,
 ))]
 #[inline(always)]
 pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
@@ -449,6 +450,7 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
         568 => argc == 1,              // ForInKeys
         570 => argc == 1,              // HardenExportGraph
         571 => argc == 3,              // CreateDataProperty
+        572 => argc == 2 || argc == 3, // AwaitPromiseThen
         _ => false,
     }
 }

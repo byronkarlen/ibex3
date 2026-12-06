@@ -27,6 +27,7 @@ enum Native {
     Slice,
     ObjectKeys,
     ObjectAssign,
+    ObjectHasOwn,
     GetPrototype,
     SetPrototype,
     OwnNames,
@@ -131,6 +132,7 @@ impl<'a> Oracle<'a> {
         for (name, native) in [
             ("keys", Native::ObjectKeys),
             ("assign", Native::ObjectAssign),
+            ("hasOwn", Native::ObjectHasOwn),
             ("getPrototypeOf", Native::GetPrototype),
             ("setPrototypeOf", Native::SetPrototype),
             ("getOwnPropertyNames", Native::OwnNames),
@@ -352,6 +354,22 @@ impl<'a> Oracle<'a> {
                             }
                         }
                         argument
+                    }
+                    Native::ObjectHasOwn => {
+                        let key = args.get(1).map_or_else(String::new, Value::text);
+                        let has = match &argument {
+                            Value::Object(object) => {
+                                object.borrow().properties.iter().any(|(k, _)| k == &key)
+                            }
+                            Value::Array(array) => {
+                                key == "length"
+                                    || key
+                                        .parse::<usize>()
+                                        .is_ok_and(|i| i < array.borrow().len())
+                            }
+                            _ => false,
+                        };
+                        Value::Bool(has)
                     }
                     Native::GetPrototype => match argument {
                         Value::Object(object) => {

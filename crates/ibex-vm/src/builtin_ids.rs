@@ -482,6 +482,8 @@ pub enum BuiltinId {
     StringSubstr = 569,
     HardenExportGraph = 570,
     CreateDataProperty = 571,
+    AwaitPromiseThen = 572,
+    AsyncFromSyncFulfill = 573,
 }
 
 impl BuiltinId {
@@ -943,6 +945,8 @@ impl BuiltinId {
             569 => Self::StringSubstr,
             570 => Self::HardenExportGraph,
             571 => Self::CreateDataProperty,
+            572 => Self::AwaitPromiseThen,
+            573 => Self::AsyncFromSyncFulfill,
             _ => Self::Noop,
         }
     }
@@ -1102,6 +1106,7 @@ impl BuiltinId {
             | Self::RegExpSymbolSearch
             | Self::PromiseFinallyHandler
             | Self::PromiseCombCallback
+            | Self::AsyncFromSyncFulfill
             | Self::RegExpSymbolMatchAll
             | Self::PromiseCtor
             | Self::PromiseResolve

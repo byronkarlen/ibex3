@@ -111,17 +111,16 @@ impl<'a> Lower<'_, '_, 'a> {
         self.emit(Opcode::LoadGlobal, &[g]);
         self.emit(Opcode::LoadUndef, &[undef]);
         let needs_non_cfg_global = names.iter().any(|n| n == "__proto__")
-            || (self.is_strict_mode()
-                && (self.analysis.has_delete
-                    || self.analysis.atoms.iter().any(|s| {
-                        matches!(
-                            s.as_str(),
-                            "getOwnPropertyDescriptor"
-                                | "getOwnPropertyDescriptors"
-                                | "defineProperty"
-                                | "defineProperties"
-                        )
-                    })));
+            || self.analysis.has_delete
+            || self.analysis.atoms.iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    "getOwnPropertyDescriptor"
+                        | "getOwnPropertyDescriptors"
+                        | "defineProperty"
+                        | "defineProperties"
+                )
+            });
         if needs_non_cfg_global {
             let obj_c = self.alloc()?;
             let has_own = self.alloc()?;
@@ -179,17 +178,16 @@ impl<'a> Lower<'_, '_, 'a> {
             let is_global_func = !self.analysis.is_module
                 && self.id == 0
                 && (binding.name.as_str() == "__proto__"
-                    || (self.is_strict_mode()
-                        && (self.analysis.has_delete
-                            || self.analysis.atoms.iter().any(|s| {
-                                matches!(
-                                    s.as_str(),
-                                    "getOwnPropertyDescriptor"
-                                        | "getOwnPropertyDescriptors"
-                                        | "defineProperty"
-                                        | "defineProperties"
-                                )
-                            }))))
+                    || self.analysis.has_delete
+                    || self.analysis.atoms.iter().any(|s| {
+                        matches!(
+                            s.as_str(),
+                            "getOwnPropertyDescriptor"
+                                | "getOwnPropertyDescriptors"
+                                | "defineProperty"
+                                | "defineProperties"
+                        )
+                    }))
                 && sym.is_none_or(|s| !self.analysis.owners.contains_key(&s));
             if is_global_func {
                 let mark = self.mark();
@@ -241,7 +239,18 @@ impl<'a> Lower<'_, '_, 'a> {
             Statement::BlockStatement(block) => self.block(block)?,
             Statement::ReturnStatement(r) => {
                 let value = if let Some(e) = &r.argument {
-                    self.expr(e)?
+                    let raw = self.expr(e)?;
+                    if self
+                        .resumable
+                        .as_ref()
+                        .is_some_and(|res| res.kind == crate::scope::ResumableKind::AsyncGenerator)
+                    {
+                        let awaited = self.alloc()?;
+                        self.emit_suspend_reg_mode(raw, awaited, r.span.start, true)?;
+                        awaited
+                    } else {
+                        raw
+                    }
                 } else {
                     let value = self.alloc()?;
                     self.emit(Opcode::LoadUndef, &[value]);

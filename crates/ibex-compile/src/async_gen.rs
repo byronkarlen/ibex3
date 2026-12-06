@@ -279,36 +279,20 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.ir.bind(do_await_ret);
                 let ret_v = self.alloc()?;
                 self.get_id(ret_v, result, "value")?;
-                let promise_r = self.alloc()?;
-                self.get_global(promise_r, "Promise")?;
-                let p_resolve_r = self.alloc()?;
-                self.get_id(p_resolve_r, promise_r, "resolve")?;
-                let wrapped_r = self.alloc()?;
-                self.call_registers(wrapped_r, p_resolve_r, Some(promise_r), &[ret_v])?;
                 let t_true = self.alloc()?;
                 self.emit(Opcode::LoadTrue, &[t_true]);
                 self.emit(Opcode::PutByVal, &[ag_state, two, t_true]);
-                let then_r = self.alloc()?;
-                self.get_id(then_r, wrapped_r, "then")?;
-                self.call_registers(ign, then_r, Some(wrapped_r), &[fulfilled, rejected])?;
+                self.call_builtin(ign, 572, &[ret_v, fulfilled, rejected])?;
                 self.emit(Opcode::RetUndef, &[]);
 
-                // Suspended on internal `await` (done === 2): await Promise.resolve(result.value).
-                // If Promise.resolve throws synchronously (e.g. broken .constructor getter), feed
+                // Suspended on internal `await` (done === 2): ES2024 §6.2.3.1 Await.
+                // If PromiseResolve throws synchronously (e.g. broken .constructor getter), feed
                 // the error back into driver(err, 1) so enclosing try/catch blocks observe it!
                 self.ir.bind(do_await);
                 self.ir.bind(await_try_start);
                 let val = self.alloc()?;
                 self.get_id(val, result, "value")?;
-                let promise = self.alloc()?;
-                self.get_global(promise, "Promise")?;
-                let p_resolve = self.alloc()?;
-                self.get_id(p_resolve, promise, "resolve")?;
-                let wrapped = self.alloc()?;
-                self.call_registers(wrapped, p_resolve, Some(promise), &[val])?;
-                let then_fn = self.alloc()?;
-                self.get_id(then_fn, wrapped, "then")?;
-                self.call_registers(ign, then_fn, Some(wrapped), &[fulfilled, rejected])?;
+                self.call_builtin(ign, 572, &[val, fulfilled, rejected])?;
                 self.emit(Opcode::RetUndef, &[]);
                 self.ir.bind(await_try_end);
                 self.ir.bind(await_caught);
@@ -418,32 +402,36 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.load_spill(cur_next, next_s)?;
         let raw_result = self.alloc()?;
         self.call_registers(raw_result, cur_next, Some(cur_iter), &[])?;
+
+        // ES2024 §27.1.4.2.1 + §27.1.4.4 AsyncFromSyncIteratorContinuation:
+        // When adapting a sync iterator, synchronously unwrap { done, value } and wrap
+        // PromiseResolve(%Promise%, value) -> out_promise BEFORE the outer Await.
+        let is_sync = self.alloc()?;
+        self.load_spill(is_sync, sync_s)?;
+        let await_result = self.ir.label();
+        self.ir.branch(Opcode::JFalse, &[is_sync], await_result);
+        self.require_object(raw_result, "Iterator result is not an object")?;
+        let sync_done = self.alloc()?;
+        self.get_id(sync_done, raw_result, "done")?;
+        let sync_val = self.alloc()?;
+        self.get_id(sync_val, raw_result, "value")?;
+        // Record sync_done BEFORE awaiting out_promise so a rejected yielded promise triggers
+        // AsyncIteratorClose(syncIterator) when !done, and skips it when done.
+        self.store_spill(done_s, sync_done)?;
+        self.call_builtin(raw_result, 572, &[sync_val, sync_done])?;
+
+        self.ir.bind(await_result);
         let result = self.alloc()?;
         self.emit_suspend_reg_mode(raw_result, result, statement.span.start, true)?;
         self.require_object(result, "Iterator result is not an object")?;
         let is_done = self.alloc()?;
         self.get_id(is_done, result, "done")?;
         self.ir.branch(Opcode::JTrue, &[is_done], normal);
-        let raw_val = self.alloc()?;
-        self.get_id(raw_val, result, "value")?;
+        self.get_id(value, result, "value")?;
 
-        // Mark done = false BEFORE unwrapping sync-iterator value so rejected promises
-        // trigger AsyncIteratorClose(syncIterator) per ES2024 AsyncFromSyncIteratorContinuation!
         let f_flag = self.alloc()?;
         self.emit(Opcode::LoadFalse, &[f_flag]);
         self.store_spill(done_s, f_flag)?;
-
-        // For sync-to-async fallback iterators, await each yielded value per ES2024 7.4.4.
-        let is_sync = self.alloc()?;
-        self.load_spill(is_sync, sync_s)?;
-        let skip_await_val = self.ir.label();
-        let val_ready = self.ir.label();
-        self.ir.branch(Opcode::JFalse, &[is_sync], skip_await_val);
-        self.emit_suspend_reg_mode(raw_val, value, statement.span.start, true)?;
-        self.ir.jump(val_ready);
-        self.ir.bind(skip_await_val);
-        self.mov(value, raw_val);
-        self.ir.bind(val_ready);
 
         match &statement.left {
             ForStatementLeft::VariableDeclaration(d) => {
@@ -662,9 +650,30 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.store_synth(crate::scope::SynthId::ResumableState(outer_id), tag)?;
         }
         // r0 = input, r1 = mode (0/undef = next, 1 = throw, 2 = return)
-        self.mov(out_input, 0);
-        self.mov(out_mode, 1);
-        self.emit(Opcode::LoadZero, &[1]);
+        if kind == crate::scope::ResumableKind::AsyncGenerator {
+            let two = self.alloc()?;
+            self.number(two, 2.0)?;
+            let not_ret = self.ir.label();
+            let done_unwrap = self.ir.label();
+            self.ir.branch(Opcode::JStrictNeq, &[1, two], not_ret);
+            // ES2024 §27.6.3.7 AsyncGeneratorUnwrapYieldResumption:
+            // Await resumptionValue.[[Value]] before entering yield*'s return handler.
+            self.emit(Opcode::LoadZero, &[1]);
+            let awaited = self.alloc()?;
+            self.emit_suspend_reg_mode(0, awaited, span_start, true)?;
+            self.mov(out_input, awaited);
+            self.number(out_mode, 2.0)?;
+            self.ir.jump(done_unwrap);
+            self.ir.bind(not_ret);
+            self.mov(out_input, 0);
+            self.mov(out_mode, 1);
+            self.emit(Opcode::LoadZero, &[1]);
+            self.ir.bind(done_unwrap);
+        } else {
+            self.mov(out_input, 0);
+            self.mov(out_mode, 1);
+            self.emit(Opcode::LoadZero, &[1]);
+        }
         self.ir.set_span(prev_span);
         self.release(mark);
         Ok(())
@@ -1049,17 +1058,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::RetUndef, &[]);
 
                 self.ir.bind(not_done);
-                let promise = self.alloc()?;
-                self.get_global(promise, "Promise")?;
-                let p_resolve = self.alloc()?;
-                self.get_id(p_resolve, promise, "resolve")?;
-                let wrapped = self.alloc()?;
-                self.call_registers(wrapped, p_resolve, Some(promise), &[val])?;
-                let p_proto = self.alloc()?;
-                self.get_id(p_proto, promise, "prototype")?;
-                let then_fn = self.alloc()?;
-                self.get_id(then_fn, p_proto, "then")?;
-                self.call_registers(ign, then_fn, Some(wrapped), &[fulfilled, rejected])?;
+                self.call_builtin(ign, 572, &[val, fulfilled, rejected])?;
                 self.emit(Opcode::RetUndef, &[]);
                 self.ir.bind(try_end);
 

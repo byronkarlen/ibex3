@@ -895,6 +895,8 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         ("allow_550_argc2", 550u16, 2u8, true),
                         ("allow_570_argc1", 570u16, 1u8, true),
                         ("allow_571_argc3", 571u16, 3u8, true),
+                        ("allow_572_argc2", 572u16, 2u8, true),
+                        ("allow_572_argc3", 572u16, 3u8, true),
                         ("forbid_0_argc0", 0u16, 0u8, false),
                         ("forbid_host_cap_7", 7u16, 0u8, false),
                         ("forbid_eval_333", 333u16, 1u8, false),
@@ -906,6 +908,9 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         ("bad_arity_412_argc1", 412u16, 1u8, false),
                         ("bad_arity_570_argc0", 570u16, 0u8, false),
                         ("bad_arity_571_argc2", 571u16, 2u8, false),
+                        ("bad_arity_572_argc1", 572u16, 1u8, false),
+                        ("bad_arity_572_argc4", 572u16, 4u8, false),
+                        ("forbid_573_argc1", 573u16, 1u8, false),
                     ] {
                         cases.push(LeanCase {
                             desc: format!("{}.{label}", spec.name),
@@ -1148,6 +1153,9 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                             (568u16, 1u8, true, "for_in_keys_allowed"),
                             (570u16, 1u8, true, "harden_export_graph_allowed"),
                             (571u16, 3u8, true, "create_data_property_allowed"),
+                            (572u16, 2u8, true, "await_promise_then_argc2_allowed"),
+                            (572u16, 3u8, true, "await_promise_then_argc3_allowed"),
+                            (573u16, 1u8, false, "async_from_sync_fulfill_forbidden"),
                         ] {
                             cases.push(LeanCase {
                                 desc: format!("{}.{}", spec.name, label),
