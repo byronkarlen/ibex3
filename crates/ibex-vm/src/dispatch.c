@@ -30,27 +30,14 @@ static __attribute__((noinline)) int ibex_try_mega_get(
     uint64_t *out_val
 ) {
     uint32_t mkey = (vm->cur_module_id << 16) | (uint32_t)mod_str_id;
-    const MegaGetEntry *me = &vm->mega_get[((sh * 2654435761u) ^ (mkey * 40503u)) & 1023u];
+    const MegaGetEntry *me = &vm->mega_get[((sh * 2654435761u) ^ (mkey * 40503u)) & 4095u];
     if (__builtin_expect(me->shape_id != sh || me->mod_key != mkey, 0)) return 0;
     uint32_t ke = me->kind_epoch;
     uint32_t kind = ke & 0xffu;
     uint32_t sl = me->slot;
-    if (__builtin_expect(kind == PIC_OWN_INLINE, 1)) {
-        if (__builtin_expect(sl < (meta >> 16), 1)) {
-            uint32_t sv; memcpy(&sv, obj + 16 + sl * 4u, 4);
-            *out_val = unpack_sv(cage, sv);
-            return 1;
-        }
-    } else if (kind == PIC_OWN_OVERFLOW && __builtin_expect((meta >> 16) == me->aux_u32, 1)) {
-        uint32_t ov_off, ov_len; memcpy(&ov_off, obj + 8, 4);
-        if (__builtin_expect(ov_off != 0u, 1)) {
-            memcpy(&ov_len, cage + ov_off + 8, 4);
-            if (__builtin_expect(sl < ov_len, 1)) {
-                uint32_t sv; memcpy(&sv, cage + ov_off + 16 + (size_t)sl * 4u, 4);
-                *out_val = unpack_sv(cage, sv);
-                return 1;
-            }
-        }
+    if (__builtin_expect(kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW, 1)) {
+        uint32_t rsl = (kind == PIC_OWN_INLINE) ? sl : (me->aux_u32 + sl);
+        return inline_read_own_slot(cage, obj, meta >> 16, rsl, out_val);
     } else if (kind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
         const uint8_t *holder = cage + me->aux_u32;
         uint32_t sv; memcpy(&sv, holder + 16 + sl * 4u, 4);
@@ -152,7 +139,8 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     uint32_t meta = (uint32_t)ohdr, ck = meta & 0xffu, synth = 0u;
     if (ck == CELL_ARRAY) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 16, 4);
-        if (props == 0u && proto == vm->array_proto) synth = SYNTH_SHAPE_ARRAY;
+        if (props != 0u) return inline_pic_get_own_props(cage, props, pic, out_val);
+        if (proto == vm->array_proto) synth = SYNTH_SHAPE_ARRAY;
     } else if (ck == CELL_MAP) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 16, 4);
         if (props == 0u && proto == vm->map_proto) synth = SYNTH_SHAPE_MAP;

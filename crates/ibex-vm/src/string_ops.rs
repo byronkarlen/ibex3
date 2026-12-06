@@ -1168,9 +1168,6 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         total_units
     };
 
-    let saved = vm.push_root(a);
-    vm.push_root(b);
-
     // Fast path 1: O(1) amortized in-place tail append when `a` is the unique tip of a
     // geometrically grown `StringExternalCell` with matching encoding and spare capacity.
     {
@@ -1195,17 +1192,26 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
                 unsafe {
                     write_concat_bytes(tail_dst, &[], out_two_byte, rb, tb_b_now, out_two_byte);
                 }
-                let ptr = match vm.alloc_gc(core::mem::size_of::<StringExternalCell>()) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        vm.pop_roots(saved);
-                        return Err(e);
-                    }
+                let cell_sz = (core::mem::size_of::<StringExternalCell>() + 7) & !7;
+                let ptr = if vm.state.gc_stress == 0
+                    && !vm.heap.is_poisoned()
+                    && vm.state.nursery_ptr.saturating_add(cell_sz as u32) <= vm.state.nursery_end
+                {
+                    let off = vm.state.nursery_ptr;
+                    let next = off + cell_sz as u32;
+                    vm.state.nursery_ptr = next;
+                    vm.heap.nursery_ptr = next;
+                    HeapPtr32::new(off)
+                } else {
+                    let saved = vm.push_root(a);
+                    vm.push_root(b);
+                    let res = vm.alloc_gc(cell_sz);
+                    vm.pop_roots(saved);
+                    res?
                 };
-                vm.pop_roots(saved);
                 let ept_handle = vm.heap.ept.gc_entry_handle(ext_id);
                 unsafe {
-                    let cell = vm.heap.ptr_to_raw(ptr) as *mut StringExternalCell;
+                    let cell = vm.heap.cage_base().add(ptr.raw() as usize) as *mut StringExternalCell;
                     let flags = if out_two_byte {
                         FLAG_TWO_BYTE | FLAG_EXTERNAL
                     } else {
@@ -1224,6 +1230,9 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
             }
         }
     }
+
+    let saved = vm.push_root(a);
+    vm.push_root(b);
 
     let promote_ext = total_bytes > LARGE_PAYLOAD_THRESHOLD.saturating_sub(32)
         || (len_a >= 512 && total_bytes >= 1024 && tb_a == out_two_byte);

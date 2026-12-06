@@ -659,8 +659,9 @@ fn emit_fl_pic_load(out: &mut String, dst: u8, ic: u8, cse_id: usize) {
     let _ = writeln!(out, "          for (int _k = 0; _k < 4; _k++) {{");
     let _ = writeln!(out, "              if (_pic->entries[_k].shape_id == _fsh_{cse_id}) {{");
     let _ = writeln!(out, "                  uint32_t _ke = _pic->entries[_k].kind_epoch, _kd = _ke & 0xffu;");
-    let _ = writeln!(out, "                  if (_kd == PIC_OWN_OVERFLOW && __builtin_expect(_fic_{cse_id} == _pic->entries[_k].aux_u32, 1)) {{");
-    let _ = writeln!(out, "                      uint32_t _ov; memcpy(&_ov, _fo_{cse_id} + 8, 4); uint32_t _sv; memcpy(&_sv, cage + _ov + 16 + (size_t)_pic->entries[_k].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+    let _ = writeln!(out, "                  if (_kd == PIC_OWN_INLINE || _kd == PIC_OWN_OVERFLOW) {{");
+    let _ = writeln!(out, "                      uint32_t _rsl = (_kd == PIC_OWN_INLINE) ? _pic->entries[_k].slot : (_pic->entries[_k].aux_u32 + _pic->entries[_k].slot);");
+    let _ = writeln!(out, "                      uint64_t _ov_val; if (inline_read_own_slot(cage, _fo_{cse_id}, _fic_{cse_id}, _rsl, &_ov_val)) {{ r{dst} = _ov_val; _hit = 1; }}");
     let _ = writeln!(out, "                  }} else if (_kd == PIC_PROTO_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
     let _ = writeln!(out, "                      uint32_t _sv; memcpy(&_sv, cage + _pic->entries[_k].aux_u32 + 16 + (size_t)_pic->entries[_k].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
     let _ = writeln!(out, "                  }} else if (_kd == PIC_ABSENT && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");

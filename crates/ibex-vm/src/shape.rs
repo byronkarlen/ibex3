@@ -56,7 +56,7 @@ pub const SHAPE_FLAG_NON_EXTENSIBLE: u16 = 1 << 5;
 pub const SHAPE_FLAG_IS_PROTO: u16 = 1 << 6;
 pub const SHAPE_FLAG_ITERATOR: u16 = 1 << 7;
 
-pub const DICT_PROPERTY_THRESHOLD: u32 = 64;
+pub const DICT_PROPERTY_THRESHOLD: u32 = 256;
 
 /// Property attributes (writable / enumerable / configurable / accessor).
 pub const PROP_WRITABLE: u8 = 1 << 0;

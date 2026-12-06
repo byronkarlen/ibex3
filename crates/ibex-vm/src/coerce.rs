@@ -198,6 +198,10 @@ pub fn parse_js_string_to_bigint(raw: &str) -> Option<BigIntVal> {
 
 /// ECMA-262 `ApplyStringOrNumericBinaryOperator(lval, '+', rval)`.
 pub fn js_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    if a.is_string() && b.is_string() {
+        return crate::string_ops::string_concat_values(vm, a, b)
+            .map_err(|_| vm.make_range_error("Out of memory"));
+    }
     let saved = vm.push_root(a);
     vm.push_root(b);
     let pa = match to_primitive(vm, vm.root_at(saved), PrimHint::Default) {

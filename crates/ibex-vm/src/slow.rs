@@ -713,9 +713,17 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
                 let res = get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
                 if vm.shapes.proto_epoch == epoch_before {
                     let e = tmp.entries[0];
-                    if e.shape_id == sh && (e.kind_epoch & 0xff) == crate::abi::PIC_OWN_INLINE {
-                        let h = ((sh.wrapping_mul(2654435761)) ^ (key_ptr.raw().wrapping_mul(40503))) & 255;
-                        vm.by_val_get[h as usize] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | (e.slot & 0x00ff_ffff), new_shape_id: 0 };
+                    if e.shape_id == sh {
+                        let k = e.kind_epoch & 0xff;
+                        let h = ((sh.wrapping_mul(2654435761)) ^ (key_ptr.raw().wrapping_mul(40503))) & 1023;
+                        if k == crate::abi::PIC_OWN_INLINE || k == crate::abi::PIC_OWN_OVERFLOW {
+                            let real_slot = if k == crate::abi::PIC_OWN_INLINE { e.slot } else { e.aux_u32.wrapping_add(e.slot) };
+                            if real_slot <= 0x00ff_ffff {
+                                vm.by_val_get[h as usize] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | real_slot, new_shape_id: 0 };
+                            }
+                        } else if k == crate::abi::PIC_ABSENT {
+                            vm.by_val_get[h as usize] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: crate::abi::PIC_ABSENT << 24, new_shape_id: 0 };
+                        }
                     }
                 }
                 return res.raw();

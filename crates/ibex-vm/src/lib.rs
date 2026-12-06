@@ -52,6 +52,7 @@ pub mod realm_template;
 pub mod regexp;
 pub mod regexp_es2024;
 pub mod regexp_exec;
+mod regexp_fast;
 pub mod regexp_js;
 pub mod regexp_parse;
 pub mod regexp_unicode;

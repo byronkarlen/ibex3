@@ -1007,6 +1007,16 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
             let proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto };
             let proto_clean = proto.is_null()
                 || (proto == vm.roots.intrinsics.object_proto && is_object_proto_for_in_clean(vm));
+            if proto_clean {
+                let saved = vm.push_root(target);
+                let fast = crate::object_fast::fast_object_keys_values_entries(vm, saved, 0);
+                vm.pop_roots(saved);
+                match fast {
+                    Ok(Some(v)) => return Ok(v),
+                    Err(e) => return Err(e),
+                    Ok(None) => {}
+                }
+            }
             if proto_clean && crate::es2024_ops::boxed_string_indices(vm, target).is_none() {
                 let raw_keys = vm.shapes.own_keys_in_order(hdr.extra);
                 if raw_keys.is_empty() {

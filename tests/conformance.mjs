@@ -359,6 +359,103 @@ for (let i = 0; i < 10; i++) bSum += new Box(i).v;
 Promise.resolve(Promise.resolve(123)).then(v => new Promise(res => res(Promise.resolve(v + 7)))).then(finalV => {
   console.log(assignRes, kve, kve2, bStrK, mutV, dpRes, h, fsum, oobSum, flSum, bSum, finalV);
 });` },
+  { name: 'wave7-pic-byval-concat-forin-regexp-fast', src: `
+// 1. Cross-inline_cap PIC sharing (literal inline_cap=12 vs spread clone inline_cap=4)
+function mkBig(v) {
+  return { a0: v, a1: 1, a2: 2, a3: 3, a4: 4, a5: 5, a6: 6, a7: 7, a8: 8, a9: 9, a10: v * 2, fn() { return this.a10 + 1; } };
+}
+const bOrig = mkBig(10);
+const bSpread = { ...bOrig, a10: 50 };
+const pairA = [bOrig, bSpread, bOrig, bSpread];
+const pairB = [bSpread, bOrig, bSpread, bOrig];
+let sumA = 0, sumB = 0;
+for (let i = 0; i < pairA.length; i++) {
+  sumA += pairA[i].a10 + pairA[i].fn();
+  pairA[i].a10 = pairA[i].a10 + 1;
+}
+for (let i = 0; i < pairB.length; i++) {
+  sumB += pairB[i].a10 + pairB[i].fn();
+  pairB[i].a10 = pairB[i].a10 + 1;
+}
+
+// 2. Wide non-dict objects (>64 props) + by_val_get overflow & absent + hasOwnProperty + proto invalidation
+const wProto = {};
+const wide = Object.create(wProto);
+for (let i = 0; i < 120; i++) wide['k' + i] = i * 3;
+let wSum = 0;
+const kHit = 'k95', kMiss = 'nope_key';
+for (let i = 0; i < 6; i++) {
+  wSum += wide[kHit] + (wide[kMiss] === undefined ? 1 : 0)
+    + (Object.prototype.hasOwnProperty.call(wide, kHit) ? 10 : 0)
+    + (Object.prototype.hasOwnProperty.call(wide, kMiss) ? 100 : 0);
+}
+wProto.nope_key = 77;
+const afterProto = wide[kMiss] + (Object.prototype.hasOwnProperty.call(wide, kMiss) ? 1000 : 0);
+delete wProto.nope_key;
+const afterDel = wide[kMiss] === undefined ? 1 : 0;
+
+// 3. Array own-props PIC (.links, RegExp match .index)
+const tok = [1, 2, 3];
+tok.links = { home: '/x' };
+let aOwn = 0;
+for (let i = 0; i < 5; i++) aOwn += tok.links.home.length + tok.length;
+const mRes = /bar/.exec('foo bar baz');
+let mIdx = 0;
+for (let i = 0; i < 5; i++) mIdx += mRes.index;
+
+// 4. ForInKeys on ShapeEnumCache + Object.create(null) + boxed string + custom proto mutation
+const fiObj = { z: 1, 2: 'two', a: 3, 0: 'zero' };
+let fi1 = [];
+for (let k in fiObj) fi1.push(k);
+let fi2 = [];
+for (let k in fiObj) fi2.push(k);
+const nulObj = Object.assign(Object.create(null), { p: 1, q: 2 });
+let fiN = [];
+for (let k in nulObj) fiN.push(k);
+const bs = new String('hi');
+bs.extra = 9;
+let fiB = [];
+for (let k in bs) fiB.push(k);
+const fiProto = { fiExtra: 1 };
+const fiChild = Object.assign(Object.create(fiProto), { x: 1, y: 2 });
+let fiP = [];
+for (let k in fiChild) fiP.push(k);
+
+// 5. External tail-append string concat (>16KB) + UTF-16 promotion
+let html = '';
+for (let i = 0; i < 400; i++) html += '<div class="item-' + i + '">hello</div>';
+const html2 = html + '—ok';
+
+// 6. RegExp fast paths (kind 1 ranges/negated, kind 4 ^cls*$/u & ^cls+$, kind 5 req byte, FastMatcher literal & class run)
+const rRange = /[\\t\\x7F-\\xA0\\u2028\\u2029]/;
+const rNeg = /[^ ]/;
+const rWholeU = /^(?:[a-z0-9]|_)*$/u;
+const rSpacePlus = /^\\s+$/;
+const rBlank = /^[ \\t]*$/;
+const rAltNl = /[ \\t]\\n|\\n[ \\t]/;
+const rCr = /\\r\\n|\\r/g;
+const rNcr = /&#(?:(\\d{1,7})|[Xx]([A-Fa-f0-9]{1,6}));/;
+const rLead = /^[ \\t]+/;
+const rEndHash = /#$/;
+const rSticky = /abc/y;
+rSticky.lastIndex = 3;
+const rxOut = [
+  rRange.test('plain ascii'), rRange.test('has\\ttab'), rRange.test('lat\\x80'), rRange.test('u\\u2028'),
+  rNeg.test('   '), rNeg.test('  x '),
+  rWholeU.test(''), rWholeU.test('abc_123'), rWholeU.test('abc-123'), rWholeU.test('café'),
+  rSpacePlus.test(''), rSpacePlus.test(' \\t\\n'), rSpacePlus.test(' a '), rSpacePlus.test('\\u00A0'),
+  rBlank.test(''), rBlank.test(' \\t '), rBlank.test(' x'),
+  rAltNl.test('no newline here'), rAltNl.test('ok\\nnext'), rAltNl.test('trail \\nnext'), rAltNl.test('ok\\n\\tind'),
+  'a\\r\\nb\\rc'.replace(rCr, '|'),
+  rNcr.test('no amp'), rNcr.test('x &#65; y'), rNcr.exec('x &#x41; y')[2],
+  rLead.exec('  \\thello')[0].length, rLead.exec('hello'),
+  rEndHash.test('abc#'), rEndHash.test('abc#d'),
+  rSticky.exec('xxxabc')[0], rSticky.lastIndex
+].join(',');
+
+console.log(sumA, sumB, wSum, afterProto, afterDel, aOwn, mIdx,
+  fi1.join('|'), fi2.join('|'), fiN.join('|'), fiB.join('|'), fiP.join('|'),
+  html.length, html2.length, html2.endsWith('—ok'), rxOut);` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

@@ -339,6 +339,8 @@ pub struct CompiledRegExp {
     pub(crate) literal_prefix: Vec<u8>, // case-sensitive ASCII prefix for fast scanning
     pub(crate) first_ascii_mask: [u64; 2],
     pub(crate) has_first_ascii_mask: bool,
+    pub(crate) fast_matcher: crate::regexp_fast::FastMatcher,
+    pub(crate) required_ascii_byte: Option<u8>,
 }
 
 impl CompiledRegExp {
@@ -379,76 +381,6 @@ pub struct RegExpCache {
     pub tracked_bytes: usize,
 }
 
-fn build_regexp_fast_entry(c: &CompiledRegExp) -> crate::abi::RegExpFastEntry {
-    use crate::abi::RegExpFastEntry;
-    let icase = (c.flags & FLAG_I) != 0;
-    let multiline = (c.flags & FLAG_M) != 0;
-    let unicode = (c.flags & FLAG_U) != 0;
-    // Kind 3 / Kind 1: unanchored single-character op `[Save(0), op, Save(1), Match]`.
-    if !unicode
-        && c.ops.len() == 4
-        && matches!(c.ops[0], Op::Save(0))
-        && matches!(c.ops[2], Op::Save(1))
-        && matches!(c.ops[3], Op::Match)
-    {
-        match c.ops[1] {
-            Op::Lit(u) if u < 128 && !icase => {
-                return RegExpFastEntry { mask_lo: 0, mask_hi: 0, kind: 3, aux: u as u32 };
-            }
-            Op::Lit(u) if u < 128 => {
-                let mut m = [0u64; 2];
-                set_mask_bit(&mut m, u as u8);
-                set_mask_bit(&mut m, ascii_flip_case(u as u8));
-                return RegExpFastEntry { mask_lo: m[0], mask_hi: m[1], kind: 1, aux: 0 };
-            }
-            Op::Class(cid) => {
-                let cls = &c.classes[cid as usize];
-                if !cls.negated
-                    && cls.ranges.is_empty()
-                    && cls.astral_ranges.is_empty()
-                    && cls.unicode_props.is_empty()
-                {
-                    let mut m = [0u64; 2];
-                    for b in 0..128u8 {
-                        if cls.matches(b as u16, icase) {
-                            set_mask_bit(&mut m, b);
-                        }
-                    }
-                    let non_ascii_bail = if cls.specials != 0 { 1 } else { 0 };
-                    return RegExpFastEntry { mask_lo: m[0], mask_hi: m[1], kind: 1, aux: non_ascii_bail };
-                }
-            }
-            Op::Digit(false) | Op::Word(false) | Op::Space(false) => {
-                let mut m = [0u64; 2];
-                for b in 0..128u8 {
-                    let hit = match c.ops[1] {
-                        Op::Digit(false) => is_digit(b as u16),
-                        Op::Word(false) => is_word(b as u16),
-                        Op::Space(false) => is_space(b as u16),
-                        _ => false,
-                    };
-                    if hit {
-                        set_mask_bit(&mut m, b);
-                    }
-                }
-                let non_ascii_bail = if matches!(c.ops[1], Op::Space(false)) { 1 } else { 0 };
-                return RegExpFastEntry { mask_lo: m[0], mask_hi: m[1], kind: 1, aux: non_ascii_bail };
-            }
-            _ => {}
-        }
-    }
-    // Kind 2: anchored non-multiline start-byte reject (`^...` rules like marked/js-yaml).
-    if c.anchored_start && !multiline && c.has_first_ascii_mask {
-        return RegExpFastEntry {
-            mask_lo: c.first_ascii_mask[0],
-            mask_hi: c.first_ascii_mask[1],
-            kind: 2,
-            aux: 0,
-        };
-    }
-    RegExpFastEntry::default()
-}
-
 #[inline]
 fn fnv1a_str(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -487,7 +419,8 @@ impl RegExpCache {
             .saturating_add(compiled.literal_prefix.capacity())
             .saturating_add(128);
         let id = self.programs.len() as u32;
-        self.fast_table.push(build_regexp_fast_entry(&compiled));
+        self.fast_table
+            .push(crate::regexp_fast::build_regexp_fast_entry(&compiled));
         self.programs.push(compiled.clone());
         self.tracked_bytes = self.tracked_bytes.saturating_add(prog_bytes);
         self.by_key.insert((source.to_string(), flags), id);
@@ -501,7 +434,7 @@ impl RegExpCache {
 }
 
 #[inline(always)]
-fn ascii_flip_case(b: u8) -> u8 {
+pub(crate) fn ascii_flip_case(b: u8) -> u8 {
     if b.is_ascii_uppercase() {
         b + 32
     } else if b.is_ascii_lowercase() {
@@ -935,7 +868,7 @@ fn is_anchored_start(ast: &Ast, multiline: bool) -> bool {
     }
 }
 
-fn set_mask_bit(m: &mut [u64; 2], b: u8) {
+pub(crate) fn set_mask_bit(m: &mut [u64; 2], b: u8) {
     m[(b >> 6) as usize] |= 1u64 << (b & 63);
 }
 
@@ -1064,6 +997,13 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
     ops.push(Op::Match);
     optimize_possessive(&mut ops, &compiler.classes, flags);
 
+    let (fast_matcher, required_ascii_byte) = crate::regexp_fast::analyze_fast_matcher(
+        &ast,
+        flags,
+        parser.num_captures,
+        &literal_prefix,
+    );
+
     Ok(CompiledRegExp {
         source: source.to_string(),
         flags,
@@ -1078,6 +1018,8 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         literal_prefix,
         first_ascii_mask,
         has_first_ascii_mask,
+        fast_matcher,
+        required_ascii_byte,
     })
 }
 

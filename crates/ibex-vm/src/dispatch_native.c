@@ -803,7 +803,7 @@ int ibex_try_call_native_fast(
         if (__builtin_expect(((uint32_t)rhdr & 0xffu) == CELL_REGEXP
             && rproto == vm->regexp_proto && rprops == 0u
             && (rli & 7u) == STAG_SMI
-            && (rflags & (1u | 16u | 32u)) == 0u
+            && (rflags & (1u | 32u)) == 0u
             && cid < vm->num_regexp_fast, 1)) {
             const RegExpFastEntry *fe = &vm->regexp_fast[cid];
             if (fe->kind != 0u) {
@@ -836,6 +836,39 @@ int ibex_try_call_native_fast(
                         *out_res = (slen > 0u && memchr(sdata, (int)fe->aux, slen) != NULL)
                             ? ETAG_TRUE : ETAG_FALSE;
                         return 1;
+                    } else if (fe->kind == 4u && bid == 172u) {
+                        if (slen == 0u) {
+                            *out_res = (fe->aux & 1u) ? ETAG_FALSE : ETAG_TRUE;
+                            return 1;
+                        }
+                        uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
+                        uint32_t bail = fe->aux & 2u;
+                        int bailed = 0;
+                        for (uint32_t _i = 0; _i < slen; _i++) {
+                            uint8_t ch = sdata[_i];
+                            if (ch < 128u) {
+                                uint64_t m = (ch < 64u) ? m0 : m1;
+                                if (((m >> (ch & 63u)) & 1ull) == 0ull) {
+                                    *out_res = ETAG_FALSE;
+                                    return 1;
+                                }
+                            } else if (bail) {
+                                bailed = 1;
+                                break;
+                            } else {
+                                *out_res = ETAG_FALSE;
+                                return 1;
+                            }
+                        }
+                        if (!bailed) {
+                            *out_res = ETAG_TRUE;
+                            return 1;
+                        }
+                    } else if (fe->kind == 5u) {
+                        if (slen == 0u || memchr(sdata, (int)fe->aux, slen) == NULL) {
+                            *out_res = (bid == 172u) ? ETAG_FALSE : ETAG_NULL;
+                            return 1;
+                        }
                     } else if (fe->kind == 2u) {
                         if (slen == 0u) {
                             *out_res = (bid == 172u) ? ETAG_FALSE : ETAG_NULL;

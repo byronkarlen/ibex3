@@ -327,7 +327,9 @@ impl CompiledRegExp {
         step_budget: usize,
         scratch: &mut ExecScratch,
     ) -> (Result<Option<RegExpMatch>, RegExpError>, usize) {
-        if let Some(fast) = self.try_fast_single_atom(input, start_index) {
+        if let Some(fast) = self.try_fast_single_atom(input, start_index)
+            .or_else(|| if step_budget > 0 { self.fast_matcher.try_exec(input, start_index, self.flags) } else { None })
+        {
             return (
                 Ok(fast.map(|(start, end)| RegExpMatch {
                     start,
@@ -382,7 +384,9 @@ impl CompiledRegExp {
         step_budget: usize,
         scratch: &mut ExecScratch,
     ) -> (Result<Option<usize>, RegExpError>, usize) {
-        if let Some(fast) = self.try_fast_single_atom(input, start_index) {
+        if let Some(fast) = self.try_fast_single_atom(input, start_index)
+            .or_else(|| if step_budget > 0 { self.fast_matcher.try_exec(input, start_index, self.flags) } else { None })
+        {
             return (Ok(fast.map(|(_, end)| end)), 1);
         }
         if self.has_first_ascii_mask && ((self.flags & FLAG_Y) != 0 || self.anchored_start) {

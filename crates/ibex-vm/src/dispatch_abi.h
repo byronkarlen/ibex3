@@ -1086,6 +1086,30 @@ IBEX_ALWAYS_INLINE int inline_pic_get_synth_cell(
     return 0;
 }
 
+IBEX_ALWAYS_INLINE int inline_read_own_slot(
+    const uint8_t *cage,
+    const uint8_t *obj,
+    uint32_t icap,
+    uint32_t slot,
+    uint64_t *out_val
+) {
+    if (__builtin_expect(slot < icap, 1)) {
+        uint32_t sv; memcpy(&sv, obj + 16 + (size_t)slot * 4u, 4);
+        if (__builtin_expect(sv == SV_EMPTY, 0)) return 0;
+        *out_val = unpack_sv(cage, sv);
+        return 1;
+    }
+    uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
+    if (__builtin_expect(ov_off == 0u, 0)) return 0;
+    uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+    uint32_t ov_idx = slot - icap;
+    if (__builtin_expect(ov_idx >= ov_len, 0)) return 0;
+    uint32_t sv; memcpy(&sv, cage + ov_off + 16 + (size_t)ov_idx * 4u, 4);
+    if (__builtin_expect(sv == SV_EMPTY, 0)) return 0;
+    *out_val = unpack_sv(cage, sv);
+    return 1;
+}
+
 IBEX_ALWAYS_INLINE int inline_pic_get_own_props(
     const uint8_t *cage,
     uint32_t props_off,
@@ -1103,21 +1127,10 @@ IBEX_ALWAYS_INLINE int inline_pic_get_own_props(
         else return 0;
     }
     uint32_t kd = e->kind_epoch & 0xffu;
-    if (__builtin_expect(kd == PIC_OWN_INLINE && e->slot < ic, 1)) {
-        uint32_t sv; memcpy(&sv, po + 16 + (size_t)e->slot * 4u, 4);
-        *out_val = unpack_sv(cage, sv);
-        return 1;
-    } else if (kd == PIC_OWN_OVERFLOW && __builtin_expect(ic == e->aux_u32, 1)) {
-        uint32_t ov_off, ov_len, sv;
-        memcpy(&ov_off, po + 8, 4);
-        if (__builtin_expect(ov_off != 0u, 1)) {
-            memcpy(&ov_len, cage + ov_off + 8, 4);
-            if (__builtin_expect(e->slot < ov_len, 1)) {
-                memcpy(&sv, cage + ov_off + 16 + (size_t)e->slot * 4u, 4);
-                *out_val = unpack_sv(cage, sv);
-                return 1;
-            }
-        }
+    if (__builtin_expect(kd == PIC_OWN_INLINE, 1)) {
+        return inline_read_own_slot(cage, po, ic, e->slot, out_val);
+    } else if (kd == PIC_OWN_OVERFLOW) {
+        return inline_read_own_slot(cage, po, ic, e->aux_u32 + e->slot, out_val);
     }
     return 0;
 }
@@ -1143,7 +1156,8 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);
             memcpy(&props, obj + 16, 4);
-            if (props == 0u && proto == vm->array_proto) synth = SYNTH_SHAPE_ARRAY;
+            if (props != 0u) return inline_pic_get_own_props(cage, props, pic, out_callee);
+            if (proto == vm->array_proto) synth = SYNTH_SHAPE_ARRAY;
         } else if (kind == CELL_MAP) {
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);
@@ -1201,10 +1215,11 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
                         }
                     }
                 }
-            } else if (kind == PIC_OWN_INLINE && __builtin_expect(pic->entries[_k].slot < (meta >> 16), 1)) {
-                memcpy(&sv, obj + 16 + pic->entries[_k].slot * 4u, 4);
-                if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
-                    *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
+            } else if (kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW) {
+                uint32_t rsl = (kind == PIC_OWN_INLINE) ? pic->entries[_k].slot : (pic->entries[_k].aux_u32 + pic->entries[_k].slot);
+                uint64_t tmp;
+                if (inline_read_own_slot(cage, obj, meta >> 16, rsl, &tmp) && __builtin_expect((tmp & PTAG_MASK) == PTAG_OBJECT, 1)) {
+                    *out_callee = tmp;
                     return 1;
                 }
             }

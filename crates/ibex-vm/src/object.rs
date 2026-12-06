@@ -604,8 +604,21 @@ pub fn get_prop_result(
             if atom == vm.wk.length { return Ok(Value::from_f64(hdr.extra as f64)); }
             let (arr_props, arr_proto) = unsafe { let a = &*(raw as *const ArrayCell); (a.props, a.proto) };
             if !arr_props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(arr_props) as *const ObjectCell)).header.extra };
-                if let Some(desc) = vm.shapes.lookup(ps, atom) {
+                let ph = unsafe { (*(vm.heap.ptr_to_raw(arr_props) as *const ObjectCell)).header };
+                if let Some(desc) = vm.shapes.lookup(ph.extra, atom) {
+                    if (desc.attrs & PROP_ACCESSOR) == 0
+                        && atom != vm.wk.proto_key
+                        && !vm.shapes.is_dict(ph.extra)
+                        && let Some(p) = pic
+                    {
+                        let icap = ph.aux() as u32;
+                        let entry = if desc.slot < icap {
+                            PicEntry { shape_id: ph.extra, aux_u32: 0, slot: desc.slot, kind_epoch: PicEntry::pack_kind_epoch(PIC_OWN_INLINE, 0) }
+                        } else {
+                            PicEntry { shape_id: ph.extra, aux_u32: icap, slot: desc.slot - icap, kind_epoch: PicEntry::pack_kind_epoch(PIC_OWN_OVERFLOW, 0) }
+                        };
+                        insert_pic(p, entry);
+                    }
                     return crate::descriptor::read_own_prop_value(vm, receiver, arr_props, desc);
                 }
             }

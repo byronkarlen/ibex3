@@ -1130,6 +1130,32 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
                 if !bailed {
                     return Ok(Value::FALSE);
                 }
+            } else if fe.kind == 4 {
+                if r.is_empty() {
+                    return Ok(Value::from_bool((fe.aux & 1) == 0));
+                }
+                let bail = (fe.aux & 2) != 0;
+                let mut bailed = false;
+                for &b in r {
+                    if b < 128 {
+                        let m = if b < 64 { fe.mask_lo } else { fe.mask_hi };
+                        if ((m >> (b & 63)) & 1) == 0 {
+                            return Ok(Value::FALSE);
+                        }
+                    } else if bail {
+                        bailed = true;
+                        break;
+                    } else {
+                        return Ok(Value::FALSE);
+                    }
+                }
+                if !bailed {
+                    return Ok(Value::TRUE);
+                }
+            } else if fe.kind == 5 {
+                if !r.contains(&(fe.aux as u8)) {
+                    return Ok(Value::FALSE);
+                }
             } else if fe.kind == 2 {
                 if r.is_empty() {
                     return Ok(Value::FALSE);
