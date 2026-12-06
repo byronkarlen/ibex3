@@ -529,3 +529,234 @@ pub(crate) fn fast_object_assign_object(
     }
     Ok(true)
 }
+
+/// Zero-allocation own property descriptor lookup for Proxy invariant checks & `Reflect.get`.
+pub(crate) enum FastOwnProp {
+    Absent,
+    Data {
+        val: Value,
+        writable: bool,
+        configurable: bool,
+    },
+    Accessor {
+        get: Value,
+        set: Value,
+        configurable: bool,
+    },
+    Fallback,
+}
+
+#[inline]
+pub(crate) fn fast_own_prop_desc(vm: &Vm, target: Value, atom: u32) -> FastOwnProp {
+    if !target.is_object() {
+        return FastOwnProp::Fallback;
+    }
+    let ptr = target.as_ptr().unwrap();
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    match hdr.kind() {
+        Some(CellKind::Object) => {
+            let sh = hdr.extra;
+            if let Some(desc) = vm.shapes.lookup(sh, atom) {
+                let configurable = (desc.attrs & crate::shape::PROP_CONFIGURABLE) != 0;
+                let slot_v = read_own_slot(vm, ptr, desc.slot);
+                if (desc.attrs & PROP_ACCESSOR) != 0 {
+                    let (get, set) = crate::descriptor::read_accessor_pair(vm, slot_v);
+                    return FastOwnProp::Accessor {
+                        get,
+                        set,
+                        configurable,
+                    };
+                }
+                return FastOwnProp::Data {
+                    val: slot_v,
+                    writable: (desc.attrs & crate::shape::PROP_WRITABLE) != 0,
+                    configurable,
+                };
+            }
+            if !vm.roots.atoms.is_hidden_atom(atom)
+                && vm
+                    .roots
+                    .atoms
+                    .get_str(atom)
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit)
+                && crate::es2024_ops::boxed_string_indices(vm, target).is_some()
+            {
+                return FastOwnProp::Fallback;
+            }
+            FastOwnProp::Absent
+        }
+        Some(CellKind::Array) => {
+            if atom == vm.wk.length {
+                return FastOwnProp::Data {
+                    val: Value::from_f64(crate::array::array_len(vm, ptr) as f64),
+                    writable: crate::object_es2024::is_array_length_writable(vm, ptr),
+                    configurable: false,
+                };
+            }
+            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
+            if !props.is_null() {
+                return FastOwnProp::Fallback;
+            }
+            if let Some(idx) =
+                crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
+            {
+                let i = idx as usize;
+                if crate::array::array_has(vm, ptr, i) {
+                    let ro = hdr.is_frozen_cell();
+                    return FastOwnProp::Data {
+                        val: crate::array::array_get(vm, ptr, i),
+                        writable: !ro,
+                        configurable: !ro,
+                    };
+                }
+            }
+            FastOwnProp::Absent
+        }
+        _ => FastOwnProp::Fallback,
+    }
+}
+
+/// Zero-alloc ES2024 §10.5.8 `Proxy.[[Get]]` invariant check for ordinary Object/Array targets.
+/// Returns `Ok(true)` if checked and valid, `Ok(false)` to fall back to `getOwnPropertyDescriptor`.
+pub(crate) fn check_proxy_get_fast(
+    vm: &mut Vm,
+    target: Value,
+    atom: u32,
+    res: Value,
+) -> Result<bool, Value> {
+    match fast_own_prop_desc(vm, target, atom) {
+        FastOwnProp::Absent => Ok(true),
+        FastOwnProp::Data { val, writable, configurable } => {
+            if !configurable && !writable && !crate::collections::same_value(vm, res, val) {
+                return Err(vm.make_type_error(
+                    "'get' on proxy: property is read-only and non-configurable",
+                ));
+            }
+            Ok(true)
+        }
+        FastOwnProp::Accessor { get, configurable, .. } => {
+            if !configurable && get.is_undefined() && !res.is_undefined() {
+                return Err(vm.make_type_error(
+                    "'get' on proxy: non-configurable accessor has undefined getter",
+                ));
+            }
+            Ok(true)
+        }
+        FastOwnProp::Fallback => Ok(false),
+    }
+}
+
+/// Zero-alloc ES2024 §10.5.9 `Proxy.[[Set]]` invariant check for ordinary Object/Array targets.
+pub(crate) fn check_proxy_set_fast(
+    vm: &mut Vm,
+    target: Value,
+    atom: u32,
+    val: Value,
+) -> Result<bool, Value> {
+    match fast_own_prop_desc(vm, target, atom) {
+        FastOwnProp::Absent => Ok(true),
+        FastOwnProp::Data { val: tval, writable, configurable } => {
+            if !configurable && !writable && !crate::collections::same_value(vm, val, tval) {
+                return Err(vm.make_type_error(
+                    "'set' on proxy: trap returned truish for non-writable non-configurable property",
+                ));
+            }
+            Ok(true)
+        }
+        FastOwnProp::Accessor { set, configurable, .. } => {
+            if !configurable && set.is_undefined() {
+                return Err(vm.make_type_error(
+                    "'set' on proxy: trap returned truish for non-configurable accessor with undefined setter",
+                ));
+            }
+            Ok(true)
+        }
+        FastOwnProp::Fallback => Ok(false),
+    }
+}
+
+/// Cached-shape fast path for `TagArgumentsObj` (arity `0..=8`): writes inline slots directly
+/// and assigns the cached `args_shapes[len]` with zero shape transitions or atom interning.
+pub(crate) fn try_fast_tag_arguments_obj(
+    vm: &mut Vm,
+    arr_val: Value,
+    len: usize,
+) -> Result<Option<Value>, Value> {
+    if len > 8 {
+        return Ok(None);
+    }
+    let cached_sh = vm.shapes.args_shapes[len];
+    if cached_sh == 0 {
+        return Ok(None);
+    }
+    // Look up `%Array.prototype.values%` and `%ThrowTypeError%` accessor pair via direct shape slots.
+    let ap = vm.roots.intrinsics.array_proto;
+    let fp = vm.roots.intrinsics.function_proto;
+    let a_vals = vm.roots.atoms.intern("values");
+    let a_caller = vm.roots.atoms.intern("caller");
+    let arr_vals = crate::object::get_prop_by_atom(vm, Value::from_object(ap), a_vals);
+    let fp_sh = unsafe { (*(vm.heap.ptr_to_raw(fp) as *const ObjectCell)).header.extra };
+    let Some(cdesc) = vm.shapes.lookup(fp_sh, a_caller) else {
+        return Ok(None);
+    };
+    if (cdesc.attrs & PROP_ACCESSOR) == 0 {
+        return Ok(None);
+    }
+    let pair_val = read_own_slot(vm, fp, cdesc.slot);
+
+    let mut scope = vm.root_scope();
+    let h_arr = scope.root(arr_val);
+    let h_av = scope.root(arr_vals);
+    let h_pair = scope.root(pair_val);
+    let op = scope.vm_ref().roots.intrinsics.object_proto;
+    let icap = (len + 4) as u16;
+    let obj = crate::object::alloc_object_with_proto(scope.vm(), op, icap)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_obj = scope.root(Value::from_object(obj));
+    // All inline slots are already SmallValue::UNDEFINED; set cached_sh immediately so GC traces
+    // every slot written below even if pack_small_value triggers a nursery collection!
+    unsafe {
+        (*(scope.vm_ref().heap.ptr_to_raw(obj) as *mut ObjectCell)).header.extra = cached_sh;
+    }
+    let write_slot = |vm: &mut Vm, obj_p: HeapPtr32, idx: usize, sv: SmallValue| {
+        unsafe {
+            let dst = vm
+                .heap
+                .ptr_to_raw(obj_p)
+                .add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue;
+            *dst.add(idx) = sv;
+        }
+        if !vm.heap.is_nursery(obj_p) {
+            vm.heap.write_barrier_sv(obj_p, sv);
+        }
+    };
+    for i in 0..len {
+        let v = crate::array::array_get(scope.vm_ref(), scope.get_ptr(h_arr), i);
+        let sv = scope
+            .vm()
+            .pack_small_value(v)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let obj_live = scope.get_ptr(h_obj);
+        write_slot(scope.vm(), obj_live, i, sv);
+    }
+    let obj_live = scope.get_ptr(h_obj);
+    write_slot(scope.vm(), obj_live, len, SmallValue::from_smi(len as i32).unwrap());
+    let av_live = scope.get(h_av);
+    let av_sv = scope
+        .vm()
+        .pack_small_value(av_live)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let obj_live = scope.get_ptr(h_obj);
+    write_slot(scope.vm(), obj_live, len + 1, av_sv);
+    let pair_live = scope.get(h_pair);
+    let pair_sv = scope
+        .vm()
+        .pack_small_value(pair_live)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let obj_live = scope.get_ptr(h_obj);
+    write_slot(scope.vm(), obj_live, len + 2, pair_sv);
+    write_slot(scope.vm(), obj_live, len + 3, SmallValue::TRUE);
+    Ok(Some(Value::from_object(obj_live)))
+}

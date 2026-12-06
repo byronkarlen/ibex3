@@ -139,42 +139,33 @@ pub fn read_own_prop_value(
 pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
     let raw = vm.heap.ptr_to_raw(ptr);
     let hdr = unsafe { *(raw as *const CellHeader) };
-    unsafe {
-        (*(raw as *mut CellHeader)).meta |= FLAG_FROZEN;
-    }
-    match hdr.kind() {
-        Some(CellKind::Object) => {
-            let new_shape = vm.shapes.derive_with_attrs_cleared(
-                hdr.extra,
-                SHAPE_FLAG_FROZEN | SHAPE_FLAG_SEALED | SHAPE_FLAG_NON_EXTENSIBLE,
-                PROP_WRITABLE | PROP_CONFIGURABLE,
-            );
-            unsafe {
-                let obj = vm.heap.ptr_to_raw(ptr) as *mut ObjectCell;
-                (*obj).header.extra = new_shape;
-            }
+    unsafe { (*(raw as *mut CellHeader)).meta |= FLAG_FROZEN; }
+    if hdr.kind() == Some(CellKind::Object) {
+        let need_bump = vm.shapes.is_proto(hdr.extra) || vm.shapes.is_dict(hdr.extra);
+        let new_shape = vm.shapes.derive_with_attrs_cleared(
+            hdr.extra,
+            SHAPE_FLAG_FROZEN | SHAPE_FLAG_SEALED | SHAPE_FLAG_NON_EXTENSIBLE,
+            PROP_WRITABLE | PROP_CONFIGURABLE,
+        );
+        unsafe {
+            let obj = vm.heap.ptr_to_raw(ptr) as *mut ObjectCell;
+            (*obj).header.extra = new_shape;
+            (*obj).header.meta |= ibex_heap::FLAG_NON_EXTENSIBLE;
+        }
+        if need_bump {
             vm.shapes.bump_proto_epoch();
             vm.sync_epoch_and_caches();
         }
-        Some(CellKind::NativeFn) => {
-            let props = unsafe { (*(raw as *const NativeFnCell)).props };
-            if !props.is_null() {
-                freeze_object(vm, props);
-            }
-        }
-        Some(CellKind::Closure) => {
-            let props = unsafe { (*(raw as *const ClosureCell)).props };
-            if !props.is_null() {
-                freeze_object(vm, props);
-            }
-        }
-        Some(CellKind::Array) => {
-            let props = unsafe { (*(raw as *const ArrayCell)).props };
-            if !props.is_null() {
-                freeze_object(vm, props);
-            }
-        }
-        _ => {}
+        return;
+    }
+    let props = match hdr.kind() {
+        Some(CellKind::NativeFn) => unsafe { (*(raw as *const NativeFnCell)).props },
+        Some(CellKind::Closure) => unsafe { (*(raw as *const ClosureCell)).props },
+        Some(CellKind::Array) => unsafe { (*(raw as *const ArrayCell)).props },
+        _ => HeapPtr32::NULL,
+    };
+    if !props.is_null() {
+        freeze_object(vm, props);
     }
 }
 
@@ -190,10 +181,19 @@ fn apply_integrity_flags(vm: &mut Vm, ptr: HeapPtr32, set_flags: u16, clear_attr
         return;
     };
     let thdr = unsafe { *(vm.heap.ptr_to_raw(target) as *const CellHeader) };
+    let need_bump = vm.shapes.is_proto(thdr.extra) || vm.shapes.is_dict(thdr.extra);
     let new_shape = vm.shapes.derive_with_attrs_cleared(thdr.extra, set_flags, clear_attrs);
-    unsafe { (*(vm.heap.ptr_to_raw(target) as *mut ObjectCell)).header.extra = new_shape; }
-    vm.shapes.bump_proto_epoch();
-    vm.sync_epoch_and_caches();
+    unsafe {
+        let cell = vm.heap.ptr_to_raw(target) as *mut ObjectCell;
+        (*cell).header.extra = new_shape;
+        if (set_flags & SHAPE_FLAG_NON_EXTENSIBLE) != 0 {
+            (*cell).header.meta |= ibex_heap::FLAG_NON_EXTENSIBLE;
+        }
+    }
+    if need_bump {
+        vm.shapes.bump_proto_epoch();
+        vm.sync_epoch_and_caches();
+    }
 }
 
 pub fn seal_object(vm: &mut Vm, ptr: HeapPtr32) {

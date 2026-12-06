@@ -115,6 +115,11 @@ pub struct ShapeTable {
     pub proto_epoch: u32,
     /// Cached frozen empty shape ID (created lazily on first empty intrinsic freeze).
     pub(crate) frozen_empty_shape: u32,
+    /// Memoized `(base_shape, extra_flags, clear_attr_mask) -> derived_shape` transitions
+    /// (prevents shape explosion when `Object.freeze`/`Object.seal` runs on many objects).
+    pub(crate) integrity_transitions: FxHashMap<(u32, u16, u8), u32>,
+    /// Cached unmapped `arguments` object shapes for arities `0..=8` (lazily populated).
+    pub(crate) args_shapes: [u32; 9],
     /// Monotonic epoch bumped on any shape creation or mutation (for O(1) RealmTemplate reset check).
     pub(crate) mutation_epoch: u64,
     /// Approximate heap bytes owned by Rust-side `ShapeTable` storage (`shapes` + `prop_map`s).
@@ -145,6 +150,8 @@ impl ShapeTable {
             shapes,
             proto_epoch,
             frozen_empty_shape,
+            integrity_transitions: FxHashMap::default(),
+            args_shapes: [0; 9],
             mutation_epoch: 0,
             approx_bytes: 0,
             charged_bytes: 0,
@@ -199,7 +206,15 @@ impl ShapeTable {
         for id in self.rewind_enum_log.drain(..) {
             self.shapes[id as usize].enum_cache = None;
         }
-        self.shapes.truncate(tmpl.shapes.len());
+        let base_len = tmpl.shapes.len();
+        self.shapes.truncate(base_len);
+        self.integrity_transitions
+            .retain(|&(base, _, _), &mut dst| (base as usize) < base_len && (dst as usize) < base_len);
+        for s in &mut self.args_shapes {
+            if (*s as usize) >= base_len {
+                *s = 0;
+            }
+        }
         self.mutation_epoch = tmpl.mutation_epoch;
         self.approx_bytes = tmpl.approx_bytes;
         self.charged_bytes = 0;
@@ -239,6 +254,8 @@ impl ShapeTable {
             shapes,
             proto_epoch: 1,
             frozen_empty_shape: 0,
+            integrity_transitions: FxHashMap::default(),
+            args_shapes: [0; 9],
             mutation_epoch: 0,
             approx_bytes: 0,
             charged_bytes: 0,
@@ -736,6 +753,15 @@ impl ShapeTable {
             }
             return base_id;
         }
+        if new_flags == old_flags && clear_attr_mask == 0 {
+            return base_id;
+        }
+        if let Some(&cached) = self
+            .integrity_transitions
+            .get(&(base_id, extra_flags, clear_attr_mask))
+        {
+            return cached;
+        }
         let keys = self.own_keys_in_order(base_id);
         let mut map = FxHashMap::with_capacity_and_hasher(keys.len(), FxBuildHasher);
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
@@ -753,6 +779,8 @@ impl ShapeTable {
                 prop_map: None,
                 enum_cache: None,
             });
+            self.integrity_transitions
+                .insert((base_id, extra_flags, clear_attr_mask), cur);
             return cur;
         }
         let mut parent = 0u32;
@@ -778,6 +806,8 @@ impl ShapeTable {
             .approx_bytes
             .saturating_add(map.capacity() * 16 + core::mem::size_of::<FxHashMap<u32, PropDesc>>());
         self.shapes[cur as usize].prop_map = Some(Box::new(map));
+        self.integrity_transitions
+            .insert((base_id, extra_flags, clear_attr_mask), cur);
         cur
     }
 

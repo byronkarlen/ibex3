@@ -456,6 +456,85 @@ const rxOut = [
 console.log(sumA, sumB, wSum, afterProto, afterDel, aOwn, mIdx,
   fi1.join('|'), fi2.join('|'), fiN.join('|'), fiB.join('|'), fiP.join('|'),
   html.length, html2.length, html2.endsWith('—ok'), rxOut);` },
+  { name: 'wave8-regexp-proxy-freeze-args-hasown', src: `"use strict";
+// 1. RegExp fast matchers: neg-lookahead anchored class run, Latin-1 surrogate-branch pruning,
+//    sticky alt2 literal capture, unanchored SingleClass & ClassRun global replace/exec
+const rYamlPrint = /^(?:(?:(?!(?:[\\n\\r]|\\uFEFF))[\\x09\\x0A\\x0D\\x20-\\x7E\\x85\\xA0-\\uD7FF\\uE000-\\uFFFD\\u{10000}-\\u{10FFFF}])|\\n)*$/u;
+const rSurrCtrl = /[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F-\\x84\\x86-\\x9F\\uFFFE\\uFFFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?:[^\\uD800-\\uDBFF]|^)[\\uDC00-\\uDFFF]/;
+const rHtmlEsc = /[<>"']|&(?!(#\\d{1,7}|#[Xx][a-fA-F0-9]{1,6}|\\w+);)/;
+const rNlSticky = /(\\n|\\r\\n)/y;
+const rEsc = /[&<>"'\`=\\/]/g;
+const rSpaces = /\\s+/g;
+rNlSticky.lastIndex = 1;
+const mNl1 = rNlSticky.exec('a\\nb');
+rNlSticky.lastIndex = 1;
+const mNl2 = rNlSticky.exec('a\\r\\nb');
+const rxRes = [
+  rYamlPrint.test('hello\\nworld'), rYamlPrint.test('hello\\r\\nworld'), rYamlPrint.test('café\\n'),
+  rYamlPrint.exec('hello\\rworld'), rSurrCtrl.test('plain ascii'), rSurrCtrl.test('bad\\x07bell'),
+  rSurrCtrl.exec('plain ascii'), rSurrCtrl.test('\\uD800'),
+  rHtmlEsc.test('clean text'), rHtmlEsc.test('a &amp; b'), rHtmlEsc.test('a & b'), rHtmlEsc.test('<b>'),
+  mNl1[0].length, mNl1[1].length, mNl2[0].length, mNl2[1].length,
+  'a<b>c&d'.replace(rEsc, '_'), '  a\\t\\nb   c '.replace(rSpaces, '-')
+].join('|');
+
+// 2. Proxy zero-alloc invariants + frozen/sealed non-configurable checks + Reflect.get super chain
+const base = { a: 10, get doubled() { return this.x * 2; } };
+const child = Object.create(base);
+child.x = 21;
+const rGet = Reflect.get(base, 'a', child) + ':' + Reflect.get(base, 'doubled', child);
+const ro = Object.freeze({ fixed: 99, k: 1 });
+const pBadGet = new Proxy(ro, { get(t, p) { return p === 'fixed' ? 100 : t[p]; } });
+let pGetThrew = 0;
+try { void pBadGet.fixed; } catch (e) { if (e instanceof TypeError) pGetThrew = 1; }
+const pBadSet = new Proxy(ro, { set() { return true; } });
+let pSetThrew = 0;
+try { pBadSet.fixed = 100; } catch (e) { if (e instanceof TypeError) pSetThrew = 1; }
+const pGood = new Proxy({ n: 5 }, { get(t, p) { return t[p] + 1; }, set(t, p, v) { t[p] = v * 2; return true; } });
+pGood.n = 7;
+
+// 3. Cached freeze shapes + Object.isFrozen (mutable, preventExtensions empty vs non-empty, frozen)
+const fObjs = [];
+for (let i = 0; i < 8; i++) fObjs.push(Object.freeze({ x: i, y: i + 1 }));
+const mutObj = { x: 1 };
+const peEmpty = Object.preventExtensions({});
+const peNonEmpty = Object.preventExtensions({ x: 1 });
+const frRes = [
+  Object.isFrozen(mutObj), Object.isFrozen(peEmpty), Object.isFrozen(peNonEmpty),
+  Object.isFrozen(fObjs[7]), Object.isFrozen(42), Object.getPrototypeOf(mutObj) === Object.prototype,
+  Object.getPrototypeOf([]) === Array.prototype, Object.is(NaN, NaN), Object.is(0, -0), Object.is(3, 3)
+].join('|');
+
+// 4. Object.hasOwn / hasOwnProperty.call caching + prototype-key soundness (must not shadow toString!)
+const ho = { a: 1 };
+const hoRes = [
+  Object.prototype.hasOwnProperty.call(ho, 'a'),
+  Object.prototype.hasOwnProperty.call(ho, 'toString'),
+  Object.prototype.hasOwnProperty.call(ho, 'missing'),
+  typeof ho['toString'],
+  Object.hasOwn(ho, 'a'), Object.hasOwn(ho, 'missing'),
+  Object.prototype.toString.call(ho), Object.prototype.toString.call([1]),
+  (0).toString(), (42).toString(10), (-12345).toString(), (255).toString(16)
+].join('|');
+
+// 5. Cached arguments object shapes (arity 0..4, callee throws, Symbol.iterator, GC-safe doubles)
+function collectArgs() {
+  let s = arguments.length + ':';
+  for (const v of arguments) s += v + ',';
+  let cThrew = 0;
+  try { void arguments.callee; } catch (e) { if (e instanceof TypeError) cThrew = 1; }
+  return s + Object.prototype.toString.call(arguments) + ':' + cThrew;
+}
+let argOut = '';
+for (let i = 0; i < 4; i++) argOut = collectArgs(1.5, 'x', i) + ';' + collectArgs();
+
+// 6. Negative & positive integer property keys on plain objects
+const negMap = {};
+for (let d = -5; d <= 5; d++) negMap[d] = d * d;
+let negSum = 0;
+for (let d = -5; d <= 5; d++) negSum += negMap[d];
+
+console.log(rxRes, rGet, pGetThrew, pSetThrew, pGood.n, frRes, hoRes, argOut, negSum);` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

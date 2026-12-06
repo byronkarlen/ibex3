@@ -1114,22 +1114,26 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
         let (r, tb, _, _) = unsafe { string_parts(&vm.heap, str_ptr) };
         if !tb {
             if fe.kind == 3 {
-                return Ok(Value::from_bool(r.contains(&(fe.aux as u8))));
-            } else if fe.kind == 1 {
-                let mut bailed = false;
+                return Ok(Value::from_bool(crate::simd::find_byte_simd(r, fe.aux as u8).is_some()));
+            } else if fe.kind == 1 || fe.kind == 6 {
+                let (mut bailed, mut hit) = (false, false);
                 for &b in r {
                     if b < 128 {
                         let m = if b < 64 { fe.mask_lo } else { fe.mask_hi };
                         if ((m >> (b & 63)) & 1) != 0 {
-                            return Ok(Value::TRUE);
+                            hit = true;
+                            break;
                         }
                     } else if fe.aux != 0 {
                         bailed = true;
                         break;
                     }
                 }
-                if !bailed {
+                if !hit && !bailed {
                     return Ok(Value::FALSE);
+                }
+                if hit && fe.kind == 1 {
+                    return Ok(Value::TRUE);
                 }
             } else if fe.kind == 4 {
                 if r.is_empty() {
@@ -1154,7 +1158,7 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
                     return Ok(Value::TRUE);
                 }
             } else if fe.kind == 5 {
-                if !r.contains(&(fe.aux as u8)) {
+                if crate::simd::find_byte_simd(r, fe.aux as u8).is_none() {
                     return Ok(Value::FALSE);
                 }
             } else if fe.kind == 2 {

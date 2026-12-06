@@ -69,6 +69,7 @@
 #define CELL_PROXY          21u
 #define CELL_STRING_SLICE   23u
 #define FLAG_FROZEN         (1u << 9)
+#define FLAG_NON_EXTENSIBLE (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
 #define FLAG_TA_AUTO_LEN    (1u << 15)
 #define FLAG_TWO_BYTE       (1u << 10)

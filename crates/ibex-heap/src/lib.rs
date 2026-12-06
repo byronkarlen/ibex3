@@ -23,7 +23,7 @@ pub use cell::{
     CollectionCell, DoubleArrayCell, ElementsKind, FLAG_AB_RESIZABLE, FLAG_CAP_DENIED, FLAG_COW,
     FLAG_EXTERNAL,
     FLAG_FN_LENGTH_DELETED, FLAG_FN_NAME_DELETED, FLAG_FORWARDED, FLAG_FROZEN, FLAG_HOST_ARENA,
-    FLAG_IMMUTABLE_PROTO, FLAG_MARKED, FLAG_PROMISE_UNHANDLED, FLAG_REMEMBERED, FLAG_TA_AUTO_LEN,
+    FLAG_IMMUTABLE_PROTO, FLAG_MARKED, FLAG_NON_EXTENSIBLE, FLAG_PROMISE_UNHANDLED, FLAG_REMEMBERED, FLAG_TA_AUTO_LEN,
     FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell,
     SmallValueArrayCell, StringExternalCell, StringInlineCell, StringSliceCell, TypedArrayCell,
     TypedArrayKind, UpvalCell, WeakRefCell, align8, cell_byte_size, closure_size,

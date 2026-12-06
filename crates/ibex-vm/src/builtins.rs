@@ -137,12 +137,81 @@ pub fn call_builtin(
                 Value::from_object(p)
             })
         }
-        BuiltinId::ObjectHasOwn => {
-            let obj = crate::es2024_ops::to_object(vm, arg0)?;
+        BuiltinId::ObjectHasOwn | BuiltinId::ObjectProtoHasOwn => {
+            let (raw_obj, raw_key) = if id == BuiltinId::ObjectHasOwn {
+                (arg0, arg1)
+            } else {
+                (this_val, arg0)
+            };
+            // Ultra-fast zero-alloc path for plain ObjectCell + string/primitive key + by_val_get fill.
+            if raw_obj.is_object() && !raw_key.is_object() {
+                let ptr = raw_obj.as_ptr().unwrap();
+                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+                if hdr.kind() == Some(CellKind::Object) {
+                    let sh = hdr.extra;
+                    let atom = crate::es2024_wave2::to_property_key_atom(vm, raw_key)?;
+                    if let Some(desc) = vm.shapes.lookup(sh, atom) {
+                        if raw_key.is_string()
+                            && !vm.shapes.is_dict(sh)
+                            && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
+                            && desc.slot <= 0x00ff_ffff
+                        {
+                            let kp = raw_key.as_ptr().unwrap().raw();
+                            let h = ((sh.wrapping_mul(2654435761)) ^ (kp.wrapping_mul(40503))) & 1023;
+                            vm.by_val_get[h as usize] = crate::abi::ByValEntry {
+                                shape_id: sh,
+                                key_str: kp,
+                                slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | desc.slot,
+                                new_shape_id: 0,
+                            };
+                        }
+                        return Ok(Value::TRUE);
+                    }
+                    let is_boxed_idx = !vm.roots.atoms.is_hidden_atom(atom)
+                        && vm.roots.atoms.get_str(atom).as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        && crate::es2024_ops::boxed_string_indices(vm, raw_obj).is_some();
+                    if !is_boxed_idx {
+                        if raw_key.is_string() && !vm.shapes.is_dict(sh) {
+                            let proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto };
+                            let proto_absent = proto.is_null()
+                                || (proto == vm.roots.intrinsics.object_proto && {
+                                    let op_sh = unsafe { (*(vm.heap.ptr_to_raw(proto) as *const ibex_heap::ObjectCell)).header.extra };
+                                    let op_pr = unsafe { (*(vm.heap.ptr_to_raw(proto) as *const ibex_heap::ObjectCell)).proto };
+                                    op_pr.is_null() && vm.shapes.lookup(op_sh, atom).is_none()
+                                });
+                            if proto_absent {
+                                let kp = raw_key.as_ptr().unwrap().raw();
+                                let h = ((sh.wrapping_mul(2654435761)) ^ (kp.wrapping_mul(40503))) & 1023;
+                                vm.by_val_get[h as usize] = crate::abi::ByValEntry {
+                                    shape_id: sh,
+                                    key_str: kp,
+                                    slot_kind: crate::abi::PIC_ABSENT << 24,
+                                    new_shape_id: 0,
+                                };
+                            }
+                        }
+                        return Ok(Value::FALSE);
+                    }
+                }
+            }
             let mut scope = vm.root_scope();
+            let h_raw_obj = scope.root(raw_obj);
+            let obj = if id == BuiltinId::ObjectHasOwn {
+                let ro = scope.get(h_raw_obj);
+                crate::es2024_ops::to_object(scope.vm(), ro)?
+            } else {
+                Value::UNDEFINED
+            };
             let h_obj = scope.root(obj);
-            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), arg1)?;
-            let ov = scope.get(h_obj);
+            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), raw_key)?;
+            let ov = if id == BuiltinId::ObjectHasOwn {
+                scope.get(h_obj)
+            } else {
+                let tv = scope.get(h_raw_obj);
+                let o = crate::es2024_ops::to_object(scope.vm(), tv)?;
+                scope.set(h_obj, o);
+                o
+            };
             if crate::proxy::is_proxy(scope.vm_ref(), ov) {
                 let d =
                     crate::proxy::proxy_get_own_prop_desc(scope.vm(), ov.as_ptr().unwrap(), atom)?;
@@ -151,41 +220,10 @@ pub fn call_builtin(
             let k_val = if let Some(sym) = scope.vm_ref().roots.atoms.symbol_for_atom(atom) {
                 Value::from_symbol(sym)
             } else {
-                let key_s = scope.vm_ref().roots.atoms.get_str(atom).to_owned();
                 Value::from_string(
                     scope
                         .vm()
-                        .alloc_str(&key_s)
-                        .map_err(|_| scope.vm().make_range_error("oom"))?,
-                )
-            };
-            let ov = scope.get(h_obj);
-            Ok(Value::from_bool(crate::descriptor::has_own_property(
-                scope.vm(),
-                ov,
-                k_val,
-            )))
-        }
-        BuiltinId::ObjectProtoHasOwn => {
-            let mut scope = vm.root_scope();
-            let h_this = scope.root(this_val);
-            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), arg0)?;
-            let tv = scope.get(h_this);
-            let obj = crate::es2024_ops::to_object(scope.vm(), tv)?;
-            let h_obj = scope.root(obj);
-            if crate::proxy::is_proxy(scope.vm_ref(), obj) {
-                let d =
-                    crate::proxy::proxy_get_own_prop_desc(scope.vm(), obj.as_ptr().unwrap(), atom)?;
-                return Ok(Value::from_bool(!d.is_undefined()));
-            }
-            let k_val = if let Some(sym) = scope.vm_ref().roots.atoms.symbol_for_atom(atom) {
-                Value::from_symbol(sym)
-            } else {
-                let key_s = scope.vm_ref().roots.atoms.get_str(atom).to_owned();
-                Value::from_string(
-                    scope
-                        .vm()
-                        .alloc_str(&key_s)
+                        .get_atom_str_cell(atom)
                         .map_err(|_| scope.vm().make_range_error("oom"))?,
                 )
             };

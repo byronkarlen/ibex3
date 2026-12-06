@@ -11,6 +11,7 @@ use crate::regexp::{
     CompiledRegExp, FLAG_I, FLAG_M, FLAG_U, FLAG_Y, Op, RegExpError, RegExpInput, ascii_flip_case,
     is_digit, is_space, is_word, set_mask_bit,
 };
+use crate::regexp_exec::FlatMatches;
 use crate::regexp_parse::Ast;
 
 #[inline]
@@ -36,6 +37,22 @@ pub(crate) enum FastMatcher {
         end_anchor: bool,
         non_ascii_bail: bool,
     },
+    /// Single-capture unanchored single ASCII character class (`<atom>`).
+    SingleClass {
+        ascii_mask: [u64; 2],
+        non_ascii_bail: bool,
+    },
+    /// Single-capture unanchored greedy ASCII class run (`<atom>+`).
+    ClassRun {
+        ascii_mask: [u64; 2],
+        non_ascii_bail: bool,
+    },
+    /// Sticky (`/y`) 2-branch ASCII literal alternation with optional outer capture (`(a|b)/y`).
+    StickyAlt2Lit {
+        a: Box<[u8]>,
+        b: Box<[u8]>,
+        has_cap1: bool,
+    },
     /// Single-capture case-sensitive non-multiline ASCII literal (`lit`, `^lit`, `lit$`, `^lit$`).
     Literal {
         bytes: Box<[u8]>,
@@ -44,9 +61,199 @@ pub(crate) enum FastMatcher {
     },
     /// Necessary-condition ASCII byte that every match must consume at or after `start_index`.
     RequiredByte(u8),
+    /// Necessary-condition Latin-1 first-byte ASCII mask for unanchored complex alternations.
+    FirstByteMask {
+        ascii_mask: [u64; 2],
+        non_ascii_bail: bool,
+    },
+}
+
+#[inline(always)]
+fn mask_has(mask: &[u64; 2], b: u8) -> bool {
+    let m = if b < 64 { mask[0] } else { mask[1] };
+    ((m >> (b & 63)) & 1) != 0
 }
 
 impl FastMatcher {
+    #[inline(always)]
+    pub(crate) fn is_cap1_whole_match(&self) -> bool {
+        matches!(self, Self::StickyAlt2Lit { has_cap1: true, .. })
+    }
+
+    #[inline(always)]
+    pub(crate) fn latin1_first_byte_mask(&self) -> Option<([u64; 2], bool)> {
+        match *self {
+            Self::FirstByteMask {
+                ascii_mask,
+                non_ascii_bail,
+            } => Some((ascii_mask, non_ascii_bail)),
+            _ => None,
+        }
+    }
+
+    /// Fast zero-NFA global/non-global scan into `FlatMatches` for Latin-1 inputs.
+    pub(crate) fn try_exec_all_latin1(
+        &self,
+        input: RegExpInput<'_>,
+        global: bool,
+        flags: u32,
+        num_captures: usize,
+    ) -> Option<FlatMatches> {
+        let RegExpInput::Latin1(bytes) = input else {
+            return None;
+        };
+        let sticky = (flags & FLAG_Y) != 0;
+        if sticky {
+            return None;
+        }
+        let len = bytes.len();
+        match self {
+            Self::SingleClass {
+                ascii_mask,
+                non_ascii_bail,
+            } => {
+                let mut caps = Vec::with_capacity(if global { 16 } else { 2 });
+                for (i, &b) in bytes.iter().enumerate() {
+                    if b < 128 {
+                        if mask_has(ascii_mask, b) {
+                            caps.push(i);
+                            caps.push(i + 1);
+                            if !global {
+                                break;
+                            }
+                        }
+                    } else if *non_ascii_bail {
+                        return None;
+                    }
+                }
+                Some(FlatMatches {
+                    num_captures: 1,
+                    caps,
+                })
+            }
+            Self::ClassRun {
+                ascii_mask,
+                non_ascii_bail,
+            } => {
+                let mut caps = Vec::with_capacity(if global { 16 } else { 2 });
+                let mut p = 0usize;
+                while p < len {
+                    let b = bytes[p];
+                    if b < 128 {
+                        if mask_has(ascii_mask, b) {
+                            let s = p;
+                            p += 1;
+                            while p < len {
+                                let b2 = bytes[p];
+                                if b2 < 128 {
+                                    if mask_has(ascii_mask, b2) {
+                                        p += 1;
+                                    } else {
+                                        break;
+                                    }
+                                } else if *non_ascii_bail {
+                                    return None;
+                                } else {
+                                    break;
+                                }
+                            }
+                            caps.push(s);
+                            caps.push(p);
+                            if !global {
+                                break;
+                            }
+                        } else {
+                            p += 1;
+                        }
+                    } else if *non_ascii_bail {
+                        return None;
+                    } else {
+                        p += 1;
+                    }
+                }
+                Some(FlatMatches {
+                    num_captures: 1,
+                    caps,
+                })
+            }
+            Self::AnchoredClassRun { .. } if !global => {
+                let mut dummy = usize::MAX / 64;
+                let m = self.try_exec(input, 0, flags, &mut dummy).ok()??;
+                let mut caps = Vec::with_capacity(2);
+                if let Some((s, e)) = m {
+                    caps.push(s);
+                    caps.push(e);
+                }
+                Some(FlatMatches {
+                    num_captures: 1,
+                    caps,
+                })
+            }
+            Self::Literal {
+                bytes: pat,
+                anchored_start: false,
+                anchored_end: false,
+            } if !pat.is_empty() => {
+                let plen = pat.len();
+                let mut caps = Vec::with_capacity(if global { 16 } else { 2 });
+                let mut pos = 0usize;
+                let first = pat[0];
+                while pos + plen <= len {
+                    let Some(rel) = crate::simd::find_byte_simd(&bytes[pos..], first) else {
+                        break;
+                    };
+                    let idx = pos + rel;
+                    if idx + plen > len {
+                        break;
+                    }
+                    if plen == 1 || &bytes[idx..idx + plen] == pat.as_ref() {
+                        caps.push(idx);
+                        caps.push(idx + plen);
+                        if !global {
+                            break;
+                        }
+                        pos = idx + plen;
+                    } else {
+                        pos = idx + 1;
+                    }
+                }
+                Some(FlatMatches {
+                    num_captures: 1,
+                    caps,
+                })
+            }
+            Self::RequiredByte(req) => {
+                if crate::simd::find_byte_simd(bytes, *req).is_none() {
+                    Some(FlatMatches {
+                        num_captures,
+                        caps: Vec::new(),
+                    })
+                } else {
+                    None
+                }
+            }
+            Self::FirstByteMask {
+                ascii_mask,
+                non_ascii_bail,
+            } => {
+                for &b in bytes {
+                    if b < 128 {
+                        if mask_has(ascii_mask, b) {
+                            return None;
+                        }
+                    } else if *non_ascii_bail {
+                        return None;
+                    }
+                }
+                Some(FlatMatches {
+                    num_captures,
+                    caps: Vec::new(),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Attempt a zero-backtrack Latin-1 fast match while strictly charging `steps_left`.
     ///
     /// Returns:
@@ -213,11 +420,110 @@ impl FastMatcher {
                 }
                 Ok(Some(None))
             }
+            Self::SingleClass {
+                ascii_mask,
+                non_ascii_bail,
+            } => {
+                if start_index >= len {
+                    charge_fast_steps(steps_left, 1)?;
+                    return Ok(Some(None));
+                }
+                let end_scan = if sticky { start_index + 1 } else { len };
+                let max_scan = (*steps_left).saturating_mul(32);
+                let lim = end_scan.min(start_index.saturating_add(max_scan));
+                for (i, &b) in bytes[start_index..lim].iter().enumerate() {
+                    if b < 128 {
+                        if mask_has(ascii_mask, b) {
+                            charge_fast_steps(steps_left, ((i + 1) / 32).max(1))?;
+                            let p = start_index + i;
+                            return Ok(Some(Some((p, p + 1))));
+                        }
+                    } else if *non_ascii_bail {
+                        charge_fast_steps(steps_left, ((i + 1) / 32).max(1))?;
+                        return Ok(None);
+                    }
+                }
+                if lim < end_scan {
+                    *steps_left = 0;
+                    return Err(RegExpError::BudgetExceeded);
+                }
+                charge_fast_steps(steps_left, ((end_scan - start_index) / 32).max(1))?;
+                Ok(Some(None))
+            }
+            Self::ClassRun {
+                ascii_mask,
+                non_ascii_bail,
+            } => {
+                if start_index >= len {
+                    charge_fast_steps(steps_left, 1)?;
+                    return Ok(Some(None));
+                }
+                let end_scan = if sticky { start_index + 1 } else { len };
+                let max_scan = (*steps_left).saturating_mul(32);
+                let mut p = start_index;
+                while p < end_scan {
+                    if p - start_index > max_scan {
+                        *steps_left = 0;
+                        return Err(RegExpError::BudgetExceeded);
+                    }
+                    let b = bytes[p];
+                    if b < 128 {
+                        if mask_has(ascii_mask, b) {
+                            let s = p;
+                            p += 1;
+                            while p < len {
+                                if p - start_index > max_scan {
+                                    *steps_left = 0;
+                                    return Err(RegExpError::BudgetExceeded);
+                                }
+                                let b2 = bytes[p];
+                                if b2 < 128 {
+                                    if mask_has(ascii_mask, b2) {
+                                        p += 1;
+                                    } else {
+                                        break;
+                                    }
+                                } else if *non_ascii_bail {
+                                    charge_fast_steps(steps_left, ((p - start_index) / 32).max(1))?;
+                                    return Ok(None);
+                                } else {
+                                    break;
+                                }
+                            }
+                            charge_fast_steps(steps_left, ((p - start_index) / 32).max(1))?;
+                            return Ok(Some(Some((s, p))));
+                        }
+                    } else if *non_ascii_bail {
+                        charge_fast_steps(steps_left, ((p - start_index) / 32).max(1))?;
+                        return Ok(None);
+                    }
+                    p += 1;
+                }
+                charge_fast_steps(steps_left, ((p - start_index) / 32).max(1))?;
+                Ok(Some(None))
+            }
+            Self::StickyAlt2Lit { a, b, .. } => {
+                if !sticky {
+                    return Ok(None);
+                }
+                charge_fast_steps(steps_left, 1)?;
+                if start_index + a.len() <= len
+                    && &bytes[start_index..start_index + a.len()] == a.as_ref()
+                {
+                    return Ok(Some(Some((start_index, start_index + a.len()))));
+                }
+                if start_index + b.len() <= len
+                    && &bytes[start_index..start_index + b.len()] == b.as_ref()
+                {
+                    return Ok(Some(Some((start_index, start_index + b.len()))));
+                }
+                Ok(Some(None))
+            }
             Self::RequiredByte(req) => {
                 let rem = &bytes[start_index..];
                 let max_scan = (*steps_left).saturating_mul(32);
                 let search_len = rem.len().min(max_scan);
-                if let Some(off) = rem[..search_len].iter().position(|b| b == req) {
+                if let Some(off) = crate::simd::find_byte_simd(&rem[..search_len], *req) {
                     charge_fast_steps(steps_left, ((off + 1) / 32).max(1))?;
                     Ok(None)
                 } else if search_len < rem.len() {
@@ -227,6 +533,43 @@ impl FastMatcher {
                     charge_fast_steps(steps_left, (rem.len() / 32).max(1))?;
                     Ok(Some(None))
                 }
+            }
+            Self::FirstByteMask {
+                ascii_mask,
+                non_ascii_bail,
+            } => {
+                if sticky {
+                    if start_index >= len {
+                        charge_fast_steps(steps_left, 1)?;
+                        return Ok(Some(None));
+                    }
+                    let b = bytes[start_index];
+                    if b < 128 && !mask_has(ascii_mask, b) {
+                        charge_fast_steps(steps_left, 1)?;
+                        return Ok(Some(None));
+                    }
+                    return Ok(None);
+                }
+                let rem = &bytes[start_index..];
+                let max_scan = (*steps_left).saturating_mul(32);
+                let lim = rem.len().min(max_scan);
+                for (i, &b) in rem[..lim].iter().enumerate() {
+                    if b < 128 {
+                        if mask_has(ascii_mask, b) {
+                            charge_fast_steps(steps_left, ((i + 1) / 32).max(1))?;
+                            return Ok(None);
+                        }
+                    } else if *non_ascii_bail {
+                        charge_fast_steps(steps_left, ((i + 1) / 32).max(1))?;
+                        return Ok(None);
+                    }
+                }
+                if lim < rem.len() {
+                    *steps_left = 0;
+                    return Err(RegExpError::BudgetExceeded);
+                }
+                charge_fast_steps(steps_left, (rem.len() / 32).max(1))?;
+                Ok(Some(None))
             }
         }
     }
@@ -250,6 +593,15 @@ pub(crate) fn analyze_fast_matcher(
         None
     };
 
+    if !icase
+        && (flags & FLAG_Y) != 0
+        && num_captures <= 2
+        && let Some((a, b, has_cap1)) = extract_alt2_literals(ast)
+        && ((has_cap1 && num_captures == 2) || (!has_cap1 && num_captures == 1))
+    {
+        return (FastMatcher::StickyAlt2Lit { a, b, has_cap1 }, req_byte);
+    }
+
     if num_captures == 1 && !multiline {
         if !icase
             && let Some((bytes, anchored_start, anchored_end)) = extract_exact_literal(ast)
@@ -259,6 +611,28 @@ pub(crate) fn analyze_fast_matcher(
                     bytes,
                     anchored_start,
                     anchored_end,
+                },
+                req_byte,
+            );
+        }
+        if (!unicode || !icase)
+            && let Some((ascii_mask, non_ascii_bail)) = extract_single_class(ast, icase)
+        {
+            return (
+                FastMatcher::SingleClass {
+                    ascii_mask,
+                    non_ascii_bail,
+                },
+                req_byte,
+            );
+        }
+        if (!unicode || !icase)
+            && let Some((ascii_mask, non_ascii_bail)) = extract_unanchored_class_run(ast, icase)
+        {
+            return (
+                FastMatcher::ClassRun {
+                    ascii_mask,
+                    non_ascii_bail,
                 },
                 req_byte,
             );
@@ -281,6 +655,18 @@ pub(crate) fn analyze_fast_matcher(
 
     if let Some(b) = req_byte {
         return (FastMatcher::RequiredByte(b), Some(b));
+    }
+    if (!unicode || !icase)
+        && !multiline
+        && let Some((ascii_mask, non_ascii_bail)) = extract_latin1_first_byte_mask(ast, icase)
+    {
+        return (
+            FastMatcher::FirstByteMask {
+                ascii_mask,
+                non_ascii_bail,
+            },
+            None,
+        );
     }
     (FastMatcher::None, None)
 }
@@ -418,6 +804,20 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
         };
     }
 
+    // Kind 6: unanchored Latin-1 first-byte mask reject (`js-yaml` control/surrogate, `marked` HTML escape).
+    if let FastMatcher::FirstByteMask {
+        ascii_mask,
+        non_ascii_bail,
+    } = &c.fast_matcher
+    {
+        return RegExpFastEntry {
+            mask_lo: ascii_mask[0],
+            mask_hi: ascii_mask[1],
+            kind: 6,
+            aux: u32::from(*non_ascii_bail),
+        };
+    }
+
     RegExpFastEntry::default()
 }
 
@@ -519,6 +919,27 @@ fn extract_atom_ascii_mask(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {
                 || !cls.astral_ranges.is_empty();
             Some((m, bail))
         }
+        Ast::Seq(items) => {
+            let mut flat = Vec::new();
+            for item in items {
+                flatten_seq(item, &mut flat);
+            }
+            if flat.len() == 1 {
+                return extract_atom_ascii_mask(flat[0], icase);
+            }
+            if flat.len() == 2
+                && let Ast::Lookaround {
+                    inner: neg,
+                    positive: false,
+                    behind: false,
+                } = flat[0]
+            {
+                let (nm, nb) = extract_atom_ascii_mask(neg, icase)?;
+                let (am, ab) = extract_atom_ascii_mask(flat[1], icase)?;
+                return Some(([am[0] & !nm[0], am[1] & !nm[1]], ab || nb));
+            }
+            None
+        }
         Ast::Alt(branches) if !branches.is_empty() => {
             let mut m = [0u64; 2];
             let mut bail = false;
@@ -532,6 +953,120 @@ fn extract_atom_ascii_mask(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {
         }
         _ => None,
     }
+}
+
+fn extract_single_class(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {
+    let mut seq = Vec::new();
+    flatten_seq(ast, &mut seq);
+    if seq.len() != 1 {
+        return None;
+    }
+    extract_atom_ascii_mask(seq[0], icase)
+}
+
+fn extract_unanchored_class_run(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {
+    let mut seq = Vec::new();
+    flatten_seq(ast, &mut seq);
+    if seq.len() != 1 {
+        return None;
+    }
+    let Ast::Repeat {
+        inner,
+        min: 1,
+        max: None,
+        greedy: true,
+    } = seq[0]
+    else {
+        return None;
+    };
+    extract_atom_ascii_mask(inner, icase)
+}
+
+type Alt2Lits = (Box<[u8]>, Box<[u8]>, bool);
+
+fn extract_alt2_literals(ast: &Ast) -> Option<Alt2Lits> {
+    let (inner, has_cap1) = match ast {
+        Ast::Group { index: Some(1), inner } => (inner.as_ref(), true),
+        Ast::Group { index: None, inner } => (inner.as_ref(), false),
+        other => (other, false),
+    };
+    let Ast::Alt(branches) = inner else {
+        return None;
+    };
+    if branches.len() != 2 {
+        return None;
+    }
+    let (a, as0, ae0) = extract_exact_literal(&branches[0])?;
+    let (b, as1, ae1) = extract_exact_literal(&branches[1])?;
+    if as0 || ae0 || as1 || ae1 {
+        return None;
+    }
+    Some((a, b, has_cap1))
+}
+
+fn is_latin1_unsatisfiable(ast: &Ast, icase: bool) -> bool {
+    if icase {
+        return false;
+    }
+    match ast {
+        Ast::Lit(u) => *u >= 0x100,
+        Ast::Class(cls) => {
+            !cls.negated
+                && cls.ascii_bits == [0, 0]
+                && cls.specials == 0
+                && cls.unicode_props.is_empty()
+                && cls.ranges.iter().all(|&(lo, _)| lo >= 0x100)
+        }
+        Ast::Group { inner, .. } => is_latin1_unsatisfiable(inner, icase),
+        Ast::Repeat { inner, min, .. } => *min >= 1 && is_latin1_unsatisfiable(inner, icase),
+        Ast::Seq(items) => items.iter().any(|it| is_latin1_unsatisfiable(it, icase)),
+        Ast::Alt(branches) => {
+            !branches.is_empty() && branches.iter().all(|b| is_latin1_unsatisfiable(b, icase))
+        }
+        _ => false,
+    }
+}
+
+fn extract_latin1_first_byte_mask(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {
+    fn inner(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {
+        if is_latin1_unsatisfiable(ast, icase) {
+            return Some(([0, 0], false));
+        }
+        match ast {
+            Ast::Group { inner: g, .. } => inner(g, icase),
+            Ast::Repeat {
+                inner: r, min, ..
+            } if *min >= 1 => inner(r, icase),
+            Ast::Seq(items) => {
+                for item in items {
+                    match item {
+                        Ast::AnchorStart | Ast::WordBoundary(_) | Ast::Lookaround { .. } => continue,
+                        Ast::Empty => continue,
+                        other => return inner(other, icase),
+                    }
+                }
+                None
+            }
+            Ast::Alt(branches) if !branches.is_empty() => {
+                let mut m = [0u64; 2];
+                let mut bail = false;
+                for br in branches {
+                    let (bm, bb) = inner(br, icase)?;
+                    m[0] |= bm[0];
+                    m[1] |= bm[1];
+                    bail |= bb;
+                }
+                Some((m, bail))
+            }
+            other => extract_atom_ascii_mask(other, icase),
+        }
+    }
+    let (mask, bail) = inner(ast, icase)?;
+    let pop = mask[0].count_ones() + mask[1].count_ones();
+    if pop > 96 {
+        return None;
+    }
+    Some((mask, bail))
 }
 
 fn extract_anchored_class_run(ast: &Ast, icase: bool) -> Option<([u64; 2], usize, bool, bool)> {

@@ -279,14 +279,14 @@ impl CompiledRegExp {
         start_index: usize,
         steps_left: &mut usize,
     ) -> Result<Option<Option<(usize, usize)>>, RegExpError> {
-        if let Some(fast) = self.try_fast_single_atom(input, start_index, steps_left)? {
-            return Ok(Some(fast));
-        }
         if *steps_left > 0
             && let Some(fast) = self
                 .fast_matcher
                 .try_exec(input, start_index, self.flags, steps_left)?
         {
+            return Ok(Some(fast));
+        }
+        if let Some(fast) = self.try_fast_single_atom(input, start_index, steps_left)? {
             return Ok(Some(fast));
         }
         if self.has_first_ascii_mask && ((self.flags & FLAG_Y) != 0 || self.anchored_start) {
@@ -323,12 +323,10 @@ impl CompiledRegExp {
         let mut steps_left = step_budget;
         match self.try_fast_prefix_budgeted(input, start_index, &mut steps_left) {
             Ok(Some(fast)) => {
+                let cap1 = self.fast_matcher.is_cap1_whole_match();
+                let captures = if cap1 { vec![fast, fast] } else { vec![fast] };
                 return (
-                    Ok(fast.map(|(start, end)| RegExpMatch {
-                        start,
-                        end,
-                        captures: vec![Some((start, end))],
-                    })),
+                    Ok(fast.map(|(start, end)| RegExpMatch { start, end, captures })),
                     step_budget.saturating_sub(steps_left).max(1),
                 );
             }
@@ -419,6 +417,12 @@ impl CompiledRegExp {
         step_budget: usize,
         scratch: &mut ExecScratch,
     ) -> (Result<FlatMatches, RegExpError>, usize) {
+        let fast_cost = input.len().max(1);
+        if step_budget >= fast_cost
+            && let Some(fm) = self.fast_matcher.try_exec_all_latin1(input, global, self.flags, self.num_captures)
+        {
+            return (Ok(fm), fast_cost);
+        }
         let len = input.len();
         let unicode = (self.flags & FLAG_U) != 0;
         let stride = self.num_captures * 2;
@@ -600,8 +604,16 @@ impl CompiledRegExp {
             }
         }
 
+        let fbm = if matches!(input, RegExpInput::Latin1(_)) { self.fast_matcher.latin1_first_byte_mask() } else { None };
         while pos <= max_start {
-            if self.has_first_ascii_mask {
+            if let (Some((mask, bail)), RegExpInput::Latin1(bytes)) = (fbm, input) {
+                if pos >= len { break; }
+                let b = bytes[pos];
+                if !if b < 128 { ((mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0 } else { bail } {
+                    if pos == max_start { break; }
+                    pos += 1; continue;
+                }
+            } else if self.has_first_ascii_mask {
                 if pos >= len {
                     break;
                 }

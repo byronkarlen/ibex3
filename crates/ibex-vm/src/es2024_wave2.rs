@@ -28,6 +28,28 @@ pub fn to_property_key_atom(vm: &mut Vm, key: Value) -> Result<u32, Value> {
         return Ok(vm.roots.atoms.intern(&s));
     }
     if !key.is_object() {
+        if let Some(d) = key.as_f64() {
+            let i = d as i32;
+            if (i as f64) == d {
+                let mut buf = [0u8; 12];
+                let mut pos = buf.len();
+                let mut n = i.unsigned_abs();
+                loop {
+                    pos -= 1;
+                    buf[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if i < 0 {
+                    pos -= 1;
+                    buf[pos] = b'-';
+                }
+                let s = unsafe { core::str::from_utf8_unchecked(&buf[pos..]) };
+                return Ok(vm.roots.atoms.intern(s));
+            }
+        }
         let s = vm.format_value(key);
         return Ok(vm.roots.atoms.intern(&s));
     }

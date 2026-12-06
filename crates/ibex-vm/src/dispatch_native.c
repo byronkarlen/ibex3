@@ -15,6 +15,20 @@ int ibex_try_call_native_fast(
     uint32_t slow_argc,
     uint64_t *out_res
 ) {
+    if (bid == 131u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
+        /* Function.prototype.call fast forward for zero-safepoint native builtins */
+        const uint8_t *fn_c = cage + (uint32_t)slow_this;
+        uint64_t fhdr; memcpy(&fhdr, fn_c, 8);
+        if (((uint32_t)fhdr & 0xffu) == CELL_NATIVE_FN) {
+            uint32_t nbid = (uint32_t)(fhdr >> 32);
+            if (nbid != 131u && nbid != 132u && nbid != 459u && nbid != 7u) {
+                uint64_t new_this = (slow_argc >= 1u) ? slow_args[0] : ETAG_UNDEFINED;
+                const uint64_t *new_args = (slow_argc > 1u) ? (slow_args + 1) : NULL;
+                uint32_t new_argc = (slow_argc > 1u) ? (slow_argc - 1u) : 0u;
+                return ibex_try_call_native_fast(vm, cage, nbid, new_this, new_args, new_argc, out_res);
+            }
+        }
+    }
     if ((bid >= 424u && bid <= 431u) || (bid >= 434u && bid <= 441u)) {
         return ibex_try_call_dataview_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
@@ -811,58 +825,79 @@ int ibex_try_call_native_fast(
                 uint32_t smeta; memcpy(&smeta, sc, 4);
                 const uint8_t *sdata; uint32_t slen, sbytes;
                 if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes) && slen <= 4096u) {
-                    if (fe->kind == 1u && bid == 172u) {
+                    if (fe->kind == 1u || fe->kind == 6u) {
                         uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
                         uint32_t bail = fe->aux;
-                        int bailed = 0;
+                        int bailed = 0, hit = 0;
                         for (uint32_t _i = 0; _i < slen; _i++) {
                             uint8_t ch = sdata[_i];
                             if (ch < 128u) {
                                 uint64_t m = (ch < 64u) ? m0 : m1;
                                 if ((m >> (ch & 63u)) & 1ull) {
-                                    *out_res = ETAG_TRUE;
-                                    return 1;
+                                    hit = 1;
+                                    break;
                                 }
                             } else if (bail) {
                                 bailed = 1;
                                 break;
                             }
                         }
-                        if (!bailed) {
-                            *out_res = ETAG_FALSE;
+                        if (!hit && !bailed) {
+                            *out_res = (bid == 172u) ? ETAG_FALSE : ETAG_NULL;
                             return 1;
                         }
-                    } else if (fe->kind == 3u && bid == 172u) {
-                        *out_res = (slen > 0u && memchr(sdata, (int)fe->aux, slen) != NULL)
-                            ? ETAG_TRUE : ETAG_FALSE;
-                        return 1;
-                    } else if (fe->kind == 4u && bid == 172u) {
-                        if (slen == 0u) {
-                            *out_res = (fe->aux & 1u) ? ETAG_FALSE : ETAG_TRUE;
-                            return 1;
-                        }
-                        uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
-                        uint32_t bail = fe->aux & 2u;
-                        int bailed = 0;
-                        for (uint32_t _i = 0; _i < slen; _i++) {
-                            uint8_t ch = sdata[_i];
-                            if (ch < 128u) {
-                                uint64_t m = (ch < 64u) ? m0 : m1;
-                                if (((m >> (ch & 63u)) & 1ull) == 0ull) {
-                                    *out_res = ETAG_FALSE;
-                                    return 1;
-                                }
-                            } else if (bail) {
-                                bailed = 1;
-                                break;
-                            } else {
-                                *out_res = ETAG_FALSE;
-                                return 1;
-                            }
-                        }
-                        if (!bailed) {
+                        if (hit && fe->kind == 1u && bid == 172u) {
                             *out_res = ETAG_TRUE;
                             return 1;
+                        }
+                    } else if (fe->kind == 3u) {
+                        int hit = (slen > 0u && memchr(sdata, (int)fe->aux, slen) != NULL);
+                        if (!hit) {
+                            *out_res = (bid == 172u) ? ETAG_FALSE : ETAG_NULL;
+                            return 1;
+                        }
+                        if (bid == 172u) {
+                            *out_res = ETAG_TRUE;
+                            return 1;
+                        }
+                    } else if (fe->kind == 4u) {
+                        if (slen == 0u) {
+                            if (fe->aux & 1u) {
+                                *out_res = (bid == 172u) ? ETAG_FALSE : ETAG_NULL;
+                                return 1;
+                            }
+                            if (bid == 172u) {
+                                *out_res = ETAG_TRUE;
+                                return 1;
+                            }
+                        } else {
+                            uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
+                            uint32_t bail = fe->aux & 2u;
+                            int bailed = 0, ok_all = 1;
+                            for (uint32_t _i = 0; _i < slen; _i++) {
+                                uint8_t ch = sdata[_i];
+                                if (ch < 128u) {
+                                    uint64_t m = (ch < 64u) ? m0 : m1;
+                                    if (((m >> (ch & 63u)) & 1ull) == 0ull) {
+                                        ok_all = 0;
+                                        break;
+                                    }
+                                } else if (bail) {
+                                    bailed = 1;
+                                    break;
+                                } else {
+                                    ok_all = 0;
+                                    break;
+                                }
+                            }
+                            if (!ok_all) {
+                                *out_res = (bid == 172u) ? ETAG_FALSE : ETAG_NULL;
+                                return 1;
+                            }
+                            if (!bailed && bid == 172u) {
+                                *out_res = ETAG_TRUE;
+                                return 1;
+                            }
                         }
                     } else if (fe->kind == 5u) {
                         if (slen == 0u || memchr(sdata, (int)fe->aux, slen) == NULL) {
@@ -948,6 +983,93 @@ int ibex_try_call_native_fast(
                         return 1;
                     } else if (bk == PIC_ABSENT) {
                         *out_res = ETAG_FALSE;
+                        return 1;
+                    }
+                }
+            }
+        }
+    } else if (bid == 18u && slow_argc >= 1u && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT) {
+        /* Object.getPrototypeOf C fast path for ordinary objects and arrays */
+        const uint8_t *o = cage + (uint32_t)slow_args[0];
+        uint32_t ometa; memcpy(&ometa, o, 4);
+        uint32_t okind = ometa & 0xffu;
+        if (okind == CELL_OBJECT) {
+            uint32_t pr; memcpy(&pr, o + 12, 4);
+            *out_res = (pr == 0u) ? ETAG_NULL : (PTAG_OBJECT | (uint64_t)pr);
+            return 1;
+        } else if (okind == CELL_ARRAY) {
+            uint32_t pr; memcpy(&pr, o + 8, 4);
+            *out_res = (pr == 0u) ? ETAG_NULL : (PTAG_OBJECT | (uint64_t)pr);
+            return 1;
+        }
+    } else if (bid == 17u) {
+        /* Object.isFrozen C fast path for primitives, frozen cells, and extensible ObjectCells */
+        uint64_t v = (slow_argc >= 1u) ? slow_args[0] : ETAG_UNDEFINED;
+        if ((v & PTAG_MASK) != PTAG_OBJECT) {
+            *out_res = ETAG_TRUE;
+            return 1;
+        }
+        const uint8_t *o = cage + (uint32_t)v;
+        uint32_t ometa; memcpy(&ometa, o, 4);
+        uint32_t okind = ometa & 0xffu;
+        if (okind != CELL_PROXY && (ometa & FLAG_FROZEN) != 0u) {
+            *out_res = ETAG_TRUE;
+            return 1;
+        }
+        if (okind == CELL_OBJECT && (ometa & FLAG_NON_EXTENSIBLE) == 0u) {
+            *out_res = ETAG_FALSE;
+            return 1;
+        }
+    } else if (bid == 260u) {
+        /* Object.is(a, b) C fast path */
+        uint64_t a = (slow_argc >= 1u) ? slow_args[0] : ETAG_UNDEFINED;
+        uint64_t b = (slow_argc >= 2u) ? slow_args[1] : ETAG_UNDEFINED;
+        if (a < FIRST_TAG_BITS && b < FIRST_TAG_BITS) {
+            double da = u64_to_f64(a), db = u64_to_f64(b);
+            if (da != da && db != db) { *out_res = ETAG_TRUE; return 1; }
+            if (da == 0.0 && db == 0.0) { *out_res = (a == b) ? ETAG_TRUE : ETAG_FALSE; return 1; }
+            *out_res = (da == db) ? ETAG_TRUE : ETAG_FALSE;
+            return 1;
+        }
+        if (a == b) { *out_res = ETAG_TRUE; return 1; }
+        if ((a & PTAG_MASK) == PTAG_STRING && (b & PTAG_MASK) == PTAG_STRING) {
+            *out_res = inline_str_strict_eq(vm, cage, a, b) ? ETAG_TRUE : ETAG_FALSE;
+            return 1;
+        }
+        if ((a & PTAG_MASK) != PTAG_BIGINT || (b & PTAG_MASK) != PTAG_BIGINT) {
+            *out_res = ETAG_FALSE;
+            return 1;
+        }
+    } else if (bid == 85u && slow_this < FIRST_TAG_BITS && !vm->gc_stress) {
+        /* Number.prototype.toString(radix=10) C fast path for 32-bit integers */
+        int ok_r10 = (slow_argc == 0u || slow_args[0] == ETAG_UNDEFINED);
+        if (!ok_r10 && slow_args[0] < FIRST_TAG_BITS && u64_to_f64(slow_args[0]) == 10.0) ok_r10 = 1;
+        if (ok_r10) {
+            double d = u64_to_f64(slow_this);
+            if (d >= -2147483648.0 && d <= 2147483647.0) {
+                int32_t iv = (int32_t)d;
+                if ((double)iv == d) {
+                    if (iv >= 0 && iv <= 9 && vm->ascii_chars[(uint8_t)('0' + iv)] != 0u) {
+                        *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[(uint8_t)('0' + iv)];
+                        return 1;
+                    }
+                    char buf[12];
+                    uint32_t pos = 12u;
+                    uint32_t n = (iv < 0) ? (uint32_t)(-(int64_t)iv) : (uint32_t)iv;
+                    do { buf[--pos] = (char)('0' + (n % 10u)); n /= 10u; } while (n != 0u);
+                    if (iv < 0) buf[--pos] = '-';
+                    uint32_t nlen = 12u - pos;
+                    uint32_t sz = (16u + nlen + 7u) & ~7u;
+                    if (__builtin_expect(vm->nursery_ptr + sz <= vm->nursery_end, 1)) {
+                        uint32_t off = vm->nursery_ptr;
+                        vm->nursery_ptr = off + sz;
+                        uint8_t *dst = cage + off;
+                        uint64_t hdr0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)nlen << 32);
+                        uint64_t hdr1 = (uint64_t)nlen << 32;
+                        memcpy(dst, &hdr0, 8);
+                        memcpy(dst + 8, &hdr1, 8);
+                        memcpy(dst + 16, buf + pos, nlen);
+                        *out_res = PTAG_STRING | (uint64_t)off;
                         return 1;
                     }
                 }

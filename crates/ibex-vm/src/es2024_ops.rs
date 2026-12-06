@@ -740,9 +740,12 @@ pub fn dispatch_es2024(
             if hdr.kind() != Some(CellKind::Array) {
                 return Ok(arg0);
             }
+            let len = crate::array::array_len(vm, ptr);
+            if let Some(fast) = crate::object_fast::try_fast_tag_arguments_obj(vm, arg0, len)? {
+                return Ok(fast);
+            }
             let mut scope = vm.root_scope();
             let h_arr = scope.root(arg0);
-            let len = crate::array::array_len(scope.vm_ref(), ptr);
             let op = scope.vm_ref().roots.intrinsics.object_proto;
             let obj = alloc_object_with_proto(scope.vm(), op, (len + 4).min(32) as u16)
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -805,6 +808,19 @@ pub fn dispatch_es2024(
             let a_args = scope.vm().roots.atoms.intern_internal(ARGUMENTS_TAG_KEY);
             let op_p = scope.get_ptr(h_obj);
             let _ = put_own_prop_unchecked(scope.vm(), op_p, a_args, Value::TRUE);
+            if len <= 8 && scope.vm_ref().shapes.args_shapes[len] == 0 {
+                let op_p = scope.get_ptr(h_obj);
+                let final_sh = unsafe {
+                    (*(scope.vm_ref().heap.ptr_to_raw(op_p) as *const ibex_heap::ObjectCell))
+                        .header
+                        .extra
+                };
+                if !scope.vm_ref().shapes.is_dict(final_sh)
+                    && scope.vm_ref().shapes.get(final_sh).prop_count == (len + 4) as u32
+                {
+                    scope.vm().shapes.args_shapes[len] = final_sh;
+                }
+            }
             Ok(scope.get(h_obj))
         }
         BuiltinId::SetGeneratorProto => {

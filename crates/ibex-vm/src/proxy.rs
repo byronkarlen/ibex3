@@ -99,9 +99,8 @@ fn proxy_parts(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<(HeapPtr32, HeapPtr3
 }
 
 /// ES2024 `GetMethod(handler, trapName)`: propagates getter throws and throws TypeError if non-callable.
-fn get_trap(vm: &mut Vm, handler: Value, name: &str) -> Result<Option<Value>, Value> {
-    let a = vm.roots.atoms.intern(name);
-    let trap = get_prop_result(vm, handler, a, None)?;
+fn get_trap_atom(vm: &mut Vm, handler: Value, atom: u32, name: &str) -> Result<Option<Value>, Value> {
+    let trap = get_prop_result(vm, handler, atom, None)?;
     if trap.is_undefined() || trap.is_null() {
         return Ok(None);
     }
@@ -111,13 +110,17 @@ fn get_trap(vm: &mut Vm, handler: Value, name: &str) -> Result<Option<Value>, Va
     Ok(Some(trap))
 }
 
+fn get_trap(vm: &mut Vm, handler: Value, name: &str) -> Result<Option<Value>, Value> {
+    let a = vm.roots.atoms.intern(name);
+    get_trap_atom(vm, handler, a, name)
+}
+
 pub(crate) fn key_val_from_atom(vm: &mut Vm, atom: u32) -> Result<Value, Value> {
     if let Some(sym) = vm.roots.atoms.symbol_for_atom(atom) {
         return Ok(Value::from_symbol(sym));
     }
-    let name = vm.roots.atoms.get_str(atom).to_string();
     let p = vm
-        .alloc_str(&name)
+        .get_atom_str_cell(atom)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::from_string(p))
 }
@@ -169,7 +172,8 @@ pub fn proxy_get(
     let h_h = scope.root(Value::from_object(handler));
     let h_r = scope.root(receiver);
     let h_val = scope.get(h_h);
-    let Some(trap) = get_trap(scope.vm(), h_val, "get")? else {
+    let a_get = scope.vm_ref().wk.get;
+    let Some(trap) = get_trap_atom(scope.vm(), h_val, a_get, "get")? else {
         let t = scope.get(h_t);
         let r = scope.get(h_r);
         if is_proxy(scope.vm_ref(), t) {
@@ -190,8 +194,11 @@ pub fn proxy_get(
     let rv = scope.get(h_r);
     let res = scope.vm().call_value(tr, hv, &[tv, kv, rv])?;
     let h_res = scope.root(res);
-    // Invariant checks against target own property descriptor
-    let tv = scope.get(h_t);
+    // Invariant checks against target own property descriptor (zero-alloc fast path for Object/Array).
+    let (tv, rv_res) = (scope.get(h_t), scope.get(h_res));
+    if crate::object_fast::check_proxy_get_fast(scope.vm(), tv, atom, rv_res)? {
+        return Ok(scope.get(h_res));
+    }
     let kv = scope.get(h_key);
     let td = target_get_own_desc(scope.vm(), tv, kv)?;
     if td.is_object() {
@@ -242,7 +249,8 @@ pub fn proxy_set(
     let h_v = scope.root(val);
     let h_r = scope.root(receiver);
     let hv = scope.get(h_h);
-    let Some(trap) = get_trap(scope.vm(), hv, "set")? else {
+    let a_set = scope.vm_ref().wk.set;
+    let Some(trap) = get_trap_atom(scope.vm(), hv, a_set, "set")? else {
         let tv = scope.get(h_t);
         let vv = scope.get(h_v);
         let rv = scope.get(h_r);
@@ -270,7 +278,10 @@ pub fn proxy_set(
     if !ok {
         return Ok(false);
     }
-    let tv = scope.get(h_t);
+    let (tv, vv_chk) = (scope.get(h_t), scope.get(h_v));
+    if crate::object_fast::check_proxy_set_fast(scope.vm(), tv, atom, vv_chk)? {
+        return Ok(true);
+    }
     let kv = scope.get(h_key);
     let td = target_get_own_desc(scope.vm(), tv, kv)?;
     if td.is_object() {
@@ -1168,6 +1179,21 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 if is_proxy(scope.vm_ref(), cur) {
                     let r_live = scope.get(h_r);
                     return proxy_get(scope.vm(), cur.as_ptr().unwrap(), atom, r_live);
+                }
+                match crate::object_fast::fast_own_prop_desc(scope.vm_ref(), cur, atom) {
+                    crate::object_fast::FastOwnProp::Absent => {
+                        let next_p = prototype_of(scope.vm_ref(), cur);
+                        if next_p.is_null() { return Ok(Value::UNDEFINED); }
+                        scope.set(h_cur, Value::from_object(next_p));
+                        continue;
+                    }
+                    crate::object_fast::FastOwnProp::Data { val, .. } => return Ok(val),
+                    crate::object_fast::FastOwnProp::Accessor { get, .. } => {
+                        if get.is_undefined() { return Ok(Value::UNDEFINED); }
+                        let r_live = scope.get(h_r);
+                        return scope.vm().call_value(get, r_live, &[]);
+                    }
+                    crate::object_fast::FastOwnProp::Fallback => {}
                 }
                 let kv = key_val_from_atom(scope.vm(), atom)?;
                 let cur = scope.get(h_cur);

@@ -20,6 +20,9 @@ pub const FLAG_IMMUTABLE_PROTO: u32 = 1 << 10;
 pub const FLAG_EXTERNAL: u32 = 1 << 11;
 pub const FLAG_HOST_ARENA: u32 = 1 << 12;
 pub const FLAG_COW: u32 = 1 << 13;
+/// Marks an `ObjectCell` as non-extensible (`preventExtensions` / `seal` / `freeze`).
+/// (Bit 13 is `FLAG_COW` on strings / `FLAG_AB_RESIZABLE` on ArrayBuffers; unused on `CellKind::Object`.)
+pub const FLAG_NON_EXTENSIBLE: u32 = 1 << 13;
 /// Callable (`NativeFn` / `Closure`) `name` property was deleted (`delete fn.name`).
 pub const FLAG_FN_NAME_DELETED: u32 = 1 << 13;
 /// Marks an `ArrayBufferCell` as resizable (`pad` holds `max_byte_length`).
