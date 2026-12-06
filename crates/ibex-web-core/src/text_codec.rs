@@ -7,7 +7,10 @@ use crate::{def_accessor, def_method, def_val};
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, TypedArrayCell, TypedArrayKind};
 use ibex_value::Value;
 use ibex_vm::collections::SYM_TO_STRING_TAG;
-use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom, get_prop_result, put_own_prop_unchecked};
+use ibex_vm::object::{
+    alloc_object_with_proto, get_prop_by_atom, get_prop_result, mark_as_prototype_chain,
+    put_own_prop_unchecked,
+};
 use ibex_vm::string::{string_parts, value_to_bool};
 use ibex_vm::typed_array::{
     alloc_array_buffer_from_box, alloc_typed_array_view, is_typed_array_detached,
@@ -54,6 +57,8 @@ pub fn install_text_codec(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     def_val(vm, vm.root_at(r_tep).as_ptr().unwrap(), "constructor", cv)?;
     let cv = vm.root_at(r_tec);
     def_val(vm, vm.roots.intrinsics.global_obj, "TextEncoder", cv)?;
+    // @ref LLP 0007.014#21-compact-shapetransitions-shallow-derive_with_attrs_cleared--pre-marked-web-prototypes-shapers-ibex-web-core — pre-mark prototype shape
+    mark_as_prototype_chain(vm, vm.root_at(r_tep).as_ptr().unwrap());
 
     // TextDecoder
     let op = vm.roots.intrinsics.object_proto;
@@ -76,6 +81,7 @@ pub fn install_text_codec(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     def_val(vm, vm.root_at(r_tdp).as_ptr().unwrap(), "constructor", cv)?;
     let cv = vm.root_at(r_tdc);
     def_val(vm, vm.roots.intrinsics.global_obj, "TextDecoder", cv)?;
+    mark_as_prototype_chain(vm, vm.root_at(r_tdp).as_ptr().unwrap());
 
     // atob / btoa
     def_method(vm, vm.roots.intrinsics.global_obj, "atob", mod_id, OP_ATOB)?;

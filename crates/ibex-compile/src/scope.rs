@@ -1,12 +1,17 @@
 //! Resolved binding identities, transitive captures, and whole-function number facts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{ScopeId, Scoping, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
 
-use crate::{CompileError, Result, facts::Facts, opt};
+use crate::{
+    CompileError, Result,
+    facts::Facts,
+    opt,
+    pool::{FxHashMap, FxHashSet},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ResumableKind {
@@ -272,23 +277,23 @@ impl<'a> Unit<'a> {
 pub(crate) struct Analysis<'a> {
     pub scoping: Scoping,
     pub functions: Vec<Unit<'a>>,
-    pub function_ids: HashMap<ScopeId, u16>,
-    pub fn_names: HashMap<u16, String>,
+    pub function_ids: FxHashMap<ScopeId, u16>,
+    pub fn_names: FxHashMap<u16, String>,
     pub classes: Vec<ClassInfo<'a>>,
     pub class_owner_fns: Vec<u16>,
-    pub class_ids: HashMap<u32, u16>,
-    pub ctor_class: HashMap<u16, u16>,
-    pub non_constructors: HashSet<u16>,
-    pub fn_class_ctx: HashMap<u16, MethodClassCtx>,
-    pub obj_home_spans: HashSet<u32>,
-    pub fn_home_obj: HashMap<u16, u32>,
-    pub immutable_fn_names: HashSet<SymbolId>,
-    pub class_inner_refs: HashMap<u32, u16>,
-    pub fn_new_target: HashMap<u16, u16>,
+    pub class_ids: FxHashMap<u32, u16>,
+    pub ctor_class: FxHashMap<u16, u16>,
+    pub non_constructors: FxHashSet<u16>,
+    pub fn_class_ctx: FxHashMap<u16, MethodClassCtx>,
+    pub obj_home_spans: FxHashSet<u32>,
+    pub fn_home_obj: FxHashMap<u16, u32>,
+    pub immutable_fn_names: FxHashSet<SymbolId>,
+    pub class_inner_refs: FxHashMap<u32, u16>,
+    pub fn_new_target: FxHashMap<u16, u16>,
     pub has_delete: bool,
-    pub derived_this_target: HashMap<u16, u16>,
-    pub private_refs: HashMap<u32, (u16, u16)>,
-    pub jsx_react_symbols: HashMap<u32, SymbolId>,
+    pub derived_this_target: FxHashMap<u16, u16>,
+    pub private_refs: FxHashMap<u32, (u16, u16)>,
+    pub jsx_react_symbols: FxHashMap<u32, SymbolId>,
     pub max_ctor_arity: usize,
     pub is_module: bool,
     pub module_id: usize,
@@ -306,31 +311,31 @@ pub(crate) struct Analysis<'a> {
     pub cjs_requires: HashMap<u32, (usize, CjsDepKind)>,
     pub jsx_runtime_mod: Option<usize>,
     pub injected_globals: HashMap<String, (usize, String)>,
-    pub owners: HashMap<SymbolId, u16>,
+    pub owners: FxHashMap<SymbolId, u16>,
     pub owned_by_fn: Vec<Vec<SymbolId>>,
     pub owned_synths_by_fn: Vec<Vec<SynthId>>,
     pub root_const_globals: Vec<(SymbolId, String)>,
-    pub captured: HashSet<SymbolId>,
+    pub captured: FxHashSet<SymbolId>,
     pub upvalues: Vec<Vec<SymbolId>>,
-    pub synth_owners: HashMap<SynthId, u16>,
-    pub synth_cells: HashSet<SynthId>,
+    pub synth_owners: FxHashMap<SynthId, u16>,
+    pub synth_cells: FxHashSet<SynthId>,
     pub synth_upvalues: Vec<Vec<SynthId>>,
-    pub fns_using_arguments: HashSet<u16>,
-    pub fn_arguments_target: HashMap<u16, u16>,
-    pub resumable: HashMap<u16, ResumableInfo>,
-    pub resumable_boxed_lets: HashSet<SymbolId>,
-    pub array_boxed_cells: HashSet<SymbolId>,
-    pub array_boxed_synths: HashSet<SynthId>,
+    pub fns_using_arguments: FxHashSet<u16>,
+    pub fn_arguments_target: FxHashMap<u16, u16>,
+    pub resumable: FxHashMap<u16, ResumableInfo>,
+    pub resumable_boxed_lets: FxHashSet<SymbolId>,
+    pub array_boxed_cells: FxHashSet<SymbolId>,
+    pub array_boxed_synths: FxHashSet<SynthId>,
     pub gen_helpers: Option<GenHelpers>,
     pub async_helpers: Option<AsyncHelpers>,
     pub async_gen_helpers: Option<AsyncGenHelpers>,
-    pub numeric: HashSet<SymbolId>,
-    pub writes: HashMap<SymbolId, Vec<Span>>,
-    pub all_refs: HashMap<SymbolId, Vec<Span>>,
-    pub tdz: HashSet<SymbolId>,
+    pub numeric: FxHashSet<SymbolId>,
+    pub writes: FxHashMap<SymbolId, Vec<Span>>,
+    pub all_refs: FxHashMap<SymbolId, Vec<Span>>,
+    pub tdz: FxHashSet<SymbolId>,
     pub facts: Facts<'a>,
-    pub inline_leaves: HashMap<SymbolId, crate::inline::InlineLeaf<'a>>,
-    pub immutable_upvalues: HashSet<(u16, SymbolId)>,
+    pub inline_leaves: FxHashMap<SymbolId, crate::inline::InlineLeaf<'a>>,
+    pub immutable_upvalues: FxHashSet<(u16, SymbolId)>,
     pub(crate) atoms: Vec<String>,
     pub effectful_properties: bool,
 }
@@ -400,9 +405,10 @@ impl<'a> Analysis<'a> {
         let (scoping, nodes) = semantic.into_scoping_and_nodes();
         let root = scoping.root_scope_id();
         let mut functions = vec![Unit::Script(program)];
-        let mut function_ids = HashMap::from([(root, 0)]);
-        let mut fn_names = HashMap::new();
-        let mut non_constructors: HashSet<u16> = HashSet::new();
+        let mut function_ids = FxHashMap::default();
+        function_ids.insert(root, 0);
+        let mut fn_names = FxHashMap::default();
+        let mut non_constructors: FxHashSet<u16> = FxHashSet::default();
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::Function(f) if f.body.is_some() => {
@@ -484,15 +490,15 @@ impl<'a> Analysis<'a> {
         }
         let mut result = Self {
             upvalues: vec![Vec::new(); functions.len()],
-            synth_owners: HashMap::new(),
-            synth_cells: HashSet::new(),
+            synth_owners: FxHashMap::default(),
+            synth_cells: FxHashSet::default(),
             synth_upvalues: vec![Vec::new(); functions.len()],
-            fns_using_arguments: HashSet::new(),
-            fn_arguments_target: HashMap::new(),
-            resumable: HashMap::new(),
-            resumable_boxed_lets: HashSet::new(),
-            array_boxed_cells: HashSet::new(),
-            array_boxed_synths: HashSet::new(),
+            fns_using_arguments: FxHashSet::default(),
+            fn_arguments_target: FxHashMap::default(),
+            resumable: FxHashMap::default(),
+            resumable_boxed_lets: FxHashSet::default(),
+            array_boxed_cells: FxHashSet::default(),
+            array_boxed_synths: FxHashSet::default(),
             gen_helpers: None,
             async_helpers: None,
             async_gen_helpers: None,
@@ -501,24 +507,24 @@ impl<'a> Analysis<'a> {
             fn_names,
             classes: Vec::new(),
             class_owner_fns: Vec::new(),
-            class_ids: HashMap::new(),
-            ctor_class: HashMap::new(),
+            class_ids: FxHashMap::default(),
+            ctor_class: FxHashMap::default(),
             non_constructors,
-            fn_class_ctx: HashMap::new(),
-            obj_home_spans: HashSet::new(),
-            fn_home_obj: HashMap::new(),
-            immutable_fn_names: HashSet::new(),
-            class_inner_refs: HashMap::new(),
-            fn_new_target: HashMap::new(),
+            fn_class_ctx: FxHashMap::default(),
+            obj_home_spans: FxHashSet::default(),
+            fn_home_obj: FxHashMap::default(),
+            immutable_fn_names: FxHashSet::default(),
+            class_inner_refs: FxHashMap::default(),
+            fn_new_target: FxHashMap::default(),
             has_delete: nodes.iter().any(|n| {
                 matches!(
                     n.kind(),
                     AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete
                 )
             }),
-            derived_this_target: HashMap::new(),
-            private_refs: HashMap::new(),
-            jsx_react_symbols: HashMap::new(),
+            derived_this_target: FxHashMap::default(),
+            private_refs: FxHashMap::default(),
+            jsx_react_symbols: FxHashMap::default(),
             max_ctor_arity: nodes
                 .iter()
                 .filter_map(|n| match n.kind() {
@@ -545,18 +551,18 @@ impl<'a> Analysis<'a> {
             cjs_requires,
             jsx_runtime_mod,
             injected_globals,
-            owners: HashMap::new(),
+            owners: FxHashMap::default(),
             owned_by_fn: Vec::new(),
             owned_synths_by_fn: Vec::new(),
             root_const_globals: Vec::new(),
-            captured: HashSet::new(),
-            numeric: HashSet::new(),
-            writes: HashMap::new(),
-            all_refs: HashMap::new(),
-            tdz: HashSet::new(),
+            captured: FxHashSet::default(),
+            numeric: FxHashSet::default(),
+            writes: FxHashMap::default(),
+            all_refs: FxHashMap::default(),
+            tdz: FxHashSet::default(),
             facts: Facts::default(),
-            inline_leaves: HashMap::new(),
-            immutable_upvalues: HashSet::new(),
+            inline_leaves: FxHashMap::default(),
+            immutable_upvalues: FxHashSet::default(),
             atoms: Vec::new(),
             effectful_properties: nodes.iter().any(|n| match n.kind() {
                 AstKind::IdentifierName(id) => matches!(
@@ -1066,9 +1072,9 @@ impl<'a> Analysis<'a> {
             self.add_atom(name);
         }
         // Any function referencing an imported binding, injected global, CJS require, or auto JSX needs `SynthId::ModulesArray`.
-        let mut import_users = HashSet::<u16>::new();
-        let mut cjs_mod_users = HashSet::<u16>::new();
-        let mut cjs_exp_users = HashSet::<u16>::new();
+        let mut import_users = FxHashSet::<u16>::default();
+        let mut cjs_mod_users = FxHashSet::<u16>::default();
+        let mut cjs_exp_users = FxHashSet::<u16>::default();
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::IdentifierReference(id) => {

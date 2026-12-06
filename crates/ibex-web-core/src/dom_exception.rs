@@ -5,7 +5,9 @@
 use crate::{def_accessor, def_val};
 use ibex_value::Value;
 use ibex_vm::collections::SYM_TO_STRING_TAG;
-use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked};
+use ibex_vm::object::{
+    alloc_object_with_proto, get_prop_by_atom, mark_as_prototype_chain, put_own_prop_unchecked,
+};
 use ibex_vm::{Vm, VmError, alloc_external_native_fn};
 
 pub const OP_DOM_EXCEPTION_CTOR: u16 = 1;
@@ -88,6 +90,8 @@ pub fn install_dom_exception(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     let cv = vm.root_at(r_ctor);
     let g = vm.roots.intrinsics.global_obj;
     def_val(vm, g, "DOMException", cv)?;
+    // @ref LLP 0007.014#21-compact-shapetransitions-shallow-derive_with_attrs_cleared--pre-marked-web-prototypes-shapers-ibex-web-core — pre-mark prototype shape
+    mark_as_prototype_chain(vm, vm.root_at(r_proto).as_ptr().unwrap());
 
     vm.pop_roots(r_proto);
     Ok(())

@@ -1,6 +1,6 @@
 //! Frame layout, binding access, and common instruction construction.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use ibex_bc::{FuncBuild, LineEntry, LiteralConst, ModuleBuilder, Opcode};
 use oxc_ast::ast::*;
@@ -10,7 +10,7 @@ use crate::{
     CompileError, Result,
     debug_info::LineIndex,
     ir::{Ir, Label},
-    pool::Pools,
+    pool::{FxHashMap, FxHashSet, Pools},
     resumable::ResumableCtx,
     scope::{Analysis, ImportTarget, ModuleExport, SynthId, Unit},
 };
@@ -61,13 +61,13 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub id: u16,
     pub fn_base: u16,
     pub ir: Ir,
-    pub locals: HashMap<SymbolId, u8>,
-    pub tdz_regs: HashMap<SymbolId, u8>,
-    pub bindings: HashMap<SymbolId, u8>,
-    pub numbers: HashSet<SymbolId>,
-    pub(crate) upvalue_regs: HashMap<SymbolId, u8>,
-    pub synth_locals: HashMap<SynthId, u8>,
-    pub synth_upvalues: HashMap<SynthId, u8>,
+    pub locals: FxHashMap<SymbolId, u8>,
+    pub tdz_regs: FxHashMap<SymbolId, u8>,
+    pub bindings: FxHashMap<SymbolId, u8>,
+    pub numbers: FxHashSet<SymbolId>,
+    pub(crate) upvalue_regs: FxHashMap<SymbolId, u8>,
+    pub synth_locals: FxHashMap<SynthId, u8>,
+    pub synth_upvalues: FxHashMap<SynthId, u8>,
     pub frame_spill: crate::spill::FrameSpill,
     pub this_upvalue: Option<u8>,
     pub rest_reg: Option<u8>,
@@ -129,13 +129,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             id,
             fn_base,
             ir: Ir::default(),
-            locals: HashMap::new(),
-            tdz_regs: HashMap::new(),
-            bindings: HashMap::new(),
+            locals: FxHashMap::default(),
+            tdz_regs: FxHashMap::default(),
+            bindings: FxHashMap::default(),
             numbers: analysis.numeric.clone(),
-            upvalue_regs: HashMap::new(),
-            synth_locals: HashMap::new(),
-            synth_upvalues: HashMap::new(),
+            upvalue_regs: FxHashMap::default(),
+            synth_locals: FxHashMap::default(),
+            synth_upvalues: FxHashMap::default(),
             frame_spill: crate::spill::FrameSpill::default(),
             this_upvalue: None,
             rest_reg: None,

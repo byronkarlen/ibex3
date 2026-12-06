@@ -529,7 +529,7 @@ pub fn save_snapshot_with_prelude_caps(
         w.u8(sh.attrs);
         w.u16(sh.flags);
         w.u32(sh.transitions.len() as u32);
-        for &(a, at, child) in &sh.transitions {
+        for &(a, at, child) in sh.transitions.as_slice() {
             w.u32(a);
             w.u8(at);
             w.u32(child);

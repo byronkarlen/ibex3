@@ -5,7 +5,7 @@
 //! remaining sound across control flow, exception handler boundaries, and
 //! non-private cell mutations.
 
-use std::collections::HashMap;
+use crate::pool::FxHashMap;
 
 use ibex_bc::Opcode;
 
@@ -121,13 +121,32 @@ fn optimize_cell_block(
     if block.is_empty() {
         return;
     }
+    // Fast-skip blocks with no `LoadCell` or `StoreCell` (only those opcodes can ever
+    // record an optimization `Action`; avoids 2 KB `reg_ver` memset + map overhead).
+    //
+    // @ref LLP 0007.014#23-zero-dep-fxhashmap--block-fast-skips-in-ibex-compile-poolrs-optrs-peepholers-factsrs-scopers-lowerrs — fast-skip cell-free blocks
+    let has_cell_access = block.iter().any(|(instruction, _)| {
+        matches!(
+            instruction,
+            Instruction::Bytes(b)
+                if !b.is_empty()
+                    && (b[0] == Opcode::LoadCell as u8 || b[0] == Opcode::StoreCell as u8)
+        )
+    });
+    if !has_cell_access {
+        for (instruction, span) in block.drain(..) {
+            output.push(instruction);
+            out_spans.push(span);
+        }
+        return;
+    }
 
     let mut next_cache_reg = base_regs;
     let mut reg_ver = [0usize; 256];
-    let mut cells: HashMap<u8, CellState> = HashMap::new();
+    let mut cells: FxHashMap<u8, CellState> = FxHashMap::default();
     // Maps first_idx of a LoadCell -> allocated cache register (if first_dst was clobbered before reuse).
-    let mut cached_loads: HashMap<usize, u8> = HashMap::new();
-    let mut actions: HashMap<usize, Action> = HashMap::new();
+    let mut cached_loads: FxHashMap<usize, u8> = FxHashMap::default();
+    let mut actions: FxHashMap<usize, Action> = FxHashMap::default();
 
     for (idx, (instruction, _)) in block.iter().enumerate() {
         let Instruction::Bytes(b) = instruction else {

@@ -920,8 +920,12 @@ impl Vm {
                 // template-shape PICs stay hot across resets!
                 //
                 // @ref LLP 0007.004#22-selective-pic-pruning-on-shapetablerewind_to-cratesibex-vmsrcrealm_templaters — preserve template & synth PICs
+                // @ref LLP 0007.014#22-unverified-function-pic-skip-in-realmtemplatereset-realm_templaters — skip unverified functions whose PICs are guaranteed empty
                 if prune_ics {
-                    for slice in &mut m.ics_storage {
+                    for (fi, slice) in m.ics_storage.iter_mut().enumerate() {
+                        if !m.verified[fi] {
+                            continue;
+                        }
                         for pic in slice.iter_mut() {
                             for e in &mut pic.entries {
                                 let sh = e.shape_id;
@@ -945,7 +949,10 @@ impl Vm {
                         }
                     }
                 } else if !keep_ics {
-                    for slice in &mut m.ics_storage {
+                    for (fi, slice) in m.ics_storage.iter_mut().enumerate() {
+                        if !m.verified[fi] {
+                            continue;
+                        }
                         slice.fill(Pic4::default());
                     }
                 }

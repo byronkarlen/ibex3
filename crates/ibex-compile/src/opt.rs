@@ -1,13 +1,12 @@
 //! Conservative number facts: every initializer and every write must preserve Number.
 
-use std::collections::{HashMap, HashSet};
-
 use ibex_bc::Opcode;
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{AstNodes, SymbolId};
 use oxc_span::GetSpan;
 
 use crate::ir::{Instruction, Ir, operands};
+use crate::pool::{FxHashMap, FxHashSet};
 use crate::scope::Analysis;
 
 // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — local data-property CSE
@@ -67,8 +66,33 @@ fn cse_block(
     base: u16,
     max_regs: &mut u16,
 ) {
+    if block.is_empty() {
+        return;
+    }
+    // Fast-skip blocks with fewer than 2 `GetById` instructions (zero stack-array init or map alloc).
+    //
+    // @ref LLP 0007.014#23-zero-dep-fxhashmap--block-fast-skips-in-ibex-compile-poolrs-optrs-peepholers-factsrs-scopers-lowerrs — fast-skip cse_block with < 2 GetById
+    let mut get_by_id_count = 0usize;
+    for (instruction, _) in block.iter() {
+        if let Instruction::Bytes(b) = instruction
+            && !b.is_empty()
+            && b[0] == Opcode::GetById as u8
+        {
+            get_by_id_count += 1;
+            if get_by_id_count >= 2 {
+                break;
+            }
+        }
+    }
+    if get_by_id_count < 2 {
+        for (instruction, span) in block.drain(..) {
+            output.push(instruction);
+            out_spans.push(span);
+        }
+        return;
+    }
     let mut values: [usize; 256] = std::array::from_fn(|i| i);
-    let mut properties = HashMap::<(usize, u16), Vec<usize>>::new();
+    let mut properties = FxHashMap::<(usize, u16), Vec<usize>>::default();
     for (index, (instruction, _)) in block.iter().enumerate() {
         let Instruction::Bytes(b) = instruction else {
             unreachable!()
@@ -91,7 +115,7 @@ fn cse_block(
             };
         }
     }
-    let mut replacements = HashMap::new();
+    let mut replacements = FxHashMap::default();
     // Keep allocation deterministic; HashMap iteration order must not affect artifacts.
     let mut repeated = properties
         .into_values()
@@ -196,8 +220,8 @@ fn pure(op: Opcode) -> bool {
     )
 }
 
-pub(crate) fn number_locals(analysis: &Analysis<'_>, nodes: &AstNodes<'_>) -> HashSet<SymbolId> {
-    let mut initializers = HashMap::new();
+pub(crate) fn number_locals(analysis: &Analysis<'_>, nodes: &AstNodes<'_>) -> FxHashSet<SymbolId> {
+    let mut initializers = FxHashMap::default();
     for node in nodes.iter() {
         if let AstKind::VariableDeclarator(d) = node.kind()
             && let BindingPattern::BindingIdentifier(id) = &d.id
@@ -223,7 +247,7 @@ pub(crate) fn number_locals(analysis: &Analysis<'_>, nodes: &AstNodes<'_>) -> Ha
             initializers.insert(symbol, init);
         }
     }
-    let mut numbers = HashSet::new();
+    let mut numbers = FxHashSet::default();
     loop {
         let before = numbers.len();
         for (&symbol, init) in &initializers {
@@ -236,7 +260,7 @@ pub(crate) fn number_locals(analysis: &Analysis<'_>, nodes: &AstNodes<'_>) -> Ha
         }
     }
     loop {
-        let mut invalid = HashSet::new();
+        let mut invalid = FxHashSet::default();
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::VariableDeclarator(d) => {
@@ -300,7 +324,7 @@ pub(crate) fn number_locals(analysis: &Analysis<'_>, nodes: &AstNodes<'_>) -> Ha
 pub(crate) fn is_number(
     e: &Expression<'_>,
     analysis: &Analysis<'_>,
-    numbers: &HashSet<SymbolId>,
+    numbers: &FxHashSet<SymbolId>,
 ) -> bool {
     number_expression(e, analysis, numbers, 0)
 }
@@ -308,7 +332,7 @@ pub(crate) fn is_number(
 fn number_expression(
     e: &Expression<'_>,
     analysis: &Analysis<'_>,
-    numbers: &HashSet<SymbolId>,
+    numbers: &FxHashSet<SymbolId>,
     depth: usize,
 ) -> bool {
     if depth > 8 {

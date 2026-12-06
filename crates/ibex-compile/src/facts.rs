@@ -2,28 +2,27 @@
 //!
 //! @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — array and capture proofs
 
-use std::collections::{HashMap, HashSet};
-
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{AstNodes, SymbolId};
 use oxc_span::{GetSpan, Span};
 
 use crate::{
     opt,
+    pool::{FxHashMap, FxHashSet},
     scope::{Analysis, Unit},
 };
 
 #[derive(Default)]
 pub(crate) struct Facts<'a> {
-    pub by_value: HashSet<SymbolId>,
+    pub by_value: FxHashSet<SymbolId>,
     pub arrow_this: Vec<bool>,
-    pub inline: HashMap<SymbolId, u16>,
-    pub callables: HashMap<SymbolId, u16>,
-    pub methods: HashMap<(SymbolId, String), u16>,
+    pub inline: FxHashMap<SymbolId, u16>,
+    pub callables: FxHashMap<SymbolId, u16>,
+    pub methods: FxHashMap<(SymbolId, String), u16>,
     pub returns: Vec<Option<&'a Expression<'a>>>,
-    pub arrays: HashSet<SymbolId>,
-    escaped_arrays: HashSet<SymbolId>,
-    array_mutations: HashMap<SymbolId, Vec<(Span, u16)>>,
+    pub arrays: FxHashSet<SymbolId>,
+    escaped_arrays: FxHashSet<SymbolId>,
+    array_mutations: FxHashMap<SymbolId, Vec<(Span, u16)>>,
     pub dynamic_globals: bool,
 }
 
@@ -106,7 +105,7 @@ impl<'a> Facts<'a> {
             }
         }
         // Redeclarations can replace a hoisted function without a reference marked Write.
-        let mut declarations = HashMap::<SymbolId, usize>::new();
+        let mut declarations = FxHashMap::<SymbolId, usize>::default();
         for node in nodes.iter() {
             if let AstKind::BindingIdentifier(id) = node.kind()
                 && let Some(symbol) = id.symbol_id.get()
@@ -144,7 +143,7 @@ impl<'a> Facts<'a> {
                     };
                     id.symbol_id.get()
                 })
-                .collect::<Option<HashSet<_>>>();
+                .collect::<Option<FxHashSet<_>>>();
             if let (Some(params), Some(body)) = (params, facts.returns[id as usize])
                 && leaf_cost(body, analysis, &params).is_some_and(|cost| cost <= 24)
             {
@@ -161,9 +160,9 @@ impl<'a> Facts<'a> {
         &mut self,
         analysis: &Analysis<'a>,
         nodes: &AstNodes<'a>,
-        declarations: &HashMap<SymbolId, usize>,
+        declarations: &FxHashMap<SymbolId, usize>,
     ) {
-        let mut self_bindings = HashSet::new();
+        let mut self_bindings = FxHashSet::default();
         for &unit in &analysis.functions {
             if let Unit::Function(f) = unit
                 && f.r#type == FunctionType::FunctionExpression
@@ -302,7 +301,7 @@ impl<'a> Facts<'a> {
         &mut self,
         analysis: &Analysis<'a>,
         nodes: &AstNodes<'a>,
-        declarations: &HashMap<SymbolId, usize>,
+        declarations: &FxHashMap<SymbolId, usize>,
     ) {
         loop {
             let before = self.arrays.len();
@@ -455,7 +454,7 @@ impl<'a> Facts<'a> {
         &mut self,
         analysis: &Analysis<'a>,
         nodes: &AstNodes<'a>,
-        declarations: &HashMap<SymbolId, usize>,
+        declarations: &FxHashMap<SymbolId, usize>,
     ) {
         let wrappers = self
             .callables
@@ -464,7 +463,7 @@ impl<'a> Facts<'a> {
                 self.identity_wrapper(function, analysis, nodes)
                     .then_some(symbol)
             })
-            .collect::<HashSet<_>>();
+            .collect::<FxHashSet<_>>();
         for node in nodes.iter() {
             let AstKind::VariableDeclarator(d) = node.kind() else {
                 continue;
@@ -556,7 +555,7 @@ impl<'a> Facts<'a> {
                             }
                             _ => None,
                         })
-                        .collect::<HashSet<_>>();
+                        .collect::<FxHashSet<_>>();
                     if self.returns[*function as usize]
                         .is_some_and(|body| leaf_cost(body, analysis, &params).is_some())
                     {
@@ -681,7 +680,7 @@ fn single_return<'a>(unit: Unit<'a>) -> Option<&'a Expression<'a>> {
 fn leaf_cost(
     e: &Expression<'_>,
     analysis: &Analysis<'_>,
-    params: &HashSet<SymbolId>,
+    params: &FxHashSet<SymbolId>,
 ) -> Option<usize> {
     Some(match e.without_parentheses() {
         Expression::Identifier(id)

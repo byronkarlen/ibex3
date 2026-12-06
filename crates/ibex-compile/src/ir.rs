@@ -395,6 +395,7 @@ impl Ir {
     }
 
     /// @ref LLP 0007.013#23-faster-ibex-compile-precomputed-irliveness-ascii-lineindex--fast-limitsrs-irrs-debug_infors-limitsrs — precomputed InstMeta & single-pass acyclic liveness
+    /// @ref LLP 0007.014#24-basic-block-backward-dataflow-in-irliveness-cratesibex-compilesrcirrs — basic-block fixpoint for cyclic/handler IR
     pub(crate) fn liveness(&self) -> Vec<Registers> {
         #[derive(Clone, Copy)]
         struct InstMeta {
@@ -404,6 +405,10 @@ impl Ir {
             branch_target: u32,
         }
 
+        let count = self.instructions.len();
+        if count == 0 {
+            return Vec::new();
+        }
         let mut labels = vec![0usize; self.labels];
         for (index, instruction) in self.instructions.iter().enumerate() {
             if let Instruction::Label(Label(label)) = instruction {
@@ -415,7 +420,6 @@ impl Ir {
             .iter()
             .map(|(s, e, h, exc)| (labels[s.0], labels[e.0], labels[h.0], *exc))
             .collect();
-        let count = self.instructions.len();
         let mut metas = Vec::with_capacity(count);
         let mut has_backedge = !handler_ranges.is_empty();
         for (index, instruction) in self.instructions.iter().enumerate() {
@@ -482,9 +486,7 @@ impl Ir {
         }
 
         let mut live = vec![Registers::default(); count];
-        let has_handlers = !handler_ranges.is_empty();
-        loop {
-            let mut changed = false;
+        if !has_backedge {
             for index in (0..count).rev() {
                 let m = metas[index];
                 let mut next = if m.fallthrough && index + 1 < count {
@@ -499,25 +501,170 @@ impl Ir {
                     next.remove(m.def as u8);
                 }
                 next.union(m.uses);
-                // Exception edges: any register live at a covering catch/finally handler
-                // (except its overwritten exception register) is live before this instruction.
+                live[index] = next;
+            }
+            return live;
+        }
+
+        // Partition instructions into basic blocks (also splitting on exception handler
+        // boundaries so every instruction in a block shares the exact same covering handlers).
+        let mut is_leader = vec![false; count];
+        is_leader[0] = true;
+        for (index, m) in metas.iter().enumerate() {
+            if matches!(self.instructions[index], Instruction::Label(_)) {
+                is_leader[index] = true;
+            }
+            if m.branch_target != u32::MAX {
+                is_leader[m.branch_target as usize] = true;
+                if index + 1 < count {
+                    is_leader[index + 1] = true;
+                }
+            } else if !m.fallthrough && index + 1 < count {
+                is_leader[index + 1] = true;
+            }
+        }
+        for &(s, e, h, _) in &handler_ranges {
+            if s < count {
+                is_leader[s] = true;
+            }
+            if e < count {
+                is_leader[e] = true;
+            }
+            if h < count {
+                is_leader[h] = true;
+            }
+        }
+
+        struct Block {
+            start: u32,
+            end: u32,
+            bb_use: Registers,
+            bb_kill: Registers,
+            fallthrough_succ: u32,
+            branch_succ: u32,
+        }
+
+        let mut inst_to_block = vec![0u32; count];
+        let mut block_starts = Vec::new();
+        for (i, &lead) in is_leader.iter().enumerate() {
+            if lead {
+                inst_to_block[i] = block_starts.len() as u32;
+                block_starts.push(i as u32);
+            }
+        }
+        let n_blocks = block_starts.len();
+        let mut blocks = Vec::with_capacity(n_blocks);
+        for b in 0..n_blocks {
+            let start = block_starts[b] as usize;
+            let end = if b + 1 < n_blocks {
+                block_starts[b + 1] as usize
+            } else {
+                count
+            };
+            let mut bb_use = Registers::default();
+            let mut bb_kill = Registers::default();
+            for idx in (start..end).rev() {
+                let m = metas[idx];
+                if m.def != u16::MAX {
+                    let d = m.def as u8;
+                    bb_use.remove(d);
+                    bb_kill.insert(d);
+                }
+                bb_use.union(m.uses);
+            }
+            let last_m = metas[end - 1];
+            let fallthrough_succ = if last_m.fallthrough && end < count {
+                (b + 1) as u32
+            } else {
+                u32::MAX
+            };
+            let branch_succ = if last_m.branch_target != u32::MAX {
+                inst_to_block[last_m.branch_target as usize]
+            } else {
+                u32::MAX
+            };
+            blocks.push(Block {
+                start: start as u32,
+                end: end as u32,
+                bb_use,
+                bb_kill,
+                fallthrough_succ,
+                branch_succ,
+            });
+        }
+
+        let has_handlers = !handler_ranges.is_empty();
+        let block_handlers: Vec<(u32, u32, u32, u8)> = handler_ranges
+            .iter()
+            .map(|&(s, e, h, exc)| (s as u32, e as u32, inst_to_block[h], exc))
+            .collect();
+        let mut bb_live_in = vec![Registers::default(); n_blocks];
+        loop {
+            let mut changed = false;
+            for b in (0..n_blocks).rev() {
+                let blk = &blocks[b];
+                let mut out = if blk.fallthrough_succ != u32::MAX {
+                    bb_live_in[blk.fallthrough_succ as usize]
+                } else {
+                    Registers::default()
+                };
+                if blk.branch_succ != u32::MAX {
+                    out.union(bb_live_in[blk.branch_succ as usize]);
+                }
+                let mut in_set = out.diff(blk.bb_kill);
+                in_set.union(blk.bb_use);
                 if has_handlers {
-                    for &(start_idx, end_idx, handler_idx, exc_reg) in &handler_ranges {
-                        if index >= start_idx && index < end_idx {
-                            let mut h_live = live[handler_idx];
+                    for &(s, e, h_bb, exc_reg) in &block_handlers {
+                        if blk.start >= s && blk.start < e {
+                            let mut h_live = bb_live_in[h_bb as usize];
                             h_live.remove(exc_reg);
-                            next.union(h_live);
+                            in_set.union(h_live);
                         }
                     }
                 }
-                if next != live[index] {
-                    live[index] = next;
+                if in_set != bb_live_in[b] {
+                    bb_live_in[b] = in_set;
                     changed = true;
                 }
             }
-            if !has_backedge || !changed {
+            if !changed {
                 break;
             }
+        }
+
+        // Expand converged per-block liveness back to per-instruction `live` in one reverse pass.
+        for b in 0..n_blocks {
+            let blk = &blocks[b];
+            let mut cur = if blk.fallthrough_succ != u32::MAX {
+                bb_live_in[blk.fallthrough_succ as usize]
+            } else {
+                Registers::default()
+            };
+            if blk.branch_succ != u32::MAX {
+                cur.union(bb_live_in[blk.branch_succ as usize]);
+            }
+            let mut exc_union = Registers::default();
+            if has_handlers {
+                for &(s, e, h_bb, exc_reg) in &block_handlers {
+                    if blk.start >= s && blk.start < e {
+                        let mut h_live = bb_live_in[h_bb as usize];
+                        h_live.remove(exc_reg);
+                        exc_union.union(h_live);
+                    }
+                }
+            }
+            for idx in (blk.start as usize..blk.end as usize).rev() {
+                let m = metas[idx];
+                if m.def != u16::MAX {
+                    cur.remove(m.def as u8);
+                }
+                cur.union(m.uses);
+                if has_handlers {
+                    cur.union(exc_union);
+                }
+                live[idx] = cur;
+            }
+            debug_assert!(live[blk.start as usize] == bb_live_in[b]);
         }
         live
     }
@@ -540,6 +687,14 @@ impl Registers {
         for (a, b) in self.0.iter_mut().zip(other.0) {
             *a |= b;
         }
+    }
+    fn diff(self, kill: Self) -> Self {
+        Self([
+            self.0[0] & !kill.0[0],
+            self.0[1] & !kill.0[1],
+            self.0[2] & !kill.0[2],
+            self.0[3] & !kill.0[3],
+        ])
     }
 }
 
@@ -659,5 +814,106 @@ mod tests {
         assert!(workloads >= 21);
         assert!(max_regs <= 256);
         assert!(max_consts <= u16::MAX as u32);
+    }
+
+    #[test]
+    fn basic_block_liveness_matches_instruction_fixpoint() {
+        // Construct cyclic IR with nested loop + try/catch handler and compare
+        // `Ir::liveness()` bit-for-bit against a naive per-instruction fixpoint.
+        let mut ir = Ir::default();
+        let l_try = ir.label();
+        let l_loop = ir.label();
+        let l_end_try = ir.label();
+        let l_catch = ir.label();
+        let l_exit = ir.label();
+
+        ir.emit(Opcode::LoadUndef, &[1]);
+        ir.emit(Opcode::LoadUndef, &[2]);
+        ir.emit(Opcode::LoadUndef, &[5]);
+        ir.bind(l_try);
+        ir.bind(l_loop);
+        ir.emit(Opcode::Add, &[3, 1, 2]);
+        ir.emit(Opcode::Mov, &[1, 3]);
+        ir.branch(Opcode::JTrue, &[3], l_loop);
+        ir.jump(l_end_try);
+        ir.bind(l_end_try);
+        ir.jump(l_exit);
+        ir.bind(l_catch);
+        // Handler reads r5 (live across try body) and overwrites exc reg r4.
+        ir.emit(Opcode::Add, &[1, 4, 5]);
+        ir.bind(l_exit);
+        ir.emit(Opcode::Ret, &[1]);
+        ir.handler(l_try, l_end_try, l_catch, 4);
+
+        let actual = ir.liveness();
+
+        // Naive instruction-level reference fixpoint.
+        let count = ir.instructions.len();
+        let mut labels = vec![0usize; ir.labels];
+        for (i, inst) in ir.instructions.iter().enumerate() {
+            if let Instruction::Label(Label(l)) = inst {
+                labels[*l] = i;
+            }
+        }
+        let mut expected = vec![Registers::default(); count];
+        loop {
+            let mut changed = false;
+            for i in (0..count).rev() {
+                let mut next = Registers::default();
+                let mut fallthrough = true;
+                let mut def = u16::MAX;
+                let mut uses = Registers::default();
+                match &ir.instructions[i] {
+                    Instruction::Branch { op, regs, target, .. } => {
+                        if *op == Opcode::Jmp {
+                            fallthrough = false;
+                        }
+                        next.union(expected[labels[target.0]]);
+                        for &r in regs {
+                            uses.insert(r);
+                        }
+                    }
+                    Instruction::Bytes(b) if !b.is_empty() => {
+                        let op = Opcode::from_u8(b[0]);
+                        if matches!(op, Some(Opcode::Ret | Opcode::RetUndef | Opcode::Throw)) {
+                            fallthrough = false;
+                        }
+                        let (reads, write) = operands(b);
+                        if let Some(p) = write {
+                            def = b[p] as u16;
+                        }
+                        for &p in reads {
+                            uses.insert(b[p]);
+                        }
+                    }
+                    _ => {}
+                }
+                if fallthrough && i + 1 < count {
+                    next.union(expected[i + 1]);
+                }
+                if def != u16::MAX {
+                    next.remove(def as u8);
+                }
+                next.union(uses);
+                for &(s, e, h, exc) in &ir.handlers {
+                    if i >= labels[s.0] && i < labels[e.0] {
+                        let mut hl = expected[labels[h.0]];
+                        hl.remove(exc);
+                        next.union(hl);
+                    }
+                }
+                if next != expected[i] {
+                    expected[i] = next;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(a == e, "liveness mismatch at instruction {i}");
+        }
     }
 }

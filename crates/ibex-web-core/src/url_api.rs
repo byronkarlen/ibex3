@@ -16,8 +16,8 @@ use ibex_vm::collections::{
 };
 use ibex_vm::descriptor::{order_own_prop_keys, read_own_prop_value};
 use ibex_vm::object::{
-    alloc_object_with_proto, get_prop_by_atom, get_prop_result, put_own_prop_unchecked,
-    read_own_slot,
+    alloc_object_with_proto, get_prop_by_atom, get_prop_result, mark_as_prototype_chain,
+    put_own_prop_unchecked, read_own_slot,
 };
 use ibex_vm::shape::PROP_ENUMERABLE;
 use ibex_vm::string::{heap_string_to_rust, string_parts};
@@ -115,6 +115,8 @@ pub fn install_url_api(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     def_val(vm, vm.root_at(r_uspp).as_ptr().unwrap(), "constructor", cv)?;
     let cv = vm.root_at(r_uspc);
     def_val(vm, vm.roots.intrinsics.global_obj, "URLSearchParams", cv)?;
+    // @ref LLP 0007.014#21-compact-shapetransitions-shallow-derive_with_attrs_cleared--pre-marked-web-prototypes-shapers-ibex-web-core — pre-mark prototype shape
+    mark_as_prototype_chain(vm, vm.root_at(r_uspp).as_ptr().unwrap());
 
     // URL.prototype & URL
     let op = vm.roots.intrinsics.object_proto;
@@ -153,6 +155,7 @@ pub fn install_url_api(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     def_val(vm, vm.root_at(r_urlp).as_ptr().unwrap(), "constructor", cv)?;
     let cv = vm.root_at(r_urlc);
     def_val(vm, vm.roots.intrinsics.global_obj, "URL", cv)?;
+    mark_as_prototype_chain(vm, vm.root_at(r_urlp).as_ptr().unwrap());
 
     vm.pop_roots(r_uspp);
     Ok(())

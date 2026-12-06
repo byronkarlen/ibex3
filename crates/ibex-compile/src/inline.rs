@@ -1,12 +1,15 @@
 //! Sound compile-time inlining of pure single-expression leaf `FunctionDeclaration`s.
 
-use std::collections::{HashMap, HashSet};
-
 use ibex_bc::Opcode;
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{AstNodes, Scoping, SymbolId};
 
-use crate::{Result, lower::Lower, opt};
+use crate::{
+    Result,
+    lower::Lower,
+    opt,
+    pool::{FxHashMap, FxHashSet},
+};
 
 #[derive(Clone)]
 pub(crate) struct InlineLeaf<'a> {
@@ -24,26 +27,26 @@ pub(crate) struct InlineLeaf<'a> {
 pub(crate) fn collect_inline_leaves<'a>(
     analysis: &crate::scope::Analysis<'a>,
     nodes: &AstNodes<'a>,
-) -> (HashMap<SymbolId, InlineLeaf<'a>>, HashSet<(u16, SymbolId)>) {
+) -> (FxHashMap<SymbolId, InlineLeaf<'a>>, FxHashSet<(u16, SymbolId)>) {
     let scoping = &analysis.scoping;
     // Bail out conservatively if the file contains direct `eval(...)` or `with`, which could
     // dynamically shadow or rebind lexical function declarations or captured bindings.
     for node in nodes.iter() {
         match node.kind() {
-            AstKind::WithStatement(_) => return (HashMap::new(), HashSet::new()),
+            AstKind::WithStatement(_) => return (FxHashMap::default(), FxHashSet::default()),
             AstKind::CallExpression(call) => {
                 if let Expression::Identifier(id) = &call.callee
                     && id.name == "eval"
                     && scoping.get_reference(id.reference_id()).symbol_id().is_none()
                 {
-                    return (HashMap::new(), HashSet::new());
+                    return (FxHashMap::default(), FxHashSet::default());
                 }
             }
             _ => {}
         }
     }
 
-    let mut exported_syms: HashSet<SymbolId> = analysis
+    let mut exported_syms: FxHashSet<SymbolId> = analysis
         .module_exports
         .iter()
         .filter_map(|(e, _)| match e {
@@ -61,7 +64,7 @@ pub(crate) fn collect_inline_leaves<'a>(
         }
     }
 
-    let mut imm_upvals: HashSet<(u16, SymbolId)> = HashSet::new();
+    let mut imm_upvals: FxHashSet<(u16, SymbolId)> = FxHashSet::default();
     for &sym in &analysis.captured {
         let Some(&owner) = analysis.owners.get(&sym) else {
             continue;
@@ -77,7 +80,7 @@ pub(crate) fn collect_inline_leaves<'a>(
         {
             continue;
         }
-        let mut fn_uses: HashMap<u16, (u32, bool)> = HashMap::new();
+        let mut fn_uses: FxHashMap<u16, (u32, bool)> = FxHashMap::default();
         for r in scoping.get_resolved_references(sym) {
             let fid = analysis.owner(r.scope_id());
             if fid == owner {
@@ -113,7 +116,7 @@ pub(crate) fn collect_inline_leaves<'a>(
         }
     }
 
-    let mut out = HashMap::new();
+    let mut out = FxHashMap::default();
     for node in nodes.iter() {
         let AstKind::Function(f) = node.kind() else {
             continue;
@@ -151,7 +154,10 @@ pub(crate) fn collect_inline_leaves<'a>(
             continue;
         }
         let mut params = Vec::with_capacity(f.params.items.len());
-        let mut param_set = HashSet::with_capacity(f.params.items.len());
+        let mut param_set = FxHashSet::with_capacity_and_hasher(
+            f.params.items.len(),
+            crate::pool::FxBuildHasher,
+        );
         let mut params_ok = true;
         for item in &f.params.items {
             if item.initializer.is_some() {
@@ -193,7 +199,7 @@ pub(crate) fn collect_inline_leaves<'a>(
 
 fn is_pure_leaf_expr(
     expr: &Expression<'_>,
-    params: &HashSet<SymbolId>,
+    params: &FxHashSet<SymbolId>,
     scoping: &Scoping,
     budget: &mut usize,
     depth: usize,
@@ -247,7 +253,7 @@ fn is_pure_leaf_expr(
 
 fn eval_const_num(
     expr: &Expression<'_>,
-    const_nums: &HashMap<SymbolId, f64>,
+    const_nums: &FxHashMap<SymbolId, f64>,
     scoping: &Scoping,
 ) -> Option<f64> {
     match expr {
@@ -360,7 +366,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
         let mark = self.mark();
         let mut param_regs: Vec<(SymbolId, u8)> = Vec::with_capacity(leaf.params.len());
-        let mut const_nums: HashMap<SymbolId, f64> = HashMap::new();
+        let mut const_nums: FxHashMap<SymbolId, f64> = FxHashMap::default();
         for (i, &psym) in leaf.params.iter().enumerate() {
             if let Some(arg) = call.arguments.get(i).and_then(Argument::as_expression) {
                 if let Some(n) = opt::numeric_constant(arg, self.boundary.is_some()) {
@@ -415,7 +421,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(true)
     }
 
-    fn bound_param_reg(&self, expr: &Expression<'a>, const_nums: &HashMap<SymbolId, f64>) -> Option<u8> {
+    fn bound_param_reg(&self, expr: &Expression<'a>, const_nums: &FxHashMap<SymbolId, f64>) -> Option<u8> {
         let mut cur = expr;
         while let Expression::ParenthesizedExpression(p) = cur {
             cur = &p.expression;
@@ -433,7 +439,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         &mut self,
         expr: &Expression<'a>,
         dst: u8,
-        const_nums: &HashMap<SymbolId, f64>,
+        const_nums: &FxHashMap<SymbolId, f64>,
     ) -> Result<()> {
         if let Some(n) = eval_const_num(expr, const_nums, &self.analysis.scoping) {
             self.number(dst, n)?;

@@ -89,6 +89,105 @@ pub struct ShapeEnumCache {
     pub has_boxed_prim: bool,
 }
 
+/// Compact outgoing transition storage on a [`Shape`].
+///
+/// Most non-root shapes have 0 or 1 child (linear property chains); storing up to one
+/// transition inline avoids heap allocation/deallocation on every shape created and rewound
+/// during request turns while shrinking `Shape` from 64 to 56 bytes.
+///
+/// @ref LLP 0007.014#21-compact-shapetransitions-shallow-derive_with_attrs_cleared--pre-marked-web-prototypes-shapers-ibex-web-core — inline single-child transitions
+#[derive(Clone, Debug, Default)]
+pub enum ShapeTransitions {
+    #[default]
+    Empty,
+    One([(u32, u8, u32); 1]),
+    Many(Box<Vec<(u32, u8, u32)>>),
+}
+
+impl ShapeTransitions {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_) => false,
+            Self::Many(v) => v.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[(u32, u8, u32)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(arr) => arr.as_slice(),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, entry: (u32, u8, u32)) {
+        match self {
+            Self::Empty => *self = Self::One([entry]),
+            Self::One(arr) => {
+                let first = arr[0];
+                let mut v = Vec::with_capacity(4);
+                v.push(first);
+                v.push(entry);
+                *self = Self::Many(Box::new(v));
+            }
+            Self::Many(v) => v.push(entry),
+        }
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Empty => {}
+            Self::One(_) => {
+                if len == 0 {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(v) => {
+                v.truncate(len);
+                if v.is_empty() {
+                    *self = Self::Empty;
+                } else if v.len() == 1 {
+                    *self = Self::One([v[0]]);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn retain<F: FnMut(&(u32, u8, u32)) -> bool>(&mut self, mut f: F) {
+        match self {
+            Self::Empty => {}
+            Self::One(arr) => {
+                if !f(&arr[0]) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(v) => {
+                v.retain(f);
+                if v.is_empty() {
+                    *self = Self::Empty;
+                } else if v.len() == 1 {
+                    *self = Self::One([v[0]]);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Shape {
     pub id: u32,
@@ -100,7 +199,7 @@ pub struct Shape {
     pub attrs: u8,
     pub flags: u16,
     /// Outgoing transitions: `(key, attrs) -> child_shape_id`.
-    pub transitions: Vec<(u32, u8, u32)>,
+    pub transitions: ShapeTransitions,
     /// Lazy materialized `key -> PropDesc` map for O(1) lookup on wider shapes (stolen along linear chains).
     pub prop_map: Option<Box<FxHashMap<u32, PropDesc>>>,
     /// Lazy enumeration & `Object.assign` metadata cache for immutable non-dict shapes.
@@ -242,7 +341,7 @@ impl ShapeTable {
             prop_count: 0,
             attrs: 0,
             flags: 0,
-            transitions: Vec::new(),
+            transitions: ShapeTransitions::Empty,
             prop_map: None,
             enum_cache: None,
         });
@@ -255,7 +354,7 @@ impl ShapeTable {
             prop_count: 0,
             attrs: 0,
             flags: 0,
-            transitions: Vec::new(),
+            transitions: ShapeTransitions::Empty,
             prop_map: None,
             enum_cache: None,
         });
@@ -418,7 +517,7 @@ impl ShapeTable {
             prop_count: reserved as u32,
             attrs: 0,
             flags,
-            transitions: Vec::new(),
+            transitions: ShapeTransitions::Empty,
             prop_map: None,
             enum_cache: None,
         });
@@ -437,7 +536,7 @@ impl ShapeTable {
             prop_count: 0,
             attrs: 0,
             flags: 0,
-            transitions: Vec::new(),
+            transitions: ShapeTransitions::Empty,
             prop_map: None,
             enum_cache: None,
         });
@@ -516,7 +615,7 @@ impl ShapeTable {
     /// Returns `(new_shape_id, assigned_slot)` or `None` if exceeding dictionary threshold.
     pub fn transition_add(&mut self, parent_id: u32, key: u32, attrs: u8) -> Option<(u32, u32)> {
         // Check existing transition edge first.
-        for &(k, a, child) in &self.shapes[parent_id as usize].transitions {
+        for &(k, a, child) in self.shapes[parent_id as usize].transitions.as_slice() {
             if k == key && a == attrs {
                 let slot = self.shapes[child as usize].slot;
                 return Some((child, slot));
@@ -589,7 +688,7 @@ impl ShapeTable {
             prop_count: parent_count + 1,
             attrs,
             flags: parent_flags,
-            transitions: Vec::new(),
+            transitions: ShapeTransitions::Empty,
             prop_map,
             enum_cache: None,
         });
@@ -713,7 +812,7 @@ impl ShapeTable {
                     prop_count: 0,
                     attrs: 0,
                     flags: extra_flags,
-                    transitions: Vec::new(),
+                    transitions: ShapeTransitions::Empty,
                     prop_map: None,
                     enum_cache: None,
                 });
@@ -810,7 +909,6 @@ impl ShapeTable {
             return cached;
         }
         let keys = self.own_keys_in_order(base_id);
-        let mut map = FxHashMap::with_capacity_and_hasher(keys.len(), FxBuildHasher);
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let mut cur = self.shapes.len() as u32;
         if keys.is_empty() {
@@ -822,7 +920,7 @@ impl ShapeTable {
                 prop_count: 0,
                 attrs: 0,
                 flags: new_flags,
-                transitions: Vec::new(),
+                transitions: ShapeTransitions::Empty,
                 prop_map: None,
                 enum_cache: None,
             });
@@ -830,10 +928,21 @@ impl ShapeTable {
                 .insert((base_id, extra_flags, clear_attr_mask), cur);
             return cur;
         }
+        // Only materialize a prop_map once >= 8 properties (matching transition_add) so
+        // shallow freeze/seal/proto shapes incur zero HashMap allocation.
+        //
+        // @ref LLP 0007.014#21-compact-shapetransitions-shallow-derive_with_attrs_cleared--pre-marked-web-prototypes-shapers-ibex-web-core — skip prop_map on shallow derived shapes
+        let mut map = if keys.len() >= 8 {
+            Some(FxHashMap::with_capacity_and_hasher(keys.len(), FxBuildHasher))
+        } else {
+            None
+        };
         let mut parent = 0u32;
         for (idx, (k, mut desc)) in keys.into_iter().enumerate() {
             desc.attrs &= !clear_attr_mask;
-            map.insert(k, desc);
+            if let Some(ref mut m) = map {
+                m.insert(k, desc);
+            }
             cur = self.shapes.len() as u32;
             self.shapes.push(Shape {
                 id: cur,
@@ -843,16 +952,18 @@ impl ShapeTable {
                 prop_count: (idx + 1) as u32,
                 attrs: desc.attrs,
                 flags: new_flags,
-                transitions: Vec::new(),
+                transitions: ShapeTransitions::Empty,
                 prop_map: None,
                 enum_cache: None,
             });
             parent = cur;
         }
-        self.approx_bytes = self
-            .approx_bytes
-            .saturating_add(map.capacity() * 16 + core::mem::size_of::<FxHashMap<u32, PropDesc>>());
-        self.shapes[cur as usize].prop_map = Some(Box::new(map));
+        if let Some(map) = map {
+            self.approx_bytes = self.approx_bytes.saturating_add(
+                map.capacity() * 16 + core::mem::size_of::<FxHashMap<u32, PropDesc>>(),
+            );
+            self.shapes[cur as usize].prop_map = Some(Box::new(map));
+        }
         self.integrity_transitions
             .insert((base_id, extra_flags, clear_attr_mask), cur);
         if (old_flags
@@ -999,7 +1110,7 @@ impl ShapeTable {
             prop_count: 0,
             attrs: 0,
             flags: flags | SHAPE_FLAG_DICT,
-            transitions: Vec::new(),
+            transitions: ShapeTransitions::Empty,
             prop_map: Some(Box::new(FxHashMap::with_hasher(FxBuildHasher))),
             enum_cache: None,
         });
@@ -1038,7 +1149,7 @@ impl ShapeTable {
             prop_count,
             attrs: 0,
             flags: SHAPE_FLAG_DICT,
-            transitions: Vec::new(),
+            transitions: ShapeTransitions::Empty,
             prop_map: Some(cloned),
             enum_cache: None,
         });

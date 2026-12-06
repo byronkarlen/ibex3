@@ -111,13 +111,23 @@ pub fn restore_snapshot_with_caps(
         let attrs = r.u8()?;
         let flags = r.u16()?;
         let tlen = r.u32()? as usize;
-        let mut transitions = Vec::with_capacity(tlen.min(256));
-        for _ in 0..tlen {
+        let transitions = if tlen == 0 {
+            crate::shape::ShapeTransitions::Empty
+        } else if tlen == 1 {
             let a = r.u32()?;
             let at = r.u8()?;
             let ch = r.u32()?;
-            transitions.push((a, at, ch));
-        }
+            crate::shape::ShapeTransitions::One([(a, at, ch)])
+        } else {
+            let mut v = Vec::with_capacity(tlen.min(256));
+            for _ in 0..tlen {
+                let a = r.u32()?;
+                let at = r.u8()?;
+                let ch = r.u32()?;
+                v.push((a, at, ch));
+            }
+            crate::shape::ShapeTransitions::Many(Box::new(v))
+        };
         let prop_map = if (flags & SHAPE_FLAG_DICT) != 0 {
             let mlen = r.u32()? as usize;
             let mut map = crate::shape::FxHashMap::with_capacity_and_hasher(
@@ -527,7 +537,7 @@ fn validate_shape_table(
         if is_dict && sh.prop_map.is_none() {
             return Err(VmError::Verify("IBS0 dict Shape missing prop_map".into()));
         }
-        for &(a, _, child) in &sh.transitions {
+        for &(a, _, child) in sh.transitions.as_slice() {
             if (a as usize) >= n_atoms || child == 0 || (child as usize) >= n_shapes {
                 return Err(VmError::Verify(
                     "IBS0 Shape transition atom or child out of bounds".into(),
