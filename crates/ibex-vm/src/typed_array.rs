@@ -693,12 +693,27 @@ pub fn alloc_ta_from_arg(
                 let ta = alloc_typed_array(vm, kind, n)
                     .map_err(|_| vm.make_range_error("Out of memory"))?;
                 let tr = vm.push_root(Value::from_object(ta));
-                for i in 0..n {
-                    let src_live = vm.root_at(saved).as_ptr().unwrap();
-                    let v = typed_array_get_val(vm, src_live, i)
-                        .inspect_err(|_| vm.pop_roots(saved))?;
-                    let dst_live = vm.root_at(tr).as_ptr().unwrap();
-                    typed_array_set_val(vm, dst_live, i, v).inspect_err(|_| vm.pop_roots(saved))?;
+                let src_live = vm.root_at(saved).as_ptr().unwrap();
+                let dst_live = vm.root_at(tr).as_ptr().unwrap();
+                let fast_copied = if src_kind == kind && n > 0 {
+                    let nbytes = n * typed_array_elem_size(kind);
+                    let s_cell = unsafe { &*(vm.heap.ptr_to_raw(src_live) as *const TypedArrayCell) };
+                    let d_cell = unsafe { &*(vm.heap.ptr_to_raw(dst_live) as *const TypedArrayCell) };
+                    if let (Some(sp), Some(dp)) = (
+                        ta_resolve_bytes_ro(vm, s_cell, 0, nbytes),
+                        ta_resolve_bytes_rw(vm, d_cell, 0, nbytes),
+                    ) {
+                        unsafe { core::ptr::copy_nonoverlapping(sp, dp, nbytes); }
+                        true
+                    } else { false }
+                } else { n == 0 };
+                if !fast_copied {
+                    for i in 0..n {
+                        let sl = vm.root_at(saved).as_ptr().unwrap();
+                        let v = typed_array_get_val(vm, sl, i).inspect_err(|_| vm.pop_roots(saved))?;
+                        let dl = vm.root_at(tr).as_ptr().unwrap();
+                        typed_array_set_val(vm, dl, i, v).inspect_err(|_| vm.pop_roots(saved))?;
+                    }
                 }
                 let out = vm.root_at(tr);
                 vm.pop_roots(saved);

@@ -668,6 +668,80 @@ Object.defineProperty(baseProto, 'x', { set(v) { setterHit += v; }, configurable
 const a3 = Object.create(baseProto); setX(a3, 40);
 const a4 = Object.create(baseProto); setX(a4, 2);
 console.log(inlineRes, beforeTop, afterTop, eqRes, setterHit, Object.prototype.hasOwnProperty.call(a3, 'x'));` },
+  { name: 'suite-b-sweep-upval-switch-ta-join', src: `
+// 1. Immutable captured upvalue LoadCell hoisting + nested closure + var in outer loop
+const upvRes = (() => {
+  const tbl = new Uint32Array([10, 20, 30, 40]);
+  function sumTbl(n) {
+    let s = 0;
+    for (let i = 0; i < n; i++) s += tbl[i];
+    return s;
+  }
+  const fns = [];
+  for (var k = 0; k < 3; k++) {
+    var captured = k * 10;
+    fns.push(() => captured);
+  }
+  // Forwarded immutable upvalue to grandchild closure
+  function makeReader() { return () => tbl[2]; }
+  return [sumTbl(4), fns[0](), fns[2](), makeReader()()].join(',');
+})();
+// 2. Balanced binary-search integer switch (>= 6 cases): ints, -0, NaN, "5", valueOf, duplicate
+function sw(x) {
+  switch (x) {
+    case 10: return 'ten';
+    case 0: return 'zero';
+    case -5: return 'neg5';
+    case 42: return 'ans';
+    case 100: return 'hun';
+    case 7: return 'seven';
+    case 7: return 'dup-seven';
+    case 1: return 'one';
+    default: return 'def';
+  }
+}
+let voHit = 0;
+const badObj = { valueOf() { voHit++; throw new Error('must not run'); } };
+const swRes = [sw(-0), sw(0), sw(7), sw(42), sw(-5), sw(100), sw(99), sw(NaN), sw('7'), sw(7n), sw(badObj), voHit].join(',');
+// 3. Same-kind TypedArray copy constructor + subarray + cross-kind
+const taSrc = new Uint16Array([1, 2, 3, 4, 5]).subarray(1, 4);
+const taSame = new Uint16Array(taSrc);
+const taDiff = new Uint8Array(taSrc);
+taSrc[0] = 999;
+const taCopyRes = [taSame[0], taSame[1], taSame[2], taDiff[0], taDiff[2]].join(',');
+// 4. Array.prototype.join C fast path (empty, 1-elem, nullish, sep, holes, non-string fallback)
+const arrH = ['a', , 'c'];
+const joinRes = [
+  [].join(','), ['only'].join(','), [null].join(','), ['a', undefined, 'b', null, 'c'].join('&'),
+  ['x', 'y', 'z'].join(''), arrH.join('-'), [1, 'a', true].join(':'), ['é', 'ü'].join('/'),
+  [{ toString() { return 'O'; } }].join(','), ['a', { toString() { return 'X'; } }, 'b'].join(',')
+].join('|');
+// 5. AOT loop-invariant TypedArray hoisting: read/write, OOB, mixed Array+TypedArray, mid-loop detach
+function sumLoop(a, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += (a[i] | 0);
+  return s;
+}
+function fillAndSum(ta, n) {
+  for (let i = 0; i < n; i++) ta[i] = (i * 3 + 1) >>> 0;
+  let s = 0;
+  for (let i = 0; i < n; i++) s += ta[i];
+  return s;
+}
+const u32 = new Uint32Array(8);
+const abDet = new ArrayBuffer(16);
+const taDet = new Uint32Array(abDet);
+taDet[0] = 7; taDet[1] = 11; taDet[2] = 13;
+function detachMidLoop(ta, ab) {
+  let s = 0;
+  for (let i = 0; i < 4; i++) {
+    if (i === 2) ab.transfer();
+    s += (ta[i] === undefined ? 100 : ta[i]);
+  }
+  return s;
+}
+const taAotRes = [fillAndSum(u32, 8), sumLoop(u32, 10), sumLoop([1, 2, 3, 4], 4), detachMidLoop(taDet, abDet)].join(',');
+console.log(upvRes, swRes, taCopyRes, joinRes, taAotRes);` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

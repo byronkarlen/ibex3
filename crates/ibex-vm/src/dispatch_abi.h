@@ -972,10 +972,28 @@ IBEX_ALWAYS_INLINE uint64_t inline_typeof_val(const VmState *vm, const uint8_t *
 }
 
 IBEX_ALWAYS_INLINE void fill_undef_regs(uint64_t *dst, uint32_t from, uint32_t to) {
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) unroll(disable)
-#endif
-    for (uint32_t _i = from; _i < to; _i++) dst[_i] = ETAG_UNDEFINED;
+    uint32_t n = to - from;
+    uint64_t *p = dst + from;
+    uint64_t u = ETAG_UNDEFINED;
+    if (__builtin_expect(n <= 12u, 1)) {
+        switch (n) {
+            case 12: p[11] = u; /* fallthrough */
+            case 11: p[10] = u; /* fallthrough */
+            case 10: p[9] = u;  /* fallthrough */
+            case 9:  p[8] = u;  /* fallthrough */
+            case 8:  p[7] = u;  /* fallthrough */
+            case 7:  p[6] = u;  /* fallthrough */
+            case 6:  p[5] = u;  /* fallthrough */
+            case 5:  p[4] = u;  /* fallthrough */
+            case 4:  p[3] = u;  /* fallthrough */
+            case 3:  p[2] = u;  /* fallthrough */
+            case 2:  p[1] = u;  /* fallthrough */
+            case 1:  p[0] = u;  /* fallthrough */
+            default: break;
+        }
+        return;
+    }
+    for (uint32_t _i = 0u; _i < n; _i++) p[_i] = u;
 }
 
 IBEX_ALWAYS_INLINE int inline_pic_get_proto_synth(

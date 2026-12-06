@@ -16,34 +16,35 @@ pub(crate) struct InlineLeaf<'a> {
 
 /// Collect pure, single-expression, never-reassigned, hoisted `FunctionDeclaration`s at the top
 /// level of a function body or module that can be soundly inlined at direct `Identifier(...)`
-/// call sites without changing ES2024 semantics.
+/// call sites without changing ES2024 semantics. Also returns `immutable_upvalues`: `(fn_id, sym)`
+/// pairs for captured cell-backed symbols whose value cannot change during a single invocation of
+/// `fn_id` and that are read either inside a loop or multiple times in `fn_id`, so hoisting
+/// `LoadCell` to function entry avoids redundant cell loads without hurting single-use call args
+/// or cold branches.
 pub(crate) fn collect_inline_leaves<'a>(
-    scoping: &Scoping,
+    analysis: &crate::scope::Analysis<'a>,
     nodes: &AstNodes<'a>,
-    owners: &HashMap<SymbolId, u16>,
-    writes: &HashMap<SymbolId, Vec<oxc_span::Span>>,
-    is_module: bool,
-    module_imports: &HashMap<SymbolId, crate::scope::ImportTarget>,
-    module_exports: &[(crate::scope::ModuleExport, u16)],
-) -> HashMap<SymbolId, InlineLeaf<'a>> {
+) -> (HashMap<SymbolId, InlineLeaf<'a>>, HashSet<(u16, SymbolId)>) {
+    let scoping = &analysis.scoping;
     // Bail out conservatively if the file contains direct `eval(...)` or `with`, which could
-    // dynamically shadow or rebind lexical function declarations.
+    // dynamically shadow or rebind lexical function declarations or captured bindings.
     for node in nodes.iter() {
         match node.kind() {
-            AstKind::WithStatement(_) => return HashMap::new(),
+            AstKind::WithStatement(_) => return (HashMap::new(), HashSet::new()),
             AstKind::CallExpression(call) => {
                 if let Expression::Identifier(id) = &call.callee
                     && id.name == "eval"
                     && scoping.get_reference(id.reference_id()).symbol_id().is_none()
                 {
-                    return HashMap::new();
+                    return (HashMap::new(), HashSet::new());
                 }
             }
             _ => {}
         }
     }
 
-    let mut exported_syms: HashSet<SymbolId> = module_exports
+    let mut exported_syms: HashSet<SymbolId> = analysis
+        .module_exports
         .iter()
         .filter_map(|(e, _)| match e {
             crate::scope::ModuleExport::Local { symbol, .. } => Some(*symbol),
@@ -57,6 +58,58 @@ pub(crate) fn collect_inline_leaves<'a>(
             && let Some(sym) = scoping.get_reference(id.reference_id()).symbol_id()
         {
             exported_syms.insert(sym);
+        }
+    }
+
+    let mut imm_upvals: HashSet<(u16, SymbolId)> = HashSet::new();
+    for &sym in &analysis.captured {
+        let Some(&owner) = analysis.owners.get(&sym) else {
+            continue;
+        };
+        if analysis.resumable.contains_key(&owner)
+            || analysis.tdz.contains(&sym)
+            || analysis.resumable_boxed_lets.contains(&sym)
+            || analysis.array_boxed_cells.contains(&sym)
+            || analysis.module_imports.contains_key(&sym)
+            || exported_syms.contains(&sym)
+            || analysis.writes.get(&sym).is_some_and(|w| !w.is_empty())
+            || !scoping.symbol_redeclarations(sym).is_empty()
+        {
+            continue;
+        }
+        let mut fn_uses: HashMap<u16, (u32, bool)> = HashMap::new();
+        for r in scoping.get_resolved_references(sym) {
+            let fid = analysis.owner(r.scope_id());
+            if fid == owner {
+                continue;
+            }
+            let mut in_loop = false;
+            for anc in nodes.ancestors(r.node_id()).skip(1) {
+                match anc.kind() {
+                    AstKind::ForStatement(_)
+                    | AstKind::WhileStatement(_)
+                    | AstKind::DoWhileStatement(_)
+                    | AstKind::ForInStatement(_)
+                    | AstKind::ForOfStatement(_) => {
+                        in_loop = true;
+                        break;
+                    }
+                    AstKind::Function(_)
+                    | AstKind::ArrowFunctionExpression(_)
+                    | AstKind::StaticBlock(_) => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let entry = fn_uses.entry(fid).or_insert((0, false));
+            entry.0 += 1;
+            entry.1 |= in_loop;
+        }
+        for (fid, (count, in_loop)) in fn_uses {
+            if count >= 2 || in_loop {
+                imm_upvals.insert((fid, sym));
+            }
         }
     }
 
@@ -82,13 +135,13 @@ pub(crate) fn collect_inline_leaves<'a>(
         };
         // Non-module top-level `function f()` binds a writable global property that dynamic code
         // (`globalThis.f = ...`) could overwrite; only inline module-scoped or nested declarations.
-        if !is_module && owners.get(&sym).copied().unwrap_or(0) == 0 {
+        if !analysis.is_module && analysis.owners.get(&sym).copied().unwrap_or(0) == 0 {
             continue;
         }
-        if module_imports.contains_key(&sym) || exported_syms.contains(&sym) {
+        if analysis.module_imports.contains_key(&sym) || exported_syms.contains(&sym) {
             continue;
         }
-        if writes.get(&sym).is_some_and(|w| !w.is_empty()) {
+        if analysis.writes.get(&sym).is_some_and(|w| !w.is_empty()) {
             continue;
         }
         if !scoping.symbol_redeclarations(sym).is_empty() {
@@ -135,7 +188,7 @@ pub(crate) fn collect_inline_leaves<'a>(
             out.insert(sym, InlineLeaf { params, expr });
         }
     }
-    out
+    (out, imm_upvals)
 }
 
 fn is_pure_leaf_expr(
@@ -268,7 +321,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let Some(sym) = self.analysis.symbol(id) else {
             return Ok(false);
         };
-        if self.bindings.contains_key(&sym) {
+        if self.bindings.contains_key(&sym)
+            && !self.analysis.immutable_upvalues.contains(&(self.id, sym))
+        {
             return Ok(false);
         }
         if let Some((_, members)) = &self.active_enum

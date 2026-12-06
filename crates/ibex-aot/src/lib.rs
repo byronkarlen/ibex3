@@ -14,6 +14,7 @@ pub mod fast_leaf;
 pub mod loop_opt;
 pub mod num_opt;
 pub mod select;
+pub mod ta_opt;
 
 pub use select::{
     AotTextReport, FnTextEntry, MeasuredObjectText, ProfileFrameKey, SelectionManifest,
@@ -113,7 +114,9 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
     let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_set_cl_upval(VmState *vm, uint8_t *cage, uint64_t cl, uint32_t idx, uint32_t sv) {{ uint32_t off = (uint32_t)cl; memcpy(cage + off + 24u + (size_t)idx * 4u, &sv, 4); check_write_barrier(vm, cage, off, sv); }}");
     // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — CTZ bit-scan dead-register clearing
     let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_clear_dead64(uint64_t *regs, uint32_t nregs, uint64_t keep) {{ uint64_t mask = (nregs >= 64u) ? ~UINT64_C(0) : ((nregs == 0u) ? UINT64_C(0) : ((UINT64_C(1) << nregs) - UINT64_C(1))); uint64_t c = (~keep) & mask; while (c) {{ regs[(uint32_t)__builtin_ctzll(c)] = ETAG_UNDEFINED; c &= c - UINT64_C(1); }} }}");
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_clear_dead256(uint64_t *regs, uint32_t nregs, uint64_t m0, uint64_t m1, uint64_t m2, uint64_t m3) {{ uint64_t m[4] = {{ m0, m1, m2, m3 }}; for (uint32_t w = 0; w < 4u; w++) {{ uint32_t base = w * 64u; if (base >= nregs) break; uint32_t rem = nregs - base; uint64_t mask = (rem >= 64u) ? ~UINT64_C(0) : ((UINT64_C(1) << rem) - UINT64_C(1)); uint64_t c = (~m[w]) & mask; while (c) {{ regs[base + (uint32_t)__builtin_ctzll(c)] = ETAG_UNDEFINED; c &= c - UINT64_C(1); }} }} }}\n");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_clear_dead256(uint64_t *regs, uint32_t nregs, uint64_t m0, uint64_t m1, uint64_t m2, uint64_t m3) {{ uint64_t m[4] = {{ m0, m1, m2, m3 }}; for (uint32_t w = 0; w < 4u; w++) {{ uint32_t base = w * 64u; if (base >= nregs) break; uint32_t rem = nregs - base; uint64_t mask = (rem >= 64u) ? ~UINT64_C(0) : ((UINT64_C(1) << rem) - UINT64_C(1)); uint64_t c = (~m[w]) & mask; while (c) {{ regs[base + (uint32_t)__builtin_ctzll(c)] = ETAG_UNDEFINED; c &= c - UINT64_C(1); }} }} }}");
+    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_fill_undef(uint64_t *dst, uint32_t from, uint32_t to) {{ fill_undef_regs(dst, from, to); }}\n");
+    ta_opt::emit_ta_hoist_helpers(&mut out, prefix);
 
     // Analyze candidate functions first so complexity-capped state machines fall back cleanly
     // to `NULL` (interpreter dispatch) and speculative fast-leaf helpers are emitted before callers.

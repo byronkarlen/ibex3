@@ -27,6 +27,10 @@ use crate::num_opt::{
     emit_glicm_invalidate, emit_glicm_preheader, emit_jcmp, emit_jstrict, emit_num_binop,
     emit_rel_cmp, emit_strict_eq, plan_global_licm, plan_known_num,
 };
+use crate::ta_opt::{
+    TaOptPlan, emit_ta_decls, emit_ta_entry_reset, emit_ta_invalidate, emit_ta_preheader,
+    plan_ta_opt,
+};
 use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -66,6 +70,7 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) dv_plan: DataViewOptPlan,
     pub(crate) num_plan: KnownNumPlan,
     pub(crate) glicm_plan: GlobalLicmPlan,
+    pub(crate) ta_plan: TaOptPlan,
 }
 
 impl EmitCtx<'_> {
@@ -114,6 +119,7 @@ impl EmitCtx<'_> {
         }
         emit_dv_invalidate(out, &self.dv_plan, inst_idx);
         emit_glicm_invalidate(out, &self.glicm_plan, inst_idx);
+        emit_ta_invalidate(out, &self.ta_plan, inst_idx);
         out.push_str(" }");
     }
 
@@ -261,6 +267,8 @@ pub fn emit_function(
     let num_plan = plan_known_num(fa);
     let glicm_plan = plan_global_licm(fa, use_ool_helpers);
     emit_glicm_decls(out, &glicm_plan);
+    let ta_plan = plan_ta_opt(fa);
+    emit_ta_decls(out, &ta_plan);
 
     let ctx = EmitCtx {
         view,
@@ -276,17 +284,20 @@ pub fn emit_function(
         dv_plan,
         num_plan,
         glicm_plan,
+        ta_plan,
     };
 
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
         emit_glicm_preheader(out, &ctx.glicm_plan, inst_idx);
+        emit_ta_preheader(out, &ctx.ta_plan, inst_idx);
         if fa.label_pcs.contains(&pc) {
             let _ = writeln!(out, "L_pc_{pc}: ;");
         }
         emit_dv_entry_reset(out, &ctx.dv_plan, inst_idx);
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
+        emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
         if let Some(cl) = fa.counted_loops.get(&pc) {
             emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix);
@@ -797,6 +808,7 @@ fn emit_inst(
             ctx.reload(out, live_after);
             emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
             emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+            emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
             let _ = writeln!(out, " r{dst} = _cret; }}");
         }
         DecodedOp::CallBuiltin { dst, bid, base, argc } => {
@@ -1041,6 +1053,7 @@ fn emit_compact_call_site(
             let _ = write!(out, "              if (__builtin_expect({prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {a0}, {a1}, {a2}, &_cret), 1)) {{ --budget; _fl_hit = 1;");
             emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
             emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+            emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
             let _ = writeln!(out, " }}");
             let _ = writeln!(out, "          }}");
             let _ = writeln!(out, "      }}");
@@ -1048,6 +1061,7 @@ fn emit_compact_call_site(
             let _ = write!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT) && {prefix}_try_fast_leaf_call(vm, cage, fp, _cv, _tv, {a0}, {a1}, {a2}, &_cret), 0)) {{ --budget; _fl_hit = 1;");
             emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
             emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+            emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
             let _ = writeln!(out, " }}");
         }
     }
@@ -1082,6 +1096,7 @@ fn emit_compact_call_site(
     ctx.reload(out, live_after);
     emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
     emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+    emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
     let _ = writeln!(out, " }} r{dst} = _cret; }}");
 }
 
@@ -1185,10 +1200,10 @@ fn emit_call(
             let arg_r = base + 2 + i;
             let _ = writeln!(out, "              _nr[{i}u] = r{arg_r};");
         }
-        let _ = writeln!(out, "              for (uint32_t _i = {argc}u; _i < _nregs; _i++) _nr[_i] = ETAG_UNDEFINED;");
+        let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_ool_fill_undef(_nr, {argc}u, _nregs);");
     } else {
         let _ = writeln!(out, "              for (uint32_t _i = 0; _i < {argc}u; _i++) _nr[_i] = fp->regs[{base}u + 2u + _i];");
-        let _ = writeln!(out, "              for (uint32_t _i = {argc}u; _i < _nregs; _i++) _nr[_i] = ETAG_UNDEFINED;");
+        let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_ool_fill_undef(_nr, {argc}u, _nregs);");
     }
     let _ = writeln!(out, "              _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "              _nxt->regs = _nr; _nxt->closure = _cv; _nxt->this_val = r{this_r};");
@@ -1228,6 +1243,7 @@ fn emit_call(
     }
     emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
     emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+    emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
     let _ = writeln!(out, "              }}");
     if argc <= 4 {
         let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");
@@ -1350,7 +1366,7 @@ fn emit_direct_call(
     for (i, &ar) in args.iter().enumerate() {
         let _ = writeln!(out, "              _nr[{i}u] = r{ar};");
     }
-    let _ = writeln!(out, "              for (uint32_t _i = {argc}u; _i < _nregs; _i++) _nr[_i] = ETAG_UNDEFINED;");
+    let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_ool_fill_undef(_nr, {argc}u, _nregs);");
     let _ = writeln!(out, "              _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "              _nxt->regs = _nr; _nxt->closure = _cv; _nxt->this_val = _tv;");
     if ctx.frame_backed && live_in != live_after {
@@ -1389,6 +1405,7 @@ fn emit_direct_call(
     }
     emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
     emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+    emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
     let _ = writeln!(out, "              }}");
     if argc <= 4 {
         let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");

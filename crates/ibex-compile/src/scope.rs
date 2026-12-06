@@ -330,6 +330,7 @@ pub(crate) struct Analysis<'a> {
     pub tdz: HashSet<SymbolId>,
     pub facts: Facts<'a>,
     pub inline_leaves: HashMap<SymbolId, crate::inline::InlineLeaf<'a>>,
+    pub immutable_upvalues: HashSet<(u16, SymbolId)>,
     pub(crate) atoms: Vec<String>,
     pub effectful_properties: bool,
 }
@@ -555,6 +556,7 @@ impl<'a> Analysis<'a> {
             tdz: HashSet::new(),
             facts: Facts::default(),
             inline_leaves: HashMap::new(),
+            immutable_upvalues: HashSet::new(),
             atoms: Vec::new(),
             effectful_properties: nodes.iter().any(|n| match n.kind() {
                 AstKind::IdentifierName(id) => matches!(
@@ -875,17 +877,12 @@ impl<'a> Analysis<'a> {
         result.numeric = opt::number_locals(&result, &nodes);
         result.facts = Facts::new(&result, &nodes);
         result.numeric = opt::number_locals(&result, &nodes);
-        result.inline_leaves = crate::inline::collect_inline_leaves(
-            &result.scoping,
-            &nodes,
-            &result.owners,
-            &result.writes,
-            result.is_module,
-            &result.module_imports,
-            &result.module_exports,
-        );
         result.finalize_resumables();
         result.finalize_frame_spills();
+        let (inline_leaves, immutable_upvalues) =
+            crate::inline::collect_inline_leaves(&result, &nodes);
+        result.inline_leaves = inline_leaves;
+        result.immutable_upvalues = immutable_upvalues;
         Ok(result)
     }
 

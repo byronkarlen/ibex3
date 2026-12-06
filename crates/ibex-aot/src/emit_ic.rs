@@ -636,6 +636,7 @@ pub(crate) fn emit_get_by_id(
         ctx.reload(out, live_after);
         crate::dataview_opt::emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
         crate::num_opt::emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+        crate::ta_opt::emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
         let _ = writeln!(out, " }} else {{ ");
         ctx.spill(out, live_after, pc);
         let _ = write!(out, " _cr = ibex_slow_get_by_id(vm, r{obj}, {atom}u, &ics[{ic}u]); ");
@@ -701,6 +702,7 @@ pub(crate) fn emit_get_by_id(
     ctx.reload(out, live_after);
     crate::dataview_opt::emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
     crate::num_opt::emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+    crate::ta_opt::emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
     let mask = ctx.cse.active_slots_at[inst_idx];
     if mask != 0 {
         let mut m = mask;
@@ -863,6 +865,39 @@ pub(crate) fn emit_get_by_val(
     key: u8,
     live_after: RegSet,
 ) {
+    if let Some((lid, s)) = ctx.ta_plan.sites[inst_idx] {
+        let prefix = ctx.prefix;
+        let rw = if ctx.ta_plan.loops[lid].slots[s].needs_rw { 1 } else { 0 };
+        let ok_bit = 1u32 << (s * 2);
+        let tried_bit = 1u32 << (s * 2 + 1);
+        let key_ok = if ctx.num_plan.is_num(inst_idx, key) {
+            "1".to_owned()
+        } else {
+            format!("r{key} < FIRST_TAG_BITS")
+        };
+        let _ = writeln!(out, "    {{ int _tah_hit = 0;");
+        let _ = writeln!(out, "      if (__builtin_expect((_tah_ok_{lid} & {tried_bit}u) == 0u, 0)) {{");
+        let _ = writeln!(out, "          _tah_ok_{lid} |= {tried_bit}u;");
+        let _ = writeln!(out, "          if ({prefix}_ta_hoist_resolve(vm, cage, r{obj}, {rw}, &_tah_dp_{lid}_{s}, &_tah_len_{lid}_{s}, &_tah_tk_{lid}_{s})) _tah_ok_{lid} |= {ok_bit}u;");
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      if (__builtin_expect((_tah_ok_{lid} & {ok_bit}u) != 0u && ({key_ok}), 1)) {{");
+        let _ = writeln!(out, "          double _kd = u64_to_f64(r{key});");
+        let _ = writeln!(out, "          if (__builtin_expect(_kd >= 0.0 && _kd <= 2147483647.0, 1)) {{");
+        let _ = writeln!(out, "              int32_t _si = (int32_t)_kd; uint32_t _idx = (uint32_t)_si;");
+        let _ = writeln!(out, "              if (__builtin_expect((double)_si == _kd && _idx < _tah_len_{lid}_{s}, 1)) {{");
+        let _ = writeln!(out, "                  r{dst} = {prefix}_ta_hoist_load(_tah_dp_{lid}_{s}, _tah_tk_{lid}_{s}, _idx); _tah_hit = 1;");
+        let _ = writeln!(out, "              }}");
+        let _ = writeln!(out, "          }}");
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      if (__builtin_expect(!_tah_hit, 0)) {{");
+        let _ = write!(out, "          uint64_t _cr = ETAG_UNDEFINED; if (__builtin_expect(!{prefix}_compact_get_by_val(vm, cage, r{obj}, r{key}, &_cr), 0)) {{ ");
+        ctx.spill(out, live_after, pc);
+        let _ = write!(out, " _cr = ibex_slow_get_by_val(vm, r{obj}, r{key}); ");
+        ctx.check_slow(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " }} r{dst} = _cr;");
+        let _ = writeln!(out, "      }} }}");
+        return;
+    }
     if ctx.compact_ics {
         let prefix = ctx.prefix;
         // @ref LLP 0007.008#2-aot-inline-getbyval-cell_array--1-arg-stringprototypeindexofincludes — inline dense CELL_ARRAY GetByVal probe
@@ -945,6 +980,43 @@ pub(crate) fn emit_put_by_val(
     val: u8,
     live_after: RegSet,
 ) {
+    if let Some((lid, s)) = ctx.ta_plan.sites[inst_idx] {
+        let prefix = ctx.prefix;
+        let ok_bit = 1u32 << (s * 2);
+        let tried_bit = 1u32 << (s * 2 + 1);
+        let key_ok = if ctx.num_plan.is_num(inst_idx, key) {
+            "1".to_owned()
+        } else {
+            format!("r{key} < FIRST_TAG_BITS")
+        };
+        let val_ok = if ctx.num_plan.is_num(inst_idx, val) {
+            "1".to_owned()
+        } else {
+            format!("r{val} < FIRST_TAG_BITS")
+        };
+        let _ = writeln!(out, "    {{ int _tah_hit = 0;");
+        let _ = writeln!(out, "      if (__builtin_expect((_tah_ok_{lid} & {tried_bit}u) == 0u, 0)) {{");
+        let _ = writeln!(out, "          _tah_ok_{lid} |= {tried_bit}u;");
+        let _ = writeln!(out, "          if ({prefix}_ta_hoist_resolve(vm, cage, r{obj}, 1, &_tah_dp_{lid}_{s}, &_tah_len_{lid}_{s}, &_tah_tk_{lid}_{s})) _tah_ok_{lid} |= {ok_bit}u;");
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      if (__builtin_expect((_tah_ok_{lid} & {ok_bit}u) != 0u && ({key_ok}) && ({val_ok}), 1)) {{");
+        let _ = writeln!(out, "          double _kd = u64_to_f64(r{key});");
+        let _ = writeln!(out, "          if (__builtin_expect(_kd >= 0.0 && _kd <= 2147483647.0, 1)) {{");
+        let _ = writeln!(out, "              int32_t _si = (int32_t)_kd; uint32_t _idx = (uint32_t)_si;");
+        let _ = writeln!(out, "              if (__builtin_expect((double)_si == _kd && _idx < _tah_len_{lid}_{s}, 1)) {{");
+        let _ = writeln!(out, "                  {prefix}_ta_hoist_store(_tah_dp_{lid}_{s}, _tah_tk_{lid}_{s}, _idx, u64_to_f64(r{val})); _tah_hit = 1;");
+        let _ = writeln!(out, "              }}");
+        let _ = writeln!(out, "          }}");
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      if (__builtin_expect(!_tah_hit, 0)) {{");
+        let _ = write!(out, "          if (__builtin_expect(!{prefix}_compact_put_by_val(vm, cage, r{obj}, r{key}, r{val}), 0)) {{ ");
+        ctx.spill(out, live_after, pc);
+        let _ = write!(out, " (void)ibex_slow_put_by_val(vm, r{obj}, r{key}, r{val}); ");
+        ctx.check_slow(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " }}");
+        let _ = writeln!(out, "      }} }}");
+        return;
+    }
     if ctx.compact_ics {
         let prefix = ctx.prefix;
         let _ = write!(out, "    {{ if (__builtin_expect(!{prefix}_compact_put_by_val(vm, cage, r{obj}, r{key}, r{val}), 0)) {{ ");

@@ -611,6 +611,103 @@ int ibex_try_call_native_fast(
         memcpy(p, &w0, 8); memcpy(p + 8, &w1, 8); memcpy(p + 16, &w2, 8); memcpy(p + 24, &w2, 8);
         *out_res = PTAG_OBJECT | (uint64_t)off;
         return 1;
+    } else if (bid == 36u && !vm->gc_stress && slow_argc <= 1u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
+        /* Array.prototype.join(sep) C fast path for dense Latin-1 string/nullish arrays */
+        const uint8_t *arr = cage + (uint32_t)slow_this;
+        uint64_t ahdr; memcpy(&ahdr, arr, 8);
+        uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
+        uint32_t st_off, props; memcpy(&st_off, arr + 12, 4); memcpy(&props, arr + 16, 4);
+        if (__builtin_expect((ameta & 0xffu) == CELL_ARRAY && (ameta & FLAG_ARRAY_HAS_INDEX_PROPS) == 0u && props == 0u && alen <= 256u, 1)) {
+            const uint8_t *sep_p = (const uint8_t *)",";
+            uint32_t sep_len = 1u;
+            int sep_ok = 1;
+            if (slow_argc == 1u && slow_args[0] != ETAG_UNDEFINED) {
+                if ((slow_args[0] & PTAG_MASK) == PTAG_STRING) {
+                    uint32_t sp_off = (uint32_t)slow_args[0], smeta, su;
+                    memcpy(&smeta, cage + sp_off, 4);
+                    if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, cage + sp_off, smeta, &sep_p, &su, &sep_len) && sep_len <= 2048u) {
+                        sep_ok = 1;
+                    } else sep_ok = 0;
+                } else sep_ok = 0;
+            }
+            if (sep_ok) {
+                if (alen == 0u) {
+                    if (vm->nursery_end - vm->nursery_ptr >= 16u) {
+                        uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 16u;
+                        uint64_t h0 = (uint64_t)CELL_STRING_INLINE, h1 = 0ull;
+                        memcpy(cage + off, &h0, 8); memcpy(cage + off + 8, &h1, 8);
+                        *out_res = PTAG_STRING | (uint64_t)off;
+                        return 1;
+                    }
+                } else if (st_off != 0u && ((uint16_t)(ameta >> 16)) == 1u) {
+                    const uint8_t *st = cage + st_off;
+                    uint32_t st_len; memcpy(&st_len, st + 8, 4);
+                    if (st_len >= alen) {
+                        const uint32_t *svs = (const uint32_t *)(st + 16);
+                        if (alen == 1u) {
+                            uint32_t sv0 = svs[0];
+                            if ((sv0 & STAG_MASK) == STAG_STRING) {
+                                uint32_t sp0 = sv0 & ~7u;
+                                if (sp0 != 0u) {
+                                    *out_res = PTAG_STRING | (uint64_t)sp0;
+                                    return 1;
+                                }
+                            } else if (sv0 == SV_NULL || sv0 == SV_UNDEFINED) {
+                                if (vm->nursery_end - vm->nursery_ptr >= 16u) {
+                                    uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 16u;
+                                    uint64_t h0 = (uint64_t)CELL_STRING_INLINE, h1 = 0ull;
+                                    memcpy(cage + off, &h0, 8); memcpy(cage + off + 8, &h1, 8);
+                                    *out_res = PTAG_STRING | (uint64_t)off;
+                                    return 1;
+                                }
+                            }
+                        } else {
+                            uint64_t total64 = (uint64_t)sep_len * (uint64_t)(alen - 1u);
+                            int all_ok = (total64 <= 2048ull);
+                            uint32_t total = all_ok ? (uint32_t)total64 : 0u;
+                            for (uint32_t i = 0u; i < alen && all_ok; i++) {
+                                uint32_t sv = svs[i];
+                                if (sv == SV_NULL || sv == SV_UNDEFINED) continue;
+                                if ((sv & STAG_MASK) != STAG_STRING) { all_ok = 0; break; }
+                                uint32_t sp = sv & ~7u;
+                                if (sp == 0u) { all_ok = 0; break; }
+                                uint32_t em; memcpy(&em, cage + sp, 4);
+                                if ((em & FLAG_TWO_BYTE) != 0u) { all_ok = 0; break; }
+                                const uint8_t *ep; uint32_t eu, eb;
+                                if (!str_raw_view(vm, cage, cage + sp, em, &ep, &eu, &eb)) { all_ok = 0; break; }
+                                if (eb > 2048u - total) { all_ok = 0; break; }
+                                total += eb;
+                            }
+                            if (all_ok) {
+                                uint32_t sz = (16u + total + 7u) & ~7u;
+                                if (vm->nursery_end - vm->nursery_ptr >= sz) {
+                                    uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
+                                    uint8_t *dst = cage + off;
+                                    uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)total << 32);
+                                    uint64_t h1 = (uint64_t)total << 32;
+                                    uint64_t z = 0ull;
+                                    memcpy(dst + sz - 8u, &z, 8);
+                                    memcpy(dst, &h0, 8); memcpy(dst + 8, &h1, 8);
+                                    uint8_t *out = dst + 16;
+                                    for (uint32_t i = 0u; i < alen; i++) {
+                                        if (i > 0u && sep_len > 0u) { memcpy(out, sep_p, sep_len); out += sep_len; }
+                                        uint32_t sv = svs[i];
+                                        if (sv == SV_NULL || sv == SV_UNDEFINED) continue;
+                                        uint32_t sp = sv & ~7u;
+                                        uint32_t em; memcpy(&em, cage + sp, 4);
+                                        const uint8_t *ep; uint32_t eu, eb;
+                                        str_raw_view(vm, cage, cage + sp, em, &ep, &eu, &eb);
+                                        if (eb > 0u) { memcpy(out, ep, eb); out += eb; }
+                                    }
+                                    *out_res = PTAG_STRING | (uint64_t)off;
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else if ((bid == 37u || bid == 38u) && slow_argc == 1u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
         /* Array.prototype.indexOf(37) / includes(38) 1-arg C fast path for dense arrays */
         const uint8_t *arr = cage + (uint32_t)slow_this;

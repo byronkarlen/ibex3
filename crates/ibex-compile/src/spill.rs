@@ -446,6 +446,32 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 match slot {
                     CaptureSlot::Binding(symbol) => {
                         self.upvalue_regs.insert(symbol, reg);
+                        // Hoist `LoadCell` to function entry for immutable captured upvalues in
+                        // non-resumable functions so inner loops read the value directly from a register.
+                        if !analysis.resumable.contains_key(&id)
+                            && !matches!(unit, Unit::ResumableDriver(_))
+                            && analysis.is_cell(symbol)
+                            && analysis.immutable_upvalues.contains(&(id, symbol))
+                            && !analysis.needs_tdz(symbol)
+                        {
+                            let forwarded_to_child = analysis
+                                .upvalues
+                                .iter()
+                                .enumerate()
+                                .any(|(fid, uvs)| {
+                                    fid != id as usize
+                                        && analysis.parent_function(fid as u16) == Some(id)
+                                        && uvs.contains(&symbol)
+                                });
+                            if !forwarded_to_child {
+                                self.emit(Opcode::LoadCell, &[reg, reg]);
+                                self.bindings.insert(symbol, reg);
+                            } else if self.next_reg < 160 {
+                                let vreg = self.alloc()?;
+                                self.emit(Opcode::LoadCell, &[vreg, reg]);
+                                self.bindings.insert(symbol, vreg);
+                            }
+                        }
                     }
                     CaptureSlot::TdzCell(symbol) => {
                         self.tdz_regs.insert(symbol, reg);

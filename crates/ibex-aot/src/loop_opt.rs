@@ -723,6 +723,7 @@ fn emit_typed_numeric_loop(
     let _ = writeln!(out, "            uint32_t _it_done = 0u;");
     let _ = writeln!(out, "            for (;;) {{");
     let mut written_so_far = BTreeSet::new();
+    let mut has_top_bail = false;
     for inst in body {
         match inst.op {
             DecodedOp::GetByVal { dst, obj, key } => {
@@ -736,7 +737,12 @@ fn emit_typed_numeric_loop(
                         let _ = writeln!(out, "                      if (_it_done) r{r} = f64_to_u64(_d{r});");
                     }
                 }
-                let _ = writeln!(out, "                      goto L_pc_{pc};");
+                if pc == loop_top {
+                    has_top_bail = true;
+                    let _ = writeln!(out, "                      goto L_tnl_bail_{loop_top};");
+                } else {
+                    let _ = writeln!(out, "                      goto L_pc_{pc};");
+                }
                 let _ = writeln!(out, "                  }}");
                 let _ = writeln!(out, "                  uint32_t _ix = (uint32_t)_si;");
                 let _ = writeln!(out, "                  if (_ttk_{obj} == 6u) {{ uint32_t _uv; memcpy(&_uv, _tdp_{obj} + (size_t)_ix * 4u, 4); _d{dst} = (double)_uv; }}");
@@ -757,7 +763,12 @@ fn emit_typed_numeric_loop(
                         let _ = writeln!(out, "                      if (_it_done) r{r} = f64_to_u64(_d{r});");
                     }
                 }
-                let _ = writeln!(out, "                      goto L_pc_{pc};");
+                if pc == loop_top {
+                    has_top_bail = true;
+                    let _ = writeln!(out, "                      goto L_tnl_bail_{loop_top};");
+                } else {
+                    let _ = writeln!(out, "                      goto L_pc_{pc};");
+                }
                 let _ = writeln!(out, "                  }}");
                 let _ = writeln!(out, "                  uint32_t _ix = (uint32_t)_si;");
                 let _ = writeln!(out, "                  if (_ttk_{obj} == 6u) {{ uint32_t _uv = (uint32_t)js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 4u, &_uv, 4); }}");
@@ -813,6 +824,9 @@ fn emit_typed_numeric_loop(
     let _ = writeln!(out, "            goto L_pc_{after_pc};");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
+    if has_top_bail {
+        let _ = writeln!(out, "L_tnl_bail_{loop_top}: ;");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
