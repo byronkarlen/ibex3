@@ -447,6 +447,9 @@ fn text_encoder_encode_into(vm: &mut Vm, r_src: usize, r_dst: usize) -> Result<V
         (eff, ta.ept_handle, ta.byte_offset as usize)
     };
     charge_bytes_fuel(vm, src.len().min(cap.saturating_mul(4)))?;
+    if vm.heap.ept.is_readonly_buffer(ept_handle) {
+        return Err(vm.make_type_error("Cannot modify read-only shared ArrayBuffer"));
+    }
     let mut read_u16 = 0usize;
     let mut written = 0usize;
     if cap > 0

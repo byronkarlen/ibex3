@@ -4,6 +4,7 @@
  */
 
 #include "dispatch_abi.h"
+#include "dispatch_fast_inline.h"
 
 int ibex_try_call_native_fast(
     VmState *vm,
@@ -14,6 +15,9 @@ int ibex_try_call_native_fast(
     uint32_t slow_argc,
     uint64_t *out_res
 ) {
+    if ((bid >= 424u && bid <= 431u) || (bid >= 434u && bid <= 441u)) {
+        return ibex_try_call_dataview_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
+    }
     if ((bid >= 211u && bid <= 231u) || bid == 283u || bid == 409u) {
         return ibex_try_call_coll_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
@@ -784,101 +788,6 @@ int ibex_try_call_native_fast(
                 }
             }
         }
-    } else if (((bid >= 424u && bid <= 431u && bid != 430u) || (bid >= 434u && bid <= 441u && bid != 440u))
-        && vm->dataview_shape_id != 0u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
-        /* DataView.prototype.{get,set}{Int8,Uint8,Int16,Uint16,Int32,Uint32,Float64} C fast path */
-        const uint8_t *dvo = cage + (uint32_t)slow_this;
-        uint64_t dhdr; memcpy(&dhdr, dvo, 8);
-        if (__builtin_expect(((uint32_t)dhdr & 0xffu) == CELL_OBJECT
-            && (uint32_t)(dhdr >> 32) == vm->dataview_shape_id
-            && ((uint32_t)dhdr >> 16) >= 3u, 1)) {
-            uint64_t off_v = slow_argc >= 1u ? slow_args[0] : ETAG_UNDEFINED;
-            int32_t goff = 0; int ok = 1;
-            if (off_v < FIRST_TAG_BITS) {
-                double od = u64_to_f64(off_v);
-                if (od >= 0.0 && od <= 2147483632.0 && (double)(int32_t)od == od) goff = (int32_t)od;
-                else ok = 0;
-            } else if (off_v != ETAG_UNDEFINED) ok = 0;
-            if (ok) {
-                uint32_t sv0, sv1, sv2;
-                memcpy(&sv0, dvo + 16, 4); memcpy(&sv1, dvo + 20, 4); memcpy(&sv2, dvo + 24, 4);
-                uint64_t ab_v = unpack_sv(cage, sv0), voff_v = unpack_sv(cage, sv1), vlen_v = unpack_sv(cage, sv2);
-                if (__builtin_expect((ab_v & PTAG_MASK) == PTAG_OBJECT
-                    && voff_v < FIRST_TAG_BITS && vlen_v < FIRST_TAG_BITS, 1)) {
-                    const uint8_t *ab = cage + (uint32_t)ab_v;
-                    uint64_t abhdr; memcpy(&abhdr, ab, 8);
-                    uint32_t ab_h; memcpy(&ab_h, ab + 16, 4);
-                    uint8_t *ab_dp; uint32_t ab_ept_len;
-                    uint32_t voff = (uint32_t)u64_to_f64(voff_v), vlen = (uint32_t)u64_to_f64(vlen_v);
-                    uint32_t ab_len = (uint32_t)(abhdr >> 32), ugoff = (uint32_t)goff;
-                    int is_get = (bid <= 431u);
-                    uint32_t k = is_get ? (bid - 424u) : (bid - 434u);
-                    uint32_t width = (k <= 1u) ? 1u : (k <= 3u) ? 2u : (k <= 5u) ? 4u : 8u;
-                    if (__builtin_expect(((uint32_t)abhdr & 0xffu) == CELL_ARRAY_BUFFER
-                        && ept_resolve(vm, ab_h, EPT_KIND_BUFFER, &ab_dp, &ab_ept_len)
-                        && (uint64_t)voff + (uint64_t)vlen <= (uint64_t)ab_len
-                        && (uint64_t)ugoff + (uint64_t)width <= (uint64_t)vlen
-                        && (uint64_t)voff + (uint64_t)ugoff + (uint64_t)width <= (uint64_t)ab_ept_len, 1)) {
-                        uint8_t *cell_p = ab_dp + voff + ugoff;
-                        if (is_get) {
-                            int le = 0;
-                            if (width > 1u && slow_argc >= 2u) {
-                                uint64_t lev = slow_args[1];
-                                if (lev == ETAG_TRUE) le = 1;
-                                else if (lev != ETAG_FALSE && lev != ETAG_UNDEFINED) ok = 0;
-                            }
-                            if (ok) {
-                                double dv = 0.0;
-                                if (k == 0u) dv = (double)(int8_t)cell_p[0];
-                                else if (k == 1u) dv = (double)cell_p[0];
-                                else if (k <= 3u) {
-                                    uint16_t raw; memcpy(&raw, cell_p, 2);
-                                    if (!le) raw = __builtin_bswap16(raw);
-                                    dv = (k == 2u) ? (double)(int16_t)raw : (double)raw;
-                                } else if (k <= 5u) {
-                                    uint32_t raw; memcpy(&raw, cell_p, 4);
-                                    if (!le) raw = __builtin_bswap32(raw);
-                                    dv = (k == 4u) ? (double)(int32_t)raw : (double)raw;
-                                } else {
-                                    uint64_t raw; memcpy(&raw, cell_p, 8);
-                                    if (!le) raw = __builtin_bswap64(raw);
-                                    memcpy(&dv, &raw, 8);
-                                }
-                                *out_res = f64_to_u64(dv);
-                                return 1;
-                            }
-                        } else if (slow_argc >= 2u && slow_args[1] < FIRST_TAG_BITS) {
-                            int le = 0;
-                            if (width > 1u && slow_argc >= 3u) {
-                                uint64_t lev = slow_args[2];
-                                if (lev == ETAG_TRUE) le = 1;
-                                else if (lev != ETAG_FALSE && lev != ETAG_UNDEFINED) ok = 0;
-                            }
-                            if (ok) {
-                                double sv_d = u64_to_f64(slow_args[1]);
-                                if (k <= 1u) {
-                                    cell_p[0] = (uint8_t)(uint32_t)js_to_i32(sv_d);
-                                } else if (k <= 3u) {
-                                    uint16_t raw = (uint16_t)(uint32_t)js_to_i32(sv_d);
-                                    if (!le) raw = __builtin_bswap16(raw);
-                                    memcpy(cell_p, &raw, 2);
-                                } else if (k <= 5u) {
-                                    uint32_t raw = (uint32_t)js_to_i32(sv_d);
-                                    if (!le) raw = __builtin_bswap32(raw);
-                                    memcpy(cell_p, &raw, 4);
-                                } else {
-                                    uint64_t raw; memcpy(&raw, &sv_d, 8);
-                                    if (!le) raw = __builtin_bswap64(raw);
-                                    memcpy(cell_p, &raw, 8);
-                                }
-                                *out_res = ETAG_UNDEFINED;
-                                return 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
     } else if ((bid == 172u || bid == 171u) && vm->fuel_remaining_u64 == UINT64_MAX
         && (slow_this & PTAG_MASK) == PTAG_OBJECT
         && slow_argc >= 1u && (slow_args[0] & PTAG_MASK) == PTAG_STRING) {
@@ -998,10 +907,16 @@ int ibex_try_call_native_fast(
             uint64_t ohdr; memcpy(&ohdr, o, 8);
             if (((uint32_t)ohdr & 0xffu) == CELL_OBJECT) {
                 uint32_t sh = (uint32_t)(ohdr >> 32), kp = (uint32_t)kv;
-                const ByValEntry *be = &vm->by_val_get[((sh * 2654435761u) ^ (kp * 40503u)) & 255u];
+                const ByValEntry *be = &vm->by_val_get[((sh * 2654435761u) ^ (kp * 40503u)) & 1023u];
                 if (be->shape_id == sh && be->key_str == kp) {
-                    *out_res = ETAG_TRUE;
-                    return 1;
+                    uint32_t bk = be->slot_kind >> 24;
+                    if (bk == PIC_OWN_INLINE) {
+                        *out_res = ETAG_TRUE;
+                        return 1;
+                    } else if (bk == PIC_ABSENT) {
+                        *out_res = ETAG_FALSE;
+                        return 1;
+                    }
                 }
             }
         }

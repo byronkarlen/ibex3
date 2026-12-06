@@ -677,13 +677,13 @@ impl Inspector<'_> {
         for i in 0..show {
             match kind_raw {
                 9 => {
-                    let v = crate::typed_array::ta_resolve_bytes(self.vm, ta, i * 8, 8)
+                    let v = crate::typed_array::ta_resolve_bytes_ro(self.vm, ta, i * 8, 8)
                         .map(|p| unsafe { core::ptr::read_unaligned(p as *const i64) })
                         .unwrap_or(0);
                     items.push(self.paint(YELLOW, &format!("{v}n")));
                 }
                 10 => {
-                    let v = crate::typed_array::ta_resolve_bytes(self.vm, ta, i * 8, 8)
+                    let v = crate::typed_array::ta_resolve_bytes_ro(self.vm, ta, i * 8, 8)
                         .map(|p| unsafe { core::ptr::read_unaligned(p as *const u64) })
                         .unwrap_or(0);
                     items.push(self.paint(YELLOW, &format!("{v}n")));

@@ -571,9 +571,9 @@
                 if (ab_off != 0u && ta_props == 0u) {
                     uint8_t *ab = cage + ab_off;
                     uint32_t ab_meta, ab_h; memcpy(&ab_meta, ab, 4); memcpy(&ab_h, ab + 16, 4);
-                    uint8_t *_ep; uint32_t _el;
+                    const uint8_t *_ep; uint32_t _el;
                     if ((ab_meta & 0xffu) == CELL_ARRAY_BUFFER && (ab_meta & FLAG_AB_RESIZABLE) == 0u
-                        && ept_resolve(vm, ab_h, EPT_KIND_BUFFER, &_ep, &_el)) {
+                        && ept_resolve_buffer_ro(vm, ab_h, &_ep, &_el)) {
                         uint32_t len; memcpy(&len, obj + 4, 4);
                         double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
                         regs[ip[1]] = u;

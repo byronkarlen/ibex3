@@ -690,7 +690,13 @@ fn emit_typed_numeric_loop(
     let _ = writeln!(out, "    if (__builtin_expect({}, 1)) {{", all_checks.join(" & "));
     let _ = writeln!(out, "        int _tnl_ok = 1;");
     for &(a, is_wr) in arr_regs {
-        let _ = writeln!(out, "        uint8_t *_tdp_{a} = NULL; uint32_t _tlen_{a} = 0u; uint16_t _ttk_{a} = 0xffffu;");
+        let ptr_ty = if is_wr { "uint8_t *" } else { "const uint8_t *" };
+        let resolve_fn = if is_wr {
+            "ept_resolve_typed_array_rw"
+        } else {
+            "ept_resolve_typed_array_ro"
+        };
+        let _ = writeln!(out, "        {ptr_ty}_tdp_{a} = NULL; uint32_t _tlen_{a} = 0u; uint16_t _ttk_{a} = 0xffffu;");
         let _ = writeln!(out, "        {{ uint8_t *_ao = cage + (uint32_t)r{a}; uint32_t _am, _al; memcpy(&_am, _ao, 4); memcpy(&_al, _ao + 4, 4); uint32_t _ak = _am & 0xffu;");
         let frozen_chk = if is_wr { " && (_am & FLAG_FROZEN) == 0u" } else { "" };
         let tk_ok = if is_wr {
@@ -699,8 +705,8 @@ fn emit_typed_numeric_loop(
             "(_tk == 0u || _tk == 2u || _tk == 4u || _tk == 5u || _tk == 6u || _tk == 8u)"
         };
         let _ = writeln!(out, "          if (_ak == CELL_TYPED_ARRAY && (_am & FLAG_TA_AUTO_LEN) == 0u{frozen_chk}) {{");
-        let _ = writeln!(out, "              uint32_t _abo, _av; uint8_t *_dp; memcpy(&_abo, _ao + 8, 4); uint16_t _tk = (uint16_t)(_am >> 16);");
-        let _ = writeln!(out, "              if (_abo != 0u && {tk_ok} && ept_resolve_typed_array(vm, _ao, &_dp, &_av)) {{ const uint8_t *_ab = cage + _abo; uint32_t _abm; memcpy(&_abm, _ab, 4); if ((_abm & 0xffu) == CELL_ARRAY_BUFFER && (_abm & FLAG_AB_RESIZABLE) == 0u) {{ uint32_t _es = (_tk == 0u || _tk == 2u) ? 1u : (_tk == 4u ? 2u : (_tk == 8u ? 8u : 4u)); uint32_t _maxe = _av / _es; _tdp_{a} = _dp; _tlen_{a} = _al < _maxe ? _al : _maxe; _ttk_{a} = _tk; }} else _tnl_ok = 0; }} else _tnl_ok = 0;");
+        let _ = writeln!(out, "              uint32_t _abo, _av; {ptr_ty}_dp; memcpy(&_abo, _ao + 8, 4); uint16_t _tk = (uint16_t)(_am >> 16);");
+        let _ = writeln!(out, "              if (_abo != 0u && {tk_ok} && {resolve_fn}(vm, _ao, &_dp, &_av)) {{ const uint8_t *_ab = cage + _abo; uint32_t _abm; memcpy(&_abm, _ab, 4); if ((_abm & 0xffu) == CELL_ARRAY_BUFFER && (_abm & FLAG_AB_RESIZABLE) == 0u) {{ uint32_t _es = (_tk == 0u || _tk == 2u) ? 1u : (_tk == 4u ? 2u : (_tk == 8u ? 8u : 4u)); uint32_t _maxe = _av / _es; _tdp_{a} = _dp; _tlen_{a} = _al < _maxe ? _al : _maxe; _ttk_{a} = _tk; }} else _tnl_ok = 0; }} else _tnl_ok = 0;");
         let _ = writeln!(out, "          }} else if (_ak == CELL_ARRAY && (_am >> 16) == 0u{frozen_chk}) {{");
         let _ = writeln!(out, "              uint32_t _po, _st; memcpy(&_po, _ao + 16, 4); memcpy(&_st, _ao + 12, 4);");
         let _ = writeln!(out, "              if (_po == 0u && _st != 0u) {{ uint32_t _dl; memcpy(&_dl, cage + _st + 8, 4); _tdp_{a} = cage + _st + 16; _tlen_{a} = _dl < _al ? _dl : _al; _ttk_{a} = 255u; }} else _tnl_ok = 0;");
@@ -1123,12 +1129,11 @@ fn emit_uint8_sum_loop(
     );
     let _ = writeln!(out, "                uint32_t _i = (uint32_t)_di, _lim = (uint32_t)_dlim, _len;");
     let _ = writeln!(out, "                memcpy(&_len, _o + 4, 4);");
-    let _ = writeln!(out, "                uint8_t *_dp_rw; uint32_t _av;");
+    let _ = writeln!(out, "                const uint8_t *_dp; uint32_t _av;");
     let _ = writeln!(
         out,
-        "                if (__builtin_expect(budget > 0u && (double)_i == _di && (double)_lim == _dlim && _i < _lim && _lim <= _len && ept_resolve_typed_array(vm, _o, &_dp_rw, &_av) && _lim <= _av && floor(_acc) == _acc && fabs(_acc) + (double)(_lim - _i) * 255.0 <= 9007199254740992.0, 1)) {{"
+        "                if (__builtin_expect(budget > 0u && (double)_i == _di && (double)_lim == _dlim && _i < _lim && _lim <= _len && ept_resolve_typed_array_ro(vm, _o, &_dp, &_av) && _lim <= _av && floor(_acc) == _acc && fabs(_acc) + (double)(_lim - _i) * 255.0 <= 9007199254740992.0, 1)) {{"
     );
-    let _ = writeln!(out, "                    const uint8_t *_dp = _dp_rw;");
     let _ = writeln!(out, "                    while (_i + 1u < _lim) {{");
     let _ = writeln!(out, "                        uint32_t _rem = (_lim - 1u) - _i;");
     let _ = writeln!(out, "                        uint32_t _chunk = _rem < budget ? _rem : budget;");

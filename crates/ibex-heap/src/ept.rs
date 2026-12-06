@@ -19,6 +19,10 @@ pub const EPT_KIND_EMPTY: u32 = 0;
 pub const EPT_KIND_STRING: u32 = 1;
 pub const EPT_KIND_BUFFER: u32 = 2;
 pub const EPT_KIND_BIGINT: u32 = 3;
+/// Fail-closed read-only host-shared buffer kind (`SharedBytes` `Arc<[u8]>`).
+///
+/// @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — fail-closed read-only buffer kind
+pub const EPT_KIND_BUFFER_RO: u32 = 4;
 
 /// Flag bit on arena EPT entries marking host-borrowed slices invalidated at the next GC.
 pub const EPT_FLAG_BORROWED: u32 = 1 << 8;
@@ -219,9 +223,16 @@ impl ExternalPointerTable {
             .saturating_mul(core::mem::size_of::<EptEntry>())
     }
 
-    /// Bounds-checked, kind-checked, generation-checked resolution returning `(ptr, kernel_byte_len)`.
+    /// Bounds-checked, kind-checked, generation-checked read-only resolution returning `(*const u8, kernel_byte_len)`.
     #[inline(always)]
-    pub fn resolve(&self, handle: u32, expected_kind: u32) -> Option<(*mut u8, usize)> {
+    pub fn resolve(&self, handle: u32, expected_kind: u32) -> Option<(*const u8, usize)> {
+        let (ptr, len) = self.resolve_raw(handle, expected_kind)?;
+        Some((ptr as *const u8, len))
+    }
+
+    /// Internal raw resolution checking exact `expected_kind`.
+    #[inline(always)]
+    fn resolve_raw(&self, handle: u32, expected_kind: u32) -> Option<(*mut u8, usize)> {
         if handle == 0 {
             return None;
         }
@@ -245,35 +256,89 @@ impl ExternalPointerTable {
         }
     }
 
+    /// Resolve a live buffer (`EPT_KIND_BUFFER` or `EPT_KIND_BUFFER_RO`) for read-only access.
+    #[inline(always)]
+    pub fn resolve_buffer_ro(&self, handle: u32) -> Option<(*const u8, usize)> {
+        if handle == 0 || (handle & EPT_ARENA_BIT) != 0 {
+            return self
+                .resolve(handle, EPT_KIND_BUFFER)
+                .or_else(|| self.resolve(handle, EPT_KIND_BUFFER_RO));
+        }
+        let idx = (handle & EPT_INDEX_MASK) as usize;
+        let hgen = (handle >> EPT_GEN_SHIFT) & EPT_GEN_MASK;
+        if hgen == 0 {
+            return None;
+        }
+        let entry = *self.gc_entries.get(idx)?;
+        let kind = entry.kind();
+        if entry.ptr.is_null()
+            || (kind != EPT_KIND_BUFFER && kind != EPT_KIND_BUFFER_RO)
+            || entry.generation() != hgen
+        {
+            return None;
+        }
+        Some((entry.ptr as *const u8, entry.byte_len as usize))
+    }
+
+    /// Resolve a live writable buffer (`EPT_KIND_BUFFER` ONLY — fails closed on `EPT_KIND_BUFFER_RO`).
+    #[inline(always)]
+    pub fn resolve_buffer_rw(&self, handle: u32) -> Option<(*mut u8, usize)> {
+        self.resolve_raw(handle, EPT_KIND_BUFFER)
+    }
+
     /// Check whether `handle` currently resolves to a live entry of `expected_kind`.
     #[inline(always)]
     pub fn is_live(&self, handle: u32, expected_kind: u32) -> bool {
-        self.resolve(handle, expected_kind).is_some()
+        if expected_kind == EPT_KIND_BUFFER {
+            self.resolve_buffer_ro(handle).is_some()
+        } else {
+            self.resolve(handle, expected_kind).is_some()
+        }
+    }
+
+    /// Check whether `handle` resolves specifically to a live read-only shared buffer (`EPT_KIND_BUFFER_RO`).
+    #[inline(always)]
+    pub fn is_readonly_buffer(&self, handle: u32) -> bool {
+        self.resolve(handle, EPT_KIND_BUFFER_RO).is_some()
     }
 
     /// Resolve a live immutable byte slice bounded by kernel-owned `byte_len`.
+    ///
+    /// When `expected_kind == EPT_KIND_BUFFER`, accepts both writable (`EPT_KIND_BUFFER`) and
+    /// host-shared read-only (`EPT_KIND_BUFFER_RO`) buffers safely because the return type is `&[u8]`.
     ///
     /// # Safety
     /// Live entries must point to valid readable backing storage for `entry.byte_len` bytes.
     #[inline(always)]
     pub unsafe fn resolve_slice(&self, handle: u32, expected_kind: u32) -> Option<&[u8]> {
-        let (ptr, len) = self.resolve(handle, expected_kind)?;
-        Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) })
+        let (ptr, len) = if expected_kind == EPT_KIND_BUFFER {
+            self.resolve_buffer_ro(handle)?
+        } else {
+            self.resolve(handle, expected_kind)?
+        };
+        Some(unsafe { core::slice::from_raw_parts(ptr, len) })
     }
 
     /// Resolve a live mutable byte slice bounded by kernel-owned `byte_len`.
+    ///
+    /// Fails closed on `EPT_KIND_BUFFER_RO` (accepts strictly `expected_kind`, never `BUFFER_RO`).
     ///
     /// # Safety
     /// Live entries must point to valid writable backing storage for `entry.byte_len` bytes,
     /// with no aliasing mutable slices.
     #[inline(always)]
     pub unsafe fn resolve_slice_mut(&mut self, handle: u32, expected_kind: u32) -> Option<&mut [u8]> {
-        let (ptr, len) = self.resolve(handle, expected_kind)?;
+        if expected_kind == EPT_KIND_BUFFER_RO {
+            return None;
+        }
+        let (ptr, len) = self.resolve_raw(handle, expected_kind)?;
         Some(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
     }
 
-    /// Resolve a checked subslice `[byte_offset .. byte_offset + byte_len]` clamped strictly inside
-    /// the kernel-owned entry length (cage-resident `byte_offset`/`byte_len` can never exceed EPT bounds).
+    /// Resolve a checked immutable subslice `[byte_offset .. byte_offset + byte_len]` clamped strictly
+    /// inside the kernel-owned entry length (cage-resident `byte_offset`/`byte_len` can never exceed EPT bounds).
+    ///
+    /// When `expected_kind == EPT_KIND_BUFFER`, accepts both `EPT_KIND_BUFFER` and `EPT_KIND_BUFFER_RO`.
     ///
     /// # Safety
     /// Same as [`Self::resolve_slice`].
@@ -285,15 +350,21 @@ impl ExternalPointerTable {
         byte_offset: usize,
         byte_len: usize,
     ) -> Option<&[u8]> {
-        let (ptr, total_len) = self.resolve(handle, expected_kind)?;
+        let (ptr, total_len) = if expected_kind == EPT_KIND_BUFFER {
+            self.resolve_buffer_ro(handle)?
+        } else {
+            self.resolve(handle, expected_kind)?
+        };
         let end = byte_offset.checked_add(byte_len)?;
         if end > total_len {
             return None;
         }
-        Some(unsafe { core::slice::from_raw_parts((ptr as *const u8).add(byte_offset), byte_len) })
+        Some(unsafe { core::slice::from_raw_parts(ptr.add(byte_offset), byte_len) })
     }
 
     /// Resolve a checked mutable subslice `[byte_offset .. byte_offset + byte_len]`.
+    ///
+    /// Fails closed on `EPT_KIND_BUFFER_RO`.
     ///
     /// # Safety
     /// Same as [`Self::resolve_slice_mut`].
@@ -305,7 +376,10 @@ impl ExternalPointerTable {
         byte_offset: usize,
         byte_len: usize,
     ) -> Option<&mut [u8]> {
-        let (ptr, total_len) = self.resolve(handle, expected_kind)?;
+        if expected_kind == EPT_KIND_BUFFER_RO {
+            return None;
+        }
+        let (ptr, total_len) = self.resolve_raw(handle, expected_kind)?;
         let end = byte_offset.checked_add(byte_len)?;
         if end > total_len {
             return None;
@@ -398,7 +472,7 @@ impl Heap {
                             .ok_or(OutOfMemory)?;
                         cell.ept_handle = self.ept.set_gc_entry(
                             cell.ext_id,
-                            ext.data.as_mut_ptr(),
+                            ext.data.as_ept_ptr(),
                             ext.data.len(),
                             EPT_KIND_STRING,
                         );
@@ -410,11 +484,16 @@ impl Heap {
                             .get_mut(cell.ext_id as usize)
                             .filter(|e| e.live)
                             .ok_or(OutOfMemory)?;
+                        let kind = if ext.data.is_shared() {
+                            EPT_KIND_BUFFER_RO
+                        } else {
+                            EPT_KIND_BUFFER
+                        };
                         cell.ept_handle = self.ept.set_gc_entry(
                             cell.ext_id,
-                            ext.data.as_mut_ptr(),
+                            ext.data.as_ept_ptr(),
                             ext.data.len(),
-                            EPT_KIND_BUFFER,
+                            kind,
                         );
                     }
                     Some(CellKind::BigInt) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
@@ -427,7 +506,7 @@ impl Heap {
                             .ok_or(OutOfMemory)?;
                         cell.ept_handle = self.ept.set_gc_entry(
                             ext_id,
-                            ext.data.as_mut_ptr(),
+                            ext.data.as_ept_ptr(),
                             ext.data.len(),
                             EPT_KIND_BIGINT,
                         );
@@ -474,7 +553,8 @@ mod tests {
         assert_eq!(ept.resolve(1, EPT_KIND_BUFFER), None); // gen 0 is invalid
         assert_eq!(ept.resolve(h + 1, EPT_KIND_BUFFER), None); // OOB index
         assert_eq!(ept.resolve(h, EPT_KIND_STRING), None);
-        assert_eq!(ept.resolve(h, EPT_KIND_BUFFER), Some((buf.as_mut_ptr(), 8)));
+        assert_eq!(ept.resolve(h, EPT_KIND_BUFFER), Some((buf.as_ptr(), 8)));
+        assert_eq!(ept.resolve_buffer_rw(h), Some((buf.as_mut_ptr(), 8)));
         unsafe {
             assert_eq!(
                 ept.resolve_subslice(h, EPT_KIND_BUFFER, 2, 4),
@@ -489,19 +569,37 @@ mod tests {
         let h2 = ept.set_gc_entry(0, buf2.as_mut_ptr(), buf2.len(), EPT_KIND_BUFFER);
         assert_ne!(h, h2);
         assert_eq!(ept.resolve(h, EPT_KIND_BUFFER), None);
-        assert_eq!(ept.resolve(h2, EPT_KIND_BUFFER), Some((buf2.as_mut_ptr(), 4)));
+        assert_eq!(ept.resolve(h2, EPT_KIND_BUFFER), Some((buf2.as_ptr(), 4)));
 
         let ah = ept.push_arena_entry(buf.as_ptr(), 4, EPT_KIND_STRING);
         let bh = ept.push_borrowed_arena_entry(buf2.as_ptr(), 4, EPT_KIND_STRING);
         assert!((ah & EPT_ARENA_BIT) != 0 && (bh & EPT_ARENA_BIT) != 0);
-        assert_eq!(ept.resolve(ah, EPT_KIND_STRING), Some((buf.as_mut_ptr(), 4)));
-        assert_eq!(ept.resolve(bh, EPT_KIND_STRING), Some((buf2.as_mut_ptr(), 4)));
+        assert_eq!(ept.resolve(ah, EPT_KIND_STRING), Some((buf.as_ptr(), 4)));
+        assert_eq!(ept.resolve(bh, EPT_KIND_STRING), Some((buf2.as_ptr(), 4)));
         assert_eq!(ept.resolve(ah, EPT_KIND_BUFFER), None);
         // Evacuating GC clears borrowed entries while preserving owned HostArena entries.
         ept.clear_borrowed_arena();
         assert_eq!(ept.resolve(bh, EPT_KIND_STRING), None);
-        assert_eq!(ept.resolve(ah, EPT_KIND_STRING), Some((buf.as_mut_ptr(), 4)));
+        assert_eq!(ept.resolve(ah, EPT_KIND_STRING), Some((buf.as_ptr(), 4)));
         ept.clear_arena();
         assert_eq!(ept.resolve(ah, EPT_KIND_STRING), None);
+    }
+
+    #[test]
+    fn ept_readonly_buffer_fails_closed_on_write_resolvers() {
+        let mut ept = ExternalPointerTable::new();
+        let buf = [10u8, 20, 30, 40];
+        let h = ept.set_gc_entry(0, buf.as_ptr() as *mut u8, buf.len(), EPT_KIND_BUFFER_RO);
+        assert!(ept.is_live(h, EPT_KIND_BUFFER));
+        assert!(ept.is_readonly_buffer(h));
+        assert_eq!(ept.resolve_buffer_ro(h), Some((buf.as_ptr(), 4)));
+        assert_eq!(ept.resolve(h, EPT_KIND_BUFFER), None);
+        assert_eq!(ept.resolve_buffer_rw(h), None);
+        unsafe {
+            assert_eq!(ept.resolve_subslice(h, EPT_KIND_BUFFER, 1, 2), Some(&[20u8, 30][..]));
+            assert_eq!(ept.resolve_subslice_mut(h, EPT_KIND_BUFFER, 0, 4), None);
+            assert_eq!(ept.resolve_subslice_mut(h, EPT_KIND_BUFFER_RO, 0, 4), None);
+            assert_eq!(ept.resolve_slice_mut(h, EPT_KIND_BUFFER), None);
+        }
     }
 }

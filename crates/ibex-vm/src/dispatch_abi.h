@@ -124,6 +124,7 @@
 #define EPT_KIND_STRING     1u
 #define EPT_KIND_BUFFER     2u
 #define EPT_KIND_BIGINT     3u
+#define EPT_KIND_BUFFER_RO  4u
 #define EPT_ARENA_BIT       0x80000000u
 #define EPT_INDEX_MASK      0x007fffffu
 #define EPT_GEN_SHIFT       23u
@@ -175,6 +176,19 @@ typedef struct {
     uint32_t kind;
     uint32_t aux;
 } RegExpFastEntry;
+
+#define CAP_FAST_NONE  0u
+#define CAP_FAST_F64_1 1u
+#define CAP_FAST_F64_2 2u
+#define CAP_FAST_F64_3 3u
+#define CAP_FAST_F64_4 4u
+
+typedef struct {
+    const void *fn_ptr;
+    void *ctx;
+    uint32_t kind_arity;
+    uint32_t gen_tag;
+} CapFastEntry;
 
 typedef struct {
     const uint8_t *code;
@@ -305,6 +319,9 @@ struct VmState {
     const EptEntry *arena_ept_entries;
     uint32_t ept_len;
     uint32_t arena_ept_len;
+    const CapFastEntry *cap_fast_entries;
+    uint32_t num_cap_fast;
+    uint32_t cap_fast_pad;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -317,6 +334,7 @@ _Static_assert(sizeof(MegaGetEntry) == 24, "MegaGetEntry size mismatch");
 _Static_assert(sizeof(RegExpFastEntry) == 24, "RegExpFastEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
 #if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(CapFastEntry) == 24, "CapFastEntry size mismatch");
 _Static_assert(sizeof(FuncExecMeta) == 48, "FuncExecMeta size mismatch");
 _Static_assert(offsetof(FuncExecMeta, aot_fn) == 24, "FuncExecMeta aot_fn offset mismatch");
 _Static_assert(sizeof(ObjTmplEntry) == 24, "ObjTmplEntry size mismatch");
@@ -670,7 +688,73 @@ IBEX_ALWAYS_INLINE int ept_resolve(
     return 1;
 }
 
-IBEX_ALWAYS_INLINE int ept_resolve_typed_array(
+/* @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — read-only buffer EPT lookup */
+IBEX_ALWAYS_INLINE int ept_resolve_buffer_ro(
+    const VmState *vm,
+    uint32_t handle,
+    const uint8_t **out_ptr,
+    uint32_t *out_len
+) {
+    if (__builtin_expect(handle == 0u, 0)) return 0;
+    const EptEntry *e;
+    if (__builtin_expect((handle & EPT_ARENA_BIT) == 0u, 1)) {
+        uint32_t idx = handle & EPT_INDEX_MASK;
+        uint32_t hgen = (handle >> EPT_GEN_SHIFT) & EPT_GEN_MASK;
+        if (__builtin_expect(hgen == 0u || idx >= vm->ept_len, 0)) return 0;
+        e = &vm->ept_entries[idx];
+        uint32_t kind = e->tag_flags & 0xffu;
+        if (__builtin_expect(
+                e->ptr == NULL
+                    || (kind != EPT_KIND_BUFFER && kind != EPT_KIND_BUFFER_RO)
+                    || ((e->tag_flags >> 16u) & EPT_GEN_MASK) != hgen,
+                0)) {
+            return 0;
+        }
+    } else {
+        uint32_t idx = handle & ~EPT_ARENA_BIT;
+        if (__builtin_expect(idx >= vm->arena_ept_len, 0)) return 0;
+        e = &vm->arena_ept_entries[idx];
+        uint32_t kind = e->tag_flags & 0xffu;
+        if (__builtin_expect(
+                e->ptr == NULL || (kind != EPT_KIND_BUFFER && kind != EPT_KIND_BUFFER_RO),
+                0)) {
+            return 0;
+        }
+    }
+    *out_ptr = e->ptr;
+    *out_len = e->byte_len;
+    return 1;
+}
+
+/* @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — writable buffer EPT lookup (rejects RO) */
+IBEX_ALWAYS_INLINE int ept_resolve_buffer_rw(
+    const VmState *vm,
+    uint32_t handle,
+    uint8_t **out_ptr,
+    uint32_t *out_len
+) {
+    return ept_resolve(vm, handle, EPT_KIND_BUFFER, out_ptr, out_len);
+}
+
+IBEX_ALWAYS_INLINE int ept_resolve_typed_array_ro(
+    const VmState *vm,
+    const uint8_t *ta_obj,
+    const uint8_t **out_dp,
+    uint32_t *out_avail
+) {
+    uint32_t handle, byte_off;
+    memcpy(&handle, ta_obj + 24, 4);
+    memcpy(&byte_off, ta_obj + 12, 4);
+    const uint8_t *buf_ptr;
+    uint32_t buf_len;
+    if (__builtin_expect(!ept_resolve_buffer_ro(vm, handle, &buf_ptr, &buf_len), 0)) return 0;
+    if (__builtin_expect(byte_off > buf_len, 0)) return 0;
+    *out_dp = buf_ptr + byte_off;
+    *out_avail = buf_len - byte_off;
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE int ept_resolve_typed_array_rw(
     const VmState *vm,
     const uint8_t *ta_obj,
     uint8_t **out_dp,
@@ -681,7 +765,7 @@ IBEX_ALWAYS_INLINE int ept_resolve_typed_array(
     memcpy(&byte_off, ta_obj + 12, 4);
     uint8_t *buf_ptr;
     uint32_t buf_len;
-    if (__builtin_expect(!ept_resolve(vm, handle, EPT_KIND_BUFFER, &buf_ptr, &buf_len), 0)) return 0;
+    if (__builtin_expect(!ept_resolve_buffer_rw(vm, handle, &buf_ptr, &buf_len), 0)) return 0;
     if (__builtin_expect(byte_off > buf_len, 0)) return 0;
     *out_dp = buf_ptr + byte_off;
     *out_avail = buf_len - byte_off;
@@ -1224,9 +1308,8 @@ IBEX_ALWAYS_INLINE int inline_ta_get(
     memcpy(&ab_meta, ab, 4);
     memcpy(&ab_h, ab + 16, 4);
     if (__builtin_expect((ab_meta & 0xffu) != CELL_ARRAY_BUFFER || (ab_meta & FLAG_AB_RESIZABLE) != 0u || ab_h != ta_h, 0)) return 0;
-    uint8_t *dp_rw; uint32_t avail_bytes;
-    if (__builtin_expect(!ept_resolve_typed_array(vm, obj, &dp_rw, &avail_bytes), 0)) return 0;
-    const uint8_t *dp = dp_rw;
+    const uint8_t *dp; uint32_t avail_bytes;
+    if (__builtin_expect(!ept_resolve_typed_array_ro(vm, obj, &dp, &avail_bytes), 0)) return 0;
     uint16_t tk = (uint16_t)(meta >> 16);
     double dv;
     if (__builtin_expect(tk == 0u || tk == 2u, 1)) {
@@ -1288,7 +1371,7 @@ IBEX_ALWAYS_INLINE int inline_ta_put(
     memcpy(&ab_h, ab + 16, 4);
     if (__builtin_expect((ab_meta & 0xffu) != CELL_ARRAY_BUFFER || (ab_meta & FLAG_AB_RESIZABLE) != 0u || ab_h != ta_h, 0)) return 0;
     uint8_t *dp; uint32_t avail_bytes;
-    if (__builtin_expect(!ept_resolve_typed_array(vm, obj, &dp, &avail_bytes), 0)) return 0;
+    if (__builtin_expect(!ept_resolve_typed_array_rw(vm, obj, &dp, &avail_bytes), 0)) return 0;
     uint16_t tk = (uint16_t)(meta >> 16);
     double dv = u64_to_f64(vv);
     if (__builtin_expect(tk == 0u, 1)) {

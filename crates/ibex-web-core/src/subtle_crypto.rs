@@ -733,6 +733,9 @@ fn op_get_random_values(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     if detached {
         return Err(vm.make_type_error("Cannot call getRandomValues on a detached TypedArray"));
     }
+    if vm.heap.ept.is_readonly_buffer(ept_handle) {
+        return Err(vm.make_type_error("Cannot modify read-only shared ArrayBuffer"));
+    }
     if byte_len > MAX_GET_RANDOM_BYTES {
         return Err(dom_err(
             vm,

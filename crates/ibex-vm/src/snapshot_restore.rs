@@ -178,7 +178,7 @@ pub fn restore_snapshot_with_caps(
         };
         let used_len = data.len();
         externals.push(ExternalPayload {
-            data,
+            data: ibex_heap::ExternalBacking::Owned(data),
             used_len,
             marked: live,
             live,

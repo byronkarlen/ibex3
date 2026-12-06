@@ -17,6 +17,7 @@ pub const EPT_KIND_EMPTY: u32 = 0u32;
 pub const EPT_KIND_STRING: u32 = 1u32;
 pub const EPT_KIND_BUFFER: u32 = 2u32;
 pub const EPT_KIND_BIGINT: u32 = 3u32;
+pub const EPT_KIND_BUFFER_RO: u32 = 4u32;
 pub const EPT_FLAG_BORROWED: u32 = 256u32; // 1 << 8
 pub const EPT_ARENA_BIT: u32 = 0x8000_0000u32;
 pub const EPT_INDEX_MASK: u32 = 0x007f_ffffu32;

@@ -111,7 +111,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                    if ((gsv & STAG_MASK) == STAG_OBJECT) {{ *out_val = PTAG_OBJECT | (uint64_t)(gsv & ~7u); return 2; }}");
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "            }} else if (kd == PIC_DATAVIEW_BYTE_LEN && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
-    let _ = writeln!(out, "                if (ic >= 3u) {{ uint32_t sv0, sv2; memcpy(&sv0, o + 16, 4); memcpy(&sv2, o + 24, 4); if ((sv0 & STAG_MASK) == STAG_OBJECT) {{ uint32_t abh; memcpy(&abh, cage + (sv0 & ~7u) + 16, 4); uint8_t *_ep; uint32_t _el; if (ept_resolve(vm, abh, EPT_KIND_BUFFER, &_ep, &_el)) {{ *out_val = unpack_sv(cage, sv2); return 1; }} }} }}");
+    let _ = writeln!(out, "                if (ic >= 3u) {{ uint32_t sv0, sv2; memcpy(&sv0, o + 16, 4); memcpy(&sv2, o + 24, 4); if ((sv0 & STAG_MASK) == STAG_OBJECT) {{ uint32_t abh; memcpy(&abh, cage + (sv0 & ~7u) + 16, 4); const uint8_t *_ep; uint32_t _el; if (ept_resolve_buffer_ro(vm, abh, &_ep, &_el)) {{ *out_val = unpack_sv(cage, sv2); return 1; }} }} }}");
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "            return 0;");
     let _ = writeln!(out, "        }}");
@@ -160,7 +160,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "        if (props == 0u && proto == vm->promise_proto) synth = SYNTH_SHAPE_PROMISE;");
     let _ = writeln!(out, "    }} else if (kind == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {{");
     let _ = writeln!(out, "        uint32_t ab_off, props; memcpy(&ab_off, o + 8, 4); memcpy(&props, o + 32, 4);");
-    let _ = writeln!(out, "        if (ab_off != 0u && props == 0u) {{ const uint8_t *ab = cage + ab_off; uint32_t abm, abh; memcpy(&abm, ab, 4); memcpy(&abh, ab + 16, 4); uint8_t *_ep; uint32_t _el; if ((abm & 0xffu) == CELL_ARRAY_BUFFER && (abm & FLAG_AB_RESIZABLE) == 0u && ept_resolve(vm, abh, EPT_KIND_BUFFER, &_ep, &_el)) synth = SYNTH_SHAPE_TYPED_ARRAY; }}");
+    let _ = writeln!(out, "        if (ab_off != 0u && props == 0u) {{ const uint8_t *ab = cage + ab_off; uint32_t abm, abh; memcpy(&abm, ab, 4); memcpy(&abh, ab + 16, 4); const uint8_t *_ep; uint32_t _el; if ((abm & 0xffu) == CELL_ARRAY_BUFFER && (abm & FLAG_AB_RESIZABLE) == 0u && ept_resolve_buffer_ro(vm, abh, &_ep, &_el)) synth = SYNTH_SHAPE_TYPED_ARRAY; }}");
     let _ = writeln!(out, "    }} else if (kind == CELL_ARRAY_BUFFER) {{");
     let _ = writeln!(out, "        uint32_t props; memcpy(&props, o + 24, 4); if (props == 0u) synth = SYNTH_SHAPE_ARRAY_BUFFER;");
     let _ = writeln!(out, "    }} else if (kind == CELL_WEAKMAP) {{");
@@ -206,7 +206,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                            if ((gsv & STAG_MASK) == STAG_OBJECT) {{ *out_val = PTAG_OBJECT | (uint64_t)(gsv & ~7u); return 2; }}");
     let _ = writeln!(out, "                        }}");
     let _ = writeln!(out, "                    }} else if (kd == PIC_DATAVIEW_BYTE_LEN && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
-    let _ = writeln!(out, "                        if (ic >= 3u) {{ uint32_t sv0, sv2; memcpy(&sv0, o + 16, 4); memcpy(&sv2, o + 24, 4); if ((sv0 & STAG_MASK) == STAG_OBJECT) {{ uint32_t abh; memcpy(&abh, cage + (sv0 & ~7u) + 16, 4); uint8_t *_ep; uint32_t _el; if (ept_resolve(vm, abh, EPT_KIND_BUFFER, &_ep, &_el)) {{ *out_val = unpack_sv(cage, sv2); return 1; }} }} }}");
+    let _ = writeln!(out, "                        if (ic >= 3u) {{ uint32_t sv0, sv2; memcpy(&sv0, o + 16, 4); memcpy(&sv2, o + 24, 4); if ((sv0 & STAG_MASK) == STAG_OBJECT) {{ uint32_t abh; memcpy(&abh, cage + (sv0 & ~7u) + 16, 4); const uint8_t *_ep; uint32_t _el; if (ept_resolve_buffer_ro(vm, abh, &_ep, &_el)) {{ *out_val = unpack_sv(cage, sv2); return 1; }} }} }}");
     let _ = writeln!(out, "                    }}");
     let _ = writeln!(out, "                    return 0;");
     let _ = writeln!(out, "                }}");
@@ -390,8 +390,11 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "            }}");
-    let _ = writeln!(out, "        }} else if (kind == CELL_NATIVE_FN && argc <= 3u) {{");
-    let _ = writeln!(out, "            if (ibex_try_call_native_fast(vm, cage, (uint32_t)(cw0 >> 32), tv, args, argc, out_ret)) return DISPATCH_OK;");
+    let _ = writeln!(out, "        }} else if (kind == CELL_NATIVE_FN && argc <= 4u) {{");
+    let _ = writeln!(out, "            uint32_t nbid = (uint32_t)(cw0 >> 32);");
+    let _ = writeln!(out, "            if (nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, cl, cw0, args, argc, out_ret)) return DISPATCH_OK; }}");
+    let _ = writeln!(out, "            else if ((nbid >= 424u && nbid <= 431u) || (nbid >= 434u && nbid <= 441u)) {{ if (ibex_try_call_dataview_fast(vm, cage, nbid, tv, args, argc, out_ret)) return DISPATCH_OK; }}");
+    let _ = writeln!(out, "            else if (nbid != 459u && argc <= 3u) {{ if (ibex_try_call_native_fast(vm, cage, nbid, tv, args, argc, out_ret)) return DISPATCH_OK; }}");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    *out_ret = ibex_slow_call_native(vm, cv, tv, args, argc);");

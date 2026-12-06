@@ -65,6 +65,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_obj.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_call.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_abi.h");
+    println!("cargo:rerun-if-changed=src/dispatch_fast_inline.h");
     println!("cargo:rerun-if-changed=../ibex-bc/src/spec.rs");
     println!("cargo:rerun-if-changed=../ibex-bc/src/opcode.rs");
     println!("cargo:rerun-if-env-changed=IBEX_PGO_GEN");

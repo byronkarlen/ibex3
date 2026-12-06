@@ -107,6 +107,42 @@ pub fn alloc_array_buffer_from_box(vm: &mut Vm, data: Box<[u8]>) -> Result<HeapP
     Ok(ptr)
 }
 
+/// Allocate a read-only `ArrayBufferCell` backed by a host-shared `Arc<[u8]>` in O(1) zero-copy.
+///
+/// Registered strictly under `EPT_KIND_BUFFER_RO` so JS/C/AOT writes fail closed and throw `TypeError`.
+///
+/// @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — O(1) read-only shared ArrayBuffer
+pub fn alloc_shared_array_buffer(
+    vm: &mut Vm,
+    data: std::sync::Arc<[u8]>,
+) -> Result<HeapPtr32, OutOfMemory> {
+    let byte_len = data.len();
+    if vm.heap.is_poisoned() || byte_len > vm.heap.max_heap_bytes {
+        vm.heap.latch_oom();
+        return Err(OutOfMemory);
+    }
+    vm.sync_heap_from_state();
+    let prev_gcs = vm.heap.minor_gcs + vm.heap.major_gcs;
+    let (ext_id, ept_handle) = vm.heap.alloc_external_shared_gc(data, &mut vm.roots)?;
+    if vm.heap.minor_gcs + vm.heap.major_gcs != prev_gcs {
+        vm.shapes.bump_proto_epoch();
+    }
+    vm.sync_state_from_heap();
+    let ptr = vm.alloc_gc(core::mem::size_of::<ArrayBufferCell>())?;
+    let ab_proto = vm.roots.intrinsics.array_buffer_proto;
+    unsafe {
+        let ab = vm.heap.ptr_to_raw(ptr) as *mut ArrayBufferCell;
+        (*ab).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, byte_len as u32);
+        (*ab).ext_id = ext_id;
+        (*ab).proto = ab_proto;
+        (*ab).ept_handle = ept_handle;
+        (*ab).ept_pad = 0;
+        (*ab).props = HeapPtr32::NULL;
+        (*ab).pad = 0;
+    }
+    Ok(ptr)
+}
+
 /// Allocate a resizable `ArrayBufferCell` backed by `max_byte_len` bytes, initially `byte_len`.
 pub fn alloc_resizable_array_buffer(
     vm: &mut Vm,
@@ -148,9 +184,33 @@ pub fn array_buffer_max_byte_len(ab: &ArrayBufferCell) -> usize {
     }
 }
 
-/// Resolve a kernel-bounds-checked mutable pointer into `ta`'s backing buffer at `elem_byte_off..+nbytes`.
+/// Resolve a kernel-bounds-checked read-only pointer into `ta`'s backing buffer at `elem_byte_off..+nbytes`.
 #[inline(always)]
-pub(crate) fn ta_resolve_bytes(
+pub(crate) fn ta_resolve_bytes_ro(
+    vm: &Vm,
+    ta: &TypedArrayCell,
+    elem_byte_off: usize,
+    nbytes: usize,
+) -> Option<*const u8> {
+    if ta.buffer.is_null() {
+        return None;
+    }
+    let ab = unsafe { &*(vm.heap.ptr_to_raw(ta.buffer) as *const ArrayBufferCell) };
+    if ab.header.kind() != Some(CellKind::ArrayBuffer) || ab.ept_handle != ta.ept_handle {
+        return None;
+    }
+    let (buf_ptr, buf_len) = vm.heap.ept.resolve_buffer_ro(ta.ept_handle)?;
+    let start = (ta.byte_offset as usize).checked_add(elem_byte_off)?;
+    let end = start.checked_add(nbytes)?;
+    if end > buf_len {
+        return None;
+    }
+    Some(unsafe { buf_ptr.add(start) })
+}
+
+/// Resolve a kernel-bounds-checked writable pointer into `ta`'s backing buffer (fails closed on `EPT_KIND_BUFFER_RO`).
+#[inline(always)]
+pub(crate) fn ta_resolve_bytes_rw(
     vm: &Vm,
     ta: &TypedArrayCell,
     elem_byte_off: usize,
@@ -163,13 +223,22 @@ pub(crate) fn ta_resolve_bytes(
     if ab.header.kind() != Some(CellKind::ArrayBuffer) || ab.ept_handle != ta.ept_handle {
         return None;
     }
-    let (buf_ptr, buf_len) = vm.heap.ept.resolve(ta.ept_handle, EPT_KIND_BUFFER)?;
+    let (buf_ptr, buf_len) = vm.heap.ept.resolve_buffer_rw(ta.ept_handle)?;
     let start = (ta.byte_offset as usize).checked_add(elem_byte_off)?;
     let end = start.checked_add(nbytes)?;
     if end > buf_len {
         return None;
     }
     Some(unsafe { buf_ptr.add(start) })
+}
+
+#[inline]
+pub(crate) fn require_typed_array_writable(vm: &mut Vm, ta_ptr: HeapPtr32) -> Result<(), Value> {
+    let ept_handle = unsafe { (*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell)).ept_handle };
+    if vm.heap.ept.is_readonly_buffer(ept_handle) {
+        return Err(vm.make_type_error("Cannot modify read-only shared ArrayBuffer"));
+    }
+    Ok(())
 }
 
 /// Allocate a `TypedArrayCell` viewing `ab_ptr[byte_offset .. byte_offset + elem_len * elem_size]`.
@@ -295,7 +364,7 @@ pub fn typed_array_get_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> f64 {
     };
     let Some(p) = idx
         .checked_mul(es)
-        .and_then(|off| ta_resolve_bytes(vm, ta, off, es))
+        .and_then(|off| ta_resolve_bytes_ro(vm, ta, off, es))
     else {
         return f64::NAN;
     };
@@ -324,7 +393,7 @@ pub fn typed_array_get_val(vm: &mut Vm, ta_ptr: HeapPtr32, idx: usize) -> Result
         9 => {
             let Some(p) = idx
                 .checked_mul(8)
-                .and_then(|off| ta_resolve_bytes(vm, ta, off, 8))
+                .and_then(|off| ta_resolve_bytes_ro(vm, ta, off, 8))
             else {
                 return Ok(Value::UNDEFINED);
             };
@@ -335,7 +404,7 @@ pub fn typed_array_get_val(vm: &mut Vm, ta_ptr: HeapPtr32, idx: usize) -> Result
         10 => {
             let Some(p) = idx
                 .checked_mul(8)
-                .and_then(|off| ta_resolve_bytes(vm, ta, off, 8))
+                .and_then(|off| ta_resolve_bytes_ro(vm, ta, off, 8))
             else {
                 return Ok(Value::UNDEFINED);
             };
@@ -365,10 +434,13 @@ pub fn typed_array_set_val(
         let live_ptr = vm.root_at(saved).as_ptr().unwrap();
         vm.pop_roots(saved);
         let ta = unsafe { &*(vm.heap.ptr_to_raw(live_ptr) as *const TypedArrayCell) };
+        if vm.heap.ept.is_readonly_buffer(ta.ept_handle) {
+            return Err(vm.make_type_error("Cannot modify read-only shared ArrayBuffer"));
+        }
         if idx < typed_array_effective_len(vm, ta)
             && let Some(p) = idx
                 .checked_mul(8)
-                .and_then(|off| ta_resolve_bytes(vm, ta, off, 8))
+                .and_then(|off| ta_resolve_bytes_rw(vm, ta, off, 8))
         {
             unsafe {
                 core::ptr::write_unaligned(p as *mut u64, u);
@@ -376,8 +448,12 @@ pub fn typed_array_set_val(
         }
         return Ok(());
     }
-    let n = crate::coerce::to_number(vm, val)?;
-    typed_array_set_f64(vm, ta_ptr, idx, n);
+    let saved = vm.push_root(Value::from_object(ta_ptr));
+    let n = crate::coerce::to_number(vm, val).inspect_err(|_| vm.pop_roots(saved))?;
+    let live_ptr = vm.root_at(saved).as_ptr().unwrap();
+    vm.pop_roots(saved);
+    require_typed_array_writable(vm, live_ptr)?;
+    typed_array_set_f64(vm, live_ptr, idx, n);
     Ok(())
 }
 
@@ -427,7 +503,7 @@ pub fn typed_array_set_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize, n: f64) {
     };
     let Some(p) = idx
         .checked_mul(es)
-        .and_then(|off| ta_resolve_bytes(vm, ta, off, es))
+        .and_then(|off| ta_resolve_bytes_rw(vm, ta, off, es))
     else {
         return;
     };
@@ -804,8 +880,8 @@ pub fn builtin_array_buffer_slice(
     let src_ab = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(src_ptr) as *const ArrayBufferCell) };
     let dst_ab = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(new_ptr) as *const ArrayBufferCell) };
     let (Some((src_dp, src_blen)), Some((dst_dp, dst_blen))) = (
-        scope.vm_ref().heap.ept.resolve(src_ab.ept_handle, EPT_KIND_BUFFER),
-        scope.vm_ref().heap.ept.resolve(dst_ab.ept_handle, EPT_KIND_BUFFER),
+        scope.vm_ref().heap.ept.resolve_buffer_ro(src_ab.ept_handle),
+        scope.vm_ref().heap.ept.resolve_buffer_rw(dst_ab.ept_handle),
     ) else {
         return Err(scope
             .vm()
@@ -893,6 +969,7 @@ pub fn builtin_typed_array_set(
                 if src_len == 0 {
                     return Ok(Value::UNDEFINED);
                 }
+                require_typed_array_writable(vm, dst)?;
                 let (s_aux, s_buf, d_aux, d_buf) = unsafe {
                     let s = &*(vm.heap.ptr_to_raw(src) as *const TypedArrayCell);
                     let d = &*(vm.heap.ptr_to_raw(dst) as *const TypedArrayCell);
@@ -904,8 +981,8 @@ pub fn builtin_typed_array_set(
                     let s_cell = unsafe { &*(vm.heap.ptr_to_raw(src) as *const TypedArrayCell) };
                     let d_cell = unsafe { &*(vm.heap.ptr_to_raw(dst) as *const TypedArrayCell) };
                     if let (Some(sp), Some(dp)) = (
-                        ta_resolve_bytes(vm, s_cell, 0, nbytes),
-                        ta_resolve_bytes(vm, d_cell, offset * elem_size, nbytes),
+                        ta_resolve_bytes_ro(vm, s_cell, 0, nbytes),
+                        ta_resolve_bytes_rw(vm, d_cell, offset * elem_size, nbytes),
                     ) {
                         unsafe {
                             core::ptr::copy(sp, dp, nbytes);
@@ -984,6 +1061,9 @@ pub fn builtin_typed_array_set(
         if offset > dst_len || src_len > dst_len - offset {
             return Err(vm.make_range_error("offset is out of bounds"));
         }
+        if src_len > 0 {
+            require_typed_array_writable(vm, dst)?;
+        }
         for (i, u) in units.into_iter().enumerate() {
             let ch = String::from_utf16_lossy(&[u]);
             typed_array_set_f64(vm, dst, offset + i, js_str_to_f64(&ch));
@@ -1035,10 +1115,11 @@ pub fn builtin_typed_array_fill(
         ));
     }
     if start < end {
+        require_typed_array_writable(scope.vm(), ptr)?;
         if kind == TypedArrayKind::Uint8 {
             let b = to_int32(scope.get(h_cv).as_f64().unwrap_or(0.0)) as u8;
             let ta = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-            if let Some(dp) = ta_resolve_bytes(scope.vm_ref(), ta, start, end - start) {
+            if let Some(dp) = ta_resolve_bytes_rw(scope.vm_ref(), ta, start, end - start) {
                 unsafe {
                     core::ptr::write_bytes(dp, b, end - start);
                 }

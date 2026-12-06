@@ -1,0 +1,464 @@
+//! CapTable-integrated fast leaf C-ABI host calls (`BuiltinId::InvokeHostCap = 7`).
+//!
+//! Stateless (`fn(f64, ...) -> f64`) and turn-scoped stateful (`fn(&mut S, f64, ...) -> f64`)
+//! leaf capabilities dispatch directly from C (`dispatch_abi.h::ibex_try_call_cap_fast`) and AOT
+//! without `PREP_SLOW()` or a Rust VM safepoint, while sharing `CapTable`'s Verus-verified
+//! slot, generation, revocation, GC-marking, `max_caps`, and `T3` invariants.
+//!
+//! @ref LLP 0007.001#22-design-unified-capfastentry-inside-captable-no-new-builtinid — CapTable fast leaf host calls
+
+use crate::abi::{CAP_FAST_F64_1, CAP_FAST_F64_2, CAP_FAST_F64_3, CAP_FAST_F64_4, CapFastEntry};
+use crate::builtins::BuiltinId;
+use crate::cap_table::{CapCallback, CapSlot};
+use crate::object::alloc_native_fn;
+use crate::vm::{Vm, VmError};
+use core::ffi::c_void;
+use ibex_heap::{CellHeader, CellKind, FLAG_FROZEN, FLAG_IMMUTABLE_PROTO, NativeFnCell};
+use ibex_value::Value;
+
+// ---------------------------------------------------------------------------
+// Stateless trampolines: `ctx` stores the Rust `fn(f64, ...) -> f64` pointer.
+// On AAPCS64 and SysV x86-64, `ctx` is passed in integer reg 0 while `f64` args
+// are already in FP regs 0..3, compiling to a single tail-jump instruction.
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn tramp_stateless_1(ctx: *mut c_void, a0: f64) -> f64 {
+    let f: fn(f64) -> f64 = unsafe { core::mem::transmute(ctx) };
+    f(a0)
+}
+
+unsafe extern "C" fn tramp_stateless_2(ctx: *mut c_void, a0: f64, a1: f64) -> f64 {
+    let f: fn(f64, f64) -> f64 = unsafe { core::mem::transmute(ctx) };
+    f(a0, a1)
+}
+
+unsafe extern "C" fn tramp_stateless_3(ctx: *mut c_void, a0: f64, a1: f64, a2: f64) -> f64 {
+    let f: fn(f64, f64, f64) -> f64 = unsafe { core::mem::transmute(ctx) };
+    f(a0, a1, a2)
+}
+
+unsafe extern "C" fn tramp_stateless_4(
+    ctx: *mut c_void,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    a3: f64,
+) -> f64 {
+    let f: fn(f64, f64, f64, f64) -> f64 = unsafe { core::mem::transmute(ctx) };
+    f(a0, a1, a2, a3)
+}
+
+// ---------------------------------------------------------------------------
+// Scoped stateful trampolines: `ctx` points to a guard-owned `BoundLeaf<S, F>`.
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct BoundLeaf<S, F> {
+    state: *mut S,
+    func: F,
+}
+
+unsafe extern "C" fn tramp_stateful_1<S>(ctx: *mut c_void, a0: f64) -> f64 {
+    let b = unsafe { &*(ctx as *const BoundLeaf<S, fn(&mut S, f64) -> f64>) };
+    (b.func)(unsafe { &mut *b.state }, a0)
+}
+
+unsafe extern "C" fn tramp_stateful_2<S>(ctx: *mut c_void, a0: f64, a1: f64) -> f64 {
+    let b = unsafe { &*(ctx as *const BoundLeaf<S, fn(&mut S, f64, f64) -> f64>) };
+    (b.func)(unsafe { &mut *b.state }, a0, a1)
+}
+
+unsafe extern "C" fn tramp_stateful_3<S>(ctx: *mut c_void, a0: f64, a1: f64, a2: f64) -> f64 {
+    let b = unsafe { &*(ctx as *const BoundLeaf<S, fn(&mut S, f64, f64, f64) -> f64>) };
+    (b.func)(unsafe { &mut *b.state }, a0, a1, a2)
+}
+
+unsafe extern "C" fn tramp_stateful_4<S>(
+    ctx: *mut c_void,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    a3: f64,
+) -> f64 {
+    let b = unsafe { &*(ctx as *const BoundLeaf<S, fn(&mut S, f64, f64, f64, f64) -> f64>) };
+    (b.func)(unsafe { &mut *b.state }, a0, a1, a2, a3)
+}
+
+#[inline]
+fn coerce_args_n<const N: usize>(vm: &mut Vm, args: &[Value]) -> Result<[f64; N], Value> {
+    let argc = args.len();
+    let mut scope = vm.root_scope();
+    let h_args = scope.root_slice(args);
+    let mut out = [f64::NAN; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let v = if i < argc {
+            scope.slice_get(h_args, i)
+        } else {
+            Value::UNDEFINED
+        };
+        *slot = crate::coerce::to_number(scope.vm(), v)?;
+    }
+    Ok(out)
+}
+
+impl Vm {
+    pub(crate) fn mint_fast_host_cap_raw(
+        &mut self,
+        name: &str,
+        fn_ptr: *const c_void,
+        ctx: *mut c_void,
+        kind_arity: u32,
+        fallback: CapCallback,
+    ) -> Result<(Value, CapSlot), VmError> {
+        if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
+            return Err(VmError::OutOfMemory);
+        }
+        let ptr = alloc_native_fn(self, BuiltinId::InvokeHostCap as u32, name, 0)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let (handle, gen_tag) = self
+            .roots
+            .cap_table
+            .try_mint_with_fast(fallback, fn_ptr, ctx, kind_arity)
+            .ok_or(VmError::OutOfMemory)?;
+        unsafe {
+            let nf = self.heap.ptr_to_raw(ptr) as *mut NativeFnCell;
+            (*nf).header = CellHeader::new(
+                CellKind::NativeFn,
+                FLAG_FROZEN | FLAG_IMMUTABLE_PROTO,
+                gen_tag,
+                BuiltinId::InvokeHostCap as u32,
+            );
+            (*nf).bound_cap = handle.slot;
+        }
+        self.sync_cap_fast_state();
+        Ok((Value::from_object(ptr), handle))
+    }
+
+    /// Mint a stateless fast leaf `HostCap` (`fn(f64) -> f64`) with ES2024 `to_number` fallback.
+    pub fn mint_fast_host_cap_f64_1(
+        &mut self,
+        name: &str,
+        f: fn(f64) -> f64,
+    ) -> Result<(Value, CapSlot), VmError> {
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            let [a0] = coerce_args_n::<1>(vm, args)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            Ok(Value::from_f64(f(a0)))
+        });
+        self.mint_fast_host_cap_raw(
+            name,
+            tramp_stateless_1 as *const c_void,
+            f as *mut c_void,
+            CAP_FAST_F64_1,
+            fallback,
+        )
+    }
+
+    /// Mint a stateless fast leaf `HostCap` (`fn(f64, f64) -> f64`) with ES2024 `to_number` fallback.
+    pub fn mint_fast_host_cap_f64_2(
+        &mut self,
+        name: &str,
+        f: fn(f64, f64) -> f64,
+    ) -> Result<(Value, CapSlot), VmError> {
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            let [a0, a1] = coerce_args_n::<2>(vm, args)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            Ok(Value::from_f64(f(a0, a1)))
+        });
+        self.mint_fast_host_cap_raw(
+            name,
+            tramp_stateless_2 as *const c_void,
+            f as *mut c_void,
+            CAP_FAST_F64_2,
+            fallback,
+        )
+    }
+
+    /// Mint a stateless fast leaf `HostCap` (`fn(f64, f64, f64) -> f64`) with ES2024 fallback.
+    pub fn mint_fast_host_cap_f64_3(
+        &mut self,
+        name: &str,
+        f: fn(f64, f64, f64) -> f64,
+    ) -> Result<(Value, CapSlot), VmError> {
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            let [a0, a1, a2] = coerce_args_n::<3>(vm, args)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            Ok(Value::from_f64(f(a0, a1, a2)))
+        });
+        self.mint_fast_host_cap_raw(
+            name,
+            tramp_stateless_3 as *const c_void,
+            f as *mut c_void,
+            CAP_FAST_F64_3,
+            fallback,
+        )
+    }
+
+    /// Mint a stateless fast leaf `HostCap` (`fn(f64, f64, f64, f64) -> f64`) with ES2024 fallback.
+    pub fn mint_fast_host_cap_f64_4(
+        &mut self,
+        name: &str,
+        f: fn(f64, f64, f64, f64) -> f64,
+    ) -> Result<(Value, CapSlot), VmError> {
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            let [a0, a1, a2, a3] = coerce_args_n::<4>(vm, args)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            Ok(Value::from_f64(f(a0, a1, a2, a3)))
+        });
+        self.mint_fast_host_cap_raw(
+            name,
+            tramp_stateless_4 as *const c_void,
+            f as *mut c_void,
+            CAP_FAST_F64_4,
+            fallback,
+        )
+    }
+
+    /// Execute `run` with one or more turn-scoped stateful fast leaf `HostCap`s borrowing `state: &mut S`.
+    ///
+    /// Every capability minted inside `setup` is unconditionally revoked (synchronously clearing
+    /// `CapFastEntry` and `CapTable` callbacks) before `with_fast_host_ctx` returns or unwinds,
+    /// ensuring `&mut S` never dangles and requires zero `unsafe` in embedder code.
+    ///
+    /// @ref LLP 0007.001#22-design-unified-capfastentry-inside-captable-no-new-builtinid — safe turn-scoped stateful host ctx
+    pub fn with_fast_host_ctx<S, R>(
+        &mut self,
+        state: &mut S,
+        setup: impl FnOnce(&mut FastHostScopeBuilder<'_, S>) -> Result<(), VmError>,
+        run: impl FnOnce(&mut Vm) -> R,
+    ) -> Result<R, VmError> {
+        struct RevokeGuard<'vm> {
+            vm: &'vm mut Vm,
+            slots: Vec<CapSlot>,
+            _trampolines: Vec<Box<dyn core::any::Any>>,
+        }
+        impl Drop for RevokeGuard<'_> {
+            fn drop(&mut self) {
+                for slot in self.slots.drain(..) {
+                    self.vm.revoke_cap(slot);
+                }
+            }
+        }
+
+        let mut guard = RevokeGuard {
+            vm: self,
+            slots: Vec::new(),
+            _trampolines: Vec::new(),
+        };
+        let state_ptr: *mut S = state;
+        {
+            let mut builder = FastHostScopeBuilder {
+                vm: guard.vm,
+                state_ptr,
+                slots: &mut guard.slots,
+                trampolines: &mut guard._trampolines,
+            };
+            setup(&mut builder)?;
+        }
+        let result = run(guard.vm);
+        drop(guard);
+        Ok(result)
+    }
+}
+
+/// Builder passed to `setup` in [`Vm::with_fast_host_ctx`] to mint turn-scoped stateful leaf caps.
+pub struct FastHostScopeBuilder<'a, S> {
+    vm: &'a mut Vm,
+    state_ptr: *mut S,
+    slots: &'a mut Vec<CapSlot>,
+    trampolines: &'a mut Vec<Box<dyn core::any::Any>>,
+}
+
+impl<S: 'static> FastHostScopeBuilder<'_, S> {
+    pub fn mint_f64_1(
+        &mut self,
+        name: &str,
+        f: fn(&mut S, f64) -> f64,
+    ) -> Result<(Value, CapSlot), VmError> {
+        let mut boxed = Box::new(BoundLeaf {
+            state: self.state_ptr,
+            func: f,
+        });
+        let ctx = (&mut *boxed) as *mut BoundLeaf<S, fn(&mut S, f64) -> f64> as *mut c_void;
+        let state_ptr = self.state_ptr;
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            let [a0] = coerce_args_n::<1>(vm, args)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            Ok(Value::from_f64(f(unsafe { &mut *state_ptr }, a0)))
+        });
+        let (val, slot) = self.vm.mint_fast_host_cap_raw(
+            name,
+            tramp_stateful_1::<S> as *const c_void,
+            ctx,
+            CAP_FAST_F64_1,
+            fallback,
+        )?;
+        self.trampolines.push(boxed);
+        self.slots.push(slot);
+        Ok((val, slot))
+    }
+
+    pub fn mint_f64_2(
+        &mut self,
+        name: &str,
+        f: fn(&mut S, f64, f64) -> f64,
+    ) -> Result<(Value, CapSlot), VmError> {
+        let mut boxed = Box::new(BoundLeaf {
+            state: self.state_ptr,
+            func: f,
+        });
+        let ctx = (&mut *boxed) as *mut BoundLeaf<S, fn(&mut S, f64, f64) -> f64> as *mut c_void;
+        let state_ptr = self.state_ptr;
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            let [a0, a1] = coerce_args_n::<2>(vm, args)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            Ok(Value::from_f64(f(unsafe { &mut *state_ptr }, a0, a1)))
+        });
+        let (val, slot) = self.vm.mint_fast_host_cap_raw(
+            name,
+            tramp_stateful_2::<S> as *const c_void,
+            ctx,
+            CAP_FAST_F64_2,
+            fallback,
+        )?;
+        self.trampolines.push(boxed);
+        self.slots.push(slot);
+        Ok((val, slot))
+    }
+
+    pub fn mint_f64_3(
+        &mut self,
+        name: &str,
+        f: fn(&mut S, f64, f64, f64) -> f64,
+    ) -> Result<(Value, CapSlot), VmError> {
+        let mut boxed = Box::new(BoundLeaf {
+            state: self.state_ptr,
+            func: f,
+        });
+        let ctx =
+            (&mut *boxed) as *mut BoundLeaf<S, fn(&mut S, f64, f64, f64) -> f64> as *mut c_void;
+        let state_ptr = self.state_ptr;
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            let [a0, a1, a2] = coerce_args_n::<3>(vm, args)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            Ok(Value::from_f64(f(unsafe { &mut *state_ptr }, a0, a1, a2)))
+        });
+        let (val, slot) = self.vm.mint_fast_host_cap_raw(
+            name,
+            tramp_stateful_3::<S> as *const c_void,
+            ctx,
+            CAP_FAST_F64_3,
+            fallback,
+        )?;
+        self.trampolines.push(boxed);
+        self.slots.push(slot);
+        Ok((val, slot))
+    }
+
+    pub fn mint_f64_4(
+        &mut self,
+        name: &str,
+        f: fn(&mut S, f64, f64, f64, f64) -> f64,
+    ) -> Result<(Value, CapSlot), VmError> {
+        let mut boxed = Box::new(BoundLeaf {
+            state: self.state_ptr,
+            func: f,
+        });
+        let ctx = (&mut *boxed) as *mut BoundLeaf<S, fn(&mut S, f64, f64, f64, f64) -> f64>
+            as *mut c_void;
+        let state_ptr = self.state_ptr;
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            let [a0, a1, a2, a3] = coerce_args_n::<4>(vm, args)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            Ok(Value::from_f64(f(
+                unsafe { &mut *state_ptr },
+                a0,
+                a1,
+                a2,
+                a3,
+            )))
+        });
+        let (val, slot) = self.vm.mint_fast_host_cap_raw(
+            name,
+            tramp_stateful_4::<S> as *const c_void,
+            ctx,
+            CAP_FAST_F64_4,
+            fallback,
+        )?;
+        self.trampolines.push(boxed);
+        self.slots.push(slot);
+        Ok((val, slot))
+    }
+
+    pub fn bind_global_f64_1(
+        &mut self,
+        name: &str,
+        f: fn(&mut S, f64) -> f64,
+    ) -> Result<CapSlot, VmError> {
+        let (val, slot) = self.mint_f64_1(name, f)?;
+        self.vm.set_global(name, val)?;
+        Ok(slot)
+    }
+
+    pub fn bind_global_f64_2(
+        &mut self,
+        name: &str,
+        f: fn(&mut S, f64, f64) -> f64,
+    ) -> Result<CapSlot, VmError> {
+        let (val, slot) = self.mint_f64_2(name, f)?;
+        self.vm.set_global(name, val)?;
+        Ok(slot)
+    }
+
+    pub fn bind_global_f64_3(
+        &mut self,
+        name: &str,
+        f: fn(&mut S, f64, f64, f64) -> f64,
+    ) -> Result<CapSlot, VmError> {
+        let (val, slot) = self.mint_f64_3(name, f)?;
+        self.vm.set_global(name, val)?;
+        Ok(slot)
+    }
+
+    pub fn bind_global_f64_4(
+        &mut self,
+        name: &str,
+        f: fn(&mut S, f64, f64, f64, f64) -> f64,
+    ) -> Result<CapSlot, VmError> {
+        let (val, slot) = self.mint_f64_4(name, f)?;
+        self.vm.set_global(name, val)?;
+        Ok(slot)
+    }
+}
+
+/// Convenience helper for direct `CapFastEntry` creation inside `CapTable`.
+#[inline]
+pub(crate) const fn make_cap_fast_entry(
+    fn_ptr: *const c_void,
+    ctx: *mut c_void,
+    kind_arity: u32,
+    gen_tag: u16,
+) -> CapFastEntry {
+    CapFastEntry {
+        fn_ptr,
+        ctx,
+        kind_arity,
+        gen_tag: gen_tag as u32,
+    }
+}

@@ -1004,15 +1004,31 @@ impl Vm {
     }
 
     /// Deterministically detach an `ArrayBuffer` (zeroing its `byteLength`, clearing `data_ptr`,
-    /// and releasing any owned external payload so subsequent JS/TypedArray/seam reads safely
-    /// observe a 0-length detached buffer).
+    /// and releasing any owned or shared external payload so subsequent JS/TypedArray/seam reads
+    /// safely observe a 0-length detached buffer).
     pub fn detach_array_buffer(&mut self, ab_val: Value) -> Result<(), VmError> {
-        let _ = self.take_detached_array_buffer(ab_val)?;
+        let _ = self.take_detached_array_buffer_with_hint(ab_val, None)?;
+        Ok(())
+    }
+
+    /// O(1) single-view detach variant of [`Self::detach_array_buffer`] avoiding a full heap scan
+    /// when `sole_view_hint` points to the sole attached `TypedArray` view.
+    ///
+    /// Safe even when `heap.is_oom_latched()` is set so scoped host buffers unconditionally release
+    /// their `Arc<[u8]>` backing on OOM.
+    ///
+    /// @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — O(1) OOM-safe buffer detach
+    pub fn detach_array_buffer_with_hint(
+        &mut self,
+        ab_val: Value,
+        sole_view_hint: Option<Value>,
+    ) -> Result<(), VmError> {
+        let _ = self.take_detached_array_buffer_with_hint(ab_val, sole_view_hint)?;
         Ok(())
     }
 
     /// Deterministically detach an `ArrayBuffer` and return ownership of its external backing
-    /// `Box<[u8]>` with zero copies (`Box::new([])` if already detached or empty).
+    /// `Box<[u8]>` with zero copies (`Box::new([])` if already detached, shared, or empty).
     ///
     /// @ref LLP 0007#23-framebuffer--ringslab--single-writer-ping-pong-numeric--command-arena — zero-copy detach on publish
     pub fn take_detached_array_buffer(&mut self, ab_val: Value) -> Result<Box<[u8]>, VmError> {
@@ -1028,7 +1044,7 @@ impl Vm {
         ab_val: Value,
         sole_view_hint: Option<Value>,
     ) -> Result<Box<[u8]>, VmError> {
-        if self.heap.is_poisoned() {
+        if self.heap.is_corrupt() {
             return Err(VmError::OutOfMemory);
         }
         let Some(ptr) = ab_val.as_ptr().filter(|_| ab_val.is_object()) else {
@@ -1090,9 +1106,12 @@ impl Vm {
             self.heap.detach_typed_arrays_for_buffer(ptr);
         }
         let taken = if is_ext {
-            self.heap
-                .take_external(ext_id)
-                .unwrap_or_else(|| Box::new([]))
+            if let Some(owned) = self.heap.take_external(ext_id) {
+                owned
+            } else {
+                self.heap.release_external(ext_id);
+                Box::new([])
+            }
         } else {
             Box::new([])
         };

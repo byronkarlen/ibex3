@@ -543,13 +543,20 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 read_js_string_utf16(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?
             };
             let dst_live = vm.root_at(r_dst).as_ptr().unwrap();
+            let dst_ept_handle = unsafe {
+                (*(vm.heap.ptr_to_raw(dst_live) as *const TypedArrayCell)).ept_handle
+            };
+            if vm.heap.ept.is_readonly_buffer(dst_ept_handle) {
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error("Cannot modify read-only shared ArrayBuffer"));
+            }
             let (dst_data, cap) = unsafe {
                 let ta = &*(vm.heap.ptr_to_raw(dst_live) as *const TypedArrayCell);
                 if is_typed_array_detached(vm, ta) {
                     (core::ptr::null_mut(), 0usize)
                 } else {
                     let want = ta.header.extra as usize;
-                    match vm.heap.ept.resolve(ta.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
+                    match vm.heap.ept.resolve_buffer_rw(ta.ept_handle) {
                         Some((p, blen)) => {
                             let off = ta.byte_offset as usize;
                             let avail = blen.saturating_sub(off).min(want);

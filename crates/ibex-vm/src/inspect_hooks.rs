@@ -706,7 +706,7 @@ impl Vm {
                     .heap
                     .ept
                     .resolve(cell.ept_handle, ibex_heap::EPT_KIND_STRING)
-                    .map(|(p, _)| p as *const u8);
+                    .map(|(p, _)| p);
                 let in_arena = (hdr.flags() & FLAG_HOST_ARENA) != 0
                     && resolved_ptr.is_some_and(|dp| self.heap.is_in_host_arena(dp));
                 // Caller-borrowed strings (`intern_borrowed_ascii`) have FLAG_HOST_ARENA set but

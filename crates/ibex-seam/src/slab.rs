@@ -162,18 +162,129 @@ impl SharedBytes {
         Arc::strong_count(&self.inner)
     }
 
-    /// Expose these bytes to JS via a cap-checked `Uint8Array` managed by `DetachedBufferScope`.
+    /// Expose these bytes to JS as a zero-copy read-only `Uint8Array` (`EPT_KIND_BUFFER_RO`)
+    /// managed by `DetachedBufferScope` (JS reads in O(1); JS writes throw `TypeError`).
+    ///
+    /// @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — zero-copy SharedBytes handoff
     pub fn to_js_uint8_array(
         &self,
         scope: &mut DetachedBufferScope<'_>,
         ownership: BufferOwnership,
     ) -> Result<Value, SlabError> {
-        Ok(scope.alloc_uint8_array(self.as_slice(), ownership)?)
+        Ok(scope.alloc_shared_uint8_array(Arc::clone(&self.inner), ownership)?)
     }
 
-    /// Copy a JS `Uint8Array`/`TypedArray`/`ArrayBuffer` into an immutable `SharedBytes`.
+    /// Extract a JS `Uint8Array`/`TypedArray`/`ArrayBuffer` as `SharedBytes`.
+    ///
+    /// When `val` covers the full underlying `SharedBytes` buffer (`[0..len]`), returns an O(1)
+    /// `Arc::clone` with zero copies; otherwise copies the byte slice once.
+    ///
+    /// @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — O(1) shared roundtrip
     pub fn from_js_bytes(vm: &Vm, val: Value) -> Option<Self> {
+        if let Some(arc) = shared_arc_if_full_view(vm, val) {
+            return Some(Self::from_arc(Arc::clone(arc)));
+        }
         as_bytes(vm, val).map(Self::from_slice)
+    }
+
+    /// Move a JS-produced `Uint8Array`/`TypedArray`/`ArrayBuffer` into `SharedBytes` with zero
+    /// `memcpy`, detaching the underlying JS `ArrayBuffer`.
+    ///
+    /// - If backed by a full `ExternalBacking::Owned(Box<[u8]>)`, transfers the `Box<[u8]>` into
+    ///   `Arc<[u8]>` in O(1) and detaches the JS buffer.
+    /// - If backed by a full `ExternalBacking::Shared(Arc<[u8]>)`, clones the `Arc` in O(1) and
+    ///   detaches the JS buffer.
+    /// - For partial subviews (`byteOffset != 0` or `byteLength != buffer.byteLength`), copies
+    ///   the subview bytes without detaching unrelated slices.
+    ///
+    /// @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — zero-copy JS->Rust byte move
+    pub fn take_from_js_bytes(vm: &mut Vm, val: Value) -> Option<Self> {
+        let ptr = val.as_ptr().filter(|_| val.is_object())?;
+        let raw = vm.heap.ptr_to_raw(ptr);
+        let hdr = unsafe { *(raw as *const ibex_heap::CellHeader) };
+        let (ab_val, view_hint, full_view, is_ext, ext_id, is_ro) = match hdr.kind() {
+            Some(ibex_heap::CellKind::TypedArray) => {
+                let ta = unsafe { &*(raw as *const ibex_heap::TypedArrayCell) };
+                if ibex_vm::typed_array::is_typed_array_detached(vm, ta) {
+                    return Some(Self::empty());
+                }
+                let eff_len = ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta);
+                if ta.buffer.is_null() {
+                    return Some(Self::empty());
+                }
+                let ab = unsafe { &*(vm.heap.ptr_to_raw(ta.buffer) as *const ibex_heap::ArrayBufferCell) };
+                let ab_len = ab.header.extra as usize;
+                let full = ta.byte_offset == 0 && eff_len == ab_len;
+                (
+                    Value::from_object(ta.buffer),
+                    Some(val),
+                    full,
+                    (ab.header.flags() & ibex_heap::FLAG_EXTERNAL) != 0,
+                    ab.ext_id,
+                    vm.heap.ept.is_readonly_buffer(ab.ept_handle),
+                )
+            }
+            Some(ibex_heap::CellKind::ArrayBuffer) => {
+                let ab = unsafe { &*(raw as *const ibex_heap::ArrayBufferCell) };
+                if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
+                    return Some(Self::empty());
+                }
+                (
+                    val,
+                    None,
+                    true,
+                    (ab.header.flags() & ibex_heap::FLAG_EXTERNAL) != 0,
+                    ab.ext_id,
+                    vm.heap.ept.is_readonly_buffer(ab.ept_handle),
+                )
+            }
+            _ => return None,
+        };
+        if full_view && is_ext {
+            if is_ro {
+                if let Some(arc) = vm.heap.external_shared_arc(ext_id).cloned() {
+                    let _ = vm.detach_array_buffer_with_hint(ab_val, view_hint);
+                    return Some(Self::from_arc(arc));
+                }
+            } else if let Ok(boxed) = vm.take_detached_array_buffer_with_hint(ab_val, view_hint) {
+                return Some(Self::from_arc(Arc::from(boxed)));
+            }
+        }
+        as_bytes(vm, val).map(Self::from_slice)
+    }
+}
+
+fn shared_arc_if_full_view(vm: &Vm, val: Value) -> Option<&Arc<[u8]>> {
+    let ptr = val.as_ptr().filter(|_| val.is_object())?;
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const ibex_heap::CellHeader) };
+    let (ab, view_off, view_len) = match hdr.kind() {
+        Some(ibex_heap::CellKind::TypedArray) => {
+            let ta = unsafe { &*(raw as *const ibex_heap::TypedArrayCell) };
+            if ta.buffer.is_null() || ibex_vm::typed_array::is_typed_array_detached(vm, ta) {
+                return None;
+            }
+            let ab = unsafe { &*(vm.heap.ptr_to_raw(ta.buffer) as *const ibex_heap::ArrayBufferCell) };
+            let eff = ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta);
+            (ab, ta.byte_offset as usize, eff)
+        }
+        Some(ibex_heap::CellKind::ArrayBuffer) => {
+            let ab = unsafe { &*(raw as *const ibex_heap::ArrayBufferCell) };
+            (ab, 0usize, ab.header.extra as usize)
+        }
+        _ => return None,
+    };
+    if (ab.header.flags() & ibex_heap::FLAG_EXTERNAL) == 0
+        || !vm.heap.ept.is_readonly_buffer(ab.ept_handle)
+        || view_off != 0
+    {
+        return None;
+    }
+    let arc = vm.heap.external_shared_arc(ab.ext_id)?;
+    if arc.len() == view_len {
+        Some(arc)
+    } else {
+        None
     }
 }
 

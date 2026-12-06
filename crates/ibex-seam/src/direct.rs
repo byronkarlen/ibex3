@@ -13,13 +13,17 @@ use ibex_heap::{
 use ibex_value::Value;
 use ibex_vm::descriptor::order_own_prop_keys;
 use ibex_vm::object::{
-    alloc_array, alloc_array_buffer, alloc_object_with_proto, array_get, array_len, array_push,
-    get_prop_by_atom, put_own_prop_unchecked, read_own_slot,
+    alloc_array, alloc_object_with_proto, array_get, array_len, array_push, get_prop_by_atom,
+    put_own_prop_unchecked, read_own_slot,
 };
 use ibex_vm::shape::{PROP_ACCESSOR, PROP_ENUMERABLE};
 use ibex_vm::string::heap_string_to_rust;
-use ibex_vm::typed_array::{alloc_typed_array_view, is_typed_array_detached};
+use ibex_vm::typed_array::{
+    alloc_array_buffer_from_box, alloc_shared_array_buffer, alloc_typed_array_view,
+    is_typed_array_detached,
+};
 use ibex_vm::{HostRoot, Vm};
+use std::sync::Arc;
 
 /// Ownership discipline for byte buffers passed into a guest JS turn.
 ///
@@ -37,7 +41,7 @@ pub enum BufferOwnership {
 /// via GC-traced [`HostRoot`]s and deterministically detaches every tracked buffer on `Drop`.
 pub struct DetachedBufferScope<'vm> {
     vm: &'vm mut Vm,
-    tracked_buffers: Vec<HostRoot>,
+    tracked_buffers: Vec<(HostRoot, Option<HostRoot>)>,
     turn_id: u32,
 }
 
@@ -74,12 +78,18 @@ impl<'vm> DetachedBufferScope<'vm> {
     /// Track an existing `ArrayBuffer` `Value` for deterministic detachment on drop.
     pub fn track_array_buffer(&mut self, ab_val: Value) {
         let root = self.vm.pin_host_root(ab_val, self.turn_id);
-        self.tracked_buffers.push(root);
+        self.tracked_buffers.push((root, None));
     }
 
-    /// Allocate a cap-checked `Uint8Array` populated with `bytes`. If `ownership` is
-    /// [`BufferOwnership::DetachedOnReturn`], pins its backing `ArrayBuffer` so it is
-    /// deterministically detached when this scope drops.
+    fn track_array_buffer_with_view(&mut self, ab_val: Value, view_val: Value) {
+        let ab_root = self.vm.pin_host_root(ab_val, self.turn_id);
+        let view_root = self.vm.pin_host_root(view_val, self.turn_id);
+        self.tracked_buffers.push((ab_root, Some(view_root)));
+    }
+
+    /// Allocate a cap-checked owned `Uint8Array` populated with `bytes`. If `ownership` is
+    /// [`BufferOwnership::DetachedOnReturn`], pins its backing `ArrayBuffer` and sole view so it is
+    /// deterministically detached in O(1) when this scope drops.
     pub fn alloc_uint8_array(
         &mut self,
         bytes: &[u8],
@@ -87,7 +97,22 @@ impl<'vm> DetachedBufferScope<'vm> {
     ) -> Result<Value, SeamError> {
         let (ta_val, ab_val) = alloc_uint8_array_from_bytes(self.vm, bytes)?;
         if ownership == BufferOwnership::DetachedOnReturn {
-            self.track_array_buffer(ab_val);
+            self.track_array_buffer_with_view(ab_val, ta_val);
+        }
+        Ok(ta_val)
+    }
+
+    /// Expose a host-shared `Arc<[u8]>` as a zero-copy read-only `Uint8Array` (`EPT_KIND_BUFFER_RO`).
+    ///
+    /// @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — O(1) SharedBytes handoff
+    pub fn alloc_shared_uint8_array(
+        &mut self,
+        data: Arc<[u8]>,
+        ownership: BufferOwnership,
+    ) -> Result<Value, SeamError> {
+        let (ta_val, ab_val) = alloc_shared_uint8_array_from_arc(self.vm, data)?;
+        if ownership == BufferOwnership::DetachedOnReturn {
+            self.track_array_buffer_with_view(ab_val, ta_val);
         }
         Ok(ta_val)
     }
@@ -109,11 +134,18 @@ impl<'vm> DetachedBufferScope<'vm> {
     /// Explicitly detach all tracked buffers and unpin their `HostRoot`s (also called by `Drop`).
     pub fn detach_all(&mut self) {
         let roots = core::mem::take(&mut self.tracked_buffers);
-        for root in roots {
-            if let Some(ab_val) = self.vm.read_host_root(&root) {
-                let _ = self.vm.detach_array_buffer(ab_val);
+        for (ab_root, view_root) in roots {
+            let ab_val = self.vm.read_host_root(&ab_root);
+            let view_val = view_root
+                .as_ref()
+                .and_then(|vr| self.vm.read_host_root(vr));
+            if let Some(ab_val) = ab_val {
+                let _ = self.vm.detach_array_buffer_with_hint(ab_val, view_val);
             }
-            let _ = self.vm.unpin_host_root(root);
+            let _ = self.vm.unpin_host_root(ab_root);
+            if let Some(vr) = view_root {
+                let _ = self.vm.unpin_host_root(vr);
+            }
         }
     }
 }
@@ -133,20 +165,12 @@ pub fn with_detached_buffers<R, F: FnOnce(&mut DetachedBufferScope<'_>) -> R>(
     f(&mut scope)
 }
 
-/// Allocate a cap-checked owned `FLAG_EXTERNAL` `ArrayBuffer` initialized with `bytes`.
+/// Allocate a cap-checked owned `FLAG_EXTERNAL` `ArrayBuffer` initialized with `bytes` (single write).
 pub fn alloc_array_buffer_from_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value, SeamError> {
     if vm.heap.is_poisoned() || bytes.len() > vm.heap.max_heap_bytes {
         return Err(SeamError::OutOfMemory);
     }
-    let ab_ptr = alloc_array_buffer(vm, bytes.len())?;
-    if !bytes.is_empty() {
-        let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-        if let Some(dst) =
-            unsafe { vm.heap.ept.resolve_subslice_mut(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, bytes.len()) }
-        {
-            dst.copy_from_slice(bytes);
-        }
-    }
+    let ab_ptr = alloc_array_buffer_from_box(vm, bytes.to_vec().into_boxed_slice())?;
     Ok(Value::from_object(ab_ptr))
 }
 
@@ -159,18 +183,30 @@ pub fn alloc_uint8_array_from_bytes(
     if vm.heap.is_poisoned() || bytes.len() > vm.heap.max_heap_bytes {
         return Err(SeamError::OutOfMemory);
     }
-    let ab_ptr = alloc_array_buffer(vm, bytes.len())?;
-    if !bytes.is_empty() {
-        let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-        if let Some(dst) =
-            unsafe { vm.heap.ept.resolve_subslice_mut(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, bytes.len()) }
-        {
-            dst.copy_from_slice(bytes);
-        }
-    }
+    let ab_ptr = alloc_array_buffer_from_box(vm, bytes.to_vec().into_boxed_slice())?;
     let mut scope = vm.root_scope();
     let h_ab = scope.root(Value::from_object(ab_ptr));
     let ta_ptr = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, bytes.len())?;
+    let ab_live = scope.get(h_ab);
+    Ok((Value::from_object(ta_ptr), ab_live))
+}
+
+/// Expose a host-shared `Arc<[u8]>` as a zero-copy read-only `Uint8Array` (`EPT_KIND_BUFFER_RO`).
+/// Returns `(uint8_array_value, backing_array_buffer_value)`.
+///
+/// @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — zero-copy shared Uint8Array
+pub fn alloc_shared_uint8_array_from_arc(
+    vm: &mut Vm,
+    data: Arc<[u8]>,
+) -> Result<(Value, Value), SeamError> {
+    let byte_len = data.len();
+    if vm.heap.is_poisoned() || byte_len > vm.heap.max_heap_bytes {
+        return Err(SeamError::OutOfMemory);
+    }
+    let ab_ptr = alloc_shared_array_buffer(vm, data)?;
+    let mut scope = vm.root_scope();
+    let h_ab = scope.root(Value::from_object(ab_ptr));
+    let ta_ptr = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, byte_len)?;
     let ab_live = scope.get(h_ab);
     Ok((Value::from_object(ta_ptr), ab_live))
 }

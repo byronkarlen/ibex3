@@ -14,7 +14,9 @@ use crate::cell::{
     NativeFnCell, SmallValueArrayCell, StringExternalCell, StringInlineCell, WeakRefCell, align8,
     cell_byte_size, string_inline_size,
 };
-use crate::ept::{EPT_INDEX_MASK, EPT_KIND_STRING, ExternalPointerTable};
+use crate::ept::EPT_KIND_STRING;
+use crate::ept::ExternalPointerTable;
+pub use crate::external::{ExternalBacking, ExternalPayload};
 pub use crate::gc_telemetry::scan_cell_pointers;
 use crate::gc_telemetry::{HeapStats, PauseTelemetry, resolve_weak_refs_after_major};
 use ibex_value::{HeapPtr32, SmallValue};
@@ -36,14 +38,6 @@ impl core::fmt::Display for OutOfMemory {
 }
 
 impl std::error::Error for OutOfMemory {}
-
-/// Owned >16 KiB external allocation (strings, ArrayBuffers, large tables).
-pub struct ExternalPayload {
-    pub data: Box<[u8]>,
-    pub used_len: usize,
-    pub marked: bool,
-    pub live: bool,
-}
 
 pub use crate::gc_telemetry::HostArena;
 
@@ -68,10 +62,12 @@ pub struct Heap {
     remembered_charged_bytes: usize,
     /// External payloads tracked against the realm byte cap + O(1) slot freelist.
     pub(crate) externals: Vec<ExternalPayload>,
-    external_free: Vec<u32>,
-    external_gc_threshold: usize,
-    external_gc_bytes: usize,
-    external_bytes: usize,
+    pub(crate) external_free: Vec<u32>,
+    pub(crate) external_gc_threshold: usize,
+    pub(crate) external_gc_bytes: usize,
+    pub(crate) external_bytes: usize,
+    /// Host-shared read-only `Arc<[u8]>` bytes charged to `max_heap_bytes` without tripping `external_gc_bytes`.
+    pub(crate) shared_external_bytes: usize,
     /// Kernel-owned External Pointer Table (`LLP 0015` `T1b`) outside the guest VA cage.
     pub ept: ExternalPointerTable,
     /// Auxiliary realm memory charged to the unified cap (register stack, shape/IC tables, etc.).
@@ -148,6 +144,7 @@ impl Heap {
             external_gc_threshold: 4096,
             external_gc_bytes: (max_heap_bytes / 2).min(4 * 1024 * 1024),
             external_bytes: 0,
+            shared_external_bytes: 0,
             ept: ExternalPointerTable::new(),
             aux_bytes: 0,
             host_arena: None,
@@ -319,6 +316,7 @@ impl Heap {
             + nursery_used
             + old_used
             + self.external_bytes
+            + self.shared_external_bytes
             + arena_bytes
             + self.aux_bytes
     }
@@ -430,105 +428,6 @@ impl Heap {
         } else {
             None
         }
-    }
-
-    /// Allocate an external >16 KiB payload tracked against the realm cap,
-    /// triggering a major GC to sweep dead external buffers before failing with OOM
-    /// or letting dead large buffers inflate RSS past 24 MiB.
-    pub fn alloc_external_gc(
-        &mut self,
-        data: Box<[u8]>,
-        kind: u32,
-        roots: &mut dyn RootVisitor,
-    ) -> Result<(u32, u32), OutOfMemory> {
-        if self.is_poisoned() {
-            return Err(OutOfMemory);
-        }
-        let high_water = self.external_gc_bytes.min(self.max_heap_bytes / 2);
-        if self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes
-            || (self.external_bytes > 0
-                && self.external_bytes.saturating_add(data.len()) > high_water)
-            || (self.external_free.is_empty() && self.externals.len() >= self.external_gc_threshold)
-        {
-            self.collect_major(roots)?;
-        }
-        match self.alloc_external(data, kind) {
-            Ok(v) => Ok(v),
-            Err(OutOfMemory) => {
-                self.latch_oom();
-                Err(OutOfMemory)
-            }
-        }
-    }
-
-    /// Allocate an external >16 KiB payload tracked against the realm cap and register its EPT slot.
-    pub fn alloc_external(&mut self, mut data: Box<[u8]>, kind: u32) -> Result<(u32, u32), OutOfMemory> {
-        if self.is_poisoned() || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
-            return Err(OutOfMemory);
-        }
-        let len = data.len();
-        let ptr = data.as_mut_ptr();
-        self.external_bytes += len;
-        let id = if let Some(id) = self.external_free.pop() {
-            self.externals[id as usize] = ExternalPayload { data, used_len: len, marked: false, live: true };
-            id
-        } else {
-            let id = self.externals.len() as u32;
-            if id > EPT_INDEX_MASK {
-                self.external_bytes = self.external_bytes.saturating_sub(len);
-                return Err(OutOfMemory);
-            }
-            self.externals.push(ExternalPayload { data, used_len: len, marked: false, live: true });
-            id
-        };
-        let handle = self.ept.set_gc_entry(id, ptr, len, kind);
-        Ok((id, handle))
-    }
-
-    #[inline]
-    pub fn set_external_used(&mut self, id: u32, used_len: usize) {
-        if let Some(ext) = self.externals.get_mut(id as usize)
-            && ext.live
-            && used_len <= ext.data.len()
-        {
-            ext.used_len = used_len;
-        }
-    }
-
-    #[inline]
-    pub fn try_append_external_tail(
-        &mut self,
-        id: u32,
-        expected_used: usize,
-        add_bytes: usize,
-    ) -> Option<*mut u8> {
-        let ext = self.externals.get_mut(id as usize)?;
-        let new_used = expected_used.checked_add(add_bytes)?;
-        if ext.live && ext.used_len == expected_used && new_used <= ext.data.len() {
-            ext.used_len = new_used;
-            return Some(unsafe { ext.data.as_mut_ptr().add(expected_used) });
-        }
-        None
-    }
-
-    pub fn external_slice(&self, id: u32) -> Option<&[u8]> {
-        self.externals.get(id as usize).filter(|e| e.live).map(|e| &*e.data)
-    }
-
-    /// Deterministically release an owned external payload (e.g. on `ArrayBuffer` detach).
-    pub fn release_external(&mut self, id: u32) {
-        let _ = self.take_external(id);
-    }
-
-    /// Deterministically take ownership of an external payload without copying (e.g. `FrameBuffer::publish`).
-    pub fn take_external(&mut self, id: u32) -> Option<Box<[u8]>> {
-        let ext = self.externals.get_mut(id as usize).filter(|e| e.live)?;
-        self.external_bytes = self.external_bytes.saturating_sub(ext.data.len());
-        ext.live = false;
-        ext.marked = false;
-        self.ept.clear_gc_entry(id);
-        self.external_free.push(id);
-        Some(core::mem::replace(&mut ext.data, Box::new([])))
     }
 
     #[inline]
@@ -1060,15 +959,19 @@ impl Heap {
         }
 
         // Sweep unmarked external payloads, trim trailing dead slots, and rebuild O(1) freelist.
-        let (mut new_ext_bytes, mut live_count) = (0usize, 0usize);
+        let (mut new_ext_bytes, mut new_shared_bytes, mut live_count) = (0usize, 0usize, 0usize);
         for (i, ext) in self.externals.iter_mut().enumerate() {
             if ext.live && ext.marked {
-                new_ext_bytes += ext.data.len();
+                if ext.data.is_shared() {
+                    new_shared_bytes += ext.data.len();
+                } else {
+                    new_ext_bytes += ext.data.len();
+                }
                 live_count += 1;
             } else if ext.live {
                 ext.live = false;
                 ext.used_len = 0;
-                ext.data = Box::new([]);
+                ext.data = ExternalBacking::empty();
                 self.ept.clear_gc_entry(i as u32);
             }
         }
@@ -1079,6 +982,7 @@ impl Heap {
             if !ext.live { self.external_free.push(i as u32); }
         }
         self.external_bytes = new_ext_bytes;
+        self.shared_external_bytes = new_shared_bytes;
         self.external_gc_threshold = (live_count * 2).max(4096);
         self.external_gc_bytes = new_ext_bytes
             .saturating_mul(2)
@@ -1220,7 +1124,7 @@ impl Heap {
                 .ept
                 .resolve(ext.ept_handle, EPT_KIND_STRING)
                 .filter(|&(_, elen)| byte_len <= elen)
-                .map(|(p, _)| p as *const u8)
+                .map(|(p, _)| p)
                 .ok_or(OutOfMemory)?;
             let dst_off = if byte_len <= LARGE_PAYLOAD_THRESHOLD {
                 let sz = string_inline_size(byte_len);
@@ -1400,8 +1304,15 @@ impl Heap {
             return Err(OutOfMemory);
         }
         assert!((template.len() & 7) == 0 && (old_bytes.len() & 7) == 0, "snapshot regions must be 8-byte aligned");
-        let ext_bytes: usize = externals.iter().filter(|e| e.live).map(|e| e.data.len()).sum();
-        if template.len() + old_bytes.len() + ext_bytes > self.max_heap_bytes {
+        let (mut ext_bytes, mut shared_bytes) = (0usize, 0usize);
+        for e in externals.iter().filter(|e| e.live) {
+            if e.data.is_shared() {
+                shared_bytes += e.data.len();
+            } else {
+                ext_bytes += e.data.len();
+            }
+        }
+        if template.len() + old_bytes.len() + ext_bytes + shared_bytes > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
         unsafe {
@@ -1429,6 +1340,7 @@ impl Heap {
         self.external_gc_threshold = (live_ext * 2).max(4096);
         self.external_gc_bytes = (self.max_heap_bytes / 2).min(4 * 1024 * 1024);
         self.external_bytes = ext_bytes;
+        self.shared_external_bytes = shared_bytes;
         if let Some(src_start) = relocate_from {
             let src_end = src_start + old_bytes.len() as u32;
             let base = self.cage.base_ptr();

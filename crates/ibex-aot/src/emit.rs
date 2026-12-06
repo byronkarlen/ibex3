@@ -1109,15 +1109,20 @@ fn emit_call(
         let _ = writeln!(out, "              }}");
     }
     let _ = writeln!(out, "              }}");
-    if argc <= 3 {
+    if argc <= 4 {
         let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");
-        let _ = writeln!(out, "              uint64_t _nret = ETAG_UNDEFINED;");
-        if argc == 0 {
-            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), r{this_r}, NULL, 0u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+        let _ = writeln!(out, "              uint32_t _nbid = (uint32_t)(_cw0 >> 32); uint64_t _nret = ETAG_UNDEFINED;");
+        let arg_ptr = if argc == 0 {
+            "NULL"
         } else {
             let nvals: Vec<String> = (0..argc).map(|i| format!("r{}", (base as usize) + 2 + (i as usize))).collect();
             let _ = writeln!(out, "              uint64_t _na[{argc}] = {{ {} }};", nvals.join(", "));
-            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), r{this_r}, _na, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+            "_na"
+        };
+        let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
+        let _ = writeln!(out, "              else if ((_nbid >= 424u && _nbid <= 431u) || (_nbid >= 434u && _nbid <= 441u)) {{ if (ibex_try_call_dataview_fast(vm, cage, _nbid, r{this_r}, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
+        if argc <= 3 {
+            let _ = writeln!(out, "              else if (_nbid != 459u) {{ if (ibex_try_call_native_fast(vm, cage, _nbid, r{this_r}, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         }
     }
     let _ = writeln!(out, "          }}");
@@ -1253,15 +1258,20 @@ fn emit_direct_call(
         let _ = writeln!(out, "              }}");
     }
     let _ = writeln!(out, "              }}");
-    if argc <= 3 {
+    if argc <= 4 {
         let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");
-        let _ = writeln!(out, "              uint64_t _nret = ETAG_UNDEFINED;");
-        if argc == 0 {
-            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), _tv, NULL, 0u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+        let _ = writeln!(out, "              uint32_t _nbid = (uint32_t)(_cw0 >> 32); uint64_t _nret = ETAG_UNDEFINED;");
+        let arg_ptr = if argc == 0 {
+            "NULL"
         } else {
             let nvals: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
             let _ = writeln!(out, "              uint64_t _na[{argc}] = {{ {} }};", nvals.join(", "));
-            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), _tv, _na, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+            "_na"
+        };
+        let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
+        let _ = writeln!(out, "              else if ((_nbid >= 424u && _nbid <= 431u) || (_nbid >= 434u && _nbid <= 441u)) {{ if (ibex_try_call_dataview_fast(vm, cage, _nbid, _tv, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
+        if argc <= 3 {
+            let _ = writeln!(out, "              else if (_nbid != 459u) {{ if (ibex_try_call_native_fast(vm, cage, _nbid, _tv, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         }
     }
     let _ = writeln!(out, "          }}");

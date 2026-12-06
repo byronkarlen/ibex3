@@ -518,7 +518,7 @@ pub fn call_builtin(
                         .heap
                         .ept
                         .resolve(ept_handle, ibex_heap::EPT_KIND_STRING)
-                        .map(|(p, l)| (p as *const u8, byte_len.min(l)))
+                        .map(|(p, l)| (p, byte_len.min(l)))
                         .unwrap_or((core::ptr::NonNull::dangling().as_ptr(), 0));
                     let bytes = unsafe { core::slice::from_raw_parts(data_ptr, copy_len) };
                     let res = crate::json::json_parse_bytes(vm, bytes);

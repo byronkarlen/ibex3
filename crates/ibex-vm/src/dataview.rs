@@ -346,7 +346,37 @@ pub fn builtin_dataview_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value
     Ok(Value::from_object(dv))
 }
 
-fn view_byte_ptr_for_access(
+fn view_byte_ptr_ro(
+    vm: &mut Vm,
+    ab_ptr: HeapPtr32,
+    view_off: usize,
+    view_len: usize,
+    get_off: usize,
+    elem_size: usize,
+) -> Result<*const u8, Value> {
+    if is_ab_detached(vm, ab_ptr) {
+        return Err(vm.make_type_error("Cannot perform DataView operation on a detached ArrayBuffer"));
+    }
+    let end = get_off
+        .checked_add(elem_size)
+        .ok_or_else(|| vm.make_range_error("Offset is outside the bounds of the DataView"))?;
+    if end > view_len {
+        return Err(vm.make_range_error("Offset is outside the bounds of the DataView"));
+    }
+    let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
+    let Some((ab_dp, ab_ept_len)) = vm.heap.ept.resolve_buffer_ro(ab.ept_handle) else {
+        return Err(vm.make_type_error("Cannot perform DataView operation on a detached ArrayBuffer"));
+    };
+    let total_end = view_off
+        .checked_add(end)
+        .ok_or_else(|| vm.make_range_error("Offset is outside the bounds of the DataView"))?;
+    if total_end > (ab.header.extra as usize).min(ab_ept_len) {
+        return Err(vm.make_range_error("Offset is outside the bounds of the DataView"));
+    }
+    Ok(unsafe { ab_dp.add(view_off + get_off) })
+}
+
+fn view_byte_ptr_rw(
     vm: &mut Vm,
     ab_ptr: HeapPtr32,
     view_off: usize,
@@ -364,11 +394,10 @@ fn view_byte_ptr_for_access(
         return Err(vm.make_range_error("Offset is outside the bounds of the DataView"));
     }
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-    let Some((ab_dp, ab_ept_len)) = vm
-        .heap
-        .ept
-        .resolve(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER)
-    else {
+    let Some((ab_dp, ab_ept_len)) = vm.heap.ept.resolve_buffer_rw(ab.ept_handle) else {
+        if vm.heap.ept.is_readonly_buffer(ab.ept_handle) {
+            return Err(vm.make_type_error("Cannot modify read-only shared ArrayBuffer"));
+        }
         return Err(vm.make_type_error("Cannot perform DataView operation on a detached ArrayBuffer"));
     };
     let total_end = view_off
@@ -433,7 +462,7 @@ pub fn dispatch_dataview(
                 | BuiltinId::DataViewGetFloat32 => 4,
                 _ => 8,
             };
-            let ptr = view_byte_ptr_for_access(vm, ab_ptr, view_off, view_len, get_off, elem_size)
+            let ptr = view_byte_ptr_ro(vm, ab_ptr, view_off, view_len, get_off, elem_size)
                 .inspect_err(|_| vm.pop_roots(saved))?;
             vm.pop_roots(saved);
             match id {
@@ -523,7 +552,7 @@ pub fn dispatch_dataview(
                 | BuiltinId::DataViewSetFloat32 => 4,
                 _ => 8,
             };
-            let ptr = view_byte_ptr_for_access(vm, ab_ptr, view_off, view_len, set_off, elem_size)
+            let ptr = view_byte_ptr_rw(vm, ab_ptr, view_off, view_len, set_off, elem_size)
                 .inspect_err(|_| vm.pop_roots(saved))?;
             vm.pop_roots(saved);
             unsafe {

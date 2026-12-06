@@ -199,3 +199,64 @@ print(hotLoop(2000) + "|" + coldGlueB(coldGlueA(5)));
     assert!(!cold_a.compiled, "auto-select should skip cold non-loop coldGlueA");
     assert!(report.total_text_bytes <= 128 * 1024);
 }
+
+#[test]
+fn aot_dataview_float32_nan_and_detach_ubsan() {
+    let (dir, rt) = (TempDir::new("dv_f32"), ensure_aot_rt_lib());
+    let src = r##"
+function runDv() {
+  const ab = new ArrayBuffer(24 * 64);
+  const dv = new DataView(ab);
+  for (let i = 0; i < 64; i++) {
+    const o = i * 24;
+    dv.setUint32(o, i, true);
+    dv.setFloat32(o + 4, i * 0.5, true);
+    dv.setFloat32(o + 8, -i * 0.25, false);
+    dv.setFloat64(o + 12, i * 1.25, true);
+  }
+  let acc = 0;
+  for (let i = 0; i < 64; i++) {
+    const o = i * 24;
+    acc += dv.getUint32(o, true) + dv.getFloat32(o + 4, true) + dv.getFloat32(o + 8, false) + dv.getFloat64(o + 12, true);
+  }
+  // NaN-forging canonicalization check (signaling & PTAG_OBJECT bit patterns)
+  dv.setUint32(0, 0x7fc00001, true);
+  dv.setUint32(8, 0x00010008, true);
+  dv.setUint32(12, 0x7ffb0000, true);
+  const n1 = dv.getFloat32(0, true);
+  const n2 = dv.getFloat64(8, true);
+  const nanOk = (typeof n1 === "number") && Number.isNaN(n1) && (typeof n2 === "number") && Number.isNaN(n2);
+  // Warm PIC_DATAVIEW_BYTE_LEN, then detach via transfer()
+  let blSum = 0;
+  for (let i = 0; i < 16; i++) blSum += dv.byteLength;
+  ab.transfer();
+  let detThrew = 0;
+  try { void dv.byteLength; } catch (e) { if (e instanceof TypeError) detThrew = 1; }
+  return acc + "|" + nanOk + "|" + blSum + "|" + detThrew;
+}
+print(runDv());
+"##;
+    let ibc = compile_js(src);
+    let (interp_out, _) = run_interpreted(&ibc);
+    let bin = dir.path().join("dv_f32_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (args, gc_stress) in [(&[][..], false), (&[][..], true), (&["--step-fuel", "13"][..], false)] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}

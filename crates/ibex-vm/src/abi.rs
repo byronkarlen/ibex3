@@ -89,6 +89,36 @@ pub struct MegaGetEntry {
     pub pad: u32,
 }
 
+/// Fast leaf `CapTable` entry kinds (`LLP 0007.001` §2.2, lockstep with `dispatch_abi.h`).
+pub const CAP_FAST_NONE: u32 = 0;
+pub const CAP_FAST_F64_1: u32 = 1;
+pub const CAP_FAST_F64_2: u32 = 2;
+pub const CAP_FAST_F64_3: u32 = 3;
+pub const CAP_FAST_F64_4: u32 = 4;
+
+/// 24-byte kernel-owned C-ABI fast leaf entry mirrored in lockstep with `CapTable::callbacks`.
+///
+/// Cleared synchronously (`fn_ptr = null`, `gen_tag = 0`) on `CapTable::{revoke, revoke_all, sweep_unmarked, clear}`.
+///
+/// @ref LLP 0007.001#22-design-unified-capfastentry-inside-captable-no-new-builtinid — kernel CapFastEntry ABI
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct CapFastEntry {
+    pub fn_ptr: *const core::ffi::c_void,
+    pub ctx: *mut core::ffi::c_void,
+    pub kind_arity: u32,
+    pub gen_tag: u32,
+}
+
+impl CapFastEntry {
+    pub const EMPTY: Self = Self {
+        fn_ptr: core::ptr::null(),
+        ctx: core::ptr::null_mut(),
+        kind_arity: CAP_FAST_NONE,
+        gen_tag: 0,
+    };
+}
+
 /// 24-byte C-visible RegExp fast-path metadata entry (`kind`: 0=none, 1=single ASCII class,
 /// 2=anchored first-ASCII reject, 3=single ASCII literal byte).
 #[repr(C)]
@@ -411,6 +441,10 @@ pub struct VmState {
     pub arena_ept_entries: *const ibex_heap::EptEntry,
     pub ept_len: u32,
     pub arena_ept_len: u32,
+    /// Kernel-owned `CapTable` fast leaf entry mirror (`LLP 0007.001` §2.2).
+    pub cap_fast_entries: *const CapFastEntry,
+    pub num_cap_fast: u32,
+    pub cap_fast_pad: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -466,6 +500,8 @@ const _: () = {
     assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
     #[cfg(target_pointer_width = "64")]
     {
+        assert!(core::mem::size_of::<CapFastEntry>() == 24);
+        assert!(core::mem::offset_of!(ibex_heap::NativeFnCell, bound_cap) == 12);
         assert!(core::mem::size_of::<FuncExecMeta>() == 48);
         assert!(core::mem::offset_of!(FuncExecMeta, aot_fn) == 24);
         assert!(core::mem::size_of::<ObjTmplEntry>() == 24);

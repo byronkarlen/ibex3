@@ -160,9 +160,9 @@ pub struct Vm {
     pub regexps: RegExpCache,
     pub symbols: SymbolTable,
     pub state: StateBox,
-    pub by_val_get: Box<[ByValEntry; 256]>,
+    pub by_val_get: Box<[ByValEntry; 1024]>,
     pub by_val_put: Box<[ByValEntry; 256]>,
-    pub mega_get: Box<[crate::abi::MegaGetEntry; 1024]>,
+    pub mega_get: Box<[crate::abi::MegaGetEntry; 4096]>,
     pub priv_brand_cache: Box<[crate::abi::PrivBrandEntry; 64]>,
     pub obj_to_str_atoms: [u32; 8],
     pub modules: Vec<LoadedModule>,
@@ -253,9 +253,9 @@ impl Vm {
         let nursery_ptr = heap.nursery_ptr;
         let gc_stress = if heap.gc_stress { 1 } else { 0 };
 
-        let mut by_val_get = Box::new([ByValEntry::default(); 256]);
+        let mut by_val_get = Box::new([ByValEntry::default(); 1024]);
         let mut by_val_put = Box::new([ByValEntry::default(); 256]);
-        let mut mega_get = Box::new([crate::abi::MegaGetEntry::default(); 1024]);
+        let mut mega_get = Box::new([crate::abi::MegaGetEntry::default(); 4096]);
         let mut priv_brand_cache = Box::new([crate::abi::PrivBrandEntry::default(); 64]);
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
         let ascii_chars_ptr = ascii_chars.as_ptr();
@@ -336,6 +336,9 @@ impl Vm {
             arena_ept_entries: heap.ept.arena_raw_parts().0,
             ept_len: heap.ept.gc_raw_parts().1,
             arena_ept_len: heap.ept.arena_raw_parts().1,
+            cap_fast_entries: core::ptr::null(),
+            num_cap_fast: 0,
+            cap_fast_pad: 0,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -700,14 +703,9 @@ impl Vm {
         if self.heap.is_poisoned() {
             self.state.nursery_end = self.heap.nursery_ptr;
         } else {
-            let rem = self
-                .heap
-                .max_heap_bytes
-                .saturating_sub(self.heap.charged_bytes());
+            let rem = self.heap.max_heap_bytes.saturating_sub(self.heap.charged_bytes());
             self.state.nursery_end = self.heap.nursery_end.min(
-                self.heap
-                    .nursery_ptr
-                    .saturating_add(rem.min(u32::MAX as usize) as u32),
+                self.heap.nursery_ptr.saturating_add(rem.min(u32::MAX as usize) as u32),
             );
         }
         self.state.cage_base = self.heap.cage_base();
@@ -717,6 +715,7 @@ impl Vm {
         self.state.arena_ept_entries = arena_ept_entries;
         self.state.ept_len = ept_len;
         self.state.arena_ept_len = arena_ept_len;
+        self.sync_cap_fast_state();
         self.state.global_obj = self.roots.intrinsics.global_obj;
         self.state.object_proto = self.roots.intrinsics.object_proto;
         self.state.array_proto = self.roots.intrinsics.array_proto;
@@ -784,12 +783,12 @@ impl Vm {
         self.roots.atoms.try_intern(&mut self.heap, s)
     }
 
-    /// Populate the 1024-entry megamorphic `GetById` cache from a resolved `PicEntry`.
+    /// Populate the 4096-entry megamorphic `GetById` cache from a resolved `PicEntry`.
     #[inline]
     pub(crate) fn record_mega_get(&mut self, mod_str_id: u32, e: crate::abi::PicEntry) {
         if e.shape_id != 0 && (e.shape_id < 0xffffff00 || e.shape_id == crate::abi::SYNTH_SHAPE_STRING) {
             let mkey = (self.state.cur_module_id << 16) | mod_str_id;
-            let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023;
+            let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 4095;
             self.mega_get[h as usize] = crate::abi::MegaGetEntry {
                 shape_id: e.shape_id,
                 mod_key: mkey,

@@ -324,9 +324,11 @@ fn ta_copy_within(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value,
     }
     let count = end.saturating_sub(from).min(len.saturating_sub(to));
     if count > 0 && from != to {
+        crate::typed_array::require_typed_array_writable(scope.vm(), ptr)?;
         let es = typed_array_elem_size(kind);
         let max_end = (from.max(to) + count) * es;
-        if let Some(base_ptr) = crate::typed_array::ta_resolve_bytes(scope.vm_ref(), ta, 0, max_end)
+        let ta = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+        if let Some(base_ptr) = crate::typed_array::ta_resolve_bytes_rw(scope.vm_ref(), ta, 0, max_end)
         {
             unsafe {
                 core::ptr::copy(base_ptr.add(from * es), base_ptr.add(to * es), count * es);
@@ -395,7 +397,7 @@ pub(crate) fn sort_bigint_typed_array(
         let eff = len.min(typed_array_effective_len(vm, ta));
         let mut v = Vec::with_capacity(eff);
         for i in 0..eff {
-            let u = crate::typed_array::ta_resolve_bytes(vm, ta, i * 8, 8)
+            let u = crate::typed_array::ta_resolve_bytes_ro(vm, ta, i * 8, 8)
                 .map(|p| unsafe { core::ptr::read_unaligned(p as *const u64) })
                 .unwrap_or(0);
             v.push(u);
@@ -468,11 +470,12 @@ pub(crate) fn sort_bigint_typed_array(
     }
     let live_dst = scope.get(h_dst);
     let dst_ptr = live_dst.as_ptr().unwrap();
+    crate::typed_array::require_typed_array_writable(scope.vm(), dst_ptr)?;
     let ta = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(dst_ptr) as *const TypedArrayCell) };
     if !is_typed_array_detached(scope.vm_ref(), ta) {
         let eff = vals.len().min(typed_array_effective_len(scope.vm_ref(), ta));
         for (i, &u) in vals.iter().take(eff).enumerate() {
-            if let Some(p) = crate::typed_array::ta_resolve_bytes(scope.vm_ref(), ta, i * 8, 8) {
+            if let Some(p) = crate::typed_array::ta_resolve_bytes_rw(scope.vm_ref(), ta, i * 8, 8) {
                 unsafe { core::ptr::write_unaligned(p as *mut u64, u) };
             }
         }
@@ -486,6 +489,7 @@ fn ta_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value>
         return Err(vm.make_type_error("TypedArray.prototype.sort comparator is not a function"));
     }
     let (ptr, kind, len) = require_typed_array(vm, this_val, "sort")?;
+    crate::typed_array::require_typed_array_writable(vm, ptr)?;
     if matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64) {
         return sort_bigint_typed_array(vm, this_val, this_val, kind, len, cmp_fn);
     }
@@ -855,8 +859,11 @@ pub fn builtin_array_buffer_proto_op(
             let p_live = vm.root_at(saved).as_ptr().unwrap();
             vm.pop_roots(saved);
             let ab_mut = unsafe { &mut *(vm.heap.ptr_to_raw(p_live) as *mut ArrayBufferCell) };
-            let Some((ab_dp, ab_ept_len)) = vm.heap.ept.resolve(ab_mut.ept_handle, EPT_KIND_BUFFER)
+            let Some((ab_dp, ab_ept_len)) = vm.heap.ept.resolve_buffer_rw(ab_mut.ept_handle)
             else {
+                if vm.heap.ept.is_readonly_buffer(ab_mut.ept_handle) {
+                    return Err(vm.make_type_error("Cannot modify read-only shared ArrayBuffer"));
+                }
                 return Err(vm.make_type_error("Cannot resize a detached ArrayBuffer"));
             };
             let max_len = ab_mut.pad as usize;
@@ -923,8 +930,8 @@ pub fn builtin_array_buffer_proto_op(
                     let src_ab = &*(vm.heap.ptr_to_raw(src_ptr) as *const ArrayBufferCell);
                     let dst_ab = &*(vm.heap.ptr_to_raw(new_ab) as *const ArrayBufferCell);
                     if let (Some((sdp, slen)), Some((ddp, dlen))) = (
-                        vm.heap.ept.resolve(src_ab.ept_handle, EPT_KIND_BUFFER),
-                        vm.heap.ept.resolve(dst_ab.ept_handle, EPT_KIND_BUFFER),
+                        vm.heap.ept.resolve_buffer_ro(src_ab.ept_handle),
+                        vm.heap.ept.resolve_buffer_rw(dst_ab.ept_handle),
                     ) && copy_len <= slen
                         && copy_len <= dlen
                     {

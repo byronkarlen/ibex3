@@ -29,6 +29,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Embedded `dispatch_abi.h` shared verbatim with `ibex-vm`.
 pub const DISPATCH_ABI_H: &str = include_str!("../../ibex-vm/src/dispatch_abi.h");
+/// Embedded inline fast-path helpers (`CapFastEntry` + `DataView`) shared verbatim with `ibex-vm`.
+pub const DISPATCH_FAST_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_fast_inline.h");
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
 pub const IBEX_AOT_ABI_VERSION: u32 = 2;
@@ -88,8 +90,10 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
     if opts.embed_abi_header {
         out.push_str(DISPATCH_ABI_H);
         out.push('\n');
+        out.push_str(DISPATCH_FAST_INLINE_H);
+        out.push('\n');
     } else {
-        out.push_str("#include \"dispatch_abi.h\"\n\n");
+        out.push_str("#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n\n");
     }
 
     // Shared out-of-line helper wrappers used by large/cold functions to prevent

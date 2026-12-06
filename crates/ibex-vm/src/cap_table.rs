@@ -3,10 +3,13 @@
 //!
 //! @ref LLP 0006.005#3-unforgeable-attenuated-revocable-hostcap--generational-captable — generational CapTable & HostCap
 
+use crate::abi::CapFastEntry;
 use crate::builtins::BuiltinId;
 pub use crate::cap_table_core::{CapMeta, CapSlot, CapTableCore, DEFAULT_MAX_CAPS, RevocationEpoch};
+use crate::fast_host::make_cap_fast_entry;
 use crate::object::alloc_native_fn;
 use crate::vm::{Vm, VmError};
+use core::ffi::c_void;
 use ibex_heap::{CellHeader, CellKind, FLAG_FROZEN, FLAG_IMMUTABLE_PROTO, NativeFnCell};
 use ibex_value::{HostCap, Value};
 
@@ -30,6 +33,7 @@ pub(crate) enum CapHandler {
 pub struct CapTable {
     core: CapTableCore,
     callbacks: Vec<Option<CapHandler>>,
+    fast_entries: Vec<CapFastEntry>,
 }
 
 impl Default for CapTable {
@@ -43,7 +47,13 @@ impl CapTable {
         Self {
             core: CapTableCore::new(),
             callbacks: Vec::new(),
+            fast_entries: Vec::new(),
         }
+    }
+
+    #[inline(always)]
+    pub fn fast_raw_parts(&self) -> (*const CapFastEntry, u32) {
+        (self.fast_entries.as_ptr(), self.fast_entries.len() as u32)
     }
 
     #[inline]
@@ -83,7 +93,30 @@ impl CapTable {
     /// Mint a new generational capability slot holding `callback`, enforcing `max_caps`.
     pub fn try_mint(&mut self, callback: CapCallback) -> Option<(CapSlot, u16)> {
         let (handle, tag, is_new) = self.core.try_alloc_slot()?;
-        self.install_handler(handle.slot as usize, is_new, CapHandler::Fn(callback));
+        self.install_handler(
+            handle.slot as usize,
+            is_new,
+            CapHandler::Fn(callback),
+            CapFastEntry::EMPTY,
+        );
+        Some((handle, tag))
+    }
+
+    /// Mint a generational capability slot backed by BOTH a C-ABI fast leaf entry and an ES2024 fallback callback.
+    pub(crate) fn try_mint_with_fast(
+        &mut self,
+        callback: CapCallback,
+        fn_ptr: *const c_void,
+        ctx: *mut c_void,
+        kind_arity: u32,
+    ) -> Option<(CapSlot, u16)> {
+        let (handle, tag, is_new) = self.core.try_alloc_slot()?;
+        self.install_handler(
+            handle.slot as usize,
+            is_new,
+            CapHandler::Fn(callback),
+            make_cap_fast_entry(fn_ptr, ctx, kind_arity, tag),
+        );
         Some((handle, tag))
     }
 
@@ -91,38 +124,58 @@ impl CapTable {
     /// enforcing `max_caps`.
     pub fn try_mint_method(&mut self, callback: MethodCapCallback) -> Option<(CapSlot, u16)> {
         let (handle, tag, is_new) = self.core.try_alloc_slot()?;
-        self.install_handler(handle.slot as usize, is_new, CapHandler::Method(callback));
+        self.install_handler(
+            handle.slot as usize,
+            is_new,
+            CapHandler::Method(callback),
+            CapFastEntry::EMPTY,
+        );
         Some((handle, tag))
     }
 
     /// Mint a new generational capability slot holding `callback`.
     pub fn mint(&mut self, callback: CapCallback) -> (CapSlot, u16) {
         let (handle, tag, is_new) = self.core.alloc_slot_unchecked();
-        self.install_handler(handle.slot as usize, is_new, CapHandler::Fn(callback));
+        self.install_handler(
+            handle.slot as usize,
+            is_new,
+            CapHandler::Fn(callback),
+            CapFastEntry::EMPTY,
+        );
         (handle, tag)
     }
 
     /// Mint a new generational capability slot holding a receiver-aware `MethodCapCallback`.
     pub fn mint_method(&mut self, callback: MethodCapCallback) -> (CapSlot, u16) {
         let (handle, tag, is_new) = self.core.alloc_slot_unchecked();
-        self.install_handler(handle.slot as usize, is_new, CapHandler::Method(callback));
+        self.install_handler(
+            handle.slot as usize,
+            is_new,
+            CapHandler::Method(callback),
+            CapFastEntry::EMPTY,
+        );
         (handle, tag)
     }
 
-    fn install_handler(&mut self, idx: usize, is_new: bool, handler: CapHandler) {
+    fn install_handler(&mut self, idx: usize, is_new: bool, handler: CapHandler, fast: CapFastEntry) {
         if is_new {
             self.callbacks.push(Some(handler));
+            self.fast_entries.push(fast);
         } else {
             self.callbacks[idx] = Some(handler);
+            self.fast_entries[idx] = fast;
         }
     }
 
-    /// Synchronously revoke a single capability handle, immediately dropping its Rust callback.
+    /// Synchronously revoke a single capability handle, immediately dropping its Rust callback
+    /// and clearing its fast-leaf entry.
     pub fn revoke(&mut self, handle: CapSlot) -> bool {
         if !self.core.revoke(handle) {
             return false;
         }
-        self.callbacks[handle.slot as usize] = None;
+        let idx = handle.slot as usize;
+        self.callbacks[idx] = None;
+        self.fast_entries[idx] = CapFastEntry::EMPTY;
         true
     }
 
@@ -132,6 +185,7 @@ impl CapTable {
         for cb in &mut self.callbacks {
             *cb = None;
         }
+        self.fast_entries.fill(CapFastEntry::EMPTY);
         ep
     }
 
@@ -168,8 +222,10 @@ impl CapTable {
     /// Permanently retires slots once `generation == 65_535` so 16-bit `gen_tag` never wraps.
     pub(crate) fn sweep_unmarked(&mut self) -> usize {
         let callbacks = &mut self.callbacks;
+        let fast_entries = &mut self.fast_entries;
         self.core.sweep_unmarked_with(|idx| {
             callbacks[idx] = None;
+            fast_entries[idx] = CapFastEntry::EMPTY;
         })
     }
 
@@ -181,6 +237,7 @@ impl CapTable {
         for cb in &mut self.callbacks {
             *cb = None;
         }
+        self.fast_entries.fill(CapFastEntry::EMPTY);
     }
 
     /// Rebind a known prelude `CapSlot` at its exact `(slot, generation)` after a
@@ -216,8 +273,10 @@ impl CapTable {
         };
         if self.callbacks.len() < new_len {
             self.callbacks.resize_with(new_len, || None);
+            self.fast_entries.resize(new_len, CapFastEntry::EMPTY);
         }
         self.callbacks[handle.slot as usize] = Some(CapHandler::Fn(callback));
+        self.fast_entries[handle.slot as usize] = CapFastEntry::EMPTY;
         Ok(())
     }
 }
@@ -254,6 +313,7 @@ impl Vm {
             );
             (*nf).bound_cap = handle.slot;
         }
+        self.sync_cap_fast_state();
         Ok((Value::from_object(ptr), handle))
     }
 
@@ -283,6 +343,7 @@ impl Vm {
             );
             (*nf).bound_cap = handle.slot;
         }
+        self.sync_cap_fast_state();
         Ok((Value::from_object(ptr), handle))
     }
 
@@ -338,17 +399,30 @@ impl Vm {
         }
         let out = self.root_at(r_fn);
         self.pop_roots(r_proto);
+        self.sync_cap_fast_state();
         Ok((out, handle))
     }
 
     /// Synchronously revoke a single [`CapSlot`] capability.
     pub fn revoke_cap(&mut self, handle: CapSlot) -> bool {
-        self.roots.cap_table.revoke(handle)
+        let ok = self.roots.cap_table.revoke(handle);
+        self.sync_cap_fast_state();
+        ok
     }
 
     /// Synchronously revoke all live capabilities in this VM and advance the revocation epoch.
     pub fn revoke_all_caps(&mut self) -> RevocationEpoch {
-        self.roots.cap_table.revoke_all()
+        let ep = self.roots.cap_table.revoke_all();
+        self.sync_cap_fast_state();
+        ep
+    }
+
+    /// Mirror `CapTable::fast_entries` raw pointer and length into `VmState`.
+    #[inline(always)]
+    pub(crate) fn sync_cap_fast_state(&mut self) {
+        let (ptr, len) = self.roots.cap_table.fast_raw_parts();
+        self.state.cap_fast_entries = ptr;
+        self.state.num_cap_fast = len;
     }
 
     /// Check whether `handle` is still live and unrevoked.

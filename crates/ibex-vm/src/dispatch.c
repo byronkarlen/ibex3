@@ -12,6 +12,7 @@
  */
 
 #include "dispatch_abi.h"
+#include "dispatch_fast_inline.h"
 #include "ibex_isa_gen.h"
 
 /*
@@ -120,6 +121,7 @@ static __attribute__((noinline)) int ibex_try_getter_entry(
             }
         }
     } else if (kind == PIC_DATAVIEW_BYTE_LEN && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+        /* @ref LLP 0007.001#32-design — validate ArrayBuffer EPT liveness on PIC_DATAVIEW_BYTE_LEN */
         uint32_t meta; memcpy(&meta, obj, 4);
         if ((meta >> 16) >= 3u) {
             uint32_t sv0, sv2; memcpy(&sv0, obj + 16, 4); memcpy(&sv2, obj + 24, 4);
@@ -128,7 +130,8 @@ static __attribute__((noinline)) int ibex_try_getter_entry(
                 uint32_t ab_meta, ab_ept;
                 memcpy(&ab_meta, ab, 4);
                 memcpy(&ab_ept, ab + 16, 4);
-                if (ab_ept != 0u && (ab_meta & FLAG_AB_RESIZABLE) == 0u) {
+                const uint8_t *_ep; uint32_t _el;
+                if ((ab_meta & FLAG_AB_RESIZABLE) == 0u && ept_resolve_buffer_ro(vm, ab_ept, &_ep, &_el)) {
                     *out_val = unpack_sv(cage, sv2);
                     return 1;
                 }
@@ -167,9 +170,9 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
         if (ab_off != 0u && props == 0u) {
             const uint8_t *ab = cage + ab_off;
             uint32_t ab_meta, ab_h; memcpy(&ab_meta, ab, 4); memcpy(&ab_h, ab + 16, 4);
-            uint8_t *_ep; uint32_t _el;
+            const uint8_t *_ep; uint32_t _el;
             if ((ab_meta & 0xffu) == CELL_ARRAY_BUFFER && (ab_meta & FLAG_AB_RESIZABLE) == 0u
-                && ept_resolve(vm, ab_h, EPT_KIND_BUFFER, &_ep, &_el)) {
+                && ept_resolve_buffer_ro(vm, ab_h, &_ep, &_el)) {
                 synth = SYNTH_SHAPE_TYPED_ARRAY;
             }
         }
@@ -670,7 +673,19 @@ L_call_native_slow: {
         uint64_t nhdr; memcpy(&nhdr, nf, 8);
         if (__builtin_expect(((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN, 1)) {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
-            if (__builtin_expect((nbid == 131u || nbid == 132u) && (slow_this & PTAG_MASK) == PTAG_OBJECT, 0)) {
+            if (__builtin_expect(nbid == 7u, 0)) {
+                uint64_t nres = ETAG_UNDEFINED;
+                if (__builtin_expect(ibex_try_call_cap_fast(vm, nf, nhdr, slow_args, slow_argc, &nres), 1)) {
+                    regs[slow_dst] = nres;
+                    NEXT_AT(slow_ret_ip);
+                }
+            } else if (__builtin_expect((nbid >= 424u && nbid <= 431u) || (nbid >= 434u && nbid <= 441u), 0)) {
+                uint64_t nres = ETAG_UNDEFINED;
+                if (__builtin_expect(ibex_try_call_dataview_fast(vm, cage, nbid, slow_this, slow_args, slow_argc, &nres), 1)) {
+                    regs[slow_dst] = nres;
+                    NEXT_AT(slow_ret_ip);
+                }
+            } else if (__builtin_expect((nbid == 131u || nbid == 132u) && (slow_this & PTAG_MASK) == PTAG_OBJECT, 0)) {
                 CallFrame *fnxt = NULL; const uint8_t *fcode = NULL; uint64_t fres = ETAG_UNDEFINED;
                 int fk = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, slow_this, slow_args, slow_argc, nbid == 132u, &fnxt, &fcode, &fres);
                 if (fk == 1) {
@@ -686,7 +701,7 @@ L_call_native_slow: {
                     regs[slow_dst] = fres;
                     NEXT_AT(slow_ret_ip);
                 }
-            } else {
+            } else if (__builtin_expect(nbid != 459u, 1)) {
                 uint64_t nres = ETAG_UNDEFINED;
                 if (ibex_try_call_native_fast(vm, cage, nbid, slow_this, slow_args, slow_argc, &nres)) {
                     regs[slow_dst] = nres;

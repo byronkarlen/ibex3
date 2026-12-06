@@ -698,18 +698,13 @@ impl Vm {
                     let data = bytes.as_ref().to_vec().into_boxed_slice();
                     let used_len = data.len();
                     ExternalPayload {
-                        data,
+                        data: ibex_heap::ExternalBacking::Owned(data),
                         used_len,
                         marked: true,
                         live: true,
                     }
                 }
-                None => ExternalPayload {
-                    data: Box::new([]),
-                    used_len: 0,
-                    marked: false,
-                    live: false,
-                },
+                None => ExternalPayload::empty(),
             })
             .collect();
 

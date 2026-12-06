@@ -6,15 +6,17 @@
 pub mod cage;
 pub mod cell;
 pub mod ept;
+pub mod external;
 pub mod gc;
 pub mod gc_telemetry;
 
 pub use cage::HARDENED_VA_RESERVATION_BYTES;
 pub use ept::{
     EPT_ARENA_BIT, EPT_FLAG_BORROWED, EPT_GEN_MASK, EPT_GEN_SHIFT, EPT_INDEX_MASK,
-    EPT_KIND_BIGINT, EPT_KIND_BUFFER, EPT_KIND_EMPTY, EPT_KIND_STRING, EptEntry,
-    ExternalPointerTable,
+    EPT_KIND_BIGINT, EPT_KIND_BUFFER, EPT_KIND_BUFFER_RO, EPT_KIND_EMPTY, EPT_KIND_STRING,
+    EptEntry, ExternalPointerTable,
 };
+pub use external::{ExternalBacking, ExternalPayload};
 
 pub use cell::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
@@ -28,8 +30,8 @@ pub use cell::{
     double_array_size, object_size, string_inline_size, sv_array_size,
 };
 pub use gc::{
-    DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, ExternalPayload, Heap, HostArena,
-    LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, SlotVisitor, TEMPLATE_END,
+    DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, Heap, HostArena, LARGE_PAYLOAD_THRESHOLD,
+    OutOfMemory, RootVisitor, SlotVisitor, TEMPLATE_END,
 };
 pub use gc_telemetry::{GC_HIST_BUCKETS, HeapStats, pause_bucket_index, scan_cell_pointers};
 
