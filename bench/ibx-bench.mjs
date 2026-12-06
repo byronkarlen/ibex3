@@ -333,7 +333,7 @@ function makePts(n: i32): ValueArray<Point> {
 const PTS: ValueArray<Point> = makePts(8192);
 
 // @ibx:require(no-alloc, bounds-eliminated, no-indirect-call)
-export function dotAll(pts: ValueArray<Point>): f64 {
+function dotAll(pts: ValueArray<Point>): f64 {
     let sum: f64 = 0.0;
     for (let r = 0; r < 50; r++) {
         for (let i = 0; i < pts.length; i++) {
@@ -410,7 +410,7 @@ function makeOps(n: i32): ValueArray<Op> {
 const OPS: ValueArray<Op> = makeOps(65536);
 
 // @ibx:require(no-alloc, bounds-eliminated, no-indirect-call)
-export function evalOps(ops: ValueArray<Op>): f64 {
+function evalOps(ops: ValueArray<Op>): f64 {
     let acc: f64 = 0.0;
     for (let r = 0; r < 20; r++) {
         for (let i = 0; i < ops.length; i++) {

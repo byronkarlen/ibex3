@@ -659,7 +659,7 @@ export function dot(a: Float64Array, b: Float64Array): f64 {
     }
     return s;
 }
-export function main(): f64 {
+function main(): f64 {
     const a = new Float64Array(4);
     const b = new Float64Array(4);
     for (let i = 0; i < 4; i++) {

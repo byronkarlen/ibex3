@@ -208,6 +208,33 @@ impl Ty {
         matches!(self, Self::TypedArray(_) | Self::ValueArray(_))
     }
 
+    /// Pure-2A exported kernel parameter types (LLP 0017.001 §2.1):
+    /// strictly scalars + flat caller-owned buffer views (identical zero-GC ABI in C11 and JS).
+    #[inline]
+    pub const fn is_export_param(self) -> bool {
+        matches!(
+            self,
+            Self::Bool
+                | Self::I32
+                | Self::U32
+                | Self::F64
+                | Self::TypedArray(_)
+                | Self::BytesView
+                | Self::SlabView(_)
+                | Self::Error
+        )
+    }
+
+    /// Pure-2A exported kernel return types (LLP 0017.001 §2.1):
+    /// strictly scalars or `void` (never GC-allocating aggregates or newly allocated buffers).
+    #[inline]
+    pub const fn is_export_return(self) -> bool {
+        matches!(
+            self,
+            Self::Void | Self::Bool | Self::I32 | Self::U32 | Self::F64 | Self::Error
+        )
+    }
+
     pub fn display(self, arena: &TypeArena) -> String {
         match self {
             Self::Void => "void".into(),

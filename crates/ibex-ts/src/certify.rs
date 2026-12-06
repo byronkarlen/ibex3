@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::diag::{DiagBag, Diagnostic, push_json_str};
+use crate::certify_scan::*;
 use crate::ir::*;
 use crate::types::{FnId, Ty};
 
@@ -35,12 +36,15 @@ pub struct FnCertEntry {
     pub name: String,
     pub line: u32,
     pub col: u32,
+    pub exported: bool,
+    pub export_safe: bool,
     pub tier: &'static str,
     pub no_alloc: bool,
     pub bounds_eliminated: bool,
     pub no_indirect_call: bool,
     pub disjoint_buffers: bool,
     pub no_vm_boundary: bool,
+    pub entry_exclusivity_checks: usize,
     pub loops: Vec<LoopCertEntry>,
     pub notes: Vec<String>,
 }
@@ -65,16 +69,18 @@ impl CertReport {
         for f in &self.functions {
             let _ = writeln!(
                 out,
-                "  fn {} ({}:{}) [{}] no-alloc={} bounds-elim={} no-indirect={} disjoint={} no-vm={}",
+                "  fn {} ({}:{}) [{}|safe={}] no-alloc={} bounds-elim={} no-indirect={} disjoint={} no-vm={} excl={}",
                 f.name,
                 f.line,
                 f.col,
                 f.tier,
+                yes_no(f.export_safe),
                 yes_no(f.no_alloc),
                 yes_no(f.bounds_eliminated),
                 yes_no(f.no_indirect_call),
                 yes_no(f.disjoint_buffers),
                 yes_no(f.no_vm_boundary),
+                f.entry_exclusivity_checks,
             );
             for l in &f.loops {
                 let _ = writeln!(
@@ -115,15 +121,18 @@ impl CertReport {
             push_json_str(&mut out, &f.name);
             let _ = write!(
                 out,
-                ",\"line\":{},\"col\":{},\"tier\":\"{}\",\"noAlloc\":{},\"boundsEliminated\":{},\"noIndirectCall\":{},\"disjointBuffers\":{},\"noVmBoundary\":{},\"loops\":[",
+                ",\"line\":{},\"col\":{},\"exported\":{},\"exportSafe\":{},\"tier\":\"{}\",\"noAlloc\":{},\"boundsEliminated\":{},\"noIndirectCall\":{},\"disjointBuffers\":{},\"noVmBoundary\":{},\"entryExclusivityChecks\":{},\"loops\":[",
                 f.line,
                 f.col,
+                f.exported,
+                f.export_safe,
                 f.tier,
                 f.no_alloc,
                 f.bounds_eliminated,
                 f.no_indirect_call,
                 f.disjoint_buffers,
-                f.no_vm_boundary
+                f.no_vm_boundary,
+                f.entry_exclusivity_checks
             );
             for (li, l) in f.loops.iter().enumerate() {
                 if li > 0 {
@@ -186,13 +195,20 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
     let mut diags = DiagBag::new(&module.filename, src);
     let nf = module.functions.len();
 
-    // Step 1: Compute direct allocation & call graph across all functions.
+    // Step 1: Compute direct allocation, call graph, and transitive written buffer parameters.
     let mut direct_alloc = vec![false; nf];
     let mut direct_calls: Vec<Vec<FnId>> = vec![Vec::new(); nf];
+    let mut written_params: Vec<Vec<bool>> = module
+        .functions
+        .iter()
+        .map(|f| vec![false; f.params.len()])
+        .collect();
+    let mut param_forwards: Vec<Vec<(usize, FnId, usize)>> = vec![Vec::new(); nf];
     for (i, f) in module.functions.iter().enumerate() {
         scan_stmts_alloc_calls(&f.body, &mut direct_alloc[i], &mut direct_calls[i]);
+        scan_stmts_written_params(&f.body, &f.params, &mut written_params[i], &mut param_forwards[i]);
     }
-    // Fixed-point transitive closure for `may_alloc[fn]`.
+    // Fixed-point transitive closure for `may_alloc[fn]` and `written_params[fn][param_idx]`.
     let mut may_alloc = direct_alloc.clone();
     loop {
         let mut changed = false;
@@ -206,6 +222,15 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
                     }
                 }
             }
+            for &(p_idx, callee, callee_p_idx) in &param_forwards[i] {
+                if callee_p_idx < written_params[callee.0 as usize].len()
+                    && written_params[callee.0 as usize][callee_p_idx]
+                    && !written_params[i][p_idx]
+                {
+                    written_params[i][p_idx] = true;
+                    changed = true;
+                }
+            }
         }
         if !changed {
             break;
@@ -213,7 +238,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
     }
 
     // Step 2: Analyze every function and every counted loop, mutating `TypedIR` to mark
-    // proven-safe `unchecked = true` indexing and `LoopCert` hoisted guards.
+    // proven-safe `unchecked = true` indexing, entry exclusivity checks, and `LoopCert` guards.
     let global_tys: Vec<Ty> = module.globals.iter().map(|g| g.ty).collect();
     let mut fn_entries = Vec::with_capacity(nf);
 
@@ -228,11 +253,41 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             fn_notes.push("allocates buffer (`new TypedArray` / `new ValueArray` / `.push`) directly or via callee".into());
         }
 
+        // Compute entry-checked `&mut` exclusivity pairs on exported kernels (LLP 0017.001 §2.2):
+        // every written `TypedArray` parameter must not overlap ANY other buffer parameter in byte range.
+        let mut entry_exclusivity_pairs = Vec::new();
+        if func.exported {
+            let buf_params: Vec<(usize, LocalId, Ty)> = func
+                .params
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &lid)| {
+                    let ty = local_tys[lid.0 as usize];
+                    ty.is_buffer().then_some((idx, lid, ty))
+                })
+                .collect();
+            for &(m_idx, m_lid, m_ty) in &buf_params {
+                if matches!(m_ty, Ty::TypedArray(_)) && written_params[i][m_idx] {
+                    for &(_, o_lid, _) in &buf_params {
+                        if o_lid == m_lid {
+                            continue;
+                        }
+                        let pair = if m_lid < o_lid { (m_lid, o_lid) } else { (o_lid, m_lid) };
+                        if !entry_exclusivity_pairs.contains(&pair) {
+                            entry_exclusivity_pairs.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+        func.entry_exclusivity_pairs = entry_exclusivity_pairs.clone();
+
         certify_stmts(
             &mut func.body,
             &local_tys,
             &global_tys,
             &may_alloc,
+            &entry_exclusivity_pairs,
             &mut loops,
             &mut diags,
             strict,
@@ -242,13 +297,18 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         let all_loops_disjoint = loops.iter().all(|l| l.disjoint_buffers);
         let fn_req = func.req;
 
-        if (fn_req.no_alloc || strict) && !fn_no_alloc {
+        // Mandatory pure-2A export safety: every `export function` MUST be transitively `no-alloc` (LLP 0017.001 §2.1).
+        if (func.exported || fn_req.no_alloc || strict) && !fn_no_alloc {
             diags.error(
                 "IBX2001",
                 func.span,
-                format!("Function `{}` failed `no-alloc` certification", func.name),
-                "`no-alloc` requires zero heap allocations inside this function and its transitive callees.",
-                "Pre-allocate `TypedArray` / `ValueArray<T>` buffers outside the kernel and pass them as parameters.",
+                if func.exported {
+                    format!("Exported kernel `{}` failed mandatory `no-alloc` safety (LLP 0017.001 §2.1)", func.name)
+                } else {
+                    format!("Function `{}` failed `no-alloc` certification", func.name)
+                },
+                "Exported Ibex TS kernels must be strictly `no-alloc` (zero `new TypedArray`/`new ValueArray`/`.push` in transitive callees) to guarantee leak-free host-owned memory safety.",
+                "Pre-allocate caller-owned `TypedArray` buffers outside the kernel and pass them as parameters (keep test harnesses non-exported).",
             );
         }
         if fn_req.bounds_eliminated && !all_loops_bounds {
@@ -270,6 +330,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             );
         }
 
+        // Decouple memory safety (`export_safe = fn_no_alloc`) from `T0` optimization tier.
         let tier = if fn_no_alloc && all_loops_bounds && all_loops_disjoint {
             "T0"
         } else {
@@ -280,12 +341,15 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             name: func.name.clone(),
             line,
             col,
+            exported: func.exported,
+            export_safe: fn_no_alloc,
             tier,
             no_alloc: fn_no_alloc,
             bounds_eliminated: all_loops_bounds,
-            no_indirect_call: true, // Enforced unconditionally by v0.1 checker
+            no_indirect_call: true, // Enforced unconditionally by checker
             disjoint_buffers: all_loops_disjoint,
-            no_vm_boundary: true, // Enforced unconditionally by v0.1 checker
+            no_vm_boundary: true, // Enforced unconditionally by checker
+            entry_exclusivity_checks: entry_exclusivity_pairs.len(),
             loops,
             notes: fn_notes,
         });
@@ -300,11 +364,13 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn certify_stmts(
     stmts: &mut [Stmt],
     local_tys: &[Ty],
     global_tys: &[Ty],
     may_alloc: &[bool],
+    entry_exclusivity: &[(LocalId, LocalId)],
     loops: &mut Vec<LoopCertEntry>,
     diags: &mut DiagBag,
     strict: bool,
@@ -312,7 +378,16 @@ fn certify_stmts(
     for stmt in stmts {
         match stmt {
             Stmt::ForCounted(cf) => {
-                certify_counted_for(cf, local_tys, global_tys, may_alloc, loops, diags, strict);
+                certify_counted_for(
+                    cf,
+                    local_tys,
+                    global_tys,
+                    may_alloc,
+                    entry_exclusivity,
+                    loops,
+                    diags,
+                    strict,
+                );
             }
             Stmt::While { body, req, span, .. } => {
                 let (line, col) = diags.line_col(*span);
@@ -320,7 +395,16 @@ fn certify_stmts(
                 let mut calls = Vec::new();
                 scan_stmts_alloc_calls(body, &mut alloc, &mut calls);
                 let loop_no_alloc = !alloc && calls.iter().all(|c| !may_alloc[c.0 as usize]);
-                certify_stmts(body, local_tys, global_tys, may_alloc, loops, diags, strict);
+                certify_stmts(
+                    body,
+                    local_tys,
+                    global_tys,
+                    may_alloc,
+                    entry_exclusivity,
+                    loops,
+                    diags,
+                    strict,
+                );
                 let has_checked_idx = has_any_checked_indexing_stmts(body);
                 let loop_bounds_elim = !has_checked_idx;
                 let mut notes = Vec::new();
@@ -366,35 +450,91 @@ fn certify_stmts(
                 else_body,
                 ..
             } => {
-                certify_stmts(then_body, local_tys, global_tys, may_alloc, loops, diags, strict);
-                certify_stmts(else_body, local_tys, global_tys, may_alloc, loops, diags, strict);
+                certify_stmts(
+                    then_body,
+                    local_tys,
+                    global_tys,
+                    may_alloc,
+                    entry_exclusivity,
+                    loops,
+                    diags,
+                    strict,
+                );
+                certify_stmts(
+                    else_body,
+                    local_tys,
+                    global_tys,
+                    may_alloc,
+                    entry_exclusivity,
+                    loops,
+                    diags,
+                    strict,
+                );
             }
             Stmt::SwitchUnion {
                 arms, default_body, ..
             } => {
                 for a in arms {
-                    certify_stmts(&mut a.body, local_tys, global_tys, may_alloc, loops, diags, strict);
+                    certify_stmts(
+                        &mut a.body,
+                        local_tys,
+                        global_tys,
+                        may_alloc,
+                        entry_exclusivity,
+                        loops,
+                        diags,
+                        strict,
+                    );
                 }
-                certify_stmts(default_body, local_tys, global_tys, may_alloc, loops, diags, strict);
+                certify_stmts(
+                    default_body,
+                    local_tys,
+                    global_tys,
+                    may_alloc,
+                    entry_exclusivity,
+                    loops,
+                    diags,
+                    strict,
+                );
             }
             Stmt::SwitchInt {
                 arms, default_body, ..
             } => {
                 for (_, b) in arms {
-                    certify_stmts(b, local_tys, global_tys, may_alloc, loops, diags, strict);
+                    certify_stmts(
+                        b,
+                        local_tys,
+                        global_tys,
+                        may_alloc,
+                        entry_exclusivity,
+                        loops,
+                        diags,
+                        strict,
+                    );
                 }
-                certify_stmts(default_body, local_tys, global_tys, may_alloc, loops, diags, strict);
+                certify_stmts(
+                    default_body,
+                    local_tys,
+                    global_tys,
+                    may_alloc,
+                    entry_exclusivity,
+                    loops,
+                    diags,
+                    strict,
+                );
             }
             _ => {}
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn certify_counted_for(
     cf: &mut CountedFor,
     local_tys: &[Ty],
     global_tys: &[Ty],
     may_alloc: &[bool],
+    entry_exclusivity: &[(LocalId, LocalId)],
     loops: &mut Vec<LoopCertEntry>,
     diags: &mut DiagBag,
     strict: bool,
@@ -472,6 +612,7 @@ fn certify_counted_for(
         local_tys,
         global_tys,
         may_alloc,
+        entry_exclusivity,
         &mut child_loops,
         diags,
         strict,
@@ -508,7 +649,14 @@ fn certify_counted_for(
                     continue;
                 }
                 let o_ty = buf_ty(other, local_tys, global_tys);
-                if buffers_may_alias(w_ty, o_ty) {
+                let already_entry_guarded = match (w, other) {
+                    (BufRef::Local(a), BufRef::Local(b)) => {
+                        let p = if a < b { (a, b) } else { (b, a) };
+                        entry_exclusivity.contains(&p)
+                    }
+                    _ => false,
+                };
+                if !already_entry_guarded && buffers_may_alias(w_ty, o_ty) {
                     let pair = if w < other { (w, other) } else { (other, w) };
                     if !alias_guard_pairs.contains(&pair) {
                         alias_guard_pairs.push(pair);
@@ -581,666 +729,3 @@ fn certify_counted_for(
     loops.extend(child_loops);
 }
 
-fn buf_ty(b: BufRef, local_tys: &[Ty], global_tys: &[Ty]) -> Ty {
-    match b {
-        BufRef::Local(l) => local_tys[l.0 as usize],
-        BufRef::Global(g) => global_tys[g.0 as usize],
-    }
-}
-
-fn buffers_may_alias(a: Ty, b: Ty) -> bool {
-    a.is_buffer() && b.is_buffer()
-}
-
-fn expr_buf_ref(e: &Expr) -> Option<BufRef> {
-    match e.kind {
-        ExprKind::Local(l) => Some(BufRef::Local(l)),
-        ExprKind::Global(g) => Some(BufRef::Global(g)),
-        _ => None,
-    }
-}
-
-fn scan_stmts_alloc_calls(stmts: &[Stmt], alloc: &mut bool, calls: &mut Vec<FnId>) {
-    for s in stmts {
-        match s {
-            Stmt::Let { init, .. } | Stmt::Assign { value: init, .. } | Stmt::ExprStmt { expr: init, .. } => {
-                scan_expr_alloc_calls(init, alloc, calls);
-            }
-            Stmt::IndexAssign {
-                buf, index, value, ..
-            } => {
-                scan_expr_alloc_calls(buf, alloc, calls);
-                scan_expr_alloc_calls(index, alloc, calls);
-                scan_expr_alloc_calls(value, alloc, calls);
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                scan_expr_alloc_calls(cond, alloc, calls);
-                scan_stmts_alloc_calls(then_body, alloc, calls);
-                scan_stmts_alloc_calls(else_body, alloc, calls);
-            }
-            Stmt::While { cond, body, .. } => {
-                scan_expr_alloc_calls(cond, alloc, calls);
-                scan_stmts_alloc_calls(body, alloc, calls);
-            }
-            Stmt::ForCounted(cf) => {
-                scan_expr_alloc_calls(&cf.init, alloc, calls);
-                scan_expr_alloc_calls(&cf.limit, alloc, calls);
-                scan_stmts_alloc_calls(&cf.body, alloc, calls);
-            }
-            Stmt::SwitchUnion {
-                arms, default_body, ..
-            } => {
-                for a in arms {
-                    scan_stmts_alloc_calls(&a.body, alloc, calls);
-                }
-                scan_stmts_alloc_calls(default_body, alloc, calls);
-            }
-            Stmt::SwitchInt {
-                scrutinee,
-                arms,
-                default_body,
-                ..
-            } => {
-                scan_expr_alloc_calls(scrutinee, alloc, calls);
-                for (_, b) in arms {
-                    scan_stmts_alloc_calls(b, alloc, calls);
-                }
-                scan_stmts_alloc_calls(default_body, alloc, calls);
-            }
-            Stmt::Return { value: Some(v), .. } => scan_expr_alloc_calls(v, alloc, calls),
-            Stmt::Print { args, .. } => {
-                for a in args {
-                    scan_expr_alloc_calls(a, alloc, calls);
-                }
-            }
-            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
-        }
-    }
-}
-
-fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<FnId>) {
-    match &e.kind {
-        ExprKind::NewTypedArray { len, .. } => {
-            *alloc = true;
-            scan_expr_alloc_calls(len, alloc, calls);
-        }
-        ExprKind::NewValueArray { initial_cap, .. } => {
-            *alloc = true;
-            scan_expr_alloc_calls(initial_cap, alloc, calls);
-        }
-        ExprKind::ValueArrayPush { arr, value } => {
-            *alloc = true;
-            scan_expr_alloc_calls(arr, alloc, calls);
-            scan_expr_alloc_calls(value, alloc, calls);
-        }
-        ExprKind::Call { callee, args } => {
-            calls.push(*callee);
-            for a in args {
-                scan_expr_alloc_calls(a, alloc, calls);
-            }
-        }
-        ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
-            scan_expr_alloc_calls(left, alloc, calls);
-            scan_expr_alloc_calls(right, alloc, calls);
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. } => scan_expr_alloc_calls(arg, alloc, calls),
-        ExprKind::Math { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
-            for a in args {
-                scan_expr_alloc_calls(a, alloc, calls);
-            }
-        }
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            scan_expr_alloc_calls(cond, alloc, calls);
-            scan_expr_alloc_calls(then_expr, alloc, calls);
-            scan_expr_alloc_calls(else_expr, alloc, calls);
-        }
-        ExprKind::IndexGet { buf, index, .. }
-        | ExprKind::SlabAtField {
-            slab: buf, index, ..
-        }
-        | ExprKind::SlabRowRev {
-            slab: buf, index, ..
-        } => {
-            scan_expr_alloc_calls(buf, alloc, calls);
-            scan_expr_alloc_calls(index, alloc, calls);
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_loop_body(
-    stmts: &[Stmt],
-    iv: LocalId,
-    mutated_locals: &mut BTreeSet<LocalId>,
-    pushed_bufs: &mut BTreeSet<BufRef>,
-    read_bufs: &mut BTreeSet<BufRef>,
-    written_bufs: &mut BTreeSet<BufRef>,
-    iv_indexed_bufs: &mut BTreeSet<BufRef>,
-    non_iv_indexed: &mut bool,
-) {
-    for s in stmts {
-        match s {
-            Stmt::Let { init, .. } => scan_loop_expr(
-                init,
-                iv,
-                pushed_bufs,
-                read_bufs,
-                iv_indexed_bufs,
-                non_iv_indexed,
-            ),
-            Stmt::Assign { local, value, .. } => {
-                mutated_locals.insert(*local);
-                scan_loop_expr(
-                    value,
-                    iv,
-                    pushed_bufs,
-                    read_bufs,
-                    iv_indexed_bufs,
-                    non_iv_indexed,
-                );
-            }
-            Stmt::IndexAssign {
-                buf, index, value, ..
-            } => {
-                if let Some(bref) = expr_buf_ref(buf) {
-                    written_bufs.insert(bref);
-                    if matches!(index.kind, ExprKind::Local(l) if l == iv) {
-                        iv_indexed_bufs.insert(bref);
-                    } else {
-                        *non_iv_indexed = true;
-                    }
-                } else {
-                    *non_iv_indexed = true;
-                }
-                scan_loop_expr(index, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-                scan_loop_expr(value, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                scan_loop_expr(cond, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-                scan_loop_body(
-                    then_body,
-                    iv,
-                    mutated_locals,
-                    pushed_bufs,
-                    read_bufs,
-                    written_bufs,
-                    iv_indexed_bufs,
-                    non_iv_indexed,
-                );
-                scan_loop_body(
-                    else_body,
-                    iv,
-                    mutated_locals,
-                    pushed_bufs,
-                    read_bufs,
-                    written_bufs,
-                    iv_indexed_bufs,
-                    non_iv_indexed,
-                );
-            }
-            Stmt::While { cond, body, .. } => {
-                scan_loop_expr(cond, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-                scan_loop_body(
-                    body,
-                    iv,
-                    mutated_locals,
-                    pushed_bufs,
-                    read_bufs,
-                    written_bufs,
-                    iv_indexed_bufs,
-                    non_iv_indexed,
-                );
-            }
-            Stmt::ForCounted(inner) => {
-                scan_loop_expr(&inner.init, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-                scan_loop_expr(&inner.limit, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-                scan_loop_body(
-                    &inner.body,
-                    iv,
-                    mutated_locals,
-                    pushed_bufs,
-                    read_bufs,
-                    written_bufs,
-                    iv_indexed_bufs,
-                    non_iv_indexed,
-                );
-            }
-            Stmt::SwitchUnion {
-                arms, default_body, ..
-            } => {
-                for a in arms {
-                    scan_loop_body(
-                        &a.body,
-                        iv,
-                        mutated_locals,
-                        pushed_bufs,
-                        read_bufs,
-                        written_bufs,
-                        iv_indexed_bufs,
-                        non_iv_indexed,
-                    );
-                }
-                scan_loop_body(
-                    default_body,
-                    iv,
-                    mutated_locals,
-                    pushed_bufs,
-                    read_bufs,
-                    written_bufs,
-                    iv_indexed_bufs,
-                    non_iv_indexed,
-                );
-            }
-            Stmt::SwitchInt {
-                scrutinee,
-                arms,
-                default_body,
-                ..
-            } => {
-                scan_loop_expr(scrutinee, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-                for (_, b) in arms {
-                    scan_loop_body(
-                        b,
-                        iv,
-                        mutated_locals,
-                        pushed_bufs,
-                        read_bufs,
-                        written_bufs,
-                        iv_indexed_bufs,
-                        non_iv_indexed,
-                    );
-                }
-                scan_loop_body(
-                    default_body,
-                    iv,
-                    mutated_locals,
-                    pushed_bufs,
-                    read_bufs,
-                    written_bufs,
-                    iv_indexed_bufs,
-                    non_iv_indexed,
-                );
-            }
-            Stmt::Return { value: Some(e), .. } | Stmt::ExprStmt { expr: e, .. } => {
-                scan_loop_expr(e, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-            }
-            Stmt::Print { args, .. } => {
-                for a in args {
-                    scan_loop_expr(a, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn scan_loop_expr(
-    e: &Expr,
-    iv: LocalId,
-    pushed_bufs: &mut BTreeSet<BufRef>,
-    read_bufs: &mut BTreeSet<BufRef>,
-    iv_indexed_bufs: &mut BTreeSet<BufRef>,
-    non_iv_indexed: &mut bool,
-) {
-    match &e.kind {
-        ExprKind::IndexGet { buf, index, .. }
-        | ExprKind::SlabAtField {
-            slab: buf, index, ..
-        }
-        | ExprKind::SlabRowRev {
-            slab: buf, index, ..
-        } => {
-            if let Some(bref) = expr_buf_ref(buf) {
-                read_bufs.insert(bref);
-                if matches!(index.kind, ExprKind::Local(l) if l == iv) {
-                    iv_indexed_bufs.insert(bref);
-                } else {
-                    *non_iv_indexed = true;
-                }
-            } else {
-                *non_iv_indexed = true;
-            }
-            scan_loop_expr(index, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-        }
-        ExprKind::ValueArrayPush { arr, value } => {
-            if let Some(bref) = expr_buf_ref(arr) {
-                pushed_bufs.insert(bref);
-            }
-            scan_loop_expr(value, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-        }
-        ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
-            scan_loop_expr(left, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-            scan_loop_expr(right, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray {
-            initial_cap: arg, ..
-        } => scan_loop_expr(arg, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed),
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
-            for a in args {
-                scan_loop_expr(a, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-            }
-        }
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            scan_loop_expr(cond, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-            scan_loop_expr(then_expr, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-            scan_loop_expr(else_expr, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
-        }
-        _ => {}
-    }
-}
-
-fn mark_unchecked_in_stmts(stmts: &mut [Stmt], iv: LocalId, hoisted: &BTreeSet<BufRef>) {
-    for s in stmts {
-        match s {
-            Stmt::Let { init, .. }
-            | Stmt::Assign { value: init, .. }
-            | Stmt::ExprStmt { expr: init, .. } => mark_unchecked_in_expr(init, iv, hoisted),
-            Stmt::IndexAssign {
-                buf,
-                index,
-                value,
-                unchecked,
-                ..
-            } => {
-                if let Some(bref) = expr_buf_ref(buf)
-                    && hoisted.contains(&bref) && matches!(index.kind, ExprKind::Local(l) if l == iv) {
-                        *unchecked = true;
-                    }
-                mark_unchecked_in_expr(index, iv, hoisted);
-                mark_unchecked_in_expr(value, iv, hoisted);
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                mark_unchecked_in_expr(cond, iv, hoisted);
-                mark_unchecked_in_stmts(then_body, iv, hoisted);
-                mark_unchecked_in_stmts(else_body, iv, hoisted);
-            }
-            Stmt::While { cond, body, .. } => {
-                mark_unchecked_in_expr(cond, iv, hoisted);
-                mark_unchecked_in_stmts(body, iv, hoisted);
-            }
-            Stmt::ForCounted(inner) => {
-                mark_unchecked_in_expr(&mut inner.init, iv, hoisted);
-                mark_unchecked_in_expr(&mut inner.limit, iv, hoisted);
-                // Do not shadow iv inside nested loop if same LocalId (unique by construction).
-                mark_unchecked_in_stmts(&mut inner.body, iv, hoisted);
-            }
-            Stmt::SwitchUnion {
-                arms, default_body, ..
-            } => {
-                for a in arms {
-                    mark_unchecked_in_stmts(&mut a.body, iv, hoisted);
-                }
-                mark_unchecked_in_stmts(default_body, iv, hoisted);
-            }
-            Stmt::SwitchInt {
-                scrutinee,
-                arms,
-                default_body,
-                ..
-            } => {
-                mark_unchecked_in_expr(scrutinee, iv, hoisted);
-                for (_, b) in arms {
-                    mark_unchecked_in_stmts(b, iv, hoisted);
-                }
-                mark_unchecked_in_stmts(default_body, iv, hoisted);
-            }
-            Stmt::Return { value: Some(v), .. } => mark_unchecked_in_expr(v, iv, hoisted),
-            Stmt::Print { args, .. } => {
-                for a in args {
-                    mark_unchecked_in_expr(a, iv, hoisted);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn mark_unchecked_in_expr(e: &mut Expr, iv: LocalId, hoisted: &BTreeSet<BufRef>) {
-    match &mut e.kind {
-        ExprKind::IndexGet {
-            buf,
-            index,
-            unchecked,
-        }
-        | ExprKind::SlabAtField {
-            slab: buf,
-            index,
-            unchecked,
-            ..
-        }
-        | ExprKind::SlabRowRev {
-            slab: buf,
-            index,
-            unchecked,
-        } => {
-            if let Some(bref) = expr_buf_ref(buf)
-                && hoisted.contains(&bref) && matches!(index.kind, ExprKind::Local(l) if l == iv) {
-                    *unchecked = true;
-                }
-            mark_unchecked_in_expr(index, iv, hoisted);
-        }
-        ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
-            mark_unchecked_in_expr(left, iv, hoisted);
-            mark_unchecked_in_expr(right, iv, hoisted);
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray {
-            initial_cap: arg, ..
-        } => mark_unchecked_in_expr(arg, iv, hoisted),
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
-            for a in args {
-                mark_unchecked_in_expr(a, iv, hoisted);
-            }
-        }
-        ExprKind::ValueArrayPush { arr, value } => {
-            mark_unchecked_in_expr(arr, iv, hoisted);
-            mark_unchecked_in_expr(value, iv, hoisted);
-        }
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            mark_unchecked_in_expr(cond, iv, hoisted);
-            mark_unchecked_in_expr(then_expr, iv, hoisted);
-            mark_unchecked_in_expr(else_expr, iv, hoisted);
-        }
-        _ => {}
-    }
-}
-
-fn has_any_checked_indexing_stmts(stmts: &[Stmt]) -> bool {
-    for s in stmts {
-        match s {
-            Stmt::Let { init, .. }
-            | Stmt::Assign { value: init, .. }
-            | Stmt::ExprStmt { expr: init, .. } => {
-                if has_any_checked_indexing_expr(init) {
-                    return true;
-                }
-            }
-            Stmt::IndexAssign {
-                buf,
-                index,
-                value,
-                unchecked,
-                ..
-            } => {
-                if !*unchecked
-                    || has_any_checked_indexing_expr(buf)
-                    || has_any_checked_indexing_expr(index)
-                    || has_any_checked_indexing_expr(value)
-                {
-                    return true;
-                }
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                if has_any_checked_indexing_expr(cond)
-                    || has_any_checked_indexing_stmts(then_body)
-                    || has_any_checked_indexing_stmts(else_body)
-                {
-                    return true;
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                if has_any_checked_indexing_expr(cond) || has_any_checked_indexing_stmts(body) {
-                    return true;
-                }
-            }
-            Stmt::ForCounted(cf) => {
-                if has_any_checked_indexing_expr(&cf.init)
-                    || has_any_checked_indexing_expr(&cf.limit)
-                    || has_any_checked_indexing_stmts(&cf.body)
-                {
-                    return true;
-                }
-            }
-            Stmt::SwitchUnion {
-                arms, default_body, ..
-            } => {
-                if arms.iter().any(|a| has_any_checked_indexing_stmts(&a.body))
-                    || has_any_checked_indexing_stmts(default_body)
-                {
-                    return true;
-                }
-            }
-            Stmt::SwitchInt {
-                scrutinee,
-                arms,
-                default_body,
-                ..
-            } => {
-                if has_any_checked_indexing_expr(scrutinee)
-                    || arms.iter().any(|(_, b)| has_any_checked_indexing_stmts(b))
-                    || has_any_checked_indexing_stmts(default_body)
-                {
-                    return true;
-                }
-            }
-            Stmt::Return { value: Some(v), .. } if has_any_checked_indexing_expr(v) => {
-                return true;
-            }
-            Stmt::Print { args, .. } if args.iter().any(has_any_checked_indexing_expr) => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn has_any_checked_indexing_expr(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::IndexGet {
-            buf,
-            index,
-            unchecked,
-        }
-        | ExprKind::SlabAtField {
-            slab: buf,
-            index,
-            unchecked,
-            ..
-        }
-        | ExprKind::SlabRowRev {
-            slab: buf,
-            index,
-            unchecked,
-        } => {
-            !*unchecked
-                || has_any_checked_indexing_expr(buf)
-                || has_any_checked_indexing_expr(index)
-        }
-        ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
-            has_any_checked_indexing_expr(left) || has_any_checked_indexing_expr(right)
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray {
-            initial_cap: arg, ..
-        } => has_any_checked_indexing_expr(arg),
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
-            args.iter().any(has_any_checked_indexing_expr)
-        }
-        ExprKind::ValueArrayPush { arr, value } => {
-            has_any_checked_indexing_expr(arr) || has_any_checked_indexing_expr(value)
-        }
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            has_any_checked_indexing_expr(cond)
-                || has_any_checked_indexing_expr(then_expr)
-                || has_any_checked_indexing_expr(else_expr)
-        }
-        _ => false,
-    }
-}

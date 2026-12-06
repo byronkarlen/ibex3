@@ -28,6 +28,7 @@ struct UsedHelpers {
     open_slab: bool,
     trap: bool,
     checked_get: bool,
+    check_disjoint: bool,
 }
 
 /// Emit clean, zero-runtime ES module JavaScript from `TypedIR`.
@@ -65,6 +66,17 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             let _ = write!(body, "{}", js_local_name(func, pid));
         }
         body.push_str(") {\n");
+        if !func.entry_exclusivity_pairs.is_empty() {
+            used.check_disjoint = true;
+            for &(a, b) in &func.entry_exclusivity_pairs {
+                let _ = writeln!(
+                    body,
+                    "  __ibxCheckDisjoint({}, {});",
+                    js_local_name(func, a),
+                    js_local_name(func, b)
+                );
+            }
+        }
         let mut e = JsEmitter {
             module,
             func,
@@ -103,11 +115,16 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
 }
 
 fn emit_helpers(u: &UsedHelpers, out: &mut String) {
-    if u.trap || u.checked_get {
+    if u.trap || u.checked_get || u.check_disjoint {
         out.push_str("function __ibxTrap(m) { throw new RangeError(\"ibex-ts trap: \" + m); }\n");
     }
     if u.checked_get {
         out.push_str("function __ibxGet(b, i) { if (i < 0 || i >= b.length) __ibxTrap(\"index out of bounds\"); return b[i]; }\n");
+    }
+    if u.check_disjoint {
+        out.push_str(
+            "function __ibxCheckDisjoint(a, b) { const ab = a._buf || a.buffer, bb = b._buf || b.buffer; if (ab !== bb) return; const as = a._buf ? a._start : a.byteOffset, ae = a._buf ? a._end : as + a.byteLength, bs = b._buf ? b._start : b.byteOffset, be = b._buf ? b._end : bs + b.byteLength; if (as < be && bs < ae) __ibxTrap(\"aliased mutable buffer\"); }\n",
+        );
     }
     if u.idiv {
         out.push_str("function __ibxIdiv(a, b) { return b === 0 ? 0 : ((a / b) | 0); }\n");
@@ -139,6 +156,9 @@ fn emit_helpers(u: &UsedHelpers, out: &mut String) {
   return {
     length: rowCount,
     stride,
+    _buf: bytes.buffer,
+    _start: bytes.byteOffset,
+    _end: bytes.byteOffset + bytes.byteLength,
     _f64: new Float64Array(bytes.buffer, base, rowsBytes >>> 3),
     _i32: new Int32Array(bytes.buffer, base, rowsBytes >>> 2),
     _u32: new Uint32Array(bytes.buffer, base, rowsBytes >>> 2),
@@ -161,6 +181,7 @@ fn empty_fn() -> Function {
         locals: Vec::new(),
         body: Vec::new(),
         req: CertReq::default(),
+        entry_exclusivity_pairs: Vec::new(),
         span: 0,
     }
 }

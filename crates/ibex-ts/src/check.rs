@@ -934,6 +934,18 @@ impl Checker {
                     Ty::Error
                 }
             };
+            if exported && !pty.is_export_param() {
+                self.diags.error(
+                    "IBX1014",
+                    p.span.start,
+                    format!(
+                        "Exported kernel parameter `{pname}` of `{name}` cannot have type `{}` (LLP 0017.001 §2.1)",
+                        pty.display(&self.types)
+                    ),
+                    "Exported kernel ABIs allow only scalars and flat caller-owned buffer views (`TypedArray`, `BytesView`, `SlabView<Row>`) so C11 and JS share one zero-GC representation.",
+                    "Pass caller-owned `TypedArray`s or `SlabView<Row>` instead of `Value<T>` structs/unions or `ValueArray<T>` across exports.",
+                );
+            }
             params.push((pname, psym, pty, p.span.start));
         }
         let ret_ty = match &f.return_type {
@@ -949,6 +961,18 @@ impl Checker {
                 Ty::Error
             }
         };
+        if exported && !ret_ty.is_export_return() {
+            self.diags.error(
+                "IBX1014",
+                f.span.start,
+                format!(
+                    "Exported kernel `{name}` cannot return `{}` (LLP 0017.001 §2.1)",
+                    ret_ty.display(&self.types)
+                ),
+                "Returning aggregate `Value<T>` structs/unions or buffers allocates on the JS heap and breaks cross-target zero-GC parity.",
+                "Write aggregate results into caller-owned buffer parameters and return a scalar (e.g., `i32`, `u32`, `f64`, or `void`).",
+            );
+        }
         let req = self.req_for_span(decl_span);
         let fn_id = FnId(self.fn_sigs.len() as u32);
         self.fn_by_sym.insert(sym, fn_id);
@@ -1053,6 +1077,7 @@ impl Checker {
             locals: ctx.locals,
             body,
             req: sig.req,
+            entry_exclusivity_pairs: Vec::new(),
             span: sig.span,
         }
     }

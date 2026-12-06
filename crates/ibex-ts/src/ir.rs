@@ -66,6 +66,9 @@ pub struct Function {
     pub locals: Vec<LocalDecl>,
     pub body: Vec<Stmt>,
     pub req: CertReq,
+    /// Entry-time `&mut` buffer exclusivity pairs `(mut_param, other_buf_param)` populated by `certify.rs`
+    /// and enforced identically at function entry in C11 and JS (LLP 0017.001 §2.2).
+    pub entry_exclusivity_pairs: Vec<(LocalId, LocalId)>,
     pub span: u32,
 }
 

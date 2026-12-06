@@ -249,6 +249,7 @@ fn emit_fn_prototypes(module: &Module, opts: &CEmitOptions, out: &mut String) {
         locals: Vec::new(),
         body: Vec::new(),
         req: CertReq::default(),
+        entry_exclusivity_pairs: Vec::new(),
         span: 0,
     };
     let mut fe = FnCEmitter {
@@ -314,8 +315,41 @@ impl<'a> FnCEmitter<'a> {
     fn emit_fn(&mut self) {
         emit_fn_signature(self.module, self.func, &self.opts.symbol_prefix, self.out);
         self.out.push_str(" {\n");
+        // Entry-checked `&mut` buffer exclusivity (LLP 0017.001 §2.2): traps identically in C11 & JS
+        // on any byte-range overlap between a mutable buffer parameter and any other buffer parameter.
+        for &(a, b) in &self.func.entry_exclusivity_pairs {
+            self.emit_byte_exclusivity_guard(a, b);
+        }
         self.emit_stmts(&self.func.body);
         self.out.push_str("}\n\n");
+    }
+
+    fn emit_byte_exclusivity_guard(&mut self, a: LocalId, b: LocalId) {
+        let a_ty = self.func.locals[a.0 as usize].ty;
+        let b_ty = self.func.locals[b.0 as usize].ty;
+        let ae = format!("l_{}", a.0);
+        let be = format!("l_{}", b.0);
+        let (as0, ae0) = buf_byte_range(a_ty, &ae);
+        let (bs0, be0) = buf_byte_range(b_ty, &be);
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "if ((uintptr_t)({as0}) < (uintptr_t)({be0}) && (uintptr_t)({bs0}) < (uintptr_t)({ae0})) ibx_trap(\"aliased mutable buffer\");"
+        );
+        if matches!(b_ty, Ty::SlabView(_)) {
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "if ((uintptr_t)({as0}) < (uintptr_t)({be}.dir + (size_t){be}.len * 24u) && (uintptr_t)({be}.dir) < (uintptr_t)({ae0})) ibx_trap(\"aliased mutable buffer\");"
+            );
+        }
+        if matches!(a_ty, Ty::SlabView(_)) {
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "if ((uintptr_t)({ae}.dir) < (uintptr_t)({be0}) && (uintptr_t)({bs0}) < (uintptr_t)({ae}.dir + (size_t){ae}.len * 24u)) ibx_trap(\"aliased mutable buffer\");"
+            );
+        }
     }
 
     fn buf_c_expr(&self, b: BufRef) -> String {
@@ -1362,6 +1396,24 @@ impl<'a> FnCEmitter<'a> {
                 self.out.push(')');
             }
         }
+    }
+}
+
+fn buf_byte_range(ty: Ty, expr: &str) -> (String, String) {
+    match ty {
+        Ty::TypedArray(k) => (
+            format!("(const uint8_t *)({expr}.ptr)"),
+            format!("((const uint8_t *)({expr}.ptr) + (size_t){expr}.len * {}u)", k.elem_size()),
+        ),
+        Ty::BytesView => (
+            format!("({expr}.ptr)"),
+            format!("({expr}.ptr + (size_t){expr}.len)"),
+        ),
+        Ty::SlabView(_) => (
+            format!("({expr}.rows)"),
+            format!("({expr}.rows + (size_t){expr}.len * (size_t){expr}.stride)"),
+        ),
+        _ => (format!("(const uint8_t *)({expr}.ptr)"), format!("(const uint8_t *)({expr}.ptr)")),
     }
 }
 

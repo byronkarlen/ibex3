@@ -8,6 +8,7 @@
 //! @ref LLP 0017#summary — Ibex TS compiler architecture
 
 pub mod certify;
+mod certify_scan;
 pub mod check;
 mod check_call;
 mod check_expr;

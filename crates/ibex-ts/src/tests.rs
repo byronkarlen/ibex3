@@ -136,7 +136,7 @@ fn parity_value_array_dot_product_certified_t0() {
 type Point = Value<{ readonly x: f64; readonly y: f64; readonly z: f64 }>;
 
 // @ibx:require(no-alloc, bounds-eliminated, no-indirect-call, disjoint-buffers)
-export function sumDots(pts: ValueArray<Point>): f64 {
+function sumDots(pts: ValueArray<Point>): f64 {
     let acc: f64 = 0.0;
     for (let i = 0; i < pts.length; i++) {
         const p: Point = pts[i];
@@ -145,7 +145,7 @@ export function sumDots(pts: ValueArray<Point>): f64 {
     return acc;
 }
 
-export function benchMain(): f64 {
+function benchMain(): f64 {
     const pts = new ValueArray<Point>(256);
     for (let i: i32 = 0; i < 256; i++) {
         const x: f64 = f64((i & 31) + 1);
@@ -198,7 +198,7 @@ function evalPool(nodes: ValueArray<Node>, idx: i32): f64 {
     }
 }
 
-export function benchMain(): f64 {
+function benchMain(): f64 {
     const nodes = new ValueArray<Node>(8);
     nodes.push({ op: 0, val: 3.0, left: -1, right: -1 });
     nodes.push({ op: 0, val: 4.0, left: -1, right: -1 });
@@ -214,7 +214,7 @@ export function benchMain(): f64 {
 }
 
 #[test]
-fn parity_disjoint_buffers_restrict_saxpy_and_aliased_fallback() {
+fn parity_disjoint_buffers_restrict_saxpy_and_entry_exclusivity() {
     let src = r#"
 // @ibx:require(no-alloc, bounds-eliminated, disjoint-buffers)
 export function saxpy(a: f64, x: Float64Array, y: Float64Array, out: Float64Array): void {
@@ -223,7 +223,15 @@ export function saxpy(a: f64, x: Float64Array, y: Float64Array, out: Float64Arra
     }
 }
 
-export function benchMain(): f64 {
+// In-place mutation takes a single mutable buffer parameter (LLP 0017.001 §2.2).
+// @ibx:require(no-alloc, bounds-eliminated, disjoint-buffers)
+export function addInPlace(out: Float64Array, y: Float64Array): void {
+    for (let i = 0; i < out.length; i++) {
+        out[i] = out[i] + y[i];
+    }
+}
+
+function benchMain(): f64 {
     const n: i32 = 128;
     const x = new Float64Array(n);
     const y = new Float64Array(n);
@@ -233,8 +241,7 @@ export function benchMain(): f64 {
         y[i] = f64(i * 2);
     }
     saxpy(2.5, x, y, out);
-    // Also exercise aliased fallback (out === x)!
-    saxpy(1.0, out, y, out);
+    addInPlace(out, y);
     let sum: f64 = 0.0;
     for (let i = 0; i < n; i++) {
         sum += out[i];
@@ -243,17 +250,18 @@ export function benchMain(): f64 {
 }
 "#;
     let checked = check_and_certify("saxpy.ibx.ts", src, false).expect("certified");
+    assert_eq!(checked.report.functions[0].entry_exclusivity_checks, 2); // (out, x), (out, y)
+    assert_eq!(checked.report.functions[0].loops[0].alias_guard_count, 0); // single restrict loop, no duplicate fallback!
     let c_src = emit_c(&checked.module, &CEmitOptions::default());
-    // Verify the emitter actually emitted the overlap check + restrict fast loop!
     assert!(c_src.contains("restrict"), "expected `restrict` fast path in C11");
-    assert!(c_src.contains("(uintptr_t)"), "expected pre-loop alias overlap guard in C11");
+    assert!(c_src.contains("aliased mutable buffer"), "expected entry exclusivity guard in C11");
 
     let mut expected = 0.0f64;
     for i in 0..128 {
         let xi = i as f64;
         let yi = (i * 2) as f64;
         let o1 = 2.5 * xi + yi;
-        let o2 = 1.0 * o1 + yi;
+        let o2 = o1 + yi;
         expected += o2;
     }
     assert_three_way_parity("saxpy", src, &format!("OK {expected}"));
@@ -466,7 +474,7 @@ type Add = Value<{ readonly kind: 1; readonly left: i32; readonly right: i32 }>;
 type ExprNode = Lit | Add;
 
 // @ibx:require(no-alloc, no-indirect-call)
-export function evalNode(pool: ValueArray<ExprNode>, idx: i32): f64 {
+function evalNode(pool: ValueArray<ExprNode>, idx: i32): f64 {
     const n: ExprNode = pool[idx];
     switch (n.kind) {
         case 0: return n.val;
@@ -474,7 +482,7 @@ export function evalNode(pool: ValueArray<ExprNode>, idx: i32): f64 {
     }
 }
 
-export function benchMain(): f64 {
+function benchMain(): f64 {
     const pool = new ValueArray<ExprNode>(8);
     const q: u32 = u32(10 + imod(9, 7) * 5); // 10 + 2*5 = 20
     pool.push({ kind: 0, val: f64(q) });
@@ -505,4 +513,120 @@ export function portMe(a: Float64Array, scale: any): f64 {
     assert!(codes.contains(&"IBX1001"), "missing IBX1001 (any): {codes:?}");
     assert!(codes.contains(&"IBX2001"), "missing IBX2001 (no-alloc) alongside type errors: {codes:?}");
     assert!(codes.contains(&"IBX2002"), "missing IBX2002 (bounds-eliminated) alongside type errors: {codes:?}");
+}
+
+#[test]
+fn step0_pure_2a_export_rejections_decoupled_safety_and_alias_trap_parity() {
+    // 1. Exported kernels must reject Value<T>, ValueArray<T>, buffer returns, and any transitive alloc!
+    let bad_exports = r#"
+type Pt = Value<{ readonly x: f64; readonly y: f64 }>;
+export function badParam(p: Pt, arr: ValueArray<Pt>): Pt {
+    return p;
+}
+export function badRet(n: i32): Float64Array {
+    return new Float64Array(n);
+}
+function helperAlloc(n: i32): f64 {
+    const a = new Float64Array(n);
+    return a[0];
+}
+export function badTransitiveAlloc(n: i32): f64 {
+    return helperAlloc(n);
+}
+"#;
+    let err = check_and_certify("bad_exports.ibx.ts", bad_exports, false).expect_err("must reject");
+    let codes: Vec<&str> = err.iter().map(|d| d.code).collect();
+    assert!(
+        codes.iter().filter(|&&c| c == "IBX1014").count() >= 4,
+        "expected >=4 IBX1014 export ABI rejections: {codes:?}"
+    );
+    assert!(
+        codes.iter().filter(|&&c| c == "IBX2001").count() >= 2,
+        "expected >=2 IBX2001 mandatory export no-alloc rejections: {codes:?}"
+    );
+
+    // 2. Decoupled safety vs T0 optimization tier: binary search is `export_safe=true`, `tier="T1"`.
+    let bsearch = r#"
+export function lowerBound(sorted: Int32Array, target: i32): i32 {
+    let lo: i32 = 0;
+    let hi: i32 = i32(sorted.length);
+    while (lo < hi) {
+        const mid: i32 = lo + ((hi - lo) >> 1);
+        if (sorted[mid] < target) {
+            lo = (mid + 1) | 0;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+function benchMain(): i32 {
+    const a = new Int32Array(8);
+    for (let i = 0; i < 8; i++) a[i] = (i * 10) | 0;
+    return lowerBound(a, 35);
+}
+"#;
+    let checked = check_and_certify("bsearch.ibx.ts", bsearch, false).expect("safe export passes");
+    assert!(checked.report.functions[0].export_safe);
+    assert!(checked.report.functions[0].no_alloc);
+    assert!(!checked.report.functions[0].bounds_eliminated);
+    assert_eq!(checked.report.functions[0].tier, "T1");
+    assert_three_way_parity("bsearch", bsearch, "OK 4");
+
+    // 3. Entry-checked `&mut` exclusivity traps identically on Native C11, Node plain JS, and ibex-vm .ibc!
+    let aliased = r#"
+export function saxpy(a: f64, x: Float64Array, y: Float64Array, out: Float64Array): void {
+    for (let i = 0; i < out.length; i++) {
+        out[i] = a * x[i] + y[i];
+    }
+}
+function benchMain(): f64 {
+    const a = new Float64Array(16);
+    const b = new Float64Array(16);
+    saxpy(2.0, a, b, a); // mutable `out` aliases read-only `x` -> MUST trap identically!
+    return a[0];
+}
+"#;
+    let ch_alias = check_and_certify("alias_trap.ibx.ts", aliased, false).expect("check alias");
+
+    // Native C11 must trap with non-zero exit + "aliased mutable buffer"
+    let c_src = emit_c(&ch_alias.module, &CEmitOptions { ubsan: true, ..Default::default() });
+    let bin = unique_tmp("alias_trap_bin");
+    compile_c_to_binary(&c_src, &bin, &CEmitOptions { ubsan: true, ..Default::default() })
+        .expect("compile alias_trap");
+    let nat = Command::new(&bin).output().expect("run alias_trap");
+    let _ = std::fs::remove_file(&bin);
+    assert!(!nat.status.success(), "native must trap on aliased mutable buffer");
+    assert!(
+        String::from_utf8_lossy(&nat.stderr).contains("aliased mutable buffer"),
+        "unexpected native stderr: {}",
+        String::from_utf8_lossy(&nat.stderr)
+    );
+
+    // Node plain JS must throw RangeError("ibex-ts trap: aliased mutable buffer")
+    let js_src = emit_js(&ch_alias.module, &JsEmitOptions { esm_exports: false, emit_runner: true });
+    let js_path = unique_tmp("alias_trap.mjs");
+    std::fs::write(&js_path, &js_src).expect("write alias_trap.mjs");
+    let node_out = Command::new("node").arg(&js_path).output().expect("run node alias_trap");
+    let _ = std::fs::remove_file(&js_path);
+    assert!(!node_out.status.success(), "node JS must throw on aliased mutable buffer");
+    assert!(
+        String::from_utf8_lossy(&node_out.stderr).contains("aliased mutable buffer"),
+        "unexpected node stderr: {}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+
+    // ibex-vm .ibc must throw identically
+    let ibc = compile_to_ibc(&ch_alias.module, false).expect("compile alias_trap ibc");
+    let mut vm = Vm::new(VmConfig::default()).expect("vm init");
+    vm.run_module(ibc).expect("load alias_trap module");
+    let entry = vm.get_global("benchMain");
+    let ibc_err = vm
+        .call_value(entry, ibex_value::Value::UNDEFINED, &[])
+        .expect_err("ibex-vm must throw on aliased mutable buffer");
+    let err_str = vm.format_value(ibc_err);
+    assert!(
+        err_str.contains("aliased mutable buffer"),
+        "unexpected ibex-vm error: {err_str}"
+    );
 }
