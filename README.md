@@ -1,12 +1,10 @@
 # ibex3
 
-**Small. Fast. Capability-Scoped.**
+**Small. Fast. Secure.**
 
-**An embeddable, fuel-metered JavaScript & TypeScript VM — written in Rust (with a small C dispatch kernel) for Rust hosts and agent-built software.**
+**An embeddable, AOT-compilable, fuel-metered JavaScript & TypeScript VM — written in Rust (with a small C dispatch kernel) for Rust hosts and agent-built software.**
 
 If you are building a Rust project and want to script it with TypeScript or JavaScript — share structured data across Rust ↔ TS without JSON serialization, or run agent-generated TypeScript inside an OS sandbox with deterministic fuel and ~20–25 µs realm resets — `ibex3` is built for that. It ships both a compact AOT bytecode interpreter and an **optional build-time native AOT compiler (`ibex3c --aot`)** that compiles whole modules or auto-selected hot functions to C11 native machine code with zero JIT.
-
-> **Status & Origin (as of 2026-12-05):** `ibex3` is a **pre-1.0 research & engineering VM from Expo** (a clean-slate successor to earlier Hermes-based Ibex prototypes for `expo/exact3`, built heavily with autonomous coding agents under human architectural direction and continuous CI/formal checks). It is **not a React Native engine or a drop-in Hermes replacement**, has **no external production deployments or third-party security audit yet**, and `.ibc` / `IBS0` / Rust APIs break freely before 1.0. **For untrusted or hostile code, always pair `ibex3` with an OS/process sandbox.**
 
 ---
 
@@ -338,7 +336,7 @@ Beyond pre-shaped records and opt-in `serde` bridging (`features = ["serde"]`), 
 
 ## Project Status as of 2026-12-05
 
-- **Maturity & distribution:** Pre-1.0 research/engineering project (initial repo commits `2026-12-02`, building on earlier Exact3/Ibex VM work). No `crates.io` release or prebuilt binaries yet, no external production deployments, and no independent third-party human security audit yet.
+- **Origin & maturity:** Pre-1.0 research & engineering VM from Expo (a clean-slate successor to earlier Hermes-based Ibex prototypes for `expo/exact3`; initial repo commits `2026-12-02`, built heavily with autonomous coding agents under human architectural direction and continuous CI/formal checks). It is **not a React Native engine or a drop-in Hermes replacement**, has no `crates.io` release or prebuilt binaries yet, no external production deployments, and no independent third-party human security audit yet — `.ibc` / `IBS0` / Rust APIs break freely before 1.0, and untrusted or hostile code should always run inside an OS/process sandbox.
 - **ES2024 conformance:** **98.91% raw strict ES2024** on upstream `tc39/test262` (33,801 / 34,172 passing, plus 33,799/33,801 under `IBEX_GC_STRESS=1` with 0 real failures; 371 remaining edge cases tracked in [`scripts/test262-known-issues.json`](./scripts/test262-known-issues.json) across 9 open issues in [`issues/`](./issues/)), plus differential conformance, `test262-core`, and real-library pattern suites ([`tests/real-libs.mjs`](./tests/real-libs.mjs): Zod-like schema validator, reactive Signals/Proxy store, async Effect pipeline, JSON-query parser, multi-file TS ESM graph) passing in interpreter, AOT+GC-stress, and AOT+UBSan modes.
 - **Not built / deferred:** Annex B sloppy-mode quirks, `with`, legacy `RegExp.$1`–`$9`, and opt-in `SharedArrayBuffer`/`Atomics` (designed in [`LLP 0012`](./llp/0012-opt-in-shared-memory-and-atomics.rfc.md)).
 - **Deliberate non-goals ([`rules/NOT-DOING.md`](./rules/NOT-DOING.md)):** No JIT; no built-in event loop, `fetch`, `node:*` runtime, or ambient filesystem access; no pre-1.0 backwards compatibility for `.ibc`, `IBS0`, or Rust APIs.
