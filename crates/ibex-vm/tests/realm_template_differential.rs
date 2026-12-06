@@ -923,3 +923,48 @@ fn realm_template_selective_pic_pruning_and_shallow_global_shape() {
         "SYNTH_SHAPE_STRING PIC must survive ShapeTable::rewind_to selective PIC pruning"
     );
 }
+
+#[test]
+fn realm_template_prewarms_handler_mod_strings_and_atoms() {
+    let ibc = compile_source(
+        r#"
+        function handle(flag) {
+            const o = {
+                asciiKey: "never_run_before_capture",
+                latinVal: "caf\xE9_value",
+                utf16Val: "日本語🚀",
+            };
+            return flag ? (o.asciiKey + "|" + o.latinVal + "|" + o.utf16Val) : o.asciiKey.length;
+        }
+        globalThis.__handle = handle;
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(ibc).unwrap();
+    let h = vm.get_global("__handle");
+    // Capture template BEFORE `handle` has ever executed!
+    let tmpl = vm.capture_realm_template_with_root(h).unwrap();
+
+    let atoms_before = vm.roots.atoms.cells.len();
+    for turn in 0..4 {
+        let f = vm.reset_from_template_with_root(&tmpl).unwrap();
+        let rf = vm.push_root(f);
+        let f_live = vm.root_at(rf);
+        let out = vm
+            .call_value(f_live, Value::UNDEFINED, &[Value::from_bool(turn % 2 == 0)])
+            .unwrap();
+        vm.pop_roots(rf);
+        if turn % 2 == 0 {
+            let s = unsafe { ibex_vm::string::heap_string_to_rust(&vm.heap, out.as_ptr().unwrap()) };
+            assert_eq!(s, "never_run_before_capture|café_value|日本語🚀");
+        } else {
+            assert_eq!(out.as_f64(), Some(24.0));
+        }
+        // All ASCII/UTF-16 handler atoms were pre-warmed into the template, so executing `handle`
+        // adds zero new atoms to `AtomTable`.
+        assert_eq!(vm.roots.atoms.cells.len(), atoms_before);
+    }
+}

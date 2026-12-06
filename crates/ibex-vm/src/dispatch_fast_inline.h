@@ -98,6 +98,133 @@ IBEX_ALWAYS_INLINE int ibex_try_call_cap_fast(
     return 1;
 }
 
+/* Arity-specialized inline AOT leaf fast paths (register args, zero stack `_ca` on hit).
+ * Handles exact-arity pure-f64 CapFast leaves (`CAP_FAST_F64[_VAL]_1..4`) and unary Math
+ * (`sqrt`/`abs`/`floor`/`ceil`) inline, falling back to `ibex_try_call_native_or_cap_fast`
+ * for descriptors, mismatched arity, or other builtins.
+ * @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — arity-specialized inline AOT leaf dispatch
+ */
+IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
+    VmState *vm, uint8_t *cage, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t *out_res
+) {
+    const uint8_t *nf = cage + (uint32_t)cv;
+    uint64_t nhdr; memcpy(&nhdr, nf, 8);
+    uint32_t bid = (uint32_t)(nhdr >> 32);
+    if (__builtin_expect(bid == 7u, 1)) {
+        uint32_t slot; memcpy(&slot, nf + 12, 4);
+        if (__builtin_expect(slot < vm->num_cap_fast, 1)) {
+            const CapFastEntry *e = &vm->cap_fast_entries[slot];
+            if (__builtin_expect(e->fn_ptr != NULL && e->gen_tag == (((uint32_t)nhdr) >> 16), 1)) {
+                uint32_t ka = e->kind_arity;
+                if (ka == CAP_FAST_F64_VAL_1 && a0 < FIRST_TAG_BITS) {
+                    typedef uint64_t (*fnv1_t)(void *, double);
+                    *out_res = ((fnv1_t)e->fn_ptr)(e->ctx, u64_to_f64(a0));
+                    return 1;
+                }
+                if (ka == CAP_FAST_F64_1 && a0 < FIRST_TAG_BITS) {
+                    typedef double (*fn1_t)(void *, double);
+                    *out_res = f64_to_u64(((fn1_t)e->fn_ptr)(e->ctx, u64_to_f64(a0)));
+                    return 1;
+                }
+            }
+        }
+    } else if (__builtin_expect(a0 < FIRST_TAG_BITS, 1)) {
+        if (bid == 97u) { *out_res = f64_to_u64(sqrt(u64_to_f64(a0))); return 1; }
+        if (bid == 90u) { *out_res = f64_to_u64(fabs(u64_to_f64(a0))); return 1; }
+        if (bid == 91u) { *out_res = f64_to_u64(floor(u64_to_f64(a0))); return 1; }
+        if (bid == 92u) { *out_res = f64_to_u64(ceil(u64_to_f64(a0))); return 1; }
+    }
+    uint64_t ca[1] = { a0 };
+    return ibex_try_call_native_or_cap_fast(vm, cage, cv, tv, ca, 1u, out_res);
+}
+
+IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_2(
+    VmState *vm, uint8_t *cage, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t *out_res
+) {
+    const uint8_t *nf = cage + (uint32_t)cv;
+    uint64_t nhdr; memcpy(&nhdr, nf, 8);
+    if (__builtin_expect((uint32_t)(nhdr >> 32) == 7u, 1)) {
+        uint32_t slot; memcpy(&slot, nf + 12, 4);
+        if (__builtin_expect(slot < vm->num_cap_fast, 1)) {
+            const CapFastEntry *e = &vm->cap_fast_entries[slot];
+            if (__builtin_expect(e->fn_ptr != NULL && e->gen_tag == (((uint32_t)nhdr) >> 16)
+                && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS), 1)) {
+                uint32_t ka = e->kind_arity;
+                if (ka == CAP_FAST_F64_VAL_2) {
+                    typedef uint64_t (*fnv2_t)(void *, double, double);
+                    *out_res = ((fnv2_t)e->fn_ptr)(e->ctx, u64_to_f64(a0), u64_to_f64(a1));
+                    return 1;
+                }
+                if (ka == CAP_FAST_F64_2) {
+                    typedef double (*fn2_t)(void *, double, double);
+                    *out_res = f64_to_u64(((fn2_t)e->fn_ptr)(e->ctx, u64_to_f64(a0), u64_to_f64(a1)));
+                    return 1;
+                }
+            }
+        }
+    }
+    uint64_t ca[2] = { a0, a1 };
+    return ibex_try_call_native_or_cap_fast(vm, cage, cv, tv, ca, 2u, out_res);
+}
+
+IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_3(
+    VmState *vm, uint8_t *cage, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_res
+) {
+    const uint8_t *nf = cage + (uint32_t)cv;
+    uint64_t nhdr; memcpy(&nhdr, nf, 8);
+    if (__builtin_expect((uint32_t)(nhdr >> 32) == 7u, 1)) {
+        uint32_t slot; memcpy(&slot, nf + 12, 4);
+        if (__builtin_expect(slot < vm->num_cap_fast, 1)) {
+            const CapFastEntry *e = &vm->cap_fast_entries[slot];
+            if (__builtin_expect(e->fn_ptr != NULL && e->gen_tag == (((uint32_t)nhdr) >> 16)
+                && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS) & (a2 < FIRST_TAG_BITS), 1)) {
+                uint32_t ka = e->kind_arity;
+                if (ka == CAP_FAST_F64_VAL_3) {
+                    typedef uint64_t (*fnv3_t)(void *, double, double, double);
+                    *out_res = ((fnv3_t)e->fn_ptr)(e->ctx, u64_to_f64(a0), u64_to_f64(a1), u64_to_f64(a2));
+                    return 1;
+                }
+                if (ka == CAP_FAST_F64_3) {
+                    typedef double (*fn3_t)(void *, double, double, double);
+                    *out_res = f64_to_u64(((fn3_t)e->fn_ptr)(e->ctx, u64_to_f64(a0), u64_to_f64(a1), u64_to_f64(a2)));
+                    return 1;
+                }
+            }
+        }
+    }
+    uint64_t ca[3] = { a0, a1, a2 };
+    return ibex_try_call_native_or_cap_fast(vm, cage, cv, tv, ca, 3u, out_res);
+}
+
+IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_4(
+    VmState *vm, uint8_t *cage, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_res
+) {
+    const uint8_t *nf = cage + (uint32_t)cv;
+    uint64_t nhdr; memcpy(&nhdr, nf, 8);
+    if (__builtin_expect((uint32_t)(nhdr >> 32) == 7u, 1)) {
+        uint32_t slot; memcpy(&slot, nf + 12, 4);
+        if (__builtin_expect(slot < vm->num_cap_fast, 1)) {
+            const CapFastEntry *e = &vm->cap_fast_entries[slot];
+            if (__builtin_expect(e->fn_ptr != NULL && e->gen_tag == (((uint32_t)nhdr) >> 16)
+                && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS) & (a2 < FIRST_TAG_BITS) & (a3 < FIRST_TAG_BITS), 1)) {
+                uint32_t ka = e->kind_arity;
+                if (ka == CAP_FAST_F64_VAL_4) {
+                    typedef uint64_t (*fnv4_t)(void *, double, double, double, double);
+                    *out_res = ((fnv4_t)e->fn_ptr)(e->ctx, u64_to_f64(a0), u64_to_f64(a1), u64_to_f64(a2), u64_to_f64(a3));
+                    return 1;
+                }
+                if (ka == CAP_FAST_F64_4) {
+                    typedef double (*fn4_t)(void *, double, double, double, double);
+                    *out_res = f64_to_u64(((fn4_t)e->fn_ptr)(e->ctx, u64_to_f64(a0), u64_to_f64(a1), u64_to_f64(a2), u64_to_f64(a3)));
+                    return 1;
+                }
+            }
+        }
+    }
+    uint64_t ca[4] = { a0, a1, a2, a3 };
+    return ibex_try_call_native_or_cap_fast(vm, cage, cv, tv, ca, 4u, out_res);
+}
+
 IBEX_ALWAYS_INLINE int ibex_try_call_dataview_fast(
     const VmState *vm,
     const uint8_t *cage,

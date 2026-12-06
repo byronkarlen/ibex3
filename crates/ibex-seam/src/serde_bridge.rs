@@ -12,8 +12,9 @@ use crate::direct::{
     set_plain_prop,
 };
 use crate::serde_fast::{
-    DeserBudget, DeserShapeCache, SerdeToJsCache, alloc_empty_root_object, stamp_object_shape,
-    static_key_eq, transition_prefix_in_place, write_inline_slot_rooted,
+    DeserBudget, DeserShapeCache, SeenSet, SerdeToJsCache, alloc_empty_root_object,
+    stamp_object_shape, static_key_eq, transition_prefix_in_place, try_match_inline_struct_plan,
+    write_inline_slot_rooted,
 };
 pub use crate::serde_fast::{
     MAX_SERDE_BYTES, MAX_SERDE_DEPTH, MAX_SERDE_NODES, SerdeLimits, SerdeSeamError,
@@ -63,7 +64,7 @@ pub fn from_js_with_limits<'de, T: serde::Deserialize<'de>>(
     if vm.heap.is_corrupt() {
         return Err(SerdeSeamError("cannot deserialize from corrupt heap".into()));
     }
-    let mut seen = Vec::with_capacity(8);
+    let mut seen = SeenSet::default();
     let mut budget = DeserBudget::new(limits);
     let mut cache = DeserShapeCache::default();
     T::deserialize(JsDeserializer {
@@ -146,6 +147,7 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         let s = v.encode_utf8(&mut buf);
         self.serialize_str(s)
     }
+    #[inline]
     fn serialize_str(self, v: &str) -> Result<Value, Self::Error> {
         let ptr = if v.is_ascii() {
             self.vm.alloc_ascii_fast(v.as_bytes())
@@ -306,7 +308,8 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         let obj = new_plain_object(self.vm, len.min(64) as u16)
             .map_err(|e| SerdeSeamError(e.to_string()))?;
         let root_idx = self.vm.push_root(obj);
-        let eligible = len > 0 && len <= 64;
+        // @ref LLP 0007.006#3-zero-alloc-single-struct-serde--inline-jsstructseqde-cratesibex-seam — skip futile root shape learning
+        let eligible = self.depth > 0 && len > 0 && len <= 64;
         Ok(JsStructSer {
             vm: self.vm,
             root_idx,
@@ -662,7 +665,7 @@ struct JsDeserializer<'de, 'a> {
     vm: &'de Vm,
     val: Value,
     depth: usize,
-    seen: &'a mut Vec<u32>,
+    seen: &'a mut SeenSet,
     budget: &'a mut DeserBudget,
     cache: &'a mut DeserShapeCache,
 }
@@ -875,12 +878,23 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
             return Err(SerdeSeamError("circular reference in JS Object".into()));
         }
         let sh = hdr.extra;
-        let plan_idx = self.cache.get_or_build_struct_plan(self.vm, sh, fields);
-        let (has_seq_plan, total_key_bytes, shape_idx) = {
-            let plan = &self.cache.struct_plans[plan_idx];
-            (plan.slots.is_some(), plan.total_key_bytes, plan.shape_idx)
+        // @ref LLP 0007.006#3-zero-alloc-single-struct-serde--inline-jsstructseqde-cratesibex-seam — zero-alloc single-struct path & inline slot plan
+        let (slot_plan, plan_idx, total_key_bytes, shape_idx) = if self.depth == 0
+            && let Some((arr, key_bytes)) = try_match_inline_struct_plan(self.vm, sh, fields)
+        {
+            (Some(arr), None, key_bytes, usize::MAX)
+        } else {
+            let pidx = self.cache.get_or_build_struct_plan(self.vm, sh, fields);
+            let plan = &self.cache.struct_plans[pidx];
+            let has_slots = plan.slots.is_some();
+            (
+                plan.inline_slots,
+                if has_slots { Some(pidx) } else { None },
+                plan.total_key_bytes,
+                plan.shape_idx,
+            )
         };
-        if has_seq_plan {
+        if slot_plan.is_some() || plan_idx.is_some() {
             self.budget.charge_bytes(total_key_bytes)?;
             if fields.len() > self.budget.remaining_nodes {
                 return Err(SerdeSeamError(format!(
@@ -904,7 +918,9 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
                 vm: self.vm,
                 ptr,
                 inline_slots,
-                plan_idx,
+                slot_plan: slot_plan.unwrap_or([0; 16]),
+                use_inline_plan: slot_plan.is_some(),
+                plan_idx: plan_idx.unwrap_or(0),
                 idx: 0,
                 len: fields.len(),
                 depth: self.depth + 1,
@@ -1115,7 +1131,7 @@ struct JsSeqDe<'de, 'a> {
     idx: usize,
     len: usize,
     depth: usize,
-    seen: &'a mut Vec<u32>,
+    seen: &'a mut SeenSet,
     budget: &'a mut DeserBudget,
     cache: &'a mut DeserShapeCache,
 }
@@ -1152,11 +1168,13 @@ struct JsStructSeqDe<'de, 'a> {
     vm: &'de Vm,
     ptr: HeapPtr32,
     inline_slots: &'de [ibex_value::SmallValue],
+    slot_plan: [u8; 16],
+    use_inline_plan: bool,
     plan_idx: usize,
     idx: usize,
     len: usize,
     depth: usize,
-    seen: &'a mut Vec<u32>,
+    seen: &'a mut SeenSet,
     budget: &'a mut DeserBudget,
     cache: &'a mut DeserShapeCache,
 }
@@ -1164,6 +1182,7 @@ struct JsStructSeqDe<'de, 'a> {
 impl<'de> SeqAccess<'de> for JsStructSeqDe<'de, '_> {
     type Error = SerdeSeamError;
 
+    #[inline(always)]
     fn next_element_seed<T: DeserializeSeed<'de>>(
         &mut self,
         seed: T,
@@ -1171,10 +1190,14 @@ impl<'de> SeqAccess<'de> for JsStructSeqDe<'de, '_> {
         if self.idx >= self.len {
             return Ok(None);
         }
-        let slot = self.cache.struct_plans[self.plan_idx]
-            .slots
-            .as_ref()
-            .unwrap()[self.idx];
+        let slot = if self.use_inline_plan {
+            self.slot_plan[self.idx] as u32
+        } else {
+            self.cache.struct_plans[self.plan_idx]
+                .slots
+                .as_ref()
+                .unwrap()[self.idx]
+        };
         self.idx += 1;
         // @ref LLP 0007.004#3-serde-seam-hot-path-optimizations-vmrs-viewsrs-serde_bridgers — direct inline slot read
         let val = if let Some(&sv) = self.inline_slots.get(slot as usize) {
@@ -1210,7 +1233,7 @@ struct JsShapeMapDe<'de, 'a> {
     len: usize,
     pending_slot: Option<u32>,
     depth: usize,
-    seen: &'a mut Vec<u32>,
+    seen: &'a mut SeenSet,
     budget: &'a mut DeserBudget,
     cache: &'a mut DeserShapeCache,
 }
@@ -1262,7 +1285,7 @@ struct JsEnumDe<'de, 'a> {
     variant: &'de str,
     payload: Value,
     depth: usize,
-    seen: &'a mut Vec<u32>,
+    seen: &'a mut SeenSet,
     budget: &'a mut DeserBudget,
     cache: &'a mut DeserShapeCache,
 }
@@ -1296,7 +1319,7 @@ struct JsVariantDe<'de, 'a> {
     vm: &'de Vm,
     payload: Value,
     depth: usize,
-    seen: &'a mut Vec<u32>,
+    seen: &'a mut SeenSet,
     budget: &'a mut DeserBudget,
     cache: &'a mut DeserShapeCache,
 }

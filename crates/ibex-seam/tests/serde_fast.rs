@@ -283,3 +283,94 @@ fn typed_deserializer_scalars_strings_edge_cases_and_budgets() {
     assert!(from_js_with_limits::<&str>(&vm, s_ten, tiny_bytes).is_err());
     assert!(from_js_with_limits::<String>(&vm, s_ten, tiny_bytes).is_err());
 }
+
+#[test]
+fn zero_alloc_root_struct_and_deep_seen_set_cycle_detection() {
+    use ibex_compile::{CompileOptions, compile_source};
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct RootResp<'a> {
+        action: &'a str,
+        status: u16,
+        upstream: &'a str,
+        ttl: u32,
+    }
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct Wide17 {
+        f0: u32, f1: u32, f2: u32, f3: u32, f4: u32, f5: u32, f6: u32, f7: u32, f8: u32,
+        f9: u32, f10: u32, f11: u32, f12: u32, f13: u32, f14: u32, f15: u32, f16: u32,
+    }
+
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Node {
+        id: u32,
+        next: Option<Box<Node>>,
+    }
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ibc = compile_source(
+        r#"
+        globalThis.ordered = { action: "allow", status: 200, upstream: "origin-1", ttl: 60 };
+        globalThis.reordered = { ttl: 90, upstream: "origin-2", status: 201, action: "route" };
+        globalThis.dictObj = { action: "allow", tmp: 1, status: 204, upstream: "origin-3", ttl: 30 };
+        delete globalThis.dictObj.tmp;
+        globalThis.getterHits = 0;
+        globalThis.withGetter = { action: "allow", status: 200, upstream: "origin-4", ttl: 15 };
+        Object.defineProperty(globalThis.withGetter, "secret", {
+            enumerable: true,
+            get() { globalThis.getterHits += 1; return 999; }
+        });
+        // Deep 12-level non-cyclic chain (> 8 inline SeenSet slots) + cyclic variants
+        function makeChain(n) {
+            let head = { id: n, next: null };
+            for (let i = n - 1; i >= 0; i--) head = { id: i, next: head };
+            return head;
+        }
+        globalThis.deepOk = makeChain(12);
+        globalThis.deepCycleRoot = makeChain(11);
+        { let p = globalThis.deepCycleRoot; while (p.next) p = p.next; p.next = globalThis.deepCycleRoot; }
+        globalThis.deepCycleMid = makeChain(11);
+        { let p = globalThis.deepCycleMid; let mid = null; let k = 0; while (p.next) { if (k === 9) mid = p; p = p.next; k++; } p.next = mid; }
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(ibc).unwrap();
+
+    let v_ord = vm.get_global("ordered");
+    let ord: RootResp<'_> = from_js(&vm, v_ord).unwrap();
+    assert_eq!(ord, RootResp { action: "allow", status: 200, upstream: "origin-1", ttl: 60 });
+
+    let v_reord = vm.get_global("reordered");
+    let reord: RootResp<'_> = from_js(&vm, v_reord).unwrap();
+    assert_eq!(reord, RootResp { action: "route", status: 201, upstream: "origin-2", ttl: 90 });
+
+    let v_dict = vm.get_global("dictObj");
+    let dict: RootResp<'_> = from_js(&vm, v_dict).unwrap();
+    assert_eq!(dict, RootResp { action: "allow", status: 204, upstream: "origin-3", ttl: 30 });
+
+    // Accessor property must be skipped without invoking the JS getter.
+    let v_getter = vm.get_global("withGetter");
+    let wg: RootResp<'_> = from_js(&vm, v_getter).unwrap();
+    assert_eq!(wg, RootResp { action: "allow", status: 200, upstream: "origin-4", ttl: 15 });
+    assert_eq!(vm.get_global("getterHits").as_f64(), Some(0.0));
+
+    // >16 field struct falls back cleanly from [u8; 16] inline plan to cached Vec<u32> plan.
+    let wide = Wide17 {
+        f0: 0, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7, f8: 8,
+        f9: 9, f10: 10, f11: 11, f12: 12, f13: 13, f14: 14, f15: 15, f16: 16,
+    };
+    let js_wide = to_js(&mut vm, &wide).unwrap();
+    let back_wide: Wide17 = from_js(&vm, js_wide).unwrap();
+    assert_eq!(back_wide, wide);
+
+    // SeenSet overflow (> 8 depth): non-cyclic succeeds; cycles back to depth 0 or depth 9 error.
+    let v_ok = vm.get_global("deepOk");
+    let ok_chain: Node = from_js(&vm, v_ok).unwrap();
+    assert_eq!(ok_chain.id, 0);
+    let v_cyc_root = vm.get_global("deepCycleRoot");
+    let v_cyc_mid = vm.get_global("deepCycleMid");
+    assert!(from_js::<Node>(&vm, v_cyc_root).is_err());
+    assert!(from_js::<Node>(&vm, v_cyc_mid).is_err());
+}

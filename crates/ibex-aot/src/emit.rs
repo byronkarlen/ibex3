@@ -1085,7 +1085,8 @@ fn emit_compact_call_site(
         out,
         "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;"
     );
-    if argc > 0 {
+    let use_inline_leaf = !ctx.use_ool_helpers && (1..=4).contains(&argc);
+    if argc > 0 && !use_inline_leaf {
         let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", arg_exprs.join(", "));
     }
     let arg_ptr = if argc == 0 { "NULL" } else { "_ca" };
@@ -1109,11 +1110,23 @@ fn emit_compact_call_site(
             let _ = writeln!(out, " }}");
         }
     }
-    let _ = writeln!(
-        out,
-        "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ _is_nat = 1; _fl_hit = ibex_try_call_native_or_cap_fast(vm, cage, _cv, _tv, {arg_ptr}, {argc}u, &_cret); }}"
-    );
+    // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — arity-specialized inline CapFast/Math leaf on normal functions
+    if use_inline_leaf {
+        let _ = writeln!(
+            out,
+            "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ _is_nat = 1; _fl_hit = ibex_aot_call_leaf_{argc}(vm, cage, _cv, _tv, {}, &_cret); }}",
+            arg_exprs.join(", ")
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ _is_nat = 1; _fl_hit = ibex_try_call_native_or_cap_fast(vm, cage, _cv, _tv, {arg_ptr}, {argc}u, &_cret); }}"
+        );
+    }
     let _ = writeln!(out, "      if (__builtin_expect(!_fl_hit, 0)) {{");
+    if use_inline_leaf {
+        let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", arg_exprs.join(", "));
+    }
     let _ = write!(out, "      ");
     ctx.spill(out, live_after, pc);
     let _ = writeln!(out, "\n      if (_is_nat) {{");

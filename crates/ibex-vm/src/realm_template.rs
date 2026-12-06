@@ -404,6 +404,69 @@ impl Vm {
         self.mint_host_cap(name, callback)
     }
 
+    /// Pre-warm module string cells and atom IDs for all loaded modules before template capture so
+    /// handler functions never re-intern atoms or re-allocate string literals after reset.
+    ///
+    /// @ref LLP 0007.006#2-realmtemplate-module-string--atom-pre-warming-cratesibex-vmsrcrealm_templaters — pre-warm module string & atom caches
+    fn prewarm_module_caches(&mut self) -> bool {
+        let mut warmed = false;
+        let num_mods = self.modules.len();
+        for mid in 0..num_mods {
+            let str_count = self.modules[mid].mod_str_atoms.len();
+            if str_count == 0 || str_count > 4096 {
+                continue;
+            }
+            let mod_bytes = Arc::clone(&self.modules[mid].bytes);
+            let header = self.modules[mid].header;
+            let view = ibex_bc::ModuleView {
+                bytes: &mod_bytes,
+                header,
+            };
+            for idx in 0..str_count {
+                let Some(se) = view.string_entry(idx as u32) else {
+                    continue;
+                };
+                if se.raw.len() > 4096 {
+                    continue;
+                }
+                if self.roots.mod_strings[mid][idx].is_null() {
+                    if self.get_mod_string_in(mid, idx as u32).is_err() {
+                        return warmed;
+                    }
+                    warmed = true;
+                }
+                if self.modules[mid].mod_str_atoms[idx] == u32::MAX {
+                    if !se.is_two_byte && se.raw.len() <= 128 && se.raw.is_ascii() {
+                        if let Ok(s) = core::str::from_utf8(se.raw) {
+                            if let Ok(atom) = self.roots.atoms.try_intern(&mut self.heap, s) {
+                                self.modules[mid].mod_str_atoms[idx] = atom;
+                                warmed = true;
+                            } else {
+                                return warmed;
+                            }
+                        }
+                    } else if se.is_two_byte && se.raw.len() <= 256 {
+                        let units: Vec<u16> = se
+                            .raw
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&c| u16::from_le_bytes(c))
+                            .collect();
+                        let s = String::from_utf16_lossy(&units);
+                        if let Ok(atom) = self.roots.atoms.try_intern(&mut self.heap, &s) {
+                            self.modules[mid].mod_str_atoms[idx] = atom;
+                            warmed = true;
+                        } else {
+                            return warmed;
+                        }
+                    }
+                }
+            }
+        }
+        warmed
+    }
+
     /// Construct a fresh [`Vm`] shell and initialize it directly from `tmpl` (used to replace a
     /// terminally `corrupt` OOM shell cleanly, immediately unmapping dirty OOM pages).
     ///
@@ -474,6 +537,14 @@ impl Vm {
         self.heap
             .collect_major(&mut self.roots)
             .map_err(|_| VmError::OutOfMemory)?;
+        self.sync_state_from_heap();
+        // @ref LLP 0007.006#2-realmtemplate-module-string--atom-pre-warming-cratesibex-vmsrcrealm_templaters — pre-warm module string & atom caches into immutable old_bytes
+        if self.prewarm_module_caches() {
+            self.sync_heap_from_state();
+            self.heap
+                .collect_major(&mut self.roots)
+                .map_err(|_| VmError::OutOfMemory)?;
+        }
         // Always place the compacted snapshot in old semi-space A so every VM with matching
         // nursery geometry (>= 32 MiB) takes the zero-relocation memcpy fast path!
         if self.heap.old_space_snapshot().1 {

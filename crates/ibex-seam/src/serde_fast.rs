@@ -115,6 +115,115 @@ impl de::Error for SerdeSeamError {
     }
 }
 
+/// Stack-backed cycle-detection set for `from_js` (`<= 8` live ancestor objects allocate zero heap).
+///
+/// @ref LLP 0007.006#3-zero-alloc-single-struct-serde--inline-jsstructseqde-cratesibex-seam — stack-backed SeenSet
+#[derive(Default)]
+pub(crate) struct SeenSet {
+    inline: [u32; 8],
+    len: usize,
+    overflow: Vec<u32>,
+}
+
+impl SeenSet {
+    #[inline(always)]
+    pub fn contains(&self, raw: &u32) -> bool {
+        let r = *raw;
+        let n = self.len.min(8);
+        for i in 0..n {
+            if self.inline[i] == r {
+                return true;
+            }
+        }
+        if self.len > 8 {
+            return self.overflow.contains(raw);
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, raw: u32) {
+        if self.len < 8 {
+            self.inline[self.len] = raw;
+        } else {
+            self.overflow.push(raw);
+        }
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    pub fn pop(&mut self) {
+        debug_assert!(self.len > 0);
+        self.len -= 1;
+        if self.len >= 8 {
+            self.overflow.pop();
+        }
+    }
+}
+
+/// Zero-allocation direct slot plan matcher for a non-dictionary `shape_id` against `fields`
+/// (`fields.len() <= 16`). Returns `(inline_slot_plan, total_key_bytes)` on exact 1-to-1 match.
+///
+/// @ref LLP 0007.006#3-zero-alloc-single-struct-serde--inline-jsstructseqde-cratesibex-seam — zero-alloc single-struct shape walk
+#[inline]
+pub(crate) fn try_match_inline_struct_plan(
+    vm: &Vm,
+    shape_id: u32,
+    fields: &'static [&'static str],
+) -> Option<([u8; 16], usize)> {
+    let n = fields.len();
+    if n == 0 || n > 16 || vm.shapes.is_dict(shape_id) {
+        return None;
+    }
+    if (vm.shapes.get(shape_id).prop_count as usize) != n {
+        return None;
+    }
+    let mut slots = [0u8; 16];
+    let mut matched_mask: u16 = 0;
+    let mut total_key_bytes = 0usize;
+    let mut cur = shape_id;
+    let mut rev_idx = n;
+    while cur > 1 {
+        let sh = vm.shapes.get(cur);
+        if sh.key != u32::MAX {
+            if rev_idx == 0
+                || sh.slot > u8::MAX as u32
+                || (sh.attrs & PROP_ENUMERABLE) == 0
+                || (sh.attrs & PROP_ACCESSOR) != 0
+                || (sh.key as usize) >= vm.roots.atoms.cells.len()
+            {
+                return None;
+            }
+            rev_idx -= 1;
+            let name = vm.roots.atoms.get_str(sh.key);
+            if ibex_vm::collections::is_hidden_prop_key(name) {
+                return None;
+            }
+            total_key_bytes = total_key_bytes.saturating_add(name.len());
+            let fi = if fields[rev_idx] == name {
+                rev_idx
+            } else if let Some(pos) = fields.iter().position(|&f| f == name) {
+                pos
+            } else {
+                return None;
+            };
+            let bit = 1u16 << fi;
+            if (matched_mask & bit) != 0 {
+                return None;
+            }
+            matched_mask |= bit;
+            slots[fi] = sh.slot as u8;
+        }
+        cur = sh.parent;
+    }
+    let full_mask = if n == 16 { u16::MAX } else { (1u16 << n) - 1 };
+    if rev_idx == 0 && matched_mask == full_mask {
+        Some((slots, total_key_bytes))
+    } else {
+        None
+    }
+}
+
 /// Fast static-str equality (pointer equality first, byte equality fallback).
 #[inline(always)]
 pub(crate) fn static_key_eq(a: &'static str, b: &'static str) -> bool {
@@ -303,6 +412,7 @@ pub(crate) struct CachedStructPlan {
     pub shape_id: u32,
     pub fields_ptr: usize,
     pub fields_len: usize,
+    pub inline_slots: Option<[u8; 16]>,
     pub slots: Option<Vec<u32>>,
     pub total_key_bytes: usize,
     pub shape_idx: usize,
@@ -393,11 +503,23 @@ impl DeserShapeCache {
                 if all_matched { Some(mapped) } else { None }
             }
         };
+        let inline_slots = slots.as_ref().and_then(|s| {
+            if s.len() <= 16 && s.iter().all(|&sl| sl <= u8::MAX as u32) {
+                let mut arr = [0u8; 16];
+                for (dst, &src) in arr.iter_mut().zip(s.iter()) {
+                    *dst = src as u8;
+                }
+                Some(arr)
+            } else {
+                None
+            }
+        });
         let plan_idx = self.struct_plans.len();
         self.struct_plans.push(CachedStructPlan {
             shape_id,
             fields_ptr,
             fields_len,
+            inline_slots,
             slots,
             total_key_bytes,
             shape_idx,

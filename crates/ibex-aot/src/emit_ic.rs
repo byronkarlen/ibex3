@@ -597,7 +597,14 @@ pub(crate) fn emit_get_by_id(
     let prefix = ctx.prefix;
     let post_pc = pc + len;
     if ctx.compact_ics {
-        let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; int _gk = {prefix}_compact_get_by_id(vm, cage, r{obj}, {atom}u, &ics[{ic}u], &_cr);");
+        // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — inline monomorphic GetById entries[0] probe
+        if !ctx.use_ool_helpers {
+            let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; int _gk = 0;");
+            let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{ const uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _hdr; memcpy(&_hdr, _o, 8); uint32_t _sh = (uint32_t)(_hdr >> 32); if (__builtin_expect(((uint32_t)_hdr & 0xffu) == CELL_OBJECT && ics[{ic}u].entries[0].shape_id == _sh && _sh != 0u && (ics[{ic}u].entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE, 1)) {{ uint32_t _sl = ics[{ic}u].entries[0].slot; if (__builtin_expect(_sl < (((uint32_t)_hdr >> 16) & 0xffffu), 1)) {{ uint32_t _sv; memcpy(&_sv, _o + 16u + (size_t)_sl * 4u, 4); _cr = unpack_sv(cage, _sv); _gk = 1; }} }} }}");
+            let _ = writeln!(out, "      if (__builtin_expect(!_gk, 0)) {{ _gk = {prefix}_compact_get_by_id(vm, cage, r{obj}, {atom}u, &ics[{ic}u], &_cr); }}");
+        } else {
+            let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; int _gk = {prefix}_compact_get_by_id(vm, cage, r{obj}, {atom}u, &ics[{ic}u], &_cr);");
+        }
         let _ = writeln!(out, "      if (__builtin_expect(_gk != 1, 0)) {{");
         let _ = writeln!(out, "          if (_gk == 2) {{ uint64_t _gv = _cr, _tv = r{obj}; ");
         ctx.spill(out, live_after, pc);
