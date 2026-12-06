@@ -406,6 +406,18 @@ impl Heap {
             .map(|(_, tail)| tail)
     }
 
+    /// Return `(base_ptr, capacity)` for a live mutable external payload (for arming the C string tail-append tip).
+    #[inline]
+    pub fn external_mut_ptr_and_cap(&mut self, id: u32) -> Option<(*mut u8, usize)> {
+        let ext = self.externals.get_mut(id as usize)?;
+        if !ext.live {
+            return None;
+        }
+        let cap = ext.data.byte_len();
+        let base = ext.data.as_mut_ptr_checked()?;
+        Some((base, cap))
+    }
+
     /// Return `(base_ptr, tail_dst)` derived from a single mutable borrow of `externals[id]`
     /// so self-concatenation (`s + s`, `s + s.slice(...)`) can copy using one raw-pointer provenance.
     #[inline]

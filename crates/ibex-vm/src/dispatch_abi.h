@@ -70,6 +70,8 @@
 #define CELL_STRING_SLICE   23u
 #define FLAG_FROZEN         (1u << 9)
 #define FLAG_OBJ_NON_CONFIG (1u << 11)
+#define FLAG_EXTERNAL       (1u << 11)
+#define FLAG_HOST_ARENA     (1u << 12)
 #define FLAG_NON_EXTENSIBLE (1u << 13)
 #define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
@@ -382,6 +384,8 @@ struct VmState {
     uint32_t args_callee_sv;
     uint32_t args_shapes[9];
     uint32_t pad4;
+    uint8_t *str_append_base;
+    uint32_t str_append_ext_id, str_append_ept_handle, str_append_used, str_append_cap;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)

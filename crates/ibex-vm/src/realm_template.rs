@@ -1370,6 +1370,8 @@ impl Vm {
         self.state.for_in_clean_epoch = 0;
         self.state.args_cache_epoch = 0;
         self.state.args_shapes = [0; 9];
+        self.state.str_append_ext_id = u32::MAX;
+        self.state.str_append_base = core::ptr::null_mut();
         self.state.obj_len_slots = [0; 4];
         self.state.ctor_proto_shapes = [0; 4];
         self.state.ctor_proto_slots = [0; 4];

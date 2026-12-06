@@ -1171,6 +1171,7 @@ pub fn string_trim(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
 /// Direct heap-to-heap string concatenation for any combination of 1-byte and 2-byte strings
 /// (zero intermediate Rust `String` / UTF-8 roundtrip!).
 pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, OutOfMemory> {
+    crate::pic_cache::flush_str_append_tip(vm);
     let (_, tb_a, len_a, _) = unsafe { string_parts(&vm.heap, a.as_ptr().unwrap()) };
     let (_, tb_b, len_b, _) = unsafe { string_parts(&vm.heap, b.as_ptr().unwrap()) };
     if len_a == 0 {
@@ -1291,6 +1292,9 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
                     (*cell).byte_len = total_bytes as u32;
                     (*cell).pad = 0;
                 }
+                if let Some((base, cap)) = vm.heap.external_mut_ptr_and_cap(ext_id) {
+                    crate::pic_cache::arm_str_append_tip(vm, ext_id, ept_handle, base, total_bytes, cap);
+                }
                 return Ok(Value::from_string(ptr));
             }
         }
@@ -1395,6 +1399,9 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         (*cell).ext_id = ext_id;
         (*cell).ept_handle = ept_handle;
         (*cell).byte_len = total_bytes as u32;
+    }
+    if let Some((base, cap)) = scope.vm().heap.external_mut_ptr_and_cap(ext_id) {
+        crate::pic_cache::arm_str_append_tip(scope.vm(), ext_id, ept_handle, base, total_bytes, cap);
     }
     Ok(Value::from_string(ptr))
 }

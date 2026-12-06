@@ -483,6 +483,54 @@ int ibex_try_add_str_fast(
         if (ua == 0u) { *out_val = b; return 1; }
         if (ub == 0u) { *out_val = a; return 1; }
         uint32_t tot = ua + ub;
+        /* O(1) in-place tail-append on active mutable StringExternalCell tip (zero Rust FFI).
+         * @ref LLP 0007.015#23-zero-ffi-c-external-string-tail-append-tip-cache-abirs-dispatch_abih-dispatch_collc-string_opsrs-vmrs-realm_templaters — C external-string tail-append tip
+         */
+        if ((ma & 0xffu) == CELL_STRING_EXT
+            && (ma & (FLAG_EXTERNAL | FLAG_COW | FLAG_HOST_ARENA)) == FLAG_EXTERNAL) {
+            uint32_t a_ext, a_blen;
+            memcpy(&a_ext, pa + 12, 4);
+            memcpy(&a_blen, pa + 24, 4);
+            uint32_t a2 = ma & FLAG_TWO_BYTE, b2 = mb & FLAG_TWO_BYTE;
+            uint32_t bk = mb & 0xffu;
+            int b_no_alias = (bk == CELL_STRING_INLINE);
+            if (!b_no_alias && bk == CELL_STRING_SLICE) {
+                uint32_t par_off; memcpy(&par_off, pb + 20, 4);
+                const uint8_t *par = cage + par_off;
+                uint32_t pmeta; memcpy(&pmeta, par, 4);
+                if ((pmeta & 0xffu) == CELL_STRING_INLINE) {
+                    b_no_alias = 1;
+                } else if ((pmeta & 0xffu) == CELL_STRING_EXT) {
+                    uint32_t p_ext; memcpy(&p_ext, par + 12, 4);
+                    b_no_alias = (p_ext != a_ext);
+                }
+            }
+            if (b_no_alias && a_ext == vm->str_append_ext_id && a_blen == vm->str_append_used
+                && (!b2 || a2) && vm->nursery_ptr + 32u <= vm->nursery_end) {
+                uint32_t add_bytes = a2 ? (ub * 2u) : ub;
+                uint32_t new_used = a_blen + add_bytes;
+                if (new_used >= a_blen && new_used <= vm->str_append_cap && tot <= 0x3fffffffu) {
+                    uint8_t *dst_buf = vm->str_append_base + a_blen;
+                    if (!a2 || b2) {
+                        memcpy(dst_buf, db, add_bytes);
+                    } else {
+                        uint16_t *o16 = (uint16_t *)dst_buf;
+                        for (uint32_t _i = 0; _i < ub; _i++) o16[_i] = (uint16_t)db[_i];
+                    }
+                    vm->str_append_used = new_used;
+                    uint32_t off = vm->nursery_ptr;
+                    vm->nursery_ptr = off + 32u;
+                    uint8_t *nc = cage + off;
+                    uint64_t w0 = (uint64_t)(CELL_STRING_EXT | FLAG_EXTERNAL | a2) | ((uint64_t)tot << 32);
+                    uint64_t w1 = ((uint64_t)a_ext) << 32;
+                    uint64_t w2 = (uint64_t)vm->str_append_ept_handle;
+                    uint64_t w3 = (uint64_t)new_used;
+                    memcpy(nc, &w0, 8); memcpy(nc + 8, &w1, 8); memcpy(nc + 16, &w2, 8); memcpy(nc + 24, &w3, 8);
+                    *out_val = PTAG_STRING | (uint64_t)off;
+                    return 1;
+                }
+            }
+        }
         if (tot > 1024u) return 0;
         uint32_t a2 = ma & FLAG_TWO_BYTE, b2 = mb & FLAG_TWO_BYTE;
         if (__builtin_expect((a2 | b2) == 0u, 1)) {

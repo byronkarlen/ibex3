@@ -348,8 +348,7 @@ pub fn builtin_array_push(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
         }
         && crate::descriptor::is_object_extensible(scope.vm_ref(), ptr)
     {
-        let ep = scope.vm_ref().shapes.proto_epoch;
-        scope.vm().state.array_push_clean_epoch = ep;
+        crate::pic_cache::refresh_array_push_clean_epoch(scope.vm());
         let mut new_len = array_len(scope.vm_ref(), ptr);
         for i in 0..args.len() {
             let a = scope.get_ptr(h_this);

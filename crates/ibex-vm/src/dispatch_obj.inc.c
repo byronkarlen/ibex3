@@ -300,6 +300,18 @@
                         regs[dst] = tv;
                         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     }
+                } else if (kind == CELL_OBJECT && (meta & FLAG_OBJ_NON_CONFIG) != 0u && idx < 8u) {
+                    /* Fast `arguments[idx]` read for unmapped arguments shapes (`LLP 0007.015` §2.2). */
+                    for (uint32_t _ak = idx + 1u; _ak <= 8u; _ak++) {
+                        if (vm->args_shapes[_ak] == len) {
+                            if (__builtin_expect(idx < (meta >> 16), 1)) {
+                                uint32_t sv; memcpy(&sv, obj + 16 + (size_t)idx * 4u, 4);
+                                regs[dst] = unpack_sv(cage, sv);
+                                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                            }
+                            break;
+                        }
+                    }
                 }
             } else if ((meta & 0xffu) == CELL_PROXY) {
                 slow_this = ov; slow_callee = kv; slow_dst = dst;
@@ -430,7 +442,7 @@
                             memcpy(cage + st_off + 16 + (size_t)idx * 8u, &dv, 8);
                             NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                         }
-                    } else if (ek == 1u) {
+                    } else if (ek == 1u || ek == 2u) {
                         uint32_t sv_cap, sv_len;
                         memcpy(&sv_cap, cage + st_off + 4, 4);
                         memcpy(&sv_len, cage + st_off + 8, 4);
@@ -438,7 +450,12 @@
                             if (ek == 2u) {
                                 uint32_t existing_sv;
                                 memcpy(&existing_sv, cage + st_off + 16 + (size_t)idx * 4u, 4);
-                                if (existing_sv == SV_EMPTY) goto L_put_by_val_slow;
+                                if (existing_sv == SV_EMPTY) {
+                                    uint32_t aproto; memcpy(&aproto, obj + 8, 4);
+                                    if (__builtin_expect(vm->array_push_clean_epoch != vm->proto_epoch || aproto != vm->array_proto, 0)) {
+                                        goto L_put_by_val_slow;
+                                    }
+                                }
                             }
                             uint32_t sv = pack_sv(vm, fp, &cage, vv);
                             if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
@@ -620,9 +637,13 @@
             }
             if (kind == CELL_OBJECT) {
                 uint64_t lv;
-                if (ibex_try_obj_get_length(vm, cage, obj, meta, &lv)) {
+                int lr = ibex_try_obj_get_length(vm, cage, obj, meta, &lv);
+                if (lr == 1) {
                     regs[ip[1]] = lv;
                     NEXT_AT(ip + OP_LEN_GET_LENGTH);
+                } else if (lr == 2) {
+                    slow_callee = lv; slow_this = ov; slow_dst = ip[1]; slow_ret_ip = ip + OP_LEN_GET_LENGTH;
+                    goto L_call_getter_slow;
                 }
             }
             if (kind == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {

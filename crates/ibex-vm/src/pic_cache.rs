@@ -78,17 +78,29 @@ pub(crate) fn all_ta_protos_clean_for(vm: &Vm, atom: u32) -> bool {
     true
 }
 
+/// Populate a 2-way set-associative entry in `vm.mega_get` (4096 entries = 2048 2-way sets).
+///
+/// Key namespaces (`mkey`):
+/// - bit 31 == 0: `GetById` `(cur_module_id << 16) | mod_str_id`
+/// - `0x8000_0000 | sym_id`: Symbol `GetByVal` (`Object`/`Array`/`Map`/`Set`)
+/// - `0xFFFF_FFFF`: `OP_GET_LENGTH` on `ObjectCell`
+///
+/// @ref LLP 0007.015#21-full-pic-stale-epoch-refresh--unified-2-way-mega_get-slowrs-pic_cachers-dispatchc-dispatch_objincc-emit_icrs-emitrs — 2-way unified mega_get
 #[inline]
-pub(crate) fn record_mega_get_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::PicEntry) {
+pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::PicEntry) {
     if e.shape_id != 0
         && (e.shape_id < 0x8000_0000
-            || e.shape_id == crate::abi::SYNTH_SHAPE_STRING
-            || e.shape_id == crate::abi::SYNTH_SHAPE_ARRAY)
+            || matches!(
+                e.shape_id,
+                crate::abi::SYNTH_SHAPE_STRING
+                    | crate::abi::SYNTH_SHAPE_ARRAY
+                    | crate::abi::SYNTH_SHAPE_MAP
+                    | crate::abi::SYNTH_SHAPE_SET
+            ))
     {
-        let mkey = (vm.state.cur_module_id << 16) | mod_str_id;
-        let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 4095;
-        vm.caches_dirty |= 4;
-        vm.mega_get[h as usize] = crate::abi::MegaGetEntry {
+        let base = (((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 4094)
+            as usize;
+        let entry = crate::abi::MegaGetEntry {
             shape_id: e.shape_id,
             mod_key: mkey,
             aux_u32: e.aux_u32,
@@ -96,6 +108,155 @@ pub(crate) fn record_mega_get_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::
             kind_epoch: e.kind_epoch,
             pad: 0,
         };
+        vm.caches_dirty |= 4;
+        let e0 = vm.mega_get[base];
+        if e0.shape_id == 0 || (e0.shape_id == e.shape_id && e0.mod_key == mkey) {
+            vm.mega_get[base] = entry;
+        } else {
+            let e1 = vm.mega_get[base + 1];
+            if e1.shape_id == 0 || (e1.shape_id == e.shape_id && e1.mod_key == mkey) {
+                vm.mega_get[base + 1] = entry;
+            } else {
+                // Shift way 0 -> way 1 (MRU in way 0) so hot pairs both stay resident.
+                vm.mega_get[base + 1] = e0;
+                vm.mega_get[base] = entry;
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn record_mega_get_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::PicEntry) {
+    let mkey = (vm.state.cur_module_id << 16) | mod_str_id;
+    record_mega_get_key_impl(vm, mkey, e);
+}
+
+/// Verify that `Array.prototype` & `Object.prototype` have no own accessors or non-writable
+/// array-index properties and cache the epoch in `vm.state.array_push_clean_epoch` so C/AOT
+/// `Array.push` and `HoleySmall` `PutByVal` hit fast paths soundly.
+#[inline]
+pub(crate) fn refresh_array_push_clean_epoch(vm: &mut Vm) {
+    let ep = vm.shapes.proto_epoch;
+    if vm.state.array_push_clean_epoch == ep {
+        return;
+    }
+    let ap = vm.roots.intrinsics.array_proto;
+    let op = vm.roots.intrinsics.object_proto;
+    let (ap_sh, op_sh, chain_ok) = unsafe {
+        let ap_obj = &*(vm.heap.ptr_to_raw(ap) as *const ObjectCell);
+        let op_obj = &*(vm.heap.ptr_to_raw(op) as *const ObjectCell);
+        (
+            ap_obj.header.extra,
+            op_obj.header.extra,
+            ap_obj.proto == op
+                && op_obj.proto.is_null()
+                && !vm.shapes.has_accessor(ap_obj.header.extra)
+                && !vm.shapes.has_accessor(op_obj.header.extra),
+        )
+    };
+    if !chain_ok {
+        return;
+    }
+    let has_ro_idx = |sh: u32| {
+        vm.shapes.own_keys_in_order(sh).into_iter().any(|(k, d)| {
+            (d.attrs & crate::shape::PROP_WRITABLE) == 0
+                && crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(k)).is_some()
+        })
+    };
+    if !has_ro_idx(ap_sh) && !has_ro_idx(op_sh) {
+        vm.state.array_push_clean_epoch = ep;
+    }
+}
+
+/// Slow-path `OP_GET_LENGTH` with `obj_len_shapes` + unified 2-way `mega_get` (`0xFFFF_FFFF`) population.
+///
+/// @ref LLP 0007.015#21-full-pic-stale-epoch-refresh--unified-2-way-mega_get-slowrs-pic_cachers-dispatchc-dispatch_objincc-emit_icrs-emitrs — cache ObjectCell .length in mega_get
+#[inline]
+pub(crate) fn slow_get_length_impl(vm: &mut Vm, ov: Value) -> u64 {
+    crate::es2024_wave2::cache_obj_len_shape(vm, ov);
+    let mut tmp_pic = crate::abi::Pic4::default();
+    let res = crate::object::get_prop_with_ic(vm, ov, vm.wk.length, Some(&mut tmp_pic));
+    if tmp_pic.entries[0].shape_id != 0 && tmp_pic.entries[0].shape_id < 0x8000_0000 {
+        record_mega_get_key_impl(vm, 0xFFFF_FFFF, tmp_pic.entries[0]);
+    }
+    res.raw()
+}
+
+/// Refresh any matching stale-epoch slot inside a full 4-entry `Pic4` and record into 2-way `mega_get`.
+///
+/// @ref LLP 0007.015#21-full-pic-stale-epoch-refresh--unified-2-way-mega_get-slowrs-pic_cachers-dispatchc-dispatch_objincc-emit_icrs-emitrs — in-place full-Pic4 refresh
+#[inline]
+pub(crate) fn refresh_full_pic_and_mega_get(
+    vm: &mut Vm,
+    pic: Option<&mut crate::abi::Pic4>,
+    mod_str_id: u32,
+    ne: crate::abi::PicEntry,
+) {
+    if ne.shape_id != 0 {
+        if let Some(p) = pic {
+            for slot in &mut p.entries {
+                if slot.shape_id == ne.shape_id {
+                    *slot = ne;
+                    break;
+                }
+            }
+        }
+        record_mega_get_impl(vm, mod_str_id, ne);
+    }
+}
+
+/// Refresh any matching stale-epoch slot inside a full 4-entry `Pic4` and record into `mega_put`.
+#[inline]
+pub(crate) fn refresh_full_pic_and_mega_put(
+    vm: &mut Vm,
+    pic: *mut crate::abi::Pic4,
+    mod_str_id: u32,
+    ne: crate::abi::PicEntry,
+) {
+    if ne.shape_id != 0 {
+        if !pic.is_null() {
+            let p = unsafe { &mut *pic };
+            for slot in &mut p.entries {
+                if slot.shape_id == ne.shape_id {
+                    *slot = ne;
+                    break;
+                }
+            }
+        }
+        record_mega_put_impl(vm, mod_str_id, ne);
+    }
+}
+
+/// Flush any C-advanced external-string tail-append `used_len` back into `Heap::externals` and disarm.
+///
+/// @ref LLP 0007.015#23-zero-ffi-c-external-string-tail-append-tip-cache-abirs-dispatch_abih-dispatch_collc-string_opsrs-vmrs-realm_templaters — flush C append tip
+#[inline]
+pub(crate) fn flush_str_append_tip(vm: &mut Vm) {
+    let ext_id = vm.state.str_append_ext_id;
+    if ext_id != u32::MAX {
+        vm.heap
+            .set_external_used(ext_id, vm.state.str_append_used as usize);
+        vm.state.str_append_ext_id = u32::MAX;
+        vm.state.str_append_base = core::ptr::null_mut();
+    }
+}
+
+/// Arm the C external-string tail-append tip cache for a mutable `StringExternalCell` with spare capacity.
+#[inline]
+pub(crate) fn arm_str_append_tip(
+    vm: &mut Vm,
+    ext_id: u32,
+    ept_handle: u32,
+    base: *mut u8,
+    used: usize,
+    cap: usize,
+) {
+    if cap > used && cap <= u32::MAX as usize && !base.is_null() {
+        vm.state.str_append_base = base;
+        vm.state.str_append_ext_id = ext_id;
+        vm.state.str_append_ept_handle = ept_handle;
+        vm.state.str_append_used = used as u32;
+        vm.state.str_append_cap = cap as u32;
     }
 }
 
@@ -244,8 +405,10 @@ pub(crate) fn fn_props_synth_shape(
     }
 }
 
-/// Record Symbol-keyed `obj[sym]` lookup in `by_val_get` (with bit 31 set on `sym_id` so it never
-/// collides with 8-byte-aligned 32-bit cage string pointers).
+/// Record Symbol-keyed `obj[sym]` lookup in unified 2-way `mega_get` (with `mkey = 0x8000_0000 | sym_id`)
+/// covering `Object`, `Array`, `Map`, and `Set` (`[Symbol.iterator]` etc.).
+///
+/// @ref LLP 0007.015#21-full-pic-stale-epoch-refresh--unified-2-way-mega_get-slowrs-pic_cachers-dispatchc-dispatch_objincc-emit_icrs-emitrs — Symbol GetByVal in unified mega_get
 #[inline]
 pub(crate) fn fast_get_by_val_symbol(
     vm: &mut Vm,
@@ -255,6 +418,9 @@ pub(crate) fn fast_get_by_val_symbol(
     key: Value,
 ) -> Option<u64> {
     let sym = key.as_symbol()?;
+    if sym.0 >= 0x7FFF_FFFF {
+        return None;
+    }
     let ktag = sym.0 | 0x8000_0000;
     let epoch_before = vm.shapes.proto_epoch;
     let atom = vm.roots.atoms.intern_symbol(sym);
@@ -264,41 +430,10 @@ pub(crate) fn fast_get_by_val_symbol(
     }
     match hdr.kind() {
         Some(CellKind::Object) => {
-            let sh = hdr.extra;
             let mut tmp = crate::abi::Pic4::default();
             let res = crate::object::get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
             if vm.shapes.proto_epoch == epoch_before {
-                let e = tmp.entries[0];
-                if e.shape_id == sh {
-                    let k = e.kind_epoch & 0xff;
-                    let h = (sh.wrapping_mul(2654435761)
-                        ^ (((ktag >> 3) ^ ktag).wrapping_mul(40503)))
-                        & 1023;
-                    if k == crate::abi::PIC_OWN_INLINE || k == crate::abi::PIC_OWN_OVERFLOW {
-                        let rsl = if k == crate::abi::PIC_OWN_INLINE {
-                            e.slot
-                        } else {
-                            e.aux_u32.wrapping_add(e.slot)
-                        };
-                        if rsl <= 0x00ff_ffff {
-                            vm.caches_dirty |= 1;
-                            vm.by_val_get[h as usize] = crate::abi::ByValEntry {
-                                shape_id: sh,
-                                key_str: ktag,
-                                slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | rsl,
-                                new_shape_id: 0,
-                            };
-                        }
-                    } else if k == crate::abi::PIC_ABSENT {
-                        vm.caches_dirty |= 1;
-                        vm.by_val_get[h as usize] = crate::abi::ByValEntry {
-                            shape_id: sh,
-                            key_str: ktag,
-                            slot_kind: crate::abi::PIC_ABSENT << 24,
-                            new_shape_id: 0,
-                        };
-                    }
-                }
+                record_mega_get_key_impl(vm, ktag, tmp.entries[0]);
             }
             Some(res.raw())
         }
@@ -311,22 +446,27 @@ pub(crate) fn fast_get_by_val_symbol(
                 let mut tmp = crate::abi::Pic4::default();
                 let res = crate::object::get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
                 if vm.shapes.proto_epoch == epoch_before {
-                    let e = tmp.entries[0];
-                    if e.shape_id == crate::abi::SYNTH_SHAPE_ARRAY
-                        && (e.kind_epoch & 0xff) == crate::abi::PIC_ABSENT
-                    {
-                        let sh = crate::abi::SYNTH_SHAPE_ARRAY;
-                        let h = (sh.wrapping_mul(2654435761)
-                            ^ (((ktag >> 3) ^ ktag).wrapping_mul(40503)))
-                            & 1023;
-                        vm.caches_dirty |= 1;
-                        vm.by_val_get[h as usize] = crate::abi::ByValEntry {
-                            shape_id: sh,
-                            key_str: ktag,
-                            slot_kind: crate::abi::PIC_ABSENT << 24,
-                            new_shape_id: 0,
-                        };
-                    }
+                    record_mega_get_key_impl(vm, ktag, tmp.entries[0]);
+                }
+                return Some(res.raw());
+            }
+            None
+        }
+        Some(CellKind::Map | CellKind::Set) => {
+            let (proto, props) = unsafe {
+                let c = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CollectionCell);
+                (c.proto, c.props)
+            };
+            let expected = if hdr.kind() == Some(CellKind::Map) {
+                vm.roots.intrinsics.map_proto
+            } else {
+                vm.roots.intrinsics.set_proto
+            };
+            if props.is_null() && proto == expected {
+                let mut tmp = crate::abi::Pic4::default();
+                let res = crate::object::get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
+                if vm.shapes.proto_epoch == epoch_before {
+                    record_mega_get_key_impl(vm, ktag, tmp.entries[0]);
                 }
                 return Some(res.raw());
             }

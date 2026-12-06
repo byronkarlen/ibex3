@@ -508,9 +508,7 @@ pub unsafe extern "C" fn ibex_slow_array_push(
 pub unsafe extern "C" fn ibex_slow_get_length(state: *mut VmState, obj_raw: u64) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     vm.slow_stats.get_length += 1;
-    let ov = Value(obj_raw);
-    crate::es2024_wave2::cache_obj_len_shape(vm, ov);
-    get_prop_by_atom(vm, ov, vm.wk.length).raw()
+    crate::pic_cache::slow_get_length_impl(vm, Value(obj_raw))
 }
 
 #[unsafe(no_mangle)]
@@ -545,7 +543,7 @@ pub unsafe extern "C" fn ibex_slow_get_by_id(
     if was_full {
         let mut tmp_pic = Pic4::default();
         let res = get_prop_with_ic(vm, Value(obj_raw), atom, Some(&mut tmp_pic));
-        vm.record_mega_get(mod_str_id, tmp_pic.entries[0]);
+        crate::pic_cache::refresh_full_pic_and_mega_get(vm, pic_ref, mod_str_id, tmp_pic.entries[0]);
         if was_proxy { crate::object_fast::sync_proxy_mod_str_cached(vm, mod_str_id, atom); }
         return res.raw();
     }
@@ -612,10 +610,10 @@ pub unsafe extern "C" fn ibex_slow_get_prop_for_call(
         return Value::UNDEFINED.raw();
     };
     let pic_ref = if pic.is_null() { None } else { Some(unsafe { &mut *pic }) };
-    if let Some(ref p) = pic_ref && p.entries[3].shape_id != 0 {
+    if pic_ref.as_ref().is_some_and(|p| p.entries[3].shape_id != 0) {
         let mut tmp_pic = Pic4::default();
         let res = get_prop_with_ic(scope.vm(), obj, atom, Some(&mut tmp_pic));
-        crate::object_fast::record_mega_get_impl(scope.vm(), mod_str_id, tmp_pic.entries[0]);
+        crate::pic_cache::refresh_full_pic_and_mega_get(scope.vm(), pic_ref, mod_str_id, tmp_pic.entries[0]);
         unsafe { *obj_io = scope.get(h_obj).raw(); }
         return res.raw();
     }
@@ -644,7 +642,12 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
     let mut tmp_pic = Pic4::default();
     let res = put_prop_with_ic(vm, Value(obj_raw), atom, Value(val_raw), if is_full { Some(&mut tmp_pic) } else { pic_ref });
     match res {
-        Ok(()) => { if is_full { crate::object_fast::record_mega_put_impl(vm, mod_str_id, tmp_pic.entries[0]); } 0 }
+        Ok(()) => {
+            if is_full {
+                crate::pic_cache::refresh_full_pic_and_mega_put(vm, pic, mod_str_id, tmp_pic.entries[0]);
+            }
+            0
+        }
         Err(exc) => { if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); } 1 }
     }
 }
@@ -812,6 +815,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                 };
             }
             Some(CellKind::Array) => {
+                crate::pic_cache::refresh_array_push_clean_epoch(vm);
                 if hdr.is_frozen_cell() {
                     let err = vm.make_type_error("Cannot mutate frozen array");
                     set_throw(vm, err);

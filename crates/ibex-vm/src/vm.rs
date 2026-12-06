@@ -361,6 +361,11 @@ impl Vm {
             args_callee_sv: 0,
             args_shapes: [0; 9],
             pad4: 0,
+            str_append_base: core::ptr::null_mut(),
+            str_append_ext_id: u32::MAX,
+            str_append_ept_handle: 0,
+            str_append_used: 0,
+            str_append_cap: 0,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -687,6 +692,7 @@ impl Vm {
 
     #[inline(always)]
     pub fn sync_heap_from_state(&mut self) {
+        crate::pic_cache::flush_str_append_tip(self);
         self.heap.nursery_ptr = self.state.nursery_ptr;
         if self.state.fp >= self.state.frames_base {
             let depth = (self.state.fp as usize - self.state.frames_base as usize)
@@ -800,12 +806,6 @@ impl Vm {
     #[inline]
     pub fn try_intern_atom(&mut self, s: &str) -> Result<u32, OutOfMemory> {
         self.roots.atoms.try_intern(&mut self.heap, s)
-    }
-
-    /// Populate the 4096-entry megamorphic `GetById` cache from a resolved `PicEntry`.
-    #[inline]
-    pub(crate) fn record_mega_get(&mut self, mod_str_id: u32, e: crate::abi::PicEntry) {
-        crate::object_fast::record_mega_get_impl(self, mod_str_id, e);
     }
 
     #[inline]

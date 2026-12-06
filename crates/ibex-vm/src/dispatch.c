@@ -20,18 +20,24 @@
  * Used by both `dispatch.c` (`L_call_native_slow`) and `ibex-aot` (avoiding
  * register spills and Rust FFI crossings on hot string/array/map/set/math calls).
  */
-static __attribute__((noinline)) int ibex_try_mega_get(
+/* 2-way set-associative unified mega_get probe (GetById, ObjectCell .length, Symbol GetByVal).
+ * @ref LLP 0007.015#21-full-pic-stale-epoch-refresh--unified-2-way-mega_get-slowrs-pic_cachers-dispatchc-dispatch_objincc-emit_icrs-emitrs — 2-way unified mega_get probe
+ */
+static __attribute__((noinline)) int ibex_try_mega_get_key(
     const VmState *vm,
     const uint8_t *cage,
     const uint8_t *obj,
     uint32_t meta,
     uint32_t sh,
-    uint16_t mod_str_id,
+    uint32_t mkey,
     uint64_t *out_val
 ) {
-    uint32_t mkey = (vm->cur_module_id << 16) | (uint32_t)mod_str_id;
-    const MegaGetEntry *me = &vm->mega_get[((sh * 2654435761u) ^ (mkey * 40503u)) & 4095u];
-    if (__builtin_expect(me->shape_id != sh || me->mod_key != mkey, 0)) return 0;
+    uint32_t base = ((sh * 2654435761u) ^ (mkey * 40503u)) & 4094u;
+    const MegaGetEntry *me = &vm->mega_get[base];
+    if (__builtin_expect(me->shape_id != sh || me->mod_key != mkey, 0)) {
+        me = &vm->mega_get[base + 1u];
+        if (__builtin_expect(me->shape_id != sh || me->mod_key != mkey, 0)) return 0;
+    }
     uint32_t ke = me->kind_epoch;
     uint32_t kind = ke & 0xffu;
     uint32_t sl = me->slot;
@@ -78,6 +84,19 @@ static __attribute__((noinline)) int ibex_try_mega_get(
         }
     }
     return 0;
+}
+
+static inline int ibex_try_mega_get(
+    const VmState *vm,
+    const uint8_t *cage,
+    const uint8_t *obj,
+    uint32_t meta,
+    uint32_t sh,
+    uint16_t mod_str_id,
+    uint64_t *out_val
+) {
+    uint32_t mkey = (vm->cur_module_id << 16) | (uint32_t)mod_str_id;
+    return ibex_try_mega_get_key(vm, cage, obj, meta, sh, mkey, out_val);
 }
 
 static __attribute__((noinline)) int ibex_try_getter_entry(
@@ -393,7 +412,7 @@ static __attribute__((noinline)) int ibex_try_obj_get_length(
         *out_val = unpack_sv(cage, sv);
         return 1;
     }
-    return 0;
+    return ibex_try_mega_get_key(vm, cage, obj, meta, sh, 0xffffffffu, out_val);
 }
 
 static __attribute__((noinline)) int ibex_try_construct_fast(
@@ -694,28 +713,29 @@ static __attribute__((noinline)) int ibex_try_get_by_val_sym(
     uint64_t kv,
     uint64_t *out_val
 ) {
+    uint32_t sym_id = (uint32_t)kv;
+    if (__builtin_expect(sym_id >= 0x7fffffffu, 0)) return 0;
+    uint32_t mkey = sym_id | 0x80000000u;
     const uint8_t *o = cage + (uint32_t)ov;
     uint64_t hdr; memcpy(&hdr, o, 8);
     uint32_t meta = (uint32_t)hdr, kind = meta & 0xffu;
-    uint32_t ktag = ((uint32_t)kv) | 0x80000000u;
-    uint32_t kh = ((ktag >> 3) ^ ktag) * 40503u;
     if (kind == CELL_OBJECT) {
         uint32_t sh = (uint32_t)(hdr >> 32);
-        const ByValEntry *be = &vm->by_val_get[((sh * 2654435761u) ^ kh) & 1023u];
-        if (be->shape_id == sh && be->key_str == ktag) {
-            uint32_t bk = be->slot_kind >> 24;
-            if (bk == PIC_OWN_INLINE) return inline_read_own_slot(cage, o, meta >> 16, be->slot_kind & 0x00ffffffu, out_val);
-            if (bk == PIC_ABSENT) { *out_val = ETAG_UNDEFINED; return 1; }
-        }
+        return ibex_try_mega_get_key(vm, cage, o, meta, sh, mkey, out_val) == 1;
     } else if (kind == CELL_ARRAY) {
         uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 16, 4);
         if (props == 0u && proto == vm->array_proto) {
-            uint32_t sh = SYNTH_SHAPE_ARRAY;
-            const ByValEntry *be = &vm->by_val_get[((sh * 2654435761u) ^ kh) & 1023u];
-            if (be->shape_id == sh && be->key_str == ktag && (be->slot_kind >> 24) == PIC_ABSENT) {
-                *out_val = ETAG_UNDEFINED;
-                return 1;
-            }
+            return ibex_try_mega_get_key(vm, cage, NULL, 0u, SYNTH_SHAPE_ARRAY, mkey, out_val) == 1;
+        }
+    } else if (kind == CELL_MAP) {
+        uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 16, 4);
+        if (props == 0u && proto == vm->map_proto) {
+            return ibex_try_mega_get_key(vm, cage, NULL, 0u, SYNTH_SHAPE_MAP, mkey, out_val) == 1;
+        }
+    } else if (kind == CELL_SET) {
+        uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 16, 4);
+        if (props == 0u && proto == vm->set_proto) {
+            return ibex_try_mega_get_key(vm, cage, NULL, 0u, SYNTH_SHAPE_SET, mkey, out_val) == 1;
         }
     }
     return 0;

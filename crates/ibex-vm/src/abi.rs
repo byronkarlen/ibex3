@@ -545,6 +545,12 @@ pub struct VmState {
     pub args_callee_sv: u32,
     pub args_shapes: [u32; 9],
     pub pad4: u32,
+    /// Active mutable external-string tail-append tip cache (`LLP 0007.015` §2.3).
+    pub str_append_base: *mut u8,
+    pub str_append_ext_id: u32,
+    pub str_append_ept_handle: u32,
+    pub str_append_used: u32,
+    pub str_append_cap: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
