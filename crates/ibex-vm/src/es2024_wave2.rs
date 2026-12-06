@@ -616,6 +616,7 @@ pub(crate) fn builtin_array_concat(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
+    crate::pic_cache::refresh_array_push_clean_epoch(vm);
     let mut scope = vm.root_scope();
     let h_args = scope.root_slice(args);
     let o = crate::array_generic::require_coercible(scope.vm(), this_val, "concat")?;

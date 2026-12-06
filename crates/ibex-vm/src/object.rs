@@ -1073,15 +1073,19 @@ pub fn put_prop_with_ic(
                     vm.sync_epoch_and_caches();
                 } else if atom != vm.wk.proto_key
                     && let Some(p) = pic
-                    && slot < inline_cap
                 {
+                    let kind = if slot < inline_cap {
+                        PIC_ADD_INLINE
+                    } else {
+                        crate::abi::PIC_ADD_OVERFLOW
+                    };
                     insert_pic(
                         p,
                         PicEntry {
                             shape_id,
                             aux_u32: new_shape,
                             slot,
-                            kind_epoch: PicEntry::pack_kind_epoch(PIC_ADD_INLINE, vm.shapes.proto_epoch),
+                            kind_epoch: PicEntry::pack_kind_epoch(kind, vm.shapes.proto_epoch),
                         },
                     );
                 }

@@ -282,6 +282,7 @@ static inline uint32_t clamp_slice_rel(double d, uint32_t len) {
 }
 
 /* @ref LLP 0007.016#23-c-fast-path-for-objectassign-abirs-dispatch_abih-dispatch_fast_extrac-object_fastrs-vmrs-realm_templaters — C Object.assign fast path */
+/* @ref LLP 0007.018#21-iterator-symboliterator-synthetic-shapes-multi-arg-objectassign--stringprototypevalueof-dispatchc-pic_cachers-dispatch_fast_extrac-dispatch_fast_w16c-dispatch_nativec — multi-arg C Object.assign fast path */
 static int ibex_try_object_assign_fast(
     VmState *vm,
     uint8_t *cage,
@@ -289,48 +290,67 @@ static int ibex_try_object_assign_fast(
     uint32_t slow_argc,
     uint64_t *out_res
 ) {
-    if (__builtin_expect(slow_argc != 2u
-                         || (slow_args[0] & PTAG_MASK) != PTAG_OBJECT
-                         || (slow_args[1] & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
-    uint32_t dst_off = (uint32_t)slow_args[0], src_off = (uint32_t)slow_args[1];
-    uint8_t *dst = cage + dst_off, *src = cage + src_off;
-    uint64_t dhdr, shdr; memcpy(&dhdr, dst, 8); memcpy(&shdr, src, 8);
-    uint32_t dmeta = (uint32_t)dhdr, smeta = (uint32_t)shdr;
-    if (__builtin_expect((dmeta & (0xffu | FLAG_FROZEN)) != CELL_OBJECT
-                         || (smeta & 0xffu) != CELL_OBJECT, 0)) return 0;
-    uint32_t ssh = (uint32_t)(shdr >> 32);
-    if (__builtin_expect(ssh == vm->empty_shape_id, 0)) {
-        *out_res = slow_args[0];
-        return 1;
+    if (__builtin_expect(slow_argc < 2u || slow_argc > 8u
+                         || (slow_args[0] & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    uint32_t dst_off = (uint32_t)slow_args[0];
+    uint8_t *dst = cage + dst_off;
+    uint64_t dhdr; memcpy(&dhdr, dst, 8);
+    uint32_t dmeta = (uint32_t)dhdr;
+    if (__builtin_expect((dmeta & (0xffu | FLAG_FROZEN)) != CELL_OBJECT, 0)) return 0;
+    uint32_t dov, dproto;
+    memcpy(&dov, dst + 8, 4); memcpy(&dproto, dst + 12, 4);
+    if (__builtin_expect(dov != 0u || (dproto != vm->object_proto && dproto != 0u), 0)) return 0;
+    uint32_t dicap = dmeta >> 16;
+    uint32_t cur_dsh = (uint32_t)(dhdr >> 32);
+    uint32_t ep24 = vm->proto_epoch & 0x00ffffffu;
+    const ObjectAssignEntry *aes[8];
+    const uint8_t *srcs[8];
+    uint32_t cnts[8];
+    uint32_t n_apply = 0u;
+    for (uint32_t a = 1u; a < slow_argc; a++) {
+        uint64_t sv_arg = slow_args[a];
+        if (sv_arg == ETAG_UNDEFINED || sv_arg == ETAG_NULL) continue;
+        if (__builtin_expect((sv_arg & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+        uint32_t src_off = (uint32_t)sv_arg;
+        if (src_off == dst_off) continue;
+        const uint8_t *src = cage + src_off;
+        uint64_t shdr; memcpy(&shdr, src, 8);
+        uint32_t smeta = (uint32_t)shdr;
+        if (__builtin_expect((smeta & 0xffu) != CELL_OBJECT, 0)) return 0;
+        uint32_t ssh = (uint32_t)(shdr >> 32);
+        if (ssh == vm->empty_shape_id) continue;
+        uint32_t sov; memcpy(&sov, src + 8, 4);
+        if (__builtin_expect(sov != 0u, 0)) return 0;
+        const ObjectAssignEntry *ae = &vm->assign_cache[((cur_dsh * 2654435761u) ^ (ssh * 40503u)) & 63u];
+        if (__builtin_expect(ae->dst_shape != cur_dsh || ae->src_shape != ssh
+                             || (ae->epoch_count >> 8) != ep24, 0)) return 0;
+        uint32_t cnt = ae->epoch_count & 0xffu;
+        uint32_t sicap = smeta >> 16;
+        if (__builtin_expect(cnt == 0u || cnt > 8u || cnt > sicap, 0)) return 0;
+        for (uint32_t i = 0u; i < cnt; i++) {
+            if (__builtin_expect(ae->dst_slots[i] >= dicap, 0)) return 0;
+        }
+        aes[n_apply] = ae;
+        srcs[n_apply] = src;
+        cnts[n_apply] = cnt;
+        n_apply++;
+        cur_dsh = ae->out_shape;
     }
-    uint32_t dov, dproto, sov;
-    memcpy(&dov, dst + 8, 4); memcpy(&dproto, dst + 12, 4); memcpy(&sov, src + 8, 4);
-    if (__builtin_expect(dov != 0u || sov != 0u
-                         || (dproto != vm->object_proto && dproto != 0u), 0)) return 0;
-    uint32_t dsh = (uint32_t)(dhdr >> 32);
-    const ObjectAssignEntry *ae = &vm->assign_cache[((dsh * 2654435761u) ^ (ssh * 40503u)) & 63u];
-    if (__builtin_expect(ae->dst_shape != dsh || ae->src_shape != ssh
-                         || (ae->epoch_count >> 8) != (vm->proto_epoch & 0x00ffffffu), 0)) return 0;
-    uint32_t cnt = ae->epoch_count & 0xffu;
-    uint32_t dicap = dmeta >> 16, sicap = smeta >> 16;
-    if (__builtin_expect(cnt == 0u || cnt > 8u || cnt > sicap, 0)) return 0;
-    if (__builtin_expect(dst_off == src_off, 0)) {
-        *out_res = slow_args[0];
-        return 1;
+    if (n_apply > 0u) {
+        uint32_t *ds = (uint32_t *)(dst + 16);
+        int need_wb = (dst_off < vm->nursery_start);
+        for (uint32_t k = 0u; k < n_apply; k++) {
+            const ObjectAssignEntry *ae = aes[k];
+            const uint32_t *ss = (const uint32_t *)(srcs[k] + 16);
+            uint32_t cnt = cnts[k];
+            for (uint32_t i = 0u; i < cnt; i++) {
+                uint32_t sv = ss[i];
+                ds[ae->dst_slots[i]] = sv;
+                if (need_wb) check_write_barrier(vm, cage, dst_off, sv);
+            }
+        }
+        memcpy(dst + 4, &cur_dsh, 4);
     }
-    for (uint32_t i = 0u; i < cnt; i++) {
-        if (__builtin_expect(ae->dst_slots[i] >= dicap, 0)) return 0;
-    }
-    const uint32_t *ss = (const uint32_t *)(src + 16);
-    uint32_t *ds = (uint32_t *)(dst + 16);
-    int need_wb = (dst_off < vm->nursery_start);
-    for (uint32_t i = 0u; i < cnt; i++) {
-        uint32_t sv = ss[i];
-        ds[ae->dst_slots[i]] = sv;
-        if (need_wb) check_write_barrier(vm, cage, dst_off, sv);
-    }
-    uint32_t osh = ae->out_shape;
-    memcpy(dst + 4, &osh, 4);
     *out_res = slow_args[0];
     return 1;
 }
@@ -599,7 +619,7 @@ static int ibex_try_from_char_code_fast(
 }
 
 /* @ref LLP 0007.017#24-spread-push-arrayappenditerable411--functionapply--arraypush-multi-arg-arraypush33--dense-arrayfill48-dispatch_fast_extrac-dispatch_callincc-dispatch_nativec-arrayrs-iter_opsrs-fast_pathsrs — dense array append helper for ArrayAppendIterable & Function.apply(Array.push) */
-static int ibex_try_array_append_dense_array(
+int ibex_try_array_append_dense_array(
     VmState *vm,
     uint8_t *cage,
     uint64_t dst_val,

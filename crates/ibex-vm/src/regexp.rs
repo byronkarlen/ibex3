@@ -444,7 +444,7 @@ impl RegExpCache {
             .saturating_add(128);
         let id = self.programs.len() as u32;
         self.fast_table
-            .push(crate::regexp_fast::build_regexp_fast_entry(&compiled));
+            .push(crate::fast_paths::build_regexp_fast_entry_ext(&compiled));
         self.programs.push(compiled.clone());
         self.tracked_bytes = self.tracked_bytes.saturating_add(prog_bytes);
         self.by_key.insert((source.to_string(), flags), id);

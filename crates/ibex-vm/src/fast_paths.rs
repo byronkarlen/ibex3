@@ -1091,6 +1091,60 @@ pub(crate) fn try_fast_array_join(
     Ok(Some(Value::from_string(out)))
 }
 
+/// Extended `RegExpFastEntry` builder (`kind == 8`: `[Class] | a(?=b)` global tokenizer pattern).
+///
+/// @ref LLP 0007.018#24-graphql-engine--postcss-gval-regexpprototypetest172--dense-arrayprototypeconcat46-dispatch_fast_w16c-dispatch_objincc-dispatch_nativec — kind 8 RegExpFastEntry for Class | a(?=b)
+pub(crate) fn build_regexp_fast_entry_ext(
+    c: &crate::regexp::CompiledRegExp,
+) -> crate::abi::RegExpFastEntry {
+    use crate::regexp::Op;
+    let base = crate::regexp_fast::build_regexp_fast_entry(c);
+    if (base.kind != 0 && base.kind != 6)
+        || (c.flags & (crate::regexp::FLAG_I | crate::regexp::FLAG_U)) != 0
+    {
+        return base;
+    }
+    if c.ops.len() == 8
+        && matches!(c.ops[0], Op::Save(0))
+        && matches!(c.ops[1], Op::Split(2, 4))
+        && let Op::Class(cid) = c.ops[2]
+        && matches!(c.ops[3], Op::Jump(6))
+        && let Op::Lit(a) = c.ops[4]
+        && let Op::Lookaround(sub, true, false) = c.ops[5]
+        && matches!(c.ops[6], Op::Save(1))
+        && matches!(c.ops[7], Op::Match)
+        && a < 128
+        && let Some(sp) = c.sub_progs.get(sub as usize)
+        && sp.ops.len() == 2
+        && let Op::Lit(b) = sp.ops[0]
+        && matches!(sp.ops[1], Op::Match)
+        && b < 128
+    {
+        let cls = &c.classes[cid as usize];
+        if cls.unicode_props.is_empty() {
+            let mut m = [0u64; 2];
+            for ch in 0..128u8 {
+                if cls.matches(ch as u16, false) {
+                    m[(ch >> 6) as usize] |= 1u64 << (ch & 63);
+                }
+            }
+            let bail = u32::from(
+                cls.negated
+                    || cls.specials != 0
+                    || !cls.ranges.is_empty()
+                    || !cls.astral_ranges.is_empty(),
+            );
+            return crate::abi::RegExpFastEntry {
+                mask_lo: m[0],
+                mask_hi: m[1],
+                kind: 8,
+                aux: ((a as u32) << 16) | ((b as u32) << 8) | bail,
+            };
+        }
+    }
+    base
+}
+
 #[cfg(test)]
 mod wave15_tests {
     use crate::{Vm, VmConfig};
@@ -1310,5 +1364,126 @@ mod wave15_tests {
             let (_, out) = run_vm(src, stress);
             assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
         }
+    }
+
+    #[test]
+    fn wave16_iter_symbol_multi_assign_overflow_put_and_reflect() {
+        let src = r#"
+            // Per-prototype synthetic Symbol.iterator on Map/Set/Array iterators
+            const m = new Map([['a', 1], ['b', 2]]);
+            const s = new Set([10, 20]);
+            const arr = [100, 200];
+            let itSum = 0;
+            for (let r = 0; r < 6; r++) {
+                for (const [, v] of m.entries()) itSum += v;
+                for (const v of s.values()) itSum += v;
+                for (const v of arr.values()) itSum += v;
+            }
+            // Multi-arg Object.assign with null/undefined skip + String.prototype.valueOf
+            const a1 = { x: 1, y: 2 }, a2 = { z: 3 }, a3 = { y: 20, w: 4 };
+            let maSum = 0;
+            for (let i = 0; i < 10; i++) {
+                const t = Object.assign({}, null, a1, undefined, a2, a3);
+                maSum += t.x + t.y + t.z + t.w;
+            }
+            const sv = 'hello'.valueOf() + 'world'.toString();
+
+            // PIC_ADD_OVERFLOW (>16 own properties added repeatedly on fresh objects)
+            function makeBig(k) {
+                const o = {};
+                o.p0 = k; o.p1 = 1; o.p2 = 2; o.p3 = 3; o.p4 = 4; o.p5 = 5; o.p6 = 6; o.p7 = 7;
+                o.p8 = 8; o.p9 = 9; o.p10 = 10; o.p11 = 11; o.p12 = 12; o.p13 = 13; o.p14 = 14;
+                o.p15 = 15; o.p16 = k + 16; o.p17 = k + 17; o.p18 = k + 18; o.p19 = k + 19;
+                return o;
+            }
+            let bigSum = 0;
+            for (let i = 0; i < 12; i++) {
+                const b = makeBig(i);
+                bigSum += b.p0 + b.p16 + b.p19;
+            }
+
+            // Reflect.get on overflow prototype slot + Reflect.apply forwarding
+            const proto = {};
+            for (let i = 0; i < 30; i++) proto['m' + i] = i * 10;
+            const child = Object.create(proto);
+            let rgSum = 0;
+            for (let i = 0; i < 10; i++) rgSum += Reflect.get(child, 'm25', child);
+            const pushed = [1, 2];
+            const nlen = Reflect.apply(Array.prototype.push, pushed, [3, 4, 5]);
+            const cc = Reflect.apply(String.fromCharCode, null, [65, 66, 67]);
+
+            globalThis.__out = (itSum === 6 * 333 && maSum === 280 && sv === 'helloworld'
+                && bigSum === 618 && rgSum === 2500
+                && nlen === 5 && pushed[4] === 5 && cc === 'ABC') ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            let (_, out) = run_vm(src, stress);
+            assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
+    fn wave16_protocols_builtins_global_regexp_concat_oob_and_push_grow() {
+        let src = r#"
+            // OP_ARRAY_PUSH nursery growth (PackedDouble -> PackedValues + >64 elems)
+            const pd = [];
+            for (let i = 0; i < 100; i++) pd.push(i + 0.5);
+            pd.push('str');
+            const pv = [];
+            for (let i = 0; i < 80; i++) pv.push({ i });
+
+            // ArrayBuffer.isView, isFinite, Number, parseFloat, substr, lastIndexOf
+            const ab = new ArrayBuffer(8);
+            const u8 = new Uint8Array(ab);
+            const dv = new DataView(ab);
+            const viewsOk = ArrayBuffer.isView(u8) && ArrayBuffer.isView(dv)
+                && !ArrayBuffer.isView(ab) && !ArrayBuffer.isView({}) && !ArrayBuffer.isView([1])
+                && !ArrayBuffer.isView('x') && !ArrayBuffer.isView(null);
+            const finOk = isFinite(42) && isFinite(-3.5) && !isFinite(Infinity) && !isFinite(NaN)
+                && isFinite(null) && isFinite(true) && !isFinite(undefined);
+            const numOk = Number() === 0 && Number('  -42.25 ') === -42.25 && Number('  ') === 0
+                && Number(true) === 1 && Number(null) === 0 && Number.isNaN(Number('abc'))
+                && parseFloat(' 12.5px') === 12.5 && parseFloat('-0.125x') === -0.125
+                && Number.isNaN(parseFloat('  '));
+            const strOk = 'abcdef'.substr(2, 3) === 'cde' && 'abcdef'.substr(-2) === 'ef'
+                && 'abcdef'.substr(2, 0) === '' && 'ababa'.lastIndexOf('ba') === 3
+                && 'ababa'.lastIndexOf('ba', 2) === 1 && 'ababa'.lastIndexOf('z') === -1;
+
+            // Global single-char-class RegExp.prototype.test + lastIndex update
+            const re = /[ \t;{}]/g;
+            const css = 'color: red; width: 10px}';
+            re.lastIndex = 0;
+            const t1 = re.test(css); const i1 = re.lastIndex; // space at 6 -> 7
+            const t2 = re.test(css); const i2 = re.lastIndex; // ';' at 10 -> 11
+            re.lastIndex = 23;
+            const t3 = re.test(css); const i3 = re.lastIndex; // '}' at 23 -> 24
+            const t4 = re.test(css); const i4 = re.lastIndex; // false -> 0
+
+            // Dense Array.prototype.concat + OOB array read + Symbol.isConcatSpreadable guard
+            const c1 = [1, 2].concat([3, 4]);
+            const c2 = ['a'].concat('b');
+            const oob = c1[99];
+            const noSpread = [10, 20];
+            noSpread[Symbol.isConcatSpreadable] = false;
+            const c3 = [1].concat(noSpread);
+
+            globalThis.__out = (pd.length === 101 && pd[99] === 99.5 && pd[100] === 'str'
+                && pv.length === 80 && pv[79].i === 79
+                && viewsOk && finOk && numOk && strOk
+                && t1 && i1 === 7 && t2 && i2 === 11 && t3 && i3 === 24 && !t4 && i4 === 0
+                && c1.join(',') === '1,2,3,4' && c2.join(',') === 'a,b' && oob === undefined
+                && c3.length === 2 && Array.isArray(c3[1])) ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            let (_, out) = run_vm(src, stress);
+            assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+        let re_we = crate::regexp::compile_regexp(
+            r##"[\t\n\f\r !"#'():;@[\\\]{}]|\/(?=\*)"##,
+            crate::regexp::FLAG_G,
+        )
+        .expect("compile RE_WORD_END");
+        let fe_we = crate::fast_paths::build_regexp_fast_entry_ext(&re_we);
+        assert_eq!(fe_we.kind, 8, "RE_WORD_END ops={:?} subs={:?}", re_we.ops, re_we.sub_progs);
     }
 }

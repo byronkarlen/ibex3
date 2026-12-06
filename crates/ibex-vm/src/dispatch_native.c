@@ -68,6 +68,9 @@ int ibex_try_call_native_fast(
     if (bid == 14u || bid == 33u || bid == 35u || bid == 48u || bid == 49u || bid == 61u || bid == 132u || bid == 191u || bid == 250u || (bid >= 231u && bid <= 233u)) {
         return ibex_try_call_extra_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
+    if (bid == 4u || bid == 6u || bid == 46u || bid == 80u || bid == 254u || bid == 290u || bid == 331u || bid == 499u || bid == 569u) {
+        return ibex_try_call_w16_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
+    }
     if ((bid >= 211u && bid <= 230u) || bid == 283u || bid == 409u) {
         return ibex_try_call_coll_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
@@ -1024,6 +1027,9 @@ int ibex_try_call_native_fast(
                     }
                 }
             }
+        }
+        if (bid == 172u) {
+            return ibex_try_call_w16_fast(vm, cage, 172u, slow_this, slow_args, slow_argc, out_res);
         }
     } else if (bid == 75u && vm->fuel_remaining_u64 == UINT64_MAX
         && vm->regexp_replace_valid_epoch == vm->proto_epoch

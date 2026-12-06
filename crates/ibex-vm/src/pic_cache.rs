@@ -91,6 +91,7 @@ pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::Pi
     if e.shape_id != 0
         && (e.kind_epoch & 0xff) != crate::abi::PIC_COLL_SIZE
         && (e.shape_id < 0x8000_0000
+            || (e.shape_id & 0xC000_0000) == 0x8000_0000
             || matches!(
                 e.shape_id,
                 crate::abi::SYNTH_SHAPE_STRING
@@ -158,13 +159,12 @@ pub(crate) fn refresh_array_push_clean_epoch(vm: &mut Vm) {
     if !chain_ok {
         return;
     }
-    let has_ro_idx = |sh: u32| {
-        vm.shapes.own_keys_in_order(sh).into_iter().any(|(k, d)| {
-            (d.attrs & crate::shape::PROP_WRITABLE) == 0
-                && crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(k)).is_some()
+    let has_any_idx = |sh: u32| {
+        vm.shapes.own_keys_in_order(sh).into_iter().any(|(k, _)| {
+            crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(k)).is_some()
         })
     };
-    if !has_ro_idx(ap_sh) && !has_ro_idx(op_sh) {
+    if !has_any_idx(ap_sh) && !has_any_idx(op_sh) {
         vm.state.array_push_clean_epoch = ep;
         vm.state.array_ctor = vm.roots.intrinsics.array_ctor;
         vm.state.array_ctor_slot = compute_array_slice_ctor_slot(vm, ap_sh);
@@ -177,6 +177,11 @@ pub(crate) fn refresh_array_push_clean_epoch(vm: &mut Vm) {
 ///
 /// @ref LLP 0007.016#24-c--dense-rust-fast-paths-for-arrayprototypeslice--arrayprototypeshift-dispatch_fast_extrac-array_genericrs-pic_cachers-intrinsicsrs — sound ArraySpeciesCreate verification
 fn compute_array_slice_ctor_slot(vm: &mut Vm, ap_sh: u32) -> u32 {
+    let a_spread = vm.roots.atoms.intern_symbol(crate::collections::SYM_IS_CONCAT_SPREADABLE);
+    let op_sh = unsafe { (*(vm.heap.ptr_to_raw(vm.roots.intrinsics.object_proto) as *const ObjectCell)).header.extra };
+    if vm.shapes.lookup(ap_sh, a_spread).is_some() || vm.shapes.lookup(op_sh, a_spread).is_some() {
+        return u32::MAX;
+    }
     let a_ctor = vm.roots.atoms.intern("constructor");
     let Some(cd) = vm.shapes.lookup(ap_sh, a_ctor) else {
         return u32::MAX;
@@ -860,10 +865,25 @@ pub(crate) fn fast_get_by_val_symbol(
         Some(CellKind::Object) => {
             let mut tmp = crate::abi::Pic4::default();
             let res = crate::object::get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
-            if vm.shapes.proto_epoch == epoch_before
-                && (vm.iter_obj_shape == 0 || hdr.extra != vm.iter_obj_shape)
-            {
-                record_mega_get_key_impl(vm, ktag, tmp.entries[0]);
+            if vm.shapes.proto_epoch == epoch_before {
+                if vm.iter_obj_shape != 0 && hdr.extra == vm.iter_obj_shape {
+                    // @ref LLP 0007.018#21-iterator-symboliterator-synthetic-shapes-multi-arg-objectassign--stringprototypevalueof-dispatchc-pic_cachers-dispatch_fast_extrac-dispatch_fast_w16c-dispatch_nativec — per-prototype synthetic shape for iter_obj_shape
+                    let iproto =
+                        unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).proto }.raw();
+                    let k = tmp.entries[0].kind_epoch & 0xff;
+                    if iproto != 0
+                        && iproto < 0x4000_0000
+                        && (k == crate::abi::PIC_PROTO_INLINE
+                            || k == crate::abi::PIC_PROTO_OVERFLOW
+                            || k == crate::abi::PIC_ABSENT)
+                    {
+                        let mut e = tmp.entries[0];
+                        e.shape_id = 0x8000_0000u32 | iproto;
+                        record_mega_get_key_impl(vm, ktag, e);
+                    }
+                } else {
+                    record_mega_get_key_impl(vm, ktag, tmp.entries[0]);
+                }
             }
             Some(res.raw())
         }
@@ -1445,20 +1465,18 @@ pub(crate) fn try_reflect_get_fast_and_cache(
                 return None;
             }
             let val = crate::object::read_own_slot(vm, cur, desc.slot);
-            if !is_dict
-                && !vm.shapes.is_dict(csh)
+            // @ref LLP 0007.018#22-pic_add_overflow-dictoverflow-reflectget250--reflectapply254--op_array_push-nursery-growth-abirs-dispatch_abih-objectrs-dispatch_objincc-dispatch_fast_inlineh-dispatch_fast_extrac-dispatch_fast_w16c-pic_cachers-emit_icrs — allow PIC_PROTO_OVERFLOW & dict proto holders
+            if (!is_dict || vm.shapes.is_proto(sh))
                 && vm.shapes.is_proto(csh)
                 && atom != vm.wk.proto_key
-                && desc.slot < chdr.aux() as u32
                 && desc.slot <= 0x00ff_ffff
             {
-                record_by_val_get(
-                    vm,
-                    sh,
-                    key_ptr,
-                    (crate::abi::PIC_PROTO_INLINE << 24) | desc.slot,
-                    cur.raw(),
-                );
+                let pk = if desc.slot < chdr.aux() as u32 {
+                    crate::abi::PIC_PROTO_INLINE
+                } else {
+                    crate::abi::PIC_PROTO_OVERFLOW
+                };
+                record_by_val_get(vm, sh, key_ptr, (pk << 24) | desc.slot, cur.raw());
             }
             return Some(Ok(val));
         }

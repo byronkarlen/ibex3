@@ -766,7 +766,12 @@ static __attribute__((noinline)) int ibex_try_get_by_val_sym(
     uint32_t meta = (uint32_t)hdr, kind = meta & 0xffu;
     if (kind == CELL_OBJECT) {
         uint32_t sh = (uint32_t)(hdr >> 32);
-        if (__builtin_expect(sh == vm->iter_obj_shape && sh != 0u, 0)) return 0;
+        /* @ref LLP 0007.018#21-iterator-symboliterator-synthetic-shapes-multi-arg-objectassign--stringprototypevalueof-dispatchc-pic_cachers-dispatch_fast_extrac-dispatch_fast_w16c-dispatch_nativec — per-prototype synthetic shape for iter_obj_shape */
+        if (__builtin_expect(sh == vm->iter_obj_shape && sh != 0u, 0)) {
+            uint32_t iproto; memcpy(&iproto, o + 12, 4);
+            if (iproto == 0u || iproto >= 0x40000000u) return 0;
+            return ibex_try_mega_get_key(vm, cage, NULL, 0u, 0x80000000u | iproto, mkey, out_val) == 1;
+        }
         return ibex_try_mega_get_key(vm, cage, o, meta, sh, mkey, out_val) == 1;
     } else if (kind == CELL_ARRAY) {
         uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 16, 4);

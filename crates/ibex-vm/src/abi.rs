@@ -24,6 +24,7 @@ pub const PIC_TA_BYTE_OFFSET: u32 = 13;
 pub const PIC_TA_BUFFER: u32 = 14;
 pub const PIC_AB_BYTE_LEN: u32 = 15;
 pub const PIC_ARRAY_LEN_PUT: u32 = 16;
+pub const PIC_ADD_OVERFLOW: u32 = 17;
 
 /// Synthetic PIC shape IDs for non-`ObjectCell` prototype method caches (must match `dispatch_abi.h`).
 pub const SYNTH_SHAPE_STRING: u32 = 0xFFFF_FF01;

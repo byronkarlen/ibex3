@@ -222,6 +222,10 @@
                     memcpy(obj2 + 4, &new_sh, 4);
                     check_write_barrier(vm, cage, obj_off, sv);
                     NEXT_AT(ip + OP_LEN_PUT_BY_ID);
+                } else if (kind == PIC_ADD_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+                    if (ibex_try_put_add_overflow(vm, cage, obj_off, obj, icap, sl, aux_u32, vv)) {
+                        NEXT_AT(ip + OP_LEN_PUT_BY_ID);
+                    }
                 }
             } else if ((meta & 0xffu) == CELL_ARRAY) {
                 if (ibex_try_put_arr_len(cage, obj, ohdr, ics[ip[5]].entries, vv)) {
@@ -312,6 +316,15 @@
                             break;
                         }
                     }
+                }
+            }
+            if ((meta & 0xffu) == CELL_ARRAY && (meta & FLAG_ARRAY_HAS_INDEX_PROPS) == 0u
+                && (meta >> 16) <= 2u && vm->array_push_clean_epoch == vm->proto_epoch) {
+                uint32_t aproto, aprops;
+                memcpy(&aproto, obj + 8, 4); memcpy(&aprops, obj + 16, 4);
+                if (aproto == vm->array_proto && aprops == 0u) {
+                    regs[dst] = ETAG_UNDEFINED;
+                    NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                 }
             }
             if ((meta & 0xffu) == CELL_OBJECT && idx < 0x7ffffff0u) {
@@ -630,6 +643,9 @@
                         check_write_barrier(vm, cage, st_off, sv);
                         NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
                     }
+                }
+                if (ibex_try_array_push_grow_1(vm, cage, arr_off, ar, meta, len, st_off, vv)) {
+                    NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
                 }
             }
         }

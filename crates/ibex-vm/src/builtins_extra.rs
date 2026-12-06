@@ -31,20 +31,41 @@ pub fn invoke_bound_callback(
     args: &[Value],
 ) -> Result<Value, Value> {
     let _ = this;
-    if let Some(BoundCallback::BoundFn { target, this_arg, preset_args }) =
-        vm.roots.bound_callbacks.get(cb_id as usize)
-    {
-        let (target, this_arg, total) = (*target, *this_arg, preset_args.len() + args.len());
-        if total <= 8 {
-            let mut buf = [Value::UNDEFINED; 8];
-            buf[..preset_args.len()].copy_from_slice(preset_args);
-            buf[preset_args.len()..total].copy_from_slice(args);
-            return vm.call_value(target, this_arg, &buf[..total]);
+    // @ref LLP 0007.018#25-async-promise-resolver-fast-path-promise_es2024rs-promisers-builtinsrs-dispatch_fast_w16c — zero-clone fast dispatch for PromiseResolve/PromiseReject
+    match vm.roots.bound_callbacks.get(cb_id as usize) {
+        Some(&BoundCallback::PromiseResolve { promise, settled_id }) => {
+            if vm.roots.promise_settled[settled_id as usize] {
+                return Ok(Value::UNDEFINED);
+            }
+            vm.roots.promise_settled[settled_id as usize] = true;
+            let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+            resolve_promise(vm, promise, val).map_err(|_| vm.make_range_error("Out of memory"))?;
+            return Ok(Value::UNDEFINED);
         }
-        let mut full_args = Vec::with_capacity(total);
-        full_args.extend_from_slice(preset_args);
-        full_args.extend_from_slice(args);
-        return vm.call_value(target, this_arg, &full_args);
+        Some(&BoundCallback::PromiseReject { promise, settled_id }) => {
+            if vm.roots.promise_settled[settled_id as usize] {
+                return Ok(Value::UNDEFINED);
+            }
+            vm.roots.promise_settled[settled_id as usize] = true;
+            let reason = args.first().copied().unwrap_or(Value::UNDEFINED);
+            settle_promise(vm, promise, PROMISE_REJECTED, reason)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            return Ok(Value::UNDEFINED);
+        }
+        Some(BoundCallback::BoundFn { target, this_arg, preset_args }) => {
+            let (target, this_arg, total) = (*target, *this_arg, preset_args.len() + args.len());
+            if total <= 8 {
+                let mut buf = [Value::UNDEFINED; 8];
+                buf[..preset_args.len()].copy_from_slice(preset_args);
+                buf[preset_args.len()..total].copy_from_slice(args);
+                return vm.call_value(target, this_arg, &buf[..total]);
+            }
+            let mut full_args = Vec::with_capacity(total);
+            full_args.extend_from_slice(preset_args);
+            full_args.extend_from_slice(args);
+            return vm.call_value(target, this_arg, &full_args);
+        }
+        _ => {}
     }
     let cb = vm
         .roots
@@ -53,25 +74,6 @@ pub fn invoke_bound_callback(
         .cloned()
         .ok_or_else(|| vm.make_type_error("Invalid internal callback"))?;
     match cb {
-        BoundCallback::PromiseResolve { promise, settled_id } => {
-            if vm.roots.promise_settled[settled_id as usize] {
-                return Ok(Value::UNDEFINED);
-            }
-            vm.roots.promise_settled[settled_id as usize] = true;
-            let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-            resolve_promise(vm, promise, val).map_err(|_| vm.make_range_error("Out of memory"))?;
-            Ok(Value::UNDEFINED)
-        }
-        BoundCallback::PromiseReject { promise, settled_id } => {
-            if vm.roots.promise_settled[settled_id as usize] {
-                return Ok(Value::UNDEFINED);
-            }
-            vm.roots.promise_settled[settled_id as usize] = true;
-            let reason = args.first().copied().unwrap_or(Value::UNDEFINED);
-            settle_promise(vm, promise, PROMISE_REJECTED, reason)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            Ok(Value::UNDEFINED)
-        }
         BoundCallback::PromiseFinally { on_finally, is_reject } => {
             let val = args.first().copied().unwrap_or(Value::UNDEFINED);
             let saved = vm.push_root(val);
@@ -86,7 +88,9 @@ pub fn invoke_bound_callback(
             let val = args.first().copied().unwrap_or(Value::UNDEFINED);
             invoke_comb_step(vm, kind, is_reject, index, out_promise, results_arr, counter_id, settled_id, val)
         }
-        BoundCallback::BoundFn { .. } => unreachable!(),
+        BoundCallback::PromiseResolve { .. }
+        | BoundCallback::PromiseReject { .. }
+        | BoundCallback::BoundFn { .. } => unreachable!(),
         BoundCallback::ProxyRevoke { proxy } => {
             unsafe {
                 let c = vm.heap.ptr_to_raw(proxy) as *mut ProxyCell;

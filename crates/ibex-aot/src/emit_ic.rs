@@ -149,6 +149,8 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "    }} else if (kd == PIC_ADD_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu) && __builtin_expect(sl < ic, 1)) {{");
     let _ = writeln!(out, "        uint32_t sv; if (!try_pack_sv_fast(vm, cage, val, &sv)) return 0;");
     let _ = writeln!(out, "        uint8_t *o2 = cage + off; memcpy(o2 + 16 + (size_t)sl * 4u, &sv, 4); memcpy(o2 + 4, &aux, 4); check_write_barrier(vm, cage, off, sv); return 1;");
+    let _ = writeln!(out, "    }} else if (kd == PIC_ADD_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
+    let _ = writeln!(out, "        return ibex_try_put_add_overflow(vm, cage, off, cage + off, ic, sl, aux, val);");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    return 0;");
     let _ = writeln!(out, "}}");
@@ -280,6 +282,8 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "    }} else if (kd == PIC_ADD_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu) && __builtin_expect(sl < ic, 1)) {{");
     let _ = writeln!(out, "        if (!try_pack_sv_fast(vm, cage, val, &sv)) return 0;");
     let _ = writeln!(out, "        memcpy(o + 16 + (size_t)sl * 4u, &sv, 4); memcpy(o + 4, &aux, 4); check_write_barrier(vm, cage, off, sv); return 1;");
+    let _ = writeln!(out, "    }} else if (kd == PIC_ADD_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
+    let _ = writeln!(out, "        return ibex_try_put_add_overflow(vm, cage, off, o, ic, sl, aux, val);");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    return 0;");
     let _ = writeln!(out, "}}");

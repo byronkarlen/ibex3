@@ -653,6 +653,11 @@ static inline int inline_by_val_get_read(
         *out_val = unpack_sv(cage, sv);
         return 1;
     }
+    if (bk == PIC_PROTO_OVERFLOW) {
+        const uint8_t *holder = cage + be->new_shape_id;
+        uint32_t hmeta; memcpy(&hmeta, holder, 4);
+        return inline_read_own_slot(cage, holder, hmeta >> 16, be->slot_kind & 0x00ffffffu, out_val);
+    }
     if (bk == PIC_ABSENT) {
         *out_val = ETAG_UNDEFINED;
         return 1;
@@ -744,6 +749,9 @@ static inline int inline_mega_put_key(
         memcpy(obj + 4, &nsh, 4);
         check_write_barrier(vm, cage, obj_off, sv);
         return 1;
+    } else if (kind == PIC_ADD_OVERFLOW
+        && (mp->kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+        return ibex_try_put_add_overflow(vm, cage, obj_off, obj, icap, sl, mp->aux_u32, vv);
     }
     return 0;
 }
