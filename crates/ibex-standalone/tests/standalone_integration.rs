@@ -448,3 +448,44 @@ globalThis.__rawOk = rawOk;
     assert!(captured.iter().any(|(err, s)| !err && s.contains("hello-stdout")));
     assert!(captured.iter().any(|(err, s)| *err && s.contains("hello-stderr")));
 }
+
+#[test]
+fn native_zero_bun_bundler_and_elf_stub_format_detection() {
+    use ibex_standalone::bundler::{BundlerMode, bundle_entry, detect_stub_format};
+
+    let dir = std::env::temp_dir().join(format!("ibex-native-it-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Native single-file bundler handles shebang, node:* named/default/ns imports, and import.meta
+    let script = dir.join("cli.mjs");
+    fs::write(
+        &script,
+        "#!/usr/bin/env bun\nimport { readFileSync as rfs } from 'node:fs';\nimport * as p from 'path';\nif (import.meta.main) globalThis.__test_out = p.join('a', typeof rfs);\n",
+    )
+    .unwrap();
+
+    let (bundled, imports, backend) =
+        bundle_entry(&script, true, BundlerMode::Native).expect("native bundle");
+    assert_eq!(backend, "native");
+    assert_eq!(imports, vec!["node:fs".to_string(), "node:path".to_string()]);
+    let (out, code) = run_cli_js(&bundled, vec!["ibex".into(), "/tmp/cli.mjs".into()]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "a/function");
+
+    // 2. Fail-closed on unsupported Node built-in even in native zero-bun mode
+    let bad = dir.join("bad.mjs");
+    fs::write(&bad, "import http from 'node:http';\nconsole.log(http);\n").unwrap();
+    let err = bundle_entry(&bad, true, BundlerMode::Native).unwrap_err();
+    assert!(err.contains("node:http"), "unexpected err: {err}");
+
+    // 3. Container format detection for cross-target stubs
+    let elf = dir.join("stub-linux-x64");
+    fs::write(&elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
+    assert_eq!(detect_stub_format(&elf), "ELF");
+    let macho = dir.join("stub-macos-arm64");
+    fs::write(&macho, b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01").unwrap();
+    assert_eq!(detect_stub_format(&macho), "Mach-O");
+
+    let _ = fs::remove_dir_all(&dir);
+}

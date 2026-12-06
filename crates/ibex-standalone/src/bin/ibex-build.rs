@@ -10,7 +10,9 @@
 //! @ref LLP 0016#31-build--packaging-pipeline — single-file CLI packager
 
 use ibex_compile::{CompileOptions, compile_source};
-use ibex_standalone::bundler::{StubProfile, bundle_with_bun, detect_required_profile};
+use ibex_standalone::bundler::{
+    BundlerMode, StubProfile, bundle_entry, detect_required_profile, detect_stub_format,
+};
 use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host_with_profile, set_embedded_vfs,
 };
@@ -33,6 +35,8 @@ struct BuildOpts {
     output: Option<PathBuf>,
     stub: Option<PathBuf>,
     profile: StubProfile,
+    target: Option<String>,
+    bundler: BundlerMode,
     embeds: Vec<(PathBuf, Option<String>)>,
     gzip: bool,
     minify: bool,
@@ -43,7 +47,7 @@ struct BuildOpts {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  ibex-build <entry.ts|js|mjs> -o <out-bin> [--profile auto|cli|crypto|net] [--stub <path>] [--embed <src>[=<mount>]]... [--snapshot] [--entry <exportName>] [--no-gzip] [--no-minify] [--no-lockdown] [--no-web]\n  ibex-build run <entry.ts|js|mjs> [--profile auto|cli|crypto|net] [--stub <path>] [--no-lockdown] [-- <app-args...>]"
+    "Usage:\n  ibex-build <entry.ts|js|mjs> -o <out-bin> [--profile auto|cli|crypto|net] [--target <target>] [--bundler auto|native|bun] [--stub <path>] [--embed <src>[=<mount>]]... [--snapshot] [--entry <exportName>] [--no-gzip] [--no-minify] [--no-lockdown] [--no-web]\n  ibex-build run <entry.ts|js|mjs> [--profile auto|cli|crypto|net] [--bundler auto|native|bun] [--stub <path>] [--no-lockdown] [-- <app-args...>]"
 }
 
 fn parse_embed_spec(raw: &str) -> (PathBuf, Option<String>) {
@@ -65,6 +69,8 @@ fn parse_args() -> Result<BuildOpts, String> {
     let mut output: Option<PathBuf> = None;
     let mut stub: Option<PathBuf> = None;
     let mut profile = StubProfile::Auto;
+    let mut target: Option<String> = None;
+    let mut bundler = BundlerMode::Auto;
     let mut embeds = Vec::new();
     let mut run_args = Vec::new();
     let mut gzip = true;
@@ -106,6 +112,20 @@ fn parse_args() -> Result<BuildOpts, String> {
                     .get(i)
                     .ok_or_else(|| "--profile requires auto|cli|crypto|net".to_string())?;
                 profile = StubProfile::parse(v)?;
+            }
+            "--target" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--target requires a target name (e.g. linux-x64, macos-arm64)".to_string())?;
+                target = Some(v.clone());
+            }
+            "--bundler" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--bundler requires auto|native|bun".to_string())?;
+                bundler = BundlerMode::parse(v)?;
             }
             "--embed" => {
                 i += 1;
@@ -149,6 +169,8 @@ fn parse_args() -> Result<BuildOpts, String> {
         output,
         stub,
         profile,
+        target,
+        bundler,
         embeds,
         gzip,
         minify,
@@ -159,7 +181,11 @@ fn parse_args() -> Result<BuildOpts, String> {
     })
 }
 
-fn locate_stub(explicit: Option<PathBuf>, profile: StubProfile) -> Result<PathBuf, String> {
+fn locate_stub(
+    explicit: Option<PathBuf>,
+    profile: StubProfile,
+    target: Option<&str>,
+) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         if p.is_file() {
             return Ok(p);
@@ -182,14 +208,37 @@ fn locate_stub(explicit: Option<PathBuf>, profile: StubProfile) -> Result<PathBu
     };
 
     let mut dirs = Vec::new();
+    if let Ok(stubs_dir) = env::var("IBEX_STUBS_DIR") {
+        let base = PathBuf::from(stubs_dir);
+        if let Some(t) = target {
+            dirs.push(base.join(t));
+        }
+        dirs.push(base);
+    }
+    if let Ok(home) = env::var("HOME")
+        && let Some(t) = target
+    {
+        dirs.push(PathBuf::from(home).join(".ibex").join("stubs").join(t));
+    }
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        dirs.push(dir.to_path_buf());
+        if let Some(t) = target {
+            dirs.push(dir.join("stubs").join(t));
+            if let Some(td) = dir.parent() {
+                dirs.push(td.join("release-size").join(t));
+            }
+        } else {
+            dirs.push(dir.to_path_buf());
+        }
     }
-    dirs.push(PathBuf::from("target/release-size"));
-    dirs.push(PathBuf::from("target/release"));
-    dirs.push(PathBuf::from("target/debug"));
+    if let Some(t) = target {
+        dirs.push(PathBuf::from("target/release-size").join(t));
+    } else {
+        dirs.push(PathBuf::from("target/release-size"));
+        dirs.push(PathBuf::from("target/release"));
+        dirs.push(PathBuf::from("target/debug"));
+    }
 
     for name in fallbacks {
         for dir in &dirs {
@@ -199,9 +248,15 @@ fn locate_stub(explicit: Option<PathBuf>, profile: StubProfile) -> Result<PathBu
             }
         }
     }
-    Err(format!(
-        "could not locate prebuilt `{preferred}`; run `./scripts/build-standalone-stubs.sh` or pass `--stub <path>`"
-    ))
+    let msg = match target {
+        Some(t) => format!(
+            "could not locate prebuilt `{preferred}` for target `{t}`; place it in `~/.ibex/stubs/{t}/{preferred}` or set `IBEX_STUBS_DIR` / `--stub <path>`"
+        ),
+        None => format!(
+            "could not locate prebuilt `{preferred}`; run `./scripts/build-standalone-stubs.sh` or pass `--stub <path>`"
+        ),
+    };
+    Err(msg)
 }
 
 fn main() {
@@ -217,13 +272,14 @@ fn main() {
 
     // 1. Bundle
     let t_bundle = Instant::now();
-    let (bundle_src, used_node) = match bundle_with_bun(&opts.entry, opts.minify) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("{e}");
-            process::exit(1);
-        }
-    };
+    let (bundle_src, used_node, bundler_used) =
+        match bundle_entry(&opts.entry, opts.minify, opts.bundler) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                process::exit(1);
+            }
+        };
     let bundle_ms = t_bundle.elapsed().as_secs_f64() * 1000.0;
 
     // Auto-select smallest matching profile (or validate explicit profile fail-closed)
@@ -246,13 +302,14 @@ fn main() {
         }
     };
 
-    let stub_path = match locate_stub(opts.stub, chosen_profile) {
+    let stub_path = match locate_stub(opts.stub, chosen_profile, opts.target.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("ibex-build: {e}");
             process::exit(2);
         }
     };
+    let stub_fmt = detect_stub_format(&stub_path);
 
     // Pack optional --embed VFS files (relative mounts resolve under `/$ibex/<mount>`)
     let mut vfs = EmbeddedVfs::new();
@@ -424,10 +481,12 @@ fn main() {
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
     println!(
-        "Built {} ({:.2} MiB, profile={}) in {:.0} ms [bundle {:.0} ms, compile {:.0} ms, package {:.0} ms]",
+        "Built {} ({:.2} MiB, {}, profile={}, bundler={}) in {:.0} ms [bundle {:.0} ms, compile {:.0} ms, package {:.0} ms]",
         output_path.display(),
         stats.final_binary_bytes as f64 / (1024.0 * 1024.0),
+        stub_fmt,
         chosen_profile.as_str(),
+        bundler_used,
         total_ms,
         bundle_ms,
         compile_ms,

@@ -2,11 +2,62 @@
 //! such as `exact tui build` (`LLP 0016`, `LLP 0016.001`).
 
 use crate::SUPPORTED_NODE_BUILTINS;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::{self, Command};
 use std::time::Instant;
+
+/// Bundler selection mode for `ibex-build` and `exact-tui-build`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BundlerMode {
+    /// Use fast zero-dependency native Rust bundling when the entry only imports supported
+    /// `node:*` built-ins (no `node_modules` / relative graph); automatically fall back to `bun`.
+    Auto,
+    /// Force native zero-`bun` bundling (fails if npm / relative imports are present).
+    Native,
+    /// Always use `Bun.build`.
+    Bun,
+}
+
+impl BundlerMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "native" => Ok(Self::Native),
+            "bun" => Ok(Self::Bun),
+            other => Err(format!(
+                "invalid --bundler {other:?}: expected auto, native, or bun"
+            )),
+        }
+    }
+}
+
+/// Detect executable container format of a prebuilt stub (`Mach-O`, `ELF`, `PE`, or `unknown`).
+pub fn detect_stub_format(stub_path: &Path) -> &'static str {
+    let Ok(bytes) = fs::read(stub_path) else {
+        return "unknown";
+    };
+    if bytes.len() >= 4 {
+        if &bytes[0..4] == b"\x7fELF" {
+            return "ELF";
+        }
+        if matches!(
+            &bytes[0..4],
+            [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+        ) {
+            return "Mach-O";
+        }
+        if &bytes[0..2] == b"MZ" {
+            return "PE";
+        }
+    }
+    "unknown"
+}
 
 /// Target prebuilt runtime profile for standalone single-file packaging.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -64,6 +115,203 @@ pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubPr
         return StubProfile::Crypto;
     }
     StubProfile::Cli
+}
+
+/// Bundle an entrypoint using `mode` (`Auto` tries zero-`bun` native single-file bundling first,
+/// falling back to `Bun.build` when npm packages or multi-file relative imports are present).
+pub fn bundle_entry(
+    entry: &Path,
+    minify: bool,
+    mode: BundlerMode,
+) -> Result<(String, Vec<String>, &'static str), String> {
+    if mode != BundlerMode::Bun {
+        match try_bundle_native_single_file(entry) {
+            Ok(Some((src, imports))) => return Ok((src, imports, "native")),
+            Ok(None) => {
+                if mode == BundlerMode::Native {
+                    return Err(format!(
+                        "native bundler only supports single-file entries with `node:*` imports ({} imports local/npm modules; use `--bundler auto` or `--bundler bun`)",
+                        entry.display()
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let (src, imports) = bundle_with_bun(entry, minify)?;
+    Ok((src, imports, "bun"))
+}
+
+const ALL_NODE_BARE: &[&str] = &[
+    "assert",
+    "assert/strict",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "fs/promises",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "path/posix",
+    "path/win32",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "readline/promises",
+    "repl",
+    "stream",
+    "stream/promises",
+    "stream/web",
+    "string_decoder",
+    "sys",
+    "timers",
+    "timers/promises",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
+
+/// Fast zero-`bun` single-file rewriter for entries whose static `import` statements only
+/// reference supported Tier 1 `node:*` built-ins (no relative imports, no `node_modules`).
+/// Returns `Ok(None)` if the file uses relative/npm imports or multi-line/complex import syntax
+/// so `bundle_entry` falls back cleanly to `Bun.build`.
+fn try_bundle_native_single_file(entry: &Path) -> Result<Option<(String, Vec<String>)>, String> {
+    let raw = fs::read_to_string(entry)
+        .map_err(|e| format!("cannot read entry {}: {e}", entry.display()))?;
+    // Strip leading shebang (`#!/usr/bin/env ...`)
+    let body = if raw.starts_with("#!") {
+        raw.find('\n').map_or("", |nl| &raw[nl + 1..])
+    } else {
+        raw.as_str()
+    };
+
+    // Quick bail-out for dynamic require() / re-exports from other files / multi-line imports
+    if body.contains("require(") || body.contains("export * from") || body.contains("export {") && body.contains(" from ") {
+        return Ok(None);
+    }
+
+    let mut out = String::with_capacity(body.len() + 256);
+    let mut used = BTreeSet::new();
+    let mut unsupported = Vec::new();
+    let mut idx = 0usize;
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("import ") || trimmed.starts_with("import{") {
+            // Skip TypeScript `import type ...`
+            if trimmed.starts_with("import type ") || trimmed.starts_with("import type{") {
+                out.push('\n');
+                continue;
+            }
+            // Multi-line import -> let Bun handle it cleanly
+            let Some(from_pos) = trimmed.rfind(" from ") else {
+                return Ok(None);
+            };
+            let clause = trimmed["import".len()..from_pos].trim();
+            let spec_raw = trimmed[from_pos + 6..].trim().trim_end_matches(';').trim();
+            let spec = if (spec_raw.starts_with('"') && spec_raw.ends_with('"'))
+                || (spec_raw.starts_with('\'') && spec_raw.ends_with('\''))
+            {
+                &spec_raw[1..spec_raw.len() - 1]
+            } else {
+                return Ok(None);
+            };
+
+            let norm = if spec.starts_with("node:") {
+                spec.to_string()
+            } else if ALL_NODE_BARE.contains(&spec) {
+                format!("node:{spec}")
+            } else {
+                // Relative or npm package import -> hand off to Bun.build
+                return Ok(None);
+            };
+
+            if !SUPPORTED_NODE_BUILTINS.contains(&norm.as_str()) {
+                unsupported.push(format!("{norm} (imported by {})", entry.display()));
+                continue;
+            }
+            used.insert(norm.clone());
+            let mod_var = format!("__ibex_m{idx}");
+            idx += 1;
+            out.push_str(&format!(
+                "const {mod_var} = globalThis.__ibex_node_modules[{norm:?}];\n"
+            ));
+
+            if let Some(rest) = clause.strip_prefix('*') {
+                let Some(alias) = rest.trim().strip_prefix("as ") else {
+                    return Ok(None);
+                };
+                out.push_str(&format!("const {} = {mod_var};\n", alias.trim()));
+            } else if clause.starts_with('{') && clause.ends_with('}') {
+                let inner = &clause[1..clause.len() - 1];
+                let mut bindings = Vec::new();
+                for part in inner.split(',') {
+                    let p = part.trim();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    let p = p.strip_prefix("type ").unwrap_or(p).trim();
+                    if let Some((orig, alias)) = p.split_once(" as ") {
+                        bindings.push(format!("{}: {}", orig.trim(), alias.trim()));
+                    } else {
+                        bindings.push(p.to_string());
+                    }
+                }
+                out.push_str(&format!("const {{ {} }} = {mod_var};\n", bindings.join(", ")));
+            } else if !clause.contains(',') && !clause.contains('{') {
+                out.push_str(&format!(
+                    "const {clause} = {mod_var}.default !== undefined ? {mod_var}.default : {mod_var};\n"
+                ));
+            } else {
+                // Combined default + named import -> let Bun handle it cleanly
+                return Ok(None);
+            }
+            continue;
+        }
+
+        // Rewrite `import.meta.main` and `import.meta.url` for entry execution
+        let rewritten = line
+            .replace("import.meta.main", "(!globalThis.__ibex_snapshotting)")
+            .replace("import.meta.url", "globalThis.__ibex_main_url");
+        out.push_str(&rewritten);
+        out.push('\n');
+    }
+
+    if !unsupported.is_empty() {
+        let mut msg = String::from(
+            "ibex-build: unsupported Node built-in(s) imported (fail-closed per LLP 0016):\n",
+        );
+        for u in unsupported {
+            msg.push_str(&format!("  - {u}\n"));
+        }
+        return Err(msg);
+    }
+
+    Ok(Some((out, used.into_iter().collect())))
 }
 
 /// Bundle an entrypoint TypeScript/JS module via `Bun.build`, bridging all supported Tier 1
