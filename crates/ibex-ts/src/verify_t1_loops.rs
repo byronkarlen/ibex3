@@ -1,16 +1,18 @@
 //! Loop fixpoint inference, user `invariant(...)` induction, termination checking,
 //! and template Houdini for `verify_t1.rs` (split to keep files well under 1,500 lines).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::certify_scan::has_any_checked_indexing_stmts;
 use crate::diag::DiagBag;
 use crate::ir::*;
 use crate::repair_packet::run_template_houdini;
-use crate::verify_dbm::{Dbm, I32_MAX_128};
+use crate::types::Ty;
+use crate::verify_dbm::{Dbm, I32_MAX_128, MAX_DBM_VARS};
 use crate::verify_farkas::LinFactStore;
 use crate::verify_summary::{
-    FnSummary, leading_loop_invariants, prove_while_decreases, try_strengthen_with_user_invariants,
+    FnSummary, collect_fn_thresholds, leading_loop_invariants, prove_while_decreases,
+    try_strengthen_with_user_invariants,
 };
 use crate::verify_t1::{FlowOut, FnVarMap, FnVerifier, LinVal, LoopWitness, ObligationStatus};
 use crate::verify_t1_eval::*;
@@ -545,4 +547,169 @@ impl<'a> FnVerifier<'a> {
             returns: body_out.returns,
         }
     }
+}
+
+impl FnVarMap {
+    pub(crate) fn build(module: &Module, func: &Function) -> Option<Self> {
+        let mut names = vec!["0".to_owned()];
+        let mut local_var = BTreeMap::new();
+        let mut len_var = BTreeMap::new();
+        let mut old_local_var = BTreeMap::new();
+        let mut for_lim_var = BTreeMap::new();
+        let mut struct_field_var = BTreeMap::new();
+
+        for (idx, l) in func.locals.iter().enumerate() {
+            let lid = LocalId(idx as u32);
+            if l.ty.is_int() {
+                if names.len() >= MAX_DBM_VARS {
+                    return None;
+                }
+                local_var.insert(lid, names.len());
+                names.push(l.name.clone());
+            } else if l.ty.is_buffer() {
+                if names.len() >= MAX_DBM_VARS {
+                    return None;
+                }
+                len_var.insert(BufRef::Local(lid), names.len());
+                names.push(format!("{}.length", l.name));
+            } else if let Ty::Struct(sid) = l.ty {
+                let sdef = module.types.struct_def(sid);
+                for (fi, f) in sdef.fields.iter().enumerate() {
+                    if f.ty.is_int() && names.len() + 2 < MAX_DBM_VARS {
+                        struct_field_var.insert((lid, fi), names.len());
+                        names.push(format!("{}.{}", l.name, f.name));
+                    }
+                }
+            }
+        }
+        for (gi, g) in module.globals.iter().enumerate() {
+            if g.ty.is_buffer() && names.len() < MAX_DBM_VARS {
+                len_var.insert(BufRef::Global(GlobalId(gi as u32)), names.len());
+                names.push(format!("{}.length", g.name));
+            }
+        }
+        let mut old_locals = BTreeSet::new();
+        collect_old_local_ids(&func.body, &mut old_locals);
+        let mut assigned_locals = BTreeSet::new();
+        collect_assigned_locals(&func.body, &mut assigned_locals);
+        for &pid in &func.params {
+            if assigned_locals.contains(&pid) && func.locals[pid.0 as usize].ty.is_int() {
+                old_locals.insert(pid);
+            }
+        }
+        for lid in old_locals {
+            if local_var.contains_key(&lid) && names.len() < MAX_DBM_VARS {
+                old_local_var.insert(lid, names.len());
+                names.push(format!("old({})", func.locals[lid.0 as usize].name));
+            }
+        }
+        let mut for_spans = Vec::new();
+        collect_counted_for_spans(&func.body, &mut for_spans);
+        for sp in for_spans {
+            if !for_lim_var.contains_key(&sp) && names.len() < MAX_DBM_VARS {
+                for_lim_var.insert(sp, names.len());
+                names.push(format!("__for_lim_{sp}"));
+            }
+        }
+        let result_var = if func.ret_ty.is_int() && names.len() < MAX_DBM_VARS {
+            let rv = names.len();
+            names.push("result".to_owned());
+            Some(rv)
+        } else {
+            None
+        };
+
+        let thresholds = collect_fn_thresholds(func);
+
+        Some(Self {
+            local_var,
+            len_var,
+            old_local_var,
+            for_lim_var,
+            struct_field_var,
+            result_var,
+            names,
+            thresholds,
+        })
+    }
+}
+
+pub(crate) fn collect_old_local_ids(stmts: &[Stmt], out: &mut BTreeSet<LocalId>) {
+    for s in stmts {
+        match s {
+            Stmt::Contract { cond, .. } => collect_old_local_ids_expr(cond, out),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_old_local_ids(then_body, out);
+                collect_old_local_ids(else_body, out);
+            }
+            Stmt::While { body, .. } => collect_old_local_ids(body, out),
+            Stmt::ForCounted(cf) => collect_old_local_ids(&cf.body, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_old_local_ids_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
+    match &e.kind {
+        ExprKind::Old(inner) => {
+            if let ExprKind::Local(l) = inner.kind {
+                out.insert(l);
+            }
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. } => {
+            collect_old_local_ids_expr(left, out);
+            collect_old_local_ids_expr(right, out);
+        }
+        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } => {
+            collect_old_local_ids_expr(arg, out);
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            collect_old_local_ids_expr(lo, out);
+            collect_old_local_ids_expr(hi, out);
+            collect_old_local_ids_expr(body, out);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn has_any_while(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::While { .. } => return true,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if has_any_while(then_body) || has_any_while(else_body) {
+                    return true;
+                }
+            }
+            Stmt::ForCounted(cf) => {
+                if has_any_while(&cf.body) {
+                    return true;
+                }
+            }
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                if arms.iter().any(|a| has_any_while(&a.body)) || has_any_while(default_body) {
+                    return true;
+                }
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } if arms.iter().any(|(_, b)| has_any_while(b)) || has_any_while(default_body) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }

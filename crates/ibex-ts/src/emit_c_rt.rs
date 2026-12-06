@@ -12,11 +12,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::emit_c::{CEmitOptions, c_fn_symbol, c_type};
-use crate::emit_c_expr::{write_c_byte_string, write_const_table_elems};
 use crate::emit_rs::module_content_hash;
-use crate::ir::{ConstTableData, ExprKind, Function, Module};
+use crate::ir::{Function, Module};
 use crate::trap::{IbxTrapCode, module_needs_init_globals, sanitize_c_stem};
-use crate::types::{TaKind, Ty};
+use crate::types::{TaKind, Ty, TypeArena};
 
 /// Strict ISO C11 (`-std=c11 -pedantic-errors`) zero-GC kernel runtime with explicit `uint32_t`
 /// status propagation, `len == 0` null safety, `uint64_t` slab bounds arithmetic, and `memcpy` loads.
@@ -59,6 +58,7 @@ _Static_assert((int32_t)(-2147483647 - 1) < 0, "ibex-ts requires two's-complemen
 #define IBX_TRAP_TIMEOUT 9u
 #define IBX_TRAP_CONTRACT 10u
 #define IBX_TRAP_ARITH 11u
+#define IBX_TRAP_USER 12u
 #define IBX_I53_MAX INT64_C(9007199254740991)
 #define IBX_I53_MIN INT64_C(-9007199254740991)
 
@@ -427,6 +427,11 @@ IBX_INLINE uint32_t ibx_slab_read_str(
 }
 
 /* Zero-allocation UTF-8 byte-slice intrinsics (len == 0 guards avoid NULL pointer arithmetic/memcmp UB). */
+IBX_INLINE uint32_t ibx_subarray_check(uint32_t len, int64_t start, int64_t end, uint32_t *out_len, const char **ibx_msg) {
+    if (IBX_UNLIKELY(start < 0 || end < start || (uint64_t)end > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_SLICE, "slice out of bounds");
+    *out_len = (uint32_t)(end - start);
+    return IBX_OK;
+}
 IBX_INLINE uint32_t ibx_str_slice(
     const uint8_t *ptr, uint32_t len, int64_t start, int64_t end,
     IbxBytesView *out, const char **ibx_msg
@@ -766,6 +771,59 @@ IBX_INLINE uint32_t ibx_write_f64_le(uint8_t *p, uint32_t len, int64_t off, doub
     }
     memcpy(p + (size_t)off, &val, 8u); return IBX_OK;
 }
+/* Bounds-checked big-endian binary codec helpers (unaligned-safe, zero UB). */
+IBX_INLINE uint32_t ibx_read_u16_be(const uint8_t *p, uint32_t len, int64_t off, int32_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + 2u > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_CODEC, "binary read out of bounds");
+    size_t o = (size_t)off; *out = (int32_t)(((uint32_t)p[o] << 8u) | (uint32_t)p[o + 1u]); return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_read_i16_be(const uint8_t *p, uint32_t len, int64_t off, int32_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + 2u > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_CODEC, "binary read out of bounds");
+    size_t o = (size_t)off; uint16_t u = (uint16_t)(((uint32_t)p[o] << 8u) | (uint32_t)p[o + 1u]); int16_t v; memcpy(&v, &u, 2u); *out = (int32_t)v; return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_read_u32_be(const uint8_t *p, uint32_t len, int64_t off, uint32_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + 4u > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_CODEC, "binary read out of bounds");
+    size_t o = (size_t)off; *out = ((uint32_t)p[o] << 24u) | ((uint32_t)p[o + 1u] << 16u) | ((uint32_t)p[o + 2u] << 8u) | (uint32_t)p[o + 3u]; return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_read_i32_be(const uint8_t *p, uint32_t len, int64_t off, int32_t *out, const char **ibx_msg) {
+    uint32_t u = 0u; uint32_t st = ibx_read_u32_be(p, len, off, &u, ibx_msg); if (IBX_UNLIKELY(st != IBX_OK)) return st;
+    *out = ibx_u32_to_i32(u); return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_read_f32_be(const uint8_t *p, uint32_t len, int64_t off, double *out, const char **ibx_msg) {
+    uint32_t u = 0u; uint32_t st = ibx_read_u32_be(p, len, off, &u, ibx_msg); if (IBX_UNLIKELY(st != IBX_OK)) return st;
+    float f; memcpy(&f, &u, 4u); *out = (double)f; return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_read_f64_be(const uint8_t *p, uint32_t len, int64_t off, double *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + 8u > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_CODEC, "binary read out of bounds");
+    size_t o = (size_t)off;
+    uint64_t u = ((uint64_t)p[o] << 56u) | ((uint64_t)p[o + 1u] << 48u) | ((uint64_t)p[o + 2u] << 40u) | ((uint64_t)p[o + 3u] << 32u) | ((uint64_t)p[o + 4u] << 24u) | ((uint64_t)p[o + 5u] << 16u) | ((uint64_t)p[o + 6u] << 8u) | (uint64_t)p[o + 7u];
+    double d; memcpy(&d, &u, 8u); *out = d; return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_write_u16_be(uint8_t *p, uint32_t len, int64_t off, int32_t val, const char **ibx_msg) {
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + 2u > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_CODEC, "binary write out of bounds");
+    uint32_t u = (uint32_t)val; size_t o = (size_t)off; p[o] = (uint8_t)(u >> 8u); p[o + 1u] = (uint8_t)u; return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_write_i16_be(uint8_t *p, uint32_t len, int64_t off, int32_t val, const char **ibx_msg) {
+    return ibx_write_u16_be(p, len, off, val, ibx_msg);
+}
+IBX_INLINE uint32_t ibx_write_u32_be(uint8_t *p, uint32_t len, int64_t off, uint32_t val, const char **ibx_msg) {
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + 4u > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_CODEC, "binary write out of bounds");
+    size_t o = (size_t)off; p[o] = (uint8_t)(val >> 24u); p[o + 1u] = (uint8_t)(val >> 16u); p[o + 2u] = (uint8_t)(val >> 8u); p[o + 3u] = (uint8_t)val; return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_write_i32_be(uint8_t *p, uint32_t len, int64_t off, int32_t val, const char **ibx_msg) {
+    return ibx_write_u32_be(p, len, off, (uint32_t)val, ibx_msg);
+}
+IBX_INLINE uint32_t ibx_write_f32_be(uint8_t *p, uint32_t len, int64_t off, double val, const char **ibx_msg) {
+    uint32_t u = 0x7fc00000u; if (!isnan(val)) { float f = (float)val; memcpy(&u, &f, 4u); }
+    return ibx_write_u32_be(p, len, off, u, ibx_msg);
+}
+IBX_INLINE uint32_t ibx_write_f64_be(uint8_t *p, uint32_t len, int64_t off, double val, const char **ibx_msg) {
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + 8u > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_CODEC, "binary write out of bounds");
+    uint64_t u = UINT64_C(0x7ff8000000000000); if (!isnan(val)) { memcpy(&u, &val, 8u); }
+    size_t o = (size_t)off;
+    p[o] = (uint8_t)(u >> 56u); p[o + 1u] = (uint8_t)(u >> 48u); p[o + 2u] = (uint8_t)(u >> 40u); p[o + 3u] = (uint8_t)(u >> 32u);
+    p[o + 4u] = (uint8_t)(u >> 24u); p[o + 5u] = (uint8_t)(u >> 16u); p[o + 6u] = (uint8_t)(u >> 8u); p[o + 7u] = (uint8_t)u;
+    return IBX_OK;
+}
 
 #endif /* IBX_KERNEL_H */
 "#;
@@ -847,6 +905,7 @@ IBX_INLINE uint32_t ibx_new_u8_arr(int32_t n, IbxU8Arr *out, const char **ibx_ms
 /// Format the flat public C11 ABI parameter list for an exported function.
 pub(crate) fn emit_flat_export_sig(
     f: &Function,
+    types: &TypeArena,
     prefix: &str,
     with_nullability: bool,
     out: &mut String,
@@ -903,7 +962,7 @@ pub(crate) fn emit_flat_export_sig(
             out.push_str(", ");
         }
         first = false;
-        let rty = c_scalar_ty(f.ret_ty);
+        let rty = c_export_ret_ty(types, f.ret_ty);
         let _ = write!(out, "{rty} *{nn} out_result");
     }
     if !first {
@@ -913,7 +972,12 @@ pub(crate) fn emit_flat_export_sig(
 }
 
 /// Emit the fueled seam export signature (`ibx_fueled_<prefix><name>(..., IbxBudget *ibx_budget, [out_result,] out_trap_msg)`).
-pub(crate) fn emit_flat_fueled_export_sig(f: &Function, prefix: &str, out: &mut String) {
+pub(crate) fn emit_flat_fueled_export_sig(
+    f: &Function,
+    types: &TypeArena,
+    prefix: &str,
+    out: &mut String,
+) {
     let sym = crate::emit_c::c_fueled_fn_symbol(f, prefix);
     let _ = write!(out, "uint32_t {sym}(");
     let mut first = true;
@@ -958,7 +1022,7 @@ pub(crate) fn emit_flat_fueled_export_sig(f: &Function, prefix: &str, out: &mut 
     }
     out.push_str("IbxBudget *ibx_budget");
     if !matches!(f.ret_ty, Ty::Void | Ty::Error) {
-        let rty = c_scalar_ty(f.ret_ty);
+        let rty = c_export_ret_ty(types, f.ret_ty);
         let _ = write!(out, ", {rty} *out_result");
     }
     out.push_str(", const char **out_trap_msg)");
@@ -966,6 +1030,13 @@ pub(crate) fn emit_flat_fueled_export_sig(f: &Function, prefix: &str, out: &mut 
 
 pub(crate) fn c_ta_elem(k: TaKind) -> &'static str {
     k.c_elem()
+}
+
+pub(crate) fn c_export_ret_ty(types: &TypeArena, ty: Ty) -> String {
+    match ty {
+        Ty::Struct(sid) => format!("IbxS_{}", types.struct_def(sid).name),
+        other => c_scalar_ty(other).to_owned(),
+    }
 }
 
 pub(crate) fn c_scalar_ty(ty: Ty) -> &'static str {
@@ -1034,6 +1105,22 @@ pub fn emit_h_named(module: &Module, stem: &str, prefix: &str) -> String {
             let _ = writeln!(out, "#define {upper}_SLAB_STRIDE_{su} {stride}u");
         }
     }
+    let mut emitted_ret_structs = Vec::new();
+    for f in &module.functions {
+        if f.exported
+            && let Ty::Struct(sid) = f.ret_ty
+            && !emitted_ret_structs.contains(&sid)
+        {
+            emitted_ret_structs.push(sid);
+            let s = module.types.struct_def(sid);
+            let su = sanitize_c_stem(&s.name).to_ascii_uppercase();
+            let _ = writeln!(out, "#ifndef IBX_S_{su}_DEFINED\n#define IBX_S_{su}_DEFINED\ntypedef struct {{");
+            for field in &s.fields {
+                let _ = writeln!(out, "    {} f_{};", c_scalar_ty(field.ty), field.name);
+            }
+            let _ = writeln!(out, "}} IbxS_{};\n#endif", s.name);
+        }
+    }
     out.push('\n');
     if module_needs_init_globals(module) {
         let pfx = if prefix.is_empty() { "ibx_" } else { prefix };
@@ -1044,7 +1131,7 @@ pub fn emit_h_named(module: &Module, stem: &str, prefix: &str) -> String {
     }
     for f in &module.functions {
         if f.exported {
-            emit_flat_export_sig(f, prefix, true, &mut out);
+            emit_flat_export_sig(f, &module.types, prefix, true, &mut out);
             out.push_str(";\n");
         }
     }
@@ -1193,6 +1280,31 @@ pub(crate) fn emit_standalone_main(
                 "        st = {call_expr}; if (st != IBX_OK) {{ fprintf(stderr, \"ibex-ts trap (%u): %s\\n\", st, trap_msg ? trap_msg : \"trap\"); return 1; }}"
             );
             let _ = writeln!(out, "    }}");
+        } else if let Ty::Struct(sid) = f.ret_ty {
+            let s = module.types.struct_def(sid);
+            let rty = format!("IbxS_{}", s.name);
+            let _ = writeln!(out, "    {rty} res; memset(&res, 0, sizeof(res));");
+            let _ = writeln!(
+                out,
+                "    st = {call_expr}; if (st != IBX_OK) {{ fprintf(stderr, \"ibex-ts trap (%u): %s\\n\", st, trap_msg ? trap_msg : \"trap\"); return 1; }}"
+            );
+            let _ = writeln!(out, "    printf(\"OK {{\");");
+            for (fi, fld) in s.fields.iter().enumerate() {
+                let sep = if fi == 0 { "" } else { "," };
+                let fmt = match fld.ty {
+                    Ty::F64 => "%.17g",
+                    Ty::I32 => "%d",
+                    Ty::U32 | Ty::Bool => "%u",
+                    Ty::I53 => "%\" PRId64 \"",
+                    _ => "%d",
+                };
+                let _ = writeln!(
+                    out,
+                    "    printf(\"{sep}{}:{fmt}\", res.f_{});",
+                    fld.name, fld.name
+                );
+            }
+            let _ = writeln!(out, "    printf(\"}}\\n\");");
         } else {
             let fmt = match f.ret_ty {
                 Ty::F64 => "%.17g",
@@ -1250,6 +1362,8 @@ pub(crate) fn emit_type_defs(module: &Module, uses_alloc: bool, out: &mut String
                 _ => true,
             });
             if ready {
+                let su = sanitize_c_stem(&s.name).to_ascii_uppercase();
+                let _ = writeln!(out, "#ifndef IBX_S_{su}_DEFINED\n#define IBX_S_{su}_DEFINED");
                 let _ = writeln!(out, "typedef struct {{");
                 if s.fields.is_empty() {
                     let _ = writeln!(out, "    uint8_t dummy;");
@@ -1257,7 +1371,7 @@ pub(crate) fn emit_type_defs(module: &Module, uses_alloc: bool, out: &mut String
                 for f in &s.fields {
                     let _ = writeln!(out, "    {} f_{};", c_type(&module.types, f.ty), f.name);
                 }
-                let _ = writeln!(out, "}} IbxS_{};\n", s.name);
+                let _ = writeln!(out, "}} IbxS_{};\n#endif\n", s.name);
                 emitted_s[idx] = true;
                 progress = true;
             }
@@ -1319,74 +1433,4 @@ pub(crate) fn emit_type_defs(module: &Module, uses_alloc: bool, out: &mut String
             "IBX_INLINE uint32_t ibx_push_va_u_{name}(IbxVA_U_{name} *a, IbxU_{name} v, int32_t *out, const char **ibx_msg) {{\n    if (a->len >= 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    if (a->len >= a->cap) {{\n        if (a->cap > 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        if ((uint64_t)nc > (uint64_t)SIZE_MAX / sizeof(IbxU_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        IbxU_{name} *np = (IbxU_{name} *)realloc(a->ptr, (size_t)nc * sizeof(IbxU_{name}));\n        if (!np) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    *out = (int32_t)a->len;\n    return IBX_OK;\n}}\n"
         );
     }
-}
-
-pub(crate) fn emit_globals(module: &Module, out: &mut String) {
-    if module.globals.is_empty() {
-        return;
-    }
-    for g in &module.globals {
-        match &g.init.kind {
-            ExprKind::ConstTable(data) => {
-                let kind = data.ta_kind();
-                let len = match data {
-                    ConstTableData::F64(v) => v.len(),
-                    ConstTableData::F32(v) => v.len(),
-                    ConstTableData::I32(v) => v.len(),
-                    ConstTableData::U32(v) => v.len(),
-                    ConstTableData::U8(v) => v.len(),
-                };
-                let _ = write!(out, "static const {} g_{}_data[] = {{ ", kind.c_elem(), g.name);
-                write_const_table_elems(data, out);
-                let _ = writeln!(out, " }};");
-                let _ = writeln!(
-                    out,
-                    "IBX_CONST {} g_{} = {{ ({} *)g_{}_data, {}u }};",
-                    kind.c_arr_type(),
-                    g.name,
-                    kind.c_elem(),
-                    g.name,
-                    len
-                );
-            }
-            ExprKind::BytesLit(bytes) => {
-                let _ = write!(out, "IBX_CONST IbxBytesView g_{} = {{ (const uint8_t *)", g.name);
-                write_c_byte_string(bytes, out);
-                let _ = writeln!(out, ", {}u }};", bytes.len());
-            }
-            ExprKind::LitI32(v) if g.is_const => {
-                if *v == i32::MIN {
-                    let _ = writeln!(out, "IBX_CONST int32_t g_{} = (-2147483647 - 1);", g.name);
-                } else {
-                    let _ = writeln!(out, "IBX_CONST int32_t g_{} = {v};", g.name);
-                }
-            }
-            ExprKind::LitU32(v) if g.is_const => {
-                let _ = writeln!(out, "IBX_CONST uint32_t g_{} = {v}u;", g.name);
-            }
-            ExprKind::LitI53(v) if g.is_const => {
-                let _ = writeln!(out, "IBX_CONST int64_t g_{} = INT64_C({v});", g.name);
-            }
-            ExprKind::LitF64(v) if g.is_const && v.is_finite() => {
-                let s = format!("{v:?}");
-                if s.contains('.') || s.contains('e') || s.contains('E') {
-                    let _ = writeln!(out, "IBX_CONST double g_{} = {s};", g.name);
-                } else {
-                    let _ = writeln!(out, "IBX_CONST double g_{} = {s}.0;", g.name);
-                }
-            }
-            ExprKind::LitBool(b) if g.is_const => {
-                let _ = writeln!(
-                    out,
-                    "IBX_CONST uint8_t g_{} = {}u;",
-                    g.name,
-                    if *b { 1 } else { 0 }
-                );
-            }
-            _ => {
-                let _ = writeln!(out, "static {} g_{};", c_type(&module.types, g.ty), g.name);
-            }
-        }
-    }
-    out.push('\n');
 }

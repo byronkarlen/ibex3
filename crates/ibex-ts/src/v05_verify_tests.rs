@@ -14,8 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     CEmitOptions, ContractMode, FalsifyOptions, FindingKind, JsEmitOptions, ObligationStatus,
-    apply_diagnostic_fixes, check_and_certify, compile_c_to_binary, emit_bundle, emit_c, emit_js,
-    falsify_module,
+    check_and_certify, compile_c_to_binary, emit_bundle, emit_c, emit_js, falsify_module,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -313,23 +312,11 @@ export function entry(x: Int32Array): void {
         "expected >=2 IBX2010 (local alias write + aliased internal call): {alias_err:?}"
     );
 
-    let erased_bad = r#"
-// @ibx:require(erased-ts-exact)
-export function mulWrap(a: i32, b: i32): i32 {
-    return a * b;
-}
-"#;
-    let erased_err = check_and_certify("erased_bad.ibx.ts", erased_bad, false).unwrap_err();
-    assert!(erased_err.iter().any(|d| d.code == "IBX1041"));
-    let (fixed, count) = apply_diagnostic_fixes(erased_bad, &erased_err);
-    assert_eq!(count, 1);
-    assert!(fixed.contains("Math.imul(a, b)"), "auto-fix failed: {fixed}");
-    check_and_certify("erased_fixed.ibx.ts", &fixed, false).expect("fixed passes erased-ts-exact");
-
     // 6. G8: Erased-TS 4th differential arm (stock Node executing type-stripped `.ibx.ts`!)
+    // Under Option A (v0.7.0), exact-or-trap numerics guarantee universal erased-TS agreement without a pragma.
     let erased_exact_src = r#"
-// @ibx:require(no-alloc, no-mutable-global, bit-exact, pure, erased-ts-exact)
 export function hashMix(a: i32, b: i32): i32 {
+    certify("no-alloc", "no-mutable-global", "bit-exact", "pure");
     const p: i32 = Math.imul(a, b);
     const q: i32 = (p + 17) | 0;
     return q ^ (q >> 3);
@@ -340,10 +327,11 @@ function benchMain(): i32 {
 "#;
     let (nat_e, js_e) = run_native_and_node("m1_erased_arm", erased_exact_src, ContractMode::Erase);
     assert_eq!(nat_e, js_e);
-    // Strip `: i32` annotations (exact TypeScript erasure) and run directly on stock Node!
+    // Strip `: i32` annotations + `certify(...)` (exact TypeScript erasure) and run directly on stock Node!
     let stripped = erased_exact_src
         .replace(": i32", "")
         .replace("export ", "")
+        .replace("certify(\"no-alloc\", \"no-mutable-global\", \"bit-exact\", \"pure\");", "")
         + "\nconsole.log('OK ' + benchMain());\n";
     let erased_path = tmp_file("m1_erased_direct", "mjs");
     std::fs::write(&erased_path, &stripped).expect("write erased js");

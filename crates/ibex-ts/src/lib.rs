@@ -32,6 +32,7 @@ pub mod falsify;
 pub mod ir;
 pub mod module_link;
 mod monomorph;
+pub mod prelude_js;
 pub mod repair_packet;
 pub mod self_audit;
 pub mod spec_guard;
@@ -79,6 +80,7 @@ pub use trap::{
     is_valid_leaf_stem, module_all_exports_bounded_t0, sanitize_c_stem, sha256_bytes, sha256_hex,
     to_pascal_case,
 };
+pub use prelude_js::IBEX_TS_PRELUDE_JS;
 pub use types::IBEX_TS_PRELUDE_DTS;
 pub use verify_farkas::{FarkasCert, LinIneq, verify_farkas_cert};
 pub use verify_t1::{LoopWitness, ObligationRecord, ObligationStatus, VerifyT1Summary};

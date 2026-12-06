@@ -189,6 +189,38 @@ fn make_trap(status: u32, msg_ptr: *const c_char) -> TrapError {
 "#,
     );
 
+    // Emit public POD structs returned by value from exported functions (with a private #[repr(C)]
+    // raw shadow whenever any field is `bool`, so Rust never reads an unvalidated C byte as `bool`).
+    let mut emitted_pod_rets = Vec::new();
+    for f in &module.functions {
+        if f.exported
+            && let Ty::Struct(sid) = f.ret_ty
+            && !emitted_pod_rets.contains(&sid)
+        {
+            emitted_pod_rets.push(sid);
+            let s = module.types.struct_def(sid);
+            let has_bool = s.fields.iter().any(|fld| fld.ty == Ty::Bool);
+            if has_bool {
+                out.push_str("#[repr(C)]\n#[derive(Copy, Clone, Default)]\n");
+                let _ = writeln!(out, "struct IbxRaw{} {{", s.name);
+                for field in &s.fields {
+                    let fty = rust_ffi_ret_ty(module, field.ty);
+                    let _ = writeln!(out, "    {}: {fty},", to_snake_case(&field.name));
+                }
+                out.push_str("}\n\n");
+                out.push_str("#[derive(Copy, Clone, Debug, Default, PartialEq)]\n");
+            } else {
+                out.push_str("#[repr(C)]\n#[derive(Copy, Clone, Debug, Default, PartialEq)]\n");
+            }
+            let _ = writeln!(out, "pub struct {} {{", s.name);
+            for field in &s.fields {
+                let fty = rust_safe_ret_ty(module, field.ty);
+                let _ = writeln!(out, "    pub {}: {fty},", to_snake_case(&field.name));
+            }
+            out.push_str("}\n\n");
+        }
+    }
+
     // Flat extern "C" block returning u32 (never a Rust enum!).
     if let Some(lib) = link_lib {
         let _ = writeln!(out, "#[link(name = \"{lib}\", kind = \"static\")]");
@@ -250,7 +282,7 @@ fn make_trap(status: u32, msg_ptr: *const c_char) -> TrapError {
                 out.push_str(", ");
             }
             first = false;
-            let _ = write!(out, "out_result: *mut {}", rust_ffi_ret_ty(f.ret_ty));
+            let _ = write!(out, "out_result: *mut {}", rust_ffi_ret_ty(module, f.ret_ty));
         }
         if !first {
             out.push_str(", ");
@@ -358,7 +390,7 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
             let pty = rust_safe_param_ty(p.ty, is_written);
             let _ = write!(out, "{pname}: {pty}");
         }
-        let _ = writeln!(out, ") -> Result<{}, TrapError> {{", rust_safe_ret_ty(f.ret_ty));
+        let _ = writeln!(out, ") -> Result<{}, TrapError> {{", rust_safe_ret_ty(module, f.ret_ty));
 
         let mut call_args = Vec::with_capacity(f.params.len() * 2 + 2);
         for (idx, &pid) in f.params.iter().enumerate() {
@@ -417,9 +449,13 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
             }
         }
         if has_ret {
-            let rty = rust_ffi_ret_ty(f.ret_ty);
-            let zero = if f.ret_ty == Ty::F64 { "0.0" } else { "0" };
-            let _ = writeln!(out, "    let mut out_res: {rty} = {zero};");
+            let rty = rust_ffi_ret_ty(module, f.ret_ty);
+            if matches!(f.ret_ty, Ty::Struct(_)) {
+                let _ = writeln!(out, "    let mut out_res: {rty} = {rty}::default();");
+            } else {
+                let zero = if f.ret_ty == Ty::F64 { "0.0" } else { "0" };
+                let _ = writeln!(out, "    let mut out_res: {rty} = {zero};");
+            }
             call_args.push("&mut out_res".to_owned());
         }
         out.push_str("    let mut trap_msg: *const c_char = core::ptr::null();\n");
@@ -433,6 +469,26 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
         match f.ret_ty {
             Ty::Void | Ty::Error => out.push_str("    Ok(())\n"),
             Ty::Bool => out.push_str("    Ok(out_res != 0)\n"),
+            Ty::Struct(sid)
+                if module
+                    .types
+                    .struct_def(sid)
+                    .fields
+                    .iter()
+                    .any(|fld| fld.ty == Ty::Bool) =>
+            {
+                let s = module.types.struct_def(sid);
+                let _ = writeln!(out, "    Ok({} {{", s.name);
+                for field in &s.fields {
+                    let fname = to_snake_case(&field.name);
+                    if field.ty == Ty::Bool {
+                        let _ = writeln!(out, "        {fname}: out_res.{fname} != 0,");
+                    } else {
+                        let _ = writeln!(out, "        {fname}: out_res.{fname},");
+                    }
+                }
+                out.push_str("    })\n");
+            }
             _ => out.push_str("    Ok(out_res)\n"),
         }
         out.push_str("}\n\n");
@@ -461,19 +517,24 @@ pub fn emit_dts(module: &Module) -> String {
                 }
             }
         }
+        if let Ty::Struct(sid) = f.ret_ty
+            && !emitted_structs.contains(&sid)
+        {
+            emitted_structs.push(sid);
+        }
     }
     if needed_slab {
         out.push_str(
             "export interface SlabView<Row> {\n  readonly length: number;\n  at(index: number): Row;\n  rowRev(index: number): number;\n}\n\n",
         );
-        for sid in emitted_structs {
-            let s = module.types.struct_def(sid);
-            let _ = writeln!(out, "export interface {} {{", s.name);
-            for field in &s.fields {
-                let _ = writeln!(out, "  readonly {}: {};", field.name, dts_ty(module, field.ty));
-            }
-            out.push_str("}\n\n");
+    }
+    for sid in emitted_structs {
+        let s = module.types.struct_def(sid);
+        let _ = writeln!(out, "export interface {} {{", s.name);
+        for field in &s.fields {
+            let _ = writeln!(out, "  readonly {}: {};", field.name, dts_ty(module, field.ty));
         }
+        out.push_str("}\n\n");
     }
     for f in &module.functions {
         if !f.exported {
@@ -506,15 +567,23 @@ fn dts_ty(module: &Module, ty: Ty) -> String {
     }
 }
 
-fn rust_ffi_ret_ty(ty: Ty) -> &'static str {
+fn rust_ffi_ret_ty(module: &Module, ty: Ty) -> String {
     match ty {
-        Ty::Void | Ty::Error => "()",
-        Ty::Bool => "u8",
-        Ty::I32 => "i32",
-        Ty::U32 => "u32",
-        Ty::I53 => "i64",
-        Ty::F64 => "f64",
-        _ => "()",
+        Ty::Void | Ty::Error => "()".into(),
+        Ty::Bool => "u8".into(),
+        Ty::I32 => "i32".into(),
+        Ty::U32 => "u32".into(),
+        Ty::I53 => "i64".into(),
+        Ty::F64 => "f64".into(),
+        Ty::Struct(sid) => {
+            let s = module.types.struct_def(sid);
+            if s.fields.iter().any(|fld| fld.ty == Ty::Bool) {
+                format!("IbxRaw{}", s.name)
+            } else {
+                s.name.clone()
+            }
+        }
+        _ => "()".into(),
     }
 }
 
@@ -538,15 +607,16 @@ fn rust_safe_param_ty(ty: Ty, is_written: bool) -> String {
     }
 }
 
-fn rust_safe_ret_ty(ty: Ty) -> &'static str {
+fn rust_safe_ret_ty(module: &Module, ty: Ty) -> String {
     match ty {
-        Ty::Void | Ty::Error => "()",
-        Ty::Bool => "bool",
-        Ty::I32 => "i32",
-        Ty::U32 => "u32",
-        Ty::I53 => "i64",
-        Ty::F64 => "f64",
-        _ => "()",
+        Ty::Void | Ty::Error => "()".into(),
+        Ty::Bool => "bool".into(),
+        Ty::I32 => "i32".into(),
+        Ty::U32 => "u32".into(),
+        Ty::I53 => "i64".into(),
+        Ty::F64 => "f64".into(),
+        Ty::Struct(sid) => module.types.struct_def(sid).name.clone(),
+        _ => "()".into(),
     }
 }
 

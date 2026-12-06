@@ -97,7 +97,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
                 "  if (__ibxDepth >= {IBX_MAX_RECURSION_DEPTH}) throw new RangeError(\"stack depth exceeded\");"
             );
         }
-        emit_js_export_domain_checks(func, &mut used, &mut body);
+        emit_js_export_domain_checks(module, func, &mut used, &mut body);
         if !func.entry_exclusivity_pairs.is_empty() {
             used.check_disjoint = true;
             for &(a, b) in &func.entry_exclusivity_pairs {
@@ -312,6 +312,30 @@ impl<'a> JsEmitter<'a> {
                         self.used.bin_write_f64 = true;
                         "__ibxWriteF64LE"
                     }
+                    BinaryKind::U16BE => {
+                        self.used.bin_write_u16_be = true;
+                        "__ibxWrite16BE"
+                    }
+                    BinaryKind::I16BE => {
+                        self.used.bin_write_i16_be = true;
+                        "__ibxWrite16BE"
+                    }
+                    BinaryKind::I32BE => {
+                        self.used.bin_write_i32_be = true;
+                        "__ibxWrite32BE"
+                    }
+                    BinaryKind::U32BE => {
+                        self.used.bin_write_u32_be = true;
+                        "__ibxWrite32BE"
+                    }
+                    BinaryKind::F32BE => {
+                        self.used.bin_write_f32_be = true;
+                        "__ibxWriteF32BE"
+                    }
+                    BinaryKind::F64BE => {
+                        self.used.bin_write_f64_be = true;
+                        "__ibxWriteF64BE"
+                    }
                 };
                 self.write_indent();
                 let _ = write!(self.out, "{helper}(");
@@ -476,16 +500,22 @@ impl<'a> JsEmitter<'a> {
             }
             Stmt::SwitchUnion {
                 scrutinee,
+                union_id,
                 arms,
                 default_body,
                 ..
             } => {
+                let udef = self.module.types.union_def(*union_id);
                 self.write_indent();
                 let _ = writeln!(self.out, "switch ({}.kind) {{", js_local_name(self.func, *scrutinee));
                 self.indent += 1;
                 for a in arms {
                     self.write_indent();
-                    let _ = writeln!(self.out, "case {}: {{", a.tag);
+                    if let Some(s) = udef.arm_tag_str(a.tag) {
+                        let _ = writeln!(self.out, "case \"{s}\": {{");
+                    } else {
+                        let _ = writeln!(self.out, "case {}: {{", a.tag);
+                    }
                     self.indent += 1;
                     self.emit_stmts(&a.body);
                     self.indent -= 1;
@@ -576,6 +606,23 @@ impl<'a> JsEmitter<'a> {
                 kind, cond, label, ..
             } => {
                 self.emit_contract_stmt(*kind, cond, label.as_deref());
+            }
+            Stmt::Fail { code, msg, .. } => {
+                self.used.trap = true;
+                let safe_msg: String = msg
+                    .as_deref()
+                    .unwrap_or("user fail")
+                    .chars()
+                    .map(|ch| match ch {
+                        '"' | '\\' | '\n' | '\r' => ' ',
+                        c if c.is_ascii_graphic() || c == ' ' => c,
+                        _ => ' ',
+                    })
+                    .collect();
+                self.write_indent();
+                self.out.push_str("__ibxTrap(\"user fail(\" + (");
+                self.emit_expr(code);
+                let _ = writeln!(self.out, ") + \"): {safe_msg}\");");
             }
             Stmt::Break { .. } => {
                 self.write_indent();
@@ -966,16 +1013,26 @@ impl<'a> JsEmitter<'a> {
                 self.out.push_str(" })");
             }
             ExprKind::UnionLit {
-                struct_id, fields, ..
+                union_id,
+                arm_tag,
+                struct_id,
+                fields,
             } => {
                 let s = self.module.types.struct_def(*struct_id);
+                let tag_str = self.module.types.union_def(*union_id).arm_tag_str(*arm_tag);
                 self.out.push_str("({ ");
                 for (i, f) in fields.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
                     let _ = write!(self.out, "{}: ", s.fields[i].name);
-                    self.emit_expr(f);
+                    if s.fields[i].name == "kind"
+                        && let Some(ts) = tag_str
+                    {
+                        let _ = write!(self.out, "\"{ts}\"");
+                    } else {
+                        self.emit_expr(f);
+                    }
                 }
                 self.out.push_str(" })");
             }
@@ -1094,7 +1151,7 @@ impl<'a> JsEmitter<'a> {
                         self.emit_slab_offset_checked(slab, index, *unchecked, s32, o32);
                         self.out.push_str("] !== 0)");
                     }
-                    Ty::StrSlice => {
+                    Ty::StrSlice | Ty::BytesView => {
                         self.used.slab_str = true;
                         let s32 = stride / 4;
                         let o32 = foff / 4;
@@ -1168,6 +1225,30 @@ impl<'a> JsEmitter<'a> {
                 self.out.push_str(", ");
                 self.emit_expr(end);
                 self.out.push(')');
+            }
+            ExprKind::Subarray {
+                base,
+                start,
+                end,
+                unchecked,
+            } => {
+                if *unchecked && self.allow_unchecked() {
+                    self.emit_expr(base);
+                    self.out.push_str(".subarray(");
+                    self.emit_expr(start);
+                    self.out.push_str(", ");
+                    self.emit_expr(end);
+                    self.out.push(')');
+                } else {
+                    self.used.subarray = true;
+                    self.out.push_str("__ibxSubarray(");
+                    self.emit_expr(base);
+                    self.out.push_str(", ");
+                    self.emit_expr(start);
+                    self.out.push_str(", ");
+                    self.emit_expr(end);
+                    self.out.push(')');
+                }
             }
             ExprKind::StrOp { op, args } => {
                 let helper = js_str_op_helper(*op, self.used);
@@ -1258,7 +1339,7 @@ impl<'a> JsEmitter<'a> {
         {
             let sdef = self.module.types.struct_def(*struct_id);
             let fdef = &sdef.fields[*field_idx];
-            if fdef.ty == Ty::StrSlice {
+            if matches!(fdef.ty, Ty::StrSlice | Ty::BytesView) {
                 let stride = sdef.slab_stride.unwrap_or(8);
                 let s32 = stride / 4;
                 let o32 = fdef.slab_offset / 4;

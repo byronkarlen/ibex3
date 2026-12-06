@@ -121,7 +121,9 @@ pub(crate) fn scan_stmts_alloc_calls(stmts: &[Stmt], alloc: &mut bool, calls: &m
                 }
                 scan_stmts_alloc_calls(default_body, alloc, calls);
             }
-            Stmt::Return { value: Some(v), .. } => scan_expr_alloc_calls(v, alloc, calls),
+            Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
+                scan_expr_alloc_calls(v, alloc, calls);
+            }
             Stmt::Print { args, .. } => {
                 for a in args {
                     scan_expr_alloc_calls(a, alloc, calls);
@@ -177,7 +179,10 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
                 scan_expr_alloc_calls(a, alloc, calls);
             }
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             scan_expr_alloc_calls(base, alloc, calls);
             scan_expr_alloc_calls(start, alloc, calls);
             scan_expr_alloc_calls(end, alloc, calls);
@@ -460,7 +465,10 @@ pub(crate) fn scan_loop_expr(
                 scan_loop_expr(a, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
             }
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             if let Some(bref) = expr_buf_ref(base) {
                 read_bufs.insert(bref);
             }
@@ -616,7 +624,10 @@ pub(crate) fn mark_unchecked_in_expr(e: &mut Expr, iv: LocalId, hoisted: &BTreeS
                 mark_unchecked_in_expr(a, iv, hoisted);
             }
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             mark_unchecked_in_expr(base, iv, hoisted);
             mark_unchecked_in_expr(start, iv, hoisted);
             mark_unchecked_in_expr(end, iv, hoisted);
@@ -787,7 +798,10 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
         | ExprKind::UnionLit { fields: args, .. } => {
             args.iter().any(has_any_checked_indexing_expr)
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             has_any_checked_indexing_expr(base)
                 || has_any_checked_indexing_expr(start)
                 || has_any_checked_indexing_expr(end)
@@ -958,7 +972,10 @@ pub(crate) fn scan_expr_written_params(
                 scan_expr_written_params(a, params, forwards);
             }
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             scan_expr_written_params(base, params, forwards);
             scan_expr_written_params(start, params, forwards);
             scan_expr_written_params(end, params, forwards);

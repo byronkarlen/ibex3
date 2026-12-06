@@ -290,13 +290,22 @@ impl Ty {
     }
 
     /// Pure-2A exported kernel return types (LLP 0017.001 §2.1):
-    /// strictly scalars or `void` (never GC-allocating aggregates or newly allocated buffers).
+    /// scalars or `void` (flat scalar-only POD `Value<T>` structs are also allowed via `is_flat_pod_struct`).
     #[inline]
     pub const fn is_export_return(self) -> bool {
         matches!(
             self,
             Self::Void | Self::Bool | Self::I32 | Self::U32 | Self::I53 | Self::F64 | Self::Error
         )
+    }
+
+    /// True if `self` is a flat scalar-only POD `Value<T>` struct eligible for by-value C11/Rust/JS export return.
+    pub fn is_flat_pod_struct(self, arena: &TypeArena) -> bool {
+        let Self::Struct(sid) = self else {
+            return false;
+        };
+        let s = arena.struct_def(sid);
+        !s.fields.is_empty() && s.fields.iter().all(|f| f.ty.is_scalar())
     }
 
     pub fn display(self, arena: &TypeArena) -> String {
@@ -341,8 +350,10 @@ pub struct StructDef {
     pub name: String,
     pub sym: SymId,
     pub fields: Vec<FieldDef>,
-    /// Literal tag value if this struct is an arm of a discriminated union (`kind: N`).
+    /// Literal integer tag value if this struct is an arm of a discriminated union (`kind: N`).
     pub kind_tag: Option<i32>,
+    /// Literal string tag value if this struct is an arm of a string-tagged union (`kind: "credit"`).
+    pub kind_str_tag: Option<String>,
     /// `#[repr(C)]` size and alignment in bytes.
     pub c_size: u32,
     pub c_align: u32,
@@ -360,6 +371,7 @@ impl StructDef {
 #[derive(Clone, Debug)]
 pub struct UnionArm {
     pub tag: i32,
+    pub tag_str: Option<String>,
     pub struct_id: StructId,
 }
 
@@ -368,7 +380,7 @@ pub struct UnionDef {
     pub id: UnionId,
     pub name: String,
     pub sym: SymId,
-    /// Discriminant field name (v0.1 requires `"kind"` with literal `i32` tag).
+    /// Discriminant field name (`"kind"` with literal `i32` or string-literal tag).
     pub tag_field: SymId,
     pub arms: Vec<UnionArm>,
     pub c_size: u32,
@@ -379,6 +391,14 @@ pub struct UnionDef {
 impl UnionDef {
     pub fn find_arm(&self, tag: i32) -> Option<&UnionArm> {
         self.arms.iter().find(|a| a.tag == tag)
+    }
+
+    pub fn find_arm_by_str(&self, s: &str) -> Option<&UnionArm> {
+        self.arms.iter().find(|a| a.tag_str.as_deref() == Some(s))
+    }
+
+    pub fn arm_tag_str(&self, tag: i32) -> Option<&str> {
+        self.find_arm(tag).and_then(|a| a.tag_str.as_deref())
     }
 }
 
@@ -556,7 +576,7 @@ impl TypeArena {
                 Ty::F64 => (8u32, 8u32),
                 Ty::I32 | Ty::U32 | Ty::Bool => (4u32, 4u32),
                 // IBSL v1 SlabFieldKind::Str: (u32 offset, u32 len), align 4, size 8.
-                Ty::StrSlice => (8u32, 4u32),
+                Ty::StrSlice | Ty::BytesView => (8u32, 4u32),
                 _ => {
                     slab_ok = false;
                     (0, 1)
@@ -662,21 +682,26 @@ declare const ValueArray: {
 /** Read-only zero-copy borrow over an 8-byte-aligned IBSL v1 TypedSlab (LLP 0007). */
 interface SlabView<Row> {
   readonly length: i32;
+  readonly [index: number]: Row;
   at(index: i32): Row;
   rowRev(index: i32): u32;
 }
 
 /** Read-only zero-copy borrow over SharedBytes / Uint8Array (LLP 0007). */
-interface BytesView {
+interface Bytes {
   readonly length: i32;
   readonly [index: number]: i32;
+  slice(start: i32, end: i32): Bytes;
+  subarray(start: i32, end?: i32): Bytes;
+  eq(other: Bytes | Uint8Array): boolean;
+  startsWith(prefix: Bytes | Uint8Array): boolean;
+  contains(needle: Bytes | Uint8Array): boolean;
+  containsAsciiFold(needle: Bytes | Uint8Array): boolean;
+  compare(other: Bytes | Uint8Array): i32;
+  hash32(): u32;
 }
-
-/** Read-only zero-copy UTF-8 byte slice (valid in exports, IBSL v1 SlabView rows, and str* ops). */
-interface StrSlice {
-  readonly length: i32;
-  readonly [index: number]: i32;
-}
+type BytesView = Bytes;
+type StrSlice = Bytes;
 
 /** Checked scalar conversions & trapping-unless-proven integer division/modulo. */
 declare function i32(x: number): i32;
@@ -694,30 +719,61 @@ declare function checkedDiv(a: i53, b: i53): i53;
 declare function checkedMod(a: i32, b: i32): i32;
 declare function checkedMod(a: i53, b: i53): i53;
 declare function f64TotalCmp(a: f64, b: f64): i32;
-declare function openSlab<Row>(buf: Uint8Array | BytesView): SlabView<Row>;
+declare function openSlab<Row>(buf: Uint8Array | Bytes): SlabView<Row>;
+declare function subview<T extends Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Bytes>(buf: T, start: i32, end: i32): T;
 
-/** Executable valid-TS specification intrinsics (LLP 0017.005; checked in --contracts=check, erased in release). */
+type CertProperty =
+  | "no-alloc"
+  | "bounds-eliminated"
+  | "no-indirect-call"
+  | "disjoint-buffers"
+  | "no-vm-boundary"
+  | "no-mutable-global"
+  | "terminates"
+  | "total"
+  | "no-trap"
+  | "pure"
+  | "bit-exact"
+  | "trap-atomic"
+  | "finite";
+
+/** Executable valid-TS specification & certification intrinsics (checked in --contracts=check, erased in release). */
+declare function certify(...properties: CertProperty[]): void;
 declare function requires(cond: boolean, label?: string): void;
 declare function ensures(cond: boolean, label?: string): void;
+declare function ensures<T>(pred: (result: T) => boolean, label?: string): void;
 declare function invariant(cond: boolean, label?: string): void;
 declare function decreases(measure: i32 | u32 | i53): void;
 declare function assert(cond: boolean, label?: string): void;
+declare function fail(code: i32, message?: string): never;
 declare function old<T>(expr: T): T;
 declare function result<T = i32>(): T;
 declare function forall(lo: i32, hi: i32, pred: (i: i32) => boolean): boolean;
 declare function exists(lo: i32, hi: i32, pred: (i: i32) => boolean): boolean;
 
 /** Compile-time UTF-8 byte literals & zero-allocation UTF-8 byte-slice intrinsics. */
-declare function bytes(literal: string): StrSlice;
-declare function strSlice(s: StrSlice | BytesView | Uint8Array, start: i32, end: i32): StrSlice;
-declare function strEq(a: StrSlice | BytesView | Uint8Array, b: StrSlice | BytesView | Uint8Array): boolean;
-declare function strStartsWith(s: StrSlice | BytesView | Uint8Array, prefix: StrSlice | BytesView | Uint8Array): boolean;
-declare function strContains(haystack: StrSlice | BytesView | Uint8Array, needle: StrSlice | BytesView | Uint8Array): boolean;
-declare function strContainsAsciiFold(haystack: StrSlice | BytesView | Uint8Array, needle: StrSlice | BytesView | Uint8Array): boolean;
-declare function strCompare(a: StrSlice | BytesView | Uint8Array, b: StrSlice | BytesView | Uint8Array): i32;
-declare function strHash32(s: StrSlice | BytesView | Uint8Array): u32;
+declare function bytes(literal: string): Bytes;
+declare function strSlice(s: Bytes | Uint8Array, start: i32, end: i32): Bytes;
+declare function strEq(a: Bytes | Uint8Array, b: Bytes | Uint8Array): boolean;
+declare function strStartsWith(s: Bytes | Uint8Array, prefix: Bytes | Uint8Array): boolean;
+declare function strContains(haystack: Bytes | Uint8Array, needle: Bytes | Uint8Array): boolean;
+declare function strContainsAsciiFold(haystack: Bytes | Uint8Array, needle: Bytes | Uint8Array): boolean;
+declare function strCompare(a: Bytes | Uint8Array, b: Bytes | Uint8Array): i32;
+declare function strHash32(s: Bytes | Uint8Array): u32;
 
-/** Bounds-checked little-endian binary codec intrinsics (zero UB in C11 & JS). */
+/** Bounds-checked little- and big-endian binary codec intrinsics (zero UB in C11 & JS). */
+declare function readU16BE(buf: Uint8Array | Bytes, offset: i32): i32;
+declare function readI16BE(buf: Uint8Array | Bytes, offset: i32): i32;
+declare function readI32BE(buf: Uint8Array | Bytes, offset: i32): i32;
+declare function readU32BE(buf: Uint8Array | Bytes, offset: i32): u32;
+declare function readF32BE(buf: Uint8Array | Bytes, offset: i32): f64;
+declare function readF64BE(buf: Uint8Array | Bytes, offset: i32): f64;
+declare function writeU16BE(buf: Uint8Array, offset: i32, value: i32): void;
+declare function writeI16BE(buf: Uint8Array, offset: i32, value: i32): void;
+declare function writeI32BE(buf: Uint8Array, offset: i32, value: i32): void;
+declare function writeU32BE(buf: Uint8Array, offset: i32, value: u32): void;
+declare function writeF32BE(buf: Uint8Array, offset: i32, value: f64): void;
+declare function writeF64BE(buf: Uint8Array, offset: i32, value: f64): void;
 declare function readU16LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
 declare function readI16LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
 declare function readI32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;

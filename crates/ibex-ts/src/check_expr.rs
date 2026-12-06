@@ -414,6 +414,40 @@ impl Checker {
                     };
                 }
                 if let Some(sym) = self.interner.get(name) {
+                    if ctx.result_alias == Some(sym) {
+                        return Expr {
+                            ty: ctx.ret_ty,
+                            span,
+                            kind: ExprKind::ResultVal,
+                        };
+                    }
+                    if let Some(cursor) = ctx.lookup_slab_cursor(sym).cloned() {
+                        let sdef = self.types.struct_def(cursor.struct_id).clone();
+                        let fields = sdef
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .map(|(fidx, f)| Expr {
+                                ty: f.ty,
+                                span,
+                                kind: ExprKind::SlabAtField {
+                                    slab: Box::new(cursor.slab.clone()),
+                                    struct_id: cursor.struct_id,
+                                    index: Box::new(cursor.index.clone()),
+                                    field_idx: fidx,
+                                    unchecked: false,
+                                },
+                            })
+                            .collect();
+                        return Expr {
+                            ty: Ty::Struct(cursor.struct_id),
+                            span,
+                            kind: ExprKind::StructLit {
+                                struct_id: cursor.struct_id,
+                                fields,
+                            },
+                        };
+                    }
                     if let Some((binding, ty, _)) = self.lookup_binding(sym, ctx) {
                         return match binding {
                             Binding::Local(lid) => Expr {
@@ -882,6 +916,59 @@ impl Checker {
             }
         };
 
+        // Support string-literal union tag comparisons: `u.kind === "credit"` / `"credit" !== u.kind`!
+        if matches!(op, BinOp::Eq | BinOp::Neq) {
+            if let Expression::StringLiteral(sl) = &b.right {
+                let left = self.check_expr(&b.left, None, ctx);
+                if let ExprKind::UnionTag { union_id, .. } = left.kind {
+                    let s = sl.value.as_str().unwrap_or("");
+                    if let Some(arm) = self.types.union_def(union_id).find_arm_by_str(s) {
+                        let right = Expr {
+                            ty: Ty::I32,
+                            span: sl.span.start,
+                            kind: ExprKind::LitI32(arm.tag),
+                        };
+                        return self.check_bin_op(op, left, right, span, ctx.in_spec);
+                    }
+                    self.diags.error(
+                        "IBX1009",
+                        sl.span.start,
+                        format!(
+                            "Union `{}` has no arm with `kind: \"{s}\"`",
+                            self.types.union_def(union_id).name
+                        ),
+                        "String-literal `kind` comparisons must match a declared variant tag.",
+                        "Use one of the union's declared `kind` string literals.",
+                    );
+                    return err_expr(span);
+                }
+            } else if let Expression::StringLiteral(sl) = &b.left {
+                let right = self.check_expr(&b.right, None, ctx);
+                if let ExprKind::UnionTag { union_id, .. } = right.kind {
+                    let s = sl.value.as_str().unwrap_or("");
+                    if let Some(arm) = self.types.union_def(union_id).find_arm_by_str(s) {
+                        let left = Expr {
+                            ty: Ty::I32,
+                            span: sl.span.start,
+                            kind: ExprKind::LitI32(arm.tag),
+                        };
+                        return self.check_bin_op(op, left, right, span, ctx.in_spec);
+                    }
+                    self.diags.error(
+                        "IBX1009",
+                        sl.span.start,
+                        format!(
+                            "Union `{}` has no arm with `kind: \"{s}\"`",
+                            self.types.union_def(union_id).name
+                        ),
+                        "String-literal `kind` comparisons must match a declared variant tag.",
+                        "Use one of the union's declared `kind` string literals.",
+                    );
+                    return err_expr(span);
+                }
+            }
+        }
+
         let is_bit = matches!(
             op,
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
@@ -954,33 +1041,6 @@ impl Checker {
                         start: b.span.start,
                         end: b.span.end,
                         replacement: format!("{fn_name}({l_src}, {r_src})"),
-                    },
-                );
-                return err_expr(span);
-            }
-        }
-
-        if op == BinOp::Mul && matches!(left.ty, Ty::I32 | Ty::U32) && ctx.fn_req.erased_ts_exact {
-            let ls = b.left.span();
-            let rs = b.right.span();
-            if let (Some(l_src), Some(r_src)) = (
-                self.src.get(ls.start as usize..ls.end as usize),
-                self.src.get(rs.start as usize..rs.end as usize),
-            ) {
-                self.diags.error_with_edit(
-                    "IBX1041",
-                    span,
-                    "Bare `*` on `i32`/`u32` diverges from erased TypeScript when `|a * b| >= 2^53` (LLP 0017.005 G1)",
-                    "Ordinary JavaScript evaluates `(a * b) | 0` via binary64 rounding before truncating, whereas wrapping 32-bit multiplication is exact mod 2^32.",
-                    format!("Use explicit `Math.imul({l_src}, {r_src})` (or `i53` exact arithmetic)."),
-                    TextEdit {
-                        start: b.span.start,
-                        end: b.span.end,
-                        replacement: if left.ty == Ty::U32 {
-                            format!("(Math.imul({l_src}, {r_src}) >>> 0)")
-                        } else {
-                            format!("Math.imul({l_src}, {r_src})")
-                        },
                     },
                 );
                 return err_expr(span);
@@ -1131,10 +1191,14 @@ impl Checker {
     }
 
     pub(crate) fn is_readonly_buf(&self, buf: &Expr, ctx: &FnCtx) -> bool {
-        match buf.kind {
-            ExprKind::Local(lid) => ctx.local(lid).is_readonly,
+        match &buf.kind {
+            ExprKind::Local(lid) => ctx.local(*lid).is_readonly,
             ExprKind::Global(gid) => self.globals[gid.0 as usize].is_readonly,
-            _ => false,
+            ExprKind::Subarray { base, .. } | ExprKind::StrSlice { base, .. } => {
+                self.is_readonly_buf(base, ctx)
+            }
+            ExprKind::ConstTable(_) | ExprKind::BytesLit(_) => true,
+            _ => matches!(buf.ty, Ty::BytesView | Ty::StrSlice | Ty::SlabView(_)),
         }
     }
 

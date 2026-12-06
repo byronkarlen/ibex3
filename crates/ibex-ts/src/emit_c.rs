@@ -10,9 +10,10 @@
 
 use std::fmt::Write as _;
 
+use crate::emit_c_contracts::emit_globals;
 use crate::emit_c_rt::{
     IBX_KERNEL_ALLOC_H, IBX_KERNEL_H, c_scalar_ty, emit_flat_export_sig,
-    emit_flat_fueled_export_sig, emit_globals, emit_standalone_main, emit_type_defs,
+    emit_flat_fueled_export_sig, emit_standalone_main, emit_type_defs,
 };
 use crate::ir::*;
 use crate::trap::{IBX_MAX_RECURSION_DEPTH, compute_recursive_fns, module_needs_init_globals};
@@ -242,10 +243,10 @@ fn emit_fn_prototypes(
     }
     for f in &module.functions {
         if f.exported {
-            emit_flat_export_sig(f, &opts.symbol_prefix, false, out);
+            emit_flat_export_sig(f, &module.types, &opts.symbol_prefix, false, out);
             out.push_str(";\n");
             if !opts.emit_main {
-                emit_flat_fueled_export_sig(f, &opts.symbol_prefix, out);
+                emit_flat_fueled_export_sig(f, &module.types, &opts.symbol_prefix, out);
                 out.push_str(";\n");
             }
         }
@@ -451,9 +452,9 @@ impl<'a> FnCEmitter<'a> {
     fn emit_export_wrapper(&mut self, fueled: bool) {
         let f = self.func;
         if fueled {
-            emit_flat_fueled_export_sig(f, &self.opts.symbol_prefix, self.out);
+            emit_flat_fueled_export_sig(f, &self.module.types, &self.opts.symbol_prefix, self.out);
         } else {
-            emit_flat_export_sig(f, &self.opts.symbol_prefix, false, self.out);
+            emit_flat_export_sig(f, &self.module.types, &self.opts.symbol_prefix, false, self.out);
         }
         self.out.push_str(" {\n");
         let has_ret = !matches!(f.ret_ty, Ty::Void | Ty::Error);
@@ -602,8 +603,13 @@ impl<'a> FnCEmitter<'a> {
         }
         impl_args.push(if fueled { "ibx_budget" } else { "NULL" }.to_owned());
         if has_ret {
-            let rty = c_scalar_ty(f.ret_ty);
-            let _ = writeln!(self.out, "    {rty} ibx_res = 0;");
+            if let Ty::Struct(sid) = f.ret_ty {
+                let sname = &self.module.types.struct_def(sid).name;
+                let _ = writeln!(self.out, "    IbxS_{sname} ibx_res; memset(&ibx_res, 0, sizeof(ibx_res));");
+            } else {
+                let rty = c_scalar_ty(f.ret_ty);
+                let _ = writeln!(self.out, "    {rty} ibx_res = 0;");
+            }
             impl_args.push("&ibx_res".to_owned());
         }
         impl_args.push("&ibx_err".to_owned());
@@ -827,6 +833,21 @@ impl<'a> FnCEmitter<'a> {
             Stmt::Contract {
                 kind, cond, label, ..
             } => self.emit_contract_stmt(*kind, cond, label.as_deref()),
+            Stmt::Fail { code, msg, .. } => {
+                let cv = self.eval_expr(code);
+                let safe_msg: String = msg
+                    .as_deref()
+                    .unwrap_or("user fail")
+                    .chars()
+                    .map(|ch| match ch {
+                        '"' | '\\' | '\n' | '\r' => ' ',
+                        c if c.is_ascii_graphic() || c == ' ' => c,
+                        _ => ' ',
+                    })
+                    .collect();
+                self.write_indent();
+                let _ = writeln!(self.out, "(void)({cv}); IBX_RET_TRAP(IBX_TRAP_USER, \"{safe_msg}\");");
+            }
             Stmt::Break { .. } => {
                 self.write_indent();
                 self.out.push_str("break;\n");
@@ -1312,6 +1333,7 @@ fn stmts_may_trap_or_break(stmts: &[Stmt], contracts_active: bool) -> bool {
             Stmt::Break { .. }
             | Stmt::Continue { .. }
             | Stmt::Return { .. }
+            | Stmt::Fail { .. }
             | Stmt::Print { .. }
             | Stmt::BinaryWrite { .. } => {
                 return true;

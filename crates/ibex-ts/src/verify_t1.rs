@@ -12,7 +12,7 @@ use crate::repair_packet::{LineFacts, RepairPacket, build_repair_packet, stable_
 use crate::trap::sha256_hex;
 use crate::types::Ty;
 use crate::verify_dbm::{
-    Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, MAX_DBM_VARS, U32_MAX_128,
+    Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128,
 };
 use crate::verify_farkas::{
     FarkasCert, LinFactStore, LinForm, LinIneq, eval_lin_form, prove_2d_mul_no_overflow,
@@ -20,10 +20,10 @@ use crate::verify_farkas::{
 };
 use crate::verify_summary::{
     FnSummary, apply_call_return_summary, build_buf_counter_dbm, check_call_requires,
-    collect_fn_thresholds, extract_fn_summary, prove_binary_access, topo_order_functions,
+    extract_fn_summary, prove_binary_access, prove_subarray_bounds, topo_order_functions,
 };
 use crate::verify_t1_eval::*;
-pub(crate) use crate::verify_t1_loops::{sim_step_stmt, sim_step_stmts};
+pub(crate) use crate::verify_t1_loops::{has_any_while, sim_step_stmt, sim_step_stmts};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ObligationStatus {
@@ -123,93 +123,6 @@ pub(crate) struct FnVarMap {
 }
 
 impl FnVarMap {
-    fn build(module: &Module, func: &Function) -> Option<Self> {
-        let mut names = vec!["0".to_owned()];
-        let mut local_var = BTreeMap::new();
-        let mut len_var = BTreeMap::new();
-        let mut old_local_var = BTreeMap::new();
-        let mut for_lim_var = BTreeMap::new();
-        let mut struct_field_var = BTreeMap::new();
-
-        for (idx, l) in func.locals.iter().enumerate() {
-            let lid = LocalId(idx as u32);
-            if l.ty.is_int() {
-                if names.len() >= MAX_DBM_VARS {
-                    return None;
-                }
-                local_var.insert(lid, names.len());
-                names.push(l.name.clone());
-            } else if l.ty.is_buffer() {
-                if names.len() >= MAX_DBM_VARS {
-                    return None;
-                }
-                len_var.insert(BufRef::Local(lid), names.len());
-                names.push(format!("{}.length", l.name));
-            } else if let Ty::Struct(sid) = l.ty {
-                let sdef = module.types.struct_def(sid);
-                for (fi, f) in sdef.fields.iter().enumerate() {
-                    if f.ty.is_int() && names.len() + 2 < MAX_DBM_VARS {
-                        struct_field_var.insert((lid, fi), names.len());
-                        names.push(format!("{}.{}", l.name, f.name));
-                    }
-                }
-            }
-        }
-        // Track global buffer lengths referenced in the function (const tables / bytes).
-        for (gi, g) in module.globals.iter().enumerate() {
-            if g.ty.is_buffer() && names.len() < MAX_DBM_VARS {
-                len_var.insert(BufRef::Global(GlobalId(gi as u32)), names.len());
-                names.push(format!("{}.length", g.name));
-            }
-        }
-        // Allocate `old(x)` snapshot slots for scalar integer params referenced inside `old(...)`
-        // (and for any mutated integer param so modular summaries can relate `result` to entry param!).
-        let mut old_locals = BTreeSet::new();
-        collect_old_local_ids(&func.body, &mut old_locals);
-        let mut assigned_locals = BTreeSet::new();
-        collect_assigned_locals(&func.body, &mut assigned_locals);
-        for &pid in &func.params {
-            if assigned_locals.contains(&pid) && func.locals[pid.0 as usize].ty.is_int() {
-                old_locals.insert(pid);
-            }
-        }
-        for lid in old_locals {
-            if local_var.contains_key(&lid) && names.len() < MAX_DBM_VARS {
-                old_local_var.insert(lid, names.len());
-                names.push(format!("old({})", func.locals[lid.0 as usize].name));
-            }
-        }
-        // Allocate immutable limit snapshot slots for every counted `for` loop.
-        let mut for_spans = Vec::new();
-        collect_counted_for_spans(&func.body, &mut for_spans);
-        for sp in for_spans {
-            if !for_lim_var.contains_key(&sp) && names.len() < MAX_DBM_VARS {
-                for_lim_var.insert(sp, names.len());
-                names.push(format!("__for_lim_{sp}"));
-            }
-        }
-        let result_var = if func.ret_ty.is_int() && names.len() < MAX_DBM_VARS {
-            let rv = names.len();
-            names.push("result".to_owned());
-            Some(rv)
-        } else {
-            None
-        };
-
-        let thresholds = collect_fn_thresholds(func);
-
-        Some(Self {
-            local_var,
-            len_var,
-            old_local_var,
-            for_lim_var,
-            struct_field_var,
-            result_var,
-            names,
-            thresholds,
-        })
-    }
-
     pub(crate) fn n(&self) -> usize {
         self.names.len()
     }
@@ -653,7 +566,7 @@ impl<'a> FnVerifier<'a> {
             | Stmt::Continue { span }
             | Stmt::ExprStmt { span, .. }
             | Stmt::Print { span, .. }
-            | Stmt::Contract { span, .. } => *span,
+            | Stmt::Contract { span, .. } | Stmt::Fail { span, .. } => *span,
             Stmt::ForCounted(cf) => cf.span,
         };
         self.record_line_facts(stmt_span, &state);
@@ -1019,6 +932,15 @@ impl<'a> FnVerifier<'a> {
             Stmt::While {
                 cond, body, span, ..
             } => self.exec_while(cond, body, *span, state),
+            Stmt::Fail { code, .. } => {
+                self.check_expr(code, &state);
+                FlowOut {
+                    normal: Dbm::bottom(n),
+                    breaks: Dbm::bottom(n),
+                    continues: Dbm::bottom(n),
+                    returns: Vec::new(),
+                }
+            }
             Stmt::Contract {
                 kind,
                 cond,
@@ -1442,6 +1364,39 @@ impl<'a> FnVerifier<'a> {
                 self.check_expr(base, state);
                 self.check_expr(start, state);
                 self.check_expr(end, state);
+            }
+            ExprKind::Subarray {
+                base,
+                start,
+                end,
+                unchecked,
+            } => {
+                self.check_expr(base, state);
+                self.check_expr(start, state);
+                self.check_expr(end, state);
+                if !*unchecked && self.discharge {
+                    let (line, col) = self.diags.line_col(span);
+                    if let Some(reason) = prove_subarray_bounds(state, base, start, end, self.vmap) {
+                        *unchecked = true;
+                        self.push_obligation(
+                            "subarray-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Proved,
+                            "subarray slice",
+                            &reason,
+                        );
+                    } else {
+                        self.push_obligation(
+                            "subarray-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Residual,
+                            "subarray slice",
+                            "",
+                        );
+                    }
+                }
             }
             ExprKind::Quantifier { lo, hi, body, .. } => {
                 self.check_expr(lo, state);

@@ -572,6 +572,15 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
                 );
             }
         }
+        if func.req.no_trap && fn_may_trap[func.id.0 as usize] {
+            diags.error(
+                "IBX2013",
+                func.span,
+                format!("Function `{}` failed `no-trap` certification", func.name),
+                "Function or a transitive callee still has an undischarged runtime check (bounds, overflow, division, cast, or `fail(...)`).",
+                "Add `requires(...)` bounds so Tier 1 / Farkas discharges all checks, or remove `no-trap`.",
+            );
+        }
         if func.req.finite {
             let violations = verify_fn_finite_f64(func);
             for (vspan, why) in violations {

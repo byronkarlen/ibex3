@@ -459,3 +459,426 @@ function benchMain(): i32 {
         assert!(!j_run.status.success(), "{tag} MUST trap in JS!");
     }
 }
+
+#[test]
+fn v070c_unified_specs_ownership_and_pod_ergonomics() {
+    use crate::{
+        IBEX_TS_PRELUDE_JS, JsEmitOptions, SelfAuditOptions, compile_c_to_binary,
+        compile_c_to_static_lib, emit_dts, emit_h, emit_js, emit_rs, self_audit_module,
+    };
+    use ibex_seam::slab::{
+        DEFAULT_DECODE_BUDGET_BYTES, SlabFieldKind, StringOffsetMode, TypedSlabBuilder,
+        TypedSlabSchema,
+    };
+    use std::process::Command;
+
+    // 1. Positive mega-kernel exercising:
+    //    certify(...), ensures((r) => ...), Out<T>, Bytes + method sugar, new Float64Array([...]) ROM table,
+    //    bindable `const row = slab.at(i)` + `slab[i]` + destructuring `const { title, score } = slab[i]`,
+    //    record spread `{ ...p, x: ... }` + struct destructuring, string-literal union tags + switch +
+    //    early-exit narrowing, zero-copy `.subarray(0, mid)` + `.subarray(mid, n)` disjoint mutation,
+    //    Big-Endian codecs (`read*BE`/`write*BE`), and flat POD `Value<T>` export return!
+    let src = r#"
+type DocRow = Value<{ readonly title: Bytes; readonly score: f64; readonly cat: u32 }>;
+type Pt = Value<{ readonly x: f64; readonly y: f64 }>;
+type Stats = Value<{ readonly count: i32; readonly sum: f64; readonly ok: boolean }>;
+type Credit = Value<{ readonly kind: "credit"; readonly amount: i32 }>;
+type Debit  = Value<{ readonly kind: "debit";  readonly amount: i32; readonly fee: i32 }>;
+type Tx = Credit | Debit;
+
+const WEIGHTS = new Float64Array([1.0, 2.5, 4.0, 0.5]);
+
+export function scanDocsClean(slab: SlabView<DocRow>, query: Bytes): Stats {
+    certify("no-alloc", "bounds-eliminated", "terminates");
+    const prefix = bytes("Ibex");
+    let count: i32 = 0;
+    let sum: f64 = 0.0;
+    for (let i = 0; i < slab.length; i++) {
+        const row = slab.at(i);
+        const { title, score } = slab[i];
+        if (title.containsAsciiFold(query)) {
+            count = (count + 1) | 0;
+            sum += score;
+            if (row.title.startsWith(prefix)) {
+                const sub = row.title.slice(0, 4);
+                if (sub.eq(prefix) && sub.compare(prefix) === 0 && sub.hash32() === prefix.hash32()) {
+                    const idx = i32(row.cat) & 3;
+                    sum += WEIGHTS[idx];
+                }
+            }
+        }
+    }
+    return { count, sum, ok: count > 0 };
+}
+
+function bumpPt(p: Pt): Pt {
+    const { x, y } = p;
+    const p2: Pt = { ...p, x: x + 1.5 };
+    return { ...p2, y: y * 2.0 };
+}
+
+export function pureNoTrapCalc(a: i32, b: i32): i32 {
+    certify("no-alloc", "terminates", "no-trap", "pure");
+    requires(a >= 0 && a <= 1000 && b >= 1 && b <= 1000);
+    ensures((r) => r >= 0 && r <= 2000);
+    return idiv(a + b, b) + a;
+}
+
+export function testSpreadAndUnions(flag: i32, amt: i32): i32 {
+    certify("no-alloc", "terminates", "pure");
+    requires(amt >= 0 && amt <= 10000);
+    ensures((r) => r >= -10010 && r <= 20020);
+    const p = bumpPt({ x: 2.0, y: 3.0 }); // x=3.5, y=6.0
+    const bonus: i32 = p.x + p.y > 9.0 ? 10 : 0;
+    const tx: Tx = flag > 0
+        ? { kind: "credit", amount: amt }
+        : { kind: "debit", amount: amt, fee: 5 };
+    // Early-exit narrowing on string-literal union tag:
+    let early: i32 = 0;
+    if (tx.kind === "credit") {
+        early = tx.amount;
+    } else {
+        early = -tx.amount - tx.fee;
+    }
+    // Switch narrowing on string-literal union tag:
+    let sw: i32 = 0;
+    switch (tx.kind) {
+        case "credit":
+            sw = tx.amount;
+            break;
+        case "debit":
+            sw = -tx.amount - tx.fee;
+            break;
+    }
+    if (tx.kind !== "credit") {
+        return early + sw + bonus;
+    }
+    return tx.amount + sw + bonus;
+}
+
+export function splitAndFill(buf: Float64Array, mid: i32): i32 {
+    certify("no-alloc", "bounds-eliminated", "terminates");
+    requires(mid >= 0 && mid <= buf.length);
+    ensures((r) => r >= 0 && r <= buf.length);
+    const left = buf.subarray(0, mid);
+    const right = buf.subarray(mid, buf.length);
+    for (let i = 0; i < left.length; i++) {
+        left[i] = f64(i + 1);
+    }
+    for (let j = 0; j < right.length; j++) {
+        right[j] = f64((j + 1) * 10);
+    }
+    return left.length;
+}
+
+export function roundtripBE(buf: Uint8Array, out: Out<Float64Array>): i32 {
+    certify("no-alloc", "bounds-eliminated", "terminates");
+    requires(buf.length >= 24 && out.length >= 2);
+    writeU16BE(buf, 0, 0x1234);
+    writeI16BE(buf, 2, -1234);
+    writeI32BE(buf, 4, -0x01020304);
+    writeU32BE(buf, 8, 0xDEADBEEF);
+    writeF32BE(buf, 12, 3.5);
+    writeF64BE(buf, 16, -42.25);
+    out[0] = readF32BE(buf, 12);
+    out[1] = readF64BE(buf, 16);
+    const a = readU16BE(buf, 0);
+    const b = readI16BE(buf, 2);
+    const c = readI32BE(buf, 4);
+    const d = readU32BE(buf, 8);
+    return ((a + b + c) | 0) ^ (d | 0);
+}
+
+export function failIfNeg(x: i32): i32 {
+    if (x < 0) fail(42, "negative input");
+    return x;
+}
+"#;
+    let cm = check_and_certify("v070c_mega.ibx.ts", src, true)
+        .unwrap_or_else(|d| panic!("v070c_mega failed:\n{}", crate::format_diagnostics_human(&d)));
+
+    // Verify certifications:
+    let find_fn = |name: &str| {
+        cm.report
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing fn {name}"))
+    };
+    assert!(find_fn("scanDocsClean").bounds_eliminated, "scanDocsClean must certify T0 with bound row cursor + destructuring");
+    assert!(find_fn("scanDocsClean").no_alloc, "ROM Float64Array table + row cursor must be no-alloc");
+    assert!(find_fn("splitAndFill").bounds_eliminated, "subarray loops must certify bounds-eliminated");
+    assert!(find_fn("roundtripBE").bounds_eliminated, "BE codecs must discharge via DBM");
+    assert!(find_fn("testSpreadAndUnions").no_alloc);
+
+    // Self-audit confirms ZERO unsound check discharges!
+    let audit = self_audit_module(&cm, &SelfAuditOptions::default()).expect("self-audit");
+    assert!(audit.ok, "self-audit failed on v070c_mega: {:?}", audit.violations);
+
+    // 2. Negative certification & type-checking rejections:
+    // (a) Unknown certify property -> IBX1043
+    let err_unknown_prop = check_and_certify(
+        "bad_prop.ibx.ts",
+        "export function f(): i32 { certify(\"bogus-prop\"); return 1; }",
+        true,
+    )
+    .expect_err("unknown certify prop must fail");
+    assert!(err_unknown_prop.iter().any(|d| d.code == "IBX1043"), "{err_unknown_prop:?}");
+
+    // (b) `no-trap` rejects `fail(...)` and unchecked arithmetic -> IBX2013
+    let err_no_trap_fail = check_and_certify(
+        "bad_notrap1.ibx.ts",
+        "export function f(x: i32): i32 { certify(\"no-trap\"); if (x < 0) fail(1, \"neg\"); return x; }",
+        true,
+    )
+    .expect_err("no-trap must reject fail()");
+    assert!(err_no_trap_fail.iter().any(|d| d.code == "IBX2013"), "{err_no_trap_fail:?}");
+
+    let err_no_trap_arith = check_and_certify(
+        "bad_notrap2.ibx.ts",
+        "export function f(x: i32): i32 { certify(\"no-trap\"); return x + 1; }",
+        true,
+    )
+    .expect_err("no-trap must reject unproved overflow");
+    assert!(err_no_trap_arith.iter().any(|d| d.code == "IBX2013"), "{err_no_trap_arith:?}");
+
+    // (c) `trap-atomic` rejects `fail(...)` AFTER mutating buffer -> IBX2011
+    let err_trap_atomic = check_and_certify(
+        "bad_atomic.ibx.ts",
+        "export function f(a: Int32Array): i32 { certify(\"trap-atomic\"); requires(a.length >= 1); a[0] = 7; fail(9, \"boom\"); return 0; }",
+        true,
+    )
+    .expect_err("trap-atomic must reject fail() after mutation");
+    assert!(err_trap_atomic.iter().any(|d| d.code == "IBX2011"), "{err_trap_atomic:?}");
+
+    // (d) `Out<T>` read-before-write rejection -> IBX1044
+    let err_out_rbw = check_and_certify(
+        "bad_out.ibx.ts",
+        "export function f(out: Out<Float64Array>): f64 { requires(out.length >= 1); return out[0]; }",
+        true,
+    )
+    .expect_err("Out<T> read before write must fail");
+    assert!(err_out_rbw.iter().any(|d| d.code == "IBX1044"), "{err_out_rbw:?}");
+
+    // (e) Overlapping `.subarray` aliases MUST still be rejected (`IBX2010`)!
+    let err_overlap_sub = check_and_certify(
+        "bad_sub_alias.ibx.ts",
+        r#"
+function writeBoth(a: Float64Array, b: Float64Array): void {
+    requires(a.length >= 1 && b.length >= 1);
+    a[0] = 1.0; b[0] = 2.0;
+}
+export function f(buf: Float64Array): void {
+    requires(buf.length >= 4);
+    const a = buf.subarray(0, 3);
+    const b = buf.subarray(2, 4);
+    writeBoth(a, b);
+}
+"#,
+        true,
+    )
+    .expect_err("overlapping subarrays passed to mutable callee must fail IBX2010");
+    assert!(err_overlap_sub.iter().any(|d| d.code == "IBX2010"), "{err_overlap_sub:?}");
+
+    // 3. Real C11 static library + REAL `rustc` FFI test calling ALL exports (including flat POD
+    //    `Stats` return, real IBSL v1 slab bytes, BE codecs, subarray split, unions, and `fail()`)
+    //    AND comparing every output bit-for-bit against compiled `.mjs` in Node!
+    let dir = std::env::temp_dir().join(format!("ibx_v070c_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let c_src = emit_c(&cm.module, &CEmitOptions {
+        emit_main: false,
+        symbol_prefix: "v7c_".into(),
+        contracts: ContractMode::Check,
+        ubsan: false,
+        fast_build: true,
+    });
+    let h_src = emit_h(&cm.module, "v7c_");
+    let rs_src = emit_rs(&cm.module, "v7c_", None);
+    let dts_src = emit_dts(&cm.module);
+    let js_src = emit_js(&cm.module, &JsEmitOptions {
+        esm_exports: true,
+        emit_runner: false,
+        contracts: ContractMode::Check,
+        force_checked_bounds: false,
+    });
+    assert!(h_src.contains("IbxS_Stats"), "C header must define IbxS_Stats");
+    assert!(dts_src.contains("export interface Stats"), ".d.ts must export Stats interface");
+    assert!(rs_src.contains("pub struct Stats"), "Rust FFI must emit #[repr(C)] pub struct Stats");
+
+    let lib_path = dir.join("libv7c.a");
+    compile_c_to_static_lib(&c_src, &lib_path, &CEmitOptions {
+        symbol_prefix: "v7c_".into(),
+        fast_build: true,
+        ..Default::default()
+    })
+    .unwrap_or_else(|e| panic!("static lib compile failed:\n{e}\n--- C ---\n{c_src}"));
+
+    // Build real IBSL v1 slab matching DocRow `{ title: Bytes, score: f64, cat: u32 }`!
+    let schema = TypedSlabSchema::new(
+        0xD0C5_070C,
+        vec![
+            ("title".into(), SlabFieldKind::Str, false),
+            ("score".into(), SlabFieldKind::F64, false),
+            ("cat".into(), SlabFieldKind::U32, false),
+        ],
+    )
+    .unwrap();
+    let mut b = TypedSlabBuilder::new(&schema, 1, 3, StringOffsetMode::Utf8Bytes, DEFAULT_DECODE_BUDGET_BYTES);
+    for (i, (t, s, c)) in [
+        ("Ibex Native Kernel", 10.5, 1u32),
+        ("Fast Search Index", 4.0, 2u32),
+        ("Ibex Formal Proof", 7.25, 2u32),
+    ]
+    .iter()
+    .enumerate()
+    {
+        b.begin_row(i as u64, 1, 0).unwrap();
+        b.set_str(0, t).unwrap();
+        b.set_f64(1, *s).unwrap();
+        b.set_u32(2, *c).unwrap();
+        b.finish_row().unwrap();
+    }
+    let slab_bytes = b.finish().unwrap();
+
+    // Write Rust harness linking libv7c.a + generated rs_src and printing exact results!
+    let rs_mod = dir.join("v7c_mod.rs");
+    std::fs::write(&rs_mod, &rs_src).unwrap();
+    let slab_hex: Vec<String> = slab_bytes.as_bytes().iter().map(|b| b.to_string()).collect();
+    let main_rs = format!(
+        r#"mod v7c_mod;
+fn main() {{
+    let slab: Vec<u8> = vec![{}];
+    let st = v7c_mod::scan_docs_clean(&slab, b"ibex").expect("scan_docs_clean");
+    let u1 = v7c_mod::test_spread_and_unions(1, 50).expect("u1");
+    let u2 = v7c_mod::test_spread_and_unions(0, 50).expect("u2");
+    let mut fbuf = [0.0f64; 5];
+    let left_n = v7c_mod::split_and_fill(&mut fbuf, 2).expect("split");
+    let mut bbuf = [0u8; 24];
+    let mut bout = [0.0f64; 2];
+    let be = v7c_mod::roundtrip_be(&mut bbuf, &mut bout).expect("be");
+    let trap_code = match v7c_mod::fail_if_neg(-3) {{
+        Err(e) => e.raw_code,
+        Ok(_) => 0,
+    }};
+    println!("{{}}|{{}}|{{}}|{{}}|{{}}|{{}}|{{:?}}|{{}}|{{:?}}|{{}}",
+        st.count, st.sum, st.ok, u1, u2, left_n, fbuf, be, bout, trap_code);
+}}
+"#,
+        slab_hex.join(",")
+    );
+    let main_rs_path = dir.join("main.rs");
+    std::fs::write(&main_rs_path, &main_rs).unwrap();
+    let rs_bin = dir.join("v7c_rust_test");
+    let rustc_out = Command::new("rustc")
+        .arg("--edition=2024")
+        .arg(&main_rs_path)
+        .arg("-L")
+        .arg(&dir)
+        .arg("-l")
+        .arg("static=v7c")
+        .arg("-o")
+        .arg(&rs_bin)
+        .output()
+        .expect("rustc");
+    assert!(
+        rustc_out.status.success(),
+        "rustc failed:\n{}\n--- RS ---\n{rs_src}",
+        String::from_utf8_lossy(&rustc_out.stderr)
+    );
+    let rust_res = String::from_utf8_lossy(&Command::new(&rs_bin).output().unwrap().stdout)
+        .trim()
+        .to_owned();
+
+    // Run exact same calls against compiled `.mjs` in Node!
+    let js_mod_path = dir.join("v7c_mod.mjs");
+    std::fs::write(&js_mod_path, &js_src).unwrap();
+    let node_driver = format!(
+        r#"import * as m from "./v7c_mod.mjs";
+const slab = new Uint8Array([{}]);
+const q = new TextEncoder().encode("ibex");
+const st = m.scanDocsClean(slab, q);
+const u1 = m.testSpreadAndUnions(1, 50);
+const u2 = m.testSpreadAndUnions(0, 50);
+const fbuf = new Float64Array(5);
+const left_n = m.splitAndFill(fbuf, 2);
+const bbuf = new Uint8Array(24);
+const bout = new Float64Array(2);
+const be = m.roundtripBE(bbuf, bout);
+let trapped = 0;
+try {{ m.failIfNeg(-3); }} catch (e) {{ trapped = e instanceof RangeError ? 12 : -1; }}
+console.log(`${{st.count}}|${{st.sum}}|${{st.ok}}|${{u1}}|${{u2}}|${{left_n}}|[${{Array.from(fbuf).map(x => Number.isInteger(x) ? x.toFixed(1) : String(x)).join(", ")}}]|${{be}}|[${{bout[0]}}, ${{bout[1]}}]|${{trapped}}`);
+"#,
+        slab_hex.join(",")
+    );
+    let node_driver_path = dir.join("driver.mjs");
+    std::fs::write(&node_driver_path, &node_driver).unwrap();
+    let node_out = Command::new("node").arg(&node_driver_path).output().unwrap();
+    assert!(
+        node_out.status.success(),
+        "node driver failed:\n{}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    let js_res = String::from_utf8_lossy(&node_out.stdout).trim().to_owned();
+    // count=2, sum = (10.5+2.5) + (7.25+4.0) = 24.25, ok=true, u1=110, u2=-100, left_n=2, fbuf=[1,2,10,20,30], trap=12!
+    assert_eq!(rust_res, js_res, "Rust+C11 static lib != compiled JS on v070c mega kernel!");
+    assert!(rust_res.starts_with("2|24.25|true|110|-100|2|[1.0, 2.0, 10.0, 20.0, 30.0]|"), "got: {rust_res}");
+    assert!(rust_res.ends_with("|[3.5, -42.25]|12"), "got: {rust_res}");
+
+    // 4. 3-way test of `IBEX_TS_PRELUDE_JS`: runnable stock Node (type-stripped) == compiled `.mjs` == C11 UBSan!
+    let prelude_kernel = r#"
+export function runThreeWay(raw: Uint8Array, n: i32): i32 {
+    certify("no-alloc", "bounds-eliminated", "terminates");
+    requires(raw.length >= 8 && n >= 4 && n <= 100);
+    const a = bytes("IbexKernel");
+    const b = bytes("ibex");
+    let score: i32 = a.containsAsciiFold(b) ? 10 : 0;
+    const h = a.slice(0, 4).hash32();
+    writeU32BE(raw, 0, h);
+    writeI32BE(raw, 4, idiv(n * 10, 3));
+    const back = readU32BE(raw, 0);
+    const q = readI32BE(raw, 4);
+    const sub = subview(raw, 4, 8);
+    const q2 = readI32BE(sub, 0);
+    if (back === h && q === q2) {
+        score = (score + q) | 0;
+    }
+    return score;
+}
+function benchMain(): i32 {
+    const raw = new Uint8Array(8);
+    return runThreeWay(raw, 25);
+}
+"#;
+    let cm3 = check_and_certify("threeway.ibx.ts", prelude_kernel, false).expect("threeway");
+    let c3 = emit_c(&cm3.module, &CEmitOptions { emit_main: true, ubsan: true, ..Default::default() });
+    let bin3 = dir.join("threeway_bin");
+    compile_c_to_binary(&c3, &bin3, &CEmitOptions { emit_main: true, ubsan: true, ..Default::default() }).expect("clang 3way");
+    let out_c3 = String::from_utf8_lossy(&Command::new(&bin3).output().unwrap().stdout).trim().to_owned();
+
+    let js3 = emit_js(&cm3.module, &JsEmitOptions { esm_exports: false, emit_runner: true, ..Default::default() });
+    let js3_p = dir.join("threeway_compiled.mjs");
+    std::fs::write(&js3_p, &js3).unwrap();
+    let out_js3 = String::from_utf8_lossy(&Command::new("node").arg(&js3_p).output().unwrap().stdout).trim().to_owned();
+
+    // Write `IBEX_TS_PRELUDE_JS` and run the type-stripped kernel directly on stock Node!
+    let prelude_p = dir.join("prelude.mjs");
+    std::fs::write(&prelude_p, IBEX_TS_PRELUDE_JS).unwrap();
+    let stripped_p = dir.join("threeway_raw.mjs");
+    let stripped_js = format!(
+        "import {{ certify, requires, bytes, writeU32BE, writeI32BE, readU32BE, readI32BE, idiv, subview }} from \"./prelude.mjs\";\n{}\nconsole.log(\"OK \" + benchMain());\n",
+        prelude_kernel
+            .replace(": Uint8Array", "")
+            .replace(": i32", "")
+    );
+    std::fs::write(&stripped_p, &stripped_js).unwrap();
+    let raw_out = Command::new("node").arg(&stripped_p).output().unwrap();
+    assert!(raw_out.status.success(), "raw Node + prelude failed:\n{}", String::from_utf8_lossy(&raw_out.stderr));
+    let out_raw3 = String::from_utf8_lossy(&raw_out.stdout).trim().to_owned();
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out_c3, "OK 93");
+    assert_eq!(out_js3, "OK 93");
+    assert_eq!(out_raw3, "OK 93");
+}

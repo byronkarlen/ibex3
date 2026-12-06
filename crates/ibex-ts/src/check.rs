@@ -11,6 +11,7 @@ use oxc_ast::ast::*;
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType};
 
+use crate::check_spec::scan_pragmas;
 use crate::diag::{DiagBag, Diagnostic, TextEdit};
 use crate::ir::*;
 use crate::types::*;
@@ -80,104 +81,6 @@ pub(crate) fn check_source_with_partial(filename: &str, src: &str) -> (Option<Mo
     (Some(module), checker.diags.into_vec())
 }
 
-/// Scan line comments for `// @ibx:require(...)` pragmas and forbidden `// @ibx:allow`.
-/// Preserves attachment across `/** JSDoc */` block comments and rejects unknown/malformed tokens!
-#[allow(clippy::type_complexity)]
-fn scan_pragmas(src: &str) -> (HashMap<u32, CertReq>, Vec<(u32, u32)>, Vec<(u32, u32, String)>) {
-    let mut reqs: HashMap<u32, CertReq> = HashMap::default();
-    let mut allows = Vec::new();
-    let mut errors = Vec::new();
-    let mut pending: Option<CertReq> = None;
-    let mut in_block_comment = false;
-
-    for (idx, line) in src.lines().enumerate() {
-        let line_no = (idx + 1) as u32;
-        let trimmed = line.trim();
-        if let Some(pos) = trimmed.find("@ibx:allow") {
-            let col = line.find("@ibx:allow").unwrap_or(pos) as u32 + 1;
-            allows.push((line_no, col));
-        }
-        if in_block_comment {
-            if trimmed.contains("*/") {
-                in_block_comment = false;
-            }
-            continue;
-        }
-        if trimmed.starts_with("/*") {
-            if !trimmed.contains("*/") {
-                in_block_comment = true;
-            }
-            continue;
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("//")
-            .map(str::trim)
-            .and_then(|c| c.strip_prefix("@ibx:require"))
-        {
-            let mut req = pending.unwrap_or_default();
-            let trimmed_rest = rest.trim();
-            let Some(inner) = trimmed_rest
-                .strip_prefix('(')
-                .and_then(|s| s.strip_suffix(')'))
-            else {
-                let col = line.find("@ibx:require").unwrap_or(0) as u32 + 1;
-                errors.push((
-                    line_no,
-                    col,
-                    format!("Malformed `@ibx:require` pragma: `{trimmed}`"),
-                ));
-                continue;
-            };
-            let mut count = 0usize;
-            for tok in inner.split(',') {
-                let t = tok.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                count += 1;
-                match t {
-                    "no-alloc" => req.no_alloc = true,
-                    "bounds-eliminated" => req.bounds_eliminated = true,
-                    "no-indirect-call" => req.no_indirect_call = true,
-                    "disjoint-buffers" => req.disjoint_buffers = true,
-                    "no-vm-boundary" => req.no_vm_boundary = true,
-                    "no-mutable-global" => req.no_mutable_global = true,
-                    "total" | "terminates" => req.total = true,
-                    "no-trap" => req.no_trap = true,
-                    "pure" => req.pure = true,
-                    "bit-exact" => req.bit_exact = true,
-                    "erased-ts-exact" => req.erased_ts_exact = true,
-                    "trap-atomic" => req.trap_atomic = true,
-                    "finite" => req.finite = true,
-                    other => {
-                        let col = line.find(other).unwrap_or(0) as u32 + 1;
-                        errors.push((
-                            line_no,
-                            col,
-                            format!("Unknown or unsupported certification property `{other}` in `@ibx:require(...)`"),
-                        ));
-                    }
-                }
-            }
-            if count == 0 {
-                let col = line.find("@ibx:require").unwrap_or(0) as u32 + 1;
-                errors.push((
-                    line_no,
-                    col,
-                    "Empty `@ibx:require()` pragma has no certification properties".to_owned(),
-                ));
-            }
-            pending = Some(req);
-        } else if !trimmed.is_empty()
-            && !trimmed.starts_with("//")
-            && let Some(req) = pending.take()
-        {
-            reqs.insert(line_no, req);
-        }
-    }
-    (reqs, allows, errors)
-}
-
 #[derive(Clone)]
 pub(crate) struct FnSig {
     pub id: FnId,
@@ -196,16 +99,27 @@ pub(crate) enum Binding {
     Global(GlobalId),
 }
 
+#[derive(Clone)]
+pub(crate) struct SlabRowCursor {
+    pub slab: Expr,
+    pub struct_id: StructId,
+    pub index: Expr,
+}
+
 pub(crate) struct FnCtx {
     pub locals: Vec<LocalDecl>,
     pub scopes: Vec<HashMap<SymId, LocalId>>,
+    pub slab_cursors: Vec<HashMap<SymId, SlabRowCursor>>,
+    pub immutable_ivs: HashSet<LocalId>,
     pub narrowed: HashMap<LocalId, (UnionId, i32, StructId)>,
     pub ret_ty: Ty,
     pub loop_depth: u32,
     pub in_spec: bool,
     pub allow_old: bool,
     pub allow_result: bool,
+    pub result_alias: Option<SymId>,
     pub fn_req: CertReq,
+    pub loop_req_stack: Vec<CertReq>,
 }
 
 impl FnCtx {
@@ -213,22 +127,37 @@ impl FnCtx {
         Self {
             locals: Vec::new(),
             scopes: vec![HashMap::default()],
+            slab_cursors: vec![HashMap::default()],
+            immutable_ivs: HashSet::default(),
             narrowed: HashMap::default(),
             ret_ty,
             loop_depth: 0,
             in_spec: false,
             allow_old: false,
             allow_result: false,
+            result_alias: None,
             fn_req: CertReq::default(),
+            loop_req_stack: Vec::new(),
         }
     }
 
     pub fn push_scope(&mut self) {
         self.scopes.push(HashMap::default());
+        self.slab_cursors.push(HashMap::default());
     }
 
     pub fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.slab_cursors.pop();
+    }
+
+    pub fn lookup_slab_cursor(&self, sym: SymId) -> Option<&SlabRowCursor> {
+        for scope in self.slab_cursors.iter().rev() {
+            if let Some(c) = scope.get(&sym) {
+                return Some(c);
+            }
+        }
+        None
     }
 
     pub fn add_local(&mut self, name: String, sym: SymId, ty: Ty, is_const: bool, is_param: bool) -> LocalId {
@@ -362,10 +291,11 @@ impl Checker {
 
         // Pass 1: Populate struct fields and union arms.
         for (sid, members) in pending_structs {
-            let (fields, kind_tag) = self.resolve_struct_members(members);
+            let (fields, kind_tag, kind_str_tag) = self.resolve_struct_members(members);
             let s = self.types.struct_def_mut(sid);
             s.fields = fields;
             s.kind_tag = kind_tag;
+            s.kind_str_tag = kind_str_tag;
         }
         for (uid, variants) in pending_unions {
             let arms = self.resolve_union_arms(uid, variants);
@@ -560,6 +490,7 @@ impl Checker {
             sym,
             fields: Vec::new(),
             kind_tag: None,
+            kind_str_tag: None,
             c_size: 0,
             c_align: 1,
             slab_stride: None,
@@ -584,6 +515,7 @@ impl Checker {
                 sym,
                 fields: Vec::new(),
                 kind_tag: None,
+                kind_str_tag: None,
                 c_size: 0,
                 c_align: 1,
                 slab_stride: None,
@@ -607,10 +539,14 @@ impl Checker {
         }
     }
 
-    fn resolve_struct_members(&mut self, members: &[TSSignature<'_>]) -> (Vec<FieldDef>, Option<i32>) {
+    fn resolve_struct_members(
+        &mut self,
+        members: &[TSSignature<'_>],
+    ) -> (Vec<FieldDef>, Option<i32>, Option<String>) {
         let mut fields = Vec::with_capacity(members.len());
         let mut seen = HashSet::default();
         let mut kind_tag = None;
+        let mut kind_str_tag = None;
 
         for sig in members {
             let TSSignature::TSPropertySignature(prop) = sig else {
@@ -677,9 +613,9 @@ impl Checker {
                 );
                 continue;
             };
-            // Check for literal integer `kind: N` tag field on union arms.
-            if fsym == self.kind_sym
-                && let Some(tag) = extract_int_literal_type(&ann.type_annotation) {
+            // Check for literal integer `kind: N` or string-literal `kind: "tag"` field on union arms.
+            if fsym == self.kind_sym {
+                if let Some(tag) = extract_int_literal_type(&ann.type_annotation) {
                     kind_tag = Some(tag);
                     fields.push(FieldDef {
                         name: fname,
@@ -690,8 +626,23 @@ impl Checker {
                     });
                     continue;
                 }
+                if let Some(stag) = extract_str_literal_type(&ann.type_annotation) {
+                    kind_str_tag = Some(stag);
+                    fields.push(FieldDef {
+                        name: fname,
+                        sym: fsym,
+                        ty: Ty::I32,
+                        c_offset: 0,
+                        slab_offset: 0,
+                    });
+                    continue;
+                }
+            }
             let fty = self.resolve_type(&ann.type_annotation);
-            if fty != Ty::Error && !fty.is_pod() && fty != Ty::StrSlice {
+            if fty != Ty::Error
+                && !fty.is_pod()
+                && !matches!(fty, Ty::StrSlice | Ty::BytesView)
+            {
                 let tname = fty.display(&self.types);
                 self.diags.error(
                     "IBX1006",
@@ -709,25 +660,28 @@ impl Checker {
                 slab_offset: 0,
             });
         }
-        (fields, kind_tag)
+        (fields, kind_tag, kind_str_tag)
     }
 
     fn resolve_union_arms(&mut self, uid: UnionId, variants: &[TSType<'_>]) -> Vec<UnionArm> {
         let uname = self.types.union_def(uid).name.clone();
         let mut arms = Vec::with_capacity(variants.len());
         let mut seen_tags = HashSet::default();
+        let mut seen_str_tags: HashSet<String> = HashSet::default();
+        let mut next_str_tag: i32 = 0;
 
         for (idx, vty) in variants.iter().enumerate() {
             let sid = if let Some(members) = unwrap_value_struct_literal(vty) {
                 let arm_name = format!("{uname}__Arm{idx}");
                 let sym = self.interner.intern(&arm_name);
-                let (fields, kind_tag) = self.resolve_struct_members(members);
+                let (fields, kind_tag, kind_str_tag) = self.resolve_struct_members(members);
                 self.types.add_struct(StructDef {
                     id: StructId(0),
                     name: arm_name,
                     sym,
                     fields,
                     kind_tag,
+                    kind_str_tag,
                     c_size: 0,
                     c_align: 1,
                     slab_stride: None,
@@ -740,39 +694,73 @@ impl Checker {
                         self.diags.error(
                             "IBX1006",
                             vty.span().start,
-                            format!("Union `{uname}` arm must be a `Value<T>` struct with a literal integer `kind` field"),
-                            "Ibex TS v0.1 only admits flat tagged discriminated unions of POD `Value<T>` arms.",
-                            "Define each arm as `Value<{ readonly kind: 0; ... }>` with unique integer `kind` tags.",
+                            format!("Union `{uname}` arm must be a `Value<T>` struct with a literal `kind` tag"),
+                            "Ibex TS only admits flat tagged discriminated unions of POD `Value<T>` arms.",
+                            "Define each arm as `Value<{ readonly kind: \"a\"; ... }>` or `Value<{ readonly kind: 0; ... }>`.",
                         );
                         continue;
                     }
                 }
             };
 
-            let tag = match self.types.struct_def(sid).kind_tag {
-                Some(t) => t,
-                None => {
+            let (tag, tag_str) = if let Some(t) = self.types.struct_def(sid).kind_tag {
+                if !seen_str_tags.is_empty() {
                     self.diags.error(
                         "IBX1006",
                         vty.span().start,
-                        format!("Union `{uname}` arm `{}` is missing a literal integer `readonly kind: N` tag", self.types.struct_def(sid).name),
-                        "Discriminated unions compile to C tagged unions + dense `switch` tables.",
-                        "Add `readonly kind: 0` (unique integer literal per arm) as a field.",
+                        format!("Union `{uname}` cannot mix integer and string-literal `kind` tags"),
+                        "All arms of one union must use either string-literal tags or integer tags consistently.",
+                        "Use all string-literal tags (`\"a\" | \"b\"`) or all integer tags (`0 | 1`).",
                     );
                     continue;
                 }
-            };
-            if !seen_tags.insert(tag) {
+                if !seen_tags.insert(t) {
+                    self.diags.error(
+                        "IBX1006",
+                        vty.span().start,
+                        format!("Duplicate discriminant tag `kind: {t}` in union `{uname}`"),
+                        "Every arm of a discriminated union must have a distinct `kind`.",
+                        "Assign a unique tag to each arm's `kind` field.",
+                    );
+                    continue;
+                }
+                (t, None)
+            } else if let Some(s) = self.types.struct_def(sid).kind_str_tag.clone() {
+                if !seen_tags.is_empty() && seen_str_tags.is_empty() {
+                    self.diags.error(
+                        "IBX1006",
+                        vty.span().start,
+                        format!("Union `{uname}` cannot mix integer and string-literal `kind` tags"),
+                        "All arms of one union must use either string-literal tags or integer tags consistently.",
+                        "Use all string-literal tags (`\"a\" | \"b\"`) or all integer tags (`0 | 1`).",
+                    );
+                    continue;
+                }
+                if !seen_str_tags.insert(s.clone()) {
+                    self.diags.error(
+                        "IBX1006",
+                        vty.span().start,
+                        format!("Duplicate discriminant tag `kind: \"{s}\"` in union `{uname}`"),
+                        "Every arm of a discriminated union must have a distinct `kind`.",
+                        "Assign a unique string literal to each arm's `kind` field.",
+                    );
+                    continue;
+                }
+                let t = next_str_tag;
+                next_str_tag += 1;
+                seen_tags.insert(t);
+                (t, Some(s))
+            } else {
                 self.diags.error(
                     "IBX1006",
                     vty.span().start,
-                    format!("Duplicate discriminant tag `kind: {tag}` in union `{uname}`"),
-                    "Every arm of a discriminated union must have a distinct integer `kind`.",
-                    "Assign a unique integer literal to each arm's `kind` field.",
+                    format!("Union `{uname}` arm `{}` is missing a literal `readonly kind` tag", self.types.struct_def(sid).name),
+                    "Discriminated unions compile to C tagged unions + dense `switch` tables.",
+                    "Add `readonly kind: \"arm\"` or `readonly kind: 0` as a field.",
                 );
                 continue;
-            }
-            arms.push(UnionArm { tag, struct_id: sid });
+            };
+            arms.push(UnionArm { tag, tag_str, struct_id: sid });
         }
         arms
     }
@@ -845,7 +833,7 @@ impl Checker {
                     "u32" => Ty::U32,
                     "i53" => Ty::I53,
                     "f64" => Ty::F64,
-                    "BytesView" => Ty::BytesView,
+                    "Bytes" | "BytesView" => Ty::BytesView,
                     "StrSlice" => Ty::StrSlice,
                     "Function" => {
                         self.diags.error(
@@ -1124,7 +1112,7 @@ impl Checker {
                 Ty::Error
             }
         };
-        if exported && !ret_ty.is_export_return() {
+        if exported && !ret_ty.is_export_return() && !ret_ty.is_flat_pod_struct(&self.types) {
             self.diags.error(
                 "IBX1014",
                 f.span.start,
@@ -1132,8 +1120,8 @@ impl Checker {
                     "Exported kernel `{name}` cannot return `{}` (LLP 0017.001 §2.1)",
                     ret_ty.display(&self.types)
                 ),
-                "Returning aggregate `Value<T>` structs/unions or buffers allocates on the JS heap and breaks cross-target zero-GC parity.",
-                "Write aggregate results into caller-owned buffer parameters and return a scalar (e.g., `i32`, `u32`, `f64`, or `void`).",
+                "Exported kernels may return scalars, `void`, or flat scalar-only POD `Value<T>` structs (not buffers, unions, or structs containing slices).",
+                "Return a scalar, a flat scalar POD `Value<T>` struct, or write results into caller-owned buffer parameters.",
             );
         }
         let req = self.req_for_span(decl_span);
@@ -1276,7 +1264,7 @@ impl Checker {
             ret_ty: sig.ret_ty,
             locals: ctx.locals,
             body,
-            req: sig.req,
+            req: ctx.fn_req,
             entry_exclusivity_pairs: Vec::new(),
             guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
@@ -1345,6 +1333,16 @@ fn unwrap_value_struct_literal<'a>(ty: &'a TSType<'a>) -> Option<&'a [TSSignatur
                 None
             }
         }
+        _ => None,
+    }
+}
+
+fn extract_str_literal_type(ty: &TSType<'_>) -> Option<String> {
+    let TSType::TSLiteralType(lit) = ty else {
+        return None;
+    };
+    match &lit.literal {
+        TSLiteral::StringLiteral(s) => Some(s.value.as_str()?.to_owned()),
         _ => None,
     }
 }

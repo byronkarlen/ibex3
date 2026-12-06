@@ -24,10 +24,11 @@ pub enum IbxTrapCode {
     Timeout = 9,
     Contract = 10,
     Arith = 11,
+    User = 12,
 }
 
 impl IbxTrapCode {
-    pub const ALL_TRAPS: [Self; 11] = [
+    pub const ALL_TRAPS: [Self; 12] = [
         Self::Bounds,
         Self::Alias,
         Self::Slab,
@@ -39,6 +40,7 @@ impl IbxTrapCode {
         Self::Timeout,
         Self::Contract,
         Self::Arith,
+        Self::User,
     ];
 
     pub const fn c_const_suffix(self) -> &'static str {
@@ -55,6 +57,7 @@ impl IbxTrapCode {
             Self::Timeout => "IBX_TRAP_TIMEOUT",
             Self::Contract => "IBX_TRAP_CONTRACT",
             Self::Arith => "IBX_TRAP_ARITH",
+            Self::User => "IBX_TRAP_USER",
         }
     }
 
@@ -72,6 +75,7 @@ impl IbxTrapCode {
             Self::Timeout => "Timeout",
             Self::Contract => "Contract",
             Self::Arith => "Arith",
+            Self::User => "User",
         }
     }
 
@@ -89,6 +93,7 @@ impl IbxTrapCode {
             Self::Timeout => "timeout",
             Self::Contract => "contract",
             Self::Arith => "arith",
+            Self::User => "user",
         }
     }
 
@@ -102,7 +107,8 @@ impl IbxTrapCode {
             | Self::Alloc
             | Self::Stack
             | Self::Contract
-            | Self::Arith => "RangeError",
+            | Self::Arith
+            | Self::User => "RangeError",
             Self::Ok | Self::Other | Self::Timeout => "Error",
         }
     }
@@ -212,7 +218,9 @@ fn collect_callees_stmts(stmts: &[crate::ir::Stmt], out: &mut Vec<usize>) {
                     collect_callees_expr(v, out);
                 }
             }
-            Stmt::ExprStmt { expr, .. } => collect_callees_expr(expr, out),
+            Stmt::ExprStmt { expr, .. } | Stmt::Fail { code: expr, .. } => {
+                collect_callees_expr(expr, out);
+            }
             Stmt::Print { args, .. } => {
                 for a in args {
                     collect_callees_expr(a, out);
@@ -281,6 +289,12 @@ fn collect_callees_expr(e: &crate::ir::Expr, out: &mut Vec<usize>) {
             base: cond,
             start: then_expr,
             end: else_expr,
+        }
+        | ExprKind::Subarray {
+            base: cond,
+            start: then_expr,
+            end: else_expr,
+            ..
         } => {
             collect_callees_expr(cond, out);
             collect_callees_expr(then_expr, out);
@@ -355,9 +369,11 @@ pub fn check_embeddable_module(module: &Module, report: &CertReport) -> Result<(
                 f.name
             ));
         }
-        if !matches!(f.ret_ty, Ty::Void | Ty::Bool | Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64) {
+        if !matches!(f.ret_ty, Ty::Void | Ty::Bool | Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64)
+            && !f.ret_ty.is_flat_pod_struct(&module.types)
+        {
             return Err(format!(
-                "IBX1021: exported function `{}` must return a scalar or void in embeddable library mode",
+                "IBX1021: exported function `{}` must return a scalar, flat POD struct, or void in embeddable library mode",
                 f.name
             ));
         }

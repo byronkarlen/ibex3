@@ -456,6 +456,34 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             }
             _ => type_bounds(e.ty),
         },
+        ExprKind::IntDiv {
+            op, left, right, ..
+        } => {
+            if let (Some((ll, lh)), Some((rl, rh))) =
+                (eval_interval(left, state, vmap), eval_interval(right, state, vmap))
+                && (rl > 0 || rh < 0)
+            {
+                let (tlo, thi) = type_bounds(e.ty)?;
+                let (lo, hi) = match op {
+                    IntDivOp::CheckedIdiv | IntDivOp::CheckedUdiv | IntDivOp::CheckedI53Div => {
+                        let c = [ll / rl, ll / rh, lh / rl, lh / rh];
+                        (*c.iter().min().unwrap(), *c.iter().max().unwrap())
+                    }
+                    IntDivOp::CheckedImod | IntDivOp::CheckedUmod | IntDivOp::CheckedI53Mod => {
+                        let m = rl.abs().max(rh.abs()) - 1;
+                        if ll >= 0 {
+                            (0, lh.min(m))
+                        } else if lh <= 0 {
+                            (ll.max(-m), 0)
+                        } else {
+                            (ll.max(-m), lh.min(m))
+                        }
+                    }
+                };
+                return Some((lo.max(tlo), hi.min(thi)));
+            }
+            type_bounds(e.ty)
+        }
         ExprKind::Ternary {
             cond,
             then_expr,
@@ -480,10 +508,10 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             }
         }
         ExprKind::BinaryRead { kind, .. } => match kind {
-            BinaryKind::U16 => Some((0, 65535)),
-            BinaryKind::I16 => Some((-32768, 32767)),
-            BinaryKind::I32 => Some((I32_MIN_128, I32_MAX_128)),
-            BinaryKind::U32 => Some((0, U32_MAX_128)),
+            BinaryKind::U16 | BinaryKind::U16BE => Some((0, 65535)),
+            BinaryKind::I16 | BinaryKind::I16BE => Some((-32768, 32767)),
+            BinaryKind::I32 | BinaryKind::I32BE => Some((I32_MIN_128, I32_MAX_128)),
+            BinaryKind::U32 | BinaryKind::U32BE => Some((0, U32_MAX_128)),
             _ => type_bounds(e.ty),
         },
         _ => type_bounds(e.ty),
@@ -555,7 +583,10 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
                     state.assign_interval(lv, Some(0), Some(I32_MAX_128));
                 }
             }
-            ExprKind::OpenSlab { .. } | ExprKind::StrSlice { .. } | ExprKind::SlabAtField { .. } => {
+            ExprKind::Subarray { start, end, .. } | ExprKind::StrSlice { start, end, .. } => {
+                crate::verify_summary::apply_subarray_len(state, lv, start, end, vmap);
+            }
+            ExprKind::OpenSlab { .. } | ExprKind::SlabAtField { .. } => {
                 state.assign_interval(lv, Some(0), Some(I32_MAX_128));
             }
             _ => state.assign_interval(lv, Some(0), Some(I32_MAX_128)),
@@ -1208,7 +1239,10 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
             havoc_push_effects(state, then_expr, vmap);
             havoc_push_effects(state, else_expr, vmap);
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             havoc_push_effects(state, base, vmap);
             havoc_push_effects(state, start, vmap);
             havoc_push_effects(state, end, vmap);
@@ -1353,7 +1387,10 @@ pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) 
             collect_pushed_locals_expr(then_expr, out);
             collect_pushed_locals_expr(else_expr, out);
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             collect_pushed_locals_expr(base, out);
             collect_pushed_locals_expr(start, out);
             collect_pushed_locals_expr(end, out);
@@ -1406,84 +1443,4 @@ pub(crate) fn collect_counted_for_spans(stmts: &[Stmt], out: &mut Vec<u32>) {
             _ => {}
         }
     }
-}
-
-pub(crate) fn collect_old_local_ids(stmts: &[Stmt], out: &mut BTreeSet<LocalId>) {
-    for s in stmts {
-        match s {
-            Stmt::Contract { cond, .. } => collect_old_local_ids_expr(cond, out),
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_old_local_ids(then_body, out);
-                collect_old_local_ids(else_body, out);
-            }
-            Stmt::While { body, .. } => collect_old_local_ids(body, out),
-            Stmt::ForCounted(cf) => collect_old_local_ids(&cf.body, out),
-            _ => {}
-        }
-    }
-}
-
-fn collect_old_local_ids_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
-    match &e.kind {
-        ExprKind::Old(inner) => {
-            if let ExprKind::Local(l) = inner.kind {
-                out.insert(l);
-            }
-        }
-        ExprKind::Bin { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. } => {
-            collect_old_local_ids_expr(left, out);
-            collect_old_local_ids_expr(right, out);
-        }
-        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } => {
-            collect_old_local_ids_expr(arg, out);
-        }
-        ExprKind::Quantifier { lo, hi, body, .. } => {
-            collect_old_local_ids_expr(lo, out);
-            collect_old_local_ids_expr(hi, out);
-            collect_old_local_ids_expr(body, out);
-        }
-        _ => {}
-    }
-}
-
-pub(crate) fn has_any_while(stmts: &[Stmt]) -> bool {
-    for s in stmts {
-        match s {
-            Stmt::While { .. } => return true,
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                if has_any_while(then_body) || has_any_while(else_body) {
-                    return true;
-                }
-            }
-            Stmt::ForCounted(cf) => {
-                if has_any_while(&cf.body) {
-                    return true;
-                }
-            }
-            Stmt::SwitchUnion {
-                arms, default_body, ..
-            } => {
-                if arms.iter().any(|a| has_any_while(&a.body)) || has_any_while(default_body) {
-                    return true;
-                }
-            }
-            Stmt::SwitchInt {
-                arms, default_body, ..
-            } if arms.iter().any(|(_, b)| has_any_while(b)) || has_any_while(default_body) => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
 }

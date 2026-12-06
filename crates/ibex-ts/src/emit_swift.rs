@@ -90,13 +90,13 @@ pub fn emit_swift(module: &Module, stem: &str, prefix: &str) -> String {
         if !f.exported {
             continue;
         }
-        emit_swift_fn(f, prefix, false, &mut out);
+        emit_swift_fn(module, f, prefix, false, &mut out);
         let has_ta = f
             .params
             .iter()
             .any(|&pid| matches!(f.locals[pid.0 as usize].ty, Ty::TypedArray(_) | Ty::StrSlice));
         if has_ta {
-            emit_swift_fn(f, prefix, true, &mut out);
+            emit_swift_fn(module, f, prefix, true, &mut out);
         }
     }
 
@@ -104,11 +104,17 @@ pub fn emit_swift(module: &Module, stem: &str, prefix: &str) -> String {
     out
 }
 
-fn emit_swift_fn(f: &Function, prefix: &str, raw_buffers: bool, out: &mut String) {
+fn emit_swift_fn(
+    module: &Module,
+    f: &Function,
+    prefix: &str,
+    raw_buffers: bool,
+    out: &mut String,
+) {
     let sym = c_fn_symbol(f, prefix);
     let fn_name = escape_swift_ident(&f.name);
     let has_ret = !matches!(f.ret_ty, Ty::Void | Ty::Error);
-    let swift_ret = swift_ret_ty(f.ret_ty);
+    let swift_ret = swift_ret_ty(module, f.ret_ty);
 
     let _ = write!(out, "    nonisolated public static func {fn_name}(");
     for (idx, &pid) in f.params.iter().enumerate() {
@@ -168,9 +174,9 @@ fn emit_swift_fn(f: &Function, prefix: &str, raw_buffers: bool, out: &mut String
     }
 
     // Prepare C call return variables outside closures so closures NEVER throw (typed-throws + rethrows safety!).
-    let c_ret_ty = swift_c_ret_ty(f.ret_ty);
+    let c_ret_ty = swift_c_ret_ty(module, f.ret_ty);
     if has_ret {
-        let zero = swift_c_ret_zero(f.ret_ty);
+        let zero = swift_c_ret_zero(module, f.ret_ty);
         let _ = writeln!(out, "        var outVal: {c_ret_ty} = {zero}");
     }
     out.push_str("        var trapMsg: UnsafePointer<CChar>? = nil\n");
@@ -321,32 +327,35 @@ fn swift_param_ty(ty: Ty, is_written: bool, raw_buffers: bool) -> String {
     }
 }
 
-fn swift_ret_ty(ty: Ty) -> &'static str {
+fn swift_ret_ty(module: &Module, ty: Ty) -> String {
     match ty {
-        Ty::Void | Ty::Error => "Void",
-        Ty::Bool => "Bool",
-        Ty::I32 => "Int32",
-        Ty::U32 => "UInt32",
-        Ty::I53 => "Int64",
-        Ty::F64 => "Double",
-        _ => "Int32",
+        Ty::Void | Ty::Error => "Void".to_owned(),
+        Ty::Bool => "Bool".to_owned(),
+        Ty::I32 => "Int32".to_owned(),
+        Ty::U32 => "UInt32".to_owned(),
+        Ty::I53 => "Int64".to_owned(),
+        Ty::F64 => "Double".to_owned(),
+        Ty::Struct(sid) => format!("IbxS_{}", module.types.struct_def(sid).name),
+        _ => "Int32".to_owned(),
     }
 }
 
-fn swift_c_ret_ty(ty: Ty) -> &'static str {
+fn swift_c_ret_ty(module: &Module, ty: Ty) -> String {
     match ty {
-        Ty::Bool => "UInt8",
-        Ty::I32 => "Int32",
-        Ty::U32 => "UInt32",
-        Ty::I53 => "Int64",
-        Ty::F64 => "Double",
-        _ => "Int32",
+        Ty::Bool => "UInt8".to_owned(),
+        Ty::I32 => "Int32".to_owned(),
+        Ty::U32 => "UInt32".to_owned(),
+        Ty::I53 => "Int64".to_owned(),
+        Ty::F64 => "Double".to_owned(),
+        Ty::Struct(sid) => format!("IbxS_{}", module.types.struct_def(sid).name),
+        _ => "Int32".to_owned(),
     }
 }
 
-fn swift_c_ret_zero(ty: Ty) -> &'static str {
+fn swift_c_ret_zero(module: &Module, ty: Ty) -> String {
     match ty {
-        Ty::F64 => "0.0",
-        _ => "0",
+        Ty::F64 => "0.0".to_owned(),
+        Ty::Struct(sid) => format!("IbxS_{}()", module.types.struct_def(sid).name),
+        _ => "0".to_owned(),
     }
 }

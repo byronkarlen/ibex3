@@ -1,0 +1,328 @@
+//! Runnable JavaScript runtime shim for `@ibex/prelude` (`v0.7.0`).
+//!
+//! Enables type-stripped `.ibx.ts` modules to execute directly under stock Node / Bun / Deno /
+//! Vitest / browsers with semantics matching Option A exact-or-trap Ibex TS C11 and JS codegen.
+
+/// Runnable ESM runtime shim matching `IBEX_TS_PRELUDE_DTS`.
+pub const IBEX_TS_PRELUDE_JS: &str = r#"// Ibex TS v0.7.0 runnable JavaScript runtime shim (`@ibex/prelude`)
+const _enc = new TextEncoder();
+const _convBuf = new ArrayBuffer(8);
+const _convU8 = new Uint8Array(_convBuf);
+const _convDv = new DataView(_convBuf);
+
+function _trap(msg) {
+  throw new RangeError(msg);
+}
+
+// --- Checked scalar casts (Option A exact-or-trap) ---
+export function i32(x) {
+  if (!Number.isFinite(x)) _trap("i32: non-finite");
+  const t = Math.trunc(x);
+  if (t < -2147483648 || t > 2147483647) _trap("i32: overflow");
+  return t | 0;
+}
+
+export function u32(x) {
+  if (!Number.isFinite(x)) _trap("u32: non-finite");
+  const t = Math.trunc(x);
+  if (t < 0 || t > 4294967295) _trap("u32: overflow");
+  return t >>> 0;
+}
+
+export function i53(x) {
+  if (!Number.isFinite(x)) _trap("i53: non-finite");
+  const t = Math.trunc(x);
+  if (t < -9007199254740991 || t > 9007199254740991) _trap("i53: overflow");
+  return t === 0 ? 0 : t;
+}
+
+export function f64(x) {
+  return +x;
+}
+
+export function i32Wrap(x) {
+  return x | 0;
+}
+
+export function u32Wrap(x) {
+  return x >>> 0;
+}
+
+// --- Checked integer division / modulo & IEEE-754 totalOrder ---
+export function idiv(a, b) {
+  const ai = i32(a), bi = i32(b);
+  if (bi === 0 || (ai === -2147483648 && bi === -1)) _trap("idiv: trap");
+  return Math.trunc(ai / bi) | 0;
+}
+
+export function imod(a, b) {
+  const ai = i32(a), bi = i32(b);
+  if (bi === 0 || (ai === -2147483648 && bi === -1)) _trap("imod: trap");
+  return (ai % bi) | 0;
+}
+
+export function udiv(a, b) {
+  const au = u32(a), bu = u32(b);
+  if (bu === 0) _trap("udiv: div by zero");
+  return Math.trunc(au / bu) >>> 0;
+}
+
+export function umod(a, b) {
+  const au = u32(a), bu = u32(b);
+  if (bu === 0) _trap("umod: div by zero");
+  return (au % bu) >>> 0;
+}
+
+export function checkedDiv(a, b) {
+  if (b === 0) _trap("checkedDiv: div by zero");
+  if (a === -2147483648 && b === -1) _trap("checkedDiv: i32 overflow");
+  const q = Math.trunc(a / b);
+  return q === 0 ? 0 : q;
+}
+
+export function checkedMod(a, b) {
+  if (b === 0) _trap("checkedMod: div by zero");
+  if (a === -2147483648 && b === -1) _trap("checkedMod: i32 overflow");
+  const r = a % b;
+  return r === 0 ? 0 : r;
+}
+
+export function f64TotalCmp(a, b) {
+  const na = Number.isNaN(a), nb = Number.isNaN(b);
+  if (na && nb) return 0;
+  if (na) return 1;
+  if (nb) return -1;
+  if (a < b) return -1;
+  if (a > b) return 1;
+  if (a === 0 && b === 0) {
+    const sa = Object.is(a, -0), sb = Object.is(b, -0);
+    return sa === sb ? 0 : (sa ? -1 : 1);
+  }
+  return 0;
+}
+
+// --- Specifications, certification & explicit traps ---
+export function certify(..._props) {}
+
+export function requires(cond, msg) {
+  if (!cond) _trap(msg ?? "requires failed");
+}
+
+export function ensures(condOrPred, msg) {
+  if (typeof condOrPred === "boolean" && !condOrPred) {
+    _trap(msg ?? "ensures failed");
+  }
+}
+
+export function invariant(cond, msg) {
+  if (!cond) _trap(msg ?? "invariant failed");
+}
+
+export function decreases(_measure) {}
+
+export function assert(cond, msg) {
+  if (!cond) _trap(msg ?? "assert failed");
+}
+
+export function fail(code, msg) {
+  _trap(msg ?? ("ibex fail(" + code + ")"));
+}
+
+export function old(x) {
+  return x;
+}
+
+export function result() {
+  throw new Error("result() is only valid inside compiler-checked ensures(...)");
+}
+
+export function forall(lo, hi, pred) {
+  for (let i = lo; i < hi; i++) {
+    if (!pred(i)) return false;
+  }
+  return true;
+}
+
+export function exists(lo, hi, pred) {
+  for (let i = lo; i < hi; i++) {
+    if (pred(i)) return true;
+  }
+  return false;
+}
+
+// --- Bytes, byte-slice ops & zero-copy subviews ---
+function _wrapBytes(u8) {
+  Object.defineProperties(u8, {
+    eq: { value(other) { return strEq(this, other); }, configurable: true },
+    startsWith: { value(prefix) { return strStartsWith(this, prefix); }, configurable: true },
+    contains: { value(needle) { return strContains(this, needle); }, configurable: true },
+    containsAsciiFold: { value(needle) { return strContainsAsciiFold(this, needle); }, configurable: true },
+    compare: { value(other) { return strCompare(this, other); }, configurable: true },
+    hash32: { value() { return strHash32(this); }, configurable: true },
+    slice: { value(lo, hi) { return strSlice(this, lo, hi); }, configurable: true },
+  });
+  return u8;
+}
+
+export function bytes(s) {
+  return _wrapBytes(_enc.encode(s));
+}
+
+export function subview(buf, start, end) {
+  const e = end === undefined ? buf.length : end;
+  if (start < 0 || e < start || e > buf.length) _trap("subarray out of bounds");
+  const sub = buf.subarray(start, e);
+  return buf instanceof Uint8Array ? _wrapBytes(sub) : sub;
+}
+
+export function strSlice(s, start, end) {
+  if (start < 0 || end < start || end > s.length) _trap("strSlice out of bounds");
+  return _wrapBytes(s.subarray(start, end));
+}
+
+export function strEq(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+export function strStartsWith(s, prefix) {
+  if (prefix.length > s.length) return false;
+  for (let i = 0; i < prefix.length; i++) if (s[i] !== prefix[i]) return false;
+  return true;
+}
+
+export function strContains(hay, needle) {
+  const nl = needle.length;
+  if (nl === 0) return true;
+  if (nl > hay.length) return false;
+  outer: for (let i = 0; i <= hay.length - nl; i++) {
+    for (let j = 0; j < nl; j++) if (hay[i + j] !== needle[j]) continue outer;
+    return true;
+  }
+  return false;
+}
+
+export function strContainsAsciiFold(hay, needle) {
+  const nl = needle.length;
+  if (nl === 0) return true;
+  if (nl > hay.length) return false;
+  const fold = (c) => (c >= 65 && c <= 90 ? c + 32 : c);
+  outer: for (let i = 0; i <= hay.length - nl; i++) {
+    for (let j = 0; j < nl; j++) if (fold(hay[i + j]) !== fold(needle[j])) continue outer;
+    return true;
+  }
+  return false;
+}
+
+export function strCompare(a, b) {
+  const n = a.length < b.length ? a.length : b.length;
+  for (let i = 0; i < n; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return a.length < b.length ? -1 : (a.length > b.length ? 1 : 0);
+}
+
+export function strHash32(s) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul((h ^ s[i]) >>> 0, 16777619) >>> 0;
+  }
+  return h;
+}
+
+// --- Little-Endian & Big-Endian binary codecs (canonical NaN on float write) ---
+function _chkBin(b, o, n) {
+  if (o < 0 || o + n > b.length) _trap("binary access out of bounds");
+}
+
+export function readU16LE(b, o) { _chkBin(b, o, 2); return (b[o] | (b[o + 1] << 8)) | 0; }
+export function readI16LE(b, o) { _chkBin(b, o, 2); return ((b[o] | (b[o + 1] << 8)) << 16) >> 16; }
+export function readI32LE(b, o) { _chkBin(b, o, 4); return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) | 0; }
+export function readU32LE(b, o) { _chkBin(b, o, 4); return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0; }
+export function readF32LE(b, o) {
+  _chkBin(b, o, 4);
+  for (let i = 0; i < 4; i++) _convU8[i] = b[o + i];
+  return _convDv.getFloat32(0, true);
+}
+export function readF64LE(b, o) {
+  _chkBin(b, o, 8);
+  for (let i = 0; i < 8; i++) _convU8[i] = b[o + i];
+  return _convDv.getFloat64(0, true);
+}
+export function writeU16LE(b, o, v) { _chkBin(b, o, 2); b[o] = v & 255; b[o + 1] = (v >>> 8) & 255; }
+export function writeI16LE(b, o, v) { _chkBin(b, o, 2); b[o] = v & 255; b[o + 1] = (v >>> 8) & 255; }
+export function writeI32LE(b, o, v) { _chkBin(b, o, 4); b[o] = v & 255; b[o + 1] = (v >>> 8) & 255; b[o + 2] = (v >>> 16) & 255; b[o + 3] = (v >>> 24) & 255; }
+export function writeU32LE(b, o, v) { writeI32LE(b, o, v); }
+export function writeF32LE(b, o, v) {
+  _chkBin(b, o, 4);
+  if (Number.isNaN(v)) { b[o] = 0; b[o + 1] = 0; b[o + 2] = 192; b[o + 3] = 127; return; }
+  _convDv.setFloat32(0, v, true);
+  for (let i = 0; i < 4; i++) b[o + i] = _convU8[i];
+}
+export function writeF64LE(b, o, v) {
+  _chkBin(b, o, 8);
+  if (Number.isNaN(v)) { b[o] = 0; b[o + 1] = 0; b[o + 2] = 0; b[o + 3] = 0; b[o + 4] = 0; b[o + 5] = 0; b[o + 6] = 248; b[o + 7] = 127; return; }
+  _convDv.setFloat64(0, v, true);
+  for (let i = 0; i < 8; i++) b[o + i] = _convU8[i];
+}
+
+export function readU16BE(b, o) { _chkBin(b, o, 2); return ((b[o] << 8) | b[o + 1]) | 0; }
+export function readI16BE(b, o) { _chkBin(b, o, 2); return (((b[o] << 8) | b[o + 1]) << 16) >> 16; }
+export function readI32BE(b, o) { _chkBin(b, o, 4); return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) | 0; }
+export function readU32BE(b, o) { _chkBin(b, o, 4); return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; }
+export function readF32BE(b, o) {
+  _chkBin(b, o, 4);
+  for (let i = 0; i < 4; i++) _convU8[i] = b[o + i];
+  return _convDv.getFloat32(0, false);
+}
+export function readF64BE(b, o) {
+  _chkBin(b, o, 8);
+  for (let i = 0; i < 8; i++) _convU8[i] = b[o + i];
+  return _convDv.getFloat64(0, false);
+}
+export function writeU16BE(b, o, v) { _chkBin(b, o, 2); b[o] = (v >>> 8) & 255; b[o + 1] = v & 255; }
+export function writeI16BE(b, o, v) { _chkBin(b, o, 2); b[o] = (v >>> 8) & 255; b[o + 1] = v & 255; }
+export function writeI32BE(b, o, v) { _chkBin(b, o, 4); b[o] = (v >>> 24) & 255; b[o + 1] = (v >>> 16) & 255; b[o + 2] = (v >>> 8) & 255; b[o + 3] = v & 255; }
+export function writeU32BE(b, o, v) { writeI32BE(b, o, v); }
+export function writeF32BE(b, o, v) {
+  _chkBin(b, o, 4);
+  if (Number.isNaN(v)) { b[o] = 127; b[o + 1] = 192; b[o + 2] = 0; b[o + 3] = 0; return; }
+  _convDv.setFloat32(0, v, false);
+  for (let i = 0; i < 4; i++) b[o + i] = _convU8[i];
+}
+export function writeF64BE(b, o, v) {
+  _chkBin(b, o, 8);
+  if (Number.isNaN(v)) { b[o] = 127; b[o + 1] = 248; b[o + 2] = 0; b[o + 3] = 0; b[o + 4] = 0; b[o + 5] = 0; b[o + 6] = 0; b[o + 7] = 0; return; }
+  _convDv.setFloat64(0, v, false);
+  for (let i = 0; i < 8; i++) b[o + i] = _convU8[i];
+}
+
+// --- ROM tables & ValueArray ---
+export function f64Table(values) { return new Float64Array(values); }
+export function f32Table(values) { return new Float32Array(values); }
+export function i32Table(values) { return new Int32Array(values); }
+export function u32Table(values) { return new Uint32Array(values); }
+export function u8Table(values) { return new Uint8Array(values); }
+
+export class ValueArray {
+  constructor(_initialCap = 0) {
+    this._items = [];
+  }
+  get length() { return this._items.length; }
+  get(i) {
+    if (i < 0 || i >= this._items.length) _trap("ValueArray index out of bounds");
+    return this._items[i];
+  }
+  set(i, v) {
+    if (i < 0 || i >= this._items.length) _trap("ValueArray index out of bounds");
+    this._items[i] = v;
+  }
+  push(v) { return this._items.push(v); }
+  pop() {
+    if (this._items.length === 0) _trap("ValueArray pop on empty");
+    return this._items.pop();
+  }
+  clear() { this._items.length = 0; }
+}
+"#;

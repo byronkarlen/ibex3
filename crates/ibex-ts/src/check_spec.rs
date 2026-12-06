@@ -4,6 +4,8 @@
 //! `forall(lo, hi, (i) => pred)`, and `exists(lo, hi, (i) => pred)` directly on Oxc AST
 //! into pure `TypedIR` nodes — zero separate spec grammar, 100% valid TypeScript.
 
+use rustc_hash::FxHashMap as HashMap;
+
 use oxc_ast::ast::*;
 use oxc_span::GetSpan;
 
@@ -25,6 +27,90 @@ impl Checker {
         let Expression::Identifier(id) = &c.callee else {
             return false;
         };
+        if id.name.as_str() == "fail" {
+            let span = c.span.start;
+            if c.arguments.is_empty() || c.arguments.len() > 2 {
+                self.diags.error(
+                    "IBX1010",
+                    span,
+                    "`fail(code, msg?)` expects 1 or 2 arguments",
+                    "`fail(code, msg?)` exits the kernel with `IBX_TRAP_USER` / `RangeError`.",
+                    "Call `fail(1, \"invalid frame\")`.",
+                );
+                return true;
+            }
+            let code = c.arguments[0]
+                .as_expression()
+                .map(|e| self.check_expr(e, Some(Ty::I32), ctx))
+                .unwrap_or_else(|| err_expr(span));
+            self.expect_type(Ty::I32, code.ty, code.span, "`fail` error code");
+            let msg = if let Some(arg1) = c.arguments.get(1) {
+                match arg1.as_expression() {
+                    Some(Expression::StringLiteral(s)) => {
+                        Some(s.value.as_str().unwrap_or("").to_owned())
+                    }
+                    _ => {
+                        self.diags.error(
+                            "IBX1010",
+                            arg1.span().start,
+                            "Optional second argument to `fail(...)` must be a string literal message",
+                            "Static trap messages require zero heap allocation in C11.",
+                            "Pass a string literal such as `\"invalid header\"`.",
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            out.push(Stmt::Fail { code, msg, span });
+            return true;
+        }
+        if id.name.as_str() == "certify" {
+            let span = c.span.start;
+            if c.arguments.is_empty() {
+                self.diags.error(
+                    "IBX1043",
+                    span,
+                    "`certify(...)` expects at least one certification property string literal",
+                    "List one or more verified properties such as `\"no-alloc\"`, `\"bounds-eliminated\"`, `\"terminates\"`, `\"no-trap\"`, `\"pure\"`, `\"finite\"`, `\"trap-atomic\"`.",
+                    "Call `certify(\"no-alloc\", \"bounds-eliminated\")`.",
+                );
+                return true;
+            }
+            let mut req = CertReq::default();
+            for a in &c.arguments {
+                match a.as_expression() {
+                    Some(Expression::StringLiteral(sl)) => {
+                        let tok = sl.value.as_str().unwrap_or("");
+                        if !apply_cert_token(&mut req, tok) {
+                            self.diags.error(
+                                "IBX1043",
+                                sl.span.start,
+                                format!("Unknown or unsupported certification property `{tok}` in `certify(...)`"),
+                                "Every `certify(...)` property must be a compiler-enforced certification guarantee.",
+                                "Use supported properties: `no-alloc`, `bounds-eliminated`, `no-indirect-call`, `disjoint-buffers`, `no-vm-boundary`, `no-mutable-global`, `terminates`/`total`, `no-trap`, `pure`, `bit-exact`, `trap-atomic`, `finite`.",
+                            );
+                        }
+                    }
+                    _ => {
+                        self.diags.error(
+                            "IBX1043",
+                            a.span().start,
+                            "`certify(...)` arguments must be string literal property names",
+                            "Certification obligations are checked statically at compile time.",
+                            "Pass string literals such as `certify(\"no-alloc\", \"bounds-eliminated\")`.",
+                        );
+                    }
+                }
+            }
+            if let Some(loop_req) = ctx.loop_req_stack.last_mut() {
+                loop_req.merge_from(req);
+            } else {
+                ctx.fn_req.merge_from(req);
+            }
+            return true;
+        }
         let kind = match id.name.as_str() {
             "requires" => ContractKind::Requires,
             "ensures" => ContractKind::Ensures,
@@ -87,6 +173,79 @@ impl Checker {
                 );
             }
             e
+        } else if kind == ContractKind::Ensures
+            && let Expression::ArrowFunctionExpression(arrow) = arg0
+        {
+            if ctx.ret_ty == Ty::Void {
+                self.diags.error(
+                    "IBX1042",
+                    arrow.span.start,
+                    "`ensures((r) => ...)` cannot bind a return value on a `void`-returning function",
+                    "Functions returning `void` have no return value.",
+                    "Use `ensures(cond)` over `Out`/`InOut` buffers instead.",
+                );
+                err_expr(span)
+            } else if arrow.params.items.len() != 1 {
+                self.diags.error(
+                    "IBX1042",
+                    arrow.span.start,
+                    "`ensures((r) => cond)` arrow predicate must take exactly 1 return-value parameter",
+                    "The single parameter binds the function's return value (replacing `result()`).",
+                    "Write `ensures((r) => r >= 0)`.",
+                );
+                err_expr(span)
+            } else if let BindingPattern::BindingIdentifier(pid) = &arrow.params.items[0].pattern {
+                if let Some(ann) = &arrow.params.items[0].type_annotation {
+                    let pty = self.resolve_type(&ann.type_annotation);
+                    self.expect_type(ctx.ret_ty, pty, ann.span.start, "`ensures` binder type");
+                }
+                let rsym = self.interner.intern(pid.name.as_str());
+                let prev_alias = ctx.result_alias.replace(rsym);
+                let body_e = match &arrow.body {
+                    ArrowFunctionBody::FunctionBody(fb) => {
+                        if fb.statements.len() == 1 {
+                            match fb.statements.first() {
+                                Some(Statement::ReturnStatement(r)) => r
+                                    .argument
+                                    .as_ref()
+                                    .map(|e| self.check_expr(e, Some(Ty::Bool), ctx))
+                                    .unwrap_or_else(|| err_expr(span)),
+                                Some(Statement::ExpressionStatement(es)) => {
+                                    self.check_expr(&es.expression, Some(Ty::Bool), ctx)
+                                }
+                                _ => {
+                                    self.diags.error(
+                                        "IBX1042",
+                                        arrow.span.start,
+                                        "`ensures((r) => ...)` body must be a single boolean expression",
+                                        "Postcondition predicates must be pure side-effect-free expressions.",
+                                        "Write `ensures((r) => r >= 0 && r <= n)`.",
+                                    );
+                                    err_expr(span)
+                                }
+                            }
+                        } else {
+                            self.diags.error(
+                                "IBX1042",
+                                arrow.span.start,
+                                "`ensures((r) => ...)` body must be a single boolean expression",
+                                "Postcondition predicates must be pure side-effect-free expressions.",
+                                "Write `ensures((r) => r >= 0 && r <= n)`.",
+                            );
+                            err_expr(span)
+                        }
+                    }
+                    other => other
+                        .as_expression()
+                        .map(|e| self.check_expr(e, Some(Ty::Bool), ctx))
+                        .unwrap_or_else(|| err_expr(span)),
+                };
+                ctx.result_alias = prev_alias;
+                self.expect_type(Ty::Bool, body_e.ty, body_e.span, "ensures");
+                body_e
+            } else {
+                err_expr(span)
+            }
         } else {
             let e = self.check_expr(arg0, Some(Ty::Bool), ctx);
             self.expect_type(Ty::Bool, e.ty, e.span, id.name.as_str());
@@ -514,7 +673,10 @@ impl Checker {
                 self.validate_spec_expr(then_expr, locals, inside_old, binders);
                 self.validate_spec_expr(else_expr, locals, inside_old, binders);
             }
-            ExprKind::StrSlice { base, start, end } => {
+            ExprKind::StrSlice { base, start, end }
+            | ExprKind::Subarray {
+                base, start, end, ..
+            } => {
                 self.validate_spec_expr(base, locals, inside_old, binders);
                 self.validate_spec_expr(start, locals, inside_old, binders);
                 self.validate_spec_expr(end, locals, inside_old, binders);
@@ -538,4 +700,108 @@ enum ContractScope {
     FnTop,
     LoopTop,
     Nested,
+}
+
+/// Scan line comments for `// @ibx:require(...)` pragmas and forbidden `// @ibx:allow`.
+/// Preserves attachment across `/** JSDoc */` block comments and rejects unknown/malformed tokens!
+#[allow(clippy::type_complexity)]
+pub(crate) fn scan_pragmas(
+    src: &str,
+) -> (HashMap<u32, CertReq>, Vec<(u32, u32)>, Vec<(u32, u32, String)>) {
+    let mut reqs: HashMap<u32, CertReq> = HashMap::default();
+    let mut allows = Vec::new();
+    let mut errors = Vec::new();
+    let mut pending: Option<CertReq> = None;
+    let mut in_block_comment = false;
+
+    for (idx, line) in src.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+        let trimmed = line.trim();
+        if let Some(pos) = trimmed.find("@ibx:allow") {
+            let col = line.find("@ibx:allow").unwrap_or(pos) as u32 + 1;
+            allows.push((line_no, col));
+        }
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("//")
+            .map(str::trim)
+            .and_then(|c| c.strip_prefix("@ibx:require"))
+        {
+            let mut req = pending.unwrap_or_default();
+            let trimmed_rest = rest.trim();
+            let Some(inner) = trimmed_rest
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+            else {
+                let col = line.find("@ibx:require").unwrap_or(0) as u32 + 1;
+                errors.push((
+                    line_no,
+                    col,
+                    format!("Malformed `@ibx:require` pragma: `{trimmed}`"),
+                ));
+                continue;
+            };
+            let mut count = 0usize;
+            for tok in inner.split(',') {
+                let t = tok.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                count += 1;
+                if !apply_cert_token(&mut req, t) {
+                    let col = line.find(t).unwrap_or(0) as u32 + 1;
+                    errors.push((
+                        line_no,
+                        col,
+                        format!("Unknown or unsupported certification property `{t}` in `@ibx:require(...)`"),
+                    ));
+                }
+            }
+            if count == 0 {
+                let col = line.find("@ibx:require").unwrap_or(0) as u32 + 1;
+                errors.push((
+                    line_no,
+                    col,
+                    "Empty `@ibx:require()` pragma has no certification properties".to_owned(),
+                ));
+            }
+            pending = Some(req);
+        } else if !trimmed.is_empty()
+            && !trimmed.starts_with("//")
+            && let Some(req) = pending.take()
+        {
+            reqs.insert(line_no, req);
+        }
+    }
+    (reqs, allows, errors)
+}
+
+pub(crate) fn apply_cert_token(req: &mut CertReq, tok: &str) -> bool {
+    match tok {
+        "no-alloc" => req.no_alloc = true,
+        "bounds-eliminated" => req.bounds_eliminated = true,
+        "no-indirect-call" => req.no_indirect_call = true,
+        "disjoint-buffers" => req.disjoint_buffers = true,
+        "no-vm-boundary" => req.no_vm_boundary = true,
+        "no-mutable-global" => req.no_mutable_global = true,
+        "total" | "terminates" => req.total = true,
+        "no-trap" => req.no_trap = true,
+        "pure" => req.pure = true,
+        "bit-exact" => req.bit_exact = true,
+        "trap-atomic" => req.trap_atomic = true,
+        "finite" => req.finite = true,
+        _ => return false,
+    }
+    true
 }

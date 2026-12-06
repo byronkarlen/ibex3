@@ -320,7 +320,6 @@ fn req_facets_list(r: CertReq) -> Vec<String> {
         (r.total, "total"),
         (r.pure, "pure"),
         (r.bit_exact, "bit-exact"),
-        (r.erased_ts_exact, "erased-ts-exact"),
         (r.trap_atomic, "trap-atomic"),
         (r.finite, "finite"),
         (r.no_trap, "no-trap"),

@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use crate::emit_js::{JsEmitter, js_local_name};
 use crate::ir::{
     BinOp, BinaryKind, CertReq, ConstTableData, ContractKind, ContractMode, Expr, ExprKind,
-    Function, LocalId, Stmt, StrOp,
+    Function, LocalId, Module, Stmt, StrOp,
 };
 use crate::types::{FnId, SymId, Ty};
 
@@ -31,6 +31,7 @@ pub(crate) struct UsedHelpers {
     pub slab_idx: bool,
     pub trap: bool,
     pub check_disjoint: bool,
+    pub subarray: bool,
     pub str_slice: bool,
     pub str_eq: bool,
     pub str_starts_with: bool,
@@ -50,11 +51,31 @@ pub(crate) struct UsedHelpers {
     pub bin_write_u32: bool,
     pub bin_write_f32: bool,
     pub bin_write_f64: bool,
+    pub bin_read_u16_be: bool,
+    pub bin_read_i16_be: bool,
+    pub bin_read_i32_be: bool,
+    pub bin_read_u32_be: bool,
+    pub bin_read_f32_be: bool,
+    pub bin_read_f64_be: bool,
+    pub bin_write_u16_be: bool,
+    pub bin_write_i16_be: bool,
+    pub bin_write_i32_be: bool,
+    pub bin_write_u32_be: bool,
+    pub bin_write_f32_be: bool,
+    pub bin_write_f64_be: bool,
 }
 
 impl UsedHelpers {
     fn needs_float_conv(&self) -> bool {
-        self.bin_read_f32 || self.bin_read_f64 || self.bin_write_f32 || self.bin_write_f64 || self.f64_total_cmp
+        self.bin_read_f32
+            || self.bin_read_f64
+            || self.bin_write_f32
+            || self.bin_write_f64
+            || self.bin_read_f32_be
+            || self.bin_read_f64_be
+            || self.bin_write_f32_be
+            || self.bin_write_f64_be
+            || self.f64_total_cmp
     }
 
     fn needs_trap(&self) -> bool {
@@ -69,6 +90,7 @@ impl UsedHelpers {
             || self.checked_i53_mod
             || self.i53_check
             || self.check_disjoint
+            || self.subarray
             || self.open_slab
             || self.slab_str
             || self.slab_idx
@@ -91,6 +113,18 @@ impl UsedHelpers {
             || self.bin_write_u32
             || self.bin_write_f32
             || self.bin_write_f64
+            || self.bin_read_u16_be
+            || self.bin_read_i16_be
+            || self.bin_read_i32_be
+            || self.bin_read_u32_be
+            || self.bin_read_f32_be
+            || self.bin_read_f64_be
+            || self.bin_write_u16_be
+            || self.bin_write_i16_be
+            || self.bin_write_i32_be
+            || self.bin_write_u32_be
+            || self.bin_write_f32_be
+            || self.bin_write_f64_be
     }
 }
 
@@ -180,6 +214,11 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     if u.slab_str {
         out.push_str(
             "function __ibxSlabStr(u32, pool, idx) { const o = u32[idx], l = u32[idx + 1]; if (!(o + l <= pool.length)) __ibxTrap(\"slab string out of bounds\"); return pool.subarray(o, o + l); }\n",
+        );
+    }
+    if u.subarray {
+        out.push_str(
+            "function __ibxSubarray(b, s, e) { if (s < 0 || e < s || e > b.length) __ibxTrap(\"slice out of bounds\"); return b.subarray(s, e); }\n",
         );
     }
     if u.str_slice {
@@ -274,6 +313,36 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
         out.push_str(
             "function __ibxWriteF64LE(b, o, v) { if (o < 0 || o + 8 > b.length) __ibxTrap(\"binary write out of bounds\"); if (Number.isNaN(v)) { b[o] = 0; b[o + 1] = 0; b[o + 2] = 0; b[o + 3] = 0; b[o + 4] = 0; b[o + 5] = 0; b[o + 6] = 248; b[o + 7] = 127; return; } __ibxConvDv.setFloat64(0, v, true); b[o] = __ibxConvU8[0]; b[o + 1] = __ibxConvU8[1]; b[o + 2] = __ibxConvU8[2]; b[o + 3] = __ibxConvU8[3]; b[o + 4] = __ibxConvU8[4]; b[o + 5] = __ibxConvU8[5]; b[o + 6] = __ibxConvU8[6]; b[o + 7] = __ibxConvU8[7]; }\n",
         );
+    }
+    if u.bin_read_u16_be {
+        out.push_str("function __ibxReadU16BE(b, o) { if (o < 0 || o + 2 > b.length) __ibxTrap(\"binary read out of bounds\"); return ((b[o] << 8) | b[o + 1]) | 0; }\n");
+    }
+    if u.bin_read_i16_be {
+        out.push_str("function __ibxReadI16BE(b, o) { if (o < 0 || o + 2 > b.length) __ibxTrap(\"binary read out of bounds\"); return (((b[o] << 8) | b[o + 1]) << 16) >> 16; }\n");
+    }
+    if u.bin_read_i32_be {
+        out.push_str("function __ibxReadI32BE(b, o) { if (o < 0 || o + 4 > b.length) __ibxTrap(\"binary read out of bounds\"); return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) | 0; }\n");
+    }
+    if u.bin_read_u32_be {
+        out.push_str("function __ibxReadU32BE(b, o) { if (o < 0 || o + 4 > b.length) __ibxTrap(\"binary read out of bounds\"); return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; }\n");
+    }
+    if u.bin_read_f32_be {
+        out.push_str("function __ibxReadF32BE(b, o) { if (o < 0 || o + 4 > b.length) __ibxTrap(\"binary read out of bounds\"); __ibxConvU8[0] = b[o]; __ibxConvU8[1] = b[o + 1]; __ibxConvU8[2] = b[o + 2]; __ibxConvU8[3] = b[o + 3]; return __ibxConvDv.getFloat32(0, false); }\n");
+    }
+    if u.bin_read_f64_be {
+        out.push_str("function __ibxReadF64BE(b, o) { if (o < 0 || o + 8 > b.length) __ibxTrap(\"binary read out of bounds\"); for (let i = 0; i < 8; i++) __ibxConvU8[i] = b[o + i]; return __ibxConvDv.getFloat64(0, false); }\n");
+    }
+    if u.bin_write_u16_be || u.bin_write_i16_be {
+        out.push_str("function __ibxWrite16BE(b, o, v) { if (o < 0 || o + 2 > b.length) __ibxTrap(\"binary write out of bounds\"); b[o] = (v >>> 8) & 255; b[o + 1] = v & 255; }\n");
+    }
+    if u.bin_write_i32_be || u.bin_write_u32_be {
+        out.push_str("function __ibxWrite32BE(b, o, v) { if (o < 0 || o + 4 > b.length) __ibxTrap(\"binary write out of bounds\"); b[o] = (v >>> 24) & 255; b[o + 1] = (v >>> 16) & 255; b[o + 2] = (v >>> 8) & 255; b[o + 3] = v & 255; }\n");
+    }
+    if u.bin_write_f32_be {
+        out.push_str("function __ibxWriteF32BE(b, o, v) { if (o < 0 || o + 4 > b.length) __ibxTrap(\"binary write out of bounds\"); if (Number.isNaN(v)) { b[o] = 127; b[o + 1] = 192; b[o + 2] = 0; b[o + 3] = 0; return; } __ibxConvDv.setFloat32(0, v, false); b[o] = __ibxConvU8[0]; b[o + 1] = __ibxConvU8[1]; b[o + 2] = __ibxConvU8[2]; b[o + 3] = __ibxConvU8[3]; }\n");
+    }
+    if u.bin_write_f64_be {
+        out.push_str("function __ibxWriteF64BE(b, o, v) { if (o < 0 || o + 8 > b.length) __ibxTrap(\"binary write out of bounds\"); if (Number.isNaN(v)) { b[o] = 127; b[o + 1] = 248; b[o + 2] = 0; b[o + 3] = 0; b[o + 4] = 0; b[o + 5] = 0; b[o + 6] = 0; b[o + 7] = 0; return; } __ibxConvDv.setFloat64(0, v, false); for (let i = 0; i < 8; i++) b[o + i] = __ibxConvU8[i]; }\n");
     }
     for (idx, bytes) in byte_lits.iter().enumerate() {
         let _ = write!(out, "const __ibxB{idx} = new Uint8Array([");
@@ -401,6 +470,7 @@ pub(crate) fn js_collect_old_expr<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Exp
 }
 
 pub(crate) fn emit_js_export_domain_checks(
+    module: &Module,
     func: &Function,
     used: &mut UsedHelpers,
     out: &mut String,
@@ -445,6 +515,14 @@ pub(crate) fn emit_js_export_domain_checks(
                 let _ = writeln!(
                     out,
                     "  if ({name}.length > 2147483647) __ibxTrap(\"buffer length exceeds i32 max\");"
+                );
+            }
+            Ty::SlabView(sid) => {
+                let stride = module.types.struct_def(sid).slab_stride.unwrap_or(8);
+                used.open_slab = true;
+                let _ = writeln!(
+                    out,
+                    "  if ({name} instanceof Uint8Array) {name} = __ibxOpenSlab({name}, {stride});"
                 );
             }
             _ => {}
@@ -516,7 +594,10 @@ fn collect_buf_locals_in_expr(e: &Expr, func: &Function, out: &mut BTreeSet<Loca
             collect_buf_locals_in_expr(then_expr, func, out);
             collect_buf_locals_in_expr(else_expr, func, out);
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             collect_buf_locals_in_expr(base, func, out);
             collect_buf_locals_in_expr(start, func, out);
             collect_buf_locals_in_expr(end, func, out);
@@ -580,7 +661,10 @@ pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
                 || js_expr_uses_non_param_local(then_expr, func)
                 || js_expr_uses_non_param_local(else_expr, func)
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             js_expr_uses_non_param_local(base, func)
                 || js_expr_uses_non_param_local(start, func)
                 || js_expr_uses_non_param_local(end, func)
@@ -666,6 +750,30 @@ pub(crate) fn js_bin_read_helper(kind: BinaryKind, used: &mut UsedHelpers) -> &'
             used.bin_read_f64 = true;
             "__ibxReadF64LE"
         }
+        BinaryKind::U16BE => {
+            used.bin_read_u16_be = true;
+            "__ibxReadU16BE"
+        }
+        BinaryKind::I16BE => {
+            used.bin_read_i16_be = true;
+            "__ibxReadI16BE"
+        }
+        BinaryKind::I32BE => {
+            used.bin_read_i32_be = true;
+            "__ibxReadI32BE"
+        }
+        BinaryKind::U32BE => {
+            used.bin_read_u32_be = true;
+            "__ibxReadU32BE"
+        }
+        BinaryKind::F32BE => {
+            used.bin_read_f32_be = true;
+            "__ibxReadF32BE"
+        }
+        BinaryKind::F64BE => {
+            used.bin_read_f64_be = true;
+            "__ibxReadF64BE"
+        }
     }
 }
 
@@ -718,6 +826,28 @@ pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
 
 impl<'a> JsEmitter<'a> {
     pub(crate) fn emit_bin(&mut self, op: BinOp, left: &Expr, right: &Expr) {
+        // String-tagged discriminated union `u.kind === "credit"` / `"credit" !== u.kind`:
+        if matches!(op, BinOp::Eq | BinOp::Neq) {
+            let cmp = if op == BinOp::Eq { "===" } else { "!==" };
+            if let ExprKind::UnionTag { union_id, .. } = left.kind
+                && let ExprKind::LitI32(tag) = right.kind
+                && let Some(ts) = self.module.types.union_def(union_id).arm_tag_str(tag)
+            {
+                self.out.push('(');
+                self.emit_expr(left);
+                let _ = write!(self.out, " {cmp} \"{ts}\")");
+                return;
+            }
+            if let ExprKind::UnionTag { union_id, .. } = right.kind
+                && let ExprKind::LitI32(tag) = left.kind
+                && let Some(ts) = self.module.types.union_def(union_id).arm_tag_str(tag)
+            {
+                let _ = write!(self.out, "(\"{ts}\" {cmp} ");
+                self.emit_expr(right);
+                self.out.push(')');
+                return;
+            }
+        }
         if left.ty == Ty::I32 {
             match op {
                 BinOp::Add => {

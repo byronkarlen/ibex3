@@ -28,6 +28,17 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
             index,
             unchecked,
         } => !*unchecked || expr_may_trap_or_call(buf) || expr_may_trap_or_call(index),
+        ExprKind::Subarray {
+            base,
+            start,
+            end,
+            unchecked,
+        } => {
+            !*unchecked
+                || expr_may_trap_or_call(base)
+                || expr_may_trap_or_call(start)
+                || expr_may_trap_or_call(end)
+        }
         ExprKind::SlabAtField {
             slab,
             index,
@@ -35,7 +46,7 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
             ..
         } => {
             !*unchecked
-                || e.ty == Ty::StrSlice
+                || matches!(e.ty, Ty::StrSlice | Ty::BytesView)
                 || expr_may_trap_or_call(slab)
                 || expr_may_trap_or_call(index)
         }
@@ -554,7 +565,7 @@ impl<'a> FnCEmitter<'a> {
                     _ => None,
                 };
                 let eff_unchecked = *unchecked && self.allow_unchecked();
-                if fdef.ty == Ty::StrSlice {
+                if matches!(fdef.ty, Ty::StrSlice | Ty::BytesView) {
                     if eff_unchecked
                         && let Some(br) = bref
                         && let Some((rname, _, pname, plname)) = self.lookup_slab_alias(br)
@@ -845,6 +856,51 @@ impl<'a> FnCEmitter<'a> {
                 );
                 self.write_indent();
                 let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+                res
+            }
+            ExprKind::Subarray {
+                base,
+                start,
+                end,
+                unchecked,
+            } => {
+                let bv = self.eval_expr_for_lhs(base, &[start, end]);
+                let sv = self.eval_expr_for_lhs(start, &[end]);
+                let ev = self.eval_expr(end);
+                let s64 = i64_offset_str(start.ty, &sv);
+                let e64 = i64_offset_str(end.ty, &ev);
+                let b_tmp = self.fresh("sb");
+                let s_tmp = self.fresh("ss");
+                let e_tmp = self.fresh("se");
+                let len_tmp = self.fresh("slen");
+                let res = self.fresh("sub");
+                let arr_ty = c_type(&self.module.types, e.ty);
+                self.write_indent();
+                let _ = writeln!(self.out, "{arr_ty} {b_tmp} = {bv};");
+                self.write_indent();
+                let _ = writeln!(self.out, "int64_t {s_tmp} = {s64};");
+                self.write_indent();
+                let _ = writeln!(self.out, "int64_t {e_tmp} = {e64};");
+                if *unchecked && self.allow_unchecked() {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "uint32_t {len_tmp} = (uint32_t)({e_tmp} - {s_tmp});");
+                } else {
+                    let st = self.fresh("st");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "uint32_t {len_tmp} = 0u;");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "uint32_t {st} = ibx_subarray_check({b_tmp}.len, {s_tmp}, {e_tmp}, &{len_tmp}, ibx_msg);"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+                }
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "{arr_ty} {res} = {{ {len_tmp} == 0u ? NULL : ({b_tmp}.ptr + (size_t){s_tmp}), {len_tmp} }};"
+                );
                 res
             }
             ExprKind::StrOp { op, args } => {

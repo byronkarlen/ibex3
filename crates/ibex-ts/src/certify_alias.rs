@@ -17,12 +17,29 @@ pub(crate) enum BufRoot {
     ConstTable,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SlicePt {
+    Const(i64),
+    Local(LocalId),
+}
+
+fn slice_pt_of(e: &Expr) -> Option<SlicePt> {
+    match e.kind {
+        ExprKind::LitI32(v) => Some(SlicePt::Const(v as i64)),
+        ExprKind::LitU32(v) => Some(SlicePt::Const(v as i64)),
+        ExprKind::LitI53(v) => Some(SlicePt::Const(v)),
+        ExprKind::Local(l) => Some(SlicePt::Local(l)),
+        _ => None,
+    }
+}
+
 /// Sound provenance set for a buffer expression across assignments, ternaries, and views.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RootSet {
     pub roots: BTreeSet<BufRoot>,
     pub unknown: bool,
     pub readonly: bool,
+    pub subview: Option<(Option<SlicePt>, Option<SlicePt>)>,
 }
 
 impl RootSet {
@@ -33,6 +50,7 @@ impl RootSet {
             roots,
             unknown: false,
             readonly,
+            subview: None,
         }
     }
 
@@ -41,13 +59,20 @@ impl RootSet {
             roots: BTreeSet::new(),
             unknown: true,
             readonly,
+            subview: None,
         }
     }
 
     fn union_with(&mut self, other: &Self) {
+        let was_empty = self.roots.is_empty() && !self.unknown;
         self.roots.extend(other.roots.iter().copied());
         self.unknown |= other.unknown;
         self.readonly |= other.readonly;
+        if was_empty {
+            self.subview = other.subview;
+        } else if self.subview != other.subview {
+            self.subview = None;
+        }
     }
 
     fn unique_root(&self) -> Option<BufRoot> {
@@ -58,9 +83,29 @@ impl RootSet {
         }
     }
 
+    fn subviews_disjoint(&self, other: &Self) -> bool {
+        let (Some((lo1, hi1)), Some((lo2, hi2))) = (self.subview, other.subview) else {
+            return false;
+        };
+        if hi1.is_some() && hi1 == lo2 {
+            return true;
+        }
+        if hi2.is_some() && hi2 == lo1 {
+            return true;
+        }
+        matches!((hi1, lo2), (Some(SlicePt::Const(h)), Some(SlicePt::Const(l))) if h <= l)
+            || matches!((hi2, lo1), (Some(SlicePt::Const(h)), Some(SlicePt::Const(l))) if h <= l)
+    }
+
     fn may_alias(&self, other: &Self) -> bool {
         if self.unknown || other.unknown {
             return true;
+        }
+        if self.unique_root().is_some()
+            && self.unique_root() == other.unique_root()
+            && self.subviews_disjoint(other)
+        {
+            return false;
         }
         self.roots.iter().any(|r| other.roots.contains(r))
     }
@@ -140,6 +185,7 @@ pub(crate) fn analyze_module_aliasing_and_effects(
         }
         scan_fn_direct_effects(module, &f.body, &mut non_bit_exact[i], &mut impure[i]);
         collect_spec_calls_stmts(&f.body, &mut spec_calls[i]);
+        check_out_param_reads(f, &fn_roots[i], diags);
     }
 
     // Re-run fixed-point for `written_params`, `non_bit_exact`, and `impure`.
@@ -386,6 +432,12 @@ fn root_sets_disjoint_in_caller(
     if ra.unknown || rb.unknown || ra.roots.is_empty() || rb.roots.is_empty() {
         return false;
     }
+    if ra.unique_root().is_some()
+        && ra.unique_root() == rb.unique_root()
+        && ra.subviews_disjoint(rb)
+    {
+        return true;
+    }
     for &a in &ra.roots {
         for &b in &rb.roots {
             if !roots_disjoint_in_caller(Some(a), Some(b), caller_disjoint) {
@@ -471,6 +523,17 @@ fn expr_buf_roots(e: &Expr, func: &Function, roots: &BTreeMap<LocalId, RootSet>,
         }
         ExprKind::OpenSlab { bytes, .. } => expr_buf_roots(bytes, func, roots, module),
         ExprKind::StrSlice { base, .. } => expr_buf_roots(base, func, roots, module),
+        ExprKind::Subarray {
+            base, start, end, ..
+        } => {
+            let mut rs = expr_buf_roots(base, func, roots, module);
+            if rs.unique_root().is_some() && rs.subview.is_none() {
+                rs.subview = Some((slice_pt_of(start), slice_pt_of(end)));
+            } else {
+                rs.subview = Some((None, None));
+            }
+            rs
+        }
         ExprKind::SlabAtField { slab, .. } => expr_buf_roots(slab, func, roots, module),
         ExprKind::Ternary {
             then_expr,
@@ -773,18 +836,19 @@ fn check_buf_write_root(
     if rs.unknown {
         *wrote_global_or_unknown = true;
     }
+    let is_single_subview = rs.subview.is_some() && !rs.unknown && rs.roots.len() == 1;
     for &root in &rs.roots {
         match root {
             BufRoot::Param(p) => {
                 if let Some(p_idx) = func.params.iter().position(|&x| x == p) {
                     written_params[p_idx] = true;
                 }
-                if direct_local != Some(p) {
+                if direct_local != Some(p) && !is_single_subview {
                     aliased = true;
                 }
             }
             BufRoot::Fresh(orig) => {
-                if direct_local != Some(orig) {
+                if direct_local != Some(orig) && !is_single_subview {
                     aliased = true;
                 }
             }
@@ -884,7 +948,10 @@ fn scan_calls_expr(
                 scan_calls_expr(module, func, a, roots, param_forwards, call_sites);
             }
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             scan_calls_expr(module, func, base, roots, param_forwards, call_sites);
             scan_calls_expr(module, func, start, roots, param_forwards, call_sites);
             scan_calls_expr(module, func, end, roots, param_forwards, call_sites);
@@ -993,7 +1060,10 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
             collect_spec_calls_expr(then_expr, out);
             collect_spec_calls_expr(else_expr, out);
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             collect_spec_calls_expr(base, out);
             collect_spec_calls_expr(start, out);
             collect_spec_calls_expr(end, out);
@@ -1168,7 +1238,10 @@ fn scan_expr_effects(
                 scan_expr_effects(module, a, has_non_bit_exact, has_impure_io_or_global);
             }
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             scan_expr_effects(module, base, has_non_bit_exact, has_impure_io_or_global);
             scan_expr_effects(module, start, has_non_bit_exact, has_impure_io_or_global);
             scan_expr_effects(module, end, has_non_bit_exact, has_impure_io_or_global);
@@ -1183,5 +1256,183 @@ fn scan_expr_effects(
             scan_expr_effects(module, else_expr, has_non_bit_exact, has_impure_io_or_global);
         }
         _ => {}
+    }
+}
+
+/// Static compile-time check (`IBX1044`): `Out<T>` buffers are write-before-read; reading elements
+/// from an `Out<T>` parameter before any write to that parameter can observe uninitialized memory.
+fn check_out_param_reads(func: &Function, roots: &BTreeMap<LocalId, BufRoot>, diags: &mut DiagBag) {
+    let mut out_params: BTreeSet<LocalId> = BTreeSet::new();
+    for &pid in &func.params {
+        let decl = &func.locals[pid.0 as usize];
+        if decl.ty.is_buffer() && decl.param_mode == crate::types::ParamMode::Out {
+            out_params.insert(pid);
+        }
+    }
+    if out_params.is_empty() {
+        return;
+    }
+    let mut written: BTreeSet<LocalId> = BTreeSet::new();
+    check_out_stmts(&func.body, &out_params, roots, &mut written, diags, func);
+}
+
+fn buf_out_param_root(
+    e: &Expr,
+    out_params: &BTreeSet<LocalId>,
+    roots: &BTreeMap<LocalId, BufRoot>,
+) -> Option<LocalId> {
+    if let ExprKind::Local(l) = e.kind {
+        if out_params.contains(&l) {
+            return Some(l);
+        }
+        if let Some(BufRoot::Param(p)) = roots.get(&l)
+            && out_params.contains(p)
+        {
+            return Some(*p);
+        }
+    }
+    None
+}
+
+fn check_out_expr(
+    e: &Expr,
+    out_params: &BTreeSet<LocalId>,
+    roots: &BTreeMap<LocalId, BufRoot>,
+    written: &BTreeSet<LocalId>,
+    diags: &mut DiagBag,
+    func: &Function,
+) {
+    match &e.kind {
+        ExprKind::IndexGet { buf, index, .. } | ExprKind::BinaryRead { buf, offset: index, .. } => {
+            if let Some(p) = buf_out_param_root(buf, out_params, roots)
+                && !written.contains(&p)
+            {
+                let pname = &func.locals[p.0 as usize].name;
+                diags.error(
+                    "IBX1044",
+                    e.span,
+                    format!("Cannot read from write-only `Out<T>` parameter `{pname}` before writing to it"),
+                    "`Out<T>` parameters may contain uninitialized caller memory on entry.",
+                    format!("Write to `{pname}` before reading it, or declare `{pname}: InOut<...>` if pre-existing contents are read."),
+                );
+            }
+            check_out_expr(buf, out_params, roots, written, diags, func);
+            check_out_expr(index, out_params, roots, written, diags, func);
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::ValueArrayPush { arr: left, value: right } => {
+            check_out_expr(left, out_params, roots, written, diags, func);
+            check_out_expr(right, out_params, roots, written, diags, func);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. } => {
+            check_out_expr(arg, out_params, roots, written, diags, func);
+        }
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
+            check_out_expr(base, out_params, roots, written, diags, func);
+            check_out_expr(start, out_params, roots, written, diags, func);
+            check_out_expr(end, out_params, roots, written, diags, func);
+        }
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            check_out_expr(cond, out_params, roots, written, diags, func);
+            check_out_expr(then_expr, out_params, roots, written, diags, func);
+            check_out_expr(else_expr, out_params, roots, written, diags, func);
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => {
+            for a in args {
+                check_out_expr(a, out_params, roots, written, diags, func);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_out_stmts(
+    stmts: &[Stmt],
+    out_params: &BTreeSet<LocalId>,
+    roots: &BTreeMap<LocalId, BufRoot>,
+    written: &mut BTreeSet<LocalId>,
+    diags: &mut DiagBag,
+    func: &Function,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Contract { .. } => {}
+            Stmt::Let { init, .. }
+            | Stmt::Assign { value: init, .. }
+            | Stmt::ExprStmt { expr: init, .. } => {
+                check_out_expr(init, out_params, roots, written, diags, func);
+            }
+            Stmt::IndexAssign { buf, index, value, .. }
+            | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+                check_out_expr(index, out_params, roots, written, diags, func);
+                check_out_expr(value, out_params, roots, written, diags, func);
+                if let Some(p) = buf_out_param_root(buf, out_params, roots) {
+                    written.insert(p);
+                }
+            }
+            Stmt::If { cond, then_body, else_body, .. } => {
+                check_out_expr(cond, out_params, roots, written, diags, func);
+                let mut wt = written.clone();
+                let mut we = written.clone();
+                check_out_stmts(then_body, out_params, roots, &mut wt, diags, func);
+                check_out_stmts(else_body, out_params, roots, &mut we, diags, func);
+                *written = wt.intersection(&we).copied().collect();
+            }
+            Stmt::While { cond, body, .. } => {
+                check_out_expr(cond, out_params, roots, written, diags, func);
+                let mut wb = written.clone();
+                check_out_stmts(body, out_params, roots, &mut wb, diags, func);
+            }
+            Stmt::ForCounted(cf) => {
+                check_out_expr(&cf.init, out_params, roots, written, diags, func);
+                check_out_expr(&cf.limit, out_params, roots, written, diags, func);
+                let mut wb = written.clone();
+                check_out_stmts(&cf.body, out_params, roots, &mut wb, diags, func);
+            }
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                for a in arms {
+                    let mut wb = written.clone();
+                    check_out_stmts(&a.body, out_params, roots, &mut wb, diags, func);
+                }
+                let mut wd = written.clone();
+                check_out_stmts(default_body, out_params, roots, &mut wd, diags, func);
+            }
+            Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+                check_out_expr(scrutinee, out_params, roots, written, diags, func);
+                for (_, b) in arms {
+                    let mut wb = written.clone();
+                    check_out_stmts(b, out_params, roots, &mut wb, diags, func);
+                }
+                let mut wd = written.clone();
+                check_out_stmts(default_body, out_params, roots, &mut wd, diags, func);
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                check_out_expr(v, out_params, roots, written, diags, func);
+            }
+            Stmt::Print { args, .. } => {
+                for a in args {
+                    check_out_expr(a, out_params, roots, written, diags, func);
+                }
+            }
+            _ => {}
+        }
     }
 }

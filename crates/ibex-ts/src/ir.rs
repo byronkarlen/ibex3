@@ -27,7 +27,6 @@ pub struct CertReq {
     pub no_trap: bool,
     pub pure: bool,
     pub bit_exact: bool,
-    pub erased_ts_exact: bool,
     pub trap_atomic: bool,
     pub finite: bool,
 }
@@ -44,9 +43,23 @@ impl CertReq {
             || self.no_trap
             || self.pure
             || self.bit_exact
-            || self.erased_ts_exact
             || self.trap_atomic
             || self.finite
+    }
+
+    pub fn merge_from(&mut self, other: Self) {
+        self.no_alloc |= other.no_alloc;
+        self.bounds_eliminated |= other.bounds_eliminated;
+        self.no_indirect_call |= other.no_indirect_call;
+        self.disjoint_buffers |= other.disjoint_buffers;
+        self.no_vm_boundary |= other.no_vm_boundary;
+        self.no_mutable_global |= other.no_mutable_global;
+        self.total |= other.total;
+        self.no_trap |= other.no_trap;
+        self.pure |= other.pure;
+        self.bit_exact |= other.bit_exact;
+        self.trap_atomic |= other.trap_atomic;
+        self.finite |= other.finite;
     }
 }
 
@@ -192,22 +205,28 @@ pub enum BinaryKind {
     U32,
     F32,
     F64,
+    U16BE,
+    I16BE,
+    I32BE,
+    U32BE,
+    F32BE,
+    F64BE,
 }
 
 impl BinaryKind {
     pub const fn byte_width(self) -> u32 {
         match self {
-            Self::U16 | Self::I16 => 2,
-            Self::I32 | Self::U32 | Self::F32 => 4,
-            Self::F64 => 8,
+            Self::U16 | Self::I16 | Self::U16BE | Self::I16BE => 2,
+            Self::I32 | Self::U32 | Self::F32 | Self::I32BE | Self::U32BE | Self::F32BE => 4,
+            Self::F64 | Self::F64BE => 8,
         }
     }
 
     pub const fn val_ty(self) -> Ty {
         match self {
-            Self::U32 => Ty::U32,
-            Self::U16 | Self::I16 | Self::I32 => Ty::I32,
-            Self::F32 | Self::F64 => Ty::F64,
+            Self::U32 | Self::U32BE => Ty::U32,
+            Self::U16 | Self::I16 | Self::I32 | Self::U16BE | Self::I16BE | Self::I32BE => Ty::I32,
+            Self::F32 | Self::F64 | Self::F32BE | Self::F64BE => Ty::F64,
         }
     }
 
@@ -219,6 +238,12 @@ impl BinaryKind {
             Self::U32 => "ibx_read_u32_le",
             Self::F32 => "ibx_read_f32_le",
             Self::F64 => "ibx_read_f64_le",
+            Self::U16BE => "ibx_read_u16_be",
+            Self::I16BE => "ibx_read_i16_be",
+            Self::I32BE => "ibx_read_i32_be",
+            Self::U32BE => "ibx_read_u32_be",
+            Self::F32BE => "ibx_read_f32_be",
+            Self::F64BE => "ibx_read_f64_be",
         }
     }
 
@@ -230,6 +255,12 @@ impl BinaryKind {
             Self::U32 => "ibx_write_u32_le",
             Self::F32 => "ibx_write_f32_le",
             Self::F64 => "ibx_write_f64_le",
+            Self::U16BE => "ibx_write_u16_be",
+            Self::I16BE => "ibx_write_i16_be",
+            Self::I32BE => "ibx_write_i32_be",
+            Self::U32BE => "ibx_write_u32_be",
+            Self::F32BE => "ibx_write_f32_be",
+            Self::F64BE => "ibx_write_f64_be",
         }
     }
 }
@@ -455,6 +486,13 @@ pub enum ExprKind {
         start: Box<Expr>,
         end: Box<Expr>,
     },
+    /// Zero-copy bounds-checked TypedArray subview `buf.subarray(start, end)` / `subview(buf, start, end)`.
+    Subarray {
+        base: Box<Expr>,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        unchecked: bool,
+    },
     /// Zero-allocation byte-string intrinsic (`strEq`, `strContains`, `strContainsAsciiFold`, etc.).
     StrOp {
         op: StrOp,
@@ -619,6 +657,12 @@ pub enum Stmt {
         kind: ContractKind,
         cond: Expr,
         label: Option<String>,
+        span: u32,
+    },
+    /// Deliberate user domain failure (`fail(code, msg?)`), routing through `IBX_TRAP_USER` / `RangeError`.
+    Fail {
+        code: Expr,
+        msg: Option<String>,
         span: u32,
     },
 }

@@ -179,6 +179,17 @@ fn count_discharged_in_expr(e: &Expr) -> usize {
         ExprKind::StrSlice { base, start, end } => {
             count_discharged_in_expr(base) + count_discharged_in_expr(start) + count_discharged_in_expr(end)
         }
+        ExprKind::Subarray {
+            base,
+            start,
+            end,
+            unchecked,
+        } => {
+            usize::from(*unchecked)
+                + count_discharged_in_expr(base)
+                + count_discharged_in_expr(start)
+                + count_discharged_in_expr(end)
+        }
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }

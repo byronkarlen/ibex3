@@ -83,6 +83,123 @@ impl Checker {
                     );
                     return err_expr(span);
                 }
+                (Ty::TypedArray(k), "subarray") => {
+                    if c.arguments.is_empty() || c.arguments.len() > 2 {
+                        self.diags.error(
+                            "IBX1010",
+                            span,
+                            "`.subarray(start, end?)` expects 1 or 2 integer arguments",
+                            "Returns a zero-copy bounds-checked subview over `[start..end)`.",
+                            "Call `buf.subarray(start, end)`.",
+                        );
+                        return err_expr(span);
+                    }
+                    let start = self.check_arg(&c.arguments[0], Some(Ty::I32), ctx);
+                    if !start.ty.is_int() && start.ty != Ty::Error {
+                        self.expect_type(Ty::I32, start.ty, start.span, "`.subarray` start");
+                    }
+                    let end = if let Some(arg1) = c.arguments.get(1) {
+                        let e = self.check_arg(arg1, Some(Ty::I32), ctx);
+                        if !e.ty.is_int() && e.ty != Ty::Error {
+                            self.expect_type(Ty::I32, e.ty, e.span, "`.subarray` end");
+                        }
+                        e
+                    } else {
+                        Expr {
+                            ty: Ty::I32,
+                            span,
+                            kind: ExprKind::LengthGet {
+                                buf: Box::new(obj.clone()),
+                            },
+                        }
+                    };
+                    return Expr {
+                        ty: Ty::TypedArray(k),
+                        span,
+                        kind: ExprKind::Subarray {
+                            base: Box::new(obj),
+                            start: Box::new(start),
+                            end: Box::new(end),
+                            unchecked: false,
+                        },
+                    };
+                }
+                (ty, "slice" | "subarray") if ty.is_byte_source() => {
+                    if c.arguments.len() != 2 {
+                        self.diags.error(
+                            "IBX1010",
+                            span,
+                            "`.slice(start, end)` expects 2 integer arguments",
+                            "Returns a bounds-checked zero-copy byte slice `[start..end)`.",
+                            "Call `buf.slice(start, end)`.",
+                        );
+                        return err_expr(span);
+                    }
+                    let start = self.check_arg(&c.arguments[0], Some(Ty::I32), ctx);
+                    let end = self.check_arg(&c.arguments[1], Some(Ty::I32), ctx);
+                    if !start.ty.is_int() && start.ty != Ty::Error {
+                        self.expect_type(Ty::I32, start.ty, start.span, "`.slice` start");
+                    }
+                    if !end.ty.is_int() && end.ty != Ty::Error {
+                        self.expect_type(Ty::I32, end.ty, end.span, "`.slice` end");
+                    }
+                    return Expr {
+                        ty: Ty::StrSlice,
+                        span,
+                        kind: ExprKind::StrSlice {
+                            base: Box::new(obj),
+                            start: Box::new(start),
+                            end: Box::new(end),
+                        },
+                    };
+                }
+                (
+                    ty,
+                    "eq" | "startsWith" | "contains" | "containsAsciiFold" | "compare" | "hash32",
+                ) if ty.is_byte_source() => {
+                    let op = match method {
+                        "eq" => StrOp::Eq,
+                        "startsWith" => StrOp::StartsWith,
+                        "contains" => StrOp::Contains,
+                        "containsAsciiFold" => StrOp::ContainsAsciiFold,
+                        "compare" => StrOp::Compare,
+                        _ => StrOp::Hash32,
+                    };
+                    let want_extra = op.arity() - 1;
+                    if c.arguments.len() != want_extra {
+                        self.diags.error(
+                            "IBX1010",
+                            span,
+                            format!("`.{method}()` expects {want_extra} argument(s), got {}", c.arguments.len()),
+                            "Byte-slice methods have fixed arity and allocate zero heap memory.",
+                            format!("Call `s.{method}(...)` with {want_extra} argument(s)."),
+                        );
+                        return err_expr(span);
+                    }
+                    let mut args = Vec::with_capacity(op.arity());
+                    args.push(obj);
+                    for a in &c.arguments {
+                        let e = self.check_arg(a, None, ctx);
+                        if !e.ty.is_byte_source() && e.ty != Ty::Error {
+                            self.diags.error(
+                                "IBX1003",
+                                e.span,
+                                format!(
+                                    "`.{method}()` expects `Bytes`, `StrSlice`, or `Uint8Array`, found `{}`",
+                                    e.ty.display(&self.types)
+                                ),
+                                "Byte-slice methods inspect contiguous UTF-8 byte views with zero allocation.",
+                                "Pass a `Bytes`, `StrSlice`, `Uint8Array`, or `bytes(\"...\")`.",
+                            );
+                        }
+                        args.push(e);
+                    }
+                    return Expr {
+                        ty: op.ret_ty(),
+                        span,
+                        kind: ExprKind::StrOp { op, args },
+                    };
+                }
                 (Ty::Error, _) => return err_expr(span),
                 _ => {
                     self.diags.error(
@@ -310,7 +427,10 @@ impl Checker {
                 return err_expr(span);
             }
             let bytes = self.check_arg(&c.arguments[0], None, ctx);
-            if !matches!(bytes.ty, Ty::TypedArray(TaKind::U8) | Ty::BytesView | Ty::Error) {
+            if !matches!(
+                bytes.ty,
+                Ty::TypedArray(TaKind::U8) | Ty::BytesView | Ty::StrSlice | Ty::Error
+            ) {
                 self.diags.error(
                     "IBX1003",
                     bytes.span,
@@ -572,6 +692,18 @@ impl Checker {
                 );
                 return err_expr(span);
             }
+            if n.arguments.len() == 1
+                && matches!(
+                    n.arguments[0].as_expression(),
+                    Some(Expression::ArrayExpression(_))
+                )
+                && matches!(
+                    kind,
+                    TaKind::F64 | TaKind::F32 | TaKind::I32 | TaKind::U32 | TaKind::U8
+                )
+            {
+                return self.check_const_table_call(name, kind, &n.arguments, span);
+            }
             let len = self.check_arg(&n.arguments[0], Some(Ty::I32), ctx);
             if !len.ty.is_int() && len.ty != Ty::Error {
                 self.expect_type(Ty::I32, len.ty, len.span, &format!("`new {name}(len)`"));
@@ -648,49 +780,146 @@ impl Checker {
         ctx: &mut FnCtx,
     ) -> Expr {
         let span = obj.span.start;
-        // Collect literal properties (name -> AST expr).
+        // Collect optional leading spread `{ ...src, field: val }` and explicit properties.
+        let mut spread_ast: Option<(&Expression<'_>, u32)> = None;
         let mut props: Vec<(SymId, String, &Expression<'_>, u32)> = Vec::with_capacity(obj.properties.len());
-        for p in &obj.properties {
-            let ObjectPropertyKind::ObjectProperty(op) = p else {
-                self.diags.error(
-                    "IBX1005",
-                    p.span().start,
-                    "Object spread (`...x`) is not supported in `Value<T>` literals in v0.1",
-                    "Explicit field initialization makes every struct layout copy visible and exact.",
-                    "Write each field explicitly.",
-                );
-                continue;
-            };
-            if op.computed || op.kind != PropertyKind::Init {
-                self.diags.error(
-                    "IBX1005",
-                    op.span.start,
-                    "Computed keys and getters/setters are forbidden in `Value<T>` literals",
-                    "`Value<T>` records are pure POD structs.",
-                    "Use plain data property initializers.",
-                );
-                continue;
-            }
-            let name = match &op.key {
-                PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                _ => {
-                    self.diags.error(
-                        "IBX1005",
-                        op.span.start,
-                        "Object literal keys must be plain identifiers",
-                        "Struct fields are static identifiers.",
-                        "Use a plain field identifier.",
-                    );
+        for (idx, p) in obj.properties.iter().enumerate() {
+            match p {
+                ObjectPropertyKind::SpreadProperty(sp) => {
+                    if idx != 0 || spread_ast.is_some() {
+                        self.diags.error(
+                            "IBX1005",
+                            sp.span.start,
+                            "Only a single leading spread (`{ ...base, field: val }`) is supported in `Value<T>` literals",
+                            "A leading spread copies un-overridden fields from a POD struct without allocating.",
+                            "Place a single `...base` first followed by explicit field overrides.",
+                        );
+                    } else {
+                        spread_ast = Some((&sp.argument, sp.span.start));
+                    }
                     continue;
                 }
+                ObjectPropertyKind::ObjectProperty(op) => {
+                    if op.computed || op.kind != PropertyKind::Init {
+                        self.diags.error(
+                            "IBX1005",
+                            op.span.start,
+                            "Computed keys and getters/setters are forbidden in `Value<T>` literals",
+                            "`Value<T>` records are pure POD structs.",
+                            "Use plain data property initializers.",
+                        );
+                        continue;
+                    }
+                    let name = match &op.key {
+                        PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                        _ => {
+                            self.diags.error(
+                                "IBX1005",
+                                op.span.start,
+                                "Object literal keys must be plain identifiers",
+                                "Struct fields are static identifiers.",
+                                "Use a plain field identifier.",
+                            );
+                            continue;
+                        }
+                    };
+                    let sym = self.interner.intern(&name);
+                    props.push((sym, name, &op.value, op.span.start));
+                }
+            }
+        }
+
+        // Handle `{ ...base, field: val }` immutable POD record update (infers struct type from `base`!).
+        if let Some((sp_arg, sp_span)) = spread_ast {
+            let cursor_opt = if let Expression::Identifier(id) = sp_arg
+                && let Some(sym) = self.interner.get(id.name.as_str())
+            {
+                ctx.lookup_slab_cursor(sym).cloned()
+            } else {
+                None
             };
-            let sym = self.interner.intern(&name);
-            props.push((sym, name, &op.value, op.span.start));
+            if let Some(cursor) = cursor_opt {
+                let sid = cursor.struct_id;
+                let fields = self.check_struct_fields_with_spread(
+                    sid,
+                    &props,
+                    span,
+                    ctx,
+                    |fidx, fty| Expr {
+                        ty: fty,
+                        span: sp_span,
+                        kind: ExprKind::SlabAtField {
+                            slab: Box::new(cursor.slab.clone()),
+                            struct_id: sid,
+                            index: Box::new(cursor.index.clone()),
+                            field_idx: fidx,
+                            unchecked: false,
+                        },
+                    },
+                );
+                return Expr {
+                    ty: Ty::Struct(sid),
+                    span,
+                    kind: ExprKind::StructLit {
+                        struct_id: sid,
+                        fields,
+                    },
+                };
+            }
+            let base = self.check_expr(sp_arg, expected, ctx);
+            let Ty::Struct(sid) = base.ty else {
+                if base.ty != Ty::Error {
+                    self.diags.error(
+                        "IBX1005",
+                        sp_span,
+                        format!("Cannot spread `{}` into a `Value<T>` literal", base.ty.display(&self.types)),
+                        "Record spread copies fields from a declared `Value<T>` struct or `SlabView` row cursor.",
+                        "Spread a `Value<T>` struct variable.",
+                    );
+                }
+                return err_expr(span);
+            };
+            let copied_count = self
+                .types
+                .struct_def(sid)
+                .fields
+                .iter()
+                .filter(|f| !props.iter().any(|(s, _, _, _)| *s == f.sym))
+                .count();
+            if copied_count > 1 && !matches!(base.kind, ExprKind::Local(_) | ExprKind::Global(_)) {
+                self.diags.error(
+                    "IBX1005",
+                    sp_span,
+                    "Bind the spread source expression to a local variable first",
+                    "Spreading a compound expression would evaluate it once per copied field.",
+                    "Write `const prev = ...; const next = { ...prev, field: val };`.",
+                );
+                return err_expr(span);
+            }
+            let fields = self.check_struct_fields_with_spread(sid, &props, span, ctx, |fidx, fty| {
+                Expr {
+                    ty: fty,
+                    span: sp_span,
+                    kind: ExprKind::FieldGet {
+                        base: Box::new(base.clone()),
+                        struct_id: sid,
+                        field_idx: fidx,
+                    },
+                }
+            });
+            return Expr {
+                ty: Ty::Struct(sid),
+                span,
+                kind: ExprKind::StructLit {
+                    struct_id: sid,
+                    fields,
+                },
+            };
         }
 
         match expected {
             Some(Ty::Struct(sid)) => {
-                let fields = self.check_struct_fields_lit(sid, &props, span, ctx);
+                let fields = self.check_struct_fields_lit(sid, &props, None, span, ctx);
                 Expr {
                     ty: Ty::Struct(sid),
                     span,
@@ -707,35 +936,41 @@ impl Checker {
                         "IBX1006",
                         span,
                         format!(
-                            "Union `{}` literal must include a literal integer `kind` field",
+                            "Union `{}` literal must include a literal `kind` field",
                             self.types.union_def(uid).name
                         ),
                         "Discriminated union construction must name its variant tag statically.",
-                        "Include `kind: 0` (matching one of the declared arms).",
+                        "Include `kind: \"variant\"` or `kind: 0` matching one of the declared arms.",
                     );
                     return err_expr(span);
                 };
-                let Some(tag) = extract_const_i32_expr(kind_ast) else {
-                    self.diags.error(
-                        "IBX1006",
-                        *kind_span,
-                        "Union `kind` field must be an integer literal",
-                        "Variant tags must be known at compile time.",
-                        "Use a literal integer for `kind`.",
-                    );
-                    return err_expr(span);
+                let arm_info = if let Expression::StringLiteral(sl) = kind_ast {
+                    self.types
+                        .union_def(uid)
+                        .find_arm_by_str(sl.value.as_str().unwrap_or(""))
+                        .map(|a| (a.tag, a.struct_id))
+                } else if let Some(tag) = extract_const_i32_expr(kind_ast) {
+                    self.types
+                        .union_def(uid)
+                        .find_arm(tag)
+                        .map(|a| (a.tag, a.struct_id))
+                } else {
+                    None
                 };
-                let Some(arm_sid) = self.types.union_def(uid).find_arm(tag).map(|a| a.struct_id) else {
+                let Some((tag, arm_sid)) = arm_info else {
                     self.diags.error(
                         "IBX1009",
                         *kind_span,
-                        format!("Union `{}` has no arm with `kind: {tag}`", self.types.union_def(uid).name),
-                        "Check the union's declared arm tags.",
-                        "Use a declared `kind` integer tag.",
+                        format!(
+                            "Invalid or unknown `kind` tag for union `{}`",
+                            self.types.union_def(uid).name
+                        ),
+                        "Variant tags must match a declared literal `kind` on the union.",
+                        "Use one of the union's declared `kind` string or integer literals.",
                     );
                     return err_expr(span);
                 };
-                let fields = self.check_struct_fields_lit(arm_sid, &props, span, ctx);
+                let fields = self.check_struct_fields_lit(arm_sid, &props, Some(tag), span, ctx);
                 Expr {
                     ty: Ty::Union(uid),
                     span,
@@ -760,10 +995,48 @@ impl Checker {
         }
     }
 
+    fn check_struct_fields_with_spread<F>(
+        &mut self,
+        sid: StructId,
+        props: &[(SymId, String, &Expression<'_>, u32)],
+        span: u32,
+        ctx: &mut FnCtx,
+        mut fallback: F,
+    ) -> Vec<Expr>
+    where
+        F: FnMut(usize, Ty) -> Expr,
+    {
+        let sdef = self.types.struct_def(sid).clone();
+        for (psym, pname, _, pspan) in props {
+            if sdef.find_field(*psym).is_none() {
+                self.diags.error(
+                    "IBX1006",
+                    *pspan,
+                    format!("Unknown field `{pname}` on exact struct `{}`", sdef.name),
+                    "Ibex TS structs are exact and closed.",
+                    format!("Remove `{pname}` or add it to `{}`.", sdef.name),
+                );
+            }
+        }
+        let mut out = Vec::with_capacity(sdef.fields.len());
+        for (fidx, f) in sdef.fields.iter().enumerate() {
+            if let Some((_, _, expr_ast, _)) = props.iter().rev().find(|(s, _, _, _)| *s == f.sym) {
+                let e = self.check_expr(expr_ast, Some(f.ty), ctx);
+                self.expect_type(f.ty, e.ty, e.span, &format!("field `{}.{}`", sdef.name, f.name));
+                out.push(e);
+            } else {
+                out.push(fallback(fidx, f.ty));
+            }
+        }
+        let _ = span;
+        out
+    }
+
     fn check_struct_fields_lit(
         &mut self,
         sid: StructId,
         props: &[(SymId, String, &Expression<'_>, u32)],
+        union_kind_tag: Option<i32>,
         span: u32,
         ctx: &mut FnCtx,
     ) -> Vec<Expr> {
@@ -782,7 +1055,18 @@ impl Checker {
         }
         let mut out = Vec::with_capacity(sdef.fields.len());
         for f in &sdef.fields {
-            if let Some((_, _, expr_ast, _)) = props.iter().find(|(s, _, _, _)| *s == f.sym) {
+            if let Some((_, _, expr_ast, pspan)) = props.iter().find(|(s, _, _, _)| *s == f.sym) {
+                if f.sym == self.kind_sym
+                    && let Some(tag) = union_kind_tag
+                    && matches!(expr_ast, Expression::StringLiteral(_))
+                {
+                    out.push(Expr {
+                        ty: Ty::I32,
+                        span: *pspan,
+                        kind: ExprKind::LitI32(tag),
+                    });
+                    continue;
+                }
                 let e = self.check_expr(expr_ast, Some(f.ty), ctx);
                 self.expect_type(f.ty, e.ty, e.span, &format!("field `{}.{}`", sdef.name, f.name));
                 out.push(e);
@@ -803,6 +1087,83 @@ impl Checker {
     pub(crate) fn check_static_member(&mut self, m: &StaticMemberExpression<'_>, ctx: &mut FnCtx) -> Expr {
         let span = m.span.start;
         let prop = m.property.name.as_str();
+
+        // Recognize zero-copy `row.field` on bindable `SlabView` row cursor (`const row = slab.at(i)` / `slab[i]`)!
+        if let Expression::Identifier(id) = &m.object
+            && let Some(sym) = self.interner.get(id.name.as_str())
+            && let Some(cursor) = ctx.lookup_slab_cursor(sym).cloned()
+        {
+            let fsym = self.interner.intern(prop);
+            let Some((fidx, fty)) = self
+                .types
+                .struct_def(cursor.struct_id)
+                .find_field(fsym)
+                .map(|(i, f)| (i, f.ty))
+            else {
+                self.diags.error(
+                    "IBX1009",
+                    span,
+                    format!(
+                        "Row type `{}` has no field `{prop}`",
+                        self.types.struct_def(cursor.struct_id).name
+                    ),
+                    "Slab fields must match the declared `SlabView<Row>` schema.",
+                    "Check the row struct field names.",
+                );
+                return err_expr(span);
+            };
+            return Expr {
+                ty: fty,
+                span,
+                kind: ExprKind::SlabAtField {
+                    slab: Box::new(cursor.slab),
+                    struct_id: cursor.struct_id,
+                    index: Box::new(cursor.index),
+                    field_idx: fidx,
+                    unchecked: false,
+                },
+            };
+        }
+
+        // Recognize zero-copy `slab[i].field`!
+        if let Expression::ComputedMemberExpression(cm) = &m.object
+            && let Expression::Identifier(sid_id) = &cm.object
+            && let Some(ssym) = self.interner.get(sid_id.name.as_str())
+            && let Some((_, Ty::SlabView(sid), _)) = self.lookup_binding(ssym, ctx)
+        {
+            let slab = self.check_expr(&cm.object, None, ctx);
+            let idx = self.check_index_expr(&cm.expression, ctx);
+            let fsym = self.interner.intern(prop);
+            let Some((fidx, fty)) = self
+                .types
+                .struct_def(sid)
+                .find_field(fsym)
+                .map(|(i, f)| (i, f.ty))
+            else {
+                self.diags.error(
+                    "IBX1009",
+                    span,
+                    format!(
+                        "Row type `{}` has no field `{prop}`",
+                        self.types.struct_def(sid).name
+                    ),
+                    "Slab fields must match the declared `SlabView<Row>` schema.",
+                    "Check the row struct field names.",
+                );
+                return err_expr(span);
+            };
+            return Expr {
+                ty: fty,
+                span,
+                kind: ExprKind::SlabAtField {
+                    slab: Box::new(slab),
+                    struct_id: sid,
+                    index: Box::new(idx),
+                    field_idx: fidx,
+                    unchecked: false,
+                },
+            };
+        }
 
         // Recognize zero-copy `slab.at(i).field`!
         if let Expression::CallExpression(call) = &m.object

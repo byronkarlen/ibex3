@@ -247,7 +247,9 @@ impl<'a> RewriteCtx<'a> {
                         self.rewrite_expr(a);
                     }
                 }
-                Stmt::Contract { cond, .. } => self.rewrite_expr(cond),
+                Stmt::Contract { cond, .. } | Stmt::Fail { code: cond, .. } => {
+                    self.rewrite_expr(cond);
+                }
                 Stmt::Break { .. } | Stmt::Continue { .. } => {}
             }
         }
@@ -350,7 +352,10 @@ impl<'a> RewriteCtx<'a> {
                 self.rewrite_expr(arr);
                 self.rewrite_expr(value);
             }
-            ExprKind::StrSlice { base, start, end } => {
+            ExprKind::StrSlice { base, start, end }
+            | ExprKind::Subarray {
+                base, start, end, ..
+            } => {
                 self.rewrite_expr(base);
                 self.rewrite_expr(start);
                 self.rewrite_expr(end);
@@ -443,7 +448,7 @@ fn remap_stmts(stmts: &mut [Stmt], map: &[Option<FnId>]) {
                     remap_expr(a, map);
                 }
             }
-            Stmt::Contract { cond, .. } => remap_expr(cond, map),
+            Stmt::Contract { cond, .. } | Stmt::Fail { code: cond, .. } => remap_expr(cond, map),
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
@@ -513,7 +518,10 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
             remap_expr(arr, map);
             remap_expr(value, map);
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             remap_expr(base, map);
             remap_expr(start, map);
             remap_expr(end, map);

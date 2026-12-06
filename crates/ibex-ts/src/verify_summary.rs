@@ -8,7 +8,9 @@ use crate::ir::*;
 use crate::types::{ParamMode, Ty};
 use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
 use crate::verify_t1::{FnVarMap, LinVal, sim_step_stmt, sim_step_stmts};
-use crate::verify_t1_eval::{eval_interval, eval_lin_expr, is_cond_proved, refine_cond};
+use crate::verify_t1_eval::{
+    eval_i53_bin_range, eval_interval, eval_lin_expr, is_cond_proved, refine_cond,
+};
 
 /// Verified relational summary of one function over its parameters, buffer lengths, and return value.
 #[derive(Clone, Debug, Default)]
@@ -190,7 +192,10 @@ fn collect_direct_callees_expr(e: &Expr, out: &mut BTreeSet<usize>) {
             collect_direct_callees_expr(then_expr, out);
             collect_direct_callees_expr(else_expr, out);
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             collect_direct_callees_expr(base, out);
             collect_direct_callees_expr(start, out);
             collect_direct_callees_expr(end, out);
@@ -522,6 +527,77 @@ pub(crate) fn prove_binary_access(
     None
 }
 
+/// Prove `0 <= start <= end <= buf.length` for zero-copy `.subarray(start, end)` in DBM!
+pub(crate) fn prove_subarray_bounds(
+    state: &Dbm,
+    base: &Expr,
+    start: &Expr,
+    end: &Expr,
+    vmap: &FnVarMap,
+) -> Option<String> {
+    if state.is_bottom() {
+        return Some("unreachable".to_owned());
+    }
+    let bref = match base.kind {
+        ExprKind::Local(l) => BufRef::Local(l),
+        ExprKind::Global(g) => BufRef::Global(g),
+        _ => return None,
+    };
+    let &len_v = vmap.len_var.get(&bref)?;
+    let (s_lo, s_hi) = eval_interval(start, state, vmap)?;
+    let (e_lo, e_hi) = eval_interval(end, state, vmap)?;
+    if s_lo < 0 {
+        return None;
+    }
+    // Check `start <= end`
+    let s_le_e = s_hi <= e_lo
+        || matches!(
+            (eval_lin_expr(start, state, vmap), eval_lin_expr(end, state, vmap)),
+            (Some(sl), Some(el)) if state.diff_upper(sl.var, el.var).is_some_and(|d| d + sl.off - el.off <= 0)
+        );
+    if !s_le_e {
+        return None;
+    }
+    // Check `end <= base.length`
+    let e_le_len = matches!(state.bounds(len_v).0, Some(len_lo) if e_hi <= len_lo)
+        || eval_lin_expr(end, state, vmap)
+            .is_some_and(|el| state.diff_upper(el.var, len_v).is_some_and(|d| d + el.off <= 0));
+    if !e_le_len {
+        return None;
+    }
+    Some(format!("subarray-dbm:0<=start<=end<={}", vmap.names[len_v]))
+}
+
+/// Bind `Len(dst) = end - start` in DBM when assigning `dst = buf.subarray(start, end)`.
+pub(crate) fn apply_subarray_len(
+    state: &mut Dbm,
+    lv: usize,
+    start: &Expr,
+    end: &Expr,
+    vmap: &FnVarMap,
+) {
+    let s_lin = eval_lin_expr(start, state, vmap);
+    let e_lin = eval_lin_expr(end, state, vmap);
+    if let (Some(sl), Some(el)) = (s_lin, e_lin)
+        && sl.var == 0
+    {
+        state.assign_var_plus_const(lv, el.var, el.off - sl.off);
+        state.add_range(lv, 0, I32_MAX_128);
+        return;
+    }
+    if let Some((lo, hi)) = eval_i53_bin_range(BinOp::Sub, end, start, state, vmap) {
+        state.assign_interval(lv, Some(lo.max(0)), Some(hi.min(I32_MAX_128)));
+        // Also record `lv <= end` when `start >= 0`!
+        if let Some(el) = e_lin
+            && eval_interval(start, state, vmap).is_some_and(|(slo, _)| slo >= 0)
+        {
+            state.add_diff(lv, el.var, el.off);
+        }
+        return;
+    }
+    state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+}
+
 /// Collect bounded integer literals from `func` to enrich DBM widening thresholds
 /// (reduces widening loss on fixed codec strides/headers like `4`, `8`, `16`, `64` without slowing convergence!).
 pub(crate) fn collect_fn_thresholds(func: &Function) -> Vec<i128> {
@@ -722,7 +798,20 @@ fn stmts_have_direct_trap(stmts: &[Stmt]) -> bool {
                 }
             }
             Stmt::ForCounted(cf) => {
-                if expr_has_direct_trap(&cf.init)
+                let unproved_hoisted = cf.cert.hoisted_bufs.iter().enumerate().any(|(bi, &bref)| {
+                    let proved = cf.cert.hoisted_guard_proved.get(bi).copied().unwrap_or(false);
+                    if proved {
+                        return false;
+                    }
+                    if cf.step > 0 {
+                        let max_off = cf.cert.hoisted_max_off.get(bi).copied().unwrap_or(0);
+                        cf.limit_buf != Some(bref) || cf.inclusive || max_off > 0
+                    } else {
+                        true
+                    }
+                });
+                if unproved_hoisted
+                    || expr_has_direct_trap(&cf.init)
                     || expr_has_direct_trap(&cf.limit)
                     || stmts_have_direct_trap(&cf.body)
                 {
@@ -752,6 +841,7 @@ fn stmts_have_direct_trap(stmts: &[Stmt]) -> bool {
                 }
             }
             Stmt::Return { value: Some(v), .. } if expr_has_direct_trap(v) => return true,
+            Stmt::Fail { .. } => return true,
             _ => {}
         }
     }
@@ -765,6 +855,17 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         | ExprKind::NewTypedArray { .. }
         | ExprKind::NewValueArray { .. }
         | ExprKind::ValueArrayPush { .. } => true,
+        ExprKind::Subarray {
+            base,
+            start,
+            end,
+            unchecked,
+        } => {
+            !*unchecked
+                || expr_has_direct_trap(base)
+                || expr_has_direct_trap(start)
+                || expr_has_direct_trap(end)
+        }
         ExprKind::IndexGet {
             buf,
             index,
@@ -965,6 +1066,12 @@ fn scan_atomic_stmts(
             Stmt::Return { value: Some(v), span } => {
                 if written_so_far && expr_may_trap_with_calls(v, fn_may_trap) {
                     violations.push((*span, "trapping return expression after output write"));
+                }
+                return written_so_far;
+            }
+            Stmt::Fail { span, .. } => {
+                if written_so_far {
+                    violations.push((*span, "`fail(...)` trap after output write"));
                 }
                 return written_so_far;
             }

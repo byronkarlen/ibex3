@@ -29,6 +29,12 @@ impl Checker {
             "writeU32LE" => Some(BinaryKind::U32),
             "writeF32LE" => Some(BinaryKind::F32),
             "writeF64LE" => Some(BinaryKind::F64),
+            "writeU16BE" => Some(BinaryKind::U16BE),
+            "writeI16BE" => Some(BinaryKind::I16BE),
+            "writeI32BE" => Some(BinaryKind::I32BE),
+            "writeU32BE" => Some(BinaryKind::U32BE),
+            "writeF32BE" => Some(BinaryKind::F32BE),
+            "writeF64BE" => Some(BinaryKind::F64BE),
             _ => None,
         }) else {
             return false;
@@ -178,6 +184,61 @@ impl Checker {
             });
         }
 
+        // 2b. Zero-copy typed-array or byte subview: `subview(buf, start, end)`
+        if cname == "subview" {
+            if c.arguments.len() != 3 {
+                self.diags.error(
+                    "IBX1010",
+                    span,
+                    "`subview(buf, start, end)` expects 3 arguments",
+                    "Returns a zero-copy bounds-checked view over `[start..end)`.",
+                    "Call `subview(buf, start, end)`.",
+                );
+                return Some(err_expr(span));
+            }
+            let base = self.check_arg_v02(&c.arguments[0], None, ctx);
+            let start = self.check_arg_v02(&c.arguments[1], Some(Ty::I32), ctx);
+            let end = self.check_arg_v02(&c.arguments[2], Some(Ty::I32), ctx);
+            if !start.ty.is_int() && start.ty != Ty::Error {
+                self.expect_type(Ty::I32, start.ty, start.span, "`subview` start");
+            }
+            if !end.ty.is_int() && end.ty != Ty::Error {
+                self.expect_type(Ty::I32, end.ty, end.span, "`subview` end");
+            }
+            return match base.ty {
+                Ty::TypedArray(k) => Some(Expr {
+                    ty: Ty::TypedArray(k),
+                    span,
+                    kind: ExprKind::Subarray {
+                        base: Box::new(base),
+                        start: Box::new(start),
+                        end: Box::new(end),
+                        unchecked: false,
+                    },
+                }),
+                Ty::BytesView | Ty::StrSlice => Some(Expr {
+                    ty: Ty::StrSlice,
+                    span,
+                    kind: ExprKind::StrSlice {
+                        base: Box::new(base),
+                        start: Box::new(start),
+                        end: Box::new(end),
+                    },
+                }),
+                Ty::Error => Some(err_expr(span)),
+                other => {
+                    self.diags.error(
+                        "IBX1003",
+                        base.span,
+                        format!("`subview` expects a `TypedArray` or `Bytes`, found `{}`", other.display(&self.types)),
+                        "Zero-copy subviews operate on contiguous typed arrays or byte views.",
+                        "Pass a `TypedArray`, `Bytes`, or `StrSlice`.",
+                    );
+                    Some(err_expr(span))
+                }
+            };
+        }
+
         // 3. Zero-allocation byte-string intrinsics (`strEq`, `strStartsWith`, `strContains`, ...)
         if let Some(op) = match cname {
             "strEq" => Some(StrOp::Eq),
@@ -223,7 +284,7 @@ impl Checker {
             });
         }
 
-        // 4. Little-endian binary reads (`readU16LE`, `readI32LE`, `readU32LE`, `readF32LE`, `readF64LE`)
+        // 4. Little- and big-endian binary reads (`read*LE` / `read*BE`)
         if let Some(kind) = match cname {
             "readU16LE" => Some(BinaryKind::U16),
             "readI16LE" => Some(BinaryKind::I16),
@@ -231,6 +292,12 @@ impl Checker {
             "readU32LE" => Some(BinaryKind::U32),
             "readF32LE" => Some(BinaryKind::F32),
             "readF64LE" => Some(BinaryKind::F64),
+            "readU16BE" => Some(BinaryKind::U16BE),
+            "readI16BE" => Some(BinaryKind::I16BE),
+            "readI32BE" => Some(BinaryKind::I32BE),
+            "readU32BE" => Some(BinaryKind::U32BE),
+            "readF32BE" => Some(BinaryKind::F32BE),
+            "readF64BE" => Some(BinaryKind::F64BE),
             _ => None,
         } {
             if c.arguments.len() != 2 {
@@ -287,7 +354,7 @@ impl Checker {
         None
     }
 
-    fn check_const_table_call(
+    pub(crate) fn check_const_table_call(
         &mut self,
         cname: &str,
         kind: TaKind,

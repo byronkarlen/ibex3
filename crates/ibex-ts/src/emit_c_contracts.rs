@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 
 use crate::emit_c::{FnCEmitter, c_type};
+use crate::emit_c_expr::{write_c_byte_string, write_const_table_elems};
 use crate::ir::*;
 
 impl<'a> FnCEmitter<'a> {
@@ -175,7 +176,10 @@ fn expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
                 || expr_uses_non_param_local(then_expr, func)
                 || expr_uses_non_param_local(else_expr, func)
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        } => {
             expr_uses_non_param_local(base, func)
                 || expr_uses_non_param_local(start, func)
                 || expr_uses_non_param_local(end, func)
@@ -304,4 +308,74 @@ fn collect_old_exprs<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Expr)>) {
         }
         _ => {}
     }
+}
+
+pub(crate) fn emit_globals(module: &Module, out: &mut String) {
+    if module.globals.is_empty() {
+        return;
+    }
+    for g in &module.globals {
+        match &g.init.kind {
+            ExprKind::ConstTable(data) => {
+                let kind = data.ta_kind();
+                let len = match data {
+                    ConstTableData::F64(v) => v.len(),
+                    ConstTableData::F32(v) => v.len(),
+                    ConstTableData::I32(v) => v.len(),
+                    ConstTableData::U32(v) => v.len(),
+                    ConstTableData::U8(v) => v.len(),
+                };
+                let _ = write!(out, "static const {} g_{}_data[] = {{ ", kind.c_elem(), g.name);
+                write_const_table_elems(data, out);
+                let _ = writeln!(out, " }};");
+                let _ = writeln!(
+                    out,
+                    "IBX_CONST {} g_{} = {{ ({} *)g_{}_data, {}u }};",
+                    kind.c_arr_type(),
+                    g.name,
+                    kind.c_elem(),
+                    g.name,
+                    len
+                );
+            }
+            ExprKind::BytesLit(bytes) => {
+                let _ = write!(out, "IBX_CONST IbxBytesView g_{} = {{ (const uint8_t *)", g.name);
+                write_c_byte_string(bytes, out);
+                let _ = writeln!(out, ", {}u }};", bytes.len());
+            }
+            ExprKind::LitI32(v) if g.is_const => {
+                if *v == i32::MIN {
+                    let _ = writeln!(out, "IBX_CONST int32_t g_{} = (-2147483647 - 1);", g.name);
+                } else {
+                    let _ = writeln!(out, "IBX_CONST int32_t g_{} = {v};", g.name);
+                }
+            }
+            ExprKind::LitU32(v) if g.is_const => {
+                let _ = writeln!(out, "IBX_CONST uint32_t g_{} = {v}u;", g.name);
+            }
+            ExprKind::LitI53(v) if g.is_const => {
+                let _ = writeln!(out, "IBX_CONST int64_t g_{} = INT64_C({v});", g.name);
+            }
+            ExprKind::LitF64(v) if g.is_const && v.is_finite() => {
+                let s = format!("{v:?}");
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    let _ = writeln!(out, "IBX_CONST double g_{} = {s};", g.name);
+                } else {
+                    let _ = writeln!(out, "IBX_CONST double g_{} = {s}.0;", g.name);
+                }
+            }
+            ExprKind::LitBool(b) if g.is_const => {
+                let _ = writeln!(
+                    out,
+                    "IBX_CONST uint8_t g_{} = {}u;",
+                    g.name,
+                    if *b { 1 } else { 0 }
+                );
+            }
+            _ => {
+                let _ = writeln!(out, "static {} g_{};", c_type(&module.types, g.ty), g.name);
+            }
+        }
+    }
+    out.push('\n');
 }
