@@ -196,7 +196,7 @@ fn emit_swift_fn(f: &Function, prefix: &str, raw_buffers: bool, out: &mut String
         let is_written = f.written_params.get(idx).copied().unwrap_or(false);
         match p.ty {
             Ty::Bool => call_args.push(format!("{pname} ? 1 : 0")),
-            Ty::I32 | Ty::U32 | Ty::F64 => call_args.push(pname),
+            Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => call_args.push(pname),
             Ty::TypedArray(_) if raw_buffers => {
                 call_args.push(format!("{pname}.baseAddress"));
                 call_args.push(format!("len_{idx}"));
@@ -293,6 +293,7 @@ fn swift_param_ty(ty: Ty, is_written: bool, raw_buffers: bool) -> String {
         Ty::Bool => "Bool".to_owned(),
         Ty::I32 => "Int32".to_owned(),
         Ty::U32 => "UInt32".to_owned(),
+        Ty::I53 => "Int64".to_owned(),
         Ty::F64 => "Double".to_owned(),
         Ty::TypedArray(k) => {
             let elem = swift_ta_elem(k);
@@ -326,6 +327,7 @@ fn swift_ret_ty(ty: Ty) -> &'static str {
         Ty::Bool => "Bool",
         Ty::I32 => "Int32",
         Ty::U32 => "UInt32",
+        Ty::I53 => "Int64",
         Ty::F64 => "Double",
         _ => "Int32",
     }
@@ -336,6 +338,7 @@ fn swift_c_ret_ty(ty: Ty) -> &'static str {
         Ty::Bool => "UInt8",
         Ty::I32 => "Int32",
         Ty::U32 => "UInt32",
+        Ty::I53 => "Int64",
         Ty::F64 => "Double",
         _ => "Int32",
     }

@@ -207,6 +207,7 @@ fn run_four_arms_assert_identical(tag: &str, src: &str) -> String {
         symbol_prefix: String::new(),
         fast_build: false,
         ubsan: false,
+        ..Default::default()
     };
     let c_ship = emit_c(&checked.module, &ship_opts);
     let bin_ship = tmp_base.with_extension("ship");
@@ -227,6 +228,7 @@ fn run_four_arms_assert_identical(tag: &str, src: &str) -> String {
         symbol_prefix: String::new(),
         fast_build: false,
         ubsan: true,
+        ..Default::default()
     };
     let bin_ubsan = tmp_base.with_extension("ubsan");
     compile_c_to_binary(&c_ship, &bin_ubsan, &ubsan_opts)
@@ -247,6 +249,7 @@ fn run_four_arms_assert_identical(tag: &str, src: &str) -> String {
         &JsEmitOptions {
             esm_exports: false,
             emit_runner: true,
+            ..Default::default()
         },
     );
     let js_path = tmp_base.with_extension("mjs");
@@ -322,6 +325,7 @@ export function mixWrite(dstF64: Float64Array, srcU32: Uint32Array): f64 {
             symbol_prefix: String::new(),
             fast_build: false,
             ubsan: false,
+            ..Default::default()
         },
     );
     c_src.push_str(
@@ -351,6 +355,7 @@ int main(void) {
                 symbol_prefix: String::new(),
                 fast_build: false,
                 ubsan,
+                ..Default::default()
             },
         )
         .expect("compile mix alias");
@@ -370,6 +375,7 @@ int main(void) {
         &JsEmitOptions {
             esm_exports: false,
             emit_runner: false,
+            ..Default::default()
         },
     );
     js_src.push_str(

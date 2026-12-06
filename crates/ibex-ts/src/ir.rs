@@ -6,7 +6,7 @@
 //!
 //! @ref LLP 0017#4-architecture--implementation-plan-cratesibex-ts — TypedIR design
 
-use crate::types::{FnId, Interner, StructId, SymId, TaKind, Ty, TypeArena, UnionId, ValueElem};
+use crate::types::{FnId, Interner, ParamMode, StructId, SymId, TaKind, Ty, TypeArena, UnionId, ValueElem};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct LocalId(pub u32);
@@ -22,6 +22,11 @@ pub struct CertReq {
     pub no_indirect_call: bool,
     pub disjoint_buffers: bool,
     pub no_vm_boundary: bool,
+    pub no_mutable_global: bool,
+    pub total: bool,
+    pub pure: bool,
+    pub bit_exact: bool,
+    pub erased_ts_exact: bool,
 }
 
 impl CertReq {
@@ -31,7 +36,33 @@ impl CertReq {
             || self.no_indirect_call
             || self.disjoint_buffers
             || self.no_vm_boundary
+            || self.no_mutable_global
+            || self.total
+            || self.pure
+            || self.bit_exact
+            || self.erased_ts_exact
     }
+}
+
+/// How executable specification intrinsics (`requires`/`ensures`/`invariant`/`decreases`/`assert`) lower.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum ContractMode {
+    /// Erase all contracts in release codegen (zero runtime overhead).
+    #[default]
+    Erase,
+    /// Retain `requires(...)` as entry traps on exported FFI boundaries; erase internal contracts.
+    Boundary,
+    /// Lower all contracts (including `old()` snapshots and bounded `forall`/`exists`) as live runtime checks.
+    Check,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ContractKind {
+    Requires,
+    Ensures,
+    Invariant,
+    Decreases,
+    Assert,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +73,8 @@ pub struct LocalDecl {
     pub ty: Ty,
     pub is_const: bool,
     pub is_param: bool,
+    pub is_readonly: bool,
+    pub param_mode: ParamMode,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +84,7 @@ pub struct GlobalDecl {
     pub sym: SymId,
     pub ty: Ty,
     pub is_const: bool,
+    pub is_readonly: bool,
     pub init: Expr,
     pub span: u32,
 }
@@ -69,6 +103,9 @@ pub struct Function {
     /// Entry-time `&mut` buffer exclusivity pairs `(mut_param, other_buf_param)` populated by `certify.rs`
     /// and enforced identically at function entry in C11 and JS (LLP 0017.001 §2.2).
     pub entry_exclusivity_pairs: Vec<(LocalId, LocalId)>,
+    /// Pairs of buffer params proven disjoint at entry (either via `entry_exclusivity_pairs` on exports
+    /// or propagated from all callers on internal helpers — LLP 0017.005 G6).
+    pub guaranteed_disjoint_pairs: Vec<(LocalId, LocalId)>,
     /// Per-parameter transitive write flags populated by `certify.rs` (for `&mut [T]` vs `&[T]` Rust FFI).
     pub written_params: Vec<bool>,
     pub span: u32,
@@ -126,6 +163,8 @@ pub enum IntDivOp {
     Udiv,
     Imod,
     Umod,
+    CheckedIdiv,
+    CheckedImod,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -238,6 +277,7 @@ pub enum MathOp {
     Imul,
     Clz32,
     Fround,
+    F64TotalCmp,
     // 1-ULP approximate transcendentals (excluded from bit-exact differential gate):
     Sin,
     Cos,
@@ -257,7 +297,7 @@ impl MathOp {
 
     pub const fn arity(self) -> usize {
         match self {
-            Self::Min | Self::Max | Self::Imul | Self::Pow => 2,
+            Self::Min | Self::Max | Self::Imul | Self::Pow | Self::F64TotalCmp => 2,
             _ => 1,
         }
     }
@@ -275,6 +315,7 @@ pub enum ExprKind {
     LitF64(f64),
     LitI32(i32),
     LitU32(u32),
+    LitI53(i64),
     LitBool(bool),
     Local(LocalId),
     Global(GlobalId),
@@ -282,6 +323,13 @@ pub enum ExprKind {
         op: BinOp,
         left: Box<Expr>,
         right: Box<Expr>,
+    },
+    /// Exact checked `i53` arithmetic (`+`, `-`, `*`): traps on overflow unless `unchecked` is proved by Tier 1.
+    I53Bin {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+        unchecked: bool,
     },
     Un {
         op: UnOp,
@@ -295,6 +343,7 @@ pub enum ExprKind {
         op: IntDivOp,
         left: Box<Expr>,
         right: Box<Expr>,
+        unchecked: bool,
     },
     Math {
         op: MathOp,
@@ -405,6 +454,18 @@ pub enum ExprKind {
         param: LocalId,
         args: Vec<Expr>,
     },
+    /// Entry-state value snapshot inside `ensures(...)` / `invariant(...)` (`old(expr)`).
+    Old(Box<Expr>),
+    /// Return-value reference inside `ensures(...)` (`result()`).
+    ResultVal,
+    /// Bounded decidable quantifier `forall(lo, hi, (i) => pred)` / `exists(lo, hi, (i) => pred)`.
+    Quantifier {
+        is_forall: bool,
+        var: LocalId,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        body: Box<Expr>,
+    },
 }
 
 /// Identifies a local or global buffer variable for bounds-elimination & aliasing proofs.
@@ -427,6 +488,8 @@ pub struct LoopCert {
     pub hoisted_bufs: Vec<BufRef>,
     /// Maximum constant non-negative stencil offset `c` in `buf[iv + c]` for each buffer in `hoisted_bufs`.
     pub hoisted_max_off: Vec<u32>,
+    /// Parallel to `hoisted_bufs`: `true` when Tier 1 DBM proved the pre-loop guard is redundant (`0 <= lim/init + extra <= buf.len`).
+    pub hoisted_guard_proved: Vec<bool>,
     /// Pairs of `(written_buf, other_buf)` that need a pre-loop runtime overlap check
     /// to unlock the `restrict`-qualified vectorizable fast loop.
     pub alias_guard_pairs: Vec<(BufRef, BufRef)>,
@@ -526,6 +589,13 @@ pub enum Stmt {
     },
     Print {
         args: Vec<Expr>,
+        span: u32,
+    },
+    /// Executable specification statement (`requires`, `ensures`, `invariant`, `decreases`, `assert`).
+    Contract {
+        kind: ContractKind,
+        cond: Expr,
+        label: Option<String>,
         span: u32,
     },
 }

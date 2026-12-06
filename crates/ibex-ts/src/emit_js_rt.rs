@@ -6,14 +6,21 @@
 
 use std::fmt::Write as _;
 
+use crate::ir::{ConstTableData, ContractKind, Expr, ExprKind, Stmt};
+
 #[derive(Default)]
 pub(crate) struct UsedHelpers {
     pub idiv: bool,
     pub udiv: bool,
     pub imod: bool,
     pub umod: bool,
+    pub checked_idiv: bool,
+    pub checked_imod: bool,
+    pub i53_check: bool,
+    pub f64_total_cmp: bool,
     pub open_slab: bool,
     pub slab_str: bool,
+    pub slab_idx: bool,
     pub trap: bool,
     pub check_disjoint: bool,
     pub str_slice: bool,
@@ -39,14 +46,18 @@ pub(crate) struct UsedHelpers {
 
 impl UsedHelpers {
     fn needs_float_conv(&self) -> bool {
-        self.bin_read_f32 || self.bin_read_f64 || self.bin_write_f32 || self.bin_write_f64
+        self.bin_read_f32 || self.bin_read_f64 || self.bin_write_f32 || self.bin_write_f64 || self.f64_total_cmp
     }
 
     fn needs_trap(&self) -> bool {
         self.trap
+            || self.checked_idiv
+            || self.checked_imod
+            || self.i53_check
             || self.check_disjoint
             || self.open_slab
             || self.slab_str
+            || self.slab_idx
             || self.str_slice
             || self.str_eq
             || self.str_starts_with
@@ -90,6 +101,21 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     if u.umod {
         out.push_str("function __ibxUmod(a, b) { return b === 0 ? 0 : ((a % b) >>> 0); }\n");
     }
+    if u.checked_idiv {
+        out.push_str("function __ibxCheckedIdiv(a, b) { if (b === 0) __ibxTrap(\"division by zero\"); if (a === -2147483648 && b === -1) __ibxTrap(\"signed division overflow\"); return (a / b) | 0; }\n");
+    }
+    if u.checked_imod {
+        out.push_str("function __ibxCheckedImod(a, b) { if (b === 0) __ibxTrap(\"modulo by zero\"); if (a === -2147483648 && b === -1) __ibxTrap(\"signed modulo overflow\"); return (a % b) | 0; }\n");
+    }
+    if u.i53_check {
+        out.push_str("function __ibxI53Check(x) { if (!Number.isFinite(x)) __ibxTrap(\"i53 overflow\"); const t = Math.trunc(x); if (t < -9007199254740991 || t > 9007199254740991) __ibxTrap(\"i53 overflow\"); return t === 0 ? 0 : t; }\n");
+    }
+    if u.f64_total_cmp {
+        out.push_str("function __ibxF64TotalCmp(a, b) { const na = Number.isNaN(a), nb = Number.isNaN(b); if (na && nb) return 0; if (na) return 1; if (nb) return -1; if (a < b) return -1; if (a > b) return 1; if (a === 0 && b === 0) { const sa = Object.is(a, -0), sb = Object.is(b, -0); return sa === sb ? 0 : (sa ? -1 : 1); } return 0; }\n");
+    }
+    if u.slab_idx {
+        out.push_str("function __ibxSlabIdx(len, i) { if (i < 0 || i >= len) __ibxTrap(\"slab index out of bounds\"); return i; }\n");
+    }
     if u.open_slab {
         out.push_str(
             r#"function __ibxOpenSlab(buf, expectedStride) {
@@ -112,18 +138,20 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
   if (bytes.byteLength < totalBytes) __ibxTrap("slab truncated");
   const rowsBytes = rowCount * stride;
   if (dirOff < 64 || dirOff + rowCount * 24 > rowsOff || rowsOff + rowsBytes > poolOff || poolOff + poolLen > bytes.byteLength) __ibxTrap("slab bounds");
-  const base = bytes.byteOffset + rowsOff;
+  let vb = bytes.buffer, vo = bytes.byteOffset;
+  if ((vo & 7) !== 0) { const cp = new Uint8Array(bytes.byteLength); cp.set(bytes); vb = cp.buffer; vo = 0; }
+  const base = vo + rowsOff;
   return {
     length: rowCount,
     stride,
     _buf: bytes.buffer,
     _start: bytes.byteOffset,
     _end: bytes.byteOffset + bytes.byteLength,
-    _f64: new Float64Array(bytes.buffer, base, rowsBytes >>> 3),
-    _i32: new Int32Array(bytes.buffer, base, rowsBytes >>> 2),
-    _u32: new Uint32Array(bytes.buffer, base, rowsBytes >>> 2),
-    _dir: new Uint32Array(bytes.buffer, bytes.byteOffset + dirOff, rowCount * 6),
-    _pool: new Uint8Array(bytes.buffer, bytes.byteOffset + poolOff, poolLen),
+    _f64: new Float64Array(vb, base, rowsBytes >>> 3),
+    _i32: new Int32Array(vb, base, rowsBytes >>> 2),
+    _u32: new Uint32Array(vb, base, rowsBytes >>> 2),
+    _dir: new Uint32Array(vb, vo + dirOff, rowCount * 6),
+    _pool: new Uint8Array(vb, vo + poolOff, poolLen),
   };
 }
 "#,
@@ -219,12 +247,12 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     }
     if u.bin_write_f32 {
         out.push_str(
-            "function __ibxWriteF32LE(b, o, v) { if (o < 0 || o + 4 > b.length) __ibxTrap(\"binary write out of bounds\"); __ibxConvDv.setFloat32(0, v, true); b[o] = __ibxConvU8[0]; b[o + 1] = __ibxConvU8[1]; b[o + 2] = __ibxConvU8[2]; b[o + 3] = __ibxConvU8[3]; }\n",
+            "function __ibxWriteF32LE(b, o, v) { if (o < 0 || o + 4 > b.length) __ibxTrap(\"binary write out of bounds\"); if (Number.isNaN(v)) { b[o] = 0; b[o + 1] = 0; b[o + 2] = 192; b[o + 3] = 127; return; } __ibxConvDv.setFloat32(0, v, true); b[o] = __ibxConvU8[0]; b[o + 1] = __ibxConvU8[1]; b[o + 2] = __ibxConvU8[2]; b[o + 3] = __ibxConvU8[3]; }\n",
         );
     }
     if u.bin_write_f64 {
         out.push_str(
-            "function __ibxWriteF64LE(b, o, v) { if (o < 0 || o + 8 > b.length) __ibxTrap(\"binary write out of bounds\"); __ibxConvDv.setFloat64(0, v, true); b[o] = __ibxConvU8[0]; b[o + 1] = __ibxConvU8[1]; b[o + 2] = __ibxConvU8[2]; b[o + 3] = __ibxConvU8[3]; b[o + 4] = __ibxConvU8[4]; b[o + 5] = __ibxConvU8[5]; b[o + 6] = __ibxConvU8[6]; b[o + 7] = __ibxConvU8[7]; }\n",
+            "function __ibxWriteF64LE(b, o, v) { if (o < 0 || o + 8 > b.length) __ibxTrap(\"binary write out of bounds\"); if (Number.isNaN(v)) { b[o] = 0; b[o + 1] = 0; b[o + 2] = 0; b[o + 3] = 0; b[o + 4] = 0; b[o + 5] = 0; b[o + 6] = 248; b[o + 7] = 127; return; } __ibxConvDv.setFloat64(0, v, true); b[o] = __ibxConvU8[0]; b[o + 1] = __ibxConvU8[1]; b[o + 2] = __ibxConvU8[2]; b[o + 3] = __ibxConvU8[3]; b[o + 4] = __ibxConvU8[4]; b[o + 5] = __ibxConvU8[5]; b[o + 6] = __ibxConvU8[6]; b[o + 7] = __ibxConvU8[7]; }\n",
         );
     }
     for (idx, bytes) in byte_lits.iter().enumerate() {
@@ -237,4 +265,164 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
         }
         out.push_str("]);\n");
     }
+}
+
+pub(crate) fn js_contract_msg(pfx: &str, label: Option<&str>) -> String {
+    let raw = match label {
+        Some(l) if !l.is_empty() => format!("{pfx}: {l}"),
+        _ => pfx.to_owned(),
+    };
+    raw.chars()
+        .map(|ch| match ch {
+            '"' | '\\' | '\n' | '\r' => ' ',
+            c if c.is_ascii_graphic() || c == ' ' => c,
+            _ => ' ',
+        })
+        .collect()
+}
+
+pub(crate) fn js_collect_old_stmts<'a>(stmts: &'a [Stmt], out: &mut Vec<(usize, &'a Expr)>) {
+    for s in stmts {
+        match s {
+            Stmt::Contract {
+                kind: ContractKind::Ensures | ContractKind::Invariant,
+                cond,
+                ..
+            } => js_collect_old_expr(cond, out),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                js_collect_old_stmts(then_body, out);
+                js_collect_old_stmts(else_body, out);
+            }
+            Stmt::While { body, .. } => js_collect_old_stmts(body, out),
+            Stmt::ForCounted(cf) => js_collect_old_stmts(&cf.body, out),
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    js_collect_old_stmts(&a.body, out);
+                }
+                js_collect_old_stmts(default_body, out);
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, b) in arms {
+                    js_collect_old_stmts(b, out);
+                }
+                js_collect_old_stmts(default_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn js_collect_old_expr<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Expr)>) {
+    match &e.kind {
+        ExprKind::Old(inner) => out.push((std::ptr::from_ref(e) as usize, inner)),
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IndexGet {
+            buf: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabAtField {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabRowRev {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::BinaryRead {
+            buf: left,
+            offset: right,
+            ..
+        } => {
+            js_collect_old_expr(left, out);
+            js_collect_old_expr(right, out);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg } => js_collect_old_expr(arg, out),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            js_collect_old_expr(cond, out);
+            js_collect_old_expr(then_expr, out);
+            js_collect_old_expr(else_expr, out);
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            js_collect_old_expr(lo, out);
+            js_collect_old_expr(hi, out);
+            js_collect_old_expr(body, out);
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. } => {
+            for a in args {
+                js_collect_old_expr(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
+    let _ = write!(out, "new {}([", data.ta_kind().js_name());
+    match data {
+        ConstTableData::F64(vals) => {
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{v:?}");
+            }
+        }
+        ConstTableData::F32(vals) => {
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{:?}", *v as f64);
+            }
+        }
+        ConstTableData::I32(vals) => {
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{v}");
+            }
+        }
+        ConstTableData::U32(vals) => {
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{v}");
+            }
+        }
+        ConstTableData::U8(vals) => {
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{v}");
+            }
+        }
+    }
+    out.push_str("])");
 }

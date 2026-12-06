@@ -8,10 +8,12 @@
 //! @ref LLP 0017#summary — Ibex TS compiler architecture
 
 pub mod certify;
+mod certify_alias;
 mod certify_scan;
 pub mod check;
 mod check_call;
 mod check_expr;
+mod check_spec;
 mod check_stmt;
 mod check_v02;
 pub mod diag;
@@ -25,11 +27,15 @@ pub mod emit_kt;
 pub mod emit_rs;
 pub mod emit_seam;
 pub mod emit_swift;
+pub mod falsify;
 pub mod ir;
 pub mod module_link;
 mod monomorph;
 pub mod trap;
 pub mod types;
+pub mod verify_dbm;
+pub mod verify_t1;
+mod verify_t1_eval;
 
 pub use certify::{CertReport, FnCertEntry, LoopCertEntry, certify_module};
 pub use check::check_source;
@@ -47,7 +53,8 @@ pub use emit_kt::{emit_jni_c, emit_kt, emit_proguard};
 pub use emit_rs::{emit_dts, emit_rs, module_content_hash, module_content_hash_v2};
 pub use emit_seam::{SeamEmitOptions, emit_seam_js, emit_seam_js_with_meta, emit_seam_rs, emit_seam_rs_with_opts};
 pub use emit_swift::{emit_modulemap, emit_swift};
-pub use ir::Module;
+pub use falsify::{FalsifyFinding, FalsifyOptions, FalsifyReport, FindingKind, falsify_module};
+pub use ir::{ContractMode, Module};
 pub use module_link::{LinkedSource, link_module_path};
 pub use trap::{
     IBX_EMITTER_VERSION, IBX_SEAM_ABI_VERSION, IbxTrapCode, check_embeddable_module,
@@ -55,6 +62,7 @@ pub use trap::{
     to_pascal_case,
 };
 pub use types::IBEX_TS_PRELUDE_DTS;
+pub use verify_t1::{LoopWitness, ObligationRecord, ObligationStatus, VerifyT1Summary};
 
 /// Result of checking and certifying an `.ibx.ts` module.
 #[derive(Debug)]
@@ -117,6 +125,7 @@ pub fn compile_to_ibc(
         &JsEmitOptions {
             esm_exports: false,
             emit_runner,
+            ..Default::default()
         },
     );
     let opts = ibex_compile::CompileOptions {
@@ -142,3 +151,5 @@ mod tests;
 mod v02_tests;
 #[cfg(test)]
 mod v03_mobile_tests;
+#[cfg(test)]
+mod v05_verify_tests;

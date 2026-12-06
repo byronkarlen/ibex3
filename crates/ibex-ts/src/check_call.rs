@@ -113,11 +113,17 @@ impl Checker {
         };
         let cname = callee_id.name.as_str();
 
-        // Scalar conversions: `i32(x)`, `u32(x)`, `f64(x)`
-        if matches!(cname, "i32" | "u32" | "f64") {
+        // Executable specification intrinsics: `old(e)`, `result()`, `forall(...)`, `exists(...)`
+        if let Some(spec_e) = self.try_check_spec_expr(c, expected, ctx) {
+            return spec_e;
+        }
+
+        // Scalar conversions: `i32(x)`, `u32(x)`, `i53(x)`, `f64(x)`
+        if matches!(cname, "i32" | "u32" | "i53" | "f64") {
             let to = match cname {
                 "i32" => Ty::I32,
                 "u32" => Ty::U32,
+                "i53" => Ty::I53,
                 _ => Ty::F64,
             };
             if c.arguments.len() != 1 {
@@ -166,12 +172,14 @@ impl Checker {
             };
         }
 
-        // Explicit 32-bit integer division / modulo: `idiv`, `udiv`, `imod`, `umod`
+        // Explicit 32-bit integer division / modulo: `idiv`, `udiv`, `imod`, `umod`, `checkedDiv`, `checkedMod`
         if let Some((div_op, operand_ty)) = match cname {
             "idiv" => Some((IntDivOp::Idiv, Ty::I32)),
             "udiv" => Some((IntDivOp::Udiv, Ty::U32)),
             "imod" => Some((IntDivOp::Imod, Ty::I32)),
             "umod" => Some((IntDivOp::Umod, Ty::U32)),
+            "checkedDiv" => Some((IntDivOp::CheckedIdiv, Ty::I32)),
+            "checkedMod" => Some((IntDivOp::CheckedImod, Ty::I32)),
             _ => None,
         } {
             if c.arguments.len() != 2 {
@@ -195,6 +203,33 @@ impl Checker {
                     op: div_op,
                     left: Box::new(left),
                     right: Box::new(right),
+                    unchecked: false,
+                },
+            };
+        }
+
+        // IEEE-754 totalOrder comparison: `f64TotalCmp(a, b): i32`
+        if cname == "f64TotalCmp" {
+            if c.arguments.len() != 2 {
+                self.diags.error(
+                    "IBX1010",
+                    span,
+                    "`f64TotalCmp(a, b)` expects exactly 2 `f64` arguments",
+                    "Compares two doubles under IEEE-754 totalOrder (-0 < +0, canonical NaN > +Infinity).",
+                    "Call `f64TotalCmp(a, b)`.",
+                );
+                return err_expr(span);
+            }
+            let a = self.check_arg(&c.arguments[0], Some(Ty::F64), ctx);
+            let b = self.check_arg(&c.arguments[1], Some(Ty::F64), ctx);
+            self.expect_type(Ty::F64, a.ty, a.span, "f64TotalCmp");
+            self.expect_type(Ty::F64, b.ty, b.span, "f64TotalCmp");
+            return Expr {
+                ty: Ty::I32,
+                span,
+                kind: ExprKind::Math {
+                    op: MathOp::F64TotalCmp,
+                    args: vec![a, b],
                 },
             };
         }

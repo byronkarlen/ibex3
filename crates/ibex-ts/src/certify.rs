@@ -12,10 +12,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::diag::{DiagBag, Diagnostic, push_json_str};
+use crate::certify_alias::{BufRoot, analyze_module_aliasing_and_effects, roots_disjoint_in_caller};
 use crate::certify_scan::*;
+use crate::diag::{DiagBag, Diagnostic, push_json_str};
 use crate::ir::*;
+use crate::trap::compute_recursive_fns;
 use crate::types::{FnId, Ty};
+use crate::verify_t1::{LoopWitness, ObligationRecord, ObligationStatus, verify_module_t1};
 
 #[derive(Clone, Debug)]
 pub struct LoopCertEntry {
@@ -54,6 +57,9 @@ pub struct CertReport {
     pub filename: String,
     pub certified_ok: bool,
     pub functions: Vec<FnCertEntry>,
+    pub obligations: Vec<ObligationRecord>,
+    pub loop_witnesses: Vec<LoopWitness>,
+    pub vacuity_checked: bool,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -101,6 +107,32 @@ impl CertReport {
             for n in &f.notes {
                 let _ = writeln!(out, "    note: {n}");
             }
+        }
+        let proved_count = self
+            .obligations
+            .iter()
+            .filter(|o| o.status == ObligationStatus::Proved)
+            .count();
+        let residual_count = self
+            .obligations
+            .iter()
+            .filter(|o| o.status == ObligationStatus::Residual)
+            .count();
+        let refuted_count = self
+            .obligations
+            .iter()
+            .filter(|o| o.status == ObligationStatus::Refuted)
+            .count();
+        if !self.obligations.is_empty() || !self.loop_witnesses.is_empty() {
+            let _ = writeln!(
+                out,
+                "  verify-t1: proved={} residual={} refuted={} loop-witnesses={} vacuity={}",
+                proved_count,
+                residual_count,
+                refuted_count,
+                self.loop_witnesses.len(),
+                yes_no(self.vacuity_checked),
+            );
         }
         for d in &self.diagnostics {
             let _ = writeln!(out, "{}", d.format_human());
@@ -165,6 +197,51 @@ impl CertReport {
                     out.push(',');
                 }
                 push_json_str(&mut out, n);
+            }
+            out.push_str("]}");
+        }
+        out.push_str("],\"certVersion\":2,\"vacuityChecked\":");
+        let _ = write!(out, "{},\"obligations\":[", self.vacuity_checked);
+        for (i, o) in self.obligations.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            push_json_str(&mut out, &o.id);
+            out.push_str(",\"fn\":");
+            push_json_str(&mut out, &o.fn_name);
+            out.push_str(",\"kind\":");
+            push_json_str(&mut out, o.kind);
+            let _ = write!(
+                out,
+                ",\"line\":{},\"col\":{},\"status\":\"{}\",\"tier\":\"{}\",\"witnessHash\":",
+                o.line,
+                o.col,
+                o.status.as_str(),
+                o.tier
+            );
+            push_json_str(&mut out, &o.witness_hash);
+            out.push_str(",\"label\":");
+            push_json_str(&mut out, &o.label);
+            out.push('}');
+        }
+        out.push_str("],\"loopWitnesses\":[");
+        for (i, w) in self.loop_witnesses.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"fn\":");
+            push_json_str(&mut out, &w.fn_name);
+            let _ = write!(
+                out,
+                ",\"line\":{},\"col\":{},\"checked\":{},\"decreasesProved\":{},\"invariants\":[",
+                w.line, w.col, w.checked, w.decreases_proved
+            );
+            for (ii, inv) in w.invariants.iter().enumerate() {
+                if ii > 0 {
+                    out.push(',');
+                }
+                push_json_str(&mut out, inv);
             }
             out.push_str("]}");
         }
@@ -237,9 +314,21 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         }
     }
 
+    // Step 1b: Interprocedural exclusivity propagation (G6), readonly/aliasing call checks, and effects.
+    let alias_effects = analyze_module_aliasing_and_effects(
+        module,
+        &direct_calls,
+        &mut written_params,
+        &mut param_forwards,
+        &mut diags,
+    );
+    let recursive_fns = compute_recursive_fns(module);
+    let module_has_mut_global = module.globals.iter().any(|g| !g.is_const);
+
     // Step 2: Analyze every function and every counted loop, mutating `TypedIR` to mark
     // proven-safe `unchecked = true` indexing, entry exclusivity checks, and `LoopCert` guards.
     let global_tys: Vec<Ty> = module.globals.iter().map(|g| g.ty).collect();
+    let global_is_const: Vec<bool> = module.globals.iter().map(|g| g.is_const).collect();
     let mut fn_entries = Vec::with_capacity(nf);
 
     for i in 0..nf {
@@ -253,42 +342,23 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             fn_notes.push("allocates buffer (`new TypedArray` / `new ValueArray` / `.push`) directly or via callee".into());
         }
 
-        // Compute entry-checked `&mut` exclusivity pairs on exported kernels (LLP 0017.001 §2.2):
-        // every written `TypedArray` parameter must not overlap ANY other buffer parameter in byte range.
-        let mut entry_exclusivity_pairs = Vec::new();
-        if func.exported {
-            let buf_params: Vec<(usize, LocalId, Ty)> = func
-                .params
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, &lid)| {
-                    let ty = local_tys[lid.0 as usize];
-                    ty.is_buffer().then_some((idx, lid, ty))
-                })
-                .collect();
-            for &(m_idx, m_lid, m_ty) in &buf_params {
-                if matches!(m_ty, Ty::TypedArray(_)) && written_params[i][m_idx] {
-                    for &(_, o_lid, _) in &buf_params {
-                        if o_lid == m_lid {
-                            continue;
-                        }
-                        let pair = if m_lid < o_lid { (m_lid, o_lid) } else { (o_lid, m_lid) };
-                        if !entry_exclusivity_pairs.contains(&pair) {
-                            entry_exclusivity_pairs.push(pair);
-                        }
-                    }
-                }
-            }
-        }
+        let entry_exclusivity_pairs = alias_effects.entry_exclusivity[i].clone();
+        let guaranteed_disjoint_pairs = alias_effects.guaranteed_disjoint[i].clone();
+        let disjoint_set: BTreeSet<(LocalId, LocalId)> =
+            guaranteed_disjoint_pairs.iter().copied().collect();
         func.entry_exclusivity_pairs = entry_exclusivity_pairs.clone();
+        func.guaranteed_disjoint_pairs = guaranteed_disjoint_pairs;
         func.written_params = written_params[i].clone();
 
         certify_stmts(
             &mut func.body,
             &local_tys,
             &global_tys,
+            &global_is_const,
             &may_alloc,
-            &entry_exclusivity_pairs,
+            &alias_effects.impure,
+            &disjoint_set,
+            &alias_effects.fn_roots[i],
             &mut loops,
             &mut diags,
             strict,
@@ -297,6 +367,43 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         let all_loops_bounds = loops.iter().all(|l| l.bounds_eliminated);
         let all_loops_disjoint = loops.iter().all(|l| l.disjoint_buffers);
         let fn_req = func.req;
+
+        if fn_req.no_mutable_global && module_has_mut_global {
+            diags.error(
+                "IBX2009",
+                func.span,
+                format!("Function `{}` failed `no-mutable-global` certification", func.name),
+                "Module declares a non-`const` top-level global variable (`let`), breaking stateless re-entrancy.",
+                "Replace mutable module globals with explicit `InOut<T>` parameters or `const` tables.",
+            );
+        }
+        if fn_req.bit_exact && alias_effects.non_bit_exact[i] {
+            diags.error(
+                "IBX2006",
+                func.span,
+                format!("Function `{}` failed `bit-exact` certification", func.name),
+                "Function transitively calls libm transcendentals (`Math.sin/cos/tan/exp/log/pow`), whose last ULP varies across platforms.",
+                "Restrict `bit-exact` kernels to IEEE-754 `+ - * / sqrt floor ceil trunc abs min max fround` and integer ops.",
+            );
+        }
+        if fn_req.pure && alias_effects.impure[i] {
+            diags.error(
+                "IBX2008",
+                func.span,
+                format!("Function `{}` failed `pure` certification", func.name),
+                "Pure functions cannot mutate buffer parameters, read/write mutable globals, or call `console.log`.",
+                "Remove buffer writes, mutable global accesses, and printing from `pure` functions.",
+            );
+        }
+        if fn_req.total && recursive_fns[i] {
+            diags.error(
+                "IBX2007",
+                func.span,
+                format!("Function `{}` failed `total` certification (recursion)", func.name),
+                "Recursive functions are not statically proven terminating under `total`.",
+                "Rewrite recursively-defined algorithms iteratively with bounded counted `for` or `while` with `decreases(...)`.",
+            );
+        }
 
         // Mandatory pure-2A export safety: every `export function` MUST be transitively `no-alloc` (LLP 0017.001 §2.1).
         if (func.exported || fn_req.no_alloc || strict) && !fn_no_alloc {
@@ -310,15 +417,6 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
                 },
                 "Exported Ibex TS kernels must be strictly `no-alloc` (zero `new TypedArray`/`new ValueArray`/`.push` in transitive callees) to guarantee leak-free host-owned memory safety.",
                 "Pre-allocate caller-owned `TypedArray` buffers outside the kernel and pass them as parameters (keep test harnesses non-exported).",
-            );
-        }
-        if fn_req.bounds_eliminated && !all_loops_bounds {
-            diags.error(
-                "IBX2002",
-                func.span,
-                format!("Function `{}` failed `bounds-eliminated` certification on one or more loops", func.name),
-                "A loop inside this function indexes a buffer with an expression not statically proven within `0..len`.",
-                "Use a canonical `for (let i = 0; i < buf.length; i++)` loop indexing `buf[i]` without mutating `i` or resizing `buf`.",
             );
         }
         if fn_req.disjoint_buffers && !all_loops_disjoint {
@@ -356,12 +454,136 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         });
     }
 
+    // Step 3: Run pure-Rust Tier 1 relational verifier (DBM + independent loop witness checker)
+    // to discharge general bounds checks, `i53` overflow, checked div/mod, and contracts!
+    let t1 = verify_module_t1(module, &mut diags);
+
+    // Step 4: Refresh `bounds_eliminated`, `tier`, and enforce `IBX2002` / `IBX2007` after Tier 1.
+    for (i, func) in module.functions.iter().enumerate() {
+        let entry = &mut fn_entries[i];
+        let mut loop_idx = 0usize;
+        refresh_loop_bounds_post_t1(&func.body, &mut entry.loops, &mut loop_idx, &mut diags);
+        let fn_checked_remaining = has_any_checked_indexing_stmts(&func.body);
+        entry.bounds_eliminated =
+            !fn_checked_remaining && entry.loops.iter().all(|l| l.bounds_eliminated);
+        entry.tier = if entry.no_alloc && entry.bounds_eliminated && entry.disjoint_buffers {
+            "T0"
+        } else {
+            "T1"
+        };
+        if func.req.bounds_eliminated && !entry.bounds_eliminated {
+            diags.error(
+                "IBX2002",
+                func.span,
+                format!("Function `{}` failed `bounds-eliminated` certification on one or more loops", func.name),
+                "A loop or expression inside this function indexes a buffer not statically proven within `0..len`.",
+                "Use a canonical counted `for` loop or add relational bounds / `requires(...)`.",
+            );
+        }
+        if func.req.total && !recursive_fns[i] && t1.fn_unproved_while[i] {
+            diags.error(
+                "IBX2007",
+                func.span,
+                format!("Function `{}` failed `total` certification (unproven `while` termination)", func.name),
+                "A `while` loop lacks a Tier-1-verified `decreases(...)` termination measure.",
+                "Add `decreases(hi - lo)` (or rewrite as a bounded counted `for` loop).",
+            );
+        }
+    }
+
     let certified_ok = !diags.has_errors();
     CertReport {
         filename: module.filename.clone(),
         certified_ok,
         functions: fn_entries,
+        obligations: t1.obligations,
+        loop_witnesses: t1.loop_witnesses,
+        vacuity_checked: t1.vacuity_checked,
         diagnostics: diags.into_vec(),
+    }
+}
+
+fn refresh_loop_bounds_post_t1(
+    stmts: &[Stmt],
+    loops: &mut [LoopCertEntry],
+    cursor: &mut usize,
+    diags: &mut DiagBag,
+) {
+    for s in stmts {
+        match s {
+            Stmt::ForCounted(cf) => {
+                let my_idx = *cursor;
+                *cursor += 1;
+                let still_checked = has_any_checked_indexing_stmts(&cf.body);
+                let ok = !still_checked;
+                if let Some(le) = loops.get_mut(my_idx) {
+                    le.bounds_eliminated = ok;
+                    if ok {
+                        le.notes.retain(|n| !n.contains("not statically proven in bounds"));
+                    }
+                }
+                if cf.req.bounds_eliminated && !ok {
+                    diags.error(
+                        "IBX2002",
+                        cf.span,
+                        "Counted `for` loop failed `bounds-eliminated` certification",
+                        "Residual dynamic bounds check remains after T0 + T1 relational verification.",
+                        "Ensure indices are bounded by loop induction variables or DBM-provable invariants.",
+                    );
+                }
+                refresh_loop_bounds_post_t1(&cf.body, loops, cursor, diags);
+            }
+            Stmt::While { body, req, span, .. } => {
+                let my_idx = *cursor;
+                // NOTE: certify_stmts pushed child loops BEFORE the While entry itself!
+                refresh_loop_bounds_post_t1(body, loops, cursor, diags);
+                let while_idx = *cursor;
+                *cursor += 1;
+                let _ = my_idx;
+                let still_checked = has_any_checked_indexing_stmts(body);
+                let ok = !still_checked;
+                if let Some(le) = loops.get_mut(while_idx) {
+                    le.bounds_eliminated = ok;
+                    if ok {
+                        le.notes.retain(|n| !n.contains("per-access bounds checks"));
+                    }
+                }
+                if req.bounds_eliminated && !ok {
+                    diags.error(
+                        "IBX2002",
+                        *span,
+                        "`while` loop failed `bounds-eliminated` certification",
+                        "Residual dynamic bounds check remains in `while` loop after T1 relational verification.",
+                        "Strengthen loop bounds or rewrite as a canonical counted `for` loop.",
+                    );
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                refresh_loop_bounds_post_t1(then_body, loops, cursor, diags);
+                refresh_loop_bounds_post_t1(else_body, loops, cursor, diags);
+            }
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    refresh_loop_bounds_post_t1(&a.body, loops, cursor, diags);
+                }
+                refresh_loop_bounds_post_t1(default_body, loops, cursor, diags);
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, b) in arms {
+                    refresh_loop_bounds_post_t1(b, loops, cursor, diags);
+                }
+                refresh_loop_bounds_post_t1(default_body, loops, cursor, diags);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -370,8 +592,11 @@ fn certify_stmts(
     stmts: &mut [Stmt],
     local_tys: &[Ty],
     global_tys: &[Ty],
+    global_is_const: &[bool],
     may_alloc: &[bool],
-    entry_exclusivity: &[(LocalId, LocalId)],
+    impure_fns: &[bool],
+    disjoint_set: &BTreeSet<(LocalId, LocalId)>,
+    fn_roots: &BTreeMap<LocalId, BufRoot>,
     loops: &mut Vec<LoopCertEntry>,
     diags: &mut DiagBag,
     strict: bool,
@@ -383,8 +608,11 @@ fn certify_stmts(
                     cf,
                     local_tys,
                     global_tys,
+                    global_is_const,
                     may_alloc,
-                    entry_exclusivity,
+                    impure_fns,
+                    disjoint_set,
+                    fn_roots,
                     loops,
                     diags,
                     strict,
@@ -400,8 +628,11 @@ fn certify_stmts(
                     body,
                     local_tys,
                     global_tys,
+                    global_is_const,
                     may_alloc,
-                    entry_exclusivity,
+                    impure_fns,
+                    disjoint_set,
+                    fn_roots,
                     loops,
                     diags,
                     strict,
@@ -422,15 +653,6 @@ fn certify_stmts(
                         "`while` loop failed `no-alloc` certification",
                         "Heap allocation inside loop causes allocator overhead.",
                         "Hoist buffer allocations outside the loop.",
-                    );
-                }
-                if req.bounds_eliminated && !loop_bounds_elim {
-                    diags.error(
-                        "IBX2002",
-                        *span,
-                        "`while` loop cannot certify `bounds-eliminated`",
-                        "Bounds elimination requires a canonical counted `for` loop with static induction bounds.",
-                        "Rewrite as `for (let i = 0; i < buf.length; i++)`.",
                     );
                 }
                 loops.push(LoopCertEntry {
@@ -455,8 +677,11 @@ fn certify_stmts(
                     then_body,
                     local_tys,
                     global_tys,
+                    global_is_const,
                     may_alloc,
-                    entry_exclusivity,
+                    impure_fns,
+                    disjoint_set,
+                    fn_roots,
                     loops,
                     diags,
                     strict,
@@ -465,8 +690,11 @@ fn certify_stmts(
                     else_body,
                     local_tys,
                     global_tys,
+                    global_is_const,
                     may_alloc,
-                    entry_exclusivity,
+                    impure_fns,
+                    disjoint_set,
+                    fn_roots,
                     loops,
                     diags,
                     strict,
@@ -480,8 +708,11 @@ fn certify_stmts(
                         &mut a.body,
                         local_tys,
                         global_tys,
+                        global_is_const,
                         may_alloc,
-                        entry_exclusivity,
+                        impure_fns,
+                        disjoint_set,
+                        fn_roots,
                         loops,
                         diags,
                         strict,
@@ -491,8 +722,11 @@ fn certify_stmts(
                     default_body,
                     local_tys,
                     global_tys,
+                    global_is_const,
                     may_alloc,
-                    entry_exclusivity,
+                    impure_fns,
+                    disjoint_set,
+                    fn_roots,
                     loops,
                     diags,
                     strict,
@@ -506,8 +740,11 @@ fn certify_stmts(
                         b,
                         local_tys,
                         global_tys,
+                        global_is_const,
                         may_alloc,
-                        entry_exclusivity,
+                        impure_fns,
+                        disjoint_set,
+                        fn_roots,
                         loops,
                         diags,
                         strict,
@@ -517,8 +754,11 @@ fn certify_stmts(
                     default_body,
                     local_tys,
                     global_tys,
+                    global_is_const,
                     may_alloc,
-                    entry_exclusivity,
+                    impure_fns,
+                    disjoint_set,
+                    fn_roots,
                     loops,
                     diags,
                     strict,
@@ -534,8 +774,11 @@ fn certify_counted_for(
     cf: &mut CountedFor,
     local_tys: &[Ty],
     global_tys: &[Ty],
+    global_is_const: &[bool],
     may_alloc: &[bool],
-    entry_exclusivity: &[(LocalId, LocalId)],
+    impure_fns: &[bool],
+    disjoint_set: &BTreeSet<(LocalId, LocalId)>,
+    fn_roots: &BTreeMap<LocalId, BufRoot>,
     loops: &mut Vec<LoopCertEntry>,
     diags: &mut DiagBag,
     strict: bool,
@@ -634,8 +877,11 @@ fn certify_counted_for(
         &mut cf.body,
         local_tys,
         global_tys,
+        global_is_const,
         may_alloc,
-        entry_exclusivity,
+        impure_fns,
+        disjoint_set,
+        fn_roots,
         &mut child_loops,
         diags,
         strict,
@@ -659,9 +905,10 @@ fn certify_counted_for(
         BufRef::Global(_) => !pushed_bufs.contains(b),
     });
 
+    let calls_all_pure = calls.iter().all(|c| !impure_fns[c.0 as usize]);
     let disjoint_buffers = if written_bufs.is_empty() {
         true
-    } else if all_loop_invariant && calls.is_empty() {
+    } else if all_loop_invariant && calls_all_pure {
         for &w in &written_bufs {
             let w_ty = buf_ty(w, local_tys, global_tys);
             if matches!(w_ty, Ty::TypedArray(_)) {
@@ -672,13 +919,20 @@ fn certify_counted_for(
                     continue;
                 }
                 let o_ty = buf_ty(other, local_tys, global_tys);
-                let already_entry_guarded = match (w, other) {
-                    (BufRef::Local(a), BufRef::Local(b)) => {
-                        let p = if a < b { (a, b) } else { (b, a) };
-                        entry_exclusivity.contains(&p)
+                let buf_root = |br: BufRef| -> Option<BufRoot> {
+                    match br {
+                        BufRef::Local(l) => fn_roots.get(&l).copied(),
+                        BufRef::Global(g) => {
+                            if global_is_const[g.0 as usize] {
+                                Some(BufRoot::ConstGlobal(g))
+                            } else {
+                                Some(BufRoot::MutGlobal(g))
+                            }
+                        }
                     }
-                    _ => false,
                 };
+                let already_entry_guarded =
+                    roots_disjoint_in_caller(buf_root(w), buf_root(other), disjoint_set);
                 if !already_entry_guarded && buffers_may_alias(w_ty, o_ty) {
                     let pair = if w < other { (w, other) } else { (other, w) };
                     if !alias_guard_pairs.contains(&pair) {
@@ -698,6 +952,7 @@ fn certify_counted_for(
         false
     };
 
+    let hoisted_guard_proved = vec![false; hoisted_bufs.len()];
     cf.cert = LoopCert {
         bounds_eliminated,
         no_alloc,
@@ -706,6 +961,7 @@ fn certify_counted_for(
         no_vm_boundary: true,
         hoisted_bufs: hoisted_bufs.clone(),
         hoisted_max_off,
+        hoisted_guard_proved,
         alias_guard_pairs: alias_guard_pairs.clone(),
         restrict_bufs,
     };
@@ -717,15 +973,6 @@ fn certify_counted_for(
             "Counted `for` loop failed `no-alloc` certification",
             "Heap allocation inside a hot loop adds allocator overhead.",
             "Move buffer allocations before the loop.",
-        );
-    }
-    if cf.req.bounds_eliminated && !bounds_eliminated {
-        diags.error(
-            "IBX2002",
-            cf.span,
-            "Counted `for` loop failed `bounds-eliminated` certification",
-            notes.join("; "),
-            "Ensure `init >= 0`, `step > 0`, index strictly with the induction variable `i`, and do not modify `i` or push to indexed buffers inside the loop.",
         );
     }
     if cf.req.disjoint_buffers && !disjoint_buffers {

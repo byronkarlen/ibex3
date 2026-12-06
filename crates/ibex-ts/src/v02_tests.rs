@@ -47,6 +47,7 @@ fn run_4arm_parity(name: &str, src: &str, expected: &str) {
         &JsEmitOptions {
             esm_exports: false,
             emit_runner: true,
+            ..Default::default()
         },
     );
     std::fs::write(&js_path, &js_src).expect("write js");

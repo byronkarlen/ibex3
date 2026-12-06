@@ -309,6 +309,7 @@ export function runBurst(heights: Float64Array, sums: Float64Array, base: i32): 
         symbol_prefix: String::new(),
         fast_build: false,
         ubsan: false,
+        ..Default::default()
     };
     let pb_dylib = std::env::temp_dir().join(format!("ibx_pair_b_{}.dylib", std::process::id()));
     let st_dylib = std::env::temp_dir().join(format!("ibx_sumtree_{}.dylib", std::process::id()));

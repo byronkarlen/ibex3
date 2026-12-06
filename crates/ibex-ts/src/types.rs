@@ -179,13 +179,27 @@ impl ValueElem {
     }
 }
 
-/// Core Ibex TS v0.1 type representation (compact copyable value, zero Rc/Box).
+/// Parameter ownership/aliasing mode (`LLP 0017.005` §4.1 FDAVS).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ParamMode {
+    /// Read-only input (`Readonly<T>`, `In<T>`, scalars, `SlabView`, `BytesView`, `StrSlice`).
+    #[default]
+    In,
+    /// Write-before-read output buffer (`Out<T>`).
+    Out,
+    /// Read-modify-write buffer (`InOut<T>` or unqualified writable `TypedArray`).
+    InOut,
+}
+
+/// Core Ibex TS type representation (compact copyable value, zero Rc/Box).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Ty {
     Void,
     Bool,
     I32,
     U32,
+    /// Exact signed 53-bit integer `[-(2^53-1), 2^53-1]`: exact JS `number`, C11 `int64_t`, SMT `QF_LIA`.
+    I53,
     F64,
     /// Flat acyclic POD `Value<T>` struct.
     Struct(StructId),
@@ -210,24 +224,24 @@ pub enum Ty {
 impl Ty {
     #[inline]
     pub const fn is_numeric(self) -> bool {
-        matches!(self, Self::I32 | Self::U32 | Self::F64)
+        matches!(self, Self::I32 | Self::U32 | Self::I53 | Self::F64)
     }
 
     #[inline]
     pub const fn is_int(self) -> bool {
-        matches!(self, Self::I32 | Self::U32)
+        matches!(self, Self::I32 | Self::U32 | Self::I53)
     }
 
     #[inline]
     pub const fn is_scalar(self) -> bool {
-        matches!(self, Self::Bool | Self::I32 | Self::U32 | Self::F64)
+        matches!(self, Self::Bool | Self::I32 | Self::U32 | Self::I53 | Self::F64)
     }
 
     #[inline]
     pub const fn is_pod(self) -> bool {
         matches!(
             self,
-            Self::Bool | Self::I32 | Self::U32 | Self::F64 | Self::Struct(_) | Self::Union(_)
+            Self::Bool | Self::I32 | Self::U32 | Self::I53 | Self::F64 | Self::Struct(_) | Self::Union(_)
         )
     }
 
@@ -265,6 +279,7 @@ impl Ty {
             Self::Bool
                 | Self::I32
                 | Self::U32
+                | Self::I53
                 | Self::F64
                 | Self::TypedArray(_)
                 | Self::BytesView
@@ -280,7 +295,7 @@ impl Ty {
     pub const fn is_export_return(self) -> bool {
         matches!(
             self,
-            Self::Void | Self::Bool | Self::I32 | Self::U32 | Self::F64 | Self::Error
+            Self::Void | Self::Bool | Self::I32 | Self::U32 | Self::I53 | Self::F64 | Self::Error
         )
     }
 
@@ -290,6 +305,7 @@ impl Ty {
             Self::Bool => "boolean".into(),
             Self::I32 => "i32".into(),
             Self::U32 => "u32".into(),
+            Self::I53 => "i53".into(),
             Self::F64 => "f64".into(),
             Self::Struct(id) => arena.struct_def(id).name.clone(),
             Self::Union(id) => arena.union_def(id).name.clone(),
@@ -447,7 +463,7 @@ impl TypeArena {
             Ty::Void | Ty::Error => (0, 1),
             Ty::Bool => (1, 1),
             Ty::I32 | Ty::U32 => (4, 4),
-            Ty::F64 => (8, 8),
+            Ty::I53 | Ty::F64 => (8, 8),
             Ty::Struct(id) => {
                 let s = self.struct_def(id);
                 (s.c_size, s.c_align)
@@ -624,7 +640,11 @@ pub const IBEX_TS_PRELUDE_DTS: &str = r#"// Ibex TS (*.ibx.ts) ambient editor pr
 
 type i32 = number;
 type u32 = number;
+type i53 = number;
 type f64 = number;
+type In<T> = Readonly<T>;
+type Out<T> = T;
+type InOut<T> = T;
 
 /** Flat, acyclic, deeply readonly POD value record (#[repr(C)]-compatible). */
 type Value<T extends Record<string, unknown>> = Readonly<T>;
@@ -661,12 +681,27 @@ interface StrSlice {
 /** Checked scalar conversions & explicit 32-bit integer division/modulo. */
 declare function i32(x: number): i32;
 declare function u32(x: number): u32;
+declare function i53(x: number): i53;
 declare function f64(x: number): f64;
 declare function idiv(a: i32, b: i32): i32;
 declare function udiv(a: u32, b: u32): u32;
 declare function imod(a: i32, b: i32): i32;
 declare function umod(a: u32, b: u32): u32;
+declare function checkedDiv(a: i32, b: i32): i32;
+declare function checkedMod(a: i32, b: i32): i32;
+declare function f64TotalCmp(a: f64, b: f64): i32;
 declare function openSlab<Row>(buf: Uint8Array | BytesView | ArrayBuffer): SlabView<Row>;
+
+/** Executable valid-TS specification intrinsics (LLP 0017.005; checked in --contracts=check, erased in release). */
+declare function requires(cond: boolean, label?: string): void;
+declare function ensures(cond: boolean, label?: string): void;
+declare function invariant(cond: boolean, label?: string): void;
+declare function decreases(measure: i32 | u32 | i53): void;
+declare function assert(cond: boolean, label?: string): void;
+declare function old<T>(expr: T): T;
+declare function result<T = i32>(): T;
+declare function forall(lo: i32, hi: i32, pred: (i: i32) => boolean): boolean;
+declare function exists(lo: i32, hi: i32, pred: (i: i32) => boolean): boolean;
 
 /** Compile-time UTF-8 byte literals & zero-allocation UTF-8 byte-slice intrinsics. */
 declare function bytes(literal: string): StrSlice;

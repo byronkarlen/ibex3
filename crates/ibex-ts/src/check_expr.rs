@@ -42,6 +42,9 @@ impl Checker {
                     });
                     return;
                 }
+                if self.try_check_contract_stmt(c, ctx, out) {
+                    return;
+                }
                 if self.try_check_binary_write_stmt(c, ctx, out) {
                     return;
                 }
@@ -158,6 +161,16 @@ impl Checker {
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
                 let buf = self.check_expr(&m.object, None, ctx);
+                if self.is_readonly_buf(&buf, ctx) {
+                    self.diags.error(
+                        "IBX1040",
+                        m.span.start,
+                        "Cannot mutate read-only (`Readonly<T>` / `In<T>` / `ConstTable`) buffer",
+                        "FDAVS forbids mutating read-only buffers so frames are syntactically determined by parameter modes (LLP 0017.005 G5).",
+                        "Pass an `Out<T>` or `InOut<T>` mutable buffer parameter instead.",
+                    );
+                    return;
+                }
                 let elem_ty = match buf.ty {
                     Ty::TypedArray(k) => k.elem_ty(),
                     Ty::ValueArray(elem) => elem.ty(),
@@ -332,6 +345,16 @@ impl Checker {
                         span,
                         kind: ExprKind::LitU32(v as u32),
                     },
+                    Some(Ty::I53)
+                        if v.fract() == 0.0
+                            && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&v) =>
+                    {
+                        Expr {
+                            ty: Ty::I53,
+                            span,
+                            kind: ExprKind::LitI53(v as i64),
+                        }
+                    }
                     _ => Expr {
                         ty: Ty::F64,
                         span,
@@ -846,7 +869,42 @@ impl Checker {
             }
         }
 
+        if op == BinOp::Mul && matches!(left.ty, Ty::I32 | Ty::U32) && ctx.fn_req.erased_ts_exact {
+            let ls = b.left.span();
+            let rs = b.right.span();
+            if let (Some(l_src), Some(r_src)) = (
+                self.src.get(ls.start as usize..ls.end as usize),
+                self.src.get(rs.start as usize..rs.end as usize),
+            ) {
+                self.diags.error_with_edit(
+                    "IBX1041",
+                    span,
+                    "Bare `*` on `i32`/`u32` diverges from erased TypeScript when `|a * b| >= 2^53` (LLP 0017.005 G1)",
+                    "Ordinary JavaScript evaluates `(a * b) | 0` via binary64 rounding before truncating, whereas wrapping 32-bit multiplication is exact mod 2^32.",
+                    format!("Use explicit `Math.imul({l_src}, {r_src})` (or `i53` exact arithmetic)."),
+                    TextEdit {
+                        start: b.span.start,
+                        end: b.span.end,
+                        replacement: if left.ty == Ty::U32 {
+                            format!("(Math.imul({l_src}, {r_src}) >>> 0)")
+                        } else {
+                            format!("Math.imul({l_src}, {r_src})")
+                        },
+                    },
+                );
+                return err_expr(span);
+            }
+        }
+
         self.check_bin_op(op, left, right, span)
+    }
+
+    pub(crate) fn is_readonly_buf(&self, buf: &Expr, ctx: &FnCtx) -> bool {
+        match buf.kind {
+            ExprKind::Local(lid) => ctx.local(lid).is_readonly,
+            ExprKind::Global(gid) => self.globals[gid.0 as usize].is_readonly,
+            _ => false,
+        }
     }
 
     pub(crate) fn check_bin_op(&mut self, op: BinOp, left: Expr, right: Expr, span: u32) -> Expr {
@@ -958,6 +1016,18 @@ impl Checker {
         } else {
             left.ty
         };
+        if res_ty == Ty::I53 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+            return Expr {
+                ty: Ty::I53,
+                span,
+                kind: ExprKind::I53Bin {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    unchecked: false,
+                },
+            };
+        }
         Expr {
             ty: res_ty,
             span,

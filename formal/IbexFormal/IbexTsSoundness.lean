@@ -228,4 +228,66 @@ theorem bounds_eliminated_downward_sound
   have hprod : 0 ≤ (k : Int) * step := Int.mul_nonneg hk (Int.le_of_lt h_step)
   exact ⟨by omega, by omega⟩
 
+/-- Theorem 10 (v0.5 / LLP 0017.005 Milestone 2): Tier 1 DBM / Zone difference-constraint
+    bounds soundness — if `0 ≤ x + off` and `x - buf_len ≤ -1 - off`, then `0 ≤ x + off < buf_len`. -/
+theorem zone_diff_bounds_sound
+    (x off buf_len : Int)
+    (h_nonneg : 0 ≤ x + off)
+    (h_diff : x - buf_len ≤ -1 - off) :
+    0 ≤ x + off ∧ x + off < buf_len := by
+  exact ⟨h_nonneg, by omega⟩
+
+/-- Theorem 11 (v0.5 / LLP 0017.005 Milestone 2): Binary-search midpoint `lo + (hi - lo) / 2`
+    is strictly in bounds `0 ≤ lo ≤ mid < hi ≤ buf_len` and strictly decreases `hi - lo` on
+    both `lo' = mid + 1` and `hi' = mid` branches (`decreases(hi - lo)` soundness). -/
+theorem midpoint_binary_search_in_bounds
+    (lo hi buf_len : Int)
+    (h_lo : 0 ≤ lo)
+    (h_lt : lo < hi)
+    (h_hi : hi ≤ buf_len) :
+    let mid := lo + (hi - lo) / 2
+    (0 ≤ mid ∧ mid < buf_len) ∧
+    (hi - (mid + 1) < hi - lo ∧ 0 ≤ hi - (mid + 1)) ∧
+    (mid - lo < hi - lo ∧ 0 ≤ mid - lo) := by
+  dsimp only
+  omega
+
+/-- Theorem 12 (v0.5 / LLP 0017.005 G2): Widening a counted loop over `i32` bounds to `int64_t`
+    guarantees `iv + step` stays strictly inside signed 64-bit bounds (zero C11 signed-overflow UB,
+    even when `lim = INT32_MAX = 2^31 - 1` with `≤`). -/
+theorem counted_for_i64_no_overflow
+    (iv step : Int)
+    (h_iv_lo : -(2 ^ 31 : Int) ≤ iv)
+    (h_iv_hi : iv ≤ (2 ^ 31 : Int) - 1)
+    (h_step_lo : -(2 ^ 30 : Int) ≤ step)
+    (h_step_hi : step ≤ (2 ^ 30 : Int)) :
+    -(2 ^ 63 : Int) ≤ iv + step ∧ iv + step ≤ (2 ^ 63 : Int) - 1 := by
+  omega
+
+/-- Theorem 13 (v0.5 / LLP 0017.005 G8 / Milestone 2): Exact `i53` arithmetic (`±(2^53 - 1)`)
+    never overflows `int64_t` during addition/subtraction, and Tier 1 interval proofs
+    `-(2^53 - 1) ≤ la + lb` and `ha + hb ≤ 2^53 - 1` soundly discharge runtime overflow checks. -/
+theorem i53_checked_add_sound
+    (a b la ha lb hb : Int)
+    (ha_bounds : la ≤ a ∧ a ≤ ha)
+    (hb_bounds : lb ≤ b ∧ b ≤ hb)
+    (h_fit_lo : -(9007199254740991 : Int) ≤ la + lb)
+    (h_fit_hi : ha + hb ≤ (9007199254740991 : Int)) :
+    -(9007199254740991 : Int) ≤ a + b ∧ a + b ≤ (9007199254740991 : Int) := by
+  omega
+
+/-- Theorem 14 (v0.5 / LLP 0017.005 G6): Interprocedural exclusivity propagation — if parent
+    buffers `a` and `b` are byte-disjoint (`ExclusivityHolds a b`), then any sub-view `sub`
+    contained within `a` (such as `openSlab`, `strSlice`, or `slab.at(i).title`) is also
+    byte-disjoint from `b`. -/
+theorem subrange_disjoint_propagates
+    (a sub b : ByteRange)
+    (hexcl : ExclusivityHolds a b)
+    (hsub_lo : a.start ≤ sub.start)
+    (hsub_hi : sub.stop ≤ a.stop) :
+    ExclusivityHolds sub b := by
+  intro hoverlap
+  apply hexcl
+  exact ⟨by omega, by omega⟩
+
 end IbexFormal.IbexTs

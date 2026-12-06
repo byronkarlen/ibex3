@@ -46,6 +46,16 @@ impl Checker {
             return true;
         }
         let buf = self.check_arg_v02(&c.arguments[0], None, ctx);
+        if self.is_readonly_buf(&buf, ctx) {
+            self.diags.error(
+                "IBX1040",
+                buf.span,
+                format!("`{name}` cannot write into read-only (`Readonly<T>` / `In<T>` / `ConstTable`) buffer"),
+                "FDAVS forbids mutating read-only buffers (LLP 0017.005 G5).",
+                "Pass a mutable `Out<Uint8Array>` or `InOut<Uint8Array>` parameter.",
+            );
+            return true;
+        }
         if buf.ty != Ty::TypedArray(TaKind::U8) && buf.ty != Ty::Error {
             self.diags.error(
                 "IBX1008",
@@ -454,6 +464,7 @@ impl Checker {
             body,
             req: CertReq::default(),
             entry_exclusivity_pairs: Vec::new(),
+            guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
             span,
         });

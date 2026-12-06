@@ -50,6 +50,7 @@ pub fn module_content_hash_v2(
         &JsEmitOptions {
             esm_exports: true,
             emit_runner: false,
+            ..Default::default()
         },
     );
     let mut payload = Vec::with_capacity(source_bytes.len() + c.len() + js.len() + 512);
@@ -221,6 +222,9 @@ fn make_trap(status: u32, msg_ptr: *const c_char) -> TrapError {
                 Ty::U32 => {
                     let _ = write!(out, "p_{idx}: u32");
                 }
+                Ty::I53 => {
+                    let _ = write!(out, "p_{idx}: i64");
+                }
                 Ty::F64 => {
                     let _ = write!(out, "p_{idx}: f64");
                 }
@@ -363,7 +367,7 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
             let is_written = f.written_params.get(idx).copied().unwrap_or(false);
             match p.ty {
                 Ty::Bool => call_args.push(format!("u8::from({pname})")),
-                Ty::I32 | Ty::U32 | Ty::F64 => call_args.push(pname),
+                Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => call_args.push(pname),
                 Ty::TypedArray(_) => {
                     let _ = writeln!(
                         out,
@@ -492,7 +496,7 @@ fn dts_ty(module: &Module, ty: Ty) -> String {
     match ty {
         Ty::Void | Ty::Error => "void".into(),
         Ty::Bool => "boolean".into(),
-        Ty::I32 | Ty::U32 | Ty::F64 => "number".into(),
+        Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => "number".into(),
         Ty::TypedArray(k) => k.js_name().into(),
         Ty::BytesView | Ty::StrSlice => "Uint8Array".into(),
         Ty::SlabView(sid) => format!("SlabView<{}>", module.types.struct_def(sid).name),
@@ -508,6 +512,7 @@ fn rust_ffi_ret_ty(ty: Ty) -> &'static str {
         Ty::Bool => "u8",
         Ty::I32 => "i32",
         Ty::U32 => "u32",
+        Ty::I53 => "i64",
         Ty::F64 => "f64",
         _ => "()",
     }
@@ -518,6 +523,7 @@ fn rust_safe_param_ty(ty: Ty, is_written: bool) -> String {
         Ty::Bool => "bool".into(),
         Ty::I32 => "i32".into(),
         Ty::U32 => "u32".into(),
+        Ty::I53 => "i64".into(),
         Ty::F64 => "f64".into(),
         Ty::TypedArray(k) => {
             let elem = k.rust_elem();
@@ -538,6 +544,7 @@ fn rust_safe_ret_ty(ty: Ty) -> &'static str {
         Ty::Bool => "bool",
         Ty::I32 => "i32",
         Ty::U32 => "u32",
+        Ty::I53 => "i64",
         Ty::F64 => "f64",
         _ => "()",
     }

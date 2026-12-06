@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ibex_ts::{
-    CEmitOptions, JsEmitOptions, apply_diagnostic_fixes, check_and_certify,
-    check_and_certify_path, check_embeddable_module, compile_c_to_binary, compile_to_ibc,
-    emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt,
-    emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, format_diagnostics_human,
-    format_diagnostics_json, ibex_ts_prelude, sanitize_c_stem,
+    CEmitOptions, ContractMode, FalsifyOptions, JsEmitOptions, apply_diagnostic_fixes,
+    check_and_certify, check_and_certify_path, check_embeddable_module, compile_c_to_binary,
+    compile_to_ibc, emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js,
+    emit_kt, emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, falsify_module,
+    format_diagnostics_human, format_diagnostics_json, ibex_ts_prelude, sanitize_c_stem,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -60,6 +60,9 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut show_prelude = false;
     let mut auto_fix = false;
     let mut fix_dry_run = false;
+    let mut contracts_mode = ContractMode::Erase;
+    let mut run_verify = false;
+    let mut run_falsify = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -68,6 +71,30 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "--ibx" => {}
             "--ibx-prelude" => show_prelude = true,
             "--certify" => certify = true,
+            "--verify" => {
+                certify = true;
+                run_verify = true;
+            }
+            "--falsify" => run_falsify = true,
+            "--contracts" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
+                    eprintln!("ibex3c --ibx: --contracts requires erase|boundary|check");
+                    return ExitCode::from(2);
+                };
+                contracts_mode = match v {
+                    "erase" => ContractMode::Erase,
+                    "boundary" => ContractMode::Boundary,
+                    "check" => ContractMode::Check,
+                    other => {
+                        eprintln!("ibex3c --ibx: unknown --contracts mode `{other}` (expected erase|boundary|check)");
+                        return ExitCode::from(2);
+                    }
+                };
+            }
+            "--contracts=erase" => contracts_mode = ContractMode::Erase,
+            "--contracts=boundary" => contracts_mode = ContractMode::Boundary,
+            "--contracts=check" => contracts_mode = ContractMode::Check,
             "--certify-json" => {
                 certify = true;
                 certify_json = true;
@@ -232,7 +259,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--bundle <dir>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
+                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--bundle <dir>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -325,6 +352,25 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         }
     }
 
+    if run_falsify || run_verify {
+        match falsify_module(&checked, &FalsifyOptions::default()) {
+            Ok(frep) => {
+                if certify_json || diagnostics_json {
+                    println!("{}", frep.format_json());
+                } else if run_falsify || !frep.findings.is_empty() {
+                    print!("{}", frep.format_human());
+                }
+                if !frep.ok {
+                    return ExitCode::from(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("ibex3c --ibx --falsify: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     let raw_stem = module_name.clone().unwrap_or_else(|| {
         let base = input_path
             .file_name()
@@ -344,6 +390,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         symbol_prefix: eff_prefix.clone(),
         fast_build,
         ubsan,
+        contracts: contracts_mode,
     };
 
     let wants_embed = emit_swift_path.is_some()
@@ -469,6 +516,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 &JsEmitOptions {
                     esm_exports: !runner,
                     emit_runner: runner,
+                    contracts: contracts_mode,
                 },
             );
             if out_path == Path::new("-") {

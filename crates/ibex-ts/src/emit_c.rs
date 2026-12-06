@@ -10,10 +10,9 @@
 
 use std::fmt::Write as _;
 
-use crate::emit_c_expr::{write_c_byte_string, write_const_table_elems};
 use crate::emit_c_rt::{
-    IBX_KERNEL_H, c_scalar_ty, emit_flat_export_sig, emit_flat_fueled_export_sig,
-    emit_standalone_main,
+    IBX_KERNEL_ALLOC_H, IBX_KERNEL_H, c_scalar_ty, emit_flat_export_sig,
+    emit_flat_fueled_export_sig, emit_globals, emit_standalone_main, emit_type_defs,
 };
 use crate::ir::*;
 use crate::trap::{IBX_MAX_RECURSION_DEPTH, compute_recursive_fns, module_needs_init_globals};
@@ -29,6 +28,8 @@ pub struct CEmitOptions {
     pub fast_build: bool,
     /// Enable Clang UBSan/ASan sanitizers.
     pub ubsan: bool,
+    /// Specification contract execution mode (`Erase` default for release builds).
+    pub contracts: ContractMode,
 }
 
 impl Default for CEmitOptions {
@@ -38,6 +39,7 @@ impl Default for CEmitOptions {
             symbol_prefix: String::new(),
             fast_build: false,
             ubsan: false,
+            contracts: ContractMode::Erase,
         }
     }
 }
@@ -45,14 +47,18 @@ impl Default for CEmitOptions {
 /// Emit a complete standalone or embeddable strict ISO C11 translation unit from `TypedIR`.
 pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     let recursive_fns = compute_recursive_fns(module);
+    let uses_alloc = crate::emit_c_expr::module_uses_alloc(module);
     let mut out = String::with_capacity(module.functions.len() * 1024 + 8192);
     out.push_str(IBX_KERNEL_H);
+    if uses_alloc {
+        out.push_str(IBX_KERNEL_ALLOC_H);
+    }
     if !opts.emit_main && module_uses_print(module) {
         out.push_str("#include <stdio.h>\n");
     }
     out.push('\n');
 
-    emit_type_defs(module, &mut out);
+    emit_type_defs(module, uses_alloc, &mut out);
     emit_globals(module, &mut out);
     emit_fn_prototypes(module, opts, &recursive_fns, &mut out);
 
@@ -66,6 +72,9 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
             indent: 1,
             ptr_aliases: Vec::new(),
             slab_aliases: Vec::new(),
+            old_snapshots: Vec::new(),
+            cur_result_var: None,
+            while_measures: Vec::new(),
             tmp_counter: 0,
         };
         fe.emit_impl_fn();
@@ -134,6 +143,7 @@ pub(crate) fn write_c_type(types: &TypeArena, ty: Ty, out: &mut String) {
         Ty::Bool => out.push_str("uint8_t"),
         Ty::I32 => out.push_str("int32_t"),
         Ty::U32 => out.push_str("uint32_t"),
+        Ty::I53 => out.push_str("int64_t"),
         Ty::F64 => out.push_str("double"),
         Ty::Struct(id) => {
             out.push_str("IbxS_");
@@ -162,157 +172,6 @@ pub(crate) fn c_type(types: &TypeArena, ty: Ty) -> String {
     let mut s = String::with_capacity(16);
     write_c_type(types, ty, &mut s);
     s
-}
-
-fn emit_type_defs(module: &Module, out: &mut String) {
-    let mut emitted_s = vec![false; module.types.structs.len()];
-    let mut emitted_u = vec![false; module.types.unions.len()];
-    let total = emitted_s.len() + emitted_u.len();
-    for _ in 0..=total {
-        let mut progress = false;
-        for (idx, s) in module.types.structs.iter().enumerate() {
-            if emitted_s[idx] {
-                continue;
-            }
-            let ready = s.fields.iter().all(|f| match f.ty {
-                Ty::Struct(d) => emitted_s[d.0 as usize],
-                Ty::Union(d) => emitted_u[d.0 as usize],
-                _ => true,
-            });
-            if ready {
-                let _ = writeln!(out, "typedef struct {{");
-                if s.fields.is_empty() {
-                    let _ = writeln!(out, "    uint8_t dummy;");
-                }
-                for f in &s.fields {
-                    let _ = writeln!(out, "    {} f_{};", c_type(&module.types, f.ty), f.name);
-                }
-                let _ = writeln!(out, "}} IbxS_{};\n", s.name);
-                emitted_s[idx] = true;
-                progress = true;
-            }
-        }
-        for (idx, u) in module.types.unions.iter().enumerate() {
-            if emitted_u[idx] {
-                continue;
-            }
-            let ready = u.arms.iter().all(|a| emitted_s[a.struct_id.0 as usize]);
-            if ready {
-                let _ = writeln!(out, "typedef struct {{");
-                let _ = writeln!(out, "    int32_t kind;");
-                let _ = writeln!(out, "    union {{");
-                for a in &u.arms {
-                    let arm_s = module.types.struct_def(a.struct_id);
-                    let _ = writeln!(out, "        IbxS_{} arm_{};", arm_s.name, a.tag);
-                }
-                let _ = writeln!(out, "    }} u;");
-                let _ = writeln!(out, "}} IbxU_{};\n", u.name);
-                emitted_u[idx] = true;
-                progress = true;
-            }
-        }
-        if !progress {
-            break;
-        }
-    }
-
-    // ValueArray<T> definitions + non-aborting status-returning helpers (standalone CLI only).
-    for s in &module.types.structs {
-        let name = &s.name;
-        let _ = writeln!(
-            out,
-            "typedef struct {{ IbxS_{name} *ptr; uint32_t len; uint32_t cap; }} IbxVA_{name};"
-        );
-        let _ = writeln!(
-            out,
-            "IBX_INLINE uint32_t ibx_new_va_{name}(int32_t cap, IbxVA_{name} *out, const char **ibx_msg) {{\n    if (cap < 0) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"negative ValueArray cap\");\n    uint32_t c = cap > 0 ? (uint32_t)cap : 0u;\n    if ((uint64_t)c > (uint64_t)SIZE_MAX / sizeof(IbxS_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    IbxS_{name} *p = c ? (IbxS_{name} *)malloc((size_t)c * sizeof(IbxS_{name})) : NULL;\n    if (c && !p) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    *out = (IbxVA_{name}){{ p, 0u, c }};\n    return IBX_OK;\n}}"
-        );
-        let _ = writeln!(
-            out,
-            "IBX_INLINE uint32_t ibx_push_va_{name}(IbxVA_{name} *a, IbxS_{name} v, uint32_t *out, const char **ibx_msg) {{\n    if (a->len >= a->cap) {{\n        if (a->cap > 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        if ((uint64_t)nc > (uint64_t)SIZE_MAX / sizeof(IbxS_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        IbxS_{name} *np = (IbxS_{name} *)realloc(a->ptr, (size_t)nc * sizeof(IbxS_{name}));\n        if (!np) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    *out = a->len;\n    return IBX_OK;\n}}\n"
-        );
-    }
-    for u in &module.types.unions {
-        let name = &u.name;
-        let _ = writeln!(
-            out,
-            "typedef struct {{ IbxU_{name} *ptr; uint32_t len; uint32_t cap; }} IbxVA_U_{name};"
-        );
-        let _ = writeln!(
-            out,
-            "IBX_INLINE uint32_t ibx_new_va_u_{name}(int32_t cap, IbxVA_U_{name} *out, const char **ibx_msg) {{\n    if (cap < 0) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"negative ValueArray cap\");\n    uint32_t c = cap > 0 ? (uint32_t)cap : 0u;\n    if ((uint64_t)c > (uint64_t)SIZE_MAX / sizeof(IbxU_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    IbxU_{name} *p = c ? (IbxU_{name} *)malloc((size_t)c * sizeof(IbxU_{name})) : NULL;\n    if (c && !p) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    *out = (IbxVA_U_{name}){{ p, 0u, c }};\n    return IBX_OK;\n}}"
-        );
-        let _ = writeln!(
-            out,
-            "IBX_INLINE uint32_t ibx_push_va_u_{name}(IbxVA_U_{name} *a, IbxU_{name} v, uint32_t *out, const char **ibx_msg) {{\n    if (a->len >= a->cap) {{\n        if (a->cap > 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        if ((uint64_t)nc > (uint64_t)SIZE_MAX / sizeof(IbxU_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        IbxU_{name} *np = (IbxU_{name} *)realloc(a->ptr, (size_t)nc * sizeof(IbxU_{name}));\n        if (!np) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    *out = a->len;\n    return IBX_OK;\n}}\n"
-        );
-    }
-}
-
-fn emit_globals(module: &Module, out: &mut String) {
-    if module.globals.is_empty() {
-        return;
-    }
-    for g in &module.globals {
-        match &g.init.kind {
-            ExprKind::ConstTable(data) => {
-                let kind = data.ta_kind();
-                let len = match data {
-                    ConstTableData::F64(v) => v.len(),
-                    ConstTableData::F32(v) => v.len(),
-                    ConstTableData::I32(v) => v.len(),
-                    ConstTableData::U32(v) => v.len(),
-                    ConstTableData::U8(v) => v.len(),
-                };
-                let _ = write!(out, "static {} g_{}_data[] = {{ ", kind.c_elem(), g.name);
-                write_const_table_elems(data, out);
-                let _ = writeln!(out, " }};");
-                let _ = writeln!(
-                    out,
-                    "IBX_CONST {} g_{} = {{ g_{}_data, {}u }};",
-                    kind.c_arr_type(),
-                    g.name,
-                    g.name,
-                    len
-                );
-            }
-            ExprKind::BytesLit(bytes) => {
-                let _ = write!(out, "IBX_CONST IbxBytesView g_{} = {{ (const uint8_t *)", g.name);
-                write_c_byte_string(bytes, out);
-                let _ = writeln!(out, ", {}u }};", bytes.len());
-            }
-            ExprKind::LitI32(v) if g.is_const => {
-                if *v == i32::MIN {
-                    let _ = writeln!(out, "IBX_CONST int32_t g_{} = (-2147483647 - 1);", g.name);
-                } else {
-                    let _ = writeln!(out, "IBX_CONST int32_t g_{} = {v};", g.name);
-                }
-            }
-            ExprKind::LitU32(v) if g.is_const => {
-                let _ = writeln!(out, "IBX_CONST uint32_t g_{} = {v}u;", g.name);
-            }
-            ExprKind::LitF64(v) if g.is_const && v.is_finite() => {
-                let s = format!("{v:?}");
-                if s.contains('.') || s.contains('e') || s.contains('E') {
-                    let _ = writeln!(out, "IBX_CONST double g_{} = {s};", g.name);
-                } else {
-                    let _ = writeln!(out, "IBX_CONST double g_{} = {s}.0;", g.name);
-                }
-            }
-            ExprKind::LitBool(b) if g.is_const => {
-                let _ = writeln!(
-                    out,
-                    "IBX_CONST uint8_t g_{} = {}u;",
-                    g.name,
-                    if *b { 1 } else { 0 }
-                );
-            }
-            _ => {
-                let _ = writeln!(out, "static {} g_{};", c_type(&module.types, g.ty), g.name);
-            }
-        }
-    }
-    out.push('\n');
 }
 
 pub(crate) fn c_fn_symbol(f: &Function, prefix: &str) -> String {
@@ -414,6 +273,7 @@ fn emit_fn_prototypes(
             body: Vec::new(),
             req: CertReq::default(),
             entry_exclusivity_pairs: Vec::new(),
+            guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
             span: 0,
         };
@@ -426,6 +286,9 @@ fn emit_fn_prototypes(
             indent: 1,
             ptr_aliases: Vec::new(),
             slab_aliases: Vec::new(),
+            old_snapshots: Vec::new(),
+            cur_result_var: None,
+            while_measures: Vec::new(),
             tmp_counter: 0,
         };
         for g in &module.globals {
@@ -457,6 +320,9 @@ pub(crate) struct FnCEmitter<'a> {
     pub(crate) indent: usize,
     pub(crate) ptr_aliases: Vec<(BufRef, String)>,
     pub(crate) slab_aliases: Vec<(BufRef, String, String, String, String)>,
+    pub(crate) old_snapshots: Vec<(usize, String)>,
+    pub(crate) cur_result_var: Option<String>,
+    pub(crate) while_measures: Vec<(String, String)>,
     pub(crate) tmp_counter: u32,
 }
 
@@ -511,8 +377,10 @@ impl<'a> FnCEmitter<'a> {
         for &(a, b) in &self.func.entry_exclusivity_pairs {
             self.emit_impl_disjoint_guard(a, b);
         }
+        self.emit_fn_contract_entry();
         self.emit_stmts(&self.func.body);
         if !matches!(self.func.body.last(), Some(Stmt::Return { .. })) {
+            self.emit_fn_contract_ensures(None);
             self.out.push_str("    return IBX_OK;\n");
         }
         self.out.push_str("}\n\n");
@@ -596,6 +464,10 @@ impl<'a> FnCEmitter<'a> {
             match p.ty {
                 Ty::Bool | Ty::I32 | Ty::U32 | Ty::F64 => {
                     impl_args.push(format!("p_{idx}"));
+                }
+                Ty::I53 => {
+                    let _ = writeln!(self.out, "    int64_t a_{idx} = 0; ibx_st = ibx_i53_check(p_{idx}, &a_{idx}, &ibx_err); if (ibx_st != IBX_OK) {{ if (out_trap_msg) {{ *out_trap_msg = ibx_err; }} return ibx_st; }}");
+                    impl_args.push(format!("a_{idx}"));
                 }
                 Ty::TypedArray(k) => {
                     let es = k.elem_size();
@@ -820,6 +692,15 @@ impl<'a> FnCEmitter<'a> {
                 }
             }
             Stmt::While { cond, body, .. } => {
+                let track_dec = self.opts.contracts == ContractMode::Check
+                    && body.iter().any(|s| matches!(s, Stmt::Contract { kind: ContractKind::Decreases, .. }));
+                if track_dec {
+                    let has = self.fresh("dhas");
+                    let prev = self.fresh("dprev");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "uint8_t {has} = 0u; int64_t {prev} = 0;");
+                    self.while_measures.push((has, prev));
+                }
                 if crate::emit_c_expr::expr_may_trap_or_call(cond) {
                     self.write_indent();
                     self.out.push_str("for (;;) {\n");
@@ -842,6 +723,9 @@ impl<'a> FnCEmitter<'a> {
                     self.indent -= 1;
                     self.write_indent();
                     self.out.push_str("}\n");
+                }
+                if track_dec {
+                    self.while_measures.pop();
                 }
             }
             Stmt::ForCounted(cf) => {
@@ -910,15 +794,10 @@ impl<'a> FnCEmitter<'a> {
                 self.write_indent();
                 self.out.push_str("}\n");
             }
-            Stmt::Return { value, .. } => {
-                if let Some(v) = value {
-                    let r_val = self.eval_expr(v);
-                    self.write_indent();
-                    let _ = writeln!(self.out, "*ibx_out = {r_val};");
-                }
-                self.write_indent();
-                self.out.push_str("return IBX_OK;\n");
-            }
+            Stmt::Return { value, .. } => self.emit_return_with_contracts(value.as_ref()),
+            Stmt::Contract {
+                kind, cond, label, ..
+            } => self.emit_contract_stmt(*kind, cond, label.as_deref()),
             Stmt::Break { .. } => {
                 self.write_indent();
                 self.out.push_str("break;\n");
@@ -951,6 +830,9 @@ impl<'a> FnCEmitter<'a> {
                         Ty::U32 => {
                             let _ = write!(self.out, "printf(\"%u\", {v}); ");
                         }
+                        Ty::I53 => {
+                            let _ = write!(self.out, "printf(\"%lld\", (long long)({v})); ");
+                        }
                         Ty::Bool => {
                             let _ = write!(self.out, "fputs(({v}) ? \"true\" : \"false\", stdout); ");
                         }
@@ -980,8 +862,12 @@ impl<'a> FnCEmitter<'a> {
         self.write_indent();
         let _ = writeln!(self.out, "const {iv_c} {lim_var} = {lim_expr};");
 
-        // Emit ONE hoisted pre-loop bounds guard per certified hoisted buffer (matching emit_js.rs identically).
+        // Emit ONE hoisted pre-loop bounds guard per certified hoisted buffer (matching emit_js.rs identically),
+        // skipping guards already proved redundant by Tier 1 relational DBM (`hoisted_guard_proved`).
         for (idx, &bref) in cf.cert.hoisted_bufs.iter().enumerate() {
+            if cf.cert.hoisted_guard_proved.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
             let max_off = cf.cert.hoisted_max_off.get(idx).copied().unwrap_or(0);
             let be = self.buf_c_expr(bref);
             if cf.step > 0 {
@@ -1168,7 +1054,7 @@ impl<'a> FnCEmitter<'a> {
         let leaf_hoistable = cf.cert.bounds_eliminated
             && cf.cert.no_alloc
             && cf.step.abs() == 1
-            && !stmts_may_trap_or_break(&cf.body);
+            && !stmts_may_trap_or_break(&cf.body, self.opts.contracts != ContractMode::Erase);
         let cmp = if cf.step > 0 {
             if cf.inclusive { "<=" } else { "<" }
         } else if cf.inclusive {
@@ -1300,21 +1186,26 @@ impl<'a> FnCEmitter<'a> {
         cmp: &str,
         per_iter_tick: bool,
     ) {
+        // Widen loop induction counter to `int64_t` so `i <= INT32_MAX` / `i >= INT32_MIN`
+        // cannot trigger C11 signed integer overflow UB (LLP 0017.005 G2, Z3-verified).
+        let iv64 = self.fresh("iv");
         self.write_indent();
         if cf.step > 0 {
             let _ = writeln!(
                 self.out,
-                "for ({iv_c} l_{} = {start_expr}; l_{} {cmp} {end_expr}; l_{} += {}) {{",
-                cf.iv.0, cf.iv.0, cf.iv.0, cf.step
+                "for (int64_t {iv64} = (int64_t)({start_expr}); {iv64} {cmp} (int64_t)({end_expr}); {iv64} += {}) {{",
+                cf.step
             );
         } else {
             let _ = writeln!(
                 self.out,
-                "for ({iv_c} l_{} = {start_expr}; l_{} {cmp} {end_expr}; l_{} -= {}) {{",
-                cf.iv.0, cf.iv.0, cf.iv.0, -cf.step
+                "for (int64_t {iv64} = (int64_t)({start_expr}); {iv64} {cmp} (int64_t)({end_expr}); {iv64} -= {}) {{",
+                -cf.step
             );
         }
         self.indent += 1;
+        self.write_indent();
+        let _ = writeln!(self.out, "{iv_c} l_{} = ({iv_c}){iv64};", cf.iv.0);
         if per_iter_tick {
             self.emit_loop_fuel_tick();
         }
@@ -1382,7 +1273,7 @@ impl<'a> FnCEmitter<'a> {
     }
 }
 
-fn stmts_may_trap_or_break(stmts: &[Stmt]) -> bool {
+fn stmts_may_trap_or_break(stmts: &[Stmt], contracts_active: bool) -> bool {
     use crate::emit_c_expr::expr_may_trap_or_call;
     for s in stmts {
         match s {
@@ -1392,6 +1283,11 @@ fn stmts_may_trap_or_break(stmts: &[Stmt]) -> bool {
             | Stmt::Print { .. }
             | Stmt::BinaryWrite { .. } => {
                 return true;
+            }
+            Stmt::Contract { .. } => {
+                if contracts_active {
+                    return true;
+                }
             }
             Stmt::Let { init, .. } => {
                 if expr_may_trap_or_call(init) {
@@ -1425,8 +1321,8 @@ fn stmts_may_trap_or_break(stmts: &[Stmt]) -> bool {
                 ..
             } => {
                 if expr_may_trap_or_call(cond)
-                    || stmts_may_trap_or_break(then_body)
-                    || stmts_may_trap_or_break(else_body)
+                    || stmts_may_trap_or_break(then_body, contracts_active)
+                    || stmts_may_trap_or_break(else_body, contracts_active)
                 {
                     return true;
                 }

@@ -47,3 +47,8 @@ import IbexFormal
 #print axioms IbexFormal.IbexTs.str_slice_subrange_sound
 #print axioms IbexFormal.IbexTs.bounds_eliminated_stencil_sound
 #print axioms IbexFormal.IbexTs.bounds_eliminated_downward_sound
+#print axioms IbexFormal.IbexTs.zone_diff_bounds_sound
+#print axioms IbexFormal.IbexTs.midpoint_binary_search_in_bounds
+#print axioms IbexFormal.IbexTs.counted_for_i64_no_overflow
+#print axioms IbexFormal.IbexTs.i53_checked_add_sound
+#print axioms IbexFormal.IbexTs.subrange_disjoint_propagates

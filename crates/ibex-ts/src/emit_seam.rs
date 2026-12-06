@@ -181,6 +181,9 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                 Ty::U32 => {
                     let _ = writeln!(out, "        p_{idx}: u32,");
                 }
+                Ty::I53 => {
+                    let _ = writeln!(out, "        p_{idx}: i64,");
+                }
                 Ty::F64 => {
                     let _ = writeln!(out, "        p_{idx}: f64,");
                 }
@@ -277,6 +280,12 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                     let _ = writeln!(
                         out,
                         "            let Some(p_{p_idx}) = extract_exact_u32(args[{a_idx}]) else {{\n                return Ok(decline);\n            }};"
+                    );
+                }
+                Ty::I53 => {
+                    let _ = writeln!(
+                        out,
+                        "            let Some(p_{p_idx}) = extract_exact_i53(args[{a_idx}]) else {{\n                return Ok(decline);\n            }};"
                     );
                 }
                 Ty::F64 => {
@@ -380,7 +389,7 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
             let p = &f.locals[pid.0 as usize];
             let is_written = f.written_params.get(p_idx).copied().unwrap_or(false);
             match p.ty {
-                Ty::Bool | Ty::I32 | Ty::U32 | Ty::F64 => {
+                Ty::Bool | Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => {
                     call_args.push(format!("p_{p_idx}"));
                 }
                 Ty::TypedArray(k) => {
@@ -437,7 +446,7 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
         match f.ret_ty {
             Ty::Void | Ty::Error => out.push_str("            Ok(Value::UNDEFINED)\n"),
             Ty::Bool => out.push_str("            Ok(Value::from_bool(out_res != 0))\n"),
-            Ty::I32 | Ty::U32 | Ty::F64 => {
+            Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => {
                 out.push_str("            Ok(Value::from_f64(out_res as f64))\n")
             }
             _ => out.push_str("            Ok(Value::UNDEFINED)\n"),
@@ -485,6 +494,7 @@ pub fn emit_seam_js_with_meta(
         &JsEmitOptions {
             esm_exports: false,
             emit_runner: false,
+            ..Default::default()
         },
     );
     let mut out = String::with_capacity(plain.len() + 2048);
@@ -556,6 +566,7 @@ fn ffi_ret(ty: Ty) -> &'static str {
         Ty::Bool => "u8",
         Ty::I32 => "i32",
         Ty::U32 => "u32",
+        Ty::I53 => "i64",
         Ty::F64 => "f64",
         _ => "()",
     }
@@ -576,7 +587,7 @@ fn raise_trap_error(vm: &mut Vm, status: u32, msg_ptr: *const c_char) -> Value {
     };
     let msg = format!("ibex-ts trap: {raw}");
     match status {
-        1..=7 => vm.make_range_error(&msg),
+        1..=7 | 10 | 11 => vm.make_range_error(&msg),
         _ => {
             let p = vm.roots.intrinsics.error_proto;
             vm.make_error_with_proto(p, "Error", &msg)
@@ -599,6 +610,16 @@ fn extract_exact_u32(val: Value) -> Option<u32> {
     let f = val.as_f64()?;
     if f.is_finite() && f >= 0.0 && f <= 4_294_967_295.0 && f.trunc() == f {
         Some(if f == 0.0 { 0 } else { f as u32 })
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn extract_exact_i53(val: Value) -> Option<i64> {
+    let f = val.as_f64()?;
+    if f.is_finite() && f >= -9_007_199_254_740_991.0 && f <= 9_007_199_254_740_991.0 && f.trunc() == f {
+        Some(if f == 0.0 { 0 } else { f as i64 })
     } else {
         None
     }

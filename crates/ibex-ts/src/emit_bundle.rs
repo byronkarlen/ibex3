@@ -191,6 +191,7 @@ pub fn emit_bundle_with_package(
         &JsEmitOptions {
             esm_exports: true,
             emit_runner: false,
+            contracts: opts.contracts,
         },
     );
     let seam_mjs_src = emit_seam_js_with_meta(&checked.module, &clean, content_hash, true);
@@ -242,8 +243,22 @@ pub fn emit_bundle_with_package(
     let seam_mjs_sha256 = sha256_hex(seam_mjs_src.as_bytes());
     let mjs_sha256 = sha256_hex(mjs_src.as_bytes());
     let dts_sha256 = sha256_hex(dts_src.as_bytes());
+    let export_count = checked.module.functions.iter().filter(|f| f.exported).count();
+    let proved_obs = checked
+        .report
+        .obligations
+        .iter()
+        .filter(|o| o.status == crate::ObligationStatus::Proved)
+        .count();
+    let residual_obs = checked
+        .report
+        .obligations
+        .iter()
+        .filter(|o| o.status == crate::ObligationStatus::Residual)
+        .count();
     let cert_json = format!(
-        "{{\n  \"stem\": \"{clean}\",\n  \"symbol_prefix\": \"{prefix}\",\n  \"jvm_package\": \"{jvm_package}\",\n  \"emitter_version\": \"{IBX_EMITTER_VERSION}\",\n  \"abi_version\": 1,\n  \"seam_abi_version\": {IBX_SEAM_ABI_VERSION},\n  \"tier\": \"{tier_str}\",\n  \"content_hash\": \"0x{content_hash:016x}\",\n  \"content_hash_hex\": \"{content_hash:016x}\",\n  \"source_sha256\": \"{source_sha256}\",\n  \"artifacts_sha256\": {{\n    \"{clean}.c\": \"{c_sha256}\",\n    \"{clean}.h\": \"{h_sha256}\",\n    \"{clean}_seam.rs\": \"{seam_rs_sha256}\",\n    \"{clean}.seam.mjs\": \"{seam_mjs_sha256}\",\n    \"{clean}.mjs\": \"{mjs_sha256}\",\n    \"{clean}.d.ts\": \"{dts_sha256}\"\n  }},\n  \"report\": {}\n}}\n",
+        "{{\n  \"cert_version\": 2,\n  \"stem\": \"{clean}\",\n  \"symbol_prefix\": \"{prefix}\",\n  \"jvm_package\": \"{jvm_package}\",\n  \"emitter_version\": \"{IBX_EMITTER_VERSION}\",\n  \"abi_version\": 1,\n  \"seam_abi_version\": {IBX_SEAM_ABI_VERSION},\n  \"tier\": \"{tier_str}\",\n  \"content_hash\": \"0x{content_hash:016x}\",\n  \"content_hash_hex\": \"{content_hash:016x}\",\n  \"source_sha256\": \"{source_sha256}\",\n  \"artifacts_sha256\": {{\n    \"{clean}.c\": \"{c_sha256}\",\n    \"{clean}.h\": \"{h_sha256}\",\n    \"{clean}_seam.rs\": \"{seam_rs_sha256}\",\n    \"{clean}.seam.mjs\": \"{seam_mjs_sha256}\",\n    \"{clean}.mjs\": \"{mjs_sha256}\",\n    \"{clean}.d.ts\": \"{dts_sha256}\"\n  }},\n  \"tcb_ledger\": {{\n    \"emitter_profile\": \"c11-strict-ffp-contract-off\",\n    \"trusted_boundary_count\": {export_count},\n    \"fuel_callback_scope\": \"host-budget-refill-non-reentrant\",\n    \"proved_obligations\": {proved_obs},\n    \"residual_obligations\": {residual_obs},\n    \"vacuity_checked\": {},\n    \"assumptions\": [\n      \"little-endian IEEE-754 double/float host (_Static_assert checked)\",\n      \"caller-supplied flat buffer lengths <= INT32_MAX (ibx_check_buf enforced)\",\n      \"Clang compiled with -std=c11 -ffp-contract=off -fno-fast-math\",\n      \"Z3 QF_BV proof formal/z3/ibex_ts_arith.smt2 for two's-complement helpers\",\n      \"Lean 4 zero-sorry soundness proofs formal/IbexFormal/IbexTsSoundness.lean\"\n    ]\n  }},\n  \"report\": {}\n}}\n",
+        checked.report.vacuity_checked,
         clean_report.format_json()
     );
     std::fs::write(&cert_json_path, cert_json).map_err(|e| e.to_string())?;

@@ -101,6 +101,11 @@ fn scan_pragmas(src: &str) -> (HashMap<u32, CertReq>, Vec<(u32, u32)>) {
                     "no-indirect-call" => req.no_indirect_call = true,
                     "disjoint-buffers" => req.disjoint_buffers = true,
                     "no-vm-boundary" => req.no_vm_boundary = true,
+                    "no-mutable-global" => req.no_mutable_global = true,
+                    "total" => req.total = true,
+                    "pure" => req.pure = true,
+                    "bit-exact" => req.bit_exact = true,
+                    "erased-ts-exact" => req.erased_ts_exact = true,
                     _ => {}
                 }
             }
@@ -119,7 +124,7 @@ pub(crate) struct FnSig {
     pub name: String,
     pub sym: SymId,
     pub exported: bool,
-    pub params: Vec<(String, SymId, Ty, u32)>,
+    pub params: Vec<(String, SymId, Ty, ParamMode, u32)>,
     pub ret_ty: Ty,
     pub req: CertReq,
     pub span: u32,
@@ -137,6 +142,9 @@ pub(crate) struct FnCtx {
     pub narrowed: HashMap<LocalId, (UnionId, i32, StructId)>,
     pub ret_ty: Ty,
     pub loop_depth: u32,
+    pub in_spec: bool,
+    pub allow_old_result: bool,
+    pub fn_req: CertReq,
 }
 
 impl FnCtx {
@@ -147,6 +155,9 @@ impl FnCtx {
             narrowed: HashMap::default(),
             ret_ty,
             loop_depth: 0,
+            in_spec: false,
+            allow_old_result: false,
+            fn_req: CertReq::default(),
         }
     }
 
@@ -159,6 +170,20 @@ impl FnCtx {
     }
 
     pub fn add_local(&mut self, name: String, sym: SymId, ty: Ty, is_const: bool, is_param: bool) -> LocalId {
+        self.add_local_with_mode(name, sym, ty, is_const, is_param, ParamMode::InOut, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_local_with_mode(
+        &mut self,
+        name: String,
+        sym: SymId,
+        ty: Ty,
+        is_const: bool,
+        is_param: bool,
+        param_mode: ParamMode,
+        is_readonly: bool,
+    ) -> LocalId {
         let id = LocalId(self.locals.len() as u32);
         self.locals.push(LocalDecl {
             id,
@@ -167,6 +192,8 @@ impl FnCtx {
             ty,
             is_const,
             is_param,
+            is_readonly,
+            param_mode,
         });
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(sym, id);
@@ -748,6 +775,7 @@ impl Checker {
                 match name {
                     "i32" => Ty::I32,
                     "u32" => Ty::U32,
+                    "i53" => Ty::I53,
                     "f64" => Ty::F64,
                     "BytesView" => Ty::BytesView,
                     "StrSlice" => Ty::StrSlice,
@@ -761,7 +789,7 @@ impl Checker {
                         );
                         Ty::Error
                     }
-                    "Readonly" => {
+                    "Readonly" | "In" | "Out" | "InOut" => {
                         if let Some(arg) = r.type_arguments.as_ref().and_then(|a| a.params.first()) {
                             self.resolve_type(arg)
                         } else {
@@ -984,8 +1012,12 @@ impl Checker {
             };
             let pname = pid.name.to_string();
             let psym = self.interner.intern(&pname);
-            let pty = match &p.type_annotation {
-                Some(ann) => self.resolve_type(&ann.type_annotation),
+            let (pty, pmode) = match &p.type_annotation {
+                Some(ann) => {
+                    let ty = self.resolve_type(&ann.type_annotation);
+                    let mode = extract_param_mode(&ann.type_annotation, ty);
+                    (ty, mode)
+                }
                 None => {
                     self.diags.error(
                         "IBX1002",
@@ -994,7 +1026,7 @@ impl Checker {
                         "Function boundaries in Ibex TS require explicit types for sound, sub-millisecond checking.",
                         format!("Annotate `{pname}: f64` (or `i32`, `u32`, `Float64Array`, `SlabView<Row>`, etc.)."),
                     );
-                    Ty::Error
+                    (Ty::Error, ParamMode::In)
                 }
             };
             if exported && !pty.is_export_param() {
@@ -1009,7 +1041,7 @@ impl Checker {
                     "Pass caller-owned `TypedArray`s or `SlabView<Row>` instead of `Value<T>` structs/unions or `ValueArray<T>` across exports.",
                 );
             }
-            params.push((pname, psym, pty, p.span.start));
+            params.push((pname, psym, pty, pmode, p.span.start));
         }
         let ret_ty = match &f.return_type {
             Some(rt) => self.resolve_type(&rt.type_annotation),
@@ -1126,12 +1158,15 @@ impl Checker {
             }
             let gid = GlobalId(self.globals.len() as u32);
             self.global_by_sym.insert(sym, gid);
+            let is_readonly = matches!(init.kind, ExprKind::ConstTable(_) | ExprKind::BytesLit(_))
+                || matches!(ty, Ty::BytesView | Ty::StrSlice | Ty::SlabView(_));
             self.globals.push(GlobalDecl {
                 id: gid,
                 name,
                 sym,
                 ty,
                 is_const,
+                is_readonly,
                 init,
                 span: d.span.start,
             });
@@ -1140,9 +1175,11 @@ impl Checker {
 
     fn check_fn_body(&mut self, sig: FnSig, f: &oxc_ast::ast::Function<'_>) -> crate::ir::Function {
         let mut ctx = FnCtx::new(sig.ret_ty);
+        ctx.fn_req = sig.req;
         let mut param_ids = Vec::with_capacity(sig.params.len());
-        for (pname, psym, pty, _) in &sig.params {
-            let lid = ctx.add_local(pname.clone(), *psym, *pty, false, true);
+        for (pname, psym, pty, pmode, _) in &sig.params {
+            let is_ro = *pmode == ParamMode::In && pty.is_buffer();
+            let lid = ctx.add_local_with_mode(pname.clone(), *psym, *pty, false, true, *pmode, is_ro);
             param_ids.push(lid);
         }
         let mut body = Vec::new();
@@ -1162,6 +1199,7 @@ impl Checker {
             body,
             req: sig.req,
             entry_exclusivity_pairs: Vec::new(),
+            guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
             span: sig.span,
         }
@@ -1277,4 +1315,22 @@ pub(crate) fn extract_const_i32_expr(expr: &Expression<'_>) -> Option<i32> {
 
 pub(crate) fn is_integer_literal(expr: &Expression<'_>) -> bool {
     extract_const_i32_expr(expr).is_some()
+}
+
+pub(crate) fn extract_param_mode(ty: &TSType<'_>, resolved: Ty) -> ParamMode {
+    if let TSType::TSTypeReference(r) = ty
+        && let TSTypeName::IdentifierReference(id) = &r.type_name
+    {
+        match id.name.as_str() {
+            "Readonly" | "In" => return ParamMode::In,
+            "Out" => return ParamMode::Out,
+            "InOut" => return ParamMode::InOut,
+            _ => {}
+        }
+    }
+    if matches!(resolved, Ty::TypedArray(_) | Ty::ValueArray(_)) {
+        ParamMode::InOut
+    } else {
+        ParamMode::In
+    }
 }

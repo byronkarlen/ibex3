@@ -121,7 +121,10 @@ pub(crate) fn scan_stmts_alloc_calls(stmts: &[Stmt], alloc: &mut bool, calls: &m
                     scan_expr_alloc_calls(a, alloc, calls);
                 }
             }
-            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::Contract { .. }
+            | Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => {}
         }
     }
 }
@@ -147,7 +150,9 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
                 scan_expr_alloc_calls(a, alloc, calls);
             }
         }
-        ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. } => {
             scan_expr_alloc_calls(left, alloc, calls);
             scan_expr_alloc_calls(right, alloc, calls);
         }
@@ -420,7 +425,9 @@ pub(crate) fn scan_loop_expr(
             }
             scan_loop_expr(value, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
         }
-        ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. } => {
             scan_loop_expr(left, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
             scan_loop_expr(right, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
         }
@@ -577,7 +584,9 @@ pub(crate) fn mark_unchecked_in_expr(e: &mut Expr, iv: LocalId, hoisted: &BTreeS
                 }
             mark_unchecked_in_expr(index, iv, hoisted);
         }
-        ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. } => {
             mark_unchecked_in_expr(left, iv, hoisted);
             mark_unchecked_in_expr(right, iv, hoisted);
         }
@@ -735,7 +744,9 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
                 || has_any_checked_indexing_expr(buf)
                 || has_any_checked_indexing_expr(index)
         }
-        ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. } => {
             has_any_checked_indexing_expr(left) || has_any_checked_indexing_expr(right)
         }
         ExprKind::Un { arg, .. }
@@ -883,7 +894,9 @@ pub(crate) fn scan_expr_written_params(
                 scan_expr_written_params(a, params, forwards);
             }
         }
-        ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. } => {
             scan_expr_written_params(left, params, forwards);
             scan_expr_written_params(right, params, forwards);
         }

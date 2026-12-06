@@ -247,6 +247,7 @@ impl<'a> RewriteCtx<'a> {
                         self.rewrite_expr(a);
                     }
                 }
+                Stmt::Contract { cond, .. } => self.rewrite_expr(cond),
                 Stmt::Break { .. } | Stmt::Continue { .. } => {}
             }
         }
@@ -297,11 +298,20 @@ impl<'a> RewriteCtx<'a> {
                     }
                 }
             }
-            ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
+            ExprKind::Bin { left, right, .. }
+            | ExprKind::IntDiv { left, right, .. }
+            | ExprKind::I53Bin { left, right, .. } => {
                 self.rewrite_expr(left);
                 self.rewrite_expr(right);
             }
-            ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } => self.rewrite_expr(arg),
+            ExprKind::Un { arg, .. }
+            | ExprKind::Cast { arg, .. }
+            | ExprKind::Old(arg) => self.rewrite_expr(arg),
+            ExprKind::Quantifier { lo, hi, body, .. } => {
+                self.rewrite_expr(lo);
+                self.rewrite_expr(hi);
+                self.rewrite_expr(body);
+            }
             ExprKind::Math { args, .. } | ExprKind::StrOp { args, .. } => {
                 for a in args {
                     self.rewrite_expr(a);
@@ -352,12 +362,14 @@ impl<'a> RewriteCtx<'a> {
             ExprKind::LitF64(_)
             | ExprKind::LitI32(_)
             | ExprKind::LitU32(_)
+            | ExprKind::LitI53(_)
             | ExprKind::LitBool(_)
             | ExprKind::Local(_)
             | ExprKind::Global(_)
             | ExprKind::BytesLit(_)
             | ExprKind::ConstTable(_)
-            | ExprKind::FnRef(_) => {}
+            | ExprKind::FnRef(_)
+            | ExprKind::ResultVal => {}
         }
     }
 }
@@ -431,6 +443,7 @@ fn remap_stmts(stmts: &mut [Stmt], map: &[Option<FnId>]) {
                     remap_expr(a, map);
                 }
             }
+            Stmt::Contract { cond, .. } => remap_expr(cond, map),
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
@@ -446,11 +459,20 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
                 remap_expr(a, map);
             }
         }
-        ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. } => {
             remap_expr(left, map);
             remap_expr(right, map);
         }
-        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } => remap_expr(arg, map),
+        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } | ExprKind::Old(arg) => {
+            remap_expr(arg, map)
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            remap_expr(lo, map);
+            remap_expr(hi, map);
+            remap_expr(body, map);
+        }
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::CallParam { args, .. } => {
@@ -503,11 +525,13 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
         ExprKind::LitF64(_)
         | ExprKind::LitI32(_)
         | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
         | ExprKind::LitBool(_)
         | ExprKind::Local(_)
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
-        | ExprKind::FnRef(_) => {}
+        | ExprKind::FnRef(_)
+        | ExprKind::ResultVal => {}
     }
 }

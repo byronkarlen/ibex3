@@ -45,14 +45,34 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
             unchecked,
         } => !*unchecked || expr_may_trap_or_call(slab) || expr_may_trap_or_call(index),
         ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg } => expr_may_trap_or_call(arg),
-        ExprKind::Bin { left, right, .. } | ExprKind::IntDiv { left, right, .. } => {
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::Old(arg) => expr_may_trap_or_call(arg),
+        ExprKind::Cast { to, arg } => {
+            (*to == Ty::I53 && arg.ty == Ty::F64) || expr_may_trap_or_call(arg)
+        }
+        ExprKind::Bin { left, right, .. } => {
             expr_may_trap_or_call(left) || expr_may_trap_or_call(right)
         }
+        ExprKind::IntDiv {
+            op,
+            left,
+            right,
+            unchecked,
+        } => {
+            (!*unchecked && matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedImod))
+                || expr_may_trap_or_call(left)
+                || expr_may_trap_or_call(right)
+        }
+        ExprKind::I53Bin {
+            left,
+            right,
+            unchecked,
+            ..
+        } => !*unchecked || expr_may_trap_or_call(left) || expr_may_trap_or_call(right),
+        ExprKind::Quantifier { .. } => true,
         ExprKind::Ternary {
             cond,
             then_expr,
@@ -75,6 +95,7 @@ fn expr_is_pure_atom(e: &Expr) -> bool {
         ExprKind::LitF64(_)
             | ExprKind::LitI32(_)
             | ExprKind::LitU32(_)
+            | ExprKind::LitI53(_)
             | ExprKind::LitBool(_)
             | ExprKind::Local(_)
             | ExprKind::Global(_)
@@ -131,6 +152,7 @@ impl<'a> FnCEmitter<'a> {
                 }
             }
             ExprKind::LitU32(v) => format!("{v}u"),
+            ExprKind::LitI53(v) => format!("INT64_C({v})"),
             ExprKind::LitBool(b) => {
                 if *b { "1u".to_owned() } else { "0u".to_owned() }
             }
@@ -153,22 +175,108 @@ impl<'a> FnCEmitter<'a> {
                 }
             }
             ExprKind::Bin { op, left, right } => self.eval_bin(*op, left, right),
-            ExprKind::IntDiv { op, left, right } => {
-                let helper = match op {
-                    IntDivOp::Idiv => "ibx_i32_div",
-                    IntDivOp::Udiv => "ibx_u32_div",
-                    IntDivOp::Imod => "ibx_i32_mod",
-                    IntDivOp::Umod => "ibx_u32_mod",
-                };
+            ExprKind::I53Bin {
+                op,
+                left,
+                right,
+                unchecked,
+            } => {
                 let l = self.eval_expr_for_lhs(left, &[right]);
                 let r = self.eval_expr(right);
-                format!("{helper}({l}, {r})")
+                if *unchecked {
+                    let sym = match op {
+                        BinOp::Add => "+",
+                        BinOp::Sub => "-",
+                        BinOp::Mul => "*",
+                        _ => "+",
+                    };
+                    format!("(({l}) {sym} ({r}))")
+                } else {
+                    let helper = match op {
+                        BinOp::Add => "ibx_i53_add",
+                        BinOp::Sub => "ibx_i53_sub",
+                        BinOp::Mul => "ibx_i53_mul",
+                        _ => "ibx_i53_add",
+                    };
+                    let res = self.fresh("i53");
+                    let st = self.fresh("st");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "int64_t {res} = 0;");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "uint32_t {st} = {helper}({l}, {r}, &{res}, ibx_msg);"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+                    res
+                }
+            }
+            ExprKind::IntDiv {
+                op,
+                left,
+                right,
+                unchecked,
+            } => {
+                let l = self.eval_expr_for_lhs(left, &[right]);
+                let r = self.eval_expr(right);
+                match op {
+                    IntDivOp::CheckedIdiv | IntDivOp::CheckedImod => {
+                        if *unchecked {
+                            let sym = if *op == IntDivOp::CheckedIdiv { "/" } else { "%" };
+                            format!("(({l}) {sym} ({r}))")
+                        } else {
+                            let helper = if *op == IntDivOp::CheckedIdiv {
+                                "ibx_checked_i32_div"
+                            } else {
+                                "ibx_checked_i32_mod"
+                            };
+                            let res = self.fresh("div");
+                            let st = self.fresh("st");
+                            self.write_indent();
+                            let _ = writeln!(self.out, "int32_t {res} = 0;");
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "uint32_t {st} = {helper}({l}, {r}, &{res}, ibx_msg);"
+                            );
+                            self.write_indent();
+                            let _ = writeln!(
+                                self.out,
+                                "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};"
+                            );
+                            res
+                        }
+                    }
+                    IntDivOp::Idiv => format!("ibx_i32_div({l}, {r})"),
+                    IntDivOp::Udiv => format!("ibx_u32_div({l}, {r})"),
+                    IntDivOp::Imod => format!("ibx_i32_mod({l}, {r})"),
+                    IntDivOp::Umod => format!("ibx_u32_mod({l}, {r})"),
+                }
             }
             ExprKind::Cast { to, arg } => {
                 let a = self.eval_expr(arg);
                 match (*to, arg.ty) {
                     (Ty::I32, Ty::F64) => format!("ibx_f64_to_i32({a})"),
                     (Ty::U32, Ty::F64) => format!("ibx_f64_to_u32({a})"),
+                    (Ty::I53, Ty::F64) => {
+                        let res = self.fresh("i53");
+                        let st = self.fresh("st");
+                        self.write_indent();
+                        let _ = writeln!(self.out, "int64_t {res} = 0;");
+                        self.write_indent();
+                        let _ = writeln!(
+                            self.out,
+                            "uint32_t {st} = ibx_f64_to_i53({a}, &{res}, ibx_msg);"
+                        );
+                        self.write_indent();
+                        let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+                        res
+                    }
+                    (Ty::I53, Ty::U32) => format!("(int64_t)(uint32_t)({a})"),
+                    (Ty::I53, Ty::I53) => a,
+                    (Ty::I53, _) => format!("(int64_t)({a})"),
+                    (Ty::I32, Ty::I53) => format!("ibx_u32_to_i32((uint32_t)({a}))"),
                     (Ty::I32, _) => format!("(int32_t)({a})"),
                     (Ty::U32, _) => format!("(uint32_t)({a})"),
                     (Ty::F64, _) => format!("(double)({a})"),
@@ -756,6 +864,52 @@ impl<'a> FnCEmitter<'a> {
                 let _ = write!(s, " }}, {len}u }})");
                 s
             }
+            ExprKind::Old(inner) => {
+                let ptr = std::ptr::from_ref(e) as usize;
+                if let Some((_, snap)) = self.old_snapshots.iter().find(|(k, _)| *k == ptr) {
+                    snap.clone()
+                } else {
+                    self.eval_expr(inner)
+                }
+            }
+            ExprKind::ResultVal => self
+                .cur_result_var
+                .clone()
+                .unwrap_or_else(|| "(*ibx_out)".to_owned()),
+            ExprKind::Quantifier {
+                is_forall,
+                var,
+                lo,
+                hi,
+                body,
+            } => {
+                let lo_v = self.eval_expr_for_lhs(lo, &[hi]);
+                let hi_v = self.eval_expr(hi);
+                let res = self.fresh("q");
+                let qi = self.fresh("qi");
+                let init_b = if *is_forall { "1u" } else { "0u" };
+                self.write_indent();
+                let _ = writeln!(self.out, "uint8_t {res} = {init_b};");
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "for (int64_t {qi} = (int64_t)({lo_v}); {qi} < (int64_t)({hi_v}); {qi}++) {{"
+                );
+                self.indent += 1;
+                self.write_indent();
+                let _ = writeln!(self.out, "int32_t l_{} = (int32_t){qi};", var.0);
+                let bv = self.eval_expr(body);
+                self.write_indent();
+                if *is_forall {
+                    let _ = writeln!(self.out, "if (!({bv})) {{ {res} = 0u; break; }}");
+                } else {
+                    let _ = writeln!(self.out, "if ({bv}) {{ {res} = 1u; break; }}");
+                }
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+                res
+            }
             ExprKind::FnRef(_) | ExprKind::CallParam { .. } => "0".to_owned(),
         }
     }
@@ -862,7 +1016,268 @@ impl<'a> FnCEmitter<'a> {
             MathOp::Exp => format!("exp({})", vals[0]),
             MathOp::Log => format!("log({})", vals[0]),
             MathOp::Pow => format!("pow({}, {})", vals[0], vals[1]),
+            MathOp::F64TotalCmp => format!("ibx_f64_total_cmp({}, {})", vals[0], vals[1]),
         }
+    }
+
+    pub(crate) fn emit_fn_contract_entry(&mut self) {
+        let active = match self.opts.contracts {
+            ContractMode::Erase => false,
+            ContractMode::Boundary => self.func.exported,
+            ContractMode::Check => true,
+        };
+        if !active {
+            return;
+        }
+        // Snapshot `old(...)` expressions inside `ensures` / `invariant` at function entry.
+        let mut olds: Vec<(usize, &Expr)> = Vec::new();
+        collect_old_exprs_stmts(&self.func.body, &mut olds);
+        for (key, inner) in olds {
+            let val = self.eval_expr(inner);
+            let snap = self.fresh("old");
+            let ty = c_type(&self.module.types, inner.ty);
+            self.write_indent();
+            let _ = writeln!(self.out, "const {ty} {snap} = {val};");
+            self.old_snapshots.push((key, snap));
+        }
+    }
+
+    pub(crate) fn emit_fn_contract_ensures(&mut self, result_var: Option<&str>) {
+        let active = match self.opts.contracts {
+            ContractMode::Erase => false,
+            ContractMode::Boundary => self.func.exported,
+            ContractMode::Check => true,
+        };
+        if !active {
+            return;
+        }
+        let prev_res = self.cur_result_var.take();
+        self.cur_result_var = result_var.map(str::to_owned);
+        for s in &self.func.body {
+            if let Stmt::Contract {
+                kind: ContractKind::Ensures,
+                cond,
+                label,
+                ..
+            } = s
+            {
+                let c = self.eval_expr(cond);
+                let msg = contract_c_msg("ensures failed", label.as_deref());
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "if (IBX_UNLIKELY(!({c}))) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"{msg}\");"
+                );
+            }
+        }
+        self.cur_result_var = prev_res;
+    }
+
+    pub(crate) fn emit_return_with_contracts(&mut self, value: Option<&Expr>) {
+        if let Some(v) = value {
+            let r_val = self.eval_expr(v);
+            let rtmp = self.fresh("ret");
+            let rty = c_type(&self.module.types, self.func.ret_ty);
+            self.write_indent();
+            let _ = writeln!(self.out, "{rty} {rtmp} = {r_val};");
+            self.emit_fn_contract_ensures(Some(&rtmp));
+            self.write_indent();
+            let _ = writeln!(self.out, "*ibx_out = {rtmp};");
+        } else {
+            self.emit_fn_contract_ensures(None);
+        }
+        self.write_indent();
+        self.out.push_str("return IBX_OK;\n");
+    }
+
+    pub(crate) fn emit_contract_stmt(
+        &mut self,
+        kind: ContractKind,
+        cond: &Expr,
+        label: Option<&str>,
+    ) {
+        match self.opts.contracts {
+            ContractMode::Erase => return,
+            ContractMode::Boundary => {
+                if !self.func.exported || kind != ContractKind::Requires {
+                    return;
+                }
+            }
+            ContractMode::Check => {
+                if kind == ContractKind::Ensures {
+                    // Checked at every `return` / fallthrough.
+                    return;
+                }
+            }
+        }
+        if kind == ContractKind::Decreases {
+            let mv = self.eval_expr(cond);
+            let mtmp = self.fresh("dec");
+            self.write_indent();
+            let _ = writeln!(self.out, "int64_t {mtmp} = (int64_t)({mv});");
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "if (IBX_UNLIKELY({mtmp} < 0)) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"decreases measure negative\");"
+            );
+            if let Some((has, prev)) = self.while_measures.last().cloned() {
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "if (IBX_UNLIKELY({has} && {mtmp} >= {prev})) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"decreases measure did not decrease\");"
+                );
+                self.write_indent();
+                let _ = writeln!(self.out, "{prev} = {mtmp}; {has} = 1u;");
+            }
+            return;
+        }
+        let c = self.eval_expr(cond);
+        let pfx = match kind {
+            ContractKind::Requires => "requires failed",
+            ContractKind::Invariant => "invariant failed",
+            ContractKind::Assert => "assert failed",
+            ContractKind::Ensures => "ensures failed",
+            ContractKind::Decreases => "decreases failed",
+        };
+        let msg = contract_c_msg(pfx, label);
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "if (IBX_UNLIKELY(!({c}))) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"{msg}\");"
+        );
+    }
+}
+
+pub(crate) fn module_uses_alloc(module: &Module) -> bool {
+    let mut alloc = false;
+    let mut calls = Vec::new();
+    for g in &module.globals {
+        crate::certify_scan::scan_expr_alloc_calls(&g.init, &mut alloc, &mut calls);
+        if alloc {
+            return true;
+        }
+    }
+    for f in &module.functions {
+        crate::certify_scan::scan_stmts_alloc_calls(&f.body, &mut alloc, &mut calls);
+        if alloc {
+            return true;
+        }
+    }
+    false
+}
+
+fn contract_c_msg(pfx: &str, label: Option<&str>) -> String {
+    let raw = match label {
+        Some(l) if !l.is_empty() => format!("{pfx}: {l}"),
+        _ => pfx.to_owned(),
+    };
+    raw.chars()
+        .map(|ch| match ch {
+            '"' | '\\' | '\n' | '\r' => ' ',
+            c if c.is_ascii_graphic() || c == ' ' => c,
+            _ => ' ',
+        })
+        .collect()
+}
+
+fn collect_old_exprs_stmts<'a>(stmts: &'a [Stmt], out: &mut Vec<(usize, &'a Expr)>) {
+    for s in stmts {
+        match s {
+            Stmt::Contract {
+                kind: ContractKind::Ensures | ContractKind::Invariant,
+                cond,
+                ..
+            } => collect_old_exprs(cond, out),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_old_exprs_stmts(then_body, out);
+                collect_old_exprs_stmts(else_body, out);
+            }
+            Stmt::While { body, .. } => collect_old_exprs_stmts(body, out),
+            Stmt::ForCounted(cf) => collect_old_exprs_stmts(&cf.body, out),
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    collect_old_exprs_stmts(&a.body, out);
+                }
+                collect_old_exprs_stmts(default_body, out);
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, b) in arms {
+                    collect_old_exprs_stmts(b, out);
+                }
+                collect_old_exprs_stmts(default_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_old_exprs<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Expr)>) {
+    match &e.kind {
+        ExprKind::Old(inner) => {
+            out.push((std::ptr::from_ref(e) as usize, inner));
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IndexGet {
+            buf: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabAtField {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabRowRev {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::BinaryRead {
+            buf: left,
+            offset: right,
+            ..
+        } => {
+            collect_old_exprs(left, out);
+            collect_old_exprs(right, out);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg } => collect_old_exprs(arg, out),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_old_exprs(cond, out);
+            collect_old_exprs(then_expr, out);
+            collect_old_exprs(else_expr, out);
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            collect_old_exprs(lo, out);
+            collect_old_exprs(hi, out);
+            collect_old_exprs(body, out);
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. } => {
+            for a in args {
+                collect_old_exprs(a, out);
+            }
+        }
+        _ => {}
     }
 }
 

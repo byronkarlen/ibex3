@@ -22,10 +22,12 @@ pub enum IbxTrapCode {
     Stack = 7,
     Other = 8,
     Timeout = 9,
+    Contract = 10,
+    Arith = 11,
 }
 
 impl IbxTrapCode {
-    pub const ALL_TRAPS: [Self; 9] = [
+    pub const ALL_TRAPS: [Self; 11] = [
         Self::Bounds,
         Self::Alias,
         Self::Slab,
@@ -35,6 +37,8 @@ impl IbxTrapCode {
         Self::Stack,
         Self::Other,
         Self::Timeout,
+        Self::Contract,
+        Self::Arith,
     ];
 
     pub const fn c_const_suffix(self) -> &'static str {
@@ -49,6 +53,8 @@ impl IbxTrapCode {
             Self::Stack => "IBX_TRAP_STACK",
             Self::Other => "IBX_TRAP_OTHER",
             Self::Timeout => "IBX_TRAP_TIMEOUT",
+            Self::Contract => "IBX_TRAP_CONTRACT",
+            Self::Arith => "IBX_TRAP_ARITH",
         }
     }
 
@@ -64,6 +70,8 @@ impl IbxTrapCode {
             Self::Stack => "Stack",
             Self::Other => "Other",
             Self::Timeout => "Timeout",
+            Self::Contract => "Contract",
+            Self::Arith => "Arith",
         }
     }
 
@@ -79,6 +87,8 @@ impl IbxTrapCode {
             Self::Stack => "stack",
             Self::Other => "other",
             Self::Timeout => "timeout",
+            Self::Contract => "contract",
+            Self::Arith => "arith",
         }
     }
 
@@ -90,7 +100,9 @@ impl IbxTrapCode {
             | Self::Slice
             | Self::Codec
             | Self::Alloc
-            | Self::Stack => "RangeError",
+            | Self::Stack
+            | Self::Contract
+            | Self::Arith => "RangeError",
             Self::Ok | Self::Other | Self::Timeout => "Error",
         }
     }
@@ -99,8 +111,8 @@ impl IbxTrapCode {
 /// Normative Exact 3 / `ibex-vm` seam ABI version (`LLP 0017.004`).
 pub const IBX_SEAM_ABI_VERSION: u32 = 2;
 
-/// Emitter version string folded into cryptographic bundle hashes (`LLP 0017.004`).
-pub const IBX_EMITTER_VERSION: &str = "ibex-ts-0.4.0";
+/// Emitter version string folded into cryptographic bundle hashes (`LLP 0017.004`, `LLP 0017.005`).
+pub const IBX_EMITTER_VERSION: &str = "ibex-ts-0.5.0";
 
 /// Logical recursion depth cap enforced identically in C11 and JS/`.ibc` (`IBX_TRAP_STACK`).
 pub const IBX_MAX_RECURSION_DEPTH: u32 = 256;
@@ -206,7 +218,7 @@ fn collect_callees_stmts(stmts: &[crate::ir::Stmt], out: &mut Vec<usize>) {
                     collect_callees_expr(a, out);
                 }
             }
-            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::Contract { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
 }
@@ -232,6 +244,7 @@ fn collect_callees_expr(e: &crate::ir::Expr, out: &mut Vec<usize>) {
         } => collect_callees_expr(arg, out),
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
         | ExprKind::IndexGet {
             buf: left,
             index: right,

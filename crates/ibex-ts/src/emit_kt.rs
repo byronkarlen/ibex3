@@ -656,6 +656,7 @@ fn emit_jni_return(ret_ty: Ty, out: &mut String) {
         Ty::Bool => out.push_str("    return out_val != 0u ? JNI_TRUE : JNI_FALSE;\n"),
         Ty::I32 => out.push_str("    return (jint)out_val;\n"),
         Ty::U32 => out.push_str("    return (jint)out_val;\n"),
+        Ty::I53 => out.push_str("    return (jlong)out_val;\n"),
         Ty::F64 => out.push_str("    return (jdouble)out_val;\n"),
         _ => out.push_str("    return 0;\n"),
     }
@@ -681,6 +682,7 @@ fn kt_jni_scalar(ty: Ty) -> &'static str {
     match ty {
         Ty::Bool => "Boolean",
         Ty::I32 | Ty::U32 => "Int",
+        Ty::I53 => "Long",
         Ty::F64 => "Double",
         _ => "Int",
     }
@@ -691,6 +693,7 @@ fn kt_pub_scalar(ty: Ty) -> &'static str {
         Ty::Bool => "Boolean",
         Ty::I32 => "Int",
         Ty::U32 => "UInt",
+        Ty::I53 => "Long",
         Ty::F64 => "Double",
         _ => "Int",
     }
@@ -701,6 +704,7 @@ fn kt_jni_ret(ty: Ty) -> &'static str {
         Ty::Void | Ty::Error => "Unit",
         Ty::Bool => "Boolean",
         Ty::I32 | Ty::U32 => "Int",
+        Ty::I53 => "Long",
         Ty::F64 => "Double",
         _ => "Int",
     }
@@ -712,6 +716,7 @@ fn kt_pub_ret(ty: Ty) -> &'static str {
         Ty::Bool => "Boolean",
         Ty::I32 => "Int",
         Ty::U32 => "UInt",
+        Ty::I53 => "Long",
         Ty::F64 => "Double",
         _ => "Int",
     }
@@ -721,6 +726,7 @@ fn kt_jni_heap_ty(ty: Ty) -> &'static str {
     match ty {
         Ty::Bool => "Boolean",
         Ty::I32 | Ty::U32 => "Int",
+        Ty::I53 => "Long",
         Ty::F64 => "Double",
         Ty::TypedArray(TaKind::F64) => "DoubleArray",
         Ty::TypedArray(TaKind::F32) => "FloatArray",
@@ -739,6 +745,7 @@ fn jni_c_ret(ty: Ty) -> &'static str {
         Ty::Void | Ty::Error => "void",
         Ty::Bool => "jboolean",
         Ty::I32 | Ty::U32 => "jint",
+        Ty::I53 => "jlong",
         Ty::F64 => "jdouble",
         _ => "jint",
     }
@@ -748,6 +755,7 @@ fn jni_c_scalar(ty: Ty) -> &'static str {
     match ty {
         Ty::Bool => "jboolean",
         Ty::I32 | Ty::U32 => "jint",
+        Ty::I53 => "jlong",
         Ty::F64 => "jdouble",
         _ => "jint",
     }
@@ -758,6 +766,7 @@ fn jni_scalar_to_c(ty: Ty, idx: usize) -> String {
         Ty::Bool => format!("(uint8_t)(p_{idx} != JNI_FALSE ? 1u : 0u)"),
         Ty::I32 => format!("(int32_t)p_{idx}"),
         Ty::U32 => format!("(uint32_t)p_{idx}"),
+        Ty::I53 => format!("(int64_t)p_{idx}"),
         Ty::F64 => format!("(double)p_{idx}"),
         _ => format!("(int32_t)p_{idx}"),
     }
@@ -767,6 +776,7 @@ fn jni_c_heap_param(ty: Ty) -> &'static str {
     match ty {
         Ty::Bool => "jboolean",
         Ty::I32 | Ty::U32 => "jint",
+        Ty::I53 => "jlong",
         Ty::F64 => "jdouble",
         Ty::TypedArray(TaKind::F64) => "jdoubleArray",
         Ty::TypedArray(TaKind::F32) => "jfloatArray",

@@ -822,6 +822,7 @@ int main(void) {{
         &JsEmitOptions {
             esm_exports: false,
             emit_runner: false,
+            ..Default::default()
         },
     );
     js.push_str(

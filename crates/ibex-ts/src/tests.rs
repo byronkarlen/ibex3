@@ -35,6 +35,7 @@ fn assert_three_way_parity(name: &str, src: &str, expected: &str) {
         symbol_prefix: String::new(),
         fast_build: false,
         ubsan: true,
+        ..Default::default()
     };
     let c_src = emit_c(&checked.module, &c_opts);
     let bin = unique_tmp(name);
@@ -60,6 +61,7 @@ fn assert_three_way_parity(name: &str, src: &str, expected: &str) {
         &JsEmitOptions {
             esm_exports: false,
             emit_runner: true,
+            ..Default::default()
         },
     );
     let js_file = unique_tmp(&format!("{name}.mjs"));
@@ -333,6 +335,7 @@ export function scanSlab(slab: SlabView<MsgRow>): f64 {
             symbol_prefix: String::new(),
             fast_build: false,
             ubsan: true,
+            ..Default::default()
         },
     );
     let bytes_csv: String = raw_bytes
@@ -352,6 +355,7 @@ export function scanSlab(slab: SlabView<MsgRow>): f64 {
             symbol_prefix: String::new(),
             fast_build: false,
             ubsan: true,
+            ..Default::default()
         },
     )
     .expect("compile slab native");
@@ -369,6 +373,7 @@ export function scanSlab(slab: SlabView<MsgRow>): f64 {
         &JsEmitOptions {
             esm_exports: false,
             emit_runner: false,
+            ..Default::default()
         },
     );
     js_src.push_str(&format!(
@@ -394,6 +399,7 @@ export function scanBytes(buf: Uint8Array): f64 {
         &JsEmitOptions {
             esm_exports: false,
             emit_runner: false,
+            ..Default::default()
         },
     );
     emitted_js.push_str(&format!(
@@ -548,7 +554,8 @@ export function badTransitiveAlloc(n: i32): f64 {
         "expected >=2 IBX2001 mandatory export no-alloc rejections: {codes:?}"
     );
 
-    // 2. Decoupled safety vs T0 optimization tier: binary search is `export_safe=true`, `tier="T1"`.
+    // 2. Tier 1 relational DBM proves `lowerBound` binary search T0 with ZERO annotations,
+    // while genuinely data-dependent indirect gather stays `export_safe=true`, `tier="T1"`!
     let bsearch = r#"
 export function lowerBound(sorted: Int32Array, target: i32): i32 {
     let lo: i32 = 0;
@@ -563,6 +570,13 @@ export function lowerBound(sorted: Int32Array, target: i32): i32 {
     }
     return lo;
 }
+export function indirectGather(vals: Int32Array, indices: Int32Array): i32 {
+    let acc: i32 = 0;
+    for (let i = 0; i < indices.length; i++) {
+        acc = (acc + vals[indices[i]]) | 0;
+    }
+    return acc;
+}
 function benchMain(): i32 {
     const a = new Int32Array(8);
     for (let i = 0; i < 8; i++) a[i] = (i * 10) | 0;
@@ -572,8 +586,12 @@ function benchMain(): i32 {
     let checked = check_and_certify("bsearch.ibx.ts", bsearch, false).expect("safe export passes");
     assert!(checked.report.functions[0].export_safe);
     assert!(checked.report.functions[0].no_alloc);
-    assert!(!checked.report.functions[0].bounds_eliminated);
-    assert_eq!(checked.report.functions[0].tier, "T1");
+    assert!(checked.report.functions[0].bounds_eliminated);
+    assert_eq!(checked.report.functions[0].tier, "T0");
+    assert!(checked.report.functions[1].export_safe);
+    assert!(checked.report.functions[1].no_alloc);
+    assert!(!checked.report.functions[1].bounds_eliminated);
+    assert_eq!(checked.report.functions[1].tier, "T1");
     assert_three_way_parity("bsearch", bsearch, "OK 4");
 
     // 3. Entry-checked `&mut` exclusivity traps identically on Native C11, Node plain JS, and ibex-vm .ibc!
@@ -607,7 +625,7 @@ function benchMain(): f64 {
     );
 
     // Node plain JS must throw RangeError("ibex-ts trap: aliased mutable buffer")
-    let js_src = emit_js(&ch_alias.module, &JsEmitOptions { esm_exports: false, emit_runner: true });
+    let js_src = emit_js(&ch_alias.module, &JsEmitOptions { esm_exports: false, emit_runner: true, ..Default::default() });
     let js_path = unique_tmp("alias_trap.mjs");
     std::fs::write(&js_path, &js_src).expect("write alias_trap.mjs");
     let node_out = Command::new("node").arg(&js_path).output().expect("run node alias_trap");
