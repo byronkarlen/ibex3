@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ibex_ts::{
-    CEmitOptions, ContractMode, FalsifyOptions, JsEmitOptions, SelfAuditOptions,
-    apply_diagnostic_fixes, check_and_certify, check_and_certify_path, check_embeddable_module,
-    compile_c_to_binary, compile_to_ibc, emit_bundle_with_package, emit_c, emit_dts, emit_h_named,
-    emit_jni_c, emit_js, emit_kt, emit_modulemap, emit_proguard, emit_rs, emit_seam_rs,
-    emit_swift, falsify_module, format_diagnostics_human, format_diagnostics_json,
-    format_facts_at_line, format_repair_packets_json, ibex_ts_prelude, sanitize_c_stem,
-    self_audit_module,
+    CEmitOptions, ContractMode, FalsifyOptions, JsEmitOptions, ModuleTheoremLock, SelfAuditOptions,
+    analyze_spec_strength, apply_diagnostic_fixes, check_and_certify, check_and_certify_path,
+    check_embeddable_module, check_theorem_lock, compile_c_to_binary, compile_to_ibc,
+    emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt,
+    emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, falsify_module,
+    format_diagnostics_human, format_diagnostics_json, format_facts_at_line,
+    format_repair_packets_json, ibex_ts_prelude, sanitize_c_stem, self_audit_module,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -67,6 +67,8 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut run_falsify = false;
     let mut run_explain = false;
     let mut run_self_audit = false;
+    let mut run_spec_strength = false;
+    let mut spec_lock_baseline: Option<PathBuf> = None;
     let mut facts_at_line: Option<u32> = None;
 
     let mut i = 0;
@@ -83,6 +85,15 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "--falsify" => run_falsify = true,
             "--explain" => run_explain = true,
             "--self-audit" | "--probe-unreachable" => run_self_audit = true,
+            "--spec-strength" => run_spec_strength = true,
+            "--spec-lock" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("ibex3c --ibx: --spec-lock requires a baseline .ibx.ts path");
+                    return ExitCode::from(2);
+                };
+                spec_lock_baseline = Some(PathBuf::from(v));
+            }
             "--facts-at" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()).and_then(|s| s.parse::<u32>().ok()) else {
@@ -385,6 +396,43 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             Err(e) => {
                 eprintln!("ibex3c --ibx --self-audit: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if let Some(ref base_path) = spec_lock_baseline {
+        match check_and_certify_path(base_path, certify_strict) {
+            Ok(base_checked) => {
+                let base_lock = ModuleTheoremLock::from_checked(&base_checked);
+                let cur_lock = ModuleTheoremLock::from_checked(&checked);
+                let lrep = check_theorem_lock(&base_lock, &cur_lock);
+                if !lrep.ok {
+                    if certify_json || diagnostics_json {
+                        println!("{}", format_diagnostics_json(&lrep.diagnostics));
+                    } else {
+                        eprintln!("{}", format_diagnostics_human(&lrep.diagnostics));
+                    }
+                    return ExitCode::from(1);
+                }
+            }
+            Err(diags) => {
+                eprintln!(
+                    "ibex3c --ibx --spec-lock baseline failed:\n{}",
+                    format_diagnostics_human(&diags)
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if run_spec_strength {
+        match analyze_spec_strength(&checked) {
+            Ok(srep) => {
+                print!("{}", srep.format_human());
+            }
+            Err(e) => {
+                eprintln!("ibex3c --ibx --spec-strength: {e}");
                 return ExitCode::from(2);
             }
         }

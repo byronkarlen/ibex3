@@ -437,3 +437,111 @@ export function nonLinearEnsures(x: i32): i32 {
         "expected facts-at to show `i >= 0`: {facts}"
     );
 }
+
+#[test]
+fn v053_spec_lock_ratchet_output_perturbation_mutant_kill_and_degenerate_path() {
+    // 1. Contract Ratchet (`--spec-lock`):
+    //    - Adding a loop `invariant(...)` or renaming locals keeps theorem_hash IDENTICAL (passes!).
+    //    - Strengthening `requires(...)` or weakening `ensures(...)` triggers `IBX4001 [THEOREM_WEAKENED]`!
+    let base_src = r#"
+// @ibx:require(no-alloc, bounds-eliminated)
+export function sumUp(n: i32): i32 {
+    requires(n >= 0 && n <= 100);
+    ensures(result() >= 0);
+    let s: i32 = 0;
+    for (let i = 0; i < n; i++) {
+        s = (s + i) | 0;
+    }
+    return s;
+}
+"#;
+    let hint_edit_src = r#"
+// @ibx:require(no-alloc, bounds-eliminated)
+export function sumUp(limit: i32): i32 {
+    requires(limit >= 0 && limit <= 100);
+    ensures(result() >= 0);
+    let acc: i32 = 0;
+    for (let idx = 0; idx < limit; idx++) {
+        invariant(acc >= 0);
+        acc = (acc + idx) | 0;
+    }
+    return acc;
+}
+"#;
+    let weakened_src = r#"
+// @ibx:require(no-alloc, bounds-eliminated)
+export function sumUp(n: i32): i32 {
+    requires(n >= 0 && n <= 10);
+    let s: i32 = 0;
+    for (let i = 0; i < n; i++) {
+        s = (s + i) | 0;
+    }
+    return s;
+}
+"#;
+    let b_chk = check_and_certify("lock_base.ibx.ts", base_src, false).expect("base");
+    let h_chk = check_and_certify("lock_hint.ibx.ts", hint_edit_src, false).expect("hint");
+    let w_chk = check_and_certify("lock_weak.ibx.ts", weakened_src, false).expect("weak");
+
+    let b_lock = crate::ModuleTheoremLock::from_checked(&b_chk);
+    let h_lock = crate::ModuleTheoremLock::from_checked(&h_chk);
+    let w_lock = crate::ModuleTheoremLock::from_checked(&w_chk);
+
+    assert_eq!(
+        b_lock.functions[0].theorem_hash, h_lock.functions[0].theorem_hash,
+        "renaming locals & adding invariant proof hints must preserve theorem_hash"
+    );
+    assert_ne!(
+        b_lock.functions[0].proof_hint_hash, h_lock.functions[0].proof_hint_hash,
+        "proof_hint_hash should reflect added invariant"
+    );
+    let ok_rep = crate::check_theorem_lock(&b_lock, &h_lock);
+    assert!(ok_rep.ok, "proof-hint edit must pass lock: {:?}", ok_rep.violations);
+
+    let bad_rep = crate::check_theorem_lock(&b_lock, &w_lock);
+    assert!(!bad_rep.ok, "weakened theorem MUST fail lock");
+    assert!(bad_rep.diagnostics.iter().any(|d| d.code == "IBX4001"));
+    assert!(bad_rep.violations.iter().any(|v| v.kind == "requires-strengthened"));
+    assert!(bad_rep.violations.iter().any(|v| v.kind == "ensures-weakened"));
+
+    // 2. Output-perturbation spec strength + mutant kill-score + degenerate-path detector!
+    let strength_src = r#"
+export function strongInc(x: i32): i32 {
+    requires(x >= 0 && x <= 100);
+    ensures(result() === x + 1);
+    return (x + 1) | 0;
+}
+export function weakSpecFn(x: i32): i32 {
+    requires(x >= 0 && x <= 100);
+    ensures(result() >= 0);
+    return (x + 1) | 0;
+}
+export function alwaysNegOne(x: i32): i32 {
+    if (x >= -1000000) return -1;
+    return 0;
+}
+"#;
+    let ch_str = check_and_certify("strength.ibx.ts", strength_src, false).expect("check strength");
+    let srep = crate::analyze_spec_strength(&ch_str).expect("spec strength");
+    // `strongInc` kills ALL 3 perturbations (`result := 0`, `result + 1`, `result - 1`),
+    // while `weakSpecFn` allows `result := 0` and `result + 1` to survive!
+    assert!(
+        !srep.perturbation_survivors.iter().any(|p| p.fn_name == "strongInc"),
+        "strongInc should kill all perturbations: {}",
+        srep.format_human()
+    );
+    assert!(
+        srep.perturbation_survivors
+            .iter()
+            .any(|p| p.fn_name == "weakSpecFn" && p.perturbation == "result := 0"),
+        "weakSpecFn should flag surviving `result := 0` perturbation: {}",
+        srep.format_human()
+    );
+    assert!(
+        srep.degenerate_warnings
+            .iter()
+            .any(|d| d.fn_name == "alwaysNegOne" && d.dominant_return == "-1"),
+        "alwaysNegOne should trigger DEGENERATE_PATH warning: {}",
+        srep.format_human()
+    );
+}

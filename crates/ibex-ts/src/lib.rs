@@ -33,6 +33,7 @@ pub mod module_link;
 mod monomorph;
 pub mod repair_packet;
 pub mod self_audit;
+pub mod spec_guard;
 pub mod trap;
 pub mod types;
 pub mod verify_dbm;
@@ -63,6 +64,11 @@ pub use repair_packet::{
     format_repair_packets_json,
 };
 pub use self_audit::{SelfAuditOptions, SelfAuditReport, SelfAuditViolation, self_audit_module};
+pub use spec_guard::{
+    DegenerateWarning, FnTheoremSurface, LockCheckReport, LockViolation, ModuleTheoremLock,
+    MutantSurvivor, PerturbationSurvivor, SpecStrengthReport, analyze_spec_strength,
+    check_theorem_lock,
+};
 pub use ir::{ContractMode, Module};
 pub use module_link::{LinkedSource, link_module_path};
 pub use trap::{
