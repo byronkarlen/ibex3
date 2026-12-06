@@ -2,12 +2,12 @@
   "schema_version": 1,
   "llp": "LLP 0015",
   "verified_tier": "Phases 0-1 (VM-granularity T1b server containment + verified out-of-cage kernel/verifier core)",
-  "git_sha": "bf2c6bb9e41e408922a71bfe94ea64f2554fa54b",
+  "git_sha": "6776445034796a1f6acf26017ab862e2a102e38d",
   "dirty_files_at_generation": 0,
-  "generated_utc": "2026-12-06T10:18:27Z",
+  "generated_utc": "2026-12-06T10:44:06Z",
   "tcb_doc": "TCB.md",
   "release_binary_sha256": {
-    "target/release/ibex3": "2e4ae897d1b3392c23553ccc606be406f9a9c101b19b53427f8208aef82ecb8c"
+    "target/release/ibex3": "3c939fc3b37ebbdd7cb554d7c611e2b86a2ea45d5622833d408a80243c66d0a7"
   },
   "provers": {
     "lean4": "Lean (version 4.34.1, arm64-apple-darwin24.6.0, commit 5045d0056413266e57c625dcd7c365b10e377c52, Release)",
@@ -38,7 +38,7 @@
     "verus": {
       "status": "passed",
       "entry": "formal/verus/lib.rs",
-      "verified_obligations": 202,
+      "verified_obligations": 274,
       "errors": 0,
       "assume_or_admit_or_external_body": 0,
       "modules": [
@@ -50,8 +50,11 @@
         "formal/verus/safe_api_rooting_proofs.rs"
       ],
       "shared_production_cores": [
+        "crates/ibex-value/src/value_core.rs",
         "crates/ibex-heap/src/ept_core.rs",
-        "crates/ibex-bc/src/verify_core.rs"
+        "crates/ibex-bc/src/verify_core.rs",
+        "crates/ibex-compile/src/package_policy_core.rs",
+        "crates/ibex-vm/src/cap_table_core.rs"
       ]
     }
   },
