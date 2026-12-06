@@ -13,6 +13,8 @@ pub mod fs_ops;
 #[cfg(feature = "net")]
 pub mod net_ops;
 pub mod proc_ops;
+#[cfg(feature = "sqlite")]
+pub mod sqlite_ops;
 #[cfg(feature = "net")]
 pub mod ws_ops;
 #[cfg(feature = "zlib")]
@@ -72,6 +74,8 @@ static CLI_FS_PATH_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs
 static CLI_UTILS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_utils.ibc"));
 #[cfg(any(feature = "zlib", feature = "crypto"))]
 static CLI_EXTRAS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_extras.ibc"));
+#[cfg(feature = "sqlite")]
+static CLI_SQLITE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_sqlite.ibc"));
 
 thread_local! {
     pub(crate) static CLI_ARGV: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -312,6 +316,8 @@ fn attach_restored_cli_host_inner(
 
     ignore_sigpipe_once();
     fs_ops::reset_fd_table();
+    #[cfg(feature = "sqlite")]
+    sqlite_ops::reset_sqlite_conns();
     CLI_ARGV.with(|cell| *cell.borrow_mut() = argv);
     START_INSTANT.with(|cell| *cell.borrow_mut() = Some(Instant::now()));
     EXPLICIT_EXIT.with(|cell| *cell.borrow_mut() = None);
@@ -478,6 +484,8 @@ fn install_cli_host_inner(
 
     ignore_sigpipe_once();
     fs_ops::reset_fd_table();
+    #[cfg(feature = "sqlite")]
+    sqlite_ops::reset_sqlite_conns();
     CLI_ARGV.with(|cell| *cell.borrow_mut() = argv);
     START_INSTANT.with(|cell| *cell.borrow_mut() = Some(Instant::now()));
     EXPLICIT_EXIT.with(|cell| *cell.borrow_mut() = None);
@@ -606,6 +614,16 @@ fn install_cli_host_inner(
         ]);
     }
 
+    #[cfg(feature = "sqlite")]
+    ops.extend_from_slice(&[
+        ("sqliteOpen", sqlite_ops::OP_SQLITE_OPEN),
+        ("sqliteClose", sqlite_ops::OP_SQLITE_CLOSE),
+        ("sqliteExec", sqlite_ops::OP_SQLITE_EXEC),
+        ("sqliteRun", sqlite_ops::OP_SQLITE_RUN),
+        ("sqliteGet", sqlite_ops::OP_SQLITE_GET),
+        ("sqliteAll", sqlite_ops::OP_SQLITE_ALL),
+    ]);
+
     for (name, op_id) in ops {
         let fn_ptr = alloc_external_native_fn(vm, name, mod_id, op_id).map_err(|_| {
             vm.pop_roots(r_b);
@@ -638,6 +656,13 @@ fn install_cli_host_inner(
         run_shim_init(vm, CLI_EXTRAS_IBC, &[b3, h3]).inspect_err(|_| vm.pop_roots(r_b))?;
     }
 
+    #[cfg(feature = "sqlite")]
+    {
+        let b4 = vm.root_at(r_b);
+        let h4 = vm.root_at(r_h);
+        run_shim_init(vm, CLI_SQLITE_IBC, &[b4, h4]).inspect_err(|_| vm.pop_roots(r_b))?;
+    }
+
     let final_h = vm.root_at(r_h);
     vm.pop_roots(r_b);
     let root_idx = vm.push_root(final_h);
@@ -661,6 +686,8 @@ fn dispatch_cli_host(
         50..=59 => zlib_ops::dispatch_zlib(vm, args, op),
         #[cfg(feature = "crypto")]
         60..=69 => crypto_ops::dispatch_crypto(vm, args, op),
+        #[cfg(feature = "sqlite")]
+        70..=79 => sqlite_ops::dispatch_sqlite(vm, args, op),
         #[cfg(feature = "net")]
         80..=89 => net_ops::dispatch_net(vm, args, op),
         _ => Ok(Value::UNDEFINED),

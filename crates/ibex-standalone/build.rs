@@ -34,4 +34,7 @@ fn main() {
     if env::var_os("CARGO_FEATURE_ZLIB").is_some() || env::var_os("CARGO_FEATURE_CRYPTO").is_some() {
         compile_shim(&out_dir, "js/cli_extras.js", "cli_extras.ibc");
     }
+    if env::var_os("CARGO_FEATURE_SQLITE").is_some() {
+        compile_shim(&out_dir, "js/cli_sqlite.js", "cli_sqlite.ibc");
+    }
 }

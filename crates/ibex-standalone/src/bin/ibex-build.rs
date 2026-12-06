@@ -9,15 +9,16 @@
 //!
 //! @ref LLP 0016#31-build--packaging-pipeline — single-file CLI packager
 
-use ibex_compile::{CompileOptions, compile_source};
+use ibex_aot::{EmitOptions, emit_c_module_with_options};
 use ibex_standalone::bundler::{
-    BundlerMode, StubProfile, bundle_entry, detect_required_profile, detect_stub_format,
+    BundlerMode, StubProfile, compile_entry, detect_stub_format,
 };
 use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host_with_profile, set_embedded_vfs,
 };
 use ibex_standalone::trailer::{
-    FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_WEB_FETCH, append_payload_with_vfs,
+    FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_SQLITE, FLAG_WEB_FETCH,
+    append_payload_with_vfs,
 };
 use ibex_standalone::vfs::EmbeddedVfs;
 use ibex_vm::object::{get_prop_by_atom, put_own_prop_unchecked};
@@ -44,10 +45,14 @@ struct BuildOpts {
     web_fetch: bool,
     snapshot: bool,
     snapshot_entry: Option<String>,
+    aot: bool,
+    aot_rt: Option<PathBuf>,
+    aot_cc: Option<String>,
+    emit_c: Option<PathBuf>,
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  ibex-build <entry.ts|js|mjs> -o <out-bin> [--profile auto|cli|crypto|net] [--target <target>] [--bundler auto|native|bun] [--stub <path>] [--embed <src>[=<mount>]]... [--snapshot] [--entry <exportName>] [--no-gzip] [--no-minify] [--no-lockdown] [--no-web]\n  ibex-build run <entry.ts|js|mjs> [--profile auto|cli|crypto|net] [--bundler auto|native|bun] [--stub <path>] [--no-lockdown] [-- <app-args...>]"
+    "Usage:\n  ibex-build <entry.ts|js|mjs> -o <out-bin> [--profile auto|cli|crypto|net|sqlite] [--target <target>] [--bundler auto|native|bun] [--stub <path>] [--embed <src>[=<mount>]]... [--snapshot] [--entry <exportName>] [--aot] [--aot-rt <lib.a>] [--aot-cc <clang>] [--emit-c <out.c>] [--no-gzip] [--no-minify] [--no-lockdown] [--no-web]\n  ibex-build run <entry.ts|js|mjs> [--profile auto|cli|crypto|net|sqlite] [--bundler auto|native|bun] [--stub <path>] [--no-lockdown] [-- <app-args...>]"
 }
 
 fn parse_embed_spec(raw: &str) -> (PathBuf, Option<String>) {
@@ -79,6 +84,10 @@ fn parse_args() -> Result<BuildOpts, String> {
     let mut web_fetch = true;
     let mut snapshot = false;
     let mut snapshot_entry: Option<String> = None;
+    let mut aot = false;
+    let mut aot_rt: Option<PathBuf> = None;
+    let mut aot_cc: Option<String> = None;
+    let mut emit_c: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -135,6 +144,31 @@ fn parse_args() -> Result<BuildOpts, String> {
                 embeds.push(parse_embed_spec(v));
             }
             "--snapshot" => snapshot = true,
+            "--aot" => aot = true,
+            "--aot-rt" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--aot-rt requires a path to libibex_standalone_aot_rt.a".to_string())?;
+                aot_rt = Some(PathBuf::from(v));
+                aot = true;
+            }
+            "--aot-cc" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--aot-cc requires a C compiler binary".to_string())?;
+                aot_cc = Some(v.clone());
+                aot = true;
+            }
+            "--emit-c" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--emit-c requires an output .c path".to_string())?;
+                emit_c = Some(PathBuf::from(v));
+                aot = true;
+            }
             "--entry" => {
                 i += 1;
                 let v = args
@@ -178,7 +212,141 @@ fn parse_args() -> Result<BuildOpts, String> {
         web_fetch,
         snapshot,
         snapshot_entry,
+        aot,
+        aot_rt,
+        aot_cc,
+        emit_c,
     })
+}
+
+fn locate_aot_rt_lib(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!("specified --aot-rt does not exist: {}", p.display()));
+    }
+    if let Ok(p) = env::var("IBEX_STANDALONE_AOT_RT_LIB") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Ok(pb);
+        }
+    }
+    let mut cands = Vec::new();
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        cands.push(dir.join("libibex_standalone_aot_rt.a"));
+        if let Some(td) = dir.parent() {
+            cands.push(td.join("release-size/libibex_standalone_aot_rt.a"));
+            cands.push(td.join("release/libibex_standalone_aot_rt.a"));
+            cands.push(td.join("debug/libibex_standalone_aot_rt.a"));
+        }
+    }
+    cands.push(PathBuf::from("target/release-size/libibex_standalone_aot_rt.a"));
+    cands.push(PathBuf::from("target/release/libibex_standalone_aot_rt.a"));
+    cands.push(PathBuf::from("target/debug/libibex_standalone_aot_rt.a"));
+    cands.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        "could not locate libibex_standalone_aot_rt.a; run `cargo build --profile release-size -p ibex-standalone-aot-rt` or pass `--aot-rt <path>`".to_string()
+    })
+}
+
+fn build_aot_cli_binary(
+    ibc_bytes: &[u8],
+    output_path: &PathBuf,
+    rt_lib: &PathBuf,
+    cc: &str,
+    emit_c: Option<&PathBuf>,
+    flags: u32,
+) -> Result<u64, String> {
+    let emit_opts = EmitOptions {
+        emit_main: false,
+        embed_abi_header: true,
+        symbol_prefix: "ibex_aot".to_string(),
+        compile_mask: None,
+    };
+    let mut c_src = emit_c_module_with_options(ibc_bytes, &emit_opts)?;
+    c_src.push_str("\nstatic const uint8_t ibex_standalone_ibc_bytes[] = {\n");
+    for chunk in ibc_bytes.chunks(16) {
+        c_src.push_str("    ");
+        for b in chunk {
+            use std::fmt::Write as _;
+            let _ = write!(c_src, "0x{b:02x}, ");
+        }
+        c_src.push('\n');
+    }
+    c_src.push_str("};\n");
+    c_src.push_str(&format!(
+        "extern int ibex_standalone_aot_main(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const void *fns_ptr, size_t num_fns, uint32_t flags);\nint main(void) {{\n    return ibex_standalone_aot_main(ibex_standalone_ibc_bytes, sizeof(ibex_standalone_ibc_bytes), ibex_aot_ibc_hash, ibex_aot_abi_version, ibex_aot_fns, ibex_aot_num_fns, {flags}u);\n}}\n"
+    ));
+
+    let (c_path, remove_c) = if let Some(p) = emit_c {
+        fs::write(p, &c_src).map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+        (p.clone(), false)
+    } else {
+        let p = env::temp_dir().join(format!("ibex-standalone-aot-{}.c", process::id()));
+        fs::write(&p, &c_src).map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+        (p, true)
+    };
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let tmp_out = output_path.with_extension(format!("aot.tmp.{}", process::id()));
+
+    let mut cmd = Command::new(cc);
+    cmd.arg("-std=gnu11")
+        .arg("-O3")
+        .arg("-ffp-contract=off")
+        .arg("-fno-fast-math")
+        .arg("-ffunction-sections")
+        .arg("-fdata-sections")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Wno-unused-label")
+        .arg("-Wno-unused-variable")
+        .arg("-Wno-unused-but-set-variable")
+        .arg("-Wno-unused-parameter")
+        .arg("-Wno-unused-function")
+        .arg(&c_path)
+        .arg(rt_lib)
+        .arg("-o")
+        .arg(&tmp_out);
+    #[cfg(target_os = "linux")]
+    {
+        cmd.arg("-Wl,--gc-sections")
+            .arg("-s")
+            .args(["-lm", "-ldl", "-lpthread"]);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        cmd.arg("-Wl,-dead_strip").args(["-lm", "-lpthread"]);
+    }
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
+    if remove_c {
+        let _ = fs::remove_file(&c_path);
+    }
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp_out);
+        return Err(format!(
+            "`{cc}` AOT link failed ({}):\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+
+    fs::rename(&tmp_out, output_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_out);
+        format!("failed to rename AOT binary to {}: {e}", output_path.display())
+    })?;
+    let size = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    Ok(size)
 }
 
 fn locate_stub(
@@ -200,11 +368,16 @@ fn locate_stub(
     }
     let preferred = profile.stub_filename();
     let fallbacks: &[&str] = match profile {
-        StubProfile::Net => &[preferred, "ibex-stub"],
-        StubProfile::Crypto => &[preferred, "ibex-stub-net", "ibex-stub"],
-        StubProfile::Cli | StubProfile::Auto => {
-            &[preferred, "ibex-stub-crypto", "ibex-stub-net", "ibex-stub"]
-        }
+        StubProfile::Sqlite => &[preferred, "ibex-stub"],
+        StubProfile::Net => &[preferred, "ibex-stub-sqlite", "ibex-stub"],
+        StubProfile::Crypto => &[preferred, "ibex-stub-net", "ibex-stub-sqlite", "ibex-stub"],
+        StubProfile::Cli | StubProfile::Auto => &[
+            preferred,
+            "ibex-stub-crypto",
+            "ibex-stub-net",
+            "ibex-stub-sqlite",
+            "ibex-stub",
+        ],
     };
 
     let mut dirs = Vec::new();
@@ -270,27 +443,33 @@ fn main() {
 
     let t_total = Instant::now();
 
-    // 1. Bundle
-    let t_bundle = Instant::now();
-    let (bundle_src, used_node, bundler_used) =
-        match bundle_entry(&opts.entry, opts.minify, opts.bundler) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("{e}");
-                process::exit(1);
-            }
-        };
-    let bundle_ms = t_bundle.elapsed().as_secs_f64() * 1000.0;
+    // 1. Bundle + compile to .ibc (native Oxc multi-file resolver first, falling back to Bun for npm)
+    let compiled = match compile_entry(&opts.entry, opts.minify, opts.bundler, opts.snapshot) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            process::exit(1);
+        }
+    };
+    let bundle_ms = compiled.bundle_ms;
+    let bundler_used = compiled.bundler_used;
+    let used_node = compiled.used_node;
+    let required_profile = compiled.required_profile;
+    let total_source_bytes = compiled.total_source_bytes;
+    let ibc_bytes = compiled.ibc_bytes;
+    let mut compile_ms = compiled.compile_ms;
 
     // Auto-select smallest matching profile (or validate explicit profile fail-closed)
-    let required_profile = detect_required_profile(&bundle_src, &used_node);
     let chosen_profile = match opts.profile {
         StubProfile::Auto => required_profile,
         explicit => {
-            if (explicit == StubProfile::Cli
-                && (required_profile == StubProfile::Crypto || required_profile == StubProfile::Net))
-                || (explicit == StubProfile::Crypto && required_profile == StubProfile::Net)
-            {
+            let incompatible = matches!(
+                (explicit, required_profile),
+                (StubProfile::Cli, StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite)
+                    | (StubProfile::Crypto, StubProfile::Net | StubProfile::Sqlite)
+                    | (StubProfile::Net, StubProfile::Sqlite)
+            );
+            if incompatible {
                 eprintln!(
                     "ibex-build: app requires profile `{}` but `--profile {}` was specified (fail-closed per LLP 0016)",
                     required_profile.as_str(),
@@ -301,6 +480,69 @@ fn main() {
             explicit
         }
     };
+
+    if opts.aot {
+        if opts.run_mode {
+            eprintln!("ibex-build: `--aot` cannot be combined with `run`");
+            process::exit(2);
+        }
+        if opts.snapshot {
+            eprintln!("ibex-build: `--aot` cannot be combined with `--snapshot`");
+            process::exit(2);
+        }
+        if !opts.embeds.is_empty() {
+            eprintln!("ibex-build: `--aot` does not yet support `--embed` VFS assets");
+            process::exit(2);
+        }
+        let rt_lib = match locate_aot_rt_lib(opts.aot_rt) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("ibex-build: {e}");
+                process::exit(2);
+            }
+        };
+        let mut flags = 0u32;
+        if opts.no_lockdown {
+            flags |= FLAG_NO_LOCKDOWN;
+        }
+        if opts.web_fetch {
+            flags |= FLAG_WEB_FETCH;
+        }
+        let cc = opts.aot_cc.as_deref().unwrap_or("clang");
+        let output_path = opts.output.unwrap();
+        let t_aot = Instant::now();
+        let final_bytes = match build_aot_cli_binary(
+            &ibc_bytes,
+            &output_path,
+            &rt_lib,
+            cc,
+            opts.emit_c.as_ref(),
+            flags,
+        ) {
+            Ok(sz) => sz,
+            Err(e) => {
+                eprintln!("ibex-build: {e}");
+                process::exit(1);
+            }
+        };
+        let aot_ms = t_aot.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "Built {} ({:.2} MiB, AOT C11, profile={}, bundler={}) in {:.0} ms [bundle {:.0} ms, compile {:.0} ms, aot-c11 {:.0} ms]",
+            output_path.display(),
+            final_bytes as f64 / (1024.0 * 1024.0),
+            chosen_profile.as_str(),
+            bundler_used,
+            total_ms,
+            bundle_ms,
+            compile_ms,
+            aot_ms
+        );
+        if !used_node.is_empty() {
+            println!("  node:* imports: {}", used_node.join(", "));
+        }
+        return;
+    }
 
     let stub_path = match locate_stub(opts.stub, chosen_profile, opts.target.as_deref()) {
         Ok(p) => p,
@@ -331,20 +573,7 @@ fn main() {
         }
     }
 
-    // 2. Compile to .ibc in-process (and optionally capture an IBS0 post-init snapshot)
-    let t_compile = Instant::now();
-    let compile_opts = CompileOptions {
-        filename: opts.entry.to_string_lossy().into_owned(),
-        return_module_namespace: opts.snapshot,
-        ..CompileOptions::default()
-    };
-    let ibc_bytes = match compile_source(&bundle_src, &compile_opts) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("ibex-build: compile error: {e}");
-            process::exit(1);
-        }
-    };
+    let t_snap = Instant::now();
 
     // Dev runner mode: `ibex-build run <entry.ts> [-- args...]`
     if opts.run_mode {
@@ -379,7 +608,10 @@ fn main() {
             eprintln!("ibex-build: snapshot VM init failed: {e}");
             process::exit(1);
         });
-        let snap_crypto = matches!(chosen_profile, StubProfile::Crypto | StubProfile::Net);
+        let snap_crypto = matches!(
+            chosen_profile,
+            StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
+        );
         if let Err(e) = install_cli_host_with_profile(
             &mut vm,
             Vec::new(),
@@ -442,7 +674,9 @@ fn main() {
     } else {
         ibc_bytes
     };
-    let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+    if opts.snapshot {
+        compile_ms += t_snap.elapsed().as_secs_f64() * 1000.0;
+    }
 
     // 3. Package onto prebuilt stub
     let t_pkg = Instant::now();
@@ -456,11 +690,17 @@ fn main() {
     if opts.snapshot {
         flags |= FLAG_SNAPSHOT;
     }
-    if chosen_profile == StubProfile::Crypto || chosen_profile == StubProfile::Net {
+    if matches!(
+        chosen_profile,
+        StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
+    ) {
         flags |= FLAG_CRYPTO;
     }
-    if chosen_profile == StubProfile::Net {
+    if matches!(chosen_profile, StubProfile::Net | StubProfile::Sqlite) {
         flags |= FLAG_NET;
+    }
+    if chosen_profile == StubProfile::Sqlite {
+        flags |= FLAG_SQLITE;
     }
     let output_path = opts.output.unwrap();
     let stats = match append_payload_with_vfs(
@@ -496,7 +736,7 @@ fn main() {
         "  stub: {} ({:.2} MiB) | bundle: {:.1} KiB | payload: {:.1} KiB -> stored: {:.1} KiB ({}){}",
         stub_path.file_name().unwrap_or_default().to_string_lossy(),
         stats.stub_bytes as f64 / (1024.0 * 1024.0),
-        bundle_src.len() as f64 / 1024.0,
+        total_source_bytes as f64 / 1024.0,
         stats.raw_ibc_bytes as f64 / 1024.0,
         stats.stored_payload_bytes as f64 / 1024.0,
         if stats.gzip { "gzip" } else { "raw" },

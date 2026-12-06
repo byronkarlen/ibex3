@@ -1,0 +1,110 @@
+name: Standalone Stubs Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "standalone-v*"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "crates/ibex-standalone/**"
+      - "crates/ibex-standalone-aot-rt/**"
+      - "scripts/build-standalone-stubs.sh"
+      - ".github/workflows/standalone-stubs.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-stubs:
+    name: Build & Verify Stubs (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-latest
+          - target: linux-x64
+            os: ubuntu-latest
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: standalone-stubs-${{ matrix.target }}
+
+      - name: Install clang (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Test & lint standalone crates
+        run: |
+          cargo test -p ibex-standalone --features "net,sqlite"
+          cargo clippy -p ibex-standalone --all-targets --features "net,sqlite" -- -D warnings
+          cargo clippy -p ibex-standalone-aot-rt --all-targets -- -D warnings
+          cargo check -p ibex-standalone --no-default-features --bin ibex-stub
+
+      - name: Build stripped prebuilt stubs, AOT staticlib, and ibex-build
+        run: ./scripts/build-standalone-stubs.sh
+
+      - name: End-to-end zero-bun standalone & --aot smoke test
+        run: |
+          ./target/release/ibex-build scripts/caps.mjs --bundler native -o /tmp/ibex-caps-smoke
+          /tmp/ibex-caps-smoke
+          ./target/release/ibex-build scripts/caps.mjs --bundler native --aot -o /tmp/ibex-caps-aot-smoke
+          /tmp/ibex-caps-aot-smoke
+          rm -f /tmp/ibex-caps-smoke /tmp/ibex-caps-aot-smoke
+
+      - name: Package target archive & checksums
+        run: |
+          STAGE="dist/${{ matrix.target }}"
+          mkdir -p "$STAGE"
+          cp target/release-size/ibex-stub-cli "$STAGE/"
+          cp target/release-size/ibex-stub-crypto "$STAGE/"
+          cp target/release-size/ibex-stub-net "$STAGE/"
+          cp target/release-size/ibex-stub-sqlite "$STAGE/"
+          cp target/release-size/libibex_standalone_aot_rt.a "$STAGE/"
+          cp target/release/ibex-build "$STAGE/"
+          (cd "$STAGE" && (shasum -a 256 * 2>/dev/null || sha256sum *) > SHA256SUMS.txt)
+          ls -lh "$STAGE"
+          tar -czf "dist/ibex-stubs-${{ matrix.target }}.tar.gz" -C dist "${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ibex-stubs-${{ matrix.target }}
+          path: |
+            dist/ibex-stubs-${{ matrix.target }}.tar.gz
+            dist/${{ matrix.target }}/SHA256SUMS.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/standalone-v')
+    needs: build-stubs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ibex-stubs-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish Release Assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            artifacts/ibex-stubs-*.tar.gz \
+            --title "ibex-standalone ${GITHUB_REF_NAME}" \
+            --generate-notes

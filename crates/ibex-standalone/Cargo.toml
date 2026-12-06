@@ -7,7 +7,7 @@ description = "Opt-in standalone single-file TypeScript CLI runtime stub (ibex-s
 
 [features]
 default = ["builder", "web-fetch", "zlib", "crypto"]
-builder = ["dep:ibex-compile"]
+builder = ["dep:ibex-compile", "dep:ibex-aot"]
 web-fetch = ["ibex-web-core/web-fetch"]
 zlib = []
 crypto = [
@@ -36,6 +36,7 @@ net = [
     "dep:tokio-tungstenite",
     "dep:futures-util",
 ]
+sqlite = ["dep:rusqlite"]
 
 [[bin]]
 name = "ibex-stub"
@@ -48,6 +49,7 @@ required-features = ["builder"]
 
 [dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+ibex-aot = { path = "../ibex-aot", optional = true }
 ibex-bc = { path = "../ibex-bc" }
 ibex-compile = { path = "../ibex-compile", optional = true }
 ibex-heap = { path = "../ibex-heap" }
@@ -78,6 +80,9 @@ rustls-pki-types = { version = "1", optional = true }
 rustls-pemfile = { version = "2", optional = true }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-native-roots"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
+
+# Optional `+sqlite` feature: Node 22 `node:sqlite` (`DatabaseSync`) via bundled SQLite
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 
 [build-dependencies]
 ibex-compile = { path = "../ibex-compile" }

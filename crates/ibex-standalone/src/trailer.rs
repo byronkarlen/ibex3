@@ -34,6 +34,7 @@ pub const FLAG_SNAPSHOT: u32 = 1 << 3;
 pub const FLAG_NET: u32 = 1 << 4;
 pub const FLAG_CRYPTO: u32 = 1 << 5;
 pub const FLAG_HAS_VFS: u32 = 1 << 6;
+pub const FLAG_SQLITE: u32 = 1 << 7;
 
 /// Maximum embedded payload accepted on startup (64 MiB uncompressed).
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;

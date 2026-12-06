@@ -9,7 +9,7 @@ use ibex_standalone::cli_host::{
     set_embedded_vfs, snapshot_natives,
 };
 use ibex_standalone::trailer::{
-    FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_WEB_FETCH, read_embedded_payload,
+    FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_SQLITE, FLAG_WEB_FETCH, read_embedded_payload,
 };
 use ibex_vm::{Vm, VmConfig, VmError};
 use std::env;
@@ -153,6 +153,12 @@ fn main() {
             argv.push(exe_abs);
             argv.extend(raw_args.into_iter().skip(1));
 
+            if (embedded.flags & FLAG_SQLITE) != 0 && !cfg!(feature = "sqlite") {
+                eprintln!(
+                    "ibex-stub: binary requires `node:sqlite` (`FLAG_SQLITE`) but this stub was built without `--features sqlite`; rebuild with `--profile sqlite`"
+                );
+                process::exit(3);
+            }
             if (embedded.flags & FLAG_SNAPSHOT) != 0 {
                 process::exit(run_snapshot(&embedded.ibc_bytes, argv));
             }

@@ -7,6 +7,8 @@
 #[cfg(feature = "builder")]
 pub mod bundler;
 pub mod host;
+#[cfg(feature = "builder")]
+pub mod native_resolver;
 pub mod trailer;
 pub mod vfs;
 
@@ -33,6 +35,7 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:querystring",
     "node:readline",
     "node:readline/promises",
+    "node:sqlite",
     "node:stream",
     "node:stream/promises",
     "node:stream/web",

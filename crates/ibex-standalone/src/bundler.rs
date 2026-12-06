@@ -2,12 +2,91 @@
 //! such as `exact tui build` (`LLP 0016`, `LLP 0016.001`).
 
 use crate::SUPPORTED_NODE_BUILTINS;
+use crate::native_resolver::{NativeCompileResult, compile_entry_native};
+use ibex_compile::{CompileOptions, compile_source};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::{self, Command};
 use std::time::Instant;
+
+/// Result of compiling an entry (and its transitive module graph) directly to `.ibc` bytecode.
+pub struct CompiledEntry {
+    pub ibc_bytes: Vec<u8>,
+    pub used_node: Vec<String>,
+    pub required_profile: StubProfile,
+    pub bundler_used: &'static str,
+    pub total_source_bytes: usize,
+    pub module_count: usize,
+    pub bundle_ms: f64,
+    pub compile_ms: f64,
+}
+
+/// Compile an entry module directly to `.ibc` bytecode using `mode`:
+/// - `Auto`: uses the zero-`bun` Oxc multi-file native resolver first, falling back to `Bun.build`
+///   only for bare `node_modules` packages or cyclic ESM imports.
+/// - `Native`: forces zero-`bun` native multi-file compilation (no `bun` subprocess ever).
+/// - `Bun`: forces `Bun.build` followed by `ibex_compile::compile_source`.
+pub fn compile_entry(
+    entry: &Path,
+    minify: bool,
+    mode: BundlerMode,
+    return_module_namespace: bool,
+) -> Result<CompiledEntry, String> {
+    if mode != BundlerMode::Bun {
+        let t0 = Instant::now();
+        match compile_entry_native(entry, return_module_namespace)? {
+            NativeCompileResult::Compiled(out) => {
+                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                return Ok(CompiledEntry {
+                    ibc_bytes: out.ibc_bytes,
+                    used_node: out.used_node,
+                    required_profile: out.required_profile,
+                    bundler_used: "native",
+                    total_source_bytes: out.total_source_bytes,
+                    module_count: out.module_count,
+                    bundle_ms: 0.0,
+                    compile_ms: elapsed,
+                });
+            }
+            NativeCompileResult::NeedsBun(reason) => {
+                if mode == BundlerMode::Native {
+                    return Err(format!(
+                        "native bundler cannot handle {} ({reason}); use `--bundler auto` or `--bundler bun`",
+                        entry.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    let t_bundle = Instant::now();
+    let (bundle_src, used_node) = bundle_with_bun(entry, minify)?;
+    let bundle_ms = t_bundle.elapsed().as_secs_f64() * 1000.0;
+    let required_profile = detect_required_profile(&bundle_src, &used_node);
+
+    let t_compile = Instant::now();
+    let compile_opts = CompileOptions {
+        filename: entry.to_string_lossy().into_owned(),
+        return_module_namespace,
+        ..CompileOptions::default()
+    };
+    let ibc_bytes = compile_source(&bundle_src, &compile_opts)
+        .map_err(|e| format!("ibex-build: compile error: {e}"))?;
+    let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(CompiledEntry {
+        ibc_bytes,
+        used_node,
+        required_profile,
+        bundler_used: "bun",
+        total_source_bytes: bundle_src.len(),
+        module_count: 1,
+        bundle_ms,
+        compile_ms,
+    })
+}
 
 /// Bundler selection mode for `ibex-build` and `exact-tui-build`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -66,6 +145,7 @@ pub enum StubProfile {
     Cli,
     Crypto,
     Net,
+    Sqlite,
 }
 
 impl StubProfile {
@@ -75,8 +155,9 @@ impl StubProfile {
             "cli" => Ok(Self::Cli),
             "crypto" => Ok(Self::Crypto),
             "net" => Ok(Self::Net),
+            "sqlite" => Ok(Self::Sqlite),
             other => Err(format!(
-                "invalid --profile {other:?}: expected auto, cli, crypto, or net"
+                "invalid --profile {other:?}: expected auto, cli, crypto, net, or sqlite"
             )),
         }
     }
@@ -86,6 +167,7 @@ impl StubProfile {
             Self::Cli | Self::Auto => "ibex-stub-cli",
             Self::Crypto => "ibex-stub-crypto",
             Self::Net => "ibex-stub-net",
+            Self::Sqlite => "ibex-stub-sqlite",
         }
     }
 
@@ -95,12 +177,16 @@ impl StubProfile {
             Self::Cli => "cli",
             Self::Crypto => "crypto",
             Self::Net => "net",
+            Self::Sqlite => "sqlite",
         }
     }
 }
 
 /// Detect the minimum prebuilt profile required by `bundle_src` and `used_node`.
 pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubProfile {
+    if used_node.iter().any(|m| m == "node:sqlite") {
+        return StubProfile::Sqlite;
+    }
     let needs_net = bundle_src.contains("fetch(")
         || bundle_src.contains("globalThis.fetch")
         || bundle_src.contains("new WebSocket")
@@ -142,7 +228,7 @@ pub fn bundle_entry(
     Ok((src, imports, "bun"))
 }
 
-const ALL_NODE_BARE: &[&str] = &[
+pub(crate) const ALL_NODE_BARE: &[&str] = &[
     "assert",
     "assert/strict",
     "async_hooks",
@@ -176,6 +262,7 @@ const ALL_NODE_BARE: &[&str] = &[
     "readline",
     "readline/promises",
     "repl",
+    "sqlite",
     "stream",
     "stream/promises",
     "stream/web",
@@ -193,6 +280,38 @@ const ALL_NODE_BARE: &[&str] = &[
     "wasi",
     "worker_threads",
     "zlib",
+];
+
+pub(crate) const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
+    ("node:assert", &["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail","strict"]),
+    ("node:assert/strict", &["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail"]),
+    ("node:buffer", &["Buffer"]),
+    ("node:child_process", &["spawnSync","execFileSync","spawn"]),
+    ("node:console", &["log","info","warn","error","debug","dir","trace","assert","time","timeEnd","timeLog","count","countReset","table"]),
+    ("node:crypto", &["randomBytes","randomUUID","randomInt","timingSafeEqual","createHash","createHmac","pbkdf2Sync","pbkdf2","hkdfSync","webcrypto","getHashes"]),
+    ("node:events", &["EventEmitter","once"]),
+    ("node:fs", &["constants","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","lstatSync","readdirSync","mkdirSync","mkdtempSync","rmSync","unlinkSync","realpathSync","renameSync","copyFileSync","accessSync","chmodSync","symlinkSync","readlinkSync","openSync","readSync","writeSync","closeSync","fstatSync","createReadStream","createWriteStream","promises"]),
+    ("node:fs/promises", &["readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink"]),
+    ("node:module", &["createRequire","builtinModules"]),
+    ("node:os", &["EOL","platform","arch","homedir","tmpdir","hostname","type","cpus"]),
+    ("node:path", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
+    ("node:path/posix", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
+    ("node:perf_hooks", &["performance","Performance"]),
+    ("node:process", &["argv","argv0","execPath","execArgv","env","pid","platform","arch","version","versions","title","exitCode","stdin","stdout","stderr","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
+    ("node:querystring", &["parse","stringify","escape","unescape","decode","encode"]),
+    ("node:readline", &["Interface","createInterface","emitKeypressEvents"]),
+    ("node:readline/promises", &["Interface","createInterface","emitKeypressEvents"]),
+    ("node:sqlite", &["DatabaseSync","StatementSync"]),
+    ("node:stream", &["Stream","Readable","Writable","Duplex","Transform","PassThrough"]),
+    ("node:stream/promises", &["pipeline"]),
+    ("node:stream/web", &["ReadableStream","WritableStream","TransformStream","ByteLengthQueuingStrategy","CountQueuingStrategy"]),
+    ("node:string_decoder", &["StringDecoder"]),
+    ("node:timers", &["setTimeout","clearTimeout","setInterval","clearInterval","setImmediate","clearImmediate","promises"]),
+    ("node:timers/promises", &["setTimeout","setImmediate"]),
+    ("node:tty", &["isatty"]),
+    ("node:url", &["URL","URLSearchParams","fileURLToPath","pathToFileURL"]),
+    ("node:util", &["format","inspect","promisify","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
+    ("node:zlib", &["gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw"]),
 ];
 
 /// Fast zero-`bun` single-file rewriter for entries whose static `import` statements only
@@ -351,7 +470,7 @@ const ALL_NODE_BUILTINS = new Set([
   "assert","assert/strict","async_hooks","buffer","child_process","cluster","console","constants",
   "crypto","dgram","diagnostics_channel","dns","domain","events","fs","fs/promises","http","http2",
   "https","inspector","module","net","os","path","path/posix","path/win32","perf_hooks","process",
-  "punycode","querystring","readline","readline/promises","repl","stream","stream/promises",
+  "punycode","querystring","readline","readline/promises","repl","sqlite","stream","stream/promises",
   "stream/web","string_decoder","sys","timers","timers/promises","tls","trace_events","tty","url",
   "util","v8","vm","wasi","worker_threads","zlib"
 ]);
@@ -375,6 +494,7 @@ const NAMED_EXPORTS = {{
   "node:querystring": ["parse","stringify","escape","unescape","decode","encode"],
   "node:readline": ["Interface","createInterface","emitKeypressEvents"],
   "node:readline/promises": ["Interface","createInterface","emitKeypressEvents"],
+  "node:sqlite": ["DatabaseSync","StatementSync"],
   "node:stream": ["Stream","Readable","Writable","Duplex","Transform","PassThrough"],
   "node:stream/promises": ["pipeline"],
   "node:stream/web": ["ReadableStream","WritableStream","TransformStream","ByteLengthQueuingStrategy","CountQueuingStrategy"],

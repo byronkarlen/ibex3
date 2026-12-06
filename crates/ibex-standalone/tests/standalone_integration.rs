@@ -487,5 +487,111 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     fs::write(&macho, b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01").unwrap();
     assert_eq!(detect_stub_format(&macho), "Mach-O");
 
+    // 4. Multi-file zero-bun native Oxc resolver (TS + subdir index + JSON + CJS + node:*)
+    use ibex_standalone::bundler::{StubProfile, compile_entry};
+    let sub = dir.join("util");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(
+        dir.join("math.ts"),
+        "export interface Pair { a: number; b: number; }\nexport function add(p: Pair): number { return p.a + p.b; }\n",
+    )
+    .unwrap();
+    fs::write(
+        sub.join("index.ts"),
+        "import { createHash } from 'node:crypto';\nexport const tag = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 8);\n",
+    )
+    .unwrap();
+    fs::write(dir.join("meta.json"), r#"{"name":"multi-native"}"#).unwrap();
+    fs::write(
+        dir.join("cjs.js"),
+        "module.exports = { twice(n) { return n * 2; } };\n",
+    )
+    .unwrap();
+    let multi = dir.join("entry.ts");
+    fs::write(
+        &multi,
+        "import { basename } from 'node:path';\nimport { add } from './math';\nimport { tag } from './util';\nimport meta from './meta.json';\nimport cjs from './cjs.js';\nglobalThis.__test_out = JSON.stringify({ sum: add({ a: 20, b: cjs.twice(11) }), name: meta.name, base: basename('/x/y/z'), tag: tag('ibex') });\n",
+    )
+    .unwrap();
+
+    let compiled = compile_entry(&multi, true, BundlerMode::Native, false).expect("multi-file native");
+    assert_eq!(compiled.bundler_used, "native");
+    assert_eq!(compiled.required_profile, StubProfile::Crypto);
+    assert_eq!(compiled.module_count, 5);
+    assert_eq!(
+        compiled.used_node,
+        vec!["node:crypto".to_string(), "node:path".to_string()]
+    );
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let handle =
+        install_cli_host(&mut vm, vec!["ibex".into(), "entry.ts".into()], true, false).unwrap();
+    vm.run_module(compiled.ibc_bytes).unwrap();
+    handle.run_until_idle(&mut vm).unwrap();
+    let a_out = vm.roots.atoms.intern("__test_out");
+    let g = ibex_value::Value::from_object(vm.roots.intrinsics.global_obj);
+    let v = ibex_vm::object::get_prop_by_atom(&mut vm, g, a_out);
+    let out = vm.format_value(v);
+    assert_eq!(
+        out,
+        r#"{"sum":42,"name":"multi-native","base":"z","tag":"b71815eb"}"#
+    );
+
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn node_sqlite_database_sync_positional_named_blob_and_file() {
+    let tmp = std::env::temp_dir().join(format!("ibex-sqlite-it-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("test.db");
+
+    let js = format!(
+        r#"
+const {{ DatabaseSync }} = globalThis.__ibex_node_modules["node:sqlite"];
+const db = new DatabaseSync({db_path:?});
+db.exec(`
+  CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, score REAL, raw BLOB, note TEXT);
+`);
+const ins = db.prepare("INSERT INTO items (name, score, raw, note) VALUES (?, ?, ?, ?)");
+const r1 = ins.run("alpha", 1.5, new Uint8Array([1, 2, 3]), null);
+const insNamed = db.prepare("INSERT INTO items (name, score, raw, note) VALUES (:name, :score, :raw, :note)");
+const r2 = insNamed.run({{ name: "beta", score: 2.25, raw: new Uint8Array([9, 8]), note: "ok" }});
+const got = db.prepare("SELECT id, name, score, note FROM items WHERE name = ?").get("alpha");
+const all = db.prepare("SELECT name, score, raw, note FROM items ORDER BY id").all();
+const iterNames = [];
+for (const row of db.prepare("SELECT name FROM items ORDER BY id").iterate()) iterNames.push(row.name);
+const openBefore = db.isOpen;
+db.close();
+const openAfter = db.isOpen;
+
+// Re-open read-only to confirm persistence on disk
+const ro = new DatabaseSync({db_path:?}, {{ readOnly: true }});
+const countRow = ro.prepare("SELECT COUNT(*) AS n FROM items").get();
+ro.close();
+
+globalThis.__test_out = JSON.stringify({{
+  r1,
+  r2,
+  got,
+  allLen: all.length,
+  blob0: Array.from(all[0].raw),
+  blob1: Array.from(all[1].raw),
+  iterNames,
+  openBefore,
+  openAfter,
+  reopenCount: countRow.n,
+}});
+"#,
+        db_path = db_path.to_string_lossy()
+    );
+
+    let (out, code) = run_cli_js(&js, vec!["ibex".into(), "sql.mjs".into()]);
+    let _ = fs::remove_dir_all(&tmp);
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        r#"{"r1":{"changes":1,"lastInsertRowid":1},"r2":{"changes":1,"lastInsertRowid":2},"got":{"id":1,"name":"alpha","score":1.5,"note":null},"allLen":2,"blob0":[1,2,3],"blob1":[9,8],"iterNames":["alpha","beta"],"openBefore":true,"openAfter":false,"reopenCount":2}"#
+    );
 }
