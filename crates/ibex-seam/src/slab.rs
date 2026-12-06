@@ -917,7 +917,14 @@ impl<'a> TypedSlabBuilder<'a> {
         mode: StringOffsetMode,
         max_bytes: usize,
     ) -> Self {
-        Self::with_pool_cap(schema, slab_id, row_cap, row_cap * 32, mode, max_bytes)
+        Self::with_pool_cap(
+            schema,
+            slab_id,
+            row_cap,
+            row_cap.saturating_mul(32),
+            mode,
+            max_bytes,
+        )
     }
 
     pub fn with_pool_cap(
@@ -928,14 +935,20 @@ impl<'a> TypedSlabBuilder<'a> {
         mode: StringOffsetMode,
         max_bytes: usize,
     ) -> Self {
+        let per_row = SLAB_DIR_ENTRY_BYTES
+            .saturating_add(schema.row_stride as usize)
+            .max(1);
+        let max_rows = max_bytes.saturating_sub(SLAB_HEADER_BYTES) / per_row;
+        let safe_rows = row_cap.min(max_rows);
+        let safe_pool = pool_cap.min(max_bytes);
         Self {
             schema,
             slab_id,
             mode,
             max_bytes,
-            dir: Vec::with_capacity(row_cap * SLAB_DIR_ENTRY_BYTES),
-            rows: Vec::with_capacity(row_cap * schema.row_stride as usize),
-            pool: Vec::with_capacity(pool_cap),
+            dir: Vec::with_capacity(safe_rows.saturating_mul(SLAB_DIR_ENTRY_BYTES)),
+            rows: Vec::with_capacity(safe_rows.saturating_mul(schema.row_stride as usize)),
+            pool: Vec::with_capacity(safe_pool),
             pool_utf16_len: 0,
             ascii_only: true,
             row_count: 0,

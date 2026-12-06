@@ -167,7 +167,7 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     } else if (ck == CELL_PROMISE) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 20, 4);
         if (props == 0u && proto == vm->promise_proto) synth = SYNTH_SHAPE_PROMISE;
-    } else if (ck == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {
+    } else if (ck == CELL_TYPED_ARRAY && (meta & (FLAG_TA_AUTO_LEN | FLAG_TA_CUSTOM_PROTO)) == 0u) {
         uint32_t ab_off, props; memcpy(&ab_off, obj + 8, 4); memcpy(&props, obj + 32, 4);
         if (ab_off != 0u && props == 0u) {
             const uint8_t *ab = cage + ab_off;
@@ -178,9 +178,9 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
                 synth = SYNTH_SHAPE_TYPED_ARRAY;
             }
         }
-    } else if (ck == CELL_ARRAY_BUFFER) {
-        uint32_t props; memcpy(&props, obj + 24, 4);
-        if (props == 0u) synth = SYNTH_SHAPE_ARRAY_BUFFER;
+    } else if (ck == CELL_ARRAY_BUFFER && (meta & FLAG_AB_SHARED) == 0u) {
+        uint32_t proto, props; memcpy(&proto, obj + 12, 4); memcpy(&props, obj + 24, 4);
+        if (props == 0u && proto == vm->array_buffer_proto) synth = SYNTH_SHAPE_ARRAY_BUFFER;
     } else if (ck == CELL_WEAKMAP) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 16, 4);
         if (props == 0u && proto == vm->weakmap_proto) synth = SYNTH_SHAPE_WEAKMAP;
@@ -334,19 +334,30 @@ static __attribute__((noinline)) int ibex_try_put_arr_len(
     uint8_t *cage, uint8_t *obj, uint64_t ohdr, const PicEntry *e, uint64_t vv
 ) {
     uint32_t meta = (uint32_t)ohdr;
-    if ((meta & FLAG_FROZEN) != 0u || (meta >> 16) > 1u || vv >= FIRST_TAG_BITS) return 0;
+    if ((meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != 0u || (meta >> 16) > 1u || vv >= FIRST_TAG_BITS) return 0;
     uint32_t aprops; memcpy(&aprops, obj + 16, 4);
     if (aprops != 0u || e->shape_id != SYNTH_SHAPE_ARRAY || (e->kind_epoch & 0xffu) != PIC_ARRAY_LEN_PUT) return 0;
     double nd = u64_to_f64(vv);
     uint32_t cur_len = (uint32_t)(ohdr >> 32);
     if (!(nd >= 0.0 && nd <= (double)cur_len) || (double)(uint32_t)nd != nd) return 0;
     uint32_t nlen = (uint32_t)nd;
-    memcpy(obj + 4, &nlen, 4);
     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
     if (st_off != 0u) {
-        uint32_t st_len; memcpy(&st_len, cage + st_off + 8, 4);
-        if (nlen < st_len) memcpy(cage + st_off + 8, &nlen, 4);
+        uint8_t *st = cage + st_off;
+        uint32_t st_cap, st_len; memcpy(&st_cap, st + 4, 4); memcpy(&st_len, st + 8, 4);
+        if (st_len > st_cap) return 0;
+        if (nlen < st_len) {
+            if ((meta >> 16) != 0u) {
+                if (st_len - nlen > 64u) return 0;
+                uint32_t emp = SV_EMPTY;
+                for (uint32_t _i = nlen; _i < st_len; _i++) {
+                    memcpy(st + 16 + (size_t)_i * 4u, &emp, 4);
+                }
+            }
+            memcpy(st + 8, &nlen, 4);
+        }
     }
+    memcpy(obj + 4, &nlen, 4);
     return 1;
 }
 
@@ -589,7 +600,8 @@ static __attribute__((noinline)) int ibex_try_mega_put(
                 return 1;
             }
         }
-    } else if (kind == PIC_ADD_INLINE && sl < icap) {
+    } else if (kind == PIC_ADD_INLINE && sl < icap
+        && (mp->kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
         if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
         uint32_t nsh = mp->aux_u32;
         memcpy(obj + 16 + (size_t)sl * 4u, &sv, 4);
@@ -646,6 +658,7 @@ static __attribute__((noinline)) int ibex_try_put_arr_str_idx(
     uint64_t kv,
     uint64_t vv
 ) {
+    if ((meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != 0u) return 0;
     uint32_t idx;
     if (!parse_ascii_arr_idx(vm, cage, kv, &idx)) return 0;
     uint32_t alen; memcpy(&alen, obj + 4, 4);
@@ -660,14 +673,13 @@ static __attribute__((noinline)) int ibex_try_put_arr_str_idx(
             memcpy(cage + st_off + 16 + (size_t)idx * 8u, &dv, 8);
             return 1;
         }
-    } else if (ek != 0u) {
+    } else if (ek == 1u) {
         uint8_t *sva = cage + st_off;
         uint32_t sv_cap, sv_len, sv;
         memcpy(&sv_cap, sva + 4, 4);
         memcpy(&sv_len, sva + 8, 4);
-        if (idx < sv_cap && try_pack_sv_fast(vm, cage, vv, &sv)) {
+        if (idx < sv_len && idx < sv_cap && try_pack_sv_fast(vm, cage, vv, &sv)) {
             memcpy(sva + 16 + (size_t)idx * 4u, &sv, 4);
-            if (idx >= sv_len) { uint32_t nl = idx + 1u; memcpy(sva + 8, &nl, 4); }
             check_write_barrier(vm, cage, st_off, sv);
             return 1;
         }

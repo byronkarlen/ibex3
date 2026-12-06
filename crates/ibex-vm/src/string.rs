@@ -361,6 +361,79 @@ pub unsafe fn heap_strings_cmp(heap: &Heap, a: HeapPtr32, b: HeapPtr32) -> core:
     len_a.cmp(&len_b)
 }
 
+/// Root wrapper keeping one newly allocated cell pointer rooted across `alloc_external_gc`
+/// so major GC can never sweep an unattached external payload or leave a stale `HeapPtr32`.
+struct WithOnePtrRoot<'a> {
+    inner: &'a mut dyn RootVisitor,
+    ptr: HeapPtr32,
+}
+
+impl RootVisitor for WithOnePtrRoot<'_> {
+    fn visit_roots(&mut self, visitor: &mut dyn ibex_heap::SlotVisitor) {
+        self.inner.visit_roots(visitor);
+        visitor.visit_ptr(&mut self.ptr);
+    }
+    fn begin_major_gc(&mut self) {
+        self.inner.begin_major_gc();
+    }
+    fn on_live_native_fn(
+        &mut self,
+        builtin_id: u32,
+        bound_cap: &mut u32,
+        visitor: &mut dyn ibex_heap::SlotVisitor,
+    ) {
+        self.inner.on_live_native_fn(builtin_id, bound_cap, visitor);
+    }
+    fn on_live_host_cap(&mut self, builtin_id: u32, slot: u32, aux: u16) {
+        self.inner.on_live_host_cap(builtin_id, slot, aux);
+    }
+    fn finish_major_gc(&mut self, commit: bool) {
+        self.inner.finish_major_gc(commit);
+    }
+}
+
+fn alloc_external_string_cell(
+    heap: &mut Heap,
+    payload: Box<[u8]>,
+    extra_flags: u32,
+    unit_len: usize,
+    byte_len: usize,
+    hash: u32,
+    roots: &mut dyn RootVisitor,
+) -> Result<HeapPtr32, OutOfMemory> {
+    let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
+    unsafe {
+        *(heap.ptr_to_raw(ptr) as *mut StringExternalCell) = StringExternalCell {
+            header: CellHeader::new(CellKind::StringExternal, 0, 0, 0),
+            hash: 0,
+            ext_id: 0,
+            ept_handle: 0,
+            ept_pad: 0,
+            byte_len: 0,
+            pad: 0,
+        };
+    }
+    let mut rooted = WithOnePtrRoot { inner: roots, ptr };
+    let (ext_id, ept_handle) = heap.alloc_external_gc(payload, EPT_KIND_STRING, &mut rooted)?;
+    let ptr = rooted.ptr;
+    unsafe {
+        let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
+        (*cell).header = CellHeader::new(
+            CellKind::StringExternal,
+            FLAG_EXTERNAL | extra_flags,
+            0,
+            unit_len as u32,
+        );
+        (*cell).hash = hash;
+        (*cell).ext_id = ext_id;
+        (*cell).ept_handle = ept_handle;
+        (*cell).ept_pad = 0;
+        (*cell).byte_len = byte_len as u32;
+        (*cell).pad = 0;
+    }
+    Ok(ptr)
+}
+
 /// Allocate a 1-byte ASCII/Latin-1 string taking ownership of `bytes` (zero-copy for external strings >16 KiB!).
 pub fn alloc_ascii_owned(
     heap: &mut Heap,
@@ -371,20 +444,7 @@ pub fn alloc_ascii_owned(
     if len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
         return alloc_ascii_string(heap, &bytes, roots);
     }
-    let (ext_id, ept_handle) =
-        heap.alloc_external_gc(bytes.into_boxed_slice(), EPT_KIND_STRING, roots)?;
-    let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
-    unsafe {
-        let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
-        (*cell).header = CellHeader::new(CellKind::StringExternal, FLAG_EXTERNAL, 0, len as u32);
-        (*cell).hash = 0;
-        (*cell).ext_id = ext_id;
-        (*cell).ept_handle = ept_handle;
-        (*cell).ept_pad = 0;
-        (*cell).byte_len = len as u32;
-        (*cell).pad = 0;
-    }
-    Ok(ptr)
+    alloc_external_string_cell(heap, bytes.into_boxed_slice(), 0, len, len, 0, roots)
 }
 
 /// Allocate a 1-byte ASCII/Latin-1 string on the heap (inline if <= 16 KiB, external if > 16 KiB).
@@ -412,21 +472,15 @@ pub fn alloc_ascii_string(
         }
         Ok(ptr)
     } else {
-        let (ext_id, ept_handle) =
-            heap.alloc_external_gc(bytes.to_vec().into_boxed_slice(), EPT_KIND_STRING, roots)?;
-        let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
-        unsafe {
-            let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
-            (*cell).header =
-                CellHeader::new(CellKind::StringExternal, FLAG_EXTERNAL, 0, len as u32);
-            (*cell).hash = hash;
-            (*cell).ext_id = ext_id;
-            (*cell).ept_handle = ept_handle;
-            (*cell).ept_pad = 0;
-            (*cell).byte_len = len as u32;
-            (*cell).pad = 0;
-        }
-        Ok(ptr)
+        alloc_external_string_cell(
+            heap,
+            bytes.to_vec().into_boxed_slice(),
+            0,
+            len,
+            len,
+            hash,
+            roots,
+        )
     }
 }
 
@@ -474,25 +528,15 @@ pub fn alloc_utf16_raw_bytes(
         }
         Ok(ptr)
     } else {
-        let (ext_id, ept_handle) =
-            heap.alloc_external_gc(raw_bytes.into_boxed_slice(), EPT_KIND_STRING, roots)?;
-        let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
-        unsafe {
-            let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
-            (*cell).header = CellHeader::new(
-                CellKind::StringExternal,
-                FLAG_TWO_BYTE | FLAG_EXTERNAL,
-                0,
-                unit_len as u32,
-            );
-            (*cell).hash = hash;
-            (*cell).ext_id = ext_id;
-            (*cell).ept_handle = ept_handle;
-            (*cell).ept_pad = 0;
-            (*cell).byte_len = byte_len as u32;
-            (*cell).pad = 0;
-        }
-        Ok(ptr)
+        alloc_external_string_cell(
+            heap,
+            raw_bytes.into_boxed_slice(),
+            FLAG_TWO_BYTE,
+            unit_len,
+            byte_len,
+            hash,
+            roots,
+        )
     }
 }
 

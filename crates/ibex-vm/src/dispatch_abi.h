@@ -74,6 +74,7 @@
 #define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
 #define FLAG_AB_SHARED      (1u << 15)
+#define FLAG_TA_CUSTOM_PROTO (1u << 13)
 #define FLAG_TA_AUTO_LEN    (1u << 15)
 #define FLAG_TWO_BYTE       (1u << 10)
 #define FLAG_IMMUTABLE_PROTO (1u << 10)
@@ -1040,27 +1041,27 @@ IBEX_ALWAYS_INLINE int inline_pic_get_synth_cell(
         uint32_t sv; memcpy(&sv, obj + 20, 4);
         *out_val = unpack_sv(cage, sv);
         return 1;
-    } else if (kd == PIC_COLL_SIZE) {
-        *out_val = f64_to_u64((double)(uint32_t)(ohdr >> 32));
-        return 1;
-    } else if (kd == PIC_TA_BYTE_LEN) {
-        uint32_t bl; memcpy(&bl, obj + 16, 4);
-        *out_val = f64_to_u64((double)bl);
-        return 1;
-    } else if (kd == PIC_TA_BYTE_OFFSET) {
-        uint32_t bo; memcpy(&bo, obj + 12, 4);
-        *out_val = f64_to_u64((double)bo);
-        return 1;
-    } else if (kd == PIC_TA_BUFFER) {
-        uint32_t ab_off; memcpy(&ab_off, obj + 8, 4);
-        *out_val = PTAG_OBJECT | (uint64_t)ab_off;
-        return 1;
-    } else if (kd == PIC_AB_BYTE_LEN) {
-        *out_val = f64_to_u64((double)(uint32_t)(ohdr >> 32));
-        return 1;
     }
     if (__builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
-        if (__builtin_expect(kd == PIC_PROTO_INLINE, 1)) {
+        if (kd == PIC_COLL_SIZE) {
+            *out_val = f64_to_u64((double)(uint32_t)(ohdr >> 32));
+            return 1;
+        } else if (kd == PIC_TA_BYTE_LEN) {
+            uint32_t bl; memcpy(&bl, obj + 16, 4);
+            *out_val = f64_to_u64((double)bl);
+            return 1;
+        } else if (kd == PIC_TA_BYTE_OFFSET) {
+            uint32_t bo; memcpy(&bo, obj + 12, 4);
+            *out_val = f64_to_u64((double)bo);
+            return 1;
+        } else if (kd == PIC_TA_BUFFER) {
+            uint32_t ab_off; memcpy(&ab_off, obj + 8, 4);
+            *out_val = PTAG_OBJECT | (uint64_t)ab_off;
+            return 1;
+        } else if (kd == PIC_AB_BYTE_LEN) {
+            *out_val = f64_to_u64((double)(uint32_t)(ohdr >> 32));
+            return 1;
+        } else if (__builtin_expect(kd == PIC_PROTO_INLINE, 1)) {
             uint32_t sv;
             memcpy(&sv, cage + e->aux_u32 + 16 + e->slot * 4u, 4);
             *out_val = unpack_sv(cage, sv);

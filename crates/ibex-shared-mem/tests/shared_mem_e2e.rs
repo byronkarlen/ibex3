@@ -436,3 +436,23 @@ fn blocking_wait_respects_interrupt_flag() {
     let s = unsafe { ibex_vm::string::heap_string_to_rust(&vm.heap, res.as_ptr().unwrap()) };
     assert_eq!(s, "timed-out");
 }
+
+#[test]
+fn pic_ab_byte_len_does_not_hijack_shared_array_buffer() {
+    let mut vm = new_opt_in_vm(SharedMemPolicy::default());
+    let res = run_js(
+        &mut vm,
+        r#"
+        function getBL(b) { return b.byteLength; }
+        const ab = new ArrayBuffer(8);
+        for (let i = 0; i < 6; i++) getBL(ab);
+        const sab = new SharedArrayBuffer(16);
+        const normal = getBL(sab);
+        Object.setPrototypeOf(sab, { get byteLength() { return 777; } });
+        const custom = getBL(sab);
+        return normal === 16 && custom === 777;
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.as_bool(), Some(true));
+}

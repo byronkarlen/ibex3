@@ -168,6 +168,9 @@ pub fn alloc_array(
 #[inline]
 pub fn array_len(vm: &Vm, arr_ptr: HeapPtr32) -> usize {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(arr_ptr) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::Array) {
+        return 0;
+    }
     hdr.extra as usize
 }
 
@@ -315,8 +318,12 @@ fn array_transition_double_to_values(
     let saved = vm.push_root(Value::from_object(arr_ptr));
     let (old_len, old_cap) = unsafe {
         let arr = &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell);
-        let da = &*(vm.heap.ptr_to_raw(arr.storage) as *const DoubleArrayCell);
-        (da.len as usize, da.header.extra as usize)
+        if arr.storage.is_null() {
+            (0, 0)
+        } else {
+            let da = &*(vm.heap.ptr_to_raw(arr.storage) as *const DoubleArrayCell);
+            (da.len as usize, da.header.extra as usize)
+        }
     };
     let cap = old_cap.max(min_cap).max(4) as u32;
     let new_st = vm.alloc_gc(sv_array_size(cap))?;
@@ -382,37 +389,37 @@ pub fn array_set(
 
     if kind == (ElementsKind::PackedDouble as u16) {
         let st_chk = unsafe { (*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell)).storage };
-        if st_chk.is_null() {
-            vm.pop_roots(saved);
-            return Err(OutOfMemory);
-        }
-        let da_len = unsafe { (*(vm.heap.ptr_to_raw(st_chk) as *const DoubleArrayCell)).len as usize };
+        let (da_len, cap_now) = if st_chk.is_null() {
+            (0usize, 0usize)
+        } else {
+            unsafe {
+                let da = &*(vm.heap.ptr_to_raw(st_chk) as *const DoubleArrayCell);
+                (da.len as usize, da.header.extra as usize)
+            }
+        };
         if val.is_number() && idx <= cur_len && da_len == cur_len && idx < MAX_DENSE_ARRAY_CAP {
-            let arr_live = vm.root_at(saved).as_ptr().unwrap();
-            let st_ptr = unsafe { (*(vm.heap.ptr_to_raw(arr_live) as *const ArrayCell)).storage };
-            let cap = unsafe {
-                (*(vm.heap.ptr_to_raw(st_ptr) as *const DoubleArrayCell))
-                    .header
-                    .extra as usize
-            };
-            if idx >= cap {
+            if st_chk.is_null() || idx >= cap_now {
                 let new_cap = (idx + 1).next_power_of_two().max(4) as u32;
                 let new_st = vm.alloc_gc(double_array_size(new_cap))?;
                 let arr_live = vm.root_at(saved).as_ptr().unwrap();
                 unsafe {
                     let old_st = (*(vm.heap.ptr_to_raw(arr_live) as *const ArrayCell)).storage;
-                    let src_raw = vm.heap.ptr_to_raw(old_st);
-                    let old_len = (*(src_raw as *const DoubleArrayCell)).len as usize;
                     let dst_raw = vm.heap.ptr_to_raw(new_st);
                     let dst = dst_raw as *mut DoubleArrayCell;
                     (*dst).header = CellHeader::new(CellKind::DoubleArray, 0, 0, new_cap);
-                    (*dst).len = old_len as u32;
                     (*dst).pad = 0;
-                    core::ptr::copy_nonoverlapping(
-                        src_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *const f64,
-                        dst_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *mut f64,
-                        old_len,
-                    );
+                    if old_st.is_null() {
+                        (*dst).len = 0;
+                    } else {
+                        let src_raw = vm.heap.ptr_to_raw(old_st);
+                        let old_len = (*(src_raw as *const DoubleArrayCell)).len as usize;
+                        (*dst).len = old_len as u32;
+                        core::ptr::copy_nonoverlapping(
+                            src_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *const f64,
+                            dst_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *mut f64,
+                            old_len,
+                        );
+                    }
                     (*(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell)).storage = new_st;
                 }
                 vm.heap.write_barrier_ptr(arr_live, new_st);
@@ -439,12 +446,6 @@ pub fn array_set(
             } else {
                 ElementsKind::PackedValues
             };
-            let cap_now = unsafe {
-                let st = (*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell)).storage;
-                (*(vm.heap.ptr_to_raw(st) as *const DoubleArrayCell))
-                    .header
-                    .extra as usize
-            };
             let is_sparse = idx >= cap_now && is_sparse_index(idx, cap_now);
             let target_cap = if is_sparse { cap_now } else { idx + 1 };
             array_transition_double_to_values(vm, arr_ptr, new_kind, target_cap)?;
@@ -454,12 +455,16 @@ pub fn array_set(
     // SmallValueArray path
     let arr_live = vm.root_at(saved).as_ptr().unwrap();
     let st_ptr = unsafe { (*(vm.heap.ptr_to_raw(arr_live) as *const ArrayCell)).storage };
-    let cap = unsafe {
-        (*(vm.heap.ptr_to_raw(st_ptr) as *const SmallValueArrayCell))
-            .header
-            .extra as usize
+    let cap = if st_ptr.is_null() {
+        0usize
+    } else {
+        unsafe {
+            (*(vm.heap.ptr_to_raw(st_ptr) as *const SmallValueArrayCell))
+                .header
+                .extra as usize
+        }
     };
-    if idx >= cap {
+    if st_ptr.is_null() || idx >= cap {
         if is_sparse_index(idx, cap) {
             let mut buf = [0u8; 10];
             let atom = if idx < u32::MAX as usize {
@@ -491,23 +496,27 @@ pub fn array_set(
         let arr_live = vm.root_at(saved).as_ptr().unwrap();
         unsafe {
             let old_st = (*(vm.heap.ptr_to_raw(arr_live) as *const ArrayCell)).storage;
-            let src_raw = vm.heap.ptr_to_raw(old_st);
-            let old_len = (*(src_raw as *const SmallValueArrayCell)).len as usize;
             let dst_raw = vm.heap.ptr_to_raw(new_st);
             let dst = dst_raw as *mut SmallValueArrayCell;
             (*dst).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, new_cap);
-            (*dst).len = old_len as u32;
             (*dst).pad = 0;
             let dst_elems = core::slice::from_raw_parts_mut(
                 dst_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
                 new_cap as usize,
             );
             dst_elems.fill(SmallValue::EMPTY);
-            core::ptr::copy_nonoverlapping(
-                src_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
-                dst_elems.as_mut_ptr(),
-                old_len,
-            );
+            if old_st.is_null() {
+                (*dst).len = 0;
+            } else {
+                let src_raw = vm.heap.ptr_to_raw(old_st);
+                let old_len = (*(src_raw as *const SmallValueArrayCell)).len as usize;
+                (*dst).len = old_len as u32;
+                core::ptr::copy_nonoverlapping(
+                    src_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
+                    dst_elems.as_mut_ptr(),
+                    old_len,
+                );
+            }
             (*(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell)).storage = new_st;
         }
         vm.heap.write_barrier_ptr(arr_live, new_st);

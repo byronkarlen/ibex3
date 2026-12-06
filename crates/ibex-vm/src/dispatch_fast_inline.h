@@ -144,13 +144,17 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
                 }
             }
         }
-    } else if (bid == 33u && (tv & PTAG_MASK) == PTAG_OBJECT) {
+    } else if (bid == 33u && (tv & PTAG_MASK) == PTAG_OBJECT
+        && __builtin_expect(vm->array_push_clean_epoch == vm->proto_epoch, 1)) {
         /* @ref LLP 0007.007#3-final-runtime-polish — inline 1-arg Array.prototype.push fast path */
         uint8_t *arr = cage + (uint32_t)tv;
         uint64_t ahdr; memcpy(&ahdr, arr, 8);
         uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
-        uint32_t st_off, props; memcpy(&st_off, arr + 12, 4); memcpy(&props, arr + 16, 4);
-        if (__builtin_expect((ameta & 0xffu) == CELL_ARRAY && (ameta & FLAG_FROZEN) == 0u && props == 0u && st_off != 0u, 1)) {
+        uint32_t aproto, st_off, props;
+        memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&props, arr + 16, 4);
+        if (__builtin_expect((ameta & 0xffu) == CELL_ARRAY
+            && (ameta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u
+            && aproto == vm->array_proto && props == 0u && st_off != 0u, 1)) {
             uint16_t ek = (uint16_t)(ameta >> 16);
             uint8_t *st = cage + st_off;
             uint32_t cap; memcpy(&cap, st + 4, 4);
@@ -322,7 +326,11 @@ IBEX_ALWAYS_INLINE int ibex_try_call_dataview_fast(
     uint64_t abhdr; memcpy(&abhdr, ab, 8);
     if (__builtin_expect(((uint32_t)abhdr & 0xffu) != CELL_ARRAY_BUFFER, 0)) return 0;
     uint32_t ab_h; memcpy(&ab_h, ab + 16, 4);
-    uint32_t voff = (uint32_t)u64_to_f64(voff_v), vlen = (uint32_t)u64_to_f64(vlen_v);
+    double voff_d = u64_to_f64(voff_v), vlen_d = u64_to_f64(vlen_v);
+    if (__builtin_expect(!(voff_d >= 0.0 && voff_d <= 2147483647.0 && vlen_d >= 0.0 && vlen_d <= 2147483647.0), 0)) {
+        return 0;
+    }
+    uint32_t voff = (uint32_t)voff_d, vlen = (uint32_t)vlen_d;
     uint32_t ab_len = (uint32_t)(abhdr >> 32), ugoff = (uint32_t)goff;
     int is_get = (bid <= 431u);
     uint32_t k = is_get ? (bid - 424u) : (bid - 434u);

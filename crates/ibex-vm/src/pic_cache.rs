@@ -1,8 +1,82 @@
 //! Runtime PIC/megamorphic/Proxy/RegExp/Symbol cache recording helpers.
 
+use crate::builtins::BuiltinId;
+use crate::object::read_own_slot;
+use crate::shape::PROP_ACCESSOR;
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ObjectCell};
 use ibex_value::{HeapPtr32, Value};
+
+/// Return `true` iff walking `proto`'s prototype chain finds `atom` as an accessor whose
+/// getter is the intrinsic `NativeFn` with `expected_bid` (not shadowed or redefined).
+pub(crate) fn is_intrinsic_proto_getter_chain(
+    vm: &Vm,
+    mut proto: HeapPtr32,
+    atom: u32,
+    expected_bid: BuiltinId,
+) -> bool {
+    for _ in 0..16 {
+        if proto.is_null() {
+            return false;
+        }
+        let raw = vm.heap.ptr_to_raw(proto);
+        let hdr = unsafe { *(raw as *const CellHeader) };
+        if hdr.kind() != Some(CellKind::Object) {
+            return false;
+        }
+        if let Some(desc) = vm.shapes.lookup(hdr.extra, atom) {
+            if (desc.attrs & PROP_ACCESSOR) == 0 {
+                return false;
+            }
+            let slot_val = read_own_slot(vm, proto, desc.slot);
+            let (getter, _) = crate::descriptor::read_accessor_pair(vm, slot_val);
+            let Some(gp) = getter.as_ptr().filter(|_| getter.is_object()) else {
+                return false;
+            };
+            let gh = unsafe { *(vm.heap.ptr_to_raw(gp) as *const CellHeader) };
+            return gh.kind() == Some(CellKind::NativeFn) && gh.extra == (expected_bid as u32);
+        }
+        proto = unsafe { (*(raw as *const ObjectCell)).proto };
+    }
+    false
+}
+
+/// Return `true` iff none of the 11 intrinsic `TypedArray` subclass prototypes define own `atom`
+/// and all still inherit from the same `%TypedArray%.prototype` parent.
+pub(crate) fn all_ta_protos_clean_for(vm: &Vm, atom: u32) -> bool {
+    let intr = &vm.roots.intrinsics;
+    let first = intr.uint8_array_proto;
+    if first.is_null() {
+        return false;
+    }
+    let parent = unsafe { (*(vm.heap.ptr_to_raw(first) as *const ObjectCell)).proto };
+    let protos = [
+        intr.uint8_array_proto,
+        intr.int32_array_proto,
+        intr.float64_array_proto,
+        intr.extra_ta_protos[0],
+        intr.extra_ta_protos[1],
+        intr.extra_ta_protos[2],
+        intr.extra_ta_protos[3],
+        intr.extra_ta_protos[4],
+        intr.extra_ta_protos[5],
+        intr.extra_ta_protos[6],
+        intr.extra_ta_protos[7],
+    ];
+    for p in protos {
+        if p.is_null() {
+            return false;
+        }
+        let cell = unsafe { &*(vm.heap.ptr_to_raw(p) as *const ObjectCell) };
+        if cell.header.kind() != Some(CellKind::Object)
+            || cell.proto != parent
+            || vm.shapes.lookup(cell.header.extra, atom).is_some()
+        {
+            return false;
+        }
+    }
+    true
+}
 
 #[inline]
 pub(crate) fn record_mega_get_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::PicEntry) {

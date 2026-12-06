@@ -498,7 +498,7 @@ pub fn rehearse_typed_slab_roundtrip(
             {
                 let hdr = unsafe { *(vm.heap.ptr_to_raw(arr_ptr) as *const CellHeader) };
                 if hdr.kind() == Some(CellKind::Array) {
-                    let len = array::array_len(&vm, arr_ptr);
+                    let len = array::array_len(&vm, arr_ptr).min(65_536);
                     let mut shapes_seen = std::collections::HashSet::new();
                     for i in 0..len {
                         let elem = array::array_get(&vm, arr_ptr, i);

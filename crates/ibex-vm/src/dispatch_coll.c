@@ -693,11 +693,16 @@ int ibex_try_call_builtin_extra(
         if (__builtin_expect(vm->gc_stress != 0u, 0)) return 0;
         uint64_t a0 = args[0];
         if (bid == 568u && (a0 == ETAG_NULL || a0 == ETAG_UNDEFINED)) {
-            if (vm->nursery_ptr + 24u > vm->nursery_end) return 0;
-            uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 24u;
+            if (vm->nursery_ptr + 56u > vm->nursery_end) return 0;
+            uint32_t sva_off = vm->nursery_ptr, off = sva_off + 32u;
+            vm->nursery_ptr = off + 24u;
+            uint8_t *sva = cage + sva_off;
+            uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | (4ull << 32), sw1 = 0ull;
+            uint64_t se = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
+            memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8); memcpy(sva + 16, &se, 8); memcpy(sva + 24, &se, 8);
             uint8_t *ar = cage + off;
             uint64_t w0 = (uint64_t)(CELL_ARRAY | (1u << 16));
-            uint64_t w1 = (uint64_t)vm->array_proto;
+            uint64_t w1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32);
             uint64_t w2 = (uint64_t)vm->empty_shape_id << 32;
             memcpy(ar, &w0, 8); memcpy(ar + 8, &w1, 8); memcpy(ar + 16, &w2, 8);
             *out_val = PTAG_OBJECT | (uint64_t)off;
@@ -714,11 +719,16 @@ int ibex_try_call_builtin_extra(
                     if (fe->shape_id == sh) {
                         uint32_t n = fe->count;
                         if (n == 0u) {
-                            if (vm->nursery_ptr + 24u > vm->nursery_end) return 0;
-                            uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 24u;
+                            if (vm->nursery_ptr + 56u > vm->nursery_end) return 0;
+                            uint32_t sva_off = vm->nursery_ptr, off = sva_off + 32u;
+                            vm->nursery_ptr = off + 24u;
+                            uint8_t *sva = cage + sva_off;
+                            uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | (4ull << 32), sw1 = 0ull;
+                            uint64_t se = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
+                            memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8); memcpy(sva + 16, &se, 8); memcpy(sva + 24, &se, 8);
                             uint8_t *ar = cage + off;
                             uint64_t w0 = (uint64_t)(CELL_ARRAY | (1u << 16));
-                            uint64_t w1 = (uint64_t)vm->array_proto;
+                            uint64_t w1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32);
                             uint64_t w2 = (uint64_t)vm->empty_shape_id << 32;
                             memcpy(ar, &w0, 8); memcpy(ar + 8, &w1, 8); memcpy(ar + 16, &w2, 8);
                             *out_val = PTAG_OBJECT | (uint64_t)off;
@@ -759,7 +769,13 @@ int ibex_try_call_builtin_extra(
         uint32_t sh = vm->args_shapes[alen];
         if (sh == 0u) return 0;
         uint32_t st_off; memcpy(&st_off, ar + 12, 4);
-        if (alen > 0u && st_off == 0u) return 0;
+        if (alen > 0u) {
+            if (st_off == 0u) return 0;
+            uint32_t st_cap, st_len;
+            memcpy(&st_cap, cage + st_off + 4, 4);
+            memcpy(&st_len, cage + st_off + 8, 4);
+            if (alen > st_cap || alen > st_len) return 0;
+        }
         uint32_t icap = alen + 4u;
         uint32_t sz = (16u + icap * 4u + 7u) & ~7u;
         if (vm->nursery_ptr + sz > vm->nursery_end) return 0;
@@ -881,8 +897,12 @@ int ibex_try_put_arr_append(
     uint32_t len,
     uint64_t vv
 ) {
-    uint32_t aprops; memcpy(&aprops, obj + 16, 4);
-    if (__builtin_expect(aprops != 0u, 0)) return 0;
+    if (__builtin_expect((meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != 0u
+        || vm->array_push_clean_epoch != vm->proto_epoch, 0)) return 0;
+    uint32_t aproto, aprops;
+    memcpy(&aproto, obj + 8, 4);
+    memcpy(&aprops, obj + 16, 4);
+    if (__builtin_expect(aprops != 0u || aproto != vm->array_proto, 0)) return 0;
     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
     uint16_t ek = (uint16_t)(meta >> 16);
     if (ek == 0u && vv < FIRST_TAG_BITS && st_off != 0u) {
@@ -926,10 +946,12 @@ int ibex_try_put_arr_append(
                 check_write_barrier(vm, cage, st_off, sv);
                 return 1;
             }
-            if (!vm->gc_stress && cap <= 32u) {
+            if (!vm->gc_stress && cap <= 32u && len == cap) {
+                uint32_t st_len; memcpy(&st_len, sva + 8, 4);
+                if (st_len != len) return 0;
                 uint32_t ncap = (cap < 4u) ? 4u : (cap * 2u);
                 uint32_t sz = (16u + ncap * 4u + 7u) & ~7u;
-                if (vm->nursery_ptr + sz <= vm->nursery_end) {
+                if (len + 1u <= ncap && vm->nursery_ptr + sz <= vm->nursery_end) {
                     uint32_t noff = vm->nursery_ptr; vm->nursery_ptr = noff + sz;
                     uint8_t *nsva = cage + noff;
                     uint32_t nl = len + 1u;

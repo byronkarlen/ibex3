@@ -214,41 +214,59 @@ impl EmbeddedVfs {
 
     /// Decode a `FLAG_HAS_VFS` container buffer back into `(ibc_bytes, EmbeddedVfs)`.
     pub fn decode_bundle(buf: &[u8]) -> Result<(Vec<u8>, Self), String> {
+        const MAX_VFS_FILES: usize = 65_536;
         let mut pos = 0usize;
         let read_u32 = |pos: &mut usize| -> Result<u32, String> {
-            if *pos + 4 > buf.len() {
+            let end = pos
+                .checked_add(4)
+                .ok_or_else(|| "corrupt VFS bundle: offset overflow".to_string())?;
+            if end > buf.len() {
                 return Err("corrupt VFS bundle: truncated u32".to_string());
             }
-            let v = u32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap());
-            *pos += 4;
+            let v = u32::from_le_bytes(buf[*pos..end].try_into().unwrap());
+            *pos = end;
             Ok(v)
         };
 
         let ibc_len = read_u32(&mut pos)? as usize;
-        if pos + ibc_len > buf.len() {
+        let ibc_end = pos
+            .checked_add(ibc_len)
+            .ok_or_else(|| "corrupt VFS bundle: .ibc length overflow".to_string())?;
+        if ibc_end > buf.len() {
             return Err("corrupt VFS bundle: truncated .ibc payload".to_string());
         }
-        let ibc_bytes = buf[pos..pos + ibc_len].to_vec();
-        pos += ibc_len;
+        let ibc_bytes = buf[pos..ibc_end].to_vec();
+        pos = ibc_end;
 
         let file_count = read_u32(&mut pos)? as usize;
+        if file_count > MAX_VFS_FILES {
+            return Err(format!(
+                "corrupt VFS bundle: file count {file_count} exceeds limit ({MAX_VFS_FILES})"
+            ));
+        }
         let mut vfs = Self::new();
         for _ in 0..file_count {
             let plen = read_u32(&mut pos)? as usize;
-            if pos + plen > buf.len() {
+            let pend = pos
+                .checked_add(plen)
+                .ok_or_else(|| "corrupt VFS bundle: path length overflow".to_string())?;
+            if pend > buf.len() {
                 return Err("corrupt VFS bundle: truncated path".to_string());
             }
-            let path = std::str::from_utf8(&buf[pos..pos + plen])
+            let path = std::str::from_utf8(&buf[pos..pend])
                 .map_err(|_| "corrupt VFS bundle: invalid UTF-8 path".to_string())?
                 .to_string();
-            pos += plen;
+            pos = pend;
 
             let dlen = read_u32(&mut pos)? as usize;
-            if pos + dlen > buf.len() {
+            let dend = pos
+                .checked_add(dlen)
+                .ok_or_else(|| "corrupt VFS bundle: data length overflow".to_string())?;
+            if dend > buf.len() {
                 return Err("corrupt VFS bundle: truncated file data".to_string());
             }
-            let data = buf[pos..pos + dlen].to_vec();
-            pos += dlen;
+            let data = buf[pos..dend].to_vec();
+            pos = dend;
             vfs.insert_file(&path, data);
         }
         Ok((ibc_bytes, vfs))

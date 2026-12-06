@@ -162,20 +162,21 @@ pub fn register_record_shape(
 
 #[inline(always)]
 fn alloc_nursery_fast(vm: &mut Vm, size: usize) -> Result<HeapPtr32, SeamError> {
-    if !vm.heap.gc_stress && !vm.heap.is_poisoned() {
-        let sz = ibex_heap::align8(size) as u32;
-        let next = vm.state.nursery_ptr.wrapping_add(sz);
-        if next <= vm.state.nursery_end {
-            let off = vm.state.nursery_ptr;
-            vm.state.nursery_ptr = next;
-            vm.heap.nursery_ptr = next;
-            if cfg!(debug_assertions) {
-                unsafe {
-                    *(vm.state.cage_base.add(off as usize) as *mut u64) = 0;
-                }
+    if !vm.heap.gc_stress
+        && !vm.heap.is_poisoned()
+        && let Ok(sz) = u32::try_from(ibex_heap::align8(size))
+        && let Some(next) = vm.state.nursery_ptr.checked_add(sz)
+        && next <= vm.state.nursery_end
+    {
+        let off = vm.state.nursery_ptr;
+        vm.state.nursery_ptr = next;
+        vm.heap.nursery_ptr = next;
+        if cfg!(debug_assertions) {
+            unsafe {
+                *(vm.state.cage_base.add(off as usize) as *mut u64) = 0;
             }
-            return Ok(HeapPtr32::new(off));
         }
+        return Ok(HeapPtr32::new(off));
     }
     Ok(vm.alloc_gc(size)?)
 }

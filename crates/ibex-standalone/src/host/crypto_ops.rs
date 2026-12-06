@@ -40,10 +40,11 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
 pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_CRYPTO_RANDOM_BYTES => {
-            let len = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
-            if len > 64 * 1024 * 1024 {
-                return Err(throw_io(vm, "randomBytes: size exceeds 64 MiB"));
+            let raw_len = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if !raw_len.is_finite() || raw_len < 0.0 || raw_len > (64 * 1024 * 1024) as f64 {
+                return Err(throw_io(vm, "randomBytes: size out of range (0..=64 MiB)"));
             }
+            let len = raw_len as usize;
             let mut buf = vec![0u8; len];
             fill_os_random(&mut buf).map_err(|e| throw_io(vm, &e))?;
             alloc_u8_array(vm, buf)
@@ -114,10 +115,20 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             alloc_u8_array(vm, out)
         }
         OP_CRYPTO_PBKDF2 => {
+            const MAX_PBKDF2_ITERS: f64 = 10_000_000.0;
+            const MAX_PBKDF2_KEYLEN: f64 = 1024.0 * 1024.0;
             let pass = extract_bytes(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let salt = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            let iters = args.get(2).and_then(|v| v.as_f64()).unwrap_or(1.0) as u32;
-            let keylen = args.get(3).and_then(|v| v.as_f64()).unwrap_or(32.0) as usize;
+            let raw_iters = args.get(2).and_then(|v| v.as_f64()).unwrap_or(1.0);
+            if !raw_iters.is_finite() || raw_iters < 1.0 || raw_iters > MAX_PBKDF2_ITERS {
+                return Err(throw_io(vm, "pbkdf2: iterations out of range (1..=10000000)"));
+            }
+            let raw_keylen = args.get(3).and_then(|v| v.as_f64()).unwrap_or(32.0);
+            if !raw_keylen.is_finite() || raw_keylen < 0.0 || raw_keylen > MAX_PBKDF2_KEYLEN {
+                return Err(throw_io(vm, "pbkdf2: keylen out of range (0..=1 MiB)"));
+            }
+            let iters = raw_iters as u32;
+            let keylen = raw_keylen as usize;
             let alg = to_string_val(vm, args.get(4).copied().unwrap_or(Value::UNDEFINED))?;
             let mut out = vec![0u8; keylen];
             match alg.to_ascii_lowercase().as_str() {
@@ -134,10 +145,22 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             let ikm = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
             let salt = extract_bytes(vm, args.get(2).copied().unwrap_or(Value::UNDEFINED))?;
             let info = extract_bytes(vm, args.get(3).copied().unwrap_or(Value::UNDEFINED))?;
-            let keylen = args.get(4).and_then(|v| v.as_f64()).unwrap_or(32.0) as usize;
+            let alg_lc = alg.to_ascii_lowercase();
+            let max_keylen: usize = match alg_lc.as_str() {
+                "sha1" | "sha-1" => 255 * 20,
+                "sha256" | "sha-256" => 255 * 32,
+                "sha384" | "sha-384" => 255 * 48,
+                "sha512" | "sha-512" => 255 * 64,
+                other => return Err(throw_io(vm, &format!("unsupported hkdf digest: {other}"))),
+            };
+            let raw_keylen = args.get(4).and_then(|v| v.as_f64()).unwrap_or(32.0);
+            if !raw_keylen.is_finite() || raw_keylen < 0.0 || raw_keylen > max_keylen as f64 {
+                return Err(throw_io(vm, "hkdf: keylen out of RFC 5869 range"));
+            }
+            let keylen = raw_keylen as usize;
             let mut out = vec![0u8; keylen];
             let salt_opt = if salt.is_empty() { None } else { Some(salt.as_slice()) };
-            match alg.to_ascii_lowercase().as_str() {
+            match alg_lc.as_str() {
                 "sha1" | "sha-1" => Hkdf::<Sha1>::new(salt_opt, &ikm)
                     .expand(&info, &mut out)
                     .map_err(|_| throw_io(vm, "hkdf expand failed"))?,
@@ -150,7 +173,7 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 "sha512" | "sha-512" => Hkdf::<Sha512>::new(salt_opt, &ikm)
                     .expand(&info, &mut out)
                     .map_err(|_| throw_io(vm, "hkdf expand failed"))?,
-                other => return Err(throw_io(vm, &format!("unsupported hkdf digest: {other}"))),
+                _ => unreachable!(),
             }
             alloc_u8_array(vm, out)
         }

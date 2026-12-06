@@ -20,9 +20,13 @@ use crate::vfs::EmbeddedVfs;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TRAILER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const TRAILER_MAGIC: [u8; 8] = *b"IBEXBIN1";
 pub const FOOTER_LEN: usize = 32;
@@ -121,18 +125,29 @@ pub fn append_payload(
     // Write to a fresh sibling file and atomically rename onto `out_path`.
     // On macOS arm64, overwriting an already-executed Mach-O inode in place triggers an
     // AMFI stale-vnode SIGKILL (exit 137); atomic rename always allocates a fresh inode.
+    let nonce = format!(
+        "{}-{:x}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        TRAILER_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     let tmp_name = format!(
-        ".{}.ibex-tmp-{}",
+        ".{}.ibex-tmp-{nonce}",
         out_path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "out".to_string()),
-        std::process::id()
     );
     let tmp_path = out_path.with_file_name(tmp_name);
 
     {
-        let mut out = File::create(&tmp_path)
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
             .map_err(|e| format!("failed to create {}: {e}", tmp_path.display()))?;
         out.write_all(&stub_bytes)
             .and_then(|()| out.write_all(&stored))
@@ -202,7 +217,7 @@ pub fn read_embedded_payload(exe_path: &Path) -> Result<Option<EmbeddedPayload>,
         .checked_add(payload_len)
         .and_then(|v| v.checked_add(FOOTER_LEN as u64))
         .ok_or_else(|| "corrupt trailer: integer overflow".to_string())?;
-    if expected_end != file_len || payload_len as usize > MAX_PAYLOAD_BYTES {
+    if expected_end != file_len || payload_len > MAX_PAYLOAD_BYTES as u64 {
         return Err("corrupt trailer: payload bounds mismatch".to_string());
     }
 

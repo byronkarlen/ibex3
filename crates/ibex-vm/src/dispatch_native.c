@@ -536,20 +536,25 @@ int ibex_try_call_native_fast(
             uint32_t smeta; memcpy(&smeta, sc, 4);
             const uint8_t *sdata; uint32_t slen, sbytes;
             if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)) {
-                uint32_t tot = cnt * slen;
-                if (tot == 0u && vm->empty_str != 0u) { *out_res = PTAG_STRING | (uint64_t)vm->empty_str; return 1; }
-                if (cnt == 1u) { *out_res = slow_this; return 1; }
-                if (tot > 0u && tot <= 512u) {
-                    uint32_t sz = (16u + tot + 7u) & ~7u;
-                    if (__builtin_expect(vm->nursery_ptr + sz <= vm->nursery_end, 1)) {
-                        uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
-                        uint8_t *dst = cage + off;
-                        uint64_t hdr0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)tot << 32);
-                        uint64_t hdr1 = (uint64_t)tot << 32;
-                        memcpy(dst, &hdr0, 8); memcpy(dst + 8, &hdr1, 8);
-                        if (slen == 1u) memset(dst + 16, sdata[0], tot);
-                        else for (uint32_t _i = 0; _i < cnt; _i++) memcpy(dst + 16 + _i * slen, sdata, slen);
-                        *out_res = PTAG_STRING | (uint64_t)off; return 1;
+                if (cnt == 0u || slen == 0u) {
+                    if (vm->empty_str != 0u) { *out_res = PTAG_STRING | (uint64_t)vm->empty_str; return 1; }
+                } else if (cnt == 1u) {
+                    *out_res = slow_this; return 1;
+                } else {
+                    uint64_t tot64 = (uint64_t)cnt * (uint64_t)slen;
+                    if (tot64 <= 512ull) {
+                        uint32_t tot = (uint32_t)tot64;
+                        uint32_t sz = (16u + tot + 7u) & ~7u;
+                        if (__builtin_expect(vm->nursery_ptr + sz <= vm->nursery_end, 1)) {
+                            uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
+                            uint8_t *dst = cage + off;
+                            uint64_t hdr0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)tot << 32);
+                            uint64_t hdr1 = (uint64_t)tot << 32;
+                            memcpy(dst, &hdr0, 8); memcpy(dst + 8, &hdr1, 8);
+                            if (slen == 1u) memset(dst + 16, sdata[0], tot);
+                            else for (uint32_t _i = 0; _i < cnt; _i++) memcpy(dst + 16 + (size_t)_i * (size_t)slen, sdata, (size_t)slen);
+                            *out_res = PTAG_STRING | (uint64_t)off; return 1;
+                        }
                     }
                 }
             }
@@ -755,7 +760,9 @@ int ibex_try_call_native_fast(
                         }
                     }
                 }
-            } else if (!vm->gc_stress && ek == 1u && cap <= 32u) {
+            } else if (!vm->gc_stress && ek == 1u && cap <= 32u && alen <= cap) {
+                uint32_t st_len; memcpy(&st_len, st + 8, 4);
+                if (st_len != alen) return 0;
                 uint32_t svs[16]; int all_ok = 1;
                 for (uint32_t _i = 0; _i < slow_argc; _i++) {
                     if (!pack_sv_noalloc(slow_args[_i], &svs[_i])) { all_ok = 0; break; }
@@ -763,7 +770,7 @@ int ibex_try_call_native_fast(
                 uint32_t ncap = cap * 2u; if (ncap < alen + slow_argc) ncap = alen + slow_argc;
                 if (ncap < 4u) ncap = 4u;
                 uint32_t sz = (16u + ncap * 4u + 7u) & ~7u;
-                if (all_ok && ncap <= 64u && vm->nursery_ptr + sz <= vm->nursery_end) {
+                if (all_ok && alen + slow_argc <= ncap && ncap <= 64u && vm->nursery_ptr + sz <= vm->nursery_end) {
                     uint32_t noff = vm->nursery_ptr; vm->nursery_ptr = noff + sz;
                     uint8_t *nst = cage + noff;
                     uint32_t nl = alen + slow_argc;

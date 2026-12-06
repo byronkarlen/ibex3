@@ -756,6 +756,19 @@ impl<'de, 'a> JsDeserializer<'de, 'a> {
         self.seen.pop();
         out
     }
+
+    #[inline]
+    fn read_non_ascii_string(&mut self, ptr: HeapPtr32) -> Result<String, SerdeSeamError> {
+        let (raw, two_byte, unit_len, _) =
+            unsafe { ibex_vm::string::string_parts(&self.vm.heap, ptr) };
+        let min_utf8 = if two_byte { unit_len as usize } else { raw.len() };
+        self.budget.charge_bytes(min_utf8)?;
+        let s = unsafe { heap_string_to_rust(&self.vm.heap, ptr) };
+        if s.len() > min_utf8 {
+            self.budget.charge_bytes(s.len() - min_utf8)?;
+        }
+        Ok(s)
+    }
 }
 
 macro_rules! impl_deser_small_int {
@@ -809,8 +822,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
                 return visitor.visit_borrowed_str(s);
             }
             let ptr = self.val.as_ptr().unwrap();
-            let s = unsafe { heap_string_to_rust(&self.vm.heap, ptr) };
-            self.budget.charge_bytes(s.len())?;
+            let s = self.read_non_ascii_string(ptr)?;
             return visitor.visit_string(s);
         }
         let Some(ptr) = self.val.as_ptr().filter(|_| self.val.is_object()) else {
@@ -977,7 +989,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
-        self,
+        mut self,
         _name: &'static str,
         _variants: &'static [&'static str],
         visitor: V,
@@ -990,8 +1002,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
                 return visitor
                     .visit_enum(de::value::BorrowedStrDeserializer::<SerdeSeamError>::new(s));
             }
-            let s = unsafe { heap_string_to_rust(&self.vm.heap, self.val.as_ptr().unwrap()) };
-            self.budget.charge_bytes(s.len())?;
+            let s = self.read_non_ascii_string(self.val.as_ptr().unwrap())?;
             return visitor.visit_enum(de::value::StringDeserializer::<SerdeSeamError>::new(s));
         }
         let Some(ptr) = self.val.as_ptr().filter(|_| self.val.is_object()) else {
@@ -1111,8 +1122,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
                 return visitor.visit_borrowed_str(s);
             }
             let ptr = self.val.as_ptr().unwrap();
-            let s = unsafe { heap_string_to_rust(&self.vm.heap, ptr) };
-            self.budget.charge_bytes(s.len())?;
+            let s = self.read_non_ascii_string(ptr)?;
             return visitor.visit_string(s);
         }
         self.deserialize_any(visitor)

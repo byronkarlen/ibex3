@@ -48,7 +48,7 @@ pub const fn typed_array_kind_from_u16(aux: u16) -> Option<TypedArrayKind> {
 }
 
 #[inline]
-fn proto_for_kind(vm: &Vm, kind: TypedArrayKind) -> HeapPtr32 {
+pub(crate) fn proto_for_kind(vm: &Vm, kind: TypedArrayKind) -> HeapPtr32 {
     let intr = &vm.roots.intrinsics;
     match kind {
         TypedArrayKind::Uint8 => intr.uint8_array_proto,

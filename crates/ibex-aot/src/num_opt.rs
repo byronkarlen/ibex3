@@ -105,6 +105,7 @@ pub(crate) fn plan_known_num(fa: &FuncAnalysis) -> KnownNumPlan {
         }
     }
 
+    let mut converged = false;
     for _ in 0..64 {
         let mut changed = false;
         for i in 0..n {
@@ -130,8 +131,12 @@ pub(crate) fn plan_known_num(fa: &FuncAnalysis) -> KnownNumPlan {
             }
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        known_in.fill(RegSet::EMPTY);
     }
 
     KnownNumPlan { known_in }

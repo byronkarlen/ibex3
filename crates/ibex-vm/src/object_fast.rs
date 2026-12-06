@@ -1103,41 +1103,39 @@ fn push_kv_item(
     key_name: &str,
     val: Value,
 ) -> Result<(), Value> {
-    let vr = vm.push_root(val);
+    let mut scope = vm.root_scope();
+    let h_val = scope.root(val);
     let item = match mode {
         0 => {
             let sp = match key_atom {
-                Some(a) => vm.get_atom_str_cell(a),
-                None => vm.alloc_str(key_name),
+                Some(a) => scope.vm().get_atom_str_cell(a),
+                None => scope.vm().alloc_str(key_name),
             }
-            .map_err(|_| vm.make_range_error("oom"))?;
+            .map_err(|_| scope.vm().make_range_error("oom"))?;
             Value::from_string(sp)
         }
-        1 => vm.root_at(vr),
+        1 => scope.get(h_val),
         _ => {
-            let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
-                .map_err(|_| vm.make_range_error("oom"))?;
-            let pr = vm.push_root(Value::from_object(pair));
+            let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+                .map_err(|_| scope.vm().make_range_error("oom"))?;
+            let h_pair = scope.root(Value::from_object(pair));
             let sp = match key_atom {
-                Some(a) => vm.get_atom_str_cell(a),
-                None => vm.alloc_str(key_name),
+                Some(a) => scope.vm().get_atom_str_cell(a),
+                None => scope.vm().alloc_str(key_name),
             }
-            .map_err(|_| vm.make_range_error("oom"))?;
-            let p_live = vm.root_at(pr).as_ptr().unwrap();
-            let _ = array_push(vm, p_live, Value::from_string(sp));
-            let p_live = vm.root_at(pr).as_ptr().unwrap();
-            let v_live = vm.root_at(vr);
-            let _ = array_push(vm, p_live, v_live);
-            let out_pair = vm.root_at(pr);
-            vm.pop_roots(pr);
-            out_pair
+            .map_err(|_| scope.vm().make_range_error("oom"))?;
+            let p_live = scope.get_ptr(h_pair);
+            let _ = array_push(scope.vm(), p_live, Value::from_string(sp));
+            let p_live = scope.get_ptr(h_pair);
+            let v_live = scope.get(h_val);
+            let _ = array_push(scope.vm(), p_live, v_live);
+            scope.get(h_pair)
         }
     };
-    vm.pop_roots(vr);
-    let arr_live = vm.root_at(arr_root).as_ptr().unwrap();
-    array_push(vm, arr_live, item)
+    let arr_live = scope.vm_ref().root_at(arr_root).as_ptr().unwrap();
+    array_push(scope.vm(), arr_live, item)
         .map(|_| ())
-        .map_err(|_| vm.make_range_error("oom"))
+        .map_err(|_| scope.vm().make_range_error("oom"))
 }
 
 /// GC-stress-safe shared implementation for `Object.keys` (`mode = 0`), `Object.values` (`1`),
@@ -1150,100 +1148,98 @@ pub fn builtin_object_keys_values_entries(
     if target.is_null() || target.is_undefined() {
         return Err(vm.make_type_error("Cannot convert undefined or null to object"));
     }
-    let saved = vm.push_root(target);
+    let mut scope = vm.root_scope();
+    let h_target = scope.root(target);
+    let saved = h_target.index();
     if target.is_object() {
         let ptr = target.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
         if hdr.kind() == Some(CellKind::Object)
-            && let Some(fast_res) = fast_object_keys_values_entries(vm, saved, mode)
-                .inspect_err(|_| vm.pop_roots(saved))?
+            && let Some(fast_res) = fast_object_keys_values_entries(scope.vm(), saved, mode)?
         {
-            vm.pop_roots(saved);
             return Ok(fast_res);
         }
     }
-    let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
-        .map_err(|_| vm.make_range_error("out of memory"))?;
-    let arr_r = vm.push_root(Value::from_object(arr));
-    let target_live = vm.root_at(saved);
+    let arr = alloc_array(scope.vm(), 4, ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+    let h_arr = scope.root(Value::from_object(arr));
+    let arr_r = h_arr.index();
+    let target_live = scope.get(h_target);
     if target_live.is_string() {
         let s = unsafe {
-            crate::string::heap_string_to_rust(&vm.heap, target_live.as_ptr().unwrap())
+            crate::string::heap_string_to_rust(&scope.vm_ref().heap, target_live.as_ptr().unwrap())
         };
         let units: Vec<u16> = s.encode_utf16().collect();
         for (i, u) in units.into_iter().enumerate() {
             let v = if mode != 0 {
                 let ch = String::from_utf16_lossy(&[u]);
-                let p = vm.alloc_str(&ch).map_err(|_| vm.make_range_error("oom"))?;
+                let p = scope
+                    .vm()
+                    .alloc_str(&ch)
+                    .map_err(|_| scope.vm().make_range_error("oom"))?;
                 Value::from_string(p)
             } else {
                 Value::UNDEFINED
             };
-            push_kv_item(vm, arr_r, mode, None, &i.to_string(), v)?;
+            push_kv_item(scope.vm(), arr_r, mode, None, &i.to_string(), v)?;
         }
-        let res = vm.root_at(arr_r);
-        vm.pop_roots(saved);
-        return Ok(res);
+        return Ok(scope.get(h_arr));
     }
     if !target_live.is_object() {
-        let res = vm.root_at(arr_r);
-        vm.pop_roots(saved);
-        return Ok(res);
+        return Ok(scope.get(h_arr));
     }
     let ptr = target_live.as_ptr().unwrap();
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() == Some(CellKind::Proxy) {
-        vm.pop_roots(saved);
-        return crate::es2024_ops::builtin_object_keys_proxy(vm, target_live, mode);
+        return crate::es2024_ops::builtin_object_keys_proxy(scope.vm(), target_live, mode);
     }
     match hdr.kind() {
         Some(CellKind::Object) => {
-            if let Some((_, indices)) = crate::es2024_ops::boxed_string_indices(vm, target_live) {
+            if let Some((_, indices)) =
+                crate::es2024_ops::boxed_string_indices(scope.vm_ref(), target_live)
+            {
                 for i in indices {
                     let val = if mode != 0 {
-                        let s = crate::es2024_ops::boxed_string_index(vm, vm.root_at(saved), i).unwrap();
-                        crate::es2024_ops::boxed_string_get_index(vm, s, i as usize)?
-                    } else { Value::UNDEFINED };
-                    push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
+                        let tv = scope.get(h_target);
+                        let s = crate::es2024_ops::boxed_string_index(scope.vm_ref(), tv, i)
+                            .unwrap();
+                        crate::es2024_ops::boxed_string_get_index(scope.vm(), s, i as usize)?
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    push_kv_item(scope.vm(), arr_r, mode, None, &i.to_string(), val)?;
                 }
             }
-            let obj_live = vm.root_at(saved).as_ptr().unwrap();
-            let cur_sh = unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *const ObjectCell)).header.extra };
-            let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(cur_sh));
+            let obj_live = scope.get_ptr(h_target);
+            let cur_sh = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(obj_live) as *const ObjectCell)).header.extra };
+            let keys = order_own_prop_keys(&scope.vm_ref().roots.atoms, scope.vm_ref().shapes.own_keys_in_order(cur_sh));
             for (atom, desc) in keys {
-                if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
+                if (desc.attrs & PROP_ENUMERABLE) == 0 || scope.vm_ref().roots.atoms.is_hidden_atom(atom) {
                     continue;
                 }
                 let val = if mode != 0 {
-                    let obj_v = vm.root_at(saved);
+                    let obj_v = scope.get(h_target);
                     let obj_p = obj_v.as_ptr().unwrap();
-                    let cur_shape = unsafe { (*(vm.heap.ptr_to_raw(obj_p) as *const ObjectCell)).header.extra };
-                    let Some(live_desc) = vm.shapes.lookup(cur_shape, atom) else {
-                        continue;
-                    };
-                    if (live_desc.attrs & PROP_ENUMERABLE) == 0 {
-                        continue;
-                    }
-                    read_own_prop_value(vm, obj_v, obj_p, live_desc)?
+                    let cur_shape = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(obj_p) as *const ObjectCell)).header.extra };
+                    let Some(live_desc) = scope.vm_ref().shapes.lookup(cur_shape, atom) else { continue };
+                    if (live_desc.attrs & PROP_ENUMERABLE) == 0 { continue; }
+                    read_own_prop_value(scope.vm(), obj_v, obj_p, live_desc)?
                 } else {
                     Value::UNDEFINED
                 };
-                push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
+                push_kv_item(scope.vm(), arr_r, mode, Some(atom), "", val)?;
             }
         }
         Some(CellKind::Array) => {
-            // Merge dense-storage indices and enumerable aux-props array indices in ascending numeric order.
-            let dense = array_dense_indices(vm, ptr);
-            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
+            let dense = array_dense_indices(scope.vm_ref(), ptr);
+            let props = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
             let mut prop_indices: Vec<(usize, u32, crate::shape::PropDesc)> = Vec::new();
             let mut other_props: Vec<(u32, crate::shape::PropDesc)> = Vec::new();
             if !props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-                for (atom, desc) in vm.shapes.own_keys_in_order(ps) {
-                    if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
-                        continue;
-                    }
-                    if let Some(idx) = parse_array_index_str(vm.roots.atoms.get_str(atom)) {
+                let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                for (atom, desc) in scope.vm_ref().shapes.own_keys_in_order(ps) {
+                    if (desc.attrs & PROP_ENUMERABLE) == 0 || scope.vm_ref().roots.atoms.is_hidden_atom(atom) { continue; }
+                    if let Some(idx) = parse_array_index_str(scope.vm_ref().roots.atoms.get_str(atom)) {
                         prop_indices.push((idx as usize, atom, desc));
                     } else {
                         other_props.push((atom, desc));
@@ -1253,86 +1249,69 @@ pub fn builtin_object_keys_values_entries(
             }
             let (mut di, mut pi) = (0usize, 0usize);
             while di < dense.len() || pi < prop_indices.len() {
-                let take_dense = pi >= prop_indices.len()
-                    || (di < dense.len() && dense[di] < prop_indices[pi].0);
+                let take_dense = pi >= prop_indices.len() || (di < dense.len() && dense[di] < prop_indices[pi].0);
                 if take_dense {
                     let i = dense[di];
                     di += 1;
-                    let arr_p = vm.root_at(saved).as_ptr().unwrap();
-                    let val = if mode != 0 { array_get(vm, arr_p, i) } else { Value::UNDEFINED };
-                    push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
+                    let arr_p = scope.get_ptr(h_target);
+                    let val = if mode != 0 { array_get(scope.vm_ref(), arr_p, i) } else { Value::UNDEFINED };
+                    push_kv_item(scope.vm(), arr_r, mode, None, &i.to_string(), val)?;
                 } else {
                     let (idx, atom, desc) = prop_indices[pi];
                     pi += 1;
-                    if di < dense.len() && dense[di] == idx {
-                        di += 1;
-                    }
+                    if di < dense.len() && dense[di] == idx { di += 1; }
                     let val = if mode != 0 {
-                        let arr_v = vm.root_at(saved);
-                        let p_live = unsafe { (*(vm.heap.ptr_to_raw(arr_v.as_ptr().unwrap()) as *const ArrayCell)).props };
-                        read_own_prop_value(vm, arr_v, p_live, desc)?
-                    } else {
-                        Value::UNDEFINED
-                    };
-                    push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
+                        let arr_v = scope.get(h_target);
+                        let p_live = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(arr_v.as_ptr().unwrap()) as *const ArrayCell)).props };
+                        read_own_prop_value(scope.vm(), arr_v, p_live, desc)?
+                    } else { Value::UNDEFINED };
+                    push_kv_item(scope.vm(), arr_r, mode, Some(atom), "", val)?;
                 }
             }
             for (atom, desc) in other_props {
                 let val = if mode != 0 {
-                    let arr_v = vm.root_at(saved);
-                    let p_live = unsafe { (*(vm.heap.ptr_to_raw(arr_v.as_ptr().unwrap()) as *const ArrayCell)).props };
-                    read_own_prop_value(vm, arr_v, p_live, desc)?
-                } else {
-                    Value::UNDEFINED
-                };
-                push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
+                    let arr_v = scope.get(h_target);
+                    let p_live = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(arr_v.as_ptr().unwrap()) as *const ArrayCell)).props };
+                    read_own_prop_value(scope.vm(), arr_v, p_live, desc)?
+                } else { Value::UNDEFINED };
+                push_kv_item(scope.vm(), arr_r, mode, Some(atom), "", val)?;
             }
         }
         Some(CellKind::TypedArray) => {
             let len = hdr.extra as usize;
             for i in 0..len {
-                let val = if mode != 0 {
-                    typed_array_get(vm, vm.root_at(saved).as_ptr().unwrap(), i)
-                } else {
-                    Value::UNDEFINED
-                };
-                push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
+                let val = if mode != 0 { typed_array_get(scope.vm_ref(), scope.get_ptr(h_target), i) } else { Value::UNDEFINED };
+                push_kv_item(scope.vm(), arr_r, mode, None, &i.to_string(), val)?;
             }
         }
         Some(CellKind::Closure | CellKind::NativeFn) => {
             let is_cl = hdr.kind() == Some(CellKind::Closure);
             let props = if is_cl {
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props }
+                unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ClosureCell)).props }
             } else {
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props }
+                unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const NativeFnCell)).props }
             };
             if !props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-                let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps));
+                let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                let keys = order_own_prop_keys(&scope.vm_ref().roots.atoms, scope.vm_ref().shapes.own_keys_in_order(ps));
                 for (atom, desc) in keys {
-                    if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
-                        continue;
-                    }
+                    if (desc.attrs & PROP_ENUMERABLE) == 0 || scope.vm_ref().roots.atoms.is_hidden_atom(atom) { continue; }
                     let val = if mode != 0 {
-                        let fn_v = vm.root_at(saved);
+                        let fn_v = scope.get(h_target);
                         let p_live = if is_cl {
-                            unsafe { (*(vm.heap.ptr_to_raw(fn_v.as_ptr().unwrap()) as *const ClosureCell)).props }
+                            unsafe { (*(scope.vm_ref().heap.ptr_to_raw(fn_v.as_ptr().unwrap()) as *const ClosureCell)).props }
                         } else {
-                            unsafe { (*(vm.heap.ptr_to_raw(fn_v.as_ptr().unwrap()) as *const NativeFnCell)).props }
+                            unsafe { (*(scope.vm_ref().heap.ptr_to_raw(fn_v.as_ptr().unwrap()) as *const NativeFnCell)).props }
                         };
-                        read_own_prop_value(vm, fn_v, p_live, desc)?
-                    } else {
-                        Value::UNDEFINED
-                    };
-                    push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
+                        read_own_prop_value(scope.vm(), fn_v, p_live, desc)?
+                    } else { Value::UNDEFINED };
+                    push_kv_item(scope.vm(), arr_r, mode, Some(atom), "", val)?;
                 }
             }
         }
         _ => {}
     }
-    let res = vm.root_at(arr_r);
-    vm.pop_roots(saved);
-    Ok(res)
+    Ok(scope.get(h_arr))
 }
 
 #[inline]

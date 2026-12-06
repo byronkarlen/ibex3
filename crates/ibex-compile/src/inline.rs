@@ -43,13 +43,22 @@ pub(crate) fn collect_inline_leaves<'a>(
         }
     }
 
-    let exported_syms: HashSet<SymbolId> = module_exports
+    let mut exported_syms: HashSet<SymbolId> = module_exports
         .iter()
         .filter_map(|(e, _)| match e {
             crate::scope::ModuleExport::Local { symbol, .. } => Some(*symbol),
             _ => None,
         })
         .collect();
+    for node in nodes.iter() {
+        if let AstKind::ExportDefaultDeclaration(decl) = node.kind()
+            && let Some(expr) = decl.declaration.as_expression()
+            && let Expression::Identifier(id) = expr.without_parentheses()
+            && let Some(sym) = scoping.get_reference(id.reference_id()).symbol_id()
+        {
+            exported_syms.insert(sym);
+        }
+    }
 
     let mut out = HashMap::new();
     for node in nodes.iter() {
@@ -250,7 +259,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         call: &CallExpression<'a>,
         dst: u8,
     ) -> Result<bool> {
-        if call.optional || self.is_resumable() || self.next_reg > 220 {
+        if call.optional || self.is_resumable() || self.next_reg > 220 || self.boundary.is_some() {
             return Ok(false);
         }
         let Expression::Identifier(id) = &call.callee else {

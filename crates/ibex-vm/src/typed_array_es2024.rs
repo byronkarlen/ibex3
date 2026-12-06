@@ -447,9 +447,9 @@ pub fn ta_get_prop(
             None => Ok(Value::UNDEFINED),
         };
     }
-    let (props, proto) = unsafe {
+    let (ta_hdr, props, proto) = unsafe {
         let ta = &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell);
-        (ta.props, ta.proto)
+        (ta.header, ta.props, ta.proto)
     };
     if !props.is_null() {
         let ps = unsafe {
@@ -461,34 +461,54 @@ pub fn ta_get_prop(
             return crate::descriptor::read_own_prop_value(vm, receiver, props, desc);
         }
     }
-    if atom == vm.wk.length
-        || atom == vm.wk.byte_length
-        || atom == vm.wk.byte_offset
-        || atom == vm.wk.buffer
+    let default_proto = crate::typed_array::proto_for_kind(
+        vm,
+        typed_array_kind_from_u16(ta_hdr.aux()).unwrap_or(TypedArrayKind::Uint8),
+    );
+    let has_default_proto =
+        (ta_hdr.flags() & ibex_heap::FLAG_TA_CUSTOM_PROTO) == 0 && proto == default_proto;
+    let getter_bid = if atom == vm.wk.length {
+        Some((crate::builtins::BuiltinId::TypedArrayLengthGetter, 0u32))
+    } else if atom == vm.wk.byte_length {
+        Some((
+            crate::builtins::BuiltinId::TypedArrayByteLengthGetter,
+            crate::abi::PIC_TA_BYTE_LEN,
+        ))
+    } else if atom == vm.wk.byte_offset {
+        Some((
+            crate::builtins::BuiltinId::TypedArrayByteOffsetGetter,
+            crate::abi::PIC_TA_BYTE_OFFSET,
+        ))
+    } else if atom == vm.wk.buffer {
+        Some((
+            crate::builtins::BuiltinId::TypedArrayBufferGetter,
+            crate::abi::PIC_TA_BUFFER,
+        ))
+    } else {
+        None
+    };
+    if let Some((expected_bid, pk)) = getter_bid
+        && crate::pic_cache::is_intrinsic_proto_getter_chain(vm, proto, atom, expected_bid)
     {
         let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
         let detached = is_typed_array_detached(vm, ta);
-        if props.is_null() && !detached && let Some(p) = pic {
-            let pk = if atom == vm.wk.byte_length {
-                crate::abi::PIC_TA_BYTE_LEN
-            } else if atom == vm.wk.byte_offset {
-                crate::abi::PIC_TA_BYTE_OFFSET
-            } else if atom == vm.wk.buffer {
-                crate::abi::PIC_TA_BUFFER
-            } else {
-                0
-            };
-            if pk != 0 {
-                crate::object::insert_pic(
-                    p,
-                    crate::abi::PicEntry {
-                        shape_id: crate::abi::SYNTH_SHAPE_TYPED_ARRAY,
-                        aux_u32: 0,
-                        slot: 0,
-                        kind_epoch: crate::abi::PicEntry::pack_kind_epoch(pk, 0),
-                    },
-                );
-            }
+        if pk != 0
+            && props.is_null()
+            && !detached
+            && has_default_proto
+            && (ta_hdr.flags() & ibex_heap::FLAG_TA_AUTO_LEN) == 0
+            && crate::pic_cache::all_ta_protos_clean_for(vm, atom)
+            && let Some(p) = pic
+        {
+            crate::object::insert_pic(
+                p,
+                crate::abi::PicEntry {
+                    shape_id: crate::abi::SYNTH_SHAPE_TYPED_ARRAY,
+                    aux_u32: 0,
+                    slot: 0,
+                    kind_epoch: crate::abi::PicEntry::pack_kind_epoch(pk, vm.shapes.proto_epoch),
+                },
+            );
         }
         if atom == vm.wk.length {
             return Ok(Value::from_f64(
@@ -509,10 +529,12 @@ pub fn ta_get_prop(
         }
         return Ok(Value::from_object(ta.buffer));
     }
-    if props.is_null() && !proto.is_null() {
+    if props.is_null() && has_default_proto && !proto.is_null() {
         let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-        let proto_sh = unsafe { (*(vm.heap.ptr_to_raw(proto) as *const ibex_heap::ObjectCell)).header.extra };
-        if !is_typed_array_detached(vm, ta) && vm.shapes.lookup(proto_sh, atom).is_none() {
+        if !is_typed_array_detached(vm, ta)
+            && (ta_hdr.flags() & ibex_heap::FLAG_TA_AUTO_LEN) == 0
+            && crate::pic_cache::all_ta_protos_clean_for(vm, atom)
+        {
             return crate::object::lookup_proto_chain(
                 vm,
                 receiver,

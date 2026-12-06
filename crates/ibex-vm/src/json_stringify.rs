@@ -832,14 +832,11 @@ fn stringify_object_fast(
                 out.push(b'[');
                 let len = hdr.extra as usize;
                 let ek = (hdr.meta >> 16) as u16;
-                let has_props = !unsafe {
-                    (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ArrayCell)).props
-                }
-                .is_null();
-                if ek == 0 && !has_props {
-                    let storage = unsafe {
-                        (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ArrayCell)).storage
-                    };
+                let (has_props, storage) = unsafe {
+                    let ac = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ArrayCell);
+                    (!ac.props.is_null(), ac.storage)
+                };
+                if ek == 0 && !has_props && !storage.is_null() {
                     let base = scope.vm_ref().heap.cage_base();
                     let da_len = unsafe {
                         (*(base.add(storage.raw() as usize) as *const DoubleArrayCell)).len as usize

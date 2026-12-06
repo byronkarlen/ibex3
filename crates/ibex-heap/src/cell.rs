@@ -47,6 +47,10 @@ pub const FLAG_REMEMBERED: u32 = 1 << 14;
 pub const FLAG_WEAK_ENTRIES: u32 = 1 << 15;
 /// Callable (`NativeFn` / `Closure`) `length` property was deleted (`delete fn.length`).
 pub const FLAG_FN_LENGTH_DELETED: u32 = 1 << 15;
+/// Marks a `TypedArrayCell` whose `[[Prototype]]` was mutated via `setPrototypeOf` (so
+/// synthetic `SYNTH_SHAPE_TYPED_ARRAY` PIC fast paths must bail out to Rust).
+/// (Bit 13 is unused on `CellKind::TypedArray`.)
+pub const FLAG_TA_CUSTOM_PROTO: u32 = 1 << 13;
 /// Marks a `TypedArrayCell` as length-tracking over a resizable `ArrayBuffer`.
 pub const FLAG_TA_AUTO_LEN: u32 = 1 << 15;
 /// Marks a rejected `PromiseCell` that has had zero rejection reactions attached yet.

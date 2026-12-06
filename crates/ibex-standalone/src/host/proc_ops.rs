@@ -58,12 +58,17 @@ pub fn restore_tty_on_exit() {
 }
 
 fn read_js_string_array(vm: &mut Vm, val: Value) -> Result<Vec<String>, Value> {
+    const MAX_JS_STR_ARRAY: usize = 65_536;
     let mut out = Vec::new();
     if !val.is_object() {
         return Ok(out);
     }
     let a_len = vm.roots.atoms.intern("length");
-    let len = get_prop_by_atom(vm, val, a_len).as_f64().unwrap_or(0.0) as usize;
+    let raw_len = get_prop_by_atom(vm, val, a_len).as_f64().unwrap_or(0.0);
+    if !raw_len.is_finite() || raw_len < 0.0 || raw_len > MAX_JS_STR_ARRAY as f64 {
+        return Err(throw_io(vm, "string array length out of range (0..=65536)"));
+    }
+    let len = raw_len as usize;
     let r = vm.push_root(val);
     for idx in 0..len {
         let k = vm.roots.atoms.intern(&idx.to_string());
@@ -178,10 +183,13 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 2)
                 .map_err(|_| throw_io(vm, "OOM"))?;
             let r_o = vm.push_root(Value::from_object(obj));
-            set_prop(vm, r_o, "columns", Value::from_f64(cols as f64))?;
-            set_prop(vm, r_o, "rows", Value::from_f64(rows as f64))?;
+            let set_res = (|| -> Result<(), Value> {
+                set_prop(vm, r_o, "columns", Value::from_f64(cols as f64))?;
+                set_prop(vm, r_o, "rows", Value::from_f64(rows as f64))
+            })();
             let out = vm.root_at(r_o);
             vm.pop_roots(r_o);
+            set_res?;
             Ok(out)
         }
         OP_READ_STDIN_ALL => {
@@ -217,20 +225,23 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 6)
                 .map_err(|_| throw_io(vm, "OOM"))?;
             let r_o = vm.push_root(Value::from_object(obj));
-            let s_plat = alloc_str_val(vm, platform).inspect_err(|_| vm.pop_roots(r_o))?;
-            set_prop(vm, r_o, "platform", s_plat)?;
-            let s_arch = alloc_str_val(vm, arch).inspect_err(|_| vm.pop_roots(r_o))?;
-            set_prop(vm, r_o, "arch", s_arch)?;
-            let s_home = alloc_str_val(vm, &homedir).inspect_err(|_| vm.pop_roots(r_o))?;
-            set_prop(vm, r_o, "homedir", s_home)?;
-            let s_tmp = alloc_str_val(vm, &tmpdir).inspect_err(|_| vm.pop_roots(r_o))?;
-            set_prop(vm, r_o, "tmpdir", s_tmp)?;
-            let s_eol = alloc_str_val(vm, eol).inspect_err(|_| vm.pop_roots(r_o))?;
-            set_prop(vm, r_o, "eol", s_eol)?;
-            let s_host = alloc_str_val(vm, "localhost").inspect_err(|_| vm.pop_roots(r_o))?;
-            set_prop(vm, r_o, "hostname", s_host)?;
+            let set_res = (|| -> Result<(), Value> {
+                let s_plat = alloc_str_val(vm, platform)?;
+                set_prop(vm, r_o, "platform", s_plat)?;
+                let s_arch = alloc_str_val(vm, arch)?;
+                set_prop(vm, r_o, "arch", s_arch)?;
+                let s_home = alloc_str_val(vm, &homedir)?;
+                set_prop(vm, r_o, "homedir", s_home)?;
+                let s_tmp = alloc_str_val(vm, &tmpdir)?;
+                set_prop(vm, r_o, "tmpdir", s_tmp)?;
+                let s_eol = alloc_str_val(vm, eol)?;
+                set_prop(vm, r_o, "eol", s_eol)?;
+                let s_host = alloc_str_val(vm, "localhost")?;
+                set_prop(vm, r_o, "hostname", s_host)
+            })();
             let out = vm.root_at(r_o);
             vm.pop_roots(r_o);
+            set_res?;
             Ok(out)
         }
         OP_HR_TIME_NS => {
@@ -321,54 +332,51 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 5)
                 .map_err(|_| throw_io(vm, "OOM"))?;
             let r_o = vm.push_root(Value::from_object(obj));
-            match command.spawn() {
-                Ok(mut child) => {
-                    let pid = child.id();
-                    if let Some(inp) = input_bytes
-                        && let Some(mut stdin) = child.stdin.take()
-                    {
-                        let _ = stdin.write_all(&inp);
-                    }
-                    match child.wait_with_output() {
-                        Ok(out) => {
-                            let status = out.status.code().unwrap_or(-1);
-                            let v_out =
-                                alloc_u8_array(vm, out.stdout).inspect_err(|_| vm.pop_roots(r_o))?;
-                            set_prop(vm, r_o, "stdout", v_out)?;
-                            let v_err =
-                                alloc_u8_array(vm, out.stderr).inspect_err(|_| vm.pop_roots(r_o))?;
-                            set_prop(vm, r_o, "stderr", v_err)?;
-                            set_prop(vm, r_o, "pid", Value::from_f64(pid as f64))?;
-                            set_prop(vm, r_o, "status", Value::from_f64(status as f64))?;
-                            set_prop(vm, r_o, "error", Value::UNDEFINED)?;
+            let fill_res = (|| -> Result<(), Value> {
+                match command.spawn() {
+                    Ok(mut child) => {
+                        let pid = child.id();
+                        if let Some(inp) = input_bytes
+                            && let Some(mut stdin) = child.stdin.take()
+                        {
+                            let _ = stdin.write_all(&inp);
                         }
-                        Err(e) => {
-                            let v_out =
-                                alloc_u8_array(vm, Vec::new()).inspect_err(|_| vm.pop_roots(r_o))?;
-                            set_prop(vm, r_o, "stdout", v_out)?;
-                            let v_err =
-                                alloc_u8_array(vm, Vec::new()).inspect_err(|_| vm.pop_roots(r_o))?;
-                            set_prop(vm, r_o, "stderr", v_err)?;
-                            set_prop(vm, r_o, "status", Value::from_f64(-1.0))?;
-                            let v_msg = alloc_str_val(vm, &format!("wait {cmd}: {e}"))
-                                .inspect_err(|_| vm.pop_roots(r_o))?;
-                            set_prop(vm, r_o, "error", v_msg)?;
+                        match child.wait_with_output() {
+                            Ok(out) => {
+                                let status = out.status.code().unwrap_or(-1);
+                                let v_out = alloc_u8_array(vm, out.stdout)?;
+                                set_prop(vm, r_o, "stdout", v_out)?;
+                                let v_err = alloc_u8_array(vm, out.stderr)?;
+                                set_prop(vm, r_o, "stderr", v_err)?;
+                                set_prop(vm, r_o, "pid", Value::from_f64(pid as f64))?;
+                                set_prop(vm, r_o, "status", Value::from_f64(status as f64))?;
+                                set_prop(vm, r_o, "error", Value::UNDEFINED)
+                            }
+                            Err(e) => {
+                                let v_out = alloc_u8_array(vm, Vec::new())?;
+                                set_prop(vm, r_o, "stdout", v_out)?;
+                                let v_err = alloc_u8_array(vm, Vec::new())?;
+                                set_prop(vm, r_o, "stderr", v_err)?;
+                                set_prop(vm, r_o, "status", Value::from_f64(-1.0))?;
+                                let v_msg = alloc_str_val(vm, &format!("wait {cmd}: {e}"))?;
+                                set_prop(vm, r_o, "error", v_msg)
+                            }
                         }
                     }
+                    Err(e) => {
+                        let v_out = alloc_u8_array(vm, Vec::new())?;
+                        set_prop(vm, r_o, "stdout", v_out)?;
+                        let v_err = alloc_u8_array(vm, Vec::new())?;
+                        set_prop(vm, r_o, "stderr", v_err)?;
+                        set_prop(vm, r_o, "status", Value::from_f64(-1.0))?;
+                        let v_msg = alloc_str_val(vm, &format!("spawn {cmd}: {e}"))?;
+                        set_prop(vm, r_o, "error", v_msg)
+                    }
                 }
-                Err(e) => {
-                    let v_out = alloc_u8_array(vm, Vec::new()).inspect_err(|_| vm.pop_roots(r_o))?;
-                    set_prop(vm, r_o, "stdout", v_out)?;
-                    let v_err = alloc_u8_array(vm, Vec::new()).inspect_err(|_| vm.pop_roots(r_o))?;
-                    set_prop(vm, r_o, "stderr", v_err)?;
-                    set_prop(vm, r_o, "status", Value::from_f64(-1.0))?;
-                    let v_msg = alloc_str_val(vm, &format!("spawn {cmd}: {e}"))
-                        .inspect_err(|_| vm.pop_roots(r_o))?;
-                    set_prop(vm, r_o, "error", v_msg)?;
-                }
-            }
+            })();
             let out = vm.root_at(r_o);
             vm.pop_roots(r_o);
+            fill_res?;
             Ok(out)
         }
         OP_SPAWN_ASYNC => {
@@ -489,10 +497,13 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 2)
                 .map_err(|_| throw_io(vm, "OOM"))?;
             let r_o = vm.push_root(Value::from_object(obj));
-            set_prop(vm, r_o, "id", Value::from_f64(id as f64))?;
-            set_prop(vm, r_o, "pid", Value::from_f64(pid as f64))?;
+            let set_res = (|| -> Result<(), Value> {
+                set_prop(vm, r_o, "id", Value::from_f64(id as f64))?;
+                set_prop(vm, r_o, "pid", Value::from_f64(pid as f64))
+            })();
             let out = vm.root_at(r_o);
             vm.pop_roots(r_o);
+            set_res?;
             Ok(out)
         }
         OP_CHILD_STDIN_WRITE => {

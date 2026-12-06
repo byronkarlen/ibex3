@@ -148,7 +148,7 @@ export function init(host, handle) {
     function createHmac(alg, key) { return new Hmac(alg, key); }
 
     function pbkdf2Sync(password, salt, iterations, keylen, digest) {
-      const raw = host.cryptoPbkdf2(toBuf(password), toBuf(salt), iterations | 0, keylen | 0, String(digest).toLowerCase());
+      const raw = host.cryptoPbkdf2(toBuf(password), toBuf(salt), Number(iterations), Number(keylen), String(digest).toLowerCase());
       return new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
     }
     function pbkdf2(password, salt, iterations, keylen, digest, cb) {
@@ -158,7 +158,7 @@ export function init(host, handle) {
     }
 
     function hkdfSync(digest, ikm, salt, info, keylen) {
-      const raw = host.cryptoHkdf(String(digest).toLowerCase(), toBuf(ikm), toBuf(salt), toBuf(info), keylen | 0);
+      const raw = host.cryptoHkdf(String(digest).toLowerCase(), toBuf(ikm), toBuf(salt), toBuf(info), Number(keylen));
       return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
     }
 

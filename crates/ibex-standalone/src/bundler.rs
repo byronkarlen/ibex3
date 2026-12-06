@@ -9,7 +9,10 @@ use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::{self, Command};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static BUNDLER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Result of compiling an entry (and its transitive module graph) directly to `.ibc` bytecode.
 pub struct CompiledEntry {
@@ -438,12 +441,33 @@ fn try_bundle_native_single_file(entry: &Path) -> Result<Option<(String, Vec<Str
 pub fn bundle_with_bun(entry: &Path, minify: bool) -> Result<(String, Vec<String>), String> {
     let abs_entry = fs::canonicalize(entry)
         .map_err(|e| format!("cannot resolve entry {}: {e}", entry.display()))?;
-    let tmp_dir = env::temp_dir().join(format!(
-        "ibex-build-{}-{}",
-        process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {e}"))?;
+    let tmp_dir = {
+        let base = env::temp_dir();
+        let mut created = None;
+        for _ in 0..32 {
+            let seq = BUNDLER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let cand = base.join(format!("ibex-build-{}-{ns:x}-{seq}", process::id()));
+            let mut db = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                db.mode(0o700);
+            }
+            match db.create(&cand) {
+                Ok(()) => {
+                    created = Some(cand);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("failed to create temp dir: {e}")),
+            }
+        }
+        created.ok_or_else(|| "failed to allocate unique temp dir".to_string())?
+    };
 
     let bundle_out = tmp_dir.join("bundle.mjs");
     let imports_out = tmp_dir.join("imports.json");

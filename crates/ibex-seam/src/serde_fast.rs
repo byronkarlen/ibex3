@@ -315,8 +315,9 @@ impl SerdeToJsCache {
 pub(crate) fn alloc_empty_root_object(vm: &mut Vm, inline_cap: u16) -> Result<HeapPtr32, &'static str> {
     let sz = object_size(inline_cap);
     let obj_ptr = if !vm.heap.gc_stress && !vm.heap.is_poisoned() {
-        let next = vm.state.nursery_ptr.wrapping_add(sz as u32);
-        if next <= vm.state.nursery_end {
+        if let Some(next) = vm.state.nursery_ptr.checked_add(sz as u32)
+            && next <= vm.state.nursery_end
+        {
             let off = vm.state.nursery_ptr;
             vm.state.nursery_ptr = next;
             vm.heap.nursery_ptr = next;
@@ -358,8 +359,9 @@ pub(crate) fn alloc_str_nursery_fast(vm: &mut Vm, v: &str) -> Result<Value, Serd
     if !vm.heap.gc_stress && !vm.heap.is_poisoned() && len <= 1024 {
         let sz = ibex_heap::string_inline_size(len) as u32;
         let off = vm.state.nursery_ptr;
-        let next = off.wrapping_add(sz);
-        if next <= vm.state.nursery_end {
+        if let Some(next) = off.checked_add(sz)
+            && next <= vm.state.nursery_end
+        {
             unsafe {
                 let raw = vm.state.cage_base.add(off as usize);
                 let dst = raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>());
@@ -511,7 +513,10 @@ impl<'de> ArrayStorageSlice<'de> {
             match arr.header.aux() {
                 k if k == ibex_heap::ElementsKind::PackedValues as u16 => {
                     let st = &*(st_raw as *const ibex_heap::SmallValueArrayCell);
-                    if (st.len as usize) >= len {
+                    if st.header.kind() == Some(CellKind::SmallValueArray)
+                        && (st.len as usize) >= len
+                        && (st.header.extra as usize) >= len
+                    {
                         let base = st_raw
                             .add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
                             as *const SmallValue;
@@ -520,7 +525,10 @@ impl<'de> ArrayStorageSlice<'de> {
                 }
                 k if k == ibex_heap::ElementsKind::PackedDouble as u16 => {
                     let st = &*(st_raw as *const ibex_heap::DoubleArrayCell);
-                    if (st.len as usize) >= len {
+                    if st.header.kind() == Some(CellKind::DoubleArray)
+                        && (st.len as usize) >= len
+                        && (st.header.extra as usize) >= len
+                    {
                         let base = st_raw
                             .add(core::mem::size_of::<ibex_heap::DoubleArrayCell>())
                             as *const f64;

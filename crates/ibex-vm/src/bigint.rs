@@ -699,13 +699,26 @@ pub fn alloc_bigint(vm: &mut Vm, val: &BigIntVal) -> Result<Value, OutOfMemory> 
     for &w in &val.limbs {
         bytes.extend_from_slice(&w.to_le_bytes());
     }
-    let (ext_id, ept_handle) =
-        vm.alloc_external_gc(bytes.into_boxed_slice(), ibex_heap::EPT_KIND_BIGINT)?;
-    let ptr = vm.alloc_gc(core::mem::size_of::<BigIntCell>())?;
+    // Allocate and root a placeholder inline `BigIntCell` BEFORE `alloc_external_gc` so a
+    // major GC inside `alloc_gc` can never sweep an unrooted external limb store.
+    let cell_ptr = vm.alloc_gc(core::mem::size_of::<BigIntCell>())?;
+    unsafe {
+        let cell = vm.heap.ptr_to_raw(cell_ptr) as *mut BigIntCell;
+        (*cell).header = CellHeader::new(CellKind::BigInt, 0, 0, 0);
+        (*cell).inline_i64 = 0;
+        (*cell).ept_handle = 0;
+        (*cell).ept_pad = 0;
+    }
+    let mut scope = vm.root_scope();
+    let h_cell = scope.root(Value::from_bigint(cell_ptr));
+    let (ext_id, ept_handle) = scope
+        .vm()
+        .alloc_external_gc(bytes.into_boxed_slice(), ibex_heap::EPT_KIND_BIGINT)?;
+    let ptr = scope.get_ptr(h_cell);
     let sign_bit = if val.neg { 0x8000_0000u32 } else { 0u32 };
     let extra = sign_bit | (val.limbs.len() as u32 & 0x7FFF_FFFF);
     unsafe {
-        let cell = vm.heap.ptr_to_raw(ptr) as *mut BigIntCell;
+        let cell = scope.vm_ref().heap.ptr_to_raw(ptr) as *mut BigIntCell;
         (*cell).header = CellHeader::new(CellKind::BigInt, FLAG_EXTERNAL, 1, extra);
         (*cell).inline_i64 = ext_id as i64;
         (*cell).ept_handle = ept_handle;

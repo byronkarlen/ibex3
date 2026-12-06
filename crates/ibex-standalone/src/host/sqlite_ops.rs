@@ -107,46 +107,60 @@ enum BoundParams {
 }
 
 fn extract_params(vm: &mut Vm, args: &[Value]) -> Result<BoundParams, Value> {
+    const MAX_SQLITE_PARAMS: usize = 32_766;
     let is_named = args.get(2).copied().unwrap_or(Value::FALSE) == Value::TRUE;
     let keys_val = args.get(3).copied().unwrap_or(Value::UNDEFINED);
     let vals_val = args.get(4).copied().unwrap_or(Value::UNDEFINED);
 
-    let vals_ptr = match vals_val.as_ptr() {
+    let vals_ptr = match vals_val.as_ptr().filter(|_| vals_val.is_object()) {
         Some(p) => p,
         None => return Ok(BoundParams::Positional(Vec::new())),
     };
+    let vals_kind = unsafe { (*(vm.heap.ptr_to_raw(vals_ptr) as *const CellHeader)).kind() };
+    if vals_kind != Some(CellKind::Array) {
+        return Err(throw_io(vm, "ERR_SQLITE_ERROR: parameters must be an Array"));
+    }
+    let len = array_len(vm, vals_ptr);
+    if len > MAX_SQLITE_PARAMS {
+        return Err(throw_io(
+            vm,
+            "ERR_SQLITE_ERROR: parameter count exceeds SQLite limit (32766)",
+        ));
+    }
     let r_vals = vm.push_root(vals_val);
     let r_keys = vm.push_root(keys_val);
-    let len = array_len(vm, vals_ptr);
 
-    let result = if is_named {
-        let mut pairs = Vec::with_capacity(len);
-        for i in 0..len {
-            let k_ptr = vm
-                .root_at(r_keys)
-                .as_ptr()
-                .ok_or_else(|| throw_io(vm, "ERR_SQLITE_ERROR: missing named parameter keys"))?;
-            let v_ptr = vm.root_at(r_vals).as_ptr().unwrap();
-            let kv = array_get(vm, k_ptr, i);
-            let vv = array_get(vm, v_ptr, i);
-            let r_vv = vm.push_root(vv);
-            let k = to_string_val(vm, kv);
-            let vv_live = vm.root_at(r_vv);
-            vm.pop_roots(r_vv);
-            let k = k?;
-            let sv = js_to_sql_value(vm, vv_live)?;
-            pairs.push((k, sv));
+    let result = (|| -> Result<BoundParams, Value> {
+        if is_named {
+            let mut pairs = Vec::with_capacity(len);
+            for i in 0..len {
+                let k_val = vm.root_at(r_keys);
+                let k_ptr = k_val
+                    .as_ptr()
+                    .filter(|_| k_val.is_object())
+                    .ok_or_else(|| throw_io(vm, "ERR_SQLITE_ERROR: missing named parameter keys"))?;
+                let v_ptr = vm.root_at(r_vals).as_ptr().unwrap();
+                let kv = array_get(vm, k_ptr, i);
+                let vv = array_get(vm, v_ptr, i);
+                let r_vv = vm.push_root(vv);
+                let k = to_string_val(vm, kv);
+                let vv_live = vm.root_at(r_vv);
+                vm.pop_roots(r_vv);
+                let k = k?;
+                let sv = js_to_sql_value(vm, vv_live)?;
+                pairs.push((k, sv));
+            }
+            Ok(BoundParams::Named(pairs))
+        } else {
+            let mut items = Vec::with_capacity(len);
+            for i in 0..len {
+                let v_ptr = vm.root_at(r_vals).as_ptr().unwrap();
+                let vv = array_get(vm, v_ptr, i);
+                items.push(js_to_sql_value(vm, vv)?);
+            }
+            Ok(BoundParams::Positional(items))
         }
-        Ok(BoundParams::Named(pairs))
-    } else {
-        let mut items = Vec::with_capacity(len);
-        for i in 0..len {
-            let v_ptr = vm.root_at(r_vals).as_ptr().unwrap();
-            let vv = array_get(vm, v_ptr, i);
-            items.push(js_to_sql_value(vm, vv)?);
-        }
-        Ok(BoundParams::Positional(items))
-    };
+    })();
 
     vm.pop_roots(r_vals);
     result

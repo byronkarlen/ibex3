@@ -2,12 +2,77 @@
 //! (`LLP 0019`).
 
 use crate::bundler::detect_stub_format;
+use std::collections::HashSet;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_REPO: &str = "expo/ibex3";
+static STUBS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_tmp_nonce() -> String {
+    let seq = STUBS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{ns:x}-{seq}", process::id())
+}
+
+fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base = env::temp_dir();
+    for _ in 0..32 {
+        let dir = base.join(format!("{prefix}-{}", unique_tmp_nonce()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create staging dir: {e}")),
+        }
+    }
+    Err("failed to allocate unique staging directory".to_string())
+}
+
+fn is_safe_ident_seg(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn validate_repo(repo: &str) -> Result<(), String> {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return Err(format!("invalid --repo {repo:?}: expected <owner/repo>"));
+    };
+    if name.contains('/') || !is_safe_ident_seg(owner) || !is_safe_ident_seg(name) {
+        return Err(format!("invalid --repo {repo:?}: expected <owner/repo>"));
+    }
+    Ok(())
+}
+
+fn validate_version(version: &str) -> Result<(), String> {
+    if version.is_empty()
+        || version.starts_with('-')
+        || version.contains("..")
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
+        return Err(format!("invalid --version {version:?}"));
+    }
+    Ok(())
+}
 
 /// Detect the default host target label matching `.github/workflows/standalone-stubs.yml`.
 pub fn host_target_name() -> &'static str {
@@ -170,9 +235,11 @@ fn run_stubs_pull(args: &[String]) -> Result<(), String> {
     } else {
         raw_target
     };
-    if target.contains('/') || target.contains("..") || target.is_empty() {
+    if !is_safe_ident_seg(&target) {
         return Err(format!("invalid target name {target:?}"));
     }
+    validate_repo(&repo)?;
+    validate_version(&version)?;
 
     let root = match dest {
         Some(d) => d,
@@ -185,25 +252,46 @@ fn run_stubs_pull(args: &[String]) -> Result<(), String> {
         format!("https://github.com/{repo}/releases/download/{version}/{archive_name}")
     };
 
-    let stage = env::temp_dir().join(format!("ibex-stubs-pull-{}-{}", target, process::id()));
-    let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage).map_err(|e| format!("failed to create staging dir: {e}"))?;
+    let stage = create_private_temp_dir(&format!("ibex-stubs-pull-{target}"))?;
     let tarball = stage.join(&archive_name);
 
     println!("Downloading {url} ...");
     let mut curl = Command::new("curl");
-    curl.args(["-fsSL", "--retry", "2", "-o"])
+    curl.args(["-fsSL", "--proto", "=https", "--retry", "2", "-o"])
         .arg(&tarball)
-        .arg(&url);
-    if let Ok(tok) = env::var("GITHUB_TOKEN").or_else(|_| env::var("GH_TOKEN"))
-        && !tok.trim().is_empty()
-    {
-        curl.arg("-H")
-            .arg(format!("Authorization: Bearer {}", tok.trim()));
+        .arg(&url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let token = env::var("GITHUB_TOKEN")
+        .or_else(|_| env::var("GH_TOKEN"))
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    if let Some(ref tok) = token {
+        if tok.contains(['\r', '\n', '"', '\\']) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err("invalid characters in GITHUB_TOKEN / GH_TOKEN".to_string());
+        }
+        curl.args(["-K", "-"]).stdin(Stdio::piped());
     }
-    let dl = curl
-        .output()
-        .map_err(|e| format!("failed to invoke `curl`: {e}"))?;
+    let mut child = curl
+        .spawn()
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&stage);
+            format!("failed to invoke `curl`: {e}")
+        })?;
+    if let Some(tok) = token
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let cfg = format!("header = \"Authorization: Bearer {tok}\"\n");
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let dl = child
+        .wait_with_output()
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&stage);
+            format!("failed to wait for `curl`: {e}")
+        })?;
     if !dl.status.success() {
         let _ = fs::remove_dir_all(&stage);
         return Err(format!(
@@ -214,15 +302,21 @@ fn run_stubs_pull(args: &[String]) -> Result<(), String> {
     }
 
     let extract_dir = stage.join("extracted");
-    fs::create_dir_all(&extract_dir)
-        .map_err(|e| format!("failed to create extract dir: {e}"))?;
+    fs::create_dir(&extract_dir)
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&stage);
+            format!("failed to create extract dir: {e}")
+        })?;
     let untar = Command::new("tar")
         .arg("-xzf")
         .arg(&tarball)
         .arg("-C")
         .arg(&extract_dir)
         .output()
-        .map_err(|e| format!("failed to invoke `tar`: {e}"))?;
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&stage);
+            format!("failed to invoke `tar`: {e}")
+        })?;
     if !untar.status.success() {
         let _ = fs::remove_dir_all(&stage);
         return Err(format!(
@@ -232,20 +326,34 @@ fn run_stubs_pull(args: &[String]) -> Result<(), String> {
     }
 
     let unpacked_target = extract_dir.join(&target);
-    if !unpacked_target.is_dir() {
+    let target_meta = fs::symlink_metadata(&unpacked_target).map_err(|_| {
+        let _ = fs::remove_dir_all(&stage);
+        format!("archive {archive_name} did not contain expected `{target}/` directory")
+    })?;
+    if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
         let _ = fs::remove_dir_all(&stage);
         return Err(format!(
-            "archive {archive_name} did not contain expected `{target}/` directory"
+            "archive {archive_name} `{target}` entry is not a regular directory"
         ));
     }
 
     let sums_path = unpacked_target.join("SHA256SUMS.txt");
-    if sums_path.is_file() {
-        let verified = verify_sha256_manifest(&unpacked_target, &sums_path).inspect_err(|_| {
-            let _ = fs::remove_dir_all(&stage);
-        })?;
-        println!("Verified SHA-256 checksums for {verified} file(s).");
+    let sums_meta = fs::symlink_metadata(&sums_path).map_err(|_| {
+        let _ = fs::remove_dir_all(&stage);
+        format!("archive {archive_name} missing required SHA256SUMS.txt manifest (fail-closed)")
+    })?;
+    if sums_meta.file_type().is_symlink() || !sums_meta.is_file() {
+        let _ = fs::remove_dir_all(&stage);
+        return Err("SHA256SUMS.txt must be a regular file".to_string());
     }
+    let verified_files = verify_sha256_manifest_files(&unpacked_target, &sums_path).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&stage);
+    })?;
+    if verified_files.is_empty() {
+        let _ = fs::remove_dir_all(&stage);
+        return Err("SHA256SUMS.txt verified 0 files (refusing empty manifest)".to_string());
+    }
+    println!("Verified SHA-256 checksums for {} file(s).", verified_files.len());
 
     let final_dir = root.join(&target);
     fs::create_dir_all(&final_dir)
@@ -256,32 +364,49 @@ fn run_stubs_pull(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed to read {}: {e}", unpacked_target.display()))?
     {
         let entry = entry.map_err(|e| e.to_string())?;
-        let src = entry.path();
-        if !src.is_file() {
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_symlink() || !ft.is_file() {
             continue;
         }
         let name = entry.file_name();
+        let name_str = name.to_string_lossy().into_owned();
+        if name_str != "SHA256SUMS.txt" && !verified_files.contains(&name_str) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!(
+                "refusing unverified archive file `{name_str}` absent from SHA256SUMS.txt"
+            ));
+        }
+        let src = entry.path();
         let dst = final_dir.join(&name);
-        let tmp_dst = final_dir.join(format!(
-            ".{}.tmp.{}",
-            name.to_string_lossy(),
-            process::id()
-        ));
-        fs::copy(&src, &tmp_dst)
-            .map_err(|e| format!("failed to copy {}: {e}", dst.display()))?;
+        let tmp_dst = final_dir.join(format!(".{name_str}.tmp.{}", unique_tmp_nonce()));
+        let bytes = fs::read(&src)
+            .map_err(|e| format!("failed to read {}: {e}", src.display()))?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_dst)
+            .map_err(|e| format!("failed to create {}: {e}", tmp_dst.display()))?;
+        f.write_all(&bytes)
+            .and_then(|()| f.flush())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_dst);
+                format!("failed to write {}: {e}", dst.display())
+            })?;
+        drop(f);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let n = name.to_string_lossy();
-            if n.starts_with("ibex-stub") || n == "ibex-build" {
+            if name_str.starts_with("ibex-stub") || name_str == "ibex-build" {
                 let _ = fs::set_permissions(&tmp_dst, fs::Permissions::from_mode(0o755));
             }
         }
-        fs::rename(&tmp_dst, &dst)
-            .map_err(|e| format!("failed to install {}: {e}", dst.display()))?;
-        let sz = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+        fs::rename(&tmp_dst, &dst).map_err(|e| {
+            let _ = fs::remove_file(&tmp_dst);
+            format!("failed to install {}: {e}", dst.display())
+        })?;
+        let sz = bytes.len() as u64;
         let fmt = detect_stub_format(&dst);
-        installed.push((name.to_string_lossy().into_owned(), sz, fmt));
+        installed.push((name_str, sz, fmt));
     }
 
     let _ = fs::remove_dir_all(&stage);
@@ -303,11 +428,16 @@ fn run_stubs_pull(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Verify every `<sha256hex>  <filename>` entry in `manifest_path` against files in `dir`.
+/// Verify every `<sha256hex>  <filename>` entry in `manifest_path` against regular non-symlink
+/// files in `dir`.
 pub fn verify_sha256_manifest(dir: &Path, manifest_path: &Path) -> Result<usize, String> {
+    verify_sha256_manifest_files(dir, manifest_path).map(|s| s.len())
+}
+
+fn verify_sha256_manifest_files(dir: &Path, manifest_path: &Path) -> Result<HashSet<String>, String> {
     let raw = fs::read_to_string(manifest_path)
         .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
-    let mut count = 0usize;
+    let mut verified = HashSet::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -325,21 +455,33 @@ pub fn verify_sha256_manifest(dir: &Path, manifest_path: &Path) -> Result<usize,
         if filename == "SHA256SUMS.txt" {
             continue;
         }
-        if filename.contains('/') || filename.contains("..") {
+        if filename.is_empty()
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains("..")
+        {
             return Err(format!("unsafe filename in SHA256SUMS.txt: {filename:?}"));
         }
         let file_path = dir.join(filename);
-        let bytes = fs::read(&file_path)
+        let meta = fs::symlink_metadata(&file_path)
             .map_err(|e| format!("checksum target missing {}: {e}", file_path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "checksum target is not a regular file: {}",
+                file_path.display()
+            ));
+        }
+        let bytes = fs::read(&file_path)
+            .map_err(|e| format!("checksum target unreadable {}: {e}", file_path.display()))?;
         let actual_hex = sha256_hex(&bytes)?;
         if actual_hex != expected_hex {
             return Err(format!(
                 "SHA-256 mismatch for {filename}: expected {expected_hex}, got {actual_hex}"
             ));
         }
-        count += 1;
+        verified.insert(filename.to_string());
     }
-    Ok(count)
+    Ok(verified)
 }
 
 #[cfg(feature = "crypto")]

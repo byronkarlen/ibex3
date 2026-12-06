@@ -226,8 +226,9 @@ export function init(host, handle) {
   function readlinkSync(path) { return host.fsReadlink(toPathStr(path)); }
   function openSync(path, flags = "r") { return host.fsOpen(toPathStr(path), String(flags)); }
   function readSync(fd, buffer, offset = 0, length = buffer.byteLength - offset, position = null) {
-    const raw = host.fsReadFd(fd | 0, length | 0, position == null ? undefined : Number(position));
-    const n = Math.min(raw.byteLength, length | 0, buffer.byteLength - offset);
+    const reqLen = Number(length);
+    const raw = host.fsReadFd(fd | 0, reqLen, position == null ? undefined : Number(position));
+    const n = Math.min(raw.byteLength, reqLen, buffer.byteLength - offset);
     if (n > 0) buffer.set(raw.subarray(0, n), offset | 0);
     return n;
   }

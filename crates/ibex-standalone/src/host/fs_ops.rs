@@ -164,14 +164,17 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
                     .map_err(|_| throw_io(vm, "OOM"))?;
                 let r_o = vm.push_root(Value::from_object(obj));
-                set_prop(vm, r_o, "size", Value::from_f64(size as f64))?;
-                set_prop(vm, r_o, "mode", Value::from_f64(if is_dir { 0o40555 as f64 } else { 0o100444 as f64 }))?;
-                set_prop(vm, r_o, "mtimeMs", Value::from_f64(0.0))?;
-                set_prop(vm, r_o, "isFile", Value::from_bool(!is_dir))?;
-                set_prop(vm, r_o, "isDirectory", Value::from_bool(is_dir))?;
-                set_prop(vm, r_o, "isSymlink", Value::FALSE)?;
+                let set_res = (|| -> Result<(), Value> {
+                    set_prop(vm, r_o, "size", Value::from_f64(size as f64))?;
+                    set_prop(vm, r_o, "mode", Value::from_f64(if is_dir { 0o40555 as f64 } else { 0o100444 as f64 }))?;
+                    set_prop(vm, r_o, "mtimeMs", Value::from_f64(0.0))?;
+                    set_prop(vm, r_o, "isFile", Value::from_bool(!is_dir))?;
+                    set_prop(vm, r_o, "isDirectory", Value::from_bool(is_dir))?;
+                    set_prop(vm, r_o, "isSymlink", Value::FALSE)
+                })();
                 let out = vm.root_at(r_o);
                 vm.pop_roots(r_o);
+                set_res?;
                 return Ok(out);
             }
             let meta = if lstat {
@@ -197,14 +200,17 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
                 .map_err(|_| throw_io(vm, "OOM"))?;
             let r_o = vm.push_root(Value::from_object(obj));
-            set_prop(vm, r_o, "size", Value::from_f64(meta.len() as f64))?;
-            set_prop(vm, r_o, "mode", Value::from_f64(mode))?;
-            set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
-            set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
-            set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
-            set_prop(vm, r_o, "isSymlink", Value::from_bool(meta.file_type().is_symlink()))?;
+            let set_res = (|| -> Result<(), Value> {
+                set_prop(vm, r_o, "size", Value::from_f64(meta.len() as f64))?;
+                set_prop(vm, r_o, "mode", Value::from_f64(mode))?;
+                set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
+                set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
+                set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
+                set_prop(vm, r_o, "isSymlink", Value::from_bool(meta.file_type().is_symlink()))
+            })();
             let out = vm.root_at(r_o);
             vm.pop_roots(r_o);
+            set_res?;
             Ok(out)
         }
         OP_FS_READDIR => {
@@ -274,12 +280,31 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             let pid = std::process::id();
             for _ in 0..64 {
                 let seq = MKDTEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let ts = std::time::SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos())
-                    .unwrap_or(0);
-                let cand = format!("{prefix}{:06x}", (ts ^ (pid.wrapping_mul(2654435761)) ^ (seq as u32)) & 0xffffff);
-                match fs::create_dir(&cand) {
+                let mut rnd_val = 0u64;
+                #[cfg(unix)]
+                {
+                    if let Ok(mut f) = File::open("/dev/urandom") {
+                        let mut b = [0u8; 8];
+                        if f.read_exact(&mut b).is_ok() {
+                            rnd_val = u64::from_le_bytes(b);
+                        }
+                    }
+                }
+                if rnd_val == 0 {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0);
+                    rnd_val = ts ^ ((pid as u64).wrapping_mul(2654435761)) ^ seq;
+                }
+                let cand = format!("{prefix}{:06x}", (rnd_val ^ seq) & 0xffffff);
+                let mut db = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    db.mode(0o700);
+                }
+                match db.create(&cand) {
                     Ok(()) => return alloc_str_val(vm, &cand),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(throw_errno(vm, &e, "mkdtemp", Some(&cand))),
@@ -292,12 +317,12 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             let recursive = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
             let force = args.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
             let p = Path::new(&path);
-            let res = if p.is_dir() && recursive {
-                fs::remove_dir_all(p)
-            } else if p.is_dir() {
-                fs::remove_dir(p)
-            } else {
-                fs::remove_file(p)
+            let res = match fs::symlink_metadata(p) {
+                Ok(meta) if meta.file_type().is_symlink() => fs::remove_file(p),
+                Ok(meta) if meta.is_dir() && recursive => fs::remove_dir_all(p),
+                Ok(meta) if meta.is_dir() => fs::remove_dir(p),
+                Ok(_) => fs::remove_file(p),
+                Err(e) => Err(e),
             };
             match res {
                 Ok(()) => Ok(Value::UNDEFINED),
@@ -400,9 +425,20 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             Ok(Value::from_f64(fd as f64))
         }
         OP_FS_READ_FD => {
+            const MAX_READ_FD_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
             let fd = args.first().and_then(|v| v.as_f64()).unwrap_or(-1.0) as i32;
-            let max_len = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0) as usize;
-            let pos = args.get(2).and_then(|v| v.as_f64()).map(|n| n as u64);
+            let raw_max_len = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if !raw_max_len.is_finite() || raw_max_len < 0.0 || raw_max_len > MAX_READ_FD_BYTES {
+                return Err(throw_io(vm, "fs.readSync: length out of range (0..=64 MiB)"));
+            }
+            let max_len = raw_max_len as usize;
+            let pos = match args.get(2).and_then(|v| v.as_f64()) {
+                Some(n) if !n.is_finite() || n < 0.0 => {
+                    return Err(throw_io(vm, "fs.readSync: negative or non-finite position"));
+                }
+                Some(n) => Some(n as u64),
+                None => None,
+            };
             let res: io::Result<Vec<u8>> = FD_TABLE.with(|t| {
                 let mut t = t.borrow_mut();
                 let f = t
@@ -423,7 +459,13 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
         OP_FS_WRITE_FD => {
             let fd = args.first().and_then(|v| v.as_f64()).unwrap_or(-1.0) as i32;
             let bytes = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            let pos = args.get(2).and_then(|v| v.as_f64()).map(|n| n as u64);
+            let pos = match args.get(2).and_then(|v| v.as_f64()) {
+                Some(n) if !n.is_finite() || n < 0.0 => {
+                    return Err(throw_io(vm, "fs.writeSync: negative or non-finite position"));
+                }
+                Some(n) => Some(n as u64),
+                None => None,
+            };
             let res: io::Result<usize> = FD_TABLE.with(|t| {
                 let mut t = t.borrow_mut();
                 let f = t
@@ -479,14 +521,17 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
                 .map_err(|_| throw_io(vm, "OOM"))?;
             let r_o = vm.push_root(Value::from_object(obj));
-            set_prop(vm, r_o, "size", Value::from_f64(meta.len() as f64))?;
-            set_prop(vm, r_o, "mode", Value::from_f64(mode))?;
-            set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
-            set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
-            set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
-            set_prop(vm, r_o, "isSymlink", Value::FALSE)?;
+            let set_res = (|| -> Result<(), Value> {
+                set_prop(vm, r_o, "size", Value::from_f64(meta.len() as f64))?;
+                set_prop(vm, r_o, "mode", Value::from_f64(mode))?;
+                set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
+                set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
+                set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
+                set_prop(vm, r_o, "isSymlink", Value::FALSE)
+            })();
             let out = vm.root_at(r_o);
             vm.pop_roots(r_o);
+            set_res?;
             Ok(out)
         }
         _ => Ok(Value::UNDEFINED),

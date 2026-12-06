@@ -58,6 +58,12 @@ impl WsHostActions for StandaloneWsActions {
                 Ok(cfg) => Some(Connector::Rustls(cfg)),
                 Err(e) => {
                     let _ = event_tx.send(HostEvent::Ws(WsEvent::Error { id: ws_id, message: e }));
+                    let _ = event_tx.send(HostEvent::Ws(WsEvent::Close {
+                        id: ws_id,
+                        code: 1006,
+                        reason: String::new(),
+                        was_clean: false,
+                    }));
                     return;
                 }
             };

@@ -531,7 +531,7 @@ pub fn emit_fast_leaf_helper(
                 let _ = writeln!(out, "    if ((r{obj} & PTAG_MASK) == PTAG_OBJECT) {{");
                 let _ = writeln!(out, "        const uint8_t *_o = cage + (uint32_t)r{obj}; uint32_t _m; memcpy(&_m, _o, 4); uint32_t _k = _m & 0xffu;");
                 let _ = writeln!(out, "        if (__builtin_expect(_k == CELL_ARRAY, 1)) {{ uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); }}");
-                let _ = writeln!(out, "        else if (_k == CELL_TYPED_ARRAY && (_m & FLAG_TA_AUTO_LEN) == 0u) {{ uint32_t _ab, _tp; memcpy(&_ab, _o + 8, 4); memcpy(&_tp, _o + 32, 4); if (_ab == 0u || _tp != 0u) FL_BAIL(); uint32_t _am; memcpy(&_am, cage + _ab, 4); const uint8_t *_adp; memcpy(&_adp, cage + _ab + 16, sizeof(_adp)); if (_adp == NULL || (_am & FLAG_AB_RESIZABLE) != 0u) FL_BAIL(); uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); }} else FL_BAIL();");
+                let _ = writeln!(out, "        else if (_k == CELL_TYPED_ARRAY && (_m & FLAG_TA_AUTO_LEN) == 0u) {{ uint32_t _ab, _tp, _ta_h; memcpy(&_ab, _o + 8, 4); memcpy(&_tp, _o + 32, 4); memcpy(&_ta_h, _o + 24, 4); if (_ab == 0u || _tp != 0u) FL_BAIL(); uint32_t _am, _aept; memcpy(&_am, cage + _ab, 4); memcpy(&_aept, cage + _ab + 16, 4); const uint8_t *_ep; uint32_t _el; if ((_am & 0xffu) != CELL_ARRAY_BUFFER || (_am & FLAG_AB_RESIZABLE) != 0u || _aept != _ta_h || !ept_resolve_buffer_ro(vm, _aept, &_ep, &_el)) FL_BAIL(); uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); }} else FL_BAIL();");
                 let _ = writeln!(out, "    }} else if ((r{obj} & PTAG_MASK) == PTAG_STRING) {{");
                 let _ = writeln!(out, "        uint32_t _l; memcpy(&_l, cage + (uint32_t)r{obj} + 4, 4); r{dst} = f64_to_u64((double)_l);");
                 let _ = writeln!(out, "    }} else FL_BAIL();");
@@ -549,10 +549,11 @@ pub fn emit_fast_leaf_helper(
             }
 
             DecodedOp::PutOwnBySlot { obj, slot, val } => {
+                let _ = writeln!(out, "    if (__builtin_expect((r{obj} & PTAG_MASK) != PTAG_OBJECT, 0)) FL_BAIL();");
                 let _ = writeln!(out, "    {{ uint32_t _off = (uint32_t)r{obj}; uint8_t *_o = cage + _off;");
                 let _ = writeln!(out, "      uint32_t _m; memcpy(&_m, _o, 4); uint32_t _sv;");
-                let _ = writeln!(out, "      if (__builtin_expect({slot}u >= (_m >> 16) || !try_pack_sv_fast(vm, cage, r{val}, &_sv), 0)) FL_BAIL();");
-                let _ = writeln!(out, "      memcpy(_o + 16 + (size_t){slot}u * 4u, &_sv, 4); }}");
+                let _ = writeln!(out, "      if (__builtin_expect((_m & (0xffu | FLAG_FROZEN | FLAG_IMMUTABLE_PROTO)) != CELL_OBJECT || {slot}u >= (_m >> 16) || !try_pack_sv_fast(vm, cage, r{val}, &_sv), 0)) FL_BAIL();");
+                let _ = writeln!(out, "      memcpy(_o + 16 + (size_t){slot}u * 4u, &_sv, 4); check_write_barrier(vm, cage, _off, _sv); }}");
             }
 
             DecodedOp::GetByVal { dst, obj, key } => {
@@ -562,7 +563,7 @@ pub fn emit_fast_leaf_helper(
                 let _ = writeln!(out, "      int32_t _si = (int32_t)_kd; if (__builtin_expect((double)_si != _kd, 0)) FL_BAIL();");
                 let _ = writeln!(out, "      uint32_t _idx = (uint32_t)_si, _vlen; memcpy(&_vlen, _vo + 4, 4);");
                 let _ = writeln!(out, "      if (_vk == CELL_ARRAY && _idx < _vlen) {{");
-                let _ = writeln!(out, "          uint32_t _st; memcpy(&_st, _vo + 12, 4); uint16_t _ek = (uint16_t)(_vm >> 16);");
+                let _ = writeln!(out, "          uint32_t _st; memcpy(&_st, _vo + 12, 4); if (__builtin_expect(_st == 0u, 0)) FL_BAIL(); uint16_t _ek = (uint16_t)(_vm >> 16);");
                 let _ = writeln!(out, "          if (_ek == 0u) {{ uint32_t _dl; memcpy(&_dl, cage + _st + 8, 4); if (__builtin_expect(_idx >= _dl, 0)) FL_BAIL(); double _dv; memcpy(&_dv, cage + _st + 16 + (size_t)_idx * 8u, 8); r{dst} = f64_to_u64(_dv); }}");
                 let _ = writeln!(out, "          else {{ uint32_t _sl; memcpy(&_sl, cage + _st + 8, 4); if (__builtin_expect(_idx >= _sl, 0)) FL_BAIL(); uint32_t _sv; memcpy(&_sv, cage + _st + 16 + (size_t)_idx * 4u, 4); if (__builtin_expect(_sv == SV_EMPTY, 0)) FL_BAIL(); r{dst} = unpack_sv(cage, _sv); }}");
                 let _ = writeln!(out, "      }} else if (_vk == CELL_TYPED_ARRAY && _idx < _vlen) {{");

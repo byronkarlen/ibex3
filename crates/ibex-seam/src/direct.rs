@@ -449,11 +449,57 @@ pub fn write_dynamic_value(
     }
 }
 
-/// Read a JS `Value` directly back into a [`DynamicValue`] tree without JSON serialization.
-pub fn read_dynamic_value(vm: &Vm, val: Value) -> Result<DynamicValue, SeamError> {
-    if vm.heap.is_poisoned() {
-        return Err(SeamError::OutOfMemory);
+const MAX_DYNAMIC_DEPTH: usize = 64;
+const MAX_DYNAMIC_NODES: usize = 262_144;
+const MAX_DYNAMIC_BYTES: usize = 32 * 1024 * 1024;
+
+struct DynamicReadBudget {
+    seen: Vec<u32>,
+    remaining_nodes: usize,
+    remaining_bytes: usize,
+}
+
+impl DynamicReadBudget {
+    fn new() -> Self {
+        Self {
+            seen: Vec::new(),
+            remaining_nodes: MAX_DYNAMIC_NODES,
+            remaining_bytes: MAX_DYNAMIC_BYTES,
+        }
     }
+
+    #[inline]
+    fn charge_node(&mut self) -> Result<(), SeamError> {
+        if self.remaining_nodes == 0 {
+            return Err(SeamError::OutOfMemory);
+        }
+        self.remaining_nodes -= 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn charge_bytes(&mut self, n: usize) -> Result<(), SeamError> {
+        if n > self.remaining_bytes {
+            return Err(SeamError::OutOfMemory);
+        }
+        self.remaining_bytes -= n;
+        Ok(())
+    }
+}
+
+fn read_dynamic_value_inner(
+    vm: &Vm,
+    val: Value,
+    depth: usize,
+    budget: &mut DynamicReadBudget,
+) -> Result<DynamicValue, SeamError> {
+    if depth > MAX_DYNAMIC_DEPTH {
+        return Err(SeamError::TypeMismatch {
+            path: "value".to_owned(),
+            expected: "value within nesting depth limit",
+        });
+    }
+    budget.charge_node()?;
     if val.is_null() {
         return Ok(DynamicValue::Null);
     }
@@ -467,29 +513,78 @@ pub fn read_dynamic_value(vm: &Vm, val: Value) -> Result<DynamicValue, SeamError
         return Ok(DynamicValue::Number(n));
     }
     if val.is_string() {
-        let s = unsafe { heap_string_to_rust(&vm.heap, val.as_ptr().unwrap()) };
+        let ptr = val.as_ptr().unwrap();
+        let (raw, two_byte, unit_len, _) = unsafe { ibex_vm::string::string_parts(&vm.heap, ptr) };
+        let min_utf8 = if two_byte { unit_len as usize } else { raw.len() };
+        budget.charge_bytes(min_utf8)?;
+        let s = unsafe { heap_string_to_rust(&vm.heap, ptr) };
+        if s.len() > min_utf8 {
+            budget.charge_bytes(s.len() - min_utf8)?;
+        }
         return Ok(DynamicValue::String(s));
-    }
-    if let Some(bytes) = read_uint8_bytes(vm, val) {
-        return Ok(DynamicValue::Bytes(bytes));
     }
     if let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) {
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
+            Some(CellKind::TypedArray | CellKind::ArrayBuffer) => {
+                let slice = crate::views::as_bytes(vm, val).unwrap_or(&[]);
+                budget.charge_bytes(slice.len())?;
+                return Ok(DynamicValue::Bytes(slice.to_vec()));
+            }
             Some(CellKind::Array) => {
+                let raw_ptr = ptr.raw();
+                if budget.seen.contains(&raw_ptr) {
+                    return Err(SeamError::TypeMismatch {
+                        path: "value".to_owned(),
+                        expected: "acyclic array",
+                    });
+                }
                 let len = array_len(vm, ptr);
+                if len > budget.remaining_nodes {
+                    return Err(SeamError::OutOfMemory);
+                }
+                budget.seen.push(raw_ptr);
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
-                    out.push(read_dynamic_value(vm, array_get(vm, ptr, i))?);
+                    match read_dynamic_value_inner(vm, array_get(vm, ptr, i), depth + 1, budget) {
+                        Ok(v) => out.push(v),
+                        Err(e) => {
+                            budget.seen.pop();
+                            return Err(e);
+                        }
+                    }
                 }
+                budget.seen.pop();
                 return Ok(DynamicValue::Array(out));
             }
             Some(CellKind::Object) => {
+                let raw_ptr = ptr.raw();
+                if budget.seen.contains(&raw_ptr) {
+                    return Err(SeamError::TypeMismatch {
+                        path: "value".to_owned(),
+                        expected: "acyclic object",
+                    });
+                }
                 let entries = plain_object_entries(vm, val)?;
+                if entries.len() > budget.remaining_nodes {
+                    return Err(SeamError::OutOfMemory);
+                }
+                budget.seen.push(raw_ptr);
                 let mut out = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
-                    out.push((k, read_dynamic_value(vm, v)?));
+                    if let Err(e) = budget.charge_bytes(k.len()) {
+                        budget.seen.pop();
+                        return Err(e);
+                    }
+                    match read_dynamic_value_inner(vm, v, depth + 1, budget) {
+                        Ok(dv) => out.push((k, dv)),
+                        Err(e) => {
+                            budget.seen.pop();
+                            return Err(e);
+                        }
+                    }
                 }
+                budget.seen.pop();
                 return Ok(DynamicValue::Object(out));
             }
             _ => {}
@@ -499,6 +594,17 @@ pub fn read_dynamic_value(vm: &Vm, val: Value) -> Result<DynamicValue, SeamError
         path: "value".to_owned(),
         expected: "primitive, bytes, array, or plain object",
     })
+}
+
+/// Read a JS `Value` directly back into a [`DynamicValue`] tree without JSON serialization.
+/// Enforces cycle rejection, nesting depth cap (`64`), and node/byte budgets so adversarial
+/// cyclic, sparse, or DAG graphs cannot stack-overflow or OOM the host.
+pub fn read_dynamic_value(vm: &Vm, val: Value) -> Result<DynamicValue, SeamError> {
+    if vm.heap.is_poisoned() {
+        return Err(SeamError::OutOfMemory);
+    }
+    let mut budget = DynamicReadBudget::new();
+    read_dynamic_value_inner(vm, val, 0, &mut budget)
 }
 
 #[cfg(test)]

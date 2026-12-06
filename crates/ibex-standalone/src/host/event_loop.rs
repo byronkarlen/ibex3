@@ -118,15 +118,20 @@ impl EventLoop {
     }
 
     pub fn schedule_timer(&mut self, delay_ms: u64, repeat: bool) -> u64 {
+        const MAX_TIMER_DELAY_MS: u64 = i32::MAX as u64;
+        let clamped_ms = delay_ms.min(MAX_TIMER_DELAY_MS);
         let id = self.next_timer_id;
         self.next_timer_id += 1;
         let seq = self.next_seq;
         self.next_seq += 1;
-        let deadline = Instant::now() + Duration::from_millis(delay_ms);
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(Duration::from_millis(clamped_ms))
+            .unwrap_or(now);
         self.timers.insert(
             id,
             TimerMeta {
-                interval_ms: if repeat { Some(delay_ms.max(1)) } else { None },
+                interval_ms: if repeat { Some(clamped_ms.max(1)) } else { None },
                 refed: true,
             },
         );
@@ -175,8 +180,11 @@ impl EventLoop {
             if let Some(ms) = meta.interval_ms {
                 let seq = self.next_seq;
                 self.next_seq += 1;
+                let deadline = now
+                    .checked_add(Duration::from_millis(ms.min(i32::MAX as u64)))
+                    .unwrap_or(now);
                 self.heap.push(Reverse(TimerHeapEntry {
-                    deadline: now + Duration::from_millis(ms),
+                    deadline,
                     seq,
                     id: entry.id,
                 }));
@@ -374,6 +382,12 @@ pub fn attach_signal_bridge(tx: Sender<HostEvent>, interrupt: ibex_vm::Interrupt
         }
         let (rd, wr) = (fds[0], fds[1]);
         unsafe {
+            for fd in [rd, wr] {
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+            }
             let flags = libc::fcntl(wr, libc::F_GETFL);
             if flags >= 0 {
                 libc::fcntl(wr, libc::F_SETFL, flags | libc::O_NONBLOCK);

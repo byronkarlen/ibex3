@@ -48,6 +48,10 @@ use tokio_rustls::TlsConnector;
 
 pub const OP_GLOBAL_FETCH: u16 = 80;
 const MAX_REDIRECTS: usize = 20;
+const MAX_COMPRESSED_FETCH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECOMPRESSED_FETCH_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PROXY_CONNECT_HEADER_LINES: usize = 128;
+const MAX_PROXY_CONNECT_HEADER_BYTES: usize = 64 * 1024;
 
 /// Events delivered from the dedicated Tokio network thread to the single-threaded VM EventLoop.
 pub enum NetEvent {
@@ -418,24 +422,38 @@ async fn connect_via_http_proxy(proxy_url: &str, target_host: &str, target_port:
         .map_err(|e| format!("proxy CONNECT write: {e}"))?;
     let mut reader = BufReader::new(&mut stream);
     let mut status_line = String::new();
-    reader
+    let mut total_bytes = 0usize;
+    let n = reader
         .read_line(&mut status_line)
         .await
         .map_err(|e| format!("proxy CONNECT read: {e}"))?;
-    if !status_line.contains(" 200") {
+    total_bytes += n;
+    if total_bytes > MAX_PROXY_CONNECT_HEADER_BYTES {
+        return Err("proxy CONNECT response header too large".to_string());
+    }
+    let mut parts = status_line.split_ascii_whitespace();
+    let proto_ok = parts
+        .next()
+        .is_some_and(|p| p.eq_ignore_ascii_case("HTTP/1.1") || p.eq_ignore_ascii_case("HTTP/1.0"));
+    let code_ok = parts.next() == Some("200");
+    if !proto_ok || !code_ok {
         return Err(format!("proxy CONNECT rejected: {}", status_line.trim()));
     }
-    loop {
+    for _ in 0..MAX_PROXY_CONNECT_HEADER_LINES {
         let mut line = String::new();
-        reader
+        let n = reader
             .read_line(&mut line)
             .await
             .map_err(|e| format!("proxy CONNECT headers: {e}"))?;
+        total_bytes += n;
+        if total_bytes > MAX_PROXY_CONNECT_HEADER_BYTES {
+            return Err("proxy CONNECT response headers too large".to_string());
+        }
         if line == "\r\n" || line == "\n" || line.is_empty() {
-            break;
+            return Ok(stream);
         }
     }
-    Ok(stream)
+    Err("proxy CONNECT response exceeded header limit".to_string())
 }
 
 async fn send_single_hop(
@@ -556,6 +574,15 @@ async fn send_single_hop(
     Ok((status, status_text, out_headers, resp.into_body()))
 }
 
+fn url_origin(url: &str) -> Option<(String, String, u16)> {
+    let uri: Uri = url.parse().ok()?;
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let host = uri.host()?.to_ascii_lowercase();
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = uri.port_u16().unwrap_or(default_port);
+    Some((scheme, host, port))
+}
+
 fn resolve_redirect_url(base: &str, location: &str) -> Result<String, String> {
     if location.starts_with("http://") || location.starts_with("https://") {
         return Ok(location.to_string());
@@ -639,7 +666,7 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                             }));
                             return;
                         }
-                        cur_url = match resolve_redirect_url(&cur_url, &loc_str) {
+                        let next_url = match resolve_redirect_url(&cur_url, &loc_str) {
                             Ok(u) => u,
                             Err(e) => {
                                 let _ = event_tx
@@ -647,12 +674,18 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                                 return;
                             }
                         };
+                        let cross_origin = url_origin(&cur_url) != url_origin(&next_url);
+                        cur_url = next_url;
                         redirected = true;
                         if status == 303 || ((status == 301 || status == 302) && cur_method == "POST") {
                             cur_method = HttpMethod::get().as_str().to_string();
                             cur_body = None;
                         }
-                        let _ = cur_headers.delete("authorization");
+                        if cross_origin {
+                            let _ = cur_headers.delete("authorization");
+                            let _ = cur_headers.delete("cookie");
+                            let _ = cur_headers.delete("proxy-authorization");
+                        }
                         continue;
                     }
                 }
@@ -711,6 +744,15 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
             match next_frame {
                 Some(Ok(frame)) => {
                     if let Some(data) = frame.data_ref() {
+                        if raw_all.len().saturating_add(data.len()) > MAX_COMPRESSED_FETCH_BYTES {
+                            let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
+                                id,
+                                message: format!(
+                                    "HTTP compressed response exceeded {MAX_COMPRESSED_FETCH_BYTES} byte limit"
+                                ),
+                            }));
+                            return;
+                        }
                         raw_all.extend_from_slice(data);
                     }
                 }
@@ -726,14 +768,36 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
         }
         let decoded = match content_enc.as_deref() {
             Some("gzip") => {
-                let mut dec = GzDecoder::new(&raw_all[..]);
+                let dec = GzDecoder::new(&raw_all[..]);
                 let mut out = Vec::new();
-                dec.read_to_end(&mut out).map(|_| out)
+                dec.take((MAX_DECOMPRESSED_FETCH_BYTES + 1) as u64)
+                    .read_to_end(&mut out)
+                    .and_then(|_| {
+                        if out.len() > MAX_DECOMPRESSED_FETCH_BYTES {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "decompressed HTTP body exceeded 128 MiB limit",
+                            ))
+                        } else {
+                            Ok(out)
+                        }
+                    })
             }
             Some("deflate") => {
-                let mut dec = ZlibDecoder::new(&raw_all[..]);
+                let dec = ZlibDecoder::new(&raw_all[..]);
                 let mut out = Vec::new();
-                dec.read_to_end(&mut out).map(|_| out)
+                dec.take((MAX_DECOMPRESSED_FETCH_BYTES + 1) as u64)
+                    .read_to_end(&mut out)
+                    .and_then(|_| {
+                        if out.len() > MAX_DECOMPRESSED_FETCH_BYTES {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "decompressed HTTP body exceeded 128 MiB limit",
+                            ))
+                        } else {
+                            Ok(out)
+                        }
+                    })
             }
             _ => Ok(raw_all),
         };

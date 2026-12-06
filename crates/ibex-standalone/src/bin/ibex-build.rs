@@ -25,10 +25,31 @@ use ibex_standalone::vfs::EmbeddedVfs;
 use ibex_vm::object::{get_prop_by_atom, put_own_prop_unchecked};
 use ibex_vm::{Vm, VmConfig, save_snapshot};
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{self, Command};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static BUILD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_tmp_file(dir: &std::path::Path, prefix: &str, ext: &str) -> Result<PathBuf, String> {
+    for _ in 0..32 {
+        let seq = BUILD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let p = dir.join(format!("{prefix}-{}-{ns:x}-{seq}.{ext}", process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create {}: {e}", p.display())),
+        }
+    }
+    Err("failed to allocate unique temporary file".to_string())
+}
 
 struct BuildOpts {
     run_mode: bool,
@@ -128,6 +149,16 @@ fn parse_args() -> Result<BuildOpts, String> {
                 let v = args
                     .get(i)
                     .ok_or_else(|| "--target requires a target name (e.g. linux-x64, macos-arm64)".to_string())?;
+                if v.is_empty()
+                    || v.starts_with('-')
+                    || v.starts_with('.')
+                    || v.contains("..")
+                    || !v
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                {
+                    return Err(format!("invalid --target {v:?}"));
+                }
                 target = Some(v.clone());
             }
             "--bundler" => {
@@ -285,8 +316,11 @@ fn build_aot_cli_binary(
         fs::write(p, &c_src).map_err(|e| format!("failed to write {}: {e}", p.display()))?;
         (p.clone(), false)
     } else {
-        let p = env::temp_dir().join(format!("ibex-standalone-aot-{}.c", process::id()));
-        fs::write(&p, &c_src).map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+        let p = create_unique_tmp_file(&env::temp_dir(), "ibex-standalone-aot", "c")?;
+        fs::write(&p, &c_src).map_err(|e| {
+            let _ = fs::remove_file(&p);
+            format!("failed to write {}: {e}", p.display())
+        })?;
         (p, true)
     };
 
@@ -587,8 +621,20 @@ fn main() {
 
     // Dev runner mode: `ibex-build run <entry.ts> [-- args...]`
     if opts.run_mode {
-        let tmp_ibc = env::temp_dir().join(format!("ibex-run-{}.ibc", process::id()));
-        if let Err(e) = fs::write(&tmp_ibc, &ibc_bytes) {
+        let tmp_ibc = match create_unique_tmp_file(&env::temp_dir(), "ibex-run", "ibc") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("ibex-build run: {e}");
+                process::exit(1);
+            }
+        };
+        if let Err(e) = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&tmp_ibc)
+            .and_then(|mut f| f.write_all(&ibc_bytes))
+        {
+            let _ = fs::remove_file(&tmp_ibc);
             eprintln!("ibex-build run: failed to write temp .ibc: {e}");
             process::exit(1);
         }

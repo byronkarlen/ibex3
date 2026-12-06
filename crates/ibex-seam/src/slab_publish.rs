@@ -146,12 +146,31 @@ impl SlabPublishCache {
         let mut gc_epoch = vm.heap.minor_gcs + vm.heap.major_gcs;
         let mut kept_old = vec![false; self.prev_roots.len()];
 
+        // Enforce `max_bytes` BEFORE any capacity preallocation so a sparse `new Array(0xffffffff)`
+        // or huge `{ length: 1e9 }` cannot trigger host OOM abort or `usize` overflow.
+        let per_row_bytes =
+            crate::SLAB_DIR_ENTRY_BYTES.saturating_add(reg.schema.row_stride as usize);
+        let min_bytes = len
+            .checked_mul(per_row_bytes)
+            .and_then(|n| n.checked_add(crate::SLAB_HEADER_BYTES))
+            .unwrap_or(usize::MAX);
+        if min_bytes > max_bytes {
+            return Err(SlabError::BudgetExceeded {
+                bytes: min_bytes,
+                limit: max_bytes,
+            });
+        }
+
         let slab_id = self.next_slab_id;
         self.next_slab_id = self.next_slab_id.wrapping_add(1);
         let pool_cap = self
             .prev_slab
             .as_ref()
-            .map_or(len * 32, |p| p.string_pool_bytes().len() + 256);
+            .map_or_else(
+                || len.saturating_mul(32),
+                |p| p.string_pool_bytes().len().saturating_add(256),
+            )
+            .min(max_bytes.saturating_sub(min_bytes));
         let mut builder =
             TypedSlabBuilder::with_pool_cap(&reg.schema, slab_id, len, pool_cap, mode, max_bytes);
         let mut unchanged_rows = 0usize;

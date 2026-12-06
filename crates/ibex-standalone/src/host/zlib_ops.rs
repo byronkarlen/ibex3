@@ -9,6 +9,21 @@ use ibex_vm::Vm;
 use std::io::{Read, Write};
 
 pub const OP_ZLIB_OP: u16 = 50;
+const MAX_ZLIB_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+
+fn read_decompressed_bounded<R: Read>(reader: R, op_name: &str) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    reader
+        .take((MAX_ZLIB_DECOMPRESSED_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{op_name} failed: {e}"))?;
+    if buf.len() > MAX_ZLIB_DECOMPRESSED_BYTES {
+        return Err(format!(
+            "{op_name} failed: decompressed output exceeded 128 MiB limit"
+        ));
+    }
+    Ok(buf)
+}
 
 /// kind: 0=gzip, 1=gunzip, 2=deflate, 3=inflate, 4=deflateRaw, 5=inflateRaw
 pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
@@ -25,39 +40,24 @@ pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 .and_then(|()| enc.finish())
                 .map_err(|e| throw_io(vm, &format!("gzip failed: {e}")))?
         }
-        1 => {
-            let mut dec = GzDecoder::new(&input[..]);
-            let mut buf = Vec::new();
-            dec.read_to_end(&mut buf)
-                .map_err(|e| throw_io(vm, &format!("gunzip failed: {e}")))?;
-            buf
-        }
+        1 => read_decompressed_bounded(GzDecoder::new(&input[..]), "gunzip")
+            .map_err(|e| throw_io(vm, &e))?,
         2 => {
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
             enc.write_all(&input)
                 .and_then(|()| enc.finish())
                 .map_err(|e| throw_io(vm, &format!("deflate failed: {e}")))?
         }
-        3 => {
-            let mut dec = ZlibDecoder::new(&input[..]);
-            let mut buf = Vec::new();
-            dec.read_to_end(&mut buf)
-                .map_err(|e| throw_io(vm, &format!("inflate failed: {e}")))?;
-            buf
-        }
+        3 => read_decompressed_bounded(ZlibDecoder::new(&input[..]), "inflate")
+            .map_err(|e| throw_io(vm, &e))?,
         4 => {
             let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
             enc.write_all(&input)
                 .and_then(|()| enc.finish())
                 .map_err(|e| throw_io(vm, &format!("deflateRaw failed: {e}")))?
         }
-        5 => {
-            let mut dec = DeflateDecoder::new(&input[..]);
-            let mut buf = Vec::new();
-            dec.read_to_end(&mut buf)
-                .map_err(|e| throw_io(vm, &format!("inflateRaw failed: {e}")))?;
-            buf
-        }
+        5 => read_decompressed_bounded(DeflateDecoder::new(&input[..]), "inflateRaw")
+            .map_err(|e| throw_io(vm, &e))?,
         _ => return Err(throw_io(vm, "unknown zlib operation")),
     };
 
