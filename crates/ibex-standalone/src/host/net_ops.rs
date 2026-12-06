@@ -120,10 +120,11 @@ pub(crate) fn tls_config() -> Result<Arc<ClientConfig>, String> {
         .filter(|s| !s.trim().is_empty());
 
     let cfg = if let Some(ca_path) = extra_ca_path {
+        use rustls_pki_types::{CertificateDer, pem::PemObject};
         let f = File::open(&ca_path).map_err(|e| format!("open CA bundle {ca_path}: {e}"))?;
         let mut rd = StdBufReader::new(f);
         let mut store = rustls::RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut rd) {
+        for cert in CertificateDer::pem_reader_iter(&mut rd) {
             let der = cert.map_err(|e| format!("parse CA PEM {ca_path}: {e}"))?;
             let _ = store.add(der);
         }

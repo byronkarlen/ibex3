@@ -218,6 +218,8 @@ fn llp_0016_005_agent_pool_fork_batch_approvals_and_stepped_pause() {
     struct TestPauser {
         captured_frames: Vec<ResolvedFrame>,
         action: PauseAction,
+        wait_for_fn: Option<&'static str>,
+        rearm: Option<InterruptHandle>,
     }
     impl PauseHandler for TestPauser {
         fn on_pause(
@@ -226,6 +228,14 @@ fn llp_0016_005_agent_pool_fork_batch_approvals_and_stepped_pause() {
             _fuel_spent: u64,
             _waiting_on_host: bool,
         ) -> PauseAction {
+            if let Some(target) = self.wait_for_fn
+                && !frames.iter().any(|f| f.fn_name == target)
+            {
+                if let Some(ih) = &self.rearm {
+                    ih.request_pause();
+                }
+                return PauseAction::Resume;
+            }
             self.captured_frames = frames;
             self.action
         }
@@ -249,6 +259,8 @@ fn llp_0016_005_agent_pool_fork_batch_approvals_and_stepped_pause() {
     let mut pauser = TestPauser {
         captured_frames: Vec::new(),
         action: PauseAction::Resume,
+        wait_for_fn: None,
+        rearm: None,
     };
     let resumed = psess.eval_with_options(
         "function spin() { let s = 0; for (let i = 0; i < 4000000; i++) s += i; return s; } spin()",
@@ -268,6 +280,7 @@ fn llp_0016_005_agent_pool_fork_batch_approvals_and_stepped_pause() {
 
     let ih2 = InterruptHandle::new();
     let ih2_bg = ih2.clone();
+    let ih2_rearm = ih2.clone();
     let p2_bg = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(15));
         ih2_bg.request_pause();
@@ -275,6 +288,8 @@ fn llp_0016_005_agent_pool_fork_batch_approvals_and_stepped_pause() {
     let mut aborter = TestPauser {
         captured_frames: Vec::new(),
         action: PauseAction::Abort,
+        wait_for_fn: Some("forever"),
+        rearm: Some(ih2_rearm),
     };
     let aborted = psess.eval_with_options(
         "function forever() { while (true) {} } forever()",

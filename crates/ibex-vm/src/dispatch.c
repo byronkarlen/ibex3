@@ -256,8 +256,9 @@ static __attribute__((noinline)) int ibex_try_push_proxy_get_frame(
     if ((key_v & PTAG_MASK) != PTAG_STRING && (key_v & ETAG_MASK) != ETAG_SYMBOL) {
         if (key_v < UINT64_C(0x41e0000000000000)) {
             double kd = u64_to_f64(key_v);
+            if (!(kd >= 0.0 && kd <= 2147483647.0)) return 0;
             int32_t ki = (int32_t)kd;
-            if ((double)ki != kd || ki < 0) return 0;
+            if ((double)ki != kd) return 0;
             if (ki <= 9 && vm->ascii_chars[(uint8_t)('0' + ki)] != 0u) {
                 norm_key = PTAG_STRING | (uint64_t)vm->ascii_chars[(uint8_t)('0' + ki)];
             } else if (!vm->gc_stress) {
@@ -338,7 +339,7 @@ static __attribute__((noinline)) int ibex_try_put_arr_len(
     if (aprops != 0u || e->shape_id != SYNTH_SHAPE_ARRAY || (e->kind_epoch & 0xffu) != PIC_ARRAY_LEN_PUT) return 0;
     double nd = u64_to_f64(vv);
     uint32_t cur_len = (uint32_t)(ohdr >> 32);
-    if (nd < 0.0 || nd > (double)cur_len || (double)(uint32_t)nd != nd) return 0;
+    if (!(nd >= 0.0 && nd <= (double)cur_len) || (double)(uint32_t)nd != nd) return 0;
     uint32_t nlen = (uint32_t)nd;
     memcpy(obj + 4, &nlen, 4);
     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
