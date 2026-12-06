@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "llp": "LLP 0015",
+  "verified_tier": "Phases 0-1 (VM-granularity T1b server containment + verified out-of-cage kernel/verifier core)",
+  "git_sha": "f3f4806bccb215ae9f39a22b9abe51ed73c9f2ae",
+  "dirty_files_at_generation": 0,
+  "generated_utc": "2026-12-06T02:55:26Z",
+  "tcb_doc": "TCB.md",
+  "release_binary_sha256": {
+    "target/release/ibex3": "6f0c25af8d62eb1f1a51e5506cef21193b99647c2f7cf9dea94412777b57b2ba"
+  },
+  "provers": {
+    "lean4": "Lean (version 4.34.1, arm64-apple-darwin24.6.0, commit 5045d0056413266e57c625dcd7c365b10e377c52, Release)",
+    "verus": "0.2026.11.29.f823b28",
+    "z3": "Z3 version 4.16.0 - 64 bit"
+  },
+  "results": {
+    "lean4": {
+      "status": "passed",
+      "audited_headline_theorems": 20,
+      "sorry_count": 0,
+      "unexpected_axioms": 0,
+      "modules": [
+        "formal/IbexFormal.lean",
+        "formal/IbexFormal/Verifier.lean",
+        "formal/IbexFormal/Gc.lean",
+        "formal/IbexFormal/CapSec.lean",
+        "formal/IbexFormal/ShapePic.lean",
+        "formal/IbexFormal/CoreIsa.lean"
+      ]
+    },
+    "z3_qf_fpbv": {
+      "status": "passed",
+      "file": "formal/z3/ieee754_value.smt2",
+      "unsat_theorems": 5,
+      "expected_theorems": 5
+    },
+    "verus": {
+      "status": "passed",
+      "entry": "formal/verus/lib.rs",
+      "verified_obligations": 120,
+      "errors": 0,
+      "assume_or_admit_or_external_body": 0,
+      "modules": [
+        "formal/verus/value_proofs.rs",
+        "formal/verus/ept_proofs.rs",
+        "formal/verus/cap_table_proofs.rs",
+        "formal/verus/package_policy_proofs.rs",
+        "formal/verus/verifier_proofs.rs",
+        "formal/verus/safe_api_rooting_proofs.rs"
+      ]
+    }
+  },
+  "claims_ledger": {
+    "T1b_server_hardened_va_cage": "implemented_and_verified_ept_core",
+    "T1b_mobile_unmasked": "ept_and_host_table_bounds_only",
+    "T1a_full_in_cage_integrity": "unproved_phase2_exploratory",
+    "T2_resource_containment": "kernel_vectors_and_pilot_scratch_charged_time_metered",
+    "T3_vm_granularity_isolation": "implemented_and_verified_cap_table_core",
+    "T3_intra_realm_package_isolation": "unproved_requires_T1a_phase2",
+    "T5_1_bytecode_cap_ceiling": "implemented_and_verified",
+    "T5_2_package_policy_core": "implemented_and_verified",
+    "T4_aot_translation_validation": "out_of_scope_differential_tested_only"
+  }
+}
