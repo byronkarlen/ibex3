@@ -15,25 +15,16 @@
 
 use core::ptr::null_mut;
 
-pub const EPT_KIND_EMPTY: u32 = 0;
-pub const EPT_KIND_STRING: u32 = 1;
-pub const EPT_KIND_BUFFER: u32 = 2;
-pub const EPT_KIND_BIGINT: u32 = 3;
-/// Fail-closed read-only host-shared buffer kind (`SharedBytes` `Arc<[u8]>`).
-///
-/// @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — fail-closed read-only buffer kind
-pub const EPT_KIND_BUFFER_RO: u32 = 4;
-
-/// Flag bit on arena EPT entries marking host-borrowed slices invalidated at the next GC.
-pub const EPT_FLAG_BORROWED: u32 = 1 << 8;
-
-/// High bit selects the O(1)-reset turn-local arena EPT (`ibex-seam` zero-copy `HostArena` strings).
-pub const EPT_ARENA_BIT: u32 = 0x8000_0000;
-/// Low 23 bits of a GC-managed handle hold the 0-based `gc_entries` slot index (up to 8,388,607).
-pub const EPT_INDEX_MASK: u32 = 0x007f_ffff;
-/// Bits 23..31 of a GC-managed handle hold the 8-bit non-zero generation tag (`1..=255`).
-pub const EPT_GEN_SHIFT: u32 = 23;
-pub const EPT_GEN_MASK: u32 = 0xff;
+pub use crate::ept_core::{
+    EPT_ARENA_BIT, EPT_FLAG_BORROWED, EPT_GEN_MASK, EPT_GEN_SHIFT, EPT_INDEX_MASK,
+    EPT_KIND_BIGINT, EPT_KIND_BUFFER, EPT_KIND_BUFFER_RO, EPT_KIND_EMPTY, EPT_KIND_STRING,
+};
+use crate::ept_core::{
+    ept_arena_handle, ept_check_subslice_bounds, ept_decode_handle, ept_entry_generation,
+    ept_entry_is_borrowed, ept_entry_is_live_kind, ept_entry_kind, ept_gc_handle,
+    ept_next_nonzero_gen, ept_pack_arena_tag_flags, ept_pack_clear_tag_flags,
+    ept_pack_gc_tag_flags, ept_validate_buffer_ro_slot, ept_validate_mut_kind, ept_validate_slot,
+};
 
 /// Single 16-byte (on 64-bit) `#[repr(C)]` EPT slot shared verbatim between Rust (`ibex-heap`) and C (`dispatch_abi.h`).
 #[repr(C)]
@@ -57,17 +48,17 @@ impl EptEntry {
 
     #[inline(always)]
     pub const fn kind(self) -> u32 {
-        self.tag_flags & 0xff
+        ept_entry_kind(self.tag_flags)
     }
 
     #[inline(always)]
     pub const fn generation(self) -> u32 {
-        (self.tag_flags >> 16) & EPT_GEN_MASK
+        ept_entry_generation(self.tag_flags)
     }
 
     #[inline(always)]
     pub const fn is_live_kind(self, expected_kind: u32) -> bool {
-        !self.ptr.is_null() && (self.tag_flags & 0xff) == expected_kind
+        ept_entry_is_live_kind(!self.ptr.is_null(), self.tag_flags, expected_kind)
     }
 }
 
@@ -86,13 +77,12 @@ impl ExternalPointerTable {
 
     #[inline(always)]
     pub const fn gc_handle(ext_id: u32, generation: u32) -> u32 {
-        ((generation & EPT_GEN_MASK) << EPT_GEN_SHIFT) | (ext_id & EPT_INDEX_MASK)
+        ept_gc_handle(ext_id, generation)
     }
 
     #[inline(always)]
     const fn next_nonzero_gen(prev_tag_flags: u32) -> u32 {
-        let g = ((prev_tag_flags >> 16) + 1) & EPT_GEN_MASK;
-        if g == 0 { 1 } else { g }
+        ept_next_nonzero_gen(prev_tag_flags)
     }
 
     /// Register or update a GC-managed external slot `ext_id` and return its generation-tagged non-zero `ept_handle`.
@@ -107,7 +97,7 @@ impl ExternalPointerTable {
         self.gc_entries[idx] = EptEntry {
             ptr,
             byte_len: byte_len.min(u32::MAX as usize) as u32,
-            tag_flags: (kind & 0xff) | (next_gen << 16),
+            tag_flags: ept_pack_gc_tag_flags(kind, next_gen),
         };
         Self::gc_handle(ext_id, next_gen)
     }
@@ -132,7 +122,7 @@ impl ExternalPointerTable {
             *slot = EptEntry {
                 ptr: null_mut(),
                 byte_len: 0,
-                tag_flags: EPT_KIND_EMPTY | (next_gen << 16),
+                tag_flags: ept_pack_clear_tag_flags(next_gen),
             };
         }
     }
@@ -157,9 +147,9 @@ impl ExternalPointerTable {
         self.arena_entries.push(EptEntry {
             ptr: ptr as *mut u8,
             byte_len: byte_len.min(u32::MAX as usize) as u32,
-            tag_flags: kind & 0xff,
+            tag_flags: ept_pack_arena_tag_flags(kind, false),
         });
-        EPT_ARENA_BIT | idx
+        ept_arena_handle(idx)
     }
 
     /// Register a host-borrowed zero-copy seam slice in O(1); invalidated on the next evacuating GC.
@@ -170,9 +160,9 @@ impl ExternalPointerTable {
         self.arena_entries.push(EptEntry {
             ptr: ptr as *mut u8,
             byte_len: byte_len.min(u32::MAX as usize) as u32,
-            tag_flags: (kind & 0xff) | EPT_FLAG_BORROWED,
+            tag_flags: ept_pack_arena_tag_flags(kind, true),
         });
-        EPT_ARENA_BIT | idx
+        ept_arena_handle(idx)
     }
 
     /// Invalidate all host-borrowed arena EPT slots immediately after an evacuating GC
@@ -180,7 +170,7 @@ impl ExternalPointerTable {
     #[inline]
     pub fn clear_borrowed_arena(&mut self) {
         for slot in &mut self.arena_entries {
-            if (slot.tag_flags & EPT_FLAG_BORROWED) != 0 {
+            if ept_entry_is_borrowed(slot.tag_flags) {
                 *slot = EptEntry::EMPTY;
             }
         }
@@ -233,48 +223,34 @@ impl ExternalPointerTable {
     /// Internal raw resolution checking exact `expected_kind`.
     #[inline(always)]
     fn resolve_raw(&self, handle: u32, expected_kind: u32) -> Option<(*mut u8, usize)> {
-        if handle == 0 {
+        let (is_arena, idx, hgen) = ept_decode_handle(handle)?;
+        let entry = if is_arena {
+            *self.arena_entries.get(idx)?
+        } else {
+            *self.gc_entries.get(idx)?
+        };
+        if !ept_validate_slot(
+            is_arena,
+            hgen,
+            !entry.ptr.is_null(),
+            entry.tag_flags,
+            expected_kind,
+        ) {
             return None;
         }
-        if (handle & EPT_ARENA_BIT) == 0 {
-            let idx = (handle & EPT_INDEX_MASK) as usize;
-            let hgen = (handle >> EPT_GEN_SHIFT) & EPT_GEN_MASK;
-            if hgen == 0 {
-                return None;
-            }
-            let entry = *self.gc_entries.get(idx)?;
-            if !entry.is_live_kind(expected_kind) || entry.generation() != hgen {
-                return None;
-            }
-            Some((entry.ptr, entry.byte_len as usize))
-        } else {
-            let entry = *self.arena_entries.get((handle & !EPT_ARENA_BIT) as usize)?;
-            if !entry.is_live_kind(expected_kind) {
-                return None;
-            }
-            Some((entry.ptr, entry.byte_len as usize))
-        }
+        Some((entry.ptr, entry.byte_len as usize))
     }
 
     /// Resolve a live buffer (`EPT_KIND_BUFFER` or `EPT_KIND_BUFFER_RO`) for read-only access.
     #[inline(always)]
     pub fn resolve_buffer_ro(&self, handle: u32) -> Option<(*const u8, usize)> {
-        if handle == 0 || (handle & EPT_ARENA_BIT) != 0 {
-            return self
-                .resolve(handle, EPT_KIND_BUFFER)
-                .or_else(|| self.resolve(handle, EPT_KIND_BUFFER_RO));
-        }
-        let idx = (handle & EPT_INDEX_MASK) as usize;
-        let hgen = (handle >> EPT_GEN_SHIFT) & EPT_GEN_MASK;
-        if hgen == 0 {
-            return None;
-        }
-        let entry = *self.gc_entries.get(idx)?;
-        let kind = entry.kind();
-        if entry.ptr.is_null()
-            || (kind != EPT_KIND_BUFFER && kind != EPT_KIND_BUFFER_RO)
-            || entry.generation() != hgen
-        {
+        let (is_arena, idx, hgen) = ept_decode_handle(handle)?;
+        let entry = if is_arena {
+            *self.arena_entries.get(idx)?
+        } else {
+            *self.gc_entries.get(idx)?
+        };
+        if !ept_validate_buffer_ro_slot(is_arena, hgen, !entry.ptr.is_null(), entry.tag_flags) {
             return None;
         }
         Some((entry.ptr as *const u8, entry.byte_len as usize))
@@ -328,7 +304,7 @@ impl ExternalPointerTable {
     /// with no aliasing mutable slices.
     #[inline(always)]
     pub unsafe fn resolve_slice_mut(&mut self, handle: u32, expected_kind: u32) -> Option<&mut [u8]> {
-        if expected_kind == EPT_KIND_BUFFER_RO {
+        if !ept_validate_mut_kind(expected_kind) {
             return None;
         }
         let (ptr, len) = self.resolve_raw(handle, expected_kind)?;
@@ -355,10 +331,7 @@ impl ExternalPointerTable {
         } else {
             self.resolve(handle, expected_kind)?
         };
-        let end = byte_offset.checked_add(byte_len)?;
-        if end > total_len {
-            return None;
-        }
+        let _end = ept_check_subslice_bounds(byte_offset, byte_len, total_len)?;
         Some(unsafe { core::slice::from_raw_parts(ptr.add(byte_offset), byte_len) })
     }
 
@@ -376,14 +349,11 @@ impl ExternalPointerTable {
         byte_offset: usize,
         byte_len: usize,
     ) -> Option<&mut [u8]> {
-        if expected_kind == EPT_KIND_BUFFER_RO {
+        if !ept_validate_mut_kind(expected_kind) {
             return None;
         }
         let (ptr, total_len) = self.resolve_raw(handle, expected_kind)?;
-        let end = byte_offset.checked_add(byte_len)?;
-        if end > total_len {
-            return None;
-        }
+        let _end = ept_check_subslice_bounds(byte_offset, byte_len, total_len)?;
         Some(unsafe { core::slice::from_raw_parts_mut(ptr.add(byte_offset), byte_len) })
     }
 }

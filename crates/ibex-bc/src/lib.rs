@@ -9,6 +9,7 @@ pub mod manifest;
 pub mod opcode;
 pub mod spec;
 pub mod verify;
+pub mod verify_core;
 
 pub use decode::{DecodeError, DecodedInst, DecodedOp, decode_all, decode_inst};
 pub use disasm::disassemble_module;

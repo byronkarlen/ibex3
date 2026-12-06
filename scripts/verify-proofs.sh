@@ -17,7 +17,7 @@ cd "$ROOT"
 
 WRITE_JSON=1
 ALLOW_DIRTY=0
-MIN_VERUS_OBLIGATIONS=140
+MIN_VERUS_OBLIGATIONS=200
 
 for arg in "$@"; do
     case "$arg" in
@@ -136,10 +136,11 @@ if [ "$Z3_UNSAT_COUNT" -ne 5 ] || [ -n "$Z3_NON_UNSAT" ]; then
 fi
 echo "[verify-proofs] PASS: Z3 QF_FPBV ($Z3_UNSAT_COUNT/5 theorems unsat)"
 
-# 3. Verus comment-stripped static zero-cheat audit + verification of formal/verus/lib.rs.
+# 3. Verus comment-stripped static zero-cheat audit + verification of formal/verus/lib.rs
+#    (auditing both formal/verus/*.rs and the directly-verified shared production cores).
 echo ""
-echo "[verify-proofs] (3/3) Auditing and verifying Verus suite (formal/verus/lib.rs)..."
-VERUS_CHEAT_COUNT="$(python3 - "$ROOT"/formal/verus/*.rs <<'PY'
+echo "[verify-proofs] (3/3) Auditing and verifying Verus suite (formal/verus/lib.rs + shared production cores)..."
+VERUS_CHEAT_COUNT="$(python3 - "$ROOT"/formal/verus/*.rs "$ROOT/crates/ibex-heap/src/ept_core.rs" "$ROOT/crates/ibex-bc/src/verify_core.rs" <<'PY'
 import pathlib, re, sys
 
 def strip_comments(src: str) -> str:
@@ -247,6 +248,10 @@ if [ "$WRITE_JSON" -eq 1 ]; then
         "formal/verus/package_policy_proofs.rs",
         "formal/verus/verifier_proofs.rs",
         "formal/verus/safe_api_rooting_proofs.rs"
+      ],
+      "shared_production_cores": [
+        "crates/ibex-heap/src/ept_core.rs",
+        "crates/ibex-bc/src/verify_core.rs"
       ]
     }
   },

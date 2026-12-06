@@ -6,6 +6,7 @@
 pub mod cage;
 pub mod cell;
 pub mod ept;
+pub mod ept_core;
 pub mod external;
 pub mod gc;
 pub mod gc_telemetry;

@@ -13,6 +13,13 @@ use crate::format::{
 use crate::manifest::{IBC_FLAG_CAP_MANIFEST, verify_cap_manifest};
 use crate::opcode::Opcode;
 use crate::spec::OperandKind;
+pub use crate::verify_core::is_allowed_call_builtin;
+use crate::verify_core::{
+    CellCheckResult, JsValCheckResult, RegType, UpvalDemands, UpvalMask, check_builtin_window,
+    check_call_window, check_cell_operand_kind, check_exc_handler_bounds, check_js_val_operand_kind,
+    check_jump_target_in_bounds, check_num_regs_and_params, check_reg_in_bounds, check_table_range,
+    is_valid_put_own_by_slot_obj, join_reg_type_core,
+};
 use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -278,13 +285,17 @@ fn check_range(
     stride: usize,
     name: &'static str,
 ) -> Result<(), VerifyError> {
-    let span = (count as usize)
-        .checked_mul(stride)
-        .ok_or_else(|| VerifyError::new("header.overflow", format!("{name} size overflow")))?;
-    let end = (off as usize)
-        .checked_add(span)
-        .ok_or_else(|| VerifyError::new("header.overflow", format!("{name} end overflow")))?;
-    if end > total {
+    if check_table_range(total, off, count, stride).is_none() {
+        let overflow = (count as usize)
+            .checked_mul(stride)
+            .and_then(|span| (off as usize).checked_add(span))
+            .is_none();
+        if overflow {
+            return Err(VerifyError::new(
+                "header.overflow",
+                format!("{name} size overflow"),
+            ));
+        }
         return Err(VerifyError::new(
             "header.bounds",
             format!("{name} table exceeds file length"),
@@ -344,10 +355,10 @@ fn verify_function_structure(
             ),
         ));
     }
-    if meta.num_regs == 0 || meta.num_regs > 256 {
-        return Err(VerifyError::new("func.regs", "num_regs must be in 1..=256"));
-    }
-    if meta.num_params > meta.num_regs {
+    if !check_num_regs_and_params(meta.num_regs, meta.num_params) {
+        if meta.num_regs == 0 || meta.num_regs > 256 {
+            return Err(VerifyError::new("func.regs", "num_regs must be in 1..=256"));
+        }
         return Err(VerifyError::new(
             "func.params",
             "num_params exceeds num_regs",
@@ -376,7 +387,7 @@ fn verify_function_structure(
     let nr = meta.num_regs as usize;
 
     let chk_reg = |r: u8, pc: usize| -> Result<(), VerifyError> {
-        if (r as usize) >= nr {
+        if !check_reg_in_bounds(r, nr) {
             Err(VerifyError::new(
                 "inst.reg",
                 format!("fn {func_id} pc {pc}: reg r{r} >= num_regs {nr}"),
@@ -416,10 +427,8 @@ fn verify_function_structure(
                     chk_reg(ins[off], pc)?;
                 }
                 OperandKind::CallBase => {
-                    let base = ins[off] as usize;
-                    let argc = ins[off + 1] as usize;
                     // Call window uses base (callee), base+1 (this), base+2..base+2+argc (args)
-                    if base + 2 + argc > nr {
+                    if !check_call_window(ins[off], ins[off + 1], nr) {
                         return Err(VerifyError::new(
                             "inst.call_window",
                             format!("fn {func_id} pc {pc}: call window overflows num_regs {nr}"),
@@ -427,9 +436,7 @@ fn verify_function_structure(
                     }
                 }
                 OperandKind::BuiltinBase => {
-                    let base = ins[off] as usize;
-                    let argc = ins[off + 1] as usize;
-                    if base + argc > nr {
+                    if !check_builtin_window(ins[off], ins[off + 1], nr) {
                         return Err(VerifyError::new(
                             "inst.builtin_window",
                             "builtin args overflow",
@@ -547,14 +554,19 @@ fn verify_function_structure(
 
     // Pass 2: verify every jump target lands on an instruction boundary.
     for (src, rel) in jumps {
-        let tgt = (src as isize) + rel;
-        if tgt < 0 || (tgt as usize) >= code.len() || pc_to_idx[tgt as usize] == u32::MAX {
+        let Some(tgt) = check_jump_target_in_bounds(src, rel, code.len()) else {
+            return Err(VerifyError::new(
+                "inst.jump_target",
+                format!("fn {func_id} pc {src}: invalid jump target"),
+            ));
+        };
+        if pc_to_idx[tgt] == u32::MAX {
             return Err(VerifyError::new(
                 "inst.jump_target",
                 format!("fn {func_id} pc {src}: invalid jump target {tgt}"),
             ));
         }
-        is_leader[pc_to_idx[tgt as usize] as usize] = true;
+        is_leader[pc_to_idx[tgt] as usize] = true;
     }
 
     // Pass 3: verify exception handlers.
@@ -573,9 +585,14 @@ fn verify_function_structure(
         let s = h.try_start as usize;
         let e = h.try_end as usize;
         let hp = h.handler_pc as usize;
-        if s >= e
-            || e > code.len()
-            || hp >= code.len()
+        let exc_reg_u8 = u8::try_from(h.exc_reg).ok().filter(|&r| (r as usize) < nr);
+        let Some(exc_reg) = exc_reg_u8 else {
+            return Err(VerifyError::new(
+                "func.exc",
+                "exception register out of bounds",
+            ));
+        };
+        if !check_exc_handler_bounds(s, e, hp, code.len(), exc_reg, nr)
             || pc_to_idx[s] == u32::MAX
             || (e < code.len() && pc_to_idx[e] == u32::MAX)
             || pc_to_idx[hp] == u32::MAX
@@ -585,15 +602,9 @@ fn verify_function_structure(
                 "invalid exception handler offsets",
             ));
         }
-        if (h.exc_reg as usize) >= nr {
-            return Err(VerifyError::new(
-                "func.exc",
-                "exception register out of bounds",
-            ));
-        }
         let hidx = pc_to_idx[hp] as usize;
         is_leader[hidx] = true;
-        handlers.push((s, e, hidx, h.exc_reg as u8));
+        handlers.push((s, e, hidx, exc_reg));
     }
 
     Ok(DecodedFunction {
@@ -605,113 +616,6 @@ fn verify_function_structure(
         closure_targets,
         handlers,
     })
-}
-
-/// Explicit compiler-emitted `Opcode::CallBuiltin` allowlist (ID + arity).
-///
-/// Only compiler-generated helper IDs are permitted in bytecode `CallBuiltin` instructions;
-/// all other `BuiltinId` variants (including host-bound dispatchers and internal Promise
-/// executor/combinator callbacks) must only be invoked through host/VM-minted `NativeFnCell`s.
-pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
-    match bid {
-        14 => argc >= 1,               // ObjectAssign
-        16 => argc == 1,               // ObjectFreeze
-        170 => argc <= 2,              // RegExpCtor
-        256 => argc == 1,              // ReflectOwnKeys
-        261 => argc == 2,              // ObjectSetProto
-        262 => argc == 3,              // ObjectDefineProp
-        400 => argc == 0,              // PrivateBrandNew
-        401..=403 => argc == 2,        // PrivateBrandInit / Get / Has
-        404 => argc == 1,              // InternalThrowTypeError
-        405 => argc == 2,              // HostCapResolve
-        406 => argc == 1,              // InternalBytesFromHex
-        407 => argc >= 1,              // ObjectRest
-        408 => argc == 1 || argc == 2, // IsFastArray
-        410 => argc == 3,              // RegExpLitTest
-        411 => argc == 2,              // ArrayAppendIterable
-        412 => argc >= 2,              // CallSuper
-        413 => argc == 3,              // CallSuperSpread
-        414 => argc == 0,              // CallArgc
-        415 => argc == 2,              // CallSuperForward
-        462 => argc == 0,              // GetNewTarget
-        502 | 503 | 549 => argc == 1,  // TagArgumentsObj / SetGeneratorProto / ToPropertyKey
-        550 => argc == 2,              // UpdateNumeric
-        563 => argc == 3,              // SetFunctionName
-        565 => argc == 1 || argc == 2, // GetTemplateObject
-        568 => argc == 1,              // ForInKeys
-        570 => argc == 1,              // HardenExportGraph
-        571 => argc == 3,              // CreateDataProperty
-        _ => false,
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-struct UpvalMask([u64; 4]);
-
-impl UpvalMask {
-    #[inline]
-    fn set(&mut self, idx: u8) {
-        self.0[(idx as usize) >> 6] |= 1u64 << ((idx as usize) & 63);
-    }
-    #[inline]
-    fn contains(self, idx: u8) -> bool {
-        (self.0[(idx as usize) >> 6] & (1u64 << ((idx as usize) & 63))) != 0
-    }
-    #[inline]
-    fn is_subset_of(self, other: Self) -> bool {
-        (self.0[0] & !other.0[0]) == 0
-            && (self.0[1] & !other.0[1]) == 0
-            && (self.0[2] & !other.0[2]) == 0
-            && (self.0[3] & !other.0[3]) == 0
-    }
-    #[inline]
-    fn bitand(self, other: Self) -> Self {
-        Self([
-            self.0[0] & other.0[0],
-            self.0[1] & other.0[1],
-            self.0[2] & other.0[2],
-            self.0[3] & other.0[3],
-        ])
-    }
-    #[inline]
-    fn bitor(self, other: Self) -> Self {
-        Self([
-            self.0[0] | other.0[0],
-            self.0[1] | other.0[1],
-            self.0[2] | other.0[2],
-            self.0[3] | other.0[3],
-        ])
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-struct UpvalDemands {
-    cell: UpvalMask,
-    value: UpvalMask,
-}
-
-impl UpvalDemands {
-    fn union(self, other: Self) -> Self {
-        Self {
-            cell: self.cell.bitor(other.cell),
-            value: self.value.bitor(other.value),
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum RegType {
-    Any,
-    ConstStr(u32),
-    Cell,
-    Upval(u8),
-    Object,
-    Closure {
-        fn_id: u32,
-        nuv: u8,
-        cell_init: UpvalMask,
-    },
-    UninitClosure,
 }
 
 fn is_closure_initialized(
@@ -727,72 +631,19 @@ fn join_reg_type(a: RegType, b: RegType, child_demands: &HashMap<u32, UpvalDeman
     if a == b {
         return a;
     }
-    match (a, b) {
-        (RegType::UninitClosure, _) | (_, RegType::UninitClosure) => RegType::UninitClosure,
-        (
-            RegType::Closure {
-                fn_id: f1,
-                nuv: n1,
-                cell_init: c1,
-            },
-            RegType::Closure {
-                fn_id: f2,
-                nuv: n2,
-                cell_init: c2,
-            },
-        ) => {
-            if f1 == f2 && n1 == n2 {
-                RegType::Closure {
-                    fn_id: f1,
-                    nuv: n1,
-                    cell_init: c1.bitand(c2),
-                }
-            } else if is_closure_initialized(f1, c1, child_demands)
-                && is_closure_initialized(f2, c2, child_demands)
-            {
-                RegType::Any
-            } else {
-                RegType::UninitClosure
-            }
-        }
-        (
-            RegType::Closure {
-                fn_id, cell_init, ..
-            },
-            RegType::Object,
-        )
-        | (
-            RegType::Object,
-            RegType::Closure {
-                fn_id, cell_init, ..
-            },
-        ) => {
-            if is_closure_initialized(fn_id, cell_init, child_demands) {
-                RegType::Any
-            } else {
-                RegType::UninitClosure
-            }
-        }
-        (
-            RegType::Closure {
-                fn_id, cell_init, ..
-            },
-            _,
-        )
-        | (
-            _,
-            RegType::Closure {
-                fn_id, cell_init, ..
-            },
-        ) => {
-            if is_closure_initialized(fn_id, cell_init, child_demands) {
-                RegType::Any
-            } else {
-                RegType::UninitClosure
-            }
-        }
-        _ => RegType::Any,
-    }
+    let a_init = match a {
+        RegType::Closure {
+            fn_id, cell_init, ..
+        } => is_closure_initialized(fn_id, cell_init, child_demands),
+        _ => true,
+    };
+    let b_init = match b {
+        RegType::Closure {
+            fn_id, cell_init, ..
+        } => is_closure_initialized(fn_id, cell_init, child_demands),
+        _ => true,
+    };
+    join_reg_type_core(a, b, a_init, b_init)
 }
 
 fn op_can_throw_catchable(op: Opcode) -> bool {
@@ -970,64 +821,51 @@ fn analyze_fn_types(
             let check_js_val = |ty: RegType,
                                 demands: &mut UpvalDemands|
              -> Result<(), VerifyError> {
-                match ty {
-                    RegType::Any | RegType::Object | RegType::ConstStr(_) => Ok(()),
-                    RegType::Upval(u) => {
-                        demands.value.set(u);
-                        if demands.cell.contains(u) {
-                            return Err(VerifyError::new(
-                                "inst.upval_type",
-                                format!(
-                                    "fn {func_id} pc {pc}: upval {u} used as both cell and value"
-                                ),
-                            ));
-                        }
-                        Ok(())
-                    }
-                    RegType::Cell => Err(VerifyError::new(
-                        "inst.cell_escape",
-                        format!("fn {func_id} pc {pc}: UpvalCell cannot be used as a JS value"),
-                    )),
-                    RegType::UninitClosure => Err(VerifyError::new(
-                        "inst.closure_uninit",
-                        format!("fn {func_id} pc {pc}: uninitialized closure escaped"),
-                    )),
+                let closure_init = match ty {
                     RegType::Closure {
                         fn_id: cfn,
                         cell_init,
                         ..
-                    } => {
-                        if enforce_complete
-                            && !is_closure_initialized(cfn, cell_init, child_demands)
-                        {
-                            return Err(VerifyError::new(
-                                "inst.closure_uninit",
-                                format!(
-                                    "fn {func_id} pc {pc}: closure for fn {cfn} missing cell upvalues"
-                                ),
-                            ));
-                        }
+                    } => is_closure_initialized(cfn, cell_init, child_demands),
+                    _ => true,
+                };
+                match check_js_val_operand_kind(ty, demands.cell, enforce_complete, closure_init) {
+                    JsValCheckResult::Ok => Ok(()),
+                    JsValCheckResult::DemandUpvalValue(u) => {
+                        demands.value.set(u);
                         Ok(())
                     }
+                    JsValCheckResult::UpvalConflict(u) => Err(VerifyError::new(
+                        "inst.upval_type",
+                        format!("fn {func_id} pc {pc}: upval {u} used as both cell and value"),
+                    )),
+                    JsValCheckResult::CellEscape => Err(VerifyError::new(
+                        "inst.cell_escape",
+                        format!("fn {func_id} pc {pc}: UpvalCell cannot be used as a JS value"),
+                    )),
+                    JsValCheckResult::ClosureUninit => Err(VerifyError::new(
+                        "inst.closure_uninit",
+                        format!("fn {func_id} pc {pc}: uninitialized closure escaped"),
+                    )),
+                    JsValCheckResult::ClosureMissingCells(cfn) => Err(VerifyError::new(
+                        "inst.closure_uninit",
+                        format!("fn {func_id} pc {pc}: closure for fn {cfn} missing cell upvalues"),
+                    )),
                 }
             };
 
             let check_cell = |ty: RegType, demands: &mut UpvalDemands| -> Result<(), VerifyError> {
-                match ty {
-                    RegType::Cell => Ok(()),
-                    RegType::Upval(u) => {
+                match check_cell_operand_kind(ty, demands.value) {
+                    CellCheckResult::OkCell => Ok(()),
+                    CellCheckResult::DemandUpvalCell(u) => {
                         demands.cell.set(u);
-                        if demands.value.contains(u) {
-                            return Err(VerifyError::new(
-                                "inst.upval_type",
-                                format!(
-                                    "fn {func_id} pc {pc}: upval {u} used as both cell and value"
-                                ),
-                            ));
-                        }
                         Ok(())
                     }
-                    _ => Err(VerifyError::new(
+                    CellCheckResult::UpvalConflict(u) => Err(VerifyError::new(
+                        "inst.upval_type",
+                        format!("fn {func_id} pc {pc}: upval {u} used as both cell and value"),
+                    )),
+                    CellCheckResult::WrongType => Err(VerifyError::new(
                         "inst.cell_type",
                         format!("fn {func_id} pc {pc}: expected UpvalCell operand"),
                     )),
@@ -1131,7 +969,7 @@ fn analyze_fn_types(
                 }
                 Opcode::PutOwnBySlot => {
                     let obj_ty = state[ins[1] as usize];
-                    if !matches!(obj_ty, RegType::Object) {
+                    if !is_valid_put_own_by_slot_obj(obj_ty) {
                         return Err(VerifyError::new(
                             "inst.object_type",
                             format!(

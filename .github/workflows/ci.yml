@@ -37,14 +37,15 @@ jobs:
         run: |
           cargo test --workspace --all-features -- --skip lean_and_rust_verifiers --skip differential_ibex_vm_matches_lean4 --skip jvm_java_ibw1
 
-      - name: Security & containment suites under IBEX_GC_STRESS=1
+      - name: Security, containment & verification suites under IBEX_GC_STRESS=1
         env:
           IBEX_GC_STRESS: "1"
         run: |
-          cargo test -p ibex-vm --test pass2_security --test phase0_containment --test phase0_compiler_capsec --test snapshot_regression --test realm_template_differential
+          cargo test -p ibex-vm --test pass2_security --test pass5_security --test phase0_containment --test phase0_compiler_capsec --test snapshot_regression --test realm_template_differential --test llp0015_hardening
           cargo test -p ibex-web-core --all-features --test spec_compliance
           cargo test -p ibex-native-abi --test handle_lifecycle_security
-          cargo test -p ibex-agent --test agent_integration
+          cargo test -p ibex-agent --test agent_integration --test llp_0016_core --test llp_0016_regressions --test llp_0016_worker --test llp_0017 --test pass5_security
+          cargo test -p ibex-verify
 
       - name: Build release CLI, compiler & AOT runtime
         run: |
@@ -65,8 +66,63 @@ jobs:
           IBEX3_AOT=1 IBEX3_AOT_UBSAN=1 node tests/conformance.mjs
           IBEX3_AOT=1 node tests/real-libs.mjs
 
+  formal-proofs:
+    name: Formal Proofs (Lean 4, Verus, Z3 & Differential Oracle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache Lean 4 (elan) and Verus + Z3 toolchains
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            ~/.local/share/verus/verus-x86-linux
+          key: provers-${{ runner.os }}-lean-${{ hashFiles('formal/lean-toolchain') }}-verus-0.2026.11.29.f823b28
+
+      - name: Install Lean 4 (elan) if not cached
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            TOOLCHAIN="$(tr -d '[:space:]' < formal/lean-toolchain)"
+            curl -fsSL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain "$TOOLCHAIN"
+          fi
+          "$HOME/.elan/bin/lean" --version
+
+      - name: Install Verus 0.2026.11.29.f823b28 (+ bundled Z3 4.16.0) if not cached
+        run: |
+          if [ ! -x "$HOME/.local/share/verus/verus-x86-linux/verus" ] || [ ! -x "$HOME/.local/share/verus/verus-x86-linux/z3" ]; then
+            mkdir -p "$HOME/.local/share/verus"
+            curl -fsSL "https://github.com/verus-lang/verus/releases/download/release%2F0.2026.11.29.f823b28/verus-0.2026.11.29.f823b28-x86-linux.zip" -o /tmp/verus.zip
+            unzip -qo /tmp/verus.zip -d "$HOME/.local/share/verus"
+            rm -f /tmp/verus.zip
+            chmod +x "$HOME/.local/share/verus/verus-x86-linux/verus" \
+              "$HOME/.local/share/verus/verus-x86-linux/rust_verify" \
+              "$HOME/.local/share/verus/verus-x86-linux/z3"
+          fi
+          "$HOME/.local/share/verus/verus-x86-linux/verus" --version
+          "$HOME/.local/share/verus/verus-x86-linux/z3" --version
+
+      - name: Cache Lean 4 formal build artifacts
+        uses: actions/cache@v4
+        with:
+          path: formal/.lake/build
+          key: lean-build-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lakefile.*', 'formal/**/*.lean') }}
+          restore-keys: |
+            lean-build-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain') }}-
+
+      - name: Run offline formal proof suite & zero-cheat audit
+        run: |
+          ./scripts/verify-proofs.sh --no-write
+          ./scripts/verify-proofs.test.sh
+
+      - name: Run Lean 4 differential oracle & lockstep hardening tests
+        run: |
+          cargo test -p ibex-vm --test lean_differential --test llp0015_hardening
+
   asan-ubsan:
-    name: C ASan + UBSan (VM, Heap, BC, Seam, WebCore, NativeABI, Agent)
+    name: C ASan + UBSan (VM, Heap, BC, Seam, WebCore, NativeABI, Agent, Verify)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -84,7 +140,7 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          cargo test --all-features -p ibex-vm -p ibex-seam -p ibex-bc -p ibex-heap -p ibex-web-core -p ibex-native-abi -p ibex-agent \
+          cargo test --all-features -p ibex-vm -p ibex-seam -p ibex-bc -p ibex-heap -p ibex-web-core -p ibex-native-abi -p ibex-agent -p ibex-verify \
             -- --skip lean_and_rust_verifiers --skip differential_ibex_vm_matches_lean4 --skip jvm_java_ibw1 --skip aot_binaries_produce_exact_error_stacks_including_overflow
 
   macos-arm64:

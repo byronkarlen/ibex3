@@ -1,127 +1,23 @@
-//! Verus verification of `ibex-bc` verifier core (Passes 1–4 + `(bid, argc)` `CallBuiltin` allowlist).
+//! Verus verification of the `ibex-bc` bytecode verifier core (`crates/ibex-bc/src/verify_core.rs`
+//! and `crates/ibex-bc/src/verify.rs`).
 //!
-//! Mirrors `crates/ibex-bc/src/verify.rs` (`is_allowed_call_builtin(bid, argc)` and
-//! Passes 1–4: decode bounds, jump-target alignment, register bounds, Pass-4 `PutOwnBySlot`
-//! fresh-object provenance and `UpvalueCell` type safety).
+//! Directly compiles and verifies the literal production `crates/ibex-bc/src/verify_core.rs`
+//! source file via `#[path = "../../crates/ibex-bc/src/verify_core.rs"]` (zero mirror copy of
+//! the 30-ID `(bid, argc)` `CallBuiltin` allowlist, Stage 1–3 bounds checks, `UpvalMask`,
+//! `RegType` Pass-4 lattice join, or `PutOwnBySlot`/`LoadCell`/`StoreCell`/JS-value operand gates).
 //!
-//! @ref LLP 0015#6-phased-execution-plan — Verus ibex-bc verifier + CallBuiltin allowlist proof
+//! @ref LLP 0015#6-phased-execution-plan — single-source Verus ibex-bc verifier + CallBuiltin allowlist proof
 
 use vstd::prelude::*;
 
+#[path = "../../crates/ibex-bc/src/verify_core.rs"]
+pub mod verify_core;
+
+use verify_core::*;
+
 verus! {
 
-/// Exact 30-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist matching
-/// `crates/ibex-bc/src/verify.rs::is_allowed_call_builtin` and `formal/IbexFormal/Verifier.lean`.
-pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
-    (bid == 14u16 && argc >= 1u8)
-    || (bid == 16u16 && argc == 1u8)
-    || (bid == 170u16 && argc <= 2u8)
-    || (bid == 256u16 && argc == 1u8)
-    || (bid == 261u16 && argc == 2u8)
-    || (bid == 262u16 && argc == 3u8)
-    || (bid == 400u16 && argc == 0u8)
-    || (401u16 <= bid && bid <= 403u16 && argc == 2u8)
-    || (bid == 404u16 && argc == 1u8)
-    || (bid == 405u16 && argc == 2u8)
-    || (bid == 406u16 && argc == 1u8)
-    || (bid == 407u16 && argc >= 1u8)
-    || (bid == 408u16 && (argc == 1u8 || argc == 2u8))
-    || (bid == 410u16 && argc == 3u8)
-    || (bid == 411u16 && argc == 2u8)
-    || (bid == 412u16 && argc >= 2u8)
-    || (bid == 413u16 && argc == 3u8)
-    || (bid == 414u16 && argc == 0u8)
-    || (bid == 415u16 && argc == 2u8)
-    || (bid == 462u16 && argc == 0u8)
-    || ((bid == 502u16 || bid == 503u16 || bid == 549u16) && argc == 1u8)
-    || (bid == 550u16 && argc == 2u8)
-    || (bid == 563u16 && argc == 3u8)
-    || (bid == 565u16 && (argc == 1u8 || argc == 2u8))
-    || (bid == 568u16 && argc == 1u8)
-    || (bid == 570u16 && argc == 1u8)
-    || (bid == 571u16 && argc == 3u8)
-}
-
-pub fn is_allowed_call_builtin(bid: u16, argc: u8) -> (ok: bool)
-    ensures
-        ok == is_allowed_call_builtin_spec(bid, argc),
-        // Privileged / ambient / host-cap IDs are strictly excluded for every argc:
-        ok ==> bid != 0u16,    // Noop
-        ok ==> bid != 1u16,    // Print
-        ok ==> bid != 2u16,    // NowMs
-        ok ==> bid != 7u16,    // InvokeHostCap
-        ok ==> bid != 160u16,  // BoundCallback
-        ok ==> bid != 333u16,  // Eval
-        ok ==> bid != 459u16,  // InvokeExternalNative
-        ok ==> bid != 555u16,  // PromiseCapExecutor
-        ok ==> bid != 566u16,  // WebApi
-        ok ==> bid <= 571u16,
-{
-    match bid {
-        14u16 => argc >= 1u8,
-        16u16 => argc == 1u8,
-        170u16 => argc <= 2u8,
-        256u16 => argc == 1u8,
-        261u16 => argc == 2u8,
-        262u16 => argc == 3u8,
-        400u16 => argc == 0u8,
-        401u16 | 402u16 | 403u16 => argc == 2u8,
-        404u16 => argc == 1u8,
-        405u16 => argc == 2u8,
-        406u16 => argc == 1u8,
-        407u16 => argc >= 1u8,
-        408u16 => argc == 1u8 || argc == 2u8,
-        410u16 => argc == 3u8,
-        411u16 => argc == 2u8,
-        412u16 => argc >= 2u8,
-        413u16 => argc == 3u8,
-        414u16 => argc == 0u8,
-        415u16 => argc == 2u8,
-        462u16 => argc == 0u8,
-        502u16 | 503u16 | 549u16 => argc == 1u8,
-        550u16 => argc == 2u8,
-        563u16 => argc == 3u8,
-        565u16 => argc == 1u8 || argc == 2u8,
-        568u16 => argc == 1u8,
-        570u16 => argc == 1u8,
-        571u16 => argc == 3u8,
-        _ => false,
-    }
-}
-
-/// Abstract register type lattice for Pass-4 `PutOwnBySlot` and `UpvalueCell` verification
-/// (mirrors `crates/ibex-bc/src/verify.rs::RegType`).
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub enum RegType {
-    /// Any JS value (numbers, globals, arrays, closures, arbitrary objects).
-    Any,
-    /// Guaranteed `UpvalCell` created ONLY by `NewCell` (never forgeable by arithmetic/loads).
-    Cell,
-    /// Guaranteed fresh extensible plain `ObjectCell` created ONLY by `NewObject*`.
-    FreshObject,
-}
-
-impl RegType {
-    /// Lattice join at CFG control-flow merge points: distinct types collapse conservatively to `Any`.
-    pub open spec fn join_spec(self, other: Self) -> Self {
-        if self == other { self } else { RegType::Any }
-    }
-
-    pub fn join(self, other: Self) -> (res: Self)
-        ensures
-            res == self.join_spec(other),
-            res == RegType::Cell ==> (self == RegType::Cell && other == RegType::Cell),
-            res == RegType::FreshObject ==> (self == RegType::FreshObject && other == RegType::FreshObject),
-    {
-        match (self, other) {
-            (RegType::Cell, RegType::Cell) => RegType::Cell,
-            (RegType::FreshObject, RegType::FreshObject) => RegType::FreshObject,
-            _ => RegType::Any,
-        }
-    }
-}
-
-/// Abstract bytecode instruction verified by Passes 1–4.
+/// Abstract bytecode instruction verified by Passes 1–4 directly over production `verify_core::*`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Inst {
     LoadGlobal { dst: u8 },
@@ -157,7 +53,7 @@ pub open spec fn inst_safe_in_state(inst: Inst, num_regs: usize, code_len: usize
     && match inst {
         Inst::LoadCell { dst: _, cell } => types[cell as int] == RegType::Cell,
         Inst::StoreCell { cell, val: _ } => types[cell as int] == RegType::Cell,
-        Inst::PutOwnBySlot { obj, slot: _, val: _ } => types[obj as int] == RegType::FreshObject,
+        Inst::PutOwnBySlot { obj, slot: _, val: _ } => types[obj as int] == RegType::Object,
         Inst::CallBuiltin { dst: _, bid, arg_base: _, argc } =>
             is_allowed_call_builtin_spec(bid, argc),
         Inst::Jmp { target } => target < code_len,
@@ -165,8 +61,8 @@ pub open spec fn inst_safe_in_state(inst: Inst, num_regs: usize, code_len: usize
     }
 }
 
-/// Verify a single instruction against register bounds, CFG bounds, allowlist, and Pass-4 typing,
-/// advancing the abstract register-type frame on success.
+/// Verify a single instruction against register bounds, CFG bounds, allowlist, and Pass-4 typing
+/// using the literal production functions from `crates/ibex-bc/src/verify_core.rs`.
 pub fn verify_step(
     inst: Inst,
     num_regs: usize,
@@ -179,62 +75,78 @@ pub fn verify_step(
     ensures
         final(types)@.len() == num_regs,
         ok ==> inst_safe_in_state(inst, num_regs, code_len, old(types)@),
-        // LoadGlobal NEVER produces FreshObject or Cell (blocks PutOwnBySlot/LoadCell bypasses):
+        // LoadGlobal NEVER produces Object or Cell (blocks PutOwnBySlot/LoadCell bypasses):
         ok ==> match inst {
             Inst::LoadGlobal { dst } => final(types)@[dst as int] == RegType::Any,
-            Inst::NewObject { dst } => final(types)@[dst as int] == RegType::FreshObject,
+            Inst::NewObject { dst } => final(types)@[dst as int] == RegType::Object,
             Inst::NewCell { dst, .. } => final(types)@[dst as int] == RegType::Cell,
             _ => true,
         },
 {
+    let empty_mask = UpvalMask { w0: 0, w1: 0, w2: 0, w3: 0 };
     match inst {
         Inst::LoadGlobal { dst } => {
-            if (dst as usize) >= num_regs { return false; }
+            if !check_reg_in_bounds(dst, num_regs) { return false; }
             types.set(dst as usize, RegType::Any);
             true
         }
         Inst::NewObject { dst } => {
-            if (dst as usize) >= num_regs { return false; }
-            types.set(dst as usize, RegType::FreshObject);
+            if !check_reg_in_bounds(dst, num_regs) { return false; }
+            types.set(dst as usize, RegType::Object);
             true
         }
         Inst::NewCell { dst, src } => {
-            if (dst as usize) >= num_regs || (src as usize) >= num_regs { return false; }
+            if !check_reg_in_bounds(dst, num_regs) || !check_reg_in_bounds(src, num_regs) { return false; }
+            match check_js_val_operand_kind(types[src as usize], empty_mask, true, true) {
+                JsValCheckResult::Ok => {}
+                _ => return false,
+            }
             types.set(dst as usize, RegType::Cell);
             true
         }
         Inst::LoadCell { dst, cell } => {
-            if (dst as usize) >= num_regs || (cell as usize) >= num_regs { return false; }
-            match types[cell as usize] {
-                RegType::Cell => {}
+            if !check_reg_in_bounds(dst, num_regs) || !check_reg_in_bounds(cell, num_regs) { return false; }
+            match check_cell_operand_kind(types[cell as usize], empty_mask) {
+                CellCheckResult::OkCell => {}
                 _ => return false,
             }
             types.set(dst as usize, RegType::Any);
             true
         }
         Inst::StoreCell { cell, val } => {
-            if (cell as usize) >= num_regs || (val as usize) >= num_regs { return false; }
-            match types[cell as usize] {
-                RegType::Cell => true,
+            if !check_reg_in_bounds(cell, num_regs) || !check_reg_in_bounds(val, num_regs) { return false; }
+            match check_cell_operand_kind(types[cell as usize], empty_mask) {
+                CellCheckResult::OkCell => {}
+                _ => return false,
+            }
+            match check_js_val_operand_kind(types[val as usize], empty_mask, true, true) {
+                JsValCheckResult::Ok => true,
                 _ => false,
             }
         }
         Inst::PutOwnBySlot { obj, slot: _, val } => {
-            if (obj as usize) >= num_regs || (val as usize) >= num_regs { return false; }
-            match types[obj as usize] {
-                RegType::FreshObject => true,
+            if !check_reg_in_bounds(obj, num_regs) || !check_reg_in_bounds(val, num_regs) { return false; }
+            if !is_valid_put_own_by_slot_obj(types[obj as usize]) { return false; }
+            match check_js_val_operand_kind(types[val as usize], empty_mask, true, true) {
+                JsValCheckResult::Ok => true,
                 _ => false,
             }
         }
         Inst::CallBuiltin { dst, bid, arg_base, argc } => {
-            if (dst as usize) >= num_regs { return false; }
-            if (arg_base as usize) + (argc as usize) > num_regs { return false; }
+            if !check_reg_in_bounds(dst, num_regs) { return false; }
+            if !check_builtin_window(arg_base, argc, num_regs) { return false; }
             if !is_allowed_call_builtin(bid, argc) { return false; }
             types.set(dst as usize, RegType::Any);
             true
         }
         Inst::Jmp { target } => target < code_len,
-        Inst::Ret { src } => (src as usize) < num_regs,
+        Inst::Ret { src } => {
+            if !check_reg_in_bounds(src, num_regs) { return false; }
+            match check_js_val_operand_kind(types[src as usize], empty_mask, true, true) {
+                JsValCheckResult::Ok => true,
+                _ => false,
+            }
+        }
     }
 }
 
@@ -290,6 +202,45 @@ pub fn verify_linear_body(code: &Vec<Inst>, num_regs: usize) -> (ok: bool)
         pc = pc + 1;
     }
     matches!(code[code.len() - 1], Inst::Ret { .. } | Inst::Jmp { .. })
+}
+
+/// Theorem: Joining any two paths via production `verify_core::join_reg_type_core` preserves
+/// `PutOwnBySlot` and `LoadCell`/`StoreCell` soundness: neither `Object` nor `Cell` can be
+/// forged across a CFG merge unless BOTH predecessors held it.
+pub fn verify_cfg_merge_soundness(
+    a: RegType,
+    b: RegType,
+    a_init: bool,
+    b_init: bool,
+) -> (joined: RegType)
+    ensures
+        (joined == RegType::Object) ==> (a == RegType::Object && b == RegType::Object),
+        (joined == RegType::Cell) ==> (a == RegType::Cell && b == RegType::Cell),
+        (a == RegType::UninitClosure || b == RegType::UninitClosure) ==> (joined == RegType::UninitClosure),
+{
+    join_reg_type_core(a, b, a_init, b_init)
+}
+
+/// Verify `UpvalMask` bitset monotonicity and isolation directly over production `verify_core::UpvalMask`.
+pub fn verify_upval_mask_ops(m: UpvalMask, other: UpvalMask, idx: u8) -> (out: (UpvalMask, UpvalMask, UpvalMask))
+    ensures
+        upval_mask_contains_spec(out.0, idx),
+        forall|j: u8| j != idx ==> (upval_mask_contains_spec(out.0, j) == upval_mask_contains_spec(m, j)),
+        upval_mask_is_subset_spec(out.1, m),
+        upval_mask_is_subset_spec(out.1, other),
+        upval_mask_is_subset_spec(m, out.2),
+        upval_mask_is_subset_spec(other, out.2),
+{
+    let mut s = m;
+    s.set(idx);
+    let inter = m.bitand(other);
+    let uni = m.bitor(other);
+    proof {
+        lemma_upval_mask_with_bit_sound(m, idx);
+        lemma_bitand_subset(m, other);
+        lemma_bitor_superset(m, other);
+    }
+    (s, inter, uni)
 }
 
 } // verus!
