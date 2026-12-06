@@ -819,6 +819,21 @@ impl<'a> Oracle<'a> {
                         let d = regs[base as usize + 1].number();
                         Some((dst, Value::Number(a + d)))
                     }
+                    CallBuiltin { dst, bid: 568, base, .. } => {
+                        let mut keys = Vec::new();
+                        let mut seen = std::collections::HashSet::new();
+                        let mut cur = Some(regs[base as usize].clone());
+                        while let Some(Value::Object(obj)) = cur {
+                            let borrowed = obj.borrow();
+                            for (k, _) in &borrowed.properties {
+                                if seen.insert(k.clone()) {
+                                    keys.push(Value::String(k.clone()));
+                                }
+                            }
+                            cur = borrowed.prototype.clone();
+                        }
+                        Some((dst, Value::Array(Rc::new(RefCell::new(keys)))))
+                    }
                     CallBuiltin { .. } => panic!("oracle has no implicit runtime builtins"),
                 };
                 if let Some((dst, value)) = assign {

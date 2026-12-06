@@ -742,11 +742,31 @@ pub(crate) fn builtin_private_brand_get(vm: &mut Vm, args: &[Value]) -> Result<V
             "Cannot read private member from an object whose class did not declare it",
         ));
     }
-    read_brand_record(vm, brand_ptr, atom, target).ok_or_else(|| {
-        vm.make_type_error(
+    if let Some(val) = read_brand_record(vm, brand_ptr, atom, target) {
+        if let Some(t_ptr) = target.as_ptr() {
+            let b_hdr = unsafe { *(vm.heap.ptr_to_raw(brand_ptr) as *const CellHeader) };
+            let t_hdr = unsafe { *(vm.heap.ptr_to_raw(t_ptr) as *const CellHeader) };
+            if t_hdr.kind() == Some(CellKind::Object)
+                && let Some(desc) = vm.shapes.lookup(t_hdr.extra, atom)
+                && desc.slot < t_hdr.aux() as u32
+            {
+                let bs = b_hdr.extra;
+                let ts = t_hdr.extra;
+                let h = ((bs.wrapping_mul(2654435761)) ^ (ts.wrapping_mul(40503))) & 63;
+                vm.priv_brand_cache[h as usize] = crate::abi::PrivBrandEntry {
+                    brand_shape: bs,
+                    target_shape: ts,
+                    slot: desc.slot,
+                    pad: 0,
+                };
+            }
+        }
+        Ok(val)
+    } else {
+        Err(vm.make_type_error(
             "Cannot read private member from an object whose class did not declare it",
-        )
-    })
+        ))
+    }
 }
 
 /// Builtin 403 (`PrivateBrandHas(brand, target)`): check `#field in target` without touching

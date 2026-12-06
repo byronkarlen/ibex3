@@ -295,6 +295,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     for (n, id) in [
         ("slice", BuiltinId::StringSlice),
         ("substring", BuiltinId::StringSubstring),
+        ("substr", BuiltinId::StringSubstr),
         ("indexOf", BuiltinId::StringIndexOf),
         ("lastIndexOf", BuiltinId::StringLastIndexOf),
         ("includes", BuiltinId::StringIncludes),
@@ -1163,7 +1164,13 @@ pub(crate) fn dispatch_proto_misc(
                 .construct_targets
                 .last()
                 .and_then(|&(fp, root_idx)| (fp == cur_fp).then(|| vm.root_at(root_idx)))
-                .unwrap_or(Value::UNDEFINED);
+                .unwrap_or_else(|| unsafe {
+                    if !vm.state.fp.is_null() && (*vm.state.fp).pad == 1 {
+                        (*vm.state.fp).closure
+                    } else {
+                        Value::UNDEFINED
+                    }
+                });
             Ok(val)
         }
         _ => Ok(Value::UNDEFINED),

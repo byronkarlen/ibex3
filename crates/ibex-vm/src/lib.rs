@@ -50,6 +50,7 @@ pub mod root;
 pub mod shape;
 pub mod simd;
 pub mod slow;
+pub mod slow_stats;
 pub mod snapshot;
 pub mod stack_trace;
 pub mod string;

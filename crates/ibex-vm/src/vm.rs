@@ -254,8 +254,11 @@ pub struct Vm {
     pub regexps: RegExpCache,
     pub symbols: SymbolTable,
     pub state: Box<VmState>,
-    pub by_val_get: Box<[ByValEntry; 64]>,
-    pub by_val_put: Box<[ByValEntry; 64]>,
+    pub by_val_get: Box<[ByValEntry; 256]>,
+    pub by_val_put: Box<[ByValEntry; 256]>,
+    pub mega_get: Box<[crate::abi::MegaGetEntry; 256]>,
+    pub priv_brand_cache: Box<[crate::abi::PrivBrandEntry; 64]>,
+    pub obj_to_str_atoms: [u32; 8],
     pub modules: Vec<LoadedModule>,
     pub active_module: u32,
     pub host_cap_handler: Option<HostCapFn>,
@@ -283,6 +286,7 @@ pub struct Vm {
     pub slow_new_obj_cnt: u64,
     pub slow_call_cnt: u64,
     pub slow_budget_cnt: u64,
+    pub slow_stats: crate::slow_stats::SlowStats,
     pub pause_pending: bool,
     pub nested_overdraw_used: u64,
     pub nested_overdraw_cap: u64,
@@ -295,6 +299,8 @@ pub struct Vm {
     pub(crate) iter_result_shape: u32,
     pub(crate) match_props_shape: u32,
     pub(crate) fast_array_iter_epoch: u32,
+    pub(crate) for_in_obj_proto_epoch: u32,
+    pub(crate) for_in_obj_proto_clean: bool,
     pub(crate) construct_targets: Vec<(usize, usize)>,
     pub(crate) prelude_cap_invoked: bool,
     pub(crate) fast_array_iter_ok: bool,
@@ -321,8 +327,10 @@ impl Vm {
         let nursery_ptr = heap.nursery_ptr;
         let gc_stress = if heap.gc_stress { 1 } else { 0 };
 
-        let mut by_val_get = Box::new([ByValEntry::default(); 64]);
-        let mut by_val_put = Box::new([ByValEntry::default(); 64]);
+        let mut by_val_get = Box::new([ByValEntry::default(); 256]);
+        let mut by_val_put = Box::new([ByValEntry::default(); 256]);
+        let mut mega_get = Box::new([crate::abi::MegaGetEntry::default(); 256]);
+        let mut priv_brand_cache = Box::new([crate::abi::PrivBrandEntry::default(); 64]);
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
         let ascii_chars_ptr = ascii_chars.as_ptr();
 
@@ -377,6 +385,19 @@ impl Vm {
             map_proto: HeapPtr32::NULL,
             set_proto: HeapPtr32::NULL,
             regexp_proto: HeapPtr32::NULL,
+            dataview_shape_id: 0,
+            mega_get: mega_get.as_mut_ptr(),
+            ctor_proto_shapes: [0; 4],
+            ctor_proto_slots: [0; 4],
+            regexp_fast: core::ptr::null(),
+            num_regexp_fast: 0,
+            fast_array_valid_epoch: 0,
+            to_string_tag_clean_epoch: 0,
+            iter_obj_shape: 0,
+            obj_to_str: [HeapPtr32::NULL; 8],
+            iter_result_shape: 0,
+            promise_proto: HeapPtr32::NULL,
+            priv_brand_cache: priv_brand_cache.as_mut_ptr(),
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -428,6 +449,9 @@ impl Vm {
             state,
             by_val_get,
             by_val_put,
+            mega_get,
+            priv_brand_cache,
+            obj_to_str_atoms: [0; 8],
             modules: Vec::new(),
             active_module: 0,
             host_cap_handler: None,
@@ -454,6 +478,7 @@ impl Vm {
             slow_new_obj_cnt: 0,
             slow_call_cnt: 0,
             slow_budget_cnt: 0,
+            slow_stats: crate::slow_stats::SlowStats::from_env(),
             pause_pending: false,
             nested_overdraw_used: 0,
             nested_overdraw_cap: cfg.nested_overdraw_cap,
@@ -466,6 +491,8 @@ impl Vm {
             iter_result_shape: 0,
             match_props_shape: 0,
             fast_array_iter_epoch: 0,
+            for_in_obj_proto_epoch: u32::MAX,
+            for_in_obj_proto_clean: false,
             construct_targets: Vec::new(),
             prelude_cap_invoked: false,
             fast_array_iter_ok: false,
@@ -603,6 +630,8 @@ impl Vm {
         if self.state.proto_epoch != self.shapes.proto_epoch {
             self.by_val_get.fill(ByValEntry::default());
             self.by_val_put.fill(ByValEntry::default());
+            self.mega_get.fill(crate::abi::MegaGetEntry::default());
+            self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
             self.state.proto_epoch = self.shapes.proto_epoch;
         }
     }
@@ -627,11 +656,22 @@ impl Vm {
         self.state.map_proto = self.roots.intrinsics.map_proto;
         self.state.set_proto = self.roots.intrinsics.set_proto;
         self.state.regexp_proto = self.roots.intrinsics.regexp_proto;
+        self.state.promise_proto = self.roots.intrinsics.promise_proto;
         if self.state.status == DISPATCH_THROW {
             self.state.exception = self.roots.pending_exception;
         }
         self.sync_epoch_and_caches();
         self.state.typeof_strs = self.roots.intrinsics.typeof_strs;
+        self.state.regexp_fast = self.regexps.fast_table.as_ptr();
+        self.state.num_regexp_fast = self.regexps.fast_table.len() as u32;
+        self.state.iter_obj_shape = self.iter_obj_shape;
+        self.state.iter_result_shape = self.iter_result_shape;
+        if self.obj_to_str_atoms[0] != 0 {
+            for i in 0..8 {
+                let a = self.obj_to_str_atoms[i] as usize;
+                self.state.obj_to_str[i] = self.roots.atoms.cells.get(a).copied().unwrap_or(HeapPtr32::NULL);
+            }
+        }
         if let Some(ms) = self.roots.mod_strings.get(self.active_module as usize) {
             self.state.mod_strings = ms.as_ptr();
             self.state.num_mod_strings = ms.len() as u32;
@@ -660,6 +700,45 @@ impl Vm {
     #[inline]
     pub fn try_intern_atom(&mut self, s: &str) -> Result<u32, OutOfMemory> {
         self.roots.atoms.try_intern(&mut self.heap, s)
+    }
+
+    /// Populate the 256-entry megamorphic `GetById` cache from a resolved `PicEntry`.
+    #[inline]
+    pub(crate) fn record_mega_get(&mut self, mod_str_id: u32, e: crate::abi::PicEntry) {
+        if e.shape_id != 0 && (e.shape_id < 0xffffff00 || e.shape_id == crate::abi::SYNTH_SHAPE_STRING) {
+            let mkey = (self.state.cur_module_id << 16) | mod_str_id;
+            let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 255;
+            self.mega_get[h as usize] = crate::abi::MegaGetEntry {
+                shape_id: e.shape_id,
+                mod_key: mkey,
+                aux_u32: e.aux_u32,
+                slot: e.slot,
+                kind_epoch: e.kind_epoch,
+                pad: 0,
+            };
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cache_ctor_proto_shape(&mut self, cl_ptr: HeapPtr32, proto_atom: u32, root_shape: u32) {
+        crate::es2024_wave2::cache_ctor_proto_shape_impl(self, cl_ptr, proto_atom, root_shape);
+    }
+
+    /// Return (and cache in GC-traced `roots.atoms.cells`) a pointer-stable heap string for `atom`.
+    #[inline]
+    pub fn get_atom_str_cell(&mut self, atom: u32) -> Result<HeapPtr32, OutOfMemory> {
+        let idx = atom as usize;
+        if let Some(&p) = self.roots.atoms.cells.get(idx)
+            && !p.is_null()
+        {
+            return Ok(p);
+        }
+        let s = self.roots.atoms.get_str(atom).to_owned();
+        let p = self.alloc_str(&s)?;
+        if idx < self.roots.atoms.cells.len() {
+            self.roots.atoms.cells[idx] = p;
+        }
+        Ok(p)
     }
 
     /// Charge any pending `AtomTable`, `ShapeTable`, and `SymbolTable` growth to `Heap::charge_aux`, latching `DISPATCH_OOM` on failure.
@@ -967,6 +1046,10 @@ impl Vm {
     #[inline]
     pub fn heap_stats(&self) -> ibex_heap::HeapStats {
         self.heap.stats()
+    }
+
+    pub fn format_slow_stats_detail(&self) -> String {
+        self.slow_stats.format_detail(&self.roots.atoms.names)
     }
 
     #[cfg(feature = "intl")]

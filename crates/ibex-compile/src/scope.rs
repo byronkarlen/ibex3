@@ -973,18 +973,11 @@ impl<'a> Analysis<'a> {
             let ref_fn = self.owner(node.scope_id());
             arg_refs.push((ref_fn, target_fn));
         }
-        if arg_refs.is_empty() && !self.shared_args_state {
+        if arg_refs.is_empty() {
             return Ok(());
         }
-        self.uses_arguments = true;
-        if !self.shared_args_state {
-            let prep_id = self.push_helper_unit(Unit::ArgsPrepare);
-            self.args_prepare_fn = Some(prep_id);
-        }
-        self.add_synth(SynthId::ArgsState, 0, false);
-        self.atoms
-            .extend(["Function", "prototype", "call", "apply", "Reflect"].map(str::to_string));
-
+        // Capture `arguments` directly from `CallFrame` (`NewRestArray` + `FUNC_FLAG_NEEDS_ARGC`)
+        // without activating module-wide `ArgsState` caller-side tracking.
         for (ref_fn, target_fn) in arg_refs {
             self.fns_using_arguments.insert(target_fn);
             self.fn_arguments_target.insert(ref_fn, target_fn);
@@ -996,65 +989,6 @@ impl<'a> Analysis<'a> {
                 self.synth_cells.insert(synth);
                 self.capture_synth(ref_fn, synth);
             }
-        }
-        let mut targets: Vec<u16> = self.fns_using_arguments.iter().copied().collect();
-        targets.sort_unstable();
-        for fn_id in targets {
-            let mut parent = self.parent_function(fn_id).unwrap_or(0);
-            if let Some(info) = self.resumable.get(&parent) {
-                parent = info.driver_id;
-            }
-            let self_synth = SynthId::SelfClosure(fn_id);
-            self.add_synth(self_synth, parent, true);
-            let uvs = &mut self.synth_upvalues[fn_id as usize];
-            if !uvs.contains(&self_synth) {
-                uvs.push(self_synth);
-            }
-            self.capture_synth(fn_id, SynthId::ArgsState);
-        }
-        // Any function containing a CallExpression or NewExpression needs ArgsState.
-        let mut callers = HashSet::new();
-        for node in nodes.iter() {
-            if matches!(
-                node.kind(),
-                AstKind::CallExpression(_)
-                    | AstKind::NewExpression(_)
-                    | AstKind::JSXElement(_)
-                    | AstKind::JSXFragment(_)
-            ) {
-                callers.insert(self.owner(node.scope_id()));
-            }
-        }
-        let mut callers: Vec<u16> = callers.into_iter().collect();
-        callers.sort_unstable();
-        for caller in callers {
-            if caller != 0 {
-                self.capture_synth(caller, SynthId::ArgsState);
-            }
-        }
-        // Implicit derived constructors forward arguments when uses_arguments is active.
-        let derived_empty_ctors: Vec<(u16, u16)> = self
-            .functions
-            .iter()
-            .enumerate()
-            .filter_map(|(id, unit)| match unit {
-                Unit::DerivedEmptyConstructor(cid) => Some((id as u16, *cid)),
-                _ => None,
-            })
-            .collect();
-        for (fn_id, cid) in derived_empty_ctors {
-            self.fns_using_arguments.insert(fn_id);
-            self.fn_arguments_target.insert(fn_id, fn_id);
-            let arg_synth = SynthId::FnArguments(fn_id);
-            self.add_synth(arg_synth, fn_id, false);
-            let mut parent = self.classes[cid as usize].owner_fn;
-            if let Some(info) = self.resumable.get(&parent) {
-                parent = info.driver_id;
-            }
-            let self_synth = SynthId::SelfClosure(fn_id);
-            self.add_synth(self_synth, parent, true);
-            self.synth_upvalues[fn_id as usize].push(self_synth);
-            self.capture_synth(fn_id, SynthId::ArgsState);
         }
         Ok(())
     }

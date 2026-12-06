@@ -1185,15 +1185,18 @@ fn push_kv_item(
     vm: &mut Vm,
     arr_root: usize,
     mode: u8,
+    key_atom: Option<u32>,
     key_name: &str,
     val: Value,
 ) -> Result<(), Value> {
     let vr = vm.push_root(val);
     let item = match mode {
         0 => {
-            let sp = vm
-                .alloc_str(key_name)
-                .map_err(|_| vm.make_range_error("oom"))?;
+            let sp = match key_atom {
+                Some(a) => vm.get_atom_str_cell(a),
+                None => vm.alloc_str(key_name),
+            }
+            .map_err(|_| vm.make_range_error("oom"))?;
             Value::from_string(sp)
         }
         1 => vm.root_at(vr),
@@ -1201,9 +1204,11 @@ fn push_kv_item(
             let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
                 .map_err(|_| vm.make_range_error("oom"))?;
             let pr = vm.push_root(Value::from_object(pair));
-            let sp = vm
-                .alloc_str(key_name)
-                .map_err(|_| vm.make_range_error("oom"))?;
+            let sp = match key_atom {
+                Some(a) => vm.get_atom_str_cell(a),
+                None => vm.alloc_str(key_name),
+            }
+            .map_err(|_| vm.make_range_error("oom"))?;
             let p_live = vm.root_at(pr).as_ptr().unwrap();
             let _ = array_push(vm, p_live, Value::from_string(sp));
             let p_live = vm.root_at(pr).as_ptr().unwrap();
@@ -1249,7 +1254,7 @@ pub fn builtin_object_keys_values_entries(
             } else {
                 Value::UNDEFINED
             };
-            push_kv_item(vm, arr_r, mode, &i.to_string(), v)?;
+            push_kv_item(vm, arr_r, mode, None, &i.to_string(), v)?;
         }
         let res = vm.root_at(arr_r);
         vm.pop_roots(saved);
@@ -1274,7 +1279,7 @@ pub fn builtin_object_keys_values_entries(
                         let s = crate::es2024_ops::boxed_string_index(vm, vm.root_at(saved), i).unwrap();
                         crate::es2024_ops::boxed_string_get_index(vm, s, i as usize)?
                     } else { Value::UNDEFINED };
-                    push_kv_item(vm, arr_r, mode, &i.to_string(), val)?;
+                    push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
                 }
             }
             let obj_live = vm.root_at(saved).as_ptr().unwrap();
@@ -1286,7 +1291,6 @@ pub fn builtin_object_keys_values_entries(
                 {
                     continue;
                 }
-                let name = vm.roots.atoms.get_str(atom).to_owned();
                 let val = if mode != 0 {
                     // ES2024 §7.3.23 EnumerableOwnPropertyNames: re-check live descriptor (a prior getter may delete or hide this key).
                     let obj_v = vm.root_at(saved);
@@ -1302,7 +1306,7 @@ pub fn builtin_object_keys_values_entries(
                 } else {
                     Value::UNDEFINED
                 };
-                push_kv_item(vm, arr_r, mode, &name, val)?;
+                push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
             }
         }
         Some(CellKind::Array) => {
@@ -1317,7 +1321,7 @@ pub fn builtin_object_keys_values_entries(
                 } else {
                     Value::UNDEFINED
                 };
-                push_kv_item(vm, arr_r, mode, &i.to_string(), val)?;
+                push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
             }
             let props = unsafe {
                 (*(vm.heap.ptr_to_raw(vm.root_at(saved).as_ptr().unwrap()) as *const ArrayCell))
@@ -1332,7 +1336,6 @@ pub fn builtin_object_keys_values_entries(
                     {
                         continue;
                     }
-                    let name = vm.roots.atoms.get_str(atom).to_owned();
                     let val = if mode != 0 {
                         let arr_v = vm.root_at(saved);
                         let p_live = unsafe {
@@ -1343,7 +1346,7 @@ pub fn builtin_object_keys_values_entries(
                     } else {
                         Value::UNDEFINED
                     };
-                    push_kv_item(vm, arr_r, mode, &name, val)?;
+                    push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
                 }
             }
         }
@@ -1355,7 +1358,7 @@ pub fn builtin_object_keys_values_entries(
                 } else {
                     Value::UNDEFINED
                 };
-                push_kv_item(vm, arr_r, mode, &i.to_string(), val)?;
+                push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
             }
         }
         Some(CellKind::Closure | CellKind::NativeFn) => {
@@ -1374,7 +1377,6 @@ pub fn builtin_object_keys_values_entries(
                     {
                         continue;
                     }
-                    let name = vm.roots.atoms.get_str(atom).to_owned();
                     let val = if mode != 0 {
                         let fn_v = vm.root_at(saved);
                         let p_live = if is_cl {
@@ -1392,7 +1394,7 @@ pub fn builtin_object_keys_values_entries(
                     } else {
                         Value::UNDEFINED
                     };
-                    push_kv_item(vm, arr_r, mode, &name, val)?;
+                    push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
                 }
             }
         }

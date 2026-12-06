@@ -311,26 +311,9 @@ impl<'a> Graph<'a> {
             .collect::<Result<Vec<_>>>()?;
         validate_graph(&self.files, &meta)?;
 
-        // 2. Detect whether any module references unresolved `arguments`.
-        let any_uses_arguments = self.files.iter().any(|file| {
-            let scoping = file.semantic.scoping();
-            file.semantic.nodes().iter().any(|n| {
-                if let AstKind::IdentifierReference(id) = n.kind()
-                    && id.name == "arguments"
-                    && id
-                        .reference_id
-                        .get()
-                        .and_then(|r| scoping.get_reference(r).symbol_id())
-                        .is_none()
-                {
-                    scoping.scope_ancestors(n.scope_id()).any(|s| {
-                        scoping.scope_flags(s).is_function() && !scoping.scope_flags(s).is_arrow()
-                    })
-                } else {
-                    false
-                }
-            })
-        });
+        // 2. Arguments are captured directly from `CallFrame` (`NewRestArray` + `FUNC_FLAG_NEEDS_ARGC`),
+        // so bundled modules do not need a shared `ArgsState` side-channel.
+        let any_uses_arguments = false;
 
         // 2b. Propagate async-module status across the static dependency DAG.
         let mut is_async: Vec<bool> = self.files.iter().map(|f| f.has_own_tla).collect();

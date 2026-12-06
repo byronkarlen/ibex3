@@ -764,51 +764,28 @@ pub fn dispatch_es2024(
                 true,
             );
             // Install strict-mode non-configurable %ThrowTypeError% accessor for `callee`
-            // reusing Function.prototype's shared %ThrowTypeError% singleton (from `caller` getter).
-            let fp = Value::from_object(scope.vm_ref().roots.intrinsics.function_proto);
-            let k_caller = scope
-                .vm()
-                .alloc_ascii(b"caller")
-                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-            let tte_desc = builtin_get_own_property_descriptor(
-                scope.vm(),
-                fp,
-                Value::from_string(k_caller),
-            )?;
-            if tte_desc.is_object() {
-                let h_td = scope.root(tte_desc);
-                let a_get = scope.vm().roots.atoms.intern("get");
-                let tte_fn = get_prop_result(scope.vm(), tte_desc, a_get, None)?;
-                let h_tte = scope.root(tte_fn);
-                let _ = h_td;
-                let op = scope.vm_ref().roots.intrinsics.object_proto;
-                let cdesc = alloc_object_with_proto(scope.vm(), op, 4)
-                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-                let h_cd = scope.root(Value::from_object(cdesc));
-                let a_set = scope.vm().roots.atoms.intern("set");
-                let a_e = scope.vm().roots.atoms.intern("enumerable");
-                let a_c = scope.vm().roots.atoms.intern("configurable");
-                let dp = scope.get_ptr(h_cd);
-                let tf = scope.get(h_tte);
-                let _ = put_own_prop_unchecked(scope.vm(), dp, a_get, tf);
-                let dp = scope.get_ptr(h_cd);
-                let tf = scope.get(h_tte);
-                let _ = put_own_prop_unchecked(scope.vm(), dp, a_set, tf);
-                let dp = scope.get_ptr(h_cd);
-                let _ = put_own_prop_unchecked(scope.vm(), dp, a_e, Value::FALSE);
-                let dp = scope.get_ptr(h_cd);
-                let _ = put_own_prop_unchecked(scope.vm(), dp, a_c, Value::FALSE);
-                let k_cal = scope
-                    .vm()
-                    .alloc_ascii(b"callee")
-                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-                let ov = scope.get(h_obj);
-                let dv = scope.get(h_cd);
-                let _ = crate::descriptor::builtin_define_property(
+            // directly from Function.prototype's own `caller` accessor slot (zero temp objects/strings!).
+            let fp_ptr = scope.vm_ref().roots.intrinsics.function_proto;
+            let a_caller = scope.vm().roots.atoms.intern("caller");
+            let fp_sh = unsafe {
+                (*(scope.vm_ref().heap.ptr_to_raw(fp_ptr) as *const ibex_heap::ObjectCell))
+                    .header
+                    .extra
+            };
+            if let Some(cdesc) = scope.vm_ref().shapes.lookup(fp_sh, a_caller)
+                && (cdesc.attrs & crate::shape::PROP_ACCESSOR) != 0
+            {
+                let pair_val = crate::object::read_own_slot(scope.vm_ref(), fp_ptr, cdesc.slot);
+                let h_pair = scope.root(pair_val);
+                let a_callee = scope.vm().roots.atoms.intern("callee");
+                let op_p = scope.get_ptr(h_obj);
+                let pv = scope.get(h_pair);
+                let _ = crate::object::put_own_prop_with_attrs(
                     scope.vm(),
-                    ov,
-                    Value::from_string(k_cal),
-                    dv,
+                    op_p,
+                    a_callee,
+                    pv,
+                    crate::shape::PROP_ACCESSOR,
                 );
             }
             let a_args = scope.vm().roots.atoms.intern(ARGUMENTS_TAG_KEY);

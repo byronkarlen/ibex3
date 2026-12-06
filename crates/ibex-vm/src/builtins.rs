@@ -348,6 +348,7 @@ pub fn call_builtin(
         BuiltinId::StringSubstring => {
             crate::string_ops::string_slice(vm, this_val, arg0, arg1, false)
         }
+        BuiltinId::StringSubstr => crate::string_ops::string_substr(vm, this_val, arg0, arg1),
         BuiltinId::StringIndexOf => {
             crate::string_es2024::builtin_string_index_of(vm, this_val, arg0, arg1)
         }

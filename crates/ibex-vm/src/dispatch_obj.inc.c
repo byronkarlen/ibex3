@@ -62,7 +62,16 @@
                     if (e[1].shape_id == sh) e += 1;
                     else if (e[2].shape_id == sh) e += 2;
                     else if (e[3].shape_id == sh) e += 3;
-                    else goto L_get_by_id_slow;
+                    else {
+                        if (e[3].shape_id != 0u) {
+                            uint64_t mv;
+                            if (ibex_try_mega_get(vm, cage, obj, meta, sh, rd_u16(ip + 3), &mv)) {
+                                regs[dst] = mv;
+                                NEXT_AT(ip + OP_LEN_GET_BY_ID);
+                            }
+                        }
+                        goto L_get_by_id_slow;
+                    }
                 }
                 uint32_t ke = e->kind_epoch;
                 uint32_t kind = ke & 0xffu;
@@ -92,6 +101,16 @@
                 } else if (kind == PIC_ABSENT && (ke >> 8) == vm->proto_epoch) {
                     regs[dst] = ETAG_UNDEFINED;
                     NEXT_AT(ip + OP_LEN_GET_BY_ID);
+                } else if (kind == PIC_DATAVIEW_BYTE_LEN && (ke >> 8) == vm->proto_epoch
+                    && __builtin_expect((meta >> 16) >= 3u, 1)) {
+                    uint32_t sv0, sv2; memcpy(&sv0, obj + 16, 4); memcpy(&sv2, obj + 24, 4);
+                    if (__builtin_expect((sv0 & STAG_MASK) == STAG_OBJECT, 1)) {
+                        const uint8_t *ab_dp; memcpy(&ab_dp, cage + (sv0 & ~7u) + 16, sizeof(ab_dp));
+                        if (__builtin_expect(ab_dp != NULL, 1)) {
+                            regs[dst] = unpack_sv(cage, sv2);
+                            NEXT_AT(ip + OP_LEN_GET_BY_ID);
+                        }
+                    }
                 }
             } else {
                 uint32_t ck = meta & 0xffu;
@@ -117,6 +136,11 @@
                     memcpy(&proto, obj + 8, 4);
                     memcpy(&props, obj + 24, 4);
                     if (props == 0u && proto == vm->regexp_proto) synth = SYNTH_SHAPE_REGEXP;
+                } else if (ck == CELL_PROMISE) {
+                    uint32_t proto, props;
+                    memcpy(&proto, obj + 8, 4);
+                    memcpy(&props, obj + 20, 4);
+                    if (props == 0u && proto == vm->promise_proto) synth = SYNTH_SHAPE_PROMISE;
                 } else if (ck == CELL_NATIVE_FN || ck == CELL_CLOSURE) {
                     uint32_t proto, props;
                     memcpy(&proto, obj + 8, 4);
@@ -130,14 +154,16 @@
                         synth = SYNTH_SHAPE_FUNCTION;
                     }
                 }
-                if (synth && inline_pic_get_proto_synth(vm, cage, synth, &ics[ip[5]], &sv_val)) {
+                if (synth && inline_pic_get_synth_cell(vm, cage, obj, ohdr, synth, &ics[ip[5]], &sv_val)) {
                     regs[dst] = sv_val;
                     NEXT_AT(ip + OP_LEN_GET_BY_ID);
                 }
             }
         } else if ((ov & PTAG_MASK) == PTAG_STRING) {
             uint64_t sv_val;
-            if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, &ics[ip[5]], &sv_val)) {
+            if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, &ics[ip[5]], &sv_val)
+                || (ics[ip[5]].entries[3].shape_id != 0u
+                    && ibex_try_mega_get(vm, cage, NULL, 0u, SYNTH_SHAPE_STRING, rd_u16(ip + 3), &sv_val))) {
                 regs[dst] = sv_val;
                 NEXT_AT(ip + OP_LEN_GET_BY_ID);
             }
@@ -187,6 +213,32 @@
                     memcpy(obj2 + 4, &new_sh, 4);
                     check_write_barrier(vm, cage, obj_off, sv);
                     NEXT_AT(ip + OP_LEN_PUT_BY_ID);
+                } else if (kind == PIC_OWN_OVERFLOW && __builtin_expect((meta >> 16) == e->aux_u32, 1)) {
+                    uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
+                    if (__builtin_expect(ov_off != 0u, 1)) {
+                        uint32_t ov_cap; memcpy(&ov_cap, cage + ov_off + 4, 4);
+                        if (__builtin_expect(sl < ov_cap, 1)) {
+                            uint32_t sv = pack_sv(vm, fp, &cage, vv);
+                            if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
+                            obj_off = (uint32_t)regs[obj_r];
+                            memcpy(&ov_off, cage + obj_off + 8, 4);
+                            memcpy(cage + ov_off + 16 + sl * 4u, &sv, 4);
+                            check_write_barrier(vm, cage, ov_off, sv);
+                            NEXT_AT(ip + OP_LEN_PUT_BY_ID);
+                        }
+                    }
+                }
+            } else if ((meta & 0xffu) == CELL_REGEXP && (meta & FLAG_FROZEN) == 0u) {
+                uint32_t rprops; memcpy(&rprops, obj + 24, 4);
+                const PicEntry *e = ics[ip[5]].entries;
+                if (rprops == 0u && e->shape_id == SYNTH_SHAPE_REGEXP
+                    && (e->kind_epoch & 0xffu) == PIC_REGEXP_LAST_INDEX) {
+                    uint32_t sv;
+                    if (pack_sv_noalloc(vv, &sv)) {
+                        memcpy(obj + 20, &sv, 4);
+                        check_write_barrier(vm, cage, obj_off, sv);
+                        NEXT_AT(ip + OP_LEN_PUT_BY_ID);
+                    }
                 }
             }
         }
@@ -241,35 +293,10 @@
                             NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                         }
                     }
-                } else if (kind == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {
-                    uint32_t ab_off; memcpy(&ab_off, obj + 8, 4);
-                    uint8_t *dp; memcpy(&dp, obj + 24, sizeof(dp));
-                    if (dp == NULL || ab_off == 0u) goto L_get_by_val_slow;
-                    uint8_t *ab = cage + ab_off;
-                    uint32_t ab_meta; memcpy(&ab_meta, ab, 4);
-                    uint8_t *ab_dp; memcpy(&ab_dp, ab + 16, sizeof(ab_dp));
-                    if (ab_dp == NULL || (ab_meta & FLAG_AB_RESIZABLE) != 0u) goto L_get_by_val_slow;
-                    uint16_t tk = (uint16_t)(meta >> 16);
-                    if (__builtin_expect(tk == 0u, 1)) {
-                        double dv = (double)dp[idx];
-                        uint64_t u; memcpy(&u, &dv, 8);
-                        regs[dst] = u;
-                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
-                    } else if (tk == 5u) {
-                        int32_t iv; memcpy(&iv, dp + (size_t)idx * 4u, 4);
-                        double dv = (double)iv;
-                        uint64_t u; memcpy(&u, &dv, 8);
-                        regs[dst] = u;
-                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
-                    } else if (tk == 6u) {
-                        uint32_t uv; memcpy(&uv, dp + (size_t)idx * 4u, 4);
-                        double dv = (double)uv;
-                        uint64_t u; memcpy(&u, &dv, 8);
-                        regs[dst] = u;
-                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
-                    } else if (tk == 8u) {
-                        double dv; memcpy(&dv, dp + (size_t)idx * 8u, 8);
-                        regs[dst] = f64_to_u64(dv);
+                } else if (kind == CELL_TYPED_ARRAY) {
+                    uint64_t tv;
+                    if (__builtin_expect(inline_ta_get(cage, obj, meta, idx, &tv), 1)) {
+                        regs[dst] = tv;
                         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     }
                 }
@@ -293,7 +320,7 @@
             if (__builtin_expect(idx < slen, 1)) {
                 const uint8_t *sdata;
                 uint32_t sbytes;
-                if (__builtin_expect(str_raw_view(sc, smeta, &sdata, &sbytes), 1)) {
+                if (__builtin_expect(str_raw_view(cage, sc, smeta, &sdata, &sbytes), 1)) {
                     uint16_t cu;
                     if ((smeta & FLAG_TWO_BYTE) == 0u) {
                         cu = sdata[idx];
@@ -318,7 +345,7 @@
             if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
                 uint32_t sh; memcpy(&sh, obj + 4, 4);
                 uint32_t kptr = (uint32_t)kv;
-                uint32_t h = ((sh * 2654435761u) ^ (kptr * 40503u)) & 63u;
+                uint32_t h = ((sh * 2654435761u) ^ (kptr * 40503u)) & 255u;
                 ByValEntry *be = &vm->by_val_get[h];
                 if (__builtin_expect(be->shape_id == sh && be->key_str == kptr, 1)) {
                     uint32_t slot = be->slot_kind & 0x00ffffffu;
@@ -359,30 +386,8 @@
             uint32_t len = (uint32_t)(hdr >> 32);
             if (__builtin_expect(idx < len, 1)) {
                 uint32_t kind = meta & 0xffu;
-                if (kind == CELL_TYPED_ARRAY && (meta & (FLAG_FROZEN | FLAG_TA_AUTO_LEN)) == 0u && vv < FIRST_TAG_BITS) {
-                    uint32_t ab_off; memcpy(&ab_off, obj + 8, 4);
-                    uint8_t *dp; memcpy(&dp, obj + 24, sizeof(dp));
-                    if (dp == NULL || ab_off == 0u) goto L_put_by_val_slow;
-                    uint8_t *ab = cage + ab_off;
-                    uint32_t ab_meta; memcpy(&ab_meta, ab, 4);
-                    uint8_t *ab_dp; memcpy(&ab_dp, ab + 16, sizeof(ab_dp));
-                    if (ab_dp == NULL || (ab_meta & FLAG_AB_RESIZABLE) != 0u) goto L_put_by_val_slow;
-                    uint16_t tk = (uint16_t)(meta >> 16);
-                    double dv = u64_to_f64(vv);
-                    if (tk == 0u) {
-                        int32_t iv = js_to_i32(dv);
-                        dp[idx] = (uint8_t)iv;
-                        NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
-                    } else if (tk == 6u) {
-                        uint32_t uv = (uint32_t)js_to_i32(dv);
-                        memcpy(dp + (size_t)idx * 4u, &uv, 4);
-                        NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
-                    } else if (tk == 5u) {
-                        int32_t iv = js_to_i32(dv);
-                        memcpy(dp + (size_t)idx * 4u, &iv, 4);
-                        NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
-                    } else if (tk == 8u) {
-                        memcpy(dp + (size_t)idx * 8u, &dv, 8);
+                if (kind == CELL_TYPED_ARRAY) {
+                    if (__builtin_expect(inline_ta_put(cage, obj, meta, idx, vv), 1)) {
                         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                     }
                 } else if (kind == CELL_ARRAY && (meta & FLAG_FROZEN) == 0u) {
@@ -422,7 +427,7 @@
             if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
                 uint32_t sh; memcpy(&sh, obj + 4, 4);
                 uint32_t kptr = (uint32_t)kv;
-                uint32_t h = ((sh * 2654435761u) ^ (kptr * 40503u)) & 63u;
+                uint32_t h = ((sh * 2654435761u) ^ (kptr * 40503u)) & 255u;
                 ByValEntry *be = &vm->by_val_put[h];
                 if (__builtin_expect(be->shape_id == sh && be->key_str == kptr, 1)) {
                     uint32_t sk = be->slot_kind;

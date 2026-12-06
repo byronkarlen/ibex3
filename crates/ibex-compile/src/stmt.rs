@@ -988,63 +988,7 @@ impl<'a> Lower<'_, '_, 'a> {
 
     fn enumerable_keys(&mut self, object: u8) -> Result<u8> {
         let keys = self.alloc()?;
-        self.emit_u16(Opcode::NewArray, keys, 0);
-        let mark = self.mark();
-        let builtin = self.alloc()?;
-        self.get_global(builtin, "Object")?;
-        let current = self.alloc()?;
-        self.mov(current, object);
-        let seen = self.alloc()?;
-        let null = self.alloc()?;
-        self.emit(Opcode::LoadNull, &[null]);
-        self.emit(Opcode::NewObjectWithProto, &[seen, null, 4]);
-        let names_method = self.alloc()?;
-        self.get_id(names_method, builtin, "getOwnPropertyNames")?;
-        let descriptor_method = self.alloc()?;
-        self.get_id(descriptor_method, builtin, "getOwnPropertyDescriptor")?;
-        let prototype_method = self.alloc()?;
-        self.get_id(prototype_method, builtin, "getPrototypeOf")?;
-        let names = self.alloc()?;
-        let length = self.alloc()?;
-        let index = self.alloc()?;
-        let property = self.alloc()?;
-        let descriptor = self.alloc()?;
-        let flag = self.alloc()?;
-        let prototype = self.ir.label();
-        let body = self.ir.label();
-        let step = self.ir.label();
-        let next_prototype = self.ir.label();
-        let end = self.ir.label();
-        self.ir.bind(prototype);
-        self.branch_nullish(current, end)?;
-        self.call_registers(names, names_method, Some(builtin), &[current])?;
-        self.emit(Opcode::GetLength, &[length, names]);
-        self.number(index, 0.0)?;
-        self.ir.branch(Opcode::JLessN, &[index, length], body);
-        self.ir.jump(next_prototype);
-        self.ir.bind(body);
-        self.emit(Opcode::GetByVal, &[property, names, index]);
-        self.emit(Opcode::GetByVal, &[flag, seen, property]);
-        self.ir.branch(Opcode::JTrue, &[flag], step);
-        self.call_registers(
-            descriptor,
-            descriptor_method,
-            Some(builtin),
-            &[current, property],
-        )?;
-        self.branch_nullish(descriptor, step)?;
-        self.emit(Opcode::LoadTrue, &[flag]);
-        self.emit(Opcode::PutByVal, &[seen, property, flag]);
-        self.get_id(flag, descriptor, "enumerable")?;
-        self.ir.branch(Opcode::JFalse, &[flag], step);
-        self.emit(Opcode::ArrayPush, &[keys, property]);
-        self.ir.bind(step);
-        self.ir.branch(Opcode::IncAndJLessN, &[index, length], body);
-        self.ir.bind(next_prototype);
-        self.call_registers(current, prototype_method, Some(builtin), &[current])?;
-        self.ir.jump(prototype);
-        self.ir.bind(end);
-        self.release(mark);
+        self.call_builtin(keys, 568, &[object])?;
         Ok(keys)
     }
 }

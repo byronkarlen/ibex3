@@ -478,6 +478,8 @@ pub enum BuiltinId {
     CacheTemplateObject = 565,
     WebApi = 566,
     ArrayBufferProtoOp = 567,
+    ForInKeys = 568,
+    StringSubstr = 569,
 }
 
 impl BuiltinId {
@@ -935,6 +937,8 @@ impl BuiltinId {
             565 => Self::CacheTemplateObject,
             566 => Self::WebApi,
             567 => Self::ArrayBufferProtoOp,
+            568 => Self::ForInKeys,
+            569 => Self::StringSubstr,
             _ => Self::Noop,
         }
     }
@@ -1165,6 +1169,7 @@ impl BuiltinId {
             | Self::ArrayToSpliced
             | Self::StringSlice
             | Self::StringSubstring
+            | Self::StringSubstr
             | Self::StringSplit
             | Self::StringReplace
             | Self::StringReplaceAll

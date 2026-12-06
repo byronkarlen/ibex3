@@ -59,6 +59,7 @@ fn generate_isa_header() -> String {
 
 fn main() {
     println!("cargo:rerun-if-changed=src/dispatch.c");
+    println!("cargo:rerun-if-changed=src/dispatch_native.c");
     println!("cargo:rerun-if-changed=src/dispatch_arith.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_obj.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_call.inc.c");
@@ -81,6 +82,7 @@ fn main() {
 
     let mut build = cc::Build::new();
     build.file("src/dispatch.c");
+    build.file("src/dispatch_native.c");
     build.include(&out_dir);
     build.flag_if_supported("-O3");
     build.flag_if_supported("-ffp-contract=off");

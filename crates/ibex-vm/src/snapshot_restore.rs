@@ -174,8 +174,10 @@ pub fn restore_snapshot(bytes: &[u8], config: VmConfig) -> Result<Vm, VmError> {
         } else {
             Box::new([])
         };
+        let used_len = data.len();
         externals.push(ExternalPayload {
             data,
+            used_len,
             marked: live,
             live,
         });

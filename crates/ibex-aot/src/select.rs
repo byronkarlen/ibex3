@@ -149,27 +149,36 @@ pub fn load_selection_manifest(path: &Path) -> Result<SelectionManifest, String>
         .map_err(|e| format!("invalid AOT selection manifest {}: {e}", path.display()))
 }
 
-/// Automatically select loop-bearing compute kernels from an `.ibc` module for selective AOT,
-/// leaving cold/OO glue functions in bytecode to avoid binary bloat and L1i pressure.
+/// Automatically select loop-bearing compute kernels and their hot helper callees from an
+/// `.ibc` module for selective AOT, leaving cold OO/setup glue in bytecode to avoid bloat.
 pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
-    use crate::analyze::{DecodedOp, analyze_function};
+    use crate::analyze::{DecodedOp, analyze_function, is_aot_eligible};
     let view = verify_module_header(ibc).map_err(|e| format!("invalid .ibc: {e}"))?;
-    let mut scored: Vec<(u64, u32)> = Vec::new();
-    for fn_id in 0..view.header.num_functions {
-        let fa = analyze_function(&view, fn_id)?;
-        if fn_id == view.header.entry_func && !fa.has_loops {
+    let nf = view.header.num_functions as usize;
+    let mut fas = Vec::with_capacity(nf);
+    let mut names = Vec::with_capacity(nf);
+    for fn_id in 0..nf {
+        let meta = view
+            .function_meta(fn_id as u32)
+            .ok_or_else(|| format!("missing meta for fn#{fn_id}"))?;
+        let name = view
+            .string_entry(meta.name_str)
+            .map(|s| String::from_utf8_lossy(s.raw).into_owned())
+            .unwrap_or_default();
+        fas.push(analyze_function(&view, fn_id as u32)?);
+        names.push(name);
+    }
+
+    let mut base_scores = vec![0u64; nf];
+    let mut seed_fns: BTreeSet<usize> = BTreeSet::new();
+    for (fn_id, fa) in fas.iter().enumerate() {
+        if !is_aot_eligible(fa) {
             continue;
         }
-        if !fa.has_loops && !fa.is_pure_leaf {
+        if fn_id as u32 == view.header.entry_func && !fa.has_loops {
             continue;
         }
-        if fa.counted_loops.is_empty() && fa.meta.code_len > 4096 {
-            continue;
-        }
-        let mut score = (fa.counted_loops.len() as u64) * 1000;
-        if fa.has_loops {
-            score += 200;
-        }
+        let mut compute = 0u64;
         for inst in &fa.insts {
             if matches!(
                 inst.op,
@@ -184,16 +193,84 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::GetByVal { .. }
                     | DecodedOp::PutByVal { .. }
             ) {
-                score += 10;
+                compute += 10;
             }
         }
-        if score > 0 {
-            scored.push((score, fn_id));
+        if fa.has_loops {
+            let s = (fa.counted_loops.len() as u64) * 1000 + 200 + compute;
+            base_scores[fn_id] = s;
+            seed_fns.insert(fn_id);
+        } else if fa.is_pure_leaf && compute > 0 && fa.meta.code_len <= 1024 {
+            base_scores[fn_id] = compute;
         }
     }
+
+    // 2-hop call-graph expansion from loop-bearing functions: pull in small helper functions
+    // and methods referenced by name or direct closure creation inside loops (eliminates
+    // AOT<->interpreter trampoline overhead on OO/codec kernels like richards & fflate).
+    let mut frontier = seed_fns.clone();
+    let mut visited = seed_fns;
+    for hop in 0..2u64 {
+        let mut called_names: BTreeSet<String> = BTreeSet::new();
+        let mut direct_ids: BTreeSet<usize> = BTreeSet::new();
+        for &fid in &frontier {
+            for inst in &fas[fid].insts {
+                match inst.op {
+                    DecodedOp::GetById { atom, .. }
+                    | DecodedOp::CallProp0 { atom, .. }
+                    | DecodedOp::GetGlobalById { atom, .. } => {
+                        if let Some(se) = view.string_entry(u32::from(atom)) {
+                            let s = String::from_utf8_lossy(se.raw);
+                            if !s.is_empty() {
+                                called_names.insert(s.into_owned());
+                            }
+                        }
+                    }
+                    DecodedOp::NewClosure { fn_id, .. } | DecodedOp::NewClosure1 { fn_id, .. } => {
+                        direct_ids.insert(fn_id as usize);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut next_frontier = BTreeSet::new();
+        for (fn_id, fa) in fas.iter().enumerate() {
+            if visited.contains(&fn_id)
+                || fn_id as u32 == view.header.entry_func
+                || !is_aot_eligible(fa)
+                || fa.meta.code_len > 1024
+            {
+                continue;
+            }
+            let n = &names[fn_id];
+            if direct_ids.contains(&fn_id) || (!n.is_empty() && called_names.contains(n)) {
+                let bonus = if hop == 0 { 120 } else { 60 };
+                base_scores[fn_id] = base_scores[fn_id].max(bonus);
+                visited.insert(fn_id);
+                next_frontier.insert(fn_id);
+            }
+        }
+        frontier = next_frontier;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+
+    let mut scored: Vec<(u64, u32)> = base_scores
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, s)| s > 0)
+        .map(|(id, s)| (s, id as u32))
+        .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut manifest = SelectionManifest::default();
-    for (score, fn_id) in scored.into_iter().take(24) {
+    let mut total_bc = 0u64;
+    for (score, fn_id) in scored.into_iter().take(48) {
+        let bc = fas[fn_id as usize].meta.code_len as u64;
+        if total_bc > 0 && total_bc + bc > 16_384 {
+            continue;
+        }
+        total_bc += bc;
         manifest.weights.insert(format!("fn#{fn_id}"), score);
     }
     Ok(manifest)

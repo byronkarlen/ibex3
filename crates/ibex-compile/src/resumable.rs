@@ -353,11 +353,8 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 if params.rest.is_some() {
                     let rest_reg = self.synth_locals[&SynthId::AsyncRawRest(self.id)];
-                    let count = self.num_params - params.items.len() as u16;
-                    self.emit_u16(Opcode::NewArray, rest_reg, count);
-                    for index in params.items.len()..self.num_params as usize {
-                        self.emit(Opcode::ArrayPush, &[rest_reg, index as u8]);
-                    }
+                    let src = self.rest_reg.expect("rest_reg allocated in Lower::new");
+                    self.mov(rest_reg, src);
                 }
             } else {
                 for (index, param) in params.items.iter().enumerate() {
@@ -369,15 +366,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.release(mark);
                 }
                 if let Some(rest) = &params.rest {
-                    let array = self.alloc()?;
-                    self.emit_u16(
-                        Opcode::NewArray,
-                        array,
-                        self.num_params - params.items.len() as u16,
-                    );
-                    for index in params.items.len()..self.num_params as usize {
-                        self.emit(Opcode::ArrayPush, &[array, index as u8]);
-                    }
+                    let array = self.rest_reg.expect("rest_reg allocated in Lower::new");
                     self.bind_pattern(&rest.rest.argument, array)?;
                     self.release(mark);
                 }

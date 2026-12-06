@@ -689,28 +689,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
 
         let num_mods = live_nodes.len();
         let has_cjs = live_nodes.iter().any(|n| n.format == ModuleFormat::Cjs);
-        let any_uses_arguments = live_nodes.iter().any(|n| {
-            let Some(sem) = &n.semantic else {
-                return false;
-            };
-            let scoping = sem.scoping();
-            sem.nodes().iter().any(|node| {
-                if let AstKind::IdentifierReference(id) = node.kind()
-                    && id.name == "arguments"
-                    && id
-                        .reference_id
-                        .get()
-                        .and_then(|r| scoping.get_reference(r).symbol_id())
-                        .is_none()
-                {
-                    scoping.scope_ancestors(node.scope_id()).any(|s| {
-                        scoping.scope_flags(s).is_function() && !scoping.scope_flags(s).is_arrow()
-                    })
-                } else {
-                    false
-                }
-            })
-        });
+        let any_uses_arguments = false;
 
         let mut is_async: Vec<bool> = live_nodes.iter().map(|n| n.has_own_tla).collect();
         let mut changed = true;

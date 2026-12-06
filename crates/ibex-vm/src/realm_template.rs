@@ -590,13 +590,19 @@ impl Vm {
             .externals
             .iter()
             .map(|slot| match slot {
-                Some(bytes) => ExternalPayload {
-                    data: bytes.clone().into_boxed_slice(),
-                    marked: true,
-                    live: true,
-                },
+                Some(bytes) => {
+                    let data = bytes.clone().into_boxed_slice();
+                    let used_len = data.len();
+                    ExternalPayload {
+                        data,
+                        used_len,
+                        marked: true,
+                        live: true,
+                    }
+                }
                 None => ExternalPayload {
                     data: Box::new([]),
+                    used_len: 0,
                     marked: false,
                     live: false,
                 },
@@ -878,6 +884,17 @@ impl Vm {
         self.last_perf_now_ms = 0.0;
         self.by_val_get.fill(ByValEntry::default());
         self.by_val_put.fill(ByValEntry::default());
+        self.mega_get.fill(crate::abi::MegaGetEntry::default());
+        self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+        self.state.dataview_shape_id = 0;
+        self.state.ctor_proto_shapes = [0; 4];
+        self.state.ctor_proto_slots = [0; 4];
+        self.state.fast_array_valid_epoch = 0;
+        self.state.to_string_tag_clean_epoch = 0;
+        self.obj_to_str_atoms = [0; 8];
+        self.state.obj_to_str = [HeapPtr32::NULL; 8];
+        self.state.regexp_fast = self.regexps.fast_table.as_ptr();
+        self.state.num_regexp_fast = self.regexps.fast_table.len() as u32;
         self.locked_down = tmpl.locked_down;
         self.allow_eval = tmpl.allow_eval;
         self.rng_state = tmpl.rng_state;

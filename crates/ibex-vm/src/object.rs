@@ -730,21 +730,29 @@ pub fn get_prop_result(
                     return crate::descriptor::read_own_prop_value(vm, receiver, props, desc);
                 }
             }
-            if let Some(v) = crate::regexp_js::get_regexp_prop(vm, ptr, atom) { return Ok(v); }
+            if let Some(v) = crate::regexp_js::get_regexp_prop(vm, ptr, atom) {
+                if props.is_null() && proto == vm.roots.intrinsics.regexp_proto && vm.roots.atoms.get_str(atom) == "lastIndex" && let Some(p) = pic {
+                    insert_pic(p, PicEntry { shape_id: crate::abi::SYNTH_SHAPE_REGEXP, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(crate::abi::PIC_REGEXP_LAST_INDEX, vm.shapes.proto_epoch) });
+                }
+                return Ok(v);
+            }
             let synth = if props.is_null() && proto == vm.roots.intrinsics.regexp_proto { crate::abi::SYNTH_SHAPE_REGEXP } else { 0 };
             lookup_proto_chain(vm, receiver, proto, atom, if synth != 0 { pic } else { None }, synth)
         }
-        Some(CellKind::Promise) => crate::typed_array_es2024::promise_get_prop(vm, receiver, ptr, atom),
+        Some(CellKind::Promise) => crate::typed_array_es2024::promise_get_prop(vm, receiver, ptr, atom, pic),
         Some(CellKind::Map | CellKind::Set) => {
-            if vm.roots.atoms.get_str(atom) == "size" {
-                return Ok(Value::from_f64(crate::collections::collection_size(vm, ptr) as f64));
-            }
             let (proto, props) = unsafe { let c = &*(raw as *const ibex_heap::CollectionCell); (c.proto, c.props) };
             let synth = match (props.is_null(), hdr.kind()) {
                 (true, Some(CellKind::Map)) if proto == vm.roots.intrinsics.map_proto => crate::abi::SYNTH_SHAPE_MAP,
                 (true, Some(CellKind::Set)) if proto == vm.roots.intrinsics.set_proto => crate::abi::SYNTH_SHAPE_SET,
                 _ => 0,
             };
+            if vm.roots.atoms.get_str(atom) == "size" {
+                if synth != 0 && let Some(p) = pic {
+                    insert_pic(p, PicEntry { shape_id: synth, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(crate::abi::PIC_COLL_SIZE, vm.shapes.proto_epoch) });
+                }
+                return Ok(Value::from_f64(crate::collections::collection_size(vm, ptr) as f64));
+            }
             lookup_proto_chain(vm, receiver, proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::WeakMap | CellKind::WeakSet) => {
@@ -776,7 +784,7 @@ pub fn get_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> Value {
     get_prop_with_ic(vm, receiver, atom, None)
 }
 
-fn lookup_proto_chain(
+pub(crate) fn lookup_proto_chain(
     vm: &mut Vm,
     receiver: Value,
     mut cur: HeapPtr32,
@@ -799,6 +807,9 @@ fn lookup_proto_chain(
             if let Some(desc) = vm.shapes.lookup(sh, atom) {
                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, cur, desc.slot);
+                    if all_objects && atom == vm.wk.byte_length {
+                        crate::typed_array_es2024::try_record_dataview_byte_len_pic(vm, receiver_shape, slot_val, pic);
+                    }
                     return crate::descriptor::invoke_getter(vm, receiver, slot_val);
                 }
                 if atom != vm.wk.proto_key
@@ -1180,6 +1191,11 @@ pub fn put_prop_with_ic(
             if hdr.is_frozen_cell() {
                 return Err(vm.make_type_error("cannot mutate frozen function"));
             }
+            if atom == vm.wk.prototype {
+                unsafe {
+                    (*(vm.heap.ptr_to_raw(ptr) as *mut ClosureCell)).instance_shape = 0;
+                }
+            }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
             if !props.is_null() {
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
@@ -1211,7 +1227,13 @@ pub fn put_prop_with_ic(
             put_own_prop_unchecked(vm, ptr, atom, val)
                 .map_err(|_| vm.make_range_error("out of memory"))
         }
-        Some(CellKind::RegExp) => crate::typed_array_es2024::regexp_put_prop(vm, ptr, atom, val),
+        Some(CellKind::RegExp) => {
+            let res = crate::typed_array_es2024::regexp_put_prop(vm, ptr, atom, val);
+            if res.is_ok() && !hdr.is_frozen_cell() && vm.roots.atoms.get_str(atom) == "lastIndex" && let Some(p) = pic && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).props.is_null() } {
+                insert_pic(p, PicEntry { shape_id: crate::abi::SYNTH_SHAPE_REGEXP, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(crate::abi::PIC_REGEXP_LAST_INDEX, vm.shapes.proto_epoch) });
+            }
+            res
+        }
         Some(CellKind::TypedArray) => crate::typed_array_es2024::ta_put_prop(vm, ptr, atom, val),
         Some(CellKind::Promise | CellKind::ArrayBuffer) => crate::typed_array_es2024::promise_put_prop(vm, ptr, atom, val),
         Some(CellKind::Proxy) => {

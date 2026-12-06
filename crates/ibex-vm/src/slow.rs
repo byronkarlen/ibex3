@@ -105,6 +105,7 @@ pub unsafe extern "C" fn ibex_slow_load_str(state: *mut VmState, str_id: u32) ->
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_add(state: *mut VmState, a_raw: u64, b_raw: u64) -> u64 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_stats.record_add(Value(a_raw), Value(b_raw));
     match crate::coerce::js_add(vm, Value(a_raw), Value(b_raw)) {
         Ok(v) => v.raw(),
         Err(exc) => {
@@ -164,6 +165,7 @@ pub unsafe extern "C" fn ibex_slow_to_bool(state: *mut VmState, v_raw: u64) -> u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_strict_eq(state: *mut VmState, a: u64, b: u64) -> u32 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_stats.strict_eq += 1;
     js_strict_eq(vm, Value(a), Value(b)) as u32
 }
 
@@ -462,6 +464,7 @@ pub unsafe extern "C" fn ibex_slow_array_push(
     val_raw: u64,
 ) -> i32 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_stats.array_push += 1;
     let arr = Value(arr_raw);
     if !arr.is_object() {
         return 0;
@@ -483,6 +486,7 @@ pub unsafe extern "C" fn ibex_slow_array_push(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_get_length(state: *mut VmState, obj_raw: u64) -> u64 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_stats.get_length += 1;
     get_prop_by_atom(vm, Value(obj_raw), vm.wk.length).raw()
 }
 
@@ -501,6 +505,17 @@ pub unsafe extern "C" fn ibex_slow_get_by_id(
     } else {
         Some(unsafe { &mut *pic })
     };
+    vm.slow_stats
+        .record_get_by_id(Value(obj_raw), atom, pic_ref.as_deref());
+    let was_full = pic_ref
+        .as_ref()
+        .is_some_and(|p| p.entries[3].shape_id != 0);
+    if was_full {
+        let mut tmp_pic = Pic4::default();
+        let res = get_prop_with_ic(vm, Value(obj_raw), atom, Some(&mut tmp_pic));
+        vm.record_mega_get(mod_str_id, tmp_pic.entries[0]);
+        return res.raw();
+    }
     get_prop_with_ic(vm, Value(obj_raw), atom, pic_ref).raw()
 }
 
@@ -573,6 +588,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
     let vm = unsafe { vm_from_state(state) };
     vm.slow_put_by_id_cnt += 1;
     let atom = vm.resolve_mod_atom(mod_str_id);
+    vm.slow_stats.record_put_by_id(atom);
     let pic_ref = if pic.is_null() {
         None
     } else {
@@ -615,6 +631,7 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
     key_raw: u64,
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_stats.get_by_val += 1;
     let obj = Value(obj_raw);
     let key = Value(key_raw);
     if obj.is_null() || obj.is_undefined() {
@@ -648,15 +665,8 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
                 if vm.shapes.proto_epoch == epoch_before {
                     let e = tmp.entries[0];
                     if e.shape_id == sh && (e.kind_epoch & 0xff) == crate::abi::PIC_OWN_INLINE {
-                        let h = ((sh.wrapping_mul(2654435761))
-                            ^ (key_ptr.raw().wrapping_mul(40503)))
-                            & 63;
-                        vm.by_val_get[h as usize] = crate::abi::ByValEntry {
-                            shape_id: sh,
-                            key_str: key_ptr.raw(),
-                            slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | (e.slot & 0x00ff_ffff),
-                            new_shape_id: 0,
-                        };
+                        let h = ((sh.wrapping_mul(2654435761)) ^ (key_ptr.raw().wrapping_mul(40503))) & 255;
+                        vm.by_val_get[h as usize] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | (e.slot & 0x00ff_ffff), new_shape_id: 0 };
                     }
                 }
                 return res.raw();
@@ -675,12 +685,7 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
                 if let Some(idx) = value_to_array_index(vm, key) {
                     return match crate::typed_array::typed_array_get_val(vm, ptr, idx) {
                         Ok(v) => v.raw(),
-                        Err(exc) => {
-                            if vm.state.status != DISPATCH_OOM {
-                                set_throw(vm, exc);
-                            }
-                            Value::UNDEFINED.raw()
-                        }
+                        Err(exc) => { if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); } Value::UNDEFINED.raw() }
                     };
                 }
             }
@@ -691,12 +696,7 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
     let h_obj = scope.root(obj);
     let atom = match crate::es2024_wave2::to_property_key_atom(scope.vm(), key) {
         Ok(a) => a,
-        Err(exc) => {
-            if scope.vm_ref().state.status != DISPATCH_OOM {
-                set_throw(scope.vm(), exc);
-            }
-            return Value::UNDEFINED.raw();
-        }
+        Err(exc) => { if scope.vm_ref().state.status != DISPATCH_OOM { set_throw(scope.vm(), exc); } return Value::UNDEFINED.raw(); }
     };
     let obj_live = scope.get(h_obj);
     get_prop_by_atom(scope.vm(), obj_live, atom).raw()
@@ -710,6 +710,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
     val_raw: u64,
 ) -> i32 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_stats.put_by_val += 1;
     let obj = Value(obj_raw);
     let key = Value(key_raw);
     let val = Value(val_raw);
@@ -733,29 +734,14 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                         if vm.shapes.proto_epoch == epoch_before {
                             let e = tmp.entries[0];
                             let kind = e.kind_epoch & 0xff;
-                            if e.shape_id == sh
-                                && (kind == crate::abi::PIC_OWN_INLINE
-                                    || kind == crate::abi::PIC_ADD_INLINE)
-                            {
-                                let h = ((sh.wrapping_mul(2654435761))
-                                    ^ (key_ptr.raw().wrapping_mul(40503)))
-                                    & 63;
-                                vm.by_val_put[h as usize] = crate::abi::ByValEntry {
-                                    shape_id: sh,
-                                    key_str: key_ptr.raw(),
-                                    slot_kind: (kind << 24) | (e.slot & 0x00ff_ffff),
-                                    new_shape_id: e.aux_u32,
-                                };
+                            if e.shape_id == sh && (kind == crate::abi::PIC_OWN_INLINE || kind == crate::abi::PIC_ADD_INLINE) {
+                                let h = ((sh.wrapping_mul(2654435761)) ^ (key_ptr.raw().wrapping_mul(40503))) & 255;
+                                vm.by_val_put[h as usize] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: (kind << 24) | (e.slot & 0x00ff_ffff), new_shape_id: e.aux_u32 };
                             }
                         }
                         0
                     }
-                    Err(exc) => {
-                        if vm.state.status != DISPATCH_OOM {
-                            set_throw(vm, exc);
-                        }
-                        1
-                    }
+                    Err(exc) => { if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); } 1 }
                 };
             }
             Some(CellKind::Array) => {
@@ -1102,6 +1088,7 @@ pub unsafe extern "C" fn ibex_slow_call_native(
                     (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
                 };
                 let bid = BuiltinId::from_u32(extra);
+                scope.vm().slow_stats.record_native_call(extra);
                 if bid.requires_new() {
                     Err(scope
                         .vm()
@@ -1160,6 +1147,7 @@ pub unsafe extern "C" fn ibex_slow_construct(
     }
     let ptr = live_callee.as_ptr().unwrap();
     let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
+    scope.vm().slow_stats.record_construct(hdr);
     if hdr.kind() == Some(CellKind::Proxy) {
         let live_args = scope.slice_to_vec(h_args);
         let nt = scope.get(h_callee);
@@ -1256,10 +1244,18 @@ pub unsafe extern "C" fn ibex_slow_construct(
         } else {
             scope.vm_ref().roots.intrinsics.object_proto
         };
-        let Ok(inst) = alloc_object_with_proto(scope.vm(), proto, 4) else {
+        let Ok(inst) = alloc_object_with_proto(scope.vm(), proto, 8) else {
             scope.vm().state.status = DISPATCH_OOM;
             return Value::UNDEFINED.raw();
         };
+        if proto_val.is_object() {
+            let root_sh =
+                unsafe { (*(scope.vm_ref().heap.ptr_to_raw(inst) as *const CellHeader)).extra };
+            let cl_live = scope.get(h_callee).as_ptr().unwrap();
+            scope
+                .vm()
+                .cache_ctor_proto_shape(cl_live, proto_atom, root_sh);
+        }
         let inst_v = Value::from_object(inst);
         let h_inst = scope.root(inst_v);
         let callee_live = scope.get(h_callee);
@@ -1297,6 +1293,7 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
     argc: u32,
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_stats.record_builtin_call(builtin_id);
     let mut scope = vm.root_scope();
     let n = argc as usize;
     let h_args = if n > 0 && !args_ptr.is_null() {

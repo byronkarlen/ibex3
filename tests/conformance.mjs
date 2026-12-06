@@ -96,6 +96,147 @@ const CASES = [
   { name: 'test262-math-round-json-surrogates-tojson-array', src: `"use strict"; const r1 = Object.is(Math.round(0.49999999999999994), 0); const r2 = Math.round(4503599627370497) === 4503599627370497; const r3 = Object.is(Math.round(-0.5), -0); const j1 = JSON.stringify("\\uD834"); const j2 = JSON.stringify("\\uDC00"); const j3 = JSON.stringify("\\uD83D\\uDE80"); const a1 = [1]; a1.toJSON = () => [2, 3]; const j4 = JSON.stringify(a1); const a2 = [1]; a2.toJSON = () => a2; let circThrew = false; try { JSON.stringify(a2); } catch (e) { circThrew = e instanceof TypeError; } const { proxy: revP, revoke } = Proxy.revocable([], {}); const p1 = Array.isArray(revP); revoke(); let revThrew = false; try { Array.isArray(revP); } catch (e) { revThrew = e instanceof TypeError; } console.log(r1, r2, r3, j1, j2, j3, j4, circThrew, p1, revThrew, Array.isArray([]), Array.isArray({}), Number.isInteger(42), Number.isInteger(42.5), Number.isNaN(NaN), Number.isNaN("NaN"), Math.abs(-7.5));` },
   { name: 'pic-proto-overflow-fn-props-and-fast-builtins', src: `"use strict"; const proto = {}; for (let i = 0; i < 32; i++) proto["m" + i] = (function(k) { return function(v) { return v + k; }; })(i); const inst = Object.create(proto); let sum = 0; for (let i = 0; i < 10; i++) sum += inst.m25(i) + inst.m31(i); const fn = function(a) { return this.x + a; }; let cs = 0; for (let i = 0; i < 10; i++) cs += fn.call({ x: 10 }, i); const arr = [10, 20, 30]; console.log(sum, cs, arr.at(-1), arr.at(1), arr.at(9), "abcdef".charAt(2), "abcdef".substring(4, 1), "abcdef".charCodeAt(3), Number.isSafeInteger(9007199254740991), Number.isSafeInteger(9007199254740992), typeof Object.prototype, Array.isArray(arr));` },
   { name: 'verify-sweep-gc-aot-regexp-array-ta', expected: 'true 1002 false false 42 false true true 2 3 3 3 true true', src: `"use strict"; const isArrProto = Array.isArray(Array.prototype); const a = []; Object.defineProperty(a, "prop", { value: 1001, writable: true, configurable: false }); a["prop"] = 1002; const dp = Object.getOwnPropertyDescriptor(a, "prop"); const a2 = []; Object.defineProperty(a2, "0", { writable: true, enumerable: true, configurable: false }); a2["0"] = 42; const d0 = Object.getOwnPropertyDescriptor(a2, "0"); const sp = []; let k = 1; for (let i = 0; i < 32; i++) { k *= 2; sp[k - 2] = k; } let spOk = true; k = 1; for (let i = 0; i < 32; i++) { k *= 2; if (sp[k - 2] !== k) spOk = false; } let taRange = false; try { new Uint8Array({ length: Math.pow(2, 53) }); } catch (e) { taRange = e instanceof RangeError; } const rab = new ArrayBuffer(12, { maxByteLength: 24 }); const view = new Int32Array(rab); view.set([40, 41, 42]); let subArgs = -1; view.constructor = { [Symbol.species]: function() { subArgs = arguments.length; return new Int32Array(...arguments); } }; view.subarray(1); const reEnd = /$/g; const m1 = reEnd.exec("abc"); const m2 = reEnd.exec("abc"); const negLa = "1_0caZ02\\nX".replace(/(?!\\db)/gm, "[$&]"); let globRef = false; try { __ibex_missing_global_xyz__; } catch (e) { globRef = e instanceof ReferenceError; } console.log(isArrProto, dp.value, dp.configurable, dp.enumerable, d0.value, d0.configurable, spOk, taRange, subArgs, m1.index, m2.index, reEnd.lastIndex, negLa.endsWith("X[]"), globRef);` },
+  { name: 'real-corpus-fastpaths-mega-ctor-forin-ta-dv-slice', src: `"use strict";
+function fArgs(a) { return arguments.length + ":" + arguments[0] + ":" + arguments[2]; }
+const argOk = fArgs(10, 20, 30) === "3:10:30" && fArgs.call(null, 1, 2, 3) === "3:1:3";
+const pBase = { inh: 1, shad: 2 };
+const child = Object.create(pBase);
+child.own = 3;
+Object.defineProperty(child, "shad", { value: 9, enumerable: false });
+const fk = []; for (const k in child) fk.push(k);
+class A { constructor(v) { this.a=1;this.b=2;this.c=3;this.d=4;this.e=5;this.f=6;this.g=7;this.h=8;this.ov=v; } tag() { return "A:" + this.ov; } }
+class B { constructor(v) { this.ov=v; this.nt = new.target === B; } tag() { return "B:" + this.ov + ":" + this.nt; } }
+let aSum = 0; for (let i = 0; i < 6; i++) { const x = new A(i); x.ov = i + 10; aSum += x.ov; }
+const bInst = new B(7);
+function Ctor() { this.v = 1; }
+const c1 = new Ctor(); Ctor.prototype = { kind: "mutated" }; const c2 = new Ctor();
+const shapes = [{t:1},{a:1,t:2},{a:1,b:2,t:3},{a:1,b:2,c:3,t:4},{a:1,b:2,c:3,d:4,t:5},{a:1,b:2,c:3,d:4,e:5,t:6}];
+let mega = 0; for (let r = 0; r < 4; r++) for (let i = 0; i < shapes.length; i++) mega += shapes[i].t;
+const u16 = new Uint16Array(4); u16[1] = 65537; const i16 = new Int16Array(4); i16[2] = -300;
+const uc = new Uint8ClampedArray(4); uc[0] = 2.5; uc[1] = 3.5; uc[2] = -5; uc[3] = 300;
+const f32 = new Float32Array(2); f32[1] = 1.5;
+const dv = new DataView(new ArrayBuffer(8)); dv.setUint32(0, 0x12345678, false); dv.setUint32(4, 0x89abcdef, true);
+const big = "   " + "a".repeat(80) + "XYZ   ";
+const sl = big.slice(1, 88);
+const popArr = [10, 20, 30]; const p1 = popArr.pop(); const p2 = popArr.pop();
+console.log(argOk, fk.join(","), aSum, bInst.tag(), c1.kind, c2.kind, mega, u16[1], i16[2], uc.join(","), f32[1], dv.getUint32(0, false).toString(16), dv.getUint32(4, true).toString(16), sl.trim().length, sl.charCodeAt(82), p1, p2, isNaN(NaN), isNaN(42));` },
+  { name: 'wave3-regexp-tostring-fastarray-keys-stri32', src: `"use strict";
+const reLit = /z/; const reI = /z/i; const reCls = /[&<>"']/; const reSp = /\\s/; const reAnc = /^foo/;
+const reG = /a/g; const g1 = reG.test("aba"); const li1 = reG.lastIndex; const g2 = reG.test("aba"); const li2 = reG.lastIndex;
+const reY = /a/y; reY.lastIndex = 1; const y1 = reY.test("ba"); const liY = reY.lastIndex;
+const reRes = [
+  reLit.test("abc"), reLit.test("abz"), reI.test("abZ"),
+  reCls.test("plain"), reCls.test("a<b"),
+  reSp.test("abc"), reSp.test("a\\u00a0b"),
+  reAnc.exec("bar") === null, reAnc.exec("") === null, reAnc.exec("foobar")[0],
+  reAnc.test("bar"), reAnc.test("foobar"),
+  /[0-9]/.test(123), /z/.test("xyz"), /\\s/.test("x\\u00a0y"),
+  g1, li1, g2, li2, y1, liY
+].join(",");
+const ots = Object.prototype.toString;
+const t1 = [ots.call(undefined), ots.call(null), ots.call(true), ots.call(7), ots.call("s"), ots.call([1]), ots.call(()=>{}), ots.call({})].join("|");
+const taggedArr = [1, 2]; taggedArr[Symbol.toStringTag] = "CustomArr";
+const t2 = ots.call(taggedArr);
+const t3 = ots.call({ [Symbol.toStringTag]: "MyObj" });
+const s1 = [...[10, 20, 30]].join(":");
+const customArr = [10, 20]; customArr[Symbol.iterator] = function*() { yield 99; yield 100; };
+const s2 = [...customArr].join(":");
+const s3 = [...[10, 20]].join(":");
+const obj = { a: 1, b: 2, c: 3, d: 4 };
+let ksum = 0; for (let r = 0; r < 5; r++) for (const k of Object.keys(obj)) { obj[k] = obj[k] + 1; ksum += obj[k]; }
+const es = Object.entries({ x: 7, y: 8 }).map(p => p[0] + "=" + p[1]).join(",");
+const cat = ["v" + (-0), (-0) + "v", "min:" + (-2147483648), (2147483647) + ":max", "big:" + 2147483648, "f:" + 1.5, "n:" + NaN, "i:" + Infinity, "caf\\u00e9" + 42, "\\u2603" + 7].join("|");
+console.log(reRes, t1, t2, t3, s1, s2, s3, ksum, es, cat);` },
+  { name: 'wave4-tail-string-map-set-iter-math-regexp-li', src: `"use strict";
+let big = "";
+for (let i = 0; i < 600; i++) big += "ab" + i + ";";
+const snap = big;
+big += "TAIL_A";
+const alt = snap + "TAIL_B";
+const dbl = snap.slice(0, 1200) + snap.slice(0, 1200);
+let u16 = "x".repeat(1200);
+u16 += "\\u2603";
+u16 += "end";
+const sm = new Map([["a", 1], [2, "two"], [NaN, "nan"]]);
+const lm = new Map();
+for (let i = 0; i < 20; i++) { lm.set(i, i * 10); lm.set("k" + i, i); }
+lm.delete(5); lm.delete("k5");
+const ls = new Set([1, 2, 3, 4, 5, 6, "x", "y", NaN]);
+ls.delete(3);
+const mKeys = []; for (const k of sm.keys()) mKeys.push(String(k));
+const mVals = []; for (const v of sm.values()) mVals.push(String(v));
+const sVals = []; for (const v of ls.values()) sVals.push(String(v));
+const it = sm.keys(); while (!it.next().done) {}
+const afterDone = it.next().done;
+const re = /ab/g;
+let liSum = 0;
+for (let i = 0; i < 4; i++) { re.lastIndex = i * 2; liSum += re.lastIndex; }
+function Dummy() {}
+let absCnt = 0; for (let i = 0; i < 4; i++) if (Dummy.defaultProps === undefined) absCnt++;
+const mRes = [
+  Math.min(5, 2, 9), Math.max(5, 2, 9),
+  Object.is(Math.min(0, -0), -0), Object.is(Math.max(0, -0), 0),
+  Number.isNaN(Math.min(1, NaN, 2)),
+  Object.is(Math.round(-0.5), -0), Math.round(0.5), Math.round(-0.6),
+  Math.ceil(1.2), Math.clz32(0), Math.clz32(1), Math.clz32(-1),
+  Math.round(Math.log(Math.E) * 1000),
+  String.fromCharCode(65) + String.fromCharCode(122)
+].join(",");
+const o = { foo: 1, bar: 2 };
+let ho = 0; for (const k of ["foo", "bar", "baz"]) { if (o[k]) {} if (o.hasOwnProperty(k)) ho++; if (Object.hasOwn(o, k)) ho++; }
+console.log(
+  snap.endsWith("599;"), big.endsWith("TAIL_A"), alt.endsWith("TAIL_B"), dbl.length, u16.length, u16.slice(-4),
+  sm.get("a"), sm.get(2), sm.get(NaN), sm.has("nope"),
+  lm.get(0), lm.get(-0), lm.get(5), lm.has(19), lm.get("k5"), lm.get("k19"), lm.size,
+  ls.has(3), ls.has(4), ls.has(NaN), ls.has("x"), ls.has("z"), ls.size,
+  mKeys.join("/"), mVals.join("/"), sVals.length, afterDone, liSum, absCnt, mRes, ho
+);` },
+  { name: 'wave5-substr-unicode-marks-async-rest-apply-dv-brand', src: `"use strict";
+const subRes = [
+  "abcdef".substr(2, 3), "abcdef".substr(-3, 2), "abcdef".substr(4),
+  "abcdef".substr(2, 0), "abcdef".substr(2, -1), "abcdef".substr(-99, 2),
+  String.prototype.substr.call(12345, 1, 3)
+].join("|");
+const uRes = [
+  /^\\p{Nonspacing_Mark}$/u.test("\\u0301"), /^\\p{Mn}$/u.test("\\u0301"),
+  /^\\p{Nonspacing_Mark}$/u.test("a"), /^\\p{Enclosing_Mark}$/u.test("\\u20dd"),
+  /^\\p{Enclosing_Mark}$/u.test("\\u0301"), /^\\p{Spacing_Mark}$/u.test("\\u0903"),
+  /^\\p{Spacing_Mark}$/u.test("\\u0301")
+].join(",");
+function* genRest(a, ...r) { yield a; yield r.join(":"); }
+const gOut = [...genRest("h", 1, 2, 3)].join("/");
+const addThis = function(a, b, c) { return this.k + a + b + c; };
+const arrP = [1]; Array.prototype.push.apply(arrP, [2, 3, 4]);
+const apRes = [
+  addThis.apply({ k: 10 }, [1, 2, 3]),
+  ((...x) => x.length).apply(null, null),
+  ((...x) => x.length).apply(null, undefined),
+  arrP.join(":"),
+  Math.min.apply(null, [9, 3, 7, 4])
+].join("|");
+const powRes = [
+  Math.pow(2, 10), Math.pow(3, 2), Math.pow(9, 0.5),
+  Object.is(Math.pow(-0, 0.5), 0), Math.pow(-Infinity, 0.5),
+  Number.isNaN(Math.pow(1, Infinity)), Number.isNaN(Math.pow(-1, -Infinity)),
+  Math.pow(NaN, 0), Math.sqrt(25)
+].join(",");
+const dv = new DataView(new ArrayBuffer(16));
+dv.setInt8(0, -5); dv.setUint8(1, 250);
+dv.setInt16(2, -1234, false); dv.setUint16(4, 54321, true);
+dv.setInt32(6, -123456, true); dv.setFloat64(8, 3.25, false);
+let dvLenSum = 0; for (let i = 0; i < 4; i++) dvLenSum += dv.byteLength;
+const dvRes = [dv.getInt8(0), dv.getUint8(1), dv.getInt16(2, false), dv.getUint16(4, true), dv.getInt32(6, true), dv.getFloat64(8, false), dvLenSum].join(",");
+class BoxA { #v; constructor(v) { this.#v = v; } getV() { return this.#v; } }
+class BoxB { #x; #y; constructor(x, y) { this.#x = x; this.#y = y; } sum() { return this.#x + this.#y; } }
+let bSum = 0;
+for (let i = 0; i < 5; i++) { bSum += new BoxA(i).getV() + new BoxB(i, 10).sum(); }
+const mixed = [{type:1},{a:1,type:2},{a:1,b:2,type:3},{a:1,b:2,c:3,type:4},"str1","str2"];
+let mt = 0; for (let r = 0; r < 3; r++) for (const item of mixed) if (item.type !== undefined) mt += item.type;
+const asyncRest = async (...r) => r.join("-");
+const asyncRest2 = async function(first, ...r) { return first + ":" + r.length; };
+Promise.all([asyncRest("a", "b", "c"), asyncRest2("x", 1, 2)]).then(([r1, r2]) => {
+  console.log(subRes, uRes, gOut, apRes, powRes, dvRes, bSum, mt, r1, r2);
+});` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

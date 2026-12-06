@@ -39,6 +39,7 @@ impl std::error::Error for OutOfMemory {}
 /// Owned >16 KiB external allocation (strings, ArrayBuffers, large tables).
 pub struct ExternalPayload {
     pub data: Box<[u8]>,
+    pub used_len: usize,
     pub marked: bool,
     pub live: bool,
 }
@@ -416,12 +417,38 @@ impl Heap {
         let ptr = data.as_mut_ptr();
         self.external_bytes += len;
         if let Some(id) = self.external_free.pop() {
-            self.externals[id as usize] = ExternalPayload { data, marked: false, live: true };
+            self.externals[id as usize] = ExternalPayload { data, used_len: len, marked: false, live: true };
             return Ok((id, ptr));
         }
         let id = self.externals.len() as u32;
-        self.externals.push(ExternalPayload { data, marked: false, live: true });
+        self.externals.push(ExternalPayload { data, used_len: len, marked: false, live: true });
         Ok((id, ptr))
+    }
+
+    #[inline]
+    pub fn set_external_used(&mut self, id: u32, used_len: usize) {
+        if let Some(ext) = self.externals.get_mut(id as usize)
+            && ext.live
+            && used_len <= ext.data.len()
+        {
+            ext.used_len = used_len;
+        }
+    }
+
+    #[inline]
+    pub fn try_append_external_tail(
+        &mut self,
+        id: u32,
+        expected_used: usize,
+        add_bytes: usize,
+    ) -> Option<*mut u8> {
+        let ext = self.externals.get_mut(id as usize)?;
+        let new_used = expected_used.checked_add(add_bytes)?;
+        if ext.live && ext.used_len == expected_used && new_used <= ext.data.len() {
+            ext.used_len = new_used;
+            return Some(unsafe { ext.data.as_mut_ptr().add(expected_used) });
+        }
+        None
     }
 
     pub fn external_slice(&self, id: u32) -> Option<&[u8]> {
@@ -956,6 +983,7 @@ impl Heap {
                 live_count += 1;
             } else if ext.live {
                 ext.live = false;
+                ext.used_len = 0;
                 ext.data = Box::new([]);
             }
         }

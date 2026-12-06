@@ -1071,17 +1071,29 @@ pub fn builtin_object_from_entries(vm: &mut Vm, iterable: Value) -> Result<Value
 
 /// ES2024 §20.1.3.6 `Object.prototype.toString()`.
 pub fn builtin_object_proto_to_string(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
+    crate::es2024_wave2::ensure_obj_to_str_fast_cache(vm);
     if this_val.is_undefined() {
-        let s = vm
-            .alloc_ascii(b"[object Undefined]")
-            .map_err(|_| vm.make_range_error("oom"))?;
-        return Ok(Value::from_string(s));
+        let p = vm.get_atom_str_cell(vm.obj_to_str_atoms[0]).map_err(|_| vm.make_range_error("oom"))?;
+        return Ok(Value::from_string(p));
     }
     if this_val.is_null() {
-        let s = vm
-            .alloc_ascii(b"[object Null]")
-            .map_err(|_| vm.make_range_error("oom"))?;
-        return Ok(Value::from_string(s));
+        let p = vm.get_atom_str_cell(vm.obj_to_str_atoms[1]).map_err(|_| vm.make_range_error("oom"))?;
+        return Ok(Value::from_string(p));
+    }
+    if vm.state.to_string_tag_clean_epoch == vm.shapes.proto_epoch {
+        let fast_idx = if this_val.is_bool() {
+            Some(2)
+        } else if this_val.is_number() {
+            Some(3)
+        } else if this_val.is_string() {
+            Some(4)
+        } else {
+            None
+        };
+        if let Some(i) = fast_idx {
+            let p = vm.get_atom_str_cell(vm.obj_to_str_atoms[i]).map_err(|_| vm.make_range_error("oom"))?;
+            return Ok(Value::from_string(p));
+        }
     }
     let mut scope = vm.root_scope();
     let obj = to_object(scope.vm(), this_val)?;

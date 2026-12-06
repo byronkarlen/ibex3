@@ -7,6 +7,9 @@
 
     OP_LABEL(OP_RET, ret) {
         uint64_t ret_v = regs[ip[1]];
+        if (__builtin_expect(fp->pad == 1u && (ret_v & PTAG_MASK) != PTAG_OBJECT, 0)) {
+            ret_v = fp->this_val;
+        }
         if (__builtin_expect(fp == vm->entry_fp, 0)) {
             vm->fp = fp;
             vm->cur_ip = ip;
@@ -25,17 +28,18 @@
     }
 
     OP_LABEL(OP_RET_UNDEF, ret_undef) {
+        uint64_t ret_v = __builtin_expect(fp->pad == 1u, 0) ? fp->this_val : ETAG_UNDEFINED;
         if (__builtin_expect(fp == vm->entry_fp, 0)) {
             vm->fp = fp;
             vm->cur_ip = ip;
-            vm->return_val = ETAG_UNDEFINED;
+            vm->return_val = ret_v;
             vm->fuel_budget_left = budget;
             return DISPATCH_OK;
         }
         const uint8_t *nip = fp->saved_ip;
         uint64_t *pregs = fp->saved_regs;
         Pic4 *pics = fp->saved_ics;
-        pregs[fp->dst_reg] = ETAG_UNDEFINED;
+        pregs[fp->dst_reg] = ret_v;
         fp--;
         regs = pregs;
         ics = pics;
@@ -154,6 +158,18 @@
 
     OP_LABEL(OP_CONSTRUCT, construct) {
         uint8_t dst = ip[1], base = ip[2], argc = ip[3];
+        CallFrame *cnxt = NULL;
+        const uint8_t *ccode = NULL;
+        if (__builtin_expect(ibex_try_construct_fast(vm, cage, fp, regs, ics, ip + OP_LEN_CONSTRUCT, dst, base, argc, &cnxt, &ccode), 1)) {
+            FuncExecMeta *cfm = &vm->funcs[cnxt->fn_id];
+            if (__builtin_expect(cfm->aot_fn != NULL, 0)) {
+                slow_aot_fn = cfm->aot_fn; slow_aot_nxt = cnxt; slow_aot_code = ccode;
+                goto L_call_aot_slow;
+            }
+            fp = cnxt; regs = cnxt->regs; ics = cfm->ics;
+            if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ccode); }
+            NEXT_AT(ccode);
+        }
         PREP_SLOW(); vm->fuel_budget_left = budget;
         uint64_t r = ibex_slow_construct(vm, regs[base], &regs[base + 2], argc);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
@@ -162,8 +178,48 @@
 
     OP_LABEL(OP_CALL_BUILTIN, call_builtin) {
         uint8_t dst = ip[1], base = ip[4], argc = ip[5];
+        uint16_t bid = rd_u16(ip + 2);
+        if (__builtin_expect(bid == 550u && argc == 2u, 1)) {
+            uint64_t a = regs[base], b = regs[base + 1];
+            if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+                regs[dst] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == 549u && argc >= 1u) {
+            uint64_t a = regs[base];
+            if (__builtin_expect((a & PTAG_MASK) != PTAG_OBJECT, 1)) {
+                regs[dst] = a;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == 408u && argc >= 1u) {
+            uint64_t a = regs[base];
+            if ((a & PTAG_MASK) != PTAG_OBJECT) {
+                regs[dst] = ETAG_FALSE;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+            const uint8_t *ap = cage + (uint32_t)a;
+            uint32_t ameta, aproto, aprops;
+            memcpy(&ameta, ap, 4);
+            memcpy(&aproto, ap + 8, 4);
+            memcpy(&aprops, ap + 16, 4);
+            if ((ameta & 0xffu) != CELL_ARRAY || aproto != vm->array_proto || aprops != 0u
+                || (argc >= 2u && regs[base + 1] == ETAG_TRUE && (ameta >> 16) > 1u)) {
+                regs[dst] = ETAG_FALSE;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+            if (__builtin_expect(vm->fast_array_valid_epoch == vm->proto_epoch, 1)) {
+                regs[dst] = ETAG_TRUE;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == 402u && argc == 2u) {
+            uint64_t pbr;
+            if (__builtin_expect(ibex_try_private_brand_get(vm, cage, regs[base], regs[base + 1], &pbr), 1)) {
+                regs[dst] = pbr;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        }
         PREP_SLOW(); vm->fuel_budget_left = budget;
-        uint64_t r = ibex_slow_call_builtin(vm, rd_u16(ip + 2), &regs[base], argc);
+        uint64_t r = ibex_slow_call_builtin(vm, bid, &regs[base], argc);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
         regs[dst] = r; NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
     }

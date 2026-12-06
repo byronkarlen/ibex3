@@ -225,6 +225,10 @@ pub fn js_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
             return crate::string_ops::string_concat_values(vm, pa_live, pb_live)
                 .map_err(|_| vm.make_range_error("Out of memory"));
         }
+        if let Some(res) = try_concat_str_i32_fast(vm, pa_live, pb_live) {
+            vm.pop_roots(saved);
+            return res.map_err(|_| vm.make_range_error("Out of memory"));
+        }
         let sa = match to_string_val(vm, pa_live) {
             Ok(s) => s,
             Err(e) => {
@@ -525,4 +529,89 @@ pub fn js_abstract_eq_eval(vm: &mut Vm, mut a: Value, mut b: Value) -> Result<bo
         return Ok(false);
     }
     Ok(false)
+}
+
+#[inline]
+fn format_i32_stack(n: i32, buf: &mut [u8; 16]) -> &[u8] {
+    if n == 0 {
+        buf[15] = b'0';
+        return &buf[15..16];
+    }
+    let neg = n < 0;
+    let mut u = n.unsigned_abs();
+    let mut i = 16usize;
+    while u > 0 {
+        i -= 1;
+        buf[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..16]
+}
+
+/// Zero-malloc fast path for `str + i32` and `i32 + str` when the string is 1-byte and fits inline.
+fn try_concat_str_i32_fast(
+    vm: &mut Vm,
+    a: Value,
+    b: Value,
+) -> Option<Result<Value, ibex_heap::OutOfMemory>> {
+    let (str_v, num_d, str_first) = if a.is_string() && b.is_number() {
+        (a, b.as_f64_unchecked(), true)
+    } else if a.is_number() && b.is_string() {
+        (b, a.as_f64_unchecked(), false)
+    } else {
+        return None;
+    };
+    if !(num_d.is_finite()
+        && num_d >= (i32::MIN as f64)
+        && num_d <= (i32::MAX as f64)
+        && (num_d as i32) as f64 == num_d)
+    {
+        return None;
+    }
+    let sp = str_v.as_ptr()?;
+    let (s_len, tb) = unsafe {
+        let (r, tb, _, _) = crate::string::string_parts(vm.heap.cage_base(), sp);
+        (r.len(), tb)
+    };
+    if tb {
+        return None;
+    }
+    let mut nbuf = [0u8; 16];
+    let nbytes = format_i32_stack(num_d as i32, &mut nbuf);
+    let total = s_len.checked_add(nbytes.len())?;
+    if total > ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
+        return None;
+    }
+    let r = vm.push_root(str_v);
+    let out_ptr = match vm.alloc_gc(ibex_heap::string_inline_size(total)) {
+        Ok(p) => p,
+        Err(e) => {
+            vm.pop_roots(r);
+            return Some(Err(e));
+        }
+    };
+    let s_live = vm.root_at(r).as_ptr().unwrap();
+    vm.pop_roots(r);
+    unsafe {
+        let cage = vm.heap.cage_base();
+        let (s_raw, _, _, _) = crate::string::string_parts(cage, s_live);
+        let dst = vm.heap.ptr_to_raw(out_ptr);
+        let cell = dst as *mut ibex_heap::StringInlineCell;
+        (*cell).header = ibex_heap::CellHeader::new(ibex_heap::CellKind::StringInline, 0, 0, total as u32);
+        (*cell).hash = 0;
+        (*cell).byte_len = total as u32;
+        let payload = dst.add(core::mem::size_of::<ibex_heap::StringInlineCell>());
+        if str_first {
+            core::ptr::copy_nonoverlapping(s_raw.as_ptr(), payload, s_len);
+            core::ptr::copy_nonoverlapping(nbytes.as_ptr(), payload.add(s_len), nbytes.len());
+        } else {
+            core::ptr::copy_nonoverlapping(nbytes.as_ptr(), payload, nbytes.len());
+            core::ptr::copy_nonoverlapping(s_raw.as_ptr(), payload.add(nbytes.len()), s_len);
+        }
+    }
+    Some(Ok(Value::from_string(out_ptr)))
 }

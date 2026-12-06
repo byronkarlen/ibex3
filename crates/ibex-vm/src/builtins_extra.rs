@@ -805,7 +805,8 @@ pub fn call_builtin_extra(
         | BuiltinId::GeneratorProtoMethod
         | BuiltinId::AsyncGeneratorProtoMethod
         | BuiltinId::ToPropertyKey
-        | BuiltinId::BigIntStep => {
+        | BuiltinId::BigIntStep
+        | BuiltinId::ForInKeys => {
             crate::es2024_wave::dispatch_wave(vm, id, this, args)
         }
         _ => {

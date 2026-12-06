@@ -750,11 +750,32 @@ fn emit_inst(
             let _ = writeln!(out, " r{dst} = _r; }}");
         }
         DecodedOp::CallBuiltin { dst, bid, base, argc } => {
-            let _ = write!(out, "    {{ ");
-            ctx.spill(out, live_in, pc);
-            let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, {bid}u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
-            ctx.check_slow(out, inst_idx, pc, live_after);
-            let _ = writeln!(out, " r{dst} = _r; }}");
+            if bid == 550 && argc == 2 {
+                let b1 = base + 1;
+                let _ = write!(
+                    out,
+                    "    {{ if (__builtin_expect((r{base} < FIRST_TAG_BITS) & (r{b1} < FIRST_TAG_BITS), 1)) {{ r{dst} = f64_to_u64(u64_to_f64(r{base}) + u64_to_f64(r{b1})); }} else {{ "
+                );
+                ctx.spill(out, live_in, pc);
+                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 550u, &fp->regs[{base}u], 2u); budget = vm->fuel_budget_left; ");
+                ctx.check_slow(out, inst_idx, pc, live_after);
+                let _ = writeln!(out, " r{dst} = _r; }} }}");
+            } else if bid == 549 && argc >= 1 {
+                let _ = write!(
+                    out,
+                    "    {{ if (__builtin_expect((r{base} & PTAG_MASK) != PTAG_OBJECT, 1)) {{ r{dst} = r{base}; }} else {{ "
+                );
+                ctx.spill(out, live_in, pc);
+                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 549u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
+                ctx.check_slow(out, inst_idx, pc, live_after);
+                let _ = writeln!(out, " r{dst} = _r; }} }}");
+            } else {
+                let _ = write!(out, "    {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, {bid}u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
+                ctx.check_slow(out, inst_idx, pc, live_after);
+                let _ = writeln!(out, " r{dst} = _r; }}");
+            }
         }
         DecodedOp::NewClosure1 { dst, fn_id, uv } => {
             let _ = writeln!(out, "    {{ uint32_t _sv;");

@@ -291,6 +291,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             let reg = self.alloc()?;
             self.emit(Opcode::NewRestArray, &[reg, self.num_params as u8]);
             self.rest_reg = Some(reg);
+            self.needs_argc = true;
         }
         if fixed_est > MAX_FIXED_REGS as usize {
             let spill_reg = self.alloc()?;

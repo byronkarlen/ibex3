@@ -487,6 +487,56 @@ pub fn string_char_at(vm: &mut Vm, this_val: Value, arg0: Value) -> Result<Value
     }
 }
 
+/// Annex B `String.prototype.substr(start, length)`.
+pub fn string_substr(
+    vm: &mut Vm,
+    this_val: Value,
+    arg0: Value,
+    arg1: Value,
+) -> Result<Value, Value> {
+    crate::string_es2024::require_coercible_str(vm, this_val, "substr")?;
+    let mut scope = vm.root_scope();
+    let h_a0 = scope.root(arg0);
+    let h_a1 = scope.root(arg1);
+    let s_val = if this_val.is_string() {
+        this_val
+    } else {
+        let u = crate::string_es2024::value_to_utf16_units(scope.vm(), this_val)?;
+        let sp = crate::string_es2024::alloc_utf16_units(scope.vm(), &u)?;
+        Value::from_string(sp)
+    };
+    let h_s = scope.root(s_val);
+    let ptr0 = scope.get_ptr(h_s);
+    let (_, _, utf16_len, _) = unsafe { string_parts(scope.vm_ref().heap.cage_base(), ptr0) };
+    let size = utf16_len as f64;
+    let a0 = scope.get(h_a0);
+    let n0 = crate::coerce::to_number(scope.vm(), a0)?;
+    let mut int_start = if n0.is_nan() || n0 == 0.0 { 0.0 } else if n0.is_infinite() { n0 } else { n0.trunc() };
+    let a1 = scope.get(h_a1);
+    let int_len = if a1.is_undefined() {
+        size
+    } else {
+        let n1 = crate::coerce::to_number(scope.vm(), a1)?;
+        if n1.is_nan() || n1 == 0.0 { 0.0 } else if n1.is_infinite() { n1 } else { n1.trunc() }
+    };
+    if int_start == f64::INFINITY || int_len <= 0.0 {
+        let p = scope.vm().get_empty_str().map_err(|_| scope.vm().make_range_error("oom"))?;
+        return Ok(Value::from_string(p));
+    }
+    if int_start == f64::NEG_INFINITY {
+        int_start = 0.0;
+    } else if int_start < 0.0 {
+        int_start = (size + int_start).max(0.0);
+    }
+    if int_start >= size {
+        let p = scope.vm().get_empty_str().map_err(|_| scope.vm().make_range_error("oom"))?;
+        return Ok(Value::from_string(p));
+    }
+    let end = if int_len == f64::INFINITY { size } else { (int_start + int_len).min(size) };
+    let s_live = scope.get(h_s);
+    string_slice(scope.vm(), s_live, Value::from_f64(int_start), Value::from_f64(end), true)
+}
+
 /// Fast `String.prototype.slice` & `String.prototype.substring` directly on heap string cells.
 pub fn string_slice(
     vm: &mut Vm,
@@ -1127,7 +1177,64 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
 
     let saved = vm.push_root(a);
     vm.push_root(b);
-    if total_bytes <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
+
+    // Fast path 1: O(1) amortized in-place tail append when `a` is the unique tip of a
+    // geometrically grown `StringExternalCell` with matching encoding and spare capacity.
+    {
+        let a_ptr = a.as_ptr().unwrap();
+        let a_raw = vm.heap.ptr_to_raw(a_ptr);
+        let a_hdr = unsafe { *(a_raw as *const CellHeader) };
+        let a_flags = a_hdr.flags();
+        if a_hdr.kind() == Some(CellKind::StringExternal)
+            && tb_a == out_two_byte
+            && (a_flags & (FLAG_EXTERNAL | ibex_heap::FLAG_COW | ibex_heap::FLAG_HOST_ARENA))
+                == FLAG_EXTERNAL
+        {
+            let (ext_id, byte_len_a) = unsafe {
+                let c = &*(a_raw as *const StringExternalCell);
+                (c.ext_id, c.byte_len as usize)
+            };
+            let b_bytes_needed = total_bytes - byte_len_a;
+            if let Some(tail_dst) =
+                vm.heap.try_append_external_tail(ext_id, byte_len_a, b_bytes_needed)
+            {
+                let base = vm.heap.cage_base();
+                let (rb, tb_b_now, _, _) = unsafe { string_parts(base, b.as_ptr().unwrap()) };
+                unsafe {
+                    write_concat_bytes(tail_dst, &[], out_two_byte, rb, tb_b_now, out_two_byte);
+                }
+                let ptr = match vm.alloc_gc(core::mem::size_of::<StringExternalCell>()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                };
+                vm.pop_roots(saved);
+                let data_ptr = vm.heap.external_slice(ext_id).unwrap().as_ptr();
+                unsafe {
+                    let cell = vm.heap.ptr_to_raw(ptr) as *mut StringExternalCell;
+                    let flags = if out_two_byte {
+                        FLAG_TWO_BYTE | FLAG_EXTERNAL
+                    } else {
+                        FLAG_EXTERNAL
+                    };
+                    (*cell).header =
+                        CellHeader::new(CellKind::StringExternal, flags, 0, total_units as u32);
+                    (*cell).hash = 0;
+                    (*cell).ext_id = ext_id;
+                    (*cell).data_ptr = data_ptr;
+                    (*cell).byte_len = total_bytes as u32;
+                    (*cell).pad = 0;
+                }
+                return Ok(Value::from_string(ptr));
+            }
+        }
+    }
+
+    let promote_ext = total_bytes > LARGE_PAYLOAD_THRESHOLD.saturating_sub(32)
+        || (len_a >= 512 && total_bytes >= 1024 && tb_a == out_two_byte);
+    if !promote_ext {
         let dst_ptr = match vm.alloc_gc(string_inline_size(total_bytes)) {
             Ok(p) => p,
             Err(e) => {
@@ -1158,7 +1265,18 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         return Ok(Value::from_string(dst_ptr));
     }
 
-    let mut owned = vec![0u8; total_bytes];
+    // Geometrically grown appendable external buffer (2x capacity when well within heap cap).
+    let target_cap = total_bytes
+        .saturating_mul(2)
+        .checked_next_power_of_two()
+        .unwrap_or(total_bytes)
+        .max(4096);
+    let cap = if vm.heap.charged_bytes().saturating_add(target_cap) <= vm.heap.max_heap_bytes / 2 {
+        target_cap
+    } else {
+        total_bytes
+    };
+    let mut owned = vec![0u8; cap];
     {
         let a_ptr = vm.root_at(saved).as_ptr().unwrap();
         let b_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
@@ -1171,6 +1289,7 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
     }
     vm.pop_roots(saved);
     let (ext_id, data_ptr) = vm.alloc_external_gc(owned.into_boxed_slice())?;
+    vm.heap.set_external_used(ext_id, total_bytes);
     let ptr = vm.alloc_gc(core::mem::size_of::<StringExternalCell>())?;
     unsafe {
         let cell = vm.heap.ptr_to_raw(ptr) as *mut StringExternalCell;

@@ -14,6 +14,9 @@ pub const PIC_PROTO_INLINE: u32 = 3;
 pub const PIC_ABSENT: u32 = 4;
 pub const PIC_ADD_INLINE: u32 = 5;
 pub const PIC_PROTO_OVERFLOW: u32 = 6;
+pub const PIC_REGEXP_LAST_INDEX: u32 = 7;
+pub const PIC_COLL_SIZE: u32 = 8;
+pub const PIC_DATAVIEW_BYTE_LEN: u32 = 9;
 
 /// Synthetic PIC shape IDs for non-`ObjectCell` prototype method caches (must match `dispatch_abi.h`).
 pub const SYNTH_SHAPE_STRING: u32 = 0xFFFF_FF01;
@@ -22,6 +25,7 @@ pub const SYNTH_SHAPE_MAP: u32 = 0xFFFF_FF03;
 pub const SYNTH_SHAPE_SET: u32 = 0xFFFF_FF04;
 pub const SYNTH_SHAPE_REGEXP: u32 = 0xFFFF_FF05;
 pub const SYNTH_SHAPE_FUNCTION: u32 = 0xFFFF_FF06;
+pub const SYNTH_SHAPE_PROMISE: u32 = 0xFFFF_FF07;
 
 /// Single polymorphic inline cache entry (16 bytes).
 #[repr(C)]
@@ -61,6 +65,29 @@ pub struct ByValEntry {
     pub slot_kind: u32,
     /// For `PIC_ADD_INLINE`: target `shape_id`.
     pub new_shape_id: u32,
+}
+
+/// 24-byte megamorphic `GetById` cache entry (cleared on GC / proto_epoch bump).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct MegaGetEntry {
+    pub shape_id: u32,
+    pub mod_key: u32,
+    pub aux_u32: u32,
+    pub slot: u32,
+    pub kind_epoch: u32,
+    pub pad: u32,
+}
+
+/// 24-byte C-visible RegExp fast-path metadata entry (`kind`: 0=none, 1=single ASCII class,
+/// 2=anchored first-ASCII reject, 3=single ASCII literal byte).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RegExpFastEntry {
+    pub mask_lo: u64,
+    pub mask_hi: u64,
+    pub kind: u32,
+    pub aux: u32,
 }
 
 /// Native AOT function signature compiled by `ibex-aot` and invoked via `FuncExecMeta::aot_fn`.
@@ -233,6 +260,16 @@ pub const DISPATCH_BUDGET: i32 = 3;
 pub const DISPATCH_VERIFY_ERR: i32 = 4;
 
 /// Hot VM execution state passed by pointer into `dispatch.c`.
+/// 16-byte direct-mapped cache entry for `PrivateBrandGet(brand, target)` -> inline slot.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct PrivBrandEntry {
+    pub brand_shape: u32,
+    pub target_shape: u32,
+    pub slot: u32,
+    pub pad: u32,
+}
+
 #[repr(C)]
 pub struct VmState {
     /// Opaque pointer back to Rust `Vm`.
@@ -314,12 +351,34 @@ pub struct VmState {
     pub map_proto: HeapPtr32,
     pub set_proto: HeapPtr32,
     pub regexp_proto: HeapPtr32,
+    pub dataview_shape_id: u32,
+    /// 256-entry direct-mapped megamorphic `GetById` cache (cleared on GC / proto_epoch bump).
+    pub mega_get: *mut MegaGetEntry,
+    /// 4-entry cache mapping closure `props` object `shape_id` -> inline `.prototype` slot for fast C `OP_CONSTRUCT`.
+    pub ctor_proto_shapes: [u32; 4],
+    pub ctor_proto_slots: [u32; 4],
+    /// C-visible RegExp fast-path table indexed by `RegExpCell::header.extra` (`compiled_id`).
+    pub regexp_fast: *const RegExpFastEntry,
+    pub num_regexp_fast: u32,
+    /// Cached `proto_epoch` where `Array.prototype[Symbol.iterator]` was verified unmodified.
+    pub fast_array_valid_epoch: u32,
+    /// Cached `proto_epoch` where core built-in prototypes have no `Symbol.toStringTag`.
+    pub to_string_tag_clean_epoch: u32,
+    pub iter_obj_shape: u32,
+    /// Cached `[object ...]` result strings (0=Undefined,1=Null,2=Boolean,3=Number,4=String,5=Array,6=Function,7=Object).
+    pub obj_to_str: [HeapPtr32; 8],
+    pub iter_result_shape: u32,
+    pub promise_proto: HeapPtr32,
+    pub priv_brand_cache: *mut PrivBrandEntry,
 }
 
 const _: () = {
     assert!(core::mem::size_of::<PicEntry>() == 16);
     assert!(core::mem::size_of::<Pic4>() == 64);
     assert!(core::mem::size_of::<ByValEntry>() == 16);
+    assert!(core::mem::size_of::<MegaGetEntry>() == 24);
+    assert!(core::mem::size_of::<RegExpFastEntry>() == 24);
+    assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
     #[cfg(target_pointer_width = "64")]
     {
         assert!(core::mem::size_of::<FuncExecMeta>() == 48);

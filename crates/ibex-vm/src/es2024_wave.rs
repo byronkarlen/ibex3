@@ -114,6 +114,7 @@ pub(crate) fn dispatch_wave(
                 Ok(Value::from_f64(n + delta as f64))
             }
         }
+        BuiltinId::ForInKeys => crate::es2024_wave2::builtin_for_in_keys(vm, arg0),
         _ => Ok(Value::UNDEFINED),
     }
 }

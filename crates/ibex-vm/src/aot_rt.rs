@@ -257,15 +257,24 @@ pub unsafe extern "C" fn ibex_aot_main(
             }
             if cli.print_stats {
                 eprintln!(
-                    "stats: minor_gcs={} major_gcs={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={}",
+                    "stats: minor_gcs={} major_gcs={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={} slow_get_val={} slow_put_val={} slow_construct={} slow_builtin={} slow_add={}",
                     vm.heap.minor_gcs,
                     vm.heap.major_gcs,
                     vm.slow_get_by_id_cnt,
                     vm.slow_put_by_id_cnt,
                     vm.slow_new_obj_cnt,
                     vm.slow_call_cnt,
-                    vm.slow_budget_cnt
+                    vm.slow_budget_cnt,
+                    vm.slow_stats.get_by_val,
+                    vm.slow_stats.put_by_val,
+                    vm.slow_stats.construct,
+                    vm.slow_stats.call_builtin,
+                    vm.slow_stats.add
                 );
+                let detail = vm.format_slow_stats_detail();
+                if !detail.is_empty() {
+                    eprint!("{detail}");
+                }
             }
             0
         }

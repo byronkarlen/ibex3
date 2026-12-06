@@ -34,6 +34,7 @@ struct CliOptions {
     no_lockdown: bool,
     allow_eval: bool,
     print_stats: bool,
+    stats_detail: bool,
     #[cfg(feature = "inspect")]
     cpu_profile: Option<String>,
     #[cfg(feature = "inspect")]
@@ -78,6 +79,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             "--no-lockdown" => opts.no_lockdown = true,
             "--allow-eval" => opts.allow_eval = true,
             "--stats" => opts.print_stats = true,
+            "--stats-detail" => {
+                opts.print_stats = true;
+                opts.stats_detail = true;
+            }
             "--fuel" => {
                 if i + 1 >= args.len() {
                     return Err("--fuel requires an unsigned integer value".to_string());
@@ -229,6 +234,7 @@ fn main() {
         no_lockdown,
         allow_eval,
         print_stats,
+        stats_detail,
         #[cfg(feature = "inspect")]
         cpu_profile,
         #[cfg(feature = "inspect")]
@@ -281,6 +287,9 @@ fn main() {
             }
         }
     };
+    if stats_detail {
+        vm.slow_stats.detail = true;
+    }
     #[cfg(feature = "eval")]
     {
         vm.eval_compiler = Some(Box::new(|vm, src| {
@@ -412,7 +421,7 @@ fn main() {
             b.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
         };
         eprintln!(
-            "stats: minor_gcs={} minor_gc_total_us={} minor_gc_max_us={} minor_gc_buckets={} major_gcs={} major_gc_total_us={} major_gc_max_us={} major_gc_buckets={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={}",
+            "stats: minor_gcs={} minor_gc_total_us={} minor_gc_max_us={} minor_gc_buckets={} major_gcs={} major_gc_total_us={} major_gc_max_us={} major_gc_buckets={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={} slow_get_val={} slow_put_val={} slow_construct={} slow_builtin={} slow_add={}",
             gs.minor_gc_count,
             gs.minor_gc_total_us,
             gs.minor_gc_max_us,
@@ -425,8 +434,17 @@ fn main() {
             vm.slow_put_by_id_cnt,
             vm.slow_new_obj_cnt,
             vm.slow_call_cnt,
-            vm.slow_budget_cnt
+            vm.slow_budget_cnt,
+            vm.slow_stats.get_by_val,
+            vm.slow_stats.put_by_val,
+            vm.slow_stats.construct,
+            vm.slow_stats.call_builtin,
+            vm.slow_stats.add
         );
+        let detail = vm.format_slow_stats_detail();
+        if !detail.is_empty() {
+            eprint!("{detail}");
+        }
     }
     if exit_code != 0 {
         process::exit(exit_code);

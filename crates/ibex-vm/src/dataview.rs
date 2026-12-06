@@ -271,6 +271,8 @@ pub fn alloc_dataview(
         Value::from_f64(byte_len as f64),
     )?;
     let out = vm.root_at(r_obj).as_ptr().unwrap();
+    vm.state.dataview_shape_id =
+        unsafe { (*(vm.heap.ptr_to_raw(out) as *const CellHeader)).extra };
     vm.pop_roots(saved);
     Ok(out)
 }

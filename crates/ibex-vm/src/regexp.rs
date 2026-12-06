@@ -371,9 +371,80 @@ pub enum RegExpError {
 #[derive(Clone, Default)]
 pub struct RegExpCache {
     pub programs: Vec<Arc<CompiledRegExp>>,
+    pub fast_table: Vec<crate::abi::RegExpFastEntry>,
     pub by_key: HashMap<(String, u32), u32>,
     /// Fast FNV-1a bucket index `(hash, flags) -> program ids` avoiding `String` alloc on cache hit.
     pub by_hash: crate::shape::FxHashMap<(u64, u32), Vec<u32>>,
+}
+
+fn build_regexp_fast_entry(c: &CompiledRegExp) -> crate::abi::RegExpFastEntry {
+    use crate::abi::RegExpFastEntry;
+    let icase = (c.flags & FLAG_I) != 0;
+    let multiline = (c.flags & FLAG_M) != 0;
+    let unicode = (c.flags & FLAG_U) != 0;
+    // Kind 3 / Kind 1: unanchored single-character op `[Save(0), op, Save(1), Match]`.
+    if !unicode
+        && c.ops.len() == 4
+        && matches!(c.ops[0], Op::Save(0))
+        && matches!(c.ops[2], Op::Save(1))
+        && matches!(c.ops[3], Op::Match)
+    {
+        match c.ops[1] {
+            Op::Lit(u) if u < 128 && !icase => {
+                return RegExpFastEntry { mask_lo: 0, mask_hi: 0, kind: 3, aux: u as u32 };
+            }
+            Op::Lit(u) if u < 128 => {
+                let mut m = [0u64; 2];
+                set_mask_bit(&mut m, u as u8);
+                set_mask_bit(&mut m, ascii_flip_case(u as u8));
+                return RegExpFastEntry { mask_lo: m[0], mask_hi: m[1], kind: 1, aux: 0 };
+            }
+            Op::Class(cid) => {
+                let cls = &c.classes[cid as usize];
+                if !cls.negated
+                    && cls.ranges.is_empty()
+                    && cls.astral_ranges.is_empty()
+                    && cls.unicode_props.is_empty()
+                {
+                    let mut m = [0u64; 2];
+                    for b in 0..128u8 {
+                        if cls.matches(b as u16, icase) {
+                            set_mask_bit(&mut m, b);
+                        }
+                    }
+                    let non_ascii_bail = if cls.specials != 0 { 1 } else { 0 };
+                    return RegExpFastEntry { mask_lo: m[0], mask_hi: m[1], kind: 1, aux: non_ascii_bail };
+                }
+            }
+            Op::Digit(false) | Op::Word(false) | Op::Space(false) => {
+                let mut m = [0u64; 2];
+                for b in 0..128u8 {
+                    let hit = match c.ops[1] {
+                        Op::Digit(false) => is_digit(b as u16),
+                        Op::Word(false) => is_word(b as u16),
+                        Op::Space(false) => is_space(b as u16),
+                        _ => false,
+                    };
+                    if hit {
+                        set_mask_bit(&mut m, b);
+                    }
+                }
+                let non_ascii_bail = if matches!(c.ops[1], Op::Space(false)) { 1 } else { 0 };
+                return RegExpFastEntry { mask_lo: m[0], mask_hi: m[1], kind: 1, aux: non_ascii_bail };
+            }
+            _ => {}
+        }
+    }
+    // Kind 2: anchored non-multiline start-byte reject (`^...` rules like marked/js-yaml).
+    if c.anchored_start && !multiline && c.has_first_ascii_mask {
+        return RegExpFastEntry {
+            mask_lo: c.first_ascii_mask[0],
+            mask_hi: c.first_ascii_mask[1],
+            kind: 2,
+            aux: 0,
+        };
+    }
+    RegExpFastEntry::default()
 }
 
 #[inline]
@@ -399,6 +470,7 @@ impl RegExpCache {
         }
         let compiled = Arc::new(compile_regexp(source, flags)?);
         let id = self.programs.len() as u32;
+        self.fast_table.push(build_regexp_fast_entry(&compiled));
         self.programs.push(compiled.clone());
         self.by_key.insert((source.to_string(), flags), id);
         self.by_hash.entry((h, flags)).or_default().push(id);

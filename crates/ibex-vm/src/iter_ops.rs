@@ -100,6 +100,8 @@ fn ensure_iter_proto_and_shape(vm: &mut Vm) -> Result<(HeapPtr32, u32), OutOfMem
         vm.iter_obj_shape = vm
             .shapes
             .new_root_shape_with_reserved(4, SHAPE_FLAG_ITERATOR);
+        vm.state.iter_obj_shape = vm.iter_obj_shape;
+        let _ = ensure_iter_result_shape(vm);
     }
     Ok((vm.roots.iter_proto, vm.iter_obj_shape))
 }
@@ -121,6 +123,7 @@ fn ensure_iter_result_shape(vm: &mut Vm) -> u32 {
         .transition_add(sh1, a_done, PROP_DEFAULT)
         .expect("iter result done shape");
     vm.iter_result_shape = sh2;
+    vm.state.iter_result_shape = sh2;
     sh2
 }
 
@@ -564,11 +567,17 @@ pub fn builtin_is_fast_array(vm: &mut Vm, args: &[Value]) -> Value {
     }
     let cur_epoch = vm.shapes.proto_epoch;
     if vm.fast_array_iter_epoch == cur_epoch {
+        if vm.fast_array_iter_ok {
+            vm.state.fast_array_valid_epoch = cur_epoch;
+        }
         return Value::from_bool(vm.fast_array_iter_ok);
     }
     let ok = check_array_iterator_unmodified(vm);
     vm.fast_array_iter_epoch = cur_epoch;
     vm.fast_array_iter_ok = ok;
+    if ok {
+        vm.state.fast_array_valid_epoch = cur_epoch;
+    }
     Value::from_bool(ok)
 }
 
@@ -1003,6 +1012,8 @@ pub fn resolve_regexp_lit_cached(
         .regexps
         .compile_or_get(src_str, flags)
         .map_err(|e| vm.make_syntax_error(&e))?;
+    vm.state.regexp_fast = vm.regexps.fast_table.as_ptr();
+    vm.state.num_regexp_fast = vm.regexps.fast_table.len() as u32;
     vm.regexp_lit_cache[idx] = (pr, fr, compiled_id, flags);
     Ok(Some((compiled_id, flags)))
 }
@@ -1060,6 +1071,44 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
             .map_err(|_| vm.make_range_error("Out of memory"))?
     };
     let avail = vm.available_fuel();
+    if avail == u64::MAX
+        && let Some(&fe) = vm.regexps.fast_table.get(compiled_id as usize)
+        && fe.kind != 0
+    {
+        let (r, tb, _, _) = unsafe { string_parts(vm.heap.cage_base(), str_ptr) };
+        if !tb {
+            if fe.kind == 3 {
+                return Ok(Value::from_bool(r.contains(&(fe.aux as u8))));
+            } else if fe.kind == 1 {
+                let mut bailed = false;
+                for &b in r {
+                    if b < 128 {
+                        let m = if b < 64 { fe.mask_lo } else { fe.mask_hi };
+                        if ((m >> (b & 63)) & 1) != 0 {
+                            return Ok(Value::TRUE);
+                        }
+                    } else if fe.aux != 0 {
+                        bailed = true;
+                        break;
+                    }
+                }
+                if !bailed {
+                    return Ok(Value::FALSE);
+                }
+            } else if fe.kind == 2 {
+                if r.is_empty() {
+                    return Ok(Value::FALSE);
+                }
+                let b = r[0];
+                if b < 128 {
+                    let m = if b < 64 { fe.mask_lo } else { fe.mask_hi };
+                    if ((m >> (b & 63)) & 1) == 0 {
+                        return Ok(Value::FALSE);
+                    }
+                }
+            }
+        }
+    }
     let host_bounded = avail != u64::MAX && avail <= MAX_BACKTRACK_STEPS as u64;
     let step_budget = if avail == u64::MAX {
         MAX_BACKTRACK_STEPS

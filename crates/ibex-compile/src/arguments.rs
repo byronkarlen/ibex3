@@ -32,47 +32,20 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    /// Populate `SynthId::FnArguments(self.id)` at function entry before default initializers run.
+    /// Populate `SynthId::FnArguments(self.id)` directly from the VM `CallFrame` (`fp->argc` / `NewRestArray`),
+    /// avoiding any caller-side `ArgsState` tracking overhead.
     pub(crate) fn init_fn_arguments(&mut self, _unit: Unit<'a>) -> Result<()> {
         if !self.analysis.fns_using_arguments.contains(&self.id) {
             return Ok(());
         }
         let mark = self.mark();
-        let state = self.synth_reg(SynthId::ArgsState)?;
-        let self_fn = self.alloc()?;
-        self.load_synth(self_fn, SynthId::SelfClosure(self.id))?;
-        let zero = self.alloc()?;
-        self.number(zero, 0.0)?;
-        let one = self.alloc()?;
-        self.number(one, 1.0)?;
-        let cur_callee = self.alloc()?;
-        self.emit(Opcode::GetByVal, &[cur_callee, state, zero]);
-
         let args_reg = self.alloc()?;
-        let fallback = self.ir.label();
-        let done = self.ir.label();
-        self.ir
-            .branch(Opcode::JStrictNeq, &[cur_callee, self_fn], fallback);
-
-        // Matched caller-provided arguments list.
-        self.emit(Opcode::GetByVal, &[args_reg, state, one]);
-        let undef = self.alloc()?;
-        self.emit(Opcode::LoadUndef, &[undef]);
-        self.emit(Opcode::PutByVal, &[state, zero, undef]);
-        self.emit(Opcode::PutByVal, &[state, one, undef]);
-        self.ir.jump(done);
-
-        // Fallback when invoked from native/host/cross-module code without caller side-channel.
-        // Use the raw incoming arguments captured at instruction 0 before prologue regs were initialized.
-        self.ir.bind(fallback);
         self.needs_argc = true;
         if let Some(raw_reg) = self.raw_args_reg {
             self.mov(args_reg, raw_reg);
         } else {
             self.emit(Opcode::NewRestArray, &[args_reg, 0]);
         }
-
-        self.ir.bind(done);
         self.call_builtin(args_reg, 502, &[args_reg])?;
         self.store_synth(SynthId::FnArguments(self.id), args_reg)?;
         self.release(mark);

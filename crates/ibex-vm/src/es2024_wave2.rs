@@ -966,3 +966,351 @@ pub fn builtin_get_own_property_descriptors(vm: &mut Vm, obj: Value) -> Result<V
     }
     Ok(scope.get(h_out))
 }
+
+#[inline]
+fn is_object_proto_for_in_clean(vm: &mut Vm) -> bool {
+    let cur_epoch = vm.shapes.proto_epoch;
+    if vm.for_in_obj_proto_epoch == cur_epoch {
+        return vm.for_in_obj_proto_clean;
+    }
+    let op = vm.roots.intrinsics.object_proto;
+    let sh = unsafe { (*(vm.heap.ptr_to_raw(op) as *const ibex_heap::ObjectCell)).header.extra };
+    let clean = vm.shapes.own_keys_in_order(sh).into_iter().all(|(atom, desc)| {
+        (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0
+            || crate::symbol::is_hidden_prop_key(vm.roots.atoms.get_str(atom))
+    });
+    vm.for_in_obj_proto_epoch = cur_epoch;
+    vm.for_in_obj_proto_clean = clean;
+    clean
+}
+
+/// Fast ES2024 `for..in` enumerable string key collector (walk own + prototype chain with shadowing).
+/// Replaces the compiler's 55-line bytecode loop calling `getOwnPropertyNames` + `getOwnPropertyDescriptor`.
+pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
+    if target.is_null() || target.is_undefined() {
+        let arr = crate::array::alloc_array(vm, 0, ibex_heap::ElementsKind::PackedValues)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        return Ok(Value::from_object(arr));
+    }
+
+    // Ultra-fast path: ordinary object with null or clean `Object.prototype` and no boxed-string slots.
+    if target.is_object() {
+        let ptr = target.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Object) {
+            let proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto };
+            let proto_clean = proto.is_null()
+                || (proto == vm.roots.intrinsics.object_proto && is_object_proto_for_in_clean(vm));
+            if proto_clean && crate::es2024_ops::boxed_string_indices(vm, target).is_none() {
+                let raw_keys = vm.shapes.own_keys_in_order(hdr.extra);
+                if raw_keys.is_empty() {
+                    let arr = crate::array::alloc_array(vm, 0, ibex_heap::ElementsKind::PackedValues)
+                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    return Ok(Value::from_object(arr));
+                }
+                let has_index_like = raw_keys.iter().any(|&(atom, _)| {
+                    vm.roots
+                        .atoms
+                        .get_str(atom)
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_digit)
+                });
+                let ordered = if has_index_like {
+                    crate::descriptor::order_own_prop_keys(&vm.roots.atoms, raw_keys)
+                } else {
+                    raw_keys
+                };
+                let mut enum_atoms: Vec<u32> = Vec::with_capacity(ordered.len());
+                for (atom, desc) in ordered {
+                    if (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0
+                        && !crate::symbol::is_hidden_prop_key(vm.roots.atoms.get_str(atom))
+                    {
+                        enum_atoms.push(atom);
+                    }
+                }
+                let mut scope = vm.root_scope();
+                let arr = crate::array::alloc_array(
+                    scope.vm(),
+                    enum_atoms.len(),
+                    ibex_heap::ElementsKind::PackedValues,
+                )
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                let h_arr = scope.root(Value::from_object(arr));
+                for atom in enum_atoms {
+                    let sp = scope
+                        .vm()
+                        .get_atom_str_cell(atom)
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    let arr_p = scope.get_ptr(h_arr);
+                    crate::array::array_push(scope.vm(), arr_p, Value::from_string(sp))
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                }
+                return Ok(scope.get(h_arr));
+            }
+        }
+    }
+
+    // General ES2024 path: prototype chain walk with non-enumerable shadowing + Proxy/String/Array support.
+    let mut scope = vm.root_scope();
+    let h_cur = scope.root(target);
+    let arr = crate::array::alloc_array(scope.vm(), 4, ibex_heap::ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_arr = scope.root(Value::from_object(arr));
+    let mut seen = std::collections::HashSet::<String>::new();
+
+    for _ in 0..1024 {
+        let cur = scope.get(h_cur);
+        if cur.is_null() || cur.is_undefined() {
+            break;
+        }
+        if cur.is_string() {
+            let s = unsafe {
+                crate::string::heap_string_to_rust(
+                    scope.vm_ref().heap.cage_base(),
+                    cur.as_ptr().unwrap(),
+                )
+            };
+            let len = s.encode_utf16().count();
+            for i in 0..len {
+                let k = i.to_string();
+                if seen.insert(k.clone()) {
+                    let sp = scope
+                        .vm()
+                        .alloc_str(&k)
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    let arr_p = scope.get_ptr(h_arr);
+                    crate::array::array_push(scope.vm(), arr_p, Value::from_string(sp))
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                }
+            }
+            let sp = scope.vm_ref().roots.intrinsics.string_proto;
+            scope.set(h_cur, Value::from_object(sp));
+            continue;
+        }
+        if !cur.is_object() {
+            break;
+        }
+        let ptr = cur.as_ptr().unwrap();
+        let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Proxy) {
+            let own = crate::proxy::proxy_own_keys(scope.vm(), ptr)?;
+            let h_own = scope.root(own);
+            let n = array_len(scope.vm_ref(), scope.get_ptr(h_own));
+            for i in 0..n {
+                let kv = array_get(scope.vm_ref(), scope.get_ptr(h_own), i);
+                if !kv.is_string() {
+                    continue;
+                }
+                let kname = unsafe {
+                    crate::string::heap_string_to_rust(
+                        scope.vm_ref().heap.cage_base(),
+                        kv.as_ptr().unwrap(),
+                    )
+                };
+                if seen.contains(&kname) {
+                    continue;
+                }
+                let h_kv = scope.root(kv);
+                let cur_live = scope.get(h_cur);
+                let desc = crate::descriptor::builtin_get_own_property_descriptor(
+                    scope.vm(),
+                    cur_live,
+                    kv,
+                )?;
+                if !desc.is_undefined() {
+                    seen.insert(kname);
+                    let a_enum = scope.vm().roots.atoms.intern("enumerable");
+                    let ev = crate::object::get_prop_by_atom(scope.vm(), desc, a_enum);
+                    if unsafe {
+                        crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), ev)
+                    } {
+                        let kv_live = scope.get(h_kv);
+                        let arr_p = scope.get_ptr(h_arr);
+                        crate::array::array_push(scope.vm(), arr_p, kv_live)
+                            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    }
+                }
+            }
+            let cur_p = scope.get_ptr(h_cur);
+            let next = crate::proxy::proxy_get_proto(scope.vm(), cur_p)?;
+            scope.set(h_cur, next);
+            continue;
+        }
+
+        // Ordinary / Array / TypedArray / etc.: collect own string keys + enum flags.
+        let own_entries: Vec<(String, bool)> = match hdr.kind() {
+            Some(CellKind::Object) => {
+                let mut out = Vec::new();
+                if let Some((_, indices)) = crate::es2024_ops::boxed_string_indices(scope.vm_ref(), cur) {
+                    for i in indices {
+                        out.push((i.to_string(), true));
+                    }
+                }
+                let keys = crate::descriptor::order_own_prop_keys(
+                    &scope.vm_ref().roots.atoms,
+                    scope.vm_ref().shapes.own_keys_in_order(hdr.extra),
+                );
+                for (atom, desc) in keys {
+                    let name = scope.vm_ref().roots.atoms.get_str(atom);
+                    if !crate::symbol::is_hidden_prop_key(name) {
+                        out.push((name.to_owned(), (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0));
+                    }
+                }
+                out
+            }
+            Some(CellKind::Array) => {
+                let mut out = Vec::new();
+                let len = array_len(scope.vm_ref(), ptr);
+                for i in 0..len {
+                    if crate::array::array_has(scope.vm_ref(), ptr, i) {
+                        out.push((i.to_string(), true));
+                    }
+                }
+                out.push(("length".to_owned(), false));
+                let props = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+                if !props.is_null() {
+                    let phdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(props) as *const CellHeader) };
+                    let keys = crate::descriptor::order_own_prop_keys(
+                        &scope.vm_ref().roots.atoms,
+                        scope.vm_ref().shapes.own_keys_in_order(phdr.extra),
+                    );
+                    for (atom, desc) in keys {
+                        let name = scope.vm_ref().roots.atoms.get_str(atom);
+                        if !crate::symbol::is_hidden_prop_key(name) {
+                            out.push((name.to_owned(), (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0));
+                        }
+                    }
+                }
+                out
+            }
+            _ => {
+                let names = crate::descriptor::collect_own_property_names(scope.vm_ref(), cur);
+                let mut out = Vec::with_capacity(names.len());
+                for kname in names {
+                    let sp = scope
+                        .vm()
+                        .alloc_str(&kname)
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    let cur_live = scope.get(h_cur);
+                    let desc = crate::descriptor::builtin_get_own_property_descriptor(
+                        scope.vm(),
+                        cur_live,
+                        Value::from_string(sp),
+                    )?;
+                    if !desc.is_undefined() {
+                        let a_enum = scope.vm().roots.atoms.intern("enumerable");
+                        let ev = crate::object::get_prop_by_atom(scope.vm(), desc, a_enum);
+                        let is_en = unsafe {
+                            crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), ev)
+                        };
+                        out.push((kname, is_en));
+                    }
+                }
+                out
+            }
+        };
+
+        for (kname, enumerable) in own_entries {
+            if seen.insert(kname.clone()) && enumerable {
+                let sp = scope
+                    .vm()
+                    .alloc_str(&kname)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                let arr_p = scope.get_ptr(h_arr);
+                crate::array::array_push(scope.vm(), arr_p, Value::from_string(sp))
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            }
+        }
+
+        let cur_live = scope.get(h_cur);
+        let next_p = crate::object::prototype_of(scope.vm_ref(), cur_live);
+        if next_p.is_null() {
+            break;
+        }
+        scope.set(h_cur, Value::from_object(next_p));
+    }
+
+    Ok(scope.get(h_arr))
+}
+
+/// Populate `vm.obj_to_str_atoms` / `vm.state.obj_to_str` and verify whether core built-in
+/// prototypes have no `Symbol.toStringTag` property for the current `proto_epoch`.
+pub(crate) fn ensure_obj_to_str_fast_cache(vm: &mut Vm) {
+    const TAGS: [&str; 8] = [
+        "[object Undefined]",
+        "[object Null]",
+        "[object Boolean]",
+        "[object Number]",
+        "[object String]",
+        "[object Array]",
+        "[object Function]",
+        "[object Object]",
+    ];
+    if vm.obj_to_str_atoms[0] == 0 {
+        for (i, &t) in TAGS.iter().enumerate() {
+            let a = vm.roots.atoms.intern(t);
+            vm.obj_to_str_atoms[i] = a;
+            if let Ok(p) = vm.get_atom_str_cell(a) {
+                vm.state.obj_to_str[i] = p;
+            }
+        }
+    }
+    let cur_epoch = vm.shapes.proto_epoch;
+    if vm.state.to_string_tag_clean_epoch == cur_epoch {
+        return;
+    }
+    let tag_atom = vm
+        .roots
+        .atoms
+        .intern(&crate::collections::symbol_to_prop_key(
+            crate::collections::SYM_TO_STRING_TAG,
+        ));
+    let protos = [
+        vm.roots.intrinsics.object_proto,
+        vm.roots.intrinsics.array_proto,
+        vm.roots.intrinsics.function_proto,
+        vm.roots.intrinsics.string_proto,
+        vm.roots.intrinsics.number_proto,
+        vm.roots.intrinsics.boolean_proto,
+    ];
+    let clean = protos.iter().all(|&p| {
+        p.is_null() || !crate::object::has_prop_by_atom(vm, Value::from_object(p), tag_atom)
+    });
+    if clean {
+        vm.state.to_string_tag_clean_epoch = cur_epoch;
+    }
+}
+
+pub(crate) fn cache_ctor_proto_shape_impl(
+    vm: &mut Vm,
+    cl_ptr: ibex_value::HeapPtr32,
+    proto_atom: u32,
+    root_shape: u32,
+) {
+    let props = unsafe {
+        let cl = &mut *(vm.heap.ptr_to_raw(cl_ptr) as *mut ibex_heap::ClosureCell);
+        cl.instance_shape = root_shape;
+        cl.props
+    };
+    if props.is_null() {
+        return;
+    }
+    let phdr = unsafe { *(vm.heap.ptr_to_raw(props) as *const ibex_heap::CellHeader) };
+    if phdr.kind() == Some(ibex_heap::CellKind::Object)
+        && let Some(desc) = vm.shapes.lookup(phdr.extra, proto_atom)
+        && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
+        && desc.slot < phdr.aux() as u32
+    {
+        let psh = phdr.extra;
+        if !vm.state.ctor_proto_shapes.contains(&psh) {
+            for k in 0..4 {
+                if vm.state.ctor_proto_shapes[k] == 0 {
+                    vm.state.ctor_proto_shapes[k] = psh;
+                    vm.state.ctor_proto_slots[k] = desc.slot;
+                    break;
+                }
+            }
+        }
+    }
+}

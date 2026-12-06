@@ -552,6 +552,7 @@ pub fn promise_get_prop(
     receiver: Value,
     ptr: HeapPtr32,
     atom: u32,
+    pic: Option<&mut crate::abi::Pic4>,
 ) -> Result<Value, Value> {
     let (props, proto) = unsafe {
         let p = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::PromiseCell);
@@ -567,7 +568,57 @@ pub fn promise_get_prop(
             return crate::descriptor::read_own_prop_value(vm, receiver, props, desc);
         }
     }
-    crate::object::get_prop_result(vm, Value::from_object(proto), atom, None)
+    let synth = if props.is_null() && proto == vm.roots.intrinsics.promise_proto {
+        crate::abi::SYNTH_SHAPE_PROMISE
+    } else {
+        0
+    };
+    crate::object::lookup_proto_chain(
+        vm,
+        receiver,
+        proto,
+        atom,
+        if synth != 0 { pic } else { None },
+        synth,
+    )
+}
+
+/// Record `PIC_DATAVIEW_BYTE_LEN` when `slot_val` is `DataView.prototype.byteLength` getter.
+#[inline]
+pub fn try_record_dataview_byte_len_pic(
+    vm: &Vm,
+    receiver_shape: u32,
+    slot_val: Value,
+    pic: Option<&mut crate::abi::Pic4>,
+) {
+    if receiver_shape == 0 || receiver_shape != vm.state.dataview_shape_id {
+        return;
+    }
+    let Some(p) = pic else { return };
+    let (getter, _) = crate::descriptor::read_accessor_pair(vm, slot_val);
+    let Some(gp) = getter.as_ptr().filter(|_| getter.is_object()) else {
+        return;
+    };
+    let ghdr = unsafe { *(vm.heap.ptr_to_raw(gp) as *const ibex_heap::CellHeader) };
+    if ghdr.kind() == Some(ibex_heap::CellKind::NativeFn)
+        && ghdr.extra == crate::builtins::BuiltinId::DataViewGetByteLength as u32
+    {
+        let entry = crate::abi::PicEntry {
+            shape_id: receiver_shape,
+            aux_u32: 0,
+            slot: 0,
+            kind_epoch: crate::abi::PicEntry::pack_kind_epoch(
+                crate::abi::PIC_DATAVIEW_BYTE_LEN,
+                vm.shapes.proto_epoch,
+            ),
+        };
+        for e in &mut p.entries {
+            if e.shape_id == entry.shape_id || e.shape_id == 0 {
+                *e = entry;
+                return;
+            }
+        }
+    }
 }
 
 /// `[[Set]]` on `PromiseCell`: stores own properties in `PromiseCell.props`.
