@@ -387,9 +387,12 @@ pub fn restore_snapshot_with_caps(
     vm.shapes = shapes;
     vm.roots.promise_settled = promise_settled;
     vm.roots.combinator_remaining = combinator_remaining;
+    vm.roots.bound_preset_bytes =
+        crate::aux_budget::bound_callbacks_preset_bytes(&bound_callbacks);
     vm.roots.bound_callbacks = bound_callbacks;
     vm.roots.web_slots = web_slots;
     vm.roots.abort_signal_atom = abort_signal_atom;
+    vm.sync_kernel_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
     crate::host::rebind_snapshot_ext_natives(&mut vm, &ext_natives)?;
     for (slot, cb) in bindings {
         vm.roots.cap_table.bind_prelude_slot(slot, cb)?;
@@ -423,6 +426,7 @@ pub fn restore_snapshot_with_caps(
         vm.lockdown_intrinsics();
     }
 
+    vm.sync_kernel_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
     vm.sync_state_from_heap();
     Ok(vm)
 }

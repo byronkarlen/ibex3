@@ -352,9 +352,7 @@ pub unsafe extern "C" fn ibex_aot_dispatch_interpreted(
     vm.state.fp = nxt;
     vm.state.status = DISPATCH_OK;
     let cage_ptr = vm.state.cage_base;
-    let status = unsafe {
-        crate::vm::ibex_dispatch_enter(state, code_ptr, regs_ptr, cage_ptr, ics_ptr, budget)
-    };
+    let status = unsafe { vm.enter_c_dispatch(code_ptr, regs_ptr, cage_ptr, ics_ptr, budget) };
     vm.state.entry_fp = prev_entry_fp;
     if status == DISPATCH_OK && !out_ret.is_null() {
         unsafe { *out_ret = vm.state.return_val.raw() };

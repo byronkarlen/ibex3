@@ -999,62 +999,67 @@ pub fn builtin_object_from_entries(vm: &mut Vm, iterable: Value) -> Result<Value
                 .map_err(|_| Value::UNDEFINED)?;
         }
         steps += 1;
-        let nf = scope.get(h_next);
-        let it = scope.get(h_iter);
-        let step = scope.vm().call_value(nf, it, &[])?;
+        // Sub-scope per iteration keeps root stack O(1) while short-borrow `Local<'a>`
+        // prevents holding any unrooted `Value` across allocating / re-entrant calls.
+        // @ref LLP 0015#42-honest-crust-kernel-tcb--sound-short-borrow-locala-api-piloted-first — Local<'a> 3-file pilot (object_es2024)
+        let mut iter_scope = scope.sub_scope();
+        let nf = iter_scope.get_local(h_next).value();
+        let it = iter_scope.get_local(h_iter).value();
+        let step = iter_scope.vm().call_value(nf, it, &[])?;
         if !step.is_object() {
-            return Err(scope
+            return Err(iter_scope
                 .vm()
                 .make_type_error("Iterator result is not an object"));
         }
-        let h_step = scope.root(step);
-        let done_v = get_prop_result(scope.vm(), step, a_done, None)?;
-        if unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), done_v) } {
+        let h_step = iter_scope.root(step);
+        let done_v = get_prop_result(iter_scope.vm(), step, a_done, None)?;
+        if unsafe { value_to_bool(iter_scope.vm_ref().heap.cage_base(), done_v) } {
             break;
         }
-        let sv = scope.get(h_step);
-        let entry = get_prop_result(scope.vm(), sv, a_val, None)?;
-        let h_entry = scope.root(entry);
+        let sv = iter_scope.get_local(h_step).value();
+        let entry = get_prop_result(iter_scope.vm(), sv, a_val, None)?;
+        let h_entry = iter_scope.root(entry);
 
         let body_res: Result<(), Value> = (|| {
-            let e = scope.get(h_entry);
+            let e = iter_scope.get_local(h_entry);
             if !e.is_object() {
-                return Err(scope
+                return Err(iter_scope
                     .vm()
                     .make_type_error("Iterator value is not an entry object"));
             }
-            let k = get_prop_result(scope.vm(), e, a0, None)?;
-            let h_k = scope.root(k);
-            let e = scope.get(h_entry);
-            let v = get_prop_result(scope.vm(), e, a1, None)?;
-            let h_v = scope.root(v);
-            let kv = scope.get(h_k);
-            let atom = to_property_key_atom(scope.vm(), kv)?;
+            let e_val = e.value();
+            let k = get_prop_result(iter_scope.vm(), e_val, a0, None)?;
+            let h_k = iter_scope.root(k);
+            let e2 = iter_scope.get_local(h_entry).value();
+            let v = get_prop_result(iter_scope.vm(), e2, a1, None)?;
+            let h_v = iter_scope.root(v);
+            let kv = iter_scope.get_local(h_k).value();
+            let atom = to_property_key_atom(iter_scope.vm(), kv)?;
             // CreateDataPropertyOrThrow (never triggers prototype setters!)
-            let out_ptr = scope.get_ptr(h_out);
-            let vv = scope.get(h_v);
-            put_own_prop_unchecked(scope.vm(), out_ptr, atom, vv)
-                .map_err(|_| scope.vm().make_range_error("Out of memory"))
+            let out_ptr = iter_scope.get_ptr(h_out);
+            let vv = iter_scope.get_local(h_v).value();
+            put_own_prop_unchecked(iter_scope.vm(), out_ptr, atom, vv)
+                .map_err(|_| iter_scope.vm().make_range_error("Out of memory"))
         })();
 
         if let Err(err) = body_res {
-            let h_err = scope.root(err);
-            let it = scope.get(h_iter);
-            scope.vm().state.exception = Value::UNDEFINED;
-            scope.vm().roots.pending_exception = Value::UNDEFINED;
-            if let Ok(ret_fn) = get_prop_result(scope.vm(), it, a_ret, None)
+            let h_err = iter_scope.root(err);
+            let it = iter_scope.get_local(h_iter).value();
+            iter_scope.vm().state.exception = Value::UNDEFINED;
+            iter_scope.vm().roots.pending_exception = Value::UNDEFINED;
+            if let Ok(ret_fn) = get_prop_result(iter_scope.vm(), it, a_ret, None)
                 && !ret_fn.is_undefined()
                 && !ret_fn.is_null()
             {
-                let it2 = scope.get(h_iter);
-                let _ = scope.vm().call_value(ret_fn, it2, &[]);
-                scope.vm().state.exception = Value::UNDEFINED;
-                scope.vm().roots.pending_exception = Value::UNDEFINED;
+                let it2 = iter_scope.get_local(h_iter).value();
+                let _ = iter_scope.vm().call_value(ret_fn, it2, &[]);
+                iter_scope.vm().state.exception = Value::UNDEFINED;
+                iter_scope.vm().roots.pending_exception = Value::UNDEFINED;
             }
-            return Err(scope.get(h_err));
+            return Err(iter_scope.get_local(h_err).value());
         }
     }
-    Ok(scope.get(h_out))
+    Ok(scope.get_local(h_out).value())
 }
 
 /// ES2024 §20.1.3.6 `Object.prototype.toString()`.

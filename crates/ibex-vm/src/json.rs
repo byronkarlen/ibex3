@@ -26,33 +26,25 @@ pub fn json_parse(vm: &mut Vm, input: &str) -> Result<Value, Value> {
 }
 
 /// Full ECMA-262 `JSON.parse(text, reviver?)` with optional bottom-up `reviver(key, value)`.
+///
+/// @ref LLP 0015#42-honest-crust-kernel-tcb--sound-short-borrow-locala-api-piloted-first — Local<'a> + VmScratch 3-file pilot (json)
 pub fn json_parse_with_reviver(vm: &mut Vm, parsed: Value, reviver: Value) -> Result<Value, Value> {
     if !crate::proxy::is_callable(vm, reviver) {
         return Ok(parsed);
     }
-    let saved = vm.push_root(parsed);
-    let r_rev = vm.push_root(reviver);
-    let op = vm.roots.intrinsics.object_proto;
-    let holder = alloc_object_with_proto(vm, op, 2).map_err(|_| {
-        vm.pop_roots(saved);
-        vm.make_range_error("out of memory")
-    })?;
-    let r_holder = vm.push_root(Value::from_object(holder));
-    let a_empty = vm.roots.atoms.intern("");
-    let parsed_live = vm.root_at(saved);
-    put_own_prop_unchecked(
-        vm,
-        vm.root_at(r_holder).as_ptr().unwrap(),
-        a_empty,
-        parsed_live,
-    )
-    .map_err(|_| {
-        vm.pop_roots(saved);
-        vm.make_range_error("out of memory")
-    })?;
-    let res = internalize_json_property(vm, r_rev, r_holder, "", a_empty, 0);
-    vm.pop_roots(saved);
-    res
+    let mut scope = vm.root_scope();
+    let h_parsed = scope.root(parsed);
+    let h_rev = scope.root(reviver);
+    let op = scope.vm_ref().roots.intrinsics.object_proto;
+    let holder = alloc_object_with_proto(scope.vm(), op, 2)
+        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+    let h_holder = scope.root(Value::from_object(holder));
+    let a_empty = scope.vm().roots.atoms.intern("");
+    let parsed_live = scope.get_local(h_parsed).value();
+    let holder_ptr = scope.get_ptr(h_holder);
+    put_own_prop_unchecked(scope.vm(), holder_ptr, a_empty, parsed_live)
+        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+    internalize_json_property(&mut scope, h_rev, h_holder, "", a_empty, 0)
 }
 
 fn create_data_prop_best_effort(
@@ -108,109 +100,111 @@ fn delete_prop_best_effort(vm: &mut Vm, target: Value, atom: u32) -> Result<(), 
     Ok(())
 }
 
-fn internalize_json_property(
-    vm: &mut Vm,
-    r_rev: usize,
-    r_holder: usize,
+fn internalize_json_property<'s>(
+    parent: &mut crate::root::RootScope<'s>,
+    h_rev: crate::root::Handle<'s>,
+    h_holder: crate::root::Handle<'s>,
     name: &str,
     name_atom: u32,
     depth: usize,
 ) -> Result<Value, Value> {
     if depth > 512 {
-        return Err(vm.make_range_error("JSON.parse: maximum reviver depth exceeded"));
+        return Err(parent
+            .vm()
+            .make_range_error("JSON.parse: maximum reviver depth exceeded"));
     }
-    let holder = vm.root_at(r_holder);
-    let val = crate::object::get_prop_result(vm, holder, name_atom, None)?;
-    let r_val = vm.push_root(val);
+    let holder = parent.get_local(h_holder).value();
+    let val = crate::object::get_prop_result(parent.vm(), holder, name_atom, None)?;
+    let mut scope = parent.sub_scope();
+    let h_val = scope.root(val);
     if val.is_object() {
-        let is_arr =
-            crate::es2024_wave2::is_array_es2024(vm, val).inspect_err(|_| vm.pop_roots(r_val))?;
+        let is_arr = crate::es2024_wave2::is_array_es2024(scope.vm(), val)?;
         if is_arr {
-            let v_live = vm.root_at(r_val);
-            let len =
-                crate::array_generic::to_length(vm, v_live).inspect_err(|_| vm.pop_roots(r_val))?;
+            let v_live = scope.get_local(h_val).value();
+            let len = crate::array_generic::to_length(scope.vm(), v_live)?;
             for i in 0..len {
                 let key_s = i.to_string();
-                let k_atom = vm.roots.atoms.intern(&key_s);
-                let new_el = internalize_json_property(vm, r_rev, r_val, &key_s, k_atom, depth + 1)
-                    .inspect_err(|_| vm.pop_roots(r_val))?;
-                let v_live = vm.root_at(r_val);
+                let k_atom = scope.vm().roots.atoms.intern(&key_s);
+                let new_el =
+                    internalize_json_property(&mut scope, h_rev, h_val, &key_s, k_atom, depth + 1)?;
+                let v_live = scope.get_local(h_val).value();
                 if new_el.is_undefined() {
-                    delete_prop_best_effort(vm, v_live, k_atom)
-                        .inspect_err(|_| vm.pop_roots(r_val))?;
+                    delete_prop_best_effort(scope.vm(), v_live, k_atom)?;
                 } else {
-                    create_data_prop_best_effort(vm, v_live, &key_s, new_el)
-                        .inspect_err(|_| vm.pop_roots(r_val))?;
+                    create_data_prop_best_effort(scope.vm(), v_live, &key_s, new_el)?;
                 }
             }
         } else {
-            let v_live = vm.root_at(r_val);
-            let keys: Vec<(u32, String)> = if crate::proxy::is_proxy(vm, v_live) {
-                let ka = crate::es2024_ops::builtin_object_keys_proxy(vm, v_live, 0)
-                    .inspect_err(|_| vm.pop_roots(r_val))?;
-                let kp = ka.as_ptr().unwrap();
-                let klen = crate::array::array_len(vm, kp);
-                let mut out = Vec::with_capacity(klen);
-                for i in 0..klen {
-                    let kv = crate::array::array_get(vm, kp, i);
-                    if kv.is_string() {
-                        let s = unsafe {
-                            crate::string::heap_string_to_rust(
-                                &vm.heap,
-                                kv.as_ptr().unwrap(),
-                            )
-                        };
-                        let a = vm.roots.atoms.intern(&s);
-                        out.push((a, s));
+            let v_live = scope.get_local(h_val).value();
+            let mut keys: crate::root::VmScratch<(u32, String)> = crate::root::VmScratch::new();
+            let collect_res: Result<(), Value> = (|| {
+                if crate::proxy::is_proxy(scope.vm_ref(), v_live) {
+                    let ka = crate::es2024_ops::builtin_object_keys_proxy(scope.vm(), v_live, 0)?;
+                    let kp = ka.as_ptr().unwrap();
+                    let klen = crate::array::array_len(scope.vm_ref(), kp);
+                    for i in 0..klen {
+                        let kv = crate::array::array_get(scope.vm_ref(), kp, i);
+                        if kv.is_string() {
+                            let s = unsafe {
+                                crate::string::heap_string_to_rust(
+                                    &scope.vm_ref().heap,
+                                    kv.as_ptr().unwrap(),
+                                )
+                            };
+                            let a = scope.vm().roots.atoms.intern(&s);
+                            keys.try_push(&mut scope.vm().heap, (a, s))
+                                .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+                        }
+                    }
+                } else {
+                    let ptr = v_live.as_ptr().unwrap();
+                    let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
+                    if hdr.kind() == Some(CellKind::Object) {
+                        let ordered = crate::descriptor::order_own_prop_keys(
+                            &scope.vm_ref().roots.atoms,
+                            scope.vm_ref().shapes.own_keys_in_order(hdr.extra),
+                        );
+                        for (a, d) in ordered {
+                            if (d.attrs & PROP_ENUMERABLE) != 0
+                                && !scope.vm_ref().roots.atoms.is_hidden_atom(a)
+                            {
+                                let s = scope.vm_ref().roots.atoms.get_str(a).to_owned();
+                                keys.try_push(&mut scope.vm().heap, (a, s))
+                                    .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+                            }
+                        }
                     }
                 }
-                out
-            } else {
-                let ptr = v_live.as_ptr().unwrap();
-                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-                if hdr.kind() == Some(CellKind::Object) {
-                    crate::descriptor::order_own_prop_keys(
-                        &vm.roots.atoms,
-                        vm.shapes.own_keys_in_order(hdr.extra),
-                    )
-                    .into_iter()
-                    .filter(|&(a, d)| {
-                        (d.attrs & PROP_ENUMERABLE) != 0 && !vm.roots.atoms.is_hidden_atom(a)
-                    })
-                    .map(|(a, _)| (a, vm.roots.atoms.get_str(a).to_owned()))
-                    .collect()
-                } else {
-                    Vec::new()
-                }
-            };
-            for (k_atom, k_str) in keys {
-                let new_el = internalize_json_property(vm, r_rev, r_val, &k_str, k_atom, depth + 1)
-                    .inspect_err(|_| vm.pop_roots(r_val))?;
-                let obj_live = vm.root_at(r_val);
+                Ok(())
+            })();
+            if let Err(e) = collect_res {
+                keys.release(&mut scope.vm().heap);
+                return Err(e);
+            }
+            for (k_atom, k_str) in keys.into_iter_releasing(&mut scope.vm().heap) {
+                let new_el =
+                    internalize_json_property(&mut scope, h_rev, h_val, &k_str, k_atom, depth + 1)?;
+                let obj_live = scope.get_local(h_val).value();
                 if new_el.is_undefined() {
-                    delete_prop_best_effort(vm, obj_live, k_atom)
-                        .inspect_err(|_| vm.pop_roots(r_val))?;
+                    delete_prop_best_effort(scope.vm(), obj_live, k_atom)?;
                 } else {
-                    create_data_prop_best_effort(vm, obj_live, &k_str, new_el)
-                        .inspect_err(|_| vm.pop_roots(r_val))?;
+                    create_data_prop_best_effort(scope.vm(), obj_live, &k_str, new_el)?;
                 }
             }
         }
     }
-    let key_ptr = vm.alloc_str(name).map_err(|_| {
-        vm.pop_roots(r_val);
-        vm.make_range_error("out of memory")
-    })?;
-    let rev_fn = vm.root_at(r_rev);
-    let holder_live = vm.root_at(r_holder);
-    let val_live = vm.root_at(r_val);
-    let out = vm.call_value(
+    let key_ptr = scope
+        .vm()
+        .alloc_str(name)
+        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+    let rev_fn = scope.get_local(h_rev).value();
+    let holder_live = scope.get_local(h_holder).value();
+    let val_live = scope.get_local(h_val).value();
+    scope.vm().call_value(
         rev_fn,
         holder_live,
         &[Value::from_string(key_ptr), val_live],
-    );
-    vm.pop_roots(r_val);
-    out
+    )
 }
 
 pub fn json_parse_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {

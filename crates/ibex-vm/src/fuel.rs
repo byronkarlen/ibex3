@@ -3,12 +3,12 @@
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — deterministic resumable fuel
 
 use crate::abi::{
-    DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR, VmState,
+    DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR,
 };
 use crate::promise::{
     DrainStepOutcome, PROMISE_REJECTED, drain_microtasks_stepped, resolve_promise, settle_promise,
 };
-use crate::vm::{DEFAULT_FUEL_SLICE, RunOutcome, Vm, VmError, ibex_dispatch_enter};
+use crate::vm::{DEFAULT_FUEL_SLICE, RunOutcome, Vm, VmError};
 use ibex_heap::{CellHeader, CellKind, ClosureCell};
 use ibex_value::{HeapPtr32, Value};
 
@@ -651,14 +651,12 @@ impl Vm {
                 }
                 self.sync_state_from_heap();
 
-                let state_ptr: *mut VmState = &mut *self.state;
                 let ip = self.state.cur_ip;
                 let regs_ptr = self.state.paused_regs;
                 let cage_ptr = self.state.cage_base;
                 let ics_ptr = self.state.paused_ics;
-                let status = unsafe {
-                    ibex_dispatch_enter(state_ptr, ip, regs_ptr, cage_ptr, ics_ptr, slice)
-                };
+                let status =
+                    unsafe { self.enter_c_dispatch(ip, regs_ptr, cage_ptr, ics_ptr, slice) };
                 self.allow_pause_active = prev_allow_pause;
                 self.settle_fuel_slice();
                 self.sync_heap_from_state();

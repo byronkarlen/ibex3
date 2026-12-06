@@ -22,7 +22,7 @@ use ibex_vm::typed_array::{
 use ibex_vm::{Vm, VmError, register_named_external_native};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
 const OP_CRYPTO_GET_RANDOM_VALUES: u16 = 1;
@@ -45,7 +45,6 @@ pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
 const MAX_PBKDF2_TOTAL_ITERATIONS: u64 = 1_000_000;
 
 static WEB_CRYPTO_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_crypto.ibc"));
-static DEFAULT_BACKEND: OnceLock<Arc<dyn SubtleCryptoBackend>> = OnceLock::new();
 
 struct CryptoBackendSlot(Arc<dyn SubtleCryptoBackend>);
 
@@ -59,7 +58,7 @@ fn backend(vm: &Vm) -> Arc<dyn SubtleCryptoBackend> {
     {
         return Arc::clone(&slot.0);
     }
-    Arc::clone(DEFAULT_BACKEND.get_or_init(|| Arc::new(PureRustCryptoBackend)))
+    Arc::new(PureRustCryptoBackend)
 }
 
 /// Set or clear the per-VM [`SubtleCryptoBackend`] (e.g. a platform/FIPS/BoringSSL provider).

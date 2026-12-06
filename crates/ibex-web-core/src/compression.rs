@@ -20,7 +20,6 @@ use ibex_vm::typed_array::{
 use ibex_vm::{Vm, VmError, register_named_external_native};
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const OP_COMP_NEW: u16 = 1;
@@ -33,9 +32,13 @@ const CODEC_AUX_BYTES: usize = 64 * 1024;
 
 static WEB_COMPRESSION_IBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web_compression.ibc"));
-static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
-struct CodecTable(Mutex<HashMap<u64, StreamCodec>>);
+struct CodecTableState {
+    next_id: u64,
+    codecs: HashMap<u64, StreamCodec>,
+}
+
+struct CodecTable(Mutex<CodecTableState>);
 
 fn vm_codecs(vm: &Vm) -> Arc<CodecTable> {
     if let Some(ext) = vm.abort_hooks.host_ext_slot(HOST_EXT_SLOT_COMPRESSION)
@@ -43,7 +46,10 @@ fn vm_codecs(vm: &Vm) -> Arc<CodecTable> {
     {
         return tbl;
     }
-    let tbl = Arc::new(CodecTable(Mutex::new(HashMap::new())));
+    let tbl = Arc::new(CodecTable(Mutex::new(CodecTableState {
+        next_id: 1,
+        codecs: HashMap::new(),
+    })));
     vm.abort_hooks.set_host_ext_slot(
         HOST_EXT_SLOT_COMPRESSION,
         Some(Arc::clone(&tbl) as Arc<dyn std::any::Any + Send + Sync>),
@@ -195,7 +201,7 @@ fn remaining_heap_budget(vm: &Vm) -> usize {
 }
 
 fn remove_codec(vm: &mut Vm, id: u64) -> Option<StreamCodec> {
-    let removed = vm_codecs(vm).0.lock().unwrap().remove(&id);
+    let removed = vm_codecs(vm).0.lock().unwrap().codecs.remove(&id);
     if removed.is_some() {
         vm.abort_hooks.dec_live_resources();
         vm.heap.release_aux(CODEC_AUX_BYTES);
@@ -294,14 +300,19 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 );
             };
             let tbl = vm_codecs(vm);
-            if tbl.0.lock().unwrap().len() >= MAX_OPEN_CODECS {
+            if tbl.0.lock().unwrap().codecs.len() >= MAX_OPEN_CODECS {
                 return Err(vm.make_range_error("Too many open compression streams"));
             }
             vm.heap
                 .charge_aux(CODEC_AUX_BYTES)
                 .map_err(|_| vm.make_range_error("out of memory"))?;
-            let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
-            tbl.0.lock().unwrap().insert(id, codec);
+            let id = {
+                let mut st = tbl.0.lock().unwrap();
+                let id = st.next_id;
+                st.next_id = st.next_id.wrapping_add(1).max(1);
+                st.codecs.insert(id, codec);
+                id
+            };
             vm.abort_hooks.inc_live_resources();
             Ok(Value::from_f64(id as f64))
         }
@@ -314,8 +325,8 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let limit = remaining_heap_budget(vm);
             let res = {
                 let tbl = vm_codecs(vm);
-                let mut map = tbl.0.lock().unwrap();
-                match map.get_mut(&id) {
+                let mut st = tbl.0.lock().unwrap();
+                match st.codecs.get_mut(&id) {
                     Some(codec) => codec.write_chunk(&bytes, limit),
                     None => Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,

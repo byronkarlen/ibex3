@@ -94,6 +94,7 @@ pub struct RealmTemplate {
     symbols_global_for: HashMap<String, SymbolId>,
     symbols_registered: HashSet<u32>,
     bound_callbacks: Vec<BoundCallback>,
+    bound_preset_bytes: usize,
     promise_settled: Vec<bool>,
     combinator_remaining: Vec<u32>,
     proto_root_shapes: Vec<(HeapPtr32, u32)>,
@@ -583,6 +584,7 @@ impl Vm {
             symbols_global_for: self.symbols.global_for.clone(),
             symbols_registered: self.symbols.registered.clone(),
             bound_callbacks: self.roots.bound_callbacks.clone(),
+            bound_preset_bytes: self.roots.bound_preset_bytes,
             promise_settled: self.roots.promise_settled.clone(),
             combinator_remaining: self.roots.combinator_remaining.clone(),
             proto_root_shapes: self.roots.proto_root_shapes.clone(),
@@ -741,6 +743,7 @@ impl Vm {
             self.symbols.charged_bytes = 0;
         }
         self.roots.bound_callbacks.clone_from(&tmpl.bound_callbacks);
+        self.roots.bound_preset_bytes = tmpl.bound_preset_bytes;
         self.roots.promise_settled.clone_from(&tmpl.promise_settled);
         self.roots
             .combinator_remaining
@@ -952,37 +955,197 @@ impl Vm {
             reloc.visit_value(&mut root_value);
         }
 
-        // Charge AtomTable footprint to Heap::aux_bytes.
+        // Exhaustive compile-time-checked reset of every field in `Vm` and `VmRoots` so adding any
+        // new VM state causes a compile error until reset explicitly resets or preserves it.
+        //
+        // @ref LLP 0015#6-phased-execution-plan — exhaustive Vm reset destructure
+        {
+            let Vm {
+                heap: _heap_restored,
+                roots,
+                shapes: _shapes_restored,
+                wk: _wk_restored,
+                regexps: _regexps_restored,
+                symbols: _symbols_restored,
+                state: _state_reset_below,
+                by_val_get,
+                by_val_put,
+                mega_get,
+                priv_brand_cache,
+                obj_to_str_atoms,
+                modules: _modules_restored,
+                active_module: _active_module_reset_below,
+                host_cap_handler: _host_preserved_cap,
+                runtime_profile: _host_preserved_profile,
+                capability_resolver: _host_preserved_resolver,
+                eval_compiler: _host_preserved_eval,
+                profiler: _host_preserved_profiler,
+                locked_down,
+                resolver_active,
+                allow_eval,
+                host_env: _host_preserved_env,
+                #[cfg(feature = "intl")]
+                intl_state,
+                start_instant,
+                system_origin_ms,
+                last_perf_now_ms,
+                abort_hooks,
+                rng_state,
+                entropy_draws,
+                deadline,
+                timed_out,
+                print_sink: _host_preserved_print,
+                slow_get_by_id_cnt,
+                slow_put_by_id_cnt,
+                slow_new_obj_cnt,
+                slow_call_cnt,
+                slow_budget_cnt,
+                slow_stats: _host_preserved_slow_stats,
+                pause_pending,
+                nested_overdraw_used,
+                nested_overdraw_cap: _host_preserved_overdraw_cap,
+                nested_rust_depth,
+                overdraw_slice_active,
+                overdraw_exceeded,
+                restore_unlimited_after_drain,
+                null_proto_root_shape: _null_proto_restored,
+                iter_obj_shape: _iter_obj_restored,
+                iter_result_shape: _iter_res_restored,
+                match_props_shape: _match_props_reset,
+                fast_array_iter_epoch: _fast_arr_epoch_reset,
+                for_in_obj_proto_epoch,
+                for_in_obj_proto_clean,
+                construct_targets: _construct_targets_cleared,
+                prelude_cap_invoked: _prelude_cap_reset,
+                fast_array_iter_ok: _fast_arr_ok_reset,
+                regexp_test_epoch: _re_test_epoch_reset,
+                regexp_test_ok: _re_test_ok_reset,
+                regexp_lit_cache,
+                regexp_lit_cache_gc,
+                last_template_id,
+                regexp_scratch,
+                external_natives: _ext_natives_restored,
+                join: _join_cleared,
+                interrupt_handle: _host_preserved_interrupt,
+                interrupted_abort,
+                allow_pause_active,
+                last_pause_reason,
+                last_throw_frames,
+                last_throw_exc_bits,
+                last_stop_context,
+                unhandled_rejections_overflow,
+                console_state,
+                kernel_aux_charged_bytes,
+            } = self;
+
+            let crate::vm::VmRoots {
+                reg_stack: _reg_stack_reused,
+                frames: _frames_reused,
+                active_frames,
+                handles,
+                intrinsics: _intrinsics_restored,
+                atoms: _atoms_restored,
+                mod_strings: _mod_strings_restored,
+                obj_tmpl_slots: _obj_tmpl_slots_restored,
+                pending_exception,
+                microtasks,
+                bound_callbacks: _bound_cbs_restored,
+                bound_preset_bytes: _bound_preset_restored,
+                promise_settled: _promise_settled_restored,
+                combinator_remaining: _comb_rem_restored,
+                settled_pins,
+                counter_pins,
+                callback_gc,
+                proto_root_shapes: _proto_roots_restored,
+                host_roots,
+                host_root_free,
+                live_host_roots,
+                cap_table,
+                empty_str: _empty_str_restored,
+                ascii_chars: _ascii_chars_restored,
+                iter_proto: _iter_proto_restored,
+                host_slots: _host_slots_restored,
+                web_slots: _web_slots_restored,
+                abort_signal_atom: _abort_atom_restored,
+                unhandled_rejections,
+                template_cache: _template_cache_cleared,
+            } = roots;
+
+            *active_frames = 0;
+            handles.clear();
+            if handles.capacity() > 256 {
+                handles.shrink_to(64);
+            }
+            *pending_exception = Value::UNDEFINED;
+            microtasks.clear();
+            if microtasks.capacity() > 256 {
+                microtasks.shrink_to(64);
+            }
+            unhandled_rejections.clear();
+            *unhandled_rejections_overflow = 0;
+            console_state.clear();
+            *interrupted_abort = false;
+            *allow_pause_active = false;
+            *last_pause_reason = None;
+            last_throw_frames.clear();
+            *last_throw_exc_bits = 0;
+            *last_stop_context = None;
+            settled_pins.clear();
+            counter_pins.clear();
+            *callback_gc = crate::callbacks::MajorCallbackGc::default();
+            host_roots.clear();
+            host_root_free.clear();
+            *live_host_roots = 0;
+            cap_table.clear();
+
+            let preserved_ext = abort_hooks.clone_host_ext();
+            *abort_hooks =
+                std::sync::Arc::new(crate::host::AbortHookTable::with_host_ext(preserved_ext));
+            *start_instant = std::time::Instant::now();
+            *system_origin_ms = None;
+            *last_perf_now_ms = 0.0;
+            by_val_get.fill(ByValEntry::default());
+            by_val_put.fill(ByValEntry::default());
+            mega_get.fill(crate::abi::MegaGetEntry::default());
+            priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+            *obj_to_str_atoms = [0; 8];
+            *locked_down = tmpl.locked_down;
+            *resolver_active = false;
+            *allow_eval = tmpl.allow_eval;
+            *rng_state = tmpl.rng_state;
+            *entropy_draws = 0;
+            *deadline = None;
+            *timed_out = false;
+            *slow_get_by_id_cnt = 0;
+            *slow_put_by_id_cnt = 0;
+            *slow_new_obj_cnt = 0;
+            *slow_call_cnt = 0;
+            *slow_budget_cnt = 0;
+            *pause_pending = false;
+            *nested_overdraw_used = 0;
+            *nested_rust_depth = 0;
+            *overdraw_slice_active = false;
+            *overdraw_exceeded = false;
+            *restore_unlimited_after_drain = false;
+            *for_in_obj_proto_epoch = u32::MAX;
+            *for_in_obj_proto_clean = false;
+            regexp_lit_cache.fill((0, 0, 0, 0));
+            *regexp_lit_cache_gc = u64::MAX;
+            *regexp_scratch = Some(crate::regexp_exec::ExecScratch::default());
+            *last_template_id = tmpl.id;
+            *kernel_aux_charged_bytes = 0;
+            #[cfg(feature = "intl")]
+            {
+                *intl_state = crate::intl_bridge::IntlState::default();
+            }
+        }
+
+        // Charge AtomTable, ShapeTable, SymbolTable, and kernel vector footprints to Heap::aux_bytes.
         self.sync_atom_aux_bytes()
             .map_err(|_| VmError::OutOfMemory)?;
+        self.sync_kernel_aux_bytes()
+            .map_err(|_| VmError::OutOfMemory)?;
 
-        // Clear all per-call transient state while reusing Cage, reg_stack, and frames in place!
-        self.roots.active_frames = 0;
-        self.roots.handles.clear();
-        self.roots.pending_exception = Value::UNDEFINED;
-        self.roots.microtasks.clear();
-        self.roots.unhandled_rejections.clear();
-        self.unhandled_rejections_overflow = 0;
-        self.console_state.clear();
-        self.interrupted_abort = false;
-        self.clear_diagnostics();
-        self.roots.settled_pins.clear();
-        self.roots.counter_pins.clear();
-        self.roots.host_roots.clear();
-        self.roots.host_root_free.clear();
-        self.roots.live_host_roots = 0;
-        self.roots.cap_table.clear();
-        let preserved_ext = self.abort_hooks.clone_host_ext();
-        self.abort_hooks = std::sync::Arc::new(crate::host::AbortHookTable::with_host_ext(
-            preserved_ext,
-        ));
-        self.start_instant = std::time::Instant::now();
-        self.system_origin_ms = None;
-        self.last_perf_now_ms = 0.0;
-        self.by_val_get.fill(ByValEntry::default());
-        self.by_val_put.fill(ByValEntry::default());
-        self.mega_get.fill(crate::abi::MegaGetEntry::default());
-        self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
         self.state.dataview_shape_id = 0;
         self.state.iter_protos = [HeapPtr32::NULL; 3];
         self.state.null_proto_shape_id = 0;
@@ -992,19 +1155,9 @@ impl Vm {
         self.state.ctor_proto_slots = [0; 4];
         self.state.fast_array_valid_epoch = 0;
         self.state.to_string_tag_clean_epoch = 0;
-        self.obj_to_str_atoms = [0; 8];
         self.state.obj_to_str = [HeapPtr32::NULL; 8];
         self.state.regexp_fast = self.regexps.fast_table.as_ptr();
         self.state.num_regexp_fast = self.regexps.fast_table.len() as u32;
-        self.locked_down = tmpl.locked_down;
-        self.allow_eval = tmpl.allow_eval;
-        self.rng_state = tmpl.rng_state;
-        self.entropy_draws = 0;
-        self.deadline = None;
-        self.timed_out = false;
-        self.clear_overdraw_state();
-        self.restore_unlimited_after_drain = false;
-        self.last_template_id = tmpl.id;
 
         self.state.fp = self.state.frames_base;
         self.state.entry_fp = self.state.frames_base;

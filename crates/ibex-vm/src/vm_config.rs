@@ -448,5 +448,7 @@ impl RootVisitor for VmRoots {
             &mut self.promise_settled,
             &mut self.combinator_remaining,
         );
+        self.bound_preset_bytes =
+            crate::aux_budget::bound_callbacks_preset_bytes(&self.bound_callbacks);
     }
 }

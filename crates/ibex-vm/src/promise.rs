@@ -143,12 +143,12 @@ pub fn settle_promise(
             let child = slots[i + 2].as_ptr().unwrap_or(HeapPtr32::NULL);
             let is_reject = state == PROMISE_REJECTED;
             let cb = if is_reject { on_rej } else { on_ful };
-            vm.roots.microtasks.push_back(MicrotaskJob {
+            vm.enqueue_microtask(MicrotaskJob {
                 callback: cb,
                 arg: val_live,
                 child,
                 is_reject,
-            });
+            })?;
             i += 3;
         }
     } else if state == PROMISE_REJECTED {
@@ -237,12 +237,12 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
                     preset_args: vec![tf_live, res_live, rej_live],
                 },
             );
-            vm.roots.microtasks.push_back(MicrotaskJob {
+            vm.enqueue_microtask(MicrotaskJob {
                 callback: Value::from_object(job_fn),
                 arg: Value::UNDEFINED,
                 child: HeapPtr32::NULL,
                 is_reject: false,
-            });
+            })?;
             return Ok(());
         }
         let p_live = scope.get_ptr(h_p);
@@ -314,12 +314,12 @@ pub fn perform_promise_then(
         }
         let cb = if is_reject { scope.get(h_r) } else { scope.get(h_f) };
         let child_live = h_child.map_or(HeapPtr32::NULL, |h| scope.get_ptr(h));
-        scope.vm().roots.microtasks.push_back(MicrotaskJob {
+        scope.vm().enqueue_microtask(MicrotaskJob {
             callback: cb,
             arg: res_val,
             child: child_live,
             is_reject,
-        });
+        })?;
         return Ok(());
     }
 
@@ -960,12 +960,13 @@ pub fn builtin_queue_microtask(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     if !is_callable(vm, cb) {
         return Err(vm.make_type_error("queueMicrotask argument must be a function"));
     }
-    vm.roots.microtasks.push_back(MicrotaskJob {
+    vm.enqueue_microtask(MicrotaskJob {
         callback: cb,
         arg: Value::UNDEFINED,
         child: HeapPtr32::NULL,
         is_reject: false,
-    });
+    })
+    .map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::UNDEFINED)
 }
 

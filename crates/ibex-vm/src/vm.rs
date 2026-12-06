@@ -92,6 +92,8 @@ pub struct VmRoots {
     pub pending_exception: Value,
     pub microtasks: VecDeque<MicrotaskJob>,
     pub bound_callbacks: Vec<BoundCallback>,
+    /// O(1) running host-heap byte footprint of `BoundCallback::BoundFn::preset_args` (`T2` aux budget).
+    pub bound_preset_bytes: usize,
     pub promise_settled: Vec<bool>,
     pub combinator_remaining: Vec<u32>,
     pub(crate) settled_pins: Vec<u32>,
@@ -213,6 +215,8 @@ pub struct Vm {
     pub(crate) last_stop_context: Option<crate::diagnostics::StopContext>,
     pub(crate) unhandled_rejections_overflow: usize,
     pub console_state: crate::console::ConsoleState,
+    /// Bytes currently charged to `Heap::aux_bytes` for kernel vectors outside the GC cage (`T2`).
+    pub(crate) kernel_aux_charged_bytes: usize,
 }
 
 impl Vm {
@@ -332,6 +336,7 @@ impl Vm {
                 pending_exception: Value::UNDEFINED,
                 microtasks: VecDeque::new(),
                 bound_callbacks: Vec::new(),
+                bound_preset_bytes: 0,
                 promise_settled: Vec::new(),
                 combinator_remaining: Vec::new(),
                 settled_pins: Vec::new(),
@@ -437,6 +442,7 @@ impl Vm {
             last_stop_context: None,
             unhandled_rejections_overflow: 0,
             console_state: crate::console::ConsoleState::default(),
+            kernel_aux_charged_bytes: 0,
         })
     }
 
@@ -455,13 +461,50 @@ impl Vm {
             object::mark_as_prototype_chain(&mut vm, op);
         }
         vm.sync_atom_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
+        vm.sync_kernel_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
         vm.sync_state_from_heap();
         Ok(vm)
     }
 
+    /// Pre-check whether growing a kernel vector by `extra_bytes` fits inside `max_heap_bytes`.
+    /// On violation, latches OOM and `DISPATCH_OOM` (recoverable via `RealmTemplate` reset).
+    #[inline]
+    pub(crate) fn precheck_aux_growth(&mut self, extra_bytes: usize) -> bool {
+        if self.heap.charged_bytes().saturating_add(extra_bytes) > self.heap.max_heap_bytes {
+            self.heap.latch_oom();
+            self.state.status = DISPATCH_OOM;
+            return false;
+        }
+        true
+    }
+
     pub fn register_bound_callback(&mut self, cb: BoundCallback) -> u32 {
+        let preset_bytes = if let BoundCallback::BoundFn { ref preset_args, .. } = cb {
+            preset_args
+                .capacity()
+                .saturating_mul(core::mem::size_of::<Value>())
+        } else {
+            0
+        };
         let id = self.roots.bound_callbacks.len() as u32;
+        let will_grow = self.roots.bound_callbacks.len() == self.roots.bound_callbacks.capacity();
+        if will_grow {
+            let grow_bytes = self
+                .roots
+                .bound_callbacks
+                .capacity()
+                .max(8)
+                .saturating_mul(core::mem::size_of::<BoundCallback>())
+                .saturating_add(preset_bytes);
+            self.precheck_aux_growth(grow_bytes);
+        } else if preset_bytes > 0 {
+            self.precheck_aux_growth(preset_bytes);
+        }
+        self.roots.bound_preset_bytes = self.roots.bound_preset_bytes.saturating_add(preset_bytes);
         self.roots.bound_callbacks.push(cb);
+        if will_grow || preset_bytes > 0 {
+            let _ = self.sync_kernel_aux_bytes();
+        }
         id
     }
 
@@ -477,9 +520,17 @@ impl Vm {
 
     pub(crate) fn pin_promise_settled(&mut self, initial: bool) -> usize {
         let id = self.roots.promise_settled.len() as u32;
+        let will_grow = self.roots.promise_settled.len() == self.roots.promise_settled.capacity();
+        if will_grow {
+            let grow_bytes = self.roots.promise_settled.capacity().max(16);
+            self.precheck_aux_growth(grow_bytes);
+        }
         self.roots.promise_settled.push(initial);
         let pin = self.roots.settled_pins.len();
         self.roots.settled_pins.push(id);
+        if will_grow {
+            let _ = self.sync_kernel_aux_bytes();
+        }
         pin
     }
 
@@ -495,9 +546,23 @@ impl Vm {
 
     pub(crate) fn pin_combinator_remaining(&mut self, count: u32) -> usize {
         let id = self.roots.combinator_remaining.len() as u32;
+        let will_grow =
+            self.roots.combinator_remaining.len() == self.roots.combinator_remaining.capacity();
+        if will_grow {
+            let grow_bytes = self
+                .roots
+                .combinator_remaining
+                .capacity()
+                .max(16)
+                .saturating_mul(4);
+            self.precheck_aux_growth(grow_bytes);
+        }
         self.roots.combinator_remaining.push(count);
         let pin = self.roots.counter_pins.len();
         self.roots.counter_pins.push(id);
+        if will_grow {
+            let _ = self.sync_kernel_aux_bytes();
+        }
         pin
     }
 
@@ -518,7 +583,20 @@ impl Vm {
     #[inline(always)]
     pub fn push_root(&mut self, v: Value) -> usize {
         let idx = self.roots.handles.len();
+        let will_grow = idx == self.roots.handles.capacity();
+        if will_grow {
+            let grow_bytes = self
+                .roots
+                .handles
+                .capacity()
+                .max(16)
+                .saturating_mul(core::mem::size_of::<Value>());
+            self.precheck_aux_growth(grow_bytes);
+        }
         self.roots.handles.push(v);
+        if will_grow {
+            let _ = self.sync_kernel_aux_bytes();
+        }
         idx
     }
 
@@ -1259,7 +1337,6 @@ impl Vm {
             return Err(VmError::BudgetExceeded);
         }
 
-        let state_ptr: *mut VmState = self.state.as_ptr();
         let cage_ptr = self.state.cage_base;
         let status = if let Some(aot) = aot_fn {
             if self.state.aot_depth >= crate::abi::AOT_MAX_DEPTH {
@@ -1270,7 +1347,7 @@ impl Vm {
             } else {
                 self.state.aot_depth += 1;
                 let mut ret_raw = Value::UNDEFINED.raw();
-                let st = unsafe { aot(state_ptr, frame_ptr, &mut ret_raw) };
+                let st = unsafe { self.enter_aot_fn(aot, frame_ptr, &mut ret_raw) };
                 self.state.aot_depth -= 1;
                 if st == DISPATCH_OK {
                     self.state.return_val = Value(ret_raw);
@@ -1278,7 +1355,7 @@ impl Vm {
                 st
             }
         } else {
-            unsafe { ibex_dispatch_enter(state_ptr, code_ptr, regs_ptr, cage_ptr, ics_ptr, budget) }
+            unsafe { self.enter_c_dispatch(code_ptr, regs_ptr, cage_ptr, ics_ptr, budget) }
         };
         self.allow_pause_active = prev_allow_pause;
         self.settle_fuel_slice();

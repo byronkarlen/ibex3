@@ -375,6 +375,8 @@ pub struct RegExpCache {
     pub by_key: HashMap<(String, u32), u32>,
     /// Fast FNV-1a bucket index `(hash, flags) -> program ids` avoiding `String` alloc on cache hit.
     pub by_hash: crate::shape::FxHashMap<(u64, u32), Vec<u32>>,
+    /// O(1) running host-heap byte footprint of all compiled `CompiledRegExp` entries (`T2` aux budget).
+    pub tracked_bytes: usize,
 }
 
 fn build_regexp_fast_entry(c: &CompiledRegExp) -> crate::abi::RegExpFastEntry {
@@ -469,9 +471,25 @@ impl RegExpCache {
             }
         }
         let compiled = Arc::new(compile_regexp(source, flags)?);
+        let prog_bytes = compiled
+            .source
+            .capacity()
+            .saturating_mul(2)
+            .saturating_add(
+                compiled
+                    .ops
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<Op>()),
+            )
+            .saturating_add(compiled.classes.capacity().saturating_mul(64))
+            .saturating_add(compiled.sub_progs.capacity().saturating_mul(48))
+            .saturating_add(compiled.named_groups.capacity().saturating_mul(32))
+            .saturating_add(compiled.literal_prefix.capacity())
+            .saturating_add(128);
         let id = self.programs.len() as u32;
         self.fast_table.push(build_regexp_fast_entry(&compiled));
         self.programs.push(compiled.clone());
+        self.tracked_bytes = self.tracked_bytes.saturating_add(prog_bytes);
         self.by_key.insert((source.to_string(), flags), id);
         self.by_hash.entry((h, flags)).or_default().push(id);
         Ok((id, compiled))

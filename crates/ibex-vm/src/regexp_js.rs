@@ -28,6 +28,8 @@ pub fn alloc_regexp(vm: &mut Vm, source: &str, flags_str: &str) -> Result<Value,
         .map_err(|e| vm.make_syntax_error(&e))?;
     vm.state.regexp_fast = vm.regexps.fast_table.as_ptr();
     vm.state.num_regexp_fast = vm.regexps.fast_table.len() as u32;
+    vm.sync_kernel_aux_bytes()
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
 
     let saved = vm.roots.handles.len();
     let src_ptr = vm

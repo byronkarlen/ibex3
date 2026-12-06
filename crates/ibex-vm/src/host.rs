@@ -201,6 +201,11 @@ impl HostConsole {
         Self(Arc::new(f))
     }
 
+    /// Silent sink dropping all `console.*` / `print` output (zero ambient stdout authority).
+    pub fn silent() -> Self {
+        Self(Arc::new(|_, _| {}))
+    }
+
     #[inline]
     pub fn emit(&self, level: ConsoleLevel, msg: &str) {
         (self.0)(level, msg);
@@ -294,6 +299,22 @@ pub struct HostEnv {
 }
 
 impl HostEnv {
+    /// Deterministic sandboxed environment with zero ambient wall clock, zero ambient CSPRNG,
+    /// and zero ambient stdout/stderr (`HostConsole::silent()`).
+    ///
+    /// @ref LLP 0015#6-phased-execution-plan — zero-ambient HostEnv console routing
+    pub fn sandboxed(fixed_epoch_ms: i64) -> Self {
+        Self {
+            clock: HostClock::Fixed(fixed_epoch_ms),
+            time_origin_ms: Some(fixed_epoch_ms as f64),
+            default_locale: "en-US".to_string(),
+            tz_offset_minutes: 0,
+            rng: None,
+            crypto_rng: HostCryptoRng::Disabled,
+            console: Some(HostConsole::silent()),
+        }
+    }
+
     /// Read current UTC epoch milliseconds from `self.clock`.
     #[inline]
     pub fn now_epoch_ms(&self) -> i64 {

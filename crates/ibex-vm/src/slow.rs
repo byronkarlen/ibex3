@@ -30,6 +30,9 @@ pub use crate::aot_rt::{
 unsafe fn vm_from_state<'a>(state: *mut VmState) -> &'a mut Vm {
     let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
     vm.heap.nursery_ptr = vm.state.nursery_ptr;
+    if vm.heap.gc_stress {
+        vm.assert_heap_wf();
+    }
     vm
 }
 
@@ -53,6 +56,9 @@ fn settle_slow_call(vm: &mut Vm, res: Result<Value, Value>) -> u64 {
 pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_off: u32) {
     let vm = unsafe { vm_from_state(state) };
     vm.heap.remember_container(HeapPtr32::new(container_off));
+    if vm.heap.is_poisoned() {
+        vm.state.status = DISPATCH_OOM;
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -644,13 +650,16 @@ pub unsafe extern "C" fn ibex_slow_put_own_slot(
     let vm = unsafe { vm_from_state(state) };
     let obj = Value(obj_raw);
     let Some(ptr) = obj.as_ptr().filter(|_| obj.is_object()) else {
-        return 0;
+        let err = vm.make_type_error("PutOwnBySlot target is not a mutable ordinary object");
+        set_throw(vm, err);
+        return 1;
     };
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() != Some(CellKind::Object)
         || hdr.is_frozen_cell()
         || hdr.has_immutable_proto()
         || vm.shapes.is_frozen(hdr.extra)
+        || vm.shapes.is_non_extensible(hdr.extra)
         || vm.shapes.is_immutable_proto(hdr.extra)
     {
         let err = vm.make_type_error("PutOwnBySlot target is not a mutable ordinary object");

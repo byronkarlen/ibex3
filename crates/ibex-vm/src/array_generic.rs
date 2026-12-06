@@ -1274,28 +1274,83 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     let item_count = elem_handles.len();
     if item_count > 1 {
         if scope.get(h_cmp).is_undefined() {
-            let mut keys = Vec::with_capacity(item_count);
+            let mut keys =
+                crate::root::VmScratch::try_with_capacity(&mut scope.vm().heap, item_count)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             for &h in &elem_handles {
                 let v = scope.get(h);
                 let key = if v.is_string() {
                     SortKey::Vm(h)
                 } else {
-                    let prim = crate::coerce::to_primitive(
+                    let prim = match crate::coerce::to_primitive(
                         scope.vm(),
                         v,
                         crate::coerce::PrimHint::String,
-                    )?;
-                    sort_key_of(&mut scope, prim)?
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            keys.release(&mut scope.vm().heap);
+                            return Err(e);
+                        }
+                    };
+                    match sort_key_of(&mut scope, prim) {
+                        Ok(k) => k,
+                        Err(e) => {
+                            keys.release(&mut scope.vm().heap);
+                            return Err(e);
+                        }
+                    }
                 };
-                keys.push(key);
+                if keys.try_push(&mut scope.vm().heap, key).is_err() {
+                    keys.release(&mut scope.vm().heap);
+                    return Err(scope.vm().make_range_error("Out of memory"));
+                }
             }
-            let mut order: Vec<usize> = (0..item_count).collect();
+            // @ref LLP 0015#42-honest-crust-kernel-tcb--sound-short-borrow-locala-api-piloted-first — Local<'a> + VmScratch 3-file pilot (array_generic)
+            let mut order =
+                match crate::root::VmScratch::try_with_capacity(&mut scope.vm().heap, item_count) {
+                    Ok(o) => o,
+                    Err(_) => {
+                        keys.release(&mut scope.vm().heap);
+                        return Err(scope.vm().make_range_error("Out of memory"));
+                    }
+                };
+            for i in 0..item_count {
+                let _ = order.try_push(&mut scope.vm().heap, i);
+            }
             order.sort_by(|&a, &b| sort_key_cmp(&scope, &keys[a], &keys[b]));
-            let reordered: Vec<_> = order.into_iter().map(|idx| elem_handles[idx]).collect();
-            elem_handles = reordered;
+            keys.release(&mut scope.vm().heap);
+            let mut reordered =
+                match crate::root::VmScratch::try_with_capacity(&mut scope.vm().heap, item_count) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        order.release(&mut scope.vm().heap);
+                        return Err(scope.vm().make_range_error("Out of memory"));
+                    }
+                };
+            for idx in order.into_iter_releasing(&mut scope.vm().heap) {
+                let _ = reordered.try_push(&mut scope.vm().heap, elem_handles[idx]);
+            }
+            elem_handles.clear();
+            elem_handles.extend(reordered.into_iter_releasing(&mut scope.vm().heap));
         } else {
-            let mut order: Vec<usize> = (0..item_count).collect();
-            let mut scratch = vec![0usize; item_count];
+            let mut order =
+                crate::root::VmScratch::try_with_capacity(&mut scope.vm().heap, item_count)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            for i in 0..item_count {
+                let _ = order.try_push(&mut scope.vm().heap, i);
+            }
+            let mut scratch = match crate::root::VmScratch::try_from_elem(
+                &mut scope.vm().heap,
+                0usize,
+                item_count,
+            ) {
+                Ok(s) => s,
+                Err(_) => {
+                    order.release(&mut scope.vm().heap);
+                    return Err(scope.vm().make_range_error("Out of memory"));
+                }
+            };
             let mut width = 1usize;
             while width < item_count {
                 let mut left = 0usize;
@@ -1304,11 +1359,25 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
                     let right = (left + 2 * width).min(item_count);
                     let (mut i, mut j, mut k) = (left, mid, left);
                     while i < mid && j < right {
-                        let a = scope.get(elem_handles[order[i]]);
-                        let b = scope.get(elem_handles[order[j]]);
-                        let cb = scope.get(h_cmp);
-                        let cmp = scope.vm().call_value(cb, Value::UNDEFINED, &[a, b])?;
-                        let n = crate::coerce::to_number(scope.vm(), cmp)?;
+                        let a = scope.get_local(elem_handles[order[i]]).value();
+                        let b = scope.get_local(elem_handles[order[j]]).value();
+                        let cb = scope.get_local(h_cmp).value();
+                        let cmp = match scope.vm().call_value(cb, Value::UNDEFINED, &[a, b]) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                scratch.release(&mut scope.vm().heap);
+                                order.release(&mut scope.vm().heap);
+                                return Err(e);
+                            }
+                        };
+                        let n = match crate::coerce::to_number(scope.vm(), cmp) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                scratch.release(&mut scope.vm().heap);
+                                order.release(&mut scope.vm().heap);
+                                return Err(e);
+                            }
+                        };
                         if n <= 0.0 || n.is_nan() {
                             scratch[k] = order[i];
                             i += 1;
@@ -1333,7 +1402,11 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
                 }
                 width *= 2;
             }
-            let reordered: Vec<_> = order.into_iter().map(|idx| elem_handles[idx]).collect();
+            scratch.release(&mut scope.vm().heap);
+            let reordered: Vec<_> = order
+                .into_iter_releasing(&mut scope.vm().heap)
+                .map(|idx| elem_handles[idx])
+                .collect();
             elem_handles = reordered;
         }
     }
