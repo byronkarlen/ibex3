@@ -282,7 +282,7 @@ static inline uint32_t clamp_slice_rel(double d, uint32_t len) {
 }
 
 /* @ref LLP 0007.016#23-c-fast-path-for-objectassign-abirs-dispatch_abih-dispatch_fast_extrac-object_fastrs-vmrs-realm_templaters — C Object.assign fast path */
-/* @ref LLP 0007.018#21-iterator-symboliterator-synthetic-shapes-multi-arg-objectassign--stringprototypevalueof-dispatchc-pic_cachers-dispatch_fast_extrac-dispatch_fast_w16c-dispatch_nativec — multi-arg C Object.assign fast path */
+/* @ref LLP 0007.019#23-overflow-capable-objectassign14-pic_cachers-object_fastrs-dispatch_fast_extrac — multi-arg + overflow-capable C Object.assign fast path */
 static int ibex_try_object_assign_fast(
     VmState *vm,
     uint8_t *cage,
@@ -299,14 +299,14 @@ static int ibex_try_object_assign_fast(
     if (__builtin_expect((dmeta & (0xffu | FLAG_FROZEN)) != CELL_OBJECT, 0)) return 0;
     uint32_t dov, dproto;
     memcpy(&dov, dst + 8, 4); memcpy(&dproto, dst + 12, 4);
-    if (__builtin_expect(dov != 0u || (dproto != vm->object_proto && dproto != 0u), 0)) return 0;
+    if (__builtin_expect(dproto != vm->object_proto && dproto != 0u, 0)) return 0;
     uint32_t dicap = dmeta >> 16;
     uint32_t cur_dsh = (uint32_t)(dhdr >> 32);
     uint32_t ep24 = vm->proto_epoch & 0x00ffffffu;
     const ObjectAssignEntry *aes[8];
     const uint8_t *srcs[8];
     uint32_t cnts[8];
-    uint32_t n_apply = 0u;
+    uint32_t n_apply = 0u, max_dst_slot = 0u;
     for (uint32_t a = 1u; a < slow_argc; a++) {
         uint64_t sv_arg = slow_args[a];
         if (sv_arg == ETAG_UNDEFINED || sv_arg == ETAG_NULL) continue;
@@ -328,7 +328,8 @@ static int ibex_try_object_assign_fast(
         uint32_t sicap = smeta >> 16;
         if (__builtin_expect(cnt == 0u || cnt > 8u || cnt > sicap, 0)) return 0;
         for (uint32_t i = 0u; i < cnt; i++) {
-            if (__builtin_expect(ae->dst_slots[i] >= dicap, 0)) return 0;
+            uint32_t ds = ae->dst_slots[i];
+            if (ds > max_dst_slot) max_dst_slot = ds;
         }
         aes[n_apply] = ae;
         srcs[n_apply] = src;
@@ -337,16 +338,56 @@ static int ibex_try_object_assign_fast(
         cur_dsh = ae->out_shape;
     }
     if (n_apply > 0u) {
+        if (max_dst_slot >= dicap) {
+            uint32_t need_ov_len = max_dst_slot - dicap + 1u;
+            if (need_ov_len > 128u) return 0;
+            uint32_t ov_cap = 0u, ov_len = 0u;
+            if (dov != 0u) {
+                memcpy(&ov_cap, cage + dov + 4, 4);
+                memcpy(&ov_len, cage + dov + 8, 4);
+            }
+            if (need_ov_len > ov_cap) {
+                if (vm->gc_stress != 0u || ov_len > ov_cap) return 0;
+                uint32_t ncap = ov_cap * 2u;
+                if (ncap < need_ov_len) ncap = need_ov_len;
+                if (ncap < 4u) ncap = 4u;
+                if (ncap > 128u) ncap = need_ov_len;
+                uint32_t sz = (16u + ncap * 4u + 7u) & ~7u;
+                if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
+                uint32_t noff = vm->nursery_ptr; vm->nursery_ptr = noff + sz;
+                uint8_t *nov = cage + noff;
+                uint32_t nl = (need_ov_len > ov_len) ? need_ov_len : ov_len;
+                uint64_t nh0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)ncap << 32);
+                uint64_t nh1 = (uint64_t)nl;
+                memcpy(nov, &nh0, 8); memcpy(nov + 8, &nh1, 8);
+                if (ov_len > 0u) memcpy(nov + 16, cage + dov + 16, (size_t)ov_len * 4u);
+                uint32_t emp = SV_EMPTY;
+                for (uint32_t i = ov_len; i < ncap; i++) memcpy(nov + 16 + (size_t)i * 4u, &emp, 4);
+                memcpy(dst + 8, &noff, 4);
+                check_write_barrier(vm, cage, dst_off, noff);
+                dov = noff;
+            } else if (need_ov_len > ov_len) {
+                memcpy(cage + dov + 8, &need_ov_len, 4);
+            }
+        }
         uint32_t *ds = (uint32_t *)(dst + 16);
+        uint32_t *ov_s = (dov != 0u) ? (uint32_t *)(cage + dov + 16) : NULL;
         int need_wb = (dst_off < vm->nursery_start);
+        int need_ov_wb = (dov != 0u && dov < vm->nursery_start);
         for (uint32_t k = 0u; k < n_apply; k++) {
             const ObjectAssignEntry *ae = aes[k];
             const uint32_t *ss = (const uint32_t *)(srcs[k] + 16);
             uint32_t cnt = cnts[k];
             for (uint32_t i = 0u; i < cnt; i++) {
                 uint32_t sv = ss[i];
-                ds[ae->dst_slots[i]] = sv;
-                if (need_wb) check_write_barrier(vm, cage, dst_off, sv);
+                uint32_t sl = ae->dst_slots[i];
+                if (sl < dicap) {
+                    ds[sl] = sv;
+                    if (need_wb) check_write_barrier(vm, cage, dst_off, sv);
+                } else {
+                    ov_s[sl - dicap] = sv;
+                    if (need_ov_wb) check_write_barrier(vm, cage, dov, sv);
+                }
             }
         }
         memcpy(dst + 4, &cur_dsh, 4);

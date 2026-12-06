@@ -525,28 +525,48 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
         const uint8_t *arr = cage + (uint32_t)call_args[1];
         uint64_t ahdr; memcpy(&ahdr, arr, 8);
         uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
-        uint32_t st_off, aprops; memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
-        if ((ameta & 0xffu) != CELL_ARRAY || aprops != 0u || alen > 16u) return 0;
-        if (alen > 0u) {
-            if (st_off == 0u) return 0;
-            const uint8_t *st = cage + st_off;
-            uint32_t slen; memcpy(&slen, st + 8, 4);
-            if (alen > slen) return 0;
-            uint16_t ek = (uint16_t)(ameta >> 16);
-            if (ek == 0u) {
-                const double *dp = (const double *)(st + 16);
-                for (uint32_t _i = 0; _i < alen; _i++) apply_buf[_i] = f64_to_u64(dp[_i]);
-            } else if (ek == 1u) {
-                const uint32_t *sp = (const uint32_t *)(st + 16);
-                for (uint32_t _i = 0; _i < alen; _i++) {
-                    if (sp[_i] == SV_EMPTY) return 0;
-                    apply_buf[_i] = unpack_sv(cage, sp[_i]);
+        if ((ameta & 0xffu) == CELL_ARRAY) {
+            uint32_t st_off, aprops; memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
+            if (aprops != 0u || alen > 16u) return 0;
+            if (alen > 0u) {
+                if (st_off == 0u) return 0;
+                const uint8_t *st = cage + st_off;
+                uint32_t slen; memcpy(&slen, st + 8, 4);
+                uint16_t ek = (uint16_t)(ameta >> 16);
+                if (ek == 0u) {
+                    if (alen > slen) return 0;
+                    const double *dp = (const double *)(st + 16);
+                    for (uint32_t _i = 0; _i < alen; _i++) apply_buf[_i] = f64_to_u64(dp[_i]);
+                } else if (ek == 1u || ek == 2u) {
+                    const uint32_t *sp = (const uint32_t *)(st + 16);
+                    for (uint32_t _i = 0; _i < alen; _i++) {
+                        uint32_t sv = (_i < slen) ? sp[_i] : SV_EMPTY;
+                        if (sv == SV_EMPTY) {
+                            if (ek == 1u || vm->array_push_clean_epoch != vm->proto_epoch) return 0;
+                            apply_buf[_i] = ETAG_UNDEFINED;
+                        } else {
+                            apply_buf[_i] = unpack_sv(cage, sv);
+                        }
+                    }
+                } else {
+                    return 0;
                 }
-            } else {
-                return 0;
+                new_args = apply_buf;
+                new_argc = alen;
             }
+        } else if ((ameta & 0xffu) == CELL_OBJECT && (ameta & FLAG_OBJ_NON_CONFIG) != 0u) {
+            /* @ref LLP 0007.019#22-c-closure-forwarding-for-reflectapply--functionapply--c-new-map--new-set-dispatchc-dispatch_callincc-dispatch_fast_w16c — unmapped arguments object in apply */
+            uint32_t ak_found = 99u;
+            for (uint32_t _ak = 0u; _ak <= 8u; _ak++) {
+                if (vm->args_shapes[_ak] == alen) { ak_found = _ak; break; }
+            }
+            if (ak_found > 8u || ak_found > (ameta >> 16)) return 0;
+            const uint32_t *sp = (const uint32_t *)(arr + 16);
+            for (uint32_t _i = 0u; _i < ak_found; _i++) apply_buf[_i] = unpack_sv(cage, sp[_i]);
             new_args = apply_buf;
-            new_argc = alen;
+            new_argc = ak_found;
+        } else {
+            return 0;
         }
     }
     const uint8_t *tc = cage + (uint32_t)target;
@@ -1077,9 +1097,14 @@ L_call_native_slow: {
                     regs[slow_dst] = nres;
                     NEXT_AT(slow_ret_ip);
                 }
-            } else if (__builtin_expect((nbid == 131u || nbid == 132u) && (slow_this & PTAG_MASK) == PTAG_OBJECT, 0)) {
+            } else if (__builtin_expect(((nbid == 131u || nbid == 132u) && (slow_this & PTAG_MASK) == PTAG_OBJECT)
+                || (nbid == 254u && slow_argc == 3u && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT), 0)) {
+                /* @ref LLP 0007.019#22-c-closure-forwarding-for-reflectapply--functionapply--c-new-map--new-set-dispatchc-dispatch_callincc-dispatch_fast_w16c — C closure forwarding for call/apply/Reflect.apply */
+                uint64_t ftgt = (nbid == 254u) ? slow_args[0] : slow_this;
+                const uint64_t *fargs = (nbid == 254u) ? (slow_args + 1) : slow_args;
+                uint32_t fargc = (nbid == 254u) ? 2u : slow_argc;
                 CallFrame *fnxt = NULL; const uint8_t *fcode = NULL; uint64_t fres = ETAG_UNDEFINED;
-                int fk = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, slow_this, slow_args, slow_argc, nbid == 132u, &fnxt, &fcode, &fres);
+                int fk = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, ftgt, fargs, fargc, nbid != 131u, &fnxt, &fcode, &fres);
                 if (fk == 1) {
                     FuncExecMeta *ffm = &vm->funcs[fnxt->fn_id];
                     if (__builtin_expect(ffm->aot_fn != NULL, 0)) {

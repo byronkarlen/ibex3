@@ -187,13 +187,21 @@
             if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ccode); }
             NEXT_AT(ccode);
         }
-        if (argc == 1u && (regs[base] & PTAG_MASK) == PTAG_OBJECT) {
+        if ((argc == 1u || argc == 0u) && (regs[base] & PTAG_MASK) == PTAG_OBJECT) {
             uint64_t ch; memcpy(&ch, cage + (uint32_t)regs[base], 8);
             uint64_t ar;
-            if (((uint32_t)ch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(ch >> 32) == 30u
-                && inline_try_array_ctor_fast(vm, cage, &regs[base + 2], 1u, &ar)) {
-                regs[dst] = ar;
-                NEXT_AT(ip + OP_LEN_CONSTRUCT);
+            if (((uint32_t)ch & 0xffu) == CELL_NATIVE_FN) {
+                uint32_t cbid = (uint32_t)(ch >> 32);
+                if (argc == 1u && cbid == 30u
+                    && inline_try_array_ctor_fast(vm, cage, &regs[base + 2], 1u, &ar)) {
+                    regs[dst] = ar;
+                    NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                }
+                if (argc == 0u && (cbid == 210u || cbid == 220u)
+                    && ibex_try_new_coll_fast(vm, cage, cbid, &ar)) {
+                    regs[dst] = ar;
+                    NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                }
             }
         }
         PREP_SLOW(); vm->fuel_budget_left = budget;

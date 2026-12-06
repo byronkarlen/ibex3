@@ -279,12 +279,8 @@ pub(crate) fn assign_cache_precheck(
     {
         return None;
     }
-    let (tgt_proto, tgt_ov_null) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(tgt_ptr) as *const ObjectCell);
-        (c.proto, c.overflow.is_null())
-    };
-    if tgt_ov_null
-        && (tgt_proto == vm.roots.intrinsics.object_proto || tgt_proto.is_null())
+    let tgt_proto = unsafe { (*(vm.heap.ptr_to_raw(tgt_ptr) as *const ObjectCell)).proto };
+    if (tgt_proto == vm.roots.intrinsics.object_proto || tgt_proto.is_null())
         && crate::object_fast::is_obj_proto_assign_clean(vm)
     {
         Some((tgt_hdr.extra, vm.shapes.proto_epoch, prop_count))
@@ -309,11 +305,8 @@ pub(crate) fn assign_cache_postrecord(
     if vm.shapes.proto_epoch != epoch_before {
         return;
     }
-    let (out_sh, out_ov_null, out_icap) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(tgt_ptr) as *const ObjectCell);
-        (c.header.extra, c.overflow.is_null(), c.header.aux() as u32)
-    };
-    if !out_ov_null || vm.shapes.is_dict(out_sh) || vm.shapes.has_accessor(out_sh) {
+    let out_sh = unsafe { (*(vm.heap.ptr_to_raw(tgt_ptr) as *const ObjectCell)).header.extra };
+    if vm.shapes.is_dict(out_sh) || vm.shapes.has_accessor(out_sh) {
         return;
     }
     let mut dst_slots = [0u8; 8];
@@ -329,7 +322,7 @@ pub(crate) fn assign_cache_postrecord(
         let Some(d) = vm.shapes.lookup(out_sh, atom) else {
             return;
         };
-        if d.slot >= out_icap || d.slot >= 255 || (d.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+        if d.slot >= 255 || (d.attrs & crate::shape::PROP_ACCESSOR) != 0 {
             return;
         }
         dst_slots[slot as usize] = d.slot as u8;
@@ -700,7 +693,8 @@ pub(crate) fn record_mega_put_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::
         && e.shape_id < 0x8000_0000
         && (kind == crate::abi::PIC_OWN_INLINE
             || kind == crate::abi::PIC_OWN_OVERFLOW
-            || kind == crate::abi::PIC_ADD_INLINE)
+            || kind == crate::abi::PIC_ADD_INLINE
+            || kind == crate::abi::PIC_ADD_OVERFLOW)
     {
         let mkey = (vm.state.cur_module_id << 16) | mod_str_id;
         let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023;
@@ -1311,6 +1305,12 @@ pub(crate) fn record_by_val_get_from_pic(
         }
     } else if k == crate::abi::PIC_PROTO_INLINE && e.slot <= 0x00ff_ffff && e.aux_u32 != 0 {
         record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_PROTO_INLINE << 24) | e.slot, e.aux_u32);
+    } else if k == crate::abi::PIC_PROTO_OVERFLOW && e.aux_u32 != 0 {
+        let h_icap = unsafe { (*(vm.heap.cage_base().add(e.aux_u32 as usize) as *const ibex_heap::CellHeader)).aux() as u32 };
+        let rsl = h_icap.wrapping_add(e.slot);
+        if rsl <= 0x00ff_ffff {
+            record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_PROTO_OVERFLOW << 24) | rsl, e.aux_u32);
+        }
     } else if k == crate::abi::PIC_ABSENT {
         record_by_val_get(vm, sh, key_ptr, crate::abi::PIC_ABSENT << 24, 0);
     }
@@ -1349,6 +1349,7 @@ pub(crate) fn record_by_val_put_from_pic(
     if e.shape_id == sh
         && (kind == crate::abi::PIC_OWN_INLINE
             || kind == crate::abi::PIC_ADD_INLINE
+            || kind == crate::abi::PIC_ADD_OVERFLOW
             || kind == crate::abi::PIC_OWN_OVERFLOW)
     {
         record_by_val_put(vm, sh, key_ptr, (kind << 24) | (e.slot & 0x00ff_ffff), e.aux_u32);

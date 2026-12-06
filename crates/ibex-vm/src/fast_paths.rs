@@ -790,6 +790,8 @@ pub(crate) fn try_fast_array_iter(
         op,
         IterOp::Map | IterOp::Filter | IterOp::ForEach | IterOp::Some | IterOp::Every
     );
+    let cb0 = scope.get(h_cb);
+    let fast_cb = crate::array::resolve_fast_closure(scope.vm(), cb0);
     let mut out_all_filled = true;
     for i in 0..len {
         if (i & 1023) == 1023 {
@@ -872,9 +874,13 @@ pub(crate) fn try_fast_array_iter(
         let cb_live = iter.get(h_cb);
         let ta_live = iter.get(h_this_arg);
         let arr_live = iter.get(h_arr);
-        let r = iter
-            .vm()
-            .call_value(cb_live, ta_live, &[elem, Value::from_f64(i as f64), arr_live])?;
+        let r = crate::array::call_iter_cb(
+            iter.vm(),
+            fast_cb,
+            cb_live,
+            ta_live,
+            &[elem, Value::from_f64(i as f64), arr_live],
+        )?;
         let elem_live = iter.get(h_elem);
         match op {
             IterOp::Map => {

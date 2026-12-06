@@ -708,6 +708,9 @@ static inline int inline_by_val_put_apply(
             }
         }
     }
+    if (bkind == PIC_ADD_OVERFLOW) {
+        return ibex_try_put_add_overflow(vm, cage, obj_off, obj, icap, slot, be->new_shape_id, vv);
+    }
     return 0;
 }
 

@@ -142,11 +142,13 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
     let a_sym_rep = vm.roots.atoms.intern_symbol(crate::collections::SYM_REPLACE);
     let a_sym_mat = vm.roots.atoms.intern_symbol(crate::collections::SYM_MATCH);
     let a_sym_spl = vm.roots.atoms.intern_symbol(crate::collections::SYM_SPLIT);
+    let a_sym_sea = vm.roots.atoms.intern_symbol(crate::symbol::SYM_SEARCH);
     for (atom, bid) in [
         (a_exec, BuiltinId::RegExpExec),
         (a_sym_rep, BuiltinId::RegExpSymbolReplace),
         (a_sym_mat, BuiltinId::RegExpSymbolMatch),
         (a_sym_spl, BuiltinId::RegExpSymbolSplit),
+        (a_sym_sea, BuiltinId::RegExpSymbolSearch),
     ] {
         let Some(d) = vm.shapes.lookup(rsh, atom) else { return false };
         if (d.attrs & PROP_ACCESSOR) != 0 || !is_nf(vm, read_own_slot(vm, rp, d.slot), bid) {
@@ -775,9 +777,20 @@ pub(crate) fn fast_object_assign_object(
                 let mut ov_ptr = HeapPtr32::NULL;
                 if prop_count > tgt_icap {
                     let need_ov = (prop_count - tgt_icap).next_power_of_two().max(4) as u32;
-                    let ov = vm
-                        .alloc_gc(sv_array_size(need_ov))
-                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    let sz = sv_array_size(need_ov);
+                    let ov = if !vm.heap.gc_stress
+                        && !vm.heap.is_poisoned()
+                        && need_ov <= 64
+                        && vm.state.nursery_ptr.checked_add(sz as u32).is_some_and(|n| n <= vm.state.nursery_end)
+                    {
+                        let off = vm.state.nursery_ptr;
+                        vm.state.nursery_ptr = off + sz as u32;
+                        vm.heap.nursery_ptr = off + sz as u32;
+                        HeapPtr32::new(off)
+                    } else {
+                        vm.alloc_gc(sz)
+                            .map_err(|_| vm.make_range_error("Out of memory"))?
+                    };
                     unsafe {
                         let raw = vm.heap.ptr_to_raw(ov);
                         let c = raw as *mut SmallValueArrayCell;

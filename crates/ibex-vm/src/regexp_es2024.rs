@@ -1002,6 +1002,7 @@ pub fn builtin_string_match_all(vm: &mut Vm, this_val: Value, arg: Value) -> Res
 /// ES2024 §22.1.3.20 `String.prototype.search(regexp)`.
 pub fn builtin_string_search(vm: &mut Vm, this_val: Value, arg: Value) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "search")?;
+    let _ = crate::object_fast::is_regexp_proto_clean(vm);
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_arg = scope.root(arg);

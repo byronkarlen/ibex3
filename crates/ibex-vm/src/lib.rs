@@ -32,6 +32,7 @@ pub mod fast_host;
 pub mod fast_host_desc;
 pub mod fast_host_str;
 pub mod fast_paths;
+pub mod fast_paths_w17;
 pub mod fuel;
 pub mod host;
 pub mod inspect_fmt;
