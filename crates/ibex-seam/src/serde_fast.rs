@@ -202,10 +202,8 @@ pub(crate) fn try_match_inline_struct_plan(
             total_key_bytes = total_key_bytes.saturating_add(name.len());
             let fi = if fields[rev_idx] == name {
                 rev_idx
-            } else if let Some(pos) = fields.iter().position(|&f| f == name) {
-                pos
             } else {
-                return None;
+                fields.iter().position(|&f| f == name)?
             };
             let bit = 1u16 << fi;
             if (matched_mask & bit) != 0 {
