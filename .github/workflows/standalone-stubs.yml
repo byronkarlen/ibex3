@@ -106,5 +106,6 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" \
             artifacts/ibex-stubs-*.tar.gz \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "ibex-standalone ${GITHUB_REF_NAME}" \
             --generate-notes
