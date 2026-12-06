@@ -14,6 +14,8 @@ pub mod frame_buffer;
 pub mod handle;
 #[cfg(feature = "serde")]
 pub mod serde_bridge;
+#[cfg(feature = "serde")]
+mod serde_fast;
 pub mod slab;
 pub mod slab_publish;
 pub mod views;

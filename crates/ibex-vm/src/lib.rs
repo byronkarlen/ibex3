@@ -29,6 +29,7 @@ pub mod es2024_ops;
 pub mod es2024_wave;
 mod es2024_wave2;
 pub mod fast_host;
+pub mod fast_host_desc;
 pub mod fuel;
 pub mod host;
 pub mod inspect_fmt;

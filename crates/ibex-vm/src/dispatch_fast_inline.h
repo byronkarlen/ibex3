@@ -10,6 +10,15 @@
 #ifndef IBEX_DISPATCH_FAST_INLINE_H
 #define IBEX_DISPATCH_FAST_INLINE_H
 
+/* Out-of-line generic descriptor CapFast helper in dispatch_native.c (zero AOT call-site bloat). */
+extern int ibex_try_call_cap_fast_desc(
+    const VmState *vm,
+    const CapFastEntry *e,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+);
+
 IBEX_ALWAYS_INLINE int ibex_try_call_cap_fast(
     const VmState *vm,
     const uint8_t *nf,
@@ -25,6 +34,9 @@ IBEX_ALWAYS_INLINE int ibex_try_call_cap_fast(
     uint32_t aux = ((uint32_t)nhdr) >> 16;
     if (__builtin_expect(e->fn_ptr == NULL || e->gen_tag != aux, 0)) return 0;
     uint32_t ka = e->kind_arity;
+    if (__builtin_expect((ka & CAP_FAST_FLAG_DESC) != 0u, 0)) {
+        return ibex_try_call_cap_fast_desc(vm, e, args, argc, out_res);
+    }
     if (__builtin_expect(argc < ka, 0)) return 0;
     double r;
     if (__builtin_expect(ka == CAP_FAST_F64_2, 1)) {

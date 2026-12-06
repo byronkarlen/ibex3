@@ -1,60 +1,106 @@
 //! Opt-in `serde` direct-to-JS bridge (`features = ["serde"]`) avoiding intermediate JSON text.
 //!
 //! Strictly cycle-safe, side-effect-free on `from_js` (never invokes JS getters), depth-capped
-//! (`MAX_DEPTH = 64`), and fully GC-rooted via `RootScope` on `to_js`.
+//! (`MAX_SERDE_DEPTH = 64`), and fully GC-rooted on `to_js`. Uses per-call shape caches so
+//! cached `ShapeId`s never escape a single conversion across resets or VMs.
 //!
 //! @ref LLP 0014.002#21-opt-in-serde-feature-on-cratesibex-seam-cratesibex-seamsrcserde_bridgers — ibex-seam serde bridge
+//! @ref LLP 0007.002#1-fast-shape-cached-serde_bridgers-zero-boilerplate-zero-external-shapeid — shape-cached serde fast path
 
 use crate::direct::{
     alloc_uint8_array_from_bytes, new_plain_array, new_plain_object, push_plain_array,
     set_plain_prop,
+};
+use crate::serde_fast::{
+    DeserShapeCache, SerdeToJsCache, alloc_empty_root_object, stamp_object_shape, static_key_eq,
+    transition_prefix_in_place, write_inline_slot_rooted,
 };
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, ObjectCell, TypedArrayCell};
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::Vm;
 use ibex_vm::array::{array_get, array_len};
 use ibex_vm::object::read_own_slot;
-use ibex_vm::shape::{PROP_ACCESSOR, PROP_ENUMERABLE};
 use ibex_vm::string::heap_string_to_rust;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{
     self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
     SerializeTupleStruct, SerializeTupleVariant,
 };
-use std::collections::HashSet;
 use std::fmt;
 
 pub const MAX_SERDE_DEPTH: usize = 64;
 pub const MAX_SERDE_NODES: usize = 65_536;
 pub const MAX_SERDE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Configurable resource limits for [`from_js_with_limits`].
+///
+/// [`from_js`] uses [`SerdeLimits::default()`] (`MAX_SERDE_DEPTH`, `MAX_SERDE_NODES`,
+/// `MAX_SERDE_BYTES`) to defend against untrusted guest payloads.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SerdeLimits {
+    pub max_depth: usize,
+    pub max_nodes: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for SerdeLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: MAX_SERDE_DEPTH,
+            max_nodes: MAX_SERDE_NODES,
+            max_bytes: MAX_SERDE_BYTES,
+        }
+    }
+}
+
 struct DeserBudget {
+    max_depth: usize,
+    max_nodes: usize,
+    max_bytes: usize,
     remaining_nodes: usize,
     remaining_bytes: usize,
 }
 
 impl DeserBudget {
-    fn new() -> Self {
+    fn new(limits: SerdeLimits) -> Self {
         Self {
-            remaining_nodes: MAX_SERDE_NODES,
-            remaining_bytes: MAX_SERDE_BYTES,
+            max_depth: limits.max_depth,
+            max_nodes: limits.max_nodes,
+            max_bytes: limits.max_bytes,
+            remaining_nodes: limits.max_nodes,
+            remaining_bytes: limits.max_bytes,
         }
     }
 
+    #[inline(always)]
+    fn check_depth(&self, depth: usize) -> Result<(), SerdeSeamError> {
+        if depth > self.max_depth {
+            return Err(SerdeSeamError(format!(
+                "deserialization depth exceeded max limit ({})",
+                self.max_depth
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
     fn charge_node(&mut self) -> Result<(), SerdeSeamError> {
         if self.remaining_nodes == 0 {
             return Err(SerdeSeamError(format!(
-                "deserialization node count exceeded max limit ({MAX_SERDE_NODES})"
+                "deserialization node count exceeded max limit ({})",
+                self.max_nodes
             )));
         }
         self.remaining_nodes -= 1;
         Ok(())
     }
 
+    #[inline(always)]
     fn charge_bytes(&mut self, n: usize) -> Result<(), SerdeSeamError> {
         if n > self.remaining_bytes {
             return Err(SerdeSeamError(format!(
-                "deserialization payload size exceeded max limit ({MAX_SERDE_BYTES} bytes)"
+                "deserialization payload size exceeded max limit ({} bytes)",
+                self.max_bytes
             )));
         }
         self.remaining_bytes -= n;
@@ -90,26 +136,44 @@ pub fn to_js<T: serde::Serialize + ?Sized>(
     vm: &mut Vm,
     value: &T,
 ) -> Result<Value, SerdeSeamError> {
-    value.serialize(JsSerializer { vm, depth: 0 })
+    let mut cache = SerdeToJsCache::default();
+    value.serialize(JsSerializer {
+        vm,
+        depth: 0,
+        cache: &mut cache,
+    })
 }
 
 /// Deserialize a JS [`Value`] directly into any `serde::Deserialize` Rust type without JSON
-/// text, without invoking JS getters, and rejecting cycles or nesting deeper than `MAX_SERDE_DEPTH`.
+/// text, without invoking JS getters, and rejecting cycles or nesting deeper than
+/// `MAX_SERDE_DEPTH`. Supports zero-copy `&'de str` / `&'de [u8]` borrowing tied to `&'de Vm`.
 pub fn from_js<'de, T: serde::Deserialize<'de>>(
-    vm: &Vm,
+    vm: &'de Vm,
     val: Value,
+) -> Result<T, SerdeSeamError> {
+    from_js_with_limits(vm, val, SerdeLimits::default())
+}
+
+/// Deserialize a JS [`Value`] with explicit [`SerdeLimits`] (e.g. raised node/byte budgets for
+/// trusted bulk record transfers).
+pub fn from_js_with_limits<'de, T: serde::Deserialize<'de>>(
+    vm: &'de Vm,
+    val: Value,
+    limits: SerdeLimits,
 ) -> Result<T, SerdeSeamError> {
     if vm.heap.is_corrupt() {
         return Err(SerdeSeamError("cannot deserialize from corrupt heap".into()));
     }
-    let mut seen = HashSet::new();
-    let mut budget = DeserBudget::new();
+    let mut seen = Vec::with_capacity(8);
+    let mut budget = DeserBudget::new(limits);
+    let mut cache = DeserShapeCache::default();
     T::deserialize(JsDeserializer {
         vm,
         val,
         depth: 0,
         seen: &mut seen,
         budget: &mut budget,
+        cache: &mut cache,
     })
 }
 
@@ -118,9 +182,11 @@ pub fn from_js<'de, T: serde::Deserialize<'de>>(
 struct JsSerializer<'a> {
     vm: &'a mut Vm,
     depth: usize,
+    cache: &'a mut SerdeToJsCache,
 }
 
 impl<'a> JsSerializer<'a> {
+    #[inline(always)]
     fn check_depth(&self) -> Result<usize, SerdeSeamError> {
         let next = self.depth + 1;
         if next > MAX_SERDE_DEPTH {
@@ -182,10 +248,12 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         self.serialize_str(s)
     }
     fn serialize_str(self, v: &str) -> Result<Value, Self::Error> {
-        let ptr = self
-            .vm
-            .alloc_str(v)
-            .map_err(|_| SerdeSeamError("out of memory".into()))?;
+        let ptr = if v.is_ascii() {
+            self.vm.alloc_ascii_fast(v.as_bytes())
+        } else {
+            self.vm.alloc_str(v)
+        }
+        .map_err(|_| SerdeSeamError("out of memory".into()))?;
         Ok(Value::from_string(ptr))
     }
     fn serialize_bytes(self, v: &[u8]) -> Result<Value, Self::Error> {
@@ -201,6 +269,7 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         value.serialize(JsSerializer {
             vm: self.vm,
             depth: next,
+            cache: self.cache,
         })
     }
     fn serialize_unit(self) -> Result<Value, Self::Error> {
@@ -226,6 +295,7 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         value.serialize(JsSerializer {
             vm: self.vm,
             depth: next,
+            cache: self.cache,
         })
     }
     fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(
@@ -241,6 +311,7 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         let val = value.serialize(JsSerializer {
             vm: self.vm,
             depth: next,
+            cache: self.cache,
         });
         let val = match val {
             Ok(v) => v,
@@ -259,13 +330,14 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
     }
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
         let next = self.check_depth()?;
-        let arr =
-            new_plain_array(self.vm, len.unwrap_or(0).min(1024)).map_err(|e| SerdeSeamError(e.to_string()))?;
+        let arr = new_plain_array(self.vm, len.unwrap_or(0).min(65_536))
+            .map_err(|e| SerdeSeamError(e.to_string()))?;
         let root_idx = self.vm.push_root(arr);
         Ok(JsSeqSer {
             vm: self.vm,
             root_idx,
             depth: next,
+            cache: self.cache,
         })
     }
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
@@ -286,14 +358,15 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, Self::Error> {
         let next = self.check_depth()?;
-        let arr =
-            new_plain_array(self.vm, len.min(1024)).map_err(|e| SerdeSeamError(e.to_string()))?;
+        let arr = new_plain_array(self.vm, len.min(65_536))
+            .map_err(|e| SerdeSeamError(e.to_string()))?;
         let root_idx = self.vm.push_root(arr);
         Ok(JsTupleVariantSer {
             vm: self.vm,
             variant,
             root_idx,
             depth: next,
+            cache: self.cache,
         })
     }
     fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
@@ -306,21 +379,50 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
             root_idx,
             pending_key: None,
             depth: next,
+            cache: self.cache,
         })
     }
     fn serialize_struct(
         self,
-        _name: &'static str,
+        name: &'static str,
         len: usize,
     ) -> Result<Self::SerializeStruct, Self::Error> {
         let next = self.check_depth()?;
+        if let Some(cache_idx) = self.cache.find(name, len) {
+            let inline_cap = self.cache.entries[cache_idx].inline_cap;
+            let obj_ptr = alloc_empty_root_object(self.vm, inline_cap)
+                .map_err(|e| SerdeSeamError(e.to_string()))?;
+            let root_idx = self.vm.push_root(Value::from_object(obj_ptr));
+            return Ok(JsStructSer {
+                vm: self.vm,
+                root_idx,
+                depth: next,
+                cache: self.cache,
+                mode: StructSerMode::Fast {
+                    cache_idx,
+                    field_idx: 0,
+                },
+            });
+        }
         let obj = new_plain_object(self.vm, len.min(64) as u16)
             .map_err(|e| SerdeSeamError(e.to_string()))?;
         let root_idx = self.vm.push_root(obj);
+        let eligible = len > 0 && len <= 64;
         Ok(JsStructSer {
             vm: self.vm,
             root_idx,
             depth: next,
+            cache: self.cache,
+            mode: if eligible {
+                StructSerMode::Learning {
+                    name,
+                    expected_len: len,
+                    keys: Vec::with_capacity(len),
+                    eligible: true,
+                }
+            } else {
+                StructSerMode::Slow
+            },
         })
     }
     fn serialize_struct_variant(
@@ -339,6 +441,7 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
             variant,
             root_idx,
             depth: next,
+            cache: self.cache,
         })
     }
 }
@@ -347,6 +450,7 @@ struct JsSeqSer<'a> {
     vm: &'a mut Vm,
     root_idx: usize,
     depth: usize,
+    cache: &'a mut SerdeToJsCache,
 }
 
 impl Drop for JsSeqSer<'_> {
@@ -363,6 +467,7 @@ impl SerializeSeq for JsSeqSer<'_> {
         let v = value.serialize(JsSerializer {
             vm: self.vm,
             depth: self.depth,
+            cache: self.cache,
         })?;
         let arr = self.vm.root_at(self.root_idx);
         push_plain_array(self.vm, arr, v).map_err(|e| SerdeSeamError(e.to_string()))
@@ -399,6 +504,7 @@ struct JsTupleVariantSer<'a> {
     variant: &'static str,
     root_idx: usize,
     depth: usize,
+    cache: &'a mut SerdeToJsCache,
 }
 
 impl Drop for JsTupleVariantSer<'_> {
@@ -415,6 +521,7 @@ impl SerializeTupleVariant for JsTupleVariantSer<'_> {
         let v = value.serialize(JsSerializer {
             vm: self.vm,
             depth: self.depth,
+            cache: self.cache,
         })?;
         let arr = self.vm.root_at(self.root_idx);
         push_plain_array(self.vm, arr, v).map_err(|e| SerdeSeamError(e.to_string()))
@@ -436,6 +543,7 @@ struct JsMapSer<'a> {
     root_idx: usize,
     pending_key: Option<String>,
     depth: usize,
+    cache: &'a mut SerdeToJsCache,
 }
 
 impl Drop for JsMapSer<'_> {
@@ -452,6 +560,7 @@ impl SerializeMap for JsMapSer<'_> {
         let k = key.serialize(JsSerializer {
             vm: self.vm,
             depth: self.depth,
+            cache: self.cache,
         })?;
         let s = if k.is_string() {
             unsafe { heap_string_to_rust(&self.vm.heap, k.as_ptr().unwrap()) }
@@ -470,6 +579,7 @@ impl SerializeMap for JsMapSer<'_> {
         let v = value.serialize(JsSerializer {
             vm: self.vm,
             depth: self.depth,
+            cache: self.cache,
         })?;
         let obj = self.vm.root_at(self.root_idx);
         set_plain_prop(self.vm, obj, &key, v).map_err(|e| SerdeSeamError(e.to_string()))
@@ -480,10 +590,26 @@ impl SerializeMap for JsMapSer<'_> {
     }
 }
 
+enum StructSerMode {
+    Fast {
+        cache_idx: usize,
+        field_idx: usize,
+    },
+    Learning {
+        name: &'static str,
+        expected_len: usize,
+        keys: Vec<&'static str>,
+        eligible: bool,
+    },
+    Slow,
+}
+
 struct JsStructSer<'a> {
     vm: &'a mut Vm,
     root_idx: usize,
     depth: usize,
+    cache: &'a mut SerdeToJsCache,
+    mode: StructSerMode,
 }
 
 impl Drop for JsStructSer<'_> {
@@ -504,12 +630,86 @@ impl SerializeStruct for JsStructSer<'_> {
         let v = value.serialize(JsSerializer {
             vm: self.vm,
             depth: self.depth,
+            cache: self.cache,
         })?;
-        let obj = self.vm.root_at(self.root_idx);
-        set_plain_prop(self.vm, obj, key, v).map_err(|e| SerdeSeamError(e.to_string()))
+        match &mut self.mode {
+            StructSerMode::Fast {
+                cache_idx,
+                field_idx,
+            } => {
+                let ci = *cache_idx;
+                let fi = *field_idx;
+                let matches = {
+                    let keys = &self.cache.entries[ci].keys;
+                    fi < keys.len() && static_key_eq(key, keys[fi])
+                };
+                if matches {
+                    write_inline_slot_rooted(self.vm, self.root_idx, fi, v)
+                        .map_err(|e| SerdeSeamError(e.to_string()))?;
+                    *field_idx = fi + 1;
+                    return Ok(());
+                }
+                // Key mismatch (unqualified struct-name collision or skipped field): materialize
+                // the intermediate shape for slots `0..fi` in place and finish via set_plain_prop.
+                transition_prefix_in_place(
+                    self.vm,
+                    self.root_idx,
+                    &self.cache.entries[ci].key_atoms[..fi],
+                );
+                self.mode = StructSerMode::Slow;
+                let obj = self.vm.root_at(self.root_idx);
+                set_plain_prop(self.vm, obj, key, v).map_err(|e| SerdeSeamError(e.to_string()))
+            }
+            StructSerMode::Learning { keys, eligible, .. } => {
+                let obj = self.vm.root_at(self.root_idx);
+                set_plain_prop(self.vm, obj, key, v).map_err(|e| SerdeSeamError(e.to_string()))?;
+                if *eligible {
+                    if keys.len() < 64 {
+                        keys.push(key);
+                    } else {
+                        *eligible = false;
+                    }
+                }
+                Ok(())
+            }
+            StructSerMode::Slow => {
+                let obj = self.vm.root_at(self.root_idx);
+                set_plain_prop(self.vm, obj, key, v).map_err(|e| SerdeSeamError(e.to_string()))
+            }
+        }
     }
 
-    fn end(self) -> Result<Value, Self::Error> {
+    fn end(mut self) -> Result<Value, Self::Error> {
+        let mode = core::mem::replace(&mut self.mode, StructSerMode::Slow);
+        match mode {
+            StructSerMode::Fast {
+                cache_idx,
+                field_idx,
+            } => {
+                let entry = &self.cache.entries[cache_idx];
+                if field_idx == entry.keys.len() {
+                    stamp_object_shape(self.vm, self.root_idx, entry.shape_id);
+                } else {
+                    transition_prefix_in_place(
+                        self.vm,
+                        self.root_idx,
+                        &entry.key_atoms[..field_idx],
+                    );
+                }
+            }
+            StructSerMode::Learning {
+                name,
+                expected_len,
+                keys,
+                eligible,
+            } => {
+                if eligible && let Some(obj_ptr) = self.vm.root_at(self.root_idx).as_ptr() {
+                    self.cache
+                        .try_learn(self.vm, obj_ptr, name, expected_len, keys);
+                }
+            }
+            StructSerMode::Slow => {}
+        }
         Ok(self.vm.root_at(self.root_idx))
     }
 }
@@ -519,6 +719,7 @@ struct JsStructVariantSer<'a> {
     variant: &'static str,
     root_idx: usize,
     depth: usize,
+    cache: &'a mut SerdeToJsCache,
 }
 
 impl Drop for JsStructVariantSer<'_> {
@@ -539,6 +740,7 @@ impl SerializeStructVariant for JsStructVariantSer<'_> {
         let v = value.serialize(JsSerializer {
             vm: self.vm,
             depth: self.depth,
+            cache: self.cache,
         })?;
         let inner = self.vm.root_at(self.root_idx);
         set_plain_prop(self.vm, inner, key, v).map_err(|e| SerdeSeamError(e.to_string()))
@@ -557,26 +759,31 @@ impl SerializeStructVariant for JsStructVariantSer<'_> {
 
 // ---- Deserializer ----
 
-struct JsDeserializer<'a> {
-    vm: &'a Vm,
+struct JsDeserializer<'de, 'a> {
+    vm: &'de Vm,
     val: Value,
     depth: usize,
-    seen: &'a mut HashSet<u32>,
+    seen: &'a mut Vec<u32>,
     budget: &'a mut DeserBudget,
+    cache: &'a mut DeserShapeCache,
 }
 
-impl<'a> JsDeserializer<'a> {
-    fn read_bytes(&mut self, ptr: HeapPtr32, kind: CellKind) -> Result<Option<Vec<u8>>, SerdeSeamError> {
+impl<'de, 'a> JsDeserializer<'de, 'a> {
+    fn read_bytes_borrowed(
+        &mut self,
+        ptr: HeapPtr32,
+        kind: CellKind,
+    ) -> Result<Option<&'de [u8]>, SerdeSeamError> {
         match kind {
             CellKind::TypedArray => {
                 let ta = unsafe { &*(self.vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
                 if ibex_vm::typed_array::is_typed_array_detached(self.vm, ta) {
-                    return Ok(Some(Vec::new()));
+                    return Ok(Some(&[]));
                 }
                 let byte_len = ibex_vm::typed_array::typed_array_effective_byte_len(self.vm, ta);
                 self.budget.charge_bytes(byte_len)?;
                 if byte_len == 0 {
-                    return Ok(Some(Vec::new()));
+                    return Ok(Some(&[]));
                 }
                 let slice = unsafe {
                     self.vm.heap.ept.resolve_subslice(
@@ -587,14 +794,13 @@ impl<'a> JsDeserializer<'a> {
                     )
                 }
                 .unwrap_or(&[]);
-                Ok(Some(slice.to_vec()))
+                Ok(Some(slice))
             }
             CellKind::ArrayBuffer => {
                 let ab = unsafe { &*(self.vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
                 let len = ab.header.extra as usize;
-                if !self.vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) || len == 0
-                {
-                    return Ok(Some(Vec::new()));
+                if !self.vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) || len == 0 {
+                    return Ok(Some(&[]));
                 }
                 self.budget.charge_bytes(len)?;
                 let slice = unsafe {
@@ -606,42 +812,52 @@ impl<'a> JsDeserializer<'a> {
                     )
                 }
                 .unwrap_or(&[]);
-                Ok(Some(slice.to_vec()))
+                Ok(Some(slice))
             }
             _ => Ok(None),
         }
     }
 
-    fn collect_object_entries(&mut self, ptr: HeapPtr32) -> Result<Vec<(String, Value)>, SerdeSeamError> {
-        let sh = unsafe { (*(self.vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
-        let mut entries = Vec::new();
-        for (atom, desc) in self.vm.shapes.own_keys_in_order(sh) {
-            if (desc.attrs & PROP_ENUMERABLE) == 0 || (desc.attrs & PROP_ACCESSOR) != 0 {
-                continue;
-            }
-            if (atom as usize) >= self.vm.roots.atoms.cells.len() {
-                continue;
-            }
-            let name = self.vm.roots.atoms.get_str(atom);
-            if ibex_vm::collections::is_hidden_prop_key(name) {
-                continue;
-            }
-            self.budget.charge_bytes(name.len())?;
-            entries.push((name.to_owned(), read_own_slot(self.vm, ptr, desc.slot)));
+    fn visit_plain_object_as_map<V: Visitor<'de>>(
+        self,
+        ptr: HeapPtr32,
+        shape_idx: usize,
+        visitor: V,
+    ) -> Result<V::Value, SerdeSeamError> {
+        let (entry_count, total_key_bytes) = {
+            let s = &self.cache.shapes[shape_idx];
+            (s.entries.len(), s.total_key_bytes)
+        };
+        self.budget.charge_bytes(total_key_bytes)?;
+        if entry_count > self.budget.remaining_nodes {
+            return Err(SerdeSeamError(format!(
+                "JS Object property count {entry_count} exceeds deserialization node budget ({})",
+                self.budget.max_nodes
+            )));
         }
-        Ok(entries)
+        self.seen.push(ptr.raw());
+        let out = visitor.visit_map(JsShapeMapDe {
+            vm: self.vm,
+            ptr,
+            shape_idx,
+            idx: 0,
+            len: entry_count,
+            pending_slot: None,
+            depth: self.depth + 1,
+            seen: self.seen,
+            budget: self.budget,
+            cache: self.cache,
+        });
+        self.seen.pop();
+        out
     }
 }
 
-impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
+impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
     type Error = SerdeSeamError;
 
     fn deserialize_any<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
-        if self.depth > MAX_SERDE_DEPTH {
-            return Err(SerdeSeamError(format!(
-                "deserialization depth exceeded max limit ({MAX_SERDE_DEPTH})"
-            )));
-        }
+        self.budget.check_depth(self.depth)?;
         self.budget.charge_node()?;
         if self.val.is_undefined() || self.val.is_null() {
             return visitor.visit_unit();
@@ -665,6 +881,10 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
             return visitor.visit_f64(n);
         }
         if self.val.is_string() {
+            if let Some(s) = crate::views::as_ascii_str(self.vm, self.val) {
+                self.budget.charge_bytes(s.len())?;
+                return visitor.visit_borrowed_str(s);
+            }
             let ptr = self.val.as_ptr().unwrap();
             let s = unsafe { heap_string_to_rust(&self.vm.heap, ptr) };
             self.budget.charge_bytes(s.len())?;
@@ -676,20 +896,21 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
         let hdr = unsafe { *(self.vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
             Some(kind @ (CellKind::TypedArray | CellKind::ArrayBuffer)) => {
-                let bytes = self.read_bytes(ptr, kind)?.unwrap_or_default();
-                visitor.visit_byte_buf(bytes)
+                let bytes = self.read_bytes_borrowed(ptr, kind)?.unwrap_or(&[]);
+                visitor.visit_borrowed_bytes(bytes)
             }
             Some(CellKind::Array) => {
-                if !self.seen.insert(ptr.raw()) {
+                if self.seen.contains(&ptr.raw()) {
                     return Err(SerdeSeamError("circular reference in JS Array".into()));
                 }
                 let len = array_len(self.vm, ptr);
                 if len > self.budget.remaining_nodes {
-                    self.seen.remove(&ptr.raw());
                     return Err(SerdeSeamError(format!(
-                        "JS Array length {len} exceeds deserialization node budget ({MAX_SERDE_NODES})"
+                        "JS Array length {len} exceeds deserialization node budget ({})",
+                        self.budget.max_nodes
                     )));
                 }
+                self.seen.push(ptr.raw());
                 let out = visitor.visit_seq(JsSeqDe {
                     vm: self.vm,
                     ptr,
@@ -698,38 +919,18 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
                     depth: self.depth + 1,
                     seen: self.seen,
                     budget: self.budget,
+                    cache: self.cache,
                 });
-                self.seen.remove(&ptr.raw());
+                self.seen.pop();
                 out
             }
             Some(CellKind::Object) => {
-                if !self.seen.insert(ptr.raw()) {
+                if self.seen.contains(&ptr.raw()) {
                     return Err(SerdeSeamError("circular reference in JS Object".into()));
                 }
-                let entries = match self.collect_object_entries(ptr) {
-                    Ok(e) => e,
-                    Err(err) => {
-                        self.seen.remove(&ptr.raw());
-                        return Err(err);
-                    }
-                };
-                if entries.len() > self.budget.remaining_nodes {
-                    self.seen.remove(&ptr.raw());
-                    return Err(SerdeSeamError(format!(
-                        "JS Object property count {} exceeds deserialization node budget ({MAX_SERDE_NODES})",
-                        entries.len()
-                    )));
-                }
-                let out = visitor.visit_map(JsMapDe {
-                    vm: self.vm,
-                    entries: entries.into_iter(),
-                    pending_val: None,
-                    depth: self.depth + 1,
-                    seen: self.seen,
-                    budget: self.budget,
-                });
-                self.seen.remove(&ptr.raw());
-                out
+                let sh = unsafe { (*(self.vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
+                let shape_idx = self.cache.get_or_build_shape(self.vm, sh);
+                self.visit_plain_object_as_map(ptr, shape_idx, visitor)
             }
             _ => Err(SerdeSeamError(
                 "non-plain JS object cannot be deserialized via serde".into(),
@@ -737,12 +938,59 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
         }
     }
 
-    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        if self.depth > MAX_SERDE_DEPTH {
-            return Err(SerdeSeamError(format!(
-                "deserialization depth exceeded max limit ({MAX_SERDE_DEPTH})"
-            )));
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let Some(ptr) = self.val.as_ptr().filter(|_| self.val.is_object()) else {
+            return self.deserialize_any(visitor);
+        };
+        let hdr = unsafe { *(self.vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() != Some(CellKind::Object) {
+            return self.deserialize_any(visitor);
         }
+        self.budget.check_depth(self.depth)?;
+        self.budget.charge_node()?;
+        if self.seen.contains(&ptr.raw()) {
+            return Err(SerdeSeamError("circular reference in JS Object".into()));
+        }
+        let sh = hdr.extra;
+        let plan_idx = self.cache.get_or_build_struct_plan(self.vm, sh, fields);
+        let (has_seq_plan, total_key_bytes, shape_idx) = {
+            let plan = &self.cache.struct_plans[plan_idx];
+            (plan.slots.is_some(), plan.total_key_bytes, plan.shape_idx)
+        };
+        if has_seq_plan {
+            self.budget.charge_bytes(total_key_bytes)?;
+            if fields.len() > self.budget.remaining_nodes {
+                return Err(SerdeSeamError(format!(
+                    "JS Object property count {} exceeds deserialization node budget ({})",
+                    fields.len(),
+                    self.budget.max_nodes
+                )));
+            }
+            self.seen.push(ptr.raw());
+            let out = visitor.visit_seq(JsStructSeqDe {
+                vm: self.vm,
+                ptr,
+                plan_idx,
+                idx: 0,
+                len: fields.len(),
+                depth: self.depth + 1,
+                seen: self.seen,
+                budget: self.budget,
+                cache: self.cache,
+            });
+            self.seen.pop();
+            return out;
+        }
+        self.visit_plain_object_as_map(ptr, shape_idx, visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.budget.check_depth(self.depth)?;
         if self.val.is_null() || self.val.is_undefined() {
             visitor.visit_none()
         } else {
@@ -752,6 +1000,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
                 depth: self.depth + 1,
                 seen: self.seen,
                 budget: self.budget,
+                cache: self.cache,
             })
         }
     }
@@ -761,36 +1010,32 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
         _name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        if self.depth > MAX_SERDE_DEPTH {
-            return Err(SerdeSeamError(format!(
-                "deserialization depth exceeded max limit ({MAX_SERDE_DEPTH})"
-            )));
-        }
+        self.budget.check_depth(self.depth)?;
         visitor.visit_newtype_struct(JsDeserializer {
             vm: self.vm,
             val: self.val,
             depth: self.depth + 1,
             seen: self.seen,
             budget: self.budget,
+            cache: self.cache,
         })
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
-        mut self,
+        self,
         _name: &'static str,
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        if self.depth > MAX_SERDE_DEPTH {
-            return Err(SerdeSeamError(format!(
-                "deserialization depth exceeded max limit ({MAX_SERDE_DEPTH})"
-            )));
-        }
+        self.budget.check_depth(self.depth)?;
         self.budget.charge_node()?;
         if self.val.is_string() {
-            let s = unsafe {
-                heap_string_to_rust(&self.vm.heap, self.val.as_ptr().unwrap())
-            };
+            if let Some(s) = crate::views::as_ascii_str(self.vm, self.val) {
+                self.budget.charge_bytes(s.len())?;
+                return visitor
+                    .visit_enum(de::value::BorrowedStrDeserializer::<SerdeSeamError>::new(s));
+            }
+            let s = unsafe { heap_string_to_rust(&self.vm.heap, self.val.as_ptr().unwrap()) };
             self.budget.charge_bytes(s.len())?;
             return visitor.visit_enum(de::value::StringDeserializer::<SerdeSeamError>::new(s));
         }
@@ -803,23 +1048,24 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
         if hdr.kind() != Some(CellKind::Object) {
             return Err(SerdeSeamError("expected plain object for enum variant".into()));
         }
-        if !self.seen.insert(ptr.raw()) {
+        if self.seen.contains(&ptr.raw()) {
             return Err(SerdeSeamError("circular reference in JS enum Object".into()));
         }
-        let entries = match self.collect_object_entries(ptr) {
-            Ok(e) => e,
-            Err(err) => {
-                self.seen.remove(&ptr.raw());
-                return Err(err);
-            }
+        let shape_idx = self.cache.get_or_build_shape(self.vm, hdr.extra);
+        let (entry_count, total_key_bytes, first_pair) = {
+            let s = &self.cache.shapes[shape_idx];
+            (s.entries.len(), s.total_key_bytes, s.entries.first().copied())
         };
-        if entries.len() != 1 {
-            self.seen.remove(&ptr.raw());
+        self.budget.charge_bytes(total_key_bytes)?;
+        if entry_count != 1 {
             return Err(SerdeSeamError(
                 "enum object must have exactly one variant property".into(),
             ));
         }
-        let (variant, payload) = entries.into_iter().next().unwrap();
+        let (atom, slot) = first_pair.unwrap();
+        let variant = self.vm.roots.atoms.get_str(atom);
+        let payload = read_own_slot(self.vm, ptr, slot);
+        self.seen.push(ptr.raw());
         let out = visitor.visit_enum(JsEnumDe {
             vm: self.vm,
             variant,
@@ -827,29 +1073,31 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
             depth: self.depth + 1,
             seen: self.seen,
             budget: self.budget,
+            cache: self.cache,
         });
-        self.seen.remove(&ptr.raw());
+        self.seen.pop();
         out
     }
 
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
-        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
+        bytes byte_buf unit unit_struct seq tuple tuple_struct map
         identifier ignored_any
     }
 }
 
-struct JsSeqDe<'a> {
-    vm: &'a Vm,
+struct JsSeqDe<'de, 'a> {
+    vm: &'de Vm,
     ptr: HeapPtr32,
     idx: usize,
     len: usize,
     depth: usize,
-    seen: &'a mut HashSet<u32>,
+    seen: &'a mut Vec<u32>,
     budget: &'a mut DeserBudget,
+    cache: &'a mut DeserShapeCache,
 }
 
-impl<'de> SeqAccess<'de> for JsSeqDe<'_> {
+impl<'de> SeqAccess<'de> for JsSeqDe<'de, '_> {
     type Error = SerdeSeamError;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(
@@ -867,32 +1115,88 @@ impl<'de> SeqAccess<'de> for JsSeqDe<'_> {
             depth: self.depth,
             seen: self.seen,
             budget: self.budget,
+            cache: self.cache,
         })
         .map(Some)
     }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.len - self.idx)
+    }
 }
 
-struct JsMapDe<'a> {
-    vm: &'a Vm,
-    entries: std::vec::IntoIter<(String, Value)>,
-    pending_val: Option<Value>,
+struct JsStructSeqDe<'de, 'a> {
+    vm: &'de Vm,
+    ptr: HeapPtr32,
+    plan_idx: usize,
+    idx: usize,
+    len: usize,
     depth: usize,
-    seen: &'a mut HashSet<u32>,
+    seen: &'a mut Vec<u32>,
     budget: &'a mut DeserBudget,
+    cache: &'a mut DeserShapeCache,
 }
 
-impl<'de> MapAccess<'de> for JsMapDe<'_> {
+impl<'de> SeqAccess<'de> for JsStructSeqDe<'de, '_> {
+    type Error = SerdeSeamError;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        if self.idx >= self.len {
+            return Ok(None);
+        }
+        let slot = self.cache.struct_plans[self.plan_idx]
+            .slots
+            .as_ref()
+            .unwrap()[self.idx];
+        self.idx += 1;
+        let val = read_own_slot(self.vm, self.ptr, slot);
+        seed.deserialize(JsDeserializer {
+            vm: self.vm,
+            val,
+            depth: self.depth,
+            seen: self.seen,
+            budget: self.budget,
+            cache: self.cache,
+        })
+        .map(Some)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.len - self.idx)
+    }
+}
+
+struct JsShapeMapDe<'de, 'a> {
+    vm: &'de Vm,
+    ptr: HeapPtr32,
+    shape_idx: usize,
+    idx: usize,
+    len: usize,
+    pending_slot: Option<u32>,
+    depth: usize,
+    seen: &'a mut Vec<u32>,
+    budget: &'a mut DeserBudget,
+    cache: &'a mut DeserShapeCache,
+}
+
+impl<'de> MapAccess<'de> for JsShapeMapDe<'de, '_> {
     type Error = SerdeSeamError;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, Self::Error> {
-        let Some((k, v)) = self.entries.next() else {
+        if self.idx >= self.len {
             return Ok(None);
-        };
-        self.pending_val = Some(v);
-        seed.deserialize(de::value::StringDeserializer::<SerdeSeamError>::new(k))
+        }
+        let (atom, slot) = self.cache.shapes[self.shape_idx].entries[self.idx];
+        self.idx += 1;
+        self.pending_slot = Some(slot);
+        let key = self.vm.roots.atoms.get_str(atom);
+        seed.deserialize(de::value::BorrowedStrDeserializer::<SerdeSeamError>::new(key))
             .map(Some)
     }
 
@@ -900,38 +1204,45 @@ impl<'de> MapAccess<'de> for JsMapDe<'_> {
         &mut self,
         seed: V,
     ) -> Result<V::Value, Self::Error> {
-        let val = self
-            .pending_val
+        let slot = self
+            .pending_slot
             .take()
             .ok_or_else(|| SerdeSeamError("next_value called before next_key".into()))?;
+        let val = read_own_slot(self.vm, self.ptr, slot);
         seed.deserialize(JsDeserializer {
             vm: self.vm,
             val,
             depth: self.depth,
             seen: self.seen,
             budget: self.budget,
+            cache: self.cache,
         })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.len - self.idx)
     }
 }
 
-struct JsEnumDe<'a> {
-    vm: &'a Vm,
-    variant: String,
+struct JsEnumDe<'de, 'a> {
+    vm: &'de Vm,
+    variant: &'de str,
     payload: Value,
     depth: usize,
-    seen: &'a mut HashSet<u32>,
+    seen: &'a mut Vec<u32>,
     budget: &'a mut DeserBudget,
+    cache: &'a mut DeserShapeCache,
 }
 
-impl<'de, 'a> de::EnumAccess<'de> for JsEnumDe<'a> {
+impl<'de, 'a> de::EnumAccess<'de> for JsEnumDe<'de, 'a> {
     type Error = SerdeSeamError;
-    type Variant = JsVariantDe<'a>;
+    type Variant = JsVariantDe<'de, 'a>;
 
     fn variant_seed<V: DeserializeSeed<'de>>(
         self,
         seed: V,
     ) -> Result<(V::Value, Self::Variant), Self::Error> {
-        let v = seed.deserialize(de::value::StringDeserializer::<SerdeSeamError>::new(
+        let v = seed.deserialize(de::value::BorrowedStrDeserializer::<SerdeSeamError>::new(
             self.variant,
         ))?;
         Ok((
@@ -942,20 +1253,22 @@ impl<'de, 'a> de::EnumAccess<'de> for JsEnumDe<'a> {
                 depth: self.depth,
                 seen: self.seen,
                 budget: self.budget,
+                cache: self.cache,
             },
         ))
     }
 }
 
-struct JsVariantDe<'a> {
-    vm: &'a Vm,
+struct JsVariantDe<'de, 'a> {
+    vm: &'de Vm,
     payload: Value,
     depth: usize,
-    seen: &'a mut HashSet<u32>,
+    seen: &'a mut Vec<u32>,
     budget: &'a mut DeserBudget,
+    cache: &'a mut DeserShapeCache,
 }
 
-impl<'de> de::VariantAccess<'de> for JsVariantDe<'_> {
+impl<'de> de::VariantAccess<'de> for JsVariantDe<'de, '_> {
     type Error = SerdeSeamError;
 
     fn unit_variant(self) -> Result<(), Self::Error> {
@@ -973,6 +1286,7 @@ impl<'de> de::VariantAccess<'de> for JsVariantDe<'_> {
             depth: self.depth,
             seen: self.seen,
             budget: self.budget,
+            cache: self.cache,
         })
     }
     fn tuple_variant<V: Visitor<'de>>(
@@ -987,6 +1301,7 @@ impl<'de> de::VariantAccess<'de> for JsVariantDe<'_> {
                 depth: self.depth,
                 seen: self.seen,
                 budget: self.budget,
+                cache: self.cache,
             },
             visitor,
         )
@@ -1003,6 +1318,7 @@ impl<'de> de::VariantAccess<'de> for JsVariantDe<'_> {
                 depth: self.depth,
                 seen: self.seen,
                 budget: self.budget,
+                cache: self.cache,
             },
             visitor,
         )

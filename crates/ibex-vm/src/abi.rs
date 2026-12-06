@@ -89,12 +89,45 @@ pub struct MegaGetEntry {
     pub pad: u32,
 }
 
-/// Fast leaf `CapTable` entry kinds (`LLP 0007.001` §2.2, lockstep with `dispatch_abi.h`).
+/// Fast leaf `CapTable` entry kinds (`LLP 0007.001` §2.2 & `LLP 0007.002` §2.2, lockstep with `dispatch_abi.h`).
 pub const CAP_FAST_NONE: u32 = 0;
 pub const CAP_FAST_F64_1: u32 = 1;
 pub const CAP_FAST_F64_2: u32 = 2;
 pub const CAP_FAST_F64_3: u32 = 3;
 pub const CAP_FAST_F64_4: u32 = 4;
+/// Flag bit marking a packed generic descriptor in `CapFastEntry::kind_arity` (`LLP 0007.002` §2.2).
+pub const CAP_FAST_FLAG_DESC: u32 = 1 << 16;
+pub const CAP_ARG_F64: u32 = 0;
+pub const CAP_ARG_STR: u32 = 1;
+pub const CAP_ARG_BYTES: u32 = 2;
+pub const CAP_FAST_MAX_STR_BYTES: u32 = 65_536;
+
+/// Pack arity (`0..=4`) and 2-bit per-argument kinds into a `CapFastEntry::kind_arity` descriptor.
+#[inline(always)]
+pub const fn pack_cap_fast_desc(arity: u32, arg_kinds: [u32; 4]) -> u32 {
+    CAP_FAST_FLAG_DESC
+        | (arity & 7)
+        | ((arg_kinds[0] & 3) << 4)
+        | ((arg_kinds[1] & 3) << 6)
+        | ((arg_kinds[2] & 3) << 8)
+        | ((arg_kinds[3] & 3) << 10)
+}
+
+/// 16-byte C-ABI argument slot passed to generic descriptor fast leaves (`LLP 0007.002` §2.2).
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union CapFastArgPayload {
+    pub f: f64,
+    pub ptr: *const u8,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct CapFastArg {
+    pub u: CapFastArgPayload,
+    pub len: u32,
+    pub flags: u32,
+}
 
 /// 24-byte kernel-owned C-ABI fast leaf entry mirrored in lockstep with `CapTable::callbacks`.
 ///
@@ -444,7 +477,8 @@ pub struct VmState {
     /// Kernel-owned `CapTable` fast leaf entry mirror (`LLP 0007.001` §2.2).
     pub cap_fast_entries: *const CapFastEntry,
     pub num_cap_fast: u32,
-    pub cap_fast_pad: u32,
+    /// Trusted kernel-owned byte length of the 32-bit heap cage (`LLP 0007.002` §2.3, T1b).
+    pub cage_size: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -501,7 +535,10 @@ const _: () = {
     #[cfg(target_pointer_width = "64")]
     {
         assert!(core::mem::size_of::<CapFastEntry>() == 24);
+        assert!(core::mem::size_of::<CapFastArg>() == 16);
         assert!(core::mem::offset_of!(ibex_heap::NativeFnCell, bound_cap) == 12);
+        assert!(core::mem::offset_of!(ibex_heap::TypedArrayCell, ept_handle) == 24);
+        assert!(core::mem::offset_of!(ibex_heap::ArrayBufferCell, ept_handle) == 16);
         assert!(core::mem::size_of::<FuncExecMeta>() == 48);
         assert!(core::mem::offset_of!(FuncExecMeta, aot_fn) == 24);
         assert!(core::mem::size_of::<ObjTmplEntry>() == 24);

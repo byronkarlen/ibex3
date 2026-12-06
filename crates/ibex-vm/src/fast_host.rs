@@ -9,7 +9,8 @@
 
 use crate::abi::{CAP_FAST_F64_1, CAP_FAST_F64_2, CAP_FAST_F64_3, CAP_FAST_F64_4, CapFastEntry};
 use crate::builtins::BuiltinId;
-use crate::cap_table::{CapCallback, CapSlot};
+use crate::cap_table::{CapCallback, CapSlot, CapTableHandle};
+pub use crate::fast_host_desc::{FastLeafRet, StatefulFastLeaf, StatelessFastLeaf};
 use crate::object::alloc_native_fn;
 use crate::vm::{Vm, VmError};
 use core::ffi::c_void;
@@ -134,6 +135,32 @@ impl Vm {
         Ok((Value::from_object(ptr), handle))
     }
 
+    /// Mint a generic stateless fast leaf `HostCap` supporting any combination of
+    /// `(f64, &str, &[u8])` arguments and scalar return types (`f64`, `bool`, `Option<f64>`,
+    /// `()`, `i32`, `u32`). Pure `f64 -> f64` leaves route directly to the inline
+    /// `CAP_FAST_F64_1..4` register path; slice/multi-return leaves route through the shared
+    /// `noinline` descriptor helper.
+    ///
+    /// @ref LLP 0007.002#24-generic-sealed-trait-rust-api — generic stateless fast host cap
+    pub fn mint_fast_host_cap<Args, Ret, F>(
+        &mut self,
+        name: &str,
+        f: F,
+    ) -> Result<(Value, CapSlot), VmError>
+    where
+        Ret: FastLeafRet,
+        F: StatelessFastLeaf<Args, Ret>,
+    {
+        let prep = f.prepare_stateless();
+        self.mint_fast_host_cap_raw(
+            name,
+            prep.fn_ptr,
+            prep.ctx,
+            prep.kind_arity,
+            prep.fallback,
+        )
+    }
+
     /// Mint a stateless fast leaf `HostCap` (`fn(f64) -> f64`) with ES2024 `to_number` fallback.
     pub fn mint_fast_host_cap_f64_1(
         &mut self,
@@ -224,46 +251,48 @@ impl Vm {
 
     /// Execute `run` with one or more turn-scoped stateful fast leaf `HostCap`s borrowing `state: &mut S`.
     ///
-    /// Every capability minted inside `setup` is unconditionally revoked (synchronously clearing
-    /// `CapFastEntry` and `CapTable` callbacks) before `with_fast_host_ctx` returns or unwinds,
+    /// Every capability minted inside `setup` is unconditionally revoked on the originating
+    /// `CapTable` (synchronously clearing `CapFastEntry` and `CapTable` callbacks, even if `run`
+    /// swaps or moves `vm` via `std::mem::swap`) before `with_fast_host_ctx` returns or unwinds,
     /// ensuring `&mut S` never dangles and requires zero `unsafe` in embedder code.
     ///
     /// @ref LLP 0007.001#22-design-unified-capfastentry-inside-captable-no-new-builtinid — safe turn-scoped stateful host ctx
+    /// @ref LLP 0007.002#21-move-safety-fix-for-with_fast_host_ctx — move-safe CapTableHandle revocation
     pub fn with_fast_host_ctx<S, R>(
         &mut self,
         state: &mut S,
         setup: impl FnOnce(&mut FastHostScopeBuilder<'_, S>) -> Result<(), VmError>,
         run: impl FnOnce(&mut Vm) -> R,
     ) -> Result<R, VmError> {
-        struct RevokeGuard<'vm> {
-            vm: &'vm mut Vm,
+        struct RevokeGuard {
+            cap_table: CapTableHandle,
             slots: Vec<CapSlot>,
             _trampolines: Vec<Box<dyn core::any::Any>>,
         }
-        impl Drop for RevokeGuard<'_> {
+        impl Drop for RevokeGuard {
             fn drop(&mut self) {
                 for slot in self.slots.drain(..) {
-                    self.vm.revoke_cap(slot);
+                    unsafe { self.cap_table.revoke_scoped(slot) };
                 }
             }
         }
 
         let mut guard = RevokeGuard {
-            vm: self,
+            cap_table: self.roots.cap_table.clone_handle(),
             slots: Vec::new(),
             _trampolines: Vec::new(),
         };
         let state_ptr: *mut S = state;
         {
             let mut builder = FastHostScopeBuilder {
-                vm: guard.vm,
+                vm: self,
                 state_ptr,
                 slots: &mut guard.slots,
                 trampolines: &mut guard._trampolines,
             };
             setup(&mut builder)?;
         }
-        let result = run(guard.vm);
+        let result = run(self);
         drop(guard);
         Ok(result)
     }
@@ -278,6 +307,40 @@ pub struct FastHostScopeBuilder<'a, S> {
 }
 
 impl<S: 'static> FastHostScopeBuilder<'_, S> {
+    /// Mint a generic turn-scoped stateful fast leaf `HostCap` borrowing `&mut S`.
+    ///
+    /// @ref LLP 0007.002#24-generic-sealed-trait-rust-api — generic stateful fast host cap
+    pub fn mint<Args, Ret, F>(&mut self, name: &str, f: F) -> Result<(Value, CapSlot), VmError>
+    where
+        Ret: FastLeafRet,
+        F: StatefulFastLeaf<S, Args, Ret>,
+    {
+        let prep = unsafe { f.prepare_stateful(self.state_ptr) };
+        let (val, slot) = self.vm.mint_fast_host_cap_raw(
+            name,
+            prep.fn_ptr,
+            prep.ctx,
+            prep.kind_arity,
+            prep.fallback,
+        )?;
+        if let Some(owner) = prep.guard_owner {
+            self.trampolines.push(owner);
+        }
+        self.slots.push(slot);
+        Ok((val, slot))
+    }
+
+    /// Mint a generic turn-scoped stateful fast leaf `HostCap` and bind it to `globalThis[name]`.
+    pub fn bind_global<Args, Ret, F>(&mut self, name: &str, f: F) -> Result<CapSlot, VmError>
+    where
+        Ret: FastLeafRet,
+        F: StatefulFastLeaf<S, Args, Ret>,
+    {
+        let (val, slot) = self.mint(name, f)?;
+        self.vm.set_global(name, val)?;
+        Ok(slot)
+    }
+
     pub fn mint_f64_1(
         &mut self,
         name: &str,

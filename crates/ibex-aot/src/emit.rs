@@ -13,6 +13,10 @@
 //! @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — liveness-filtered safepoint spills
 
 use crate::analyze::{DecodedOp, FuncAnalysis, RegSet};
+use crate::dataview_opt::{
+    DataViewOptPlan, emit_dv_decls, emit_dv_entry_reset, emit_dv_header_guard,
+    emit_dv_hoisted_call_fast, emit_dv_invalidate, emit_dv_preheader, plan_dataview_opt,
+};
 use crate::emit_ic::{
     GetByIdCsePlan, emit_array_push, emit_get_by_id, emit_get_by_val, emit_get_global_by_id,
     emit_put_by_id, emit_put_by_val, emit_put_global_by_id, plan_get_by_id_cse,
@@ -69,6 +73,7 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) use_ool_helpers: bool,
     pub(crate) compact_ics: bool,
     pub(crate) cse: GetByIdCsePlan,
+    pub(crate) dv_plan: DataViewOptPlan,
 }
 
 impl EmitCtx<'_> {
@@ -125,6 +130,7 @@ impl EmitCtx<'_> {
                 let _ = write!(out, " _cse_hdr_{s} = 0u;");
             }
         }
+        emit_dv_invalidate(out, &self.dv_plan, inst_idx);
         out.push_str(" }");
     }
 
@@ -263,6 +269,8 @@ pub fn emit_function(
             "    uint8_t *_cse_o_{s} = NULL; uint64_t _cse_hdr_{s} = 0u;"
         );
     }
+    let dv_plan = plan_dataview_opt(view, fa, compact_ics);
+    emit_dv_decls(out, &dv_plan);
 
     let ctx = EmitCtx {
         view,
@@ -275,13 +283,17 @@ pub fn emit_function(
         use_ool_helpers,
         compact_ics,
         cse,
+        dv_plan,
     };
 
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
+        emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
         if fa.label_pcs.contains(&pc) {
             let _ = writeln!(out, "L_pc_{pc}: ;");
         }
+        emit_dv_entry_reset(out, &ctx.dv_plan, inst_idx);
+        emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
         if let Some(cl) = fa.counted_loops.get(&pc) {
             emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix);
         }
@@ -578,7 +590,17 @@ fn emit_inst(
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_new_object_buf(vm, {tid}u);"), &format!("r{dst} = _r;"));
             let _ = writeln!(out, " }} }}");
         }
-        DecodedOp::GetById { dst, obj, atom, ic } => emit_get_by_id(out, ctx, inst_idx, pc, len, dst, obj, atom, ic, live_after),
+        DecodedOp::GetById { dst, obj, atom, ic } => {
+            if let Some(site) = ctx.dv_plan.get_sites[inst_idx] {
+                let id = site.loop_id;
+                let ms = site.method_slot;
+                let _ = writeln!(out, "    if (__builtin_expect(_dvh_ok_{id} != 0u, 1)) {{ r{dst} = _dvh_cal_{id}_{ms}; }} else {{");
+                emit_get_by_id(out, ctx, inst_idx, pc, len, dst, obj, atom, ic, live_after);
+                let _ = writeln!(out, "    }}");
+            } else {
+                emit_get_by_id(out, ctx, inst_idx, pc, len, dst, obj, atom, ic, live_after);
+            }
+        }
         DecodedOp::PutById { obj, val, atom, ic } => emit_put_by_id(out, ctx, inst_idx, pc, obj, val, atom, ic, live_after),
         DecodedOp::GetGlobalById { dst, atom, ic } => emit_get_global_by_id(out, ctx, inst_idx, pc, dst, atom, ic, live_after),
         DecodedOp::PutGlobalById { val, atom, ic } => emit_put_global_by_id(out, ctx, inst_idx, pc, val, atom, ic, live_after),
@@ -736,7 +758,13 @@ fn emit_inst(
             }
         }
         DecodedOp::Call { dst, base, argc } => {
-            emit_call(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after)
+            if let Some(site) = ctx.dv_plan.call_sites[inst_idx] {
+                emit_dv_hoisted_call_fast(out, site);
+                emit_call(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after);
+                let _ = writeln!(out, "      }} }}");
+            } else {
+                emit_call(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after);
+            }
         }
         DecodedOp::Construct { dst, base, argc } => {
             let prefix = ctx.prefix;

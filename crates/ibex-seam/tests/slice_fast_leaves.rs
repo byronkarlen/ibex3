@@ -1,0 +1,277 @@
+//! Soundness and ergonomics tests for LLP 0007.002 generic descriptor `CapFast` leaves
+//! and `with_fast_host_ctx` move-safety (`std::mem::swap`).
+
+use ibex_compile::{CompileOptions, compile_source};
+use ibex_seam::direct::alloc_shared_uint8_array_from_arc;
+use ibex_vm::{Vm, VmConfig};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+fn eval_num(vm: &mut Vm, src: &str) -> f64 {
+    let wrapped = format!("globalThis.__r = (() => {{\n{src}\n}})();");
+    let ibc = compile_source(&wrapped, &CompileOptions::default()).expect("compile failed");
+    vm.run_module(ibc).expect("eval failed");
+    vm.get_global("__r").as_f64().expect("expected f64")
+}
+
+#[test]
+fn slice_fast_leaves_str_encodings_utf8_latin1_utf16_surrogates_and_slices() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+
+    // Stateless generic leaves: UTF-8 byte len, char count, measureText, hasPrefix (bool)
+    let (utf8_len, _) = vm
+        .mint_fast_host_cap("utf8Len", |s: &str| s.len() as f64)
+        .unwrap();
+    vm.set_global("utf8Len", utf8_len).unwrap();
+    let (char_len, _) = vm
+        .mint_fast_host_cap("charLen", |s: &str| s.chars().count() as f64)
+        .unwrap();
+    vm.set_global("charLen", char_len).unwrap();
+    let (measure, _) = vm
+        .mint_fast_host_cap("measure", |s: &str, sz: f64| (s.chars().count() as f64) * sz)
+        .unwrap();
+    vm.set_global("measure", measure).unwrap();
+    let (starts_with, _) = vm
+        .mint_fast_host_cap("startsWith", |s: &str, p: &str| s.starts_with(p))
+        .unwrap();
+    vm.set_global("startsWith", starts_with).unwrap();
+    let (emit3, _) = vm
+        .mint_fast_host_cap("emit3", |tag: &str, x: f64, y: f64| {
+            (tag.len() as f64) + x * 10.0 + y
+        })
+        .unwrap();
+    vm.set_global("emit3", emit3).unwrap();
+
+    // Critical Latin-1 trap: "\xC3\xA9" is TWO Latin-1 characters ('Ã', '©') = 4 UTF-8 bytes,
+    // NEVER mis-decoded as single UTF-8 'é' (2 UTF-8 bytes / 1 char)!
+    let res = eval_num(
+        &mut vm,
+        r#"
+        let ok = 0;
+        if (utf8Len("") === 0) ok += 1;
+        if (utf8Len("hello") === 5) ok += 1;
+        if (utf8Len("\xC3\xA9") === 4 && charLen("\xC3\xA9") === 2) ok += 1;
+        if (utf8Len("caf\xE9") === 5 && charLen("caf\xE9") === 4) ok += 1;
+        if (utf8Len("日本語🚀") === 13 && charLen("日本語🚀") === 4) ok += 1;
+        // Lone surrogate -> U+FFFD (3 UTF-8 bytes, 1 char)
+        if (utf8Len("\uD800") === 3 && charLen("\uD800") === 1) ok += 1;
+        // StringSlice fast path
+        let big = "prefix_" + "abcdefghij".repeat(40) + "_suffix";
+        let sl = big.slice(7, 17);
+        if (utf8Len(sl) === 10 && startsWith(sl, "abcde") === true && startsWith(sl, "xyz") === false) ok += 1;
+        // Long Latin-1 (>256 B) and long UTF-16 (>128 CU) cleanly bail to fallback
+        let longL1 = "\xE9".repeat(300);
+        if (utf8Len(longL1) === 600 && charLen(longL1) === 300) ok += 1;
+        let longU16 = "日".repeat(200);
+        if (utf8Len(longU16) === 600 && charLen(longU16) === 200) ok += 1;
+        // Huge ASCII (>65536 B) cleanly bails to fallback
+        let huge = "a".repeat(70000);
+        if (utf8Len(huge) === 70000) ok += 1;
+        // Coercion fallback on non-string arg
+        if (utf8Len(12345) === 5 && measure("hello", 12) === 60 && emit3("draw", 3, 4) === 38) ok += 1;
+        return ok;
+        "#,
+    );
+    assert_eq!(res, 11.0);
+}
+
+#[test]
+fn slice_fast_leaves_bytes_shared_bytes_empty_and_transfer_during_coercion() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+
+    let (sum_bytes, _) = vm
+        .mint_fast_host_cap("sumBytes", |b: &[u8]| {
+            b.iter().map(|&x| x as f64).sum::<f64>()
+        })
+        .unwrap();
+    vm.set_global("sumBytes", sum_bytes).unwrap();
+    let (sum_scaled, _) = vm
+        .mint_fast_host_cap("sumScaled", |b: &[u8], k: f64| {
+            b.iter().map(|&x| x as f64).sum::<f64>() * k
+        })
+        .unwrap();
+    vm.set_global("sumScaled", sum_scaled).unwrap();
+
+    let shared = Arc::<[u8]>::from(&[10u8, 20, 30, 40][..]);
+    let (shared_ta, _ab) = alloc_shared_uint8_array_from_arc(&mut vm, shared).unwrap();
+    vm.set_global("sharedBuf", shared_ta).unwrap();
+
+    let res = eval_num(
+        &mut vm,
+        r#"
+        let ok = 0;
+        // Writable Uint8Array, subarray, empty Uint8Array(0), SharedBytes RO, ArrayBuffer fallback
+        let u8 = new Uint8Array([1, 2, 3, 4, 5]);
+        if (sumBytes(u8) === 15) ok += 1;
+        if (sumBytes(u8.subarray(1, 4)) === 9) ok += 1;
+        if (sumBytes(new Uint8Array(0)) === 0) ok += 1;
+        if (sumBytes(sharedBuf) === 100 && sumScaled(sharedBuf, 2) === 200) ok += 1;
+        if (sumBytes(u8.buffer) === 15) ok += 1;
+
+        // Resizable ArrayBuffer safely falls back
+        let rab = new ArrayBuffer(4, { maxByteLength: 16 });
+        let rview = new Uint8Array(rab);
+        rview[0] = 7; rview[1] = 8;
+        if (sumBytes(rview) === 15) ok += 1;
+
+        // Non-buffer throws TypeError
+        let threwType = 0;
+        try { sumBytes("not-a-buffer"); } catch (e) { if (e instanceof TypeError) threwType = 1; }
+        ok += threwType;
+
+        // Astra #3: ArrayBuffer.transfer() called inside 2nd arg's valueOf() coercion MUST NOT UAF
+        // and MUST throw TypeError("ArrayBuffer is detached")!
+        let ab = new ArrayBuffer(8);
+        let view = new Uint8Array(ab);
+        view[0] = 99;
+        let threwDetached = 0;
+        try {
+            sumScaled(view, { valueOf() { ab.transfer(); return 2; } });
+        } catch (e) {
+            if (e instanceof TypeError) threwDetached = 1;
+        }
+        ok += threwDetached;
+        return ok;
+        "#,
+    );
+    assert_eq!(res, 8.0);
+}
+
+#[test]
+fn stateful_generic_leaves_returns_and_mem_swap_move_safety() {
+    struct Store {
+        scores: HashMap<String, f64>,
+        hits: u32,
+        total_bytes: usize,
+    }
+    let mut store = Store {
+        scores: HashMap::from([("alpha".into(), 42.5), ("beta".into(), 99.0)]),
+        hits: 0,
+        total_bytes: 0,
+    };
+
+    let mut vm1 = Vm::new(VmConfig::default()).unwrap();
+    let mut vm2 = Vm::new(VmConfig::default()).unwrap();
+
+    // 1. Stateful Option<f64>, bool, (), and &[u8] leaves
+    let res = vm1
+        .with_fast_host_ctx(
+            &mut store,
+            |b| {
+                b.bind_global("lookup", |st: &mut Store, k: &str| -> Option<f64> {
+                    st.hits += 1;
+                    st.scores.get(k).copied()
+                })?;
+                b.bind_global("hasKey", |st: &mut Store, k: &str| -> bool {
+                    st.scores.contains_key(k)
+                })?;
+                b.bind_global("ingest", |st: &mut Store, buf: &[u8]| {
+                    st.total_bytes += buf.len();
+                })?;
+                Ok(())
+            },
+            |vm| {
+                eval_num(
+                    vm,
+                    r#"
+                    let ok = 0;
+                    if (lookup("alpha") === 42.5) ok += 1;
+                    if (lookup("missing") === undefined) ok += 1;
+                    if (hasKey("beta") === true && hasKey("nope") === false) ok += 1;
+                    if (ingest(new Uint8Array([1, 2, 3, 4])) === undefined) ok += 1;
+                    return ok;
+                    "#,
+                )
+            },
+        )
+        .unwrap();
+    assert_eq!(res, 4.0);
+    assert_eq!(store.hits, 2);
+    assert_eq!(store.total_bytes, 4);
+
+    // 2. Astra #1 soundness regression test: `std::mem::swap(vm, &mut vm2)` inside `run`!
+    // After `with_fast_host_ctx` returns, `vm2` holds the VM that originally minted `leakedCap`.
+    // Calling `leakedCap` on `vm2` MUST throw revoked TypeError (never dereference dangling `store`)!
+    {
+        let mut ephemeral = Store {
+            scores: HashMap::new(),
+            hits: 777,
+            total_bytes: 0,
+        };
+        vm1.with_fast_host_ctx(
+            &mut ephemeral,
+            |b| {
+                b.bind_global("leakedCap", |st: &mut Store, k: &str| -> f64 {
+                    st.hits as f64 + k.len() as f64
+                })?;
+                Ok(())
+            },
+            |vm| {
+                // Verify callable inside scope
+                assert_eq!(eval_num(vm, r#"return leakedCap("hi");"#), 779.0);
+                // Swap the VM out!
+                core::mem::swap(vm, &mut vm2);
+            },
+        )
+        .unwrap();
+    } // `ephemeral` is dropped here!
+
+    // `vm2` now holds the swapped-out VM with `globalThis.leakedCap`.
+    // Calling it MUST fail cleanly as revoked on both fast path ("hi") and slow path (123)!
+    let revoked = eval_num(
+        &mut vm2,
+        r#"
+        let errs = 0;
+        try { leakedCap("hi"); } catch (e) { if (e instanceof TypeError) errs += 1; }
+        try { leakedCap(123); } catch (e) { if (e instanceof TypeError) errs += 1; }
+        return errs;
+        "#,
+    );
+    assert_eq!(revoked, 2.0);
+
+    // 3. Prove 0 slow_call_cnt for hot ASCII, Latin-1, UTF-16, StringSlice, Uint8Array, and SharedBytes!
+    let mut vm3 = Vm::new(VmConfig::default()).unwrap();
+    let (m_str, _) = vm3
+        .mint_fast_host_cap("mStr", |s: &str, k: f64| (s.len() as f64) * k)
+        .unwrap();
+    vm3.set_global("mStr", m_str).unwrap();
+    let (m_bytes, _) = vm3
+        .mint_fast_host_cap("mBytes", |b: &[u8]| b.len() as f64)
+        .unwrap();
+    vm3.set_global("mBytes", m_bytes).unwrap();
+    let shared3 = Arc::<[u8]>::from(&[1u8, 2, 3, 4, 5][..]);
+    let (shared_ta3, _) = alloc_shared_uint8_array_from_arc(&mut vm3, shared3).unwrap();
+    vm3.set_global("shared3", shared_ta3).unwrap();
+    let setup_ibc = compile_source(
+        r#"
+        globalThis.__u8 = new Uint8Array(16);
+        globalThis.__sub = globalThis.__u8.subarray(2, 10);
+        globalThis.__sl = ("prefix_" + "abcdefghij".repeat(20)).slice(7, 17);
+        globalThis.__hot = function() {
+            let a = 0;
+            for (let i = 0; i < 100; i++) {
+                a += mStr("hello", 2) + mStr("caf\xE9", 1) + mStr("日🚀", 1) + mStr(__sl, 1);
+                a += mBytes(__u8) + mBytes(__sub) + mBytes(shared3);
+            }
+            return a;
+        };
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm3.run_module(setup_ibc).unwrap();
+    let f_hot = vm3.get_global("__hot");
+    let before = vm3.slow_call_cnt;
+    let out = vm3
+        .call_value(f_hot, ibex_value::Value::UNDEFINED, &[])
+        .unwrap()
+        .as_f64()
+        .unwrap();
+    let after = vm3.slow_call_cnt;
+    assert_eq!(out, 100.0 * (10.0 + 5.0 + 7.0 + 10.0 + 16.0 + 8.0 + 5.0));
+    assert_eq!(
+        after, before,
+        "expected ZERO slow calls for ASCII/Latin-1/UTF-16/StringSlice/Uint8Array/SharedBytes fast leaves, got {}",
+        after - before
+    );
+}

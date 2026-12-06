@@ -7,6 +7,7 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — ibex-aot C11 backend & build pipeline
 
 pub mod analyze;
+pub mod dataview_opt;
 pub mod emit;
 pub mod emit_ic;
 pub mod fast_leaf;

@@ -177,11 +177,16 @@ typedef struct {
     uint32_t aux;
 } RegExpFastEntry;
 
-#define CAP_FAST_NONE  0u
-#define CAP_FAST_F64_1 1u
-#define CAP_FAST_F64_2 2u
-#define CAP_FAST_F64_3 3u
-#define CAP_FAST_F64_4 4u
+#define CAP_FAST_NONE      0u
+#define CAP_FAST_F64_1     1u
+#define CAP_FAST_F64_2     2u
+#define CAP_FAST_F64_3     3u
+#define CAP_FAST_F64_4     4u
+#define CAP_FAST_FLAG_DESC (1u << 16)
+#define CAP_ARG_F64        0u
+#define CAP_ARG_STR        1u
+#define CAP_ARG_BYTES      2u
+#define CAP_FAST_MAX_STR_BYTES 65536u
 
 typedef struct {
     const void *fn_ptr;
@@ -189,6 +194,15 @@ typedef struct {
     uint32_t kind_arity;
     uint32_t gen_tag;
 } CapFastEntry;
+
+typedef struct {
+    union {
+        double f;
+        const uint8_t *ptr;
+    } u;
+    uint32_t len;
+    uint32_t flags;
+} CapFastArg;
 
 typedef struct {
     const uint8_t *code;
@@ -321,7 +335,7 @@ struct VmState {
     uint32_t arena_ept_len;
     const CapFastEntry *cap_fast_entries;
     uint32_t num_cap_fast;
-    uint32_t cap_fast_pad;
+    uint32_t cage_size;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -335,6 +349,7 @@ _Static_assert(sizeof(RegExpFastEntry) == 24, "RegExpFastEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(CapFastEntry) == 24, "CapFastEntry size mismatch");
+_Static_assert(sizeof(CapFastArg) == 16, "CapFastArg size mismatch");
 _Static_assert(sizeof(FuncExecMeta) == 48, "FuncExecMeta size mismatch");
 _Static_assert(offsetof(FuncExecMeta, aot_fn) == 24, "FuncExecMeta aot_fn offset mismatch");
 _Static_assert(sizeof(ObjTmplEntry) == 24, "ObjTmplEntry size mismatch");

@@ -359,3 +359,120 @@ print(runAll());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+#[test]
+fn aot_dataview_multi_block_hoist_parity_and_bailouts_ubsan() {
+    let (dir, rt) = (TempDir::new("dv_hoist"), ensure_aot_rt_lib());
+    let src = r##"
+function w2_ab(u8, n) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let val = 0;
+  for (let i = 0; i < n; i++) {
+    const off = i * 32;
+    if (dv.getUint8(off + 24) !== 0) {
+      const p = dv.getFloat64(off + 8, true);
+      const q = dv.getFloat64(off + 16, true);
+      val += p * q;
+    }
+  }
+  return val;
+}
+function w2_ab_f32(u8, n) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let val = 0;
+  for (let i = 0; i < n; i++) {
+    const off = i * 24;
+    const id = dv.getUint32(off, true);
+    const x = dv.getFloat32(off + 4, true);
+    const y = dv.getFloat32(off + 8, true);
+    const vx = dv.getFloat32(off + 12, true);
+    const vy = dv.getFloat32(off + 16, true);
+    const fl = dv.getUint32(off + 20, true);
+    if ((fl & 1) !== 0) val += (x + vx) * (y + vy) + (id & 7);
+  }
+  return val;
+}
+function fillAndScale(dv, n) {
+  for (let i = 0; i < n; i++) {
+    const o = i * 8;
+    dv.setFloat64(o, dv.getFloat64(o, true) * 2 + 1, true);
+  }
+}
+const n = 128;
+const ab1 = new ArrayBuffer(n * 32);
+const dv1 = new DataView(ab1);
+for (let i = 0; i < n; i++) {
+  const o = i * 32;
+  dv1.setFloat64(o + 8, i * 1.5, true);
+  dv1.setFloat64(o + 16, (i % 7) + 1, true);
+  dv1.setUint8(o + 24, i & 1);
+}
+const r1a = w2_ab(new Uint8Array(ab1), n);
+const r1b = w2_ab(new Uint8Array(ab1), n);
+
+const ab2 = new ArrayBuffer(n * 24);
+const dv2 = new DataView(ab2);
+for (let i = 0; i < n; i++) {
+  const o = i * 24;
+  dv2.setUint32(o, i, true);
+  dv2.setFloat32(o + 4, i * 0.25, true);
+  dv2.setFloat32(o + 8, i * 0.5, true);
+  dv2.setFloat32(o + 12, 1.0, true);
+  dv2.setFloat32(o + 16, 2.0, true);
+  dv2.setUint32(o + 20, i & 1, true);
+}
+const r2 = w2_ab_f32(new Uint8Array(ab2), n);
+
+// Read+write loop + mid-loop OOB bailout preserving earlier writes
+const ab3 = new ArrayBuffer(32);
+const dv3 = new DataView(ab3);
+for (let i = 0; i < 4; i++) dv3.setFloat64(i * 8, i + 1, true);
+let oobThrew = 0;
+try { fillAndScale(dv3, 6); } catch (e) { if (e instanceof RangeError) oobThrew = 1; }
+const r3 = dv3.getFloat64(0, true) + dv3.getFloat64(24, true);
+
+// Resizable buffer bailout works cleanly
+const rab = new ArrayBuffer(64, { maxByteLength: 128 });
+const rdv = new DataView(rab);
+rdv.setFloat64(8, 10, true); rdv.setFloat64(16, 3, true); rdv.setUint8(24, 1);
+const r4 = w2_ab(new Uint8Array(rab), 2);
+
+// Own-property method shadow invalidates dataview_shape_id guard cleanly
+const dvShadow = new DataView(ab1);
+dvShadow.getFloat64 = function() { return 100; };
+let r5 = 0;
+for (let i = 0; i < 4; i++) r5 += dvShadow.getFloat64(i * 8, true);
+
+print([r1a, r1b, r2, oobThrew, r3, r4, r5].join("|"));
+"##;
+    let ibc = compile_js(src);
+    // Verify multi-block DataView hoisting actually emitted `_dvh_dp_0` for w2_ab & w2_ab_f32!
+    let c_src = ibex_aot::emit_c_module(&ibc).expect("emit_c_module failed");
+    assert!(
+        c_src.contains("_dvh_dp_0") && c_src.contains("_dvh_len_0"),
+        "expected DataView loop hoisting in emitted C"
+    );
+
+    let (interp_out, _) = run_interpreted(&ibc);
+    let bin = dir.path().join("dv_hoist_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (args, gc_stress) in [(&[][..], false), (&[][..], true), (&["--step-fuel", "17"][..], false)] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}

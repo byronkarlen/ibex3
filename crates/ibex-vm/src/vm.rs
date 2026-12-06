@@ -338,7 +338,7 @@ impl Vm {
             arena_ept_len: heap.ept.arena_raw_parts().1,
             cap_fast_entries: core::ptr::null(),
             num_cap_fast: 0,
-            cap_fast_pad: 0,
+            cage_size: u32::try_from(heap.cage_len()).unwrap_or(u32::MAX),
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -709,6 +709,7 @@ impl Vm {
             );
         }
         self.state.cage_base = self.heap.cage_base();
+        self.state.cage_size = u32::try_from(self.heap.cage_len()).unwrap_or(u32::MAX);
         let (ept_entries, ept_len) = self.heap.ept.gc_raw_parts();
         let (arena_ept_entries, arena_ept_len) = self.heap.ept.arena_raw_parts();
         self.state.ept_entries = ept_entries;

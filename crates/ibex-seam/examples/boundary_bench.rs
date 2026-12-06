@@ -1,15 +1,19 @@
-//! Reproducible Rust <-> ibex3 data-boundary microbenchmark (`LLP 0007.001` §4).
+//! Reproducible Rust <-> ibex3 data-boundary microbenchmark (`LLP 0007.001` & `LLP 0007.002`).
 //!
 //! Run with:
-//! `cargo run --release -p ibex-seam --example boundary_bench`
+//! `cargo run --release -p ibex-seam --features serde --example boundary_bench`
 
 use ibex_compile::{CompileOptions, compile_source};
+#[cfg(feature = "serde")]
+use ibex_seam::serde_bridge::{SerdeLimits, from_js_with_limits, to_js};
 use ibex_seam::{
-    ArrayView, BufferOwnership, ContractShape, DetachedBufferScope, SharedBytes, end_seam_turn,
-    intern_borrowed_ascii, push_rows_array_with, register_record_shape,
+    ArrayView, BufferOwnership, ContractShape, DetachedBufferScope, SharedBytes, as_bytes,
+    as_str_cow, end_seam_turn, intern_borrowed_ascii, push_rows_array_with, register_record_shape,
 };
 use ibex_value::Value;
 use ibex_vm::{Vm, VmConfig, alloc_external_native_fn, register_external_native};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -19,19 +23,46 @@ const BULK_BYTES: usize = 1024 * 1024;
 
 const JS_BENCH: &str = r#"
 function w1_ext() {
+    const f = host_add_ext;
     let s = 0;
-    for (let i = 0; i < 100000; i++) s += host_add_ext(i, 5);
+    for (let i = 0; i < 100000; i++) s += f(i, 5);
     return s;
 }
 function w1_fast() {
+    const f = host_add_fast;
     let s = 0;
-    for (let i = 0; i < 100000; i++) s += host_add_fast(i, 5);
+    for (let i = 0; i < 100000; i++) s += f(i, 5);
     return s;
 }
 function w1_scoped() {
+    const f = host_add_scoped;
     let s = 0;
-    for (let i = 0; i < 100000; i++) s += host_add_scoped(i, 5);
+    for (let i = 0; i < 100000; i++) s += f(i, 5);
     return s;
+}
+function w1_str_cap(s) {
+    const f = host_measure_cap;
+    let acc = 0;
+    for (let i = 0; i < 100000; i++) acc += f(s, 12);
+    return acc;
+}
+function w1_str_fast(s) {
+    const f = host_measure_fast;
+    let acc = 0;
+    for (let i = 0; i < 100000; i++) acc += f(s, 12);
+    return acc;
+}
+function w1_bytes_cap(u8) {
+    const f = host_hash_cap;
+    let acc = 0;
+    for (let i = 0; i < 100000; i++) acc += f(u8);
+    return acc;
+}
+function w1_bytes_fast(u8) {
+    const f = host_hash_fast;
+    let acc = 0;
+    for (let i = 0; i < 100000; i++) acc += f(u8);
+    return acc;
 }
 function w2_objs(rows) {
     let val = 0, symLen = 0;
@@ -88,12 +119,24 @@ function w5_str(s) {
 }
 "#;
 
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 struct Row {
     id: u32,
     price: f64,
     qty: f64,
     active: bool,
     symbol: String,
+}
+
+#[cfg(feature = "serde")]
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct RowRef<'a> {
+    id: u32,
+    price: f64,
+    qty: f64,
+    active: bool,
+    symbol: &'a str,
 }
 
 fn bench(warmup: usize, iters: usize, mut f: impl FnMut(usize)) -> f64 {
@@ -199,6 +242,33 @@ fn main() {
     let r_w5_bytes = root_global(&mut vm, "w5_bytes");
     let r_w5_make = root_global(&mut vm, "w5_make_bytes");
     let r_w5_str = root_global(&mut vm, "w5_str");
+    let r_w1_str_cap = root_global(&mut vm, "w1_str_cap");
+    let r_w1_str_fast = root_global(&mut vm, "w1_str_fast");
+    let r_w1_bytes_cap = root_global(&mut vm, "w1_bytes_cap");
+    let r_w1_bytes_fast = root_global(&mut vm, "w1_bytes_fast");
+
+    let (cap_str_fn, _) = vm
+        .mint_host_cap(
+            "host_measure_cap",
+            Box::new(|vm, _slot, args| {
+                let s = args.first().and_then(|&v| as_str_cow(vm, v)).unwrap_or_default();
+                let sz = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                Ok(Value::from_f64((s.len() as f64) * sz))
+            }),
+        )
+        .unwrap();
+    vm.set_global("host_measure_cap", cap_str_fn).unwrap();
+    let (cap_bytes_fn, _) = vm
+        .mint_host_cap(
+            "host_hash_cap",
+            Box::new(|vm, _slot, args| {
+                let b = args.first().and_then(|&v| as_bytes(vm, v)).unwrap_or(&[]);
+                let h = b.first().copied().unwrap_or(0) as f64 + b.len() as f64;
+                Ok(Value::from_f64(h))
+            }),
+        )
+        .unwrap();
+    vm.set_global("host_hash_cap", cap_bytes_fn).unwrap();
 
     let w1_ext_us = bench(3, 11, |it| {
         let f = vm.root_at(r_w1_ext);
@@ -361,14 +431,132 @@ fn main() {
         end_seam_turn(&mut vm).unwrap();
     });
 
+    // LLP 0007.002: 100k chatty string & bytes host calls (CapTable zero-copy baseline vs CapFast desc)
+    let sample_str = Value::from_string(vm.alloc_ascii_fast(b"Hello, World!").unwrap());
+    let r_sample_str = vm.push_root(sample_str);
+    let w1_str_cap_us = bench(2, 7, |_| {
+        let f = vm.root_at(r_w1_str_cap);
+        let s = vm.root_at(r_sample_str);
+        black_box(vm.call_value(f, Value::UNDEFINED, &[s]).unwrap().as_f64().unwrap());
+    });
+    let mut slice_state = AccState { bias: 0.0, calls: 0 };
+    let w1_str_fast_us = vm
+        .with_fast_host_ctx(
+            &mut slice_state,
+            |b| {
+                b.bind_global("host_measure_fast", |st: &mut AccState, s: &str, sz: f64| {
+                    st.calls += 1;
+                    (s.len() as f64) * sz + st.bias
+                })?;
+                Ok(())
+            },
+            |vm| {
+                bench(2, 7, |_| {
+                    let f = vm.root_at(r_w1_str_fast);
+                    let s = vm.root_at(r_sample_str);
+                    black_box(vm.call_value(f, Value::UNDEFINED, &[s]).unwrap().as_f64().unwrap());
+                })
+            },
+        )
+        .unwrap();
+
+    let small_shared = SharedBytes::from_vec(vec![7u8; 64]);
+    let w1_bytes_cap_us = bench(2, 7, |_| {
+        let f = vm.root_at(r_w1_bytes_cap);
+        let mut scope = DetachedBufferScope::new(&mut vm);
+        let ta = small_shared
+            .to_js_uint8_array(&mut scope, BufferOwnership::DetachedOnReturn)
+            .unwrap();
+        black_box(scope.vm().call_value(f, Value::UNDEFINED, &[ta]).unwrap().as_f64().unwrap());
+    });
+    let w1_bytes_fast_us = vm
+        .with_fast_host_ctx(
+            &mut slice_state,
+            |b| {
+                b.bind_global("host_hash_fast", |st: &mut AccState, buf: &[u8]| {
+                    st.calls += 1;
+                    buf.first().copied().unwrap_or(0) as f64 + buf.len() as f64
+                })?;
+                Ok(())
+            },
+            |vm| {
+                bench(2, 7, |_| {
+                    let f = vm.root_at(r_w1_bytes_fast);
+                    let mut scope = DetachedBufferScope::new(vm);
+                    let ta = small_shared
+                        .to_js_uint8_array(&mut scope, BufferOwnership::DetachedOnReturn)
+                        .unwrap();
+                    black_box(
+                        scope
+                            .vm()
+                            .call_value(f, Value::UNDEFINED, &[ta])
+                            .unwrap()
+                            .as_f64()
+                            .unwrap(),
+                    );
+                })
+            },
+        )
+        .unwrap();
+
+    #[cfg(feature = "serde")]
+    let (w2_serde_push_us, w2_serde_total_us, w3_serde_owned_us, w3_serde_borrowed_us) = {
+        let limits = SerdeLimits {
+            max_nodes: 200_000,
+            max_bytes: 16 * 1024 * 1024,
+            ..SerdeLimits::default()
+        };
+        let push_only = bench(2, 7, |_| {
+            black_box(to_js(&mut vm, &rows).unwrap());
+        });
+        let push_and_run = bench(2, 7, |_| {
+            let arr = to_js(&mut vm, &rows).unwrap();
+            let f = vm.root_at(r_w2_objs);
+            black_box(vm.call_value(f, Value::UNDEFINED, &[arr]).unwrap().as_f64().unwrap());
+        });
+        let pull_owned = bench(2, 7, |_| {
+            let hv = vm.root_at(r_held);
+            let back: Vec<Row> = from_js_with_limits(&vm, hv, limits).unwrap();
+            black_box(back.len());
+        });
+        let pull_borrowed = bench(2, 7, |_| {
+            let hv = vm.root_at(r_held);
+            let back: Vec<RowRef<'_>> = from_js_with_limits(&vm, hv, limits).unwrap();
+            let mut vs = 0.0f64;
+            let mut ss = 0usize;
+            for r in &back {
+                if r.active {
+                    vs += r.price * r.qty;
+                    ss += r.symbol.len();
+                }
+            }
+            black_box(vs + ss as f64);
+        });
+        (push_only, push_and_run, pull_owned, pull_borrowed)
+    };
+
     println!("=== ibex3 Rust <-> JS Boundary Benchmark (Interpreter, Release) ===");
     println!("W1  100k host calls (ExternalNative): {:8.2} us ({:5.2} ns/call)", w1_ext_us, w1_ext_us * 1000.0 / NHOT as f64);
     println!("W1  100k host calls (CapFast leaf):   {:8.2} us ({:5.2} ns/call)", w1_fast_us, w1_fast_us * 1000.0 / NHOT as f64);
     println!("W1  100k host calls (Scoped &mut S):  {:8.2} us ({:5.2} ns/call)", w1_scoped_us, w1_scoped_us * 1000.0 / NHOT as f64);
+    println!("W1s 100k &str calls (CapTable cow):   {:8.2} us ({:5.2} ns/call)", w1_str_cap_us, w1_str_cap_us * 1000.0 / NHOT as f64);
+    println!("W1s 100k &str calls (CapFast desc):   {:8.2} us ({:5.2} ns/call)", w1_str_fast_us, w1_str_fast_us * 1000.0 / NHOT as f64);
+    println!("W1b 100k &[u8] calls (CapTable view): {:8.2} us ({:5.2} ns/call)", w1_bytes_cap_us, w1_bytes_cap_us * 1000.0 / NHOT as f64);
+    println!("W1b 100k &[u8] calls (CapFast desc):  {:8.2} us ({:5.2} ns/call)", w1_bytes_fast_us, w1_bytes_fast_us * 1000.0 / NHOT as f64);
     println!("W2a 10k objects (RowWriter+Arena):    {:8.2} us", w2_seam_us);
+    #[cfg(feature = "serde")]
+    {
+        println!("W2a 10k objects (serde to_js only):   {:8.2} us", w2_serde_push_us);
+        println!("W2a 10k objects (serde to_js + JS):   {:8.2} us", w2_serde_total_us);
+    }
     println!("W2b 10k packed f64 rows (DataView):   {:8.2} us", w2_ab_us);
     println!("W2b 10k packed f32 rows (60k DV):     {:8.2} us", w2_ab_f32_us);
     println!("W3  10k objects pull (ArrayView):     {:8.2} us", w3_seam_us);
+    #[cfg(feature = "serde")]
+    {
+        println!("W3  10k objects pull (serde owned):   {:8.2} us", w3_serde_owned_us);
+        println!("W3  10k objects pull (serde &str):    {:8.2} us", w3_serde_borrowed_us);
+    }
     println!("W5a 1 MiB SharedBytes RO roundtrip:   {:8.2} us", w5a_ro_us);
     println!("W5a 1 MiB JS->Rust zero-copy move:    {:8.2} us", w5a_take_us);
     println!("W5b 1 MiB ASCII string borrowed:      {:8.2} us", w5b_us);

@@ -981,3 +981,158 @@ int ibex_try_private_brand_get(
     }
     return 0;
 }
+
+/* @ref LLP 0007.002#23-containment-utf-8-and-coercion-soundness — T1b cage-clamped string view */
+static int str_raw_view_checked(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint32_t cage_sz,
+    uint32_t soff,
+    const uint8_t **out_data,
+    uint32_t *out_bytes,
+    uint32_t *out_two_byte
+) {
+    if (__builtin_expect((uint64_t)soff + 16u > (uint64_t)cage_sz, 0)) return 0;
+    const uint8_t *cell = cage + soff;
+    uint32_t meta, units;
+    memcpy(&meta, cell, 4);
+    memcpy(&units, cell + 4, 4);
+    if (__builtin_expect(units > 0x7fffffffu, 0)) return 0;
+    uint32_t kind = meta & 0xffu;
+    uint32_t two_byte = (meta & FLAG_TWO_BYTE) ? 1u : 0u;
+    uint64_t need = two_byte ? ((uint64_t)units * 2u) : (uint64_t)units;
+    if (__builtin_expect(need > CAP_FAST_MAX_STR_BYTES, 0)) return 0;
+    if (__builtin_expect(kind == CELL_STRING_INLINE, 1)) {
+        uint32_t cbytes;
+        memcpy(&cbytes, cell + 12, 4);
+        if (__builtin_expect(need > (uint64_t)cbytes
+            || (uint64_t)soff + 16u + need > (uint64_t)cage_sz, 0)) return 0;
+        *out_data = cell + 16;
+        *out_bytes = (uint32_t)need;
+        *out_two_byte = two_byte;
+        return 1;
+    }
+    if (kind == CELL_STRING_EXT) {
+        if (__builtin_expect((uint64_t)soff + 28u > (uint64_t)cage_sz, 0)) return 0;
+        uint32_t handle, cbytes;
+        memcpy(&handle, cell + 16, 4);
+        memcpy(&cbytes, cell + 24, 4);
+        uint8_t *ep;
+        uint32_t elen;
+        if (__builtin_expect(!ept_resolve(vm, handle, EPT_KIND_STRING, &ep, &elen), 0)) return 0;
+        if (__builtin_expect(cbytes > elen || need > (uint64_t)cbytes, 0)) return 0;
+        *out_data = ep;
+        *out_bytes = (uint32_t)need;
+        *out_two_byte = two_byte;
+        return 1;
+    }
+    if (kind == CELL_STRING_SLICE) {
+        if (__builtin_expect((uint64_t)soff + 24u > (uint64_t)cage_sz, 0)) return 0;
+        uint32_t boff, blen, parent_off;
+        memcpy(&boff, cell + 12, 4);
+        memcpy(&blen, cell + 16, 4);
+        memcpy(&parent_off, cell + 20, 4);
+        if (__builtin_expect(need > (uint64_t)blen
+            || (uint64_t)parent_off + 16u > (uint64_t)cage_sz, 0)) return 0;
+        const uint8_t *p = cage + parent_off;
+        uint32_t pmeta;
+        memcpy(&pmeta, p, 4);
+        uint32_t pk = pmeta & 0xffu;
+        const uint8_t *pdata;
+        if (pk == CELL_STRING_INLINE) {
+            uint32_t pbytes;
+            memcpy(&pbytes, p + 12, 4);
+            uint64_t end_off = (uint64_t)boff + (uint64_t)blen;
+            if (__builtin_expect(end_off > (uint64_t)pbytes
+                || (uint64_t)parent_off + 16u + end_off > (uint64_t)cage_sz, 0)) return 0;
+            pdata = p + 16;
+        } else if (pk == CELL_STRING_EXT) {
+            if (__builtin_expect((uint64_t)parent_off + 28u > (uint64_t)cage_sz, 0)) return 0;
+            uint32_t handle, cbytes;
+            memcpy(&handle, p + 16, 4);
+            memcpy(&cbytes, p + 24, 4);
+            uint8_t *ep;
+            uint32_t elen;
+            if (__builtin_expect(!ept_resolve(vm, handle, EPT_KIND_STRING, &ep, &elen), 0)) return 0;
+            uint32_t limit = cbytes < elen ? cbytes : elen;
+            if (__builtin_expect((uint64_t)boff + (uint64_t)blen > (uint64_t)limit, 0)) return 0;
+            pdata = ep;
+        } else {
+            return 0;
+        }
+        *out_data = pdata + boff;
+        *out_bytes = (uint32_t)need;
+        *out_two_byte = two_byte;
+        return 1;
+    }
+    return 0;
+}
+
+/* @ref LLP 0007.002#22-packed-32-bit-descriptor-abi-unchanged-24-byte-capfastentry — shared noinline descriptor leaf dispatch */
+int ibex_try_call_cap_fast_desc(
+    const VmState *vm,
+    const CapFastEntry *e,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) {
+    uint32_t ka = e->kind_arity;
+    uint32_t arity = ka & 7u;
+    if (__builtin_expect(arity > 4u || argc < arity, 0)) return 0;
+    const uint8_t *cage = vm->cage_base;
+    uint32_t cage_sz = vm->cage_size;
+    CapFastArg fargs[4];
+    for (uint32_t i = 0; i < arity; i++) {
+        uint32_t ak = (ka >> (4u + i * 2u)) & 3u;
+        uint64_t v = args[i];
+        if (ak == CAP_ARG_F64) {
+            if (__builtin_expect(v >= FIRST_TAG_BITS, 0)) return 0;
+            fargs[i].u.f = u64_to_f64(v);
+            fargs[i].len = 0u;
+            fargs[i].flags = 0u;
+        } else if (ak == CAP_ARG_STR) {
+            if (__builtin_expect((v & PTAG_MASK) != PTAG_STRING, 0)) return 0;
+            const uint8_t *sdata;
+            uint32_t sbytes, two_byte;
+            if (__builtin_expect(!str_raw_view_checked(vm, cage, cage_sz, (uint32_t)v, &sdata, &sbytes, &two_byte), 0)) {
+                return 0;
+            }
+            fargs[i].u.ptr = sdata;
+            fargs[i].len = sbytes;
+            fargs[i].flags = two_byte;
+        } else if (ak == CAP_ARG_BYTES) {
+            if (__builtin_expect((v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+            uint32_t toff = (uint32_t)v;
+            if (__builtin_expect((uint64_t)toff + 36u > (uint64_t)cage_sz, 0)) return 0;
+            const uint8_t *ta = cage + toff;
+            uint32_t tm;
+            memcpy(&tm, ta, 4);
+            if (__builtin_expect((tm & 0xffu) != CELL_TYPED_ARRAY
+                || (tm & FLAG_TA_AUTO_LEN) != 0u
+                || (tm >> 16) != 0u, 0)) return 0;
+            uint32_t ab_off;
+            memcpy(&ab_off, ta + 8, 4);
+            if (__builtin_expect(ab_off == 0u || (uint64_t)ab_off + 28u > (uint64_t)cage_sz, 0)) return 0;
+            const uint8_t *ab = cage + ab_off;
+            uint32_t abm, ab_h, ta_h, ta_len;
+            memcpy(&abm, ab, 4);
+            memcpy(&ab_h, ab + 16, 4);
+            memcpy(&ta_h, ta + 24, 4);
+            memcpy(&ta_len, ta + 4, 4);
+            if (__builtin_expect((abm & 0xffu) != CELL_ARRAY_BUFFER
+                || (abm & FLAG_AB_RESIZABLE) != 0u
+                || ab_h != ta_h, 0)) return 0;
+            const uint8_t *dp;
+            uint32_t avail;
+            if (__builtin_expect(!ept_resolve_typed_array_ro(vm, ta, &dp, &avail), 0)) return 0;
+            if (__builtin_expect(ta_len > avail, 0)) return 0;
+            fargs[i].u.ptr = dp;
+            fargs[i].len = ta_len;
+            fargs[i].flags = 0u;
+        } else {
+            return 0;
+        }
+    }
+    typedef int32_t (*cap_desc_fn_t)(void *, const CapFastArg *, uint64_t *);
+    return ((cap_desc_fn_t)e->fn_ptr)(e->ctx, fargs, out_res) != 0;
+}
