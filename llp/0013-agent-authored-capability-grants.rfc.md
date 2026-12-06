@@ -1,7 +1,7 @@
 # LLP 0013: Agent-Authored Capability Grants & Runtime CapSec Completion
 
 **Type:** RFC
-**Status:** Accepted (Revised after four-family blind panel review — Pass 1 converged 4/4; §5 `ibex3` gaps implemented & verified)
+**Status:** Active (Revised after four-family blind panel review — Pass 1 converged 4/4; Phase A `ibex3` mechanism hooks & Passes 1–6 security hardening implemented & verified through `76224e2`; Phase B `exact3/grants` + `exact-js-ibex` session runtime landed in `exact3` at `e47916e962ef7f26a723efd7e37691c6f2157a54`)
 **Systems:** Security, Host, VM, Compiler, WebCore, Runtime
 **Author:** Charlie Cheever
 **Implementer:** Antigravity / Charlie Cheever

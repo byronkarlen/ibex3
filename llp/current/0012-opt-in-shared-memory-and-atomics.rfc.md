@@ -1,1 +1,0 @@
-../0012-opt-in-shared-memory-and-atomics.rfc.md
