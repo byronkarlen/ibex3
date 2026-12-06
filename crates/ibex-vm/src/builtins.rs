@@ -157,12 +157,12 @@ pub fn call_builtin(
                             && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
                             && desc.slot <= 0x00ff_ffff
                         {
-                            let kp = raw_key.as_ptr().unwrap().raw();
-                            let h = (sh.wrapping_mul(2654435761) ^ (((kp >> 3) ^ kp).wrapping_mul(40503))) & 1023;
+                            let key_ptr = raw_key.as_ptr().unwrap();
+                            let h = crate::pic_cache::by_val_str_slot(vm, sh, key_ptr);
                             vm.caches_dirty |= 1;
-                            vm.by_val_get[h as usize] = crate::abi::ByValEntry {
+                            vm.by_val_get[h] = crate::abi::ByValEntry {
                                 shape_id: sh,
-                                key_str: kp,
+                                key_str: key_ptr.raw(),
                                 slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | desc.slot,
                                 new_shape_id: 0,
                             };
@@ -182,12 +182,12 @@ pub fn call_builtin(
                                     op_pr.is_null() && vm.shapes.lookup(op_sh, atom).is_none()
                                 });
                             if proto_absent {
-                                let kp = raw_key.as_ptr().unwrap().raw();
-                                let h = (sh.wrapping_mul(2654435761) ^ (((kp >> 3) ^ kp).wrapping_mul(40503))) & 1023;
+                                let key_ptr = raw_key.as_ptr().unwrap();
+                                let h = crate::pic_cache::by_val_str_slot(vm, sh, key_ptr);
                                 vm.caches_dirty |= 1;
-                                vm.by_val_get[h as usize] = crate::abi::ByValEntry {
+                                vm.by_val_get[h] = crate::abi::ByValEntry {
                                     shape_id: sh,
-                                    key_str: kp,
+                                    key_str: key_ptr.raw(),
                                     slot_kind: crate::abi::PIC_ABSENT << 24,
                                     new_shape_id: 0,
                                 };
@@ -984,11 +984,10 @@ fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
                     && desc.slot < icap
                     && !scope.vm_ref().shapes.is_dict(new_sh)
                 {
-                    let kp = key_ptr.raw();
-                    let h = (shape_id.wrapping_mul(2654435761) ^ (((kp >> 3) ^ kp).wrapping_mul(40503))) & 1023;
                     let vm_mut = scope.vm();
+                    let h = crate::pic_cache::by_val_str_slot(vm_mut, shape_id, key_ptr);
                     vm_mut.caches_dirty |= 2;
-                    vm_mut.by_val_put[h as usize] = crate::abi::ByValEntry {
+                    vm_mut.by_val_put[h] = crate::abi::ByValEntry {
                         shape_id,
                         key_str: key_ptr.raw(),
                         slot_kind: (crate::abi::PIC_ADD_INLINE << 24) | (desc.slot & 0x00ff_ffff),

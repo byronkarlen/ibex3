@@ -180,10 +180,12 @@ int ibex_try_call_native_fast(
             *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[u];
             return 1;
         }
-    } else if (bid == 60u && slow_argc == 1u && (slow_args[0] & PTAG_MASK) == PTAG_STRING) {
-        /* String(str) identity inline C fast path */
-        *out_res = slow_args[0];
-        return 1;
+    } else if (bid == 60u && slow_argc <= 1u) {
+        if (inline_try_string_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
+    } else if (bid == 30u && slow_argc == 1u) {
+        if (inline_try_array_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
+    } else if (bid == 68u && slow_argc == 1u) {
+        if (inline_try_str_split_1char(vm, cage, slow_this, slow_args[0], out_res)) return 1;
     } else if (bid == 82u) {
         /* Number.isFinite(x) inline C fast path */
         uint32_t ok = 0u;
@@ -668,6 +670,13 @@ int ibex_try_call_native_fast(
                             for (uint32_t i = 0u; i < alen && all_ok; i++) {
                                 uint32_t sv = svs[i];
                                 if (sv == SV_NULL || sv == SV_UNDEFINED) continue;
+                                if ((sv & STAG_MASK) == STAG_SMI) {
+                                    uint8_t nb[12];
+                                    uint32_t nl = inline_fmt_i32_ascii((int32_t)sv >> 3, nb);
+                                    if (nl > 2048u - total) { all_ok = 0; break; }
+                                    total += nl;
+                                    continue;
+                                }
                                 if ((sv & STAG_MASK) != STAG_STRING) { all_ok = 0; break; }
                                 uint32_t sp = sv & ~7u;
                                 if (sp == 0u) { all_ok = 0; break; }
@@ -693,6 +702,12 @@ int ibex_try_call_native_fast(
                                         if (i > 0u && sep_len > 0u) { memcpy(out, sep_p, sep_len); out += sep_len; }
                                         uint32_t sv = svs[i];
                                         if (sv == SV_NULL || sv == SV_UNDEFINED) continue;
+                                        if ((sv & STAG_MASK) == STAG_SMI) {
+                                            uint8_t nb[12];
+                                            uint32_t nl = inline_fmt_i32_ascii((int32_t)sv >> 3, nb);
+                                            memcpy(out, nb, nl); out += nl;
+                                            continue;
+                                        }
                                         uint32_t sp = sv & ~7u;
                                         uint32_t em; memcpy(&em, cage + sp, 4);
                                         const uint8_t *ep; uint32_t eu, eb;
@@ -1236,8 +1251,8 @@ int ibex_try_call_native_fast(
             uint64_t ohdr; memcpy(&ohdr, o, 8);
             if (((uint32_t)ohdr & 0xffu) == CELL_OBJECT) {
                 uint32_t sh = (uint32_t)(ohdr >> 32), kp = (uint32_t)kv;
-                const ByValEntry *be = &vm->by_val_get[((sh * 2654435761u) ^ (((kp >> 3) ^ kp) * 40503u)) & 1023u];
-                if (be->shape_id == sh && be->key_str == kp) {
+                const ByValEntry *be = &vm->by_val_get[inline_by_val_str_slot(vm, cage, sh, kp)];
+                if (be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kp)) {
                     uint32_t bk = be->slot_kind >> 24;
                     if (bk == PIC_OWN_INLINE) {
                         *out_res = ETAG_TRUE;

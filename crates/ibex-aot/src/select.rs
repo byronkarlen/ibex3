@@ -175,7 +175,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
         if !is_aot_eligible(fa) {
             continue;
         }
-        if fn_id as u32 == view.header.entry_func && !fa.has_loops {
+        if fn_id as u32 == view.header.entry_func || names[fn_id] == "<script>" {
             continue;
         }
         let mut compute = 0u64;
@@ -202,6 +202,14 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
             seed_fns.insert(fn_id);
         } else if fa.is_pure_leaf && compute > 0 && fa.meta.code_len <= 1024 {
             base_scores[fn_id] = compute;
+        }
+    }
+    if seed_fns.is_empty() {
+        for (fn_id, fa) in fas.iter().enumerate() {
+            if is_aot_eligible(fa) && fa.has_loops {
+                base_scores[fn_id] = (fa.counted_loops.len() as u64) * 1000 + 200;
+                seed_fns.insert(fn_id);
+            }
         }
     }
 
@@ -234,7 +242,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                 }
             }
         }
-        let max_len = if hop < 2 { 1024 } else { 64 };
+        let max_len = if hop < 2 { 1536 } else { 192 };
         let mut next_frontier = BTreeSet::new();
         for (fn_id, fa) in fas.iter().enumerate() {
             if visited.contains(&fn_id)
@@ -271,9 +279,9 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut manifest = SelectionManifest::default();
     let mut total_bc = 0u64;
-    for (score, fn_id) in scored.into_iter().take(48) {
+    for (score, fn_id) in scored.into_iter().take(64) {
         let bc = fas[fn_id as usize].meta.code_len as u64;
-        if total_bc > 0 && total_bc + bc > 16_384 {
+        if total_bc > 0 && total_bc + bc > 36_864 {
             continue;
         }
         total_bc += bc;

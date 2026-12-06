@@ -511,4 +511,293 @@ IBEX_ALWAYS_INLINE int inline_short_ascii_concat(
     return ibex_try_add_str_fast(vm, cage, a, b, out_val);
 }
 
+/* Shared fast path for ArrayCell PutByVal on SmallValueArray storage (ek == 1 or ek == 2, idx < len).
+ * Caller already checked: (meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u and st_off != 0u.
+ * For ek == 2 (HoleyValues), overwriting an existing non-hole slot is always safe; filling a hole
+ * or advancing sv_len up to idx + 1 within sv_cap is gated on clean Array.prototype epoch + proto. */
+static inline int inline_arr_sv_put_fast(
+    VmState *vm,
+    uint8_t *cage,
+    const uint8_t *obj,
+    uint16_t ek,
+    uint32_t st_off,
+    uint32_t idx,
+    uint64_t vv
+) {
+    uint8_t *sva = cage + st_off;
+    uint32_t sc, sl;
+    memcpy(&sc, sva + 4, 4);
+    memcpy(&sl, sva + 8, 4);
+    if (__builtin_expect(idx >= sc, 0)) return 0;
+    if (ek == 1u) {
+        if (__builtin_expect(idx >= sl, 0)) return 0;
+    } else if (ek == 2u) {
+        int present = 0;
+        if (idx < sl) {
+            uint32_t cur;
+            memcpy(&cur, sva + 16 + (size_t)idx * 4u, 4);
+            present = (cur != SV_EMPTY);
+        }
+        if (!present) {
+            if (__builtin_expect(vm->array_push_clean_epoch != vm->proto_epoch, 0)) return 0;
+            uint32_t aproto; memcpy(&aproto, obj + 8, 4);
+            if (__builtin_expect(aproto != vm->array_proto, 0)) return 0;
+        }
+    } else {
+        return 0;
+    }
+    uint32_t sv;
+    if (__builtin_expect(!try_pack_sv_fast(vm, cage, vv, &sv), 0)) return 0;
+    if (__builtin_expect(idx >= sl, 0)) {
+        for (uint32_t h = sl; h < idx; h++) {
+            uint32_t emp = SV_EMPTY;
+            memcpy(sva + 16 + (size_t)h * 4u, &emp, 4);
+        }
+        uint32_t nl = idx + 1u;
+        memcpy(sva + 8, &nl, 4);
+    }
+    memcpy(sva + 16 + (size_t)idx * 4u, &sv, 4);
+    check_write_barrier(vm, cage, st_off, sv);
+    return 1;
+}
+
+/* Content-based hash slot for string-keyed by_val_get / by_val_put caches so dynamically
+ * sliced/allocated Latin-1 key strings (<= 64 bytes) share the same bucket as interned keys. */
+static inline uint32_t inline_by_val_str_slot(
+    const VmState *vm,
+    uint8_t *cage,
+    uint32_t sh,
+    uint32_t kptr
+) {
+    uint8_t *ks = cage + kptr;
+    uint32_t km; memcpy(&km, ks, 4);
+    uint32_t kh;
+    if (__builtin_expect((km & FLAG_TWO_BYTE) == 0u, 1)) {
+        uint32_t ch; memcpy(&ch, ks + 8, 4);
+        if (__builtin_expect(ch != 0u, 1)) {
+            kh = ch;
+        } else if (__builtin_expect((km & 0xffu) == CELL_STRING_INLINE, 1)) {
+            uint32_t blen; memcpy(&blen, ks + 12, 4);
+            if (blen <= 64u) {
+                uint32_t h = 0x811c9dc5u;
+                const uint8_t *kd = ks + 16;
+                for (uint32_t i = 0u; i < blen; i++) { h ^= (uint32_t)kd[i]; h *= 0x01000193u; }
+                kh = h;
+                if ((km & FLAG_COW) == 0u && kptr >= vm->nursery_start) memcpy(ks + 8, &kh, 4);
+            } else {
+                kh = (kptr >> 3) ^ kptr;
+            }
+        } else {
+            const uint8_t *kd; uint32_t ku, kb;
+            if (str_raw_view(vm, cage, ks, km, &kd, &ku, &kb) && kb <= 64u) {
+                uint32_t h = 0x811c9dc5u;
+                for (uint32_t i = 0u; i < kb; i++) { h ^= (uint32_t)kd[i]; h *= 0x01000193u; }
+                kh = h;
+            } else {
+                kh = (kptr >> 3) ^ kptr;
+            }
+        }
+    } else {
+        kh = (kptr >> 3) ^ kptr;
+    }
+    return ((sh * 2654435761u) ^ (kh * 40503u)) & 1023u;
+}
+
+static inline int inline_by_val_str_eq(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint32_t cached_ptr,
+    uint32_t kptr
+) {
+    if (__builtin_expect(cached_ptr == kptr, 1)) return 1;
+    if (__builtin_expect((cached_ptr & 0x80000000u) != 0u || cached_ptr == 0u, 0)) return 0;
+    const uint8_t *s1 = cage + cached_ptr, *s2 = cage + kptr;
+    uint32_t m1, m2; memcpy(&m1, s1, 4); memcpy(&m2, s2, 4);
+    if (__builtin_expect(((m1 | m2) & FLAG_TWO_BYTE) != 0u, 0)) return 0;
+    const uint8_t *p1, *p2; uint32_t u1, u2, b1, b2;
+    if (!str_raw_view(vm, cage, s1, m1, &p1, &u1, &b1)) return 0;
+    if (!str_raw_view(vm, cage, s2, m2, &p2, &u2, &b2)) return 0;
+    return b1 == b2 && (b1 == 0u || memcmp(p1, p2, b1) == 0);
+}
+
+/* Format signed 32-bit integer into ASCII buffer (up to 11 bytes), returning byte length. */
+static inline uint32_t inline_fmt_i32_ascii(int32_t v, uint8_t buf[12]) {
+    uint8_t tmp[12];
+    uint32_t n = 0u, neg = 0u;
+    uint32_t u;
+    if (v < 0) { neg = 1u; u = (uint32_t)(-(int64_t)v); }
+    else { u = (uint32_t)v; }
+    do { tmp[n++] = (uint8_t)('0' + (u % 10u)); u /= 10u; } while (u != 0u);
+    uint32_t pos = 0u;
+    if (neg) buf[pos++] = (uint8_t)'-';
+    while (n > 0u) buf[pos++] = tmp[--n];
+    return pos;
+}
+
+/* C nursery fast path for String(x) (BuiltinId 60, non-construct call). */
+static inline int inline_try_string_ctor_fast(
+    VmState *vm,
+    uint8_t *cage,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) {
+    if (argc == 0u) {
+        if (!vm->gc_stress && vm->nursery_end - vm->nursery_ptr >= 16u) {
+            uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 16u;
+            uint64_t h0 = (uint64_t)CELL_STRING_INLINE, h1 = 0ull;
+            memcpy(cage + off, &h0, 8); memcpy(cage + off + 8, &h1, 8);
+            *out_res = PTAG_STRING | (uint64_t)off;
+            return 1;
+        }
+        return 0;
+    }
+    uint64_t a0 = args[0];
+    if ((a0 & PTAG_MASK) == PTAG_STRING) { *out_res = a0; return 1; }
+    if (vm->gc_stress) return 0;
+    uint8_t buf[12];
+    const uint8_t *src = NULL;
+    uint32_t len = 0u;
+    if (a0 < FIRST_TAG_BITS) {
+        double d = u64_to_f64(a0);
+        if (d >= -2147483647.0 && d <= 2147483647.0) {
+            int32_t iv = (int32_t)d;
+            if ((double)iv == d) {
+                len = inline_fmt_i32_ascii(iv, buf);
+                if (len == 1u && vm->ascii_chars[buf[0]] != 0u) {
+                    *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[buf[0]];
+                    return 1;
+                }
+                src = buf;
+            }
+        }
+    } else if (a0 == ETAG_TRUE) { src = (const uint8_t *)"true"; len = 4u; }
+    else if (a0 == ETAG_FALSE) { src = (const uint8_t *)"false"; len = 5u; }
+    else if (a0 == ETAG_NULL) { src = (const uint8_t *)"null"; len = 4u; }
+    else if (a0 == ETAG_UNDEFINED) { src = (const uint8_t *)"undefined"; len = 9u; }
+    if (src == NULL) return 0;
+    uint32_t sz = (16u + len + 7u) & ~7u;
+    if (vm->nursery_end - vm->nursery_ptr < sz) return 0;
+    uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
+    uint8_t *dst = cage + off;
+    uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)len << 32);
+    uint64_t h1 = (uint64_t)len << 32;
+    uint64_t z = 0ull;
+    memcpy(dst + sz - 8u, &z, 8);
+    memcpy(dst, &h0, 8); memcpy(dst + 8, &h1, 8);
+    memcpy(dst + 16, src, len);
+    *out_res = PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
+/* C nursery fast path for Array(n) / new Array(n) when 0 <= n <= 64. */
+static inline int inline_try_array_ctor_fast(
+    VmState *vm,
+    uint8_t *cage,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) {
+    if (vm->gc_stress || argc != 1u || args[0] >= FIRST_TAG_BITS) return 0;
+    double d = u64_to_f64(args[0]);
+    if (!(d >= 0.0 && d <= 64.0)) return 0;
+    uint32_t n = (uint32_t)d;
+    if ((double)n != d) return 0;
+    uint32_t cap = (n < 4u) ? 4u : n;
+    uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
+    uint32_t total_sz = sva_sz + 24u;
+    if (vm->nursery_end - vm->nursery_ptr < total_sz) return 0;
+    uint32_t sva_off = vm->nursery_ptr;
+    uint32_t arr_off = sva_off + sva_sz;
+    vm->nursery_ptr = arr_off + 24u;
+    uint8_t *sva = cage + sva_off;
+    uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)cap << 32), sw1 = 0ull;
+    memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8);
+    uint32_t *slots = (uint32_t *)(sva + 16);
+    for (uint32_t i = 0u; i < cap; i++) slots[i] = SV_EMPTY;
+    uint8_t *ar = cage + arr_off;
+    uint32_t ar_meta = CELL_ARRAY | (2u << 16);
+    uint32_t aproto = vm->array_proto, zero = 0u, esh = vm->empty_shape_id;
+    memcpy(ar, &ar_meta, 4); memcpy(ar + 4, &n, 4);
+    memcpy(ar + 8, &aproto, 4); memcpy(ar + 12, &sva_off, 4);
+    memcpy(ar + 16, &zero, 4); memcpy(ar + 20, &esh, 4);
+    *out_res = PTAG_OBJECT | (uint64_t)arr_off;
+    return 1;
+}
+
+/* C nursery fast path for 1-char Latin-1 String.prototype.split(sep) (no limit, <= 64 pieces). */
+static inline int inline_try_str_split_1char(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t tv,
+    uint64_t a0,
+    uint64_t *out_res
+) {
+    if (vm->gc_stress || (tv & PTAG_MASK) != PTAG_STRING || (a0 & PTAG_MASK) != PTAG_STRING) return 0;
+    const uint8_t *sc = cage + (uint32_t)tv, *dc = cage + (uint32_t)a0;
+    uint32_t sm, dm; memcpy(&sm, sc, 4); memcpy(&dm, dc, 4);
+    if (((sm | dm) & FLAG_TWO_BYTE) != 0u) return 0;
+    const uint8_t *sd, *dd; uint32_t su, sb, du, db;
+    if (!str_raw_view(vm, cage, sc, sm, &sd, &su, &sb)) return 0;
+    if (!str_raw_view(vm, cage, dc, dm, &dd, &du, &db)) return 0;
+    if (db != 1u || sb > 1024u) return 0;
+    uint8_t sep = dd[0];
+    uint32_t starts[64], lens[64], count = 0u, cur = 0u;
+    uint32_t str_bytes_need = 0u;
+    for (uint32_t i = 0u; i <= sb; i++) {
+        if (i == sb || sd[i] == sep) {
+            if (count >= 64u) return 0;
+            uint32_t plen = i - cur;
+            starts[count] = cur;
+            lens[count] = plen;
+            if (plen == 1u && sd[cur] < 128u && vm->ascii_chars[sd[cur]] != 0u) {
+                /* reuse pre-interned ASCII singleton */
+            } else {
+                str_bytes_need += (16u + plen + 7u) & ~7u;
+            }
+            count++;
+            cur = i + 1u;
+        }
+    }
+    uint32_t cap = (count < 4u) ? 4u : count;
+    uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
+    uint32_t total_sz = str_bytes_need + sva_sz + 24u;
+    if (vm->nursery_end - vm->nursery_ptr < total_sz) return 0;
+    uint32_t p_offs[64];
+    for (uint32_t k = 0u; k < count; k++) {
+        uint32_t plen = lens[k], pst = starts[k];
+        if (plen == 1u && sd[pst] < 128u && vm->ascii_chars[sd[pst]] != 0u) {
+            p_offs[k] = vm->ascii_chars[sd[pst]];
+        } else {
+            uint32_t sz = (16u + plen + 7u) & ~7u;
+            uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
+            uint8_t *dst = cage + off;
+            uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)plen << 32);
+            uint64_t h1 = (uint64_t)plen << 32;
+            uint64_t z = 0ull;
+            memcpy(dst + sz - 8u, &z, 8);
+            memcpy(dst, &h0, 8); memcpy(dst + 8, &h1, 8);
+            if (plen > 0u) memcpy(dst + 16, sd + pst, plen);
+            p_offs[k] = off;
+        }
+    }
+    uint32_t sva_off = vm->nursery_ptr;
+    uint32_t arr_off = sva_off + sva_sz;
+    vm->nursery_ptr = arr_off + 24u;
+    uint8_t *sva = cage + sva_off;
+    uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)cap << 32), sw1 = (uint64_t)count;
+    memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8);
+    uint32_t *slots = (uint32_t *)(sva + 16);
+    for (uint32_t k = 0u; k < count; k++) slots[k] = p_offs[k] | STAG_STRING;
+    for (uint32_t k = count; k < cap; k++) slots[k] = SV_EMPTY;
+    uint8_t *ar = cage + arr_off;
+    uint32_t ar_meta = CELL_ARRAY | (1u << 16);
+    uint32_t aproto = vm->array_proto, zero = 0u, esh = vm->empty_shape_id;
+    memcpy(ar, &ar_meta, 4); memcpy(ar + 4, &count, 4);
+    memcpy(ar + 8, &aproto, 4); memcpy(ar + 12, &sva_off, 4);
+    memcpy(ar + 16, &zero, 4); memcpy(ar + 20, &esh, 4);
+    *out_res = PTAG_OBJECT | (uint64_t)arr_off;
+    return 1;
+}
+
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */

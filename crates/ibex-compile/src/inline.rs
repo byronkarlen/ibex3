@@ -118,29 +118,116 @@ pub(crate) fn collect_inline_leaves<'a>(
 
     let mut out = FxHashMap::default();
     for node in nodes.iter() {
-        let AstKind::Function(f) = node.kind() else {
-            continue;
-        };
-        if !f.is_function_declaration() || f.r#async || f.generator {
-            continue;
-        }
-        // Only hoist-guaranteed function declarations directly inside a Program or FunctionBody
-        // (avoids Annex B block-scoped function declarations inside `if`/`try`/blocks).
-        let parent_kind = nodes.parent_kind(node.id());
-        if !matches!(parent_kind, AstKind::Program(_) | AstKind::FunctionBody(_)) {
-            continue;
-        }
-        let Some(id) = f.id.as_ref() else {
-            continue;
-        };
-        let Some(sym) = id.symbol_id.get() else {
-            continue;
-        };
-        // Non-module top-level `function f()` binds a writable global property that dynamic code
-        // (`globalThis.f = ...`) could overwrite; only inline module-scoped or nested declarations.
-        if !analysis.is_module && analysis.owners.get(&sym).copied().unwrap_or(0) == 0 {
-            continue;
-        }
+        let (sym, params_ast, body_expr): (SymbolId, &FormalParameters<'a>, &'a Expression<'a>) =
+            match node.kind() {
+                AstKind::Function(f) => {
+                    if !f.is_function_declaration() || f.r#async || f.generator {
+                        continue;
+                    }
+                    // Only hoist-guaranteed function declarations directly inside a Program or FunctionBody
+                    // (avoids Annex B block-scoped function declarations inside `if`/`try`/blocks).
+                    let parent_kind = nodes.parent_kind(node.id());
+                    if !matches!(parent_kind, AstKind::Program(_) | AstKind::FunctionBody(_)) {
+                        continue;
+                    }
+                    let Some(id) = f.id.as_ref() else {
+                        continue;
+                    };
+                    let Some(sym) = id.symbol_id.get() else {
+                        continue;
+                    };
+                    // Non-module top-level `function f()` binds a writable global property that dynamic code
+                    // (`globalThis.f = ...`) could overwrite; only inline module-scoped or nested declarations.
+                    if !analysis.is_module && analysis.owners.get(&sym).copied().unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let Some(body) = f.body.as_ref() else {
+                        continue;
+                    };
+                    if body.statements.len() != 1 || !body.directives.is_empty() {
+                        continue;
+                    }
+                    let Statement::ReturnStatement(ret) = &body.statements[0] else {
+                        continue;
+                    };
+                    let Some(expr) = ret.argument.as_ref() else {
+                        continue;
+                    };
+                    (sym, &f.params, expr)
+                }
+                AstKind::VariableDeclarator(decl) => {
+                    let parent_id = nodes.parent_id(node.id());
+                    let AstKind::VariableDeclaration(vd) = nodes.kind(parent_id) else {
+                        continue;
+                    };
+                    if vd.kind != VariableDeclarationKind::Const {
+                        continue;
+                    }
+                    // Only top-level `const f = (...) => expr` inside Program or FunctionBody
+                    // whose TDZ check proved no reference can execute before initialization.
+                    if !matches!(
+                        nodes.parent_kind(parent_id),
+                        AstKind::Program(_) | AstKind::FunctionBody(_)
+                    ) {
+                        continue;
+                    }
+                    let BindingPattern::BindingIdentifier(id) = &decl.id else {
+                        continue;
+                    };
+                    let Some(sym) = id.symbol_id.get() else {
+                        continue;
+                    };
+                    if !analysis.owners.contains_key(&sym) || analysis.tdz.contains(&sym) {
+                        continue;
+                    }
+                    let Some(init) = decl.init.as_ref() else {
+                        continue;
+                    };
+                    match init.without_parentheses() {
+                        Expression::ArrowFunctionExpression(af) => {
+                            if af.r#async {
+                                continue;
+                            }
+                            let expr = match &af.body {
+                                ArrowFunctionBody::FunctionBody(body) => {
+                                    if body.statements.len() != 1 || !body.directives.is_empty() {
+                                        continue;
+                                    }
+                                    match &body.statements[0] {
+                                        Statement::ReturnStatement(ret) => match ret.argument.as_ref() {
+                                            Some(e) => e,
+                                            None => continue,
+                                        },
+                                        _ => continue,
+                                    }
+                                }
+                                other => other.to_expression(),
+                            };
+                            (sym, &af.params, expr)
+                        }
+                        Expression::FunctionExpression(fe) => {
+                            if fe.r#async || fe.generator {
+                                continue;
+                            }
+                            let Some(body) = fe.body.as_ref() else {
+                                continue;
+                            };
+                            if body.statements.len() != 1 || !body.directives.is_empty() {
+                                continue;
+                            }
+                            let Statement::ReturnStatement(ret) = &body.statements[0] else {
+                                continue;
+                            };
+                            let Some(expr) = ret.argument.as_ref() else {
+                                continue;
+                            };
+                            (sym, &fe.params, expr)
+                        }
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
         if analysis.module_imports.contains_key(&sym) || exported_syms.contains(&sym) {
             continue;
         }
@@ -150,16 +237,16 @@ pub(crate) fn collect_inline_leaves<'a>(
         if !scoping.symbol_redeclarations(sym).is_empty() {
             continue;
         }
-        if f.params.rest.is_some() || f.params.items.len() > 4 {
+        if params_ast.rest.is_some() || params_ast.items.len() > 4 {
             continue;
         }
-        let mut params = Vec::with_capacity(f.params.items.len());
+        let mut params = Vec::with_capacity(params_ast.items.len());
         let mut param_set = FxHashSet::with_capacity_and_hasher(
-            f.params.items.len(),
+            params_ast.items.len(),
             crate::pool::FxBuildHasher,
         );
         let mut params_ok = true;
-        for item in &f.params.items {
+        for item in &params_ast.items {
             if item.initializer.is_some() {
                 params_ok = false;
                 break;
@@ -177,21 +264,9 @@ pub(crate) fn collect_inline_leaves<'a>(
         if !params_ok {
             continue;
         }
-        let Some(body) = f.body.as_ref() else {
-            continue;
-        };
-        if body.statements.len() != 1 || !body.directives.is_empty() {
-            continue;
-        }
-        let Statement::ReturnStatement(ret) = &body.statements[0] else {
-            continue;
-        };
-        let Some(expr) = ret.argument.as_ref() else {
-            continue;
-        };
         let mut budget = 24usize;
-        if is_pure_leaf_expr(expr, &param_set, scoping, &mut budget, 0) {
-            out.insert(sym, InlineLeaf { params, expr });
+        if is_pure_leaf_expr(body_expr, &param_set, scoping, &mut budget, 0) {
+            out.insert(sym, InlineLeaf { params, expr: body_expr });
         }
     }
     (out, imm_upvals)

@@ -742,6 +742,45 @@ function detachMidLoop(ta, ab) {
 }
 const taAotRes = [fillAndSum(u32, 8), sumLoop(u32, 10), sumLoop([1, 2, 3, 4], 4), detachMidLoop(taDet, abDet)].join(',');
 console.log(upvRes, swRes, taCopyRes, joinRes, taAotRes);` },
+  { name: 'suite-b-wave15-holey-byval-builtins-arrows', src: `
+// 1. HoleyValues (new Array(N)) PutByVal + append + Array(n) edge cases
+const ha = new Array(5);
+ha[0] = 'a'; ha[3] = 42; ha[1] = 'b'; ha[5] = 'end';
+let rangeErr = 0;
+try { new Array(-1); } catch (e) { if (e instanceof RangeError) rangeErr++; }
+const holeyRes = [ha.length, ha[0], ha[1], ha[2] === undefined, ha[3], ha[5], new Array(-0).length, Array(65).length, rangeErr].join(',');
+// 2. Content-hashed by_val_get / by_val_put with fresh dynamic strings + overflow (>4 props)
+const obj = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 };
+const kF = ('x' + 'f').slice(1);
+const kE = ('y' + 'e').slice(1);
+const kZ = ('z' + 'missing').slice(1);
+obj[kF] = 60; obj[kE] = 50;
+const bvRes = [obj[('q' + 'f').slice(1)], obj[('w' + 'e').slice(1)], obj[kZ] === undefined, Object.prototype.hasOwnProperty.call(obj, ('p' + 'f').slice(1)), Object.prototype.hasOwnProperty.call(obj, kZ)].join(',');
+// 3. Map.delete / Set.delete (strings, numbers, -0, NaN, re-insert after tombstone)
+const mp = new Map();
+for (let i = 0; i < 20; i++) mp.set('k' + i, i * 10);
+mp.set(-0, 'z'); mp.set(NaN, 'n');
+const d1 = mp.delete(('x' + 'k5').slice(1)), d2 = mp.delete('k5'), d3 = mp.delete(0), d4 = mp.delete(NaN);
+mp.set('k5', 555);
+const st = new Set(['a', 'b', 'c', 'd', 'e', 'f', 'g', 1, 2, NaN]);
+const s1 = st.delete(('x' + 'c').slice(1)), s2 = st.delete('c'), s3 = st.delete(NaN);
+const collRes = [d1, d2, d3, d4, mp.get('k5'), mp.size, s1, s2, s3, st.size].join(',');
+// 4. String.prototype.split(1-char) + Array.prototype.join with SMIs + String(x)
+const spRes = ['1.2.3'.split('.').join('-'), '.a..b.'.split('.').join('|'), ''.split('.').length, 'a.b.c'.split('.', 2).join(':'), 'é.ü'.split('.').join('/')].join(';');
+const joinSmi = [[1, -42, 0, 2026].join('.'), ['v', 1, null, 2, undefined, 3].join('-'), String(), String(-0), String(-12345), String(true), String(null), String(undefined)].join('|');
+// 5. const arrow & function-expr pure-leaf inlining + BoundCallback zero-alloc
+const mix = (a, b) => ((a << 2) ^ b) + 1;
+const sub1 = function(x) { return x - 1; };
+function useLeaves(n) {
+  let acc = 0;
+  for (let i = 0; i < n; i++) acc += mix(sub1(i), i & 3);
+  return acc;
+}
+function addMany(a, b, c) { return this.base + a + b + c; }
+const bound = addMany.bind({ base: 100 }, 10);
+const bObj = {};
+Object.defineProperty(bObj, 'v', { get: ((k) => this ? k : k).bind(null, 77) });
+console.log(holeyRes, bvRes, collRes, spRes, joinSmi, useLeaves(10), bound(2, 3), bObj.v);` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

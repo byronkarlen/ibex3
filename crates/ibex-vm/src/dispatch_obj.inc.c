@@ -360,9 +360,9 @@
             if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
                 uint32_t sh; memcpy(&sh, obj + 4, 4);
                 uint32_t kptr = (uint32_t)kv;
-                uint32_t h = ((sh * 2654435761u) ^ (((kptr >> 3) ^ kptr) * 40503u)) & 1023u;
+                uint32_t h = inline_by_val_str_slot(vm, cage, sh, kptr);
                 ByValEntry *be = &vm->by_val_get[h];
-                if (__builtin_expect(be->shape_id == sh && be->key_str == kptr, 1)) {
+                if (__builtin_expect(be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr), 1)) {
                     uint32_t bk = be->slot_kind >> 24;
                     if (__builtin_expect(bk == PIC_OWN_INLINE, 1)) {
                         uint64_t val;
@@ -443,27 +443,7 @@
                             NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                         }
                     } else if (ek == 1u || ek == 2u) {
-                        uint32_t sv_cap, sv_len;
-                        memcpy(&sv_cap, cage + st_off + 4, 4);
-                        memcpy(&sv_len, cage + st_off + 8, 4);
-                        if (idx < sv_len && idx < sv_cap) {
-                            if (ek == 2u) {
-                                uint32_t existing_sv;
-                                memcpy(&existing_sv, cage + st_off + 16 + (size_t)idx * 4u, 4);
-                                if (existing_sv == SV_EMPTY) {
-                                    uint32_t aproto; memcpy(&aproto, obj + 8, 4);
-                                    if (__builtin_expect(vm->array_push_clean_epoch != vm->proto_epoch || aproto != vm->array_proto, 0)) {
-                                        goto L_put_by_val_slow;
-                                    }
-                                }
-                            }
-                            uint32_t sv = pack_sv(vm, fp, &cage, vv);
-                            if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
-                            uint8_t *obj2 = cage + (uint32_t)regs[obj_r];
-                            memcpy(&st_off, obj2 + 12, 4);
-                            uint8_t *sva = cage + st_off;
-                            memcpy(sva + 16 + (size_t)idx * 4u, &sv, 4);
-                            check_write_barrier(vm, cage, st_off, sv);
+                        if (__builtin_expect(inline_arr_sv_put_fast(vm, cage, obj, ek, st_off, idx, vv), 1)) {
                             NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                         }
                     }
@@ -480,13 +460,14 @@
             if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
                 uint32_t sh; memcpy(&sh, obj + 4, 4);
                 uint32_t kptr = (uint32_t)kv;
-                uint32_t h = ((sh * 2654435761u) ^ (((kptr >> 3) ^ kptr) * 40503u)) & 1023u;
+                uint32_t h = inline_by_val_str_slot(vm, cage, sh, kptr);
                 ByValEntry *be = &vm->by_val_put[h];
-                if (__builtin_expect(be->shape_id == sh && be->key_str == kptr, 1)) {
+                if (__builtin_expect(be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr), 1)) {
                     uint32_t sk = be->slot_kind;
                     uint32_t slot = sk & 0x00ffffffu;
-                    if (__builtin_expect(slot < (meta >> 16), 1)) {
-                        uint32_t bkind = sk >> 24;
+                    uint32_t bkind = sk >> 24;
+                    uint32_t icap = meta >> 16;
+                    if (__builtin_expect(bkind != PIC_OWN_OVERFLOW && slot < icap, 1)) {
                         uint32_t new_sh = be->new_shape_id;
                         uint32_t sv = pack_sv(vm, fp, &cage, vv);
                         if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
@@ -498,6 +479,20 @@
                         }
                         check_write_barrier(vm, cage, obj_off, sv);
                         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                    } else if (bkind == PIC_OWN_OVERFLOW) {
+                        uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
+                        if (ov_off != 0u) {
+                            uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+                            if (slot < ov_len) {
+                                uint32_t sv = pack_sv(vm, fp, &cage, vv);
+                                if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
+                                uint8_t *obj2 = cage + (uint32_t)regs[obj_r];
+                                memcpy(&ov_off, obj2 + 8, 4);
+                                memcpy(cage + ov_off + 16 + (size_t)slot * 4u, &sv, 4);
+                                check_write_barrier(vm, cage, ov_off, sv);
+                                NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                            }
+                        }
                     }
                 }
             } else if ((meta & 0xffu) == CELL_ARRAY && (meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u) {

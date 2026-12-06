@@ -4,6 +4,7 @@
  */
 
 #include "dispatch_abi.h"
+#include "dispatch_fast_inline.h"
 
 int ibex_try_call_coll_fast(
     VmState *vm,
@@ -286,6 +287,108 @@ int ibex_try_call_coll_fast(
                                 *out_res = slow_this; return 1;
                             }
                         }
+                    }
+                }
+            }
+        }
+    } else if ((bid == 214u || bid == 223u) && slow_argc >= 1u
+        && (slow_this & PTAG_MASK) == PTAG_OBJECT
+        && ((slow_args[0] & PTAG_MASK) == PTAG_STRING || slow_args[0] < FIRST_TAG_BITS)) {
+        /* Map.delete(214) / Set.delete(223) C fast path for 1-byte string & numeric keys */
+        uint8_t *col = cage + (uint32_t)slow_this;
+        uint64_t chdr; memcpy(&chdr, col, 8);
+        uint32_t cmeta = (uint32_t)chdr, clive = (uint32_t)(chdr >> 32);
+        uint32_t is_map = (bid == 214u);
+        if (__builtin_expect((cmeta & 0xffu) == (is_map ? CELL_MAP : CELL_SET) && (cmeta >> 16) == 0u, 1)) {
+            if (clive == 0u) { *out_res = ETAG_FALSE; return 1; }
+            uint32_t ent_off, ht_off;
+            memcpy(&ent_off, col + 12, 4); memcpy(&ht_off, col + 24, 4);
+            if (ent_off != 0u) {
+                uint8_t *ent = cage + ent_off;
+                uint32_t elen; memcpy(&elen, ent + 8, 4);
+                uint32_t *eslots = (uint32_t *)(ent + 16);
+                uint32_t stride = is_map ? 2u : 1u;
+                int is_num = (slow_args[0] < FIRST_TAG_BITS);
+                double kd = 0.0; int k_nan = 0; uint32_t khash = 0u, koff = 0u, klen = 0u;
+                const uint8_t *kd_ptr = NULL; int key_ok = 1;
+                if (is_num) {
+                    kd = u64_to_f64(slow_args[0]); k_nan = (kd != kd);
+                    uint64_t norm = (kd == 0.0) ? 0ull : (k_nan ? CANONICAL_NAN_BITS : slow_args[0]);
+                    uint32_t kh = (uint32_t)(norm ^ (norm >> 32));
+                    kh ^= kh >> 16; kh *= 0x7feb352du; kh ^= kh >> 15; kh *= 0x846ca68bu; kh ^= kh >> 16;
+                    khash = kh;
+                } else {
+                    koff = (uint32_t)slow_args[0]; uint8_t *ks = cage + koff;
+                    uint32_t kmeta; memcpy(&kmeta, ks, 4); uint32_t kb;
+                    if ((kmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, ks, kmeta, &kd_ptr, &klen, &kb) && klen <= 1024u) {
+                        memcpy(&khash, ks + 8, 4);
+                        if (khash == 0u) {
+                            uint32_t h = 0x811c9dc5u;
+                            for (uint32_t _i = 0; _i < klen; _i++) { h ^= (uint32_t)kd_ptr[_i]; h *= 0x01000193u; }
+                            khash = h;
+                            if ((kmeta & 0xffu) == CELL_STRING_INLINE && (kmeta & FLAG_COW) == 0u && koff >= vm->nursery_start) memcpy(ks + 8, &khash, 4);
+                        }
+                    } else key_ok = 0;
+                }
+                if (key_ok) {
+                    if (ht_off != 0u) {
+                        uint8_t *ht = cage + ht_off;
+                        uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + 4, 4); memcpy(&hcap, ht + 8, 4);
+                        if (__builtin_expect(hcap > 0u && (hcap & (hcap - 1u)) == 0u && hcap <= ht_cap, 1)) {
+                            uint32_t *buckets = (uint32_t *)(ht + 16);
+                            uint32_t mask = hcap - 1u, pos = khash & mask; int fb = 0;
+                            for (uint32_t _p = 0; _p < hcap; _p++) {
+                                uint32_t b = buckets[pos];
+                                if (b == SV_EMPTY) { *out_res = ETAG_FALSE; return 1; }
+                                if (b != 0xfffffffcu) {
+                                    uint32_t eidx = (uint32_t)((int32_t)b >> 3);
+                                    if (eidx + stride <= elen) {
+                                        int eq = 0;
+                                        if (is_num) {
+                                            uint32_t sv_k = eslots[eidx];
+                                            if (sv_k != SV_EMPTY) {
+                                                uint64_t ev = unpack_sv(cage, sv_k);
+                                                if (ev < FIRST_TAG_BITS) { double ed = u64_to_f64(ev); eq = k_nan ? (ed != ed) : (ed == kd); }
+                                            }
+                                        } else {
+                                            eq = str_key_eq_1b(vm, cage, eslots[eidx], koff, kd_ptr, klen, &fb);
+                                            if (fb) break;
+                                        }
+                                        if (eq) {
+                                            buckets[pos] = 0xfffffffcu;
+                                            eslots[eidx] = SV_EMPTY;
+                                            if (is_map) eslots[eidx + 1u] = SV_EMPTY;
+                                            uint32_t nlive = clive - 1u; memcpy(col + 4, &nlive, 4);
+                                            *out_res = ETAG_TRUE; return 1;
+                                        }
+                                    }
+                                }
+                                pos = (pos + 1u) & mask;
+                            }
+                            if (!fb) { *out_res = ETAG_FALSE; return 1; }
+                        }
+                    } else if (elen <= 16u) {
+                        int fb = 0;
+                        for (uint32_t _i = 0; _i + stride <= elen; _i += stride) {
+                            int eq = 0;
+                            if (is_num) {
+                                uint32_t sv_k = eslots[_i];
+                                if (sv_k != SV_EMPTY) {
+                                    uint64_t ev = unpack_sv(cage, sv_k);
+                                    if (ev < FIRST_TAG_BITS) { double ed = u64_to_f64(ev); eq = k_nan ? (ed != ed) : (ed == kd); }
+                                }
+                            } else {
+                                eq = str_key_eq_1b(vm, cage, eslots[_i], koff, kd_ptr, klen, &fb);
+                                if (fb) break;
+                            }
+                            if (eq) {
+                                eslots[_i] = SV_EMPTY;
+                                if (is_map) eslots[_i + 1u] = SV_EMPTY;
+                                uint32_t nlive = clive - 1u; memcpy(col + 4, &nlive, 4);
+                                *out_res = ETAG_TRUE; return 1;
+                            }
+                        }
+                        if (!fb) { *out_res = ETAG_FALSE; return 1; }
                     }
                 }
             }
@@ -873,9 +976,9 @@ int ibex_try_call_builtin_extra(
         uint32_t meta = (uint32_t)ohdr;
         if ((meta & 0xffu) == CELL_OBJECT) {
             uint32_t sh = (uint32_t)(ohdr >> 32), kptr = (uint32_t)args[1];
-            const ByValEntry *be = &vm->by_val_put[((sh * 2654435761u) ^ (((kptr >> 3) ^ kptr) * 40503u)) & 1023u];
+            const ByValEntry *be = &vm->by_val_put[inline_by_val_str_slot(vm, cage, sh, kptr)];
             uint32_t sk = be->slot_kind, slot = sk & 0x00ffffffu, sv;
-            if (be->shape_id == sh && be->key_str == kptr
+            if (be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr)
                 && (sk >> 24) == PIC_ADD_INLINE && slot < (meta >> 16)
                 && try_pack_sv_fast(vm, cage, args[2], &sv)) {
                 memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
@@ -980,13 +1083,20 @@ int ibex_try_put_arr_append(
         check_write_barrier(vm, cage, arr_off, noff);
         return 1;
     }
-    if (ek == 1u) {
+    if (ek == 1u || ek == 2u) {
         uint32_t sv;
         if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
         if (st_off != 0u) {
             uint8_t *sva = cage + st_off;
             uint32_t cap; memcpy(&cap, sva + 4, 4);
             if (__builtin_expect(len < cap, 1)) {
+                uint32_t st_len; memcpy(&st_len, sva + 8, 4);
+                if (st_len < len) {
+                    for (uint32_t h = st_len; h < len; h++) {
+                        uint32_t emp = SV_EMPTY;
+                        memcpy(sva + 16 + (size_t)h * 4u, &emp, 4);
+                    }
+                }
                 uint32_t nl = len + 1u;
                 memcpy(sva + 16 + (size_t)len * 4u, &sv, 4);
                 memcpy(sva + 8, &nl, 4);

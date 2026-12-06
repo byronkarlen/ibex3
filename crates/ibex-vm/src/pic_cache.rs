@@ -726,3 +726,24 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
     }
     out
 }
+
+/// Content-hashed bucket index for string-keyed `by_val_get` / `by_val_put` caches,
+/// matching `inline_by_val_str_slot` in `dispatch_fast_inline.h`.
+#[inline]
+pub(crate) fn by_val_str_slot(vm: &Vm, sh: u32, key_ptr: HeapPtr32) -> usize {
+    let kp = key_ptr.raw();
+    let (raw, is_two_byte, _, cached_hash) =
+        unsafe { crate::string::string_parts(&vm.heap, key_ptr) };
+    let kh = if !is_two_byte {
+        if cached_hash != 0 {
+            cached_hash
+        } else if raw.len() <= 64 {
+            crate::string::fnv1a_bytes(raw)
+        } else {
+            (kp >> 3) ^ kp
+        }
+    } else {
+        (kp >> 3) ^ kp
+    };
+    ((sh.wrapping_mul(2654435761) ^ kh.wrapping_mul(40503)) & 1023) as usize
+}

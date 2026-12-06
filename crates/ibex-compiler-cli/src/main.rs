@@ -440,7 +440,7 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         None => None,
     };
     let effective_budget_kb = if is_auto_select {
-        args.aot_text_budget_kb.or(Some(128))
+        args.aot_text_budget_kb.or(Some(512))
     } else {
         args.aot_text_budget_kb
     };

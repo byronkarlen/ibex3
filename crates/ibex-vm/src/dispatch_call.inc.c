@@ -187,6 +187,15 @@
             if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ccode); }
             NEXT_AT(ccode);
         }
+        if (argc == 1u && (regs[base] & PTAG_MASK) == PTAG_OBJECT) {
+            uint64_t ch; memcpy(&ch, cage + (uint32_t)regs[base], 8);
+            uint64_t ar;
+            if (((uint32_t)ch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(ch >> 32) == 30u
+                && inline_try_array_ctor_fast(vm, cage, &regs[base + 2], 1u, &ar)) {
+                regs[dst] = ar;
+                NEXT_AT(ip + OP_LEN_CONSTRUCT);
+            }
+        }
         PREP_SLOW(); vm->fuel_budget_left = budget;
         uint64_t r = ibex_slow_construct(vm, regs[base], &regs[base + 2], argc);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
