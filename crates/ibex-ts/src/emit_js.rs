@@ -27,7 +27,6 @@ struct UsedHelpers {
     umod: bool,
     open_slab: bool,
     trap: bool,
-    checked_get: bool,
     check_disjoint: bool,
 }
 
@@ -46,6 +45,8 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             out: &mut body,
             indent: 0,
             used: &mut used,
+            slab_views: Vec::new(),
+            tmp_id: 0,
         };
         e.emit_expr(&g.init);
         body.push_str(";\n");
@@ -83,6 +84,8 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             out: &mut body,
             indent: 1,
             used: &mut used,
+            slab_views: Vec::new(),
+            tmp_id: 0,
         };
         e.emit_stmts(&func.body);
         body.push_str("}\n\n");
@@ -115,11 +118,8 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
 }
 
 fn emit_helpers(u: &UsedHelpers, out: &mut String) {
-    if u.trap || u.checked_get || u.check_disjoint {
+    if u.trap || u.check_disjoint {
         out.push_str("function __ibxTrap(m) { throw new RangeError(\"ibex-ts trap: \" + m); }\n");
-    }
-    if u.checked_get {
-        out.push_str("function __ibxGet(b, i) { if (i < 0 || i >= b.length) __ibxTrap(\"index out of bounds\"); return b[i]; }\n");
     }
     if u.check_disjoint {
         out.push_str(
@@ -201,6 +201,9 @@ struct JsEmitter<'a> {
     out: &'a mut String,
     indent: usize,
     used: &'a mut UsedHelpers,
+    /// Hoisted SlabView typed array properties `(buf, f64_var, i32_var, u32_var, dir_var)` for counted loops.
+    slab_views: Vec<(BufRef, String, String, String, String)>,
+    tmp_id: u32,
 }
 
 impl<'a> JsEmitter<'a> {
@@ -306,14 +309,19 @@ impl<'a> JsEmitter<'a> {
                 let _ = write!(self.out, "const {lim} = ");
                 self.emit_expr(&cf.limit);
                 self.out.push_str(";\n");
+                let saved_slabs = self.slab_views.len();
                 for &bref in &cf.cert.hoisted_bufs {
+                    let bty = match bref {
+                        BufRef::Local(l) => self.func.locals[l.0 as usize].ty,
+                        BufRef::Global(g) => self.module.globals[g.0 as usize].ty,
+                    };
+                    let bname = match bref {
+                        BufRef::Local(l) => js_local_name(self.func, l),
+                        BufRef::Global(g) => self.module.globals[g.0 as usize].name.clone(),
+                    };
                     let need_guard = cf.limit_buf != Some(bref) || cf.inclusive;
                     if need_guard {
                         self.used.trap = true;
-                        let bname = match bref {
-                            BufRef::Local(l) => js_local_name(self.func, l),
-                            BufRef::Global(g) => self.module.globals[g.0 as usize].name.clone(),
-                        };
                         self.write_indent();
                         if cf.inclusive {
                             let _ = writeln!(
@@ -327,16 +335,35 @@ impl<'a> JsEmitter<'a> {
                             );
                         }
                     }
+                    if matches!(bty, Ty::SlabView(_)) && !self.slab_views.iter().any(|(k, ..)| *k == bref) {
+                        self.tmp_id += 1;
+                        let id = self.tmp_id;
+                        let vf64 = format!("__sf64_{id}");
+                        let vi32 = format!("__si32_{id}");
+                        let vu32 = format!("__su32_{id}");
+                        let vdir = format!("__sdir_{id}");
+                        self.write_indent();
+                        let _ = writeln!(
+                            self.out,
+                            "const {vf64} = {bname}._f64, {vi32} = {bname}._i32, {vu32} = {bname}._u32, {vdir} = {bname}._dir;"
+                        );
+                        self.slab_views.push((bref, vf64, vi32, vu32, vdir));
+                    }
                 }
                 self.write_indent();
                 let _ = write!(self.out, "for (let {iv} = ");
                 self.emit_expr(&cf.init);
-                let _ = writeln!(self.out, "; {iv} {cmp} {lim}; {iv} += {}) {{", cf.step);
+                if cf.step == 1 {
+                    let _ = writeln!(self.out, "; {iv} {cmp} {lim}; {iv}++) {{");
+                } else {
+                    let _ = writeln!(self.out, "; {iv} {cmp} {lim}; {iv} += {}) {{", cf.step);
+                }
                 self.indent += 1;
                 self.emit_stmts(&cf.body);
                 self.indent -= 1;
                 self.write_indent();
                 self.out.push_str("}\n");
+                self.slab_views.truncate(saved_slabs);
             }
             Stmt::SwitchUnion {
                 scrutinee,
@@ -521,11 +548,13 @@ impl<'a> JsEmitter<'a> {
                 self.out.push(')');
             }
             ExprKind::Cast { to, arg } => match (*to, arg.ty) {
+                (Ty::I32, Ty::I32) => self.emit_expr(arg),
                 (Ty::I32, _) => {
                     self.out.push_str("((");
                     self.emit_expr(arg);
                     self.out.push_str(") | 0)");
                 }
+                (Ty::U32, Ty::U32) => self.emit_expr(arg),
                 (Ty::U32, _) => {
                     self.out.push_str("((");
                     self.emit_expr(arg);
@@ -645,12 +674,14 @@ impl<'a> JsEmitter<'a> {
                     self.emit_expr(index);
                     self.out.push(']');
                 } else {
-                    self.used.checked_get = true;
-                    self.out.push_str("__ibxGet(");
+                    // Zero-call inline bounds check: TypedArray/BytesView/ValueArray elements are never null/undefined,
+                    // while OOB reads evaluate to `undefined` and trigger `?? __ibxTrap(...)`.
+                    self.used.trap = true;
+                    self.out.push('(');
                     self.emit_expr(buf);
-                    self.out.push_str(", ");
+                    self.out.push('[');
                     self.emit_expr(index);
-                    self.out.push(')');
+                    self.out.push_str("] ?? __ibxTrap(\"index out of bounds\"))");
                 }
             }
             ExprKind::LengthGet { buf } => {
@@ -664,33 +695,53 @@ impl<'a> JsEmitter<'a> {
                 field_idx,
                 ..
             } => {
-                // Zero-allocation direct TypedArray load over the IBSL v1 ArrayBuffer!
+                // Zero-allocation direct TypedArray load over the IBSL v1 ArrayBuffer (hoisted in counted loops)!
                 let sdef = self.module.types.struct_def(*struct_id);
                 let fdef = &sdef.fields[*field_idx];
                 let stride = sdef.slab_stride.unwrap_or(8);
                 let foff = fdef.slab_offset;
+                let hoisted = match slab.kind {
+                    ExprKind::Local(l) => self.slab_views.iter().rev().find(|(k, ..)| *k == BufRef::Local(l)).cloned(),
+                    ExprKind::Global(g) => self.slab_views.iter().rev().find(|(k, ..)| *k == BufRef::Global(g)).cloned(),
+                    _ => None,
+                };
                 match fdef.ty {
                     Ty::F64 => {
                         let s64 = stride / 8;
                         let o64 = foff / 8;
-                        self.emit_expr(slab);
-                        self.out.push_str("._f64[");
+                        if let Some((_, vf64, ..)) = hoisted {
+                            self.out.push_str(&vf64);
+                            self.out.push('[');
+                        } else {
+                            self.emit_expr(slab);
+                            self.out.push_str("._f64[");
+                        }
                         self.emit_slab_offset(index, s64, o64);
                         self.out.push(']');
                     }
                     Ty::I32 => {
                         let s32 = stride / 4;
                         let o32 = foff / 4;
-                        self.emit_expr(slab);
-                        self.out.push_str("._i32[");
+                        if let Some((_, _, vi32, ..)) = hoisted {
+                            self.out.push_str(&vi32);
+                            self.out.push('[');
+                        } else {
+                            self.emit_expr(slab);
+                            self.out.push_str("._i32[");
+                        }
                         self.emit_slab_offset(index, s32, o32);
                         self.out.push(']');
                     }
                     Ty::U32 => {
                         let s32 = stride / 4;
                         let o32 = foff / 4;
-                        self.emit_expr(slab);
-                        self.out.push_str("._u32[");
+                        if let Some((_, _, _, vu32, _)) = hoisted {
+                            self.out.push_str(&vu32);
+                            self.out.push('[');
+                        } else {
+                            self.emit_expr(slab);
+                            self.out.push_str("._u32[");
+                        }
                         self.emit_slab_offset(index, s32, o32);
                         self.out.push(']');
                     }
@@ -698,8 +749,13 @@ impl<'a> JsEmitter<'a> {
                         let s32 = stride / 4;
                         let o32 = foff / 4;
                         self.out.push('(');
-                        self.emit_expr(slab);
-                        self.out.push_str("._u32[");
+                        if let Some((_, _, _, vu32, _)) = hoisted {
+                            self.out.push_str(&vu32);
+                            self.out.push('[');
+                        } else {
+                            self.emit_expr(slab);
+                            self.out.push_str("._u32[");
+                        }
                         self.emit_slab_offset(index, s32, o32);
                         self.out.push_str("] !== 0)");
                     }
@@ -707,8 +763,18 @@ impl<'a> JsEmitter<'a> {
                 }
             }
             ExprKind::SlabRowRev { slab, index, .. } => {
-                self.emit_expr(slab);
-                self.out.push_str("._dir[(");
+                let hoisted = match slab.kind {
+                    ExprKind::Local(l) => self.slab_views.iter().rev().find(|(k, ..)| *k == BufRef::Local(l)).cloned(),
+                    ExprKind::Global(g) => self.slab_views.iter().rev().find(|(k, ..)| *k == BufRef::Global(g)).cloned(),
+                    _ => None,
+                };
+                if let Some((_, _, _, _, vdir)) = hoisted {
+                    self.out.push_str(&vdir);
+                    self.out.push_str("[(");
+                } else {
+                    self.emit_expr(slab);
+                    self.out.push_str("._dir[(");
+                }
                 self.emit_expr(index);
                 self.out.push_str(") * 6 + 2]");
             }

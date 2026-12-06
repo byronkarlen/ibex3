@@ -86,4 +86,8 @@ pub fn ibex_ts_prelude() -> &'static str {
 }
 
 #[cfg(test)]
+mod fuzz_diff;
+#[cfg(test)]
+mod seam_bridge_test;
+#[cfg(test)]
 mod tests;

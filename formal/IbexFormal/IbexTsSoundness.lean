@@ -1,0 +1,166 @@
+/-
+  Machine-checked Lean 4 soundness proofs for Ibex TS abstract `TypedIR` certificates
+  (`LLP 0017` Phase 3 & `LLP 0017.001` Stage 2):
+    1. `bounds_eliminated_lt_sound` / `bounds_eliminated_le_sound`:
+       hoisted pre-loop guard implies every loop iteration index is strictly in `0..buf_len`.
+    2. `no_alloc_fixed_point_sound`:
+       transitive call-graph closure soundness (`may_alloc f = false` implies every reachable
+       callee has `direct_alloc = false`).
+    3. `entry_exclusivity_disjoint_bytes` & `entry_exclusivity_elements_disjoint`:
+       entry byte-range exclusivity check rules out byte overlap across same-type and
+       mixed-type (`Float64Array` / `Uint32Array`) buffer views, justifying C11 `restrict`
+       and eliminating strict-aliasing (TBAA) UB.
+    4. `slab_at_field_in_bounds`:
+       validated `IBSL` v1 `SlabView` field offset loads stay within `row_count * stride`.
+
+  Zero `sorry`, zero custom axioms.
+
+  @ref LLP 0017.001#stage-2--conditional-post-gate-checkpoint — TypedIR Lean 4 proofs
+-/
+
+namespace IbexFormal.IbexTs
+
+/-- Theorem 1a: For any counted `for (iv = init; iv < lim; iv += step)` loop with
+    `init ≥ 0`, `step > 0`, and hoisted pre-loop guard `lim ≤ buf_len`,
+    every iteration `k` satisfying the loop guard accesses an in-bounds index `0 ≤ iv < buf_len`. -/
+theorem bounds_eliminated_lt_sound
+    (init lim step buf_len : Int) (k : Nat)
+    (h_init : 0 ≤ init)
+    (h_step : 0 < step)
+    (h_guard : lim ≤ buf_len)
+    (h_cond : init + (k : Int) * step < lim) :
+    0 ≤ init + (k : Int) * step ∧ init + (k : Int) * step < buf_len := by
+  have hk : (0 : Int) ≤ (k : Int) := Int.natCast_nonneg k
+  have hprod : 0 ≤ (k : Int) * step := Int.mul_nonneg hk (Int.le_of_lt h_step)
+  exact ⟨by omega, by omega⟩
+
+/-- Theorem 1b: Inclusive counted loop `for (iv = init; iv ≤ lim; iv += step)` with
+    hoisted pre-loop guard `lim + 1 ≤ buf_len` implies `0 ≤ iv < buf_len`. -/
+theorem bounds_eliminated_le_sound
+    (init lim step buf_len : Int) (k : Nat)
+    (h_init : 0 ≤ init)
+    (h_step : 0 < step)
+    (h_guard : lim + 1 ≤ buf_len)
+    (h_cond : init + (k : Int) * step ≤ lim) :
+    0 ≤ init + (k : Int) * step ∧ init + (k : Int) * step < buf_len := by
+  have hk : (0 : Int) ≤ (k : Int) := Int.natCast_nonneg k
+  have hprod : 0 ≤ (k : Int) * step := Int.mul_nonneg hk (Int.le_of_lt h_step)
+  exact ⟨by omega, by omega⟩
+
+/-- Call-graph reachability relation over a finite module of `n` functions. -/
+inductive Reachable {n : Nat} (callees : Fin n → List (Fin n)) : Fin n → Fin n → Prop where
+  | refl (f : Fin n) : Reachable callees f f
+  | step {f g h : Fin n} : g ∈ callees f → Reachable callees g h → Reachable callees f h
+
+/-- A `may_alloc` assignment is a valid fixed point of `certify.rs` Step 1 iff it contains
+    every direct allocator and is closed backwards along direct call edges. -/
+def ValidAllocFixedPoint {n : Nat}
+    (direct_alloc : Fin n → Bool)
+    (callees : Fin n → List (Fin n))
+    (may_alloc : Fin n → Bool) : Prop :=
+  (∀ f, direct_alloc f = true → may_alloc f = true) ∧
+  (∀ f g, g ∈ callees f → may_alloc g = true → may_alloc f = true)
+
+/-- Helper: if `may_alloc f = false` at a valid fixed point, every reachable callee also has
+    `may_alloc h = false`. -/
+theorem no_alloc_propagates {n : Nat}
+    {direct_alloc : Fin n → Bool}
+    {callees : Fin n → List (Fin n)}
+    {may_alloc : Fin n → Bool}
+    (hfp : ValidAllocFixedPoint direct_alloc callees may_alloc)
+    {f h : Fin n} (hreach : Reachable callees f h)
+    (hno : may_alloc f = false) :
+    may_alloc h = false := by
+  induction hreach with
+  | refl => exact hno
+  | step hmem _ ih =>
+    apply ih
+    cases hmg : may_alloc _ with
+    | false => rfl
+    | true =>
+      have hmf := hfp.2 _ _ hmem hmg
+      rw [hno] at hmf
+      contradiction
+
+/-- Theorem 2: Transitive `no-alloc` call-graph closure soundness (`certify.rs` Step 1).
+    If an exported kernel `f` satisfies `may_alloc f = false` at a valid fixed point,
+    then NO function `h` reachable from `f` along any call chain directly allocates. -/
+theorem no_alloc_fixed_point_sound {n : Nat}
+    (direct_alloc : Fin n → Bool)
+    (callees : Fin n → List (Fin n))
+    (may_alloc : Fin n → Bool)
+    (hfp : ValidAllocFixedPoint direct_alloc callees may_alloc)
+    (f h : Fin n)
+    (hreach : Reachable callees f h)
+    (hno : may_alloc f = false) :
+    direct_alloc h = false := by
+  have hmh := no_alloc_propagates hfp hreach hno
+  cases hdh : direct_alloc h with
+  | false => rfl
+  | true =>
+    have hmt := hfp.1 h hdh
+    rw [hmh] at hmt
+    contradiction
+
+/-- Byte range `[start, stop)` of a live buffer view (TypedArray, BytesView, or SlabView). -/
+structure ByteRange where
+  start : Nat
+  stop  : Nat
+  valid : start ≤ stop
+
+/-- The entry-time `&mut` exclusivity guard emitted identically by `emit_c.rs` and `emit_js.rs`
+    (LLP 0017.001 §2.2): traps whenever `a.start < b.stop ∧ b.start < a.stop`. -/
+def ExclusivityHolds (a b : ByteRange) : Prop :=
+  ¬(a.start < b.stop ∧ b.start < a.stop)
+
+/-- Theorem 3a: Entry exclusivity implies complete byte-level disjointness. -/
+theorem entry_exclusivity_disjoint_bytes
+    (a b : ByteRange)
+    (hexcl : ExclusivityHolds a b)
+    (addr : Nat)
+    (ha : a.start ≤ addr ∧ addr < a.stop) :
+    ¬(b.start ≤ addr ∧ addr < b.stop) := by
+  intro hb
+  apply hexcl
+  exact ⟨by omega, by omega⟩
+
+/-- Theorem 3b: Any in-bounds element access in buffer `a` (element size `ea`) and any in-bounds
+    element access in buffer `b` (element size `eb`, even with a different C type such as `double`
+    vs `uint32_t`) share ZERO byte addresses when entry exclusivity holds. -/
+theorem entry_exclusivity_elements_disjoint
+    (a b : ByteRange)
+    (len_a len_b elem_a elem_b i j off_a off_b : Nat)
+    (hexcl : ExclusivityHolds a b)
+    (ha_end : a.start + len_a * elem_a ≤ a.stop)
+    (hb_end : b.start + len_b * elem_b ≤ b.stop)
+    (hi : i < len_a) (hj : j < len_b)
+    (hoa : off_a < elem_a) (hob : off_b < elem_b) :
+    a.start + i * elem_a + off_a ≠ b.start + j * elem_b + off_b := by
+  have hi1 : (i + 1) * elem_a ≤ len_a * elem_a := Nat.mul_le_mul_right elem_a hi
+  have hj1 : (j + 1) * elem_b ≤ len_b * elem_b := Nat.mul_le_mul_right elem_b hj
+  have h1 : i * elem_a + off_a < len_a * elem_a := by
+    have : (i + 1) * elem_a = i * elem_a + elem_a := Nat.succ_mul i elem_a
+    omega
+  have h2 : j * elem_b + off_b < len_b * elem_b := by
+    have : (j + 1) * elem_b = j * elem_b + elem_b := Nat.succ_mul j elem_b
+    omega
+  intro heq
+  have ha_in : a.start ≤ a.start + i * elem_a + off_a ∧ a.start + i * elem_a + off_a < a.stop := by
+    omega
+  have hb_in : b.start ≤ a.start + i * elem_a + off_a ∧ a.start + i * elem_a + off_a < b.stop := by
+    omega
+  exact entry_exclusivity_disjoint_bytes a b hexcl (a.start + i * elem_a + off_a) ha_in hb_in
+
+/-- Theorem 4: Validated `IBSL` v1 `SlabView<Row>` field access `rows + i * stride + foff`
+    of size `fsize` is strictly within `row_count * stride` whenever `i < row_count` and
+    `foff + fsize ≤ stride`. -/
+theorem slab_at_field_in_bounds
+    (row_count stride foff fsize i : Nat)
+    (hi : i < row_count)
+    (hfield : foff + fsize ≤ stride) :
+    i * stride + foff + fsize ≤ row_count * stride := by
+  have h1 : (i + 1) * stride ≤ row_count * stride := Nat.mul_le_mul_right stride hi
+  have h2 : (i + 1) * stride = i * stride + stride := Nat.succ_mul i stride
+  omega
+
+end IbexFormal.IbexTs

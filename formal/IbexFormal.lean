@@ -12,6 +12,7 @@ import IbexFormal.Gc
 import IbexFormal.CapSec
 import IbexFormal.ShapePic
 import IbexFormal.CoreIsa
+import IbexFormal.IbexTsSoundness
 
 namespace IbexFormal
 

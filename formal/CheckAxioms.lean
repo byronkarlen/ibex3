@@ -35,3 +35,10 @@ import IbexFormal
 
 #print axioms IbexFormal.CoreIsa.evalStep_safe
 #print axioms IbexFormal.CoreIsa.evalFuel_valid_never_traps_oob
+
+#print axioms IbexFormal.IbexTs.bounds_eliminated_lt_sound
+#print axioms IbexFormal.IbexTs.bounds_eliminated_le_sound
+#print axioms IbexFormal.IbexTs.no_alloc_fixed_point_sound
+#print axioms IbexFormal.IbexTs.entry_exclusivity_disjoint_bytes
+#print axioms IbexFormal.IbexTs.entry_exclusivity_elements_disjoint
+#print axioms IbexFormal.IbexTs.slab_at_field_in_bounds

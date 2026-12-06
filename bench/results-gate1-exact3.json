@@ -1,0 +1,323 @@
+{
+  "meta": {
+    "date": "2026-12-06T06:40:38.614Z",
+    "hasHermes": true
+  },
+  "workloads": {
+    "exact3-sumtree": {
+      "export_functions": [
+        {
+          "name": "buildSums",
+          "tier": "T1",
+          "exportSafe": true,
+          "excl": 1
+        },
+        {
+          "name": "setHeight",
+          "tier": "T1",
+          "exportSafe": true,
+          "excl": 0
+        },
+        {
+          "name": "prefixOffset",
+          "tier": "T0",
+          "exportSafe": true,
+          "excl": 0
+        },
+        {
+          "name": "findOffset",
+          "tier": "T0",
+          "exportSafe": true,
+          "excl": 0
+        },
+        {
+          "name": "runBurst",
+          "tier": "T1",
+          "exportSafe": true,
+          "excl": 1
+        }
+      ],
+      "js_kernel_raw_bytes": 825,
+      "js_kernel_brotli_bytes": 399,
+      "expected": "1800041",
+      "arms": {
+        "ibex-ts-native": {
+          "ms": 1.8676,
+          "wall_ms": 17.16,
+          "rss_mib": 2.23,
+          "compile_ms": 71.8,
+          "artifact_kib": 34.5,
+          "answer": "1800041"
+        },
+        "rust-opt": {
+          "ms": 1.8216,
+          "wall_ms": 17.04,
+          "rss_mib": 2.33,
+          "compile_ms": 1452.2,
+          "artifact_kib": 421.6,
+          "answer": "1800041"
+        },
+        "ibex3-aot": {
+          "ms": 31.0595,
+          "wall_ms": 223.04,
+          "rss_mib": 4.2,
+          "compile_ms": 823.1,
+          "artifact_kib": 2342.1,
+          "answer": "1800041"
+        },
+        "hermes": {
+          "ms": 22.6,
+          "wall_ms": 148.07,
+          "rss_mib": 8.38,
+          "compile_ms": 13,
+          "artifact_kib": 2.3,
+          "answer": "1800041"
+        },
+        "ibex3": {
+          "ms": 36.1664,
+          "wall_ms": 77.64,
+          "rss_mib": 4.31,
+          "compile_ms": 2.9,
+          "artifact_kib": 5,
+          "answer": "1800041"
+        },
+        "ibex-ts-ibc": {
+          "ms": 43.1941,
+          "wall_ms": 91.36,
+          "rss_mib": 4.42,
+          "compile_ms": 3.2,
+          "artifact_kib": 8.7,
+          "answer": "1800041"
+        },
+        "ibex-ts-bun": {
+          "ms": 2.4977,
+          "wall_ms": 33.87,
+          "rss_mib": 23.56,
+          "compile_ms": null,
+          "artifact_kib": 4.3,
+          "answer": "1800041"
+        },
+        "bun": {
+          "ms": 2.2933,
+          "wall_ms": 31.19,
+          "rss_mib": 26.39,
+          "compile_ms": null,
+          "artifact_kib": 2.2,
+          "answer": "1800041"
+        },
+        "ibex-ts-node": {
+          "ms": 2.2639,
+          "wall_ms": 72.78,
+          "rss_mib": 53.95,
+          "compile_ms": null,
+          "artifact_kib": 4.3,
+          "answer": "1800041"
+        },
+        "node": {
+          "ms": 2.2563,
+          "wall_ms": 74,
+          "rss_mib": 53.33,
+          "compile_ms": null,
+          "artifact_kib": 2.2,
+          "answer": "1800041"
+        }
+      }
+    },
+    "exact3-spring": {
+      "export_functions": [
+        {
+          "name": "estimateVelocity",
+          "tier": "T0",
+          "exportSafe": true,
+          "excl": 0
+        },
+        {
+          "name": "sampleSpring",
+          "tier": "T0",
+          "exportSafe": true,
+          "excl": 0
+        }
+      ],
+      "js_kernel_raw_bytes": 4133,
+      "js_kernel_brotli_bytes": 1164,
+      "expected": "113431",
+      "arms": {
+        "ibex-ts-native": {
+          "ms": 0.5406,
+          "wall_ms": 7.6,
+          "rss_mib": 1.91,
+          "compile_ms": 80.7,
+          "artifact_kib": 33.6,
+          "answer": "113431"
+        },
+        "rust-opt": {
+          "ms": 0.5809,
+          "wall_ms": 8.08,
+          "rss_mib": 1.97,
+          "compile_ms": 1512.3,
+          "artifact_kib": 422.8,
+          "answer": "113431"
+        },
+        "ibex3-aot": {
+          "ms": 17.7442,
+          "wall_ms": 129.57,
+          "rss_mib": 4.02,
+          "compile_ms": 1297.4,
+          "artifact_kib": 2390.5,
+          "answer": "113431"
+        },
+        "hermes": {
+          "ms": 8.8,
+          "wall_ms": 59.71,
+          "rss_mib": 8.05,
+          "compile_ms": 4.9,
+          "artifact_kib": 2.9,
+          "answer": "113431"
+        },
+        "ibex3": {
+          "ms": 15.5979,
+          "wall_ms": 36.3,
+          "rss_mib": 4.03,
+          "compile_ms": 2.7,
+          "artifact_kib": 5.9,
+          "answer": "113431"
+        },
+        "ibex-ts-ibc": {
+          "ms": 21.2421,
+          "wall_ms": 47.74,
+          "rss_mib": 4.08,
+          "compile_ms": 3,
+          "artifact_kib": 7.3,
+          "answer": "113431"
+        },
+        "ibex-ts-bun": {
+          "ms": 0.9056,
+          "wall_ms": 21.24,
+          "rss_mib": 21.58,
+          "compile_ms": null,
+          "artifact_kib": 5.1,
+          "answer": "113431"
+        },
+        "bun": {
+          "ms": 0.8991,
+          "wall_ms": 20.87,
+          "rss_mib": 22.59,
+          "compile_ms": null,
+          "artifact_kib": 3.2,
+          "answer": "113431"
+        },
+        "ibex-ts-node": {
+          "ms": 1.2411,
+          "wall_ms": 72.83,
+          "rss_mib": 52.97,
+          "compile_ms": null,
+          "artifact_kib": 5.1,
+          "answer": "113431"
+        },
+        "node": {
+          "ms": 1.1538,
+          "wall_ms": 65.4,
+          "rss_mib": 52.81,
+          "compile_ms": null,
+          "artifact_kib": 3.2,
+          "answer": "113431"
+        }
+      }
+    },
+    "exact3-pair-b": {
+      "export_functions": [
+        {
+          "name": "filterFeed",
+          "tier": "T1",
+          "exportSafe": true,
+          "excl": 1
+        }
+      ],
+      "js_kernel_raw_bytes": 2551,
+      "js_kernel_brotli_bytes": 807,
+      "expected": "16600",
+      "arms": {
+        "ibex-ts-native": {
+          "ms": 0.1312,
+          "wall_ms": 4.74,
+          "rss_mib": 2.3,
+          "compile_ms": 67.5,
+          "artifact_kib": 33.9,
+          "answer": "16600"
+        },
+        "rust-opt": {
+          "ms": 0.0917,
+          "wall_ms": 4.92,
+          "rss_mib": 2.41,
+          "compile_ms": 1490.7,
+          "artifact_kib": 421.7,
+          "answer": "16600"
+        },
+        "ibex3-aot": {
+          "ms": 3.5534,
+          "wall_ms": 34,
+          "rss_mib": 4.33,
+          "compile_ms": 1711.6,
+          "artifact_kib": 2374.2,
+          "answer": "16600"
+        },
+        "hermes": {
+          "ms": 5.2,
+          "wall_ms": 45.01,
+          "rss_mib": 8.5,
+          "compile_ms": 7,
+          "artifact_kib": 1.8,
+          "answer": "16600"
+        },
+        "ibex3": {
+          "ms": 5.6737,
+          "wall_ms": 19.87,
+          "rss_mib": 4.41,
+          "compile_ms": 4.2,
+          "artifact_kib": 4.7,
+          "answer": "16600"
+        },
+        "ibex-ts-ibc": {
+          "ms": 6.1161,
+          "wall_ms": 32.72,
+          "rss_mib": 4.53,
+          "compile_ms": 5.1,
+          "artifact_kib": 10.7,
+          "answer": "16600"
+        },
+        "ibex-ts-bun": {
+          "ms": 0.4714,
+          "wall_ms": 28.19,
+          "rss_mib": 23.81,
+          "compile_ms": null,
+          "artifact_kib": 4.8,
+          "answer": "16600"
+        },
+        "bun": {
+          "ms": 0.5384,
+          "wall_ms": 25.47,
+          "rss_mib": 22.45,
+          "compile_ms": null,
+          "artifact_kib": 1.8,
+          "answer": "16600"
+        },
+        "ibex-ts-node": {
+          "ms": 0.7013,
+          "wall_ms": 89.06,
+          "rss_mib": 52.05,
+          "compile_ms": null,
+          "artifact_kib": 4.8,
+          "answer": "16600"
+        },
+        "node": {
+          "ms": 0.5004,
+          "wall_ms": 80.85,
+          "rss_mib": 50.42,
+          "compile_ms": null,
+          "artifact_kib": 1.8,
+          "answer": "16600"
+        }
+      }
+    }
+  }
+}
