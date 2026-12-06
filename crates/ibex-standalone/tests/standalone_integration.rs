@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `ibex-standalone` (`LLP 0016`):
+//! End-to-end integration tests for `ibex-standalone` (`LLP 0019`):
 //! - Unified single-threaded `EventLoop` (real timers, `clearTimeout`, `.unref()`, async `spawn`)
 //! - Tier 1 `fs` (faithful `err.code`, `mkdtempSync`, `readdirSync` `withFileTypes`/`recursive`, streams)
 //! - `node:readline`, `node:querystring`, `node:assert.deepStrictEqual`, `node:zlib`, `node:crypto`

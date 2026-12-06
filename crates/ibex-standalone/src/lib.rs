@@ -2,7 +2,7 @@
 //!
 //! Links **0 bytes** into `ibex-vm`, `ibex-cli`, `ibex-web-core`, or `ibex-aot-rt`.
 //!
-//! @ref LLP 0016#3-target-architecture-prebuilt-ibc-stubs--bundler-frontend — prebuilt stub + trailer packager
+//! @ref LLP 0019#3-target-architecture-prebuilt-ibc-stubs--bundler-frontend — prebuilt stub + trailer packager
 
 #[cfg(feature = "builder")]
 pub mod bundler;

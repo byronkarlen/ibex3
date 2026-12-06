@@ -1,4 +1,4 @@
-//! Process, stdio, TTY, OS info, and sync/async `child_process` host ops (`LLP 0016`).
+//! Process, stdio, TTY, OS info, and sync/async `child_process` host ops (`LLP 0019`).
 
 use super::event_loop::{ChildControl, HostEvent};
 use super::{

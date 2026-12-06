@@ -1,5 +1,5 @@
 //! Zero-`bun` multi-file TypeScript/ESM/JSON native compiler backed by `ibex-compile`'s
-//! Oxc-based [`ModuleResolver`] (`LLP 0016`, `LLP 0016.001`).
+//! Oxc-based [`ModuleResolver`] (`LLP 0019`, `LLP 0019.001`).
 //!
 //! Resolves relative (`./`, `../`), absolute (`/`), and Tier 1 `node:*` imports natively in Rust
 //! with zero subprocesses. Bare npm package specifiers signal a clean fallback to `Bun.build`
@@ -367,7 +367,7 @@ pub fn compile_entry_native(
 
 fn format_unsupported(list: &[String]) -> String {
     let mut msg = String::from(
-        "ibex-build: unsupported Node built-in(s) imported (fail-closed per LLP 0016):\n",
+        "ibex-build: unsupported Node built-in(s) imported (fail-closed per LLP 0019):\n",
     );
     for u in list {
         msg.push_str(&format!("  - {u}\n"));

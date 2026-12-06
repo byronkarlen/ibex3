@@ -1,4 +1,4 @@
-//! Build-time AOT `.ibc` compilation for `ibex-standalone`'s modular Tier 1 CLI shims (`LLP 0016`).
+//! Build-time AOT `.ibc` compilation for `ibex-standalone`'s modular Tier 1 CLI shims (`LLP 0019`).
 //!
 //! Compiles modular JS shims into `$OUT_DIR/*.ibc` at `cargo build` time so `ibex-stub` links
 //! zero Oxc / `ibex-compile` code and pays 0 bytes for disabled feature shims.

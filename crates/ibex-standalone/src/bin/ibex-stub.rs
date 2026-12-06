@@ -1,4 +1,4 @@
-//! `ibex-stub` — tiny prebuilt standalone CLI runtime stub (`LLP 0016`).
+//! `ibex-stub` — tiny prebuilt standalone CLI runtime stub (`LLP 0019`).
 //!
 //! Zero parser or compiler linked (`0 bytes` of Oxc / `ibex-compile`).
 //! Driven by the unified single-threaded `EventLoop` (real timers, live streaming `stdin`,

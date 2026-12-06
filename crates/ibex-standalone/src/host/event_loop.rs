@@ -1,4 +1,4 @@
-//! Unified single-threaded `EventLoop` for `ibex-standalone` (`LLP 0016`).
+//! Unified single-threaded `EventLoop` for `ibex-standalone` (`LLP 0019`).
 //!
 //! Zero `tokio` / `mio` bytes in the default `cli` stub:
 //! - Monotonic timer min-heap (`setTimeout`/`setInterval`/`setImmediate`, `.ref()`/`.unref()`).

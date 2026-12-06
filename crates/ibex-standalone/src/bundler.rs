@@ -1,5 +1,5 @@
 //! Reusable TypeScript/JS bundler & profile auto-detector for `ibex-build` and embedders
-//! such as `exact tui build` (`LLP 0016`, `LLP 0016.001`).
+//! such as `exact tui build` (`LLP 0019`, `LLP 0019.001`).
 
 use crate::SUPPORTED_NODE_BUILTINS;
 use crate::native_resolver::{NativeCompileResult, compile_entry_native};
@@ -422,7 +422,7 @@ fn try_bundle_native_single_file(entry: &Path) -> Result<Option<(String, Vec<Str
 
     if !unsupported.is_empty() {
         let mut msg = String::from(
-            "ibex-build: unsupported Node built-in(s) imported (fail-closed per LLP 0016):\n",
+            "ibex-build: unsupported Node built-in(s) imported (fail-closed per LLP 0019):\n",
         );
         for u in unsupported {
             msg.push_str(&format!("  - {u}\n"));
@@ -584,7 +584,7 @@ const res = await Bun.build({{
 }});
 
 if (unsupported.length > 0) {{
-  console.error("ibex-build: unsupported Node built-in(s) imported (fail-closed per LLP 0016):");
+  console.error("ibex-build: unsupported Node built-in(s) imported (fail-closed per LLP 0019):");
   for (const u of unsupported) console.error("  - " + u);
   process.exit(3);
 }}

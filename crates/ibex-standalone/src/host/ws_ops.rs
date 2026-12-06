@@ -1,4 +1,4 @@
-//! Feature-gated `+net` WebSocket client wired to `ibex-web-core/websocket` (`LLP 0016`).
+//! Feature-gated `+net` WebSocket client wired to `ibex-web-core/websocket` (`LLP 0019`).
 //!
 //! Runs on the same lazily-spawned `tokio` (`current_thread`) network thread as `fetch()`,
 //! posting `WsEvent`s into the single-threaded VM `EventLoop`.

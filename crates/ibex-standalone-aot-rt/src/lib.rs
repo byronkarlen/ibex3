@@ -1,5 +1,5 @@
 //! Static library runtime (`libibex_standalone_aot_rt.a`) linked into standalone native C11 AOT
-//! CLI binaries produced by `ibex-build --aot` (`LLP 0016` Phase 2).
+//! CLI binaries produced by `ibex-build --aot` (`LLP 0019` Phase 2).
 //!
 //! Anchors `ibex_standalone_aot_main` and all `ibex_slow_*` / `ibex_aot_dispatch_interpreted`
 //! symbols so LTO preserves every C-ABI entry point required by generated AOT C11 modules.

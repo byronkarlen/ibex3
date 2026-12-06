@@ -1,5 +1,5 @@
 // Feature-gated Tier 1/opt-in modules: `node:zlib` (over flate2) and `node:crypto` (pure Rust).
-// Compiled into stub ONLY when `zlib` or `crypto` feature is enabled (`LLP 0016`).
+// Compiled into stub ONLY when `zlib` or `crypto` feature is enabled (`LLP 0019`).
 
 export function init(host, handle) {
   const { Buffer, modules } = handle._ctx;

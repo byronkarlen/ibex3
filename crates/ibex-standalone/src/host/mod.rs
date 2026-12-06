@@ -1,4 +1,4 @@
-//! Modular Tier 1 + opt-in CLI host for `ibex-stub` (`LLP 0016`).
+//! Modular Tier 1 + opt-in CLI host for `ibex-stub` (`LLP 0019`).
 //!
 //! Organizes host operations into pay-for-what-you-use feature modules:
 //! - Always in `cli`: `event_loop`, `proc_ops`, `fs_ops`
@@ -49,9 +49,9 @@ pub type ExitHook = Arc<dyn Fn(i32) + Send + Sync>;
 pub type InvalidateHook = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
 /// Configuration for embedding `ibex-standalone` inside a parent host that owns the OS
-/// terminal, signals, and outer poll loop (e.g., `exact-tui-stub`, `LLP 0016.001`).
+/// terminal, signals, and outer poll loop (e.g., `exact-tui-stub`, `LLP 0019.001`).
 ///
-/// @ref LLP 0016.001#31-process--tty-ownership-exact-terminal-is-sole-owner — embedded host mode
+/// @ref LLP 0019.001#31-process--tty-ownership-exact-terminal-is-sole-owner — embedded host mode
 #[derive(Clone, Default)]
 pub struct EmbeddedHostConfig {
     /// Allow spawning the fd-0 stdin reader thread (`false` when parent owns TTY;
@@ -209,7 +209,7 @@ impl CliHostHandle {
     }
 
     /// Drive one non-blocking (or bounded-wait) pump of timers, microtasks, and queued
-    /// `HostEvent`s for an embedder-owned worker thread (`LLP 0016.001`).
+    /// `HostEvent`s for an embedder-owned worker thread (`LLP 0019.001`).
     ///
     /// Returns `Ok(true)` if any timer, microtask, or event was processed.
     pub fn pump_once(&self, vm: &mut Vm, wait: Option<Duration>) -> Result<bool, VmError> {
@@ -295,7 +295,7 @@ pub fn attach_restored_cli_host(vm: &mut Vm, argv: Vec<String>) -> Result<CliHos
     attach_restored_cli_host_inner(vm, argv, None)
 }
 
-/// Re-bind a restored `IBS0` VM inside an embedded parent host (`LLP 0016.001`).
+/// Re-bind a restored `IBS0` VM inside an embedded parent host (`LLP 0019.001`).
 pub fn attach_restored_cli_host_embedded(
     vm: &mut Vm,
     argv: Vec<String>,
@@ -424,7 +424,7 @@ pub fn install_cli_host_with_profile(
 }
 
 /// Install `ibex-standalone` CLI host in embedded mode inside a parent host that owns the
-/// OS terminal, signals, and outer event loop (`LLP 0016.001`).
+/// OS terminal, signals, and outer event loop (`LLP 0019.001`).
 pub fn install_cli_host_embedded(
     vm: &mut Vm,
     argv: Vec<String>,

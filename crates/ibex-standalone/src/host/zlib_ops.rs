@@ -1,4 +1,4 @@
-//! Feature-gated `node:zlib` host operations over already-linked `flate2` (`LLP 0016`).
+//! Feature-gated `node:zlib` host operations over already-linked `flate2` (`LLP 0019`).
 
 use super::{alloc_u8_array, extract_bytes, throw_io};
 use flate2::Compression;

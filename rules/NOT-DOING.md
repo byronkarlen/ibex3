@@ -18,7 +18,7 @@ without JSON serialization. Everything not required by that does not exist.
   Hermes/JSI shims or legacy Ibex runtime APIs.
 - **A full Node or Bun server runtime, package manager, or N-API host.** ibex3 is an embeddable
   VM for Exact3, not a drop-in Express/Next.js server runtime, bundler, or package manager.
-  *(Scope trade, 2026-12-06, LLP 0016: carved out an opt-in leaf crate `crates/ibex-standalone`
+  *(Scope trade, 2026-12-06, LLP 0019: carved out an opt-in leaf crate `crates/ibex-standalone`
   for prebuilt `.ibc` single-file TypeScript CLI packaging over a minimal Tier 1 CLI subset,
   linking 0 bytes into `ibex-vm`/`ibex-cli`; in exchange, Tier 2 server networking
   `node:http`/`https`/`net`/`tls`/`dns`/`AsyncLocalStorage`, N-API addons, and default per-app

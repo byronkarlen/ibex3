@@ -1,5 +1,5 @@
 //! Self-contained executable trailer format (`IBEXBIN1`) for appending `.ibc` bytecode to a
-//! prebuilt `ibex-stub` binary (`LLP 0016`).
+//! prebuilt `ibex-stub` binary (`LLP 0019`).
 //!
 //! Layout at end of executable:
 //! ```text
@@ -14,7 +14,7 @@
 //! ]
 //! ```
 //!
-//! @ref LLP 0016#31-build--packaging-pipeline — prebuilt stub trailer format
+//! @ref LLP 0019#31-build--packaging-pipeline — prebuilt stub trailer format
 
 use crate::vfs::EmbeddedVfs;
 use flate2::Compression;

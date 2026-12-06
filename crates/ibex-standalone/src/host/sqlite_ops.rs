@@ -1,4 +1,4 @@
-//! Opt-in synchronous SQLite host operations (`node:sqlite` `DatabaseSync`, `LLP 0016`).
+//! Opt-in synchronous SQLite host operations (`node:sqlite` `DatabaseSync`, `LLP 0019`).
 //!
 //! Compiled ONLY when the `sqlite` Cargo feature is enabled (`0 bytes` in `ibex-stub-cli`,
 //! `ibex-stub-crypto`, `ibex-stub-net`, `ibex-vm`, and `ibex-cli`).

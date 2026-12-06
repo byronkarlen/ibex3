@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the three stripped `release-size` prebuilt stubs (`cli`, `crypto`, `net`)
-# plus the `ibex-build` packager (`LLP 0016`).
+# plus the `ibex-build` packager (`LLP 0019`).
 set -euo pipefail
 
 echo "Building ibex-stub-cli (web-fetch, zlib)..."

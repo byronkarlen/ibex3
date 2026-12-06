@@ -1,4 +1,4 @@
-# LLP 0016: Standalone Single-File TypeScript CLI Runtime (Prebuilt `.ibc` Stubs & Opt-In AOT)
+# LLP 0019: Standalone Single-File TypeScript CLI Runtime (Prebuilt `.ibc` Stubs & Opt-In AOT)
 
 **Type:** RFC
 **Status:** Active (Implemented and verified in opt-in workspace leaf crate `crates/ibex-standalone` per human approval on Fork 1B with explicit `rules/NOT-DOING.md` scope trade; 0 bytes in `ibex-vm`/`ibex-cli`)
@@ -6,7 +6,7 @@
 **Author:** Charlie Cheever
 **Implementer:** Antigravity / Charlie Cheever
 **Date:** 2026-12-05
-**Revised:** 2026-12-06 (Major architectural pivot after unanimous 5/5 blind Pass 1 panel review by Neon `gemini-4-neon-xhigh`, Fable `claude-fable xhigh`, Astra `gpt-6.2-astra max`, Opus `claude-opus xhigh`, and Grok `grok-4.7 xhigh` — see `llp/reviews/0016-aot-standalone-runtime.{neon,fable,astra,opus,grok}.md`: pivoted default release packaging from per-app Clang C11 AOT + per-module Rust `staticlib` DCE to **3–4 explicit prebuilt per-target runtime profile stubs + appended `.ibc` (+ optional `IBS0` snapshot)** with `--aot` / `--aot-select` strictly opt-in; decoupled Wedge 1 standalone CLIs from Wedge 2 capability sandboxes which already ship on `ibex-agent` (`LLP 0014.002`); cut Tier 2 server networking (`node:http`/`https`/`net`/`tls`/`dns`/`AsyncLocalStorage`) from the roadmap; fronted `ibex-compile` with a production JS/TS bundler (`rolldown`/`esbuild`/`bun build`) to handle `node_modules` resolution, CJS lowering, and statement-level tree-shaking; re-baselined binary sizes and boot numbers to current `main` PGO/size builds and added closest small-runtime rivals (`LLRT`, `Static Hermes`, `QuickJS`, `Javy`); replaced the "zero bleed" claim with an explicit upstream-change ledger; and inserted a mandatory **Phase −1 npm compatibility & size census** before any runtime code is written.)
+**Revised:** 2026-12-06 (Major architectural pivot after unanimous 5/5 blind Pass 1 panel review by Neon `gemini-4-neon-xhigh`, Fable `claude-fable xhigh`, Astra `gpt-6.2-astra max`, Opus `claude-opus xhigh`, and Grok `grok-4.7 xhigh` — see `llp/reviews/0019-aot-standalone-runtime.{neon,fable,astra,opus,grok}.md`: pivoted default release packaging from per-app Clang C11 AOT + per-module Rust `staticlib` DCE to **3–4 explicit prebuilt per-target runtime profile stubs + appended `.ibc` (+ optional `IBS0` snapshot)** with `--aot` / `--aot-select` strictly opt-in; decoupled Wedge 1 standalone CLIs from Wedge 2 capability sandboxes which already ship on `ibex-agent` (`LLP 0014.002`); cut Tier 2 server networking (`node:http`/`https`/`net`/`tls`/`dns`/`AsyncLocalStorage`) from the roadmap; fronted `ibex-compile` with a production JS/TS bundler (`rolldown`/`esbuild`/`bun build`) to handle `node_modules` resolution, CJS lowering, and statement-level tree-shaking; re-baselined binary sizes and boot numbers to current `main` PGO/size builds and added closest small-runtime rivals (`LLRT`, `Static Hermes`, `QuickJS`, `Javy`); replaced the "zero bleed" claim with an explicit upstream-change ledger; and inserted a mandatory **Phase −1 npm compatibility & size census** before any runtime code is written.)
 **Related:** LLP 0000, LLP 0004, LLP 0005.004, LLP 0005.005, LLP 0005.006, LLP 0006.002, LLP 0006.004, LLP 0006.005, LLP 0010, LLP 0012, LLP 0013, LLP 0014
 
 ---
@@ -27,14 +27,14 @@ After a five-seat, four-family blind panel review (`Neon`, `Fable`, `Astra`, `Op
 |---|---|---|
 | Default `ibex build --release` to C11 AOT (`ibex-aot` + `clang -O3`) | **5/5 rejected.** `.ibc` beats AOT on cold boot, `j3-json-1m`, and `j6-marked`; AOT still embeds `.ibc` (strictly larger) and forces Clang + cross-sysroots onto every user. | **Prebuilt per-target runtime stubs + appended `.ibc`** (+ optional `IBS0` snapshot) by default (`< 300 ms` builds, trivial cross-compile). `--aot` / `--aot-select` opt-in only (`LLP 0005.006`). |
 | Link per-app `ibex-std-*` Rust `staticlib`s via import-driven DCE | **4/5 rejected.** Multiple Rust `staticlib`s cannot link in Clang (duplicate `std`/allocator/shared deps), and npm libraries access `Buffer`/`process`/`fetch` as ambient globals without static imports. | **3–4 explicit prebuilt profile flavors** (`core`, `cli`, `net`, `full`) verified via `.ibc` `requires ⊆ profile` (`LLP 0006.004` §6). |
-| Serve both ambient Node CLIs (Wedge 1) and `grants.json` sandboxes (Wedge 2) in one runtime | **5/5 rejected.** Wedge 2 already ships as `ibex-agent` (`LLP 0014.002`). Blocking CLI syscalls (`readFileSync`, `spawnSync`) break cooperative fuel/interrupts/replay; ambient npm clashes with `grants.json`. | **Strict product separation:** Wedge 2 stays on `ibex-agent` + `ibex-web-core` (zero `node:*`, async-only, OS-confined workers). LLP 0016 targets **Wedge 1 trusted CLIs only**. |
+| Serve both ambient Node CLIs (Wedge 1) and `grants.json` sandboxes (Wedge 2) in one runtime | **5/5 rejected.** Wedge 2 already ships as `ibex-agent` (`LLP 0014.002`). Blocking CLI syscalls (`readFileSync`, `spawnSync`) break cooperative fuel/interrupts/replay; ambient npm clashes with `grants.json`. | **Strict product separation:** Wedge 2 stays on `ibex-agent` + `ibex-web-core` (zero `node:*`, async-only, OS-confined workers). LLP 0019 targets **Wedge 1 trusted CLIs only**. |
 | Fund Tier 2 (`node:http`/`net`/`tls`/`dns`/`AsyncLocalStorage`) and test a Hono proxy in Phase 0 | **4/5 rejected.** Phase 0 only supplied outbound `fetch` (not inbound HTTP serving), and `ibex3` lags Bun/Node 3×–14× on method dispatch/allocation (`m-call-method`, `m-alloc-obj4`). | **Cut Tier 2 server APIs** from the roadmap. Focus on startup/size-bound CLIs and stdio/client-`fetch` tools; only revisit HTTP serving if `edge-api-hono` RPS and Phase 1 pull justify it. |
 | "Reuse" `oxc_resolver` + multi-`.ibc` linkage in `ibex-compile` for a 1–2 week Phase 0 | **3/5 flagged missing on `main`.** `ibex-compile` has no `oxc_resolver`, no statement-level tree-shaking, a hard 65,536-function single-`.ibc` ceiling, and strict-mode-only ES2024/CJS. | **Front `ibex-compile` with `rolldown`/`esbuild`/`bun build`** (`platform: 'node'`, externalizing supported `node:*`) and run a **Phase −1 compile-only npm census** first. |
 | "Zero bleed / zero maintenance tax" on `ibex3` via Fork 1A | **5/5 flagged fiction.** Pre-1.0 crate ABI churn plus any engine work (`builtin_function_ctor` under lockdown, sloppy CJS, multi-`.ibc` AOT) still hits `ibex3`. | Keep **Fork 1A (downstream repo pinned to `ibex3` git rev)** AND maintain an explicit **Upstream Change Ledger (§6)** where every `ibex3` change stands on its own for Exact3 or takes a `NOT-DOING.md` trade. |
 
 ### Panel Decision Record (Pass 1 — 2026-12-05)
 
-Verbatim reviews in `llp/reviews/0016-aot-standalone-runtime.{neon,fable,astra,opus,grok}.md`:
+Verbatim reviews in `llp/reviews/0019-aot-standalone-runtime.{neon,fable,astra,opus,grok}.md`:
 
 | Fork | Neon (wt 1) | Fable (wt 2) | Astra (wt 3) | Opus (wt 4) | Grok (wt 5) | Settled Direction |
 |---|---|---|---|---|---|---|
@@ -254,7 +254,7 @@ All 9/9 differential checks passed byte-for-byte against `node` / `bun` (includi
 
 ### 10.1 Panel 2 Synthesis (5-Seat / 4-Family Blind Review)
 
-Verbatim reviews in `llp/reviews/0016-node-api-and-net-stack.{neon,fable,astra,opus,grok}.md`:
+Verbatim reviews in `llp/reviews/0019-node-api-and-net-stack.{neon,fable,astra,opus,grok}.md`:
 
 | Question | Neon (wt 1) | Fable (wt 2) | Astra (wt 3) | Opus (wt 4) | Grok (wt 5) | Settled Decision |
 |---|---|---|---|---|---|---|
@@ -296,7 +296,7 @@ Verbatim reviews in `llp/reviews/0016-node-api-and-net-stack.{neon,fable,astra,o
    - Implemented in `crates/ibex-standalone/src/host/sqlite_ops.rs` + `js/cli_sqlite.js` (bundled `rusqlite` `0.32`, **0 bytes** in `ibex-stub-cli`/`crypto`/`net`/`ibex-vm`/`ibex-cli`).
    - Supports `:memory:` & file DBs (`readOnly`), `exec`, `prepare` -> `run` / `get` / `all` / `iterate` with positional `?` and named `:name`/`@name`/`$name` parameters, `BLOB` (`Uint8Array`), `NULL`, `isOpen`, `close`.
    - `ibex-stub-sqlite`: **3.95 MiB** stripped (`web-fetch,zlib,crypto,net,sqlite`); `FLAG_SQLITE` fail-closed check in `ibex-stub`.
-3. **Opt-In `--aot` Native C11 CLI Tier (`LLP 0016` Phase 2):**
+3. **Opt-In `--aot` Native C11 CLI Tier (`LLP 0019` Phase 2):**
    - Added opt-in staticlib runtime `crates/ibex-standalone-aot-rt` (`libibex_standalone_aot_rt.a`) anchoring `ibex_standalone_aot_main` + `ibex_slow_*` symbols.
    - `ibex-build --aot <entry.ts> -o <bin>` lowers `.ibc` via `ibex_aot::emit_c_module_with_options` -> Clang `-O3` -> dead-stripped native Mach-O/ELF binary.
    - Measured on CPU-bound sieve+fib CLI: `ibex-build --aot` **55.0 ms** wall-clock (**1.42× faster** than `ibex` interp `78.3 ms`, beating `node` `67.8 ms`; **3.28 MiB** binary).

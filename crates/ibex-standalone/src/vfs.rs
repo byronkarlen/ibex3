@@ -1,5 +1,5 @@
 //! Embedded read-only virtual filesystem (`VFS`) packed inside standalone `IBEXBIN1` executables
-//! (`ibex-build --embed <src>[=<mount>]`, `LLP 0016` Phase 1).
+//! (`ibex-build --embed <src>[=<mount>]`, `LLP 0019` Phase 1).
 //!
 //! Default mount root is `/$ibex/<basename>`. `fs.readFileSync`, `fs.existsSync`, `fs.statSync`,
 //! `fs.readdirSync`, `fs.accessSync`, and `fs.realpathSync` transparently serve embedded files

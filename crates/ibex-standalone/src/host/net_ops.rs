@@ -1,4 +1,4 @@
-//! Feature-gated `+net` outbound `fetch()` transport (`LLP 0016`, Panel Choice `B1-tokio/hyper`).
+//! Feature-gated `+net` outbound `fetch()` transport (`LLP 0019`, Panel Choice `B1-tokio/hyper`).
 //!
 //! Architecture:
 //! - Lazily spawns ONE dedicated background `tokio` (`current_thread`) I/O thread on first

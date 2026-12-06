@@ -1,4 +1,4 @@
-//! Feature-gated pure-Rust `node:crypto` host ops (`LLP 0016`).
+//! Feature-gated pure-Rust `node:crypto` host ops (`LLP 0019`).
 //!
 //! Reuses `sha1`, `sha2`, `hmac`, `pbkdf2`, `hkdf`, and `subtle` already in `Cargo.lock`
 //! alongside `ibex-web-core`'s `subtle-crypto` tier.

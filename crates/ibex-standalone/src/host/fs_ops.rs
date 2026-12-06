@@ -1,4 +1,4 @@
-//! Tier 1 OS filesystem host operations with faithful Node `err.code` (`LLP 0016`).
+//! Tier 1 OS filesystem host operations with faithful Node `err.code` (`LLP 0019`).
 
 use super::{
     EMBEDDED_VFS, alloc_str_array, alloc_str_val, alloc_u8_array, extract_bytes, set_prop,

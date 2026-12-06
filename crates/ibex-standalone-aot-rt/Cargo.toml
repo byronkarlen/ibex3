@@ -3,7 +3,7 @@ name = "ibex-standalone-aot-rt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Opt-in staticlib runtime (`libibex_standalone_aot_rt.a`) for `ibex-build --aot` native C11 CLIs (LLP 0016 Phase 2)"
+description = "Opt-in staticlib runtime (`libibex_standalone_aot_rt.a`) for `ibex-build --aot` native C11 CLIs (LLP 0019 Phase 2)"
 
 [lib]
 crate-type = ["staticlib"]

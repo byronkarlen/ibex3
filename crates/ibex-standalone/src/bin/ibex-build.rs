@@ -1,4 +1,4 @@
-//! `ibex-build` — single-file TypeScript/JS CLI packager & dev runner (`LLP 0016`).
+//! `ibex-build` — single-file TypeScript/JS CLI packager & dev runner (`LLP 0019`).
 //!
 //! Two modes:
 //! 1. **Build single-file binary (default):**
@@ -7,7 +7,7 @@
 //! 2. **Instant dev run (`ibex-build run`):**
 //!    `ibex-build run <entry.ts|js> [--profile auto|cli|crypto|net] [-- <app-args...>]`
 //!
-//! @ref LLP 0016#31-build--packaging-pipeline — single-file CLI packager
+//! @ref LLP 0019#31-build--packaging-pipeline — single-file CLI packager
 
 use ibex_aot::{EmitOptions, emit_c_module_with_options};
 use ibex_standalone::bundler::{
@@ -471,7 +471,7 @@ fn main() {
             );
             if incompatible {
                 eprintln!(
-                    "ibex-build: app requires profile `{}` but `--profile {}` was specified (fail-closed per LLP 0016)",
+                    "ibex-build: app requires profile `{}` but `--profile {}` was specified (fail-closed per LLP 0019)",
                     required_profile.as_str(),
                     explicit.as_str()
                 );

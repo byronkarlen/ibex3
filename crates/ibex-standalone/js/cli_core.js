@@ -1,5 +1,5 @@
 // Core Tier 1 CLI shim: Buffer, EventEmitter, Stream, process (with live incremental stdin +
-// real timers + ref/unref), and runtime event dispatcher (`LLP 0016`).
+// real timers + ref/unref), and runtime event dispatcher (`LLP 0019`).
 
 export function init(host) {
   const _te = new TextEncoder();
