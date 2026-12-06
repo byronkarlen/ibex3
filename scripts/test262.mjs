@@ -23,6 +23,9 @@ const T262_DIR = resolve(
 );
 const FILTER = getArg('--filter', '');
 const LIMIT = Number(getArg('--limit', '0'));
+const STRIDE = Math.max(1, Number(getArg('--stride', '1')));
+const AOT = hasFlag('--aot');
+const UBSAN = hasFlag('--ubsan');
 const WORKERS = Number(getArg('--workers', String(Math.min(64, Math.max(8, cpus().length)))));
 const JSON_OUT = getArg('--json', '');
 const FAILURES_OUT = getArg('--failures-json', '');
@@ -304,7 +307,7 @@ function describeSkipKey(key) {
 
 const allFiles = walkTests(TEST_DIR);
 const skippedCounts = {};
-const runnable = [];
+let runnable = [];
 for (const f of allFiles) {
   const top = f.rel.split('/')[0];
   if (SKIP_POLICY.topDirs[top]) {
@@ -323,6 +326,7 @@ for (const f of allFiles) {
   if (LIMIT > 0 && runnable.length >= LIMIT) break;
 }
 
+if (STRIDE > 1) runnable = runnable.filter((_, idx) => idx % STRIDE === 0);
 const totalSkipped = Object.values(skippedCounts).reduce((a, b) => a + b, 0);
 console.log(`Discovered ${allFiles.length} test262 files; runnable=${runnable.length}, skipped=${totalSkipped}`);
 
@@ -372,10 +376,11 @@ async function runOne(item, workerId) {
   code += src;
 
   const jsPath = join(workRoot, `w${workerId}.js`);
-  const ibcPath = join(workRoot, `w${workerId}.ibc`);
+  const ibcPath = join(workRoot, AOT ? `w${workerId}.bin` : `w${workerId}.ibc`);
   writeFileSync(jsPath, code);
 
-  const cRes = await execAsync(IBEX3C, ['--script', jsPath, '-o', ibcPath], 5000);
+  const cArgs = AOT ? ['--script', '--aot', ...(UBSAN ? ['--ubsan'] : []), jsPath, '-o', ibcPath] : ['--script', jsPath, '-o', ibcPath];
+  const cRes = await execAsync(IBEX3C, cArgs, AOT ? 60000 : 5000);
   if (!cRes.ok) {
     if (neg && (neg.phase === 'parse' || neg.phase === 'early' || neg.phase === 'resolution')) {
       return { rel, status: 'pass' };
@@ -388,7 +393,7 @@ async function runOne(item, workerId) {
     return { rel, status: 'fail', reason: `negative-parse: expected ${neg.type} at ${neg.phase}, compiled ok`, raw: `expected ${neg.type}` };
   }
 
-  const rRes = await execAsync(IBEX3, ['--no-lockdown', ibcPath], 4000);
+  const rRes = AOT ? await execAsync(ibcPath, ['--no-lockdown'], 5000) : await execAsync(IBEX3, ['--no-lockdown', ibcPath], 4000);
   if (neg && neg.phase === 'runtime') {
     if (!rRes.ok && !rRes.killed) {
       const combined = rRes.stderr + '\n' + rRes.stdout;

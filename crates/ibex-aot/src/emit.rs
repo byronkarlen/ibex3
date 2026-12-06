@@ -418,23 +418,19 @@ fn emit_inst(
             let _ = writeln!(out, "    }}");
         }
         DecodedOp::AddN { dst, a, b } => {
-            emit_bin_arith(out, ctx, inst_idx, pc, dst, a, b, "+", live_in);
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 0, "_da + _db", live_after);
         }
         DecodedOp::Sub { dst, a, b } | DecodedOp::SubN { dst, a, b } => {
-            emit_bin_arith(out, ctx, inst_idx, pc, dst, a, b, "-", live_in);
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 1, "_da - _db", live_after);
         }
         DecodedOp::Mul { dst, a, b } | DecodedOp::MulN { dst, a, b } => {
-            emit_bin_arith(out, ctx, inst_idx, pc, dst, a, b, "*", live_in);
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 2, "_da * _db", live_after);
         }
         DecodedOp::Div { dst, a, b } | DecodedOp::DivN { dst, a, b } => {
-            emit_bin_arith(out, ctx, inst_idx, pc, dst, a, b, "/", live_in);
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 3, "_da / _db", live_after);
         }
         DecodedOp::Mod { dst, a, b } => {
-            let _ = write!(out, "    {{ double _da, _db; ");
-            ctx.to_num(out, "_da", a, inst_idx, pc, live_in);
-            out.push(' ');
-            ctx.to_num(out, "_db", b, inst_idx, pc, live_in);
-            let _ = writeln!(out, " r{dst} = f64_to_u64(fmod(_da, _db)); }}");
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 4, "fmod(_da, _db)", live_after);
         }
         DecodedOp::Neg { dst, src } => {
             let _ = write!(out, "    if (__builtin_expect(r{src} < FIRST_TAG_BITS, 1)) {{ r{dst} = f64_to_u64(-u64_to_f64(r{src})); }} else {{ uint64_t _ua = r{src}; ");
@@ -442,25 +438,13 @@ fn emit_inst(
             let _ = writeln!(out, " }}");
         }
         DecodedOp::BitAnd { dst, a, b } => {
-            let _ = write!(out, "    {{ double _da, _db; ");
-            ctx.to_num(out, "_da", a, inst_idx, pc, live_in);
-            out.push(' ');
-            ctx.to_num(out, "_db", b, inst_idx, pc, live_in);
-            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(js_to_i32(_da) & js_to_i32(_db))); }}");
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 5, "(double)(js_to_i32(_da) & js_to_i32(_db))", live_after);
         }
         DecodedOp::BitOr { dst, a, b } => {
-            let _ = write!(out, "    {{ double _da, _db; ");
-            ctx.to_num(out, "_da", a, inst_idx, pc, live_in);
-            out.push(' ');
-            ctx.to_num(out, "_db", b, inst_idx, pc, live_in);
-            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(js_to_i32(_da) | js_to_i32(_db))); }}");
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 6, "(double)(js_to_i32(_da) | js_to_i32(_db))", live_after);
         }
         DecodedOp::BitXor { dst, a, b } => {
-            let _ = write!(out, "    {{ double _da, _db; ");
-            ctx.to_num(out, "_da", a, inst_idx, pc, live_in);
-            out.push(' ');
-            ctx.to_num(out, "_db", b, inst_idx, pc, live_in);
-            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(js_to_i32(_da) ^ js_to_i32(_db))); }}");
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 7, "(double)(js_to_i32(_da) ^ js_to_i32(_db))", live_after);
         }
         DecodedOp::BitNot { dst, src } => {
             let _ = write!(out, "    if (__builtin_expect(r{src} < FIRST_TAG_BITS, 1)) {{ r{dst} = f64_to_u64((double)(~js_to_i32(u64_to_f64(r{src})))); }} else {{ uint64_t _ua = r{src}; ");
@@ -468,25 +452,13 @@ fn emit_inst(
             let _ = writeln!(out, " }}");
         }
         DecodedOp::Shl { dst, a, b } => {
-            let _ = write!(out, "    {{ double _da, _db; ");
-            ctx.to_num(out, "_da", a, inst_idx, pc, live_in);
-            out.push(' ');
-            ctx.to_num(out, "_db", b, inst_idx, pc, live_in);
-            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(_da) << ((uint32_t)js_to_i32(_db) & 31u))); }}");
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 8, "(double)(int32_t)((uint32_t)js_to_i32(_da) << ((uint32_t)js_to_i32(_db) & 31u))", live_after);
         }
         DecodedOp::Shr { dst, a, b } => {
-            let _ = write!(out, "    {{ double _da, _db; ");
-            ctx.to_num(out, "_da", a, inst_idx, pc, live_in);
-            out.push(' ');
-            ctx.to_num(out, "_db", b, inst_idx, pc, live_in);
-            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(js_to_i32(_da) >> ((uint32_t)js_to_i32(_db) & 31u))); }}");
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 9, "(double)(js_to_i32(_da) >> ((uint32_t)js_to_i32(_db) & 31u))", live_after);
         }
         DecodedOp::UShr { dst, a, b } => {
-            let _ = write!(out, "    {{ double _da, _db; ");
-            ctx.to_num(out, "_da", a, inst_idx, pc, live_in);
-            out.push(' ');
-            ctx.to_num(out, "_db", b, inst_idx, pc, live_in);
-            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(((uint32_t)js_to_i32(_da)) >> ((uint32_t)js_to_i32(_db) & 31u))); }}");
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 10, "(double)(((uint32_t)js_to_i32(_da)) >> ((uint32_t)js_to_i32(_db) & 31u))", live_after);
         }
         DecodedOp::Not { dst, src } => {
             let _ = writeln!(out, "    r{dst} = inline_truthy(vm, cage, r{src}) ? ETAG_FALSE : ETAG_TRUE;");
@@ -880,14 +852,12 @@ fn emit_inst(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_bin_arith(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, pc: usize, dst: u8, a: u8, b: u8, op: &str, live_in: RegSet) {
+fn emit_num_binop(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, pc: usize, dst: u8, a: u8, b: u8, op_id: u32, fast_expr: &str, live_after: RegSet) {
     let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
-    let _ = writeln!(out, "        r{dst} = f64_to_u64(u64_to_f64(r{a}) {op} u64_to_f64(r{b}));");
-    let _ = write!(out, "    }} else {{ double _da, _db; ");
-    ctx.to_num(out, "_da", a, inst_idx, pc, live_in);
-    out.push(' ');
-    ctx.to_num(out, "_db", b, inst_idx, pc, live_in);
-    let _ = writeln!(out, " r{dst} = f64_to_u64(_da {op} _db); }}");
+    let _ = writeln!(out, "        double _da = u64_to_f64(r{a}), _db = u64_to_f64(r{b}); r{dst} = f64_to_u64({fast_expr});");
+    let _ = write!(out, "    }} else {{ uint64_t _ua = r{a}, _ub = r{b}; ");
+    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_num_binop(vm, {op_id}u, _ua, _ub);"), &format!("r{dst} = _r;"));
+    let _ = writeln!(out, " }}");
 }
 
 #[allow(clippy::too_many_arguments)]

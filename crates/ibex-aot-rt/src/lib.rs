@@ -19,6 +19,8 @@ static AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_budget as *const ()),
     Anchor(slow::ibex_slow_load_str as *const ()),
     Anchor(slow::ibex_slow_add as *const ()),
+    Anchor(slow::ibex_slow_num_binop as *const ()),
+    Anchor(slow::ibex_slow_num_unop as *const ()),
     Anchor(slow::ibex_slow_to_number as *const ()),
     Anchor(slow::ibex_slow_to_bool as *const ()),
     Anchor(slow::ibex_slow_strict_eq as *const ()),
