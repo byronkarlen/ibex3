@@ -99,6 +99,8 @@ pub(crate) struct FnVarMap {
     pub(crate) len_var: BTreeMap<BufRef, usize>,
     /// Optional snapshot variable for `old(local)` / `old(buf.length)`.
     pub(crate) old_local_var: BTreeMap<LocalId, usize>,
+    /// Immutable entry-snapshot DBM variable for each counted `for` loop's `limit` expression.
+    pub(crate) for_lim_var: BTreeMap<u32, usize>,
     pub(crate) names: Vec<String>,
     pub(crate) thresholds: Vec<i128>,
 }
@@ -109,6 +111,7 @@ impl FnVarMap {
         let mut local_var = BTreeMap::new();
         let mut len_var = BTreeMap::new();
         let mut old_local_var = BTreeMap::new();
+        let mut for_lim_var = BTreeMap::new();
 
         for (idx, l) in func.locals.iter().enumerate() {
             let lid = LocalId(idx as u32);
@@ -142,6 +145,15 @@ impl FnVarMap {
                 names.push(format!("old({})", func.locals[lid.0 as usize].name));
             }
         }
+        // Allocate immutable limit snapshot slots for every counted `for` loop.
+        let mut for_spans = Vec::new();
+        collect_counted_for_spans(&func.body, &mut for_spans);
+        for sp in for_spans {
+            if !for_lim_var.contains_key(&sp) && names.len() < MAX_DBM_VARS {
+                for_lim_var.insert(sp, names.len());
+                names.push(format!("__for_lim_{sp}"));
+            }
+        }
 
         let mut th = vec![
             I53_MIN_128,
@@ -162,6 +174,7 @@ impl FnVarMap {
             local_var,
             len_var,
             old_local_var,
+            for_lim_var,
             names,
             thresholds: th,
         })
@@ -208,52 +221,61 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
         let fn_name = module.functions[fi].name.clone();
         let entry = build_entry_dbm(&module.functions[fi], &vmap, &global_const_lens);
 
-        // Step 1: <1 ms vacuity check on top-level `requires(...)` preconditions (LLP 0017.005 §5.3).
+        // Step 1: <1 ms vacuity check on leading `requires(...)` preconditions (LLP 0017.005 §5.3).
         let mut after_req = entry.clone();
         let mut vacuous = false;
         let mut req_idx = 0usize;
         for s in &module.functions[fi].body {
-            if let Stmt::Contract {
-                kind: ContractKind::Requires,
-                cond,
-                span,
-                label,
-            } = s
-            {
-                req_idx += 1;
-                after_req = refine_cond(&after_req, cond, true, &vmap);
-                if after_req.is_bottom() {
-                    vacuous = true;
-                    let (line, col) = diags.line_col(*span);
-                    diags.error(
-                        "IBX3003",
-                        *span,
-                        format!(
-                            "Vacuous/contradictory `requires` precondition in `{fn_name}` (always false)"
-                        ),
-                        "Contradictory preconditions make every downstream assertion vacuously true and indicate a spec bug.",
-                        "Relax or fix the conflicting `requires(...)` clauses.",
-                    );
-                    summary.obligations.push(ObligationRecord {
-                        id: format!("{fn_name}:vacuity:{req_idx}"),
-                        fn_name: fn_name.clone(),
-                        kind: "vacuity",
-                        line,
-                        col,
-                        status: ObligationStatus::Refuted,
-                        tier: "T1",
-                        witness_hash: sha256_hex(b"vacuous-requires"),
-                        label: label
-                            .clone()
-                            .unwrap_or_else(|| "requires satisfiability".to_owned()),
-                    });
-                    break;
+            match s {
+                Stmt::Contract {
+                    kind: ContractKind::Requires,
+                    cond,
+                    span,
+                    label,
+                } => {
+                    req_idx += 1;
+                    after_req = refine_cond(&after_req, cond, true, &vmap);
+                    if after_req.is_bottom() {
+                        vacuous = true;
+                        let (line, col) = diags.line_col(*span);
+                        diags.error(
+                            "IBX3003",
+                            *span,
+                            format!(
+                                "Vacuous/contradictory `requires` precondition in `{fn_name}` (always false)"
+                            ),
+                            "Contradictory preconditions make every downstream assertion vacuously true and indicate a spec bug.",
+                            "Relax or fix the conflicting `requires(...)` clauses.",
+                        );
+                        summary.obligations.push(ObligationRecord {
+                            id: format!("{fn_name}:vacuity:{req_idx}"),
+                            fn_name: fn_name.clone(),
+                            kind: "vacuity",
+                            line,
+                            col,
+                            status: ObligationStatus::Refuted,
+                            tier: "T1",
+                            witness_hash: sha256_hex(b"vacuous-requires"),
+                            label: label
+                                .clone()
+                                .unwrap_or_else(|| "requires satisfiability".to_owned()),
+                        });
+                        break;
+                    }
                 }
+                Stmt::Contract {
+                    kind: ContractKind::Ensures,
+                    ..
+                } => {}
+                _ => break,
             }
         }
         if vacuous {
             continue;
         }
+        // Soundness: record when Tier 1 assumed `requires(...)` so `--contracts=erase` NEVER
+        // trusts unchecked elimination that depended on an erased precondition!
+        module.functions[fi].unchecked_depends_on_requires = req_idx > 0;
 
         // Collect top-level `ensures` predicates to check against every `return` state.
         let ensures_list: Vec<(Expr, u32, Option<String>)> = module.functions[fi]
@@ -419,11 +441,13 @@ impl<'a> FnVerifier<'a> {
         match stmt {
             Stmt::Let { local, init, .. } => {
                 self.check_expr(init, &state);
+                havoc_push_effects(&mut state, init, self.vmap);
                 apply_assign(&mut state, *local, init, self.vmap);
                 FlowOut::normal(state)
             }
             Stmt::Assign { local, value, .. } => {
                 self.check_expr(value, &state);
+                havoc_push_effects(&mut state, value, self.vmap);
                 apply_assign(&mut state, *local, value, self.vmap);
                 FlowOut::normal(state)
             }
@@ -447,6 +471,9 @@ impl<'a> FnVerifier<'a> {
                         self.push_obligation("bounds", line, col, ObligationStatus::Residual, "index write", "");
                     }
                 }
+                havoc_push_effects(&mut state, buf, self.vmap);
+                havoc_push_effects(&mut state, index, self.vmap);
+                havoc_push_effects(&mut state, value, self.vmap);
                 FlowOut::normal(state)
             }
             Stmt::BinaryWrite {
@@ -455,6 +482,9 @@ impl<'a> FnVerifier<'a> {
                 self.check_expr(buf, &state);
                 self.check_expr(offset, &state);
                 self.check_expr(value, &state);
+                havoc_push_effects(&mut state, buf, self.vmap);
+                havoc_push_effects(&mut state, offset, self.vmap);
+                havoc_push_effects(&mut state, value, self.vmap);
                 FlowOut::normal(state)
             }
             Stmt::ExprStmt { expr, .. } => {
@@ -645,10 +675,33 @@ impl<'a> FnVerifier<'a> {
     fn exec_counted_for(&mut self, cf: &mut CountedFor, mut entry: Dbm) -> FlowOut {
         self.check_expr(&mut cf.init, &entry);
         self.check_expr(&mut cf.limit, &entry);
+        havoc_push_effects(&mut entry, &cf.init, self.vmap);
+        havoc_push_effects(&mut entry, &cf.limit, self.vmap);
         apply_assign(&mut entry, cf.iv, &cf.init, self.vmap);
 
-        let lim_lin = eval_lin_expr(&cf.limit, &entry, self.vmap);
+        let raw_lim_lin = eval_lin_expr(&cf.limit, &entry, self.vmap);
         let lim_iv = eval_interval(&cf.limit, &entry, self.vmap);
+
+        // Snapshot `cf.limit` into an immutable entry DBM variable matching C/JS `const lim = ...;`!
+        // Prevents mutating a local mentioned in `cf.limit` inside the loop body from corrupting
+        // the loop condition or collapsing `exit_normal` to `⊥`.
+        let lim_lin = if let Some(&snap_v) = self.vmap.for_lim_var.get(&cf.span) {
+            if let Some(rl) = raw_lim_lin {
+                if rl.var == 0 {
+                    entry.assign_const(snap_v, rl.off);
+                } else {
+                    entry.assign_var_plus_const(snap_v, rl.var, rl.off);
+                }
+                Some(LinVal { var: snap_v, off: 0 })
+            } else if let Some((lo, hi)) = lim_iv {
+                entry.assign_interval(snap_v, Some(lo), Some(hi));
+                Some(LinVal { var: snap_v, off: 0 })
+            } else {
+                None
+            }
+        } else {
+            raw_lim_lin
+        };
 
         let assume_for_cond = |st: &Dbm, want_true: bool| -> Dbm {
             let Some(&iv_v) = self.vmap.local_var.get(&cf.iv) else {
@@ -709,10 +762,12 @@ impl<'a> FnVerifier<'a> {
             out
         };
 
-        // 1. Fixpoint inference (threshold widening, then standard +∞ widening for guaranteed convergence).
+        // 1. Fixpoint inference (Miné 2006: keep `inv` unclosed across widenings so ascending
+        // chains terminate, stepping on `inv.closed()`, then close once widening finishes).
         let mut inv = entry.clone();
         for iter in 0..20 {
-            let out = step_body_once(&mut cf.body, &inv, self.vmap, self.diags);
+            let inv_c = inv.closed();
+            let out = step_body_once(&mut cf.body, &inv_c, self.vmap, self.diags);
             let next = entry.join(&out.normal);
             if next.le(&inv) {
                 break;
@@ -725,6 +780,7 @@ impl<'a> FnVerifier<'a> {
                 inv.widen(&next, &[])
             };
         }
+        inv.close_canonical();
         // Narrowing (2 passes) while keeping inductiveness.
         for _ in 0..2 {
             let out = step_body_once(&mut cf.body, &inv, self.vmap, self.diags);
@@ -751,10 +807,20 @@ impl<'a> FnVerifier<'a> {
                 if let Some(&v) = self.vmap.local_var.get(&l) {
                     fallback.forget(v);
                 }
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
+                    fallback.assign_interval(lv, Some(0), Some(I32_MAX_128));
+                }
             }
             fallback
         };
 
+        // 3. Final verification & obligation discharge pass over body under `safe_inv ∧ cond`.
+        let prev_unp = *self.unproved_while;
+        *self.unproved_while = false;
+        let body_in = assume_for_cond(&safe_inv, true);
+        let body_out = self.exec_stmts(&mut cf.body, body_in);
+        let inner_unproved = *self.unproved_while;
+        *self.unproved_while = prev_unp || inner_unproved;
         if self.discharge {
             let (line, col) = self.diags.line_col(cf.span);
             let inv_strs = safe_inv.format_invariants(&self.vmap.names);
@@ -764,14 +830,8 @@ impl<'a> FnVerifier<'a> {
                 col,
                 invariants: inv_strs,
                 checked: inductive,
-                decreases_proved: true, // CountedFor always terminates in finite steps.
+                decreases_proved: !inner_unproved,
             });
-        }
-
-        // 3. Final verification & obligation discharge pass over body under `safe_inv ∧ cond`.
-        let body_in = assume_for_cond(&safe_inv, true);
-        let body_out = self.exec_stmts(&mut cf.body, body_in);
-        if self.discharge {
             cf.cert.bounds_eliminated = !has_any_checked_indexing_stmts(&cf.body);
             // Eliminate redundant hoisted pre-loop bounds guards when DBM already proves them at loop entry!
             if cf.cert.hoisted_guard_proved.len() < cf.cert.hoisted_bufs.len() {
@@ -842,7 +902,8 @@ impl<'a> FnVerifier<'a> {
 
         let mut inv = entry.clone();
         for iter in 0..20 {
-            let out = step_once(body, cond, &inv, self.vmap, self.diags);
+            let inv_c = inv.closed();
+            let out = step_once(body, cond, &inv_c, self.vmap, self.diags);
             let next = entry.join(&out.normal);
             if next.le(&inv) {
                 break;
@@ -855,6 +916,7 @@ impl<'a> FnVerifier<'a> {
                 inv.widen(&next, &[])
             };
         }
+        inv.close_canonical();
         for _ in 0..2 {
             let out = step_once(body, cond, &inv, self.vmap, self.diags);
             let cand = entry.join(&out.normal);
@@ -878,6 +940,9 @@ impl<'a> FnVerifier<'a> {
             for l in modified {
                 if let Some(&v) = self.vmap.local_var.get(&l) {
                     fallback.forget(v);
+                }
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
+                    fallback.assign_interval(lv, Some(0), Some(I32_MAX_128));
                 }
             }
             fallback
@@ -1227,6 +1292,7 @@ fn prove_diff_measure_decreases(
         local_var: vmap.local_var.clone(),
         len_var: vmap.len_var.clone(),
         old_local_var: vmap.old_local_var.clone(),
+        for_lim_var: vmap.for_lim_var.clone(),
         names: ext_names,
         thresholds: vmap.thresholds.clone(),
     };
@@ -1244,6 +1310,7 @@ fn prove_diff_measure_decreases(
     };
 
     let mut path_states = vec![ext];
+    let mut backedges = Vec::new();
     for s in body.iter_mut() {
         let mut next_paths = Vec::new();
         for st in path_states {
@@ -1277,9 +1344,13 @@ fn prove_diff_measure_decreases(
                         discharge: false,
                     };
                     let o = sim.exec_stmts(branch, b_st);
-                    let back = o.normal.join(&o.continues);
-                    if !back.is_bottom() {
-                        next_paths.push(back);
+                    // Soundness: `continue` jumps straight to the backedge — NEVER execute the
+                    // rest of the loop body on `o.continues`!
+                    if !o.continues.is_bottom() {
+                        backedges.push(o.continues);
+                    }
+                    if !o.normal.is_bottom() {
+                        next_paths.push(o.normal);
                     }
                 }
             } else {
@@ -1297,17 +1368,20 @@ fn prove_diff_measure_decreases(
                     discharge: false,
                 };
                 let o = sim.exec_stmt(s, st);
-                let back = o.normal.join(&o.continues);
-                if !back.is_bottom() {
-                    next_paths.push(back);
+                if !o.continues.is_bottom() {
+                    backedges.push(o.continues);
+                }
+                if !o.normal.is_bottom() {
+                    next_paths.push(o.normal);
                 }
             }
         }
         path_states = next_paths;
-        if path_states.len() > 16 {
+        if path_states.len() + backedges.len() > 24 {
             return false;
         }
     }
-    !path_states.is_empty() && path_states.iter().all(check_exit)
+    backedges.extend(path_states);
+    !backedges.is_empty() && backedges.iter().all(check_exit)
 }
 

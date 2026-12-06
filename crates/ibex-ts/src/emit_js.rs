@@ -9,7 +9,9 @@
 use std::fmt::Write as _;
 
 use crate::emit_js_rt::{
-    UsedHelpers, emit_js_const_table, emit_js_helpers, js_collect_old_stmts, js_contract_msg,
+    UsedHelpers, emit_js_const_table, emit_js_export_domain_checks, emit_js_helpers, empty_js_fn,
+    js_bin_read_helper, js_collect_old_buf_params, js_collect_old_stmts, js_contract_msg,
+    js_expr_uses_non_param_local, js_str_op_helper,
 };
 use crate::ir::*;
 use crate::trap::{IBX_MAX_RECURSION_DEPTH, compute_recursive_fns};
@@ -23,6 +25,9 @@ pub struct JsEmitOptions {
     pub emit_runner: bool,
     /// Specification contract execution mode (`Erase` default for release builds).
     pub contracts: ContractMode,
+    /// Force every bounds/div/i53 check to stay active regardless of Tier 1 `unchecked` flags
+    /// (used by `--falsify` so verifier bugs cannot hide from the falsifier!).
+    pub force_checked_bounds: bool,
 }
 
 /// Emit clean, zero-runtime ES module JavaScript from `TypedIR`.
@@ -35,7 +40,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
     for g in &module.globals {
         let kw = if g.is_const { "const" } else { "let" };
         let _ = write!(body, "{kw} {} = ", g.name);
-        let dummy_fn = empty_fn();
+        let dummy_fn = empty_js_fn();
         let mut e = JsEmitter {
             module,
             func: &dummy_fn,
@@ -47,6 +52,8 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             byte_lits: &mut byte_lits,
             slab_views: Vec::new(),
             old_snapshots: Vec::new(),
+            old_buf_snaps: Vec::new(),
+            in_old_eval: false,
             cur_result_var: None,
             while_measures: Vec::new(),
             tmp_id: 0,
@@ -91,6 +98,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
                 "  if (__ibxDepth >= {IBX_MAX_RECURSION_DEPTH}) throw new RangeError(\"stack depth exceeded\");"
             );
         }
+        emit_js_export_domain_checks(func, &mut used, &mut body);
         if !func.entry_exclusivity_pairs.is_empty() {
             used.check_disjoint = true;
             for &(a, b) in &func.entry_exclusivity_pairs {
@@ -113,12 +121,35 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             byte_lits: &mut byte_lits,
             slab_views: Vec::new(),
             old_snapshots: Vec::new(),
+            old_buf_snaps: Vec::new(),
+            in_old_eval: false,
             cur_result_var: None,
             while_measures: Vec::new(),
             tmp_id: 0,
         };
+        let mut req_prefix = 0usize;
+        while req_prefix < func.body.len() {
+            match &func.body[req_prefix] {
+                Stmt::Contract {
+                    kind: ContractKind::Requires,
+                    cond,
+                    label,
+                    ..
+                } => {
+                    e.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
+                    req_prefix += 1;
+                }
+                Stmt::Contract {
+                    kind: ContractKind::Ensures,
+                    ..
+                } => {
+                    req_prefix += 1;
+                }
+                _ => break,
+            }
+        }
         e.emit_fn_contract_entry();
-        e.emit_stmts(&func.body);
+        e.emit_stmts(&func.body[req_prefix..]);
         if !matches!(func.body.last(), Some(Stmt::Return { .. })) {
             e.emit_fn_contract_ensures(None);
         }
@@ -151,24 +182,6 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
     out
 }
 
-fn empty_fn() -> Function {
-    Function {
-        id: FnId(0),
-        name: String::new(),
-        sym: SymId(0),
-        exported: false,
-        params: Vec::new(),
-        ret_ty: Ty::Void,
-        locals: Vec::new(),
-        body: Vec::new(),
-        req: CertReq::default(),
-        entry_exclusivity_pairs: Vec::new(),
-        guaranteed_disjoint_pairs: Vec::new(),
-        written_params: Vec::new(),
-        span: 0,
-    }
-}
-
 fn js_local_name(func: &Function, id: LocalId) -> String {
     let l = &func.locals[id.0 as usize];
     if l.is_param {
@@ -198,12 +211,19 @@ struct JsEmitter<'a> {
     byte_lits: &'a mut Vec<Vec<u8>>,
     slab_views: Vec<JsSlabHoist>,
     old_snapshots: Vec<(usize, String)>,
+    old_buf_snaps: Vec<(LocalId, String)>,
+    in_old_eval: bool,
     cur_result_var: Option<String>,
     while_measures: Vec<(String, String)>,
     tmp_id: u32,
 }
 
 impl<'a> JsEmitter<'a> {
+    fn allow_unchecked(&self) -> bool {
+        !self.opts.force_checked_bounds
+            && (!self.func.unchecked_depends_on_requires || self.opts.contracts != ContractMode::Erase)
+    }
+
     fn write_indent(&mut self) {
         for _ in 0..self.indent {
             self.out.push_str("  ");
@@ -239,7 +259,7 @@ impl<'a> JsEmitter<'a> {
                 unchecked,
                 ..
             } => {
-                if !*unchecked {
+                if !(*unchecked && self.allow_unchecked()) {
                     self.used.trap = true;
                     self.write_indent();
                     self.out.push_str("{ const __i = ");
@@ -385,12 +405,13 @@ impl<'a> JsEmitter<'a> {
                         BufRef::Local(l) => js_local_name(self.func, l),
                         BufRef::Global(g) => self.module.globals[g.0 as usize].name.clone(),
                     };
-                    let guard_proved = cf
-                        .cert
-                        .hoisted_guard_proved
-                        .get(bidx)
-                        .copied()
-                        .unwrap_or(false);
+                    let guard_proved = self.allow_unchecked()
+                        && cf
+                            .cert
+                            .hoisted_guard_proved
+                            .get(bidx)
+                            .copied()
+                            .unwrap_or(false);
                     if !guard_proved {
                         if cf.step > 0 {
                             let need_guard =
@@ -610,7 +631,13 @@ impl<'a> JsEmitter<'a> {
                 self.out.push_str(if *b { "true" } else { "false" });
             }
             ExprKind::Local(l) => {
-                self.out.push_str(&js_local_name(self.func, *l));
+                if self.in_old_eval
+                    && let Some((_, snap)) = self.old_buf_snaps.iter().find(|(id, _)| id == l)
+                {
+                    self.out.push_str(snap);
+                } else {
+                    self.out.push_str(&js_local_name(self.func, *l));
+                }
             }
             ExprKind::Global(g) => {
                 self.out.push_str(&self.module.globals[g.0 as usize].name);
@@ -655,7 +682,7 @@ impl<'a> JsEmitter<'a> {
                     BinOp::Mul => "*",
                     _ => "+",
                 };
-                if *unchecked {
+                if *unchecked && self.allow_unchecked() {
                     self.out.push('(');
                     self.emit_expr(left);
                     let _ = write!(self.out, " {sym} ");
@@ -676,7 +703,7 @@ impl<'a> JsEmitter<'a> {
                 right,
                 unchecked,
             } => {
-                if *unchecked && matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedImod) {
+                if *unchecked && self.allow_unchecked() && matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedImod) {
                     let sym = if *op == IntDivOp::CheckedIdiv { "/" } else { "%" };
                     self.out.push_str("((");
                     self.emit_expr(left);
@@ -865,7 +892,7 @@ impl<'a> JsEmitter<'a> {
                 index,
                 unchecked,
             } => {
-                if *unchecked {
+                if *unchecked && self.allow_unchecked() {
                     self.emit_expr(buf);
                     self.out.push('[');
                     self.emit_expr(index);
@@ -1032,32 +1059,7 @@ impl<'a> JsEmitter<'a> {
                 self.out.push(')');
             }
             ExprKind::StrOp { op, args } => {
-                let helper = match op {
-                    StrOp::Eq => {
-                        self.used.str_eq = true;
-                        "__ibxStrEq"
-                    }
-                    StrOp::StartsWith => {
-                        self.used.str_starts_with = true;
-                        "__ibxStrStartsWith"
-                    }
-                    StrOp::Contains => {
-                        self.used.str_contains = true;
-                        "__ibxStrContains"
-                    }
-                    StrOp::ContainsAsciiFold => {
-                        self.used.str_contains_fold = true;
-                        "__ibxStrContainsFold"
-                    }
-                    StrOp::Compare => {
-                        self.used.str_compare = true;
-                        "__ibxStrCompare"
-                    }
-                    StrOp::Hash32 => {
-                        self.used.str_hash32 = true;
-                        "__ibxStrHash32"
-                    }
-                };
+                let helper = js_str_op_helper(*op, self.used);
                 let _ = write!(self.out, "{helper}(");
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -1068,32 +1070,7 @@ impl<'a> JsEmitter<'a> {
                 self.out.push(')');
             }
             ExprKind::BinaryRead { kind, buf, offset } => {
-                let helper = match kind {
-                    BinaryKind::U16 => {
-                        self.used.bin_read_u16 = true;
-                        "__ibxReadU16LE"
-                    }
-                    BinaryKind::I16 => {
-                        self.used.bin_read_i16 = true;
-                        "__ibxReadI16LE"
-                    }
-                    BinaryKind::I32 => {
-                        self.used.bin_read_i32 = true;
-                        "__ibxReadI32LE"
-                    }
-                    BinaryKind::U32 => {
-                        self.used.bin_read_u32 = true;
-                        "__ibxReadU32LE"
-                    }
-                    BinaryKind::F32 => {
-                        self.used.bin_read_f32 = true;
-                        "__ibxReadF32LE"
-                    }
-                    BinaryKind::F64 => {
-                        self.used.bin_read_f64 = true;
-                        "__ibxReadF64LE"
-                    }
-                };
+                let helper = js_bin_read_helper(*kind, self.used);
                 let _ = write!(self.out, "{helper}(");
                 self.emit_expr(buf);
                 self.out.push_str(", ");
@@ -1106,7 +1083,10 @@ impl<'a> JsEmitter<'a> {
                 if let Some((_, snap)) = self.old_snapshots.iter().find(|(k, _)| *k == key) {
                     self.out.push_str(snap);
                 } else {
+                    let prev = self.in_old_eval;
+                    self.in_old_eval = true;
                     self.emit_expr(inner);
+                    self.in_old_eval = prev;
                 }
             }
             ExprKind::ResultVal => {
@@ -1343,7 +1323,7 @@ impl<'a> JsEmitter<'a> {
         stride_elems: u32,
         offset_elems: u32,
     ) {
-        if unchecked {
+        if unchecked && self.allow_unchecked() {
             self.emit_slab_offset(index, stride_elems, offset_elems);
         } else {
             self.used.slab_idx = true;
@@ -1378,20 +1358,27 @@ impl<'a> JsEmitter<'a> {
     }
 
     fn contracts_boundary_or_check(&self) -> bool {
-        match self.opts.contracts {
-            ContractMode::Erase => false,
-            ContractMode::Boundary => self.func.exported,
-            ContractMode::Check => true,
-        }
+        self.opts.contracts == ContractMode::Check
     }
 
     fn emit_fn_contract_entry(&mut self) {
-        if !self.contracts_boundary_or_check() {
+        if self.opts.contracts != ContractMode::Check {
             return;
+        }
+        for pid in js_collect_old_buf_params(self.func) {
+            self.tmp_id += 1;
+            let snap = format!("__old_buf_{}", self.tmp_id);
+            let pname = js_local_name(self.func, pid);
+            self.write_indent();
+            let _ = writeln!(self.out, "const {snap} = {pname}.slice();");
+            self.old_buf_snaps.push((pid, snap));
         }
         let mut olds: Vec<(usize, &Expr)> = Vec::new();
         js_collect_old_stmts(&self.func.body, &mut olds);
         for (key, inner) in olds {
+            if inner.ty.is_buffer() || js_expr_uses_non_param_local(inner, self.func) {
+                continue;
+            }
             self.tmp_id += 1;
             let snap = format!("__old_{}", self.tmp_id);
             self.write_indent();
@@ -1403,7 +1390,7 @@ impl<'a> JsEmitter<'a> {
     }
 
     fn emit_fn_contract_ensures(&mut self, result_var: Option<&str>) {
-        if !self.contracts_boundary_or_check() {
+        if self.opts.contracts != ContractMode::Check {
             return;
         }
         let prev = self.cur_result_var.take();
@@ -1417,7 +1404,8 @@ impl<'a> JsEmitter<'a> {
             } = s
             {
                 self.used.trap = true;
-                let msg = js_contract_msg("ensures failed", label.as_deref());
+                let tag = format!("[contract:{}:ensures] ensures failed", self.func.name);
+                let msg = js_contract_msg(&tag, label.as_deref());
                 self.write_indent();
                 self.out.push_str("if (!(");
                 self.emit_expr(cond);
@@ -1452,27 +1440,30 @@ impl<'a> JsEmitter<'a> {
             self.write_indent();
             let _ = writeln!(
                 self.out,
-                "if ({mv} < 0) __ibxTrap(\"decreases measure negative\");"
+                "if ({mv} < 0) __ibxTrap(\"[contract:{}:decreases] decreases measure negative\");",
+                self.func.name
             );
             if let Some((has, prev)) = self.while_measures.last().cloned() {
                 self.write_indent();
                 let _ = writeln!(
                     self.out,
-                    "if ({has} && {mv} >= {prev}) __ibxTrap(\"decreases measure did not decrease\");"
+                    "if ({has} && {mv} >= {prev}) __ibxTrap(\"[contract:{}:decreases] decreases measure did not decrease\");",
+                    self.func.name
                 );
                 self.write_indent();
                 let _ = writeln!(self.out, "{prev} = {mv}; {has} = true;");
             }
             return;
         }
-        let pfx = match kind {
-            ContractKind::Requires => "requires failed",
-            ContractKind::Invariant => "invariant failed",
-            ContractKind::Assert => "assert failed",
-            ContractKind::Ensures => "ensures failed",
-            ContractKind::Decreases => "decreases failed",
+        let (ktag, pfx) = match kind {
+            ContractKind::Requires => ("requires", "requires failed"),
+            ContractKind::Invariant => ("invariant", "invariant failed"),
+            ContractKind::Assert => ("assert", "assert failed"),
+            ContractKind::Ensures => ("ensures", "ensures failed"),
+            ContractKind::Decreases => ("decreases", "decreases failed"),
         };
-        let msg = js_contract_msg(pfx, label);
+        let tagged = format!("[contract:{}:{ktag}] {pfx}", self.func.name);
+        let msg = js_contract_msg(&tagged, label);
         self.write_indent();
         self.out.push_str("if (!(");
         self.emit_expr(cond);

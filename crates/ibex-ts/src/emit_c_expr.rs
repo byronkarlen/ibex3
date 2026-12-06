@@ -171,7 +171,7 @@ impl<'a> FnCEmitter<'a> {
                         }
                     }
                     UnOp::Not => format!("(!({a}))"),
-                    UnOp::BitNot => format!("(int32_t)(~(uint32_t)({a}))"),
+                    UnOp::BitNot => format!("ibx_u32_to_i32(~(uint32_t)({a}))"),
                 }
             }
             ExprKind::Bin { op, left, right } => self.eval_bin(*op, left, right),
@@ -183,7 +183,7 @@ impl<'a> FnCEmitter<'a> {
             } => {
                 let l = self.eval_expr_for_lhs(left, &[right]);
                 let r = self.eval_expr(right);
-                if *unchecked {
+                if *unchecked && self.allow_unchecked() {
                     let sym = match op {
                         BinOp::Add => "+",
                         BinOp::Sub => "-",
@@ -222,7 +222,7 @@ impl<'a> FnCEmitter<'a> {
                 let r = self.eval_expr(right);
                 match op {
                     IntDivOp::CheckedIdiv | IntDivOp::CheckedImod => {
-                        if *unchecked {
+                        if *unchecked && self.allow_unchecked() {
                             let sym = if *op == IntDivOp::CheckedIdiv { "/" } else { "%" };
                             format!("(({l}) {sym} ({r}))")
                         } else {
@@ -277,7 +277,9 @@ impl<'a> FnCEmitter<'a> {
                     (Ty::I53, Ty::I53) => a,
                     (Ty::I53, _) => format!("(int64_t)({a})"),
                     (Ty::I32, Ty::I53) => format!("ibx_u32_to_i32((uint32_t)({a}))"),
-                    (Ty::I32, _) => format!("(int32_t)({a})"),
+                    (Ty::I32, Ty::U32) => format!("ibx_u32_to_i32({a})"),
+                    (Ty::I32, Ty::I32) => a,
+                    (Ty::I32, _) => format!("ibx_u32_to_i32((uint32_t)({a}))"),
                     (Ty::U32, _) => format!("(uint32_t)({a})"),
                     (Ty::F64, _) => format!("(double)({a})"),
                     _ => a,
@@ -448,7 +450,8 @@ impl<'a> FnCEmitter<'a> {
                     }
                     _ => "",
                 };
-                if *unchecked
+                let eff_unchecked = *unchecked && self.allow_unchecked();
+                if eff_unchecked
                     && let Some(br) = bref
                     && let Some(pname) = self.lookup_ptr_alias(br).map(str::to_owned)
                 {
@@ -457,7 +460,7 @@ impl<'a> FnCEmitter<'a> {
                 }
                 let bv = self.eval_expr_for_lhs(buf, &[index]);
                 let iv = self.eval_expr(index);
-                if *unchecked {
+                if eff_unchecked {
                     return format!("{cast_prefix}({bv}).ptr[(uint32_t)({iv})]");
                 }
                 let idx_tmp = self.fresh("i");
@@ -505,8 +508,9 @@ impl<'a> FnCEmitter<'a> {
                     ExprKind::Global(g) => Some(BufRef::Global(g)),
                     _ => None,
                 };
+                let eff_unchecked = *unchecked && self.allow_unchecked();
                 if fdef.ty == Ty::StrSlice {
-                    if *unchecked
+                    if eff_unchecked
                         && let Some(br) = bref
                         && let Some((rname, _, pname, plname)) = self.lookup_slab_alias(br)
                     {
@@ -537,7 +541,7 @@ impl<'a> FnCEmitter<'a> {
                     let _ = writeln!(self.out, "{ity} {idx_tmp} = {iv};");
                     self.write_indent();
                     let _ = writeln!(self.out, "IbxSlabView {sl_tmp} = {sv};");
-                    if !*unchecked {
+                    if !eff_unchecked {
                         self.write_indent();
                         if index.ty == Ty::I32 {
                             let _ = writeln!(
@@ -570,7 +574,7 @@ impl<'a> FnCEmitter<'a> {
                     Ty::Bool => "ibx_slab_read_bool",
                     _ => "ibx_slab_read_u32",
                 };
-                if *unchecked
+                if eff_unchecked
                     && let Some(br) = bref
                     && let Some((rname, _, _, _)) = self.lookup_slab_alias(br)
                 {
@@ -580,7 +584,7 @@ impl<'a> FnCEmitter<'a> {
                 }
                 let sv = self.eval_expr_for_lhs(slab, &[index]);
                 let iv = self.eval_expr(index);
-                if *unchecked {
+                if eff_unchecked {
                     return format!(
                         "{reader}(({sv}).rows + (size_t)(uint32_t)({iv}) * {stride}u + {foff}u)"
                     );
@@ -623,7 +627,8 @@ impl<'a> FnCEmitter<'a> {
                     ExprKind::Global(g) => Some(BufRef::Global(g)),
                     _ => None,
                 };
-                if *unchecked
+                let eff_unchecked = *unchecked && self.allow_unchecked();
+                if eff_unchecked
                     && let Some(br) = bref
                     && let Some((_, dname, _, _)) = self.lookup_slab_alias(br)
                 {
@@ -633,7 +638,7 @@ impl<'a> FnCEmitter<'a> {
                 }
                 let sv = self.eval_expr_for_lhs(slab, &[index]);
                 let iv = self.eval_expr(index);
-                if *unchecked {
+                if eff_unchecked {
                     return format!(
                         "ibx_slab_read_u32(({sv}).dir + (size_t)(uint32_t)({iv}) * 24u + 8u)"
                     );
@@ -953,7 +958,7 @@ impl<'a> FnCEmitter<'a> {
                         BinOp::BitOr => "|",
                         _ => "^",
                     };
-                    return format!("(int32_t)((uint32_t)({l}) {sym} (uint32_t)({r}))");
+                    return format!("ibx_u32_to_i32((uint32_t)({l}) {sym} (uint32_t)({r}))");
                 }
                 _ => {}
             }
@@ -961,7 +966,7 @@ impl<'a> FnCEmitter<'a> {
         if left.ty == Ty::U32 {
             match op {
                 BinOp::Shl => return format!("(({l}) << (({r}) & 31u))"),
-                BinOp::Shr => return format!("ibx_i32_shr((int32_t)({l}), (int32_t)({r}))"),
+                BinOp::Shr => return format!("ibx_i32_shr(ibx_u32_to_i32({l}), ibx_u32_to_i32((uint32_t)({r})))"),
                 BinOp::UShr => return format!("ibx_u32_shr({l}, (uint32_t)({r}))"),
                 _ => {}
             }
@@ -1007,7 +1012,7 @@ impl<'a> FnCEmitter<'a> {
             MathOp::Trunc => format!("trunc({})", vals[0]),
             MathOp::Min => format!("ibx_f64_min({}, {})", vals[0], vals[1]),
             MathOp::Max => format!("ibx_f64_max({}, {})", vals[0], vals[1]),
-            MathOp::Imul => format!("ibx_i32_mul((int32_t)({}), (int32_t)({}))", vals[0], vals[1]),
+            MathOp::Imul => format!("ibx_i32_mul(ibx_u32_to_i32((uint32_t)({})), ibx_u32_to_i32((uint32_t)({})))", vals[0], vals[1]),
             MathOp::Clz32 => format!("ibx_clz32((uint32_t)({}))", vals[0]),
             MathOp::Fround => format!("(double)(float)({})", vals[0]),
             MathOp::Sin => format!("sin({})", vals[0]),
@@ -1021,18 +1026,17 @@ impl<'a> FnCEmitter<'a> {
     }
 
     pub(crate) fn emit_fn_contract_entry(&mut self) {
-        let active = match self.opts.contracts {
-            ContractMode::Erase => false,
-            ContractMode::Boundary => self.func.exported,
-            ContractMode::Check => true,
-        };
-        if !active {
+        // Soundness: `Boundary` checks ONLY exported `requires(...)`; `old(...)` and `ensures(...)`
+        // execute ONLY in `ContractMode::Check` (and AFTER leading `requires(...)`)!
+        if self.opts.contracts != ContractMode::Check {
             return;
         }
-        // Snapshot `old(...)` expressions inside `ensures` / `invariant` at function entry.
         let mut olds: Vec<(usize, &Expr)> = Vec::new();
         collect_old_exprs_stmts(&self.func.body, &mut olds);
         for (key, inner) in olds {
+            if expr_uses_non_param_local(inner, self.func) {
+                continue;
+            }
             let val = self.eval_expr(inner);
             let snap = self.fresh("old");
             let ty = c_type(&self.module.types, inner.ty);
@@ -1043,12 +1047,7 @@ impl<'a> FnCEmitter<'a> {
     }
 
     pub(crate) fn emit_fn_contract_ensures(&mut self, result_var: Option<&str>) {
-        let active = match self.opts.contracts {
-            ContractMode::Erase => false,
-            ContractMode::Boundary => self.func.exported,
-            ContractMode::Check => true,
-        };
-        if !active {
+        if self.opts.contracts != ContractMode::Check {
             return;
         }
         let prev_res = self.cur_result_var.take();
@@ -1164,6 +1163,65 @@ pub(crate) fn module_uses_alloc(module: &Module) -> bool {
         }
     }
     false
+}
+
+fn expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
+    match &e.kind {
+        ExprKind::Local(l) => !func.locals[l.0 as usize].is_param,
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet {
+            buf: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabAtField {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabRowRev {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::BinaryRead {
+            buf: left,
+            offset: right,
+            ..
+        } => expr_uses_non_param_local(left, func) || expr_uses_non_param_local(right, func),
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::Old(arg) => expr_uses_non_param_local(arg, func),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_uses_non_param_local(cond, func)
+                || expr_uses_non_param_local(then_expr, func)
+                || expr_uses_non_param_local(else_expr, func)
+        }
+        ExprKind::StrSlice { base, start, end } => {
+            expr_uses_non_param_local(base, func)
+                || expr_uses_non_param_local(start, func)
+                || expr_uses_non_param_local(end, func)
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => {
+            args.iter().any(|a| expr_uses_non_param_local(a, func))
+        }
+        _ => false,
+    }
 }
 
 fn contract_c_msg(pfx: &str, label: Option<&str>) -> String {

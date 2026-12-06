@@ -275,6 +275,7 @@ fn emit_fn_prototypes(
             entry_exclusivity_pairs: Vec::new(),
             guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
+            unchecked_depends_on_requires: false,
             span: 0,
         };
         let mut fe = FnCEmitter {
@@ -377,8 +378,31 @@ impl<'a> FnCEmitter<'a> {
         for &(a, b) in &self.func.entry_exclusivity_pairs {
             self.emit_impl_disjoint_guard(a, b);
         }
+        // Emit leading `requires(...)` checks BEFORE `old(...)` snapshots so invalid inputs trap
+        // on `requires` rather than trapping while evaluating `old(buf[0])`!
+        let mut req_prefix = 0usize;
+        while req_prefix < self.func.body.len() {
+            match &self.func.body[req_prefix] {
+                Stmt::Contract {
+                    kind: ContractKind::Requires,
+                    cond,
+                    label,
+                    ..
+                } => {
+                    self.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
+                    req_prefix += 1;
+                }
+                Stmt::Contract {
+                    kind: ContractKind::Ensures,
+                    ..
+                } => {
+                    req_prefix += 1;
+                }
+                _ => break,
+            }
+        }
         self.emit_fn_contract_entry();
-        self.emit_stmts(&self.func.body);
+        self.emit_stmts(&self.func.body[req_prefix..]);
         if !matches!(self.func.body.last(), Some(Stmt::Return { .. })) {
             self.emit_fn_contract_ensures(None);
             self.out.push_str("    return IBX_OK;\n");
@@ -598,6 +622,10 @@ impl<'a> FnCEmitter<'a> {
         self.out.push_str("}\n\n");
     }
 
+    pub(crate) fn allow_unchecked(&self) -> bool {
+        !self.func.unchecked_depends_on_requires || self.opts.contracts != ContractMode::Erase
+    }
+
     pub(crate) fn buf_c_expr(&self, b: BufRef) -> String {
         match b {
             BufRef::Local(l) => format!("l_{}", l.0),
@@ -639,7 +667,8 @@ impl<'a> FnCEmitter<'a> {
                 unchecked,
                 ..
             } => {
-                self.emit_index_assign(buf, index, value, *unchecked);
+                let eff_unchecked = *unchecked && self.allow_unchecked();
+                self.emit_index_assign(buf, index, value, eff_unchecked);
             }
             Stmt::BinaryWrite {
                 kind,
@@ -865,7 +894,7 @@ impl<'a> FnCEmitter<'a> {
         // Emit ONE hoisted pre-loop bounds guard per certified hoisted buffer (matching emit_js.rs identically),
         // skipping guards already proved redundant by Tier 1 relational DBM (`hoisted_guard_proved`).
         for (idx, &bref) in cf.cert.hoisted_bufs.iter().enumerate() {
-            if cf.cert.hoisted_guard_proved.get(idx).copied().unwrap_or(false) {
+            if self.allow_unchecked() && cf.cert.hoisted_guard_proved.get(idx).copied().unwrap_or(false) {
                 continue;
             }
             let max_off = cf.cert.hoisted_max_off.get(idx).copied().unwrap_or(0);
@@ -950,7 +979,10 @@ impl<'a> FnCEmitter<'a> {
             self.write_indent();
             self.out.push_str("}\n");
         } else {
-            let use_restrict = cf.cert.disjoint_buffers;
+            // Soundness (C11 §6.7.3.1p4): only qualify hoisted pointers as `restrict` when every
+            // access inside the loop is bounds-eliminated (so checked fallback reads via `l_k.ptr`
+            // never mix with a `restrict`-qualified pointer to the same buffer!).
+            let use_restrict = cf.cert.disjoint_buffers && cf.cert.bounds_eliminated && self.allow_unchecked();
             self.emit_counted_for_inner(cf, &init_var, &lim_var, use_restrict);
         }
 

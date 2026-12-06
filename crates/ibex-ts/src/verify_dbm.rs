@@ -363,16 +363,62 @@ impl Dbm {
                 m.push(lifted);
             }
         }
-        // NOTE: Do NOT re-close after widening? Actually closing after widening is sound (tighter
-        // implied consequences of the widened constraints still over-approximate `self ∪ next`,
-        // because `next ⊑ widened` and closure preserves all solutions!).
-        let mut res = Self {
+        // Miné (2006): do NOT re-close after widening so ascending chains always terminate!
+        // Call `closed()` when querying/stepping, and `close_canonical()` once widening finishes.
+        Self {
             n: self.n,
             bottom: false,
             m,
-        };
-        res.close();
-        res
+        }
+    }
+
+    /// Close this DBM in place into canonical shortest-path form.
+    pub fn close_canonical(&mut self) {
+        self.close();
+    }
+
+    /// Return a canonically closed copy of this DBM (without mutating the unclosed widening state).
+    pub fn closed(&self) -> Self {
+        let mut c = self.clone();
+        c.close();
+        c
+    }
+
+    /// Extract a concrete integer solution vector `v[0..n]` (`v[0] == 0`) from a consistent DBM
+    /// via sequential canonical tightening (O(n^3), zero SMT!). Returns `None` if bottom.
+    pub fn extract_vertex(&self) -> Option<Vec<i128>> {
+        if self.bottom {
+            return None;
+        }
+        let mut cur = self.clone();
+        cur.close();
+        if cur.bottom {
+            return None;
+        }
+        let mut vals = vec![0i128; self.n];
+        for (k, slot) in vals.iter_mut().enumerate().skip(1) {
+            let (lo, hi) = cur.bounds(k);
+            let pick = match (lo, hi) {
+                (Some(l), Some(h)) => {
+                    if l <= 0 && 0 <= h {
+                        0
+                    } else if l > 0 {
+                        l
+                    } else {
+                        h
+                    }
+                }
+                (Some(l), None) => l.max(0),
+                (None, Some(h)) => h.min(0),
+                (None, None) => 0,
+            };
+            cur.add_range(k, pick, pick);
+            if cur.bottom {
+                return None;
+            }
+            *slot = pick;
+        }
+        Some(vals)
     }
 
     /// Format non-trivial DBM invariants for `.cert.json` v2 witness ledger.

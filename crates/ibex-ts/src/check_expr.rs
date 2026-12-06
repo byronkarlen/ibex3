@@ -965,7 +965,7 @@ impl Checker {
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
         );
         if is_bit {
-            if !left.ty.is_int() || !right.ty.is_int() {
+            if !matches!(left.ty, Ty::I32 | Ty::U32) || !matches!(right.ty, Ty::I32 | Ty::U32) {
                 self.diags.error(
                     "IBX1003",
                     span,

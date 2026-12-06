@@ -192,6 +192,7 @@ pub fn emit_bundle_with_package(
             esm_exports: true,
             emit_runner: false,
             contracts: opts.contracts,
+            force_checked_bounds: false,
         },
     );
     let seam_mjs_src = emit_seam_js_with_meta(&checked.module, &clean, content_hash, true);

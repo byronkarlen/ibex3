@@ -91,8 +91,14 @@ pub(crate) fn eval_lin_expr(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<Li
             left,
             right,
         } if matches!(right.kind, ExprKind::LitI32(0)) => {
-            // JS/TS idiom `(expr) | 0` on `i32`: already `i32`, lift if no wrap!
-            eval_lin_expr(left, state, vmap)
+            // JS/TS idiom `(expr) | 0`: ONLY lossless identity when `left` already fits in `i32`!
+            // If `left` is a `u32` that may exceed `INT32_MAX`, `| 0` wraps negative.
+            let (lo, hi) = eval_interval(left, state, vmap)?;
+            if lo >= I32_MIN_128 && hi <= I32_MAX_128 {
+                eval_lin_expr(left, state, vmap)
+            } else {
+                None
+            }
         }
         ExprKind::Bin { op, left, right } if matches!(op, BinOp::Add | BinOp::Sub) => {
             let l_iv = eval_interval(left, state, vmap)?;
@@ -249,7 +255,16 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             op: BinOp::BitOr,
             left,
             right,
-        } if matches!(right.kind, ExprKind::LitI32(0)) => eval_interval(left, state, vmap),
+        } if matches!(right.kind, ExprKind::LitI32(0)) => {
+            let (tlo, thi) = type_bounds(e.ty)?;
+            if let Some((lo, hi)) = eval_interval(left, state, vmap)
+                && lo >= I32_MIN_128
+                && hi <= I32_MAX_128
+            {
+                return Some((lo, hi));
+            }
+            Some((tlo, thi))
+        }
         ExprKind::Bin {
             op: BinOp::BitAnd,
             left,
@@ -261,14 +276,16 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             {
                 return Some((0, m as i128));
             }
-            if let ExprKind::LitU32(m) = right.kind {
+            if let ExprKind::LitU32(m) = right.kind
+                && (e.ty == Ty::U32 || (m as i128) <= I32_MAX_128)
+            {
                 return Some((0, m as i128));
             }
             let _ = left;
             Some((tlo, thi))
         }
         ExprKind::Bin {
-            op: BinOp::Shr | BinOp::UShr,
+            op: BinOp::UShr,
             left,
             right,
         } => {
@@ -278,8 +295,30 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
                 && (0..=31).contains(&sh)
                 && let Some((lo, hi)) = eval_interval(left, state, vmap)
                 && lo >= 0
+                && hi <= U32_MAX_128
             {
                 return Some((lo >> (sh as u32), hi >> (sh as u32)));
+            }
+            Some((tlo, thi))
+        }
+        ExprKind::Bin {
+            op: BinOp::Shr,
+            left,
+            right,
+        } => {
+            let (tlo, thi) = type_bounds(e.ty)?;
+            // Soundness: signed right shift reinterprets its LHS as signed 32-bit `i32` FIRST!
+            // Only apply monotonic shift bounds when `left` fits losslessly in `[I32_MIN, I32_MAX]`.
+            if let Some((sh, sh2)) = eval_interval(right, state, vmap)
+                && sh == sh2
+                && (0..=31).contains(&sh)
+                && let Some((lo, hi)) = eval_interval(left, state, vmap)
+                && lo >= I32_MIN_128
+                && hi <= I32_MAX_128
+            {
+                let slo = ((lo as i32) >> (sh as u32)) as i128;
+                let shi = ((hi as i32) >> (sh as u32)) as i128;
+                return Some((slo.min(shi), slo.max(shi)));
             }
             Some((tlo, thi))
         }
@@ -431,17 +470,26 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
     }
 
     // Binary-search midpoint pattern: `lo + ((hi - lo) >> 1)` or `lo + ((hi - lo) >>> 1)`!
-    // When `lo < hi` and `0 <= lo <= hi <= I32_MAX`, `lo <= mid <= hi - 1` holds unconditionally!
+    // When `lo < hi` and `0 <= lo <= hi <= I32_MAX`, `lo_old <= mid <= hi_old - 1` holds unconditionally.
+    // Compute pre-state relational bounds BEFORE forgetting `dv` so self-assignment (`hi = lo + ((hi - lo) >> 1)`)
+    // NEVER adds `hi - hi <= -1` (which would unsoundly collapse a reachable state to `⊥`)!
     if let Some((lo_v, hi_v)) = recognize_midpoint(rhs, state, vmap) {
+        let old = state.clone();
         let mut next = state.clone();
         next.forget(dv);
-        next.add_diff(lo_v, dv, 0); // lo <= mid
-        next.add_diff(dv, hi_v, -1); // mid <= hi - 1 (mid < hi)
-        if let Some((lo_b, _)) = state.bounds(lo_v).0.map(|l| (l, 0)) {
-            next.add_lower(dv, lo_b);
-        }
-        if let Some(hi_b) = state.bounds(hi_v).1 {
-            next.add_upper(dv, hi_b - 1);
+        let n = next.len();
+        for k in 0..n {
+            if k == dv {
+                continue;
+            }
+            // `k - dv <= k - lo_old` since `lo_old <= dv`.
+            if let Some(c) = old.diff_upper(k, lo_v) {
+                next.add_diff(k, dv, c);
+            }
+            // `dv - k <= (hi_old - 1) - k` since `dv <= hi_old - 1`.
+            if let Some(c) = old.diff_upper(hi_v, k) {
+                next.add_diff(dv, k, c - 1);
+            }
         }
         *state = next;
         return;
@@ -815,31 +863,124 @@ pub(crate) fn check_ensures_cond(
 }
 
 pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
-    if let ExprKind::ValueArrayPush { arr, .. } = &e.kind
-        && let ExprKind::Local(l) = arr.kind
-        && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
-    {
-        state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+    match &e.kind {
+        ExprKind::ValueArrayPush { arr, value } => {
+            havoc_push_effects(state, arr, vmap);
+            havoc_push_effects(state, value, vmap);
+            if let ExprKind::Local(l) = arr.kind
+                && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
+            {
+                state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+            }
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet {
+            buf: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabAtField {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabRowRev {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::BinaryRead {
+            buf: left,
+            offset: right,
+            ..
+        } => {
+            havoc_push_effects(state, left, vmap);
+            havoc_push_effects(state, right, vmap);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray {
+            initial_cap: arg, ..
+        } => havoc_push_effects(state, arg, vmap),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            havoc_push_effects(state, cond, vmap);
+            havoc_push_effects(state, then_expr, vmap);
+            havoc_push_effects(state, else_expr, vmap);
+        }
+        ExprKind::StrSlice { base, start, end } => {
+            havoc_push_effects(state, base, vmap);
+            havoc_push_effects(state, start, vmap);
+            havoc_push_effects(state, end, vmap);
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => {
+            for a in args {
+                havoc_push_effects(state, a, vmap);
+            }
+        }
+        _ => {}
     }
 }
 
 pub(crate) fn collect_assigned_locals(stmts: &[Stmt], out: &mut BTreeSet<LocalId>) {
     for s in stmts {
         match s {
-            Stmt::Assign { local, .. } | Stmt::Let { local, .. } => {
+            Stmt::Assign { local, value, .. } => {
                 out.insert(*local);
+                collect_pushed_locals_expr(value, out);
+            }
+            Stmt::Let { local, init, .. } => {
+                out.insert(*local);
+                collect_pushed_locals_expr(init, out);
+            }
+            Stmt::ExprStmt { expr, .. } => collect_pushed_locals_expr(expr, out),
+            Stmt::IndexAssign {
+                buf, index, value, ..
+            } => {
+                collect_pushed_locals_expr(buf, out);
+                collect_pushed_locals_expr(index, out);
+                collect_pushed_locals_expr(value, out);
+            }
+            Stmt::BinaryWrite {
+                buf, offset, value, ..
+            } => {
+                collect_pushed_locals_expr(buf, out);
+                collect_pushed_locals_expr(offset, out);
+                collect_pushed_locals_expr(value, out);
             }
             Stmt::If {
+                cond,
                 then_body,
                 else_body,
                 ..
             } => {
+                collect_pushed_locals_expr(cond, out);
                 collect_assigned_locals(then_body, out);
                 collect_assigned_locals(else_body, out);
             }
-            Stmt::While { body, .. } => collect_assigned_locals(body, out),
+            Stmt::While { cond, body, .. } => {
+                collect_pushed_locals_expr(cond, out);
+                collect_assigned_locals(body, out);
+            }
             Stmt::ForCounted(cf) => {
                 out.insert(cf.iv);
+                collect_pushed_locals_expr(&cf.init, out);
+                collect_pushed_locals_expr(&cf.limit, out);
                 collect_assigned_locals(&cf.body, out);
             }
             Stmt::SwitchUnion {
@@ -851,12 +992,127 @@ pub(crate) fn collect_assigned_locals(stmts: &[Stmt], out: &mut BTreeSet<LocalId
                 collect_assigned_locals(default_body, out);
             }
             Stmt::SwitchInt {
-                arms, default_body, ..
+                scrutinee,
+                arms,
+                default_body,
+                ..
             } => {
+                collect_pushed_locals_expr(scrutinee, out);
                 for (_, b) in arms {
                     collect_assigned_locals(b, out);
                 }
                 collect_assigned_locals(default_body, out);
+            }
+            Stmt::Return { value: Some(v), .. } => collect_pushed_locals_expr(v, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
+    match &e.kind {
+        ExprKind::ValueArrayPush { arr, value } => {
+            if let ExprKind::Local(l) = arr.kind {
+                out.insert(l);
+            }
+            collect_pushed_locals_expr(arr, out);
+            collect_pushed_locals_expr(value, out);
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet {
+            buf: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabAtField {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabRowRev {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::BinaryRead {
+            buf: left,
+            offset: right,
+            ..
+        } => {
+            collect_pushed_locals_expr(left, out);
+            collect_pushed_locals_expr(right, out);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray {
+            initial_cap: arg, ..
+        } => collect_pushed_locals_expr(arg, out),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_pushed_locals_expr(cond, out);
+            collect_pushed_locals_expr(then_expr, out);
+            collect_pushed_locals_expr(else_expr, out);
+        }
+        ExprKind::StrSlice { base, start, end } => {
+            collect_pushed_locals_expr(base, out);
+            collect_pushed_locals_expr(start, out);
+            collect_pushed_locals_expr(end, out);
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => {
+            for a in args {
+                collect_pushed_locals_expr(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_counted_for_spans(stmts: &[Stmt], out: &mut Vec<u32>) {
+    for s in stmts {
+        match s {
+            Stmt::ForCounted(cf) => {
+                out.push(cf.span);
+                collect_counted_for_spans(&cf.body, out);
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_counted_for_spans(then_body, out);
+                collect_counted_for_spans(else_body, out);
+            }
+            Stmt::While { body, .. } => collect_counted_for_spans(body, out),
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    collect_counted_for_spans(&a.body, out);
+                }
+                collect_counted_for_spans(default_body, out);
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, b) in arms {
+                    collect_counted_for_spans(b, out);
+                }
+                collect_counted_for_spans(default_body, out);
             }
             _ => {}
         }

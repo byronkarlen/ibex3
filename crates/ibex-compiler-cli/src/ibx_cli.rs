@@ -517,6 +517,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                     esm_exports: !runner,
                     emit_runner: runner,
                     contracts: contracts_mode,
+                    force_checked_bounds: false,
                 },
             );
             if out_path == Path::new("-") {

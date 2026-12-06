@@ -84,6 +84,7 @@ fn run_native_and_node(stem: &str, src: &str, contracts: ContractMode) -> (Strin
             esm_exports: false,
             emit_runner: true,
             contracts,
+            force_checked_bounds: false,
         },
     );
     let js_path = tmp_file(stem, "mjs");
@@ -223,6 +224,7 @@ export function sumPrices(raw: Uint8Array): u32 {
             esm_exports: false,
             emit_runner: false,
             contracts: ContractMode::Erase,
+            force_checked_bounds: false,
         },
     );
     let csv: String = slab_bytes
@@ -471,15 +473,41 @@ function benchMain(): i53 {
         "expected checkedDiv to be proved safe in applyLedgerStep: {:?}",
         ch_led.report.obligations
     );
-    let c_led = emit_c(&ch_led.module, &CEmitOptions { emit_main: false, ..Default::default() });
-    let step_fn_c = c_led
+    // Soundness: under `--contracts=boundary`, `requires(divisor > 0)` is enforced at entry so
+    // `ibx_checked_i32_div` IS safely eliminated; under `--contracts=erase`, the div check MUST stay!
+    let c_led_boundary = emit_c(
+        &ch_led.module,
+        &CEmitOptions {
+            emit_main: false,
+            contracts: ContractMode::Boundary,
+            ..Default::default()
+        },
+    );
+    let step_fn_boundary = c_led_boundary
         .split("ibx_impl_0_applyLedgerStep")
         .nth(2)
         .and_then(|s| s.split("ibx_applyLedgerStep").next())
         .unwrap_or("");
     assert!(
-        !step_fn_c.contains("ibx_checked_i32_div"),
-        "Tier 1 should eliminate runtime div check when divisor > 0:\n{step_fn_c}"
+        !step_fn_boundary.contains("ibx_checked_i32_div"),
+        "Tier 1 should eliminate runtime div check when divisor > 0 in Boundary mode:\n{step_fn_boundary}"
+    );
+    let c_led_erase = emit_c(
+        &ch_led.module,
+        &CEmitOptions {
+            emit_main: false,
+            contracts: ContractMode::Erase,
+            ..Default::default()
+        },
+    );
+    let step_fn_erase = c_led_erase
+        .split("ibx_impl_0_applyLedgerStep")
+        .nth(2)
+        .and_then(|s| s.split("ibx_applyLedgerStep").next())
+        .unwrap_or("");
+    assert!(
+        step_fn_erase.contains("ibx_checked_i32_div"),
+        "Soundness: Erase mode must retain runtime div check when `requires(divisor > 0)` is erased:\n{step_fn_erase}"
     );
     let (nat_l, js_l) = run_native_and_node("m2_ledger", ledger_src, ContractMode::Check);
     assert_eq!(nat_l, "OK 500000249975");
@@ -498,7 +526,7 @@ function benchMain(): i53 { return addOverflow(i53(9007199254740991), i53(1)); }
     let _ = std::fs::remove_file(&bin_ovf);
     assert!(!nat_ovf.status.success());
     assert!(String::from_utf8_lossy(&nat_ovf.stderr).contains("i53 overflow"));
-    let js_ovf = emit_js(&ch_ovf.module, &JsEmitOptions { esm_exports: false, emit_runner: true, contracts: ContractMode::Erase });
+    let js_ovf = emit_js(&ch_ovf.module, &JsEmitOptions { esm_exports: false, emit_runner: true, contracts: ContractMode::Erase, force_checked_bounds: false });
     let jsp_ovf = tmp_file("i53_ovf", "mjs");
     std::fs::write(&jsp_ovf, &js_ovf).expect("write ovf js");
     let node_ovf = Command::new("node").arg(&jsp_ovf).output().expect("run ovf node");
@@ -754,6 +782,7 @@ export function clampBug(x: i32): i32 {
             esm_exports: true,
             emit_runner: false,
             contracts: ContractMode::Check,
+            force_checked_bounds: false,
         },
     );
     std::fs::write(&mjs_target, &mjs_src).expect("write target mjs");
@@ -779,8 +808,10 @@ export function squareNonNeg(x: i32): i32 {
     let wrep = falsify_module(&ch_weak, &FalsifyOptions::default()).expect("falsify weak");
     assert!(wrep.ok, "sound kernel should have zero confirmed bugs");
     assert!(
-        wrep.findings.iter().any(|f| f.kind == FindingKind::WeakInvariant),
-        "expected IBX3002 [WEAK_INVARIANT]: {wrep:?}"
+        wrep.findings
+            .iter()
+            .any(|f| f.kind == FindingKind::NoCounterexampleFound),
+        "expected honest IBX3002 [NO_COUNTEREXAMPLE_FOUND]: {wrep:?}"
     );
     assert!(wrep.diagnostics.iter().any(|d| d.code == "IBX3002"));
 

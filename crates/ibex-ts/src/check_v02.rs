@@ -466,6 +466,7 @@ impl Checker {
             entry_exclusivity_pairs: Vec::new(),
             guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
+            unchecked_depends_on_requires: false,
             span,
         });
         Expr {

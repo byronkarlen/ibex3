@@ -108,6 +108,9 @@ pub struct Function {
     pub guaranteed_disjoint_pairs: Vec<(LocalId, LocalId)>,
     /// Per-parameter transitive write flags populated by `certify.rs` (for `&mut [T]` vs `&[T]` Rust FFI).
     pub written_params: Vec<bool>,
+    /// `true` when Tier 1 assumed unverified `requires(...)` preconditions on this function.
+    /// Under `ContractMode::Erase`, emitters MUST NOT trust `unchecked` flags when this is set!
+    pub unchecked_depends_on_requires: bool,
     pub span: u32,
 }
 

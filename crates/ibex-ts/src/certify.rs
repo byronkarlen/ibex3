@@ -458,14 +458,56 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
     // to discharge general bounds checks, `i53` overflow, checked div/mod, and contracts!
     let t1 = verify_module_t1(module, &mut diags);
 
-    // Step 4: Refresh `bounds_eliminated`, `tier`, and enforce `IBX2002` / `IBX2007` after Tier 1.
+    // Step 4: Refresh own `bounds_eliminated`, then propagate `bounds_eliminated`,
+    // `disjoint_buffers`, `total` (unproved `while` + recursion), and `tier` TRANSITIVELY
+    // across `direct_calls` so an exported wrapper never claims `T0` or `total` over a weaker callee!
+    let nf = module.functions.len();
+    let mut own_bounds_elim = vec![false; nf];
+    let mut own_disjoint = vec![false; nf];
+    let mut trans_unproved_while = t1.fn_unproved_while.clone();
+    let mut trans_rec = recursive_fns.clone();
     for (i, func) in module.functions.iter().enumerate() {
         let entry = &mut fn_entries[i];
         let mut loop_idx = 0usize;
         refresh_loop_bounds_post_t1(&func.body, &mut entry.loops, &mut loop_idx, &mut diags);
         let fn_checked_remaining = has_any_checked_indexing_stmts(&func.body);
-        entry.bounds_eliminated =
+        own_bounds_elim[i] =
             !fn_checked_remaining && entry.loops.iter().all(|l| l.bounds_eliminated);
+        own_disjoint[i] = entry.disjoint_buffers;
+    }
+    let mut trans_bounds_elim = own_bounds_elim;
+    let mut trans_disjoint = own_disjoint;
+    loop {
+        let mut changed = false;
+        for i in 0..nf {
+            for &callee in &direct_calls[i] {
+                let ci = callee.0 as usize;
+                if !trans_bounds_elim[ci] && trans_bounds_elim[i] {
+                    trans_bounds_elim[i] = false;
+                    changed = true;
+                }
+                if !trans_disjoint[ci] && trans_disjoint[i] {
+                    trans_disjoint[i] = false;
+                    changed = true;
+                }
+                if trans_unproved_while[ci] && !trans_unproved_while[i] {
+                    trans_unproved_while[i] = true;
+                    changed = true;
+                }
+                if trans_rec[ci] && !trans_rec[i] {
+                    trans_rec[i] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (i, func) in module.functions.iter().enumerate() {
+        let entry = &mut fn_entries[i];
+        entry.bounds_eliminated = trans_bounds_elim[i];
+        entry.disjoint_buffers = trans_disjoint[i];
         entry.tier = if entry.no_alloc && entry.bounds_eliminated && entry.disjoint_buffers {
             "T0"
         } else {
@@ -475,17 +517,17 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             diags.error(
                 "IBX2002",
                 func.span,
-                format!("Function `{}` failed `bounds-eliminated` certification on one or more loops", func.name),
-                "A loop or expression inside this function indexes a buffer not statically proven within `0..len`.",
+                format!("Function `{}` failed `bounds-eliminated` certification on one or more loops or callees", func.name),
+                "A loop, expression, or transitive callee indexes a buffer not statically proven within `0..len`.",
                 "Use a canonical counted `for` loop or add relational bounds / `requires(...)`.",
             );
         }
-        if func.req.total && !recursive_fns[i] && t1.fn_unproved_while[i] {
+        if func.req.total && !recursive_fns[i] && (trans_unproved_while[i] || trans_rec[i]) {
             diags.error(
                 "IBX2007",
                 func.span,
-                format!("Function `{}` failed `total` certification (unproven `while` termination)", func.name),
-                "A `while` loop lacks a Tier-1-verified `decreases(...)` termination measure.",
+                format!("Function `{}` failed `total` certification (unproven `while` termination or recursive callee)", func.name),
+                "A `while` loop (or transitive callee) lacks a Tier-1-verified `decreases(...)` termination measure.",
                 "Add `decreases(hi - lo)` (or rewrite as a bounded counted `for` loop).",
             );
         }
@@ -850,10 +892,19 @@ fn certify_counted_for(
         notes.push("loop induction variable is modified inside loop body".into());
     }
 
+    let has_early_exit = stmts_have_early_exit(&cf.body);
     if direction_safe && iv_clean {
         for (&bref, &max_off) in &iv_indexed_bufs {
             let reassigned = matches!(bref, BufRef::Local(l) if mutated_locals.contains(&l));
             let resized = pushed_bufs.contains(&bref);
+            // Soundness: if the loop can `return`/`break` early (e.g. `firstZero`), NEVER emit a
+            // speculative pre-loop trap guard `lim > buf.len` that would trap before the early exit!
+            // Only hoist unconditionally when no runtime pre-loop guard is needed (`limit == buf.length`,
+            // non-inclusive, `max_off == 0`); other accesses in early-exit loops are discharged by Tier 1 DBM!
+            let guard_free = cf.step > 0 && cf.limit_buf == Some(bref) && !cf.inclusive && max_off == 0;
+            if has_early_exit && !guard_free {
+                continue;
+            }
             if !reassigned && !resized {
                 hoisted_bufs.push(bref);
                 hoisted_max_off.push(max_off);
@@ -998,5 +1049,89 @@ fn certify_counted_for(
         notes,
     });
     loops.extend(child_loops);
+}
+
+/// True if `stmts` contains a `return` or `break` targeting the enclosing loop (not nested loops).
+fn stmts_have_early_exit(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Return { .. } | Stmt::Break { .. } => return true,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_have_early_exit(then_body) || stmts_have_early_exit(else_body) {
+                    return true;
+                }
+            }
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                if arms.iter().any(|a| stmts_have_early_exit(&a.body))
+                    || stmts_have_early_exit(default_body)
+                {
+                    return true;
+                }
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                if arms.iter().any(|(_, b)| stmts_have_early_exit(b))
+                    || stmts_have_early_exit(default_body)
+                {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if stmts_have_return(body) {
+                    return true;
+                }
+            }
+            Stmt::ForCounted(cf) if stmts_have_return(&cf.body) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stmts_have_return(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Return { .. } => return true,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_have_return(then_body) || stmts_have_return(else_body) {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if stmts_have_return(body) {
+                    return true;
+                }
+            }
+            Stmt::ForCounted(cf) if stmts_have_return(&cf.body) => return true,
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                if arms.iter().any(|a| stmts_have_return(&a.body)) || stmts_have_return(default_body)
+                {
+                    return true;
+                }
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } if arms.iter().any(|(_, b)| stmts_have_return(b))
+                || stmts_have_return(default_body) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 

@@ -143,7 +143,8 @@ pub(crate) struct FnCtx {
     pub ret_ty: Ty,
     pub loop_depth: u32,
     pub in_spec: bool,
-    pub allow_old_result: bool,
+    pub allow_old: bool,
+    pub allow_result: bool,
     pub fn_req: CertReq,
 }
 
@@ -156,7 +157,8 @@ impl FnCtx {
             ret_ty,
             loop_depth: 0,
             in_spec: false,
-            allow_old_result: false,
+            allow_old: false,
+            allow_result: false,
             fn_req: CertReq::default(),
         }
     }
@@ -1188,6 +1190,7 @@ impl Checker {
                 self.check_stmt(stmt, &mut ctx, &mut body);
             }
         }
+        self.validate_contract_placement(&body, &ctx.locals);
         crate::ir::Function {
             id: sig.id,
             name: sig.name,
@@ -1201,6 +1204,7 @@ impl Checker {
             entry_exclusivity_pairs: Vec::new(),
             guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
+            unchecked_depends_on_requires: false,
             span: sig.span,
         }
     }

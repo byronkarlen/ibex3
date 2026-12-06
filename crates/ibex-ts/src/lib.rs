@@ -31,6 +31,7 @@ pub mod falsify;
 pub mod ir;
 pub mod module_link;
 mod monomorph;
+pub mod self_audit;
 pub mod trap;
 pub mod types;
 pub mod verify_dbm;
@@ -151,5 +152,7 @@ mod tests;
 mod v02_tests;
 #[cfg(test)]
 mod v03_mobile_tests;
+#[cfg(test)]
+mod v051_tests;
 #[cfg(test)]
 mod v05_verify_tests;

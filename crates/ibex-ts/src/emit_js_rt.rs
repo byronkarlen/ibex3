@@ -4,9 +4,14 @@
 //!
 //! @ref LLP 0017#summary — zero-runtime plain browser JS helpers
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::ir::{ConstTableData, ContractKind, Expr, ExprKind, Stmt};
+use crate::ir::{
+    BinaryKind, CertReq, ConstTableData, ContractKind, Expr, ExprKind, Function, LocalId, Stmt,
+    StrOp,
+};
+use crate::types::{FnId, SymId, Ty};
 
 #[derive(Default)]
 pub(crate) struct UsedHelpers {
@@ -86,7 +91,7 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     }
     if u.check_disjoint {
         out.push_str(
-            "function __ibxCheckDisjoint(a, b) { const ab = a._buf || a.buffer, bb = b._buf || b.buffer; if (ab !== bb) return; const as = a._buf ? a._start : a.byteOffset, ae = a._buf ? a._end : as + a.byteLength, bs = b._buf ? b._start : b.byteOffset, be = b._buf ? b._end : bs + b.byteLength; if (as < be && bs < ae) __ibxTrap(\"aliased mutable buffer\"); }\n",
+            "function __ibxCheckDisjoint(a, b) { const ab = a instanceof ArrayBuffer ? a : (a._buf || a.buffer), bb = b instanceof ArrayBuffer ? b : (b._buf || b.buffer); if (!ab || ab !== bb) return; const as = a instanceof ArrayBuffer ? 0 : (a._buf ? a._start : a.byteOffset), ae = a instanceof ArrayBuffer ? a.byteLength : (a._buf ? a._end : as + a.byteLength), bs = b instanceof ArrayBuffer ? 0 : (b._buf ? b._start : b.byteOffset), be = b instanceof ArrayBuffer ? b.byteLength : (b._buf ? b._end : bs + b.byteLength); if (as === ae || bs === be) return; if (as < be && bs < ae) __ibxTrap(\"aliased mutable buffer\"); }\n",
         );
     }
     if u.idiv {
@@ -377,6 +382,275 @@ pub(crate) fn js_collect_old_expr<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Exp
             }
         }
         _ => {}
+    }
+}
+
+pub(crate) fn emit_js_export_domain_checks(
+    func: &Function,
+    used: &mut UsedHelpers,
+    out: &mut String,
+) {
+    if !func.exported {
+        return;
+    }
+    for &pid in &func.params {
+        let l = &func.locals[pid.0 as usize];
+        let name = &l.name;
+        match l.ty {
+            Ty::I32 => {
+                used.trap = true;
+                let _ = writeln!(
+                    out,
+                    "  if (typeof {name} !== \"number\" || ({name} | 0) !== {name}) __ibxTrap(\"expected exact i32 for `{name}`\");"
+                );
+            }
+            Ty::U32 => {
+                used.trap = true;
+                let _ = writeln!(
+                    out,
+                    "  if (typeof {name} !== \"number\" || ({name} >>> 0) !== {name}) __ibxTrap(\"expected exact u32 for `{name}`\");"
+                );
+            }
+            Ty::I53 => {
+                used.trap = true;
+                let _ = writeln!(
+                    out,
+                    "  if (typeof {name} !== \"number\" || !Number.isSafeInteger({name})) __ibxTrap(\"expected exact i53 for `{name}`\");"
+                );
+            }
+            Ty::Bool => {
+                used.trap = true;
+                let _ = writeln!(
+                    out,
+                    "  if (typeof {name} !== \"boolean\") __ibxTrap(\"expected boolean for `{name}`\");"
+                );
+            }
+            Ty::TypedArray(_) | Ty::BytesView | Ty::StrSlice => {
+                used.trap = true;
+                let _ = writeln!(
+                    out,
+                    "  if ({name}.length > 2147483647) __ibxTrap(\"buffer length exceeds i32 max\");"
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collect parameter buffer locals read inside any `old(...)` expression so `--contracts=check`
+/// can deep-snapshot their entry contents (`__old_buf_N = buf.slice()`), making both `old(a)[i]`
+/// and `forall(0, n, (i) => old(a[i]) === a[i])` observe true pre-state contents!
+pub(crate) fn js_collect_old_buf_params(func: &Function) -> Vec<LocalId> {
+    let mut set = BTreeSet::new();
+    let mut olds = Vec::new();
+    js_collect_old_stmts(&func.body, &mut olds);
+    for (_, inner) in olds {
+        collect_buf_locals_in_expr(inner, func, &mut set);
+    }
+    set.into_iter().collect()
+}
+
+fn collect_buf_locals_in_expr(e: &Expr, func: &Function, out: &mut BTreeSet<LocalId>) {
+    match &e.kind {
+        ExprKind::Local(l) => {
+            let decl = &func.locals[l.0 as usize];
+            if decl.is_param && decl.ty.is_buffer() {
+                out.insert(*l);
+            }
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet {
+            buf: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabAtField {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabRowRev {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::BinaryRead {
+            buf: left,
+            offset: right,
+            ..
+        } => {
+            collect_buf_locals_in_expr(left, func, out);
+            collect_buf_locals_in_expr(right, func, out);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::Old(arg) => collect_buf_locals_in_expr(arg, func, out),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_buf_locals_in_expr(cond, func, out);
+            collect_buf_locals_in_expr(then_expr, func, out);
+            collect_buf_locals_in_expr(else_expr, func, out);
+        }
+        ExprKind::StrSlice { base, start, end } => {
+            collect_buf_locals_in_expr(base, func, out);
+            collect_buf_locals_in_expr(start, func, out);
+            collect_buf_locals_in_expr(end, func, out);
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            collect_buf_locals_in_expr(lo, func, out);
+            collect_buf_locals_in_expr(hi, func, out);
+            collect_buf_locals_in_expr(body, func, out);
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. } => {
+            for a in args {
+                collect_buf_locals_in_expr(a, func, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
+    match &e.kind {
+        ExprKind::Local(l) => !func.locals[l.0 as usize].is_param,
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet {
+            buf: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabAtField {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabRowRev {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::BinaryRead {
+            buf: left,
+            offset: right,
+            ..
+        } => js_expr_uses_non_param_local(left, func) || js_expr_uses_non_param_local(right, func),
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::Old(arg) => js_expr_uses_non_param_local(arg, func),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            js_expr_uses_non_param_local(cond, func)
+                || js_expr_uses_non_param_local(then_expr, func)
+                || js_expr_uses_non_param_local(else_expr, func)
+        }
+        ExprKind::StrSlice { base, start, end } => {
+            js_expr_uses_non_param_local(base, func)
+                || js_expr_uses_non_param_local(start, func)
+                || js_expr_uses_non_param_local(end, func)
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. } => args.iter().any(|a| js_expr_uses_non_param_local(a, func)),
+        _ => false,
+    }
+}
+
+pub(crate) fn empty_js_fn() -> Function {
+    Function {
+        id: FnId(0),
+        name: String::new(),
+        sym: SymId(0),
+        exported: false,
+        params: Vec::new(),
+        ret_ty: Ty::Void,
+        locals: Vec::new(),
+        body: Vec::new(),
+        req: CertReq::default(),
+        entry_exclusivity_pairs: Vec::new(),
+        guaranteed_disjoint_pairs: Vec::new(),
+        written_params: Vec::new(),
+        unchecked_depends_on_requires: false,
+        span: 0,
+    }
+}
+
+pub(crate) fn js_str_op_helper(op: StrOp, used: &mut UsedHelpers) -> &'static str {
+    match op {
+        StrOp::Eq => {
+            used.str_eq = true;
+            "__ibxStrEq"
+        }
+        StrOp::StartsWith => {
+            used.str_starts_with = true;
+            "__ibxStrStartsWith"
+        }
+        StrOp::Contains => {
+            used.str_contains = true;
+            "__ibxStrContains"
+        }
+        StrOp::ContainsAsciiFold => {
+            used.str_contains_fold = true;
+            "__ibxStrContainsFold"
+        }
+        StrOp::Compare => {
+            used.str_compare = true;
+            "__ibxStrCompare"
+        }
+        StrOp::Hash32 => {
+            used.str_hash32 = true;
+            "__ibxStrHash32"
+        }
+    }
+}
+
+pub(crate) fn js_bin_read_helper(kind: BinaryKind, used: &mut UsedHelpers) -> &'static str {
+    match kind {
+        BinaryKind::U16 => {
+            used.bin_read_u16 = true;
+            "__ibxReadU16LE"
+        }
+        BinaryKind::I16 => {
+            used.bin_read_i16 = true;
+            "__ibxReadI16LE"
+        }
+        BinaryKind::I32 => {
+            used.bin_read_i32 = true;
+            "__ibxReadI32LE"
+        }
+        BinaryKind::U32 => {
+            used.bin_read_u32 = true;
+            "__ibxReadU32LE"
+        }
+        BinaryKind::F32 => {
+            used.bin_read_f32 = true;
+            "__ibxReadF32LE"
+        }
+        BinaryKind::F64 => {
+            used.bin_read_f64 = true;
+            "__ibxReadF64LE"
+        }
     }
 }
 
