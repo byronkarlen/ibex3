@@ -10,20 +10,13 @@ If you are building a Rust project and want to script it with TypeScript or Java
 
 ## Core Highlights
 
-- **Agent-Native:** Built for both AI agents *executing* code and AI agents *building* software:
-  - **`ibex-agent` & `ibex3-agent` (Code Mode sandbox):** Stateful `AgentSession` with quiescent `checkpoint`/`rollback`/`fork`, JSON Schema tool registry & live `.d.ts` generator, taint-tracked capability policy, deterministic virtual-time `TurnDriver`, async-event-complete lossless `ReplayBundle`, thread-pinned `VmPool`, and an NDJSON stdio worker.
-  - **Fast, inspectable, deterministic turns:** **20–25 µs** isolated `RealmTemplate` resets, native `.ts`/`.tsx` compilation with exact `file:line:col` stack traces, pipeable CLI with `--json` envelopes, `--describe --json` live capability introspection, semantic exit codes (`0..=6`), and relocatable `IBS0` snapshots.
-  - **Built for agent-authored codebases:** Clean modular Rust workspace, zero C++/CMake build glue, linked design specs, and diffable capability policies.
-- **Capability Security Built In:** Zero ambient authority by default (`eval`, `new Function`, `fs`, `fetch`, `process`, and `node:*` do not exist unless explicitly granted). Natively frozen, override-safe built-in intrinsics (`0%` hot-path overhead), unforgeable `#private` storage, compile-time per-package lexical capability injection with fail-closed `.ibc` `CapManifest` verification, and a generational, GC-reclaimed, synchronously revocable `CapTable` (`RevocationEpoch`) that revokes even stashed closures.
-- **Deterministic, Resumable Fuel:** Easily constrain untrusted or agent-generated execution with cross-platform deterministic fuel (`--fuel`, `set_fuel_budget`, `run_module_stepped`, `resume_with_fuel`) that meters backward branches, calls, allocations, `RegExp` steps, and microtasks identically on x86-64 and arm64 — alongside optional wall-clock deadlines (`--timeout-ms`), synchronous host interrupts, and an uncatchable `max_heap_bytes` cap (covering JS heap, external `ArrayBuffer`s, host strings, `SymbolTable`, and atoms) that guest `try/catch` cannot swallow.
-- **Selective Native AOT Compilation (`ibex3c --aot`):** Compile whole TS/JS modules — or profile/heuristic-selected hot functions (`--aot-select auto`, bounded by `--aot-text-budget-kb`) — ahead of time to C11 native machine code with exact `--step-fuel` interpreter parity and zero JIT. Reaches JIT-class speed (beating both Node and Bun on app-shaped JS kernels geomean on x86-64) at ~1/50 the binary size while staying 100% iOS-compliant.
-- **Verified (with receipts):**
-  - **Continuously built Lean 4 semantic oracle ([`formal/IbexFormal/`](./formal/IbexFormal/)):** Machine-checked proofs (`0 sorry`) covering NaN-boxed `Value`/`SmallValue` tag disjointness & `HostCap` unforgeability, bytecode verifier, GC, Shape/PIC, and CapSec, differentially tested against the live VM.
-  - **98.91% raw strict ES2024 on upstream `tc39/test262`:** 33,801 / 34,172 passing tests (all 371 remaining edge cases tracked in [`scripts/test262-known-issues.json`](./scripts/test262-known-issues.json) and mapped to open issues), verified under both normal execution and a full **33,801-test `IBEX_GC_STRESS=1` sweep** (moving GC on every allocation).
-  - **Continuous sanitizers, parity & fuzzing:** GitHub CI runs Linux x86-64 + macOS arm64 tests, C **ASan + UBSan**, AOT+UBSan, `IBEX_GC_STRESS=1`, differential `--step-fuel 1` AOT == interpreter parity, and a 3-track fuzzing suite covering malformed `.ibc`, `IBS0` snapshots, and CapSec boundaries ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml), [`scripts/verify-async.sh`](./scripts/verify-async.sh)).
-  - **Archived Harmonic Aristotle binary audits ([`formal/aristotle/`](./formal/aristotle/README.md)):** Point-in-time x86-64 release-binary code-level audits (pinned to `4aad5cc`) on `ibex-value`, `ibex-bc`, and `ibex-aot` whose refuted counterexamples were fixed and regression-tested on `main`.
-- **Zero-Copy Rust ↔ TS/JS Data Sharing (`ibex-seam`):** Pass pre-shaped record batches, refcounted `SharedBytes`, 8-byte-aligned `TypedSlab` tables, single-writer ping-pong `FrameBuffer`s, and generational `OpaqueHandle`s directly across Rust and JS/TS without serializing through JSON (`185–234 µs` for a full 256-row typed turn including `URL` + `TextEncoder`/`TextDecoder`), plus an opt-in `serde` bridge (`features = ["serde"]`).
-- **Small, Fast, Zero-JIT, Pay-for-What-You-Use:** Stripped runtime is **1.15–1.60 MiB** on macOS arm64 (**1.61–1.95 MiB** on Linux x86-64) with **3.8–4.3 MiB** cold-boot RSS, 64-bit NaN-boxed registers, 32-bit compressed heap cage, generational copying GC, hidden-class shapes with 4-entry PICs, and a register-pinned C computed-goto dispatch kernel. Optional crates (`ibex-agent`, `ibex-web-core`, `ibex-intl`, `ibex-seam`, `ibex-inspect`, `ibex-native-abi`, `ibex-compile`) link **0 bytes** when omitted.
+- **Agent-Native:** Built for agents executing code (**20–25 µs** isolated realm resets, native `.ts`/`.tsx` with exact `file:line:col` stack traces, pipeable `--json` CLI, plus opt-in `ibex-agent` for stateful `checkpoint`/`rollback`/`fork`, auto-generated tool `.d.ts`, taint tracking, and lossless replay) and for agent-built codebases (modular Rust crates, zero C++/CMake glue, diffable grant policies).
+- **Capability Security Built In:** Zero ambient authority by default — no `eval`, `fs`, `fetch`, or `process` unless explicitly granted. Built-in intrinsics are natively frozen and override-safe (`0%` hot-path overhead), `#private` storage is unforgeable, packages receive lexical capabilities verified before execution, and host handles can be revoked synchronously even if guest code stashed a closure.
+- **Deterministic, Resumable Fuel:** Meter and pause/resume execution identically across x86-64 and arm64 (`--fuel`, `set_fuel_budget`, `resume_with_fuel`), alongside wall-clock deadlines (`--timeout-ms`), host interrupts, and a hard `max_heap_bytes` cap that guest `try/catch` cannot swallow.
+- **Selective Native AOT Compilation (`ibex3c --aot`):** Compile whole modules or auto-selected hot functions (`--aot-select auto`) ahead of time to native C11 machine code with exact `--step-fuel` interpreter parity and zero JIT — hitting JIT-class speed at ~1/50 the binary size while staying iOS-compliant.
+- **Verified (with receipts):** Machine-checked proofs across **Lean 4** (20 headline theorems, `0 sorry`, `0` unexpected axioms in [`formal/IbexFormal/`](./formal/IbexFormal/)), **Verus** (120 verified Rust obligations, `0` assumes/admits covering `Value`, EPT, `CapTable`, `PackagePolicy`, verifier, and rooting in [`formal/verus/`](./formal/verus/)), and **Z3** (5/5 IEEE-754 NaN-boxing proofs), recorded in [`VERIFICATION.json`](./VERIFICATION.json) with an explicit [`TCB.md`](./TCB.md) — backed by **98.91%** upstream `tc39/test262` (33,801 / 34,172 + full moving-GC stress sweep), Linux + macOS CI with C **ASan + UBSan**, 3-track fuzzing, and archived Harmonic Aristotle binary audits ([`formal/aristotle/`](./formal/aristotle/README.md)).
+- **Zero-Copy Rust ↔ TS/JS Data Sharing (`ibex-seam`):** Pass pre-shaped records, refcounted byte buffers, aligned typed tables, and ping-pong numeric frames across Rust and TS/JS without JSON serialization (`185–234 µs` for a 256-row typed turn), plus an opt-in `serde` bridge.
+- **Small, Fast, Pay-for-What-You-Use:** **1.15–1.60 MiB** stripped on macOS arm64 (**1.61–1.95 MiB** on Linux x86-64), **3.8–4.3 MiB** cold RSS, zero JIT, and **0 bytes** linked for any omitted optional crate (`ibex-agent`, `ibex-web-core`, `ibex-intl`, `ibex-seam`, `ibex-inspect`, `ibex-native-abi`, `ibex-compile`).
 
 ---
 
@@ -50,7 +43,7 @@ For Rust hosts and agent-built software, `ibex3` is designed to replace both **Q
 | **Rust embedding & zero-copy data seam** | Native Rust crates + `ibex-seam` | C API / wrapper crate, no seam | C++ / JSI / CMake + ICU | Heavy C++ bindings |
 | **Built-in capability security (`CapTable` + lockdown)** | Yes (0% hot-path overhead) | No | No | No |
 | **Deterministic resumable fuel & replay** | Yes (cross-platform pause/resume + `ReplayBundle`) | No (interrupt callback only) | No | No |
-| **Formal verification (Lean 4)** | Yes (`0 sorry` oracle + Aristotle audits) | No | No | No |
+| **Formal verification** | Yes (Lean 4 + Verus 120 + Z3 + [`TCB.md`](./TCB.md)) | No | No | No |
 | **Production battle-testing** | Pre-1.0 (young; pair w/ OS sandbox) | Mature (years in prod) | Mature (Meta / React Native) | Mature |
 
 In short: compared to **QuickJS**, `ibex3` is **3.8× faster overall (4.5× on app-shaped kernels, up to 11× on allocations)** while adding native TypeScript, selective native AOT, capability security, deterministic fuel, and zero-copy Rust data sharing at a comparable ~1.2–1.9 MiB footprint. Compared to **Hermes**, `ibex3` sweeps **21/21 workloads (1.75× faster interpreter, 4.0× faster with selective AOT)** at **~1/4 the binary size** and **less than half the RSS**, with zero C++/JSI/CMake build friction.
@@ -118,9 +111,9 @@ cargo build --release -p ibex-aot-rt
 
 There is also an optional interactive TS/JS/TSX REPL (`cargo run --release -p ibex-repl`) supporting top-level `await`, ESM imports, `Ctrl-C` synchronous interruption, `.profile`, `.heap`, and `.snapshot`.
 
-### 2. Embedding in Rust (Capability Security + Resumable Fuel + ~25 µs Resets)
+### 2. Embed in Rust (10 lines to start)
 
-Keep your production binary tiny by compiling `.ts`/`.js` to `.ibc` at build time (via `ibex3c` or a build script pinned to the **exact same `ibex3` git revision**) and linking only `ibex-vm` + `ibex-value` (plus `ibex-seam` if sharing structured data):
+Compile `.ts`/`.js` to `.ibc` at build time (via `ibex3c` or a build script pinned to the **exact same `ibex3` git revision**) and link only `ibex-vm` + `ibex-value` into your runtime binary:
 
 ```toml
 # Runtime Cargo.toml — links 0 bytes of Oxc / ibex-compile / web-core / intl
@@ -129,9 +122,29 @@ ibex-vm = { git = "https://github.com/expo/ibex3.git", rev = "<pinned-rev>" }
 ibex-value = { git = "https://github.com/expo/ibex3.git", rev = "<pinned-rev>" }
 # Optional zero-cost-when-omitted crates:
 # ibex-seam = { git = "https://github.com/expo/ibex3.git", rev = "<pinned-rev>" }
-# ibex-web-core = { git = "https://github.com/expo/ibex3.git", rev = "<pinned-rev>" }
 # ibex-agent = { git = "https://github.com/expo/ibex3.git", rev = "<pinned-rev>" }
+# ibex-web-core = { git = "https://github.com/expo/ibex3.git", rev = "<pinned-rev>" }
 ```
+
+```rust
+use ibex_vm::{Vm, VmConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let ibc = std::fs::read("app.ibc")?;
+    let mut vm = Vm::new(VmConfig {
+        max_heap_bytes: 32 * 1024 * 1024, // hard, uncatchable memory cap
+        ..Default::default()              // lockdown = true, zero ambient authority
+    })?;
+    vm.set_fuel_budget(100_000);          // deterministic cross-platform fuel limit
+
+    let result = vm.run_module(ibc)?;
+    println!("{} (fuel={})", vm.format_value(result), vm.fuel_spent());
+    Ok(())
+}
+```
+
+<details>
+<summary><strong>Full host example: ~25 µs pooled realm resets, revocable capabilities, and resumable fuel</strong></summary>
 
 ```rust
 use ibex_value::Value;
@@ -193,13 +206,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### 3. Zero-Copy Rust ↔ TS/JS Data Sharing (`ibex-seam`)
+</details>
+
+### 3. Stateful Agent Sandbox (`ibex-agent`: Tools, `.d.ts`, Checkpoints & Rollback)
+
+Register JSON-Schema-validated host tools, hand the generated `.d.ts` straight to your model, and run agent turns with shared budgets and instant heap rollback:
+
+```rust
+use ibex_agent::{
+    AgentSandboxConfig, AgentSession, JsonValue, TaskBudget, ToolMeta, ToolOutcome, ToolRegistry,
+};
+use std::sync::Arc;
+
+let mut tools = ToolRegistry::new();
+tools.register(
+    ToolMeta::new("double", "Doubles n", JsonValue::object([("type", JsonValue::String("object".into()))])),
+    Arc::new(|_vm, args| {
+        let n = args.get("n").and_then(JsonValue::as_f64).unwrap_or(0.0);
+        Ok(ToolOutcome::Sync(JsonValue::Number(n * 2.0)))
+    }),
+)?;
+
+let budget = Arc::new(TaskBudget::new(500_000, 10)); // 500k fuel, max 10 tool calls
+let mut session = AgentSession::new(AgentSandboxConfig::default(), tools, budget)?;
+let _prompt_dts = session.emit_dts(); // Live TypeScript declarations for the agent prompt
+
+session.eval("globalThis.total = tools.double({ n: 21 });");
+let ckpt = session.checkpoint("after-42")?;
+session.eval("globalThis.total = 999;");
+session.rollback(&ckpt)?; // Heap restored to 42; spent fuel & tool calls are never refunded
+```
+
+### 4. Zero-Copy Rust ↔ TS/JS Data Sharing (`ibex-seam`)
 
 Register a record shape once per realm and stream pre-shaped rows directly into JS objects — and read typed results and `Uint8Array` bytes straight back into Rust with zero JSON encoding:
 
 ```rust
 use ibex_seam::{
-    ContractShape, as_bytes, end_seam_turn, push_rows_array_with, read_record_row,
+    ContractShape, as_bytes, end_seam_turn, get_plain_prop, push_rows_array_with, read_record_row,
     register_record_shape,
 };
 use ibex_value::Value;
@@ -226,7 +270,8 @@ let res = {
 };
 end_seam_turn(&mut vm)?;
 let first_row = read_record_row(&mut vm, &row_shape, res)?;
-let raw_bytes: &[u8] = as_bytes(&vm, digest_uint8array_val)?;
+let digest_val = get_plain_prop(&mut vm, res, "digest")?;
+let raw_bytes: &[u8] = as_bytes(&vm, digest_val)?;
 ```
 
 Beyond pre-shaped records and opt-in `serde` bridging (`features = ["serde"]`), `ibex-seam` provides four universal cross-language native-memory primitives ([`LLP 0007`](./llp/0007-cross-language-data-seam.rfc.md)): `SharedBytes` (refcounted immutable buffers), `TypedSlab` (8-byte-aligned record tables with row revisions and O(visible)/O(changed) updates), `FrameBuffer` / `RingSlab` (single-writer ping-pong numeric/command arenas with detach-on-publish), and `OpaqueHandle` (generational capability-gated native handles).
