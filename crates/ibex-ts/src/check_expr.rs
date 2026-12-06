@@ -9,6 +9,7 @@ use oxc_ast::ast::*;
 use oxc_span::GetSpan;
 
 use crate::check::{Binding, Checker, FnCtx, extract_const_i32_expr};
+use crate::diag::TextEdit;
 use crate::ir::*;
 use crate::types::*;
 
@@ -469,13 +470,37 @@ impl Checker {
             Expression::StaticMemberExpression(m) => self.check_static_member(m, ctx),
             Expression::ComputedMemberExpression(m) => self.check_computed_member(m, ctx),
             Expression::TSAsExpression(e) => {
-                self.diags.error(
-                    "IBX1004",
-                    span,
-                    "Unsafe `as` type assertions are forbidden in Ibex TS",
-                    "TypeScript `as` assertions are unchecked and break native soundness.",
-                    "Use checked scalar conversions `i32(x)`, `u32(x)`, `f64(x)` (or `x | 0`, `x >>> 0`) instead.",
-                );
+                let target_ty = self.resolve_type(&e.type_annotation);
+                let inner_span = e.expression.span();
+                if matches!(target_ty, Ty::I32 | Ty::U32 | Ty::F64)
+                    && let Some(inner_src) = self.src.get(inner_span.start as usize..inner_span.end as usize)
+                {
+                    let conv = match target_ty {
+                        Ty::I32 => "i32",
+                        Ty::U32 => "u32",
+                        _ => "f64",
+                    };
+                    self.diags.error_with_edit(
+                        "IBX1004",
+                        span,
+                        "Unsafe `as` type assertions are forbidden in Ibex TS",
+                        "TypeScript `as` assertions are unchecked and break native soundness.",
+                        format!("Use checked scalar conversion `{conv}({inner_src})`."),
+                        TextEdit {
+                            start: e.span.start,
+                            end: e.span.end,
+                            replacement: format!("{conv}({inner_src})"),
+                        },
+                    );
+                } else {
+                    self.diags.error(
+                        "IBX1004",
+                        span,
+                        "Unsafe `as` type assertions are forbidden in Ibex TS",
+                        "TypeScript `as` assertions are unchecked and break native soundness.",
+                        "Use checked scalar conversions `i32(x)`, `u32(x)`, `f64(x)` (or `x | 0`, `x >>> 0`) instead.",
+                    );
+                }
                 self.check_expr(&e.expression, expected, ctx)
             }
             Expression::TSTypeAssertion(e) => {
@@ -489,13 +514,29 @@ impl Checker {
                 self.check_expr(&e.expression, expected, ctx)
             }
             Expression::TSNonNullExpression(e) => {
-                self.diags.error(
-                    "IBX1004",
-                    span,
-                    "Unsafe `!` non-null assertions are forbidden in Ibex TS",
-                    "Non-null assertions bypass static verification.",
-                    "Narrow explicitly with an `if` check.",
-                );
+                let inner_span = e.expression.span();
+                if let Some(inner_src) = self.src.get(inner_span.start as usize..inner_span.end as usize) {
+                    self.diags.error_with_edit(
+                        "IBX1004",
+                        span,
+                        "Unsafe `!` non-null assertions are forbidden in Ibex TS",
+                        "Non-null assertions bypass static verification.",
+                        "Remove `!` (Ibex TS values are non-nullable).",
+                        TextEdit {
+                            start: e.span.start,
+                            end: e.span.end,
+                            replacement: inner_src.to_owned(),
+                        },
+                    );
+                } else {
+                    self.diags.error(
+                        "IBX1004",
+                        span,
+                        "Unsafe `!` non-null assertions are forbidden in Ibex TS",
+                        "Non-null assertions bypass static verification.",
+                        "Narrow explicitly with an `if` check.",
+                    );
+                }
                 self.check_expr(&e.expression, expected, ctx)
             }
             Expression::ArrowFunctionExpression(arrow) => {
@@ -511,14 +552,29 @@ impl Checker {
                 );
                 err_expr(span)
             }
-            Expression::StringLiteral(_) => {
-                self.diags.error(
-                    "IBX1005",
-                    span,
-                    "Bare UTF-16 string literals are outside the zero-runtime Ibex TS kernel core",
-                    "Ibex TS uses zero-allocation UTF-8 byte slices (`StrSlice`) instead of GC strings.",
-                    "Wrap literal text in `bytes(\"...\")` for compile-time UTF-8 `StrSlice` literals.",
-                );
+            Expression::StringLiteral(sl) => {
+                if let Some(raw_lit) = self.src.get(sl.span.start as usize..sl.span.end as usize) {
+                    self.diags.error_with_edit(
+                        "IBX1005",
+                        span,
+                        "Bare UTF-16 string literals are outside the zero-runtime Ibex TS kernel core",
+                        "Ibex TS uses zero-allocation UTF-8 byte slices (`StrSlice`) instead of GC strings.",
+                        format!("Wrap literal text in `bytes({raw_lit})`."),
+                        TextEdit {
+                            start: sl.span.start,
+                            end: sl.span.end,
+                            replacement: format!("bytes({raw_lit})"),
+                        },
+                    );
+                } else {
+                    self.diags.error(
+                        "IBX1005",
+                        span,
+                        "Bare UTF-16 string literals are outside the zero-runtime Ibex TS kernel core",
+                        "Ibex TS uses zero-allocation UTF-8 byte slices (`StrSlice`) instead of GC strings.",
+                        "Wrap literal text in `bytes(\"...\")` for compile-time UTF-8 `StrSlice` literals.",
+                    );
+                }
                 err_expr(span)
             }
             other => {
@@ -759,6 +815,36 @@ impl Checker {
             let r = self.check_expr(&b.right, r_hint, ctx);
             (l, r)
         };
+
+        if matches!(op, BinOp::Div | BinOp::Mod) && (left.ty.is_int() || right.ty.is_int()) {
+            let fn_name = match (op, left.ty) {
+                (BinOp::Div, Ty::U32) => "udiv",
+                (BinOp::Div, _) => "idiv",
+                (BinOp::Mod, Ty::U32) => "umod",
+                (BinOp::Mod, _) => "imod",
+                _ => "idiv",
+            };
+            let ls = b.left.span();
+            let rs = b.right.span();
+            if let (Some(l_src), Some(r_src)) = (
+                self.src.get(ls.start as usize..ls.end as usize),
+                self.src.get(rs.start as usize..rs.end as usize),
+            ) {
+                self.diags.error_with_edit(
+                    "IBX1012",
+                    span,
+                    "Bare `/` and `%` are forbidden on `i32`/`u32` operands",
+                    "In TypeScript/JavaScript `/` is floating-point division; silently truncating `/` on `i32` causes subtle bugs and breaks JS intuition.",
+                    format!("Use explicit `{fn_name}({l_src}, {r_src})` for truncating 32-bit integer arithmetic, or `f64(a) / f64(b)` for floating-point division."),
+                    TextEdit {
+                        start: b.span.start,
+                        end: b.span.end,
+                        replacement: format!("{fn_name}({l_src}, {r_src})"),
+                    },
+                );
+                return err_expr(span);
+            }
+        }
 
         self.check_bin_op(op, left, right, span)
     }

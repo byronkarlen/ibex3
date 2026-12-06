@@ -45,3 +45,5 @@ import IbexFormal
 #print axioms IbexFormal.IbexTs.slab_str_slice_in_bounds
 #print axioms IbexFormal.IbexTs.binary_rw_width_in_bounds
 #print axioms IbexFormal.IbexTs.str_slice_subrange_sound
+#print axioms IbexFormal.IbexTs.bounds_eliminated_stencil_sound
+#print axioms IbexFormal.IbexTs.bounds_eliminated_downward_sound

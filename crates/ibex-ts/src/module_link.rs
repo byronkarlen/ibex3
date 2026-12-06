@@ -79,6 +79,7 @@ pub fn link_module_path(entry_path: &Path) -> Result<LinkedSource, Vec<Diagnosti
             message: format!("Cannot read entry file `{}`: {e}", entry_path.display()),
             why: "The compiler needs to read the entry `.ibx.ts` file from disk.".into(),
             fix_hint: "Check that the file path exists and is readable.".into(),
+            edits: Vec::new(),
         }]
     })?;
 
@@ -146,6 +147,7 @@ impl LinkState {
                 message: format!("Failed to read `{}`", canonical.display()),
                 why: "Imported `.ibx.ts` modules must be readable on disk.".into(),
                 fix_hint: "Verify the relative import path.".into(),
+                edits: Vec::new(),
             });
             return;
         };

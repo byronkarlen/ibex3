@@ -422,9 +422,11 @@ pub struct LoopCert {
     pub no_indirect_call: bool,
     pub disjoint_buffers: bool,
     pub no_vm_boundary: bool,
-    /// Buffers whose indexing `buf[iv]` is statically proven within `0..buf.length`
-    /// (guarded once before the loop if `limit` is not literally `buf.length`).
+    /// Buffers whose indexing `buf[iv + c]` is statically proven within `0..buf.length`
+    /// (guarded once before the loop if `limit` is not literally `buf.length` or `max_off > 0`).
     pub hoisted_bufs: Vec<BufRef>,
+    /// Maximum constant non-negative stencil offset `c` in `buf[iv + c]` for each buffer in `hoisted_bufs`.
+    pub hoisted_max_off: Vec<u32>,
     /// Pairs of `(written_buf, other_buf)` that need a pre-loop runtime overlap check
     /// to unlock the `restrict`-qualified vectorizable fast loop.
     pub alias_guard_pairs: Vec<(BufRef, BufRef)>,

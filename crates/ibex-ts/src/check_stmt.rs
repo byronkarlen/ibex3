@@ -287,9 +287,11 @@ impl Checker {
         let Expression::BinaryExpression(test_bin) = test_ast else {
             return None;
         };
-        let inclusive = match test_bin.operator {
-            BinaryOperator::LessThan => false,
-            BinaryOperator::LessEqualThan => true,
+        let (inclusive, downward) = match test_bin.operator {
+            BinaryOperator::LessThan => (false, false),
+            BinaryOperator::LessEqualThan => (true, false),
+            BinaryOperator::GreaterThan => (false, true),
+            BinaryOperator::GreaterEqualThan => (true, true),
             _ => return None,
         };
         let Expression::Identifier(lhs_id) = &test_bin.left else {
@@ -298,50 +300,81 @@ impl Checker {
         if lhs_id.name != iv_id.name {
             return None;
         }
-        let step = match upd_ast {
-            Expression::UpdateExpression(u) if u.operator == UpdateOperator::Increment => {
-                match &u.argument {
-                    SimpleAssignmentTarget::AssignmentTargetIdentifier(id)
-                        if id.name == iv_id.name =>
-                    {
-                        1i32
+        let step = if !downward {
+            match upd_ast {
+                Expression::UpdateExpression(u) if u.operator == UpdateOperator::Increment => {
+                    match &u.argument {
+                        SimpleAssignmentTarget::AssignmentTargetIdentifier(id)
+                            if id.name == iv_id.name =>
+                        {
+                            1i32
+                        }
+                        _ => return None,
                     }
-                    _ => return None,
                 }
-            }
-            Expression::AssignmentExpression(a)
-                if a.operator == AssignmentOperator::Addition =>
-            {
-                match (&a.left, &a.right) {
-                    (
-                        AssignmentTarget::AssignmentTargetIdentifier(id),
-                        Expression::NumericLiteral(n),
-                    ) if id.name == iv_id.name
-                        && n.value.fract() == 0.0
-                        && n.value >= 1.0
-                        && n.value <= 1024.0 =>
-                    {
-                        n.value as i32
+                Expression::AssignmentExpression(a)
+                    if a.operator == AssignmentOperator::Addition =>
+                {
+                    match (&a.left, &a.right) {
+                        (
+                            AssignmentTarget::AssignmentTargetIdentifier(id),
+                            Expression::NumericLiteral(n),
+                        ) if id.name == iv_id.name
+                            && n.value.fract() == 0.0
+                            && n.value >= 1.0
+                            && n.value <= 1024.0 =>
+                        {
+                            n.value as i32
+                        }
+                        _ => return None,
                     }
-                    _ => return None,
                 }
+                _ => return None,
             }
-            _ => return None,
+        } else {
+            match upd_ast {
+                Expression::UpdateExpression(u) if u.operator == UpdateOperator::Decrement => {
+                    match &u.argument {
+                        SimpleAssignmentTarget::AssignmentTargetIdentifier(id)
+                            if id.name == iv_id.name =>
+                        {
+                            -1i32
+                        }
+                        _ => return None,
+                    }
+                }
+                Expression::AssignmentExpression(a)
+                    if a.operator == AssignmentOperator::Subtraction =>
+                {
+                    match (&a.left, &a.right) {
+                        (
+                            AssignmentTarget::AssignmentTargetIdentifier(id),
+                            Expression::NumericLiteral(n),
+                        ) if id.name == iv_id.name
+                            && n.value.fract() == 0.0
+                            && n.value >= 1.0
+                            && n.value <= 1024.0 =>
+                        {
+                            -(n.value as i32)
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
         };
 
-        // Determine iv type: explicit `: i32` / `: u32`, OR infer `i32` if `init` is integer literal
-        // and `limit` is `i32`/`u32`/`.length`!
+        // Determine iv type: downward loops require signed `i32` (never unsigned underflow).
         let declared_ty = decl
             .type_annotation
             .as_ref()
             .map(|a| self.resolve_type(&a.type_annotation));
         let iv_ty = match declared_ty {
             Some(Ty::I32) => Ty::I32,
-            Some(Ty::U32) => Ty::U32,
+            Some(Ty::U32) if !downward => Ty::U32,
             Some(_) => return None,
             None => {
-                // Ergonomic default: `for (let i = 0; i < len; i++)` -> `i32` when init is int literal.
-                if is_integer_literal(init_ast) {
+                if downward || is_integer_literal(init_ast) {
                     Ty::I32
                 } else {
                     return None;

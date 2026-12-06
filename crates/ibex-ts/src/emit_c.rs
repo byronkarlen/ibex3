@@ -663,6 +663,7 @@ impl<'a> FnCEmitter<'a> {
     }
 
     fn emit_counted_for(&mut self, cf: &CountedFor) {
+        let init_var = self.fresh("init");
         let lim_var = self.fresh("lim");
         let iv_c = c_type(&self.module.types, cf.iv_ty);
         self.write_indent();
@@ -670,37 +671,64 @@ impl<'a> FnCEmitter<'a> {
         self.indent += 1;
 
         self.write_indent();
+        let _ = write!(self.out, "const {iv_c} {init_var} = ");
+        self.emit_expr(&cf.init);
+        self.out.push_str(";\n");
+
+        self.write_indent();
         let _ = write!(self.out, "const {iv_c} {lim_var} = ");
         self.emit_expr(&cf.limit);
         self.out.push_str(";\n");
 
-        // Emit ONE hoisted pre-loop bounds guard per certified hoisted buffer!
-        for &bref in &cf.cert.hoisted_bufs {
-            let need_guard = cf.limit_buf != Some(bref) || cf.inclusive;
-            if need_guard {
-                let be = self.buf_c_expr(bref);
-                self.write_indent();
-                if cf.inclusive {
+        // Emit ONE hoisted pre-loop bounds guard per certified hoisted buffer (including stencil offsets & downward loops)!
+        for (idx, &bref) in cf.cert.hoisted_bufs.iter().enumerate() {
+            let max_off = cf.cert.hoisted_max_off.get(idx).copied().unwrap_or(0);
+            let be = self.buf_c_expr(bref);
+            if cf.step > 0 {
+                let need_guard = cf.limit_buf != Some(bref) || cf.inclusive || max_off > 0;
+                if need_guard {
+                    let extra = (max_off as u64) + u64::from(cf.inclusive);
+                    let run_cond = if cf.inclusive {
+                        format!("{init_var} <= {lim_var}")
+                    } else {
+                        format!("{init_var} < {lim_var}")
+                    };
+                    self.write_indent();
                     if cf.iv_ty == Ty::U32 {
                         let _ = writeln!(
                             self.out,
-                            "if (((uint64_t){lim_var} + 1u) > (uint64_t){be}.len) ibx_trap(\"bounds\");"
+                            "if ({run_cond} && ((uint64_t){lim_var} + {extra}u) > (uint64_t){be}.len) ibx_trap(\"bounds\");"
+                        );
+                    } else if max_off > 0 {
+                        let _ = writeln!(
+                            self.out,
+                            "if ({run_cond} && ({lim_var} < 0 || ((uint64_t)(uint32_t){lim_var} + {extra}u) > (uint64_t){be}.len || ((uint64_t)(uint32_t){lim_var} + {extra}u) > 2147483647u)) ibx_trap(\"bounds\");"
                         );
                     } else {
                         let _ = writeln!(
                             self.out,
-                            "if ({lim_var} >= 0 && ((uint64_t)(uint32_t){lim_var} + 1u) > (uint64_t){be}.len) ibx_trap(\"bounds\");"
+                            "if ({run_cond} && ({lim_var} < 0 || ((uint64_t)(uint32_t){lim_var} + {extra}u) > (uint64_t){be}.len)) ibx_trap(\"bounds\");"
                         );
                     }
-                } else if cf.iv_ty == Ty::U32 {
+                }
+            } else {
+                // Downward counted loop: max accessed index is `init + max_off` when the loop runs at least once.
+                let run_cond = if cf.inclusive {
+                    format!("{init_var} >= {lim_var}")
+                } else {
+                    format!("{init_var} > {lim_var}")
+                };
+                let extra = 1u64 + (max_off as u64);
+                self.write_indent();
+                if max_off > 0 {
                     let _ = writeln!(
                         self.out,
-                        "if ({lim_var} > {be}.len) ibx_trap(\"bounds\");"
+                        "if ({run_cond} && ({init_var} < 0 || ((uint64_t)(uint32_t){init_var} + {extra}u) > (uint64_t){be}.len || ((uint64_t)(uint32_t){init_var} + {extra}u) > 2147483647u)) ibx_trap(\"bounds\");"
                     );
                 } else {
                     let _ = writeln!(
                         self.out,
-                        "if ({lim_var} > 0 && (uint32_t){lim_var} > {be}.len) ibx_trap(\"bounds\");"
+                        "if ({run_cond} && ({init_var} < 0 || ((uint64_t)(uint32_t){init_var} + 1u) > (uint64_t){be}.len)) ibx_trap(\"bounds\");"
                     );
                 }
             }
@@ -728,19 +756,19 @@ impl<'a> FnCEmitter<'a> {
             }
             self.out.push_str(") {\n");
             self.indent += 1;
-            self.emit_counted_for_inner(cf, &lim_var, true);
+            self.emit_counted_for_inner(cf, &init_var, &lim_var, true);
             self.indent -= 1;
             self.write_indent();
             self.out.push_str("} else {\n");
             self.indent += 1;
-            self.emit_counted_for_inner(cf, &lim_var, false);
+            self.emit_counted_for_inner(cf, &init_var, &lim_var, false);
             self.indent -= 1;
             self.write_indent();
             self.out.push_str("}\n");
         } else {
             // Single writer or read-only buffers -> directly use `restrict` on read-only/single-writer pointers!
             let use_restrict = cf.cert.disjoint_buffers;
-            self.emit_counted_for_inner(cf, &lim_var, use_restrict);
+            self.emit_counted_for_inner(cf, &init_var, &lim_var, use_restrict);
         }
 
         self.indent -= 1;
@@ -762,7 +790,13 @@ impl<'a> FnCEmitter<'a> {
         }
     }
 
-    fn emit_counted_for_inner(&mut self, cf: &CountedFor, lim_var: &str, use_restrict: bool) {
+    fn emit_counted_for_inner(
+        &mut self,
+        cf: &CountedFor,
+        init_var: &str,
+        lim_var: &str,
+        use_restrict: bool,
+    ) {
         let saved_ptrs_len = self.ptr_aliases.len();
         let saved_slabs_len = self.slab_aliases.len();
 
@@ -816,13 +850,38 @@ impl<'a> FnCEmitter<'a> {
             }
         }
 
-        let cmp = if cf.inclusive { "<=" } else { "<" };
+        if use_restrict
+            && cf.cert.bounds_eliminated
+            && cf.cert.disjoint_buffers
+            && cf.cert.no_alloc
+            && cf.step.abs() == 1
+        {
+            self.out.push_str("#ifdef __clang__\n#pragma clang loop vectorize(enable)\n#endif\n");
+        }
+
+        let cmp = if cf.step > 0 {
+            if cf.inclusive { "<=" } else { "<" }
+        } else if cf.inclusive {
+            ">="
+        } else {
+            ">"
+        };
         self.write_indent();
         self.out.push_str("for (");
         write_c_type(&self.module.types, cf.iv_ty, self.out);
-        let _ = write!(self.out, " l_{} = ", cf.iv.0);
-        self.emit_expr(&cf.init);
-        let _ = writeln!(self.out, "; l_{} {cmp} {lim_var}; l_{} += {}) {{", cf.iv.0, cf.iv.0, cf.step);
+        if cf.step > 0 {
+            let _ = writeln!(
+                self.out,
+                " l_{} = {init_var}; l_{} {cmp} {lim_var}; l_{} += {}) {{",
+                cf.iv.0, cf.iv.0, cf.iv.0, cf.step
+            );
+        } else {
+            let _ = writeln!(
+                self.out,
+                " l_{} = {init_var}; l_{} {cmp} {lim_var}; l_{} -= {}) {{",
+                cf.iv.0, cf.iv.0, cf.iv.0, -cf.step
+            );
+        }
         self.indent += 1;
         self.emit_stmts(&cf.body);
         self.indent -= 1;

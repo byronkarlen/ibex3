@@ -19,6 +19,14 @@ impl Severity {
     }
 }
 
+/// A machine-applicable byte-range text replacement for `--fix` and agent tooling.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TextEdit {
+    pub start: u32,
+    pub end: u32,
+    pub replacement: String,
+}
+
 /// One source-located Ibex TS diagnostic with a concrete rewrite hint for agents & humans.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Diagnostic {
@@ -30,6 +38,7 @@ pub struct Diagnostic {
     pub message: String,
     pub why: String,
     pub fix_hint: String,
+    pub edits: Vec<TextEdit>,
 }
 
 impl Diagnostic {
@@ -125,6 +134,30 @@ impl DiagBag {
             message: message.into(),
             why: why.into(),
             fix_hint: fix_hint.into(),
+            edits: Vec::new(),
+        });
+    }
+
+    pub fn error_with_edit(
+        &mut self,
+        code: &'static str,
+        offset: u32,
+        message: impl Into<String>,
+        why: impl Into<String>,
+        fix_hint: impl Into<String>,
+        edit: TextEdit,
+    ) {
+        let (line, col) = self.lines.line_col(offset);
+        self.items.push(Diagnostic {
+            code,
+            severity: Severity::Error,
+            file: self.file.clone(),
+            line,
+            col,
+            message: message.into(),
+            why: why.into(),
+            fix_hint: fix_hint.into(),
+            edits: vec![edit],
         });
     }
 
@@ -146,6 +179,7 @@ impl DiagBag {
             message: message.into(),
             why: why.into(),
             fix_hint: fix_hint.into(),
+            edits: Vec::new(),
         });
     }
 
@@ -167,6 +201,7 @@ impl DiagBag {
             message: message.into(),
             why: why.into(),
             fix_hint: fix_hint.into(),
+            edits: Vec::new(),
         });
     }
 
@@ -225,10 +260,56 @@ pub fn format_diagnostics_json(diags: &[Diagnostic]) -> String {
         push_json_str(&mut out, &d.why);
         out.push_str(",\"fix\":");
         push_json_str(&mut out, &d.fix_hint);
+        if !d.edits.is_empty() {
+            out.push_str(",\"edits\":[");
+            for (ei, ed) in d.edits.iter().enumerate() {
+                if ei > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{{\"start\":{},\"end\":{},\"replacement\":", ed.start, ed.end);
+                push_json_str(&mut out, &ed.replacement);
+                out.push('}');
+            }
+            out.push(']');
+        }
         out.push('}');
     }
     out.push_str("]}");
     out
+}
+
+/// Apply all non-overlapping machine-applicable `TextEdit`s from `diags` to `src`.
+/// Returns `(updated_source, num_edits_applied)`.
+pub fn apply_diagnostic_fixes(src: &str, diags: &[Diagnostic]) -> (String, usize) {
+    let mut edits: Vec<&TextEdit> = diags
+        .iter()
+        .flat_map(|d| d.edits.iter())
+        .filter(|e| (e.start as usize) <= (e.end as usize) && (e.end as usize) <= src.len())
+        .collect();
+    if edits.is_empty() {
+        return (src.to_owned(), 0);
+    }
+    edits.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut non_overlapping: Vec<&TextEdit> = Vec::with_capacity(edits.len());
+    let mut last_end = 0u32;
+    for e in edits {
+        if e.start >= last_end {
+            non_overlapping.push(e);
+            last_end = e.end;
+        }
+    }
+    let count = non_overlapping.len();
+    let mut out = String::with_capacity(src.len() + count * 8);
+    let mut cursor = 0usize;
+    for e in non_overlapping {
+        let s = e.start as usize;
+        let en = e.end as usize;
+        out.push_str(&src[cursor..s]);
+        out.push_str(&e.replacement);
+        cursor = en;
+    }
+    out.push_str(&src[cursor..]);
+    (out, count)
 }
 
 pub fn format_diagnostics_human(diags: &[Diagnostic]) -> String {

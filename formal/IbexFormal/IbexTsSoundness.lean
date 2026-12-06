@@ -197,4 +197,35 @@ theorem str_slice_subrange_sound
     start + k < base_len := by
   omega
 
+/-- Theorem 8 (v0.2.1): Constant positive stencil offset `buf[iv + c]` inside an upward counted loop
+    with pre-loop guard `lim + max_off ≤ buf_len` and `0 ≤ c ≤ max_off` stays strictly in `0..buf_len`. -/
+theorem bounds_eliminated_stencil_sound
+    (init lim step buf_len c max_off : Int) (k : Nat)
+    (h_init : 0 ≤ init)
+    (h_step : 0 < step)
+    (h_c_lo : 0 ≤ c)
+    (h_c_hi : c ≤ max_off)
+    (h_guard : lim + max_off ≤ buf_len)
+    (h_cond : init + (k : Int) * step < lim) :
+    0 ≤ init + (k : Int) * step + c ∧ init + (k : Int) * step + c < buf_len := by
+  have hk : (0 : Int) ≤ (k : Int) := Int.natCast_nonneg k
+  have hprod : 0 ≤ (k : Int) * step := Int.mul_nonneg hk (Int.le_of_lt h_step)
+  exact ⟨by omega, by omega⟩
+
+/-- Theorem 9 (v0.2.1): Downward counted loop `for (iv = init; iv ≥ lim; iv -= step)` with
+    `0 ≤ lim`, `step > 0`, and pre-loop guard `init + 1 + max_off ≤ buf_len` implies every
+    iteration `iv = init - k * step ≥ lim` accesses `iv + c` strictly inside `0..buf_len`. -/
+theorem bounds_eliminated_downward_sound
+    (init lim step buf_len c max_off : Int) (k : Nat)
+    (h_lim : 0 ≤ lim)
+    (h_step : 0 < step)
+    (h_c_lo : 0 ≤ c)
+    (h_c_hi : c ≤ max_off)
+    (h_guard : init + 1 + max_off ≤ buf_len)
+    (h_cond : lim ≤ init - (k : Int) * step) :
+    0 ≤ init - (k : Int) * step + c ∧ init - (k : Int) * step + c < buf_len := by
+  have hk : (0 : Int) ≤ (k : Int) := Int.natCast_nonneg k
+  have hprod : 0 ≤ (k : Int) * step := Int.mul_nonneg hk (Int.le_of_lt h_step)
+  exact ⟨by omega, by omega⟩
+
 end IbexFormal.IbexTs

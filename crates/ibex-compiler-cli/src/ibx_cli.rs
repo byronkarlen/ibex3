@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ibex_ts::{
-    CEmitOptions, JsEmitOptions, check_and_certify, check_and_certify_path, compile_c_to_binary,
-    compile_to_ibc, emit_bundle, emit_c, emit_dts, emit_h, emit_js, emit_rs, emit_seam_rs,
-    format_diagnostics_human, format_diagnostics_json, ibex_ts_prelude,
+    CEmitOptions, JsEmitOptions, apply_diagnostic_fixes, check_and_certify,
+    check_and_certify_path, compile_c_to_binary, compile_to_ibc, emit_bundle, emit_c, emit_dts,
+    emit_h, emit_js, emit_rs, emit_seam_rs, format_diagnostics_human, format_diagnostics_json,
+    ibex_ts_prelude,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -48,6 +49,8 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut no_main = false;
     let mut runner = false;
     let mut show_prelude = false;
+    let mut auto_fix = false;
+    let mut fix_dry_run = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -69,6 +72,11 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "--ubsan" => ubsan = true,
             "--no-main" => no_main = true,
             "--runner" => runner = true,
+            "--fix" => auto_fix = true,
+            "--fix-dry-run" => {
+                auto_fix = true;
+                fix_dry_run = true;
+            }
             "--target" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
@@ -151,7 +159,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--bundle <dir>] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
+                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--bundle <dir>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -174,6 +182,44 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         eprintln!("ibex3c --ibx: missing input file");
         return ExitCode::from(2);
     };
+
+    if auto_fix && input_path != Path::new("-") {
+        let Ok(mut src) = std::fs::read_to_string(&input_path) else {
+            eprintln!("ibex3c --ibx: failed to read {}", input_path.display());
+            return ExitCode::from(2);
+        };
+        let vname = filename
+            .clone()
+            .unwrap_or_else(|| input_path.to_string_lossy().into_owned());
+        let mut total_edits = 0usize;
+        for _ in 0..4 {
+            match check_and_certify(&vname, &src, certify_strict) {
+                Ok(_) => break,
+                Err(diags) => {
+                    let (next, applied) = apply_diagnostic_fixes(&src, &diags);
+                    if applied == 0 {
+                        break;
+                    }
+                    src = next;
+                    total_edits += applied;
+                }
+            }
+        }
+        if fix_dry_run {
+            print!("{src}");
+            return ExitCode::SUCCESS;
+        }
+        if total_edits > 0
+            && let Err(e) = std::fs::write(&input_path, &src)
+        {
+            eprintln!("ibex3c --ibx: failed to write {}: {e}", input_path.display());
+            return ExitCode::from(2);
+        }
+        eprintln!(
+            "ibex3c --ibx --fix: applied {total_edits} edit(s) to {}",
+            input_path.display()
+        );
+    }
 
     let checked = if input_path == Path::new("-") {
         let mut buf = String::new();

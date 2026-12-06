@@ -563,3 +563,84 @@ console.log(`${s1}:${o1[0]}:${o1[3]}`);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v02_autofix_rewrites_ts_idioms_into_certified_t0_kernel() {
+    let mut src = r#"
+export function migrateMe(xs: number[], tag: string, n: i32): i32 {
+    const half: i32 = n / 2;
+    const bonus: i32 = strContainsAsciiFold(tag, "ok") ? 1 : 0;
+    const len: i32 = (xs.length as i32)!;
+    return (half + bonus + len) | 0;
+}
+"#
+    .to_owned();
+    let mut applied_total = 0usize;
+    for _ in 0..4 {
+        match check_and_certify("migrate.ibx.ts", &src, false) {
+            Ok(_) => break,
+            Err(diags) => {
+                // Verify `--diagnostics-json` includes structured `edits`!
+                let json = crate::format_diagnostics_json(&diags);
+                assert!(json.contains("\"edits\":"), "expected structured edits in JSON:\n{json}");
+                let (next, applied) = crate::apply_diagnostic_fixes(&src, &diags);
+                assert!(applied > 0, "expected machine-applicable edits for:\n{src}");
+                src = next;
+                applied_total += applied;
+            }
+        }
+    }
+    assert!(applied_total >= 5, "expected >= 5 fixes applied, got {applied_total}");
+    let checked = check_and_certify("migrate.ibx.ts", &src, true)
+        .unwrap_or_else(|d| panic!("fixed source failed certify:\n{src}\n{d:?}"));
+    assert_eq!(checked.report.functions[0].tier, "T0");
+}
+
+#[test]
+fn v02_stencil_and_downward_loops_certify_t0_with_vectorize_and_4arm_parity() {
+    let src = r#"
+// @ibx:require(no-alloc, bounds-eliminated, disjoint-buffers)
+export function blurAndReverse(inp: Float64Array, out: Float64Array): f64 {
+    const n: i32 = i32(inp.length);
+    const lim: i32 = (n - 2) | 0;
+    // 3-tap stencil: `inp[i] + inp[i + 1] + inp[i + 2]` certified bounds-eliminated T0!
+    for (let i: i32 = 0; i < lim; i++) {
+        out[i] = inp[i] * 0.25 + inp[i + 1] * 0.5 + inp[i + 2] * 0.25;
+    }
+    // Downward counted loop: `for (let i = lim - 1; i >= 0; i--)` certified bounds-eliminated T0!
+    let acc: f64 = 0.0;
+    for (let i: i32 = (lim - 1) | 0; i >= 0; i--) {
+        acc = acc * 0.5 + out[i];
+    }
+    return Math.floor(acc * 1000.0);
+}
+
+function benchMain(): f64 {
+    const a = new Float64Array(16);
+    const b = new Float64Array(16);
+    for (let i: i32 = 0; i < 16; i++) a[i] = f64(i * 3 + 1);
+    const r1: f64 = blurAndReverse(a, b);
+    // Also verify 0-trip downward loop on tiny 2-element buffer does NOT trap!
+    const tinyA = new Float64Array(2);
+    const tinyB = new Float64Array(2);
+    const r0: f64 = blurAndReverse(tinyA, tinyB);
+    return r1 + r0;
+}
+"#;
+    let checked = check_and_certify("stencil_rev.ibx.ts", src, false).expect("check stencil_rev");
+    assert_eq!(checked.report.functions[0].tier, "T0");
+    assert!(checked.report.functions[0].bounds_eliminated);
+    let c_src = emit_c(&checked.module, &CEmitOptions::default());
+    assert!(
+        c_src.contains("#pragma clang loop vectorize(enable)"),
+        "expected vectorize pragma in certified T0 C11 output!"
+    );
+    // Exact check: out[i] = (3i+1)*0.25 + (3i+4)*0.5 + (3i+7)*0.25 = 3i + 4 for i=0..13
+    // Downward Horner sum: acc = sum_{k=0..13} (3k+4) * 2^{-k}
+    let mut expected_acc = 0.0f64;
+    for i in (0..14).rev() {
+        expected_acc = expected_acc * 0.5 + (3 * i + 4) as f64;
+    }
+    let exp = format!("OK {}", (expected_acc * 1000.0).floor() as i64);
+    run_4arm_parity("stencil_rev", src, &exp);
+}

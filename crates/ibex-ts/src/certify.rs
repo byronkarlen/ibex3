@@ -9,7 +9,7 @@
 //!
 //! @ref LLP 0017#2-codegen-enforced-efficiency-certification---certify — T0 certification proofs
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::diag::{DiagBag, Diagnostic, push_json_str};
@@ -557,7 +557,7 @@ fn certify_counted_for(
     let mut pushed_bufs = BTreeSet::new();
     let mut read_bufs = BTreeSet::new();
     let mut written_bufs = BTreeSet::new();
-    let mut iv_indexed_bufs = BTreeSet::new();
+    let mut iv_indexed_bufs: BTreeMap<BufRef, u32> = BTreeMap::new();
     let mut non_iv_indexed = false;
 
     scan_loop_body(
@@ -571,27 +571,49 @@ fn certify_counted_for(
         &mut non_iv_indexed,
     );
 
-    let init_nonneg = matches!(
-        cf.init.kind,
-        ExprKind::LitI32(v) if v >= 0
-    ) || matches!(cf.init.kind, ExprKind::LitU32(_));
-
     let iv_clean = !mutated_locals.contains(&cf.iv);
     let mut hoisted_bufs = Vec::new();
+    let mut hoisted_max_off = Vec::new();
 
-    if !init_nonneg {
-        notes.push("loop start is not statically proven >= 0".into());
-    }
+    let direction_safe = if cf.step > 0 {
+        let init_nonneg = matches!(
+            cf.init.kind,
+            ExprKind::LitI32(v) if v >= 0
+        ) || matches!(cf.init.kind, ExprKind::LitU32(_));
+        if !init_nonneg {
+            notes.push("loop start is not statically proven >= 0".into());
+        }
+        init_nonneg
+    } else if cf.step < 0 && cf.iv_ty == Ty::I32 {
+        let lim_nonneg = match cf.limit.kind {
+            ExprKind::LitI32(v) => {
+                if cf.inclusive {
+                    v >= 0
+                } else {
+                    v >= -1
+                }
+            }
+            ExprKind::LitU32(_) => true,
+            _ => false,
+        };
+        if !lim_nonneg {
+            notes.push("downward loop lower bound is not statically proven >= 0".into());
+        }
+        lim_nonneg
+    } else {
+        false
+    };
     if !iv_clean {
         notes.push("loop induction variable is modified inside loop body".into());
     }
 
-    if init_nonneg && iv_clean && cf.step > 0 {
-        for &bref in &iv_indexed_bufs {
+    if direction_safe && iv_clean {
+        for (&bref, &max_off) in &iv_indexed_bufs {
             let reassigned = matches!(bref, BufRef::Local(l) if mutated_locals.contains(&l));
             let resized = pushed_bufs.contains(&bref);
             if !reassigned && !resized {
                 hoisted_bufs.push(bref);
+                hoisted_max_off.push(max_off);
             } else {
                 notes.push("indexed buffer is reassigned or resized inside loop".into());
             }
@@ -683,6 +705,7 @@ fn certify_counted_for(
         disjoint_buffers,
         no_vm_boundary: true,
         hoisted_bufs: hoisted_bufs.clone(),
+        hoisted_max_off,
         alias_guard_pairs: alias_guard_pairs.clone(),
         restrict_bufs,
     };

@@ -3,10 +3,39 @@
 //!
 //! @ref LLP 0017.001#21-strictly-scalar--flat-buffer-view-exports-pure-2a-decoupled-from-optimization-tier — certifier IR scans
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::*;
 use crate::types::{FnId, Ty};
+
+/// Recognize `iv` (`Some(0)`) or constant non-negative stencil offset `iv + C` / `C + iv` (`Some(C)`).
+pub(crate) fn extract_iv_plus_const(e: &Expr, iv: LocalId) -> Option<u32> {
+    match &e.kind {
+        ExprKind::Local(l) if *l == iv => Some(0),
+        ExprKind::Bin {
+            op: BinOp::Add,
+            left,
+            right,
+        } => {
+            if matches!(left.kind, ExprKind::Local(l) if l == iv) {
+                match right.kind {
+                    ExprKind::LitI32(c) if (0..=65536).contains(&c) => Some(c as u32),
+                    ExprKind::LitU32(c) if c <= 65536 => Some(c),
+                    _ => None,
+                }
+            } else if matches!(right.kind, ExprKind::Local(l) if l == iv) {
+                match left.kind {
+                    ExprKind::LitI32(c) if (0..=65536).contains(&c) => Some(c as u32),
+                    ExprKind::LitU32(c) if c <= 65536 => Some(c),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
 
 pub(crate) fn buf_ty(b: BufRef, local_tys: &[Ty], global_tys: &[Ty]) -> Ty {
     match b {
@@ -177,7 +206,7 @@ pub(crate) fn scan_loop_body(
     pushed_bufs: &mut BTreeSet<BufRef>,
     read_bufs: &mut BTreeSet<BufRef>,
     written_bufs: &mut BTreeSet<BufRef>,
-    iv_indexed_bufs: &mut BTreeSet<BufRef>,
+    iv_indexed_bufs: &mut BTreeMap<BufRef, u32>,
     non_iv_indexed: &mut bool,
 ) {
     for s in stmts {
@@ -206,8 +235,11 @@ pub(crate) fn scan_loop_body(
             } => {
                 if let Some(bref) = expr_buf_ref(buf) {
                     written_bufs.insert(bref);
-                    if matches!(index.kind, ExprKind::Local(l) if l == iv) {
-                        iv_indexed_bufs.insert(bref);
+                    if let Some(off) = extract_iv_plus_const(index, iv) {
+                        let entry = iv_indexed_bufs.entry(bref).or_insert(0);
+                        if off > *entry {
+                            *entry = off;
+                        }
                     } else {
                         *non_iv_indexed = true;
                     }
@@ -356,7 +388,7 @@ pub(crate) fn scan_loop_expr(
     iv: LocalId,
     pushed_bufs: &mut BTreeSet<BufRef>,
     read_bufs: &mut BTreeSet<BufRef>,
-    iv_indexed_bufs: &mut BTreeSet<BufRef>,
+    iv_indexed_bufs: &mut BTreeMap<BufRef, u32>,
     non_iv_indexed: &mut bool,
 ) {
     match &e.kind {
@@ -369,8 +401,11 @@ pub(crate) fn scan_loop_expr(
         } => {
             if let Some(bref) = expr_buf_ref(buf) {
                 read_bufs.insert(bref);
-                if matches!(index.kind, ExprKind::Local(l) if l == iv) {
-                    iv_indexed_bufs.insert(bref);
+                if let Some(off) = extract_iv_plus_const(index, iv) {
+                    let entry = iv_indexed_bufs.entry(bref).or_insert(0);
+                    if off > *entry {
+                        *entry = off;
+                    }
                 } else {
                     *non_iv_indexed = true;
                 }
@@ -454,7 +489,7 @@ pub(crate) fn mark_unchecked_in_stmts(stmts: &mut [Stmt], iv: LocalId, hoisted: 
                 ..
             } => {
                 if let Some(bref) = expr_buf_ref(buf)
-                    && hoisted.contains(&bref) && matches!(index.kind, ExprKind::Local(l) if l == iv) {
+                    && hoisted.contains(&bref) && extract_iv_plus_const(index, iv).is_some() {
                         *unchecked = true;
                     }
                 mark_unchecked_in_expr(index, iv, hoisted);
@@ -537,7 +572,7 @@ pub(crate) fn mark_unchecked_in_expr(e: &mut Expr, iv: LocalId, hoisted: &BTreeS
             unchecked,
         } => {
             if let Some(bref) = expr_buf_ref(buf)
-                && hoisted.contains(&bref) && matches!(index.kind, ExprKind::Local(l) if l == iv) {
+                && hoisted.contains(&bref) && extract_iv_plus_const(index, iv).is_some() {
                     *unchecked = true;
                 }
             mark_unchecked_in_expr(index, iv, hoisted);

@@ -303,14 +303,26 @@ impl<'a> JsEmitter<'a> {
             }
             Stmt::ForCounted(cf) => {
                 let iv = js_local_name(self.func, cf.iv);
+                let init_v = format!("__init_{}", cf.iv.0);
                 let lim = format!("__lim_{}", cf.iv.0);
-                let cmp = if cf.inclusive { "<=" } else { "<" };
+                let cmp = if cf.step > 0 {
+                    if cf.inclusive { "<=" } else { "<" }
+                } else if cf.inclusive {
+                    ">="
+                } else {
+                    ">"
+                };
+                self.write_indent();
+                let _ = write!(self.out, "const {init_v} = ");
+                self.emit_expr(&cf.init);
+                self.out.push_str(";\n");
                 self.write_indent();
                 let _ = write!(self.out, "const {lim} = ");
                 self.emit_expr(&cf.limit);
                 self.out.push_str(";\n");
                 let saved_slabs = self.slab_views.len();
-                for &bref in &cf.cert.hoisted_bufs {
+                for (bidx, &bref) in cf.cert.hoisted_bufs.iter().enumerate() {
+                    let max_off = cf.cert.hoisted_max_off.get(bidx).copied().unwrap_or(0);
                     let bty = match bref {
                         BufRef::Local(l) => self.func.locals[l.0 as usize].ty,
                         BufRef::Global(g) => self.module.globals[g.0 as usize].ty,
@@ -319,21 +331,25 @@ impl<'a> JsEmitter<'a> {
                         BufRef::Local(l) => js_local_name(self.func, l),
                         BufRef::Global(g) => self.module.globals[g.0 as usize].name.clone(),
                     };
-                    let need_guard = cf.limit_buf != Some(bref) || cf.inclusive;
-                    if need_guard {
-                        self.used.trap = true;
-                        self.write_indent();
-                        if cf.inclusive {
+                    if cf.step > 0 {
+                        let need_guard = cf.limit_buf != Some(bref) || cf.inclusive || max_off > 0;
+                        if need_guard {
+                            self.used.trap = true;
+                            let extra = (max_off as u64) + u64::from(cf.inclusive);
+                            self.write_indent();
                             let _ = writeln!(
                                 self.out,
-                                "if ({lim} >= 0 && {lim} + 1 > {bname}.length) __ibxTrap(\"bounds\");"
-                            );
-                        } else {
-                            let _ = writeln!(
-                                self.out,
-                                "if ({lim} > 0 && {lim} > {bname}.length) __ibxTrap(\"bounds\");"
+                                "if ({init_v} {cmp} {lim} && ({lim} < 0 || {lim} + {extra} > {bname}.length)) __ibxTrap(\"bounds\");"
                             );
                         }
+                    } else {
+                        self.used.trap = true;
+                        let extra = 1u64 + (max_off as u64);
+                        self.write_indent();
+                        let _ = writeln!(
+                            self.out,
+                            "if ({init_v} {cmp} {lim} && ({init_v} < 0 || {init_v} + {extra} > {bname}.length)) __ibxTrap(\"bounds\");"
+                        );
                     }
                     if matches!(bty, Ty::SlabView(_)) && !self.slab_views.iter().any(|h| h.buf == bref) {
                         self.tmp_id += 1;
@@ -359,12 +375,14 @@ impl<'a> JsEmitter<'a> {
                     }
                 }
                 self.write_indent();
-                let _ = write!(self.out, "for (let {iv} = ");
-                self.emit_expr(&cf.init);
                 if cf.step == 1 {
-                    let _ = writeln!(self.out, "; {iv} {cmp} {lim}; {iv}++) {{");
+                    let _ = writeln!(self.out, "for (let {iv} = {init_v}; {iv} {cmp} {lim}; {iv}++) {{");
+                } else if cf.step == -1 {
+                    let _ = writeln!(self.out, "for (let {iv} = {init_v}; {iv} {cmp} {lim}; {iv}--) {{");
+                } else if cf.step > 0 {
+                    let _ = writeln!(self.out, "for (let {iv} = {init_v}; {iv} {cmp} {lim}; {iv} += {}) {{", cf.step);
                 } else {
-                    let _ = writeln!(self.out, "; {iv} {cmp} {lim}; {iv} += {}) {{", cf.step);
+                    let _ = writeln!(self.out, "for (let {iv} = {init_v}; {iv} {cmp} {lim}; {iv} -= {}) {{", -cf.step);
                 }
                 self.indent += 1;
                 self.emit_stmts(&cf.body);

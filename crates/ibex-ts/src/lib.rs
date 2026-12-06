@@ -30,7 +30,10 @@ pub mod types;
 
 pub use certify::{CertReport, FnCertEntry, LoopCertEntry, certify_module};
 pub use check::check_source;
-pub use diag::{Diagnostic, Severity, format_diagnostics_human, format_diagnostics_json};
+pub use diag::{
+    Diagnostic, Severity, TextEdit, apply_diagnostic_fixes, format_diagnostics_human,
+    format_diagnostics_json,
+};
 pub use emit_bundle::{BundleManifest, compile_c_to_static_lib, emit_bundle};
 pub use emit_c::{CEmitOptions, emit_c};
 pub use emit_c_rt::{compile_c_to_binary, emit_h};

@@ -11,7 +11,7 @@ use oxc_ast::ast::*;
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType};
 
-use crate::diag::{DiagBag, Diagnostic};
+use crate::diag::{DiagBag, Diagnostic, TextEdit};
 use crate::ir::*;
 use crate::types::*;
 
@@ -65,7 +65,7 @@ pub(crate) fn check_source_with_partial(filename: &str, src: &str) -> (Option<Mo
         );
     }
 
-    let mut checker = Checker::new(filename, diags, req_by_line);
+    let mut checker = Checker::new(filename, src, diags, req_by_line);
     let module = checker.check_program(&parsed.program);
     (Some(module), checker.diags.into_vec())
 }
@@ -190,6 +190,7 @@ impl FnCtx {
 
 pub(crate) struct Checker {
     pub filename: String,
+    pub src: String,
     pub diags: DiagBag,
     pub interner: Interner,
     pub types: TypeArena,
@@ -208,6 +209,7 @@ pub(crate) struct Checker {
 impl Checker {
     fn new(
         filename: &str,
+        src: &str,
         diags: DiagBag,
         req_by_line: HashMap<u32, CertReq>,
     ) -> Self {
@@ -215,6 +217,7 @@ impl Checker {
         let kind_sym = interner.intern("kind");
         Self {
             filename: filename.to_owned(),
+            src: src.to_owned(),
             diags,
             interner,
             types: TypeArena::new(),
@@ -716,12 +719,17 @@ impl Checker {
                 Ty::Error
             }
             TSType::TSStringKeyword(k) => {
-                self.diags.error(
+                self.diags.error_with_edit(
                     "IBX1005",
                     k.span.start,
-                    "`string` is outside the v0.1 zero-runtime Ibex TS kernel core",
-                    "v0.1 kernels avoid linking a UTF-16 string runtime/GC; binary/text buffers cross via `BytesView` (`Uint8Array`) or `SlabView`.",
-                    "Represent bytes as `Uint8Array` / `BytesView` (UTF-8) or keep string manipulation in standard `.ts`.",
+                    "`string` is outside the zero-runtime Ibex TS kernel core",
+                    "Ibex TS kernels avoid linking a UTF-16 string runtime/GC; UTF-8 text crosses via `StrSlice` / `BytesView`.",
+                    "Replace `string` with `StrSlice` (UTF-8 byte slice).",
+                    TextEdit {
+                        start: k.span.start,
+                        end: k.span.end,
+                        replacement: "StrSlice".into(),
+                    },
                 );
                 Ty::Error
             }
@@ -831,32 +839,47 @@ impl Checker {
                     Ty::Struct(sid) => Ty::ValueArray(ValueElem::Struct(sid)),
                     Ty::Union(uid) => Ty::ValueArray(ValueElem::Union(uid)),
                     Ty::F64 => {
-                        self.diags.error(
+                        self.diags.error_with_edit(
                             "IBX1005",
                             arr.span.start,
-                            "Use `Float64Array` instead of `number[]` for scalar arrays in v0.1",
+                            "Use `Float64Array` instead of `number[]` for scalar arrays",
                             "TypedArrays have exact packed memory layout, zero holes, and direct Rust FFI sharing.",
-                            "Replace `number[]` / `f64[]` with `Float64Array` (or `Int32Array` / `Uint32Array` / `Uint8Array`).",
+                            "Replace `number[]` / `f64[]` with `Float64Array`.",
+                            TextEdit {
+                                start: arr.span.start,
+                                end: arr.span.end,
+                                replacement: "Float64Array".into(),
+                            },
                         );
                         Ty::Error
                     }
                     Ty::I32 => {
-                        self.diags.error(
+                        self.diags.error_with_edit(
                             "IBX1005",
                             arr.span.start,
-                            "Use `Int32Array` instead of `i32[]` for packed integer arrays in v0.1",
+                            "Use `Int32Array` instead of `i32[]` for packed integer arrays",
                             "TypedArrays guarantee contiguous 32-bit storage and zero holes on Native and Web.",
                             "Replace `i32[]` with `Int32Array`.",
+                            TextEdit {
+                                start: arr.span.start,
+                                end: arr.span.end,
+                                replacement: "Int32Array".into(),
+                            },
                         );
                         Ty::Error
                     }
                     Ty::U32 => {
-                        self.diags.error(
+                        self.diags.error_with_edit(
                             "IBX1005",
                             arr.span.start,
-                            "Use `Uint32Array` instead of `u32[]` for packed unsigned arrays in v0.1",
+                            "Use `Uint32Array` instead of `u32[]` for packed unsigned arrays",
                             "TypedArrays guarantee contiguous 32-bit storage and zero holes on Native and Web.",
                             "Replace `u32[]` with `Uint32Array`.",
+                            TextEdit {
+                                start: arr.span.start,
+                                end: arr.span.end,
+                                replacement: "Uint32Array".into(),
+                            },
                         );
                         Ty::Error
                     }
