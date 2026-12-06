@@ -8,11 +8,12 @@ use crate::coerce::{to_number, to_string_val};
 use crate::string::value_to_bool;
 use crate::proxy::is_callable;
 use crate::typed_array::{
-    is_typed_array_detached, require_typed_array, typed_array_elem_size, typed_array_get_f64, typed_array_get_val, typed_array_set_f64,
+    is_typed_array_detached, require_typed_array, typed_array_effective_len,
+    typed_array_elem_size, typed_array_get_f64, typed_array_get_val, typed_array_set_f64,
     typed_array_set_val,
 };
 use crate::vm::Vm;
-use ibex_heap::TypedArrayCell;
+use ibex_heap::{TypedArrayCell, TypedArrayKind};
 use ibex_value::{HeapPtr32, Value};
 use std::cmp::Ordering;
 
@@ -375,12 +376,110 @@ fn compare_ta_numeric(a: f64, b: f64) -> Ordering {
     }
 }
 
+pub(crate) fn sort_bigint_typed_array(
+    vm: &mut Vm,
+    src_val: Value,
+    dst_val: Value,
+    kind: TypedArrayKind,
+    len: usize,
+    cmp_fn: Value,
+) -> Result<Value, Value> {
+    let signed = kind == TypedArrayKind::BigInt64;
+    let src_ptr = src_val.as_ptr().unwrap();
+    let mut vals: Vec<u64> = {
+        let ta = unsafe { &*(vm.heap.ptr_to_raw(src_ptr) as *const TypedArrayCell) };
+        let eff = len.min(typed_array_effective_len(vm, ta));
+        let mut v = Vec::with_capacity(eff);
+        for i in 0..eff {
+            v.push(unsafe { core::ptr::read_unaligned((ta.data_ptr as *const u64).add(i)) });
+        }
+        v
+    };
+    let mut scope = vm.root_scope();
+    let h_dst = scope.root(dst_val);
+    let h_cmp = scope.root(cmp_fn);
+    if cmp_fn.is_undefined() {
+        if signed {
+            vals.sort_by_key(|&a| a as i64);
+        } else {
+            vals.sort_unstable();
+        }
+    } else {
+        let n = vals.len();
+        let mut buf = vec![0u64; n];
+        let mut width = 1usize;
+        while width < n {
+            let mut start = 0;
+            while start < n {
+                let mid = (start + width).min(n);
+                let end = (start + 2 * width).min(n);
+                let (mut l, mut r, mut k) = (start, mid, start);
+                while l < mid && r < end {
+                    let a_bi = if signed {
+                        crate::bigint::BigIntVal::from_i64(vals[l] as i64)
+                    } else {
+                        crate::bigint::BigIntVal::from_u64(vals[l])
+                    };
+                    let b_bi = if signed {
+                        crate::bigint::BigIntVal::from_i64(vals[r] as i64)
+                    } else {
+                        crate::bigint::BigIntVal::from_u64(vals[r])
+                    };
+                    let a_val = crate::bigint::alloc_bigint(scope.vm(), &a_bi)
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    let h_a = scope.root(a_val);
+                    let b_val = crate::bigint::alloc_bigint(scope.vm(), &b_bi)
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    let a_live = scope.get(h_a);
+                    let cmp_live = scope.get(h_cmp);
+                    let res = scope.vm().call_value(cmp_live, Value::UNDEFINED, &[a_live, b_val])?;
+                    let d = to_number(scope.vm(), res)?;
+                    if d.is_nan() || d <= 0.0 {
+                        buf[k] = vals[l];
+                        l += 1;
+                    } else {
+                        buf[k] = vals[r];
+                        r += 1;
+                    }
+                    k += 1;
+                }
+                while l < mid {
+                    buf[k] = vals[l];
+                    l += 1;
+                    k += 1;
+                }
+                while r < end {
+                    buf[k] = vals[r];
+                    r += 1;
+                    k += 1;
+                }
+                vals[start..end].copy_from_slice(&buf[start..end]);
+                start += 2 * width;
+            }
+            width *= 2;
+        }
+    }
+    let live_dst = scope.get(h_dst);
+    let dst_ptr = live_dst.as_ptr().unwrap();
+    let ta = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(dst_ptr) as *const TypedArrayCell) };
+    if !is_typed_array_detached(scope.vm_ref(), ta) {
+        let eff = vals.len().min(typed_array_effective_len(scope.vm_ref(), ta));
+        for (i, &u) in vals.iter().take(eff).enumerate() {
+            unsafe { core::ptr::write_unaligned((ta.data_ptr as *mut u64).add(i), u) };
+        }
+    }
+    Ok(live_dst)
+}
+
 fn ta_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let cmp_fn = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !cmp_fn.is_undefined() && !is_callable(vm, cmp_fn) {
         return Err(vm.make_type_error("TypedArray.prototype.sort comparator is not a function"));
     }
-    let (ptr, _, len) = require_typed_array(vm, this_val, "sort")?;
+    let (ptr, kind, len) = require_typed_array(vm, this_val, "sort")?;
+    if matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64) {
+        return sort_bigint_typed_array(vm, this_val, this_val, kind, len, cmp_fn);
+    }
     let mut vals: Vec<f64> = (0..len).map(|i| typed_array_get_f64(vm, ptr, i)).collect();
     if cmp_fn.is_undefined() {
         vals.sort_by(|a, b| compare_ta_numeric(*a, *b));

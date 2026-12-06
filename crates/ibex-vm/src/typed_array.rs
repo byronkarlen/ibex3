@@ -1158,6 +1158,23 @@ pub fn builtin_typed_array_to_sorted(
         );
     }
     let (_ptr, kind, len) = require_typed_array(vm, this_val, "toSorted")?;
+    if matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64) {
+        let mut scope = vm.root_scope();
+        let h_src = scope.root(this_val);
+        let h_cmp = scope.root(cmp_fn);
+        let out = alloc_typed_array(scope.vm(), kind, len)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let src_live = scope.get(h_src);
+        let cmp_live = scope.get(h_cmp);
+        return crate::typed_array_methods::sort_bigint_typed_array(
+            scope.vm(),
+            src_live,
+            Value::from_object(out),
+            kind,
+            len,
+            cmp_live,
+        );
+    }
     let saved = vm.push_root(this_val);
     let r_cmp = vm.push_root(cmp_fn);
     let src_live = vm.root_at(saved).as_ptr().unwrap();

@@ -769,6 +769,21 @@ fn emit_inst(
                 let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 549u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
                 ctx.check_slow(out, inst_idx, pc, live_after);
                 let _ = writeln!(out, " r{dst} = _r; }} }}");
+            } else if bid == 415 {
+                // Builtin 415 (CallSuperForward) reads incoming arguments directly from
+                // fp->regs[0..fp->argc]; do NOT clear dead slots before invoking it.
+                let _ = write!(out, "    {{ ");
+                if !ctx.frame_backed {
+                    for r in live_in.iter() {
+                        let _ = write!(out, "fp->regs[{r}] = r{r}; ");
+                    }
+                }
+                let _ = write!(
+                    out,
+                    "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 415u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; "
+                );
+                ctx.check_slow(out, inst_idx, pc, live_after);
+                let _ = writeln!(out, " r{dst} = _r; }}");
             } else {
                 let _ = write!(out, "    {{ ");
                 ctx.spill(out, live_in, pc);

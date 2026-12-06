@@ -1,0 +1,63 @@
+[package]
+name = "ibex3-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ibex-bc = { path = "../crates/ibex-bc" }
+ibex-compile = { path = "../crates/ibex-compile" }
+ibex-heap = { path = "../crates/ibex-heap" }
+ibex-seam = { path = "../crates/ibex-seam" }
+ibex-value = { path = "../crates/ibex-value" }
+ibex-vm = { path = "../crates/ibex-vm" }
+ibex-web-core = { path = "../crates/ibex-web-core" }
+
+[[bin]]
+name = "fuzz_ibc_vm"
+path = "fuzz_targets/fuzz_ibc_vm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_compile_verify"
+path = "fuzz_targets/fuzz_compile_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_regexp"
+path = "fuzz_targets/fuzz_regexp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_json"
+path = "fuzz_targets/fuzz_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_snapshot"
+path = "fuzz_targets/fuzz_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_web_seam"
+path = "fuzz_targets/fuzz_web_seam.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
