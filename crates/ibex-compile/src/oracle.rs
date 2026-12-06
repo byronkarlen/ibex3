@@ -834,6 +834,17 @@ impl<'a> Oracle<'a> {
                         }
                         Some((dst, Value::Array(Rc::new(RefCell::new(keys)))))
                     }
+                    CallBuiltin { dst, bid: 571, base, .. } => {
+                        let target = regs[base as usize].clone();
+                        let key = match &regs[base as usize + 1] {
+                            Value::String(s) => s.clone(),
+                            Value::Number(n) => format!("{n}"),
+                            _ => String::new(),
+                        };
+                        let val = regs[base as usize + 2].clone();
+                        Self::put(&target, &key, val);
+                        Some((dst, target))
+                    }
                     CallBuiltin { .. } => panic!("oracle has no implicit runtime builtins"),
                 };
                 if let Some((dst, value)) = assign {

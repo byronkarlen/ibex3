@@ -39,6 +39,7 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     || (bid == 565u16 && (argc == 1u8 || argc == 2u8))
     || (bid == 568u16 && argc == 1u8)
     || (bid == 570u16 && argc == 1u8)
+    || (bid == 571u16 && argc == 3u8)
 }
 
 pub fn is_allowed_call_builtin(bid: u16, argc: u8) -> (ok: bool)
@@ -54,7 +55,7 @@ pub fn is_allowed_call_builtin(bid: u16, argc: u8) -> (ok: bool)
         ok ==> bid != 459u16,  // InvokeExternalNative
         ok ==> bid != 555u16,  // PromiseCapExecutor
         ok ==> bid != 566u16,  // WebApi
-        ok ==> bid <= 570u16,
+        ok ==> bid <= 571u16,
 {
     match bid {
         14u16 => argc >= 1u8,
@@ -83,6 +84,7 @@ pub fn is_allowed_call_builtin(bid: u16, argc: u8) -> (ok: bool)
         565u16 => argc == 1u8 || argc == 2u8,
         568u16 => argc == 1u8,
         570u16 => argc == 1u8,
+        571u16 => argc == 3u8,
         _ => false,
     }
 }

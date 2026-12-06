@@ -493,6 +493,7 @@ def isAllowedCallBuiltin (bid argc : Nat) : Bool :=
   | 565 => argc == 1 || argc == 2
   | 568 => argc == 1
   | 570 => argc == 1
+  | 571 => argc == 3
   | _ => false
 
 /-- Check that any `CallBuiltin` instruction at boundary `pc` targets an allowlisted `(bid, argc)`. -/

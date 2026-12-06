@@ -111,7 +111,7 @@ fn get_trap(vm: &mut Vm, handler: Value, name: &str) -> Result<Option<Value>, Va
     Ok(Some(trap))
 }
 
-fn key_val_from_atom(vm: &mut Vm, atom: u32) -> Result<Value, Value> {
+pub(crate) fn key_val_from_atom(vm: &mut Vm, atom: u32) -> Result<Value, Value> {
     if let Some(sym) = vm.roots.atoms.symbol_for_atom(atom) {
         return Ok(Value::from_symbol(sym));
     }

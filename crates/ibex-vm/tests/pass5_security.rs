@@ -282,3 +282,98 @@ fn dataview_resizable_buffer_byte_length_and_regexp_global_last_index() {
     vm.run_module(ibc).unwrap();
     assert_eq!(vm.get_global("__dv_re_ok"), Value::TRUE);
 }
+
+#[test]
+fn object_literal_uses_create_data_property_and_respects_integrity() {
+    for lockdown in [false, true] {
+        let mut vm = Vm::new(VmConfig {
+            lockdown,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let ibc = compile(
+            r#"
+            const s = new String("abc");
+            const derived = { __proto__: s, length: 300 };
+            const setterProto = { set x(_) { throw new Error("setter should not run"); } };
+            const noSetter = { __proto__: setterProto, x: 42 };
+            const computedProto = { ["__proto__"]: 7 };
+            const __proto__ = 9;
+            const shorthandProto = { __proto__ };
+            const redefined = { get a() { return 1; }, a: 2 };
+            async function makeAsync() {
+                return { __proto__: await Promise.resolve(s), length: 99, ["__proto__"]: 11 };
+            }
+            let asyncRes = null;
+            makeAsync().then(v => { asyncRes = v; });
+
+            globalThis.__cdp_ok =
+                derived.length === 300 &&
+                Object.getOwnPropertyDescriptor(derived, "length").writable === true &&
+                noSetter.x === 42 &&
+                Object.hasOwn(computedProto, "__proto__") && computedProto["__proto__"] === 7 &&
+                Object.hasOwn(shorthandProto, "__proto__") && shorthandProto["__proto__"] === 9 &&
+                redefined.a === 2 &&
+                Object.getOwnPropertyDescriptor(redefined, "a").value === 2;
+            globalThis.__check_async = () =>
+                asyncRes !== null &&
+                asyncRes.length === 99 &&
+                Object.hasOwn(asyncRes, "__proto__") &&
+                asyncRes["__proto__"] === 11;
+            "#,
+        );
+        vm.run_module(ibc).unwrap();
+        vm.drain_microtasks().unwrap();
+        assert_eq!(vm.get_global("__cdp_ok"), Value::TRUE, "lockdown={lockdown}");
+        let check = vm.get_global("__check_async");
+        assert_eq!(
+            vm.call_value(check, Value::UNDEFINED, &[]).unwrap(),
+            Value::TRUE,
+            "async resumable object literal lockdown={lockdown}"
+        );
+    }
+
+    // Crafted bytecode calling Builtin 571 on a frozen / immutable object must fail with TypeError.
+    let mut mb = ibex_bc::ModuleBuilder::new();
+    let name = mb.intern_string("main");
+    let s_obj = mb.intern_string("Object");
+    let s_proto = mb.intern_string("prototype");
+    let s_bad = mb.intern_string("polluted");
+    let mut code = Vec::new();
+    // GetGlobalById r0, atom=s_obj, ic=0
+    code.extend_from_slice(&[ibex_bc::Opcode::GetGlobalById as u8, 0, s_obj as u8, (s_obj >> 8) as u8, 0]);
+    // GetById r1, r0, atom=s_proto, ic=1
+    code.extend_from_slice(&[ibex_bc::Opcode::GetById as u8, 1, 0, s_proto as u8, (s_proto >> 8) as u8, 1]);
+    // LoadStr r2, sid=s_bad (u32)
+    code.push(ibex_bc::Opcode::LoadStr as u8);
+    code.push(2);
+    code.extend_from_slice(&s_bad.to_le_bytes());
+    // LoadI8 r3, 1
+    code.extend_from_slice(&[ibex_bc::Opcode::LoadI8 as u8, 3, 1]);
+    // CallBuiltin r4, bid=571, base=1, argc=3
+    code.extend_from_slice(&[ibex_bc::Opcode::CallBuiltin as u8, 4, 571u16 as u8, (571u16 >> 8) as u8, 1, 3]);
+    // Ret r4
+    code.extend_from_slice(&[ibex_bc::Opcode::Ret as u8, 4]);
+    let fn_id = mb.add_function(ibex_bc::FuncBuild {
+        name_str: name,
+        num_regs: 8,
+        num_params: 0,
+        num_ics: 2,
+        num_upvalues: 0,
+        flags: 0,
+        code,
+        handlers: vec![],
+    });
+    mb.set_entry(fn_id as u32);
+    let ibc = mb.finish();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let err = vm.run_module(ibc).unwrap_err();
+    assert!(
+        format!("{err:?}").contains("TypeError") || format!("{err:?}").contains("Exception"),
+        "expected TypeError mutating frozen Object.prototype via builtin 571, got {err:?}"
+    );
+    assert!(
+        vm.run_module(compile("globalThis.__polluted = ('polluted' in ({}));")).is_ok()
+            && vm.get_global("__polluted") == Value::FALSE
+    );
+}

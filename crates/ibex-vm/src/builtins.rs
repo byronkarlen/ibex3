@@ -845,6 +845,7 @@ pub fn call_builtin(
         BuiltinId::HardenExportGraph => {
             crate::lockdown::builtin_harden_export_graph(vm, args)
         }
+        BuiltinId::CreateDataProperty => builtin_create_data_property(vm, args),
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
         }
@@ -866,6 +867,79 @@ pub fn call_builtin(
         BuiltinId::WebApi => crate::web_apis::dispatch_web_api(vm, bound_cap, this_val, args),
         other => crate::builtins_extra::call_builtin_extra(vm, other, this_val, args),
     }
+}
+
+/// Builtin 571 (`CreateDataProperty(obj, key, val)`): ES2024 §7.3.6 `CreateDataPropertyOrThrow`.
+/// Used by object-literal lowering so property definitions never invoke inherited setters or
+/// fail on inherited non-writable properties (e.g. `{ __proto__: new String("a"), length: 1 }`).
+/// Enforces frozen / immutable-proto / non-extensible / non-configurable invariants so crafted
+/// `.ibc` calls cannot bypass object integrity.
+fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let val = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    if !obj.is_object() {
+        return Err(vm.make_type_error("CreateDataProperty called on non-object"));
+    }
+    let mut scope = vm.root_scope();
+    let h_obj = scope.root(obj);
+    let h_key = scope.root(key);
+    let h_val = scope.root(val);
+    let key_live = scope.get(h_key);
+    let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key_live)?;
+    let obj_live = scope.get(h_obj);
+    let ptr = obj_live.as_ptr().unwrap();
+    let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::Object)
+        && !hdr.is_frozen_cell()
+        && !scope.vm_ref().shapes.is_frozen(hdr.extra)
+        && !scope.vm_ref().shapes.is_immutable_proto(hdr.extra)
+        && crate::es2024_ops::boxed_string_atom(scope.vm_ref(), obj_live, atom).is_none()
+    {
+        let shape_id = hdr.extra;
+        let is_proto = scope.vm_ref().shapes.is_proto(shape_id);
+        if let Some(desc) = scope.vm_ref().shapes.lookup(shape_id, atom) {
+            if (desc.attrs & crate::shape::PROP_CONFIGURABLE) == 0 {
+                return Err(scope.vm().make_type_error("Cannot redefine property"));
+            }
+        } else if scope.vm_ref().shapes.is_non_extensible(shape_id) {
+            return Err(scope
+                .vm()
+                .make_type_error("Cannot define property, object is not extensible"));
+        }
+        let v_live = scope.get(h_val);
+        crate::object::put_own_prop_unchecked(scope.vm(), ptr, atom, v_live)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        if is_proto {
+            scope.vm().shapes.bump_proto_epoch();
+            scope.vm().sync_epoch_and_caches();
+        }
+        return Ok(scope.get(h_obj));
+    }
+    let desc_ptr = crate::object::alloc_object_with_proto(scope.vm(), HeapPtr32::NULL, 4)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_desc = scope.root(Value::from_object(desc_ptr));
+    let a_value = scope.vm().roots.atoms.intern("value");
+    let a_writable = scope.vm().roots.atoms.intern("writable");
+    let a_enum = scope.vm().roots.atoms.intern("enumerable");
+    let a_config = scope.vm().roots.atoms.intern("configurable");
+    let v_live = scope.get(h_val);
+    let dp = scope.get_ptr(h_desc);
+    crate::object::put_own_prop_unchecked(scope.vm(), dp, a_value, v_live)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let dp = scope.get_ptr(h_desc);
+    crate::object::put_own_prop_unchecked(scope.vm(), dp, a_writable, Value::TRUE)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let dp = scope.get_ptr(h_desc);
+    crate::object::put_own_prop_unchecked(scope.vm(), dp, a_enum, Value::TRUE)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let dp = scope.get_ptr(h_desc);
+    crate::object::put_own_prop_unchecked(scope.vm(), dp, a_config, Value::TRUE)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let key_val = crate::proxy::key_val_from_atom(scope.vm(), atom)?;
+    let o_live = scope.get(h_obj);
+    let d_live = scope.get(h_desc);
+    crate::descriptor::builtin_define_property(scope.vm(), o_live, key_val, d_live)
 }
 
 const MAX_APPLY_ARGS: usize = 262_144;

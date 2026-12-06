@@ -481,6 +481,7 @@ pub enum BuiltinId {
     ForInKeys = 568,
     StringSubstr = 569,
     HardenExportGraph = 570,
+    CreateDataProperty = 571,
 }
 
 impl BuiltinId {
@@ -941,6 +942,7 @@ impl BuiltinId {
             568 => Self::ForInKeys,
             569 => Self::StringSubstr,
             570 => Self::HardenExportGraph,
+            571 => Self::CreateDataProperty,
             _ => Self::Noop,
         }
     }

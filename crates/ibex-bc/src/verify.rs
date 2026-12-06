@@ -640,6 +640,7 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
         565 => argc == 1 || argc == 2, // GetTemplateObject
         568 => argc == 1,              // ForInKeys
         570 => argc == 1,              // HardenExportGraph
+        571 => argc == 3,              // CreateDataProperty
         _ => false,
     }
 }

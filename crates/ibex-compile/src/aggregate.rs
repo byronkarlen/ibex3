@@ -127,7 +127,17 @@ impl<'a> Lower<'_, '_, 'a> {
                                 &[dst, value],
                             )?;
                         } else {
-                            self.put_key(dst, &key, value)?;
+                            let key_reg = match key {
+                                Key::Register(reg) => reg,
+                                Key::Id(atom) => {
+                                    let reg = self.alloc()?;
+                                    let [a, b] = atom.to_le_bytes();
+                                    self.emit(Opcode::LoadStr, &[reg, a, b, 0, 0]);
+                                    reg
+                                }
+                            };
+                            let ignored = self.alloc()?;
+                            self.call_builtin(ignored, 571, &[dst, key_reg, value])?;
                         }
                     }
                     ObjectPropertyKind::SpreadProperty(p) => {

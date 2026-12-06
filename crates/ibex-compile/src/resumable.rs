@@ -1225,7 +1225,7 @@ impl<'a> Lower<'_, '_, 'a> {
                             crate::lower::Key::Register(k)
                         };
                         self.define_accessor(o, key, val, p.kind == PropertyKind::Get)?;
-                    } else if static_k.as_deref() == Some("__proto__") && !p.shorthand {
+                    } else if !p.computed && static_k.as_deref() == Some("__proto__") && !p.shorthand {
                         let ob = self.alloc()?;
                         self.get_global(ob, "Object")?;
                         let set_proto = self.alloc()?;
@@ -1233,11 +1233,15 @@ impl<'a> Lower<'_, '_, 'a> {
                         let ign = self.alloc()?;
                         self.call_registers(ign, set_proto, Some(ob), &[o, val])?;
                     } else if let Some(name) = static_k {
-                        self.put_id(o, &name, val)?;
+                        let k = self.alloc()?;
+                        self.string(k, &name);
+                        let ign = self.alloc()?;
+                        self.call_builtin(ign, 571, &[o, k, val])?;
                     } else {
                         let k = self.alloc()?;
                         self.load_spill(k, key_slot.unwrap())?;
-                        self.emit(Opcode::PutByVal, &[o, k, val]);
+                        let ign = self.alloc()?;
+                        self.call_builtin(ign, 571, &[o, k, val])?;
                     }
                 }
                 ObjectPropertyKind::SpreadProperty(p) => {
