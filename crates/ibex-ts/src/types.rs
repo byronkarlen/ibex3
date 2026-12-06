@@ -1,0 +1,557 @@
+//! Strictly nominal, sound, acyclic POD type arena and layout solver (`#[repr(C)]` + `IBSL` v1).
+//!
+//! @ref LLP 0017#11-type-system-strictly-nominal-sound-acyclic-pod — POD types and IBSL layout
+
+use rustc_hash::FxHashMap as HashMap;
+
+/// Interned identifier index (avoids `String` allocations and hash lookups in hot passes).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct SymId(pub u32);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct StructId(pub u32);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct UnionId(pub u32);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct FnId(pub u32);
+
+/// Fast flat string interner.
+#[derive(Default, Clone, Debug)]
+pub struct Interner {
+    strings: Vec<String>,
+    map: HashMap<String, SymId>,
+}
+
+impl Interner {
+    pub fn new() -> Self {
+        Self {
+            strings: Vec::with_capacity(64),
+            map: HashMap::default(),
+        }
+    }
+
+    pub fn intern(&mut self, s: &str) -> SymId {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = SymId(self.strings.len() as u32);
+        let owned = s.to_owned();
+        self.strings.push(owned.clone());
+        self.map.insert(owned, id);
+        id
+    }
+
+    #[inline]
+    pub fn get(&self, s: &str) -> Option<SymId> {
+        self.map.get(s).copied()
+    }
+
+    #[inline]
+    pub fn resolve(&self, id: SymId) -> &str {
+        &self.strings[id.0 as usize]
+    }
+}
+
+/// TypedArray element types admitted in Ibex TS v0.1.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum TaKind {
+    F64,
+    F32,
+    I32,
+    U32,
+    U8,
+}
+
+impl TaKind {
+    pub const fn js_name(self) -> &'static str {
+        match self {
+            Self::F64 => "Float64Array",
+            Self::F32 => "Float32Array",
+            Self::I32 => "Int32Array",
+            Self::U32 => "Uint32Array",
+            Self::U8 => "Uint8Array",
+        }
+    }
+
+    pub const fn c_elem(self) -> &'static str {
+        match self {
+            Self::F64 => "double",
+            Self::F32 => "float",
+            Self::I32 => "int32_t",
+            Self::U32 => "uint32_t",
+            Self::U8 => "uint8_t",
+        }
+    }
+
+    pub const fn c_arr_type(self) -> &'static str {
+        match self {
+            Self::F64 => "IbxF64Arr",
+            Self::F32 => "IbxF32Arr",
+            Self::I32 => "IbxI32Arr",
+            Self::U32 => "IbxU32Arr",
+            Self::U8 => "IbxU8Arr",
+        }
+    }
+
+    pub const fn elem_size(self) -> u32 {
+        match self {
+            Self::F64 => 8,
+            Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::U8 => 1,
+        }
+    }
+
+    pub const fn elem_ty(self) -> Ty {
+        match self {
+            Self::F64 | Self::F32 => Ty::F64,
+            Self::I32 => Ty::I32,
+            Self::U32 | Self::U8 => Ty::U32,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Float64Array" => Some(Self::F64),
+            "Float32Array" => Some(Self::F32),
+            "Int32Array" => Some(Self::I32),
+            "Uint32Array" => Some(Self::U32),
+            "Uint8Array" => Some(Self::U8),
+            _ => None,
+        }
+    }
+}
+
+/// Element type of a contiguous `ValueArray<T>`: either a flat `Value<T>` struct or a discriminated union.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum ValueElem {
+    Struct(StructId),
+    Union(UnionId),
+}
+
+impl ValueElem {
+    #[inline]
+    pub const fn ty(self) -> Ty {
+        match self {
+            Self::Struct(s) => Ty::Struct(s),
+            Self::Union(u) => Ty::Union(u),
+        }
+    }
+
+    pub fn display(self, arena: &TypeArena) -> &str {
+        match self {
+            Self::Struct(s) => &arena.struct_def(s).name,
+            Self::Union(u) => &arena.union_def(u).name,
+        }
+    }
+}
+
+/// Core Ibex TS v0.1 type representation (compact copyable value, zero Rc/Box).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum Ty {
+    Void,
+    Bool,
+    I32,
+    U32,
+    F64,
+    /// Flat acyclic POD `Value<T>` struct.
+    Struct(StructId),
+    /// Flat acyclic tagged discriminated union of POD `Value<T>` arms.
+    Union(UnionId),
+    /// Mutable contiguous `TypedArray`.
+    TypedArray(TaKind),
+    /// Contiguous AoS array of flat POD `Value<T>` structs or discriminated unions (`ValueArray<T>`).
+    ValueArray(ValueElem),
+    /// Read-only zero-copy borrow over an 8-byte-aligned `IBSL` v1 `TypedSlab`.
+    SlabView(StructId),
+    /// Read-only zero-copy borrow over `SharedBytes` / `Uint8Array`.
+    BytesView,
+    /// Sentinel type used after reporting an error so checking continues without cascades.
+    Error,
+}
+
+impl Ty {
+    #[inline]
+    pub const fn is_numeric(self) -> bool {
+        matches!(self, Self::I32 | Self::U32 | Self::F64)
+    }
+
+    #[inline]
+    pub const fn is_int(self) -> bool {
+        matches!(self, Self::I32 | Self::U32)
+    }
+
+    #[inline]
+    pub const fn is_scalar(self) -> bool {
+        matches!(self, Self::Bool | Self::I32 | Self::U32 | Self::F64)
+    }
+
+    #[inline]
+    pub const fn is_pod(self) -> bool {
+        matches!(
+            self,
+            Self::Bool | Self::I32 | Self::U32 | Self::F64 | Self::Struct(_) | Self::Union(_)
+        )
+    }
+
+    #[inline]
+    pub const fn is_buffer(self) -> bool {
+        matches!(
+            self,
+            Self::TypedArray(_) | Self::ValueArray(_) | Self::SlabView(_) | Self::BytesView
+        )
+    }
+
+    #[inline]
+    pub const fn is_writable_buffer(self) -> bool {
+        matches!(self, Self::TypedArray(_) | Self::ValueArray(_))
+    }
+
+    pub fn display(self, arena: &TypeArena) -> String {
+        match self {
+            Self::Void => "void".into(),
+            Self::Bool => "boolean".into(),
+            Self::I32 => "i32".into(),
+            Self::U32 => "u32".into(),
+            Self::F64 => "f64".into(),
+            Self::Struct(id) => arena.struct_def(id).name.clone(),
+            Self::Union(id) => arena.union_def(id).name.clone(),
+            Self::TypedArray(k) => k.js_name().into(),
+            Self::ValueArray(elem) => format!("ValueArray<{}>", elem.display(arena)),
+            Self::SlabView(id) => format!("SlabView<{}>", arena.struct_def(id).name),
+            Self::BytesView => "BytesView".into(),
+            Self::Error => "<error>".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDef {
+    pub name: String,
+    pub sym: SymId,
+    pub ty: Ty,
+    /// `#[repr(C)]` byte offset inside the C struct.
+    pub c_offset: u32,
+    /// `IBSL` v1 byte offset inside a `TypedSlab` row (if slab-eligible).
+    pub slab_offset: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDef {
+    pub id: StructId,
+    pub name: String,
+    pub sym: SymId,
+    pub fields: Vec<FieldDef>,
+    /// Literal tag value if this struct is an arm of a discriminated union (`kind: N`).
+    pub kind_tag: Option<i32>,
+    /// `#[repr(C)]` size and alignment in bytes.
+    pub c_size: u32,
+    pub c_align: u32,
+    /// `IBSL` v1 row stride (multiple of 8) if every field is a flat scalar (`f64`, `i32`, `u32`, `boolean`).
+    pub slab_stride: Option<u32>,
+    pub span_start: u32,
+}
+
+impl StructDef {
+    pub fn find_field(&self, sym: SymId) -> Option<(usize, &FieldDef)> {
+        self.fields.iter().enumerate().find(|(_, f)| f.sym == sym)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UnionArm {
+    pub tag: i32,
+    pub struct_id: StructId,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnionDef {
+    pub id: UnionId,
+    pub name: String,
+    pub sym: SymId,
+    /// Discriminant field name (v0.1 requires `"kind"` with literal `i32` tag).
+    pub tag_field: SymId,
+    pub arms: Vec<UnionArm>,
+    pub c_size: u32,
+    pub c_align: u32,
+    pub span_start: u32,
+}
+
+impl UnionDef {
+    pub fn find_arm(&self, tag: i32) -> Option<&UnionArm> {
+        self.arms.iter().find(|a| a.tag == tag)
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct TypeArena {
+    pub structs: Vec<StructDef>,
+    pub unions: Vec<UnionDef>,
+    struct_by_sym: HashMap<SymId, StructId>,
+    union_by_sym: HashMap<SymId, UnionId>,
+}
+
+impl TypeArena {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_struct(&mut self, mut def: StructDef) -> StructId {
+        let id = StructId(self.structs.len() as u32);
+        def.id = id;
+        self.struct_by_sym.insert(def.sym, id);
+        self.structs.push(def);
+        id
+    }
+
+    pub fn add_union(&mut self, mut def: UnionDef) -> UnionId {
+        let id = UnionId(self.unions.len() as u32);
+        def.id = id;
+        self.union_by_sym.insert(def.sym, id);
+        self.unions.push(def);
+        id
+    }
+
+    #[inline]
+    pub fn lookup_struct(&self, sym: SymId) -> Option<StructId> {
+        self.struct_by_sym.get(&sym).copied()
+    }
+
+    #[inline]
+    pub fn lookup_union(&self, sym: SymId) -> Option<UnionId> {
+        self.union_by_sym.get(&sym).copied()
+    }
+
+    #[inline]
+    pub fn struct_def(&self, id: StructId) -> &StructDef {
+        &self.structs[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn struct_def_mut(&mut self, id: StructId) -> &mut StructDef {
+        &mut self.structs[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn union_def(&self, id: UnionId) -> &UnionDef {
+        &self.unions[id.0 as usize]
+    }
+
+    pub fn c_size_align(&self, ty: Ty) -> (u32, u32) {
+        match ty {
+            Ty::Void | Ty::Error => (0, 1),
+            Ty::Bool => (1, 1),
+            Ty::I32 | Ty::U32 => (4, 4),
+            Ty::F64 => (8, 8),
+            Ty::Struct(id) => {
+                let s = self.struct_def(id);
+                (s.c_size, s.c_align)
+            }
+            Ty::Union(id) => {
+                let u = self.union_def(id);
+                (u.c_size, u.c_align)
+            }
+            Ty::TypedArray(_) | Ty::ValueArray(_) | Ty::BytesView => (16, 8),
+            Ty::SlabView(_) => (24, 8),
+        }
+    }
+
+    /// Compute deterministic `#[repr(C)]` and `IBSL` v1 layouts for all structs and unions.
+    /// Returns any cyclic struct/union ids that violate the acyclic POD invariant.
+    pub fn solve_layouts(&mut self) -> Vec<(String, u32)> {
+        let n_structs = self.structs.len();
+        let n_unions = self.unions.len();
+        // 0 = unvisited, 1 = visiting, 2 = done
+        let mut s_state = vec![0u8; n_structs];
+        let mut u_state = vec![0u8; n_unions];
+        let mut cycles = Vec::new();
+
+        for i in 0..n_structs {
+            if s_state[i] == 0 {
+                self.visit_struct(StructId(i as u32), &mut s_state, &mut u_state, &mut cycles);
+            }
+        }
+        for i in 0..n_unions {
+            if u_state[i] == 0 {
+                self.visit_union(UnionId(i as u32), &mut s_state, &mut u_state, &mut cycles);
+            }
+        }
+        cycles
+    }
+
+    fn visit_struct(
+        &mut self,
+        id: StructId,
+        s_state: &mut [u8],
+        u_state: &mut [u8],
+        cycles: &mut Vec<(String, u32)>,
+    ) {
+        s_state[id.0 as usize] = 1;
+        let field_tys: Vec<Ty> = self.structs[id.0 as usize]
+            .fields
+            .iter()
+            .map(|f| f.ty)
+            .collect();
+        for ty in field_tys {
+            match ty {
+                Ty::Struct(dep) => match s_state[dep.0 as usize] {
+                    0 => self.visit_struct(dep, s_state, u_state, cycles),
+                    1 => {
+                        let s = &self.structs[id.0 as usize];
+                        cycles.push((s.name.clone(), s.span_start));
+                    }
+                    _ => {}
+                },
+                Ty::Union(dep) => match u_state[dep.0 as usize] {
+                    0 => self.visit_union(dep, s_state, u_state, cycles),
+                    1 => {
+                        let s = &self.structs[id.0 as usize];
+                        cycles.push((s.name.clone(), s.span_start));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        // Compute #[repr(C)] offsets and IBSL v1 slab offsets (matching crates/ibex-seam/src/slab.rs).
+        let mut c_cur = 0u32;
+        let mut c_align = 1u32;
+        let mut slab_cur = 0u32;
+        let mut slab_ok = true;
+        let field_count = self.structs[id.0 as usize].fields.len();
+        let mut offsets = Vec::with_capacity(field_count);
+
+        for i in 0..field_count {
+            let fty = self.structs[id.0 as usize].fields[i].ty;
+            let (sz, al) = self.c_size_align(fty);
+            c_align = c_align.max(al);
+            c_cur = align_up(c_cur, al);
+            let c_off = c_cur;
+            c_cur += sz;
+
+            let (slab_sz, slab_al) = match fty {
+                Ty::F64 => (8u32, 8u32),
+                Ty::I32 | Ty::U32 | Ty::Bool => (4u32, 4u32),
+                _ => {
+                    slab_ok = false;
+                    (0, 1)
+                }
+            };
+            let slab_off = if slab_ok {
+                slab_cur = align_up(slab_cur, slab_al);
+                let o = slab_cur;
+                slab_cur += slab_sz;
+                o
+            } else {
+                0
+            };
+            offsets.push((c_off, slab_off));
+        }
+
+        let s = &mut self.structs[id.0 as usize];
+        for (i, (c_off, slab_off)) in offsets.into_iter().enumerate() {
+            s.fields[i].c_offset = c_off;
+            s.fields[i].slab_offset = slab_off;
+        }
+        s.c_align = c_align;
+        s.c_size = align_up(c_cur.max(1), c_align);
+        s.slab_stride = if slab_ok && field_count <= 64 {
+            Some(align_up(slab_cur, 8).max(8))
+        } else {
+            None
+        };
+        s_state[id.0 as usize] = 2;
+    }
+
+    fn visit_union(
+        &mut self,
+        id: UnionId,
+        s_state: &mut [u8],
+        u_state: &mut [u8],
+        cycles: &mut Vec<(String, u32)>,
+    ) {
+        u_state[id.0 as usize] = 1;
+        let arm_ids: Vec<StructId> = self.unions[id.0 as usize]
+            .arms
+            .iter()
+            .map(|a| a.struct_id)
+            .collect();
+        let mut max_arm_size = 0u32;
+        let mut max_arm_align = 4u32;
+        for sid in arm_ids {
+            match s_state[sid.0 as usize] {
+                0 => self.visit_struct(sid, s_state, u_state, cycles),
+                1 => {
+                    let u = &self.unions[id.0 as usize];
+                    cycles.push((u.name.clone(), u.span_start));
+                }
+                _ => {}
+            }
+            let s = &self.structs[sid.0 as usize];
+            max_arm_size = max_arm_size.max(s.c_size);
+            max_arm_align = max_arm_align.max(s.c_align);
+        }
+        let payload_off = align_up(4, max_arm_align);
+        let u = &mut self.unions[id.0 as usize];
+        u.c_align = max_arm_align;
+        u.c_size = align_up(payload_off + max_arm_size, max_arm_align);
+        u_state[id.0 as usize] = 2;
+    }
+}
+
+#[inline]
+const fn align_up(n: u32, align: u32) -> u32 {
+    if align <= 1 {
+        n
+    } else {
+        (n + (align - 1)) & !(align - 1)
+    }
+}
+
+/// Minimal ambient `ibex-ts.d.ts` prelude for IDE navigation and `tsc` editor affordance.
+/// Note: `ibex3c --ibx` is the sole semantic & soundness oracle (LLP 0017 §1).
+pub const IBEX_TS_PRELUDE_DTS: &str = r#"// Ibex TS (*.ibx.ts) ambient editor prelude (LLP 0017)
+// Note: ibex3c --ibx is the sole soundness & certification oracle.
+
+type i32 = number;
+type u32 = number;
+type f64 = number;
+
+/** Flat, acyclic, deeply readonly POD value record (#[repr(C)]-compatible). */
+type Value<T extends Record<string, unknown>> = Readonly<T>;
+
+/** Contiguous array of flat POD Value<T> structs (AoS in native, dense array in JS). */
+interface ValueArray<T> {
+  readonly length: u32;
+  [index: number]: T;
+  push(value: T): u32;
+}
+declare const ValueArray: {
+  new <T>(initialCapacity?: i32): ValueArray<T>;
+};
+
+/** Read-only zero-copy borrow over an 8-byte-aligned IBSL v1 TypedSlab (LLP 0007). */
+interface SlabView<Row> {
+  readonly length: u32;
+  at(index: i32): Row;
+  rowRev(index: i32): u32;
+}
+
+/** Read-only zero-copy borrow over SharedBytes / Uint8Array (LLP 0007). */
+interface BytesView {
+  readonly length: u32;
+  readonly [index: number]: u32;
+}
+
+/** Checked scalar conversions & explicit 32-bit integer division/modulo. */
+declare function i32(x: number): i32;
+declare function u32(x: number): u32;
+declare function f64(x: number): f64;
+declare function idiv(a: i32, b: i32): i32;
+declare function udiv(a: u32, b: u32): u32;
+declare function imod(a: i32, b: i32): i32;
+declare function umod(a: u32, b: u32): u32;
+declare function openSlab<Row>(buf: Uint8Array | ArrayBuffer): SlabView<Row>;
+"#;

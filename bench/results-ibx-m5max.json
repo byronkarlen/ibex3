@@ -1,0 +1,654 @@
+{
+  "meta": {
+    "date": "2026-12-06T05:40:20.877Z",
+    "arch": "arm64",
+    "platform": "darwin",
+    "engines": [
+      "ibex-ts-native",
+      "rust-opt",
+      "scriptc",
+      "ibex3-aot",
+      "ibex-ts-bun",
+      "bun",
+      "ibex-ts-node",
+      "node",
+      "ibex-ts-ibc",
+      "ibex3"
+    ]
+  },
+  "workloads": {
+    "m-mandelbrot": {
+      "t0_functions": [
+        "mandelbrot",
+        "benchMain"
+      ],
+      "expected": "2978079",
+      "engines": {
+        "ibex-ts-native": {
+          "ms": 5.081,
+          "wall_ms": 40.08,
+          "rss_kib": 1888,
+          "compile_ms": 56.3,
+          "artifact_bytes": 33752,
+          "answer": "2978079",
+          "fast_compile_ms": 57.2
+        },
+        "rust-opt": {
+          "ms": 5.0743,
+          "wall_ms": 40.15,
+          "rss_kib": 2000,
+          "compile_ms": 1412.1,
+          "artifact_bytes": 428016,
+          "answer": "2978079"
+        },
+        "scriptc": {
+          "ms": 5.1154,
+          "wall_ms": 29.64,
+          "rss_kib": 1952,
+          "compile_ms": 149.9,
+          "artifact_bytes": 96296,
+          "answer": "2978079"
+        },
+        "ibex3-aot": {
+          "ms": 28.721,
+          "wall_ms": 210.22,
+          "rss_kib": 3776,
+          "compile_ms": 500.1,
+          "artifact_bytes": 2352120,
+          "answer": "2978079"
+        },
+        "ibex-ts-bun": {
+          "ms": 5.096,
+          "wall_ms": 50.93,
+          "rss_kib": 21088,
+          "compile_ms": 2.6,
+          "artifact_bytes": 882,
+          "answer": "2978079"
+        },
+        "bun": {
+          "ms": 5.1107,
+          "wall_ms": 51.14,
+          "rss_kib": 21056,
+          "compile_ms": null,
+          "artifact_bytes": 1096,
+          "answer": "2978079"
+        },
+        "ibex-ts-node": {
+          "ms": 5.4575,
+          "wall_ms": 95.32,
+          "rss_kib": 51680,
+          "compile_ms": 2.6,
+          "artifact_bytes": 882,
+          "answer": "2978079"
+        },
+        "node": {
+          "ms": 5.6644,
+          "wall_ms": 120.93,
+          "rss_kib": 74656,
+          "compile_ms": null,
+          "artifact_bytes": 1096,
+          "answer": "2978079"
+        },
+        "ibex-ts-ibc": {
+          "ms": 50.5993,
+          "wall_ms": 55.63,
+          "rss_kib": 3936,
+          "compile_ms": 2.7,
+          "artifact_bytes": 2008,
+          "answer": "2978079"
+        },
+        "ibex3": {
+          "ms": 50.4298,
+          "wall_ms": 55.12,
+          "rss_kib": 3952,
+          "compile_ms": 3,
+          "artifact_bytes": 3208,
+          "answer": "2978079"
+        }
+      }
+    },
+    "m-fib36": {
+      "t0_functions": [
+        "fib",
+        "benchMain"
+      ],
+      "expected": "14930352",
+      "engines": {
+        "ibex-ts-native": {
+          "ms": 7.184,
+          "wall_ms": 48.26,
+          "rss_kib": 1904,
+          "compile_ms": 52.3,
+          "artifact_bytes": 33728,
+          "answer": "14930352",
+          "fast_compile_ms": 52.6
+        },
+        "rust-opt": {
+          "ms": 21.5379,
+          "wall_ms": 91.35,
+          "rss_kib": 2000,
+          "compile_ms": 1396,
+          "artifact_bytes": 427984,
+          "answer": "14930352"
+        },
+        "scriptc": {
+          "ms": 23.0197,
+          "wall_ms": 97.81,
+          "rss_kib": 1984,
+          "compile_ms": 118.5,
+          "artifact_bytes": 120240,
+          "answer": "14930352"
+        },
+        "ibex3-aot": {
+          "ms": 451.6671,
+          "wall_ms": 1814.43,
+          "rss_kib": 3696,
+          "compile_ms": 311.8,
+          "artifact_bytes": 2332016,
+          "answer": "14930352"
+        },
+        "ibex-ts-bun": {
+          "ms": 52.028,
+          "wall_ms": 226.05,
+          "rss_kib": 19536,
+          "compile_ms": 2.6,
+          "artifact_bytes": 187,
+          "answer": "14930352"
+        },
+        "bun": {
+          "ms": 54.5308,
+          "wall_ms": 232.66,
+          "rss_kib": 19520,
+          "compile_ms": null,
+          "artifact_bytes": 483,
+          "answer": "14930352"
+        },
+        "ibex-ts-node": {
+          "ms": 80.9037,
+          "wall_ms": 388.03,
+          "rss_kib": 50544,
+          "compile_ms": 2.6,
+          "artifact_bytes": 187,
+          "answer": "14930352"
+        },
+        "node": {
+          "ms": 80.3387,
+          "wall_ms": 403.72,
+          "rss_kib": 73392,
+          "compile_ms": null,
+          "artifact_bytes": 483,
+          "answer": "14930352"
+        },
+        "ibex-ts-ibc": {
+          "ms": 693.9992,
+          "wall_ms": 699.18,
+          "rss_kib": 3920,
+          "compile_ms": 2.8,
+          "artifact_bytes": 1508,
+          "answer": "14930352"
+        },
+        "ibex3": {
+          "ms": 466.482,
+          "wall_ms": 471.4,
+          "rss_kib": 3920,
+          "compile_ms": 2.7,
+          "artifact_bytes": 1456,
+          "answer": "14930352"
+        }
+      }
+    },
+    "k-saxpy-1m": {
+      "t0_functions": [
+        "saxpy",
+        "sumF64",
+        "benchMain"
+      ],
+      "expected": "143430812",
+      "engines": {
+        "ibex-ts-native": {
+          "ms": 2.5166,
+          "wall_ms": 23.74,
+          "rss_kib": 25440,
+          "compile_ms": 67.4,
+          "artifact_bytes": 34368,
+          "answer": "143430812",
+          "fast_compile_ms": 57.6
+        },
+        "rust-opt": {
+          "ms": 2.5465,
+          "wall_ms": 24.5,
+          "rss_kib": 25504,
+          "compile_ms": 1472.8,
+          "artifact_bytes": 432992,
+          "answer": "143430812"
+        },
+        "scriptc": {
+          "ms": 2.5008,
+          "wall_ms": 23.34,
+          "rss_kib": 25488,
+          "compile_ms": 134.3,
+          "artifact_bytes": 120040,
+          "answer": "143430812"
+        },
+        "ibex3-aot": {
+          "ms": 90.2248,
+          "wall_ms": 650.84,
+          "rss_kib": 27456,
+          "compile_ms": 495.3,
+          "artifact_bytes": 2348608,
+          "answer": "143430812"
+        },
+        "ibex-ts-bun": {
+          "ms": 4.0281,
+          "wall_ms": 47.35,
+          "rss_kib": 46736,
+          "compile_ms": 2.8,
+          "artifact_bytes": 1308,
+          "answer": "143430812"
+        },
+        "bun": {
+          "ms": 3.8993,
+          "wall_ms": 46.91,
+          "rss_kib": 47216,
+          "compile_ms": null,
+          "artifact_bytes": 933,
+          "answer": "143430812"
+        },
+        "ibex-ts-node": {
+          "ms": 6.3244,
+          "wall_ms": 102.41,
+          "rss_kib": 75728,
+          "compile_ms": 2.8,
+          "artifact_bytes": 1308,
+          "answer": "143430812"
+        },
+        "node": {
+          "ms": 7.7998,
+          "wall_ms": 137.73,
+          "rss_kib": 98224,
+          "compile_ms": null,
+          "artifact_bytes": 933,
+          "answer": "143430812"
+        },
+        "ibex-ts-ibc": {
+          "ms": 113.6967,
+          "wall_ms": 135.78,
+          "rss_kib": 27616,
+          "compile_ms": 2.8,
+          "artifact_bytes": 3760,
+          "answer": "143430812"
+        },
+        "ibex3": {
+          "ms": 126.4936,
+          "wall_ms": 145.98,
+          "rss_kib": 27632,
+          "compile_ms": 2.7,
+          "artifact_bytes": 2420,
+          "answer": "143430812"
+        }
+      }
+    },
+    "k-u8-16m": {
+      "t0_functions": [
+        "checksumU8",
+        "benchMain"
+      ],
+      "expected": "2139095040",
+      "engines": {
+        "ibex-ts-native": {
+          "ms": 0.1904,
+          "wall_ms": 7.04,
+          "rss_kib": 18320,
+          "compile_ms": 60.7,
+          "artifact_bytes": 34096,
+          "answer": "2139095040",
+          "fast_compile_ms": 55.3
+        },
+        "rust-opt": {
+          "ms": 0.1925,
+          "wall_ms": 6.85,
+          "rss_kib": 18400,
+          "compile_ms": 1439.4,
+          "artifact_bytes": 428944,
+          "answer": "2139095040"
+        },
+        "scriptc": {
+          "ms": 0.0846,
+          "wall_ms": 17.43,
+          "rss_kib": 18384,
+          "compile_ms": 127.4,
+          "artifact_bytes": 119976,
+          "answer": "2139095040"
+        },
+        "ibex3-aot": {
+          "ms": 144.3071,
+          "wall_ms": 1100.15,
+          "rss_kib": 20256,
+          "compile_ms": 360.6,
+          "artifact_bytes": 2332064,
+          "answer": "2139095040"
+        },
+        "ibex-ts-bun": {
+          "ms": 4.7181,
+          "wall_ms": 55.46,
+          "rss_kib": 37984,
+          "compile_ms": 2.5,
+          "artifact_bytes": 641,
+          "answer": "2139095040"
+        },
+        "bun": {
+          "ms": 4.4274,
+          "wall_ms": 57.21,
+          "rss_kib": 38448,
+          "compile_ms": null,
+          "artifact_bytes": 638,
+          "answer": "2139095040"
+        },
+        "ibex-ts-node": {
+          "ms": 7.0459,
+          "wall_ms": 115.72,
+          "rss_kib": 67200,
+          "compile_ms": 2.5,
+          "artifact_bytes": 641,
+          "answer": "2139095040"
+        },
+        "node": {
+          "ms": 10.4005,
+          "wall_ms": 166.34,
+          "rss_kib": 90784,
+          "compile_ms": null,
+          "artifact_bytes": 638,
+          "answer": "2139095040"
+        },
+        "ibex-ts-ibc": {
+          "ms": 162.336,
+          "wall_ms": 431.93,
+          "rss_kib": 20400,
+          "compile_ms": 3.1,
+          "artifact_bytes": 2484,
+          "answer": "2139095040"
+        },
+        "ibex3": {
+          "ms": 161.4286,
+          "wall_ms": 332.34,
+          "rss_kib": 20384,
+          "compile_ms": 2.5,
+          "artifact_bytes": 1736,
+          "answer": "2139095040"
+        }
+      }
+    },
+    "k-points-dot": {
+      "t0_functions": [
+        "dotAll",
+        "benchMain"
+      ],
+      "expected": "414310400",
+      "engines": {
+        "ibex-ts-native": {
+          "ms": 0.226,
+          "wall_ms": 5.71,
+          "rss_kib": 2096,
+          "compile_ms": 66,
+          "artifact_bytes": 34024,
+          "answer": "414310400",
+          "fast_compile_ms": 56.4
+        },
+        "rust-opt": {
+          "ms": 0.2286,
+          "wall_ms": 5.73,
+          "rss_kib": 2192,
+          "compile_ms": 1420.3,
+          "artifact_bytes": 429024,
+          "answer": "414310400"
+        },
+        "scriptc": {
+          "ms": 0.26,
+          "wall_ms": 6.22,
+          "rss_kib": 2544,
+          "compile_ms": 131,
+          "artifact_bytes": 138568,
+          "answer": "414310400"
+        },
+        "ibex3-aot": {
+          "ms": 2.8698,
+          "wall_ms": 25.49,
+          "rss_kib": 4128,
+          "compile_ms": 446,
+          "artifact_bytes": 2332024,
+          "answer": "414310400"
+        },
+        "ibex-ts-bun": {
+          "ms": 0.6672,
+          "wall_ms": 21.04,
+          "rss_kib": 22864,
+          "compile_ms": 2.6,
+          "artifact_bytes": 702,
+          "answer": "414310400"
+        },
+        "bun": {
+          "ms": 0.6405,
+          "wall_ms": 19.32,
+          "rss_kib": 22848,
+          "compile_ms": null,
+          "artifact_bytes": 860,
+          "answer": "414310400"
+        },
+        "ibex-ts-node": {
+          "ms": 0.4619,
+          "wall_ms": 62.39,
+          "rss_kib": 52368,
+          "compile_ms": 2.6,
+          "artifact_bytes": 702,
+          "answer": "414310400"
+        },
+        "node": {
+          "ms": 0.4322,
+          "wall_ms": 87.27,
+          "rss_kib": 75312,
+          "compile_ms": null,
+          "artifact_bytes": 860,
+          "answer": "414310400"
+        },
+        "ibex-ts-ibc": {
+          "ms": 5.6911,
+          "wall_ms": 11.18,
+          "rss_kib": 4288,
+          "compile_ms": 3,
+          "artifact_bytes": 2472,
+          "answer": "414310400"
+        },
+        "ibex3": {
+          "ms": 5.1253,
+          "wall_ms": 9.86,
+          "rss_kib": 4304,
+          "compile_ms": 2.6,
+          "artifact_bytes": 2064,
+          "answer": "414310400"
+        }
+      }
+    },
+    "k-union-ast": {
+      "t0_functions": [
+        "evalOps",
+        "benchMain"
+      ],
+      "expected": "19578880",
+      "engines": {
+        "ibex-ts-native": {
+          "ms": 0.7766,
+          "wall_ms": 10.73,
+          "rss_kib": 4480,
+          "compile_ms": 70.4,
+          "artifact_bytes": 34016,
+          "answer": "19578880",
+          "fast_compile_ms": 60.9
+        },
+        "rust-opt": {
+          "ms": 0.7853,
+          "wall_ms": 9.8,
+          "rss_kib": 4064,
+          "compile_ms": 1407.7,
+          "artifact_bytes": 429008,
+          "answer": "19578880"
+        },
+        "scriptc": {
+          "ms": 4.1578,
+          "wall_ms": 34.14,
+          "rss_kib": 5296,
+          "compile_ms": 153,
+          "artifact_bytes": 138760,
+          "answer": "19578880"
+        },
+        "ibex3-aot": {
+          "ms": 12.0702,
+          "wall_ms": 90.45,
+          "rss_kib": 6960,
+          "compile_ms": 898.8,
+          "artifact_bytes": 2365040,
+          "answer": "19578880"
+        },
+        "ibex-ts-bun": {
+          "ms": 1.961,
+          "wall_ms": 31.2,
+          "rss_kib": 27952,
+          "compile_ms": 2.7,
+          "artifact_bytes": 1351,
+          "answer": "19578880"
+        },
+        "bun": {
+          "ms": 1.7401,
+          "wall_ms": 28.65,
+          "rss_kib": 28272,
+          "compile_ms": null,
+          "artifact_bytes": 1532,
+          "answer": "19578880"
+        },
+        "ibex-ts-node": {
+          "ms": 3.3213,
+          "wall_ms": 87.62,
+          "rss_kib": 75008,
+          "compile_ms": 2.7,
+          "artifact_bytes": 1351,
+          "answer": "19578880"
+        },
+        "node": {
+          "ms": 3.3124,
+          "wall_ms": 113.29,
+          "rss_kib": 96672,
+          "compile_ms": null,
+          "artifact_bytes": 1532,
+          "answer": "19578880"
+        },
+        "ibex-ts-ibc": {
+          "ms": 21.5906,
+          "wall_ms": 28.24,
+          "rss_kib": 7072,
+          "compile_ms": 2.7,
+          "artifact_bytes": 3208,
+          "answer": "19578880"
+        },
+        "ibex3": {
+          "ms": 23.4775,
+          "wall_ms": 29.8,
+          "rss_kib": 7088,
+          "compile_ms": 2.7,
+          "artifact_bytes": 2920,
+          "answer": "19578880"
+        }
+      }
+    },
+    "k-slab-scan": {
+      "t0_functions": [
+        "writeU32",
+        "writeF64Int1024",
+        "scanSlab",
+        "benchMain"
+      ],
+      "expected": "523960320",
+      "engines": {
+        "ibex-ts-native": {
+          "ms": 0.2234,
+          "wall_ms": 6.16,
+          "rss_kib": 4496,
+          "compile_ms": 86.5,
+          "artifact_bytes": 34288,
+          "answer": "523960320",
+          "fast_compile_ms": 66.3
+        },
+        "rust-opt": {
+          "ms": 0.25,
+          "wall_ms": 5.97,
+          "rss_kib": 4592,
+          "compile_ms": 1473,
+          "artifact_bytes": 429024,
+          "answer": "523960320"
+        },
+        "scriptc": {
+          "ms": 0.3832,
+          "wall_ms": 7.25,
+          "rss_kib": 4912,
+          "compile_ms": 144,
+          "artifact_bytes": 371192,
+          "answer": "523960320"
+        },
+        "ibex3-aot": {
+          "ms": 5.2503,
+          "wall_ms": 46.8,
+          "rss_kib": 6560,
+          "compile_ms": 1303.9,
+          "artifact_bytes": 2414592,
+          "answer": "523960320"
+        },
+        "ibex-ts-bun": {
+          "ms": 0.6647,
+          "wall_ms": 21.35,
+          "rss_kib": 26208,
+          "compile_ms": 2.6,
+          "artifact_bytes": 3906,
+          "answer": "523960320"
+        },
+        "bun": {
+          "ms": 0.6119,
+          "wall_ms": 19.84,
+          "rss_kib": 25760,
+          "compile_ms": null,
+          "artifact_bytes": 1946,
+          "answer": "523960320"
+        },
+        "ibex-ts-node": {
+          "ms": 0.8422,
+          "wall_ms": 63.05,
+          "rss_kib": 56528,
+          "compile_ms": 2.6,
+          "artifact_bytes": 3906,
+          "answer": "523960320"
+        },
+        "node": {
+          "ms": 1.0118,
+          "wall_ms": 89.14,
+          "rss_kib": 75632,
+          "compile_ms": null,
+          "artifact_bytes": 1946,
+          "answer": "523960320"
+        },
+        "ibex-ts-ibc": {
+          "ms": 12.8669,
+          "wall_ms": 49.05,
+          "rss_kib": 6784,
+          "compile_ms": 3.2,
+          "artifact_bytes": 9092,
+          "answer": "523960320"
+        },
+        "ibex3": {
+          "ms": 8.5217,
+          "wall_ms": 18.4,
+          "rss_kib": 6656,
+          "compile_ms": 2.7,
+          "artifact_bytes": 4636,
+          "answer": "523960320"
+        }
+      }
+    }
+  }
+}

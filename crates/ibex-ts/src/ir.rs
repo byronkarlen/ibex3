@@ -1,0 +1,391 @@
+//! Compact, flat, strongly-typed intermediate representation (`TypedIR`) for Ibex TS.
+//!
+//! Preserves counted loops and explicit buffer/slab indexing so `certify.rs` can prove
+//! `bounds-eliminated` and `disjoint-buffers` and `emit_c.rs` can directly emit hoisted
+//! raw-pointer `restrict` loops without guessing from flattened CFGs.
+//!
+//! @ref LLP 0017#4-architecture--implementation-plan-cratesibex-ts — TypedIR design
+
+use crate::types::{FnId, Interner, StructId, SymId, TaKind, Ty, TypeArena, UnionId, ValueElem};
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct LocalId(pub u32);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct GlobalId(pub u32);
+
+/// Bitmask of inline `// @ibx:require(...)` certification assertions on a function or loop.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct CertReq {
+    pub no_alloc: bool,
+    pub bounds_eliminated: bool,
+    pub no_indirect_call: bool,
+    pub disjoint_buffers: bool,
+    pub no_vm_boundary: bool,
+}
+
+impl CertReq {
+    pub const fn any(self) -> bool {
+        self.no_alloc
+            || self.bounds_eliminated
+            || self.no_indirect_call
+            || self.disjoint_buffers
+            || self.no_vm_boundary
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalDecl {
+    pub id: LocalId,
+    pub name: String,
+    pub sym: SymId,
+    pub ty: Ty,
+    pub is_const: bool,
+    pub is_param: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalDecl {
+    pub id: GlobalId,
+    pub name: String,
+    pub sym: SymId,
+    pub ty: Ty,
+    pub is_const: bool,
+    pub init: Expr,
+    pub span: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub id: FnId,
+    pub name: String,
+    pub sym: SymId,
+    pub exported: bool,
+    pub params: Vec<LocalId>,
+    pub ret_ty: Ty,
+    pub locals: Vec<LocalDecl>,
+    pub body: Vec<Stmt>,
+    pub req: CertReq,
+    pub span: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Module {
+    pub filename: String,
+    pub interner: Interner,
+    pub types: TypeArena,
+    pub globals: Vec<GlobalDecl>,
+    pub functions: Vec<Function>,
+}
+
+impl Module {
+    #[inline]
+    pub fn func(&self, id: FnId) -> &Function {
+        &self.functions[id.0 as usize]
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum UnOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum IntDivOp {
+    Idiv,
+    Udiv,
+    Imod,
+    Umod,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MathOp {
+    Sqrt,
+    Abs,
+    Floor,
+    Ceil,
+    Trunc,
+    Min,
+    Max,
+    Imul,
+    Clz32,
+    Fround,
+    // 1-ULP approximate transcendentals (excluded from bit-exact differential gate):
+    Sin,
+    Cos,
+    Tan,
+    Exp,
+    Log,
+    Pow,
+}
+
+impl MathOp {
+    pub const fn is_bit_exact(self) -> bool {
+        !matches!(
+            self,
+            Self::Sin | Self::Cos | Self::Tan | Self::Exp | Self::Log | Self::Pow
+        )
+    }
+
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::Min | Self::Max | Self::Imul | Self::Pow => 2,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub ty: Ty,
+    pub span: u32,
+    pub kind: ExprKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    LitF64(f64),
+    LitI32(i32),
+    LitU32(u32),
+    LitBool(bool),
+    Local(LocalId),
+    Global(GlobalId),
+    Bin {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Un {
+        op: UnOp,
+        arg: Box<Expr>,
+    },
+    Cast {
+        to: Ty,
+        arg: Box<Expr>,
+    },
+    IntDiv {
+        op: IntDivOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Math {
+        op: MathOp,
+        args: Vec<Expr>,
+    },
+    Ternary {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    Call {
+        callee: FnId,
+        args: Vec<Expr>,
+    },
+    StructLit {
+        struct_id: StructId,
+        /// Field values in struct declaration order.
+        fields: Vec<Expr>,
+    },
+    UnionLit {
+        union_id: UnionId,
+        arm_tag: i32,
+        struct_id: StructId,
+        /// Payload fields in arm struct declaration order.
+        fields: Vec<Expr>,
+    },
+    FieldGet {
+        base: Box<Expr>,
+        struct_id: StructId,
+        field_idx: usize,
+    },
+    UnionTag {
+        base: Box<Expr>,
+        union_id: UnionId,
+    },
+    UnionFieldGet {
+        base: Box<Expr>,
+        union_id: UnionId,
+        arm_tag: i32,
+        struct_id: StructId,
+        field_idx: usize,
+    },
+    IndexGet {
+        buf: Box<Expr>,
+        index: Box<Expr>,
+        /// Set to `true` by `certify.rs` when enclosed in a `bounds-eliminated` loop on `buf`.
+        unchecked: bool,
+    },
+    LengthGet {
+        buf: Box<Expr>,
+    },
+    /// Zero-copy `slab.at(index).field` (direct offset load on Native & JS).
+    SlabAtField {
+        slab: Box<Expr>,
+        struct_id: StructId,
+        index: Box<Expr>,
+        field_idx: usize,
+        unchecked: bool,
+    },
+    /// Zero-copy `slab.rowRev(index)` (u32 low bits of row_rev).
+    SlabRowRev {
+        slab: Box<Expr>,
+        index: Box<Expr>,
+        unchecked: bool,
+    },
+    /// Open an `IBSL` v1 `TypedSlab` from a `Uint8Array` / `BytesView` with O(1) header check.
+    OpenSlab {
+        struct_id: StructId,
+        bytes: Box<Expr>,
+    },
+    NewTypedArray {
+        kind: TaKind,
+        len: Box<Expr>,
+    },
+    NewValueArray {
+        elem: ValueElem,
+        initial_cap: Box<Expr>,
+    },
+    ValueArrayPush {
+        arr: Box<Expr>,
+        value: Box<Expr>,
+    },
+}
+
+/// Identifies a local or global buffer variable for bounds-elimination & aliasing proofs.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum BufRef {
+    Local(LocalId),
+    Global(GlobalId),
+}
+
+/// Certified optimization metadata attached to a counted `for` loop by `certify.rs`.
+#[derive(Clone, Debug, Default)]
+pub struct LoopCert {
+    pub bounds_eliminated: bool,
+    pub no_alloc: bool,
+    pub no_indirect_call: bool,
+    pub disjoint_buffers: bool,
+    pub no_vm_boundary: bool,
+    /// Buffers whose indexing `buf[iv]` is statically proven within `0..buf.length`
+    /// (guarded once before the loop if `limit` is not literally `buf.length`).
+    pub hoisted_bufs: Vec<BufRef>,
+    /// Pairs of `(written_buf, other_buf)` that need a pre-loop runtime overlap check
+    /// to unlock the `restrict`-qualified vectorizable fast loop.
+    pub alias_guard_pairs: Vec<(BufRef, BufRef)>,
+    /// Writable buffers eligible for `restrict` qualification inside the fast loop.
+    pub restrict_bufs: Vec<BufRef>,
+}
+
+/// Canonical counted `for (let iv = 0; iv < limit; iv += step)` loop.
+#[derive(Clone, Debug)]
+pub struct CountedFor {
+    pub iv: LocalId,
+    pub iv_ty: Ty,
+    pub init: Expr,
+    pub limit: Expr,
+    /// If `limit` is literally `buf.length`, records `Some(buf_ref)`.
+    pub limit_buf: Option<BufRef>,
+    pub inclusive: bool,
+    pub step: i32,
+    pub body: Vec<Stmt>,
+    pub req: CertReq,
+    pub cert: LoopCert,
+    pub span: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnionSwitchArm {
+    pub tag: i32,
+    pub struct_id: StructId,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Let {
+        local: LocalId,
+        init: Expr,
+        span: u32,
+    },
+    Assign {
+        local: LocalId,
+        value: Expr,
+        span: u32,
+    },
+    IndexAssign {
+        buf: Expr,
+        index: Expr,
+        value: Expr,
+        unchecked: bool,
+        span: u32,
+    },
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        span: u32,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+        req: CertReq,
+        span: u32,
+    },
+    ForCounted(CountedFor),
+    SwitchUnion {
+        scrutinee: LocalId,
+        union_id: UnionId,
+        arms: Vec<UnionSwitchArm>,
+        default_body: Vec<Stmt>,
+        span: u32,
+    },
+    SwitchInt {
+        scrutinee: Expr,
+        arms: Vec<(i32, Vec<Stmt>)>,
+        default_body: Vec<Stmt>,
+        span: u32,
+    },
+    Return {
+        value: Option<Expr>,
+        span: u32,
+    },
+    Break {
+        span: u32,
+    },
+    Continue {
+        span: u32,
+    },
+    ExprStmt {
+        expr: Expr,
+        span: u32,
+    },
+    Print {
+        args: Vec<Expr>,
+        span: u32,
+    },
+}
