@@ -19,6 +19,7 @@ members = [
     "crates/ibex-repl",
     "crates/ibex-agent",
     "crates/ibex-verify",
+    "crates/ibex-standalone",
 ]
 exclude = ["bench/real-embed-bench"]
 

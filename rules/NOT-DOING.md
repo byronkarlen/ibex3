@@ -16,8 +16,13 @@ without JSON serialization. Everything not required by that does not exist.
   not build one or spend runtime/size budget on it.
 - **Exact2 or legacy Ibex compatibility.** Clean break for Exact3 (`expo/exact3`) only; no
   Hermes/JSI shims or legacy Ibex runtime APIs.
-- **A standalone Node or Bun CLI replacement.** ibex3 is an embeddable VM for Exact3, not a
-  general-purpose server runtime or package manager.
+- **A full Node or Bun server runtime, package manager, or N-API host.** ibex3 is an embeddable
+  VM for Exact3, not a drop-in Express/Next.js server runtime, bundler, or package manager.
+  *(Scope trade, 2026-12-06, LLP 0016: carved out an opt-in leaf crate `crates/ibex-standalone`
+  for prebuilt `.ibc` single-file TypeScript CLI packaging over a minimal Tier 1 CLI subset,
+  linking 0 bytes into `ibex-vm`/`ibex-cli`; in exchange, Tier 2 server networking
+  `node:http`/`https`/`net`/`tls`/`dns`/`AsyncLocalStorage`, N-API addons, and default per-app
+  Clang AOT CLI packaging are explicitly kept off the doing-list.)*
 - **A bespoke JS/TS parser from scratch.** Reuse an ultra-fast Rust frontend (e.g., Oxc) for
   parsing and TypeScript stripping unless measurements force a custom parser.
 - **Runtime `eval` before the AOT VM meets the Hermes bar.** Keep scoping and bytecode
