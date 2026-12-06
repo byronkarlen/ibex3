@@ -2,17 +2,18 @@
   "schema_version": 1,
   "llp": "LLP 0015",
   "verified_tier": "Phases 0-1 (VM-granularity T1b server containment + verified out-of-cage kernel/verifier core)",
-  "git_sha": "c591778f9c8c29805988104f32eb83f0762c1679",
+  "git_sha": "eb7cf59aae9a67eba6e81ace7b9b179d20178df7",
   "dirty_files_at_generation": 0,
-  "generated_utc": "2026-12-06T10:46:48Z",
+  "generated_utc": "2026-12-06T12:08:03Z",
   "tcb_doc": "TCB.md",
   "release_binary_sha256": {
-    "target/release/ibex3": "d9a4860235287b18e84581bfce0226c9010b17ef34c0009ac0a4e9f9bf424dc9"
+    "target/release/ibex3": "232ae04984e9967b5beac6cc2bc19a1566507be12d5d3a4a4d47dc62efe6ecee"
   },
   "provers": {
     "lean4": "Lean (version 4.34.1, arm64-apple-darwin24.6.0, commit 5045d0056413266e57c625dcd7c365b10e377c52, Release)",
     "verus": "0.2026.11.29.f823b28",
-    "z3": "Z3 version 4.16.0 - 64 bit"
+    "z3": "Z3 version 4.16.0 - 64 bit",
+    "cbmc": "6.11.0 (cbmc-6.11.0)"
   },
   "results": {
     "lean4": {
@@ -56,13 +57,21 @@
         "crates/ibex-compile/src/package_policy_core.rs",
         "crates/ibex-vm/src/cap_table_core.rs"
       ]
+    },
+    "cbmc": {
+      "status": "passed",
+      "harness": "formal/cbmc/dispatch_abi_proofs.c",
+      "target_header": "crates/ibex-vm/src/dispatch_abi.h",
+      "verified_proofs": 10,
+      "errors": 0,
+      "proofs": ["proof_ept_resolve_sound", "proof_ept_buffer_ro_and_rw_fail_closed", "proof_ept_typed_array_ro_and_rw_bounds", "proof_str_raw_view_ext_and_slice_clamped", "proof_pack_sv_noalloc_sound", "proof_unpack_sv_no_tag_forgery", "proof_inline_ta_get_bounds_and_nanbox_sound", "proof_inline_ta_put_fail_closed_and_bounds", "proof_inline_str_strict_eq_clamped", "proof_inline_read_own_slot_bounds_and_no_tag_forgery"]
     }
   },
   "claims_ledger": {
-    "T1b_server_hardened_va_cage": "implemented_and_verified_ept_core",
+    "T1b_server_hardened_va_cage": "implemented_and_verified_ept_core_and_cbmc_abi",
     "T1b_mobile_unmasked": "ept_and_host_table_bounds_only",
     "T1a_full_in_cage_integrity": "unproved_phase2_exploratory",
-    "T2_resource_containment": "kernel_vectors_and_pilot_scratch_charged_time_metered",
+    "T2_resource_containment": "kernel_vectors_and_rootscope_scratch_charged_time_metered",
     "T3_vm_granularity_isolation": "implemented_and_verified_cap_table_core",
     "T3_intra_realm_package_isolation": "unproved_requires_T1a_phase2",
     "T5_1_bytecode_cap_ceiling": "implemented_and_verified",
