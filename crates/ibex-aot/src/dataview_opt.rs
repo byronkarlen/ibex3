@@ -665,7 +665,12 @@ pub(crate) fn emit_dv_invalidate(out: &mut String, plan: &DataViewOptPlan, inst_
 
 /// Emit the fused inline bounds-checked `memcpy` fast path for a hoisted `DataView` method `Call`.
 /// Returns `true` if emitted (caller must emit the normal `emit_call` inside `else { ... }`!).
-pub(crate) fn emit_dv_hoisted_call_fast(out: &mut String, site: HoistedDvCallSite) {
+pub(crate) fn emit_dv_hoisted_call_fast(
+    out: &mut String,
+    site: HoistedDvCallSite,
+    off_is_num: bool,
+    val_is_num: bool,
+) {
     let id = site.loop_id;
     let base = site.base;
     let dst = site.dst;
@@ -678,13 +683,21 @@ pub(crate) fn emit_dv_hoisted_call_fast(out: &mut String, site: HoistedDvCallSit
     let _ = writeln!(out, "      if (__builtin_expect(_dvh_ok_{id} != 0u, 1)) {{");
     // Validate integer offset in [0 .. 2147483632] (or undefined -> 0).
     let _ = writeln!(out, "          uint32_t _dvo_u = 0u; int _dvo_ok = 0;");
-    let _ = writeln!(out, "          if (__builtin_expect(r{off_r} < FIRST_TAG_BITS, 1)) {{");
-    let _ = writeln!(out, "              double _od = u64_to_f64(r{off_r});");
-    let _ = writeln!(out, "              if (__builtin_expect(_od >= 0.0 && _od <= 2147483632.0, 1)) {{");
-    let _ = writeln!(out, "                  int32_t _oi = (int32_t)_od;");
-    let _ = writeln!(out, "                  if (__builtin_expect((double)_oi == _od, 1)) {{ _dvo_u = (uint32_t)_oi; _dvo_ok = 1; }}");
-    let _ = writeln!(out, "              }}");
-    let _ = writeln!(out, "          }} else if (r{off_r} == ETAG_UNDEFINED) {{ _dvo_ok = 1; }}");
+    if off_is_num {
+        let _ = writeln!(out, "          {{ double _od = u64_to_f64(r{off_r});");
+        let _ = writeln!(out, "            if (__builtin_expect(_od >= 0.0 && _od <= 2147483632.0, 1)) {{");
+        let _ = writeln!(out, "                int32_t _oi = (int32_t)_od;");
+        let _ = writeln!(out, "                if (__builtin_expect((double)_oi == _od, 1)) {{ _dvo_u = (uint32_t)_oi; _dvo_ok = 1; }}");
+        let _ = writeln!(out, "            }} }}");
+    } else {
+        let _ = writeln!(out, "          if (__builtin_expect(r{off_r} < FIRST_TAG_BITS, 1)) {{");
+        let _ = writeln!(out, "              double _od = u64_to_f64(r{off_r});");
+        let _ = writeln!(out, "              if (__builtin_expect(_od >= 0.0 && _od <= 2147483632.0, 1)) {{");
+        let _ = writeln!(out, "                  int32_t _oi = (int32_t)_od;");
+        let _ = writeln!(out, "                  if (__builtin_expect((double)_oi == _od, 1)) {{ _dvo_u = (uint32_t)_oi; _dvo_ok = 1; }}");
+        let _ = writeln!(out, "              }}");
+        let _ = writeln!(out, "          }} else if (r{off_r} == ETAG_UNDEFINED) {{ _dvo_ok = 1; }}");
+    }
 
     // Endianness check (statically folded to constant when LoadTrue/LoadFalse/omitted!).
     let le_expr = match site.const_le {
@@ -758,10 +771,17 @@ pub(crate) fn emit_dv_hoisted_call_fast(out: &mut String, site: HoistedDvCallSit
         let _ = writeln!(out, "          }}");
     } else {
         let val_r = base + 3;
-        let _ = writeln!(
-            out,
-            "          if (__builtin_expect(_dvo_ok && r{val_r} < FIRST_TAG_BITS && (uint64_t)_dvo_u + {w}u <= (uint64_t)_dvh_len_{id}, 1)) {{"
-        );
+        if val_is_num {
+            let _ = writeln!(
+                out,
+                "          if (__builtin_expect(_dvo_ok && (uint64_t)_dvo_u + {w}u <= (uint64_t)_dvh_len_{id}, 1)) {{"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "          if (__builtin_expect(_dvo_ok && r{val_r} < FIRST_TAG_BITS && (uint64_t)_dvo_u + {w}u <= (uint64_t)_dvh_len_{id}, 1)) {{"
+            );
+        }
         let _ = writeln!(
             out,
             "              uint8_t *_cp = _dvh_dp_{id} + _dvo_u; double _svd = u64_to_f64(r{val_r});"

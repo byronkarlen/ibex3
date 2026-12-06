@@ -71,6 +71,7 @@ pub fn from_js_with_limits<'de, T: serde::Deserialize<'de>>(
         vm,
         val,
         depth: 0,
+        depth_ok: false,
         seen: &mut seen,
         budget: &mut budget,
         cache: &mut cache,
@@ -665,12 +666,20 @@ struct JsDeserializer<'de, 'a> {
     vm: &'de Vm,
     val: Value,
     depth: usize,
+    depth_ok: bool,
     seen: &'a mut SeenSet,
     budget: &'a mut DeserBudget,
     cache: &'a mut DeserShapeCache,
 }
 
 impl<'de, 'a> JsDeserializer<'de, 'a> {
+    #[inline(always)]
+    fn charge_leaf(&mut self) -> Result<(), SerdeSeamError> {
+        if !self.depth_ok {
+            self.budget.check_depth(self.depth)?;
+        }
+        self.budget.charge_node()
+    }
     fn read_bytes_borrowed(
         &mut self,
         ptr: HeapPtr32,
@@ -758,13 +767,12 @@ impl<'de, 'a> JsDeserializer<'de, 'a> {
 macro_rules! impl_deser_small_int {
     ($($method:ident => $ty:ty, $visit:ident);+ $(;)?) => {
         $(
-            #[inline]
-            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            #[inline(always)]
+            fn $method<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
                 if let Some(n) = self.val.as_f64() {
                     let v = n as $ty;
                     if (v as f64) == n && self.val.raw() != 0x8000_0000_0000_0000 {
-                        self.budget.check_depth(self.depth)?;
-                        self.budget.charge_node()?;
+                        self.charge_leaf()?;
                         return visitor.$visit(v);
                     }
                 }
@@ -895,6 +903,10 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
             )
         };
         if slot_plan.is_some() || plan_idx.is_some() {
+            // @ref LLP 0007.007#3-final-runtime-polish — hoist per-struct field depth check once
+            if !fields.is_empty() {
+                self.budget.check_depth(self.depth + 1)?;
+            }
             self.budget.charge_bytes(total_key_bytes)?;
             if fields.len() > self.budget.remaining_nodes {
                 return Err(SerdeSeamError(format!(
@@ -943,6 +955,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
                 vm: self.vm,
                 val: self.val,
                 depth: self.depth + 1,
+                depth_ok: false,
                 seen: self.seen,
                 budget: self.budget,
                 cache: self.cache,
@@ -960,6 +973,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
             vm: self.vm,
             val: self.val,
             depth: self.depth + 1,
+            depth_ok: false,
             seen: self.seen,
             budget: self.budget,
             cache: self.cache,
@@ -1025,11 +1039,10 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
     }
 
     // @ref LLP 0007.005#3-direct-typed-jsdeserializer--inline-short-ascii-check-cratesibex-seam — direct typed scalar/string deserialization
-    #[inline]
-    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    #[inline(always)]
+    fn deserialize_bool<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
         if let Some(b) = self.val.as_bool() {
-            self.budget.check_depth(self.depth)?;
-            self.budget.charge_node()?;
+            self.charge_leaf()?;
             return visitor.visit_bool(b);
         }
         self.deserialize_any(visitor)
@@ -1044,8 +1057,8 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
         deserialize_u32 => u32, visit_u32;
     }
 
-    #[inline]
-    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    #[inline(always)]
+    fn deserialize_i64<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
         if let Some(n) = self.val.as_f64()
             && self.val.raw() != 0x8000_0000_0000_0000
             && n >= (i64::MIN as f64)
@@ -1053,55 +1066,50 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
         {
             let v = n as i64;
             if (v as f64) == n {
-                self.budget.check_depth(self.depth)?;
-                self.budget.charge_node()?;
+                self.charge_leaf()?;
                 return visitor.visit_i64(v);
             }
         }
         self.deserialize_any(visitor)
     }
 
-    #[inline]
-    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    #[inline(always)]
+    fn deserialize_u64<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
         if let Some(n) = self.val.as_f64()
             && self.val.raw() != 0x8000_0000_0000_0000
             && (0.0..9_223_372_036_854_775_808.0).contains(&n)
         {
             let v = n as u64;
             if (v as f64) == n {
-                self.budget.check_depth(self.depth)?;
-                self.budget.charge_node()?;
+                self.charge_leaf()?;
                 return visitor.visit_u64(v);
             }
         }
         self.deserialize_any(visitor)
     }
 
-    #[inline]
-    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    #[inline(always)]
+    fn deserialize_f32<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
         if let Some(n) = self.val.as_f64() {
-            self.budget.check_depth(self.depth)?;
-            self.budget.charge_node()?;
+            self.charge_leaf()?;
             return visitor.visit_f32(n as f32);
         }
         self.deserialize_any(visitor)
     }
 
-    #[inline]
-    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    #[inline(always)]
+    fn deserialize_f64<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
         if let Some(n) = self.val.as_f64() {
-            self.budget.check_depth(self.depth)?;
-            self.budget.charge_node()?;
+            self.charge_leaf()?;
             return visitor.visit_f64(n);
         }
         self.deserialize_any(visitor)
     }
 
-    #[inline]
-    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    #[inline(always)]
+    fn deserialize_str<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
         if self.val.is_string() {
-            self.budget.check_depth(self.depth)?;
-            self.budget.charge_node()?;
+            self.charge_leaf()?;
             if let Some(s) = crate::views::as_ascii_str(self.vm, self.val) {
                 self.budget.charge_bytes(s.len())?;
                 return visitor.visit_borrowed_str(s);
@@ -1114,7 +1122,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
         self.deserialize_any(visitor)
     }
 
-    #[inline]
+    #[inline(always)]
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         self.deserialize_str(visitor)
     }
@@ -1152,6 +1160,7 @@ impl<'de> SeqAccess<'de> for JsSeqDe<'de, '_> {
             vm: self.vm,
             val,
             depth: self.depth,
+            depth_ok: false,
             seen: self.seen,
             budget: self.budget,
             cache: self.cache,
@@ -1213,6 +1222,7 @@ impl<'de> SeqAccess<'de> for JsStructSeqDe<'de, '_> {
             vm: self.vm,
             val,
             depth: self.depth,
+            depth_ok: true,
             seen: self.seen,
             budget: self.budget,
             cache: self.cache,
@@ -1269,6 +1279,7 @@ impl<'de> MapAccess<'de> for JsShapeMapDe<'de, '_> {
             vm: self.vm,
             val,
             depth: self.depth,
+            depth_ok: false,
             seen: self.seen,
             budget: self.budget,
             cache: self.cache,
@@ -1340,6 +1351,7 @@ impl<'de> de::VariantAccess<'de> for JsVariantDe<'de, '_> {
             vm: self.vm,
             val: self.payload,
             depth: self.depth,
+            depth_ok: false,
             seen: self.seen,
             budget: self.budget,
             cache: self.cache,
@@ -1355,6 +1367,7 @@ impl<'de> de::VariantAccess<'de> for JsVariantDe<'de, '_> {
                 vm: self.vm,
                 val: self.payload,
                 depth: self.depth,
+                depth_ok: false,
                 seen: self.seen,
                 budget: self.budget,
                 cache: self.cache,
@@ -1372,6 +1385,7 @@ impl<'de> de::VariantAccess<'de> for JsVariantDe<'de, '_> {
                 vm: self.vm,
                 val: self.payload,
                 depth: self.depth,
+                depth_ok: false,
                 seen: self.seen,
                 budget: self.budget,
                 cache: self.cache,

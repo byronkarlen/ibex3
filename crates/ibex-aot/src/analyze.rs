@@ -76,6 +76,16 @@ impl RegSet {
     }
 
     #[inline(always)]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self([
+            self.0[0] & other.0[0],
+            self.0[1] & other.0[1],
+            self.0[2] & other.0[2],
+            self.0[3] & other.0[3],
+        ])
+    }
+
+    #[inline(always)]
     pub const fn words(self) -> [u64; 4] {
         self.0
     }
@@ -630,7 +640,7 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
     (u, d)
 }
 
-fn op_normal_succs(
+pub(crate) fn op_normal_succs(
     op: DecodedOp,
     idx: usize,
     len: usize,

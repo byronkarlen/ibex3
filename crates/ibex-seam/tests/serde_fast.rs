@@ -373,4 +373,34 @@ fn zero_alloc_root_struct_and_deep_seen_set_cycle_detection() {
     let v_cyc_mid = vm.get_global("deepCycleMid");
     assert!(from_js::<Node>(&vm, v_cyc_root).is_err());
     assert!(from_js::<Node>(&vm, v_cyc_mid).is_err());
+
+    // Exact max_depth & max_nodes accounting with per-struct depth hoisting & Option::None fields.
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct OptRow {
+        a: u32,
+        b: Option<u32>,
+    }
+    let ibc_opt = compile_source(
+        "globalThis.optRow = { a: 7, b: null };",
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(ibc_opt).unwrap();
+    let v_opt = vm.get_global("optRow");
+    // max_depth = 0 rejects a 1-field struct (fields are at depth 1), while max_depth = 1 accepts it.
+    assert!(
+        from_js_with_limits::<OptRow>(
+            &vm,
+            v_opt,
+            SerdeLimits { max_depth: 0, ..SerdeLimits::default() },
+        )
+        .is_err()
+    );
+    let parsed_opt: OptRow = from_js_with_limits(
+        &vm,
+        v_opt,
+        SerdeLimits { max_depth: 1, max_nodes: 3, ..SerdeLimits::default() },
+    )
+    .unwrap();
+    assert_eq!(parsed_opt, OptRow { a: 7, b: None });
 }

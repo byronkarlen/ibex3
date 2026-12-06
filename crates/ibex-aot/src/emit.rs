@@ -22,6 +22,11 @@ use crate::emit_ic::{
     emit_put_by_id, emit_put_by_val, emit_put_global_by_id, plan_get_by_id_cse,
 };
 use crate::loop_opt::{canonical_f64_bits, emit_counted_loop};
+use crate::num_opt::{
+    GlobalLicmPlan, KnownNumPlan, emit_abs_eq, emit_glicm_decls, emit_glicm_entry_reset,
+    emit_glicm_invalidate, emit_glicm_preheader, emit_jcmp, emit_jstrict, emit_num_binop,
+    emit_rel_cmp, emit_strict_eq, plan_global_licm, plan_known_num,
+};
 use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -74,6 +79,8 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) compact_ics: bool,
     pub(crate) cse: GetByIdCsePlan,
     pub(crate) dv_plan: DataViewOptPlan,
+    pub(crate) num_plan: KnownNumPlan,
+    pub(crate) glicm_plan: GlobalLicmPlan,
 }
 
 impl EmitCtx<'_> {
@@ -131,10 +138,15 @@ impl EmitCtx<'_> {
             }
         }
         emit_dv_invalidate(out, &self.dv_plan, inst_idx);
+        emit_glicm_invalidate(out, &self.glicm_plan, inst_idx);
         out.push_str(" }");
     }
 
     fn to_num(&self, out: &mut String, out_d: &str, reg: u8, inst_idx: usize, pc: usize, live: RegSet) {
+        if self.num_plan.is_num(inst_idx, reg) {
+            let _ = write!(out, "{out_d} = u64_to_f64(r{reg});");
+            return;
+        }
         let _ = write!(out, "if (__builtin_expect(r{reg} < FIRST_TAG_BITS, 1)) {{ {out_d} = u64_to_f64(r{reg}); }} else {{ uint64_t _tnv = r{reg}; ");
         self.spill(out, live, pc);
         let _ = write!(out, " {out_d} = ibex_slow_to_number(vm, _tnv); ");
@@ -171,7 +183,7 @@ impl EmitCtx<'_> {
 
     /// Deterministic fuel backedge refill + OSR pause spilling only registers live at `target_pc`.
     /// @ref LLP 0005.004#1-zero-abi-change-vm-hooks-cratesibex-vm — cold cur_ip publication at AOT_BACKEDGE refill
-    fn backedge(&self, out: &mut String, target_pc: usize) {
+    pub(crate) fn backedge(&self, out: &mut String, target_pc: usize) {
         let live_at_target = self.fa.live_in_at_pc(target_pc);
         let _ = write!(
             out,
@@ -271,6 +283,9 @@ pub fn emit_function(
     }
     let dv_plan = plan_dataview_opt(view, fa, compact_ics);
     emit_dv_decls(out, &dv_plan);
+    let num_plan = plan_known_num(fa);
+    let glicm_plan = plan_global_licm(fa, use_ool_helpers);
+    emit_glicm_decls(out, &glicm_plan);
 
     let ctx = EmitCtx {
         view,
@@ -284,15 +299,19 @@ pub fn emit_function(
         compact_ics,
         cse,
         dv_plan,
+        num_plan,
+        glicm_plan,
     };
 
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
+        emit_glicm_preheader(out, &ctx.glicm_plan, inst_idx);
         if fa.label_pcs.contains(&pc) {
             let _ = writeln!(out, "L_pc_{pc}: ;");
         }
         emit_dv_entry_reset(out, &ctx.dv_plan, inst_idx);
+        emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
         if let Some(cl) = fa.counted_loops.get(&pc) {
             emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix);
@@ -417,6 +436,10 @@ fn emit_inst(
         }
 
         DecodedOp::Add { dst, a, b } => {
+            if ctx.num_plan.is_num(inst_idx, a) && ctx.num_plan.is_num(inst_idx, b) {
+                let _ = writeln!(out, "    r{dst} = f64_to_u64(u64_to_f64(r{a}) + u64_to_f64(r{b}));");
+                return;
+            }
             let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
             let _ = writeln!(out, "        r{dst} = f64_to_u64(u64_to_f64(r{a}) + u64_to_f64(r{b}));");
             let _ = writeln!(out, "    }} else {{");
@@ -459,9 +482,13 @@ fn emit_inst(
             emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 4, "fmod(_da, _db)", live_after);
         }
         DecodedOp::Neg { dst, src } => {
-            let _ = write!(out, "    if (__builtin_expect(r{src} < FIRST_TAG_BITS, 1)) {{ r{dst} = f64_to_u64(-u64_to_f64(r{src})); }} else {{ uint64_t _ua = r{src}; ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, "uint64_t _r = ibex_slow_num_unop(vm, 0u, _ua);", &format!("r{dst} = _r;"));
-            let _ = writeln!(out, " }}");
+            if ctx.num_plan.is_num(inst_idx, src) {
+                let _ = writeln!(out, "    r{dst} = f64_to_u64(-u64_to_f64(r{src}));");
+            } else {
+                let _ = write!(out, "    if (__builtin_expect(r{src} < FIRST_TAG_BITS, 1)) {{ r{dst} = f64_to_u64(-u64_to_f64(r{src})); }} else {{ uint64_t _ua = r{src}; ");
+                ctx.slow_assign(out, inst_idx, pc, live_after, "uint64_t _r = ibex_slow_num_unop(vm, 0u, _ua);", &format!("r{dst} = _r;"));
+                let _ = writeln!(out, " }}");
+            }
         }
         DecodedOp::BitAnd { dst, a, b } => {
             emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 5, "(double)(js_to_i32(_da) & js_to_i32(_db))", live_after);
@@ -473,9 +500,13 @@ fn emit_inst(
             emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 7, "(double)(js_to_i32(_da) ^ js_to_i32(_db))", live_after);
         }
         DecodedOp::BitNot { dst, src } => {
-            let _ = write!(out, "    if (__builtin_expect(r{src} < FIRST_TAG_BITS, 1)) {{ r{dst} = f64_to_u64((double)(~js_to_i32(u64_to_f64(r{src})))); }} else {{ uint64_t _ua = r{src}; ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, "uint64_t _r = ibex_slow_num_unop(vm, 1u, _ua);", &format!("r{dst} = _r;"));
-            let _ = writeln!(out, " }}");
+            if ctx.num_plan.is_num(inst_idx, src) {
+                let _ = writeln!(out, "    r{dst} = f64_to_u64((double)(~js_to_i32(u64_to_f64(r{src}))));");
+            } else {
+                let _ = write!(out, "    if (__builtin_expect(r{src} < FIRST_TAG_BITS, 1)) {{ r{dst} = f64_to_u64((double)(~js_to_i32(u64_to_f64(r{src})))); }} else {{ uint64_t _ua = r{src}; ");
+                ctx.slow_assign(out, inst_idx, pc, live_after, "uint64_t _r = ibex_slow_num_unop(vm, 1u, _ua);", &format!("r{dst} = _r;"));
+                let _ = writeln!(out, " }}");
+            }
         }
         DecodedOp::Shl { dst, a, b } => {
             emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 8, "(double)(int32_t)((uint32_t)js_to_i32(_da) << ((uint32_t)js_to_i32(_db) & 31u))", live_after);
@@ -549,6 +580,12 @@ fn emit_inst(
         DecodedOp::JStrictEq { a, b, target } => emit_jstrict(out, ctx, inst_idx, pc, a, b, target, false, live_after),
         DecodedOp::JStrictNeq { a, b, target } => emit_jstrict(out, ctx, inst_idx, pc, a, b, target, true, live_after),
         DecodedOp::IncAndJLessN { ra, rb, target } => {
+            if ctx.num_plan.is_num(inst_idx, ra) && ctx.num_plan.is_num(inst_idx, rb) {
+                let _ = write!(out, "    {{ double _da = u64_to_f64(r{ra}) + 1.0; r{ra} = f64_to_u64(_da); if (__builtin_expect(_da < u64_to_f64(r{rb}), 1)) {{ ");
+                ctx.backedge(out, target);
+                let _ = writeln!(out, " goto L_pc_{target}; }} }}");
+                return;
+            }
             let _ = writeln!(out, "    {{ double _da, _db;");
             let _ = writeln!(out, "      if (__builtin_expect((r{ra} < FIRST_TAG_BITS) & (r{rb} < FIRST_TAG_BITS), 1)) {{ _da = u64_to_f64(r{ra}) + 1.0; _db = u64_to_f64(r{rb}); }}");
             let _ = write!(out, "      else {{ ");
@@ -601,11 +638,20 @@ fn emit_inst(
                 emit_get_by_id(out, ctx, inst_idx, pc, len, dst, obj, atom, ic, live_after);
             }
         }
-        DecodedOp::PutById { obj, val, atom, ic } => emit_put_by_id(out, ctx, inst_idx, pc, obj, val, atom, ic, live_after),
+        DecodedOp::PutById { obj, val, atom, ic } => {
+            emit_put_by_id(out, ctx, inst_idx, pc, obj, val, atom, ic, live_after);
+            emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+        }
         DecodedOp::GetGlobalById { dst, atom, ic } => emit_get_global_by_id(out, ctx, inst_idx, pc, dst, atom, ic, live_after),
-        DecodedOp::PutGlobalById { val, atom, ic } => emit_put_global_by_id(out, ctx, inst_idx, pc, val, atom, ic, live_after),
+        DecodedOp::PutGlobalById { val, atom, ic } => {
+            emit_put_global_by_id(out, ctx, inst_idx, pc, val, atom, ic, live_after);
+            emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+        }
         DecodedOp::GetByVal { dst, obj, key } => emit_get_by_val(out, ctx, inst_idx, pc, dst, obj, key, live_after),
-        DecodedOp::PutByVal { obj, key, val } => emit_put_by_val(out, ctx, inst_idx, pc, obj, key, val, live_after),
+        DecodedOp::PutByVal { obj, key, val } => {
+            emit_put_by_val(out, ctx, inst_idx, pc, obj, key, val, live_after);
+            emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+        }
         DecodedOp::NewArray { dst, cap } => {
             let c = (cap as u32).max(4);
             let da_sz = (16 + c * 8 + 7) & !7;
@@ -759,7 +805,9 @@ fn emit_inst(
         }
         DecodedOp::Call { dst, base, argc } => {
             if let Some(site) = ctx.dv_plan.call_sites[inst_idx] {
-                emit_dv_hoisted_call_fast(out, site);
+                let off_is_num = ctx.num_plan.is_num(inst_idx, base + 2);
+                let val_is_num = !site.method.is_get && ctx.num_plan.is_num(inst_idx, base + 3);
+                emit_dv_hoisted_call_fast(out, site, off_is_num, val_is_num);
                 emit_call(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after);
                 let _ = writeln!(out, "      }} }}");
             } else {
@@ -789,6 +837,8 @@ fn emit_inst(
             let _ = writeln!(out, "      RELOAD_BUDGET(); if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
             let _ = write!(out, "      ");
             ctx.reload(out, live_after);
+            emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+            emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
             let _ = writeln!(out, " r{dst} = _cret; }}");
         }
         DecodedOp::CallBuiltin { dst, bid, base, argc } => {
@@ -947,87 +997,6 @@ fn emit_inst(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_num_binop(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, pc: usize, dst: u8, a: u8, b: u8, op_id: u32, fast_expr: &str, live_after: RegSet) {
-    let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
-    let _ = writeln!(out, "        double _da = u64_to_f64(r{a}), _db = u64_to_f64(r{b}); r{dst} = f64_to_u64({fast_expr});");
-    let _ = write!(out, "    }} else {{ uint64_t _ua = r{a}, _ub = r{b}; ");
-    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_num_binop(vm, {op_id}u, _ua, _ub);"), &format!("r{dst} = _r;"));
-    let _ = writeln!(out, " }}");
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_abs_eq(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, pc: usize, dst: u8, a: u8, b: u8, negate: bool, live_after: RegSet) {
-    let cmp = if negate { "!=" } else { "==" };
-    let xor = if negate { " ^ 1u" } else { "" };
-    let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
-    let _ = writeln!(out, "        r{dst} = ETAG_BOOL | (uint32_t)(u64_to_f64(r{a}) {cmp} u64_to_f64(r{b}));");
-    let _ = write!(out, "    }} else {{ ");
-    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_abstract_eq(vm, r{a}, r{b}){xor};"), &format!("r{dst} = ETAG_BOOL | _r;"));
-    let _ = writeln!(out, " }}");
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_strict_eq(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, pc: usize, dst: u8, a: u8, b: u8, negate: bool, live_after: RegSet) {
-    let (cmp, same, diff, xor) = if negate { ("!=", "0u", "1u", " ^ 1u") } else { ("==", "1u", "0u", "") };
-    let _ = writeln!(out, "    if ((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS)) {{");
-    let _ = writeln!(out, "        r{dst} = ETAG_BOOL | (uint32_t)(u64_to_f64(r{a}) {cmp} u64_to_f64(r{b}));");
-    let _ = writeln!(out, "    }} else if (r{a} == r{b}) {{ r{dst} = ETAG_BOOL | {same};");
-    let _ = writeln!(out, "    }} else if (((r{a} & PTAG_MASK) == PTAG_STRING) & ((r{b} & PTAG_MASK) == PTAG_STRING)) {{");
-    let _ = writeln!(out, "        r{dst} = ETAG_BOOL | (inline_str_strict_eq(vm, cage, r{a}, r{b}){xor});");
-    let _ = writeln!(out, "    }} else if (((r{a} & PTAG_MASK) == PTAG_BIGINT) & ((r{b} & PTAG_MASK) == PTAG_BIGINT)) {{");
-    let _ = write!(out, "        ");
-    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_strict_eq(vm, r{a}, r{b}){xor};"), &format!("r{dst} = ETAG_BOOL | _r;"));
-    let _ = writeln!(out, "\n    }} else {{ r{dst} = ETAG_BOOL | {diff}; }}");
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_rel_cmp(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, pc: usize, dst: u8, a: u8, b: u8, op: &str, slow: &str, swap: bool, live_after: RegSet) {
-    let (s0, s1) = if swap { (b, a) } else { (a, b) };
-    let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
-    let _ = writeln!(out, "        r{dst} = ETAG_BOOL | (uint32_t)(u64_to_f64(r{a}) {op} u64_to_f64(r{b}));");
-    let _ = write!(out, "    }} else {{ ");
-    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = {slow}(vm, r{s0}, r{s1});"), &format!("r{dst} = ETAG_BOOL | _r;"));
-    let _ = writeln!(out, " }}");
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_jcmp(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, pc: usize, a: u8, b: u8, target: usize, op: &str, slow: &str, live_after: RegSet) {
-    let _ = writeln!(out, "    {{ uint32_t _c;");
-    let _ = writeln!(out, "      if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) _c = (uint32_t)(u64_to_f64(r{a}) {op} u64_to_f64(r{b}));");
-    let _ = write!(out, "      else {{ ");
-    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("_c = {slow}(vm, r{a}, r{b});"), "");
-    let _ = writeln!(out, " }}");
-    let _ = writeln!(out, "      if (_c) {{");
-    if target <= pc {
-        out.push_str("          ");
-        ctx.backedge(out, target);
-        out.push('\n');
-    }
-    let _ = writeln!(out, "          goto L_pc_{target};");
-    let _ = writeln!(out, "      }} }}");
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_jstrict(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, pc: usize, a: u8, b: u8, target: usize, negate: bool, live_after: RegSet) {
-    let cond = if negate { "!_eq" } else { "_eq" };
-    let _ = writeln!(out, "    {{ uint32_t _eq;");
-    let _ = writeln!(out, "      if ((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS)) _eq = (uint32_t)(u64_to_f64(r{a}) == u64_to_f64(r{b}));");
-    let _ = writeln!(out, "      else if (r{a} == r{b}) _eq = 1u;");
-    let _ = writeln!(out, "      else if (((r{a} & PTAG_MASK) == PTAG_STRING) & ((r{b} & PTAG_MASK) == PTAG_STRING)) _eq = inline_str_strict_eq(vm, cage, r{a}, r{b});");
-    let _ = write!(out, "      else if (((r{a} & PTAG_MASK) == PTAG_BIGINT) & ((r{b} & PTAG_MASK) == PTAG_BIGINT)) {{ ");
-    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("_eq = ibex_slow_strict_eq(vm, r{a}, r{b});"), "");
-    let _ = writeln!(out, " }}");
-    let _ = writeln!(out, "      else _eq = 0u;");
-    let _ = writeln!(out, "      if ({cond}) {{");
-    if target <= pc {
-        out.push_str("          ");
-        ctx.backedge(out, target);
-        out.push('\n');
-    }
-    let _ = writeln!(out, "          goto L_pc_{target};");
-    let _ = writeln!(out, "      }} }}");
-}
-
 /// Statically infer a likely unique module-local callee `fn_id` for guarded AOT devirtualization.
 fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8) -> Option<u32> {
     let start = inst_idx.saturating_sub(6);
@@ -1101,12 +1070,14 @@ fn emit_compact_call_site(
             let _ = writeln!(out, "          if (__builtin_expect((uint8_t)_fcw == CELL_CLOSURE && (uint32_t)(_fcw >> 32) == {lid}u && _fcm == vm->cur_module_id && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid}, 1)) {{");
             let _ = write!(out, "              if (__builtin_expect({prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {a0}, {a1}, {a2}, &_cret), 1)) {{ --budget; _fl_hit = 1;");
             emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+            emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
             let _ = writeln!(out, " }}");
             let _ = writeln!(out, "          }}");
             let _ = writeln!(out, "      }}");
         } else if hint.is_none() && ctx.has_dispatch_leaves {
             let _ = write!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT) && {prefix}_try_fast_leaf_call(vm, cage, fp, _cv, _tv, {a0}, {a1}, {a2}, &_cret), 0)) {{ --budget; _fl_hit = 1;");
             emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+            emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
             let _ = writeln!(out, " }}");
         }
     }
@@ -1140,6 +1111,7 @@ fn emit_compact_call_site(
     let _ = write!(out, "      ");
     ctx.reload(out, live_after);
     emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+    emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
     let _ = writeln!(out, " }} r{dst} = _cret; }}");
 }
 
@@ -1285,6 +1257,7 @@ fn emit_call(
         let _ = writeln!(out, "              }}");
     }
     emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+    emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
     let _ = writeln!(out, "              }}");
     if argc <= 4 {
         let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");
@@ -1445,6 +1418,7 @@ fn emit_direct_call(
         let _ = writeln!(out, "              }}");
     }
     emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+    emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
     let _ = writeln!(out, "              }}");
     if argc <= 4 {
         let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");

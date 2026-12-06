@@ -789,13 +789,13 @@ fn realm_template_shape_rewind_pic_soundness_and_taint_fallback() {
         globalThis.tmplChild = Object.create(globalThis.tmplProto);
         function runTurn(mode) {
             if (mode === 0) {
-                // Create shape S with { a: slot 0, b: slot 1 } and warm GetById PIC on `.a`
-                const o = { a: 11, b: 22 };
+                // Dynamically create shape S with { a: slot 0, b: slot 1 } and warm GetById PIC on `.a`
+                const o = {}; o.a = 11; o.b = 22;
                 return readA(o) + o["b"];
             } else if (mode === 1) {
                 // After rewind, shape ID S is recycled for { x: slot 0, a: slot 1 }!
                 // If PIC were stale, readA(o) would wrongly read slot 0 (100) instead of slot 1 (99)!
-                const o = { x: 100, a: 99 };
+                const o = {}; o.x = 100; o.a = 99;
                 return readA(o) + o["x"];
             } else {
                 // Taint a template shape in-place / bump proto_epoch on a mutable template prototype
@@ -956,6 +956,11 @@ fn realm_template_prewarms_handler_mod_strings_and_atoms() {
     let atoms_before = vm.roots.atoms.cells.len();
     for turn in 0..4 {
         let f = vm.reset_from_template_with_root(&tmpl).unwrap();
+        // Object literal templates inside the unexecuted handler must already be pre-warmed.
+        assert!(
+            vm.modules[0].obj_tmpls.iter().all(|t| t.ready != 0),
+            "expected all handler obj_tmpls to be pre-warmed in RealmTemplate"
+        );
         let rf = vm.push_root(f);
         let f_live = vm.root_at(rf);
         let out = vm

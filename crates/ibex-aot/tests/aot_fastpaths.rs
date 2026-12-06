@@ -647,3 +647,95 @@ print(r1 + "#" + r2);
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+/// @ref LLP 0007.007#1-aot-known-number-propagation--loop-invariant-getglobalbyid-hoisting — known-number & global LICM soundness
+#[test]
+fn aot_known_num_and_global_licm_soundness_ubsan() {
+    let (dir, rt) = (TempDir::new("num_glicm"), ensure_aot_rt_lib());
+    let src = r##"
+globalThis.gScale = 2.0;
+globalThis.gMutate = function() { globalThis.gScale = 5.0; };
+let getterCalls = 0;
+Object.defineProperty(globalThis, "gGetter", {
+    enumerable: true,
+    configurable: true,
+    get() { getterCalls += 1; return getterCalls; },
+});
+
+function computeWithLicm(n, mutateAt) {
+    let acc = 0.0;
+    let gsum = 0;
+    for (let i = 0; i < n; i++) {
+        // Known-number chain + hoisted GetGlobalById (`gScale`, `Math`)
+        const dx = 100.0 - i;
+        const dy = i * 0.5;
+        const d2 = dx * dx + dy * dy + 1.0;
+        acc += Math.sqrt(d2) * gScale;
+        gsum += gGetter; // getter on globalThis must NEVER be cached!
+        if (i === mutateAt) {
+            // Mutating globalThis via helper call must invalidate `_glicm_ok` immediately.
+            gMutate();
+        }
+        if (i === mutateAt + 3) {
+            // Direct dynamic write to globalThis must also invalidate `_glicm_ok`.
+            globalThis["gScale"] = 3.0;
+        }
+    }
+    return Math.round(acc * 100) + "|" + gsum;
+}
+
+function testKnownNumEdgeCases(x) {
+    // String `+` with a known number MUST still concatenate, not add numerically.
+    let s1 = 0 + x;
+    let s2 = x + 1;
+    // Mixed Number - BigInt MUST still throw TypeError.
+    let bigintThrew = 0;
+    try {
+        let a = 10;
+        let _r = a - 2n;
+    } catch (e) {
+        if (e instanceof TypeError) bigintThrew = 1;
+    }
+    // Catch block must reset known_num cleanly when exception is a string.
+    let caught = "";
+    try {
+        let k = 42;
+        if (k > 0) throw "err_str";
+    } catch (e) {
+        caught = e + "_ok";
+    }
+    return s1 + "|" + s2 + "|" + bigintThrew + "|" + caught;
+}
+
+print(computeWithLicm(16, 4) + "#" + testKnownNumEdgeCases("hi"));
+"##;
+    let ibc = compile_js(src);
+    let c_src = ibex_aot::emit_c_module(&ibc).expect("emit_c_module failed");
+    assert!(
+        c_src.contains("_glicm_ok_0"),
+        "expected loop-invariant GetGlobalById hoisting (`_glicm_ok_0`) in emitted C"
+    );
+
+    let (interp_out, _) = run_interpreted(&ibc);
+    let bin = dir.path().join("num_glicm_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (args, gc_stress) in [(&[][..], false), (&[][..], true), (&["--step-fuel", "13"][..], false)] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}

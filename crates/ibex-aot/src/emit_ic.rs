@@ -614,6 +614,7 @@ pub(crate) fn emit_get_by_id(
         let _ = write!(out, "              ");
         ctx.reload(out, live_after);
         crate::dataview_opt::emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+        crate::num_opt::emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
         let _ = writeln!(out, " }} else {{ ");
         ctx.spill(out, live_after, pc);
         let _ = write!(out, " _cr = ibex_slow_get_by_id(vm, r{obj}, {atom}u, &ics[{ic}u]); ");
@@ -678,6 +679,7 @@ pub(crate) fn emit_get_by_id(
     let _ = write!(out, "              ");
     ctx.reload(out, live_after);
     crate::dataview_opt::emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+    crate::num_opt::emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
     let mask = ctx.cse.active_slots_at[inst_idx];
     if mask != 0 {
         let mut m = mask;
@@ -764,6 +766,11 @@ pub(crate) fn emit_get_global_by_id(
     live_after: RegSet,
 ) {
     // @ref LLP 0007.005#1-inline-getglobalbyid-cap_fast_f64_val_14-and-top-level-math-unary-fast-path — inline monomorphic GetGlobalById even under compact_ics
+    // @ref LLP 0007.007#1-aot-known-number-propagation--loop-invariant-getglobalbyid-hoisting — loop-invariant GetGlobalById register cache
+    if let Some((lid, slot)) = ctx.glicm_plan.sites[inst_idx] {
+        let mask = 1u32 << slot;
+        let _ = writeln!(out, "    if (__builtin_expect((_glicm_ok_{lid} & {mask}u) != 0u, 1)) {{ r{dst} = _glicm_v_{lid}_{slot}; }} else {{");
+    }
     let _ = writeln!(out, "    {{ int _hit = 0; uint32_t _go = vm->global_obj; uint8_t *_g = cage + _go;");
     let _ = writeln!(out, "      uint32_t _sh; memcpy(&_sh, _g + 4, 4); Pic4 *_pic = &ics[{ic}u];");
     let _ = writeln!(out, "      if (__builtin_expect(_pic->entries[0].shape_id == _sh, 1)) {{");
@@ -771,11 +778,20 @@ pub(crate) fn emit_get_global_by_id(
     let _ = writeln!(out, "          if (__builtin_expect(_kd == PIC_OWN_INLINE, 1)) {{ uint32_t _sv; memcpy(&_sv, _g + 16 + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1; }}");
     let _ = writeln!(out, "          else if (_kd == PIC_OWN_OVERFLOW) {{ uint32_t _ov; memcpy(&_ov, _g + 8, 4); uint32_t _sv; memcpy(&_sv, cage + _ov + 16 + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1; }}");
     let _ = writeln!(out, "      }}");
-    let _ = write!(out, "      if (__builtin_expect(!_hit, 0)) {{ ");
-    ctx.spill(out, live_after, pc);
-    let _ = write!(out, " _pic->entries[0].shape_id = 0u; uint64_t _r = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, {atom}u, _pic); ");
-    ctx.check_slow(out, inst_idx, pc, live_after);
-    let _ = writeln!(out, " r{dst} = _r; }} }}");
+    if let Some((lid, slot)) = ctx.glicm_plan.sites[inst_idx] {
+        let mask = 1u32 << slot;
+        let _ = writeln!(out, "      if (__builtin_expect(_hit, 1)) {{ _glicm_v_{lid}_{slot} = r{dst}; _glicm_ok_{lid} |= {mask}u; }} else {{");
+        ctx.spill(out, live_after, pc);
+        let _ = write!(out, " _pic->entries[0].shape_id = 0u; uint64_t _r = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, {atom}u, _pic); ");
+        ctx.check_slow(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " r{dst} = _r; }} }} }}");
+    } else {
+        let _ = write!(out, "      if (__builtin_expect(!_hit, 0)) {{ ");
+        ctx.spill(out, live_after, pc);
+        let _ = write!(out, " _pic->entries[0].shape_id = 0u; uint64_t _r = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)vm->global_obj, {atom}u, _pic); ");
+        ctx.check_slow(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " r{dst} = _r; }} }}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

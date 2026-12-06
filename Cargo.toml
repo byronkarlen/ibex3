@@ -20,6 +20,7 @@ members = [
     "crates/ibex-agent",
     "crates/ibex-verify",
 ]
+exclude = ["bench/real-embed-bench"]
 
 [workspace.package]
 version = "0.1.0"

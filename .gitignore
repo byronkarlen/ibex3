@@ -3,5 +3,7 @@
 /target/
 /formal/.lake/
 /bench/tmp/
+/bench/real-embed-bench/target/
+/bench/real-embed-bench/Cargo.lock
 
 harmonic-aristotle.md

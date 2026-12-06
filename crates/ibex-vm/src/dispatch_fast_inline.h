@@ -128,6 +128,37 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
                 }
             }
         }
+    } else if (bid == 33u && (tv & PTAG_MASK) == PTAG_OBJECT) {
+        /* @ref LLP 0007.007#3-final-runtime-polish — inline 1-arg Array.prototype.push fast path */
+        uint8_t *arr = cage + (uint32_t)tv;
+        uint64_t ahdr; memcpy(&ahdr, arr, 8);
+        uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
+        uint32_t st_off, props; memcpy(&st_off, arr + 12, 4); memcpy(&props, arr + 16, 4);
+        if (__builtin_expect((ameta & 0xffu) == CELL_ARRAY && (ameta & FLAG_FROZEN) == 0u && props == 0u && st_off != 0u, 1)) {
+            uint16_t ek = (uint16_t)(ameta >> 16);
+            uint8_t *st = cage + st_off;
+            uint32_t cap; memcpy(&cap, st + 4, 4);
+            if (__builtin_expect(alen < cap, 1)) {
+                if (ek == 1u) {
+                    uint32_t sv;
+                    if (__builtin_expect(pack_sv_noalloc(a0, &sv), 1)) {
+                        memcpy(st + 16 + (size_t)alen * 4u, &sv, 4);
+                        check_write_barrier(vm, cage, st_off, sv);
+                        uint32_t nl = alen + 1u;
+                        memcpy(st + 8, &nl, 4); memcpy(arr + 4, &nl, 4);
+                        *out_res = f64_to_u64((double)nl);
+                        return 1;
+                    }
+                } else if (ek == 0u && a0 < FIRST_TAG_BITS) {
+                    double dv = u64_to_f64(a0);
+                    memcpy(st + 16 + (size_t)alen * 8u, &dv, 8);
+                    uint32_t nl = alen + 1u;
+                    memcpy(st + 8, &nl, 4); memcpy(arr + 4, &nl, 4);
+                    *out_res = f64_to_u64((double)nl);
+                    return 1;
+                }
+            }
+        }
     } else if (__builtin_expect(a0 < FIRST_TAG_BITS, 1)) {
         if (bid == 97u) { *out_res = f64_to_u64(sqrt(u64_to_f64(a0))); return 1; }
         if (bid == 90u) { *out_res = f64_to_u64(fabs(u64_to_f64(a0))); return 1; }

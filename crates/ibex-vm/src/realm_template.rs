@@ -463,6 +463,27 @@ impl Vm {
                     }
                 }
             }
+            // @ref LLP 0007.007#3-final-runtime-polish — pre-warm obj_tmpls and arr_tmpls into immutable template snapshot
+            let saved_active = self.active_module;
+            self.active_module = mid as u32;
+            let n_obj = self.modules[mid].obj_tmpls.len().min(512);
+            for tid in 0..n_obj {
+                if self.modules[mid].obj_tmpls[tid].ready == 0 {
+                    if self.ensure_obj_template(tid as u16).is_err() {
+                        self.active_module = saved_active;
+                        return warmed;
+                    }
+                    warmed = true;
+                }
+            }
+            let n_arr = self.modules[mid].arr_tmpls.len().min(512);
+            for tid in 0..n_arr {
+                if self.modules[mid].arr_tmpls[tid].ready == 0 {
+                    self.ensure_arr_template(tid as u16);
+                    warmed = true;
+                }
+            }
+            self.active_module = saved_active;
         }
         warmed
     }

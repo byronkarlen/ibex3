@@ -12,6 +12,7 @@ pub mod emit;
 pub mod emit_ic;
 pub mod fast_leaf;
 pub mod loop_opt;
+pub mod num_opt;
 pub mod select;
 
 pub use select::{
