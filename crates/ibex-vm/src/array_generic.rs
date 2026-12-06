@@ -625,6 +625,7 @@ pub fn builtin_array_splice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Res
 
 pub fn builtin_array_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let sep = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if let Some(res) = crate::fast_paths::try_fast_array_join(vm, this_val, sep)? { return Ok(res); }
     join_receiver(vm, this_val, sep, false)
 }
 
@@ -842,6 +843,7 @@ pub fn builtin_array_iter(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
+    if let Some(res) = crate::fast_paths::try_fast_array_iter(vm, op, this_val, args)? { return Ok(res); }
     let mut scope = vm.root_scope();
     let h_cb = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_this_arg = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));

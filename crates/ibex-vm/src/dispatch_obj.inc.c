@@ -313,6 +313,16 @@
                         }
                     }
                 }
+            }
+            if ((meta & 0xffu) == CELL_OBJECT && idx < 0x7ffffff0u) {
+                const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, len, 0x80000000u | idx);
+                if (be != NULL) {
+                    uint64_t val;
+                    if (inline_by_val_get_read(cage, obj, meta >> 16, be, &val)) {
+                        regs[dst] = val;
+                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                    }
+                }
             } else if ((meta & 0xffu) == CELL_PROXY) {
                 slow_this = ov; slow_callee = kv; slow_dst = dst;
                 slow_ret_ip = ip + OP_LEN_GET_BY_VAL; slow_argc = OP_LEN_GET_BY_VAL;
@@ -446,6 +456,12 @@
                     NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                 }
             }
+            if ((meta & 0xffu) == CELL_OBJECT && idx < 0x7ffffff0u) {
+                const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_put, len, 0x80000000u | idx);
+                if (be != NULL && inline_by_val_put_apply(vm, cage, (uint32_t)ov, obj, meta, be, vv)) {
+                    NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                }
+            }
         } else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & PTAG_MASK) == PTAG_STRING)) {
             uint32_t obj_off = (uint32_t)ov;
             uint8_t *obj = cage + obj_off;
@@ -490,6 +506,19 @@
             } else if ((meta & 0xffu) == CELL_ARRAY && (meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u) {
                 if (ibex_try_put_arr_str_idx(vm, cage, obj, meta, kv, vv)) {
                     NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                }
+            }
+        } else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & ETAG_MASK) == ETAG_SYMBOL)) {
+            uint32_t sym_id = (uint32_t)kv;
+            if (__builtin_expect(sym_id < 0x7fffffffu, 1)) {
+                uint32_t obj_off = (uint32_t)ov;
+                uint8_t *obj = cage + obj_off;
+                uint64_t ohdr; memcpy(&ohdr, obj, 8);
+                uint32_t meta = (uint32_t)ohdr;
+                if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
+                    if (inline_mega_put_key(vm, cage, obj_off, obj, meta, (uint32_t)(ohdr >> 32), sym_id | 0x80000000u, vv)) {
+                        NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                    }
                 }
             }
         }

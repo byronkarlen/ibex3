@@ -22,6 +22,12 @@ pub const FLAG_EXTERNAL: u32 = 1 << 11;
 /// (so C Proxy `[[Get]]` fast path must fall back to Rust invariant checks).
 /// (Bit 11 is `FLAG_EXTERNAL` on StringExternal/ArrayBuffer/BigInt; unused on `CellKind::Object`.)
 pub const FLAG_OBJ_NON_CONFIG: u32 = 1 << 11;
+/// Marks a non-`Object`, non-`String`, non-`ArrayBuffer` cell (`Closure`, `NativeFn`, `Array`,
+/// `Map`, `Set`, `RegExp`, `Promise`, `TypedArray`, `Weak*`) that has appeared in some object's
+/// prototype chain so `set_prototype_of` on it knows it must invalidate `proto_epoch`.
+///
+/// @ref LLP 0007.017#21-flag_cell_is_proto--zero-spurious-proto_epoch-bumps-cellrs-objectrs-shapers — non-Object prototype marker bit
+pub const FLAG_CELL_IS_PROTO: u32 = 1 << 11;
 pub const FLAG_HOST_ARENA: u32 = 1 << 12;
 pub const FLAG_COW: u32 = 1 << 13;
 /// Marks an `ObjectCell` as non-extensible (`preventExtensions` / `seal` / `freeze`).

@@ -65,7 +65,7 @@ int ibex_try_call_native_fast(
     if ((bid >= 424u && bid <= 431u) || (bid >= 434u && bid <= 441u)) {
         return ibex_try_call_dataview_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
-    if (bid == 14u || bid == 35u || bid == 49u || bid == 250u || (bid >= 231u && bid <= 233u)) {
+    if (bid == 14u || bid == 33u || bid == 35u || bid == 48u || bid == 49u || bid == 61u || bid == 132u || bid == 191u || bid == 250u || (bid >= 231u && bid <= 233u)) {
         return ibex_try_call_extra_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
     if ((bid >= 211u && bid <= 230u) || bid == 283u || bid == 409u) {
@@ -800,110 +800,6 @@ int ibex_try_call_native_fast(
                             if (!fb) { *out_res = is_inc ? ETAG_FALSE : f64_to_u64(-1.0); return 1; }
                         }
                     }
-                }
-            }
-        }
-    } else if (bid == 33u && slow_argc >= 1u && slow_argc <= 16u && (slow_this & PTAG_MASK) == PTAG_OBJECT
-        && __builtin_expect(vm->array_push_clean_epoch == vm->proto_epoch, 1)) {
-        /* Array.prototype.push(x1..x16) inline C fast path */
-        uint8_t *arr = cage + (uint32_t)slow_this;
-        uint64_t ahdr; memcpy(&ahdr, arr, 8);
-        uint32_t ameta = (uint32_t)ahdr;
-        uint32_t alen = (uint32_t)(ahdr >> 32);
-        uint32_t aproto, st_off;
-        memcpy(&aproto, arr + 8, 4);
-        memcpy(&st_off, arr + 12, 4);
-        if (__builtin_expect((ameta & 0xffu) == CELL_ARRAY && (ameta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u
-            && aproto == vm->array_proto && st_off != 0u, 1)) {
-            uint16_t ek = (uint16_t)(ameta >> 16);
-            uint8_t *st = cage + st_off;
-            uint32_t cap; memcpy(&cap, st + 4, 4);
-            if (__builtin_expect(alen + slow_argc <= cap, 1)) {
-                if (ek == 1u) {
-                    uint32_t svs[16];
-                    int all_ok = 1;
-                    for (uint32_t _i = 0; _i < slow_argc; _i++) {
-                        if (!pack_sv_noalloc(slow_args[_i], &svs[_i])) { all_ok = 0; break; }
-                    }
-                    if (all_ok) {
-                        for (uint32_t _i = 0; _i < slow_argc; _i++) {
-                            memcpy(st + 16 + (size_t)(alen + _i) * 4u, &svs[_i], 4);
-                            check_write_barrier(vm, cage, st_off, svs[_i]);
-                        }
-                        uint32_t nl = alen + slow_argc;
-                        memcpy(st + 8, &nl, 4);
-                        memcpy(arr + 4, &nl, 4);
-                        *out_res = f64_to_u64((double)nl);
-                        return 1;
-                    }
-                } else if (ek == 0u) {
-                    int all_num = 1;
-                    for (uint32_t _i = 0; _i < slow_argc; _i++) {
-                        if (slow_args[_i] >= FIRST_TAG_BITS) { all_num = 0; break; }
-                    }
-                    if (all_num) {
-                        for (uint32_t _i = 0; _i < slow_argc; _i++) {
-                            double dv = u64_to_f64(slow_args[_i]);
-                            memcpy(st + 16 + (size_t)(alen + _i) * 8u, &dv, 8);
-                        }
-                        uint32_t nl = alen + slow_argc;
-                        memcpy(st + 8, &nl, 4);
-                        memcpy(arr + 4, &nl, 4);
-                        *out_res = f64_to_u64((double)nl);
-                        return 1;
-                    } else if (alen == 0u && !vm->gc_stress) {
-                        uint32_t svs[16]; int all_ok = 1;
-                        for (uint32_t _i = 0; _i < slow_argc; _i++) {
-                            if (!pack_sv_noalloc(slow_args[_i], &svs[_i])) { all_ok = 0; break; }
-                        }
-                        uint32_t ncap = slow_argc < 4u ? 4u : slow_argc;
-                        uint32_t sz = (16u + ncap * 4u + 7u) & ~7u;
-                        if (all_ok && vm->nursery_ptr + sz <= vm->nursery_end) {
-                            uint32_t noff = vm->nursery_ptr; vm->nursery_ptr = noff + sz;
-                            uint8_t *nst = cage + noff;
-                            uint64_t nh0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)ncap << 32);
-                            uint64_t nh1 = (uint64_t)slow_argc;
-                            memcpy(nst, &nh0, 8); memcpy(nst + 8, &nh1, 8);
-                            memcpy(nst + 16, svs, (size_t)slow_argc * 4u);
-                            uint32_t emp = SV_EMPTY;
-                            for (uint32_t _i = slow_argc; _i < ncap; _i++) {
-                                memcpy(nst + 16 + (size_t)_i * 4u, &emp, 4);
-                            }
-                            uint32_t nmeta = (ameta & 0xffffu) | (1u << 16);
-                            memcpy(arr, &nmeta, 4); memcpy(arr + 4, &slow_argc, 4); memcpy(arr + 12, &noff, 4);
-                            check_write_barrier(vm, cage, (uint32_t)slow_this, noff);
-                            *out_res = f64_to_u64((double)slow_argc);
-                            return 1;
-                        }
-                    }
-                }
-            } else if (!vm->gc_stress && ek == 1u && cap <= 32u && alen <= cap) {
-                uint32_t st_len; memcpy(&st_len, st + 8, 4);
-                if (st_len != alen) return 0;
-                uint32_t svs[16]; int all_ok = 1;
-                for (uint32_t _i = 0; _i < slow_argc; _i++) {
-                    if (!pack_sv_noalloc(slow_args[_i], &svs[_i])) { all_ok = 0; break; }
-                }
-                uint32_t ncap = cap * 2u; if (ncap < alen + slow_argc) ncap = alen + slow_argc;
-                if (ncap < 4u) ncap = 4u;
-                uint32_t sz = (16u + ncap * 4u + 7u) & ~7u;
-                if (all_ok && alen + slow_argc <= ncap && ncap <= 64u && vm->nursery_ptr + sz <= vm->nursery_end) {
-                    uint32_t noff = vm->nursery_ptr; vm->nursery_ptr = noff + sz;
-                    uint8_t *nst = cage + noff;
-                    uint32_t nl = alen + slow_argc;
-                    uint64_t nh0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)ncap << 32);
-                    uint64_t nh1 = (uint64_t)nl;
-                    memcpy(nst, &nh0, 8); memcpy(nst + 8, &nh1, 8);
-                    if (alen > 0u) memcpy(nst + 16, st + 16, (size_t)alen * 4u);
-                    memcpy(nst + 16 + (size_t)alen * 4u, svs, (size_t)slow_argc * 4u);
-                    uint32_t emp = SV_EMPTY;
-                    for (uint32_t _i = nl; _i < ncap; _i++) {
-                        memcpy(nst + 16 + (size_t)_i * 4u, &emp, 4);
-                    }
-                    memcpy(arr + 4, &nl, 4); memcpy(arr + 12, &noff, 4);
-                    check_write_barrier(vm, cage, (uint32_t)slow_this, noff);
-                    *out_res = f64_to_u64((double)nl);
-                    return 1;
                 }
             }
         }

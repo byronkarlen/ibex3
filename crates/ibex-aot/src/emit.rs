@@ -856,7 +856,7 @@ fn emit_inst(
                 let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 409u, &fp->regs[{base}u], 1u); budget = vm->fuel_budget_left; ");
                 ctx.check_slow(out, inst_idx, pc, live_after);
                 let _ = writeln!(out, " r{dst} = _r; }} }}");
-            } else if matches!(bid, 170 | 410 | 502 | 568 | 571) && argc <= 3 {
+            } else if matches!(bid, 170 | 410 | 411 | 412 | 502 | 568 | 571) && argc <= 3 {
                 let mut arg_init = String::new();
                 for i in 0..argc {
                     let _ = write!(arg_init, "r{}, ", base + i);

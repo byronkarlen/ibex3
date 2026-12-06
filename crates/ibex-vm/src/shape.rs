@@ -889,7 +889,16 @@ impl ShapeTable {
                 self.rewind_tainted = true;
             }
             // @ref LLP 0007.016#25-2-way-dict-aware--proto-aware-by_val_getby_val_put--reflectget-c-fast-path-dispatch_fast_inlineh-dispatch_objincc-dispatch_nativec-dispatch_collc-dispatch_fast_extrac-emit_icrs-pic_cachers-slowrs-proxyrs-shapers-descriptorrs-objectrs — invalidate dict by_val caches on attr change
-            self.bump_proto_epoch();
+            // @ref LLP 0007.017#21-flag_cell_is_proto--zero-spurious-proto_epoch-bumps-cellrs-objectrs-shapers — skip proto_epoch bump for pure IS_PROTO tagging
+            if clear_attr_mask != 0
+                || (extra_flags
+                    & (SHAPE_FLAG_FROZEN | SHAPE_FLAG_SEALED | SHAPE_FLAG_NON_EXTENSIBLE))
+                    != 0
+            {
+                self.bump_proto_epoch();
+            } else {
+                self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            }
             let sh = &mut self.shapes[base_id as usize];
             sh.flags = new_flags;
             if clear_attr_mask != 0

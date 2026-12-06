@@ -548,6 +548,7 @@ pub unsafe extern "C" fn ibex_slow_get_by_id(
         return res.raw();
     }
     let res = get_prop_with_ic(vm, Value(obj_raw), atom, pic_ref);
+    if !was_proxy { crate::fast_paths::record_dict_get_by_id(vm, obj_raw, mod_str_id, atom, pic); }
     if was_proxy { crate::object_fast::sync_proxy_mod_str_cached(vm, mod_str_id, atom); }
     res.raw()
 }
@@ -646,6 +647,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
             if is_full {
                 crate::pic_cache::refresh_full_pic_and_mega_put(vm, pic, mod_str_id, tmp_pic.entries[0]);
             }
+            crate::fast_paths::record_dict_put_by_id(vm, obj_raw, mod_str_id, atom, pic);
             0
         }
         Err(exc) => { if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); } 1 }
@@ -730,6 +732,13 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
                 }
                 return res.raw();
             }
+            Some(CellKind::Object) => {
+                if let Some(idx) = crate::fast_paths::value_as_u32_idx(key)
+                    && let Some(r) = crate::fast_paths::fast_get_by_val_obj_num(vm, obj, hdr, idx)
+                {
+                    return r;
+                }
+            }
             Some(CellKind::Array) => {
                 if (hdr.meta & ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS) == 0
                     && let Some(idx) = value_to_array_index(vm, key)
@@ -794,6 +803,18 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                     }
                     Err(exc) => { if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); } 1 }
                 };
+            }
+            Some(CellKind::Object) if key.is_symbol() => {
+                if let Some(res) = crate::fast_paths::fast_put_by_val_symbol(vm, obj, hdr, key, val) {
+                    return match res { Ok(()) => 0, Err(exc) => { if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); } 1 } };
+                }
+            }
+            Some(CellKind::Object) => {
+                if let Some(idx) = crate::fast_paths::value_as_u32_idx(key)
+                    && let Some(res) = crate::fast_paths::fast_put_by_val_obj_num(vm, obj, hdr, idx, val)
+                {
+                    return match res { Ok(()) => 0, Err(exc) => { if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); } 1 } };
+                }
             }
             Some(CellKind::Array) => {
                 crate::pic_cache::refresh_array_push_clean_epoch(vm);

@@ -769,7 +769,11 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                                 .header
                                 .extra
                         };
-                        let mut fast_done = true;
+                        // @ref LLP 0007.017#25-dense-array-higher-order-methods-faster-objectrest--async--await-microtask-fast-path-fast_pathsrs-array_genericrs-iter_opsrs-promise_es2024rs-promisers-dispatch_fast_extrac — hoist nursery check + defer final shape write
+                        let mut dst_now = vm.root_at(d_root).as_ptr().unwrap();
+                        let dst_in_nursery = vm.heap.is_nursery(dst_now);
+                        let src_ptr0 = vm.root_at(saved).as_ptr().unwrap();
+                        let mut deferred_shape = false;
                         for i in (0..klen).rev() {
                             let (atom, desc) = stack_keys[i];
                             if (desc.attrs & PROP_ENUMERABLE) == 0
@@ -783,39 +787,55 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                                     vm.shapes.transition_add(dst_shape, atom, PROP_DEFAULT)
                                 && dst_slot < dst_inline_cap as u32
                             {
-                                let src_ptr = vm.root_at(saved).as_ptr().unwrap();
+                                let src_ptr = if deferred_shape {
+                                    src_ptr0
+                                } else {
+                                    vm.root_at(saved).as_ptr().unwrap()
+                                };
                                 let sv = unsafe {
                                     object_inline_slots_mut(vm.heap.cage_base(), src_ptr)
                                         [desc.slot as usize]
                                 };
-                                let dst_now = vm.root_at(d_root).as_ptr().unwrap();
                                 unsafe {
                                     object_inline_slots_mut(vm.heap.cage_base(), dst_now)
                                         [dst_slot as usize] = sv;
-                                    (*(vm.heap.ptr_to_raw(dst_now) as *mut ObjectCell))
-                                        .header
-                                        .extra = next_sh;
                                 }
-                                vm.heap.write_barrier_sv(dst_now, sv);
+                                if !dst_in_nursery {
+                                    vm.heap.write_barrier_sv(dst_now, sv);
+                                }
                                 dst_shape = next_sh;
+                                deferred_shape = true;
                                 continue;
                             }
-                            fast_done = false;
+                            if deferred_shape {
+                                unsafe {
+                                    (*(vm.heap.ptr_to_raw(dst_now) as *mut ObjectCell))
+                                        .header
+                                        .extra = dst_shape;
+                                }
+                                deferred_shape = false;
+                            }
                             let src_ptr = vm.root_at(saved).as_ptr().unwrap();
                             let val = read_own_slot(vm, src_ptr, desc.slot);
-                            let dst_now = vm.root_at(d_root).as_ptr().unwrap();
-                            if put_own_prop_unchecked(vm, dst_now, atom, val).is_err() {
+                            let dst_cur = vm.root_at(d_root).as_ptr().unwrap();
+                            if put_own_prop_unchecked(vm, dst_cur, atom, val).is_err() {
                                 vm.pop_roots(saved);
                                 return Err(vm.make_range_error("Out of memory"));
                             }
+                            dst_now = vm.root_at(d_root).as_ptr().unwrap();
                             dst_shape = unsafe {
-                                (*(vm.heap.ptr_to_raw(vm.root_at(d_root).as_ptr().unwrap())
-                                    as *const ObjectCell))
+                                (*(vm.heap.ptr_to_raw(dst_now) as *const ObjectCell))
                                     .header
                                     .extra
                             };
                         }
-                        let _ = fast_done;
+                        if deferred_shape {
+                            unsafe {
+                                (*(vm.heap.ptr_to_raw(dst_now) as *mut ObjectCell))
+                                    .header
+                                    .extra = dst_shape;
+                            }
+                        }
                         let out = vm.root_at(d_root);
                         vm.pop_roots(saved);
                         return Ok(out);
@@ -1247,6 +1267,10 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
 
     // Fast path 1: standard unmodified Array.
     if builtin_is_fast_array(vm, &[src]) == Value::TRUE {
+        if crate::fast_paths::try_fast_append_array(vm, vm.root_at(saved).as_ptr().unwrap(), vm.root_at(saved + 1).as_ptr().unwrap()) {
+            vm.pop_roots(saved);
+            return Ok(Value::UNDEFINED);
+        }
         let len = array_len(vm, src.as_ptr().unwrap());
         for i in 0..len {
             let s_ptr = vm.root_at(saved + 1).as_ptr().unwrap();

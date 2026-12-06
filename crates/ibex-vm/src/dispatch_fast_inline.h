@@ -660,6 +660,94 @@ static inline int inline_by_val_get_read(
     return 0;
 }
 
+/* @ref LLP 0007.017#23-dict-shape-getbyidputbyid-numeric-objnum-by_val--symbol-op_put_by_val-shapers-slowrs-pic_cachers-dispatch_objincc-dispatchc-emit_icrs — 2-way raw-key lookup, by_val_put apply, and unified mega_put_key */
+static inline const ByValEntry *inline_by_val_lookup_raw_2way(
+    const ByValEntry *table,
+    uint32_t sh,
+    uint32_t key_raw
+) {
+    uint32_t base = ((sh * 2654435761u) ^ (((key_raw >> 3) ^ key_raw) * 40503u)) & 1022u;
+    const ByValEntry *be = &table[base];
+    if (__builtin_expect(be->shape_id == sh && be->key_str == key_raw, 1)) return be;
+    be++;
+    if (__builtin_expect(be->shape_id == sh && be->key_str == key_raw, 0)) return be;
+    return NULL;
+}
+
+static inline int inline_by_val_put_apply(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t obj_off,
+    uint8_t *obj,
+    uint32_t meta,
+    const ByValEntry *be,
+    uint64_t vv
+) {
+    uint32_t sk = be->slot_kind, slot = sk & 0x00ffffffu, bkind = sk >> 24, sv;
+    uint32_t icap = meta >> 16;
+    if (__builtin_expect(bkind != PIC_OWN_OVERFLOW && slot < icap, 1)) {
+        if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
+        memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
+        if (bkind == PIC_ADD_INLINE) memcpy(obj + 4, &be->new_shape_id, 4);
+        check_write_barrier(vm, cage, obj_off, sv);
+        return 1;
+    }
+    if (bkind == PIC_OWN_OVERFLOW) {
+        uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
+        if (ov_off != 0u) {
+            uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+            if (slot < ov_len && try_pack_sv_fast(vm, cage, vv, &sv)) {
+                memcpy(cage + ov_off + 16 + (size_t)slot * 4u, &sv, 4);
+                check_write_barrier(vm, cage, ov_off, sv);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int inline_mega_put_key(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t obj_off,
+    uint8_t *obj,
+    uint32_t meta,
+    uint32_t sh,
+    uint32_t mkey,
+    uint64_t vv
+) {
+    const MegaGetEntry *mp = &vm->mega_put[((sh * 2654435761u) ^ (mkey * 40503u)) & 1023u];
+    if (__builtin_expect(mp->shape_id != sh || mp->mod_key != mkey, 0)) return 0;
+    uint32_t kind = mp->kind_epoch & 0xffu, sl = mp->slot, icap = meta >> 16, sv;
+    if (kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW) {
+        uint32_t rsl = (kind == PIC_OWN_INLINE) ? sl : (mp->aux_u32 + sl);
+        if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
+        if (rsl < icap) {
+            memcpy(obj + 16 + (size_t)rsl * 4u, &sv, 4);
+            check_write_barrier(vm, cage, obj_off, sv);
+            return 1;
+        }
+        uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
+        if (ov_off != 0u) {
+            uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+            if ((rsl - icap) < ov_len) {
+                memcpy(cage + ov_off + 16 + (size_t)(rsl - icap) * 4u, &sv, 4);
+                check_write_barrier(vm, cage, ov_off, sv);
+                return 1;
+            }
+        }
+    } else if (kind == PIC_ADD_INLINE && sl < icap
+        && (mp->kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+        if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
+        uint32_t nsh = mp->aux_u32;
+        memcpy(obj + 16 + (size_t)sl * 4u, &sv, 4);
+        memcpy(obj + 4, &nsh, 4);
+        check_write_barrier(vm, cage, obj_off, sv);
+        return 1;
+    }
+    return 0;
+}
+
 /* Format signed 32-bit integer into ASCII buffer (up to 11 bytes), returning byte length. */
 static inline uint32_t inline_fmt_i32_ascii(int32_t v, uint8_t buf[12]) {
     uint8_t tmp[12];

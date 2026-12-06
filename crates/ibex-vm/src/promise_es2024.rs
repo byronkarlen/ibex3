@@ -166,10 +166,83 @@ fn is_plain_promise_cell(vm: &Vm, val: Value) -> bool {
     }
 }
 
-/// Allocate a freshly fulfilled `PromiseCell` for a known-non-object primitive or pre-built value
+/// Fast check: `val` is a plain `ObjectCell` or `ArrayCell` guaranteed to have no `.then`
+/// property on itself or its prototype chain (zero allocations, zero JS invocations).
+///
+/// @ref LLP 0007.017#25-dense-array-higher-order-methods-faster-objectrest--async--await-microtask-fast-path-fast_pathsrs-array_genericrs-iter_opsrs-promise_es2024rs-promisers-dispatch_fast_extrac — non-thenable plain object/array check
+#[inline]
+pub(crate) fn is_non_thenable_plain_object(vm: &Vm, val: Value) -> bool {
+    let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) else {
+        return false;
+    };
+    let cage = vm.heap.cage_base();
+    let hdr = unsafe { *(cage.add(ptr.raw() as usize) as *const ibex_heap::CellHeader) };
+    let then_atom = vm.wk.then;
+    let op = vm.roots.intrinsics.object_proto;
+    match hdr.kind() {
+        Some(ibex_heap::CellKind::Object) => {
+            let cell = unsafe { &*(cage.add(ptr.raw() as usize) as *const ibex_heap::ObjectCell) };
+            if cell.proto != op && !cell.proto.is_null() {
+                return false;
+            }
+            if vm.shapes.lookup(cell.header.extra, then_atom).is_some() {
+                return false;
+            }
+            if !cell.proto.is_null() {
+                let op_c =
+                    unsafe { &*(cage.add(op.raw() as usize) as *const ibex_heap::ObjectCell) };
+                if !op_c.proto.is_null()
+                    || vm.shapes.lookup(op_c.header.extra, then_atom).is_some()
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        Some(ibex_heap::CellKind::Array) => {
+            let arr = unsafe { &*(cage.add(ptr.raw() as usize) as *const ibex_heap::ArrayCell) };
+            let ap = vm.roots.intrinsics.array_proto;
+            if arr.proto != ap || !arr.props.is_null() {
+                return false;
+            }
+            let ap_c = unsafe { &*(cage.add(ap.raw() as usize) as *const ibex_heap::ObjectCell) };
+            if ap_c.proto != op || vm.shapes.lookup(ap_c.header.extra, then_atom).is_some() {
+                return false;
+            }
+            let op_c = unsafe { &*(cage.add(op.raw() as usize) as *const ibex_heap::ObjectCell) };
+            op_c.proto.is_null() && vm.shapes.lookup(op_c.header.extra, then_atom).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Allocate a freshly fulfilled `PromiseCell` for a known-non-thenable value
 /// without creating resolver closures or invoking JS callbacks.
 #[inline]
 fn alloc_fulfilled_promise_fast(vm: &mut Vm, val: Value) -> Result<HeapPtr32, Value> {
+    if let Ok(sv) = ibex_value::SmallValue::try_pack_inline(val) {
+        let mut scope = vm.root_scope();
+        let h_v = scope.root(val);
+        let p =
+            alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let v_live = scope.get(h_v);
+        let sv_live = ibex_value::SmallValue::try_pack_inline(v_live).unwrap_or(sv);
+        let vm_mut = scope.vm();
+        unsafe {
+            let cell = vm_mut.heap.ptr_to_raw(p) as *mut ibex_heap::PromiseCell;
+            (*cell).header = ibex_heap::CellHeader::new(
+                ibex_heap::CellKind::Promise,
+                0,
+                crate::promise::PROMISE_FULFILLED,
+                0,
+            );
+            (*cell).result = sv_live;
+        }
+        if !vm_mut.heap.is_nursery(p) {
+            vm_mut.heap.write_barrier_sv(p, sv_live);
+        }
+        return Ok(p);
+    }
     let mut scope = vm.root_scope();
     let h_v = scope.root(val);
     let p = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -195,7 +268,7 @@ pub fn builtin_promise_resolve_es2024(
     let x = args.first().copied().unwrap_or(Value::UNDEFINED);
     let default_ctor = Value::from_object(vm.roots.intrinsics.promise_ctor);
     if ctor == default_ctor {
-        if !x.is_object() {
+        if !x.is_object() || is_non_thenable_plain_object(vm, x) {
             let p = alloc_fulfilled_promise_fast(vm, x)?;
             return Ok(Value::from_object(p));
         }
@@ -962,6 +1035,7 @@ pub fn builtin_promise_combinator_es2024(
 ///   resolves `val` with intrinsic `PromiseResolve(%Promise%, val)` and chains
 ///   `AsyncFromSyncFulfill(done)` onto a fresh result Promise returned to the caller.
 pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    // @ref LLP 0007.017#25-dense-array-higher-order-methods-faster-objectrest--async--await-microtask-fast-path-fast_pathsrs-array_genericrs-iter_opsrs-promise_es2024rs-promisers-dispatch_fast_extrac — direct microtask enqueue for non-thenables & plain Promises
     if args.len() == 2 {
         let val = args[0];
         let done = unsafe { value_to_bool(vm.heap.cage_base(), args[1]) };
@@ -970,8 +1044,29 @@ pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, 
         let out_p =
             alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         let h_out = scope.root(Value::from_object(out_p));
-        let promise_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.promise_ctor);
         let v_live = scope.get(h_val);
+        if !v_live.is_object() || is_non_thenable_plain_object(scope.vm_ref(), v_live) {
+            let on_ful = alloc_native_fn(
+                scope.vm(),
+                BuiltinId::AsyncFromSyncFulfill as u32,
+                "",
+                if done { 1 } else { 0 },
+            )
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let v_now = scope.get(h_val);
+            let out_ptr = scope.get_ptr(h_out);
+            scope
+                .vm()
+                .enqueue_microtask(crate::vm::MicrotaskJob {
+                    callback: Value::from_object(on_ful),
+                    arg: v_now,
+                    child: out_ptr,
+                    is_reject: false,
+                })
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            return Ok(scope.get(h_out));
+        }
+        let promise_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.promise_ctor);
         match builtin_promise_resolve_es2024(scope.vm(), promise_ctor, &[v_live]) {
             Ok(wrapper) => {
                 if !is_promise(scope.vm_ref(), wrapper) {
@@ -1019,6 +1114,52 @@ pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, 
     let val = args.first().copied().unwrap_or(Value::UNDEFINED);
     let on_ful = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let on_rej = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    if !val.is_object() || is_non_thenable_plain_object(vm, val) {
+        let cb = if is_callable(vm, on_ful) {
+            on_ful
+        } else {
+            Value::UNDEFINED
+        };
+        vm.enqueue_microtask(crate::vm::MicrotaskJob {
+            callback: cb,
+            arg: val,
+            child: HeapPtr32::NULL,
+            is_reject: false,
+        })
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+        return Ok(Value::UNDEFINED);
+    }
+    if is_plain_promise_cell(vm, val) && crate::object_fast::is_promise_combinator_clean(vm) {
+        let p_ptr = val.as_ptr().unwrap();
+        let (state, result_sv) = unsafe {
+            let c = &*(vm.heap.ptr_to_raw(p_ptr) as *const ibex_heap::PromiseCell);
+            (c.header.aux(), c.result)
+        };
+        if state != crate::promise::PROMISE_PENDING {
+            let res_val = vm.unpack_small_value(result_sv);
+            let is_reject = state == crate::promise::PROMISE_REJECTED;
+            if is_reject {
+                vm.clear_unhandled_rejection(p_ptr);
+            }
+            let raw_cb = if is_reject { on_rej } else { on_ful };
+            let cb = if is_callable(vm, raw_cb) {
+                raw_cb
+            } else {
+                Value::UNDEFINED
+            };
+            vm.enqueue_microtask(crate::vm::MicrotaskJob {
+                callback: cb,
+                arg: res_val,
+                child: HeapPtr32::NULL,
+                is_reject,
+            })
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+            return Ok(Value::UNDEFINED);
+        }
+        perform_promise_then(vm, p_ptr, on_ful, on_rej, HeapPtr32::NULL)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        return Ok(Value::UNDEFINED);
+    }
     let mut scope = vm.root_scope();
     let h_val = scope.root(val);
     let h_f = scope.root(on_ful);

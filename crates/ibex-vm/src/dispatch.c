@@ -673,36 +673,7 @@ static __attribute__((noinline)) int ibex_try_mega_put(
     uint64_t vv
 ) {
     uint32_t mkey = (vm->cur_module_id << 16) | (uint32_t)mod_str_id;
-    const MegaGetEntry *mp = &vm->mega_put[((sh * 2654435761u) ^ (mkey * 40503u)) & 1023u];
-    if (__builtin_expect(mp->shape_id != sh || mp->mod_key != mkey, 0)) return 0;
-    uint32_t kind = mp->kind_epoch & 0xffu, sl = mp->slot, icap = meta >> 16, sv;
-    if (kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW) {
-        uint32_t rsl = (kind == PIC_OWN_INLINE) ? sl : (mp->aux_u32 + sl);
-        if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
-        if (rsl < icap) {
-            memcpy(obj + 16 + (size_t)rsl * 4u, &sv, 4);
-            check_write_barrier(vm, cage, obj_off, sv);
-            return 1;
-        }
-        uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
-        if (ov_off != 0u) {
-            uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
-            if ((rsl - icap) < ov_len) {
-                memcpy(cage + ov_off + 16 + (size_t)(rsl - icap) * 4u, &sv, 4);
-                check_write_barrier(vm, cage, ov_off, sv);
-                return 1;
-            }
-        }
-    } else if (kind == PIC_ADD_INLINE && sl < icap
-        && (mp->kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-        if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
-        uint32_t nsh = mp->aux_u32;
-        memcpy(obj + 16 + (size_t)sl * 4u, &sv, 4);
-        memcpy(obj + 4, &nsh, 4);
-        check_write_barrier(vm, cage, obj_off, sv);
-        return 1;
-    }
-    return 0;
+    return inline_mega_put_key(vm, cage, obj_off, obj, meta, sh, mkey, vv);
 }
 
 static __attribute__((noinline)) int ibex_try_get_arr_str_idx(

@@ -9,7 +9,7 @@ use crate::abi::{
     PIC_PROTO_OVERFLOW, Pic4, PicEntry,
 };
 use crate::shape::{
-    PROP_ACCESSOR, PROP_CONFIGURABLE, PROP_DEFAULT, PROP_WRITABLE, SHAPE_FLAG_IS_PROTO,
+    PROP_ACCESSOR, PROP_CONFIGURABLE, PROP_DEFAULT, PROP_WRITABLE,
 };
 use crate::vm::Vm;
 use ibex_heap::{
@@ -73,60 +73,10 @@ pub fn root_shape_for_proto(vm: &mut Vm, proto: HeapPtr32) -> u32 {
 }
 
 /// Mark every mutable object along `proto`'s prototype chain with `SHAPE_FLAG_IS_PROTO`
-/// so future structural mutations (property adds/deletes/redefinitions) invalidate proto PICs.
-pub fn mark_as_prototype_chain(vm: &mut Vm, mut cur: HeapPtr32) {
-    while !cur.is_null() {
-        let raw = vm.heap.ptr_to_raw(cur);
-        let hdr = unsafe { *(raw as *const CellHeader) };
-        match hdr.kind() {
-            Some(CellKind::Object) => {
-                let sh = hdr.extra;
-                if vm.shapes.is_proto(sh) {
-                    break;
-                }
-                if !vm.shapes.is_frozen(sh) && !vm.shapes.is_immutable_proto(sh) {
-                    let new_sh = vm
-                        .shapes
-                        .derive_with_attrs_cleared(sh, SHAPE_FLAG_IS_PROTO, 0);
-                    unsafe {
-                        (*(vm.heap.ptr_to_raw(cur) as *mut ObjectCell)).header.extra = new_sh;
-                    }
-                }
-                cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ObjectCell)).proto };
-            }
-            Some(CellKind::Closure) => {
-                let (props, next) = unsafe {
-                    let c = &*(raw as *const ClosureCell);
-                    (c.props, c.proto)
-                };
-                if !props.is_null() {
-                    mark_as_prototype_chain(vm, props);
-                }
-                cur = next;
-            }
-            Some(CellKind::NativeFn) => {
-                let (props, next) = unsafe {
-                    let c = &*(raw as *const NativeFnCell);
-                    (c.props, c.proto)
-                };
-                if !props.is_null() {
-                    mark_as_prototype_chain(vm, props);
-                }
-                cur = next;
-            }
-            Some(CellKind::Array) => {
-                let (props, next) = unsafe {
-                    let c = &*(raw as *const ArrayCell);
-                    (c.props, c.proto)
-                };
-                if !props.is_null() {
-                    mark_as_prototype_chain(vm, props);
-                }
-                cur = next;
-            }
-            _ => break,
-        }
-    }
+/// (and non-`ObjectCell` cells with `FLAG_CELL_IS_PROTO`) so future structural mutations
+/// invalidate proto PICs without spurious `proto_epoch` bumps on ordinary cells.
+pub fn mark_as_prototype_chain(vm: &mut Vm, cur: HeapPtr32) {
+    crate::fast_paths::mark_as_prototype_chain_impl(vm, cur);
 }
 
 /// Allocate an empty `ObjectCell` with given prototype and inline slot capacity.
@@ -525,8 +475,13 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
             }
             vm.heap.write_barrier_ptr(obj_ptr, new_proto);
             if !new_proto.is_null() { mark_as_prototype_chain(vm, new_proto); }
-            vm.shapes.bump_proto_epoch();
-            vm.sync_epoch_and_caches();
+            // @ref LLP 0007.017#21-flag_cell_is_proto--zero-spurious-proto_epoch-bumps-cellrs-objectrs-shapers — skip proto_epoch flush on non-proto cells
+            if hdr.kind() == Some(CellKind::ArrayBuffer)
+                || (hdr.meta & ibex_heap::FLAG_CELL_IS_PROTO) != 0
+            {
+                vm.shapes.bump_proto_epoch();
+                vm.sync_epoch_and_caches();
+            }
         }
         _ => {}
     }

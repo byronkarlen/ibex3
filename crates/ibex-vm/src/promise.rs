@@ -189,9 +189,8 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
             return perform_promise_then(vm, p_ptr, Value::UNDEFINED, Value::UNDEFINED, promise);
         }
     }
-    // Check for thenable object (`.then` callable): read property during resolution,
-    // enqueue the invocation as a PromiseResolveThenableJob (never invoke inline!).
-    if val.is_object() {
+    // Check for thenable object (`.then` callable); fast-path non-thenable plain objects.
+    if val.is_object() && !crate::promise_es2024::is_non_thenable_plain_object(vm, val) {
         let mut scope = vm.root_scope();
         let h_p = scope.root(Value::from_object(promise));
         let h_val = scope.root(val);

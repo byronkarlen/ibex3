@@ -7,6 +7,7 @@
 #include "dispatch_fast_inline.h"
 
 extern int ibex_try_call_coll_obj_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+extern int ibex_try_call_builtin_extra2(VmState *vm, uint8_t *cage, uint32_t bid, const uint64_t *args, uint32_t argc, uint64_t *out_val);
 
 int ibex_try_call_coll_fast(
     VmState *vm,
@@ -986,6 +987,7 @@ int ibex_try_call_builtin_extra(
     }
     if (bid == 412u) return inline_try_call_super_get_proto(cage, args, argc, out_val);
     if (bid == 250u) return inline_try_reflect_get_fast(vm, cage, args, argc, out_val);
+    if (bid == 411u) return ibex_try_call_builtin_extra2(vm, cage, bid, args, argc, out_val);
     return 0;
 }
 

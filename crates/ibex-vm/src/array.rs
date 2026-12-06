@@ -726,6 +726,9 @@ pub fn builtin_array_copy_within(
 
 /// `Array.prototype.fill(value, start = 0, end = this.length)` with full negative-index clamping.
 pub fn builtin_array_fill(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(res) = crate::fast_paths::try_fast_array_fill(vm, this_val, args)? {
+        return Ok(res);
+    }
     let mut scope = vm.root_scope();
     let h_val = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_start = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
