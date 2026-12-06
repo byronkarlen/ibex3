@@ -82,7 +82,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
 
 # Optional `+sqlite` feature: Node 22 `node:sqlite` (`DatabaseSync`) via bundled SQLite
-rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 
 [build-dependencies]
 ibex-compile = { path = "../ibex-compile" }

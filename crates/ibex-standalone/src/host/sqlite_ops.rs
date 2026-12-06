@@ -309,7 +309,7 @@ fn op_query(vm: &mut Vm, args: &[Value], single: bool) -> Result<Value, Value> {
             return Err("database is not open".to_string());
         };
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let col_names: Vec<String> = stmt.column_names().iter().map(|s| (*s).to_string()).collect();
+        let col_names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
         let col_count = col_names.len();
         bind_params(&mut stmt, &params)?;
         let mut rows = stmt.raw_query();

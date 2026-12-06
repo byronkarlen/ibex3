@@ -40,6 +40,7 @@ CBMC_FLAGS=(
     --div-by-zero-check
     --undefined-shift-check
     --unwinding-assertions
+    --object-bits 10
     --unwind 70
     --verbosity 4
 )

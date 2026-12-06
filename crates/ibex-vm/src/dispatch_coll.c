@@ -523,8 +523,8 @@ int ibex_try_add_str_fast(
         uint64_t nv = a_str ? b : a;
         if (nv < FIRST_TAG_BITS) {
             double d = u64_to_f64(nv);
-            int32_t iv = (int32_t)d;
-            if ((double)iv == d) {
+            if (d >= -2147483648.0 && d <= 2147483647.0 && (double)(int32_t)d == d) {
+                int32_t iv = (int32_t)d;
                 const uint8_t *ps = cage + (uint32_t)sv;
                 uint32_t ms; memcpy(&ms, ps, 4);
                 const uint8_t *sd; uint32_t us, bs;
