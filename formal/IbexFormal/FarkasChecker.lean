@@ -7,7 +7,7 @@
   4. Write-discipline invariants (`swap_preserves_sum`, `transfer_preserves_sum`) backing
      `@ibx:only(a, swap)` and `@ibx:only(bal, transfer)`.
 
-  @ref LLP 0017.005#summary — Lean 4 proof-carrying certificate checker
+  @ref LLP 0017.005#5-multi-tier-proof-architecture--tcb-closure — Lean 4 proof-carrying certificate checker
 -/
 
 import Std.Tactic.BVDecide

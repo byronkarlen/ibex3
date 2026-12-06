@@ -2,7 +2,7 @@
 //!
 //! Split from `emit_c_expr.rs` to keep every file well under the 1,500-line cap.
 //!
-//! @ref LLP 0017.005#3-executable-contracts — C11 contract emission
+//! @ref LLP 0017.005#43-executable-valid-ts-specifications--explicit-3-outcome-semantics — C11 contract emission
 
 use std::fmt::Write as _;
 
