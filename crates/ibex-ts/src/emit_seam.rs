@@ -79,18 +79,17 @@ pub fn emit_seam_rs_with_opts(module: &Module, opts: &SeamEmitOptions<'_>) -> St
     out.push_str("#![allow(dead_code, unused_imports, unused_variables, clippy::all)]\n\n");
     out.push_str("use core::ffi::{CStr, c_char, c_void};\n");
     out.push_str("use ibex_heap::{\n");
-    out.push_str("    ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL, FLAG_FROZEN,\n");
-    out.push_str("    FLAG_IMMUTABLE_PROTO, FLAG_REMEMBERED, NativeFnCell, ObjectCell,\n");
-    out.push_str("    TypedArrayCell, TypedArrayKind,\n");
+    out.push_str("    ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL, FLAG_FROZEN, FLAG_IMMUTABLE_PROTO,\n");
+    out.push_str("    FLAG_REMEMBERED, NativeFnCell, ObjectCell, TypedArrayCell, TypedArrayKind,\n");
     out.push_str("};\n");
     out.push_str("use ibex_seam::as_ascii_str;\n");
     out.push_str("use ibex_value::{HeapPtr32, Value};\n");
+    out.push_str("use ibex_vm::Vm;\n");
     out.push_str("use ibex_vm::builtins::BuiltinId;\n");
     out.push_str("use ibex_vm::descriptor::read_accessor_pair;\n");
     out.push_str("use ibex_vm::object::read_own_slot;\n");
     out.push_str("use ibex_vm::shape::PROP_ACCESSOR;\n");
     out.push_str("use ibex_vm::typed_array::is_typed_array_detached;\n");
-    out.push_str("use ibex_vm::Vm;\n");
     out.push_str("use std::time::Instant;\n\n");
 
     let _ = writeln!(out, "pub const LEAF_STEM: &str = \"{stem}\";");
@@ -168,27 +167,22 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
     out.push_str("unsafe extern \"C\" {\n");
     for f in &exports {
         let sym = c_fueled_fn_symbol(f, prefix);
-        let _ = write!(out, "    fn {sym}(");
-        let mut first = true;
+        let _ = writeln!(out, "    fn {sym}(");
         for (idx, &pid) in f.params.iter().enumerate() {
-            if !first {
-                out.push_str(", ");
-            }
-            first = false;
             let p = &f.locals[pid.0 as usize];
             let is_written = f.written_params.get(idx).copied().unwrap_or(false);
             match p.ty {
                 Ty::Bool => {
-                    let _ = write!(out, "p_{idx}: u8");
+                    let _ = writeln!(out, "        p_{idx}: u8,");
                 }
                 Ty::I32 => {
-                    let _ = write!(out, "p_{idx}: i32");
+                    let _ = writeln!(out, "        p_{idx}: i32,");
                 }
                 Ty::U32 => {
-                    let _ = write!(out, "p_{idx}: u32");
+                    let _ = writeln!(out, "        p_{idx}: u32,");
                 }
                 Ty::F64 => {
-                    let _ = write!(out, "p_{idx}: f64");
+                    let _ = writeln!(out, "        p_{idx}: f64,");
                 }
                 Ty::TypedArray(k) => {
                     let elem = k.rust_elem();
@@ -197,24 +191,24 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                     } else {
                         format!("*const {elem}")
                     };
-                    let _ = write!(out, "p_{idx}_ptr: {ptr}, p_{idx}_len: u32");
+                    let _ = writeln!(out, "        p_{idx}_ptr: {ptr},");
+                    let _ = writeln!(out, "        p_{idx}_len: u32,");
                 }
                 Ty::BytesView | Ty::StrSlice | Ty::SlabView(_) => {
-                    let _ = write!(out, "p_{idx}_ptr: *const u8, p_{idx}_len: u32");
+                    let _ = writeln!(out, "        p_{idx}_ptr: *const u8,");
+                    let _ = writeln!(out, "        p_{idx}_len: u32,");
                 }
                 _ => {
-                    let _ = write!(out, "p_{idx}: i32");
+                    let _ = writeln!(out, "        p_{idx}: i32,");
                 }
             }
         }
-        if !first {
-            out.push_str(", ");
-        }
-        out.push_str("ibx_budget: *mut IbxBudget");
+        out.push_str("        ibx_budget: *mut IbxBudget,\n");
         if !matches!(f.ret_ty, Ty::Void | Ty::Error) {
-            let _ = write!(out, ", out_result: *mut {}", ffi_ret(f.ret_ty));
+            let _ = writeln!(out, "        out_result: *mut {},", ffi_ret(f.ret_ty));
         }
-        out.push_str(", out_trap_msg: *mut *const c_char) -> u32;\n");
+        out.push_str("        out_trap_msg: *mut *const c_char,\n");
+        out.push_str("    ) -> u32;\n");
     }
     out.push_str("}\n\n");
 
@@ -269,26 +263,26 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                 Ty::Bool => {
                     let _ = writeln!(
                         out,
-                        "            let Some(p_{p_idx}_b) = args[{a_idx}].as_bool() else {{ return Ok(decline); }};"
+                        "            let Some(p_{p_idx}_b) = args[{a_idx}].as_bool() else {{\n                return Ok(decline);\n            }};"
                     );
                     let _ = writeln!(out, "            let p_{p_idx}: u8 = u8::from(p_{p_idx}_b);");
                 }
                 Ty::I32 => {
                     let _ = writeln!(
                         out,
-                        "            let Some(p_{p_idx}) = extract_exact_i32(args[{a_idx}]) else {{ return Ok(decline); }};"
+                        "            let Some(p_{p_idx}) = extract_exact_i32(args[{a_idx}]) else {{\n                return Ok(decline);\n            }};"
                     );
                 }
                 Ty::U32 => {
                     let _ = writeln!(
                         out,
-                        "            let Some(p_{p_idx}) = extract_exact_u32(args[{a_idx}]) else {{ return Ok(decline); }};"
+                        "            let Some(p_{p_idx}) = extract_exact_u32(args[{a_idx}]) else {{\n                return Ok(decline);\n            }};"
                     );
                 }
                 Ty::F64 => {
                     let _ = writeln!(
                         out,
-                        "            let Some(p_{p_idx}) = args[{a_idx}].as_f64() else {{ return Ok(decline); }};"
+                        "            let Some(p_{p_idx}) = args[{a_idx}].as_f64() else {{\n                return Ok(decline);\n            }};"
                     );
                 }
                 Ty::TypedArray(k) => {
@@ -296,14 +290,14 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                     let es = k.elem_size() as usize;
                     let _ = writeln!(
                         out,
-                        "            let Some(proto_{p_idx}) = resolve_pristine_ta_proto(vm, {kind_expr}) else {{ return Ok(decline); }};"
+                        "            let Some(proto_{p_idx}) = resolve_pristine_ta_proto(vm, {kind_expr}) else {{\n                return Ok(decline);\n            }};"
                     );
                     buf_infos.push((p_idx, kind_expr, es, is_written));
                 }
                 Ty::BytesView | Ty::StrSlice | Ty::SlabView(_) => {
                     let _ = writeln!(
                         out,
-                        "            let Some(proto_{p_idx}) = resolve_pristine_ta_proto(vm, TypedArrayKind::Uint8) else {{ return Ok(decline); }};"
+                        "            let Some(proto_{p_idx}) = resolve_pristine_ta_proto(vm, TypedArrayKind::Uint8) else {{\n                return Ok(decline);\n            }};"
                     );
                     buf_infos.push((p_idx, "TypedArrayKind::Uint8", 1, false));
                 }
@@ -319,7 +313,7 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
             let _ = writeln!(out, "            let mut empty_{p_idx}: u64 = 0;");
             let _ = writeln!(
                 out,
-                "            let Some((raw_{p_idx}, p_{p_idx}_len, rng_s_{p_idx}, rng_e_{p_idx})) = extract_ta_raw(vm, args[{a_idx}], {kind_expr}, proto_{p_idx}, {es}, {is_written}, &mut empty_{p_idx}) else {{ return Ok(decline); }};"
+                "            let Some((raw_{p_idx}, p_{p_idx}_len, rng_s_{p_idx}, rng_e_{p_idx})) = extract_ta_raw(\n                vm,\n                args[{a_idx}],\n                {kind_expr},\n                proto_{p_idx},\n                {es},\n                {is_written},\n                &mut empty_{p_idx},\n            ) else {{\n                return Ok(decline);\n            }};"
             );
         }
 
@@ -332,7 +326,7 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                         "            if rng_s_{idx_a} < rng_e_{idx_b} && rng_s_{idx_b} < rng_e_{idx_a} {{"
                     );
                     out.push_str(
-                        "                if vm.charge_runtime_fuel(0).is_err() { return Err(Value::UNDEFINED); }\n",
+                        "                if vm.charge_runtime_fuel(0).is_err() {\n                    return Err(Value::UNDEFINED);\n                }\n",
                     );
                     out.push_str(
                         "                return Err(vm.make_range_error(\"ibex-ts trap: aliased mutable buffer\"));\n",
@@ -361,7 +355,11 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
         out.push_str("                ctx: core::ptr::null_mut(),\n");
         out.push_str("            };\n");
         out.push_str("            let budget_ptr: *mut IbxBudget = if let Some(dl) = deadline {\n");
-        out.push_str("                let chunk0 = if unlimited_fuel { IBX_DEADLINE_CHUNK } else { rem_fuel.min(IBX_DEADLINE_CHUNK) };\n");
+        out.push_str("                let chunk0 = if unlimited_fuel {\n");
+        out.push_str("                    IBX_DEADLINE_CHUNK\n");
+        out.push_str("                } else {\n");
+        out.push_str("                    rem_fuel.min(IBX_DEADLINE_CHUNK)\n");
+        out.push_str("                };\n");
         out.push_str("                refill_ctx.deadline = dl;\n");
         out.push_str("                refill_ctx.reserve = if unlimited_fuel { 0 } else { rem_fuel - chunk0 };\n");
         out.push_str("                refill_ctx.total_granted = chunk0;\n");
@@ -413,11 +411,13 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
         out.push_str("            let mut trap_msg: *const c_char = core::ptr::null();\n");
         call_args.push("&mut trap_msg".to_owned());
 
-        let _ = writeln!(
-            out,
-            "            let st = unsafe {{ {sym}({}) }};",
-            call_args.join(", ")
-        );
+        out.push_str("            let st = unsafe {\n");
+        let _ = writeln!(out, "                {sym}(");
+        for ca in &call_args {
+            let _ = writeln!(out, "                    {ca},");
+        }
+        out.push_str("                )\n");
+        out.push_str("            };\n");
         out.push_str("            let spent = refill_ctx.total_granted.saturating_sub(budget.fuel);\n");
         out.push_str("            if st == 9 {\n");
         out.push_str("                if refill_ctx.deadline_hit {\n");
@@ -570,7 +570,9 @@ fn raise_trap_error(vm: &mut Vm, status: u32, msg_ptr: *const c_char) -> Value {
     let raw = if msg_ptr.is_null() {
         "trap"
     } else {
-        unsafe { CStr::from_ptr(msg_ptr) }.to_str().unwrap_or("trap")
+        unsafe { CStr::from_ptr(msg_ptr) }
+            .to_str()
+            .unwrap_or("trap")
     };
     let msg = format!("ibex-ts trap: {raw}");
     match status {
@@ -645,9 +647,9 @@ fn lookup_intrinsic_ta_proto(vm: &mut Vm, kind: TypedArrayKind) -> Option<HeapPt
             let ctor_p = ctor_v.as_ptr()?;
             let ctor_hdr = unsafe { *(vm.heap.ptr_to_raw(ctor_p) as *const CellHeader) };
             let props_p = match ctor_hdr.kind() {
-                Some(CellKind::NativeFn) => {
-                    unsafe { (*(vm.heap.ptr_to_raw(ctor_p) as *const NativeFnCell)).props }
-                }
+                Some(CellKind::NativeFn) => unsafe {
+                    (*(vm.heap.ptr_to_raw(ctor_p) as *const NativeFnCell)).props
+                },
                 Some(CellKind::Object) => ctor_p,
                 _ => return None,
             };
@@ -668,7 +670,13 @@ fn lookup_intrinsic_ta_proto(vm: &mut Vm, kind: TypedArrayKind) -> Option<HeapPt
     }
 }
 
-fn check_native_getter(vm: &Vm, obj: HeapPtr32, shape: u32, atom: u32, expected_name: &str) -> bool {
+fn check_native_getter(
+    vm: &Vm,
+    obj: HeapPtr32,
+    shape: u32,
+    atom: u32,
+    expected_name: &str,
+) -> bool {
     let Some(desc) = vm.shapes.lookup(shape, atom) else {
         return false;
     };
