@@ -1306,3 +1306,93 @@ pub(crate) fn cache_ctor_proto_shape_impl(
         }
     }
 }
+
+/// Record `PIC_OWN_GETTER` or `PIC_PROTO_GETTER` when an accessor's getter is a JS `ClosureCell`.
+#[inline]
+pub(crate) fn try_record_getter_pic(
+    vm: &Vm,
+    receiver_shape: u32,
+    holder_opt: Option<ibex_value::HeapPtr32>,
+    slot: u32,
+    slot_val: Value,
+    pic: Option<&mut crate::abi::Pic4>,
+) {
+    let Some(p) = pic else { return };
+    if receiver_shape == 0 || vm.shapes.is_dict(receiver_shape) || !slot_val.is_cell() {
+        return;
+    }
+    let (getter, _) = crate::descriptor::read_accessor_pair(vm, slot_val);
+    let is_js_closure = getter.is_object()
+        && unsafe {
+            (*(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const ibex_heap::CellHeader))
+                .kind()
+                == Some(ibex_heap::CellKind::Closure)
+        };
+    if !is_js_closure && !getter.is_undefined() {
+        return;
+    }
+    let (kind, aux_u32, epoch) = match holder_opt {
+        Some(h) => (crate::abi::PIC_PROTO_GETTER, h.raw(), vm.shapes.proto_epoch),
+        None => (crate::abi::PIC_OWN_GETTER, 0, 0),
+    };
+    crate::object::insert_pic(
+        p,
+        crate::abi::PicEntry {
+            shape_id: receiver_shape,
+            aux_u32,
+            slot,
+            kind_epoch: crate::abi::PicEntry::pack_kind_epoch(kind, epoch),
+        },
+    );
+}
+
+/// Cache `(shape_id, inline_slot)` for own non-accessor `.length` on `ObjectCell` (e.g. `arguments`).
+#[inline]
+pub(crate) fn cache_obj_len_shape(vm: &mut Vm, obj: Value) {
+    if !obj.is_object() {
+        return;
+    }
+    let ptr = obj.as_ptr().unwrap();
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader) };
+    if hdr.kind() != Some(ibex_heap::CellKind::Object) {
+        return;
+    }
+    let sh = hdr.extra;
+    if sh == 0 || vm.shapes.is_dict(sh) || vm.state.obj_len_shapes.contains(&sh) {
+        return;
+    }
+    if let Some(desc) = vm.shapes.lookup(sh, vm.wk.length)
+        && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
+        && desc.slot < hdr.aux() as u32
+    {
+        for k in 0..4 {
+            if vm.state.obj_len_shapes[k] == 0 {
+                vm.state.obj_len_shapes[k] = sh;
+                vm.state.obj_len_slots[k] = desc.slot;
+                return;
+            }
+        }
+    }
+}
+
+/// Record `PIC_ARRAY_LEN_PUT` when setting `.length` on a plain `ArrayCell` with `props == null`.
+#[inline]
+pub(crate) fn record_array_len_put_pic(
+    vm: &Vm,
+    ptr: ibex_value::HeapPtr32,
+    pic: Option<&mut crate::abi::Pic4>,
+) {
+    let Some(p) = pic else { return };
+    let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+    if props.is_null() {
+        crate::object::insert_pic(
+            p,
+            crate::abi::PicEntry {
+                shape_id: crate::abi::SYNTH_SHAPE_ARRAY,
+                aux_u32: 0,
+                slot: 0,
+                kind_epoch: crate::abi::PicEntry::pack_kind_epoch(crate::abi::PIC_ARRAY_LEN_PUT, 0),
+            },
+        );
+    }
+}

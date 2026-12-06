@@ -64,6 +64,7 @@
 #define CELL_PROMISE        15u
 #define CELL_MAP            16u
 #define CELL_SET            17u
+#define CELL_WEAKMAP        18u
 #define CELL_REGEXP         20u
 #define CELL_PROXY          21u
 #define CELL_STRING_SLICE   23u
@@ -86,6 +87,13 @@
 #define PIC_REGEXP_LAST_INDEX 7u
 #define PIC_COLL_SIZE       8u
 #define PIC_DATAVIEW_BYTE_LEN 9u
+#define PIC_OWN_GETTER      10u
+#define PIC_PROTO_GETTER    11u
+#define PIC_TA_BYTE_LEN     12u
+#define PIC_TA_BYTE_OFFSET  13u
+#define PIC_TA_BUFFER       14u
+#define PIC_AB_BYTE_LEN     15u
+#define PIC_ARRAY_LEN_PUT   16u
 
 #define SYNTH_SHAPE_STRING  0xffffff01u
 #define SYNTH_SHAPE_ARRAY   0xffffff02u
@@ -94,6 +102,9 @@
 #define SYNTH_SHAPE_REGEXP  0xffffff05u
 #define SYNTH_SHAPE_FUNCTION 0xffffff06u
 #define SYNTH_SHAPE_PROMISE 0xffffff07u
+#define SYNTH_SHAPE_TYPED_ARRAY 0xffffff08u
+#define SYNTH_SHAPE_ARRAY_BUFFER 0xffffff09u
+#define SYNTH_SHAPE_WEAKMAP 0xffffff0au
 
 /* Dispatch statuses */
 #define DISPATCH_OK         0
@@ -263,6 +274,14 @@ struct VmState {
     uint32_t iter_result_shape;
     uint32_t promise_proto;
     PrivBrandEntry *priv_brand_cache;
+    uint32_t iter_protos[3];
+    uint32_t array_buffer_proto;
+    uint32_t weakmap_proto;
+    uint32_t empty_str;
+    uint32_t null_proto_shape_id;
+    uint32_t pad2;
+    uint32_t obj_len_shapes[4];
+    uint32_t obj_len_slots[4];
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -834,6 +853,21 @@ IBEX_ALWAYS_INLINE int inline_pic_get_synth_cell(
     } else if (kd == PIC_COLL_SIZE) {
         *out_val = f64_to_u64((double)(uint32_t)(ohdr >> 32));
         return 1;
+    } else if (kd == PIC_TA_BYTE_LEN) {
+        uint32_t bl; memcpy(&bl, obj + 16, 4);
+        *out_val = f64_to_u64((double)bl);
+        return 1;
+    } else if (kd == PIC_TA_BYTE_OFFSET) {
+        uint32_t bo; memcpy(&bo, obj + 12, 4);
+        *out_val = f64_to_u64((double)bo);
+        return 1;
+    } else if (kd == PIC_TA_BUFFER) {
+        uint32_t ab_off; memcpy(&ab_off, obj + 8, 4);
+        *out_val = PTAG_OBJECT | (uint64_t)ab_off;
+        return 1;
+    } else if (kd == PIC_AB_BYTE_LEN) {
+        *out_val = f64_to_u64((double)(uint32_t)(ohdr >> 32));
+        return 1;
     }
     if (__builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
         if (__builtin_expect(kd == PIC_PROTO_INLINE, 1)) {
@@ -928,6 +962,11 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
             memcpy(&proto, obj + 8, 4);
             memcpy(&props, obj + 20, 4);
             if (props == 0u && proto == vm->promise_proto) synth = SYNTH_SHAPE_PROMISE;
+        } else if (kind == CELL_WEAKMAP) {
+            uint32_t proto, props;
+            memcpy(&proto, obj + 8, 4);
+            memcpy(&props, obj + 16, 4);
+            if (props == 0u && proto == vm->weakmap_proto) synth = SYNTH_SHAPE_WEAKMAP;
         } else if (kind == CELL_NATIVE_FN || kind == CELL_CLOSURE) {
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);
@@ -1155,5 +1194,33 @@ IBEX_ALWAYS_INLINE int inline_ta_put(
     }
     return 0;
 }
+
+static inline int str_key_eq_1b(
+    const uint8_t *cage, uint32_t sv_k, uint32_t koff, const uint8_t *kd, uint32_t klen, int *fallback
+) {
+    if ((sv_k & 7u) != STAG_STRING) return 0;
+    uint32_t eoff = sv_k & ~7u;
+    if (eoff == koff) return 1;
+    const uint8_t *es = cage + eoff;
+    uint64_t ehdr; memcpy(&ehdr, es, 8);
+    uint32_t emeta = (uint32_t)ehdr, eslen = (uint32_t)(ehdr >> 32);
+    if (eslen != klen) return 0;
+    const uint8_t *ed; uint32_t eb;
+    if ((emeta & FLAG_TWO_BYTE) == 0u && str_raw_view(cage, es, emeta, &ed, &eb)) {
+        return klen == 0u || memcmp(ed, kd, klen) == 0;
+    }
+    *fallback = 1;
+    return 0;
+}
+
+extern int ibex_try_call_coll_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t bid,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t slow_argc,
+    uint64_t *out_res
+);
 
 #endif

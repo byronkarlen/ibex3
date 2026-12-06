@@ -35,7 +35,7 @@ const EXIT_OOM: i32 = 5;
 const EXIT_CAP_DENIED: i32 = 6;
 
 fn usage() -> &'static str {
-    "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--stats-detail] [--json] [--describe] [--no-lockdown] [--allow-eval] [--web-core] [--fuel <n>] [--timeout-ms <ms>] [--max-heap-mb <n>] [--now-ms <i64>] [--seed <u64>] [--tz <minutes>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [--cpu-profile <out.cpuprofile>] [--fuel-profile <out.folded>] [--heap-snapshot <out.heapsnapshot>] [<file.ibc> | -]"
+    "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--stats-detail] [--json] [--describe] [--no-lockdown] [--allow-eval] [--web-core] [--web] [--fuel <n>] [--timeout-ms <ms>] [--max-heap-mb <n>] [--now-ms <i64>] [--seed <u64>] [--tz <minutes>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [--cpu-profile <out.cpuprofile>] [--fuel-profile <out.folded>] [--heap-snapshot <out.heapsnapshot>] [<file.ibc> | -]"
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -60,6 +60,8 @@ struct CliOptions {
     web_core: bool,
     print_stats: bool,
     stats_detail: bool,
+    #[cfg(feature = "web")]
+    web: bool,
     #[cfg(feature = "inspect")]
     cpu_profile: Option<String>,
     #[cfg(feature = "inspect")]
@@ -157,6 +159,12 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                         "--web-core requires building ibex3 with `--features web-core`".to_string(),
                     );
                 }
+            }
+            #[cfg(feature = "web")]
+            "--web" => opts.web = true,
+            #[cfg(not(feature = "web"))]
+            "--web" => {
+                return Err("--web requires building ibex3 with `--features web`".to_string());
             }
             "--fuel" => {
                 let raw = take_flag_value("--fuel", args, &mut i)?;
@@ -481,6 +489,8 @@ fn main() {
         web_core,
         print_stats,
         stats_detail,
+        #[cfg(feature = "web")]
+        web,
         #[cfg(feature = "inspect")]
         cpu_profile,
         #[cfg(feature = "inspect")]
@@ -531,6 +541,26 @@ fn main() {
                 format!("failed to read snapshot {snap_path}: {e}"),
             ),
         };
+        #[cfg(feature = "web")]
+        let restored = if web {
+            Vm::from_snapshot_with_natives(
+                &snap_bytes,
+                cfg.max_heap_bytes,
+                ibex_web_core::snapshot_natives(),
+            )
+        } else if !no_lockdown
+            && !allow_eval
+            && fuel_budget.is_none()
+            && now_ms.is_none()
+            && seed.is_none()
+            && tz_minutes.is_none()
+            && !json_output
+        {
+            Vm::from_snapshot(&snap_bytes, cfg.max_heap_bytes)
+        } else {
+            restore_snapshot(&snap_bytes, cfg)
+        };
+        #[cfg(not(feature = "web"))]
         let restored = if !no_lockdown
             && !allow_eval
             && fuel_budget.is_none()
@@ -569,8 +599,34 @@ fn main() {
     if let Some(s) = seed {
         vm.rng_state = if s == 0 { 0x9e37_79b9_7f4a_7c15 } else { s };
     }
+    #[cfg(feature = "web")]
+    if web && load_snap.is_none() {
+        if let Err(e) = ibex_web_core::install(&mut vm)
+            .and_then(|()| ibex_web_core::install_web_fetch(&mut vm))
+        {
+            emit_simple_failure(
+                json_output,
+                EXIT_THROWN,
+                "init",
+                format!("failed to install web globals: {e}"),
+            );
+        }
+        if !no_lockdown {
+            ibex_web_core::lockdown_web_core(&mut vm);
+        }
+    }
     #[cfg(feature = "web-core")]
     if web_core
+        && {
+            #[cfg(feature = "web")]
+            {
+                !web
+            }
+            #[cfg(not(feature = "web"))]
+            {
+                true
+            }
+        }
         && let Err(e) = ibex_web_core::install(&mut vm)
     {
         emit_simple_failure(
@@ -976,6 +1032,25 @@ mod tests {
                 "error should guide rebuilding with --features inspect, got: {err}"
             );
         }
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn cli_web_flag_parses_correctly() {
+        match parse_cli_args(&s(&["--web", "mod.ibc"])).unwrap() {
+            CliAction::Run(opts) => {
+                assert!(opts.web);
+                assert_eq!(opts.path.as_deref(), Some("mod.ibc"));
+            }
+            CliAction::Help => panic!("expected Run"),
+        }
+    }
+
+    #[cfg(not(feature = "web"))]
+    #[test]
+    fn cli_non_web_build_rejects_web_flag() {
+        let err = parse_cli_args(&s(&["--web", "mod.ibc"])).expect_err("expected error");
+        assert!(err.contains("--features web"), "got: {err}");
     }
 
     #[test]

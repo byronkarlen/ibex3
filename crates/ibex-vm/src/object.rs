@@ -577,32 +577,17 @@ pub fn get_prop_result(
             if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, ptr, desc.slot);
+                    crate::es2024_wave2::try_record_getter_pic(vm, shape_id, None, desc.slot, slot_val, pic);
                     return crate::descriptor::invoke_getter(vm, receiver, slot_val);
                 }
                 let inline_cap = hdr.aux() as u32;
-                if atom != vm.wk.proto_key
-                    && !vm.shapes.is_dict(shape_id)
-                    && let Some(p) = pic
-                {
-                    let kind = if desc.slot < inline_cap {
-                        PIC_OWN_INLINE
+                if atom != vm.wk.proto_key && !vm.shapes.is_dict(shape_id) && let Some(p) = pic {
+                    let (kind, slot, aux_u32) = if desc.slot < inline_cap {
+                        (PIC_OWN_INLINE, desc.slot, 0)
                     } else {
-                        PIC_OWN_OVERFLOW
+                        (PIC_OWN_OVERFLOW, desc.slot - inline_cap, inline_cap)
                     };
-                    let slot = if desc.slot < inline_cap {
-                        desc.slot
-                    } else {
-                        desc.slot - inline_cap
-                    };
-                    insert_pic(
-                        p,
-                        PicEntry {
-                            shape_id,
-                            aux_u32: if kind == PIC_OWN_OVERFLOW { inline_cap } else { 0 },
-                            slot,
-                            kind_epoch: PicEntry::pack_kind_epoch(kind, 0),
-                        },
-                    );
+                    insert_pic(p, PicEntry { shape_id, aux_u32, slot, kind_epoch: PicEntry::pack_kind_epoch(kind, 0) });
                 }
                 return Ok(read_own_slot(vm, ptr, desc.slot));
             }
@@ -632,14 +617,19 @@ pub fn get_prop_result(
             let synth = if arr_props.is_null() && arr_proto == vm.roots.intrinsics.array_proto { crate::abi::SYNTH_SHAPE_ARRAY } else { 0 };
             lookup_proto_chain(vm, receiver, arr_proto, atom, if synth != 0 { pic } else { None }, synth)
         }
-        Some(CellKind::TypedArray) => crate::typed_array_es2024::ta_get_prop(vm, receiver, ptr, atom),
+        Some(CellKind::TypedArray) => crate::typed_array_es2024::ta_get_prop(vm, receiver, ptr, atom, pic),
         Some(CellKind::ArrayBuffer) => {
             let (proto, props) = unsafe { let ab = &*(raw as *const ibex_heap::ArrayBufferCell); (ab.proto, ab.props) };
             if !props.is_null() {
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
                 if let Some(desc) = vm.shapes.lookup(ps, atom) { return crate::descriptor::read_own_prop_value(vm, receiver, props, desc); }
             }
-            if atom == vm.wk.byte_length { return Ok(Value::from_f64(hdr.extra as f64)); }
+            if atom == vm.wk.byte_length {
+                if props.is_null() && let Some(p) = pic {
+                    insert_pic(p, PicEntry { shape_id: crate::abi::SYNTH_SHAPE_ARRAY_BUFFER, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(crate::abi::PIC_AB_BYTE_LEN, 0) });
+                }
+                return Ok(Value::from_f64(hdr.extra as f64));
+            }
             let p = if proto.is_null() { vm.roots.intrinsics.array_buffer_proto } else { proto };
             lookup_proto_chain(vm, receiver, p, atom, None, 0)
         }
@@ -710,8 +700,9 @@ pub fn get_prop_result(
             lookup_proto_chain(vm, receiver, proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::WeakMap | CellKind::WeakSet) => {
-            let proto = unsafe { (*(raw as *const ibex_heap::CollectionCell)).proto };
-            lookup_proto_chain(vm, receiver, proto, atom, None, 0)
+            let (proto, props) = unsafe { let c = &*(raw as *const ibex_heap::CollectionCell); (c.proto, c.props) };
+            let synth = if props.is_null() && hdr.kind() == Some(CellKind::WeakMap) && proto == vm.roots.intrinsics.weakmap_proto { crate::abi::SYNTH_SHAPE_WEAKMAP } else { 0 };
+            lookup_proto_chain(vm, receiver, proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::WeakRef) => {
             let proto = unsafe { (*(raw as *const ibex_heap::WeakRefCell)).proto };
@@ -761,8 +752,9 @@ pub(crate) fn lookup_proto_chain(
             if let Some(desc) = vm.shapes.lookup(sh, atom) {
                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, cur, desc.slot);
-                    if all_objects && atom == vm.wk.byte_length {
-                        crate::typed_array_es2024::try_record_dataview_byte_len_pic(vm, receiver_shape, slot_val, pic);
+                    if all_objects {
+                        if atom == vm.wk.byte_length { crate::typed_array_es2024::try_record_dataview_byte_len_pic(vm, receiver_shape, slot_val, pic); }
+                        else { crate::es2024_wave2::try_record_getter_pic(vm, receiver_shape, Some(cur), desc.slot, slot_val, pic); }
                     }
                     return crate::descriptor::invoke_getter(vm, receiver, slot_val);
                 }
@@ -843,7 +835,7 @@ pub(crate) fn lookup_proto_chain(
             }
             cur = arr_proto;
         } else if hdr.kind() == Some(CellKind::TypedArray) {
-            return crate::typed_array_es2024::ta_get_prop(vm, receiver, cur, atom);
+            return crate::typed_array_es2024::ta_get_prop(vm, receiver, cur, atom, None);
         } else if hdr.kind() == Some(CellKind::Proxy) {
             return crate::collections::proxy_get(vm, cur, atom, receiver);
         } else {
@@ -851,20 +843,8 @@ pub(crate) fn lookup_proto_chain(
             break;
         }
     }
-    if atom != vm.wk.proto_key
-        && all_objects
-        && let Some(p) = pic
-        && receiver_shape != 0
-    {
-        insert_pic(
-            p,
-            PicEntry {
-                shape_id: receiver_shape,
-                aux_u32: 0,
-                slot: 0,
-                kind_epoch: PicEntry::pack_kind_epoch(PIC_ABSENT, vm.shapes.proto_epoch),
-            },
-        );
+    if atom != vm.wk.proto_key && all_objects && let Some(p) = pic && receiver_shape != 0 {
+        insert_pic(p, PicEntry { shape_id: receiver_shape, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(PIC_ABSENT, vm.shapes.proto_epoch) });
     }
     Ok(Value::UNDEFINED)
 }
@@ -906,29 +886,13 @@ pub fn put_prop_with_ic(
                     return Err(vm.make_type_error("cannot assign to read-only property"));
                 }
                 let inline_cap = hdr.aux() as u32;
-                if atom != vm.wk.proto_key
-                    && !vm.shapes.is_dict(shape_id)
-                    && let Some(p) = pic
-                {
-                    let kind = if desc.slot < inline_cap {
-                        PIC_OWN_INLINE
+                if atom != vm.wk.proto_key && !vm.shapes.is_dict(shape_id) && let Some(p) = pic {
+                    let (kind, slot, aux_u32) = if desc.slot < inline_cap {
+                        (PIC_OWN_INLINE, desc.slot, 0)
                     } else {
-                        PIC_OWN_OVERFLOW
+                        (PIC_OWN_OVERFLOW, desc.slot - inline_cap, inline_cap)
                     };
-                    let slot = if desc.slot < inline_cap {
-                        desc.slot
-                    } else {
-                        desc.slot - inline_cap
-                    };
-                    insert_pic(
-                        p,
-                        PicEntry {
-                            shape_id,
-                            aux_u32: if kind == PIC_OWN_OVERFLOW { inline_cap } else { 0 },
-                            slot,
-                            kind_epoch: PicEntry::pack_kind_epoch(kind, 0),
-                        },
-                    );
+                    insert_pic(p, PicEntry { shape_id, aux_u32, slot, kind_epoch: PicEntry::pack_kind_epoch(kind, 0) });
                 }
                 write_own_slot(vm, ptr, desc.slot, val)
                     .map_err(|_| vm.make_range_error("out of memory"))?;
@@ -1055,6 +1019,7 @@ pub fn put_prop_with_ic(
                 }
                 let n = crate::coerce::to_number(vm, val)?;
                 if n.is_finite() && n >= 0.0 && (n as u32 as f64) == n {
+                    crate::es2024_wave2::record_array_len_put_pic(vm, ptr, pic);
                     if array_set_length(vm, ptr, n as u32).is_err() {
                         vm.state.status = crate::abi::DISPATCH_OOM;
                         return Err(vm.make_range_error("out of memory"));
@@ -1324,7 +1289,7 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
 }
 
 #[inline]
-fn insert_pic(pic: &mut Pic4, entry: PicEntry) {
+pub(crate) fn insert_pic(pic: &mut Pic4, entry: PicEntry) {
     for e in &mut pic.entries {
         if e.shape_id == entry.shape_id || e.shape_id == 0 {
             *e = entry;

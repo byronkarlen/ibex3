@@ -17,6 +17,13 @@ pub const PIC_PROTO_OVERFLOW: u32 = 6;
 pub const PIC_REGEXP_LAST_INDEX: u32 = 7;
 pub const PIC_COLL_SIZE: u32 = 8;
 pub const PIC_DATAVIEW_BYTE_LEN: u32 = 9;
+pub const PIC_OWN_GETTER: u32 = 10;
+pub const PIC_PROTO_GETTER: u32 = 11;
+pub const PIC_TA_BYTE_LEN: u32 = 12;
+pub const PIC_TA_BYTE_OFFSET: u32 = 13;
+pub const PIC_TA_BUFFER: u32 = 14;
+pub const PIC_AB_BYTE_LEN: u32 = 15;
+pub const PIC_ARRAY_LEN_PUT: u32 = 16;
 
 /// Synthetic PIC shape IDs for non-`ObjectCell` prototype method caches (must match `dispatch_abi.h`).
 pub const SYNTH_SHAPE_STRING: u32 = 0xFFFF_FF01;
@@ -26,6 +33,9 @@ pub const SYNTH_SHAPE_SET: u32 = 0xFFFF_FF04;
 pub const SYNTH_SHAPE_REGEXP: u32 = 0xFFFF_FF05;
 pub const SYNTH_SHAPE_FUNCTION: u32 = 0xFFFF_FF06;
 pub const SYNTH_SHAPE_PROMISE: u32 = 0xFFFF_FF07;
+pub const SYNTH_SHAPE_TYPED_ARRAY: u32 = 0xFFFF_FF08;
+pub const SYNTH_SHAPE_ARRAY_BUFFER: u32 = 0xFFFF_FF09;
+pub const SYNTH_SHAPE_WEAKMAP: u32 = 0xFFFF_FF0A;
 
 /// Single polymorphic inline cache entry (16 bytes).
 #[repr(C)]
@@ -388,6 +398,14 @@ pub struct VmState {
     pub iter_result_shape: u32,
     pub promise_proto: HeapPtr32,
     pub priv_brand_cache: *mut PrivBrandEntry,
+    pub iter_protos: [HeapPtr32; 3],
+    pub array_buffer_proto: HeapPtr32,
+    pub weakmap_proto: HeapPtr32,
+    pub empty_str: HeapPtr32,
+    pub null_proto_shape_id: u32,
+    pub pad2: u32,
+    pub obj_len_shapes: [u32; 4],
+    pub obj_len_slots: [u32; 4],
 }
 
 const _: () = {

@@ -984,6 +984,10 @@ impl Vm {
         self.mega_get.fill(crate::abi::MegaGetEntry::default());
         self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
         self.state.dataview_shape_id = 0;
+        self.state.iter_protos = [HeapPtr32::NULL; 3];
+        self.state.null_proto_shape_id = 0;
+        self.state.obj_len_shapes = [0; 4];
+        self.state.obj_len_slots = [0; 4];
         self.state.ctor_proto_shapes = [0; 4];
         self.state.ctor_proto_slots = [0; 4];
         self.state.fast_array_valid_epoch = 0;

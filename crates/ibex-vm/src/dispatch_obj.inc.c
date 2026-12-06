@@ -65,9 +65,13 @@
                     else {
                         if (e[3].shape_id != 0u) {
                             uint64_t mv;
-                            if (ibex_try_mega_get(vm, cage, obj, meta, sh, rd_u16(ip + 3), &mv)) {
+                            int mr = ibex_try_mega_get(vm, cage, obj, meta, sh, rd_u16(ip + 3), &mv);
+                            if (mr == 1) {
                                 regs[dst] = mv;
                                 NEXT_AT(ip + OP_LEN_GET_BY_ID);
+                            } else if (mr == 2) {
+                                slow_callee = mv; slow_this = ov; slow_dst = dst; slow_ret_ip = ip + OP_LEN_GET_BY_ID;
+                                goto L_call_getter_slow;
                             }
                         }
                         goto L_get_by_id_slow;
@@ -101,60 +105,20 @@
                 } else if (kind == PIC_ABSENT && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
                     regs[dst] = ETAG_UNDEFINED;
                     NEXT_AT(ip + OP_LEN_GET_BY_ID);
-                } else if (kind == PIC_DATAVIEW_BYTE_LEN && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)
-                    && __builtin_expect((meta >> 16) >= 3u, 1)) {
-                    uint32_t sv0, sv2; memcpy(&sv0, obj + 16, 4); memcpy(&sv2, obj + 24, 4);
-                    if (__builtin_expect((sv0 & STAG_MASK) == STAG_OBJECT, 1)) {
-                        const uint8_t *ab_dp; memcpy(&ab_dp, cage + (sv0 & ~7u) + 16, sizeof(ab_dp));
-                        if (__builtin_expect(ab_dp != NULL, 1)) {
-                            regs[dst] = unpack_sv(cage, sv2);
-                            NEXT_AT(ip + OP_LEN_GET_BY_ID);
-                        }
+                } else {
+                    uint64_t gv;
+                    int gr = ibex_try_getter_entry(vm, cage, obj, e, &gv);
+                    if (gr == 1) {
+                        regs[dst] = gv;
+                        NEXT_AT(ip + OP_LEN_GET_BY_ID);
+                    } else if (gr == 2) {
+                        slow_callee = gv; slow_this = ov; slow_dst = dst; slow_ret_ip = ip + OP_LEN_GET_BY_ID;
+                        goto L_call_getter_slow;
                     }
                 }
             } else {
-                uint32_t ck = meta & 0xffu;
-                uint32_t synth = 0u;
                 uint64_t sv_val;
-                if (ck == CELL_ARRAY) {
-                    uint32_t proto, props;
-                    memcpy(&proto, obj + 8, 4);
-                    memcpy(&props, obj + 16, 4);
-                    if (props == 0u && proto == vm->array_proto) synth = SYNTH_SHAPE_ARRAY;
-                } else if (ck == CELL_MAP) {
-                    uint32_t proto, props;
-                    memcpy(&proto, obj + 8, 4);
-                    memcpy(&props, obj + 16, 4);
-                    if (props == 0u && proto == vm->map_proto) synth = SYNTH_SHAPE_MAP;
-                } else if (ck == CELL_SET) {
-                    uint32_t proto, props;
-                    memcpy(&proto, obj + 8, 4);
-                    memcpy(&props, obj + 16, 4);
-                    if (props == 0u && proto == vm->set_proto) synth = SYNTH_SHAPE_SET;
-                } else if (ck == CELL_REGEXP) {
-                    uint32_t proto, props;
-                    memcpy(&proto, obj + 8, 4);
-                    memcpy(&props, obj + 24, 4);
-                    if (props == 0u && proto == vm->regexp_proto) synth = SYNTH_SHAPE_REGEXP;
-                } else if (ck == CELL_PROMISE) {
-                    uint32_t proto, props;
-                    memcpy(&proto, obj + 8, 4);
-                    memcpy(&props, obj + 20, 4);
-                    if (props == 0u && proto == vm->promise_proto) synth = SYNTH_SHAPE_PROMISE;
-                } else if (ck == CELL_NATIVE_FN || ck == CELL_CLOSURE) {
-                    uint32_t proto, props;
-                    memcpy(&proto, obj + 8, 4);
-                    memcpy(&props, obj + 16, 4);
-                    if (props != 0u) {
-                        if (inline_pic_get_own_props(cage, props, &ics[ip[5]], &sv_val)) {
-                            regs[dst] = sv_val;
-                            NEXT_AT(ip + OP_LEN_GET_BY_ID);
-                        }
-                    } else if (proto == vm->function_proto) {
-                        synth = SYNTH_SHAPE_FUNCTION;
-                    }
-                }
-                if (synth && inline_pic_get_synth_cell(vm, cage, obj, ohdr, synth, &ics[ip[5]], &sv_val)) {
+                if (ibex_try_get_non_obj_cell(vm, cage, obj, ohdr, &ics[ip[5]], &sv_val)) {
                     regs[dst] = sv_val;
                     NEXT_AT(ip + OP_LEN_GET_BY_ID);
                 }
@@ -227,6 +191,10 @@
                             NEXT_AT(ip + OP_LEN_PUT_BY_ID);
                         }
                     }
+                }
+            } else if ((meta & 0xffu) == CELL_ARRAY) {
+                if (ibex_try_put_arr_len(cage, obj, ohdr, ics[ip[5]].entries, vv)) {
+                    NEXT_AT(ip + OP_LEN_PUT_BY_ID);
                 }
             } else if ((meta & 0xffu) == CELL_REGEXP && (meta & FLAG_FROZEN) == 0u) {
                 uint32_t rprops; memcpy(&rprops, obj + 24, 4);
@@ -536,6 +504,10 @@
                         memcpy(ar + 4, &nlen, 4);
                         NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
                     }
+                } else if (ek == 0u && len == 0u) {
+                    if (ibex_try_array_push_empty_sv(vm, cage, arr_off, ar, meta, vv)) {
+                        NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
+                    }
                 } else if (ek != 0u) {
                     uint8_t *sva = cage + st_off;
                     uint32_t cap; memcpy(&cap, sva + 4, 4);
@@ -573,6 +545,13 @@
                 double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
                 regs[ip[1]] = u;
                 NEXT_AT(ip + OP_LEN_GET_LENGTH);
+            }
+            if (kind == CELL_OBJECT) {
+                uint64_t lv;
+                if (ibex_try_obj_get_length(vm, cage, obj, meta, &lv)) {
+                    regs[ip[1]] = lv;
+                    NEXT_AT(ip + OP_LEN_GET_LENGTH);
+                }
             }
             if (kind == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {
                 uint32_t ab_off, ta_props;

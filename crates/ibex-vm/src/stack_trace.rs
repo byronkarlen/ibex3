@@ -45,7 +45,7 @@ pub fn format_stack_trace(
     let mut is_innermost = true;
     let mut skipping = skip_until_closure.is_some();
     let mut emitted = 0usize;
-    let mut cached_views: Vec<Option<Option<ModuleView<'_>>>> = vec![None; vm.modules.len()];
+    let mut cached_views: Vec<(usize, ModuleView<'_>)> = Vec::new();
 
     loop {
         let frame = unsafe { &*cur_fp };
@@ -65,15 +65,18 @@ pub fn format_stack_trace(
             let Some(module) = vm.modules.get(mod_id) else {
                 break;
             };
-            let view = cached_views[mod_id]
-                .get_or_insert_with(|| Some(module.view()))
-                .as_ref();
+            let view = if let Some(idx) = cached_views.iter().position(|(id, _)| *id == mod_id) {
+                &cached_views[idx].1
+            } else {
+                cached_views.push((mod_id, module.view()));
+                &cached_views.last().unwrap().1
+            };
             let fn_id = frame.fn_id;
-            let source_file = view.and_then(|v| v.debug_func_source_file(fn_id));
+            let source_file = view.debug_func_source_file(fn_id);
             let raw_name = module
                 .func_metas
                 .get(fn_id as usize)
-                .and_then(|meta| view.and_then(|v| v.string_to_rust(meta.name_str)))
+                .and_then(|meta| view.string_to_rust(meta.name_str))
                 .unwrap_or_default();
             if matches!(
                 raw_name.as_str(),
@@ -101,7 +104,7 @@ pub fn format_stack_trace(
             };
 
             let pc = resolve_frame_pc(module, fn_id, frame_ip, is_innermost);
-            let loc = pc.and_then(|p| view?.lookup_line(fn_id, p));
+            let loc = pc.and_then(|p| view.lookup_line(fn_id, p));
 
             match (source_file.as_deref(), loc) {
                 (Some(file), Some((line, col))) => {

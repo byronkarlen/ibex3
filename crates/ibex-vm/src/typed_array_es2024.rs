@@ -439,6 +439,7 @@ pub fn ta_get_prop(
     receiver: Value,
     ptr: HeapPtr32,
     atom: u32,
+    pic: Option<&mut crate::abi::Pic4>,
 ) -> Result<Value, Value> {
     if let Some(n) = canonical_numeric_index_string(vm.roots.atoms.get_str(atom)) {
         return match valid_ta_index(vm, ptr, n) {
@@ -467,6 +468,28 @@ pub fn ta_get_prop(
     {
         let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
         let detached = is_typed_array_detached(vm, ta);
+        if props.is_null() && !detached && let Some(p) = pic {
+            let pk = if atom == vm.wk.byte_length {
+                crate::abi::PIC_TA_BYTE_LEN
+            } else if atom == vm.wk.byte_offset {
+                crate::abi::PIC_TA_BYTE_OFFSET
+            } else if atom == vm.wk.buffer {
+                crate::abi::PIC_TA_BUFFER
+            } else {
+                0
+            };
+            if pk != 0 {
+                crate::object::insert_pic(
+                    p,
+                    crate::abi::PicEntry {
+                        shape_id: crate::abi::SYNTH_SHAPE_TYPED_ARRAY,
+                        aux_u32: 0,
+                        slot: 0,
+                        kind_epoch: crate::abi::PicEntry::pack_kind_epoch(pk, 0),
+                    },
+                );
+            }
+        }
         if atom == vm.wk.length {
             return Ok(Value::from_f64(
                 crate::typed_array::typed_array_effective_len(vm, ta) as f64,

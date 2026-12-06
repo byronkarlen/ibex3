@@ -84,30 +84,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub needs_argc: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum CaptureSlot {
-    Binding(SymbolId),
-    TdzCell(SymbolId),
-    ArrowThis,
-    Synth(SynthId),
-}
-
-pub(crate) fn capture_slots(analysis: &Analysis<'_>, id: u16) -> Vec<CaptureSlot> {
-    let mut slots = Vec::new();
-    for &symbol in &analysis.upvalues[id as usize] {
-        slots.push(CaptureSlot::Binding(symbol));
-        if analysis.is_cell(symbol) && analysis.needs_tdz(symbol) {
-            slots.push(CaptureSlot::TdzCell(symbol));
-        }
-    }
-    if analysis.facts.arrow_this[id as usize] {
-        slots.push(CaptureSlot::ArrowThis);
-    }
-    for &synth in &analysis.synth_upvalues[id as usize] {
-        slots.push(CaptureSlot::Synth(synth));
-    }
-    slots
-}
+use crate::spill::CaptureSlot;
 
 impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     pub fn new(
@@ -437,7 +414,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 num_regs: self.max_regs.max(1),
                 num_params: self.num_params,
                 num_ics: self.num_ics,
-                num_upvalues: capture_slots(self.analysis, self.id).len() as u16,
+                num_upvalues: crate::spill::closure_upval_layout(self.analysis, self.id)
+                    .vm_upval_count() as u16,
                 flags: fn_flags,
                 code,
                 handlers,
@@ -1136,8 +1114,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         } else {
             None
         };
-        let slots = capture_slots(self.analysis, id);
-        let count = slots.len();
+        let layout = crate::spill::closure_upval_layout(self.analysis, id);
         let [a, b] = (self.fn_base + id).to_le_bytes();
         let resolve_slot = |this: &mut Self, slot: CaptureSlot| -> Result<(u8, u16)> {
             let m = this.mark();
@@ -1193,16 +1170,36 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             };
             Ok((reg, m))
         };
-        if count == 1 {
-            let (uv0, m) = resolve_slot(self, slots[0])?;
-            self.emit(Opcode::NewClosure1, &[dst, a, b, uv0]);
-            self.release(m);
+        let pack_reg = if !layout.packed.is_empty() {
+            let pack = self.alloc()?;
+            self.emit_u16(Opcode::NewArray, pack, 0);
+            for slot in layout.packed {
+                let (uv, m) = resolve_slot(self, slot)?;
+                self.emit(Opcode::ArrayPush, &[pack, uv]);
+                self.release(m);
+            }
+            Some(pack)
         } else {
-            self.emit(Opcode::NewClosure, &[dst, a, b, count as u8]);
-            for (index, slot) in slots.into_iter().enumerate() {
+            None
+        };
+        let total = layout.direct.len() + usize::from(pack_reg.is_some());
+        if total == 1 {
+            if let Some(pack) = pack_reg {
+                self.emit(Opcode::NewClosure1, &[dst, a, b, pack]);
+            } else {
+                let (uv0, m) = resolve_slot(self, layout.direct[0])?;
+                self.emit(Opcode::NewClosure1, &[dst, a, b, uv0]);
+                self.release(m);
+            }
+        } else {
+            self.emit(Opcode::NewClosure, &[dst, a, b, total as u8]);
+            for (index, slot) in layout.direct.into_iter().enumerate() {
                 let (uv, m) = resolve_slot(self, slot)?;
                 self.emit(Opcode::SetClosureUpval, &[dst, index as u8, uv]);
                 self.release(m);
+            }
+            if let Some(pack) = pack_reg {
+                self.emit(Opcode::SetClosureUpval, &[dst, (total - 1) as u8, pack]);
             }
         }
         if let Some(symbol) = self_binding {

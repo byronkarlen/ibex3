@@ -502,7 +502,9 @@ pub unsafe extern "C" fn ibex_slow_array_push(
 pub unsafe extern "C" fn ibex_slow_get_length(state: *mut VmState, obj_raw: u64) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     vm.slow_stats.get_length += 1;
-    get_prop_by_atom(vm, Value(obj_raw), vm.wk.length).raw()
+    let ov = Value(obj_raw);
+    crate::es2024_wave2::cache_obj_len_shape(vm, ov);
+    get_prop_by_atom(vm, ov, vm.wk.length).raw()
 }
 
 #[unsafe(no_mangle)]

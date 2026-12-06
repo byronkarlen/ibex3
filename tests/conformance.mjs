@@ -239,6 +239,50 @@ const asyncRest2 = async function(first, ...r) { return first + ":" + r.length; 
 Promise.all([asyncRest("a", "b", "c"), asyncRest2("x", 1, 2)]).then(([r1, r2]) => {
   console.log(subRes, uRes, gOut, apRes, powRes, dvRes, bSum, mt, r1, r2);
 });` },
+  { name: 'wave6-getters-iter-coll-strings-upval-pack', src: `
+class NodeWrap {
+  constructor(v) { this._v = v; }
+  get node() { return this._v * 2; }
+  get boom() { throw new Error("gerr:" + this._v); }
+}
+const nw = new NodeWrap(7);
+let gsum = 0;
+for (let i = 0; i < 6; i++) gsum += nw.node;
+let caught = "";
+try { void nw.boom; } catch (e) { caught = e.message; }
+const ownG = Object.defineProperty({}, "x", { get() { return 41; }, enumerable: true });
+let og = 0; for (let i = 0; i < 4; i++) og += ownG.x;
+const u8 = new Uint8Array(new ArrayBuffer(20), 4, 12);
+let taSum = 0;
+for (let i = 0; i < 5; i++) taSum += u8.byteLength + u8.byteOffset + u8.buffer.byteLength;
+const wm = new WeakMap();
+const k1 = {}, k2 = {}; wm.set(k1, "v1"); wm.set(k2, "v2");
+let wmRes = "";
+for (let i = 0; i < 4; i++) wmRes = wm.get(k1) + ":" + wm.get(k2) + ":" + wm.get({}) + ":" + wm.get(42);
+const m = new Map();
+for (let i = 0; i < 12; i++) m.set("k" + i, i);
+m.set(-0, "zero"); m.set(NaN, "nan"); m.set("k3", 99);
+const me = []; for (const [k, v] of m.entries()) if (k === "k3" || k === 0 || Number.isNaN(k)) me.push(String(k) + "=" + v);
+const s = new Set(["a", "b", "c", "d", "e"]); s.add("f"); s.add("a");
+const aTags = [][Symbol.iterator]()[Symbol.toStringTag] + "|" + m.keys()[Symbol.toStringTag] + "|" + s.values()[Symbol.toStringTag];
+const arr = []; arr.push("a"); arr.push("b", "c", "d", "e", "f");
+const incRes = [arr.includes("d"), arr.includes("z"), arr.indexOf("e"), [NaN].includes(NaN), [NaN].indexOf(NaN)].join(",");
+arr.length = 3;
+const long1 = "0123456789".repeat(10);
+const long2 = ("αβγδ" + "0123456789").repeat(8);
+const strRes = [
+  long1.indexOf("456", 10), long1.includes("789", 95),
+  long1.slice(5, 80).length, long1.substring(80, 5).length,
+  long2.slice(2, 80).length, long2.substring(80, 2).charAt(0),
+  "ab".repeat(4), parseInt("  -0x2a", 0), Object.is(parseInt("-0"), -0),
+  Object.getPrototypeOf(Object.create(null)) === null
+].join(",");
+const bigBody = (() => {
+  ${Array.from({ length: 270 }, (_, i) => `let v${i} = ${i};`).join(' ')}
+  const f = () => { v0 += 5; v269 += 7; return v0 + v135 + v269; };
+  return f() + ":" + v0 + ":" + v269;
+})();
+console.log(gsum, caught, og, taSum, wmRes, me.join(";"), s.size, aTags, incRes, arr.join(""), strRes, bigBody);` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

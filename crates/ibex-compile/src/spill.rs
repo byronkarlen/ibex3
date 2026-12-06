@@ -18,22 +18,100 @@ use oxc_semantic::SymbolId;
 
 use crate::{
     CompileError, Result,
-    lower::{CaptureSlot, Lower, capture_slots},
+    lower::Lower,
     scope::{Analysis, SynthId, Unit},
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum CaptureSlot {
+    Binding(SymbolId),
+    TdzCell(SymbolId),
+    ArrowThis,
+    Synth(SynthId),
+}
+
+pub(crate) fn capture_slots(analysis: &Analysis<'_>, id: u16) -> Vec<CaptureSlot> {
+    let mut slots = Vec::new();
+    for &symbol in &analysis.upvalues[id as usize] {
+        slots.push(CaptureSlot::Binding(symbol));
+        if analysis.is_cell(symbol) && analysis.needs_tdz(symbol) {
+            slots.push(CaptureSlot::TdzCell(symbol));
+        }
+    }
+    if analysis.facts.arrow_this[id as usize] {
+        slots.push(CaptureSlot::ArrowThis);
+    }
+    for &synth in &analysis.synth_upvalues[id as usize] {
+        slots.push(CaptureSlot::Synth(synth));
+    }
+    slots
+}
+
 pub(crate) const MAX_FIXED_REGS: u16 = 180;
+
+#[derive(Clone, Copy)]
+pub(crate) enum SpillLoc {
+    Local(u32),
+    UpvalPack(u32),
+}
+
+impl From<u32> for SpillLoc {
+    #[inline]
+    fn from(slot: u32) -> Self {
+        Self::Local(slot)
+    }
+}
+
+pub(crate) struct UpvalLayout {
+    pub direct: Vec<CaptureSlot>,
+    pub packed: Vec<CaptureSlot>,
+}
+
+impl UpvalLayout {
+    #[inline]
+    pub fn vm_upval_count(&self) -> usize {
+        self.direct.len() + usize::from(!self.packed.is_empty())
+    }
+}
+
+/// Split closure capture slots into direct VM upvalues (`<= 255`) and an optional packed
+/// JS-Array upvalue when a closure (e.g. top-level `await` driver on a large bundle)
+/// captures more than 255 bindings.
+pub(crate) fn closure_upval_layout(analysis: &Analysis<'_>, id: u16) -> UpvalLayout {
+    let slots = capture_slots(analysis, id);
+    if slots.len() <= 255 {
+        return UpvalLayout {
+            direct: slots,
+            packed: Vec::new(),
+        };
+    }
+    let mut direct = Vec::new();
+    let mut packed = Vec::new();
+    for slot in slots {
+        let must_be_direct = matches!(
+            slot,
+            CaptureSlot::Synth(s) if synth_must_stay_in_reg(s) && analysis.is_synth_cell(s)
+        );
+        if must_be_direct {
+            direct.push(slot);
+        } else {
+            packed.push(slot);
+        }
+    }
+    UpvalLayout { direct, packed }
+}
 
 #[derive(Default)]
 pub(crate) struct FrameSpill {
     pub array_reg: Option<u8>,
+    pub upval_pack_reg: Option<u8>,
     pub next_slot: u32,
     pub locals: HashMap<SymbolId, u32>,
     pub tdz: HashMap<SymbolId, u32>,
-    pub upvalues: HashMap<SymbolId, u32>,
-    pub tdz_upvalues: HashMap<SymbolId, u32>,
+    pub upvalues: HashMap<SymbolId, SpillLoc>,
+    pub tdz_upvalues: HashMap<SymbolId, SpillLoc>,
     pub synths: HashMap<SynthId, u32>,
-    pub synth_upvalues: HashMap<SynthId, u32>,
+    pub synth_upvalues: HashMap<SynthId, SpillLoc>,
 }
 
 impl FrameSpill {
@@ -45,27 +123,30 @@ impl FrameSpill {
     }
 
     #[inline]
-    pub fn binding_slot(&self, symbol: SymbolId) -> Option<u32> {
+    pub fn binding_slot(&self, symbol: SymbolId) -> Option<SpillLoc> {
         self.locals
             .get(&symbol)
-            .or_else(|| self.upvalues.get(&symbol))
             .copied()
+            .map(SpillLoc::Local)
+            .or_else(|| self.upvalues.get(&symbol).copied())
     }
 
     #[inline]
-    pub fn tdz_slot(&self, symbol: SymbolId) -> Option<u32> {
+    pub fn tdz_slot(&self, symbol: SymbolId) -> Option<SpillLoc> {
         self.tdz
             .get(&symbol)
-            .or_else(|| self.tdz_upvalues.get(&symbol))
             .copied()
+            .map(SpillLoc::Local)
+            .or_else(|| self.tdz_upvalues.get(&symbol).copied())
     }
 
     #[inline]
-    pub fn synth_slot(&self, synth: SynthId) -> Option<u32> {
+    pub fn synth_slot(&self, synth: SynthId) -> Option<SpillLoc> {
         self.synths
             .get(&synth)
-            .or_else(|| self.synth_upvalues.get(&synth))
             .copied()
+            .map(SpillLoc::Local)
+            .or_else(|| self.synth_upvalues.get(&synth).copied())
     }
 }
 
@@ -235,9 +316,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let analysis = self.analysis;
         let owned_synths = &analysis.owned_synths_by_fn[id as usize];
         let owned_syms = &analysis.owned_by_fn[id as usize];
-        let slots = capture_slots(analysis, id);
-        if slots.len() > 255 {
-            return Err(CompileError::new("more than 255 closure upvalues"));
+        let layout = closure_upval_layout(analysis, id);
+        if layout.vm_upval_count() > 255 {
+            return Err(CompileError::new("more than 255 unboxed closure upvalues"));
         }
         let owned_sym_regs: usize = owned_syms
             .iter()
@@ -253,7 +334,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             + owned_synths.len()
             + usize::from(has_rest)
             + usize::from(has_raw_args)
-            + slots.len();
+            + layout.direct.len()
+            + usize::from(!layout.packed.is_empty());
         // Capture incoming frame arguments at instruction 0 BEFORE any local/spill init writes
         // to registers >= num_params (which would clobber extra args when argc > num_params).
         if has_raw_args {
@@ -330,7 +412,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 }
             }
         }
-        for (index, slot) in slots.into_iter().enumerate() {
+        let direct_len = layout.direct.len();
+        for (index, slot) in layout.direct.into_iter().enumerate() {
             let spill_uv = self.frame_spill.array_reg.is_some()
                 && self.next_reg + 4 >= MAX_FIXED_REGS
                 && match slot {
@@ -347,13 +430,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.release(mark);
                 match slot {
                     CaptureSlot::Binding(symbol) => {
-                        self.frame_spill.upvalues.insert(symbol, s);
+                        self.frame_spill.upvalues.insert(symbol, SpillLoc::Local(s));
                     }
                     CaptureSlot::TdzCell(symbol) => {
-                        self.frame_spill.tdz_upvalues.insert(symbol, s);
+                        self.frame_spill.tdz_upvalues.insert(symbol, SpillLoc::Local(s));
                     }
                     CaptureSlot::Synth(synth) => {
-                        self.frame_spill.synth_upvalues.insert(synth, s);
+                        self.frame_spill.synth_upvalues.insert(synth, SpillLoc::Local(s));
                     }
                     CaptureSlot::ArrowThis => unreachable!(),
                 }
@@ -376,14 +459,53 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 }
             }
         }
+        if !layout.packed.is_empty() {
+            let pack_reg = self.alloc()?;
+            self.emit(Opcode::GetUpval, &[pack_reg, direct_len as u8]);
+            self.frame_spill.upval_pack_reg = Some(pack_reg);
+            for (pack_idx, slot) in layout.packed.into_iter().enumerate() {
+                let loc = SpillLoc::UpvalPack(pack_idx as u32);
+                match slot {
+                    CaptureSlot::ArrowThis => {
+                        let reg = self.alloc()?;
+                        self.read_frame_spill(reg, loc)?;
+                        self.this_upvalue = Some(reg);
+                    }
+                    CaptureSlot::Synth(synth) if synth_must_stay_in_reg(synth) => {
+                        let reg = self.alloc()?;
+                        self.read_frame_spill(reg, loc)?;
+                        self.synth_upvalues.insert(synth, reg);
+                    }
+                    CaptureSlot::Binding(symbol) => {
+                        self.frame_spill.upvalues.insert(symbol, loc);
+                    }
+                    CaptureSlot::TdzCell(symbol) => {
+                        self.frame_spill.tdz_upvalues.insert(symbol, loc);
+                    }
+                    CaptureSlot::Synth(synth) => {
+                        self.frame_spill.synth_upvalues.insert(synth, loc);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
-    pub(crate) fn read_frame_spill(&mut self, dst: u8, slot: u32) -> Result<()> {
-        let arr = self
-            .frame_spill
-            .array_reg
-            .ok_or_else(|| CompileError::new("missing frame spill array"))?;
+    pub(crate) fn read_frame_spill(&mut self, dst: u8, loc: impl Into<SpillLoc>) -> Result<()> {
+        let (arr, slot) = match loc.into() {
+            SpillLoc::Local(s) => (
+                self.frame_spill
+                    .array_reg
+                    .ok_or_else(|| CompileError::new("missing frame spill array"))?,
+                s,
+            ),
+            SpillLoc::UpvalPack(s) => (
+                self.frame_spill
+                    .upval_pack_reg
+                    .ok_or_else(|| CompileError::new("missing upvalue pack array"))?,
+                s,
+            ),
+        };
         let mark = self.mark();
         let idx = self.alloc()?;
         self.number(idx, slot as f64)?;
@@ -392,7 +514,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(())
     }
 
-    pub(crate) fn write_frame_spill(&mut self, slot: u32, value: u8) -> Result<()> {
+    pub(crate) fn write_frame_spill(&mut self, loc: impl Into<SpillLoc>, value: u8) -> Result<()> {
+        let SpillLoc::Local(slot) = loc.into() else {
+            return Err(CompileError::new("cannot write to read-only packed upvalue slot"));
+        };
         let arr = self
             .frame_spill
             .array_reg
@@ -477,7 +602,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         &mut self,
         dst: u8,
         symbol: SymbolId,
-        slot: u32,
+        slot: SpillLoc,
         name: &str,
     ) -> Result<()> {
         self.check_tdz(symbol, name)?;
@@ -503,7 +628,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     pub(crate) fn store_spilled_binding(
         &mut self,
         symbol: SymbolId,
-        slot: u32,
+        slot: SpillLoc,
         value: u8,
     ) -> Result<()> {
         let boxed = self.is_array_boxed(symbol);
@@ -525,7 +650,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(())
     }
 
-    pub(crate) fn mark_initialized_spilled(&mut self, symbol: SymbolId, tdz_slot: u32) -> Result<()> {
+    pub(crate) fn mark_initialized_spilled(&mut self, symbol: SymbolId, tdz_slot: SpillLoc) -> Result<()> {
         let mark = self.mark();
         let boxed = self.is_array_boxed(symbol);
         if self.analysis.is_cell(symbol) {
@@ -546,7 +671,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     pub(crate) fn check_tdz_spilled(
         &mut self,
         symbol: SymbolId,
-        tdz_slot: u32,
+        tdz_slot: SpillLoc,
         name: &str,
     ) -> Result<()> {
         let ok = self.ir.label();

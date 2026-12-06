@@ -14,6 +14,7 @@ eval = ["dep:ibex-compile"]
 inspect = ["dep:ibex-inspect"]
 intl = ["ibex-vm/intl"]
 web-core = ["dep:ibex-web-core"]
+web = ["web-core", "ibex-web-core/web-fetch"]
 
 [dependencies]
 ibex-value = { path = "../ibex-value" }

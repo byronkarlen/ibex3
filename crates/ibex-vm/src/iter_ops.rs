@@ -180,19 +180,22 @@ pub fn init_iterator_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
 /// with the ES2024 `@@toStringTag` property (`"Array Iterator"`, `"String Iterator"`, etc.).
 fn ensure_kind_iter_proto(vm: &mut Vm, kind: IterKind) -> Result<(HeapPtr32, u32), OutOfMemory> {
     let (base, shape_id) = ensure_iter_proto_and_shape(vm)?;
-    let (existing, tag): (HeapPtr32, &[u8]) = match kind {
+    let (existing, tag, slot_idx): (HeapPtr32, &[u8], Option<usize>) = match kind {
         IterKind::ArrayValues | IterKind::ArrayKeys | IterKind::ArrayEntries => {
-            (vm.roots.intrinsics.array_iter_proto, b"Array Iterator")
+            (vm.roots.intrinsics.array_iter_proto, b"Array Iterator", Some(0))
         }
-        IterKind::StringChars => (vm.roots.intrinsics.string_iter_proto, b"String Iterator"),
+        IterKind::StringChars => (vm.roots.intrinsics.string_iter_proto, b"String Iterator", None),
         IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries => {
-            (vm.roots.intrinsics.map_iter_proto, b"Map Iterator")
+            (vm.roots.intrinsics.map_iter_proto, b"Map Iterator", Some(1))
         }
         IterKind::SetValues | IterKind::SetEntries => {
-            (vm.roots.intrinsics.set_iter_proto, b"Set Iterator")
+            (vm.roots.intrinsics.set_iter_proto, b"Set Iterator", Some(2))
         }
     };
     if !existing.is_null() {
+        if let Some(si) = slot_idx {
+            vm.state.iter_protos[si] = existing;
+        }
         return Ok((existing, shape_id));
     }
     let sub = alloc_object_with_proto(vm, base, 2)?;
@@ -227,6 +230,9 @@ fn ensure_kind_iter_proto(vm: &mut Vm, kind: IterKind) -> Result<(HeapPtr32, u32
         }
     }
     vm.pop_roots(r_sub);
+    if let Some(si) = slot_idx {
+        vm.state.iter_protos[si] = sub_live;
+    }
     Ok((sub_live, shape_id))
 }
 

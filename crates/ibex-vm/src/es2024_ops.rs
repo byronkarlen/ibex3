@@ -214,6 +214,10 @@ pub fn box_primitive(vm: &mut Vm, val: Value) -> Result<Value, Value> {
         vm.pop_roots(saved);
         vm.make_range_error("Out of memory")
     })?;
+    if proto.is_null() && vm.state.null_proto_shape_id == 0 {
+        vm.state.null_proto_shape_id =
+            unsafe { (*(vm.heap.ptr_to_raw(obj) as *const ibex_heap::ObjectCell)).header.extra };
+    }
     let r_obj = vm.push_root(Value::from_object(obj));
     let a_prim = vm.roots.atoms.intern_internal(PRIM_VALUE_KEY);
     let prim_live = vm.root_at(saved);
@@ -367,6 +371,10 @@ pub fn builtin_object_create(
         vm.pop_roots(saved);
         vm.make_range_error("Out of memory")
     })?;
+    if proto.is_null() && vm.state.null_proto_shape_id == 0 {
+        vm.state.null_proto_shape_id =
+            unsafe { (*(vm.heap.ptr_to_raw(obj) as *const ibex_heap::ObjectCell)).header.extra };
+    }
     let r_obj = vm.push_root(Value::from_object(obj));
     let pv = vm.root_at(saved);
     if !pv.is_undefined() {

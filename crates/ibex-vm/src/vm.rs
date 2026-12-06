@@ -145,7 +145,7 @@ pub struct Vm {
     pub state: Box<VmState>,
     pub by_val_get: Box<[ByValEntry; 256]>,
     pub by_val_put: Box<[ByValEntry; 256]>,
-    pub mega_get: Box<[crate::abi::MegaGetEntry; 256]>,
+    pub mega_get: Box<[crate::abi::MegaGetEntry; 1024]>,
     pub priv_brand_cache: Box<[crate::abi::PrivBrandEntry; 64]>,
     pub obj_to_str_atoms: [u32; 8],
     pub modules: Vec<LoadedModule>,
@@ -230,7 +230,7 @@ impl Vm {
 
         let mut by_val_get = Box::new([ByValEntry::default(); 256]);
         let mut by_val_put = Box::new([ByValEntry::default(); 256]);
-        let mut mega_get = Box::new([crate::abi::MegaGetEntry::default(); 256]);
+        let mut mega_get = Box::new([crate::abi::MegaGetEntry::default(); 1024]);
         let mut priv_brand_cache = Box::new([crate::abi::PrivBrandEntry::default(); 64]);
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
         let ascii_chars_ptr = ascii_chars.as_ptr();
@@ -299,6 +299,14 @@ impl Vm {
             iter_result_shape: 0,
             promise_proto: HeapPtr32::NULL,
             priv_brand_cache: priv_brand_cache.as_mut_ptr(),
+            iter_protos: [HeapPtr32::NULL; 3],
+            array_buffer_proto: HeapPtr32::NULL,
+            weakmap_proto: HeapPtr32::NULL,
+            empty_str: HeapPtr32::NULL,
+            null_proto_shape_id: 0,
+            pad2: 0,
+            obj_len_shapes: [0; 4],
+            obj_len_slots: [0; 4],
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -548,6 +556,11 @@ impl Vm {
             if (self.state.proto_epoch >> 24) != (self.shapes.proto_epoch >> 24) {
                 self.invalidate_all_pics();
             }
+            self.state.iter_protos = [
+                self.roots.intrinsics.array_iter_proto,
+                self.roots.intrinsics.map_iter_proto,
+                self.roots.intrinsics.set_iter_proto,
+            ];
             self.state.proto_epoch = self.shapes.proto_epoch;
         }
     }
@@ -577,6 +590,14 @@ impl Vm {
         self.state.set_proto = self.roots.intrinsics.set_proto;
         self.state.regexp_proto = self.roots.intrinsics.regexp_proto;
         self.state.promise_proto = self.roots.intrinsics.promise_proto;
+        self.state.array_buffer_proto = self.roots.intrinsics.array_buffer_proto;
+        self.state.weakmap_proto = self.roots.intrinsics.weakmap_proto;
+        self.state.iter_protos = [
+            self.roots.intrinsics.array_iter_proto,
+            self.roots.intrinsics.map_iter_proto,
+            self.roots.intrinsics.set_iter_proto,
+        ];
+        self.state.empty_str = self.roots.empty_str;
         if self.state.status == DISPATCH_THROW {
             self.state.exception = self.roots.pending_exception;
         }
@@ -622,12 +643,12 @@ impl Vm {
         self.roots.atoms.try_intern(&mut self.heap, s)
     }
 
-    /// Populate the 256-entry megamorphic `GetById` cache from a resolved `PicEntry`.
+    /// Populate the 1024-entry megamorphic `GetById` cache from a resolved `PicEntry`.
     #[inline]
     pub(crate) fn record_mega_get(&mut self, mod_str_id: u32, e: crate::abi::PicEntry) {
         if e.shape_id != 0 && (e.shape_id < 0xffffff00 || e.shape_id == crate::abi::SYNTH_SHAPE_STRING) {
             let mkey = (self.state.cur_module_id << 16) | mod_str_id;
-            let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 255;
+            let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023;
             self.mega_get[h as usize] = crate::abi::MegaGetEntry {
                 shape_id: e.shape_id,
                 mod_key: mkey,
