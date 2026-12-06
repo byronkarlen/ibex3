@@ -522,14 +522,16 @@ mod tests {
         let mut ept = ExternalPointerTable::new();
         let mut buf = [1u8, 2, 3, 4, 5, 6, 7, 8];
         let mut buf2 = [9u8; 4];
-        let h = ept.set_gc_entry(0, buf.as_mut_ptr(), buf.len(), EPT_KIND_BUFFER);
+        let buf_ptr = buf.as_mut_ptr();
+        let buf2_ptr = buf2.as_mut_ptr();
+        let h = ept.set_gc_entry(0, buf_ptr, buf.len(), EPT_KIND_BUFFER);
         assert_ne!(h, 0);
         assert_eq!(ept.resolve(0, EPT_KIND_BUFFER), None);
         assert_eq!(ept.resolve(1, EPT_KIND_BUFFER), None); // gen 0 is invalid
         assert_eq!(ept.resolve(h + 1, EPT_KIND_BUFFER), None); // OOB index
         assert_eq!(ept.resolve(h, EPT_KIND_STRING), None);
-        assert_eq!(ept.resolve(h, EPT_KIND_BUFFER), Some((buf.as_ptr(), 8)));
-        assert_eq!(ept.resolve_buffer_rw(h), Some((buf.as_mut_ptr(), 8)));
+        assert_eq!(ept.resolve(h, EPT_KIND_BUFFER), Some((buf_ptr as *const u8, 8)));
+        assert_eq!(ept.resolve_buffer_rw(h), Some((buf_ptr, 8)));
         unsafe {
             assert_eq!(
                 ept.resolve_subslice(h, EPT_KIND_BUFFER, 2, 4),
@@ -541,21 +543,21 @@ mod tests {
         ept.clear_gc_entry(0);
         assert_eq!(ept.resolve(h, EPT_KIND_BUFFER), None);
         // Recycling slot 0 MUST assign a new generation so stale handle `h` never resolves!
-        let h2 = ept.set_gc_entry(0, buf2.as_mut_ptr(), buf2.len(), EPT_KIND_BUFFER);
+        let h2 = ept.set_gc_entry(0, buf2_ptr, buf2.len(), EPT_KIND_BUFFER);
         assert_ne!(h, h2);
         assert_eq!(ept.resolve(h, EPT_KIND_BUFFER), None);
-        assert_eq!(ept.resolve(h2, EPT_KIND_BUFFER), Some((buf2.as_ptr(), 4)));
+        assert_eq!(ept.resolve(h2, EPT_KIND_BUFFER), Some((buf2_ptr as *const u8, 4)));
 
-        let ah = ept.push_arena_entry(buf.as_ptr(), 4, EPT_KIND_STRING);
-        let bh = ept.push_borrowed_arena_entry(buf2.as_ptr(), 4, EPT_KIND_STRING);
+        let ah = ept.push_arena_entry(buf_ptr as *const u8, 4, EPT_KIND_STRING);
+        let bh = ept.push_borrowed_arena_entry(buf2_ptr as *const u8, 4, EPT_KIND_STRING);
         assert!((ah & EPT_ARENA_BIT) != 0 && (bh & EPT_ARENA_BIT) != 0);
-        assert_eq!(ept.resolve(ah, EPT_KIND_STRING), Some((buf.as_ptr(), 4)));
-        assert_eq!(ept.resolve(bh, EPT_KIND_STRING), Some((buf2.as_ptr(), 4)));
+        assert_eq!(ept.resolve(ah, EPT_KIND_STRING), Some((buf_ptr as *const u8, 4)));
+        assert_eq!(ept.resolve(bh, EPT_KIND_STRING), Some((buf2_ptr as *const u8, 4)));
         assert_eq!(ept.resolve(ah, EPT_KIND_BUFFER), None);
         // Evacuating GC clears borrowed entries while preserving owned HostArena entries.
         ept.clear_borrowed_arena();
         assert_eq!(ept.resolve(bh, EPT_KIND_STRING), None);
-        assert_eq!(ept.resolve(ah, EPT_KIND_STRING), Some((buf.as_ptr(), 4)));
+        assert_eq!(ept.resolve(ah, EPT_KIND_STRING), Some((buf_ptr as *const u8, 4)));
         ept.clear_arena();
         assert_eq!(ept.resolve(ah, EPT_KIND_STRING), None);
     }

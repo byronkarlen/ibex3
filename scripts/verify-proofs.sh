@@ -17,13 +17,15 @@ cd "$ROOT"
 
 WRITE_JSON=1
 ALLOW_DIRTY=0
-MIN_VERUS_OBLIGATIONS=200
+CHECK_LEDGER=0
+MIN_VERUS_OBLIGATIONS=270
 
 for arg in "$@"; do
     case "$arg" in
         --no-write) WRITE_JSON=0 ;;
         --allow-dirty) ALLOW_DIRTY=1 ;;
-        *) echo "usage: $0 [--no-write] [--allow-dirty]" >&2; exit 2 ;;
+        --check-ledger) CHECK_LEDGER=1 ;;
+        *) echo "usage: $0 [--no-write] [--allow-dirty] [--check-ledger]" >&2; exit 2 ;;
     esac
 done
 
@@ -137,10 +139,17 @@ fi
 echo "[verify-proofs] PASS: Z3 QF_FPBV ($Z3_UNSAT_COUNT/5 theorems unsat)"
 
 # 3. Verus comment-stripped static zero-cheat audit + verification of formal/verus/lib.rs
-#    (auditing both formal/verus/*.rs and the directly-verified shared production cores).
+#    (auditing both formal/verus/*.rs and all 5 directly-verified shared production cores).
 echo ""
-echo "[verify-proofs] (3/3) Auditing and verifying Verus suite (formal/verus/lib.rs + shared production cores)..."
-VERUS_CHEAT_COUNT="$(python3 - "$ROOT"/formal/verus/*.rs "$ROOT/crates/ibex-heap/src/ept_core.rs" "$ROOT/crates/ibex-bc/src/verify_core.rs" <<'PY'
+echo "[verify-proofs] (3/3) Auditing and verifying Verus suite (formal/verus/lib.rs + 5 shared production cores)..."
+SHARED_CORES=(
+    "$ROOT/crates/ibex-value/src/value_core.rs"
+    "$ROOT/crates/ibex-heap/src/ept_core.rs"
+    "$ROOT/crates/ibex-bc/src/verify_core.rs"
+    "$ROOT/crates/ibex-compile/src/package_policy_core.rs"
+    "$ROOT/crates/ibex-vm/src/cap_table_core.rs"
+)
+VERUS_CHEAT_COUNT="$(python3 - "$ROOT"/formal/verus/*.rs "${SHARED_CORES[@]}" <<'PY'
 import pathlib, re, sys
 
 def strip_comments(src: str) -> str:
@@ -250,8 +259,11 @@ if [ "$WRITE_JSON" -eq 1 ]; then
         "formal/verus/safe_api_rooting_proofs.rs"
       ],
       "shared_production_cores": [
+        "crates/ibex-value/src/value_core.rs",
         "crates/ibex-heap/src/ept_core.rs",
-        "crates/ibex-bc/src/verify_core.rs"
+        "crates/ibex-bc/src/verify_core.rs",
+        "crates/ibex-compile/src/package_policy_core.rs",
+        "crates/ibex-vm/src/cap_table_core.rs"
       ]
     }
   },
@@ -270,6 +282,84 @@ if [ "$WRITE_JSON" -eq 1 ]; then
 EOF
     echo ""
     echo "[verify-proofs] Wrote $ROOT/VERIFICATION.json (git_sha=$GIT_SHA)"
+fi
+
+if [ "$CHECK_LEDGER" -eq 1 ]; then
+    echo ""
+    echo "[verify-proofs] Checking committed VERIFICATION.json consistency against live prover run..."
+    python3 - "$ROOT/VERIFICATION.json" "$ROOT" "$LEAN_THEOREM_COUNT" "$Z3_UNSAT_COUNT" "$VERUS_VERIFIED" "$VERUS_VERSION" "$Z3_VERSION" <<'PY'
+import json, pathlib, re, sys
+
+ledger_path = pathlib.Path(sys.argv[1])
+root = pathlib.Path(sys.argv[2])
+live_lean = int(sys.argv[3])
+live_z3 = int(sys.argv[4])
+live_verus = int(sys.argv[5])
+live_verus_ver = sys.argv[6]
+live_z3_ver = sys.argv[7]
+
+if not ledger_path.is_file():
+    sys.stderr.write("[verify-proofs] FAIL: VERIFICATION.json missing\n")
+    sys.exit(1)
+
+data = json.loads(ledger_path.read_text(encoding="utf-8"))
+errors = []
+
+if data.get("schema_version") != 1:
+    errors.append(f"unexpected schema_version={data.get('schema_version')}")
+if data.get("dirty_files_at_generation") != 0:
+    errors.append(f"VERIFICATION.json generated from dirty tree ({data.get('dirty_files_at_generation')})")
+
+# Prover version alignment (cross-platform: Lean checks version number from formal/lean-toolchain).
+toolchain = (root / "formal" / "lean-toolchain").read_text(encoding="utf-8").strip()
+m_ver = re.search(r"v(\d+\.\d+\.\d+)", toolchain)
+provers = data.get("provers", {})
+if m_ver and f"version {m_ver.group(1)}" not in str(provers.get("lean4", "")):
+    errors.append(f"provers.lean4 ({provers.get('lean4')!r}) does not match formal/lean-toolchain ({toolchain!r})")
+if provers.get("verus") != live_verus_ver:
+    errors.append(f"provers.verus ({provers.get('verus')!r}) != live ({live_verus_ver!r})")
+if provers.get("z3") != live_z3_ver:
+    errors.append(f"provers.z3 ({provers.get('z3')!r}) != live ({live_z3_ver!r})")
+
+res = data.get("results", {})
+lean = res.get("lean4", {})
+if lean.get("status") != "passed" or lean.get("sorry_count") != 0 or lean.get("unexpected_axioms") != 0:
+    errors.append(f"lean4 ledger status/axioms invalid: {lean}")
+if live_lean < int(lean.get("audited_headline_theorems", 0)):
+    errors.append(f"live Lean theorems ({live_lean}) < ledger ({lean.get('audited_headline_theorems')})")
+if int(lean.get("audited_headline_theorems", 0)) != live_lean:
+    errors.append(f"ledger Lean theorems ({lean.get('audited_headline_theorems')}) != live ({live_lean}) — refresh VERIFICATION.json")
+
+z3 = res.get("z3_qf_fpbv", {})
+if z3.get("status") != "passed" or int(z3.get("unsat_theorems", 0)) != live_z3:
+    errors.append(f"z3 ledger mismatch: {z3} vs live={live_z3}")
+
+verus = res.get("verus", {})
+if verus.get("status") != "passed" or verus.get("errors") != 0 or verus.get("assume_or_admit_or_external_body") != 0:
+    errors.append(f"verus ledger status/cheats invalid: {verus}")
+if int(verus.get("verified_obligations", 0)) != live_verus:
+    errors.append(f"ledger Verus obligations ({verus.get('verified_obligations')}) != live ({live_verus}) — refresh VERIFICATION.json")
+
+for rel in list(verus.get("modules", [])) + list(verus.get("shared_production_cores", [])) + list(lean.get("modules", [])):
+    if not (root / rel).is_file():
+        errors.append(f"ledger references missing file: {rel}")
+
+expected_cores = {
+    "crates/ibex-value/src/value_core.rs",
+    "crates/ibex-heap/src/ept_core.rs",
+    "crates/ibex-bc/src/verify_core.rs",
+    "crates/ibex-compile/src/package_policy_core.rs",
+    "crates/ibex-vm/src/cap_table_core.rs",
+}
+if set(verus.get("shared_production_cores", [])) != expected_cores:
+    errors.append(f"ledger shared_production_cores mismatch: {verus.get('shared_production_cores')}")
+
+if errors:
+    for e in errors:
+        sys.stderr.write(f"[verify-proofs] LEDGER DRIFT: {e}\n")
+    sys.exit(1)
+print(f"[verify-proofs] PASS: VERIFICATION.json matches live provers (Lean={live_lean}, Z3={live_z3}, Verus={live_verus}, 5 shared cores)")
+PY
 fi
 
 echo ""

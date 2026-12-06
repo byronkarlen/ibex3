@@ -918,10 +918,15 @@ fn realm_template_selective_pic_pruning_and_shallow_global_shape() {
         }
     }
     // String.prototype.startsWith PIC (SYNTH_SHAPE_STRING) MUST stay warm across resets 1..9!
-    assert_eq!(
-        vm.slow_stats.get_id_non_obj, non_obj_after_turn0,
-        "SYNTH_SHAPE_STRING PIC must survive ShapeTable::rewind_to selective PIC pruning"
-    );
+    // Under IBEX_GC_STRESS=1, every allocation triggers a moving GC that intentionally advances
+    // `proto_epoch` and forces full IC invalidation on reset for relocation soundness, so only
+    // assert zero slow-path re-misses when GC stress is off.
+    if !vm.heap.gc_stress {
+        assert_eq!(
+            vm.slow_stats.get_id_non_obj, non_obj_after_turn0,
+            "SYNTH_SHAPE_STRING PIC must survive ShapeTable::rewind_to selective PIC pruning"
+        );
+    }
 }
 
 #[test]

@@ -25,6 +25,7 @@ mod modules;
 mod modules_bundle;
 mod object_rest;
 mod opt;
+pub mod package_policy_core;
 mod pattern;
 mod peephole;
 mod pool;

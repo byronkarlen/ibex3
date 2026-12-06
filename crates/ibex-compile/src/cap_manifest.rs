@@ -13,6 +13,10 @@ use ibex_bc::{
 
 use crate::{
     CompileError, Result, class::BUILTIN_HOST_CAP_RESOLVE, debug_info::LineIndex, ir::Ir,
+    package_policy_core::{
+        check_capability_decision, check_import_edge_decision,
+        check_relative_confinement_decision, is_relative_specifier_bytes,
+    },
     pool::Pools,
 };
 
@@ -38,11 +42,7 @@ pub struct PackagePolicy {
 /// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — relative-path package confinement
 #[inline]
 pub fn is_relative_specifier(specifier: &str) -> bool {
-    matches!(specifier, "." | "..")
-        || specifier.starts_with("./")
-        || specifier.starts_with("../")
-        || specifier.starts_with(".\\")
-        || specifier.starts_with("..\\")
+    is_relative_specifier_bytes(specifier.as_bytes())
 }
 
 impl PackagePolicy {
@@ -96,7 +96,10 @@ impl PackagePolicy {
         line: u32,
         col: u32,
     ) -> Result<()> {
-        if is_relative_specifier(raw_specifier) && importer_pkg != target_pkg {
+        if !check_relative_confinement_decision(
+            importer_pkg == target_pkg,
+            raw_specifier.as_bytes(),
+        ) {
             return Err(CompileError::new(format!(
                 "{file}:{line}:{col}: relative import {raw_specifier:?} escapes package {importer_pkg:?} into package {target_pkg:?}"
             )));
@@ -113,23 +116,27 @@ impl PackagePolicy {
         line: u32,
         col: u32,
     ) -> Result<()> {
-        if importer_pkg == target_pkg {
+        let same_package = importer_pkg == target_pkg;
+        let allowed = self.allowed_imports.get(importer_pkg);
+        let has_entry = allowed.is_some();
+        let target_allowed = allowed.is_some_and(|s| s.contains(target_pkg));
+        if check_import_edge_decision(
+            same_package,
+            has_entry,
+            target_allowed,
+            self.default_deny_imports,
+        ) {
             return Ok(());
         }
-        if let Some(allowed) = self.allowed_imports.get(importer_pkg) {
-            if allowed.contains(target_pkg) {
-                return Ok(());
-            }
-            return Err(CompileError::new(format!(
+        if has_entry {
+            Err(CompileError::new(format!(
                 "{file}:{line}:{col}: package {importer_pkg:?} is not allowed to import package {target_pkg:?}"
-            )));
-        }
-        if self.default_deny_imports {
-            return Err(CompileError::new(format!(
+            )))
+        } else {
+            Err(CompileError::new(format!(
                 "{file}:{line}:{col}: package {importer_pkg:?} has no declared import permission for package {target_pkg:?}"
-            )));
+            )))
         }
-        Ok(())
     }
 
     /// Check whether `package_id` is permitted to import virtual capability `cap_spec`.
@@ -141,20 +148,21 @@ impl PackagePolicy {
         line: u32,
         col: u32,
     ) -> Result<()> {
-        if let Some(allowed) = self.allowed_capabilities.get(package_id) {
-            if allowed.contains(cap_spec) {
-                return Ok(());
-            }
-            return Err(CompileError::new(format!(
+        let allowed = self.allowed_capabilities.get(package_id);
+        let has_entry = allowed.is_some();
+        let cap_allowed = allowed.is_some_and(|s| s.contains(cap_spec));
+        if check_capability_decision(has_entry, cap_allowed, self.default_deny_capabilities) {
+            return Ok(());
+        }
+        if has_entry {
+            Err(CompileError::new(format!(
                 "{file}:{line}:{col}: package {package_id:?} is not allowed to use capability {cap_spec:?}"
-            )));
-        }
-        if self.default_deny_capabilities {
-            return Err(CompileError::new(format!(
+            )))
+        } else {
+            Err(CompileError::new(format!(
                 "{file}:{line}:{col}: package {package_id:?} has no capability grant for {cap_spec:?}"
-            )));
+            )))
         }
-        Ok(())
     }
 }
 

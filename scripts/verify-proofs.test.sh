@@ -4,8 +4,10 @@
 
 set -euo pipefail
 
-python3 - <<'PY'
-import re
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+python3 - "$ROOT/VERIFICATION.json" <<'PY'
+import json, pathlib, re, sys
 
 def strip_comments(src: str) -> str:
     src = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), src, flags=re.S)
@@ -78,5 +80,26 @@ assert t == 1 and len(u) == 1, f"FAIL: mismatched bv_decide axiom escaped: {u}"
 t, s, u = audit_lean("'IbexFormal.qux' depends on axioms: [my_axiom, sorryAx]")
 assert t == 1 and s == 1 and "my_axiom" in u and "sorryAx" in u, f"FAIL: custom/sorry axiom escaped: {s}, {u}"
 
-print("[verify-proofs.test] PASS: all planted Verus cheats & custom Lean axioms rejected.")
+# Verify --check-ledger logic catches stale obligation counts, dirty-tree flags, and prover mismatch.
+ledger = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert ledger["dirty_files_at_generation"] == 0, "VERIFICATION.json must be stamped from a clean tree"
+assert ledger["results"]["verus"]["assume_or_admit_or_external_body"] == 0
+
+def check_ledger_mismatch(doc, live_verus, live_lean):
+    errs = []
+    if doc.get("dirty_files_at_generation") != 0:
+        errs.append("dirty")
+    if int(doc["results"]["verus"]["verified_obligations"]) != live_verus:
+        errs.append("verus_count")
+    if int(doc["results"]["lean4"]["audited_headline_theorems"]) != live_lean:
+        errs.append("lean_count")
+    return errs
+
+stale = json.loads(json.dumps(ledger))
+stale["dirty_files_at_generation"] = 1
+stale["results"]["verus"]["verified_obligations"] = 999999
+stale["results"]["lean4"]["audited_headline_theorems"] = 1
+assert set(check_ledger_mismatch(stale, ledger["results"]["verus"]["verified_obligations"], ledger["results"]["lean4"]["audited_headline_theorems"])) == {"dirty", "verus_count", "lean_count"}
+
+print("[verify-proofs.test] PASS: all planted Verus cheats, custom Lean axioms & ledger drift rejected.")
 PY

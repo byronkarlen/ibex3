@@ -1,8 +1,9 @@
 //! Verus verification of `ibex-compile` `PackagePolicy` (`T5(2)` supply-chain isolation).
 //!
-//! Mirrors `crates/ibex-compile/src/cap_manifest.rs` (`is_relative_specifier`,
-//! `check_relative_confinement`, `check_import_edge`, `check_capability`) over integer package
-//! and capability IDs + raw specifier byte slices, proving:
+//! Directly compiles and verifies the literal production
+//! `crates/ibex-compile/src/package_policy_core.rs` source file via `#[path]` (zero mirror copy of
+//! `is_relative_specifier_bytes`, `check_relative_confinement_decision`,
+//! `check_import_edge_decision`, or `check_capability_decision`), proving:
 //! 1. **Relative path confinement:** ANY relative specifier (`"."`, `".."`, `"./*"`, `"../*"`,
 //!    `".\\*"`, `"..\\*"`) across distinct packages (`importer != target`) is ALWAYS denied,
 //!    even when `allowed_imports` explicitly allows bare cross-package imports.
@@ -11,37 +12,16 @@
 //! 3. **Default-deny fail-closed capabilities:** when `default_deny_capabilities == true`, capability
 //!    grant `(pkg, cap)` succeeds iff `(pkg, cap)` is explicitly in `allowed_capabilities`.
 //!
-//! @ref LLP 0015#6-phased-execution-plan — Verus PackagePolicy T5(2) proof
+//! @ref LLP 0015#6-phased-execution-plan — single-source Verus PackagePolicy T5(2) proof
 
 use vstd::prelude::*;
 
+#[path = "../../crates/ibex-compile/src/package_policy_core.rs"]
+pub mod package_policy_core;
+
+use package_policy_core::*;
+
 verus! {
-
-pub open spec fn is_relative_bytes_spec(spec: Seq<u8>) -> bool {
-    (spec.len() == 1 && spec[0] == b'.')
-    || (spec.len() == 2 && spec[0] == b'.' && spec[1] == b'.')
-    || (spec.len() >= 2 && spec[0] == b'.' && (spec[1] == b'/' || spec[1] == b'\\'))
-    || (spec.len() >= 3 && spec[0] == b'.' && spec[1] == b'.' && (spec[2] == b'/' || spec[2] == b'\\'))
-}
-
-pub fn is_relative_specifier_bytes(spec: &[u8]) -> (rel: bool)
-    ensures rel == is_relative_bytes_spec(spec@)
-{
-    let n = spec.len();
-    if n == 1 && spec[0] == b'.' {
-        return true;
-    }
-    if n == 2 && spec[0] == b'.' && spec[1] == b'.' {
-        return true;
-    }
-    if n >= 2 && spec[0] == b'.' && (spec[1] == b'/' || spec[1] == b'\\') {
-        return true;
-    }
-    if n >= 3 && spec[0] == b'.' && spec[1] == b'.' && (spec[2] == b'/' || spec[2] == b'\\') {
-        return true;
-    }
-    false
-}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct PairRule {
@@ -103,7 +83,7 @@ impl PackagePolicyModel {
         false
     }
 
-    /// Relative-path confinement: rejects any relative specifier escaping `importer_pkg`.
+    /// Relative-path confinement delegating directly to production `check_relative_confinement_decision`.
     pub fn check_relative_confinement(
         importer_pkg: u32,
         target_pkg: u32,
@@ -113,14 +93,11 @@ impl PackagePolicyModel {
             ok == !(is_relative_bytes_spec(raw_specifier@) && importer_pkg != target_pkg),
             (is_relative_bytes_spec(raw_specifier@) && importer_pkg != target_pkg) ==> !ok,
     {
-        if is_relative_specifier_bytes(raw_specifier) && importer_pkg != target_pkg {
-            false
-        } else {
-            true
-        }
+        check_relative_confinement_decision(importer_pkg == target_pkg, raw_specifier)
     }
 
-    /// Full import edge check (relative confinement + package import policy).
+    /// Full import edge check (relative confinement + package import policy) delegating directly
+    /// to production `check_relative_confinement_decision` and `check_import_edge_decision`.
     pub fn check_full_import(
         &self,
         importer_pkg: u32,
@@ -136,20 +113,21 @@ impl PackagePolicyModel {
             // 3. Same-package imports are always permitted.
             (importer_pkg == target_pkg) ==> ok,
     {
-        if !Self::check_relative_confinement(importer_pkg, target_pkg, raw_specifier) {
+        let same_package = importer_pkg == target_pkg;
+        if !check_relative_confinement_decision(same_package, raw_specifier) {
             return false;
         }
-        if importer_pkg == target_pkg {
-            return true;
-        }
-        if Self::contains_src(&self.allowed_imports, importer_pkg) {
+        let has_entry = Self::contains_src(&self.allowed_imports, importer_pkg);
+        let target_allowed = if has_entry {
             Self::contains_rule(&self.allowed_imports, importer_pkg, target_pkg)
         } else {
-            !self.default_deny_imports
-        }
+            false
+        };
+        check_import_edge_decision(same_package, has_entry, target_allowed, self.default_deny_imports)
     }
 
-    /// Capability grant check (`exact:*` virtual capability import).
+    /// Capability grant check (`exact:*` virtual capability import) delegating directly to
+    /// production `check_capability_decision`.
     pub fn check_capability(&self, package_id: u32, cap_id: u32) -> (ok: bool)
         ensures
             // Under default_deny_capabilities, capability access requires explicit allow grant.
@@ -158,11 +136,13 @@ impl PackagePolicyModel {
             // Explicit allow grant always succeeds.
             Self::has_rule(self.allowed_caps@, package_id, cap_id) ==> ok,
     {
-        if Self::contains_src(&self.allowed_caps, package_id) {
+        let has_entry = Self::contains_src(&self.allowed_caps, package_id);
+        let cap_allowed = if has_entry {
             Self::contains_rule(&self.allowed_caps, package_id, cap_id)
         } else {
-            !self.default_deny_capabilities
-        }
+            false
+        };
+        check_capability_decision(has_entry, cap_allowed, self.default_deny_capabilities)
     }
 }
 

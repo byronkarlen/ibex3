@@ -1,5 +1,12 @@
-//! Verus verification of the extracted pure `CapTableCore` generational capability state machine
+//! Verus verification of the single-source `CapTableCore` generational capability state machine
 //! (`crates/ibex-vm/src/cap_table_core.rs`).
+//!
+//! Directly compiles and verifies the literal production types, constants, and transition /
+//! authorization functions from `crates/ibex-vm/src/cap_table_core.rs` via `#[path]` (zero mirror
+//! copies of `RevocationEpoch`, `CapSlot`, `CapMeta`, `MAX_REUSABLE_GEN`, `cap_gen_tag`,
+//! `cap_next_epoch`, `cap_can_alloc_slot`, `cap_entry_is_valid`, `cap_entry_authorize_invoke`,
+//! `cap_meta_on_revoke`, `cap_meta_on_revoke_all`, `cap_meta_on_reclaim`, or
+//! `cap_bind_prelude_validate`).
 //!
 //! Proves:
 //! 1. **Table well-formedness invariant (`wf`):** `live_count <= max_caps`, exact 3-way slot
@@ -22,28 +29,16 @@
 //!    `4 * max_caps` retired-slot ceiling, rejects out-of-range prelude generations / OOB slots /
 //!    duplicate live bindings without corrupting `wf`, and preserves exact table invariants.
 //!
-//! @ref LLP 0015#6-phased-execution-plan — Verus CapTableCore proof
+//! @ref LLP 0015#6-phased-execution-plan — single-source Verus CapTableCore proof
 
 use vstd::prelude::*;
 
+#[path = "../../crates/ibex-vm/src/cap_table_core.rs"]
+pub mod cap_table_core;
+
+use cap_table_core::*;
+
 verus! {
-
-pub const MAX_REUSABLE_GEN: u32 = 65_535u32;
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub struct CapSlot {
-    pub slot: u32,
-    pub generation: u32,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub struct CapMeta {
-    pub generation: u32,
-    pub epoch: u64,
-    pub alive: bool,
-    pub revoked: bool,
-    pub gc_marked: bool,
-}
 
 pub struct CapTableCoreModel {
     pub entries: Vec<CapMeta>,
@@ -54,7 +49,7 @@ pub struct CapTableCoreModel {
 }
 
 pub open spec fn is_retired(e: CapMeta) -> bool {
-    e.generation == u32::MAX
+    cap_is_retired_spec(e)
 }
 
 pub open spec fn count_retired_prefix(entries: Seq<CapMeta>, n: int) -> nat
@@ -136,7 +131,7 @@ proof fn lemma_count_retired_bound(s: Seq<CapMeta>, n: int)
 
 impl CapTableCoreModel {
     pub open spec fn gen_tag_spec(generation: u32) -> u16 {
-        (((generation.wrapping_sub(1u32)) % 65535u32) + 1u32) as u16
+        cap_gen_tag_spec(generation)
     }
 
     pub fn gen_tag(generation: u32) -> (tag: u16)
@@ -145,7 +140,7 @@ impl CapTableCoreModel {
             tag >= 1u16,
             tag <= 65535u16,
     {
-        (((generation.wrapping_sub(1u32)) % 65535u32) + 1u32) as u16
+        cap_gen_tag(generation)
     }
 
     /// On the active/reusable generation domain `1..=65_535`, `gen_tag` is the exact identity
@@ -170,7 +165,7 @@ impl CapTableCoreModel {
         && self.entries@.len() <= u32::MAX as int
         && (forall|i: int| 0 <= i < self.entries@.len() ==> {
             let e = #[trigger] self.entries@[i];
-            e.epoch <= self.epoch
+            e.epoch.0 <= self.epoch
             && (if is_retired(e) {
                 !e.alive && e.revoked
             } else {
@@ -191,10 +186,7 @@ impl CapTableCoreModel {
 
     pub open spec fn is_valid_spec(self, h: CapSlot) -> bool {
         (h.slot as int) < self.entries@.len()
-        && self.entries@[h.slot as int].alive
-        && !self.entries@[h.slot as int].revoked
-        && self.entries@[h.slot as int].generation == h.generation
-        && self.entries@[h.slot as int].epoch == self.epoch
+        && cap_entry_is_valid_spec(self.entries@[h.slot as int], h.generation, self.epoch)
     }
 
     pub fn new(max_caps: usize) -> (t: Self)
@@ -220,8 +212,7 @@ impl CapTableCoreModel {
         if idx >= self.entries.len() {
             return false;
         }
-        let e = self.entries[idx];
-        e.alive && !e.revoked && e.generation == h.generation && e.epoch == self.epoch
+        cap_entry_is_valid(self.entries[idx], h.generation, self.epoch)
     }
 
     /// Authorize an invocation by `(slot, gen_tag)` from a frozen `NativeFnCell`.
@@ -248,15 +239,7 @@ impl CapTableCoreModel {
         if idx >= self.entries.len() {
             return None;
         }
-        let e = self.entries[idx];
-        if !e.alive || e.revoked || e.epoch != self.epoch || Self::gen_tag(e.generation) != gen_tag
-        {
-            return None;
-        }
-        Some(CapSlot {
-            slot,
-            generation: e.generation,
-        })
+        cap_entry_authorize_invoke(self.entries[idx], slot, gen_tag, self.epoch)
     }
 
     pub fn try_alloc_slot(&mut self) -> (res: Option<(CapSlot, u16)>)
@@ -286,9 +269,12 @@ impl CapTableCoreModel {
                     && final(self).live_count == old(self).live_count,
             }
     {
-        if self.live_count >= self.max_caps
-            || (self.free_list.is_empty() && self.entries.len() >= self.max_caps.saturating_mul(4))
-        {
+        if !cap_can_alloc_slot(
+            self.live_count,
+            self.max_caps,
+            self.free_list.len(),
+            self.entries.len(),
+        ) {
             return None;
         }
         let ep = self.epoch;
@@ -296,13 +282,7 @@ impl CapTableCoreModel {
             let idx = slot as usize;
             let old_entries = Ghost(self.entries@);
             let gen = self.entries[idx].generation;
-            let new_e = CapMeta {
-                generation: gen,
-                epoch: ep,
-                alive: true,
-                revoked: false,
-                gc_marked: false,
-            };
+            let new_e = cap_meta_active(gen, ep);
             self.entries.set(idx, new_e);
             self.live_count = self.live_count + 1;
             proof {
@@ -330,13 +310,7 @@ impl CapTableCoreModel {
             let slot = self.entries.len() as u32;
             let gen = 1u32;
             let old_entries = Ghost(self.entries@);
-            let new_e = CapMeta {
-                generation: gen,
-                epoch: ep,
-                alive: true,
-                revoked: false,
-                gc_marked: false,
-            };
+            let new_e = cap_meta_active(gen, ep);
             self.entries.push(new_e);
             self.live_count = self.live_count + 1;
             proof {
@@ -363,14 +337,13 @@ impl CapTableCoreModel {
             return false;
         }
         let old_entries = Ghost(self.entries@);
-        let mut e = self.entries[idx];
-        if !e.alive || e.generation != h.generation || e.revoked {
+        let (updated, changed) = cap_meta_on_revoke(self.entries[idx], h.generation);
+        if !changed {
             return false;
         }
-        e.revoked = true;
-        self.entries.set(idx, e);
+        self.entries.set(idx, updated);
         proof {
-            lemma_count_retired_update(old_entries@, idx as int, e, old_entries@.len() as int);
+            lemma_count_retired_update(old_entries@, idx as int, updated, old_entries@.len() as int);
             assert forall|i: int|
                 0 <= i < self.entries@.len() && !self.entries@[i].alive && !is_retired(self.entries@[i])
                 implies exists|j: int| 0 <= j < self.free_list@.len() && #[trigger] self.free_list@[j] as int == i
@@ -397,7 +370,7 @@ impl CapTableCoreModel {
             final(self).max_caps == old(self).max_caps,
             forall|h: CapSlot| !final(self).is_valid_spec(h),
     {
-        let next_ep = self.epoch + 1u64;
+        let next_ep = cap_next_epoch(self.epoch);
         self.epoch = next_ep;
         let mut i: usize = 0;
         while i < self.entries.len()
@@ -423,11 +396,8 @@ impl CapTableCoreModel {
                 forall|k: int| 0 <= k < i ==> (self.entries@[k].alive ==> self.entries@[k].revoked),
             decreases self.entries@.len() - i,
         {
-            let mut e = self.entries[i];
-            if e.alive {
-                e.revoked = true;
-                self.entries.set(i, e);
-            }
+            let updated = cap_meta_on_revoke_all(self.entries[i]);
+            self.entries.set(i, updated);
             i = i + 1;
         }
         proof {
@@ -440,10 +410,7 @@ impl CapTableCoreModel {
         next_ep
     }
 
-    /// Reclaim a single dead unmarked slot.
-    /// - If `generation < 65_535`, increments `generation` by 1 and pushes `idx` onto `free_list`.
-    /// - If `generation == 65_535`, permanently retires the slot (`generation = u32::MAX`) without
-    ///   returning it to `free_list`, guaranteeing 16-bit `gen_tag` NEVER wraps.
+    /// Reclaim a single dead unmarked slot using production `cap_meta_on_reclaim`.
     pub fn reclaim_slot(&mut self, idx: usize)
         requires
             old(self).wf(),
@@ -468,19 +435,16 @@ impl CapTableCoreModel {
             ),
     {
         let old_entries = Ghost(self.entries@);
-        let mut e = self.entries[idx];
-        e.alive = false;
-        e.revoked = true;
-        if e.generation < MAX_REUSABLE_GEN {
-            e.generation = e.generation + 1u32;
-            self.entries.set(idx, e);
+        let (updated, push_free) = cap_meta_on_reclaim(self.entries[idx]);
+        self.entries.set(idx, updated);
+        if push_free {
             self.free_list.push(idx as u32);
             self.live_count = self.live_count - 1;
             proof {
                 lemma_count_retired_update(
                     old_entries@,
                     idx as int,
-                    e,
+                    updated,
                     old_entries@.len() as int,
                 );
                 assert forall|i: int|
@@ -498,14 +462,12 @@ impl CapTableCoreModel {
                 };
             }
         } else {
-            e.generation = u32::MAX;
-            self.entries.set(idx, e);
             self.live_count = self.live_count - 1;
             proof {
                 lemma_count_retired_update(
                     old_entries@,
                     idx as int,
-                    e,
+                    updated,
                     old_entries@.len() as int,
                 );
                 assert forall|i: int|
@@ -521,9 +483,8 @@ impl CapTableCoreModel {
         }
     }
 
-    /// Clear all active entries on `RealmTemplate` reset: monotonically bump `epoch`, invalidate
-    /// every prior handle, strictly advance `generation` (or retire at `65_535`) on every
-    /// previously alive slot, and rebuild `free_list` cleanly.
+    /// Clear all active entries on `RealmTemplate` reset using production `cap_next_epoch`,
+    /// `cap_meta_on_reclaim`, and `cap_is_retired`.
     pub fn clear(&mut self) -> (new_epoch: u64)
         requires
             old(self).wf(),
@@ -539,7 +500,7 @@ impl CapTableCoreModel {
             forall|i: int| 0 <= i < old(self).entries@.len() && old(self).entries@[i].alive ==>
                 final(self).entries@[i].generation > old(self).entries@[i].generation,
     {
-        let next_ep = self.epoch + 1u64;
+        let next_ep = cap_next_epoch(self.epoch);
         self.epoch = next_ep;
         self.free_list.clear();
         let mut i: usize = 0;
@@ -558,7 +519,7 @@ impl CapTableCoreModel {
                     let e = #[trigger] self.entries@[k];
                     let oe = old(self).entries@[k];
                     !e.alive
-                    && e.epoch <= self.epoch
+                    && e.epoch.0 <= self.epoch
                     && (oe.alive ==> e.generation > oe.generation)
                     && (if is_retired(e) {
                         e.revoked
@@ -580,20 +541,14 @@ impl CapTableCoreModel {
         {
             let prev_entries = Ghost(self.entries@);
             let prev_free = Ghost(self.free_list@);
-            let mut e = self.entries[i];
+            let e = self.entries[i];
             if e.alive {
-                e.alive = false;
-                e.revoked = true;
-                e.gc_marked = false;
-                if e.generation < MAX_REUSABLE_GEN {
-                    e.generation = e.generation + 1u32;
-                    self.entries.set(i, e);
+                let (updated, push_free) = cap_meta_on_reclaim(e);
+                self.entries.set(i, updated);
+                if push_free {
                     self.free_list.push(i as u32);
-                } else {
-                    e.generation = u32::MAX;
-                    self.entries.set(i, e);
                 }
-            } else if e.generation <= MAX_REUSABLE_GEN {
+            } else if !cap_is_retired(e) {
                 self.free_list.push(i as u32);
             }
             proof {
@@ -664,13 +619,7 @@ impl CapTableCoreModel {
             let gap = self.entries.len() as u32;
             let prev_entries = Ghost(self.entries@);
             let prev_free = Ghost(self.free_list@);
-            let dead = CapMeta {
-                generation: 1u32,
-                epoch: ep,
-                alive: false,
-                revoked: true,
-                gc_marked: false,
-            };
+            let dead = cap_meta_dead_gap(ep);
             self.entries.push(dead);
             self.free_list.push(gap);
             proof {
@@ -693,13 +642,7 @@ impl CapTableCoreModel {
         }
         let prev_entries = Ghost(self.entries@);
         let prev_free = Ghost(self.free_list@);
-        let live = CapMeta {
-            generation: handle.generation,
-            epoch: ep,
-            alive: true,
-            revoked: false,
-            gc_marked: false,
-        };
+        let live = cap_meta_active(handle.generation, ep);
         self.entries.push(live);
         self.live_count = self.live_count + 1;
         proof {
@@ -859,13 +802,7 @@ impl CapTableCoreModel {
         let was_retired = Ghost(is_retired(self.entries@[idx as int]));
         let (new_free, removed) = Self::remove_from_free_list(&self.free_list, handle.slot);
         self.free_list = new_free;
-        let live = CapMeta {
-            generation: handle.generation,
-            epoch: ep,
-            alive: true,
-            revoked: false,
-            gc_marked: false,
-        };
+        let live = cap_meta_active(handle.generation, ep);
         self.entries.set(idx, live);
         self.live_count = self.live_count + 1;
         proof {
@@ -950,18 +887,17 @@ impl CapTableCoreModel {
                     && final(self).live_count == old(self).live_count,
             }
     {
-        if handle.generation == 0u32 || handle.generation > MAX_REUSABLE_GEN {
-            return Err(1u8);
-        }
         let idx = handle.slot as usize;
-        if idx >= self.max_caps {
-            return Err(2u8);
-        }
-        if self.live_count >= self.max_caps {
-            return Err(3u8);
-        }
-        if idx < self.entries.len() && self.entries[idx].alive {
-            return Err(4u8);
+        let already_alive = idx < self.entries.len() && self.entries[idx].alive;
+        let code = cap_bind_prelude_validate(
+            handle.generation,
+            handle.slot,
+            self.live_count,
+            self.max_caps,
+            already_alive,
+        );
+        if code != 0u8 {
+            return Err(code);
         }
         if idx >= self.entries.len() {
             Ok(self.bind_prelude_extend(handle))

@@ -3,36 +3,25 @@
 //! @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — register & heap value layouts
 //! @ref LLP 0002#1-core-principle-verify-what-justifies-unsafe-and-security-not-the-entire-js-library — Target 1 bit-level disjointness
 
-/// Canonical quiet NaN returned for all NaN arithmetic results.
-pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+pub mod value_core;
 
-/// Threshold separating IEEE-754 doubles (`raw < FIRST_TAG_BITS`) from tagged non-numbers.
-///
-/// Positive/negative finite numbers, ±0, ±Inf, and canonical quiet NaN (`0x7ff8_0000_0000_0000`)
-/// all satisfy `raw < 0xfff9_0000_0000_0000`.
-pub const FIRST_TAG_BITS: u64 = 0xfff9_0000_0000_0000;
-
-/// 16-bit high tags in `[0xfff9..=0xffff]` (7 primary tags; 0xfff9..=0xfffb split into
-/// 17-bit extended immediate tags, 0xfffc..=0xffff hold 32-bit compressed heap offsets).
-pub const TAG_SHIFT: u32 = 48;
-pub const PAYLOAD_MASK_32: u64 = 0x0000_0000_ffff_ffff;
-
-/// Extended 17-bit immediate tags (occupying bits 63..47).
-pub const ETAG_EMPTY: u64 = 0xfff9_0000_0000_0000;
-pub const ETAG_UNDEFINED: u64 = 0xfff9_8000_0000_0000;
-pub const ETAG_NULL: u64 = 0xfffa_0000_0000_0000;
-pub const ETAG_BOOL: u64 = 0xfffa_8000_0000_0000;
-pub const ETAG_SYMBOL: u64 = 0xfffb_0000_0000_0000;
-pub const ETAG_HOST_CAP: u64 = 0xfffb_8000_0000_0000;
-pub const ETAG_MASK: u64 = 0xffff_8000_0000_0000;
-
-/// 16-bit pointer tags (occupying bits 63..48); low 32 bits are 8-byte aligned `HeapPtr32`.
-pub const PTAG_STRING: u64 = 0xfffc_0000_0000_0000;
-pub const PTAG_BIGINT: u64 = 0xfffd_0000_0000_0000;
-pub const PTAG_OBJECT: u64 = 0xfffe_0000_0000_0000;
-pub const PTAG_CELL: u64 = 0xffff_0000_0000_0000;
-pub const PTAG_MASK: u64 = 0xffff_0000_0000_0000;
-pub const FIRST_PTR_BITS: u64 = PTAG_STRING;
+pub use crate::value_core::{
+    CANONICAL_NAN_BITS, ETAG_BOOL, ETAG_EMPTY, ETAG_HOST_CAP, ETAG_MASK, ETAG_NULL, ETAG_SYMBOL,
+    ETAG_UNDEFINED, FIRST_PTR_BITS, FIRST_TAG_BITS, MAX_SMALL_ID, PAYLOAD_MASK_32, PTAG_BIGINT,
+    PTAG_CELL, PTAG_MASK, PTAG_OBJECT, PTAG_STRING, SMI_MAX, SMI_MIN, STAG_BIGINT,
+    STAG_BOXED_DOUBLE, STAG_CELL, STAG_IMMEDIATE, STAG_MASK, STAG_OBJECT, STAG_SMI, STAG_STRING,
+    STAG_SYM_OR_CAP, TAG_SHIFT,
+};
+use crate::value_core::{
+    heap_ptr_is_aligned, heap_ptr_try_offset, sv_as_ptr_offset, sv_as_smi, sv_from_bigint_raw,
+    sv_from_boxed_double_raw, sv_from_cell_raw, sv_from_host_cap_raw, sv_from_object_raw,
+    sv_from_smi_raw, sv_from_string_raw, sv_from_symbol_raw, sv_is_boxed_double, sv_is_canonical,
+    sv_is_pointer, sv_is_symbol, sv_tag, val_as_bool, val_as_host_cap, val_as_ptr_offset,
+    val_as_symbol, val_from_bigint_bits, val_from_bool_bits, val_from_cell_bits,
+    val_from_host_cap_bits, val_from_object_bits, val_from_string_bits, val_from_symbol_bits,
+    val_is_bigint, val_is_bool, val_is_cell, val_is_empty, val_is_host_cap, val_is_null,
+    val_is_number, val_is_object, val_is_pointer, val_is_string, val_is_symbol, val_is_undefined,
+};
 
 /// 32-bit compressed byte offset inside a realm's contiguous heap cage (8-byte aligned).
 ///
@@ -57,10 +46,9 @@ impl HeapPtr32 {
     /// Checked constructor returning `None` if `offset` is not 8-byte aligned.
     #[inline(always)]
     pub const fn try_new(offset: u32) -> Option<Self> {
-        if (offset & 7) == 0 {
-            Some(Self(offset))
-        } else {
-            None
+        match heap_ptr_try_offset(offset) {
+            Some(off) => Some(Self(off)),
+            None => None,
         }
     }
 
@@ -71,13 +59,13 @@ impl HeapPtr32 {
     /// Caller must guarantee `(offset & 7) == 0`.
     #[inline(always)]
     pub const unsafe fn new_unchecked(offset: u32) -> Self {
-        debug_assert!((offset & 7) == 0, "HeapPtr32 offset must be 8-byte aligned");
+        debug_assert!(heap_ptr_is_aligned(offset), "HeapPtr32 offset must be 8-byte aligned");
         Self(offset)
     }
 
     #[inline(always)]
     pub const fn is_aligned(self) -> bool {
-        (self.0 & 7) == 0
+        heap_ptr_is_aligned(self.0)
     }
 
     #[inline(always)]
@@ -138,37 +126,37 @@ impl Value {
 
     #[inline(always)]
     pub const fn from_bool(b: bool) -> Self {
-        Self(ETAG_BOOL | (b as u64))
+        Self(val_from_bool_bits(b))
     }
 
     #[inline(always)]
     pub const fn from_symbol(sym: SymbolId) -> Self {
-        Self(ETAG_SYMBOL | (sym.0 as u64))
+        Self(val_from_symbol_bits(sym.0))
     }
 
     #[inline(always)]
     pub const fn from_host_cap(cap: HostCap) -> Self {
-        Self(ETAG_HOST_CAP | (cap.0 as u64))
+        Self(val_from_host_cap_bits(cap.0))
     }
 
     #[inline(always)]
     pub const fn from_string(ptr: HeapPtr32) -> Self {
-        Self(PTAG_STRING | (ptr.0 as u64))
+        Self(val_from_string_bits(ptr.0))
     }
 
     #[inline(always)]
     pub const fn from_bigint(ptr: HeapPtr32) -> Self {
-        Self(PTAG_BIGINT | (ptr.0 as u64))
+        Self(val_from_bigint_bits(ptr.0))
     }
 
     #[inline(always)]
     pub const fn from_object(ptr: HeapPtr32) -> Self {
-        Self(PTAG_OBJECT | (ptr.0 as u64))
+        Self(val_from_object_bits(ptr.0))
     }
 
     #[inline(always)]
     pub const fn from_cell(ptr: HeapPtr32) -> Self {
-        Self(PTAG_CELL | (ptr.0 as u64))
+        Self(val_from_cell_bits(ptr.0))
     }
 
     #[inline(always)]
@@ -178,7 +166,7 @@ impl Value {
 
     #[inline(always)]
     pub const fn is_number(self) -> bool {
-        self.0 < FIRST_TAG_BITS
+        val_is_number(self.0)
     }
 
     #[inline(always)]
@@ -198,92 +186,85 @@ impl Value {
 
     #[inline(always)]
     pub const fn is_empty(self) -> bool {
-        self.0 == ETAG_EMPTY
+        val_is_empty(self.0)
     }
 
     #[inline(always)]
     pub const fn is_undefined(self) -> bool {
-        self.0 == ETAG_UNDEFINED
+        val_is_undefined(self.0)
     }
 
     #[inline(always)]
     pub const fn is_null(self) -> bool {
-        self.0 == ETAG_NULL
+        val_is_null(self.0)
     }
 
     #[inline(always)]
     pub const fn is_bool(self) -> bool {
-        (self.0 & ETAG_MASK) == ETAG_BOOL
+        val_is_bool(self.0)
     }
 
     #[inline(always)]
     pub const fn as_bool(self) -> Option<bool> {
-        if self.is_bool() {
-            Some((self.0 & 1) != 0)
-        } else {
-            None
-        }
+        val_as_bool(self.0)
     }
 
     #[inline(always)]
     pub const fn is_symbol(self) -> bool {
-        (self.0 & ETAG_MASK) == ETAG_SYMBOL
+        val_is_symbol(self.0)
     }
 
     #[inline(always)]
     pub const fn as_symbol(self) -> Option<SymbolId> {
-        if self.is_symbol() {
-            Some(SymbolId((self.0 & PAYLOAD_MASK_32) as u32))
-        } else {
-            None
+        match val_as_symbol(self.0) {
+            Some(id) => Some(SymbolId(id)),
+            None => None,
         }
     }
 
     #[inline(always)]
     pub const fn is_host_cap(self) -> bool {
-        (self.0 & ETAG_MASK) == ETAG_HOST_CAP
+        val_is_host_cap(self.0)
     }
 
     #[inline(always)]
     pub const fn as_host_cap(self) -> Option<HostCap> {
-        if self.is_host_cap() {
-            Some(HostCap((self.0 & PAYLOAD_MASK_32) as u32))
-        } else {
-            None
+        match val_as_host_cap(self.0) {
+            Some(id) => Some(HostCap(id)),
+            None => None,
         }
     }
 
     #[inline(always)]
     pub const fn is_pointer(self) -> bool {
-        self.0 >= FIRST_PTR_BITS
+        val_is_pointer(self.0)
     }
 
     #[inline(always)]
     pub const fn is_string(self) -> bool {
-        (self.0 & PTAG_MASK) == PTAG_STRING
+        val_is_string(self.0)
     }
 
     #[inline(always)]
     pub const fn is_bigint(self) -> bool {
-        (self.0 & PTAG_MASK) == PTAG_BIGINT
+        val_is_bigint(self.0)
     }
 
     #[inline(always)]
     pub const fn is_object(self) -> bool {
-        (self.0 & PTAG_MASK) == PTAG_OBJECT
+        val_is_object(self.0)
     }
 
     #[inline(always)]
     pub const fn is_cell(self) -> bool {
-        (self.0 & PTAG_MASK) == PTAG_CELL
+        val_is_cell(self.0)
     }
 
     #[inline(always)]
     pub const fn as_ptr(self) -> Option<HeapPtr32> {
-        if self.is_pointer() {
-            HeapPtr32::try_new((self.0 & PAYLOAD_MASK_32) as u32)
-        } else {
-            None
+        match val_as_ptr_offset(self.0) {
+            Some(off) => Some(HeapPtr32(off)),
+            None => None,
         }
     }
 }
@@ -331,20 +312,6 @@ impl core::fmt::Debug for Value {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct SmallValue(pub u32);
 
-pub const STAG_MASK: u32 = 0b111;
-pub const STAG_OBJECT: u32 = 0;
-pub const STAG_STRING: u32 = 1;
-pub const STAG_BIGINT: u32 = 2;
-pub const STAG_BOXED_DOUBLE: u32 = 3;
-pub const STAG_SMI: u32 = 4;
-pub const STAG_CELL: u32 = 5;
-pub const STAG_SYM_OR_CAP: u32 = 6;
-pub const STAG_IMMEDIATE: u32 = 7;
-
-pub const SMI_MIN: i32 = -(1 << 28);
-pub const SMI_MAX: i32 = (1 << 28) - 1;
-pub const MAX_SMALL_ID: u32 = (1 << 28) - 1;
-
 impl SmallValue {
     pub const EMPTY: Self = Self(STAG_IMMEDIATE);
     pub const UNDEFINED: Self = Self((1 << 3) | STAG_IMMEDIATE);
@@ -354,52 +321,51 @@ impl SmallValue {
 
     #[inline(always)]
     pub const fn tag(self) -> u32 {
-        self.0 & STAG_MASK
+        sv_tag(self.0)
     }
 
     /// Returns `true` iff this `SmallValue` uses a canonical encoding (i.e. non-Immediate, or one
     /// of the five defined immediates `EMPTY..=TRUE`). Verified by Aristotle (`ibex3-value-encoding`).
     #[inline(always)]
     pub const fn is_canonical(self) -> bool {
-        self.tag() != STAG_IMMEDIATE || (self.0 >> 3) <= 4
+        sv_is_canonical(self.0)
     }
 
     #[inline(always)]
     pub const fn from_object(ptr: HeapPtr32) -> Self {
-        debug_assert!((ptr.0 & 7) == 0);
-        Self(ptr.0 | STAG_OBJECT)
+        debug_assert!(heap_ptr_is_aligned(ptr.0));
+        Self(sv_from_object_raw(ptr.0))
     }
 
     #[inline(always)]
     pub const fn from_string(ptr: HeapPtr32) -> Self {
-        debug_assert!((ptr.0 & 7) == 0);
-        Self(ptr.0 | STAG_STRING)
+        debug_assert!(heap_ptr_is_aligned(ptr.0));
+        Self(sv_from_string_raw(ptr.0))
     }
 
     #[inline(always)]
     pub const fn from_bigint(ptr: HeapPtr32) -> Self {
-        debug_assert!((ptr.0 & 7) == 0);
-        Self(ptr.0 | STAG_BIGINT)
+        debug_assert!(heap_ptr_is_aligned(ptr.0));
+        Self(sv_from_bigint_raw(ptr.0))
     }
 
     #[inline(always)]
     pub const fn from_boxed_double(ptr: HeapPtr32) -> Self {
-        debug_assert!((ptr.0 & 7) == 0);
-        Self(ptr.0 | STAG_BOXED_DOUBLE)
+        debug_assert!(heap_ptr_is_aligned(ptr.0));
+        Self(sv_from_boxed_double_raw(ptr.0))
     }
 
     #[inline(always)]
     pub const fn from_cell(ptr: HeapPtr32) -> Self {
-        debug_assert!((ptr.0 & 7) == 0);
-        Self(ptr.0 | STAG_CELL)
+        debug_assert!(heap_ptr_is_aligned(ptr.0));
+        Self(sv_from_cell_raw(ptr.0))
     }
 
     #[inline(always)]
     pub const fn from_smi(n: i32) -> Option<Self> {
-        if n >= SMI_MIN && n <= SMI_MAX {
-            Some(Self(((n as u32) << 3) | STAG_SMI))
-        } else {
-            None
+        match sv_from_smi_raw(n) {
+            Some(raw) => Some(Self(raw)),
+            None => None,
         }
     }
 
@@ -417,47 +383,41 @@ impl SmallValue {
     #[inline(always)]
     pub const fn from_symbol(sym: SymbolId) -> Self {
         debug_assert!(sym.0 <= MAX_SMALL_ID);
-        Self((sym.0 << 4) | STAG_SYM_OR_CAP)
+        Self(sv_from_symbol_raw(sym.0))
     }
 
     #[inline(always)]
     pub const fn from_host_cap(cap: HostCap) -> Self {
         debug_assert!(cap.0 <= MAX_SMALL_ID);
-        Self((cap.0 << 4) | 0b1000 | STAG_SYM_OR_CAP)
+        Self(sv_from_host_cap_raw(cap.0))
     }
 
     #[inline(always)]
     pub const fn is_pointer(self) -> bool {
-        let t = self.tag();
-        t <= STAG_BOXED_DOUBLE || t == STAG_CELL
+        sv_is_pointer(self.0)
     }
 
     #[inline(always)]
     pub const fn is_boxed_double(self) -> bool {
-        self.tag() == STAG_BOXED_DOUBLE
+        sv_is_boxed_double(self.0)
     }
 
     #[inline(always)]
     pub const fn is_symbol(self) -> bool {
-        self.tag() == STAG_SYM_OR_CAP && (self.0 & 0b1000) == 0
+        sv_is_symbol(self.0)
     }
 
     #[inline(always)]
     pub const fn as_ptr(self) -> Option<HeapPtr32> {
-        if self.is_pointer() {
-            Some(HeapPtr32(self.0 & !STAG_MASK))
-        } else {
-            None
+        match sv_as_ptr_offset(self.0) {
+            Some(off) => Some(HeapPtr32(off)),
+            None => None,
         }
     }
 
     #[inline(always)]
     pub const fn as_smi(self) -> Option<i32> {
-        if self.tag() == STAG_SMI {
-            Some((self.0 as i32) >> 3)
-        } else {
-            None
-        }
+        sv_as_smi(self.0)
     }
 
     /// Unpack a non-`BoxedDouble` `SmallValue` directly into a 64-bit register `Value`.

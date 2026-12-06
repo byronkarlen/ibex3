@@ -115,14 +115,40 @@ jobs:
           restore-keys: |
             lean-build-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain') }}-
 
-      - name: Run offline formal proof suite & zero-cheat audit
+      - name: Run offline formal proof suite, zero-cheat audit & ledger check
         run: |
-          ./scripts/verify-proofs.sh --no-write
+          ./scripts/verify-proofs.sh --no-write --check-ledger
           ./scripts/verify-proofs.test.sh
 
-      - name: Run Lean 4 differential oracle & lockstep hardening tests
+      - name: Run Lean 4 differential oracle, C ABI parity & lockstep hardening tests
         run: |
-          cargo test -p ibex-vm --test lean_differential --test llp0015_hardening
+          cargo test -p ibex-vm --test lean_differential --test llp0015_hardening --test c_abi_parity
+
+  miri:
+    name: Miri Stacked & Tree Borrows (Value, BC, EPT, Re-entry)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri
+
+      - name: Run Miri (Stacked Borrows)
+        run: |
+          cargo +nightly miri test -p ibex-value --lib
+          cargo +nightly miri test -p ibex-bc --lib
+          cargo +nightly miri test -p ibex-heap --lib ept::tests
+          cargo +nightly miri test -p ibex-vm --lib miri_dispatch_reentry_single_active_context
+
+      - name: Run Miri (Tree Borrows)
+        env:
+          MIRIFLAGS: "-Zmiri-tree-borrows"
+        run: |
+          cargo +nightly miri test -p ibex-heap --lib ept::tests
+          cargo +nightly miri test -p ibex-vm --lib miri_dispatch_reentry_single_active_context
 
   asan-ubsan:
     name: C ASan + UBSan (VM, Heap, BC, Seam, WebCore, NativeABI, Agent, Verify)
