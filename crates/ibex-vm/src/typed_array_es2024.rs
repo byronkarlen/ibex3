@@ -509,16 +509,36 @@ pub fn ta_get_prop(
         }
         return Ok(Value::from_object(ta.buffer));
     }
-    crate::object::get_prop_result(vm, Value::from_object(proto), atom, None)
+    crate::object::lookup_proto_chain(vm, receiver, proto, atom, None, 0)
 }
 
-/// ES2024 §10.4.5.5 `[[Set]]` for `TypedArray`.
+/// ES2024 §10.4.5.5 `[[Set]]` for `TypedArray` (when `SameValue(O, Receiver)`).
 pub fn ta_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Result<(), Value> {
     if let Some(n) = canonical_numeric_index_string(vm.roots.atoms.get_str(atom)) {
-        let Some(idx) = valid_ta_index(vm, ptr, n) else {
+        let mut scope = vm.root_scope();
+        let h_ta = scope.root(Value::from_object(ptr));
+        let h_val = scope.root(val);
+        let aux = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader)).aux() };
+        let kind = typed_array_kind_from_u16(aux).unwrap_or(TypedArrayKind::Uint8);
+        let v = scope.get(h_val);
+        // ES2024 §10.4.5.16 TypedArraySetElement: coerce value BEFORE IsValidIntegerIndex!
+        let coerced = if is_bigint_ta_kind(kind) {
+            let bits = crate::typed_array::to_bigint_u64(scope.vm(), v)?;
+            let bi = if kind == TypedArrayKind::BigInt64 {
+                crate::bigint::BigIntVal::from_i64(bits as i64)
+            } else {
+                crate::bigint::BigIntVal::from_u64(bits)
+            };
+            crate::bigint::alloc_bigint(scope.vm(), &bi)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?
+        } else {
+            Value::from_f64(crate::coerce::to_number(scope.vm(), v)?)
+        };
+        let p_live = scope.get_ptr(h_ta);
+        let Some(idx) = valid_ta_index(scope.vm_ref(), p_live, n) else {
             return Ok(());
         };
-        return typed_array_set_val(vm, ptr, idx, val);
+        return typed_array_set_val(scope.vm(), p_live, idx, coerced);
     }
     let mut scope = vm.root_scope();
     let h_ta = scope.root(Value::from_object(ptr));
@@ -778,6 +798,57 @@ pub fn regexp_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Re
     let _ = scope.get(h_re);
     let vv = scope.get(h_val);
     crate::object::put_prop_with_ic(scope.vm(), Value::from_object(props), atom, vv, None)
+}
+
+/// `TypedArray.prototype.with(index, value)` — ES2023 non-mutating copy (supports BigInt & Number TAs).
+pub fn builtin_typed_array_with(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let (_ptr, kind, len) = require_typed_array(vm, this_val, "with")?;
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_val);
+    let h_idx = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let h_val = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let idx_v = scope.get(h_idx);
+    let rel_n = crate::coerce::to_number(scope.vm(), idx_v)?;
+    let val_v = scope.get(h_val);
+    let coerced = if is_bigint_ta_kind(kind) {
+        let bits = crate::typed_array::to_bigint_u64(scope.vm(), val_v)?;
+        let bi = if kind == TypedArrayKind::BigInt64 {
+            crate::bigint::BigIntVal::from_i64(bits as i64)
+        } else {
+            crate::bigint::BigIntVal::from_u64(bits)
+        };
+        crate::bigint::alloc_bigint(scope.vm(), &bi)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?
+    } else {
+        Value::from_f64(crate::coerce::to_number(scope.vm(), val_v)?)
+    };
+    let h_coerced = scope.root(coerced);
+    if rel_n.is_infinite() {
+        return Err(scope.vm().make_range_error("Invalid index"));
+    }
+    let rel = if rel_n.is_nan() { 0i64 } else { rel_n.trunc() as i64 };
+    let actual = if rel >= 0 { rel } else { len as i64 + rel };
+    if actual < 0 || actual >= len as i64 {
+        return Err(scope.vm().make_range_error("Invalid index"));
+    }
+    let out = alloc_typed_array(scope.vm(), kind, len)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_out = scope.root(Value::from_object(out));
+    for i in 0..len {
+        let v = if i == actual as usize {
+            scope.get(h_coerced)
+        } else {
+            let sp = scope.get_ptr(h_this);
+            typed_array_get_val(scope.vm(), sp, i)?
+        };
+        let dp = scope.get_ptr(h_out);
+        typed_array_set_val(scope.vm(), dp, i, v)?;
+    }
+    Ok(scope.get(h_out))
 }
 
 #[allow(dead_code)]

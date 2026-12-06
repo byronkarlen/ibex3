@@ -1,6 +1,7 @@
 # test262: Array exotic length, sort mutation, and sparse concat edge cases
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** All 17 tracked test262 array exotic length, fast-push epoch guard, inherited setter, and Array.prototype cases pass (0 remaining).
 **Systems:** ibex-vm
 **Author:** Charlie Cheever
 **Date:** 2026-12-05

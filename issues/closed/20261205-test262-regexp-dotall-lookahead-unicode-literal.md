@@ -1,6 +1,7 @@
 # test262: RegExp dotAll, lookahead, unicode-literal, and prototype coercion edge cases
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** All 28 tracked test262 RegExp /u syntax validation, backreference, quantifier, Unicode case-folding, and prototype getter cases pass (0 remaining).
 **Systems:** ibex-vm, ibex-compile
 **Author:** Charlie Cheever
 **Date:** 2026-12-05

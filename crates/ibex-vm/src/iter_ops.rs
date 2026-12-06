@@ -176,10 +176,22 @@ pub fn init_iterator_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     Ok(())
 }
 
+/// Returns `true` if `%ArrayIteratorPrototype%.next` is still the unmodified intrinsic `IteratorNext`.
+pub(crate) fn array_iter_next_is_default(vm: &mut Vm) -> bool {
+    let p = vm.roots.intrinsics.array_iter_proto;
+    if p.is_null() {
+        return true;
+    }
+    let a_next = vm.roots.atoms.intern("next");
+    let nv = get_prop_by_atom(vm, Value::from_object(p), a_next);
+    is_builtin_fn(vm, nv, BuiltinId::IteratorNext)
+}
+
 /// Obtain the per-kind iterator prototype inheriting from `vm.roots.iter_proto`
 /// with the ES2024 `@@toStringTag` property (`"Array Iterator"`, `"String Iterator"`, etc.).
 fn ensure_kind_iter_proto(vm: &mut Vm, kind: IterKind) -> Result<(HeapPtr32, u32), OutOfMemory> {
-    let (base, shape_id) = ensure_iter_proto_and_shape(vm)?;
+    let (_, shape_id) = ensure_iter_proto_and_shape(vm)?;
+    let base_ip = ensure_base_iterator_proto(vm)?;
     let (existing, tag, slot_idx): (HeapPtr32, &[u8], Option<usize>) = match kind {
         IterKind::ArrayValues | IterKind::ArrayKeys | IterKind::ArrayEntries => {
             (vm.roots.intrinsics.array_iter_proto, b"Array Iterator", Some(0))
@@ -198,8 +210,11 @@ fn ensure_kind_iter_proto(vm: &mut Vm, kind: IterKind) -> Result<(HeapPtr32, u32
         }
         return Ok((existing, shape_id));
     }
-    let sub = alloc_object_with_proto(vm, base, 2)?;
+    let sub = alloc_object_with_proto(vm, base_ip, 4)?;
     let r_sub = vm.push_root(Value::from_object(sub));
+    let next_fn = alloc_native_fn(vm, BuiltinId::IteratorNext as u32, "next", 0)?;
+    let sub_p = vm.root_at(r_sub).as_ptr().unwrap();
+    crate::es2024_wave::def_attrs_oom(vm, sub_p, "next", Value::from_object(next_fn), true, false, true)?;
     let tag_s = vm.alloc_ascii(tag)?;
     let tag_k = symbol_to_prop_key(SYM_TO_STRING_TAG);
     let sub_p = vm.root_at(r_sub).as_ptr().unwrap();

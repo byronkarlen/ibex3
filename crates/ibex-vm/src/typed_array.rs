@@ -6,7 +6,7 @@
 //! same-buffer copies.
 
 use crate::object::{array_get, array_len, get_prop_result, to_int32, value_to_number};
-use crate::string::{heap_string_to_rust, js_str_to_f64};
+use crate::string::heap_string_to_rust;
 use crate::vm::Vm;
 use ibex_heap::{
     ArrayBufferCell, CellHeader, CellKind, EPT_KIND_BUFFER, FLAG_AB_RESIZABLE, FLAG_EXTERNAL,
@@ -466,7 +466,7 @@ pub fn typed_array_set_val(
     Ok(())
 }
 
-fn to_bigint_u64(vm: &mut Vm, val: Value) -> Result<u64, Value> {
+pub(crate) fn to_bigint_u64(vm: &mut Vm, val: Value) -> Result<u64, Value> {
     let prim = crate::coerce::to_primitive(vm, val, crate::coerce::PrimHint::Number)?;
     if prim.is_bigint() {
         let bi = crate::bigint::read_bigint(vm, prim.as_ptr().unwrap());
@@ -546,11 +546,8 @@ pub(crate) fn parse_ta_index(vm: &mut Vm, v: Value, msg: &str) -> Result<usize, 
     if n.is_nan() || n == 0.0 {
         return Ok(0);
     }
-    if !n.is_finite() || n < 0.0 {
-        return Err(vm.make_range_error(msg));
-    }
     let t = n.trunc();
-    if t > (u32::MAX as f64) {
+    if !t.is_finite() || t < 0.0 || t > (u32::MAX as f64) {
         return Err(vm.make_range_error(msg));
     }
     Ok(t as usize)
@@ -1073,9 +1070,13 @@ pub fn builtin_typed_array_set(
         if src_len > 0 {
             require_typed_array_writable(vm, dst)?;
         }
+        let mut scope = vm.root_scope();
+        let h_d = scope.root(Value::from_object(dst));
         for (i, u) in units.into_iter().enumerate() {
             let ch = String::from_utf16_lossy(&[u]);
-            typed_array_set_f64(vm, dst, offset + i, js_str_to_f64(&ch));
+            let sp = scope.vm().alloc_str(&ch).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let dp = scope.get_ptr(h_d);
+            typed_array_set_val(scope.vm(), dp, offset + i, Value::from_string(sp))?;
         }
         return Ok(Value::UNDEFINED);
     }
@@ -1239,53 +1240,7 @@ pub fn builtin_typed_array_to_reversed(vm: &mut Vm, this_val: Value) -> Result<V
     Ok(res)
 }
 
-/// `TypedArray.prototype.with(index, value)` — ES2023 non-mutating replacement.
-pub fn builtin_typed_array_with(
-    vm: &mut Vm,
-    this_val: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
-    let (_ptr, kind, len) = require_typed_array(vm, this_val, "with")?;
-    let saved = vm.push_root(this_val);
-    let r_idx = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
-    let r_val = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let rel_n =
-        crate::coerce::to_number(vm, vm.root_at(r_idx)).inspect_err(|_| vm.pop_roots(saved))?;
-    let num_v =
-        crate::coerce::to_number(vm, vm.root_at(r_val)).inspect_err(|_| vm.pop_roots(saved))?;
-    if rel_n.is_infinite() {
-        vm.pop_roots(saved);
-        return Err(vm.make_range_error("Invalid index"));
-    }
-    let rel = if rel_n.is_nan() {
-        0i64
-    } else {
-        rel_n.trunc() as i64
-    };
-    let actual = if rel >= 0 { rel } else { len as i64 + rel };
-    if actual < 0 || actual >= len as i64 {
-        vm.pop_roots(saved);
-        return Err(vm.make_range_error("Invalid index"));
-    }
-    let out = alloc_typed_array(vm, kind, len).map_err(|_| {
-        vm.pop_roots(saved);
-        vm.make_range_error("Out of memory")
-    })?;
-    let r_out = vm.push_root(Value::from_object(out));
-    let src_live = vm.root_at(saved).as_ptr().unwrap();
-    let dst_live = vm.root_at(r_out).as_ptr().unwrap();
-    for i in 0..len {
-        let v = if i == actual as usize {
-            num_v
-        } else {
-            typed_array_get_f64(vm, src_live, i)
-        };
-        typed_array_set_f64(vm, dst_live, i, v);
-    }
-    let res = vm.root_at(r_out);
-    vm.pop_roots(saved);
-    Ok(res)
-}
+pub use crate::typed_array_es2024::builtin_typed_array_with;
 
 /// `TypedArray.prototype.toSorted(compareFn?)` — ES2023 non-mutating numeric or comparator sort.
 pub fn builtin_typed_array_to_sorted(

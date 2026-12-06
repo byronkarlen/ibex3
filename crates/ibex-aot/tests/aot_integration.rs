@@ -1482,10 +1482,11 @@ for (let i = 0; i < 80; i++) {
 }
 delete arr[10]; arr[25] = { x: "10", y: 2, z: 3 }; arr[50] = { a:1,b:2,c:3,d:4,e:5, x: 5, y: 6, z: 7 };
 function sumDense(xs) { let s = 0; const n = xs.length; for (let i = 0; i < n; i++) { const o = xs[i]; s += o.x * o.y + o.z; } return s; }
-const dense = arr.map((x) => x || { a:1,b:2,c:3,d:4,x:1,y:1,z:1 });
+let holeErr = ""; try { sumDense(arr); } catch (e) { holeErr = e.name; }
+const dense = Array.from(arr, (x) => x || { a:1,b:2,c:3,d:4,x:1,y:1,z:1 });
 const inh = Object.create({ toJSON() { return "proto-tj"; } }); inh.a = 1;
 const fnTj = function () {}; fnTj.toJSON = function (k) { return "fn:" + k; };
-console.log(sumDense(dense) + "|" + JSON.stringify({ inh, f: fnTj }));"#;
+console.log(holeErr + "|" + sumDense(dense) + "|" + JSON.stringify({ inh, f: fnTj }));"#;
     let ibc = compile_js(src);
     assert!(ibex_aot::emit_c_module(&ibc).unwrap().contains("L_dar_bail_"));
     let ((interp_out, _), bin) = (run_interpreted(&ibc), dir.path().join("dar_bin"));

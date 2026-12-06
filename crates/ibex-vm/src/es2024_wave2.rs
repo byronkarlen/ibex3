@@ -1202,38 +1202,51 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                 out
             }
             Some(CellKind::Array) => {
-                let mut out = Vec::new();
-                let props = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
-                let mut props_entries: Vec<(String, bool)> = Vec::new();
-                let mut props_enum_by_idx: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
-                if !props.is_null() {
-                    let phdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(props) as *const CellHeader) };
+                let props = unsafe {
+                    (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props
+                };
+                let props_shape = if !props.is_null() {
+                    Some(unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props) as *const CellHeader)).extra })
+                } else {
+                    None
+                };
+                let mut idx_entries: Vec<(u32, String, bool)> = Vec::new();
+                for i in crate::array::array_dense_indices(scope.vm_ref(), ptr) {
+                    let name = i.to_string();
+                    let overridden = props_shape.is_some_and(|sh| {
+                        scope.vm_ref().roots.atoms.lookup(&name).is_some_and(|a| {
+                            scope.vm_ref().shapes.lookup(sh, a).is_some()
+                        })
+                    });
+                    if !overridden {
+                        idx_entries.push((i as u32, name, true));
+                    }
+                }
+                let mut non_idx: Vec<(String, bool)> = Vec::new();
+                if let Some(sh) = props_shape {
                     let keys = crate::descriptor::order_own_prop_keys(
                         &scope.vm_ref().roots.atoms,
-                        scope.vm_ref().shapes.own_keys_in_order(phdr.extra),
+                        scope.vm_ref().shapes.own_keys_in_order(sh),
                     );
                     for (atom, desc) in keys {
                         if !scope.vm_ref().roots.atoms.is_hidden_atom(atom) {
                             let name = scope.vm_ref().roots.atoms.get_str(atom);
                             let is_enum = (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0;
                             if let Some(idx) = crate::descriptor::parse_array_index_str(name) {
-                                props_enum_by_idx.insert(idx as usize, is_enum);
+                                idx_entries.push((idx, name.to_owned(), is_enum));
                             } else {
-                                props_entries.push((name.to_owned(), is_enum));
+                                non_idx.push((name.to_owned(), is_enum));
                             }
                         }
                     }
                 }
-                let len = array_len(scope.vm_ref(), ptr);
-                for i in 0..len {
-                    if let Some(&is_enum) = props_enum_by_idx.get(&i) {
-                        out.push((i.to_string(), is_enum));
-                    } else if crate::array::array_has(scope.vm_ref(), ptr, i) {
-                        out.push((i.to_string(), true));
-                    }
+                idx_entries.sort_by_key(|(idx, _, _)| *idx);
+                let mut out = Vec::with_capacity(idx_entries.len() + non_idx.len() + 1);
+                for (_, name, is_enum) in idx_entries {
+                    out.push((name, is_enum));
                 }
                 out.push(("length".to_owned(), false));
-                out.extend(props_entries);
+                out.extend(non_idx);
                 out
             }
             _ => {
@@ -1378,7 +1391,7 @@ pub(crate) fn try_record_getter_pic(
 ) {
     let Some(p) = pic else { return };
     if receiver_shape == 0
-        || receiver_shape >= crate::abi::SYNTH_SHAPE_STRING
+        || !vm.shapes.is_valid_id(receiver_shape)
         || vm.shapes.is_dict(receiver_shape)
         || !slot_val.is_cell()
     {

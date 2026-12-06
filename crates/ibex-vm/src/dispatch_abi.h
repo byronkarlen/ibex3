@@ -118,6 +118,8 @@
 #define IBEX_AOT_ABI_VERSION 2u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
+#define FUNC_FLAG_DERIVED_CTOR (1u << 7)
+#define FUNC_FLAG_NON_CONSTRUCTOR_MASK ((1u << 2) | (1u << 3) | (1u << 5))
 #define IBEX_AOT_MAX_DEPTH   256u
 
 /* External Pointer Table constants & entry (exact lockstep with crates/ibex-heap/src/ept.rs) */
@@ -335,7 +337,7 @@ struct VmState {
     uint32_t weakmap_proto;
     uint32_t empty_str;
     uint32_t null_proto_shape_id;
-    uint32_t pad2;
+    uint32_t array_push_clean_epoch;
     uint32_t obj_len_shapes[4];
     uint32_t obj_len_slots[4];
     const EptEntry *ept_entries;
@@ -913,7 +915,7 @@ IBEX_ALWAYS_INLINE uint64_t inline_typeof_val(const VmState *vm, const uint8_t *
     else if ((v & PTAG_MASK) == PTAG_OBJECT) {
         uint32_t meta; memcpy(&meta, cage + (uint32_t)v, 4);
         uint32_t k = meta & 0xffu;
-        int is_fn = (k == CELL_CLOSURE) || (k == CELL_NATIVE_FN) || (k == CELL_PROXY && (meta >> 16) != 0u);
+        int is_fn = (k == CELL_CLOSURE) || (k == CELL_NATIVE_FN) || (k == CELL_PROXY && (meta >> 16) != 0u) || ((uint32_t)v == vm->function_proto);
         sid = is_fn ? vm->typeof_strs[7] : vm->typeof_strs[1];
     } else if ((v & ETAG_MASK) == ETAG_SYMBOL) sid = vm->typeof_strs[5];
     else if ((v & PTAG_MASK) == PTAG_BIGINT) sid = vm->typeof_strs[6];
@@ -1485,14 +1487,7 @@ static inline int str_key_eq_1b(
     return 0;
 }
 
-extern int ibex_try_call_coll_fast(
-    VmState *vm,
-    uint8_t *cage,
-    uint32_t bid,
-    uint64_t slow_this,
-    const uint64_t *slow_args,
-    uint32_t slow_argc,
-    uint64_t *out_res
-);
+extern int ibex_try_call_coll_fast(VmState *vm, uint8_t *cage, uint32_t bid,
+    uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 
 #endif

@@ -21,7 +21,7 @@ pub const FLAG_D: u32 = 1 << 6;
 
 pub(crate) const MAX_BACKTRACK_STEPS: usize = 4_000_000;
 pub(crate) const MAX_BT_STACK: usize = 65_536;
-pub(crate) const MAX_CAPTURES: usize = 64;
+pub(crate) const MAX_CAPTURES: usize = 512;
 
 /// Parse JS RegExp flag characters into a bitmask; rejects duplicates or unknown flags.
 pub fn parse_flags(flags: &str) -> Result<u32, String> {
@@ -225,10 +225,17 @@ impl CharClass {
 
     #[inline]
     pub(crate) fn matches_non_ascii(&self, u: u16, icase: bool) -> bool {
-        let cu = if icase { fold_unit(u, false) } else { u };
+        self.matches_non_ascii_mode(u, icase, false)
+    }
+
+    #[inline]
+    fn matches_non_ascii_mode(&self, u: u16, icase: bool, unicode: bool) -> bool {
+        let cu = if icase { fold_unit(u, unicode) } else { u };
         self.ranges.iter().any(|&(lo, hi)| {
             if icase {
-                (u >= lo && u <= hi) || (cu >= fold_unit(lo, false) && cu <= fold_unit(hi, false))
+                (u >= lo && u <= hi)
+                    || (lo == hi && cu == fold_unit(lo, unicode))
+                    || (lo < hi && cu >= fold_unit(lo, unicode) && cu <= fold_unit(hi, unicode))
             } else {
                 u >= lo && u <= hi
             }
@@ -237,11 +244,28 @@ impl CharClass {
 
     #[inline]
     pub(crate) fn matches(&self, u: u16, icase: bool) -> bool {
+        self.matches_mode(u, icase, false)
+    }
+
+    #[inline]
+    fn matches_mode(&self, u: u16, icase: bool, unicode: bool) -> bool {
         let mut hit = if u < 128 {
             let b = u as u8;
-            ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0
+            let direct = ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0;
+            direct || (unicode && icase && self.matches_non_ascii_mode(u, true, true))
         } else {
-            self.matches_non_ascii(u, icase)
+            let direct = self.matches_non_ascii_mode(u, icase, unicode);
+            if !direct && unicode && icase {
+                let fu = fold_unit(u, true);
+                if fu < 128 {
+                    let b = fu as u8;
+                    ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0
+                } else {
+                    false
+                }
+            } else {
+                direct
+            }
         };
         if !hit && self.specials != 0 {
             let s = self.specials;
@@ -269,7 +293,7 @@ impl CharClass {
     #[inline]
     pub(crate) fn matches_cp(&self, cp: u32, icase: bool) -> bool {
         if cp <= 0xFFFF {
-            return self.matches(cp as u16, icase);
+            return self.matches_mode(cp as u16, icase, true);
         }
         // Supplementary code points are never ASCII, never in BMP ranges, and never \d/\w/\s,
         // so only \D (bit 1), \W (bit 3), \S (bit 5) or Unicode properties match before negation.
@@ -449,8 +473,15 @@ fn fold_unit(u: u16, unicode: bool) -> u16 {
     if (b'A' as u16..=b'Z' as u16).contains(&u) {
         u + 32
     } else if u >= 128 {
-        if unicode && u == 0x017F {
-            return b's' as u16;
+        if unicode {
+            match u {
+                0x017F => return b's' as u16,
+                0x212A => return b'k' as u16,
+                0x1FD3 => return 0x0390,
+                0x1FE3 => return 0x03B0,
+                0xFB06 => return 0xFB05,
+                _ => {}
+            }
         }
         let Some(c) = char::from_u32(u as u32) else {
             return u;
@@ -797,6 +828,24 @@ impl Compiler {
     }
 }
 
+fn validate_unicode_backrefs(ast: &Ast, num_captures: usize) -> Result<(), String> {
+    match ast {
+        Ast::Backref(n) if *n >= num_captures => {
+            Err("Invalid decimal escape in Unicode RegExp".into())
+        }
+        Ast::Seq(xs) | Ast::Alt(xs) => {
+            for x in xs {
+                validate_unicode_backrefs(x, num_captures)?;
+            }
+            Ok(())
+        }
+        Ast::Group { inner, .. } | Ast::Repeat { inner, .. } | Ast::Lookaround { inner, .. } => {
+            validate_unicode_backrefs(inner, num_captures)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn capture_range(ast: &Ast) -> Option<(u16, u16)> {
     fn visit(a: &Ast, lo: &mut usize, hi: &mut usize) {
         match a {
@@ -966,6 +1015,9 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
     let ast = parser.parse_disjunction()?;
     if parser.pos != parser.units.len() {
         return Err("Unmatched ')' in RegExp".into());
+    }
+    if (flags & FLAG_U) != 0 {
+        validate_unicode_backrefs(&ast, parser.num_captures)?;
     }
     let has_start_anchor = is_anchored_start(&ast, false);
     let multiline = (flags & FLAG_M) != 0;

@@ -3,8 +3,7 @@
 
 use crate::collections::{prop_key_to_atom, same_value};
 use crate::object::{
-    alloc_array, alloc_object_with_proto, array_get, array_has, array_len, array_push, array_set,
-    array_set_length, ensure_aux_props, get_prop_result, put_own_prop_unchecked,
+    alloc_object_with_proto, array_get, array_has, array_len, array_set, array_set_length, ensure_aux_props, get_prop_result, put_own_prop_unchecked,
     read_own_slot, value_to_array_index, write_own_slot,
 };
 use crate::shape::{
@@ -12,11 +11,9 @@ use crate::shape::{
     SHAPE_FLAG_FROZEN, SHAPE_FLAG_HAS_ACCESSOR, SHAPE_FLAG_NON_EXTENSIBLE, SHAPE_FLAG_SEALED,
 };
 use crate::string::{AtomTable, value_to_bool};
-use crate::typed_array::typed_array_get;
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayCell, CellHeader, CellKind, ClosureCell, ElementsKind, FLAG_FN_LENGTH_DELETED,
-    FLAG_FN_NAME_DELETED, FLAG_FROZEN, NativeFnCell, ObjectCell, OutOfMemory,
+    ArrayCell, CellHeader, CellKind, ClosureCell, FLAG_FN_LENGTH_DELETED, FLAG_FN_NAME_DELETED, FLAG_FROZEN, NativeFnCell, ObjectCell, OutOfMemory,
     SmallValueArrayCell, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
@@ -388,7 +385,7 @@ pub fn invalidate_add_ics(vm: &mut Vm) {
     }
 }
 
-fn add_own_prop_with_attrs(
+pub(crate) fn add_own_prop_with_attrs(
     vm: &mut Vm,
     obj_root: usize,
     atom: u32,
@@ -671,6 +668,14 @@ pub fn builtin_define_property(
                 if vm.shapes.lookup(sh_p, atom).is_none() && crate::es2024_ops::closure_has_implicit_prototype(vm, cl_live) {
                     let _ = ensure_closure_prototype(vm, vm.root_at(saved));
                 }
+                let p_cur = vm.root_at(r_p).as_ptr().unwrap();
+                let sh = unsafe { (*(vm.heap.ptr_to_raw(p_cur) as *const ObjectCell)).header.extra };
+                if vm.shapes.lookup(sh, atom).is_none()
+                    && crate::es2024_ops::closure_has_prototype(vm, cl_live)
+                {
+                    let fn_val = vm.root_at(saved);
+                    let _ = ensure_closure_prototype(vm, fn_val);
+                }
             }
             let p_live = vm.root_at(r_p).as_ptr().unwrap();
             vm.pop_roots(r_p);
@@ -914,7 +919,29 @@ pub fn builtin_get_own_property_descriptor(
     obj: Value,
     key: Value,
 ) -> Result<Value, Value> {
+    if obj.is_null() || obj.is_undefined() {
+        return Err(vm.make_type_error("Cannot convert undefined or null to object"));
+    }
     if !obj.is_object() {
+        let mut scope = vm.root_scope();
+        let h_obj = scope.root(obj);
+        let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+        let obj_live = scope.get(h_obj);
+        if obj_live.is_string() {
+            let sp = obj_live.as_ptr().unwrap();
+            let s = unsafe { crate::string::heap_string_to_rust(&scope.vm_ref().heap, sp) };
+            let units: Vec<u16> = s.encode_utf16().collect();
+            if atom == scope.vm_ref().wk.length {
+                return make_data_desc_obj(scope.vm(), Value::from_f64(units.len() as f64), false, false, false);
+            }
+            if let Some(idx) = parse_array_index_str(scope.vm_ref().roots.atoms.get_str(atom))
+                && (idx as usize) < units.len()
+            {
+                let ch = String::from_utf16_lossy(&[units[idx as usize]]);
+                let cp = scope.vm().alloc_str(&ch).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                return make_data_desc_obj(scope.vm(), Value::from_string(cp), false, true, false);
+            }
+        }
         return Ok(Value::UNDEFINED);
     }
     let mut scope = vm.root_scope();
@@ -964,9 +991,19 @@ pub fn builtin_get_own_property_descriptor(
                     return descriptor_from_obj(scope.vm(), p, atom);
                 }
             }
-            if atom == scope.vm_ref().wk.prototype && crate::es2024_ops::closure_has_implicit_prototype(scope.vm_ref(), ptr) {
-                let pv = ensure_closure_prototype(scope.vm(), Value::from_object(ptr))?;
-                return make_data_desc_obj(scope.vm(), pv, true, false, false);
+            if atom == scope.vm_ref().wk.prototype
+                && !hdr.is_frozen_cell()
+                && crate::es2024_ops::closure_has_prototype(scope.vm_ref(), ptr)
+            {
+                let obj_v = scope.get(h_obj);
+                let _ = ensure_closure_prototype(scope.vm(), obj_v)?;
+                let p2 = unsafe {
+                    (*(scope.vm_ref().heap.ptr_to_raw(scope.get_ptr(h_obj)) as *const ClosureCell))
+                        .props
+                };
+                if !p2.is_null() {
+                    return descriptor_from_obj(scope.vm(), p2, atom);
+                }
             }
             if let Some(val) = fn_implicit_prop(scope.vm(), ptr, CellKind::Closure, atom) {
                 return make_data_desc_obj(scope.vm(), val, false, false, !hdr.is_frozen_cell());
@@ -1203,234 +1240,7 @@ pub fn order_own_prop_keys(
     out
 }
 
-fn push_kv_item(
-    vm: &mut Vm,
-    arr_root: usize,
-    mode: u8,
-    key_atom: Option<u32>,
-    key_name: &str,
-    val: Value,
-) -> Result<(), Value> {
-    let vr = vm.push_root(val);
-    let item = match mode {
-        0 => {
-            let sp = match key_atom {
-                Some(a) => vm.get_atom_str_cell(a),
-                None => vm.alloc_str(key_name),
-            }
-            .map_err(|_| vm.make_range_error("oom"))?;
-            Value::from_string(sp)
-        }
-        1 => vm.root_at(vr),
-        _ => {
-            let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
-                .map_err(|_| vm.make_range_error("oom"))?;
-            let pr = vm.push_root(Value::from_object(pair));
-            let sp = match key_atom {
-                Some(a) => vm.get_atom_str_cell(a),
-                None => vm.alloc_str(key_name),
-            }
-            .map_err(|_| vm.make_range_error("oom"))?;
-            let p_live = vm.root_at(pr).as_ptr().unwrap();
-            let _ = array_push(vm, p_live, Value::from_string(sp));
-            let p_live = vm.root_at(pr).as_ptr().unwrap();
-            let v_live = vm.root_at(vr);
-            let _ = array_push(vm, p_live, v_live);
-            let out_pair = vm.root_at(pr);
-            vm.pop_roots(pr);
-            out_pair
-        }
-    };
-    vm.pop_roots(vr);
-    let arr_live = vm.root_at(arr_root).as_ptr().unwrap();
-    array_push(vm, arr_live, item)
-        .map(|_| ())
-        .map_err(|_| vm.make_range_error("oom"))
-}
-
-/// GC-stress-safe shared implementation for `Object.keys` (`mode = 0`), `Object.values` (`1`),
-/// and `Object.entries` (`2`) using ECMAScript `OrdinaryOwnPropertyKeys` ordering.
-pub fn builtin_object_keys_values_entries(
-    vm: &mut Vm,
-    target: Value,
-    mode: u8,
-) -> Result<Value, Value> {
-    if target.is_null() || target.is_undefined() {
-        return Err(vm.make_type_error("Cannot convert undefined or null to object"));
-    }
-    let saved = vm.push_root(target);
-    if target.is_object() {
-        let ptr = target.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if hdr.kind() == Some(CellKind::Object)
-            && let Some(fast_res) = crate::object_fast::fast_object_keys_values_entries(vm, saved, mode)
-                .inspect_err(|_| vm.pop_roots(saved))?
-        {
-            vm.pop_roots(saved);
-            return Ok(fast_res);
-        }
-    }
-    let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
-        .map_err(|_| vm.make_range_error("out of memory"))?;
-    let arr_r = vm.push_root(Value::from_object(arr));
-    let target_live = vm.root_at(saved);
-    if target_live.is_string() {
-        let s = unsafe {
-            crate::string::heap_string_to_rust(&vm.heap, target_live.as_ptr().unwrap())
-        };
-        let units: Vec<u16> = s.encode_utf16().collect();
-        for (i, u) in units.into_iter().enumerate() {
-            let v = if mode != 0 {
-                let ch = String::from_utf16_lossy(&[u]);
-                let p = vm.alloc_str(&ch).map_err(|_| vm.make_range_error("oom"))?;
-                Value::from_string(p)
-            } else {
-                Value::UNDEFINED
-            };
-            push_kv_item(vm, arr_r, mode, None, &i.to_string(), v)?;
-        }
-        let res = vm.root_at(arr_r);
-        vm.pop_roots(saved);
-        return Ok(res);
-    }
-    if !target_live.is_object() {
-        let res = vm.root_at(arr_r);
-        vm.pop_roots(saved);
-        return Ok(res);
-    }
-    let ptr = target_live.as_ptr().unwrap();
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() == Some(CellKind::Proxy) {
-        vm.pop_roots(saved);
-        return crate::es2024_ops::builtin_object_keys_proxy(vm, target_live, mode);
-    }
-    match hdr.kind() {
-        Some(CellKind::Object) => {
-            if let Some((_, indices)) = crate::es2024_ops::boxed_string_indices(vm, target_live) {
-                for i in indices {
-                    let val = if mode != 0 {
-                        let s = crate::es2024_ops::boxed_string_index(vm, vm.root_at(saved), i).unwrap();
-                        crate::es2024_ops::boxed_string_get_index(vm, s, i as usize)?
-                    } else { Value::UNDEFINED };
-                    push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
-                }
-            }
-            let obj_live = vm.root_at(saved).as_ptr().unwrap();
-            let cur_sh = unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *const ObjectCell)).header.extra };
-            let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(cur_sh));
-            for (atom, desc) in keys {
-                if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
-                    continue;
-                }
-                let val = if mode != 0 {
-                    // ES2024 §7.3.23 EnumerableOwnPropertyNames: re-check live descriptor (a prior getter may delete or hide this key).
-                    let obj_v = vm.root_at(saved);
-                    let obj_p = obj_v.as_ptr().unwrap();
-                    let cur_shape = unsafe { (*(vm.heap.ptr_to_raw(obj_p) as *const ObjectCell)).header.extra };
-                    let Some(live_desc) = vm.shapes.lookup(cur_shape, atom) else {
-                        continue;
-                    };
-                    if (live_desc.attrs & PROP_ENUMERABLE) == 0 {
-                        continue;
-                    }
-                    read_own_prop_value(vm, obj_v, obj_p, live_desc)?
-                } else {
-                    Value::UNDEFINED
-                };
-                push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
-            }
-        }
-        Some(CellKind::Array) => {
-            let len = array_len(vm, ptr);
-            for i in 0..len {
-                let arr_p = vm.root_at(saved).as_ptr().unwrap();
-                if !array_has(vm, arr_p, i) {
-                    continue;
-                }
-                let val = if mode != 0 {
-                    array_get(vm, arr_p, i)
-                } else {
-                    Value::UNDEFINED
-                };
-                push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
-            }
-            let props = unsafe {
-                (*(vm.heap.ptr_to_raw(vm.root_at(saved).as_ptr().unwrap()) as *const ArrayCell))
-                    .props
-            };
-            if !props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-                let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps));
-                for (atom, desc) in keys {
-                    if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
-                        continue;
-                    }
-                    let val = if mode != 0 {
-                        let arr_v = vm.root_at(saved);
-                        let p_live = unsafe {
-                            (*(vm.heap.ptr_to_raw(arr_v.as_ptr().unwrap()) as *const ArrayCell))
-                                .props
-                        };
-                        read_own_prop_value(vm, arr_v, p_live, desc)?
-                    } else {
-                        Value::UNDEFINED
-                    };
-                    push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
-                }
-            }
-        }
-        Some(CellKind::TypedArray) => {
-            let len = hdr.extra as usize;
-            for i in 0..len {
-                let val = if mode != 0 {
-                    typed_array_get(vm, vm.root_at(saved).as_ptr().unwrap(), i)
-                } else {
-                    Value::UNDEFINED
-                };
-                push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
-            }
-        }
-        Some(CellKind::Closure | CellKind::NativeFn) => {
-            let is_cl = hdr.kind() == Some(CellKind::Closure);
-            let props = if is_cl {
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props }
-            } else {
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props }
-            };
-            if !props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-                let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps));
-                for (atom, desc) in keys {
-                    if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
-                        continue;
-                    }
-                    let val = if mode != 0 {
-                        let fn_v = vm.root_at(saved);
-                        let p_live = if is_cl {
-                            unsafe {
-                                (*(vm.heap.ptr_to_raw(fn_v.as_ptr().unwrap()) as *const ClosureCell))
-                                    .props
-                            }
-                        } else {
-                            unsafe {
-                                (*(vm.heap.ptr_to_raw(fn_v.as_ptr().unwrap()) as *const NativeFnCell))
-                                    .props
-                            }
-                        };
-                        read_own_prop_value(vm, fn_v, p_live, desc)?
-                    } else {
-                        Value::UNDEFINED
-                    };
-                    push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
-                }
-            }
-        }
-        _ => {}
-    }
-    let res = vm.root_at(arr_r);
-    vm.pop_roots(saved);
-    Ok(res)
-}
+pub use crate::object_fast::builtin_object_keys_values_entries;
 
 /// Shared own property names list (including non-enumerable) for `Object.getOwnPropertyNames`.
 pub fn collect_own_property_names(vm: &Vm, target: Value) -> Vec<String> {

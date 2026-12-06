@@ -16,7 +16,7 @@ use oxc_span::GetSpan;
 use crate::{
     CompileError, Result,
     ir::Label,
-    lower::{Key, Lower},
+    lower::Lower,
     opt,
     resumable::{args_suspend, expr_suspends, jsx_children_suspend, jsx_element_suspends},
 };
@@ -740,8 +740,14 @@ impl<'a> Lower<'_, '_, 'a> {
         match unwrap_ts(expr) {
             Expression::StaticMemberExpression(m) => {
                 if matches!(unwrap_parens_and_ts(&m.object), Expression::Super(_)) {
-                    let key = Key::Id(self.atom(m.property.name.as_str())?);
-                    self.emit_super_get(dst, &key)?;
+                    let mark = self.mark();
+                    let (target, recv, key) = self.eval_super_ref(
+                        None,
+                        Some(m.property.name.as_str()),
+                        "super property outside class method",
+                    )?;
+                    self.emit_super_get_ref(dst, target, recv, &key)?;
+                    self.release(mark);
                     return self.emit_outer_ts_wrappers(orig_expr, dst);
                 }
                 let mark = self.mark();
@@ -757,8 +763,12 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::ComputedMemberExpression(m) => {
                 if matches!(unwrap_parens_and_ts(&m.object), Expression::Super(_)) {
                     let mark = self.mark();
-                    let key = self.expr(&m.expression)?;
-                    self.emit_super_get(dst, &Key::Register(key))?;
+                    let (target, recv, key) = self.eval_super_ref(
+                        Some(&m.expression),
+                        None,
+                        "super property outside class method",
+                    )?;
+                    self.emit_super_get_ref(dst, target, recv, &key)?;
                     self.release(mark);
                     return self.emit_outer_ts_wrappers(orig_expr, dst);
                 }
@@ -894,9 +904,15 @@ impl<'a> Lower<'_, '_, 'a> {
         match unwrap_parens_and_ts(&c.callee) {
             Expression::StaticMemberExpression(m) => {
                 if matches!(unwrap_parens_and_ts(&m.object), Expression::Super(_)) {
-                    self.load_this(base + 1)?;
-                    let key = Key::Id(self.atom(m.property.name.as_str())?);
-                    self.emit_super_get(base, &key)?;
+                    let m2 = self.mark();
+                    let (target, recv, key) = self.eval_super_ref(
+                        None,
+                        Some(m.property.name.as_str()),
+                        "super property outside class method",
+                    )?;
+                    self.mov(base + 1, recv);
+                    self.emit_super_get_ref(base, target, recv, &key)?;
+                    self.release(m2);
                 } else {
                     self.chain_expr(&m.object, base + 1, skip)?;
                     if m.optional {
@@ -907,9 +923,15 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::ComputedMemberExpression(m) => {
                 if matches!(unwrap_parens_and_ts(&m.object), Expression::Super(_)) {
-                    self.load_this(base + 1)?;
-                    let key = self.expr(&m.expression)?;
-                    self.emit_super_get(base, &Key::Register(key))?;
+                    let m2 = self.mark();
+                    let (target, recv, key) = self.eval_super_ref(
+                        Some(&m.expression),
+                        None,
+                        "super property outside class method",
+                    )?;
+                    self.mov(base + 1, recv);
+                    self.emit_super_get_ref(base, target, recv, &key)?;
+                    self.release(m2);
                 } else {
                     self.chain_expr(&m.object, base + 1, skip)?;
                     if m.optional {

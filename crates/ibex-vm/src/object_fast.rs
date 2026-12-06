@@ -4,15 +4,18 @@
 //! - Shape-cloning & cached-key `Object.assign`
 //! - Direct own-slot `Object.defineProperty` descriptor parsing
 
+use crate::array::{array_dense_indices, array_get, array_push};
 use crate::builtins::BuiltinId;
-use crate::descriptor::ParsedDesc;
+use crate::descriptor::{ParsedDesc, order_own_prop_keys, parse_array_index_str, read_own_prop_value};
 use crate::object::{alloc_array, put_prop_with_ic, read_own_slot};
 use crate::proxy::is_callable;
 use crate::shape::{PROP_ACCESSOR, PROP_ENUMERABLE};
-use crate::string::value_to_bool;
+use crate::string::{heap_string_to_rust, heap_strings_equal, js_str_to_f64, value_to_bool};
+use crate::typed_array::typed_array_get;
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayCell, CellHeader, CellKind, ElementsKind, ObjectCell, SmallValueArrayCell, sv_array_size,
+    ArrayCell, CellHeader, CellKind, ClosureCell, ElementsKind, NativeFnCell, ObjectCell,
+    SmallValueArrayCell, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
@@ -829,4 +832,352 @@ pub(crate) fn try_fast_tag_arguments_obj(
     write_slot(scope.vm(), obj_live, len + 2, pair_sv);
     write_slot(scope.vm(), obj_live, len + 3, SmallValue::TRUE);
     Ok(Some(Value::from_object(obj_live)))
+}
+
+fn push_kv_item(
+    vm: &mut Vm,
+    arr_root: usize,
+    mode: u8,
+    key_atom: Option<u32>,
+    key_name: &str,
+    val: Value,
+) -> Result<(), Value> {
+    let vr = vm.push_root(val);
+    let item = match mode {
+        0 => {
+            let sp = match key_atom {
+                Some(a) => vm.get_atom_str_cell(a),
+                None => vm.alloc_str(key_name),
+            }
+            .map_err(|_| vm.make_range_error("oom"))?;
+            Value::from_string(sp)
+        }
+        1 => vm.root_at(vr),
+        _ => {
+            let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
+                .map_err(|_| vm.make_range_error("oom"))?;
+            let pr = vm.push_root(Value::from_object(pair));
+            let sp = match key_atom {
+                Some(a) => vm.get_atom_str_cell(a),
+                None => vm.alloc_str(key_name),
+            }
+            .map_err(|_| vm.make_range_error("oom"))?;
+            let p_live = vm.root_at(pr).as_ptr().unwrap();
+            let _ = array_push(vm, p_live, Value::from_string(sp));
+            let p_live = vm.root_at(pr).as_ptr().unwrap();
+            let v_live = vm.root_at(vr);
+            let _ = array_push(vm, p_live, v_live);
+            let out_pair = vm.root_at(pr);
+            vm.pop_roots(pr);
+            out_pair
+        }
+    };
+    vm.pop_roots(vr);
+    let arr_live = vm.root_at(arr_root).as_ptr().unwrap();
+    array_push(vm, arr_live, item)
+        .map(|_| ())
+        .map_err(|_| vm.make_range_error("oom"))
+}
+
+/// GC-stress-safe shared implementation for `Object.keys` (`mode = 0`), `Object.values` (`1`),
+/// and `Object.entries` (`2`) using ECMAScript `OrdinaryOwnPropertyKeys` ordering.
+pub fn builtin_object_keys_values_entries(
+    vm: &mut Vm,
+    target: Value,
+    mode: u8,
+) -> Result<Value, Value> {
+    if target.is_null() || target.is_undefined() {
+        return Err(vm.make_type_error("Cannot convert undefined or null to object"));
+    }
+    let saved = vm.push_root(target);
+    if target.is_object() {
+        let ptr = target.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Object)
+            && let Some(fast_res) = fast_object_keys_values_entries(vm, saved, mode)
+                .inspect_err(|_| vm.pop_roots(saved))?
+        {
+            vm.pop_roots(saved);
+            return Ok(fast_res);
+        }
+    }
+    let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
+        .map_err(|_| vm.make_range_error("out of memory"))?;
+    let arr_r = vm.push_root(Value::from_object(arr));
+    let target_live = vm.root_at(saved);
+    if target_live.is_string() {
+        let s = unsafe {
+            crate::string::heap_string_to_rust(&vm.heap, target_live.as_ptr().unwrap())
+        };
+        let units: Vec<u16> = s.encode_utf16().collect();
+        for (i, u) in units.into_iter().enumerate() {
+            let v = if mode != 0 {
+                let ch = String::from_utf16_lossy(&[u]);
+                let p = vm.alloc_str(&ch).map_err(|_| vm.make_range_error("oom"))?;
+                Value::from_string(p)
+            } else {
+                Value::UNDEFINED
+            };
+            push_kv_item(vm, arr_r, mode, None, &i.to_string(), v)?;
+        }
+        let res = vm.root_at(arr_r);
+        vm.pop_roots(saved);
+        return Ok(res);
+    }
+    if !target_live.is_object() {
+        let res = vm.root_at(arr_r);
+        vm.pop_roots(saved);
+        return Ok(res);
+    }
+    let ptr = target_live.as_ptr().unwrap();
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::Proxy) {
+        vm.pop_roots(saved);
+        return crate::es2024_ops::builtin_object_keys_proxy(vm, target_live, mode);
+    }
+    match hdr.kind() {
+        Some(CellKind::Object) => {
+            if let Some((_, indices)) = crate::es2024_ops::boxed_string_indices(vm, target_live) {
+                for i in indices {
+                    let val = if mode != 0 {
+                        let s = crate::es2024_ops::boxed_string_index(vm, vm.root_at(saved), i).unwrap();
+                        crate::es2024_ops::boxed_string_get_index(vm, s, i as usize)?
+                    } else { Value::UNDEFINED };
+                    push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
+                }
+            }
+            let obj_live = vm.root_at(saved).as_ptr().unwrap();
+            let cur_sh = unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *const ObjectCell)).header.extra };
+            let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(cur_sh));
+            for (atom, desc) in keys {
+                if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
+                    continue;
+                }
+                let val = if mode != 0 {
+                    let obj_v = vm.root_at(saved);
+                    let obj_p = obj_v.as_ptr().unwrap();
+                    let cur_shape = unsafe { (*(vm.heap.ptr_to_raw(obj_p) as *const ObjectCell)).header.extra };
+                    let Some(live_desc) = vm.shapes.lookup(cur_shape, atom) else {
+                        continue;
+                    };
+                    if (live_desc.attrs & PROP_ENUMERABLE) == 0 {
+                        continue;
+                    }
+                    read_own_prop_value(vm, obj_v, obj_p, live_desc)?
+                } else {
+                    Value::UNDEFINED
+                };
+                push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
+            }
+        }
+        Some(CellKind::Array) => {
+            // Merge dense-storage indices and enumerable aux-props array indices in ascending numeric order.
+            let dense = array_dense_indices(vm, ptr);
+            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
+            let mut prop_indices: Vec<(usize, u32, crate::shape::PropDesc)> = Vec::new();
+            let mut other_props: Vec<(u32, crate::shape::PropDesc)> = Vec::new();
+            if !props.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                for (atom, desc) in vm.shapes.own_keys_in_order(ps) {
+                    if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
+                        continue;
+                    }
+                    if let Some(idx) = parse_array_index_str(vm.roots.atoms.get_str(atom)) {
+                        prop_indices.push((idx as usize, atom, desc));
+                    } else {
+                        other_props.push((atom, desc));
+                    }
+                }
+                prop_indices.sort_by_key(|&(i, _, _)| i);
+            }
+            let (mut di, mut pi) = (0usize, 0usize);
+            while di < dense.len() || pi < prop_indices.len() {
+                let take_dense = pi >= prop_indices.len()
+                    || (di < dense.len() && dense[di] < prop_indices[pi].0);
+                if take_dense {
+                    let i = dense[di];
+                    di += 1;
+                    let arr_p = vm.root_at(saved).as_ptr().unwrap();
+                    let val = if mode != 0 { array_get(vm, arr_p, i) } else { Value::UNDEFINED };
+                    push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
+                } else {
+                    let (idx, atom, desc) = prop_indices[pi];
+                    pi += 1;
+                    if di < dense.len() && dense[di] == idx {
+                        di += 1;
+                    }
+                    let val = if mode != 0 {
+                        let arr_v = vm.root_at(saved);
+                        let p_live = unsafe { (*(vm.heap.ptr_to_raw(arr_v.as_ptr().unwrap()) as *const ArrayCell)).props };
+                        read_own_prop_value(vm, arr_v, p_live, desc)?
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
+                }
+            }
+            for (atom, desc) in other_props {
+                let val = if mode != 0 {
+                    let arr_v = vm.root_at(saved);
+                    let p_live = unsafe { (*(vm.heap.ptr_to_raw(arr_v.as_ptr().unwrap()) as *const ArrayCell)).props };
+                    read_own_prop_value(vm, arr_v, p_live, desc)?
+                } else {
+                    Value::UNDEFINED
+                };
+                push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
+            }
+        }
+        Some(CellKind::TypedArray) => {
+            let len = hdr.extra as usize;
+            for i in 0..len {
+                let val = if mode != 0 {
+                    typed_array_get(vm, vm.root_at(saved).as_ptr().unwrap(), i)
+                } else {
+                    Value::UNDEFINED
+                };
+                push_kv_item(vm, arr_r, mode, None, &i.to_string(), val)?;
+            }
+        }
+        Some(CellKind::Closure | CellKind::NativeFn) => {
+            let is_cl = hdr.kind() == Some(CellKind::Closure);
+            let props = if is_cl {
+                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props }
+            } else {
+                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props }
+            };
+            if !props.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps));
+                for (atom, desc) in keys {
+                    if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
+                        continue;
+                    }
+                    let val = if mode != 0 {
+                        let fn_v = vm.root_at(saved);
+                        let p_live = if is_cl {
+                            unsafe { (*(vm.heap.ptr_to_raw(fn_v.as_ptr().unwrap()) as *const ClosureCell)).props }
+                        } else {
+                            unsafe { (*(vm.heap.ptr_to_raw(fn_v.as_ptr().unwrap()) as *const NativeFnCell)).props }
+                        };
+                        read_own_prop_value(vm, fn_v, p_live, desc)?
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    push_kv_item(vm, arr_r, mode, Some(atom), "", val)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    let res = vm.root_at(arr_r);
+    vm.pop_roots(saved);
+    Ok(res)
+}
+
+#[inline]
+pub fn value_to_number(vm: &Vm, v: Value) -> f64 {
+    if let Some(n) = v.as_f64() {
+        return n;
+    }
+    if v.is_undefined() {
+        return f64::NAN;
+    }
+    if v.is_null() {
+        return 0.0;
+    }
+    if let Some(b) = v.as_bool() {
+        return if b { 1.0 } else { 0.0 };
+    }
+    if v.is_string() {
+        let s = unsafe { heap_string_to_rust(&vm.heap, v.as_ptr().unwrap()) };
+        return js_str_to_f64(&s);
+    }
+    f64::NAN
+}
+
+#[inline]
+pub fn js_strict_eq(vm: &Vm, a: Value, b: Value) -> bool {
+    if a.is_number() && b.is_number() {
+        return a.as_f64_unchecked() == b.as_f64_unchecked();
+    }
+    if a.raw() == b.raw() {
+        return true;
+    }
+    if a.is_string() && b.is_string() {
+        return unsafe { heap_strings_equal(&vm.heap, a.as_ptr().unwrap(), b.as_ptr().unwrap()) };
+    }
+    if a.is_bigint() && b.is_bigint() {
+        return crate::bigint::bigint_eq(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap());
+    }
+    false
+}
+
+pub fn js_abstract_eq(vm: &Vm, a: Value, b: Value) -> bool {
+    if (a.is_null() && b.is_undefined()) || (a.is_undefined() && b.is_null()) {
+        return true;
+    }
+    if a.is_number() && b.is_number() {
+        return a.as_f64_unchecked() == b.as_f64_unchecked();
+    }
+    if a.is_string() && b.is_string() {
+        return unsafe { heap_strings_equal(&vm.heap, a.as_ptr().unwrap(), b.as_ptr().unwrap()) };
+    }
+    if a.is_bigint() && b.is_bigint() {
+        return crate::bigint::bigint_eq(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap());
+    }
+    if a.is_bigint() && b.is_number() {
+        return crate::bigint::read_bigint(vm, a.as_ptr().unwrap()).cmp_f64(b.as_f64_unchecked())
+            == Some(core::cmp::Ordering::Equal);
+    }
+    if a.is_number() && b.is_bigint() {
+        return crate::bigint::read_bigint(vm, b.as_ptr().unwrap()).cmp_f64(a.as_f64_unchecked())
+            == Some(core::cmp::Ordering::Equal);
+    }
+    if a.raw() == b.raw() {
+        return true;
+    }
+    if a.is_bool() {
+        let an = if a.as_bool().unwrap() { 1.0 } else { 0.0 };
+        return js_abstract_eq(vm, Value::from_f64(an), b);
+    }
+    if b.is_bool() {
+        let bn = if b.as_bool().unwrap() { 1.0 } else { 0.0 };
+        return js_abstract_eq(vm, a, Value::from_f64(bn));
+    }
+    if a.is_number() && b.is_string() {
+        return a.as_f64_unchecked() == value_to_number(vm, b);
+    }
+    if a.is_string() && b.is_number() {
+        return value_to_number(vm, a) == b.as_f64_unchecked();
+    }
+    false
+}
+
+/// Convert any `Value` to an array index if it is a canonical `0..u32::MAX` integer or numeric string.
+#[inline]
+pub fn value_to_array_index(vm: &Vm, key: Value) -> Option<usize> {
+    if let Some(n) = key.as_f64() {
+        if n >= 0.0 && n < (u32::MAX as f64) {
+            let u = n as u32;
+            if (u as f64) == n {
+                return Some(u as usize);
+            }
+        }
+        return None;
+    }
+    if key.is_string() {
+        let (raw, is_tb, _, _) = unsafe { crate::string::string_parts(&vm.heap, key.as_ptr().unwrap()) };
+        if !is_tb && !raw.is_empty() && raw.len() <= 10 && raw[0].is_ascii_digit() {
+            if raw.len() > 1 && raw[0] == b'0' {
+                return None;
+            }
+            if let Ok(s) = core::str::from_utf8(raw)
+                && let Ok(u) = s.parse::<u32>()
+                && u < u32::MAX
+            {
+                return Some(u as usize);
+            }
+        }
+    }
+    None
 }

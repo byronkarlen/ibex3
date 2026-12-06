@@ -78,7 +78,6 @@ pub(crate) struct ClassInfo<'a> {
     pub static_blocks: Vec<u16>,
     pub privates: Vec<PrivateMember>,
     pub has_instance_privates: bool,
-    pub has_static_privates: bool,
     pub computed_key_slots: HashMap<usize, u16>,
     pub is_simple: bool,
 }
@@ -182,9 +181,9 @@ pub(crate) enum SynthId {
     AsyncRawParam(u16, u16),
     /// Deferred raw rest array for async function `outer_id`.
     AsyncRawRest(u16),
-    /// Superclass constructor cell for class `class_id`.
-    ClassBase(u16),
-    /// Class constructor cell for static private brand check of `class_id`.
+    /// Captured `new.target` from enclosing non-arrow function `u16` for nested arrows.
+    ArrowNewTarget(u16),
+    /// Class constructor cell for `class_id` (static private brand checks & dynamic `super`).
     ClassCtor(u16),
     /// Instance field initializer closure cell for `class_id`.
     ClassInit(u16),
@@ -284,6 +283,9 @@ pub(crate) struct Analysis<'a> {
     pub obj_home_spans: HashSet<u32>,
     pub fn_home_obj: HashMap<u16, u32>,
     pub immutable_fn_names: HashSet<SymbolId>,
+    pub class_inner_refs: HashMap<u32, u16>,
+    pub fn_new_target: HashMap<u16, u16>,
+    pub has_delete: bool,
     pub derived_this_target: HashMap<u16, u16>,
     pub private_refs: HashMap<u32, (u16, u16)>,
     pub jsx_react_symbols: HashMap<u32, SymbolId>,
@@ -413,7 +415,7 @@ impl<'a> Analysis<'a> {
                             AstKind::MethodDefinition(m) => {
                                 if m.kind == MethodDefinitionKind::Constructor {
                                     // Will be named after class in analyze_classes if available.
-                                    fn_names.insert(id, "constructor".to_string());
+                                    fn_names.insert(id, "<ctor>".to_string());
                                 } else {
                                     non_constructors.insert(id);
                                     if let Some(k) = crate::aggregate::static_key(&m.key) {
@@ -434,6 +436,11 @@ impl<'a> Analysis<'a> {
                                 }
                                 if f.id.is_none()
                                     && let Some(k) = crate::aggregate::static_key(&m.key)
+                                    && !(!m.computed
+                                        && m.kind == PropertyKind::Init
+                                        && !m.method
+                                        && !m.shorthand
+                                        && k == "__proto__")
                                 {
                                     let prefix = match m.kind {
                                         PropertyKind::Get => "get ",
@@ -499,6 +506,14 @@ impl<'a> Analysis<'a> {
             obj_home_spans: HashSet::new(),
             fn_home_obj: HashMap::new(),
             immutable_fn_names: HashSet::new(),
+            class_inner_refs: HashMap::new(),
+            fn_new_target: HashMap::new(),
+            has_delete: nodes.iter().any(|n| {
+                matches!(
+                    n.kind(),
+                    AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete
+                )
+            }),
             derived_this_target: HashMap::new(),
             private_refs: HashMap::new(),
             jsx_react_symbols: HashMap::new(),
@@ -1291,7 +1306,7 @@ impl<'a> Analysis<'a> {
                         decl_info.insert(symbol, (init_done_pos, in_switch));
                     }
                 }
-                AstKind::Class(c) if c.r#type == ClassType::ClassDeclaration => {
+                AstKind::Class(c) => {
                     if let Some(symbol) = c.id.as_ref().and_then(|id| id.symbol_id.get()) {
                         let in_switch =
                             matches!(nodes.parent_kind(node.id()), AstKind::SwitchCase(_));

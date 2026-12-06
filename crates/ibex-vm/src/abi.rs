@@ -487,7 +487,8 @@ pub struct VmState {
     pub weakmap_proto: HeapPtr32,
     pub empty_str: HeapPtr32,
     pub null_proto_shape_id: u32,
-    pub pad2: u32,
+    /// Cached `proto_epoch` where `Array.prototype` & `Object.prototype` have no accessors for fast `push`.
+    pub array_push_clean_epoch: u32,
     pub obj_len_shapes: [u32; 4],
     pub obj_len_slots: [u32; 4],
     /// Kernel-owned External Pointer Table (`LLP 0015` `T1b`) outside the guest VA cage.

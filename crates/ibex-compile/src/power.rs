@@ -6,6 +6,15 @@ use crate::{Result, lower::Lower};
 
 impl Lower<'_, '_, '_> {
     pub(super) fn power(&mut self, dst: u8, a: u8, b: u8) -> Result<()> {
+        // ES2024 ApplyStringOrNumericBinaryOperator(**): ToNumeric(a) then ToNumeric(b) via double Neg.
+        let a_num = self.alloc()?;
+        self.emit(Opcode::Neg, &[a_num, a]);
+        self.emit(Opcode::Neg, &[a_num, a_num]);
+        let b_num = self.alloc()?;
+        self.emit(Opcode::Neg, &[b_num, b]);
+        self.emit(Opcode::Neg, &[b_num, b_num]);
+        let a = a_num;
+        let b = b_num;
         let tag = self.alloc()?;
         let bigint = self.alloc()?;
         self.emit(Opcode::TypeOf, &[tag, a]);

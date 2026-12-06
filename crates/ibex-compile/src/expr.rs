@@ -94,6 +94,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     && let Some(symbol) = self.analysis.symbol(id)
                     && !self.analysis.is_cell(symbol)
                     && !self.analysis.needs_tdz(symbol)
+                    && !self.analysis.class_inner_refs.contains_key(&id.span.start)
                     && !self.analysis.scoping.symbol_flags(symbol).is_const_variable()
                     && let Some(&local) = self.locals.get(&symbol) =>
             {
@@ -116,6 +117,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     && self.numbers.contains(&symbol)
                     && !self.analysis.is_cell(symbol)
                     && !self.analysis.needs_tdz(symbol)
+                    && !self.analysis.class_inner_refs.contains_key(&id.span.start)
                     && !self.analysis.scoping.symbol_flags(symbol).is_const_variable()
                     && let Some(&local) = self.locals.get(&symbol) =>
             {
@@ -180,7 +182,11 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.release(mark);
             }
             Expression::Identifier(id) => {
-                self.load_binding(dst, self.analysis.symbol(id), id.name.as_str())?
+                if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
+                    self.load_const_class_name(dst, cid, id.name.as_str())?
+                } else {
+                    self.load_binding(dst, self.analysis.symbol(id), id.name.as_str())?
+                }
             }
             Expression::ThisExpression(_) => self.load_this(dst)?,
             Expression::ParenthesizedExpression(e) => self.expr_into(&e.expression, dst)?,
@@ -225,8 +231,12 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::AssignmentExpression(e) => self.assignment(e, dst)?,
             Expression::StaticMemberExpression(e) => {
                 if matches!(e.object, Expression::Super(_)) {
-                    let key = Key::Id(self.atom(e.property.name.as_str())?);
-                    self.emit_super_get(dst, &key)?;
+                    let (target, recv, key) = self.eval_super_ref(
+                        None,
+                        Some(e.property.name.as_str()),
+                        "super property outside class method",
+                    )?;
+                    self.emit_super_get_ref(dst, target, recv, &key)?;
                 } else {
                     let obj = self.expr(&e.object)?;
                     self.get_id(dst, obj, e.property.name.as_str())?;
@@ -234,8 +244,12 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::ComputedMemberExpression(e) => {
                 if matches!(e.object, Expression::Super(_)) {
-                    let key = self.expr(&e.expression)?;
-                    self.emit_super_get(dst, &Key::Register(key))?;
+                    let (target, recv, key) = self.eval_super_ref(
+                        Some(&e.expression),
+                        None,
+                        "super property outside class method",
+                    )?;
+                    self.emit_super_get_ref(dst, target, recv, &key)?;
                 } else if self.is_resumable() && expr_suspends(&e.expression) {
                     let spill_mark = self.spill_mark();
                     let obj = self.expr(&e.object)?;
@@ -331,7 +345,11 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.mov(dst, meta_reg);
             }
             Expression::NewTarget(_) => {
-                self.call_builtin(dst, 462, &[])?;
+                if let Some(&target_fn) = self.analysis.fn_new_target.get(&self.id) {
+                    self.load_synth(dst, crate::scope::SynthId::ArrowNewTarget(target_fn))?;
+                } else {
+                    self.call_builtin(dst, 462, &[])?;
+                }
             }
             Expression::ImportExpression(ie) => {
                 self.emit_import_expr(ie, dst)?;
@@ -432,38 +450,6 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    pub(crate) fn is_strict_mode(&self) -> bool {
-        use crate::scope::Unit;
-        if self.analysis.is_module {
-            return true;
-        }
-        let scope_id = match self.analysis.functions[self.id as usize] {
-            Unit::Script(p) => return p.directives.iter().any(|d| d.directive == "use strict"),
-            Unit::Function(f) => f.scope_id.get(),
-            Unit::Arrow(f) => f.scope_id.get(),
-            Unit::ResumableDriver(orig_id) => match self.analysis.functions[orig_id as usize] {
-                Unit::Function(f) => f.scope_id.get(),
-                Unit::Arrow(f) => f.scope_id.get(),
-                _ => None,
-            },
-            Unit::EmptyConstructor(_)
-            | Unit::DerivedEmptyConstructor(_)
-            | Unit::ClassFieldInit(_)
-            | Unit::ClassStaticField(_, _)
-            | Unit::ClassStaticBlock(_, _) => return true,
-            _ => None,
-        };
-        if let Some(s) = scope_id
-            && self.analysis.scoping.scope_flags(s).is_strict_mode()
-        {
-            return true;
-        }
-        matches!(
-            self.analysis.functions.first(),
-            Some(Unit::Script(p)) if p.directives.iter().any(|d| d.directive == "use strict")
-        )
-    }
-
     pub(crate) fn check_strict_delete(&mut self, dst: u8) -> Result<()> {
         if self.is_strict_mode() {
             let ok = self.ir.label();
@@ -479,6 +465,8 @@ impl<'a> Lower<'_, '_, 'a> {
             match crate::ts::unwrap_parens_and_ts(&expression.argument) {
                 Expression::StaticMemberExpression(e) => {
                     if matches!(crate::ts::unwrap_parens_and_ts(&e.object), Expression::Super(_)) {
+                        let tmp = self.alloc()?;
+                        self.load_this(tmp)?;
                         self.throw_error("ReferenceError", "Unsupported reference to 'super'")?;
                     } else {
                         let obj = self.expr(&e.object)?;
@@ -489,8 +477,9 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 Expression::ComputedMemberExpression(e) => {
                     if matches!(crate::ts::unwrap_parens_and_ts(&e.object), Expression::Super(_)) {
-                        let key = self.expr(&e.expression)?;
-                        self.call_builtin(key, 549, &[key])?;
+                        let tmp = self.alloc()?;
+                        self.load_this(tmp)?;
+                        let _ = self.expr(&e.expression)?;
                         self.throw_error("ReferenceError", "Unsupported reference to 'super'")?;
                     } else if self.is_resumable() && expr_suspends(&e.expression) {
                         let sm = self.spill_mark();
@@ -586,15 +575,24 @@ impl<'a> Lower<'_, '_, 'a> {
 
     fn simple_place(&mut self, target: &SimpleAssignmentTarget<'a>) -> Result<Place> {
         match target {
-            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Ok(Place::Binding(
-                self.analysis.symbol(id),
-                id.name.to_string(),
-            )),
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
+                    Ok(Place::ConstClassName(cid, id.name.to_string()))
+                } else {
+                    Ok(Place::Binding(
+                        self.analysis.symbol(id),
+                        id.name.to_string(),
+                    ))
+                }
+            }
             SimpleAssignmentTarget::StaticMemberExpression(e) => {
                 if matches!(e.object, Expression::Super(_)) {
-                    Ok(Place::SuperProperty(Key::Id(
-                        self.atom(e.property.name.as_str())?,
-                    )))
+                    let (target, recv, key) = self.eval_super_ref(
+                        None,
+                        Some(e.property.name.as_str()),
+                        "super property outside class method",
+                    )?;
+                    Ok(Place::SuperProperty(target, recv, key))
                 } else {
                     let obj = self.expr(&e.object)?;
                     Ok(Place::Property(
@@ -605,8 +603,12 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             SimpleAssignmentTarget::ComputedMemberExpression(e) => {
                 if matches!(e.object, Expression::Super(_)) {
-                    let key = self.expr(&e.expression)?;
-                    Ok(Place::SuperProperty(Key::Register(key)))
+                    let (target, recv, key) = self.eval_super_ref(
+                        Some(&e.expression),
+                        None,
+                        "super property outside class method",
+                    )?;
+                    Ok(Place::SuperProperty(target, recv, key))
                 } else if self.is_resumable() && expr_suspends(&e.expression) {
                     let sm = self.spill_mark();
                     let obj = self.expr(&e.object)?;
@@ -636,15 +638,24 @@ impl<'a> Lower<'_, '_, 'a> {
 
     fn expr_as_place(&mut self, expr: &Expression<'a>) -> Result<Place> {
         match crate::ts::unwrap_parens_and_ts(expr) {
-            Expression::Identifier(id) => Ok(Place::Binding(
-                self.analysis.symbol(id),
-                id.name.to_string(),
-            )),
+            Expression::Identifier(id) => {
+                if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
+                    Ok(Place::ConstClassName(cid, id.name.to_string()))
+                } else {
+                    Ok(Place::Binding(
+                        self.analysis.symbol(id),
+                        id.name.to_string(),
+                    ))
+                }
+            }
             Expression::StaticMemberExpression(e) => {
                 if matches!(e.object, Expression::Super(_)) {
-                    Ok(Place::SuperProperty(Key::Id(
-                        self.atom(e.property.name.as_str())?,
-                    )))
+                    let (target, recv, key) = self.eval_super_ref(
+                        None,
+                        Some(e.property.name.as_str()),
+                        "super property outside class method",
+                    )?;
+                    Ok(Place::SuperProperty(target, recv, key))
                 } else {
                     let obj = self.expr(&e.object)?;
                     Ok(Place::Property(
@@ -655,8 +666,12 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::ComputedMemberExpression(e) => {
                 if matches!(e.object, Expression::Super(_)) {
-                    let key = self.expr(&e.expression)?;
-                    Ok(Place::SuperProperty(Key::Register(key)))
+                    let (target, recv, key) = self.eval_super_ref(
+                        Some(&e.expression),
+                        None,
+                        "super property outside class method",
+                    )?;
+                    Ok(Place::SuperProperty(target, recv, key))
                 } else if self.is_resumable() && expr_suspends(&e.expression) {
                     let sm = self.spill_mark();
                     let obj = self.expr(&e.object)?;
@@ -764,13 +779,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 // ES2024 PutValue in strict mode: check whether an unresolved global exists
                 // BEFORE evaluating the RHS; if absent, throw ReferenceError after RHS!
                 let strict_global_check = if let Place::Binding(None, ref name) = place {
-                    let is_strict = self.analysis.is_module
-                        || matches!(
-                            self.analysis.functions.first(),
-                            Some(crate::scope::Unit::Script(p))
-                                if p.directives.iter().any(|d| d.directive == "use strict")
-                        );
-                    if is_strict && name != "arguments" && name != "module" {
+                    if self.is_strict_mode() && name != "arguments" && name != "module" {
                         let g = self.alloc()?;
                         let k = self.alloc()?;
                         let has = self.alloc()?;
@@ -810,9 +819,14 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.ir.bind(ok);
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
-            Place::SuperProperty(Key::Register(key_reg)) => {
-                let tmp_this = self.alloc()?;
-                self.load_this(tmp_this)?;
+            Place::SuperProperty(target, _, Key::Register(key_reg)) => {
+                let ok = self.ir.label();
+                let bad = self.ir.label();
+                self.branch_nullish(target, bad)?;
+                self.ir.jump(ok);
+                self.ir.bind(bad);
+                self.throw_internal_type_error("Cannot read properties of null or undefined")?;
+                self.ir.bind(ok);
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             _ => {}
@@ -863,9 +877,14 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.ir.bind(ok);
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
-            Place::SuperProperty(Key::Register(key_reg)) => {
-                let tmp_this = self.alloc()?;
-                self.load_this(tmp_this)?;
+            Place::SuperProperty(target, _, Key::Register(key_reg)) => {
+                let ok = self.ir.label();
+                let bad = self.ir.label();
+                self.branch_nullish(target, bad)?;
+                self.ir.jump(ok);
+                self.ir.bind(bad);
+                self.throw_internal_type_error("Cannot read properties of null or undefined")?;
+                self.ir.bind(ok);
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             _ => {}
@@ -946,14 +965,22 @@ impl<'a> Lower<'_, '_, 'a> {
             if let Expression::StaticMemberExpression(e) = callee
                 && matches!(e.object, Expression::Super(_))
             {
-                let key = Key::Id(self.atom(e.property.name.as_str())?);
-                return self.emit_super_method_call(&key, orig_callee, arguments, dst);
+                let (target, recv, key) = self.eval_super_ref(
+                    None,
+                    Some(e.property.name.as_str()),
+                    "super method call outside class method",
+                )?;
+                return self.emit_super_method_call_ref(target, recv, &key, orig_callee, arguments, dst);
             }
             if let Expression::ComputedMemberExpression(e) = callee
                 && matches!(e.object, Expression::Super(_))
             {
-                let key = self.expr(&e.expression)?;
-                return self.emit_super_method_call(&Key::Register(key), orig_callee, arguments, dst);
+                let (target, recv, key) = self.eval_super_ref(
+                    Some(&e.expression),
+                    None,
+                    "super method call outside class method",
+                )?;
+                return self.emit_super_method_call_ref(target, recv, &key, orig_callee, arguments, dst);
             }
         }
         if arguments.iter().any(|a| a.as_expression().is_none()) {

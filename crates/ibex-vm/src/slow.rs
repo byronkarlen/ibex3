@@ -10,8 +10,8 @@ use crate::abi::{
 };
 use crate::builtins::BuiltinId;
 use crate::object::{
-    alloc_array, alloc_object_with_proto, array_delete, array_get, array_has, array_push,
-    array_set, delete_prop_by_atom, get_prop_by_atom, get_prop_with_ic, js_strict_eq,
+    alloc_array, alloc_object_with_proto, array_get, array_has, array_push,
+    array_set, get_prop_by_atom, get_prop_with_ic, js_strict_eq,
     put_prop_with_ic, value_to_array_index, write_own_slot,
 };
 use crate::string::value_to_bool;
@@ -522,6 +522,12 @@ pub unsafe extern "C" fn ibex_slow_get_by_id(
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     vm.slow_get_by_id_cnt += 1;
+    let recv = Value(obj_raw);
+    if recv.is_null() || recv.is_undefined() {
+        let err = vm.make_type_error("Cannot read properties of null or undefined");
+        set_throw(vm, err);
+        return Value::UNDEFINED.raw();
+    }
     let Some(atom) = vm.resolve_mod_atom(mod_str_id) else {
         vm.state.status = DISPATCH_OOM;
         return Value::UNDEFINED.raw();
@@ -591,6 +597,11 @@ pub unsafe extern "C" fn ibex_slow_get_prop_for_call(
     let vm = unsafe { vm_from_state(state) };
     vm.slow_get_by_id_cnt += 1;
     let obj = Value(unsafe { *obj_io });
+    if obj.is_null() || obj.is_undefined() {
+        let err = vm.make_type_error("Cannot read properties of null or undefined");
+        set_throw(vm, err);
+        return Value::UNDEFINED.raw();
+    }
     let mut scope = vm.root_scope();
     let h_obj = scope.root(obj);
     let Some(atom) = scope.vm().resolve_mod_atom(mod_str_id) else {
@@ -818,19 +829,11 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                 } else {
                     false
                 };
-                let arr_proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).proto };
-                let fast_proto = arr_proto == vm.roots.intrinsics.array_proto && !vm.shapes.has_accessor(unsafe { (*(vm.heap.ptr_to_raw(arr_proto) as *const ibex_heap::ObjectCell)).header.extra });
-                if !has_own_prop && !key.is_object() && let Some(idx) = value_to_array_index(vm, key) && (fast_proto || array_has(vm, ptr, idx)) {
-                    if idx >= hdr.extra as usize && !crate::object_es2024::is_array_length_writable(vm, ptr) {
-                        let err = vm.make_type_error("Cannot assign to read only property 'length'");
-                        set_throw(vm, err);
-                        return 1;
-                    }
-                    if !crate::descriptor::is_object_extensible(vm, ptr) && !array_has(vm, ptr, idx) {
-                        let err = vm.make_type_error("Cannot add property, object is not extensible");
-                        set_throw(vm, err);
-                        return 1;
-                    }
+                if !has_own_prop
+                    && !key.is_object()
+                    && let Some(idx) = value_to_array_index(vm, key)
+                    && array_has(vm, ptr, idx)
+                {
                     if array_set(vm, ptr, idx, val).is_err() {
                         vm.state.status = DISPATCH_OOM;
                         return 1;
@@ -891,13 +894,13 @@ pub unsafe extern "C" fn ibex_slow_delete_by_id(
         vm.state.status = DISPATCH_OOM;
         return 0;
     };
-    if crate::collections::is_proxy(vm, obj) {
-        return match crate::collections::proxy_delete(vm, obj.as_ptr().unwrap(), atom) {
-            Ok(b) => b as u32,
-            Err(exc) => { set_throw(vm, exc); 0 }
-        };
+    match crate::es2024_ops::delete_by_atom(vm, obj, atom) {
+        Ok(b) => b as u32,
+        Err(exc) => {
+            if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); }
+            0
+        }
     }
-    delete_prop_by_atom(vm, obj, atom) as u32
 }
 
 #[unsafe(no_mangle)]
@@ -907,37 +910,14 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
     key_raw: u64,
 ) -> u32 {
     let vm = unsafe { vm_from_state(state) };
-    let obj = Value(obj_raw);
-    let key = Value(key_raw);
-    if obj.is_null() || obj.is_undefined() {
-        let err = vm.make_type_error("Cannot convert undefined or null to object");
-        set_throw(vm, err);
-        return 0;
-    }
-    if obj.is_object() {
-        let ptr = obj.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if hdr.kind() == Some(CellKind::Array)
-            && let Some(idx) = value_to_array_index(vm, key)
-        {
-            if hdr.is_frozen_cell() || crate::descriptor::is_object_sealed(vm, ptr) {
-                return (!crate::array::array_has(vm, ptr, idx)) as u32;
-            }
-            let props =
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
-            if props.is_null() {
-                return array_delete(vm, ptr, idx).unwrap_or(true) as u32;
-            }
+    match crate::es2024_ops::delete_by_val(vm, Value(obj_raw), Value(key_raw)) {
+        Ok(b) => b as u32,
+        Err(exc) => {
+            if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); }
+            0
         }
     }
-    let atom = crate::collections::prop_key_to_atom(vm, key);
-    if crate::collections::is_proxy(vm, obj) {
-        return match crate::collections::proxy_delete(vm, obj.as_ptr().unwrap(), atom) {
-            Ok(b) => b as u32,
-            Err(exc) => { set_throw(vm, exc); 0 }
-        };
-    }
-    delete_prop_by_atom(vm, obj, atom) as u32
+
 }
 
 #[unsafe(no_mangle)]
@@ -1157,6 +1137,7 @@ pub unsafe extern "C" fn ibex_slow_call_native(
                 crate::collections::proxy_apply(scope.vm(), ptr, live_this, live_args)
             }
             Some(CellKind::Closure) => scope.vm().call_value(live_callee, live_this, live_args),
+            Some(CellKind::Object) if ptr == scope.vm_ref().roots.intrinsics.function_proto => Ok(Value::UNDEFINED),
             _ => Err(scope.vm().make_type_error("value is not a function")),
         }
     } else {
@@ -1247,7 +1228,9 @@ pub unsafe extern "C" fn ibex_slow_construct(
             set_throw(scope.vm(), err);
             return Value::UNDEFINED.raw();
         }
-        let res = if bid == BuiltinId::RegExpCtor {
+        let res = if matches!(bid, BuiltinId::BigIntCtor | BuiltinId::SymbolCtor) {
+            Err(scope.vm().make_type_error("BigInt or Symbol is not a constructor"))
+        } else if bid == BuiltinId::RegExpCtor {
             let p = live_args.first().copied().unwrap_or(Value::UNDEFINED);
             let f = live_args.get(1).copied().unwrap_or(Value::UNDEFINED);
             crate::regexp_es2024::builtin_regexp_ctor_slow(scope.vm(), p, f, true)

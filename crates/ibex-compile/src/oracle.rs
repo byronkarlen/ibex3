@@ -807,6 +807,17 @@ impl<'a> Oracle<'a> {
                         Self::put(&target, &key, val);
                         Some((dst, target))
                     }
+                    CallBuiltin { dst, bid: 261, base, .. } => {
+                        let target = regs[base as usize].clone();
+                        let proto = regs[base as usize + 1].clone();
+                        if let Value::Object(obj) = &target {
+                            obj.borrow_mut().prototype = match proto {
+                                Value::Null => None,
+                                other => Some(other),
+                            };
+                        }
+                        Some((dst, target))
+                    }
                     CallBuiltin { dst, bid: 565, base, argc } => {
                         let v = if argc >= 2 { regs[base as usize + 1].clone() } else { Value::Undefined };
                         Some((dst, v))

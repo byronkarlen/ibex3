@@ -1,6 +1,7 @@
 # test262: TypedArray, ArrayBuffer, and DataView exotic integer-index edge cases
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** All 33 tracked test262 TypedArray, ArrayBuffer, and DataView exotic index, BigInt, receiver, and iterator-guard cases pass (0 remaining).
 **Systems:** ibex-vm
 **Author:** Charlie Cheever
 **Date:** 2026-12-05

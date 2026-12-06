@@ -900,6 +900,31 @@ fn r_ret_ptr(vm: &Vm, handle: usize) -> ibex_value::HeapPtr32 {
 pub(crate) fn builtin_call_super(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let base = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    // Sentinel `CallSuper(obj, undefined)` returns `Object.getPrototypeOf(obj)` without touching `globalThis.Object`.
+    if args.len() == 2 && this_val.is_undefined() {
+        let p = crate::es2024_ops::prototype_of(vm, base);
+        return Ok(if p.is_null() {
+            Value::NULL
+        } else {
+            Value::from_object(p)
+        });
+    }
+    // Sentinel `CallSuper(base, null)` validates ES2024 §15.7.14 class heritage and returns `protoParent`.
+    if args.len() == 2 && this_val.is_null() {
+        if base.is_null() {
+            return Ok(Value::NULL);
+        }
+        if !crate::es2024_ops::is_constructor(vm, base) {
+            return Err(vm.make_type_error("Class extends value is not a constructor or null"));
+        }
+        let p = crate::object::get_prop_result(vm, base, vm.wk.prototype, None)?;
+        if !p.is_object() && !p.is_null() {
+            return Err(
+                vm.make_type_error("Class extends value does not have valid prototype property"),
+            );
+        }
+        return Ok(p);
+    }
     let call_args = if args.len() > 2 { &args[2..] } else { &[] };
     call_super_impl(vm, base, this_val, call_args)
 }

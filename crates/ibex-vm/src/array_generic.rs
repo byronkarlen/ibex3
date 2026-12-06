@@ -215,12 +215,6 @@ pub fn elem_set(vm: &mut Vm, obj: Value, idx: u64, val: Value) -> Result<(), Val
             return Err(vm.make_type_error("Cannot mutate frozen array"));
         }
         let i = idx as usize;
-        if i >= hdr.extra as usize && !crate::object_es2024::is_array_length_writable(vm, ptr) {
-            return Err(vm.make_type_error("Cannot assign to read only property 'length'"));
-        }
-        if !crate::descriptor::is_object_extensible(vm, ptr) && !array_has(vm, ptr, i) {
-            return Err(vm.make_type_error("Cannot add property, object is not extensible"));
-        }
         if !props.is_null() {
             let atom = vm.roots.atoms.intern(&idx.to_string());
             let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
@@ -228,8 +222,18 @@ pub fn elem_set(vm: &mut Vm, obj: Value, idx: u64, val: Value) -> Result<(), Val
                 return put_prop_with_ic(vm, obj, atom, val, None);
             }
         }
-        return array_set(vm, ptr, i, val)
-            .map_err(|_| vm.make_range_error("Out of memory"));
+        let has_own = array_has(vm, ptr, i);
+        if !has_own {
+            let atom = vm.roots.atoms.intern(&idx.to_string());
+            if crate::es2024_ops::check_inherited_put(vm, obj, atom, val)? { return Ok(()); }
+        }
+        if i >= hdr.extra as usize && !crate::object_es2024::is_array_length_writable(vm, ptr) {
+            return Err(vm.make_type_error("Cannot assign to read only property 'length'"));
+        }
+        if !has_own && !crate::descriptor::is_object_extensible(vm, ptr) {
+            return Err(vm.make_type_error("Cannot add property, object is not extensible"));
+        }
+        return array_set(vm, ptr, i, val).map_err(|_| vm.make_range_error("Out of memory"));
     }
     if !obj.is_object() {
         return Err(vm.make_type_error("Cannot assign to property on non-object"));
@@ -287,7 +291,8 @@ pub fn elem_delete(vm: &mut Vm, obj: Value, idx: u64) -> Result<(), Value> {
 
 pub fn set_length_prop(vm: &mut Vm, obj: Value, new_len: u64) -> Result<(), Value> {
     if let Some(ptr) = is_array_cell(vm, obj) {
-        if !crate::object_es2024::is_array_length_writable(vm, ptr) {
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.is_frozen_cell() || !crate::object_es2024::is_array_length_writable(vm, ptr) {
             return Err(vm.make_type_error("Cannot assign to read only property 'length'"));
         }
         if new_len > u32::MAX as u64 {
@@ -331,10 +336,20 @@ pub fn builtin_array_push(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     if let Some(ptr) = is_array_cell(scope.vm_ref(), scope.get(h_this))
         && len + (args.len() as u64) <= u32::MAX as u64
         && crate::object_es2024::is_array_length_writable(scope.vm_ref(), ptr)
-        && unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props }
-            .is_null()
+        && unsafe {
+            let a = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell);
+            let ap = scope.vm_ref().roots.intrinsics.array_proto;
+            let op = scope.vm_ref().roots.intrinsics.object_proto;
+            let ap_obj = &*(scope.vm_ref().heap.ptr_to_raw(ap) as *const ibex_heap::ObjectCell);
+            let op_obj = &*(scope.vm_ref().heap.ptr_to_raw(op) as *const ibex_heap::ObjectCell);
+            a.props.is_null() && a.proto == ap && ap_obj.proto == op && op_obj.proto.is_null()
+                && !scope.vm_ref().shapes.has_accessor(ap_obj.header.extra)
+                && !scope.vm_ref().shapes.has_accessor(op_obj.header.extra)
+        }
         && crate::descriptor::is_object_extensible(scope.vm_ref(), ptr)
     {
+        let ep = scope.vm_ref().shapes.proto_epoch;
+        scope.vm().state.array_push_clean_epoch = ep;
         let mut new_len = array_len(scope.vm_ref(), ptr);
         for i in 0..args.len() {
             let a = scope.get_ptr(h_this);
@@ -1453,21 +1468,11 @@ pub fn array_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resu
     let n = if has_from {
         let from_v = scope.get(h_from);
         let fi = crate::coerce::to_number(scope.vm(), from_v)?;
-        if fi.is_nan() || fi == 0.0 {
-            0.0
-        } else if fi.is_infinite() {
-            fi
-        } else {
-            fi.trunc()
-        }
+        if fi.is_nan() || fi == 0.0 { 0.0 } else if fi.is_infinite() { fi } else { fi.trunc() }
     } else {
         (len - 1) as f64
     };
-    let mut k = if n >= 0.0 {
-        n.min((len - 1) as f64) as i64
-    } else {
-        (len as f64 + n) as i64
-    };
+    let mut k = if n >= 0.0 { n.min((len - 1) as f64) as i64 } else { (len as f64 + n) as i64 };
     while k >= 0 {
         charge_loop_fuel(scope.vm(), k as u64)?;
         let tv = scope.get(h_this);

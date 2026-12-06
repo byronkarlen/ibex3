@@ -227,8 +227,13 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         let gen_fn_proto = alloc_object_with_proto(vm, fp, 4)?;
         let r_gfp = vm.push_root(Value::from_object(gen_fn_proto));
         def_prop_attrs(vm, vm.root_at(r_gfp).as_ptr().unwrap(), "prototype", vm.root_at(r_gp), false, false, true)?;
+        def_prop_attrs(vm, vm.root_at(r_gp).as_ptr().unwrap(), "constructor", vm.root_at(r_gfp), false, false, true)?;
         let gfp_tag = vm.alloc_ascii(b"GeneratorFunction")?;
         def_prop_attrs(vm, vm.root_at(r_gfp).as_ptr().unwrap(), &sym_tag_k, Value::from_string(gfp_tag), false, false, true)?;
+        let gen_fn_ctor = alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "GeneratorFunction", 0)?;
+        let r_gfc = vm.push_root(Value::from_object(gen_fn_ctor));
+        def_prop_attrs(vm, vm.root_at(r_gfc).as_ptr().unwrap(), "prototype", vm.root_at(r_gfp), false, false, false)?;
+        def_prop_attrs(vm, vm.root_at(r_gfp).as_ptr().unwrap(), "constructor", vm.root_at(r_gfc), false, false, true)?;
         let a_gfp = vm.roots.atoms.intern_internal(crate::es2024_ops::GEN_FN_PROTO_KEY);
         let fp = vm.roots.intrinsics.function_proto;
         put_own_prop_unchecked(vm, fp, a_gfp, vm.root_at(r_gfp))?;
@@ -335,6 +340,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         def_method(vm, vm.roots.intrinsics.string_proto, n, id)?;
     }
     def_method(vm, vm.roots.intrinsics.string_proto, &iter_sym_key, BuiltinId::StringIterator)?;
+    let sp = vm.roots.intrinsics.string_proto;
+    def_prop_attrs(vm, sp, "length", Value::from_f64(0.0), false, false, false)?;
     vm.roots.intrinsics.string_ctor = alloc_native_fn(vm, BuiltinId::StringCtor as u32, "String", 0)?;
     let sp = vm.roots.intrinsics.string_proto;
     def_prop_attrs(vm, vm.roots.intrinsics.string_ctor, "prototype", Value::from_object(sp), false, false, false)?;
@@ -640,6 +647,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     define_getter(vm, vm.roots.intrinsics.symbol_proto, "description", BuiltinId::SymbolDescriptionGetter)?;
     let fn_toprim = alloc_native_fn(vm, BuiltinId::SymbolToPrimitiveFn as u32, "[Symbol.toPrimitive]", 0)?;
     def_prop_attrs(vm, vm.roots.intrinsics.symbol_proto, &sym_toprim_k, Value::from_object(fn_toprim), false, false, true)?;
+    let sym_tag_s = vm.alloc_ascii(b"Symbol")?;
+    def_prop_attrs(vm, vm.roots.intrinsics.symbol_proto, &sym_tag_k, Value::from_string(sym_tag_s), false, false, true)?;
     define_getter(vm, vm.roots.intrinsics.map_ctor, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
     define_getter(vm, vm.roots.intrinsics.set_ctor, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
     define_getter(vm, vm.roots.intrinsics.promise_ctor, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
@@ -671,6 +680,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.bigint_proto, "toString", BuiltinId::BigIntToString)?;
     def_method(vm, vm.roots.intrinsics.bigint_proto, "valueOf", BuiltinId::BigIntValueOf)?;
     def_method(vm, vm.roots.intrinsics.bigint_proto, "toLocaleString", BuiltinId::BigIntToLocaleString)?;
+    let bi_tag_s = vm.alloc_ascii(b"BigInt")?;
+    def_prop_attrs(vm, vm.roots.intrinsics.bigint_proto, &sym_tag_k, Value::from_string(bi_tag_s), false, false, true)?;
     vm.roots.intrinsics.bigint_ctor = alloc_native_fn(vm, BuiltinId::BigIntCtor as u32, "BigInt", 0)?;
     let bip = vm.roots.intrinsics.bigint_proto;
     def_prop_attrs(vm, vm.roots.intrinsics.bigint_ctor, "prototype", Value::from_object(bip), false, false, false)?;
@@ -810,7 +821,6 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("lastIndexOf", BuiltinId::TypedArrayLastIndexOf),
         ("includes", BuiltinId::TypedArrayIncludes),
         ("join", BuiltinId::TypedArrayJoin),
-        ("toString", BuiltinId::TypedArrayJoin),
         ("toLocaleString", BuiltinId::TypedArrayToLocaleString),
         ("copyWithin", BuiltinId::TypedArrayCopyWithin),
         ("reverse", BuiltinId::TypedArrayReverse),
@@ -835,6 +845,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let a_vals = vm.roots.atoms.intern("values");
     let ta_vals = crate::object::get_prop_by_atom(vm, vm.root_at(r_ta_proto), a_vals);
     def_non_enum_val(vm, vm.root_at(r_ta_proto).as_ptr().unwrap(), &iter_sym_key, ta_vals)?;
+    let a_ts = vm.roots.atoms.intern("toString");
+    let arr_ts = crate::object::get_prop_by_atom(vm, Value::from_object(vm.roots.intrinsics.array_proto), a_ts);
+    def_non_enum_val(vm, vm.root_at(r_ta_proto).as_ptr().unwrap(), "toString", arr_ts)?;
     for (n, id) in [
         ("buffer", BuiltinId::TypedArrayBufferGetter),
         ("byteLength", BuiltinId::TypedArrayByteLengthGetter),
@@ -1151,7 +1164,7 @@ pub(crate) fn dispatch_proto_misc(
             Ok(Value::from_string(s))
         }
         BuiltinId::FunctionToString => {
-            if !this_val.is_object() {
+            if !crate::proxy::is_callable(vm, this_val) {
                 return Err(vm.make_type_error("Function.prototype.toString requires a function"));
             }
             let a_name = vm.wk.name;

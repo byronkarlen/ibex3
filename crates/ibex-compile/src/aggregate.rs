@@ -21,11 +21,75 @@ pub(crate) fn is_anon_fn_or_class(expr: &Expression<'_>) -> bool {
     }
 }
 
+fn js_f64_to_string(n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".to_owned();
+    }
+    if n == 0.0 {
+        return "0".to_owned();
+    }
+    if n.is_infinite() {
+        return if n.is_sign_positive() {
+            "Infinity".to_owned()
+        } else {
+            "-Infinity".to_owned()
+        };
+    }
+    let i = n as i64;
+    if (i as f64) == n && i.unsigned_abs() < 1_000_000_000_000_000 {
+        return i.to_string();
+    }
+    let neg = n.is_sign_negative();
+    let abs = n.abs();
+    let sci = format!("{abs:e}");
+    let (mantissa, exp_str) = sci.split_once('e').expect("scientific format contains 'e'");
+    let exp: i32 = exp_str.parse().expect("valid exponent");
+    let mut digits = String::with_capacity(24);
+    for b in mantissa.bytes() {
+        if b != b'.' {
+            digits.push(b as char);
+        }
+    }
+    let k = digits.len() as i32;
+    let dec_exp = exp + 1;
+    let mut out = String::with_capacity(32);
+    if neg {
+        out.push('-');
+    }
+    if k <= dec_exp && dec_exp <= 21 {
+        out.push_str(&digits);
+        for _ in 0..(dec_exp - k) {
+            out.push('0');
+        }
+    } else if dec_exp > 0 && dec_exp <= 21 {
+        let split = dec_exp as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else if dec_exp > -6 && dec_exp <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-dec_exp) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        out.push(if exp >= 0 { '+' } else { '-' });
+        out.push_str(&exp.unsigned_abs().to_string());
+    }
+    out
+}
+
 pub(crate) fn static_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
         PropertyKey::StringLiteral(s) => Some(s.value.display().to_string()),
-        PropertyKey::NumericLiteral(n) => Some(n.value.to_string()),
+        PropertyKey::NumericLiteral(n) => Some(js_f64_to_string(n.value)),
         _ => None,
     }
 }
@@ -115,17 +179,21 @@ impl<'a> Lower<'_, '_, 'a> {
                             && static_key(&p.key).as_deref() == Some("__proto__")
                             && !p.shorthand
                         {
-                            let object_builtin = self.alloc()?;
-                            self.get_global(object_builtin, "Object")?;
-                            let setter = self.alloc()?;
-                            self.get_id(setter, object_builtin, "setPrototypeOf")?;
+                            let set_proto = self.ir.label();
+                            let skip_proto = self.ir.label();
+                            let null_r = self.alloc()?;
+                            self.emit(Opcode::LoadNull, &[null_r]);
+                            self.ir.branch(Opcode::JStrictEq, &[value, null_r], set_proto);
+                            self.branch_is_object_or_fn(value, set_proto)?;
+                            self.ir.jump(skip_proto);
+                            self.ir.bind(set_proto);
                             let ignored = self.alloc()?;
-                            self.call_registers(
+                            self.call_builtin(
                                 ignored,
-                                setter,
-                                Some(object_builtin),
+                                crate::class::BUILTIN_OBJECT_SET_PROTO,
                                 &[dst, value],
                             )?;
+                            self.ir.bind(skip_proto);
                         } else {
                             let key_reg = match key {
                                 Key::Register(reg) => reg,

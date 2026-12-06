@@ -8,9 +8,65 @@ use crate::{
     CompileError, Result,
     lower::{Abrupt, Control, Finally, Lower},
     resumable::expr_suspends,
+    scope::{ModuleExport, SynthId},
 };
 
 impl<'a> Lower<'_, '_, 'a> {
+    /// Returns `true` if the current compilation unit executes in strict mode.
+    pub(crate) fn is_strict_mode(&self) -> bool {
+        if self.analysis.is_module {
+            return true;
+        }
+        let mut cur = Some(self.id);
+        while let Some(fid) = cur {
+            if self.analysis.ctor_class.contains_key(&fid)
+                || self.analysis.fn_class_ctx.contains_key(&fid)
+            {
+                return true;
+            }
+            let strict = match self.analysis.functions.get(fid as usize) {
+                Some(crate::scope::Unit::ResumableDriver(outer_id)) => {
+                    cur = Some(*outer_id);
+                    continue;
+                }
+                Some(crate::scope::Unit::Script(p)) => {
+                    p.directives.iter().any(|d| d.directive == "use strict")
+                }
+                Some(crate::scope::Unit::Function(f)) => {
+                    f.scope_id
+                        .get()
+                        .is_some_and(|s| self.analysis.scoping.scope_flags(s).is_strict_mode())
+                        || f.body
+                            .as_ref()
+                            .is_some_and(|b| b.directives.iter().any(|d| d.directive == "use strict"))
+                }
+                Some(crate::scope::Unit::Arrow(f)) => {
+                    f.scope_id
+                        .get()
+                        .is_some_and(|s| self.analysis.scoping.scope_flags(s).is_strict_mode())
+                        || matches!(
+                            &f.body,
+                            ArrowFunctionBody::FunctionBody(b)
+                                if b.directives.iter().any(|d| d.directive == "use strict")
+                        )
+                }
+                Some(
+                    crate::scope::Unit::EmptyConstructor(_)
+                    | crate::scope::Unit::DerivedEmptyConstructor(_)
+                    | crate::scope::Unit::ClassFieldInit(_)
+                    | crate::scope::Unit::ClassStaticField(_, _)
+                    | crate::scope::Unit::ClassStaticBlock(_, _),
+                ) => true,
+                _ => false,
+            };
+            if strict {
+                return true;
+            }
+            cur = self.analysis.parent_function(fid);
+        }
+        false
+    }
+
     pub fn emit_script_var_hoists(&mut self) -> Result<()> {
         let root_scope = self.analysis.scoping.root_scope_id();
         // ES2024 GlobalDeclarationInstantiation step 5: reject root lexical declarations colliding
@@ -54,13 +110,40 @@ impl<'a> Lower<'_, '_, 'a> {
         let undef = self.alloc()?;
         self.emit(Opcode::LoadGlobal, &[g]);
         self.emit(Opcode::LoadUndef, &[undef]);
-        for name in names {
-            let skip = self.ir.label();
-            self.string(k, &name);
-            self.emit(Opcode::In, &[has, k, g]);
-            self.ir.branch(Opcode::JTrue, &[has], skip);
-            self.put_global(undef, &name)?;
-            self.ir.bind(skip);
+        let needs_non_cfg_global = names.iter().any(|n| n == "__proto__")
+            || (self.is_strict_mode()
+                && (self.analysis.has_delete
+                    || self.analysis.atoms.iter().any(|s| {
+                        matches!(
+                            s.as_str(),
+                            "getOwnPropertyDescriptor"
+                                | "getOwnPropertyDescriptors"
+                                | "defineProperty"
+                                | "defineProperties"
+                        )
+                    })));
+        if needs_non_cfg_global {
+            let obj_c = self.alloc()?;
+            let has_own = self.alloc()?;
+            self.get_global(obj_c, "Object")?;
+            self.get_id(has_own, obj_c, "hasOwn")?;
+            for name in names {
+                let skip = self.ir.label();
+                self.string(k, &name);
+                self.call_registers(has, has_own, Some(obj_c), &[g, k])?;
+                self.ir.branch(Opcode::JTrue, &[has], skip);
+                self.define_class_prop_cfg(g, k, "value", undef, true, false, Some(true))?;
+                self.ir.bind(skip);
+            }
+        } else {
+            for name in names {
+                let skip = self.ir.label();
+                self.string(k, &name);
+                self.emit(Opcode::In, &[has, k, g]);
+                self.ir.branch(Opcode::JTrue, &[has], skip);
+                self.put_global(undef, &name)?;
+                self.ir.bind(skip);
+            }
         }
         self.release(mark);
         Ok(())
@@ -92,7 +175,46 @@ impl<'a> Lower<'_, '_, 'a> {
             self.analysis.function_ids[&function.scope_id.get().unwrap()],
         )?;
         if let Some(binding) = &function.id {
-            self.init_binding(binding.symbol_id.get(), binding.name.as_str(), value)?;
+            let sym = binding.symbol_id.get();
+            let is_global_func = !self.analysis.is_module
+                && self.id == 0
+                && (binding.name.as_str() == "__proto__"
+                    || (self.is_strict_mode()
+                        && (self.analysis.has_delete
+                            || self.analysis.atoms.iter().any(|s| {
+                                matches!(
+                                    s.as_str(),
+                                    "getOwnPropertyDescriptor"
+                                        | "getOwnPropertyDescriptors"
+                                        | "defineProperty"
+                                        | "defineProperties"
+                                )
+                            }))))
+                && sym.is_none_or(|s| !self.analysis.owners.contains_key(&s));
+            if is_global_func {
+                let mark = self.mark();
+                let g = self.alloc()?;
+                let k = self.alloc()?;
+                let obj_c = self.alloc()?;
+                let has_own = self.alloc()?;
+                let has = self.alloc()?;
+                let exists = self.ir.label();
+                let done = self.ir.label();
+                self.emit(Opcode::LoadGlobal, &[g]);
+                self.string(k, binding.name.as_str());
+                self.get_global(obj_c, "Object")?;
+                self.get_id(has_own, obj_c, "hasOwn")?;
+                self.call_registers(has, has_own, Some(obj_c), &[g, k])?;
+                self.ir.branch(Opcode::JTrue, &[has], exists);
+                self.define_class_prop_cfg(g, k, "value", value, true, false, Some(true))?;
+                self.ir.jump(done);
+                self.ir.bind(exists);
+                self.put_global(value, binding.name.as_str())?;
+                self.ir.bind(done);
+                self.release(mark);
+            } else {
+                self.init_binding(sym, binding.name.as_str(), value)?;
+            }
         }
         Ok(())
     }
@@ -994,6 +1116,164 @@ impl<'a> Lower<'_, '_, 'a> {
         let keys = self.alloc()?;
         self.call_builtin(keys, 568, &[object])?;
         Ok(keys)
+    }
+
+    pub(crate) fn emit_import_expr(&mut self, ie: &ImportExpression<'a>, dst: u8) -> Result<()> {
+        if let Some(&target_mod_id) = self.analysis.module_dynamic_imports.get(&ie.span.start) {
+            let mark = self.mark();
+            let mods = self.synth_reg(SynthId::ModulesArray)?;
+            let fn_idx = self.alloc()?;
+            self.number(fn_idx, (self.analysis.num_modules + 1) as f64)?;
+            let loader = self.alloc()?;
+            self.emit(Opcode::GetByVal, &[loader, mods, fn_idx]);
+            let id_reg = self.alloc()?;
+            self.number(id_reg, target_mod_id as f64)?;
+            self.emit(Opcode::Call1, &[dst, loader, id_reg]);
+            self.release(mark);
+            return Ok(());
+        }
+        // Non-literal or unbundled dynamic import(expr): evaluate specifier inside try/catch,
+        // then reject with TypeError per capability-safe mode.
+        let mark = self.mark();
+        let try_start = self.ir.label();
+        let try_end = self.ir.label();
+        let catch_lbl = self.ir.label();
+        let err_reg = self.alloc()?;
+
+        self.ir.bind(try_start);
+        let spec_reg = self.alloc()?;
+        self.expr_into(&ie.source, spec_reg)?;
+        self.throw_error(
+            "TypeError",
+            "dynamic runtime module loading is disabled in capability-safe mode",
+        )?;
+        self.ir.bind(try_end);
+
+        self.ir.bind(catch_lbl);
+        let p_ctor = self.alloc()?;
+        self.get_global(p_ctor, "Promise")?;
+        let rej_fn = self.alloc()?;
+        self.get_id(rej_fn, p_ctor, "reject")?;
+        self.call_registers(dst, rej_fn, Some(p_ctor), &[err_reg])?;
+        self.ir.handler(try_start, try_end, catch_lbl, err_reg);
+        self.release(mark);
+        Ok(())
+    }
+
+    pub(crate) fn emit_module_export_defs(&mut self) -> Result<()> {
+        if self.analysis.is_cjs {
+            return Ok(());
+        }
+        let mark = self.mark();
+        let mods = self.synth_reg(SynthId::ModulesArray)?;
+        let idx = self.alloc()?;
+        self.number(idx, self.analysis.module_id as f64)?;
+        let ns = self.alloc()?;
+        self.emit(Opcode::GetByVal, &[ns, mods, idx]);
+
+        let exports = self.analysis.module_exports.clone();
+        let item_mark = self.mark();
+        for (exp, getter_fn) in exports {
+            let exported_name = match &exp {
+                ModuleExport::Local { exported_name, .. } => exported_name.as_str(),
+                ModuleExport::DefaultExpr => "default",
+                ModuleExport::Indirect { exported_name, .. } => exported_name.as_str(),
+                ModuleExport::Namespace { exported_name, .. } => exported_name.as_str(),
+                ModuleExport::CjsDefault { exported_name, .. } => exported_name.as_str(),
+                ModuleExport::CjsNamed { exported_name, .. } => exported_name.as_str(),
+            };
+            let key = self.alloc()?;
+            self.string(key, exported_name);
+            let getter = self.alloc()?;
+            self.closure(getter, getter_fn)?;
+            let desc = self.alloc()?;
+            self.emit(Opcode::NewObject, &[desc, 2]);
+            let t = self.alloc()?;
+            self.emit(Opcode::LoadTrue, &[t]);
+            self.put_id(desc, "enumerable", t)?;
+            self.put_id(desc, "get", getter)?;
+            let ign = self.alloc()?;
+            self.call_builtin(ign, crate::class::BUILTIN_OBJECT_DEFINE_PROP, &[ns, key, desc])?;
+            self.release(item_mark);
+        }
+        // Freeze the ES module namespace exotic object so no importer can mutate or extend it
+        // (e.g. planting a `.then` property for cross-package thenable hijacking). Live getter
+        // accessors continue reading current bindings after freeze.
+        let ign = self.alloc()?;
+        self.call_builtin(ign, crate::class::BUILTIN_OBJECT_FREEZE, &[ns])?;
+        self.release(mark);
+        Ok(())
+    }
+
+    /// Transitively freeze all exported values (including class constructors, `.prototype`
+    /// objects, methods, and nested exported records) after an ES module body finishes under
+    /// `PackagePolicy::strict()`.
+    pub(crate) fn emit_harden_module_exports(&mut self) -> Result<()> {
+        if !self.analysis.is_module || !self.analysis.freeze_cjs_exports {
+            return Ok(());
+        }
+        let mark = self.mark();
+        let mods = self.synth_reg(SynthId::ModulesArray)?;
+        let mod_idx = self.alloc()?;
+        self.number(mod_idx, self.analysis.module_id as f64)?;
+        let ns = self.alloc()?;
+        self.emit(Opcode::GetByVal, &[ns, mods, mod_idx]);
+        let ign = self.alloc()?;
+        self.call_builtin(ign, crate::class::BUILTIN_HARDEN_EXPORT_GRAPH, &[ns])?;
+        self.release(mark);
+        Ok(())
+    }
+
+    pub(crate) fn compile_module_export_getter(&mut self, idx: u16) -> Result<()> {
+        let exp = self.analysis.module_exports[idx as usize].0.clone();
+        let dst = self.alloc()?;
+        match exp {
+            ModuleExport::Local { symbol, .. } => {
+                let name = self.analysis.scoping.symbol_name(symbol).to_string();
+                self.load_binding(dst, Some(symbol), &name)?;
+            }
+            ModuleExport::DefaultExpr => {
+                self.load_synth(dst, SynthId::ModuleDefault)?;
+            }
+            ModuleExport::Indirect {
+                dep_mod,
+                remote_name,
+                ..
+            } => {
+                let mods = self.synth_reg(SynthId::ModulesArray)?;
+                let i = self.alloc()?;
+                self.number(i, dep_mod as f64)?;
+                let ns = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[ns, mods, i]);
+                self.get_id(dst, ns, &remote_name)?;
+            }
+            ModuleExport::Namespace { dep_mod, .. } => {
+                let mods = self.synth_reg(SynthId::ModulesArray)?;
+                let i = self.alloc()?;
+                self.number(i, dep_mod as f64)?;
+                self.emit(Opcode::GetByVal, &[dst, mods, i]);
+            }
+            ModuleExport::CjsDefault { dep_mod, .. } | ModuleExport::CjsNamed { dep_mod, .. } => {
+                let mods = self.synth_reg(SynthId::ModulesArray)?;
+                let ci = self.alloc()?;
+                self.number(ci, (self.analysis.num_modules + 2) as f64)?;
+                let cjs_arr = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[cjs_arr, mods, ci]);
+                let i = self.alloc()?;
+                self.number(i, dep_mod as f64)?;
+                let mod_obj = self.alloc()?;
+                self.emit(Opcode::GetByVal, &[mod_obj, cjs_arr, i]);
+                if let ModuleExport::CjsNamed { prop_name, .. } = exp {
+                    let exports = self.alloc()?;
+                    self.get_id(exports, mod_obj, "exports")?;
+                    self.get_id(dst, exports, &prop_name)?;
+                } else {
+                    self.get_id(dst, mod_obj, "exports")?;
+                }
+            }
+        }
+        self.emit(Opcode::Ret, &[dst]);
+        Ok(())
     }
 }
 

@@ -7,29 +7,22 @@
 
 ## Summary
 
-Remaining ES2024 compiler/runtime edge cases in destructuring IteratorClose abrupt-completion precedence, for-of/for-await-of destructuring, strict-mode delete/assignment edge cases, optional chaining call/super forms, tagged template realm site caching, and arrow function restricted properties.
+75 of 81 tracked cases now pass (destructuring evaluation order, `IteratorClose`, strict-mode assignment/delete, `super` property order, `yield*` pass-through, lexical `new.target`, `await` monkey-patched promise, and `%AsyncIteratorPrototype%`). Only **6** cases remain tracked in `scripts/test262-known-issues.json`:
 
-Tracked deferred upstream `tc39/test262` cases: **105** (exact paths listed in `scripts/test262-known-issues.json`).
+- **5 async-generator / `for-await-of` microtask tick-order cases** — subtle ES2024 `PromiseResolve` / microtask interleaving counts.
+- **1 capsec non-goal case** — `async-arrow-function/prototype.js` uses `wellKnownIntrinsicObjects.js`, which invokes runtime `Function("return (async function(){}).constructor")()` (`eval`/`Function` disabled per `rules/NOT-DOING.md`).
 
-## Representative Failing Tests
+## Remaining Tracked Tests (6)
 
-- `language/expressions/arrow-function/ArrowFunction_restricted-properties.js` — `ibex3: uncaught exception: Test262Error: Expected a TypeError to be thrown but no exception was thrown at all`
-- `language/expressions/arrow-function/lexical-new.target-closure-returned.js` — `ibex3: uncaught exception: Test262Error: Expected SameValue(«2», «1») to be true`
-- `language/expressions/arrow-function/lexical-new.target.js` — `ibex3: uncaught exception: Test262Error: Expected SameValue(«0», «1») to be true`
-- `language/expressions/arrow-function/throw-new.js` — `ibex3: uncaught exception: Test262Error: Expected a TypeError to be thrown but no exception was thrown at all`
-- `language/expressions/assignment/8.14.4-8-b_2.js` — `ibex3: uncaught exception: Test262Error: Expected a TypeError to be thrown but no exception was thrown at all`
-- `language/expressions/assignment/destructuring/keyed-destructuring-property-reference-target-evaluation-order.js` — `ibex3: uncaught exception: Test262Error: Actual [source, source-key, source-key-tostring, get, target, target-`
-- `language/expressions/assignment/dstr/array-elem-iter-rtrn-close-err.js` — `ibex3: uncaught exception: Test262Error: Expected a Test262Error to be thrown but no exception was thrown at a`
-- `language/expressions/assignment/dstr/array-elem-iter-rtrn-close-null.js` — `ibex3: uncaught exception: Test262Error: Expected a TypeError to be thrown but no exception was thrown at all`
-- `language/expressions/assignment/dstr/array-elem-iter-rtrn-close.js` — `ibex3: uncaught exception: Test262Error: Expected SameValue(«0», «1») to be true`
-- `language/expressions/assignment/dstr/array-elem-put-unresolvable-strict.js` — `ibex3: uncaught exception: Test262Error: Expected a ReferenceError to be thrown but no exception was thrown at`
-- `language/expressions/assignment/dstr/array-elem-trlg-iter-list-rtrn-close-err.js` — `ibex3: uncaught exception: Test262Error: Expected a Test262Error to be thrown but no exception was thrown at a`
-- `language/expressions/assignment/dstr/array-elem-trlg-iter-list-rtrn-close-null.js` — `ibex3: uncaught exception: Test262Error: Expected a TypeError to be thrown but no exception was thrown at all`
+- `language/expressions/async-arrow-function/prototype.js` — `wellKnownIntrinsicObjects.js` calls runtime `Function(...)`
+- `language/statements/async-generator/return-undefined-implicit-and-explicit.js` — microtask tick count on implicit vs explicit `return undefined`
+- `language/statements/async-generator/yield-star-return-then-getter-ticks.js` — microtask tick order for `yield*` `.return()` thenable getter
+- `language/statements/for-await-of/ticks-with-async-iter-resolved-promise-and-constructor-lookup.js` — `for await` resolved-promise tick count / constructor lookup
+- `language/statements/for-await-of/ticks-with-async-iter-resolved-promise-and-constructor-lookup-two.js` — `for await` resolved-promise tick count / constructor lookup
+- `language/statements/for-await-of/ticks-with-sync-iter-resolved-promise-and-constructor-lookup.js` — `for await` sync-iter resolved-promise tick count / constructor lookup
 
 ## Reproduction
 
 ```sh
-node scripts/test262.mjs --test262 <path/to/test262> --include-known-issues --filter "<prefix>"
+node scripts/test262.mjs --test262 <path/to/test262> --include-known-issues --filter "for-await-of/ticks"
 ```
-
-Remove each test from `scripts/test262-known-issues.json` as it is fixed, and close this issue once all 105 cases pass.

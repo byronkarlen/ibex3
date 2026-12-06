@@ -146,6 +146,18 @@ impl Parser {
             0x2A | 0x2B | 0x3F => {
                 return Err("Nothing to repeat in RegExp".into());
             }
+            0x7B => {
+                if self.try_parse_quantifier()?.is_some() {
+                    return Err("Nothing to repeat in RegExp".into());
+                }
+                if self.unicode() {
+                    return Err("Lone quantifier bracket in Unicode RegExp".into());
+                }
+                Ast::Lit(self.bump().unwrap())
+            }
+            0x5D | 0x7D if self.unicode() => {
+                return Err("Lone bracket in Unicode RegExp".into());
+            }
             _ => {
                 let u = self.bump().unwrap();
                 if self.unicode()
@@ -162,10 +174,12 @@ impl Parser {
                 }
             }
         };
-        if matches!(atom, Ast::WordBoundary(_)) {
+        if matches!(atom, Ast::WordBoundary(_) | Ast::Lookaround { behind: true, .. })
+            || (self.unicode() && matches!(atom, Ast::Lookaround { .. }))
+        {
             return Ok(atom);
         }
-        if let Some((min, max, greedy)) = self.try_parse_quantifier() {
+        if let Some((min, max, greedy)) = self.try_parse_quantifier()? {
             Ok(Ast::Repeat {
                 inner: Box::new(atom),
                 min,
@@ -250,15 +264,27 @@ impl Parser {
     }
 
     fn parse_group_name(&mut self) -> Result<String, String> {
-        let mut out = String::new();
+        let mut units = Vec::new();
         while let Some(u) = self.bump() {
             if u == b'>' as u16 {
-                if out.is_empty() {
+                if units.is_empty() {
                     return Err("Empty RegExp group name".into());
                 }
-                return Ok(out);
+                return String::from_utf16(&units)
+                    .map_err(|_| "Invalid surrogate in RegExp group name".into());
             }
-            out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+            if u == b'\\' as u16 && self.peek() == Some(b'u' as u16) {
+                self.pos += 1;
+                let cp = self.decode_char_escape(b'u' as u16, false)?;
+                if let Some(ch) = char::from_u32(cp) {
+                    let mut buf = [0u16; 2];
+                    units.extend_from_slice(ch.encode_utf16(&mut buf));
+                } else {
+                    return Err("Invalid Unicode escape in RegExp group name".into());
+                }
+            } else {
+                units.push(u);
+            }
         }
         Err("Unterminated RegExp group name".into())
     }
@@ -380,7 +406,7 @@ impl Parser {
                 }
             }
             c if c == b'b' as u16 => Ok(Some(0x0008)),
-            _ => Ok(Some(self.decode_char_escape(esc)?)),
+            _ => Ok(Some(self.decode_char_escape(esc, true)?)),
         }
     }
 
@@ -424,7 +450,7 @@ impl Parser {
                 Ok(Ast::Backref(n))
             }
             _ => {
-                let cp = self.decode_char_escape(esc)?;
+                let cp = self.decode_char_escape(esc, false)?;
                 if cp <= 0xFFFF {
                     Ok(Ast::Lit(cp as u16))
                 } else {
@@ -436,14 +462,21 @@ impl Parser {
         }
     }
 
-    fn decode_char_escape(&mut self, esc: u16) -> Result<u32, String> {
+    fn decode_char_escape(&mut self, esc: u16, in_class: bool) -> Result<u32, String> {
         match esc {
             c if c == b'n' as u16 => Ok(0x000A),
             c if c == b'r' as u16 => Ok(0x000D),
             c if c == b't' as u16 => Ok(0x0009),
             c if c == b'f' as u16 => Ok(0x000C),
             c if c == b'v' as u16 => Ok(0x000B),
-            c if c == b'0' as u16 => Ok(0x0000),
+            c if c == b'0' as u16 => {
+                if self.unicode()
+                    && self.peek().is_some_and(|d| (b'0' as u16..=b'9' as u16).contains(&d))
+                {
+                    return Err("Invalid octal escape in Unicode RegExp".into());
+                }
+                Ok(0x0000)
+            }
             c if c == b'c' as u16 => {
                 if let Some(ch) = self.peek()
                     && ((b'a' as u16..=b'z' as u16).contains(&ch)
@@ -451,6 +484,8 @@ impl Parser {
                 {
                     self.pos += 1;
                     Ok((ch % 32) as u32)
+                } else if self.unicode() {
+                    Err("Invalid control escape in Unicode RegExp".into())
                 } else {
                     Ok(b'c' as u32)
                 }
@@ -458,6 +493,8 @@ impl Parser {
             c if c == b'x' as u16 => {
                 if let Some(v) = self.read_hex(2) {
                     Ok(v)
+                } else if self.unicode() {
+                    Err("Invalid hex escape in Unicode RegExp".into())
                 } else {
                     Ok(b'x' as u32)
                 }
@@ -480,6 +517,9 @@ impl Parser {
                         self.pos += 1;
                         return Ok(v);
                     }
+                    if self.unicode() {
+                        return Err("Invalid Unicode escape in RegExp".into());
+                    }
                     self.pos = save;
                 }
                 if let Some(v) = self.read_hex(4) {
@@ -500,11 +540,21 @@ impl Parser {
                         self.pos = save;
                     }
                     Ok(v)
+                } else if self.unicode() {
+                    Err("Invalid Unicode escape in RegExp".into())
                 } else {
                     Ok(b'u' as u32)
                 }
             }
-            other => Ok(other as u32),
+            other => {
+                if self.unicode()
+                    && !is_unicode_syntax_char(other)
+                    && !(in_class && other == b'-' as u16)
+                {
+                    return Err("Invalid escape in Unicode RegExp".into());
+                }
+                Ok(other as u32)
+            }
         }
     }
 
@@ -521,8 +571,11 @@ impl Parser {
         Some(v)
     }
 
-    fn try_parse_quantifier(&mut self) -> Option<(usize, Option<usize>, bool)> {
-        let (min, max) = match self.peek()? {
+    fn try_parse_quantifier(&mut self) -> Result<Option<(usize, Option<usize>, bool)>, String> {
+        let Some(next) = self.peek() else {
+            return Ok(None);
+        };
+        let (min, max) = match next {
             c if c == b'*' as u16 => {
                 self.pos += 1;
                 (0, None)
@@ -542,7 +595,11 @@ impl Parser {
                     Some(v) => v,
                     None => {
                         self.pos = save;
-                        return None;
+                        return if self.unicode() {
+                            Err("Incomplete quantifier in Unicode RegExp".into())
+                        } else {
+                            Ok(None)
+                        };
                     }
                 };
                 let max = if self.peek() == Some(b',' as u16) {
@@ -554,7 +611,11 @@ impl Parser {
                             Some(v) => Some(v),
                             None => {
                                 self.pos = save;
-                                return None;
+                                return if self.unicode() {
+                                    Err("Incomplete quantifier in Unicode RegExp".into())
+                                } else {
+                                    Ok(None)
+                                };
                             }
                         }
                     }
@@ -563,12 +624,21 @@ impl Parser {
                 };
                 if self.peek() != Some(b'}' as u16) {
                     self.pos = save;
-                    return None;
+                    return if self.unicode() {
+                        Err("Incomplete quantifier in Unicode RegExp".into())
+                    } else {
+                        Ok(None)
+                    };
                 }
                 self.pos += 1;
+                if let Some(mx) = max
+                    && mx < min
+                {
+                    return Err("Numbers out of order in {} quantifier".into());
+                }
                 (min, max)
             }
-            _ => return None,
+            _ => return Ok(None),
         };
         let greedy = if self.peek() == Some(b'?' as u16) {
             self.pos += 1;
@@ -576,7 +646,7 @@ impl Parser {
         } else {
             true
         };
-        Some((min, max, greedy))
+        Ok(Some((min, max, greedy)))
     }
 
     fn read_dec(&mut self) -> Option<usize> {
@@ -592,6 +662,14 @@ impl Parser {
         }
         if self.pos == start { None } else { Some(v) }
     }
+}
+
+#[inline]
+fn is_unicode_syntax_char(u: u16) -> bool {
+    matches!(
+        u,
+        0x5E | 0x24 | 0x5C | 0x2E | 0x2A | 0x2B | 0x3F | 0x28 | 0x29 | 0x5B | 0x5D | 0x7B | 0x7D | 0x7C | 0x2F
+    )
 }
 
 #[inline]

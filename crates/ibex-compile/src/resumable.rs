@@ -787,11 +787,12 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         enum SpilledPlace {
             Binding(Option<oxc_semantic::SymbolId>, String),
+            ConstClassName(u16, String),
             StaticProp(u32, u16),
             ComputedProp(u32, u32),
             PrivateField(u32, u16, u16),
-            SuperStatic(u16),
-            SuperComputed(u32),
+            SuperStatic(u32, u32, u16),
+            SuperComputed(u32, u32, u32),
         }
         let simple = expression
             .left
@@ -806,14 +807,30 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         .map(crate::ts::unwrap_parens_and_ts);
         let place = match (simple, unwrapped_expr) {
-            (SimpleAssignmentTarget::AssignmentTargetIdentifier(id), _)
-            | (_, Some(Expression::Identifier(id))) => {
-                SpilledPlace::Binding(self.analysis.symbol(id), id.name.to_string())
+            (SimpleAssignmentTarget::AssignmentTargetIdentifier(id), _) => {
+                if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
+                    SpilledPlace::ConstClassName(cid, id.name.to_string())
+                } else {
+                    SpilledPlace::Binding(self.analysis.symbol(id), id.name.to_string())
+                }
+            }
+            (_, Some(Expression::Identifier(id))) => {
+                if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
+                    SpilledPlace::ConstClassName(cid, id.name.to_string())
+                } else {
+                    SpilledPlace::Binding(self.analysis.symbol(id), id.name.to_string())
+                }
             }
             (SimpleAssignmentTarget::StaticMemberExpression(m), _)
             | (_, Some(Expression::StaticMemberExpression(m))) => {
                 if matches!(m.object, Expression::Super(_)) {
-                    SpilledPlace::SuperStatic(self.atom(m.property.name.as_str())?)
+                    let recv = self.alloc()?;
+                    self.load_this(recv)?;
+                    let recv_slot = self.spill(recv)?;
+                    let target = self.alloc()?;
+                    self.load_super_base(target, "super property outside class method")?;
+                    let target_slot = self.spill(target)?;
+                    SpilledPlace::SuperStatic(target_slot, recv_slot, self.atom(m.property.name.as_str())?)
                 } else {
                     let obj = self.expr(&m.object)?;
                     let obj_slot = self.spill(obj)?;
@@ -823,9 +840,15 @@ impl<'a> Lower<'_, '_, 'a> {
             (SimpleAssignmentTarget::ComputedMemberExpression(m), _)
             | (_, Some(Expression::ComputedMemberExpression(m))) => {
                 if matches!(m.object, Expression::Super(_)) {
+                    let recv = self.alloc()?;
+                    self.load_this(recv)?;
+                    let recv_slot = self.spill(recv)?;
                     let key = self.expr(&m.expression)?;
                     let key_slot = self.spill(key)?;
-                    SpilledPlace::SuperComputed(key_slot)
+                    let target = self.alloc()?;
+                    self.load_super_base(target, "super property outside class method")?;
+                    let target_slot = self.spill(target)?;
+                    SpilledPlace::SuperComputed(target_slot, recv_slot, key_slot)
                 } else {
                     let obj = self.expr(&m.object)?;
                     let obj_slot = self.spill(obj)?;
@@ -847,6 +870,7 @@ impl<'a> Lower<'_, '_, 'a> {
             let m = this.mark();
             match place {
                 SpilledPlace::Binding(sym, name) => this.load_binding(out, *sym, name)?,
+                SpilledPlace::ConstClassName(cid, name) => this.load_const_class_name(out, *cid, name)?,
                 SpilledPlace::StaticProp(obj_slot, atom) => {
                     let obj = this.alloc()?;
                     this.load_spill(obj, *obj_slot)?;
@@ -864,13 +888,21 @@ impl<'a> Lower<'_, '_, 'a> {
                     this.load_spill(obj, *obj_slot)?;
                     this.emit_private_get(out, obj, *class_id, *priv_idx)?;
                 }
-                SpilledPlace::SuperStatic(atom) => {
-                    this.emit_super_get(out, &crate::lower::Key::Id(*atom))?;
+                SpilledPlace::SuperStatic(target_slot, recv_slot, atom) => {
+                    let target = this.alloc()?;
+                    let recv = this.alloc()?;
+                    this.load_spill(target, *target_slot)?;
+                    this.load_spill(recv, *recv_slot)?;
+                    this.emit_super_get_ref(out, target, recv, &crate::lower::Key::Id(*atom))?;
                 }
-                SpilledPlace::SuperComputed(key_slot) => {
+                SpilledPlace::SuperComputed(target_slot, recv_slot, key_slot) => {
+                    let target = this.alloc()?;
+                    let recv = this.alloc()?;
                     let key = this.alloc()?;
+                    this.load_spill(target, *target_slot)?;
+                    this.load_spill(recv, *recv_slot)?;
                     this.load_spill(key, *key_slot)?;
-                    this.emit_super_get(out, &crate::lower::Key::Register(key))?;
+                    this.emit_super_get_ref(out, target, recv, &crate::lower::Key::Register(key))?;
                 }
             }
             this.release(m);
@@ -880,6 +912,7 @@ impl<'a> Lower<'_, '_, 'a> {
             let m = this.mark();
             match place {
                 SpilledPlace::Binding(sym, name) => this.store_binding(*sym, name, val)?,
+                SpilledPlace::ConstClassName(cid, name) => this.store_const_class_name(*cid, name)?,
                 SpilledPlace::StaticProp(obj_slot, atom) => {
                     let obj = this.alloc()?;
                     this.load_spill(obj, *obj_slot)?;
@@ -897,13 +930,21 @@ impl<'a> Lower<'_, '_, 'a> {
                     this.load_spill(obj, *obj_slot)?;
                     this.emit_private_set(obj, *class_id, *priv_idx, val)?;
                 }
-                SpilledPlace::SuperStatic(atom) => {
-                    this.emit_super_set(&crate::lower::Key::Id(*atom), val)?;
+                SpilledPlace::SuperStatic(target_slot, recv_slot, atom) => {
+                    let target = this.alloc()?;
+                    let recv = this.alloc()?;
+                    this.load_spill(target, *target_slot)?;
+                    this.load_spill(recv, *recv_slot)?;
+                    this.emit_super_set_ref(target, recv, &crate::lower::Key::Id(*atom), val)?;
                 }
-                SpilledPlace::SuperComputed(key_slot) => {
+                SpilledPlace::SuperComputed(target_slot, recv_slot, key_slot) => {
+                    let target = this.alloc()?;
+                    let recv = this.alloc()?;
                     let key = this.alloc()?;
+                    this.load_spill(target, *target_slot)?;
+                    this.load_spill(recv, *recv_slot)?;
                     this.load_spill(key, *key_slot)?;
-                    this.emit_super_set(&crate::lower::Key::Register(key), val)?;
+                    this.emit_super_set_ref(target, recv, &crate::lower::Key::Register(key), val)?;
                 }
             }
             this.release(m);
@@ -970,12 +1011,14 @@ impl<'a> Lower<'_, '_, 'a> {
             match crate::ts::unwrap_parens_and_ts(callee) {
                 Expression::StaticMemberExpression(m) => {
                     if matches!(m.object, Expression::Super(_)) {
-                        let recv = self.alloc()?;
-                        self.load_this(recv)?;
+                        let (target, recv, key) = self.eval_super_ref(
+                            None,
+                            Some(m.property.name.as_str()),
+                            "super method call outside class method",
+                        )?;
                         recv_slot = self.spill(recv)?;
                         let fn_reg = self.alloc()?;
-                        let key = crate::lower::Key::Id(self.atom(m.property.name.as_str())?);
-                        self.emit_super_get(fn_reg, &key)?;
+                        self.emit_super_get_ref(fn_reg, target, recv, &key)?;
                         self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
                         callee_slot = self.spill(fn_reg)?;
                     } else {
@@ -989,12 +1032,14 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 Expression::ComputedMemberExpression(m) => {
                     if matches!(m.object, Expression::Super(_)) {
-                        let key = self.expr(&m.expression)?;
-                        let recv = self.alloc()?;
-                        self.load_this(recv)?;
+                        let (target, recv, key) = self.eval_super_ref(
+                            Some(&m.expression),
+                            None,
+                            "super method call outside class method",
+                        )?;
                         recv_slot = self.spill(recv)?;
                         let fn_reg = self.alloc()?;
-                        self.emit_super_get(fn_reg, &crate::lower::Key::Register(key))?;
+                        self.emit_super_get_ref(fn_reg, target, recv, &key)?;
                         self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
                         callee_slot = self.spill(fn_reg)?;
                     } else {
@@ -1248,12 +1293,17 @@ impl<'a> Lower<'_, '_, 'a> {
                         };
                         self.define_accessor(o, key, val, p.kind == PropertyKind::Get)?;
                     } else if !p.computed && static_k.as_deref() == Some("__proto__") && !p.shorthand {
-                        let ob = self.alloc()?;
-                        self.get_global(ob, "Object")?;
-                        let set_proto = self.alloc()?;
-                        self.get_id(set_proto, ob, "setPrototypeOf")?;
+                        let set_proto = self.ir.label();
+                        let skip_proto = self.ir.label();
+                        let null_r = self.alloc()?;
+                        self.emit(Opcode::LoadNull, &[null_r]);
+                        self.ir.branch(Opcode::JStrictEq, &[val, null_r], set_proto);
+                        self.branch_is_object_or_fn(val, set_proto)?;
+                        self.ir.jump(skip_proto);
+                        self.ir.bind(set_proto);
                         let ign = self.alloc()?;
-                        self.call_registers(ign, set_proto, Some(ob), &[o, val])?;
+                        self.call_builtin(ign, crate::class::BUILTIN_OBJECT_SET_PROTO, &[o, val])?;
+                        self.ir.bind(skip_proto);
                     } else if let Some(name) = static_k {
                         let k = self.alloc()?;
                         self.string(k, &name);
@@ -1339,134 +1389,6 @@ impl<'a> Lower<'_, '_, 'a> {
                 let res = self.alloc()?;
                 self.emit(Opcode::Call2, &[res, driver, 0, mode]);
                 self.emit(Opcode::Ret, &[res]);
-            }
-            _ => unreachable!(),
-        }
-        Ok(())
-    }
-
-    /// Compile the shared `async` Promise driver helpers (`AsyncRun`, `AsyncExecutor`, `AsyncStep`, `AsyncFulfilled`, `AsyncRejected`).
-    pub(crate) fn compile_async_helper(&mut self, unit: Unit<'a>) -> Result<()> {
-        let helpers = self.analysis.async_helpers.unwrap();
-        match unit {
-            Unit::AsyncRun => {
-                // fn(driver: r0) -> new Promise(executor_capturing(driver))
-                let executor = self.alloc()?;
-                let [a, b] = (self.fn_base + helpers.executor).to_le_bytes();
-                self.emit(Opcode::NewClosure1, &[executor, a, b, 0]);
-                let base = self.alloc_n(3)?;
-                self.get_global(base, "Promise")?;
-                self.emit(Opcode::LoadUndef, &[base + 1]);
-                self.mov(base + 2, executor);
-                let res = self.alloc()?;
-                self.emit(Opcode::Construct, &[res, base, 1]);
-                self.emit(Opcode::Ret, &[res]);
-            }
-            Unit::AsyncExecutor => {
-                // fn(resolve: r0, reject: r1), upval[0] = driver
-                let driver = self.alloc()?;
-                self.emit(Opcode::GetUpval, &[driver, 0]);
-                let step_cell = self.alloc()?;
-                let undef = self.alloc()?;
-                self.emit(Opcode::LoadUndef, &[undef]);
-                self.emit(Opcode::NewCell, &[step_cell, undef]);
-
-                let fulfilled = self.alloc()?;
-                let [a, b] = (self.fn_base + helpers.fulfilled).to_le_bytes();
-                self.emit(Opcode::NewClosure1, &[fulfilled, a, b, step_cell]);
-
-                let rejected = self.alloc()?;
-                let [a, b] = (self.fn_base + helpers.rejected).to_le_bytes();
-                self.emit(Opcode::NewClosure1, &[rejected, a, b, step_cell]);
-
-                let step = self.alloc()?;
-                let [a, b] = (self.fn_base + helpers.step).to_le_bytes();
-                self.emit(Opcode::NewClosure, &[step, a, b, 5]);
-                self.emit(Opcode::SetClosureUpval, &[step, 0, driver]);
-                self.emit(Opcode::SetClosureUpval, &[step, 1, 0]); // resolve
-                self.emit(Opcode::SetClosureUpval, &[step, 2, 1]); // reject
-                self.emit(Opcode::SetClosureUpval, &[step, 3, fulfilled]);
-                self.emit(Opcode::SetClosureUpval, &[step, 4, rejected]);
-                self.emit(Opcode::StoreCell, &[step_cell, step]);
-
-                let zero = self.alloc()?;
-                self.emit(Opcode::LoadZero, &[zero]);
-                let ign = self.alloc()?;
-                self.emit(Opcode::Call2, &[ign, step, zero, undef]);
-                self.emit(Opcode::RetUndef, &[]);
-            }
-            Unit::AsyncStep => {
-                // fn(mode: r0, val: r1), upvals: 0=driver, 1=resolve, 2=reject, 3=fulfilled, 4=rejected
-                let driver = self.alloc()?;
-                let resolve = self.alloc()?;
-                let reject = self.alloc()?;
-                let fulfilled = self.alloc()?;
-                let rejected = self.alloc()?;
-                self.emit(Opcode::GetUpval, &[driver, 0]);
-                self.emit(Opcode::GetUpval, &[resolve, 1]);
-                self.emit(Opcode::GetUpval, &[reject, 2]);
-                self.emit(Opcode::GetUpval, &[fulfilled, 3]);
-                self.emit(Opcode::GetUpval, &[rejected, 4]);
-
-                let try_start = self.ir.label();
-                let try_end = self.ir.label();
-                let caught = self.ir.label();
-                let not_done = self.ir.label();
-                let exc = self.alloc()?;
-
-                self.ir.bind(try_start);
-                let result = self.alloc()?;
-                self.emit(Opcode::Call2, &[result, driver, 1, 0]); // driver(val, mode)
-                let done = self.alloc()?;
-                self.get_id(done, result, "done")?;
-                let val = self.alloc()?;
-                self.get_id(val, result, "value")?;
-                self.ir.branch(Opcode::JFalse, &[done], not_done);
-                let ign = self.alloc()?;
-                self.emit(Opcode::Call1, &[ign, resolve, val]);
-                self.emit(Opcode::RetUndef, &[]);
-
-                self.ir.bind(not_done);
-                let promise = self.alloc()?;
-                self.get_global(promise, "Promise")?;
-                let p_resolve = self.alloc()?;
-                self.get_id(p_resolve, promise, "resolve")?;
-                let wrapped = self.alloc()?;
-                self.call_registers(wrapped, p_resolve, Some(promise), &[val])?;
-                let then_fn = self.alloc()?;
-                self.get_id(then_fn, wrapped, "then")?;
-                self.call_registers(ign, then_fn, Some(wrapped), &[fulfilled, rejected])?;
-                self.emit(Opcode::RetUndef, &[]);
-                self.ir.bind(try_end);
-
-                self.ir.bind(caught);
-                self.ir.handler(try_start, try_end, caught, exc);
-                self.emit(Opcode::Call1, &[ign, reject, exc]);
-                self.emit(Opcode::RetUndef, &[]);
-            }
-            Unit::AsyncFulfilled => {
-                // fn(v: r0), upval[0] = step_cell
-                let cell = self.alloc()?;
-                self.emit(Opcode::GetUpval, &[cell, 0]);
-                let step = self.alloc()?;
-                self.emit(Opcode::LoadCell, &[step, cell]);
-                let zero = self.alloc()?;
-                self.emit(Opcode::LoadZero, &[zero]);
-                let ign = self.alloc()?;
-                self.emit(Opcode::Call2, &[ign, step, zero, 0]);
-                self.emit(Opcode::RetUndef, &[]);
-            }
-            Unit::AsyncRejected => {
-                // fn(e: r0), upval[0] = step_cell
-                let cell = self.alloc()?;
-                self.emit(Opcode::GetUpval, &[cell, 0]);
-                let step = self.alloc()?;
-                self.emit(Opcode::LoadCell, &[step, cell]);
-                let one = self.alloc()?;
-                self.number(one, 1.0)?;
-                let ign = self.alloc()?;
-                self.emit(Opcode::Call2, &[ign, step, one, 0]);
-                self.emit(Opcode::RetUndef, &[]);
             }
             _ => unreachable!(),
         }

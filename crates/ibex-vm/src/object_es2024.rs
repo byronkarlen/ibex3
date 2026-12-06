@@ -413,17 +413,15 @@ pub(crate) fn array_define_length(
     pd: &ParsedDesc,
     val_r: usize,
 ) -> Result<(), Value> {
-    if pd.is_accessor()
-        || (pd.has_enumerable && pd.enumerable)
-        || (pd.has_configurable && pd.configurable)
-    {
-        return Err(vm.make_type_error("Cannot redefine property: length"));
-    }
-    let arr_ptr = vm.root_at(arr_root).as_ptr().unwrap();
-    let old_writable = is_array_length_writable(vm, arr_ptr);
-    let old_len = array_len(vm, arr_ptr) as u32;
-
     if !pd.has_value {
+        if pd.is_accessor()
+            || (pd.has_enumerable && pd.enumerable)
+            || (pd.has_configurable && pd.configurable)
+        {
+            return Err(vm.make_type_error("Cannot redefine property: length"));
+        }
+        let arr_ptr = vm.root_at(arr_root).as_ptr().unwrap();
+        let old_writable = is_array_length_writable(vm, arr_ptr);
         if pd.has_writable && pd.writable && !old_writable {
             return Err(vm.make_type_error("Cannot redefine property: length"));
         }
@@ -433,13 +431,20 @@ pub(crate) fn array_define_length(
         return Ok(());
     }
 
-    // Steps 3-7: ToUint32(Desc.[[Value]]) and ToNumber(Desc.[[Value]]) MUST match.
+    // Steps 3-7 (ES2024 §10.4.2.4): ToUint32(Desc.[[Value]]) and ToNumber(Desc.[[Value]])
+    // MUST run and throw RangeError BEFORE attribute validation!
     let val = vm.root_at(val_r);
     let n1 = to_number(vm, val)?;
     let n2 = to_number(vm, val)?;
     let new_len_u32 = crate::object::to_int32(n1) as u32;
     if !n2.is_finite() || (new_len_u32 as f64) != n2 {
         return Err(vm.make_range_error("Invalid array length"));
+    }
+    if pd.is_accessor()
+        || (pd.has_enumerable && pd.enumerable)
+        || (pd.has_configurable && pd.configurable)
+    {
+        return Err(vm.make_type_error("Cannot redefine property: length"));
     }
 
     let arr_ptr = vm.root_at(arr_root).as_ptr().unwrap();
@@ -542,7 +547,6 @@ pub(crate) fn array_define_length(
     if blocked_idx.is_some() {
         return Err(vm.make_type_error("Cannot redefine property: length"));
     }
-    let _ = old_len;
     Ok(())
 }
 
@@ -1130,11 +1134,13 @@ pub fn builtin_object_proto_to_string(vm: &mut Vm, this_val: Value) -> Result<Va
 
 /// ES2024 §20.1.3.5 `Object.prototype.toLocaleString()`.
 pub fn builtin_object_proto_to_locale_string(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
+    if this_val.is_null() || this_val.is_undefined() {
+        return Err(vm.make_type_error("Cannot convert undefined or null to object"));
+    }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let a_ts = scope.vm_ref().wk.to_string;
-    let obj = to_object(scope.vm(), this_val)?;
-    let to_str = get_prop_result(scope.vm(), obj, a_ts, None)?;
+    let to_str = get_prop_result(scope.vm(), this_val, a_ts, None)?;
     let t = scope.get(h_this);
     scope.vm().call_value(to_str, t, &[])
 }
@@ -1196,7 +1202,8 @@ pub fn builtin_set_function_name(
     };
     let fn_live = scope.get(h_fn);
     let fn_ptr = fn_live.as_ptr().unwrap();
-    // Skip if `F` already has an explicit own `name` property on its aux props (e.g. class with static name).
+    // Skip if `F` already has an explicit own `name` property on its aux props (e.g. class with
+    // static `name`), while allowing overwrite of the implicit empty `name` pre-materialized by `ensure_aux_props`.
     let props = aux_props_of(scope.vm_ref(), fn_ptr);
     if !props.is_null() {
         let ps = unsafe {
@@ -1205,8 +1212,17 @@ pub fn builtin_set_function_name(
                 .extra
         };
         let a_name = scope.vm_ref().wk.name;
-        if scope.vm_ref().shapes.lookup(ps, a_name).is_some() {
-            return Ok(scope.get(h_fn));
+        if let Some(desc) = scope.vm_ref().shapes.lookup(ps, a_name) {
+            let is_implicit_empty = desc.attrs == crate::shape::PROP_CONFIGURABLE && {
+                let cur = crate::object::read_own_slot(scope.vm_ref(), props, desc.slot);
+                cur.is_string()
+                    && unsafe {
+                        heap_string_to_rust(&scope.vm_ref().heap, cur.as_ptr().unwrap()).is_empty()
+                    }
+            };
+            if !is_implicit_empty {
+                return Ok(scope.get(h_fn));
+            }
         }
     }
     let s_ptr = scope
@@ -1269,10 +1285,15 @@ pub fn construct_native_builtin(
     bound_cap: u32,
 ) -> Result<Value, Value> {
     use crate::builtin_ids::BuiltinId;
+    if matches!(bid, BuiltinId::BigIntCtor | BuiltinId::SymbolCtor) {
+        return Err(vm.make_type_error("BigInt or Symbol is not a constructor"));
+    }
     if bid == BuiltinId::StringCtor && live_args.first().is_some_and(|v| v.is_symbol()) {
         return Err(vm.make_type_error("Cannot convert a Symbol value to a string"));
     }
-    let res = if bid == BuiltinId::RegExpCtor {
+    let res = if bid == BuiltinId::ObjectCtor && live_this.is_object() {
+        return Ok(live_this);
+    } else if bid == BuiltinId::RegExpCtor {
         let p = live_args.first().copied().unwrap_or(Value::UNDEFINED);
         let f = live_args.get(1).copied().unwrap_or(Value::UNDEFINED);
         crate::regexp_es2024::builtin_regexp_ctor_slow(vm, p, f, true)
@@ -1294,6 +1315,15 @@ pub fn construct_native_builtin(
 /// Shared own property names list (including non-enumerable) for `Object.getOwnPropertyNames`.
 pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
     let mut out = Vec::new();
+    if target.is_string() {
+        let s = unsafe { heap_string_to_rust(&vm.heap, target.as_ptr().unwrap()) };
+        let n = s.encode_utf16().count();
+        for i in 0..n {
+            out.push(i.to_string());
+        }
+        out.push("length".to_owned());
+        return out;
+    }
     if !target.is_object() {
         return out;
     }
@@ -1395,13 +1425,8 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
             }
         }
         Some(CellKind::Closure | CellKind::NativeFn) => {
-            if crate::descriptor::fn_implicit_is_present(vm, ptr, vm.wk.length) {
-                out.push("length".to_owned());
-            }
-            if crate::descriptor::fn_implicit_is_present(vm, ptr, vm.wk.name) {
-                out.push("name".to_owned());
-            }
             let props = aux_props_of(vm, ptr);
+            let mut rest = Vec::new();
             if !props.is_null() {
                 let ps = unsafe {
                     (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
@@ -1415,10 +1440,27 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
                 for (atom, _) in keys {
                     if !vm.roots.atoms.is_hidden_atom(atom) {
                         let name = vm.roots.atoms.get_str(atom);
-                        if !out.iter().any(|k| k == name) {
+                        if crate::descriptor::parse_array_index_str(name).is_some() {
                             out.push(name.to_owned());
+                        } else {
+                            rest.push(name.to_owned());
                         }
                     }
+                }
+            }
+            if crate::descriptor::fn_implicit_is_present(vm, ptr, vm.wk.length)
+                && !rest.iter().any(|k| k == "length")
+            {
+                out.push("length".to_owned());
+            }
+            if crate::descriptor::fn_implicit_is_present(vm, ptr, vm.wk.name)
+                && !rest.iter().any(|k| k == "name")
+            {
+                out.push("name".to_owned());
+            }
+            for k in rest {
+                if !out.iter().any(|e| e == &k) {
+                    out.push(k);
                 }
             }
         }

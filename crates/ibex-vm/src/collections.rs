@@ -885,7 +885,10 @@ pub fn collect_iterable_with_method(
         let ptr = live.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
-            Some(CellKind::Array) if is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues) => {
+            Some(CellKind::Array)
+                if is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues)
+                    && crate::iter_ops::array_iter_next_is_default(vm) =>
+            {
                 let len = array_len(vm, ptr);
                 let mut res = Vec::with_capacity(len);
                 for i in 0..len {

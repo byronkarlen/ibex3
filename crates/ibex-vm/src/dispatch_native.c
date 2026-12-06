@@ -602,17 +602,19 @@ int ibex_try_call_native_fast(
                 }
             }
         }
-    } else if (bid == 33u && slow_argc >= 1u && slow_argc <= 16u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
+    } else if (bid == 33u && slow_argc >= 1u && slow_argc <= 16u && (slow_this & PTAG_MASK) == PTAG_OBJECT
+        && __builtin_expect(vm->array_push_clean_epoch == vm->proto_epoch, 1)) {
         /* Array.prototype.push(x1..x16) inline C fast path */
         uint8_t *arr = cage + (uint32_t)slow_this;
         uint64_t ahdr; memcpy(&ahdr, arr, 8);
         uint32_t ameta = (uint32_t)ahdr;
         uint32_t alen = (uint32_t)(ahdr >> 32);
-        uint32_t st_off, props;
+        uint32_t aproto, st_off, props;
+        memcpy(&aproto, arr + 8, 4);
         memcpy(&st_off, arr + 12, 4);
         memcpy(&props, arr + 16, 4);
         if (__builtin_expect((ameta & 0xffu) == CELL_ARRAY && (ameta & FLAG_FROZEN) == 0u
-            && props == 0u && st_off != 0u, 1)) {
+            && aproto == vm->array_proto && props == 0u && st_off != 0u, 1)) {
             uint16_t ek = (uint16_t)(ameta >> 16);
             uint8_t *st = cage + st_off;
             uint32_t cap; memcpy(&cap, st + 4, 4);

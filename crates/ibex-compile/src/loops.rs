@@ -117,6 +117,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let symbol = self.analysis.symbol(counter)?;
         if !self.numbers.contains(&symbol)
             || self.analysis.is_cell(symbol)
+            || self.analysis.scoping.symbol_flags(symbol).is_const_variable()
             || self.writes_within(symbol, statement.body.span())
         {
             return None;

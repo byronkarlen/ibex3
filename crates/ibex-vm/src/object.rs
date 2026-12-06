@@ -11,7 +11,6 @@ use crate::abi::{
 use crate::shape::{
     PROP_ACCESSOR, PROP_CONFIGURABLE, PROP_DEFAULT, PROP_WRITABLE, SHAPE_FLAG_IS_PROTO,
 };
-use crate::string::{heap_string_to_rust, heap_strings_equal, js_str_to_f64};
 use crate::vm::Vm;
 use ibex_heap::{
     ArrayCell, CellHeader, CellKind, ClosureCell, NativeFnCell,
@@ -347,23 +346,36 @@ pub fn ensure_aux_props(vm: &mut Vm, fn_ptr: HeapPtr32) -> Result<HeapPtr32, Out
     let mut scope = vm.root_scope();
     let h_fn = scope.root(Value::from_object(fn_ptr));
     let props = alloc_object_with_proto(scope.vm(), HeapPtr32::NULL, 4)?;
+    let h_props = scope.root(Value::from_object(props));
     let fn_live = scope.get_ptr(h_fn);
+    let props_live = scope.get_ptr(h_props);
     let vm = scope.vm();
     unsafe {
         let raw = vm.heap.ptr_to_raw(fn_live);
         match hdr.kind() {
-            Some(CellKind::NativeFn) => (*(raw as *mut NativeFnCell)).props = props,
-            Some(CellKind::Closure) => (*(raw as *mut ClosureCell)).props = props,
-            Some(CellKind::Array) => (*(raw as *mut ArrayCell)).props = props,
-            Some(CellKind::TypedArray) => (*(raw as *mut ibex_heap::TypedArrayCell)).props = props,
-            Some(CellKind::ArrayBuffer) => (*(raw as *mut ibex_heap::ArrayBufferCell)).props = props,
-            Some(CellKind::Promise) => (*(raw as *mut ibex_heap::PromiseCell)).props = props,
-            Some(CellKind::RegExp) => (*(raw as *mut ibex_heap::RegExpCell)).props = props,
+            Some(CellKind::NativeFn) => (*(raw as *mut NativeFnCell)).props = props_live,
+            Some(CellKind::Closure) => (*(raw as *mut ClosureCell)).props = props_live,
+            Some(CellKind::Array) => (*(raw as *mut ArrayCell)).props = props_live,
+            Some(CellKind::TypedArray) => (*(raw as *mut ibex_heap::TypedArrayCell)).props = props_live,
+            Some(CellKind::ArrayBuffer) => (*(raw as *mut ibex_heap::ArrayBufferCell)).props = props_live,
+            Some(CellKind::Promise) => (*(raw as *mut ibex_heap::PromiseCell)).props = props_live,
+            Some(CellKind::RegExp) => (*(raw as *mut ibex_heap::RegExpCell)).props = props_live,
             _ => {}
         }
     }
-    vm.heap.write_barrier_ptr(fn_live, props);
-    Ok(props)
+    vm.heap.write_barrier_ptr(fn_live, props_live);
+    if let Some(kind @ (CellKind::Closure | CellKind::NativeFn)) = hdr.kind() {
+        let wk_len = scope.vm_ref().wk.length;
+        let wk_name = scope.vm_ref().wk.name;
+        for atom in [wk_len, wk_name] {
+            let f_p = scope.get_ptr(h_fn);
+            if let Some(v) = crate::descriptor::fn_implicit_prop(scope.vm(), f_p, kind, atom) {
+                let p_p = scope.get_ptr(h_props);
+                put_own_prop_with_attrs(scope.vm(), p_p, atom, v, crate::shape::PROP_CONFIGURABLE)?;
+            }
+        }
+    }
+    Ok(scope.get_ptr(h_props))
 }
 
 /// Unchecked own-property define/set used during intrinsic bootstrap.
@@ -459,6 +471,9 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
     let cur_proto = prototype_of(vm, Value::from_object(obj_ptr));
     if cur_proto == new_proto {
         return Ok(());
+    }
+    if obj_ptr == vm.roots.intrinsics.object_proto {
+        return Err(vm.make_type_error("Cannot set prototype of immutable Object.prototype"));
     }
     let hdr = unsafe { *(vm.heap.ptr_to_raw(obj_ptr) as *const CellHeader) };
     if hdr.is_frozen_cell() || hdr.has_immutable_proto() {
@@ -648,11 +663,13 @@ pub fn get_prop_result(
         }
         Some(CellKind::Closure | CellKind::NativeFn) => {
             let kind = hdr.kind().unwrap();
-            let (fn_props, fn_proto) = unsafe {
-                if kind == CellKind::Closure {
-                    let cl = &*(raw as *const ClosureCell); (cl.props, cl.proto)
-                } else {
-                    let nf = &*(raw as *const NativeFnCell); (nf.props, nf.proto)
+            let (fn_props, fn_proto) = if kind == CellKind::Closure {
+                let props = unsafe { (*(raw as *const ClosureCell)).props };
+                (props, crate::es2024_ops::prototype_of(vm, receiver))
+            } else {
+                unsafe {
+                    let nf = &*(raw as *const NativeFnCell);
+                    (nf.props, nf.proto)
                 }
             };
             if !fn_props.is_null() {
@@ -876,6 +893,11 @@ pub fn put_prop_with_ic(
     pic: Option<&mut Pic4>,
 ) -> Result<(), Value> {
     if !receiver.is_object() {
+        if !receiver.is_null() && !receiver.is_undefined()
+            && crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)?
+        {
+            return Ok(());
+        }
         return Err(vm.make_type_error("cannot set property on non-object"));
     }
     if vm.sync_atom_aux_bytes().is_err() {
@@ -1002,6 +1024,29 @@ pub fn put_prop_with_ic(
                         }
                         cur = next;
                     }
+                    Some(CellKind::TypedArray) => {
+                        if let Some(n) = crate::typed_array_es2024::canonical_numeric_index_string(vm.roots.atoms.get_str(atom)) {
+                            if crate::typed_array_es2024::valid_ta_index(vm, cur, n).is_none() {
+                                return Ok(());
+                            }
+                            break;
+                        }
+                        let (props, next) = unsafe { let ta = &*(craw as *const ibex_heap::TypedArrayCell); (ta.props, ta.proto) };
+                        if !props.is_null() {
+                            let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                            if let Some(desc) = vm.shapes.lookup(ps, atom) {
+                                if (desc.attrs & PROP_ACCESSOR) != 0 {
+                                    let slot_val = read_own_slot(vm, props, desc.slot);
+                                    return crate::descriptor::invoke_setter(vm, receiver, slot_val, val);
+                                }
+                                if (desc.attrs & PROP_WRITABLE) == 0 {
+                                    return Err(vm.make_type_error("cannot assign to read-only property"));
+                                }
+                                break;
+                            }
+                        }
+                        cur = next;
+                    }
                     Some(CellKind::Proxy) => {
                         if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? {
                             return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
@@ -1014,6 +1059,14 @@ pub fn put_prop_with_ic(
 
             if hdr.is_frozen_cell() || vm.shapes.is_frozen(shape_id) || vm.shapes.is_non_extensible(shape_id) {
                 return Err(vm.make_type_error("Cannot add property, object is not extensible"));
+            }
+            if ptr == vm.roots.intrinsics.array_proto
+                && let Some(idx) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
+            {
+                let cur_len = get_prop_by_atom(vm, receiver, vm.wk.length).as_f64().unwrap_or(0.0);
+                if (idx as f64) + 1.0 > cur_len {
+                    let _ = put_own_prop_unchecked(vm, ptr, vm.wk.length, Value::from_f64((idx as f64) + 1.0));
+                }
             }
 
             // Override-safe `[[Set]]`: adding an own property on a mutable derived object whose
@@ -1058,19 +1111,26 @@ pub fn put_prop_with_ic(
                 return Err(vm.make_type_error("cannot mutate frozen array"));
             }
             if atom == vm.wk.length {
-                if !crate::object_es2024::is_array_length_writable(vm, ptr) {
-                    return Err(vm.make_type_error("Cannot assign to read only property 'length'"));
+                let mut scope = vm.root_scope();
+                let h_r = scope.root(receiver);
+                let h_v = scope.root(val);
+                let n1 = crate::coerce::to_number(scope.vm(), val)?;
+                let v2 = scope.get(h_v);
+                let n2 = crate::coerce::to_number(scope.vm(), v2)?;
+                let new_len = to_int32(n1) as u32;
+                if !n2.is_finite() || (new_len as f64) != n2 {
+                    return Err(scope.vm().make_range_error("Invalid array length"));
                 }
-                let n = crate::coerce::to_number(vm, val)?;
-                if n.is_finite() && n >= 0.0 && (n as u32 as f64) == n {
-                    crate::es2024_wave2::record_array_len_put_pic(vm, ptr, pic);
-                    if array_set_length(vm, ptr, n as u32).is_err() {
-                        vm.state.status = crate::abi::DISPATCH_OOM;
-                        return Err(vm.make_range_error("out of memory"));
-                    }
-                    return Ok(());
+                let arr_p = scope.get_ptr(h_r);
+                if !crate::object_es2024::is_array_length_writable(scope.vm_ref(), arr_p) {
+                    return Err(scope.vm().make_type_error("Cannot assign to read only property 'length'"));
                 }
-                return Err(vm.make_range_error("Invalid array length"));
+                crate::es2024_wave2::record_array_len_put_pic(scope.vm(), arr_p, pic);
+                if array_set_length(scope.vm(), arr_p, new_len).is_err() {
+                    scope.vm().state.status = crate::abi::DISPATCH_OOM;
+                    return Err(scope.vm().make_range_error("out of memory"));
+                }
+                return Ok(());
             }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
             if !props.is_null() {
@@ -1088,15 +1148,17 @@ pub fn put_prop_with_ic(
                 }
             }
             if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) {
-                if !crate::array::array_has(vm, ptr, i as usize)
-                    && crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)?
-                {
+                let has_own = crate::array::array_has(vm, ptr, i as usize);
+                if !has_own && crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)? {
                     return Ok(());
                 }
                 if i as usize >= array_len(vm, ptr)
                     && !crate::object_es2024::is_array_length_writable(vm, ptr)
                 {
                     return Err(vm.make_type_error("Cannot add property to array with non-writable length"));
+                }
+                if !has_own && !crate::descriptor::is_object_extensible(vm, ptr) {
+                    return Err(vm.make_type_error("Cannot add property, object is not extensible"));
                 }
                 return crate::array::array_set(vm, ptr, i as usize, val)
                     .map_err(|_| vm.make_range_error("out of memory"));
@@ -1109,6 +1171,12 @@ pub fn put_prop_with_ic(
                 } else {
                     return Ok(());
                 }
+            }
+            if crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)? {
+                return Ok(());
+            }
+            if !crate::descriptor::is_object_extensible(vm, ptr) {
+                return Err(vm.make_type_error("Cannot add property, object is not extensible"));
             }
             put_own_prop_unchecked(vm, ptr, atom, val)
                 .map_err(|_| vm.make_range_error("out of memory"))
@@ -1156,6 +1224,9 @@ pub fn put_prop_with_ic(
             if crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)? {
                 return Ok(());
             }
+            if !crate::descriptor::is_object_extensible(vm, ptr) {
+                return Err(vm.make_type_error("Cannot add property, object is not extensible"));
+            }
             put_own_prop_unchecked(vm, ptr, atom, val)
                 .map_err(|_| vm.make_range_error("out of memory"))
         }
@@ -1166,6 +1237,20 @@ pub fn put_prop_with_ic(
             if atom == vm.wk.prototype {
                 unsafe {
                     (*(vm.heap.ptr_to_raw(ptr) as *mut ClosureCell)).instance_shape = 0;
+                }
+                let props0 = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
+                let has_own_proto = !props0.is_null() && {
+                    let sh = unsafe { (*(vm.heap.ptr_to_raw(props0) as *const ObjectCell)).header.extra };
+                    vm.shapes.lookup(sh, atom).is_some()
+                };
+                if !has_own_proto && crate::es2024_ops::closure_has_prototype(vm, ptr) {
+                    let mut scope = vm.root_scope();
+                    let h_r = scope.root(receiver);
+                    let h_v = scope.root(val);
+                    let _ = crate::descriptor::ensure_closure_prototype(scope.vm(), receiver)?;
+                    let r_live = scope.get(h_r);
+                    let v_live = scope.get(h_v);
+                    return put_prop_with_ic(scope.vm(), r_live, atom, v_live, pic);
                 }
             }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
@@ -1202,6 +1287,9 @@ pub fn put_prop_with_ic(
             }
             if crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)? {
                 return Ok(());
+            }
+            if !crate::descriptor::is_object_extensible(vm, ptr) {
+                return Err(vm.make_type_error("Cannot add property, object is not extensible"));
             }
             put_own_prop_unchecked(vm, ptr, atom, val)
                 .map_err(|_| vm.make_range_error("out of memory"))
@@ -1285,23 +1373,39 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
             }
         }
         Some(CellKind::Closure | CellKind::NativeFn) => {
-            let props = if hdr.kind() == Some(CellKind::Closure) {
-                unsafe { (*(raw as *const ClosureCell)).props }
+            if hdr.kind() == Some(CellKind::Closure)
+                && atom == vm.wk.prototype
+                && crate::es2024_ops::closure_has_prototype(vm, ptr)
+            {
+                // ES2024: Function/Generator `.prototype` is non-configurable.
+                let props = unsafe { (*(raw as *const ClosureCell)).props };
+                if props.is_null() {
+                    return false;
+                }
+                let sh =
+                    unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                if vm.shapes.lookup(sh, atom).is_none() {
+                    return false;
+                }
+                props
             } else {
-                unsafe { (*(raw as *const NativeFnCell)).props }
-            };
-            if props.is_null() {
-                if hdr.kind() == Some(CellKind::Closure) && atom == vm.wk.prototype && crate::es2024_ops::closure_has_implicit_prototype(vm, ptr) { return false; }
-                crate::descriptor::fn_mark_implicit_deleted(vm, ptr, atom);
-                return true;
+                let props = if hdr.kind() == Some(CellKind::Closure) {
+                    unsafe { (*(raw as *const ClosureCell)).props }
+                } else {
+                    unsafe { (*(raw as *const NativeFnCell)).props }
+                };
+                if props.is_null() {
+                    crate::descriptor::fn_mark_implicit_deleted(vm, ptr, atom);
+                    return true;
+                }
+                let sh =
+                    unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                if vm.shapes.lookup(sh, atom).is_none() {
+                    crate::descriptor::fn_mark_implicit_deleted(vm, ptr, atom);
+                    return true;
+                }
+                props
             }
-            let sh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-            if vm.shapes.lookup(sh, atom).is_none() {
-                if hdr.kind() == Some(CellKind::Closure) && atom == vm.wk.prototype && crate::es2024_ops::closure_has_implicit_prototype(vm, ptr) { return false; }
-                crate::descriptor::fn_mark_implicit_deleted(vm, ptr, atom);
-                return true;
-            }
-            props
         }
         Some(CellKind::RegExp) => {
             if vm.roots.atoms.get_str(atom) == "lastIndex" { return false; }
@@ -1374,110 +1478,4 @@ pub fn to_int32(n: f64) -> i32 {
     crate::simd::to_int32(n)
 }
 
-#[inline]
-pub fn value_to_number(vm: &Vm, v: Value) -> f64 {
-    if let Some(n) = v.as_f64() {
-        return n;
-    }
-    if v.is_undefined() {
-        return f64::NAN;
-    }
-    if v.is_null() {
-        return 0.0;
-    }
-    if let Some(b) = v.as_bool() {
-        return if b { 1.0 } else { 0.0 };
-    }
-    if v.is_string() {
-        let s = unsafe { heap_string_to_rust(&vm.heap, v.as_ptr().unwrap()) };
-        return js_str_to_f64(&s);
-    }
-    f64::NAN
-}
-
-#[inline]
-pub fn js_strict_eq(vm: &Vm, a: Value, b: Value) -> bool {
-    if a.is_number() && b.is_number() {
-        return a.as_f64_unchecked() == b.as_f64_unchecked();
-    }
-    if a.raw() == b.raw() {
-        return true;
-    }
-    if a.is_string() && b.is_string() {
-        return unsafe { heap_strings_equal(&vm.heap, a.as_ptr().unwrap(), b.as_ptr().unwrap()) };
-    }
-    if a.is_bigint() && b.is_bigint() {
-        return crate::bigint::bigint_eq(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap());
-    }
-    false
-}
-
-pub fn js_abstract_eq(vm: &Vm, a: Value, b: Value) -> bool {
-    if (a.is_null() && b.is_undefined()) || (a.is_undefined() && b.is_null()) {
-        return true;
-    }
-    if a.is_number() && b.is_number() {
-        return a.as_f64_unchecked() == b.as_f64_unchecked();
-    }
-    if a.is_string() && b.is_string() {
-        return unsafe { heap_strings_equal(&vm.heap, a.as_ptr().unwrap(), b.as_ptr().unwrap()) };
-    }
-    if a.is_bigint() && b.is_bigint() {
-        return crate::bigint::bigint_eq(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap());
-    }
-    if a.is_bigint() && b.is_number() {
-        return crate::bigint::read_bigint(vm, a.as_ptr().unwrap()).cmp_f64(b.as_f64_unchecked())
-            == Some(core::cmp::Ordering::Equal);
-    }
-    if a.is_number() && b.is_bigint() {
-        return crate::bigint::read_bigint(vm, b.as_ptr().unwrap()).cmp_f64(a.as_f64_unchecked())
-            == Some(core::cmp::Ordering::Equal);
-    }
-    if a.raw() == b.raw() {
-        return true;
-    }
-    if a.is_bool() {
-        let an = if a.as_bool().unwrap() { 1.0 } else { 0.0 };
-        return js_abstract_eq(vm, Value::from_f64(an), b);
-    }
-    if b.is_bool() {
-        let bn = if b.as_bool().unwrap() { 1.0 } else { 0.0 };
-        return js_abstract_eq(vm, a, Value::from_f64(bn));
-    }
-    if a.is_number() && b.is_string() {
-        return a.as_f64_unchecked() == value_to_number(vm, b);
-    }
-    if a.is_string() && b.is_number() {
-        return value_to_number(vm, a) == b.as_f64_unchecked();
-    }
-    false
-}
-
-/// Convert any `Value` to an array index if it is a canonical `0..u32::MAX` integer or numeric string.
-#[inline]
-pub fn value_to_array_index(vm: &Vm, key: Value) -> Option<usize> {
-    if let Some(n) = key.as_f64() {
-        if n >= 0.0 && n < (u32::MAX as f64) {
-            let u = n as u32;
-            if (u as f64) == n {
-                return Some(u as usize);
-            }
-        }
-        return None;
-    }
-    if key.is_string() {
-        let (raw, is_tb, _, _) = unsafe { crate::string::string_parts(&vm.heap, key.as_ptr().unwrap()) };
-        if !is_tb && !raw.is_empty() && raw.len() <= 10 && raw[0].is_ascii_digit() {
-            if raw.len() > 1 && raw[0] == b'0' {
-                return None;
-            }
-            if let Ok(s) = core::str::from_utf8(raw)
-                && let Ok(u) = s.parse::<u32>()
-                && u < u32::MAX
-            {
-                return Some(u as usize);
-            }
-        }
-    }
-    None
-}
+pub use crate::object_fast::{js_abstract_eq, js_strict_eq, value_to_array_index, value_to_number};

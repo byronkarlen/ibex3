@@ -52,6 +52,13 @@ impl<'a> Analysis<'a> {
         let mut has_any_class = false;
         let mut has_non_simple = false;
         let mut has_any_heritage = false;
+        let mut pending_inner_name_refs = Vec::<(u16, oxc_semantic::ScopeId, oxc_span::Span)>::new();
+        let mut super_spans = Vec::<u32>::new();
+        for node in nodes.iter() {
+            if let AstKind::Super(s) = node.kind() {
+                super_spans.push(s.span.start);
+            }
+        }
 
         for node in nodes.iter() {
             let AstKind::Class(c) = node.kind() else {
@@ -166,8 +173,26 @@ impl<'a> Analysis<'a> {
                 }
                 _ => false,
             });
+            let uses_super = super_spans
+                .iter()
+                .any(|&pos| c.span.start <= pos && pos < c.span.end);
+            let mut has_inner_name_refs = false;
+            if c.r#type == ClassType::ClassDeclaration
+                && let Some(sym) = c.id.as_ref().and_then(|id| id.symbol_id.get())
+            {
+                for r in self.scoping.get_resolved_references(sym) {
+                    let r_span = nodes.kind(r.node_id()).span();
+                    if c.span.start <= r_span.start && r_span.end <= c.span.end {
+                        has_inner_name_refs = true;
+                        self.class_inner_refs.insert(r_span.start, class_id);
+                        pending_inner_name_refs.push((class_id, r.scope_id(), r_span));
+                    }
+                }
+            }
             let is_simple = !has_heritage
                 && !has_param_props
+                && !uses_super
+                && !has_inner_name_refs
                 && c.body.body.iter().all(|e| match e {
                     ClassElement::MethodDefinition(m) => {
                         matches!(
@@ -284,18 +309,15 @@ impl<'a> Analysis<'a> {
             }
 
             // 7. Register class-level synthetic cells.
-            if has_heritage {
-                self.add_synth(SynthId::ClassBase(class_id), owner_fn, true);
-                if has_explicit_ctor {
-                    self.add_synth(SynthId::DerivedThis(ctor_fn), ctor_fn, true);
-                    self.add_synth(SynthId::DerivedRawThis(ctor_fn), ctor_fn, false);
-                    self.derived_this_target.insert(ctor_fn, ctor_fn);
-                }
+            if has_heritage && has_explicit_ctor {
+                self.add_synth(SynthId::DerivedThis(ctor_fn), ctor_fn, true);
+                self.add_synth(SynthId::DerivedRawThis(ctor_fn), ctor_fn, false);
+                self.derived_this_target.insert(ctor_fn, ctor_fn);
             }
             if has_instance_privates {
                 self.add_synth(SynthId::ClassBrand(class_id), owner_fn, true);
             }
-            if has_static_privates {
+            if has_static_privates || has_heritage || uses_super || has_inner_name_refs {
                 self.add_synth(SynthId::ClassCtor(class_id), owner_fn, true);
             }
             for slot in 0..next_priv_slot {
@@ -312,15 +334,19 @@ impl<'a> Analysis<'a> {
                 static_blocks,
                 privates,
                 has_instance_privates,
-                has_static_privates,
                 computed_key_slots,
                 is_simple,
             });
         }
 
-        // 8. Wire captures for heritage, init_fn, computed keys, methods, static blocks, static fields.
+        for (cid, r_scope, r_span) in pending_inner_name_refs {
+            let ref_fn = self.effective_owner_for_span(r_scope, r_span);
+            self.capture_synth(ref_fn, SynthId::ClassCtor(cid));
+        }
+
+        // 8. Wire captures for ClassCtor, init_fn, computed keys, methods, static blocks, static fields.
         for class_id in 0..self.classes.len() as u16 {
-            let has_heritage = self.classes[class_id as usize].has_heritage;
+            let has_ctor_cell = self.synth_owners.contains_key(&SynthId::ClassCtor(class_id));
             let ctor_fn = self.classes[class_id as usize].ctor_fn;
             let init_fn = self.classes[class_id as usize].init_fn;
             let has_inst_priv = self.classes[class_id as usize].has_instance_privates;
@@ -340,8 +366,8 @@ impl<'a> Analysis<'a> {
                     is_static: false,
                 },
             );
-            if has_heritage {
-                self.capture_synth(ctor_fn, SynthId::ClassBase(class_id));
+            if has_ctor_cell {
+                self.capture_synth(ctor_fn, SynthId::ClassCtor(class_id));
             }
             if let Some(init_id) = init_fn {
                 self.capture_synth(ctor_fn, SynthId::ClassInit(class_id));
@@ -355,8 +381,8 @@ impl<'a> Analysis<'a> {
                         is_static: false,
                     },
                 );
-                if has_heritage {
-                    self.capture_synth(init_id, SynthId::ClassBase(class_id));
+                if has_ctor_cell {
+                    self.capture_synth(init_id, SynthId::ClassCtor(class_id));
                 }
                 for (elem_idx, element) in class.body.body.iter().enumerate() {
                     if matches!(element, ClassElement::PropertyDefinition(p) if !p.r#static && !p.declare && !p.r#type.is_abstract())
@@ -380,8 +406,8 @@ impl<'a> Analysis<'a> {
                             is_static: m.r#static,
                         },
                     );
-                    if has_heritage {
-                        self.capture_synth(m_fn, SynthId::ClassBase(class_id));
+                    if has_ctor_cell {
+                        self.capture_synth(m_fn, SynthId::ClassCtor(class_id));
                     }
                 }
             }
@@ -393,8 +419,8 @@ impl<'a> Analysis<'a> {
                         is_static: true,
                     },
                 );
-                if has_heritage {
-                    self.capture_synth(sb_fn, SynthId::ClassBase(class_id));
+                if has_ctor_cell {
+                    self.capture_synth(sb_fn, SynthId::ClassCtor(class_id));
                 }
             }
             for sf_fn in static_field_fns {
@@ -405,18 +431,16 @@ impl<'a> Analysis<'a> {
                         is_static: true,
                     },
                 );
-                if has_heritage {
-                    self.capture_synth(sf_fn, SynthId::ClassBase(class_id));
+                if has_ctor_cell {
+                    self.capture_synth(sf_fn, SynthId::ClassCtor(class_id));
                 }
             }
         }
 
         // 8b. Record immutable self-bindings for named FunctionExpressions & ClassExpressions,
         // and wire `[[HomeObject]]` for object literal methods/accessors using `super`.
-        let mut super_spans = Vec::<u32>::new();
         for node in nodes.iter() {
             match node.kind() {
-                AstKind::Super(s) => super_spans.push(s.span.start),
                 AstKind::Function(f)
                     if f.r#type == FunctionType::FunctionExpression
                         && f.body.is_some() =>
@@ -484,8 +508,8 @@ impl<'a> Analysis<'a> {
                     self.capture_synth(id, SynthId::DerivedThis(ctor_fn));
                     self.capture_synth(id, SynthId::DerivedRawThis(ctor_fn));
                     if let Some(&cid) = self.ctor_class.get(&ctor_fn) {
-                        if self.classes[cid as usize].has_heritage {
-                            self.capture_synth(id, SynthId::ClassBase(cid));
+                        if self.synth_owners.contains_key(&SynthId::ClassCtor(cid)) {
+                            self.capture_synth(id, SynthId::ClassCtor(cid));
                         }
                         if self.classes[cid as usize].init_fn.is_some() {
                             self.capture_synth(id, SynthId::ClassInit(cid));
@@ -494,8 +518,11 @@ impl<'a> Analysis<'a> {
                 }
                 if let Some(&ctx) = self.fn_class_ctx.get(&parent) {
                     self.fn_class_ctx.insert(id, ctx);
-                    if self.classes[ctx.class_id as usize].has_heritage {
-                        self.capture_synth(id, SynthId::ClassBase(ctx.class_id));
+                    if self
+                        .synth_owners
+                        .contains_key(&SynthId::ClassCtor(ctx.class_id))
+                    {
+                        self.capture_synth(id, SynthId::ClassCtor(ctx.class_id));
                     }
                 }
                 if let Some(&home_span) = self.fn_home_obj.get(&parent) {
@@ -506,6 +533,26 @@ impl<'a> Analysis<'a> {
                     break;
                 }
                 cur = parent;
+            }
+        }
+
+        // 9b. Wire lexical `new.target` capture for arrow functions referencing `new.target`.
+        for node in nodes.iter() {
+            if let AstKind::NewTarget(nt) = node.kind() {
+                let f_id = self.effective_owner_for_span(node.scope_id(), nt.span);
+                if !self.functions[f_id as usize].is_arrow() {
+                    continue;
+                }
+                let mut cur = f_id;
+                while let Some(parent) = self.effective_parent_function(cur) {
+                    if !self.functions[parent as usize].is_arrow() {
+                        self.add_synth(SynthId::ArrowNewTarget(parent), parent, false);
+                        self.capture_synth(f_id, SynthId::ArrowNewTarget(parent));
+                        self.fn_new_target.insert(f_id, parent);
+                        break;
+                    }
+                    cur = parent;
+                }
             }
         }
 
@@ -556,6 +603,9 @@ impl<'a> Analysis<'a> {
         // 11. Reserve atoms for class runtime helpers.
         if has_any_class {
             self.add_atoms(["prototype", "constructor"]);
+        }
+        if !self.class_inner_refs.is_empty() {
+            self.add_atoms(["ReferenceError", "TypeError"]);
         }
         if has_non_simple {
             self.add_atoms([
@@ -823,9 +873,23 @@ pub(crate) fn inferred_binding_name<'a>(
                 ) =>
             {
                 return match &a.left {
-                    AssignmentTarget::AssignmentTargetIdentifier(b) => Some(b.name.to_string()),
+                    AssignmentTarget::AssignmentTargetIdentifier(b)
+                        if a.span.start == b.span.start =>
+                    {
+                        Some(b.name.to_string())
+                    }
                     _ => None,
                 };
+            }
+            AstKind::PropertyDefinition(p) => {
+                let child_span = nodes.kind(id).span();
+                if p.value.as_ref().is_some_and(|v| v.span() == child_span) {
+                    if let PropertyKey::PrivateIdentifier(pr) = &p.key {
+                        return Some(format!("#{}", pr.name));
+                    }
+                    return crate::aggregate::static_key(&p.key);
+                }
+                return None;
             }
             AstKind::ObjectProperty(m) => {
                 // Only infer property key name when node is the property value (not a computed key),
@@ -870,12 +934,16 @@ pub(crate) fn inferred_binding_name<'a>(
 pub(crate) fn compute_fn_flags(
     unit: Unit<'_>,
     is_ctor: bool,
+    is_derived_ctor: bool,
     is_non_ctor: bool,
     needs_argc: bool,
 ) -> u16 {
     let mut fn_flags: u16 = 0;
     if is_ctor || matches!(unit, Unit::EmptyConstructor(_) | Unit::DerivedEmptyConstructor(_)) {
         fn_flags |= ibex_bc::FUNC_FLAG_CLASS_CTOR;
+    }
+    if is_derived_ctor || matches!(unit, Unit::DerivedEmptyConstructor(_)) {
+        fn_flags |= ibex_bc::FUNC_FLAG_DERIVED_CTOR;
     }
     if is_non_ctor || matches!(unit, Unit::Arrow(_)) {
         fn_flags |= ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR;
@@ -886,10 +954,19 @@ pub(crate) fn compute_fn_flags(
     match unit {
         Unit::Function(f) => {
             if f.r#async {
-                fn_flags |= ibex_bc::FUNC_FLAG_ASYNC;
+                fn_flags |= ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR;
+                if !f.generator {
+                    fn_flags |= ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
+                }
             }
             if f.generator {
-                fn_flags |= ibex_bc::FUNC_FLAG_GENERATOR;
+                fn_flags |= ibex_bc::FUNC_FLAG_GENERATOR | ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR;
+            }
+            if is_non_ctor {
+                fn_flags |= ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR;
+                if !f.generator {
+                    fn_flags |= ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
+                }
             }
             let spec_len = f
                 .params
@@ -905,6 +982,7 @@ pub(crate) fn compute_fn_flags(
                 ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
         }
         Unit::Arrow(f) => {
+            fn_flags |= ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
             if f.r#async {
                 fn_flags |= ibex_bc::FUNC_FLAG_ASYNC;
             }
@@ -920,6 +998,24 @@ pub(crate) fn compute_fn_flags(
                 .min(255) as u16;
             fn_flags |=
                 ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
+        }
+        Unit::ResumableDriver(_)
+        | Unit::IterSelf
+        | Unit::GenReturn
+        | Unit::GenThrow
+        | Unit::AsyncRun
+        | Unit::AsyncExecutor
+        | Unit::AsyncStep
+        | Unit::AsyncFulfilled
+        | Unit::AsyncRejected
+        | Unit::AsyncGenNext
+        | Unit::AsyncGenReturn
+        | Unit::AsyncGenThrow
+        | Unit::AsyncGenRun
+        | Unit::AsyncGenExecutor
+        | Unit::AsyncGenStep
+        | Unit::ModuleExportGetter(_) => {
+            fn_flags |= ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
         }
         _ => {}
     }

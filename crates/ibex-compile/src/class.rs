@@ -11,7 +11,7 @@ use crate::{
     CompileError, Result,
     aggregate::static_key,
     lower::{Key, Lower},
-    scope::{MethodClassCtx, PrivateKind, SynthId},
+    scope::{PrivateKind, SynthId},
 };
 
 pub(crate) const BUILTIN_OBJECT_ASSIGN: u16 = 14;
@@ -126,6 +126,20 @@ impl<'a> Lower<'_, '_, 'a> {
         enumerable: bool,
         writable: Option<bool>,
     ) -> Result<()> {
+        self.define_class_prop_cfg(target, key, field_name, value, enumerable, true, writable)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn define_class_prop_cfg(
+        &mut self,
+        target: u8,
+        key: u8,
+        field_name: &str,
+        value: u8,
+        enumerable: bool,
+        configurable: bool,
+        writable: Option<bool>,
+    ) -> Result<()> {
         let mark = self.mark();
         let desc = self.alloc()?;
         self.emit(Opcode::NewObject, &[desc, 4]);
@@ -140,7 +154,14 @@ impl<'a> Lower<'_, '_, 'a> {
             &[flag],
         );
         self.put_id(desc, "enumerable", flag)?;
-        self.emit(Opcode::LoadTrue, &[flag]);
+        self.emit(
+            if configurable {
+                Opcode::LoadTrue
+            } else {
+                Opcode::LoadFalse
+            },
+            &[flag],
+        );
         self.put_id(desc, "configurable", flag)?;
         if let Some(w) = writable {
             self.emit(
@@ -155,6 +176,59 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let ign = self.alloc()?;
         self.call_builtin(ign, BUILTIN_OBJECT_DEFINE_PROP, &[target, key, desc])?;
+        self.release(mark);
+        Ok(())
+    }
+
+    /// Invoke ES2024 `SetFunctionName(fn_reg, key_reg, prefix)` via internal builtin 563.
+    fn emit_set_fn_name(&mut self, fn_reg: u8, key_reg: u8, prefix: &str) -> Result<()> {
+        let mark = self.mark();
+        let pre = self.alloc()?;
+        self.string(pre, prefix);
+        let ign = self.alloc()?;
+        self.call_builtin(ign, 563, &[fn_reg, key_reg, pre])?;
+        self.release(mark);
+        Ok(())
+    }
+
+    /// Read `Object.getPrototypeOf(obj)` via internal `CallSuper(obj, undefined)` (immune to `globalThis.Object` tampering).
+    fn get_proto_of(&mut self, dst: u8, obj: u8) -> Result<()> {
+        let mark = self.mark();
+        let undef = self.alloc()?;
+        self.emit(Opcode::LoadUndef, &[undef]);
+        self.call_builtin(dst, BUILTIN_CALL_SUPER, &[obj, undef])?;
+        self.release(mark);
+        Ok(())
+    }
+
+    /// Read the inner immutable class-name binding (`ClassCtor(class_id)`) with TDZ check.
+    pub(crate) fn load_const_class_name(
+        &mut self,
+        dst: u8,
+        class_id: u16,
+        name: &str,
+    ) -> Result<()> {
+        let mark = self.mark();
+        self.load_synth(dst, SynthId::ClassCtor(class_id))?;
+        let undef = self.alloc()?;
+        self.emit(Opcode::LoadUndef, &[undef]);
+        let ok = self.ir.label();
+        self.ir.branch(Opcode::JStrictNeq, &[dst, undef], ok);
+        self.throw_error(
+            "ReferenceError",
+            &format!("Cannot access '{name}' before initialization"),
+        )?;
+        self.ir.bind(ok);
+        self.release(mark);
+        Ok(())
+    }
+
+    /// Reject assignment to the inner immutable class-name binding (TDZ check first, then `TypeError`).
+    pub(crate) fn store_const_class_name(&mut self, class_id: u16, name: &str) -> Result<()> {
+        let mark = self.mark();
+        let tmp = self.alloc()?;
+        self.load_const_class_name(tmp, class_id, name)?;
+        self.throw_internal_type_error("Assignment to constant variable.")?;
         self.release(mark);
         Ok(())
     }
@@ -177,7 +251,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit(Opcode::NewObject, &[prototype, 4]);
             let pk = self.alloc()?;
             self.string(pk, "prototype");
-            self.define_class_prop(dst, pk, "value", prototype, false, Some(false))?;
+            self.define_class_prop_cfg(dst, pk, "value", prototype, false, false, Some(false))?;
             let ck = self.alloc()?;
             self.string(ck, "constructor");
             self.define_class_prop(prototype, ck, "value", dst, false, Some(true))?;
@@ -196,11 +270,14 @@ impl<'a> Lower<'_, '_, 'a> {
                             self.analysis.function_ids[&method.value.scope_id.get().unwrap()],
                         )?;
                         let target = if method.r#static { dst } else { prototype };
-                        let (field_name, writable) = match method.kind {
-                            MethodDefinitionKind::Get => ("get", None),
-                            MethodDefinitionKind::Set => ("set", None),
-                            _ => ("value", Some(true)),
+                        let (field_name, writable, fn_prefix) = match method.kind {
+                            MethodDefinitionKind::Get => ("get", None, "get"),
+                            MethodDefinitionKind::Set => ("set", None, "set"),
+                            _ => ("value", Some(true), ""),
                         };
+                        if method.computed {
+                            self.emit_set_fn_name(closure, key_reg, fn_prefix)?;
+                        }
                         self.define_class_prop(target, key_reg, field_name, closure, false, writable)?;
                     }
                     ClassElement::TSIndexSignature(_) => {}
@@ -214,12 +291,15 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         let has_heritage = info.has_heritage;
         let has_inst_priv = info.has_instance_privates;
-        let has_stat_priv = info.has_static_privates;
+        let has_ctor_cell = self
+            .analysis
+            .synth_owners
+            .contains_key(&SynthId::ClassCtor(class_id));
         let ctor_fn = info.ctor_fn;
         let init_fn = info.init_fn;
 
         // Allocate fresh synthetic cells per class evaluation so repeated evaluations of a class
-        // in a loop/factory never overwrite an earlier class's `super` base, brand, or privates.
+        // in a loop/factory never overwrite an earlier class's `super` ctor, brand, or privates.
         let mut class_synths: Vec<SynthId> = self
             .analysis
             .synth_owners
@@ -228,8 +308,7 @@ impl<'a> Lower<'_, '_, 'a> {
             .filter(|s| {
                 matches!(
                     *s,
-                    SynthId::ClassBase(cid)
-                        | SynthId::ClassCtor(cid)
+                    SynthId::ClassCtor(cid)
                         | SynthId::ClassInit(cid)
                         | SynthId::ClassBrand(cid)
                         | SynthId::ClassPrivate(cid, _)
@@ -285,11 +364,14 @@ impl<'a> Lower<'_, '_, 'a> {
             }
         }
 
-        // 1. Evaluate heritage (superclass) expression if present.
-        let base_reg = if let Some(heritage) = &class.heritage {
+        // 1. Evaluate and validate heritage (superclass) expression BEFORE computed keys (ES2024 §15.7.14).
+        let base_info = if let Some(heritage) = &class.heritage {
             let b = self.expr(&heritage.expression)?;
-            self.store_synth(SynthId::ClassBase(class_id), b)?;
-            Some(b)
+            let null_r = self.alloc()?;
+            self.emit(Opcode::LoadNull, &[null_r]);
+            let base_proto = self.alloc()?;
+            self.call_builtin(base_proto, BUILTIN_CALL_SUPER, &[b, null_r])?;
+            Some((b, base_proto))
         } else {
             None
         };
@@ -335,7 +417,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
 
         self.closure(dst, ctor_fn)?;
-        if has_stat_priv {
+        if has_ctor_cell {
             self.store_synth(SynthId::ClassCtor(class_id), dst)?;
         }
 
@@ -345,29 +427,23 @@ impl<'a> Lower<'_, '_, 'a> {
             let pm = self.mark();
             let pk = self.alloc()?;
             self.string(pk, "prototype");
-            self.define_class_prop(dst, pk, "value", prototype, false, Some(false))?;
+            self.define_class_prop_cfg(dst, pk, "value", prototype, false, false, Some(false))?;
             let ck = self.alloc()?;
             self.string(ck, "constructor");
             self.define_class_prop(prototype, ck, "value", dst, false, Some(true))?;
             self.release(pm);
         }
 
-        if let Some(base) = base_reg {
+        if let Some((base, base_proto)) = base_info {
             let hm = self.mark();
-            let base_proto = self.alloc()?;
-            let null_reg = self.alloc()?;
-            self.emit(Opcode::LoadNull, &[null_reg]);
-            let is_null = self.ir.label();
-            let after_bp = self.ir.label();
-            self.ir.branch(Opcode::JStrictEq, &[base, null_reg], is_null);
-            self.get_id(base_proto, base, "prototype")?;
-            self.ir.jump(after_bp);
-            self.ir.bind(is_null);
-            self.emit(Opcode::LoadNull, &[base_proto]);
-            self.ir.bind(after_bp);
             let ign = self.alloc()?;
             self.call_builtin(ign, BUILTIN_OBJECT_SET_PROTO, &[prototype, base_proto])?;
+            let null_reg = self.alloc()?;
+            self.emit(Opcode::LoadNull, &[null_reg]);
+            let skip_ctor_proto = self.ir.label();
+            self.ir.branch(Opcode::JStrictEq, &[base, null_reg], skip_ctor_proto);
             self.call_builtin(ign, BUILTIN_OBJECT_SET_PROTO, &[dst, base])?;
+            self.ir.bind(skip_ctor_proto);
             self.release(hm);
         }
 
@@ -407,11 +483,14 @@ impl<'a> Lower<'_, '_, 'a> {
                     k
                 };
                 let target = if method.r#static { dst } else { prototype };
-                let (field_name, writable) = match method.kind {
-                    MethodDefinitionKind::Get => ("get", None),
-                    MethodDefinitionKind::Set => ("set", None),
-                    _ => ("value", Some(true)),
+                let (field_name, writable, fn_prefix) = match method.kind {
+                    MethodDefinitionKind::Get => ("get", None, "get"),
+                    MethodDefinitionKind::Set => ("set", None, "set"),
+                    _ => ("value", Some(true), ""),
                 };
+                if method.computed {
+                    self.emit_set_fn_name(closure, key_reg, fn_prefix)?;
+                }
                 self.define_class_prop(target, key_reg, field_name, closure, false, writable)?;
             }
             self.release(elem_mark);
@@ -461,6 +540,14 @@ impl<'a> Lower<'_, '_, 'a> {
                             self.string(k, &name);
                             k
                         };
+                        if field.computed
+                            && field
+                                .value
+                                .as_ref()
+                                .is_some_and(crate::aggregate::is_anon_fn_or_class)
+                        {
+                            self.emit_set_fn_name(val, key_reg, "")?;
+                        }
                         self.define_class_prop(dst, key_reg, "value", val, true, Some(true))?;
                     }
                     self.release(elem_mark);
@@ -537,6 +624,14 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.string(k, &name);
                     k
                 };
+                if field.computed
+                    && field
+                        .value
+                        .as_ref()
+                        .is_some_and(crate::aggregate::is_anon_fn_or_class)
+                {
+                    self.emit_set_fn_name(val, key_reg, "")?;
+                }
                 self.define_class_prop(this_reg, key_reg, "value", val, true, Some(true))?;
             }
             self.release(mark);
@@ -591,8 +686,10 @@ impl<'a> Lower<'_, '_, 'a> {
         let has_init = self.analysis.classes[class_id as usize].init_fn.is_some();
         let raw_this = self.alloc()?;
         self.emit(Opcode::LoadThis, &[raw_this]);
+        let ctor = self.alloc()?;
+        self.load_synth(ctor, SynthId::ClassCtor(class_id))?;
         let base = self.alloc()?;
-        self.load_synth(base, SynthId::ClassBase(class_id))?;
+        self.get_proto_of(base, ctor)?;
         let ret = self.alloc()?;
         let raw_args = self
             .raw_args_reg
@@ -689,8 +786,10 @@ impl<'a> Lower<'_, '_, 'a> {
         let has_init = self.analysis.classes[class_id as usize].init_fn.is_some();
         let mark = self.mark();
 
+        let ctor = self.alloc()?;
+        self.load_synth(ctor, SynthId::ClassCtor(class_id))?;
         let base = self.alloc()?;
-        self.load_synth(base, SynthId::ClassBase(class_id))?;
+        self.get_proto_of(base, ctor)?;
         let raw_this = self.alloc()?;
         if self.id == ctor_fn_id {
             self.emit(Opcode::LoadThis, &[raw_this]);
@@ -764,76 +863,92 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     /// Check and return `value` from a derived constructor per ES2024 rules.
+    /// Validation of primitive/`undefined` return values happens in `Vm::call_value_inner`
+    /// (`FUNC_FLAG_DERIVED_CTOR`) so internal `try/catch` blocks cannot intercept the error.
     pub(crate) fn emit_derived_return(&mut self, value: u8, ctor_fn_id: u16) -> Result<()> {
         let mark = self.mark();
         let undef = self.alloc()?;
         self.emit(Opcode::LoadUndef, &[undef]);
         let not_undef = self.ir.label();
-        let is_obj = self.ir.label();
         self.ir.branch(Opcode::JStrictNeq, &[value, undef], not_undef);
         let self_val = self.alloc()?;
-        self.emit_derived_this(self_val, ctor_fn_id)?;
+        self.load_synth(self_val, SynthId::DerivedThis(ctor_fn_id))?;
         self.emit(Opcode::Ret, &[self_val]);
 
         self.ir.bind(not_undef);
-        self.branch_is_object_or_fn(value, is_obj)?;
-        self.throw_internal_type_error("Derived constructor returned a primitive")?;
-        self.ir.bind(is_obj);
         self.emit(Opcode::Ret, &[value]);
         self.release(mark);
         Ok(())
     }
 
-    fn super_target_and_receiver(&mut self, ctx: MethodClassCtx) -> Result<(u8, u8)> {
-        let has_heritage = self.analysis.classes[ctx.class_id as usize].has_heritage;
-        let target = self.alloc()?;
-        if has_heritage {
-            let base = self.alloc()?;
-            self.load_synth(base, SynthId::ClassBase(ctx.class_id))?;
-            if ctx.is_static {
-                self.mov(target, base);
-            } else {
-                self.get_id(target, base, "prototype")?;
-            }
-        } else if ctx.is_static {
-            let fn_ctor = self.alloc()?;
-            self.get_global(fn_ctor, "Function")?;
-            self.get_id(target, fn_ctor, "prototype")?;
-        } else {
-            let obj_ctor = self.alloc()?;
-            self.get_global(obj_ctor, "Object")?;
-            self.get_id(target, obj_ctor, "prototype")?;
-        }
-        let recv = self.alloc()?;
-        self.load_this(recv)?;
-        Ok((target, recv))
-    }
-
-    fn super_target_and_receiver_current(&mut self, err_msg: &str) -> Result<(u8, u8)> {
-        if let Some(&ctx) = self.analysis.fn_class_ctx.get(&self.id) {
-            return self.super_target_and_receiver(ctx);
-        }
+    /// Evaluate ES2024 `GetSuperBase()` dynamically via `Object.getPrototypeOf([[HomeObject]])`.
+    pub(crate) fn load_super_base(&mut self, dst: u8, err_msg: &str) -> Result<()> {
+        let mark = self.mark();
         if let Some(&home_span) = self.analysis.fn_home_obj.get(&self.id) {
             let home = self.alloc()?;
             self.load_synth(home, SynthId::HomeObject(home_span))?;
-            let target = self.alloc()?;
-            let obj_ctor = self.alloc()?;
-            self.get_global(obj_ctor, "Object")?;
-            let get_proto = self.alloc()?;
-            self.get_id(get_proto, obj_ctor, "getPrototypeOf")?;
-            self.call_registers(target, get_proto, Some(obj_ctor), &[home])?;
-            let recv = self.alloc()?;
-            self.load_this(recv)?;
-            return Ok((target, recv));
+            self.get_proto_of(dst, home)?;
+            self.release(mark);
+            return Ok(());
+        }
+        if let Some(&ctx) = self.analysis.fn_class_ctx.get(&self.id) {
+            let ctor = self.alloc()?;
+            self.load_synth(ctor, SynthId::ClassCtor(ctx.class_id))?;
+            if ctx.is_static {
+                self.get_proto_of(dst, ctor)?;
+            } else {
+                let proto = self.alloc()?;
+                self.get_id(proto, ctor, "prototype")?;
+                self.get_proto_of(dst, proto)?;
+            }
+            self.release(mark);
+            return Ok(());
         }
         Err(CompileError::new(err_msg))
     }
 
-    /// Lower `super.prop` or `super[key]` read via `Reflect.get(target, key, receiver)`.
-    pub(crate) fn emit_super_get(&mut self, dst: u8, key: &Key) -> Result<()> {
+    /// Evaluate ES2024 `MakeSuperPropertyReference` in exact spec order:
+    /// 1. `actualThis = env.GetThisBinding()` (throws `ReferenceError` if derived `this` is uninitialized)
+    /// 2. computed property expression (without `ToPropertyKey`)
+    /// 3. `baseValue = env.GetSuperBase()` (without throwing on `null`)
+    pub(crate) fn eval_super_ref(
+        &mut self,
+        key_expr: Option<&Expression<'a>>,
+        static_name: Option<&str>,
+        err_msg: &str,
+    ) -> Result<(u8, u8, Key)> {
+        let recv = self.alloc()?;
+        self.load_this(recv)?;
+        let (recv_live, key) = if let Some(expr) = key_expr {
+            if self.is_resumable() && crate::resumable::expr_suspends(expr) {
+                let sm = self.spill_mark();
+                let r_slot = self.spill(recv)?;
+                let k = self.expr(expr)?;
+                let r2 = self.alloc()?;
+                self.load_spill(r2, r_slot)?;
+                self.release_spill(sm);
+                (r2, Key::Register(k))
+            } else {
+                let k = self.expr(expr)?;
+                (recv, Key::Register(k))
+            }
+        } else {
+            (recv, Key::Id(self.atom(static_name.unwrap())?))
+        };
+        let target = self.alloc()?;
+        self.load_super_base(target, err_msg)?;
+        Ok((target, recv_live, key))
+    }
+
+    /// Lower `super.prop` or `super[key]` read from an already-evaluated `(target, recv, key)`.
+    pub(crate) fn emit_super_get_ref(
+        &mut self,
+        dst: u8,
+        target: u8,
+        recv: u8,
+        key: &Key,
+    ) -> Result<()> {
         let mark = self.mark();
-        let (target, recv) =
-            self.super_target_and_receiver_current("super property outside class method")?;
         let key_reg = self.key_to_reg(key)?;
         let reflect = self.alloc()?;
         self.get_global(reflect, "Reflect")?;
@@ -844,11 +959,15 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    /// Lower `super.prop = val` or `super[key] = val` via `Reflect.set(target, key, val, receiver)`.
-    pub(crate) fn emit_super_set(&mut self, key: &Key, value: u8) -> Result<()> {
+    /// Lower `super.prop = val` or `super[key] = val` on an already-evaluated `(target, recv, key)`.
+    pub(crate) fn emit_super_set_ref(
+        &mut self,
+        target: u8,
+        recv: u8,
+        key: &Key,
+        value: u8,
+    ) -> Result<()> {
         let mark = self.mark();
-        let (target, recv) =
-            self.super_target_and_receiver_current("super property outside class method")?;
         let key_reg = self.key_to_reg(key)?;
         let reflect = self.alloc()?;
         self.get_global(reflect, "Reflect")?;
@@ -856,25 +975,27 @@ impl<'a> Lower<'_, '_, 'a> {
         self.get_id(set_fn, reflect, "set")?;
         let ign = self.alloc()?;
         self.call_registers(ign, set_fn, Some(reflect), &[target, key_reg, value, recv])?;
-        let ok = self.ir.label();
-        self.ir.branch(Opcode::JTrue, &[ign], ok);
-        self.throw_internal_type_error("Cannot assign to property via super")?;
-        self.ir.bind(ok);
+        if self.is_strict_mode() {
+            let ok = self.ir.label();
+            self.ir.branch(Opcode::JTrue, &[ign], ok);
+            self.throw_internal_type_error("Cannot assign to property via super")?;
+            self.ir.bind(ok);
+        }
         self.release(mark);
         Ok(())
     }
 
     /// Lower `super.m(args...)` or `super[k](args...)` preserving `receiver`.
-    pub(crate) fn emit_super_method_call(
+    pub(crate) fn emit_super_method_call_ref(
         &mut self,
+        target: u8,
+        recv: u8,
         key: &Key,
         orig_callee: &Expression<'a>,
         arguments: &[Argument<'a>],
         dst: u8,
     ) -> Result<()> {
         let mark = self.mark();
-        let (target, recv) =
-            self.super_target_and_receiver_current("super method call outside class method")?;
         let key_reg = self.key_to_reg(key)?;
         let reflect = self.alloc()?;
         self.get_global(reflect, "Reflect")?;
@@ -976,6 +1097,16 @@ impl<'a> Lower<'_, '_, 'a> {
             self.get_instance_private_record(rec, obj, class_id)?;
             match kind {
                 PrivateKind::Field => {
+                    let k = self.alloc()?;
+                    self.string(k, &name);
+                    let has = self.alloc()?;
+                    self.emit(Opcode::In, &[has, k, rec]);
+                    let ok = self.ir.label();
+                    self.ir.branch(Opcode::JTrue, &[has], ok);
+                    self.throw_internal_type_error(
+                        "Cannot read private member before initialization",
+                    )?;
+                    self.ir.bind(ok);
                     self.get_id(dst, rec, &name)?;
                 }
                 PrivateKind::Method => {
@@ -1032,6 +1163,16 @@ impl<'a> Lower<'_, '_, 'a> {
             self.get_instance_private_record(rec, obj, class_id)?;
             match kind {
                 PrivateKind::Field => {
+                    let k = self.alloc()?;
+                    self.string(k, &name);
+                    let has = self.alloc()?;
+                    self.emit(Opcode::In, &[has, k, rec]);
+                    let ok = self.ir.label();
+                    self.ir.branch(Opcode::JTrue, &[has], ok);
+                    self.throw_internal_type_error(
+                        "Cannot write private member before initialization",
+                    )?;
+                    self.ir.bind(ok);
                     self.put_id(rec, &name, value)?;
                 }
                 PrivateKind::Setter | PrivateKind::Accessor => {
@@ -1057,7 +1198,10 @@ impl<'a> Lower<'_, '_, 'a> {
         class_id: u16,
         priv_idx: u16,
     ) -> Result<()> {
-        let is_static = self.analysis.classes[class_id as usize].privates[priv_idx as usize].is_static;
+        let member = &self.analysis.classes[class_id as usize].privates[priv_idx as usize];
+        let is_static = member.is_static;
+        let kind = member.kind;
+        let name = member.name.clone();
         let mark = self.mark();
         if is_static {
             let is_obj = self.ir.label();
@@ -1071,6 +1215,16 @@ impl<'a> Lower<'_, '_, 'a> {
             let wm = self.alloc()?;
             self.load_synth(wm, SynthId::ClassBrand(class_id))?;
             self.call_builtin(dst, BUILTIN_PRIVATE_BRAND_HAS, &[wm, obj])?;
+            if kind == PrivateKind::Field {
+                let done = self.ir.label();
+                self.ir.branch(Opcode::JFalse, &[dst], done);
+                let rec = self.alloc()?;
+                self.call_builtin(rec, BUILTIN_PRIVATE_BRAND_GET, &[wm, obj])?;
+                let k = self.alloc()?;
+                self.string(k, &name);
+                self.emit(Opcode::In, &[dst, k, rec]);
+                self.ir.bind(done);
+            }
         }
         self.release(mark);
         Ok(())

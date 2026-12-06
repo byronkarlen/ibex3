@@ -206,6 +206,47 @@ pub fn check_inherited_put(
                 return Ok(false);
             }
             cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::ObjectCell)).proto };
+        } else if matches!(hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn | CellKind::Array)) {
+            let (props, next) = unsafe {
+                let raw = vm.heap.ptr_to_raw(cur);
+                match hdr.kind() {
+                    Some(CellKind::Closure) => {
+                        let c = &*(raw as *const ibex_heap::ClosureCell);
+                        (c.props, c.proto)
+                    }
+                    Some(CellKind::NativeFn) => {
+                        let c = &*(raw as *const ibex_heap::NativeFnCell);
+                        (c.props, c.proto)
+                    }
+                    _ => {
+                        let c = &*(raw as *const ibex_heap::ArrayCell);
+                        (c.props, c.proto)
+                    }
+                }
+            };
+            if !props.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+                if let Some(desc) = vm.shapes.lookup(ps, atom) {
+                    if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+                        let slot_val = read_own_slot(vm, props, desc.slot);
+                        crate::descriptor::invoke_setter(vm, receiver, slot_val, val)?;
+                        return Ok(true);
+                    }
+                    if (desc.attrs & crate::shape::PROP_WRITABLE) == 0 {
+                        if hdr.has_immutable_proto() || vm.shapes.is_immutable_proto(ps) {
+                            return Ok(false);
+                        }
+                        return Err(vm.make_type_error("cannot assign to read-only property"));
+                    }
+                    return Ok(false);
+                }
+            }
+            cur = next;
+        } else if hdr.kind() == Some(CellKind::TypedArray) {
+            if let Some(n) = crate::typed_array_es2024::canonical_numeric_index_string(vm.roots.atoms.get_str(atom)) {
+                return Ok(crate::typed_array_es2024::valid_ta_index(vm, cur, n).is_none());
+            }
+            cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::TypedArrayCell)).proto };
         } else if hdr.kind() == Some(CellKind::Proxy) {
             if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? {
                 return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
@@ -583,7 +624,8 @@ pub fn object_to_string_special_tag(vm: &mut Vm, val: Value) -> Option<&'static 
     if !val.is_object() {
         return None;
     }
-    // Check boxed primitive wrapper first
+    // Check boxed primitive wrapper first (ES2024 §20.1.3.6: only Number, Boolean, String
+    // have legacy builtinTag; Symbol and BigInt rely solely on @@toStringTag!).
     if let Some(prim) = unbox_primitive(vm, val) {
         if prim.is_number() {
             return Some("[object Number]");
@@ -594,82 +636,52 @@ pub fn object_to_string_special_tag(vm: &mut Vm, val: Value) -> Option<&'static 
         if prim.is_string() {
             return Some("[object String]");
         }
-        if prim.is_symbol() {
-            return Some("[object Symbol]");
-        }
-        if prim.is_bigint() {
-            return Some("[object BigInt]");
-        }
     }
-    // Unwrap Proxy chain for built-in internal slot checks (e.g. async function proxy)
-    let mut cur = val;
-    for _ in 0..64 {
-        let ptr = cur.as_ptr()?;
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        match hdr.kind() {
-            Some(CellKind::Proxy) => {
-                let c = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ProxyCell) };
-                if c.header.extra != 0 || c.target.is_null() {
-                    break;
-                }
-                cur = Value::from_object(c.target);
-            }
-            Some(CellKind::Closure) => {
-                let (fn_id, mod_id) = unsafe {
-                    let cl = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ClosureCell);
-                    (cl.header.extra as usize, cl.module_id as usize)
+    // Per ES2024 §20.1.3.6, Object.prototype.toString checks direct internal slots ONLY
+    // (never unwrapping Proxy for Date/RegExp/Error/GeneratorFunction/etc.; IsArray and
+    // IsCallable are handled by the caller!).
+    let ptr = val.as_ptr()?;
+    if ptr == vm.roots.intrinsics.function_proto {
+        return Some("[object Function]");
+    }
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    match hdr.kind() {
+        Some(CellKind::Proxy) => None,
+        Some(CellKind::Closure) => Some("[object Function]"),
+        Some(CellKind::Array) => {
+            let props =
+                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+            if !props.is_null() {
+                let ps = unsafe {
+                    (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
+                        .header
+                        .extra
                 };
-                if let Some(fm) = vm.modules.get(mod_id).and_then(|m| m.func_metas.get(fn_id)) {
-                    let is_async = (fm.flags & ibex_bc::FUNC_FLAG_ASYNC) != 0;
-                    let is_gen = (fm.flags & ibex_bc::FUNC_FLAG_GENERATOR) != 0;
-                    if is_async && is_gen {
-                        return Some("[object AsyncGeneratorFunction]");
-                    }
-                    if is_async {
-                        return Some("[object AsyncFunction]");
-                    }
-                    if is_gen {
-                        return Some("[object GeneratorFunction]");
-                    }
-                }
-                return Some("[object Function]");
-            }
-            Some(CellKind::Array) => {
-                let props =
-                    unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
-                if !props.is_null() {
-                    let ps = unsafe {
-                        (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
-                            .header
-                            .extra
-                    };
-                    let a_args = vm.roots.atoms.intern_internal(ARGUMENTS_TAG_KEY);
-                    if vm.shapes.lookup(ps, a_args).is_some() {
-                        return Some("[object Arguments]");
-                    }
-                }
-                break;
-            }
-            Some(CellKind::RegExp) => return Some("[object RegExp]"),
-            Some(CellKind::Object) => {
                 let a_args = vm.roots.atoms.intern_internal(ARGUMENTS_TAG_KEY);
-                if vm.shapes.lookup(hdr.extra, a_args).is_some() {
+                if vm.shapes.lookup(ps, a_args).is_some() {
                     return Some("[object Arguments]");
                 }
-                let a_date = vm.roots.atoms.intern_internal("\0@date_ms");
-                if vm.shapes.lookup(hdr.extra, a_date).is_some() {
-                    return Some("[object Date]");
-                }
-                let a_err = vm.roots.atoms.intern_internal("\0@error");
-                if vm.shapes.lookup(hdr.extra, a_err).is_some() {
-                    return Some("[object Error]");
-                }
-                break;
             }
-            _ => break,
+            None
         }
+        Some(CellKind::RegExp) => Some("[object RegExp]"),
+        Some(CellKind::Object) => {
+            let a_args = vm.roots.atoms.intern_internal(ARGUMENTS_TAG_KEY);
+            if vm.shapes.lookup(hdr.extra, a_args).is_some() {
+                return Some("[object Arguments]");
+            }
+            let a_date = vm.roots.atoms.intern_internal("\0@date_ms");
+            if vm.shapes.lookup(hdr.extra, a_date).is_some() {
+                return Some("[object Date]");
+            }
+            let a_err = vm.roots.atoms.intern_internal("\0@error");
+            if vm.shapes.lookup(hdr.extra, a_err).is_some() {
+                return Some("[object Error]");
+            }
+            None
+        }
+        _ => None,
     }
-    None
 }
 
 /// Dispatch ES2024 Wave 6 builtins (`propertyIsEnumerable`, `TypedArray` accessors, primitive `valueOf`).
@@ -911,40 +923,13 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
         vm.push_root(elem);
     }
 
-    // Check target-specific pre-prototype preconditions per ES2024 before reading `newTarget.prototype`.
-    {
-        let t_pre = vm.root_at(saved);
-        let t_ptr = t_pre.as_ptr().unwrap();
-        let t_hdr = unsafe { *(vm.heap.ptr_to_raw(t_ptr) as *const CellHeader) };
-        if t_hdr.kind() == Some(CellKind::NativeFn) {
-            let bid = BuiltinId::from_u32(t_hdr.extra);
-            if matches!(bid, BuiltinId::BigIntCtor | BuiltinId::SymbolCtor) {
-                vm.pop_roots(saved);
-                return Err(vm.make_type_error(if bid == BuiltinId::BigIntCtor {
-                    "BigInt is not a constructor"
-                } else {
-                    "Symbol is not a constructor"
-                }));
-            }
-            if bid == BuiltinId::PromiseCtor
-                && (len == 0 || !crate::proxy::is_callable(vm, vm.root_at(arg_base)))
-            {
-                vm.pop_roots(saved);
-                return Err(vm.make_type_error("Promise resolver is not a function"));
-            }
-        }
-    }
-
-    // Per ES2024 GetPrototypeFromConstructor(newTarget, fallback): read `newTarget.prototype`
-    // (propagating any getter exception!).
-    let proto_val = get_prop_result(vm, vm.root_at(r_nt), vm.wk.prototype, None)
-        .inspect_err(|_| vm.pop_roots(saved))?;
-    let r_proto = vm.push_root(proto_val);
 
     let call_args: Vec<Value> = (0..len).map(|i| vm.root_at(arg_base + i)).collect();
     let t_live = vm.root_at(saved);
     let ptr = t_live.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    let mut deferred_proto_apply = false;
+    let mut pre_proto_root: Option<usize> = None;
     let res = match hdr.kind() {
         Some(CellKind::NativeFn) => {
             let (extra, aux, bound_cap, name_str) = unsafe {
@@ -956,13 +941,20 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                 vm.pop_roots(saved);
                 return Err(vm.make_type_error("Reflect.construct target is not a constructor"));
             }
-            if bid == BuiltinId::DateCtor {
-                crate::date::construct_date_obj(vm, &call_args)
-            } else if bid == BuiltinId::RegExpCtor {
-                let p = call_args.first().copied().unwrap_or(Value::UNDEFINED);
-                let f = call_args.get(1).copied().unwrap_or(Value::UNDEFINED);
-                crate::regexp_es2024::builtin_regexp_ctor_slow(vm, p, f, true)
-            } else if bid == BuiltinId::BoundCallback {
+            if matches!(bid, BuiltinId::BigIntCtor | BuiltinId::SymbolCtor) {
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error("BigInt or Symbol is not a constructor"));
+            }
+            if bid == BuiltinId::PromiseCtor
+                && !crate::proxy::is_callable(
+                    vm,
+                    call_args.first().copied().unwrap_or(Value::UNDEFINED),
+                )
+            {
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error("Promise resolver is not a function"));
+            }
+            if bid == BuiltinId::BoundCallback {
                 if let Some(crate::vm::BoundCallback::BoundFn {
                     target,
                     preset_args,
@@ -990,14 +982,51 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                     Err(vm.make_type_error("Reflect.construct target is not a constructor"))
                 }
             } else {
-                vm.dispatch_native(bid, aux, name_str, Value::UNDEFINED, &call_args, bound_cap)
+                deferred_proto_apply = true;
+                // ES2024 §25.1.5.1 AllocateArrayBuffer: GetPrototypeFromConstructor(newTarget) runs
+                // BEFORE CreateByteDataBlock(byteLength) so prototype-getter throws precede OOM/RangeError.
+                if bid == BuiltinId::ArrayBufferCtor {
+                    let p_val = get_prop_result(vm, vm.root_at(r_nt), vm.wk.prototype, None)
+                        .inspect_err(|_| vm.pop_roots(saved))?;
+                    if !p_val.is_object() {
+                        check_function_realm(vm, vm.root_at(r_nt))
+                            .inspect_err(|_| vm.pop_roots(saved))?;
+                    }
+                    pre_proto_root = Some(vm.push_root(p_val));
+                }
+                let r = if bid == BuiltinId::ObjectCtor && vm.root_at(r_nt) != vm.root_at(saved) {
+                    alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
+                        .map(Value::from_object)
+                        .map_err(|_| vm.make_range_error("Out of memory"))
+                } else if bid == BuiltinId::DateCtor {
+                    crate::date::construct_date_obj(vm, &call_args)
+                } else if bid == BuiltinId::RegExpCtor {
+                    let p = call_args.first().copied().unwrap_or(Value::UNDEFINED);
+                    let f = call_args.get(1).copied().unwrap_or(Value::UNDEFINED);
+                    crate::regexp_es2024::builtin_regexp_ctor_slow(vm, p, f, true)
+                } else {
+                    vm.dispatch_native(bid, aux, name_str, Value::UNDEFINED, &call_args, bound_cap)
+                };
+                match r {
+                    Ok(v)
+                        if matches!(
+                            bid,
+                            BuiltinId::NumberCtor | BuiltinId::BooleanCtor | BuiltinId::StringCtor
+                        ) && !v.is_object() =>
+                    {
+                        box_primitive(vm, v)
+                    }
+                    other => other,
+                }
             }
         }
         Some(CellKind::Closure) => {
-            let p_val = vm.root_at(r_proto);
+            let p_val = get_prop_result(vm, vm.root_at(r_nt), vm.wk.prototype, None)
+                .inspect_err(|_| vm.pop_roots(saved))?;
             let proto_ptr = if p_val.is_object() {
                 p_val.as_ptr().unwrap()
             } else {
+                check_function_realm(vm, vm.root_at(r_nt)).inspect_err(|_| vm.pop_roots(saved))?;
                 vm.roots.intrinsics.object_proto
             };
             let inst = alloc_object_with_proto(vm, proto_ptr, 4).map_err(|_| {
@@ -1023,15 +1052,45 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
         }
         _ => Err(vm.make_type_error("Reflect.construct target is not a constructor")),
     };
-    if let Ok(v) = res {
-        let p_val = vm.root_at(r_proto);
-        if v.is_object() && p_val.is_object() && vm.root_at(r_nt) != vm.root_at(saved) {
-            let _ =
-                crate::object::set_prototype_of(vm, v.as_ptr().unwrap(), p_val.as_ptr().unwrap());
+    if deferred_proto_apply && let Ok(v) = res {
+        let r_v = vm.push_root(v);
+        let p_val = if let Some(pr) = pre_proto_root {
+            vm.root_at(pr)
+        } else {
+            let pv = get_prop_result(vm, vm.root_at(r_nt), vm.wk.prototype, None)
+                .inspect_err(|_| vm.pop_roots(saved))?;
+            if !pv.is_object() {
+                check_function_realm(vm, vm.root_at(r_nt)).inspect_err(|_| vm.pop_roots(saved))?;
+            }
+            pv
+        };
+        let v_live = vm.root_at(r_v);
+        if v_live.is_object() && p_val.is_object() && vm.root_at(r_nt) != vm.root_at(saved) {
+            let _ = crate::object::set_prototype_of(
+                vm,
+                v_live.as_ptr().unwrap(),
+                p_val.as_ptr().unwrap(),
+            );
         }
+        vm.pop_roots(saved);
+        return Ok(v_live);
     }
     vm.pop_roots(saved);
     res
+}
+
+/// Validate a derived class constructor return value outside the constructor frame so
+/// `TypeError`/`ReferenceError` cannot be caught by an internal `try/catch` (ES2024 §10.2.2).
+pub(crate) fn check_derived_ctor_return(vm: &mut Vm, v: Value) -> Result<Value, Value> {
+    if v.is_object() {
+        Ok(v)
+    } else if v.is_undefined() {
+        Err(vm.make_reference_error(
+            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+        ))
+    } else {
+        Err(vm.make_type_error("Derived constructor may only return object or undefined"))
+    }
 }
 
 /// Return the `[[Prototype]]` heap pointer of `val` (or `HeapPtr32::NULL`).
@@ -1101,72 +1160,110 @@ pub fn prototype_of(vm: &Vm, val: Value) -> HeapPtr32 {
     }
 }
 
-/// True when a `ClosureCell` has an implicit own `prototype` property per ES2024
-/// (constructors, generators, and async generators — NOT arrows or plain async functions).
-pub fn closure_has_implicit_prototype(vm: &Vm, ptr: HeapPtr32) -> bool {
-    let raw = vm.heap.ptr_to_raw(ptr);
-    let hdr = unsafe { *(raw as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::Closure) || hdr.is_frozen_cell() {
-        return false;
-    }
-    let (is_async, is_gen) = closure_async_gen_flags(vm, ptr);
-    if is_gen {
-        return true;
-    }
-    if is_async {
-        return false;
-    }
+/// Returns true if a `ClosureCell` has an own non-configurable `.prototype` property per ES2024
+/// (ordinary constructors and generator/async-generator functions; class constructors define
+/// their own non-writable non-configurable `.prototype` during class evaluation).
+pub fn closure_has_prototype(vm: &Vm, ptr: HeapPtr32) -> bool {
     let (fn_id, mod_id) = unsafe {
-        let cl = &*(raw as *const ibex_heap::ClosureCell);
+        let cl = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ClosureCell);
         (cl.header.extra as usize, cl.module_id as usize)
     };
-    if let Some(m) = vm.modules.get(mod_id)
-        && let Some(meta) = m.func_metas.get(fn_id)
-    {
-        if (meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR)) != 0 {
-            return false;
-        }
-        if let Some(entry) = m.view().string_entry(meta.name_str)
-            && !entry.is_two_byte
-            && (entry.raw == b"<arrow>"
-                || entry.raw.starts_with(b"get ")
-                || entry.raw.starts_with(b"set "))
-        {
-            return false;
-        }
-    }
-    true
+    vm.modules
+        .get(mod_id)
+        .and_then(|m| m.func_metas.get(fn_id))
+        .is_none_or(|fm| {
+            if (fm.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE)) != 0 {
+                return false;
+            }
+            let is_gen = (fm.flags & ibex_bc::FUNC_FLAG_GENERATOR) != 0;
+            let is_async = (fm.flags & ibex_bc::FUNC_FLAG_ASYNC) != 0;
+            if is_gen {
+                return true;
+            }
+            !is_async && (fm.flags & ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR) == 0
+        })
 }
 
-/// Lazily materialize `fn.prototype` with non-enumerable `prototype.constructor = fn`
-/// (or an empty object inheriting `%GeneratorPrototype%` for generator functions).
-pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, Value> {
-    let saved = vm.push_root(receiver);
-    if receiver.is_object() {
-        let (is_async, is_gen) = closure_async_gen_flags(vm, receiver.as_ptr().unwrap());
-        if is_gen {
-            let gp = if is_async {
-                async_generator_proto(vm)
-            } else {
-                generator_proto(vm)
-            };
-            if let Ok(proto_obj) = alloc_object_with_proto(vm, gp, 2) {
-                let r_p = vm.push_root(Value::from_object(proto_obj));
-                let _ = crate::object::put_own_prop_with_attrs(
-                    vm,
-                    vm.root_at(saved).as_ptr().unwrap(),
-                    vm.wk.prototype,
-                    vm.root_at(r_p),
-                    crate::shape::PROP_WRITABLE,
-                );
-                let out = vm.root_at(r_p);
-                vm.pop_roots(saved);
-                return Ok(out);
+pub use closure_has_prototype as closure_has_implicit_prototype;
+
+/// ES2024 §7.3.22 `GetFunctionRealm` revocation check for `GetPrototypeFromConstructor`.
+fn check_function_realm(vm: &mut Vm, mut val: Value) -> Result<(), Value> {
+    for _ in 0..64 {
+        if !val.is_object() {
+            return Ok(());
+        }
+        let ptr = val.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        match hdr.kind() {
+            Some(CellKind::Proxy) => {
+                let c = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ProxyCell) };
+                if c.header.extra != 0 || c.target.is_null() || c.handler.is_null() {
+                    return Err(vm.make_type_error(
+                        "Cannot perform operation on a proxy that has been revoked",
+                    ));
+                }
+                val = Value::from_object(c.target);
             }
+            Some(CellKind::NativeFn) => {
+                let (extra, bound_cap) = unsafe {
+                    let nf = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::NativeFnCell);
+                    (nf.header.extra, nf.bound_cap)
+                };
+                if BuiltinId::from_u32(extra) == BuiltinId::BoundCallback
+                    && let Some(crate::vm::BoundCallback::BoundFn { target, .. }) =
+                        vm.roots.bound_callbacks.get(bound_cap as usize)
+                {
+                    val = *target;
+                    continue;
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
     }
-    if let Ok(proto_obj) = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4) {
-        let r_proto = vm.push_root(Value::from_object(proto_obj));
+    Ok(())
+}
+
+/// Lazily materialize `fn.prototype` with `writable: true, enumerable: false, configurable: false`
+/// and non-enumerable `prototype.constructor = fn` (or an empty object inheriting
+/// `%GeneratorPrototype%` / `%AsyncGeneratorPrototype%` for generator functions).
+pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, Value> {
+    if !receiver.is_object() {
+        return Ok(Value::UNDEFINED);
+    }
+    let fn_ptr0 = receiver.as_ptr().unwrap();
+    if !closure_has_prototype(vm, fn_ptr0) {
+        return Ok(Value::UNDEFINED);
+    }
+    let existing_props = unsafe { (*(vm.heap.ptr_to_raw(fn_ptr0) as *const ibex_heap::ClosureCell)).props };
+    if !existing_props.is_null() {
+        let ps = unsafe {
+            (*(vm.heap.ptr_to_raw(existing_props) as *const ibex_heap::ObjectCell))
+                .header
+                .extra
+        };
+        if let Some(desc) = vm.shapes.lookup(ps, vm.wk.prototype) {
+            return crate::descriptor::read_own_prop_value(vm, receiver, existing_props, desc);
+        }
+    }
+    let saved = vm.push_root(receiver);
+    let (is_async, is_gen) = closure_async_gen_flags(vm, fn_ptr0);
+    let proto_obj = if is_gen {
+        let gp = if is_async {
+            async_generator_proto(vm)
+        } else {
+            generator_proto(vm)
+        };
+        alloc_object_with_proto(vm, gp, 2)
+    } else {
+        alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
+    };
+    let Ok(proto_obj) = proto_obj else {
+        vm.pop_roots(saved);
+        return Ok(Value::UNDEFINED);
+    };
+    let r_proto = vm.push_root(Value::from_object(proto_obj));
+    if !is_gen {
         let op = vm.roots.intrinsics.object_proto;
         if let Ok(desc) = alloc_object_with_proto(vm, op, 4) {
             let r_desc = vm.push_root(Value::from_object(desc));
@@ -1193,19 +1290,65 @@ pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, V
                 );
             }
         }
-        let fn_live = vm.root_at(saved).as_ptr().unwrap();
-        let proto_live = vm.root_at(r_proto);
-        let _ = crate::object::put_own_prop_with_attrs(
-            vm,
-            fn_live,
-            vm.wk.prototype,
-            proto_live,
-            crate::shape::PROP_WRITABLE,
-        );
-        let out = vm.root_at(r_proto);
-        vm.pop_roots(saved);
-        return Ok(out);
+
     }
+    let fn_live = vm.root_at(saved).as_ptr().unwrap();
+    if let Ok(props) = crate::object::ensure_aux_props(vm, fn_live)
+        && !props.is_null()
+    {
+        let r_props = vm.push_root(Value::from_object(props));
+        let proto_live = vm.root_at(r_proto);
+        let _ = crate::descriptor::add_own_prop_with_attrs(
+            vm,
+            r_props,
+            vm.wk.prototype,
+            crate::shape::PROP_WRITABLE,
+            proto_live,
+        );
+    }
+    let out = vm.root_at(r_proto);
     vm.pop_roots(saved);
-    Ok(Value::UNDEFINED)
+    Ok(out)
+}
+
+/// `delete obj.prop` helper (`ES2024 §13.5.1.2`); returns `false` on non-configurable
+/// properties so compiled `check_strict_delete` throws `TypeError` in strict mode and
+/// evaluates to `false` in sloppy mode.
+pub(crate) fn delete_by_atom(vm: &mut Vm, obj: Value, atom: u32) -> Result<bool, Value> {
+    if obj.is_null() || obj.is_undefined() {
+        return Err(vm.make_type_error("Cannot convert undefined or null to object"));
+    }
+    if crate::proxy::is_proxy(vm, obj) {
+        crate::proxy::proxy_delete(vm, obj.as_ptr().unwrap(), atom)
+    } else {
+        Ok(crate::object::delete_prop_by_atom(vm, obj, atom))
+    }
+}
+
+/// `delete obj[key]` helper (`ES2024 §13.5.1.2`).
+pub(crate) fn delete_by_val(vm: &mut Vm, obj: Value, key: Value) -> Result<bool, Value> {
+    if obj.is_null() || obj.is_undefined() {
+        return Err(vm.make_type_error("Cannot convert undefined or null to object"));
+    }
+    if obj.is_object() {
+        let ptr = obj.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Array)
+            && let Some(idx) = crate::object::value_to_array_index(vm, key)
+        {
+            if hdr.is_frozen_cell() || crate::descriptor::is_object_sealed(vm, ptr) {
+                return Ok(!crate::array::array_has(vm, ptr, idx));
+            }
+            let props =
+                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+            if props.is_null() {
+                return Ok(crate::array::array_delete(vm, ptr, idx).unwrap_or(true));
+            }
+        }
+    }
+    let mut scope = vm.root_scope();
+    let h_obj = scope.root(obj);
+    let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
+    let obj_live = scope.get(h_obj);
+    delete_by_atom(scope.vm(), obj_live, atom)
 }

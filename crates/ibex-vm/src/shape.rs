@@ -374,6 +374,11 @@ impl ShapeTable {
     }
 
     #[inline(always)]
+    pub fn is_valid_id(&self, id: u32) -> bool {
+        (id as usize) < self.shapes.len()
+    }
+
+    #[inline(always)]
     pub fn is_dict(&self, id: u32) -> bool {
         (self.shapes[id as usize].flags & SHAPE_FLAG_DICT) != 0
     }

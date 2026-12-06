@@ -208,7 +208,7 @@ impl<'a> Analysis<'a> {
                 rejected,
             });
             self.atoms
-                .extend(["Promise", "resolve", "then", "value", "done"].map(str::to_string));
+                .extend(["Promise", "prototype", "resolve", "then", "value", "done"].map(str::to_string));
         }
         if has_async_gen {
             let next = self.push_helper_unit(Unit::AsyncGenNext);
@@ -320,6 +320,9 @@ impl<'a> Analysis<'a> {
             if let Some(&ctor_target) = self.derived_this_target.get(&outer_id) {
                 self.derived_this_target.insert(driver_id, ctor_target);
             }
+            if let Some(&nt_target) = self.fn_new_target.get(&outer_id) {
+                self.fn_new_target.insert(driver_id, nt_target);
+            }
             // Forward any SynthIds owned by outer_id that represent class or module metadata.
             let mut outer_class_synths: Vec<SynthId> = self
                 .synth_owners
@@ -328,7 +331,7 @@ impl<'a> Analysis<'a> {
                     (o == outer_id
                         && matches!(
                             s,
-                            SynthId::ClassBase(_)
+                            SynthId::ArrowNewTarget(_)
                                 | SynthId::ClassCtor(_)
                                 | SynthId::ClassInit(_)
                                 | SynthId::ClassBrand(_)

@@ -311,6 +311,7 @@ static __attribute__((noinline)) int ibex_try_construct_fast(
     uint32_t fn_id = (uint32_t)(cl_hdr >> 32);
     if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
     FuncExecMeta *fm = &vm->funcs[fn_id];
+    if (__builtin_expect((fm->flags & (FUNC_FLAG_NON_CONSTRUCTOR_MASK | FUNC_FLAG_DERIVED_CTOR)) != 0u, 0)) return 0;
     const uint8_t *code = fm->code;
     CallFrame *nxt = fp + 1;
     uint64_t *new_regs = regs + fp->num_regs;

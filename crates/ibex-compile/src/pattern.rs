@@ -688,28 +688,78 @@ impl<'a> Lower<'_, '_, 'a> {
                         Key::Register(r) => SavedKey::Reg(r),
                     };
                     let property_mark = self.mark();
-                    let src_val = if let Some(vs) = val_slot {
-                        let r = self.alloc()?;
-                        self.load_spill(r, vs)?;
-                        r
-                    } else {
-                        value
-                    };
-                    let item = self.alloc()?;
-                    self.get_key(item, src_val, &key)?;
                     match property {
                         AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                            let src_val = if let Some(vs) = val_slot {
+                                let r = self.alloc()?;
+                                self.load_spill(r, vs)?;
+                                r
+                            } else {
+                                value
+                            };
+                            let item = self.alloc()?;
+                            self.get_key(item, src_val, &key)?;
                             if let Some(init) = &p.init {
                                 self.default_value(item, init)?;
                             }
-                            self.store_binding(
-                                self.analysis.symbol(&p.binding),
-                                p.binding.name.as_str(),
-                                item,
-                            )?;
+                            if let Some(&cid) =
+                                self.analysis.class_inner_refs.get(&p.binding.span.start)
+                            {
+                                self.store_const_class_name(cid, p.binding.name.as_str())?;
+                            } else {
+                                self.store_binding(
+                                    self.analysis.symbol(&p.binding),
+                                    p.binding.name.as_str(),
+                                    item,
+                                )?;
+                            }
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
-                            self.assign_default(&p.binding, item)?;
+                            let (target_ref, opt_init) = match &p.binding {
+                                AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                                    (&d.binding, Some(&d.init))
+                                }
+                                other => (other.to_assignment_target(), None),
+                            };
+                            if target_ref.as_simple_assignment_target().is_some()
+                                && !(self.is_resumable()
+                                    && opt_init.is_some_and(crate::resumable::expr_suspends))
+                            {
+                                let place = self.place(target_ref)?;
+                                let src_val = if let Some(vs) = val_slot {
+                                    let r = self.alloc()?;
+                                    self.load_spill(r, vs)?;
+                                    r
+                                } else {
+                                    value
+                                };
+                                let key_r = match &saved {
+                                    SavedKey::Id(a) => Key::Id(*a),
+                                    SavedKey::Reg(r) => Key::Register(*r),
+                                    SavedKey::Spill(s) => {
+                                        let r = self.alloc()?;
+                                        self.load_spill(r, *s)?;
+                                        Key::Register(r)
+                                    }
+                                };
+                                let item = self.alloc()?;
+                                self.get_key(item, src_val, &key_r)?;
+                                if let Some(init) = opt_init {
+                                    self.default_value(item, init)?;
+                                }
+                                self.store_place(&place, item)?;
+                            } else {
+                                let src_val = if let Some(vs) = val_slot {
+                                    let r = self.alloc()?;
+                                    self.load_spill(r, vs)?;
+                                    r
+                                } else {
+                                    value
+                                };
+                                let item = self.alloc()?;
+                                self.get_key(item, src_val, &key)?;
+                                self.assign_default(&p.binding, item)?;
+                            }
                         }
                     }
                     self.release(property_mark);
@@ -761,28 +811,12 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    fn rest_key(&mut self, key: &PropertyKey<'a>, rest: bool) -> Result<Key> {
+    fn rest_key(&mut self, key: &PropertyKey<'a>, _rest: bool) -> Result<Key> {
         let key = self.property_key(key)?;
-        if !rest {
-            return Ok(key);
-        }
         if let Key::Register(reg) = key {
-            let object = self.alloc()?;
-            self.emit(Opcode::NewObject, &[object, 1]);
-            let zero = self.alloc()?;
-            self.number(zero, 0.0)?;
-            self.emit(Opcode::PutByVal, &[object, reg, zero]);
-            let reflect = self.alloc()?;
-            self.get_global(reflect, "Reflect")?;
-            let method = self.alloc()?;
-            self.get_id(method, reflect, "ownKeys")?;
-            let keys = self.alloc()?;
-            self.call_registers(keys, method, Some(reflect), &[object])?;
-            self.emit(Opcode::GetByVal, &[reg, keys, zero]);
-            Ok(Key::Register(reg))
-        } else {
-            Ok(key)
+            self.call_builtin(reg, 549, &[reg])?;
         }
+        Ok(key)
     }
 
     fn assign_default(

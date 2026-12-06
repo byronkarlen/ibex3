@@ -1271,6 +1271,7 @@ impl BuiltinId {
             | Self::FunctionCtor
             | Self::ArrayBufferCtor
             | Self::DataViewCtor
+            | Self::TypedArrayCtor
             | Self::Uint8ArrayCtor
             | Self::Int32ArrayCtor
             | Self::Float64ArrayCtor

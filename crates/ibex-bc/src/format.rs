@@ -53,6 +53,8 @@ pub const FUNC_FLAG_ASYNC: u16 = 1 << 2;
 pub const FUNC_FLAG_GENERATOR: u16 = 1 << 3;
 pub const FUNC_FLAG_HAS_SPEC_LENGTH: u16 = 1 << 4;
 pub const FUNC_FLAG_NON_CONSTRUCTOR: u16 = 1 << 5;
+pub const FUNC_FLAG_NO_PROTOTYPE: u16 = 1 << 6;
+pub const FUNC_FLAG_DERIVED_CTOR: u16 = 1 << 7;
 pub const FUNC_SPEC_LENGTH_SHIFT: u16 = 8;
 
 /// Metadata for one compiled function inside `.ibc` (32 bytes).

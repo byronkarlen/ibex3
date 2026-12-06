@@ -330,7 +330,7 @@ impl Vm {
             weakmap_proto: HeapPtr32::NULL,
             empty_str: HeapPtr32::NULL,
             null_proto_shape_id: 0,
-            pad2: 0,
+            array_push_clean_epoch: 0,
             obj_len_shapes: [0; 4],
             obj_len_slots: [0; 4],
             ept_entries: heap.ept.gc_raw_parts().0,
@@ -1160,15 +1160,12 @@ impl Vm {
                     let cl = &*(self.heap.ptr_to_raw(ptr) as *const ClosureCell);
                     (cl.header.extra, cl.module_id)
                 };
-                if !allow_class_ctor
-                    && let Some(m) = self.modules.get(mod_id as usize)
-                    && let Some(fm) = m.func_metas.get(fn_id as usize)
-                    && (fm.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0
-                {
+                let fn_flags = self.modules.get(mod_id as usize)
+                    .and_then(|m| m.func_metas.get(fn_id as usize))
+                    .map_or(0, |fm| fm.flags);
+                if !allow_class_ctor && (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
                     self.pop_roots(saved);
-                    return Err(
-                        self.make_type_error("Class constructor cannot be invoked without 'new'")
-                    );
+                    return Err(self.make_type_error("Class constructor cannot be invoked without 'new'"));
                 }
                 let code_ptr = match self.ensure_verified_in(mod_id, fn_id) {
                     Ok(p) => p,
@@ -1179,14 +1176,10 @@ impl Vm {
                 };
                 let live_callee = self.root_at(saved);
                 let live_this = self.root_at(saved + 1);
-                match self.enter_closure_in(
-                    mod_id,
-                    fn_id,
-                    code_ptr,
-                    live_callee,
-                    live_this,
-                    live_args,
-                ) {
+                match self.enter_closure_in(mod_id, fn_id, code_ptr, live_callee, live_this, live_args) {
+                    Ok(v) if allow_class_ctor && (fn_flags & ibex_bc::FUNC_FLAG_DERIVED_CTOR) != 0 => {
+                        crate::es2024_ops::check_derived_ctor_return(self, v)
+                    }
                     Ok(v) => Ok(v),
                     Err(VmError::Thrown(_)) => Err(self.roots.pending_exception),
                     Err(VmError::BudgetExceeded) => {
@@ -1222,6 +1215,7 @@ impl Vm {
                 let live_this = self.root_at(saved + 1);
                 crate::collections::proxy_apply(self, ptr, live_this, live_args)
             }
+            Some(CellKind::Object) if !allow_class_ctor && ptr == self.roots.intrinsics.function_proto => Ok(Value::UNDEFINED),
             _ => Err(self.make_type_error("value is not a function")),
         };
         self.pop_roots(saved);

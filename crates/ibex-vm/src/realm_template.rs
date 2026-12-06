@@ -1341,6 +1341,7 @@ impl Vm {
         self.state.ctor_proto_slots = [0; 4];
         self.state.fast_array_valid_epoch = 0;
         self.state.to_string_tag_clean_epoch = 0;
+        self.state.array_push_clean_epoch = 0;
         self.state.obj_to_str = [HeapPtr32::NULL; 8];
         self.state.regexp_fast = self.regexps.fast_table.as_ptr();
         self.state.num_regexp_fast = self.regexps.fast_table.len() as u32;

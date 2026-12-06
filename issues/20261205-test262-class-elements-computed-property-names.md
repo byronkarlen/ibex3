@@ -7,29 +7,22 @@
 
 ## Summary
 
-Remaining ES2024 edge cases in class element evaluation order, computed property key ToPropertyKey timing on accessors/methods, derived constructor new.target propagation across super(), and built-in subclassing edge cases.
+All 117 ES2024 class element, computed property key, `super`, derived constructor return-override, and inner lexical binding cases now pass. Only **6** out-of-scope / obsolete cases remain tracked in `scripts/test262-known-issues.json`:
 
-Tracked deferred upstream `tc39/test262` cases: **125** (exact paths listed in `scripts/test262-known-issues.json`).
+- **4 Annex B cases** — call legacy `Object.prototype.__lookupGetter__` / `__lookupSetter__` (omitted from strict ES2024 scope).
+- **2 obsolete pre-ES2022 proposal cases** — tagged `nonextensible-applies-to-private` (ES2022+ intentionally permits private fields on non-extensible objects).
 
-## Representative Failing Tests
+## Remaining Tracked Tests (6)
 
-- `language/computed-property-names/class/static/generator-prototype.js` — `ibex3: uncaught exception: Test262Error: Expected a TypeError to be thrown but no exception was thrown at all`
-- `language/computed-property-names/class/static/getter-prototype.js` — `ibex3: uncaught exception: Test262Error: Expected a TypeError to be thrown but no exception was thrown at all`
-- `language/computed-property-names/class/static/method-number-order.js` — `ibex3: uncaught exception: Test262Error: Actual [length, name, 1, 2, prototype, a, c] and expected [1, 2, leng`
-- `language/computed-property-names/class/static/method-prototype.js` — `ibex3: uncaught exception: Test262Error: Expected a TypeError to be thrown but no exception was thrown at all`
-- `language/computed-property-names/class/static/setter-prototype.js` — `ibex3: uncaught exception: Test262Error: Expected a TypeError to be thrown but no exception was thrown at all`
-- `language/computed-property-names/object/property/number-duplicates.js` — `ibex3: uncaught exception: Test262Error: The value of object['1e+55'] is 'B'. Defined as [1e55]: 'B' Expected `
-- `language/computed-property-names/to-name-side-effects/numbers-class.js` — `ibex3: uncaught exception: Test262Error: Actual [] and expected [0] should have the same contents. order set f`
-- `language/expressions/class/accessor-name-inst/computed-err-to-prop-key.js` — `ibex3: uncaught exception: Test262Error: get accessor Expected a TypeError to be thrown but no exception was t`
-- `language/expressions/class/accessor-name-inst/literal-numeric-non-canonical.js` — `ibex3: uncaught exception: Test262Error: Expected SameValue(«undefined», «"get string"») to be true`
-- `language/expressions/class/accessor-name-static/computed-err-to-prop-key.js` — `ibex3: uncaught exception: Test262Error: get accessor Expected a TypeError to be thrown but no exception was t`
-- `language/expressions/class/accessor-name-static/literal-numeric-non-canonical.js` — `ibex3: uncaught exception: Test262Error: Expected SameValue(«undefined», «"get string"») to be true`
-- `language/expressions/class/cpn-class-expr-accessors-computed-property-name-from-arrow-function-expression.js` — `ibex3: uncaught exception: Test262Error: Expected SameValue(«undefined», «1») to be true`
+- `language/expressions/class/elements/private-getter-is-not-a-own-property.js` — Annex B `__lookupGetter__`
+- `language/expressions/class/elements/private-setter-is-not-a-own-property.js` — Annex B `__lookupSetter__`
+- `language/statements/class/elements/private-getter-is-not-a-own-property.js` — Annex B `__lookupGetter__`
+- `language/statements/class/elements/private-setter-is-not-a-own-property.js` — Annex B `__lookupSetter__`
+- `language/statements/class/elements/private-class-field-on-nonextensible-objects.js` — obsolete `nonextensible-applies-to-private` proposal
+- `language/statements/class/subclass/private-class-field-on-nonextensible-return-override.js` — obsolete `nonextensible-applies-to-private` proposal
 
 ## Reproduction
 
 ```sh
-node scripts/test262.mjs --test262 <path/to/test262> --include-known-issues --filter "<prefix>"
+node scripts/test262.mjs --test262 <path/to/test262> --include-known-issues --filter "class/elements/private"
 ```
-
-Remove each test from `scripts/test262-known-issues.json` as it is fixed, and close this issue once all 125 cases pass.

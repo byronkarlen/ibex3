@@ -275,6 +275,11 @@ impl Vm {
         self.make_error_with_proto(p, "SyntaxError", msg)
     }
 
+    pub fn make_reference_error(&mut self, msg: &str) -> Value {
+        let p = self.roots.intrinsics.reference_error_proto;
+        self.make_error_with_proto(p, "ReferenceError", msg)
+    }
+
     pub fn make_error_with_proto(&mut self, proto: HeapPtr32, name: &str, msg: &str) -> Value {
         make_error_with_proto(self, proto, name, msg)
     }

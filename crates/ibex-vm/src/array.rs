@@ -816,3 +816,35 @@ pub fn builtin_array_with(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     }
     Ok(scope.get(h_out))
 }
+
+/// Return ascending dense-storage indices present in `arr_ptr` (excluding sparse/aux `arr.props`).
+pub fn array_dense_indices(vm: &Vm, arr_ptr: HeapPtr32) -> Vec<usize> {
+    let raw = vm.heap.ptr_to_raw(arr_ptr);
+    let arr = unsafe { &*(raw as *const ArrayCell) };
+    let len = arr.header.extra as usize;
+    if len == 0 || arr.storage.is_null() {
+        return Vec::new();
+    }
+    let st_raw = vm.heap.ptr_to_raw(arr.storage);
+    if arr.header.aux() == (ElementsKind::PackedDouble as u16) {
+        let da = unsafe { &*(st_raw as *const DoubleArrayCell) };
+        let n = (da.len as usize).min(len);
+        (0..n).collect()
+    } else {
+        let sva = unsafe { &*(st_raw as *const SmallValueArrayCell) };
+        let n = (sva.len as usize).min(len);
+        let elems = unsafe {
+            core::slice::from_raw_parts(
+                st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
+                n,
+            )
+        };
+        let mut out = Vec::with_capacity(n);
+        for (i, &sv) in elems.iter().enumerate() {
+            if sv != SmallValue::EMPTY {
+                out.push(i);
+            }
+        }
+        out
+    }
+}

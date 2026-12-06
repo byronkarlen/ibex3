@@ -16,14 +16,23 @@ function executeIbc(blob, widths) {
   }
   const functions = Array.from({length:u32(8)}, (_,i) => {
     const p=u32(48)+i*32;
-    return {start:u32(52)+u32(p),end:u32(p+4),regs:u16(p+18),handlers:Array.from({length:u16(p+16)},(_,j)=>{
+    return {start:u32(52)+u32(p),end:u32(p+4),regs:u16(p+18),flags:u16(p+26),handlers:Array.from({length:u16(p+16)},(_,j)=>{
       const e=u32(60)+(u32(p+12)+j)*16;
       return {start:u32(e),end:u32(e+4),target:u32(e+8),reg:u16(e+12)};
     })};
   });
+  function checkDerived(fn, out) {
+    if (fn && fn.__derived) {
+      if (out === undefined) throw new ReferenceError('super() has not initialized this');
+      if (out === null || (typeof out !== 'object' && typeof out !== 'function')) throw new TypeError('Derived constructor returned primitive');
+    }
+    return out;
+  }
   function closure(id, upvalues=[]) {
-    const f=function(...args) {return frame(id,args,this,upvalues);};
+    const flags = functions[id].flags;
+    const f=function(...args) {const out=frame(id,args,this,upvalues);return new.target?checkDerived(f,out):out;};
     f.upvalues=upvalues;
+    f.__derived=!!(flags&128);
     return f;
   }
   function frame(id,args,receiver,upvalues) {
@@ -113,10 +122,10 @@ function executeIbc(blob, widths) {
               case 408:r[a]=false;break;
               case 410:r[a]=new RegExp(ba[0],ba[1]).test(ba[2]);break;
               case 411:{for(const v of ba[1])ba[0].push(v);r[a]=undefined;break;}
-              case 412:r[a]=Reflect.apply(ba[0],ba[1],ba.slice(2));break;
-              case 413:r[a]=Reflect.apply(ba[0],ba[1],ba[2]);break;
+              case 412:if(ba.length===2&&ba[1]===null){if(ba[0]===null){r[a]=null;}else{if(typeof ba[0]!=='function')throw new TypeError('Class extends value is not a constructor or null');const pr=ba[0].prototype;if(pr!==null&&typeof pr!=='object'&&typeof pr!=='function')throw new TypeError('Class extends value does not have valid prototype property');r[a]=pr;}}else if(ba.length===2&&ba[1]===undefined){r[a]=Object.getPrototypeOf(ba[0]);}else{r[a]=checkDerived(ba[0],Reflect.apply(ba[0],ba[1],ba.slice(2)));}break;
+              case 413:r[a]=checkDerived(ba[0],Reflect.apply(ba[0],ba[1],ba[2]));break;
               case 414:r[a]=args.length;break;
-              case 415:r[a]=Reflect.apply(ba[0],ba[1],args);break;
+              case 415:r[a]=checkDerived(ba[0],Reflect.apply(ba[0],ba[1],args));break;
               case 502:case 503:r[a]=ba[0];break;
               case 549:r[a]=(ba[0]&&typeof ba[0]==='object')?(typeof ba[0][Symbol.toPrimitive]==='function'?ba[0][Symbol.toPrimitive]('string'):String(ba[0])):ba[0];break;
               case 563:if(typeof ba[0]==='function'){const k=typeof ba[1]==='symbol'?(ba[1].description!==undefined?'['+ba[1].description+']':''):String(ba[1]);const nm=ba[2]?ba[2]+' '+k:k;Object.defineProperty(ba[0],'name',{value:nm,writable:false,enumerable:false,configurable:true});}r[a]=ba[0];break;

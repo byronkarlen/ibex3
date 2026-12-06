@@ -386,13 +386,12 @@
                             memcpy(cage + st_off + 16 + (size_t)idx * 8u, &dv, 8);
                             NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                         }
-                    } else if (ek != 0u) {
+                    } else if (ek == 1u) {
                         uint32_t sv_cap, sv_len;
                         memcpy(&sv_cap, cage + st_off + 4, 4);
                         memcpy(&sv_len, cage + st_off + 8, 4);
-                        if (idx < sv_cap) {
+                        if (idx < sv_len && idx < sv_cap) {
                             if (ek == 2u) {
-                                if (idx >= sv_len) goto L_put_by_val_slow;
                                 uint32_t existing_sv;
                                 memcpy(&existing_sv, cage + st_off + 16 + (size_t)idx * 4u, 4);
                                 if (existing_sv == SV_EMPTY) goto L_put_by_val_slow;
@@ -403,7 +402,6 @@
                             memcpy(&st_off, obj2 + 12, 4);
                             uint8_t *sva = cage + st_off;
                             memcpy(sva + 16 + (size_t)idx * 4u, &sv, 4);
-                            if (idx >= sv_len) { uint32_t nl = idx + 1u; memcpy(sva + 8, &nl, 4); }
                             check_write_barrier(vm, cage, st_off, sv);
                             NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                         }

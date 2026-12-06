@@ -1,6 +1,7 @@
 # test262: Object defineProperty, defineProperties, and preventExtensions exotic edge cases
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** All 38 tracked test262 Object.defineProperty/defineProperties/preventExtensions, immutable Object.prototype, Function aux props, and Object subclassing cases pass (0 remaining).
 **Systems:** ibex-vm
 **Author:** Charlie Cheever
 **Date:** 2026-12-05

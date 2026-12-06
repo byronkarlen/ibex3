@@ -7,17 +7,14 @@
 
 ## Summary
 
-Remaining ES2024 edge cases in bound constructor new.target chains, Function.prototype callability/prototype descriptors, Generator/AsyncGenerator prototype descriptors and broken-promise return() state transitions, and AsyncFromSyncIteratorPrototype abrupt wrapper closing.
+15 of 16 tracked cases now pass (bound constructor `new.target` chains, `Function.prototype` callability/descriptors, non-constructor flags, generator/async-generator prototype chains). Only **1** case remains in `scripts/test262-known-issues.json`, which expects runtime source-text preservation (`{ a(){} }.a.toString() === "a(){}"`) — not stored in `.ibc` bytecode.
 
-Tracked deferred upstream `tc39/test262` cases: **16** (exact paths listed in `scripts/test262-known-issues.json`).
+## Remaining Tracked Tests (1)
 
-## Representative Failing Tests
-
+- `built-ins/Function/prototype/toString/method-computed-property-name.js` — expects `{ a(){} }.a.toString() === "a(){}"` (source text preservation)
 
 ## Reproduction
 
 ```sh
-node scripts/test262.mjs --test262 <path/to/test262> --include-known-issues --filter "<prefix>"
+node scripts/test262.mjs --test262 <path/to/test262> --include-known-issues --filter "Function/prototype/toString/method-computed-property-name"
 ```
-
-Remove each test from `scripts/test262-known-issues.json` as it is fixed, and close this issue once all 16 cases pass.
