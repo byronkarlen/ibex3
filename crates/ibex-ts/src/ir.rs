@@ -24,12 +24,12 @@ pub struct CertReq {
     pub no_vm_boundary: bool,
     pub no_mutable_global: bool,
     pub total: bool,
+    pub no_trap: bool,
     pub pure: bool,
     pub bit_exact: bool,
     pub erased_ts_exact: bool,
     pub trap_atomic: bool,
     pub finite: bool,
-    pub secret_ct_c: bool,
 }
 
 impl CertReq {
@@ -41,12 +41,12 @@ impl CertReq {
             || self.no_vm_boundary
             || self.no_mutable_global
             || self.total
+            || self.no_trap
             || self.pure
             || self.bit_exact
             || self.erased_ts_exact
             || self.trap_atomic
             || self.finite
-            || self.secret_ct_c
     }
 }
 
@@ -174,6 +174,8 @@ pub enum IntDivOp {
     Umod,
     CheckedIdiv,
     CheckedImod,
+    CheckedI53Div,
+    CheckedI53Mod,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

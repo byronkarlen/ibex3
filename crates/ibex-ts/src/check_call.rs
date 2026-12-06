@@ -172,30 +172,53 @@ impl Checker {
             };
         }
 
-        // Explicit 32-bit integer division / modulo: `idiv`, `udiv`, `imod`, `umod`, `checkedDiv`, `checkedMod`
-        if let Some((div_op, operand_ty)) = match cname {
-            "idiv" => Some((IntDivOp::Idiv, Ty::I32)),
-            "udiv" => Some((IntDivOp::Udiv, Ty::U32)),
-            "imod" => Some((IntDivOp::Imod, Ty::I32)),
-            "umod" => Some((IntDivOp::Umod, Ty::U32)),
-            "checkedDiv" => Some((IntDivOp::CheckedIdiv, Ty::I32)),
-            "checkedMod" => Some((IntDivOp::CheckedImod, Ty::I32)),
-            _ => None,
-        } {
+        // Explicit integer division / modulo: `idiv`, `udiv`, `imod`, `umod`, `checkedDiv`, `checkedMod`
+        // (`idiv`/`imod`/`checkedDiv`/`checkedMod` support both `i32` and `i53`!)
+        if matches!(cname, "idiv" | "udiv" | "imod" | "umod" | "checkedDiv" | "checkedMod") {
             if c.arguments.len() != 2 {
                 self.diags.error(
                     "IBX1010",
                     span,
                     format!("`{cname}(a, b)` expects exactly 2 arguments"),
-                    "Explicit integer division/modulo takes two 32-bit integer operands.",
+                    "Explicit integer division/modulo takes two integer operands.",
                     format!("Call `{cname}(a, b)`."),
                 );
                 return err_expr(span);
             }
-            let left = self.check_arg(&c.arguments[0], Some(operand_ty), ctx);
+            let is_unsigned = matches!(cname, "udiv" | "umod");
+            let first_hint = if is_unsigned {
+                Some(Ty::U32)
+            } else if expected == Some(Ty::I53) {
+                Some(Ty::I53)
+            } else {
+                None
+            };
+            let left_probe = self.check_arg(&c.arguments[0], first_hint, ctx);
+            let operand_ty = if is_unsigned {
+                Ty::U32
+            } else if left_probe.ty == Ty::I53 || expected == Some(Ty::I53) {
+                Ty::I53
+            } else {
+                Ty::I32
+            };
+            let left = if left_probe.ty == operand_ty {
+                left_probe
+            } else {
+                self.check_arg(&c.arguments[0], Some(operand_ty), ctx)
+            };
             let right = self.check_arg(&c.arguments[1], Some(operand_ty), ctx);
             self.expect_type(operand_ty, left.ty, left.span, cname);
             self.expect_type(operand_ty, right.ty, right.span, cname);
+            let div_op = match (cname, operand_ty) {
+                ("idiv" | "checkedDiv", Ty::I53) => IntDivOp::CheckedI53Div,
+                ("imod" | "checkedMod", Ty::I53) => IntDivOp::CheckedI53Mod,
+                ("idiv", _) => IntDivOp::Idiv,
+                ("udiv", _) => IntDivOp::Udiv,
+                ("imod", _) => IntDivOp::Imod,
+                ("umod", _) => IntDivOp::Umod,
+                ("checkedDiv", _) => IntDivOp::CheckedIdiv,
+                _ => IntDivOp::CheckedImod,
+            };
             return Expr {
                 ty: operand_ty,
                 span,

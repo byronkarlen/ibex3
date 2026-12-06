@@ -317,6 +317,7 @@ impl Checker {
             return err_expr(span);
         }
         let mut nums = Vec::with_capacity(arr.elements.len());
+        let mut elem_spans = Vec::with_capacity(arr.elements.len());
         for el in &arr.elements {
             let Some(e) = el.as_expression() else {
                 self.diags.error(
@@ -330,6 +331,7 @@ impl Checker {
             };
             if let Some(v) = extract_const_f64_expr(e) {
                 nums.push(v);
+                elem_spans.push(e.span().start);
             } else {
                 self.diags.error(
                     "IBX1005",
@@ -343,9 +345,57 @@ impl Checker {
         let data = match kind {
             TaKind::F64 => ConstTableData::F64(nums),
             TaKind::F32 => ConstTableData::F32(nums.into_iter().map(|v| v as f32).collect()),
-            TaKind::I32 => ConstTableData::I32(nums.into_iter().map(|v| v as i32).collect()),
-            TaKind::U32 => ConstTableData::U32(nums.into_iter().map(|v| v as u32).collect()),
-            TaKind::U8 => ConstTableData::U8(nums.into_iter().map(|v| v as u8).collect()),
+            TaKind::I32 => {
+                let mut out = Vec::with_capacity(nums.len());
+                for (v, es) in nums.into_iter().zip(elem_spans) {
+                    if !v.is_finite() || v.fract() != 0.0 || v < i32::MIN as f64 || v > i32::MAX as f64 {
+                        self.diags.error(
+                            "IBX1003",
+                            es,
+                            format!("`{cname}` element `{v}` is out of exact `i32` range"),
+                            "Constant integer tables reject silent truncation or saturation.",
+                            "Use an exact integer literal in `-2147483648..=2147483647`.",
+                        );
+                    } else {
+                        out.push(v as i32);
+                    }
+                }
+                ConstTableData::I32(out)
+            }
+            TaKind::U32 => {
+                let mut out = Vec::with_capacity(nums.len());
+                for (v, es) in nums.into_iter().zip(elem_spans) {
+                    if !v.is_finite() || v.fract() != 0.0 || v < 0.0 || v > u32::MAX as f64 {
+                        self.diags.error(
+                            "IBX1003",
+                            es,
+                            format!("`{cname}` element `{v}` is out of exact `u32` range"),
+                            "Constant unsigned tables reject silent truncation or saturation.",
+                            "Use an exact integer literal in `0..=4294967295`.",
+                        );
+                    } else {
+                        out.push(v as u32);
+                    }
+                }
+                ConstTableData::U32(out)
+            }
+            TaKind::U8 => {
+                let mut out = Vec::with_capacity(nums.len());
+                for (v, es) in nums.into_iter().zip(elem_spans) {
+                    if !v.is_finite() || v.fract() != 0.0 || !(0.0..=255.0).contains(&v) {
+                        self.diags.error(
+                            "IBX1003",
+                            es,
+                            format!("`{cname}` element `{v}` is out of exact `u8` range `0..=255`"),
+                            "Constant byte tables reject silent truncation or saturation.",
+                            "Use an exact integer literal in `0..=255`.",
+                        );
+                    } else {
+                        out.push(v as u8);
+                    }
+                }
+                ConstTableData::U8(out)
+            }
             _ => ConstTableData::F64(nums),
         };
         Expr {

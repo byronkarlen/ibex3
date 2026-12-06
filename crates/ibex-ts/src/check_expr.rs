@@ -635,6 +635,16 @@ impl Checker {
                             kind: ExprKind::LitI32(v as i32),
                         };
                     }
+                    if expected == Some(Ty::I53)
+                        && v.fract() == 0.0
+                        && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&v)
+                    {
+                        return Expr {
+                            ty: Ty::I53,
+                            span,
+                            kind: ExprKind::LitI53(v as i64),
+                        };
+                    }
                     return Expr {
                         ty: Ty::F64,
                         span,
@@ -979,10 +989,20 @@ impl Checker {
                 );
                 return err_expr(span);
             }
-            let out_ty = if op == BinOp::UShr || (left.ty == Ty::U32 && right.ty == Ty::U32) {
-                Ty::U32
-            } else {
-                Ty::I32
+            // Bitwise result domain:
+            // - `>>>` is always unsigned `u32` (JS logical right shift)
+            // - `>>` is always signed `i32` (JS arithmetic right shift — prevents u32 C/JS divergence!)
+            // - `& | ^ <<` follow the LHS domain so shift-count signedness never flips the result type.
+            let out_ty = match op {
+                BinOp::UShr => Ty::U32,
+                BinOp::Shr => Ty::I32,
+                _ => {
+                    if left.ty == Ty::U32 {
+                        Ty::U32
+                    } else {
+                        Ty::I32
+                    }
+                }
             };
             return Expr {
                 ty: out_ty,

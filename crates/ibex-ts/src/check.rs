@@ -53,7 +53,7 @@ pub(crate) fn check_source_with_partial(filename: &str, src: &str) -> (Option<Mo
         return (None, diags.into_vec());
     }
 
-    let (req_by_line, allow_lines) = scan_pragmas(src);
+    let (req_by_line, allow_lines, pragma_errors) = scan_pragmas(src);
     for (line, col) in allow_lines {
         diags.error_at_line(
             "IBX1013",
@@ -64,6 +64,16 @@ pub(crate) fn check_source_with_partial(filename: &str, src: &str) -> (Option<Mo
             "Remove `@ibx:allow`; keep dynamic/untyped code in a regular `.ts` file that calls this `.ibx.ts` kernel across the typed seam.",
         );
     }
+    for (line, col, msg) in pragma_errors {
+        diags.error_at_line(
+            "IBX1043",
+            line,
+            col,
+            msg,
+            "Every certification property must be recognized and enforced; silent drops are forbidden.",
+            "Use a valid property (`no-alloc`, `bounds-eliminated`, `disjoint-buffers`, `terminates`/`total`, `no-trap`, `pure`, `bit-exact`, `trap-atomic`, `finite`, `no-mutable-global`), or use `certify(...)`.",
+        );
+    }
 
     let mut checker = Checker::new(filename, src, diags, req_by_line);
     let module = checker.check_program(&parsed.program);
@@ -71,10 +81,14 @@ pub(crate) fn check_source_with_partial(filename: &str, src: &str) -> (Option<Mo
 }
 
 /// Scan line comments for `// @ibx:require(...)` pragmas and forbidden `// @ibx:allow`.
-fn scan_pragmas(src: &str) -> (HashMap<u32, CertReq>, Vec<(u32, u32)>) {
+/// Preserves attachment across `/** JSDoc */` block comments and rejects unknown/malformed tokens!
+#[allow(clippy::type_complexity)]
+fn scan_pragmas(src: &str) -> (HashMap<u32, CertReq>, Vec<(u32, u32)>, Vec<(u32, u32, String)>) {
     let mut reqs: HashMap<u32, CertReq> = HashMap::default();
     let mut allows = Vec::new();
+    let mut errors = Vec::new();
     let mut pending: Option<CertReq> = None;
+    let mut in_block_comment = false;
 
     for (idx, line) in src.lines().enumerate() {
         let line_no = (idx + 1) as u32;
@@ -83,42 +97,85 @@ fn scan_pragmas(src: &str) -> (HashMap<u32, CertReq>, Vec<(u32, u32)>) {
             let col = line.find("@ibx:allow").unwrap_or(pos) as u32 + 1;
             allows.push((line_no, col));
         }
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
         if let Some(rest) = trimmed
             .strip_prefix("//")
             .map(str::trim)
             .and_then(|c| c.strip_prefix("@ibx:require"))
         {
             let mut req = pending.unwrap_or_default();
-            let inner = rest
-                .trim()
+            let trimmed_rest = rest.trim();
+            let Some(inner) = trimmed_rest
                 .strip_prefix('(')
                 .and_then(|s| s.strip_suffix(')'))
-                .unwrap_or("");
+            else {
+                let col = line.find("@ibx:require").unwrap_or(0) as u32 + 1;
+                errors.push((
+                    line_no,
+                    col,
+                    format!("Malformed `@ibx:require` pragma: `{trimmed}`"),
+                ));
+                continue;
+            };
+            let mut count = 0usize;
             for tok in inner.split(',') {
-                match tok.trim() {
+                let t = tok.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                count += 1;
+                match t {
                     "no-alloc" => req.no_alloc = true,
                     "bounds-eliminated" => req.bounds_eliminated = true,
                     "no-indirect-call" => req.no_indirect_call = true,
                     "disjoint-buffers" => req.disjoint_buffers = true,
                     "no-vm-boundary" => req.no_vm_boundary = true,
                     "no-mutable-global" => req.no_mutable_global = true,
-                    "total" => req.total = true,
+                    "total" | "terminates" => req.total = true,
+                    "no-trap" => req.no_trap = true,
                     "pure" => req.pure = true,
                     "bit-exact" => req.bit_exact = true,
                     "erased-ts-exact" => req.erased_ts_exact = true,
                     "trap-atomic" => req.trap_atomic = true,
                     "finite" => req.finite = true,
-                    "secret-ct-c" => req.secret_ct_c = true,
-                    _ => {}
+                    other => {
+                        let col = line.find(other).unwrap_or(0) as u32 + 1;
+                        errors.push((
+                            line_no,
+                            col,
+                            format!("Unknown or unsupported certification property `{other}` in `@ibx:require(...)`"),
+                        ));
+                    }
                 }
             }
-            pending = Some(req);
-        } else if !trimmed.is_empty() && !trimmed.starts_with("//")
-            && let Some(req) = pending.take() {
-                reqs.insert(line_no, req);
+            if count == 0 {
+                let col = line.find("@ibx:require").unwrap_or(0) as u32 + 1;
+                errors.push((
+                    line_no,
+                    col,
+                    "Empty `@ibx:require()` pragma has no certification properties".to_owned(),
+                ));
             }
+            pending = Some(req);
+        } else if !trimmed.is_empty()
+            && !trimmed.starts_with("//")
+            && let Some(req) = pending.take()
+        {
+            reqs.insert(line_no, req);
+        }
     }
-    (reqs, allows)
+    (reqs, allows, errors)
 }
 
 #[derive(Clone)]
@@ -227,6 +284,8 @@ pub(crate) struct Checker {
     pub interner: Interner,
     pub types: TypeArena,
     pub type_aliases: HashMap<SymId, Ty>,
+    /// Preserved ownership mode for buffer type aliases (e.g. `type Input = In<Int32Array>`).
+    pub type_alias_modes: HashMap<SymId, ParamMode>,
     pub globals: Vec<GlobalDecl>,
     pub global_by_sym: HashMap<SymId, GlobalId>,
     pub fn_sigs: Vec<FnSig>,
@@ -254,6 +313,7 @@ impl Checker {
             interner,
             types: TypeArena::new(),
             type_aliases: HashMap::default(),
+            type_alias_modes: HashMap::default(),
             globals: Vec::new(),
             global_by_sym: HashMap::default(),
             fn_sigs: Vec::new(),
@@ -291,9 +351,12 @@ impl Checker {
             );
         }
 
-        // Resolve simple scalar/buffer aliases first.
+        // Resolve simple scalar/buffer aliases first, preserving declared `In`/`Out`/`InOut` modes!
         for (sym, ts_ty, _) in pending_aliases {
             let resolved = self.resolve_type(ts_ty);
+            if let Some(explicit_mode) = self.extract_explicit_param_mode(ts_ty) {
+                self.type_alias_modes.insert(sym, explicit_mode);
+            }
             self.type_aliases.insert(sym, resolved);
         }
 
@@ -1020,7 +1083,7 @@ impl Checker {
             let (pty, pmode) = match &p.type_annotation {
                 Some(ann) => {
                     let ty = self.resolve_type(&ann.type_annotation);
-                    let mode = extract_param_mode(&ann.type_annotation, ty);
+                    let mode = self.resolve_param_mode(&ann.type_annotation, ty);
                     (ty, mode)
                 }
                 None => {
@@ -1074,6 +1137,16 @@ impl Checker {
             );
         }
         let req = self.req_for_span(decl_span);
+        if self.fn_by_sym.contains_key(&sym) {
+            self.diags.error(
+                "IBX1009",
+                f.span.start,
+                format!("Duplicate function definition `{name}`"),
+                "Every top-level function in a compiled `.ibx.ts` unit (including linked relative imports) must have a unique name.",
+                format!("Rename one of the `{name}` definitions."),
+            );
+            return;
+        }
         let fn_id = FnId(self.fn_sigs.len() as u32);
         self.fn_by_sym.insert(sym, fn_id);
         self.fn_sigs.push(FnSig {
@@ -1324,20 +1397,37 @@ pub(crate) fn is_integer_literal(expr: &Expression<'_>) -> bool {
     extract_const_i32_expr(expr).is_some()
 }
 
-pub(crate) fn extract_param_mode(ty: &TSType<'_>, resolved: Ty) -> ParamMode {
-    if let TSType::TSTypeReference(r) = ty
-        && let TSTypeName::IdentifierReference(id) = &r.type_name
-    {
-        match id.name.as_str() {
-            "Readonly" | "In" => return ParamMode::In,
-            "Out" => return ParamMode::Out,
-            "InOut" => return ParamMode::InOut,
-            _ => {}
+impl Checker {
+    pub(crate) fn extract_explicit_param_mode(&self, ty: &TSType<'_>) -> Option<ParamMode> {
+        match ty {
+            TSType::TSParenthesizedType(p) => self.extract_explicit_param_mode(&p.type_annotation),
+            TSType::TSTypeReference(r) => {
+                if let TSTypeName::IdentifierReference(id) = &r.type_name {
+                    match id.name.as_str() {
+                        "Readonly" | "In" => Some(ParamMode::In),
+                        "Out" => Some(ParamMode::Out),
+                        "InOut" | "Mut" => Some(ParamMode::InOut),
+                        other => self
+                            .interner
+                            .get(other)
+                            .and_then(|s| self.type_alias_modes.get(&s).copied()),
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
-    if matches!(resolved, Ty::TypedArray(_) | Ty::ValueArray(_)) {
-        ParamMode::InOut
-    } else {
-        ParamMode::In
+
+    pub(crate) fn resolve_param_mode(&self, ty: &TSType<'_>, resolved: Ty) -> ParamMode {
+        if let Some(m) = self.extract_explicit_param_mode(ty) {
+            return m;
+        }
+        if matches!(resolved, Ty::TypedArray(_) | Ty::ValueArray(_)) {
+            ParamMode::InOut
+        } else {
+            ParamMode::In
+        }
     }
 }

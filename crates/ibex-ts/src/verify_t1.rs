@@ -1225,14 +1225,20 @@ impl<'a> FnVerifier<'a> {
             } => {
                 self.check_expr(left, state);
                 self.check_expr(right, state);
-                if matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedImod)
-                    && !*unchecked
+                if matches!(
+                    op,
+                    IntDivOp::CheckedIdiv
+                        | IntDivOp::CheckedImod
+                        | IntDivOp::CheckedI53Div
+                        | IntDivOp::CheckedI53Mod
+                ) && !*unchecked
                     && self.discharge
                 {
                     let l_iv = eval_interval(left, state, self.vmap);
                     let r_iv = eval_interval(right, state, self.vmap);
                     let nonzero = matches!(r_iv, Some((rl, rh)) if rl > 0 || rh < 0);
-                    let no_min_ovf = matches!(r_iv, Some((rl, rh)) if rl > -1 || rh < -1)
+                    let no_min_ovf = matches!(op, IntDivOp::CheckedI53Div | IntDivOp::CheckedI53Mod)
+                        || matches!(r_iv, Some((rl, rh)) if rl > -1 || rh < -1)
                         || matches!(l_iv, Some((ll, _)) if ll > I32_MIN_128);
                     let (line, col) = self.diags.line_col(span);
                     if nonzero && no_min_ovf {

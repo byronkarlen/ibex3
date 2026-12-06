@@ -215,7 +215,8 @@ impl Checker {
                                 .type_annotation
                                 .as_ref()
                                 .map(|a| self.resolve_type(&a.type_annotation));
-                            let init_e = self.check_expr(init_ast, declared, ctx);
+                            let hint = declared.or_else(|| is_integer_literal(init_ast).then_some(Ty::I32));
+                            let init_e = self.check_expr(init_ast, hint, ctx);
                             let ty = declared.unwrap_or(init_e.ty);
                             if let Some(dt) = declared {
                                 self.expect_type(dt, init_e.ty, d.span.start, "`for` initializer");
@@ -251,11 +252,17 @@ impl Checker {
         let mut body = Vec::new();
         ctx.loop_depth += 1;
         self.check_stmt(&f.body, ctx, &mut body);
+        let mut upd_stmts = Vec::new();
         if let Some(upd) = &f.update {
-            self.check_expr_stmt(upd, ctx, &mut body);
+            self.check_expr_stmt(upd, ctx, &mut upd_stmts);
         }
         ctx.loop_depth -= 1;
         ctx.pop_scope();
+        if !upd_stmts.is_empty() {
+            // Preserve JS/C `for` semantics: every `continue` targeting THIS loop runs `update` first!
+            rewrite_continues_with_update(&mut body, &upd_stmts);
+            body.extend(upd_stmts);
+        }
         out.push(Stmt::While {
             cond,
             body,
@@ -410,9 +417,18 @@ impl Checker {
             self.expect_type(iv_ty, limit.ty, test_bin.right.span().start, "counted `for` limit");
         }
 
-        ctx.push_scope();
         let iv_name = iv_id.name.to_string();
         let iv_sym = self.interner.intern(&iv_name);
+        // Semantic correspondence: counted-`for` snapshots `limit` once at loop entry.
+        // If the AST body mutates any identifier referenced by `limit` (or `iv`), fall back to `While`
+        // BEFORE checking `f.body` (zero duplicate diagnostics) so compiled C11 and TypeScript agree 100%!
+        let mut lim_names: HashSet<String> = HashSet::default();
+        collect_ast_expr_idents(&test_bin.right, &mut lim_names);
+        lim_names.insert(iv_name.clone());
+        if ast_stmt_mutates_any(&f.body, &lim_names) {
+            return None;
+        }
+        ctx.push_scope();
         let iv = ctx.add_local(iv_name, iv_sym, iv_ty, false, false);
         let mut body = Vec::new();
         ctx.loop_depth += 1;
@@ -460,14 +476,25 @@ impl Checker {
         }
         let mut arms = Vec::new();
         let mut default_body = Vec::new();
-        for case in &sw.cases {
+        let n_cases = sw.cases.len();
+        for (idx, case) in sw.cases.iter().enumerate() {
             ctx.push_scope();
             let mut body = Vec::new();
             for s in &case.consequent {
                 self.check_stmt(s, ctx, &mut body);
             }
             ctx.pop_scope();
+            let is_last = idx + 1 == n_cases;
             if let Some(test) = &case.test {
+                if !body.is_empty() && !is_last && !stmts_end_with_terminator(&body) {
+                    self.diags.error(
+                        "IBX1011",
+                        case.span.start,
+                        "Implicit fallthrough in non-empty `switch` case is forbidden",
+                        "Matches TypeScript `noFallthroughCasesInSwitch` and prevents accidental cross-case execution.",
+                        "End this `case` with `break;`, `return`, or `continue;`.",
+                    );
+                }
                 let const_val = extract_const_i32_expr(test).or_else(|| {
                     if let Expression::Identifier(id) = test
                         && let Some(sym) = self.interner.get(id.name.as_str())
@@ -489,6 +516,15 @@ impl Checker {
                     );
                 }
             } else {
+                if !is_last {
+                    self.diags.error(
+                        "IBX1005",
+                        case.span.start,
+                        "`default:` clause in `switch` must appear last",
+                        "Reordering a middle `default:` changes fallthrough behavior relative to TypeScript.",
+                        "Move `default:` to the end of the `switch` statement.",
+                    );
+                }
                 default_body = body;
             }
         }
@@ -513,15 +549,26 @@ impl Checker {
         let mut covered = HashSet::default();
         let mut has_default = false;
 
-        for case in &sw.cases {
+        let n_cases = sw.cases.len();
+        for (idx, case) in sw.cases.iter().enumerate() {
+            let is_last = idx + 1 == n_cases;
             if let Some(test) = &case.test {
-                let Some(tag) = extract_const_i32_expr(test) else {
+                let tag_opt = extract_const_i32_expr(test).or_else(|| {
+                    if let Expression::Identifier(id) = test
+                        && let Some(sym) = self.interner.get(id.name.as_str())
+                    {
+                        self.const_i32_globals.get(&sym).copied()
+                    } else {
+                        None
+                    }
+                });
+                let Some(tag) = tag_opt else {
                     self.diags.error(
                         "IBX1005",
                         test.span().start,
-                        "Union `switch` case must be an integer `kind` literal",
-                        "Union arms are discriminated by compile-time integer tags.",
-                        "Match one of the union's integer `kind` values (e.g. `case 0:`).",
+                        "Union `switch` case must be an integer `kind` literal or `const i32` global",
+                        "Union arms are discriminated by compile-time tags.",
+                        "Match one of the union's declared `kind` values (e.g. `case 0:`).",
                     );
                     continue;
                 };
@@ -531,7 +578,7 @@ impl Checker {
                         test.span().start,
                         format!("Union `{}` has no arm with `kind: {tag}`", self.types.union_def(uid).name),
                         "Every case tag must correspond to a declared union variant.",
-                        "Check the integer `kind` values declared on this union.",
+                        "Check the `kind` values declared on this union.",
                     );
                     continue;
                 };
@@ -548,12 +595,32 @@ impl Checker {
                     ctx.narrowed.remove(&lid);
                 }
                 ctx.pop_scope();
+                // Soundness: union `switch` narrows each case to a distinct union variant, so falling
+                // through into the next case would execute arm-B field reads on an arm-A value!
+                if !is_last && !stmts_end_with_terminator(&body) {
+                    self.diags.error(
+                        "IBX1011",
+                        case.span.start,
+                        "Fallthrough in discriminated union `switch` case is forbidden for type soundness",
+                        "Each union `case` narrows the scrutinee to a distinct variant layout; falling through reads wrong union fields.",
+                        "End this `case` with `break;`, `return`, or `continue;`.",
+                    );
+                }
                 arms.push(UnionSwitchArm {
                     tag,
                     struct_id: arm_sid,
                     body,
                 });
             } else {
+                if !is_last {
+                    self.diags.error(
+                        "IBX1005",
+                        case.span.start,
+                        "`default:` clause in union `switch` must appear last",
+                        "Reordering a middle `default:` changes fallthrough behavior relative to TypeScript.",
+                        "Move `default:` to the end of the `switch` statement.",
+                    );
+                }
                 has_default = true;
                 ctx.push_scope();
                 for s in &case.consequent {
@@ -627,5 +694,164 @@ impl Checker {
         let arm = self.types.union_def(uid).find_arm(tag)?;
         Some((lid, uid, tag, arm.struct_id))
     }
+}
 
+fn stmts_end_with_terminator(stmts: &[Stmt]) -> bool {
+    let Some(last) = stmts.last() else {
+        return false;
+    };
+    match last {
+        Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Return { .. } => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            !else_body.is_empty()
+                && stmts_end_with_terminator(then_body)
+                && stmts_end_with_terminator(else_body)
+        }
+        _ => false,
+    }
+}
+
+/// Insert `update` before every `continue` targeting the enclosing fallback `for` loop (not inner loops).
+fn rewrite_continues_with_update(stmts: &mut Vec<Stmt>, upd: &[Stmt]) {
+    let mut out = Vec::with_capacity(stmts.len());
+    for mut s in std::mem::take(stmts) {
+        match &mut s {
+            Stmt::Continue { .. } => {
+                out.extend(upd.iter().cloned());
+                out.push(s);
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                rewrite_continues_with_update(then_body, upd);
+                rewrite_continues_with_update(else_body, upd);
+                out.push(s);
+            }
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    rewrite_continues_with_update(&mut a.body, upd);
+                }
+                rewrite_continues_with_update(default_body, upd);
+                out.push(s);
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, b) in arms {
+                    rewrite_continues_with_update(b, upd);
+                }
+                rewrite_continues_with_update(default_body, upd);
+                out.push(s);
+            }
+            // Do NOT descend into nested loops: their `continue` targets the inner loop!
+            Stmt::ForCounted(_) | Stmt::While { .. } => out.push(s),
+            _ => out.push(s),
+        }
+    }
+    *stmts = out;
+}
+
+fn collect_ast_expr_idents(e: &Expression<'_>, out: &mut HashSet<String>) {
+    match e {
+        Expression::Identifier(id) => {
+            out.insert(id.name.to_string());
+        }
+        Expression::ParenthesizedExpression(p) => collect_ast_expr_idents(&p.expression, out),
+        Expression::UnaryExpression(u) => collect_ast_expr_idents(&u.argument, out),
+        Expression::BinaryExpression(b) => {
+            collect_ast_expr_idents(&b.left, out);
+            collect_ast_expr_idents(&b.right, out);
+        }
+        Expression::StaticMemberExpression(m) => collect_ast_expr_idents(&m.object, out),
+        Expression::ComputedMemberExpression(m) => {
+            collect_ast_expr_idents(&m.object, out);
+            collect_ast_expr_idents(&m.expression, out);
+        }
+        Expression::CallExpression(c) => {
+            for a in &c.arguments {
+                if let Some(ae) = a.as_expression() {
+                    collect_ast_expr_idents(ae, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ast_stmt_mutates_any(stmt: &Statement<'_>, names: &HashSet<String>) -> bool {
+    match stmt {
+        Statement::BlockStatement(b) => b.body.iter().any(|s| ast_stmt_mutates_any(s, names)),
+        Statement::IfStatement(i) => {
+            ast_stmt_mutates_any(&i.consequent, names)
+                || i.alternate
+                    .as_ref()
+                    .is_some_and(|a| ast_stmt_mutates_any(a, names))
+        }
+        Statement::WhileStatement(w) => ast_stmt_mutates_any(&w.body, names),
+        Statement::ForStatement(f) => ast_stmt_mutates_any(&f.body, names),
+        Statement::SwitchStatement(sw) => sw
+            .cases
+            .iter()
+            .any(|c| c.consequent.iter().any(|s| ast_stmt_mutates_any(s, names))),
+        Statement::ExpressionStatement(es) => ast_expr_mutates_any(&es.expression, names),
+        Statement::VariableDeclaration(vd) => vd.declarations.iter().any(|d| {
+            d.init
+                .as_ref()
+                .is_some_and(|e| ast_expr_mutates_any(e, names))
+        }),
+        Statement::ReturnStatement(r) => r
+            .argument
+            .as_ref()
+            .is_some_and(|e| ast_expr_mutates_any(e, names)),
+        _ => false,
+    }
+}
+
+fn ast_expr_mutates_any(e: &Expression<'_>, names: &HashSet<String>) -> bool {
+    match e {
+        Expression::AssignmentExpression(a) => {
+            let lhs_hit = matches!(
+                &a.left,
+                AssignmentTarget::AssignmentTargetIdentifier(id) if names.contains(id.name.as_str())
+            );
+            lhs_hit || ast_expr_mutates_any(&a.right, names)
+        }
+        Expression::UpdateExpression(u) => matches!(
+            &u.argument,
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) if names.contains(id.name.as_str())
+        ),
+        Expression::CallExpression(c) => {
+            let push_hit = matches!(
+                &c.callee,
+                Expression::StaticMemberExpression(m)
+                    if m.property.name == "push"
+                        && matches!(&m.object, Expression::Identifier(id) if names.contains(id.name.as_str()))
+            );
+            push_hit
+                || c.arguments
+                    .iter()
+                    .any(|a| a.as_expression().is_some_and(|ae| ast_expr_mutates_any(ae, names)))
+        }
+        Expression::ParenthesizedExpression(p) => ast_expr_mutates_any(&p.expression, names),
+        Expression::BinaryExpression(b) => {
+            ast_expr_mutates_any(&b.left, names) || ast_expr_mutates_any(&b.right, names)
+        }
+        Expression::LogicalExpression(l) => {
+            ast_expr_mutates_any(&l.left, names) || ast_expr_mutates_any(&l.right, names)
+        }
+        Expression::ConditionalExpression(c) => {
+            ast_expr_mutates_any(&c.test, names)
+                || ast_expr_mutates_any(&c.consequent, names)
+                || ast_expr_mutates_any(&c.alternate, names)
+        }
+        _ => false,
+    }
 }

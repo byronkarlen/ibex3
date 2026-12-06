@@ -355,7 +355,7 @@ pub fn check_embeddable_module(module: &Module, report: &CertReport) -> Result<(
                 f.name
             ));
         }
-        if !matches!(f.ret_ty, Ty::Void | Ty::Bool | Ty::I32 | Ty::U32 | Ty::F64) {
+        if !matches!(f.ret_ty, Ty::Void | Ty::Bool | Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64) {
             return Err(format!(
                 "IBX1021: exported function `{}` must return a scalar or void in embeddable library mode",
                 f.name

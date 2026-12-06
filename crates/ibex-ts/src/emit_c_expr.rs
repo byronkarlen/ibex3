@@ -62,7 +62,14 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
             right,
             unchecked,
         } => {
-            (!*unchecked && matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedImod))
+            (!*unchecked
+                && matches!(
+                    op,
+                    IntDivOp::CheckedIdiv
+                        | IntDivOp::CheckedImod
+                        | IntDivOp::CheckedI53Div
+                        | IntDivOp::CheckedI53Mod
+                ))
                 || expr_may_trap_or_call(left)
                 || expr_may_trap_or_call(right)
         }
@@ -221,20 +228,26 @@ impl<'a> FnCEmitter<'a> {
                 let l = self.eval_expr_for_lhs(left, &[right]);
                 let r = self.eval_expr(right);
                 match op {
-                    IntDivOp::CheckedIdiv | IntDivOp::CheckedImod => {
+                    IntDivOp::CheckedIdiv
+                    | IntDivOp::CheckedImod
+                    | IntDivOp::CheckedI53Div
+                    | IntDivOp::CheckedI53Mod => {
+                        let is_i53 = matches!(op, IntDivOp::CheckedI53Div | IntDivOp::CheckedI53Mod);
+                        let is_div = matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedI53Div);
                         if *unchecked && self.allow_unchecked() {
-                            let sym = if *op == IntDivOp::CheckedIdiv { "/" } else { "%" };
+                            let sym = if is_div { "/" } else { "%" };
                             format!("(({l}) {sym} ({r}))")
                         } else {
-                            let helper = if *op == IntDivOp::CheckedIdiv {
-                                "ibx_checked_i32_div"
-                            } else {
-                                "ibx_checked_i32_mod"
+                            let (cty, helper) = match (is_i53, is_div) {
+                                (false, true) => ("int32_t", "ibx_checked_i32_div"),
+                                (false, false) => ("int32_t", "ibx_checked_i32_mod"),
+                                (true, true) => ("int64_t", "ibx_checked_i53_div"),
+                                (true, false) => ("int64_t", "ibx_checked_i53_mod"),
                             };
                             let res = self.fresh("div");
                             let st = self.fresh("st");
                             self.write_indent();
-                            let _ = writeln!(self.out, "int32_t {res} = 0;");
+                            let _ = writeln!(self.out, "{cty} {res} = 0;");
                             self.write_indent();
                             let _ = writeln!(
                                 self.out,

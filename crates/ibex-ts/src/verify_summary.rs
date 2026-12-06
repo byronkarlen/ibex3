@@ -801,7 +801,14 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
             right,
             unchecked,
         } => {
-            (!*unchecked && matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedImod))
+            (!*unchecked
+                && matches!(
+                    op,
+                    IntDivOp::CheckedIdiv
+                        | IntDivOp::CheckedImod
+                        | IntDivOp::CheckedI53Div
+                        | IntDivOp::CheckedI53Mod
+                ))
                 || expr_has_direct_trap(left)
                 || expr_has_direct_trap(right)
         }

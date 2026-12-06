@@ -323,7 +323,7 @@ fn req_facets_list(r: CertReq) -> Vec<String> {
         (r.erased_ts_exact, "erased-ts-exact"),
         (r.trap_atomic, "trap-atomic"),
         (r.finite, "finite"),
-        (r.secret_ct_c, "secret-ct-c"),
+        (r.no_trap, "no-trap"),
     ] {
         if flag {
             v.push(name.to_owned());

@@ -172,3 +172,165 @@ export function dspNegSqrt(x: f64): f64 {
         .expect_err("Math.sqrt on possibly negative interval must fail @ibx:require(finite)");
     assert!(sqrt_err.iter().any(|d| d.code == "IBX2012"));
 }
+
+#[test]
+fn v070a_all_eight_panel_caught_soundness_and_parity_bugs() {
+    use std::process::Command;
+    use crate::{JsEmitOptions, check_embeddable_module, compile_c_to_binary, emit_js};
+
+    // Bug 1: Unknown `@ibx:require` token MUST fail with `IBX1043` (never silent drop!),
+    //        and JSDoc block comment between pragma and function MUST NOT detach pragma!
+    let typo_pragma = r#"
+// @ibx:require(no-aloc)
+export function f(x: i32): i32 { return x; }
+"#;
+    let err_typo = check_and_certify("typo_pragma.ibx.ts", typo_pragma, false).unwrap_err();
+    assert!(err_typo.iter().any(|d| d.code == "IBX1043"));
+
+    let jsdoc_pragma = r#"
+// @ibx:require(bounds-eliminated)
+/** JSDoc between pragma and function must not detach certification! */
+export function g(a: Int32Array, k: i32): i32 { return a[k]; }
+"#;
+    let err_jsdoc = check_and_certify("jsdoc_pragma.ibx.ts", jsdoc_pragma, false).unwrap_err();
+    assert!(
+        err_jsdoc.iter().any(|d| d.code == "IBX2002"),
+        "pragma before JSDoc must still enforce bounds-eliminated: {err_jsdoc:?}"
+    );
+
+    // Bug 2: Discriminated union `switch` fallthrough & non-final `default:` MUST be rejected!
+    let union_fallthrough = r#"
+type A = Value<{ readonly kind: 0; readonly x: i32 }>;
+type B = Value<{ readonly kind: 1; readonly y: f64 }>;
+type U = A | B;
+function badSwitch(u: U): i32 {
+  switch (u.kind) {
+    case 0:
+      let t: i32 = u.x;
+    case 1:
+      return i32(u.y);
+  }
+}
+"#;
+    let err_ft = check_and_certify("union_ft.ibx.ts", union_fallthrough, false).unwrap_err();
+    assert!(err_ft.iter().any(|d| d.code == "IBX1011"));
+
+    // Bug 3: `u32 >> u32` MUST type as `i32` (matching JS arithmetic shift) with 100% C/JS parity!
+    let u32_shr_src = r#"
+export function shrParity(x: u32, s: u32): i32 {
+  return x >> s;
+}
+function benchMain(): i32 {
+  return shrParity(u32(0xffffffff), u32(31));
+}
+"#;
+    let cm_shr = check_and_certify("u32_shr.ibx.ts", u32_shr_src, false).expect("check u32 >> u32");
+    let c_shr = emit_c(&cm_shr.module, &CEmitOptions { emit_main: true, ..Default::default() });
+    let bin = std::env::temp_dir().join(format!("ibx_7a_shr_{}", std::process::id()));
+    compile_c_to_binary(&c_shr, &bin, &CEmitOptions { emit_main: true, ..Default::default() })
+        .expect("compile shr");
+    let out_c = String::from_utf8_lossy(&Command::new(&bin).output().unwrap().stdout).trim().to_owned();
+    let _ = std::fs::remove_file(&bin);
+    let js_shr = emit_js(&cm_shr.module, &JsEmitOptions { esm_exports: false, emit_runner: true, ..Default::default() });
+    let jsp = std::env::temp_dir().join(format!("ibx_7a_shr_{}.mjs", std::process::id()));
+    std::fs::write(&jsp, &js_shr).unwrap();
+    let out_js = String::from_utf8_lossy(&Command::new("node").arg(&jsp).output().unwrap().stdout).trim().to_owned();
+    let _ = std::fs::remove_file(&jsp);
+    assert_eq!(out_c, "OK -1");
+    assert_eq!(out_js, "OK -1");
+
+    // Bug 4 + Bug 6: Fallback `for` with `continue` MUST execute update AND mutating limit
+    //                in `for (let i = 0; i < n; i++) { n = 0; }` MUST run once (matching JS)!
+    let for_sem_src = r#"
+export function forContinue(n: i32): i32 {
+  let sum: i32 = 0;
+  for (let i: i32 = 0; i < n; i = (i + 1) | 0) {
+    if ((i & 1) === 0) continue;
+    sum = (sum + i) | 0;
+  }
+  return sum;
+}
+export function forMutateLim(n: i32): i32 {
+  let count: i32 = 0;
+  for (let i: i32 = 0; i < n; i++) {
+    n = 0;
+    count = (count + 1) | 0;
+  }
+  return count;
+}
+function benchMain(): i32 {
+  return (forContinue(6) * 10 + forMutateLim(5)) | 0;
+}
+"#;
+    let cm_for = check_and_certify("for_sem.ibx.ts", for_sem_src, false).expect("check for sem");
+    let c_for = emit_c(&cm_for.module, &CEmitOptions { emit_main: true, ..Default::default() });
+    let bin2 = std::env::temp_dir().join(format!("ibx_7a_for_{}", std::process::id()));
+    compile_c_to_binary(&c_for, &bin2, &CEmitOptions { emit_main: true, ..Default::default() })
+        .expect("compile for");
+    let out_c2 = String::from_utf8_lossy(&Command::new(&bin2).output().unwrap().stdout).trim().to_owned();
+    let _ = std::fs::remove_file(&bin2);
+    let js_for = emit_js(&cm_for.module, &JsEmitOptions { esm_exports: false, emit_runner: true, ..Default::default() });
+    let jsp2 = std::env::temp_dir().join(format!("ibx_7a_for_{}.mjs", std::process::id()));
+    std::fs::write(&jsp2, &js_for).unwrap();
+    let out_js2 = String::from_utf8_lossy(&Command::new("node").arg(&jsp2).output().unwrap().stdout).trim().to_owned();
+    let _ = std::fs::remove_file(&jsp2);
+    // forContinue(6) = 1 + 3 + 5 = 9; forMutateLim(5) = 1 (matches JS!) => 91
+    assert_eq!(out_c2, "OK 91");
+    assert_eq!(out_js2, "OK 91");
+
+    // Bug 5: Read-only mode preserved through `type Input = In<Int32Array>` alias!
+    let alias_ro = r#"
+type Input = In<Int32Array>;
+export function badMutateAlias(a: Input): void {
+  a[0] = 42;
+}
+"#;
+    let err_alias = check_and_certify("alias_ro.ibx.ts", alias_ro, false).unwrap_err();
+    assert!(err_alias.iter().any(|d| d.code == "IBX1040"));
+
+    // Bug 7: Negative `i53` literals, `i53` exact division (`9007199254740991 / 2 === 4503599627370495`!),
+    //        and `check_embeddable_module` allowing `i53` returns!
+    let i53_src = r#"
+export function i53DivExact(a: i53, b: i53): i53 {
+  requires(b > 0);
+  const neg: i53 = -1;
+  return idiv(a, b) + neg - neg;
+}
+function benchMain(): i32 {
+  const q: i53 = i53DivExact(i53(9007199254740991), i53(2));
+  return q === i53(4503599627370495) ? 1 : 0;
+}
+"#;
+    let cm_i53 = check_and_certify("i53_full.ibx.ts", i53_src, false).expect("check i53 full");
+    check_embeddable_module(&cm_i53.module, &cm_i53.report)
+        .expect("embeddable module must allow i53 export return");
+    let c_i53 = emit_c(&cm_i53.module, &CEmitOptions { emit_main: true, contracts: ContractMode::Boundary, ..Default::default() });
+    let bin3 = std::env::temp_dir().join(format!("ibx_7a_i53_{}", std::process::id()));
+    compile_c_to_binary(&c_i53, &bin3, &CEmitOptions { emit_main: true, contracts: ContractMode::Boundary, ..Default::default() })
+        .expect("compile i53");
+    let out_c3 = String::from_utf8_lossy(&Command::new(&bin3).output().unwrap().stdout).trim().to_owned();
+    let _ = std::fs::remove_file(&bin3);
+    let js_i53 = emit_js(&cm_i53.module, &JsEmitOptions { esm_exports: false, emit_runner: true, contracts: ContractMode::Boundary, ..Default::default() });
+    let jsp3 = std::env::temp_dir().join(format!("ibx_7a_i53_{}.mjs", std::process::id()));
+    std::fs::write(&jsp3, &js_i53).unwrap();
+    let out_js3 = String::from_utf8_lossy(&Command::new("node").arg(&jsp3).output().unwrap().stdout).trim().to_owned();
+    let _ = std::fs::remove_file(&jsp3);
+    assert_eq!(out_c3, "OK 1");
+    assert_eq!(out_js3, "OK 1");
+
+    // Bug 8: Range-checked `*Table([...])` + duplicate function detection!
+    let bad_tbl = r#"
+const BAD: Uint8Array = u8Table([0, 256]);
+export function f(): i32 { return i32(BAD[0]); }
+"#;
+    let err_tbl = check_and_certify("bad_tbl.ibx.ts", bad_tbl, false).unwrap_err();
+    assert!(err_tbl.iter().any(|d| d.code == "IBX1003"));
+
+    let dup_fn = r#"
+function helper(): i32 { return 1; }
+function helper(): i32 { return 2; }
+export function run(): i32 { return helper(); }
+"#;
+    let err_dup = check_and_certify("dup_fn.ibx.ts", dup_fn, false).unwrap_err();
+    assert!(err_dup.iter().any(|d| d.code == "IBX1009"));
+}

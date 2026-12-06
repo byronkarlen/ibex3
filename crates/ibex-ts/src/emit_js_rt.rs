@@ -21,6 +21,8 @@ pub(crate) struct UsedHelpers {
     pub umod: bool,
     pub checked_idiv: bool,
     pub checked_imod: bool,
+    pub checked_i53_div: bool,
+    pub checked_i53_mod: bool,
     pub i53_check: bool,
     pub f64_total_cmp: bool,
     pub open_slab: bool,
@@ -58,6 +60,8 @@ impl UsedHelpers {
         self.trap
             || self.checked_idiv
             || self.checked_imod
+            || self.checked_i53_div
+            || self.checked_i53_mod
             || self.i53_check
             || self.check_disjoint
             || self.open_slab
@@ -111,6 +115,12 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     }
     if u.checked_imod {
         out.push_str("function __ibxCheckedImod(a, b) { if (b === 0) __ibxTrap(\"modulo by zero\"); if (a === -2147483648 && b === -1) __ibxTrap(\"signed modulo overflow\"); return (a % b) | 0; }\n");
+    }
+    if u.checked_i53_div {
+        out.push_str("function __ibxCheckedI53Div(a, b) { if (b === 0) __ibxTrap(\"division by zero\"); const q = (a - (a % b)) / b; return q === 0 ? 0 : q; }\n");
+    }
+    if u.checked_i53_mod {
+        out.push_str("function __ibxCheckedI53Mod(a, b) { if (b === 0) __ibxTrap(\"modulo by zero\"); const r = a % b; return r === 0 ? 0 : r; }\n");
     }
     if u.i53_check {
         out.push_str("function __ibxI53Check(x) { if (!Number.isFinite(x)) __ibxTrap(\"i53 overflow\"); const t = Math.trunc(x); if (t < -9007199254740991 || t > 9007199254740991) __ibxTrap(\"i53 overflow\"); return t === 0 ? 0 : t; }\n");

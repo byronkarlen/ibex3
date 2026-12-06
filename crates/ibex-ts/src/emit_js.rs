@@ -737,6 +737,14 @@ impl<'a> JsEmitter<'a> {
                         self.used.checked_imod = true;
                         "__ibxCheckedImod"
                     }
+                    IntDivOp::CheckedI53Div => {
+                        self.used.checked_i53_div = true;
+                        "__ibxCheckedI53Div"
+                    }
+                    IntDivOp::CheckedI53Mod => {
+                        self.used.checked_i53_mod = true;
+                        "__ibxCheckedI53Mod"
+                    }
                 };
                 let _ = write!(self.out, "{helper}(");
                 self.emit_expr(left);

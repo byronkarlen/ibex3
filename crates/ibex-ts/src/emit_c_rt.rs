@@ -141,6 +141,16 @@ IBX_INLINE uint32_t ibx_checked_i32_mod(int32_t a, int32_t b, int32_t *out, cons
     *out = a % b;
     return IBX_OK;
 }
+IBX_INLINE uint32_t ibx_checked_i53_div(int64_t a, int64_t b, int64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(b == 0)) IBX_RET_TRAP(IBX_TRAP_ARITH, "division by zero");
+    *out = a / b;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_i53_mod(int64_t a, int64_t b, int64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(b == 0)) IBX_RET_TRAP(IBX_TRAP_ARITH, "modulo by zero");
+    *out = a % b;
+    return IBX_OK;
+}
 IBX_INLINE uint32_t ibx_i53_check(int64_t v, int64_t *out, const char **ibx_msg) {
     if (IBX_UNLIKELY(v < IBX_I53_MIN || v > IBX_I53_MAX)) IBX_RET_TRAP(IBX_TRAP_ARITH, "i53 overflow");
     *out = v;
