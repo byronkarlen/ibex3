@@ -375,8 +375,9 @@ impl RootVisitor for VmRoots {
                 }
             }
         }
-        // 7. Pending exception.
+        // 7. Pending exception & last throw-site identity (GC-relocated for async/Promise errors).
         v.visit_value(&mut self.pending_exception);
+        v.visit_value(&mut self.last_throw_exc);
         // 8. Queued microtasks.
         for job in &mut self.microtasks {
             v.visit_value(&mut job.callback);

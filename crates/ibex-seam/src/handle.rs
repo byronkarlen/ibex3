@@ -49,6 +49,7 @@ impl core::fmt::Display for HandleError {
 
 impl std::error::Error for HandleError {}
 
+#[derive(Clone)]
 struct SlotEntry<T> {
     generation: u32,
     tag: u16,
@@ -59,6 +60,7 @@ struct SlotEntry<T> {
 /// Host-owned generational resource table fenced by `account_partition_epoch`.
 /// Calling [`HandleTable::bump_partition_epoch`] instantaneously invalidates every handle from the
 /// prior partition epoch and drops their underlying native resources.
+#[derive(Clone)]
 pub struct HandleTable<T> {
     entries: Vec<SlotEntry<T>>,
     free_list: Vec<u32>,
@@ -125,6 +127,34 @@ impl<T> HandleTable<T> {
                 account_partition_epoch: ep,
             }
         }
+    }
+
+    /// Iterate over all live `(OpaqueHandleId, &T)` entries in the current partition epoch.
+    pub fn iter_live(
+        &self,
+        expected_tag: Option<u16>,
+    ) -> impl Iterator<Item = (OpaqueHandleId, &T)> {
+        let ep = self.partition_epoch;
+        self.entries.iter().enumerate().filter_map(move |(idx, e)| {
+            let val = e.value.as_ref()?;
+            if e.partition_epoch != ep {
+                return None;
+            }
+            if let Some(want) = expected_tag
+                && e.tag != want
+            {
+                return None;
+            }
+            Some((
+                OpaqueHandleId {
+                    id: idx as u32,
+                    generation: e.generation,
+                    tag: e.tag,
+                    account_partition_epoch: ep,
+                },
+                val,
+            ))
+        })
     }
 
     fn validate_slot(
@@ -223,6 +253,46 @@ impl OpaqueHandleBrand {
             .shapes
             .new_root_shape_with_reserved(4, SHAPE_FLAG_FROZEN | SHAPE_FLAG_IMMUTABLE_PROTO);
         Self { shape_id }
+    }
+
+    /// Recover an authentic [`OpaqueHandleBrand`] from a private host-rooted frozen sentinel
+    /// minted by [`mint_opaque_handle_js`] (e.g., after `RealmTemplate` or `IBS0` snapshot
+    /// restore), verifying every unforgeable opaque-handle shape invariant so no guest-created
+    /// object can ever be promoted to a brand.
+    ///
+    /// @ref LLP 0016.004#21-unforgeable-artifactref--brand-sentinel-recovery-cratesibex-seamsrchandlers-cratesibex-agentsrcartifactsrs — sentinel brand recovery
+    pub fn recover_from_sentinel(vm: &Vm, sentinel: Value) -> Result<Self, HandleError> {
+        let Some(ptr) = sentinel.as_ptr().filter(|_| sentinel.is_object()) else {
+            return Err(HandleError::InvalidHandle);
+        };
+        if ptr.is_null() {
+            return Err(HandleError::InvalidHandle);
+        }
+        let raw = vm.heap.ptr_to_raw(ptr);
+        let obj = unsafe { &*(raw as *const ObjectCell) };
+        let req_obj_flags = FLAG_FROZEN | FLAG_IMMUTABLE_PROTO;
+        if obj.header.kind() != Some(CellKind::Object)
+            || (obj.header.flags() & req_obj_flags) != req_obj_flags
+            || obj.header.aux() != 4
+            || !obj.proto.is_null()
+            || !obj.overflow.is_null()
+        {
+            return Err(HandleError::InvalidHandle);
+        }
+        let shape_id = obj.header.extra;
+        if shape_id == 0 || (shape_id as usize) >= vm.shapes.len() {
+            return Err(HandleError::InvalidHandle);
+        }
+        let shape = vm.shapes.get(shape_id);
+        let req_shape_flags = SHAPE_FLAG_FROZEN | SHAPE_FLAG_IMMUTABLE_PROTO;
+        if shape.parent != 0
+            || shape.key != u32::MAX
+            || shape.prop_count != 4
+            || (shape.flags & req_shape_flags) != req_shape_flags
+        {
+            return Err(HandleError::InvalidHandle);
+        }
+        Ok(Self { shape_id })
     }
 
     #[inline]

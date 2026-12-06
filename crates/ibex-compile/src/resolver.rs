@@ -226,8 +226,20 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         while let Some((from_id, span_start, spec)) = self.pending_dynamic.pop() {
             let importer_id = self.nodes[from_id].id.clone();
             let importer_pkg = self.nodes[from_id].package_id.clone();
-            let line_index = LineIndex::new(self.nodes[from_id].source);
+            let line_index = if from_id == entry {
+                LineIndex::with_line_offset(self.nodes[from_id].source, self.opts.line_offset)
+            } else {
+                LineIndex::new(self.nodes[from_id].source)
+            };
             let (line, col) = line_index.line_col(span_start);
+            let raw_src = if from_id == entry {
+                self.opts
+                    .raw_source_for_diagnostics
+                    .as_deref()
+                    .unwrap_or(self.nodes[from_id].source)
+            } else {
+                self.nodes[from_id].source
+            };
             let target = resolver
                 .resolve(ResolveRequest {
                     specifier: &spec,
@@ -235,7 +247,22 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     importer_package: Some(&importer_pkg),
                     import_kind: ImportKind::DynamicImport,
                 })
-                .map_err(|e| CompileError::new(format!("{importer_id}:{line}:{col}: {e}")))?;
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    CompileError::with_diagnostics(
+                        format!("{importer_id}:{line}:{col}: {msg}"),
+                        vec![crate::CompileDiagnostic {
+                            file: importer_id.clone(),
+                            line,
+                            col,
+                            end_line: None,
+                            end_col: None,
+                            code: "E_RESOLVE".to_owned(),
+                            message: msg,
+                            source_line: crate::limits::extract_source_line(raw_src, line),
+                        }],
+                    )
+                })?;
             let target_id = self.load_resolved(
                 target,
                 Some((&importer_id, &importer_pkg, &spec)),
@@ -397,7 +424,20 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             base
         };
 
-        crate::limits::check_source_limits(source, &resolved.id, &self.opts.limits)?;
+        let is_entry = importer.is_none();
+        let entry_line_offset = if is_entry { self.opts.line_offset } else { 0 };
+        let entry_raw_source = if is_entry {
+            self.opts.raw_source_for_diagnostics.as_deref()
+        } else {
+            None
+        };
+        crate::limits::check_source_limits_with_offset(
+            source,
+            &resolved.id,
+            &self.opts.limits,
+            entry_line_offset,
+            entry_raw_source,
+        )?;
         let parsed = Parser::new(self.allocator, source, ty)
             .with_options(ParseOptions {
                 allow_return_outside_function: is_cjs,
@@ -405,11 +445,13 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             })
             .parse();
         if !parsed.diagnostics.is_empty() {
-            let diags = crate::limits::oxc_diagnostics_to_structured(
+            let diags = crate::limits::oxc_diagnostics_to_structured_with_offset(
                 source,
                 &resolved.id,
                 "E_SYNTAX",
                 &parsed.diagnostics,
+                entry_line_offset,
+                entry_raw_source,
             );
             return Err(CompileError::with_diagnostics(
                 format!(
@@ -431,11 +473,13 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             .with_check_syntax_error(true)
             .build(program);
         if !built.diagnostics.is_empty() {
-            let diags = crate::limits::oxc_diagnostics_to_structured(
+            let diags = crate::limits::oxc_diagnostics_to_structured_with_offset(
                 source,
                 &resolved.id,
                 "E_SEMANTIC",
                 &built.diagnostics,
+                entry_line_offset,
+                entry_raw_source,
             );
             return Err(CompileError::with_diagnostics(
                 format!(
@@ -451,14 +495,16 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 diags,
             ));
         }
-        crate::limits::check_semantic_ast_depth(
+        crate::limits::check_semantic_ast_depth_with_offset(
             source,
             &resolved.id,
             &built.semantic,
             &self.opts.limits,
+            entry_line_offset,
+            entry_raw_source,
         )?;
 
-        let line_index = LineIndex::new(source);
+        let line_index = LineIndex::with_line_offset(source, entry_line_offset);
         if let Some(policy) = &self.opts.admit_policy {
             let eff_policy = if resolved.id.contains("node_modules") {
                 policy.with_origin(ModuleOrigin::NodeModules)
@@ -559,7 +605,25 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         importer_package: Some(&resolved.package_id),
                         import_kind: ImportKind::CjsRequire,
                     })
-                    .map_err(|e| CompileError::new(format!("{}:{l}:{c}: {e}", resolved.id)))?;
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        CompileError::with_diagnostics(
+                            format!("{}:{l}:{c}: {msg}", resolved.id),
+                            vec![crate::CompileDiagnostic {
+                                file: resolved.id.clone(),
+                                line: l,
+                                col: c,
+                                end_line: None,
+                                end_col: None,
+                                code: "E_RESOLVE".to_owned(),
+                                message: msg,
+                                source_line: crate::limits::extract_source_line(
+                                    entry_raw_source.unwrap_or(source),
+                                    l,
+                                ),
+                            }],
+                        )
+                    })?;
                 let dep_id = self.load_resolved(
                     target,
                     Some((&resolved.id, &resolved.package_id, &spec)),
@@ -603,7 +667,24 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         Err(e) => {
                             self.visiting_esm.remove(&resolved.id);
                             self.visiting_tla.pop();
-                            return Err(CompileError::new(format!("{}:{l}:{c}: {e}", resolved.id)));
+                            let msg = e.to_string();
+                            // @ref LLP 0016.001#24-in-memory-virtual-module-workspace-cratesibex-agentsrcworkspacers-cratesibex-compilesrcresolverrs — E_RESOLVE diagnostic
+                            return Err(CompileError::with_diagnostics(
+                                format!("{}:{l}:{c}: {msg}", resolved.id),
+                                vec![crate::CompileDiagnostic {
+                                    file: resolved.id.clone(),
+                                    line: l,
+                                    col: c,
+                                    end_line: None,
+                                    end_col: None,
+                                    code: "E_RESOLVE".to_owned(),
+                                    message: msg,
+                                    source_line: crate::limits::extract_source_line(
+                                        entry_raw_source.unwrap_or(source),
+                                        l,
+                                    ),
+                                }],
+                            ));
                         }
                     };
                     let dep_id = match self.load_resolved(
@@ -871,8 +952,20 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         .then_some(self.opts.source_map.as_deref())
                         .flatten()
                         .and_then(crate::sourcemap::SourceMapV3::parse)
-                        .or_else(|| crate::sourcemap::SourceMapV3::from_source_inline(node.source));
-                    let line_index = LineIndex::with_source_map(node.source, sm);
+                        .or_else(|| {
+                            if mod_idx == new_entry && self.opts.line_offset != 0 {
+                                None
+                            } else {
+                                crate::sourcemap::SourceMapV3::from_source_inline(node.source)
+                            }
+                        });
+                    let line_offset = if mod_idx == new_entry {
+                        self.opts.line_offset
+                    } else {
+                        0
+                    };
+                    let line_index =
+                        LineIndex::with_source_map_and_offset(node.source, sm, line_offset);
                     let analysis = analyses[mod_idx].as_ref().unwrap();
                     for (local_id, unit) in analysis.functions.iter().enumerate() {
                         self.opts.check_cancelled(CancelPoint::Lower)?;

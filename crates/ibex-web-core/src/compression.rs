@@ -63,6 +63,8 @@ fn comp_mod_id(vm: &mut Vm) -> u16 {
 
 /// Heap-bounded output sink for `flate2` encoders/decoders so decompression bombs abort inside
 /// `write()` before exceeding the VM's remaining `max_heap_bytes` budget.
+///
+/// @ref LLP 0016.001#21-fuel-bounded-interruptible-web-core-natives-cratesibex-web-coresrc — BoundedWriter zip-bomb guard
 struct BoundedVecWriter {
     buf: Vec<u8>,
     limit: usize,
@@ -233,7 +235,7 @@ fn read_buffer_bytes(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
             if is_typed_array_detached(vm, ta) {
                 return Err("Cannot process detached ArrayBufferView");
             }
-            let len = ta.byte_len as usize;
+            let len = ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta);
             if len == 0 {
                 return Ok(Vec::new());
             }
@@ -319,38 +321,54 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         OP_COMP_WRITE => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
             let bytes = read_buffer_bytes(vm, arg(1)).map_err(|m| vm.make_type_error(m))?;
-            if vm.charge_runtime_fuel((bytes.len() as u64 / 64).max(1)).is_err() {
-                return Err(Value::UNDEFINED);
+            if bytes.is_empty() {
+                return alloc_u8_array(vm, Vec::new());
             }
-            let limit = remaining_heap_budget(vm);
-            let res = {
-                let tbl = vm_codecs(vm);
-                let mut st = tbl.0.lock().unwrap();
-                match st.codecs.get_mut(&id) {
-                    Some(codec) => codec.write_chunk(&bytes, limit),
-                    None => Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "stream is closed",
-                    )),
-                }
-            };
-            match res {
-                Ok(out) => {
-                    if vm.charge_runtime_fuel((out.len() as u64 / 64).max(1)).is_err() {
-                        let _ = remove_codec(vm, id);
-                        return Err(Value::UNDEFINED);
-                    }
-                    alloc_u8_array(vm, out)
-                }
-                Err(e) => {
+            // Process input in bounded 16 KiB slices, metering fuel & remaining heap headroom
+            // incrementally so a single call cannot expand a zip bomb before fuel/OOM aborts!
+            const SLICE_BYTES: usize = 16 * 1024;
+            let max_total = remaining_heap_budget(vm);
+            let mut out = Vec::new();
+            for slice in bytes.chunks(SLICE_BYTES) {
+                if vm.charge_runtime_fuel((slice.len() / 16).max(1) as u64).is_err() {
                     let _ = remove_codec(vm, id);
-                    if e.kind() == io::ErrorKind::OutOfMemory {
-                        Err(vm.make_range_error(&format!("Compression stream error: {e}")))
-                    } else {
-                        Err(vm.make_type_error(&format!("Compression stream error: {e}")))
+                    return Err(Value::UNDEFINED);
+                }
+                let remaining = max_total.saturating_sub(out.len());
+                if remaining == 0 {
+                    let _ = remove_codec(vm, id);
+                    return Err(vm.make_range_error("Compression stream error: out of memory"));
+                }
+                let res = {
+                    let tbl = vm_codecs(vm);
+                    let mut st = tbl.0.lock().unwrap();
+                    match st.codecs.get_mut(&id) {
+                        Some(codec) => codec.write_chunk(slice, remaining),
+                        None => Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "stream is closed",
+                        )),
+                    }
+                };
+                match res {
+                    Ok(chunk_out) => {
+                        if vm.charge_runtime_fuel((chunk_out.len() / 16) as u64).is_err() {
+                            let _ = remove_codec(vm, id);
+                            return Err(Value::UNDEFINED);
+                        }
+                        out.extend_from_slice(&chunk_out);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                        let _ = remove_codec(vm, id);
+                        return Err(vm.make_range_error(&format!("Compression stream error: {e}")));
+                    }
+                    Err(e) => {
+                        let _ = remove_codec(vm, id);
+                        return Err(vm.make_type_error(&format!("Compression stream error: {e}")));
                     }
                 }
             }
+            alloc_u8_array(vm, out)
         }
         OP_COMP_FINISH => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
@@ -362,14 +380,16 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 return Err(vm.make_type_error("Compression stream is already closed"));
             };
             match codec.finish(limit) {
-                Ok(out) => alloc_u8_array(vm, out),
-                Err(e) => {
-                    if e.kind() == io::ErrorKind::OutOfMemory {
-                        Err(vm.make_range_error(&format!("Compression stream error: {e}")))
-                    } else {
-                        Err(vm.make_type_error(&format!("Compression stream error: {e}")))
+                Ok(out) => {
+                    if vm.charge_runtime_fuel((out.len() / 16).max(1) as u64).is_err() {
+                        return Err(Value::UNDEFINED);
                     }
+                    alloc_u8_array(vm, out)
                 }
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                    Err(vm.make_range_error(&format!("Compression stream error: {e}")))
+                }
+                Err(e) => Err(vm.make_type_error(&format!("Compression stream error: {e}"))),
             }
         }
         OP_COMP_ABORT => {

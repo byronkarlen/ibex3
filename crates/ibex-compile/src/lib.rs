@@ -93,6 +93,15 @@ pub struct CompileOptions {
     ///
     /// @ref LLP 0014.000#26-structured-compilediagnostic--hostile-input-compilelimits — CompileLimits on CompileOptions
     pub limits: CompileLimits,
+    /// Optional line-number offset subtracted from 1-based lines of the **entry module only**
+    /// (used when a host wraps an agent snippet with a synthetic line-0 header so user line 1
+    /// has zero column shift and exact diagnostics/stack frames). Never applied to imported modules.
+    ///
+    /// @ref LLP 0016.000#22-entry-only-compileoptionsline_offset-cratesibex-compilesrclibrsdebug_inforslimitsrsresolverrs — CompileOptions::line_offset
+    pub line_offset: i32,
+    /// Optional original unwrapped user source text for the entry module only, used when
+    /// extracting `CompileDiagnostic::source_line` so synthetic wrappers never leak into diagnostics.
+    pub raw_source_for_diagnostics: Option<String>,
     /// Called at every poll of `cancel`, before the flag is read, so a test can set the flag
     /// at a chosen point once compilation is under way.
     #[cfg(test)]
@@ -153,6 +162,8 @@ impl Default for CompileOptions {
             source_map: None,
             cancel: None,
             limits: CompileLimits::default(),
+            line_offset: 0,
+            raw_source_for_diagnostics: None,
             #[cfg(test)]
             poll_hook: None,
         }
@@ -181,14 +192,14 @@ pub struct CompileError {
 }
 
 impl CompileError {
-    pub(crate) fn new(message: impl Into<String>) -> Self {
+    pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             diagnostics: Vec::new(),
         }
     }
 
-    pub(crate) fn with_diagnostics(
+    pub fn with_diagnostics(
         message: impl Into<String>,
         diagnostics: Vec<CompileDiagnostic>,
     ) -> Self {
@@ -249,7 +260,13 @@ pub fn compile_file_with_exports(
 
 fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
     opts.check_cancelled(CancelPoint::Entry)?;
-    limits::check_source_limits(source, &opts.filename, &opts.limits)?;
+    limits::check_source_limits_with_offset(
+        source,
+        &opts.filename,
+        &opts.limits,
+        opts.line_offset,
+        opts.raw_source_for_diagnostics.as_deref(),
+    )?;
     if matches!(opts.jsx_runtime, JsxRuntime::Automatic { .. }) {
         return Err(CompileError::new(
             "automatic JSX runtime requires compile_with_resolver to resolve '<import_source>/jsx-runtime'",
@@ -267,11 +284,13 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
     if !parsed.diagnostics.is_empty() {
-        let diags = limits::oxc_diagnostics_to_structured(
+        let diags = limits::oxc_diagnostics_to_structured_with_offset(
             source,
             &opts.filename,
             "E_SYNTAX",
             &parsed.diagnostics,
+            opts.line_offset,
+            opts.raw_source_for_diagnostics.as_deref(),
         );
         let msg = parsed
             .diagnostics
@@ -287,11 +306,13 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
         .with_check_syntax_error(true)
         .build(&program);
     if !semantic.diagnostics.is_empty() {
-        let diags = limits::oxc_diagnostics_to_structured(
+        let diags = limits::oxc_diagnostics_to_structured_with_offset(
             source,
             &opts.filename,
             "E_SEMANTIC",
             &semantic.diagnostics,
+            opts.line_offset,
+            opts.raw_source_for_diagnostics.as_deref(),
         );
         let msg = semantic
             .diagnostics
@@ -301,9 +322,16 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
             .join("\n");
         return Err(CompileError::with_diagnostics(msg, diags));
     }
-    limits::check_semantic_ast_depth(source, &opts.filename, &semantic.semantic, &opts.limits)?;
+    limits::check_semantic_ast_depth_with_offset(
+        source,
+        &opts.filename,
+        &semantic.semantic,
+        &opts.limits,
+        opts.line_offset,
+        opts.raw_source_for_diagnostics.as_deref(),
+    )?;
     if let Some(policy) = &opts.admit_policy {
-        let line_index = debug_info::LineIndex::new(source);
+        let line_index = debug_info::LineIndex::with_line_offset(source, opts.line_offset);
         let report = admit::check_program(
             &program,
             &semantic.semantic,
@@ -319,7 +347,15 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
         .source_map
         .as_deref()
         .and_then(sourcemap::SourceMapV3::parse)
-        .or_else(|| sourcemap::SourceMapV3::from_source_inline(source));
+        .or_else(|| {
+            // Do not allow untrusted wrapped host snippets (`line_offset != 0`) to forge
+            // stack-frame file/line numbers via inline `//# sourceMappingURL=data:...`!
+            if opts.line_offset == 0 {
+                sourcemap::SourceMapV3::from_source_inline(source)
+            } else {
+                None
+            }
+        });
     compile_parsed_with_options(
         source,
         &program,
@@ -359,7 +395,8 @@ pub(crate) fn compile_parsed_with_options<'a>(
     opts: &CompileOptions,
 ) -> Result<Vec<u8>> {
     opts.check_cancelled(CancelPoint::Entry)?;
-    let line_index = debug_info::LineIndex::with_source_map(source, source_map);
+    let line_index =
+        debug_info::LineIndex::with_source_map_and_offset(source, source_map, opts.line_offset);
     let analysis = scope::Analysis::new_single(program, semantic, module_url)?;
     limits::check_function_count(filename, analysis.functions.len(), &opts.limits)?;
     let mut module = ModuleBuilder::new();

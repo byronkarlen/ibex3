@@ -189,7 +189,9 @@ impl Vm {
         self.state.status = DISPATCH_BUDGET;
         self.state.fuel_budget_left = 0;
         self.state.fuel_slice_granted = 0;
-        if self.last_stop_context.is_none() {
+        if self.last_stop_context.is_none()
+            && self.last_pause_reason != Some(crate::interrupt::PauseReason::Interrupt)
+        {
             let reason = self.classify_budget_stop_reason();
             self.record_stop_context(reason);
         }
@@ -688,7 +690,7 @@ impl Vm {
                         DISPATCH_THROW => {
                             let exc = self.state.exception;
                             if self.last_throw_frames.is_empty()
-                                || self.last_throw_exc_bits != exc.raw()
+                                || self.roots.last_throw_exc.raw() != exc.raw()
                             {
                                 self.capture_throw_frames(exc);
                             }
@@ -875,6 +877,21 @@ impl Vm {
             self.set_fuel_budget(u64::MAX);
         }
         self.reset_paused_frames();
+    }
+
+    /// Abandon a stepped paused turn cleanly (recording a [`crate::diagnostics::StopContext`]
+    /// with live JS frames if none was recorded yet, purging pending microtasks, and resetting
+    /// paused frames and drain handle roots back to `TURN_IDLE`).
+    ///
+    /// @ref LLP 0016.005#22-live-approval-gates--stepped-interrupthandlepause-cratesibex-agentsrcapprovalrs-srcdriverrs — clean stepped pause teardown
+    pub fn abandon_paused_turn(&mut self, reason: Option<crate::diagnostics::StopReason>) {
+        if let Some(r) = reason
+            && self.last_stop_context.is_none()
+        {
+            self.record_stop_context(r);
+        }
+        self.roots.microtasks.clear();
+        self.clear_paused_turn();
     }
 
     #[inline]

@@ -104,6 +104,7 @@ pub struct VmRoots {
     pub mod_strings: Vec<Vec<HeapPtr32>>,
     pub obj_tmpl_slots: Vec<Vec<Box<[SmallValue]>>>,
     pub pending_exception: Value,
+    pub(crate) last_throw_exc: Value,
     pub microtasks: VecDeque<MicrotaskJob>,
     pub bound_callbacks: Vec<BoundCallback>,
     /// O(1) running host-heap byte footprint of `BoundCallback::BoundFn::preset_args` (`T2` aux budget).
@@ -231,7 +232,6 @@ pub struct Vm {
     pub(crate) allow_pause_active: bool,
     pub(crate) last_pause_reason: Option<crate::interrupt::PauseReason>,
     pub(crate) last_throw_frames: Vec<crate::inspect_hooks::RawFrame>,
-    pub(crate) last_throw_exc_bits: u64,
     pub(crate) last_stop_context: Option<crate::diagnostics::StopContext>,
     pub(crate) unhandled_rejections_overflow: usize,
     pub console_state: crate::console::ConsoleState,
@@ -354,6 +354,7 @@ impl Vm {
                 mod_strings: Vec::new(),
                 obj_tmpl_slots: Vec::new(),
                 pending_exception: Value::UNDEFINED,
+                last_throw_exc: Value::UNDEFINED,
                 microtasks: VecDeque::new(),
                 bound_callbacks: Vec::new(),
                 bound_preset_bytes: 0,
@@ -464,7 +465,6 @@ impl Vm {
             allow_pause_active: false,
             last_pause_reason: None,
             last_throw_frames: Vec::new(),
-            last_throw_exc_bits: 0,
             last_stop_context: None,
             unhandled_rejections_overflow: 0,
             console_state: crate::console::ConsoleState::default(),
@@ -1443,7 +1443,7 @@ impl Vm {
 
         if status == DISPATCH_THROW
             && (self.last_throw_frames.is_empty()
-                || self.last_throw_exc_bits != self.state.exception.raw())
+                || self.roots.last_throw_exc.raw() != self.state.exception.raw())
         {
             let exc = self.state.exception;
             self.capture_throw_frames(exc);

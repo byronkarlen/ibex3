@@ -8,7 +8,8 @@
 //!
 //! @ref LLP 0014.003#23-lossless-async-event-complete-replaybundle-cratesibex-agentsrcreplayrs — ReplayValue, ReplayEvent & ReplayBundle
 
-use crate::json::{JsonValue, json_to_js};
+use crate::json::{JsonValue, base64_decode, base64_encode, json_to_js};
+use crate::tools::EffectClass;
 use ibex_heap::{ArrayBufferCell, BigIntCell, CellHeader, CellKind, ObjectCell, TypedArrayCell};
 use ibex_seam::direct::{
     alloc_uint8_array_from_bytes, new_plain_array, new_plain_object, push_plain_array,
@@ -23,7 +24,7 @@ use ibex_vm::shape::{PROP_ACCESSOR, PROP_ENUMERABLE};
 use ibex_vm::string::heap_string_to_rust;
 use std::collections::{BTreeMap, HashSet};
 
-pub const REPLAY_FORMAT_VERSION: u32 = 1;
+pub const REPLAY_FORMAT_VERSION: u32 = 2;
 const MAX_REPLAY_DEPTH: usize = 64;
 const MAX_REPLAY_NODES: usize = 65_536;
 const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024;
@@ -517,61 +518,323 @@ impl ReplayValue {
     }
 }
 
-/// Every non-deterministic host boundary event recorded during a turn.
+/// Lossless typed tool outcome payload stored in causal replay journals and `EffectLedger`
+/// receipts (`LLP 0016.002` & `LLP 0016.004`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayPayload {
+    Value(ReplayValue),
+    Bytes(Vec<u8>),
+    Artifact {
+        sha256: String,
+        byte_len: usize,
+        media_type: String,
+        label: Option<String>,
+        taint_mask: u64,
+        guest_readable: bool,
+    },
+}
+
+impl ReplayPayload {
+    pub fn from_json(j: &JsonValue) -> Self {
+        Self::Value(ReplayValue::from_json(j))
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        match self {
+            Self::Value(rv) => JsonValue::object([
+                ("kind", JsonValue::String("value".into())),
+                ("v", rv.to_json_tagged()),
+            ]),
+            Self::Bytes(b) => JsonValue::object([
+                ("kind", JsonValue::String("bytes".into())),
+                ("b64", JsonValue::String(base64_encode(b))),
+            ]),
+            Self::Artifact {
+                sha256,
+                byte_len,
+                media_type,
+                label,
+                taint_mask,
+                guest_readable,
+            } => {
+                let mut map = BTreeMap::new();
+                map.insert("kind".into(), JsonValue::String("artifact".into()));
+                map.insert("sha256".into(), JsonValue::String(sha256.clone()));
+                map.insert("byteLen".into(), JsonValue::Number(*byte_len as f64));
+                map.insert("mediaType".into(), JsonValue::String(media_type.clone()));
+                if let Some(lbl) = label {
+                    map.insert("label".into(), JsonValue::String(lbl.clone()));
+                }
+                map.insert("taintMaskHex".into(), JsonValue::String(format!("0x{taint_mask:x}")));
+                map.insert("guestReadable".into(), JsonValue::Bool(*guest_readable));
+                JsonValue::Object(map)
+            }
+        }
+    }
+
+    pub fn from_json_tagged(j: &JsonValue) -> Result<Self, String> {
+        let kind = j
+            .get("kind")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing ReplayPayload kind")?;
+        match kind {
+            "value" => Ok(Self::Value(ReplayValue::from_json_tagged(
+                j.get("v").ok_or("missing ReplayPayload v")?,
+            )?)),
+            "bytes" => {
+                let b64 = j
+                    .get("b64")
+                    .and_then(JsonValue::as_str)
+                    .ok_or("missing ReplayPayload b64")?;
+                Ok(Self::Bytes(base64_decode(b64, 16 * 1024 * 1024)?))
+            }
+            "artifact" => {
+                let sha256 = j
+                    .get("sha256")
+                    .and_then(JsonValue::as_str)
+                    .ok_or("missing artifact sha256")?
+                    .to_owned();
+                let byte_len = j
+                    .get("byteLen")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as usize;
+                let media_type = j
+                    .get("mediaType")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("application/octet-stream")
+                    .to_owned();
+                let label = j
+                    .get("label")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned);
+                let taint_mask = parse_hex_u64(
+                    j.get("taintMaskHex")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("0x0"),
+                )?;
+                let guest_readable = j
+                    .get("guestReadable")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true);
+                Ok(Self::Artifact {
+                    sha256,
+                    byte_len,
+                    media_type,
+                    label,
+                    taint_mask,
+                    guest_readable,
+                })
+            }
+            other => Err(format!("unknown ReplayPayload kind '{other}'")),
+        }
+    }
+}
+
+/// Every non-deterministic host boundary event recorded in causal `(seq, at_tick)` order (`LLP 0016.002`).
+///
+/// @ref LLP 0016.002#22-causal-event-journal-replay-v2-cratesibex-agentsrcreplayrs-srcreplay_execrs — causal ReplayEvent v2
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplayEvent {
-    ClockRead { now_ms: i64 },
-    RngDraw { word: u64 },
-    TimerFire { timer_id: u32, fired_at_ms: i64 },
-    CapInvoke { seq: u64, tool: String, args: ReplayValue },
-    SyncCapReturn { seq: u64, ok: bool, value: ReplayValue },
-    PromiseSettle { seq: u64, fulfilled: bool, value: ReplayValue },
-    StopAtFuel { fuel_spent: u64, reason: String },
+    RngDraw {
+        seq: u64,
+        at_tick: u64,
+        word: u64,
+    },
+    TimerFire {
+        seq: u64,
+        at_tick: u64,
+        timer_id: u32,
+        fired_at_ms: i64,
+    },
+    CapInvoke {
+        seq: u64,
+        at_tick: u64,
+        call_seq: u64,
+        tool: String,
+        requested_args_sha256: String,
+        effect_class: EffectClass,
+        is_async: bool,
+    },
+    ApprovalDecision {
+        seq: u64,
+        at_tick: u64,
+        call_seq: u64,
+        approved: bool,
+        requested_args_sha256: String,
+        effective_args_sha256: String,
+        reason: Option<String>,
+    },
+    SyncCapReturn {
+        seq: u64,
+        at_tick: u64,
+        call_seq: u64,
+        ok: bool,
+        payload: ReplayPayload,
+        error: Option<String>,
+        cap_denied_reason: Option<String>,
+        taint_bits: u64,
+    },
+    PromiseSettle {
+        seq: u64,
+        at_tick: u64,
+        call_seq: u64,
+        fulfilled: bool,
+        payload: ReplayPayload,
+        error: Option<String>,
+        cap_denied_reason: Option<String>,
+        taint_bits: u64,
+    },
+    StopAtFuel {
+        seq: u64,
+        at_tick: u64,
+        fuel_spent: u64,
+        reason: String,
+    },
 }
 
 impl ReplayEvent {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::RngDraw { seq, .. }
+            | Self::TimerFire { seq, .. }
+            | Self::CapInvoke { seq, .. }
+            | Self::ApprovalDecision { seq, .. }
+            | Self::SyncCapReturn { seq, .. }
+            | Self::PromiseSettle { seq, .. }
+            | Self::StopAtFuel { seq, .. } => *seq,
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         match self {
-            Self::ClockRead { now_ms } => JsonValue::object([
-                ("kind", JsonValue::String("clock".into())),
-                ("nowMs", JsonValue::Number(*now_ms as f64)),
-            ]),
-            Self::RngDraw { word } => JsonValue::object([
+            Self::RngDraw { seq, at_tick, word } => JsonValue::object([
                 ("kind", JsonValue::String("rng".into())),
+                ("seq", JsonValue::Number(*seq as f64)),
+                ("atTick", JsonValue::Number(*at_tick as f64)),
                 ("word", JsonValue::String(format!("{word:016x}"))),
             ]),
             Self::TimerFire {
+                seq,
+                at_tick,
                 timer_id,
                 fired_at_ms,
             } => JsonValue::object([
                 ("kind", JsonValue::String("timer".into())),
+                ("seq", JsonValue::Number(*seq as f64)),
+                ("atTick", JsonValue::Number(*at_tick as f64)),
                 ("timerId", JsonValue::Number(*timer_id as f64)),
                 ("firedAtMs", JsonValue::Number(*fired_at_ms as f64)),
             ]),
-            Self::CapInvoke { seq, tool, args } => JsonValue::object([
+            Self::CapInvoke {
+                seq,
+                at_tick,
+                call_seq,
+                tool,
+                requested_args_sha256,
+                effect_class,
+                is_async,
+            } => JsonValue::object([
                 ("kind", JsonValue::String("cap_invoke".into())),
                 ("seq", JsonValue::Number(*seq as f64)),
+                ("atTick", JsonValue::Number(*at_tick as f64)),
+                ("callSeq", JsonValue::Number(*call_seq as f64)),
                 ("tool", JsonValue::String(tool.clone())),
-                ("args", args.to_json_tagged()),
+                (
+                    "requestedArgsSha256",
+                    JsonValue::String(requested_args_sha256.clone()),
+                ),
+                ("effectClass", JsonValue::String(effect_class.as_str().into())),
+                ("isAsync", JsonValue::Bool(*is_async)),
             ]),
-            Self::SyncCapReturn { seq, ok, value } => JsonValue::object([
-                ("kind", JsonValue::String("sync_cap_return".into())),
-                ("seq", JsonValue::Number(*seq as f64)),
-                ("ok", JsonValue::Bool(*ok)),
-                ("value", value.to_json_tagged()),
-            ]),
+            Self::ApprovalDecision {
+                seq,
+                at_tick,
+                call_seq,
+                approved,
+                requested_args_sha256,
+                effective_args_sha256,
+                reason,
+            } => {
+                let mut m = BTreeMap::new();
+                m.insert("kind".into(), JsonValue::String("approval_decision".into()));
+                m.insert("seq".into(), JsonValue::Number(*seq as f64));
+                m.insert("atTick".into(), JsonValue::Number(*at_tick as f64));
+                m.insert("callSeq".into(), JsonValue::Number(*call_seq as f64));
+                m.insert("approved".into(), JsonValue::Bool(*approved));
+                m.insert(
+                    "requestedArgsSha256".into(),
+                    JsonValue::String(requested_args_sha256.clone()),
+                );
+                m.insert(
+                    "effectiveArgsSha256".into(),
+                    JsonValue::String(effective_args_sha256.clone()),
+                );
+                if let Some(r) = reason {
+                    m.insert("reason".into(), JsonValue::String(r.clone()));
+                }
+                JsonValue::Object(m)
+            }
+            Self::SyncCapReturn {
+                seq,
+                at_tick,
+                call_seq,
+                ok,
+                payload,
+                error,
+                cap_denied_reason,
+                taint_bits,
+            } => {
+                let mut m = BTreeMap::new();
+                m.insert("kind".into(), JsonValue::String("sync_cap_return".into()));
+                m.insert("seq".into(), JsonValue::Number(*seq as f64));
+                m.insert("atTick".into(), JsonValue::Number(*at_tick as f64));
+                m.insert("callSeq".into(), JsonValue::Number(*call_seq as f64));
+                m.insert("ok".into(), JsonValue::Bool(*ok));
+                m.insert("payload".into(), payload.to_json());
+                if let Some(e) = error {
+                    m.insert("error".into(), JsonValue::String(e.clone()));
+                }
+                if let Some(r) = cap_denied_reason {
+                    m.insert("capDeniedReason".into(), JsonValue::String(r.clone()));
+                }
+                m.insert("taintBitsHex".into(), JsonValue::String(format!("0x{taint_bits:x}")));
+                JsonValue::Object(m)
+            }
             Self::PromiseSettle {
                 seq,
+                at_tick,
+                call_seq,
                 fulfilled,
-                value,
+                payload,
+                error,
+                cap_denied_reason,
+                taint_bits,
+            } => {
+                let mut m = BTreeMap::new();
+                m.insert("kind".into(), JsonValue::String("promise_settle".into()));
+                m.insert("seq".into(), JsonValue::Number(*seq as f64));
+                m.insert("atTick".into(), JsonValue::Number(*at_tick as f64));
+                m.insert("callSeq".into(), JsonValue::Number(*call_seq as f64));
+                m.insert("fulfilled".into(), JsonValue::Bool(*fulfilled));
+                m.insert("payload".into(), payload.to_json());
+                if let Some(e) = error {
+                    m.insert("error".into(), JsonValue::String(e.clone()));
+                }
+                if let Some(r) = cap_denied_reason {
+                    m.insert("capDeniedReason".into(), JsonValue::String(r.clone()));
+                }
+                m.insert("taintBitsHex".into(), JsonValue::String(format!("0x{taint_bits:x}")));
+                JsonValue::Object(m)
+            }
+            Self::StopAtFuel {
+                seq,
+                at_tick,
+                fuel_spent,
+                reason,
             } => JsonValue::object([
-                ("kind", JsonValue::String("promise_settle".into())),
-                ("seq", JsonValue::Number(*seq as f64)),
-                ("fulfilled", JsonValue::Bool(*fulfilled)),
-                ("value", value.to_json_tagged()),
-            ]),
-            Self::StopAtFuel { fuel_spent, reason } => JsonValue::object([
                 ("kind", JsonValue::String("stop".into())),
+                ("seq", JsonValue::Number(*seq as f64)),
+                ("atTick", JsonValue::Number(*at_tick as f64)),
                 ("fuelSpent", JsonValue::Number(*fuel_spent as f64)),
                 ("reason", JsonValue::String(reason.clone())),
             ]),
@@ -583,22 +846,20 @@ impl ReplayEvent {
             .get("kind")
             .and_then(JsonValue::as_str)
             .ok_or("missing ReplayEvent kind")?;
+        let seq = j.get("seq").and_then(JsonValue::as_u64).unwrap_or(0);
+        let at_tick = j.get("atTick").and_then(JsonValue::as_u64).unwrap_or(0);
         match kind {
-            "clock" => Ok(Self::ClockRead {
-                now_ms: j
-                    .get("nowMs")
-                    .and_then(JsonValue::as_i64)
-                    .ok_or("missing clock nowMs")?,
-            }),
             "rng" => {
                 let hex = j
                     .get("word")
                     .and_then(JsonValue::as_str)
                     .ok_or("missing rng word")?;
                 let word = u64::from_str_radix(hex, 16).map_err(|_| "invalid rng hex")?;
-                Ok(Self::RngDraw { word })
+                Ok(Self::RngDraw { seq, at_tick, word })
             }
             "timer" => Ok(Self::TimerFire {
+                seq,
+                at_tick,
                 timer_id: j
                     .get("timerId")
                     .and_then(JsonValue::as_u64)
@@ -609,28 +870,105 @@ impl ReplayEvent {
                     .ok_or("missing firedAtMs")?,
             }),
             "cap_invoke" => Ok(Self::CapInvoke {
-                seq: j.get("seq").and_then(JsonValue::as_u64).ok_or("missing seq")?,
+                seq,
+                at_tick,
+                call_seq: j.get("callSeq").and_then(JsonValue::as_u64).unwrap_or(seq),
                 tool: j
                     .get("tool")
                     .and_then(JsonValue::as_str)
                     .ok_or("missing tool")?
                     .to_owned(),
-                args: ReplayValue::from_json_tagged(j.get("args").ok_or("missing args")?)?,
+                requested_args_sha256: j
+                    .get("requestedArgsSha256")
+                    .and_then(JsonValue::as_str)
+                    .ok_or("missing requestedArgsSha256")?
+                    .to_owned(),
+                effect_class: j
+                    .get("effectClass")
+                    .and_then(JsonValue::as_str)
+                    .and_then(EffectClass::from_str_opt)
+                    .unwrap_or(EffectClass::Read),
+                is_async: j
+                    .get("isAsync")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+            }),
+            "approval_decision" => Ok(Self::ApprovalDecision {
+                seq,
+                at_tick,
+                call_seq: j
+                    .get("callSeq")
+                    .and_then(JsonValue::as_u64)
+                    .ok_or("missing callSeq")?,
+                approved: j
+                    .get("approved")
+                    .and_then(JsonValue::as_bool)
+                    .ok_or("missing approved")?,
+                requested_args_sha256: j
+                    .get("requestedArgsSha256")
+                    .and_then(JsonValue::as_str)
+                    .ok_or("missing requestedArgsSha256")?
+                    .to_owned(),
+                effective_args_sha256: j
+                    .get("effectiveArgsSha256")
+                    .and_then(JsonValue::as_str)
+                    .ok_or("missing effectiveArgsSha256")?
+                    .to_owned(),
+                reason: j
+                    .get("reason")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned),
             }),
             "sync_cap_return" => Ok(Self::SyncCapReturn {
-                seq: j.get("seq").and_then(JsonValue::as_u64).ok_or("missing seq")?,
+                seq,
+                at_tick,
+                call_seq: j.get("callSeq").and_then(JsonValue::as_u64).unwrap_or(seq),
                 ok: j.get("ok").and_then(JsonValue::as_bool).ok_or("missing ok")?,
-                value: ReplayValue::from_json_tagged(j.get("value").ok_or("missing value")?)?,
+                payload: ReplayPayload::from_json_tagged(
+                    j.get("payload").ok_or("missing payload")?,
+                )?,
+                error: j
+                    .get("error")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned),
+                cap_denied_reason: j
+                    .get("capDeniedReason")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned),
+                taint_bits: parse_hex_u64(
+                    j.get("taintBitsHex")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("0x0"),
+                )?,
             }),
             "promise_settle" => Ok(Self::PromiseSettle {
-                seq: j.get("seq").and_then(JsonValue::as_u64).ok_or("missing seq")?,
+                seq,
+                at_tick,
+                call_seq: j.get("callSeq").and_then(JsonValue::as_u64).unwrap_or(seq),
                 fulfilled: j
                     .get("fulfilled")
                     .and_then(JsonValue::as_bool)
                     .ok_or("missing fulfilled")?,
-                value: ReplayValue::from_json_tagged(j.get("value").ok_or("missing value")?)?,
+                payload: ReplayPayload::from_json_tagged(
+                    j.get("payload").ok_or("missing payload")?,
+                )?,
+                error: j
+                    .get("error")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned),
+                cap_denied_reason: j
+                    .get("capDeniedReason")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned),
+                taint_bits: parse_hex_u64(
+                    j.get("taintBitsHex")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("0x0"),
+                )?,
             }),
             "stop" => Ok(Self::StopAtFuel {
+                seq,
+                at_tick,
                 fuel_spent: j
                     .get("fuelSpent")
                     .and_then(JsonValue::as_u64)
@@ -646,58 +984,119 @@ impl ReplayEvent {
     }
 }
 
-/// Complete portable replay artifact for offline reproduction of a turn.
+/// Shared monotonic event journal recorder used by `TurnDriver`, `ToolRegistry`, and `HostRng`.
+#[derive(Default)]
+pub struct ReplayJournal {
+    pub next_seq: u64,
+    pub current_tick: u64,
+    pub events: Vec<ReplayEvent>,
+    /// Content-addressed artifact bytes recorded for offline replay (`sha256 -> bytes`).
+    pub artifacts: BTreeMap<String, Vec<u8>>,
+}
+
+impl ReplayJournal {
+    pub fn new() -> Self {
+        Self {
+            next_seq: 1,
+            current_tick: 0,
+            events: Vec::new(),
+            artifacts: BTreeMap::new(),
+        }
+    }
+
+    pub fn alloc_seq(&mut self) -> (u64, u64) {
+        let s = self.next_seq;
+        self.next_seq += 1;
+        (s, self.current_tick)
+    }
+
+    pub fn advance_tick(&mut self) -> u64 {
+        self.current_tick += 1;
+        self.current_tick
+    }
+
+    pub fn push(&mut self, ev: ReplayEvent) {
+        self.events.push(ev);
+    }
+
+    pub fn store_artifact_bytes(&mut self, sha256: &str, bytes: &[u8]) {
+        if !self.artifacts.contains_key(sha256) {
+            self.artifacts.insert(sha256.to_owned(), bytes.to_vec());
+        }
+    }
+}
+
+pub use crate::replay_ledger::{
+    DivergencePolicy, EffectLedger, EffectLedgerEntry, EffectReceiptStatus, EffectSink,
+    ReplayDivergence, ResumeOptions, canonical_args_sha256, compute_idempotency_key,
+    parse_hex_u64, sha256_hex,
+};
+use crate::replay_ledger::{hex_decode, hex_encode};
+
+/// Complete portable v2 causal replay bundle for offline reproduction of a turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayBundle {
     pub format_version: u32,
+    pub engine_abi_tag: String,
     pub source_sha256: String,
+    pub ibc_sha256: String,
+    pub base_state_digest: String,
     pub source: String,
     pub filename: String,
     pub is_typescript: bool,
+    pub stateful_session: bool,
     pub initial_now_ms: i64,
     pub tz_offset_minutes: i32,
+    pub seed: u64,
     pub fuel_budget: u64,
     pub max_heap_bytes: usize,
+    pub workspace_modules: BTreeMap<String, String>,
+    pub artifacts: BTreeMap<String, Vec<u8>>,
+    pub base_checkpoint_envelope: Option<Vec<u8>>,
     pub events: Vec<ReplayEvent>,
     pub final_result: Option<ReplayValue>,
     pub final_error: Option<String>,
     pub final_fuel_spent: u64,
+    pub logs: Vec<String>,
     pub taint_mask: u64,
 }
 
 impl ReplayBundle {
     pub fn to_json_string(&self) -> String {
         let mut map = BTreeMap::new();
-        map.insert(
-            "formatVersion".into(),
-            JsonValue::Number(self.format_version as f64),
-        );
-        map.insert(
-            "sourceSha256".into(),
-            JsonValue::String(self.source_sha256.clone()),
-        );
+        map.insert("formatVersion".into(), JsonValue::Number(self.format_version as f64));
+        map.insert("engineAbiTag".into(), JsonValue::String(self.engine_abi_tag.clone()));
+        map.insert("sourceSha256".into(), JsonValue::String(self.source_sha256.clone()));
+        map.insert("ibcSha256".into(), JsonValue::String(self.ibc_sha256.clone()));
+        map.insert("baseStateDigest".into(), JsonValue::String(self.base_state_digest.clone()));
         map.insert("source".into(), JsonValue::String(self.source.clone()));
         map.insert("filename".into(), JsonValue::String(self.filename.clone()));
-        map.insert(
-            "isTypescript".into(),
-            JsonValue::Bool(self.is_typescript),
-        );
-        map.insert(
-            "initialNowMs".into(),
-            JsonValue::Number(self.initial_now_ms as f64),
-        );
-        map.insert(
-            "tzOffsetMinutes".into(),
-            JsonValue::Number(self.tz_offset_minutes as f64),
-        );
-        map.insert(
-            "fuelBudget".into(),
-            JsonValue::String(self.fuel_budget.to_string()),
-        );
-        map.insert(
-            "maxHeapBytes".into(),
-            JsonValue::Number(self.max_heap_bytes as f64),
-        );
+        map.insert("isTypescript".into(), JsonValue::Bool(self.is_typescript));
+        map.insert("statefulSession".into(), JsonValue::Bool(self.stateful_session));
+        map.insert("initialNowMs".into(), JsonValue::Number(self.initial_now_ms as f64));
+        map.insert("tzOffsetMinutes".into(), JsonValue::Number(self.tz_offset_minutes as f64));
+        map.insert("seedHex".into(), JsonValue::String(format!("{:016x}", self.seed)));
+        map.insert("fuelBudget".into(), JsonValue::String(self.fuel_budget.to_string()));
+        map.insert("maxHeapBytes".into(), JsonValue::Number(self.max_heap_bytes as f64));
+        if !self.workspace_modules.is_empty() {
+            let ws = self
+                .workspace_modules
+                .iter()
+                .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
+                .collect();
+            map.insert("workspaceModules".into(), JsonValue::Object(ws));
+        }
+        if !self.artifacts.is_empty() {
+            let arts = self
+                .artifacts
+                .iter()
+                .map(|(k, v)| (k.clone(), JsonValue::String(base64_encode(v))))
+                .collect();
+            map.insert("artifacts".into(), JsonValue::Object(arts));
+        }
+        if let Some(ref env) = self.base_checkpoint_envelope {
+            map.insert("baseCheckpointB64".into(), JsonValue::String(base64_encode(env)));
+        }
         map.insert(
             "events".into(),
             JsonValue::Array(self.events.iter().map(ReplayEvent::to_json).collect()),
@@ -716,9 +1115,10 @@ impl ReplayBundle {
                 None => JsonValue::Null,
             },
         );
+        map.insert("finalFuelSpent".into(), JsonValue::Number(self.final_fuel_spent as f64));
         map.insert(
-            "finalFuelSpent".into(),
-            JsonValue::Number(self.final_fuel_spent as f64),
+            "logs".into(),
+            JsonValue::Array(self.logs.iter().cloned().map(JsonValue::String).collect()),
         );
         map.insert(
             "taintMaskHex".into(),
@@ -727,8 +1127,33 @@ impl ReplayBundle {
         JsonValue::Object(map).to_json_string()
     }
 
+    /// Produce a clearly marked **non-replayable** redacted audit JSON export when secret
+    /// taint bits are active (`LLP 0016.004 §2.2`).
+    pub fn to_redacted_audit_json(&self, placeholder: &str) -> String {
+        let mut map = BTreeMap::new();
+        map.insert("nonReplayableRedacted".into(), JsonValue::Bool(true));
+        map.insert("formatVersion".into(), JsonValue::Number(self.format_version as f64));
+        map.insert("sourceSha256".into(), JsonValue::String(self.source_sha256.clone()));
+        map.insert("baseStateDigest".into(), JsonValue::String(self.base_state_digest.clone()));
+        map.insert("eventCount".into(), JsonValue::Number(self.events.len() as f64));
+        map.insert("finalResult".into(), JsonValue::String(placeholder.to_owned()));
+        map.insert(
+            "finalError".into(),
+            if self.final_error.is_some() {
+                JsonValue::String(placeholder.to_owned())
+            } else {
+                JsonValue::Null
+            },
+        );
+        map.insert("finalFuelSpent".into(), JsonValue::Number(self.final_fuel_spent as f64));
+        JsonValue::Object(map).to_json_string()
+    }
+
     pub fn from_json_str(s: &str) -> Result<Self, String> {
         let j = JsonValue::parse(s)?;
+        if j.get("nonReplayableRedacted").and_then(JsonValue::as_bool) == Some(true) {
+            return Err("cannot replay a redacted audit-only bundle".into());
+        }
         let format_version = j
             .get("formatVersion")
             .and_then(JsonValue::as_u64)
@@ -779,12 +1204,65 @@ impl ReplayBundle {
                 .unwrap_or(0),
             _ => return Err("invalid taintMaskHex".into()),
         };
+        let seed = j
+            .get("seedHex")
+            .and_then(JsonValue::as_str)
+            .map(|h| u64::from_str_radix(h, 16).map_err(|_| "invalid seedHex".to_owned()))
+            .transpose()?
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        let mut workspace_modules = BTreeMap::new();
+        if let Some(ws) = j.get("workspaceModules").and_then(JsonValue::as_object) {
+            for (k, v) in ws {
+                if let Some(src) = v.as_str() {
+                    workspace_modules.insert(k.clone(), src.to_owned());
+                }
+            }
+        }
+        let mut artifacts = BTreeMap::new();
+        if let Some(arts) = j.get("artifacts").and_then(JsonValue::as_object) {
+            for (k, v) in arts {
+                if let Some(b64) = v.as_str() {
+                    artifacts.insert(k.clone(), base64_decode(b64, 32 * 1024 * 1024)?);
+                }
+            }
+        }
+        let base_checkpoint_envelope = j
+            .get("baseCheckpointB64")
+            .and_then(JsonValue::as_str)
+            .map(|b64| base64_decode(b64, 64 * 1024 * 1024))
+            .transpose()?;
+        let logs = j
+            .get("logs")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok(Self {
             format_version,
+            engine_abi_tag: j
+                .get("engineAbiTag")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned(),
             source_sha256: j
                 .get("sourceSha256")
                 .and_then(JsonValue::as_str)
                 .ok_or("missing sourceSha256")?
+                .to_owned(),
+            ibc_sha256: j
+                .get("ibcSha256")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            base_state_digest: j
+                .get("baseStateDigest")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
                 .to_owned(),
             source: j
                 .get("source")
@@ -800,6 +1278,10 @@ impl ReplayBundle {
                 .get("isTypescript")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(true),
+            stateful_session: j
+                .get("statefulSession")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true),
             initial_now_ms: j
                 .get("initialNowMs")
                 .and_then(JsonValue::as_i64)
@@ -808,8 +1290,12 @@ impl ReplayBundle {
                 .get("tzOffsetMinutes")
                 .and_then(JsonValue::as_i64)
                 .unwrap_or(0) as i32,
+            seed,
             fuel_budget,
             max_heap_bytes: max_heap_bytes as usize,
+            workspace_modules,
+            artifacts,
+            base_checkpoint_envelope,
             events,
             final_result,
             final_error,
@@ -817,48 +1303,9 @@ impl ReplayBundle {
                 .get("finalFuelSpent")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
+            logs,
             taint_mask,
         })
-    }
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex_encode(&h.finalize())
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xf) as usize] as char);
-    }
-    out
-}
-
-fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) {
-        return Err("odd hex length".into());
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for i in (0..bytes.len()).step_by(2) {
-        let hi = hex_nibble(bytes[i])?;
-        let lo = hex_nibble(bytes[i + 1])?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(format!("invalid hex digit '{}'", b as char)),
     }
 }
 

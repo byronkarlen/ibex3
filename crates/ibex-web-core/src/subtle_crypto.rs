@@ -43,6 +43,8 @@ const MAX_DERIVE_BYTES: usize = 16 * 1024 * 1024;
 /// untrusted JS cannot trigger unbounded CPU hangs with huge iteration counts or output sizes.
 pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
 const MAX_PBKDF2_TOTAL_ITERATIONS: u64 = 1_000_000;
+const PBKDF2_CHUNK_ITERS: u32 = 4_096;
+const PBKDF2_FUEL_PER_ITER: u64 = 4;
 
 static WEB_CRYPTO_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_crypto.ibc"));
 
@@ -136,6 +138,33 @@ pub trait SubtleCryptoBackend: Send + Sync + 'static {
         iterations: u32,
         bit_len: usize,
     ) -> Result<Vec<u8>, CryptoError>;
+    /// Fuel/interrupt-metered variant of [`Self::pbkdf2_derive_bits`]. Default delegates after
+    /// charging the full calibrated work upfront; [`PureRustCryptoBackend`] chunks work every
+    /// `PBKDF2_CHUNK_ITERS` iterations so deadline/abort interrupts fire promptly even under
+    /// `fuel_budget = u64::MAX`.
+    ///
+    /// @ref LLP 0016.001#21-fuel-bounded-interruptible-web-core-natives-cratesibex-web-coresrc — chunked metered PBKDF2
+    fn pbkdf2_derive_bits_metered(
+        &self,
+        hash: HashAlg,
+        password: &[u8],
+        salt: &[u8],
+        iterations: u32,
+        bit_len: usize,
+        charge: &mut dyn FnMut(u64) -> Result<(), ()>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let byte_len = bit_len / 8;
+        let h_len = hash_byte_len(hash);
+        let blocks = byte_len.div_ceil(h_len).max(1) as u64;
+        let fuel = blocks
+            .saturating_mul(iterations as u64)
+            .saturating_mul(PBKDF2_FUEL_PER_ITER)
+            .max(1);
+        if charge(fuel).is_err() {
+            return Err(CryptoError::Operation("aborted".into()));
+        }
+        self.pbkdf2_derive_bits(hash, password, salt, iterations, bit_len)
+    }
     fn hkdf_derive_bits(
         &self,
         hash: HashAlg,
@@ -459,6 +488,18 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
         iterations: u32,
         bit_len: usize,
     ) -> Result<Vec<u8>, CryptoError> {
+        self.pbkdf2_derive_bits_metered(hash, password, salt, iterations, bit_len, &mut |_| Ok(()))
+    }
+
+    fn pbkdf2_derive_bits_metered(
+        &self,
+        hash: HashAlg,
+        password: &[u8],
+        salt: &[u8],
+        iterations: u32,
+        bit_len: usize,
+        charge: &mut dyn FnMut(u64) -> Result<(), ()>,
+    ) -> Result<Vec<u8>, CryptoError> {
         if iterations == 0 {
             return Err(CryptoError::Operation(
                 "PBKDF2 iterations must be > 0".into(),
@@ -496,13 +537,24 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
             )));
         }
         let mut out = vec![0u8; byte_len];
-        let res = match hash {
-            HashAlg::Sha1 => pbkdf2::pbkdf2::<Hmac<Sha1>>(password, salt, iterations, &mut out),
-            HashAlg::Sha256 => pbkdf2::pbkdf2::<Hmac<Sha256>>(password, salt, iterations, &mut out),
-            HashAlg::Sha384 => pbkdf2::pbkdf2::<Hmac<Sha384>>(password, salt, iterations, &mut out),
-            HashAlg::Sha512 => pbkdf2::pbkdf2::<Hmac<Sha512>>(password, salt, iterations, &mut out),
+        let h_len = hash_byte_len(hash);
+        let ok = match hash {
+            HashAlg::Sha1 => {
+                pbkdf2_chunked::<Hmac<Sha1>>(password, salt, iterations, h_len, &mut out, charge)
+            }
+            HashAlg::Sha256 => {
+                pbkdf2_chunked::<Hmac<Sha256>>(password, salt, iterations, h_len, &mut out, charge)
+            }
+            HashAlg::Sha384 => {
+                pbkdf2_chunked::<Hmac<Sha384>>(password, salt, iterations, h_len, &mut out, charge)
+            }
+            HashAlg::Sha512 => {
+                pbkdf2_chunked::<Hmac<Sha512>>(password, salt, iterations, h_len, &mut out, charge)
+            }
         };
-        res.map_err(|_| CryptoError::Operation("PBKDF2 derivation failed".into()))?;
+        if !ok {
+            return Err(CryptoError::Operation("PBKDF2 execution budget exceeded".into()));
+        }
         Ok(out)
     }
 
@@ -523,9 +575,10 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
         if byte_len == 0 {
             return Ok(Vec::new());
         }
-        if byte_len > MAX_DERIVE_BYTES {
+        let h_len = hash_byte_len(hash);
+        if byte_len > MAX_DERIVE_BYTES || byte_len > 255 * h_len {
             return Err(CryptoError::Operation(
-                "HKDF output length too large".into(),
+                "HKDF output length exceeds maximum".into(),
             ));
         }
         let salt_opt = (!salt.is_empty()).then_some(salt);
@@ -584,7 +637,7 @@ fn read_buffer_source(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
             if is_typed_array_detached(vm, ta) {
                 return Err("Detached ArrayBufferView");
             }
-            let len = ta.byte_len as usize;
+            let len = ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta);
             if len == 0 {
                 return Ok(Vec::new());
             }
@@ -658,7 +711,7 @@ fn op_get_random_values(vm: &mut Vm, val: Value) -> Result<Value, Value> {
         (
             typed_array_kind_from_u16(ta.header.aux()),
             is_typed_array_detached(vm, ta),
-            ta.byte_len as usize,
+            ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta),
             ta.ept_handle,
             ta.byte_offset as usize,
         )
@@ -743,6 +796,72 @@ fn read_bytes_arg(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value> {
     read_buffer_source(vm, val).map_err(|m| vm.make_type_error(m))
 }
 
+fn hash_byte_len(hash: HashAlg) -> usize {
+    match hash {
+        HashAlg::Sha1 => 20,
+        HashAlg::Sha256 => 32,
+        HashAlg::Sha384 => 48,
+        HashAlg::Sha512 => 64,
+    }
+}
+
+fn pbkdf2_chunked<M>(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    h_len: usize,
+    out: &mut [u8],
+    charge: &mut dyn FnMut(u64) -> Result<(), ()>,
+) -> bool
+where
+    M: Mac + KeyInit + Clone,
+{
+    let pwd_cost = ((password.len() / 64) as u64).saturating_add(1);
+    if charge(pwd_cost).is_err() {
+        return false;
+    }
+    let Ok(base_mac) = <M as KeyInit>::new_from_slice(password) else {
+        return false;
+    };
+    let salt_cost = ((salt.len() / 64) as u64).saturating_add(1);
+    for (block_idx, chunk_out) in out.chunks_mut(h_len).enumerate() {
+        let block_num = (block_idx as u32) + 1;
+        // Charge initial HMAC(password, salt || INT(block_num)) including full salt hashing cost.
+        if charge(salt_cost.saturating_add(PBKDF2_FUEL_PER_ITER)).is_err() {
+            return false;
+        }
+        let mut mac = base_mac.clone();
+        mac.update(salt);
+        mac.update(&block_num.to_be_bytes());
+        let mut u = mac.finalize().into_bytes();
+        let mut acc = u.clone();
+        let mut done = 1u32;
+        while done < iterations {
+            let step_end = (done.saturating_add(PBKDF2_CHUNK_ITERS)).min(iterations);
+            let step_count = (step_end - done) as u64;
+            if charge(step_count.saturating_mul(PBKDF2_FUEL_PER_ITER).max(1)).is_err() {
+                return false;
+            }
+            for _ in done..step_end {
+                let mut m = base_mac.clone();
+                m.update(&u);
+                u = m.finalize().into_bytes();
+                for (a, b) in acc.iter_mut().zip(u.iter()) {
+                    *a ^= *b;
+                }
+            }
+            done = step_end;
+        }
+        chunk_out.copy_from_slice(&acc[..chunk_out.len()]);
+    }
+    true
+}
+
+fn charge_crypto_bytes(vm: &mut Vm, byte_len: usize) -> Result<(), Value> {
+    let units = ((byte_len / 16) as u64).saturating_add(32);
+    vm.charge_runtime_fuel(units).map_err(|_| Value::UNDEFINED)
+}
+
 fn read_hash_arg(vm: &mut Vm, val: Value) -> Result<HashAlg, Value> {
     let s = to_string_val(vm, val)?;
     HashAlg::parse(&s).map_err(|e| crypto_err_to_js(vm, e))
@@ -755,13 +874,15 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         OP_CRYPTO_RANDOM_UUID => op_random_uuid(vm),
         OP_CRYPTO_RANDOM_BYTES => {
             let n = parse_u32_arg(vm, arg(0), "byteLength")? as usize;
-            if n > MAX_DERIVE_BYTES {
+            let free_heap = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
+            if n > MAX_DERIVE_BYTES || n > free_heap {
                 return Err(dom_err(
                     vm,
                     "OperationError",
                     "Requested key size too large",
                 ));
             }
+            charge_crypto_bytes(vm, n)?;
             let mut buf = vec![0u8; n];
             if n > 0 {
                 vm.host_crypto_random_bytes(&mut buf)
@@ -772,9 +893,7 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         OP_SUBTLE_DIGEST => {
             let hash = read_hash_arg(vm, arg(0))?;
             let data = read_bytes_arg(vm, arg(1))?;
-            if vm.charge_runtime_fuel((data.len() as u64 / 64).max(1)).is_err() {
-                return Err(Value::UNDEFINED);
-            }
+            charge_crypto_bytes(vm, data.len())?;
             let out = backend(vm)
                 .digest(hash, &data)
                 .map_err(|e| crypto_err_to_js(vm, e))?;
@@ -783,9 +902,7 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         OP_SUBTLE_HMAC_SIGN => {
             let hash = read_hash_arg(vm, arg(0))?;
             let (key, data) = (read_bytes_arg(vm, arg(1))?, read_bytes_arg(vm, arg(2))?);
-            if vm.charge_runtime_fuel((data.len() as u64 / 64).max(1)).is_err() {
-                return Err(Value::UNDEFINED);
-            }
+            charge_crypto_bytes(vm, key.len().saturating_add(data.len()))?;
             let out = backend(vm)
                 .hmac_sign(hash, &key, &data)
                 .map_err(|e| crypto_err_to_js(vm, e))?;
@@ -798,9 +915,7 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 read_bytes_arg(vm, arg(2))?,
                 read_bytes_arg(vm, arg(3))?,
             );
-            if vm.charge_runtime_fuel((data.len() as u64 / 64).max(1)).is_err() {
-                return Err(Value::UNDEFINED);
-            }
+            charge_crypto_bytes(vm, key.len().saturating_add(data.len()))?;
             let ok = backend(vm)
                 .hmac_verify(hash, &key, &data, &sig)
                 .map_err(|e| crypto_err_to_js(vm, e))?;
@@ -815,12 +930,7 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             };
             let data = read_bytes_arg(vm, arg(3))?;
             let tag_bits = parse_u32_arg(vm, arg(4), "tagLength")?;
-            if vm
-                .charge_runtime_fuel(((aad.len().saturating_add(data.len())) as u64 / 16).max(1))
-                .is_err()
-            {
-                return Err(Value::UNDEFINED);
-            }
+            charge_crypto_bytes(vm, aad.len().saturating_add(data.len()))?;
             let res = if op == OP_SUBTLE_AES_GCM_ENCRYPT {
                 backend(vm).aes_gcm_encrypt(&key, &iv, &aad, &data, tag_bits)
             } else {
@@ -841,13 +951,16 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                     &format!("PBKDF2 iterations exceeds maximum ({MAX_PBKDF2_ITERATIONS})"),
                 ));
             }
-            let hash_len = match hash {
-                HashAlg::Sha1 => 20,
-                HashAlg::Sha256 => 32,
-                HashAlg::Sha384 => 48,
-                HashAlg::Sha512 => 64,
-            };
-            let blocks = (bits / 8).div_ceil(hash_len).max(1) as u64;
+            let byte_len = bits / 8;
+            let free_heap = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
+            if byte_len > MAX_DERIVE_BYTES || byte_len > free_heap {
+                return Err(dom_err(
+                    vm,
+                    "OperationError",
+                    "PBKDF2 output length too large",
+                ));
+            }
+            let blocks = byte_len.div_ceil(hash_byte_len(hash)).max(1) as u64;
             let total_iters = (iters as u64).saturating_mul(blocks);
             if total_iters > MAX_PBKDF2_TOTAL_ITERATIONS {
                 return Err(dom_err(
@@ -858,16 +971,21 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                     ),
                 ));
             }
-            let fuel_cost = total_iters.saturating_mul(64).max(1);
-            if vm.charge_runtime_fuel(fuel_cost).is_err() {
+            charge_crypto_bytes(vm, pwd.len().saturating_add(salt.len()))?;
+            let b = backend(vm);
+            let mut aborted = false;
+            let res = b.pbkdf2_derive_bits_metered(hash, &pwd, &salt, iters, bits, &mut |units| {
+                if vm.charge_runtime_fuel(units).is_err() {
+                    aborted = true;
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            });
+            if aborted {
                 return Err(Value::UNDEFINED);
             }
-            let out = backend(vm)
-                .pbkdf2_derive_bits(hash, &pwd, &salt, iters, bits)
-                .map_err(|e| crypto_err_to_js(vm, e))?;
-            if vm.charge_runtime_fuel(1).is_err() {
-                return Err(Value::UNDEFINED);
-            }
+            let out = res.map_err(|e| crypto_err_to_js(vm, e))?;
             alloc_array_buffer(vm, out)
         }
         OP_SUBTLE_HKDF => {
@@ -878,9 +996,22 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 read_bytes_arg(vm, arg(3))?,
             );
             let bits = parse_u32_arg(vm, arg(4), "length")? as usize;
-            if vm.charge_runtime_fuel(((bits / 8) as u64 / 32).max(1)).is_err() {
-                return Err(Value::UNDEFINED);
+            let byte_len = bits / 8;
+            let free_heap = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
+            if byte_len > MAX_DERIVE_BYTES || byte_len > free_heap {
+                return Err(dom_err(
+                    vm,
+                    "OperationError",
+                    "HKDF output length too large",
+                ));
             }
+            charge_crypto_bytes(
+                vm,
+                ikm.len()
+                    .saturating_add(salt.len())
+                    .saturating_add(info.len())
+                    .saturating_add(bits / 8),
+            )?;
             let out = backend(vm)
                 .hkdf_derive_bits(hash, &ikm, &salt, &info, bits)
                 .map_err(|e| crypto_err_to_js(vm, e))?;

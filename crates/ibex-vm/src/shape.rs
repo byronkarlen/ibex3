@@ -183,6 +183,16 @@ impl ShapeTable {
     }
 
     #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.shapes.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.shapes.is_empty()
+    }
+
+    #[inline(always)]
     pub fn get(&self, id: u32) -> &Shape {
         &self.shapes[id as usize]
     }

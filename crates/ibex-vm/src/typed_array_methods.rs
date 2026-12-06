@@ -823,7 +823,7 @@ pub fn builtin_array_buffer_proto_op(
         alloc_array_buffer, alloc_resizable_array_buffer, array_buffer_max_byte_len,
         is_array_buffer_resizable, parse_ta_index,
     };
-    use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, EPT_KIND_BUFFER};
+    use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, EPT_KIND_BUFFER, FLAG_HOST_ARENA};
 
     let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
         return Err(vm.make_type_error("Method called on non-ArrayBuffer"));
@@ -839,6 +839,9 @@ pub fn builtin_array_buffer_proto_op(
         AB_OP_RESIZABLE => Ok(Value::from_bool(is_array_buffer_resizable(ab))),
         AB_OP_MAX_BYTE_LENGTH => Ok(Value::from_f64(array_buffer_max_byte_len(ab) as f64)),
         AB_OP_RESIZE => {
+            if (ab.header.flags() & FLAG_HOST_ARENA) != 0 {
+                return Err(vm.make_type_error("Cannot resize a host-arena ArrayBuffer"));
+            }
             if !is_array_buffer_resizable(ab) {
                 return Err(vm.make_type_error("ArrayBuffer is not resizable"));
             }
@@ -870,6 +873,9 @@ pub fn builtin_array_buffer_proto_op(
             Ok(Value::UNDEFINED)
         }
         AB_OP_TRANSFER | AB_OP_TRANSFER_FIXED => {
+            if (ab.header.flags() & FLAG_HOST_ARENA) != 0 {
+                return Err(vm.make_type_error("Cannot transfer a host-arena ArrayBuffer"));
+            }
             let preserve_resizable = op == AB_OP_TRANSFER;
             let saved = vm.push_root(this_val);
             let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
@@ -926,7 +932,10 @@ pub fn builtin_array_buffer_proto_op(
                     }
                 }
             }
-            let _ = vm.detach_array_buffer(Value::from_object(src_ptr));
+            // @ref LLP 0016.004#24-product-path-flag_host_arena-buffer-safety-fix-cratesibex-vmsrctyped_arrayrs-hostrs — propagate detach errors
+            if let Err(e) = vm.detach_array_buffer(Value::from_object(src_ptr)) {
+                return Err(vm.make_type_error(&format!("Cannot transfer ArrayBuffer: {e}")));
+            }
             Ok(Value::from_object(new_ab))
         }
         _ => Ok(Value::UNDEFINED),

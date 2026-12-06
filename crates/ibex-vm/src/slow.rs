@@ -1405,8 +1405,15 @@ pub unsafe extern "C" fn ibex_slow_throw(state: *mut VmState, exc_raw: u64) -> *
         if !code_base.is_null() && !throw_ip.is_null() && throw_ip >= code_base {
             let pc = (throw_ip as usize - code_base as usize) as u32;
             if let Some(h) = vm.lookup_exception_handler(fn_id, pc) {
-                vm.last_throw_frames.clear();
-                vm.last_throw_exc_bits = 0;
+                // Capture immutable throw-site VM frames BEFORE unwinding to catch handlers
+                // for object exceptions (preserving real frames across async catch -> Promise
+                // rejection, while avoiding primitive throw-loop amplification or stale matches).
+                if exc.is_object()
+                    && (vm.last_throw_frames.is_empty()
+                        || vm.roots.last_throw_exc.raw() != exc.raw())
+                {
+                    vm.capture_throw_frames(exc);
+                }
                 vm.state.fp = fp;
                 vm.state.status = DISPATCH_OK;
                 unsafe {

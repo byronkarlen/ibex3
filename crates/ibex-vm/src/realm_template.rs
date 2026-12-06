@@ -450,6 +450,8 @@ impl Vm {
                 "cannot capture RealmTemplate with pending microtasks".into(),
             ));
         }
+        // Drop any transient throw-site diagnostics so caught errors never pin cells into a template.
+        self.clear_diagnostics();
         if self.roots.live_host_roots > 0 {
             return Err(VmError::Internal(
                 "cannot capture RealmTemplate with live HostRoots".into(),
@@ -1049,7 +1051,6 @@ impl Vm {
                 allow_pause_active,
                 last_pause_reason,
                 last_throw_frames,
-                last_throw_exc_bits,
                 last_stop_context,
                 unhandled_rejections_overflow,
                 console_state,
@@ -1086,6 +1087,7 @@ impl Vm {
                 web_slots: _web_slots_restored,
                 abort_signal_atom: _abort_atom_restored,
                 unhandled_rejections,
+                last_throw_exc,
                 template_cache: _template_cache_cleared,
             } = roots;
 
@@ -1106,7 +1108,7 @@ impl Vm {
             *allow_pause_active = false;
             *last_pause_reason = None;
             last_throw_frames.clear();
-            *last_throw_exc_bits = 0;
+            *last_throw_exc = Value::UNDEFINED;
             *last_stop_context = None;
             settled_pins.clear();
             counter_pins.clear();

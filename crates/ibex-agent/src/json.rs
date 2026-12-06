@@ -7,6 +7,7 @@ use ibex_heap::{CellHeader, CellKind, ObjectCell};
 use ibex_seam::direct::{
     new_plain_array, new_plain_object, push_plain_array, set_plain_prop,
 };
+use ibex_seam::handle::{OpaqueHandleBrand, OpaqueHandleId, read_opaque_handle_js};
 use ibex_value::Value;
 use ibex_vm::Vm;
 use ibex_vm::array::{array_get, array_len};
@@ -516,12 +517,80 @@ pub fn js_to_json(vm: &Vm, val: Value) -> Result<JsonValue, String> {
     js_to_json_inner(vm, val, 0, &mut seen, &mut budget)
 }
 
+/// Convert a JS `Value` to [`JsonValue`] while extracting any authentic brand-verified
+/// [`OpaqueHandleId`]s into a separate unforgeable out-of-band `(json_path, handle_id)` table.
+/// Plain guest objects (even `{"$artifact": ...}`) can NEVER enter `out_artifacts`.
+///
+/// @ref LLP 0016.004#21-unforgeable-artifactref--brand-sentinel-recovery-cratesibex-seamsrchandlers-cratesibex-agentsrcartifactsrs — out-of-band artifact extraction
+pub fn js_to_json_with_artifacts(
+    vm: &Vm,
+    val: Value,
+    brand: Option<OpaqueHandleBrand>,
+    expected_tag: Option<u16>,
+) -> Result<(JsonValue, Vec<(String, OpaqueHandleId)>), String> {
+    if vm.heap.is_corrupt() {
+        return Err("cannot read value from corrupt heap".to_owned());
+    }
+    let mut seen = HashSet::new();
+    let mut budget = JsonBudget::new();
+    let mut artifacts = Vec::new();
+    let json = js_to_json_inner_ext(
+        vm,
+        val,
+        "",
+        0,
+        &mut seen,
+        &mut budget,
+        brand,
+        expected_tag,
+        &mut artifacts,
+    )?;
+    Ok((json, artifacts))
+}
+
+/// RFC 6901 JSON Pointer segment escape (`~` -> `~0`, `/` -> `~1`) preventing property-name
+/// collisions such as `{ "a.b": ref, a: { b: {} } }`.
+fn escape_json_pointer_segment(seg: &str) -> String {
+    if !seg.contains('~') && !seg.contains('/') {
+        return seg.to_owned();
+    }
+    let mut out = String::with_capacity(seg.len() + 4);
+    for ch in seg.chars() {
+        match ch {
+            '~' => out.push_str("~0"),
+            '/' => out.push_str("~1"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn join_json_pointer(parent: &str, seg: &str) -> String {
+    format!("{parent}/{}", escape_json_pointer_segment(seg))
+}
+
 fn js_to_json_inner(
     vm: &Vm,
     val: Value,
     depth: usize,
     seen: &mut HashSet<u32>,
     budget: &mut JsonBudget,
+) -> Result<JsonValue, String> {
+    let mut dummy = Vec::new();
+    js_to_json_inner_ext(vm, val, "", depth, seen, budget, None, None, &mut dummy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn js_to_json_inner_ext(
+    vm: &Vm,
+    val: Value,
+    path: &str,
+    depth: usize,
+    seen: &mut HashSet<u32>,
+    budget: &mut JsonBudget,
+    brand: Option<OpaqueHandleBrand>,
+    expected_tag: Option<u16>,
+    out_artifacts: &mut Vec<(String, OpaqueHandleId)>,
 ) -> Result<JsonValue, String> {
     if depth > MAX_JSON_DEPTH {
         return Err(format!("object nesting depth exceeded ({MAX_JSON_DEPTH})"));
@@ -548,6 +617,12 @@ fn js_to_json_inner(
     let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) else {
         return Err("unsupported non-JSON JS value".to_owned());
     };
+    if let Some(b) = brand
+        && let Ok(handle_id) = read_opaque_handle_js(vm, b, val, expected_tag)
+    {
+        out_artifacts.push((path.to_owned(), handle_id));
+        return Ok(JsonValue::Object(BTreeMap::new()));
+    }
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::Array) => {
@@ -564,7 +639,18 @@ fn js_to_json_inner(
             let mut items = Vec::with_capacity(len.min(1024));
             for i in 0..len {
                 let elem = array_get(vm, ptr, i);
-                let j = js_to_json_inner(vm, elem, depth + 1, seen, budget);
+                let child_path = format!("{path}/{i}");
+                let j = js_to_json_inner_ext(
+                    vm,
+                    elem,
+                    &child_path,
+                    depth + 1,
+                    seen,
+                    budget,
+                    brand,
+                    expected_tag,
+                    out_artifacts,
+                );
                 match j {
                     Ok(v) => items.push(v),
                     Err(e) => {
@@ -608,7 +694,18 @@ fn js_to_json_inner(
                     seen.remove(&ptr.raw());
                     return Err(e);
                 }
-                match js_to_json_inner(vm, prop, depth + 1, seen, budget) {
+                let child_path = join_json_pointer(path, key);
+                match js_to_json_inner_ext(
+                    vm,
+                    prop,
+                    &child_path,
+                    depth + 1,
+                    seen,
+                    budget,
+                    brand,
+                    expected_tag,
+                    out_artifacts,
+                ) {
                     Ok(v) => {
                         map.insert(key.to_owned(), v);
                     }
@@ -626,9 +723,22 @@ fn js_to_json_inner(
 }
 
 /// Validate `value` against a standard JSON Schema subset (`type`, `properties`, `required`,
-/// `items`, `enum`, `additionalProperties`, `minimum`, `maximum`, `minLength`, `maxLength`).
+/// `items`, `enum`, `additionalProperties`, `minimum`, `maximum`, `minLength`, `maxLength`,
+/// `x-ibex-artifact`).
 pub fn validate_json_schema(schema: &JsonValue, value: &JsonValue) -> Result<(), String> {
-    validate_schema_at(schema, value, "$", 0)
+    let empty = HashSet::new();
+    validate_schema_at(schema, value, "$", 0, &empty, false)
+}
+
+/// Validate `value` with authentic out-of-band artifact paths (`x-ibex-artifact: true`) and
+/// optional value redaction in error strings (used for `output_schema` validation).
+pub fn validate_json_schema_with_artifacts(
+    schema: &JsonValue,
+    value: &JsonValue,
+    artifact_paths: &HashSet<String>,
+    redact_values: bool,
+) -> Result<(), String> {
+    validate_schema_at(schema, value, "", 0, artifact_paths, redact_values)
 }
 
 fn value_matches_type(ty: &str, value: &JsonValue) -> bool {
@@ -649,6 +759,8 @@ fn validate_schema_at(
     value: &JsonValue,
     path: &str,
     depth: usize,
+    artifact_paths: &HashSet<String>,
+    redact_values: bool,
 ) -> Result<(), String> {
     if depth > MAX_JSON_DEPTH {
         return Err(format!("{path}: schema validation depth exceeded"));
@@ -660,6 +772,12 @@ fn validate_schema_at(
         _ => return Err(format!("{path}: invalid JSON Schema node")),
     }
     let obj = schema.as_object().unwrap();
+    if obj.get("x-ibex-artifact") == Some(&JsonValue::Bool(true)) {
+        if artifact_paths.contains(path) {
+            return Ok(());
+        }
+        return Err(format!("{path}: expected an authentic ArtifactRef handle"));
+    }
     if let Some(ty) = obj.get("type") {
         let ok = match ty {
             JsonValue::String(t) => value_matches_type(t, value),
@@ -676,10 +794,14 @@ fn validate_schema_at(
     if let Some(JsonValue::Array(allowed)) = obj.get("enum")
         && !allowed.contains(value)
     {
-        return Err(format!(
-            "{path}: value {} is not in allowed enum",
-            value.to_json_string()
-        ));
+        return if redact_values {
+            Err(format!("{path}: value is not in allowed enum"))
+        } else {
+            Err(format!(
+                "{path}: value {} is not in allowed enum",
+                value.to_json_string()
+            ))
+        };
     }
     match value {
         JsonValue::String(s) => {
@@ -687,30 +809,53 @@ fn validate_schema_at(
             if let Some(min) = obj.get("minLength").and_then(JsonValue::as_u64)
                 && (char_len as u64) < min
             {
-                return Err(format!("{path}: string length {char_len} < minLength {min}"));
+                return if redact_values {
+                    Err(format!("{path}: string length violates minLength {min}"))
+                } else {
+                    Err(format!("{path}: string length {char_len} < minLength {min}"))
+                };
             }
             if let Some(max) = obj.get("maxLength").and_then(JsonValue::as_u64)
                 && (char_len as u64) > max
             {
-                return Err(format!("{path}: string length {char_len} > maxLength {max}"));
+                return if redact_values {
+                    Err(format!("{path}: string length violates maxLength {max}"))
+                } else {
+                    Err(format!("{path}: string length {char_len} > maxLength {max}"))
+                };
             }
         }
         JsonValue::Number(n) => {
             if let Some(min) = obj.get("minimum").and_then(JsonValue::as_f64)
                 && *n < min
             {
-                return Err(format!("{path}: number {n} < minimum {min}"));
+                return if redact_values {
+                    Err(format!("{path}: number < minimum {min}"))
+                } else {
+                    Err(format!("{path}: number {n} < minimum {min}"))
+                };
             }
             if let Some(max) = obj.get("maximum").and_then(JsonValue::as_f64)
                 && *n > max
             {
-                return Err(format!("{path}: number {n} > maximum {max}"));
+                return if redact_values {
+                    Err(format!("{path}: number > maximum {max}"))
+                } else {
+                    Err(format!("{path}: number {n} > maximum {max}"))
+                };
             }
         }
         JsonValue::Array(items) => {
             if let Some(item_schema) = obj.get("items") {
                 for (i, item) in items.iter().enumerate() {
-                    validate_schema_at(item_schema, item, &format!("{path}[{i}]"), depth + 1)?;
+                    validate_schema_at(
+                        item_schema,
+                        item,
+                        &format!("{path}/{i}"),
+                        depth + 1,
+                        artifact_paths,
+                        redact_values,
+                    )?;
                 }
             }
         }
@@ -728,15 +873,33 @@ fn validate_schema_at(
             let addl = obj.get("additionalProperties");
             for (k, v) in map {
                 if let Some(ps) = props.and_then(|p| p.get(k)) {
-                    validate_schema_at(ps, v, &format!("{path}.{k}"), depth + 1)?;
+                    validate_schema_at(
+                        ps,
+                        v,
+                        &join_json_pointer(path, k),
+                        depth + 1,
+                        artifact_paths,
+                        redact_values,
+                    )?;
                 } else {
                     match addl {
                         None | Some(JsonValue::Bool(true)) => {}
                         Some(JsonValue::Bool(false)) => {
-                            return Err(format!("{path}: unexpected additional property '{k}'"));
+                            return if redact_values {
+                                Err(format!("{path}: unexpected additional property"))
+                            } else {
+                                Err(format!("{path}: unexpected additional property '{k}'"))
+                            };
                         }
                         Some(sub_schema) => {
-                            validate_schema_at(sub_schema, v, &format!("{path}.{k}"), depth + 1)?;
+                            validate_schema_at(
+                                sub_schema,
+                                v,
+                                &join_json_pointer(path, k),
+                                depth + 1,
+                                artifact_paths,
+                                redact_values,
+                            )?;
                         }
                     }
                 }
@@ -745,6 +908,168 @@ fn validate_schema_at(
         _ => {}
     }
     Ok(())
+}
+
+/// Static abstract value used by `0016.003` pre-flight schema checking so compile-time checks
+/// share the exact runtime schema rules with zero validator drift.
+#[derive(Clone, Debug)]
+pub enum PreflightValue {
+    Known(JsonValue),
+    Unknown,
+    PartialObject {
+        fields: BTreeMap<String, PreflightValue>,
+        has_spread: bool,
+    },
+    PartialArray(Vec<PreflightValue>),
+}
+
+/// Three-valued static schema verdict (`LLP 0016.003 §2.2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchemaCheckVerdict {
+    Valid,
+    Invalid(String),
+    Unknown,
+}
+
+/// Evaluate `schema` over a static [`PreflightValue`] with sound three-valued semantics:
+/// returns `Invalid` ONLY when every dynamic filling violates the schema.
+pub fn validate_json_schema_tri(schema: &JsonValue, value: &PreflightValue) -> SchemaCheckVerdict {
+    validate_tri_at(schema, value, "$", 0)
+}
+
+fn validate_tri_at(
+    schema: &JsonValue,
+    value: &PreflightValue,
+    path: &str,
+    depth: usize,
+) -> SchemaCheckVerdict {
+    if depth > MAX_JSON_DEPTH {
+        return SchemaCheckVerdict::Unknown;
+    }
+    let Some(obj) = schema.as_object() else {
+        return SchemaCheckVerdict::Valid;
+    };
+    if obj.contains_key("$ref")
+        || obj.contains_key("$defs")
+        || obj.contains_key("anyOf")
+        || obj.contains_key("oneOf")
+        || obj.contains_key("allOf")
+        || obj.contains_key("not")
+    {
+        return SchemaCheckVerdict::Unknown;
+    }
+    if obj.get("x-ibex-artifact") == Some(&JsonValue::Bool(true)) {
+        return match value {
+            PreflightValue::Unknown => SchemaCheckVerdict::Unknown,
+            PreflightValue::Known(
+                JsonValue::Null
+                | JsonValue::Bool(_)
+                | JsonValue::Number(_)
+                | JsonValue::String(_)
+                | JsonValue::Array(_),
+            ) => SchemaCheckVerdict::Invalid(format!("{path}: expected an ArtifactRef handle")),
+            _ => SchemaCheckVerdict::Unknown,
+        };
+    }
+    match value {
+        PreflightValue::Unknown => SchemaCheckVerdict::Unknown,
+        PreflightValue::Known(j) => match validate_json_schema(schema, j) {
+            Ok(()) => SchemaCheckVerdict::Valid,
+            Err(e) => SchemaCheckVerdict::Invalid(e.replacen('$', path, 1)),
+        },
+        PreflightValue::PartialArray(items) => {
+            if let Some(ty) = obj.get("type") {
+                let dummy = JsonValue::Array(Vec::new());
+                let ok = match ty {
+                    JsonValue::String(t) => value_matches_type(t, &dummy),
+                    JsonValue::Array(ts) => ts
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .any(|t| value_matches_type(t, &dummy)),
+                    _ => true,
+                };
+                if !ok {
+                    return SchemaCheckVerdict::Invalid(format!(
+                        "{path}: expected JSON type {}",
+                        ty.to_json_string()
+                    ));
+                }
+            }
+            let mut saw_unknown = false;
+            if let Some(item_schema) = obj.get("items") {
+                for (i, item) in items.iter().enumerate() {
+                    match validate_tri_at(item_schema, item, &format!("{path}[{i}]"), depth + 1) {
+                        SchemaCheckVerdict::Invalid(e) => return SchemaCheckVerdict::Invalid(e),
+                        SchemaCheckVerdict::Unknown => saw_unknown = true,
+                        SchemaCheckVerdict::Valid => {}
+                    }
+                }
+            }
+            if saw_unknown {
+                SchemaCheckVerdict::Unknown
+            } else {
+                SchemaCheckVerdict::Valid
+            }
+        }
+        PreflightValue::PartialObject { fields, has_spread } => {
+            if let Some(ty) = obj.get("type") {
+                let dummy = JsonValue::Object(BTreeMap::new());
+                let ok = match ty {
+                    JsonValue::String(t) => value_matches_type(t, &dummy),
+                    JsonValue::Array(ts) => ts
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .any(|t| value_matches_type(t, &dummy)),
+                    _ => true,
+                };
+                if !ok {
+                    return SchemaCheckVerdict::Invalid(format!(
+                        "{path}: expected JSON type {}",
+                        ty.to_json_string()
+                    ));
+                }
+            }
+            if !*has_spread
+                && let Some(JsonValue::Array(req)) = obj.get("required")
+            {
+                for r in req {
+                    if let Some(key) = r.as_str()
+                        && !fields.contains_key(key)
+                    {
+                        return SchemaCheckVerdict::Invalid(format!(
+                            "{path}: missing required property '{key}'"
+                        ));
+                    }
+                }
+            }
+            let props = obj.get("properties").and_then(JsonValue::as_object);
+            let forbid_extra = obj.get("additionalProperties") == Some(&JsonValue::Bool(false));
+            let mut saw_unknown = *has_spread;
+            for (k, v) in fields {
+                if let Some(ps) = props.and_then(|p| p.get(k)) {
+                    match validate_tri_at(ps, v, &format!("{path}.{k}"), depth + 1) {
+                        SchemaCheckVerdict::Invalid(e) => return SchemaCheckVerdict::Invalid(e),
+                        SchemaCheckVerdict::Unknown => saw_unknown = true,
+                        SchemaCheckVerdict::Valid => {}
+                    }
+                } else if forbid_extra {
+                    if matches!(v, PreflightValue::Unknown) {
+                        // `undefined` runtime values are omitted by `js_to_json`; do not false-positive!
+                        saw_unknown = true;
+                    } else {
+                        return SchemaCheckVerdict::Invalid(format!(
+                            "{path}: unexpected additional property '{k}'"
+                        ));
+                    }
+                }
+            }
+            if saw_unknown {
+                SchemaCheckVerdict::Unknown
+            } else {
+                SchemaCheckVerdict::Valid
+            }
+        }
+    }
 }
 
 /// Convert a JSON Schema object into a clean TypeScript type expression for `.d.ts` output.
@@ -759,6 +1084,9 @@ fn schema_to_ts_depth(schema: &JsonValue, depth: usize) -> String {
     let Some(obj) = schema.as_object() else {
         return "unknown".to_owned();
     };
+    if obj.get("x-ibex-artifact") == Some(&JsonValue::Bool(true)) {
+        return "ArtifactRef".to_owned();
+    }
     if let Some(JsonValue::Array(variants)) = obj.get("enum")
         && !variants.is_empty()
     {
@@ -828,4 +1156,90 @@ fn primitive_ts(ty: &str, obj: &BTreeMap<String, JsonValue>, depth: usize) -> St
         }
         _ => "unknown".to_owned(),
     }
+}
+
+/// Pure-Rust RFC 4648 base64 encoder (zero external crates).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Pure-Rust RFC 4648 base64 decoder with bounded output size check (zero external crates).
+pub fn base64_decode(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length".into());
+    }
+    let approx = (bytes.len() / 4) * 3;
+    if approx > max_bytes.saturating_add(3) {
+        return Err(format!("base64 payload exceeds limit ({max_bytes} bytes)"));
+    }
+    let val_of = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(approx);
+    for (ci, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (ci + 1) * 4 == bytes.len();
+        let a = val_of(chunk[0]).ok_or("invalid base64 char")?;
+        let b = val_of(chunk[1]).ok_or("invalid base64 char")?;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        if (c_pad || d_pad) && !is_last {
+            return Err("unexpected base64 padding".into());
+        }
+        if c_pad && !d_pad {
+            return Err("invalid base64 padding".into());
+        }
+        let c = if c_pad {
+            0
+        } else {
+            val_of(chunk[2]).ok_or("invalid base64 char")?
+        };
+        let d = if d_pad {
+            0
+        } else {
+            val_of(chunk[3]).ok_or("invalid base64 char")?
+        };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xff) as u8);
+        if !c_pad {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if !d_pad {
+            out.push((triple & 0xff) as u8);
+        }
+        if out.len() > max_bytes {
+            return Err(format!("decoded payload exceeds limit ({max_bytes} bytes)"));
+        }
+    }
+    Ok(out)
 }

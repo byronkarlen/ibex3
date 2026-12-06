@@ -81,6 +81,28 @@ impl InterruptHandle {
         self.0.store(InterruptKind::None as u8, Ordering::Release);
     }
 
+    /// Atomically clear `Pause` back to `None` without ever erasing a concurrent `Abort`.
+    /// Returns `true` if `Pause` was cleared (safe to resume), or `false` if `Abort` is set.
+    #[inline]
+    pub fn clear_if_paused(&self) -> bool {
+        let cur = self.0.load(Ordering::Acquire);
+        if cur == InterruptKind::Abort as u8 {
+            return false;
+        }
+        if cur == InterruptKind::Pause as u8 {
+            return self
+                .0
+                .compare_exchange(
+                    InterruptKind::Pause as u8,
+                    InterruptKind::None as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok();
+        }
+        true
+    }
+
     /// Read the current interrupt request state.
     #[inline(always)]
     pub fn state(&self) -> InterruptKind {

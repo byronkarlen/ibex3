@@ -135,24 +135,52 @@ impl ThrownReport {
         self.cap_denied_branded
     }
 
-    /// Format a complete diagnostic string with stack trace (preferring inert `guest_stack` when
-    /// it includes frame lines, falling back to immutable `vm_frames`).
+    /// Format a complete diagnostic string with stack trace, strictly preferring immutable
+    /// VM throw-site `vm_frames` so guest-writable `Error.stack` can never spoof frames.
+    /// Falls back to clearly labeled `guest_stack` only when `vm_frames` is empty.
+    ///
+    /// @ref LLP 0016.000#21-vm-diagnostic--microtask-cleanup-cratesibex-vmsrcdiagnosticsrs-hostrs — immutable vm_frames priority
     pub fn format_with_stack(&self) -> String {
+        if !self.vm_frames.is_empty() {
+            let mut out = sanitize_single_line(&self.summary);
+            for f in self.vm_frames.iter().rev().take(32) {
+                out.push_str("\n    at ");
+                out.push_str(&sanitize_single_line(&format_resolved_frame(f)));
+            }
+            return out;
+        }
         if let Some(ref gs) = self.guest_stack
             && gs.contains("\n    at ")
         {
-            return gs.clone();
+            return format!("[untrusted guest stack]\n{}", sanitize_multiline(gs));
         }
-        if self.vm_frames.is_empty() {
-            return self.summary.clone();
-        }
-        let mut out = self.summary.clone();
-        for f in self.vm_frames.iter().rev().take(32) {
-            out.push_str("\n    at ");
-            out.push_str(&format_resolved_frame(f));
-        }
-        out
+        sanitize_single_line(&self.summary)
     }
+}
+
+fn sanitize_single_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' | '\r' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_multiline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' | '\t' => out.push(ch),
+            '\r' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Live-realm self-description derived directly from `globalThis`, `RuntimeProfile`, and config.
@@ -219,7 +247,7 @@ impl Vm {
         if raw.len() > MAX_THROW_FRAMES {
             raw.drain(..raw.len() - MAX_THROW_FRAMES);
         }
-        self.last_throw_exc_bits = exc.raw();
+        self.roots.last_throw_exc = exc;
         self.last_throw_frames = raw;
     }
 
@@ -274,14 +302,15 @@ impl Vm {
     pub fn clear_diagnostics(&mut self) {
         self.last_stop_context = None;
         self.last_throw_frames.clear();
-        self.last_throw_exc_bits = 0;
+        self.roots.last_throw_exc = Value::UNDEFINED;
         self.last_pause_reason = None;
     }
 
     /// Build a structured [`ThrownReport`] for `exc` without invoking guest JS code.
     pub fn inspect_thrown(&self, exc: Value) -> ThrownReport {
-        let vm_frames: Vec<ResolvedFrame> =
-            if !self.last_throw_frames.is_empty() && self.last_throw_exc_bits == exc.raw() {
+        let vm_frames: Vec<ResolvedFrame> = if !self.last_throw_frames.is_empty()
+            && self.roots.last_throw_exc.raw() == exc.raw()
+        {
                 self.last_throw_frames
                     .iter()
                     .map(|&r| self.resolve_frame(r))
@@ -312,8 +341,16 @@ impl Vm {
         let name = read_inert_str_prop(self, exc, "name", 256);
         let message = read_inert_str_prop(self, exc, "message", 4096);
         let code = read_inert_str_prop(self, exc, "code", 128);
-        let cap_reason = read_inert_str_prop(self, exc, "reason", 128);
-        let cap_name = read_inert_str_prop(self, exc, "cap", 256);
+        let cap_reason = if cap_denied_branded {
+            read_inert_str_prop(self, exc, "reason", 128)
+        } else {
+            None
+        };
+        let cap_name = if cap_denied_branded {
+            read_inert_str_prop(self, exc, "cap", 256)
+        } else {
+            None
+        };
         let guest_stack = read_inert_str_prop(self, exc, "stack", 16_384);
 
         let summary = match (name.as_deref(), message.as_deref()) {
@@ -446,5 +483,89 @@ impl Vm {
             max_caps: self.max_caps(),
             intl_enabled: cfg!(feature = "intl"),
         }
+    }
+}
+
+#[cfg(test)]
+mod llp_0016_vm_tests {
+    use super::*;
+    use crate::typed_array::{
+        AB_OP_RESIZE, AB_OP_TRANSFER, AB_OP_TRANSFER_FIXED, alloc_array_buffer,
+        builtin_array_buffer_proto_op,
+    };
+    use ibex_heap::{ArrayBufferCell, FLAG_HOST_ARENA};
+
+    #[test]
+    fn format_with_stack_prefers_immutable_vm_frames_over_spoofed_guest_stack() {
+        let report = ThrownReport {
+            summary: "Error: boom\n    at injected (fake.js:99:1)".into(),
+            name: Some("Error".into()),
+            message: Some("boom".into()),
+            code: None,
+            cap_reason: None,
+            cap_name: None,
+            cap_denied_branded: false,
+            guest_stack: Some("Error: fake\n    at spoofed (evil.js:1:1)".into()),
+            vm_frames: vec![ResolvedFrame {
+                mod_id: 0,
+                fn_id: 0,
+                pc: 0,
+                fn_name: "realFn".into(),
+                source_file: "snippet.ts".into(),
+                line: 4,
+                col: 7,
+            }],
+        };
+        let rendered = report.format_with_stack();
+        assert!(rendered.contains("realFn (snippet.ts:4:7)"), "{rendered}");
+        assert!(!rendered.contains("spoofed"), "guest_stack leaked: {rendered}");
+        assert!(!rendered.contains("evil.js"), "guest_stack leaked: {rendered}");
+
+        // When vm_frames is empty, guest_stack is labeled untrusted.
+        let fallback = ThrownReport {
+            vm_frames: Vec::new(),
+            ..report
+        };
+        let fb_str = fallback.format_with_stack();
+        assert!(fb_str.starts_with("[untrusted guest stack]\n"), "{fb_str}");
+    }
+
+    #[test]
+    fn flag_host_arena_array_buffer_rejects_transfer_resize_and_detach() {
+        let mut vm = Vm::new(crate::VmConfig::default()).expect("vm");
+        let ab_ptr = alloc_array_buffer(&mut vm, 16).expect("alloc ab");
+        unsafe {
+            let ab = vm.heap.ptr_to_raw(ab_ptr) as *mut ArrayBufferCell;
+            (*ab).header.meta |= FLAG_HOST_ARENA;
+        }
+        let r_ab = vm.push_root(Value::from_object(ab_ptr));
+        let ab_val = vm.root_at(r_ab);
+        assert!(builtin_array_buffer_proto_op(&mut vm, AB_OP_TRANSFER, ab_val, &[]).is_err());
+        let ab_val = vm.root_at(r_ab);
+        assert!(
+            builtin_array_buffer_proto_op(&mut vm, AB_OP_TRANSFER_FIXED, ab_val, &[]).is_err()
+        );
+        let ab_val = vm.root_at(r_ab);
+        assert!(
+            builtin_array_buffer_proto_op(
+                &mut vm,
+                AB_OP_RESIZE,
+                ab_val,
+                &[Value::from_f64(8.0)]
+            )
+            .is_err()
+        );
+        let ab_val = vm.root_at(r_ab);
+        assert!(vm.detach_array_buffer(ab_val).is_err());
+        // Backing EPT entry must remain live (never detached).
+        let live_ptr = vm.root_at(r_ab).as_ptr().unwrap();
+        let still_live = unsafe {
+            let ab = &*(vm.heap.ptr_to_raw(live_ptr) as *const ArrayBufferCell);
+            vm.heap
+                .ept
+                .is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER)
+        };
+        vm.pop_roots(r_ab);
+        assert!(still_live, "FLAG_HOST_ARENA buffer must remain attached");
     }
 }

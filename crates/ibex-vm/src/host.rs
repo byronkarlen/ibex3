@@ -12,7 +12,7 @@ use crate::object::alloc_native_fn;
 use crate::promise::{PROMISE_REJECTED, alloc_promise, resolve_promise, settle_promise};
 use crate::vm::{RunOutcome, Vm, VmError};
 use ibex_heap::OutOfMemory;
-use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL};
+use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL, FLAG_HOST_ARENA};
 use ibex_value::HeapPtr32;
 use ibex_value::Value;
 use std::sync::Arc;
@@ -993,6 +993,16 @@ impl Vm {
         Ok(count)
     }
 
+    /// Purge all queued Promise microtask jobs without executing guest JS.
+    ///
+    /// Used on abnormal stops (`Abort`, `OutOfFuel`, `DeadlineExceeded`, `Oom`) so orphaned
+    /// reactions cannot execute post-stop or leak into subsequent turns.
+    ///
+    /// @ref LLP 0016.000#21-vm-diagnostic--microtask-cleanup-cratesibex-vmsrcdiagnosticsrs-hostrs — clear_pending_microtasks
+    pub fn clear_pending_microtasks(&mut self) {
+        self.roots.microtasks.clear();
+    }
+
     /// Deterministically detach an `ArrayBuffer` (zeroing its `byteLength`, clearing `data_ptr`,
     /// and releasing any owned external payload so subsequent JS/TypedArray/seam reads safely
     /// observe a 0-length detached buffer).
@@ -1026,11 +1036,12 @@ impl Vm {
                 "detach_array_buffer requires an ArrayBuffer object".into(),
             ));
         };
-        let (is_ab, is_ext, view_count, ext_id) = unsafe {
+        let (is_ab, is_ext, is_host_arena, view_count, ext_id) = unsafe {
             let ab = &*(self.heap.ptr_to_raw(ptr) as *const ArrayBufferCell);
             (
                 ab.header.kind() == Some(CellKind::ArrayBuffer),
                 (ab.header.flags() & FLAG_EXTERNAL) != 0,
+                (ab.header.flags() & FLAG_HOST_ARENA) != 0,
                 ab.header.aux(),
                 ab.ext_id,
             )
@@ -1038,6 +1049,11 @@ impl Vm {
         if !is_ab {
             return Err(VmError::Internal(
                 "detach_array_buffer requires an ArrayBuffer object".into(),
+            ));
+        }
+        if is_host_arena {
+            return Err(VmError::Internal(
+                "cannot detach a host-arena ArrayBuffer".into(),
             ));
         }
         unsafe {

@@ -12,19 +12,31 @@ use crate::{
 };
 
 /// Precomputed byte offsets of line starts for O(log N) span-to-(line, col) lookups,
-/// optionally remapped through an ECMA-426 / Source Map v3 table.
+/// optionally remapped through an ECMA-426 / Source Map v3 table or a constant `line_offset`
+/// (e.g. when a host wraps an agent snippet with a synthetic line-0 header).
+///
+/// @ref LLP 0016.000#22-entry-only-compileoptionsline_offset-cratesibex-compilesrclibrsdebug_inforslimitsrsresolverrs — entry-only line_offset
 pub(crate) struct LineIndex<'a> {
     source: &'a str,
     line_starts: Vec<u32>,
     source_map: Option<SourceMapV3>,
+    line_offset: i32,
 }
 
 impl<'a> LineIndex<'a> {
     pub fn new(source: &'a str) -> Self {
-        Self::with_source_map(source, None)
+        Self::with_source_map_and_offset(source, None, 0)
     }
 
-    pub fn with_source_map(source: &'a str, source_map: Option<SourceMapV3>) -> Self {
+    pub fn with_line_offset(source: &'a str, line_offset: i32) -> Self {
+        Self::with_source_map_and_offset(source, None, line_offset)
+    }
+
+    pub fn with_source_map_and_offset(
+        source: &'a str,
+        source_map: Option<SourceMapV3>,
+        line_offset: i32,
+    ) -> Self {
         let mut line_starts = vec![0u32];
         for (idx, b) in source.bytes().enumerate() {
             if b == b'\n' {
@@ -35,10 +47,11 @@ impl<'a> LineIndex<'a> {
             source,
             line_starts,
             source_map,
+            line_offset,
         }
     }
 
-    /// Convert a UTF-8 byte offset into raw 1-based `(line, col)` in `self.source`
+    /// Convert a UTF-8 byte offset into raw unshifted 1-based `(line, col)` in `self.source`
     /// (column in UTF-16 code units).
     pub fn raw_line_col(&self, offset: u32) -> (u32, u32) {
         let clamped = (offset as usize).min(self.source.len()) as u32;
@@ -53,13 +66,17 @@ impl<'a> LineIndex<'a> {
     }
 
     /// Convert a UTF-8 byte offset into 1-based `(line, col)`, remapping through any attached
-    /// Source Map v3 table.
+    /// Source Map v3 table or applying `self.line_offset` (clamped at 1).
     pub fn line_col(&self, offset: u32) -> (u32, u32) {
         let (line, col) = self.raw_line_col(offset);
         if let Some(sm) = &self.source_map
             && let Some((_, orig_line, orig_col)) = sm.lookup(line, col)
         {
             return (orig_line, orig_col);
+        }
+        if self.line_offset != 0 {
+            let shifted = (line as i64 - self.line_offset as i64).max(1) as u32;
+            return (shifted, col);
         }
         (line, col)
     }

@@ -8,6 +8,12 @@ license.workspace = true
 name = "ibex3-agent"
 path = "src/bin/ibex3-agent.rs"
 
+[features]
+default = []
+web-core = ["dep:ibex-web-core"]
+subtle-crypto = ["web-core", "ibex-web-core/subtle-crypto"]
+compression = ["web-core", "ibex-web-core/compression"]
+
 [dependencies]
 ibex-value = { path = "../ibex-value" }
 ibex-bc = { path = "../ibex-bc" }
@@ -15,4 +21,13 @@ ibex-heap = { path = "../ibex-heap" }
 ibex-vm = { path = "../ibex-vm" }
 ibex-compile = { path = "../ibex-compile" }
 ibex-seam = { path = "../ibex-seam" }
+ibex-web-core = { path = "../ibex-web-core", optional = true }
+oxc_allocator = "0.158"
+oxc_ast = "0.158"
+oxc_parser = "0.158"
+oxc_semantic = "0.158"
+oxc_span = "0.158"
 sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

