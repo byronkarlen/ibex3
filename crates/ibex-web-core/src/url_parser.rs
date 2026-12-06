@@ -143,7 +143,7 @@ fn parse_host(raw: &str, special: bool) -> Result<String, &'static str> {
         }
         return Ok(percent_encode_str(raw, encode_c0));
     }
-    let decoded = percent_decode_lossy(raw);
+    let decoded = percent_decode_cow(raw);
     for &b in decoded.as_bytes() {
         if matches!(
             b,
@@ -152,23 +152,50 @@ fn parse_host(raw: &str, special: bool) -> Result<String, &'static str> {
             return Err("forbidden domain code point");
         }
     }
-    let lower = decoded.to_ascii_lowercase();
+    let lower = if decoded.bytes().any(|b| b.is_ascii_uppercase()) {
+        decoded.to_ascii_lowercase()
+    } else {
+        decoded.into_owned()
+    };
     if let Some(ipv4) = try_parse_ipv4(&lower)? {
         return Ok(ipv4.to_string());
     }
     Ok(lower)
 }
 
+/// @ref LLP 0007.012#21-zero-re-parse-canonical-url-getters--zero-alloc-urlsearchparams-url_parserrs-url_apirs — stack-allocated IPv4 check
 fn try_parse_ipv4(s: &str) -> Result<Option<std::net::Ipv4Addr>, &'static str> {
-    let mut parts: Vec<&str> = s.split('.').collect();
-    if parts.last() == Some(&"") {
-        parts.pop();
-    }
-    if parts.is_empty() || parts.len() > 4 {
+    // Fast-exit for ordinary domain names (e.g. "api.example.com"): last byte of a valid
+    // IPv4 literal must be an ASCII hex digit or trailing '.'.
+    let bytes = s.as_bytes();
+    let Some(&last_b) = bytes.last() else {
+        return Ok(None);
+    };
+    if !last_b.is_ascii_hexdigit() && last_b != b'.' {
         return Ok(None);
     }
-    let mut nums: Vec<u64> = Vec::with_capacity(parts.len());
-    for (i, &p) in parts.iter().enumerate() {
+    let mut parts = [""; 4];
+    let mut n_parts = 0usize;
+    let mut trailing_empty = false;
+    for part in s.split('.') {
+        if n_parts < 4 {
+            parts[n_parts] = part;
+            n_parts += 1;
+        } else if part.is_empty() && !trailing_empty {
+            trailing_empty = true;
+        } else {
+            return Ok(None);
+        }
+    }
+    if !trailing_empty && n_parts > 0 && parts[n_parts - 1].is_empty() {
+        n_parts -= 1;
+    }
+    if n_parts == 0 {
+        return Ok(None);
+    }
+    let mut nums = [0u64; 4];
+    for i in 0..n_parts {
+        let p = parts[i];
         if p.is_empty() {
             return Ok(None);
         }
@@ -190,28 +217,22 @@ fn try_parse_ipv4(s: &str) -> Result<Option<std::net::Ipv4Addr>, &'static str> {
             None
         };
         match parsed {
-            Some(n) => nums.push(n),
-            None => {
-                // Only treat as IPv4 failure if the last label was numeric-looking
-                if i == parts.len() - 1 {
-                    return Ok(None);
-                }
-                return Ok(None);
-            }
+            Some(n) => nums[i] = n,
+            None => return Ok(None),
         }
     }
-    let last = *nums.last().unwrap();
-    let max_last = 1u64 << (8 * (5 - nums.len()));
+    let last = nums[n_parts - 1];
+    let max_last = 1u64 << (8 * (5 - n_parts));
     if last >= max_last {
         return Err("IPv4 address out of range");
     }
-    for &n in &nums[..nums.len() - 1] {
+    for &n in &nums[..n_parts - 1] {
         if n > 255 {
             return Err("IPv4 octet out of range");
         }
     }
     let mut ipv4 = last;
-    for (i, &n) in nums[..nums.len() - 1].iter().enumerate() {
+    for (i, &n) in nums[..n_parts - 1].iter().enumerate() {
         ipv4 += n << (8 * (3 - i));
     }
     Ok(Some(std::net::Ipv4Addr::from(ipv4 as u32)))
@@ -294,7 +315,6 @@ fn is_double_dot(seg: &str) -> bool {
 }
 
 fn push_path_segments(segments: &mut Vec<String>, raw_path: &str, special: bool) {
-    let mut cur = String::new();
     let flush = |segs: &mut Vec<String>, s: &str, is_end: bool| {
         if is_double_dot(s) {
             segs.pop();
@@ -310,19 +330,14 @@ fn push_path_segments(segments: &mut Vec<String>, raw_path: &str, special: bool)
         }
     };
     let bytes = raw_path.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let ch = raw_path[i..].chars().next().unwrap();
-        let is_sep = ch == '/' || (special && ch == '\\');
-        if is_sep {
-            flush(segments, &cur, false);
-            cur.clear();
-        } else {
-            cur.push(ch);
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'/' || (special && b == b'\\') {
+            flush(segments, &raw_path[start..i], false);
+            start = i + 1;
         }
-        i += ch.len_utf8();
     }
-    flush(segments, &cur, true);
+    flush(segments, &raw_path[start..], true);
 }
 
 fn split_query_and_fragment(s: &str) -> (&str, Option<&str>, Option<&str>) {
@@ -788,8 +803,89 @@ impl ParsedUrl {
     }
 }
 
-fn percent_decode_lossy(s: &str) -> String {
+/// Zero-allocation component slices extracted directly from a canonical `ParsedUrl::href()`.
+///
+/// @ref LLP 0007.012#21-zero-re-parse-canonical-url-getters--zero-alloc-urlsearchparams-url_parserrs-url_apirs — zero-alloc canonical href slicing
+pub struct CanonicalHrefSlices<'a> {
+    pub scheme: &'a str,
+    pub protocol: &'a str,
+    pub username: &'a str,
+    pub password: &'a str,
+    pub host: &'a str,
+    pub hostname: &'a str,
+    pub port: &'a str,
+    pub pathname: &'a str,
+    pub search: &'a str,
+    pub hash: &'a str,
+}
+
+pub fn slice_canonical_href(href: &str) -> Option<CanonicalHrefSlices<'_>> {
+    let colon = href.find(':')?;
+    let scheme = &href[..colon];
+    let protocol = &href[..=colon];
+    let rest = &href[colon + 1..];
+    let (before_hash, hash) = match rest.find('#') {
+        Some(i) => (&rest[..i], if i + 1 < rest.len() { &rest[i..] } else { "" }),
+        None => (rest, ""),
+    };
+    let (before_qf, search) = match before_hash.find('?') {
+        Some(i) => (
+            &before_hash[..i],
+            if i + 1 < before_hash.len() { &before_hash[i..] } else { "" },
+        ),
+        None => (before_hash, ""),
+    };
+    let (username, password, host, hostname, port, pathname) =
+        if let Some(after_slashes) = before_qf.strip_prefix("//") {
+            let (auth, pathname) = match after_slashes.find('/') {
+                Some(i) => (&after_slashes[..i], &after_slashes[i..]),
+                None => (after_slashes, ""),
+            };
+            let (userinfo, host) = match auth.rfind('@') {
+                Some(i) => (&auth[..i], &auth[i + 1..]),
+                None => ("", auth),
+            };
+            let (username, password) = if userinfo.is_empty() {
+                ("", "")
+            } else if let Some(c) = userinfo.find(':') {
+                (&userinfo[..c], &userinfo[c + 1..])
+            } else {
+                (userinfo, "")
+            };
+            let (hostname, port) = if host.starts_with('[') {
+                if let Some(end) = host.find(']') {
+                    (&host[..=end], host[end + 1..].strip_prefix(':').unwrap_or(""))
+                } else {
+                    (host, "")
+                }
+            } else if let Some(c) = host.rfind(':') {
+                (&host[..c], &host[c + 1..])
+            } else {
+                (host, "")
+            };
+            (username, password, host, hostname, port, pathname)
+        } else {
+            ("", "", "", "", "", before_qf)
+        };
+    Some(CanonicalHrefSlices {
+        scheme,
+        protocol,
+        username,
+        password,
+        host,
+        hostname,
+        port,
+        pathname,
+        search,
+        hash,
+    })
+}
+
+fn percent_decode_cow(s: &str) -> std::borrow::Cow<'_, str> {
     let bytes = s.as_bytes();
+    if !bytes.contains(&b'%') {
+        return std::borrow::Cow::Borrowed(s);
+    }
     let mut raw = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -807,7 +903,175 @@ fn percent_decode_lossy(s: &str) -> String {
         raw.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&raw).into_owned()
+    std::borrow::Cow::Owned(match String::from_utf8(raw) {
+        Ok(valid) => valid,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
+fn form_decode_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b == b'+' || b == b'%') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut raw = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'+' {
+            raw.push(b' ');
+            i += 1;
+        } else if b == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h1), Some(h2)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            raw.push(((h1 << 4) | h2) as u8);
+            i += 3;
+        } else {
+            raw.push(b);
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(match String::from_utf8(raw) {
+        Ok(valid) => valid,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
+#[inline]
+fn is_plain_form_comp(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_' | b'+'))
+}
+
+/// Zero-alloc lookup of the first matching value for `key` in a `URLSearchParams` query string.
+pub fn urlencoded_get<'a>(input: &'a str, key: &str) -> Option<std::borrow::Cow<'a, str>> {
+    let s = input.strip_prefix('?').unwrap_or(input);
+    if s.is_empty() {
+        return None;
+    }
+    for part in s.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = match part.find('=') {
+            Some(i) => (&part[..i], &part[i + 1..]),
+            None => (part, ""),
+        };
+        if form_decode_cow(k_raw).as_ref() == key {
+            return Some(form_decode_cow(v_raw));
+        }
+    }
+    None
+}
+
+/// Zero-alloc presence check for `key` (and optional `val`) in a `URLSearchParams` query string.
+pub fn urlencoded_has(input: &str, key: &str, val: Option<&str>) -> bool {
+    let s = input.strip_prefix('?').unwrap_or(input);
+    if s.is_empty() {
+        return false;
+    }
+    for part in s.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = match part.find('=') {
+            Some(i) => (&part[..i], &part[i + 1..]),
+            None => (part, ""),
+        };
+        if form_decode_cow(k_raw).as_ref() == key
+            && val.is_none_or(|tv| form_decode_cow(v_raw).as_ref() == tv)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-alloc entry count for `URLSearchParams.prototype.size`.
+pub fn urlencoded_count(input: &str) -> usize {
+    let s = input.strip_prefix('?').unwrap_or(input);
+    if s.is_empty() {
+        return 0;
+    }
+    s.split('&').filter(|p| !p.is_empty()).count()
+}
+
+/// Returns `true` iff `input` is already in exact `serialize_urlencoded` canonical form
+/// (no percent escapes, no empty segments, every segment `k=v` with canonical form bytes).
+pub fn is_canonical_urlencoded(input: &str) -> bool {
+    if input.is_empty() {
+        return true;
+    }
+    if input.starts_with('?') {
+        return false;
+    }
+    for part in input.split('&') {
+        if part.is_empty() {
+            return false;
+        }
+        let Some(eq) = part.find('=') else {
+            return false;
+        };
+        if !is_plain_form_comp(&part[..eq]) || !is_plain_form_comp(&part[eq + 1..]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Single-pass `URLSearchParams.prototype.set(key, val)` without intermediate `Vec<(String, String)>`.
+pub fn urlencoded_set(input: &str, key: &str, val: &str) -> String {
+    let s = input.strip_prefix('?').unwrap_or(input);
+    let mut out = String::with_capacity(s.len() + key.len() + val.len() + 4);
+    let mut found = false;
+    if !s.is_empty() {
+        for part in s.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw, has_eq) = match part.find('=') {
+                Some(i) => (&part[..i], &part[i + 1..], true),
+                None => (part, "", false),
+            };
+            let ek = form_decode_cow(k_raw);
+            if ek.as_ref() == key {
+                if !found {
+                    if !out.is_empty() {
+                        out.push('&');
+                    }
+                    push_form_urlencoded_component(&mut out, key);
+                    out.push('=');
+                    push_form_urlencoded_component(&mut out, val);
+                    found = true;
+                }
+            } else {
+                if !out.is_empty() {
+                    out.push('&');
+                }
+                if has_eq && is_plain_form_comp(k_raw) && is_plain_form_comp(v_raw) {
+                    out.push_str(part);
+                } else {
+                    push_form_urlencoded_component(&mut out, &ek);
+                    out.push('=');
+                    let ev = form_decode_cow(v_raw);
+                    push_form_urlencoded_component(&mut out, &ev);
+                }
+            }
+        }
+    }
+    if !found {
+        if !out.is_empty() {
+            out.push('&');
+        }
+        push_form_urlencoded_component(&mut out, key);
+        out.push('=');
+        push_form_urlencoded_component(&mut out, val);
+    }
+    out
 }
 
 /// Decode an `application/x-www-form-urlencoded` string (`+` -> space, `%XX` -> UTF-8).
@@ -825,8 +1089,8 @@ pub fn parse_urlencoded(input: &str) -> Vec<(String, String)> {
             Some(i) => (&part[..i], &part[i + 1..]),
             None => (part, ""),
         };
-        let k = percent_decode_lossy(&k_raw.replace('+', " "));
-        let v = percent_decode_lossy(&v_raw.replace('+', " "));
+        let k = form_decode_cow(k_raw).into_owned();
+        let v = form_decode_cow(v_raw).into_owned();
         out.push((k, v));
     }
     out
@@ -865,4 +1129,74 @@ pub fn serialize_urlencoded(pairs: &[(String, String)]) -> String {
         push_form_urlencoded_component(&mut out, v);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_href_slices_match_parsed_url_exact() {
+        let cases = [
+            "https://api.example.com/v1/items?min_score=50&region=us-east#top",
+            "http://user:p%40ss@example.com:8080/a/b/c?x=1&y=2",
+            "http://[::1]:9000/path?q=1#frag",
+            "https://example.com:443/?#",
+            "file:///tmp/test.txt",
+            "mailto:alice@example.com?subject=hello",
+            "custom://hostonly",
+            "http://127.0.0.1/status",
+            "https://192.168.1.1:8443/a/../b",
+        ];
+        for raw in cases {
+            let p = ParsedUrl::parse(raw, None).unwrap_or_else(|e| panic!("parse {raw}: {e}"));
+            let href = p.href();
+            let s = slice_canonical_href(&href).expect("canonical href must slice");
+            assert_eq!(s.protocol, p.protocol(), "protocol for {raw}");
+            assert_eq!(s.username, p.username, "username for {raw}");
+            assert_eq!(s.password, p.password, "password for {raw}");
+            assert_eq!(s.host, p.host_str(), "host for {raw}");
+            assert_eq!(s.hostname, p.hostname(), "hostname for {raw}");
+            assert_eq!(s.port, p.port_str(), "port for {raw}");
+            assert_eq!(s.pathname, p.pathname(), "pathname for {raw}");
+            assert_eq!(s.search, p.search(), "search for {raw}");
+            assert_eq!(s.hash, p.hash(), "hash for {raw}");
+        }
+    }
+
+    #[test]
+    fn urlencoded_zero_alloc_helpers_match_parse_and_serialize() {
+        let q = "a=1&b=hello+world&a=2&c=%E2%9C%93&empty=&bare";
+        assert_eq!(urlencoded_get(q, "a").as_deref(), Some("1"));
+        assert_eq!(urlencoded_get(q, "b").as_deref(), Some("hello world"));
+        assert_eq!(urlencoded_get(q, "c").as_deref(), Some("✓"));
+        assert_eq!(urlencoded_get(q, "empty").as_deref(), Some(""));
+        assert_eq!(urlencoded_get(q, "bare").as_deref(), Some(""));
+        assert_eq!(urlencoded_get(q, "missing"), None);
+        assert!(urlencoded_has(q, "a", Some("2")));
+        assert!(!urlencoded_has(q, "a", Some("3")));
+        assert_eq!(urlencoded_count(q), 6);
+        assert!(!is_canonical_urlencoded(q));
+        assert!(is_canonical_urlencoded("host=api.example.com&min_score=50&region=us-east"));
+        assert!(!is_canonical_urlencoded("a=1%202"));
+        assert!(!is_canonical_urlencoded("a=1=2"));
+
+        // urlencoded_set must match parse + replace-first/remove-dups + serialize
+        let updated = urlencoded_set(q, "a", "99");
+        let mut pairs = parse_urlencoded(q);
+        let mut found = false;
+        let mut expected = Vec::new();
+        for (k, v) in pairs.drain(..) {
+            if k == "a" {
+                if !found {
+                    expected.push(("a".to_owned(), "99".to_owned()));
+                    found = true;
+                }
+            } else {
+                expected.push((k, v));
+            }
+        }
+        assert_eq!(updated, serialize_urlencoded(&expected));
+        assert_eq!(urlencoded_set("", "host", "api.example.com"), "host=api.example.com");
+    }
 }

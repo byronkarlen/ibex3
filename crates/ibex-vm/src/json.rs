@@ -263,6 +263,9 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     #[inline(always)]
     fn skip_ws(&mut self) {
+        if self.pos < self.bytes.len() && self.bytes[self.pos] > b' ' {
+            return;
+        }
         while self.pos < self.bytes.len() {
             match self.bytes[self.pos] {
                 b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
@@ -348,7 +351,8 @@ impl<'a> Parser<'a> {
         let mut fast_inline = true;
         loop {
             self.skip_ws();
-            // Shape-guided key prediction: single memcmp on raw `"key":` skips scanning, FNV, and trans_cache!
+            // Shape-guided key prediction: inline word-wise memcmp on raw `"key":` skips scanning, FNV, and trans_cache!
+            // @ref LLP 0007.012#22-tight-jsonparse-hot-loop-cratesibex-vmsrcjsonrs — inline word-wise key compare & deferred shape write
             if fast_inline {
                 let pred = self.key_pred[(cur_shape as usize) & 63];
                 let plen = pred.raw_len as usize;
@@ -356,8 +360,10 @@ impl<'a> Parser<'a> {
                 if plen > 0
                     && pred.parent_shape == cur_shape
                     && self.pos + plen <= self.bytes.len()
-                    && self.bytes[self.pos..self.pos + plen]
-                        == self.bytes[rstart..rstart + plen]
+                    && bytes_eq_short(
+                        &self.bytes[self.pos..self.pos + plen],
+                        &self.bytes[rstart..rstart + plen],
+                    )
                 {
                     self.pos += plen;
                     let val = match self.parse_value(vm) {
@@ -367,7 +373,7 @@ impl<'a> Parser<'a> {
                             return Err(e);
                         }
                     };
-                    if store_inline_slot_fast(vm, saved, pred.next_shape, pred.slot, val).is_err() {
+                    if store_inline_slot_deferred(vm, saved, pred.slot, val).is_err() {
                         vm.pop_roots(saved);
                         return Err(vm.make_range_error("out of memory"));
                     }
@@ -441,7 +447,7 @@ impl<'a> Parser<'a> {
                             slot,
                         };
                     }
-                    if store_inline_slot_fast(vm, saved, next_shape, slot, val).is_err() {
+                    if store_inline_slot_deferred(vm, saved, slot, val).is_err() {
                         vm.pop_roots(saved);
                         return Err(vm.make_range_error("out of memory"));
                     }
@@ -449,6 +455,10 @@ impl<'a> Parser<'a> {
                 } else {
                     fast_inline = false;
                     let cur_obj = vm.root_at(saved).as_ptr().unwrap();
+                    unsafe {
+                        (*(vm.heap.ptr_to_raw(cur_obj) as *mut ObjectCell)).header.extra =
+                            cur_shape;
+                    }
                     if put_own_prop_unchecked(vm, cur_obj, atom, val).is_err() {
                         vm.pop_roots(saved);
                         return Err(vm.make_range_error("out of memory"));
@@ -474,6 +484,12 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_err(vm, "JSON.parse: expected ',' or '}'"));
         }
         let res = vm.root_at(saved);
+        if fast_inline {
+            let cur_obj = res.as_ptr().unwrap();
+            unsafe {
+                (*(vm.heap.ptr_to_raw(cur_obj) as *mut ObjectCell)).header.extra = cur_shape;
+            }
+        }
         vm.pop_roots(saved);
         Ok(res)
     }
@@ -598,7 +614,7 @@ impl<'a> Parser<'a> {
                 let (cs, cl, catom) = self.key_cache[slot];
                 let cs = cs as usize;
                 let cl = cl as usize;
-                if cl == len && cl > 0 && &self.bytes[cs..cs + cl] == slice {
+                if cl == len && cl > 0 && bytes_eq_short(&self.bytes[cs..cs + cl], slice) {
                     return Ok((catom, false));
                 }
                 let s = core::str::from_utf8(slice)
@@ -830,14 +846,56 @@ impl<'a> Parser<'a> {
     }
 }
 
+#[inline(always)]
+fn bytes_eq_short(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    let mut pa = a.as_ptr();
+    let mut pb = b.as_ptr();
+    let mut rem = len;
+    unsafe {
+        while rem >= 8 {
+            if core::ptr::read_unaligned(pa as *const u64)
+                != core::ptr::read_unaligned(pb as *const u64)
+            {
+                return false;
+            }
+            pa = pa.add(8);
+            pb = pb.add(8);
+            rem -= 8;
+        }
+        if rem >= 4 {
+            if core::ptr::read_unaligned(pa as *const u32)
+                != core::ptr::read_unaligned(pb as *const u32)
+            {
+                return false;
+            }
+            pa = pa.add(4);
+            pb = pb.add(4);
+            rem -= 4;
+        }
+        while rem > 0 {
+            if *pa != *pb {
+                return false;
+            }
+            pa = pa.add(1);
+            pb = pb.add(1);
+            rem -= 1;
+        }
+    }
+    true
+}
+
 /// Fast nursery bump-allocation for ASCII JSON strings (`<= 1024` B) avoiding `Heap::alloc_gc` sync.
 ///
 /// @ref LLP 0007.010#2-nursery-direct-jsonparse-native-getter-pics-and-zero-alloc-url_parser — nursery-direct JSON string & object alloc
 #[inline(always)]
 fn alloc_ascii_nursery_json(vm: &mut Vm, slice: &[u8]) -> Result<HeapPtr32, ibex_heap::OutOfMemory> {
     let len = slice.len();
-    if len == 0 && !vm.state.empty_str.is_null() {
-        return Ok(vm.state.empty_str);
+    if len == 0 && !vm.roots.empty_str.is_null() {
+        return Ok(vm.roots.empty_str);
     }
     if len == 1 && !vm.state.ascii_chars.is_null() {
         let b = slice[0];
@@ -866,11 +924,31 @@ fn alloc_ascii_nursery_json(vm: &mut Vm, slice: &[u8]) -> Result<HeapPtr32, ibex
                 );
                 (*cell).hash = 0;
                 (*cell).byte_len = len as u32;
-                core::ptr::copy_nonoverlapping(
-                    slice.as_ptr(),
-                    raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>()),
-                    len,
-                );
+                let dst = raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>());
+                let src = slice.as_ptr();
+                if len <= 32 {
+                    let mut i = 0usize;
+                    while i + 8 <= len {
+                        core::ptr::write_unaligned(
+                            dst.add(i) as *mut u64,
+                            core::ptr::read_unaligned(src.add(i) as *const u64),
+                        );
+                        i += 8;
+                    }
+                    if i + 4 <= len {
+                        core::ptr::write_unaligned(
+                            dst.add(i) as *mut u32,
+                            core::ptr::read_unaligned(src.add(i) as *const u32),
+                        );
+                        i += 4;
+                    }
+                    while i < len {
+                        *dst.add(i) = *src.add(i);
+                        i += 1;
+                    }
+                } else {
+                    core::ptr::copy_nonoverlapping(src, dst, len);
+                }
             }
             return Ok(HeapPtr32::new(off));
         }
@@ -917,10 +995,9 @@ fn alloc_object_nursery_json(
 }
 
 #[inline(always)]
-fn store_inline_slot_fast(
+fn store_inline_slot_deferred(
     vm: &mut Vm,
     obj_root: usize,
-    next_shape: u32,
     slot: u16,
     val: Value,
 ) -> Result<(), ibex_heap::OutOfMemory> {
@@ -935,8 +1012,6 @@ fn store_inline_slot_fast(
     };
     let cur_obj = vm.root_at(obj_root).as_ptr().unwrap();
     unsafe {
-        let raw = vm.heap.ptr_to_raw(cur_obj);
-        (*(raw as *mut ObjectCell)).header.extra = next_shape;
         let slots = object_inline_slots_mut(vm.heap.cage_base(), cur_obj);
         slots[slot as usize] = sv;
     }

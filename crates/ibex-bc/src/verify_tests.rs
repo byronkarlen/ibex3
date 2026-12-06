@@ -524,3 +524,82 @@ fn pass2_verifier_rejects_rest_cell_leak_unlisted_builtins_and_host_cap_spoofing
         verify_function(&view, 0).expect("properly attributed & declared HostCapResolve verifies");
     }
 }
+
+#[test]
+fn verify_cache_matches_stateless_on_nested_closures_and_rejects_bad_capture() {
+    // 3-level nested closure: outer (0 upvals) -> mid (1 cell upval) -> inner (1 cell upval).
+    // Verifies both valid (cell passed down) and invalid (non-cell passed) match stateless results.
+    for valid in [true, false] {
+        let mut mb = ModuleBuilder::new();
+        let s_in = mb.intern_string("inner");
+        let s_mid = mb.intern_string("mid");
+        let s_out = mb.intern_string("outer");
+
+        let mut ein = Emitter::new();
+        ein.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        ein.emit_u8_u8(Opcode::LoadCell, 1, 0);
+        ein.emit_u8(Opcode::Ret, 1);
+        let in_id = mb.add_function(FuncBuild {
+            name_str: s_in,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: ein.finish(),
+            handlers: vec![],
+        });
+
+        let mut emid = Emitter::new();
+        emid.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        emid.emit_u8_u16_u8(Opcode::NewClosure1, 1, in_id, 0);
+        emid.emit_u8(Opcode::Ret, 1);
+        let mid_id = mb.add_function(FuncBuild {
+            name_str: s_mid,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: emid.finish(),
+            handlers: vec![],
+        });
+
+        let mut eout = Emitter::new();
+        eout.emit_u8_i8(Opcode::LoadI8, 0, 7);
+        if valid {
+            eout.emit_u8_u8(Opcode::NewCell, 1, 0);
+        } else {
+            eout.emit_u8_u8(Opcode::Mov, 1, 0);
+        }
+        eout.emit_u8_u16_u8(Opcode::NewClosure1, 2, mid_id, 1);
+        eout.emit_u8(Opcode::Ret, 2);
+        let out_id = mb.add_function(FuncBuild {
+            name_str: s_out,
+            num_regs: 3,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: eout.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(out_id as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+
+        let mut cache = VerifyCache::new(view.header.num_functions as usize);
+        for id in [out_id as u32, mid_id as u32, in_id as u32] {
+            let r_cached = verify_function_cached(&view, id, &mut cache);
+            let r_plain = verify_function(&view, id);
+            assert_eq!(
+                r_cached.is_ok(),
+                r_plain.is_ok(),
+                "cache mismatch for valid={valid} fn={id}"
+            );
+            if id == out_id as u32 {
+                assert_eq!(r_cached.is_ok(), valid);
+            }
+        }
+    }
+}

@@ -45,7 +45,7 @@ mod ts;
 
 use std::{fmt, path::Path};
 
-use ibex_bc::{ModuleBuilder, verify_function, verify_module_header};
+use ibex_bc::{ModuleBuilder, VerifyCache, verify_function_cached, verify_module_header};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Program;
 use oxc_parser::Parser;
@@ -478,9 +478,11 @@ fn compile_parsed_with_report<'a>(
     module.set_entry(0);
     let bytes = module.finish();
     let view = verify_module_header(&bytes).map_err(|e| CompileError::new(e.to_string()))?;
+    let mut verify_cache = VerifyCache::new(view.header.num_functions as usize);
     for id in 0..view.header.num_functions {
         opts.check_cancelled(CancelPoint::Verify)?;
-        verify_function(&view, id).map_err(|e| CompileError::new(e.to_string()))?;
+        verify_function_cached(&view, id, &mut verify_cache)
+            .map_err(|e| CompileError::new(e.to_string()))?;
     }
     let report = boundary_ctx
         .map(boundary_check::BoundaryCtx::into_report)

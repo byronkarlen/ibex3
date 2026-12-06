@@ -28,7 +28,10 @@ pub use manifest::{
 };
 pub use opcode::Opcode;
 pub use spec::{OPCODE_SPECS, OpcodeFlags, OpcodeSpec, OperandKind, OperandSpec};
-pub use verify::{VerifyError, is_allowed_call_builtin, verify_function, verify_module_header};
+pub use verify::{
+    VerifyCache, VerifyError, is_allowed_call_builtin, verify_function, verify_function_cached,
+    verify_module_header,
+};
 
 #[cfg(test)]
 mod tests {

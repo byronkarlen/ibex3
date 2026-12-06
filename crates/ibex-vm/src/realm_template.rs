@@ -1070,6 +1070,7 @@ impl Vm {
                     obj_tmpls,
                     arr_tmpls,
                     arr_tmpl_doubles: arr_doubles,
+                    verify_cache: ibex_bc::VerifyCache::new(verified.len()),
                     verified,
                     entry_func: tm.entry_func,
                     declared_caps: tm.declared_caps.clone(),

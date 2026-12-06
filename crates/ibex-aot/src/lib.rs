@@ -21,7 +21,7 @@ pub use select::{
     parse_selection_manifest, plan_selective_aot,
 };
 
-use ibex_bc::{verify_function, verify_module_header};
+use ibex_bc::{VerifyCache, verify_function_cached, verify_module_header};
 use std::fmt::Write;
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -80,8 +80,9 @@ pub fn emit_c_module(ibc_bytes: &[u8]) -> Result<String, String> {
 pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Result<String, String> {
     let view = verify_module_header(ibc_bytes).map_err(|e| e.to_string())?;
     let nf = view.header.num_functions;
+    let mut verify_cache = VerifyCache::new(nf as usize);
     for id in 0..nf {
-        verify_function(&view, id).map_err(|e| e.to_string())?;
+        verify_function_cached(&view, id, &mut verify_cache).map_err(|e| e.to_string())?;
     }
     let hash = fnv1a64(ibc_bytes);
     let prefix = &opts.symbol_prefix;

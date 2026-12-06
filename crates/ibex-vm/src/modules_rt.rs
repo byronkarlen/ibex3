@@ -11,8 +11,8 @@ use crate::object::{
 };
 use crate::vm::{Vm, VmError};
 use ibex_bc::{
-    ExceptionHandler, FunctionMeta, IbcHeader, LiteralConst, ModuleView, format_profile_bits,
-    verify_function, verify_module_header,
+    ExceptionHandler, FunctionMeta, IbcHeader, LiteralConst, ModuleView, VerifyCache,
+    format_profile_bits, verify_function_cached, verify_module_header,
 };
 use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayKind};
 use ibex_value::{HeapPtr32, SmallValue, Value};
@@ -179,6 +179,7 @@ pub struct LoadedModule {
     pub arr_tmpls: Box<[ArrTmplEntry]>,
     pub arr_tmpl_doubles: Vec<Arc<[f64]>>,
     pub verified: Vec<bool>,
+    pub verify_cache: VerifyCache,
     pub entry_func: u32,
     /// `(package_id, cap_spec)` pairs declared in this module's verified `.ibc` `CapManifest`.
     /// Checked by `BuiltinId::HostCapResolve` (`405`) so crafted bytecode cannot resolve undeclared caps.
@@ -397,6 +398,7 @@ impl Vm {
             arr_tmpls,
             arr_tmpl_doubles: vec![empty_doubles; na],
             verified: vec![false; nf],
+            verify_cache: VerifyCache::new(nf),
             entry_func,
             declared_caps,
         });
@@ -435,8 +437,12 @@ impl Vm {
         if m.verified[idx] {
             return Ok(m.funcs[idx].code);
         }
-        let view = m.view();
-        verify_function(&view, fn_id).map_err(|e| VmError::Verify(e.to_string()))?;
+        let view = ModuleView {
+            bytes: &m.bytes,
+            header: m.header,
+        };
+        verify_function_cached(&view, fn_id, &mut m.verify_cache)
+            .map_err(|e| VmError::Verify(e.to_string()))?;
         let code = view
             .function_code(&m.func_metas[idx])
             .ok_or_else(|| VmError::Verify("code out of bounds".into()))?;
