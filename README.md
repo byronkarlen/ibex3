@@ -48,10 +48,10 @@ Instead of claiming "fully verified," `ibex3` tracks an explicit machine-readabl
 | **`rquickjs` / QuickJS-ng** | Tiny general C/Rust embedding | 2.15× slower than Hermes (**3.8× slower** than `ibex3`) | No | C API / wrapper crate | Interrupt callback only | Yes | Mature |
 | **`boa_engine`** | Pure-Rust JS embedding | Slower than QuickJS/Hermes | No | Pure Rust | No | Yes | Mature (0.x) |
 | **Hermes / Static Hermes** | React Native & mobile JS | 1.00× (Hermes) / **1.30× faster** (`shermes`\*) | Partial / Flow-oriented | C++ / JSI / CMake + ICU | No | Yes (HBC + build-time AOT) | Production (Meta) |
-| **`deno_core` / V8 / JSC** | Full JIT server/desktop JS | 4.8–5.6× faster (JIT warmed) | Deno/Bun yes | Heavy C++ bindings | No (process/isolate level) | Yes, JITless (lower perf) | Production |
+| **`deno_core` / V8 / JSC** | Full JIT server/desktop JS | 4.8–5.6× faster on this suite (faster still once JIT-warmed) | Deno/Bun yes | Heavy C++ bindings | No (process/isolate level) | Yes, JITless (lower perf) | Production |
 | **QuickJS in Wasmtime** | Hardened Wasm-sandboxed JS | Slower than native QuickJS | No | Wasm linear memory | Wasm fuel + mature Wasm boundary | Yes (Wasm interp/AOT) | Production |
 
-*\* Static Hermes (`0.77×` Hermes, i.e., `1.30×` faster) measured on the same 21-kernel suite in committed [`bench/results-8engine-aot-450a.json`](./bench/results-8engine-aot-450a.json), where `ibex3` (interp) ran `0.50×` and `ibex3-aot` ran `0.25×`.*
+*\* Static Hermes (`0.77×` Hermes, i.e., `1.30×` faster) was measured on the same 21-kernel suite in an earlier Ryzen 5 3600 run ([`bench/results-8engine-aot-450a.json`](./bench/results-8engine-aot-450a.json), where `ibex3` interp ran `0.50×` and `ibex3-aot` ran `0.25×`).*
 
 ---
 
@@ -76,7 +76,7 @@ Measured on AMD Ryzen AI 9 HX 370 (Zen 5, idle, CPU 2, 5 samples, commit `a3efde
 
 ### Additional Platforms & Isolation Latency
 
-- **macOS arm64 — Apple M5 Ultra** ([`bench/results-m5ultra-pgo.json`](./bench/results-m5ultra-pgo.json), Apple Clang 21 + Rust PGO, 5 samples, `a3efde5`): PGO `ibex3` (`1.81 MiB` stripped; `1.15 MiB` `release-size`, `1.60 MiB` `release`) boots in **`6.99 ms` / `3.8 MiB` RSS** vs. Node `39.03 ms` (`43.6 MiB`) and Bun `55.01 ms` (`28.1 MiB`). `ibex3-aot` runs at `1.11×` Node / `1.06×` Bun on the 8 `J` kernels.
+- **macOS arm64 — Apple M5 Ultra** ([`bench/results-m5ultra-pgo.json`](./bench/results-m5ultra-pgo.json), Apple Clang 21 + Rust PGO, 5 samples, `a3efde5`): PGO `ibex3` (`1.81 MiB` stripped; `1.15 MiB` `release-size`, `1.60 MiB` `release`) boots in **`6.99 ms` / `3.8 MiB` RSS** vs. Node `39.03 ms` (`43.6 MiB`) and Bun `55.01 ms` (`28.1 MiB`). On the 8 `J` kernels, `ibex3-aot` lands within 6–11% of Bun and Node (`1.06×` Bun / `1.11×` Node execution time).
 - **Android arm64 — Pixel 5** ([`bench/results-android-pixel5.json`](./bench/results-android-pixel5.json), Kryo 475 Prime, 5 samples, `ce00904`): `ibex3` vs. `hermes-v260318099.0.4` (`libhermesvmlean_a`, `5.25 MiB` stripped) ran **2.15× faster overall** (`0.47×`), **2.99× faster** on the 8 `J` kernels (`0.33×`), and **1.63× faster** on cold boot (`0.61×`) with **3.6 MiB** peak RSS vs. 5.5 MiB.
 - **Seam & isolation latency** (`cargo test --release -p ibex-seam --test exact3_fullstack_e2e -- --nocapture`):
   - Pooled zero-`mmap` `RealmTemplate` reset: **`20 µs`** (M5 Ultra) / **`25 µs`** (Zen 5).
@@ -85,7 +85,7 @@ Measured on AMD Ryzen AI 9 HX 370 (Zen 5, idle, CPU 2, 5 samples, commit `a3efde
 
 ### Footprint by Configuration (Linux x86-64 `--release`, stripped, `HEAD`)
 
-Because runtime compilation (`ibex-compile` / Oxc) is strictly separate from the bytecode VM, binary size depends on what you link:
+Because runtime compilation (`ibex-compile` / Oxc) is strictly separate from the bytecode VM, binary size depends on what you link *(current `HEAD` is ~0.4 MiB larger than the `a3efde5` benchmark build above after adding `--json`/`--describe` diagnostics, `IBS0` v10 snapshot validation, and EPT hardening)*:
 
 | Binary / Configuration | What's Linked | Stripped Size (Linux x86-64 `--release`) |
 |---|---|---:|
@@ -286,7 +286,8 @@ end_seam_turn(scope.vm())?;
 
 let res_live = scope.get(h_res);
 let first_row = read_record_row(scope.vm(), &row_shape, res_live)?;
-let digest_val = get_plain_prop(scope.vm(), scope.get(h_res), "digest")?;
+let res_live = scope.get(h_res);
+let digest_val = get_plain_prop(scope.vm(), res_live, "digest")?;
 let raw_bytes: &[u8] = as_bytes(scope.vm(), digest_val)?;
 ```
 
