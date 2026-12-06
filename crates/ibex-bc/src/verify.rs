@@ -323,9 +323,11 @@ pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), Veri
 struct DecodedFunction {
     num_regs: usize,
     num_upvalues: u16,
-    inst_pcs: Vec<usize>,
+    needs_type_analysis: bool,
+    num_leaders: usize,
+    inst_pcs: Vec<u32>,
     pc_to_idx: Vec<u32>,
-    is_leader: Vec<bool>,
+    leader_id: Vec<u32>,
     closure_targets: Vec<u32>,
     handlers: Vec<(usize, usize, usize, u8)>, // (try_start, try_end, handler_idx, exc_reg)
 }
@@ -379,11 +381,12 @@ fn verify_function_structure(
 
     // Pass 1: record valid instruction boundaries and verify operands.
     let mut pc_to_idx = vec![u32::MAX; code.len()];
-    let mut inst_pcs = Vec::with_capacity(code.len() / 3 + 1);
+    let mut inst_pcs: Vec<u32> = Vec::with_capacity(code.len() / 3 + 1);
     let mut closure_targets = Vec::new();
     let mut jumps: Vec<(usize, isize)> = Vec::new();
     let mut pc = 0usize;
     let mut last_op = Opcode::RetUndef;
+    let mut needs_type_analysis = false;
     let nr = meta.num_regs as usize;
 
     let chk_reg = |r: u8, pc: usize| -> Result<(), VerifyError> {
@@ -399,7 +402,7 @@ fn verify_function_structure(
 
     while pc < code.len() {
         pc_to_idx[pc] = inst_pcs.len() as u32;
-        inst_pcs.push(pc);
+        inst_pcs.push(pc as u32);
         let op = Opcode::from_u8(code[pc]).ok_or_else(|| {
             VerifyError::new(
                 "inst.opcode",
@@ -524,6 +527,20 @@ fn verify_function_structure(
                 OperandKind::U8 | OperandKind::I8 | OperandKind::U16 | OperandKind::I32 => {}
             }
         }
+        // @ref LLP 0007.011#23-sound-bytecode-verifier-fast-path--flat-dataflow-storage-cratesibex-bcsrcverifyrs — skip dataflow on pure leaf functions
+        if matches!(
+            op,
+            Opcode::PutOwnBySlot
+                | Opcode::NewCell
+                | Opcode::LoadCell
+                | Opcode::StoreCell
+                | Opcode::GetUpval
+                | Opcode::NewClosure
+                | Opcode::NewClosure1
+                | Opcode::SetClosureUpval
+        ) {
+            needs_type_analysis = true;
+        }
         // @ref LLP 0015#6-phased-execution-plan — Pass-1 CallBuiltin (bid, argc) allowlist across all decoded instructions
         if op == Opcode::CallBuiltin {
             let bid = rd_u16(ins, 2);
@@ -533,6 +550,9 @@ fn verify_function_structure(
                     "inst.forbidden_builtin",
                     format!("fn {func_id} pc {pc}: forbidden CallBuiltin id {bid} argc {argc}"),
                 ));
+            }
+            if bid == 405 {
+                needs_type_analysis = true;
             }
         }
         last_op = op;
@@ -547,9 +567,16 @@ fn verify_function_structure(
         ));
     }
 
-    let mut is_leader = vec![false; inst_pcs.len()];
-    if !is_leader.is_empty() {
-        is_leader[0] = true;
+    let mut leader_id = vec![u32::MAX; inst_pcs.len()];
+    let mut num_leaders = 0usize;
+    let mut mark_leader = |idx: usize| {
+        if leader_id[idx] == u32::MAX {
+            leader_id[idx] = num_leaders as u32;
+            num_leaders += 1;
+        }
+    };
+    if !inst_pcs.is_empty() {
+        mark_leader(0);
     }
 
     // Pass 2: verify every jump target lands on an instruction boundary.
@@ -566,7 +593,7 @@ fn verify_function_structure(
                 format!("fn {func_id} pc {src}: invalid jump target {tgt}"),
             ));
         }
-        is_leader[pc_to_idx[tgt] as usize] = true;
+        mark_leader(pc_to_idx[tgt] as usize);
     }
 
     // Pass 3: verify exception handlers.
@@ -603,16 +630,18 @@ fn verify_function_structure(
             ));
         }
         let hidx = pc_to_idx[hp] as usize;
-        is_leader[hidx] = true;
+        mark_leader(hidx);
         handlers.push((s, e, hidx, exc_reg));
     }
 
     Ok(DecodedFunction {
         num_regs: nr,
         num_upvalues: meta.num_upvalues,
+        needs_type_analysis,
+        num_leaders,
         inst_pcs,
         pc_to_idx,
-        is_leader,
+        leader_id,
         closure_targets,
         handlers,
     })
@@ -683,6 +712,9 @@ fn verify_heap_operands(
     func_id: u32,
     decoded: &DecodedFunction,
 ) -> Result<(), VerifyError> {
+    if !decoded.needs_type_analysis {
+        return Ok(());
+    }
     let mut child_demands: HashMap<u32, UpvalDemands> = HashMap::new();
     if !decoded.closure_targets.is_empty() {
         // Discover reachable closure targets that declare upvalues and compute their
@@ -755,6 +787,9 @@ fn analyze_fn_types(
     child_demands: &HashMap<u32, UpvalDemands>,
     enforce_complete: bool,
 ) -> Result<UpvalDemands, VerifyError> {
+    if !decoded.needs_type_analysis {
+        return Ok(UpvalDemands::default());
+    }
     let meta = module
         .function_meta(func_id)
         .ok_or_else(|| VerifyError::new("func.id", format!("bad function id {func_id}")))?;
@@ -763,43 +798,58 @@ fn analyze_fn_types(
         .ok_or_else(|| VerifyError::new("func.code", "code range out of bounds"))?;
 
     let n_insts = decoded.inst_pcs.len();
-    let mut in_states: Vec<Option<Vec<RegType>>> = vec![None; n_insts];
-    in_states[0] = Some(vec![RegType::Any; decoded.num_regs]);
-    let mut worklist = VecDeque::new();
+    let nr = decoded.num_regs;
+    let nl = decoded.num_leaders;
+    let mut leader_states: Vec<RegType> = vec![RegType::Any; nl * nr];
+    let mut leader_visited: Vec<bool> = vec![false; nl];
+    let mut in_worklist: Vec<bool> = vec![false; nl];
+    leader_visited[0] = true;
+    in_worklist[0] = true;
+    let mut worklist = VecDeque::with_capacity(nl.min(32));
     worklist.push_back(0usize);
     let mut my_demands = UpvalDemands::default();
-    let mut state: Vec<RegType> = Vec::with_capacity(decoded.num_regs);
+    let mut state: Vec<RegType> = Vec::with_capacity(nr);
 
     let join_into = |target_idx: usize,
                      incoming: &[RegType],
-                     in_states: &mut [Option<Vec<RegType>>],
+                     leader_states: &mut [RegType],
+                     leader_visited: &mut [bool],
+                     in_worklist: &mut [bool],
                      worklist: &mut VecDeque<usize>| {
-        match &mut in_states[target_idx] {
-            None => {
-                in_states[target_idx] = Some(incoming.to_vec());
+        let lid = decoded.leader_id[target_idx] as usize;
+        let base = lid * nr;
+        let dst = &mut leader_states[base..base + nr];
+        if !leader_visited[lid] {
+            leader_visited[lid] = true;
+            dst.copy_from_slice(incoming);
+            if !in_worklist[lid] {
+                in_worklist[lid] = true;
                 worklist.push_back(target_idx);
             }
-            Some(existing) => {
-                let mut changed = false;
-                for (slot, &inc) in existing.iter_mut().zip(incoming.iter()) {
-                    let joined = join_reg_type(*slot, inc, child_demands);
-                    if joined != *slot {
-                        *slot = joined;
-                        changed = true;
-                    }
+        } else {
+            let mut changed = false;
+            for (slot, &inc) in dst.iter_mut().zip(incoming.iter()) {
+                let joined = join_reg_type(*slot, inc, child_demands);
+                if joined != *slot {
+                    *slot = joined;
+                    changed = true;
                 }
-                if changed {
-                    worklist.push_back(target_idx);
-                }
+            }
+            if changed && !in_worklist[lid] {
+                in_worklist[lid] = true;
+                worklist.push_back(target_idx);
             }
         }
     };
 
     while let Some(mut idx) = worklist.pop_front() {
+        let lid = decoded.leader_id[idx] as usize;
+        in_worklist[lid] = false;
+        let base = lid * nr;
         state.clear();
-        state.extend_from_slice(in_states[idx].as_ref().unwrap());
+        state.extend_from_slice(&leader_states[base..base + nr]);
         loop {
-            let pc = decoded.inst_pcs[idx];
+            let pc = decoded.inst_pcs[idx] as usize;
             let op = Opcode::from_u8(code[pc]).unwrap();
             let len = op.byte_len();
             let ins = &code[pc..pc + len];
@@ -812,7 +862,14 @@ fn analyze_fn_types(
                     if pc >= ts && pc < te {
                         let prev = state[exc_reg as usize];
                         state[exc_reg as usize] = RegType::Any;
-                        join_into(hidx, &state, &mut in_states, &mut worklist);
+                        join_into(
+                            hidx,
+                            &state,
+                            &mut leader_states,
+                            &mut leader_visited,
+                            &mut in_worklist,
+                            &mut worklist,
+                        );
                         state[exc_reg as usize] = prev;
                     }
                 }
@@ -1244,12 +1301,26 @@ fn analyze_fn_types(
             }
 
             if let Some(tidx) = jump_target {
-                join_into(tidx, &state, &mut in_states, &mut worklist);
+                join_into(
+                    tidx,
+                    &state,
+                    &mut leader_states,
+                    &mut leader_visited,
+                    &mut in_worklist,
+                    &mut worklist,
+                );
             }
             if falls_through && idx + 1 < n_insts {
                 let next_idx = idx + 1;
-                if decoded.is_leader[next_idx] {
-                    join_into(next_idx, &state, &mut in_states, &mut worklist);
+                if decoded.leader_id[next_idx] != u32::MAX {
+                    join_into(
+                        next_idx,
+                        &state,
+                        &mut leader_states,
+                        &mut leader_visited,
+                        &mut in_worklist,
+                        &mut worklist,
+                    );
                     break;
                 }
                 idx = next_idx;

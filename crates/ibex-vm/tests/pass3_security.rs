@@ -19,7 +19,7 @@ use ibex_heap::{
     ArrayCell, CellHeader, DEFAULT_MAX_HEAP_BYTES, FLAG_FROZEN, FLAG_WEAK_ENTRIES,
 };
 use ibex_value::{FIRST_TAG_BITS, HeapPtr32, SmallValue, Value};
-use ibex_vm::aot_rt::fnv1a64;
+use ibex_vm::snapshot::snapshot_checksum;
 use ibex_vm::cap_table::CapTable;
 use ibex_vm::host::{HostClock, HostEnv};
 use ibex_vm::object::get_prop_by_atom;
@@ -40,7 +40,7 @@ fn eval_global(vm: &mut Vm, src: &str, name: &str) -> String {
 }
 
 fn resign_ibs0(snap: &mut [u8]) {
-    let cksum = fnv1a64(&snap[IBS0_HEADER_LEN..]);
+    let cksum = snapshot_checksum(&snap[IBS0_HEADER_LEN..]);
     snap[8..16].copy_from_slice(&cksum.to_le_bytes());
 }
 

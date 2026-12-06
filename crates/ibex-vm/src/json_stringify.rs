@@ -64,6 +64,74 @@ enum CachedShape {
     },
 }
 
+const SHAPE_INLINE_CAP: usize = 32;
+
+/// Re-entrancy-safe reusable scratch buffers for `JSON.stringify` fast path.
+/// Taken on entry and cleared + restored on drop so recursive `toJSON()` calls
+/// remain completely isolated and steady-state calls avoid `malloc`/`free`.
+///
+/// @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — zero-churn stringify scratch & inline shape cache
+#[derive(Default)]
+struct FastStringifyScratch {
+    buf: Vec<u8>,
+    key_bytes: Vec<u8>,
+    entries: Vec<CachedProp>,
+    visiting: Vec<usize>,
+}
+
+std::thread_local! {
+    static STRINGIFY_SCRATCH: core::cell::RefCell<FastStringifyScratch> =
+        const { core::cell::RefCell::new(FastStringifyScratch {
+            buf: Vec::new(),
+            key_bytes: Vec::new(),
+            entries: Vec::new(),
+            visiting: Vec::new(),
+        }) };
+}
+
+fn take_stringify_scratch() -> FastStringifyScratch {
+    let mut s = STRINGIFY_SCRATCH.with(|cell| core::mem::take(&mut *cell.borrow_mut()));
+    if s.buf.capacity() < 2048 {
+        s.buf.reserve(2048 - s.buf.len());
+    }
+    if s.key_bytes.capacity() < 512 {
+        s.key_bytes.reserve(512 - s.key_bytes.len());
+    }
+    if s.entries.capacity() < 64 {
+        s.entries.reserve(64 - s.entries.len());
+    }
+    if s.visiting.capacity() < 16 {
+        s.visiting.reserve(16 - s.visiting.len());
+    }
+    s
+}
+
+fn release_stringify_scratch(mut s: FastStringifyScratch) {
+    s.buf.clear();
+    s.key_bytes.clear();
+    s.entries.clear();
+    s.visiting.clear();
+    if s.buf.capacity() > 65_536 {
+        s.buf = Vec::new();
+    }
+    if s.key_bytes.capacity() > 8_192 {
+        s.key_bytes = Vec::new();
+    }
+    if s.entries.capacity() > 512 {
+        s.entries = Vec::new();
+    }
+    if s.visiting.capacity() > 64 {
+        s.visiting = Vec::new();
+    }
+    let _ = STRINGIFY_SCRATCH.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && slot.buf.capacity() == 0
+        {
+            *slot = s;
+        }
+    });
+}
+
 struct FastStringifyCtx {
     a_to_json: u32,
     cached_proto_epoch: u32,
@@ -72,22 +140,32 @@ struct FastStringifyCtx {
     all_ascii: bool,
     key_bytes: Vec<u8>,
     entries: Vec<CachedProp>,
-    shapes: Vec<CachedShape>,
+    shape_inline: [(u32, CachedShape); SHAPE_INLINE_CAP],
+    shape_inline_used: u8,
+    shape_overflow: Option<Vec<CachedShape>>,
     visiting: Vec<usize>,
 }
 
 impl FastStringifyCtx {
-    fn new(vm: &mut Vm, a_to_json: u32) -> Self {
+    fn new(
+        vm: &mut Vm,
+        a_to_json: u32,
+        key_bytes: Vec<u8>,
+        entries: Vec<CachedProp>,
+        visiting: Vec<usize>,
+    ) -> Self {
         let mut ctx = Self {
             a_to_json,
             cached_proto_epoch: u32::MAX,
             obj_proto_has_to_json: true,
             arr_proto_has_to_json: true,
             all_ascii: true,
-            key_bytes: Vec::with_capacity(1024),
-            entries: Vec::with_capacity(128),
-            shapes: vec![CachedShape::Unknown; vm.shapes.shapes.len()],
-            visiting: Vec::with_capacity(16),
+            key_bytes,
+            entries,
+            shape_inline: [(u32::MAX, CachedShape::Unknown); SHAPE_INLINE_CAP],
+            shape_inline_used: 0,
+            shape_overflow: None,
+            visiting,
         };
         ctx.refresh_proto_to_json(vm);
         ctx
@@ -110,17 +188,53 @@ impl FastStringifyCtx {
 
     #[inline]
     fn get_or_build_shape(&mut self, vm: &Vm, shape_id: u32) -> CachedShape {
+        if let Some(ref mut shapes) = self.shape_overflow {
+            let sid = shape_id as usize;
+            if sid >= shapes.len() {
+                shapes.resize(sid + 1, CachedShape::Unknown);
+            }
+            let existing = shapes[sid];
+            if !matches!(existing, CachedShape::Unknown) {
+                return existing;
+            }
+            let built = self.build_shape_entry(vm, shape_id);
+            if let Some(ref mut shapes) = self.shape_overflow {
+                shapes[sid] = built;
+            }
+            return built;
+        }
+        let mut slot = ((shape_id.wrapping_mul(0x9e37_79b1)) >> 27) as usize & (SHAPE_INLINE_CAP - 1);
+        loop {
+            let (k, v) = self.shape_inline[slot];
+            if k == shape_id {
+                return v;
+            }
+            if k == u32::MAX {
+                let built = self.build_shape_entry(vm, shape_id);
+                if (self.shape_inline_used as usize) < 24 {
+                    self.shape_inline[slot] = (shape_id, built);
+                    self.shape_inline_used += 1;
+                } else {
+                    let len = vm.shapes.shapes.len().max(shape_id as usize + 1);
+                    let mut table = vec![CachedShape::Unknown; len];
+                    for &(ek, ev) in &self.shape_inline {
+                        if ek != u32::MAX && (ek as usize) < table.len() {
+                            table[ek as usize] = ev;
+                        }
+                    }
+                    table[shape_id as usize] = built;
+                    self.shape_overflow = Some(table);
+                }
+                return built;
+            }
+            slot = (slot + 1) & (SHAPE_INLINE_CAP - 1);
+        }
+    }
+
+    fn build_shape_entry(&mut self, vm: &Vm, shape_id: u32) -> CachedShape {
         let sid = shape_id as usize;
-        if sid >= self.shapes.len() {
-            self.shapes.resize(sid + 1, CachedShape::Unknown);
-        }
-        let existing = self.shapes[sid];
-        if !matches!(existing, CachedShape::Unknown) {
-            return existing;
-        }
         let sh = &vm.shapes.shapes[sid];
         if (sh.flags & (SHAPE_FLAG_DICT | SHAPE_FLAG_HAS_ACCESSOR)) != 0 {
-            self.shapes[sid] = CachedShape::Uncacheable;
             return CachedShape::Uncacheable;
         }
         let has_own_to_json = vm.shapes.lookup(shape_id, self.a_to_json).is_some();
@@ -154,14 +268,12 @@ impl FastStringifyCtx {
             });
         }
         let count = (self.entries.len() as u32 - start) as u16;
-        let built = CachedShape::Ready {
+        CachedShape::Ready {
             start,
             count,
             has_own_to_json,
             all_ascii_keys,
-        };
-        self.shapes[sid] = built;
-        built
+        }
     }
 }
 
@@ -246,7 +358,8 @@ pub fn json_stringify_full(
         JsonReplacer::None
     };
 
-    let body: Result<Option<(Vec<u8>, bool)>, Value> = (|| {
+    type StringifyBody = Result<Option<(Vec<u8>, bool, Option<HeapPtr32>)>, Value>;
+    let body: StringifyBody = (|| {
         let mut space_live = scope.get_local(h_space).value();
         if let Some(prim) = crate::es2024_ops::unbox_primitive(scope.vm_ref(), space_live) {
             if prim.is_number() {
@@ -282,13 +395,64 @@ pub fn json_stringify_full(
         let val_live = scope.get_local(h_val).value();
         if use_fast {
             let a_to_json = scope.vm().roots.atoms.intern("toJSON");
-            let mut buf = Vec::with_capacity(65_536);
-            let mut ctx = FastStringifyCtx::new(scope.vm(), a_to_json);
-            let ok = stringify_val_fast(scope.vm(), val_live, KeyArg::Str(""), &mut buf, &mut ctx)?;
+            let scratch = take_stringify_scratch();
+            let mut buf = scratch.buf;
+            let mut ctx = FastStringifyCtx::new(
+                scope.vm(),
+                a_to_json,
+                scratch.key_bytes,
+                scratch.entries,
+                scratch.visiting,
+            );
+            let res = stringify_val_fast(scope.vm(), val_live, KeyArg::Str(""), &mut buf, &mut ctx);
+            let all_ascii = ctx.all_ascii;
+            let key_bytes = ctx.key_bytes;
+            let entries = ctx.entries;
+            let visiting = ctx.visiting;
+            let ok = match res {
+                Ok(ok) => ok,
+                Err(e) => {
+                    release_stringify_scratch(FastStringifyScratch {
+                        buf,
+                        key_bytes,
+                        entries,
+                        visiting,
+                    });
+                    return Err(e);
+                }
+            };
             if !ok {
+                release_stringify_scratch(FastStringifyScratch {
+                    buf,
+                    key_bytes,
+                    entries,
+                    visiting,
+                });
                 return Ok(None);
             }
-            return Ok(Some((buf, ctx.all_ascii)));
+            if buf.len() <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
+                let ptr = if all_ascii || crate::string::is_all_ascii(&buf) {
+                    scope.vm().alloc_ascii_fast(&buf)
+                } else {
+                    let s = String::from_utf8_lossy(&buf);
+                    scope.vm().alloc_str(&s)
+                }
+                .map_err(|_| scope.vm().make_range_error("out of memory"));
+                release_stringify_scratch(FastStringifyScratch {
+                    buf,
+                    key_bytes,
+                    entries,
+                    visiting,
+                });
+                return Ok(Some((Vec::new(), true, Some(ptr?))));
+            }
+            release_stringify_scratch(FastStringifyScratch {
+                buf: Vec::new(),
+                key_bytes,
+                entries,
+                visiting,
+            });
+            return Ok(Some((buf, all_ascii, None)));
         }
 
         // General path with replacer and/or space indentation
@@ -322,12 +486,15 @@ pub fn json_stringify_full(
         if !ok {
             return Ok(None);
         }
-        Ok(Some((buf, false)))
+        Ok(Some((buf, false, None)))
     })();
     rep_mode.release(&mut scope.vm().heap);
-    let Some((buf, all_ascii)) = body? else {
+    let Some((buf, all_ascii, pre_alloc)) = body? else {
         return Ok(Value::UNDEFINED);
     };
+    if let Some(ptr) = pre_alloc {
+        return Ok(Value::from_string(ptr));
+    }
     let ptr = if all_ascii || crate::string::is_all_ascii(&buf) {
         scope.vm().alloc_ascii_owned(buf)
     } else {

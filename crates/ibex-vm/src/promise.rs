@@ -118,13 +118,14 @@ pub fn settle_promise(
         return Ok(());
     }
 
-    let mut scope = vm.root_scope();
-    let h_p = scope.root(Value::from_object(promise));
-    let h_val = scope.root(val);
-    let sv = scope.vm().pack_small_value(val)?;
-    let p_live = scope.get_ptr(h_p);
-    let val_live = scope.get(h_val);
-    let vm = scope.vm();
+    let (p_live, val_live, sv) = if let Ok(sv) = SmallValue::try_pack_inline(val) {
+        (promise, val, sv)
+    } else {
+        let mut scope = vm.root_scope();
+        let (h_p, h_val) = (scope.root(Value::from_object(promise)), scope.root(val));
+        let sv = scope.vm().pack_small_value(val)?;
+        (scope.get_ptr(h_p), scope.get(h_val), sv)
+    };
 
     let reactions_ptr = unsafe {
         let cell = vm.heap.ptr_to_raw(p_live) as *mut PromiseCell;
@@ -134,7 +135,9 @@ pub fn settle_promise(
         (*cell).reactions = HeapPtr32::NULL;
         r
     };
-    vm.heap.write_barrier_sv(p_live, sv);
+    if !vm.heap.is_nursery(p_live) {
+        vm.heap.write_barrier_sv(p_live, sv);
+    }
 
     if !reactions_ptr.is_null() {
         let raw = vm.heap.ptr_to_raw(reactions_ptr);
@@ -323,12 +326,23 @@ pub fn perform_promise_then(
         reactions_ptr
     } else {
         let new_cap = (old_cap * 2).max(6).max(need);
-        let new_arr = scope.vm().alloc_gc(sv_array_size(new_cap))?;
+        let sz = sv_array_size(new_cap);
+        let vm = scope.vm();
+        let new_arr = if !vm.heap.gc_stress && !vm.heap.is_poisoned() && new_cap <= 256
+            && vm.state.nursery_ptr.checked_add(sz as u32).is_some_and(|n| n <= vm.state.nursery_end)
+        {
+            let off = vm.state.nursery_ptr;
+            vm.state.nursery_ptr = off + sz as u32;
+            vm.heap.nursery_ptr = off + sz as u32;
+            HeapPtr32::new(off)
+        } else {
+            vm.alloc_gc(sz)?
+        };
         let p_cur = scope.get_ptr(h_p);
         let vm = scope.vm();
         let old_r = unsafe { (*(vm.heap.ptr_to_raw(p_cur) as *const PromiseCell)).reactions };
         unsafe {
-            let dst_raw = vm.heap.ptr_to_raw(new_arr);
+            let dst_raw = vm.state.cage_base.add(new_arr.raw() as usize);
             let dst = dst_raw as *mut SmallValueArrayCell;
             (*dst).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, new_cap);
             (*dst).len = old_len;
@@ -356,11 +370,11 @@ pub fn perform_promise_then(
         new_arr
     };
 
+    // @ref LLP 0007.011#24-nursery-bump-alloc-for-nativefncell-arraycell--promise-reactions-pic_cachers-arrayrs-promisers — inline reaction pack + nursery barrier skip
     let h_arr = scope.root(Value::from_cell(arr_ptr));
-    let fv = scope.get(h_f);
-    let sv_f = scope.vm().pack_small_value(fv)?;
-    let rv = scope.get(h_r);
-    let sv_r = scope.vm().pack_small_value(rv)?;
+    let (fv, rv) = (scope.get(h_f), scope.get(h_r));
+    let sv_f = if let Ok(s) = SmallValue::try_pack_inline(fv) { s } else { scope.vm().pack_small_value(fv)? };
+    let sv_r = if let Ok(s) = SmallValue::try_pack_inline(rv) { s } else { scope.vm().pack_small_value(rv)? };
     let child_live = h_child.map_or(SmallValue::UNDEFINED, |h| SmallValue::from_object(scope.get_ptr(h)));
     let arr_live = scope.get_ptr(h_arr);
     let vm = scope.vm();
@@ -373,9 +387,11 @@ pub fn perform_promise_then(
         *slots.add(idx + 2) = child_live;
         (*dst).len = (idx + 3) as u32;
     }
-    vm.heap.write_barrier_sv(arr_live, sv_f);
-    vm.heap.write_barrier_sv(arr_live, sv_r);
-    vm.heap.write_barrier_sv(arr_live, child_live);
+    if !vm.heap.is_nursery(arr_live) {
+        vm.heap.write_barrier_sv(arr_live, sv_f);
+        vm.heap.write_barrier_sv(arr_live, sv_r);
+        vm.heap.write_barrier_sv(arr_live, child_live);
+    }
     Ok(())
 }
 

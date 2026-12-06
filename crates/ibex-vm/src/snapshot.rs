@@ -7,7 +7,6 @@
 //!
 //! @ref LLP 0003#5-relocatable-offset32-snapshots-cratesibex-vmsrcsnapshotrs — IBS0 snapshot format
 
-use crate::aot_rt::fnv1a64;
 use crate::builtins::BuiltinId;
 use crate::cap_table::{CapCallback, CapSlot, CapTable};
 use crate::collections::SymbolTable;
@@ -33,9 +32,81 @@ use ibex_value::{
 use std::collections::{HashMap, HashSet};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IBS0";
-/// @ref LLP 0014.003#22-rebindable-prelude-capslots-in-ibs0-v10-cratesibex-vmsrcsnapshot_capsrs — IBS0 v10 prelude caps
-pub const SNAPSHOT_VERSION: u32 = 10;
+/// @ref LLP 0007.011#22-4-way-word-parallel-ibs0-checksum-snapshotrs-snapshot_restorers — IBS0 v11 4-way parallel checksum
+pub const SNAPSHOT_VERSION: u32 = 11;
 const HEADER_LEN: usize = 16; // 4-byte magic + 4-byte version + 8-byte checksum
+
+/// Fast deterministic 64-bit 4-way word-parallel integrity checksum for IBS0 v11 snapshots.
+/// Processes 32 bytes/iter across 4 independent `u64` lanes using explicit little-endian loads
+/// so output is bit-identical across architectures and endianness with zero external dependencies.
+///
+/// @ref LLP 0007.011#22-4-way-word-parallel-ibs0-checksum-snapshotrs-snapshot_restorers — 4-way parallel IBS0 v11 checksum
+pub fn snapshot_checksum(bytes: &[u8]) -> u64 {
+    const P1: u64 = 0x9e37_79b1_85eb_ca87;
+    const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    const P3: u64 = 0x1656_67b1_9e37_79f9;
+    const P4: u64 = 0x85eb_ca77_c2b2_ae63;
+    const P5: u64 = 0x27d4_eb2f_1656_67c5;
+
+    let mut v0 = P1.wrapping_add(P2);
+    let mut v1 = P2;
+    let mut v2 = 0u64;
+    let mut v3 = P1.wrapping_neg();
+
+    let (chunks, mut rem) = bytes.as_chunks::<32>();
+    for c in chunks {
+        let w0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(c[24..32].try_into().unwrap());
+        v0 = v0.wrapping_add(w0.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        v1 = v1.wrapping_add(w1.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        v2 = v2.wrapping_add(w2.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        v3 = v3.wrapping_add(w3.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+    }
+
+    let mut h = if bytes.len() >= 32 {
+        let mut acc = v0
+            .rotate_left(1)
+            .wrapping_add(v1.rotate_left(7))
+            .wrapping_add(v2.rotate_left(12))
+            .wrapping_add(v3.rotate_left(18));
+        for v in [v0, v1, v2, v3] {
+            let k = v.wrapping_mul(P2).rotate_left(31).wrapping_mul(P1);
+            acc = (acc ^ k).wrapping_mul(P1).wrapping_add(P4);
+        }
+        acc
+    } else {
+        P5
+    };
+    h = h.wrapping_add(bytes.len() as u64);
+
+    while rem.len() >= 8 {
+        let w = u64::from_le_bytes(rem[0..8].try_into().unwrap());
+        let k = w.wrapping_mul(P2).rotate_left(31).wrapping_mul(P1);
+        h = (h ^ k).rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+        rem = &rem[8..];
+    }
+    if rem.len() >= 4 {
+        let w = u32::from_le_bytes(rem[0..4].try_into().unwrap()) as u64;
+        h = (h ^ w.wrapping_mul(P1))
+            .rotate_left(23)
+            .wrapping_mul(P2)
+            .wrapping_add(P3);
+        rem = &rem[4..];
+    }
+    for &b in rem {
+        h = (h ^ (b as u64).wrapping_mul(P5))
+            .rotate_left(11)
+            .wrapping_mul(P1);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(P3);
+    h ^= h >> 32;
+    h
+}
 
 struct Writer(Vec<u8>);
 impl Writer {
@@ -623,7 +694,7 @@ pub fn save_snapshot_with_prelude_caps(
         w.u32(cap.generation);
     }
 
-    let checksum = fnv1a64(&w.0[HEADER_LEN..]);
+    let checksum = snapshot_checksum(&w.0[HEADER_LEN..]);
     w.0[8..16].copy_from_slice(&checksum.to_le_bytes());
     Ok(w.0)
 }

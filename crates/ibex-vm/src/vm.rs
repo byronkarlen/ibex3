@@ -952,6 +952,9 @@ impl Vm {
     }
 
     pub fn alloc_ascii_owned(&mut self, bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {
+        if bytes.len() <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
+            return self.alloc_ascii_fast(&bytes);
+        }
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
         let ptr = alloc_ascii_owned(&mut self.heap, bytes, &mut self.roots)

@@ -1026,10 +1026,10 @@ fn fuzz_malformed_ibc_and_snapshot_corpus() {
     assert!(snap_seed.len() > 64);
     let max_heap = VmConfig::default().max_heap_bytes;
 
-    // Helper: recompute IBS0 header FNV-1a checksum (`bytes[8..16] = fnv1a64(&bytes[16..])`).
+    // Helper: recompute IBS0 v11 header checksum (`bytes[8..16] = snapshot_checksum(&bytes[16..])`).
     let rehash = |buf: &mut [u8]| {
         if buf.len() >= 16 {
-            let csum = fnv1a64(&buf[16..]);
+            let csum = ibex_vm::snapshot::snapshot_checksum(&buf[16..]);
             buf[8..16].copy_from_slice(&csum.to_le_bytes());
         }
     };

@@ -63,12 +63,63 @@ fn sparse_lookup(vm: &Vm, props: HeapPtr32, idx: usize) -> Option<crate::shape::
     vm.shapes.lookup(ps, atom)
 }
 
+/// @ref LLP 0007.011#24-nursery-bump-alloc-for-nativefncell-arraycell--promise-reactions-pic_cachers-arrayrs-promisers — dual nursery bump-alloc for storage + ArrayCell
 pub fn alloc_array(
     vm: &mut Vm,
     initial_cap: usize,
     kind: ElementsKind,
 ) -> Result<HeapPtr32, OutOfMemory> {
     let cap = initial_cap.max(4) as u32;
+    if !vm.heap.gc_stress && !vm.heap.is_poisoned() && cap <= 1024 {
+        let storage_sz = match kind {
+            ElementsKind::PackedDouble => double_array_size(cap),
+            _ => sv_array_size(cap),
+        } as u32;
+        let arr_sz = ibex_heap::align8(core::mem::size_of::<ArrayCell>()) as u32;
+        let off = vm.state.nursery_ptr;
+        if let Some(arr_off) = off.checked_add(storage_sz)
+            && let Some(next) = arr_off.checked_add(arr_sz)
+            && next <= vm.state.nursery_end
+        {
+            vm.state.nursery_ptr = next;
+            vm.heap.nursery_ptr = next;
+            let storage = HeapPtr32::new(off);
+            let arr = HeapPtr32::new(arr_off);
+            let aproto = vm.roots.intrinsics.array_proto;
+            let root_shape = vm.shapes.root_shape_id();
+            unsafe {
+                let base = vm.state.cage_base;
+                let st_raw = base.add(off as usize);
+                match kind {
+                    ElementsKind::PackedDouble => {
+                        let c = st_raw as *mut DoubleArrayCell;
+                        (*c).header = CellHeader::new(CellKind::DoubleArray, 0, 0, cap);
+                        (*c).len = 0;
+                        (*c).pad = 0;
+                    }
+                    _ => {
+                        let c = st_raw as *mut SmallValueArrayCell;
+                        (*c).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, cap);
+                        (*c).len = 0;
+                        (*c).pad = 0;
+                        core::slice::from_raw_parts_mut(
+                            st_raw.add(core::mem::size_of::<SmallValueArrayCell>())
+                                as *mut SmallValue,
+                            cap as usize,
+                        )
+                        .fill(SmallValue::EMPTY);
+                    }
+                }
+                let cell = base.add(arr_off as usize) as *mut ArrayCell;
+                (*cell).header = CellHeader::new(CellKind::Array, 0, kind as u16, 0);
+                (*cell).proto = aproto;
+                (*cell).storage = storage;
+                (*cell).props = HeapPtr32::NULL;
+                (*cell).shape_id = root_shape;
+            }
+            return Ok(arr);
+        }
+    }
     let storage = match kind {
         ElementsKind::PackedDouble => {
             let p = vm.alloc_gc(double_array_size(cap))?;

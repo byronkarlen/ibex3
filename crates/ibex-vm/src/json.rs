@@ -207,14 +207,15 @@ fn internalize_json_property<'s>(
     )
 }
 
+/// @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — compact stack-zeroed JSON parser caches
 pub fn json_parse_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
     let mut p = Parser {
         bytes,
         pos: 0,
         depth: 0,
-        key_cache: [(0, 0, 0); 64],
-        trans_cache: [(0, 0, 0, 0); 64],
-        key_pred: [KeyPred::EMPTY; 256],
+        key_cache: [(0, 0, 0); 32],
+        trans_cache: [(0, 0, 0, 0); 32],
+        key_pred: [KeyPred::EMPTY; 64],
     };
     let val = p.parse_value(vm)?;
     p.skip_ws();
@@ -231,9 +232,9 @@ pub fn json_parse_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
 #[derive(Copy, Clone)]
 struct KeyPred {
     parent_shape: u32,
-    raw_start: usize,
-    raw_len: u16,
+    raw_start: u32,
     next_shape: u32,
+    raw_len: u16,
     slot: u16,
 }
 
@@ -241,8 +242,8 @@ impl KeyPred {
     const EMPTY: Self = Self {
         parent_shape: 0,
         raw_start: 0,
-        raw_len: 0,
         next_shape: 0,
+        raw_len: 0,
         slot: 0,
     };
 }
@@ -252,11 +253,11 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     /// Open-addressed cache mapping `(start, len)` of a previously seen JSON key slice -> `atom_id`.
-    key_cache: [(usize, usize, u32); 64],
+    key_cache: [(u32, u16, u32); 32],
     /// Open-addressed shape transition cache `(cur_shape, atom) -> (next_shape, slot)`.
-    trans_cache: [(u32, u32, u32, u16); 64],
+    trans_cache: [(u32, u32, u32, u16); 32],
     /// Per-parse direct-mapped key predictor: `parent_shape -> expected raw "\"key\":" slice + (next_shape, slot)`.
-    key_pred: [KeyPred; 256],
+    key_pred: [KeyPred; 64],
 }
 
 impl<'a> Parser<'a> {
@@ -349,13 +350,14 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             // Shape-guided key prediction: single memcmp on raw `"key":` skips scanning, FNV, and trans_cache!
             if fast_inline {
-                let pred = self.key_pred[(cur_shape as usize) & 255];
+                let pred = self.key_pred[(cur_shape as usize) & 63];
                 let plen = pred.raw_len as usize;
+                let rstart = pred.raw_start as usize;
                 if plen > 0
                     && pred.parent_shape == cur_shape
                     && self.pos + plen <= self.bytes.len()
                     && self.bytes[self.pos..self.pos + plen]
-                        == self.bytes[pred.raw_start..pred.raw_start + plen]
+                        == self.bytes[rstart..rstart + plen]
                 {
                     self.pos += plen;
                     let val = match self.parse_value(vm) {
@@ -411,7 +413,7 @@ impl<'a> Parser<'a> {
                 }
             };
             if fast_inline {
-                let tslot = ((cur_shape.wrapping_mul(31) ^ atom) as usize) & 63;
+                let tslot = ((cur_shape.wrapping_mul(31) ^ atom) as usize) & 31;
                 let (cs, ca, ns, sl) = self.trans_cache[tslot];
                 let hit = if cs == cur_shape && ca == atom && ns != 0 {
                     Some((ns, sl))
@@ -430,12 +432,12 @@ impl<'a> Parser<'a> {
                     None
                 };
                 if let Some((next_shape, slot)) = hit {
-                    if !had_escape && key_raw_len <= 64 {
-                        self.key_pred[(cur_shape as usize) & 255] = KeyPred {
+                    if !had_escape && key_raw_len <= 64 && key_raw_start <= u32::MAX as usize {
+                        self.key_pred[(cur_shape as usize) & 63] = KeyPred {
                             parent_shape: cur_shape,
-                            raw_start: key_raw_start,
-                            raw_len: key_raw_len as u16,
+                            raw_start: key_raw_start as u32,
                             next_shape,
+                            raw_len: key_raw_len as u16,
                             slot,
                         };
                     }
@@ -592,15 +594,19 @@ impl<'a> Parser<'a> {
                 let slice = &self.bytes[start..self.pos];
                 let len = slice.len();
                 self.pos += 1;
-                let slot = (h as usize) & 63;
+                let slot = (h as usize) & 31;
                 let (cs, cl, catom) = self.key_cache[slot];
+                let cs = cs as usize;
+                let cl = cl as usize;
                 if cl == len && cl > 0 && &self.bytes[cs..cs + cl] == slice {
                     return Ok((catom, false));
                 }
                 let s = core::str::from_utf8(slice)
                     .map_err(|_| self.syntax_err(vm, "JSON.parse: invalid UTF-8 in key"))?;
                 let atom = vm.roots.atoms.intern(s);
-                self.key_cache[slot] = (start, len, atom);
+                if start <= u32::MAX as usize && len <= u16::MAX as usize {
+                    self.key_cache[slot] = (start as u32, len as u16, atom);
+                }
                 return Ok((atom, false));
             }
             if b == b'\\' || b < 0x20 {
@@ -907,7 +913,7 @@ fn alloc_object_nursery_json(
             return Ok(HeapPtr32::new(off));
         }
     }
-    alloc_object_fast(vm, proto, inline_cap)
+    alloc_object_with_proto(vm, proto, inline_cap)
 }
 
 #[inline(always)]
@@ -1056,45 +1062,21 @@ unsafe fn scan_json_string_ascii_neon(bytes: &[u8]) -> (usize, bool) {
 }
 
 #[inline]
-fn alloc_object_fast(
-    vm: &mut Vm,
-    proto: HeapPtr32,
-    inline_cap: u16,
-) -> Result<HeapPtr32, ibex_heap::OutOfMemory> {
-    if !vm.heap.gc_stress {
-        let sz = ibex_heap::object_size(inline_cap) as u32;
-        let next = vm.state.nursery_ptr.wrapping_add(sz);
-        if next <= vm.state.nursery_end {
-            let off = vm.state.nursery_ptr;
-            vm.state.nursery_ptr = next;
-            vm.heap.nursery_ptr = next;
-            let ptr = HeapPtr32::new(off);
-            unsafe {
-                let raw = vm.state.cage_base.add(off as usize);
-                let obj = raw as *mut ObjectCell;
-                (*obj).header = CellHeader::new(CellKind::Object, 0, inline_cap, 1);
-                (*obj).overflow = HeapPtr32::NULL;
-                (*obj).proto = proto;
-                let slots = core::slice::from_raw_parts_mut(
-                    raw.add(16) as *mut SmallValue,
-                    inline_cap as usize,
-                );
-                slots.fill(SmallValue::EMPTY);
-            }
-            return Ok(ptr);
-        }
-    }
-    alloc_object_with_proto(vm, proto, inline_cap)
-}
-
-#[inline]
 pub(crate) fn write_escaped_ascii(out: &mut Vec<u8>, bytes: &[u8]) {
+    let first = crate::simd::find_json_special(bytes);
+    if first == bytes.len() {
+        out.reserve(bytes.len() + 2);
+        out.push(b'"');
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        return;
+    }
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len() + 4);
     out.push(b'"');
     let mut start = 0;
-    while start < bytes.len() {
-        let rel = crate::simd::find_json_special(&bytes[start..]);
-        let i = start + rel;
+    let mut i = first;
+    loop {
         if i > start {
             out.extend_from_slice(&bytes[start..i]);
         }
@@ -1120,6 +1102,10 @@ pub(crate) fn write_escaped_ascii(out: &mut Vec<u8>, bytes: &[u8]) {
             ]),
         }
         start = i + 1;
+        if start >= bytes.len() {
+            break;
+        }
+        i = start + crate::simd::find_json_special(&bytes[start..]);
     }
     out.push(b'"');
 }
@@ -1302,5 +1288,42 @@ mod tests {
         let s_min = json_stringify(&mut vm, neg_pow63).unwrap();
         assert!(!vm.format_value(s_min).is_empty());
         vm.pop_roots(r_big);
+    }
+
+    #[test]
+    fn wave9_stringify_shape_overflow_and_nursery_allocs_under_gc_stress() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        // >32 distinct shapes in one JSON.stringify exercises inline-to-overflow shape cache spill
+        let mut items = String::from("[");
+        for i in 0..40 {
+            if i > 0 {
+                items.push(',');
+            }
+            items.push_str(&format!(r#"{{"s{i}":{i},"v":"ok_{i}"}}"#));
+        }
+        items.push(']');
+        let parsed = json_parse(&mut vm, &items).unwrap();
+        let out = json_stringify(&mut vm, parsed).unwrap();
+        assert_eq!(vm.format_value(out), items);
+
+        // Exercise alloc_native_fn (empty + non-empty name), alloc_array, and settle_promise
+        // under both normal nursery bump-alloc and gc_stress fallback + major GC.
+        for stress in [false, true] {
+            vm.heap.gc_stress = stress;
+            let nf_empty = crate::pic_cache::alloc_native_fn(&mut vm, 0, "", 0).unwrap();
+            let nf_named = crate::pic_cache::alloc_native_fn(&mut vm, 0, "cb", 0).unwrap();
+            let arr = crate::array::alloc_array(&mut vm, 8, ElementsKind::PackedValues).unwrap();
+            let p = crate::promise::alloc_promise(&mut vm).unwrap();
+            let r = vm.push_root(Value::from_object(p));
+            let _ = vm.push_root(Value::from_object(nf_empty));
+            let _ = vm.push_root(Value::from_object(nf_named));
+            let _ = vm.push_root(Value::from_object(arr));
+            // Trigger both inline-packable (SMI) and boxed-double settlement paths
+            let p_live = vm.root_at(r).as_ptr().unwrap();
+            crate::promise::settle_promise(&mut vm, p_live, 1, Value::from_f64(42.5)).unwrap();
+            let _ = vm.heap.collect_major(&mut vm.roots);
+            vm.sync_state_from_heap();
+            vm.pop_roots(r);
+        }
     }
 }

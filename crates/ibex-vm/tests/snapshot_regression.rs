@@ -11,7 +11,7 @@ use ibex_heap::{
     TypedArrayKind, UpvalCell,
 };
 use ibex_value::{HeapPtr32, HostCap, SmallValue, Value};
-use ibex_vm::aot_rt::fnv1a64;
+use ibex_vm::snapshot::snapshot_checksum;
 use ibex_vm::builtins::BuiltinId;
 use ibex_vm::vm::{BoundCallback, IterKind};
 use ibex_vm::{
@@ -273,7 +273,7 @@ fn snapshot_rejects_corrupted_images_before_heap_install() {
         .rposition(|w| w == needle)
         .expect("TypedArrayCell header present");
     bad[pos + 12..pos + 16].copy_from_slice(&4u32.to_le_bytes());
-    let new_sum = fnv1a64(&bad[HEADER_LEN..]);
+    let new_sum = snapshot_checksum(&bad[HEADER_LEN..]);
     bad[8..16].copy_from_slice(&new_sum.to_le_bytes());
     assert!(
         Vm::from_snapshot(&bad, DEFAULT_MAX_HEAP_BYTES).is_err(),
@@ -283,14 +283,14 @@ fn snapshot_rejects_corrupted_images_before_heap_install() {
     // 4. Re-checksummed image with invalid CellKind byte in TypedArray slot
     let mut bad_kind = snap.clone();
     bad_kind[pos] = 0xFE;
-    let sum_kind = fnv1a64(&bad_kind[HEADER_LEN..]);
+    let sum_kind = snapshot_checksum(&bad_kind[HEADER_LEN..]);
     bad_kind[8..16].copy_from_slice(&sum_kind.to_le_bytes());
     assert!(Vm::from_snapshot(&bad_kind, DEFAULT_MAX_HEAP_BYTES).is_err());
 
     // 5. Trailing garbage bytes with valid checksum rejected
     let mut trailing = snap.clone();
     trailing.push(0xAA);
-    let sum2 = fnv1a64(&trailing[HEADER_LEN..]);
+    let sum2 = snapshot_checksum(&trailing[HEADER_LEN..]);
     trailing[8..16].copy_from_slice(&sum2.to_le_bytes());
     assert!(Vm::from_snapshot(&trailing, DEFAULT_MAX_HEAP_BYTES).is_err());
 }
@@ -502,4 +502,37 @@ fn snapshot_refuses_live_host_roots_and_succeeds_after_unpin() {
     vm.drain_microtasks().unwrap();
     let snap = vm.save_snapshot().unwrap();
     assert!(Vm::from_snapshot(&snap, DEFAULT_MAX_HEAP_BYTES).is_ok());
+}
+
+#[test]
+fn snapshot_checksum_sensitivity_and_v11_header() {
+    // Determinism & single-bit flip sensitivity across every tail length class (0..=257)
+    for len in [0usize, 1, 3, 4, 7, 8, 15, 31, 32, 33, 47, 64, 137, 257] {
+        let mut buf: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ 0x5a) as u8).collect();
+        let h0 = snapshot_checksum(&buf);
+        assert_eq!(h0, snapshot_checksum(&buf));
+        for pos in [0, len / 2, len.saturating_sub(1)] {
+            if pos < len {
+                buf[pos] ^= 0x04;
+                assert_ne!(
+                    snapshot_checksum(&buf),
+                    h0,
+                    "bit flip at {pos}/{len} must change checksum"
+                );
+                buf[pos] ^= 0x04;
+            }
+        }
+        // Length change (trailing zero byte) must also change checksum
+        buf.push(0);
+        assert_ne!(snapshot_checksum(&buf), h0);
+    }
+
+    // IBS0 v11 header rejects v10 version even with recomputed checksum
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let mut snap = vm.save_snapshot().unwrap();
+    assert_eq!(u32::from_le_bytes(snap[4..8].try_into().unwrap()), 11);
+    snap[4..8].copy_from_slice(&10u32.to_le_bytes());
+    let sum = snapshot_checksum(&snap[HEADER_LEN..]);
+    snap[8..16].copy_from_slice(&sum.to_le_bytes());
+    assert!(Vm::from_snapshot(&snap, DEFAULT_MAX_HEAP_BYTES).is_err());
 }

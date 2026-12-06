@@ -28,7 +28,7 @@ pub fn restore_snapshot_with_caps(
         return Err(VmError::Verify(format!("unsupported IBS0 version {ver}")));
     }
     let expected_checksum = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    let actual_checksum = fnv1a64(&bytes[HEADER_LEN..]);
+    let actual_checksum = snapshot_checksum(&bytes[HEADER_LEN..]);
     if actual_checksum != expected_checksum {
         return Err(VmError::Verify("IBS0 snapshot checksum mismatch".into()));
     }

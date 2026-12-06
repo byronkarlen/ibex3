@@ -263,14 +263,40 @@ pub(crate) fn fast_get_by_val_symbol(
 }
 
 /// Allocate a `NativeFnCell` backed by a builtin ID.
+///
+/// @ref LLP 0007.011#24-nursery-bump-alloc-for-nativefncell-arraycell--promise-reactions-pic_cachers-arrayrs-promisers — nursery bump-alloc & empty_str reuse
 pub fn alloc_native_fn(
     vm: &mut Vm,
     builtin_id: u32,
     name: &str,
     bound_cap: u32,
 ) -> Result<HeapPtr32, ibex_heap::OutOfMemory> {
+    let name_ptr = if name.is_empty() && !vm.roots.empty_str.is_null() {
+        vm.roots.empty_str
+    } else {
+        vm.alloc_str(name)?
+    };
+    if !vm.heap.gc_stress && !vm.heap.is_poisoned() {
+        let sz = ibex_heap::align8(core::mem::size_of::<ibex_heap::NativeFnCell>()) as u32;
+        let off = vm.state.nursery_ptr;
+        if let Some(next) = off.checked_add(sz)
+            && next <= vm.state.nursery_end
+        {
+            vm.state.nursery_ptr = next;
+            vm.heap.nursery_ptr = next;
+            let fproto = vm.roots.intrinsics.function_proto;
+            unsafe {
+                let cell = vm.state.cage_base.add(off as usize) as *mut ibex_heap::NativeFnCell;
+                (*cell).header = CellHeader::new(CellKind::NativeFn, 0, 0, builtin_id);
+                (*cell).proto = fproto;
+                (*cell).bound_cap = bound_cap;
+                (*cell).props = HeapPtr32::NULL;
+                (*cell).name_str = name_ptr;
+            }
+            return Ok(HeapPtr32::new(off));
+        }
+    }
     let mut scope = vm.root_scope();
-    let name_ptr = scope.vm().alloc_str(name)?;
     let h_name = scope.root(Value::from_string(name_ptr));
     let ptr = scope.vm().alloc_gc(core::mem::size_of::<ibex_heap::NativeFnCell>())?;
     let name_live = scope.get_ptr(h_name);
