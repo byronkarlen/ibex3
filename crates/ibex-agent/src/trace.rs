@@ -100,10 +100,25 @@ pub struct TurnTrace {
     pub retained_in_register: bool,
 }
 
+const MAX_PROFILE_ENTRIES: usize = 4096;
+const MAX_PROFILE_STR_BYTES: usize = 128;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
 #[derive(Default)]
 pub struct FuelProfilerSamples {
     counts: HashMap<(u32, u32, u32), u64>,
     resolved_cache: HashMap<(u32, u32, u32), ResolvedFrame>,
+    fn_names: HashMap<(u32, u32), (String, String)>,
 }
 
 impl FuelProfilerSamples {
@@ -175,11 +190,29 @@ impl ProfilerSink for AgentFuelProfiler {
         };
         let key = (top.mod_id, top.fn_id, top.pc);
         let mut guard = self.samples.lock().unwrap();
-        *guard.counts.entry(key).or_insert(0) += 1;
-        guard
-            .resolved_cache
-            .entry(key)
-            .or_insert_with(|| vm.resolve_frame(top));
+        if let Some(cnt) = guard.counts.get_mut(&key) {
+            *cnt = cnt.saturating_add(1);
+            return;
+        }
+        if guard.counts.len() >= MAX_PROFILE_ENTRIES {
+            return;
+        }
+        guard.counts.insert(key, 1);
+        let mut frame = vm.resolve_frame(top);
+        let fn_key = (top.mod_id, top.fn_id);
+        if let Some((cached_fn, cached_src)) = guard.fn_names.get(&fn_key) {
+            frame.fn_name = cached_fn.clone();
+            frame.source_file = cached_src.clone();
+        } else {
+            frame.fn_name = truncate_utf8(&frame.fn_name, MAX_PROFILE_STR_BYTES);
+            frame.source_file = truncate_utf8(&frame.source_file, MAX_PROFILE_STR_BYTES);
+            if guard.fn_names.len() < MAX_PROFILE_ENTRIES {
+                guard
+                    .fn_names
+                    .insert(fn_key, (frame.fn_name.clone(), frame.source_file.clone()));
+            }
+        }
+        guard.resolved_cache.insert(key, frame);
     }
 
     fn on_native_enter(

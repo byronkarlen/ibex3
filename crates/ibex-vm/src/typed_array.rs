@@ -74,6 +74,25 @@ pub fn alloc_array_buffer(vm: &mut Vm, byte_len: usize) -> Result<HeapPtr32, Out
     alloc_array_buffer_from_box(vm, data)
 }
 
+/// Allocate and initialize an empty non-external `ArrayBufferCell` BEFORE allocating an
+/// external payload so a GC inside `alloc_gc` can never sweep an unrooted `ext_id`.
+fn alloc_empty_ab_cell(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
+    let ptr = vm.alloc_gc(core::mem::size_of::<ArrayBufferCell>())?;
+    let ab_proto = vm.roots.intrinsics.array_buffer_proto;
+    unsafe {
+        *(vm.heap.ptr_to_raw(ptr) as *mut ArrayBufferCell) = ArrayBufferCell {
+            header: CellHeader::new(CellKind::ArrayBuffer, 0, 0, 0),
+            ext_id: 0,
+            proto: ab_proto,
+            ept_handle: 0,
+            ept_pad: 0,
+            props: HeapPtr32::NULL,
+            pad: 0,
+        };
+    }
+    Ok(ptr)
+}
+
 /// Allocate an `ArrayBufferCell` adopting an existing caller-owned `Box<[u8]>` with zero copies.
 ///
 /// @ref LLP 0007#23-framebuffer--ringslab--single-writer-ping-pong-numeric--command-arena — zero-copy buffer adoption
@@ -83,28 +102,18 @@ pub fn alloc_array_buffer_from_box(vm: &mut Vm, data: Box<[u8]>) -> Result<HeapP
         vm.heap.latch_oom();
         return Err(OutOfMemory);
     }
-    vm.sync_heap_from_state();
-    let prev_gcs = vm.heap.minor_gcs + vm.heap.major_gcs;
-    let (ext_id, ept_handle) = vm
-        .heap
-        .alloc_external_gc(data, EPT_KIND_BUFFER, &mut vm.roots)?;
-    if vm.heap.minor_gcs + vm.heap.major_gcs != prev_gcs {
-        vm.shapes.bump_proto_epoch();
-    }
-    vm.sync_state_from_heap();
-    let ptr = vm.alloc_gc(core::mem::size_of::<ArrayBufferCell>())?;
-    let ab_proto = vm.roots.intrinsics.array_buffer_proto;
+    let ptr = alloc_empty_ab_cell(vm)?;
+    let mut scope = vm.root_scope();
+    let h_ab = scope.root(Value::from_object(ptr));
+    let (ext_id, ept_handle) = scope.vm().alloc_external_gc(data, EPT_KIND_BUFFER)?;
+    let live_ptr = scope.get_ptr(h_ab);
     unsafe {
-        let ab = vm.heap.ptr_to_raw(ptr) as *mut ArrayBufferCell;
+        let ab = scope.vm_ref().heap.ptr_to_raw(live_ptr) as *mut ArrayBufferCell;
         (*ab).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, byte_len as u32);
         (*ab).ext_id = ext_id;
-        (*ab).proto = ab_proto;
         (*ab).ept_handle = ept_handle;
-        (*ab).ept_pad = 0;
-        (*ab).props = HeapPtr32::NULL;
-        (*ab).pad = 0;
     }
-    Ok(ptr)
+    Ok(live_ptr)
 }
 
 /// Allocate a read-only `ArrayBufferCell` backed by a host-shared `Arc<[u8]>` in O(1) zero-copy.
@@ -121,26 +130,26 @@ pub fn alloc_shared_array_buffer(
         vm.heap.latch_oom();
         return Err(OutOfMemory);
     }
-    vm.sync_heap_from_state();
-    let prev_gcs = vm.heap.minor_gcs + vm.heap.major_gcs;
-    let (ext_id, ept_handle) = vm.heap.alloc_external_shared_gc(data, &mut vm.roots)?;
-    if vm.heap.minor_gcs + vm.heap.major_gcs != prev_gcs {
-        vm.shapes.bump_proto_epoch();
+    let ptr = alloc_empty_ab_cell(vm)?;
+    let mut scope = vm.root_scope();
+    let h_ab = scope.root(Value::from_object(ptr));
+    let v = scope.vm();
+    v.sync_heap_from_state();
+    let prev_gcs = v.heap.minor_gcs + v.heap.major_gcs;
+    let res = v.heap.alloc_external_shared_gc(data, &mut v.roots);
+    if v.heap.minor_gcs + v.heap.major_gcs != prev_gcs {
+        v.shapes.bump_proto_epoch();
     }
-    vm.sync_state_from_heap();
-    let ptr = vm.alloc_gc(core::mem::size_of::<ArrayBufferCell>())?;
-    let ab_proto = vm.roots.intrinsics.array_buffer_proto;
+    v.sync_state_from_heap();
+    let (ext_id, ept_handle) = res?;
+    let live_ptr = scope.get_ptr(h_ab);
     unsafe {
-        let ab = vm.heap.ptr_to_raw(ptr) as *mut ArrayBufferCell;
+        let ab = scope.vm_ref().heap.ptr_to_raw(live_ptr) as *mut ArrayBufferCell;
         (*ab).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, byte_len as u32);
         (*ab).ext_id = ext_id;
-        (*ab).proto = ab_proto;
         (*ab).ept_handle = ept_handle;
-        (*ab).ept_pad = 0;
-        (*ab).props = HeapPtr32::NULL;
-        (*ab).pad = 0;
     }
-    Ok(ptr)
+    Ok(live_ptr)
 }
 
 /// Allocate a resizable `ArrayBufferCell` backed by `max_byte_len` bytes, initially `byte_len`.

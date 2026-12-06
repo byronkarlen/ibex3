@@ -176,6 +176,11 @@ pub fn analyze_workspace_imports(
     let empty_persisted = BTreeSet::new();
     for path in resolved_paths {
         let Some(m) = workspace.get(path) else {
+            entry_report.manifest.open = true;
+            entry_report
+                .manifest
+                .open_reasons
+                .push(format!("workspace module '{path}' missing during static preflight"));
             continue;
         };
         if ibex_compile::limits::check_source_limits(
@@ -193,13 +198,16 @@ pub fn analyze_workspace_imports(
             continue;
         }
         let allocator = Allocator::default();
-        let st = if path.ends_with(".ts") || path.ends_with(".tsx") {
-            SourceType::ts().with_module(true)
-        } else {
-            SourceType::mjs()
-        };
+        let st = SourceType::from_path(path)
+            .unwrap_or_else(|_| SourceType::mjs())
+            .with_module(true);
         let parsed = Parser::new(&allocator, &m.source, st).parse();
         if !parsed.diagnostics.is_empty() {
+            entry_report.manifest.open = true;
+            entry_report
+                .manifest
+                .open_reasons
+                .push(format!("workspace module '{path}' failed static preflight parse"));
             continue;
         }
         let built = SemanticBuilder::new()
@@ -420,7 +428,12 @@ impl<'a> PreflightCtx<'a, '_> {
 
         while let Some(pid) = self.parent_node(cur) {
             match nodes.kind(pid) {
-                AstKind::ParenthesizedExpression(_) | AstKind::ChainExpression(_) => {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::ChainExpression(_)
+                | AstKind::TSNonNullExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSTypeAssertion(_)
+                | AstKind::TSSatisfiesExpression(_) => {
                     cur = pid;
                 }
                 AstKind::StaticMemberExpression(m) => {
@@ -464,6 +477,10 @@ impl<'a> PreflightCtx<'a, '_> {
                                     // Using `globalThis["tools"]` is dynamic-style; mark open if
                                     // chained further or not directly calling a known tool.
                                     self.mark_open("computed access on globalThis[\"tools\"]");
+                                    cur = pid;
+                                    continue;
+                                } else if prop == "globalThis" {
+                                    // `globalThis["globalThis"].tools.*` keeps walking through globalThis!
                                     cur = pid;
                                     continue;
                                 } else {

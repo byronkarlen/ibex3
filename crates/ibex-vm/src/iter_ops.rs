@@ -1090,7 +1090,7 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     } else {
         HeapPtr32::NULL
     };
-    let Some((compiled_id, _)) = resolve_regexp_lit_cached(vm, p_ptr, f_ptr)? else {
+    let Some((compiled_id, re_flags)) = resolve_regexp_lit_cached(vm, p_ptr, f_ptr)? else {
         let saved = vm.push_root(inp);
         let re = crate::regexp_js::builtin_regexp_ctor(vm, &[pat, flg])?;
         let inp_live = vm.root_at(saved);
@@ -1107,6 +1107,7 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     };
     let avail = vm.available_fuel();
     if avail == u64::MAX
+        && (re_flags & (crate::regexp::FLAG_G | crate::regexp::FLAG_Y)) == 0
         && let Some(&fe) = vm.regexps.fast_table.get(compiled_id as usize)
         && fe.kind != 0
     {

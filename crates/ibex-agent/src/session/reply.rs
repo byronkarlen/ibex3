@@ -68,7 +68,10 @@ impl AgentSession {
                                     match target_hid {
                                         Err(e) => Err(e),
                                         Ok(final_hid) => {
-                                            if let Some(journal) = replay_journal {
+                                            if let Some(journal) = replay_journal
+                                                && (self.config.record_tainted_outputs
+                                                    || (rec.guest_readable && rec.taint_mask == 0))
+                                            {
                                                 journal.lock().unwrap().store_artifact_bytes(
                                                     &rec.internal_sha256,
                                                     &rec.bytes,
@@ -98,7 +101,10 @@ impl AgentSession {
                         AsyncReturnPayload::NewArtifact(mut rec) => {
                             is_artifact_return = true;
                             rec.taint_mask |= combined_out_taint;
-                            if let Some(journal) = replay_journal {
+                            if let Some(journal) = replay_journal
+                                && (self.config.record_tainted_outputs
+                                    || (rec.guest_readable && rec.taint_mask == 0))
+                            {
                                 journal
                                     .lock()
                                     .unwrap()
@@ -264,7 +270,7 @@ impl AgentSession {
                 if let Some(journal) = replay_journal {
                     let rec_payload = crate::tools::dispatch::redact_replay_payload_for_journal(
                         replay_payload,
-                        taint_to_latch | tracked.meta_taints,
+                        taint_to_latch | combined_out_taint,
                         self.config.record_tainted_outputs,
                         self.config.secret_redactor.as_ref(),
                     );

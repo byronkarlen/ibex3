@@ -4,7 +4,7 @@
 # Runs completely offline (zero network access):
 #   1. Lean 4 (`lake build` + `CheckAxioms.lean` strict axiom allowlist, 0 `sorryAx`)
 #   2. Z3 QF_FPBV IEEE-754 Float64 bit-vector proof (`formal/z3/ieee754_value.smt2`)
-#   3. Verus comment-stripped zero-cheat audit + `verus formal/verus/lib.rs` (>= 136 verified)
+#   3. Verus comment-stripped zero-cheat audit + `verus formal/verus/lib.rs` (>= 140 verified)
 #   4. Emits `VERIFICATION.json` with measured counts, exact Git SHA, prover versions, and binary hash
 #      (refuses writing on dirty working tree unless `--allow-dirty` is passed; pass `--no-write` to skip writing).
 #
@@ -17,7 +17,7 @@ cd "$ROOT"
 
 WRITE_JSON=1
 ALLOW_DIRTY=0
-MIN_VERUS_OBLIGATIONS=136
+MIN_VERUS_OBLIGATIONS=140
 
 for arg in "$@"; do
     case "$arg" in

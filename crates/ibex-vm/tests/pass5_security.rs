@@ -1,0 +1,284 @@
+//! Pass 5 security regression tests covering:
+//! 1. `reset_from_template_with_caps` syncing `VmState.cap_fast_entries` after Vec reallocation
+//! 2. `with_fast_host_ctx` raw-pointer trampoline safety (zero Box noalias UB) & revocation
+//! 3. `FastMatcher` & `try_fast_single_atom` deterministic RegExp fuel enforcement
+//! 4. `string_ops.rs` self-concatenation & slice tail-append (`s + s`, `s + s.slice(...)`)
+//! 5. `ForInKeys` with `Object.setPrototypeOf(Object.prototype, null)` (`lockdown: false`)
+//! 6. Resizable `ArrayBuffer` + `DataView.prototype.byteLength` + `SharedBytes` (`EPT_KIND_BUFFER_RO`)
+//! 7. `RegExp` `/g` & `/y` `lastIndex` preservation across fast-table paths
+
+use ibex_compile::{CompileOptions, compile_source};
+use ibex_value::Value;
+use ibex_vm::{Vm, VmConfig, VmError};
+
+fn compile(src: &str) -> Vec<u8> {
+    compile_source(src, &CompileOptions::default()).expect("compile failed")
+}
+
+#[test]
+fn reset_from_template_with_caps_syncs_cap_fast_entries_across_realloc() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let mut slots = Vec::new();
+    for i in 0..10u32 {
+        let name = format!("__fast_{i}");
+        let (val, slot) = vm
+            .mint_fast_host_cap_f64_1(&name, |x| x + 1.0)
+            .expect("mint fast cap");
+        vm.set_global(&name, val).unwrap();
+        slots.push((name, slot));
+    }
+    let prelude_slots: Vec<_> = slots.iter().map(|(_, s)| *s).collect();
+    let tmpl = vm
+        .capture_realm_template_with_prelude_caps(Value::UNDEFINED, &prelude_slots)
+        .expect("capture template");
+
+    let ibc = compile(
+        r#"
+        let sum = 0;
+        for (let i = 0; i < 100; i++) {
+            sum += globalThis.__fast_0(i) + globalThis.__fast_9(i);
+        }
+        globalThis.__fast_sum = sum;
+        "#,
+    );
+    vm.run_module(ibc.clone()).unwrap();
+    assert_eq!(vm.get_global("__fast_sum").as_f64(), Some(10100.0));
+
+    // Mint additional caps before reset to force `cap_fast_entries` Vec growth / reallocation.
+    for i in 10..32u32 {
+        let _ = vm
+            .mint_fast_host_cap_f64_1(&format!("__extra_{i}"), |x| x * 2.0)
+            .unwrap();
+    }
+
+    let bindings: Vec<_> = prelude_slots
+        .iter()
+        .map(|&slot| {
+            let cb: ibex_vm::CapCallback = Box::new(|_vm, _slot, args| {
+                let x = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                Ok(Value::from_f64(x + 2.0))
+            });
+            (slot, cb)
+        })
+        .collect();
+    vm.reset_from_template_with_caps(&tmpl, bindings)
+        .expect("reset_from_template_with_caps");
+
+    vm.run_module(ibc).unwrap();
+    // After rebind, fallback returns x + 2.0 (fast entries cleared & synced on reset).
+    assert_eq!(vm.get_global("__fast_sum").as_f64(), Some(10300.0));
+}
+
+#[test]
+fn with_fast_host_ctx_stateful_caps_and_post_scope_revocation() {
+    #[derive(Default)]
+    struct Acc {
+        calls: u64,
+        total: f64,
+    }
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ibc_call = compile(
+        r#"
+        let out = 0;
+        for (let i = 0; i < 20; i++) {
+            out += globalThis.__add1(i);
+            out += globalThis.__add2(i, 1);
+            out += globalThis.__add3(i, 1, 2);
+            out += globalThis.__add4(i, 1, 2, 3);
+        }
+        // Trigger slow coercion fallback path (string arg) too.
+        out += globalThis.__add1("5");
+        globalThis.__saved = globalThis.__add1;
+        globalThis.__res = out;
+        "#,
+    );
+
+    let mut acc = Acc::default();
+    vm.with_fast_host_ctx(
+        &mut acc,
+        |b| {
+            b.bind_global_f64_1("__add1", |s, a| {
+                s.calls += 1;
+                s.total += a;
+                a
+            })?;
+            b.bind_global_f64_2("__add2", |s, a, b| {
+                s.calls += 1;
+                s.total += a + b;
+                a + b
+            })?;
+            b.bind_global_f64_3("__add3", |s, a, b, c| {
+                s.calls += 1;
+                s.total += a + b + c;
+                a + b + c
+            })?;
+            b.bind_global_f64_4("__add4", |s, a, b, c, d| {
+                s.calls += 1;
+                s.total += a + b + c + d;
+                a + b + c + d
+            })?;
+            Ok(())
+        },
+        |vm| vm.run_module(ibc_call),
+    )
+    .expect("with_fast_host_ctx")
+    .expect("run_module");
+
+    assert_eq!(acc.calls, 81);
+    assert_eq!(vm.get_global("__res").as_f64(), Some(acc.total));
+
+    // Saved closure MUST be revoked immediately once `with_fast_host_ctx` returns!
+    let post_ibc = compile(
+        r#"
+        let err = "NO_ERR";
+        try { globalThis.__saved(1); } catch (e) { err = String(e.message || e); }
+        globalThis.__post_err = err;
+        "#,
+    );
+    vm.run_module(post_ibc).unwrap();
+    let post_val = vm.get_global("__post_err");
+    let msg = vm.format_value(post_val);
+    assert!(
+        msg.contains("revoked"),
+        "expected revoked capability error, got: {msg}"
+    );
+}
+
+#[test]
+fn regexp_fast_matcher_and_single_atom_enforce_fuel_budget() {
+    // 1. FastMatcher long literal scan on repeated prefix must exhaust small fuel budget.
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 50_000,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let ibc_lit = compile(
+        r#"
+        const s = "a".repeat(200000);
+        const re = /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab/;
+        for (let i = 0; i < 200; i++) {
+            re.test(s);
+        }
+        "#,
+    );
+    let err = vm.run_module(ibc_lit).unwrap_err();
+    assert!(
+        matches!(err, VmError::BudgetExceeded),
+        "FastMatcher must exhaust fuel budget, got: {err:?}"
+    );
+
+    // 2. Single-atom fast scan (/\d/) on long non-matching string must also exhaust small fuel budget.
+    let mut vm2 = Vm::new(VmConfig {
+        fuel_budget: 20_000,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let ibc_atom = compile(
+        r#"
+        const s = "x".repeat(200000);
+        const re = /\d/;
+        for (let i = 0; i < 200; i++) {
+            re.test(s);
+        }
+        "#,
+    );
+    let err2 = vm2.run_module(ibc_atom).unwrap_err();
+    assert!(
+        matches!(err2, VmError::BudgetExceeded),
+        "single-atom RegExp fast path must exhaust fuel budget, got: {err2:?}"
+    );
+}
+
+#[test]
+fn string_tail_append_self_concat_and_slice_integrity() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ibc = compile(
+        r#"
+        // Latin-1 self-concat + self-slice tail-append
+        let s = "0123456789abcdef";
+        for (let i = 0; i < 12; i++) {
+            s = s + s;
+        }
+        const beforeLen = s.length;
+        s = s + s.slice(0, 128);
+        const okLatin1 = beforeLen === 65536
+            && s.length === 65664
+            && s.slice(65536, 65552) === "0123456789abcdef"
+            && s.slice(65648, 65664) === "0123456789abcdef";
+
+        // UTF-16 self-concat + self-slice tail-append
+        let u = "\u03b1\u03b2\u03b3\u03b4";
+        for (let i = 0; i < 11; i++) {
+            u = u + u;
+        }
+        u = u + u.slice(0, 32);
+        const okUtf16 = u.length === 8224
+            && u.slice(8192, 8196) === "\u03b1\u03b2\u03b3\u03b4";
+
+        globalThis.__str_ok = okLatin1 && okUtf16;
+        "#,
+    );
+    vm.run_module(ibc).unwrap();
+    assert_eq!(vm.get_global("__str_ok"), Value::TRUE);
+}
+
+#[test]
+fn for_in_keys_respects_null_object_prototype_without_lockdown() {
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let ibc = compile(
+        r#"
+        Object.setPrototypeOf(Object.prototype, null);
+        const obj = { a: 1, b: 2, c: 3 };
+        const keys = [];
+        for (const k in obj) {
+            keys.push(k);
+        }
+        globalThis.__for_in_ok = keys.join(",") === "a,b,c";
+        "#,
+    );
+    vm.run_module(ibc).unwrap();
+    assert_eq!(vm.get_global("__for_in_ok"), Value::TRUE);
+}
+
+#[test]
+fn dataview_resizable_buffer_byte_length_and_regexp_global_last_index() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ibc = compile(
+        r#"
+        const rab = new ArrayBuffer(16, { maxByteLength: 64 });
+        const dvAuto = new DataView(rab);
+        let lens = [];
+        for (let i = 0; i < 6; i++) {
+            lens.push(dvAuto.byteLength);
+        }
+        rab.resize(32);
+        const afterGrow = dvAuto.byteLength;
+        rab.resize(8);
+        const afterShrink = dvAuto.byteLength;
+
+        const reG = /ab/g;
+        const hits = [];
+        let m;
+        while ((m = reG.exec("ab_ab_ab")) !== null) {
+            hits.push(m.index);
+        }
+        const reY = /ab/y;
+        reY.lastIndex = 3;
+        const yHit = reY.exec("xx_ab");
+
+        globalThis.__dv_re_ok =
+            lens.every(x => x === 16) &&
+            afterGrow === 32 &&
+            afterShrink === 8 &&
+            hits.join(",") === "0,3,6" &&
+            yHit !== null && yHit.index === 3 && reY.lastIndex === 5;
+        "#,
+    );
+    vm.run_module(ibc).unwrap();
+    assert_eq!(vm.get_global("__dv_re_ok"), Value::TRUE);
+}

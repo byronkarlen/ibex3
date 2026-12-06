@@ -779,8 +779,15 @@ impl AgentSession {
         opts: TurnOptions<'_>,
     ) -> (AgentTurnReport, ReplayBundle) {
         let base_state_digest = self.compute_base_state_digest();
-        // Capture standalone pre-turn checkpoint envelope for multi-turn stateful recording!
-        let base_checkpoint_envelope = if self.stateful_session && self.turn_count > 0 {
+        // Capture standalone pre-turn checkpoint envelope for multi-turn stateful recording
+        // ONLY when the pre-turn session is untainted (or `record_tainted_outputs` is opted in),
+        // preventing raw IBS0 heap snapshots containing prior-turn secrets from leaking!
+        let pre_turn_taint = self.taint_mask();
+        let base_checkpoint_envelope = if self.stateful_session
+            && self.turn_count > 0
+            && (self.config.record_tainted_outputs
+                || (pre_turn_taint == 0 && !self.config.redaction.is_tainted(pre_turn_taint)))
+        {
             self.checkpoint().ok().and_then(|c| c.to_ibs0_bytes().ok())
         } else {
             None
@@ -833,7 +840,11 @@ impl AgentSession {
             opts,
         );
         let jg = journal.lock().unwrap();
-        let rec_result = if report.taint_mask != 0 && !self.config.record_tainted_outputs {
+        let redact_tainted = !self.config.record_tainted_outputs
+            && (report.taint_mask != 0
+                || (self.config.redaction.redact_replay_export
+                    && self.config.redaction.is_tainted(report.taint_mask)));
+        let rec_result = if redact_tainted {
             report
                 .result_replay
                 .as_ref()
@@ -847,12 +858,30 @@ impl AgentSession {
             report.result_replay.clone()
         };
         let rec_error = report.error.as_ref().map(|e| {
-            if let Some(ref red) = self.config.secret_redactor {
+            if redact_tainted {
+                crate::sandbox::REDACTED_TAINTED_MARKER.to_owned()
+            } else if let Some(ref red) = self.config.secret_redactor {
                 red.redact(&e.message)
             } else {
                 e.message.clone()
             }
         });
+        let rec_logs: Vec<String> = if redact_tainted {
+            report
+                .logs
+                .iter()
+                .map(|_| crate::sandbox::REDACTED_TAINTED_MARKER.to_owned())
+                .collect()
+        } else if let Some(ref red) = self.config.secret_redactor {
+            report.logs.iter().map(|l| red.redact(&l.message)).collect()
+        } else {
+            report.logs.iter().map(|l| l.message.clone()).collect()
+        };
+        let rec_checkpoint = if redact_tainted {
+            None
+        } else {
+            base_checkpoint_envelope
+        };
         let bundle = ReplayBundle {
             format_version: REPLAY_FORMAT_VERSION,
             engine_abi_tag: AGENT_COMPILER_ABI_TAG.to_owned(),
@@ -870,12 +899,12 @@ impl AgentSession {
             max_heap_bytes: self.config.max_heap_bytes,
             workspace_modules: self.workspace.to_source_map(),
             artifacts: jg.artifacts.clone(),
-            base_checkpoint_envelope,
+            base_checkpoint_envelope: rec_checkpoint,
             events: jg.events.clone(),
             final_result: rec_result,
             final_error: rec_error,
             final_fuel_spent: report.fuel_spent,
-            logs: report.logs.iter().map(|l| l.message.clone()).collect(),
+            logs: rec_logs,
             taint_mask: report.taint_mask,
         };
         (report, bundle)
@@ -1079,6 +1108,10 @@ impl AgentSession {
         report
     }
 
+    pub(crate) fn next_fork_batch_id(&mut self) -> u64 {
+        self.fork_counter = self.fork_counter.saturating_add(1);
+        self.fork_counter
+    }
 }
 
 pub(super) fn derive_branch_seed(parent_seed: u64, session_id: &str, branch_idx: u64) -> u64 {

@@ -53,6 +53,8 @@ unsafe extern "C" fn tramp_stateless_4(
 // Scoped stateful trampolines: `ctx` points to a guard-owned `BoundLeaf<S, F>`.
 // ---------------------------------------------------------------------------
 
+pub(crate) type RawTrampoline = (*mut c_void, unsafe fn(*mut c_void));
+
 #[repr(C)]
 struct BoundLeaf<S, F> {
     state: *mut S,
@@ -267,12 +269,17 @@ impl Vm {
         struct RevokeGuard {
             cap_table: CapTableHandle,
             slots: Vec<CapSlot>,
-            _trampolines: Vec<Box<dyn core::any::Any>>,
+            // Raw allocations created via `Box::into_raw` so moving into this Vec never
+            // re-asserts `Box` `noalias` and invalidates the `ctx` pointers stored in `CapTable`.
+            trampolines: Vec<RawTrampoline>,
         }
         impl Drop for RevokeGuard {
             fn drop(&mut self) {
                 for slot in self.slots.drain(..) {
                     unsafe { self.cap_table.revoke_scoped(slot) };
+                }
+                for (raw, drop_fn) in self.trampolines.drain(..) {
+                    unsafe { drop_fn(raw) };
                 }
             }
         }
@@ -280,7 +287,7 @@ impl Vm {
         let mut guard = RevokeGuard {
             cap_table: self.roots.cap_table.clone_handle(),
             slots: Vec::new(),
-            _trampolines: Vec::new(),
+            trampolines: Vec::new(),
         };
         let state_ptr: *mut S = state;
         {
@@ -288,7 +295,7 @@ impl Vm {
                 vm: self,
                 state_ptr,
                 slots: &mut guard.slots,
-                trampolines: &mut guard._trampolines,
+                trampolines: &mut guard.trampolines,
             };
             setup(&mut builder)?;
         }
@@ -298,12 +305,16 @@ impl Vm {
     }
 }
 
+unsafe fn drop_bound_leaf<S, F>(raw: *mut c_void) {
+    unsafe { drop(Box::from_raw(raw as *mut BoundLeaf<S, F>)) };
+}
+
 /// Builder passed to `setup` in [`Vm::with_fast_host_ctx`] to mint turn-scoped stateful leaf caps.
 pub struct FastHostScopeBuilder<'a, S> {
     vm: &'a mut Vm,
     state_ptr: *mut S,
     slots: &'a mut Vec<CapSlot>,
-    trampolines: &'a mut Vec<Box<dyn core::any::Any>>,
+    trampolines: &'a mut Vec<RawTrampoline>,
 }
 
 impl<S: 'static> FastHostScopeBuilder<'_, S> {
@@ -316,13 +327,22 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
         F: StatefulFastLeaf<S, Args, Ret>,
     {
         let prep = unsafe { f.prepare_stateful(self.state_ptr) };
-        let (val, slot) = self.vm.mint_fast_host_cap_raw(
+        let res = self.vm.mint_fast_host_cap_raw(
             name,
             prep.fn_ptr,
             prep.ctx,
             prep.kind_arity,
             prep.fallback,
-        )?;
+        );
+        let (val, slot) = match res {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Some((raw, drop_fn)) = prep.guard_owner {
+                    unsafe { drop_fn(raw) };
+                }
+                return Err(e);
+            }
+        };
         if let Some(owner) = prep.guard_owner {
             self.trampolines.push(owner);
         }
@@ -346,11 +366,10 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
         name: &str,
         f: fn(&mut S, f64) -> f64,
     ) -> Result<(Value, CapSlot), VmError> {
-        let mut boxed = Box::new(BoundLeaf {
+        let raw = Box::into_raw(Box::new(BoundLeaf {
             state: self.state_ptr,
             func: f,
-        });
-        let ctx = (&mut *boxed) as *mut BoundLeaf<S, fn(&mut S, f64) -> f64> as *mut c_void;
+        })) as *mut c_void;
         let state_ptr = self.state_ptr;
         let fallback: CapCallback = Box::new(move |vm, handle, args| {
             let [a0] = coerce_args_n::<1>(vm, args)?;
@@ -359,14 +378,22 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
             }
             Ok(Value::from_f64(f(unsafe { &mut *state_ptr }, a0)))
         });
-        let (val, slot) = self.vm.mint_fast_host_cap_raw(
+        let res = self.vm.mint_fast_host_cap_raw(
             name,
             tramp_stateful_1::<S> as *const c_void,
-            ctx,
+            raw,
             CAP_FAST_F64_1,
             fallback,
-        )?;
-        self.trampolines.push(boxed);
+        );
+        let (val, slot) = match res {
+            Ok(pair) => pair,
+            Err(e) => {
+                unsafe { drop_bound_leaf::<S, fn(&mut S, f64) -> f64>(raw) };
+                return Err(e);
+            }
+        };
+        self.trampolines
+            .push((raw, drop_bound_leaf::<S, fn(&mut S, f64) -> f64>));
         self.slots.push(slot);
         Ok((val, slot))
     }
@@ -376,11 +403,10 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
         name: &str,
         f: fn(&mut S, f64, f64) -> f64,
     ) -> Result<(Value, CapSlot), VmError> {
-        let mut boxed = Box::new(BoundLeaf {
+        let raw = Box::into_raw(Box::new(BoundLeaf {
             state: self.state_ptr,
             func: f,
-        });
-        let ctx = (&mut *boxed) as *mut BoundLeaf<S, fn(&mut S, f64, f64) -> f64> as *mut c_void;
+        })) as *mut c_void;
         let state_ptr = self.state_ptr;
         let fallback: CapCallback = Box::new(move |vm, handle, args| {
             let [a0, a1] = coerce_args_n::<2>(vm, args)?;
@@ -389,14 +415,22 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
             }
             Ok(Value::from_f64(f(unsafe { &mut *state_ptr }, a0, a1)))
         });
-        let (val, slot) = self.vm.mint_fast_host_cap_raw(
+        let res = self.vm.mint_fast_host_cap_raw(
             name,
             tramp_stateful_2::<S> as *const c_void,
-            ctx,
+            raw,
             CAP_FAST_F64_2,
             fallback,
-        )?;
-        self.trampolines.push(boxed);
+        );
+        let (val, slot) = match res {
+            Ok(pair) => pair,
+            Err(e) => {
+                unsafe { drop_bound_leaf::<S, fn(&mut S, f64, f64) -> f64>(raw) };
+                return Err(e);
+            }
+        };
+        self.trampolines
+            .push((raw, drop_bound_leaf::<S, fn(&mut S, f64, f64) -> f64>));
         self.slots.push(slot);
         Ok((val, slot))
     }
@@ -406,12 +440,10 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
         name: &str,
         f: fn(&mut S, f64, f64, f64) -> f64,
     ) -> Result<(Value, CapSlot), VmError> {
-        let mut boxed = Box::new(BoundLeaf {
+        let raw = Box::into_raw(Box::new(BoundLeaf {
             state: self.state_ptr,
             func: f,
-        });
-        let ctx =
-            (&mut *boxed) as *mut BoundLeaf<S, fn(&mut S, f64, f64, f64) -> f64> as *mut c_void;
+        })) as *mut c_void;
         let state_ptr = self.state_ptr;
         let fallback: CapCallback = Box::new(move |vm, handle, args| {
             let [a0, a1, a2] = coerce_args_n::<3>(vm, args)?;
@@ -420,14 +452,22 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
             }
             Ok(Value::from_f64(f(unsafe { &mut *state_ptr }, a0, a1, a2)))
         });
-        let (val, slot) = self.vm.mint_fast_host_cap_raw(
+        let res = self.vm.mint_fast_host_cap_raw(
             name,
             tramp_stateful_3::<S> as *const c_void,
-            ctx,
+            raw,
             CAP_FAST_F64_3,
             fallback,
-        )?;
-        self.trampolines.push(boxed);
+        );
+        let (val, slot) = match res {
+            Ok(pair) => pair,
+            Err(e) => {
+                unsafe { drop_bound_leaf::<S, fn(&mut S, f64, f64, f64) -> f64>(raw) };
+                return Err(e);
+            }
+        };
+        self.trampolines
+            .push((raw, drop_bound_leaf::<S, fn(&mut S, f64, f64, f64) -> f64>));
         self.slots.push(slot);
         Ok((val, slot))
     }
@@ -437,12 +477,10 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
         name: &str,
         f: fn(&mut S, f64, f64, f64, f64) -> f64,
     ) -> Result<(Value, CapSlot), VmError> {
-        let mut boxed = Box::new(BoundLeaf {
+        let raw = Box::into_raw(Box::new(BoundLeaf {
             state: self.state_ptr,
             func: f,
-        });
-        let ctx = (&mut *boxed) as *mut BoundLeaf<S, fn(&mut S, f64, f64, f64, f64) -> f64>
-            as *mut c_void;
+        })) as *mut c_void;
         let state_ptr = self.state_ptr;
         let fallback: CapCallback = Box::new(move |vm, handle, args| {
             let [a0, a1, a2, a3] = coerce_args_n::<4>(vm, args)?;
@@ -457,14 +495,22 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
                 a3,
             )))
         });
-        let (val, slot) = self.vm.mint_fast_host_cap_raw(
+        let res = self.vm.mint_fast_host_cap_raw(
             name,
             tramp_stateful_4::<S> as *const c_void,
-            ctx,
+            raw,
             CAP_FAST_F64_4,
             fallback,
-        )?;
-        self.trampolines.push(boxed);
+        );
+        let (val, slot) = match res {
+            Ok(pair) => pair,
+            Err(e) => {
+                unsafe { drop_bound_leaf::<S, fn(&mut S, f64, f64, f64, f64) -> f64>(raw) };
+                return Err(e);
+            }
+        };
+        self.trampolines
+            .push((raw, drop_bound_leaf::<S, fn(&mut S, f64, f64, f64, f64) -> f64>));
         self.slots.push(slot);
         Ok((val, slot))
     }

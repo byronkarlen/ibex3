@@ -161,6 +161,12 @@ impl Vm {
             self.state.arena_ept_len, ar_len,
             "C/Rust EPT arena_len desync"
         );
+        let (cf_ptr, cf_len) = self.roots.cap_table.fast_raw_parts();
+        assert_eq!(
+            self.state.cap_fast_entries, cf_ptr,
+            "C/Rust cap_fast_entries pointer desync"
+        );
+        assert_eq!(self.state.num_cap_fast, cf_len, "C/Rust num_cap_fast desync");
     }
 
     /// Single-active-context C dispatch entry (`LLP 0015` §4.2): derives `NonNull<Vm>` and

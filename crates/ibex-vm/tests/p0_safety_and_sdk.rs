@@ -109,16 +109,16 @@ fn repeated_define_property_on_dict_object_does_not_clone_shapes_or_bypass_heap_
     let ibc = compile_source(
         r#"
         const ns = {};
-        for (let i = 0; i < 120; i++) {
+        for (let i = 0; i < 300; i++) {
           Object.defineProperty(ns, "k" + i, { value: i, writable: true, enumerable: true, configurable: true });
         }
-        // Repeated attribute updates on an already-dict object must mutate in-place
+        // Repeated attribute updates on an already-dict object (> DICT_PROPERTY_THRESHOLD=256) must mutate in-place
         for (let r = 0; r < 10; r++) {
-          for (let i = 0; i < 120; i++) {
+          for (let i = 0; i < 300; i++) {
             Object.defineProperty(ns, "k" + i, { writable: (r % 2) === 0 });
           }
         }
-        globalThis.__out = ns.k0 + ":" + ns.k119;
+        globalThis.__out = ns.k0 + ":" + ns.k299;
         "#,
         &CompileOptions::default(),
     )
@@ -131,13 +131,13 @@ fn repeated_define_property_on_dict_object_does_not_clone_shapes_or_bypass_heap_
     let shapes_before = vm.shapes.new_dict_shape(0);
     vm.run_module(ibc).expect("run");
     let v = vm.get_global("__out");
-    assert_eq!(vm.format_value(v), "0:119");
-    // Unshared dict updates should not create thousands of shapes (only <= 65 initial transitions + 1 dict shape).
+    assert_eq!(vm.format_value(v), "0:299");
+    // Unshared dict updates should not create thousands of shapes (only <= 257 initial transitions + 1 dict shape).
     let shapes_after = vm.shapes.new_dict_shape(0);
     let delta = shapes_after - shapes_before;
     assert!(
-        delta < 100,
-        "expected < 100 new shapes after 1200 dict defineProperty updates, got delta={delta}"
+        delta < 300,
+        "expected < 300 new shapes after 3000 dict defineProperty updates, got delta={delta}"
     );
 }
 

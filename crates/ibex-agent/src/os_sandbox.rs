@@ -292,21 +292,25 @@ fn close_inherited_fds_above_stderr(mode: OsSandboxMode) -> Result<(), String> {
         }
         match std::fs::read_dir("/proc/self/fd") {
             Ok(rd) => {
-                let mut fds = Vec::new();
-                for entry in rd {
-                    let entry = match entry {
-                        Ok(e) => e,
-                        Err(e) if mode == OsSandboxMode::Strict => {
-                            return Err(format!("failed reading /proc/self/fd entry: {e}"));
+                let fds = {
+                    let mut fds = Vec::new();
+                    for entry in rd {
+                        let entry = match entry {
+                            Ok(e) => e,
+                            Err(e) if mode == OsSandboxMode::Strict => {
+                                return Err(format!("failed reading /proc/self/fd entry: {e}"));
+                            }
+                            Err(_) => continue,
+                        };
+                        if let Some(fd) =
+                            entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok())
+                            && fd > 2
+                        {
+                            fds.push(fd);
                         }
-                        Err(_) => continue,
-                    };
-                    if let Some(fd) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok())
-                        && fd > 2
-                    {
-                        fds.push(fd);
                     }
-                }
+                    fds
+                };
                 for fd in fds {
                     unsafe {
                         libc::close(fd);
@@ -329,7 +333,7 @@ fn close_inherited_fds_above_stderr(mode: OsSandboxMode) -> Result<(), String> {
             rlim_max: 4096,
         };
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 && rl.rlim_cur > 3 {
-            (rl.rlim_cur as i32).min(65536)
+            rl.rlim_cur.min(65536) as i32
         } else {
             4096
         }

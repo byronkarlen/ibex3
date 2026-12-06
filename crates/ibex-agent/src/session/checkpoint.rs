@@ -171,16 +171,20 @@ impl Checkpoint {
                 "unsupported checkpoint envelope version {ver}"
             )));
         }
-        if let Some(abi) = j.get("abiTag").and_then(JsonValue::as_str)
-            && abi != AGENT_COMPILER_ABI_TAG
-        {
+        let abi = j
+            .get("abiTag")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| AgentError::Snapshot("checkpoint missing mandatory abiTag".into()))?;
+        if abi != AGENT_COMPILER_ABI_TAG {
             return Err(AgentError::Snapshot(format!(
                 "checkpoint abiTag mismatch: '{abi}' (expected '{AGENT_COMPILER_ABI_TAG}')"
             )));
         }
-        if let Some(wc) = j.get("webCore").and_then(JsonValue::as_str)
-            && wc != config.web_core.fingerprint()
-        {
+        let wc = j
+            .get("webCore")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| AgentError::Snapshot("checkpoint missing mandatory webCore".into()))?;
+        if wc != config.web_core.fingerprint() {
             return Err(AgentError::Snapshot(format!(
                 "checkpoint webCore profile mismatch: '{wc}' (expected '{}')",
                 config.web_core.fingerprint()
@@ -201,11 +205,17 @@ impl Checkpoint {
             .and_then(JsonValue::as_str)
             .ok_or_else(|| AgentError::Snapshot("missing ibs0B64".into()))?;
         let ibs0 = base64_decode(ibs0_b64, 128 * 1024 * 1024).map_err(AgentError::Snapshot)?;
-        let parse_slots = |key: &str| -> Result<Vec<(String, CapSlot)>, AgentError> {
+        let parse_slots = |key: &str, max_count: usize| -> Result<Vec<(String, CapSlot)>, AgentError> {
             let arr = j
                 .get(key)
                 .and_then(JsonValue::as_array)
                 .ok_or_else(|| AgentError::Snapshot(format!("missing {key}")))?;
+            if arr.len() > max_count {
+                return Err(AgentError::Snapshot(format!(
+                    "{key} exceeds maximum slot count ({} > {max_count})",
+                    arr.len()
+                )));
+            }
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
                 let name = item
@@ -213,16 +223,23 @@ impl Checkpoint {
                     .and_then(JsonValue::as_str)
                     .ok_or_else(|| AgentError::Snapshot("slot missing name".into()))?
                     .to_owned();
-                let index = item
+                let index_u64 = item
                     .get("index")
                     .and_then(JsonValue::as_u64)
-                    .ok_or_else(|| AgentError::Snapshot("slot missing index".into()))?
-                    as u32;
-                let generation = item
+                    .ok_or_else(|| AgentError::Snapshot("slot missing index".into()))?;
+                let index = u32::try_from(index_u64).map_err(|_| {
+                    AgentError::Snapshot(format!("slot index {index_u64} out of u32 range"))
+                })?;
+                let gen_u64 = item
                     .get("gen")
                     .and_then(JsonValue::as_u64)
-                    .ok_or_else(|| AgentError::Snapshot("slot missing gen".into()))?
-                    as u32;
+                    .ok_or_else(|| AgentError::Snapshot("slot missing gen".into()))?;
+                let generation = u32::try_from(gen_u64).map_err(|_| {
+                    AgentError::Snapshot(format!("slot gen {gen_u64} out of u32 range"))
+                })?;
+                if generation == 0 {
+                    return Err(AgentError::Snapshot("slot gen must be non-zero".into()));
+                }
                 out.push((
                     name,
                     CapSlot {
@@ -233,8 +250,31 @@ impl Checkpoint {
             }
             Ok(out)
         };
-        let tool_slots = parse_slots("toolSlots")?;
-        let artifact_slots = parse_slots("artifactSlots")?;
+        let tool_slots = parse_slots("toolSlots", 4096)?;
+        let artifact_slots = parse_slots("artifactSlots", crate::artifacts::ARTIFACT_CAP_NAMES.len())?;
+        let mut seen_art_names = std::collections::HashSet::with_capacity(artifact_slots.len());
+        for (name, _) in &artifact_slots {
+            if !crate::artifacts::ARTIFACT_CAP_NAMES.contains(&name.as_str()) {
+                return Err(AgentError::Snapshot(format!(
+                    "unknown artifact cap slot name '{name}'"
+                )));
+            }
+            if !seen_art_names.insert(name.as_str()) {
+                return Err(AgentError::Snapshot(format!(
+                    "duplicate artifact cap slot name '{name}'"
+                )));
+            }
+        }
+        let mut seen_slot_indices =
+            std::collections::HashSet::with_capacity(tool_slots.len() + artifact_slots.len());
+        for (_, slot) in tool_slots.iter().chain(artifact_slots.iter()) {
+            if !seen_slot_indices.insert(slot.slot) {
+                return Err(AgentError::Snapshot(format!(
+                    "duplicate capability slot index {} across toolSlots/artifactSlots",
+                    slot.slot
+                )));
+            }
+        }
 
         let mut workspace = AgentWorkspace::default();
         if let Some(ws) = j.get("workspace").and_then(JsonValue::as_object) {
@@ -285,6 +325,7 @@ impl Checkpoint {
         };
         let mut vm = restore_snapshot_with_caps(&ibs0, cfg, dummy_bindings)
             .map_err(|e| AgentError::Snapshot(format!("IBS0 restore failed: {e}")))?;
+        let _ = crate::artifacts::recover_artifact_brand(&mut vm).map_err(AgentError::Snapshot)?;
         let all_slots: Vec<CapSlot> = tool_slots
             .iter()
             .chain(artifact_slots.iter())

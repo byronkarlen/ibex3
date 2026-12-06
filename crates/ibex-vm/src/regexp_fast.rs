@@ -8,10 +8,21 @@
 
 use crate::abi::RegExpFastEntry;
 use crate::regexp::{
-    CompiledRegExp, FLAG_I, FLAG_M, FLAG_U, FLAG_Y, Op, RegExpInput, ascii_flip_case, is_digit,
-    is_space, is_word, set_mask_bit,
+    CompiledRegExp, FLAG_I, FLAG_M, FLAG_U, FLAG_Y, Op, RegExpError, RegExpInput, ascii_flip_case,
+    is_digit, is_space, is_word, set_mask_bit,
 };
 use crate::regexp_parse::Ast;
+
+#[inline]
+fn charge_fast_steps(steps_left: &mut usize, cost: usize) -> Result<(), RegExpError> {
+    let c = cost.max(1);
+    if *steps_left < c {
+        *steps_left = 0;
+        return Err(RegExpError::BudgetExceeded);
+    }
+    *steps_left -= c;
+    Ok(())
+}
 
 /// Compile-time classified zero-backtrack fast matcher attached to `CompiledRegExp`.
 #[derive(Clone, Debug, Default)]
@@ -36,29 +47,32 @@ pub(crate) enum FastMatcher {
 }
 
 impl FastMatcher {
-    /// Attempt a zero-backtrack Latin-1 fast match.
+    /// Attempt a zero-backtrack Latin-1 fast match while strictly charging `steps_left`.
     ///
     /// Returns:
-    /// - `None` if the general NFA must run (e.g. UTF-16, non-ASCII bail, or `RequiredByte` present),
-    /// - `Some(None)` if guaranteed no match,
-    /// - `Some(Some((start, end)))` if guaranteed exact match with `num_captures == 1`.
+    /// - `Err(RegExpError::BudgetExceeded)` if the scan exhausts `steps_left`,
+    /// - `Ok(None)` if the general NFA must run (with scanned steps already charged to `steps_left`),
+    /// - `Ok(Some(None))` if guaranteed no match,
+    /// - `Ok(Some(Some((start, end))))` if guaranteed exact match with `num_captures == 1`.
     #[inline]
     pub(crate) fn try_exec(
         &self,
         input: RegExpInput<'_>,
         start_index: usize,
         flags: u32,
-    ) -> Option<Option<(usize, usize)>> {
+        steps_left: &mut usize,
+    ) -> Result<Option<Option<(usize, usize)>>, RegExpError> {
         let RegExpInput::Latin1(bytes) = input else {
-            return None;
+            return Ok(None);
         };
         let len = bytes.len();
         if start_index > len {
-            return Some(None);
+            charge_fast_steps(steps_left, 1)?;
+            return Ok(Some(None));
         }
         let sticky = (flags & FLAG_Y) != 0;
         match self {
-            Self::None => None,
+            Self::None => Ok(None),
             Self::AnchoredClassRun {
                 ascii_mask,
                 min_len,
@@ -66,12 +80,18 @@ impl FastMatcher {
                 non_ascii_bail,
             } => {
                 if start_index > 0 {
-                    return Some(None);
+                    charge_fast_steps(steps_left, 1)?;
+                    return Ok(Some(None));
                 }
                 let m0 = ascii_mask[0];
                 let m1 = ascii_mask[1];
                 let mut p = 0usize;
+                let max_scan = (*steps_left).saturating_mul(32);
                 while p < len {
+                    if p > max_scan {
+                        *steps_left = 0;
+                        return Err(RegExpError::BudgetExceeded);
+                    }
                     let b = bytes[p];
                     if b < 128 {
                         let m = if b < 64 { m0 } else { m1 };
@@ -81,21 +101,23 @@ impl FastMatcher {
                             break;
                         }
                     } else if *non_ascii_bail {
-                        return None;
+                        charge_fast_steps(steps_left, (p / 32).max(1))?;
+                        return Ok(None);
                     } else {
                         break;
                     }
                 }
+                charge_fast_steps(steps_left, (p / 32).max(1))?;
                 if *end_anchor {
                     if p == len && p >= *min_len {
-                        Some(Some((0, p)))
+                        Ok(Some(Some((0, p))))
                     } else {
-                        Some(None)
+                        Ok(Some(None))
                     }
                 } else if p >= *min_len {
-                    Some(Some((0, p)))
+                    Ok(Some(Some((0, p))))
                 } else {
-                    Some(None)
+                    Ok(Some(None))
                 }
             }
             Self::Literal {
@@ -106,61 +128,104 @@ impl FastMatcher {
                 let plen = pat.len();
                 if *anchored_start {
                     if start_index > 0 {
-                        return Some(None);
+                        charge_fast_steps(steps_left, 1)?;
+                        return Ok(Some(None));
                     }
                     if *anchored_end {
-                        return Some((bytes == pat.as_ref()).then_some((0, plen)));
+                        if len != plen {
+                            charge_fast_steps(steps_left, 1)?;
+                            return Ok(Some(None));
+                        }
+                        charge_fast_steps(steps_left, (plen / 32).max(1))?;
+                        return Ok(Some((bytes == pat.as_ref()).then_some((0, plen))));
                     }
-                    return Some(bytes.starts_with(pat).then_some((0, plen)));
+                    if len < plen {
+                        charge_fast_steps(steps_left, 1)?;
+                        return Ok(Some(None));
+                    }
+                    charge_fast_steps(steps_left, (plen / 32).max(1))?;
+                    return Ok(Some(bytes.starts_with(pat).then_some((0, plen))));
                 }
                 if *anchored_end {
                     let Some(pos) = len.checked_sub(plen) else {
-                        return Some(None);
+                        charge_fast_steps(steps_left, 1)?;
+                        return Ok(Some(None));
                     };
                     if pos < start_index || (sticky && pos != start_index) {
-                        return Some(None);
+                        charge_fast_steps(steps_left, 1)?;
+                        return Ok(Some(None));
                     }
-                    return Some((&bytes[pos..] == pat.as_ref()).then_some((pos, len)));
+                    charge_fast_steps(steps_left, (plen / 32).max(1))?;
+                    return Ok(Some((&bytes[pos..] == pat.as_ref()).then_some((pos, len))));
                 }
                 if sticky {
-                    return Some(
-                        (start_index + plen <= len
-                            && &bytes[start_index..start_index + plen] == pat.as_ref())
-                        .then_some((start_index, start_index + plen)),
-                    );
+                    if start_index + plen > len {
+                        charge_fast_steps(steps_left, 1)?;
+                        return Ok(Some(None));
+                    }
+                    charge_fast_steps(steps_left, (plen / 32).max(1))?;
+                    return Ok(Some(
+                        (&bytes[start_index..start_index + plen] == pat.as_ref())
+                            .then_some((start_index, start_index + plen)),
+                    ));
                 }
                 if plen == 1 {
                     let needle = pat[0];
-                    return Some(
-                        bytes[start_index..]
-                            .iter()
-                            .position(|&b| b == needle)
-                            .map(|off| (start_index + off, start_index + off + 1)),
-                    );
+                    let rem = &bytes[start_index..];
+                    let max_scan = (*steps_left).saturating_mul(32);
+                    let search_len = rem.len().min(max_scan);
+                    if let Some(off) = rem[..search_len].iter().position(|&b| b == needle) {
+                        charge_fast_steps(steps_left, ((off + 1) / 32).max(1))?;
+                        return Ok(Some(Some((start_index + off, start_index + off + 1))));
+                    }
+                    if search_len < rem.len() {
+                        *steps_left = 0;
+                        return Err(RegExpError::BudgetExceeded);
+                    }
+                    charge_fast_steps(steps_left, (rem.len() / 32).max(1))?;
+                    return Ok(Some(None));
                 }
                 if start_index + plen > len {
-                    return Some(None);
+                    charge_fast_steps(steps_left, 1)?;
+                    return Ok(Some(None));
                 }
                 let first = pat[0];
                 let mut pos = start_index;
                 let limit = len - plen;
+                let cmp_cost = (plen / 16).max(1);
                 while pos <= limit {
-                    let Some(rel) = bytes[pos..=limit].iter().position(|&b| b == first) else {
-                        return Some(None);
+                    let max_scan = (*steps_left).saturating_mul(32);
+                    let window_end = (pos.saturating_add(max_scan)).min(limit);
+                    let Some(rel) = bytes[pos..=window_end].iter().position(|&b| b == first) else {
+                        if window_end < limit {
+                            *steps_left = 0;
+                            return Err(RegExpError::BudgetExceeded);
+                        }
+                        charge_fast_steps(steps_left, ((limit - pos + 1) / 32).max(1))?;
+                        return Ok(Some(None));
                     };
                     let idx = pos + rel;
+                    charge_fast_steps(steps_left, (rel / 32).saturating_add(cmp_cost))?;
                     if &bytes[idx..idx + plen] == pat.as_ref() {
-                        return Some(Some((idx, idx + plen)));
+                        return Ok(Some(Some((idx, idx + plen))));
                     }
                     pos = idx + 1;
                 }
-                Some(None)
+                Ok(Some(None))
             }
             Self::RequiredByte(req) => {
-                if !bytes[start_index..].contains(req) {
-                    Some(None)
+                let rem = &bytes[start_index..];
+                let max_scan = (*steps_left).saturating_mul(32);
+                let search_len = rem.len().min(max_scan);
+                if let Some(off) = rem[..search_len].iter().position(|b| b == req) {
+                    charge_fast_steps(steps_left, ((off + 1) / 32).max(1))?;
+                    Ok(None)
+                } else if search_len < rem.len() {
+                    *steps_left = 0;
+                    Err(RegExpError::BudgetExceeded)
                 } else {
-                    None
+                    charge_fast_steps(steps_left, (rem.len() / 32).max(1))?;
+                    Ok(Some(None))
                 }
             }
         }

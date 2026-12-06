@@ -16,6 +16,7 @@ use crate::session::{AgentSession, Checkpoint};
 use crate::snippet::CompileCache;
 use crate::tools::{EffectMode, TaskBudget, ToolRegistry};
 use ibex_vm::{HostClock, HostConsole, InterruptHandle, RealmTemplate, Vm, VmConfig, VmError};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -88,6 +89,7 @@ pub struct BranchOutcome {
 }
 
 struct AgentPoolTask {
+    batch_id: u64,
     branch_index: usize,
     base_checkpoint: Option<Checkpoint>,
     spec: BranchSpec,
@@ -100,6 +102,7 @@ struct AgentPoolTask {
 pub struct AgentPool {
     tx: Option<SyncSender<AgentPoolTask>>,
     workers: Vec<JoinHandle<()>>,
+    batch_counter: AtomicU64,
 }
 
 impl AgentPool {
@@ -172,12 +175,14 @@ impl AgentPool {
                         };
                         let Ok(task) = task else { break };
                         let mut branch_ckpt = task.base_checkpoint.unwrap_or_else(|| ckpt0.clone());
-                        let branch_sid =
-                            format!("{}#branch-{}", cfg0.session_id, task.branch_index);
+                        let branch_sid = format!(
+                            "{}#b{}-branch-{}",
+                            cfg0.session_id, task.batch_id, task.branch_index
+                        );
                         let derived_seed = crate::replay::sha256_hex(
                             format!(
-                                "{:016x}|{}|{}",
-                                branch_ckpt.rng_state, branch_sid, task.branch_index
+                                "{:016x}|{}|{}|{}",
+                                branch_ckpt.rng_state, branch_sid, task.batch_id, task.branch_index
                             )
                             .as_bytes(),
                         );
@@ -256,6 +261,7 @@ impl AgentPool {
         Ok(Self {
             tx: Some(tx),
             workers,
+            batch_counter: AtomicU64::new(0),
         })
     }
 
@@ -268,10 +274,12 @@ impl AgentPool {
         let Some(tx) = self.tx.as_ref() else {
             return Vec::new();
         };
+        let batch_id = self.batch_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let mut receivers = Vec::with_capacity(branches.len());
         for (idx, spec) in branches.into_iter().enumerate() {
             let (rtx, rrx) = mpsc::channel();
             let send_res = tx.send(AgentPoolTask {
+                batch_id,
                 branch_index: idx,
                 base_checkpoint: None,
                 spec,
@@ -322,13 +330,16 @@ impl AgentSession {
         share_task_budget: bool,
     ) -> Result<Vec<BranchOutcome>, AgentError> {
         let base_ckpt = self.checkpoint()?;
+        let fork_id = self.next_fork_batch_id();
+        let mut pool_cfg = self.config().clone();
+        pool_cfg.session_id = format!("{}#fork-{}", pool_cfg.session_id, fork_id);
         let shared_cache = Arc::new(Mutex::new(CompileCache::new(
-            self.config().compile_cache_capacity,
+            pool_cfg.compile_cache_capacity,
         )));
         let pool = AgentPool::from_checkpoint(
             base_ckpt,
             self.registry().clone(),
-            self.config().clone(),
+            pool_cfg,
             shared_cache,
             num_workers.clamp(1, branches.len().max(1)),
             branches.len().max(1),

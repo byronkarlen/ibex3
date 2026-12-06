@@ -17,6 +17,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INBOUND_FRAMES: usize = 64;
+const MAX_INBOUND_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUEUED_LOG_FRAMES: usize = 256;
 const MAX_QUEUED_LOG_BYTES: usize = 256 * 1024;
 
@@ -30,7 +32,8 @@ pub enum InboundFrame {
 
 #[derive(Default)]
 struct InboundQueue {
-    frames: VecDeque<InboundFrame>,
+    frames: VecDeque<(InboundFrame, usize)>,
+    queued_bytes: usize,
     eof: bool,
 }
 
@@ -63,14 +66,14 @@ impl BoundedStdinReader {
                         let available = match reader.fill_buf() {
                             Ok([]) => {
                                 if total_bytes == 0 {
-                                    push_inbound(&shared_w, InboundFrame::Eof, true);
+                                    push_inbound(&shared_w, InboundFrame::Eof, 0, true, true);
                                     return;
                                 }
                                 break;
                             }
                             Ok(buf) => buf,
                             Err(_) => {
-                                push_inbound(&shared_w, InboundFrame::Eof, true);
+                                push_inbound(&shared_w, InboundFrame::Eof, 0, true, true);
                                 return;
                             }
                         };
@@ -98,7 +101,7 @@ impl BoundedStdinReader {
                     }
 
                     if oversized {
-                        push_inbound(&shared_w, InboundFrame::Oversized(total_bytes), false);
+                        push_inbound(&shared_w, InboundFrame::Oversized(total_bytes), 0, false, false);
                         continue;
                     }
                     let line = match std::str::from_utf8(&line_buf) {
@@ -107,6 +110,8 @@ impl BoundedStdinReader {
                             push_inbound(
                                 &shared_w,
                                 InboundFrame::InvalidJson("frame is not valid UTF-8".into()),
+                                0,
+                                false,
                                 false,
                             );
                             continue;
@@ -115,20 +120,34 @@ impl BoundedStdinReader {
                     if line.is_empty() {
                         continue;
                     }
+                    let frame_bytes = line.len();
                     match JsonValue::parse(line) {
                         Ok(j) => {
                             // Out-of-band peek for immediate preemption of active JS turns!
+                            let mut is_preempt = false;
                             if let Some(ty) = j.get("type").and_then(JsonValue::as_str) {
                                 match ty {
-                                    "cancel" | "abort" => interrupt.request_abort(),
-                                    "pause" => interrupt.request_pause(),
+                                    "cancel" | "abort" => {
+                                        interrupt.request_abort();
+                                        is_preempt = true;
+                                    }
+                                    "pause" => {
+                                        interrupt.request_pause();
+                                        is_preempt = true;
+                                    }
                                     _ => {}
                                 }
                             }
-                            push_inbound(&shared_w, InboundFrame::Json(j), false);
+                            push_inbound(
+                                &shared_w,
+                                InboundFrame::Json(j),
+                                frame_bytes,
+                                false,
+                                is_preempt,
+                            );
                         }
                         Err(e) => {
-                            push_inbound(&shared_w, InboundFrame::InvalidJson(e), false);
+                            push_inbound(&shared_w, InboundFrame::InvalidJson(e), 0, false, false);
                         }
                     }
                 }
@@ -149,7 +168,9 @@ impl BoundedStdinReader {
         let (lock, cv) = &*self.shared;
         let mut q = lock.lock().unwrap();
         loop {
-            if let Some(f) = q.frames.pop_front() {
+            if let Some((f, bytes)) = q.frames.pop_front() {
+                q.queued_bytes = q.queued_bytes.saturating_sub(bytes);
+                cv.notify_all();
                 return f;
             }
             if q.eof {
@@ -165,19 +186,43 @@ impl BoundedStdinReader {
         deadline: Option<Instant>,
         interrupt: Option<&InterruptHandle>,
     ) -> Option<InboundFrame> {
+        self.recv_timeout_inner(deadline, interrupt, true)
+    }
+
+    /// Bounded wait for approval decisions: wakes early on `deadline` or `Abort`, NOT `Pause`
+    /// (preventing a 100% CPU spin if `pause` arrives while parked awaiting `approvalDecision`).
+    pub fn recv_timeout_abort_only(
+        &self,
+        deadline: Option<Instant>,
+        interrupt: Option<&InterruptHandle>,
+    ) -> Option<InboundFrame> {
+        self.recv_timeout_inner(deadline, interrupt, false)
+    }
+
+    fn recv_timeout_inner(
+        &self,
+        deadline: Option<Instant>,
+        interrupt: Option<&InterruptHandle>,
+        wake_on_pause: bool,
+    ) -> Option<InboundFrame> {
         let (lock, cv) = &*self.shared;
         let mut q = lock.lock().unwrap();
         loop {
-            if let Some(f) = q.frames.pop_front() {
+            if let Some((f, bytes)) = q.frames.pop_front() {
+                q.queued_bytes = q.queued_bytes.saturating_sub(bytes);
+                cv.notify_all();
                 return Some(f);
             }
             if q.eof {
                 return Some(InboundFrame::Eof);
             }
-            if let Some(ih) = interrupt
-                && ih.is_requested()
-            {
-                return None;
+            if let Some(ih) = interrupt {
+                let st = ih.state();
+                if st == ibex_vm::InterruptKind::Abort
+                    || (wake_on_pause && st == ibex_vm::InterruptKind::Pause)
+                {
+                    return None;
+                }
             }
             let poll = Duration::from_millis(5);
             let wait_dur = match deadline {
@@ -200,7 +245,7 @@ impl BoundedStdinReader {
     pub fn push_front(&self, frame: InboundFrame) {
         let (lock, cv) = &*self.shared;
         let mut q = lock.lock().unwrap();
-        q.frames.push_front(frame);
+        q.frames.push_front((frame, 0));
         cv.notify_all();
     }
 
@@ -210,13 +255,29 @@ impl BoundedStdinReader {
     }
 }
 
-fn push_inbound(shared: &Arc<(Mutex<InboundQueue>, Condvar)>, frame: InboundFrame, eof: bool) {
+fn push_inbound(
+    shared: &Arc<(Mutex<InboundQueue>, Condvar)>,
+    frame: InboundFrame,
+    frame_bytes: usize,
+    eof: bool,
+    bypass_backpressure: bool,
+) {
     let (lock, cv) = &**shared;
     let mut q = lock.lock().unwrap();
+    if !bypass_backpressure {
+        while !q.eof
+            && (q.frames.len() >= MAX_INBOUND_FRAMES
+                || (q.queued_bytes > 0
+                    && q.queued_bytes.saturating_add(frame_bytes) > MAX_INBOUND_BYTES))
+        {
+            q = cv.wait(q).unwrap();
+        }
+    }
     if eof {
         q.eof = true;
     }
-    q.frames.push_back(frame);
+    q.queued_bytes = q.queued_bytes.saturating_add(frame_bytes);
+    q.frames.push_back((frame, frame_bytes));
     cv.notify_all();
 }
 

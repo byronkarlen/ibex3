@@ -186,7 +186,14 @@ pub fn alloc_uint8_array_from_bytes(
     let ab_ptr = alloc_array_buffer_from_box(vm, bytes.to_vec().into_boxed_slice())?;
     let mut scope = vm.root_scope();
     let h_ab = scope.root(Value::from_object(ab_ptr));
-    let ta_ptr = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, bytes.len())?;
+    let ta_ptr = match alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, bytes.len()) {
+        Ok(p) => p,
+        Err(e) => {
+            let ab_live = scope.get(h_ab);
+            let _ = scope.vm().detach_array_buffer(ab_live);
+            return Err(e.into());
+        }
+    };
     let ab_live = scope.get(h_ab);
     Ok((Value::from_object(ta_ptr), ab_live))
 }
@@ -206,7 +213,14 @@ pub fn alloc_shared_uint8_array_from_arc(
     let ab_ptr = alloc_shared_array_buffer(vm, data)?;
     let mut scope = vm.root_scope();
     let h_ab = scope.root(Value::from_object(ab_ptr));
-    let ta_ptr = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, byte_len)?;
+    let ta_ptr = match alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, byte_len) {
+        Ok(p) => p,
+        Err(e) => {
+            let ab_live = scope.get(h_ab);
+            let _ = scope.vm().detach_array_buffer(ab_live);
+            return Err(e.into());
+        }
+    };
     let ab_live = scope.get(h_ab);
     Ok((Value::from_object(ta_ptr), ab_live))
 }

@@ -1221,7 +1221,12 @@ fn add_write_through_scope_edits<'a>(
                     break false;
                 }
                 match nodes.kind(pid) {
-                    AstKind::ParenthesizedExpression(_) => {
+                    AstKind::ParenthesizedExpression(_)
+                    | AstKind::TSNonNullExpression(_)
+                    | AstKind::TSAsExpression(_)
+                    | AstKind::TSTypeAssertion(_)
+                    | AstKind::TSSatisfiesExpression(_)
+                    | AstKind::TSInstantiationExpression(_) => {
                         cur_id = pid;
                     }
                     AstKind::CallExpression(c) => {

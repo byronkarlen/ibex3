@@ -262,12 +262,25 @@ impl Heap {
         expected_used: usize,
         add_bytes: usize,
     ) -> Option<*mut u8> {
+        self.try_append_external_tail_parts(id, expected_used, add_bytes)
+            .map(|(_, tail)| tail)
+    }
+
+    /// Return `(base_ptr, tail_dst)` derived from a single mutable borrow of `externals[id]`
+    /// so self-concatenation (`s + s`, `s + s.slice(...)`) can copy using one raw-pointer provenance.
+    #[inline]
+    pub fn try_append_external_tail_parts(
+        &mut self,
+        id: u32,
+        expected_used: usize,
+        add_bytes: usize,
+    ) -> Option<(*mut u8, *mut u8)> {
         let ext = self.externals.get_mut(id as usize)?;
         let new_used = expected_used.checked_add(add_bytes)?;
         if ext.live && ext.used_len == expected_used && new_used <= ext.data.len() {
             let base = ext.data.as_mut_ptr_checked()?;
             ext.used_len = new_used;
-            return Some(unsafe { base.add(expected_used) });
+            return Some((base, unsafe { base.add(expected_used) }));
         }
         None
     }

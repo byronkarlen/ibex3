@@ -981,10 +981,14 @@ fn is_object_proto_for_in_clean(vm: &mut Vm) -> bool {
         return vm.for_in_obj_proto_clean;
     }
     let op = vm.roots.intrinsics.object_proto;
-    let sh = unsafe { (*(vm.heap.ptr_to_raw(op) as *const ibex_heap::ObjectCell)).header.extra };
-    let clean = vm.shapes.own_keys_in_order(sh).into_iter().all(|(atom, desc)| {
-        (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom)
-    });
+    let (op_proto, sh) = unsafe {
+        let cell = &*(vm.heap.ptr_to_raw(op) as *const ibex_heap::ObjectCell);
+        (cell.proto, cell.header.extra)
+    };
+    let clean = op_proto.is_null()
+        && vm.shapes.own_keys_in_order(sh).into_iter().all(|(atom, desc)| {
+            (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom)
+        });
     vm.for_in_obj_proto_epoch = cur_epoch;
     vm.for_in_obj_proto_clean = clean;
     clean

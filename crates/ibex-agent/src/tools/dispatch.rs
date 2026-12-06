@@ -850,10 +850,15 @@ impl ToolRegistry {
                                 guest_readable: art_rec.guest_readable,
                             };
                             if let Some(ref journal) = replay_journal {
-                                journal
-                                    .lock()
-                                    .unwrap()
-                                    .store_artifact_bytes(&art_rec.internal_sha256, &art_rec.bytes);
+                                let record_tainted = state.lock().unwrap().record_tainted_outputs;
+                                if record_tainted
+                                    || (art_rec.guest_readable && art_rec.taint_mask == 0)
+                                {
+                                    journal.lock().unwrap().store_artifact_bytes(
+                                        &art_rec.internal_sha256,
+                                        &art_rec.bytes,
+                                    );
+                                }
                             }
                             record_sync_success(
                                 &state,
@@ -1141,13 +1146,53 @@ pub(crate) fn redact_replay_payload_for_journal(
     record_tainted_outputs: bool,
     secret_redactor: Option<&crate::sandbox::SecretRedactor>,
 ) -> ReplayPayload {
-    if taint != 0 && !record_tainted_outputs {
-        return match payload {
-            ReplayPayload::Artifact { .. } => payload,
-            _ => ReplayPayload::Value(ReplayValue::String(
-                crate::sandbox::REDACTED_TAINTED_MARKER.into(),
-            )),
-        };
+    if !record_tainted_outputs {
+        match payload {
+            ReplayPayload::Artifact {
+                sha256,
+                byte_len,
+                media_type,
+                label,
+                taint_mask,
+                guest_readable,
+            } => {
+                if !guest_readable || (taint | taint_mask) != 0 {
+                    return ReplayPayload::Artifact {
+                        sha256: crate::sandbox::REDACTED_TAINTED_MARKER.into(),
+                        byte_len,
+                        media_type,
+                        label: None,
+                        taint_mask,
+                        guest_readable,
+                    };
+                }
+                return ReplayPayload::Artifact {
+                    sha256,
+                    byte_len,
+                    media_type,
+                    label,
+                    taint_mask,
+                    guest_readable,
+                };
+            }
+            _ if taint != 0 => {
+                return ReplayPayload::Value(ReplayValue::String(
+                    crate::sandbox::REDACTED_TAINTED_MARKER.into(),
+                ));
+            }
+            other => {
+                return if let Some(red) = secret_redactor {
+                    match other {
+                        ReplayPayload::Value(rv) => {
+                            ReplayPayload::Value(rv.redact_strings(red.0.as_ref()))
+                        }
+                        other => other,
+                    }
+                } else {
+                    other
+                };
+            }
+        }
     }
     if let Some(red) = secret_redactor {
         return match payload {

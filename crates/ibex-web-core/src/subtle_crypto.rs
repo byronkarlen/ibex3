@@ -918,7 +918,10 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 read_bytes_arg(vm, arg(2))?,
                 read_bytes_arg(vm, arg(3))?,
             );
-            charge_crypto_bytes(vm, key.len().saturating_add(data.len()))?;
+            charge_crypto_bytes(
+                vm,
+                key.len().saturating_add(sig.len()).saturating_add(data.len()),
+            )?;
             let ok = backend(vm)
                 .hmac_verify(hash, &key, &data, &sig)
                 .map_err(|e| crypto_err_to_js(vm, e))?;
@@ -933,7 +936,10 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             };
             let data = read_bytes_arg(vm, arg(3))?;
             let tag_bits = parse_u32_arg(vm, arg(4), "tagLength")?;
-            charge_crypto_bytes(vm, aad.len().saturating_add(data.len()))?;
+            charge_crypto_bytes(
+                vm,
+                iv.len().saturating_add(aad.len()).saturating_add(data.len()),
+            )?;
             let res = if op == OP_SUBTLE_AES_GCM_ENCRYPT {
                 backend(vm).aes_gcm_encrypt(&key, &iv, &aad, &data, tag_bits)
             } else {

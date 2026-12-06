@@ -111,7 +111,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                    if ((gsv & STAG_MASK) == STAG_OBJECT) {{ *out_val = PTAG_OBJECT | (uint64_t)(gsv & ~7u); return 2; }}");
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "            }} else if (kd == PIC_DATAVIEW_BYTE_LEN && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
-    let _ = writeln!(out, "                if (ic >= 3u) {{ uint32_t sv0, sv2; memcpy(&sv0, o + 16, 4); memcpy(&sv2, o + 24, 4); if ((sv0 & STAG_MASK) == STAG_OBJECT) {{ uint32_t abh; memcpy(&abh, cage + (sv0 & ~7u) + 16, 4); const uint8_t *_ep; uint32_t _el; if (ept_resolve_buffer_ro(vm, abh, &_ep, &_el)) {{ *out_val = unpack_sv(cage, sv2); return 1; }} }} }}");
+    let _ = writeln!(out, "                if (ic >= 3u) {{ uint32_t sv0, sv2; memcpy(&sv0, o + 16, 4); memcpy(&sv2, o + 24, 4); if ((sv0 & STAG_MASK) == STAG_OBJECT) {{ const uint8_t *ab = cage + (sv0 & ~7u); uint32_t abm, abh; memcpy(&abm, ab, 4); memcpy(&abh, ab + 16, 4); const uint8_t *_ep; uint32_t _el; if ((abm & 0xffu) == CELL_ARRAY_BUFFER && (abm & FLAG_AB_RESIZABLE) == 0u && ept_resolve_buffer_ro(vm, abh, &_ep, &_el)) {{ *out_val = unpack_sv(cage, sv2); return 1; }} }} }}");
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "            return 0;");
     let _ = writeln!(out, "        }}");
@@ -209,7 +209,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                            if ((gsv & STAG_MASK) == STAG_OBJECT) {{ *out_val = PTAG_OBJECT | (uint64_t)(gsv & ~7u); return 2; }}");
     let _ = writeln!(out, "                        }}");
     let _ = writeln!(out, "                    }} else if (kd == PIC_DATAVIEW_BYTE_LEN && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
-    let _ = writeln!(out, "                        if (ic >= 3u) {{ uint32_t sv0, sv2; memcpy(&sv0, o + 16, 4); memcpy(&sv2, o + 24, 4); if ((sv0 & STAG_MASK) == STAG_OBJECT) {{ uint32_t abh; memcpy(&abh, cage + (sv0 & ~7u) + 16, 4); const uint8_t *_ep; uint32_t _el; if (ept_resolve_buffer_ro(vm, abh, &_ep, &_el)) {{ *out_val = unpack_sv(cage, sv2); return 1; }} }} }}");
+    let _ = writeln!(out, "                        if (ic >= 3u) {{ uint32_t sv0, sv2; memcpy(&sv0, o + 16, 4); memcpy(&sv2, o + 24, 4); if ((sv0 & STAG_MASK) == STAG_OBJECT) {{ const uint8_t *ab = cage + (sv0 & ~7u); uint32_t abm, abh; memcpy(&abm, ab, 4); memcpy(&abh, ab + 16, 4); const uint8_t *_ep; uint32_t _el; if ((abm & 0xffu) == CELL_ARRAY_BUFFER && (abm & FLAG_AB_RESIZABLE) == 0u && ept_resolve_buffer_ro(vm, abh, &_ep, &_el)) {{ *out_val = unpack_sv(cage, sv2); return 1; }} }} }}");
     let _ = writeln!(out, "                    }}");
     let _ = writeln!(out, "                    return 0;");
     let _ = writeln!(out, "                }}");

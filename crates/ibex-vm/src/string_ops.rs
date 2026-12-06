@@ -1167,6 +1167,10 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
     } else {
         total_units
     };
+    if total_units > (i32::MAX as usize) / 2 || total_bytes > (i32::MAX as usize) {
+        vm.heap.latch_oom();
+        return Err(OutOfMemory);
+    }
 
     // Fast path 1: O(1) amortized in-place tail append when `a` is the unique tip of a
     // geometrically grown `StringExternalCell` with matching encoding and spare capacity.
@@ -1185,12 +1189,54 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
                 (c.ext_id, c.byte_len as usize)
             };
             let b_bytes_needed = total_bytes - byte_len_a;
-            if let Some(tail_dst) =
-                vm.heap.try_append_external_tail(ext_id, byte_len_a, b_bytes_needed)
+            // Detect whether `b` (or its StringSlice parent) aliases `ext_id` BEFORE taking
+            // `&mut self.externals[ext_id]` so self-concat (`s + s` / `s + s.slice(...)`) uses
+            // a single raw-pointer provenance with zero `&[u8]` vs `*mut u8` aliasing UB.
+            let b_ptr = b.as_ptr().unwrap();
+            let b_same_ext_off: Option<(usize, usize)> = unsafe {
+                let b_raw = vm.heap.ptr_to_raw(b_ptr);
+                let b_hdr = *(b_raw as *const CellHeader);
+                match b_hdr.kind() {
+                    Some(CellKind::StringExternal) => {
+                        let bc = &*(b_raw as *const StringExternalCell);
+                        ((b_hdr.flags() & FLAG_EXTERNAL) != 0 && bc.ext_id == ext_id)
+                            .then_some((0, bc.byte_len as usize))
+                    }
+                    Some(CellKind::StringSlice) => {
+                        let sc = &*(b_raw as *const ibex_heap::StringSliceCell);
+                        if !sc.parent.is_null() {
+                            let p_raw = vm.heap.ptr_to_raw(sc.parent);
+                            let p_hdr = *(p_raw as *const CellHeader);
+                            if p_hdr.kind() == Some(CellKind::StringExternal)
+                                && (p_hdr.flags() & FLAG_EXTERNAL) != 0
+                            {
+                                let pc = &*(p_raw as *const StringExternalCell);
+                                (pc.ext_id == ext_id)
+                                    .then_some((sc.byte_offset as usize, sc.byte_len as usize))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((base_ptr, tail_dst)) =
+                vm.heap
+                    .try_append_external_tail_parts(ext_id, byte_len_a, b_bytes_needed)
             {
-                let (rb, tb_b_now, _, _) = unsafe { string_parts(&vm.heap, b.as_ptr().unwrap()) };
-                unsafe {
-                    write_concat_bytes(tail_dst, &[], out_two_byte, rb, tb_b_now, out_two_byte);
+                if let Some((b_off, b_blen)) = b_same_ext_off {
+                    unsafe {
+                        let src_ptr = base_ptr.add(b_off);
+                        write_append_raw(tail_dst, src_ptr, b_blen, tb_b, out_two_byte);
+                    }
+                } else {
+                    let (rb, tb_b_now, _, _) = unsafe { string_parts(&vm.heap, b_ptr) };
+                    unsafe {
+                        write_concat_bytes(tail_dst, &[], out_two_byte, rb, tb_b_now, out_two_byte);
+                    }
                 }
                 let cell_sz = (core::mem::size_of::<StringExternalCell>() + 7) & !7;
                 let ptr = if vm.state.gc_stress == 0
@@ -1277,7 +1323,18 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
     } else {
         total_bytes
     };
-    let mut owned = vec![0u8; cap];
+    if vm.heap.is_poisoned() || cap > vm.heap.max_heap_bytes {
+        vm.pop_roots(saved);
+        vm.heap.latch_oom();
+        return Err(OutOfMemory);
+    }
+    let mut owned = Vec::new();
+    if owned.try_reserve_exact(cap).is_err() {
+        vm.pop_roots(saved);
+        vm.heap.latch_oom();
+        return Err(OutOfMemory);
+    }
+    owned.resize(cap, 0u8);
     {
         let a_ptr = vm.root_at(saved).as_ptr().unwrap();
         let b_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
@@ -1288,25 +1345,59 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         }
     }
     vm.pop_roots(saved);
-    let (ext_id, ept_handle) = vm.alloc_external_gc(owned.into_boxed_slice(), EPT_KIND_STRING)?;
-    vm.heap.set_external_used(ext_id, total_bytes);
-    let ptr = vm.alloc_gc(core::mem::size_of::<StringExternalCell>())?;
+    // Allocate and root `StringExternalCell` BEFORE `alloc_external_gc` so a major GC inside
+    // `alloc_gc` can never sweep an unrooted `ext_id`.
+    let cell_ptr = vm.alloc_gc(core::mem::size_of::<StringExternalCell>())?;
     unsafe {
-        let cell = vm.heap.ptr_to_raw(ptr) as *mut StringExternalCell;
+        *(vm.heap.ptr_to_raw(cell_ptr) as *mut StringExternalCell) = StringExternalCell {
+            header: CellHeader::new(CellKind::StringExternal, 0, 0, 0),
+            hash: 0,
+            ext_id: 0,
+            ept_handle: 0,
+            ept_pad: 0,
+            byte_len: 0,
+            pad: 0,
+        };
+    }
+    let mut scope = vm.root_scope();
+    let h_cell = scope.root(Value::from_string(cell_ptr));
+    let (ext_id, ept_handle) =
+        scope.vm().alloc_external_gc(owned.into_boxed_slice(), EPT_KIND_STRING)?;
+    scope.vm().heap.set_external_used(ext_id, total_bytes);
+    let ptr = scope.get_ptr(h_cell);
+    unsafe {
+        let cell = scope.vm_ref().heap.ptr_to_raw(ptr) as *mut StringExternalCell;
         let flags = if out_two_byte {
             FLAG_TWO_BYTE | FLAG_EXTERNAL
         } else {
             FLAG_EXTERNAL
         };
         (*cell).header = CellHeader::new(CellKind::StringExternal, flags, 0, total_units as u32);
-        (*cell).hash = 0;
         (*cell).ext_id = ext_id;
         (*cell).ept_handle = ept_handle;
-        (*cell).ept_pad = 0;
         (*cell).byte_len = total_bytes as u32;
-        (*cell).pad = 0;
     }
     Ok(Value::from_string(ptr))
+}
+
+#[inline]
+unsafe fn write_append_raw(
+    out: *mut u8,
+    src: *const u8,
+    src_len: usize,
+    src_two_byte: bool,
+    out_two_byte: bool,
+) {
+    if !out_two_byte || src_two_byte {
+        unsafe { core::ptr::copy_nonoverlapping(src, out, src_len) };
+    } else {
+        for i in 0..src_len {
+            unsafe {
+                *out.add(i * 2) = *src.add(i);
+                *out.add(i * 2 + 1) = 0;
+            }
+        }
+    }
 }
 
 #[inline]

@@ -698,7 +698,9 @@ impl AgentSession {
             } else {
                 Vec::new()
             };
-            let state_diff = if enable_trace && self.stateful_session {
+            let redact_state =
+                self.config.redaction.redact_trace && self.config.redaction.is_tainted(taint_mask);
+            let state_diff = if enable_trace && self.stateful_session && !redact_state {
                 let after = self.bindings();
                 StateDiff::compute(&bindings_before, &after)
             } else {
@@ -830,6 +832,29 @@ impl AgentSession {
                 let Some(mut tracked) = next_call else {
                     break;
                 };
+
+                // Re-check `forbids_taint` at dequeue time (before approval/submit) so a prior
+                // concurrent call that latched taint cannot leak through a queued async call!
+                if let Some(meta) = self.registry.get_meta(&tracked.req.tool_name)
+                    && meta.forbids_taint != 0
+                {
+                    let combined_taint = self.taint_mask() | tracked.req.input_artifact_taint;
+                    if (combined_taint & meta.forbids_taint) != 0 {
+                        let msg = format!(
+                            "tools.{}: blocked by taint policy (taint=0x{combined_taint:x}, forbids=0x{:x})",
+                            tracked.req.tool_name, meta.forbids_taint
+                        );
+                        self.reject_and_finalize_async(
+                            tracked,
+                            0,
+                            msg,
+                            Some("taint_blocked".into()),
+                            replay_journal,
+                        );
+                        settled_inline = true;
+                        continue;
+                    }
+                }
 
                 // Handle parked ApprovalGate BEFORE occupying a `max_in_flight` slot or submitting!
                 if tracked.requires_approval && replay_ctx.is_none() {
@@ -971,6 +996,28 @@ impl AgentSession {
                                 });
                             }
                         }
+                    }
+                }
+
+                // Re-check `forbids_taint` after approval/override right before live submission!
+                if let Some(meta) = self.registry.get_meta(&tracked.req.tool_name)
+                    && meta.forbids_taint != 0
+                {
+                    let combined_taint = self.taint_mask() | tracked.req.input_artifact_taint;
+                    if (combined_taint & meta.forbids_taint) != 0 {
+                        let msg = format!(
+                            "tools.{}: blocked by taint policy (taint=0x{combined_taint:x}, forbids=0x{:x})",
+                            tracked.req.tool_name, meta.forbids_taint
+                        );
+                        self.reject_and_finalize_async(
+                            tracked,
+                            0,
+                            msg,
+                            Some("taint_blocked".into()),
+                            replay_journal,
+                        );
+                        settled_inline = true;
+                        continue;
                     }
                 }
 
@@ -1220,6 +1267,10 @@ impl AgentSession {
                                 return Err(TurnRunErr::Vm(VmError::BudgetExceeded));
                             }
                         }
+                    } else {
+                        // Fail closed instead of hot-spinning when paused with no PauseHandler!
+                        self.vm.abandon_paused_turn(Some(StopReason::Interrupted));
+                        return Err(TurnRunErr::Vm(VmError::BudgetExceeded));
                     }
                 }
                 AsyncWaitStatus::Interrupted => {

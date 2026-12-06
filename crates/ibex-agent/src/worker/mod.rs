@@ -19,7 +19,7 @@ use crate::os_sandbox::{
 };
 use crate::preflight::TurnGrantPolicy;
 use crate::replay::{ReplayBundle, parse_hex_u64};
-use crate::sandbox::{AgentSandboxConfig, PreparedTurn, TurnOptions};
+use crate::sandbox::{AgentSandboxConfig, PreparedTurn, ReplayLimits, TurnOptions};
 use crate::session::{AgentSession, Checkpoint};
 use crate::tools::{TaskBudget, ToolRegistry};
 use crate::worker::io::{BoundedStdinReader, BoundedStdoutWriter, DEFAULT_MAX_FRAME_BYTES, InboundFrame};
@@ -274,7 +274,7 @@ impl AsyncToolHost for NdjsonTurnBridge<'_> {
             .send_control(&make_approval_required_frame(&self.run_id, req));
         let deadline = Instant::now() + timeout;
         let decision = loop {
-            match self.stdin.recv_timeout(Some(deadline), interrupt) {
+            match self.stdin.recv_timeout_abort_only(Some(deadline), interrupt) {
                 None => {
                     if let Some(ih) = interrupt
                         && ih.state() == InterruptKind::Abort
@@ -342,6 +342,10 @@ impl AsyncToolHost for NdjsonTurnBridge<'_> {
                         }
                         "cancel" | "abort" => {
                             break Some(ApprovalDecision::Deny("cancelled".into()));
+                        }
+                        "pause" => {
+                            // Remain parked cleanly on approvalDecision; any pending Pause flag
+                            // will be handled once the approval resolves.
                         }
                         "toolResult" => {
                             // Buffer concurrent toolResult arriving while parked on approval!
@@ -435,7 +439,8 @@ pub fn run_worker(mut cfg: WorkerConfig) -> Result<(), String> {
     )
     .map_err(|e| format!("failed to boot initial AgentSession: {e}"))?;
 
-    let mut checkpoints: HashMap<String, Checkpoint> = HashMap::new();
+    let mut checkpoints: HashMap<String, (Checkpoint, HashMap<u64, OpaqueHandleId>)> =
+        HashMap::new();
     let mut next_ckpt_id = 1u64;
     let mut prepared_turns: HashMap<String, PreparedTurn> = HashMap::new();
     let mut next_prep_id = 1u64;
@@ -1067,9 +1072,12 @@ pub fn run_worker(mut cfg: WorkerConfig) -> Result<(), String> {
                                     let (rep, bundle) =
                                         session.eval_with_record_and_options(source, filename, opts);
                                     let red = &session.config().redaction;
-                                    let must_redact = red.redact_replay_export
-                                        && (red.is_tainted(rep.taint_mask)
-                                            || bundle_has_sensitive_artifact(&bundle, red));
+                                    let must_redact = (!session.config().record_tainted_outputs
+                                        && (rep.taint_mask != 0
+                                            || bundle_has_sensitive_artifact(&bundle, red)))
+                                        || (red.redact_replay_export
+                                            && (red.is_tainted(rep.taint_mask)
+                                                || bundle_has_sensitive_artifact(&bundle, red)));
                                     let b_str = if must_redact {
                                         bundle.to_redacted_audit_json(&red.placeholder)
                                     } else {
@@ -1120,17 +1128,35 @@ pub fn run_worker(mut cfg: WorkerConfig) -> Result<(), String> {
                     "replay" => {
                         let run_id = req_id.clone().unwrap_or_else(|| "replay".into());
                         let bundle_str = j.get("bundle").and_then(JsonValue::as_str).unwrap_or("");
+                        let remaining_fuel = cfg.task_budget.remaining_fuel(cfg.fuel_ceiling);
+                        if remaining_fuel == 0 {
+                            stdout.send_control(&make_error_frame(
+                                Some(&run_id),
+                                "budget_exceeded",
+                                "task fuel budget exhausted before replay",
+                            ));
+                            continue;
+                        }
+                        let limits = ReplayLimits {
+                            max_heap_bytes: session.config().max_heap_bytes,
+                            max_fuel_budget: remaining_fuel,
+                            timeout: Some(cfg.timeout_ceiling),
+                        };
                         match ReplayBundle::from_json_str(bundle_str) {
                             Ok(bundle) => {
-                                match crate::replay_exec::replay_bundle_offline(
+                                match crate::replay_exec::replay_bundle_offline_with_limits(
                                     &bundle,
                                     session.registry(),
                                     session.config(),
                                     None,
+                                    limits,
                                 ) {
-                                    Ok(rep) => stdout.send_control(&turn_report_to_run_result_frame(
-                                        &run_id, &rep, 0, None, None,
-                                    )),
+                                    Ok(rep) => {
+                                        cfg.task_budget.add_fuel(rep.fuel_spent);
+                                        stdout.send_control(&turn_report_to_run_result_frame(
+                                            &run_id, &rep, 0, None, None,
+                                        ));
+                                    }
                                     Err(e) => stdout.send_control(&make_error_frame(
                                         Some(&run_id),
                                         "replay_error",
@@ -1158,7 +1184,7 @@ pub fn run_worker(mut cfg: WorkerConfig) -> Result<(), String> {
                             Ok(ckpt) => {
                                 let cid = format!("ckpt-{}", next_ckpt_id);
                                 next_ckpt_id += 1;
-                                checkpoints.insert(cid.clone(), ckpt);
+                                checkpoints.insert(cid.clone(), (ckpt, artifact_handles.clone()));
                                 stdout.send_control(&make_ok_frame(
                                     req_id.as_deref(),
                                     "checkpointResult",
@@ -1183,7 +1209,7 @@ pub fn run_worker(mut cfg: WorkerConfig) -> Result<(), String> {
                     }
                     "rollback" => {
                         let cid = j.get("checkpointId").and_then(JsonValue::as_str).unwrap_or("");
-                        let Some(ckpt) = checkpoints.get(cid).cloned() else {
+                        let Some((ckpt, saved_handles)) = checkpoints.get(cid).cloned() else {
                             stdout.send_control(&make_error_frame(
                                 req_id.as_deref(),
                                 "unknown_checkpoint",
@@ -1192,11 +1218,14 @@ pub fn run_worker(mut cfg: WorkerConfig) -> Result<(), String> {
                             continue;
                         };
                         match session.rollback(&ckpt) {
-                            Ok(()) => stdout.send_control(&make_ok_frame(
-                                req_id.as_deref(),
-                                "rollbackResult",
-                                vec![("checkpointId", JsonValue::String(cid.to_owned()))],
-                            )),
+                            Ok(()) => {
+                                artifact_handles = saved_handles;
+                                stdout.send_control(&make_ok_frame(
+                                    req_id.as_deref(),
+                                    "rollbackResult",
+                                    vec![("checkpointId", JsonValue::String(cid.to_owned()))],
+                                ));
+                            }
                             Err(e) => stdout.send_control(&make_error_frame(
                                 req_id.as_deref(),
                                 "rollback_error",

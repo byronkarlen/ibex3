@@ -214,7 +214,8 @@ impl SharedBytes {
                 }
                 let ab = unsafe { &*(vm.heap.ptr_to_raw(ta.buffer) as *const ibex_heap::ArrayBufferCell) };
                 let ab_len = ab.header.extra as usize;
-                let full = ta.byte_offset == 0 && eff_len == ab_len;
+                let resizable = (ab.header.flags() & ibex_heap::FLAG_AB_RESIZABLE) != 0;
+                let full = !resizable && ta.byte_offset == 0 && eff_len == ab_len;
                 (
                     Value::from_object(ta.buffer),
                     Some(val),
@@ -229,10 +230,11 @@ impl SharedBytes {
                 if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
                     return Some(Self::empty());
                 }
+                let resizable = (ab.header.flags() & ibex_heap::FLAG_AB_RESIZABLE) != 0;
                 (
                     val,
                     None,
-                    true,
+                    !resizable,
                     (ab.header.flags() & ibex_heap::FLAG_EXTERNAL) != 0,
                     ab.ext_id,
                     vm.heap.ept.is_readonly_buffer(ab.ept_handle),

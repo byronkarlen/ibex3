@@ -705,10 +705,9 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
             Some(CellKind::Object) if key.is_string() => {
-                let sh = hdr.extra;
-                let key_ptr = key.as_ptr().unwrap();
-                let epoch_before = vm.shapes.proto_epoch;
+                let (sh, key_ptr, epoch_before) = (hdr.extra, key.as_ptr().unwrap(), vm.shapes.proto_epoch);
                 let atom = crate::collections::prop_key_to_atom(vm, key);
+                if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() { vm.state.status = DISPATCH_OOM; return Value::UNDEFINED.raw(); }
                 let mut tmp = Pic4::default();
                 let res = get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
                 if vm.shapes.proto_epoch == epoch_before {
@@ -781,10 +780,9 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
             Some(CellKind::Object) if key.is_string() => {
-                let sh = hdr.extra;
-                let key_ptr = key.as_ptr().unwrap();
-                let epoch_before = vm.shapes.proto_epoch;
+                let (sh, key_ptr, epoch_before) = (hdr.extra, key.as_ptr().unwrap(), vm.shapes.proto_epoch);
                 let atom = crate::collections::prop_key_to_atom(vm, key);
+                if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() { vm.state.status = DISPATCH_OOM; return 1; }
                 let mut tmp = Pic4::default();
                 return match put_prop_with_ic(vm, obj, atom, val, Some(&mut tmp)) {
                     Ok(()) => {

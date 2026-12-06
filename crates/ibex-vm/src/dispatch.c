@@ -118,7 +118,7 @@ static __attribute__((noinline)) int ibex_try_getter_entry(
                 memcpy(&ab_meta, ab, 4);
                 memcpy(&ab_ept, ab + 16, 4);
                 const uint8_t *_ep; uint32_t _el;
-                if ((ab_meta & FLAG_AB_RESIZABLE) == 0u && ept_resolve_buffer_ro(vm, ab_ept, &_ep, &_el)) {
+                if ((ab_meta & 0xffu) == CELL_ARRAY_BUFFER && (ab_meta & FLAG_AB_RESIZABLE) == 0u && ept_resolve_buffer_ro(vm, ab_ept, &_ep, &_el)) {
                     *out_val = unpack_sv(cage, sv2);
                     return 1;
                 }

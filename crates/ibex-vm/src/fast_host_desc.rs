@@ -274,7 +274,33 @@ pub struct PreparedFastLeaf {
     pub(crate) ctx: *mut c_void,
     pub(crate) kind_arity: u32,
     pub(crate) fallback: CapCallback,
-    pub(crate) guard_owner: Option<Box<dyn core::any::Any>>,
+    pub(crate) guard_owner: Option<crate::fast_host::RawTrampoline>,
+}
+
+/// Raw heap owner created via `Box::into_raw` so moving it into a closure never re-asserts
+/// `Box` `noalias` and invalidates the `ctx` pointer stored in `CapTable`.
+struct OwnedRaw<T>(*mut T);
+
+impl<T> OwnedRaw<T> {
+    fn new(val: T) -> Self {
+        Self(Box::into_raw(Box::new(val)))
+    }
+    fn as_c_void(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+    unsafe fn as_ref(&self) -> &T {
+        unsafe { &*self.0 }
+    }
+}
+
+impl<T> Drop for OwnedRaw<T> {
+    fn drop(&mut self) {
+        unsafe { drop(Box::from_raw(self.0)) };
+    }
+}
+
+unsafe fn drop_bound_desc_leaf<S, F>(raw: *mut c_void) {
+    unsafe { drop(Box::from_raw(raw as *mut BoundDescLeaf<S, F>)) };
 }
 
 /// Marker trait for stateless fast leaf functions accepted by [`Vm::mint_fast_host_cap`].
@@ -391,13 +417,13 @@ macro_rules! impl_desc_leaf {
                     unsafe { *out_ret = f().into_js_value().0 };
                     1
                 }
-                let boxed = Box::new(self);
-                let ctx = (&*boxed as *const F) as *mut c_void;
+                let owned = OwnedRaw::new(self);
+                let ctx = owned.as_c_void();
                 let fallback: CapCallback = Box::new(move |vm, handle, _args| {
                     if !vm.is_cap_valid(handle) {
                         return Err(vm.make_type_error("Capability has been revoked"));
                     }
-                    Ok((boxed)().into_js_value())
+                    Ok((unsafe { owned.as_ref() })().into_js_value())
                 });
                 PreparedFastLeaf {
                     fn_ptr: tramp::<F, R> as *const c_void,
@@ -430,11 +456,10 @@ macro_rules! impl_desc_leaf {
                     unsafe { *out_ret = r.into_js_value().0 };
                     1
                 }
-                let mut boxed = Box::new(BoundDescLeaf {
+                let ctx = Box::into_raw(Box::new(BoundDescLeaf {
                     state: state_ptr,
                     func: self,
-                });
-                let ctx = (&mut *boxed) as *mut BoundDescLeaf<S, F> as *mut c_void;
+                })) as *mut c_void;
                 let fallback: CapCallback = Box::new(move |vm, handle, _args| {
                     if !vm.is_cap_valid(handle) {
                         return Err(vm.make_type_error("Capability has been revoked"));
@@ -446,7 +471,7 @@ macro_rules! impl_desc_leaf {
                     ctx,
                     kind_arity: pack_cap_fast_desc(0, [0, 0, 0, 0]),
                     fallback,
-                    guard_owner: Some(boxed),
+                    guard_owner: Some((ctx, drop_bound_desc_leaf::<S, F>)),
                 }
             }
         }
@@ -476,8 +501,8 @@ macro_rules! impl_desc_leaf {
                     unsafe { *out_ret = f(a0).into_js_value().0 };
                     1
                 }
-                let boxed = Box::new(self);
-                let ctx = (&*boxed as *const F) as *mut c_void;
+                let owned = OwnedRaw::new(self);
+                let ctx = owned.as_c_void();
                 let fallback: CapCallback = Box::new(move |vm, handle, args| {
                     let argc = args.len();
                     let mut scope = vm.root_scope();
@@ -491,7 +516,7 @@ macro_rules! impl_desc_leaf {
                     let res = (|| -> Result<Value, &'static str> {
                         let vm_ref: &Vm = scope.vm();
                         let r0 = resolve_phase4!($k0, vm_ref, rv0, c0);
-                        Ok((boxed)(r0).into_js_value())
+                        Ok((unsafe { owned.as_ref() })(r0).into_js_value())
                     })();
                     match res {
                         Ok(v) => Ok(v),
@@ -532,11 +557,10 @@ macro_rules! impl_desc_leaf {
                     unsafe { *out_ret = r.into_js_value().0 };
                     1
                 }
-                let mut boxed = Box::new(BoundDescLeaf {
+                let ctx = Box::into_raw(Box::new(BoundDescLeaf {
                     state: state_ptr,
                     func: self,
-                });
-                let ctx = (&mut *boxed) as *mut BoundDescLeaf<S, F> as *mut c_void;
+                })) as *mut c_void;
                 let fallback: CapCallback = Box::new(move |vm, handle, args| {
                     let argc = args.len();
                     let mut scope = vm.root_scope();
@@ -562,7 +586,7 @@ macro_rules! impl_desc_leaf {
                     ctx,
                     kind_arity: pack_cap_fast_desc(1, [arg_kind_code!($k0), 0, 0, 0]),
                     fallback,
-                    guard_owner: Some(boxed),
+                    guard_owner: Some((ctx, drop_bound_desc_leaf::<S, F>)),
                 }
             }
         }
@@ -594,8 +618,8 @@ macro_rules! impl_desc_leaf {
                     unsafe { *out_ret = f(a0, a1).into_js_value().0 };
                     1
                 }
-                let boxed = Box::new(self);
-                let ctx = (&*boxed as *const F) as *mut c_void;
+                let owned = OwnedRaw::new(self);
+                let ctx = owned.as_c_void();
                 let fallback: CapCallback = Box::new(move |vm, handle, args| {
                     let argc = args.len();
                     let mut scope = vm.root_scope();
@@ -613,7 +637,7 @@ macro_rules! impl_desc_leaf {
                         let vm_ref: &Vm = scope.vm();
                         let r0 = resolve_phase4!($k0, vm_ref, rv0, c0);
                         let r1 = resolve_phase4!($k1, vm_ref, rv1, c1);
-                        Ok((boxed)(r0, r1).into_js_value())
+                        Ok((unsafe { owned.as_ref() })(r0, r1).into_js_value())
                     })();
                     match res {
                         Ok(v) => Ok(v),
@@ -656,11 +680,10 @@ macro_rules! impl_desc_leaf {
                     unsafe { *out_ret = r.into_js_value().0 };
                     1
                 }
-                let mut boxed = Box::new(BoundDescLeaf {
+                let ctx = Box::into_raw(Box::new(BoundDescLeaf {
                     state: state_ptr,
                     func: self,
-                });
-                let ctx = (&mut *boxed) as *mut BoundDescLeaf<S, F> as *mut c_void;
+                })) as *mut c_void;
                 let fallback: CapCallback = Box::new(move |vm, handle, args| {
                     let argc = args.len();
                     let mut scope = vm.root_scope();
@@ -690,7 +713,7 @@ macro_rules! impl_desc_leaf {
                     ctx,
                     kind_arity: pack_cap_fast_desc(2, [arg_kind_code!($k0), arg_kind_code!($k1), 0, 0]),
                     fallback,
-                    guard_owner: Some(boxed),
+                    guard_owner: Some((ctx, drop_bound_desc_leaf::<S, F>)),
                 }
             }
         }
@@ -724,8 +747,8 @@ macro_rules! impl_desc_leaf {
                     unsafe { *out_ret = f(a0, a1, a2).into_js_value().0 };
                     1
                 }
-                let boxed = Box::new(self);
-                let ctx = (&*boxed as *const F) as *mut c_void;
+                let owned = OwnedRaw::new(self);
+                let ctx = owned.as_c_void();
                 let fallback: CapCallback = Box::new(move |vm, handle, args| {
                     let argc = args.len();
                     let mut scope = vm.root_scope();
@@ -747,7 +770,7 @@ macro_rules! impl_desc_leaf {
                         let r0 = resolve_phase4!($k0, vm_ref, rv0, c0);
                         let r1 = resolve_phase4!($k1, vm_ref, rv1, c1);
                         let r2 = resolve_phase4!($k2, vm_ref, rv2, c2);
-                        Ok((boxed)(r0, r1, r2).into_js_value())
+                        Ok((unsafe { owned.as_ref() })(r0, r1, r2).into_js_value())
                     })();
                     match res {
                         Ok(v) => Ok(v),
@@ -792,11 +815,10 @@ macro_rules! impl_desc_leaf {
                     unsafe { *out_ret = r.into_js_value().0 };
                     1
                 }
-                let mut boxed = Box::new(BoundDescLeaf {
+                let ctx = Box::into_raw(Box::new(BoundDescLeaf {
                     state: state_ptr,
                     func: self,
-                });
-                let ctx = (&mut *boxed) as *mut BoundDescLeaf<S, F> as *mut c_void;
+                })) as *mut c_void;
                 let fallback: CapCallback = Box::new(move |vm, handle, args| {
                     let argc = args.len();
                     let mut scope = vm.root_scope();
@@ -830,7 +852,7 @@ macro_rules! impl_desc_leaf {
                     ctx,
                     kind_arity: pack_cap_fast_desc(3, [arg_kind_code!($k0), arg_kind_code!($k1), arg_kind_code!($k2), 0]),
                     fallback,
-                    guard_owner: Some(boxed),
+                    guard_owner: Some((ctx, drop_bound_desc_leaf::<S, F>)),
                 }
             }
         }
@@ -868,8 +890,8 @@ macro_rules! impl_pure_f64_leaf {
                     unsafe { *out_ret = r.into_js_value().0 };
                     1
                 }
-                let boxed = Box::new(self);
-                let ctx = (&*boxed as *const F) as *mut c_void;
+                let owned = OwnedRaw::new(self);
+                let ctx = owned.as_c_void();
                 let fallback: CapCallback = Box::new(move |vm, handle, args| {
                     let argc = args.len();
                     let mut scope = vm.root_scope();
@@ -881,7 +903,7 @@ macro_rules! impl_pure_f64_leaf {
                     if !scope.vm().is_cap_valid(handle) {
                         return Err(scope.vm().make_type_error("Capability has been revoked"));
                     }
-                    Ok((boxed)($($pname),*).into_js_value())
+                    Ok((unsafe { owned.as_ref() })($($pname),*).into_js_value())
                 });
                 let (fn_ptr, kind_arity) = if R::IS_PURE_F64 {
                     (tramp_f64::<F, R> as *const c_void, $cap_const)
@@ -927,11 +949,10 @@ macro_rules! impl_pure_f64_leaf {
                     unsafe { *out_ret = r.into_js_value().0 };
                     1
                 }
-                let mut boxed = Box::new(BoundDescLeaf {
+                let ctx = Box::into_raw(Box::new(BoundDescLeaf {
                     state: state_ptr,
                     func: self,
-                });
-                let ctx = (&mut *boxed) as *mut BoundDescLeaf<S, F> as *mut c_void;
+                })) as *mut c_void;
                 let fallback: CapCallback = Box::new(move |vm, handle, args| {
                     let argc = args.len();
                     let mut scope = vm.root_scope();
@@ -955,7 +976,7 @@ macro_rules! impl_pure_f64_leaf {
                     ctx,
                     kind_arity,
                     fallback,
-                    guard_owner: Some(boxed),
+                    guard_owner: Some((ctx, drop_bound_desc_leaf::<S, F>)),
                 }
             }
         }

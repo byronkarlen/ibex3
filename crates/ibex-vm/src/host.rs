@@ -1052,7 +1052,7 @@ impl Vm {
                 "detach_array_buffer requires an ArrayBuffer object".into(),
             ));
         };
-        let (is_ab, is_ext, is_host_arena, view_count, ext_id) = unsafe {
+        let (is_ab, is_ext, is_host_arena, view_count, ext_id, ept_handle) = unsafe {
             let ab = &*(self.heap.ptr_to_raw(ptr) as *const ArrayBufferCell);
             (
                 ab.header.kind() == Some(CellKind::ArrayBuffer),
@@ -1060,6 +1060,7 @@ impl Vm {
                 (ab.header.flags() & FLAG_HOST_ARENA) != 0,
                 ab.header.aux(),
                 ab.ext_id,
+                ab.ept_handle,
             )
         };
         if !is_ab {
@@ -1105,7 +1106,11 @@ impl Vm {
             self.sync_heap_from_state();
             self.heap.detach_typed_arrays_for_buffer(ptr);
         }
-        let taken = if is_ext {
+        let valid_ext = is_ext
+            && (ept_handle & ibex_heap::EPT_ARENA_BIT) == 0
+            && self.heap.ept.is_live(ept_handle, ibex_heap::EPT_KIND_BUFFER)
+            && (ept_handle & ibex_heap::EPT_INDEX_MASK) == ext_id;
+        let taken = if valid_ext {
             if let Some(owned) = self.heap.take_external(ext_id) {
                 owned
             } else {

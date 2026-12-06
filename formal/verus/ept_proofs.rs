@@ -232,6 +232,64 @@ impl EptModel {
         })
     }
 
+    /// Resolve a read-only buffer handle (accepts both `EPT_KIND_BUFFER` and `EPT_KIND_BUFFER_RO`).
+    pub fn resolve_buffer_ro(&self, handle: u32) -> (res: Option<(bool, usize, u32)>)
+        ensures
+            match res {
+                Some((is_arena, idx, blen)) =>
+                    handle != 0u32
+                    && (idx as int) < self.table_len(is_arena)
+                    && (self.entry_at(is_arena, idx as int).is_live_kind_spec(EPT_KIND_BUFFER)
+                        || self.entry_at(is_arena, idx as int).is_live_kind_spec(EPT_KIND_BUFFER_RO))
+                    && blen == self.entry_at(is_arena, idx as int).byte_len,
+                None => true,
+            }
+    {
+        match self.resolve(handle, EPT_KIND_BUFFER) {
+            Some(v) => Some(v),
+            None => self.resolve(handle, EPT_KIND_BUFFER_RO),
+        }
+    }
+
+    /// Resolve a writable buffer handle — strictly accepts `EPT_KIND_BUFFER` and rejects
+    /// read-only `EPT_KIND_BUFFER_RO` shared host buffers (`LLP 0007.001`).
+    pub fn resolve_buffer_rw(&self, handle: u32) -> (res: Option<(bool, usize, u32)>)
+        ensures
+            match res {
+                Some((is_arena, idx, blen)) =>
+                    handle != 0u32
+                    && (idx as int) < self.table_len(is_arena)
+                    && self.entry_at(is_arena, idx as int).is_live_kind_spec(EPT_KIND_BUFFER)
+                    && !self.entry_at(is_arena, idx as int).is_live_kind_spec(EPT_KIND_BUFFER_RO)
+                    && blen == self.entry_at(is_arena, idx as int).byte_len,
+                None => true,
+            }
+    {
+        self.resolve(handle, EPT_KIND_BUFFER)
+    }
+
+    /// Resolve a mutable buffer subslice `[byte_offset .. byte_offset + byte_len)` strictly
+    /// rejecting `EPT_KIND_BUFFER_RO` read-only shared buffers.
+    pub fn resolve_subslice_mut(
+        &self,
+        handle: u32,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> (res: Option<ResolvedSlice>)
+        ensures
+            match res {
+                Some(r) =>
+                    handle != 0u32
+                    && (r.index as int) < self.table_len(r.is_arena)
+                    && self.entry_at(r.is_arena, r.index as int).is_live_kind_spec(EPT_KIND_BUFFER)
+                    && !self.entry_at(r.is_arena, r.index as int).is_live_kind_spec(EPT_KIND_BUFFER_RO)
+                    && (r.start as int) + (r.len as int) <= (r.entry_byte_len as int),
+                None => true,
+            }
+    {
+        self.resolve_subslice(handle, EPT_KIND_BUFFER, byte_offset, byte_len)
+    }
+
     /// Clear a GC slot (detach / sweep), advancing its 8-bit generation and setting `EPT_KIND_EMPTY` + null.
     pub fn clear_gc_entry(&mut self, ext_id: u32)
         ensures
@@ -241,6 +299,7 @@ impl EptModel {
                 !final(self).gc_entries@[ext_id as int].is_live_kind_spec(EPT_KIND_STRING)
                 && !final(self).gc_entries@[ext_id as int].is_live_kind_spec(EPT_KIND_BUFFER)
                 && !final(self).gc_entries@[ext_id as int].is_live_kind_spec(EPT_KIND_BIGINT)
+                && !final(self).gc_entries@[ext_id as int].is_live_kind_spec(EPT_KIND_BUFFER_RO)
             ),
     {
         let idx = ext_id as usize;

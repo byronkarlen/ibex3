@@ -674,9 +674,11 @@ impl Vm {
         for (slot, cb) in bindings {
             if let Err(e) = self.roots.cap_table.bind_prelude_slot(slot, cb) {
                 self.roots.cap_table.clear();
+                self.sync_cap_fast_state();
                 return Err(e);
             }
         }
+        self.sync_cap_fast_state();
         Ok(root_val)
     }
 

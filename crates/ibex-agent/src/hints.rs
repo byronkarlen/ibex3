@@ -44,12 +44,19 @@ pub fn closest_tool_name<'a>(
     visible_filter: Option<&BTreeSet<String>>,
     max_dist: usize,
 ) -> Option<&'a str> {
+    if query.len() > 256 {
+        return None;
+    }
     let q_lower = query.to_ascii_lowercase();
+    let q_len = q_lower.chars().count();
     let mut best: Option<(usize, &'a str)> = None;
     for m in metas {
         if let Some(allowed) = visible_filter
             && !allowed.contains(&m.name)
         {
+            continue;
+        }
+        if m.name.len() > 256 || m.name.chars().count().abs_diff(q_len) > max_dist {
             continue;
         }
         let d = levenshtein(&q_lower, &m.name.to_ascii_lowercase());
@@ -284,7 +291,11 @@ pub fn build_environment_card(
         max_heap_bytes / (1024 * 1024),
     );
     if card.len() > 1580 {
-        card.truncate(1560);
+        let mut cut = 1560.min(card.len());
+        while cut > 0 && !card.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        card.truncate(cut);
         card.push_str("\n...(truncated)");
     }
     card
