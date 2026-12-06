@@ -292,8 +292,12 @@ pub(crate) fn oxc_diagnostics_to_structured_with_offset(
 /// Single-pass lexical pre-parse nesting scanner guarding Oxc's recursive descent parser
 /// against bracket towers, regex-desynced quotes, chained unaries/ternaries/assignments/powers,
 /// and braceless control-statement chains.
+/// @ref LLP 0007.013#23-faster-ibex-compile-precomputed-irliveness-ascii-lineindex--fast-limitsrs-irrs-debug_infors-limitsrs — short-source fast-exit & bulk comment/string/ws skips
 fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32, u32, usize)> {
     let bytes = source.as_bytes();
+    if bytes.len() <= max_depth {
+        return None;
+    }
     let mut i = 0usize;
     let mut line = 1u32;
     let mut col = 1u32;
@@ -336,8 +340,10 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
             continue;
         }
         if in_line_comment {
-            i += 1;
-            col += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+                col += 1;
+            }
             continue;
         }
         if in_block_comment {
@@ -378,6 +384,22 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
             continue;
         }
         if in_single || in_double {
+            let quote = if in_single { b'\'' } else { b'"' };
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == quote || c == b'\\' || c == b'\n' {
+                    break;
+                }
+                i += 1;
+                col += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let b = bytes[i];
+            if b == b'\n' {
+                continue;
+            }
             if b == b'\\' {
                 if bytes.get(i + 1) == Some(&b'\n') {
                     line += 1;
@@ -393,14 +415,12 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                 }
                 continue;
             }
-            if (in_single && b == b'\'') || (in_double && b == b'"') {
-                in_single = false;
-                in_double = false;
-                prev_allows_regex = false;
-                unary_run = 0;
-                after_control_header = false;
-                control_chain = 0;
-            }
+            in_single = false;
+            in_double = false;
+            prev_allows_regex = false;
+            unary_run = 0;
+            after_control_header = false;
+            control_chain = 0;
             i += 1;
             col += 1;
             continue;
@@ -443,10 +463,14 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
             continue;
         }
 
-        // Skip ASCII horizontal whitespace / CR without clobbering token state.
+        // Skip runs of ASCII horizontal whitespace / CR without clobbering token state.
         if matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c) {
             i += 1;
             col += 1;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | 0x0b | 0x0c) {
+                i += 1;
+                col += 1;
+            }
             continue;
         }
 

@@ -394,8 +394,17 @@ impl Ir {
         needed.min(256)
     }
 
+    /// @ref LLP 0007.013#23-faster-ibex-compile-precomputed-irliveness-ascii-lineindex--fast-limitsrs-irrs-debug_infors-limitsrs — precomputed InstMeta & single-pass acyclic liveness
     pub(crate) fn liveness(&self) -> Vec<Registers> {
-        let mut labels = vec![0; self.labels];
+        #[derive(Clone, Copy)]
+        struct InstMeta {
+            uses: Registers,
+            def: u16,
+            fallthrough: bool,
+            branch_target: u32,
+        }
+
+        let mut labels = vec![0usize; self.labels];
         for (index, instruction) in self.instructions.iter().enumerate() {
             if let Instruction::Label(Label(label)) = instruction {
                 labels[*label] = index;
@@ -407,73 +416,98 @@ impl Ir {
             .map(|(s, e, h, exc)| (labels[s.0], labels[e.0], labels[h.0], *exc))
             .collect();
         let count = self.instructions.len();
+        let mut metas = Vec::with_capacity(count);
+        let mut has_backedge = !handler_ranges.is_empty();
+        for (index, instruction) in self.instructions.iter().enumerate() {
+            let mut uses = Registers::default();
+            let mut def = u16::MAX;
+            let mut fallthrough = true;
+            let mut branch_target = u32::MAX;
+            match instruction {
+                Instruction::Branch {
+                    op,
+                    regs,
+                    target: Label(target),
+                    ..
+                } => {
+                    if *op == Opcode::Jmp {
+                        fallthrough = false;
+                    }
+                    let tgt = labels[*target];
+                    branch_target = tgt as u32;
+                    if tgt <= index {
+                        has_backedge = true;
+                    }
+                    if *op == Opcode::IncAndJLessN {
+                        def = regs[0] as u16;
+                    }
+                    for &reg in regs {
+                        uses.insert(reg);
+                    }
+                }
+                Instruction::Bytes(bytes) if !bytes.is_empty() => {
+                    let op = Opcode::from_u8(bytes[0]);
+                    if matches!(op, Some(Opcode::Ret | Opcode::RetUndef | Opcode::Throw)) {
+                        fallthrough = false;
+                    }
+                    let (reads, write) = operands(bytes);
+                    if let Some(position) = write {
+                        def = bytes[position] as u16;
+                    }
+                    for &position in reads {
+                        uses.insert(bytes[position]);
+                    }
+                    if matches!(op, Some(Opcode::Call | Opcode::Construct)) {
+                        for register in
+                            bytes[2] as usize..bytes[2] as usize + 2 + bytes[3] as usize
+                        {
+                            uses.insert(register as u8);
+                        }
+                    } else if op == Some(Opcode::CallBuiltin) {
+                        for register in
+                            bytes[4] as usize..bytes[4] as usize + bytes[5] as usize
+                        {
+                            uses.insert(register as u8);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            metas.push(InstMeta {
+                uses,
+                def,
+                fallthrough,
+                branch_target,
+            });
+        }
+
         let mut live = vec![Registers::default(); count];
+        let has_handlers = !handler_ranges.is_empty();
         loop {
             let mut changed = false;
             for index in (0..count).rev() {
-                let mut next = Registers::default();
-                let fallthrough = match &self.instructions[index] {
-                    Instruction::Bytes(bytes) if !bytes.is_empty() => !matches!(
-                        Opcode::from_u8(bytes[0]),
-                        Some(Opcode::Ret | Opcode::RetUndef | Opcode::Throw)
-                    ),
-                    Instruction::Branch {
-                        op: Opcode::Jmp, ..
-                    } => false,
-                    _ => true,
+                let m = metas[index];
+                let mut next = if m.fallthrough && index + 1 < count {
+                    live[index + 1]
+                } else {
+                    Registers::default()
                 };
-                if fallthrough && index + 1 < count {
-                    next.union(live[index + 1]);
+                if m.branch_target != u32::MAX {
+                    next.union(live[m.branch_target as usize]);
                 }
-                match &self.instructions[index] {
-                    Instruction::Branch {
-                        op,
-                        regs,
-                        target: Label(target),
-                        ..
-                    } => {
-                        next.union(live[labels[*target]]);
-                        if *op == Opcode::IncAndJLessN {
-                            next.remove(regs[0]);
-                        }
-                        for &reg in regs {
-                            next.insert(reg);
-                        }
-                    }
-                    Instruction::Bytes(bytes) if !bytes.is_empty() => {
-                        let (reads, write) = operands(bytes);
-                        if let Some(position) = write {
-                            next.remove(bytes[position]);
-                        }
-                        for &position in reads {
-                            next.insert(bytes[position]);
-                        }
-                        if matches!(
-                            Opcode::from_u8(bytes[0]),
-                            Some(Opcode::Call | Opcode::Construct)
-                        ) {
-                            for register in
-                                bytes[2] as usize..bytes[2] as usize + 2 + bytes[3] as usize
-                            {
-                                next.insert(register as u8);
-                            }
-                        } else if Opcode::from_u8(bytes[0]) == Some(Opcode::CallBuiltin) {
-                            for register in
-                                bytes[4] as usize..bytes[4] as usize + bytes[5] as usize
-                            {
-                                next.insert(register as u8);
-                            }
-                        }
-                    }
-                    _ => {}
+                if m.def != u16::MAX {
+                    next.remove(m.def as u8);
                 }
+                next.union(m.uses);
                 // Exception edges: any register live at a covering catch/finally handler
                 // (except its overwritten exception register) is live before this instruction.
-                for &(start_idx, end_idx, handler_idx, exc_reg) in &handler_ranges {
-                    if index >= start_idx && index < end_idx {
-                        let mut h_live = live[handler_idx];
-                        h_live.remove(exc_reg);
-                        next.union(h_live);
+                if has_handlers {
+                    for &(start_idx, end_idx, handler_idx, exc_reg) in &handler_ranges {
+                        if index >= start_idx && index < end_idx {
+                            let mut h_live = live[handler_idx];
+                            h_live.remove(exc_reg);
+                            next.union(h_live);
+                        }
                     }
                 }
                 if next != live[index] {
@@ -481,7 +515,7 @@ impl Ir {
                     changed = true;
                 }
             }
-            if !changed {
+            if !has_backedge || !changed {
                 break;
             }
         }

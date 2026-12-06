@@ -978,3 +978,48 @@ fn realm_template_prewarms_handler_mod_strings_and_atoms() {
         assert_eq!(vm.roots.atoms.cells.len(), atoms_before);
     }
 }
+
+#[test]
+fn wave11_template_prefix_module_reuse_and_in_place_external_restore() {
+    let base_ibc = compile_source(
+        r#"
+        const buf = new Uint8Array(64);
+        for (let i = 0; i < 64; i++) buf[i] = i + 1;
+        globalThis.__buf = buf;
+        globalThis.__readSum = function() {
+            let s = 0;
+            for (let i = 0; i < globalThis.__buf.length; i++) s += globalThis.__buf[i];
+            return s;
+        };
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    let extra_ibc = compile_source(
+        r#"
+        for (let i = 0; i < globalThis.__buf.length; i++) globalThis.__buf[i] = 99;
+        globalThis.__extra = 777;
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(base_ibc).unwrap();
+    let tmpl = vm.capture_realm_template().unwrap();
+    let base_mods = vm.modules.len();
+
+    // Mutate the captured external ArrayBuffer AND append an extra module, then reset 5 times:
+    // every reset must truncate extra modules back to base_mods and restore original buffer bytes.
+    for _ in 0..5 {
+        vm.run_module(extra_ibc.clone()).unwrap();
+        assert_eq!(vm.modules.len(), base_mods + 1);
+        assert_eq!(vm.get_global("__extra").as_f64(), Some(777.0));
+        vm.reset_from_template(&tmpl).unwrap();
+        assert_eq!(vm.modules.len(), base_mods);
+        assert!(vm.get_global("__extra").is_undefined());
+        let f = vm.get_global("__readSum");
+        let sum = vm.call_value(f, Value::UNDEFINED, &[]).unwrap();
+        assert_eq!(sum.as_f64(), Some((64 * 65 / 2) as f64));
+    }
+}

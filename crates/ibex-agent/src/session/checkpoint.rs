@@ -43,6 +43,8 @@ pub struct Checkpoint {
     pub(crate) workspace: AgentWorkspace,
     pub(crate) artifact_store: ArtifactStore,
     pub(crate) session_binding_names: BTreeSet<String>,
+    pub(crate) live_preludes: Vec<LivePreludeModuleMeta>,
+    pub(crate) global_env_names: Arc<BTreeSet<String>>,
     pub(crate) taint_mask: u64,
     pub(crate) turn_epoch: u64,
     pub(crate) driver_now_ms: i64,
@@ -692,6 +694,8 @@ impl Checkpoint {
             vm.capture_realm_template_with_prelude_caps(Value::UNDEFINED, &all_slots)
                 .map_err(|e| AgentError::Snapshot(format!("template capture after restore: {e}")))?,
         );
+        let live_preludes = introspect_live_preludes(&vm);
+        let global_env_names = Arc::new(enumerate_global_chain(&vm));
         Ok(Self {
             template,
             max_heap_bytes,
@@ -701,6 +705,8 @@ impl Checkpoint {
             workspace,
             artifact_store,
             session_binding_names,
+            live_preludes,
+            global_env_names,
             taint_mask,
             turn_epoch,
             driver_now_ms: j
@@ -829,8 +835,9 @@ impl AgentSession {
         self.session_binding_names = ckpt.session_binding_names.clone();
         self.config.session_id = session_id.clone();
         self.config.fuel_budget = fuel_budget;
-        self.live_preludes = introspect_live_preludes(&self.vm);
-        self.global_env_names = Arc::new(enumerate_global_chain(&self.vm));
+        // @ref LLP 0007.013#22-zero-re-introspection-agentsessionrollback-cratesibex-agentsrcsessioncheckpointrs — reuse cached prelude & global-env snapshots
+        self.live_preludes = ckpt.live_preludes.clone();
+        self.global_env_names = Arc::clone(&ckpt.global_env_names);
         {
             let mut st = self.tool_state.lock().unwrap();
             st.artifact_brand = Some(brand);
@@ -957,6 +964,8 @@ impl AgentSession {
             workspace: self.workspace.clone(),
             artifact_store: arts,
             session_binding_names: self.session_binding_names.clone(),
+            live_preludes: self.live_preludes.clone(),
+            global_env_names: Arc::clone(&self.global_env_names),
             taint_mask: taint,
             turn_epoch,
             driver_now_ms: now_ms,
@@ -1002,8 +1011,9 @@ impl AgentSession {
         self.workspace = ckpt.workspace.clone();
         *self.artifact_store.lock().unwrap() = ckpt.artifact_store.clone();
         self.session_binding_names = ckpt.session_binding_names.clone();
-        self.live_preludes = introspect_live_preludes(&self.vm);
-        self.global_env_names = Arc::new(enumerate_global_chain(&self.vm));
+        // @ref LLP 0007.013#22-zero-re-introspection-agentsessionrollback-cratesibex-agentsrcsessioncheckpointrs — reuse cached prelude & global-env snapshots
+        self.live_preludes = ckpt.live_preludes.clone();
+        self.global_env_names = Arc::clone(&ckpt.global_env_names);
         {
             let mut st = self.tool_state.lock().unwrap();
             st.artifact_brand = Some(brand);

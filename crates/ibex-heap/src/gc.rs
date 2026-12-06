@@ -1313,16 +1313,49 @@ impl Heap {
     /// In-place zero-`mmap` reset from a `RealmTemplate`, relocating old-gen offsets if geometry differs.
     ///
     /// @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — zero-mmap reset
+    /// Restore compacted `RealmTemplate` regions in-place, reusing existing `self.externals`
+    /// capacity and matching-length `Owned` buffers to eliminate per-reset `malloc`/`free`.
+    ///
+    /// @ref LLP 0007.013#21-realmtemplate-parallel-content-id-in-place-external-reuse--module-prefix-reuse-realm_templaters-gcrs — in-place template external buffer reuse
     pub fn restore_template_regions(
         &mut self,
         template: &[u8],
         saved_old_start: u32,
         old_bytes: &[u8],
-        externals: Vec<ExternalPayload>,
+        tmpl_externals: &[Option<std::sync::Arc<[u8]>>],
     ) -> Result<(), OutOfMemory> {
+        if self.corrupt || template.len() > TEMPLATE_END as usize || old_bytes.len() > self.old_space_size as usize {
+            return Err(OutOfMemory);
+        }
+        let ext_bytes: usize = tmpl_externals.iter().filter_map(|s| s.as_ref()).map(|b| b.len()).sum();
+        if template.len() + old_bytes.len() + ext_bytes > self.max_heap_bytes {
+            return Err(OutOfMemory);
+        }
+        self.externals.truncate(tmpl_externals.len());
+        for (i, slot) in tmpl_externals.iter().enumerate() {
+            match slot {
+                Some(src) if i < self.externals.len() => {
+                    let dst = &mut self.externals[i];
+                    if let ExternalBacking::Owned(b) = &mut dst.data && b.len() == src.len() {
+                        b.copy_from_slice(src);
+                    } else {
+                        dst.data = ExternalBacking::Owned(src.as_ref().to_vec().into_boxed_slice());
+                    }
+                    (dst.used_len, dst.marked, dst.live) = (src.len(), true, true);
+                }
+                Some(src) => self.externals.push(ExternalPayload {
+                    data: ExternalBacking::Owned(src.as_ref().to_vec().into_boxed_slice()),
+                    used_len: src.len(),
+                    marked: true,
+                    live: true,
+                }),
+                None if i < self.externals.len() => self.externals[i] = ExternalPayload::empty(),
+                None => self.externals.push(ExternalPayload::empty()),
+            }
+        }
         let dst = self.old_a_start;
         let reloc = (saved_old_start != dst).then_some(saved_old_start);
-        self.restore_regions_inner(template, false, dst, old_bytes, externals, reloc)
+        self.restore_regions_commit(template, false, dst, old_bytes, reloc, ext_bytes, 0, 0)
     }
 
     fn restore_regions_inner(
@@ -1337,33 +1370,36 @@ impl Heap {
         if self.corrupt || template.len() > TEMPLATE_END as usize || old_bytes.len() > self.old_space_size as usize {
             return Err(OutOfMemory);
         }
-        assert!((template.len() & 7) == 0 && (old_bytes.len() & 7) == 0, "snapshot regions must be 8-byte aligned");
         let (mut ext_bytes, mut shared_bytes) = (0usize, 0usize);
         #[cfg(feature = "shared-memory")]
         let mut shared_atomic = 0usize;
+        #[cfg(not(feature = "shared-memory"))]
+        let shared_atomic = 0usize;
         for e in externals.iter().filter(|e| e.live) {
             #[cfg(feature = "shared-memory")]
-            if e.data.is_shared_atomic() {
-                shared_atomic += e.data.byte_len();
-            } else if e.data.is_shared() {
-                shared_bytes += e.data.byte_len();
-            } else {
-                ext_bytes += e.data.byte_len();
-            }
-            #[cfg(not(feature = "shared-memory"))]
-            if e.data.is_shared() {
-                shared_bytes += e.data.byte_len();
-            } else {
-                ext_bytes += e.data.byte_len();
-            }
+            if e.data.is_shared_atomic() { shared_atomic += e.data.byte_len(); continue; }
+            if e.data.is_shared() { shared_bytes += e.data.byte_len(); } else { ext_bytes += e.data.byte_len(); }
         }
-        #[cfg(feature = "shared-memory")]
-        let total_restore_ext = ext_bytes + shared_bytes + shared_atomic;
-        #[cfg(not(feature = "shared-memory"))]
-        let total_restore_ext = ext_bytes + shared_bytes;
-        if template.len() + old_bytes.len() + total_restore_ext > self.max_heap_bytes {
+        if template.len() + old_bytes.len() + ext_bytes + shared_bytes + shared_atomic > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
+        self.externals = externals;
+        self.restore_regions_commit(template, old_in_b, old_start, old_bytes, relocate_from, ext_bytes, shared_bytes, shared_atomic)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_regions_commit(
+        &mut self,
+        template: &[u8],
+        old_in_b: bool,
+        old_start: u32,
+        old_bytes: &[u8],
+        relocate_from: Option<u32>,
+        ext_bytes: usize,
+        shared_bytes: usize,
+        shared_atomic: usize,
+    ) -> Result<(), OutOfMemory> {
+        assert!((template.len() & 7) == 0 && (old_bytes.len() & 7) == 0, "snapshot regions must be 8-byte aligned");
         unsafe {
             let base = self.cage.base_ptr();
             core::ptr::copy_nonoverlapping(template.as_ptr(), base, template.len());
@@ -1380,7 +1416,6 @@ impl Heap {
         self.ept.clear_arena();
         self.ept.clear_all_gc();
         self.aux_bytes = 0;
-        self.externals = externals;
         self.external_free.clear();
         let mut live_ext = 0usize;
         for (i, e) in self.externals.iter().enumerate() {
@@ -1394,6 +1429,8 @@ impl Heap {
         {
             self.shared_atomic_bytes = shared_atomic;
         }
+        #[cfg(not(feature = "shared-memory"))]
+        let _ = shared_atomic;
         if let Some(src_start) = relocate_from {
             let src_end = src_start + old_bytes.len() as u32;
             let base = self.cage.base_ptr();

@@ -37,8 +37,9 @@ impl<'a> LineIndex<'a> {
         source_map: Option<SourceMapV3>,
         line_offset: i32,
     ) -> Self {
-        let mut line_starts = vec![0u32];
-        for (idx, b) in source.bytes().enumerate() {
+        let mut line_starts = Vec::with_capacity(source.len() / 32 + 2);
+        line_starts.push(0u32);
+        for (idx, &b) in source.as_bytes().iter().enumerate() {
             if b == b'\n' {
                 line_starts.push((idx + 1) as u32);
             }
@@ -53,6 +54,9 @@ impl<'a> LineIndex<'a> {
 
     /// Convert a UTF-8 byte offset into raw unshifted 1-based `(line, col)` in `self.source`
     /// (column in UTF-16 code units).
+    ///
+    /// @ref LLP 0007.013#23-faster-ibex-compile-precomputed-irliveness-ascii-lineindex--fast-limitsrs-irrs-debug_infors-limitsrs — ASCII col fast path
+    #[inline]
     pub fn raw_line_col(&self, offset: u32) -> (u32, u32) {
         let clamped = (offset as usize).min(self.source.len()) as u32;
         let line_idx = self
@@ -61,7 +65,11 @@ impl<'a> LineIndex<'a> {
             .saturating_sub(1);
         let line_start = self.line_starts[line_idx] as usize;
         let col_slice = self.source.get(line_start..clamped as usize).unwrap_or("");
-        let col = col_slice.encode_utf16().count() as u32 + 1;
+        let col = if col_slice.is_ascii() {
+            col_slice.len() as u32 + 1
+        } else {
+            col_slice.encode_utf16().count() as u32 + 1
+        };
         (line_idx as u32 + 1, col)
     }
 
@@ -151,6 +159,8 @@ pub(crate) fn build_line_table(
     line_index: &LineIndex<'_>,
 ) -> Vec<LineEntry> {
     let mut entries: Vec<LineEntry> = Vec::new();
+    let mut last_offset = u32::MAX;
+    let mut last_lc = (0u32, 0u32);
     for (index, instruction) in instructions.iter().enumerate() {
         let emits_code = match instruction {
             Instruction::Label(_) => false,
@@ -164,7 +174,14 @@ pub(crate) fn build_line_table(
             continue;
         };
         let pc = positions[index] as u32;
-        let (line, col) = line_index.line_col(offset);
+        let (line, col) = if offset == last_offset {
+            last_lc
+        } else {
+            let lc = line_index.line_col(offset);
+            last_offset = offset;
+            last_lc = lc;
+            lc
+        };
         if let Some(last) = entries.last_mut() {
             if last.line == line && last.col == col {
                 continue;

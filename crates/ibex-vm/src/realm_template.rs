@@ -18,13 +18,14 @@ use crate::string::AtomTable;
 use crate::vm::{BoundCallback, Intrinsics, Vm, VmError, WellKnownAtoms};
 use ibex_bc::FunctionMeta;
 use ibex_heap::{
-    CellKind, ClosureCell, ExternalPayload, NativeFnCell, ObjectCell, PromiseCell, RegExpCell,
-    SlotVisitor, SmallValueArrayCell, UpvalCell, WeakRefCell,
+    CellKind, ClosureCell, NativeFnCell, ObjectCell, PromiseCell, RegExpCell, SlotVisitor,
+    SmallValueArrayCell, UpvalCell, WeakRefCell,
 };
 use ibex_value::{HeapPtr32, SmallValue, SymbolId, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// @ref LLP 0007.013#21-realmtemplate-parallel-content-id-in-place-external-reuse--module-prefix-reuse-realm_templaters-gcrs — 4-way parallel template_content_id
 fn template_content_id(
     template_bytes: &[u8],
     old_start: u32,
@@ -34,25 +35,26 @@ fn template_content_id(
     atoms_len: usize,
     shape_epoch: u64,
 ) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
+    let mut h: u64 = 0x9e37_79b1_85eb_ca87;
+    let mut fold = |v: u64| {
+        h ^= v.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        h = h
+            .rotate_left(27)
+            .wrapping_mul(0x9e37_79b1_85eb_ca87)
+            .wrapping_add(0x85eb_ca77_c2b2_ae63);
     };
-    mix(&old_start.to_le_bytes());
-    mix(&root_bits.to_le_bytes());
-    mix(&(atoms_len as u64).to_le_bytes());
-    mix(&shape_epoch.to_le_bytes());
-    mix(&(template_bytes.len() as u64).to_le_bytes());
-    mix(template_bytes);
-    mix(&(old_bytes.len() as u64).to_le_bytes());
-    mix(old_bytes);
+    fold(old_start as u64);
+    fold(root_bits);
+    fold(atoms_len as u64);
+    fold(shape_epoch);
+    fold(template_bytes.len() as u64);
+    fold(crate::snapshot::snapshot_checksum(template_bytes));
+    fold(old_bytes.len() as u64);
+    fold(crate::snapshot::snapshot_checksum(old_bytes));
     for m in modules {
-        mix(&(m.bytes.len() as u64).to_le_bytes());
-        mix(&m.entry_func.to_le_bytes());
-        mix(&m.bytes);
+        fold(m.bytes.len() as u64);
+        fold(m.entry_func as u64);
+        fold(crate::snapshot::snapshot_checksum(&m.bytes));
     }
     if h == 0 { 1 } else { h }
 }
@@ -680,6 +682,10 @@ impl Vm {
         );
         let mut captured_shapes = self.shapes.clone();
         captured_shapes.clear_rewind_tracking();
+        // Record this VM as already matching `id` so even the very first in-place rollback
+        // after capture hits `same_tmpl` (`can_reuse_modules` + O(Δ) shape/atom rewind).
+        self.last_template_id = id;
+        self.shapes.mark_rewind_base();
         Ok(RealmTemplate {
             id,
             template_bytes,
@@ -800,30 +806,12 @@ impl Vm {
             ));
         }
         let was_oom = self.heap.is_oom_latched();
-        let externals: Vec<ExternalPayload> = tmpl
-            .externals
-            .iter()
-            .map(|slot| match slot {
-                Some(bytes) => {
-                    let data = bytes.as_ref().to_vec().into_boxed_slice();
-                    let used_len = data.len();
-                    ExternalPayload {
-                        data: ibex_heap::ExternalBacking::Owned(data),
-                        used_len,
-                        marked: true,
-                        live: true,
-                    }
-                }
-                None => ExternalPayload::empty(),
-            })
-            .collect();
-
         self.heap
             .restore_template_regions(
                 &tmpl.template_bytes,
                 tmpl.old_start,
                 &tmpl.old_bytes,
-                externals,
+                &tmpl.externals,
             )
             .map_err(|_| VmError::OutOfMemory)?;
 
@@ -896,22 +884,29 @@ impl Vm {
         self.roots.web_slots = tmpl.web_slots;
         self.roots.template_cache.clear();
         self.roots.abort_signal_atom = tmpl.abort_signal_atom;
-        self.external_natives.clone_from(&tmpl.external_natives);
+        if !(same_tmpl && self.external_natives.len() == tmpl.external_natives.len()) {
+            self.external_natives.clone_from(&tmpl.external_natives);
+        }
 
         if !(same_tmpl && self.regexps.programs.len() == tmpl.regexps.programs.len()) {
             self.regexps = tmpl.regexps.clone();
         }
 
         // Restore or reuse loaded modules (preserving Arc-backed bytecode & verified code ptrs!).
+        // Also reuse base modules when extra post-checkpoint snippet modules were appended.
         let can_reuse_modules = same_tmpl
-            && self.modules.len() == tmpl.modules.len()
-            && self
-                .modules
+            && self.modules.len() >= tmpl.modules.len()
+            && self.modules[..tmpl.modules.len()]
                 .iter()
                 .zip(tmpl.modules.iter())
                 .all(|(cur, tm)| Arc::ptr_eq(&cur.bytes, &tm.bytes));
 
         if can_reuse_modules {
+            if self.modules.len() > tmpl.modules.len() {
+                self.modules.truncate(tmpl.modules.len());
+                self.roots.mod_strings.truncate(tmpl.modules.len());
+                self.roots.obj_tmpl_slots.truncate(tmpl.modules.len());
+            }
             let keep_ics = shapes_unchanged && dst_old_start == tmpl.old_start;
             let prune_ics = !keep_ics && shapes_rewound && dst_old_start == tmpl.old_start;
             let base_shapes = tmpl.shapes.len() as u32;
