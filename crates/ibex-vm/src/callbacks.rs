@@ -251,3 +251,90 @@ impl MajorCallbackGc {
         self.counter_remap.clear();
     }
 }
+
+/// Flat C-visible mirror of `BoundCallback::BoundFn` (0..=2 preset args), synced on registration and GC.
+pub(crate) struct BoundFnFastTable {
+    pub(crate) entries: Vec<crate::abi::BoundFnFast>,
+    pub(crate) gc_epoch: u64,
+}
+
+impl Default for BoundFnFastTable {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            gc_epoch: u64::MAX,
+        }
+    }
+}
+
+impl BoundFnFastTable {
+    #[inline]
+    pub(crate) fn from_cb(cb: &BoundCallback) -> crate::abi::BoundFnFast {
+        if let BoundCallback::BoundFn {
+            target,
+            this_arg,
+            preset_args,
+        } = cb
+        {
+            let n = preset_args.len();
+            if n <= 2 {
+                return crate::abi::BoundFnFast {
+                    target: target.0,
+                    this_arg: this_arg.0,
+                    arg0: if n >= 1 { preset_args[0].0 } else { 0 },
+                    arg1: if n >= 2 { preset_args[1].0 } else { 0 },
+                    tag: (n as u32) + 1,
+                    pad: 0,
+                };
+            }
+        }
+        crate::abi::BoundFnFast::default()
+    }
+}
+
+impl crate::vm::Vm {
+    #[inline]
+    pub(crate) fn invalidate_bound_fn_fast(&mut self) {
+        self.bound_fn_fast.entries.clear();
+        self.bound_fn_fast.gc_epoch = u64::MAX;
+        self.state.bound_fn_fast = core::ptr::null();
+        self.state.num_bound_fn_fast = 0;
+    }
+
+    #[inline]
+    pub(crate) fn push_bound_fn_fast(&mut self) {
+        let gc_epoch = self.heap.minor_gcs.wrapping_add(self.heap.major_gcs);
+        if self.bound_fn_fast.entries.len() + 1 == self.roots.bound_callbacks.len()
+            && self.bound_fn_fast.gc_epoch == gc_epoch
+        {
+            if let Some(cb) = self.roots.bound_callbacks.last() {
+                self.bound_fn_fast.entries.push(BoundFnFastTable::from_cb(cb));
+            }
+            self.state.bound_fn_fast = self.bound_fn_fast.entries.as_ptr();
+            self.state.num_bound_fn_fast = self.bound_fn_fast.entries.len() as u32;
+        } else {
+            self.sync_bound_fn_fast();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sync_bound_fn_fast(&mut self) {
+        let gc_epoch = self.heap.minor_gcs.wrapping_add(self.heap.major_gcs);
+        if self.bound_fn_fast.entries.len() != self.roots.bound_callbacks.len()
+            || (!self.roots.bound_callbacks.is_empty() && self.bound_fn_fast.gc_epoch != gc_epoch)
+        {
+            self.bound_fn_fast.entries.clear();
+            self.bound_fn_fast
+                .entries
+                .reserve(self.roots.bound_callbacks.len());
+            for cb in &self.roots.bound_callbacks {
+                self.bound_fn_fast
+                    .entries
+                    .push(BoundFnFastTable::from_cb(cb));
+            }
+            self.bound_fn_fast.gc_epoch = gc_epoch;
+        }
+        self.state.bound_fn_fast = self.bound_fn_fast.entries.as_ptr();
+        self.state.num_bound_fn_fast = self.bound_fn_fast.entries.len() as u32;
+    }
+}

@@ -781,6 +781,80 @@ const bound = addMany.bind({ base: 100 }, 10);
 const bObj = {};
 Object.defineProperty(bObj, 'v', { get: ((k) => this ? k : k).bind(null, 77) });
 console.log(holeyRes, bvRes, collRes, spRes, joinSmi, useLeaves(10), bound(2, 3), bObj.v);` },
+  { name: 'wave16-regex-boundfn-reflect-array-hof', src: `
+// 1. split 2-char, ClassRun /\\s+/, String.prototype.match reject + Symbol overrides
+const s2 = "a||b||||c".split("||").join("/");
+const s2Lim = "a||b||c||d".split("||", 2).join("/");
+const sWs = "  foo\\t\\tbar   baz  ".split(/\\s+/).join("|");
+const sWsEmpty = "".split(/\\s+/).length;
+const mRe = /^\\d+$/;
+const mNo = "abc".match(mRe) === null;
+const mYes = "123".match(mRe)[0];
+const mGlobal = "1a2b3".match(/\\d+/g).join(",");
+const customRe = /\\s+/;
+Object.defineProperty(customRe, Symbol.split, { value: () => ["overridden"] });
+const sOver = "a b".split(customRe).join(",");
+const customM = /^\\d+$/;
+Object.defineProperty(customM, Symbol.match, { value: () => ["mOver"] });
+const mOver = "abc".match(customM)[0];
+
+// 2. BoundFn C dispatch: 0/1/2/3 preset args, bound getters, call-bind, chained, new
+function sum4(a, b, c, d) { return (this ? this.base : 0) + a + b + c + d; }
+const b0 = sum4.bind({ base: 1 });
+const b1 = sum4.bind({ base: 10 }, 2);
+const b2 = sum4.bind({ base: 100 }, 3, 4);
+const b3 = sum4.bind({ base: 1000 }, 5, 6, 7);
+const bChain = b1.bind({ base: 999 }, 8);
+const hasOwn = Function.prototype.bind.call(Function.prototype.call, Object.prototype.hasOwnProperty);
+function accProp(k) { return this[k]; }
+const mod = { x: 41, y: 59 };
+const ns = {};
+Object.defineProperty(ns, 'x', { get: accProp.bind(mod, 'x'), enumerable: true });
+Object.defineProperty(ns, 'y', { get: accProp.bind(mod, 'y'), enumerable: true });
+let nsSum = 0;
+for (let i = 0; i < 60; i++) nsSum += ns.x + ns.y + (hasOwn(mod, 'x') ? 1 : 0) + (hasOwn(mod, 'nope') ? 10 : 0);
+function Pt(x, y) { this.x = x; this.y = y; }
+const BoundPt = Pt.bind(null, 7);
+const pt = new BoundPt(9);
+
+// 3. Reflect.get (own data, absent, getter with custom receiver) + ES6 super.method()
+const rTarget = { a: 12, get g() { return this.x * 2; } };
+const rRecv = { x: 21 };
+let rSum = 0;
+for (let i = 0; i < 20; i++) rSum += Reflect.get(rTarget, 'a', rRecv) + (Reflect.get(rTarget, 'missing', rRecv) === undefined ? 1 : 0) + Reflect.get(rTarget, 'g', rRecv);
+class Base {
+  constructor(v) { this.v = v; }
+  f(k) { return this.v + k; }
+}
+class Mid extends Base {
+  constructor(v, m) { super(v); this.m = m; }
+  f(k) { return super.f(k) * this.m; }
+}
+class Leaf extends Mid {
+  constructor(v, m, l) { super(v, m); this.l = l; }
+  f(k) { return super.f(k) + this.l; }
+}
+let supSum = 0;
+for (let i = 0; i < 40; i++) supSum += new Leaf(i, 2, 3).f(1);
+
+// 4. Array HOFs: dense double/values, holes, mid-loop mutation, subclass Symbol.species
+const mapped = [1, 2, 3, 4].map((x, i) => x * 10 + i).join(',');
+const filtered = [1, , 3, 4, , 6].filter((x) => x % 2 === 0).join(',');
+const reduced = [1, , 3, 4].reduce((a, b) => a + b, 10);
+const reducedNoInit = [, 5, 7].reduce((a, b) => a + b);
+const mut = [1, 2, 3, 4];
+const mutOut = mut.map((x, i, a) => { if (i === 0) { delete a[2]; a.push(99); } return x * 2; });
+class MyArr extends Array {}
+const subMapped = new MyArr(2, 4, 6).map((x) => x + 1);
+
+console.log(
+  s2, s2Lim, sWs, sWsEmpty, mNo, mYes, mGlobal, sOver, mOver,
+  b0(1, 2, 3, 4), b1(3, 4, 5), b2(5, 6), b3(8), bChain(1, 2),
+  nsSum, pt.x + ':' + pt.y,
+  rSum, supSum,
+  mapped, filtered, reduced, reducedNoInit, mutOut.length + ':' + (2 in mutOut) + ':' + mutOut[0],
+  (subMapped instanceof MyArr) + ':' + subMapped.join(',')
+);` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

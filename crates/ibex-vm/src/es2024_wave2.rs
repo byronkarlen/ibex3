@@ -500,6 +500,9 @@ pub fn create_data_property_idx(
 
 /// ES2024 §10.4.2.3 `ArraySpeciesCreate(originalArray, length)`.
 pub fn array_species_create(vm: &mut Vm, orig: Value, length: u64) -> Result<Value, Value> {
+    if let Some(res) = crate::array::try_array_species_default(vm, orig, length) {
+        return res;
+    }
     let is_arr = is_array_es2024(vm, orig)?;
     if !is_arr {
         if length > u32::MAX as u64 {

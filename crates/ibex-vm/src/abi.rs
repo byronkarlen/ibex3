@@ -420,6 +420,19 @@ pub struct PrivBrandEntry {
     pub pad: u32,
 }
 
+/// 40-byte flat mirror of `BoundCallback::BoundFn` (0..=2 preset args) for C dispatch.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct BoundFnFast {
+    pub target: u64,
+    pub this_arg: u64,
+    pub arg0: u64,
+    pub arg1: u64,
+    /// `0` = inactive; `1..=3` encodes `n_preset + 1` (0, 1, or 2 preset args).
+    pub tag: u32,
+    pub pad: u32,
+}
+
 #[repr(C)]
 pub struct VmState {
     /// Opaque pointer back to Rust `Vm`.
@@ -570,6 +583,10 @@ pub struct VmState {
     /// Intrinsic `Array` constructor & its inline slot on `Array.prototype` for `Array.slice` (`LLP 0007.016` §2.4).
     pub array_ctor: HeapPtr32,
     pub array_ctor_slot: u32,
+    /// Flat mirror of `BoundCallback::BoundFn` entries synced after every registration / GC.
+    pub bound_fn_fast: *const BoundFnFast,
+    pub num_bound_fn_fast: u32,
+    pub pad5: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -628,6 +645,7 @@ const _: () = {
     {
         assert!(core::mem::size_of::<CapFastEntry>() == 24);
         assert!(core::mem::size_of::<CapFastArg>() == 16);
+        assert!(core::mem::size_of::<BoundFnFast>() == 40);
         assert!(core::mem::offset_of!(ibex_heap::NativeFnCell, bound_cap) == 12);
         assert!(core::mem::offset_of!(ibex_heap::TypedArrayCell, ept_handle) == 24);
         assert!(core::mem::offset_of!(ibex_heap::ArrayBufferCell, ept_handle) == 16);

@@ -857,6 +857,7 @@ impl Vm {
             self.symbols.charged_bytes = 0;
         }
         self.roots.bound_callbacks.clone_from(&tmpl.bound_callbacks);
+        self.invalidate_bound_fn_fast();
         self.roots.bound_preset_bytes = tmpl.bound_preset_bytes;
         self.roots.promise_settled.clone_from(&tmpl.promise_settled);
         self.roots
@@ -1103,6 +1104,7 @@ impl Vm {
             for cb in &mut self.roots.bound_callbacks {
                 cb.visit_slots(&mut reloc);
             }
+            self.invalidate_bound_fn_fast();
             for ws in &mut self.roots.web_slots {
                 reloc.visit_value(ws);
             }
@@ -1214,6 +1216,7 @@ impl Vm {
                 unhandled_rejections_overflow,
                 console_state,
                 kernel_aux_charged_bytes,
+                bound_fn_fast: _bound_fn_fast_invalidated,
             } = self;
 
             let crate::vm::VmRoots {

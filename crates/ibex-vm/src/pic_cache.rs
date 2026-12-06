@@ -860,7 +860,9 @@ pub(crate) fn fast_get_by_val_symbol(
         Some(CellKind::Object) => {
             let mut tmp = crate::abi::Pic4::default();
             let res = crate::object::get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
-            if vm.shapes.proto_epoch == epoch_before {
+            if vm.shapes.proto_epoch == epoch_before
+                && (vm.iter_obj_shape == 0 || hdr.extra != vm.iter_obj_shape)
+            {
                 record_mega_get_key_impl(vm, ktag, tmp.entries[0]);
             }
             Some(res.raw())

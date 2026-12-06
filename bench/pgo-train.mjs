@@ -106,6 +106,87 @@ function benchMain(): number {
   };
 }
 
+function realWorldHotPathsWorkload() {
+  const src = `"use strict";
+function benchMain() {
+  let acc = 0;
+  // 1. Recursive-descent style switch + charCodeAt + polymorphic shapes
+  const text = "function foo(a, b) { return a + b * 2; } const x = 'hello world'; ";
+  const shapes = [
+    { a: 1, b: 2 },
+    { b: 3, a: 4, c: 5 },
+    { c: 6, b: 7, a: 8, d: 9 },
+    { d: 1, c: 2, b: 3, a: 4, e: 5 },
+    { e: 2, d: 3, c: 4, b: 5, a: 6, f: 7 },
+    { f: 1, e: 2, d: 3, c: 4, b: 5, a: 6, g: 7 },
+  ];
+  for (let round = 0; round < 30; round++) {
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charCodeAt(i);
+      switch (ch) {
+        case 32: case 9: acc += 1; break;
+        case 40: case 41: case 123: case 125: acc += 2; break;
+        case 43: case 42: case 61: acc += 3; break;
+        default: acc += (ch >= 97 && ch <= 122) ? 4 : 5; break;
+      }
+    }
+    for (let s = 0; s < shapes.length; s++) acc += shapes[s].a + shapes[s].b;
+  }
+  // 2. Bound getters + Function.prototype.call.bind(hasOwnProperty)
+  function accessProp(k) { return this[k]; }
+  const mod = { x: 11, y: 22, z: 33 };
+  const ns = {};
+  for (const k of ["x", "y", "z"]) {
+    Object.defineProperty(ns, k, { get: accessProp.bind(mod, k), enumerable: true });
+  }
+  const hasOwn = Function.prototype.bind.call(Function.prototype.call, Object.prototype.hasOwnProperty);
+  for (let i = 0; i < 400; i++) {
+    acc += ns.x + ns.y + ns.z + (hasOwn(mod, "x") ? 1 : 0);
+  }
+  // 3. RegExp test/match + split(/\\s+/) + split('||') + Array map/filter/reduce
+  const reWs = /\\s+/;
+  const reTag = /[<>\"'&]/;
+  const reDig = /^\\d+$/;
+  const lines = "1.2.3 || 4.5.6 || 7.8.9".split("||");
+  for (let i = 0; i < 150; i++) {
+    const parts = "  alpha   beta   gamma  ".trim().split(reWs);
+    const mapped = parts.map((p) => p.length).filter((n) => n > 4);
+    acc += mapped.reduce((a, b) => a + b, 0) + lines.length;
+    if (reTag.test("plain_text_no_html")) acc += 1;
+    if ("abc".match(reDig) === null) acc += 1;
+  }
+  // 4. ES6 class inheritance (super() + super.method()) + Map/Set
+  class Base {
+    constructor(v) { this.v = v; }
+    calc(x) { return this.v + x; }
+  }
+  class Sub extends Base {
+    constructor(v, k) { super(v); this.k = k; }
+    calc(x) { return super.calc(x) + this.k; }
+  }
+  const m = new Map();
+  const st = new Set();
+  for (let i = 0; i < 200; i++) {
+    const obj = new Sub(i, i & 7);
+    acc += obj.calc(3);
+    const k = "key_" + (i & 31);
+    m.set(k, i);
+    acc += m.get(k);
+    if ((i & 3) === 0) m.delete(k);
+    st.add(i & 63);
+    if ((i & 7) === 0) st.delete(i & 63);
+  }
+  return acc + m.size + st.size;
+}
+`;
+  return {
+    id: 'realworld-hotpaths',
+    kind: 'exec',
+    src,
+    expected: '78030',
+  };
+}
+
 export function wrapTraining(w) {
   if (w.kind === 'boot') {
     return `${w.src}\nprint("OK " + benchMain());\n`;
@@ -175,7 +256,7 @@ export function runTraining({ bin, compiler, cacheDir = null, workloads = null, 
   const workDir = cacheDir || mkdtempSync(join(tmpdir(), 'ibex3-pgo-train-'));
   mkdirSync(workDir, { recursive: true });
 
-  const selected = workloads ?? [...allWorkloads(), tsFeatureMixWorkload()];
+  const selected = workloads ?? [...allWorkloads(), tsFeatureMixWorkload(), realWorldHotPathsWorkload()];
   const compilerHash = hashFile(compiler);
   const t0 = Date.now();
   let runsExecuted = 0;

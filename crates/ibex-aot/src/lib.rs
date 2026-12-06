@@ -207,6 +207,24 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
         }
     }
     if has_dispatch_leaves {
+        let max_leaf = dispatch_leaves.iter().copied().max().unwrap_or(0) + 1;
+        let nwords = (max_leaf as usize).div_ceil(64);
+        let mut words = vec![0u64; nwords];
+        for &lid in &dispatch_leaves {
+            words[(lid as usize) >> 6] |= 1u64 << (lid & 63);
+        }
+        let _ = write!(out, "static const uint64_t {prefix}_leaf_bits[{nwords}] = {{");
+        for (wi, &w) in words.iter().enumerate() {
+            if wi > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "UINT64_C(0x{w:016x})");
+        }
+        let _ = writeln!(out, "}};");
+        let _ = writeln!(
+            out,
+            "#define {prefix}_IS_LEAF(fid) ((fid) < {max_leaf}u && (({prefix}_leaf_bits[(fid) >> 6] >> ((fid) & 63u)) & UINT64_C(1)))"
+        );
         let _ = writeln!(
             out,
             "static int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);"

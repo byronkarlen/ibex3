@@ -588,6 +588,80 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
     return 0;
 }
 
+static __attribute__((noinline)) int ibex_try_bound_fn_fast(
+    VmState *vm,
+    uint8_t *cage,
+    CallFrame *fp,
+    uint64_t *regs,
+    Pic4 *ics,
+    const uint8_t *ret_ip,
+    uint8_t dst,
+    const uint8_t *nf,
+    const uint64_t *call_args,
+    uint32_t call_argc,
+    CallFrame **out_nxt,
+    const uint8_t **out_code,
+    uint64_t *out_native_res
+) {
+    uint32_t cb_id; memcpy(&cb_id, nf + 12, 4);
+    if (__builtin_expect(cb_id >= vm->num_bound_fn_fast, 0)) return 0;
+    const BoundFnFast *bf = &vm->bound_fn_fast[cb_id];
+    uint32_t tag = bf->tag;
+    if (__builtin_expect(tag == 0u, 0)) return 0;
+    uint32_t n_preset = tag - 1u;
+    uint32_t total = n_preset + call_argc;
+    if (__builtin_expect(total > 16u || (bf->target & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    uint64_t target = bf->target;
+    uint64_t new_this = bf->this_arg;
+    const uint8_t *tc = cage + (uint32_t)target;
+    uint64_t thdr; memcpy(&thdr, tc, 8);
+    uint8_t tk = (uint8_t)thdr;
+    if (__builtin_expect(tk == CELL_CLOSURE, 1)) {
+        uint32_t tmod; memcpy(&tmod, tc + 20, 4);
+        if (tmod != vm->cur_module_id) return 0;
+        uint32_t fn_id = (uint32_t)(thdr >> 32);
+        if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
+        FuncExecMeta *fm = &vm->funcs[fn_id];
+        if ((fm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || fm->code == NULL) return 0;
+        CallFrame *nxt = fp + 1;
+        uint64_t *new_regs = regs + fp->num_regs;
+        uint16_t nregs = fm->num_regs;
+        uint16_t fregs = total > (uint32_t)nregs ? (uint16_t)total : nregs;
+        if (nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs) return 0;
+        if (n_preset >= 1u) new_regs[0] = bf->arg0;
+        if (n_preset >= 2u) new_regs[1] = bf->arg1;
+        for (uint32_t _i = 0; _i < call_argc; _i++) new_regs[n_preset + _i] = call_args[_i];
+        if (total < nregs) fill_undef_regs(new_regs, total, nregs);
+        nxt->saved_ip = ret_ip;
+        nxt->saved_regs = regs;
+        nxt->saved_ics = ics;
+        nxt->regs = new_regs;
+        nxt->closure = target;
+        nxt->this_val = new_this;
+        uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
+        memcpy(&nxt->fn_id, &fmeta, 8);
+        nxt->argc = total;
+        nxt->mod_id = tmod;
+        *out_nxt = nxt;
+        *out_code = fm->code;
+        return 1;
+    }
+    if (tk == CELL_NATIVE_FN) {
+        uint64_t abuf[16];
+        if (n_preset >= 1u) abuf[0] = bf->arg0;
+        if (n_preset >= 2u) abuf[1] = bf->arg1;
+        for (uint32_t _i = 0; _i < call_argc; _i++) abuf[n_preset + _i] = call_args[_i];
+        uint32_t tbid = (uint32_t)(thdr >> 32);
+        if ((tbid == 131u || tbid == 132u) && (new_this & PTAG_MASK) == PTAG_OBJECT) {
+            return ibex_try_fn_call_fast(vm, cage, fp, regs, ics, ret_ip, dst, new_this, abuf, total, tbid == 132u, out_nxt, out_code, out_native_res);
+        }
+        if (ibex_try_call_native_fast(vm, cage, tbid, new_this, abuf, total, out_native_res)) {
+            return 2;
+        }
+    }
+    return 0;
+}
+
 static __attribute__((noinline)) int ibex_try_mega_put(
     VmState *vm,
     uint8_t *cage,
@@ -721,6 +795,7 @@ static __attribute__((noinline)) int ibex_try_get_by_val_sym(
     uint32_t meta = (uint32_t)hdr, kind = meta & 0xffu;
     if (kind == CELL_OBJECT) {
         uint32_t sh = (uint32_t)(hdr >> 32);
+        if (__builtin_expect(sh == vm->iter_obj_shape && sh != 0u, 0)) return 0;
         return ibex_try_mega_get_key(vm, cage, o, meta, sh, mkey, out_val) == 1;
     } else if (kind == CELL_ARRAY) {
         uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 16, 4);
@@ -1040,6 +1115,22 @@ L_call_native_slow: {
                     NEXT_AT(fcode);
                 } else if (fk == 2) {
                     regs[slow_dst] = fres;
+                    NEXT_AT(slow_ret_ip);
+                }
+            } else if (__builtin_expect(nbid == 160u, 0)) {
+                CallFrame *bnxt = NULL; const uint8_t *bcode = NULL; uint64_t bres = ETAG_UNDEFINED;
+                int bk = ibex_try_bound_fn_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, nf, slow_args, slow_argc, &bnxt, &bcode, &bres);
+                if (bk == 1) {
+                    FuncExecMeta *bfm = &vm->funcs[bnxt->fn_id];
+                    if (__builtin_expect(bfm->aot_fn != NULL, 0)) {
+                        slow_aot_fn = bfm->aot_fn; slow_aot_nxt = bnxt; slow_aot_code = bcode;
+                        goto L_call_aot_slow;
+                    }
+                    fp = bnxt; regs = bnxt->regs; ics = bfm->ics;
+                    if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(bcode); }
+                    NEXT_AT(bcode);
+                } else if (bk == 2) {
+                    regs[slow_dst] = bres;
                     NEXT_AT(slow_ret_ip);
                 }
             } else if (__builtin_expect(nbid != 459u, 1)) {

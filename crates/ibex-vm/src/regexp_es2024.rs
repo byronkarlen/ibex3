@@ -906,6 +906,7 @@ pub fn builtin_regexp_string_iter_next(vm: &mut Vm, this_val: Value) -> Result<V
 pub fn builtin_string_match(vm: &mut Vm, this_val: Value, arg: Value) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "match")?;
     if this_val.is_string() && is_plain_fast_regexp(vm, arg) {
+        let _ = refresh_regexp_proto_clean_epoch(vm);
         return crate::regexp_js::string_match_regexp(vm, this_val, arg);
     }
     let mut scope = vm.root_scope();
@@ -1057,6 +1058,7 @@ pub fn builtin_string_split(
             sp == ctor_v || sp.is_undefined()
         } else { false };
         if species_ok {
+            let _ = refresh_regexp_proto_clean_epoch(vm);
             return crate::regexp_js::string_split_regexp(vm, this_val, sep_arg, lim_arg);
         }
     }

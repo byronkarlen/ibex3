@@ -976,6 +976,8 @@ int ibex_try_call_builtin_extra(
             }
         }
     }
+    if (bid == 412u) return inline_try_call_super_get_proto(cage, args, argc, out_val);
+    if (bid == 250u) return inline_try_reflect_get_fast(vm, cage, args, argc, out_val);
     return 0;
 }
 

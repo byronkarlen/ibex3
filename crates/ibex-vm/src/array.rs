@@ -908,3 +908,216 @@ pub fn array_dense_indices(vm: &Vm, arr_ptr: HeapPtr32) -> Vec<usize> {
         out
     }
 }
+
+/// Fast path for `ArraySpeciesCreate(orig, length)` when `orig` is a plain Array and
+/// `Array.prototype.constructor === Array` with unmodified `Array[Symbol.species]`.
+pub(crate) fn try_array_species_default(
+    vm: &mut Vm,
+    orig: Value,
+    length: u64,
+) -> Option<Result<Value, Value>> {
+    if !orig.is_object() {
+        return None;
+    }
+    let ptr = orig.as_ptr().unwrap();
+    let (hdr, proto, props) = unsafe {
+        let a = &*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell);
+        (a.header, a.proto, a.props)
+    };
+    if hdr.kind() != Some(CellKind::Array)
+        || !props.is_null()
+        || proto != vm.roots.intrinsics.array_proto
+    {
+        return None;
+    }
+    let array_ctor = Value::from_object(vm.roots.intrinsics.array_ctor);
+    match crate::object_fast::fast_own_prop_desc(
+        vm,
+        Value::from_object(vm.roots.intrinsics.array_proto),
+        vm.wk.constructor,
+    ) {
+        crate::object_fast::FastOwnProp::Data { val, .. } if val == array_ctor => {}
+        _ => return None,
+    }
+    let a_spec = vm
+        .roots
+        .atoms
+        .intern_symbol(crate::collections::SYM_SPECIES);
+    let ctor_props = unsafe {
+        (*(vm.heap.ptr_to_raw(vm.roots.intrinsics.array_ctor) as *const ibex_heap::NativeFnCell))
+            .props
+    };
+    if ctor_props.is_null() {
+        return None;
+    }
+    match crate::object_fast::fast_own_prop_desc(vm, Value::from_object(ctor_props), a_spec) {
+        crate::object_fast::FastOwnProp::Accessor { get, .. }
+            if get.is_object()
+                && unsafe {
+                    let h = *(vm.heap.ptr_to_raw(get.as_ptr().unwrap()) as *const CellHeader);
+                    h.kind() == Some(CellKind::NativeFn)
+                        && h.extra == (crate::builtin_ids::BuiltinId::ReturnThisSpecies as u32)
+                } => {}
+        _ => return None,
+    }
+    if length > u32::MAX as u64 {
+        return Some(Err(vm.make_range_error("Invalid array length")));
+    }
+    let arr = match alloc_array(vm, (length as usize).min(64), ElementsKind::HoleyValues) {
+        Ok(a) => a,
+        Err(_) => return Some(Err(vm.make_range_error("Out of memory"))),
+    };
+    if array_set_length(vm, arr, length as u32).is_err() {
+        return Some(Err(vm.make_range_error("Out of memory")));
+    }
+    Some(Ok(Value::from_object(arr)))
+}
+
+pub(crate) enum FastArrayElem {
+    Present(Value),
+    Hole,
+    Slow,
+}
+
+/// Fast single-pass element read for dense `CELL_ARRAY` in higher-order Array methods.
+#[inline]
+pub(crate) fn try_fast_array_elem(vm: &Vm, arr_v: Value, idx: u64) -> FastArrayElem {
+    if !arr_v.is_object() {
+        return FastArrayElem::Slow;
+    }
+    let ptr = arr_v.as_ptr().unwrap();
+    let arr = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell) };
+    if arr.header.kind() != Some(CellKind::Array)
+        || !arr.props.is_null()
+        || (arr.header.meta & ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS) != 0
+    {
+        return FastArrayElem::Slow;
+    }
+    let len = arr.header.extra as u64;
+    if idx >= len || arr.storage.is_null() {
+        if arr.proto == vm.roots.intrinsics.array_proto
+            && vm.state.fast_array_valid_epoch == vm.shapes.proto_epoch
+        {
+            return FastArrayElem::Hole;
+        }
+        return FastArrayElem::Slow;
+    }
+    let i = idx as usize;
+    let st_raw = vm.heap.ptr_to_raw(arr.storage);
+    let ek = arr.header.aux();
+    if ek == ElementsKind::PackedDouble as u16 {
+        let da = unsafe { &*(st_raw as *const DoubleArrayCell) };
+        if i < da.len as usize {
+            let d = unsafe {
+                *(st_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *const f64).add(i)
+            };
+            return FastArrayElem::Present(Value::from_f64(d));
+        }
+    } else if ek == ElementsKind::PackedValues as u16 || ek == ElementsKind::HoleyValues as u16 {
+        let sva = unsafe { &*(st_raw as *const SmallValueArrayCell) };
+        if i < sva.len as usize {
+            let sv = unsafe {
+                *(st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
+                    .add(i)
+            };
+            if sv != SmallValue::EMPTY {
+                return FastArrayElem::Present(vm.unpack_small_value(sv));
+            }
+        }
+    } else {
+        return FastArrayElem::Slow;
+    }
+    if arr.proto == vm.roots.intrinsics.array_proto
+        && vm.state.fast_array_valid_epoch == vm.shapes.proto_epoch
+    {
+        FastArrayElem::Hole
+    } else {
+        FastArrayElem::Slow
+    }
+}
+
+/// Fast `CreateDataPropertyOrThrow(out, idx, val)` for plain extensible `CELL_ARRAY` outputs.
+#[inline]
+pub(crate) fn try_fast_array_write(
+    vm: &mut Vm,
+    out_v: Value,
+    idx: u64,
+    val: Value,
+) -> Result<bool, Value> {
+    if !out_v.is_object() || idx >= u32::MAX as u64 {
+        return Ok(false);
+    }
+    let ptr = out_v.as_ptr().unwrap();
+    let (hdr, proto, props) = unsafe {
+        let a = &*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell);
+        (a.header, a.proto, a.props)
+    };
+    const GUARD: u32 = ibex_heap::FLAG_FROZEN | ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS;
+    if hdr.kind() != Some(CellKind::Array)
+        || !props.is_null()
+        || proto != vm.roots.intrinsics.array_proto
+        || (hdr.meta & GUARD) != 0
+    {
+        return Ok(false);
+    }
+    array_set(vm, ptr, idx as usize, val).map_err(|_| vm.make_range_error("Out of memory"))?;
+    Ok(true)
+}
+
+/// Pre-verify a non-constructor `Closure` callback once before an Array iteration loop.
+#[inline]
+pub(crate) fn resolve_fast_closure(vm: &mut Vm, cb: Value) -> Option<(u32, u32, *const u8)> {
+    if !cb.is_object() {
+        return None;
+    }
+    let ptr = cb.as_ptr().unwrap();
+    let (hdr, mod_id) = unsafe {
+        let cl = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ClosureCell);
+        (cl.header, cl.module_id)
+    };
+    if hdr.kind() != Some(CellKind::Closure) {
+        return None;
+    }
+    let fn_id = hdr.extra;
+    let fn_flags = vm
+        .modules
+        .get(mod_id as usize)
+        .and_then(|m| m.func_metas.get(fn_id as usize))
+        .map_or(0, |fm| fm.flags);
+    if (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
+        return None;
+    }
+    let code_ptr = vm.ensure_verified_in(mod_id, fn_id).ok()?;
+    Some((mod_id, fn_id, code_ptr))
+}
+
+/// Invoke a pre-verified closure (with already-rooted `cb`, `this_arg`, and `args`) or fall back.
+#[inline]
+pub(crate) fn call_iter_cb(
+    vm: &mut Vm,
+    fast: Option<(u32, u32, *const u8)>,
+    cb: Value,
+    this_arg: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    if let Some((mod_id, fn_id, code_ptr)) = fast {
+        return match vm.enter_closure_inner(mod_id, fn_id, code_ptr, cb, this_arg, args, false) {
+            Ok(crate::vm::RunOutcome::Completed(v)) => Ok(v),
+            Ok(crate::vm::RunOutcome::OutOfFuel) => {
+                vm.state.status = crate::abi::DISPATCH_BUDGET;
+                Err(Value::UNDEFINED)
+            }
+            Err(crate::vm::VmError::Thrown(_)) => Err(vm.roots.pending_exception),
+            Err(crate::vm::VmError::BudgetExceeded) => {
+                vm.state.status = crate::abi::DISPATCH_BUDGET;
+                Err(Value::UNDEFINED)
+            }
+            Err(crate::vm::VmError::OutOfMemory) => {
+                vm.state.status = crate::abi::DISPATCH_OOM;
+                Err(Value::UNDEFINED)
+            }
+            Err(e) => Err(vm.make_type_error(&e.to_string())),
+        };
+    }
+    vm.call_value(cb, this_arg, args)
+}

@@ -383,6 +383,7 @@ pub fn restore_snapshot_with_caps(
     vm.roots.bound_preset_bytes =
         crate::aux_budget::bound_callbacks_preset_bytes(&bound_callbacks);
     vm.roots.bound_callbacks = bound_callbacks;
+    vm.invalidate_bound_fn_fast();
     vm.roots.web_slots = web_slots;
     vm.roots.abort_signal_atom = abort_signal_atom;
     vm.sync_kernel_aux_bytes().map_err(|_| VmError::OutOfMemory)?;

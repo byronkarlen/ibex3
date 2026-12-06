@@ -1059,11 +1059,14 @@ fn emit_compact_call_site(
             let _ = writeln!(out, "          }}");
             let _ = writeln!(out, "      }}");
         } else if hint.is_none() && ctx.has_dispatch_leaves {
-            let _ = write!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT) && {prefix}_try_fast_leaf_call(vm, cage, fp, _cv, _tv, {a0}, {a1}, {a2}, &_cret), 0)) {{ --budget; _fl_hit = 1;");
+            let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT), 1)) {{");
+            let _ = writeln!(out, "          uint64_t _fcw; memcpy(&_fcw, cage + (uint32_t)_cv, 8);");
+            let _ = write!(out, "          if (__builtin_expect((uint8_t)_fcw == CELL_CLOSURE && {prefix}_IS_LEAF((uint32_t)(_fcw >> 32)) && {prefix}_try_fast_leaf_call(vm, cage, fp, _cv, _tv, {a0}, {a1}, {a2}, &_cret), 0)) {{ --budget; _fl_hit = 1;");
             emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
             emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
             emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
             let _ = writeln!(out, " }}");
+            let _ = writeln!(out, "      }}");
         }
     }
     // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — arity-specialized inline CapFast/Math leaf on normal functions
@@ -1079,7 +1082,9 @@ fn emit_compact_call_site(
             "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ _is_nat = 1; _fl_hit = ibex_try_call_native_or_cap_fast(vm, cage, _cv, _tv, {arg_ptr}, {argc}u, &_cret); }}"
         );
     }
-    let _ = writeln!(out, "      if (__builtin_expect(!_fl_hit, 0)) {{");
+    let fl_likely = hint.is_some_and(|id| ctx.hints.dispatch_leaf_set.contains(&id));
+    let miss_expect = if fl_likely { 0 } else { 1 };
+    let _ = writeln!(out, "      if (__builtin_expect(!_fl_hit, {miss_expect})) {{");
     if use_inline_leaf {
         let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", arg_exprs.join(", "));
     }
@@ -1171,7 +1176,7 @@ fn emit_call(
             let _ = writeln!(out, "                      default: break;");
             let _ = writeln!(out, "                  }}");
         } else {
-            let _ = writeln!(out, "                  if ({prefix}_dispatch_fast_leaf(vm, cage, _cfid, (uint32_t)_cv, r{this_r}, {a0}, {a1}, {a2}, &_fl_ret)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
+            let _ = writeln!(out, "                  if (__builtin_expect({prefix}_IS_LEAF(_cfid), 0) && {prefix}_dispatch_fast_leaf(vm, cage, _cfid, (uint32_t)_cv, r{this_r}, {a0}, {a1}, {a2}, &_fl_ret)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
         }
         let _ = writeln!(out, "              }}");
         let _ = writeln!(out, "              if (__builtin_expect(!_called, 0)) {{");
@@ -1341,7 +1346,7 @@ fn emit_direct_call(
             let _ = writeln!(out, "                      default: break;");
             let _ = writeln!(out, "                  }}");
         } else {
-            let _ = writeln!(out, "                  if ({prefix}_dispatch_fast_leaf(vm, cage, _cfid, (uint32_t)_cv, _tv, {a0}, {a1}, {a2}, &_fl_ret)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
+            let _ = writeln!(out, "                  if (__builtin_expect({prefix}_IS_LEAF(_cfid), 0) && {prefix}_dispatch_fast_leaf(vm, cage, _cfid, (uint32_t)_cv, _tv, {a0}, {a1}, {a2}, &_fl_ret)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
         }
         let _ = writeln!(out, "              }}");
         let _ = writeln!(out, "              if (__builtin_expect(!_called, 0)) {{");

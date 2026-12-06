@@ -374,6 +374,16 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
 
     let _ = writeln!(
         out,
+        "static __attribute__((always_inline)) inline void {prefix}_fill_undef(uint64_t *dst, uint32_t from, uint32_t to) {{"
+    );
+    let _ = writeln!(out, "    if (from >= to) return;");
+    let _ = writeln!(out, "    uint32_t n = to - from; uint64_t *p = dst + from; uint64_t u = ETAG_UNDEFINED;");
+    let _ = writeln!(out, "    while (n >= 8u) {{ p[0]=u; p[1]=u; p[2]=u; p[3]=u; p[4]=u; p[5]=u; p[6]=u; p[7]=u; p += 8; n -= 8u; __asm__ volatile(\"\" : \"+r\"(p) : : \"memory\"); }}");
+    let _ = writeln!(out, "    switch (n) {{ case 7: p[6]=u; /* fallthrough */ case 6: p[5]=u; /* fallthrough */ case 5: p[4]=u; /* fallthrough */ case 4: p[3]=u; /* fallthrough */ case 3: p[2]=u; /* fallthrough */ case 2: p[1]=u; /* fallthrough */ case 1: p[0]=u; /* fallthrough */ default: break; }}");
+    let _ = writeln!(out, "}}\n");
+
+    let _ = writeln!(
+        out,
         "static __attribute__((noinline, unused)) int32_t {prefix}_compact_call(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, uint64_t tv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret) {{"
     );
     let _ = writeln!(out, "    uint8_t *cage = vm->cage_base;");
@@ -385,7 +395,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "            if (__builtin_expect(cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "                uint32_t cfid = (uint32_t)(cw0 >> 32);");
     if has_dispatch_leaves {
-        let _ = writeln!(out, "                if (__builtin_expect(argc <= 3u && vm->fuel_budget_left > 1u && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u, 1)) {{");
+        let _ = writeln!(out, "                if (__builtin_expect({prefix}_IS_LEAF(cfid) && argc <= 3u && vm->fuel_budget_left > 1u && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u, 0)) {{");
         let _ = writeln!(out, "                    uint64_t a0 = argc >= 1u ? args[0] : ETAG_UNDEFINED, a1 = argc >= 2u ? args[1] : ETAG_UNDEFINED, a2 = argc >= 3u ? args[2] : ETAG_UNDEFINED;");
         let _ = writeln!(out, "                    if ({prefix}_dispatch_fast_leaf(vm, cage, cfid, (uint32_t)cv, tv, a0, a1, a2, out_ret)) {{ vm->fuel_budget_left -= 1u; return DISPATCH_OK; }}");
         let _ = writeln!(out, "                }}");
@@ -404,7 +414,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                        (void)ibex_slow_stack_overflow(vm); return DISPATCH_THROW;");
     let _ = writeln!(out, "                    }}");
     let _ = writeln!(out, "                    for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];");
-    let _ = writeln!(out, "                    for (uint32_t i = argc; i < nregs; i++) nr[i] = ETAG_UNDEFINED;");
+    let _ = writeln!(out, "                    {prefix}_fill_undef(nr, argc, nregs);");
     let _ = writeln!(out, "                    nxt->saved_ip = fm->code + post_pc; nxt->saved_regs = fp->regs; nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "                    nxt->regs = nr; nxt->closure = cv; nxt->this_val = tv;");
     let _ = writeln!(out, "                    uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);");
@@ -463,7 +473,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                                uint64_t emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);");
     let _ = writeln!(out, "                                memcpy(inst, &iw0, 8); memcpy(inst + 8, &iw1, 8); memcpy(inst + 16, &emp2, 8); memcpy(inst + 24, &emp2, 8); memcpy(inst + 32, &emp2, 8); memcpy(inst + 40, &emp2, 8); memcpy(inst + 48, &emp2, 8); memcpy(inst + 56, &emp2, 8);");
     let _ = writeln!(out, "                                for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];");
-    let _ = writeln!(out, "                                for (uint32_t i = argc; i < nregs; i++) nr[i] = ETAG_UNDEFINED;");
+    let _ = writeln!(out, "                                {prefix}_fill_undef(nr, argc, nregs);");
     let _ = writeln!(out, "                                nxt->saved_ip = fm->code + post_pc; nxt->saved_regs = fp->regs; nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "                                nxt->regs = nr; nxt->closure = cv; nxt->this_val = PTAG_OBJECT | (uint64_t)off;");
     let _ = writeln!(out, "                                uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);");

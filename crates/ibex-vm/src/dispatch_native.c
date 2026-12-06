@@ -190,7 +190,7 @@ int ibex_try_call_native_fast(
     } else if (bid == 30u && slow_argc == 1u) {
         if (inline_try_array_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
     } else if (bid == 68u && slow_argc == 1u) {
-        if (inline_try_str_split_1char(vm, cage, slow_this, slow_args[0], out_res)) return 1;
+        if (inline_try_str_split_fast(vm, cage, slow_this, slow_args[0], out_res)) return 1;
     } else if (bid == 82u) {
         /* Number.isFinite(x) inline C fast path */
         uint32_t ok = 0u;
@@ -1005,11 +1005,15 @@ int ibex_try_call_native_fast(
                 }
             }
         }
-    } else if ((bid == 172u || bid == 171u) && vm->fuel_remaining_u64 == UINT64_MAX
-        && (slow_this & PTAG_MASK) == PTAG_OBJECT
-        && slow_argc >= 1u && (slow_args[0] & PTAG_MASK) == PTAG_STRING) {
-        /* RegExp.prototype.test(172) / exec(171) C fast paths (unlimited-fuel only) */
-        const uint8_t *re = cage + (uint32_t)slow_this;
+    } else if ((bid == 172u || bid == 171u || (bid == 174u && vm->regexp_replace_valid_epoch == vm->proto_epoch))
+        && vm->fuel_remaining_u64 == UINT64_MAX && slow_argc >= 1u
+        && ((bid == 174u)
+            ? ((slow_this & PTAG_MASK) == PTAG_STRING && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT)
+            : ((slow_this & PTAG_MASK) == PTAG_OBJECT && (slow_args[0] & PTAG_MASK) == PTAG_STRING))) {
+        /* RegExp.prototype.test(172) / exec(171) / String.prototype.match(174) C fast paths */
+        uint64_t re_v = (bid == 174u) ? slow_args[0] : slow_this;
+        uint64_t str_v = (bid == 174u) ? slow_this : slow_args[0];
+        const uint8_t *re = cage + (uint32_t)re_v;
         uint64_t rhdr; memcpy(&rhdr, re, 8);
         uint32_t rproto, rflags, rli, rprops;
         memcpy(&rproto, re + 8, 4);
@@ -1024,12 +1028,12 @@ int ibex_try_call_native_fast(
             && cid < vm->num_regexp_fast, 1)) {
             const RegExpFastEntry *fe = &vm->regexp_fast[cid];
             if (fe->kind != 0u) {
-                const uint8_t *sc = cage + (uint32_t)slow_args[0];
+                const uint8_t *sc = cage + (uint32_t)str_v;
                 uint32_t smeta; memcpy(&smeta, sc, 4);
                 const uint8_t *sdata; uint32_t slen, sbytes;
                 if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)
                     && (fe->kind == 2u || slen <= 65536u)) {
-                    if (fe->kind == 1u || fe->kind == 6u) {
+                    if (fe->kind == 1u || fe->kind == 6u || fe->kind == 7u) {
                         uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
                         uint32_t bail = fe->aux;
                         int bailed = 0, hit = 0;
@@ -1050,7 +1054,7 @@ int ibex_try_call_native_fast(
                             *out_res = (bid == 172u) ? ETAG_FALSE : ETAG_NULL;
                             return 1;
                         }
-                        if (hit && fe->kind == 1u && bid == 172u) {
+                        if (hit && (fe->kind == 1u || fe->kind == 7u) && bid == 172u) {
                             *out_res = ETAG_TRUE;
                             return 1;
                         }

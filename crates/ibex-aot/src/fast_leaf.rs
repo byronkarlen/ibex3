@@ -683,7 +683,7 @@ pub fn emit_fast_leaf_dispatcher(out: &mut String, prefix: &str, dispatch_leaves
     let _ = writeln!(out, "    const uint8_t *cl = cage + (uint32_t)cv; uint64_t cw0; memcpy(&cw0, cl, 8);");
     let _ = writeln!(out, "    if (__builtin_expect((uint8_t)cw0 != CELL_CLOSURE, 0)) return 0;");
     let _ = writeln!(out, "    uint32_t cl_mod; memcpy(&cl_mod, cl + 20, 4); uint32_t cfid = (uint32_t)(cw0 >> 32);");
-    let _ = writeln!(out, "    if (__builtin_expect(cl_mod != vm->cur_module_id || cfid >= vm->num_funcs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH || fp + 1 >= vm->frames_end || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 24u, 0)) return 0;");
+    let _ = writeln!(out, "    if (__builtin_expect(!{prefix}_IS_LEAF(cfid) || cl_mod != vm->cur_module_id || cfid >= vm->num_funcs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH || fp + 1 >= vm->frames_end || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 24u, 0)) return 0;");
     let _ = writeln!(out, "    return {prefix}_dispatch_fast_leaf(vm, cage, cfid, (uint32_t)cv, tv, a0, a1, a2, out_ret);");
     let _ = writeln!(out, "}}\n");
 }

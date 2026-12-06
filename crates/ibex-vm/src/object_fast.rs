@@ -140,11 +140,32 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
     };
     let a_exec = vm.roots.atoms.intern("exec");
     let a_sym_rep = vm.roots.atoms.intern_symbol(crate::collections::SYM_REPLACE);
-    for (atom, bid) in [(a_exec, BuiltinId::RegExpExec), (a_sym_rep, BuiltinId::RegExpSymbolReplace)] {
+    let a_sym_mat = vm.roots.atoms.intern_symbol(crate::collections::SYM_MATCH);
+    let a_sym_spl = vm.roots.atoms.intern_symbol(crate::collections::SYM_SPLIT);
+    for (atom, bid) in [
+        (a_exec, BuiltinId::RegExpExec),
+        (a_sym_rep, BuiltinId::RegExpSymbolReplace),
+        (a_sym_mat, BuiltinId::RegExpSymbolMatch),
+        (a_sym_spl, BuiltinId::RegExpSymbolSplit),
+    ] {
         let Some(d) = vm.shapes.lookup(rsh, atom) else { return false };
         if (d.attrs & PROP_ACCESSOR) != 0 || !is_nf(vm, read_own_slot(vm, rp, d.slot), bid) {
             return false;
         }
+    }
+    let a_ctor = vm.roots.atoms.intern("constructor");
+    let Some(cd) = vm.shapes.lookup(rsh, a_ctor) else { return false };
+    if (cd.attrs & PROP_ACCESSOR) != 0 {
+        return false;
+    }
+    let ctor_v = read_own_slot(vm, rp, cd.slot);
+    if ctor_v != Value::from_object(vm.roots.intrinsics.regexp_ctor) {
+        return false;
+    }
+    let a_sp = vm.roots.atoms.intern_symbol(crate::collections::SYM_SPECIES);
+    let sp = crate::object::get_prop_by_atom(vm, ctor_v, a_sp);
+    if sp != ctor_v && !sp.is_undefined() {
+        return false;
     }
     for (name, bid) in [
         ("flags", BuiltinId::RegExpFlagsGetter),

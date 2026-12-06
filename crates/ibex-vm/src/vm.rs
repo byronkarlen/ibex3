@@ -244,6 +244,7 @@ pub struct Vm {
     pub console_state: crate::console::ConsoleState,
     /// Bytes currently charged to `Heap::aux_bytes` for kernel vectors outside the GC cage (`T2`).
     pub(crate) kernel_aux_charged_bytes: usize,
+    pub(crate) bound_fn_fast: crate::callbacks::BoundFnFastTable,
 }
 
 impl Vm {
@@ -361,14 +362,12 @@ impl Vm {
             args_cache_epoch: 0,
             args_iter_sv: 0,
             args_callee_sv: 0,
-            args_shapes: [0; 9],
-            pad4: 0,
-            str_append_base: core::ptr::null_mut(),
-            str_append_ext_id: u32::MAX,
-            str_append_ept_handle: 0,
+            args_shapes: [0; 9], pad4: 0,
+            str_append_base: core::ptr::null_mut(), str_append_ext_id: u32::MAX, str_append_ept_handle: 0,
             str_append_used: 0, str_append_cap: 0,
             assign_cache: assign_cache.as_mut_ptr(),
             array_ctor: HeapPtr32::NULL, array_ctor_slot: u32::MAX,
+            bound_fn_fast: core::ptr::null(), num_bound_fn_fast: 0, pad5: 0,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -499,6 +498,7 @@ impl Vm {
             unhandled_rejections_overflow: 0,
             console_state: crate::console::ConsoleState::default(),
             kernel_aux_charged_bytes: 0,
+            bound_fn_fast: crate::callbacks::BoundFnFastTable::default(),
         })
     }
 
@@ -578,6 +578,7 @@ impl Vm {
         }
         self.roots.bound_preset_bytes = self.roots.bound_preset_bytes.saturating_add(preset_bytes);
         self.roots.bound_callbacks.push(cb);
+        self.push_bound_fn_fast();
         if will_grow || preset_bytes > 0 {
             let _ = self.sync_kernel_aux_bytes();
         }
@@ -742,6 +743,7 @@ impl Vm {
         self.state.ept_len = ept_len;
         self.state.arena_ept_len = arena_ept_len;
         self.sync_cap_fast_state();
+        self.sync_bound_fn_fast();
         self.state.global_obj = self.roots.intrinsics.global_obj;
         self.state.object_proto = self.roots.intrinsics.object_proto;
         self.state.array_proto = self.roots.intrinsics.array_proto;

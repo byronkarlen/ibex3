@@ -1187,8 +1187,7 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             let h_t = scope.root(target);
             let h_r = scope.root(recv);
             let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
-            let tv = scope.get(h_t);
-            let rv = scope.get(h_r);
+            let (tv, rv) = (scope.get(h_t), scope.get(h_r));
             if is_proxy(scope.vm_ref(), tv) {
                 return proxy_get(scope.vm(), tv.as_ptr().unwrap(), atom, rv);
             }
@@ -1196,11 +1195,9 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 return get_prop_result(scope.vm(), tv, atom, None);
             }
             let h_cur = scope.root(tv);
-            for _ in 0..64 {
+            for _ in 0..64u32 {
                 let cur = scope.get(h_cur);
-                if !cur.is_object() {
-                    return Ok(Value::UNDEFINED);
-                }
+                if !cur.is_object() { return Ok(Value::UNDEFINED); }
                 if is_proxy(scope.vm_ref(), cur) {
                     let r_live = scope.get(h_r);
                     return proxy_get(scope.vm(), cur.as_ptr().unwrap(), atom, r_live);
@@ -1231,20 +1228,15 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                     let d_live = scope.get(h_d);
                     if has_prop_by_atom(scope.vm_ref(), d_live, a_get) {
                         let g = get_prop_result(scope.vm(), d_live, a_get, None)?;
-                        if g.is_undefined() {
-                            return Ok(Value::UNDEFINED);
-                        }
+                        if g.is_undefined() { return Ok(Value::UNDEFINED); }
                         let r_live = scope.get(h_r);
                         return scope.vm().call_value(g, r_live, &[]);
                     }
                     let d_live = scope.get(h_d);
                     return get_prop_result(scope.vm(), d_live, a_val, None);
                 }
-                let cur = scope.get(h_cur);
-                let next_p = prototype_of(scope.vm_ref(), cur);
-                if next_p.is_null() {
-                    return Ok(Value::UNDEFINED);
-                }
+                let next_p = prototype_of(scope.vm_ref(), scope.get(h_cur));
+                if next_p.is_null() { return Ok(Value::UNDEFINED); }
                 scope.set(h_cur, Value::from_object(next_p));
             }
             Ok(Value::UNDEFINED)

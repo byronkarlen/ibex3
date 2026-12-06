@@ -289,6 +289,8 @@ typedef struct {
     uint32_t pad;
 } PrivBrandEntry;
 
+typedef struct { uint64_t target, this_arg, arg0, arg1; uint32_t tag, pad; } BoundFnFast;
+
 struct VmState {
     void *vm_ptr;
     uint8_t *cage_base;
@@ -385,6 +387,7 @@ struct VmState {
     uint32_t str_append_ext_id, str_append_ept_handle, str_append_used, str_append_cap;
     ObjectAssignEntry *assign_cache;
     uint32_t array_ctor, array_ctor_slot;
+    const BoundFnFast *bound_fn_fast; uint32_t num_bound_fn_fast, pad5;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -399,6 +402,7 @@ _Static_assert(sizeof(RegExpCtorEntry) == 24, "RegExpCtorEntry size mismatch");
 _Static_assert(sizeof(ForInCacheEntry) == 40, "ForInCacheEntry size mismatch");
 _Static_assert(sizeof(ObjectAssignEntry) == 24, "ObjectAssignEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
+_Static_assert(sizeof(BoundFnFast) == 40, "BoundFnFast size mismatch");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(CapFastEntry) == 24, "CapFastEntry size mismatch");
 _Static_assert(sizeof(CapFastArg) == 16, "CapFastArg size mismatch");

@@ -765,39 +765,121 @@ static inline int inline_try_array_ctor_fast(
     return 1;
 }
 
-/* C nursery fast path for 1-char Latin-1 String.prototype.split(sep) (no limit, <= 64 pieces). */
-static inline int inline_try_str_split_1char(
+/* C nursery fast path for Latin-1 String.prototype.split(sep):
+ * - 1-char or 2-char Latin-1 string delimiter (e.g. '.', ' ', '||')
+ * - ClassRun RegExp delimiter (fe->kind == 7u, e.g. /\s+/) when fuel is unlimited and RegExp.prototype is clean.
+ * Handles up to 64 pieces and inputs <= 1024 bytes. */
+static inline int inline_try_str_split_fast(
     VmState *vm,
     uint8_t *cage,
     uint64_t tv,
     uint64_t a0,
     uint64_t *out_res
 ) {
-    if (vm->gc_stress || (tv & PTAG_MASK) != PTAG_STRING || (a0 & PTAG_MASK) != PTAG_STRING) return 0;
-    const uint8_t *sc = cage + (uint32_t)tv, *dc = cage + (uint32_t)a0;
-    uint32_t sm, dm; memcpy(&sm, sc, 4); memcpy(&dm, dc, 4);
-    if (((sm | dm) & FLAG_TWO_BYTE) != 0u) return 0;
-    const uint8_t *sd, *dd; uint32_t su, sb, du, db;
-    if (!str_raw_view(vm, cage, sc, sm, &sd, &su, &sb)) return 0;
-    if (!str_raw_view(vm, cage, dc, dm, &dd, &du, &db)) return 0;
-    if (db != 1u || sb > 1024u) return 0;
-    uint8_t sep = dd[0];
-    uint32_t starts[64], lens[64], count = 0u, cur = 0u;
-    uint32_t str_bytes_need = 0u;
-    for (uint32_t i = 0u; i <= sb; i++) {
-        if (i == sb || sd[i] == sep) {
+    if (vm->gc_stress || (tv & PTAG_MASK) != PTAG_STRING) return 0;
+    const uint8_t *sc = cage + (uint32_t)tv;
+    uint32_t sm; memcpy(&sm, sc, 4);
+    if ((sm & FLAG_TWO_BYTE) != 0u) return 0;
+    const uint8_t *sd; uint32_t su, sb;
+    if (!str_raw_view(vm, cage, sc, sm, &sd, &su, &sb) || sb > 1024u) return 0;
+    uint32_t starts[64], lens[64], count = 0u, str_bytes_need = 0u;
+    if ((a0 & PTAG_MASK) == PTAG_STRING) {
+        const uint8_t *dc = cage + (uint32_t)a0;
+        uint32_t dm; memcpy(&dm, dc, 4);
+        if ((dm & FLAG_TWO_BYTE) != 0u) return 0;
+        const uint8_t *dd; uint32_t du, db;
+        if (!str_raw_view(vm, cage, dc, dm, &dd, &du, &db)) return 0;
+        if (db == 1u) {
+            uint8_t sep = dd[0];
+            uint32_t cur = 0u;
+            for (uint32_t i = 0u; i <= sb; i++) {
+                if (i == sb || sd[i] == sep) {
+                    if (count >= 64u) return 0;
+                    uint32_t plen = i - cur;
+                    starts[count] = cur; lens[count] = plen;
+                    if (!(plen == 1u && sd[cur] < 128u && vm->ascii_chars[sd[cur]] != 0u)) {
+                        str_bytes_need += (16u + plen + 7u) & ~7u;
+                    }
+                    count++;
+                    cur = i + 1u;
+                }
+            }
+        } else if (db == 2u) {
+            uint8_t d0 = dd[0], d1 = dd[1];
+            uint32_t cur = 0u, i = 0u;
+            while (i + 1u < sb) {
+                if (sd[i] == d0 && sd[i + 1u] == d1) {
+                    if (count >= 64u) return 0;
+                    uint32_t plen = i - cur;
+                    starts[count] = cur; lens[count] = plen;
+                    if (!(plen == 1u && sd[cur] < 128u && vm->ascii_chars[sd[cur]] != 0u)) {
+                        str_bytes_need += (16u + plen + 7u) & ~7u;
+                    }
+                    count++;
+                    i += 2u; cur = i;
+                } else {
+                    i++;
+                }
+            }
             if (count >= 64u) return 0;
-            uint32_t plen = i - cur;
-            starts[count] = cur;
-            lens[count] = plen;
-            if (plen == 1u && sd[cur] < 128u && vm->ascii_chars[sd[cur]] != 0u) {
-                /* reuse pre-interned ASCII singleton */
-            } else {
+            uint32_t plen = sb - cur;
+            starts[count] = cur; lens[count] = plen;
+            if (!(plen == 1u && sd[cur] < 128u && vm->ascii_chars[sd[cur]] != 0u)) {
                 str_bytes_need += (16u + plen + 7u) & ~7u;
             }
             count++;
-            cur = i + 1u;
+        } else {
+            return 0;
         }
+    } else if ((a0 & PTAG_MASK) == PTAG_OBJECT
+        && vm->fuel_remaining_u64 == UINT64_MAX
+        && vm->regexp_replace_valid_epoch == vm->proto_epoch) {
+        const uint8_t *re = cage + (uint32_t)a0;
+        uint64_t rhdr; memcpy(&rhdr, re, 8);
+        uint32_t rproto, rflags, rprops;
+        memcpy(&rproto, re + 8, 4); memcpy(&rflags, re + 16, 4); memcpy(&rprops, re + 24, 4);
+        uint32_t cid = (uint32_t)(rhdr >> 32);
+        if (((uint32_t)rhdr & 0xffu) != CELL_REGEXP || rproto != vm->regexp_proto || rprops != 0u
+            || (rflags & (1u | 32u)) != 0u || cid >= vm->num_regexp_fast) return 0;
+        const RegExpFastEntry *fe = &vm->regexp_fast[cid];
+        if (fe->kind != 7u) return 0;
+        uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
+        uint32_t bail = fe->aux;
+        uint32_t cur = 0u, pos = 0u;
+        while (pos < sb) {
+            uint8_t ch = sd[pos];
+            if (ch >= 128u) { if (bail) return 0; pos++; continue; }
+            uint64_t m = (ch < 64u) ? m0 : m1;
+            if ((m >> (ch & 63u)) & 1ull) {
+                if (count >= 64u) return 0;
+                uint32_t plen = pos - cur;
+                starts[count] = cur; lens[count] = plen;
+                if (!(plen == 1u && sd[cur] < 128u && vm->ascii_chars[sd[cur]] != 0u)) {
+                    str_bytes_need += (16u + plen + 7u) & ~7u;
+                }
+                count++;
+                pos++;
+                while (pos < sb) {
+                    uint8_t c2 = sd[pos];
+                    if (c2 >= 128u) { if (bail) return 0; break; }
+                    uint64_t mm = (c2 < 64u) ? m0 : m1;
+                    if (!((mm >> (c2 & 63u)) & 1ull)) break;
+                    pos++;
+                }
+                cur = pos;
+            } else {
+                pos++;
+            }
+        }
+        if (count >= 64u) return 0;
+        uint32_t plen = sb - cur;
+        starts[count] = cur; lens[count] = plen;
+        if (!(plen == 1u && sd[cur] < 128u && vm->ascii_chars[sd[cur]] != 0u)) {
+            str_bytes_need += (16u + plen + 7u) & ~7u;
+        }
+        count++;
+    } else {
+        return 0;
     }
     uint32_t cap = (count < 4u) ? 4u : count;
     uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
@@ -838,6 +920,46 @@ static inline int inline_try_str_split_1char(
     memcpy(ar + 16, &zero, 4); memcpy(ar + 20, &esh, 4);
     *out_res = PTAG_OBJECT | (uint64_t)arr_off;
     return 1;
+}
+
+IBEX_ALWAYS_INLINE int inline_try_call_super_get_proto(
+    const uint8_t *cage,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_val
+) {
+    if (argc != 2u || args[1] != ETAG_UNDEFINED || (args[0] & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *o = cage + (uint32_t)args[0];
+    uint32_t ometa; memcpy(&ometa, o, 4);
+    uint32_t okind = ometa & 0xffu;
+    if (okind == CELL_OBJECT) {
+        uint32_t pr; memcpy(&pr, o + 12, 4);
+        *out_val = (pr == 0u) ? ETAG_NULL : (PTAG_OBJECT | (uint64_t)pr);
+        return 1;
+    }
+    if (okind == CELL_ARRAY || okind == CELL_CLOSURE) {
+        uint32_t pr; memcpy(&pr, o + 8, 4);
+        *out_val = (pr == 0u) ? ETAG_NULL : (PTAG_OBJECT | (uint64_t)pr);
+        return 1;
+    }
+    return 0;
+}
+
+IBEX_ALWAYS_INLINE int inline_try_reflect_get_fast(
+    const VmState *vm,
+    uint8_t *cage,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_val
+) {
+    if (argc < 2u || (args[0] & PTAG_MASK) != PTAG_OBJECT || (args[1] & PTAG_MASK) != PTAG_STRING) return 0;
+    const uint8_t *o = cage + (uint32_t)args[0];
+    uint64_t ohdr; memcpy(&ohdr, o, 8);
+    uint32_t meta = (uint32_t)ohdr;
+    if ((meta & 0xffu) != CELL_OBJECT) return 0;
+    uint32_t sh = (uint32_t)(ohdr >> 32), kp = (uint32_t)args[1];
+    const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, sh, kp);
+    return (be != NULL) ? inline_by_val_get_read(cage, o, meta >> 16, be, out_val) : 0;
 }
 
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */

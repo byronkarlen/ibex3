@@ -852,40 +852,38 @@ pub fn builtin_array_iter(
     if !crate::proxy::is_callable(scope.vm_ref(), scope.get(h_cb)) {
         return Err(scope.vm().make_type_error("callback is not a function"));
     }
+    let cb0 = scope.get(h_cb);
+    let fast_cb = crate::array::resolve_fast_closure(scope.vm(), cb0);
     let h_out = match op {
-        IterOp::Map => {
-            let av = scope.get(h_arr);
-            let out = crate::es2024_wave2::array_species_create(scope.vm(), av, len)?;
-            Some(scope.root(out))
-        }
-        IterOp::Filter => {
-            let av = scope.get(h_arr);
-            let out = crate::es2024_wave2::array_species_create(scope.vm(), av, 0)?;
-            Some(scope.root(out))
-        }
+        IterOp::Map => { let av = scope.get(h_arr); let out = crate::es2024_wave2::array_species_create(scope.vm(), av, len)?; Some(scope.root(out)) }
+        IterOp::Filter => { let av = scope.get(h_arr); let out = crate::es2024_wave2::array_species_create(scope.vm(), av, 0)?; Some(scope.root(out)) }
         _ => None,
     };
     let mut filter_to: u64 = 0;
-    let skip_holes = matches!(
-        op,
-        IterOp::Map | IterOp::Filter | IterOp::ForEach | IterOp::Some | IterOp::Every
-    );
+    let skip_holes = matches!(op, IterOp::Map | IterOp::Filter | IterOp::ForEach | IterOp::Some | IterOp::Every);
     let reverse = matches!(op, IterOp::FindLast | IterOp::FindLastIndex);
     for step in 0..len {
         charge_loop_fuel(scope.vm(), step)?;
         let i = if reverse { len - 1 - step } else { step };
         let mut iter = scope.sub_scope();
         let arr_live = iter.get(h_arr);
-        if skip_holes && !elem_has(iter.vm(), arr_live, i)? {
-            continue;
-        }
-        let arr_live = iter.get(h_arr);
-        let elem = elem_get(iter.vm(), arr_live, i)?;
+        let elem = match crate::array::try_fast_array_elem(iter.vm_ref(), arr_live, i) {
+            crate::array::FastArrayElem::Present(v) => v,
+            crate::array::FastArrayElem::Hole => {
+                if skip_holes { continue; }
+                Value::UNDEFINED
+            }
+            crate::array::FastArrayElem::Slow => {
+                if skip_holes && !elem_has(iter.vm(), arr_live, i)? { continue; }
+                let arr_live = iter.get(h_arr);
+                elem_get(iter.vm(), arr_live, i)?
+            }
+        };
         let h_elem = iter.root(elem);
-        let cb_live = iter.get(h_cb);
-        let this_arg = iter.get(h_this_arg);
-        let arr_live = iter.get(h_arr);
-        let r = iter.vm().call_value(
+        let (cb_live, this_arg, arr_live) = (iter.get(h_cb), iter.get(h_this_arg), iter.get(h_arr));
+        let r = crate::array::call_iter_cb(
+            iter.vm(),
+            fast_cb,
             cb_live,
             this_arg,
             &[elem, Value::from_f64(i as f64), arr_live],
@@ -895,11 +893,15 @@ pub fn builtin_array_iter(
         match op {
             IterOp::Map => {
                 let o = iter.get(h_out.unwrap());
-                crate::es2024_wave2::create_data_property_idx(iter.vm(), o, i, r)?;
+                if !crate::array::try_fast_array_write(iter.vm(), o, i, r)? {
+                    crate::es2024_wave2::create_data_property_idx(iter.vm(), o, i, r)?;
+                }
             }
             IterOp::Filter if truthy => {
                 let o = iter.get(h_out.unwrap());
-                crate::es2024_wave2::create_data_property_idx(iter.vm(), o, filter_to, elem_live)?;
+                if !crate::array::try_fast_array_write(iter.vm(), o, filter_to, elem_live)? {
+                    crate::es2024_wave2::create_data_property_idx(iter.vm(), o, filter_to, elem_live)?;
+                }
                 filter_to += 1;
             }
             IterOp::Some if truthy => return Ok(Value::TRUE),
@@ -941,6 +943,8 @@ pub fn builtin_array_reduce(
     if !crate::proxy::is_callable(scope.vm_ref(), scope.get(h_cb)) {
         return Err(scope.vm().make_type_error("callback is not a function"));
     }
+    let cb0 = scope.get(h_cb);
+    let fast_cb = crate::array::resolve_fast_closure(scope.vm(), cb0);
     let mut k: u64 = if right { len } else { 0 };
     let mut step = 0u64;
     let init_acc = if has_init {
@@ -950,52 +954,44 @@ pub fn builtin_array_reduce(
         while (right && k > 0) || (!right && k < len) {
             charge_loop_fuel(scope.vm(), step)?;
             step += 1;
-            let idx = if right {
-                k -= 1;
-                k
-            } else {
-                let cur = k;
-                k += 1;
-                cur
-            };
+            let idx = if right { k -= 1; k } else { let cur = k; k += 1; cur };
             let arr_live = scope.get(h_arr);
-            if elem_has(scope.vm(), arr_live, idx)? {
-                let arr_live = scope.get(h_arr);
-                found = Some(elem_get(scope.vm(), arr_live, idx)?);
-                break;
+            match crate::array::try_fast_array_elem(scope.vm_ref(), arr_live, idx) {
+                crate::array::FastArrayElem::Present(v) => { found = Some(v); break; }
+                crate::array::FastArrayElem::Hole => {}
+                crate::array::FastArrayElem::Slow => {
+                    if elem_has(scope.vm(), arr_live, idx)? {
+                        let arr_live = scope.get(h_arr);
+                        found = Some(elem_get(scope.vm(), arr_live, idx)?);
+                        break;
+                    }
+                }
             }
         }
         match found {
             Some(v) => v,
-            None => {
-                return Err(scope
-                    .vm()
-                    .make_type_error("Reduce of empty array with no initial value"));
-            }
+            None => return Err(scope.vm().make_type_error("Reduce of empty array with no initial value")),
         }
     };
     let h_acc = scope.root(init_acc);
     while (right && k > 0) || (!right && k < len) {
         charge_loop_fuel(scope.vm(), step)?;
         step += 1;
-        let idx = if right {
-            k -= 1;
-            k
-        } else {
-            let cur = k;
-            k += 1;
-            cur
+        let idx = if right { k -= 1; k } else { let cur = k; k += 1; cur };
+        let arr_live = scope.get(h_arr);
+        let elem = match crate::array::try_fast_array_elem(scope.vm_ref(), arr_live, idx) {
+            crate::array::FastArrayElem::Present(v) => v,
+            crate::array::FastArrayElem::Hole => continue,
+            crate::array::FastArrayElem::Slow => {
+                if !elem_has(scope.vm(), arr_live, idx)? { continue; }
+                let arr_live = scope.get(h_arr);
+                elem_get(scope.vm(), arr_live, idx)?
+            }
         };
-        let arr_live = scope.get(h_arr);
-        if !elem_has(scope.vm(), arr_live, idx)? {
-            continue;
-        }
-        let arr_live = scope.get(h_arr);
-        let elem = elem_get(scope.vm(), arr_live, idx)?;
-        let cb_live = scope.get(h_cb);
-        let acc_live = scope.get(h_acc);
-        let arr_live = scope.get(h_arr);
-        let r = scope.vm().call_value(
+        let (cb_live, acc_live, arr_live) = (scope.get(h_cb), scope.get(h_acc), scope.get(h_arr));
+        let r = crate::array::call_iter_cb(
+            scope.vm(),
+            fast_cb,
             cb_live,
             Value::UNDEFINED,
             &[acc_live, elem, Value::from_f64(idx as f64), arr_live],

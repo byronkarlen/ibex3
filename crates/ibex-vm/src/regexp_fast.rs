@@ -950,6 +950,10 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
         };
     }
 
+    if let FastMatcher::ClassRun { ascii_mask, non_ascii_bail } = &c.fast_matcher {
+        return RegExpFastEntry { mask_lo: ascii_mask[0], mask_hi: ascii_mask[1], kind: 7, aux: u32::from(*non_ascii_bail) };
+    }
+
     // Kind 6: unanchored Latin-1 first-byte mask reject (`js-yaml` control/surrogate, `marked` HTML escape, WAF/bot keyword alternations).
     if let FastMatcher::FirstByteMask {
         ascii_mask,
