@@ -137,11 +137,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
-      - uses: taiki-e/install-action@cargo-fuzz
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "fuzz -> fuzz/target"
+          workspaces: "fuzz -> target"
           key: fuzz-smoke
+
+      - name: Install cargo-fuzz if not cached
+        run: |
+          if ! command -v cargo-fuzz >/dev/null 2>&1; then
+            cargo +nightly install --locked cargo-fuzz
+          fi
+          cargo +nightly fuzz --version
 
       - name: Replay checked-in seeds & run ASan libFuzzer smoke across all 9 targets
         env:

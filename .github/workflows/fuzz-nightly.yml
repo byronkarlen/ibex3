@@ -34,11 +34,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
-      - uses: taiki-e/install-action@cargo-fuzz
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "fuzz -> fuzz/target"
+          workspaces: "fuzz -> target"
           key: fuzz-nightly
+
+      - name: Install cargo-fuzz if not cached
+        run: |
+          if ! command -v cargo-fuzz >/dev/null 2>&1; then
+            cargo +nightly install --locked cargo-fuzz
+          fi
+          cargo +nightly fuzz --version
 
       - name: Restore rolling corpus cache
         uses: actions/cache@v4
