@@ -625,7 +625,11 @@ fn extract_exact_u32(val: Value) -> Option<u32> {
 #[inline]
 fn extract_exact_i53(val: Value) -> Option<i64> {
     let f = val.as_f64()?;
-    if f.is_finite() && f >= -9_007_199_254_740_991.0 && f <= 9_007_199_254_740_991.0 && f.trunc() == f {
+    if f.is_finite()
+        && f >= -9_007_199_254_740_991.0
+        && f <= 9_007_199_254_740_991.0
+        && f.trunc() == f
+    {
         Some(if f == 0.0 { 0 } else { f as i64 })
     } else {
         None
