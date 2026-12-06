@@ -37,29 +37,14 @@ use std::fmt::Write;
 /// safepoint spill bloat and quadratic Clang register-allocator blowups.
 const SCALAR_PROMOTE_MAX_REGS: usize = 48;
 
-/// Clear dead `fp->regs[0..nregs]` slots (not in `keep`) to `ETAG_UNDEFINED` for precise GC.
-/// @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — dead-slot GC root clearing
-pub(crate) fn emit_clear_dead(out: &mut String, regs_var: &str, nregs: usize, keep: RegSet, prefix: &str) {
-    if nregs == 0 {
-        return;
-    }
-    let dead = RegSet::all_below(nregs).difference(keep);
-    let dead_count = dead.len();
-    if dead_count == 0 {
-        return;
-    }
-    if dead_count <= 3 {
-        for r in dead.iter() {
-            let _ = write!(out, "{regs_var}[{r}] = ETAG_UNDEFINED; ");
-        }
-    } else if nregs <= 64 {
-        let w = keep.words()[0];
-        let _ = write!(out, "{prefix}_ool_clear_dead64({regs_var}, {nregs}u, UINT64_C(0x{w:x})); ");
-    } else {
-        let [w0, w1, w2, w3] = keep.words();
-        let _ = write!(out, "{prefix}_ool_clear_dead256({regs_var}, {nregs}u, UINT64_C(0x{w0:x}), UINT64_C(0x{w1:x}), UINT64_C(0x{w2:x}), UINT64_C(0x{w3:x})); ");
-    }
-}
+/// Clear dead `fp->regs[0..nregs]` slots.
+///
+/// NOTE: `fp->regs[0..nregs]` is initialized to valid `Value`s (`args` + `ETAG_UNDEFINED`) on
+/// frame entry, only overwritten with valid NaN-boxed `Value`s, and forwarded in-place by every
+/// GC (identical to the C interpreter `dispatch.c`). No per-safepoint dead-slot zeroing is needed
+/// for GC safety, avoiding hot `ool_clear_dead` overhead and AOT code bloat.
+/// @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — liveness-filtered safepoint spills
+pub(crate) fn emit_clear_dead(_out: &mut String, _regs_var: &str, _nregs: usize, _keep: RegSet, _prefix: &str) {}
 
 pub struct ModuleCallHints<'a> {
     pub compiled_fns: &'a BTreeSet<u32>,
@@ -89,23 +74,13 @@ impl EmitCtx<'_> {
     /// inside a slow path — getters, setters, `valueOf`, Proxy traps — settles exact fuel).
     pub(crate) fn spill(&self, out: &mut String, regs: RegSet, pc: usize) {
         let nregs = self.fa.meta.num_regs as usize;
-        if self.frame_backed {
-            let keep = regs.union(self.fa.live_in_at_pc(pc));
-            if RegSet::all_below(nregs).difference(keep).is_empty() {
-                let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET();");
-            } else {
-                out.push_str("{ ");
-                emit_clear_dead(out, "fp->regs", nregs, keep, self.prefix);
-                let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET(); }}");
-            }
-        } else if nregs == 0 {
+        if self.frame_backed || nregs == 0 {
             let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET();");
         } else {
             out.push_str("{ uint64_t *_sr = fp->regs; ");
             for r in regs.iter() {
                 let _ = write!(out, "_sr[{r}] = r{r}; ");
             }
-            emit_clear_dead(out, "_sr", nregs, regs, self.prefix);
             let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET(); }}");
         }
     }

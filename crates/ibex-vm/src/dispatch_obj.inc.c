@@ -182,7 +182,8 @@
                         goto L_put_by_id_slow;
                     }
                 }
-                uint32_t kind = e->kind_epoch & 0xffu;
+                uint32_t ke = e->kind_epoch;
+                uint32_t kind = ke & 0xffu;
                 uint32_t sl = e->slot;
                 uint32_t aux_u32 = e->aux_u32;
                 uint32_t icap = meta >> 16;
@@ -211,7 +212,7 @@
                             }
                         }
                     }
-                } else if (kind == PIC_ADD_INLINE && __builtin_expect(sl < icap, 1)) {
+                } else if (kind == PIC_ADD_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu) && __builtin_expect(sl < icap, 1)) {
                     uint32_t new_sh = aux_u32;
                     uint32_t sv = pack_sv(vm, fp, &cage, vv);
                     if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }

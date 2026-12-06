@@ -364,21 +364,11 @@ pub(crate) fn parse_descriptor(vm: &mut Vm, desc_root: usize) -> Result<ParsedDe
     Ok(pd)
 }
 
-/// Clear all `PIC_ADD_INLINE` entries across loaded functions (called when an accessor is
-/// installed on a prototype so derived objects cannot bypass the inherited setter via PIC).
+/// Invalidate all `PIC_ADD_INLINE` entries in O(1) by advancing `proto_epoch`
+/// (`PIC_ADD_INLINE` entries pack `proto_epoch` in `kind_epoch >> 8` and are validated on hit).
 pub fn invalidate_add_ics(vm: &mut Vm) {
-    for m in &mut vm.modules {
-        for pic_slice in &mut m.ics_storage {
-            for pic in pic_slice.iter_mut() {
-                for e in &mut pic.entries {
-                    if (e.kind_epoch & 0xff) == crate::abi::PIC_ADD_INLINE {
-                        e.shape_id = 0;
-                        e.kind_epoch = 0;
-                    }
-                }
-            }
-        }
-    }
+    vm.shapes.bump_proto_epoch();
+    vm.sync_epoch_and_caches();
 }
 
 pub(crate) fn add_own_prop_with_attrs(
@@ -452,9 +442,6 @@ pub(crate) fn add_own_prop_with_attrs(
     if is_proto {
         vm.shapes.bump_proto_epoch();
         vm.sync_epoch_and_caches();
-        if (attrs & PROP_ACCESSOR) != 0 {
-            invalidate_add_ics(vm);
-        }
     }
     Ok(())
 }
@@ -832,13 +819,9 @@ pub fn builtin_define_property(
                     vm.shapes.bump_proto_epoch();
                     vm.sync_epoch_and_caches();
                 }
-                if new_is_acc && is_proto {
-                    invalidate_add_ics(vm);
-                }
             } else if is_proto && new_is_acc {
                 vm.shapes.bump_proto_epoch();
                 vm.sync_epoch_and_caches();
-                invalidate_add_ics(vm);
             }
         }
     }

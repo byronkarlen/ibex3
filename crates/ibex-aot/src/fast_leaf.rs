@@ -608,7 +608,7 @@ pub fn emit_fast_leaf_helper(
                 let _ = writeln!(out, "      int _pdone = 0;");
                 let _ = writeln!(out, "      for (int _pk = 0; _pk < 4; _pk++) {{");
                 let _ = writeln!(out, "          if (_ppic->entries[_pk].shape_id == _psh) {{");
-                let _ = writeln!(out, "              uint32_t _pkd = _ppic->entries[_pk].kind_epoch & 0xffu, _psl = _ppic->entries[_pk].slot, _psv;");
+                let _ = writeln!(out, "              uint32_t _pke = _ppic->entries[_pk].kind_epoch, _pkd = _pke & 0xffu, _psl = _ppic->entries[_pk].slot, _psv;");
                 let _ = writeln!(out, "              if (_pkd == PIC_OWN_INLINE || _pkd == PIC_OWN_OVERFLOW) {{");
                 let _ = writeln!(out, "                  uint32_t _rsl = (_pkd == PIC_OWN_INLINE) ? _psl : (_ppic->entries[_pk].aux_u32 + _psl);");
                 let _ = writeln!(out, "                  if (_rsl < _pic_ic) {{");
@@ -620,7 +620,7 @@ pub fn emit_fast_leaf_helper(
                 let _ = writeln!(out, "                      if (!try_pack_sv_fast(vm, cage, r{val}, &_psv)) FL_BAIL();");
                 let _ = writeln!(out, "                      memcpy(cage + _ovf + 16 + (size_t)(_rsl - _pic_ic) * 4u, &_psv, 4); check_write_barrier(vm, cage, _ovf, _psv); _pdone = 1;");
                 let _ = writeln!(out, "                  }}");
-                let _ = writeln!(out, "              }} else if (_pkd == PIC_ADD_INLINE && _psl < _pic_ic) {{");
+                let _ = writeln!(out, "              }} else if (_pkd == PIC_ADD_INLINE && (_pke >> 8) == (vm->proto_epoch & 0x00ffffffu) && _psl < _pic_ic) {{");
                 let _ = writeln!(out, "                  if (!try_pack_sv_fast(vm, cage, r{val}, &_psv)) FL_BAIL();");
                 let _ = writeln!(out, "                  uint32_t _nsh = _ppic->entries[_pk].aux_u32;");
                 let _ = writeln!(out, "                  memcpy(_po + 16 + (size_t)_psl * 4u, &_psv, 4); memcpy(_po + 4, &_nsh, 4); check_write_barrier(vm, cage, _poff, _psv); _pdone = 1;");

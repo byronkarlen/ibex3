@@ -286,6 +286,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 {
                     self.needs_argc = true;
                     self.call_builtin(dst, crate::class::BUILTIN_CALL_ARGC, &[])?;
+                } else if self.try_inline_leaf_call(e, dst)? {
                 } else {
                     self.call(&e.callee, &e.arguments, dst, false, e.optional)?;
                 }

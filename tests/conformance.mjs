@@ -623,6 +623,51 @@ let biFillThrew = false; try { new BigInt64Array(2).fill(0); } catch (e) { biFil
 const fillOk = u32.join(",") === "1,2,0,0,0" && u32b.join(",") === "9,8,0" && biFillThrew;
 
 console.log(cfOk, addOk, megaPutOk, arrAppOk, roIdxThrew, roLenThrew, rep0 === "hello" && rg.lastIndex === 0, symCbThrew, trimOk, kwOk, pxOk, assignOk, protoOk, toStrOk, fillOk);` },
+  { name: 'suite-b-polish-inline-eq-addpic', src: `
+// 1. Pure-leaf FunctionDeclaration inlining + constant folding + side effects + BigInt/valueOf
+const inlineRes = (() => {
+  function rotr(w, s) { return (w << (32 - s)) | (w >>> s); }
+  function chi(a, b, c) { return (a & b) ^ (~a & c); }
+  function add2(a, b) { return a + b; }
+  let side = 0;
+  function bump(v) { side++; return v; }
+  const r1 = rotr(0x12345678, 7) ^ rotr(0x12345678, 18);
+  const r2 = chi(0xf0f0, 0x0ff0, 0x00ff);
+  // Extra args evaluated left-to-right; missing args bind to undefined
+  const r3 = add2(10, 20, bump(99));
+  const r4 = String(add2(5));
+  // valueOf coercion count preserved (rotr reads w twice)
+  let voCalls = 0;
+  const objW = { valueOf() { voCalls++; return 0x100; } };
+  const r5 = rotr(objW, 4);
+  return [r1, r2, r3, side, r4, r5, voCalls].join(',');
+})();
+// Reassigned function must NOT be inlined
+function topLeaf(x) { return x + 1; }
+const beforeTop = topLeaf(5);
+topLeaf = function(x) { return x + 100; };
+const afterTop = topLeaf(5);
+// 2. OP_EQ / OP_NEQ fast paths (null/undefined, strings, objects, NaN, coercions, BigInt)
+const o1 = {}, o2 = {};
+const eqRes = [
+  null == undefined, null != undefined, null == 0, undefined == 0,
+  null == false, undefined == "",
+  typeof "hi" == "string", typeof "hi" != "string",
+  ("he" + "llo") == "hello", ("he" + "llo") != "world",
+  o1 == o1, o1 == o2, o1 != o2,
+  NaN == NaN, NaN != NaN, 0 == -0, "42" == 42, 1n == 1, 2n != 1,
+  ({ valueOf() { return 7; } }) == 7,
+].join(',');
+// 3. PIC_ADD_INLINE epoch invalidation when prototype accessor is installed later
+const baseProto = {};
+function setX(o, v) { o.x = v; }
+const a1 = Object.create(baseProto); setX(a1, 1);
+const a2 = Object.create(baseProto); setX(a2, 2); // warms PIC_ADD_INLINE on empty shape
+let setterHit = 0;
+Object.defineProperty(baseProto, 'x', { set(v) { setterHit += v; }, configurable: true });
+const a3 = Object.create(baseProto); setX(a3, 40);
+const a4 = Object.create(baseProto); setX(a4, 2);
+console.log(inlineRes, beforeTop, afterTop, eqRes, setterHit, Object.prototype.hasOwnProperty.call(a3, 'x'));` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

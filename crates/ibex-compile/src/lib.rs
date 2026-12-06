@@ -16,6 +16,7 @@ mod debug_info;
 pub mod dts;
 mod expr;
 mod facts;
+mod inline;
 mod ir;
 mod jsx_auto;
 pub mod limits;

@@ -188,8 +188,16 @@
     OP_LABEL(OP_EQ, eq) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
         uint32_t r;
-        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+        if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) {
             r = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
+        } else if (a == ETAG_NULL || a == ETAG_UNDEFINED || b == ETAG_NULL || b == ETAG_UNDEFINED) {
+            r = (uint32_t)(((a == ETAG_NULL) | (a == ETAG_UNDEFINED)) & ((b == ETAG_NULL) | (b == ETAG_UNDEFINED)));
+        } else if (a == b && a >= FIRST_TAG_BITS) {
+            r = 1u;
+        } else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) {
+            r = inline_str_strict_eq(vm, cage, a, b);
+        } else if (((a & PTAG_MASK) == PTAG_OBJECT) & ((b & PTAG_MASK) == PTAG_OBJECT)) {
+            r = 0u;
         } else {
             PREP_SLOW(); r = ibex_slow_abstract_eq(vm, a, b); CHECK_SLOW_STATUS();
         }
@@ -199,8 +207,16 @@
     OP_LABEL(OP_NEQ, neq) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
         uint32_t r;
-        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+        if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) {
             r = (uint32_t)(u64_to_f64(a) != u64_to_f64(b));
+        } else if (a == ETAG_NULL || a == ETAG_UNDEFINED || b == ETAG_NULL || b == ETAG_UNDEFINED) {
+            r = (uint32_t)(((a == ETAG_NULL) | (a == ETAG_UNDEFINED)) & ((b == ETAG_NULL) | (b == ETAG_UNDEFINED))) ^ 1u;
+        } else if (a == b && a >= FIRST_TAG_BITS) {
+            r = 0u;
+        } else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) {
+            r = inline_str_strict_eq(vm, cage, a, b) ^ 1u;
+        } else if (((a & PTAG_MASK) == PTAG_OBJECT) & ((b & PTAG_MASK) == PTAG_OBJECT)) {
+            r = 1u;
         } else {
             PREP_SLOW(); r = ibex_slow_abstract_eq(vm, a, b) ^ 1u; CHECK_SLOW_STATUS();
         }

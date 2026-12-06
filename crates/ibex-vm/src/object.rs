@@ -1095,7 +1095,10 @@ pub fn put_prop_with_ic(
                             shape_id,
                             aux_u32: new_shape,
                             slot,
-                            kind_epoch: PicEntry::pack_kind_epoch(PIC_ADD_INLINE, 0),
+                            kind_epoch: PicEntry::pack_kind_epoch(
+                                PIC_ADD_INLINE,
+                                vm.shapes.proto_epoch,
+                            ),
                         },
                     );
                 }

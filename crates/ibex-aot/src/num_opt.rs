@@ -30,7 +30,8 @@ fn transfer_known_num(op: DecodedOp, in_set: RegSet, num_regs: u16) -> RegSet {
         | DecodedOp::LoadI32 { dst, .. }
         | DecodedOp::LoadConstF64 { dst, .. }
         | DecodedOp::AddI8N { dst, .. }
-        | DecodedOp::BitAndI8N { dst, .. } => {
+        | DecodedOp::BitAndI8N { dst, .. }
+        | DecodedOp::UShr { dst, .. } => {
             out.insert(dst);
         }
         DecodedOp::IncAndJLessN { ra, .. } => {
@@ -58,7 +59,6 @@ fn transfer_known_num(op: DecodedOp, in_set: RegSet, num_regs: u16) -> RegSet {
         | DecodedOp::BitXor { dst, a, b }
         | DecodedOp::Shl { dst, a, b }
         | DecodedOp::Shr { dst, a, b }
-        | DecodedOp::UShr { dst, a, b }
             if in_set.contains(a) || in_set.contains(b) =>
         {
             out.insert(dst);
@@ -362,9 +362,15 @@ pub(crate) fn emit_abs_eq(
         let _ = writeln!(out, "    r{dst} = ETAG_BOOL | (uint32_t)(u64_to_f64(r{a}) {cmp} u64_to_f64(r{b}));");
         return;
     }
-    let xor = if negate { " ^ 1u" } else { "" };
-    let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
+    let (same, diff, xor) = if negate { ("0u", "1u", " ^ 1u") } else { ("1u", "0u", "") };
+    let _ = writeln!(out, "    if ((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS)) {{");
     let _ = writeln!(out, "        r{dst} = ETAG_BOOL | (uint32_t)(u64_to_f64(r{a}) {cmp} u64_to_f64(r{b}));");
+    let _ = writeln!(out, "    }} else if (r{a} == ETAG_NULL || r{a} == ETAG_UNDEFINED || r{b} == ETAG_NULL || r{b} == ETAG_UNDEFINED) {{");
+    let _ = writeln!(out, "        uint32_t _nu = (uint32_t)(((r{a} == ETAG_NULL) | (r{a} == ETAG_UNDEFINED)) & ((r{b} == ETAG_NULL) | (r{b} == ETAG_UNDEFINED))); r{dst} = ETAG_BOOL | (_nu{xor});");
+    let _ = writeln!(out, "    }} else if (r{a} == r{b} && r{a} >= FIRST_TAG_BITS) {{ r{dst} = ETAG_BOOL | {same};");
+    let _ = writeln!(out, "    }} else if (((r{a} & PTAG_MASK) == PTAG_STRING) & ((r{b} & PTAG_MASK) == PTAG_STRING)) {{");
+    let _ = writeln!(out, "        r{dst} = ETAG_BOOL | (inline_str_strict_eq(vm, cage, r{a}, r{b}){xor});");
+    let _ = writeln!(out, "    }} else if (((r{a} & PTAG_MASK) == PTAG_OBJECT) & ((r{b} & PTAG_MASK) == PTAG_OBJECT)) {{ r{dst} = ETAG_BOOL | {diff};");
     let _ = write!(out, "    }} else {{ ");
     ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_abstract_eq(vm, r{a}, r{b}){xor};"), &format!("r{dst} = ETAG_BOOL | _r;"));
     let _ = writeln!(out, " }}");
