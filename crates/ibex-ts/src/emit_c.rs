@@ -1,23 +1,28 @@
-//! Fast single-buffer GNU C11 code generator for Ibex TS (`TypedIR -> C11`).
+//! Strict ISO C11 (`-std=c11 -pedantic-errors`) code generator for Ibex TS (`TypedIR -> C11`).
 //!
-//! Enforces `bounds-eliminated` (frontend-emitted pre-loop check + unchecked raw pointer indexing)
-//! and `disjoint-buffers` (pre-loop overlap check + `restrict`-qualified fast loops) directly in
-//! emitted C11, compiled with `-ffp-contract=off -fno-fast-math` for IEEE-exact parity.
+//! Uses Option A explicit `uint32_t` status propagation (`LLP 0017.003`):
+//! - Zero `exit()`, zero `setjmp`/`longjmp`, zero GNU statement expressions, zero global mutable state,
+//! - Flat, `const`-correct exported C11 ABI (`emit_flat_export_sig`) with null/overflow/overlap/slab guards,
+//! - Codegen-enforced `bounds-eliminated` (`T0`) loops with zero per-iteration checks and `restrict` fast paths,
+//! - Compiled with `-ffp-contract=off -fno-fast-math` for IEEE-754 parity.
 //!
-//! @ref LLP 0017#2-codegen-enforced-efficiency-certification---certify — C11 codegen enforcement
+//! @ref LLP 0017.003#2-non-aborting-trap-abi-explicit-iso-c11-status-propagation — Option A C11 codegen
 
 use std::fmt::Write as _;
 
-
-use crate::emit_c_rt::{IBX_KERNEL_H, emit_standalone_main};
+use crate::emit_c_expr::{write_c_byte_string, write_const_table_elems};
+use crate::emit_c_rt::{
+    IBX_KERNEL_H, c_scalar_ty, emit_flat_export_sig, emit_standalone_main,
+};
 use crate::ir::*;
+use crate::trap::{IBX_MAX_RECURSION_DEPTH, compute_recursive_fns, module_needs_init_globals};
 use crate::types::*;
 
 #[derive(Clone, Debug)]
 pub struct CEmitOptions {
     /// Emit standalone `int main(int argc, char **argv)` harness.
     pub emit_main: bool,
-    /// Prefix for exported C/Rust FFI symbols (default: `""` so exported functions keep clean names).
+    /// Prefix for exported C/Rust/Swift/JNI FFI symbols (default: `""` -> `ibx_` prefix).
     pub symbol_prefix: String,
     /// Enable `-O1` fast compile vs `-O3 -ffp-contract=off -fno-fast-math`.
     pub fast_build: bool,
@@ -36,34 +41,87 @@ impl Default for CEmitOptions {
     }
 }
 
-/// Emit a complete standalone or FFI-ready GNU C11 translation unit from `TypedIR`.
+/// Emit a complete standalone or embeddable strict ISO C11 translation unit from `TypedIR`.
 pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
+    let recursive_fns = compute_recursive_fns(module);
     let mut out = String::with_capacity(module.functions.len() * 1024 + 8192);
     out.push_str(IBX_KERNEL_H);
+    if !opts.emit_main && module_uses_print(module) {
+        out.push_str("#include <stdio.h>\n");
+    }
     out.push('\n');
 
     emit_type_defs(module, &mut out);
     emit_globals(module, &mut out);
-    emit_fn_prototypes(module, opts, &mut out);
+    emit_fn_prototypes(module, opts, &recursive_fns, &mut out);
 
     for func in &module.functions {
         let mut fe = FnCEmitter {
             module,
             func,
             opts,
+            recursive_fns: &recursive_fns,
             out: &mut out,
             indent: 1,
             ptr_aliases: Vec::new(),
             slab_aliases: Vec::new(),
             tmp_counter: 0,
         };
-        fe.emit_fn();
+        fe.emit_impl_fn();
+        if func.exported {
+            fe.emit_export_wrapper();
+        }
     }
 
     if opts.emit_main {
-        emit_standalone_main(module, opts, &mut out);
+        emit_standalone_main(module, opts, &recursive_fns, &mut out);
     }
     out
+}
+
+fn module_uses_print(module: &Module) -> bool {
+    module.functions.iter().any(|f| stmts_use_print(&f.body))
+}
+
+fn stmts_use_print(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Print { .. } => return true,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_use_print(then_body) || stmts_use_print(else_body) {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if stmts_use_print(body) {
+                    return true;
+                }
+            }
+            Stmt::ForCounted(cf) => {
+                if stmts_use_print(&cf.body) {
+                    return true;
+                }
+            }
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                if arms.iter().any(|a| stmts_use_print(&a.body)) || stmts_use_print(default_body) {
+                    return true;
+                }
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } if arms.iter().any(|(_, b)| stmts_use_print(b)) || stmts_use_print(default_body) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 pub(crate) fn write_c_type(types: &TypeArena, ty: Ty, out: &mut String) {
@@ -103,7 +161,6 @@ pub(crate) fn c_type(types: &TypeArena, ty: Ty) -> String {
 }
 
 fn emit_type_defs(module: &Module, out: &mut String) {
-    // Emit structs in topological order (simple iterative pass for nested structs).
     let mut emitted_s = vec![false; module.types.structs.len()];
     let mut emitted_u = vec![false; module.types.unions.len()];
     let total = emitted_s.len() + emitted_u.len();
@@ -121,18 +178,12 @@ fn emit_type_defs(module: &Module, out: &mut String) {
             if ready {
                 let _ = writeln!(out, "typedef struct {{");
                 if s.fields.is_empty() {
-                    let _ = writeln!(out, "    uint8_t _empty;");
-                } else {
-                    for f in &s.fields {
-                        let _ = writeln!(out, "    {} f_{};", c_type(&module.types, f.ty), f.name);
-                    }
+                    let _ = writeln!(out, "    uint8_t dummy;");
                 }
-                let _ = writeln!(out, "}} IbxS_{};", s.name);
-                let _ = writeln!(
-                    out,
-                    "_Static_assert(sizeof(IbxS_{}) == {}u, \"struct layout mismatch\");\n",
-                    s.name, s.c_size
-                );
+                for f in &s.fields {
+                    let _ = writeln!(out, "    {} f_{};", c_type(&module.types, f.ty), f.name);
+                }
+                let _ = writeln!(out, "}} IbxS_{};\n", s.name);
                 emitted_s[idx] = true;
                 progress = true;
             }
@@ -161,7 +212,7 @@ fn emit_type_defs(module: &Module, out: &mut String) {
         }
     }
 
-    // Emit contiguous ValueArray<T> containers for every struct and discriminated union.
+    // ValueArray<T> definitions + non-aborting status-returning helpers (standalone CLI only).
     for s in &module.types.structs {
         let name = &s.name;
         let _ = writeln!(
@@ -170,11 +221,11 @@ fn emit_type_defs(module: &Module, out: &mut String) {
         );
         let _ = writeln!(
             out,
-            "static inline IbxVA_{name} ibx_new_va_{name}(int32_t cap) {{\n    if (cap < 0) ibx_trap(\"negative ValueArray cap\");\n    uint32_t c = cap > 0 ? (uint32_t)cap : 0u;\n    IbxS_{name} *p = c ? (IbxS_{name} *)malloc((size_t)c * sizeof(IbxS_{name})) : NULL;\n    if (c && !p) ibx_trap(\"oom\");\n    return (IbxVA_{name}){{ p, 0u, c }};\n}}"
+            "IBX_INLINE uint32_t ibx_new_va_{name}(int32_t cap, IbxVA_{name} *out, const char **ibx_msg) {{\n    if (cap < 0) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"negative ValueArray cap\");\n    uint32_t c = cap > 0 ? (uint32_t)cap : 0u;\n    if ((uint64_t)c > (uint64_t)SIZE_MAX / sizeof(IbxS_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    IbxS_{name} *p = c ? (IbxS_{name} *)malloc((size_t)c * sizeof(IbxS_{name})) : NULL;\n    if (c && !p) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    *out = (IbxVA_{name}){{ p, 0u, c }};\n    return IBX_OK;\n}}"
         );
         let _ = writeln!(
             out,
-            "static inline uint32_t ibx_push_va_{name}(IbxVA_{name} *a, IbxS_{name} v) {{\n    if (a->len >= a->cap) {{\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        IbxS_{name} *np = (IbxS_{name} *)realloc(a->ptr, (size_t)nc * sizeof(IbxS_{name}));\n        if (!np) ibx_trap(\"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    return a->len;\n}}\n"
+            "IBX_INLINE uint32_t ibx_push_va_{name}(IbxVA_{name} *a, IbxS_{name} v, uint32_t *out, const char **ibx_msg) {{\n    if (a->len >= a->cap) {{\n        if (a->cap > 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        if ((uint64_t)nc > (uint64_t)SIZE_MAX / sizeof(IbxS_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        IbxS_{name} *np = (IbxS_{name} *)realloc(a->ptr, (size_t)nc * sizeof(IbxS_{name}));\n        if (!np) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    *out = a->len;\n    return IBX_OK;\n}}\n"
         );
     }
     for u in &module.types.unions {
@@ -185,65 +236,72 @@ fn emit_type_defs(module: &Module, out: &mut String) {
         );
         let _ = writeln!(
             out,
-            "static inline IbxVA_U_{name} ibx_new_va_u_{name}(int32_t cap) {{\n    if (cap < 0) ibx_trap(\"negative ValueArray cap\");\n    uint32_t c = cap > 0 ? (uint32_t)cap : 0u;\n    IbxU_{name} *p = c ? (IbxU_{name} *)malloc((size_t)c * sizeof(IbxU_{name})) : NULL;\n    if (c && !p) ibx_trap(\"oom\");\n    return (IbxVA_U_{name}){{ p, 0u, c }};\n}}"
+            "IBX_INLINE uint32_t ibx_new_va_u_{name}(int32_t cap, IbxVA_U_{name} *out, const char **ibx_msg) {{\n    if (cap < 0) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"negative ValueArray cap\");\n    uint32_t c = cap > 0 ? (uint32_t)cap : 0u;\n    if ((uint64_t)c > (uint64_t)SIZE_MAX / sizeof(IbxU_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    IbxU_{name} *p = c ? (IbxU_{name} *)malloc((size_t)c * sizeof(IbxU_{name})) : NULL;\n    if (c && !p) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    *out = (IbxVA_U_{name}){{ p, 0u, c }};\n    return IBX_OK;\n}}"
         );
         let _ = writeln!(
             out,
-            "static inline uint32_t ibx_push_va_u_{name}(IbxVA_U_{name} *a, IbxU_{name} v) {{\n    if (a->len >= a->cap) {{\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        IbxU_{name} *np = (IbxU_{name} *)realloc(a->ptr, (size_t)nc * sizeof(IbxU_{name}));\n        if (!np) ibx_trap(\"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    return a->len;\n}}\n"
+            "IBX_INLINE uint32_t ibx_push_va_u_{name}(IbxVA_U_{name} *a, IbxU_{name} v, uint32_t *out, const char **ibx_msg) {{\n    if (a->len >= a->cap) {{\n        if (a->cap > 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        if ((uint64_t)nc > (uint64_t)SIZE_MAX / sizeof(IbxU_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        IbxU_{name} *np = (IbxU_{name} *)realloc(a->ptr, (size_t)nc * sizeof(IbxU_{name}));\n        if (!np) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    *out = a->len;\n    return IBX_OK;\n}}\n"
         );
     }
 }
 
 fn emit_globals(module: &Module, out: &mut String) {
+    if module.globals.is_empty() {
+        return;
+    }
     for g in &module.globals {
         match &g.init.kind {
             ExprKind::ConstTable(data) => {
                 let kind = data.ta_kind();
-                let (c_elem, arr_ty, len) = (
-                    kind.c_elem(),
-                    kind.c_arr_type(),
-                    match data {
-                        ConstTableData::F64(v) => v.len(),
-                        ConstTableData::F32(v) => v.len(),
-                        ConstTableData::I32(v) => v.len(),
-                        ConstTableData::U32(v) => v.len(),
-                        ConstTableData::U8(v) => v.len(),
-                    },
-                );
-                let _ = write!(out, "static {c_elem} g_tbl_{}[{}] = {{ ", g.name, len.max(1));
-                crate::emit_c_expr::write_const_table_elems(data, out);
+                let len = match data {
+                    ConstTableData::F64(v) => v.len(),
+                    ConstTableData::F32(v) => v.len(),
+                    ConstTableData::I32(v) => v.len(),
+                    ConstTableData::U32(v) => v.len(),
+                    ConstTableData::U8(v) => v.len(),
+                };
+                let _ = write!(out, "static {} g_{}_data[] = {{ ", kind.c_elem(), g.name);
+                write_const_table_elems(data, out);
                 let _ = writeln!(out, " }};");
                 let _ = writeln!(
                     out,
-                    "static {arr_ty} g_{} = {{ g_tbl_{}, {len}u }};",
-                    g.name, g.name
+                    "IBX_CONST {} g_{} = {{ g_{}_data, {}u }};",
+                    kind.c_arr_type(),
+                    g.name,
+                    g.name,
+                    len
                 );
             }
             ExprKind::BytesLit(bytes) => {
-                let _ = write!(out, "static IbxBytesView g_{} = {{ (const uint8_t *)", g.name);
-                crate::emit_c_expr::write_c_byte_string(bytes, out);
+                let _ = write!(out, "IBX_CONST IbxBytesView g_{} = {{ (const uint8_t *)", g.name);
+                write_c_byte_string(bytes, out);
                 let _ = writeln!(out, ", {}u }};", bytes.len());
             }
-            ExprKind::LitI32(v) => {
+            ExprKind::LitI32(v) if g.is_const => {
                 if *v == i32::MIN {
-                    let _ = writeln!(out, "static int32_t g_{} = (-2147483647 - 1);", g.name);
+                    let _ = writeln!(out, "IBX_CONST int32_t g_{} = (-2147483647 - 1);", g.name);
                 } else {
-                    let _ = writeln!(out, "static int32_t g_{} = {v};", g.name);
+                    let _ = writeln!(out, "IBX_CONST int32_t g_{} = {v};", g.name);
                 }
             }
-            ExprKind::LitU32(v) => {
-                let _ = writeln!(out, "static uint32_t g_{} = {v}u;", g.name);
+            ExprKind::LitU32(v) if g.is_const => {
+                let _ = writeln!(out, "IBX_CONST uint32_t g_{} = {v}u;", g.name);
             }
-            ExprKind::LitF64(v) if v.is_finite() => {
+            ExprKind::LitF64(v) if g.is_const && v.is_finite() => {
                 let s = format!("{v:?}");
                 if s.contains('.') || s.contains('e') || s.contains('E') {
-                    let _ = writeln!(out, "static double g_{} = {s};", g.name);
+                    let _ = writeln!(out, "IBX_CONST double g_{} = {s};", g.name);
                 } else {
-                    let _ = writeln!(out, "static double g_{} = {s}.0;", g.name);
+                    let _ = writeln!(out, "IBX_CONST double g_{} = {s}.0;", g.name);
                 }
             }
-            ExprKind::LitBool(b) => {
-                let _ = writeln!(out, "static uint8_t g_{} = {}u;", g.name, u8::from(*b));
+            ExprKind::LitBool(b) if g.is_const => {
+                let _ = writeln!(
+                    out,
+                    "IBX_CONST uint8_t g_{} = {}u;",
+                    g.name,
+                    if *b { 1 } else { 0 }
+                );
             }
             _ => {
                 let _ = writeln!(out, "static {} g_{};", c_type(&module.types, g.ty), g.name);
@@ -258,93 +316,133 @@ pub(crate) fn c_fn_symbol(f: &Function, prefix: &str) -> String {
         let p = if prefix.is_empty() { "ibx_" } else { prefix };
         format!("{p}{}", f.name)
     } else {
-        format!("fn_{}_{}", f.id.0, f.name)
+        format!("ibx_impl_{}_{}", f.id.0, f.name)
     }
 }
 
-pub(crate) fn emit_fn_signature(module: &Module, f: &Function, prefix: &str, out: &mut String) {
-    let linkage = if f.exported { "" } else { "static inline " };
-    let sym = c_fn_symbol(f, prefix);
-    out.push_str(linkage);
-    write_c_type(&module.types, f.ret_ty, out);
-    let _ = write!(out, " {sym}(");
-    if f.params.is_empty() {
-        out.push_str("void");
-    } else {
-        for (idx, &pid) in f.params.iter().enumerate() {
-            if idx > 0 {
-                out.push_str(", ");
-            }
-            let p = &f.locals[pid.0 as usize];
-            write_c_type(&module.types, p.ty, out);
-            let _ = write!(out, " l_{}", pid.0);
+pub(crate) fn c_impl_symbol(f: &Function) -> String {
+    format!("ibx_impl_{}_{}", f.id.0, f.name)
+}
+
+fn emit_impl_signature(
+    module: &Module,
+    f: &Function,
+    is_recursive: bool,
+    out: &mut String,
+) {
+    let sym = c_impl_symbol(f);
+    let _ = write!(out, "IBX_FN uint32_t {sym}(");
+    let mut first = true;
+    for &pid in &f.params {
+        if !first {
+            out.push_str(", ");
         }
+        first = false;
+        let p = &f.locals[pid.0 as usize];
+        write_c_type(&module.types, p.ty, out);
+        let _ = write!(out, " l_{}", pid.0);
     }
-    out.push(')');
+    if is_recursive {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        out.push_str("uint32_t ibx_depth");
+    }
+    if !matches!(f.ret_ty, Ty::Void | Ty::Error) {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        write_c_type(&module.types, f.ret_ty, out);
+        out.push_str(" *ibx_out");
+    }
+    if !first {
+        out.push_str(", ");
+    }
+    out.push_str("const char **ibx_msg)");
 }
 
-fn emit_fn_prototypes(module: &Module, opts: &CEmitOptions, out: &mut String) {
+fn emit_fn_prototypes(
+    module: &Module,
+    opts: &CEmitOptions,
+    recursive_fns: &[bool],
+    out: &mut String,
+) {
     for f in &module.functions {
-        emit_fn_signature(module, f, &opts.symbol_prefix, out);
+        let is_rec = recursive_fns.get(f.id.0 as usize).copied().unwrap_or(false);
+        emit_impl_signature(module, f, is_rec, out);
         out.push_str(";\n");
+    }
+    for f in &module.functions {
+        if f.exported {
+            emit_flat_export_sig(f, &opts.symbol_prefix, false, out);
+            out.push_str(";\n");
+        }
     }
     out.push('\n');
 
-    // Emit global initializer function after prototypes so globals can call helper functions!
-    let _ = writeln!(out, "void {}ibx_init_globals(void) {{", opts.symbol_prefix);
-    let dummy_fn = Function {
-        id: FnId(0),
-        name: "ibx_init_globals".into(),
-        sym: SymId(0),
-        exported: false,
-        params: Vec::new(),
-        ret_ty: Ty::Void,
-        locals: Vec::new(),
-        body: Vec::new(),
-        req: CertReq::default(),
-        entry_exclusivity_pairs: Vec::new(),
-        written_params: Vec::new(),
-        span: 0,
-    };
-    let mut fe = FnCEmitter {
-        module,
-        func: &dummy_fn,
-        opts,
-        out,
-        indent: 1,
-        ptr_aliases: Vec::new(),
-        slab_aliases: Vec::new(),
-        tmp_counter: 0,
-    };
-    for g in &module.globals {
-        if matches!(
-            g.init.kind,
-            ExprKind::ConstTable(_)
-                | ExprKind::BytesLit(_)
-                | ExprKind::LitI32(_)
-                | ExprKind::LitU32(_)
-                | ExprKind::LitBool(_)
-        ) || matches!(g.init.kind, ExprKind::LitF64(v) if v.is_finite())
-        {
-            continue;
+    if module_needs_init_globals(module) {
+        let pfx = if opts.symbol_prefix.is_empty() {
+            "ibx_"
+        } else {
+            &opts.symbol_prefix
+        };
+        let _ = writeln!(out, "uint32_t {pfx}init_globals(const char **ibx_msg) {{");
+        out.push_str("    (void)ibx_msg;\n");
+        let dummy_fn = Function {
+            id: FnId(0),
+            name: "init_globals".into(),
+            sym: SymId(0),
+            exported: false,
+            params: Vec::new(),
+            ret_ty: Ty::Void,
+            locals: Vec::new(),
+            body: Vec::new(),
+            req: CertReq::default(),
+            entry_exclusivity_pairs: Vec::new(),
+            written_params: Vec::new(),
+            span: 0,
+        };
+        let mut fe = FnCEmitter {
+            module,
+            func: &dummy_fn,
+            opts,
+            recursive_fns,
+            out,
+            indent: 1,
+            ptr_aliases: Vec::new(),
+            slab_aliases: Vec::new(),
+            tmp_counter: 0,
+        };
+        for g in &module.globals {
+            if matches!(
+                g.init.kind,
+                ExprKind::ConstTable(_)
+                    | ExprKind::BytesLit(_)
+                    | ExprKind::LitI32(_)
+                    | ExprKind::LitU32(_)
+                    | ExprKind::LitBool(_)
+            ) || matches!(g.init.kind, ExprKind::LitF64(v) if v.is_finite())
+            {
+                continue;
+            }
+            let val = fe.eval_expr(&g.init);
+            fe.write_indent();
+            let _ = writeln!(fe.out, "g_{} = {val};", g.name);
         }
-        fe.write_indent();
-        let _ = write!(fe.out, "g_{} = ", g.name);
-        fe.emit_expr(&g.init);
-        fe.out.push_str(";\n");
+        fe.out.push_str("    return IBX_OK;\n}\n\n");
     }
-    fe.out.push_str("}\n\n");
 }
 
 pub(crate) struct FnCEmitter<'a> {
     pub(crate) module: &'a Module,
     pub(crate) func: &'a Function,
     pub(crate) opts: &'a CEmitOptions,
+    pub(crate) recursive_fns: &'a [bool],
     pub(crate) out: &'a mut String,
     pub(crate) indent: usize,
-    /// Active raw pointer variable name (often `restrict`-qualified) for hoisted buffers in loops.
     pub(crate) ptr_aliases: Vec<(BufRef, String)>,
-    /// Active cached `(rows_ptr, dir_ptr, pool_ptr, pool_len)` variable names for hoisted `SlabView`s.
     pub(crate) slab_aliases: Vec<(BufRef, String, String, String, String)>,
     pub(crate) tmp_counter: u32,
 }
@@ -366,75 +464,246 @@ impl<'a> FnCEmitter<'a> {
             .map(|(_, r, d, p, pl)| (r.as_str(), d.as_str(), p.as_str(), pl.as_str()))
     }
 
-    fn write_indent(&mut self) {
+    pub(crate) fn write_indent(&mut self) {
         for _ in 0..self.indent {
             self.out.push_str("    ");
         }
     }
 
-    fn fresh(&mut self, prefix: &str) -> String {
+    pub(crate) fn fresh(&mut self, prefix: &str) -> String {
         self.tmp_counter += 1;
-        format!("_{prefix}_{}", self.tmp_counter)
+        format!("ibx_t_{prefix}_{}", self.tmp_counter)
     }
 
-    fn emit_fn(&mut self) {
-        emit_fn_signature(self.module, self.func, &self.opts.symbol_prefix, self.out);
+    pub(crate) fn is_fn_recursive(&self, id: FnId) -> bool {
+        self.recursive_fns
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn emit_impl_fn(&mut self) {
+        let is_rec = self.is_fn_recursive(self.func.id);
+        emit_impl_signature(self.module, self.func, is_rec, self.out);
         self.out.push_str(" {\n");
-        // Entry-checked `&mut` buffer exclusivity (LLP 0017.001 §2.2): traps identically in C11 & JS
-        // on any byte-range overlap between a mutable buffer parameter and any other buffer parameter.
+        self.out.push_str("    (void)ibx_msg;\n");
+        if is_rec {
+            let _ = writeln!(
+                self.out,
+                "    if (ibx_depth >= {IBX_MAX_RECURSION_DEPTH}u) IBX_RET_TRAP(IBX_TRAP_STACK, \"stack depth exceeded\");"
+            );
+        }
+        // Enforce `&mut` entry exclusivity on internal calls to exported functions too (matches JS!).
         for &(a, b) in &self.func.entry_exclusivity_pairs {
-            self.emit_byte_exclusivity_guard(a, b);
+            self.emit_impl_disjoint_guard(a, b);
         }
         self.emit_stmts(&self.func.body);
+        if !matches!(self.func.body.last(), Some(Stmt::Return { .. })) {
+            self.out.push_str("    return IBX_OK;\n");
+        }
         self.out.push_str("}\n\n");
     }
 
-    fn emit_byte_exclusivity_guard(&mut self, a: LocalId, b: LocalId) {
+    fn emit_impl_disjoint_guard(&mut self, a: LocalId, b: LocalId) {
         let a_ty = self.func.locals[a.0 as usize].ty;
         let b_ty = self.func.locals[b.0 as usize].ty;
         let ae = format!("l_{}", a.0);
         let be = format!("l_{}", b.0);
-        let (as0, ae0) = buf_byte_range(a_ty, &ae);
-        let (bs0, be0) = buf_byte_range(b_ty, &be);
-        self.write_indent();
+        let (ap, ab) = impl_buf_ptr_bytes(a_ty, &ae);
+        let (bp, bb) = impl_buf_ptr_bytes(b_ty, &be);
+        let st = self.fresh("st");
         let _ = writeln!(
             self.out,
-            "if ((uintptr_t)({as0}) < (uintptr_t)({be0}) && (uintptr_t)({bs0}) < (uintptr_t)({ae0})) ibx_trap(\"aliased mutable buffer\");"
+            "    {{ uint32_t {st} = ibx_check_disjoint({ap}, {ab}, {bp}, {bb}, ibx_msg); if ({st} != IBX_OK) return {st}; }}"
         );
         if matches!(b_ty, Ty::SlabView(_)) {
-            self.write_indent();
             let _ = writeln!(
                 self.out,
-                "if ((uintptr_t)({as0}) < (uintptr_t)({be}.dir + (size_t){be}.len * 24u) && (uintptr_t)({be}.dir) < (uintptr_t)({ae0})) ibx_trap(\"aliased mutable buffer\");"
+                "    {{ uint32_t {st} = ibx_check_disjoint({ap}, {ab}, {be}.dir, (uint64_t){be}.len * 24u, ibx_msg); if ({st} != IBX_OK) return {st}; }}"
             );
-            self.write_indent();
             let _ = writeln!(
                 self.out,
-                "if ((uintptr_t)({as0}) < (uintptr_t)({be}.pool + (size_t){be}.pool_len) && (uintptr_t)({be}.pool) < (uintptr_t)({ae0})) ibx_trap(\"aliased mutable buffer\");"
+                "    {{ uint32_t {st} = ibx_check_disjoint({ap}, {ab}, {be}.pool, (uint64_t){be}.pool_len, ibx_msg); if ({st} != IBX_OK) return {st}; }}"
             );
         }
         if matches!(a_ty, Ty::SlabView(_)) {
-            self.write_indent();
             let _ = writeln!(
                 self.out,
-                "if ((uintptr_t)({ae}.dir) < (uintptr_t)({be0}) && (uintptr_t)({bs0}) < (uintptr_t)({ae}.dir + (size_t){ae}.len * 24u)) ibx_trap(\"aliased mutable buffer\");"
+                "    {{ uint32_t {st} = ibx_check_disjoint({ae}.dir, (uint64_t){ae}.len * 24u, {bp}, {bb}, ibx_msg); if ({st} != IBX_OK) return {st}; }}"
             );
-            self.write_indent();
             let _ = writeln!(
                 self.out,
-                "if ((uintptr_t)({ae}.pool) < (uintptr_t)({be0}) && (uintptr_t)({bs0}) < (uintptr_t)({ae}.pool + (size_t){ae}.pool_len)) ibx_trap(\"aliased mutable buffer\");"
+                "    {{ uint32_t {st} = ibx_check_disjoint({ae}.pool, (uint64_t){ae}.pool_len, {bp}, {bb}, ibx_msg); if ({st} != IBX_OK) return {st}; }}"
             );
         }
     }
 
-    fn buf_c_expr(&self, b: BufRef) -> String {
+    /// Emit the flat public C11 export wrapper (`LLP 0017.003 §2.4`):
+    /// validates `out_result`, buffer null/overflow, `SlabView` headers, entry exclusivity
+    /// (including `SlabView` full raw range and output-slot disjointness), calls `ibx_impl_*`,
+    /// and writes `*out_result` ONLY upon `IBX_OK`.
+    fn emit_export_wrapper(&mut self) {
+        let f = self.func;
+        emit_flat_export_sig(f, &self.opts.symbol_prefix, false, self.out);
+        self.out.push_str(" {\n");
+        let has_ret = !matches!(f.ret_ty, Ty::Void | Ty::Error);
+        self.out.push_str("    const char *ibx_err = NULL;\n");
+        self.out.push_str("    uint32_t ibx_st = IBX_OK;\n");
+        self.out.push_str("    (void)ibx_err;\n");
+        self.out.push_str("    (void)ibx_st;\n");
+
+        if has_ret {
+            self.out.push_str("    if (!out_result) {\n");
+            self.out.push_str("        if (out_trap_msg) { *out_trap_msg = \"null out_result\"; }\n");
+            self.out.push_str("        return IBX_TRAP_OTHER;\n");
+            self.out.push_str("    }\n");
+            // Ensure out_result and out_trap_msg do not overlap each other (pass NULL msg ptr so *out_result is untouched).
+            self.out.push_str("    if (out_trap_msg) {\n");
+            self.out.push_str("        ibx_st = ibx_check_disjoint(out_result, sizeof(*out_result), out_trap_msg, sizeof(*out_trap_msg), NULL);\n");
+            self.out.push_str("        if (ibx_st != IBX_OK) { return ibx_st; }\n");
+            self.out.push_str("    }\n");
+        }
+
+        // Validate every buffer parameter & construct internal views/slabs.
+        let mut impl_args = Vec::with_capacity(f.params.len() + 3);
+        let mut buf_ranges: Vec<(usize, String, u32, bool)> = Vec::new();
+        for (idx, &pid) in f.params.iter().enumerate() {
+            let p = &f.locals[pid.0 as usize];
+            let is_written = f.written_params.get(idx).copied().unwrap_or(false);
+            match p.ty {
+                Ty::Bool | Ty::I32 | Ty::U32 | Ty::F64 => {
+                    impl_args.push(format!("p_{idx}"));
+                }
+                Ty::TypedArray(k) => {
+                    let es = k.elem_size();
+                    let cname = k.c_arr_type();
+                    let celem = k.c_elem();
+                    let _ = writeln!(
+                        self.out,
+                        "    ibx_st = ibx_check_buf(p_{idx}_ptr, p_{idx}_len, {es}u, &ibx_err);"
+                    );
+                    self.out.push_str(
+                        "    if (ibx_st != IBX_OK) { if (out_trap_msg) { *out_trap_msg = ibx_err; } return ibx_st; }\n",
+                    );
+                    let ptr_cast = if is_written {
+                        format!("p_{idx}_ptr")
+                    } else {
+                        format!("({celem} *)(uintptr_t)p_{idx}_ptr")
+                    };
+                    let _ = writeln!(
+                        self.out,
+                        "    {cname} a_{idx} = {{ p_{idx}_len == 0u ? NULL : {ptr_cast}, p_{idx}_len }};"
+                    );
+                    buf_ranges.push((idx, format!("p_{idx}_ptr"), es, is_written));
+                    impl_args.push(format!("a_{idx}"));
+                }
+                Ty::BytesView | Ty::StrSlice => {
+                    let _ = writeln!(
+                        self.out,
+                        "    ibx_st = ibx_check_buf(p_{idx}_ptr, p_{idx}_len, 1u, &ibx_err);"
+                    );
+                    self.out.push_str(
+                        "    if (ibx_st != IBX_OK) { if (out_trap_msg) { *out_trap_msg = ibx_err; } return ibx_st; }\n",
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "    IbxBytesView a_{idx} = {{ p_{idx}_len == 0u ? NULL : p_{idx}_ptr, p_{idx}_len }};"
+                    );
+                    buf_ranges.push((idx, format!("p_{idx}_ptr"), 1u32, false));
+                    impl_args.push(format!("a_{idx}"));
+                }
+                Ty::SlabView(sid) => {
+                    let stride = self.module.types.struct_def(sid).slab_stride.unwrap_or(8);
+                    let _ = writeln!(
+                        self.out,
+                        "    ibx_st = ibx_check_buf(p_{idx}_ptr, p_{idx}_len, 1u, &ibx_err);"
+                    );
+                    self.out.push_str(
+                        "    if (ibx_st != IBX_OK) { if (out_trap_msg) { *out_trap_msg = ibx_err; } return ibx_st; }\n",
+                    );
+                    let _ = writeln!(self.out, "    IbxSlabView a_{idx};");
+                    let _ = writeln!(
+                        self.out,
+                        "    ibx_st = ibx_slab_open(p_{idx}_ptr, p_{idx}_len, {stride}u, &a_{idx}, &ibx_err);"
+                    );
+                    self.out.push_str(
+                        "    if (ibx_st != IBX_OK) { if (out_trap_msg) { *out_trap_msg = ibx_err; } return ibx_st; }\n",
+                    );
+                    // Full raw byte range [p_ptr, p_ptr + p_len) is checked for overlap against all written buffers!
+                    buf_ranges.push((idx, format!("p_{idx}_ptr"), 1u32, false));
+                    impl_args.push(format!("a_{idx}"));
+                }
+                _ => {
+                    impl_args.push(format!("p_{idx}"));
+                }
+            }
+        }
+
+        // Check entry exclusivity for every (written, other) buffer pair (including full SlabView byte range)
+        // plus output-slot disjointness against every writable buffer.
+        for i in 0..buf_ranges.len() {
+            let (idx_a, ref ptr_a, es_a, written_a) = buf_ranges[i];
+            if written_a {
+                // Disjoint from out_trap_msg (check first with NULL msg ptr so we never corrupt caller's trap slot).
+                let _ = writeln!(
+                    self.out,
+                    "    if (out_trap_msg) {{ ibx_st = ibx_check_disjoint({ptr_a}, (uint64_t)p_{idx_a}_len * {es_a}u, out_trap_msg, sizeof(*out_trap_msg), NULL); if (ibx_st != IBX_OK) {{ return ibx_st; }} }}"
+                );
+                if has_ret {
+                    let _ = writeln!(
+                        self.out,
+                        "    ibx_st = ibx_check_disjoint({ptr_a}, (uint64_t)p_{idx_a}_len * {es_a}u, out_result, sizeof(*out_result), &ibx_err);"
+                    );
+                    self.out.push_str(
+                        "    if (ibx_st != IBX_OK) { if (out_trap_msg) { *out_trap_msg = ibx_err; } return ibx_st; }\n",
+                    );
+                }
+            }
+            for (idx_b, ptr_b, es_b, written_b) in buf_ranges.iter().skip(i + 1) {
+                if written_a || *written_b {
+                    let _ = writeln!(
+                        self.out,
+                        "    ibx_st = ibx_check_disjoint({ptr_a}, (uint64_t)p_{idx_a}_len * {es_a}u, {ptr_b}, (uint64_t)p_{idx_b}_len * {es_b}u, &ibx_err);"
+                    );
+                    self.out.push_str(
+                        "    if (ibx_st != IBX_OK) { if (out_trap_msg) { *out_trap_msg = ibx_err; } return ibx_st; }\n",
+                    );
+                }
+            }
+        }
+
+        if self.is_fn_recursive(f.id) {
+            impl_args.push("0u".to_owned());
+        }
+        if has_ret {
+            let rty = c_scalar_ty(f.ret_ty);
+            let _ = writeln!(self.out, "    {rty} ibx_res = 0;");
+            impl_args.push("&ibx_res".to_owned());
+        }
+        impl_args.push("&ibx_err".to_owned());
+
+        let impl_sym = c_impl_symbol(f);
+        let _ = writeln!(self.out, "    ibx_st = {impl_sym}({});", impl_args.join(", "));
+        self.out.push_str("    if (ibx_st != IBX_OK) {\n");
+        self.out.push_str("        if (out_trap_msg) { *out_trap_msg = ibx_err; }\n");
+        self.out.push_str("        return ibx_st;\n");
+        self.out.push_str("    }\n");
+        if has_ret {
+            self.out.push_str("    *out_result = ibx_res;\n");
+        }
+        self.out.push_str("    if (out_trap_msg) { *out_trap_msg = NULL; }\n");
+        self.out.push_str("    return IBX_OK;\n");
+        self.out.push_str("}\n\n");
+    }
+
+    pub(crate) fn buf_c_expr(&self, b: BufRef) -> String {
         match b {
             BufRef::Local(l) => format!("l_{}", l.0),
             BufRef::Global(g) => format!("g_{}", self.module.globals[g.0 as usize].name),
         }
     }
 
-    fn buf_ty(&self, b: BufRef) -> Ty {
+    pub(crate) fn buf_ty(&self, b: BufRef) -> Ty {
         match b {
             BufRef::Local(l) => self.func.locals[l.0 as usize].ty,
             BufRef::Global(g) => self.module.globals[g.0 as usize].ty,
@@ -451,17 +720,15 @@ impl<'a> FnCEmitter<'a> {
         match s {
             Stmt::Let { local, init, .. } => {
                 let ty = self.func.locals[local.0 as usize].ty;
+                let rhs = self.eval_expr(init);
                 self.write_indent();
                 write_c_type(&self.module.types, ty, self.out);
-                let _ = write!(self.out, " l_{} = ", local.0);
-                self.emit_expr(init);
-                self.out.push_str(";\n");
+                let _ = writeln!(self.out, " l_{} = {rhs};", local.0);
             }
             Stmt::Assign { local, value, .. } => {
+                let rhs = self.eval_expr(value);
                 self.write_indent();
-                let _ = write!(self.out, "l_{} = ", local.0);
-                self.emit_expr(value);
-                self.out.push_str(";\n");
+                let _ = writeln!(self.out, "l_{} = {rhs};", local.0);
             }
             Stmt::IndexAssign {
                 buf,
@@ -480,23 +747,22 @@ impl<'a> FnCEmitter<'a> {
                 ..
             } => {
                 let helper = kind.c_write_helper();
-                self.write_indent();
-                let _ = write!(self.out, "{helper}((");
-                self.emit_expr(buf);
-                self.out.push_str(").ptr, (");
-                self.emit_expr(buf);
-                self.out.push_str(").len, ");
-                if offset.ty == Ty::U32 {
-                    self.out.push_str("(int64_t)(uint32_t)(");
-                    self.emit_expr(offset);
-                    self.out.push_str("), ");
+                let b_val = self.eval_expr_for_lhs(buf, &[offset, value]);
+                let o_val = self.eval_expr_for_lhs(offset, &[value]);
+                let v_val = self.eval_expr(value);
+                let o_cast = if offset.ty == Ty::U32 {
+                    format!("(int64_t)(uint32_t)({o_val})")
                 } else {
-                    self.out.push_str("(int64_t)(");
-                    self.emit_expr(offset);
-                    self.out.push_str("), ");
-                }
-                self.emit_expr(value);
-                self.out.push_str(");\n");
+                    format!("(int64_t)({o_val})")
+                };
+                let st = self.fresh("st");
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "uint32_t {st} = {helper}(({b_val}).ptr, ({b_val}).len, {o_cast}, {v_val}, ibx_msg);"
+                );
+                self.write_indent();
+                let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
             }
             Stmt::If {
                 cond,
@@ -504,10 +770,9 @@ impl<'a> FnCEmitter<'a> {
                 else_body,
                 ..
             } => {
+                let c_val = self.eval_expr(cond);
                 self.write_indent();
-                self.out.push_str("if (");
-                self.emit_expr(cond);
-                self.out.push_str(") {\n");
+                let _ = writeln!(self.out, "if (({c_val}) != 0) {{");
                 self.indent += 1;
                 self.emit_stmts(then_body);
                 self.indent -= 1;
@@ -525,15 +790,27 @@ impl<'a> FnCEmitter<'a> {
                 }
             }
             Stmt::While { cond, body, .. } => {
-                self.write_indent();
-                self.out.push_str("while (");
-                self.emit_expr(cond);
-                self.out.push_str(") {\n");
-                self.indent += 1;
-                self.emit_stmts(body);
-                self.indent -= 1;
-                self.write_indent();
-                self.out.push_str("}\n");
+                if crate::emit_c_expr::expr_may_trap_or_call(cond) {
+                    self.write_indent();
+                    self.out.push_str("for (;;) {\n");
+                    self.indent += 1;
+                    let c_val = self.eval_expr(cond);
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (({c_val}) == 0) break;");
+                    self.emit_stmts(body);
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                } else {
+                    let c_val = self.eval_expr(cond);
+                    self.write_indent();
+                    let _ = writeln!(self.out, "while (({c_val}) != 0) {{");
+                    self.indent += 1;
+                    self.emit_stmts(body);
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                }
             }
             Stmt::ForCounted(cf) => {
                 self.emit_counted_for(cf);
@@ -575,10 +852,9 @@ impl<'a> FnCEmitter<'a> {
                 default_body,
                 ..
             } => {
+                let s_val = self.eval_expr(scrutinee);
                 self.write_indent();
-                self.out.push_str("switch (");
-                self.emit_expr(scrutinee);
-                self.out.push_str(") {\n");
+                let _ = writeln!(self.out, "switch ({s_val}) {{");
                 self.indent += 1;
                 for (tag, body) in arms {
                     self.write_indent();
@@ -603,14 +879,13 @@ impl<'a> FnCEmitter<'a> {
                 self.out.push_str("}\n");
             }
             Stmt::Return { value, .. } => {
-                self.write_indent();
                 if let Some(v) = value {
-                    self.out.push_str("return ");
-                    self.emit_expr(v);
-                    self.out.push_str(";\n");
-                } else {
-                    self.out.push_str("return;\n");
+                    let r_val = self.eval_expr(v);
+                    self.write_indent();
+                    let _ = writeln!(self.out, "*ibx_out = {r_val};");
                 }
+                self.write_indent();
+                self.out.push_str("return IBX_OK;\n");
             }
             Stmt::Break { .. } => {
                 self.write_indent();
@@ -621,36 +896,31 @@ impl<'a> FnCEmitter<'a> {
                 self.out.push_str("continue;\n");
             }
             Stmt::ExprStmt { expr, .. } => {
-                self.write_indent();
-                self.emit_expr(expr);
-                self.out.push_str(";\n");
+                let val = self.eval_expr(expr);
+                if !val.is_empty() && !matches!(expr.ty, Ty::Void | Ty::Error) {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "(void)({val});");
+                }
             }
             Stmt::Print { args, .. } => {
+                let vals: Vec<String> = args.iter().map(|a| self.eval_expr(a)).collect();
                 self.write_indent();
-                for (idx, a) in args.iter().enumerate() {
+                for (idx, (a, v)) in args.iter().zip(vals.iter()).enumerate() {
                     if idx > 0 {
                         self.out.push_str("putchar(' '); ");
                     }
                     match a.ty {
                         Ty::F64 => {
-                            self.out.push_str("printf(\"%.17g\", ");
-                            self.emit_expr(a);
-                            self.out.push_str("); ");
+                            let _ = write!(self.out, "printf(\"%.17g\", {v}); ");
                         }
                         Ty::I32 => {
-                            self.out.push_str("printf(\"%d\", ");
-                            self.emit_expr(a);
-                            self.out.push_str("); ");
+                            let _ = write!(self.out, "printf(\"%d\", {v}); ");
                         }
                         Ty::U32 => {
-                            self.out.push_str("printf(\"%u\", ");
-                            self.emit_expr(a);
-                            self.out.push_str("); ");
+                            let _ = write!(self.out, "printf(\"%u\", {v}); ");
                         }
                         Ty::Bool => {
-                            self.out.push_str("fputs((");
-                            self.emit_expr(a);
-                            self.out.push_str(") ? \"true\" : \"false\", stdout); ");
+                            let _ = write!(self.out, "fputs(({v}) ? \"true\" : \"false\", stdout); ");
                         }
                         _ => {
                             self.out.push_str("fputs(\"[value]\", stdout); ");
@@ -670,17 +940,15 @@ impl<'a> FnCEmitter<'a> {
         self.out.push_str("{\n");
         self.indent += 1;
 
+        let init_expr = self.eval_expr(&cf.init);
         self.write_indent();
-        let _ = write!(self.out, "const {iv_c} {init_var} = ");
-        self.emit_expr(&cf.init);
-        self.out.push_str(";\n");
+        let _ = writeln!(self.out, "const {iv_c} {init_var} = {init_expr};");
 
+        let lim_expr = self.eval_expr(&cf.limit);
         self.write_indent();
-        let _ = write!(self.out, "const {iv_c} {lim_var} = ");
-        self.emit_expr(&cf.limit);
-        self.out.push_str(";\n");
+        let _ = writeln!(self.out, "const {iv_c} {lim_var} = {lim_expr};");
 
-        // Emit ONE hoisted pre-loop bounds guard per certified hoisted buffer (including stencil offsets & downward loops)!
+        // Emit ONE hoisted pre-loop bounds guard per certified hoisted buffer (matching emit_js.rs identically).
         for (idx, &bref) in cf.cert.hoisted_bufs.iter().enumerate() {
             let max_off = cf.cert.hoisted_max_off.get(idx).copied().unwrap_or(0);
             let be = self.buf_c_expr(bref);
@@ -697,22 +965,21 @@ impl<'a> FnCEmitter<'a> {
                     if cf.iv_ty == Ty::U32 {
                         let _ = writeln!(
                             self.out,
-                            "if ({run_cond} && ((uint64_t){lim_var} + {extra}u) > (uint64_t){be}.len) ibx_trap(\"bounds\");"
+                            "if ({run_cond} && ((uint64_t){lim_var} + {extra}u) > (uint64_t){be}.len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"bounds\");"
                         );
                     } else if max_off > 0 {
                         let _ = writeln!(
                             self.out,
-                            "if ({run_cond} && ({lim_var} < 0 || ((uint64_t)(uint32_t){lim_var} + {extra}u) > (uint64_t){be}.len || ((uint64_t)(uint32_t){lim_var} + {extra}u) > 2147483647u)) ibx_trap(\"bounds\");"
+                            "if ({run_cond} && ({lim_var} < 0 || ((uint64_t)(uint32_t){lim_var} + {extra}u) > (uint64_t){be}.len || ((uint64_t)(uint32_t){lim_var} + {extra}u) > 2147483647u)) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"bounds\");"
                         );
                     } else {
                         let _ = writeln!(
                             self.out,
-                            "if ({run_cond} && ({lim_var} < 0 || ((uint64_t)(uint32_t){lim_var} + {extra}u) > (uint64_t){be}.len)) ibx_trap(\"bounds\");"
+                            "if ({run_cond} && ({lim_var} < 0 || ((uint64_t)(uint32_t){lim_var} + {extra}u) > (uint64_t){be}.len)) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"bounds\");"
                         );
                     }
                 }
             } else {
-                // Downward counted loop: max accessed index is `init + max_off` when the loop runs at least once.
                 let run_cond = if cf.inclusive {
                     format!("{init_var} >= {lim_var}")
                 } else {
@@ -723,19 +990,20 @@ impl<'a> FnCEmitter<'a> {
                 if max_off > 0 {
                     let _ = writeln!(
                         self.out,
-                        "if ({run_cond} && ({init_var} < 0 || ((uint64_t)(uint32_t){init_var} + {extra}u) > (uint64_t){be}.len || ((uint64_t)(uint32_t){init_var} + {extra}u) > 2147483647u)) ibx_trap(\"bounds\");"
+                        "if ({run_cond} && ({init_var} < 0 || ((uint64_t)(uint32_t){init_var} + {extra}u) > (uint64_t){be}.len || ((uint64_t)(uint32_t){init_var} + {extra}u) > 2147483647u)) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"bounds\");"
                     );
                 } else {
                     let _ = writeln!(
                         self.out,
-                        "if ({run_cond} && ({init_var} < 0 || ((uint64_t)(uint32_t){init_var} + 1u) > (uint64_t){be}.len)) ibx_trap(\"bounds\");"
+                        "if ({run_cond} && ({init_var} < 0 || ((uint64_t)(uint32_t){init_var} + 1u) > (uint64_t){be}.len)) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"bounds\");"
                     );
                 }
             }
         }
 
-        // Check if we should emit a `disjoint-buffers` runtime overlap check + `restrict` fast path!
-        let has_alias_branch = !cf.cert.alias_guard_pairs.is_empty() && !cf.cert.restrict_bufs.is_empty();
+        // Runtime `disjoint-buffers` overlap branch using safe `uintptr_t` byte arithmetic (zero NULL+0 UB!).
+        let has_alias_branch =
+            !cf.cert.alias_guard_pairs.is_empty() && !cf.cert.restrict_bufs.is_empty();
         if has_alias_branch {
             self.write_indent();
             self.out.push_str("if (");
@@ -745,13 +1013,11 @@ impl<'a> FnCEmitter<'a> {
                 }
                 let ae = self.buf_c_expr(a);
                 let be = self.buf_c_expr(b);
-                let a_end = self.buf_end_expr(a, &ae);
-                let b_end = self.buf_end_expr(b, &be);
-                let a_start = self.buf_start_expr(a, &ae);
-                let b_start = self.buf_start_expr(b, &be);
+                let (as_u, ae_u) = self.buf_uptr_range(a, &ae);
+                let (bs_u, be_u) = self.buf_uptr_range(b, &be);
                 let _ = write!(
                     self.out,
-                    "((uintptr_t)({a_end}) <= (uintptr_t)({b_start}) || (uintptr_t)({b_end}) <= (uintptr_t)({a_start}))"
+                    "({ae}.len == 0u || {be}.len == 0u || ({ae_u}) <= ({bs_u}) || ({be_u}) <= ({as_u}))"
                 );
             }
             self.out.push_str(") {\n");
@@ -766,7 +1032,6 @@ impl<'a> FnCEmitter<'a> {
             self.write_indent();
             self.out.push_str("}\n");
         } else {
-            // Single writer or read-only buffers -> directly use `restrict` on read-only/single-writer pointers!
             let use_restrict = cf.cert.disjoint_buffers;
             self.emit_counted_for_inner(cf, &init_var, &lim_var, use_restrict);
         }
@@ -776,17 +1041,34 @@ impl<'a> FnCEmitter<'a> {
         self.out.push_str("}\n");
     }
 
-    fn buf_start_expr(&self, b: BufRef, expr: &str) -> String {
+    fn buf_uptr_range(&self, b: BufRef, expr: &str) -> (String, String) {
         match self.buf_ty(b) {
-            Ty::SlabView(_) => format!("{expr}.rows"),
-            _ => format!("{expr}.ptr"),
-        }
-    }
-
-    fn buf_end_expr(&self, b: BufRef, expr: &str) -> String {
-        match self.buf_ty(b) {
-            Ty::SlabView(_) => format!("({expr}.rows + (size_t){expr}.len * (size_t){expr}.stride)"),
-            _ => format!("({expr}.ptr + {expr}.len)"),
+            Ty::SlabView(_) => (
+                format!("(uintptr_t)({expr}.rows)"),
+                format!("((uintptr_t)({expr}.rows) + (uintptr_t)(size_t){expr}.len * (uintptr_t)(size_t){expr}.stride)"),
+            ),
+            Ty::TypedArray(k) => (
+                format!("(uintptr_t)({expr}.ptr)"),
+                format!("((uintptr_t)({expr}.ptr) + (uintptr_t)(size_t){expr}.len * {}u)", k.elem_size()),
+            ),
+            Ty::ValueArray(ValueElem::Struct(sid)) => {
+                let sname = &self.module.types.struct_def(sid).name;
+                (
+                    format!("(uintptr_t)({expr}.ptr)"),
+                    format!("((uintptr_t)({expr}.ptr) + (uintptr_t)(size_t){expr}.len * sizeof(IbxS_{sname}))"),
+                )
+            }
+            Ty::ValueArray(ValueElem::Union(uid)) => {
+                let uname = &self.module.types.union_def(uid).name;
+                (
+                    format!("(uintptr_t)({expr}.ptr)"),
+                    format!("((uintptr_t)({expr}.ptr) + (uintptr_t)(size_t){expr}.len * sizeof(IbxU_{uname}))"),
+                )
+            }
+            _ => (
+                format!("(uintptr_t)({expr}.ptr)"),
+                format!("((uintptr_t)({expr}.ptr) + (uintptr_t)(size_t){expr}.len)"),
+            ),
         }
     }
 
@@ -800,7 +1082,6 @@ impl<'a> FnCEmitter<'a> {
         let saved_ptrs_len = self.ptr_aliases.len();
         let saved_slabs_len = self.slab_aliases.len();
 
-        // Hoist raw buffer/slab pointers before the loop header!
         for &bref in &cf.cert.hoisted_bufs {
             let be = self.buf_c_expr(bref);
             let restr = if use_restrict { " restrict" } else { "" };
@@ -844,6 +1125,8 @@ impl<'a> FnCEmitter<'a> {
                     let _ = writeln!(self.out, "const uint8_t *{restr} {pname} = {be}.pool;");
                     self.write_indent();
                     let _ = writeln!(self.out, "const uint32_t {plname} = {be}.pool_len;");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "(void){rname}; (void){dname}; (void){pname}; (void){plname};");
                     self.slab_aliases.push((bref, rname, dname, pname, plname));
                 }
                 _ => {}
@@ -855,6 +1138,7 @@ impl<'a> FnCEmitter<'a> {
             && cf.cert.disjoint_buffers
             && cf.cert.no_alloc
             && cf.step.abs() == 1
+            && !stmts_may_trap_or_break(&cf.body)
         {
             self.out.push_str("#ifdef __clang__\n#pragma clang loop vectorize(enable)\n#endif\n");
         }
@@ -902,90 +1186,124 @@ impl<'a> FnCEmitter<'a> {
             && let Some(br) = bref
             && let Some(pname) = self.lookup_ptr_alias(br).map(str::to_owned)
         {
+            let i_val = self.eval_expr_for_lhs(index, &[value]);
+            let v_val = self.eval_typed_store_rhs(buf.ty, value);
             self.write_indent();
-            let _ = write!(self.out, "{pname}[");
-            self.emit_expr(index);
-            self.out.push_str("] = ");
-            self.emit_typed_store_rhs(buf.ty, value);
-            self.out.push_str(";\n");
+            let _ = writeln!(self.out, "{pname}[{i_val}] = {v_val};");
             return;
         }
-        // Checked dynamic index write.
+        // Checked dynamic index write (left-to-right: buf, index, value, then bounds check + store).
+        let b_val = self.eval_expr_for_lhs(buf, &[index, value]);
+        let i_val = self.eval_expr_for_lhs(index, &[value]);
+        let v_val = self.eval_typed_store_rhs(buf.ty, value);
         let iv = self.fresh("idx");
         self.write_indent();
-        self.out.push_str("{\n");
-        self.indent += 1;
-        self.write_indent();
-        let _ = write!(self.out, "{} {iv} = ", c_type(&self.module.types, index.ty));
-        self.emit_expr(index);
-        self.out.push_str(";\n");
+        let _ = writeln!(
+            self.out,
+            "{} {iv} = {i_val};",
+            c_type(&self.module.types, index.ty)
+        );
         if !unchecked {
             self.write_indent();
             if index.ty == Ty::I32 {
-                let _ = write!(self.out, "if ({iv} < 0 || (uint32_t){iv} >= ");
+                let _ = writeln!(
+                    self.out,
+                    "if (IBX_UNLIKELY({iv} < 0 || (uint32_t){iv} >= ({b_val}).len)) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
+                );
             } else {
-                let _ = write!(self.out, "if ({iv} >= ");
+                let _ = writeln!(
+                    self.out,
+                    "if (IBX_UNLIKELY({iv} >= ({b_val}).len)) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
+                );
             }
-            self.emit_expr(buf);
-            self.out.push_str(".len) ibx_trap(\"index out of bounds\");\n");
         }
         self.write_indent();
-        self.emit_expr(buf);
-        let _ = write!(self.out, ".ptr[(uint32_t){iv}] = ");
-        self.emit_typed_store_rhs(buf.ty, value);
-        self.out.push_str(";\n");
-        self.indent -= 1;
-        self.write_indent();
-        self.out.push_str("}\n");
+        let _ = writeln!(self.out, "({b_val}).ptr[(uint32_t){iv}] = {v_val};");
     }
 
-    fn emit_typed_store_rhs(&mut self, buf_ty: Ty, value: &Expr) {
+    fn eval_typed_store_rhs(&mut self, buf_ty: Ty, value: &Expr) -> String {
+        let v = self.eval_expr(value);
         match buf_ty {
-            Ty::TypedArray(TaKind::F32) => {
-                self.out.push_str("(float)(");
-                self.emit_expr(value);
-                self.out.push(')');
-            }
-            Ty::TypedArray(TaKind::I16) => {
-                self.out.push_str("(int16_t)(");
-                self.emit_expr(value);
-                self.out.push(')');
-            }
-            Ty::TypedArray(TaKind::U16) => {
-                self.out.push_str("(uint16_t)(");
-                self.emit_expr(value);
-                self.out.push(')');
-            }
-            Ty::TypedArray(TaKind::I8) => {
-                self.out.push_str("(int8_t)(");
-                self.emit_expr(value);
-                self.out.push(')');
-            }
-            Ty::TypedArray(TaKind::U8) => {
-                self.out.push_str("(uint8_t)(");
-                self.emit_expr(value);
-                self.out.push(')');
-            }
-            _ => self.emit_expr(value),
+            Ty::TypedArray(TaKind::F32) => format!("(float)({v})"),
+            Ty::TypedArray(TaKind::I16) => format!("(int16_t)({v})"),
+            Ty::TypedArray(TaKind::U16) => format!("(uint16_t)({v})"),
+            Ty::TypedArray(TaKind::I8) => format!("(int8_t)({v})"),
+            Ty::TypedArray(TaKind::U8) => format!("(uint8_t)({v})"),
+            _ => v,
         }
     }
 }
 
-fn buf_byte_range(ty: Ty, expr: &str) -> (String, String) {
+fn stmts_may_trap_or_break(stmts: &[Stmt]) -> bool {
+    use crate::emit_c_expr::expr_may_trap_or_call;
+    for s in stmts {
+        match s {
+            Stmt::Break { .. } | Stmt::Return { .. } | Stmt::Print { .. } | Stmt::BinaryWrite { .. } => {
+                return true;
+            }
+            Stmt::Let { init, .. } => {
+                if expr_may_trap_or_call(init) {
+                    return true;
+                }
+            }
+            Stmt::Assign { value, .. } => {
+                if expr_may_trap_or_call(value) {
+                    return true;
+                }
+            }
+            Stmt::IndexAssign {
+                buf,
+                index,
+                value,
+                unchecked,
+                ..
+            } => {
+                if !*unchecked
+                    || expr_may_trap_or_call(buf)
+                    || expr_may_trap_or_call(index)
+                    || expr_may_trap_or_call(value)
+                {
+                    return true;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if expr_may_trap_or_call(cond)
+                    || stmts_may_trap_or_break(then_body)
+                    || stmts_may_trap_or_break(else_body)
+                {
+                    return true;
+                }
+            }
+            Stmt::While { .. } | Stmt::ForCounted(_) | Stmt::SwitchUnion { .. } | Stmt::SwitchInt { .. } => {
+                return true;
+            }
+            Stmt::ExprStmt { expr, .. } => {
+                if expr_may_trap_or_call(expr) {
+                    return true;
+                }
+            }
+            Stmt::Continue { .. } => {}
+        }
+    }
+    false
+}
+
+fn impl_buf_ptr_bytes(ty: Ty, expr: &str) -> (String, String) {
     match ty {
         Ty::TypedArray(k) => (
-            format!("(const uint8_t *)({expr}.ptr)"),
-            format!("((const uint8_t *)({expr}.ptr) + (size_t){expr}.len * {}u)", k.elem_size()),
+            format!("{expr}.ptr"),
+            format!("(uint64_t){expr}.len * {}u", k.elem_size()),
         ),
-        Ty::BytesView | Ty::StrSlice => (
-            format!("({expr}.ptr)"),
-            format!("({expr}.ptr + (size_t){expr}.len)"),
-        ),
+        Ty::BytesView | Ty::StrSlice => (format!("{expr}.ptr"), format!("(uint64_t){expr}.len")),
         Ty::SlabView(_) => (
-            format!("({expr}.rows)"),
-            format!("({expr}.rows + (size_t){expr}.len * (size_t){expr}.stride)"),
+            format!("{expr}.rows"),
+            format!("(uint64_t){expr}.len * (uint64_t){expr}.stride"),
         ),
-        _ => (format!("(const uint8_t *)({expr}.ptr)"), format!("(const uint8_t *)({expr}.ptr)")),
+        _ => (format!("{expr}.ptr"), "0u".to_owned()),
     }
 }
-

@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 
 use crate::emit_js_rt::{UsedHelpers, emit_js_helpers};
 use crate::ir::*;
+use crate::trap::{IBX_MAX_RECURSION_DEPTH, compute_recursive_fns};
 use crate::types::*;
 
 #[derive(Clone, Debug, Default)]
@@ -22,6 +23,7 @@ pub struct JsEmitOptions {
 
 /// Emit clean, zero-runtime ES module JavaScript from `TypedIR`.
 pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
+    let recursive_fns = compute_recursive_fns(module);
     let mut body = String::with_capacity(module.functions.len() * 512 + 2048);
     let mut used = UsedHelpers::default();
     let mut byte_lits: Vec<Vec<u8>> = Vec::new();
@@ -33,6 +35,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
         let mut e = JsEmitter {
             module,
             func: &dummy_fn,
+            recursive_fns: &recursive_fns,
             out: &mut body,
             indent: 0,
             used: &mut used,
@@ -48,6 +51,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
     }
 
     for func in &module.functions {
+        let is_rec = recursive_fns.get(func.id.0 as usize).copied().unwrap_or(false);
         if func.exported && opts.esm_exports {
             body.push_str("export ");
         }
@@ -66,7 +70,19 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             }
             let _ = write!(body, "{}", js_local_name(func, pid));
         }
+        if is_rec {
+            if !func.params.is_empty() {
+                body.push_str(", ");
+            }
+            body.push_str("__ibxDepth = 0");
+        }
         body.push_str(") {\n");
+        if is_rec {
+            let _ = writeln!(
+                body,
+                "  if (__ibxDepth >= {IBX_MAX_RECURSION_DEPTH}) throw new RangeError(\"stack depth exceeded\");"
+            );
+        }
         if !func.entry_exclusivity_pairs.is_empty() {
             used.check_disjoint = true;
             for &(a, b) in &func.entry_exclusivity_pairs {
@@ -81,6 +97,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
         let mut e = JsEmitter {
             module,
             func,
+            recursive_fns: &recursive_fns,
             out: &mut body,
             indent: 1,
             used: &mut used,
@@ -156,6 +173,7 @@ struct JsSlabHoist {
 struct JsEmitter<'a> {
     module: &'a Module,
     func: &'a Function,
+    recursive_fns: &'a [bool],
     out: &'a mut String,
     indent: usize,
     used: &'a mut UsedHelpers,
@@ -641,6 +659,16 @@ impl<'a> JsEmitter<'a> {
                         self.out.push_str(", ");
                     }
                     self.emit_expr(a);
+                }
+                if self.recursive_fns.get(callee.0 as usize).copied().unwrap_or(false) {
+                    if !args.is_empty() {
+                        self.out.push_str(", ");
+                    }
+                    if self.recursive_fns.get(self.func.id.0 as usize).copied().unwrap_or(false) {
+                        self.out.push_str("__ibxDepth + 1");
+                    } else {
+                        self.out.push('0');
+                    }
                 }
                 self.out.push(')');
             }

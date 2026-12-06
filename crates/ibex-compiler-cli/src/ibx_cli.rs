@@ -9,9 +9,10 @@ use std::process::ExitCode;
 
 use ibex_ts::{
     CEmitOptions, JsEmitOptions, apply_diagnostic_fixes, check_and_certify,
-    check_and_certify_path, compile_c_to_binary, compile_to_ibc, emit_bundle, emit_c, emit_dts,
-    emit_h, emit_js, emit_rs, emit_seam_rs, format_diagnostics_human, format_diagnostics_json,
-    ibex_ts_prelude,
+    check_and_certify_path, check_embeddable_module, compile_c_to_binary, compile_to_ibc,
+    emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt,
+    emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, format_diagnostics_human,
+    format_diagnostics_json, ibex_ts_prelude, sanitize_c_stem,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -36,8 +37,16 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut emit_h_path: Option<PathBuf> = None;
     let mut emit_rs_path: Option<PathBuf> = None;
     let mut emit_seam_rs_path: Option<PathBuf> = None;
+    let mut emit_swift_path: Option<PathBuf> = None;
+    let mut emit_modulemap_path: Option<PathBuf> = None;
+    let mut emit_kt_path: Option<PathBuf> = None;
+    let mut emit_jni_c_path: Option<PathBuf> = None;
+    let mut emit_proguard_path: Option<PathBuf> = None;
     let mut emit_dts_path: Option<PathBuf> = None;
     let mut bundle_dir: Option<PathBuf> = None;
+    let mut module_name: Option<String> = None;
+    let mut symbol_prefix: Option<String> = None;
+    let mut jvm_package: Option<String> = None;
     let mut filename: Option<String> = None;
     let mut target: Option<Target> = None;
     let mut certify = false;
@@ -140,6 +149,70 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 emit_dts_path = Some(PathBuf::from(v));
+            }
+            "--emit-swift" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("ibex3c --ibx: --emit-swift requires a path");
+                    return ExitCode::from(2);
+                };
+                emit_swift_path = Some(PathBuf::from(v));
+            }
+            "--emit-modulemap" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("ibex3c --ibx: --emit-modulemap requires a path");
+                    return ExitCode::from(2);
+                };
+                emit_modulemap_path = Some(PathBuf::from(v));
+            }
+            "--emit-kt" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("ibex3c --ibx: --emit-kt requires a path");
+                    return ExitCode::from(2);
+                };
+                emit_kt_path = Some(PathBuf::from(v));
+            }
+            "--emit-jni-c" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("ibex3c --ibx: --emit-jni-c requires a path");
+                    return ExitCode::from(2);
+                };
+                emit_jni_c_path = Some(PathBuf::from(v));
+            }
+            "--emit-proguard" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("ibex3c --ibx: --emit-proguard requires a path");
+                    return ExitCode::from(2);
+                };
+                emit_proguard_path = Some(PathBuf::from(v));
+            }
+            "--module-name" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
+                    eprintln!("ibex3c --ibx: --module-name requires UTF-8 identifier");
+                    return ExitCode::from(2);
+                };
+                module_name = Some(v.to_owned());
+            }
+            "--symbol-prefix" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
+                    eprintln!("ibex3c --ibx: --symbol-prefix requires UTF-8 string");
+                    return ExitCode::from(2);
+                };
+                symbol_prefix = Some(v.to_owned());
+            }
+            "--jvm-package" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
+                    eprintln!("ibex3c --ibx: --jvm-package requires UTF-8 package name");
+                    return ExitCode::from(2);
+                };
+                jvm_package = Some(v.to_owned());
             }
             "--bundle" => {
                 i += 1;
@@ -252,15 +325,39 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         }
     }
 
+    let raw_stem = module_name.clone().unwrap_or_else(|| {
+        let base = input_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("kernel");
+        base.strip_suffix(".ibx.ts")
+            .or_else(|| base.strip_suffix(".ts"))
+            .unwrap_or(base)
+            .to_owned()
+    });
+    let stem = sanitize_c_stem(&raw_stem);
+    let eff_prefix = symbol_prefix.clone().unwrap_or_default();
+    let eff_pkg = jvm_package.unwrap_or_else(|| format!("ibx.{stem}"));
+
     let c_opts = CEmitOptions {
         emit_main: !no_main,
-        symbol_prefix: String::new(),
+        symbol_prefix: eff_prefix.clone(),
         fast_build,
         ubsan,
     };
 
+    let wants_embed = emit_swift_path.is_some()
+        || emit_kt_path.is_some()
+        || emit_jni_c_path.is_some()
+        || emit_rs_path.is_some()
+        || emit_seam_rs_path.is_some();
+    if wants_embed && let Err(e) = check_embeddable_module(&checked.module, &checked.report) {
+        eprintln!("ibex3c --ibx: {e}");
+        return ExitCode::from(1);
+    }
+
     if let Some(ref h_path) = emit_h_path {
-        let h_src = emit_h(&checked.module, "");
+        let h_src = emit_h_named(&checked.module, &stem, &eff_prefix);
         if let Err(e) = std::fs::write(h_path, h_src) {
             eprintln!("ibex3c --ibx: failed to write {}: {e}", h_path.display());
             return ExitCode::from(2);
@@ -276,7 +373,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     }
 
     if let Some(ref rs_path) = emit_rs_path {
-        let rs_src = emit_rs(&checked.module, "", None);
+        let rs_src = emit_rs(&checked.module, &eff_prefix, None);
         if let Err(e) = std::fs::write(rs_path, rs_src) {
             eprintln!("ibex3c --ibx: failed to write {}: {e}", rs_path.display());
             return ExitCode::from(2);
@@ -284,9 +381,49 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     }
 
     if let Some(ref seam_path) = emit_seam_rs_path {
-        let seam_src = emit_seam_rs(&checked.module, "", None);
+        let seam_src = emit_seam_rs(&checked.module, &eff_prefix, None);
         if let Err(e) = std::fs::write(seam_path, seam_src) {
             eprintln!("ibex3c --ibx: failed to write {}: {e}", seam_path.display());
+            return ExitCode::from(2);
+        }
+    }
+
+    if let Some(ref swift_path) = emit_swift_path {
+        let swift_src = emit_swift(&checked.module, &stem, &eff_prefix);
+        if let Err(e) = std::fs::write(swift_path, swift_src) {
+            eprintln!("ibex3c --ibx: failed to write {}: {e}", swift_path.display());
+            return ExitCode::from(2);
+        }
+    }
+
+    if let Some(ref mm_path) = emit_modulemap_path {
+        let mm_src = emit_modulemap(&stem);
+        if let Err(e) = std::fs::write(mm_path, mm_src) {
+            eprintln!("ibex3c --ibx: failed to write {}: {e}", mm_path.display());
+            return ExitCode::from(2);
+        }
+    }
+
+    if let Some(ref kt_path) = emit_kt_path {
+        let kt_src = emit_kt(&checked.module, &stem, &eff_pkg);
+        if let Err(e) = std::fs::write(kt_path, kt_src) {
+            eprintln!("ibex3c --ibx: failed to write {}: {e}", kt_path.display());
+            return ExitCode::from(2);
+        }
+    }
+
+    if let Some(ref jni_path) = emit_jni_c_path {
+        let jni_src = emit_jni_c(&checked.module, &stem, &eff_prefix, &eff_pkg);
+        if let Err(e) = std::fs::write(jni_path, jni_src) {
+            eprintln!("ibex3c --ibx: failed to write {}: {e}", jni_path.display());
+            return ExitCode::from(2);
+        }
+    }
+
+    if let Some(ref pg_path) = emit_proguard_path {
+        let pg_src = emit_proguard(&stem, &eff_pkg);
+        if let Err(e) = std::fs::write(pg_path, pg_src) {
+            eprintln!("ibex3c --ibx: failed to write {}: {e}", pg_path.display());
             return ExitCode::from(2);
         }
     }
@@ -299,20 +436,11 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         }
     }
 
-    if let Some(ref dir) = bundle_dir {
-        let raw_stem = input_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("kernel");
-        let stem = raw_stem
-            .strip_suffix(".ibx.ts")
-            .or_else(|| raw_stem.strip_suffix(".ts"))
-            .unwrap_or(raw_stem)
-            .replace('-', "_");
-        if let Err(e) = emit_bundle(&checked, &stem, dir, &c_opts) {
-            eprintln!("ibex3c --ibx: bundle failed: {e}");
-            return ExitCode::from(1);
-        }
+    if let Some(ref dir) = bundle_dir
+        && let Err(e) = emit_bundle_with_package(&checked, &stem, &eff_pkg, dir, &c_opts)
+    {
+        eprintln!("ibex3c --ibx: bundle failed: {e}");
+        return ExitCode::from(1);
     }
 
     let Some(out_path) = output else {

@@ -408,18 +408,22 @@ export function searchDocs(raw: Uint8Array, query: StrSlice): f64 {
         .join(",");
     c_src.push_str(&format!(
         r#"
+#include <stdio.h>
 int main(int argc, char **argv) {{
     static uint8_t SLAB_BYTES[] = {{ {bytes_lit} }};
     static uint8_t SLAB16_BYTES[] = {{ {bytes16_lit} }};
     static const uint8_t QUERY[] = "typescript";
-    IbxBytesView q = {{ QUERY, 10u }};
+    double out = 0.0;
+    const char *msg = NULL;
     if (argc > 1) {{
-        IbxU8Arr bad = {{ SLAB16_BYTES, (uint32_t)sizeof(SLAB16_BYTES) }};
-        printf("%.17g\n", ibx_searchDocs(bad, q));
+        uint32_t st = ibx_searchDocs(SLAB16_BYTES, (uint32_t)sizeof(SLAB16_BYTES), QUERY, 10u, &out, &msg);
+        if (st != IBX_OK) {{ fprintf(stderr, "trap (%u): %s\n", st, msg ? msg : "trap"); return 1; }}
+        printf("%.17g\n", out);
         return 0;
     }}
-    IbxU8Arr raw = {{ SLAB_BYTES, (uint32_t)sizeof(SLAB_BYTES) }};
-    printf("%.17g\n", ibx_searchDocs(raw, q));
+    uint32_t st = ibx_searchDocs(SLAB_BYTES, (uint32_t)sizeof(SLAB_BYTES), QUERY, 10u, &out, &msg);
+    if (st != IBX_OK) {{ fprintf(stderr, "trap (%u): %s\n", st, msg ? msg : "trap"); return 1; }}
+    printf("%.17g\n", out);
     return 0;
 }}
 "#
@@ -498,7 +502,7 @@ mod score_items;
 fn main() {
     let weights = [1.5f64, 2.0, 3.5, 4.0];
     let mut out = [0.0f64; 4];
-    let sum = score_items::score_items(&weights, &mut out, "Fast RUST");
+    let sum = score_items::score_items(&weights, &mut out, "Fast RUST").expect("score_items");
     println!("{}:{}:{}", sum, out[0], out[3]);
 }
 "#,

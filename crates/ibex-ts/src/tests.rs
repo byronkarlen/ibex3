@@ -341,7 +341,7 @@ export function scanSlab(slab: SlabView<MsgRow>): f64 {
         .collect::<Vec<_>>()
         .join(",");
     c_src.push_str(&format!(
-        "\nint main(void) {{\n    static const uint8_t RAW[] = {{ {bytes_csv} }};\n    IbxSlabView s = ibx_slab_open(RAW, sizeof(RAW), 16u);\n    printf(\"OK %.17g\\n\", ibx_scanSlab(s));\n    return 0;\n}}\n"
+        "\n#include <stdio.h>\nint main(void) {{\n    static const uint8_t RAW[] = {{ {bytes_csv} }};\n    double out = 0.0; const char *msg = NULL;\n    uint32_t st = ibx_scanSlab(RAW, (uint32_t)sizeof(RAW), &out, &msg);\n    if (st != IBX_OK) {{ fprintf(stderr, \"trap: %s\\n\", msg ? msg : \"err\"); return 1; }}\n    printf(\"OK %.17g\\n\", out);\n    return 0;\n}}\n"
     ));
     let bin = unique_tmp("slab_native");
     compile_c_to_binary(
@@ -411,7 +411,10 @@ export function scanBytes(buf: Uint8Array): f64 {
 
     // 5. Verify C/Rust FFI header emits valid C11 syntax.
     let h = emit_h(&checked.module, "ibx_");
-    assert!(h.contains("double ibx_scanSlab(IbxSlabView l_0);"));
+    assert!(
+        h.contains("uint32_t ibx_scanSlab(const uint8_t * IBX_NULLABLE p_0_ptr, uint32_t p_0_len, double * IBX_NONNULL out_result, const char * IBX_NULLABLE * IBX_NULLABLE out_trap_msg);"),
+        "unexpected header:\n{h}"
+    );
 }
 
 #[test]

@@ -21,11 +21,14 @@ mod emit_c_expr;
 pub mod emit_c_rt;
 pub mod emit_js;
 mod emit_js_rt;
+pub mod emit_kt;
 pub mod emit_rs;
 pub mod emit_seam;
+pub mod emit_swift;
 pub mod ir;
 pub mod module_link;
 mod monomorph;
+pub mod trap;
 pub mod types;
 
 pub use certify::{CertReport, FnCertEntry, LoopCertEntry, certify_module};
@@ -34,14 +37,19 @@ pub use diag::{
     Diagnostic, Severity, TextEdit, apply_diagnostic_fixes, format_diagnostics_human,
     format_diagnostics_json,
 };
-pub use emit_bundle::{BundleManifest, compile_c_to_static_lib, emit_bundle};
+pub use emit_bundle::{
+    BundleManifest, compile_c_to_static_lib, emit_bundle, emit_bundle_with_package,
+};
 pub use emit_c::{CEmitOptions, emit_c};
-pub use emit_c_rt::{compile_c_to_binary, emit_h};
+pub use emit_c_rt::{compile_c_to_binary, emit_h, emit_h_named};
 pub use emit_js::{JsEmitOptions, emit_js};
+pub use emit_kt::{emit_jni_c, emit_kt, emit_proguard};
 pub use emit_rs::{emit_dts, emit_rs, module_content_hash};
 pub use emit_seam::{emit_seam_js, emit_seam_rs};
+pub use emit_swift::{emit_modulemap, emit_swift};
 pub use ir::Module;
 pub use module_link::{LinkedSource, link_module_path};
+pub use trap::{IbxTrapCode, check_embeddable_module, sanitize_c_stem, to_pascal_case};
 pub use types::IBEX_TS_PRELUDE_DTS;
 
 /// Result of checking and certifying an `.ibx.ts` module.
@@ -123,3 +131,5 @@ mod seam_bridge_test;
 mod tests;
 #[cfg(test)]
 mod v02_tests;
+#[cfg(test)]
+mod v03_mobile_tests;

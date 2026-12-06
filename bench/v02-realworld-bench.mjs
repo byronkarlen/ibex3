@@ -287,7 +287,6 @@ __bench(() => {
 #include "fuzzy_bm25_search.h"
 static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6; }
 int main(void) {
-    ibx_init_globals();
     const char *titles[8] = {
         "Exact Fast Native TypeScript Engine",
         "Browser Zero Wasm Layout Helper",
@@ -321,17 +320,14 @@ int main(void) {
         memcpy(row + 8, &gOff[gi], 4); memcpy(row + 12, &gLen[gi], 4);
         memcpy(row + 16, &boost, 8); memcpy(row + 24, &cat, 4);
     }
-    IbxSlabView slab = { buf + rowsOff, buf + dirOff, buf + poolOff, n, stride, poolLen };
-    IbxBytesView q = { (const uint8_t *)"typescript", 10u };
-    IbxBytesView tf = { (const uint8_t *)"perf", 4u };
     uint32_t *outIdx = (uint32_t *)calloc(n, sizeof(uint32_t));
     double *outScores = (double *)calloc(n, sizeof(double));
-    IbxU32Arr oI = { outIdx, n }; IbxF64Arr oS = { outScores, n };
-    ibx_searchAndRank(slab, q, tf, 0x55u, oI, oS, 20);
+    int32_t k = 0; const char *msg = NULL;
+    if (fuzzy_bm25_search_searchAndRank(buf, (uint32_t)total, (const uint8_t *)"typescript", 10u, (const uint8_t *)"perf", 4u, 0x55u, outIdx, n, outScores, n, 20, &k, &msg) != 0u) return 1;
     double times[5]; int64_t ans = 0;
     for (int r = 0; r < 5; r++) {
         double t0 = now_ms();
-        int32_t k = ibx_searchAndRank(slab, q, tf, 0x55u, oI, oS, 20);
+        if (fuzzy_bm25_search_searchAndRank(buf, (uint32_t)total, (const uint8_t *)"typescript", 10u, (const uint8_t *)"perf", 4u, 0x55u, outIdx, n, outScores, n, 20, &k, &msg) != 0u) return 1;
         int64_t s = (int64_t)floor(outScores[outIdx[0]] * 1000.0);
         for (int i = 0; i < k; i++) s += (int64_t)floor(outScores[outIdx[i]] * 100.0);
         double t1 = now_ms();
@@ -543,16 +539,14 @@ static uint8_t *build_log(uint32_t n, uint32_t seed) {
     return b;
 }
 int main(void) {
-    ibx_init_globals();
     uint8_t *la = build_log(10000, 1), *lb = build_log(10000, 2);
     uint8_t *out = (uint8_t *)calloc(20000 * 16, 1);
-    IbxBytesView va = { la, 160000u }, vb = { lb, 160000u };
-    IbxU8Arr vo = { out, 320000u };
-    ibx_mergeCrdtLogs(va, vb, vo);
+    int32_t cnt = 0; const char *msg = NULL;
+    if (binary_crdt_merge_mergeCrdtLogs(la, 160000u, lb, 160000u, out, 320000u, &cnt, &msg) != 0u) return 1;
     double times[5]; int32_t ans = 0;
     for (int r = 0; r < 5; r++) {
         double t0 = now_ms();
-        int32_t cnt = ibx_mergeCrdtLogs(va, vb, vo);
+        if (binary_crdt_merge_mergeCrdtLogs(la, 160000u, lb, 160000u, out, 320000u, &cnt, &msg) != 0u) return 1;
         double t1 = now_ms();
         times[r] = t1 - t0;
         int32_t s = cnt;
@@ -719,19 +713,18 @@ __bench(() => { const c = scanJsonTokens(JSON_SRC, OUT_KIND, OUT_START, OUT_LEN)
 #include "json_token_scan.h"
 static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6; }
 int main(void) {
-    ibx_init_globals();
     const char *row = "{\\"id\\":12345,\\"name\\":\\"exact\\\\\\"fast\\\\\\"\\",\\"score\\":98.75,\\"ok\\":true,\\"tags\\":[\\"ts\\",\\"rust\\",\\"web\\"]}\\n";
     uint32_t rlen = (uint32_t)strlen(row), reps = 524288u / rlen, total = reps * rlen;
     uint8_t *src = (uint8_t *)malloc(total);
     for (uint32_t r = 0; r < reps; r++) memcpy(src + r * rlen, row, rlen);
     uint8_t *ok = (uint8_t *)calloc(200000, 1);
     uint32_t *os = (uint32_t *)calloc(200000, 4), *ol = (uint32_t *)calloc(200000, 4);
-    IbxBytesView vs = { src, total }; IbxU8Arr vk = { ok, 200000u }; IbxU32Arr vst = { os, 200000u }, vln = { ol, 200000u };
-    ibx_scanJsonTokens(vs, vk, vst, vln);
+    int32_t c = 0; const char *msg = NULL;
+    if (json_token_scan_scanJsonTokens(src, total, ok, 200000u, os, 200000u, ol, 200000u, &c, &msg) != 0u) return 1;
     double times[5]; int32_t ans = 0;
     for (int r = 0; r < 5; r++) {
         double t0 = now_ms();
-        int32_t c = ibx_scanJsonTokens(vs, vk, vst, vln);
+        if (json_token_scan_scanJsonTokens(src, total, ok, 200000u, os, 200000u, ol, 200000u, &c, &msg) != 0u) return 1;
         double t1 = now_ms();
         times[r] = t1 - t0; ans = c + (int32_t)ol[c - 2];
     }
@@ -873,22 +866,20 @@ __bench(() => {
 #include "audio_biquad_fft.h"
 static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6; }
 int main(void) {
-    ibx_init_globals();
     uint32_t na = 16384, nf = 2048;
     float *samp = (float *)malloc(na * 4), *out = (float *)malloc(na * 4);
     for (uint32_t i = 0; i < na; i++) samp[i] = (float)(sin(i * 0.05) * 0.6 + cos(i * 0.17) * 0.3);
     double *re = (double *)malloc(nf * 8), *im = (double *)malloc(nf * 8);
     double *tc = (double *)malloc((nf / 2) * 8), *ts = (double *)malloc((nf / 2) * 8);
     for (uint32_t k = 0; k < nf / 2; k++) { double ang = -2.0 * M_PI * k / nf; tc[k] = cos(ang); ts[k] = sin(ang); }
-    IbxF32Arr vs = { samp, na }, vo = { out, na };
-    IbxF64Arr vre = { re, nf }, vim = { im, nf }, vtc = { tc, nf / 2 }, vts = { ts, nf / 2 };
-    ibx_biquadCascade(vs, vo);
+    double e = 0.0, m = 0.0; const char *msg = NULL;
+    if (audio_biquad_fft_biquadCascade(samp, na, out, na, &e, &msg) != 0u) return 1;
     double times[5]; int64_t ans = 0;
     for (int r = 0; r < 5; r++) {
         double t0 = now_ms();
-        double e = ibx_biquadCascade(vs, vo);
+        if (audio_biquad_fft_biquadCascade(samp, na, out, na, &e, &msg) != 0u) return 1;
         for (uint32_t i = 0; i < nf; i++) { re[i] = (double)out[i]; im[i] = 0.0; }
-        double m = ibx_fftRadix2(vre, vim, vtc, vts);
+        if (audio_biquad_fft_fftRadix2(re, nf, im, nf, tc, nf / 2, ts, nf / 2, &m, &msg) != 0u) return 1;
         double t1 = now_ms();
         times[r] = t1 - t0; ans = (int64_t)floor(e) + (int64_t)m;
     }
@@ -1031,7 +1022,6 @@ __bench(() => detectCollisionPairs(PX, PY, RAD, CELL_HEAD, NEXT_ENT, OUT_PAIRS, 
 #include "spatial_hash_broadphase.h"
 static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6; }
 int main(void) {
-    ibx_init_globals();
     uint32_t n = 4096;
     float *px = (float *)malloc(n * 4), *py = (float *)malloc(n * 4), *rad = (float *)malloc(n * 4);
     uint32_t s = 123456789u;
@@ -1042,13 +1032,12 @@ int main(void) {
     }
     int32_t *ch = (int32_t *)malloc(4096 * 4), *ne = (int32_t *)malloc(n * 4);
     uint16_t *op = (uint16_t *)malloc(65536 * 2);
-    IbxF32Arr vx = { px, n }, vy = { py, n }, vr = { rad, n };
-    IbxI32Arr vch = { ch, 4096 }, vne = { ne, n }; IbxU16Arr vop = { op, 65536 };
-    ibx_detectCollisionPairs(vx, vy, vr, vch, vne, vop, 1.0 / 20.0);
-    double times[5]; int32_t ans = 0;
+    int32_t ans = 0; const char *msg = NULL;
+    if (spatial_hash_broadphase_detectCollisionPairs(px, n, py, n, rad, n, ch, 4096u, ne, n, op, 65536u, 1.0 / 20.0, &ans, &msg) != 0u) return 1;
+    double times[5];
     for (int r = 0; r < 5; r++) {
         double t0 = now_ms();
-        ans = ibx_detectCollisionPairs(vx, vy, vr, vch, vne, vop, 1.0 / 20.0);
+        if (spatial_hash_broadphase_detectCollisionPairs(px, n, py, n, rad, n, ch, 4096u, ne, n, op, 65536u, 1.0 / 20.0, &ans, &msg) != 0u) return 1;
         double t1 = now_ms();
         times[r] = t1 - t0;
     }
@@ -1148,7 +1137,7 @@ function main() {
       const cMainPath = join(kdir, 'main.c');
       const cBin = join(kdir, 'ibx_native');
       writeFileSync(cMainPath, w.cMain);
-      timedCompile('clang', ['-O3', '-ffp-contract=off', '-fno-fast-math', '-I', bdir, cMainPath, join(bdir, `lib${w.stem}.a`), '-lm', '-o', cBin]);
+      timedCompile('clang', ['-O3', '-ffp-contract=off', '-fno-fast-math', '-I', join(bdir, 'include', w.stem), cMainPath, join(bdir, `lib${w.stem}.a`), '-lm', '-o', cBin]);
 
       // 2. rust-opt
       const rsPath = join(kdir, 'bench.rs');

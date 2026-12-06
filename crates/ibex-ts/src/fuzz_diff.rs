@@ -326,11 +326,16 @@ export function mixWrite(dstF64: Float64Array, srcU32: Uint32Array): f64 {
     );
     c_src.push_str(
         r#"
+#include <stdio.h>
 int main(void) {
     uint64_t raw[16] = {0};
-    IbxF64Arr f = { (double *)(void *)raw, 8u };
-    IbxU32Arr u = { (uint32_t *)(void *)(raw + 2), 8u };
-    ibx_mixWrite(f, u);
+    double out = 0.0;
+    const char *msg = NULL;
+    uint32_t st = ibx_mixWrite((double *)(void *)raw, 8u, (const uint32_t *)(void *)(raw + 2), 8u, &out, &msg);
+    if (st != IBX_OK) {
+        fprintf(stderr, "ibex-ts trap (%u): %s\n", st, msg ? msg : "trap");
+        return 1;
+    }
     return 0;
 }
 "#,

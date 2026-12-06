@@ -1,15 +1,14 @@
-//! Dual-target production bundle emitter (`--bundle <dir>`): compiles one `.ibx.ts` entry into
-//! a complete self-contained native + web + `ibex-vm` artifact directory:
-//!   - `<stem>.c` + `<stem>.h` + `lib<stem>.a` (static archive via `clang -c` + `ar rcs`)
-//!   - `<stem>.rs` (safe standalone Rust FFI wrapper)
-//!   - `<stem>_seam.rs` (`ibex-vm` + `ibex-seam` native leaf registration bridge)
-//!   - `<stem>.mjs` (zero-Wasm plain browser ES module)
-//!   - `<stem>.seam.mjs` (universal native-leaf / web / OTA-fallback ES module)
-//!   - `<stem>.d.ts` (strict TypeScript caller declarations)
-//!   - `<stem>.ibc` (precompiled `ibex3` bytecode fallback)
-//!   - `<stem>.cert.json` (certification + content-hash manifest)
+//! Cross-platform production bundle emitter (`--bundle <dir>`): compiles one `.ibx.ts` entry into
+//! a complete self-contained native + mobile (Swift 6 + Kotlin/JNI) + web + `ibex-vm` package:
+//!   - `include/<stem>/<stem>.h` + `include/<stem>/module.modulemap` (self-contained flat C11 header)
+//!   - `<stem>.c` + `lib<stem>.a` (strict ISO C11 `-std=c11 -pedantic-errors -O3 -ffp-contract=off`)
+//!   - `<stem>.rs` (safe `no_std`-compatible non-aborting Rust FFI wrapper)
+//!   - `<stem>_seam.rs` (`ibex-vm` + `ibex-seam` non-aborting native leaf bridge)
+//!   - `<stem>.swift` (Swift 6 `nonisolated` zero-copy wrapper with typed `throws(TrapError)`)
+//!   - `<stem>_jni.c` + `<stem>.kt` + `<stem>.proguard-rules.pro` (hardened Kotlin/Android/JVM JNI)
+//!   - `<stem>.mjs` + `<stem>.seam.mjs` + `<stem>.d.ts` + `<stem>.ibc` + `<stem>.cert.json`
 //!
-//! @ref LLP 0017.001#21-strictly-scalar--flat-buffer-view-exports-pure-2a-decoupled-from-optimization-tier — dual-target bundle emission
+//! @ref LLP 0017.003#3-multi-module-hygiene--deterministic-identifiers — multi-platform bundle layout
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -17,21 +16,32 @@ use std::process::{Command, Stdio};
 
 use crate::CheckedModule;
 use crate::emit_c::{CEmitOptions, emit_c};
-use crate::emit_c_rt::emit_h;
+use crate::emit_c_rt::emit_h_named;
 use crate::emit_js::{JsEmitOptions, emit_js};
+use crate::emit_kt::{emit_jni_c, emit_kt, emit_proguard};
 use crate::emit_rs::{emit_dts, emit_rs, module_content_hash};
 use crate::emit_seam::{emit_seam_js, emit_seam_rs};
+use crate::emit_swift::{emit_modulemap, emit_swift};
+use crate::trap::{check_embeddable_module, sanitize_c_stem};
 
 /// Paths written by [`emit_bundle`].
 #[derive(Clone, Debug)]
 pub struct BundleManifest {
     pub stem: String,
+    pub symbol_prefix: String,
+    pub jvm_package: String,
     pub content_hash: u64,
+    pub include_dir: PathBuf,
     pub c_path: PathBuf,
     pub h_path: PathBuf,
+    pub modulemap_path: PathBuf,
     pub static_lib_path: PathBuf,
     pub rs_path: PathBuf,
     pub seam_rs_path: PathBuf,
+    pub swift_path: PathBuf,
+    pub jni_c_path: PathBuf,
+    pub kt_path: PathBuf,
+    pub proguard_path: PathBuf,
     pub mjs_path: PathBuf,
     pub seam_mjs_path: PathBuf,
     pub dts_path: PathBuf,
@@ -39,7 +49,8 @@ pub struct BundleManifest {
     pub cert_json_path: PathBuf,
 }
 
-/// Compile emitted C11 source into a static library (`lib<stem>.a`) via `clang -c` + `ar rcs`.
+/// Compile emitted strict ISO C11 source into a static library (`lib<stem>.a`) via
+/// `clang -std=c11 -pedantic-errors -Wall -Wextra -Werror -c` + `ar rcs`.
 pub fn compile_c_to_static_lib(
     c_source: &str,
     out_archive: &Path,
@@ -47,7 +58,12 @@ pub fn compile_c_to_static_lib(
 ) -> Result<(), String> {
     let obj_path = out_archive.with_extension("o");
     let mut cmd = Command::new("clang");
-    cmd.arg("-std=gnu11")
+    cmd.arg("-std=c11")
+        .arg("-pedantic-errors")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-Wno-pass-failed")
         .arg(if opts.fast_build { "-O1" } else { "-O3" })
         .arg("-ffp-contract=off")
         .arg("-fno-fast-math")
@@ -105,24 +121,53 @@ pub fn compile_c_to_static_lib(
     Ok(())
 }
 
-/// Emit the complete dual-target bundle for `checked` into `out_dir`.
+/// Emit the complete multi-platform bundle for `checked` into `out_dir` with default JVM package `ibx.<stem>`.
 pub fn emit_bundle(
     checked: &CheckedModule,
     stem: &str,
     out_dir: &Path,
     opts: &CEmitOptions,
 ) -> Result<BundleManifest, String> {
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| format!("failed to create bundle dir {}: {e}", out_dir.display()))?;
+    let clean = sanitize_c_stem(stem);
+    let pkg = format!("ibx.{clean}");
+    emit_bundle_with_package(checked, &clean, &pkg, out_dir, opts)
+}
+
+/// Emit the complete multi-platform bundle for `checked` with an explicit `jvm_package`.
+pub fn emit_bundle_with_package(
+    checked: &CheckedModule,
+    stem: &str,
+    jvm_package: &str,
+    out_dir: &Path,
+    opts: &CEmitOptions,
+) -> Result<BundleManifest, String> {
+    check_embeddable_module(&checked.module, &checked.report)?;
+
+    let clean = sanitize_c_stem(stem);
+    let prefix = if opts.symbol_prefix.is_empty() {
+        format!("{clean}_")
+    } else {
+        opts.symbol_prefix.clone()
+    };
+
+    let include_dir = out_dir.join("include").join(&clean);
+    std::fs::create_dir_all(&include_dir)
+        .map_err(|e| format!("failed to create include dir {}: {e}", include_dir.display()))?;
 
     let lib_opts = CEmitOptions {
         emit_main: false,
+        symbol_prefix: prefix.clone(),
         ..opts.clone()
     };
     let c_src = emit_c(&checked.module, &lib_opts);
-    let h_src = emit_h(&checked.module, &lib_opts.symbol_prefix);
-    let rs_src = emit_rs(&checked.module, &lib_opts.symbol_prefix, Some(stem));
-    let seam_rs_src = emit_seam_rs(&checked.module, &lib_opts.symbol_prefix, Some(stem));
+    let h_src = emit_h_named(&checked.module, &clean, &prefix);
+    let modulemap_src = emit_modulemap(&clean);
+    let rs_src = emit_rs(&checked.module, &prefix, Some(&clean));
+    let seam_rs_src = emit_seam_rs(&checked.module, &prefix, Some(&clean));
+    let swift_src = emit_swift(&checked.module, &clean, &prefix);
+    let jni_c_src = emit_jni_c(&checked.module, &clean, &prefix, jvm_package);
+    let kt_src = emit_kt(&checked.module, &clean, jvm_package);
+    let proguard_src = emit_proguard(&clean, jvm_package);
     let mjs_src = emit_js(
         &checked.module,
         &JsEmitOptions {
@@ -135,41 +180,59 @@ pub fn emit_bundle(
     let ibc_bytes = crate::compile_to_ibc(&checked.module, false)?;
     let content_hash = module_content_hash(&checked.module);
 
-    let c_path = out_dir.join(format!("{stem}.c"));
-    let h_path = out_dir.join(format!("{stem}.h"));
-    let static_lib_path = out_dir.join(format!("lib{stem}.a"));
-    let rs_path = out_dir.join(format!("{stem}.rs"));
-    let seam_rs_path = out_dir.join(format!("{stem}_seam.rs"));
-    let mjs_path = out_dir.join(format!("{stem}.mjs"));
-    let seam_mjs_path = out_dir.join(format!("{stem}.seam.mjs"));
-    let dts_path = out_dir.join(format!("{stem}.d.ts"));
-    let ibc_path = out_dir.join(format!("{stem}.ibc"));
-    let cert_json_path = out_dir.join(format!("{stem}.cert.json"));
+    let c_path = out_dir.join(format!("{clean}.c"));
+    let h_path = include_dir.join(format!("{clean}.h"));
+    let modulemap_path = include_dir.join("module.modulemap");
+    let static_lib_path = out_dir.join(format!("lib{clean}.a"));
+    let rs_path = out_dir.join(format!("{clean}.rs"));
+    let seam_rs_path = out_dir.join(format!("{clean}_seam.rs"));
+    let swift_path = out_dir.join(format!("{clean}.swift"));
+    let jni_c_path = out_dir.join(format!("{clean}_jni.c"));
+    let kt_path = out_dir.join(format!("{clean}.kt"));
+    let proguard_path = out_dir.join(format!("{clean}.proguard-rules.pro"));
+    let mjs_path = out_dir.join(format!("{clean}.mjs"));
+    let seam_mjs_path = out_dir.join(format!("{clean}.seam.mjs"));
+    let dts_path = out_dir.join(format!("{clean}.d.ts"));
+    let ibc_path = out_dir.join(format!("{clean}.ibc"));
+    let cert_json_path = out_dir.join(format!("{clean}.cert.json"));
 
     std::fs::write(&c_path, &c_src).map_err(|e| e.to_string())?;
     std::fs::write(&h_path, &h_src).map_err(|e| e.to_string())?;
+    std::fs::write(&modulemap_path, &modulemap_src).map_err(|e| e.to_string())?;
     compile_c_to_static_lib(&c_src, &static_lib_path, &lib_opts)?;
     std::fs::write(&rs_path, &rs_src).map_err(|e| e.to_string())?;
     std::fs::write(&seam_rs_path, &seam_rs_src).map_err(|e| e.to_string())?;
+    std::fs::write(&swift_path, &swift_src).map_err(|e| e.to_string())?;
+    std::fs::write(&jni_c_path, &jni_c_src).map_err(|e| e.to_string())?;
+    std::fs::write(&kt_path, &kt_src).map_err(|e| e.to_string())?;
+    std::fs::write(&proguard_path, &proguard_src).map_err(|e| e.to_string())?;
     std::fs::write(&mjs_path, &mjs_src).map_err(|e| e.to_string())?;
     std::fs::write(&seam_mjs_path, &seam_mjs_src).map_err(|e| e.to_string())?;
     std::fs::write(&dts_path, &dts_src).map_err(|e| e.to_string())?;
     std::fs::write(&ibc_path, &ibc_bytes).map_err(|e| e.to_string())?;
 
     let cert_json = format!(
-        "{{\n  \"stem\": \"{stem}\",\n  \"content_hash\": \"0x{content_hash:016x}\",\n  \"report\": {}\n}}\n",
+        "{{\n  \"stem\": \"{clean}\",\n  \"symbol_prefix\": \"{prefix}\",\n  \"jvm_package\": \"{jvm_package}\",\n  \"abi_version\": 1,\n  \"content_hash\": \"0x{content_hash:016x}\",\n  \"report\": {}\n}}\n",
         checked.report.format_json()
     );
     std::fs::write(&cert_json_path, cert_json).map_err(|e| e.to_string())?;
 
     Ok(BundleManifest {
-        stem: stem.to_owned(),
+        stem: clean,
+        symbol_prefix: prefix,
+        jvm_package: jvm_package.to_owned(),
         content_hash,
+        include_dir,
         c_path,
         h_path,
+        modulemap_path,
         static_lib_path,
         rs_path,
         seam_rs_path,
+        swift_path,
+        jni_c_path,
+        kt_path,
+        proguard_path,
         mjs_path,
         seam_mjs_path,
         dts_path,

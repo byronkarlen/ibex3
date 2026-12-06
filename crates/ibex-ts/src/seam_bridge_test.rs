@@ -26,33 +26,25 @@ use ibex_vm::{Vm, VmConfig, alloc_external_native_fn, register_external_native};
 
 use crate::{CEmitOptions, check_and_certify, compile_to_ibc, emit_c};
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct IbxSlabViewC {
-    rows: *const u8,
-    dir: *const u8,
-    pool: *const u8,
-    len: u32,
-    stride: u32,
-    pool_len: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct IbxU32ArrC {
-    ptr: *mut u32,
-    len: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct IbxF64ArrC {
-    ptr: *mut f64,
-    len: u32,
-}
-
-type FilterFeedFn = unsafe extern "C" fn(IbxSlabViewC, f64, u32, IbxU32ArrC) -> i32;
-type RunBurstFn = unsafe extern "C" fn(IbxF64ArrC, IbxF64ArrC, i32) -> f64;
+type FilterFeedFn = unsafe extern "C" fn(
+    *const u8,
+    u32,
+    f64,
+    u32,
+    *mut u32,
+    u32,
+    *mut i32,
+    *mut *const core::ffi::c_char,
+) -> u32;
+type RunBurstFn = unsafe extern "C" fn(
+    *const f64,
+    u32,
+    *mut f64,
+    u32,
+    i32,
+    *mut f64,
+    *mut *const core::ffi::c_char,
+) -> u32;
 
 unsafe extern "C" {
     fn dlopen(filename: *const core::ffi::c_char, flags: core::ffi::c_int) -> *mut core::ffi::c_void;
@@ -110,39 +102,6 @@ fn compile_c_to_dylib(c_source: &str, out_dylib: &Path) {
     );
 }
 
-fn open_ibsl_view_c(bytes: &[u8], expected_stride: u32) -> Option<IbxSlabViewC> {
-    if bytes.len() < 64 || &bytes[0..4] != b"IBSL" {
-        return None;
-    }
-    let ver = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    let len = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
-    let stride = u32::from_le_bytes(bytes[28..32].try_into().ok()?);
-    let dir_off = u32::from_le_bytes(bytes[36..40].try_into().ok()?) as usize;
-    let rows_off = u32::from_le_bytes(bytes[40..44].try_into().ok()?) as usize;
-    let pool_off = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;
-    let pool_len = u32::from_le_bytes(bytes[48..52].try_into().ok()?);
-    if ver != 1 || stride != expected_stride || (stride & 7) != 0 {
-        return None;
-    }
-    let dir_end = dir_off.checked_add((len as usize).checked_mul(24)?)?;
-    let rows_end = rows_off.checked_add((len as usize).checked_mul(stride as usize)?)?;
-    let pool_end = pool_off.checked_add(pool_len as usize)?;
-    if dir_end > rows_off || rows_end > pool_off || pool_end > bytes.len() {
-        return None;
-    }
-    Some(IbxSlabViewC {
-        rows: unsafe { bytes.as_ptr().add(rows_off) },
-        dir: unsafe { bytes.as_ptr().add(dir_off) },
-        pool: unsafe { bytes.as_ptr().add(pool_off) },
-        len,
-        stride,
-        pool_len,
-    })
-}
-
-/// Content-hash + pre-execution resumability native-leaf dispatcher registered on `ibex-vm`.
-/// op_id 0 = `dispatchFilterFeed(rawBytes, minScore, catMask, outIdx, contentHashLo, fallbackFn)`
-/// op_id 1 = `dispatchSumTreeBurst(heights, sums, base, contentHashLo, fallbackFn)`
 fn ibx_seam_dispatcher(
     vm: &mut Vm,
     _this: Value,
@@ -159,21 +118,45 @@ fn ibx_seam_dispatcher(
                 FALLBACK_HITS.fetch_add(1, Ordering::Relaxed);
                 return vm.call_value(args[5], Value::UNDEFINED, &args[0..4]);
             }
-            // Zero-copy raw pointer extraction directly from `ibex-vm`'s live JS TypedArrays!
-            let raw_bytes = as_bytes(vm, args[0]).ok_or(Value::UNDEFINED)?;
-            let slab_c = open_ibsl_view_c(raw_bytes, 16).ok_or(Value::UNDEFINED)?;
-            let out_bytes = as_bytes(vm, args[3]).ok_or(Value::UNDEFINED)?;
-            if !(out_bytes.as_ptr() as usize).is_multiple_of(4) {
-                return Err(Value::UNDEFINED);
-            }
-            let out_c = IbxU32ArrC {
-                ptr: out_bytes.as_ptr() as *mut u32,
-                len: (out_bytes.len() / 4) as u32,
+            // Zero-copy raw pointer extraction (all `&Vm` borrows end before calling C or raising JS error!).
+            let (raw_ptr, raw_len) = {
+                let raw_bytes = as_bytes(vm, args[0]).ok_or(Value::UNDEFINED)?;
+                (raw_bytes.as_ptr(), raw_bytes.len() as u32)
+            };
+            let (out_ptr, out_len) = {
+                let out_bytes = as_bytes(vm, args[3]).ok_or(Value::UNDEFINED)?;
+                if !(out_bytes.as_ptr() as usize).is_multiple_of(4) {
+                    return Err(Value::UNDEFINED);
+                }
+                (out_bytes.as_ptr() as *mut u32, (out_bytes.len() / 4) as u32)
             };
             let min_score = args[1].as_f64().unwrap_or(0.0);
             let cat_mask = args[2].as_f64().unwrap_or(0.0) as u32;
             let f: FilterFeedFn = unsafe { core::mem::transmute(fn_addr) };
-            let count = unsafe { f(slab_c, min_score, cat_mask, out_c) };
+            let mut count: i32 = 0;
+            let mut trap_msg: *const core::ffi::c_char = core::ptr::null();
+            let st = unsafe {
+                f(
+                    raw_ptr,
+                    raw_len,
+                    min_score,
+                    cat_mask,
+                    out_ptr,
+                    out_len,
+                    &mut count,
+                    &mut trap_msg,
+                )
+            };
+            if st != 0 {
+                let msg = if trap_msg.is_null() {
+                    "ibex-ts trap"
+                } else {
+                    unsafe { core::ffi::CStr::from_ptr(trap_msg) }
+                        .to_str()
+                        .unwrap_or("ibex-ts trap")
+                };
+                return Err(vm.make_range_error(msg));
+            }
             NATIVE_HITS.fetch_add(1, Ordering::Relaxed);
             Ok(Value::from_f64(count as f64))
         }
@@ -185,24 +168,35 @@ fn ibx_seam_dispatcher(
                 FALLBACK_HITS.fetch_add(1, Ordering::Relaxed);
                 return vm.call_value(args[4], Value::UNDEFINED, &args[0..3]);
             }
-            let h_bytes = as_bytes(vm, args[0]).ok_or(Value::UNDEFINED)?;
-            let s_bytes = as_bytes(vm, args[1]).ok_or(Value::UNDEFINED)?;
-            if !(h_bytes.as_ptr() as usize).is_multiple_of(8)
-                || !(s_bytes.as_ptr() as usize).is_multiple_of(8)
-            {
-                return Err(Value::UNDEFINED);
-            }
-            let h_c = IbxF64ArrC {
-                ptr: h_bytes.as_ptr() as *mut f64,
-                len: (h_bytes.len() / 8) as u32,
+            let (h_ptr, h_len) = {
+                let h_bytes = as_bytes(vm, args[0]).ok_or(Value::UNDEFINED)?;
+                if !(h_bytes.as_ptr() as usize).is_multiple_of(8) {
+                    return Err(Value::UNDEFINED);
+                }
+                (h_bytes.as_ptr() as *const f64, (h_bytes.len() / 8) as u32)
             };
-            let s_c = IbxF64ArrC {
-                ptr: s_bytes.as_ptr() as *mut f64,
-                len: (s_bytes.len() / 8) as u32,
+            let (s_ptr, s_len) = {
+                let s_bytes = as_bytes(vm, args[1]).ok_or(Value::UNDEFINED)?;
+                if !(s_bytes.as_ptr() as usize).is_multiple_of(8) {
+                    return Err(Value::UNDEFINED);
+                }
+                (s_bytes.as_ptr() as *mut f64, (s_bytes.len() / 8) as u32)
             };
             let base = args[2].as_f64().unwrap_or(0.0) as i32;
             let f: RunBurstFn = unsafe { core::mem::transmute(fn_addr) };
-            let ans = unsafe { f(h_c, s_c, base) };
+            let mut ans: f64 = 0.0;
+            let mut trap_msg: *const core::ffi::c_char = core::ptr::null();
+            let st = unsafe { f(h_ptr, h_len, s_ptr, s_len, base, &mut ans, &mut trap_msg) };
+            if st != 0 {
+                let msg = if trap_msg.is_null() {
+                    "ibex-ts trap"
+                } else {
+                    unsafe { core::ffi::CStr::from_ptr(trap_msg) }
+                        .to_str()
+                        .unwrap_or("ibex-ts trap")
+                };
+                return Err(vm.make_range_error(msg));
+            }
             NATIVE_HITS.fetch_add(1, Ordering::Relaxed);
             Ok(Value::from_f64(ans))
         }
@@ -418,6 +412,22 @@ function checkOutputsEqual(count) {{
     for (let i = 0; i < count; i++) if (OUT_A[i] !== OUT_B[i]) return 0;
     return 1;
 }}
+function testNativeTrapCatchable() {{
+    let ok = 0;
+    // 1. Corrupt slab trapped in native C11 leaf -> catchable JS RangeError!
+    try {{
+        __ibxLeafFilter(new Uint8Array([1, 2, 3, 4]), 1500.0, 0x15, OUT_A, {pb_hash_lo}, filterFeedBytes);
+    }} catch (e) {{
+        if (e instanceof RangeError) ok += 1;
+    }}
+    // 2. Aliased mutable buffer in SumTree native C11 leaf -> catchable JS RangeError!
+    try {{
+        __ibxLeafSumTree(G_SUMS, G_SUMS, 16384, {st_hash_lo}, runBurst);
+    }} catch (e) {{
+        if (e instanceof RangeError) ok += 1;
+    }}
+    return ok;
+}}
 "#
     );
     let d_ibc = ibex_compile::compile_source(
@@ -498,6 +508,15 @@ function checkOutputsEqual(count) {{
     let st_nat_ms = st_nat_samples[1];
     let st_ibc_ms = st_ibc_samples[1];
     assert_eq!(sv_nat.as_f64(), sv_ibc.as_f64(), "SumTree native != .ibc!");
+
+    // (D) Verify non-aborting native C11 leaf traps surface as catchable JS `RangeError` inside `ibex-vm`!
+    let f_trap = vm.get_global("testNativeTrapCatchable");
+    let caught = vm.call_value(f_trap, Value::UNDEFINED, &[]).unwrap();
+    assert_eq!(
+        caught.as_f64(),
+        Some(2.0),
+        "native C11 leaf traps MUST be catchable as JS RangeError inside ibex-vm!"
+    );
 
     eprintln!(
         "E2E ibex-vm <-> ibex-seam <-> Ibex TS C11 leaf:\n  \
