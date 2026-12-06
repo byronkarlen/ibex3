@@ -2,12 +2,12 @@
   "schema_version": 1,
   "llp": "LLP 0015",
   "verified_tier": "Phases 0-1 (VM-granularity T1b server containment + verified out-of-cage kernel/verifier core)",
-  "git_sha": "b057786cffc657e34e9176793883704faf48b517",
+  "git_sha": "f23ebe07cda8d165b9c001eded51a01f1def00f2",
   "dirty_files_at_generation": 0,
-  "generated_utc": "2026-12-06T12:51:28Z",
+  "generated_utc": "2026-12-06T21:47:54Z",
   "tcb_doc": "TCB.md",
   "release_binary_sha256": {
-    "target/release/ibex3": "2c8ade43e82e2d40f1d050c0a346fe5df5ce3196fff3709b3b7c10c589aa2223"
+    "target/release/ibex3": "e7f5ad7a8fa9c9b07450e7930a9dbecf0e95020cbfd4de46507f30a2ee922cf3"
   },
   "provers": {
     "lean4": "Lean (version 4.34.1, arm64-apple-darwin24.6.0, commit 5045d0056413266e57c625dcd7c365b10e377c52, Release)",
@@ -39,7 +39,7 @@
     "verus": {
       "status": "passed",
       "entry": "formal/verus/lib.rs",
-      "verified_obligations": 279,
+      "verified_obligations": 285,
       "errors": 0,
       "assume_or_admit_or_external_body": 0,
       "modules": [
@@ -62,9 +62,9 @@
       "status": "passed",
       "harness": "formal/cbmc/dispatch_abi_proofs.c",
       "target_header": "crates/ibex-vm/src/dispatch_abi.h",
-      "verified_proofs": 10,
+      "verified_proofs": 11,
       "errors": 0,
-      "proofs": ["proof_ept_resolve_sound", "proof_ept_buffer_ro_and_rw_fail_closed", "proof_ept_typed_array_ro_and_rw_bounds", "proof_str_raw_view_ext_and_slice_clamped", "proof_pack_sv_noalloc_sound", "proof_unpack_sv_no_tag_forgery", "proof_inline_ta_get_bounds_and_nanbox_sound", "proof_inline_ta_put_fail_closed_and_bounds", "proof_inline_str_strict_eq_clamped", "proof_inline_read_own_slot_bounds_and_no_tag_forgery"]
+      "proofs": ["proof_ept_resolve_sound", "proof_ept_buffer_ro_and_rw_fail_closed", "proof_ept_typed_array_ro_and_rw_bounds", "proof_str_raw_view_ext_and_slice_clamped", "proof_pack_sv_noalloc_sound", "proof_unpack_sv_no_tag_forgery", "proof_inline_ta_get_bounds_and_nanbox_sound", "proof_inline_ta_put_fail_closed_and_bounds", "proof_inline_str_strict_eq_clamped", "proof_inline_read_own_slot_bounds_and_no_tag_forgery", "proof_f64_to_f32_safe_bounds_and_exact"]
     }
   },
   "claims_ledger": {
