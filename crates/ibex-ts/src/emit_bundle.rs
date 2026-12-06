@@ -19,10 +19,13 @@ use crate::emit_c::{CEmitOptions, emit_c};
 use crate::emit_c_rt::emit_h_named;
 use crate::emit_js::{JsEmitOptions, emit_js};
 use crate::emit_kt::{emit_jni_c, emit_kt, emit_proguard};
-use crate::emit_rs::{emit_dts, emit_rs, module_content_hash};
-use crate::emit_seam::{emit_seam_js, emit_seam_rs};
+use crate::emit_rs::{emit_dts, emit_rs, module_content_hash_v2};
+use crate::emit_seam::{SeamEmitOptions, emit_seam_js_with_meta, emit_seam_rs_with_opts};
 use crate::emit_swift::{emit_modulemap, emit_swift};
-use crate::trap::{check_embeddable_module, sanitize_c_stem};
+use crate::trap::{
+    IBX_EMITTER_VERSION, IBX_SEAM_ABI_VERSION, check_embeddable_module,
+    module_all_exports_bounded_t0, sanitize_c_stem, sha256_hex,
+};
 
 /// Paths written by [`emit_bundle`].
 #[derive(Clone, Debug)]
@@ -159,11 +162,26 @@ pub fn emit_bundle_with_package(
         symbol_prefix: prefix.clone(),
         ..opts.clone()
     };
+    let source_sha256 = sha256_hex(checked.source.as_bytes());
+    let content_hash =
+        module_content_hash_v2(&checked.module, &clean, &prefix, checked.source.as_bytes());
+    let is_t0 = module_all_exports_bounded_t0(&checked.module, &checked.report);
+
     let c_src = emit_c(&checked.module, &lib_opts);
     let h_src = emit_h_named(&checked.module, &clean, &prefix);
     let modulemap_src = emit_modulemap(&clean);
     let rs_src = emit_rs(&checked.module, &prefix, Some(&clean));
-    let seam_rs_src = emit_seam_rs(&checked.module, &prefix, Some(&clean));
+    let seam_rs_src = emit_seam_rs_with_opts(
+        &checked.module,
+        &SeamEmitOptions {
+            stem: &clean,
+            prefix: &prefix,
+            link_lib: Some(&clean),
+            source_sha256: &source_sha256,
+            content_hash,
+            is_t0,
+        },
+    );
     let swift_src = emit_swift(&checked.module, &clean, &prefix);
     let jni_c_src = emit_jni_c(&checked.module, &clean, &prefix, jvm_package);
     let kt_src = emit_kt(&checked.module, &clean, jvm_package);
@@ -175,10 +193,9 @@ pub fn emit_bundle_with_package(
             emit_runner: false,
         },
     );
-    let seam_mjs_src = emit_seam_js(&checked.module, true);
+    let seam_mjs_src = emit_seam_js_with_meta(&checked.module, &clean, content_hash, true);
     let dts_src = emit_dts(&checked.module);
     let ibc_bytes = crate::compile_to_ibc(&checked.module, false)?;
-    let content_hash = module_content_hash(&checked.module);
 
     let c_path = out_dir.join(format!("{clean}.c"));
     let h_path = include_dir.join(format!("{clean}.h"));
@@ -211,9 +228,23 @@ pub fn emit_bundle_with_package(
     std::fs::write(&dts_path, &dts_src).map_err(|e| e.to_string())?;
     std::fs::write(&ibc_path, &ibc_bytes).map_err(|e| e.to_string())?;
 
+    let mut clean_report = checked.report.clone();
+    clean_report.filename = clean_report
+        .filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&clean)
+        .to_owned();
+    let tier_str = if is_t0 { "T0" } else { "T1" };
+    let c_sha256 = sha256_hex(c_src.as_bytes());
+    let h_sha256 = sha256_hex(h_src.as_bytes());
+    let seam_rs_sha256 = sha256_hex(seam_rs_src.as_bytes());
+    let seam_mjs_sha256 = sha256_hex(seam_mjs_src.as_bytes());
+    let mjs_sha256 = sha256_hex(mjs_src.as_bytes());
+    let dts_sha256 = sha256_hex(dts_src.as_bytes());
     let cert_json = format!(
-        "{{\n  \"stem\": \"{clean}\",\n  \"symbol_prefix\": \"{prefix}\",\n  \"jvm_package\": \"{jvm_package}\",\n  \"abi_version\": 1,\n  \"content_hash\": \"0x{content_hash:016x}\",\n  \"report\": {}\n}}\n",
-        checked.report.format_json()
+        "{{\n  \"stem\": \"{clean}\",\n  \"symbol_prefix\": \"{prefix}\",\n  \"jvm_package\": \"{jvm_package}\",\n  \"emitter_version\": \"{IBX_EMITTER_VERSION}\",\n  \"abi_version\": 1,\n  \"seam_abi_version\": {IBX_SEAM_ABI_VERSION},\n  \"tier\": \"{tier_str}\",\n  \"content_hash\": \"0x{content_hash:016x}\",\n  \"content_hash_hex\": \"{content_hash:016x}\",\n  \"source_sha256\": \"{source_sha256}\",\n  \"artifacts_sha256\": {{\n    \"{clean}.c\": \"{c_sha256}\",\n    \"{clean}.h\": \"{h_sha256}\",\n    \"{clean}_seam.rs\": \"{seam_rs_sha256}\",\n    \"{clean}.seam.mjs\": \"{seam_mjs_sha256}\",\n    \"{clean}.mjs\": \"{mjs_sha256}\",\n    \"{clean}.d.ts\": \"{dts_sha256}\"\n  }},\n  \"report\": {}\n}}\n",
+        clean_report.format_json()
     );
     std::fs::write(&cert_json_path, cert_json).map_err(|e| e.to_string())?;
 

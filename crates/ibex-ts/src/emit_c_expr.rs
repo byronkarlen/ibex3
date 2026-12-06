@@ -21,6 +21,7 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
         | ExprKind::NewValueArray { .. }
         | ExprKind::ValueArrayPush { .. }
         | ExprKind::StrSlice { .. }
+        | ExprKind::StrOp { .. }
         | ExprKind::BinaryRead { .. } => true,
         ExprKind::IndexGet {
             buf,
@@ -62,7 +63,6 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
                 || expr_may_trap_or_call(else_expr)
         }
         ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_may_trap_or_call),
         _ => false,
@@ -227,6 +227,7 @@ impl<'a> FnCEmitter<'a> {
                     }
                 }
                 let st = self.fresh("st");
+                evaled.push("ibx_budget".to_owned());
                 if matches!(f.ret_ty, Ty::Void | Ty::Error) {
                     evaled.push("ibx_msg".to_owned());
                     self.write_indent();
@@ -689,15 +690,15 @@ impl<'a> FnCEmitter<'a> {
                 res
             }
             ExprKind::StrOp { op, args } => {
-                let helper = match op {
-                    StrOp::Eq => "ibx_str_eq",
-                    StrOp::StartsWith => "ibx_str_starts_with",
-                    StrOp::Contains => "ibx_str_contains",
-                    StrOp::ContainsAsciiFold => "ibx_str_contains_fold",
-                    StrOp::Compare => "ibx_str_compare",
-                    StrOp::Hash32 => "ibx_str_hash32",
+                let (helper, rty) = match op {
+                    StrOp::Eq => ("ibx_str_eq", "uint8_t"),
+                    StrOp::StartsWith => ("ibx_str_starts_with", "uint8_t"),
+                    StrOp::Contains => ("ibx_str_contains", "uint8_t"),
+                    StrOp::ContainsAsciiFold => ("ibx_str_contains_fold", "uint8_t"),
+                    StrOp::Compare => ("ibx_str_compare", "int32_t"),
+                    StrOp::Hash32 => ("ibx_str_hash32", "uint32_t"),
                 };
-                let mut evaled = Vec::with_capacity(args.len());
+                let mut evaled = Vec::with_capacity(args.len() + 3);
                 for (i, a) in args.iter().enumerate() {
                     let later: Vec<&Expr> = args[i + 1..].iter().collect();
                     let v = self.eval_expr_for_lhs(a, &later);
@@ -709,7 +710,18 @@ impl<'a> FnCEmitter<'a> {
                         ));
                     }
                 }
-                format!("{helper}({})", evaled.join(", "))
+                let res = self.fresh("str");
+                let st = self.fresh("st");
+                evaled.push("ibx_budget".to_owned());
+                evaled.push(format!("&{res}"));
+                evaled.push("ibx_msg".to_owned());
+                self.write_indent();
+                let _ = writeln!(self.out, "{rty} {res} = 0;");
+                self.write_indent();
+                let _ = writeln!(self.out, "uint32_t {st} = {helper}({});", evaled.join(", "));
+                self.write_indent();
+                let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+                res
             }
             ExprKind::BinaryRead { kind, buf, offset } => {
                 let helper = kind.c_read_helper();

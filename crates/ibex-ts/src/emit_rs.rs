@@ -16,37 +16,79 @@ use std::fmt::Write as _;
 use crate::emit_c::{CEmitOptions, c_fn_symbol, emit_c};
 use crate::emit_js::{JsEmitOptions, emit_js};
 use crate::ir::Module;
-use crate::trap::{IbxTrapCode, module_needs_init_globals};
+use crate::trap::{
+    IBX_EMITTER_VERSION, IBX_SEAM_ABI_VERSION, IbxTrapCode, module_needs_init_globals,
+    sha256_bytes,
+};
 use crate::types::{TaKind, Ty};
 
-/// Compute a deterministic 64-bit FNV-1a content hash of a compiled Ibex TS module (both C11 and JS).
+/// Compute a deterministic 64-bit cryptographic content hash (first 8 bytes LE of SHA-256)
+/// over emitted C11, emitted pure Web JS, emitter version, seam ABI version, and trap table.
 pub fn module_content_hash(module: &Module) -> u64 {
+    module_content_hash_v2(module, "", "", &[])
+}
+
+/// Compute the full `LLP 0017.004` 64-bit content hash (first 8 bytes LE of SHA-256)
+/// covering canonical source bytes, stem, export signatures, emitted C11, pure Web `<stem>.mjs`,
+/// emitter version, seam ABI version, and normative trap table.
+pub fn module_content_hash_v2(
+    module: &Module,
+    stem: &str,
+    prefix: &str,
+    source_bytes: &[u8],
+) -> u64 {
     let c = emit_c(
         module,
         &CEmitOptions {
             emit_main: false,
+            symbol_prefix: prefix.to_owned(),
             ..Default::default()
         },
     );
     let js = emit_js(
         module,
         &JsEmitOptions {
-            esm_exports: false,
+            esm_exports: true,
             emit_runner: false,
         },
     );
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in c.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    let mut payload = Vec::with_capacity(source_bytes.len() + c.len() + js.len() + 512);
+    payload.extend_from_slice(b"ibx-hash-v2\0");
+    payload.extend_from_slice(IBX_EMITTER_VERSION.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(&IBX_SEAM_ABI_VERSION.to_le_bytes());
+    payload.extend_from_slice(stem.as_bytes());
+    payload.push(0);
+    for code in IbxTrapCode::ALL_TRAPS {
+        payload.extend_from_slice(&(code as u32).to_le_bytes());
+        payload.extend_from_slice(code.c_const_suffix().as_bytes());
+        payload.push(0);
     }
-    h ^= 0xff;
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    for &b in js.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for f in &module.functions {
+        if !f.exported {
+            continue;
+        }
+        payload.extend_from_slice(f.name.as_bytes());
+        payload.push(0);
+        for &pid in &f.params {
+            let ty_s = format!("{:?}", f.locals[pid.0 as usize].ty);
+            payload.extend_from_slice(ty_s.as_bytes());
+            payload.push(b',');
+        }
+        let ret_s = format!("{:?}", f.ret_ty);
+        payload.extend_from_slice(ret_s.as_bytes());
+        payload.push(0);
     }
-    h
+    payload.extend_from_slice(&(source_bytes.len() as u64).to_le_bytes());
+    payload.extend_from_slice(source_bytes);
+    payload.extend_from_slice(&(c.len() as u64).to_le_bytes());
+    payload.extend_from_slice(c.as_bytes());
+    payload.extend_from_slice(&(js.len() as u64).to_le_bytes());
+    payload.extend_from_slice(js.as_bytes());
+    let digest = sha256_bytes(&payload);
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
 }
 
 /// Convert `camelCase` or `PascalCase` into idiomatic Rust `snake_case`.

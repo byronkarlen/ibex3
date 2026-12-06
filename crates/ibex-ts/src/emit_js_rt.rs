@@ -108,6 +108,8 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
   const poolOff = dv.getUint32(44, true);
   const poolLen = dv.getUint32(48, true);
   if ((dirOff & 7) !== 0 || (rowsOff & 7) !== 0 || (poolOff & 7) !== 0) __ibxTrap("slab alignment");
+  const totalBytes = dv.getUint32(56, true) + dv.getUint32(60, true) * 4294967296;
+  if (bytes.byteLength < totalBytes) __ibxTrap("slab truncated");
   const rowsBytes = rowCount * stride;
   if (dirOff < 64 || dirOff + rowCount * 24 > rowsOff || rowsOff + rowsBytes > poolOff || poolOff + poolLen > bytes.byteLength) __ibxTrap("slab bounds");
   const base = bytes.byteOffset + rowsOff;

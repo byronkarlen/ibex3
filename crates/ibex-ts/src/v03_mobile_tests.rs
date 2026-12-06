@@ -882,9 +882,215 @@ export function writeAt(buf: Float64Array, idx: i32, val: f64): f64 {
     let m = emit_bundle(&ch, "seam_trap", &root, &CEmitOptions::default()).unwrap();
     // Verify generated `<stem>_seam.rs` uses `vm.make_range_error` and flat non-aborting C ABI!
     let seam_rs = std::fs::read_to_string(&m.seam_rs_path).unwrap();
-    assert!(seam_rs.contains("vm.make_range_error(msg)"));
-    assert!(seam_rs.contains("fn seam_trap_writeAt("));
+    assert!(seam_rs.contains("vm.make_range_error(&msg)"));
+    assert!(seam_rs.contains("fn ibx_fueled_seam_trap_writeAt("));
+    assert!(seam_rs.contains("SEAM_ABI_VERSION: u32 = 2u32"));
+    assert!(!seam_rs.contains("vm.call_value"));
     assert!(!seam_rs.contains("exit(1)"));
     assert!(Path::new(&m.h_path).is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v04_fueled_c11_budget_refill_substring_dos_zero_len_ubsan_and_cert_manifest() {
+    use crate::{
+        is_valid_leaf_stem, module_all_exports_bounded_t0, sha256_hex,
+    };
+    // 1. Injective stem grammar checks (`LLP 0017.004 §3.1`)
+    assert!(is_valid_leaf_stem("search_rank"));
+    assert!(is_valid_leaf_stem("a0_b1"));
+    assert!(!is_valid_leaf_stem(""));
+    assert!(!is_valid_leaf_stem("SearchRank"));
+    assert!(!is_valid_leaf_stem("foo-bar"));
+    assert!(!is_valid_leaf_stem("a__b"));
+    assert!(!is_valid_leaf_stem("1abc"));
+    assert!(!is_valid_leaf_stem("foo$bar"));
+
+    // 2. T0 vs T1 classification (while loop -> T1, counted unit-step no-alloc -> T0)
+    let t1_src = r#"
+export function spin(n: i32): i32 {
+    let i: i32 = 0;
+    while (i < n) { i = (i + 1) | 0; }
+    return i;
+}
+"#;
+    let ch_t1 = check_and_certify("spin.ibx.ts", t1_src, false).unwrap();
+    assert!(!module_all_exports_bounded_t0(&ch_t1.module, &ch_t1.report));
+
+    let src = r#"
+export function scanFold(hay: StrSlice, needle: StrSlice): i32 {
+    return strContainsAsciiFold(hay, needle) ? 1 : 0;
+}
+export function sumHoisted(xs: Float64Array, out: Float64Array): f64 {
+    let acc: f64 = 0.0;
+    for (let i = 0; i < xs.length; i++) {
+        out[i] = xs[i] * 2.0;
+        acc += xs[i];
+    }
+    return acc;
+}
+export function strChecks(a: StrSlice, b: StrSlice): i32 {
+    let r: i32 = 0;
+    if (strEq(a, b)) r = (r + 1) | 0;
+    if (strStartsWith(a, b)) r = (r + 2) | 0;
+    if (strContains(a, b)) r = (r + 4) | 0;
+    if (strCompare(a, b) === 0) r = (r + 8) | 0;
+    if (strHash32(a) === 2166136261) r = (r + 16) | 0;
+    return r;
+}
+"#;
+    let ch = check_and_certify("budget_kern.ibx.ts", src, false).unwrap();
+    assert!(module_all_exports_bounded_t0(&ch.module, &ch.report));
+
+    let root = std::env::temp_dir().join(format!("ibx_v04_budget_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ubsan_opts = CEmitOptions {
+        ubsan: true,
+        ..Default::default()
+    };
+    let m = emit_bundle(&ch, "budget_kern", &root, &ubsan_opts).unwrap();
+
+    // 3. Verify cert.json embeds cryptographic SHA-256 digests matching actual files on disk!
+    let cert = std::fs::read_to_string(&m.cert_json_path).unwrap();
+    let src_sha = sha256_hex(src.as_bytes());
+    let c_sha = sha256_hex(&std::fs::read(&m.c_path).unwrap());
+    let seam_rs_sha = sha256_hex(&std::fs::read(&m.seam_rs_path).unwrap());
+    let seam_mjs_sha = sha256_hex(&std::fs::read(&m.seam_mjs_path).unwrap());
+    assert!(cert.contains(&format!("\"source_sha256\": \"{src_sha}\"")));
+    assert!(cert.contains(&format!("\"budget_kern.c\": \"{c_sha}\"")));
+    assert!(cert.contains(&format!("\"budget_kern_seam.rs\": \"{seam_rs_sha}\"")));
+    assert!(cert.contains(&format!("\"budget_kern.seam.mjs\": \"{seam_mjs_sha}\"")));
+    assert!(!cert.contains("/Users/"));
+
+    // 4. Compile & run C11 UBSan+ASan harness exercising:
+    //    - Adversarial `"a"*4096` vs `"a"*2048 + "b"` substring DoS halting with IBX_TRAP_TIMEOUT=9,
+    //    - Refill callback spanning multiple chunks on `sumHoisted`,
+    //    - Zero-length NULL pointers to `strChecks(NULL, 0, NULL, 0)` with zero UBSan errors!
+    let harness_c = root.join("harness.c");
+    std::fs::write(
+        &harness_c,
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint64_t fuel;
+    uint8_t timed_out;
+    uint8_t (*refill)(void *ctx, uint64_t *fuel, uint64_t needed);
+    void *ctx;
+} IbxBudget;
+
+extern uint32_t ibx_fueled_budget_kern_scanFold(
+    const uint8_t *h, uint32_t hlen, const uint8_t *n, uint32_t nlen,
+    IbxBudget *b, int32_t *out, const char **msg);
+extern uint32_t ibx_fueled_budget_kern_sumHoisted(
+    const double *xs, uint32_t xlen, double *out_arr, uint32_t olen,
+    IbxBudget *b, double *out, const char **msg);
+extern uint32_t ibx_fueled_budget_kern_strChecks(
+    const uint8_t *a, uint32_t alen, const uint8_t *b, uint32_t blen,
+    IbxBudget *bud, int32_t *out, const char **msg);
+
+typedef struct { uint64_t reserve; uint64_t granted; uint32_t calls; } Ctx;
+static uint8_t refill_cb(void *p, uint64_t *fuel, uint64_t needed) {
+    Ctx *c = (Ctx *)p;
+    c->calls++;
+    uint64_t deficit = needed > *fuel ? (needed - *fuel) : 0u;
+    if (c->reserve < deficit) return 0u;
+    uint64_t g = 4096u > deficit ? 4096u : deficit;
+    if (g > c->reserve) g = c->reserve;
+    c->reserve -= g;
+    c->granted += g;
+    *fuel += g;
+    return 1u;
+}
+
+int main(void) {
+    const char *msg = NULL;
+    // (a) Adversarial repeated-char substring DoS -> halts with status 9 (IBX_TRAP_TIMEOUT)!
+    uint8_t hay[4096];
+    uint8_t ndl[2049];
+    memset(hay, 'a', sizeof(hay));
+    memset(ndl, 'a', 2048);
+    ndl[2048] = 'b';
+    IbxBudget b1 = { 5000u, 0u, NULL, NULL };
+    int32_t found = -1;
+    uint32_t st = ibx_fueled_budget_kern_scanFold(hay, sizeof(hay), ndl, sizeof(ndl), &b1, &found, &msg);
+    if (st != 9u || b1.timed_out != 1u || found != -1) {
+        fprintf(stderr, "FAIL dos: st=%u to=%u found=%d\n", st, b1.timed_out, found);
+        return 1;
+    }
+
+    // (b) Hoisted leaf loop with chunked deadline-style refill callback spanning multiple chunks!
+    const uint32_t N = 150000u;
+    double *xs = (double *)calloc(N, sizeof(double));
+    double *ys = (double *)calloc(N, sizeof(double));
+    for (uint32_t i = 0; i < N; i++) xs[i] = 1.0;
+    Ctx ctx = { 2000000u, 4096u, 0u };
+    IbxBudget b2 = { 4096u, 0u, refill_cb, &ctx };
+    double acc = 0.0;
+    st = ibx_fueled_budget_kern_sumHoisted(xs, N, ys, N, &b2, &acc, &msg);
+    if (st != 0u || acc != (double)N || ys[N - 1] != 2.0 || ctx.calls < 2u) {
+        fprintf(stderr, "FAIL hoisted: st=%u acc=%.1f calls=%u\n", st, acc, ctx.calls);
+        return 2;
+    }
+    // Same hoisted loop with tiny reserve MUST trap status 9!
+    Ctx ctx_low = { 100u, 100u, 0u };
+    IbxBudget b3 = { 100u, 0u, refill_cb, &ctx_low };
+    st = ibx_fueled_budget_kern_sumHoisted(xs, N, ys, N, &b3, &acc, &msg);
+    if (st != 9u) {
+        fprintf(stderr, "FAIL hoisted low: st=%u\n", st);
+        return 3;
+    }
+    free(xs);
+    free(ys);
+
+    // (c) Zero-length NULL pointers to all string helpers under UBSan+ASan!
+    IbxBudget b4 = { 1000u, 0u, NULL, NULL };
+    int32_t mask = 0;
+    st = ibx_fueled_budget_kern_strChecks(NULL, 0u, NULL, 0u, &b4, &mask, &msg);
+    if (st != 0u || mask != 31) {
+        fprintf(stderr, "FAIL zero-len: st=%u mask=%d\n", st, mask);
+        return 4;
+    }
+    printf("PASS_V04_BUDGET\n");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let bin = root.join("harness_bin");
+    let cc = Command::new("clang")
+        .arg("-std=c11")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-O2")
+        .arg("-fsanitize=undefined,address")
+        .arg("-fno-sanitize-recover=all")
+        .arg(&harness_c)
+        .arg(&m.static_lib_path)
+        .arg("-o")
+        .arg(&bin)
+        .arg("-lm")
+        .output()
+        .expect("clang harness");
+    assert!(
+        cc.status.success(),
+        "clang v04 harness failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin).output().expect("run v04 harness");
+    assert!(
+        run.status.success(),
+        "v04 harness failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "PASS_V04_BUDGET"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

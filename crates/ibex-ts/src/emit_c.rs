@@ -12,7 +12,8 @@ use std::fmt::Write as _;
 
 use crate::emit_c_expr::{write_c_byte_string, write_const_table_elems};
 use crate::emit_c_rt::{
-    IBX_KERNEL_H, c_scalar_ty, emit_flat_export_sig, emit_standalone_main,
+    IBX_KERNEL_H, c_scalar_ty, emit_flat_export_sig, emit_flat_fueled_export_sig,
+    emit_standalone_main,
 };
 use crate::ir::*;
 use crate::trap::{IBX_MAX_RECURSION_DEPTH, compute_recursive_fns, module_needs_init_globals};
@@ -69,7 +70,10 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
         };
         fe.emit_impl_fn();
         if func.exported {
-            fe.emit_export_wrapper();
+            fe.emit_export_wrapper(false);
+            if !opts.emit_main {
+                fe.emit_export_wrapper(true);
+            }
         }
     }
 
@@ -320,6 +324,11 @@ pub(crate) fn c_fn_symbol(f: &Function, prefix: &str) -> String {
     }
 }
 
+pub(crate) fn c_fueled_fn_symbol(f: &Function, prefix: &str) -> String {
+    let p = prefix.strip_prefix("ibx_").unwrap_or(prefix);
+    format!("ibx_fueled_{p}{}", f.name)
+}
+
 pub(crate) fn c_impl_symbol(f: &Function) -> String {
     format!("ibx_impl_{}_{}", f.id.0, f.name)
 }
@@ -349,18 +358,16 @@ fn emit_impl_signature(
         first = false;
         out.push_str("uint32_t ibx_depth");
     }
-    if !matches!(f.ret_ty, Ty::Void | Ty::Error) {
-        if !first {
-            out.push_str(", ");
-        }
-        first = false;
-        write_c_type(&module.types, f.ret_ty, out);
-        out.push_str(" *ibx_out");
-    }
     if !first {
         out.push_str(", ");
     }
-    out.push_str("const char **ibx_msg)");
+    out.push_str("IbxBudget *ibx_budget");
+    if !matches!(f.ret_ty, Ty::Void | Ty::Error) {
+        out.push_str(", ");
+        write_c_type(&module.types, f.ret_ty, out);
+        out.push_str(" *ibx_out");
+    }
+    out.push_str(", const char **ibx_msg)");
 }
 
 fn emit_fn_prototypes(
@@ -378,6 +385,10 @@ fn emit_fn_prototypes(
         if f.exported {
             emit_flat_export_sig(f, &opts.symbol_prefix, false, out);
             out.push_str(";\n");
+            if !opts.emit_main {
+                emit_flat_fueled_export_sig(f, &opts.symbol_prefix, out);
+                out.push_str(";\n");
+            }
         }
     }
     out.push('\n');
@@ -389,6 +400,8 @@ fn emit_fn_prototypes(
             &opts.symbol_prefix
         };
         let _ = writeln!(out, "uint32_t {pfx}init_globals(const char **ibx_msg) {{");
+        out.push_str("    IbxBudget *ibx_budget = NULL;\n");
+        out.push_str("    (void)ibx_budget;\n");
         out.push_str("    (void)ibx_msg;\n");
         let dummy_fn = Function {
             id: FnId(0),
@@ -486,6 +499,7 @@ impl<'a> FnCEmitter<'a> {
         let is_rec = self.is_fn_recursive(self.func.id);
         emit_impl_signature(self.module, self.func, is_rec, self.out);
         self.out.push_str(" {\n");
+        self.out.push_str("    (void)ibx_budget;\n");
         self.out.push_str("    (void)ibx_msg;\n");
         if is_rec {
             let _ = writeln!(
@@ -542,15 +556,24 @@ impl<'a> FnCEmitter<'a> {
     /// validates `out_result`, buffer null/overflow, `SlabView` headers, entry exclusivity
     /// (including `SlabView` full raw range and output-slot disjointness), calls `ibx_impl_*`,
     /// and writes `*out_result` ONLY upon `IBX_OK`.
-    fn emit_export_wrapper(&mut self) {
+    fn emit_export_wrapper(&mut self, fueled: bool) {
         let f = self.func;
-        emit_flat_export_sig(f, &self.opts.symbol_prefix, false, self.out);
+        if fueled {
+            emit_flat_fueled_export_sig(f, &self.opts.symbol_prefix, self.out);
+        } else {
+            emit_flat_export_sig(f, &self.opts.symbol_prefix, false, self.out);
+        }
         self.out.push_str(" {\n");
         let has_ret = !matches!(f.ret_ty, Ty::Void | Ty::Error);
         self.out.push_str("    const char *ibx_err = NULL;\n");
         self.out.push_str("    uint32_t ibx_st = IBX_OK;\n");
         self.out.push_str("    (void)ibx_err;\n");
         self.out.push_str("    (void)ibx_st;\n");
+        if fueled {
+            self.out.push_str(
+                "    if (ibx_budget) { ibx_st = ibx_budget_charge(ibx_budget, 1u, &ibx_err); if (IBX_UNLIKELY(ibx_st != IBX_OK)) { if (out_trap_msg) { *out_trap_msg = ibx_err; } return ibx_st; } }\n",
+            );
+        }
 
         if has_ret {
             self.out.push_str("    if (!out_result) {\n");
@@ -658,6 +681,12 @@ impl<'a> FnCEmitter<'a> {
                         "    if (ibx_st != IBX_OK) { if (out_trap_msg) { *out_trap_msg = ibx_err; } return ibx_st; }\n",
                     );
                 }
+                if fueled {
+                    let _ = writeln!(
+                        self.out,
+                        "    if (ibx_budget) {{ ibx_st = ibx_check_disjoint({ptr_a}, (uint64_t)p_{idx_a}_len * {es_a}u, ibx_budget, sizeof(*ibx_budget), &ibx_err); if (ibx_st != IBX_OK) {{ if (out_trap_msg) {{ *out_trap_msg = ibx_err; }} return ibx_st; }} }}"
+                    );
+                }
             }
             for (idx_b, ptr_b, es_b, written_b) in buf_ranges.iter().skip(i + 1) {
                 if written_a || *written_b {
@@ -675,6 +704,7 @@ impl<'a> FnCEmitter<'a> {
         if self.is_fn_recursive(f.id) {
             impl_args.push("0u".to_owned());
         }
+        impl_args.push(if fueled { "ibx_budget" } else { "NULL" }.to_owned());
         if has_ret {
             let rty = c_scalar_ty(f.ret_ty);
             let _ = writeln!(self.out, "    {rty} ibx_res = 0;");
@@ -794,6 +824,7 @@ impl<'a> FnCEmitter<'a> {
                     self.write_indent();
                     self.out.push_str("for (;;) {\n");
                     self.indent += 1;
+                    self.emit_loop_fuel_tick();
                     let c_val = self.eval_expr(cond);
                     self.write_indent();
                     let _ = writeln!(self.out, "if (({c_val}) == 0) break;");
@@ -806,6 +837,7 @@ impl<'a> FnCEmitter<'a> {
                     self.write_indent();
                     let _ = writeln!(self.out, "while (({c_val}) != 0) {{");
                     self.indent += 1;
+                    self.emit_loop_fuel_tick();
                     self.emit_stmts(body);
                     self.indent -= 1;
                     self.write_indent();
@@ -1133,16 +1165,10 @@ impl<'a> FnCEmitter<'a> {
             }
         }
 
-        if use_restrict
-            && cf.cert.bounds_eliminated
-            && cf.cert.disjoint_buffers
+        let leaf_hoistable = cf.cert.bounds_eliminated
             && cf.cert.no_alloc
             && cf.step.abs() == 1
-            && !stmts_may_trap_or_break(&cf.body)
-        {
-            self.out.push_str("#ifdef __clang__\n#pragma clang loop vectorize(enable)\n#endif\n");
-        }
-
+            && !stmts_may_trap_or_break(&cf.body);
         let cmp = if cf.step > 0 {
             if cf.inclusive { "<=" } else { "<" }
         } else if cf.inclusive {
@@ -1150,30 +1176,152 @@ impl<'a> FnCEmitter<'a> {
         } else {
             ">"
         };
+        let iv_c = c_type(&self.module.types, cf.iv_ty);
+        if leaf_hoistable {
+            let body_ops = count_body_ops(&cf.body).max(1);
+            let chunk_iters = (65_536u64 / body_ops).max(1);
+            let trip = self.fresh("trip");
+            let trip_expr = if cf.step > 0 {
+                let inc = u64::from(cf.inclusive);
+                format!(
+                    "({init_var} {cmp} {lim_var}) ? ((uint64_t)((int64_t){lim_var} - (int64_t){init_var}) + {inc}u) : 0u"
+                )
+            } else {
+                let inc = u64::from(cf.inclusive);
+                format!(
+                    "({init_var} {cmp} {lim_var}) ? ((uint64_t)((int64_t){init_var} - (int64_t){lim_var}) + {inc}u) : 0u"
+                )
+            };
+            self.write_indent();
+            let _ = writeln!(self.out, "if (!ibx_budget || !ibx_budget->refill) {{");
+            self.indent += 1;
+            self.write_indent();
+            let _ = writeln!(self.out, "if (ibx_budget) {{");
+            self.indent += 1;
+            self.write_indent();
+            let _ = writeln!(self.out, "uint64_t {trip} = {trip_expr};");
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "if ({trip} > 0u) {{ uint64_t _ibx_cost = ({trip} > (UINT64_MAX / {body_ops}u)) ? UINT64_MAX : ({trip} * {body_ops}u); uint32_t _fst = ibx_budget_charge(ibx_budget, _ibx_cost, ibx_msg); if (IBX_UNLIKELY(_fst != IBX_OK)) return _fst; }}"
+            );
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("}\n");
+            if use_restrict && cf.cert.disjoint_buffers {
+                self.out.push_str("#ifdef __clang__\n#pragma clang loop vectorize(enable)\n#endif\n");
+            }
+            self.emit_for_loop_range(cf, &iv_c, init_var, lim_var, cmp, false);
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("} else {\n");
+            self.indent += 1;
+            let cur = self.fresh("cur");
+            let rem = self.fresh("rem");
+            let ch_c = self.fresh("ch");
+            self.write_indent();
+            let _ = writeln!(self.out, "uint64_t {rem} = {trip_expr};");
+            self.write_indent();
+            let _ = writeln!(self.out, "int64_t {cur} = (int64_t){init_var};");
+            self.write_indent();
+            let _ = writeln!(self.out, "while ({rem} > 0u) {{");
+            self.indent += 1;
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "uint64_t {ch_c} = {rem} > {chunk_iters}u ? {chunk_iters}u : {rem};"
+            );
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "uint32_t _fst = ibx_budget_charge(ibx_budget, {ch_c} * {body_ops}u, ibx_msg); if (IBX_UNLIKELY(_fst != IBX_OK)) return _fst;"
+            );
+            let ci = self.fresh("ci");
+            self.write_indent();
+            if use_restrict && cf.cert.disjoint_buffers {
+                self.out.push_str("#ifdef __clang__\n#pragma clang loop vectorize(enable)\n#endif\n");
+                self.write_indent();
+            }
+            let _ = writeln!(self.out, "for (uint64_t {ci} = 0u; {ci} < {ch_c}; {ci}++) {{");
+            self.indent += 1;
+            self.write_indent();
+            if cf.step > 0 {
+                let _ = writeln!(
+                    self.out,
+                    "{iv_c} l_{} = ({iv_c})({cur} + (int64_t){ci});",
+                    cf.iv.0
+                );
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "{iv_c} l_{} = ({iv_c})({cur} - (int64_t){ci});",
+                    cf.iv.0
+                );
+            }
+            self.emit_stmts(&cf.body);
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("}\n");
+            self.write_indent();
+            if cf.step > 0 {
+                let _ = writeln!(self.out, "{cur} += (int64_t){ch_c};");
+            } else {
+                let _ = writeln!(self.out, "{cur} -= (int64_t){ch_c};");
+            }
+            self.write_indent();
+            let _ = writeln!(self.out, "{rem} -= {ch_c};");
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("}\n");
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("}\n");
+        } else {
+            self.emit_for_loop_range(cf, &iv_c, init_var, lim_var, cmp, true);
+        }
+
+        self.ptr_aliases.truncate(saved_ptrs_len);
+        self.slab_aliases.truncate(saved_slabs_len);
+    }
+
+    fn emit_loop_fuel_tick(&mut self) {
         self.write_indent();
-        self.out.push_str("for (");
-        write_c_type(&self.module.types, cf.iv_ty, self.out);
+        self.out.push_str(
+            "if (ibx_budget) { uint32_t _fst = ibx_budget_charge(ibx_budget, 1u, ibx_msg); if (IBX_UNLIKELY(_fst != IBX_OK)) return _fst; }\n",
+        );
+    }
+
+    fn emit_for_loop_range(
+        &mut self,
+        cf: &CountedFor,
+        iv_c: &str,
+        start_expr: &str,
+        end_expr: &str,
+        cmp: &str,
+        per_iter_tick: bool,
+    ) {
+        self.write_indent();
         if cf.step > 0 {
             let _ = writeln!(
                 self.out,
-                " l_{} = {init_var}; l_{} {cmp} {lim_var}; l_{} += {}) {{",
+                "for ({iv_c} l_{} = {start_expr}; l_{} {cmp} {end_expr}; l_{} += {}) {{",
                 cf.iv.0, cf.iv.0, cf.iv.0, cf.step
             );
         } else {
             let _ = writeln!(
                 self.out,
-                " l_{} = {init_var}; l_{} {cmp} {lim_var}; l_{} -= {}) {{",
+                "for ({iv_c} l_{} = {start_expr}; l_{} {cmp} {end_expr}; l_{} -= {}) {{",
                 cf.iv.0, cf.iv.0, cf.iv.0, -cf.step
             );
         }
         self.indent += 1;
+        if per_iter_tick {
+            self.emit_loop_fuel_tick();
+        }
         self.emit_stmts(&cf.body);
         self.indent -= 1;
         self.write_indent();
         self.out.push_str("}\n");
-
-        self.ptr_aliases.truncate(saved_ptrs_len);
-        self.slab_aliases.truncate(saved_slabs_len);
     }
 
     fn emit_index_assign(&mut self, buf: &Expr, index: &Expr, value: &Expr, unchecked: bool) {
@@ -1238,7 +1386,11 @@ fn stmts_may_trap_or_break(stmts: &[Stmt]) -> bool {
     use crate::emit_c_expr::expr_may_trap_or_call;
     for s in stmts {
         match s {
-            Stmt::Break { .. } | Stmt::Return { .. } | Stmt::Print { .. } | Stmt::BinaryWrite { .. } => {
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Return { .. }
+            | Stmt::Print { .. }
+            | Stmt::BinaryWrite { .. } => {
                 return true;
             }
             Stmt::Let { init, .. } => {
@@ -1287,10 +1439,25 @@ fn stmts_may_trap_or_break(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::Continue { .. } => {}
         }
     }
     false
+}
+
+fn count_body_ops(stmts: &[Stmt]) -> u64 {
+    let mut n = 0u64;
+    for s in stmts {
+        n = n.saturating_add(1);
+        if let Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } = s
+        {
+            n = n.saturating_add(count_body_ops(then_body).max(count_body_ops(else_body)));
+        }
+    }
+    n.max(1)
 }
 
 fn impl_buf_ptr_bytes(ty: Ty, expr: &str) -> (String, String) {

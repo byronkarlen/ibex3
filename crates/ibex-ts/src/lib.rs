@@ -44,12 +44,16 @@ pub use emit_c::{CEmitOptions, emit_c};
 pub use emit_c_rt::{compile_c_to_binary, emit_h, emit_h_named};
 pub use emit_js::{JsEmitOptions, emit_js};
 pub use emit_kt::{emit_jni_c, emit_kt, emit_proguard};
-pub use emit_rs::{emit_dts, emit_rs, module_content_hash};
-pub use emit_seam::{emit_seam_js, emit_seam_rs};
+pub use emit_rs::{emit_dts, emit_rs, module_content_hash, module_content_hash_v2};
+pub use emit_seam::{SeamEmitOptions, emit_seam_js, emit_seam_js_with_meta, emit_seam_rs, emit_seam_rs_with_opts};
 pub use emit_swift::{emit_modulemap, emit_swift};
 pub use ir::Module;
 pub use module_link::{LinkedSource, link_module_path};
-pub use trap::{IbxTrapCode, check_embeddable_module, sanitize_c_stem, to_pascal_case};
+pub use trap::{
+    IBX_EMITTER_VERSION, IBX_SEAM_ABI_VERSION, IbxTrapCode, check_embeddable_module,
+    is_valid_leaf_stem, module_all_exports_bounded_t0, sanitize_c_stem, sha256_bytes, sha256_hex,
+    to_pascal_case,
+};
 pub use types::IBEX_TS_PRELUDE_DTS;
 
 /// Result of checking and certifying an `.ibx.ts` module.
@@ -57,6 +61,7 @@ pub use types::IBEX_TS_PRELUDE_DTS;
 pub struct CheckedModule {
     pub module: Module,
     pub report: CertReport,
+    pub source: String,
 }
 
 /// Link relative `.ibx.ts` imports starting at `entry_path`, then check and certify as one unit.
@@ -94,7 +99,11 @@ pub fn check_and_certify(
     if !report.certified_ok {
         return Err(report.diagnostics);
     }
-    Ok(CheckedModule { module, report })
+    Ok(CheckedModule {
+        module,
+        report,
+        source: src.to_owned(),
+    })
 }
 
 /// Compile a checked `.ibx.ts` module to `.ibc` bytecode via `--target js -> ibex-compile`,

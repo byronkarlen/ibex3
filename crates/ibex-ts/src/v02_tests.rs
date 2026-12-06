@@ -533,13 +533,13 @@ fn main() {
         &node_driver,
         r#"
 import { scoreItems } from "./score_items.mjs";
-import { scoreItemsDispatch } from "./score_items.seam.mjs";
+import { scoreItems as scoreItemsSeam } from "./score_items.seam.mjs";
 const w = new Float64Array([1.5, 2.0, 3.5, 4.0]);
 const o1 = new Float64Array(4);
 const o2 = new Float64Array(4);
 const tag = new TextEncoder().encode("Fast RUST");
 const s1 = scoreItems(w, o1, tag);
-const s2 = scoreItemsDispatch(w, o2, tag);
+const s2 = scoreItemsSeam(w, o2, tag);
 if (s1 !== s2 || o1[0] !== o2[0] || o1[3] !== o2[3]) throw new Error("seam.mjs mismatch");
 console.log(`${s1}:${o1[0]}:${o1[3]}`);
 "#,
@@ -559,11 +559,15 @@ console.log(`${s1}:${o1[0]}:${o1[3]}`);
     // Expected: weights*10 + i = [15, 21, 37, 43], sum = 116
     assert_eq!(rs_out, "116:15:43");
 
-    // 3. Verify generated `score_items_seam.rs` contains valid register_ibx_leaves + hash + fuel checks!
+    // 3. Verify generated `score_items_seam.rs` conforms to LLP 0017.004 SEAM ABI v2!
     let seam_rs_text = std::fs::read_to_string(&manifest.seam_rs_path).unwrap();
-    assert!(seam_rs_text.contains("pub fn register_ibx_leaves"));
-    assert!(seam_rs_text.contains("vm.fuel_remaining() != u64::MAX"));
-    assert!(seam_rs_text.contains("MODULE_CONTENT_HASH_LO"));
+    assert!(seam_rs_text.contains("pub fn dispatch("));
+    assert!(seam_rs_text.contains("pub const LEAF_STEM: &str = \"score_items\";"));
+    assert!(seam_rs_text.contains("ibx_budget_refill"));
+    assert!(seam_rs_text.contains("MODULE_CONTENT_HASH"));
+    assert!(seam_rs_text.contains("SEAM_ABI_VERSION: u32 = 2u32"));
+    assert!(seam_rs_text.contains("SOURCE_SHA256"));
+    assert!(!seam_rs_text.contains("vm.call_value"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
