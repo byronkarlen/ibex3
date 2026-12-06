@@ -1,98 +1,113 @@
 # ibex3
 
-**Small. Fast. Secure.**
+**Small. Fast. Capability-Scoped.**
 
-**The fastest small JavaScript & TypeScript VM — written in Rust for embedding and agent-built software.**
+**An embeddable, fuel-metered JavaScript & TypeScript VM — written in Rust (with a small C dispatch kernel) for Rust hosts and agent-built software.**
 
-If you are building a Rust project and want to script it with TypeScript or JavaScript — or share live data between Rust and TS/JS without JSON serialization — `ibex3` is built for that. It ships both a tiny, fast AOT bytecode interpreter and an **optional native AOT compiler (`ibex3c --aot`)** that compiles whole modules or auto-selected hot functions to native machine code (no JIT, iOS-safe), with capability security, deterministic fuel, agent sandboxing, and Lean 4 verification built in from the ground up. *(Pre-1.0: `.ibc` bytecode, `IBS0` snapshots, and crate APIs break freely.)*
+If you are building a Rust project and want to script it with TypeScript or JavaScript — share structured data across Rust ↔ TS without JSON serialization, or run agent-generated TypeScript inside an OS sandbox with deterministic fuel and ~20–25 µs realm resets — `ibex3` is built for that. It ships both a compact AOT bytecode interpreter and an **optional build-time native AOT compiler (`ibex3c --aot`)** that compiles whole modules or auto-selected hot functions to C11 native machine code with zero JIT.
+
+> **Status & Origin (as of 2026-12-05):** `ibex3` is a **pre-1.0 research & engineering VM from Expo** (a clean-slate successor to earlier Hermes-based Ibex prototypes for `expo/exact3`, built heavily with autonomous coding agents under human architectural direction and continuous CI/formal checks). It is **not a React Native engine or a drop-in Hermes replacement**, has **no external production deployments or third-party security audit yet**, and `.ibc` / `IBS0` / Rust APIs break freely before 1.0. **For untrusted or hostile code, always pair `ibex3` with an OS/process sandbox.**
 
 ---
 
 ## Core Highlights
 
-- **Agent-Native:** Built for agents executing code (**20–25 µs** isolated realm resets, native `.ts`/`.tsx` with exact `file:line:col` stack traces, pipeable `--json` CLI, plus opt-in `ibex-agent` for stateful `checkpoint`/`rollback`/`fork`, auto-generated tool `.d.ts`, taint tracking, and lossless replay) and for agent-built codebases (modular Rust crates, zero C++/CMake glue, diffable grant policies).
-- **Capability Security Built In:** Zero ambient authority by default — no `eval`, `fs`, `fetch`, or `process` unless explicitly granted. Built-in intrinsics are natively frozen and override-safe (`0%` hot-path overhead), `#private` storage is unforgeable, packages receive lexical capabilities verified before execution, and host handles can be revoked synchronously even if guest code stashed a closure.
-- **Deterministic, Resumable Fuel:** Meter and pause/resume execution identically across x86-64 and arm64 (`--fuel`, `set_fuel_budget`, `resume_with_fuel`), alongside wall-clock deadlines (`--timeout-ms`), host interrupts, and a hard `max_heap_bytes` cap that guest `try/catch` cannot swallow.
-- **Selective Native AOT Compilation (`ibex3c --aot`):** Compile whole modules or auto-selected hot functions (`--aot-select auto`) ahead of time to native C11 machine code with exact `--step-fuel` interpreter parity and zero JIT — hitting JIT-class speed at ~1/50 the binary size while staying iOS-compliant.
-- **Verified (with receipts):** Machine-checked proofs across **Lean 4** (20 headline theorems, `0 sorry`, `0` unexpected axioms in [`formal/IbexFormal/`](./formal/IbexFormal/)), **Verus** (120 verified Rust obligations, `0` assumes/admits covering `Value`, EPT, `CapTable`, `PackagePolicy`, verifier, and rooting in [`formal/verus/`](./formal/verus/)), and **Z3** (5/5 IEEE-754 NaN-boxing proofs), recorded in [`VERIFICATION.json`](./VERIFICATION.json) with an explicit [`TCB.md`](./TCB.md) — backed by **98.91%** upstream `tc39/test262` (33,801 / 34,172 + full moving-GC stress sweep), Linux + macOS CI with C **ASan + UBSan**, 3-track fuzzing, and archived Harmonic Aristotle binary audits ([`formal/aristotle/`](./formal/aristotle/README.md)).
-- **Zero-Copy Rust ↔ TS/JS Data Sharing (`ibex-seam`):** Pass pre-shaped records, refcounted byte buffers, aligned typed tables, and ping-pong numeric frames across Rust and TS/JS without JSON serialization (`185–234 µs` for a 256-row typed turn), plus an opt-in `serde` bridge.
-- **Small, Fast, Pay-for-What-You-Use:** **1.15–1.60 MiB** stripped on macOS arm64 (**1.61–1.95 MiB** on Linux x86-64), **3.8–4.3 MiB** cold RSS, zero JIT, and **0 bytes** linked for any omitted optional crate (`ibex-agent`, `ibex-web-core`, `ibex-intl`, `ibex-seam`, `ibex-inspect`, `ibex-native-abi`, `ibex-compile`).
+- **Agent-Native Execution & Authoring:** **20–25 µs** isolated `RealmTemplate` resets, native `.ts`/`.tsx` compilation with exact `file:line:col` stack traces, pipeable `--json` CLI with `--describe --json` introspection and semantic exit codes (`0..=6`), plus opt-in `ibex-agent` for stateful `checkpoint`/`rollback`/`fork`, auto-generated tool `.d.ts`, taint tracking, and lossless replay.
+- **Capability-Scoped by Design:** Zero ambient authority by default (`eval`, `fs`, `fetch`, `process`, and `node:*` are absent unless explicitly granted). Built-in intrinsics are natively frozen and override-safe, `#private` storage is unforgeable, packages receive compile-time lexical capabilities verified before execution, and host handles (`CapTable`) can be revoked synchronously even if guest code stashed a closure.
+- **Deterministic, Resumable Fuel:** Meter and pause/resume execution identically across x86-64 and arm64 (`--fuel`, `set_fuel_budget`, `run_module_stepped`, `resume_with_fuel`), alongside wall-clock deadlines (`--timeout-ms`), synchronous host interrupts, and a hard `max_heap_bytes` cap that guest `try/catch` cannot swallow.
+- **Selective Native AOT Compilation (`ibex3c --aot`):** Compile whole modules or auto-selected hot functions (`--aot-select auto`, capped by `--aot-text-budget-kb`) ahead of time to C11 native machine code with exact `--step-fuel` interpreter parity and zero JIT. *(Build-time native AOT is for targets where you ship compiled binaries; iOS OTA updates use the bytecode interpreter + `.ibc`.)*
+- **Direct Rust ↔ TS/JS Data Sharing (`ibex-seam`):** Pass pre-shaped records, zero-copy borrowed ASCII strings (`intern_borrowed_ascii`), refcounted `SharedBytes`, 8-byte-aligned `TypedSlab` tables, single-writer ping-pong `FrameBuffer`s, and generational `OpaqueHandle`s across Rust and TS/JS without JSON serialization (plus an opt-in `serde` bridge).
+- **Modular & Pay-for-What-You-Use:** Keep production runtimes small by compiling `.ts`/`.js` to `.ibc` ahead of time; optional crates (`ibex-agent`, `ibex-web-core`, `ibex-intl`, `ibex-seam`, `ibex-inspect`, `ibex-native-abi`, `ibex-compile`) link **0 bytes** when omitted.
+
+### Fits / Does Not Fit
+
+- **Good fit today (pre-1.0):** Rust apps embedding TS/JS scripts or plugins where you can pin a git revision; high-frequency Rust ↔ TS structured/binary data exchange; OS-sandboxed AI agent code-execution turns needing deterministic fuel, revocation, and instant reset/rollback; mobile/edge hosts shipping `.ibc` bytecode without a JIT.
+- **Not a fit:** React Native apps (no JSI, no RN runtime integration); drop-in Node/Bun/browser replacements (no built-in event loop, `node:*`, DOM, or Annex B sloppy-mode quirks); sole security isolation boundary against hostile code without an outer OS/process sandbox.
 
 ---
 
-## Great For
+## Verification & Trust Boundary
 
-- **Embedding JS/TS in Rust applications:** Add plugin systems, user-authored business logic, scripting, or UI/data transforms to any Rust binary with pure `Cargo` dependencies — no multi-megabyte C++/CMake/ICU engine or manual refcounting glue.
-- **Sharing rich data between Rust and TypeScript/JavaScript:** When `serde_json` at the host boundary becomes your bottleneck, `ibex-seam` lets Rust and TS share structured records, byte buffers, and typed numeric frames directly without copying or parsing JSON.
-- **AI agent code execution & tool sandboxes:** Run agent-generated TypeScript directly with hard fuel budgets, uncatchable memory caps, synchronously revocable host tool capabilities, **20–25 µs** clean realm resets, or full `ibex-agent` checkpoint/rollback/replay sessions.
-- **Mobile, desktop, and edge runtimes:** Zero-JIT execution (iOS-compliant), OTA-shippable `.ibc` bytecode, relocatable `IBS0` launch snapshots (`~366–411 µs` boot), and opt-in zero-Rust-glue Swift 6 / Kotlin native module bindings (`ibex-native-abi`). *(Originally created as the JS/TS VM for Exact3 (`expo/exact3`), `ibex3` is built as a standalone general-purpose Rust crate workspace.)*
+Instead of claiming "fully verified," `ibex3` tracks an explicit machine-readable proof ledger ([`VERIFICATION.json`](./VERIFICATION.json)) and trusted computing base ([`TCB.md`](./TCB.md)), reproducible offline via `./scripts/verify-proofs.sh`:
 
----
-
-## Why `ibex3` Instead of QuickJS or Hermes?
-
-For Rust hosts and agent-built software, `ibex3` is designed to replace both **QuickJS / QuickJS-ng** and **Hermes** without forcing their usual tradeoffs:
-
-| Capability | `ibex3` | QuickJS / QuickJS-ng | Hermes | V8 / JSC (Node / Bun) |
-|---|---|---|---|---|
-| **Speed (21-workload geomean vs. Hermes)** | **1.75× faster** interp / **4.0× faster** AOT | 2.15× slower than Hermes (**3.8× slower** than `ibex3`) | 1.00× baseline | 4.8–5.6× faster (JIT) |
-| **Runtime binary size (stripped)** | **1.15–1.95 MiB** (`2.19 MiB` PGO) | ~1.37 MiB | ~7.2 MiB | ~59–115 MiB |
-| **Cold-boot peak RSS** | **3.8–4.3 MiB** | ~3.4 MiB | ~9.5 MiB | ~28–44 MiB |
-| **Works on iOS (zero JIT)** | Yes (interp + native AOT) | Yes | Yes | No (JITless loses perf) |
-| **First-class TypeScript & JSX** | Yes (Oxc AOT compiler, exact `.ts` traces) | No | Partial / Flow-oriented | Bun yes / Node strip-only |
-| **Rust embedding & zero-copy data seam** | Native Rust crates + `ibex-seam` | C API / wrapper crate, no seam | C++ / JSI / CMake + ICU | Heavy C++ bindings |
-| **Built-in capability security (`CapTable` + lockdown)** | Yes (0% hot-path overhead) | No | No | No |
-| **Deterministic resumable fuel & replay** | Yes (cross-platform pause/resume + `ReplayBundle`) | No (interrupt callback only) | No | No |
-| **Formal verification** | Yes (Lean 4 + Verus 120 + Z3 + [`TCB.md`](./TCB.md)) | No | No | No |
-| **Production battle-testing** | Pre-1.0 (young; pair w/ OS sandbox) | Mature (years in prod) | Mature (Meta / React Native) | Mature |
-
-In short: compared to **QuickJS**, `ibex3` is **3.8× faster overall (4.5× on app-shaped kernels, up to 11× on allocations)** while adding native TypeScript, selective native AOT, capability security, deterministic fuel, and zero-copy Rust data sharing at a comparable ~1.2–1.9 MiB footprint. Compared to **Hermes**, `ibex3` sweeps **21/21 workloads (1.75× faster interpreter, 4.0× faster with selective AOT)** at **~1/4 the binary size** and **less than half the RSS**, with zero C++/JSI/CMake build friction.
+| Layer | What Is Covered |
+|---|---|
+| **Machine-Checked Proofs** *(offline, `0 sorry`, `0` assumes/admits)* | **Verus** (120 obligations: `Value`/`SmallValue` tag disjointness, External Pointer Table generation/bounds/ABA, `CapTableCore` revocation, `PackagePolicy` confinement, verifier `(bid, argc)` builtin allowlist, rooting protocol model) · **Z3 `QF_FPBV`** (5/5 IEEE-754 NaN-boxing proofs) · **Lean 4** (20 audited headline theorems + executable ISA oracle differentially tested against `ibex-vm`). |
+| **Empirical Testing & Fuzzing** *(CI + stress)* | **98.91%** raw strict ES2024 on upstream `tc39/test262` (33,801 / 34,172 passing; 371 remaining edge cases tracked in [`scripts/test262-known-issues.json`](./scripts/test262-known-issues.json)), plus a full **33,801-test `IBEX_GC_STRESS=1` sweep**; Linux x86-64 + macOS arm64 CI with C **ASan + UBSan**, Miri on C↔Rust re-entry aliasing, 3-track fuzzing (`.ibc`, `IBS0`, CapSec), `--step-fuel 1` AOT == interpreter parity, and archived point-in-time Harmonic Aristotle runs ([`formal/aristotle/`](./formal/aristotle/README.md) — automated tooling, not a human security audit). |
+| **Unproved TCB** *(explicitly trusted — see [`TCB.md`](./TCB.md))* | C dispatch kernel (`dispatch*.c`), moving copying GC (`gc.rs`), AOT C11 codegen (`ibex-aot`), Oxc TS compiler (`ibex-compile`), Rust/C compilers, OS `mmap`/`mprotect` guard pages, and CPU microarchitectural side channels (Spectre/timing). **Always pair with an OS/process sandbox for hostile inputs — including around `ibex3c` compilation.** |
 
 ---
 
-## Benchmarks
+## How `ibex3` Compares
 
-### Linux x86-64 — 7-Engine Comparison (committed [`bench/results-7engine-zen5-pgo.json`](./bench/results-7engine-zen5-pgo.json))
+`ibex3` is **not** a React Native engine or a drop-in Hermes replacement. It targets Rust hosts and OS-sandboxed agent runtimes weighing embedded JS/TS engines:
 
-AMD Ryzen AI 9 HX 370 (Zen 5, idle, CPU 2, 5 samples), `ibex3` built with Clang 21.1.8 + Rust PGO. Relative execution time normalized to `hermes = 1.00×` (lower is faster):
+| Engine | Primary Niche | Speed vs. Hermes (21-kernel suite) | TypeScript | Rust Data Seam | Built-in CapSec & Resumable Fuel | iOS (No JIT) | Maturity |
+|---|---|---|---|---|---|---|---|
+| **`ibex3`** | Rust embedding, data seam, agent turns | **1.75× faster** (PGO interp) / **4.0×** (AOT) | Yes (Oxc AOT, `.ts` traces) | Native (`ibex-seam`) | Yes (`CapTable`, fuel, rollback) | Yes (`.ibc` OTA + build-time AOT) | Pre-1.0, unaudited |
+| **`rquickjs` / QuickJS-ng** | Tiny general C/Rust embedding | 2.15× slower than Hermes (**3.8× slower** than `ibex3`) | No | C API / wrapper crate | Interrupt callback only | Yes | Mature |
+| **`boa_engine`** | Pure-Rust JS embedding | Slower than QuickJS/Hermes | No | Pure Rust | No | Yes | Mature (0.x) |
+| **Hermes / Static Hermes** | React Native & mobile JS | 1.00× (Hermes) / **1.30× faster** (`shermes`\*) | Partial / Flow-oriented | C++ / JSI / CMake + ICU | No | Yes (HBC + build-time AOT) | Production (Meta) |
+| **`deno_core` / V8 / JSC** | Full JIT server/desktop JS | 4.8–5.6× faster (JIT warmed) | Deno/Bun yes | Heavy C++ bindings | No (process/isolate level) | Yes, JITless (lower perf) | Production |
+| **QuickJS in Wasmtime** | Hardened Wasm-sandboxed JS | Slower than native QuickJS | No | Wasm linear memory | Wasm fuel + mature Wasm boundary | Yes (Wasm interp/AOT) | Production |
 
-| Metric | `ibex3` (PGO interp) | `ibex3-aot` | `quickjs-ng` | `hermes` | `bun` | `bun-aot` | `node` |
+*\* Static Hermes (`0.77×` Hermes, i.e., `1.30×` faster) measured on the same 21-kernel suite in committed [`bench/results-8engine-aot-450a.json`](./bench/results-8engine-aot-450a.json), where `ibex3` (interp) ran `0.50×` and `ibex3-aot` ran `0.25×`.*
+
+---
+
+## Performance & Footprint
+
+### Why It's Fast
+`ibex3` compiles JS/TS ahead of time to register-based bytecode (`ibex-bc`), keeps 64-bit NaN-boxed values in registers and 32-bit compressed slots inside a 4 GiB heap cage, allocates into a bump-allocated generational copying nursery, dispatches property access through hidden-class shapes + 4-entry polymorphic inline caches, and runs a register-pinned C computed-goto dispatch kernel (`crates/ibex-vm/src/dispatch.c`) — with optional C11 native AOT (`ibex-aot`) for hot loops and compute kernels.
+
+### Linux x86-64 — 21-Kernel Comparison (committed [`bench/results-7engine-zen5-pgo.json`](./bench/results-7engine-zen5-pgo.json))
+
+Measured on AMD Ryzen AI 9 HX 370 (Zen 5, idle, CPU 2, 5 samples, commit `a3efde5`). `ibex3` built with Clang 21.1.8 + Rust PGO (`./scripts/build-pgo.sh`); other engines are stock release binaries (`quickjs-ng`, `hermes`, `bun`, `node v22.14`). Relative execution time normalized to `hermes = 1.00×` (lower is faster):
+
+| Metric | `ibex3` (Clang+Rust PGO) | `ibex3-aot` (per-prog C11) | `quickjs-ng` | `hermes` | `bun` | `bun build --compile` | `node` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Binary size (stripped)** | **2.19 MiB** (`1.61 MiB` size / `1.95 MiB` std) | **1.85–2.06 MiB/prog†** | 1.37 MiB | 7.23 MiB | 95.86 MiB | 95.86 MiB | 114.61 MiB |
+| **Measured binary size (stripped)** | **2.19 MiB** | **1.85–2.06 MiB/prog** | 1.37 MiB | 7.23 MiB | 95.86 MiB | 95.86 MiB | 114.61 MiB |
 | **`boot-empty` peak RSS** | **4.3 MiB** | **3.8 MiB** | 3.4 MiB | 9.5 MiB | 30.7 MiB | 26.1 MiB | 42.1 MiB |
 | **Boot (3)** | **0.79×** | 0.96× | 0.90× | 1.00× | 1.46× | 1.57× | 3.36× |
 | **App-shaped `J` kernels (8)** | **0.43×** | **0.13×** | 1.95× | 1.00× | 0.25× | 0.25× | 0.14× |
 | **Microbenchmarks (10)** | **0.65×** | **0.28×** | 3.00× | 1.00× | 0.10× | 0.10× | 0.09× |
 | **All 21 geomean** | **0.57×** | **0.25×** | 2.15× | 1.00× | 0.21× | 0.21× | 0.18× |
-| **Head-to-head wins vs. Hermes** | **21 / 21** | **21 / 21** | 2 / 21 | — | 18 / 21 | 18 / 21 | 18 / 21 |
+| **Wins vs. Hermes** | **21 / 21** | **21 / 21** | 2 / 21 | — | 18 / 21 | 18 / 21 | 18 / 21 |
 
-*† `ibex3-aot` emits standalone per-program native executables linking `libibex_aot_rt.a` (`1.85–2.06 MiB` per workload), not a shared runtime binary. Standard Linux x86-64 `ibex3` sizes: `1.61 MiB` (`--profile release-size`), `1.95 MiB` (`--release`), `2.19 MiB` (`./scripts/build-pgo.sh`, used in the column above).*
+### Additional Platforms & Isolation Latency
 
-### macOS arm64 (Apple M5 Ultra) & Android arm64 (Pixel 5)
-
-- **Apple M5 Ultra** (committed [`bench/results-m5ultra-pgo.json`](./bench/results-m5ultra-pgo.json), Apple Clang 21 + Rust PGO, 5 samples):
-  - Stripped binary: **`1.15 MiB`** (`release-size`) · **`1.60 MiB`** (`release`) · **`1.81 MiB`** (PGO) vs. Bun `59.02 MiB`.
-  - Cold boot (`boot-empty`): **`6.99 ms` / `3.8 MiB` RSS** vs. Node `39.03 ms` (`43.6 MiB`) and Bun `55.01 ms` (`28.1 MiB`).
-  - `ibex3-aot` on the 8 `J` kernels: **`1.11×` Node / `1.06×` Bun** (winning 9/21 workloads vs. Node and 7/21 vs. Bun, including `j7-u8-16m` at **`1.24 ms`** vs. Bun `5.15 ms` and Node `7.06 ms`).
-- **Android arm64** (Pixel 5, Kryo 475 Prime — committed [`bench/results-android-pixel5.json`](./bench/results-android-pixel5.json), 5 samples): `ibex3` ran **2.15× faster overall** (`0.47×`), **2.99× faster** on the 8 `J` kernels (`0.33×`), and **1.63× faster** on cold boot (`0.61×`) with **3.6 MiB** peak RSS vs. 5.5 MiB for the lean arm64 bytecode baseline.
+- **macOS arm64 — Apple M5 Ultra** ([`bench/results-m5ultra-pgo.json`](./bench/results-m5ultra-pgo.json), Apple Clang 21 + Rust PGO, 5 samples, `a3efde5`): PGO `ibex3` (`1.81 MiB` stripped; `1.15 MiB` `release-size`, `1.60 MiB` `release`) boots in **`6.99 ms` / `3.8 MiB` RSS** vs. Node `39.03 ms` (`43.6 MiB`) and Bun `55.01 ms` (`28.1 MiB`). `ibex3-aot` runs at `1.11×` Node / `1.06×` Bun on the 8 `J` kernels.
+- **Android arm64 — Pixel 5** ([`bench/results-android-pixel5.json`](./bench/results-android-pixel5.json), Kryo 475 Prime, 5 samples, `ce00904`): `ibex3` vs. `hermes-v260318099.0.4` (`libhermesvmlean_a`, `5.25 MiB` stripped) ran **2.15× faster overall** (`0.47×`), **2.99× faster** on the 8 `J` kernels (`0.33×`), and **1.63× faster** on cold boot (`0.61×`) with **3.6 MiB** peak RSS vs. 5.5 MiB.
 - **Seam & isolation latency** (`cargo test --release -p ibex-seam --test exact3_fullstack_e2e -- --nocapture`):
   - Pooled zero-`mmap` `RealmTemplate` reset: **`20 µs`** (M5 Ultra) / **`25 µs`** (Zen 5).
   - `IBS0` launch snapshot cold boot (`133 KiB` snapshot): **`411 µs`** (M5 Ultra) / **`366 µs`** (Zen 5).
-  - 256-row zero-copy `ibex-seam` turn (incl. `URL` + `TextEncoder`/`TextDecoder`): **`234 µs`** (M5 Ultra) / **`185 µs`** (Zen 5).
+  - 256-row typed `ibex-seam` turn (incl. `URL` + `TextEncoder`/`TextDecoder`): **`234 µs`** (M5 Ultra) / **`185 µs`** (Zen 5).
 
-*Notes:* The 8 `J` workloads in [`bench/workloads.mjs`](./bench/workloads.mjs) are compact application-shaped JS kernels (10–40 lines each, 1–2 warmup iterations), not full npm applications. Both `ibex3` and `ibex3-aot` trail full JIT runtimes (Bun/Node) on numeric microbenchmarks and long-running JIT-warmed compute; `ibex3-aot` beats both Bun and Node on the 8 `J` kernels geomean on Zen 5 (`0.13×` vs. `0.14×` Node / `0.25×` Bun). Reproduce locally with `node bench/run.mjs --engines ibex3,ibex3-aot,node` (set `QJS_BIN`, `HERMES_BIN`/`HERMESC_BIN`, or `BUN_BIN` as available), or build the PGO binary with `./scripts/build-pgo.sh`.
+### Footprint by Configuration (Linux x86-64 `--release`, stripped, `HEAD`)
+
+Because runtime compilation (`ibex-compile` / Oxc) is strictly separate from the bytecode VM, binary size depends on what you link:
+
+| Binary / Configuration | What's Linked | Stripped Size (Linux x86-64 `--release`) |
+|---|---|---:|
+| `ibex3` (bytecode VM only) | `ibex-vm` + `ibex-bc` + `ibex-heap` + `ibex-value` (0 bytes of Oxc) | **2.57 MiB** *(1.15–1.60 MiB on macOS arm64 `release-size`/`release`)* |
+| `ibex3c` (build-time compiler) | Oxc TS/JSX frontend + `ibex-compile` + `ibex-aot` C11 emitter | **3.25 MiB** |
+| `ibex3-agent` (full agent worker) | `ibex-vm` + `ibex-compile` (Oxc runtime TS eval) + `ibex-seam` + `ibex-agent` | **5.68 MiB** |
+
+*Methodological notes:* The 21 workloads in [`bench/workloads.mjs`](./bench/workloads.mjs) are self-authored 10–40 line kernels with 1–2 warmup iterations, not an external suite like JetStream or Octane. With 1–2 warmups, Node and Bun's JITs barely warm up — on long-running JIT-warmed compute and numeric microbenchmarks, V8 and JSC remain significantly faster than both `ibex3` and `ibex3-aot`. Reproduce locally with `node bench/run.mjs --engines ibex3,ibex3-aot,node` (set `QJS_BIN`, `HERMES_BIN`/`HERMESC_BIN`, `SHERMES_BIN`, or `BUN_BIN` as available).
 
 ---
 
-## Try It in 30 Seconds
+## Quickstart
+
+*Prerequisites:* Rust `1.99+` (edition 2024; see [`rust-toolchain.toml`](./rust-toolchain.toml)) and a C compiler — **Clang** is recommended for computed-goto register allocation on `dispatch.c` and required for `--aot` and `./scripts/build-pgo.sh` (GCC builds the interpreter with lower throughput).
 
 ### 1. CLI (Bytecode + Deterministic Fuel, or Selective Native AOT)
 
 ```bash
-# Build the compiler (ibex3c) and minimal runtime (ibex3)
+# Build the compiler (ibex3c) and bytecode runtime (ibex3)
 cargo build --release -p ibex-compiler-cli -p ibex-cli
 
-# Write TypeScript, compile to verified .ibc bytecode, and run with memory + fuel caps
+# Compile TypeScript to verified .ibc bytecode and run with memory + fuel caps
 cat <<'EOF' > /tmp/hello.ts
 const greet = (name: string): string => `hello, ${name}!`;
 console.log(greet("ibex3"));
@@ -101,9 +116,9 @@ EOF
 ./target/release/ibex3c /tmp/hello.ts -o /tmp/hello.ibc
 ./target/release/ibex3 --max-heap-mb 32 --fuel 100000 --print-fuel /tmp/hello.ibc
 # stdout: hello, ibex3!
-# stderr: fuel_spent=1
+# stderr: fuel_spent=1   (1 fuel unit = 1 JS call, loop backward branch, microtask, or metered op)
 
-# Or compile hot functions / whole modules straight to a native executable (zero JIT):
+# Or compile whole modules / auto-selected hot functions to a native executable (zero JIT):
 cargo build --release -p ibex-aot-rt
 ./target/release/ibex3c --aot --aot-select auto /tmp/hello.ts -o /tmp/hello-aot
 /tmp/hello-aot
@@ -210,7 +225,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 3. Stateful Agent Sandbox (`ibex-agent`: Tools, `.d.ts`, Checkpoints & Rollback)
 
-Register JSON-Schema-validated host tools, hand the generated `.d.ts` straight to your model, and run agent turns with shared budgets and instant heap rollback:
+Register JSON-Schema-validated host tools, hand the generated `.d.ts` straight to your model, and run agent turns with shared budgets and instant heap rollback *(run inside an OS/process sandbox for untrusted code)*:
 
 ```rust
 use ibex_agent::{
@@ -237,9 +252,9 @@ session.eval("globalThis.total = 999;");
 session.rollback(&ckpt)?; // Heap restored to 42; spent fuel & tool calls are never refunded
 ```
 
-### 4. Zero-Copy Rust ↔ TS/JS Data Sharing (`ibex-seam`)
+### 4. Direct Rust ↔ TS/JS Data Sharing (`ibex-seam`)
 
-Register a record shape once per realm and stream pre-shaped rows directly into JS objects — and read typed results and `Uint8Array` bytes straight back into Rust with zero JSON encoding:
+Register a record shape once per realm and stream pre-shaped rows directly into JS objects — keeping GC-managed values rooted in `RootScope` across allocating calls (`end_seam_turn`, `read_record_row`, `get_plain_prop`):
 
 ```rust
 use ibex_seam::{
@@ -256,49 +271,49 @@ let row_shape = register_record_shape(&mut vm, &[
 
 let batch = push_rows_array_with(&mut vm, &row_shape, 1024, |i, w| {
     w.set_f64(0, i as f64)?;
-    w.set_str_copied(1, "release")?;
+    w.set_str_copied(1, "release")?; // or `intern_borrowed_ascii` for zero-copy ASCII slices
     w.set_bool(2, (i & 1) == 0);
     Ok(())
 })?;
 
-let res = {
-    let mut scope = vm.root_scope();
-    let h_batch = scope.root(batch);
-    let handler = scope.vm().get_global("processBatch");
-    let live_batch = scope.get(h_batch);
-    scope.vm().call_value(handler, Value::UNDEFINED, &[live_batch])?
-};
-end_seam_turn(&mut vm)?;
-let first_row = read_record_row(&mut vm, &row_shape, res)?;
-let digest_val = get_plain_prop(&mut vm, res, "digest")?;
-let raw_bytes: &[u8] = as_bytes(&vm, digest_val)?;
+let mut scope = vm.root_scope();
+let h_batch = scope.root(batch);
+let handler = scope.vm().get_global("processBatch");
+let live_batch = scope.get(h_batch);
+let res = scope.vm().call_value(handler, Value::UNDEFINED, &[live_batch])?;
+let h_res = scope.root(res);
+end_seam_turn(scope.vm())?;
+
+let res_live = scope.get(h_res);
+let first_row = read_record_row(scope.vm(), &row_shape, res_live)?;
+let digest_val = get_plain_prop(scope.vm(), scope.get(h_res), "digest")?;
+let raw_bytes: &[u8] = as_bytes(scope.vm(), digest_val)?;
 ```
 
-Beyond pre-shaped records and opt-in `serde` bridging (`features = ["serde"]`), `ibex-seam` provides four universal cross-language native-memory primitives ([`LLP 0007`](./llp/0007-cross-language-data-seam.rfc.md)): `SharedBytes` (refcounted immutable buffers), `TypedSlab` (8-byte-aligned record tables with row revisions and O(visible)/O(changed) updates), `FrameBuffer` / `RingSlab` (single-writer ping-pong numeric/command arenas with detach-on-publish), and `OpaqueHandle` (generational capability-gated native handles).
+Beyond pre-shaped records and opt-in `serde` bridging (`features = ["serde"]`), `ibex-seam` provides four universal native-memory primitives ([`LLP 0007`](./llp/0007-cross-language-data-seam.rfc.md)): `SharedBytes` (refcounted immutable buffers), `TypedSlab` (8-byte-aligned record tables with row revisions), `FrameBuffer` / `RingSlab` (single-writer ping-pong numeric/command arenas with detach-on-publish), and `OpaqueHandle` (generational capability-gated native handles).
 
 ---
 
 ## Modular Crates ("Only Pay For What You Use")
 
-| Crate / Feature | How to enable | What it adds | Cost when omitted |
+| Crate / Feature | Tier | What It Adds | Cost When Omitted |
 |---|---|---|---|
-| `ibex-vm` (default) | default dependency | ES2024 core VM, GC, `RealmTemplate`, `CapTable`, fuel/deadlines, `IBS0` snapshots | Core runtime |
-| `ibex-vm` feature `intl` | `features = ["intl"]` | Pure-Rust `icu4x` `Intl.NumberFormat` / `Intl.DateTimeFormat` | 0 bytes |
-| `ibex-seam` | optional crate (`features = ["serde"]` opt-in) | Pre-shaped records, `SharedBytes`, `TypedSlab`, `FrameBuffer`, `OpaqueHandle`, `DetachedBufferScope`, opt-in `serde` bridge | 0 bytes |
-| `ibex-web-core` / `ibex-web-data` | optional crates (or `ibex-cli --features web-core`) | Pure-Rust Web Core Tiers 1–3 (`DOMException`, `TextEncoder`/`Decoder`, `atob`/`btoa`, `URL`, `AbortController`, `fetch`, Streams, `CompressionStream`, `SubtleCrypto`, `EventTarget`, `WebSocket`) | 0 bytes |
-| `ibex-agent` | optional crate (`ibex3-agent` binary) | Agent Code Mode sandbox, `VmPool`, `AgentSession` checkpoint/rollback/fork, `TurnDriver`, `ReplayBundle`, NDJSON stdio worker | 0 bytes |
-| `ibex-native-abi` | optional crate | Zero-Rust-glue JS ↔ Swift 6 / Kotlin native module ABI and AOT codegen | 0 bytes |
-| `ibex-inspect` | optional crate (or `ibex-cli --features inspect`) | Chrome DevTools `.cpuprofile`, folded fuel flamegraphs, `.heapsnapshot` | 0 bytes |
-| `ibex-compile` / `ibex-aot` | build/dev-only crates | Oxc TS/JSX compiler & C11 selective AOT emitter (`--aot`, `--aot-select auto`) | 0 bytes in runtime |
-| `ibex-repl` | optional crate (`ibex3-repl` binary) | Interactive TS/JS/TSX REPL with top-level `await`, timers, `Ctrl-C` interrupts, `.profile`, `.heap` | 0 bytes in runtime |
-| `ibex-cli` features `intl`, `inspect`, `eval`, `web-core` | `cargo build -p ibex-cli --features ...` | CLI opt-ins (**note:** `eval` links `ibex-compile` / Oxc into `ibex3`) | 0 bytes |
+| `ibex-vm` (default) | Core | ES2024 core VM, GC, `RealmTemplate`, `CapTable`, fuel/deadlines, `IBS0` snapshots | Core runtime |
+| `ibex-seam` (`features = ["serde"]` opt-in) | Core | Pre-shaped records, `SharedBytes`, `TypedSlab`, `FrameBuffer`, `OpaqueHandle`, `serde` bridge | 0 bytes |
+| `ibex-compile` / `ibex-aot` | Core (build/dev) | Oxc TS/JSX compiler & C11 selective AOT emitter (`--aot`, `--aot-select auto`) | 0 bytes in runtime |
+| `ibex-agent` (`ibex3-agent` binary) | Preview | Code Mode sandbox, `VmPool`, `AgentSession` checkpoint/rollback/fork, `TurnDriver`, `ReplayBundle`, NDJSON stdio worker | 0 bytes |
+| `ibex-web-core` / `ibex-web-data` | Preview | Pure-Rust Web Core (`DOMException`, `TextEncoder`/`Decoder`, `atob`/`btoa`, `URL`, `AbortController`, `fetch`, Streams, `CompressionStream`, `SubtleCrypto`, `WebSocket`) | 0 bytes |
+| `ibex-vm` feature `intl` | Preview | Pure-Rust `icu4x` `Intl.NumberFormat` / `Intl.DateTimeFormat` | 0 bytes |
+| `ibex-inspect` (`ibex-cli --features inspect`) | Preview | Chrome DevTools `.cpuprofile`, folded fuel flamegraphs, `.heapsnapshot` | 0 bytes |
+| `ibex-repl` (`ibex3-repl` binary) | Preview | Interactive TS/JS/TSX REPL with top-level `await`, timers, `Ctrl-C`, `.profile`, `.heap` | 0 bytes in runtime |
+| `ibex-native-abi` | Experimental | Zero-Rust-glue JS ↔ Swift 6 / Kotlin native module ABI and AOT codegen | 0 bytes |
 
 ---
 
 ## Using `ibex3` from AI & Coding Agents
 
 ### Running JS/TS as a bounded tool (CLI recipe)
-- **Pipe or two-step compile + run:** `ibex3c` supports stdin (`-`) and stdout (`-o -`), and `ibex3` supports stdin (`-`), `--json`, `--describe`, `--timeout-ms`, `--now-ms`, `--seed`, and `--tz`:
+- **Pipe or two-step compile + run:** `ibex3c` supports stdin (`-`) and stdout (`-o -`), and `ibex3` supports stdin (`-`), `--json`, `--describe`, `--timeout-ms`, `--now-ms`, `--seed`, and `--tz`. *(Note: for untrusted guest input, wrap **both** `ibex3c` and `ibex3` in your OS/process sandbox — `ibex3c` parses and compiles source before the VM's fuel, heap, and timeout limits apply.)*
   ```bash
   echo 'console.log({ answer: 21 * 2 })' \
     | ./target/release/ibex3c - -o - --typescript \
@@ -306,15 +321,15 @@ Beyond pre-shaped records and opt-in `serde` bridging (`features = ["serde"]`), 
   ```
 - **Inspect live capabilities before writing code:** `./target/release/ibex3 --describe --json` emits the exact `globals`, `runtimeProfiles`, and limits available in the realm.
 - **Output & semantic exit codes (mirrored in `--json` as `exitCode`):**
-  - In human mode, `console.log`/`info`/`debug`/`print` write to `stdout`; `console.warn`/`error` and full stack traces write to `stderr`. In `--json` mode, guest logs are captured into bounded `logs` so `stdout` is strictly a single JSON envelope.
+  - Human mode writes `console.log`/`info`/`debug`/`print` to `stdout` and `console.warn`/`error` + stack traces to `stderr`. `--json` mode captures guest logs into bounded `logs` so `stdout` is strictly a single JSON envelope.
   - Exit codes: `0` = ok, `1` = uncaught JS exception or unhandled Promise rejection, `2` = CLI usage / I/O / bytecode verification error, `3` = fuel budget exceeded, `4` = wall-clock timeout or interrupt, `5` = out of memory, `6` = capability denied (`CAP_DENIED`).
   - For multi-turn agent tool loops with persistent heap state, checkpoints/rollback, and bidirectional `tool_call` RPC, use `ibex-agent` / `ibex3-agent` (NDJSON stdio worker).
 - **Intentionally absent by default:** `fetch`, `setTimeout`/`setInterval`, `fs`, `process`, `window`/`document`, `node:*`, and `eval`/`new Function`. Pure computation and ES2024 builtins work out of the box (enable `ibex-web-core` or `ibex-agent`'s `TurnDriver` when Web APIs or deterministic timers are needed).
 
 ### Integration checklist for agents embedding `ibex3` in Rust
 - **Pin matching git revisions** across `ibex-compile` and `ibex-vm` (`.ibc` format is unstable pre-1.0).
-- **Never link `ibex-compile` into production/mobile runtimes** — keep it in a build script or separate compiler CLI.
-- **Never hold raw `Value` or `HeapPtr32` across allocating VM calls** — moving GC relocates nursery objects; wrap multi-step calls in `vm.root_scope()` (`scope.root(...)` / `scope.get(...)`).
+- **Never link `ibex-compile` into production/mobile bytecode runtimes** — keep it in a build script or compiler CLI unless runtime `eval` / `ibex-agent` is explicitly needed.
+- **Keep GC values rooted across allocating VM calls:** `ibex-vm` uses a moving nursery GC; holding an unrooted raw `Value` or `HeapPtr32` across an allocating `&mut vm` call is a **pre-1.0 rooting hazard** (full compile-time `Local<'a>` lifetime branding is piloted in `TCB.md` §3 and planned for Phase 2). Wrap multi-step host calls in `vm.root_scope()` (`scope.root(...)` / `scope.get(...)`).
 - **Lockdown ordering matters:** Construct `Vm` with `lockdown: false`, install `ibex_web_core::install(&mut vm)?` and any frozen host globals, then call `vm.lockdown_intrinsics()` before `vm.capture_realm_template()?`.
 - **Grant host I/O only via `CapTable` (`vm.mint_host_cap`) or per-package `CapabilityResolver`** — never attach ambient host powers to `globalThis`.
 
@@ -322,21 +337,14 @@ Beyond pre-shaped records and opt-in `serde` bridging (`features = ["serde"]`), 
 
 ## Project Status as of 2026-12-05
 
-- **Maturity:** `ibex3` is young (initial commits 2026-12-02) and pre-1.0, with **no external production deployments and no independent third-party security audit yet**.
-- **Security caveat:** Because `ibex3` combines `unsafe` Rust with a C dispatch kernel and has not yet undergone an external audit, **do not rely on the VM as your sole boundary against hostile code** — pair it with an OS or process sandbox for untrusted inputs.
-- **ES2024 conformance:** **98.91% raw strict ES2024** on upstream `tc39/test262` (33,801 / 34,172 passing tests, plus 33,799/33,801 passing under `IBEX_GC_STRESS=1` with 0 real failures; 371 remaining edge cases tracked in [`scripts/test262-known-issues.json`](./scripts/test262-known-issues.json) across 9 open issues in [`issues/`](./issues/)), alongside full differential conformance, `test262-core`, and real-library suites passing in interpreter, AOT+GC-stress, and AOT+UBSan modes.
+- **Maturity & distribution:** Pre-1.0 research/engineering project (initial repo commits `2026-12-02`, building on earlier Exact3/Ibex VM work). No `crates.io` release or prebuilt binaries yet, no external production deployments, and no independent third-party human security audit yet.
+- **ES2024 conformance:** **98.91% raw strict ES2024** on upstream `tc39/test262` (33,801 / 34,172 passing, plus 33,799/33,801 under `IBEX_GC_STRESS=1` with 0 real failures; 371 remaining edge cases tracked in [`scripts/test262-known-issues.json`](./scripts/test262-known-issues.json) across 9 open issues in [`issues/`](./issues/)), plus differential conformance, `test262-core`, and real-library pattern suites ([`tests/real-libs.mjs`](./tests/real-libs.mjs): Zod-like schema validator, reactive Signals/Proxy store, async Effect pipeline, JSON-query parser, multi-file TS ESM graph) passing in interpreter, AOT+GC-stress, and AOT+UBSan modes.
 - **Not built / deferred:** Annex B sloppy-mode quirks, `with`, legacy `RegExp.$1`–`$9`, and opt-in `SharedArrayBuffer`/`Atomics` (designed in [`LLP 0012`](./llp/0012-opt-in-shared-memory-and-atomics.rfc.md)).
 - **Deliberate non-goals ([`rules/NOT-DOING.md`](./rules/NOT-DOING.md)):** No JIT; no built-in event loop, `fetch`, `node:*` runtime, or ambient filesystem access; no pre-1.0 backwards compatibility for `.ibc`, `IBS0`, or Rust APIs.
 
 ---
 
-## Prerequisites & Contributing
+## Contributing & License
 
-- **Prerequisites:** Rust `1.99+` (edition 2024; see [`rust-toolchain.toml`](./rust-toolchain.toml)) and **Clang** (recommended for optimal computed-goto register allocation on `crates/ibex-vm/src/dispatch.c` and required for `--aot` / `./scripts/build-pgo.sh`).
-- **Developing `ibex3`:** Start with [`AGENTS.md`](./AGENTS.md), [`rules/RULES.md`](./rules/RULES.md), [`rules/NOT-DOING.md`](./rules/NOT-DOING.md), and the root explainer [`llp/0000-ibex3.explainer.md`](./llp/0000-ibex3.explainer.md). Never use `git stash` across worktrees; run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `node scripts/caps.mjs`, `./ref-check`, and `node scripts/issue.mjs check` before landing (and `./scripts/verify-async.sh` for full GC-stress, UBSan, and differential verification).
-
----
-
-## License
-
-MIT (declared in [`Cargo.toml`](./Cargo.toml)).
+- **Developing `ibex3`:** See [`AGENTS.md`](./AGENTS.md), [`rules/RULES.md`](./rules/RULES.md), [`rules/NOT-DOING.md`](./rules/NOT-DOING.md), and [`llp/0000-ibex3.explainer.md`](./llp/0000-ibex3.explainer.md).
+- **License:** [MIT](./LICENSE).
