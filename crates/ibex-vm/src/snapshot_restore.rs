@@ -166,6 +166,7 @@ pub fn restore_snapshot_with_caps(
             flags,
             transitions,
             prop_map,
+            enum_cache: None,
         });
     }
     let shapes = ShapeTable {

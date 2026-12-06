@@ -182,6 +182,23 @@ pub enum CountedLoop {
         carried_nums: Vec<u8>,
         all_num_regs: Vec<u8>,
     },
+    /// Single-block counted loop over 1..=4 invariant `TypedArray`s or `PackedDoubles` arrays
+    /// with arbitrary numeric indexing, reads (`GetByVal`), writes (`PutByVal`), and unboxed
+    /// numeric/bitwise arithmetic (SHA-256, deflate/inflate, Delaunay/RBush, DSP/matrix kernels).
+    TypedNumericLoop {
+        loop_top: usize,
+        back_idx: usize,
+        after_pc: usize,
+        ra: u8,
+        rb: u8,
+        inc_at_backedge: bool,
+        is_le: bool,
+        /// `(arr_reg, is_written)` pairs for all invariant array/TypedArray operands.
+        arr_regs: Vec<(u8, bool)>,
+        live_in_nums: Vec<u8>,
+        written_nums: Vec<u8>,
+        all_num_regs: Vec<u8>,
+    },
 }
 
 pub struct FuncAnalysis {

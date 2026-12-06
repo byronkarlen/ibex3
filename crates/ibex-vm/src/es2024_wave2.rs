@@ -310,9 +310,21 @@ pub(crate) fn builtin_object_assign(vm: &mut Vm, args: &[Value]) -> Result<Value
                 }
             }
             Some(CellKind::Object) => {
+                let tv = scope.get(h_tgt);
+                let sv = scope.slice_get(h_srcs, si);
+                let r_t = scope.vm().push_root(tv);
+                let r_s = scope.vm().push_root(sv);
+                let handled = crate::object_fast::fast_object_assign_object(scope.vm(), r_t, r_s)
+                    .inspect_err(|_| scope.vm().pop_roots(r_t))?;
+                scope.vm().pop_roots(r_t);
+                if handled {
+                    continue;
+                }
+                let sp_now = scope.slice_get(h_srcs, si).as_ptr().unwrap();
+                let sh_now = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(sp_now) as *const ibex_heap::ObjectCell)).header.extra };
                 let raw_keys = crate::descriptor::order_own_prop_keys(
                     &scope.vm_ref().roots.atoms,
-                    scope.vm_ref().shapes.own_keys_in_order(hdr.extra),
+                    scope.vm_ref().shapes.own_keys_in_order(sh_now),
                 );
                 // ES2024 OwnPropertyKeys order: string keys first, then symbol keys.
                 let mut str_keys = Vec::with_capacity(raw_keys.len());

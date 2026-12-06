@@ -18,17 +18,20 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// Maximum bytecode byte length for a speculative fast-leaf function.
-pub const MAX_FAST_LEAF_CODE_LEN: u32 = 80;
+pub const MAX_FAST_LEAF_CODE_LEN: u32 = 112;
 
 /// Maximum decoded instruction count for a speculative fast-leaf function.
-pub const MAX_FAST_LEAF_INSTS: usize = 32;
+pub const MAX_FAST_LEAF_INSTS: usize = 48;
 
 /// Maximum virtual register count for a speculative fast-leaf function.
-pub const MAX_FAST_LEAF_REGS: u16 = 16;
+pub const MAX_FAST_LEAF_REGS: u16 = 24;
 
-/// Maximum fast-leaf dispatch entries inlined at a single callsite before falling back
-/// to avoid `.text` / compile-time blowup on large multi-function bundles.
+/// Maximum fast-leaf dispatch entries inlined directly at each callsite.
 pub const MAX_INLINE_FAST_LEAVES: usize = 8;
+
+/// Maximum fast-leaf functions routed through the shared per-module `{prefix}_dispatch_fast_leaf`
+/// helper (zero per-callsite code bloat on large multi-function bundles).
+pub const MAX_DISPATCH_FAST_LEAVES: usize = 64;
 
 /// Returns `true` when `op` is supported by the speculative fast-leaf emitter
 /// (forward-only jumps; `PutOwnBySlot` is validated separately against freshly allocated
@@ -81,6 +84,7 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::Gt { .. }
         | DecodedOp::Ge { .. }
         | DecodedOp::GetById { .. }
+        | DecodedOp::GetByVal { .. }
         | DecodedOp::GetLength { .. }
         | DecodedOp::NewObjectWithBuffer { .. }
         | DecodedOp::PutOwnBySlot { .. } => true,
@@ -116,7 +120,7 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
     {
         return false;
     }
-    let mut fresh_mask: u16 = 0;
+    let mut fresh_mask: u32 = 0;
     for inst in &fa.insts {
         if fa.label_pcs.contains(&inst.pc) {
             fresh_mask = 0;
@@ -126,24 +130,24 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
         }
         match inst.op {
             DecodedOp::NewObjectWithBuffer { dst, .. } => {
-                if dst >= 16 {
+                if dst >= 24 {
                     return false;
                 }
-                fresh_mask |= 1u16 << dst;
+                fresh_mask |= 1u32 << dst;
             }
             DecodedOp::PutOwnBySlot { obj, .. } => {
-                if obj >= 16 || (fresh_mask & (1u16 << obj)) == 0 {
+                if obj >= 24 || (fresh_mask & (1u32 << obj)) == 0 {
                     return false;
                 }
             }
             DecodedOp::Mov { dst, src } => {
-                if dst >= 16 || src >= 16 {
+                if dst >= 24 || src >= 24 {
                     return false;
                 }
-                if (fresh_mask & (1u16 << src)) != 0 {
-                    fresh_mask |= 1u16 << dst;
+                if (fresh_mask & (1u32 << src)) != 0 {
+                    fresh_mask |= 1u32 << dst;
                 } else {
-                    fresh_mask &= !(1u16 << dst);
+                    fresh_mask &= !(1u32 << dst);
                 }
             }
             DecodedOp::Ret(_) | DecodedOp::RetUndef | DecodedOp::Jmp { .. } | DecodedOp::Jmp32 { .. } => {
@@ -152,10 +156,10 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
             _ => {
                 let (_, defs) = op_use_def(inst.op, fa.meta.num_regs);
                 for r in defs.iter() {
-                    if r >= 16 {
+                    if r >= 24 {
                         return false;
                     }
-                    fresh_mask &= !(1u16 << r);
+                    fresh_mask &= !(1u32 << r);
                 }
             }
         }
@@ -485,6 +489,21 @@ pub fn emit_fast_leaf_helper(
                 let _ = writeln!(out, "      memcpy(_o + 16 + (size_t){slot}u * 4u, &_sv, 4); }}");
             }
 
+            DecodedOp::GetByVal { dst, obj, key } => {
+                let _ = writeln!(out, "    if (__builtin_expect(((r{obj} & PTAG_MASK) != PTAG_OBJECT) | (r{key} >= FIRST_TAG_BITS), 0)) FL_BAIL();");
+                let _ = writeln!(out, "    {{ const uint8_t *_vo = cage + (uint32_t)r{obj}; uint32_t _vm; memcpy(&_vm, _vo, 4); uint32_t _vk = _vm & 0xffu;");
+                let _ = writeln!(out, "      double _kd = u64_to_f64(r{key}); if (__builtin_expect(!(_kd >= 0.0 && _kd <= 2147483647.0), 0)) FL_BAIL();");
+                let _ = writeln!(out, "      int32_t _si = (int32_t)_kd; if (__builtin_expect((double)_si != _kd, 0)) FL_BAIL();");
+                let _ = writeln!(out, "      uint32_t _idx = (uint32_t)_si, _vlen; memcpy(&_vlen, _vo + 4, 4);");
+                let _ = writeln!(out, "      if (_vk == CELL_ARRAY && _idx < _vlen) {{");
+                let _ = writeln!(out, "          uint32_t _st; memcpy(&_st, _vo + 12, 4); uint16_t _ek = (uint16_t)(_vm >> 16);");
+                let _ = writeln!(out, "          if (_ek == 0u) {{ uint32_t _dl; memcpy(&_dl, cage + _st + 8, 4); if (__builtin_expect(_idx >= _dl, 0)) FL_BAIL(); double _dv; memcpy(&_dv, cage + _st + 16 + (size_t)_idx * 8u, 8); r{dst} = f64_to_u64(_dv); }}");
+                let _ = writeln!(out, "          else {{ uint32_t _sl; memcpy(&_sl, cage + _st + 8, 4); if (__builtin_expect(_idx >= _sl, 0)) FL_BAIL(); uint32_t _sv; memcpy(&_sv, cage + _st + 16 + (size_t)_idx * 4u, 4); if (__builtin_expect(_sv == SV_EMPTY, 0)) FL_BAIL(); r{dst} = unpack_sv(cage, _sv); }}");
+                let _ = writeln!(out, "      }} else if (_vk == CELL_TYPED_ARRAY && _idx < _vlen) {{");
+                let _ = writeln!(out, "          uint64_t _tv; if (!inline_ta_get(vm, cage, _vo, _vm, _idx, &_tv)) FL_BAIL(); r{dst} = _tv;");
+                let _ = writeln!(out, "      }} else FL_BAIL(); }}");
+            }
+
             DecodedOp::GetById { dst, obj, ic, .. } => {
                 let cse_id = if let Some(&existing) = cached_objs.get(&obj) {
                     existing
@@ -527,6 +546,30 @@ pub fn emit_fast_leaf_helper(
 
     let _ = writeln!(out, "    *out_ret = ETAG_UNDEFINED; return 1;");
     let _ = writeln!(out, "#undef FL_BAIL");
+    let _ = writeln!(out, "}}\n");
+}
+
+/// Emit a single shared per-module fast-leaf dispatcher for bundles with >8 leaf functions,
+/// enabling zero-frame fast-leaf execution across `compact_call` and normal calls without `.text` bloat.
+pub fn emit_fast_leaf_dispatcher(out: &mut String, prefix: &str, dispatch_leaves: &[u32]) {
+    let _ = writeln!(
+        out,
+        "static __attribute__((noinline, unused)) int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
+    );
+    if dispatch_leaves.is_empty() {
+        let _ = writeln!(out, "    (void)vm; (void)cage; (void)cfid; (void)cl_off; (void)tv; (void)a0; (void)a1; (void)a2; (void)out_ret; return 0;");
+        let _ = writeln!(out, "}}\n");
+        return;
+    }
+    let _ = writeln!(out, "    switch (cfid) {{");
+    for &lid in dispatch_leaves {
+        let _ = writeln!(
+            out,
+            "        case {lid}u: {{ FuncExecMeta *lfm = &vm->funcs[{lid}u]; return (__builtin_expect(lfm->aot_fn == {prefix}_fn_{lid}, 1)) ? {prefix}_fast_leaf_{lid}(vm, cage, cl_off, lfm->ics, tv, a0, a1, a2, out_ret) : 0; }}"
+        );
+    }
+    let _ = writeln!(out, "        default: return 0;");
+    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
 }
 

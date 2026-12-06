@@ -74,6 +74,20 @@ pub struct PropDesc {
     pub attrs: u8,
 }
 
+/// Cached ordered own enumerable keys + assignability metadata for an immutable non-dict `Shape`.
+#[derive(Clone, Debug)]
+pub struct ShapeEnumCache {
+    /// Own enumerable non-internal string `(atom, slot)` pairs in ES2024 `OrdinaryOwnPropertyKeys` order.
+    pub str_keys: Box<[(u32, u32)]>,
+    /// Own enumerable non-internal symbol `(atom, slot)` pairs in insertion order.
+    pub sym_keys: Box<[(u32, u32)]>,
+    /// True iff rooted at default `Object.prototype` shape (1), `flags == 0`, contiguous slots
+    /// `0..prop_count`, all `PROP_DEFAULT`, no internal atoms, no accessors.
+    pub all_default_assignable: bool,
+    /// True iff this shape has the internal `\0@prim` property (boxed primitive).
+    pub has_boxed_prim: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Shape {
     pub id: u32,
@@ -88,6 +102,8 @@ pub struct Shape {
     pub transitions: Vec<(u32, u8, u32)>,
     /// Lazy materialized `key -> PropDesc` map for O(1) lookup on wider shapes (stolen along linear chains).
     pub prop_map: Option<Box<FxHashMap<u32, PropDesc>>>,
+    /// Lazy enumeration & `Object.assign` metadata cache for immutable non-dict shapes.
+    pub enum_cache: Option<Box<ShapeEnumCache>>,
 }
 
 /// Realm-wide immutable shape table. Shape ID 0 is reserved as invalid/empty PIC sentinel.
@@ -121,6 +137,7 @@ impl ShapeTable {
             flags: 0,
             transitions: Vec::new(),
             prop_map: None,
+            enum_cache: None,
         });
         // Index 1: root empty object shape
         shapes.push(Shape {
@@ -133,6 +150,7 @@ impl ShapeTable {
             flags: 0,
             transitions: Vec::new(),
             prop_map: None,
+            enum_cache: None,
         });
         Self {
             shapes,
@@ -234,6 +252,7 @@ impl ShapeTable {
             flags,
             transitions: Vec::new(),
             prop_map: None,
+            enum_cache: None,
         });
         id
     }
@@ -252,6 +271,7 @@ impl ShapeTable {
             flags: 0,
             transitions: Vec::new(),
             prop_map: None,
+            enum_cache: None,
         });
         id
     }
@@ -376,11 +396,94 @@ impl ShapeTable {
             flags: parent_flags,
             transitions: Vec::new(),
             prop_map,
+            enum_cache: None,
         });
         self.shapes[parent_id as usize]
             .transitions
             .push((key, attrs, new_id));
         Some((new_id, slot))
+    }
+
+    /// Lazily build and return the `ShapeEnumCache` for a non-dictionary shape.
+    pub fn get_or_build_enum_cache(
+        &mut self,
+        id: u32,
+        atoms: &crate::string::AtomTable,
+    ) -> &ShapeEnumCache {
+        debug_assert!(!self.is_dict(id));
+        if self.shapes[id as usize].enum_cache.is_none() {
+            let mut raw = Vec::with_capacity(self.shapes[id as usize].prop_count as usize);
+            let mut cur = id;
+            let mut root = id;
+            while cur != 0 {
+                root = cur;
+                let sh = &self.shapes[cur as usize];
+                if sh.key != u32::MAX {
+                    raw.push((
+                        sh.key,
+                        PropDesc {
+                            slot: sh.slot,
+                            attrs: sh.attrs,
+                        },
+                    ));
+                }
+                cur = sh.parent;
+            }
+            raw.reverse();
+            let sh = &self.shapes[id as usize];
+            let mut all_default = root == 1 && sh.flags == 0 && raw.len() == sh.prop_count as usize;
+            let mut has_boxed_prim = false;
+            let mut indices: Vec<(u32, u32, u32)> = Vec::new();
+            let mut str_non_idx: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
+            let mut sym_keys: Vec<(u32, u32)> = Vec::new();
+            for (idx, &(atom, desc)) in raw.iter().enumerate() {
+                if atoms.is_internal_atom(atom) {
+                    all_default = false;
+                    has_boxed_prim = true;
+                    continue;
+                }
+                if desc.attrs != PROP_DEFAULT || desc.slot as usize != idx {
+                    all_default = false;
+                }
+                if (desc.attrs & PROP_ENUMERABLE) == 0 {
+                    continue;
+                }
+                if atoms.symbol_for_atom(atom).is_some() {
+                    sym_keys.push((atom, desc.slot));
+                } else {
+                    let s = atoms.get_str(atom);
+                    if s == "__proto__" {
+                        all_default = false;
+                    }
+                    if !s.is_empty()
+                        && s.as_bytes()[0].is_ascii_digit()
+                        && let Some(arr_idx) = crate::descriptor::parse_array_index_str(s)
+                    {
+                        indices.push((arr_idx, atom, desc.slot));
+                    } else {
+                        str_non_idx.push((atom, desc.slot));
+                    }
+                }
+            }
+            let str_keys: Vec<(u32, u32)> = if indices.is_empty() {
+                str_non_idx
+            } else {
+                indices.sort_unstable_by_key(|&(i, _, _)| i);
+                let mut out = Vec::with_capacity(indices.len() + str_non_idx.len());
+                for (_, a, sl) in indices {
+                    out.push((a, sl));
+                }
+                out.extend(str_non_idx);
+                out
+            };
+            self.shapes[id as usize].enum_cache = Some(Box::new(ShapeEnumCache {
+                str_keys: str_keys.into_boxed_slice(),
+                sym_keys: sym_keys.into_boxed_slice(),
+                all_default_assignable: all_default,
+                has_boxed_prim,
+            }));
+        }
+        self.shapes[id as usize].enum_cache.as_ref().unwrap()
     }
 
     /// Fast boot-time freeze for intrinsic shapes during `lockdown_intrinsics` (before any user objects exist).
@@ -401,6 +504,7 @@ impl ShapeTable {
                     flags: extra_flags,
                     transitions: Vec::new(),
                     prop_map: None,
+                    enum_cache: None,
                 });
                 self.frozen_empty_shape = id;
             }
@@ -442,6 +546,7 @@ impl ShapeTable {
         while c != 0 && self.shapes[c as usize].parent != 0 {
             let sh = &mut self.shapes[c as usize];
             sh.attrs &= !(PROP_WRITABLE | PROP_CONFIGURABLE);
+            sh.enum_cache = None;
             if let Some(ref mut map) = sh.prop_map {
                 for desc in map.values_mut() {
                     desc.attrs &= !(PROP_WRITABLE | PROP_CONFIGURABLE);
@@ -491,6 +596,7 @@ impl ShapeTable {
                 flags: new_flags,
                 transitions: Vec::new(),
                 prop_map: None,
+                enum_cache: None,
             });
             return cur;
         }
@@ -509,6 +615,7 @@ impl ShapeTable {
                 flags: new_flags,
                 transitions: Vec::new(),
                 prop_map: None,
+                enum_cache: None,
             });
             parent = cur;
         }
@@ -639,6 +746,7 @@ impl ShapeTable {
             flags: flags | SHAPE_FLAG_DICT,
             transitions: Vec::new(),
             prop_map: Some(Box::new(FxHashMap::with_hasher(FxBuildHasher))),
+            enum_cache: None,
         });
         id
     }

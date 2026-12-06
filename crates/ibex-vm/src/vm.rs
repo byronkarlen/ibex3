@@ -49,6 +49,13 @@ pub struct WellKnownAtoms {
     pub byte_offset: u32,
     pub buffer: u32,
     pub proto_key: u32,
+    pub enumerable: u32,
+    pub configurable: u32,
+    pub value: u32,
+    pub writable: u32,
+    pub get: u32,
+    pub set: u32,
+    pub then: u32,
 }
 
 impl WellKnownAtoms {
@@ -66,6 +73,13 @@ impl WellKnownAtoms {
             byte_offset: atoms.intern("byteOffset"),
             buffer: atoms.intern("buffer"),
             proto_key: atoms.intern("__proto__"),
+            enumerable: atoms.intern("enumerable"),
+            configurable: atoms.intern("configurable"),
+            value: atoms.intern("value"),
+            writable: atoms.intern("writable"),
+            get: atoms.intern("get"),
+            set: atoms.intern("set"),
+            then: atoms.intern("then"),
         }
     }
 }
@@ -195,6 +209,12 @@ pub struct Vm {
     pub(crate) fast_array_iter_epoch: u32,
     pub(crate) for_in_obj_proto_epoch: u32,
     pub(crate) for_in_obj_proto_clean: bool,
+    pub(crate) obj_proto_assign_epoch: u32,
+    pub(crate) obj_proto_assign_clean: bool,
+    pub(crate) obj_proto_desc_epoch: u32,
+    pub(crate) obj_proto_desc_clean: bool,
+    pub(crate) promise_then_epoch: u32,
+    pub(crate) promise_then_clean: bool,
     pub(crate) construct_targets: Vec<(usize, usize)>,
     pub(crate) prelude_cap_invoked: bool,
     pub(crate) fast_array_iter_ok: bool,
@@ -415,6 +435,12 @@ impl Vm {
             fast_array_iter_epoch: 0,
             for_in_obj_proto_epoch: u32::MAX,
             for_in_obj_proto_clean: false,
+            obj_proto_assign_epoch: u32::MAX,
+            obj_proto_assign_clean: false,
+            obj_proto_desc_epoch: u32::MAX,
+            obj_proto_desc_clean: false,
+            promise_then_epoch: u32::MAX,
+            promise_then_clean: false,
             construct_targets: Vec::new(),
             prelude_cap_invoked: false,
             fast_array_iter_ok: false,

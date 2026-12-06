@@ -283,6 +283,82 @@ const bigBody = (() => {
   return f() + ":" + v0 + ":" + v269;
 })();
 console.log(gsum, caught, og, taSum, wmRes, me.join(";"), s.size, aTags, incRes, arr.join(""), strRes, bigBody);` },
+
+  { name: 'wave7-builtins-enumcache-assign-promise-aot-loops', src: `
+// 1. Object.assign shape-clone (inline + overflow), custom proto isolation, frozen src, __proto__, symbols
+const s1 = { a: 1, b: 2, c: 3 };
+const c1 = Object.assign({}, s1);
+const sBig = { p0:0, p1:1, p2:2, p3:3, p4:4, p5:5, p6:6, p7:7, p8:8, p9:9, p10:10 };
+const cBig = Object.assign({}, sBig);
+const customProto = { inherited: 99 };
+const sCustom = Object.create(customProto); sCustom.x = 7;
+const cCustom = Object.assign({}, sCustom);
+const sFrozen = Object.freeze({ k: 10 });
+const cFrozen = Object.assign({}, sFrozen); cFrozen.k = 20;
+const sProto = JSON.parse('{"__proto__":{"polluted":1},"ok":2}');
+const cProto = Object.assign({}, sProto);
+const sym = Symbol("k");
+const sSym = { a: 1, [sym]: 42 };
+const cSym = Object.assign({}, sSym);
+const assignRes = [c1.a + c1.c, cBig.p0 + cBig.p10, cCustom.x, cCustom.inherited, cFrozen.k, cProto.polluted, cProto.ok, cSym[sym]].join(",");
+
+// 2. Object.keys/values/entries cached EnumCache + integer order + boxed String + mutating getter
+const oIdx = { b: 2, "2": 20, a: 1, "0": 10 };
+const kve = Object.keys(oIdx).join("") + "|" + Object.values(oIdx).join(",") + "|" + Object.entries(oIdx).map(e => e.join(":")).join(";");
+const kve2 = Object.keys(oIdx).join("") + "|" + Object.values(oIdx).join(",");
+const bStr = new String("hi");
+const bStrK = Object.keys(bStr).join(",") + ":" + Object.values(bStr).join("");
+const mutObj = { get a() { delete this.b; return 1; }, b: 2, c: 3 };
+const mutV = Object.values(mutObj).join(",");
+
+// 3. Object.defineProperty fast descriptor + inherited descriptor prototype
+const dpTarget = {};
+Object.defineProperty(dpTarget, "x", { value: 11, enumerable: true, writable: false, configurable: true });
+const dpProto = { enumerable: true, value: 77 };
+const dpDesc = Object.create(dpProto);
+Object.defineProperty(dpTarget, "y", dpDesc);
+const dpRes = dpTarget.x + "," + dpTarget.y + "," + Object.keys(dpTarget).join("");
+
+// 4. AOT TypedNumericLoop (Uint32Array bitwise, Float64Array strided JLessN, PackedDoubles, OOB bailout)
+const u32 = new Uint32Array(32);
+for (let i = 0; i < 32; i++) u32[i] = (i * 2654435761) >>> 0;
+let h = 0;
+for (let i = 4; i < 32; i++) {
+  const v = ((u32[i - 4] ^ u32[i - 1]) + ((u32[i] >>> 3) | (u32[i] << 29))) >>> 0;
+  u32[i] = v;
+  h = (h + v) >>> 0;
+}
+const f64 = new Float64Array(20);
+for (let i = 0; i < 20; i += 2) { f64[i] = i + 0.5; f64[i + 1] = i * 2; }
+let fsum = 0;
+for (let i = 0; i < 20; i += 2) fsum += f64[i] + f64[i + 1];
+const darr = [1, 2, 3, 4];
+let oobSum = 0;
+for (let i = 0; i < 6; i++) { const v = darr[i]; oobSum += (v === undefined ? 100 : v); }
+
+// 5. AOT >8 fast leaves (dispatch_fast_leaf) + compact_construct + polymorphic getter PIC
+function fl0(a, b) { return a + b; }
+function fl1(a, b) { return a - b; }
+function fl2(a, b) { return a * b; }
+function fl3(a, b) { return (a ^ b) | 1; }
+function fl4(a, b) { return a + b + 1; }
+function fl5(a, b) { return a + b + 2; }
+function fl6(a, b) { return a + b + 3; }
+function fl7(a, b) { return a + b + 4; }
+function fl8(a, b) { return a + b + 5; }
+function fl9(arr, i) { return arr[i] + 1; }
+const fls = [fl0, fl1, fl2, fl3, fl4, fl5, fl6, fl7, fl8];
+let flSum = 0;
+for (let i = 0; i < 9; i++) flSum += fls[i](i + 2, 3);
+flSum += fl9(darr, 2);
+function Box(v) { this.v = v; }
+let bSum = 0;
+for (let i = 0; i < 10; i++) bSum += new Box(i).v;
+
+// 6. Promise adoption + primitive Promise.resolve
+Promise.resolve(Promise.resolve(123)).then(v => new Promise(res => res(Promise.resolve(v + 7)))).then(finalV => {
+  console.log(assignRes, kve, kve2, bStrK, mutV, dpRes, h, fsum, oobSum, flSum, bSum, finalV);
+});` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

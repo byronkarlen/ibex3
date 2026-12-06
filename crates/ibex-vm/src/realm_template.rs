@@ -1015,6 +1015,12 @@ impl Vm {
                 fast_array_iter_epoch: _fast_arr_epoch_reset,
                 for_in_obj_proto_epoch,
                 for_in_obj_proto_clean,
+                obj_proto_assign_epoch,
+                obj_proto_assign_clean,
+                obj_proto_desc_epoch,
+                obj_proto_desc_clean,
+                promise_then_epoch,
+                promise_then_clean,
                 construct_targets: _construct_targets_cleared,
                 prelude_cap_invoked: _prelude_cap_reset,
                 fast_array_iter_ok: _fast_arr_ok_reset,
@@ -1129,6 +1135,12 @@ impl Vm {
             *restore_unlimited_after_drain = false;
             *for_in_obj_proto_epoch = u32::MAX;
             *for_in_obj_proto_clean = false;
+            *obj_proto_assign_epoch = u32::MAX;
+            *obj_proto_assign_clean = false;
+            *obj_proto_desc_epoch = u32::MAX;
+            *obj_proto_desc_clean = false;
+            *promise_then_epoch = u32::MAX;
+            *promise_then_clean = false;
             regexp_lit_cache.fill((0, 0, 0, 0));
             *regexp_lit_cache_gc = u64::MAX;
             *regexp_scratch = Some(crate::regexp_exec::ExecScratch::default());

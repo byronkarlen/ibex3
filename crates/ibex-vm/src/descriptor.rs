@@ -283,12 +283,15 @@ impl ParsedDesc {
 }
 
 pub(crate) fn parse_descriptor(vm: &mut Vm, desc_root: usize) -> Result<ParsedDesc, Value> {
-    let a_enum = vm.roots.atoms.intern("enumerable");
-    let a_cfg = vm.roots.atoms.intern("configurable");
-    let a_val = vm.roots.atoms.intern("value");
-    let a_writ = vm.roots.atoms.intern("writable");
-    let a_get = vm.roots.atoms.intern("get");
-    let a_set = vm.roots.atoms.intern("set");
+    if let Some(pd) = crate::object_fast::try_fast_parse_descriptor(vm, desc_root)? {
+        return Ok(pd);
+    }
+    let a_enum = vm.wk.enumerable;
+    let a_cfg = vm.wk.configurable;
+    let a_val = vm.wk.value;
+    let a_writ = vm.wk.writable;
+    let a_get = vm.wk.get;
+    let a_set = vm.wk.set;
 
     let has_enumerable = crate::object_es2024::has_prop_result(vm, vm.root_at(desc_root), a_enum)?;
     let enumerable = if has_enumerable {
@@ -1250,6 +1253,17 @@ pub fn builtin_object_keys_values_entries(
         return Err(vm.make_type_error("Cannot convert undefined or null to object"));
     }
     let saved = vm.push_root(target);
+    if target.is_object() {
+        let ptr = target.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Object)
+            && let Some(fast_res) = crate::object_fast::fast_object_keys_values_entries(vm, saved, mode)
+                .inspect_err(|_| vm.pop_roots(saved))?
+        {
+            vm.pop_roots(saved);
+            return Ok(fast_res);
+        }
+    }
     let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
         .map_err(|_| vm.make_range_error("out of memory"))?;
     let arr_r = vm.push_root(Value::from_object(arr));

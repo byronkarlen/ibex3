@@ -36,9 +36,18 @@ pub const PROMISE_PENDING: u16 = 0;
 pub const PROMISE_FULFILLED: u16 = 1;
 pub const PROMISE_REJECTED: u16 = 2;
 
-/// Allocate a new pending `PromiseCell`.
+/// Allocate a new pending `PromiseCell` (fast nursery bump path avoids full VmState sync).
+#[inline]
 pub fn alloc_promise(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
-    let ptr = vm.alloc_gc(core::mem::size_of::<PromiseCell>())?;
+    let sz = core::mem::size_of::<PromiseCell>() as u32;
+    let ptr = if !vm.heap.gc_stress && !vm.heap.is_poisoned() && vm.state.nursery_ptr + sz <= vm.state.nursery_end {
+        let off = vm.state.nursery_ptr;
+        vm.state.nursery_ptr = off + sz;
+        vm.heap.nursery_ptr = off + sz;
+        HeapPtr32::new(off)
+    } else {
+        vm.alloc_gc(sz as usize)?
+    };
     let proto = vm.roots.intrinsics.promise_proto;
     unsafe {
         let cell = vm.heap.ptr_to_raw(ptr) as *mut PromiseCell;
@@ -172,32 +181,9 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
             let pc = &*(vm.heap.ptr_to_raw(p_ptr) as *const PromiseCell);
             (!pc.props.is_null(), pc.proto == vm.roots.intrinsics.promise_proto)
         };
-        let then_atom = vm.roots.atoms.intern("then");
-        let proto_then_ok = if proto_ok && !has_own_props {
-            let pp = vm.roots.intrinsics.promise_proto;
-            let psh = unsafe { (*(vm.heap.ptr_to_raw(pp) as *const ibex_heap::ObjectCell)).header.extra };
-            if let Some(d) = vm.shapes.lookup(psh, then_atom)
-                && (d.attrs & crate::shape::PROP_ACCESSOR) == 0
-            {
-                let v = crate::object::read_own_slot(vm, pp, d.slot);
-                v.is_object() && unsafe {
-                    let hdr = *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader);
-                    hdr.kind() == Some(CellKind::NativeFn) && hdr.extra == BuiltinId::PromiseThen as u32
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if proto_then_ok {
-            let mut scope = vm.root_scope();
-            let h_p = scope.root(Value::from_object(promise));
-            let h_val = scope.root(val);
-            let p_live = scope.get_ptr(h_p);
-            let (res_fn, rej_fn) = make_resolver_pair(scope.vm(), p_live)?;
-            let inner_ptr = scope.get_ptr(h_val);
-            return perform_promise_then(scope.vm(), inner_ptr, res_fn, rej_fn, HeapPtr32::NULL);
+        if proto_ok && !has_own_props && crate::object_fast::is_promise_then_clean(vm) {
+            // Adopt `inner` directly via `child = promise` (0 NativeFnCells / BoundCallbacks!).
+            return perform_promise_then(vm, p_ptr, Value::UNDEFINED, Value::UNDEFINED, promise);
         }
     }
     // Check for thenable object (`.then` callable): read property during resolution,
@@ -206,7 +192,7 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
         let mut scope = vm.root_scope();
         let h_p = scope.root(Value::from_object(promise));
         let h_val = scope.root(val);
-        let then_atom = scope.vm().roots.atoms.intern("then");
+        let then_atom = scope.vm_ref().wk.then;
         let then_fn = get_prop_by_atom(scope.vm(), val, then_atom);
         if scope.vm_ref().state.status == DISPATCH_THROW {
             let exc = scope.vm_ref().state.exception;
@@ -584,6 +570,22 @@ pub fn builtin_promise_resolve(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     let val = args.first().copied().unwrap_or(Value::UNDEFINED);
     if is_promise(vm, val) {
         return Ok(val);
+    }
+    if !val.is_object() {
+        let mut scope = vm.root_scope();
+        let h_val = scope.root(val);
+        let p = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_p = scope.root(Value::from_object(p));
+        let vv = scope.get(h_val);
+        let sv = scope.vm().pack_small_value(vv).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let p_live = scope.get_ptr(h_p);
+        unsafe {
+            let cell = scope.vm_ref().heap.ptr_to_raw(p_live) as *mut PromiseCell;
+            (*cell).header = CellHeader::new(CellKind::Promise, 0, PROMISE_FULFILLED, 0);
+            (*cell).result = sv;
+        }
+        scope.vm().heap.write_barrier_sv(p_live, sv);
+        return Ok(Value::from_object(p_live));
     }
     let mut scope = vm.root_scope();
     let h_val = scope.root(val);
