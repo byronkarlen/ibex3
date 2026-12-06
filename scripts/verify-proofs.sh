@@ -4,8 +4,9 @@
 # Runs completely offline (zero network access):
 #   1. Lean 4 (`lake build` + `CheckAxioms.lean` strict axiom allowlist, 0 `sorryAx`)
 #   2. Z3 QF_FPBV IEEE-754 Float64 bit-vector proof (`formal/z3/ieee754_value.smt2`)
-#   3. Verus comment-stripped zero-cheat audit + `verus formal/verus/lib.rs` (>= 140 verified)
-#   4. Emits `VERIFICATION.json` with measured counts, exact Git SHA, prover versions, and binary hash
+#   3. Verus comment-stripped zero-cheat audit + `verus formal/verus/lib.rs` (>= 270 verified)
+#   4. CBMC bounded model checking directly over `crates/ibex-vm/src/dispatch_abi.h` (`scripts/verify-cbmc.sh`)
+#   5. Emits `VERIFICATION.json` with measured counts, exact Git SHA, prover versions, and binary hash
 #      (refuses writing on dirty working tree unless `--allow-dirty` is passed; pass `--no-write` to skip writing).
 #
 # @ref LLP 0015#44-offline-reproducible-toolchain-phase-0-verus-spike--honest-tcbmd — offline verify-proofs.sh
@@ -19,6 +20,7 @@ WRITE_JSON=1
 ALLOW_DIRTY=0
 CHECK_LEDGER=0
 MIN_VERUS_OBLIGATIONS=270
+MIN_CBMC_PROOFS=10
 
 for arg in "$@"; do
     case "$arg" in
@@ -35,6 +37,7 @@ export PATH="$HOME/.elan/bin:$HOME/.local/share/verus/verus-arm64-macos:$HOME/.l
 LAKE_BIN="${LAKE_BIN:-$(command -v lake || true)}"
 VERUS_BIN="${VERUS_BIN:-$(command -v verus || true)}"
 Z3_BIN="${Z3_BIN:-$(command -v z3 || true)}"
+CBMC_BIN="${CBMC_BIN:-$(command -v cbmc || true)}"
 
 if [ -z "$LAKE_BIN" ]; then
     echo "[verify-proofs] FAIL: 'lake' (Lean 4) not found in PATH or ~/.elan/bin" >&2
@@ -48,18 +51,24 @@ if [ -z "$Z3_BIN" ]; then
     echo "[verify-proofs] FAIL: 'z3' not found in PATH or Verus bundle" >&2
     exit 1
 fi
+if [ -z "$CBMC_BIN" ]; then
+    echo "[verify-proofs] FAIL: 'cbmc' not found in PATH" >&2
+    exit 1
+fi
 
 LEAN_VERSION="$(cd "$ROOT/formal" && "$LAKE_BIN" env lean --version | head -n 1)"
 VERUS_VERSION="$("$VERUS_BIN" --version | awk '/Version:/ {print $2}')"
 Z3_VERSION="$("$Z3_BIN" --version | head -n 1)"
+CBMC_VERSION="$("$CBMC_BIN" --version | head -n 1)"
 
 echo "[verify-proofs] Lean  : $LEAN_VERSION"
 echo "[verify-proofs] Verus : $VERUS_VERSION"
 echo "[verify-proofs] Z3    : $Z3_VERSION"
+echo "[verify-proofs] CBMC  : $CBMC_VERSION"
 
 # 1. Lean 4 build + mechanical #print axioms audit (strict allowlist, 0 sorryAx, 0 custom axioms).
 echo ""
-echo "[verify-proofs] (1/3) Running Lean 4 lake build + CheckAxioms.lean..."
+echo "[verify-proofs] (1/4) Running Lean 4 lake build + CheckAxioms.lean..."
 (cd "$ROOT/formal" && "$LAKE_BIN" build)
 AXIOM_OUT="$(cd "$ROOT/formal" && "$LAKE_BIN" env lean CheckAxioms.lean 2>&1)"
 echo "$AXIOM_OUT"
@@ -127,7 +136,7 @@ echo "[verify-proofs] PASS: Lean 4 ($LEAN_THEOREM_COUNT audited headline theorem
 
 # 2. Z3 QF_FPBV IEEE-754 Float64 bit-vector proof.
 echo ""
-echo "[verify-proofs] (2/3) Running Z3 QF_FPBV IEEE-754 proof (formal/z3/ieee754_value.smt2)..."
+echo "[verify-proofs] (2/4) Running Z3 QF_FPBV IEEE-754 proof (formal/z3/ieee754_value.smt2)..."
 Z3_OUT="$("$Z3_BIN" "$ROOT/formal/z3/ieee754_value.smt2")"
 echo "$Z3_OUT"
 Z3_UNSAT_COUNT="$(echo "$Z3_OUT" | grep -cx 'unsat' || true)"
@@ -141,7 +150,7 @@ echo "[verify-proofs] PASS: Z3 QF_FPBV ($Z3_UNSAT_COUNT/5 theorems unsat)"
 # 3. Verus comment-stripped static zero-cheat audit + verification of formal/verus/lib.rs
 #    (auditing both formal/verus/*.rs and all 5 directly-verified shared production cores).
 echo ""
-echo "[verify-proofs] (3/3) Auditing and verifying Verus suite (formal/verus/lib.rs + 5 shared production cores)..."
+echo "[verify-proofs] (3/4) Auditing and verifying Verus suite (formal/verus/lib.rs + 5 shared production cores)..."
 SHARED_CORES=(
     "$ROOT/crates/ibex-value/src/value_core.rs"
     "$ROOT/crates/ibex-heap/src/ept_core.rs"
@@ -194,6 +203,20 @@ if [ "$VERUS_ERRORS" -ne 0 ] || [ "$VERUS_VERIFIED" -lt "$MIN_VERUS_OBLIGATIONS"
 fi
 echo "[verify-proofs] PASS: Verus ($VERUS_VERIFIED verified obligations, $VERUS_ERRORS errors, $VERUS_CHEAT_COUNT cheats)"
 
+# 4. CBMC bounded model checking directly over unmodified crates/ibex-vm/src/dispatch_abi.h.
+echo ""
+echo "[verify-proofs] (4/4) Running CBMC C ABI proofs (formal/cbmc/dispatch_abi_proofs.c)..."
+CBMC_OUT="$(CBMC_BIN="$CBMC_BIN" "$ROOT/scripts/verify-cbmc.sh")"
+echo "$CBMC_OUT"
+CBMC_PASSED_PROOFS="$(echo "$CBMC_OUT" | sed -nE 's/^\[verify-cbmc\] PASS ([A-Za-z0-9_]+) .*/\1/p')"
+CBMC_VERIFIED="$(echo "$CBMC_PASSED_PROOFS" | grep -c . || true)"
+if [ "$CBMC_VERIFIED" -lt "$MIN_CBMC_PROOFS" ]; then
+    echo "[verify-proofs] FAIL: CBMC verified $CBMC_VERIFIED proofs (min $MIN_CBMC_PROOFS)" >&2
+    exit 1
+fi
+CBMC_PROOFS_JSON="$(python3 -c 'import json, sys; print(json.dumps([l for l in sys.stdin.read().splitlines() if l]))' <<< "$CBMC_PASSED_PROOFS")"
+echo "[verify-proofs] PASS: CBMC ($CBMC_VERIFIED verified harnesses on crates/ibex-vm/src/dispatch_abi.h)"
+
 if [ "$WRITE_JSON" -eq 1 ]; then
     GIT_SHA="$(git rev-parse HEAD)"
     GIT_DIRTY="$(git status --porcelain | wc -l | tr -d ' ')"
@@ -221,7 +244,8 @@ if [ "$WRITE_JSON" -eq 1 ]; then
   "provers": {
     "lean4": "$LEAN_VERSION",
     "verus": "$VERUS_VERSION",
-    "z3": "$Z3_VERSION"
+    "z3": "$Z3_VERSION",
+    "cbmc": "$CBMC_VERSION"
   },
   "results": {
     "lean4": {
@@ -265,13 +289,21 @@ if [ "$WRITE_JSON" -eq 1 ]; then
         "crates/ibex-compile/src/package_policy_core.rs",
         "crates/ibex-vm/src/cap_table_core.rs"
       ]
+    },
+    "cbmc": {
+      "status": "passed",
+      "harness": "formal/cbmc/dispatch_abi_proofs.c",
+      "target_header": "crates/ibex-vm/src/dispatch_abi.h",
+      "verified_proofs": $CBMC_VERIFIED,
+      "errors": 0,
+      "proofs": $CBMC_PROOFS_JSON
     }
   },
   "claims_ledger": {
-    "T1b_server_hardened_va_cage": "implemented_and_verified_ept_core",
+    "T1b_server_hardened_va_cage": "implemented_and_verified_ept_core_and_cbmc_abi",
     "T1b_mobile_unmasked": "ept_and_host_table_bounds_only",
     "T1a_full_in_cage_integrity": "unproved_phase2_exploratory",
-    "T2_resource_containment": "kernel_vectors_and_pilot_scratch_charged_time_metered",
+    "T2_resource_containment": "kernel_vectors_and_rootscope_scratch_charged_time_metered",
     "T3_vm_granularity_isolation": "implemented_and_verified_cap_table_core",
     "T3_intra_realm_package_isolation": "unproved_requires_T1a_phase2",
     "T5_1_bytecode_cap_ceiling": "implemented_and_verified",
@@ -287,7 +319,7 @@ fi
 if [ "$CHECK_LEDGER" -eq 1 ]; then
     echo ""
     echo "[verify-proofs] Checking committed VERIFICATION.json consistency against live prover run..."
-    python3 - "$ROOT/VERIFICATION.json" "$ROOT" "$LEAN_THEOREM_COUNT" "$Z3_UNSAT_COUNT" "$VERUS_VERIFIED" "$VERUS_VERSION" "$Z3_VERSION" <<'PY'
+    python3 - "$ROOT/VERIFICATION.json" "$ROOT" "$LEAN_THEOREM_COUNT" "$Z3_UNSAT_COUNT" "$VERUS_VERIFIED" "$VERUS_VERSION" "$Z3_VERSION" "$CBMC_VERIFIED" "$CBMC_PROOFS_JSON" <<'PY'
 import json, pathlib, re, sys
 
 ledger_path = pathlib.Path(sys.argv[1])
@@ -297,6 +329,8 @@ live_z3 = int(sys.argv[4])
 live_verus = int(sys.argv[5])
 live_verus_ver = sys.argv[6]
 live_z3_ver = sys.argv[7]
+live_cbmc = int(sys.argv[8])
+live_cbmc_proofs = json.loads(sys.argv[9])
 
 if not ledger_path.is_file():
     sys.stderr.write("[verify-proofs] FAIL: VERIFICATION.json missing\n")
@@ -310,7 +344,7 @@ if data.get("schema_version") != 1:
 if data.get("dirty_files_at_generation") != 0:
     errors.append(f"VERIFICATION.json generated from dirty tree ({data.get('dirty_files_at_generation')})")
 
-# Prover version alignment (cross-platform: Lean checks version number from formal/lean-toolchain).
+# Prover version alignment (cross-platform: Lean checks version number from formal/lean-toolchain; CBMC checks non-empty).
 toolchain = (root / "formal" / "lean-toolchain").read_text(encoding="utf-8").strip()
 m_ver = re.search(r"v(\d+\.\d+\.\d+)", toolchain)
 provers = data.get("provers", {})
@@ -320,6 +354,8 @@ if provers.get("verus") != live_verus_ver:
     errors.append(f"provers.verus ({provers.get('verus')!r}) != live ({live_verus_ver!r})")
 if provers.get("z3") != live_z3_ver:
     errors.append(f"provers.z3 ({provers.get('z3')!r}) != live ({live_z3_ver!r})")
+if not str(provers.get("cbmc", "")).strip():
+    errors.append("provers.cbmc missing from VERIFICATION.json")
 
 res = data.get("results", {})
 lean = res.get("lean4", {})
@@ -340,7 +376,20 @@ if verus.get("status") != "passed" or verus.get("errors") != 0 or verus.get("ass
 if int(verus.get("verified_obligations", 0)) != live_verus:
     errors.append(f"ledger Verus obligations ({verus.get('verified_obligations')}) != live ({live_verus}) — refresh VERIFICATION.json")
 
-for rel in list(verus.get("modules", [])) + list(verus.get("shared_production_cores", [])) + list(lean.get("modules", [])):
+cbmc = res.get("cbmc", {})
+if cbmc.get("status") != "passed" or cbmc.get("errors") != 0:
+    errors.append(f"cbmc ledger status/errors invalid: {cbmc}")
+if int(cbmc.get("verified_proofs", 0)) != live_cbmc:
+    errors.append(f"ledger CBMC proofs ({cbmc.get('verified_proofs')}) != live ({live_cbmc}) — refresh VERIFICATION.json")
+if list(cbmc.get("proofs", [])) != live_cbmc_proofs:
+    errors.append(f"ledger CBMC proof list mismatch: {cbmc.get('proofs')} vs live={live_cbmc_proofs}")
+
+for rel in (
+    list(verus.get("modules", []))
+    + list(verus.get("shared_production_cores", []))
+    + list(lean.get("modules", []))
+    + [p for p in (cbmc.get("harness"), cbmc.get("target_header")) if p]
+):
     if not (root / rel).is_file():
         errors.append(f"ledger references missing file: {rel}")
 
@@ -358,7 +407,7 @@ if errors:
     for e in errors:
         sys.stderr.write(f"[verify-proofs] LEDGER DRIFT: {e}\n")
     sys.exit(1)
-print(f"[verify-proofs] PASS: VERIFICATION.json matches live provers (Lean={live_lean}, Z3={live_z3}, Verus={live_verus}, 5 shared cores)")
+print(f"[verify-proofs] PASS: VERIFICATION.json matches live provers (Lean={live_lean}, Z3={live_z3}, Verus={live_verus}, CBMC={live_cbmc}, 5 shared cores)")
 PY
 fi
 

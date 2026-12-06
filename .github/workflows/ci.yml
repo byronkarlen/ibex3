@@ -121,11 +121,10 @@ jobs:
           sudo apt-get install -y cbmc
           cbmc --version
 
-      - name: Run offline formal proof suite, zero-cheat audit, CBMC & ledger check
+      - name: Run offline formal proof suite (Lean, Z3, Verus, CBMC), zero-cheat audit & ledger check
         run: |
           ./scripts/verify-proofs.sh --no-write --check-ledger
           ./scripts/verify-proofs.test.sh
-          ./scripts/verify-cbmc.sh
 
       - name: Run Lean 4 differential oracle, C ABI parity & lockstep hardening tests
         run: |

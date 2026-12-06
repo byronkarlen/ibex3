@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CBMC Bounded Model Checking runner for `crates/ibex-vm/src/dispatch_abi.h`.
 #
-# Verifies 6 symbolic harnesses directly over the unmodified production C header
+# Verifies 10 symbolic harnesses directly over the unmodified production C header
 # with bounds, pointer, overflow, undefined-shift, and unwinding assertions enabled.
 #
 # @ref LLP 0015#41-t1b-in-cage-attacker-sandbox-model-primary-host-boundary — CBMC C ABI proofs
@@ -26,6 +26,10 @@ PROOFS=(
     proof_str_raw_view_ext_and_slice_clamped
     proof_pack_sv_noalloc_sound
     proof_unpack_sv_no_tag_forgery
+    proof_inline_ta_get_bounds_and_nanbox_sound
+    proof_inline_ta_put_fail_closed_and_bounds
+    proof_inline_str_strict_eq_clamped
+    proof_inline_read_own_slot_bounds_and_no_tag_forgery
 )
 
 CBMC_FLAGS=(

@@ -345,3 +345,208 @@ void proof_unpack_sv_no_tag_forgery(void) {
         );
     }
 }
+
+/* Stub for slow fallback called by inline_str_strict_eq when fast 1-byte EPT view is not taken. */
+uint32_t ibex_slow_strict_eq(VmState *vm, uint64_t a, uint64_t b) {
+    (void)vm;
+    (void)a;
+    (void)b;
+    return nondet_u32() & 1u;
+}
+
+/* 7. Prove inline_ta_get() bounds safety and NaN-box non-forgery across all TypedArray kinds and u32 indices. */
+void proof_inline_ta_get_bounds_and_nanbox_sound(void) {
+    VmState vm;
+    EptEntry gc[N_SLOTS], arena[N_SLOTS];
+    uint8_t gc_buf[N_SLOTS][MAX_BACKING], arena_buf[N_SLOTS][MAX_BACKING];
+    init_symbolic_ept(&vm, gc, arena, gc_buf, arena_buf);
+
+    /* Model backing buffer contents symbolically so Float32/Float64 NaN payloads are adversarial. */
+    for (uint32_t s = 0; s < N_SLOTS; s++) {
+        for (uint32_t w = 0; w < MAX_BACKING / 8u; w++) {
+            uint64_t gv = nondet_u64();
+            uint64_t av = nondet_u64();
+            memcpy(&gc_buf[s][w * 8u], &gv, 8);
+            memcpy(&arena_buf[s][w * 8u], &av, 8);
+        }
+    }
+
+    /* Simulated 64-byte guest cage: [0..32] TypedArrayCell, [32..64] ArrayBufferCell. */
+    uint8_t cage[64];
+    for (uint32_t w = 0; w < 8u; w++) {
+        uint64_t v = nondet_u64();
+        memcpy(cage + w * 8u, &v, 8);
+    }
+    uint32_t ab_off = nondet_int() ? 32u : 0u;
+    memcpy(cage + 8, &ab_off, 4);
+
+    uint32_t meta = nondet_u32();
+    uint32_t idx = nondet_u32();
+    uint64_t out_val = ETAG_UNDEFINED;
+
+    int ok = inline_ta_get(&vm, cage, cage, meta, idx, &out_val);
+
+    if ((meta & FLAG_TA_AUTO_LEN) != 0u) {
+        __CPROVER_assert(!ok, "auto-length TypedArray must fall back");
+    }
+    uint16_t tk = (uint16_t)(meta >> 16);
+    if (tk > 8u) {
+        __CPROVER_assert(!ok, "BigInt or invalid TypedArray kind must fall back");
+    }
+    if (ok) {
+        __CPROVER_assert(out_val < FIRST_TAG_BITS, "TypedArray read can NEVER forge a tagged value or HostCap");
+        uint32_t handle, byte_off;
+        memcpy(&handle, cage + 24, 4);
+        memcpy(&byte_off, cage + 12, 4);
+        const EptEntry *e = ((handle & EPT_ARENA_BIT) == 0u)
+            ? &gc[handle & EPT_INDEX_MASK]
+            : &arena[handle & ~EPT_ARENA_BIT];
+        uint32_t k = e->tag_flags & 0xffu;
+        __CPROVER_assert(k == EPT_KIND_BUFFER || k == EPT_KIND_BUFFER_RO, "TA read requires BUFFER or BUFFER_RO");
+        uint64_t elem_w = (tk <= 2u) ? 1u : (tk <= 4u) ? 2u : (tk <= 7u) ? 4u : 8u;
+        __CPROVER_assert((uint64_t)byte_off + (uint64_t)idx * elem_w + elem_w <= (uint64_t)e->byte_len,
+                         "TA element read strictly inside kernel EPT backing buffer");
+    }
+}
+
+/* 8. Prove inline_ta_put() fail-closed on frozen/non-number/BUFFER_RO and bounds-safe across all kinds. */
+void proof_inline_ta_put_fail_closed_and_bounds(void) {
+    VmState vm;
+    EptEntry gc[N_SLOTS], arena[N_SLOTS];
+    uint8_t gc_buf[N_SLOTS][MAX_BACKING], arena_buf[N_SLOTS][MAX_BACKING];
+    init_symbolic_ept(&vm, gc, arena, gc_buf, arena_buf);
+
+    uint32_t watch_slot = nondet_u32();
+    uint32_t watch_byte = nondet_u32();
+    __CPROVER_assume(watch_slot < N_SLOTS && watch_byte < MAX_BACKING);
+    uint8_t orig_gc_b = nondet_u8();
+    uint8_t orig_ar_b = nondet_u8();
+    gc_buf[watch_slot][watch_byte] = orig_gc_b;
+    arena_buf[watch_slot][watch_byte] = orig_ar_b;
+
+    /* Simulated 64-byte guest cage: [0..32] TypedArrayCell, [32..64] ArrayBufferCell. */
+    uint8_t cage[64];
+    for (uint32_t i = 0; i < 64; i++) {
+        cage[i] = nondet_u8();
+    }
+    uint32_t ab_off = nondet_int() ? 32u : 0u;
+    memcpy(cage + 8, &ab_off, 4);
+
+    uint32_t meta = nondet_u32();
+    uint32_t idx = nondet_u32();
+    uint64_t vv = nondet_u64();
+
+    uint32_t handle, byte_off;
+    memcpy(&handle, cage + 24, 4);
+    memcpy(&byte_off, cage + 12, 4);
+
+    int ok = inline_ta_put(&vm, cage, cage, meta, idx, vv);
+
+    if ((meta & (FLAG_FROZEN | FLAG_TA_AUTO_LEN)) != 0u || vv >= FIRST_TAG_BITS) {
+        __CPROVER_assert(!ok, "frozen, auto-len, or non-number value must fail closed");
+    }
+    if (!ok) {
+        __CPROVER_assert(gc_buf[watch_slot][watch_byte] == orig_gc_b, "rejected put must not mutate GC buffer");
+        __CPROVER_assert(arena_buf[watch_slot][watch_byte] == orig_ar_b, "rejected put must not mutate arena buffer");
+    } else {
+        uint16_t tk = (uint16_t)(meta >> 16);
+        __CPROVER_assert(tk <= 8u, "accepted put must be a valid numeric TypedArray kind");
+        __CPROVER_assert((meta & FLAG_FROZEN) == 0u, "accepted put requires unfrozen cell");
+        __CPROVER_assert(vv < FIRST_TAG_BITS, "accepted put requires numeric value");
+        const EptEntry *e = ((handle & EPT_ARENA_BIT) == 0u)
+            ? &gc[handle & EPT_INDEX_MASK]
+            : &arena[handle & ~EPT_ARENA_BIT];
+        __CPROVER_assert((e->tag_flags & 0xffu) == EPT_KIND_BUFFER, "TA write strictly requires writable EPT_KIND_BUFFER");
+        __CPROVER_assert((e->tag_flags & 0xffu) != EPT_KIND_BUFFER_RO, "TA write strictly rejects EPT_KIND_BUFFER_RO");
+        uint64_t elem_w = (tk <= 2u) ? 1u : (tk <= 4u) ? 2u : (tk <= 7u) ? 4u : 8u;
+        __CPROVER_assert((uint64_t)byte_off + (uint64_t)idx * elem_w + elem_w <= (uint64_t)e->byte_len,
+                         "TA element write strictly inside kernel EPT backing buffer");
+    }
+}
+
+/* 9. Prove inline_str_strict_eq() bounds safety under corrupted external/slice strings in guest cage. */
+void proof_inline_str_strict_eq_clamped(void) {
+    VmState vm;
+    EptEntry gc[N_SLOTS], arena[N_SLOTS];
+    uint8_t gc_buf[N_SLOTS][MAX_BACKING], arena_buf[N_SLOTS][MAX_BACKING];
+    init_symbolic_ept(&vm, gc, arena, gc_buf, arena_buf);
+
+    /* Simulated 96-byte guest cage: [0..32] str a, [32..64] str b, [64..96] parent ext string. */
+    uint8_t cage[96];
+    for (uint32_t w = 0; w < 12u; w++) {
+        uint64_t v = nondet_u64();
+        memcpy(cage + w * 8u, &v, 8);
+    }
+    uint32_t kind_a = nondet_int() ? CELL_STRING_EXT : CELL_STRING_SLICE;
+    uint32_t kind_b = nondet_int() ? CELL_STRING_EXT : CELL_STRING_SLICE;
+    uint32_t ma = (nondet_u32() & ~0xffu) | kind_a;
+    uint32_t mb = (nondet_u32() & ~0xffu) | kind_b;
+    uint32_t mp = (nondet_u32() & ~0xffu) | CELL_STRING_EXT;
+    uint32_t parent_off = 64u;
+    memcpy(cage + 0, &ma, 4);
+    memcpy(cage + 20, &parent_off, 4);
+    memcpy(cage + 32, &mb, 4);
+    memcpy(cage + 52, &parent_off, 4);
+    memcpy(cage + 64, &mp, 4);
+
+    uint32_t eq = inline_str_strict_eq(&vm, cage, PTAG_STRING | 0u, PTAG_STRING | 32u);
+    __CPROVER_assert(eq == 0u || eq == 1u, "inline_str_strict_eq returns strict boolean");
+
+    /* Fast-path reflexivity: identical 1-byte valid external string compares equal to itself. */
+    if (kind_a == CELL_STRING_EXT && (ma & FLAG_TWO_BYTE) == 0u) {
+        const uint8_t *da = NULL;
+        uint32_t la = 0u, ba = 0u;
+        if (str_raw_view(&vm, cage, cage, ma, &da, &la, &ba)) {
+            uint32_t self_eq = inline_str_strict_eq(&vm, cage, PTAG_STRING | 0u, PTAG_STRING | 0u);
+            __CPROVER_assert(self_eq == 1u, "valid 1-byte string is strictly equal to itself");
+        }
+    }
+}
+
+/* 10. Prove inline_read_own_slot() inline/overflow bounds, SV_EMPTY rejection, and BoxedDouble non-forgery. */
+void proof_inline_read_own_slot_bounds_and_no_tag_forgery(void) {
+    /* Simulated 80-byte guest cage:
+     *   [0..32]  ObjectCell with inline_cap <= 4 (header+proto+ov=16B + 4*4B inline slots)
+     *   [32..64] Overflow SmallValueArrayCell with ov_len <= 4 (16B hdr + 4*4B overflow slots)
+     *   [64..80] BoxedDoubleCell (16B) */
+    uint8_t cage[80];
+    for (uint32_t w = 0; w < 10u; w++) {
+        uint64_t v = nondet_u64();
+        memcpy(cage + w * 8u, &v, 8);
+    }
+    uint32_t icap = nondet_u32();
+    __CPROVER_assume(icap <= 4u);
+    uint32_t ov_off = nondet_int() ? 32u : 0u;
+    memcpy(cage + 8, &ov_off, 4);
+    uint32_t ov_len = nondet_u32();
+    __CPROVER_assume(ov_len <= 4u);
+    memcpy(cage + 32 + 8, &ov_len, 4);
+
+    uint32_t slot = nondet_u32();
+
+    /* If the targeted slot contains a BoxedDouble SmallValue, point it at our modeled cell at offset 64. */
+    uint32_t target_sv = SV_EMPTY;
+    int in_bounds = 0;
+    if (slot < icap) {
+        memcpy(&target_sv, cage + 16u + (size_t)slot * 4u, 4);
+        in_bounds = 1;
+    } else if (ov_off != 0u && (slot - icap) < ov_len) {
+        memcpy(&target_sv, cage + ov_off + 16u + (size_t)(slot - icap) * 4u, 4);
+        in_bounds = 1;
+    }
+    if (in_bounds && (target_sv & STAG_MASK) == STAG_BOXED_DOUBLE) {
+        __CPROVER_assume((target_sv & ~7u) == 64u);
+    }
+
+    uint64_t out_val = ETAG_EMPTY;
+    int ok = inline_read_own_slot(cage, cage, icap, slot, &out_val);
+
+    if (!in_bounds || target_sv == SV_EMPTY) {
+        __CPROVER_assert(!ok, "OOB slot, null overflow, or SV_EMPTY must fail closed");
+    } else {
+        __CPROVER_assert(ok, "in-bounds non-empty slot must succeed");
+        if ((target_sv & STAG_MASK) == STAG_BOXED_DOUBLE) {
+            __CPROVER_assert(out_val < FIRST_TAG_BITS, "corrupted BoxedDouble slot can NEVER forge tags");
+        }
+    }
+}

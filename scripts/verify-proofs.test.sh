@@ -84,8 +84,10 @@ assert t == 1 and s == 1 and "my_axiom" in u and "sorryAx" in u, f"FAIL: custom/
 ledger = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert ledger["dirty_files_at_generation"] == 0, "VERIFICATION.json must be stamped from a clean tree"
 assert ledger["results"]["verus"]["assume_or_admit_or_external_body"] == 0
+assert ledger["results"]["cbmc"]["errors"] == 0
+assert ledger["results"]["cbmc"]["verified_proofs"] >= 10
 
-def check_ledger_mismatch(doc, live_verus, live_lean):
+def check_ledger_mismatch(doc, live_verus, live_lean, live_cbmc):
     errs = []
     if doc.get("dirty_files_at_generation") != 0:
         errs.append("dirty")
@@ -93,13 +95,23 @@ def check_ledger_mismatch(doc, live_verus, live_lean):
         errs.append("verus_count")
     if int(doc["results"]["lean4"]["audited_headline_theorems"]) != live_lean:
         errs.append("lean_count")
+    if int(doc["results"]["cbmc"]["verified_proofs"]) != live_cbmc:
+        errs.append("cbmc_count")
     return errs
 
 stale = json.loads(json.dumps(ledger))
 stale["dirty_files_at_generation"] = 1
 stale["results"]["verus"]["verified_obligations"] = 999999
 stale["results"]["lean4"]["audited_headline_theorems"] = 1
-assert set(check_ledger_mismatch(stale, ledger["results"]["verus"]["verified_obligations"], ledger["results"]["lean4"]["audited_headline_theorems"])) == {"dirty", "verus_count", "lean_count"}
+stale["results"]["cbmc"]["verified_proofs"] = 1
+assert set(
+    check_ledger_mismatch(
+        stale,
+        ledger["results"]["verus"]["verified_obligations"],
+        ledger["results"]["lean4"]["audited_headline_theorems"],
+        ledger["results"]["cbmc"]["verified_proofs"],
+    )
+) == {"dirty", "verus_count", "lean_count", "cbmc_count"}
 
 print("[verify-proofs.test] PASS: all planted Verus cheats, custom Lean axioms & ledger drift rejected.")
 PY
