@@ -110,20 +110,30 @@ fn read_u8_bytes(vm: &Vm, val: Value) -> Option<Vec<u8>> {
     match hdr.kind() {
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-            if is_typed_array_detached(vm, ta) || ta.data_ptr.is_null() {
+            if is_typed_array_detached(vm, ta) {
                 return None;
             }
-            Some(unsafe { core::slice::from_raw_parts(ta.data_ptr, ta.byte_len as usize) }.to_vec())
+            let slice = unsafe {
+                vm.heap.ept.resolve_subslice(
+                    ta.ept_handle,
+                    ibex_heap::EPT_KIND_BUFFER,
+                    ta.byte_offset as usize,
+                    ta.byte_len as usize,
+                )
+            }?;
+            Some(slice.to_vec())
         }
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
-            if ab.data_ptr.is_null() {
-                return None;
-            }
-            Some(
-                unsafe { core::slice::from_raw_parts(ab.data_ptr, ab.header.extra as usize) }
-                    .to_vec(),
-            )
+            let slice = unsafe {
+                vm.heap.ept.resolve_subslice(
+                    ab.ept_handle,
+                    ibex_heap::EPT_KIND_BUFFER,
+                    0,
+                    ab.header.extra as usize,
+                )
+            }?;
+            Some(slice.to_vec())
         }
         _ => None,
     }

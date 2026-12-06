@@ -150,9 +150,12 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
         uint32_t ab_off, props; memcpy(&ab_off, obj + 8, 4); memcpy(&props, obj + 32, 4);
         if (ab_off != 0u && props == 0u) {
             const uint8_t *ab = cage + ab_off;
-            uint32_t ab_meta; memcpy(&ab_meta, ab, 4);
-            uint8_t *ab_dp; memcpy(&ab_dp, ab + 16, sizeof(ab_dp));
-            if (ab_dp != NULL && (ab_meta & FLAG_AB_RESIZABLE) == 0u) synth = SYNTH_SHAPE_TYPED_ARRAY;
+            uint32_t ab_meta, ab_h; memcpy(&ab_meta, ab, 4); memcpy(&ab_h, ab + 16, 4);
+            uint8_t *_ep; uint32_t _el;
+            if ((ab_meta & 0xffu) == CELL_ARRAY_BUFFER && (ab_meta & FLAG_AB_RESIZABLE) == 0u
+                && ept_resolve(vm, ab_h, EPT_KIND_BUFFER, &_ep, &_el)) {
+                synth = SYNTH_SHAPE_TYPED_ARRAY;
+            }
         }
     } else if (ck == CELL_ARRAY_BUFFER) {
         uint32_t props; memcpy(&props, obj + 24, 4);
@@ -186,6 +189,7 @@ static __attribute__((noinline)) int ibex_try_push_getter_frame(
     uint32_t cl_mod; memcpy(&cl_mod, cage + (uint32_t)getter_v + 20, 4);
     if (__builtin_expect(cl_mod != vm->cur_module_id, 0)) return 0;
     uint32_t fn_id = (uint32_t)(cl_hdr >> 32);
+    if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
     FuncExecMeta *fm = &vm->funcs[fn_id];
     if (__builtin_expect((fm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || fm->code == NULL, 0)) return 0;
     CallFrame *nxt = fp + 1;
@@ -294,6 +298,7 @@ static __attribute__((noinline)) int ibex_try_construct_fast(
     uint64_t proto_v = unpack_sv(cage, psv);
     if (__builtin_expect((proto_v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
     uint32_t fn_id = (uint32_t)(cl_hdr >> 32);
+    if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
     FuncExecMeta *fm = &vm->funcs[fn_id];
     const uint8_t *code = fm->code;
     CallFrame *nxt = fp + 1;
@@ -390,6 +395,7 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
         uint32_t tmod; memcpy(&tmod, tc + 20, 4);
         if (tmod != vm->cur_module_id) return 0;
         uint32_t fn_id = (uint32_t)(thdr >> 32);
+        if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
         FuncExecMeta *fm = &vm->funcs[fn_id];
         if ((fm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || fm->code == NULL) return 0;
         CallFrame *nxt = fp + 1;
@@ -467,6 +473,9 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
                 uint32_t _cl_mod; memcpy(&_cl_mod, cage + (uint32_t)(callee_v_) + 20, 4); \
                 if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) { \
                     uint32_t _fn_id = (uint32_t)(_cl_hdr >> 32); \
+                    if (__builtin_expect(_fn_id >= vm->num_funcs, 0)) { \
+                        vm->status = DISPATCH_VERIFY_ERR; vm->fp = fp; return DISPATCH_VERIFY_ERR; \
+                    } \
                     FuncExecMeta *_fm = &vm->funcs[_fn_id]; \
                     if (__builtin_expect((_fm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) { \
                     const uint8_t *_code = _fm->code; \

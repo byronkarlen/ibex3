@@ -9,8 +9,8 @@ use crate::object::{array_get, array_len, get_prop_result, to_int32, value_to_nu
 use crate::string::{heap_string_to_rust, js_str_to_f64};
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayBufferCell, CellHeader, CellKind, FLAG_AB_RESIZABLE, FLAG_EXTERNAL, FLAG_TA_AUTO_LEN,
-    OutOfMemory, TypedArrayCell, TypedArrayKind,
+    ArrayBufferCell, CellHeader, CellKind, EPT_KIND_BUFFER, FLAG_AB_RESIZABLE, FLAG_EXTERNAL,
+    FLAG_TA_AUTO_LEN, OutOfMemory, TypedArrayCell, TypedArrayKind,
 };
 use ibex_value::{HeapPtr32, Value};
 
@@ -85,7 +85,9 @@ pub fn alloc_array_buffer_from_box(vm: &mut Vm, data: Box<[u8]>) -> Result<HeapP
     }
     vm.sync_heap_from_state();
     let prev_gcs = vm.heap.minor_gcs + vm.heap.major_gcs;
-    let (ext_id, data_ptr) = vm.heap.alloc_external_gc(data, &mut vm.roots)?;
+    let (ext_id, ept_handle) = vm
+        .heap
+        .alloc_external_gc(data, EPT_KIND_BUFFER, &mut vm.roots)?;
     if vm.heap.minor_gcs + vm.heap.major_gcs != prev_gcs {
         vm.shapes.bump_proto_epoch();
     }
@@ -97,7 +99,8 @@ pub fn alloc_array_buffer_from_box(vm: &mut Vm, data: Box<[u8]>) -> Result<HeapP
         (*ab).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, byte_len as u32);
         (*ab).ext_id = ext_id;
         (*ab).proto = ab_proto;
-        (*ab).data_ptr = data_ptr;
+        (*ab).ept_handle = ept_handle;
+        (*ab).ept_pad = 0;
         (*ab).props = HeapPtr32::NULL;
         (*ab).pad = 0;
     }
@@ -136,13 +139,37 @@ pub fn is_array_buffer_resizable(ab: &ArrayBufferCell) -> bool {
 
 #[inline(always)]
 pub fn array_buffer_max_byte_len(ab: &ArrayBufferCell) -> usize {
-    if ab.data_ptr.is_null() {
+    if ab.ept_handle == 0 {
         0
     } else if is_array_buffer_resizable(ab) {
         ab.pad as usize
     } else {
         ab.header.extra as usize
     }
+}
+
+/// Resolve a kernel-bounds-checked mutable pointer into `ta`'s backing buffer at `elem_byte_off..+nbytes`.
+#[inline(always)]
+pub(crate) fn ta_resolve_bytes(
+    vm: &Vm,
+    ta: &TypedArrayCell,
+    elem_byte_off: usize,
+    nbytes: usize,
+) -> Option<*mut u8> {
+    if ta.buffer.is_null() {
+        return None;
+    }
+    let ab = unsafe { &*(vm.heap.ptr_to_raw(ta.buffer) as *const ArrayBufferCell) };
+    if ab.header.kind() != Some(CellKind::ArrayBuffer) || ab.ept_handle != ta.ept_handle {
+        return None;
+    }
+    let (buf_ptr, buf_len) = vm.heap.ept.resolve(ta.ept_handle, EPT_KIND_BUFFER)?;
+    let start = (ta.byte_offset as usize).checked_add(elem_byte_off)?;
+    let end = start.checked_add(nbytes)?;
+    if end > buf_len {
+        return None;
+    }
+    Some(unsafe { buf_ptr.add(start) })
 }
 
 /// Allocate a `TypedArrayCell` viewing `ab_ptr[byte_offset .. byte_offset + elem_len * elem_size]`.
@@ -170,7 +197,7 @@ pub fn alloc_typed_array_view_with_auto(
     let ta = vm.alloc_gc(core::mem::size_of::<TypedArrayCell>()).inspect_err(|_| vm.pop_roots(saved))?;
     let ab_live = vm.root_at(saved).as_ptr().unwrap();
     let proto = proto_for_kind(vm, kind);
-    let base_ptr = unsafe {
+    let ept_handle = unsafe {
         let ab = vm.heap.ptr_to_raw(ab_live) as *mut ArrayBufferCell;
         let views = (*ab).header.aux().saturating_add(1);
         (*ab).header = CellHeader::new(
@@ -179,14 +206,7 @@ pub fn alloc_typed_array_view_with_auto(
             views,
             (*ab).header.extra,
         );
-        (*ab).data_ptr
-    };
-    let data_ptr = if base_ptr.is_null() {
-        core::ptr::null_mut()
-    } else if byte_offset == 0 {
-        base_ptr
-    } else {
-        unsafe { base_ptr.add(byte_offset) }
+        (*ab).ept_handle
     };
     let ta_flags = if auto_len { FLAG_TA_AUTO_LEN } else { 0 };
     unsafe {
@@ -197,7 +217,8 @@ pub fn alloc_typed_array_view_with_auto(
         (*cell).byte_offset = byte_offset as u32;
         (*cell).byte_len = byte_len as u32;
         (*cell).proto = proto;
-        (*cell).data_ptr = data_ptr;
+        (*cell).ept_handle = ept_handle;
+        (*cell).ept_pad = 0;
         (*cell).props = HeapPtr32::NULL;
         (*cell).pad = 0;
     }
@@ -219,12 +240,12 @@ pub fn alloc_typed_array(
 
 #[inline(always)]
 pub fn is_typed_array_detached(vm: &Vm, ta: &TypedArrayCell) -> bool {
-    if ta.data_ptr.is_null() {
+    if !vm.heap.ept.is_live(ta.ept_handle, EPT_KIND_BUFFER) {
         return true;
     }
     if !ta.buffer.is_null() {
         let ab = unsafe { &*(vm.heap.ptr_to_raw(ta.buffer) as *const ArrayBufferCell) };
-        if ab.data_ptr.is_null() {
+        if !vm.heap.ept.is_live(ab.ept_handle, EPT_KIND_BUFFER) || ab.ept_handle != ta.ept_handle {
             return true;
         }
         let ab_len = ab.header.extra as usize;
@@ -268,16 +289,26 @@ pub fn typed_array_get_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> f64 {
     if idx >= typed_array_effective_len(vm, ta) {
         return f64::NAN;
     }
+    let aux = ta.header.aux();
+    let Some(es) = typed_array_kind_from_u16(aux).map(typed_array_elem_size) else {
+        return f64::NAN;
+    };
+    let Some(p) = idx
+        .checked_mul(es)
+        .and_then(|off| ta_resolve_bytes(vm, ta, off, es))
+    else {
+        return f64::NAN;
+    };
     unsafe {
-        match ta.header.aux() {
-            0 | 2 => *ta.data_ptr.add(idx) as f64,
-            1 => *(ta.data_ptr.add(idx) as *const i8) as f64,
-            3 => core::ptr::read_unaligned((ta.data_ptr as *const i16).add(idx)) as f64,
-            4 => core::ptr::read_unaligned((ta.data_ptr as *const u16).add(idx)) as f64,
-            5 => core::ptr::read_unaligned((ta.data_ptr as *const i32).add(idx)) as f64,
-            6 => core::ptr::read_unaligned((ta.data_ptr as *const u32).add(idx)) as f64,
-            7 => core::ptr::read_unaligned((ta.data_ptr as *const f32).add(idx)) as f64,
-            8 => core::ptr::read_unaligned((ta.data_ptr as *const f64).add(idx)),
+        match aux {
+            0 | 2 => *p as f64,
+            1 => *(p as *const i8) as f64,
+            3 => core::ptr::read_unaligned(p as *const i16) as f64,
+            4 => core::ptr::read_unaligned(p as *const u16) as f64,
+            5 => core::ptr::read_unaligned(p as *const i32) as f64,
+            6 => core::ptr::read_unaligned(p as *const u32) as f64,
+            7 => core::ptr::read_unaligned(p as *const f32) as f64,
+            8 => core::ptr::read_unaligned(p as *const f64),
             _ => f64::NAN,
         }
     }
@@ -291,12 +322,24 @@ pub fn typed_array_get_val(vm: &mut Vm, ta_ptr: HeapPtr32, idx: usize) -> Result
     }
     match ta.header.aux() {
         9 => {
-            let v = unsafe { core::ptr::read_unaligned((ta.data_ptr as *const i64).add(idx)) };
+            let Some(p) = idx
+                .checked_mul(8)
+                .and_then(|off| ta_resolve_bytes(vm, ta, off, 8))
+            else {
+                return Ok(Value::UNDEFINED);
+            };
+            let v = unsafe { core::ptr::read_unaligned(p as *const i64) };
             crate::bigint::alloc_bigint(vm, &crate::bigint::BigIntVal::from_i64(v))
                 .map_err(|_| vm.make_range_error("Out of memory"))
         }
         10 => {
-            let v = unsafe { core::ptr::read_unaligned((ta.data_ptr as *const u64).add(idx)) };
+            let Some(p) = idx
+                .checked_mul(8)
+                .and_then(|off| ta_resolve_bytes(vm, ta, off, 8))
+            else {
+                return Ok(Value::UNDEFINED);
+            };
+            let v = unsafe { core::ptr::read_unaligned(p as *const u64) };
             crate::bigint::alloc_bigint(vm, &crate::bigint::BigIntVal::from_u64(v))
                 .map_err(|_| vm.make_range_error("Out of memory"))
         }
@@ -322,9 +365,13 @@ pub fn typed_array_set_val(
         let live_ptr = vm.root_at(saved).as_ptr().unwrap();
         vm.pop_roots(saved);
         let ta = unsafe { &*(vm.heap.ptr_to_raw(live_ptr) as *const TypedArrayCell) };
-        if idx < typed_array_effective_len(vm, ta) {
+        if idx < typed_array_effective_len(vm, ta)
+            && let Some(p) = idx
+                .checked_mul(8)
+                .and_then(|off| ta_resolve_bytes(vm, ta, off, 8))
+        {
             unsafe {
-                core::ptr::write_unaligned((ta.data_ptr as *mut u64).add(idx), u);
+                core::ptr::write_unaligned(p as *mut u64, u);
             }
         }
         return Ok(());
@@ -347,7 +394,7 @@ fn to_bigint_u64(vm: &mut Vm, val: Value) -> Result<u64, Value> {
         return Ok(if prim.as_bool() == Some(true) { 1 } else { 0 });
     }
     if prim.is_string() {
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), prim.as_ptr().unwrap()) };
+        let s = unsafe { heap_string_to_rust(&vm.heap, prim.as_ptr().unwrap()) };
         if let Ok(bi) = crate::bigint::BigIntVal::parse_str(s.trim()) {
             let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
             let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
@@ -374,17 +421,27 @@ pub fn typed_array_set_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize, n: f64) {
     if idx >= typed_array_effective_len(vm, ta) {
         return;
     }
+    let aux = ta.header.aux();
+    let Some(es) = typed_array_kind_from_u16(aux).map(typed_array_elem_size) else {
+        return;
+    };
+    let Some(p) = idx
+        .checked_mul(es)
+        .and_then(|off| ta_resolve_bytes(vm, ta, off, es))
+    else {
+        return;
+    };
     unsafe {
-        match ta.header.aux() {
-            0 => *ta.data_ptr.add(idx) = to_int32(n) as u8,
-            1 => *(ta.data_ptr.add(idx) as *mut i8) = to_int32(n) as i8,
-            2 => *ta.data_ptr.add(idx) = n.clamp(0.0, 255.0).round_ties_even() as u8,
-            3 => core::ptr::write_unaligned((ta.data_ptr as *mut i16).add(idx), to_int32(n) as i16),
-            4 => core::ptr::write_unaligned((ta.data_ptr as *mut u16).add(idx), to_int32(n) as u16),
-            5 => core::ptr::write_unaligned((ta.data_ptr as *mut i32).add(idx), to_int32(n)),
-            6 => core::ptr::write_unaligned((ta.data_ptr as *mut u32).add(idx), to_int32(n) as u32),
-            7 => core::ptr::write_unaligned((ta.data_ptr as *mut f32).add(idx), n as f32),
-            8 => core::ptr::write_unaligned((ta.data_ptr as *mut f64).add(idx), n),
+        match aux {
+            0 => *p = to_int32(n) as u8,
+            1 => *(p as *mut i8) = to_int32(n) as i8,
+            2 => *p = n.clamp(0.0, 255.0).round_ties_even() as u8,
+            3 => core::ptr::write_unaligned(p as *mut i16, to_int32(n) as i16),
+            4 => core::ptr::write_unaligned(p as *mut u16, to_int32(n) as u16),
+            5 => core::ptr::write_unaligned(p as *mut i32, to_int32(n)),
+            6 => core::ptr::write_unaligned(p as *mut u32, to_int32(n) as u32),
+            7 => core::ptr::write_unaligned(p as *mut f32, n as f32),
+            8 => core::ptr::write_unaligned(p as *mut f64, n),
             _ => {}
         }
     }
@@ -468,7 +525,7 @@ pub fn alloc_ta_from_arg(
                     let ab = &*(scope.vm_ref().heap.ptr_to_raw(buf_ptr) as *const ArrayBufferCell);
                     (
                         ab.header.extra as usize,
-                        ab.data_ptr.is_null(),
+                        !scope.vm_ref().heap.ept.is_live(ab.ept_handle, EPT_KIND_BUFFER),
                         is_array_buffer_resizable(ab),
                     )
                 };
@@ -698,7 +755,7 @@ pub fn builtin_array_buffer_slice(
         );
     }
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
-    if ab.data_ptr.is_null() {
+    if !vm.heap.ept.is_live(ab.ept_handle, EPT_KIND_BUFFER) {
         return Err(vm.make_type_error("Cannot slice a detached ArrayBuffer"));
     }
     let len = hdr.extra as i64;
@@ -746,18 +803,17 @@ pub fn builtin_array_buffer_slice(
     let src_ptr = scope.get_ptr(h_this);
     let src_ab = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(src_ptr) as *const ArrayBufferCell) };
     let dst_ab = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(new_ptr) as *const ArrayBufferCell) };
-    if src_ab.data_ptr.is_null() || dst_ab.data_ptr.is_null() {
+    let (Some((src_dp, src_blen)), Some((dst_dp, dst_blen))) = (
+        scope.vm_ref().heap.ept.resolve(src_ab.ept_handle, EPT_KIND_BUFFER),
+        scope.vm_ref().heap.ept.resolve(dst_ab.ept_handle, EPT_KIND_BUFFER),
+    ) else {
         return Err(scope
             .vm()
             .make_type_error("Cannot slice a detached ArrayBuffer"));
-    }
-    if new_len > 0 {
+    };
+    if new_len > 0 && (first as usize).saturating_add(new_len) <= src_blen && new_len <= dst_blen {
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                src_ab.data_ptr.add(first as usize),
-                dst_ab.data_ptr,
-                new_len,
-            );
+            core::ptr::copy(src_dp.add(first as usize), dst_dp, new_len);
         }
     }
     Ok(scope.get(h_new))
@@ -837,26 +893,23 @@ pub fn builtin_typed_array_set(
                 if src_len == 0 {
                     return Ok(Value::UNDEFINED);
                 }
-                let (s_aux, s_buf, s_data, d_aux, d_buf, d_data) = unsafe {
+                let (s_aux, s_buf, d_aux, d_buf) = unsafe {
                     let s = &*(vm.heap.ptr_to_raw(src) as *const TypedArrayCell);
                     let d = &*(vm.heap.ptr_to_raw(dst) as *const TypedArrayCell);
-                    (
-                        s.header.aux(),
-                        s.buffer,
-                        s.data_ptr,
-                        d.header.aux(),
-                        d.buffer,
-                        d.data_ptr,
-                    )
+                    (s.header.aux(), s.buffer, d.header.aux(), d.buffer)
                 };
                 if s_aux == d_aux {
                     let elem_size = typed_array_elem_size(dst_kind);
-                    unsafe {
-                        core::ptr::copy(
-                            s_data,
-                            d_data.add(offset * elem_size),
-                            src_len * elem_size,
-                        );
+                    let nbytes = src_len * elem_size;
+                    let s_cell = unsafe { &*(vm.heap.ptr_to_raw(src) as *const TypedArrayCell) };
+                    let d_cell = unsafe { &*(vm.heap.ptr_to_raw(dst) as *const TypedArrayCell) };
+                    if let (Some(sp), Some(dp)) = (
+                        ta_resolve_bytes(vm, s_cell, 0, nbytes),
+                        ta_resolve_bytes(vm, d_cell, offset * elem_size, nbytes),
+                    ) {
+                        unsafe {
+                            core::ptr::copy(sp, dp, nbytes);
+                        }
                     }
                 } else if crate::typed_array_es2024::is_bigint_ta_kind(dst_kind) {
                     let mut scope = vm.root_scope();
@@ -925,7 +978,7 @@ pub fn builtin_typed_array_set(
         }
     }
     if source.is_string() {
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), source.as_ptr().unwrap()) };
+        let s = unsafe { heap_string_to_rust(&vm.heap, source.as_ptr().unwrap()) };
         let units: Vec<u16> = s.encode_utf16().collect();
         let src_len = units.len();
         if offset > dst_len || src_len > dst_len - offset {
@@ -984,9 +1037,11 @@ pub fn builtin_typed_array_fill(
     if start < end {
         if kind == TypedArrayKind::Uint8 {
             let b = to_int32(scope.get(h_cv).as_f64().unwrap_or(0.0)) as u8;
-            unsafe {
-                let ta = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell);
-                core::ptr::write_bytes(ta.data_ptr.add(start), b, end - start);
+            let ta = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+            if let Some(dp) = ta_resolve_bytes(scope.vm_ref(), ta, start, end - start) {
+                unsafe {
+                    core::ptr::write_bytes(dp, b, end - start);
+                }
             }
         } else {
             for i in start..end {
@@ -1280,7 +1335,7 @@ pub fn builtin_typed_array_from(
             }
         }
     } else if src.is_string() {
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), src.as_ptr().unwrap()) };
+        let s = unsafe { heap_string_to_rust(&vm.heap, src.as_ptr().unwrap()) };
         let mut v = Vec::new();
         for ch in s.chars() {
             let cs = vm.alloc_str(&ch.to_string()).map_err(|_| {
@@ -1346,118 +1401,7 @@ pub fn builtin_typed_array_of(
     Ok(res)
 }
 
-pub const AB_OP_DETACHED: u32 = 1;
-pub const AB_OP_RESIZABLE: u32 = 2;
-pub const AB_OP_MAX_BYTE_LENGTH: u32 = 3;
-pub const AB_OP_RESIZE: u32 = 4;
-pub const AB_OP_TRANSFER: u32 = 5;
-pub const AB_OP_TRANSFER_FIXED: u32 = 6;
-
-/// Dispatch ES2024 `ArrayBuffer.prototype.{detached,resizable,maxByteLength,resize,transfer,transferToFixedLength}`.
-pub fn builtin_array_buffer_proto_op(
-    vm: &mut Vm,
-    op: u32,
-    this_val: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
-    let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
-        return Err(vm.make_type_error("Method called on non-ArrayBuffer"));
-    };
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::ArrayBuffer) {
-        return Err(vm.make_type_error("Method called on non-ArrayBuffer"));
-    }
-    let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
-    let detached = ab.data_ptr.is_null();
-    match op {
-        AB_OP_DETACHED => Ok(Value::from_bool(detached)),
-        AB_OP_RESIZABLE => Ok(Value::from_bool(is_array_buffer_resizable(ab))),
-        AB_OP_MAX_BYTE_LENGTH => Ok(Value::from_f64(array_buffer_max_byte_len(ab) as f64)),
-        AB_OP_RESIZE => {
-            if !is_array_buffer_resizable(ab) {
-                return Err(vm.make_type_error("ArrayBuffer is not resizable"));
-            }
-            let saved = vm.push_root(this_val);
-            let new_len = parse_ta_index(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-                "Invalid ArrayBuffer resize length",
-            )
-            .inspect_err(|_| vm.pop_roots(saved))?;
-            let p_live = vm.root_at(saved).as_ptr().unwrap();
-            vm.pop_roots(saved);
-            let ab_mut = unsafe { &mut *(vm.heap.ptr_to_raw(p_live) as *mut ArrayBufferCell) };
-            if ab_mut.data_ptr.is_null() {
-                return Err(vm.make_type_error("Cannot resize a detached ArrayBuffer"));
-            }
-            let max_len = ab_mut.pad as usize;
-            if new_len > max_len {
-                return Err(vm.make_range_error("ArrayBuffer resize length exceeds maxByteLength"));
-            }
-            let old_len = ab_mut.header.extra as usize;
-            if new_len < old_len {
-                unsafe {
-                    core::ptr::write_bytes(ab_mut.data_ptr.add(new_len), 0, old_len - new_len);
-                }
-            }
-            ab_mut.header.extra = new_len as u32;
-            Ok(Value::UNDEFINED)
-        }
-        AB_OP_TRANSFER | AB_OP_TRANSFER_FIXED => {
-            let preserve_resizable = op == AB_OP_TRANSFER;
-            let saved = vm.push_root(this_val);
-            let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let new_len_opt = if arg0.is_undefined() {
-                None
-            } else {
-                Some(
-                    parse_ta_index(vm, arg0, "Invalid ArrayBuffer transfer length")
-                        .inspect_err(|_| vm.pop_roots(saved))?,
-                )
-            };
-            let p_live = vm.root_at(saved).as_ptr().unwrap();
-            let (is_det, old_len, was_resiz, old_max) = unsafe {
-                let c = &*(vm.heap.ptr_to_raw(p_live) as *const ArrayBufferCell);
-                (
-                    c.data_ptr.is_null(),
-                    c.header.extra as usize,
-                    is_array_buffer_resizable(c),
-                    c.pad as usize,
-                )
-            };
-            if is_det {
-                vm.pop_roots(saved);
-                return Err(vm.make_type_error("Cannot transfer a detached ArrayBuffer"));
-            }
-            let new_len = new_len_opt.unwrap_or(old_len);
-            let new_ab = if preserve_resizable && was_resiz {
-                if new_len > old_max {
-                    vm.pop_roots(saved);
-                    return Err(vm.make_range_error("Transfer byte length exceeds maxByteLength"));
-                }
-                alloc_resizable_array_buffer(vm, new_len, old_max)
-            } else {
-                alloc_array_buffer(vm, new_len)
-            }
-            .map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("Out of memory")
-            })?;
-            let src_ptr = vm.root_at(saved).as_ptr().unwrap();
-            vm.pop_roots(saved);
-            let copy_len = old_len.min(new_len);
-            if copy_len > 0 {
-                unsafe {
-                    let src_ab = &*(vm.heap.ptr_to_raw(src_ptr) as *const ArrayBufferCell);
-                    let dst_ab = &*(vm.heap.ptr_to_raw(new_ab) as *const ArrayBufferCell);
-                    if !src_ab.data_ptr.is_null() && !dst_ab.data_ptr.is_null() {
-                        core::ptr::copy_nonoverlapping(src_ab.data_ptr, dst_ab.data_ptr, copy_len);
-                    }
-                }
-            }
-            let _ = vm.detach_array_buffer(Value::from_object(src_ptr));
-            Ok(Value::from_object(new_ab))
-        }
-        _ => Ok(Value::UNDEFINED),
-    }
-}
+pub use crate::typed_array_methods::{
+    AB_OP_DETACHED, AB_OP_MAX_BYTE_LENGTH, AB_OP_RESIZABLE, AB_OP_RESIZE, AB_OP_TRANSFER,
+    AB_OP_TRANSFER_FIXED, builtin_array_buffer_proto_op,
+};

@@ -454,7 +454,7 @@ impl SerializeMap for JsMapSer<'_> {
             depth: self.depth,
         })?;
         let s = if k.is_string() {
-            unsafe { heap_string_to_rust(self.vm.heap.cage_base(), k.as_ptr().unwrap()) }
+            unsafe { heap_string_to_rust(&self.vm.heap, k.as_ptr().unwrap()) }
         } else {
             self.vm.format_value_inert(k)
         };
@@ -570,9 +570,7 @@ impl<'a> JsDeserializer<'a> {
         match kind {
             CellKind::TypedArray => {
                 let ta = unsafe { &*(self.vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-                if ibex_vm::typed_array::is_typed_array_detached(self.vm, ta)
-                    || ta.data_ptr.is_null()
-                {
+                if ibex_vm::typed_array::is_typed_array_detached(self.vm, ta) {
                     return Ok(Some(Vec::new()));
                 }
                 let byte_len = ibex_vm::typed_array::typed_array_effective_byte_len(self.vm, ta);
@@ -580,17 +578,34 @@ impl<'a> JsDeserializer<'a> {
                 if byte_len == 0 {
                     return Ok(Some(Vec::new()));
                 }
-                let slice = unsafe { core::slice::from_raw_parts(ta.data_ptr, byte_len) };
+                let slice = unsafe {
+                    self.vm.heap.ept.resolve_subslice(
+                        ta.ept_handle,
+                        ibex_heap::EPT_KIND_BUFFER,
+                        ta.byte_offset as usize,
+                        byte_len,
+                    )
+                }
+                .unwrap_or(&[]);
                 Ok(Some(slice.to_vec()))
             }
             CellKind::ArrayBuffer => {
                 let ab = unsafe { &*(self.vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
                 let len = ab.header.extra as usize;
-                if ab.data_ptr.is_null() || len == 0 {
+                if !self.vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) || len == 0
+                {
                     return Ok(Some(Vec::new()));
                 }
                 self.budget.charge_bytes(len)?;
-                let slice = unsafe { core::slice::from_raw_parts(ab.data_ptr, len) };
+                let slice = unsafe {
+                    self.vm.heap.ept.resolve_subslice(
+                        ab.ept_handle,
+                        ibex_heap::EPT_KIND_BUFFER,
+                        0,
+                        len,
+                    )
+                }
+                .unwrap_or(&[]);
                 Ok(Some(slice.to_vec()))
             }
             _ => Ok(None),
@@ -651,7 +666,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
         }
         if self.val.is_string() {
             let ptr = self.val.as_ptr().unwrap();
-            let s = unsafe { heap_string_to_rust(self.vm.heap.cage_base(), ptr) };
+            let s = unsafe { heap_string_to_rust(&self.vm.heap, ptr) };
             self.budget.charge_bytes(s.len())?;
             return visitor.visit_string(s);
         }
@@ -774,7 +789,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
         self.budget.charge_node()?;
         if self.val.is_string() {
             let s = unsafe {
-                heap_string_to_rust(self.vm.heap.cage_base(), self.val.as_ptr().unwrap())
+                heap_string_to_rust(&self.vm.heap, self.val.as_ptr().unwrap())
             };
             self.budget.charge_bytes(s.len())?;
             return visitor.visit_enum(de::value::StringDeserializer::<SerdeSeamError>::new(s));

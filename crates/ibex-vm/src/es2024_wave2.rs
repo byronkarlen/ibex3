@@ -19,12 +19,12 @@ pub fn to_property_key_atom(vm: &mut Vm, key: Value) -> Result<u32, Value> {
     }
     if key.is_string() {
         let (raw, is_two_byte, _, _) =
-            unsafe { string_parts(vm.heap.cage_base(), key.as_ptr().unwrap()) };
+            unsafe { string_parts(&vm.heap, key.as_ptr().unwrap()) };
         if !is_two_byte && crate::string::is_all_ascii(raw) {
             let s = unsafe { core::str::from_utf8_unchecked(raw) };
             return Ok(vm.roots.atoms.intern(s));
         }
-        let s = unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), key.as_ptr().unwrap()) };
+        let s = unsafe { crate::string::heap_string_to_rust(&vm.heap, key.as_ptr().unwrap()) };
         return Ok(vm.roots.atoms.intern(&s));
     }
     if !key.is_object() {
@@ -259,7 +259,7 @@ pub(crate) fn builtin_object_assign(vm: &mut Vm, args: &[Value]) -> Result<Value
         if src.is_string() {
             let s_rust = unsafe {
                 crate::string::heap_string_to_rust(
-                    scope.vm_ref().heap.cage_base(),
+                    &scope.vm_ref().heap,
                     src.as_ptr().unwrap(),
                 )
             };
@@ -1061,7 +1061,7 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
         if cur.is_string() {
             let s = unsafe {
                 crate::string::heap_string_to_rust(
-                    scope.vm_ref().heap.cage_base(),
+                    &scope.vm_ref().heap,
                     cur.as_ptr().unwrap(),
                 )
             };
@@ -1098,7 +1098,7 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                 }
                 let kname = unsafe {
                     crate::string::heap_string_to_rust(
-                        scope.vm_ref().heap.cage_base(),
+                        &scope.vm_ref().heap,
                         kv.as_ptr().unwrap(),
                     )
                 };

@@ -22,13 +22,13 @@ const DV_LEN_KEY: &str = "\0#dv_len";
 #[inline]
 fn is_ab_detached(vm: &Vm, ab_ptr: HeapPtr32) -> bool {
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-    ab.data_ptr.is_null()
+    !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER)
 }
 
 #[inline]
 fn ab_byte_len(vm: &Vm, ab_ptr: HeapPtr32) -> usize {
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-    if ab.data_ptr.is_null() {
+    if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
         0
     } else {
         ab.header.extra as usize
@@ -113,7 +113,7 @@ fn to_bigint_64(vm: &mut Vm, v: Value) -> Result<u64, Value> {
     } else if let Some(b) = prim.as_bool() {
         BigIntVal::from_u64(if b { 1 } else { 0 })
     } else if prim.is_string() {
-        let s = unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), prim.as_ptr().unwrap()) };
+        let s = unsafe { crate::string::heap_string_to_rust(&vm.heap, prim.as_ptr().unwrap()) };
         BigIntVal::parse_str(&s)
             .map_err(|_| vm.make_syntax_error("Cannot convert string to BigInt"))?
     } else {
@@ -364,13 +364,20 @@ fn view_byte_ptr_for_access(
         return Err(vm.make_range_error("Offset is outside the bounds of the DataView"));
     }
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
+    let Some((ab_dp, ab_ept_len)) = vm
+        .heap
+        .ept
+        .resolve(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER)
+    else {
+        return Err(vm.make_type_error("Cannot perform DataView operation on a detached ArrayBuffer"));
+    };
     let total_end = view_off
         .checked_add(end)
         .ok_or_else(|| vm.make_range_error("Offset is outside the bounds of the DataView"))?;
-    if total_end > ab.header.extra as usize {
+    if total_end > (ab.header.extra as usize).min(ab_ept_len) {
         return Err(vm.make_range_error("Offset is outside the bounds of the DataView"));
     }
-    Ok(unsafe { ab.data_ptr.add(view_off + get_off) })
+    Ok(unsafe { ab_dp.add(view_off + get_off) })
 }
 
 /// Dispatch all `DataView` constructor, getter, and read/write methods.

@@ -151,7 +151,7 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
             let a_name = vm.roots.atoms.intern("name");
             let name_v = get_prop_by_atom(vm, this_val, a_name);
             let name = if name_v.is_string() {
-                unsafe { ibex_vm::string::heap_string_to_rust(vm.heap.cage_base(), name_v.as_ptr().unwrap()) }
+                unsafe { ibex_vm::string::heap_string_to_rust(&vm.heap, name_v.as_ptr().unwrap()) }
             } else {
                 String::new()
             };

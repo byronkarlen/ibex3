@@ -329,29 +329,50 @@ pub fn js_buffer_to_shared_bytes(vm: &mut Vm, val: Value) -> Result<SharedBytes,
     let bytes: Vec<u8> = match hdr.kind() {
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
-            if ab.data_ptr.is_null() {
-                return Err(vm.make_type_error("detached ArrayBuffer"));
+            let copied = unsafe {
+                vm.heap.ept.resolve_subslice(
+                    ab.ept_handle,
+                    ibex_heap::EPT_KIND_BUFFER,
+                    0,
+                    ab.header.extra as usize,
+                )
             }
-            unsafe { core::slice::from_raw_parts(ab.data_ptr, ab.header.extra as usize) }.to_vec()
+            .map(|s| s.to_vec());
+            copied.ok_or_else(|| vm.make_type_error("detached ArrayBuffer"))?
         }
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
             if is_typed_array_detached(vm, ta) {
                 return Err(vm.make_type_error("detached TypedArray"));
             }
-            unsafe { core::slice::from_raw_parts(ta.data_ptr, ta.byte_len as usize) }.to_vec()
+            let copied = unsafe {
+                vm.heap.ept.resolve_subslice(
+                    ta.ept_handle,
+                    ibex_heap::EPT_KIND_BUFFER,
+                    ta.byte_offset as usize,
+                    ta.byte_len as usize,
+                )
+            }
+            .map(|s| s.to_vec());
+            copied.ok_or_else(|| vm.make_type_error("detached TypedArray"))?
         }
         Some(CellKind::Object) => {
             if let Some((ab_ptr, off, len)) = try_dataview_parts(vm, val) {
                 let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
                 let ab_len = ab.header.extra as usize;
-                if ab.data_ptr.is_null() {
+                if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
                     return Err(vm.make_type_error("detached DataView"));
                 }
                 if off.checked_add(len).is_none_or(|end| end > ab_len) {
                     return Err(vm.make_range_error("DataView out of bounds"));
                 }
-                unsafe { core::slice::from_raw_parts(ab.data_ptr.add(off), len) }.to_vec()
+                let copied = unsafe {
+                    vm.heap
+                        .ept
+                        .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, off, len)
+                }
+                .map(|s| s.to_vec());
+                copied.ok_or_else(|| vm.make_type_error("detached DataView"))?
             } else {
                 return Err(vm.make_type_error("expected ArrayBuffer or ArrayBufferView"));
             }

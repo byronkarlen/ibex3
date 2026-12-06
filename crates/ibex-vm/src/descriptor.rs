@@ -1071,7 +1071,7 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
                 .filter(|p| !p.is_null())
                 .unwrap_or(empty_s);
             let s_ptr = if !s_ptr.is_null() {
-                let raw_s = unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), s_ptr) };
+                let raw_s = unsafe { crate::string::heap_string_to_rust(&vm.heap, s_ptr) };
                 if matches!(raw_s.as_str(), "<anonymous>" | "<arrow>" | "<ctor>" | "<class>") {
                     empty_s
                 } else {
@@ -1256,7 +1256,7 @@ pub fn builtin_object_keys_values_entries(
     let target_live = vm.root_at(saved);
     if target_live.is_string() {
         let s = unsafe {
-            crate::string::heap_string_to_rust(vm.heap.cage_base(), target_live.as_ptr().unwrap())
+            crate::string::heap_string_to_rust(&vm.heap, target_live.as_ptr().unwrap())
         };
         let units: Vec<u16> = s.encode_utf16().collect();
         for (i, u) in units.into_iter().enumerate() {

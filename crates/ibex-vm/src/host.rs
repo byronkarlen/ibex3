@@ -1005,7 +1005,7 @@ impl Vm {
             let ab = self.heap.ptr_to_raw(ptr) as *mut ArrayBufferCell;
             (*ab).header = CellHeader::new(CellKind::ArrayBuffer, 0, 0, 0);
             (*ab).ext_id = 0;
-            (*ab).data_ptr = core::ptr::null_mut();
+            (*ab).ept_handle = 0;
         }
         let mut fast_detached = view_count == 0;
         if !fast_detached
@@ -1024,7 +1024,7 @@ impl Vm {
                         ta.header = CellHeader::new(CellKind::TypedArray, 0, hdr.aux(), 0);
                         ta.byte_offset = 0;
                         ta.byte_len = 0;
-                        ta.data_ptr = core::ptr::null_mut();
+                        ta.ept_handle = 0;
                         fast_detached = true;
                     }
                 }

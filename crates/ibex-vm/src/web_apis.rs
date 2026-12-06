@@ -432,25 +432,28 @@ fn text_encoder_encode_into(vm: &mut Vm, args: &[Value]) -> Result<Value, Value>
     if hdr.kind() != Some(CellKind::TypedArray) {
         return Err(vm.make_type_error("TextEncoder.encodeInto destination must be a Uint8Array"));
     }
-    let ta = unsafe { &*(vm.heap.ptr_to_raw(dst_ptr) as *const TypedArrayCell) };
-    let cap = typed_array_effective_len(vm, ta);
-    let data_ptr = ta.data_ptr;
+    let (cap, ept_handle, byte_offset) = {
+        let ta = unsafe { &*(vm.heap.ptr_to_raw(dst_ptr) as *const TypedArrayCell) };
+        (
+            typed_array_effective_len(vm, ta),
+            ta.ept_handle,
+            ta.byte_offset as usize,
+        )
+    };
     let mut read_u16 = 0usize;
     let mut written = 0usize;
-    if !data_ptr.is_null() {
+    if let Some(dst_slice) = unsafe {
+        vm.heap
+            .ept
+            .resolve_subslice_mut(ept_handle, ibex_heap::EPT_KIND_BUFFER, byte_offset, cap)
+    } {
         let mut buf = [0u8; 4];
         for ch in src.chars() {
             let encoded = ch.encode_utf8(&mut buf).as_bytes();
             if written + encoded.len() > cap {
                 break;
             }
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    encoded.as_ptr(),
-                    data_ptr.add(written),
-                    encoded.len(),
-                );
-            }
+            dst_slice[written..written + encoded.len()].copy_from_slice(encoded);
             written += encoded.len();
             read_u16 += ch.len_utf16();
         }
@@ -573,30 +576,47 @@ fn extract_buffer_source_bytes(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value
     match hdr.kind() {
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
-            if ab.data_ptr.is_null() {
-                return Ok(Vec::new());
-            }
             let len = ab.header.extra as usize;
-            let slice = unsafe { core::slice::from_raw_parts(ab.data_ptr, len) };
+            let slice = unsafe {
+                vm.heap
+                    .ept
+                    .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, len)
+                    .unwrap_or(&[])
+            };
             Ok(slice.to_vec())
         }
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-            if is_typed_array_detached(vm, ta) || ta.data_ptr.is_null() {
+            if is_typed_array_detached(vm, ta) {
                 return Ok(Vec::new());
             }
             let kind = typed_array_kind_from_u16(ta.header.aux()).unwrap_or(TypedArrayKind::Uint8);
             let byte_len = typed_array_effective_len(vm, ta) * typed_array_elem_size(kind);
-            let slice = unsafe { core::slice::from_raw_parts(ta.data_ptr, byte_len) };
+            let slice = unsafe {
+                vm.heap
+                    .ept
+                    .resolve_subslice(
+                        ta.ept_handle,
+                        ibex_heap::EPT_KIND_BUFFER,
+                        ta.byte_offset as usize,
+                        byte_len,
+                    )
+                    .unwrap_or(&[])
+            };
             Ok(slice.to_vec())
         }
         Some(CellKind::Object) => {
             if let Some((ab_ptr, off, len)) = try_dataview_parts(vm, val) {
                 let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-                if ab.data_ptr.is_null() || off + len > ab.header.extra as usize {
+                if off.saturating_add(len) > ab.header.extra as usize {
                     return Ok(Vec::new());
                 }
-                let slice = unsafe { core::slice::from_raw_parts(ab.data_ptr.add(off), len) };
+                let slice = unsafe {
+                    vm.heap
+                        .ept
+                        .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, off, len)
+                        .unwrap_or(&[])
+                };
                 return Ok(slice.to_vec());
             }
             Err(vm.make_type_error("TextDecoder.decode requires an ArrayBuffer or ArrayBufferView"))
@@ -676,7 +696,7 @@ fn text_decoder_decode(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<V
 /// The text of a string a pair record holds.
 fn record_str(vm: &Vm, v: Value) -> String {
     match v.as_ptr().filter(|_| v.is_string()) {
-        Some(p) => unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), p) },
+        Some(p) => unsafe { crate::string::heap_string_to_rust(&vm.heap, p) },
         None => String::new(),
     }
 }
@@ -702,7 +722,7 @@ fn read_pairs(vm: &mut Vm, r_this: usize, tag: i32) -> Result<Vec<(String, Strin
     let text_bytes = (1..=2 * n).fold(0usize, |sum, i| {
         let v = array_get(vm, rec, i);
         let bytes = match v.as_ptr().filter(|_| v.is_string()) {
-            Some(p) => unsafe { crate::string::string_parts(vm.heap.cage_base(), p).0.len() },
+            Some(p) => unsafe { crate::string::string_parts(&vm.heap, p).0.len() },
             None => 0,
         };
         sum.saturating_add(bytes)
@@ -942,7 +962,7 @@ fn indexed_len(vm: &Vm, v: Value) -> Option<usize> {
     }
     let prim = crate::es2024_ops::unbox_primitive(vm, v)?;
     let sp = prim.as_ptr().filter(|_| prim.is_string())?;
-    Some(unsafe { crate::string::string_parts(vm.heap.cage_base(), sp).2 as usize })
+    Some(unsafe { crate::string::string_parts(&vm.heap, sp).2 as usize })
 }
 
 fn pairs_iter_array(vm: &mut Vm, r_this: usize, tag: i32, mode: u8) -> Result<Value, Value> {

@@ -35,7 +35,7 @@ fn string_cell_parts(vm: &Vm, val: Value) -> Option<(&[u8], bool)> {
     ) {
         return None;
     }
-    let (bytes, is_two_byte, _, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+    let (bytes, is_two_byte, _, _) = unsafe { string_parts(&vm.heap, ptr) };
     Some((bytes, is_two_byte))
 }
 
@@ -85,7 +85,7 @@ pub fn as_str_cow<'a>(vm: &'a Vm, val: Value) -> Option<Cow<'a, str>> {
     }
     let ptr = val.as_ptr()?;
     Some(Cow::Owned(unsafe {
-        heap_string_to_rust(vm.heap.cage_base(), ptr)
+        heap_string_to_rust(&vm.heap, ptr)
     }))
 }
 
@@ -154,10 +154,11 @@ pub fn as_bytes(vm: &Vm, val: Value) -> Option<&[u8]> {
             if byte_len == 0 {
                 return Some(&[]);
             }
-            if ab.data_ptr.is_null() {
-                return None;
+            unsafe {
+                vm.heap
+                    .ept
+                    .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, byte_len)
             }
-            Some(unsafe { core::slice::from_raw_parts(ab.data_ptr, byte_len) })
         }
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(raw as *const TypedArrayCell) };
@@ -170,32 +171,38 @@ pub fn as_bytes(vm: &Vm, val: Value) -> Option<&[u8]> {
             } else {
                 ta.byte_len as usize
             };
+            let start = ta.byte_offset as usize;
             if !ta.buffer.is_null() {
                 let ab_raw = vm.heap.ptr_to_raw(ta.buffer);
                 let ab = unsafe { &*(ab_raw as *const ArrayBufferCell) };
                 let ab_len = ab.header.extra as usize;
-                let start = ta.byte_offset as usize;
                 let end = start.checked_add(byte_len)?;
-                if end > ab_len {
+                if end > ab_len || ab.ept_handle != ta.ept_handle {
                     return None;
                 }
                 if byte_len == 0 {
                     return Some(&[]);
                 }
-                if ab.data_ptr.is_null() {
-                    return None;
-                }
-                return Some(unsafe {
-                    core::slice::from_raw_parts(ab.data_ptr.add(start), byte_len)
-                });
+                return unsafe {
+                    vm.heap.ept.resolve_subslice(
+                        ab.ept_handle,
+                        ibex_heap::EPT_KIND_BUFFER,
+                        start,
+                        byte_len,
+                    )
+                };
             }
             if byte_len == 0 {
                 return Some(&[]);
             }
-            if ta.data_ptr.is_null() {
-                return None;
+            unsafe {
+                vm.heap.ept.resolve_subslice(
+                    ta.ept_handle,
+                    ibex_heap::EPT_KIND_BUFFER,
+                    start,
+                    byte_len,
+                )
             }
-            Some(unsafe { core::slice::from_raw_parts(ta.data_ptr, byte_len) })
         }
         _ => None,
     }

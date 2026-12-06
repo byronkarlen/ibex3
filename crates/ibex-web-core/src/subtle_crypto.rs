@@ -585,34 +585,55 @@ fn read_buffer_source(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
             if is_typed_array_detached(vm, ta) {
                 return Err("Detached ArrayBufferView");
             }
-            if ta.byte_len == 0 || ta.data_ptr.is_null() {
+            let len = ta.byte_len as usize;
+            if len == 0 {
                 return Ok(Vec::new());
             }
-            Ok(unsafe { core::slice::from_raw_parts(ta.data_ptr, ta.byte_len as usize) }.to_vec())
+            let slice = unsafe {
+                vm.heap.ept.resolve_subslice(
+                    ta.ept_handle,
+                    ibex_heap::EPT_KIND_BUFFER,
+                    ta.byte_offset as usize,
+                    len,
+                )
+            }
+            .ok_or("Detached ArrayBufferView")?;
+            Ok(slice.to_vec())
         }
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
-            if ab.data_ptr.is_null() {
+            if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
                 return Err("Detached ArrayBuffer");
             }
             let len = ab.header.extra as usize;
-            Ok(if len == 0 {
-                Vec::new()
-            } else {
-                unsafe { core::slice::from_raw_parts(ab.data_ptr, len) }.to_vec()
-            })
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            let slice = unsafe {
+                vm.heap
+                    .ept
+                    .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, len)
+            }
+            .ok_or("Detached ArrayBuffer")?;
+            Ok(slice.to_vec())
         }
         Some(CellKind::Object) => {
             let (ab_ptr, off, len) =
                 try_dataview_parts(vm, val).ok_or("Expected ArrayBuffer or ArrayBufferView")?;
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-            if ab.data_ptr.is_null() {
+            if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
                 return Err("Detached DataView");
             }
             if off.saturating_add(len) > ab.header.extra as usize {
                 return Err("DataView out of bounds");
             }
-            Ok(unsafe { core::slice::from_raw_parts(ab.data_ptr.add(off), len) }.to_vec())
+            let slice = unsafe {
+                vm.heap
+                    .ept
+                    .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, off, len)
+            }
+            .ok_or("DataView out of bounds")?;
+            Ok(slice.to_vec())
         }
         _ => Err("Expected ArrayBuffer or ArrayBufferView"),
     }
@@ -633,13 +654,14 @@ fn op_get_random_values(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     if hdr.kind() != Some(CellKind::TypedArray) {
         return Err(type_mismatch(vm));
     }
-    let (kind, detached, byte_len, data_ptr) = {
+    let (kind, detached, byte_len, ept_handle, byte_offset) = {
         let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
         (
             typed_array_kind_from_u16(ta.header.aux()),
             is_typed_array_detached(vm, ta),
             ta.byte_len as usize,
-            ta.data_ptr,
+            ta.ept_handle,
+            ta.byte_offset as usize,
         )
     };
     if !matches!(
@@ -666,11 +688,20 @@ fn op_get_random_values(vm: &mut Vm, val: Value) -> Result<Value, Value> {
             "getRandomValues byte length exceeds 65536",
         ));
     }
-    if byte_len > 0 && !data_ptr.is_null() {
+    if byte_len > 0 {
         let mut tmp = vec![0u8; byte_len];
         vm.host_crypto_random_bytes(&mut tmp)
             .map_err(|msg| dom_err(vm, "OperationError", &msg))?;
-        unsafe { core::ptr::copy_nonoverlapping(tmp.as_ptr(), data_ptr, byte_len) };
+        if let Some(dst) = unsafe {
+            vm.heap.ept.resolve_subslice_mut(
+                ept_handle,
+                ibex_heap::EPT_KIND_BUFFER,
+                byte_offset,
+                byte_len,
+            )
+        } {
+            dst.copy_from_slice(&tmp);
+        }
     }
     Ok(val)
 }

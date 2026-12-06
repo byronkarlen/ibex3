@@ -5,8 +5,16 @@
 
 pub mod cage;
 pub mod cell;
+pub mod ept;
 pub mod gc;
 pub mod gc_telemetry;
+
+pub use cage::HARDENED_VA_RESERVATION_BYTES;
+pub use ept::{
+    EPT_ARENA_BIT, EPT_FLAG_BORROWED, EPT_GEN_MASK, EPT_GEN_SHIFT, EPT_INDEX_MASK,
+    EPT_KIND_BIGINT, EPT_KIND_BUFFER, EPT_KIND_EMPTY, EPT_KIND_STRING, EptEntry,
+    ExternalPointerTable,
+};
 
 pub use cell::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
@@ -87,9 +95,9 @@ mod tests {
     #[test]
     fn host_arena_strings_copy_on_promote_and_release_cleanly() {
         let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
-        let (raw_ptr, len) = heap
-            .begin_host_arena()
-            .push_bytes(b"caltrain_express".to_vec().into_boxed_slice());
+        let (ept_handle, len) = heap
+            .host_arena_push_bytes(b"caltrain_express".to_vec().into_boxed_slice())
+            .unwrap();
 
         let mut roots = VecRoots(Vec::new());
         let s = heap
@@ -101,7 +109,8 @@ mod tests {
                 CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, len as u32);
             (*cell).hash = 0x1234;
             (*cell).ext_id = 0;
-            (*cell).data_ptr = raw_ptr;
+            (*cell).ept_handle = ept_handle;
+            (*cell).ept_pad = 0;
             (*cell).byte_len = len as u32;
             (*cell).pad = 0;
         }
@@ -128,19 +137,19 @@ mod tests {
         let mut heap = Heap::new(4 * 1024 * 1024).unwrap();
         let mut roots = VecRoots(Vec::new());
         let (ext_id, _) = heap
-            .alloc_external(vec![7u8; 2 * 1024 * 1024].into_boxed_slice())
+            .alloc_external(vec![7u8; 2 * 1024 * 1024].into_boxed_slice(), EPT_KIND_BUFFER)
             .unwrap();
         assert!(heap.external_slice(ext_id).is_some());
         // Trying to exceed 4 MiB cap fails cleanly
         assert!(
-            heap.alloc_external(vec![0u8; 3 * 1024 * 1024].into_boxed_slice())
+            heap.alloc_external(vec![0u8; 3 * 1024 * 1024].into_boxed_slice(), EPT_KIND_BUFFER)
                 .is_err()
         );
         // Major GC sweeps unrooted external payload, freeing space!
         heap.collect_major(&mut roots).unwrap();
         assert!(heap.external_slice(ext_id).is_none());
         assert!(
-            heap.alloc_external(vec![1u8; 2 * 1024 * 1024].into_boxed_slice())
+            heap.alloc_external(vec![1u8; 2 * 1024 * 1024].into_boxed_slice(), EPT_KIND_BUFFER)
                 .is_ok()
         );
     }
@@ -258,8 +267,8 @@ mod tests {
     fn snapshot_export_restore_rebinds_external_arraybuffer_and_typedarray_ptrs() {
         let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
         let mut roots = VecRoots(Vec::new());
-        let (ext_id, ptr) = heap
-            .alloc_external(vec![10u8, 20, 30, 40].into_boxed_slice())
+        let (ext_id, ept_h) = heap
+            .alloc_external(vec![10u8, 20, 30, 40].into_boxed_slice(), EPT_KIND_BUFFER)
             .unwrap();
 
         let ab = heap
@@ -270,7 +279,8 @@ mod tests {
             (*c).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 4);
             (*c).ext_id = ext_id;
             (*c).proto = HeapPtr32::NULL;
-            (*c).data_ptr = ptr;
+            (*c).ept_handle = ept_h;
+            (*c).ept_pad = 0;
             (*c).props = HeapPtr32::NULL;
             (*c).pad = 0;
         }
@@ -287,7 +297,8 @@ mod tests {
             (*c).byte_offset = 1;
             (*c).byte_len = 2;
             (*c).proto = HeapPtr32::NULL;
-            (*c).data_ptr = ptr.add(1);
+            (*c).ept_handle = ept_h;
+            (*c).ept_pad = 0;
             (*c).props = HeapPtr32::NULL;
             (*c).pad = 0;
         }
@@ -316,7 +327,15 @@ mod tests {
             .unwrap();
         unsafe {
             let ta_cell = &*(heap2.ptr_to_raw(ta_ptr) as *const TypedArrayCell);
-            let slice = core::slice::from_raw_parts(ta_cell.data_ptr, 2);
+            let slice = heap2
+                .ept
+                .resolve_subslice(
+                    ta_cell.ept_handle,
+                    EPT_KIND_BUFFER,
+                    ta_cell.byte_offset as usize,
+                    2,
+                )
+                .unwrap();
             assert_eq!(slice, &[20u8, 30u8]);
         }
     }
@@ -424,8 +443,8 @@ mod tests {
         roots.0.push(Value::from_object(obj));
 
         // Root 1: ArrayBuffer owning an external payload.
-        let (ext_id, ext_ptr) = heap
-            .alloc_external(vec![0xABu8; 32 * 1024].into_boxed_slice())
+        let (ext_id, ext_h) = heap
+            .alloc_external(vec![0xABu8; 32 * 1024].into_boxed_slice(), EPT_KIND_BUFFER)
             .unwrap();
         let ab = heap
             .alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots)
@@ -435,7 +454,8 @@ mod tests {
             (*c).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 32 * 1024);
             (*c).ext_id = ext_id;
             (*c).proto = HeapPtr32::NULL;
-            (*c).data_ptr = ext_ptr;
+            (*c).ept_handle = ext_h;
+            (*c).ept_pad = 0;
             (*c).props = HeapPtr32::NULL;
             (*c).pad = 0;
         }
@@ -463,11 +483,11 @@ mod tests {
         assert_eq!(heap.alloc_template(16), Err(OutOfMemory));
         assert_eq!(heap.charge_aux(16), Err(OutOfMemory));
         assert_eq!(
-            heap.alloc_external(vec![1u8; 64].into_boxed_slice()),
+            heap.alloc_external(vec![1u8; 64].into_boxed_slice(), EPT_KIND_BUFFER),
             Err(OutOfMemory)
         );
         assert_eq!(
-            heap.alloc_external_gc(vec![1u8; 64].into_boxed_slice(), &mut roots),
+            heap.alloc_external_gc(vec![1u8; 64].into_boxed_slice(), EPT_KIND_BUFFER, &mut roots),
             Err(OutOfMemory)
         );
         assert_eq!(heap.collect_minor(&mut roots), Err(OutOfMemory));
@@ -493,9 +513,9 @@ mod tests {
 
         // Root 1: HostArena string >16 KiB whose promotion requires fresh external storage.
         let large_bytes = vec![b'a'; 1536 * 1024];
-        let (arena_ptr, arena_len) = heap
-            .begin_host_arena()
-            .push_bytes(large_bytes.into_boxed_slice());
+        let (arena_h, arena_len) = heap
+            .host_arena_push_bytes(large_bytes.into_boxed_slice())
+            .unwrap();
         let s = heap
             .alloc_gc(core::mem::size_of::<StringExternalCell>(), &mut roots)
             .unwrap();
@@ -509,7 +529,8 @@ mod tests {
             );
             (*cell).hash = 0;
             (*cell).ext_id = 0;
-            (*cell).data_ptr = arena_ptr;
+            (*cell).ept_handle = arena_h;
+            (*cell).ept_pad = 0;
             (*cell).byte_len = arena_len as u32;
             (*cell).pad = 0;
         }
@@ -517,8 +538,8 @@ mod tests {
 
         // Root 2: live external ArrayBuffer that pushes charged_bytes close to the 4 MiB cap
         // so promoting Root 1's 1.5 MiB HostArena string fails with OutOfMemory at gc.rs:930.
-        let (ext_id, ext_ptr) = heap
-            .alloc_external(vec![0x55u8; 2 * 1024 * 1024].into_boxed_slice())
+        let (ext_id, ext_h) = heap
+            .alloc_external(vec![0x55u8; 2 * 1024 * 1024].into_boxed_slice(), EPT_KIND_BUFFER)
             .unwrap();
         let ab = heap
             .alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots)
@@ -533,7 +554,8 @@ mod tests {
             );
             (*c).ext_id = ext_id;
             (*c).proto = HeapPtr32::NULL;
-            (*c).data_ptr = ext_ptr;
+            (*c).ept_handle = ext_h;
+            (*c).ept_pad = 0;
             (*c).props = HeapPtr32::NULL;
             (*c).pad = 0;
         }
@@ -556,14 +578,14 @@ mod tests {
 
         // Exercise O(1) external freelist reuse & trailing-slot compaction across major GC.
         let (id0, _) = heap
-            .alloc_external_gc(vec![1u8; 8].into_boxed_slice(), &mut roots)
+            .alloc_external_gc(vec![1u8; 8].into_boxed_slice(), EPT_KIND_BUFFER, &mut roots)
             .unwrap();
         let (id1, _) = heap
-            .alloc_external_gc(vec![2u8; 8].into_boxed_slice(), &mut roots)
+            .alloc_external_gc(vec![2u8; 8].into_boxed_slice(), EPT_KIND_BUFFER, &mut roots)
             .unwrap();
         heap.release_external(id0);
         let (id_reused, _) = heap
-            .alloc_external_gc(vec![3u8; 8].into_boxed_slice(), &mut roots)
+            .alloc_external_gc(vec![3u8; 8].into_boxed_slice(), EPT_KIND_BUFFER, &mut roots)
             .unwrap();
         assert_eq!(id_reused, id0, "freelist must reuse released slot in O(1)");
         heap.release_external(id1);
@@ -576,7 +598,7 @@ mod tests {
         // Exercise StringSliceCell pointing into a HostArena parent across arena promotion + major GC.
         let payload =
             b"0123456789abcdef_hello_zero_copy_string_slice_payload_0123456789abcdef_tail";
-        let (p_ptr, p_len) = heap.begin_host_arena().push_slice(payload);
+        let (p_h, p_len) = heap.host_arena_push_slice(payload).unwrap();
         let parent = heap
             .alloc_gc(core::mem::size_of::<StringExternalCell>(), &mut roots)
             .unwrap();
@@ -586,7 +608,8 @@ mod tests {
                 CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, p_len as u32);
             (*cell).hash = 0;
             (*cell).ext_id = 0;
-            (*cell).data_ptr = p_ptr;
+            (*cell).ept_handle = p_h;
+            (*cell).ept_pad = 0;
             (*cell).byte_len = p_len as u32;
             (*cell).pad = 0;
         }

@@ -4,8 +4,8 @@
 use crate::string::{fnv1a_bytes, heap_string_to_rust, string_parts};
 use crate::vm::{Vm, VmError};
 use ibex_heap::{
-    CellHeader, CellKind, FLAG_EXTERNAL, FLAG_TWO_BYTE, LARGE_PAYLOAD_THRESHOLD, OutOfMemory,
-    StringExternalCell, StringInlineCell, StringSliceCell, string_inline_size,
+    CellHeader, CellKind, EPT_KIND_STRING, FLAG_EXTERNAL, FLAG_TWO_BYTE, LARGE_PAYLOAD_THRESHOLD,
+    OutOfMemory, StringExternalCell, StringInlineCell, StringSliceCell, string_inline_size,
 };
 use ibex_value::{HeapPtr32, Value};
 
@@ -145,7 +145,7 @@ impl Vm {
     ) -> bool {
         if !v.is_object() {
             if let Some(p) = v.as_ptr().filter(|_| v.is_string())
-                && unsafe { crate::string::string_parts(self.heap.cage_base(), p).2 } as usize
+                && unsafe { crate::string::string_parts(&self.heap, p).2 } as usize
                     > bound.bytes
             {
                 bound.bytes = 0;
@@ -162,7 +162,7 @@ impl Vm {
                 let c = &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell);
                 (c.source, c.flags)
             };
-            let s = unsafe { heap_string_to_rust(self.heap.cage_base(), src_ptr) };
+            let s = unsafe { heap_string_to_rust(&self.heap, src_ptr) };
             let text = format!("/{}/{}", s, crate::regexp::flags_to_string(flags));
             return bound.push(out, &text);
         }
@@ -197,7 +197,7 @@ impl Vm {
             return if b { "true" } else { "false" }.into();
         }
         if v.is_string() {
-            return unsafe { heap_string_to_rust(self.heap.cage_base(), v.as_ptr().unwrap()) };
+            return unsafe { heap_string_to_rust(&self.heap, v.as_ptr().unwrap()) };
         }
         if v.is_bigint() {
             return crate::bigint::bigint_to_string(self, v.as_ptr().unwrap(), 10);
@@ -263,7 +263,7 @@ impl Vm {
         if !name_live.is_string() {
             return bound.push(out, "[object Object]");
         }
-        let ns = unsafe { heap_string_to_rust(self.heap.cage_base(), name_live.as_ptr().unwrap()) };
+        let ns = unsafe { heap_string_to_rust(&self.heap, name_live.as_ptr().unwrap()) };
         if msg.is_undefined() {
             let text = if ns.is_empty() {
                 "[object Object]"
@@ -322,7 +322,7 @@ impl Vm {
         let v_live = self.root_at(r_v);
         let res = self.call_value(ts_fn, v_live, &[]).ok()?;
         res.is_string()
-            .then(|| unsafe { heap_string_to_rust(self.heap.cage_base(), res.as_ptr().unwrap()) })
+            .then(|| unsafe { heap_string_to_rust(&self.heap, res.as_ptr().unwrap()) })
     }
 
     fn format_prop(&mut self, obj: Value, atom: u32, guest: bool) -> Value {
@@ -354,10 +354,10 @@ impl Vm {
 /// Read a single UTF-16 code unit from a heap string at `idx` (`None` if out of bounds).
 ///
 /// # Safety
-/// `ptr` must point to a valid string cell inside `cage_base`.
+/// `ptr` must point to a valid string cell inside `heap`.
 #[inline(always)]
-pub unsafe fn heap_string_unit_at(cage_base: *const u8, ptr: HeapPtr32, idx: usize) -> Option<u16> {
-    let (raw, is_two_byte, utf16_len, _) = unsafe { string_parts(cage_base, ptr) };
+pub unsafe fn heap_string_unit_at(heap: &ibex_heap::Heap, ptr: HeapPtr32, idx: usize) -> Option<u16> {
+    let (raw, is_two_byte, utf16_len, _) = unsafe { string_parts(heap, ptr) };
     if idx >= utf16_len as usize {
         return None;
     }
@@ -376,7 +376,7 @@ pub fn string_get_index(
     ptr: HeapPtr32,
     idx: usize,
 ) -> Result<Option<Value>, OutOfMemory> {
-    let Some(cu) = (unsafe { heap_string_unit_at(vm.heap.cage_base(), ptr, idx) }) else {
+    let Some(cu) = (unsafe { heap_string_unit_at(&vm.heap, ptr, idx) }) else {
         return Ok(None);
     };
     if cu < 128 {
@@ -423,11 +423,11 @@ pub fn string_char_code_at(vm: &mut Vm, this_val: Value, arg0: Value) -> Result<
             return Ok(Value::NAN);
         }
         let ptr = this_val.as_ptr().unwrap();
-        let (_, _, utf16_len, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+        let (_, _, utf16_len, _) = unsafe { string_parts(&vm.heap, ptr) };
         if pos >= utf16_len as f64 {
             return Ok(Value::NAN);
         }
-        return match unsafe { heap_string_unit_at(vm.heap.cage_base(), ptr, pos as usize) } {
+        return match unsafe { heap_string_unit_at(&vm.heap, ptr, pos as usize) } {
             Some(u) => Ok(Value::from_f64(u as f64)),
             None => Ok(Value::NAN),
         };
@@ -466,7 +466,7 @@ pub fn string_char_at(vm: &mut Vm, this_val: Value, arg0: Value) -> Result<Value
     let a0 = scope.get(h_arg);
     let pos = crate::string_es2024::to_integer_or_inf(scope.vm(), a0)?;
     let s_ptr = scope.get_ptr(h_s);
-    let (_, _, utf16_len, _) = unsafe { string_parts(scope.vm_ref().heap.cage_base(), s_ptr) };
+    let (_, _, utf16_len, _) = unsafe { string_parts(&scope.vm_ref().heap, s_ptr) };
     if !pos.is_finite() || pos < 0.0 || pos >= utf16_len as f64 {
         let p = scope
             .vm()
@@ -507,7 +507,7 @@ pub fn string_substr(
     };
     let h_s = scope.root(s_val);
     let ptr0 = scope.get_ptr(h_s);
-    let (_, _, utf16_len, _) = unsafe { string_parts(scope.vm_ref().heap.cage_base(), ptr0) };
+    let (_, _, utf16_len, _) = unsafe { string_parts(&scope.vm_ref().heap, ptr0) };
     let size = utf16_len as f64;
     let a0 = scope.get(h_a0);
     let n0 = crate::coerce::to_number(scope.vm(), a0)?;
@@ -562,7 +562,7 @@ pub fn string_slice(
     };
     let h_s = scope.root(s_val);
     let ptr0 = scope.get_ptr(h_s);
-    let (_, _, utf16_len, _) = unsafe { string_parts(scope.vm_ref().heap.cage_base(), ptr0) };
+    let (_, _, utf16_len, _) = unsafe { string_parts(&scope.vm_ref().heap, ptr0) };
     let len = utf16_len as i64;
     let a0 = scope.get(h_a0);
     let a1 = scope.get(h_a1);
@@ -598,7 +598,7 @@ pub fn string_slice(
             Err(_) => Err(scope.vm().make_range_error("oom")),
         };
     }
-    let (_, is_two_byte, _, _) = unsafe { string_parts(scope.vm_ref().heap.cage_base(), ptr) };
+    let (_, is_two_byte, _, _) = unsafe { string_parts(&scope.vm_ref().heap, ptr) };
     // Zero-copy `StringSlice` fast path for slices >= 64 bytes: O(1) 24-byte cell with
     // flattened root parent (depth <= 1), zero memcpy, and zero hashing.
     let src_byte_len = if is_two_byte { sub_len * 2 } else { sub_len };
@@ -636,7 +636,7 @@ pub fn string_slice(
         return Ok(Value::from_string(dst_ptr));
     }
     let out_two_byte = if is_two_byte {
-        let (raw, _, _, _) = unsafe { string_parts(scope.vm_ref().heap.cage_base(), ptr) };
+        let (raw, _, _, _) = unsafe { string_parts(&scope.vm_ref().heap, ptr) };
         let sub = &raw[start * 2..end * 2];
         sub.as_chunks::<2>().0.iter().any(|c| c[1] != 0)
     } else {
@@ -650,8 +650,7 @@ pub fn string_slice(
             .alloc_gc(sz)
             .map_err(|_| scope.vm().make_range_error("oom"))?;
         let src_ptr = scope.get_ptr(h_s);
-        let base = scope.vm_ref().heap.cage_base();
-        let (src_raw, _, _, _) = unsafe { string_parts(base, src_ptr) };
+        let (src_raw, _, _, _) = unsafe { string_parts(&scope.vm_ref().heap, src_ptr) };
         unsafe {
             let raw = scope.vm_ref().heap.ptr_to_raw(dst_ptr);
             let cell = raw as *mut StringInlineCell;
@@ -687,7 +686,7 @@ pub fn string_slice(
         let src_ptr = scope.get_ptr(h_s);
         let owned = {
             let (src_raw, _, _, _) =
-                unsafe { string_parts(scope.vm_ref().heap.cage_base(), src_ptr) };
+                unsafe { string_parts(&scope.vm_ref().heap, src_ptr) };
             if is_two_byte {
                 src_raw[start * 2..end * 2].to_vec()
             } else {
@@ -795,9 +794,8 @@ pub fn string_starts_with(
                 n.trunc() as usize
             }
         };
-        let base = vm.heap.cage_base();
-        let (rh, tb_h, hlen_u32, _) = unsafe { string_parts(base, this_val.as_ptr().unwrap()) };
-        let (rn, tb_n, nlen_u32, _) = unsafe { string_parts(base, arg0.as_ptr().unwrap()) };
+        let (rh, tb_h, hlen_u32, _) = unsafe { string_parts(&vm.heap, this_val.as_ptr().unwrap()) };
+        let (rn, tb_n, nlen_u32, _) = unsafe { string_parts(&vm.heap, arg0.as_ptr().unwrap()) };
         let hlen = hlen_u32 as usize;
         let nlen = nlen_u32 as usize;
         let start = pos.min(hlen);
@@ -855,9 +853,8 @@ pub fn string_ends_with(
                 n.trunc() as usize
             }
         };
-        let base = vm.heap.cage_base();
-        let (rh, tb_h, hlen_u32, _) = unsafe { string_parts(base, this_val.as_ptr().unwrap()) };
-        let (rn, tb_n, nlen_u32, _) = unsafe { string_parts(base, arg0.as_ptr().unwrap()) };
+        let (rh, tb_h, hlen_u32, _) = unsafe { string_parts(&vm.heap, this_val.as_ptr().unwrap()) };
+        let (rn, tb_n, nlen_u32, _) = unsafe { string_parts(&vm.heap, arg0.as_ptr().unwrap()) };
         let hlen = hlen_u32 as usize;
         let nlen = nlen_u32 as usize;
         let end = end_pos.min(hlen);
@@ -919,7 +916,7 @@ pub fn string_to_lower(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
     crate::string_es2024::require_coercible_str(vm, this_val, "toLowerCase")?;
     if this_val.is_string() {
         let ptr = this_val.as_ptr().unwrap();
-        let (raw, is_two_byte, utf16_len, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+        let (raw, is_two_byte, utf16_len, _) = unsafe { string_parts(&vm.heap, ptr) };
         if !is_two_byte {
             let mut has_upper = false;
             let mut has_non_ascii = false;
@@ -945,8 +942,7 @@ pub fn string_to_lower(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
                     })?;
                     let src_ptr = vm.root_at(saved).as_ptr().unwrap();
                     vm.pop_roots(saved);
-                    let base = vm.heap.cage_base();
-                    let (src_raw, _, _, _) = unsafe { string_parts(base, src_ptr) };
+                    let (src_raw, _, _, _) = unsafe { string_parts(&vm.heap, src_ptr) };
                     unsafe {
                         let dst_raw = vm.heap.ptr_to_raw(dst_ptr);
                         let cell = dst_raw as *mut StringInlineCell;
@@ -992,8 +988,7 @@ pub fn string_to_lower(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
                     })?;
                     let src_ptr = vm.root_at(saved).as_ptr().unwrap();
                     vm.pop_roots(saved);
-                    let base = vm.heap.cage_base();
-                    let (src_raw, _, _, _) = unsafe { string_parts(base, src_ptr) };
+                    let (src_raw, _, _, _) = unsafe { string_parts(&vm.heap, src_ptr) };
                     unsafe {
                         let dst_raw = vm.heap.ptr_to_raw(dst_ptr);
                         let cell = dst_raw as *mut StringInlineCell;
@@ -1035,7 +1030,7 @@ pub fn string_to_upper(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
     crate::string_es2024::require_coercible_str(vm, this_val, "toUpperCase")?;
     if this_val.is_string() {
         let ptr = this_val.as_ptr().unwrap();
-        let (raw, is_two_byte, _, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+        let (raw, is_two_byte, _, _) = unsafe { string_parts(&vm.heap, ptr) };
         if !is_two_byte {
             let mut has_lower = false;
             let mut has_non_ascii = false;
@@ -1061,8 +1056,7 @@ pub fn string_to_upper(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
                     })?;
                     let src_ptr = vm.root_at(saved).as_ptr().unwrap();
                     vm.pop_roots(saved);
-                    let base = vm.heap.cage_base();
-                    let (src_raw, _, _, _) = unsafe { string_parts(base, src_ptr) };
+                    let (src_raw, _, _, _) = unsafe { string_parts(&vm.heap, src_ptr) };
                     unsafe {
                         let dst_raw = vm.heap.ptr_to_raw(dst_ptr);
                         let cell = dst_raw as *mut StringInlineCell;
@@ -1097,7 +1091,7 @@ pub fn string_trim(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
     crate::string_es2024::require_coercible_str(vm, this_val, "trim")?;
     if this_val.is_string() {
         let ptr = this_val.as_ptr().unwrap();
-        let (raw, is_two_byte, _, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+        let (raw, is_two_byte, _, _) = unsafe { string_parts(&vm.heap, ptr) };
         if !is_two_byte {
             let mut start = 0usize;
             let mut end = raw.len();
@@ -1123,7 +1117,7 @@ pub fn string_trim(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
                 })?;
                 let src_ptr = vm.root_at(saved).as_ptr().unwrap();
                 vm.pop_roots(saved);
-                let (src_raw, _, _, _) = unsafe { string_parts(vm.heap.cage_base(), src_ptr) };
+                let (src_raw, _, _, _) = unsafe { string_parts(&vm.heap, src_ptr) };
                 let slice = &src_raw[start..end];
                 let hash = if sub_len <= 128 {
                     fnv1a_bytes(slice)
@@ -1158,9 +1152,8 @@ pub fn string_trim(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
 /// Direct heap-to-heap string concatenation for any combination of 1-byte and 2-byte strings
 /// (zero intermediate Rust `String` / UTF-8 roundtrip!).
 pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, OutOfMemory> {
-    let base = vm.heap.cage_base();
-    let (_, tb_a, len_a, _) = unsafe { string_parts(base, a.as_ptr().unwrap()) };
-    let (_, tb_b, len_b, _) = unsafe { string_parts(base, b.as_ptr().unwrap()) };
+    let (_, tb_a, len_a, _) = unsafe { string_parts(&vm.heap, a.as_ptr().unwrap()) };
+    let (_, tb_b, len_b, _) = unsafe { string_parts(&vm.heap, b.as_ptr().unwrap()) };
     if len_a == 0 {
         return Ok(b);
     }
@@ -1198,8 +1191,7 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
             if let Some(tail_dst) =
                 vm.heap.try_append_external_tail(ext_id, byte_len_a, b_bytes_needed)
             {
-                let base = vm.heap.cage_base();
-                let (rb, tb_b_now, _, _) = unsafe { string_parts(base, b.as_ptr().unwrap()) };
+                let (rb, tb_b_now, _, _) = unsafe { string_parts(&vm.heap, b.as_ptr().unwrap()) };
                 unsafe {
                     write_concat_bytes(tail_dst, &[], out_two_byte, rb, tb_b_now, out_two_byte);
                 }
@@ -1211,7 +1203,7 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
                     }
                 };
                 vm.pop_roots(saved);
-                let data_ptr = vm.heap.external_slice(ext_id).unwrap().as_ptr();
+                let ept_handle = vm.heap.ept.gc_entry_handle(ext_id);
                 unsafe {
                     let cell = vm.heap.ptr_to_raw(ptr) as *mut StringExternalCell;
                     let flags = if out_two_byte {
@@ -1223,7 +1215,8 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
                         CellHeader::new(CellKind::StringExternal, flags, 0, total_units as u32);
                     (*cell).hash = 0;
                     (*cell).ext_id = ext_id;
-                    (*cell).data_ptr = data_ptr;
+                    (*cell).ept_handle = ept_handle;
+                    (*cell).ept_pad = 0;
                     (*cell).byte_len = total_bytes as u32;
                     (*cell).pad = 0;
                 }
@@ -1245,9 +1238,8 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         let a_ptr = vm.root_at(saved).as_ptr().unwrap();
         let b_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
         vm.pop_roots(saved);
-        let base = vm.heap.cage_base();
-        let (ra, tb_a, _, _) = unsafe { string_parts(base, a_ptr) };
-        let (rb, tb_b, _, _) = unsafe { string_parts(base, b_ptr) };
+        let (ra, tb_a, _, _) = unsafe { string_parts(&vm.heap, a_ptr) };
+        let (rb, tb_b, _, _) = unsafe { string_parts(&vm.heap, b_ptr) };
         unsafe {
             let dst_raw = vm.heap.ptr_to_raw(dst_ptr);
             let cell = dst_raw as *mut StringInlineCell;
@@ -1280,15 +1272,14 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
     {
         let a_ptr = vm.root_at(saved).as_ptr().unwrap();
         let b_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
-        let base = vm.heap.cage_base();
-        let (ra, tb_a, _, _) = unsafe { string_parts(base, a_ptr) };
-        let (rb, tb_b, _, _) = unsafe { string_parts(base, b_ptr) };
+        let (ra, tb_a, _, _) = unsafe { string_parts(&vm.heap, a_ptr) };
+        let (rb, tb_b, _, _) = unsafe { string_parts(&vm.heap, b_ptr) };
         unsafe {
             write_concat_bytes(owned.as_mut_ptr(), ra, tb_a, rb, tb_b, out_two_byte);
         }
     }
     vm.pop_roots(saved);
-    let (ext_id, data_ptr) = vm.alloc_external_gc(owned.into_boxed_slice())?;
+    let (ext_id, ept_handle) = vm.alloc_external_gc(owned.into_boxed_slice(), EPT_KIND_STRING)?;
     vm.heap.set_external_used(ext_id, total_bytes);
     let ptr = vm.alloc_gc(core::mem::size_of::<StringExternalCell>())?;
     unsafe {
@@ -1301,7 +1292,8 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         (*cell).header = CellHeader::new(CellKind::StringExternal, flags, 0, total_units as u32);
         (*cell).hash = 0;
         (*cell).ext_id = ext_id;
-        (*cell).data_ptr = data_ptr;
+        (*cell).ept_handle = ept_handle;
+        (*cell).ept_pad = 0;
         (*cell).byte_len = total_bytes as u32;
         (*cell).pad = 0;
     }

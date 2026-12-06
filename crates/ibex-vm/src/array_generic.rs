@@ -682,7 +682,7 @@ fn join_elements(
             }
         };
         let piece_units = match heap {
-            Some(p) => unsafe { crate::string::string_parts(vm.heap.cage_base(), p).2 as usize },
+            Some(p) => unsafe { crate::string::string_parts(&vm.heap, p).2 as usize },
             None => text.encode_utf16().count(),
         };
         let sep_here = if i > 0 { sep_units } else { 0 };
@@ -691,7 +691,7 @@ fn join_elements(
             out.push_str(sep);
         }
         match heap {
-            Some(p) => unsafe { crate::string::push_heap_string(&mut out, vm.heap.cage_base(), p) },
+            Some(p) => unsafe { crate::string::push_heap_string(&mut out, &vm.heap, p) },
             None => out.push_str(&text),
         }
     }
@@ -1168,15 +1168,15 @@ fn sort_key_cmp(
     b: &SortKey<'_>,
 ) -> core::cmp::Ordering {
     use crate::string::{heap_string_cmp_units, heap_strings_cmp};
-    let cage = scope.vm_ref().heap.cage_base();
+    let heap = &scope.vm_ref().heap;
     unsafe {
         match (a, b) {
             (SortKey::Vm(x), SortKey::Vm(y)) => {
-                heap_strings_cmp(cage, scope.get_ptr(*x), scope.get_ptr(*y))
+                heap_strings_cmp(heap, scope.get_ptr(*x), scope.get_ptr(*y))
             }
-            (SortKey::Vm(x), SortKey::Text(y)) => heap_string_cmp_units(cage, scope.get_ptr(*x), y),
+            (SortKey::Vm(x), SortKey::Text(y)) => heap_string_cmp_units(heap, scope.get_ptr(*x), y),
             (SortKey::Text(x), SortKey::Vm(y)) => {
-                heap_string_cmp_units(cage, scope.get_ptr(*y), x).reverse()
+                heap_string_cmp_units(heap, scope.get_ptr(*y), x).reverse()
             }
             (SortKey::Text(x), SortKey::Text(y)) => x.cmp(y),
         }

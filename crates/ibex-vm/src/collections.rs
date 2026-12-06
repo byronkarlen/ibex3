@@ -28,7 +28,7 @@ pub fn same_value_zero(vm: &Vm, a: Value, b: Value) -> bool {
     if a.is_string() && b.is_string() {
         return unsafe {
             heap_strings_equal(
-                vm.heap.cage_base(),
+                &vm.heap,
                 a.as_ptr().unwrap(),
                 b.as_ptr().unwrap(),
             )
@@ -628,7 +628,7 @@ pub fn step_iterator(vm: &mut Vm, cb_id: u32) -> Result<Value, Value> {
             }
         }
         IterKind::StringChars => {
-            let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), target.as_ptr().unwrap()) };
+            let s = unsafe { heap_string_to_rust(&vm.heap, target.as_ptr().unwrap()) };
             if let Some(ch) = s.chars().nth(idx as usize) {
                 if let BoundCallback::IteratorNext { index, .. } =
                     &mut vm.roots.bound_callbacks[cb_id as usize]
@@ -843,7 +843,7 @@ pub fn collect_iterable_with_method(
     let live = vm.root_at(saved);
 
     if live.is_string() && is_intrinsic_native(vm, iter_fn, BuiltinId::StringIterator) {
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), live.as_ptr().unwrap()) };
+        let s = unsafe { heap_string_to_rust(&vm.heap, live.as_ptr().unwrap()) };
         let out_base = vm.roots.handles.len();
         let mut count = 0usize;
         for ch in s.chars() {

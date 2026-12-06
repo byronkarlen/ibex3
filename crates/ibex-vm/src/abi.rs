@@ -406,6 +406,55 @@ pub struct VmState {
     pub pad2: u32,
     pub obj_len_shapes: [u32; 4],
     pub obj_len_slots: [u32; 4],
+    /// Kernel-owned External Pointer Table (`LLP 0015` `T1b`) outside the guest VA cage.
+    pub ept_entries: *const ibex_heap::EptEntry,
+    pub arena_ept_entries: *const ibex_heap::EptEntry,
+    pub ept_len: u32,
+    pub arena_ept_len: u32,
+}
+
+/// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
+///
+/// Unlike `Box<VmState>`, `StateBox` carries no `noalias` LLVM/Miri Stacked-Borrows or
+/// Tree-Borrows assertion on the parent `Vm` struct when `dispatch.c` re-enters Rust
+/// via `state->vm_ptr` (`*mut Vm`) while holding `state: *mut VmState`.
+///
+/// @ref LLP 0015#42-honest-crust-kernel-tcb--sound-short-borrow-locala-api-piloted-first — Miri-clean StateBox
+pub struct StateBox(core::ptr::NonNull<VmState>);
+
+impl StateBox {
+    pub fn new(state: VmState) -> Self {
+        let ptr = Box::into_raw(Box::new(state));
+        Self(unsafe { core::ptr::NonNull::new_unchecked(ptr) })
+    }
+
+    #[inline(always)]
+    pub fn as_ptr(&self) -> *mut VmState {
+        self.0.as_ptr()
+    }
+}
+
+impl core::ops::Deref for StateBox {
+    type Target = VmState;
+    #[inline(always)]
+    fn deref(&self) -> &VmState {
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl core::ops::DerefMut for StateBox {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut VmState {
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for StateBox {
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.0.as_ptr()));
+        }
+    }
 }
 
 const _: () = {

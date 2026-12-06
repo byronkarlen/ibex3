@@ -130,7 +130,7 @@ impl ReplayValue {
             return Ok(Self::BigInt(s));
         }
         if val.is_string() {
-            let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), val.as_ptr().unwrap()) };
+            let s = unsafe { heap_string_to_rust(&vm.heap, val.as_ptr().unwrap()) };
             budget.charge_bytes(s.len())?;
             return Ok(Self::String(s));
         }
@@ -141,7 +141,7 @@ impl ReplayValue {
         match hdr.kind() {
             Some(CellKind::TypedArray) => {
                 let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-                if ibex_vm::typed_array::is_typed_array_detached(vm, ta) || ta.data_ptr.is_null() {
+                if ibex_vm::typed_array::is_typed_array_detached(vm, ta) {
                     return Ok(Self::Bytes(Vec::new()));
                 }
                 let byte_len = ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta);
@@ -149,17 +149,30 @@ impl ReplayValue {
                 if byte_len == 0 {
                     return Ok(Self::Bytes(Vec::new()));
                 }
-                let slice = unsafe { core::slice::from_raw_parts(ta.data_ptr, byte_len) };
+                let slice = unsafe {
+                    vm.heap.ept.resolve_subslice(
+                        ta.ept_handle,
+                        ibex_heap::EPT_KIND_BUFFER,
+                        ta.byte_offset as usize,
+                        byte_len,
+                    )
+                }
+                .unwrap_or(&[]);
                 Ok(Self::Bytes(slice.to_vec()))
             }
             Some(CellKind::ArrayBuffer) => {
                 let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
                 let len = ab.header.extra as usize;
-                if ab.data_ptr.is_null() || len == 0 {
+                if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) || len == 0 {
                     return Ok(Self::Bytes(Vec::new()));
                 }
                 budget.charge_bytes(len)?;
-                let slice = unsafe { core::slice::from_raw_parts(ab.data_ptr, len) };
+                let slice = unsafe {
+                    vm.heap
+                        .ept
+                        .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, len)
+                }
+                .unwrap_or(&[]);
                 Ok(Self::Bytes(slice.to_vec()))
             }
             Some(CellKind::Array) => {

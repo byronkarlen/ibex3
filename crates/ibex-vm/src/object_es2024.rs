@@ -1111,7 +1111,7 @@ pub fn builtin_object_proto_to_string(vm: &mut Vm, this_val: Value) -> Result<Va
     let obj = scope.get(h_obj);
     let tag_v = get_prop_result(scope.vm(), obj, tag_atom, None)?;
     let final_tag = if tag_v.is_string() {
-        unsafe { heap_string_to_rust(scope.vm_ref().heap.cage_base(), tag_v.as_ptr().unwrap()) }
+        unsafe { heap_string_to_rust(&scope.vm_ref().heap, tag_v.as_ptr().unwrap()) }
     } else {
         builtin_tag.to_owned()
     };
@@ -1180,7 +1180,7 @@ pub fn builtin_set_function_name(
     let pv = scope.get(h_pre);
     let full = if pv.is_string() {
         let pre =
-            unsafe { heap_string_to_rust(scope.vm_ref().heap.cage_base(), pv.as_ptr().unwrap()) };
+            unsafe { heap_string_to_rust(&scope.vm_ref().heap, pv.as_ptr().unwrap()) };
         if pre.is_empty() {
             base
         } else {
@@ -1241,7 +1241,7 @@ pub fn builtin_cache_template_object(
         0
     };
     let site_s = if site_val.is_string() {
-        unsafe { heap_string_to_rust(vm.heap.cage_base(), site_val.as_ptr().unwrap()) }
+        unsafe { heap_string_to_rust(&vm.heap, site_val.as_ptr().unwrap()) }
     } else {
         String::new()
     };

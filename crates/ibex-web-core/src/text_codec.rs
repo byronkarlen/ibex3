@@ -88,7 +88,7 @@ pub fn install_text_codec(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
 fn read_js_string_utf16(vm: &mut Vm, val: Value) -> Result<Vec<u16>, Value> {
     if val.is_string() {
         let ptr = val.as_ptr().unwrap();
-        let (raw, is_tb, _, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+        let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
         if !is_tb {
             return Ok(raw.iter().map(|&b| b as u16).collect());
         }
@@ -107,7 +107,7 @@ fn read_js_string_utf16(vm: &mut Vm, val: Value) -> Result<Vec<u16>, Value> {
 fn encode_js_string_utf8(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value> {
     if val.is_string() {
         let ptr = val.as_ptr().unwrap();
-        let (raw, is_tb, _, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+        let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
         if !is_tb {
             if raw.is_ascii() {
                 return Ok(raw.to_vec());
@@ -247,11 +247,13 @@ fn borrow_buffer_source_bytes(vm: &Vm, val: Value) -> Result<&[u8], &'static str
     match hdr.kind() {
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
-            if ab.data_ptr.is_null() {
-                return Err("Cannot decode detached ArrayBuffer");
-            }
             let len = ab.header.extra as usize;
-            Ok(unsafe { core::slice::from_raw_parts(ab.data_ptr, len) })
+            unsafe {
+                vm.heap
+                    .ept
+                    .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, len)
+            }
+            .ok_or("Cannot decode detached ArrayBuffer")
         }
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
@@ -259,15 +261,28 @@ fn borrow_buffer_source_bytes(vm: &Vm, val: Value) -> Result<&[u8], &'static str
                 return Err("Cannot decode detached TypedArray");
             }
             let len = ta.byte_len as usize;
-            Ok(unsafe { core::slice::from_raw_parts(ta.data_ptr, len) })
+            unsafe {
+                vm.heap.ept.resolve_subslice(
+                    ta.ept_handle,
+                    ibex_heap::EPT_KIND_BUFFER,
+                    ta.byte_offset as usize,
+                    len,
+                )
+            }
+            .ok_or("Cannot decode detached TypedArray")
         }
         Some(CellKind::Object) => {
             if let Some((ab_ptr, off, len)) = ibex_vm::dataview::try_dataview_parts(vm, val) {
                 let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-                if ab.data_ptr.is_null() {
+                if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
                     return Err("Cannot decode detached DataView");
                 }
-                return Ok(unsafe { core::slice::from_raw_parts(ab.data_ptr.add(off), len) });
+                return unsafe {
+                    vm.heap
+                        .ept
+                        .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, off, len)
+                }
+                .ok_or("Cannot decode detached DataView");
             }
             Err("TextDecoder.decode expects an ArrayBuffer or ArrayBufferView")
         }
@@ -533,7 +548,15 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 if is_typed_array_detached(vm, ta) {
                     (core::ptr::null_mut(), 0usize)
                 } else {
-                    (ta.data_ptr, ta.header.extra as usize)
+                    let want = ta.header.extra as usize;
+                    match vm.heap.ept.resolve(ta.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
+                        Some((p, blen)) => {
+                            let off = ta.byte_offset as usize;
+                            let avail = blen.saturating_sub(off).min(want);
+                            (p.add(off), avail)
+                        }
+                        None => (core::ptr::null_mut(), 0usize),
+                    }
                 }
             };
             let mut read = 0usize;

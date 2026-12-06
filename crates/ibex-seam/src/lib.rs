@@ -325,17 +325,27 @@ pub fn intern_host_string(vm: &mut Vm, s: &str) -> Result<Value, SeamError> {
     if is_ascii_simd(s.as_bytes()) {
         let bytes = s.as_bytes();
         let len = bytes.len();
-        let (data_ptr, byte_len) = vm.heap.host_arena_push_slice(bytes)?;
         let cell_ptr = alloc_nursery_fast(vm, core::mem::size_of::<StringExternalCell>())?;
+        unsafe {
+            let cell = vm.heap.ptr_to_raw(cell_ptr) as *mut StringExternalCell;
+            (*cell).header = CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, 0);
+            (*cell).hash = 0;
+            (*cell).ext_id = 0;
+            (*cell).ept_handle = 0;
+            (*cell).ept_pad = 0;
+            (*cell).byte_len = 0;
+            (*cell).pad = 0;
+        }
+        let (ept_handle, byte_len) = vm.heap.host_arena_push_slice(bytes)?;
+        let (arena_ptr, arena_len) = vm.heap.ept.arena_raw_parts();
+        vm.state.arena_ept_entries = arena_ptr;
+        vm.state.arena_ept_len = arena_len;
         unsafe {
             let cell = vm.heap.ptr_to_raw(cell_ptr) as *mut StringExternalCell;
             (*cell).header =
                 CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, len as u32);
-            (*cell).hash = 0;
-            (*cell).ext_id = 0;
-            (*cell).data_ptr = data_ptr;
+            (*cell).ept_handle = ept_handle;
             (*cell).byte_len = byte_len as u32;
-            (*cell).pad = 0;
         }
         Ok(Value::from_string(cell_ptr))
     } else {
@@ -371,17 +381,21 @@ pub unsafe fn intern_borrowed_ascii(vm: &mut Vm, bytes: &[u8]) -> Result<Value, 
         if len > u32::MAX as usize {
             return Err(SeamError::OutOfMemory);
         }
-        // Ensure `end_seam_turn` / `vm.heap.end_host_arena` knows there may be `FLAG_HOST_ARENA`
-        // nursery cells to copy-on-promote, without performing any heap allocation.
-        let _ = vm.heap.begin_host_arena();
+        // Allocate nursery cell BEFORE registering borrowed EPT entry so a GC inside
+        // `alloc_nursery_fast` (under IBEX_GC_STRESS=1) cannot invalidate our fresh handle.
         let cell_ptr = alloc_nursery_fast(vm, core::mem::size_of::<StringExternalCell>())?;
+        let ept_handle = unsafe { vm.heap.register_borrowed_arena_string(bytes) };
+        let (arena_ptr, arena_len) = vm.heap.ept.arena_raw_parts();
+        vm.state.arena_ept_entries = arena_ptr;
+        vm.state.arena_ept_len = arena_len;
         unsafe {
             let cell = vm.heap.ptr_to_raw(cell_ptr) as *mut StringExternalCell;
             (*cell).header =
                 CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, len as u32);
             (*cell).hash = 0;
             (*cell).ext_id = 0;
-            (*cell).data_ptr = bytes.as_ptr();
+            (*cell).ept_handle = ept_handle;
+            (*cell).ept_pad = 0;
             (*cell).byte_len = len as u32;
             (*cell).pad = 0;
         }
@@ -1024,7 +1038,7 @@ pub fn read_contract_value(
         ContractShape::Unit => Ok(ContractValue::Unit),
         ContractShape::String => {
             if val.is_string() {
-                let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), val.as_ptr().unwrap()) };
+                let s = unsafe { heap_string_to_rust(&vm.heap, val.as_ptr().unwrap()) };
                 Ok(ContractValue::String(s))
             } else {
                 Err(SeamError::TypeMismatch {
@@ -1176,7 +1190,7 @@ pub fn read_record_row(
             ContractShape::String => {
                 if fv.is_string() {
                     ContractValue::String(unsafe {
-                        heap_string_to_rust(vm.heap.cage_base(), fv.as_ptr().unwrap())
+                        heap_string_to_rust(&vm.heap, fv.as_ptr().unwrap())
                     })
                 } else {
                     vm.pop_roots(r_val);

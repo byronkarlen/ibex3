@@ -240,11 +240,17 @@ fn views_f64_slice_bytes_latin1_shape_mutation_and_array_view() {
     let ab = alloc_array_buffer(&mut vm, 16).unwrap();
     let rab = vm.push_root(Value::from_object(ab));
     {
-        let raw_ab = unsafe {
-            &*(vm.heap.ptr_to_raw(vm.root_at(rab).as_ptr().unwrap())
-                as *const ibex_heap::ArrayBufferCell)
+        let ept_handle = unsafe {
+            (*(vm.heap.ptr_to_raw(vm.root_at(rab).as_ptr().unwrap())
+                as *const ibex_heap::ArrayBufferCell))
+                .ept_handle
         };
-        let slice = unsafe { core::slice::from_raw_parts_mut(raw_ab.data_ptr, 16) };
+        let slice = unsafe {
+            vm.heap
+                .ept
+                .resolve_subslice_mut(ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, 16)
+                .unwrap()
+        };
         for (i, b) in slice.iter_mut().enumerate() {
             *b = (i as u8) + 10;
         }
@@ -271,7 +277,6 @@ fn views_f64_slice_bytes_latin1_shape_mutation_and_array_view() {
         (*cell).byte_offset = 3;
         (*cell).byte_len = 4;
         (*cell).header.extra = 4;
-        (*cell).data_ptr = (*cell).data_ptr.add(3);
     }
     assert_eq!(as_bytes(&vm, vm.root_at(rta)), Some(&[103, 104, 105, 106][..]));
     assert_eq!(as_bytes(&vm, Value::from_f64(1.0)), None);
@@ -759,8 +764,11 @@ fn seam_turn_promotion_oom_poisons_vm_and_rejects_subsequent_access() {
 
     // Hold a 2 MiB live external ArrayBuffer + a 1.5 MiB HostArena string rooted across turn end
     // so copy-on-promotion at `gc.rs:930` hits OutOfMemory inside `collect_major`.
-    let (ext_id, ext_ptr) = vm
-        .alloc_external_gc(vec![0x42u8; 2 * 1024 * 1024].into_boxed_slice())
+    let (ext_id, ept_handle) = vm
+        .alloc_external_gc(
+            vec![0x42u8; 2 * 1024 * 1024].into_boxed_slice(),
+            ibex_heap::EPT_KIND_BUFFER,
+        )
         .unwrap();
     let ab = vm
         .alloc_gc(core::mem::size_of::<ArrayBufferCell>())
@@ -775,7 +783,8 @@ fn seam_turn_promotion_oom_poisons_vm_and_rejects_subsequent_access() {
         );
         (*c).ext_id = ext_id;
         (*c).pad = 0;
-        (*c).data_ptr = ext_ptr as *mut u8;
+        (*c).ept_handle = ept_handle;
+        (*c).ept_pad = 0;
     }
     let ab_root = vm.push_root(Value::from_object(ab));
 

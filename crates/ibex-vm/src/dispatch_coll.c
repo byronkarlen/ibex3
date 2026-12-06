@@ -45,8 +45,8 @@ int ibex_try_call_coll_fast(
                         uint32_t kh = (uint32_t)(bits ^ (bits >> 32));
                         kh ^= kh >> 16; kh *= 0x7feb352du; kh ^= kh >> 15; kh *= 0x846ca68bu; kh ^= kh >> 16;
                         const uint8_t *ht = cage + ht_off;
-                        uint32_t hcap; memcpy(&hcap, ht + 8, 4);
-                        if (__builtin_expect(hcap > 0u, 1)) {
+                        uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + 4, 4); memcpy(&hcap, ht + 8, 4);
+                        if (__builtin_expect(hcap > 0u && (hcap & (hcap - 1u)) == 0u && hcap <= ht_cap, 1)) {
                             const uint32_t *buckets = (const uint32_t *)(ht + 16);
                             uint32_t mask = hcap - 1u, pos = kh & mask;
                             for (uint32_t _p = 0; _p < hcap; _p++) {
@@ -57,7 +57,8 @@ int ibex_try_call_coll_fast(
                                 }
                                 if (b != 0xfffffffcu) {
                                     uint32_t eidx = (uint32_t)((int32_t)b >> 3);
-                                    if (eidx < elen) {
+                                    uint32_t e_ok = (bid == 211u) ? (eidx + 1u < elen) : (eidx < elen);
+                                    if (e_ok) {
                                         uint32_t sv_k = eslots[eidx];
                                         if (sv_k != SV_EMPTY) {
                                             uint64_t ev = unpack_sv(cage, sv_k);
@@ -96,10 +97,9 @@ int ibex_try_call_coll_fast(
                 } else {
                     uint32_t koff = (uint32_t)slow_args[0];
                     uint8_t *ks = cage + koff;
-                    uint64_t khdr; memcpy(&khdr, ks, 8);
-                    uint32_t kmeta = (uint32_t)khdr, klen = (uint32_t)(khdr >> 32);
-                    const uint8_t *kd; uint32_t kb;
-                    if ((kmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(cage, ks, kmeta, &kd, &kb)) {
+                    uint32_t kmeta; memcpy(&kmeta, ks, 4);
+                    const uint8_t *kd; uint32_t klen, kb;
+                    if ((kmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, ks, kmeta, &kd, &klen, &kb)) {
                         if (ht_off != 0u) {
                             uint32_t khash; memcpy(&khash, ks + 8, 4);
                             if (khash == 0u) {
@@ -109,8 +109,8 @@ int ibex_try_call_coll_fast(
                                 if ((kmeta & 0xffu) == CELL_STRING_INLINE && (kmeta & FLAG_COW) == 0u) memcpy(ks + 8, &khash, 4);
                             }
                             const uint8_t *ht = cage + ht_off;
-                            uint32_t hcap; memcpy(&hcap, ht + 8, 4);
-                            if (__builtin_expect(hcap > 0u, 1)) {
+                            uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + 4, 4); memcpy(&hcap, ht + 8, 4);
+                            if (__builtin_expect(hcap > 0u && (hcap & (hcap - 1u)) == 0u && hcap <= ht_cap, 1)) {
                                 const uint32_t *buckets = (const uint32_t *)(ht + 16);
                                 uint32_t mask = hcap - 1u, pos = khash & mask;
                                 int fallback = 0;
@@ -122,8 +122,9 @@ int ibex_try_call_coll_fast(
                                     }
                                     if (b != 0xfffffffcu) {
                                         uint32_t eidx = (uint32_t)((int32_t)b >> 3);
-                                        if (eidx < elen) {
-                                            int eq = str_key_eq_1b(cage, eslots[eidx], koff, kd, klen, &fallback);
+                                        uint32_t e_ok = (bid == 211u) ? (eidx + 1u < elen) : (eidx < elen);
+                                        if (e_ok) {
+                                            int eq = str_key_eq_1b(vm, cage, eslots[eidx], koff, kd, klen, &fallback);
                                             if (fallback) break;
                                             if (eq) {
                                                 *out_res = (bid == 211u) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
@@ -141,7 +142,7 @@ int ibex_try_call_coll_fast(
                         } else if (elen <= 16u) {
                             int fallback = 0;
                             for (uint32_t _i = 0; _i + stride <= elen; _i += stride) {
-                                int eq = str_key_eq_1b(cage, eslots[_i], koff, kd, klen, &fallback);
+                                int eq = str_key_eq_1b(vm, cage, eslots[_i], koff, kd, klen, &fallback);
                                 if (fallback) break;
                                 if (eq) {
                                     *out_res = (bid == 211u) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
@@ -190,10 +191,9 @@ int ibex_try_call_coll_fast(
                 } else {
                     koff = (uint32_t)kv;
                     uint8_t *ks = cage + koff;
-                    uint64_t khdr; memcpy(&khdr, ks, 8);
-                    uint32_t kmeta = (uint32_t)khdr; klen = (uint32_t)(khdr >> 32);
+                    uint32_t kmeta; memcpy(&kmeta, ks, 4);
                     uint32_t kb;
-                    if ((kmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(cage, ks, kmeta, &kd_ptr, &kb)) {
+                    if ((kmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, ks, kmeta, &kd_ptr, &klen, &kb)) {
                         if (ht_off != 0u) {
                             memcpy(&khash, ks + 8, 4);
                             if (khash == 0u) {
@@ -205,11 +205,11 @@ int ibex_try_call_coll_fast(
                         }
                     } else key_ok = 0;
                 }
-                if (key_ok) {
+                if (key_ok && elen <= ecap) {
                     if (ht_off != 0u) {
                         uint8_t *ht = cage + ht_off;
-                        uint32_t hcap, hused; memcpy(&hcap, ht + 8, 4); memcpy(&hused, ht + 12, 4);
-                        if (__builtin_expect(hcap > 0u, 1)) {
+                        uint32_t ht_cap, hcap, hused; memcpy(&ht_cap, ht + 4, 4); memcpy(&hcap, ht + 8, 4); memcpy(&hused, ht + 12, 4);
+                        if (__builtin_expect(hcap > 0u && (hcap & (hcap - 1u)) == 0u && hcap <= ht_cap, 1)) {
                             uint32_t *buckets = (uint32_t *)(ht + 16);
                             uint32_t mask = hcap - 1u, pos = khash & mask, ins_pos = hcap;
                             int fallback = 0, found = 0; uint32_t found_idx = 0u;
@@ -219,7 +219,8 @@ int ibex_try_call_coll_fast(
                                 if (b == 0xfffffffcu) { if (ins_pos == hcap) ins_pos = pos; }
                                 else {
                                     uint32_t eidx = (uint32_t)((int32_t)b >> 3);
-                                    if (eidx < elen) {
+                                    uint32_t e_ok = is_map ? (eidx + 1u < elen) : (eidx < elen);
+                                    if (e_ok) {
                                         int eq = 0;
                                         if (is_num) {
                                             uint32_t sv_k = eslots[eidx];
@@ -228,7 +229,7 @@ int ibex_try_call_coll_fast(
                                                 if (ev < FIRST_TAG_BITS) { double ed = u64_to_f64(ev); eq = k_nan ? (ed != ed) : (ed == kd); }
                                             }
                                         } else {
-                                            eq = str_key_eq_1b(cage, eslots[eidx], koff, kd_ptr, klen, &fallback);
+                                            eq = str_key_eq_1b(vm, cage, eslots[eidx], koff, kd_ptr, klen, &fallback);
                                             if (fallback) break;
                                         }
                                         if (eq) { found = 1; found_idx = eidx; break; }
@@ -266,7 +267,7 @@ int ibex_try_call_coll_fast(
                                     if (ev < FIRST_TAG_BITS) { double ed = u64_to_f64(ev); eq = k_nan ? (ed != ed) : (ed == kd); }
                                 }
                             } else {
-                                eq = str_key_eq_1b(cage, eslots[_i], koff, kd_ptr, klen, &fallback);
+                                eq = str_key_eq_1b(vm, cage, eslots[_i], koff, kd_ptr, klen, &fallback);
                                 if (fallback) break;
                             }
                             if (eq) { found = 1; found_idx = _i; break; }

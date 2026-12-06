@@ -4,8 +4,9 @@
 //! @ref LLP 0001#3-core-vm-architecture — 1-byte/2-byte strings and SIMD ASCII
 
 use ibex_heap::{
-    CellHeader, CellKind, FLAG_EXTERNAL, FLAG_TWO_BYTE, Heap, LARGE_PAYLOAD_THRESHOLD, OutOfMemory,
-    RootVisitor, StringExternalCell, StringInlineCell, StringSliceCell, string_inline_size,
+    CellHeader, CellKind, EPT_KIND_STRING, FLAG_EXTERNAL, FLAG_TWO_BYTE, Heap,
+    LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, StringExternalCell, StringInlineCell,
+    StringSliceCell, string_inline_size,
 };
 use ibex_value::{HeapPtr32, Value};
 use std::collections::HashMap;
@@ -89,15 +90,15 @@ pub fn find_u16_index_of(haystack: &[u16], needle: &[u16], from: usize) -> Optio
 /// (handles all 1-byte/2-byte combinations in UTF-16 code-unit offsets).
 ///
 /// # Safety
-/// Both `haystack` and `needle` must point to valid string cells inside `cage_base`.
+/// Both `haystack` and `needle` must point to valid string cells inside `heap`.
 pub unsafe fn heap_string_index_of(
-    cage_base: *const u8,
+    heap: &Heap,
     haystack: HeapPtr32,
     needle: HeapPtr32,
     from: usize,
 ) -> Option<usize> {
-    let (rh, tb_h, hlen_u32, _) = unsafe { string_parts(cage_base, haystack) };
-    let (rn, tb_n, nlen_u32, _) = unsafe { string_parts(cage_base, needle) };
+    let (rh, tb_h, hlen_u32, _) = unsafe { string_parts(heap, haystack) };
+    let (rn, tb_n, nlen_u32, _) = unsafe { string_parts(heap, needle) };
     let hlen = hlen_u32 as usize;
     let nlen = nlen_u32 as usize;
     let start = from.min(hlen);
@@ -168,9 +169,12 @@ pub unsafe fn heap_string_index_of(
 /// Read the raw payload slice, `is_two_byte`, `utf16_len`, and `hash` of any heap string cell.
 ///
 /// # Safety
-/// `ptr` must point to a valid `StringInline`, `StringExternal`, or `StringSlice` cell inside `cage_base`.
+/// `ptr` must point to a valid `StringInline`, `StringExternal`, or `StringSlice` cell inside `heap`.
+///
+/// @ref LLP 0015#t1b-external-pointer-table-ept — EPT-mediated external string resolution
 #[inline]
-pub unsafe fn string_parts<'a>(cage_base: *const u8, ptr: HeapPtr32) -> (&'a [u8], bool, u32, u32) {
+pub unsafe fn string_parts(heap: &Heap, ptr: HeapPtr32) -> (&[u8], bool, u32, u32) {
+    let cage_base = heap.cage_base() as *const u8;
     let p = unsafe { cage_base.add(ptr.raw() as usize) };
     let hdr = unsafe { *(p as *const CellHeader) };
     let is_two_byte = (hdr.flags() & FLAG_TWO_BYTE) != 0;
@@ -190,24 +194,43 @@ pub unsafe fn string_parts<'a>(cage_base: *const u8, ptr: HeapPtr32) -> (&'a [u8
             let s = unsafe { &*(p as *const StringSliceCell) };
             let pp = unsafe { cage_base.add(s.parent.raw() as usize) };
             let phdr = unsafe { *(pp as *const CellHeader) };
-            let parent_base = if phdr.kind() == Some(CellKind::StringInline) {
-                unsafe { pp.add(core::mem::size_of::<StringInlineCell>()) }
+            let raw = if phdr.kind() == Some(CellKind::StringInline) {
+                let pi = unsafe { &*(pp as *const StringInlineCell) };
+                let start = (s.byte_offset as usize).min(pi.byte_len as usize);
+                let end = start
+                    .saturating_add(s.byte_len as usize)
+                    .min(pi.byte_len as usize);
+                unsafe {
+                    core::slice::from_raw_parts(
+                        pp.add(core::mem::size_of::<StringInlineCell>() + start),
+                        end - start,
+                    )
+                }
             } else {
                 let pe = unsafe { &*(pp as *const StringExternalCell) };
-                pe.data_ptr
+                unsafe {
+                    heap.ept
+                        .resolve_subslice(
+                            pe.ept_handle,
+                            EPT_KIND_STRING,
+                            s.byte_offset as usize,
+                            s.byte_len as usize,
+                        )
+                        .unwrap_or(&[])
+                }
             };
-            let raw = unsafe {
-                core::slice::from_raw_parts(
-                    parent_base.add(s.byte_offset as usize),
-                    s.byte_len as usize,
-                )
-            };
-            (raw, is_two_byte, utf16_len, s.hash)
+            let max_units = if is_two_byte { raw.len() / 2 } else { raw.len() };
+            (raw, is_two_byte, utf16_len.min(max_units as u32), s.hash)
         }
         _ => {
             let s = unsafe { &*(p as *const StringExternalCell) };
-            let raw = unsafe { core::slice::from_raw_parts(s.data_ptr, s.byte_len as usize) };
-            (raw, is_two_byte, utf16_len, s.hash)
+            let raw = unsafe {
+                heap.ept
+                    .resolve_subslice(s.ept_handle, EPT_KIND_STRING, 0, s.byte_len as usize)
+                    .unwrap_or(&[])
+            };
+            let max_units = if is_two_byte { raw.len() / 2 } else { raw.len() };
+            (raw, is_two_byte, utf16_len.min(max_units as u32), s.hash)
         }
     }
 }
@@ -215,9 +238,9 @@ pub unsafe fn string_parts<'a>(cage_base: *const u8, ptr: HeapPtr32) -> (&'a [u8
 /// Append a heap string cell onto `out` without an intermediate allocation.
 ///
 /// # Safety
-/// `ptr` must point to a valid string cell inside `cage_base`.
-pub unsafe fn push_heap_string(out: &mut String, cage_base: *const u8, ptr: HeapPtr32) {
-    let (raw, is_two_byte, _, _) = unsafe { string_parts(cage_base, ptr) };
+/// `ptr` must point to a valid string cell inside `heap`.
+pub unsafe fn push_heap_string(out: &mut String, heap: &Heap, ptr: HeapPtr32) {
+    let (raw, is_two_byte, _, _) = unsafe { string_parts(heap, ptr) };
     if !is_two_byte {
         if is_all_ascii(raw) {
             out.push_str(unsafe { core::str::from_utf8_unchecked(raw) });
@@ -237,13 +260,13 @@ pub unsafe fn push_heap_string(out: &mut String, cage_base: *const u8, ptr: Heap
 /// Compare a heap string against a UTF-16 code-unit slice in JS lexicographical order.
 ///
 /// # Safety
-/// `a` must point to a valid string cell inside `cage_base`.
+/// `a` must point to a valid string cell inside `heap`.
 pub unsafe fn heap_string_cmp_units(
-    cage_base: *const u8,
+    heap: &Heap,
     a: HeapPtr32,
     units: &[u16],
 ) -> core::cmp::Ordering {
-    let (raw, two_byte, len, _) = unsafe { string_parts(cage_base, a) };
+    let (raw, two_byte, len, _) = unsafe { string_parts(heap, a) };
     let len = len as usize;
     for (i, &ub) in units.iter().enumerate().take(len) {
         let ua = if two_byte {
@@ -261,9 +284,9 @@ pub unsafe fn heap_string_cmp_units(
 /// Convert a heap string cell to an owned Rust `String`.
 ///
 /// # Safety
-/// `ptr` must point to a valid string cell inside `cage_base`.
-pub unsafe fn heap_string_to_rust(cage_base: *const u8, ptr: HeapPtr32) -> String {
-    let (raw, is_two_byte, _, _) = unsafe { string_parts(cage_base, ptr) };
+/// `ptr` must point to a valid string cell inside `heap`.
+pub unsafe fn heap_string_to_rust(heap: &Heap, ptr: HeapPtr32) -> String {
+    let (raw, is_two_byte, _, _) = unsafe { string_parts(heap, ptr) };
     if !is_two_byte {
         if is_all_ascii(raw) {
             // SAFETY: all bytes < 0x80 are valid UTF-8.
@@ -284,14 +307,14 @@ pub unsafe fn heap_string_to_rust(cage_base: *const u8, ptr: HeapPtr32) -> Strin
 /// Compare two heap strings for exact JS equality (`===`).
 ///
 /// # Safety
-/// Both `a` and `b` must point to valid string cells inside `cage_base`.
+/// Both `a` and `b` must point to valid string cells inside `heap`.
 #[inline]
-pub unsafe fn heap_strings_equal(cage_base: *const u8, a: HeapPtr32, b: HeapPtr32) -> bool {
+pub unsafe fn heap_strings_equal(heap: &Heap, a: HeapPtr32, b: HeapPtr32) -> bool {
     if a == b {
         return true;
     }
-    let (ra, tb_a, len_a, ha) = unsafe { string_parts(cage_base, a) };
-    let (rb, tb_b, len_b, hb) = unsafe { string_parts(cage_base, b) };
+    let (ra, tb_a, len_a, ha) = unsafe { string_parts(heap, a) };
+    let (rb, tb_b, len_b, hb) = unsafe { string_parts(heap, b) };
     if len_a != len_b {
         return false;
     }
@@ -309,17 +332,13 @@ pub unsafe fn heap_strings_equal(cage_base: *const u8, a: HeapPtr32, b: HeapPtr3
 /// Lexicographical UTF-16 code-unit ordering for JS `<` / `>` string comparisons.
 ///
 /// # Safety
-/// Both `a` and `b` must point to valid string cells inside `cage_base`.
-pub unsafe fn heap_strings_cmp(
-    cage_base: *const u8,
-    a: HeapPtr32,
-    b: HeapPtr32,
-) -> core::cmp::Ordering {
+/// Both `a` and `b` must point to valid string cells inside `heap`.
+pub unsafe fn heap_strings_cmp(heap: &Heap, a: HeapPtr32, b: HeapPtr32) -> core::cmp::Ordering {
     if a == b {
         return core::cmp::Ordering::Equal;
     }
-    let (ra, tb_a, len_a, _) = unsafe { string_parts(cage_base, a) };
-    let (rb, tb_b, len_b, _) = unsafe { string_parts(cage_base, b) };
+    let (ra, tb_a, len_a, _) = unsafe { string_parts(heap, a) };
+    let (rb, tb_b, len_b, _) = unsafe { string_parts(heap, b) };
     if !tb_a && !tb_b {
         return ra.cmp(rb);
     }
@@ -352,14 +371,16 @@ pub fn alloc_ascii_owned(
     if len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
         return alloc_ascii_string(heap, &bytes, roots);
     }
-    let (ext_id, data_ptr) = heap.alloc_external_gc(bytes.into_boxed_slice(), roots)?;
+    let (ext_id, ept_handle) =
+        heap.alloc_external_gc(bytes.into_boxed_slice(), EPT_KIND_STRING, roots)?;
     let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
     unsafe {
         let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
         (*cell).header = CellHeader::new(CellKind::StringExternal, FLAG_EXTERNAL, 0, len as u32);
         (*cell).hash = 0;
         (*cell).ext_id = ext_id;
-        (*cell).data_ptr = data_ptr;
+        (*cell).ept_handle = ept_handle;
+        (*cell).ept_pad = 0;
         (*cell).byte_len = len as u32;
         (*cell).pad = 0;
     }
@@ -391,8 +412,8 @@ pub fn alloc_ascii_string(
         }
         Ok(ptr)
     } else {
-        let (ext_id, data_ptr) =
-            heap.alloc_external_gc(bytes.to_vec().into_boxed_slice(), roots)?;
+        let (ext_id, ept_handle) =
+            heap.alloc_external_gc(bytes.to_vec().into_boxed_slice(), EPT_KIND_STRING, roots)?;
         let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
         unsafe {
             let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
@@ -400,7 +421,8 @@ pub fn alloc_ascii_string(
                 CellHeader::new(CellKind::StringExternal, FLAG_EXTERNAL, 0, len as u32);
             (*cell).hash = hash;
             (*cell).ext_id = ext_id;
-            (*cell).data_ptr = data_ptr;
+            (*cell).ept_handle = ept_handle;
+            (*cell).ept_pad = 0;
             (*cell).byte_len = len as u32;
             (*cell).pad = 0;
         }
@@ -452,7 +474,8 @@ pub fn alloc_utf16_raw_bytes(
         }
         Ok(ptr)
     } else {
-        let (ext_id, data_ptr) = heap.alloc_external_gc(raw_bytes.into_boxed_slice(), roots)?;
+        let (ext_id, ept_handle) =
+            heap.alloc_external_gc(raw_bytes.into_boxed_slice(), EPT_KIND_STRING, roots)?;
         let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
         unsafe {
             let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
@@ -464,7 +487,8 @@ pub fn alloc_utf16_raw_bytes(
             );
             (*cell).hash = hash;
             (*cell).ext_id = ext_id;
-            (*cell).data_ptr = data_ptr;
+            (*cell).ept_handle = ept_handle;
+            (*cell).ept_pad = 0;
             (*cell).byte_len = byte_len as u32;
             (*cell).pad = 0;
         }
@@ -635,8 +659,8 @@ pub unsafe fn value_to_bool(cage_base: *const u8, v: Value) -> bool {
     }
     if v.is_string() {
         let ptr = v.as_ptr().unwrap();
-        let (_, _, utf16_len, _) = unsafe { string_parts(cage_base, ptr) };
-        return utf16_len != 0;
+        let hdr = unsafe { *(cage_base.add(ptr.raw() as usize) as *const CellHeader) };
+        return hdr.extra != 0;
     }
     if v.is_bigint() {
         let ptr = v.as_ptr().unwrap();
@@ -1105,23 +1129,23 @@ mod tests {
         let n_ascii_in_u16 = vm.alloc_str("needle").unwrap();
         let r_nau = vm.push_root(Value::from_string(n_ascii_in_u16));
 
-        let base = vm.heap.cage_base();
+        let heap = &vm.heap;
         let p = |idx| vm.root_at(idx).as_ptr().unwrap();
         unsafe {
-            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_ns), 0), Some(61));
-            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_ns), 62), None);
-            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_nm), 0), Some(62));
-            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_ne), 5), Some(5));
-            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_ne), 999), Some(73));
-            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_nmiss), 0), None);
+            assert_eq!(heap_string_index_of(heap, p(r_ha), p(r_ns), 0), Some(61));
+            assert_eq!(heap_string_index_of(heap, p(r_ha), p(r_ns), 62), None);
+            assert_eq!(heap_string_index_of(heap, p(r_ha), p(r_nm), 0), Some(62));
+            assert_eq!(heap_string_index_of(heap, p(r_ha), p(r_ne), 5), Some(5));
+            assert_eq!(heap_string_index_of(heap, p(r_ha), p(r_ne), 999), Some(73));
+            assert_eq!(heap_string_index_of(heap, p(r_ha), p(r_nmiss), 0), None);
             // 1-byte haystack, 2-byte non-Latin1 needle -> None
-            assert_eq!(heap_string_index_of(base, p(r_ha), p(r_nu), 0), None);
+            assert_eq!(heap_string_index_of(heap, p(r_ha), p(r_nu), 0), None);
             // 2-byte haystack, 2-byte needle (multi & single)
-            assert_eq!(heap_string_index_of(base, p(r_hu), p(r_nu), 0), Some(23));
-            assert_eq!(heap_string_index_of(base, p(r_hu), p(r_nus), 0), Some(25));
-            assert_eq!(heap_string_index_of(base, p(r_hu), p(r_nu), 24), None);
+            assert_eq!(heap_string_index_of(heap, p(r_hu), p(r_nu), 0), Some(23));
+            assert_eq!(heap_string_index_of(heap, p(r_hu), p(r_nus), 0), Some(25));
+            assert_eq!(heap_string_index_of(heap, p(r_hu), p(r_nu), 24), None);
             // 2-byte haystack, 1-byte ASCII needle
-            assert_eq!(heap_string_index_of(base, p(r_hu), p(r_nau), 0), Some(38));
+            assert_eq!(heap_string_index_of(heap, p(r_hu), p(r_nau), 0), Some(38));
         }
         vm.pop_roots(r_ha);
     }

@@ -380,7 +380,7 @@ impl Inspector<'_> {
             return self.paint(YELLOW, &s);
         }
         if v.is_string() {
-            let raw = unsafe { heap_string_to_rust(self.vm.heap.cage_base(), v.as_ptr().unwrap()) };
+            let raw = unsafe { heap_string_to_rust(&self.vm.heap, v.as_ptr().unwrap()) };
             let clipped = if raw.len() > self.opts.max_string_len {
                 let mut end = self.opts.max_string_len;
                 while end > 0 && !raw.is_char_boundary(end) {
@@ -467,7 +467,7 @@ impl Inspector<'_> {
             (nf.name_str, nf.header.extra)
         };
         let name = if !name_ptr.is_null() {
-            unsafe { heap_string_to_rust(self.vm.heap.cage_base(), name_ptr) }
+            unsafe { heap_string_to_rust(&self.vm.heap, name_ptr) }
         } else {
             String::new()
         };
@@ -492,7 +492,7 @@ impl Inspector<'_> {
             let c = &*(self.vm.heap.ptr_to_raw(ptr) as *const RegExpCell);
             (c.source, c.flags)
         };
-        let s = unsafe { heap_string_to_rust(self.vm.heap.cage_base(), src_ptr) };
+        let s = unsafe { heap_string_to_rust(&self.vm.heap, src_ptr) };
         let rendered = format!("/{}/{}", s, crate::regexp::flags_to_string(flags));
         self.paint(RED, &rendered)
     }
@@ -677,11 +677,15 @@ impl Inspector<'_> {
         for i in 0..show {
             match kind_raw {
                 9 => {
-                    let v = unsafe { core::ptr::read_unaligned((ta.data_ptr as *const i64).add(i)) };
+                    let v = crate::typed_array::ta_resolve_bytes(self.vm, ta, i * 8, 8)
+                        .map(|p| unsafe { core::ptr::read_unaligned(p as *const i64) })
+                        .unwrap_or(0);
                     items.push(self.paint(YELLOW, &format!("{v}n")));
                 }
                 10 => {
-                    let v = unsafe { core::ptr::read_unaligned((ta.data_ptr as *const u64).add(i)) };
+                    let v = crate::typed_array::ta_resolve_bytes(self.vm, ta, i * 8, 8)
+                        .map(|p| unsafe { core::ptr::read_unaligned(p as *const u64) })
+                        .unwrap_or(0);
                     items.push(self.paint(YELLOW, &format!("{v}n")));
                 }
                 _ => {
@@ -731,7 +735,7 @@ impl Inspector<'_> {
             && stack_val.is_string()
         {
             let s = unsafe {
-                heap_string_to_rust(self.vm.heap.cage_base(), stack_val.as_ptr().unwrap())
+                heap_string_to_rust(&self.vm.heap, stack_val.as_ptr().unwrap())
             };
             if !s.is_empty() {
                 return s;
@@ -856,7 +860,7 @@ impl Inspector<'_> {
                         (*(self.vm.heap.ptr_to_raw(cptr) as *const NativeFnCell)).name_str
                     };
                     if !np.is_null() {
-                        unsafe { heap_string_to_rust(self.vm.heap.cage_base(), np) }
+                        unsafe { heap_string_to_rust(&self.vm.heap, np) }
                     } else {
                         String::new()
                     }

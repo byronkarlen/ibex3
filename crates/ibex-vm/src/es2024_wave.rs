@@ -435,7 +435,7 @@ fn to_bigint_val(vm: &mut Vm, v: Value) -> Result<BigIntVal, Value> {
         return Ok(BigIntVal::from_i64(if b { 1 } else { 0 }));
     }
     if prim.is_string() {
-        let s = unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), prim.as_ptr().unwrap()) };
+        let s = unsafe { crate::string::heap_string_to_rust(&vm.heap, prim.as_ptr().unwrap()) };
         return BigIntVal::parse_str(&s).map_err(|e| vm.make_syntax_error(&e));
     }
     Err(vm.make_type_error("Cannot convert value to a BigInt"))
@@ -767,7 +767,7 @@ fn builtin_string_well_formed(vm: &mut Vm, this: Value, to_well: bool) -> Result
         Value::from_string(p)
     };
     let ptr = str_val.as_ptr().unwrap();
-    let (raw, is_two_byte, utf16_len, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+    let (raw, is_two_byte, utf16_len, _) = unsafe { string_parts(&vm.heap, ptr) };
     if !is_two_byte {
         return Ok(if to_well { str_val } else { Value::TRUE });
     }
@@ -1011,7 +1011,7 @@ fn builtin_ab_byte_length_getter(vm: &mut Vm, this: Value) -> Result<Value, Valu
         return Err(vm.make_type_error("ArrayBuffer.prototype.byteLength requires an ArrayBuffer"));
     }
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayBufferCell) };
-    if ab.data_ptr.is_null() && hdr.extra > 0 {
+    if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) && hdr.extra > 0 {
         return Ok(Value::from_f64(0.0));
     }
     Ok(Value::from_f64(hdr.extra as f64))
@@ -1043,7 +1043,7 @@ fn builtin_regexp_source_getter(vm: &mut Vm, this: Value) -> Result<Value, Value
         return Err(vm.make_type_error("RegExp.prototype.source requires a RegExp"));
     }
     let src_ptr = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).source };
-    let s = unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), src_ptr) };
+    let s = unsafe { crate::string::heap_string_to_rust(&vm.heap, src_ptr) };
     let out = if s.is_empty() { "(?:)".to_string() } else { s };
     let p = vm.alloc_str(&out).map_err(|_| vm.make_range_error("oom"))?;
     Ok(Value::from_string(p))
@@ -1153,7 +1153,7 @@ fn builtin_date_to_primitive(vm: &mut Vm, this: Value, hint: Value) -> Result<Va
     if !hint.is_string() {
         return Err(vm.make_type_error("Invalid hint for Date.prototype[Symbol.toPrimitive]"));
     }
-    let s = unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), hint.as_ptr().unwrap()) };
+    let s = unsafe { crate::string::heap_string_to_rust(&vm.heap, hint.as_ptr().unwrap()) };
     let order = match s.as_str() {
         "string" | "default" => [vm.wk.to_string, vm.wk.value_of],
         "number" => [vm.wk.value_of, vm.wk.to_string],

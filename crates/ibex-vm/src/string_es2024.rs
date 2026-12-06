@@ -137,7 +137,7 @@ pub fn value_to_utf16_units(vm: &mut Vm, v: Value) -> Result<Vec<u16>, Value> {
     if v.is_string() {
         let ptr = v.as_ptr().unwrap();
         let (raw, is_two_byte, utf16_len, _) =
-            unsafe { crate::string::string_parts(vm.heap.cage_base(), ptr) };
+            unsafe { crate::string::string_parts(&vm.heap, ptr) };
         let len = utf16_len as usize;
         let mut out = Vec::with_capacity(len);
         if is_two_byte {
@@ -203,7 +203,7 @@ pub fn builtin_string_index_of(
         };
         let idx = unsafe {
             crate::string::heap_string_index_of(
-                vm.heap.cage_base(),
+                &vm.heap,
                 this_val.as_ptr().unwrap(),
                 arg0.as_ptr().unwrap(),
                 from,
@@ -255,7 +255,7 @@ pub fn builtin_string_includes(
         };
         let hit = unsafe {
             crate::string::heap_string_index_of(
-                vm.heap.cage_base(),
+                &vm.heap,
                 this_val.as_ptr().unwrap(),
                 arg0.as_ptr().unwrap(),
                 from,

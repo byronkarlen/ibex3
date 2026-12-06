@@ -690,7 +690,8 @@ pub fn alloc_bigint(vm: &mut Vm, val: &BigIntVal) -> Result<Value, OutOfMemory> 
             let cell = vm.heap.ptr_to_raw(ptr) as *mut BigIntCell;
             (*cell).header = CellHeader::new(CellKind::BigInt, 0, 0, 0);
             (*cell).inline_i64 = i;
-            (*cell).data_ptr = core::ptr::null();
+            (*cell).ept_handle = 0;
+            (*cell).ept_pad = 0;
         }
         return Ok(Value::from_bigint(ptr));
     }
@@ -698,7 +699,8 @@ pub fn alloc_bigint(vm: &mut Vm, val: &BigIntVal) -> Result<Value, OutOfMemory> 
     for &w in &val.limbs {
         bytes.extend_from_slice(&w.to_le_bytes());
     }
-    let (ext_id, data_ptr) = vm.alloc_external_gc(bytes.into_boxed_slice())?;
+    let (ext_id, ept_handle) =
+        vm.alloc_external_gc(bytes.into_boxed_slice(), ibex_heap::EPT_KIND_BIGINT)?;
     let ptr = vm.alloc_gc(core::mem::size_of::<BigIntCell>())?;
     let sign_bit = if val.neg { 0x8000_0000u32 } else { 0u32 };
     let extra = sign_bit | (val.limbs.len() as u32 & 0x7FFF_FFFF);
@@ -706,7 +708,8 @@ pub fn alloc_bigint(vm: &mut Vm, val: &BigIntVal) -> Result<Value, OutOfMemory> 
         let cell = vm.heap.ptr_to_raw(ptr) as *mut BigIntCell;
         (*cell).header = CellHeader::new(CellKind::BigInt, FLAG_EXTERNAL, 1, extra);
         (*cell).inline_i64 = ext_id as i64;
-        (*cell).data_ptr = data_ptr;
+        (*cell).ept_handle = ept_handle;
+        (*cell).ept_pad = 0;
     }
     Ok(Value::from_bigint(ptr))
 }
@@ -720,8 +723,12 @@ pub fn read_bigint(vm: &Vm, ptr: HeapPtr32) -> BigIntVal {
         }
         let neg = (cell.header.extra & 0x8000_0000) != 0;
         let n = (cell.header.extra & 0x7FFF_FFFF) as usize;
-        let raw = core::slice::from_raw_parts(cell.data_ptr, n * 4);
-        let mut limbs = Vec::with_capacity(n);
+        let raw = vm
+            .heap
+            .ept
+            .resolve_subslice(cell.ept_handle, ibex_heap::EPT_KIND_BIGINT, 0, n.saturating_mul(4))
+            .unwrap_or(&[]);
+        let mut limbs = Vec::with_capacity(raw.len() / 4);
         for &chunk in raw.as_chunks::<4>().0 {
             limbs.push(u32::from_le_bytes(chunk));
         }

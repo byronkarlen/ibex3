@@ -325,8 +325,12 @@ fn ta_copy_within(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value,
     let count = end.saturating_sub(from).min(len.saturating_sub(to));
     if count > 0 && from != to {
         let es = typed_array_elem_size(kind);
-        unsafe {
-            core::ptr::copy(ta.data_ptr.add(from * es), ta.data_ptr.add(to * es), count * es);
+        let max_end = (from.max(to) + count) * es;
+        if let Some(base_ptr) = crate::typed_array::ta_resolve_bytes(scope.vm_ref(), ta, 0, max_end)
+        {
+            unsafe {
+                core::ptr::copy(base_ptr.add(from * es), base_ptr.add(to * es), count * es);
+            }
         }
     }
     Ok(scope.get(h_this))
@@ -391,7 +395,10 @@ pub(crate) fn sort_bigint_typed_array(
         let eff = len.min(typed_array_effective_len(vm, ta));
         let mut v = Vec::with_capacity(eff);
         for i in 0..eff {
-            v.push(unsafe { core::ptr::read_unaligned((ta.data_ptr as *const u64).add(i)) });
+            let u = crate::typed_array::ta_resolve_bytes(vm, ta, i * 8, 8)
+                .map(|p| unsafe { core::ptr::read_unaligned(p as *const u64) })
+                .unwrap_or(0);
+            v.push(u);
         }
         v
     };
@@ -465,7 +472,9 @@ pub(crate) fn sort_bigint_typed_array(
     if !is_typed_array_detached(scope.vm_ref(), ta) {
         let eff = vals.len().min(typed_array_effective_len(scope.vm_ref(), ta));
         for (i, &u) in vals.iter().take(eff).enumerate() {
-            unsafe { core::ptr::write_unaligned((ta.data_ptr as *mut u64).add(i), u) };
+            if let Some(p) = crate::typed_array::ta_resolve_bytes(scope.vm_ref(), ta, i * 8, 8) {
+                unsafe { core::ptr::write_unaligned(p as *mut u64, u) };
+            }
         }
     }
     Ok(live_dst)
@@ -794,4 +803,132 @@ fn ta_reduce(
     let res = vm.root_at(r_acc);
     vm.pop_roots(saved);
     Ok(res)
+}
+
+pub const AB_OP_DETACHED: u32 = 1;
+pub const AB_OP_RESIZABLE: u32 = 2;
+pub const AB_OP_MAX_BYTE_LENGTH: u32 = 3;
+pub const AB_OP_RESIZE: u32 = 4;
+pub const AB_OP_TRANSFER: u32 = 5;
+pub const AB_OP_TRANSFER_FIXED: u32 = 6;
+
+/// Dispatch ES2024 `ArrayBuffer.prototype.{detached,resizable,maxByteLength,resize,transfer,transferToFixedLength}`.
+pub fn builtin_array_buffer_proto_op(
+    vm: &mut Vm,
+    op: u32,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    use crate::typed_array::{
+        alloc_array_buffer, alloc_resizable_array_buffer, array_buffer_max_byte_len,
+        is_array_buffer_resizable, parse_ta_index,
+    };
+    use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, EPT_KIND_BUFFER};
+
+    let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
+        return Err(vm.make_type_error("Method called on non-ArrayBuffer"));
+    };
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::ArrayBuffer) {
+        return Err(vm.make_type_error("Method called on non-ArrayBuffer"));
+    }
+    let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
+    let detached = !vm.heap.ept.is_live(ab.ept_handle, EPT_KIND_BUFFER);
+    match op {
+        AB_OP_DETACHED => Ok(Value::from_bool(detached)),
+        AB_OP_RESIZABLE => Ok(Value::from_bool(is_array_buffer_resizable(ab))),
+        AB_OP_MAX_BYTE_LENGTH => Ok(Value::from_f64(array_buffer_max_byte_len(ab) as f64)),
+        AB_OP_RESIZE => {
+            if !is_array_buffer_resizable(ab) {
+                return Err(vm.make_type_error("ArrayBuffer is not resizable"));
+            }
+            let saved = vm.push_root(this_val);
+            let new_len = parse_ta_index(
+                vm,
+                args.first().copied().unwrap_or(Value::UNDEFINED),
+                "Invalid ArrayBuffer resize length",
+            )
+            .inspect_err(|_| vm.pop_roots(saved))?;
+            let p_live = vm.root_at(saved).as_ptr().unwrap();
+            vm.pop_roots(saved);
+            let ab_mut = unsafe { &mut *(vm.heap.ptr_to_raw(p_live) as *mut ArrayBufferCell) };
+            let Some((ab_dp, ab_ept_len)) = vm.heap.ept.resolve(ab_mut.ept_handle, EPT_KIND_BUFFER)
+            else {
+                return Err(vm.make_type_error("Cannot resize a detached ArrayBuffer"));
+            };
+            let max_len = ab_mut.pad as usize;
+            if new_len > max_len {
+                return Err(vm.make_range_error("ArrayBuffer resize length exceeds maxByteLength"));
+            }
+            let old_len = (ab_mut.header.extra as usize).min(ab_ept_len);
+            if new_len < old_len {
+                unsafe {
+                    core::ptr::write_bytes(ab_dp.add(new_len), 0, old_len - new_len);
+                }
+            }
+            ab_mut.header.extra = new_len as u32;
+            Ok(Value::UNDEFINED)
+        }
+        AB_OP_TRANSFER | AB_OP_TRANSFER_FIXED => {
+            let preserve_resizable = op == AB_OP_TRANSFER;
+            let saved = vm.push_root(this_val);
+            let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let new_len_opt = if arg0.is_undefined() {
+                None
+            } else {
+                Some(
+                    parse_ta_index(vm, arg0, "Invalid ArrayBuffer transfer length")
+                        .inspect_err(|_| vm.pop_roots(saved))?,
+                )
+            };
+            let p_live = vm.root_at(saved).as_ptr().unwrap();
+            let (is_det, old_len, was_resiz, old_max) = unsafe {
+                let c = &*(vm.heap.ptr_to_raw(p_live) as *const ArrayBufferCell);
+                (
+                    !vm.heap.ept.is_live(c.ept_handle, EPT_KIND_BUFFER),
+                    c.header.extra as usize,
+                    is_array_buffer_resizable(c),
+                    c.pad as usize,
+                )
+            };
+            if is_det {
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error("Cannot transfer a detached ArrayBuffer"));
+            }
+            let new_len = new_len_opt.unwrap_or(old_len);
+            let new_ab = if preserve_resizable && was_resiz {
+                if new_len > old_max {
+                    vm.pop_roots(saved);
+                    return Err(vm.make_range_error("Transfer byte length exceeds maxByteLength"));
+                }
+                alloc_resizable_array_buffer(vm, new_len, old_max)
+            } else {
+                alloc_array_buffer(vm, new_len)
+            }
+            .map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("Out of memory")
+            })?;
+            let src_ptr = vm.root_at(saved).as_ptr().unwrap();
+            vm.pop_roots(saved);
+            let copy_len = old_len.min(new_len);
+            if copy_len > 0 {
+                unsafe {
+                    let src_ab = &*(vm.heap.ptr_to_raw(src_ptr) as *const ArrayBufferCell);
+                    let dst_ab = &*(vm.heap.ptr_to_raw(new_ab) as *const ArrayBufferCell);
+                    if let (Some((sdp, slen)), Some((ddp, dlen))) = (
+                        vm.heap.ept.resolve(src_ab.ept_handle, EPT_KIND_BUFFER),
+                        vm.heap.ept.resolve(dst_ab.ept_handle, EPT_KIND_BUFFER),
+                    ) && copy_len <= slen
+                        && copy_len <= dlen
+                    {
+                        core::ptr::copy_nonoverlapping(sdp, ddp, copy_len);
+                    }
+                }
+            }
+            let _ = vm.detach_array_buffer(Value::from_object(src_ptr));
+            Ok(Value::from_object(new_ab))
+        }
+        _ => Ok(Value::UNDEFINED),
+    }
 }

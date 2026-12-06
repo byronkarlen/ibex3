@@ -136,7 +136,7 @@ pub fn to_number(vm: &mut Vm, val: Value) -> Result<f64, Value> {
         return Ok(if b { 1.0 } else { 0.0 });
     }
     if val.is_string() {
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), val.as_ptr().unwrap()) };
+        let s = unsafe { heap_string_to_rust(&vm.heap, val.as_ptr().unwrap()) };
         return Ok(js_str_to_f64(&s));
     }
     if val.is_symbol() {
@@ -397,7 +397,7 @@ pub fn js_relational_cmp(vm: &mut Vm, a: Value, b: Value, op: RelOp) -> Result<b
     if pa_live.is_string() && pb_live.is_string() {
         let ord = unsafe {
             heap_strings_cmp(
-                vm.heap.cage_base(),
+                &vm.heap,
                 pa_live.as_ptr().unwrap(),
                 pb_live.as_ptr().unwrap(),
             )
@@ -407,12 +407,12 @@ pub fn js_relational_cmp(vm: &mut Vm, a: Value, b: Value, op: RelOp) -> Result<b
     }
     if pa_live.is_bigint() && pb_live.is_string() {
         let ba = read_bigint(vm, pa_live.as_ptr().unwrap());
-        let sb = unsafe { heap_string_to_rust(vm.heap.cage_base(), pb_live.as_ptr().unwrap()) };
+        let sb = unsafe { heap_string_to_rust(&vm.heap, pb_live.as_ptr().unwrap()) };
         vm.pop_roots(saved);
         return Ok(parse_js_string_to_bigint(&sb).is_some_and(|bb| apply_rel_ord(Some(ba.cmp(&bb)), op)));
     }
     if pa_live.is_string() && pb_live.is_bigint() {
-        let sa = unsafe { heap_string_to_rust(vm.heap.cage_base(), pa_live.as_ptr().unwrap()) };
+        let sa = unsafe { heap_string_to_rust(&vm.heap, pa_live.as_ptr().unwrap()) };
         let bb = read_bigint(vm, pb_live.as_ptr().unwrap());
         vm.pop_roots(saved);
         return Ok(parse_js_string_to_bigint(&sa).is_some_and(|ba| apply_rel_ord(Some(ba.cmp(&bb)), op)));
@@ -486,11 +486,11 @@ pub fn js_abstract_eq_eval(vm: &mut Vm, mut a: Value, mut b: Value) -> Result<bo
         }
         if a.is_bigint() && b.is_string() {
             let ba = read_bigint(vm, a.as_ptr().unwrap());
-            let sb = unsafe { heap_string_to_rust(vm.heap.cage_base(), b.as_ptr().unwrap()) };
+            let sb = unsafe { heap_string_to_rust(&vm.heap, b.as_ptr().unwrap()) };
             return Ok(parse_js_string_to_bigint(&sb).is_some_and(|bb| ba == bb));
         }
         if a.is_string() && b.is_bigint() {
-            let sa = unsafe { heap_string_to_rust(vm.heap.cage_base(), a.as_ptr().unwrap()) };
+            let sa = unsafe { heap_string_to_rust(&vm.heap, a.as_ptr().unwrap()) };
             let bb = read_bigint(vm, b.as_ptr().unwrap());
             return Ok(parse_js_string_to_bigint(&sa).is_some_and(|ba| ba == bb));
         }
@@ -574,7 +574,7 @@ fn try_concat_str_i32_fast(
     }
     let sp = str_v.as_ptr()?;
     let (s_len, tb) = unsafe {
-        let (r, tb, _, _) = crate::string::string_parts(vm.heap.cage_base(), sp);
+        let (r, tb, _, _) = crate::string::string_parts(&vm.heap, sp);
         (r.len(), tb)
     };
     if tb {
@@ -597,8 +597,7 @@ fn try_concat_str_i32_fast(
     let s_live = vm.root_at(r).as_ptr().unwrap();
     vm.pop_roots(r);
     unsafe {
-        let cage = vm.heap.cage_base();
-        let (s_raw, _, _, _) = crate::string::string_parts(cage, s_live);
+        let (s_raw, _, _, _) = crate::string::string_parts(&vm.heap, s_live);
         let dst = vm.heap.ptr_to_raw(out_ptr);
         let cell = dst as *mut ibex_heap::StringInlineCell;
         (*cell).header = ibex_heap::CellHeader::new(ibex_heap::CellKind::StringInline, 0, 0, total as u32);

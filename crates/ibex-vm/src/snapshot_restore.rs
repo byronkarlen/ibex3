@@ -399,7 +399,7 @@ pub fn restore_snapshot_with_caps(
     for ptr in regexp_ptrs {
         let (src, flags) = unsafe {
             let c = &*(vm.heap.ptr_to_raw(ptr) as *const RegExpCell);
-            (heap_string_to_rust(vm.heap.cage_base(), c.source), c.flags)
+            (heap_string_to_rust(&vm.heap, c.source), c.flags)
         };
         let (compiled_id, _) = vm
             .regexps

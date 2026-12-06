@@ -231,8 +231,10 @@ pub struct StringInlineCell {
 pub struct StringExternalCell {
     pub header: CellHeader, // flags & (FLAG_TWO_BYTE | FLAG_EXTERNAL | FLAG_HOST_ARENA), extra = utf16 code units
     pub hash: u32,
-    pub ext_id: u32, // index into external payload list or HostArena id
-    pub data_ptr: *const u8,
+    pub ext_id: u32, // index into external payload list or 0 for HostArena
+    /// Kernel-owned External Pointer Table handle (`LLP 0015` `T1b`; never a raw native pointer).
+    pub ept_handle: u32,
+    pub ept_pad: u32,
     pub byte_len: u32,
     pub pad: u32,
 }
@@ -277,7 +279,9 @@ pub struct ArrayBufferCell {
     pub header: CellHeader, // flags & (FLAG_EXTERNAL | FLAG_COW), extra = byte_len
     pub ext_id: u32,
     pub proto: HeapPtr32,
-    pub data_ptr: *mut u8,
+    /// Kernel-owned External Pointer Table handle (`LLP 0015` `T1b`; 0 = detached).
+    pub ept_handle: u32,
+    pub ept_pad: u32,
     pub props: HeapPtr32,
     pub pad: u32,
 }
@@ -289,7 +293,9 @@ pub struct TypedArrayCell {
     pub byte_offset: u32,
     pub byte_len: u32,
     pub proto: HeapPtr32,
-    pub data_ptr: *mut u8,
+    /// Cached EPT handle copied from `buffer` (`LLP 0015` `T1b`; 0 = detached).
+    pub ept_handle: u32,
+    pub ept_pad: u32,
     pub props: HeapPtr32,
     pub pad: u32,
 }
@@ -301,7 +307,9 @@ pub struct TypedArrayCell {
 pub struct BigIntCell {
     pub header: CellHeader, // aux = 0 (inline i64) or 1 (external limbs), extra = sign_neg (bit31) | limb_count
     pub inline_i64: i64,    // holds inline i64 when aux==0, or ext_id in low 32 bits when aux==1
-    pub data_ptr: *const u8,
+    /// Kernel-owned External Pointer Table handle for external limbs (`LLP 0015` `T1b`; 0 = inline).
+    pub ept_handle: u32,
+    pub ept_pad: u32,
 }
 
 /// ES Promise cell (`aux`: 0=Pending, 1=Fulfilled, 2=Rejected).

@@ -1038,10 +1038,10 @@ globalThis.viewB = new Uint8Array(globalThis.sharedBuf, 16384, 16384);
 
     // Add second ArrayBuffer wrapper sharing the same ExternalPayload ext_id (zero double-counting).
     let shared_ab_ptr = vm.get_global("sharedBuf").as_ptr().unwrap();
-    let (ext_id, ext_data_ptr) = unsafe {
+    let (ext_id, ext_ept_handle) = unsafe {
         let ab = &*(vm.heap.ptr_to_raw(shared_ab_ptr) as *const ArrayBufferCell);
         assert_ne!(ab.header.flags() & FLAG_EXTERNAL, 0);
-        (ab.ext_id, ab.data_ptr)
+        (ab.ext_id, ab.ept_handle)
     };
     let alias_ab = vm.alloc_gc(core::mem::size_of::<ArrayBufferCell>()).unwrap();
     unsafe {
@@ -1049,7 +1049,8 @@ globalThis.viewB = new Uint8Array(globalThis.sharedBuf, 16384, 16384);
         (*ab).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 32768);
         (*ab).ext_id = ext_id;
         (*ab).pad = 0;
-        (*ab).data_ptr = ext_data_ptr;
+        (*ab).ept_handle = ext_ept_handle;
+        (*ab).ept_pad = 0;
     }
     vm.set_global("sharedBufAlias", Value::from_object(alias_ab))
         .unwrap();
@@ -1168,26 +1169,46 @@ fn heapsnapshot_host_arena_slab_vs_borrowed_and_post_promotion_accounting() {
     //    FLAG_HOST_ARENA string (1024B owned outside Heap.host_arena, like `intern_borrowed_ascii`).
     let slab_payload = vec![b's'; 4096];
     let borrowed_payload = vec![b'b'; 1024];
-    let (ptr1, len1) = vm.heap.begin_host_arena().push_slice(&slab_payload);
-    let (ptr2, len2) = vm.heap.begin_host_arena().push_slice(&slab_payload);
+    let (h1, len1) = vm.heap.host_arena_push_slice(&slab_payload).unwrap();
+    let (h2, len2) = vm.heap.host_arena_push_slice(&slab_payload).unwrap();
     assert_eq!(vm.heap.host_arena_bytes(), 8192);
 
-    let alloc_ext_str = |vm: &mut Vm, p: *const u8, len: usize, global_name: &str| {
+    let alloc_ext_str = |vm: &mut Vm, h: u32, len: usize, global_name: &str| {
         let s = vm.alloc_gc(core::mem::size_of::<StringExternalCell>()).unwrap();
         unsafe {
             let c = vm.heap.ptr_to_raw(s) as *mut StringExternalCell;
             (*c).header = CellHeader::new(CellKind::StringExternal, FLAG_HOST_ARENA, 0, len as u32);
             (*c).hash = 0;
             (*c).ext_id = 0;
-            (*c).data_ptr = p;
+            (*c).ept_handle = h;
+            (*c).ept_pad = 0;
             (*c).byte_len = len as u32;
             (*c).pad = 0;
         }
         vm.set_global(global_name, Value::from_string(s)).unwrap();
     };
-    alloc_ext_str(&mut vm, ptr1, len1, "slabStr1");
-    alloc_ext_str(&mut vm, ptr2, len2, "slabStr2");
-    alloc_ext_str(&mut vm, borrowed_payload.as_ptr(), borrowed_payload.len(), "borrowedStr");
+    alloc_ext_str(&mut vm, h1, len1, "slabStr1");
+    alloc_ext_str(&mut vm, h2, len2, "slabStr2");
+    {
+        let s = vm.alloc_gc(core::mem::size_of::<StringExternalCell>()).unwrap();
+        let h_borrowed = unsafe { vm.heap.register_borrowed_arena_string(&borrowed_payload) };
+        unsafe {
+            let c = vm.heap.ptr_to_raw(s) as *mut StringExternalCell;
+            (*c).header = CellHeader::new(
+                CellKind::StringExternal,
+                FLAG_HOST_ARENA,
+                0,
+                borrowed_payload.len() as u32,
+            );
+            (*c).hash = 0;
+            (*c).ext_id = 0;
+            (*c).ept_handle = h_borrowed;
+            (*c).ept_pad = 0;
+            (*c).byte_len = borrowed_payload.len() as u32;
+            (*c).pad = 0;
+        }
+        vm.set_global("borrowedStr", Value::from_string(s)).unwrap();
+    }
 
     // 2. Non-compacting snapshot (`collect_first: false`):
     //    - Slab strings point to `HostArena` (self_size == 8192) with cell self_size == 32

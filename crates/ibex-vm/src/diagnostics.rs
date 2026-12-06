@@ -190,7 +190,7 @@ fn read_inert_str_prop(vm: &Vm, val: Value, key: &str, max_len: usize) -> Option
     if code_units > max_len.saturating_mul(2) + 64 {
         return Some(format!("[String length={code_units} truncated]"));
     }
-    let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), ptr) };
+    let s = unsafe { heap_string_to_rust(&vm.heap, ptr) };
     if s.len() > max_len {
         let mut cut = max_len;
         while cut > 0 && !s.is_char_boundary(cut) {

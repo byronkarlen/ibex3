@@ -33,7 +33,7 @@ fn mix32(mut x: u32) -> u32 {
 pub fn hash_collection_key(vm: &Vm, key: Value) -> Option<u32> {
     if key.is_string() {
         let ptr = key.as_ptr().unwrap();
-        let (raw, is_two_byte, _, cached_hash) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+        let (raw, is_two_byte, _, cached_hash) = unsafe { string_parts(&vm.heap, ptr) };
         if !is_two_byte {
             let h = if cached_hash != 0 {
                 cached_hash

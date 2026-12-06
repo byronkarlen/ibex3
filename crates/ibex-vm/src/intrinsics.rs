@@ -1157,7 +1157,7 @@ pub(crate) fn dispatch_proto_misc(
             let a_name = vm.wk.name;
             let nv = crate::object::get_prop_by_atom(vm, this_val, a_name);
             let name = if nv.is_string() {
-                let raw = unsafe { crate::string::heap_string_to_rust(vm.heap.cage_base(), nv.as_ptr().unwrap()) };
+                let raw = unsafe { crate::string::heap_string_to_rust(&vm.heap, nv.as_ptr().unwrap()) };
                 if raw == "<anonymous>" || raw == "<arrow>" || raw == "<class>" || raw.starts_with('#') {
                     String::new()
                 } else {

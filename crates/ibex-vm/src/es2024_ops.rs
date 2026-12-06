@@ -228,7 +228,7 @@ pub fn box_primitive(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     }
     if prim_live.is_string() {
         let (_, _, len, _) = unsafe {
-            crate::string::string_parts(vm.heap.cage_base(), prim_live.as_ptr().unwrap())
+            crate::string::string_parts(&vm.heap, prim_live.as_ptr().unwrap())
         };
         let obj_ptr = vm.root_at(r_obj).as_ptr().unwrap();
         let _ = crate::es2024_wave::def_attrs_oom(
@@ -268,7 +268,7 @@ pub(crate) fn boxed_string_indices(
 ) -> Option<(HeapPtr32, std::ops::Range<u64>)> {
     let prim = unbox_primitive(vm, obj)?;
     let string = prim.as_ptr().filter(|_| prim.is_string())?;
-    let (_, _, len, _) = unsafe { crate::string::string_parts(vm.heap.cage_base(), string) };
+    let (_, _, len, _) = unsafe { crate::string::string_parts(&vm.heap, string) };
     Some((string, 0..u64::from(len)))
 }
 
@@ -515,14 +515,14 @@ pub fn builtin_object_keys_proxy(vm: &mut Vm, proxy_val: Value, mode: u8) -> Res
             0 => k_live,
             1 => {
                 let name =
-                    unsafe { heap_string_to_rust(vm.heap.cage_base(), k_live.as_ptr().unwrap()) };
+                    unsafe { heap_string_to_rust(&vm.heap, k_live.as_ptr().unwrap()) };
                 let atom = vm.roots.atoms.intern(&name);
                 get_prop_result(vm, vm.root_at(saved), atom, None)
                     .inspect_err(|_| vm.pop_roots(saved))?
             }
             _ => {
                 let name =
-                    unsafe { heap_string_to_rust(vm.heap.cage_base(), k_live.as_ptr().unwrap()) };
+                    unsafe { heap_string_to_rust(&vm.heap, k_live.as_ptr().unwrap()) };
                 let atom = vm.roots.atoms.intern(&name);
                 let v = get_prop_result(vm, vm.root_at(saved), atom, None)
                     .inspect_err(|_| vm.pop_roots(saved))?;

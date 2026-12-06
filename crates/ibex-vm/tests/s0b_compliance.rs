@@ -9,7 +9,7 @@ fn eval_str(src: &str) -> String {
     vm.run_module(bc).expect("run");
     let v = vm.get_global("__out");
     assert!(v.is_string(), "expected string, got {v:?}");
-    unsafe { heap_string_to_rust(vm.heap.cage_base(), v.as_ptr().unwrap()) }
+    unsafe { heap_string_to_rust(&vm.heap, v.as_ptr().unwrap()) }
 }
 
 fn eval_async_str(src: &str) -> String {
@@ -22,7 +22,7 @@ fn eval_async_str(src: &str) -> String {
     vm.drain_microtasks().expect("drain");
     let v = vm.get_global("__out");
     assert!(v.is_string(), "expected string, got {v:?}");
-    unsafe { heap_string_to_rust(vm.heap.cage_base(), v.as_ptr().unwrap()) }
+    unsafe { heap_string_to_rust(&vm.heap, v.as_ptr().unwrap()) }
 }
 
 #[test]

@@ -535,7 +535,7 @@ fn js_to_json_inner(
         });
     }
     if val.is_string() {
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), val.as_ptr().unwrap()) };
+        let s = unsafe { heap_string_to_rust(&vm.heap, val.as_ptr().unwrap()) };
         budget.charge_bytes(s.len())?;
         return Ok(JsonValue::String(s));
     }

@@ -44,6 +44,11 @@ pub struct VmConfig {
     pub host_env: HostEnv,
     /// Optional named external native dispatchers pre-registered on the VM (used by IBS0 restore).
     pub external_natives: Vec<(&'static str, crate::ExternalNativeFn)>,
+    /// Reserve a 44 GiB hardware-guarded virtual address cage (4 GiB usable + 40 GiB `PROT_NONE`
+    /// trailing guard) on 64-bit Unix hosts for hardened multi-tenant isolation.
+    ///
+    /// @ref LLP 0015#t1-cage-containment — optional 44 GiB hardware-guarded VA cage
+    pub hardened_va_cage: bool,
 }
 
 impl Default for VmConfig {
@@ -57,6 +62,7 @@ impl Default for VmConfig {
             allow_eval: false,
             host_env: HostEnv::default(),
             external_natives: Vec::new(),
+            hardened_va_cage: false,
         }
     }
 }

@@ -156,7 +156,7 @@ fn internalize_json_property(
                     if kv.is_string() {
                         let s = unsafe {
                             crate::string::heap_string_to_rust(
-                                vm.heap.cage_base(),
+                                &vm.heap,
                                 kv.as_ptr().unwrap(),
                             )
                         };

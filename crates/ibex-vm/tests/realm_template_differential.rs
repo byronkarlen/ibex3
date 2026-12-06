@@ -45,7 +45,7 @@ fn make_emit_callback(log: Rc<RefCell<Vec<(i32, i32)>>>, turn_salt: i32) -> CapC
 
 fn value_as_string(vm: &Vm, v: Value) -> String {
     if v.is_string() {
-        unsafe { heap_string_to_rust(vm.heap.cage_base(), v.as_ptr().unwrap()) }
+        unsafe { heap_string_to_rust(&vm.heap, v.as_ptr().unwrap()) }
     } else {
         format!("{v:?}")
     }

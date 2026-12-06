@@ -140,11 +140,11 @@ pub fn alloc_array_buffer_from_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value,
     }
     let ab_ptr = alloc_array_buffer(vm, bytes.len())?;
     if !bytes.is_empty() {
-        unsafe {
-            let ab = &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell);
-            if !ab.data_ptr.is_null() {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), ab.data_ptr, bytes.len());
-            }
+        let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
+        if let Some(dst) =
+            unsafe { vm.heap.ept.resolve_subslice_mut(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, bytes.len()) }
+        {
+            dst.copy_from_slice(bytes);
         }
     }
     Ok(Value::from_object(ab_ptr))
@@ -161,11 +161,11 @@ pub fn alloc_uint8_array_from_bytes(
     }
     let ab_ptr = alloc_array_buffer(vm, bytes.len())?;
     if !bytes.is_empty() {
-        unsafe {
-            let ab = &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell);
-            if !ab.data_ptr.is_null() {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), ab.data_ptr, bytes.len());
-            }
+        let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
+        if let Some(dst) =
+            unsafe { vm.heap.ept.resolve_subslice_mut(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, bytes.len()) }
+        {
+            dst.copy_from_slice(bytes);
         }
     }
     let mut scope = vm.root_scope();
@@ -184,23 +184,36 @@ pub fn read_uint8_bytes(vm: &Vm, val: Value) -> Option<Vec<u8>> {
     match hdr.kind() {
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(raw as *const TypedArrayCell) };
-            if is_typed_array_detached(vm, ta) || ta.data_ptr.is_null() {
+            if is_typed_array_detached(vm, ta) {
                 return Some(Vec::new());
             }
             let byte_len = ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta);
             if byte_len == 0 {
                 return Some(Vec::new());
             }
-            let slice = unsafe { core::slice::from_raw_parts(ta.data_ptr, byte_len) };
+            let slice = unsafe {
+                vm.heap.ept.resolve_subslice(
+                    ta.ept_handle,
+                    ibex_heap::EPT_KIND_BUFFER,
+                    ta.byte_offset as usize,
+                    byte_len,
+                )
+            }
+            .unwrap_or(&[]);
             Some(slice.to_vec())
         }
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(raw as *const ArrayBufferCell) };
             let len = ab.header.extra as usize;
-            if len == 0 || ab.data_ptr.is_null() {
+            if len == 0 {
                 return Some(Vec::new());
             }
-            let slice = unsafe { core::slice::from_raw_parts(ab.data_ptr, len) };
+            let slice = unsafe {
+                vm.heap
+                    .ept
+                    .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, len)
+            }
+            .unwrap_or(&[]);
             Some(slice.to_vec())
         }
         _ => None,
@@ -404,7 +417,7 @@ pub fn read_dynamic_value(vm: &Vm, val: Value) -> Result<DynamicValue, SeamError
         return Ok(DynamicValue::Number(n));
     }
     if val.is_string() {
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), val.as_ptr().unwrap()) };
+        let s = unsafe { heap_string_to_rust(&vm.heap, val.as_ptr().unwrap()) };
         return Ok(DynamicValue::String(s));
     }
     if let Some(bytes) = read_uint8_bytes(vm, val) {

@@ -32,25 +32,25 @@ int ibex_try_call_native_fast(
         }
         if (ok) {
             const uint8_t *sc = cage + (uint32_t)slow_this;
-            uint64_t shdr; memcpy(&shdr, sc, 8);
-            uint32_t smeta = (uint32_t)shdr;
-            uint32_t slen = (uint32_t)(shdr >> 32);
+            uint32_t smeta; memcpy(&smeta, sc, 4);
             const uint8_t *sdata;
-            uint32_t sbytes;
-            if (idx >= 0 && (uint32_t)idx < slen && str_raw_view(cage, sc, smeta, &sdata, &sbytes)) {
-                uint16_t cu;
-                if ((smeta & FLAG_TWO_BYTE) == 0u) {
-                    cu = sdata[(uint32_t)idx];
+            uint32_t slen, sbytes;
+            if (str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)) {
+                if (idx >= 0 && (uint32_t)idx < slen) {
+                    uint16_t cu;
+                    if ((smeta & FLAG_TWO_BYTE) == 0u) {
+                        cu = sdata[(uint32_t)idx];
+                    } else {
+                        memcpy(&cu, sdata + (size_t)(uint32_t)idx * 2u, 2);
+                    }
+                    double d = (double)cu;
+                    uint64_t u; memcpy(&u, &d, 8);
+                    *out_res = u;
+                    return 1;
                 } else {
-                    memcpy(&cu, sdata + (size_t)(uint32_t)idx * 2u, 2);
+                    *out_res = CANONICAL_NAN_BITS;
+                    return 1;
                 }
-                double d = (double)cu;
-                uint64_t u; memcpy(&u, &d, 8);
-                *out_res = u;
-                return 1;
-            } else if (idx < 0 || (uint32_t)idx >= slen) {
-                *out_res = CANONICAL_NAN_BITS;
-                return 1;
             }
         }
     } else if (bid == 103u && slow_argc >= 2u
@@ -233,11 +233,9 @@ int ibex_try_call_native_fast(
     } else if (bid == 70u && (slow_this & PTAG_MASK) == PTAG_STRING) {
         /* String.prototype.toLowerCase() inline C fast path for ASCII */
         const uint8_t *sc = cage + (uint32_t)slow_this;
-        uint64_t shdr; memcpy(&shdr, sc, 8);
-        uint32_t smeta = (uint32_t)shdr;
-        uint32_t slen = (uint32_t)(shdr >> 32);
-        const uint8_t *sdata; uint32_t sbytes;
-        if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(cage, sc, smeta, &sdata, &sbytes)) {
+        uint32_t smeta; memcpy(&smeta, sc, 4);
+        const uint8_t *sdata; uint32_t slen, sbytes;
+        if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)) {
             int has_upper = 0, has_non_ascii = 0;
             for (uint32_t _i = 0; _i < slen; _i++) {
                 uint8_t ch = sdata[_i];
@@ -276,12 +274,10 @@ int ibex_try_call_native_fast(
         /* String.prototype.startsWith(needle) inline C fast path for 1-byte strings */
         const uint8_t *sa = cage + (uint32_t)slow_this;
         const uint8_t *sb = cage + (uint32_t)slow_args[0];
-        uint64_t ha, hb; memcpy(&ha, sa, 8); memcpy(&hb, sb, 8);
-        uint32_t ma = (uint32_t)ha, mb = (uint32_t)hb;
-        const uint8_t *da, *db; uint32_t ba, bb;
+        uint32_t ma, mb; memcpy(&ma, sa, 4); memcpy(&mb, sb, 4);
+        const uint8_t *da, *db; uint32_t la, lb, ba, bb;
         if (((ma | mb) & FLAG_TWO_BYTE) == 0u
-            && str_raw_view(cage, sa, ma, &da, &ba) && str_raw_view(cage, sb, mb, &db, &bb)) {
-            uint32_t la = (uint32_t)(ha >> 32), lb = (uint32_t)(hb >> 32);
+            && str_raw_view(vm, cage, sa, ma, &da, &la, &ba) && str_raw_view(vm, cage, sb, mb, &db, &lb, &bb)) {
             uint32_t ok = (lb <= la) && (lb == 0u || memcmp(da, db, lb) == 0);
             *out_res = ETAG_BOOL | (uint64_t)ok;
             return 1;
@@ -293,12 +289,10 @@ int ibex_try_call_native_fast(
         /* String.prototype.includes / indexOf 1..2-arg inline C fast path for 1-byte strings */
         const uint8_t *sa = cage + (uint32_t)slow_this;
         const uint8_t *sb = cage + (uint32_t)slow_args[0];
-        uint64_t ha, hb; memcpy(&ha, sa, 8); memcpy(&hb, sb, 8);
-        uint32_t ma = (uint32_t)ha, mb = (uint32_t)hb;
-        const uint8_t *da, *db; uint32_t ba, bb;
+        uint32_t ma, mb; memcpy(&ma, sa, 4); memcpy(&mb, sb, 4);
+        const uint8_t *da, *db; uint32_t la, lb, ba, bb;
         if (((ma | mb) & FLAG_TWO_BYTE) == 0u
-            && str_raw_view(cage, sa, ma, &da, &ba) && str_raw_view(cage, sb, mb, &db, &bb)) {
-            uint32_t la = (uint32_t)(ha >> 32), lb = (uint32_t)(hb >> 32);
+            && str_raw_view(vm, cage, sa, ma, &da, &la, &ba) && str_raw_view(vm, cage, sb, mb, &db, &lb, &bb)) {
             uint32_t from = 0u; int ok_from = 1;
             if (slow_argc == 2u && slow_args[1] != ETAG_UNDEFINED) {
                 double fd = u64_to_f64(slow_args[1]);
@@ -338,11 +332,9 @@ int ibex_try_call_native_fast(
         && (slow_argc == 1u || slow_args[1] < FIRST_TAG_BITS || slow_args[1] == ETAG_UNDEFINED)) {
         /* String.prototype.slice(62) / substring(63) C fast path (1-byte & 2-byte, inline <= 64, zero-copy slice > 64) */
         const uint8_t *sc = cage + (uint32_t)slow_this;
-        uint64_t shdr; memcpy(&shdr, sc, 8);
-        uint32_t smeta = (uint32_t)shdr;
-        uint32_t slen = (uint32_t)(shdr >> 32);
-        const uint8_t *sdata; uint32_t sbytes;
-        if (str_raw_view(cage, sc, smeta, &sdata, &sbytes)) {
+        uint32_t smeta; memcpy(&smeta, sc, 4);
+        const uint8_t *sdata; uint32_t slen, sbytes;
+        if (str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)) {
             uint32_t two_b = smeta & FLAG_TWO_BYTE;
             uint32_t shift = two_b ? 1u : 0u;
             int32_t ilen = (int32_t)slen, s0 = 0, e0 = ilen, ok = 1;
@@ -410,10 +402,9 @@ int ibex_try_call_native_fast(
     } else if (bid == 72u && (slow_this & PTAG_MASK) == PTAG_STRING && slow_argc <= 1u) {
         /* String.prototype.charAt(i) C fast path for 1-byte & 2-byte strings */
         const uint8_t *sc = cage + (uint32_t)slow_this;
-        uint64_t shdr; memcpy(&shdr, sc, 8);
-        uint32_t smeta = (uint32_t)shdr, slen = (uint32_t)(shdr >> 32);
-        const uint8_t *sdata; uint32_t sbytes;
-        if (str_raw_view(cage, sc, smeta, &sdata, &sbytes)) {
+        uint32_t smeta; memcpy(&smeta, sc, 4);
+        const uint8_t *sdata; uint32_t slen, sbytes;
+        if (str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)) {
             int32_t idx = 0; int ok = 1;
             if (slow_argc == 1u && slow_args[0] != ETAG_UNDEFINED) {
                 if (slow_args[0] < FIRST_TAG_BITS) {
@@ -443,10 +434,9 @@ int ibex_try_call_native_fast(
         if (nd == nd && nd >= 0.0 && nd <= 512.0 && (double)(uint32_t)nd == nd) {
             uint32_t cnt = (uint32_t)nd;
             const uint8_t *sc = cage + (uint32_t)slow_this;
-            uint64_t shdr; memcpy(&shdr, sc, 8);
-            uint32_t smeta = (uint32_t)shdr, slen = (uint32_t)(shdr >> 32);
-            const uint8_t *sdata; uint32_t sbytes;
-            if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(cage, sc, smeta, &sdata, &sbytes)) {
+            uint32_t smeta; memcpy(&smeta, sc, 4);
+            const uint8_t *sdata; uint32_t slen, sbytes;
+            if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)) {
                 uint32_t tot = cnt * slen;
                 if (tot == 0u && vm->empty_str != 0u) { *out_res = PTAG_STRING | (uint64_t)vm->empty_str; return 1; }
                 if (cnt == 1u) { *out_res = slow_this; return 1; }
@@ -474,10 +464,9 @@ int ibex_try_call_native_fast(
         }
         if (ok && (rad == 0 || rad == 10 || rad == 16)) {
             const uint8_t *sc = cage + (uint32_t)slow_args[0];
-            uint64_t shdr; memcpy(&shdr, sc, 8);
-            uint32_t smeta = (uint32_t)shdr, slen = (uint32_t)(shdr >> 32);
-            const uint8_t *sdata; uint32_t sbytes;
-            if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(cage, sc, smeta, &sdata, &sbytes)) {
+            uint32_t smeta; memcpy(&smeta, sc, 4);
+            const uint8_t *sdata; uint32_t slen, sbytes;
+            if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)) {
                 uint32_t i = 0u;
                 while (i < slen) { uint8_t c = sdata[i]; if (c == 0x20u || (c >= 0x09u && c <= 0x0Du) || c == 0xA0u) i++; else break; }
                 int neg = 0;
@@ -549,16 +538,15 @@ int ibex_try_call_native_fast(
                         if ((needle & PTAG_MASK) == PTAG_STRING) {
                             uint32_t noff = (uint32_t)needle;
                             const uint8_t *ns = cage + noff;
-                            uint64_t nhdr; memcpy(&nhdr, ns, 8);
-                            uint32_t nmeta = (uint32_t)nhdr, nlen = (uint32_t)(nhdr >> 32);
-                            const uint8_t *nd; uint32_t nb;
-                            if ((nmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(cage, ns, nmeta, &nd, &nb)) {
+                            uint32_t nmeta; memcpy(&nmeta, ns, 4);
+                            const uint8_t *nd; uint32_t nlen, nb;
+                            if ((nmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, ns, nmeta, &nd, &nlen, &nb)) {
                                 int fb = 0;
                                 for (uint32_t _i = 0; _i < alen; _i++) {
                                     uint32_t sv = svs[_i];
                                     if (sv == SV_EMPTY) { fb = 1; break; }
                                     if ((sv & STAG_MASK) == STAG_STRING) {
-                                        int eq = str_key_eq_1b(cage, sv, noff, nd, nlen, &fb);
+                                        int eq = str_key_eq_1b(vm, cage, sv, noff, nd, nlen, &fb);
                                         if (fb) break;
                                         if (eq) { *out_res = is_inc ? ETAG_TRUE : f64_to_u64((double)_i); return 1; }
                                     }
@@ -745,11 +733,9 @@ int ibex_try_call_native_fast(
     } else if (bid == 69u && (slow_this & PTAG_MASK) == PTAG_STRING) {
         /* String.prototype.trim() inline C fast path for 1-byte Latin-1/ASCII strings */
         const uint8_t *sc = cage + (uint32_t)slow_this;
-        uint64_t shdr; memcpy(&shdr, sc, 8);
-        uint32_t smeta = (uint32_t)shdr;
-        uint32_t slen = (uint32_t)(shdr >> 32);
-        const uint8_t *sdata; uint32_t sbytes;
-        if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(cage, sc, smeta, &sdata, &sbytes)) {
+        uint32_t smeta; memcpy(&smeta, sc, 4);
+        const uint8_t *sdata; uint32_t slen, sbytes;
+        if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)) {
             uint32_t s = 0u, e = slen;
             while (s < e) {
                 uint8_t c = sdata[s];
@@ -809,14 +795,18 @@ int ibex_try_call_native_fast(
                     && voff_v < FIRST_TAG_BITS && vlen_v < FIRST_TAG_BITS, 1)) {
                     const uint8_t *ab = cage + (uint32_t)ab_v;
                     uint64_t abhdr; memcpy(&abhdr, ab, 8);
-                    uint8_t *ab_dp; memcpy(&ab_dp, ab + 16, sizeof(ab_dp));
+                    uint32_t ab_h; memcpy(&ab_h, ab + 16, 4);
+                    uint8_t *ab_dp; uint32_t ab_ept_len;
                     uint32_t voff = (uint32_t)u64_to_f64(voff_v), vlen = (uint32_t)u64_to_f64(vlen_v);
                     uint32_t ab_len = (uint32_t)(abhdr >> 32), ugoff = (uint32_t)goff;
                     int is_get = (bid <= 431u);
                     uint32_t k = is_get ? (bid - 424u) : (bid - 434u);
                     uint32_t width = (k <= 1u) ? 1u : (k <= 3u) ? 2u : (k <= 5u) ? 4u : 8u;
-                    if (__builtin_expect(ab_dp != NULL && ((uint32_t)abhdr & 0xffu) == CELL_ARRAY_BUFFER
-                        && ugoff + width <= vlen && voff + ugoff + width <= ab_len, 1)) {
+                    if (__builtin_expect(((uint32_t)abhdr & 0xffu) == CELL_ARRAY_BUFFER
+                        && ept_resolve(vm, ab_h, EPT_KIND_BUFFER, &ab_dp, &ab_ept_len)
+                        && (uint64_t)ugoff + (uint64_t)width <= (uint64_t)vlen
+                        && (uint64_t)voff + (uint64_t)ugoff + (uint64_t)width <= (uint64_t)ab_len
+                        && (uint64_t)voff + (uint64_t)ugoff + (uint64_t)width <= (uint64_t)ab_ept_len, 1)) {
                         uint8_t *cell_p = ab_dp + voff + ugoff;
                         if (is_get) {
                             int le = 0;
@@ -897,11 +887,9 @@ int ibex_try_call_native_fast(
             const RegExpFastEntry *fe = &vm->regexp_fast[cid];
             if (fe->kind != 0u) {
                 const uint8_t *sc = cage + (uint32_t)slow_args[0];
-                uint64_t shdr; memcpy(&shdr, sc, 8);
-                uint32_t smeta = (uint32_t)shdr;
-                uint32_t slen = (uint32_t)(shdr >> 32);
-                const uint8_t *sdata; uint32_t sbytes;
-                if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(cage, sc, smeta, &sdata, &sbytes)) {
+                uint32_t smeta; memcpy(&smeta, sc, 4);
+                const uint8_t *sdata; uint32_t slen, sbytes;
+                if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)) {
                     if (fe->kind == 1u && bid == 172u) {
                         uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
                         uint32_t bail = fe->aux;

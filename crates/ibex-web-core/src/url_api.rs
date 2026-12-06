@@ -164,7 +164,7 @@ fn read_hidden_str(vm: &Vm, obj: Value, key: &str) -> Option<String> {
     let desc = vm.shapes.lookup(hdr.extra, atom)?;
     let v = read_own_slot(vm, ptr, desc.slot);
     if v.is_string() {
-        Some(unsafe { heap_string_to_rust(vm.heap.cage_base(), v.as_ptr().unwrap()) })
+        Some(unsafe { heap_string_to_rust(&vm.heap, v.as_ptr().unwrap()) })
     } else {
         None
     }
@@ -668,7 +668,7 @@ pub fn dispatch(
             let pairs = if init.is_undefined() {
                 Vec::new()
             } else if init.is_string() {
-                let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), init.as_ptr().unwrap()) };
+                let s = unsafe { heap_string_to_rust(&vm.heap, init.as_ptr().unwrap()) };
                 parse_urlencoded(&s)
             } else if init.is_object() {
                 if let Some(raw) = read_hidden_str(vm, init, USP_DATA_KEY) {

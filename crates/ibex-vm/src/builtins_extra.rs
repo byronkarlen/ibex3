@@ -337,7 +337,7 @@ pub fn call_builtin_extra(
             let name_v = get_prop_result(vm, vm.root_at(saved), vm.wk.name, None)
                 .inspect_err(|_| vm.pop_roots(saved))?;
             let bound_name = if name_v.is_string() {
-                let ns = unsafe { heap_string_to_rust(vm.heap.cage_base(), name_v.as_ptr().unwrap()) };
+                let ns = unsafe { heap_string_to_rust(&vm.heap, name_v.as_ptr().unwrap()) };
                 format!("bound {ns}")
             } else {
                 "bound ".to_owned()
@@ -1165,7 +1165,7 @@ pub fn builtin_array_from(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
                 }
             }
         } else if src.is_string() {
-            let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), src.as_ptr().unwrap()) };
+            let s = unsafe { heap_string_to_rust(&vm.heap, src.as_ptr().unwrap()) };
             if let Some(u) = s.encode_utf16().nth(k) {
                 let ch = String::from_utf16_lossy(&[u]);
                 match vm.alloc_str(&ch) {
@@ -1296,18 +1296,26 @@ fn structured_clone_val(
     match hdr.kind() {
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayBufferCell) };
-            if ab.data_ptr.is_null() {
-                return Err(vm.make_type_error("Cannot clone detached ArrayBuffer"));
-            }
             let len = ab.header.extra as usize;
-            let bytes = unsafe { core::slice::from_raw_parts(ab.data_ptr, len) }.to_vec();
+            let Some(bytes) = (unsafe {
+                vm.heap
+                    .ept
+                    .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, len)
+                    .map(|s| s.to_vec())
+            }) else {
+                return Err(vm.make_type_error("Cannot clone detached ArrayBuffer"));
+            };
             let new_ab = crate::typed_array::alloc_array_buffer(vm, len)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             if len > 0 {
-                let dst = unsafe {
-                    (*(vm.heap.ptr_to_raw(new_ab) as *const ibex_heap::ArrayBufferCell)).data_ptr
+                let dst_h = unsafe {
+                    (*(vm.heap.ptr_to_raw(new_ab) as *const ibex_heap::ArrayBufferCell)).ept_handle
                 };
-                unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len) };
+                if let Some(dst) =
+                    unsafe { vm.heap.ept.resolve_subslice_mut(dst_h, ibex_heap::EPT_KIND_BUFFER, 0, len) }
+                {
+                    dst.copy_from_slice(&bytes);
+                }
             }
             Ok(Value::from_object(new_ab))
         }
@@ -1320,21 +1328,35 @@ fn structured_clone_val(
                 return Err(vm.make_type_error("Cannot clone detached TypedArray"));
             }
             let elem_len = ta.header.extra as usize;
+            let byte_off = ta.byte_offset as usize;
             let byte_len = ta.byte_len as usize;
-            let bytes = unsafe { core::slice::from_raw_parts(ta.data_ptr, byte_len) }.to_vec();
+            let Some(bytes) = (unsafe {
+                vm.heap
+                    .ept
+                    .resolve_subslice(ta.ept_handle, ibex_heap::EPT_KIND_BUFFER, byte_off, byte_len)
+                    .map(|s| s.to_vec())
+            }) else {
+                return Err(vm.make_type_error("Cannot clone detached TypedArray"));
+            };
             let new_ta = crate::typed_array::alloc_typed_array(vm, kind, elem_len)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             if byte_len > 0 {
-                let dst = unsafe {
-                    (*(vm.heap.ptr_to_raw(new_ta) as *const ibex_heap::TypedArrayCell)).data_ptr
+                let dst_h = unsafe {
+                    (*(vm.heap.ptr_to_raw(new_ta) as *const ibex_heap::TypedArrayCell)).ept_handle
                 };
-                unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, byte_len) };
+                if let Some(dst) = unsafe {
+                    vm.heap
+                        .ept
+                        .resolve_subslice_mut(dst_h, ibex_heap::EPT_KIND_BUFFER, 0, byte_len)
+                } {
+                    dst.copy_from_slice(&bytes);
+                }
             }
             Ok(Value::from_object(new_ta))
         }
         Some(CellKind::RegExp) => {
             let re = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell) };
-            let pat = unsafe { heap_string_to_rust(vm.heap.cage_base(), re.source) };
+            let pat = unsafe { heap_string_to_rust(&vm.heap, re.source) };
             let fl = crate::regexp::flags_to_string(re.flags);
             crate::regexp_js::alloc_regexp(vm, &pat, &fl)
         }
@@ -1361,17 +1383,27 @@ fn structured_clone_val(
         Some(CellKind::Object) => {
             if let Some((ab_ptr, off, len)) = crate::dataview::try_dataview_parts(vm, val) {
                 let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ibex_heap::ArrayBufferCell) };
-                if ab.data_ptr.is_null() {
+                let Some(bytes) = (unsafe {
+                    vm.heap
+                        .ept
+                        .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, off, len)
+                        .map(|s| s.to_vec())
+                }) else {
                     return Err(vm.make_type_error("Cannot clone detached DataView"));
-                }
-                let bytes = unsafe { core::slice::from_raw_parts(ab.data_ptr.add(off), len) }.to_vec();
+                };
                 let new_ab = crate::typed_array::alloc_array_buffer(vm, len)
                     .map_err(|_| vm.make_range_error("Out of memory"))?;
                 if len > 0 {
-                    let dst = unsafe {
-                        (*(vm.heap.ptr_to_raw(new_ab) as *const ibex_heap::ArrayBufferCell)).data_ptr
+                    let dst_h = unsafe {
+                        (*(vm.heap.ptr_to_raw(new_ab) as *const ibex_heap::ArrayBufferCell)).ept_handle
                     };
-                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len) };
+                    if let Some(dst) = unsafe {
+                        vm.heap
+                            .ept
+                            .resolve_subslice_mut(dst_h, ibex_heap::EPT_KIND_BUFFER, 0, len)
+                    } {
+                        dst.copy_from_slice(&bytes);
+                    }
                 }
                 let r_ab = vm.push_root(Value::from_object(new_ab));
                 let ab_live = vm.root_at(r_ab).as_ptr().unwrap();

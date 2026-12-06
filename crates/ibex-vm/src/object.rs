@@ -1323,7 +1323,7 @@ pub fn value_to_number(vm: &Vm, v: Value) -> f64 {
         return if b { 1.0 } else { 0.0 };
     }
     if v.is_string() {
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), v.as_ptr().unwrap()) };
+        let s = unsafe { heap_string_to_rust(&vm.heap, v.as_ptr().unwrap()) };
         return js_str_to_f64(&s);
     }
     f64::NAN
@@ -1338,7 +1338,7 @@ pub fn js_strict_eq(vm: &Vm, a: Value, b: Value) -> bool {
         return true;
     }
     if a.is_string() && b.is_string() {
-        return unsafe { heap_strings_equal(vm.heap.cage_base(), a.as_ptr().unwrap(), b.as_ptr().unwrap()) };
+        return unsafe { heap_strings_equal(&vm.heap, a.as_ptr().unwrap(), b.as_ptr().unwrap()) };
     }
     if a.is_bigint() && b.is_bigint() {
         return crate::bigint::bigint_eq(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap());
@@ -1354,7 +1354,7 @@ pub fn js_abstract_eq(vm: &Vm, a: Value, b: Value) -> bool {
         return a.as_f64_unchecked() == b.as_f64_unchecked();
     }
     if a.is_string() && b.is_string() {
-        return unsafe { heap_strings_equal(vm.heap.cage_base(), a.as_ptr().unwrap(), b.as_ptr().unwrap()) };
+        return unsafe { heap_strings_equal(&vm.heap, a.as_ptr().unwrap(), b.as_ptr().unwrap()) };
     }
     if a.is_bigint() && b.is_bigint() {
         return crate::bigint::bigint_eq(vm, a.as_ptr().unwrap(), b.as_ptr().unwrap());
@@ -1400,7 +1400,7 @@ pub fn value_to_array_index(vm: &Vm, key: Value) -> Option<usize> {
         return None;
     }
     if key.is_string() {
-        let (raw, is_tb, _, _) = unsafe { crate::string::string_parts(vm.heap.cage_base(), key.as_ptr().unwrap()) };
+        let (raw, is_tb, _, _) = unsafe { crate::string::string_parts(&vm.heap, key.as_ptr().unwrap()) };
         if !is_tb && !raw.is_empty() && raw.len() <= 10 && raw[0].is_ascii_digit() {
             if raw.len() > 1 && raw[0] == b'0' {
                 return None;

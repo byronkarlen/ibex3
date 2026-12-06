@@ -507,14 +507,20 @@ pub fn call_builtin(
                 let ptr = arg0.as_ptr().unwrap();
                 let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
                 if hdr.kind() == Some(CellKind::StringExternal)
-                    && (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) == 0
+                    && (hdr.flags() & (ibex_heap::FLAG_TWO_BYTE | ibex_heap::FLAG_HOST_ARENA)) == 0
                 {
                     let r_s = vm.push_root(arg0);
-                    let (data_ptr, byte_len) = unsafe {
+                    let (ept_handle, byte_len) = unsafe {
                         let s = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::StringExternalCell);
-                        (s.data_ptr, s.byte_len as usize)
+                        (s.ept_handle, s.byte_len as usize)
                     };
-                    let bytes = unsafe { core::slice::from_raw_parts(data_ptr, byte_len) };
+                    let (data_ptr, copy_len) = vm
+                        .heap
+                        .ept
+                        .resolve(ept_handle, ibex_heap::EPT_KIND_STRING)
+                        .map(|(p, l)| (p as *const u8, byte_len.min(l)))
+                        .unwrap_or((core::ptr::NonNull::dangling().as_ptr(), 0));
+                    let bytes = unsafe { core::slice::from_raw_parts(data_ptr, copy_len) };
                     let res = crate::json::json_parse_bytes(vm, bytes);
                     vm.pop_roots(r_s);
                     res
@@ -523,7 +529,7 @@ pub fn call_builtin(
                 {
                     parse_inline_ascii_json(vm, ptr)
                 } else {
-                    let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), ptr) };
+                    let s = unsafe { heap_string_to_rust(&vm.heap, ptr) };
                     json_parse(vm, &s)
                 }
             } else {

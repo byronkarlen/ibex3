@@ -113,7 +113,7 @@ fn get_compiled(vm: &Vm, re_ptr: HeapPtr32) -> Arc<CompiledRegExp> {
 
 fn slice_heap_string(vm: &mut Vm, str_ptr: HeapPtr32, start: usize, end: usize) -> Result<Value, Value> {
     let (is_two_byte, s, e, len) = unsafe {
-        let (_, tb, l, _) = string_parts(vm.heap.cage_base(), str_ptr);
+        let (_, tb, l, _) = string_parts(&vm.heap, str_ptr);
         let len = l as usize;
         let s = start.min(len);
         let e = end.min(len).max(s);
@@ -136,7 +136,7 @@ fn slice_heap_string(vm: &mut Vm, str_ptr: HeapPtr32, start: usize, end: usize) 
         let src_live = vm.root_at(saved).as_ptr().unwrap();
         vm.pop_roots(saved);
         unsafe {
-            let (src_raw, _, _, _) = string_parts(vm.heap.cage_base(), src_live);
+            let (src_raw, _, _, _) = string_parts(&vm.heap, src_live);
             let dst_raw = vm.heap.ptr_to_raw(dst_ptr);
             let cell = dst_raw as *mut ibex_heap::StringInlineCell;
             (*cell).header = CellHeader::new(CellKind::StringInline, 0, 0, slice_units as u32);
@@ -151,7 +151,7 @@ fn slice_heap_string(vm: &mut Vm, str_ptr: HeapPtr32, start: usize, end: usize) 
         return Ok(Value::from_string(dst_ptr));
     }
     let slice_bytes = unsafe {
-        let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_ptr);
+        let (r, tb, _, _) = string_parts(&vm.heap, str_ptr);
         if !tb { r[s..e].to_vec() } else { r[s * 2..e * 2].to_vec() }
     };
     let ptr = if !is_two_byte {
@@ -188,7 +188,7 @@ fn exec_compiled_on_str(
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
     let (res, steps_used) = {
         let (raw, is_two_byte) = unsafe {
-            let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_ptr);
+            let (r, tb, _, _) = string_parts(&vm.heap, str_ptr);
             (r, tb)
         };
         let input = if is_two_byte {
@@ -237,7 +237,7 @@ fn exec_all_flat_on_str(
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
     let (res, steps_used) = {
         let (raw, is_two_byte) = unsafe {
-            let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_ptr);
+            let (r, tb, _, _) = string_parts(&vm.heap, str_ptr);
             (r, tb)
         };
         let input = if is_two_byte {
@@ -605,7 +605,7 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
     let (res, steps_used) = {
         let (raw, is_two_byte) = unsafe {
-            let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_live);
+            let (r, tb, _, _) = string_parts(&vm.heap, str_live);
             (r, tb)
         };
         let input = if is_two_byte {
@@ -666,7 +666,7 @@ pub fn builtin_regexp_to_string(vm: &mut Vm, this: Value) -> Result<Value, Value
         let c = &*(vm.heap.ptr_to_raw(ptr) as *const RegExpCell);
         (c.source, c.flags)
     };
-    let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), src_ptr) };
+    let s = unsafe { heap_string_to_rust(&vm.heap, src_ptr) };
     let out = format!("/{}/{}", s, flags_to_string(flags));
     let p = vm.alloc_str(&out).map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::from_string(p))
@@ -683,7 +683,7 @@ fn ensure_str_ptr(vm: &mut Vm, val: Value) -> Result<HeapPtr32, Value> {
 
 fn advance_str_index(vm: &Vm, str_ptr: HeapPtr32, idx: usize, unicode: bool) -> usize {
     let (raw, tb) = unsafe {
-        let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_ptr);
+        let (r, tb, _, _) = string_parts(&vm.heap, str_ptr);
         (r, tb)
     };
     let inp = if tb {
@@ -984,7 +984,7 @@ pub fn string_replace_regexp(
     if !repl_is_fn && repl_str.is_ascii() {
         let s_live = vm.root_at(saved).as_ptr().unwrap();
         let (is_two_byte, out_buf) = {
-            let (raw, tb, _, _) = unsafe { string_parts(vm.heap.cage_base(), s_live) };
+            let (raw, tb, _, _) = unsafe { string_parts(&vm.heap, s_live) };
             let rbytes = repl_str.as_bytes();
             let n_matches = flat.len();
             if !tb {
@@ -1021,7 +1021,7 @@ pub fn string_replace_regexp(
         return Ok(Value::from_string(p));
     }
 
-    let full_str = unsafe { heap_string_to_rust(vm.heap.cage_base(), vm.root_at(saved).as_ptr().unwrap()) };
+    let full_str = unsafe { heap_string_to_rust(&vm.heap, vm.root_at(saved).as_ptr().unwrap()) };
     let u2b = build_unit_to_byte(&full_str);
 
     let mut out = String::with_capacity(full_str.len() + 32);
@@ -1296,7 +1296,7 @@ pub fn string_split_regexp(
     let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
     let compiled = get_compiled(vm, re_ptr);
     let unicode = (compiled.flags & FLAG_U) != 0;
-    let str_len = unsafe { string_parts(vm.heap.cage_base(), vm.root_at(saved).as_ptr().unwrap()).2 as usize };
+    let str_len = unsafe { string_parts(&vm.heap, vm.root_at(saved).as_ptr().unwrap()).2 as usize };
     if str_len == 0 {
         let s_live = vm.root_at(saved).as_ptr().unwrap();
         let hit = match exec_compiled_on_str(vm, &compiled, s_live, 0) {

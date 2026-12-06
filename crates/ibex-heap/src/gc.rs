@@ -11,9 +11,10 @@ use crate::cage::Cage;
 use crate::cell::{
     ArrayBufferCell, BigIntCell, CellHeader, CellKind, CollectionCell, FLAG_EXTERNAL,
     FLAG_FORWARDED, FLAG_HOST_ARENA, FLAG_REMEMBERED, FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES,
-    NativeFnCell, SmallValueArrayCell, StringExternalCell, StringInlineCell, TypedArrayCell,
-    WeakRefCell, align8, cell_byte_size, string_inline_size,
+    NativeFnCell, SmallValueArrayCell, StringExternalCell, StringInlineCell, WeakRefCell, align8,
+    cell_byte_size, string_inline_size,
 };
+use crate::ept::{EPT_INDEX_MASK, EPT_KIND_STRING, ExternalPointerTable};
 pub use crate::gc_telemetry::scan_cell_pointers;
 use crate::gc_telemetry::{HeapStats, PauseTelemetry, resolve_weak_refs_after_major};
 use ibex_value::{HeapPtr32, SmallValue};
@@ -49,27 +50,30 @@ pub use crate::gc_telemetry::HostArena;
 /// Generational heap state. Hot fields (`cage_base`, `nursery_ptr`, `nursery_limit`) are kept
 /// accessible for `dispatch.c` inline bump allocation.
 pub struct Heap {
-    cage: Cage,
+    pub(crate) cage: Cage,
     pub max_heap_bytes: usize,
     pub template_ptr: u32,
     pub nursery_start: u32,
     pub nursery_end: u32,
     pub nursery_ptr: u32,
     // Two equal old-gen semi-spaces inside `[nursery_end, cage.len())` for exact stop-and-copy compaction.
-    old_a_start: u32,
-    old_b_start: u32,
+    pub(crate) old_a_start: u32,
+    pub(crate) old_b_start: u32,
     old_space_size: u32,
-    old_in_b: bool,
-    old_ptr: u32,
+    pub(crate) old_in_b: bool,
+    pub(crate) old_ptr: u32,
     old_limit: u32,
     /// Remembered old-gen cell offsets that may point into the nursery.
     remembered: Vec<u32>,
+    remembered_charged_bytes: usize,
     /// External payloads tracked against the realm byte cap + O(1) slot freelist.
-    externals: Vec<ExternalPayload>,
+    pub(crate) externals: Vec<ExternalPayload>,
     external_free: Vec<u32>,
     external_gc_threshold: usize,
     external_gc_bytes: usize,
     external_bytes: usize,
+    /// Kernel-owned External Pointer Table (`LLP 0015` `T1b`) outside the guest VA cage.
+    pub ept: ExternalPointerTable,
     /// Auxiliary realm memory charged to the unified cap (register stack, shape/IC tables, etc.).
     aux_bytes: usize,
     /// Turn-scoped HostArena bytes currently active.
@@ -102,14 +106,24 @@ pub(crate) enum EvacFault {
 
 impl Heap {
     pub fn new(max_heap_bytes: usize) -> Result<Self, &'static str> {
+        Self::new_with_hardened_va(max_heap_bytes, false)
+    }
+
+    /// Create a heap with optional 64-bit hardened 44 GiB (`4 GiB` cage + `40 GiB` `PROT_NONE` guard) VA cage (`LLP 0015` `T1b`).
+    pub fn new_with_hardened_va(
+        max_heap_bytes: usize,
+        hardened_va: bool,
+    ) -> Result<Self, &'static str> {
         let max_heap_bytes = max_heap_bytes.max(4 * 1024 * 1024);
         let nursery_size = DEFAULT_NURSERY_BYTES.min((max_heap_bytes / 8) as u32) & !4095;
         let nursery_start = TEMPLATE_END;
         let nursery_end = nursery_start + nursery_size;
         // Reserve room for template + nursery + two old-gen semi-spaces so major GC can compact in-cage.
+        // Live heap memory is bounded by `max_heap_bytes` (`charged_bytes()` <= `max_heap_bytes`);
+        // the second semi-space is virtual-only demand-paged VA released via `advise_dontneed` after major GC.
         let old_space_size = ((max_heap_bytes as u32) & !4095).max(2 * 1024 * 1024);
         let cage_len = (nursery_end as usize) + 2 * (old_space_size as usize);
-        let cage = Cage::reserve(cage_len)?;
+        let cage = Cage::reserve_with_mode(cage_len, hardened_va)?;
         let old_a_start = nursery_end;
         let old_b_start = nursery_end + old_space_size;
         let gc_stress = std::env::var_os("IBEX_GC_STRESS").is_some_and(|v| v == "1");
@@ -128,11 +142,13 @@ impl Heap {
             old_ptr: old_a_start,
             old_limit: old_a_start + old_space_size,
             remembered: Vec::with_capacity(256),
+            remembered_charged_bytes: 0,
             externals: Vec::new(),
             external_free: Vec::new(),
             external_gc_threshold: 4096,
             external_gc_bytes: (max_heap_bytes / 2).min(4 * 1024 * 1024),
             external_bytes: 0,
+            ept: ExternalPointerTable::new(),
             aux_bytes: 0,
             host_arena: None,
             oom_latched: false,
@@ -340,9 +356,24 @@ impl Heap {
 
     #[inline(always)]
     pub fn remember_container(&mut self, container: HeapPtr32) {
+        if self.is_poisoned() {
+            return;
+        }
         unsafe {
             let hdr = self.cage.base_ptr().add(container.raw() as usize) as *mut CellHeader;
             if ((*hdr).meta & FLAG_REMEMBERED) == 0 {
+                if self.remembered.len() == self.remembered.capacity() {
+                    let next_cap = self.remembered.capacity().saturating_mul(2).max(256);
+                    let next_bytes = next_cap.saturating_mul(core::mem::size_of::<u32>());
+                    if next_bytes > self.remembered_charged_bytes {
+                        let delta = next_bytes - self.remembered_charged_bytes;
+                        if self.charge_aux(delta).is_err() {
+                            self.latch_oom();
+                            return;
+                        }
+                        self.remembered_charged_bytes = next_bytes;
+                    }
+                }
                 (*hdr).meta |= FLAG_REMEMBERED;
                 self.remembered.push(container.raw());
             }
@@ -407,8 +438,9 @@ impl Heap {
     pub fn alloc_external_gc(
         &mut self,
         data: Box<[u8]>,
+        kind: u32,
         roots: &mut dyn RootVisitor,
-    ) -> Result<(u32, *mut u8), OutOfMemory> {
+    ) -> Result<(u32, u32), OutOfMemory> {
         if self.is_poisoned() {
             return Err(OutOfMemory);
         }
@@ -420,7 +452,7 @@ impl Heap {
         {
             self.collect_major(roots)?;
         }
-        match self.alloc_external(data) {
+        match self.alloc_external(data, kind) {
             Ok(v) => Ok(v),
             Err(OutOfMemory) => {
                 self.latch_oom();
@@ -429,21 +461,28 @@ impl Heap {
         }
     }
 
-    /// Allocate an external >16 KiB payload tracked against the realm cap (reusing dead slots).
-    pub fn alloc_external(&mut self, mut data: Box<[u8]>) -> Result<(u32, *mut u8), OutOfMemory> {
+    /// Allocate an external >16 KiB payload tracked against the realm cap and register its EPT slot.
+    pub fn alloc_external(&mut self, mut data: Box<[u8]>, kind: u32) -> Result<(u32, u32), OutOfMemory> {
         if self.is_poisoned() || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
         let len = data.len();
         let ptr = data.as_mut_ptr();
         self.external_bytes += len;
-        if let Some(id) = self.external_free.pop() {
+        let id = if let Some(id) = self.external_free.pop() {
             self.externals[id as usize] = ExternalPayload { data, used_len: len, marked: false, live: true };
-            return Ok((id, ptr));
-        }
-        let id = self.externals.len() as u32;
-        self.externals.push(ExternalPayload { data, used_len: len, marked: false, live: true });
-        Ok((id, ptr))
+            id
+        } else {
+            let id = self.externals.len() as u32;
+            if id > EPT_INDEX_MASK {
+                self.external_bytes = self.external_bytes.saturating_sub(len);
+                return Err(OutOfMemory);
+            }
+            self.externals.push(ExternalPayload { data, used_len: len, marked: false, live: true });
+            id
+        };
+        let handle = self.ept.set_gc_entry(id, ptr, len, kind);
+        Ok((id, handle))
     }
 
     #[inline]
@@ -487,6 +526,7 @@ impl Heap {
         self.external_bytes = self.external_bytes.saturating_sub(ext.data.len());
         ext.live = false;
         ext.marked = false;
+        self.ept.clear_gc_entry(id);
         self.external_free.push(id);
         Some(core::mem::replace(&mut ext.data, Box::new([])))
     }
@@ -508,7 +548,7 @@ impl Heap {
     /// Cap-checked `HostArena` slice push enforcing `max_heap_bytes` before OS allocation.
     ///
     /// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — cap-checked HostArena
-    pub fn host_arena_push_slice(&mut self, data: &[u8]) -> Result<(*const u8, usize), OutOfMemory> {
+    pub fn host_arena_push_slice(&mut self, data: &[u8]) -> Result<(u32, usize), OutOfMemory> {
         if self.is_poisoned() { return Err(OutOfMemory); }
         let need = self.host_arena.as_ref().map_or_else(
             || if data.len() > 32 * 1024 { data.len() } else { 64 * 1024 },
@@ -517,26 +557,34 @@ impl Heap {
         if self.charged_bytes().saturating_add(need) > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
-        Ok(self.host_arena.get_or_insert_with(HostArena::new).push_slice(data))
+        let (ptr, len) = self.host_arena.get_or_insert_with(HostArena::new).push_slice(data);
+        let handle = self.ept.push_arena_entry(ptr, len, EPT_KIND_STRING);
+        Ok((handle, len))
     }
 
     /// Cap-checked `HostArena` owned-buffer push enforcing `max_heap_bytes`.
-    pub fn host_arena_push_bytes(&mut self, data: Box<[u8]>) -> Result<(*const u8, usize), OutOfMemory> {
+    pub fn host_arena_push_bytes(&mut self, data: Box<[u8]>) -> Result<(u32, usize), OutOfMemory> {
         if self.is_poisoned() || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
-        Ok(self.host_arena.get_or_insert_with(HostArena::new).push_bytes(data))
+        let (ptr, len) = self.host_arena.get_or_insert_with(HostArena::new).push_bytes(data);
+        let handle = self.ept.push_arena_entry(ptr, len, EPT_KIND_STRING);
+        Ok((handle, len))
     }
 
     /// End the turn's `HostArena` safely: triggers a minor GC so any surviving `HostArena`
     /// strings copy-on-promote into old gen, then drops the arena cleanly.
     pub fn end_host_arena(&mut self, roots: &mut dyn RootVisitor) -> Result<(), OutOfMemory> {
         if self.is_poisoned() {
+            self.host_arena = None;
+            self.ept.clear_arena();
             return Err(OutOfMemory);
         }
         if self.host_arena.is_some() {
-            self.collect_minor(roots)?;
+            let res = self.collect_minor(roots);
             self.host_arena = None;
+            self.ept.clear_arena();
+            res?;
         }
         Ok(())
     }
@@ -750,6 +798,11 @@ impl Heap {
         if cfg!(debug_assertions) || self.gc_stress {
             self.poison_range(self.nursery_start, old_nursery_ptr);
         }
+        if self.remembered_charged_bytes > 0 {
+            self.release_aux(self.remembered_charged_bytes);
+            self.remembered_charged_bytes = 0;
+        }
+        self.ept.clear_borrowed_arena();
         self.minor_gcs += 1;
         self.minor_telemetry.record(t0.elapsed().as_nanos() as u64);
         Ok(())
@@ -998,10 +1051,15 @@ impl Heap {
             return Err(OutOfMemory);
         }
         roots.finish_major_gc(true);
+        self.ept.clear_borrowed_arena();
+        if self.remembered_charged_bytes > 0 {
+            self.release_aux(self.remembered_charged_bytes);
+            self.remembered_charged_bytes = 0;
+        }
 
         // Sweep unmarked external payloads, trim trailing dead slots, and rebuild O(1) freelist.
         let (mut new_ext_bytes, mut live_count) = (0usize, 0usize);
-        for ext in &mut self.externals {
+        for (i, ext) in self.externals.iter_mut().enumerate() {
             if ext.live && ext.marked {
                 new_ext_bytes += ext.data.len();
                 live_count += 1;
@@ -1009,9 +1067,11 @@ impl Heap {
                 ext.live = false;
                 ext.used_len = 0;
                 ext.data = Box::new([]);
+                self.ept.clear_gc_entry(i as u32);
             }
         }
         while self.externals.last().is_some_and(|e| !e.live) { self.externals.pop(); }
+        self.ept.truncate_gc(self.externals.len());
         self.external_free.clear();
         for (i, ext) in self.externals.iter().enumerate() {
             if !ext.live { self.external_free.push(i as u32); }
@@ -1152,6 +1212,12 @@ impl Heap {
         if hdr.kind() == Some(CellKind::StringExternal) && (hdr.flags() & FLAG_HOST_ARENA) != 0 {
             let ext = unsafe { &*(src as *const StringExternalCell) };
             let byte_len = ext.byte_len as usize;
+            let src_ptr = self
+                .ept
+                .resolve(ext.ept_handle, EPT_KIND_STRING)
+                .filter(|&(_, elen)| byte_len <= elen)
+                .map(|(p, _)| p as *const u8)
+                .ok_or(OutOfMemory)?;
             let dst_off = if byte_len <= LARGE_PAYLOAD_THRESHOLD {
                 let sz = string_inline_size(byte_len);
                 let dst = self.alloc_old_raw(sz).ok_or(OutOfMemory)?;
@@ -1167,7 +1233,7 @@ impl Heap {
                     (*s).hash = ext.hash;
                     (*s).byte_len = ext.byte_len;
                     core::ptr::copy_nonoverlapping(
-                        ext.data_ptr,
+                        src_ptr,
                         dst_ptr.add(core::mem::size_of::<StringInlineCell>()),
                         byte_len,
                     );
@@ -1179,8 +1245,9 @@ impl Heap {
                 if self.old_ptr.checked_add(cell_sz).is_none_or(|n| n > self.old_limit) {
                     return Err(OutOfMemory);
                 }
-                let slice = unsafe { core::slice::from_raw_parts(ext.data_ptr, byte_len) };
-                let (ext_id, owned_ptr) = self.alloc_external(slice.to_vec().into_boxed_slice())?;
+                let slice = unsafe { core::slice::from_raw_parts(src_ptr, byte_len) };
+                let (ext_id, ept_handle) =
+                    self.alloc_external(slice.to_vec().into_boxed_slice(), EPT_KIND_STRING)?;
                 self.externals[ext_id as usize].marked = true;
                 let dst = self
                     .alloc_old_raw(core::mem::size_of::<StringExternalCell>())
@@ -1195,7 +1262,8 @@ impl Heap {
                     );
                     (*s).hash = ext.hash;
                     (*s).ext_id = ext_id;
-                    (*s).data_ptr = owned_ptr;
+                    (*s).ept_handle = ept_handle;
+                    (*s).ept_pad = 0;
                     (*s).byte_len = ext.byte_len;
                     (*s).pad = 0;
                 }
@@ -1271,30 +1339,6 @@ impl Heap {
         &self.externals
     }
 
-    /// Zero out every live `TypedArrayCell` viewing `ab_ptr` across template, nursery, and active old space.
-    pub fn detach_typed_arrays_for_buffer(&mut self, ab_ptr: HeapPtr32) {
-        let base = self.cage.base_ptr();
-        let old_start = if self.old_in_b { self.old_b_start } else { self.old_a_start };
-        for (start, end) in [(8u32, self.template_ptr), (self.nursery_start, self.nursery_ptr), (old_start, self.old_ptr)] {
-            let mut off = start;
-            while off < end {
-                let p = unsafe { base.add(off as usize) };
-                let hdr = unsafe { *(p as *const CellHeader) };
-                let sz = unsafe { cell_byte_size(p) };
-                if hdr.kind() == Some(CellKind::TypedArray) {
-                    let ta = unsafe { &mut *(p as *mut TypedArrayCell) };
-                    if ta.buffer == ab_ptr {
-                        ta.header = CellHeader::new(CellKind::TypedArray, 0, hdr.aux(), 0);
-                        ta.byte_offset = 0;
-                        ta.byte_len = 0;
-                        ta.data_ptr = core::ptr::null_mut();
-                    }
-                }
-                off += align8(sz) as u32;
-            }
-        }
-    }
-
     /// Walk all live cells in template `[8..template_ptr)` and active old semi-space `[old_start..old_ptr)`.
     pub fn for_each_live_cell<F: FnMut(HeapPtr32, CellHeader, *const u8)>(&self, mut f: F) {
         let base = self.cage.base_ptr();
@@ -1367,7 +1411,10 @@ impl Heap {
         self.old_limit = old_start + self.old_space_size;
         self.nursery_ptr = self.nursery_start;
         self.remembered.clear();
+        self.remembered_charged_bytes = 0;
         self.host_arena = None;
+        self.ept.clear_arena();
+        self.ept.clear_all_gc();
         self.aux_bytes = 0;
         self.externals = externals;
         self.external_free.clear();
@@ -1392,62 +1439,13 @@ impl Heap {
                 }
             }
         }
-        if !self.externals.is_empty() {
-            self.rebind_external_ptrs()?;
+        if !self.externals.is_empty()
+            && let Err(e) = self.rebind_external_ptrs()
+        {
+            self.poison();
+            return Err(e);
         }
         self.oom_latched = false;
-        Ok(())
-    }
-
-    pub fn rebind_external_ptrs(&mut self) -> Result<(), OutOfMemory> {
-        let base = self.cage.base_ptr();
-        let old_start = self.active_old_start();
-        let ranges = [(8u32, self.template_ptr), (old_start, self.old_ptr)];
-        // Pass 1: rebind StringExternal, ArrayBuffer, and external BigInt cells from ext_id.
-        for &(start, end) in &ranges {
-            let mut off = start;
-            while off < end {
-                let p = unsafe { base.add(off as usize) };
-                let hdr = unsafe { *(p as *const CellHeader) };
-                let sz = unsafe { cell_byte_size(p) };
-                match hdr.kind() {
-                    Some(CellKind::StringExternal) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
-                        let cell = unsafe { &mut *(p as *mut StringExternalCell) };
-                        let ext = self.externals.get(cell.ext_id as usize).filter(|e| e.live).ok_or(OutOfMemory)?;
-                        cell.data_ptr = ext.data.as_ptr();
-                    }
-                    Some(CellKind::ArrayBuffer) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
-                        let cell = unsafe { &mut *(p as *mut ArrayBufferCell) };
-                        let ext = self.externals.get_mut(cell.ext_id as usize).filter(|e| e.live).ok_or(OutOfMemory)?;
-                        cell.data_ptr = ext.data.as_mut_ptr();
-                    }
-                    Some(CellKind::BigInt) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
-                        let cell = unsafe { &mut *(p as *mut BigIntCell) };
-                        let ext = self.externals.get(cell.inline_i64 as u32 as usize).filter(|e| e.live).ok_or(OutOfMemory)?;
-                        cell.data_ptr = ext.data.as_ptr();
-                    }
-                    _ => {}
-                }
-                off += align8(sz) as u32;
-            }
-        }
-        // Pass 2: rebind TypedArray cached data_ptr from its rebound ArrayBuffer.
-        for &(start, end) in &ranges {
-            let mut off = start;
-            while off < end {
-                let p = unsafe { base.add(off as usize) };
-                let hdr = unsafe { *(p as *const CellHeader) };
-                let sz = unsafe { cell_byte_size(p) };
-                if hdr.kind() == Some(CellKind::TypedArray) {
-                    let ta = unsafe { &mut *(p as *mut TypedArrayCell) };
-                    if !ta.buffer.is_null() {
-                        let ab = unsafe { &*(base.add(ta.buffer.raw() as usize) as *const ArrayBufferCell) };
-                        ta.data_ptr = if ab.data_ptr.is_null() { core::ptr::null_mut() } else { unsafe { ab.data_ptr.add(ta.byte_offset as usize) } };
-                    }
-                }
-                off += align8(sz) as u32;
-            }
-        }
         Ok(())
     }
 }

@@ -6,7 +6,7 @@
 
 use crate::abi::{
     ByValEntry, CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW,
-    DISPATCH_VERIFY_ERR, Pic4, VmState,
+    DISPATCH_VERIFY_ERR, Pic4, StateBox, VmState,
 };
 use crate::builtins::BuiltinId;
 pub use crate::callbacks::{BoundCallback, IterKind, MajorCallbackGc};
@@ -142,7 +142,7 @@ pub struct Vm {
     pub wk: WellKnownAtoms,
     pub regexps: RegExpCache,
     pub symbols: SymbolTable,
-    pub state: Box<VmState>,
+    pub state: StateBox,
     pub by_val_get: Box<[ByValEntry; 256]>,
     pub by_val_put: Box<[ByValEntry; 256]>,
     pub mega_get: Box<[crate::abi::MegaGetEntry; 1024]>,
@@ -218,7 +218,8 @@ pub struct Vm {
 impl Vm {
     /// Allocate an uninitialized VM shell (used by `snapshot::restore_snapshot`).
     pub fn new_empty(cfg: VmConfig) -> Result<Self, VmError> {
-        let heap = Heap::new(cfg.max_heap_bytes).map_err(|e| VmError::Internal(e.to_owned()))?;
+        let heap = Heap::new_with_hardened_va(cfg.max_heap_bytes, cfg.hardened_va_cage)
+            .map_err(|e| VmError::Internal(e.to_owned()))?;
         let mut reg_stack = vec![Value(0); DEFAULT_REG_STACK_LEN].into_boxed_slice();
         let max_frames = cfg.max_frames.clamp(8, DEFAULT_MAX_FRAMES);
         let mut frames = vec![CallFrame::zeroed(); max_frames].into_boxed_slice();
@@ -235,7 +236,7 @@ impl Vm {
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
         let ascii_chars_ptr = ascii_chars.as_ptr();
 
-        let state = Box::new(VmState {
+        let state = StateBox::new(VmState {
             vm_ptr: core::ptr::null_mut(),
             cage_base,
             nursery_ptr,
@@ -307,6 +308,10 @@ impl Vm {
             pad2: 0,
             obj_len_shapes: [0; 4],
             obj_len_slots: [0; 4],
+            ept_entries: heap.ept.gc_raw_parts().0,
+            arena_ept_entries: heap.ept.arena_raw_parts().0,
+            ept_len: heap.ept.gc_raw_parts().1,
+            arena_ept_len: heap.ept.arena_raw_parts().1,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -582,6 +587,12 @@ impl Vm {
             );
         }
         self.state.cage_base = self.heap.cage_base();
+        let (ept_entries, ept_len) = self.heap.ept.gc_raw_parts();
+        let (arena_ept_entries, arena_ept_len) = self.heap.ept.arena_raw_parts();
+        self.state.ept_entries = ept_entries;
+        self.state.arena_ept_entries = arena_ept_entries;
+        self.state.ept_len = ept_len;
+        self.state.arena_ept_len = arena_ept_len;
         self.state.global_obj = self.roots.intrinsics.global_obj;
         self.state.object_proto = self.roots.intrinsics.object_proto;
         self.state.array_proto = self.roots.intrinsics.array_proto;
@@ -623,18 +634,24 @@ impl Vm {
     }
 
     /// GC-safe external payload allocation synchronized with `VmState` (syncs `fp` and `nursery_ptr`!).
-    pub fn alloc_external_gc(&mut self, data: Box<[u8]>) -> Result<(u32, *const u8), OutOfMemory> {
+    ///
+    /// @ref LLP 0015#t1b-external-pointer-table-ept — returns `(ext_id, ept_handle)`
+    pub fn alloc_external_gc(
+        &mut self,
+        data: Box<[u8]>,
+        kind: u32,
+    ) -> Result<(u32, u32), OutOfMemory> {
         self.sync_heap_from_state();
         let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
         let res = self
             .heap
-            .alloc_external_gc(data, &mut self.roots)
+            .alloc_external_gc(data, kind, &mut self.roots)
             .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
         if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
             self.shapes.bump_proto_epoch();
         }
         self.sync_state_from_heap();
-        Ok((res.0, res.1 as *const u8))
+        Ok(res)
     }
 
     /// Fallible, cap-checked atom interning charged to `Heap::charge_aux`.
@@ -1242,7 +1259,7 @@ impl Vm {
             return Err(VmError::BudgetExceeded);
         }
 
-        let state_ptr: *mut VmState = &mut *self.state;
+        let state_ptr: *mut VmState = self.state.as_ptr();
         let cage_ptr = self.state.cage_base;
         let status = if let Some(aot) = aot_fn {
             if self.state.aot_depth >= crate::abi::AOT_MAX_DEPTH {

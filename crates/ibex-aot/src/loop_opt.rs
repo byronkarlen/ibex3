@@ -761,7 +761,7 @@ fn emit_uint8_sum_loop(
     let _ = writeln!(out, "        uint32_t _meta; memcpy(&_meta, _o, 4);");
     let _ = writeln!(
         out,
-        "        if (__builtin_expect((_meta & 0xffu) == CELL_TYPED_ARRAY && (_meta >> 16) == 0u, 1)) {{"
+        "        if (__builtin_expect((_meta & (0xffu | FLAG_TA_AUTO_LEN)) == CELL_TYPED_ARRAY && (_meta >> 16) == 0u, 1)) {{"
     );
     let _ = writeln!(out, "            double _di = u64_to_f64(r{ra}), _dlim = u64_to_f64(r{rb}), _acc = u64_to_f64(r{acc});");
     let _ = writeln!(
@@ -770,11 +770,12 @@ fn emit_uint8_sum_loop(
     );
     let _ = writeln!(out, "                uint32_t _i = (uint32_t)_di, _lim = (uint32_t)_dlim, _len;");
     let _ = writeln!(out, "                memcpy(&_len, _o + 4, 4);");
+    let _ = writeln!(out, "                uint8_t *_dp_rw; uint32_t _av;");
     let _ = writeln!(
         out,
-        "                if (__builtin_expect(budget > 0u && (double)_i == _di && (double)_lim == _dlim && _i < _lim && _lim <= _len && floor(_acc) == _acc && fabs(_acc) + (double)(_lim - _i) * 255.0 <= 9007199254740992.0, 1)) {{"
+        "                if (__builtin_expect(budget > 0u && (double)_i == _di && (double)_lim == _dlim && _i < _lim && _lim <= _len && ept_resolve_typed_array(vm, _o, &_dp_rw, &_av) && _lim <= _av && floor(_acc) == _acc && fabs(_acc) + (double)(_lim - _i) * 255.0 <= 9007199254740992.0, 1)) {{"
     );
-    let _ = writeln!(out, "                    const uint8_t *_dp; memcpy(&_dp, _o + 24, sizeof(_dp));");
+    let _ = writeln!(out, "                    const uint8_t *_dp = _dp_rw;");
     let _ = writeln!(out, "                    while (_i + 1u < _lim) {{");
     let _ = writeln!(out, "                        uint32_t _rem = (_lim - 1u) - _i;");
     let _ = writeln!(out, "                        uint32_t _chunk = _rem < budget ? _rem : budget;");

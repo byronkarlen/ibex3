@@ -201,7 +201,7 @@ pub fn json_stringify_full(
             let item = crate::object::get_prop_result(vm, vm.root_at(r_rep), a_i, None)
                 .inspect_err(|_| vm.pop_roots(saved))?;
             let k_str = if item.is_string() {
-                Some(unsafe { heap_string_to_rust(vm.heap.cage_base(), item.as_ptr().unwrap()) })
+                Some(unsafe { heap_string_to_rust(&vm.heap, item.as_ptr().unwrap()) })
             } else if let Some(n) = item.as_f64() {
                 Some(js_f64_to_string(n))
             } else if let Some(prim) = crate::es2024_ops::unbox_primitive(vm, item)
@@ -247,7 +247,7 @@ pub fn json_stringify_full(
         };
         " ".repeat(count)
     } else if space_live.is_string() {
-        let s = unsafe { heap_string_to_rust(vm.heap.cage_base(), space_live.as_ptr().unwrap()) };
+        let s = unsafe { heap_string_to_rust(&vm.heap, space_live.as_ptr().unwrap()) };
         let units: Vec<u16> = s.encode_utf16().take(10).collect();
         String::from_utf16_lossy(&units)
     } else {
@@ -445,7 +445,7 @@ fn write_escaped_utf16(out: &mut Vec<u8>, raw: &[u8]) {
 
 #[inline(always)]
 fn write_string_fast(vm: &Vm, ptr: HeapPtr32, out: &mut Vec<u8>, all_ascii: &mut bool) {
-    let (raw, is_tb, _, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+    let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
     if !is_tb {
         write_escaped_ascii(out, raw);
     } else {
@@ -965,7 +965,7 @@ fn stringify_object_fast(
                         continue;
                     }
                     let kstr =
-                        unsafe { heap_string_to_rust(vm.heap.cage_base(), kv.as_ptr().unwrap()) };
+                        unsafe { heap_string_to_rust(&vm.heap, kv.as_ptr().unwrap()) };
                     let atom = vm.roots.atoms.intern(&kstr);
                     let v = crate::object::get_prop_result(vm, vm.root_at(p_root), atom, None)?;
                     let prefix_len = out.len();
@@ -1056,7 +1056,7 @@ fn stringify_prop_general(
     }
     if val.is_string() {
         let ptr = val.as_ptr().unwrap();
-        let (raw, is_tb, _, _) = unsafe { string_parts(vm.heap.cage_base(), ptr) };
+        let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
         if !is_tb {
             write_escaped_ascii(out, raw);
         } else {
@@ -1147,7 +1147,7 @@ fn stringify_prop_general(
                     let kv = crate::array::array_get(vm, kp, i);
                     if kv.is_string() {
                         let s = unsafe {
-                            heap_string_to_rust(vm.heap.cage_base(), kv.as_ptr().unwrap())
+                            heap_string_to_rust(&vm.heap, kv.as_ptr().unwrap())
                         };
                         let a = vm.roots.atoms.intern(&s);
                         v.push((a, s));

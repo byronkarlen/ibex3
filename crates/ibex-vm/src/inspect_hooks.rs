@@ -189,7 +189,7 @@ impl Vm {
             hdr.kind(),
             Some(CellKind::StringInline | CellKind::StringExternal | CellKind::StringSlice)
         ) {
-            Some(unsafe { heap_string_to_rust(self.heap.cage_base(), ptr) })
+            Some(unsafe { heap_string_to_rust(&self.heap, ptr) })
         } else {
             None
         }
@@ -520,8 +520,11 @@ impl Vm {
                     if (hdr.flags() & FLAG_EXTERNAL) != 0 {
                         reachable_externals.insert(cell.ext_id);
                     } else if (hdr.flags() & FLAG_HOST_ARENA) != 0
-                        && !cell.data_ptr.is_null()
-                        && self.heap.is_in_host_arena(cell.data_ptr)
+                        && let Some((dp, _)) = self
+                            .heap
+                            .ept
+                            .resolve(cell.ept_handle, ibex_heap::EPT_KIND_STRING)
+                        && self.heap.is_in_host_arena(dp)
                     {
                         has_slab_backed_arena_str = true;
                     }
@@ -694,21 +697,25 @@ impl Vm {
             }
             CellKind::Array => (HeapNodeKind::Array, "Array".to_owned()),
             CellKind::StringInline | CellKind::StringSlice => {
-                let s = unsafe { heap_string_to_rust(self.heap.cage_base(), ptr) };
+                let s = unsafe { heap_string_to_rust(&self.heap, ptr) };
                 (HeapNodeKind::String, truncate_label(&s, 64))
             }
             CellKind::StringExternal => {
                 let cell = unsafe { &*(raw as *const StringExternalCell) };
+                let resolved_ptr = self
+                    .heap
+                    .ept
+                    .resolve(cell.ept_handle, ibex_heap::EPT_KIND_STRING)
+                    .map(|(p, _)| p as *const u8);
                 let in_arena = (hdr.flags() & FLAG_HOST_ARENA) != 0
-                    && !cell.data_ptr.is_null()
-                    && self.heap.is_in_host_arena(cell.data_ptr);
+                    && resolved_ptr.is_some_and(|dp| self.heap.is_in_host_arena(dp));
                 // Caller-borrowed strings (`intern_borrowed_ascii`) have FLAG_HOST_ARENA set but
                 // live outside `Heap::host_arena`, so account their bytes directly on the string.
                 if (hdr.flags() & FLAG_HOST_ARENA) != 0 && !in_arena {
                     *self_size = self_size.saturating_add(cell.byte_len as usize);
                 }
-                let s = if !cell.data_ptr.is_null() && cell.byte_len <= 128 {
-                    unsafe { heap_string_to_rust(self.heap.cage_base(), ptr) }
+                let s = if resolved_ptr.is_some() && cell.byte_len <= 128 {
+                    unsafe { heap_string_to_rust(&self.heap, ptr) }
                 } else if in_arena {
                     format!("(host-arena string len={})", cell.byte_len)
                 } else if (hdr.flags() & FLAG_HOST_ARENA) != 0 {
@@ -730,7 +737,7 @@ impl Vm {
             CellKind::NativeFn => {
                 let nf = unsafe { &*(raw as *const NativeFnCell) };
                 let name = if !nf.name_str.is_null() {
-                    let s = unsafe { heap_string_to_rust(self.heap.cage_base(), nf.name_str) };
+                    let s = unsafe { heap_string_to_rust(&self.heap, nf.name_str) };
                     if hdr.extra == BuiltinId::InvokeHostCap as u32 {
                         format!("HostCap:{s}")
                     } else if !s.is_empty() {
@@ -785,7 +792,7 @@ impl Vm {
             CellKind::RegExp => {
                 let re = unsafe { &*(raw as *const RegExpCell) };
                 let pat = if !re.source.is_null() {
-                    unsafe { heap_string_to_rust(self.heap.cage_base(), re.source) }
+                    unsafe { heap_string_to_rust(&self.heap, re.source) }
                 } else {
                     String::new()
                 };
@@ -988,8 +995,11 @@ impl Vm {
                     );
                 } else if (hdr.flags() & FLAG_HOST_ARENA) != 0
                     && emit_host_arena
-                    && !cell.data_ptr.is_null()
-                    && self.heap.is_in_host_arena(cell.data_ptr)
+                    && let Some((dp, _)) = self
+                        .heap
+                        .ept
+                        .resolve(cell.ept_handle, ibex_heap::EPT_KIND_STRING)
+                    && self.heap.is_in_host_arena(dp)
                 {
                     visitor.on_edge(
                         from,

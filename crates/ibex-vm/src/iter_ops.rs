@@ -382,7 +382,7 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
         IterKind::StringChars => {
             let sp = target.as_ptr().unwrap();
             let (step_char, next_idx) = unsafe {
-                let (bytes, two_byte, utf16_len, _) = string_parts(vm.heap.cage_base(), sp);
+                let (bytes, two_byte, utf16_len, _) = string_parts(&vm.heap, sp);
                 let i = idx as usize;
                 if i >= utf16_len as usize {
                     (None, idx)
@@ -843,7 +843,7 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
     let d_root = vm.push_root(Value::from_object(dst));
     let src_live = vm.root_at(saved);
     if src_live.is_string() {
-        let len = unsafe { string_parts(vm.heap.cage_base(), src_live.as_ptr().unwrap()).2 };
+        let len = unsafe { string_parts(&vm.heap, src_live.as_ptr().unwrap()).2 };
         for i in 0..len {
             let key_str = i.to_string();
             let atom = vm.roots.atoms.intern(&key_str);
@@ -852,7 +852,7 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
             }
             let s_ptr = vm.root_at(saved).as_ptr().unwrap();
             let ch = unsafe {
-                let (bytes, two_byte, _, _) = string_parts(vm.heap.cage_base(), s_ptr);
+                let (bytes, two_byte, _, _) = string_parts(&vm.heap, s_ptr);
                 if !two_byte {
                     bytes[i as usize] as u16
                 } else {
@@ -1019,14 +1019,14 @@ pub fn resolve_regexp_lit_cached(
     let flags = if f_ptr.is_null() {
         0
     } else {
-        let (fb, ftb, _, _) = unsafe { string_parts(vm.heap.cage_base(), f_ptr) };
+        let (fb, ftb, _, _) = unsafe { string_parts(&vm.heap, f_ptr) };
         if ftb || !fb.is_ascii() {
             return Ok(None);
         }
         parse_flags(unsafe { core::str::from_utf8_unchecked(fb) })
             .map_err(|e| vm.make_syntax_error(&e))?
     };
-    let (pb, ptb, plen, _) = unsafe { string_parts(vm.heap.cage_base(), p_ptr) };
+    let (pb, ptb, plen, _) = unsafe { string_parts(&vm.heap, p_ptr) };
     if ptb || plen == 0 || !pb.is_ascii() {
         return Ok(None);
     }
@@ -1098,7 +1098,7 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
         && let Some(&fe) = vm.regexps.fast_table.get(compiled_id as usize)
         && fe.kind != 0
     {
-        let (r, tb, _, _) = unsafe { string_parts(vm.heap.cage_base(), str_ptr) };
+        let (r, tb, _, _) = unsafe { string_parts(&vm.heap, str_ptr) };
         if !tb {
             if fe.kind == 3 {
                 return Ok(Value::from_bool(r.contains(&(fe.aux as u8))));
@@ -1141,7 +1141,7 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     let compiled_ptr = Arc::as_ptr(vm.regexps.get(compiled_id).unwrap());
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
     let (res, steps_used) = unsafe {
-        let (r, tb, _, _) = string_parts(vm.heap.cage_base(), str_ptr);
+        let (r, tb, _, _) = string_parts(&vm.heap, str_ptr);
         let input = if tb {
             RegExpInput::Utf16(r)
         } else {
