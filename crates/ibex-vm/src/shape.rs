@@ -134,6 +134,8 @@ pub struct ShapeTable {
     pub(crate) rewind_trans_log: Vec<(u32, u32)>,
     /// Undo log of template shape IDs `< rewind_base_len` whose lazy `enum_cache` was populated.
     pub(crate) rewind_enum_log: Vec<u32>,
+    /// Cached `(proto_epoch, clean)` for unmodified `RegExp.prototype` fast paths.
+    pub(crate) regexp_proto_clean: (u32, bool),
 }
 
 impl ShapeTable {
@@ -159,6 +161,7 @@ impl ShapeTable {
             rewind_tainted: false,
             rewind_trans_log: Vec::new(),
             rewind_enum_log: Vec::new(),
+            regexp_proto_clean: (u32::MAX, false),
         }
     }
 
@@ -220,6 +223,7 @@ impl ShapeTable {
         self.charged_bytes = 0;
         self.rewind_base_len = tmpl.shapes.len() as u32;
         self.rewind_tainted = false;
+        self.regexp_proto_clean = (u32::MAX, false);
     }
 
     pub fn new() -> Self {
@@ -263,6 +267,7 @@ impl ShapeTable {
             rewind_tainted: false,
             rewind_trans_log: Vec::new(),
             rewind_enum_log: Vec::new(),
+            regexp_proto_clean: (u32::MAX, false),
         }
     }
 

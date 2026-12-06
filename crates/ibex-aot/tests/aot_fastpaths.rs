@@ -739,3 +739,106 @@ print(computeWithLicm(16, 4) + "#" + testKnownNumEdgeCases("hi"));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+/// Wave 6 (`LLP 0007.008`): AOT inline `CELL_ARRAY` `GetByVal` probe under `compact_ics`
+/// (packed SmallValue, packed doubles, holes, negative/OOB/float indices, TypedArray fallback)
+/// and top-level 1-arg `String.prototype.indexOf`/`includes` (ASCII, old-space/marked strings,
+/// empty needle, UTF-16 fallback, 2-arg fallback) under UBSan + GC stress + step-fuel.
+#[test]
+fn aot_compact_getbyval_array_and_string_indexof_includes_ubsan() {
+    let (dir, rt) = (TempDir::new("w6_gbv_idx"), ensure_aot_rt_lib());
+    let src = r##"
+function scanBatch(objs, nums, holey, ta, paths) {
+    let acc = 0;
+    for (let i = 0; i < objs.length; i++) {
+        const o = objs[i];
+        acc += o.v;
+    }
+    for (let i = 0; i < nums.length; i++) {
+        acc += nums[i];
+    }
+    // Holey array, negative, OOB, and fractional indices must bail out soundly.
+    let holeSum = 0;
+    for (let i = -1; i <= holey.length; i++) {
+        const v = holey[i];
+        holeSum += v === undefined ? 100 : v;
+    }
+    const frac = nums[1.5] === undefined ? 1 : 0;
+    // TypedArray GetByVal must fall back cleanly.
+    let taSum = 0;
+    for (let i = 0; i < ta.length; i++) taSum += ta[i];
+    // 1-arg String.prototype.indexOf / includes + fallbacks (empty, OOB, UTF-16, 2-arg, coerced)
+    // (Enough branches to trigger `compact_ics` and exercise Wave 6's inline `CELL_ARRAY` GetByVal probe!)
+    let strScore = 0;
+    for (let i = 0; i < paths.length; i++) {
+        const p = paths[i];
+        if (p.indexOf("token=") >= 0) strScore += 10;
+        if (p.includes("admin")) strScore += 3;
+        if (p.indexOf("") === 0) strScore += 1;
+        if (p.includes("not-present-anywhere-at-all-xyz")) strScore += 1000;
+        if (p.indexOf("a", 2) >= 2) strScore += 2;
+        if (p.indexOf(42) >= 0) strScore += 7;
+        if (p.includes("v1")) strScore += 1;
+        else if (p.includes("health")) strScore += 1;
+        else if (p.includes("panel")) strScore += 1;
+        else if (p.includes("42")) strScore += 1;
+        else if (p.includes("users")) strScore += 1;
+        else if (p.includes("api")) strScore += 1;
+        else if (p.includes("xyz")) strScore += 1;
+        else if (p.includes("abc")) strScore += 1;
+    }
+    const u16 = "hi\uD83D\uDE80token=ok";
+    const u16Hit = u16.indexOf("token=") + (u16.includes("\uD83D\uDE80") ? 100 : 0);
+    return [Math.round(acc * 10), holeSum, frac, taSum, strScore, u16Hit].join("|");
+}
+
+const objs = [];
+const nums = [];
+for (let i = 0; i < 40; i++) {
+    objs.push({ v: i + 1 });
+    nums.push(i * 0.5);
+}
+const holey = [1, , 3, , 5];
+const ta = new Uint16Array([10, 20, 30, 40]);
+const paths = [
+    "/api/v1/users?token=abc42",
+    "/admin/panel",
+    "/health",
+    "/api/42/admin?token=xyz",
+    "a",
+];
+// Allocate churn to exercise GC/marking before calling scanBatch
+let churn = [];
+for (let k = 0; k < 200; k++) churn.push("str_" + k);
+print(scanBatch(objs, nums, holey, ta, paths) + "|" + churn.length);
+"##;
+    let ibc = compile_js(src);
+    let c_src = ibex_aot::emit_c_module(&ibc).expect("emit_c_module failed");
+    assert!(
+        c_src.contains("_gbv_hit"),
+        "expected Wave 6 inline CELL_ARRAY GetByVal probe (`_gbv_hit`) in emitted C"
+    );
+
+    let (interp_out, _) = run_interpreted(&ibc);
+    let bin = dir.path().join("w6_gbv_idx_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (args, gc_stress) in [(&[][..], false), (&[][..], true), (&["--step-fuel", "11"][..], false)] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}

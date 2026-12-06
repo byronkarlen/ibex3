@@ -404,3 +404,72 @@ fn zero_alloc_root_struct_and_deep_seen_set_cycle_detection() {
     .unwrap();
     assert_eq!(parsed_opt, OptRow { a: 7, b: None });
 }
+
+/// Wave 6 (`LLP 0007.008`): single-pass SWAR `alloc_str_nursery_fast` rollback on non-ASCII
+/// strings at every length boundary and `write_inline_slot_rooted` old-space write-barrier
+/// soundness under `gc_stress`.
+#[test]
+fn nursery_swar_str_alloc_rollback_and_inline_slot_gc_stress() {
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct Row {
+        id: u32,
+        score: f64,
+        ok: bool,
+        tag: String,
+        note: Option<String>,
+    }
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    // Test ASCII & non-ASCII rollback (non-ASCII at start, middle, and last byte) across SWAR chunk boundaries.
+    for len in [0usize, 1, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 255, 512, 1024, 2048] {
+        let ascii: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let v_a = to_js(&mut vm, &ascii).unwrap();
+        let back_a: String = from_js(&vm, v_a).unwrap();
+        assert_eq!(back_a, ascii);
+
+        if len > 0 {
+            for pos in [0, len / 2, len - 1] {
+                let mut s = String::with_capacity(len + 4);
+                for i in 0..len {
+                    if i == pos {
+                        s.push('\u{00e9}');
+                    } else {
+                        s.push((b'A' + (i % 26) as u8) as char);
+                    }
+                }
+                let v_u = to_js(&mut vm, &s).unwrap();
+                let back_u: String = from_js(&vm, v_u).unwrap();
+                assert_eq!(back_u, s);
+            }
+        }
+    }
+
+    // Exercise write_inline_slot_rooted under gc_stress so newly-allocated objects get promoted
+    // into old space mid-struct-serialization and nursery string/box values MUST trigger the
+    // remembered-set write barrier.
+    vm.heap.gc_stress = true;
+    let rows: Vec<Row> = (0..32)
+        .map(|i| Row {
+            id: i,
+            score: if i % 3 == 0 { (i as f64) + 0.5 } else { i as f64 },
+            ok: (i & 1) == 0,
+            tag: if i % 4 == 0 {
+                format!("caf\u{00e9}_{i}")
+            } else {
+                format!("svc_tag_{i:04}")
+            },
+            note: if i % 5 == 0 {
+                Some(format!("note_payload_{i}_abcdefgh"))
+            } else {
+                None
+            },
+        })
+        .collect();
+    let js_rows = to_js(&mut vm, &rows).unwrap();
+    let root = vm.push_root(js_rows);
+    vm.heap.collect_major(&mut vm.roots).unwrap(); // force major GC to verify all remembered-set pointers survived intact!
+    let live = vm.root_at(root);
+    let back_rows: Vec<Row> = from_js(&vm, live).unwrap();
+    vm.pop_roots(root);
+    assert_eq!(back_rows, rows);
+}

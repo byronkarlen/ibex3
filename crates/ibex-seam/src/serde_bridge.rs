@@ -13,8 +13,8 @@ use crate::direct::{
 };
 use crate::serde_fast::{
     DeserBudget, DeserShapeCache, SeenSet, SerdeToJsCache, alloc_empty_root_object,
-    stamp_object_shape, static_key_eq, transition_prefix_in_place, try_match_inline_struct_plan,
-    write_inline_slot_rooted,
+    alloc_str_nursery_fast, stamp_object_shape, static_key_eq, transition_prefix_in_place,
+    try_match_inline_struct_plan, write_inline_slot_rooted,
 };
 pub use crate::serde_fast::{
     MAX_SERDE_BYTES, MAX_SERDE_DEPTH, MAX_SERDE_NODES, SerdeLimits, SerdeSeamError,
@@ -148,15 +148,9 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         let s = v.encode_utf8(&mut buf);
         self.serialize_str(s)
     }
-    #[inline]
+    #[inline(always)]
     fn serialize_str(self, v: &str) -> Result<Value, Self::Error> {
-        let ptr = if v.is_ascii() {
-            self.vm.alloc_ascii_fast(v.as_bytes())
-        } else {
-            self.vm.alloc_str(v)
-        }
-        .map_err(|_| SerdeSeamError("out of memory".into()))?;
-        Ok(Value::from_string(ptr))
+        alloc_str_nursery_fast(self.vm, v)
     }
     fn serialize_bytes(self, v: &[u8]) -> Result<Value, Self::Error> {
         alloc_uint8_array_from_bytes(self.vm, v)

@@ -219,3 +219,60 @@ fn bigint_symbol_constructors_template_toprimitive_promise_and_regexp_replace_al
         false,
     );
 }
+
+#[test]
+fn regexp_replace_and_flags_fast_path_observes_proto_overrides() {
+    run_ok(
+        r#"
+        // Baseline fast path (non-global, global, sticky, empty match, $&, $1, $$)
+        if ("/a?token=abc123&x=1".replace(/token=[a-zA-Z0-9_-]+/, "token=[REDACTED]") !== "/a?token=[REDACTED]&x=1") {
+            throw new Error("plain replace mismatch");
+        }
+        if ("a1b2".replace(/(\d)/g, "[$1$$]") !== "a[1$]b[2$]") {
+            throw new Error("global capture replace mismatch");
+        }
+        const sticky = /foo/y;
+        sticky.lastIndex = 3;
+        if ("barfoo".replace(sticky, "baz") !== "barbaz" || sticky.lastIndex !== 6) {
+            throw new Error("sticky replace mismatch");
+        }
+
+        // 1) Overriding RegExp.prototype[Symbol.replace] must be observed
+        const origSymRep = RegExp.prototype[Symbol.replace];
+        RegExp.prototype[Symbol.replace] = function(s, r) { return "custom:" + s + ":" + r; };
+        const r1 = "abc".replace(/b/, "X");
+        RegExp.prototype[Symbol.replace] = origSymRep;
+        if (r1 !== "custom:abc:X") throw new Error("Symbol.replace override missed: " + r1);
+
+        // 2) Overriding RegExp.prototype.exec must be observed
+        const origExec = RegExp.prototype.exec;
+        let execCalls = 0;
+        RegExp.prototype.exec = function(s) { execCalls++; return origExec.call(this, s); };
+        const r2 = "abc".replace(/b/, "Y");
+        RegExp.prototype.exec = origExec;
+        if (r2 !== "aYc" || execCalls !== 1) throw new Error("exec override missed: " + r2 + "/" + execCalls);
+
+        // 3) Overriding a flag getter (RegExp.prototype.global) must be observed
+        const origGlobalDesc = Object.getOwnPropertyDescriptor(RegExp.prototype, "global");
+        Object.defineProperty(RegExp.prototype, "global", { get() { return false; }, configurable: true });
+        const r3 = "aba".replace(/a/g, "Z");
+        const f3 = (/a/g).flags;
+        Object.defineProperty(RegExp.prototype, "global", origGlobalDesc);
+        if (r3 !== "Zba" || f3 !== "") throw new Error("global getter override missed: " + r3 + "/" + f3);
+
+        // 4) Defining Object.prototype.unicodeSets must be observed by RegExp.prototype.flags
+        Object.defineProperty(Object.prototype, "unicodeSets", { get() { return true; }, configurable: true });
+        const f4 = (/a/).flags;
+        delete Object.prototype.unicodeSets;
+        if (f4 !== "v") throw new Error("Object.prototype.unicodeSets missed: " + f4);
+
+        // 5) Own non-writable lastIndex on a global RegExp must throw TypeError
+        const frozenLi = /a/g;
+        Object.defineProperty(frozenLi, "lastIndex", { value: 1, writable: false });
+        let liThrew = false;
+        try { "aba".replace(frozenLi, "X"); } catch (e) { liThrew = e instanceof TypeError; }
+        if (!liThrew) throw new Error("non-writable lastIndex must throw TypeError");
+        "#,
+        false,
+    );
+}

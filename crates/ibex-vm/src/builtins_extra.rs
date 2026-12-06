@@ -643,6 +643,14 @@ pub fn call_builtin_extra(
             if !this.is_object() {
                 return Err(vm.make_type_error("RegExp.prototype.flags requires an object"));
             }
+            if crate::regexp_js::is_regexp(vm, this) && crate::object_fast::is_regexp_proto_clean(vm) {
+                let c = unsafe { &*(vm.heap.ptr_to_raw(this.as_ptr().unwrap()) as *const ibex_heap::RegExpCell) };
+                if c.proto == vm.roots.intrinsics.regexp_proto && c.props.is_null() {
+                    let fs = crate::regexp::flags_to_string(c.flags);
+                    let s = vm.alloc_ascii(fs.as_bytes()).map_err(|_| vm.make_range_error("OOM"))?;
+                    return Ok(Value::from_string(s));
+                }
+            }
             let saved = vm.push_root(this);
             let mut out = String::new();
             for (prop, ch) in [

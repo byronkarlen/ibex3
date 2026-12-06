@@ -97,6 +97,76 @@ pub(crate) fn is_promise_then_clean(vm: &mut Vm) -> bool {
     clean
 }
 
+/// Cached per-`proto_epoch` check: `RegExp.prototype` has unmodified `exec`, `[Symbol.replace]`,
+/// `flags`, and all standard flag getters, and neither `RegExp.prototype` nor `Object.prototype`
+/// defines `unicodeSets`.
+///
+/// @ref LLP 0007.008#4-per-proto_epoch-clean-regexpprototype-fast-paths-shapers-object_fastrs-string_es2024rs-builtins_extrars — cached RegExp.prototype cleanliness guard
+#[inline]
+pub(crate) fn is_regexp_proto_clean(vm: &mut Vm) -> bool {
+    let ep = vm.shapes.proto_epoch;
+    if vm.shapes.regexp_proto_clean.0 == ep {
+        return vm.shapes.regexp_proto_clean.1;
+    }
+    let clean = check_regexp_proto_clean_slow(vm);
+    vm.shapes.regexp_proto_clean = (ep, clean);
+    clean
+}
+
+#[cold]
+fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
+    let rp = vm.roots.intrinsics.regexp_proto;
+    let op = vm.roots.intrinsics.object_proto;
+    if rp.is_null() || op.is_null() {
+        return false;
+    }
+    let (rsh, rproto, osh, oproto) = unsafe {
+        let rc = &*(vm.heap.ptr_to_raw(rp) as *const ObjectCell);
+        let oc = &*(vm.heap.ptr_to_raw(op) as *const ObjectCell);
+        (rc.header.extra, rc.proto, oc.header.extra, oc.proto)
+    };
+    if rproto != op || !oproto.is_null() {
+        return false;
+    }
+    let is_nf = |vm: &Vm, v: Value, bid: BuiltinId| -> bool {
+        v.is_object()
+            && unsafe {
+                let h = *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader);
+                h.kind() == Some(CellKind::NativeFn) && h.extra == bid as u32
+            }
+    };
+    let a_exec = vm.roots.atoms.intern("exec");
+    let a_sym_rep = vm.roots.atoms.intern_symbol(crate::collections::SYM_REPLACE);
+    for (atom, bid) in [(a_exec, BuiltinId::RegExpExec), (a_sym_rep, BuiltinId::RegExpSymbolReplace)] {
+        let Some(d) = vm.shapes.lookup(rsh, atom) else { return false };
+        if (d.attrs & PROP_ACCESSOR) != 0 || !is_nf(vm, read_own_slot(vm, rp, d.slot), bid) {
+            return false;
+        }
+    }
+    for (name, bid) in [
+        ("flags", BuiltinId::RegExpFlagsGetter),
+        ("hasIndices", BuiltinId::RegExpHasIndicesGetter),
+        ("global", BuiltinId::RegExpGlobalGetter),
+        ("ignoreCase", BuiltinId::RegExpIgnoreCaseGetter),
+        ("multiline", BuiltinId::RegExpMultilineGetter),
+        ("dotAll", BuiltinId::RegExpDotAllGetter),
+        ("unicode", BuiltinId::RegExpUnicodeGetter),
+        ("sticky", BuiltinId::RegExpStickyGetter),
+    ] {
+        let a = vm.roots.atoms.intern(name);
+        let Some(d) = vm.shapes.lookup(rsh, a) else { return false };
+        if (d.attrs & PROP_ACCESSOR) == 0 {
+            return false;
+        }
+        let (getter, _) = crate::descriptor::read_accessor_pair(vm, read_own_slot(vm, rp, d.slot));
+        if !is_nf(vm, getter, bid) {
+            return false;
+        }
+    }
+    let a_usets = vm.roots.atoms.intern("unicodeSets");
+    vm.shapes.lookup(rsh, a_usets).is_none() && vm.shapes.lookup(osh, a_usets).is_none()
+}
+
 /// Direct own-slot descriptor parser for plain non-accessor descriptor objects with clean `Object.prototype`.
 pub(crate) fn try_fast_parse_descriptor(
     vm: &mut Vm,

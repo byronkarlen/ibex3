@@ -380,3 +380,129 @@ fn cap_fast_f64_val_1_to_4_return_types_coercion_and_revocation() {
     );
     assert_eq!(revoked, 4.0);
 }
+
+/// Wave 6 (`LLP 0007.008`): register-ABI `(&str, ...)` CapFast leaves (`CAP_FAST_STR_VAL_1`,
+/// `CAP_FAST_STR_F64_VAL`, `CAP_FAST_STR_F64_2_VAL`) across inline ASCII, marked/old-space
+/// strings after major GC, Latin-1, UTF-16 surrogate pairs & lone surrogates, `StringSlice`,
+/// coercion fallback, and scope-exit revocation.
+#[test]
+fn register_abi_str_cap_fast_leaves_utf8_gc_and_revocation() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::{Vm, VmConfig};
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let mut seen: Vec<(String, f64, f64)> = Vec::new();
+
+    // Pre-allocate an ASCII string and promote it to old space via major GC before running!
+    let pre_ibc = compile_source(
+        r#"
+        globalThis.OLD_ASCII = "promoted-old-space-ascii-key-0123456789";
+        globalThis.LONG_ASCII = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_long_key_tail";
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(pre_ibc).unwrap();
+    vm.heap.collect_major(&mut vm.roots).unwrap(); // promotes OLD_ASCII / LONG_ASCII into old space (and exercises mark bits)
+
+    let out = vm
+        .with_fast_host_ctx(
+            &mut seen,
+            |b| {
+                b.bind_global("isBlocked", |_st: &mut Vec<(String, f64, f64)>, s: &str| -> bool {
+                    s == "bad" || s.starts_with("promoted-")
+                })?;
+                b.bind_global("tierOf", |_st: &mut Vec<(String, f64, f64)>, s: &str| -> Option<f64> {
+                    match s {
+                        "" => Some(0.0),
+                        "caf\u{00e9}" => Some(1.0),
+                        "hi\u{1f680}!" => Some(2.0),
+                        "\u{fffd}" => Some(3.0),
+                        k if k.len() > 30 => Some(k.len() as f64),
+                        _ => None,
+                    }
+                })?;
+                b.bind_global("logAlert", |st: &mut Vec<(String, f64, f64)>, svc: &str, sev: f64| {
+                    st.push((svc.to_owned(), sev, 0.0));
+                })?;
+                b.bind_global("emitDraw", |st: &mut Vec<(String, f64, f64)>, tag: &str, x: f64, y: f64| -> f64 {
+                    st.push((tag.to_owned(), x, y));
+                    (tag.len() as f64) + x + y
+                })?;
+                Ok(())
+            },
+            |vm| {
+                let ibc = compile_source(
+                    r#"
+                    globalThis.__runStrFast = function() {
+                        let ok = 0;
+                        const sliced = LONG_ASCII.slice(4, 24);
+                        for (let i = 0; i < 32; i++) {
+                            if (isBlocked("bad") === true && isBlocked("good") === false) ok += 1;
+                            if (isBlocked(OLD_ASCII) === true) ok += 1;
+                            if (tierOf("") === 0 && tierOf("nope") === undefined) ok += 1;
+                            if (tierOf(OLD_ASCII) === OLD_ASCII.length) ok += 1;
+                            if (tierOf(LONG_ASCII) === LONG_ASCII.length) ok += 1;
+                            if (tierOf("caf\u00e9") === 1) ok += 1;
+                            if (tierOf("hi\uD83D\uDE80!") === 2) ok += 1;
+                            if (tierOf("\uD800") === 3) ok += 1;
+                            if (emitDraw(sliced, 1.5, 2.5) === 24.0) ok += 1;
+                            logAlert("auth", 5);
+                        }
+                        return ok;
+                    };
+                    "#,
+                    &CompileOptions::default(),
+                )
+                .unwrap();
+                vm.run_module(ibc).unwrap();
+                let f = vm.get_global("__runStrFast");
+                let before = vm.slow_call_cnt;
+                let res = vm
+                    .call_value(f, ibex_value::Value::UNDEFINED, &[])
+                    .unwrap()
+                    .as_f64()
+                    .unwrap();
+                let after = vm.slow_call_cnt;
+                assert_eq!(
+                    after, before,
+                    "expected ZERO slow calls for CAP_FAST_STR_* leaves (ASCII, marked old-space, Latin-1, UTF-16, lone surrogate, StringSlice), got {}",
+                    after - before
+                );
+                // Coercion slow-path parity (non-string arg0 / non-number arg1..2)
+                let coerced = eval_num(
+                    vm,
+                    r#"
+                    let n = 0;
+                    if (isBlocked(123) === false) n += 1;
+                    if (tierOf(null) === undefined) n += 1;
+                    if (emitDraw(99, "1.5", "2.5") === 6.0) n += 1;
+                    logAlert(42, "7");
+                    return n;
+                    "#,
+                );
+                assert_eq!(coerced, 3.0);
+                res
+            },
+        )
+        .unwrap();
+
+    assert_eq!(out, 32.0 * 9.0);
+    assert_eq!(seen.len(), 66);
+    assert_eq!(seen[seen.len() - 2], ("99".to_owned(), 1.5, 2.5));
+    assert_eq!(seen[seen.len() - 1], ("42".to_owned(), 7.0, 0.0));
+
+    // Scope-exit revocation must throw TypeError on fast & slow paths.
+    let revoked = eval_num(
+        &mut vm,
+        r#"
+        let errs = 0;
+        try { isBlocked("bad"); } catch (e) { if (e instanceof TypeError) errs += 1; }
+        try { tierOf("caf\u00e9"); } catch (e) { if (e instanceof TypeError) errs += 1; }
+        try { logAlert("auth", 1); } catch (e) { if (e instanceof TypeError) errs += 1; }
+        try { emitDraw("sp", 1, 2); } catch (e) { if (e instanceof TypeError) errs += 1; }
+        return errs;
+        "#,
+    );
+    assert_eq!(revoked, 4.0);
+}

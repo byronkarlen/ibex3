@@ -102,6 +102,12 @@ pub const CAP_FAST_F64_VAL_1: u32 = 5;
 pub const CAP_FAST_F64_VAL_2: u32 = 6;
 pub const CAP_FAST_F64_VAL_3: u32 = 7;
 pub const CAP_FAST_F64_VAL_4: u32 = 8;
+/// Direct register-ABI `(&str, ...)` leaves returning a raw NaN-boxed `u64` (UTF-8 guaranteed).
+///
+/// @ref LLP 0007.008#1-register-abi-str--capfast-leaves-abirs-dispatch_abih-dispatch_fast_inlineh-dispatch_nativec-fast_host_descrs — direct register string-arg CapFast
+pub const CAP_FAST_STR_VAL_1: u32 = 9;
+pub const CAP_FAST_STR_F64_VAL: u32 = 10;
+pub const CAP_FAST_STR_F64_2_VAL: u32 = 11;
 /// Flag bit marking a packed generic descriptor in `CapFastEntry::kind_arity` (`LLP 0007.002` §2.2).
 pub const CAP_FAST_FLAG_DESC: u32 = 1 << 16;
 /// Flag bit marking a string-returning descriptor leaf (`LLP 0007.003` §3.1; trampoline receives `VmState *`).

@@ -558,6 +558,23 @@ pub fn builtin_string_replace(
     require_coercible_str(vm, this_val, "replace")?;
     let search = args.first().copied().unwrap_or(Value::UNDEFINED);
     let repl = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    // Sound ES2024 fast path: plain string + plain unmodified RegExp + plain string replacement.
+    if this_val.is_string()
+        && repl.is_string()
+        && crate::regexp_js::is_regexp(vm, search)
+        && crate::object_fast::is_regexp_proto_clean(vm)
+    {
+        let re_ptr = search.as_ptr().unwrap();
+        let fast_ok = unsafe {
+            let c = &*(vm.heap.ptr_to_raw(re_ptr) as *const ibex_heap::RegExpCell);
+            c.proto == vm.roots.intrinsics.regexp_proto
+                && c.props.is_null()
+                && ((c.flags & crate::regexp::FLAG_Y) == 0 || c.last_index.as_smi().is_some())
+        };
+        if fast_ok {
+            return crate::regexp_js::string_replace_regexp(vm, this_val, search, repl, false);
+        }
+    }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_search = scope.root(search);

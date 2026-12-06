@@ -345,27 +345,108 @@ pub(crate) fn alloc_empty_root_object(vm: &mut Vm, inline_cap: u16) -> Result<He
     Ok(obj_ptr)
 }
 
-/// Pack `val` into a `SmallValue` (reloading `obj_ptr` from `root_idx` afterwards in case boxing a
-/// double triggered GC), write it into inline slot `slot_idx`, and fire the generational barrier.
-#[inline]
+/// Single-pass SWAR ASCII check + nursery bump-allocation for `JsSerializer::serialize_str`.
+///
+/// @ref LLP 0007.008#3-single-pass-nursery-ascii-string-alloc--inline-write_inline_slot_rooted-cratesibex-seam — single-pass ASCII nursery string copy
+#[inline(always)]
+pub(crate) fn alloc_str_nursery_fast(vm: &mut Vm, v: &str) -> Result<Value, SerdeSeamError> {
+    let bytes = v.as_bytes();
+    let len = bytes.len();
+    if !vm.heap.gc_stress && !vm.heap.is_poisoned() && len <= 1024 {
+        let sz = ibex_heap::string_inline_size(len) as u32;
+        let off = vm.state.nursery_ptr;
+        let next = off.wrapping_add(sz);
+        if next <= vm.state.nursery_end {
+            unsafe {
+                let raw = vm.state.cage_base.add(off as usize);
+                let dst = raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>());
+                let mut hi = 0u8;
+                let mut i = 0usize;
+                while i + 8 <= len {
+                    let w = core::ptr::read_unaligned(bytes.as_ptr().add(i) as *const u64);
+                    core::ptr::write_unaligned(dst.add(i) as *mut u64, w);
+                    if (w & 0x8080_8080_8080_8080) != 0 {
+                        hi = 0x80;
+                        break;
+                    }
+                    i += 8;
+                }
+                if hi == 0 {
+                    while i < len {
+                        let b = *bytes.get_unchecked(i);
+                        *dst.add(i) = b;
+                        hi |= b;
+                        i += 1;
+                    }
+                }
+                if (hi & 0x80) == 0 {
+                    let cell = raw as *mut ibex_heap::StringInlineCell;
+                    (*cell).header = CellHeader::new(CellKind::StringInline, 0, 0, len as u32);
+                    (*cell).hash = 0;
+                    (*cell).byte_len = len as u32;
+                    vm.state.nursery_ptr = next;
+                    vm.heap.nursery_ptr = next;
+                    return Ok(Value::from_string(HeapPtr32::new(off)));
+                }
+            }
+            let ptr = vm
+                .alloc_str(v)
+                .map_err(|_| SerdeSeamError("out of memory".into()))?;
+            return Ok(Value::from_string(ptr));
+        }
+    }
+    let ptr = if v.is_ascii() {
+        vm.alloc_ascii_fast(bytes)
+    } else {
+        vm.alloc_str(v)
+    }
+    .map_err(|_| SerdeSeamError("out of memory".into()))?;
+    Ok(Value::from_string(ptr))
+}
+
+/// Pack `val` into a `SmallValue` (inline fast-pack for non-double values; falls back to
+/// `vm.pack_small_value` + root reload for boxed doubles), write it into inline slot `slot_idx`,
+/// and fire the generational barrier only when `obj_ptr` is outside the nursery.
+///
+/// @ref LLP 0007.008#3-single-pass-nursery-ascii-string-alloc--inline-write_inline_slot_rooted-cratesibex-seam — inline fast-pack & nursery barrier skip
+#[inline(always)]
 pub(crate) fn write_inline_slot_rooted(
     vm: &mut Vm,
     root_idx: usize,
     slot_idx: usize,
     val: Value,
 ) -> Result<(), &'static str> {
-    let sv = vm.pack_small_value(val).map_err(|_| "out of memory")?;
+    let sv = if val.is_string() {
+        SmallValue::from_string(val.as_ptr().unwrap())
+    } else if val.is_object() {
+        SmallValue::from_object(val.as_ptr().unwrap())
+    } else if val.is_null() {
+        SmallValue::NULL
+    } else if val.is_undefined() {
+        SmallValue::UNDEFINED
+    } else if let Some(b) = val.as_bool() {
+        if b { SmallValue::TRUE } else { SmallValue::FALSE }
+    } else if let Some(n) = val.as_f64()
+        && val.raw() != 0x8000_0000_0000_0000
+        && let Some(smi) = SmallValue::from_smi(n as i32)
+        && ((n as i32) as f64) == n
+    {
+        smi
+    } else {
+        vm.pack_small_value(val).map_err(|_| "out of memory")?
+    };
     let obj_ptr = vm
         .root_at(root_idx)
         .as_ptr()
         .expect("rooted serde struct must be an object");
     unsafe {
         let raw = vm.heap.ptr_to_raw(obj_ptr);
-        let obj = &*(raw as *const ObjectCell);
-        debug_assert!(slot_idx < obj.header.aux() as usize);
+        debug_assert!(slot_idx < (*(raw as *const ObjectCell)).header.aux() as usize);
         *(raw.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue).add(slot_idx) = sv;
     }
-    vm.heap.write_barrier_sv(obj_ptr, sv);
+    if !vm.heap.is_nursery(obj_ptr) {
+        vm.heap.write_barrier_sv(obj_ptr, sv);
+    }
     Ok(())
 }
 

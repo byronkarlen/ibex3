@@ -11,7 +11,8 @@
 use crate::abi::{
     CAP_ARG_BYTES, CAP_ARG_F64, CAP_ARG_STR, CAP_FAST_F64_1, CAP_FAST_F64_2, CAP_FAST_F64_3,
     CAP_FAST_F64_4, CAP_FAST_F64_VAL_1, CAP_FAST_F64_VAL_2, CAP_FAST_F64_VAL_3,
-    CAP_FAST_F64_VAL_4, CapFastArg, pack_cap_fast_desc,
+    CAP_FAST_F64_VAL_4, CAP_FAST_STR_F64_2_VAL, CAP_FAST_STR_F64_VAL, CAP_FAST_STR_VAL_1,
+    CapFastArg, pack_cap_fast_desc,
 };
 use crate::cap_table::CapCallback;
 use crate::vm::Vm;
@@ -991,12 +992,123 @@ impl_pure_f64_leaf!(2, CAP_FAST_F64_2, CAP_FAST_F64_VAL_2, (a0: f64, a1: f64), (
 impl_pure_f64_leaf!(3, CAP_FAST_F64_3, CAP_FAST_F64_VAL_3, (a0: f64, a1: f64, a2: f64), (0, 1, 2));
 impl_pure_f64_leaf!(4, CAP_FAST_F64_4, CAP_FAST_F64_VAL_4, (a0: f64, a1: f64, a2: f64, a3: f64), (0, 1, 2, 3));
 
-// 1-arg slice leaves
-impl_desc_leaf!(str);
+// Direct register-ABI `(&str, f64...) -> R` leaves (UTF-8 guaranteed by C fast path/fallback).
+// @ref LLP 0007.008#1-register-abi-str--capfast-leaves-abirs-dispatch_abih-dispatch_fast_inlineh-dispatch_nativec-fast_host_descrs — direct register string-arg CapFast
+macro_rules! impl_str_fast_leaf {
+    ($kind_const:ident $(, ($pname:ident : $pty:ty, $idx:expr))*) => {
+        impl<F, R> StatelessFastLeaf<(arg_marker_ty!(str), $($pty,)*), R> for F
+        where
+            F: for<'a> Fn(&'a str $(, $pty)*) -> R + 'static,
+            R: FastLeafScalarRet,
+        {
+            fn prepare_stateless(self) -> PreparedFastLeaf {
+                unsafe extern "C" fn tramp_str<F, R>(
+                    ctx: *mut c_void,
+                    ptr: *const u8,
+                    len: usize
+                    $(, $pname: $pty)*
+                ) -> u64
+                where
+                    F: for<'a> Fn(&'a str $(, $pty)*) -> R + 'static,
+                    R: FastLeafScalarRet,
+                {
+                    let s = if len == 0 {
+                        ""
+                    } else {
+                        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+                    };
+                    let f = unsafe { &*(ctx as *const F) };
+                    f(s $(, $pname)*).into_js_value().0
+                }
+                let owned = OwnedRaw::new(self);
+                let ctx = owned.as_c_void();
+                let fallback: CapCallback = Box::new(move |vm, handle, args| {
+                    let argc = args.len();
+                    let mut scope = vm.root_scope();
+                    let h_args = scope.root_slice(args);
+                    let v0 = if 0 < argc { scope.slice_get(h_args, 0) } else { Value::UNDEFINED };
+                    let s0 = crate::coerce::to_string_val(scope.vm(), v0)?;
+                    let ($($pname,)*) = ($({
+                        let v = if $idx < argc { scope.slice_get(h_args, $idx) } else { Value::UNDEFINED };
+                        crate::coerce::to_number(scope.vm(), v)?
+                    },)*);
+                    if !scope.vm().is_cap_valid(handle) {
+                        return Err(scope.vm().make_type_error("Capability has been revoked"));
+                    }
+                    Ok((unsafe { owned.as_ref() })(&s0 $(, $pname)*).into_js_value())
+                });
+                PreparedFastLeaf {
+                    fn_ptr: tramp_str::<F, R> as *const c_void,
+                    ctx,
+                    kind_arity: $kind_const,
+                    fallback,
+                    guard_owner: None,
+                }
+            }
+        }
+
+        impl<S, F, R> StatefulFastLeaf<S, (arg_marker_ty!(str), $($pty,)*), R> for F
+        where
+            S: 'static,
+            F: for<'a> Fn(&mut S, &'a str $(, $pty)*) -> R + Copy + 'static,
+            R: FastLeafScalarRet,
+        {
+            unsafe fn prepare_stateful(self, state_ptr: *mut S) -> PreparedFastLeaf {
+                unsafe extern "C" fn tramp_str<S, F, R>(
+                    ctx: *mut c_void,
+                    ptr: *const u8,
+                    len: usize
+                    $(, $pname: $pty)*
+                ) -> u64
+                where
+                    F: for<'a> Fn(&mut S, &'a str $(, $pty)*) -> R + 'static,
+                    R: FastLeafScalarRet,
+                {
+                    let s = if len == 0 {
+                        ""
+                    } else {
+                        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+                    };
+                    let b = unsafe { &*(ctx as *const BoundDescLeaf<S, F>) };
+                    (b.func)(unsafe { &mut *b.state }, s $(, $pname)*).into_js_value().0
+                }
+                let ctx = Box::into_raw(Box::new(BoundDescLeaf {
+                    state: state_ptr,
+                    func: self,
+                })) as *mut c_void;
+                let fallback: CapCallback = Box::new(move |vm, handle, args| {
+                    let argc = args.len();
+                    let mut scope = vm.root_scope();
+                    let h_args = scope.root_slice(args);
+                    let v0 = if 0 < argc { scope.slice_get(h_args, 0) } else { Value::UNDEFINED };
+                    let s0 = crate::coerce::to_string_val(scope.vm(), v0)?;
+                    let ($($pname,)*) = ($({
+                        let v = if $idx < argc { scope.slice_get(h_args, $idx) } else { Value::UNDEFINED };
+                        crate::coerce::to_number(scope.vm(), v)?
+                    },)*);
+                    if !scope.vm().is_cap_valid(handle) {
+                        return Err(scope.vm().make_type_error("Capability has been revoked"));
+                    }
+                    Ok(self(unsafe { &mut *state_ptr }, &s0 $(, $pname)*).into_js_value())
+                });
+                PreparedFastLeaf {
+                    fn_ptr: tramp_str::<S, F, R> as *const c_void,
+                    ctx,
+                    kind_arity: $kind_const,
+                    fallback,
+                    guard_owner: Some((ctx, drop_bound_desc_leaf::<S, F>)),
+                }
+            }
+        }
+    };
+}
+
+// 1-arg slice leaves (`(&str)` routed to register-ABI CAP_FAST_STR_VAL_1)
+impl_str_fast_leaf!(CAP_FAST_STR_VAL_1);
 impl_desc_leaf!(bytes);
 
-// 2-arg slice leaves (every combination with f64 / &str / &[u8])
-impl_desc_leaf!(str, f64);
+// 2-arg slice leaves (`(&str, f64)` routed to register-ABI CAP_FAST_STR_F64_VAL)
+impl_str_fast_leaf!(CAP_FAST_STR_F64_VAL, (a1: f64, 1));
 impl_desc_leaf!(f64, str);
 impl_desc_leaf!(str, str);
 impl_desc_leaf!(bytes, f64);
@@ -1005,8 +1117,8 @@ impl_desc_leaf!(bytes, bytes);
 impl_desc_leaf!(str, bytes);
 impl_desc_leaf!(bytes, str);
 
-// 3-arg slice leaves (common host APIs: emit(tag, x, y), measure(text, size, maxW), hash(buf, off, seed), etc.)
-impl_desc_leaf!(str, f64, f64);
+// 3-arg slice leaves (`(&str, f64, f64)` routed to register-ABI CAP_FAST_STR_F64_2_VAL)
+impl_str_fast_leaf!(CAP_FAST_STR_F64_2_VAL, (a1: f64, 1), (a2: f64, 2));
 impl_desc_leaf!(f64, str, f64);
 impl_desc_leaf!(str, str, f64);
 impl_desc_leaf!(bytes, f64, f64);

@@ -844,7 +844,29 @@ pub(crate) fn emit_get_by_val(
 ) {
     if ctx.compact_ics {
         let prefix = ctx.prefix;
-        let _ = write!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; if (__builtin_expect(!{prefix}_compact_get_by_val(vm, cage, r{obj}, r{key}, &_cr), 0)) {{ ");
+        // @ref LLP 0007.008#2-aot-inline-getbyval-cell_array--1-arg-stringprototypeindexofincludes — inline dense CELL_ARRAY GetByVal probe
+        if !ctx.use_ool_helpers {
+            let key_cond = if ctx.num_plan.is_num(inst_idx, key) {
+                format!("(r{obj} & PTAG_MASK) == PTAG_OBJECT")
+            } else {
+                format!("((r{obj} & PTAG_MASK) == PTAG_OBJECT) & (r{key} < FIRST_TAG_BITS)")
+            };
+            let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; int _gbv_hit = 0;");
+            let _ = writeln!(out, "      if (__builtin_expect({key_cond}, 1)) {{");
+            let _ = writeln!(out, "          const uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _oh; memcpy(&_oh, _o, 8); double _kd = u64_to_f64(r{key});");
+            let _ = writeln!(out, "          if (__builtin_expect(((uint32_t)_oh & 0xffu) == CELL_ARRAY && _kd >= 0.0 && _kd <= 2147483647.0, 1)) {{");
+            let _ = writeln!(out, "              int32_t _si = (int32_t)_kd; uint32_t _idx = (uint32_t)_si;");
+            let _ = writeln!(out, "              if (__builtin_expect((double)_si == _kd && _idx < (uint32_t)(_oh >> 32), 1)) {{");
+            let _ = writeln!(out, "                  uint32_t _st; memcpy(&_st, _o + 12, 4); uint16_t _ek = (uint16_t)(((uint32_t)_oh) >> 16);");
+            let _ = writeln!(out, "                  if (_ek == 1u) {{ uint32_t _sl; memcpy(&_sl, cage + _st + 8, 4); if (__builtin_expect(_idx < _sl, 1)) {{ uint32_t _sv; memcpy(&_sv, cage + _st + 16 + (size_t)_idx * 4u, 4); if (__builtin_expect(_sv != SV_EMPTY, 1)) {{ _cr = unpack_sv(cage, _sv); _gbv_hit = 1; }} }} }}");
+            let _ = writeln!(out, "                  else if (_ek == 0u) {{ uint32_t _dl; memcpy(&_dl, cage + _st + 8, 4); if (__builtin_expect(_idx < _dl, 1)) {{ double _dv; memcpy(&_dv, cage + _st + 16 + (size_t)_idx * 8u, 8); _cr = f64_to_u64(_dv); _gbv_hit = 1; }} }}");
+            let _ = writeln!(out, "              }}");
+            let _ = writeln!(out, "          }}");
+            let _ = writeln!(out, "      }}");
+            let _ = write!(out, "      if (__builtin_expect(!_gbv_hit && !{prefix}_compact_get_by_val(vm, cage, r{obj}, r{key}, &_cr), 0)) {{ ");
+        } else {
+            let _ = write!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; if (__builtin_expect(!{prefix}_compact_get_by_val(vm, cage, r{obj}, r{key}, &_cr), 0)) {{ ");
+        }
         ctx.spill(out, live_after, pc);
         let _ = write!(out, " _cr = ibex_slow_get_by_val(vm, r{obj}, r{key}); ");
         ctx.check_slow(out, inst_idx, pc, live_after);
