@@ -606,6 +606,7 @@ pub(crate) fn emit_get_by_id(
         let _ = writeln!(out, "              RELOAD_BUDGET(); if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
         let _ = write!(out, "              ");
         ctx.reload(out, live_after);
+        crate::dataview_opt::emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
         let _ = writeln!(out, " }} else {{ ");
         ctx.spill(out, live_after, pc);
         let _ = write!(out, " _cr = ibex_slow_get_by_id(vm, r{obj}, {atom}u, &ics[{ic}u]); ");
@@ -669,6 +670,7 @@ pub(crate) fn emit_get_by_id(
     let _ = writeln!(out, "              RELOAD_BUDGET(); if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
     let _ = write!(out, "              ");
     ctx.reload(out, live_after);
+    crate::dataview_opt::emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
     let mask = ctx.cse.active_slots_at[inst_idx];
     if mask != 0 {
         let mut m = mask;

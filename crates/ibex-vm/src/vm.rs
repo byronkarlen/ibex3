@@ -861,15 +861,22 @@ impl Vm {
         match SmallValue::try_pack_inline(v) {
             Ok(sv) => Ok(sv),
             Err(n) => {
-                let ptr = self.alloc_gc(core::mem::size_of::<BoxedDoubleCell>())?;
+                // @ref LLP 0007.004#3-serde-seam-hot-path-optimizations-vmrs-viewsrs-serde_bridgers — inline nursery bump-alloc for BoxedDoubleCell
+                let sz = core::mem::size_of::<BoxedDoubleCell>();
+                let ptr = if !self.heap.gc_stress && !self.heap.is_poisoned()
+                    && self.state.nursery_ptr.checked_add(sz as u32).is_some_and(|nx| nx <= self.state.nursery_end)
+                {
+                    let off = self.state.nursery_ptr;
+                    self.state.nursery_ptr = off + sz as u32;
+                    self.heap.nursery_ptr = off + sz as u32;
+                    HeapPtr32::new(off)
+                } else {
+                    self.alloc_gc(sz)?
+                };
                 unsafe {
-                    let cell = self.heap.ptr_to_raw(ptr) as *mut BoxedDoubleCell;
+                    let cell = self.state.cage_base.add(ptr.raw() as usize) as *mut BoxedDoubleCell;
                     (*cell).header = CellHeader::new(CellKind::BoxedDouble, 0, 0, 0);
-                    (*cell).value = if n.is_nan() {
-                        f64::from_bits(ibex_value::CANONICAL_NAN_BITS)
-                    } else {
-                        n
-                    };
+                    (*cell).value = if n.is_nan() { f64::from_bits(ibex_value::CANONICAL_NAN_BITS) } else { n };
                 }
                 Ok(SmallValue::from_boxed_double(ptr))
             }

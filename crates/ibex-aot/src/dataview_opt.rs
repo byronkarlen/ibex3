@@ -276,7 +276,9 @@ fn match_dv_calls(view: &ModuleView<'_>, fa: &FuncAnalysis) -> Vec<MatchedDvCall
 }
 
 /// Returns `true` if `op` cannot mutate prototypes, resize/detach buffers, or run arbitrary JS
-/// (aside from slow-path coercions, which trigger `check_slow` and invalidate `_dvh_ok`).
+/// on its fast path (slow paths, getters, and JS closure calls trigger `emit_dv_invalidate`).
+///
+/// @ref LLP 0007.004#1-mixed-call-aot-dataview-loop-hoisting-dataview_optrs-emitrs-emit_icrs — allow CapFast/native calls in hoisted DataView loops
 fn is_dv_loop_safe_op(op: DecodedOp) -> bool {
     matches!(
         op,
@@ -289,6 +291,22 @@ fn is_dv_loop_safe_op(op: DecodedOp) -> bool {
             | DecodedOp::LoadI8 { .. }
             | DecodedOp::LoadI32 { .. }
             | DecodedOp::LoadConstF64 { .. }
+            | DecodedOp::LoadStr { .. }
+            | DecodedOp::LoadGlobal(_)
+            | DecodedOp::LoadThis(_)
+            | DecodedOp::GetUpval { .. }
+            | DecodedOp::LoadCell { .. }
+            | DecodedOp::TypeOf { .. }
+            | DecodedOp::GetById { .. }
+            | DecodedOp::GetGlobalById { .. }
+            | DecodedOp::GetByVal { .. }
+            | DecodedOp::GetLength { .. }
+            | DecodedOp::Call { .. }
+            | DecodedOp::Call0 { .. }
+            | DecodedOp::Call1 { .. }
+            | DecodedOp::Call2 { .. }
+            | DecodedOp::Call3 { .. }
+            | DecodedOp::CallProp0 { .. }
             | DecodedOp::Add { .. }
             | DecodedOp::AddN { .. }
             | DecodedOp::Sub { .. }

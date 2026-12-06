@@ -118,7 +118,7 @@ pub(crate) fn alloc_empty_root_object(vm: &mut Vm, inline_cap: u16) -> Result<He
     let proto = vm.roots.intrinsics.object_proto;
     let root_shape = vm.shapes.root_shape_id();
     unsafe {
-        let raw = vm.heap.ptr_to_raw(obj_ptr);
+        let raw = vm.state.cage_base.add(obj_ptr.raw() as usize);
         let obj = raw as *mut ObjectCell;
         (*obj).header = CellHeader::new(CellKind::Object, 0, inline_cap, root_shape);
         (*obj).overflow = HeapPtr32::NULL;

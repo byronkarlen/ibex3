@@ -575,3 +575,75 @@ print(compactMixedWork(ab, 64) + "#" + compactPureDvHoist(ab, 64));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+/// @ref LLP 0007.004#1-mixed-call-aot-dataview-loop-hoisting-dataview_optrs-emitrs-emit_icrs — mixed-call DataView hoisting + mid-loop JS detach invalidation
+#[test]
+fn aot_dataview_mixed_call_hoist_and_midloop_detach_ubsan() {
+    let (dir, rt) = (TempDir::new("dv_mixed_call"), ensure_aot_rt_lib());
+    let src = r##"
+function detachBuf(ab) {
+    ab.transfer();
+}
+function mixedLoop(ab, n, detachAt) {
+    const dv = new DataView(ab);
+    let acc = 0.0;
+    let threwAt = -1;
+    for (let i = 0; i < n; i++) {
+        try {
+            const v = dv.getFloat32(i * 4, true);
+            acc += Math.sqrt(v * v + 1.0);
+            if (i === detachAt) {
+                detachBuf(ab);
+            }
+        } catch (e) {
+            threwAt = i;
+            break;
+        }
+    }
+    return Math.round(acc * 100) + "|" + threwAt;
+}
+
+const ab1 = new ArrayBuffer(64 * 4);
+const init1 = new DataView(ab1);
+for (let i = 0; i < 64; i++) init1.setFloat32(i * 4, i * 0.5, true);
+const r1 = mixedLoop(ab1, 64, -1);
+
+const ab2 = new ArrayBuffer(64 * 4);
+const init2 = new DataView(ab2);
+for (let i = 0; i < 64; i++) init2.setFloat32(i * 4, i * 0.5, true);
+const r2 = mixedLoop(ab2, 64, 10);
+
+print(r1 + "#" + r2);
+"##;
+    let ibc = compile_js(src);
+    let c_src = ibex_aot::emit_c_module(&ibc).expect("emit_c_module failed");
+    assert!(
+        c_src.contains("_dvh_dp_0") && c_src.contains("_dvh_len_0"),
+        "expected mixed-call DataView loop hoisting in emitted C"
+    );
+
+    let (interp_out, _) = run_interpreted(&ibc);
+    assert!(interp_out.ends_with("|11"), "expected detach at i=10 to throw at i=11, got {interp_out}");
+
+    let bin = dir.path().join("dv_mixed_call_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (args, gc_stress) in [(&[][..], false), (&[][..], true), (&["--step-fuel", "11"][..], false)] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}

@@ -361,6 +361,15 @@ pub struct AbortHookTable {
 }
 
 impl AbortHookTable {
+    /// Returns `true` iff no abort hooks or live host resources were ever registered on this table.
+    ///
+    /// @ref LLP 0007.004#23-pristine-aborthooktable-reuse-cratesibex-vmsrchostrs-realm_templaters — avoid Arc alloc on reset
+    #[inline]
+    pub fn is_pristine(&self) -> bool {
+        self.next_hook_id.load(std::sync::atomic::Ordering::Relaxed) == 0
+            && self.live_resources.load(std::sync::atomic::Ordering::Relaxed) == 0
+    }
+
     pub fn register(&self, signal_id: u64, cb: AbortHookCallback) -> u64 {
         let hook_id = self
             .next_hook_id

@@ -735,10 +735,12 @@ impl Vm {
 
         self.roots.intrinsics = tmpl.intrinsics;
         self.wk = tmpl.wk;
+        let mut shapes_rewound = false;
         if shapes_unchanged {
             self.shapes.mark_rewind_base();
         } else if same_tmpl && self.shapes.can_rewind_to(&tmpl.shapes) {
             self.shapes.rewind_to(&tmpl.shapes);
+            shapes_rewound = true;
         } else {
             self.shapes = tmpl.shapes.clone();
             self.shapes.mark_rewind_base();
@@ -811,11 +813,43 @@ impl Vm {
 
         if can_reuse_modules {
             let keep_ics = shapes_unchanged && dst_old_start == tmpl.old_start;
+            let prune_ics = !keep_ics && shapes_rewound && dst_old_start == tmpl.old_start;
+            let base_shapes = tmpl.shapes.len() as u32;
+            let tmpl_end = tmpl.template_bytes.len() as u32;
+            let old_start = tmpl.old_start;
+            let old_end = old_start.saturating_add(tmpl.old_bytes.len() as u32);
             for (mid, tm) in tmpl.modules.iter().enumerate() {
                 let m = &mut self.modules[mid];
                 // Keep any functions verified during earlier turns on the same immutable Arc<[u8]>;
-                // reset mutable PICs whenever shapes/proto_epoch changed or heap relocated.
-                if !keep_ics {
+                // selectively prune reclaimed-shape PICs on O(Δ) rewind so SYNTH_SHAPE_* and
+                // template-shape PICs stay hot across resets!
+                //
+                // @ref LLP 0007.004#22-selective-pic-pruning-on-shapetablerewind_to-cratesibex-vmsrcrealm_templaters — preserve template & synth PICs
+                if prune_ics {
+                    for slice in &mut m.ics_storage {
+                        for pic in slice.iter_mut() {
+                            for e in &mut pic.entries {
+                                let sh = e.shape_id;
+                                if sh != 0 {
+                                    let kind = e.kind_epoch & 0xff;
+                                    let reclaimed_recv = sh >= base_shapes && sh < 0xFFFF_FF00;
+                                    let reclaimed_add = kind == crate::abi::PIC_ADD_INLINE
+                                        && e.aux_u32 >= base_shapes;
+                                    let non_snapshot_holder = matches!(
+                                        kind,
+                                        crate::abi::PIC_PROTO_INLINE
+                                            | crate::abi::PIC_PROTO_OVERFLOW
+                                            | crate::abi::PIC_PROTO_GETTER
+                                    ) && !((e.aux_u32 >= 8 && e.aux_u32 < tmpl_end)
+                                        || (e.aux_u32 >= old_start && e.aux_u32 < old_end));
+                                    if reclaimed_recv || reclaimed_add || non_snapshot_holder {
+                                        *e = crate::abi::PicEntry::default();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if !keep_ics {
                     for slice in &mut m.ics_storage {
                         slice.fill(Pic4::default());
                     }
@@ -1134,9 +1168,11 @@ impl Vm {
             *live_host_roots = 0;
             cap_table.clear();
 
-            let preserved_ext = abort_hooks.clone_host_ext();
-            *abort_hooks =
-                std::sync::Arc::new(crate::host::AbortHookTable::with_host_ext(preserved_ext));
+            if std::sync::Arc::strong_count(abort_hooks) != 1 || !abort_hooks.is_pristine() {
+                let preserved_ext = abort_hooks.clone_host_ext();
+                *abort_hooks =
+                    std::sync::Arc::new(crate::host::AbortHookTable::with_host_ext(preserved_ext));
+            }
             *start_instant = std::time::Instant::now();
             *system_origin_ms = None;
             *last_perf_now_ms = 0.0;

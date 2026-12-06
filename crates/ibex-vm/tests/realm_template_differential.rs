@@ -867,3 +867,59 @@ fn realm_template_shape_rewind_pic_soundness_and_taint_fallback() {
     vm.run_module(check_ibc).unwrap();
     assert_eq!(vm.get_global("__chk").as_f64(), Some(1042.0));
 }
+
+/// @ref LLP 0007.004#22-selective-pic-pruning-on-shapetablerewind_to-cratesibex-vmsrcrealm_templaters — selective PIC pruning preserves SYNTH_SHAPE_* PICs while pruning reclaimed shapes
+#[test]
+fn realm_template_selective_pic_pruning_and_shallow_global_shape() {
+    let ibc = compile_source(
+        r#"
+        const RE = /abc/;
+        function checkReq(s, mode) {
+            const u8 = new Uint8Array(4);
+            const ok = s.startsWith("hello") && RE.test(s) && u8.byteLength === 4;
+            const o = mode === 0 ? { a: 10, b: 20 } : { x: 77, a: 33 };
+            return (ok ? 1000 : 0) + readA(o) + (typeof globalThis.perReqCap === "number" ? globalThis.perReqCap : 0);
+        }
+        function readA(o) { return o.a; }
+        globalThis.checkReq = checkReq;
+        "#,
+        &CompileOptions {
+            is_script: true,
+            ..CompileOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.slow_stats.detail = true;
+    vm.run_module(ibc).unwrap();
+    let fn_val = vm.get_global("checkReq");
+    let tmpl = vm.capture_realm_template_with_root(fn_val).unwrap();
+
+    // Warm turn 0
+    let mut non_obj_after_turn0 = 0u64;
+    for turn in 0..10 {
+        let f = vm.reset_from_template_with_root(&tmpl).unwrap();
+        let rf = vm.push_root(f);
+        // Add 4 per-request globals to globalThis (must NOT build 60-entry prop_maps on shallow children!)
+        vm.set_global("perReqCap", Value::from_f64(5.0)).unwrap();
+        vm.set_global("perReqExtra1", Value::from_f64(1.0)).unwrap();
+        vm.set_global("perReqExtra2", Value::from_f64(2.0)).unwrap();
+        vm.set_global("perReqExtra3", Value::from_f64(3.0)).unwrap();
+        let s = vm.alloc_ascii_fast(b"hello_abc").unwrap();
+        let f_live = vm.root_at(rf);
+        let res = vm
+            .call_value(f_live, Value::UNDEFINED, &[Value::from_string(s), Value::from_f64((turn & 1) as f64)])
+            .unwrap();
+        vm.pop_roots(rf);
+        assert_eq!(res.as_f64(), Some(if turn & 1 == 0 { 1015.0 } else { 1038.0 }));
+        if turn == 0 {
+            non_obj_after_turn0 = vm.slow_stats.get_id_non_obj;
+        }
+    }
+    // String.prototype.startsWith PIC (SYNTH_SHAPE_STRING) MUST stay warm across resets 1..9!
+    assert_eq!(
+        vm.slow_stats.get_id_non_obj, non_obj_after_turn0,
+        "SYNTH_SHAPE_STRING PIC must survive ShapeTable::rewind_to selective PIC pruning"
+    );
+}

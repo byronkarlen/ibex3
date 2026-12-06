@@ -1069,6 +1069,7 @@ fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8) -> Option<
 fn emit_compact_call_site(
     out: &mut String,
     ctx: &EmitCtx<'_>,
+    inst_idx: usize,
     pc: usize,
     post_pc: usize,
     dst: u8,
@@ -1097,11 +1098,15 @@ fn emit_compact_call_site(
             let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT), 1)) {{");
             let _ = writeln!(out, "          const uint8_t *_fcl = cage + (uint32_t)_cv; uint64_t _fcw; memcpy(&_fcw, _fcl, 8); uint32_t _fcm; memcpy(&_fcm, _fcl + 20, 4);");
             let _ = writeln!(out, "          if (__builtin_expect((uint8_t)_fcw == CELL_CLOSURE && (uint32_t)(_fcw >> 32) == {lid}u && _fcm == vm->cur_module_id && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid}, 1)) {{");
-            let _ = writeln!(out, "              if (__builtin_expect({prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {a0}, {a1}, {a2}, &_cret), 1)) {{ --budget; _fl_hit = 1; }}");
+            let _ = write!(out, "              if (__builtin_expect({prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {a0}, {a1}, {a2}, &_cret), 1)) {{ --budget; _fl_hit = 1;");
+            emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+            let _ = writeln!(out, " }}");
             let _ = writeln!(out, "          }}");
             let _ = writeln!(out, "      }}");
         } else if hint.is_none() && ctx.has_dispatch_leaves {
-            let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT) && {prefix}_try_fast_leaf_call(vm, cage, fp, _cv, _tv, {a0}, {a1}, {a2}, &_cret), 0)) {{ --budget; _fl_hit = 1; }}");
+            let _ = write!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT) && {prefix}_try_fast_leaf_call(vm, cage, fp, _cv, _tv, {a0}, {a1}, {a2}, &_cret), 0)) {{ --budget; _fl_hit = 1;");
+            emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+            let _ = writeln!(out, " }}");
         }
     }
     let _ = writeln!(
@@ -1121,6 +1126,7 @@ fn emit_compact_call_site(
     let _ = writeln!(out, "      }}");
     let _ = write!(out, "      ");
     ctx.reload(out, live_after);
+    emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
     let _ = writeln!(out, " }} r{dst} = _cret; }}");
 }
 
@@ -1149,6 +1155,7 @@ fn emit_call(
         emit_compact_call_site(
             out,
             ctx,
+            inst_idx,
             pc,
             post_pc,
             dst,
@@ -1264,6 +1271,7 @@ fn emit_call(
     if (hint_leaf.is_some() && argc <= 3) || use_inline_fl || use_dispatch_fl {
         let _ = writeln!(out, "              }}");
     }
+    emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
     let _ = writeln!(out, "              }}");
     if argc <= 4 {
         let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");
@@ -1318,6 +1326,7 @@ fn emit_direct_call(
         emit_compact_call_site(
             out,
             ctx,
+            inst_idx,
             pc,
             post_pc,
             dst,
@@ -1422,6 +1431,7 @@ fn emit_direct_call(
     if hint_leaf.is_some() || use_inline_fl || use_dispatch_fl {
         let _ = writeln!(out, "              }}");
     }
+    emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
     let _ = writeln!(out, "              }}");
     if argc <= 4 {
         let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");

@@ -972,9 +972,20 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
                 )));
             }
             self.seen.push(ptr.raw());
+            let inline_slots: &'de [ibex_value::SmallValue] = unsafe {
+                core::slice::from_raw_parts(
+                    self.vm
+                        .heap
+                        .ptr_to_raw(ptr)
+                        .add(core::mem::size_of::<ibex_heap::ObjectCell>())
+                        as *const ibex_value::SmallValue,
+                    hdr.aux() as usize,
+                )
+            };
             let out = visitor.visit_seq(JsStructSeqDe {
                 vm: self.vm,
                 ptr,
+                inline_slots,
                 plan_idx,
                 idx: 0,
                 len: fields.len(),
@@ -1128,6 +1139,7 @@ impl<'de> SeqAccess<'de> for JsSeqDe<'de, '_> {
 struct JsStructSeqDe<'de, 'a> {
     vm: &'de Vm,
     ptr: HeapPtr32,
+    inline_slots: &'de [ibex_value::SmallValue],
     plan_idx: usize,
     idx: usize,
     len: usize,
@@ -1152,7 +1164,16 @@ impl<'de> SeqAccess<'de> for JsStructSeqDe<'de, '_> {
             .as_ref()
             .unwrap()[self.idx];
         self.idx += 1;
-        let val = read_own_slot(self.vm, self.ptr, slot);
+        // @ref LLP 0007.004#3-serde-seam-hot-path-optimizations-vmrs-viewsrs-serde_bridgers — direct inline slot read
+        let val = if let Some(&sv) = self.inline_slots.get(slot as usize) {
+            if sv == ibex_value::SmallValue::EMPTY {
+                Value::UNDEFINED
+            } else {
+                self.vm.unpack_small_value(sv)
+            }
+        } else {
+            read_own_slot(self.vm, self.ptr, slot)
+        };
         seed.deserialize(JsDeserializer {
             vm: self.vm,
             val,

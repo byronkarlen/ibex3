@@ -512,6 +512,10 @@ impl ShapeTable {
 
         // Map stealing: if parent has a prop_map and this is its first child, steal it — EXCEPT
         // when parent belongs to an active RealmTemplate base (so O(Δ) rewind leaves it intact).
+        // When not stealing, only materialize a new prop_map once >= 8 hops separate us from the
+        // nearest ancestor prop_map (lookup already short-circuits at ancestor prop_maps!).
+        //
+        // @ref LLP 0007.004#21-shallow-child-prop_map-avoidance-cratesibex-vmsrcshapers — avoid 60-entry HashMap clone on shallow template children
         let can_steal = parent_id >= self.rewind_base_len;
         let prop_map = if self.shapes[parent_id as usize].transitions.is_empty() {
             if can_steal && self.shapes[parent_id as usize].prop_map.is_some() {
@@ -519,13 +523,30 @@ impl ShapeTable {
                 map.insert(key, PropDesc { slot, attrs });
                 Some(map)
             } else if parent_count >= 8 {
-                let mut map =
-                    FxHashMap::with_capacity_and_hasher((parent_count as usize) + 4, FxBuildHasher);
-                for (k, d) in self.own_keys_in_order(parent_id) {
-                    map.insert(k, d);
+                let mut hops = 0u32;
+                let mut cur = parent_id;
+                let mut near_map = false;
+                while cur > 1 && hops < 8 {
+                    if self.shapes[cur as usize].prop_map.is_some() {
+                        near_map = true;
+                        break;
+                    }
+                    cur = self.shapes[cur as usize].parent;
+                    hops += 1;
                 }
-                map.insert(key, PropDesc { slot, attrs });
-                Some(Box::new(map))
+                if near_map {
+                    None
+                } else {
+                    let mut map = FxHashMap::with_capacity_and_hasher(
+                        (parent_count as usize) + 4,
+                        FxBuildHasher,
+                    );
+                    for (k, d) in self.own_keys_in_order(parent_id) {
+                        map.insert(k, d);
+                    }
+                    map.insert(key, PropDesc { slot, attrs });
+                    Some(Box::new(map))
+                }
             } else {
                 None
             }

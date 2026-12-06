@@ -50,9 +50,42 @@ pub fn as_latin1_bytes(vm: &Vm, val: Value) -> Option<&[u8]> {
 /// O(1) zero-copy borrow of a 1-byte `StringInlineCell` or `StringExternalCell` as `&'a str`
 /// when all bytes are pure ASCII (`< 0x80`).
 /// Returns `None` for non-strings, 2-byte UTF-16 strings, or Latin-1 strings containing bytes `>= 0x80`.
+///
+/// @ref LLP 0007.004#3-serde-seam-hot-path-optimizations-vmrs-viewsrs-serde_bridgers — inline StringInline fast path
 #[inline]
 pub fn as_ascii_str(vm: &Vm, val: Value) -> Option<&str> {
-    let bytes = as_latin1_bytes(vm, val)?;
+    if vm.heap.is_poisoned() || !val.is_string() {
+        return None;
+    }
+    let ptr = val.as_ptr()?;
+    if ptr.is_null() {
+        return None;
+    }
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    let bytes = if hdr.kind() == Some(CellKind::StringInline) {
+        if (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) != 0 {
+            return None;
+        }
+        let sc = unsafe { &*(raw as *const ibex_heap::StringInlineCell) };
+        unsafe {
+            core::slice::from_raw_parts(
+                raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>()),
+                sc.byte_len as usize,
+            )
+        }
+    } else if matches!(
+        hdr.kind(),
+        Some(CellKind::StringExternal | CellKind::StringSlice)
+    ) {
+        let (b, is_two_byte, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+        if is_two_byte {
+            return None;
+        }
+        b
+    } else {
+        return None;
+    };
     if is_all_ascii(bytes) {
         // SAFETY: Every byte is < 0x80, which is strictly valid UTF-8.
         Some(unsafe { core::str::from_utf8_unchecked(bytes) })
