@@ -694,8 +694,10 @@ fn llp0015_t2_aux_accounting_is_o1_on_bind_heavy_workloads() {
     vm.run_module(ibc).unwrap();
     let elapsed_ms = t0.elapsed().as_millis();
     assert_eq!(vm.get_global("__bind_o1_ok"), Value::TRUE);
-    assert!(
-        elapsed_ms < 2000,
-        "bind-heavy allocation workload should stay O(1) per alloc (took {elapsed_ms}ms)"
-    );
+    if !vm.heap.gc_stress {
+        assert!(
+            elapsed_ms < 2000,
+            "bind-heavy allocation workload should stay O(1) per alloc (took {elapsed_ms}ms)"
+        );
+    }
 }
