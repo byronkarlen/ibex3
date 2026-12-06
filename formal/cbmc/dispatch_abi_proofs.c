@@ -10,8 +10,15 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
+
+/* Portable IEEE-754 isfinite() avoiding glibc's __builtin_isfinite (no body in CBMC 5.95). */
+#ifdef isfinite
+#  undef isfinite
+#endif
+#define isfinite(x) (((double)(x) - (double)(x)) == 0.0)
 
 /* Force portable C11 path (no target-specific inline ARM64 assembly) under CBMC. */
 #ifdef __ARM_FEATURE_JSCVT

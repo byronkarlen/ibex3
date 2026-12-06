@@ -1246,6 +1246,9 @@ pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, V
             return crate::descriptor::read_own_prop_value(vm, receiver, existing_props, desc);
         }
     }
+    let fn_hdr = unsafe { *(vm.heap.ptr_to_raw(fn_ptr0) as *const CellHeader) };
+    let fn_frozen = fn_hdr.is_frozen_cell();
+    let fn_locked_down = fn_frozen && fn_hdr.has_immutable_proto();
     let saved = vm.push_root(receiver);
     let (is_async, is_gen) = closure_async_gen_flags(vm, fn_ptr0);
     let proto_obj = if is_gen {
@@ -1292,19 +1295,45 @@ pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, V
         }
 
     }
+    if fn_locked_down {
+        let p_live = vm.root_at(r_proto).as_ptr().unwrap();
+        crate::lockdown::freeze_intrinsic(vm, p_live);
+    }
     let fn_live = vm.root_at(saved).as_ptr().unwrap();
     if let Ok(props) = crate::object::ensure_aux_props(vm, fn_live)
         && !props.is_null()
     {
         let r_props = vm.push_root(Value::from_object(props));
         let proto_live = vm.root_at(r_proto);
+        let proto_attrs = if fn_frozen {
+            0
+        } else {
+            crate::shape::PROP_WRITABLE
+        };
         let _ = crate::descriptor::add_own_prop_with_attrs(
             vm,
             r_props,
             vm.wk.prototype,
-            crate::shape::PROP_WRITABLE,
+            proto_attrs,
             proto_live,
         );
+        if fn_locked_down {
+            let props_live = vm.root_at(r_props).as_ptr().unwrap();
+            crate::lockdown::freeze_intrinsic(vm, props_live);
+        } else if fn_frozen {
+            let props_live = vm.root_at(r_props).as_ptr().unwrap();
+            let ps = unsafe {
+                (*(vm.heap.ptr_to_raw(props_live) as *const ibex_heap::ObjectCell))
+                    .header
+                    .extra
+            };
+            let fsh = vm.shapes.freeze_intrinsic_shape(ps);
+            unsafe {
+                let po = vm.heap.ptr_to_raw(props_live) as *mut ibex_heap::ObjectCell;
+                (*po).header.extra = fsh;
+                (*po).header.meta |= ibex_heap::FLAG_FROZEN;
+            }
+        }
     }
     let out = vm.root_at(r_proto);
     vm.pop_roots(saved);

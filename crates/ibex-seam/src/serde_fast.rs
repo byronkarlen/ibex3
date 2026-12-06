@@ -555,7 +555,7 @@ impl<'de> ArrayStorageSlice<'de> {
 ///
 /// @ref LLP 0007.009#1-direct-slice-serde--inline-unpack_sv_fast-cratesibex-seam — poison-checked inline ASCII borrow
 #[inline(always)]
-pub(crate) fn as_ascii_str_trusted<'de>(vm: &'de Vm, val: Value) -> Option<&'de str> {
+pub(crate) fn as_ascii_str_trusted(vm: &Vm, val: Value) -> Option<&str> {
     let ptr = val.as_ptr()?;
     if ptr.is_null() {
         return None;
