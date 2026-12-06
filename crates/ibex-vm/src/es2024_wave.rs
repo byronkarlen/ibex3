@@ -1007,7 +1007,9 @@ fn builtin_ab_byte_length_getter(vm: &mut Vm, this: Value) -> Result<Value, Valu
     }
     let ptr = this.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::ArrayBuffer) {
+    if hdr.kind() != Some(CellKind::ArrayBuffer)
+        || (hdr.flags() & ibex_heap::FLAG_AB_SHARED) != 0
+    {
         return Err(vm.make_type_error("ArrayBuffer.prototype.byteLength requires an ArrayBuffer"));
     }
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayBufferCell) };

@@ -650,7 +650,7 @@ pub fn get_prop_result(
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
                 if let Some(desc) = vm.shapes.lookup(ps, atom) { return crate::descriptor::read_own_prop_value(vm, receiver, props, desc); }
             }
-            if atom == vm.wk.byte_length {
+            if atom == vm.wk.byte_length && (hdr.flags() & ibex_heap::FLAG_AB_SHARED) == 0 {
                 if props.is_null() && let Some(p) = pic {
                     insert_pic(p, PicEntry { shape_id: crate::abi::SYNTH_SHAPE_ARRAY_BUFFER, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(crate::abi::PIC_AB_BYTE_LEN, 0) });
                 }

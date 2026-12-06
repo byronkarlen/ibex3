@@ -17,7 +17,8 @@ use crate::vm::{BoundCallback, Intrinsics, IterKind, Vm, VmConfig, VmError};
 use ibex_bc::verify_module_header;
 use ibex_heap::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
-    CollectionCell, DoubleArrayCell, ExternalPayload, FLAG_AB_RESIZABLE, FLAG_EXTERNAL,
+    CollectionCell, DoubleArrayCell, ExternalPayload, FLAG_AB_RESIZABLE, FLAG_AB_SHARED,
+    FLAG_EXTERNAL,
     FLAG_FORWARDED, FLAG_FROZEN, FLAG_HOST_ARENA, FLAG_IMMUTABLE_PROTO, FLAG_PROMISE_UNHANDLED,
     FLAG_REMEMBERED, FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell,
     ProxyCell, RegExpCell, SmallValueArrayCell, StringExternalCell, StringInlineCell,
@@ -285,13 +286,19 @@ fn scan_live_cells_for_snapshot(
                     }
                 }
             }
+            CellKind::ArrayBuffer => {
+                if (hdr.flags() & FLAG_AB_SHARED) != 0 {
+                    err = Some(VmError::Verify(
+                        "cannot save IBS0 snapshot containing live SharedArrayBuffer".into(),
+                    ));
+                }
+            }
             CellKind::BoxedDouble
             | CellKind::DoubleArray
             | CellKind::Array
             | CellKind::StringInline
             | CellKind::StringExternal
             | CellKind::StringSlice
-            | CellKind::ArrayBuffer
             | CellKind::TypedArray
             | CellKind::BigInt
             | CellKind::Map
@@ -366,6 +373,13 @@ pub fn save_snapshot_with_prelude_caps(
     if !vm.roots.microtasks.is_empty() {
         return Err(VmError::Verify(
             "cannot save IBS0 snapshot with pending microtasks; drain first".into(),
+        ));
+    }
+    #[cfg(feature = "shared-memory")]
+    if vm.heap.shared_atomic_bytes() > 0 || vm.shared_mem.is_some() {
+        return Err(VmError::Verify(
+            "cannot save IBS0 snapshot containing live SharedArrayBuffer or shared-memory host state"
+                .into(),
         ));
     }
     if vm.roots.live_host_roots > 0 || !vm.abort_hooks.is_empty() {
@@ -475,7 +489,12 @@ pub fn save_snapshot_with_prelude_caps(
     for e in exts {
         w.u8(if e.live { 1 } else { 0 });
         if e.live {
-            w.bytes(&e.data);
+            let Some(slice) = e.data.as_slice() else {
+                return Err(VmError::Verify(
+                    "cannot save IBS0 snapshot containing live SharedArrayBuffer".into(),
+                ));
+            };
+            w.bytes(slice);
         }
     }
 

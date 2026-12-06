@@ -22,13 +22,13 @@ const DV_LEN_KEY: &str = "\0#dv_len";
 #[inline]
 fn is_ab_detached(vm: &Vm, ab_ptr: HeapPtr32) -> bool {
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-    !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER)
+    !vm.heap.ept.is_buffer_attached(ab.ept_handle)
 }
 
 #[inline]
 fn ab_byte_len(vm: &Vm, ab_ptr: HeapPtr32) -> usize {
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
-    if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
+    if !vm.heap.ept.is_buffer_attached(ab.ept_handle) {
         0
     } else {
         ab.header.extra as usize
@@ -511,49 +511,64 @@ pub fn dispatch_dataview(
                 | BuiltinId::DataViewGetFloat32 => 4,
                 _ => 8,
             };
-            let ptr = view_byte_ptr_ro(scope.vm(), ab_ptr, view_off, view_len, get_off, elem_size)?;
+            let mut raw = [0u8; 8];
+            #[cfg(feature = "shared-memory")]
+            let is_shared = crate::typed_array_shared::is_ab_shared_atomic(scope.vm_ref(), ab_ptr);
+            #[cfg(not(feature = "shared-memory"))]
+            let is_shared = false;
+            if is_shared {
+                #[cfg(feature = "shared-memory")]
+                crate::typed_array_shared::dv_shared_read_bytes(
+                    scope.vm(),
+                    ab_ptr,
+                    view_off,
+                    view_len,
+                    get_off,
+                    &mut raw[..elem_size],
+                )?;
+            } else {
+                let ptr = view_byte_ptr_ro(scope.vm(), ab_ptr, view_off, view_len, get_off, elem_size)?;
+                unsafe { core::ptr::copy_nonoverlapping(ptr, raw.as_mut_ptr(), elem_size) };
+            }
             match id {
-                BuiltinId::DataViewGetInt8 => Ok(Value::from_f64(unsafe { *(ptr as *const i8) } as f64)),
-                BuiltinId::DataViewGetUint8 => Ok(Value::from_f64(unsafe { *ptr } as f64)),
+                BuiltinId::DataViewGetInt8 => Ok(Value::from_f64((raw[0] as i8) as f64)),
+                BuiltinId::DataViewGetUint8 => Ok(Value::from_f64(raw[0] as f64)),
                 BuiltinId::DataViewGetInt16 => {
-                    let b = unsafe { *(ptr as *const [u8; 2]) };
+                    let b = [raw[0], raw[1]];
                     let v = if le { i16::from_le_bytes(b) } else { i16::from_be_bytes(b) };
                     Ok(Value::from_f64(v as f64))
                 }
                 BuiltinId::DataViewGetUint16 => {
-                    let b = unsafe { *(ptr as *const [u8; 2]) };
+                    let b = [raw[0], raw[1]];
                     let v = if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
                     Ok(Value::from_f64(v as f64))
                 }
                 BuiltinId::DataViewGetInt32 => {
-                    let b = unsafe { *(ptr as *const [u8; 4]) };
+                    let b = [raw[0], raw[1], raw[2], raw[3]];
                     let v = if le { i32::from_le_bytes(b) } else { i32::from_be_bytes(b) };
                     Ok(Value::from_f64(v as f64))
                 }
                 BuiltinId::DataViewGetUint32 => {
-                    let b = unsafe { *(ptr as *const [u8; 4]) };
+                    let b = [raw[0], raw[1], raw[2], raw[3]];
                     let v = if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
                     Ok(Value::from_f64(v as f64))
                 }
                 BuiltinId::DataViewGetFloat32 => {
-                    let b = unsafe { *(ptr as *const [u8; 4]) };
+                    let b = [raw[0], raw[1], raw[2], raw[3]];
                     let bits = if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
                     Ok(Value::from_f64(f32::from_bits(bits) as f64))
                 }
                 BuiltinId::DataViewGetFloat64 => {
-                    let b = unsafe { *(ptr as *const [u8; 8]) };
-                    let bits = if le { u64::from_le_bytes(b) } else { u64::from_be_bytes(b) };
+                    let bits = if le { u64::from_le_bytes(raw) } else { u64::from_be_bytes(raw) };
                     Ok(Value::from_f64(f64::from_bits(bits)))
                 }
                 BuiltinId::DataViewGetBigInt64 => {
-                    let b = unsafe { *(ptr as *const [u8; 8]) };
-                    let v = if le { i64::from_le_bytes(b) } else { i64::from_be_bytes(b) };
+                    let v = if le { i64::from_le_bytes(raw) } else { i64::from_be_bytes(raw) };
                     alloc_bigint(scope.vm(), &BigIntVal::from_i64(v))
                         .map_err(|_| scope.vm().make_range_error("Out of memory"))
                 }
                 BuiltinId::DataViewGetBigUint64 => {
-                    let b = unsafe { *(ptr as *const [u8; 8]) };
-                    let v = if le { u64::from_le_bytes(b) } else { u64::from_be_bytes(b) };
+                    let v = if le { u64::from_le_bytes(raw) } else { u64::from_be_bytes(raw) };
                     alloc_bigint(scope.vm(), &BigIntVal::from_u64(v))
                         .map_err(|_| scope.vm().make_range_error("Out of memory"))
                 }
@@ -604,52 +619,60 @@ pub fn dispatch_dataview(
                 | BuiltinId::DataViewSetFloat32 => 4,
                 _ => 8,
             };
-            let ptr = view_byte_ptr_rw(scope.vm(), ab_ptr, view_off, view_len, set_off, elem_size)?;
-            unsafe {
-                match id {
-                    BuiltinId::DataViewSetInt8 => *(ptr as *mut i8) = to_int32(num_v) as i8,
-                    BuiltinId::DataViewSetUint8 => *ptr = to_int32(num_v) as u8,
-                    BuiltinId::DataViewSetInt16 => {
-                        let v = to_int32(num_v) as i16;
-                        let b = if le { v.to_le_bytes() } else { v.to_be_bytes() };
-                        *(ptr as *mut [u8; 2]) = b;
-                    }
-                    BuiltinId::DataViewSetUint16 => {
-                        let v = to_int32(num_v) as u16;
-                        let b = if le { v.to_le_bytes() } else { v.to_be_bytes() };
-                        *(ptr as *mut [u8; 2]) = b;
-                    }
-                    BuiltinId::DataViewSetInt32 => {
-                        let v = to_int32(num_v);
-                        let b = if le { v.to_le_bytes() } else { v.to_be_bytes() };
-                        *(ptr as *mut [u8; 4]) = b;
-                    }
-                    BuiltinId::DataViewSetUint32 => {
-                        let v = to_int32(num_v) as u32;
-                        let b = if le { v.to_le_bytes() } else { v.to_be_bytes() };
-                        *(ptr as *mut [u8; 4]) = b;
-                    }
-                    BuiltinId::DataViewSetFloat32 => {
-                        let bits = (num_v as f32).to_bits();
-                        let b = if le { bits.to_le_bytes() } else { bits.to_be_bytes() };
-                        *(ptr as *mut [u8; 4]) = b;
-                    }
-                    BuiltinId::DataViewSetFloat64 => {
-                        let bits = num_v.to_bits();
-                        let b = if le { bits.to_le_bytes() } else { bits.to_be_bytes() };
-                        *(ptr as *mut [u8; 8]) = b;
-                    }
-                    BuiltinId::DataViewSetBigInt64 => {
-                        let v = big_v as i64;
-                        let b = if le { v.to_le_bytes() } else { v.to_be_bytes() };
-                        *(ptr as *mut [u8; 8]) = b;
-                    }
-                    BuiltinId::DataViewSetBigUint64 => {
-                        let b = if le { big_v.to_le_bytes() } else { big_v.to_be_bytes() };
-                        *(ptr as *mut [u8; 8]) = b;
-                    }
-                    _ => {}
+            let mut raw = [0u8; 8];
+            match id {
+                BuiltinId::DataViewSetInt8 => raw[0] = (to_int32(num_v) as i8) as u8,
+                BuiltinId::DataViewSetUint8 => raw[0] = to_int32(num_v) as u8,
+                BuiltinId::DataViewSetInt16 => {
+                    let v = to_int32(num_v) as i16;
+                    raw[..2].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
                 }
+                BuiltinId::DataViewSetUint16 => {
+                    let v = to_int32(num_v) as u16;
+                    raw[..2].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                }
+                BuiltinId::DataViewSetInt32 => {
+                    let v = to_int32(num_v);
+                    raw[..4].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                }
+                BuiltinId::DataViewSetUint32 => {
+                    let v = to_int32(num_v) as u32;
+                    raw[..4].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                }
+                BuiltinId::DataViewSetFloat32 => {
+                    let bits = (num_v as f32).to_bits();
+                    raw[..4].copy_from_slice(&if le { bits.to_le_bytes() } else { bits.to_be_bytes() });
+                }
+                BuiltinId::DataViewSetFloat64 => {
+                    let bits = num_v.to_bits();
+                    raw.copy_from_slice(&if le { bits.to_le_bytes() } else { bits.to_be_bytes() });
+                }
+                BuiltinId::DataViewSetBigInt64 => {
+                    let v = big_v as i64;
+                    raw.copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+                }
+                BuiltinId::DataViewSetBigUint64 => {
+                    raw.copy_from_slice(&if le { big_v.to_le_bytes() } else { big_v.to_be_bytes() });
+                }
+                _ => {}
+            }
+            #[cfg(feature = "shared-memory")]
+            let is_shared = crate::typed_array_shared::is_ab_shared_atomic(scope.vm_ref(), ab_ptr);
+            #[cfg(not(feature = "shared-memory"))]
+            let is_shared = false;
+            if is_shared {
+                #[cfg(feature = "shared-memory")]
+                crate::typed_array_shared::dv_shared_write_bytes(
+                    scope.vm(),
+                    ab_ptr,
+                    view_off,
+                    view_len,
+                    set_off,
+                    &raw[..elem_size],
+                )?;
+            } else {
+                let ptr = view_byte_ptr_rw(scope.vm(), ab_ptr, view_off, view_len, set_off, elem_size)?;
+                unsafe { core::ptr::copy_nonoverlapping(raw.as_ptr(), ptr, elem_size) };
             }
             Ok(Value::UNDEFINED)
         }

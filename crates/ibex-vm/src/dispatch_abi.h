@@ -73,6 +73,7 @@
 #define FLAG_NON_EXTENSIBLE (1u << 13)
 #define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
+#define FLAG_AB_SHARED      (1u << 15)
 #define FLAG_TA_AUTO_LEN    (1u << 15)
 #define FLAG_TWO_BYTE       (1u << 10)
 #define FLAG_IMMUTABLE_PROTO (1u << 10)
@@ -131,6 +132,7 @@
 #define EPT_KIND_BUFFER     2u
 #define EPT_KIND_BIGINT     3u
 #define EPT_KIND_BUFFER_RO  4u
+#define EPT_KIND_BUFFER_SHARED 5u
 #define EPT_ARENA_BIT       0x80000000u
 #define EPT_INDEX_MASK      0x007fffffu
 #define EPT_GEN_SHIFT       23u
@@ -1314,14 +1316,13 @@ IBEX_ALWAYS_INLINE int inline_new_array_buf_fast(
     return 1;
 }
 
-IBEX_ALWAYS_INLINE int inline_ta_get(
-    const VmState *vm,
-    const uint8_t *cage,
-    const uint8_t *obj,
-    uint32_t meta,
-    uint32_t idx,
-    uint64_t *out_val
-) {
+#ifdef IBEX_SHARED_MEMORY
+#include "dispatch_shared_mem.h"
+#else
+#define IBEX_INLINE_TA_GET_SHARED(vm, obj, tk, idx, out) 0
+#define IBEX_INLINE_TA_PUT_SHARED(vm, obj, tk, idx, vv) 0
+#endif
+IBEX_ALWAYS_INLINE int inline_ta_get(const VmState *vm, const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint32_t idx, uint64_t *out_val) {
     if (__builtin_expect((meta & FLAG_TA_AUTO_LEN) != 0u, 0)) return 0;
     uint32_t ab_off, ta_h;
     memcpy(&ab_off, obj + 8, 4);
@@ -1333,8 +1334,9 @@ IBEX_ALWAYS_INLINE int inline_ta_get(
     memcpy(&ab_h, ab + 16, 4);
     if (__builtin_expect((ab_meta & 0xffu) != CELL_ARRAY_BUFFER || (ab_meta & FLAG_AB_RESIZABLE) != 0u || ab_h != ta_h, 0)) return 0;
     const uint8_t *dp; uint32_t avail_bytes;
-    if (__builtin_expect(!ept_resolve_typed_array_ro(vm, obj, &dp, &avail_bytes), 0)) return 0;
     uint16_t tk = (uint16_t)(meta >> 16);
+    if (__builtin_expect(!ept_resolve_typed_array_ro(vm, obj, &dp, &avail_bytes), 0))
+        return IBEX_INLINE_TA_GET_SHARED(vm, obj, tk, idx, out_val);
     double dv;
     if (__builtin_expect(tk == 0u || tk == 2u, 1)) {
         if (__builtin_expect(idx >= avail_bytes, 0)) return 0;
@@ -1376,14 +1378,7 @@ IBEX_ALWAYS_INLINE int inline_ta_get(
     return 1;
 }
 
-IBEX_ALWAYS_INLINE int inline_ta_put(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint8_t *obj,
-    uint32_t meta,
-    uint32_t idx,
-    uint64_t vv
-) {
+IBEX_ALWAYS_INLINE int inline_ta_put(const VmState *vm, const uint8_t *cage, uint8_t *obj, uint32_t meta, uint32_t idx, uint64_t vv) {
     if (__builtin_expect((meta & (FLAG_FROZEN | FLAG_TA_AUTO_LEN)) != 0u || vv >= FIRST_TAG_BITS, 0)) return 0;
     uint32_t ab_off, ta_h;
     memcpy(&ab_off, obj + 8, 4);
@@ -1395,8 +1390,9 @@ IBEX_ALWAYS_INLINE int inline_ta_put(
     memcpy(&ab_h, ab + 16, 4);
     if (__builtin_expect((ab_meta & 0xffu) != CELL_ARRAY_BUFFER || (ab_meta & FLAG_AB_RESIZABLE) != 0u || ab_h != ta_h, 0)) return 0;
     uint8_t *dp; uint32_t avail_bytes;
-    if (__builtin_expect(!ept_resolve_typed_array_rw(vm, obj, &dp, &avail_bytes), 0)) return 0;
     uint16_t tk = (uint16_t)(meta >> 16);
+    if (__builtin_expect(!ept_resolve_typed_array_rw(vm, obj, &dp, &avail_bytes), 0))
+        return IBEX_INLINE_TA_PUT_SHARED(vm, obj, tk, idx, vv);
     double dv = u64_to_f64(vv);
     if (__builtin_expect(tk == 0u, 1)) {
         if (__builtin_expect(idx >= avail_bytes, 0)) return 0;

@@ -31,6 +31,12 @@ pub const EPT_KIND_BUFFER: u32 = 2;
 pub const EPT_KIND_BIGINT: u32 = 3;
 /// Fail-closed read-only host-shared buffer kind (`SharedBytes` `Arc<[u8]>`).
 pub const EPT_KIND_BUFFER_RO: u32 = 4;
+/// Opt-in cross-thread atomic shared memory (`SharedArrayBuffer`, `LLP 0012`).
+/// Strictly forbidden in every slice-producing EPT resolver (`resolve_slice*`, `resolve_subslice*`)
+/// and in non-atomic buffer resolvers (`resolve_buffer_ro`, `resolve_buffer_rw`).
+///
+/// @ref LLP 0012#41-reusing-arraybuffercell--narrow-waist-ept-segregation — fail-closed shared-memory EPT kind
+pub const EPT_KIND_BUFFER_SHARED: u32 = 5;
 
 /// Flag bit on arena EPT entries marking host-borrowed slices invalidated at the next GC (`1 << 8`).
 pub const EPT_FLAG_BORROWED: u32 = 256;
@@ -75,6 +81,16 @@ pub open spec fn ept_entry_is_live_buffer_ro_spec(
     ptr_non_null
         && (ept_entry_kind_spec(tag_flags) == EPT_KIND_BUFFER
             || ept_entry_kind_spec(tag_flags) == EPT_KIND_BUFFER_RO)
+}
+
+pub open spec fn ept_entry_is_live_buffer_any_spec(
+    ptr_non_null: bool,
+    tag_flags: u32,
+) -> bool {
+    ptr_non_null
+        && (ept_entry_kind_spec(tag_flags) == EPT_KIND_BUFFER
+            || ept_entry_kind_spec(tag_flags) == EPT_KIND_BUFFER_RO
+            || ept_entry_kind_spec(tag_flags) == EPT_KIND_BUFFER_SHARED)
 }
 
 pub open spec fn ept_gc_handle_idx_spec(handle: u32) -> usize {
@@ -132,6 +148,16 @@ pub open spec fn ept_validate_buffer_ro_slot_spec(
     tag_flags: u32,
 ) -> bool {
     ept_entry_is_live_buffer_ro_spec(ptr_non_null, tag_flags)
+        && (is_arena || (hgen != 0u32 && ept_entry_generation_spec(tag_flags) == hgen))
+}
+
+pub open spec fn ept_validate_buffer_any_slot_spec(
+    is_arena: bool,
+    hgen: u32,
+    ptr_non_null: bool,
+    tag_flags: u32,
+) -> bool {
+    ept_entry_is_live_buffer_any_spec(ptr_non_null, tag_flags)
         && (is_arena || (hgen != 0u32 && ept_entry_generation_spec(tag_flags) == hgen))
 }
 
@@ -292,6 +318,16 @@ pub const fn ept_entry_is_live_buffer_ro(ptr_non_null: bool, tag_flags: u32) -> 
     ptr_non_null && (k == EPT_KIND_BUFFER || k == EPT_KIND_BUFFER_RO)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == ept_entry_is_live_buffer_any_spec(ptr_non_null, tag_flags)
+))]
+#[inline(always)]
+pub const fn ept_entry_is_live_buffer_any(ptr_non_null: bool, tag_flags: u32) -> bool {
+    let k = ept_entry_kind(tag_flags);
+    ptr_non_null
+        && (k == EPT_KIND_BUFFER || k == EPT_KIND_BUFFER_RO || k == EPT_KIND_BUFFER_SHARED)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(g =>
     ensures g == ept_next_nonzero_gen_spec(prev_tag_flags)
 ))]
@@ -424,16 +460,60 @@ pub const fn ept_validate_buffer_ro_slot(
     true
 }
 
-/// Fail-closed gate for mutable EPT resolvers: strictly rejects `EPT_KIND_BUFFER_RO` and `EPT_KIND_EMPTY`.
+/// Validate a looked-up EPT slot for buffer liveness / attachment checks ONLY
+/// (`EPT_KIND_BUFFER`, `EPT_KIND_BUFFER_RO`, or `EPT_KIND_BUFFER_SHARED`).
+/// Never used to mint `&[u8]` or `&mut [u8]` slices.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == ept_validate_buffer_any_slot_spec(is_arena, hgen, ptr_non_null, tag_flags)
+))]
+#[inline(always)]
+pub const fn ept_validate_buffer_any_slot(
+    is_arena: bool,
+    hgen: u32,
+    ptr_non_null: bool,
+    tag_flags: u32,
+) -> bool {
+    if !ept_entry_is_live_buffer_any(ptr_non_null, tag_flags) {
+        return false;
+    }
+    if !is_arena && (hgen == 0 || ept_entry_generation(tag_flags) != hgen) {
+        return false;
+    }
+    true
+}
+
+/// Fail-closed gate for immutable Rust-slice EPT resolvers (`resolve_slice`, `resolve_subslice`):
+/// strictly rejects `EPT_KIND_EMPTY` and `EPT_KIND_BUFFER_SHARED` so shared atomic memory can
+/// never be aliased as `&[u8]`.
+///
+/// @ref LLP 0012#41-reusing-arraybuffercell--narrow-waist-ept-segregation — slice exclusion gate
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures
-        ok == (expected_kind != EPT_KIND_BUFFER_RO && expected_kind != EPT_KIND_EMPTY),
+        ok == (expected_kind != EPT_KIND_EMPTY && expected_kind != EPT_KIND_BUFFER_SHARED),
+        ok ==> expected_kind != EPT_KIND_EMPTY,
+        ok ==> expected_kind != EPT_KIND_BUFFER_SHARED,
+))]
+#[inline(always)]
+pub const fn ept_validate_slice_kind(expected_kind: u32) -> bool {
+    expected_kind != EPT_KIND_EMPTY && expected_kind != EPT_KIND_BUFFER_SHARED
+}
+
+/// Fail-closed gate for mutable EPT resolvers: strictly rejects `EPT_KIND_BUFFER_RO`,
+/// `EPT_KIND_BUFFER_SHARED`, and `EPT_KIND_EMPTY`.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures
+        ok == (expected_kind != EPT_KIND_BUFFER_RO
+            && expected_kind != EPT_KIND_BUFFER_SHARED
+            && expected_kind != EPT_KIND_EMPTY),
         ok ==> expected_kind != EPT_KIND_BUFFER_RO,
+        ok ==> expected_kind != EPT_KIND_BUFFER_SHARED,
         ok ==> expected_kind != EPT_KIND_EMPTY,
 ))]
 #[inline(always)]
 pub const fn ept_validate_mut_kind(expected_kind: u32) -> bool {
-    expected_kind != EPT_KIND_BUFFER_RO && expected_kind != EPT_KIND_EMPTY
+    expected_kind != EPT_KIND_BUFFER_RO
+        && expected_kind != EPT_KIND_BUFFER_SHARED
+        && expected_kind != EPT_KIND_EMPTY
 }
 
 /// Overflow-safe subslice bounds check against kernel-owned `total_len`.

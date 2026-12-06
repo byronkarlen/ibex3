@@ -450,7 +450,7 @@ fn validate_snapshot_image(
                             "IBS0 duplicate external payload ownership".into(),
                         ));
                     }
-                    if (byte_len as usize) > ext.data.len() {
+                    if (byte_len as usize) > ext.data.byte_len() {
                         return Err(VmError::Verify(
                             "IBS0 StringExternal byte_len exceeds external payload".into(),
                         ));
@@ -528,6 +528,11 @@ fn validate_snapshot_image(
                     if off + sz > buf.len() {
                         return Err(VmError::Verify("truncated IBS0 ArrayBuffer".into()));
                     }
+                    if (flags & FLAG_AB_SHARED) != 0 {
+                        return Err(VmError::Verify(
+                            "IBS0 snapshot may not contain SharedArrayBuffer".into(),
+                        ));
+                    }
                     let pad_max_len = rd_u32_le(buf, off + 28);
                     if (flags & FLAG_EXTERNAL) == 0 {
                         if extra != 0
@@ -553,13 +558,13 @@ fn validate_snapshot_image(
                                 "IBS0 duplicate external payload ownership".into(),
                             ));
                         }
-                        if (extra as usize) > ext.data.len() {
+                        if (extra as usize) > ext.data.byte_len() {
                             return Err(VmError::Verify(
                                 "IBS0 ArrayBuffer byte_len exceeds external payload".into(),
                             ));
                         }
                         if (flags & FLAG_AB_RESIZABLE) != 0 {
-                            if extra > pad_max_len || (pad_max_len as usize) > ext.data.len() {
+                            if extra > pad_max_len || (pad_max_len as usize) > ext.data.byte_len() {
                                 return Err(VmError::Verify(
                                     "IBS0 resizable ArrayBuffer max_byte_len invalid".into(),
                                 ));
@@ -617,7 +622,7 @@ fn validate_snapshot_image(
                             let need = limbs.checked_mul(4).ok_or_else(|| {
                                 VmError::Verify("IBS0 BigInt limb overflow".into())
                             })?;
-                            if need > ext.data.len() {
+                            if need > ext.data.byte_len() {
                                 return Err(VmError::Verify(
                                     "IBS0 BigInt limbs exceed external payload".into(),
                                 ));

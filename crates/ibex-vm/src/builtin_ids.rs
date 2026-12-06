@@ -1293,8 +1293,8 @@ impl BuiltinId {
             | Self::ProxyCtor
             | Self::DateCtor
             | Self::BoundCallback
-            | Self::InvokeHostCap
-            | Self::InvokeExternalNative => true,
+            | Self::InvokeHostCap => true,
+            Self::InvokeExternalNative => (bound_cap & 0x8000) == 0,
             #[cfg(feature = "intl")]
             Self::IntlNumberFormatCtor | Self::IntlDateTimeFormatCtor => true,
             #[cfg(feature = "web-apis")]

@@ -236,8 +236,9 @@ impl EptModel {
         })
     }
 
-    /// Resolve a read-only buffer handle (accepts both `EPT_KIND_BUFFER` and `EPT_KIND_BUFFER_RO`)
-    /// via production `ept_core::ept_decode_handle` and `ept_core::ept_validate_buffer_ro_slot`.
+    /// Resolve a read-only buffer handle (accepts both `EPT_KIND_BUFFER` and `EPT_KIND_BUFFER_RO`;
+    /// strictly rejects `EPT_KIND_BUFFER_SHARED`) via production `ept_core::ept_decode_handle` and
+    /// `ept_core::ept_validate_buffer_ro_slot`.
     pub fn resolve_buffer_ro(&self, handle: u32) -> (res: Option<(bool, usize, u32)>)
         ensures
             match res {
@@ -246,6 +247,7 @@ impl EptModel {
                     && (idx as int) < self.table_len(is_arena)
                     && (self.entry_at(is_arena, idx as int).is_live_kind_spec(EPT_KIND_BUFFER)
                         || self.entry_at(is_arena, idx as int).is_live_kind_spec(EPT_KIND_BUFFER_RO))
+                    && !self.entry_at(is_arena, idx as int).is_live_kind_spec(EPT_KIND_BUFFER_SHARED)
                     && (!is_arena ==> (
                         self.entry_at(false, idx as int).is_live_gc_spec(EPT_KIND_BUFFER, gc_handle_gen_spec(handle))
                         || self.entry_at(false, idx as int).is_live_gc_spec(EPT_KIND_BUFFER_RO, gc_handle_gen_spec(handle))
@@ -276,7 +278,7 @@ impl EptModel {
     }
 
     /// Resolve a writable buffer handle — strictly accepts `EPT_KIND_BUFFER` and rejects
-    /// read-only `EPT_KIND_BUFFER_RO` shared host buffers (`LLP 0007.001`).
+    /// read-only `EPT_KIND_BUFFER_RO` and atomic shared `EPT_KIND_BUFFER_SHARED` buffers.
     pub fn resolve_buffer_rw(&self, handle: u32) -> (res: Option<(bool, usize, u32)>)
         ensures
             match res {
@@ -285,6 +287,7 @@ impl EptModel {
                     && (idx as int) < self.table_len(is_arena)
                     && self.entry_at(is_arena, idx as int).is_live_kind_spec(EPT_KIND_BUFFER)
                     && !self.entry_at(is_arena, idx as int).is_live_kind_spec(EPT_KIND_BUFFER_RO)
+                    && !self.entry_at(is_arena, idx as int).is_live_kind_spec(EPT_KIND_BUFFER_SHARED)
                     && blen == self.entry_at(is_arena, idx as int).byte_len,
                 None => true,
             }
@@ -292,9 +295,56 @@ impl EptModel {
         self.resolve(handle, EPT_KIND_BUFFER)
     }
 
+    /// Resolve an immutable Rust byte subslice for arbitrary `expected_kind` via production
+    /// `ept_core::ept_validate_slice_kind`: strictly rejects `EPT_KIND_BUFFER_SHARED` and
+    /// `EPT_KIND_EMPTY` so concurrent shared memory can never be aliased as `&[u8]` (`LLP 0012`).
+    pub fn resolve_subslice_ro_any(
+        &self,
+        handle: u32,
+        expected_kind: u32,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> (res: Option<ResolvedSlice>)
+        ensures
+            match res {
+                Some(r) =>
+                    handle != 0u32
+                    && expected_kind != EPT_KIND_EMPTY
+                    && expected_kind != EPT_KIND_BUFFER_SHARED
+                    && (r.index as int) < self.table_len(r.is_arena)
+                    && !self.entry_at(r.is_arena, r.index as int).is_live_kind_spec(EPT_KIND_BUFFER_SHARED)
+                    && (r.start as int) + (r.len as int) <= (r.entry_byte_len as int),
+                None => true,
+            }
+    {
+        if !ept_validate_slice_kind(expected_kind) {
+            return None;
+        }
+        if expected_kind == EPT_KIND_BUFFER {
+            let (is_arena, idx, total_u32) = match self.resolve_buffer_ro(handle) {
+                Some(v) => v,
+                None => return None,
+            };
+            let total_len: usize = total_u32 as usize;
+            match ept_check_subslice_bounds(byte_offset, byte_len, total_len) {
+                Some(_end) => {}
+                None => return None,
+            }
+            Some(ResolvedSlice {
+                is_arena,
+                index: idx,
+                start: byte_offset,
+                len: byte_len,
+                entry_byte_len: total_len,
+            })
+        } else {
+            self.resolve_subslice(handle, expected_kind, byte_offset, byte_len)
+        }
+    }
+
     /// Resolve a mutable subslice `[byte_offset .. byte_offset + byte_len)` for arbitrary
     /// `expected_kind` via production `ept_core::ept_validate_mut_kind`: strictly rejects
-    /// `EPT_KIND_BUFFER_RO` read-only shared buffers and `EPT_KIND_EMPTY`.
+    /// `EPT_KIND_BUFFER_RO`, `EPT_KIND_BUFFER_SHARED`, and `EPT_KIND_EMPTY`.
     pub fn resolve_subslice_mut_any(
         &self,
         handle: u32,
@@ -307,10 +357,12 @@ impl EptModel {
                 Some(r) =>
                     handle != 0u32
                     && expected_kind != EPT_KIND_BUFFER_RO
+                    && expected_kind != EPT_KIND_BUFFER_SHARED
                     && expected_kind != EPT_KIND_EMPTY
                     && (r.index as int) < self.table_len(r.is_arena)
                     && self.entry_at(r.is_arena, r.index as int).is_live_kind_spec(expected_kind)
                     && !self.entry_at(r.is_arena, r.index as int).is_live_kind_spec(EPT_KIND_BUFFER_RO)
+                    && !self.entry_at(r.is_arena, r.index as int).is_live_kind_spec(EPT_KIND_BUFFER_SHARED)
                     && (r.start as int) + (r.len as int) <= (r.entry_byte_len as int),
                 None => true,
             }
@@ -398,6 +450,7 @@ impl EptModel {
                 && !final(self).gc_entries@[ext_id as int].is_live_kind_spec(EPT_KIND_BUFFER)
                 && !final(self).gc_entries@[ext_id as int].is_live_kind_spec(EPT_KIND_BIGINT)
                 && !final(self).gc_entries@[ext_id as int].is_live_kind_spec(EPT_KIND_BUFFER_RO)
+                && !final(self).gc_entries@[ext_id as int].is_live_kind_spec(EPT_KIND_BUFFER_SHARED)
                 && final(self).gc_entries@[ext_id as int].gen_spec()
                     != old(self).gc_entries@[ext_id as int].gen_spec()
             ),

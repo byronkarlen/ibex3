@@ -66,6 +66,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_call.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_abi.h");
     println!("cargo:rerun-if-changed=src/dispatch_fast_inline.h");
+    println!("cargo:rerun-if-changed=src/dispatch_shared_mem.h");
     println!("cargo:rerun-if-changed=../ibex-bc/src/spec.rs");
     println!("cargo:rerun-if-changed=../ibex-bc/src/opcode.rs");
     println!("cargo:rerun-if-env-changed=IBEX_PGO_GEN");
@@ -118,6 +119,10 @@ fn main() {
     if target_arch == "x86_64" || target_arch == "aarch64" {
         // Computed goto keeps vm/ip/regs/cage/ics/budget in registers with ZERO per-op prologue/epilogue!
         build.define("IBEX_USE_CGOTO", "1");
+    }
+    if env::var_os("CARGO_FEATURE_SHARED_MEMORY").is_some() {
+        // @ref LLP 0012#42-untyped-raw-sharedbacking--audited-isa-level-primitive-layer — opt-in SAB C fast path
+        build.define("IBEX_SHARED_MEMORY", "1");
     }
 
     // Optional Clang frontend PGO for dispatch.c (kept separate from Rust's LLVM PGO so

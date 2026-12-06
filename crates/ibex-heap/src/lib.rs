@@ -10,19 +10,23 @@ pub mod ept_core;
 pub mod external;
 pub mod gc;
 pub mod gc_telemetry;
+#[cfg(feature = "shared-memory")]
+pub mod shared_mem;
 
 pub use cage::HARDENED_VA_RESERVATION_BYTES;
 pub use ept::{
     EPT_ARENA_BIT, EPT_FLAG_BORROWED, EPT_GEN_MASK, EPT_GEN_SHIFT, EPT_INDEX_MASK,
-    EPT_KIND_BIGINT, EPT_KIND_BUFFER, EPT_KIND_BUFFER_RO, EPT_KIND_EMPTY, EPT_KIND_STRING,
-    EptEntry, ExternalPointerTable,
+    EPT_KIND_BIGINT, EPT_KIND_BUFFER, EPT_KIND_BUFFER_RO, EPT_KIND_BUFFER_SHARED, EPT_KIND_EMPTY,
+    EPT_KIND_STRING, EptEntry, ExternalPointerTable,
 };
 pub use external::{ExternalBacking, ExternalPayload};
+#[cfg(feature = "shared-memory")]
+pub use shared_mem::{AtomicRmwOp, SharedBacking};
 
 pub use cell::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
-    CollectionCell, DoubleArrayCell, ElementsKind, FLAG_AB_RESIZABLE, FLAG_ARRAY_HAS_INDEX_PROPS,
-    FLAG_CAP_DENIED, FLAG_COW, FLAG_EXTERNAL,
+    CollectionCell, DoubleArrayCell, ElementsKind, FLAG_AB_RESIZABLE, FLAG_AB_SHARED,
+    FLAG_ARRAY_HAS_INDEX_PROPS, FLAG_CAP_DENIED, FLAG_COW, FLAG_EXTERNAL,
     FLAG_FN_LENGTH_DELETED, FLAG_FN_NAME_DELETED, FLAG_FORWARDED, FLAG_FROZEN, FLAG_HOST_ARENA,
     FLAG_IMMUTABLE_PROTO, FLAG_MARKED, FLAG_NON_EXTENSIBLE, FLAG_OBJ_NON_CONFIG,
     FLAG_PROMISE_UNHANDLED, FLAG_REMEMBERED, FLAG_TA_AUTO_LEN,

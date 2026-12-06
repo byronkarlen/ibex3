@@ -580,7 +580,7 @@ impl Vm {
                     node_ref: HeapNodeRef::External(id),
                     kind: HeapNodeKind::Native,
                     name: format!("ExternalPayload#{id}"),
-                    self_size: ext.data.len(),
+                    self_size: ext.data.byte_len(),
                 });
             }
         }

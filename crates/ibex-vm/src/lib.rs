@@ -73,6 +73,8 @@ pub mod symbol;
 pub mod typed_array;
 pub mod typed_array_es2024;
 pub mod typed_array_methods;
+#[cfg(feature = "shared-memory")]
+pub mod typed_array_shared;
 pub mod verify_hooks;
 pub mod vm;
 pub mod weakref;
@@ -83,9 +85,11 @@ pub mod web_apis;
 mod object_tests;
 
 pub use builtins::{
-    ExternalNativeFn, alloc_external_native_fn, make_host_cap_fn, register_external_native,
-    register_named_external_native,
+    ExternalNativeFn, alloc_external_native_fn, alloc_external_native_method, make_host_cap_fn,
+    register_external_native, register_named_external_native,
 };
+#[cfg(feature = "shared-memory")]
+pub use typed_array_shared::SharedMemSlot;
 pub use cap_table::{CapCallback, CapSlot, CapTable, MethodCapCallback, RevocationEpoch};
 pub use console::ConsoleState;
 pub use diagnostics::{

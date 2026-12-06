@@ -63,6 +63,10 @@ struct CliOptions {
     stats_detail: bool,
     #[cfg(feature = "web")]
     web: bool,
+    #[cfg(feature = "shared-memory")]
+    enable_shared_memory: bool,
+    #[cfg(feature = "shared-memory")]
+    allow_shared_blocking: bool,
     #[cfg(feature = "inspect")]
     cpu_profile: Option<String>,
     #[cfg(feature = "inspect")]
@@ -145,6 +149,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             "--no-lockdown" => opts.no_lockdown = true,
             "--allow-eval" => opts.allow_eval = true,
             "--allow-unhandled-rejections" => opts.allow_unhandled_rejections = true,
+            #[cfg(feature = "shared-memory")]
+            "--enable-shared-memory" => opts.enable_shared_memory = true,
+            #[cfg(feature = "shared-memory")]
+            "--allow-shared-blocking" => {
+                opts.enable_shared_memory = true;
+                opts.allow_shared_blocking = true;
+            }
             "--stats" => opts.print_stats = true,
             "--stats-detail" => {
                 opts.print_stats = true;
@@ -494,6 +505,10 @@ fn main() {
         stats_detail,
         #[cfg(feature = "web")]
         web,
+        #[cfg(feature = "shared-memory")]
+        enable_shared_memory,
+        #[cfg(feature = "shared-memory")]
+        allow_shared_blocking,
         #[cfg(feature = "inspect")]
         cpu_profile,
         #[cfg(feature = "inspect")]
@@ -601,6 +616,21 @@ fn main() {
     }
     if let Some(s) = seed {
         vm.rng_state = if s == 0 { 0x9e37_79b9_7f4a_7c15 } else { s };
+    }
+    #[cfg(feature = "shared-memory")]
+    if enable_shared_memory {
+        let policy = ibex_shared_mem::SharedMemPolicy {
+            can_block: allow_shared_blocking,
+            ..Default::default()
+        };
+        if let Err(e) = ibex_shared_mem::install(&mut vm, policy) {
+            emit_simple_failure(
+                json_output,
+                EXIT_THROWN,
+                "init",
+                format!("failed to install shared memory globals: {e}"),
+            );
+        }
     }
     #[cfg(feature = "web")]
     if web && load_snap.is_none() {

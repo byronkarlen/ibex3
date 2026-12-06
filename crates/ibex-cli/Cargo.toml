@@ -15,6 +15,7 @@ inspect = ["dep:ibex-inspect"]
 intl = ["ibex-vm/intl"]
 web-core = ["dep:ibex-web-core"]
 web = ["web-core", "ibex-web-core/web-fetch"]
+shared-memory = ["ibex-vm/shared-memory", "dep:ibex-shared-mem"]
 
 [dependencies]
 ibex-value = { path = "../ibex-value" }
@@ -24,6 +25,7 @@ ibex-vm = { path = "../ibex-vm" }
 ibex-compile = { path = "../ibex-compile", optional = true }
 ibex-inspect = { path = "../ibex-inspect", optional = true }
 ibex-web-core = { path = "../ibex-web-core", optional = true }
+ibex-shared-mem = { path = "../ibex-shared-mem", optional = true }
 
 [dev-dependencies]
 ibex-compile = { path = "../ibex-compile" }

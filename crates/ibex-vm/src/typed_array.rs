@@ -9,8 +9,8 @@ use crate::object::{array_get, array_len, get_prop_result, to_int32, value_to_nu
 use crate::string::heap_string_to_rust;
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayBufferCell, CellHeader, CellKind, EPT_KIND_BUFFER, FLAG_AB_RESIZABLE, FLAG_EXTERNAL,
-    FLAG_TA_AUTO_LEN, OutOfMemory, TypedArrayCell, TypedArrayKind,
+    ArrayBufferCell, CellHeader, CellKind, EPT_KIND_BUFFER, FLAG_AB_RESIZABLE, FLAG_AB_SHARED,
+    FLAG_EXTERNAL, FLAG_TA_AUTO_LEN, OutOfMemory, TypedArrayCell, TypedArrayKind,
 };
 use ibex_value::{HeapPtr32, Value};
 
@@ -318,12 +318,12 @@ pub fn alloc_typed_array(
 
 #[inline(always)]
 pub fn is_typed_array_detached(vm: &Vm, ta: &TypedArrayCell) -> bool {
-    if !vm.heap.ept.is_live(ta.ept_handle, EPT_KIND_BUFFER) {
+    if !vm.heap.ept.is_buffer_attached(ta.ept_handle) {
         return true;
     }
     if !ta.buffer.is_null() {
         let ab = unsafe { &*(vm.heap.ptr_to_raw(ta.buffer) as *const ArrayBufferCell) };
-        if !vm.heap.ept.is_live(ab.ept_handle, EPT_KIND_BUFFER) || ab.ept_handle != ta.ept_handle {
+        if !vm.heap.ept.is_buffer_attached(ab.ept_handle) || ab.ept_handle != ta.ept_handle {
             return true;
         }
         let ab_len = ab.header.extra as usize;
@@ -375,6 +375,10 @@ pub fn typed_array_get_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> f64 {
         .checked_mul(es)
         .and_then(|off| ta_resolve_bytes_ro(vm, ta, off, es))
     else {
+        #[cfg(feature = "shared-memory")]
+        if vm.heap.ept.is_shared_buffer(ta.ept_handle) {
+            return crate::typed_array_shared::ta_shared_get_f64(vm, ta, idx);
+        }
         return f64::NAN;
     };
     unsafe {
@@ -400,24 +404,34 @@ pub fn typed_array_get_val(vm: &mut Vm, ta_ptr: HeapPtr32, idx: usize) -> Result
     }
     match ta.header.aux() {
         9 => {
-            let Some(p) = idx
-                .checked_mul(8)
-                .and_then(|off| ta_resolve_bytes_ro(vm, ta, off, 8))
-            else {
+            let v = if let Some(p) = idx.checked_mul(8).and_then(|off| ta_resolve_bytes_ro(vm, ta, off, 8)) {
+                unsafe { core::ptr::read_unaligned(p as *const i64) }
+            } else {
+                #[cfg(feature = "shared-memory")]
+                if let Some(u) = crate::typed_array_shared::ta_shared_get_u64(vm, ta, idx) {
+                    u as i64
+                } else {
+                    return Ok(Value::UNDEFINED);
+                }
+                #[cfg(not(feature = "shared-memory"))]
                 return Ok(Value::UNDEFINED);
             };
-            let v = unsafe { core::ptr::read_unaligned(p as *const i64) };
             crate::bigint::alloc_bigint(vm, &crate::bigint::BigIntVal::from_i64(v))
                 .map_err(|_| vm.make_range_error("Out of memory"))
         }
         10 => {
-            let Some(p) = idx
-                .checked_mul(8)
-                .and_then(|off| ta_resolve_bytes_ro(vm, ta, off, 8))
-            else {
+            let v = if let Some(p) = idx.checked_mul(8).and_then(|off| ta_resolve_bytes_ro(vm, ta, off, 8)) {
+                unsafe { core::ptr::read_unaligned(p as *const u64) }
+            } else {
+                #[cfg(feature = "shared-memory")]
+                if let Some(u) = crate::typed_array_shared::ta_shared_get_u64(vm, ta, idx) {
+                    u
+                } else {
+                    return Ok(Value::UNDEFINED);
+                }
+                #[cfg(not(feature = "shared-memory"))]
                 return Ok(Value::UNDEFINED);
             };
-            let v = unsafe { core::ptr::read_unaligned(p as *const u64) };
             crate::bigint::alloc_bigint(vm, &crate::bigint::BigIntVal::from_u64(v))
                 .map_err(|_| vm.make_range_error("Out of memory"))
         }
@@ -446,13 +460,12 @@ pub fn typed_array_set_val(
         if vm.heap.ept.is_readonly_buffer(ta.ept_handle) {
             return Err(vm.make_type_error("Cannot modify read-only shared ArrayBuffer"));
         }
-        if idx < typed_array_effective_len(vm, ta)
-            && let Some(p) = idx
-                .checked_mul(8)
-                .and_then(|off| ta_resolve_bytes_rw(vm, ta, off, 8))
-        {
-            unsafe {
-                core::ptr::write_unaligned(p as *mut u64, u);
+        if idx < typed_array_effective_len(vm, ta) {
+            if let Some(p) = idx.checked_mul(8).and_then(|off| ta_resolve_bytes_rw(vm, ta, off, 8)) {
+                unsafe { core::ptr::write_unaligned(p as *mut u64, u); }
+            } else {
+                #[cfg(feature = "shared-memory")]
+                crate::typed_array_shared::ta_shared_set_u64(vm, ta, idx, u);
             }
         }
         return Ok(());
@@ -514,6 +527,10 @@ pub fn typed_array_set_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize, n: f64) {
         .checked_mul(es)
         .and_then(|off| ta_resolve_bytes_rw(vm, ta, off, es))
     else {
+        #[cfg(feature = "shared-memory")]
+        if vm.heap.ept.is_shared_buffer(ta.ept_handle) {
+            crate::typed_array_shared::ta_shared_set_f64(vm, ta, idx, n);
+        }
         return;
     };
     unsafe {
@@ -607,7 +624,7 @@ pub fn alloc_ta_from_arg(
                     let ab = &*(scope.vm_ref().heap.ptr_to_raw(buf_ptr) as *const ArrayBufferCell);
                     (
                         ab.header.extra as usize,
-                        !scope.vm_ref().heap.ept.is_live(ab.ept_handle, EPT_KIND_BUFFER),
+                        !scope.vm_ref().heap.ept.is_buffer_attached(ab.ept_handle),
                         is_array_buffer_resizable(ab),
                     )
                 };
@@ -831,7 +848,7 @@ pub fn builtin_array_buffer_slice(
         );
     };
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::ArrayBuffer) {
+    if hdr.kind() != Some(CellKind::ArrayBuffer) || (hdr.flags() & FLAG_AB_SHARED) != 0 {
         return Err(
             vm.make_type_error("ArrayBuffer.prototype.slice called on incompatible receiver")
         );
@@ -986,13 +1003,19 @@ pub fn builtin_typed_array_set(
                     let nbytes = src_len * elem_size;
                     let s_cell = unsafe { &*(vm.heap.ptr_to_raw(src) as *const TypedArrayCell) };
                     let d_cell = unsafe { &*(vm.heap.ptr_to_raw(dst) as *const TypedArrayCell) };
-                    if let (Some(sp), Some(dp)) = (
-                        ta_resolve_bytes_ro(vm, s_cell, 0, nbytes),
-                        ta_resolve_bytes_rw(vm, d_cell, offset * elem_size, nbytes),
-                    ) {
-                        unsafe {
-                            core::ptr::copy(sp, dp, nbytes);
-                        }
+                    #[cfg(feature = "shared-memory")]
+                    let handled_shared = crate::typed_array_shared::ta_shared_set_same_kind(
+                        vm, s_cell, d_cell, offset * elem_size, nbytes,
+                    );
+                    #[cfg(not(feature = "shared-memory"))]
+                    let handled_shared = false;
+                    if !handled_shared
+                        && let (Some(sp), Some(dp)) = (
+                            ta_resolve_bytes_ro(vm, s_cell, 0, nbytes),
+                            ta_resolve_bytes_rw(vm, d_cell, offset * elem_size, nbytes),
+                        )
+                    {
+                        unsafe { core::ptr::copy(sp, dp, nbytes); }
                     }
                 } else if crate::typed_array_es2024::is_bigint_ta_kind(dst_kind) {
                     let mut scope = vm.root_scope();
@@ -1130,9 +1153,10 @@ pub fn builtin_typed_array_fill(
             let b = to_int32(scope.get(h_cv).as_f64().unwrap_or(0.0)) as u8;
             let ta = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
             if let Some(dp) = ta_resolve_bytes_rw(scope.vm_ref(), ta, start, end - start) {
-                unsafe {
-                    core::ptr::write_bytes(dp, b, end - start);
-                }
+                unsafe { core::ptr::write_bytes(dp, b, end - start); }
+            } else {
+                #[cfg(feature = "shared-memory")]
+                crate::typed_array_shared::ta_shared_fill_u8(scope.vm_ref(), ta, start, end - start, b);
             }
         } else {
             for i in start..end {

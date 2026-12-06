@@ -333,6 +333,15 @@ fn ta_copy_within(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value,
             unsafe {
                 core::ptr::copy(base_ptr.add(from * es), base_ptr.add(to * es), count * es);
             }
+        } else {
+            #[cfg(feature = "shared-memory")]
+            crate::typed_array_shared::ta_shared_copy_within(
+                scope.vm_ref(),
+                ta,
+                from * es,
+                to * es,
+                count * es,
+            );
         }
     }
     Ok(scope.get(h_this))
@@ -397,9 +406,18 @@ pub(crate) fn sort_bigint_typed_array(
         let eff = len.min(typed_array_effective_len(vm, ta));
         let mut v = Vec::with_capacity(eff);
         for i in 0..eff {
-            let u = crate::typed_array::ta_resolve_bytes_ro(vm, ta, i * 8, 8)
-                .map(|p| unsafe { core::ptr::read_unaligned(p as *const u64) })
-                .unwrap_or(0);
+            let u = if let Some(p) = crate::typed_array::ta_resolve_bytes_ro(vm, ta, i * 8, 8) {
+                unsafe { core::ptr::read_unaligned(p as *const u64) }
+            } else {
+                #[cfg(feature = "shared-memory")]
+                {
+                    crate::typed_array_shared::ta_shared_get_u64(vm, ta, i).unwrap_or(0)
+                }
+                #[cfg(not(feature = "shared-memory"))]
+                {
+                    0
+                }
+            };
             v.push(u);
         }
         v
@@ -477,6 +495,9 @@ pub(crate) fn sort_bigint_typed_array(
         for (i, &u) in vals.iter().take(eff).enumerate() {
             if let Some(p) = crate::typed_array::ta_resolve_bytes_rw(scope.vm_ref(), ta, i * 8, 8) {
                 unsafe { core::ptr::write_unaligned(p as *mut u64, u) };
+            } else {
+                #[cfg(feature = "shared-memory")]
+                crate::typed_array_shared::ta_shared_set_u64(scope.vm_ref(), ta, i, u);
             }
         }
     }
@@ -827,13 +848,15 @@ pub fn builtin_array_buffer_proto_op(
         alloc_array_buffer, alloc_resizable_array_buffer, array_buffer_max_byte_len,
         is_array_buffer_resizable, parse_ta_index,
     };
-    use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, EPT_KIND_BUFFER, FLAG_HOST_ARENA};
+    use ibex_heap::{
+        ArrayBufferCell, CellHeader, CellKind, EPT_KIND_BUFFER, FLAG_AB_SHARED, FLAG_HOST_ARENA,
+    };
 
     let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
         return Err(vm.make_type_error("Method called on non-ArrayBuffer"));
     };
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::ArrayBuffer) {
+    if hdr.kind() != Some(CellKind::ArrayBuffer) || (hdr.flags() & FLAG_AB_SHARED) != 0 {
         return Err(vm.make_type_error("Method called on non-ArrayBuffer"));
     }
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };

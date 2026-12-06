@@ -1255,6 +1255,17 @@ pub unsafe extern "C" fn ibex_slow_construct(
             } else {
                 Err(scope.vm().make_type_error("value is not a constructor"))
             }
+        } else if bid == BuiltinId::InvokeExternalNative {
+            let callee_nt = scope.get(h_callee);
+            let nt_root = scope.vm().push_root(callee_nt);
+            let saved_ct = scope.vm_ref().construct_targets.len();
+            scope.vm().construct_targets.push((0, nt_root));
+            let r = scope
+                .vm()
+                .dispatch_native(bid, aux, name_str, Value::UNDEFINED, live_args, bound_cap);
+            scope.vm().construct_targets.truncate(saved_ct);
+            scope.vm().pop_roots(nt_root);
+            r
         } else {
             scope
                 .vm()

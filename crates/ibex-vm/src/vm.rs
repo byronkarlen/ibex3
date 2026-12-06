@@ -185,6 +185,8 @@ pub struct Vm {
     pub host_env: HostEnv,
     #[cfg(feature = "intl")]
     pub(crate) intl_state: crate::intl_bridge::IntlState,
+    #[cfg(feature = "shared-memory")]
+    pub shared_mem: Option<crate::typed_array_shared::SharedMemSlot>,
     pub start_instant: std::time::Instant,
     pub(crate) system_origin_ms: Option<f64>,
     pub(crate) last_perf_now_ms: f64,
@@ -427,6 +429,8 @@ impl Vm {
             host_env: cfg.host_env,
             #[cfg(feature = "intl")]
             intl_state: crate::intl_bridge::IntlState::default(),
+            #[cfg(feature = "shared-memory")]
+            shared_mem: None,
             start_instant: std::time::Instant::now(),
             system_origin_ms: None,
             last_perf_now_ms: 0.0,

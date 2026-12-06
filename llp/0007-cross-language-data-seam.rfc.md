@@ -6,7 +6,7 @@
 **Author:** Charlie Cheever
 **Implementer:** Antigravity / Charlie Cheever
 **Date:** 2026-12-04
-**Related:** LLP 0000, LLP 0001, LLP 0006, LLP 0006.001, LLP 0006.002, LLP 0006.005
+**Related:** LLP 0000, LLP 0001, LLP 0006, LLP 0006.001, LLP 0006.002, LLP 0006.005, LLP 0012
 
 ## Summary
 
@@ -14,7 +14,7 @@ App authors should not have to design their data models, pagination, or invalida
 
 This RFC generalizes Exact3's seam law (*data a language does not read costs it nothing*, `exact3` LLP 1198.001) across **six cross-language data archetypes** — not just chat/feed lists — and reduces all of them to **four universal native-memory primitives** (`SharedBytes`, `TypedSlab`, `FrameBuffer`, and `OpaqueHandle`) governed by **one safety rule**:
 
-> **Never alias a moving GC heap across languages.** Share only pinned immutable refcounted memory or single-writer ping-pong arenas living outside every runtime's GC, and let each language project lazy views over the same physical bytes.
+> **Never alias a moving GC heap across languages.** Share only pinned immutable refcounted memory or single-writer ping-pong arenas living outside every runtime's GC, and let each language project lazy views over the same physical bytes. *(Opt-in carve-out: see [LLP 0012](./0012-opt-in-shared-memory-and-atomics.rfc.md) for explicit Cargo-feature-gated, per-realm opt-in `SharedArrayBuffer`/`Atomics` when parallel `VmPool` compute or sub-turn audio/GPU rings cannot use turn-level `FrameBuffer` handoff.)*
 
 ## 1. The Six Cross-Language Use Cases
 

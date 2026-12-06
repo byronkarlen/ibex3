@@ -1303,6 +1303,11 @@ fn structured_clone_val(
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::ArrayBuffer) => {
+            #[cfg(feature = "shared-memory")]
+            if (hdr.flags() & ibex_heap::FLAG_AB_SHARED) != 0 {
+                let cloned = crate::typed_array_shared::structured_clone_shared_ab(vm, ptr)?;
+                return Ok(Value::from_object(cloned));
+            }
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayBufferCell) };
             let len = ab.header.extra as usize;
             let Some(bytes) = (unsafe {
@@ -1338,6 +1343,14 @@ fn structured_clone_val(
             let elem_len = ta.header.extra as usize;
             let byte_off = ta.byte_offset as usize;
             let byte_len = ta.byte_len as usize;
+            #[cfg(feature = "shared-memory")]
+            if vm.heap.ept.is_shared_buffer(ta.ept_handle) {
+                let src_ab = ta.buffer;
+                let new_ab = crate::typed_array_shared::structured_clone_shared_ab(vm, src_ab)?;
+                let new_ta = crate::typed_array::alloc_typed_array_view(vm, kind, new_ab, byte_off, elem_len)
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                return Ok(Value::from_object(new_ta));
+            }
             let Some(bytes) = (unsafe {
                 vm.heap
                     .ept
@@ -1390,6 +1403,18 @@ fn structured_clone_val(
         }
         Some(CellKind::Object) => {
             if let Some((ab_ptr, off, len)) = crate::dataview::try_dataview_parts(vm, val) {
+                #[cfg(feature = "shared-memory")]
+                if crate::typed_array_shared::is_ab_shared_atomic(vm, ab_ptr) {
+                    let new_ab = crate::typed_array_shared::structured_clone_shared_ab(vm, ab_ptr)?;
+                    let r_ab = vm.push_root(Value::from_object(new_ab));
+                    let ab_live = vm.root_at(r_ab).as_ptr().unwrap();
+                    let dv = crate::dataview::alloc_dataview(vm, ab_live, off, len).map_err(|_| {
+                        vm.pop_roots(r_ab);
+                        vm.make_range_error("Out of memory")
+                    })?;
+                    vm.pop_roots(r_ab);
+                    return Ok(Value::from_object(dv));
+                }
                 let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ibex_heap::ArrayBufferCell) };
                 let Some(bytes) = (unsafe {
                     vm.heap

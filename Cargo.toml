@@ -14,6 +14,7 @@ members = [
     "crates/ibex-web-data",
   "crates/ibex-web-core",
     "crates/ibex-native-abi",
+    "crates/ibex-shared-mem",
     "crates/ibex-cli",
     "crates/ibex-compiler-cli",
     "crates/ibex-repl",

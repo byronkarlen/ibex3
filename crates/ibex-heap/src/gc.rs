@@ -68,6 +68,9 @@ pub struct Heap {
     pub(crate) external_bytes: usize,
     /// Host-shared read-only `Arc<[u8]>` bytes charged to `max_heap_bytes` without tripping `external_gc_bytes`.
     pub(crate) shared_external_bytes: usize,
+    /// Opt-in `SharedArrayBuffer` (`Arc<SharedBacking>`) bytes charged to `max_heap_bytes` & `max_shared_bytes`.
+    #[cfg(feature = "shared-memory")]
+    pub(crate) shared_atomic_bytes: usize,
     /// Kernel-owned External Pointer Table (`LLP 0015` `T1b`) outside the guest VA cage.
     pub ept: ExternalPointerTable,
     /// Auxiliary realm memory charged to the unified cap (register stack, shape/IC tables, etc.).
@@ -145,6 +148,8 @@ impl Heap {
             external_gc_bytes: (max_heap_bytes / 2).min(4 * 1024 * 1024),
             external_bytes: 0,
             shared_external_bytes: 0,
+            #[cfg(feature = "shared-memory")]
+            shared_atomic_bytes: 0,
             ept: ExternalPointerTable::new(),
             aux_bytes: 0,
             host_arena: None,
@@ -302,6 +307,19 @@ impl Heap {
         unsafe { self.cage.base_ptr().add(ptr.raw() as usize) }
     }
 
+    /// Bytes currently charged to opt-in `SharedArrayBuffer` (`SharedAtomic`) payloads.
+    #[inline(always)]
+    pub fn shared_atomic_bytes(&self) -> usize {
+        #[cfg(feature = "shared-memory")]
+        {
+            self.shared_atomic_bytes
+        }
+        #[cfg(not(feature = "shared-memory"))]
+        {
+            0
+        }
+    }
+
     /// Unified realm byte accounting (live cage + external >16 KiB + HostArena + aux tables).
     #[inline]
     pub fn charged_bytes(&self) -> usize {
@@ -317,6 +335,7 @@ impl Heap {
             + old_used
             + self.external_bytes
             + self.shared_external_bytes
+            + self.shared_atomic_bytes()
             + arena_bytes
             + self.aux_bytes
     }
@@ -960,12 +979,23 @@ impl Heap {
 
         // Sweep unmarked external payloads, trim trailing dead slots, and rebuild O(1) freelist.
         let (mut new_ext_bytes, mut new_shared_bytes, mut live_count) = (0usize, 0usize, 0usize);
+        #[cfg(feature = "shared-memory")]
+        let mut new_shared_atomic_bytes = 0usize;
         for (i, ext) in self.externals.iter_mut().enumerate() {
             if ext.live && ext.marked {
-                if ext.data.is_shared() {
-                    new_shared_bytes += ext.data.len();
+                #[cfg(feature = "shared-memory")]
+                if ext.data.is_shared_atomic() {
+                    new_shared_atomic_bytes += ext.data.byte_len();
+                } else if ext.data.is_shared() {
+                    new_shared_bytes += ext.data.byte_len();
                 } else {
-                    new_ext_bytes += ext.data.len();
+                    new_ext_bytes += ext.data.byte_len();
+                }
+                #[cfg(not(feature = "shared-memory"))]
+                if ext.data.is_shared() {
+                    new_shared_bytes += ext.data.byte_len();
+                } else {
+                    new_ext_bytes += ext.data.byte_len();
                 }
                 live_count += 1;
             } else if ext.live {
@@ -983,6 +1013,10 @@ impl Heap {
         }
         self.external_bytes = new_ext_bytes;
         self.shared_external_bytes = new_shared_bytes;
+        #[cfg(feature = "shared-memory")]
+        {
+            self.shared_atomic_bytes = new_shared_atomic_bytes;
+        }
         self.external_gc_threshold = (live_count * 2).max(4096);
         self.external_gc_bytes = new_ext_bytes
             .saturating_mul(2)
@@ -1305,14 +1339,29 @@ impl Heap {
         }
         assert!((template.len() & 7) == 0 && (old_bytes.len() & 7) == 0, "snapshot regions must be 8-byte aligned");
         let (mut ext_bytes, mut shared_bytes) = (0usize, 0usize);
+        #[cfg(feature = "shared-memory")]
+        let mut shared_atomic = 0usize;
         for e in externals.iter().filter(|e| e.live) {
-            if e.data.is_shared() {
-                shared_bytes += e.data.len();
+            #[cfg(feature = "shared-memory")]
+            if e.data.is_shared_atomic() {
+                shared_atomic += e.data.byte_len();
+            } else if e.data.is_shared() {
+                shared_bytes += e.data.byte_len();
             } else {
-                ext_bytes += e.data.len();
+                ext_bytes += e.data.byte_len();
+            }
+            #[cfg(not(feature = "shared-memory"))]
+            if e.data.is_shared() {
+                shared_bytes += e.data.byte_len();
+            } else {
+                ext_bytes += e.data.byte_len();
             }
         }
-        if template.len() + old_bytes.len() + ext_bytes + shared_bytes > self.max_heap_bytes {
+        #[cfg(feature = "shared-memory")]
+        let total_restore_ext = ext_bytes + shared_bytes + shared_atomic;
+        #[cfg(not(feature = "shared-memory"))]
+        let total_restore_ext = ext_bytes + shared_bytes;
+        if template.len() + old_bytes.len() + total_restore_ext > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
         unsafe {
@@ -1341,6 +1390,10 @@ impl Heap {
         self.external_gc_bytes = (self.max_heap_bytes / 2).min(4 * 1024 * 1024);
         self.external_bytes = ext_bytes;
         self.shared_external_bytes = shared_bytes;
+        #[cfg(feature = "shared-memory")]
+        {
+            self.shared_atomic_bytes = shared_atomic;
+        }
         if let Some(src_start) = relocate_from {
             let src_end = src_start + old_bytes.len() as u32;
             let base = self.cage.base_ptr();

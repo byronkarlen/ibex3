@@ -1,258 +1,214 @@
 # LLP 0012: Opt-In SharedArrayBuffer and Atomics (Zero-Cost When Unused)
 
 **Type:** RFC
-**Status:** Draft (Pending review & implementation)
+**Status:** Active (Panel-reviewed 2026-12-06; implemented in `crates/ibex-heap`, `crates/ibex-vm`, `crates/ibex-shared-mem`)
 **Systems:** Heap, VM, Seam, Security, Host, Snapshot
 **Author:** Charlie Cheever
-**Implementer:** TBD (Charlie Cheever / Antigravity)
+**Implementer:** Charlie Cheever / Antigravity
 **Date:** 2026-12-05
-**Related:** LLP 0000, LLP 0001, LLP 0003, LLP 0005.001, LLP 0006.005, LLP 0007, LLP 0010, LLP 0011
+**Revised:** 2026-12-06 (Post-panel revision addressing 4-seat Pass 1 reviews in `llp/reviews/0012-*.md`: Option A untyped raw memory + audited ISA-level `asm!` 1/2/4/8-byte atomic primitives recorded in `TCB.md`, Verus-proved slice exclusion for `EPT_KIND_BUFFER_SHARED = 5`, removal of `ExternalBacking::Deref`, narrow-waist detach vs sliceable split, futex waiter table in `ibex-shared-mem`, unified lock-atomic `WaiterRegistration::complete_timeout`, feature-gated C fast path, and explicit `LLP 0007` opt-in amendment)
+**Related:** LLP 0000, LLP 0001, LLP 0003, LLP 0005.001, LLP 0006.005, LLP 0007, LLP 0007.001, LLP 0010, LLP 0011, LLP 0013, LLP 0015, LLP 0016, LLP 0018
 
-## 1. Summary & Goals
+## 1. Summary, Consumers & Scope Boundary
 
-This RFC specifies an **opt-in, strictly pay-for-what-you-use** design for ES2024 `SharedArrayBuffer`, `Atomics`, and `Atomics.waitAsync` in `ibex3` (and `exact3` worker/native-audio/GPU-staging hosts).
+This RFC specifies an **opt-in, strictly pay-for-what-you-use** design for ES2024 `SharedArrayBuffer`, `Atomics`, and `Atomics.waitAsync` in `ibex3`.
+
+### Named consumers & explicit `LLP 0007` relationship
+
+By default, `LLP 0007`'s `SharedBytes`, `TypedSlab`, and single-writer `FrameBuffer` / `RingSlab` handoff remain the recommended primitives for all turn-driven apps and deterministic UI/data modules. `LLP 0012` amends `LLP 0007` with an explicit **opt-in carve-out** for two workloads that turn-level `FrameBuffer` detach/publish handoff cannot serve:
+
+1. **Parallel multi-`Vm` (`VmPool`) numeric compute / shared rings:** Two or more thread-pinned `ibex3` `Vm` instances sharing a lock-free numeric ring or scratchpad imported via `import_shared_buffer` and synchronized with `Atomics.*` without serializing or detaching across turns.
+2. **Sub-turn native audio/DSP & GPU command rings:** Real-time Rust/Swift/Kotlin audio callbacks (2.6 ms audio quantum) or GPU staging workers that cannot wait for a JS turn boundary to publish/detach a `FrameBuffer`, paired with turn-driven `Atomics.waitAsync` notifications into the host's turn loop.
+
+`NOT-DOING.md` already permits narrow, audited `unsafe` Rust and assembly behind tested boundaries. Because `shared-memory` is strictly Cargo-feature-gated (OFF by default) and per-realm opt-in, default `ibex3` builds pay **0 bytes, 0 symbols, and 0 instructions**.
 
 Core requirements:
 
 1. **Strict zero-cost when unused (compile-time & runtime):**
-   - Gated behind Cargo feature `shared-memory` (OFF by default in `ibex-heap`, `ibex-vm`, `ibex-cli`, `ibex-aot-rt`).
-   - Default release `ibex3` binary adds **0 bytes**, **0 `ibex_shared_mem*` symbols**, **0 new `CellKind`s**, **0 extra fields** on `Vm` or `Heap`, and **0 extra instructions** in `dispatch.c` or non-shared `ArrayBuffer`/`TypedArray` hot paths.
+   - Gated behind Cargo feature `shared-memory` (OFF by default in `ibex-heap`, `ibex-vm`, `ibex-cli`).
+   - Default release `ibex3` binary adds **0 bytes**, **0 `ibex_shared_mem*` / `SharedBacking` / `Atomics` symbols**, **0 new `CellKind`s**, **0 extra fields** on `Vm` or `Heap`, and **0 extra instructions** in `dispatch.c` or non-shared `ArrayBuffer`/`TypedArray` hot paths.
 2. **Two-layer capability gating (OCap):**
    - Even when compiled with `--features shared-memory`, `SharedArrayBuffer` and `Atomics` are **never** exposed ambiently on `globalThis`.
-   - A host must explicitly opt in per realm (`ibex_shared_mem::install(&mut vm, policy)`), granting a scoped `SharedMemPolicy` (`can_block`, `max_shared_bytes`, optional `SharedMemWakeup` sink).
-3. **Zero Rust Undefined Behavior under concurrent mutation:**
-   - Shared backing memory is NEVER aliased as Rust `&[u8]` or `&mut [u8]`. It is stored as 8-byte-aligned `Box<[UnsafeCell<AtomicU8>]>` wrapped in `Arc<SharedBacking>` and accessed exclusively through atomic operations (`SeqCst` for `Atomics.*`, `Relaxed` for non-atomic `TypedArray`/`DataView` reads and writes).
-4. **Main-thread deadlock freedom & turn-driven `waitAsync`:**
-   - `SharedMemPolicy::can_block` defaults to `false` (matching browsers and Exact3's turn-driven UI thread). Calling `Atomics.wait` on a non-blocking realm immediately throws `TypeError` per ES2024 §25.4.12.
-   - `Atomics.waitAsync` works on non-blocking turn-driven realms by posting completion wakeups into a host-provided `Arc<dyn SharedMemWakeup>` (integrating cleanly with `exact3`'s turn scheduler and `LLP 0011`'s `NativeInbox`).
+   - A host must explicitly opt in per realm (`ibex_shared_mem::install(&mut vm, policy)`), granting a scoped `SharedMemPolicy` (`can_block`, `max_shared_bytes`, `max_async_waiters`, optional `SharedMemWakeup` sink, optional `interrupt` flag).
+3. **Honest hardware-level memory contract (zero Rust `&[u8]`/`&mut [u8]` aliasing & zero mixed-size Rust atomic UB):**
+   - Shared backing memory is **never** represented as Rust `&[u8]`, `&mut [u8]`, or `Box<[AtomicU64]>` accessed through mixed-width `Atomic*::from_ptr` (which Rust's C++20-derived atomic memory model forbids as UB under concurrent mixed-size JS views).
+   - Instead, `SharedBacking` allocates untyped 8-byte-aligned raw storage outside the Rust abstract machine and routes every 1/2/4/8-byte aligned load, store, RMW, and racy byte copy through one narrow, audited ISA-level `core::arch::asm!` primitive layer (`aarch64` & `x86_64`, documented in `TCB.md` §4.11; portable single-granularity `AtomicU64` masked-CAS fallback for `miri` / other targets).
+4. **Main-thread deadlock freedom & lock-atomic turn-driven `waitAsync`:**
+   - `SharedMemPolicy::can_block` defaults to `false` (matching browsers and turn-driven UI threads). Calling `Atomics.wait` on a non-blocking realm throws `TypeError` per ES2024 §25.4.12.
+   - `Atomics.waitAsync` works on non-blocking realms via an opaque `WaiterRegistration` handle whose timeout, `Atomics.notify`, and realm-drop cancellation all share a single critical section under the per-location waiter mutex (preventing timed-out waiters from stealing subsequent `notify` counts per ES2024 `EnqueueAtomicsWaitAsyncTimeoutJob`).
 5. **Memory-cap containment, fail-closed snapshots, and deterministic replay isolation:**
-   - Every shared backing is charged to each importing/allocating realm's `max_heap_bytes` cap and swept by major GC via `Arc` refcount drop.
-   - `IBS0` heap snapshots fail closed (`VmError::Verify`) if any live `SharedArrayBuffer` is reachable, identically to `HostCap`.
-   - Deterministic/replayable `DeliveryJournal` sessions refuse `SharedMemoryCap` by default.
-6. **Zero-copy Rust / Swift / Kotlin interop:**
-   - Hosts can mint an `Arc<SharedBacking>` in Rust (or bridge it to Swift/Kotlin audio/render threads via `LLP 0011`) and import it into one or more `ibex3` realms with zero copies.
+   - Every shared backing is charged to `Heap::shared_atomic_bytes` (included in `Heap::charged_bytes() <= max_heap_bytes`) AND bounded by `policy.max_shared_bytes`, preserved across major GC via explicit `ExternalBacking::byte_len()` (no `Deref<Target=[u8]>`).
+   - `IBS0` heap snapshots and `RealmTemplate` captures fail closed (`VmError::Verify`) if any live `SharedArrayBuffer` or `ExternalBacking::SharedAtomic` is reachable.
+   - Deterministic/replayable sessions (`ibex-agent`, `ibex-verify`, `exact3` replay journals) never install `ibex-shared-mem`.
+6. **Zero-copy Rust / native interop:**
+   - Hosts mint an `Arc<SharedBacking>` in Rust and import it into one or more `ibex3` realms with zero copies (`alloc_shared_backing`, `import_shared_buffer`, `export_shared_buffer`).
 
 ## 2. Non-Goals
 
 - **No multi-threaded shared JS heap.** Each `Vm` remains single-threaded with its own stop-the-world generational cage (`LLP 0001`). Only raw byte buffers (`SharedArrayBuffer`) cross threads.
-- **No `SharedArrayBuffer.prototype.grow` (growable SAB) in v1.** Fixed-length ES2024 `SharedArrayBuffer` first; `maxByteLength` / `grow()` can be layered later without changing the `SharedBacking` atomic model.
-- **No automatic `SharedArrayBuffer` installation in `ibex-web-core` or default `ibex3` CLI.** Always explicit opt-in via `ibex-shared-mem`.
-- **No implicit `SharedArrayBuffer` support inside `exact3` deterministic replay journals.** Shared memory is inherently non-deterministic across OS thread schedules; replayable UI/data modules should use immutable `SharedBytes` / `TypedSlab` / `PublishedFrame` (`LLP 0007`) instead.
+- **No `SharedArrayBuffer.prototype.grow` (growable SAB) in v1.** Fixed-length ES2024 `SharedArrayBuffer` first; growable SABs can layer cleanly later without changing the `SharedBacking` primitive boundary.
+- **No automatic `SharedArrayBuffer` installation in `ibex-web-core` or default `ibex3` CLI.** Always explicit opt-in via `ibex-shared-mem` (or `--enable-shared-memory` when `ibex-cli` is built with `--features shared-memory`).
+- **No implicit `SharedArrayBuffer` support inside deterministic replay journals.** Replayable modules continue to use immutable `SharedBytes` / `TypedSlab` / `PublishedFrame` (`LLP 0007`).
 
 ## 3. Architecture & Crate Boundary
 
-Following the exact opt-in crate pattern established by `ibex-intl`, `ibex-web-core`, and `ibex-native-abi`:
+Following the opt-in crate pattern established by `ibex-intl`, `ibex-web-core`, and `ibex-native-abi`:
 
 ```text
 ibex-heap  (feature = "shared-memory", OFF by default)
-  └── ArrayBufferCell header bit `FLAG_SHARED` (reuses unused bit 10 on ArrayBufferCell)
-  └── #[cfg(feature = "shared-memory")] SharedBacking + Heap::shared_buffers side table
+  └── ArrayBufferCell header bit `FLAG_AB_SHARED = 1 << 15` (unused on ArrayBufferCell)
+  └── Single-source EPT tag `EPT_KIND_BUFFER_SHARED = 5` in `ept_core.rs`
+      + `ept_validate_slice_kind` & `ept_validate_mut_kind` (Verus-proved in `ept_proofs.rs` to reject kind 5)
+      + `ept_validate_buffer_any_slot` (`is_buffer_attached` — splits "detached" from "sliceable")
+  └── `ExternalBacking`: explicit `byte_len()` / `as_slice()` (no `Deref<Target=[u8]>`)
+  └── #[cfg(feature = "shared-memory")] `SharedBacking` (pure untyped 8-aligned bytes + len + monotonic u64 id;
+      ZERO WaiterList/Condvar/wakeup types!) + narrow ISA-level `asm!` atomic primitive layer
+  └── #[cfg(feature = "shared-memory")] `ExternalBacking::SharedAtomic(Arc<SharedBacking>)` + `Heap::shared_atomic_bytes`
 
 ibex-vm    (feature = "shared-memory", OFF by default; implies ibex-heap/shared-memory)
-  └── #[cfg(feature = "shared-memory")] atomic Relaxed path in TypedArray / DataView
-  └── #[cfg(feature = "shared-memory")] IBS0 snapshot rejection for FLAG_SHARED cells
-  └── #[cfg(feature = "shared-memory")] Vm::shared_mem_state: Option<SharedMemHostState>
-  └── Uses existing `ExternalNativeFn` / `Vm::register_external_module` hook (0 new dispatch ops!)
+  └── Narrow-waist detach split (`is_buffer_attached`) in TypedArray / DataView
+  └── `ArrayBuffer.prototype.*` & `detach_array_buffer` reject `FLAG_AB_SHARED` per ES2024
+  └── #[cfg(feature = "shared-memory")] `typed_array_shared.rs` atomic Relaxed TypedArray / DataView / bulk / structuredClone helpers
+  └── #[cfg(feature = "shared-memory")] `#ifdef IBEX_SHARED_MEMORY` inline ISA-level relaxed loads/stores in `dispatch_abi.h` (`inline_ta_get`/`inline_ta_put`; 0 bytes when feature is OFF)
+  └── `IBS0` snapshot & `RealmTemplate` rejection for `FLAG_AB_SHARED` / `SharedAtomic`
+  └── #[cfg(feature = "shared-memory")] `Vm::shared_mem: Option<SharedMemSlot>`
+  └── Uses existing `InvokeExternalNative` hook + non-constructor bit `0x8000` + `take_external_new_target` (0 new opcodes, 0 new BuiltinIds)
 
 crates/ibex-shared-mem  (opt-in crate; depends on ibex-vm with feature = "shared-memory")
-  └── SharedArrayBuffer constructor + SharedArrayBuffer.prototype.{byteLength, slice, [Symbol.toStringTag]}
-  └── Atomics.{add, and, compareExchange, exchange, isLockFree, load, notify, or, store, sub, wait, waitAsync, xor, [Symbol.toStringTag]}
-  └── Lazy WaiterList (OnceLock<Mutex<WaiterList>>) + Condvar blocking + turn-driven waitAsync bridge
-  └── Host Rust API: SharedMemPolicy, SharedMemWakeup, install(), alloc_shared_backing(), import_shared_buffer()
+  └── Process-global futex-style `WaiterTable` keyed by `(backing.id(), byte_offset)` (100% outside `ibex-heap`)
+  └── `SharedArrayBuffer` constructor + `SharedArrayBuffer.prototype.{byteLength, slice, [Symbol.toStringTag]}` + `[Symbol.species]`
+  └── `Atomics.{add, and, compareExchange, exchange, isLockFree, load, notify, or, store, sub, wait, waitAsync, xor, [Symbol.toStringTag]}`
+  └── Lock-atomic `WaiterRegistration::complete_timeout`, `Condvar` sync waits with interrupt polling, turn-driven `drain_wait_async`
+  └── Host Rust API: `SharedMemPolicy`, `SharedMemWakeup`, `WaiterRegistration`, `install`, `alloc_shared_backing`, `import_shared_buffer`, `export_shared_buffer`, `drain_wait_async`
 ```
 
-### Why a feature flag on `ibex-heap` / `ibex-vm` + separate `ibex-shared-mem` crate?
+## 4. Heap Layout, EPT Segregation, and ISA-Level Atomic Primitives
 
-- `ibex-shared-mem` keeps all `SharedArrayBuffer` / `Atomics` JS builtins, waiter lists, `Condvar` logic, and `waitAsync` promise machinery **completely outside `ibex-vm`**.
-- The tiny `#[cfg(feature = "shared-memory")]` hooks inside `ibex-heap` (~60 lines) and `ibex-vm` (~50 lines) are strictly required for:
-  1. GC tracing/sweeping of `Arc<SharedBacking>` entries alongside `Heap::externals`.
-  2. Atomic `Relaxed` element loads/stores in `TypedArray` and `DataView` when the underlying `ArrayBufferCell` has `FLAG_SHARED` set (eliminating Rust data-race UB).
-  3. Distinguishing `ArrayBuffer` vs `SharedArrayBuffer` in `ArrayBuffer.prototype.*`, `ArrayBuffer.isView`, `TypedArray` constructors, `DataView` constructor, `structuredClone`, and `IBS0` snapshot verification.
-- When `shared-memory` is OFF (the default), every single `#[cfg(feature = "shared-memory")]` branch compiles out completely: **0 bytes and 0 cycles**.
+### 4.1 Reusing `ArrayBufferCell` + Narrow-Waist EPT Segregation
 
-## 4. Heap Layout, Memory Model, and Rust UB Avoidance
+`ArrayBufferCell` (`crates/ibex-heap/src/cell.rs`, 32 bytes) and `TypedArrayCell` (40 bytes) remain unchanged in size:
 
-### 4.1 Reusing `ArrayBufferCell` (Zero Cell-Size Growth)
+- **Header bit:** `pub const FLAG_AB_SHARED: u32 = 1 << 15;` (bit 15 is unused on `ArrayBufferCell`; bits 10 and 13 remain `FLAG_IMMUTABLE_PROTO` and `FLAG_AB_RESIZABLE`).
+- **EPT kind tag:** `pub const EPT_KIND_BUFFER_SHARED: u32 = 5;` in `crates/ibex-heap/src/ept_core.rs`.
+- **Verus-proved slice exclusion (`formal/verus/ept_proofs.rs`):**
+  - `ept_validate_slice_kind(k)` requires `k != EPT_KIND_EMPTY && k != EPT_KIND_BUFFER_SHARED` and gates `resolve_slice` and `resolve_subslice`.
+  - `ept_validate_mut_kind(k)` requires `k != EPT_KIND_EMPTY && k != EPT_KIND_BUFFER_RO && k != EPT_KIND_BUFFER_SHARED` and gates `resolve_slice_mut` and `resolve_subslice_mut`.
+  - `ept_resolve_buffer_ro` and `ept_resolve_buffer_rw` (both Rust and C `dispatch_abi.h`) continue to accept ONLY kinds `2` (`BUFFER`) and `4` (`BUFFER_RO`) — never kind `5`.
+  - Consequently, no Rust `&[u8]` or `&mut [u8]` slice can ever be minted over a `SharedBacking`, even if a caller passes `expected_kind = EPT_KIND_BUFFER_SHARED`.
+- **Splitting "detached" from "not sliceable":**
+  - `ept.is_buffer_attached(handle)` validates `ept_validate_buffer_any_slot` (accepts kinds `2`, `4`, and `5`) and is used strictly for liveness/detach checks in `TypedArray` and `DataView`.
+  - `ept.resolve_buffer_shared(handle)` returns raw `Option<(*mut u8, usize)>` strictly for kind `5`, consumed only by the atomic primitive layer.
+  - Non-shared consumers (`ibex-seam` `SharedBytes`/`TypedSlab`/`FrameBuffer`, `ibex-web-core` `TextDecoder`/`TextEncoder`, `ibex-agent` `replay`/`artifacts`, `fast_host_desc`) continue calling `resolve_subslice(..., EPT_KIND_BUFFER)` or `resolve_buffer_rw` and therefore fail closed on `SharedArrayBuffer` views (matching WHATWG `TextDecoder`/`TextEncoder` SAB rejection).
+- **Explicit `ExternalBacking` accounting (no `Deref<Target=[u8]>`):**
+  - `ExternalBacking` drops `impl Deref<Target = [u8]>` in favor of explicit `byte_len(&self) -> usize` and `as_slice(&self) -> Option<&[u8]>` (returning `None` for `SharedAtomic`).
+  - Major GC sweep (`gc.rs`), `release_external`, `rebind_external_ptrs`, and `Heap::charged_bytes()` all use `byte_len()` and track `shared_atomic_bytes` explicitly so live SABs never drop to 0 charged bytes after GC.
+- **Brand separation:** `ArrayBuffer.prototype.{byteLength, slice, detached, resizable, maxByteLength, resize, transfer, transferToFixedLength}` and `Vm::detach_array_buffer` all reject `FLAG_AB_SHARED` with `TypeError`. `SharedArrayBuffer.prototype.{byteLength, slice}` reject non-`FLAG_AB_SHARED` `ArrayBufferCell`s with `TypeError`.
 
-`ArrayBufferCell` (`crates/ibex-heap/src/cell.rs`, 24 bytes) currently has:
-
-```rust
-#[repr(C)]
-pub struct ArrayBufferCell {
-    pub header: CellHeader, // flags & (FLAG_EXTERNAL | FLAG_COW), extra = byte_len
-    pub ext_id: u32,
-    pub pad: u32,
-    pub data_ptr: *mut u8,
-}
-```
-
-- On `ArrayBufferCell`, header flag bit 10 (`FLAG_TWO_BYTE` on strings, `FLAG_IMMUTABLE_PROTO` on objects) is unused. We define:
-  ```rust
-  /// Marks an `ArrayBufferCell` as a `SharedArrayBuffer` backed by `Heap::shared_buffers[ext_id]`.
-  pub const FLAG_SHARED: u32 = 1 << 10;
-  ```
-- **Invariant:** A `FLAG_SHARED` `ArrayBufferCell` NEVER has `FLAG_EXTERNAL`, `FLAG_COW`, or `FLAG_HOST_ARENA` set, and is **never detachable** (`detach` / transfer fails with `TypeError`).
-- `ArrayBufferCell.data_ptr` caches `backing.as_raw_ptr()` (aligned to 8 bytes) for O(1) access; `ArrayBufferCell.ext_id` indexes `Heap::shared_buffers: Vec<SharedSlot>` (with an O(1) freelist mirroring `Heap::external_free`).
-- `ArrayBufferCell` remains **24 bytes**; `TypedArrayCell` remains **32 bytes**; `dispatch.c` requires **zero changes**.
-
-### 4.2 Rust-Safe Concurrent Backing (`SharedBacking`)
-
-Creating a Rust `&[u8]` or `&mut [u8]` slice pointing to memory concurrently written by another thread is immediate Undefined Behavior under Rust's memory model, even for simple reads. Therefore:
+### 4.2 Untyped Raw `SharedBacking` & Audited ISA-Level Primitive Layer
 
 ```rust
-#[repr(C, align(8))]
-pub struct AlignedAtomicBlock {
-    // Allocated as Box<[AtomicU64]> of len = byte_len.div_ceil(8),
-    // ensuring 8-byte alignment for AtomicI64 / AtomicU64 on arm64 & x86-64
-    // and interior mutability via UnsafeCell inside AtomicU64.
-    words: Box<[AtomicU64]>,
-}
-
 pub struct SharedBacking {
-    storage: AlignedAtomicBlock,
+    ptr: NonNull<u8>,   // 8-byte aligned raw allocation (size = byte_len.max(1).div_ceil(8) * 8)
     byte_len: usize,
-    waiters: OnceLock<Mutex<WaiterList>>,
+    alloc_size: usize,
+    id: u64,            // process-unique monotonic ID for futex WaiterTable keying (ABA-proof)
 }
 ```
 
-- **Alignment guarantee:** Backing with `Box<[AtomicU64]>` guarantees 8-byte alignment for every `AtomicI64`/`AtomicU64` (`BigInt64Array`/`BigUint64Array`), 4-byte alignment for `AtomicI32`/`AtomicU32`, and 2-byte alignment for `AtomicI16`/`AtomicU16` (per ES2024 `TypedArray` aligned byte offsets).
-- **Non-atomic JS accesses (`TypedArray` / `DataView` on `FLAG_SHARED`):**
-  - When `#[cfg(feature = "shared-memory")]` is enabled and `(ab_hdr.flags() & FLAG_SHARED) != 0`:
-    - `TypedArray` integer/float element reads and writes use `Atomic{U8,I8,U16,I16,U32,I32,U64,I64}::from_ptr(...)` with `Ordering::Relaxed` (floats convert via `f32::from_bits`/`to_bits` and `f64::from_bits`/`to_bits`).
-    - `DataView` unaligned multi-byte reads/writes assemble/disassemble bytes via per-byte `AtomicU8` `Ordering::Relaxed` loads/stores (zero alignment UB, zero data-race UB!).
-    - On arm64 and x86-64, `Relaxed` atomic loads/stores compile directly to standard `LDR`/`STR` / `MOV` instructions.
-  - Non-shared `ArrayBuffer`s keep the existing direct slice fast path unchanged.
-- **`Atomics.*` accesses:**
-  - Validate that the argument is an integer `TypedArray` (`Int8Array`, `Uint8Array`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `BigInt64Array`, `BigUint64Array` — rejecting `Float32Array`, `Float64Array`, `Uint8ClampedArray` with `TypeError` per ES2024 §25.4.2.1 `ValidateIntegerTypedArray`).
-  - Note: per ES2024, `Atomics.{load, store, add, sub, and, or, xor, exchange, compareExchange}` ALSO accept non-shared integer `TypedArray`s (throwing on detached buffers), whereas `Atomics.{wait, waitAsync, notify}` require a `SharedArrayBuffer`-backed `Int32Array` or `BigInt64Array` (`TypeError` otherwise).
-  - All `Atomics` RMW/load/store operations use `Ordering::SeqCst` via `Atomic{I8,U8,I16,U16,I32,U32,I64,U64}::from_ptr` on the validated in-bounds aligned slot.
-  - `Atomics.isLockFree(size)`: returns `true` for `size` in `{1, 2, 4}` (and `8` on 64-bit targets where `cfg!(target_has_atomic = "64")`), `false` otherwise.
+- **No Rust abstract-machine typing:** `SharedBacking` is allocated via `std::alloc::alloc_zeroed(Layout::from_size_align(alloc_size, 8))` and never cast to `&[u8]`, `&mut [u8]`, or `&Atomic*` on hardware targets.
+- **ISA-level primitives (`crates/ibex-heap/src/shared_mem.rs`, documented in `TCB.md` §4.11):**
+  - **`aarch64` (`core::arch::asm!`):**
+    - Relaxed 1/2/4/8-byte aligned loads/stores: `ldrb`/`ldrh`/`ldr w`/`ldr x` and `strb`/`strh`/`str w`/`str x` (single-copy atomic on ARMv8).
+    - SeqCst 1/2/4/8-byte aligned loads/stores: `ldarb`/`ldarh`/`ldar w`/`ldar x` and `stlrb`/`stlrh`/`stlr w`/`stlr x`.
+    - SeqCst RMW (`add`, `sub`, `and`, `or`, `xor`, `xchg`, `cmpxchg`) at 1/2/4/8 bytes: `ldaxr{b,h,,}` + `stlxr{b,h,,}` LL/SC loops (portable across all ARMv8.0+ CPUs).
+  - **`x86_64` (`core::arch::asm!`):**
+    - Relaxed 1/2/4/8-byte aligned loads/stores: `mov` (naturally aligned 1/2/4/8-byte accesses are single-copy atomic on x86-64).
+    - SeqCst loads: `mov` (with compiler barrier); SeqCst stores: `xchg` (implicit `lock` full fence).
+    - SeqCst RMW: `lock xadd` (`add`/`sub`), `xchg` (`exchange`), `lock cmpxchg` (`compareExchange` and `and`/`or`/`xor` CAS loops).
+  - **Racy byte copies (`read_bytes_relaxed`, `write_bytes_relaxed`, `copy_within_relaxed`, `copy_to_shared_relaxed`, `fill_bytes_relaxed`):** Built strictly over the ISA-level relaxed primitives (handling overlap direction for `copy_within` / overlapping `TypedArray.prototype.set`), never calling Rust/LLVM `ptr::copy` on shared memory.
+  - **Portable / Miri fallback (`cfg(miri)` or non-`aarch64`/non-`x86_64`):** Single-granularity `AtomicU64` bit extraction for loads and masked `AtomicU64::compare_exchange_weak` loops for 1/2/4-byte writes/RMWs — 100% UB-free under Miri.
+- **Feature-gated C fast path (`#ifdef IBEX_SHARED_MEMORY` in `dispatch_abi.h`):**
+  - Compiled ONLY when `ibex-vm` builds with `--features shared-memory` (**0 bytes / 0 instructions** in default builds).
+  - `inline_ta_get` and `inline_ta_put` keep the existing non-shared fast path untouched; on kind-5 miss, `ept_resolve_typed_array_shared` verifies EPT kind `5`, generation, bounds, and natural alignment, then executes an inline ISA-level `asm volatile` relaxed load/store so hot SAB `Float32Array`/`Int32Array`/`Uint8Array` loops avoid per-element Rust FFI calls.
 
 ## 5. `Atomics.wait`, `Atomics.waitAsync`, and `Atomics.notify`
 
-### 5.1 Lazy Per-Buffer Waiter Table
+### 5.1 Global Futex Waiter Table in `crates/ibex-shared-mem`
 
-`SharedBacking::waiters` is a `OnceLock<Mutex<WaiterList>>`, so buffers used purely for lock-free ring buffers or staging pay **zero** waiter-table allocations.
+Waiter management lives **entirely** in `crates/ibex-shared-mem/src/waiter.rs` (zero waiter types in `ibex-heap`), keyed by `(backing.id(), byte_offset)`:
 
-```rust
-struct WaiterList {
-    entries: Vec<WaiterEntry>, // keyed by byte_offset; FIFO wakeup order per ES2024
-}
+- Buffers used purely for lock-free rings never touch the waiter table (**zero allocation overhead**).
+- Each key maps to a FIFO queue of `WaiterEntry` items (`Sync` `Condvar` or `Async` `(waiter_id, realm_id, token, ready_queue, wakeup, deadline)`).
 
-enum WaiterKind {
-    Sync(Arc<(Mutex<WaitState>, Condvar)>),
-    Async {
-        token: u64,
-        wakeup: Arc<dyn SharedMemWakeup>,
-        deadline: Option<Instant>,
-    },
-}
-```
+### 5.2 Lock-Atomic Completion Protocol (`notify`, `timeout`, `cancel`)
 
-### 5.2 Blocking `Atomics.wait(ta, index, value, timeout)`
+`Atomics.notify`, `WaiterRegistration::complete_timeout()`, `drain_wait_async` deadline expiry, and realm-drop cancellation **all acquire the same waiter-table mutex** before mutating the queue:
 
-1. Validate `ta` is a `SharedArrayBuffer`-backed `Int32Array` or `BigInt64Array`, validate `index`, coerce `value` (`ToInt32` or `ToBigInt64`) and `timeout` (`ToNumber`, default `+Infinity`).
-2. Check `policy.can_block`: if `false` (default on UI/main/turn-driven threads), immediately throw `TypeError("Atomics.wait cannot be called in this context")` per ES2024 §25.4.12.
-3. Lock `backing.waiters()`, atomically load the slot with `Ordering::SeqCst`:
-   - If `loaded != expected` → unlock and return `"not-equal"`.
-   - If `timeout <= 0.0` → unlock and return `"timed-out"`.
-   - Otherwise push a `WaiterKind::Sync` entry, unlock `waiters`, and wait on the per-waiter `Condvar` (in bounded slices if an interrupt/watchdog `Arc<AtomicBool>` is attached so runaway waits still honor realm shutdown/timeout!).
-   - On wakeup (`notify`), return `"ok"`; on deadline expiry, remove entry under lock and return `"timed-out"`.
-
-### 5.3 Non-Blocking Turn-Driven `Atomics.waitAsync(ta, index, value, timeout)`
-
-Designed specifically for Exact3's turn-driven single-threaded host model (and browsers):
-
-1. Works even when `policy.can_block == false`!
-2. Validate `ta`, `index`, `value`, `timeout` identically to `Atomics.wait`.
-3. Under `backing.waiters()` lock, `SeqCst` load the slot:
-   - If `loaded != expected` → return `{ async: false, value: "not-equal" }` synchronously (zero Promise allocation!).
-   - If `timeout <= 0.0` → return `{ async: false, value: "timed-out" }` synchronously.
-   - Otherwise:
-     - Allocate a JS `Promise` + `(resolve, reject)` pair rooted in `Vm`'s `SharedMemHostState` table keyed by monotonic `token: u64` (bounded by `policy.max_async_waiters`, default 256, failing with `RangeError` if exceeded to prevent OOM DoS).
-     - Register `WaiterKind::Async { token, wakeup, deadline }` in `backing.waiters()`.
-     - If `deadline.is_some()`, also register the timer deadline with `wakeup.schedule_timeout(token, deadline)`.
-     - Return `{ async: true, value: promise }`.
-4. When `Atomics.notify` (from another thread or the same realm) wakes an async waiter, it pops the entry and calls `wakeup.notify_ready(token, WaitResult::Ok)` (or the host timer calls `notify_ready(token, WaitResult::TimedOut)`).
-5. On the destination realm's next turn, the host calls `ibex_shared_mem::drain_wait_async(&mut vm)`, which resolves each ready `token`'s `Promise` with `"ok"` or `"timed-out"` and drains microtasks.
-6. On realm drop/teardown, `SharedMemHostState::drop` cancels all pending async waiter entries (removing stale `WaiterKind::Async` nodes from their `SharedBacking`s so a dead realm never leaks entries in a long-lived worker/host buffer!).
+1. **Blocking `Atomics.wait(ta, index, value, timeout)`:**
+   - Validates `Int32Array`/`BigInt64Array` backed by `SharedArrayBuffer`, `index`, `value`, `timeout`, then checks `policy.can_block` (`TypeError` if `false`).
+   - Under lock: `load_seqcst` slot; if `!= expected` returns `"not-equal"`; if `timeout == 0` returns `"timed-out"`; else enqueues `Sync` waiter and waits on `Condvar` (in 5 ms slices when `policy.interrupt` is attached so shutdown/watchdog never hangs).
+   - On timeout or interrupt, re-acquires the waiter-table lock and removes itself before returning `"timed-out"` (or `"ok"` if a racing `notify` already won!).
+2. **Non-blocking `Atomics.waitAsync(ta, index, value, timeout)`:**
+   - Works even when `policy.can_block == false`.
+   - Under lock: if `load_seqcst != expected` returns `{ async: false, value: "not-equal" }`; if `timeout == 0` returns `{ async: false, value: "timed-out" }`.
+   - Otherwise enforces `policy.max_async_waiters` (default 256, throwing `RangeError` if exceeded), creates a GC-rooted `HostPromise`, enqueues an `Async` waiter, and if `deadline.is_some()` passes an opaque `WaiterRegistration` to `wakeup.schedule_timeout(reg, deadline)`.
+   - When `Atomics.notify` or `reg.complete_timeout()` wins the lock race, it removes the waiter atomically, pushes `(token, WaitResult)` to that realm's `ready_queue`, releases the lock, and calls `wakeup.on_ready()`.
+   - Same-realm `Atomics.notify` immediately drains its own `ready_queue` into the VM's microtask queue; cross-thread wakeups are resolved on the target realm's next turn via `ibex_shared_mem::drain_wait_async(&mut vm)`.
+   - On `Vm` drop, `SharedMemHostState::drop` removes all pending async waiters for `realm_id` under the waiter-table lock so a torn-down realm never leaks entries or steals wakeups.
 
 ## 6. GC, Memory Cap, Snapshots, and Capability Security
 
-### 6.1 GC & Memory Accounting
+- **GC & cap accounting:** Every `new SharedArrayBuffer(n)` or `import_shared_buffer` checks `shared_atomic_bytes + n <= policy.max_shared_bytes` and `heap.charged_bytes() + n <= heap.max_heap_bytes` (triggering major GC first if needed). Major GC retains `shared_atomic_bytes` for marked live `SharedAtomic` slots and drops `Arc<SharedBacking>` + clears EPT slots on sweep.
+- **Snapshots & `RealmTemplate`:** `save_snapshot`, `snapshot_validate`, and `capture_template` all explicitly reject `FLAG_AB_SHARED` and `ExternalBacking::SharedAtomic` with `VmError::Verify` (in addition to `live_host_roots > 0` failing closed).
+- **`structuredClone`:** Clones `SharedArrayBuffer` (and `TypedArray`/`DataView` views over one) by `Arc::clone` of the underlying `SharedBacking` **only** if `vm.shared_mem.is_some()`; otherwise throws `TypeError`.
+- **Consumer compatibility matrix:**
 
-- `Heap::shared_buffers` (feature-gated `#[cfg(feature = "shared-memory")]`) stores `SharedSlot { backing: Option<Arc<SharedBacking>>, marked: bool }`.
-- Every `new SharedArrayBuffer(byteLength)` or `import_shared_buffer(&mut vm, backing)`:
-  - Checks `byte_len <= policy.max_shared_bytes` and `heap.charged_bytes() + byte_len <= heap.max_heap_bytes` (triggering major GC first if needed, identically to `alloc_external_gc`).
-  - Charges `byte_len` to the realm's `shared_bytes` counter (included in `Heap::charged_bytes()`).
-- Major GC marks `shared_buffers[ext_id].marked = true` when visiting live `FLAG_SHARED` `ArrayBufferCell`s, and sweeps unmarked slots by dropping `Option<Arc<SharedBacking>>`, returning `ext_id` to `shared_free`, and subtracting `byte_len` from `shared_bytes`.
-- **Host / worker safety:** Dropping a realm's `Arc<SharedBacking>` NEVER invalidates another realm or Rust/Swift/Kotlin thread holding its own `Arc<SharedBacking>`.
+| Consumer | Behavior on `SharedArrayBuffer` / SAB view |
+|---|---|
+| `TypedArray` / `DataView` | Supported via ISA-level relaxed atomics (+ feature-gated C fast path) |
+| `Atomics.*` | Full ES2024 support (`wait`/`waitAsync` require SAB `Int32Array`/`BigInt64Array`) |
+| `ArrayBuffer.prototype.*` / `detach` | Throws `TypeError` (brand-checked) |
+| `SharedArrayBuffer.prototype.*` | Supported (brand-checked, rejects non-shared `ArrayBuffer`) |
+| `structuredClone` | Shares `Arc<SharedBacking>` if realm opted in; throws `TypeError` otherwise |
+| `TextDecoder` / `TextEncoder` | Rejects (WHATWG spec; fails closed via `resolve_subslice(..., EPT_KIND_BUFFER)`) |
+| `ibex-seam` (`SharedBytes`/`TypedSlab`/`FrameBuffer`) | Rejects (fails closed via EPT kind `2`/`4` checks; use `export_shared_buffer`) |
+| `IBS0` snapshot / `RealmTemplate` | Rejects with `VmError::Verify` |
 
-### 6.2 `IBS0` Snapshots & `RealmTemplate`
-
-- `crates/ibex-vm/src/snapshot.rs`:
-  - `save_snapshot` checks for any reachable `ArrayBufferCell` with `FLAG_SHARED` and rejects with `VmError::Verify("cannot save IBS0 snapshot containing live SharedArrayBuffer")` (same fail-closed boundary as `HostCap`).
-  - `verify_snapshot` likewise rejects any `ArrayBufferCell` bearing `FLAG_SHARED`.
-- Therefore `RealmTemplate` pre-warmed snapshots remain 100% pure, deterministic, and relocatable; hosts import `SharedBacking`s into a session *after* `RealmTemplate` restore (matching `LLP 0011` native module binding).
-
-### 6.3 Security & Spectre Mitigation Posture
-
-- **Explicit OCap grant:** Untrusted realms have no access to `SharedArrayBuffer` or `Atomics` — neither global exists unless `ibex_shared_mem::install` is called for that realm.
-- **No cross-realm smuggling:** `structuredClone` only clones a `SharedArrayBuffer` (by `Arc::clone`) if the target realm also has `SharedMemHostState` installed; otherwise it throws a `DataCloneError` `DOMException` / `TypeError`.
-- **Spectre timing consideration:** When granting `SharedMemoryCap` to partially trusted code, hosts should enforce `exact3`'s cross-origin / package isolation boundary and coarse `performance.now()` / `Date.now()` resolution (already controlled per-realm via `Vm::host_env.clock`, `LLP 0005.005`), rather than relying on global runtime heuristics.
-- **Fuel & watchdog containment:** `Atomics.wait` on blocking worker realms polls an interrupt flag and charges fuel before/after wait so a misbehaving worker cannot wedge teardown.
-
-## 7. Host & Cross-Language Seam API (`ibex-seam` / `LLP 0011`)
+## 7. Host API (`crates/ibex-shared-mem`)
 
 ```rust
 pub struct SharedMemPolicy {
-    /// Whether `Atomics.wait` may block the OS thread (default: `false`).
-    pub can_block: bool,
-    /// Per-realm cap on total shared buffer bytes (default: 8 MiB).
-    pub max_shared_bytes: usize,
-    /// Maximum concurrent pending `Atomics.waitAsync` promises (default: 256).
-    pub max_async_waiters: usize,
-    /// Optional wakeup sink for `Atomics.waitAsync` (required to resolve async waits across turns).
+    pub can_block: bool,                        // default: false
+    pub max_shared_bytes: usize,                // default: 8 MiB
+    pub max_async_waiters: usize,               // default: 256
     pub wakeup: Option<Arc<dyn SharedMemWakeup>>,
-    /// Optional cooperative shutdown/watchdog flag checked by blocking `Atomics.wait`.
     pub interrupt: Option<Arc<AtomicBool>>,
 }
 
 pub trait SharedMemWakeup: Send + Sync {
-    fn notify_ready(&self, token: u64, result: WaitResult);
-    fn schedule_timeout(&self, token: u64, deadline: Instant);
+    fn on_ready(&self);
+    fn schedule_timeout(&self, reg: WaiterRegistration, deadline: Instant) {
+        let _ = (reg, deadline);
+    }
 }
 
-// Install `SharedArrayBuffer` and `Atomics` onto an opted-in realm:
 pub fn install(vm: &mut Vm, policy: SharedMemPolicy) -> Result<(), VmError>;
-
-// Zero-copy Rust <-> JS sharing:
 pub fn alloc_shared_backing(byte_len: usize) -> Result<Arc<SharedBacking>, OutOfMemory>;
 pub fn import_shared_buffer(vm: &mut Vm, backing: Arc<SharedBacking>) -> Result<Value, VmError>;
 pub fn export_shared_buffer(vm: &Vm, val: Value) -> Option<Arc<SharedBacking>>;
-
-// Turn-driven async waiter resolution:
 pub fn drain_wait_async(vm: &mut Vm) -> Result<usize, VmError>;
 ```
 
-For `LLP 0011` (Swift 6 / Kotlin native modules), `SharedBacking` can optionally be exposed as a 5th `LLP 0007` opaque attachment (`IbexSharedBuffer` with atomic `load`/`store`/`notify` C-ABI helpers), enabling lock-free audio DSP / GPU command ring buffers between JS workers and Swift/Kotlin native code with zero copies and zero Rust glue.
-
-## 8. Test262 & Verification Plan
-
-When implemented, verification requires:
+## 8. Verification Plan
 
 1. **Zero-cost gate (default build):**
-   - `cargo build --release -p ibex-cli` (default features, NO `shared-memory`): `nm` verifies **0** `ibex_shared_mem` / `SharedBacking` / `Atomics` symbols and **≤ 0 bytes** stripped binary growth.
-   - Non-shared `TypedArray` microbenchmarks show **0% regression** with `shared-memory` disabled and `< 2%` delta with `shared-memory` enabled.
-2. **Test262 compliance (`--features shared-memory`):**
-   - Run upstream `tc39/test262` `built-ins/SharedArrayBuffer` (216 tests), `built-ins/Atomics` (274 tests), and `Atomics.waitAsync` (101 tests) — target **≥ 95%** pass rate across single-agent tests and multi-thread `Condvar`/`waitAsync` integration tests.
-3. **Concurrency, sanitizer, and GC stress:**
-   - Multi-thread stress tests (4 Rust/JS threads hammering `Atomics.add`/`compareExchange`/`wait`/`notify` on a shared ring buffer) under `IBEX_GC_STRESS=1` and ThreadSanitizer (`-Z sanitizer=thread`) confirming **0 data races** and **0 use-after-free** across realm teardown and GC cycles.
-   - `IBS0` snapshot test proving `save_snapshot` rejects live `SharedArrayBuffer`s with `VmError::Verify`.
-   - Memory-cap test proving a realm cannot allocate or import `SharedArrayBuffer`s exceeding `max_shared_bytes` or `max_heap_bytes`.
-
-## 9. Phased Rollout
-
-- **Phase 1 (Heap & VM hooks + `SharedArrayBuffer` + `Atomics` RMW):** `FLAG_SHARED`, `SharedBacking` (`Box<[AtomicU64]>`), `Heap::shared_buffers` GC sweep, `Relaxed` atomic `TypedArray`/`DataView` paths, `IBS0` rejection, `SharedArrayBuffer` constructor/prototype, and all `Atomics.{load, store, add, sub, and, or, xor, exchange, compareExchange, isLockFree}`.
-- **Phase 2 (`wait`, `notify`, `waitAsync`):** Lazy `WaiterList`, `can_block` enforcement, blocking `Condvar` wait with interrupt polling, turn-driven `Atomics.waitAsync` + `drain_wait_async`, and `structuredClone` cross-realm sharing.
-- **Phase 3 (`exact3` & `LLP 0011` integration):** Optional `SharedMemoryCap` grant in `exact-js-ibex3-session` (denied in replay mode), `NativeInbox` `SharedMemWakeup` wiring, and optional `IbexSharedBuffer` C-ABI attachment for Swift 6 / Kotlin workers.
+   - `cargo build --release -p ibex-cli` (default features): `nm` confirms **0** `ibex_shared_mem` / `SharedBacking` / `Atomics` symbols and **0 bytes** stripped size growth.
+2. **Formal proofs:**
+   - `./scripts/verify-proofs.sh`: Verus proves `EPT_KIND_BUFFER_SHARED` is rejected by `resolve_buffer_ro`, `resolve_buffer_rw`, `resolve_slice_any`, and `resolve_subslice_mut_any`, and cleared cleanly by `clear_gc_entry`.
+   - `c_abi_parity.rs` locks `EPT_KIND_BUFFER_SHARED == 5u` and proves C `ept_resolve_buffer_ro`/`_rw` reject kind `5`.
+3. **Test262 compliance (`--features shared-memory` + `--enable-shared-memory`):**
+   - Run upstream `tc39/test262` `built-ins/SharedArrayBuffer` and `built-ins/Atomics` (single-agent + `waitAsync`).
+4. **Concurrency, litmus, timeout-race, cap, and GC stress:**
+   - Multi-thread stress tests (4 concurrent JS `Vm` threads hammering `Atomics.add`/`compareExchange`/`wait`/`notify` + mixed-width `Uint8Array`/`Int32Array`/`DataView` concurrent reads/writes) under `IBEX_GC_STRESS=1`.
+   - Timeout-vs-notify race tests proving a timed-out async waiter NEVER steals a subsequent `Atomics.notify(..., 1)`.
+   - `IBS0` snapshot + `RealmTemplate` rejection tests, major-GC `max_shared_bytes` / `max_heap_bytes` cap accounting tests, and realm-drop waiter cleanup tests.

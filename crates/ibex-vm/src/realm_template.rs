@@ -540,6 +540,13 @@ impl Vm {
         }
         // Drop any transient throw-site diagnostics so caught errors never pin cells into a template.
         self.clear_diagnostics();
+        #[cfg(feature = "shared-memory")]
+        if self.heap.shared_atomic_bytes() > 0 || self.shared_mem.is_some() {
+            return Err(VmError::Verify(
+                "cannot capture RealmTemplate containing live SharedArrayBuffer or shared-memory host state"
+                    .into(),
+            ));
+        }
         if self.roots.live_host_roots > 0 {
             return Err(VmError::Internal(
                 "cannot capture RealmTemplate with live HostRoots".into(),
@@ -584,19 +591,20 @@ impl Vm {
         debug_assert!(!old_in_b);
         let old_bytes = old_slice.to_vec();
         let mut ext_bytes = 0usize;
-        let externals: Vec<Option<Arc<[u8]>>> = self
-            .heap
-            .externals_ref()
-            .iter()
-            .map(|e| {
-                if e.live {
-                    ext_bytes += e.data.len();
-                    Some(Arc::from(&*e.data))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let mut externals: Vec<Option<Arc<[u8]>>> = Vec::with_capacity(self.heap.externals_ref().len());
+        for e in self.heap.externals_ref() {
+            if e.live {
+                let Some(slice) = e.data.as_slice() else {
+                    return Err(VmError::Verify(
+                        "cannot capture RealmTemplate containing live SharedArrayBuffer".into(),
+                    ));
+                };
+                ext_bytes += e.data.byte_len();
+                externals.push(Some(Arc::from(slice)));
+            } else {
+                externals.push(None);
+            }
+        }
         let min_heap_bytes = template_bytes
             .len()
             .saturating_add(old_bytes.len())
@@ -1145,6 +1153,8 @@ impl Vm {
                 host_env: _host_preserved_env,
                 #[cfg(feature = "intl")]
                 intl_state,
+                #[cfg(feature = "shared-memory")]
+                shared_mem,
                 start_instant,
                 system_origin_ms,
                 last_perf_now_ms,
@@ -1258,6 +1268,10 @@ impl Vm {
             settled_pins.clear();
             counter_pins.clear();
             *callback_gc = crate::callbacks::MajorCallbackGc::default();
+            #[cfg(feature = "shared-memory")]
+            {
+                *shared_mem = None;
+            }
             host_roots.clear();
             host_root_free.clear();
             *live_host_roots = 0;

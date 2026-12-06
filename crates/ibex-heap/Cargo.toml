@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+shared-memory = []
+
 [dependencies]
 ibex-value = { path = "../ibex-value" }
 libc = "0.2"

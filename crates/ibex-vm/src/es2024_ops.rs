@@ -1004,6 +1004,16 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                     let p = call_args.first().copied().unwrap_or(Value::UNDEFINED);
                     let f = call_args.get(1).copied().unwrap_or(Value::UNDEFINED);
                     crate::regexp_es2024::builtin_regexp_ctor_slow(vm, p, f, true)
+                } else if bid == BuiltinId::InvokeExternalNative {
+                    let saved_ct = vm.construct_targets.len();
+                    vm.construct_targets.push((0, r_nt));
+                    let r = vm.dispatch_native(bid, aux, name_str, Value::UNDEFINED, &call_args, bound_cap);
+                    if vm.construct_targets.len() == saved_ct {
+                        deferred_proto_apply = false;
+                    } else {
+                        vm.construct_targets.truncate(saved_ct);
+                    }
+                    r
                 } else {
                     vm.dispatch_native(bid, aux, name_str, Value::UNDEFINED, &call_args, bound_cap)
                 };

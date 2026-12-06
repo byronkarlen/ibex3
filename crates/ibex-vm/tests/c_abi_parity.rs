@@ -18,7 +18,7 @@
 
 use ibex_heap::ept_core::{
     EPT_ARENA_BIT, EPT_GEN_MASK, EPT_GEN_SHIFT, EPT_INDEX_MASK, EPT_KIND_BIGINT, EPT_KIND_BUFFER,
-    EPT_KIND_BUFFER_RO, EPT_KIND_EMPTY, EPT_KIND_STRING,
+    EPT_KIND_BUFFER_RO, EPT_KIND_BUFFER_SHARED, EPT_KIND_EMPTY, EPT_KIND_STRING,
 };
 use ibex_heap::{EptEntry, ExternalPointerTable};
 use ibex_value::value_core::{
@@ -115,6 +115,7 @@ _Static_assert(EPT_KIND_STRING    == {EPT_KIND_STRING}u,    "EPT_KIND_STRING dri
 _Static_assert(EPT_KIND_BUFFER    == {EPT_KIND_BUFFER}u,    "EPT_KIND_BUFFER drift");
 _Static_assert(EPT_KIND_BIGINT    == {EPT_KIND_BIGINT}u,    "EPT_KIND_BIGINT drift");
 _Static_assert(EPT_KIND_BUFFER_RO == {EPT_KIND_BUFFER_RO}u, "EPT_KIND_BUFFER_RO drift");
+_Static_assert(EPT_KIND_BUFFER_SHARED == {EPT_KIND_BUFFER_SHARED}u, "EPT_KIND_BUFFER_SHARED drift");
 _Static_assert(EPT_ARENA_BIT      == {EPT_ARENA_BIT}u,      "EPT_ARENA_BIT drift");
 _Static_assert(EPT_INDEX_MASK     == {EPT_INDEX_MASK}u,     "EPT_INDEX_MASK drift");
 _Static_assert(EPT_GEN_SHIFT      == {EPT_GEN_SHIFT}u,      "EPT_GEN_SHIFT drift");
@@ -245,6 +246,7 @@ int main(void) {{
     ept.clear_gc_entry(0);
     let h_buf_live = ept.set_gc_entry(0, backings[0].as_mut_ptr(), 16, EPT_KIND_BUFFER);
     let h_buf_ro = ept.set_gc_entry(1, backings[1].as_mut_ptr(), 24, EPT_KIND_BUFFER_RO);
+    let h_buf_shared = ept.set_gc_entry(5, backings[5].as_mut_ptr(), 16, EPT_KIND_BUFFER_SHARED);
     let h_str = ept.set_gc_entry(2, backings[2].as_mut_ptr(), 12, EPT_KIND_STRING);
     let h_bigint = ept.set_gc_entry(3, backings[3].as_mut_ptr(), 8, EPT_KIND_BIGINT);
     let h_cleared = ept.set_gc_entry(4, backings[4].as_mut_ptr(), 4, EPT_KIND_BUFFER);
@@ -286,7 +288,8 @@ int main(void) {{
         1u32,                       // gen 0 GC handle
         h_buf_stale,                // ABA stale generation
         h_buf_live,                 // live writable buffer
-        h_buf_ro,                   // live read-only buffer
+        h_buf_ro,
+        h_buf_shared,                   // live read-only buffer
         h_str,                      // live string
         h_bigint,                   // live bigint
         h_cleared,                  // cleared slot handle

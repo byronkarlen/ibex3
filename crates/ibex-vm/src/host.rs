@@ -629,13 +629,43 @@ pub fn alloc_external_native_fn(
     mod_id: u16,
     op_id: u16,
 ) -> Result<HeapPtr32, OutOfMemory> {
-    let packed = ((mod_id as u32) << 16) | (op_id as u32);
+    let packed = ((mod_id as u32) << 16) | ((op_id & 0x7FFF) as u32);
     alloc_native_fn(
         vm,
         crate::builtin_ids::BuiltinId::InvokeExternalNative as u32,
         name,
         packed,
     )
+}
+
+/// Allocate a non-constructor `NativeFnCell` backed by a registered [`ExternalNativeFn`]
+/// dispatcher (`isConstructor(fn) === false`, throws `TypeError` on `new` / `Reflect.construct`).
+pub fn alloc_external_native_method(
+    vm: &mut Vm,
+    name: &str,
+    mod_id: u16,
+    op_id: u16,
+) -> Result<HeapPtr32, OutOfMemory> {
+    let packed = ((mod_id as u32) << 16) | 0x8000 | ((op_id & 0x7FFF) as u32);
+    alloc_native_fn(
+        vm,
+        crate::builtin_ids::BuiltinId::InvokeExternalNative as u32,
+        name,
+        packed,
+    )
+}
+
+impl Vm {
+    /// Consume `new.target` when invoked via `new` or `Reflect.construct` on an external native
+    /// constructor (`None` when invoked as an ordinary function call).
+    pub fn take_external_new_target(&mut self) -> Option<Value> {
+        if let Some(&(0, root_idx)) = self.construct_targets.last() {
+            self.construct_targets.pop();
+            Some(self.root_at(root_idx))
+        } else {
+            None
+        }
+    }
 }
 
 /// Backing slot inside `VmRoots::host_roots`, traced on every minor and major GC.
@@ -1061,12 +1091,13 @@ impl Vm {
                 "detach_array_buffer requires an ArrayBuffer object".into(),
             ));
         };
-        let (is_ab, is_ext, is_host_arena, view_count, ext_id, ept_handle) = unsafe {
+        let (is_ab, is_ext, is_host_arena, is_shared_ab, view_count, ext_id, ept_handle) = unsafe {
             let ab = &*(self.heap.ptr_to_raw(ptr) as *const ArrayBufferCell);
             (
                 ab.header.kind() == Some(CellKind::ArrayBuffer),
                 (ab.header.flags() & FLAG_EXTERNAL) != 0,
                 (ab.header.flags() & FLAG_HOST_ARENA) != 0,
+                (ab.header.flags() & ibex_heap::FLAG_AB_SHARED) != 0,
                 ab.header.aux(),
                 ab.ext_id,
                 ab.ept_handle,
@@ -1075,6 +1106,11 @@ impl Vm {
         if !is_ab {
             return Err(VmError::Internal(
                 "detach_array_buffer requires an ArrayBuffer object".into(),
+            ));
+        }
+        if is_shared_ab {
+            return Err(VmError::Internal(
+                "cannot detach a SharedArrayBuffer".into(),
             ));
         }
         if is_host_arena {

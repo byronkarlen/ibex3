@@ -35,6 +35,12 @@ pub const FLAG_ARRAY_HAS_INDEX_PROPS: u32 = 1 << 13;
 pub const FLAG_FN_NAME_DELETED: u32 = 1 << 13;
 /// Marks an `ArrayBufferCell` as resizable (`pad` holds `max_byte_length`).
 pub const FLAG_AB_RESIZABLE: u32 = 1 << 13;
+/// Marks an `ArrayBufferCell` as an opt-in ES2024 `SharedArrayBuffer` backed by
+/// `ExternalBacking::SharedAtomic` and registered strictly under `EPT_KIND_BUFFER_SHARED` (`5`).
+/// (Bit 15 is unused on `CellKind::ArrayBuffer`.)
+///
+/// @ref LLP 0012#41-reusing-arraybuffercell--narrow-waist-ept-segregation — SharedArrayBuffer header bit
+pub const FLAG_AB_SHARED: u32 = 1 << 15;
 pub const FLAG_REMEMBERED: u32 = 1 << 14;
 /// Marks a `SmallValueArrayCell` owned by a `WeakMap` / `WeakSet` so Cheney scanning skips
 /// strongly tracing its entries (handled exclusively by the ephemeron fixpoint pass).

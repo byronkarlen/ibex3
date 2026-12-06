@@ -1,0 +1,14 @@
+[package]
+name = "ibex-shared-mem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Opt-in ES2024 SharedArrayBuffer, Atomics, and Atomics.waitAsync for ibex3 (LLP 0012)"
+
+[dependencies]
+ibex-value = { path = "../ibex-value" }
+ibex-heap = { path = "../ibex-heap", features = ["shared-memory"] }
+ibex-vm = { path = "../ibex-vm", features = ["shared-memory"] }
+
+[dev-dependencies]
+ibex-compile = { path = "../ibex-compile" }

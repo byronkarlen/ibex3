@@ -16,7 +16,8 @@ use ibex_value::{HeapPtr32, HostCap, Value};
 
 pub use crate::builtin_ids::BuiltinId;
 pub use crate::host::{
-    alloc_external_native_fn, register_external_native, register_named_external_native,
+    alloc_external_native_fn, alloc_external_native_method, register_external_native,
+    register_named_external_native,
 };
 
 /// Opt-in external native function dispatcher registered by extension crates (e.g. `ibex-web-core`)
@@ -91,7 +92,7 @@ pub fn call_builtin(
         }
         BuiltinId::InvokeExternalNative => {
             let mod_id = (bound_cap >> 16) as usize;
-            let op_id = (bound_cap & 0xFFFF) as u16;
+            let op_id = (bound_cap & 0x7FFF) as u16;
             match crate::host::lookup_external_native(vm, mod_id) {
                 Some(f) => f(vm, this_val, args, op_id),
                 None => Err(vm.make_type_error("unregistered external native function")),
