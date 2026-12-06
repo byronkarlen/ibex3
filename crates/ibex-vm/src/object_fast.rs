@@ -170,6 +170,97 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
     vm.shapes.lookup(rsh, a_usets).is_none() && vm.shapes.lookup(osh, a_usets).is_none()
 }
 
+/// Sound ES2024 check: `Promise.prototype.constructor`, `Promise.prototype.then`, and
+/// `Array.prototype[Symbol.iterator]` are unmodified (cached per `proto_epoch`), AND
+/// `Promise.resolve` and `Promise[Symbol.species]` on `Promise` itself are verified live
+/// (since `Promise` is a constructor, not a prototype, so mutating `Promise.resolve` does
+/// not bump `proto_epoch`).
+///
+/// @ref LLP 0007.010#3-fast-promiseresolve-promiseall-and-o1-enqueue_microtask-aux_budgetrs-shapers-object_fastrs-promise_es2024rs — sound cached Promise combinator cleanliness guard
+#[inline]
+pub(crate) fn is_promise_combinator_clean(vm: &mut Vm) -> bool {
+    let ep = vm.shapes.proto_epoch;
+    let pc = vm.roots.intrinsics.promise_ctor;
+    if pc.is_null() {
+        return false;
+    }
+    let pc_props = unsafe {
+        let h = *(vm.heap.ptr_to_raw(pc) as *const CellHeader);
+        if h.kind() != Some(CellKind::NativeFn) {
+            return false;
+        }
+        (*(vm.heap.ptr_to_raw(pc) as *const ibex_heap::NativeFnCell)).props
+    };
+    if pc_props.is_null() {
+        return false;
+    }
+    let pcsh = unsafe { (*(vm.heap.ptr_to_raw(pc_props) as *const ObjectCell)).header.extra };
+    let (cached_ep, proto_ok, cached_pcsh, res_slot, spec_slot) = vm.shapes.promise_comb_clean;
+    let (res_sl, spec_sl) = if cached_ep == ep && cached_pcsh == pcsh && pcsh != 0 {
+        if !proto_ok {
+            return false;
+        }
+        (res_slot, spec_slot)
+    } else {
+        match check_promise_comb_clean_slow(vm, ep, pc_props, pcsh) {
+            Some((r, s)) => (r, s),
+            None => return false,
+        }
+    };
+    // Live slot-value verification (2 loads, zero SipHash, catches `Promise.resolve = fn` & species overrides).
+    let is_nf = |vm: &Vm, v: Value, bid: BuiltinId| -> bool {
+        v.is_object()
+            && unsafe {
+                let h = *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader);
+                h.kind() == Some(CellKind::NativeFn) && h.extra == bid as u32
+            }
+    };
+    if !is_nf(vm, read_own_slot(vm, pc_props, res_sl), BuiltinId::PromiseResolve) {
+        return false;
+    }
+    let (getter, _) = crate::descriptor::read_accessor_pair(vm, read_own_slot(vm, pc_props, spec_sl));
+    is_nf(vm, getter, BuiltinId::ReturnThisSpecies)
+}
+
+#[cold]
+fn check_promise_comb_clean_slow(
+    vm: &mut Vm,
+    ep: u32,
+    pc_props: HeapPtr32,
+    pcsh: u32,
+) -> Option<(u32, u32)> {
+    let mut proto_ok = is_promise_then_clean(vm) && crate::iter_ops::check_array_iterator_unmodified(vm);
+    let pc = vm.roots.intrinsics.promise_ctor;
+    let pp = vm.roots.intrinsics.promise_proto;
+    if proto_ok && !pp.is_null() {
+        let ppsh = unsafe { (*(vm.heap.ptr_to_raw(pp) as *const ObjectCell)).header.extra };
+        let a_ctor = vm.roots.atoms.intern("constructor");
+        proto_ok = matches!(
+            vm.shapes.lookup(ppsh, a_ctor),
+            Some(dc) if (dc.attrs & PROP_ACCESSOR) == 0 && read_own_slot(vm, pp, dc.slot) == Value::from_object(pc)
+        );
+    } else {
+        proto_ok = false;
+    }
+    if !proto_ok || pcsh == 0 {
+        vm.shapes.promise_comb_clean = (ep, false, pcsh, 0, 0);
+        return None;
+    }
+    let a_res = vm.roots.atoms.intern("resolve");
+    let a_spec = vm.roots.atoms.intern_symbol(crate::collections::SYM_SPECIES);
+    let (Some(dr), Some(ds)) = (vm.shapes.lookup(pcsh, a_res), vm.shapes.lookup(pcsh, a_spec)) else {
+        vm.shapes.promise_comb_clean = (ep, false, pcsh, 0, 0);
+        return None;
+    };
+    if (dr.attrs & PROP_ACCESSOR) != 0 || (ds.attrs & PROP_ACCESSOR) == 0 {
+        vm.shapes.promise_comb_clean = (ep, false, pcsh, 0, 0);
+        return None;
+    }
+    let _ = pc_props;
+    vm.shapes.promise_comb_clean = (ep, true, pcsh, dr.slot, ds.slot);
+    Some((dr.slot, ds.slot))
+}
+
 /// Direct own-slot descriptor parser for plain non-accessor descriptor objects with clean `Object.prototype`.
 pub(crate) fn try_fast_parse_descriptor(
     vm: &mut Vm,

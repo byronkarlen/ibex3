@@ -33,12 +33,19 @@ fn is_c0_or_space(c: char) -> bool {
     (c as u32) <= 0x20
 }
 
-fn strip_tab_newline(s: &str) -> String {
+// @ref LLP 0007.010#2-nursery-direct-jsonparse-native-getter-pics-and-zero-alloc-url_parser — zero-alloc Cow strip_tab_newline & fast-skip percent encoding
+fn strip_tab_newline(s: &str) -> std::borrow::Cow<'_, str> {
     let trimmed = s.trim_matches(is_c0_or_space);
-    trimmed
-        .chars()
-        .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect()
+    if !trimmed.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
+        return std::borrow::Cow::Borrowed(trimmed);
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        if !matches!(c, '\t' | '\n' | '\r') {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn pct_encode_byte(out: &mut String, b: u8) {
@@ -49,7 +56,10 @@ fn pct_encode_byte(out: &mut String, b: u8) {
 }
 
 fn percent_encode_str(s: &str, encode_pred: fn(u8) -> bool) -> String {
-    let mut out = String::with_capacity(s.len());
+    if !s.bytes().any(encode_pred) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
     for &b in s.as_bytes() {
         if encode_pred(b) {
             pct_encode_byte(&mut out, b);
@@ -669,7 +679,7 @@ impl ParsedUrl {
                 Some(end) => {
                     let after = &cleaned[end + 1..];
                     if after.is_empty() {
-                        (cleaned.as_str(), None)
+                        (cleaned.as_ref(), None)
                     } else if let Some(p) = after.strip_prefix(':') {
                         (&cleaned[..=end], Some(p))
                     } else {
@@ -681,7 +691,7 @@ impl ParsedUrl {
         } else if let Some(c) = cleaned.rfind(':') {
             (&cleaned[..c], Some(&cleaned[c + 1..]))
         } else {
-            (cleaned.as_str(), None)
+            (cleaned.as_ref(), None)
         };
         if let Ok(h) = parse_host(h_raw, special) {
             if special && h.is_empty() && self.scheme != "file" {
@@ -822,30 +832,37 @@ pub fn parse_urlencoded(input: &str) -> Vec<(String, String)> {
     out
 }
 
-fn form_urlencode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
+fn push_form_urlencoded_component(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    if bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_'))
+    {
+        out.push_str(s);
+        return;
+    }
+    for &b in bytes {
         if b == b' ' {
             out.push('+');
         } else if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') {
             out.push(b as char);
         } else {
-            pct_encode_byte(&mut out, b);
+            pct_encode_byte(out, b);
         }
     }
-    out
 }
 
 /// Serialize `URLSearchParams` pairs to `application/x-www-form-urlencoded`.
 pub fn serialize_urlencoded(pairs: &[(String, String)]) -> String {
-    let mut out = String::new();
+    let cap: usize = pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+    let mut out = String::with_capacity(cap);
     for (i, (k, v)) in pairs.iter().enumerate() {
         if i > 0 {
             out.push('&');
         }
-        out.push_str(&form_urlencode_component(k));
+        push_form_urlencoded_component(&mut out, k);
         out.push('=');
-        out.push_str(&form_urlencode_component(v));
+        push_form_urlencoded_component(&mut out, v);
     }
     out
 }

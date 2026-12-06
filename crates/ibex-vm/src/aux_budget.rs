@@ -111,8 +111,13 @@ impl Vm {
                 return Err(OutOfMemory);
             }
         }
+        let prev_cap = self.roots.microtasks.capacity();
         self.roots.microtasks.push_back(job);
-        self.sync_kernel_aux_bytes()
+        // @ref LLP 0007.010#3-fast-promiseresolve-promiseall-and-o1-enqueue_microtask-aux_budgetrs-shapers-object_fastrs-promise_es2024rs — skip aux sync when capacity unchanged
+        if self.roots.microtasks.capacity() != prev_cap {
+            self.sync_kernel_aux_bytes()?;
+        }
+        Ok(())
     }
 
     /// Executable C↔Rust heap well-formedness assertion invoked on every C→Rust slow-path

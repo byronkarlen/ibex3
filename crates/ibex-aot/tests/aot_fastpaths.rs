@@ -842,3 +842,51 @@ print(scanBatch(objs, nums, holey, ta, paths) + "|" + churn.length);
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+/// Wave 8 (`LLP 0007.010`): AOT `PIC_PROTO_GETTER` on `CellKind::NativeFn` getters
+/// (`RegExp.prototype.source` / `.flags`) + prototype override invalidation under UBSan + `GC_STRESS`.
+#[test]
+fn aot_native_getter_pic_and_override_invalidation_ubsan() {
+    let (dir, rt) = (TempDir::new("w8_native_getter_pic"), ensure_aot_rt_lib());
+    let src = r##"
+class MyRE extends RegExp {}
+function readGetters(list) {
+    let acc = "";
+    for (let i = 0; i < list.length; i++) {
+        const r = list[i];
+        acc += r.source + ":" + r.flags + "|";
+        if (i === 4) {
+            Object.defineProperty(MyRE.prototype, "flags", { get() { return "OVR"; }, configurable: true });
+            acc += r.flags + "!";
+            delete MyRE.prototype.flags;
+        }
+    }
+    return acc;
+}
+const arr = [new MyRE("foo", "g"), new MyRE("bar", "i"), new MyRE("baz", "m"), new MyRE("qux", "gi"), new MyRE("hit", "s"), new MyRE("end", "u")];
+print(readGetters(arr));
+"##;
+    let ibc = compile_js(src);
+    let (interp_out, _) = run_interpreted(&ibc);
+    let bin = dir.path().join("w8_native_getter_pic_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (args, gc_stress) in [(&[][..], false), (&[][..], true), (&["--step-fuel", "11"][..], false)] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}

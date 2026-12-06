@@ -153,7 +153,37 @@ pub fn new_promise_capability(vm: &mut Vm, ctor: Value) -> Result<PromiseCap, Va
     })
 }
 
+/// Fast check: `val` is a plain `PromiseCell` with unmodified prototype and no own properties.
+#[inline(always)]
+fn is_plain_promise_cell(vm: &Vm, val: Value) -> bool {
+    if !is_promise(vm, val) {
+        return false;
+    }
+    let ptr = val.as_ptr().unwrap();
+    unsafe {
+        let c = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::PromiseCell);
+        c.proto == vm.roots.intrinsics.promise_proto && c.props.is_null()
+    }
+}
+
+/// Allocate a freshly fulfilled `PromiseCell` for a known-non-object primitive or pre-built value
+/// without creating resolver closures or invoking JS callbacks.
+#[inline]
+fn alloc_fulfilled_promise_fast(vm: &mut Vm, val: Value) -> Result<HeapPtr32, Value> {
+    let mut scope = vm.root_scope();
+    let h_v = scope.root(val);
+    let p = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_p = scope.root(Value::from_object(p));
+    let v_live = scope.get(h_v);
+    let p_live = scope.get_ptr(h_p);
+    crate::promise::settle_promise(scope.vm(), p_live, crate::promise::PROMISE_FULFILLED, v_live)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    Ok(scope.get_ptr(h_p))
+}
+
 /// ES2024 §27.2.4.7.1 `PromiseResolve(C, x)`.
+///
+/// @ref LLP 0007.010#3-fast-promiseresolve-promiseall-and-o1-enqueue_microtask-aux_budgetrs-shapers-object_fastrs-promise_es2024rs — direct primitive & plain-Promise Promise.resolve
 pub fn builtin_promise_resolve_es2024(
     vm: &mut Vm,
     ctor: Value,
@@ -163,6 +193,16 @@ pub fn builtin_promise_resolve_es2024(
         return Err(vm.make_type_error("Promise.resolve called on non-object"));
     }
     let x = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let default_ctor = Value::from_object(vm.roots.intrinsics.promise_ctor);
+    if ctor == default_ctor {
+        if !x.is_object() {
+            let p = alloc_fulfilled_promise_fast(vm, x)?;
+            return Ok(Value::from_object(p));
+        }
+        if is_plain_promise_cell(vm, x) && crate::object_fast::is_promise_combinator_clean(vm) {
+            return Ok(x);
+        }
+    }
     let mut scope = vm.root_scope();
     let h_c = scope.root(ctor);
     let h_x = scope.root(x);
@@ -243,7 +283,13 @@ pub fn builtin_promise_then_es2024(
     let h_f = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_r = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
     let default_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.promise_ctor);
-    let c = crate::regexp_es2024::species_constructor(scope.vm(), this, default_ctor)?;
+    let c = if is_plain_promise_cell(scope.vm_ref(), this)
+        && crate::object_fast::is_promise_combinator_clean(scope.vm())
+    {
+        default_ctor
+    } else {
+        crate::regexp_es2024::species_constructor(scope.vm(), this, default_ctor)?
+    };
     if c == default_ctor {
         let child =
             alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -507,6 +553,142 @@ fn clear_vm_throw(vm: &mut Vm) {
     }
 }
 
+/// Sound ES2024 fast path for `Promise.all(array)` when `Promise`, `Promise.prototype`, and
+/// `Array.prototype[Symbol.iterator]` are unmodified and every array element is either a plain
+/// `PromiseCell` or a non-object primitive (guaranteed non-thenable).
+///
+/// @ref LLP 0007.010#3-fast-promiseresolve-promiseall-and-o1-enqueue_microtask-aux_budgetrs-shapers-object_fastrs-promise_es2024rs — sound Promise.all plain-array fast path
+fn try_fast_promise_all_array(vm: &mut Vm, iterable: Value) -> Result<Option<Value>, Value> {
+    if !iterable.is_object() {
+        return Ok(None);
+    }
+    let arr_ptr = iterable.as_ptr().unwrap();
+    let len = unsafe {
+        let arr = &*(vm.heap.ptr_to_raw(arr_ptr) as *const ibex_heap::ArrayCell);
+        if arr.header.kind() != Some(ibex_heap::CellKind::Array)
+            || arr.proto != vm.roots.intrinsics.array_proto
+            || !arr.props.is_null()
+        {
+            return Ok(None);
+        }
+        let ek = arr.header.aux();
+        if ek != ElementsKind::PackedValues as u16 && ek != ElementsKind::PackedDouble as u16 {
+            return Ok(None);
+        }
+        arr.header.extra as usize
+    };
+    if len == 0 {
+        let empty = alloc_array(vm, 0, ElementsKind::PackedValues)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let p = alloc_fulfilled_promise_fast(vm, Value::from_object(empty))?;
+        return Ok(Some(Value::from_object(p)));
+    }
+    // Check all elements before allocating: bail cleanly if any element is a non-Promise object
+    // (potential thenable) or custom Promise subclass.
+    let mut items = Vec::with_capacity(len);
+    for i in 0..len {
+        let v = array_get(vm, arr_ptr, i);
+        if v.is_object() && !is_plain_promise_cell(vm, v) {
+            return Ok(None);
+        }
+        items.push(v);
+    }
+
+    let mut scope = vm.root_scope();
+    let h_items = scope.root_slice(&items);
+    let out_p = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_out = scope.root(Value::from_object(out_p));
+    let results_arr = alloc_array(scope.vm(), len, ElementsKind::PackedValues)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let h_arr = scope.root(Value::from_object(results_arr));
+    for i in 0..len {
+        let ap = scope.get_ptr(h_arr);
+        array_set(scope.vm(), ap, i, Value::UNDEFINED)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    }
+    let counter_pin = scope.vm().pin_combinator_remaining(len as u32);
+    let settled_pin = scope.vm().pin_promise_settled(false);
+
+    // One shared reject handler suffices for all elements in Promise.all!
+    let rej_fn_res = (|| -> Result<Value, Value> {
+        let rej_fn = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let out_live = scope.get_ptr(h_out);
+        let arr_live = scope.get_ptr(h_arr);
+        let cid = scope.vm_ref().pinned_counter(counter_pin);
+        let sid = scope.vm_ref().pinned_settled(settled_pin);
+        scope.vm().attach_bound_callback(
+            rej_fn,
+            BoundCallback::PromiseCombStep {
+                kind: 0,
+                is_reject: true,
+                index: 0,
+                out_promise: out_live,
+                results_arr: arr_live,
+                counter_id: cid,
+                settled_id: sid,
+            },
+        );
+        Ok(Value::from_object(rej_fn))
+    })();
+    let rej_fn_v = match rej_fn_res {
+        Ok(v) => v,
+        Err(e) => {
+            scope.vm().unpin_settled(settled_pin);
+            scope.vm().unpin_counter(counter_pin);
+            return Err(e);
+        }
+    };
+    let h_rej = scope.root(rej_fn_v);
+
+    let loop_res: Result<(), Value> = (|| {
+        for i in 0..len {
+            let mut iter_scope = scope.sub_scope();
+            let item = iter_scope.slice_get(h_items, i);
+            let p_ptr = if item.is_object() {
+                item.as_ptr().unwrap()
+            } else {
+                alloc_fulfilled_promise_fast(iter_scope.vm(), item)?
+            };
+            let h_p = iter_scope.root(Value::from_object(p_ptr));
+            let ful_fn = alloc_native_fn(iter_scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)
+                .map_err(|_| iter_scope.vm().make_range_error("Out of memory"))?;
+            let out_live = iter_scope.get_ptr(h_out);
+            let arr_live = iter_scope.get_ptr(h_arr);
+            let cid = iter_scope.vm_ref().pinned_counter(counter_pin);
+            let sid = iter_scope.vm_ref().pinned_settled(settled_pin);
+            iter_scope.vm().attach_bound_callback(
+                ful_fn,
+                BoundCallback::PromiseCombStep {
+                    kind: 0,
+                    is_reject: false,
+                    index: i as u32,
+                    out_promise: out_live,
+                    results_arr: arr_live,
+                    counter_id: cid,
+                    settled_id: sid,
+                },
+            );
+            let p_live = iter_scope.get_ptr(h_p);
+            let rej_live = iter_scope.get(h_rej);
+            perform_promise_then(
+                iter_scope.vm(),
+                p_live,
+                Value::from_object(ful_fn),
+                rej_live,
+                HeapPtr32::NULL,
+            )
+            .map_err(|_| iter_scope.vm().make_range_error("Out of memory"))?;
+        }
+        Ok(())
+    })();
+
+    scope.vm().unpin_settled(settled_pin);
+    scope.vm().unpin_counter(counter_pin);
+    loop_res?;
+    Ok(Some(scope.get(h_out)))
+}
+
 /// ES2024 §27.2.4.1–5 `Promise.{all, race, allSettled, any}` (kind: 0=all, 1=race, 2=allSettled, 3=any).
 pub fn builtin_promise_combinator_es2024(
     vm: &mut Vm,
@@ -518,6 +700,13 @@ pub fn builtin_promise_combinator_es2024(
         return Err(vm.make_type_error("Promise combinator called on non-object"));
     }
     let iterable = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if kind == 0
+        && ctor == Value::from_object(vm.roots.intrinsics.promise_ctor)
+        && crate::object_fast::is_promise_combinator_clean(vm)
+        && let Some(fast_p) = try_fast_promise_all_array(vm, iterable)?
+    {
+        return Ok(fast_p);
+    }
     let mut scope = vm.root_scope();
     let h_ctor = scope.root(ctor);
     let h_iter_arg = scope.root(iterable);

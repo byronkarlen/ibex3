@@ -276,3 +276,125 @@ fn regexp_replace_and_flags_fast_path_observes_proto_overrides() {
         false,
     );
 }
+
+#[test]
+fn wave8_promise_fast_paths_native_getter_pic_and_json_gc_stress() {
+    // 1. Promise.resolve / .then / Promise.all fast paths + ES2024 override invalidation
+    let mut vm1 = Vm::new(VmConfig {
+        lockdown: false,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let ibc1 = compile_source(
+        r#"
+        let results = [];
+        // Baseline fast path: primitives, plain promises, empty array, rejection, thenable fallback
+        Promise.all([]).then(v => { results.push("empty:" + v.length); });
+        Promise.all([Promise.resolve(1), 2, Promise.resolve("ok")]).then(v => {
+            results.push("mix:" + v.join(","));
+        });
+        Promise.all([Promise.resolve(10), Promise.reject("boom"), Promise.resolve(20)]).catch(e => {
+            results.push("rej:" + e);
+        });
+        // Non-Promise thenable inside Promise.all must bail out to full ES2024 path!
+        let thenableCalled = 0;
+        const thenable = { then(res) { thenableCalled++; res(99); } };
+        Promise.all([Promise.resolve(1), thenable]).then(v => {
+            results.push("thenable:" + v.join(",") + ":" + thenableCalled);
+        });
+
+        // Override Promise.resolve directly on constructor (does NOT bump proto_epoch!)
+        const origResolve = Promise.resolve;
+        let customResHits = 0;
+        Promise.resolve = function(x) { customResHits++; return origResolve.call(Promise, typeof x === "number" ? x + 100 : x); };
+        Promise.all([1, 2]).then(v => {
+            results.push("resOverride:" + v.join(",") + ":" + customResHits);
+        });
+        Promise.resolve = origResolve;
+
+        // Override Promise[Symbol.species] directly on constructor
+        const origSpecDesc = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+        let speciesHits = 0;
+        Object.defineProperty(Promise, Symbol.species, {
+            get() { speciesHits++; return Promise; },
+            configurable: true,
+        });
+        Promise.resolve(7).then(v => { results.push("spec:" + v + ":" + speciesHits); });
+        Object.defineProperty(Promise, Symbol.species, origSpecDesc);
+
+        // Override Array.prototype[Symbol.iterator]
+        const origIter = Array.prototype[Symbol.iterator];
+        let iterHits = 0;
+        Array.prototype[Symbol.iterator] = function() { iterHits++; return origIter.call(this); };
+        Promise.all([3, 4]).then(v => { results.push("iter:" + v.join(",") + ":" + iterHits); });
+        Array.prototype[Symbol.iterator] = origIter;
+
+        // Native getter PIC hit + prototype override + own shadow invalidation
+        const re1 = /abc/gi;
+        const re2 = /xyz/m;
+        let fSum = "";
+        for (let i = 0; i < 16; i++) {
+            const r = (i & 1) ? re1 : re2;
+            if (i === 8) {
+                const origFlags = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags");
+                Object.defineProperty(RegExp.prototype, "flags", { get() { return "CUSTOM"; }, configurable: true });
+                fSum += r.flags + ",";
+                Object.defineProperty(RegExp.prototype, "flags", origFlags);
+            } else {
+                fSum += r.flags + ",";
+            }
+        }
+        if (fSum.indexOf("CUSTOM,") < 0 || fSum.indexOf("gi,") < 0) {
+            throw new Error("native getter PIC override missed: " + fSum);
+        }
+
+        // JSON.parse nursery fast paths (0-byte, 1-byte, ASCII, Unicode, nested arrays/objects)
+        const parsed = JSON.parse('{"e":"","o":"x","s":"hello-world","u":"caf\\u00e9","n":[1,2.5,3],"b":true,"z":null}');
+        if (parsed.e !== "" || parsed.o !== "x" || parsed.s !== "hello-world" || parsed.u !== "caf\u00e9" || parsed.n[1] !== 2.5 || !parsed.b || parsed.z !== null) {
+            throw new Error("JSON.parse fast path mismatch");
+        }
+
+        globalThis.__w8Check = () => {
+            const joined = results.join("|");
+            for (const want of [
+                "empty:0",
+                "mix:1,2,ok",
+                "rej:boom",
+                "thenable:1,99:1",
+                "resOverride:101,102:2",
+                "spec:7:1",
+                "iter:3,4:1",
+            ]) {
+                if (joined.indexOf(want) < 0) {
+                    throw new Error("missing " + want + " in: " + joined);
+                }
+            }
+        };
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm1.run_module(ibc1).unwrap();
+    vm1.drain_microtasks().unwrap();
+    vm1.call_global("__w8Check", &[]).unwrap();
+
+    // 2. Verify JSON.parse nursery paths under gc_stress + major GC
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = true;
+    let ibc = compile_source(
+        r#"
+        let out = [];
+        for (let i = 0; i < 8; i++) {
+            out.push(JSON.parse('{"a":"","b":"Z","c":"long_ascii_key_value_0123456789","d":[1,2,3],"e":{"k":true}}'));
+        }
+        globalThis.__parsedLen = out.length;
+        globalThis.__parsedOk = out[7].c === "long_ascii_key_value_0123456789" && out[7].b === "Z" && out[7].e.k === true;
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(ibc).unwrap();
+    vm.heap.collect_major(&mut vm.roots).unwrap();
+    assert_eq!(vm.get_global("__parsedLen").as_f64(), Some(8.0));
+    assert_eq!(vm.get_global("__parsedOk").as_bool(), Some(true));
+}

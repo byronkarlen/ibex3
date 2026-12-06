@@ -1,3 +1,5 @@
+mod w4_w5;
+
 use ibex_seam::serde_bridge::{SerdeLimits, from_js, from_js_with_limits, to_js};
 use ibex_seam::{BufferOwnership, DetachedBufferScope, SharedBytes};
 use ibex_value::Value;
@@ -26,19 +28,19 @@ const W1_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/w1_proxy_aot.ibc
 const W2_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/w2_game_aot.ibc"));
 const W3_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/w3_etl_aot.ibc"));
 
-struct Stats {
+pub(crate) struct Stats {
     samples: Vec<f64>,
 }
 impl Stats {
-    fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             samples: Vec::with_capacity(cap),
         }
     }
-    fn push(&mut self, us: f64) {
+    pub(crate) fn push(&mut self, us: f64) {
         self.samples.push(us);
     }
-    fn summary(&mut self) -> (f64, f64, f64, f64, f64) {
+    pub(crate) fn summary(&mut self) -> (f64, f64, f64, f64, f64) {
         self.samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let n = self.samples.len();
         let mean = self.samples.iter().sum::<f64>() / n as f64;
@@ -50,7 +52,7 @@ impl Stats {
     }
 }
 
-fn load_and_maybe_aot(
+pub(crate) fn load_and_maybe_aot(
     vm: &mut Vm,
     ibc: &[u8],
     use_aot: bool,
@@ -809,15 +811,29 @@ fn main() {
             "w1" => { for _ in 0..80 { run_workload_1(true); } return; }
             "w2" => { for _ in 0..20 { run_workload_2(true); } return; }
             "w3" => { for _ in 0..60 { run_workload_3(true); } return; }
+            "w4" => { for _ in 0..400 { w4_w5::run_workload_4(true); } return; }
+            "w5" => { for _ in 0..400 { w4_w5::run_workload_5_api(true); } return; }
+            "w5boot" => { for _ in 0..60 { w4_w5::run_workload_5_boot(); } return; }
+            "new" => {
+                w4_w5::run_workload_4(false);
+                w4_w5::run_workload_4(true);
+                w4_w5::run_workload_5_boot();
+                w4_w5::run_workload_5_api(false);
+                w4_w5::run_workload_5_api(true);
+                return;
+            }
             _ => {}
         }
     }
     println!("==========================================================================");
     println!("  ibex3 Real-World Rust-Embedding Workload Profiler (100% Safe Embedder)");
     println!("==========================================================================");
+    w4_w5::run_workload_5_boot();
     for use_aot in [false, true] {
         run_workload_1(use_aot);
         run_workload_2(use_aot);
         run_workload_3(use_aot);
+        w4_w5::run_workload_4(use_aot);
+        w4_w5::run_workload_5_api(use_aot);
     }
 }

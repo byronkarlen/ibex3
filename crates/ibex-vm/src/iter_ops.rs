@@ -631,7 +631,7 @@ pub fn builtin_is_fast_array(vm: &mut Vm, args: &[Value]) -> Value {
     Value::from_bool(ok)
 }
 
-fn check_array_iterator_unmodified(vm: &mut Vm) -> bool {
+pub(crate) fn check_array_iterator_unmodified(vm: &mut Vm) -> bool {
     let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
     let ap = Value::from_object(vm.roots.intrinsics.array_proto);
     let iter_fn = get_prop_by_atom(vm, ap, a_iter);

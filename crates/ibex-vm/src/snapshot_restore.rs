@@ -649,62 +649,67 @@ fn cell_proto_offset(kind: CellKind) -> Option<usize> {
 }
 
 fn reject_graph_cycles(
-    cells: &HashMap<u32, ValidCell>,
+    cells: &SnapshotCells,
     tpl: &[u8],
     old_bytes: &[u8],
     bound_callbacks: &[BoundCallback],
 ) -> Result<(), VmError> {
-    // 1. Proxy.target acyclicity.
-    let is_proxy = |addr: u32| cells.get(&addr).is_some_and(|c| c.kind == CellKind::Proxy);
-    let target_proxy = |addr: u32| {
-        let cell = &cells[&addr];
-        let buf = if cell.in_old { old_bytes } else { tpl };
-        Some(rd_u32_le(buf, cell.slice_off + 8)).filter(|&t| is_proxy(t))
-    };
-    let mut seen: HashMap<u32, bool> = HashMap::new();
-    for &start in cells.keys().filter(|&&a| is_proxy(a)) {
-        let mut walk = Vec::new();
-        let mut cur = Some(start);
-        while let Some(addr) = cur {
-            match seen.get(&addr) {
-                Some(false) => return Err(verr("IBS0 Proxy.target chain is a cycle")),
-                Some(true) => break,
-                None => {}
-            }
-            seen.insert(addr, false);
-            walk.push(addr);
-            cur = target_proxy(addr);
+    // 1. Proxy.target acyclicity (zero-hash 3-color walk indexed by cell index).
+    let mut seen = vec![0u8; cells.len()];
+    let mut walk: Vec<usize> = Vec::new();
+    for (start_idx, &(_addr, ref start_cell)) in cells.entries.iter().enumerate() {
+        if start_cell.kind != CellKind::Proxy || seen[start_idx] != 0 {
+            continue;
         }
-        for addr in walk {
-            seen.insert(addr, true);
+        walk.clear();
+        let mut cur = Some(start_idx);
+        while let Some(ci) = cur {
+            if seen[ci] == 1 {
+                return Err(verr("IBS0 Proxy.target chain is a cycle"));
+            }
+            if seen[ci] == 2 {
+                break;
+            }
+            seen[ci] = 1;
+            walk.push(ci);
+            let cell = &cells.entries[ci].1;
+            let buf = if cell.in_old { old_bytes } else { tpl };
+            let target = rd_u32_le(buf, cell.slice_off + 8);
+            cur = cells
+                .get_idx(target)
+                .filter(|&ti| cells.entries[ti].1.kind == CellKind::Proxy);
+        }
+        for &ci in &walk {
+            seen[ci] = 2;
         }
     }
 
-    // 2. Prototype chain acyclicity across all object-family cells.
-    let mut proto_seen: HashMap<u32, bool> = HashMap::new();
-    for (&start, cell) in cells {
-        if cell_proto_offset(cell.kind).is_none() || proto_seen.contains_key(&start) {
+    // 2. Prototype chain acyclicity across all object-family cells (zero-hash 3-color walk).
+    let mut proto_seen = vec![0u8; cells.len()];
+    for (start_idx, &(_addr, ref start_cell)) in cells.entries.iter().enumerate() {
+        if cell_proto_offset(start_cell.kind).is_none() || proto_seen[start_idx] != 0 {
             continue;
         }
-        let mut walk = Vec::new();
-        let mut cur = Some(start);
-        while let Some(addr) = cur {
-            match proto_seen.get(&addr) {
-                Some(false) => return Err(verr("IBS0 prototype chain cycle detected")),
-                Some(true) => break,
-                None => {}
+        walk.clear();
+        let mut cur = Some(start_idx);
+        while let Some(ci) = cur {
+            if proto_seen[ci] == 1 {
+                return Err(verr("IBS0 prototype chain cycle detected"));
             }
-            proto_seen.insert(addr, false);
-            walk.push(addr);
-            let c = &cells[&addr];
+            if proto_seen[ci] == 2 {
+                break;
+            }
+            proto_seen[ci] = 1;
+            walk.push(ci);
+            let c = &cells.entries[ci].1;
             cur = cell_proto_offset(c.kind).and_then(|poff| {
                 let buf = if c.in_old { old_bytes } else { tpl };
                 let p = rd_u32_le(buf, c.slice_off + poff);
-                (p != 0).then_some(p)
+                if p != 0 { cells.get_idx(p) } else { None }
             });
         }
-        for addr in walk {
-            proto_seen.insert(addr, true);
+        for &ci in &walk {
+            proto_seen[ci] = 2;
         }
     }
 
@@ -750,7 +755,7 @@ fn reject_graph_cycles(
 
 #[allow(clippy::too_many_arguments)]
 fn validate_snapshot_roots(
-    cells: &HashMap<u32, ValidCell>,
+    cells: &SnapshotCells,
     tpl: &[u8],
     old_bytes: &[u8],
     intrinsics: &Intrinsics,

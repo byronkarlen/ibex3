@@ -333,7 +333,7 @@ impl<'a> Parser<'a> {
 
     fn parse_object(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.pos += 1; // '{'
-        let obj = alloc_object_fast(vm, vm.roots.intrinsics.object_proto, 8)
+        let obj = alloc_object_nursery_json(vm, vm.roots.intrinsics.object_proto, 8)
             .map_err(|_| vm.make_range_error("out of memory"))?;
         let saved = vm.push_root(Value::from_object(obj));
         self.skip_ws();
@@ -570,7 +570,9 @@ impl<'a> Parser<'a> {
                     ac.header.extra = new_len;
                     st
                 };
-                vm.heap.write_barrier_sv(storage, sv);
+                if !vm.heap.is_nursery(storage) {
+                    vm.heap.write_barrier_sv(storage, sv);
+                }
             }
         }
         let res = vm.root_at(arr_root);
@@ -627,7 +629,7 @@ impl<'a> Parser<'a> {
                 let slice = &self.bytes[start..end];
                 self.pos = end + 1;
                 if all_ascii {
-                    vm.alloc_ascii_fast(slice)
+                    alloc_ascii_nursery_json(vm, slice)
                         .map_err(|_| vm.make_range_error("out of memory"))
                 } else {
                     let s = core::str::from_utf8(slice)
@@ -822,6 +824,92 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Fast nursery bump-allocation for ASCII JSON strings (`<= 1024` B) avoiding `Heap::alloc_gc` sync.
+///
+/// @ref LLP 0007.010#2-nursery-direct-jsonparse-native-getter-pics-and-zero-alloc-url_parser — nursery-direct JSON string & object alloc
+#[inline(always)]
+fn alloc_ascii_nursery_json(vm: &mut Vm, slice: &[u8]) -> Result<HeapPtr32, ibex_heap::OutOfMemory> {
+    let len = slice.len();
+    if len == 0 && !vm.state.empty_str.is_null() {
+        return Ok(vm.state.empty_str);
+    }
+    if len == 1 && !vm.state.ascii_chars.is_null() {
+        let b = slice[0];
+        if b < 128 {
+            let p = unsafe { *vm.state.ascii_chars.add(b as usize) };
+            if !p.is_null() {
+                return Ok(p);
+            }
+        }
+    }
+    if !vm.heap.gc_stress && !vm.heap.is_poisoned() && len <= 1024 {
+        let sz = ibex_heap::string_inline_size(len) as u32;
+        let off = vm.state.nursery_ptr;
+        let next = off.wrapping_add(sz);
+        if next <= vm.state.nursery_end {
+            vm.state.nursery_ptr = next;
+            vm.heap.nursery_ptr = next;
+            unsafe {
+                let raw = vm.state.cage_base.add(off as usize);
+                let cell = raw as *mut ibex_heap::StringInlineCell;
+                (*cell).header = ibex_heap::CellHeader::new(
+                    ibex_heap::CellKind::StringInline,
+                    0,
+                    0,
+                    len as u32,
+                );
+                (*cell).hash = 0;
+                (*cell).byte_len = len as u32;
+                core::ptr::copy_nonoverlapping(
+                    slice.as_ptr(),
+                    raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>()),
+                    len,
+                );
+            }
+            return Ok(HeapPtr32::new(off));
+        }
+    }
+    vm.alloc_ascii_fast(slice)
+}
+
+/// Fast nursery bump-allocation for 8-slot JSON `ObjectCell`s avoiding `Heap::alloc_gc` sync.
+#[inline(always)]
+fn alloc_object_nursery_json(
+    vm: &mut Vm,
+    proto: HeapPtr32,
+    inline_cap: u16,
+) -> Result<HeapPtr32, ibex_heap::OutOfMemory> {
+    if !vm.heap.gc_stress && !vm.heap.is_poisoned() {
+        let sz = ibex_heap::object_size(inline_cap) as u32;
+        let off = vm.state.nursery_ptr;
+        let next = off.wrapping_add(sz);
+        if next <= vm.state.nursery_end {
+            vm.state.nursery_ptr = next;
+            vm.heap.nursery_ptr = next;
+            let root_shape = vm.shapes.root_shape_id();
+            unsafe {
+                let raw = vm.state.cage_base.add(off as usize);
+                let obj = raw as *mut ObjectCell;
+                (*obj).header = ibex_heap::CellHeader::new(
+                    ibex_heap::CellKind::Object,
+                    0,
+                    inline_cap,
+                    root_shape,
+                );
+                (*obj).overflow = HeapPtr32::NULL;
+                (*obj).proto = proto;
+                let slots = core::slice::from_raw_parts_mut(
+                    raw.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue,
+                    inline_cap as usize,
+                );
+                slots.fill(SmallValue::EMPTY);
+            }
+            return Ok(HeapPtr32::new(off));
+        }
+    }
+    alloc_object_fast(vm, proto, inline_cap)
+}
+
 #[inline(always)]
 fn store_inline_slot_fast(
     vm: &mut Vm,
@@ -846,7 +934,9 @@ fn store_inline_slot_fast(
         let slots = object_inline_slots_mut(vm.heap.cage_base(), cur_obj);
         slots[slot as usize] = sv;
     }
-    vm.heap.write_barrier_sv(cur_obj, sv);
+    if !vm.heap.is_nursery(cur_obj) {
+        vm.heap.write_barrier_sv(cur_obj, sv);
+    }
     Ok(())
 }
 

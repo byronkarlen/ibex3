@@ -941,6 +941,14 @@ L_call_getter_slow: {
         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(gcode); }
         NEXT_AT(gcode);
     }
+    /* @ref LLP 0007.010#2-nursery-direct-jsonparse-native-getter-pics-and-zero-alloc-url_parser — dispatch NativeFn getters directly on PIC hit */
+    if (__builtin_expect((slow_callee & PTAG_MASK) == PTAG_OBJECT, 1)) {
+        uint32_t gmeta; memcpy(&gmeta, cage + (uint32_t)slow_callee, 4);
+        if (__builtin_expect((gmeta & 0xffu) == CELL_NATIVE_FN, 1)) {
+            slow_args = NULL; slow_argc = 0u;
+            goto L_call_native_slow;
+        }
+    }
     PREP_SLOW(); vm->fuel_budget_left = budget;
     uint64_t gr = ibex_slow_get_by_id(vm, slow_this, rd_u16(ip + 3), &ics[ip[5]]);
     budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();

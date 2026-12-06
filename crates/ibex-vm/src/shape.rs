@@ -137,6 +137,8 @@ pub struct ShapeTable {
     pub(crate) rewind_enum_log: Vec<u32>,
     /// Cached `(proto_epoch, clean)` for unmodified `RegExp.prototype` fast paths.
     pub(crate) regexp_proto_clean: (u32, bool),
+    /// Cached `(proto_epoch, proto_ok, pc_props_shape, resolve_slot, species_slot)` for Promise fast paths.
+    pub(crate) promise_comb_clean: (u32, bool, u32, u32, u32),
 }
 
 impl ShapeTable {
@@ -163,6 +165,7 @@ impl ShapeTable {
             rewind_trans_log: Vec::new(),
             rewind_enum_log: Vec::new(),
             regexp_proto_clean: (u32::MAX, false),
+            promise_comb_clean: (u32::MAX, false, 0, 0, 0),
         }
     }
 
@@ -225,6 +228,7 @@ impl ShapeTable {
         self.rewind_base_len = tmpl.shapes.len() as u32;
         self.rewind_tainted = false;
         self.regexp_proto_clean = (u32::MAX, false);
+        self.promise_comb_clean = (u32::MAX, false, 0, 0, 0);
     }
 
     pub fn new() -> Self {
@@ -269,6 +273,7 @@ impl ShapeTable {
             rewind_trans_log: Vec::new(),
             rewind_enum_log: Vec::new(),
             regexp_proto_clean: (u32::MAX, false),
+            promise_comb_clean: (u32::MAX, false, 0, 0, 0),
         }
     }
 

@@ -42,4 +42,6 @@ fn main() {
     compile_ts_aot("w1_proxy_aot", "src/w1_proxy.ts", "w1_proxy_aot", &out_dir);
     compile_ts_aot("w2_game_aot", "src/w2_game.ts", "w2_game_aot", &out_dir);
     compile_ts_aot("w3_etl_aot", "src/w3_etl.ts", "w3_etl_aot", &out_dir);
+    compile_ts_aot("w4_async_aot", "src/w4_async.ts", "w4_async_aot", &out_dir);
+    compile_ts_aot("w5_web_json_aot", "src/w5_web_json.ts", "w5_web_json_aot", &out_dir);
 }

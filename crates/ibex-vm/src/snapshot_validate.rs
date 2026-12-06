@@ -11,6 +11,82 @@ struct ValidCell {
     slice_off: usize,
 }
 
+/// Zero-hash two-region direct-indexed cell table for IBS0 snapshot validation (`LLP 0007.010` §1).
+///
+/// Maps any 8-byte-aligned address in `tpl[0..tpl_len]` or `old[old_start..old_start+old_len]`
+/// to its `ValidCell` entry in O(1) via a single bounds check and `u32` load (0 = absent/mid-cell).
+///
+/// @ref LLP 0007.010#1-zero-hash-direct-indexed-ibs0-snapshot-validation-snapshot_validaters-snapshot_restorers — O(1) direct-indexed SnapshotCells
+struct SnapshotCells {
+    entries: Vec<(u32, ValidCell)>,
+    tpl_idx: Vec<u32>,
+    old_idx: Vec<u32>,
+    old_start: u32,
+}
+
+impl SnapshotCells {
+    fn new(tpl_len: usize, old_start: u32, old_len: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity((tpl_len + old_len) / 32 + 16),
+            tpl_idx: vec![0u32; tpl_len >> 3],
+            old_idx: vec![0u32; old_len >> 3],
+            old_start,
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, addr: u32, cell: ValidCell) {
+        let idx_plus_1 = (self.entries.len() + 1) as u32;
+        self.entries.push((addr, cell));
+        if !cell.in_old {
+            self.tpl_idx[(addr as usize) >> 3] = idx_plus_1;
+        } else {
+            self.old_idx[((addr - self.old_start) as usize) >> 3] = idx_plus_1;
+        }
+    }
+
+    #[inline(always)]
+    fn get_idx(&self, addr: u32) -> Option<usize> {
+        if (addr & 7) != 0 {
+            return None;
+        }
+        let slot = if addr < self.old_start {
+            *self.tpl_idx.get((addr as usize) >> 3)?
+        } else {
+            *self.old_idx.get(((addr - self.old_start) as usize) >> 3)?
+        };
+        if slot == 0 {
+            None
+        } else {
+            Some((slot - 1) as usize)
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, addr: &u32) -> Option<&ValidCell> {
+        let idx = self.get_idx(*addr)?;
+        Some(&self.entries[idx].1)
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline(always)]
+    fn values(&self) -> impl Iterator<Item = &ValidCell> {
+        self.entries.iter().map(|(_, c)| c)
+    }
+}
+
+impl core::ops::Index<&u32> for SnapshotCells {
+    type Output = ValidCell;
+    #[inline(always)]
+    fn index(&self, addr: &u32) -> &ValidCell {
+        self.get(addr).expect("SnapshotCells address must exist")
+    }
+}
+
 #[inline]
 fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
@@ -80,7 +156,7 @@ fn typed_array_elem_size(kind: u16) -> Result<u32, VmError> {
 }
 
 fn validate_ptr_kind(
-    cells: &HashMap<u32, ValidCell>,
+    cells: &SnapshotCells,
     ptr: HeapPtr32,
     allow_null: bool,
     pred: impl FnOnce(CellKind) -> bool,
@@ -112,7 +188,7 @@ enum SvCellPolicy {
 }
 
 fn validate_small_value_with(
-    cells: &HashMap<u32, ValidCell>,
+    cells: &SnapshotCells,
     symbols: &SymbolTable,
     host_slots: HeapPtr32,
     sv: SmallValue,
@@ -170,7 +246,7 @@ fn validate_small_value_with(
 }
 
 fn validate_value(
-    cells: &HashMap<u32, ValidCell>,
+    cells: &SnapshotCells,
     symbols: &SymbolTable,
     host_slots: HeapPtr32,
     v: Value,
@@ -231,7 +307,7 @@ fn validate_value(
 }
 
 fn validate_accessor_pair_sv(
-    cells: &HashMap<u32, ValidCell>,
+    cells: &SnapshotCells,
     tpl: &[u8],
     old_bytes: &[u8],
     symbols: &SymbolTable,
@@ -320,9 +396,9 @@ fn validate_snapshot_image(
     }
 
     // Pass A: walk every cell in tpl[8..] and old_bytes[0..] on bounded slices before heap install.
-    let mut cells: HashMap<u32, ValidCell> = HashMap::new();
-    let mut claimed_exts: HashSet<u32> = HashSet::new();
-    let mut weak_sva_addrs: HashSet<u32> = HashSet::new();
+    let mut cells = SnapshotCells::new(tpl.len(), saved_old_start, old_bytes.len());
+    let mut claimed_exts = vec![false; externals.len()];
+    let mut weak_sva_addrs: Vec<u32> = Vec::new();
     let mut regexp_count = 0usize;
     let regions: [(&[u8], usize, u32, bool); 2] = [
         (tpl, 8usize, 0u32, false),
@@ -380,7 +456,7 @@ fn validate_snapshot_image(
                         return Err(VmError::Verify("IBS0 SmallValueArray len > cap".into()));
                     }
                     if kind == CellKind::SmallValueArray && (flags & FLAG_WEAK_ENTRIES) != 0 {
-                        weak_sva_addrs.insert(base_addr + off as u32);
+                        weak_sva_addrs.push(base_addr + off as u32);
                     }
                     (extra as usize)
                         .checked_mul(4)
@@ -445,11 +521,12 @@ fn validate_snapshot_image(
                         .ok_or_else(|| {
                             VmError::Verify("IBS0 StringExternal invalid ext_id".into())
                         })?;
-                    if !claimed_exts.insert(ext_id) {
+                    if claimed_exts[ext_id as usize] {
                         return Err(VmError::Verify(
                             "IBS0 duplicate external payload ownership".into(),
                         ));
                     }
+                    claimed_exts[ext_id as usize] = true;
                     if (byte_len as usize) > ext.data.byte_len() {
                         return Err(VmError::Verify(
                             "IBS0 StringExternal byte_len exceeds external payload".into(),
@@ -553,11 +630,12 @@ fn validate_snapshot_image(
                             .ok_or_else(|| {
                                 VmError::Verify("IBS0 ArrayBuffer invalid ext_id".into())
                             })?;
-                        if !claimed_exts.insert(ext_id) {
+                        if claimed_exts[ext_id as usize] {
                             return Err(VmError::Verify(
                                 "IBS0 duplicate external payload ownership".into(),
                             ));
                         }
+                        claimed_exts[ext_id as usize] = true;
                         if (extra as usize) > ext.data.byte_len() {
                             return Err(VmError::Verify(
                                 "IBS0 ArrayBuffer byte_len exceeds external payload".into(),
@@ -613,11 +691,12 @@ fn validate_snapshot_image(
                                 .ok_or_else(|| {
                                     VmError::Verify("IBS0 BigInt invalid ext_id".into())
                                 })?;
-                            if !claimed_exts.insert(ext_id) {
+                            if claimed_exts[ext_id as usize] {
                                 return Err(VmError::Verify(
                                     "IBS0 duplicate external payload ownership".into(),
                                 ));
                             }
+                            claimed_exts[ext_id as usize] = true;
                             let limbs = (extra & 0x7fff_ffff) as usize;
                             let need = limbs.checked_mul(4).ok_or_else(|| {
                                 VmError::Verify("IBS0 BigInt limb overflow".into())
@@ -688,9 +767,15 @@ fn validate_snapshot_image(
 
     // Track overflow accessor slots so SVA pass knows which slots may hold STAG_CELL accessor pairs,
     // and track WeakMap/WeakSet entries so FLAG_WEAK_ENTRIES arrays are strictly exclusively owned.
-    let mut overflow_accessor_slots: HashMap<u32, HashSet<usize>> = HashMap::new();
-    let mut weak_entries_owners: HashSet<u32> = HashSet::new();
-    let mut non_weak_sva_refs: HashSet<u32> = HashSet::new();
+    let mut overflow_accessor_slots: crate::shape::FxHashMap<u32, HashSet<usize>> =
+        crate::shape::FxHashMap::default();
+    let mut weak_entries_owners = vec![false; cells.len()];
+    let mut non_weak_sva_refs = vec![false; cells.len()];
+    let mut mark_non_weak = |raw: u32| {
+        if let Some(ci) = cells.get_idx(raw) {
+            non_weak_sva_refs[ci] = true;
+        }
+    };
 
     // First sub-pass of Pass B: validate ObjectCells & Collections to populate overflow_accessor_slots
     // and weak_entries_owners before validating SmallValueArray contents.
@@ -716,7 +801,7 @@ fn validate_snapshot_image(
 
                 let inline_cap = cell.aux as usize;
                 let (ov_len, ov_buf, ov_off) = if !overflow.is_null() {
-                    non_weak_sva_refs.insert(overflow.raw());
+                    mark_non_weak(overflow.raw());
                     let oc = &cells[&overflow.raw()];
                     let ob = if oc.in_old { old_bytes } else { tpl };
                     (rd_u32_le(ob, oc.slice_off + 8) as usize, Some(ob), oc.slice_off)
@@ -803,11 +888,14 @@ fn validate_snapshot_image(
                                 "IBS0 WeakMap/WeakSet entries missing FLAG_WEAK_ENTRIES",
                             ));
                         }
-                        if !weak_entries_owners.insert(entries.raw()) {
-                            return Err(verr("IBS0 WeakMap/WeakSet entries aliased"));
+                        if let Some(ci) = cells.get_idx(entries.raw()) {
+                            if weak_entries_owners[ci] {
+                                return Err(verr("IBS0 WeakMap/WeakSet entries aliased"));
+                            }
+                            weak_entries_owners[ci] = true;
                         }
                     } else {
-                        non_weak_sva_refs.insert(entries.raw());
+                        mark_non_weak(entries.raw());
                     }
                     let ebuf = if ec.in_old { old_bytes } else { tpl };
                     let elen = rd_u32_le(ebuf, ec.slice_off + 8) as usize;
@@ -823,7 +911,7 @@ fn validate_snapshot_image(
                     if is_weak {
                         return Err(verr("IBS0 WeakMap/WeakSet cannot carry hash_table"));
                     }
-                    non_weak_sva_refs.insert(hash_table.raw());
+                    mark_non_weak(hash_table.raw());
                     let hc = &cells[&hash_table.raw()];
                     let hbuf = if hc.in_old { old_bytes } else { tpl };
                     let hlen = rd_u32_le(hbuf, hc.slice_off + 8) as usize;
@@ -859,7 +947,7 @@ fn validate_snapshot_image(
     }
 
     // Second sub-pass of Pass B: validate remaining cell kinds and SmallValueArray/DictStorage slots.
-    for (&addr, cell) in &cells {
+    for &(addr, ref cell) in &cells.entries {
         let buf = if cell.in_old { old_bytes } else { tpl };
         let off = cell.slice_off;
         match cell.kind {
@@ -943,7 +1031,7 @@ fn validate_snapshot_image(
                     }
                 };
                 validate_ptr_kind(&cells, storage, false, ok_st, "Array.storage")?;
-                non_weak_sva_refs.insert(storage.raw());
+                mark_non_weak(storage.raw());
                 validate_ptr_kind(
                     &cells,
                     props,
@@ -1108,7 +1196,7 @@ fn validate_snapshot_image(
                     "Promise.reactions",
                 )?;
                 if !reactions.is_null() {
-                    non_weak_sva_refs.insert(reactions.raw());
+                    mark_non_weak(reactions.raw());
                     let rc = &cells[&reactions.raw()];
                     let rbuf = if rc.in_old { old_bytes } else { tpl };
                     let rlen = rd_u32_le(rbuf, rc.slice_off + 8) as usize;
@@ -1220,7 +1308,10 @@ fn validate_snapshot_image(
 
     // Ensure FLAG_WEAK_ENTRIES SmallValueArrays are strictly exclusively owned by WeakMap/WeakSet.
     for &addr in &weak_sva_addrs {
-        if !weak_entries_owners.contains(&addr) || non_weak_sva_refs.contains(&addr) {
+        let Some(ci) = cells.get_idx(addr) else {
+            return Err(verr("IBS0 FLAG_WEAK_ENTRIES SmallValueArray missing"));
+        };
+        if !weak_entries_owners[ci] || non_weak_sva_refs[ci] {
             return Err(verr(
                 "IBS0 FLAG_WEAK_ENTRIES SmallValueArray unowned or aliased",
             ));

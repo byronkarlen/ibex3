@@ -10,6 +10,7 @@ ibex-seam = { path = "../../crates/ibex-seam", features = ["serde"] }
 ibex-value = { path = "../../crates/ibex-value" }
 ibex-vm = { path = "../../crates/ibex-vm" }
 ibex-aot = { path = "../../crates/ibex-aot" }
+ibex-web-core = { path = "../../crates/ibex-web-core" }
 serde = { version = "1", features = ["derive"] }
 
 [build-dependencies]

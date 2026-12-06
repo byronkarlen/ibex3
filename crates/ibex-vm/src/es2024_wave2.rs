@@ -1401,13 +1401,16 @@ pub(crate) fn try_record_getter_pic(
         return;
     }
     let (getter, _) = crate::descriptor::read_accessor_pair(vm, slot_val);
-    let is_js_closure = getter.is_object()
+    // @ref LLP 0007.010#2-nursery-direct-jsonparse-native-getter-pics-and-zero-alloc-url_parser — cache both Closure and NativeFn getters
+    let is_fast_getter = getter.is_object()
         && unsafe {
-            (*(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const ibex_heap::CellHeader))
-                .kind()
-                == Some(ibex_heap::CellKind::Closure)
+            matches!(
+                (*(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const ibex_heap::CellHeader))
+                    .kind(),
+                Some(ibex_heap::CellKind::Closure | ibex_heap::CellKind::NativeFn)
+            )
         };
-    if !is_js_closure && !getter.is_undefined() {
+    if !is_fast_getter && !getter.is_undefined() {
         return;
     }
     let (kind, aux_u32, epoch) = match holder_opt {
